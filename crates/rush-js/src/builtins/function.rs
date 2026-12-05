@@ -15,6 +15,17 @@ pub(crate) fn init(rt: &mut Runtime) {
     rt.heap.add_prop(fp, nk, e, CONFIGURABLE);
     let c = constructor(rt, "Function", function_ctor, 1, fp);
     rt.realm.function_ctor = Some(c);
+    // %ThrowTypeError% e o par acessor do `arguments.callee` estrito.
+    let tte = rt.make_native("", throw_type_error, 0, false, Value::Undefined);
+    rt.heap.obj_mut(tte).extensible = false;
+    let acc = rt.alloc_obj(crate::heap::Object::new(
+        None,
+        crate::heap::ObjKind::Accessor(Box::new(crate::heap::Accessor {
+            get: Value::Object(tte),
+            set: Value::Object(tte),
+        })),
+    ));
+    rt.realm.strict_callee = Some(acc);
     method(rt, fp, "call", call, 1);
     method(rt, fp, "apply", apply, 2);
     method(rt, fp, "bind", bind, 1);
@@ -23,6 +34,12 @@ pub(crate) fn init(rt: &mut Runtime) {
     let f = sym_method(rt, fp, hi, "[Symbol.hasInstance]", has_instance, 1);
     rt.heap.set_attrs(fp, Key::Sym(hi), 0);
     let _ = f;
+}
+
+fn throw_type_error(rt: &mut Runtime, _: Value, _: &[Value]) -> NResult {
+    Err(rt.type_error(
+        "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
+    ))
 }
 
 pub(crate) fn noop(_: &mut Runtime, _: Value, _: &[Value]) -> NResult {

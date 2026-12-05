@@ -4,6 +4,10 @@
 //! motor de renderização nem da janela, e as regras de navegação podem ser
 //! testadas isoladamente.
 
+pub mod motion;
+
+pub use motion::{FrameClock, SmoothScroll};
+
 /// Histórico de uma aba (voltar/avançar).
 #[derive(Clone, Debug, Default)]
 pub struct History {

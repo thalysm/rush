@@ -103,12 +103,12 @@ fn is_prototype_of(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         return Ok(Value::Bool(false));
     };
     let o = this_obj(rt, this)?;
-    let mut cur = rt.heap.obj(v).proto;
+    let mut cur = rt.get_proto_r(v)?;
     while let Some(c) = cur {
         if c == o {
             return Ok(Value::Bool(true));
         }
-        cur = rt.heap.obj(c).proto;
+        cur = rt.get_proto_r(c)?;
     }
     Ok(Value::Bool(false))
 }
@@ -130,8 +130,13 @@ pub(crate) fn to_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
         Value::Null => "Null".to_string(),
         _ => {
             let o = rt.to_object(this)?;
+            let proxy_arr = rt.is_proxy(o) && rt.is_array_r(Value::Object(o))?;
             let builtin = match &rt.heap.obj(o).kind {
                 ObjKind::Array => "Array",
+                ObjKind::Proxy(p) if p.callable => "Function",
+                ObjKind::Proxy(_) if proxy_arr => "Array",
+                ObjKind::Date(_) => "Date",
+                ObjKind::RegExp(_) => "RegExp",
                 ObjKind::Function(_) | ObjKind::Native(_) | ObjKind::Bound(_) => "Function",
                 ObjKind::Error => "Error",
                 ObjKind::Boolean(_) => "Boolean",
@@ -178,7 +183,7 @@ fn define_setter_legacy(rt: &mut Runtime, this: Value, args: &[Value]) -> NResul
 
 fn proto_get(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let o = rt.to_object(this)?;
-    Ok(rt.heap.obj(o).proto.map_or(Value::Null, Value::Object))
+    Ok(rt.get_proto_r(o)?.map_or(Value::Null, Value::Object))
 }
 
 fn proto_set(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
@@ -193,6 +198,9 @@ fn proto_set(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 
 /// [[SetPrototypeOf]] com checagem de ciclo.
 fn set_proto(rt: &mut Runtime, o: ObjRef, p: Value) -> Result<bool, Value> {
+    if rt.is_proxy(o) {
+        return rt.set_proto_r(o, p);
+    }
     let np = p.as_object();
     if rt.heap.obj(o).proto == np {
         return Ok(true);
@@ -234,7 +242,25 @@ fn create(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
 /// Coleta chaves próprias enumeráveis de string.
 fn enum_keys(rt: &mut Runtime, v: Value) -> Result<(ObjRef, Vec<Key>), Value> {
     let o = rt.to_object(v)?;
+    if rt.is_proxy(o) {
+        let ks = rt
+            .own_keys_r(o)?
+            .into_iter()
+            .filter(|(k, a)| a & ENUMERABLE != 0 && !k.is_symbol())
+            .map(|(k, _)| k)
+            .collect();
+        return Ok((o, ks));
+    }
     Ok((o, rt.own_enum_string_keys(o)))
+}
+
+/// Chaves próprias com atributos; propaga erros das armadilhas de Proxy.
+fn own_keys_checked(rt: &mut Runtime, o: ObjRef) -> Result<Vec<(Key, u8)>, Value> {
+    if rt.is_proxy(o) {
+        rt.own_keys_r(o)
+    } else {
+        Ok(rt.own_keys_attrs(o))
+    }
 }
 
 fn keys(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
@@ -278,7 +304,7 @@ fn assign(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
             continue;
         }
         let s = rt.to_object(src)?;
-        for (k, a) in rt.own_keys_attrs(s) {
+        for (k, a) in own_keys_checked(rt, s)? {
             if a & ENUMERABLE == 0 {
                 continue;
             }
@@ -449,7 +475,7 @@ fn get_own_property_descriptor(rt: &mut Runtime, _: Value, args: &[Value]) -> NR
     if rt.is_private_key(k) {
         return Ok(Value::Undefined);
     }
-    match rt.get_own(o, k) {
+    match rt.get_own_r(o, k)? {
         Some(p) => Ok(from_own(rt, p)),
         None => Ok(Value::Undefined),
     }
@@ -459,8 +485,8 @@ fn get_own_property_descriptors(rt: &mut Runtime, _: Value, args: &[Value]) -> N
     let o = rt.to_object(arg(args, 0))?;
     let op = rt.realm.object_proto;
     let r = new_plain(rt, op);
-    for (k, _) in rt.own_keys_attrs(o) {
-        if let Some(p) = rt.get_own(o, k) {
+    for (k, _) in own_keys_checked(rt, o)? {
+        if let Some(p) = rt.get_own_r(o, k)? {
             let d = from_own(rt, p);
             rt.create_data_prop(r, k, d)?;
         }
@@ -470,7 +496,7 @@ fn get_own_property_descriptors(rt: &mut Runtime, _: Value, args: &[Value]) -> N
 
 fn get_prototype_of(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let o = rt.to_object(arg(args, 0))?;
-    Ok(rt.heap.obj(o).proto.map_or(Value::Null, Value::Object))
+    Ok(rt.get_proto_r(o)?.map_or(Value::Null, Value::Object))
 }
 
 fn set_prototype_of(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
@@ -559,14 +585,16 @@ fn is_sealed(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
 fn prevent_extensions(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let v = arg(args, 0);
     if let Value::Object(o) = v {
-        rt.heap.obj_mut(o).extensible = false;
+        if !rt.prevent_extensions_r(o)? {
+            return Err(rt.type_error("Cannot prevent extensions"));
+        }
     }
     Ok(v)
 }
 
 fn is_extensible(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     Ok(Value::Bool(match arg(args, 0) {
-        Value::Object(o) => rt.heap.obj(o).extensible,
+        Value::Object(o) => rt.is_extensible_r(o)?,
         _ => false,
     }))
 }

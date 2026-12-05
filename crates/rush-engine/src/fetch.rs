@@ -1,0 +1,445 @@
+//! Modelo de pedido e resposta da porta de rede ([`crate::ResourceLoader`]),
+//! no formato do padrão Fetch (simplificado): método, cabeçalhos, corpo,
+//! modo de credenciais, de redirecionamento e de CORS, referenciador e o
+//! destino (que dá a prioridade do pedido). O motor só descreve o pedido;
+//! quem executa (cookies, cache, CORS, redirecionamentos) é o adaptador.
+
+use crate::Resource;
+
+/// Para que serve o recurso (`Request.destination`). Define a prioridade e
+/// o `Accept` que o adaptador envia.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Destination {
+    /// Documento de nível superior (navegação).
+    #[default]
+    Document,
+    Style,
+    Script,
+    Font,
+    Image,
+    /// `fetch()`/XHR (destino vazio no padrão).
+    Fetch,
+    Other,
+}
+
+impl Destination {
+    /// Prioridade de rede (maior primeiro), como o Chrome: documento, CSS e
+    /// scripts bloqueiam a renderização; fontes seguram o texto; `fetch`
+    /// costuma alimentar o conteúdo; imagens por último.
+    pub fn priority(self) -> u8 {
+        match self {
+            Destination::Document => 5,
+            Destination::Style | Destination::Script => 4,
+            Destination::Font => 3,
+            Destination::Fetch => 2,
+            Destination::Other => 1,
+            Destination::Image => 0,
+        }
+    }
+
+    /// Valor de `Sec-Fetch-Dest`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Destination::Document => "document",
+            Destination::Style => "style",
+            Destination::Script => "script",
+            Destination::Font => "font",
+            Destination::Image => "image",
+            Destination::Fetch | Destination::Other => "empty",
+        }
+    }
+}
+
+/// `Request.mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RequestMode {
+    Navigate,
+    SameOrigin,
+    /// Sub-recursos clássicos (`<img>`, `<link>`, `<script>` sem
+    /// `crossorigin`): respostas de outra origem ficam opacas para scripts.
+    #[default]
+    NoCors,
+    /// `fetch()`/XHR: outra origem exige `Access-Control-Allow-Origin`.
+    Cors,
+}
+
+impl RequestMode {
+    /// Valor de `Sec-Fetch-Mode`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestMode::Navigate => "navigate",
+            RequestMode::SameOrigin => "same-origin",
+            RequestMode::NoCors => "no-cors",
+            RequestMode::Cors => "cors",
+        }
+    }
+}
+
+/// `Request.credentials`: quando enviar e aceitar cookies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Credentials {
+    Omit,
+    /// Só para a mesma origem do pedido (padrão do `fetch`).
+    SameOrigin,
+    /// Sempre (navegações, sub-recursos sem CORS, XHR `withCredentials`).
+    #[default]
+    Include,
+}
+
+/// `Request.redirect`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RedirectMode {
+    #[default]
+    Follow,
+    /// Redirecionamento vira erro de rede.
+    Error,
+    /// Devolve a resposta de redirecionamento opaca (`opaqueredirect`).
+    Manual,
+}
+
+/// `Request.cache`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CacheMode {
+    /// Fresco do cache; velho é revalidado.
+    #[default]
+    Default,
+    /// Nem lê nem grava o cache.
+    NoStore,
+    /// Ignora o que há no cache, mas grava a resposta.
+    Reload,
+    /// Sempre revalida o que há no cache.
+    NoCache,
+    /// Usa o que houver no cache, mesmo velho.
+    ForceCache,
+    /// Só o cache (sem rede); falta vira erro.
+    OnlyIfCached,
+}
+
+/// Um pedido de rede.
+#[derive(Clone, Debug, Default)]
+pub struct Request {
+    /// URL absoluta.
+    pub url: String,
+    /// Método em maiúsculas (`GET`, `POST`...).
+    pub method: String,
+    /// Cabeçalhos do autor (o adaptador acrescenta os do navegador).
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub mode: RequestMode,
+    pub credentials: Credentials,
+    pub redirect: RedirectMode,
+    pub cache: CacheMode,
+    /// URL do documento que pediu (`Referer` segue a política
+    /// `strict-origin-when-cross-origin` do Chrome). `None`: sem
+    /// referenciador (navegação digitada).
+    pub referrer: Option<String>,
+    /// Origem de quem pediu (`https://exemplo.com`). Decide mesma origem
+    /// (CORS, credenciais), o contexto `SameSite` dos cookies e a partição do
+    /// cache. `None`: pedido do próprio navegador.
+    pub origin: Option<String>,
+    pub destination: Destination,
+}
+
+impl Request {
+    /// `GET` de um documento (navegação).
+    pub fn get(url: &str) -> Request {
+        Request::new("GET", url)
+    }
+
+    pub fn new(method: &str, url: &str) -> Request {
+        Request {
+            url: url.to_string(),
+            method: method.to_ascii_uppercase(),
+            ..Request::default()
+        }
+    }
+
+    /// Sub-recurso de um documento: mesmo `Referer` e origem do documento.
+    pub fn subresource(url: &str, destination: Destination, document: Option<&str>) -> Request {
+        let mut r = Request::get(url);
+        r.destination = destination;
+        r.mode = RequestMode::NoCors;
+        if let Some(d) = document {
+            r.referrer = Some(d.to_string());
+            r.origin = origin_of(d);
+        }
+        r
+    }
+
+    pub fn with_destination(mut self, d: Destination) -> Request {
+        self.destination = d;
+        self
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Request {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    pub fn with_body(mut self, body: Vec<u8>) -> Request {
+        self.body = Some(body);
+        self
+    }
+
+    /// Primeiro valor do cabeçalho `name` (sem diferenciar caixa).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// `Response.type`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResponseType {
+    /// Mesma origem.
+    #[default]
+    Basic,
+    /// Outra origem liberada por CORS (cabeçalhos filtrados).
+    Cors,
+    /// Outra origem sem CORS: status 0, sem cabeçalhos nem corpo.
+    Opaque,
+    /// Redirecionamento com `redirect: "manual"`.
+    OpaqueRedirect,
+}
+
+impl ResponseType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResponseType::Basic => "basic",
+            ResponseType::Cors => "cors",
+            ResponseType::Opaque => "opaque",
+            ResponseType::OpaqueRedirect => "opaqueredirect",
+        }
+    }
+}
+
+/// Resposta de um pedido.
+#[derive(Clone, Debug, Default)]
+pub struct Response {
+    /// URL final, depois de redirecionamentos.
+    pub url: String,
+    pub status: u16,
+    pub status_text: String,
+    /// Cabeçalhos com nomes em minúsculas, na ordem recebida (valores
+    /// repetidos ficam em entradas separadas).
+    pub headers: Vec<(String, String)>,
+    /// Corpo já sem `Content-Encoding` (gzip/br).
+    pub body: Vec<u8>,
+    /// Houve ao menos um redirecionamento.
+    pub redirected: bool,
+    pub kind: ResponseType,
+    /// Veio do cache HTTP (fresco ou revalidado com 304).
+    pub from_cache: bool,
+}
+
+impl Response {
+    /// Valor do cabeçalho `name`; repetidos são unidos com ", " (como
+    /// `Headers.get`).
+    pub fn header(&self, name: &str) -> Option<String> {
+        let mut out: Option<String> = None;
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case(name) {
+                match &mut out {
+                    Some(o) => {
+                        o.push_str(", ");
+                        o.push_str(v);
+                    }
+                    None => out = Some(v.clone()),
+                }
+            }
+        }
+        out
+    }
+
+    pub fn content_type(&self) -> String {
+        self.header("content-type").unwrap_or_default()
+    }
+
+    /// Status 200–299.
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// A forma simples ([`Resource`]) usada pelo motor.
+    pub fn into_resource(self) -> Resource {
+        let content_type = self.content_type();
+        Resource {
+            url: self.url,
+            status: self.status,
+            content_type,
+            body: self.body,
+        }
+    }
+
+    /// Resposta a partir de um [`Resource`] (carregadores que só fazem GET).
+    pub fn from_resource(r: Resource) -> Response {
+        let mut headers = Vec::new();
+        if !r.content_type.is_empty() {
+            headers.push(("content-type".to_string(), r.content_type));
+        }
+        Response {
+            status_text: status_text(r.status).to_string(),
+            url: r.url,
+            status: r.status,
+            headers,
+            body: r.body,
+            ..Response::default()
+        }
+    }
+}
+
+/// Frase de status padrão (`statusText`), como o Chrome mostra em HTTP/1.1.
+pub fn status_text(status: u16) -> &'static str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        422 => "Unprocessable Entity",
+        425 => "Too Early",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+/// Origem (`esquema://host[:porta]`) de uma URL absoluta já normalizada
+/// (minúsculas, porta padrão omitida). `None` para esquemas sem origem
+/// (`data:`, `about:`, `file:`), que contam como origem opaca.
+pub fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let mut auth = &rest[..end];
+    if let Some(i) = auth.rfind('@') {
+        auth = &auth[i + 1..];
+    }
+    if auth.is_empty() {
+        return None;
+    }
+    let auth = auth.to_ascii_lowercase();
+    let auth = match (
+        scheme.as_str(),
+        auth.strip_suffix(":80"),
+        auth.strip_suffix(":443"),
+    ) {
+        ("http" | "ws", Some(h), _) => h.to_string(),
+        ("https" | "wss", _, Some(h)) => h.to_string(),
+        _ => auth,
+    };
+    Some(format!("{scheme}://{auth}"))
+}
+
+/// As duas URLs (ou origens) têm a mesma origem?
+pub fn same_origin(a: &str, b: &str) -> bool {
+    match (origin_of(a), origin_of(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Cabeçalho que o autor (JS) não controla: Fetch, "forbidden request-header".
+pub fn forbidden_request_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "accept-charset"
+            | "accept-encoding"
+            | "access-control-request-headers"
+            | "access-control-request-method"
+            | "connection"
+            | "content-length"
+            | "cookie"
+            | "cookie2"
+            | "date"
+            | "dnt"
+            | "expect"
+            | "host"
+            | "keep-alive"
+            | "origin"
+            | "referer"
+            | "set-cookie"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "via"
+            | "user-agent"
+    ) || n.starts_with("proxy-")
+        || n.starts_with("sec-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins() {
+        assert_eq!(
+            origin_of("https://A.com:443/x?y").as_deref(),
+            Some("https://a.com")
+        );
+        assert_eq!(
+            origin_of("http://u:p@a.com:8080/").as_deref(),
+            Some("http://a.com:8080")
+        );
+        assert_eq!(origin_of("data:text/plain,x"), None);
+        assert!(same_origin("https://a.com/x", "https://a.com"));
+        assert!(!same_origin("https://a.com/x", "http://a.com/x"));
+    }
+
+    #[test]
+    fn response_helpers() {
+        let r = Response {
+            headers: vec![
+                ("content-type".into(), "text/html".into()),
+                ("x".into(), "1".into()),
+                ("x".into(), "2".into()),
+            ],
+            status: 204,
+            ..Response::default()
+        };
+        assert_eq!(r.header("X").as_deref(), Some("1, 2"));
+        assert!(r.ok());
+        assert_eq!(r.into_resource().content_type, "text/html");
+    }
+}

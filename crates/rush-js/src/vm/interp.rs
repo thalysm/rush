@@ -16,7 +16,10 @@ use crate::numconv;
 use crate::value::{Key, ObjRef, Value};
 
 use super::call::Setup;
+use super::coro::Unwound;
+use super::jobs::{RESUME_NEXT, RESUME_RETURN, RESUME_THROW};
 use super::{Handler, JsResult, Runtime};
+use crate::heap::{CoKind, CoState};
 
 impl Runtime {
     /// Executa até o frame `entry` retornar; devolve o valor de retorno.
@@ -38,12 +41,28 @@ impl Runtime {
             ($e:expr) => {{
                 let exc = $e;
                 match self.unwind(exc, entry) {
-                    Ok(()) => {
+                    Unwound::Continue => {
                         reload!();
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    Unwound::Return(v) => return Ok(v),
+                    Unwound::Throw(e) => return Err(e),
                 }
+            }};
+        }
+        /// Entrega `v` a quem chamou o frame `fi` (que já saiu da VM).
+        macro_rules! deliver {
+            ($v:expr) => {{
+                let v = $v;
+                if fi == entry {
+                    if let Some(f) = self.frames.last() {
+                        self.pc = f.pc;
+                    }
+                    return Ok(v);
+                }
+                self.stack.push(v);
+                self.pc = self.frames[self.frames.len() - 1].pc;
+                reload!();
             }};
         }
         macro_rules! tri {
@@ -87,27 +106,32 @@ impl Runtime {
             }};
         }
         macro_rules! num_binop {
-            ($f:expr) => {{
+            ($op:expr, $f:expr) => {{
                 let n = self.stack.len();
                 let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
                 let r = if let (Value::Number(x), Value::Number(y)) = (a, b) {
-                    $f(x, y)
+                    Value::Number($f(x, y))
                 } else {
-                    let x = tri!(self.to_number(a));
-                    let y = tri!(self.to_number(b));
-                    $f(x, y)
+                    tri!(self.arith_slow($op, a, b))
                 };
-                replace!(2, Value::Number(r));
+                replace!(2, r);
             }};
         }
         macro_rules! int_binop {
-            ($f:expr) => {{
+            ($op:expr, $f:expr) => {{
                 let n = self.stack.len();
                 let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
-                let x = tri!(self.to_int32(a));
-                let y = tri!(self.to_number(b));
-                let r: f64 = $f(x, numconv::to_int32(y), numconv::to_uint32(y));
-                replace!(2, Value::Number(r));
+                let r = if let (Value::Number(x), Value::Number(y)) = (a, b) {
+                    let r: f64 = $f(
+                        numconv::to_int32(x),
+                        numconv::to_int32(y),
+                        numconv::to_uint32(y),
+                    );
+                    Value::Number(r)
+                } else {
+                    tri!(self.arith_slow($op, a, b))
+                };
+                replace!(2, r);
             }};
         }
 
@@ -188,7 +212,7 @@ impl Runtime {
                 Op::CopyEnv => {
                     if let Some(e) = self.frames[fi].env {
                         let env = self.heap.env(e);
-                        let (parent, slots) = (env.parent, env.slots.clone());
+                        let (parent, slots) = (env.parent, env.slots.to_vec());
                         let ne = self.heap.alloc_env(parent, slots);
                         self.frames[fi].env = Some(ne);
                     }
@@ -320,7 +344,7 @@ impl Runtime {
                         )));
                     };
                     let key = tri!(self.to_property_key(k));
-                    let r = self.has_property(o, key);
+                    let r = tri!(self.has_property_r(o, key));
                     replace!(2, Value::Bool(r));
                 }
                 Op::ToPropertyKey => {
@@ -410,17 +434,18 @@ impl Runtime {
                     };
                     replace!(2, r);
                 }
-                Op::Sub => num_binop!(|x: f64, y: f64| x - y),
-                Op::Mul => num_binop!(|x: f64, y: f64| x * y),
-                Op::Div => num_binop!(|x: f64, y: f64| x / y),
-                Op::Rem => num_binop!(|x: f64, y: f64| x % y),
-                Op::Exp => num_binop!(js_pow),
-                Op::Shl => int_binop!(|x: i32, _y: i32, u: u32| x.wrapping_shl(u & 31) as f64),
-                Op::Shr => int_binop!(|x: i32, _y: i32, u: u32| (x >> (u & 31)) as f64),
-                Op::UShr => int_binop!(|x: i32, _y: i32, u: u32| ((x as u32) >> (u & 31)) as f64),
-                Op::BitAnd => int_binop!(|x: i32, y: i32, _u: u32| (x & y) as f64),
-                Op::BitOr => int_binop!(|x: i32, y: i32, _u: u32| (x | y) as f64),
-                Op::BitXor => int_binop!(|x: i32, y: i32, _u: u32| (x ^ y) as f64),
+                Op::Sub => num_binop!(op, |x: f64, y: f64| x - y),
+                Op::Mul => num_binop!(op, |x: f64, y: f64| x * y),
+                Op::Div => num_binop!(op, |x: f64, y: f64| x / y),
+                Op::Rem => num_binop!(op, |x: f64, y: f64| x % y),
+                Op::Exp => num_binop!(op, js_pow),
+                Op::Shl => int_binop!(op, |x: i32, _y: i32, u: u32| x.wrapping_shl(u & 31) as f64),
+                Op::Shr => int_binop!(op, |x: i32, _y: i32, u: u32| (x >> (u & 31)) as f64),
+                Op::UShr => int_binop!(op, |x: i32, _y: i32, u: u32| ((x as u32) >> (u & 31))
+                    as f64),
+                Op::BitAnd => int_binop!(op, |x: i32, y: i32, _u: u32| (x & y) as f64),
+                Op::BitOr => int_binop!(op, |x: i32, y: i32, _u: u32| (x | y) as f64),
+                Op::BitXor => int_binop!(op, |x: i32, y: i32, _u: u32| (x ^ y) as f64),
                 Op::Eq | Op::Ne => {
                     let (a, b) = (peek!(1), peek!(0));
                     let r = tri!(self.loose_equals(a, b));
@@ -477,19 +502,40 @@ impl Runtime {
                         ip = t as usize;
                     }
                 }
+                Op::JumpIfCmp(c, t) => {
+                    let (a, b) = (peek!(1), peek!(0));
+                    let r = if let (Value::Number(x), Value::Number(y)) = (a, b) {
+                        match c {
+                            CMP_LT => x < y,
+                            CMP_GT => x > y,
+                            CMP_LE => x <= y,
+                            CMP_GE => x >= y,
+                            CMP_STRICT_EQ | CMP_EQ => x == y,
+                            _ => x != y,
+                        }
+                    } else {
+                        tri!(self.compare(c, a, b))
+                    };
+                    let l = self.stack.len() - 2;
+                    self.stack.truncate(l);
+                    if r {
+                        if (t as usize) <= pc {
+                            self.maybe_gc();
+                        }
+                        ip = t as usize;
+                    }
+                }
                 Op::IncReg(r) | Op::DecReg(r) => {
                     let slot = base + r as usize;
                     let v = self.stack[slot];
-                    let n = match v {
-                        Value::Number(n) => n,
-                        _ => tri!(self.to_number(v)),
+                    self.stack[slot] = match v {
+                        Value::Number(n) => Value::Number(if matches!(op, Op::IncReg(_)) {
+                            n + 1.0
+                        } else {
+                            n - 1.0
+                        }),
+                        _ => tri!(self.numeric_unary(op, v)),
                     };
-                    let d = if matches!(op, Op::IncReg(_)) {
-                        1.0
-                    } else {
-                        -1.0
-                    };
-                    self.stack[slot] = Value::Number(n + d);
                 }
                 Op::InstanceOf => {
                     let (v, t) = (peek!(1), peek!(0));
@@ -498,17 +544,24 @@ impl Runtime {
                 }
                 Op::Neg => {
                     let v = top!();
-                    let n = match v {
-                        Value::Number(n) => n,
-                        _ => tri!(self.to_number(v)),
+                    let r = match v {
+                        Value::Number(n) => Value::Number(-n),
+                        _ => tri!(self.numeric_unary(op, v)),
                     };
-                    set_top!(Value::Number(-n));
+                    set_top!(r);
                 }
-                Op::Plus | Op::ToNumeric => {
+                Op::Plus => {
                     let v = top!();
                     if !matches!(v, Value::Number(_)) {
                         let n = tri!(self.to_number(v));
                         set_top!(Value::Number(n));
+                    }
+                }
+                Op::ToNumeric => {
+                    let v = top!();
+                    if !matches!(v, Value::Number(_) | Value::BigInt(_)) {
+                        let n = tri!(self.to_numeric(v));
+                        set_top!(n);
                     }
                 }
                 Op::Not => {
@@ -518,8 +571,11 @@ impl Runtime {
                 }
                 Op::BitNot => {
                     let v = top!();
-                    let i = tri!(self.to_int32(v));
-                    set_top!(Value::Number(!i as f64));
+                    let r = match v {
+                        Value::Number(n) => Value::Number(!numconv::to_int32(n) as f64),
+                        _ => tri!(self.numeric_unary(op, v)),
+                    };
+                    set_top!(r);
                 }
                 Op::Typeof => {
                     let v = top!();
@@ -528,11 +584,13 @@ impl Runtime {
                 }
                 Op::Inc | Op::Dec => {
                     let v = top!();
-                    let n = match v {
-                        Value::Number(n) => n,
-                        _ => tri!(self.to_number(v)),
+                    let r = match v {
+                        Value::Number(n) => {
+                            Value::Number(if op == Op::Inc { n + 1.0 } else { n - 1.0 })
+                        }
+                        _ => tri!(self.numeric_unary(op, v)),
                     };
-                    set_top!(Value::Number(if op == Op::Inc { n + 1.0 } else { n - 1.0 }));
+                    set_top!(r);
                 }
                 Op::ToStr => {
                     let v = top!();
@@ -561,6 +619,10 @@ impl Runtime {
                 Op::JumpIfTrue(t) => {
                     let v = pop!();
                     if self.to_boolean(v) {
+                        // Volta de laço rotacionado: ponto seguro do GC.
+                        if (t as usize) <= pc {
+                            self.maybe_gc();
+                        }
                         ip = t as usize;
                     }
                 }
@@ -706,6 +768,9 @@ impl Runtime {
                 }
                 Op::Return => {
                     let mut v = pop!();
+                    if let Some(co) = self.frames[fi].co {
+                        v = self.co_complete(co, v);
+                    }
                     let f = &self.frames[fi];
                     if f.construct && !v.is_object() {
                         if f.derived && !v.is_undefined() {
@@ -847,6 +912,23 @@ impl Runtime {
                 Op::TemplateObject(i) => {
                     let v = self.template_object(&code, i);
                     self.stack.push(v);
+                }
+                Op::RegExp(i) => {
+                    let v = tri!(self.regexp_literal(&code, i));
+                    self.stack.push(v);
+                }
+                Op::BigInt(i) => {
+                    let v = tri!(self.bigint_literal(code.strs[i as usize]));
+                    self.stack.push(v);
+                }
+                Op::ImportMeta => {
+                    let v = self.import_meta(&code);
+                    self.stack.push(v);
+                }
+                Op::DynamicImport => {
+                    let spec = top!();
+                    let v = self.dynamic_import(&code, spec);
+                    set_top!(v);
                 }
                 Op::Closure(i) => {
                     let info = code.funcs[i as usize].clone();
@@ -1017,36 +1099,221 @@ impl Runtime {
                     };
                     throw!(e);
                 }
-                Op::Yield | Op::Await => {
-                    throw!(self.syntax_error("yield/await ainda não são suportados"));
+                Op::InitialYield(2) => {
+                    // Topo de módulo: corrotina async, retomada na avaliação.
+                    let g = self.new_coroutine(CoKind::Async, None);
+                    let p = self.new_promise();
+                    if let Some(c) = self.co_mut(g) {
+                        c.promise = Value::Object(p);
+                        c.state = CoState::SuspendedStart;
+                    }
+                    self.stack.push(Value::Object(g));
+                    let saved = self.save_frame_keep_top(fi, ip);
+                    if let Some(c) = self.co_mut(g) {
+                        c.frame = Some(saved);
+                    }
+                    deliver!(Value::Object(g));
+                }
+                Op::GetImport(k) => {
+                    let v = tri!(self.read_import(&code, k));
+                    self.stack.push(v);
+                }
+                Op::InitialYield(is_async) => {
+                    let callee = self.frames[fi].callee;
+                    let (kind, default) = if is_async != 0 {
+                        (CoKind::AsyncGenerator, self.realm.async_generator_proto)
+                    } else {
+                        (CoKind::Generator, self.realm.generator_proto)
+                    };
+                    let proto = match callee {
+                        Some(c) => {
+                            let pk = self.atoms.prototype;
+                            match tri!(self.get_prop(Value::Object(c), pk)) {
+                                Value::Object(p) => Some(p),
+                                _ => default,
+                            }
+                        }
+                        None => default,
+                    };
+                    let g = self.new_coroutine(kind, proto);
+                    self.stack.push(Value::Object(g));
+                    let saved = self.save_frame_keep_top(fi, ip);
+                    if let Some(c) = self.co_mut(g) {
+                        c.frame = Some(saved);
+                    }
+                    deliver!(Value::Object(g));
+                }
+                Op::Yield(_) => {
+                    let v = pop!();
+                    let co = self.frames[fi].co;
+                    let saved = self.save_frame(fi, ip);
+                    if let Some(c) = co.and_then(|c| self.co_mut(c)) {
+                        c.state = CoState::SuspendedYield;
+                        c.raw_result = false;
+                        c.frame = Some(saved);
+                    }
+                    deliver!(v);
+                }
+                Op::Await => {
+                    let v = top!();
+                    let Some(co) = self.frames[fi].co else {
+                        throw!(self.syntax_error("await is only valid in async functions"));
+                    };
+                    tri!(self.await_value(v, co));
+                    self.stack.pop();
+                    let saved = self.save_frame(fi, ip);
+                    let res = match self.co_mut(co) {
+                        Some(c) => {
+                            c.frame = Some(saved);
+                            if c.kind == CoKind::Async {
+                                c.promise
+                            } else {
+                                Value::Undefined
+                            }
+                        }
+                        None => Value::Undefined,
+                    };
+                    deliver!(res);
+                }
+                Op::YieldDelegate(r) => {
+                    let rb = base + r as usize;
+                    let mode = match self.stack[rb + 2] {
+                        Value::Number(n) => n as u8,
+                        _ => RESUME_NEXT,
+                    };
+                    let received = top!();
+                    let step = tri!(self.delegate_call(rb, received, mode, false));
+                    let res = match step {
+                        DelegateStep::Result(res) => res,
+                        DelegateStep::Return(v) => {
+                            set_top!(v);
+                            ip = pc + 2;
+                            continue;
+                        }
+                    };
+                    // `res` fica na pilha (enraizado) enquanto lê `done`.
+                    set_top!(res);
+                    let (done, value) = tri!(self.iter_result_parts(res));
+                    if done {
+                        set_top!(value);
+                        ip = if mode == RESUME_RETURN {
+                            pc + 2
+                        } else {
+                            pc + 1
+                        };
+                        continue;
+                    }
+                    self.stack.pop();
+                    let co = self.frames[fi].co;
+                    let saved = self.save_frame(fi, ip);
+                    if let Some(c) = co.and_then(|c| self.co_mut(c)) {
+                        c.state = CoState::SuspendedYield;
+                        c.raw_result = true;
+                        c.frame = Some(saved);
+                    }
+                    deliver!(res);
+                }
+                Op::AsyncDelegateCall(r) => {
+                    let rb = base + r as usize;
+                    let mode = match self.stack[rb + 2] {
+                        Value::Number(n) => n as u8,
+                        _ => RESUME_NEXT,
+                    };
+                    let received = top!();
+                    match tri!(self.delegate_call(rb, received, mode, true)) {
+                        DelegateStep::Result(res) => set_top!(res),
+                        DelegateStep::Return(v) => {
+                            // Sem `return` no iterador: o valor recebido é
+                            // o de retorno (ainda passa pelo `Await`).
+                            self.stack[rb + 2] = Value::Number(MODE_RETURN_DIRECT as f64);
+                            set_top!(v);
+                        }
+                    }
+                }
+                Op::AsyncDelegateStep(r) => {
+                    let rb = base + r as usize;
+                    let mode = match self.stack[rb + 2] {
+                        Value::Number(n) => n as u8,
+                        _ => RESUME_NEXT,
+                    };
+                    let res = top!();
+                    if mode == MODE_RETURN_DIRECT {
+                        ip = pc + 2;
+                        continue;
+                    }
+                    let (done, value) = tri!(self.iter_result_parts(res));
+                    if done {
+                        set_top!(value);
+                        ip = if mode == RESUME_RETURN {
+                            pc + 2
+                        } else {
+                            pc + 1
+                        };
+                        continue;
+                    }
+                    self.stack.pop();
+                    let co = self.frames[fi].co;
+                    let saved = self.save_frame(fi, ip);
+                    if let Some(c) = co.and_then(|c| self.co_mut(c)) {
+                        c.state = CoState::SuspendedYield;
+                        c.raw_result = false;
+                        c.frame = Some(saved);
+                    }
+                    deliver!(value);
+                }
+                Op::GetAsyncIterator => {
+                    let v = top!();
+                    let (it, next) = tri!(self.get_async_iterator(v));
+                    set_top!(it);
+                    self.stack.push(next);
+                }
+                Op::CallIterNext(r) => {
+                    let rb = base + r as usize;
+                    let (it, next) = (self.stack[rb], self.stack[rb + 1]);
+                    match self.call_function(next, it, &[]) {
+                        Ok(v) => self.stack.push(v),
+                        Err(e) => {
+                            self.stack[rb + 2] = Value::Bool(true);
+                            throw!(e);
+                        }
+                    }
+                }
+                Op::IterResultUnpack(r) => {
+                    let rb = base + r as usize;
+                    let res = top!();
+                    match self.iter_result_parts(res) {
+                        Ok((done, value)) => {
+                            if done {
+                                self.stack[rb + 2] = Value::Bool(true);
+                            }
+                            set_top!(value);
+                            self.stack.push(Value::Bool(done));
+                        }
+                        Err(e) => {
+                            self.stack[rb + 2] = Value::Bool(true);
+                            throw!(e);
+                        }
+                    }
+                }
+                Op::AsyncCloseCall(r) => {
+                    let rb = base + r as usize;
+                    if matches!(self.stack[rb + 2], Value::Bool(true)) {
+                        self.stack.push(Value::Undefined);
+                    } else {
+                        self.stack[rb + 2] = Value::Bool(true);
+                        let it = self.stack[rb];
+                        let rk = self.atoms.return_;
+                        let m = tri!(self.get_prop(it, rk));
+                        if m.is_nullish() {
+                            self.stack.push(Value::Undefined);
+                        } else {
+                            let v = tri!(self.call_function(m, it, &[]));
+                            self.stack.push(v);
+                        }
+                    }
                 }
             }
         }
-    }
-
-    /// Trata exceção: desvia para o handler mais próximo deste `run` ou
-    /// devolve o erro para quem chamou.
-    fn unwind(&mut self, exc: Value, entry: usize) -> Result<(), Value> {
-        if let Some(h) = self.handlers.last() {
-            if h.frame >= entry {
-                let h = self.handlers.pop().expect("handler");
-                self.frames.truncate(h.frame + 1);
-                self.stack.truncate(h.sp);
-                if let Some(f) = self.frames.last_mut() {
-                    f.env = h.env;
-                }
-                self.pc = h.pc;
-                self.stack.push(exc);
-                return Ok(());
-            }
-        }
-        let base = self.frames[entry].base;
-        self.frames.truncate(entry);
-        self.stack.truncate(base - 2);
-        if let Some(f) = self.frames.last() {
-            self.pc = f.pc;
-        }
-        Err(exc)
     }
 
     /// Comparação genérica (`CMP_*`), com coerção.
@@ -1278,7 +1545,7 @@ impl Runtime {
     fn delete_value(&mut self, obj: Value, key: Key, strict: bool) -> JsResult<bool> {
         match obj {
             Value::Object(o) => {
-                let r = self.delete_prop(o, key);
+                let r = self.delete_prop_r(o, key)?;
                 if !r && strict {
                     let k = self.key_display(key);
                     return Err(self.type_error(&format!("Cannot delete property '{k}' of object")));
@@ -1482,7 +1749,19 @@ impl Runtime {
         Ok(())
     }
 
-    fn template_object(&mut self, code: &crate::bytecode::Code, i: u32) -> Value {
+    fn template_object(&mut self, code: &std::rc::Rc<crate::bytecode::Code>, i: u32) -> Value {
+        let ck = (std::rc::Rc::as_ptr(code) as usize, i);
+        if let Some((_, o)) = self.template_cache.get(&ck) {
+            return Value::Object(*o);
+        }
+        let v = self.template_object_new(code, i);
+        if let Value::Object(o) = v {
+            self.template_cache.insert(ck, (code.clone(), o));
+        }
+        v
+    }
+
+    fn template_object_new(&mut self, code: &crate::bytecode::Code, i: u32) -> Value {
         let (cooked, raw) = &code.templates[i as usize];
         let cv: Vec<Value> = cooked
             .iter()
@@ -1531,7 +1810,17 @@ impl Runtime {
                         keys.push(kv);
                     }
                 }
-                cur = self.heap.obj(c).proto;
+                cur = if self.is_proxy(c) {
+                    match self.get_proto_r(c) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.stack.pop();
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    self.heap.obj(c).proto
+                };
             }
             self.stack.pop();
             Value::Object(o)
@@ -1569,9 +1858,120 @@ impl Runtime {
 }
 
 /// `**` com as regras do JS (NaN para base ±1 e expoente infinito).
-fn js_pow(x: f64, y: f64) -> f64 {
+pub(crate) fn js_pow(x: f64, y: f64) -> f64 {
     if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
         return f64::NAN;
     }
     x.powf(y)
+}
+
+/// Modo interno do `yield*` assíncrono: o iterador não tem `return`.
+const MODE_RETURN_DIRECT: u8 = 9;
+
+pub(crate) enum DelegateStep {
+    /// Resultado do método do iterador interno.
+    Result(Value),
+    /// Retorno direto com o valor (o iterador não tem `return`).
+    Return(Value),
+}
+
+impl Runtime {
+    /// Um passo de `yield*`: chama `next`/`throw`/`return` do iterador nos
+    /// registradores `rb`/`rb+1`.
+    fn delegate_call(
+        &mut self,
+        rb: usize,
+        received: Value,
+        mode: u8,
+        is_async: bool,
+    ) -> JsResult<DelegateStep> {
+        let (it, next) = (self.stack[rb], self.stack[rb + 1]);
+        match mode {
+            RESUME_THROW => {
+                let tk = self.heap.key_from_rust("throw");
+                let m = self.get_prop(it, tk)?;
+                if m.is_nullish() {
+                    if is_async {
+                        let rk = self.atoms.return_;
+                        let rm = self.get_prop(it, rk)?;
+                        if !rm.is_nullish() {
+                            self.call_function(rm, it, &[])?;
+                        }
+                    } else {
+                        self.iter_close(it)?;
+                    }
+                    return Err(self.type_error("The iterator does not provide a 'throw' method"));
+                }
+                Ok(DelegateStep::Result(self.call_function(
+                    m,
+                    it,
+                    &[received],
+                )?))
+            }
+            RESUME_RETURN => {
+                let rk = self.atoms.return_;
+                let m = self.get_prop(it, rk)?;
+                if m.is_nullish() {
+                    return Ok(DelegateStep::Return(received));
+                }
+                Ok(DelegateStep::Result(self.call_function(
+                    m,
+                    it,
+                    &[received],
+                )?))
+            }
+            _ => Ok(DelegateStep::Result(self.call_function(
+                next,
+                it,
+                &[received],
+            )?)),
+        }
+    }
+
+    /// `(done, value)` de um objeto resultado de iterador.
+    pub(crate) fn iter_result_parts(&mut self, res: Value) -> JsResult<(bool, Value)> {
+        if !res.is_object() {
+            let d = crate::builtins::console::inspect(self, res);
+            return Err(self.type_error(&format!("Iterator result {d} is not an object")));
+        }
+        let dk = self.atoms.done;
+        let d = self.get_prop(res, dk)?;
+        let done = self.to_boolean(d);
+        let vk = self.atoms.value;
+        let v = self.get_prop(res, vk)?;
+        Ok((done, v))
+    }
+
+    /// `return` dentro de uma corrotina: resolve a promise (async) ou marca
+    /// o fim (geradores). Devolve o valor a entregar.
+    fn co_complete(&mut self, co: crate::value::ObjRef, v: Value) -> Value {
+        let (kind, promise) = match self.co_ref(co) {
+            Some(c) => (c.kind, c.promise),
+            None => return v,
+        };
+        if let Some(c) = self.co_mut(co) {
+            c.state = CoState::Completed;
+            c.frame = None;
+        }
+        if kind == CoKind::Async {
+            if let Value::Object(p) = promise {
+                self.stack.push(v);
+                self.resolve_promise(p, v);
+                self.stack.pop();
+            }
+            return promise;
+        }
+        v
+    }
+
+    /// Como `save_frame`, mas o topo da pilha (o objeto recém-criado) fica
+    /// enraizado até o fim.
+    fn save_frame_keep_top(&mut self, fi: usize, pc: usize) -> Box<crate::heap::SavedFrame> {
+        let g = self.stack.pop().unwrap_or(Value::Undefined);
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(g);
+        let s = self.save_frame(fi, pc);
+        self.temp_roots.truncate(mark);
+        s
+    }
 }

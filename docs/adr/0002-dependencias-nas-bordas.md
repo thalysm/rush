@@ -11,7 +11,8 @@ o sistema operacional entra por adaptadores que implementam portas definidas no 
 
 | Porta (núcleo) | Adaptador | Biblioteca | Licença | Por quê |
 |---|---|---|---|---|
-| `ResourceLoader` | `rush-net` | `ureq` 3.5 | MIT/Apache-2.0 | HTTP síncrono, pequeno, sem runtime async |
+| `ResourceLoader` | `rush-net` | `ureq` 3.5 (recursos `gzip`, `brotli`) | MIT/Apache-2.0 | HTTP/1.1 síncrono, pequeno, sem runtime async; conexões vivas e descompressão gzip e br em Rust puro. HTTP/2 ficou de fora (ver ADR 0012) |
+| (deflate) | `rush-net` | `flate2` 1.1 (backend `miniz_oxide`) | MIT/Apache-2.0 | `Content-Encoding: deflate`, que o `ureq` não decodifica. Já vinha com o recurso `gzip` do `ureq`: não aumenta o binário nem a árvore |
 | (TLS) | `rush-net` | `native-tls` via ureq | MIT/Apache-2.0 | TLS e certificados do próprio SO. Não compila C no Windows/macOS e não embute uma segunda pilha TLS |
 | (URL) | `rush-net` | `url` 2.5 | MIT/Apache-2.0 | implementação do padrão WHATWG URL |
 | `TextMeasurer`, `GlyphSource` | `rush-text` | `fontdue` 0.9 | MIT/Apache-2.0/Zlib | rasterizador TrueType em Rust puro, sem C |

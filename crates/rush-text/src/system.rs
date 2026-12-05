@@ -335,10 +335,12 @@ pub(crate) static FAMILIES: &[KnownFamily] = &[
 ];
 
 /// Famílias candidatas para cada genérica, na ordem de preferência
-/// (a primeira instalada vale). Como no Chrome do Windows: `system-ui` é
-/// Segoe UI, `serif` é Times New Roman, `monospace` é Consolas.
+/// (a primeira instalada vale). Como no Chrome do Windows: `sans-serif` é
+/// Arial, `system-ui` e `ui-sans-serif` são Segoe UI, `serif` é Times New
+/// Roman, `monospace` é Consolas.
 pub(crate) fn generic_candidates(id: u32) -> &'static [&'static str] {
     match id {
+        family::SANS_SERIF => &["Arial", "DejaVu Sans", "Noto Sans", "FreeSans", "Segoe UI"],
         family::SERIF => &["Times New Roman", "Georgia", "DejaVu Serif", "Noto Serif"],
         family::MONOSPACE => &[
             "Consolas",
@@ -351,7 +353,7 @@ pub(crate) fn generic_candidates(id: u32) -> &'static [&'static str] {
         family::FANTASY => &["Impact", "Segoe UI", "Arial", "DejaVu Sans"],
         family::EMOJI => &["Segoe UI Emoji", "Segoe UI Symbol", "Noto Sans Symbols2"],
         family::MATH => &["Cambria", "Times New Roman", "DejaVu Serif"],
-        // sans-serif, system-ui e a fonte padrão.
+        // system-ui, ui-sans-serif e a fonte padrão.
         _ => DEFAULT_SANS,
     }
 }
@@ -471,8 +473,9 @@ mod tests {
 
     #[test]
     fn generic_lists() {
-        assert_eq!(generic_candidates(family::SANS_SERIF)[0], "Segoe UI");
+        assert_eq!(generic_candidates(family::SANS_SERIF)[0], "Arial");
         assert_eq!(generic_candidates(family::SYSTEM_UI)[0], "Segoe UI");
+        assert_eq!(generic_candidates(family::UI_SANS_SERIF)[0], "Segoe UI");
         assert_eq!(generic_candidates(family::MONOSPACE)[0], "Consolas");
         assert_eq!(generic_candidates(family::SERIF)[0], "Times New Roman");
         assert!(known_by_id(family::id("helvetica")).is_some());

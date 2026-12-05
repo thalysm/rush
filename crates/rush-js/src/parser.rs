@@ -22,6 +22,8 @@ struct Ctx {
     yield_kw: bool,
     /// `await` é palavra-chave (função async ou topo de módulo).
     await_kw: bool,
+    /// Dentro da lista de parâmetros (onde `await`/`yield` são proibidos).
+    in_params: bool,
 }
 
 pub struct Parser<'s> {
@@ -123,6 +125,7 @@ impl<'s> Parser<'s> {
                 in_function: false,
                 yield_kw: false,
                 await_kw: module,
+                in_params: false,
             },
             async_call_pos: None,
         }
@@ -887,6 +890,10 @@ impl<'s> Parser<'s> {
 
     fn parse_assign(&mut self, no_in: bool) -> PResult<Expr> {
         if self.ctx.yield_kw && self.is_kw("yield") {
+            if self.ctx.in_params {
+                let pos = self.pos();
+                return Err(self.err_at(pos, "Yield expression not allowed in formal parameter"));
+            }
             return self.parse_yield(no_in);
         }
         let start = self.pos();
@@ -1094,6 +1101,12 @@ impl<'s> Parser<'s> {
                 "void" => Some(UnaryOp::Void),
                 "delete" => Some(UnaryOp::Delete),
                 "await" if self.ctx.await_kw => {
+                    if self.ctx.in_params {
+                        return Err(self.err_at(
+                            pos,
+                            "Illegal await-expression in formal parameters of async function",
+                        ));
+                    }
                     self.bump()?;
                     let arg = self.parse_unary()?;
                     return Ok(Expr::new(pos, ExprKind::Await(Box::new(arg))));
@@ -1741,6 +1754,7 @@ impl<'s> Parser<'s> {
         self.ctx.await_kw = is_async;
         self.ctx.yield_kw = false;
         self.ctx.in_function = true;
+        self.ctx.in_params = false;
         let simple = rest.is_none() && params.iter().all(|p| matches!(p, Pattern::Ident(..)));
         let body = if self.is(P::LBrace) {
             self.bump()?;
@@ -2021,6 +2035,7 @@ impl<'s> Parser<'s> {
             self.expect(P::LParen)?;
             let mut params = Vec::new();
             let mut rest = None;
+            self.ctx.in_params = true;
             while !self.is(P::RParen) {
                 if self.eat(P::Ellipsis)? {
                     rest = Some(self.parse_binding_target()?);
@@ -2031,6 +2046,7 @@ impl<'s> Parser<'s> {
                     break;
                 }
             }
+            self.ctx.in_params = false;
             self.expect(P::RParen)?;
             self.expect(P::LBrace)?;
             let body = self.parse_stmt_list(true, true)?;

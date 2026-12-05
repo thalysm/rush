@@ -1,0 +1,1 @@
+LiveStats { layouts: 1, restyles: 0, patches: 1045, style_ms: 0.20130001, layout_ms: 0.2786, layers: 0, colors: 264 }

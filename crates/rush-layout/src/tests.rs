@@ -246,8 +246,8 @@ fn tailwind_shadow_composition_emits_box_shadows() {
         .iter()
         .enumerate()
         .filter_map(|(i, d)| match d {
-            DisplayItem::BoxShadow { shadow, radius, .. } => {
-                assert_eq!(*radius, 8.0);
+            DisplayItem::BoxShadow { shadow, radii, .. } => {
+                assert_eq!(radii.as_uniform(), Some(8.0));
                 Some((i, shadow))
             }
             _ => None,
@@ -382,7 +382,11 @@ fn text_wrap_balance_evens_lines() {
     let t = lay(html, "body{margin:0} p{margin:0}", 200.0);
     let tx = texts(&t);
     assert_eq!(tx[0].2, "aaaa bbbb cccc dddd eeee");
-    let t = lay(html, "body{margin:0} p{margin:0; text-wrap: balance}", 200.0);
+    let t = lay(
+        html,
+        "body{margin:0} p{margin:0; text-wrap: balance}",
+        200.0,
+    );
     let tx = texts(&t);
     assert_eq!(tx.len(), 2, "{tx:?}");
     assert_eq!(tx[0].2, "aaaa bbbb cccc");
@@ -413,4 +417,228 @@ fn grid_auto_row_stretches_in_flexed_container() {
     );
     let tx = texts(&t);
     assert!(tx[0].1 > 180.0 && tx[0].1 < 220.0, "{tx:?}");
+}
+
+/// Retângulos de fundo com a cor `c` (Rect ou RoundRect).
+fn fills(t: &LayoutTree, c: Color) -> Vec<Rect> {
+    t.items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Rect { rect, color } | DisplayItem::RoundRect { rect, color, .. }
+                if *color == c =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn per_corner_and_elliptical_radii() {
+    let t = lay(
+        "<div class=a></div><div class=b></div>",
+        "body{margin:0} .a{width:40px; height:20px; background:red; border-radius:10px 0 / 5px 0} \
+         .b{width:40px; height:20px; background:blue; border-top-left-radius:8px; \
+            border-top-right-radius:8px; border:2px solid red; border-right-color:green}",
+        400.0,
+    );
+    let radii: Vec<Radii> = t
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::RoundRect { radii, .. } => Some(*radii),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(radii[0].x, [10.0, 0.0, 10.0, 0.0]);
+    assert_eq!(radii[0].y, [5.0, 0.0, 5.0, 0.0]);
+    assert_eq!(radii[1].x, [8.0, 8.0, 0.0, 0.0]);
+    // Lados de cores diferentes com cantos: `Border` com raios.
+    let border = t.items.iter().find_map(|i| match i {
+        DisplayItem::Border { radii, colors, .. } => Some((*radii, *colors)),
+        _ => None,
+    });
+    let (r, c) = border.expect("borda");
+    assert_eq!(r.x[0], 8.0);
+    assert_eq!(c[1], Color::rgb(0, 128, 0));
+}
+
+#[test]
+fn rounded_overflow_clips_content_in_a_layer() {
+    let css = "body{margin:0} .c{width:100px; height:50px; overflow:hidden; border-radius:12px} \
+               .full{height:50px; background:blue} .mid{margin:20px; height:10px; background:blue}";
+    // Conteúdo chega aos cantos: camada com recorte arredondado.
+    let t = lay("<div class=c><div class=full></div></div>", css, 400.0);
+    let l = layers(&t.items);
+    assert_eq!(l.len(), 1, "{:?}", t.items);
+    let (r, radii) = l[0].round_clip.expect("recorte arredondado");
+    assert_eq!(r, Rect::new(0.0, 0.0, 100.0, 50.0));
+    assert_eq!(radii.as_uniform(), Some(12.0));
+    // Conteúdo só no miolo: a camada some e fica o recorte retangular.
+    let t = lay("<div class=c><div class=mid></div></div>", css, 400.0);
+    assert!(layers(&t.items).is_empty(), "{:?}", t.items);
+}
+
+#[test]
+fn script_built_tree_paints_parent_background_under_children() {
+    // Como no React: os filhos são criados (ids menores) antes do pai. A
+    // ordem de pintura segue a árvore, não os ids: o fundo da seção fica
+    // sob o conteúdo da camada de recorte arredondado.
+    let mut doc = rush_html::parse("<body></body>");
+    let body = doc.body().expect("body");
+    let glow = doc.create_element("div");
+    doc.set_attr(glow, "class", "glow");
+    let text = doc.create_element("div");
+    doc.set_attr(text, "class", "txt");
+    doc.append_text(text, "oi");
+    let sec = doc.create_element("section");
+    doc.set_attr(sec, "class", "sec");
+    doc.append(sec, glow);
+    doc.append(sec, text);
+    doc.append(body, sec);
+    assert!(glow.0 < sec.0 && text.0 < sec.0);
+    let css = "body{margin:0} .sec{position:relative; overflow:hidden; border-radius:24px;                background:rgb(1,2,3); height:100px}                .glow{position:absolute; left:-20px; top:-20px; width:80px; height:80px;                background:red} .txt{position:relative}";
+    let sheets = vec![parse_stylesheet(css)];
+    let ctx = StyleContext {
+        viewport_w: 400.0,
+        viewport_h: 600.0,
+        dark: false,
+    };
+    let st = compute_styles(&doc, &sheets, &ctx);
+    let t = layout(&doc, &st, 400.0, 600.0, &Fixed);
+    let bg = t
+        .items
+        .iter()
+        .position(
+            |i| matches!(i, DisplayItem::RoundRect { color, .. } if *color == Color::rgb(1, 2, 3)),
+        )
+        .expect("fundo da seção");
+    let layer = t
+        .items
+        .iter()
+        .position(|i| matches!(i, DisplayItem::PushLayer(l) if l.round_clip.is_some()))
+        .expect("camada de recorte");
+    assert!(bg < layer, "fundo depois do conteúdo: {:?}", t.items);
+}
+
+#[test]
+fn blend_mode_makes_a_layer_and_isolation_alone_does_not() {
+    let t = lay(
+        "<div class=i><div class=b></div></div>",
+        "body{margin:0} .i{isolation:isolate} .b{height:10px; background:red; mix-blend-mode:multiply}",
+        400.0,
+    );
+    let l = layers(&t.items);
+    assert_eq!(
+        l.len(),
+        2,
+        "grupo isolado + camada que mistura: {:?}",
+        t.items
+    );
+    assert_eq!(l[1].blend, Blend::Multiply);
+    let t = lay(
+        "<div class=i><div class=b></div></div>",
+        "body{margin:0} .i{isolation:isolate} .b{height:10px; background:red}",
+        400.0,
+    );
+    assert!(
+        layers(&t.items).is_empty(),
+        "isolation sem mistura não custa camada"
+    );
+}
+
+#[test]
+fn floats_shorten_lines_and_stack() {
+    // Linhas de 16px; o flutuante de 40px encurta as três primeiras.
+    let t = lay(
+        "<div class=f></div><div class=r></div>\
+         <p>aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj</p>",
+        "body{margin:0} p{margin:0} .f{float:left; width:50px; height:40px; background:red} \
+         .r{float:right; width:20px; height:10px; background:blue}",
+        170.0,
+    );
+    assert_eq!(
+        fills(&t, Color::rgb(255, 0, 0)),
+        [Rect::new(0.0, 0.0, 50.0, 40.0)]
+    );
+    assert_eq!(
+        fills(&t, Color::rgb(0, 0, 255)),
+        [Rect::new(150.0, 0.0, 20.0, 10.0)]
+    );
+    let tx = texts(&t);
+    // Primeira linha entre os dois flutuantes (100px = 12 caracteres).
+    assert_eq!((tx[0].0, tx[0].2.as_str()), (50.0, "aaaa bbbb"), "{tx:?}");
+    // Depois do azul a linha vai até a borda direita (120px = 15 caracteres).
+    assert_eq!(
+        (tx[1].0, tx[1].2.as_str()),
+        (50.0, "cccc dddd eeee"),
+        "{tx:?}"
+    );
+    // Abaixo do vermelho, largura toda (170px = 21 caracteres).
+    let last = tx.last().unwrap();
+    assert_eq!(last.0, 0.0, "{tx:?}");
+}
+
+#[test]
+fn clear_and_block_formatting_contexts() {
+    let css = "body{margin:0} .f{float:left; width:50px; height:40px; background:red} \
+               .c{clear:left; height:5px; background:green} \
+               .o{overflow:hidden; height:10px; background:blue} \
+               .w{display:flow-root; background:yellow}";
+    let t = lay("<div class=f></div><div class=c></div>", css, 200.0);
+    assert_eq!(fills(&t, Color::rgb(0, 128, 0))[0].y, 40.0, "clear desce");
+    // Raiz de BFC fica ao lado do flutuante, sem passar por baixo.
+    let t = lay("<div class=f></div><div class=o></div>", css, 200.0);
+    assert_eq!(
+        fills(&t, Color::rgb(0, 0, 255)),
+        [Rect::new(50.0, 0.0, 150.0, 10.0)]
+    );
+    // flow-root contém o flutuante: altura 40.
+    let t = lay("<div class=w><div class=f></div></div>", css, 200.0);
+    assert_eq!(fills(&t, Color::rgb(255, 255, 0))[0].h, 40.0);
+}
+
+#[test]
+fn floats_count_in_intrinsic_width() {
+    // Contêiner inline-block com um flutuante e texto: max-content soma os dois.
+    let t = lay(
+        "<div class=ib><div class=f></div>abcd</div>",
+        "body{margin:0} .ib{display:inline-block; background:blue} \
+         .f{float:left; width:30px; height:10px}",
+        400.0,
+    );
+    assert_eq!(fills(&t, Color::rgb(0, 0, 255))[0].w, 30.0 + 32.0);
+}
+
+#[test]
+fn links_follow_transforms() {
+    let t = lay(
+        "<a href=/x></a>",
+        "body{margin:0} a{display:block; width:100px; height:20px; transform:rotate(90deg)}",
+        400.0,
+    );
+    let r = t.links[0].rect;
+    assert!(
+        (r.w - 20.0).abs() < 0.01 && (r.h - 100.0).abs() < 0.01,
+        "{r:?}"
+    );
+    assert!(
+        (r.x - 40.0).abs() < 0.01 && (r.y + 40.0).abs() < 0.01,
+        "{r:?}"
+    );
+}
+
+#[test]
+fn max_content_keeps_space_between_text_nodes() {
+    // "Série <!-- -->1" (React): dois nós de texto; o espaço entre eles conta
+    // na largura intrínseca e o item flex não quebra linha.
+    let t = lay(
+        "<div class=f><span>ab <!-- -->1</span><span>x</span></div>",
+        "body{margin:0} .f{display:flex; justify-content:space-between; width:200px}",
+        400.0,
+    );
+    let tx = texts(&t);
+    assert_eq!(tx[0].2, "ab 1", "{tx:?}");
+    assert_eq!(tx[0].1, tx[1].1, "mesma linha: {tx:?}");
 }

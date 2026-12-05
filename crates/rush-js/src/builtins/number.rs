@@ -54,7 +54,11 @@ fn number_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let n = if args.is_empty() {
         0.0
     } else {
-        rt.to_number(args[0])?
+        // ToNumeric: BigInt vira Number (com arredondamento).
+        match rt.to_numeric(args[0])? {
+            Value::BigInt(b) => rt.heap.big(b).to_f64(),
+            v => rt.to_number(v)?,
+        }
     };
     let nt = rt.native_new_target;
     if nt.is_undefined() {
@@ -136,38 +140,10 @@ fn to_string(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     Ok(rt.str_value(&s))
 }
 
-/// `toLocaleString` no formato en-US (agrupamento de milhar, até 3 casas).
-fn to_locale_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+/// `toLocaleString` via `Intl.NumberFormat` (en-US e pt-BR).
+fn to_locale_string(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let n = this_number(rt, this, "toLocaleString")?;
-    if !n.is_finite() {
-        let s = if n.is_nan() {
-            "NaN"
-        } else if n > 0.0 {
-            "∞"
-        } else {
-            "-∞"
-        };
-        return Ok(rt.str_value(s));
-    }
-    let fixed = numconv::to_fixed(n.abs(), 3);
-    let (ip, fp) = fixed.split_once('.').unwrap_or((&fixed, ""));
-    let fp = fp.trim_end_matches('0');
-    let mut grouped = String::new();
-    for (i, c) in ip.chars().enumerate() {
-        if i > 0 && (ip.len() - i) % 3 == 0 {
-            grouped.push(',');
-        }
-        grouped.push(c);
-    }
-    let mut s = String::new();
-    if n < 0.0 && (grouped != "0" || !fp.is_empty()) {
-        s.push('-');
-    }
-    s.push_str(&grouped);
-    if !fp.is_empty() {
-        s.push('.');
-        s.push_str(fp);
-    }
+    let s = super::intl::format_number_with(rt, n, arg(args, 0), arg(args, 1))?;
     Ok(rt.str_value(&s))
 }
 

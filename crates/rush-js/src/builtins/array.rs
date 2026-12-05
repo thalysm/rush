@@ -24,6 +24,7 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, c, "isArray", is_array, 1);
     method(rt, c, "of", of, 0);
     method(rt, c, "from", from, 1);
+    method(rt, c, "fromAsync", from_async, 1);
 
     method(rt, ap, "push", push, 1);
     method(rt, ap, "pop", pop, 0);
@@ -34,7 +35,7 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, ap, "concat", concat, 1);
     method(rt, ap, "join", join, 1);
     method(rt, ap, "toString", to_string, 0);
-    method(rt, ap, "toLocaleString", join, 0);
+    method(rt, ap, "toLocaleString", to_locale_string, 0);
     method(rt, ap, "indexOf", index_of, 1);
     method(rt, ap, "lastIndexOf", last_index_of, 1);
     method(rt, ap, "includes", includes, 1);
@@ -56,6 +57,36 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, ap, "flatMap", flat_map, 1);
     method(rt, ap, "at", at, 1);
     method(rt, ap, "copyWithin", copy_within, 2);
+    method(rt, ap, "toReversed", to_reversed, 0);
+    method(rt, ap, "toSorted", to_sorted, 1);
+    method(rt, ap, "toSpliced", to_spliced, 2);
+    method(rt, ap, "with", with, 2);
+
+    // Array.prototype[@@unscopables]: nomes escondidos de `with`.
+    let u = super::new_plain(rt, None);
+    for name in [
+        "at",
+        "copyWithin",
+        "entries",
+        "fill",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "flat",
+        "flatMap",
+        "includes",
+        "keys",
+        "toReversed",
+        "toSorted",
+        "toSpliced",
+        "values",
+    ] {
+        let k = super::key(rt, name);
+        rt.define_data(u, k, Value::Bool(true), crate::heap::DEFAULT_ATTRS);
+    }
+    let uk = Key::Sym(rt.syms.unscopables);
+    rt.define_data(ap, uk, Value::Object(u), crate::heap::CONFIGURABLE);
     method(rt, ap, "keys", keys, 0);
     method(rt, ap, "entries", entries, 0);
     let values_fn = method(rt, ap, "values", values, 0);
@@ -182,15 +213,12 @@ fn array_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         args.to_vec()
     };
     let mut o = Object::new(proto, ObjKind::Array);
-    o.elements = items;
+    o.elements = items.into();
     Ok(Value::Object(rt.alloc_obj(o)))
 }
 
 fn is_array(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    Ok(Value::Bool(match arg(args, 0) {
-        Value::Object(o) => rt.heap.obj(o).is_array(),
-        _ => false,
-    }))
+    Ok(Value::Bool(rt.is_array_r(arg(args, 0))?))
 }
 
 fn of(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
@@ -437,7 +465,7 @@ fn is_spreadable(rt: &mut Runtime, v: Value) -> Result<bool, Value> {
     if !s.is_undefined() {
         return Ok(rt.to_boolean(s));
     }
-    Ok(rt.heap.obj(o).is_array())
+    rt.is_array_r(Value::Object(o))
 }
 
 fn concat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
@@ -1017,4 +1045,187 @@ fn values(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
 fn entries(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let o = this_obj(rt, this)?;
     Ok(rt.new_array_iter(Value::Object(o), IterKind::Entries))
+}
+
+// ------------------------------------------------- métodos que copiam
+
+/// Cópia densa (buracos viram `undefined`) dos `n` primeiros elementos.
+fn dense_copy(rt: &mut Runtime, o: ObjRef, n: usize) -> Result<Vec<Value>, Value> {
+    check_len(rt, n)?;
+    if rt.heap.obj(o).is_array() && rt.heap.obj(o).elements.len() == n {
+        let els = &rt.heap.obj(o).elements;
+        if els.iter().all(|v| !v.is_empty()) {
+            return Ok(els.to_vec());
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(get_index(rt, Value::Object(o), i)?);
+    }
+    Ok(out)
+}
+
+fn to_reversed(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    let mut v = dense_copy(rt, o, n)?;
+    v.reverse();
+    Ok(Value::Object(new_array(rt, v)))
+}
+
+fn to_sorted(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let cmpf = arg(args, 0);
+    if !cmpf.is_undefined() && !rt.is_callable(cmpf) {
+        return Err(rt.type_error("The comparison function must be either a function or undefined"));
+    }
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    let v = dense_copy(rt, o, n)?;
+    let a = new_array(rt, v);
+    sort(rt, Value::Object(a), args)
+}
+
+fn to_spliced(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    let start = relative_index(rt, arg(args, 0), n, 0)?;
+    let skip = if args.is_empty() {
+        0
+    } else if args.len() == 1 {
+        n - start
+    } else {
+        let d = rt.to_integer(args[1])?;
+        (d.max(0.0) as usize).min(n - start)
+    };
+    let items = if args.len() > 2 { &args[2..] } else { &[] };
+    let new_len = n - skip + items.len();
+    check_len(rt, new_len)?;
+    let mut out = Vec::with_capacity(new_len);
+    for i in 0..start {
+        out.push(get_index(rt, Value::Object(o), i)?);
+    }
+    out.extend_from_slice(items);
+    for i in start + skip..n {
+        out.push(get_index(rt, Value::Object(o), i)?);
+    }
+    Ok(Value::Object(new_array(rt, out)))
+}
+
+fn with(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    let rel = rt.to_integer(arg(args, 0))?;
+    let idx = if rel < 0.0 { n as f64 + rel } else { rel };
+    if idx < 0.0 || idx >= n as f64 {
+        return Err(rt.range_error("Invalid index"));
+    }
+    let mut v = dense_copy(rt, o, n)?;
+    v[idx as usize] = arg(args, 1);
+    Ok(Value::Object(new_array(rt, v)))
+}
+
+// ------------------------------------------------------- Array.fromAsync
+
+/// Corpo de `Array.fromAsync` em JS: depende de `await` em laço, que é
+/// trivial no próprio motor e trabalhoso como nativo. Compilado só na
+/// primeira chamada; os intrínsecos usados são capturados nesse momento.
+const FROM_ASYNC_SRC: &str = r#"(function () {
+  'use strict';
+  const dp = Object.defineProperty, TE = TypeError, aSym = Symbol.asyncIterator,
+    iSym = Symbol.iterator, ArrayC = Array;
+  const put = (A, k, v) => dp(A, k, { value: v, writable: true, enumerable: true, configurable: true });
+  return async function fromAsync(items, mapfn, thisArg) {
+    const C = this;
+    if (mapfn !== undefined && typeof mapfn !== 'function') throw new TE(String(mapfn) + ' is not a function');
+    const isCtor = typeof C === 'function' && C.prototype !== undefined;
+    const make = (n) => isCtor ? (n === undefined ? new C() : new C(n)) : (n === undefined ? [] : new ArrayC(n));
+    if (items == null) throw new TE('Array.fromAsync requires an array-like or iterable');
+    const ai = items[aSym];
+    const si = ai == null ? items[iSym] : undefined;
+    let k = 0;
+    if (ai != null || si != null) {
+      const isAsync = ai != null;
+      const it = isAsync ? ai.call(items) : si.call(items);
+      if (Object(it) !== it) throw new TE('Result of the Symbol.iterator method is not an object');
+      const next = it.next;
+      const A = make();
+      for (;;) {
+        let r = next.call(it);
+        if (isAsync) r = await r;
+        if (Object(r) !== r) throw new TE('Iterator result ' + String(r) + ' is not an object');
+        if (r.done) { A.length = k; return A; }
+        let v = r.value;
+        try {
+          if (!isAsync) v = await v;
+          if (mapfn !== undefined) v = await mapfn.call(thisArg, v, k);
+          put(A, k, v);
+        } catch (e) {
+          const ret = it.return;
+          if (typeof ret === 'function') {
+            try { const x = ret.call(it); if (isAsync) await x; } catch (_) {}
+          }
+          throw e;
+        }
+        k++;
+      }
+    }
+    const src = Object(items);
+    let len = Math.trunc(Number(src.length)) || 0;
+    len = Math.min(Math.max(len, 0), 9007199254740991);
+    const A = make(len);
+    for (; k < len; k++) {
+      let v = await src[k];
+      if (mapfn !== undefined) v = await mapfn.call(thisArg, v, k);
+      put(A, k, v);
+    }
+    A.length = len;
+    return A;
+  };
+})()"#;
+
+fn from_async(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let Some(callee) = rt.native_callee else {
+        return Ok(Value::Undefined);
+    };
+    let cached = match &rt.heap.obj(callee).kind {
+        crate::heap::ObjKind::Native(n) => n.data,
+        _ => Value::Undefined,
+    };
+    let f = if cached.is_undefined() {
+        let code = rt.compile_script(FROM_ASYNC_SRC, "Array.fromAsync")?;
+        let f = rt.run_code(code)?;
+        if let crate::heap::ObjKind::Native(n) = &mut rt.heap.obj_mut(callee).kind {
+            n.data = f;
+        }
+        f
+    } else {
+        cached
+    };
+    rt.call_function(f, this, args)
+}
+
+/// `Array.prototype.toLocaleString`: `toLocaleString(locales, options)` de
+/// cada elemento, separados por vírgula.
+fn to_locale_string(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    let k = super::key(rt, "toLocaleString");
+    let mut out: Vec<u16> = Vec::new();
+    for i in 0..n {
+        if i > 0 {
+            out.push(b',' as u16);
+        }
+        let e = get_index(rt, Value::Object(o), i)?;
+        if e.is_nullish() {
+            continue;
+        }
+        let f = rt.get_prop(e, k)?;
+        if !rt.is_callable(f) {
+            return Err(rt.type_error("toLocaleString is not a function"));
+        }
+        let r = rt.call_function(f, e, &[arg(args, 0), arg(args, 1)])?;
+        let s = rt.to_string(r)?;
+        out.extend(rt.heap.str(s).to_units());
+    }
+    Ok(rt.units_value(out))
 }

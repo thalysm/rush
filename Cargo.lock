@@ -1613,6 +1613,7 @@ dependencies = [
  "rush-net",
  "rush-paint",
  "rush-text",
+ "rush-webapi",
  "softbuffer",
  "winit",
 ]
@@ -1690,6 +1691,7 @@ dependencies = [
 name = "rush-net"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "rush-engine",
  "ureq",
  "url",
@@ -1729,6 +1731,20 @@ dependencies = [
  "fontdue",
  "rush-font",
  "rush-gfx",
+]
+
+[[package]]
+name = "rush-webapi"
+version = "0.1.0"
+dependencies = [
+ "rush-css",
+ "rush-dom",
+ "rush-engine",
+ "rush-gfx",
+ "rush-html",
+ "rush-js",
+ "rush-layout",
+ "rush-style",
 ]
 
 [[package]]

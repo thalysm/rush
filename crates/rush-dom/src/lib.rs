@@ -3,6 +3,21 @@
 //! Todos os nós vivem num único `Vec<Node>` e se referenciam por `NodeId(u32)`.
 //! Isso evita uma alocação por nó, contagem de referência e ciclos, mantém a
 //! árvore contígua na memória (bom para cache) e torna o documento `Send`.
+//!
+//! ## Mutação
+//!
+//! O DOM é mutável (scripts): inserir antes, destacar, trocar, atributos e
+//! texto. Cada mutação avança a [`Document::epoch`], que o motor compara para
+//! saber se precisa recalcular estilo e layout.
+//!
+//! Nós removidos continuam na arena (destacados), porque o JS pode guardar
+//! referências e reinseri-los. Quem embute o documento chama
+//! [`Document::free_subtree`] quando sabe que nada mais aponta para uma
+//! subárvore destacada; os índices voltam para uma lista livre e são
+//! reaproveitados por [`Document::create`]. Não há geração no `NodeId`
+//! (mudaria todos os crates que o usam como índice): a garantia de que um
+//! índice liberado não está mais em uso é de quem libera (o `rush-webapi` só
+//! libera subárvores sem nenhum objeto JS vivo).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
@@ -82,6 +97,23 @@ pub struct Document {
     /// Documento sem `<!DOCTYPE html>`: páginas antigas esperam o "modo de
     /// compatibilidade" (quirks), que muda alguns padrões de CSS.
     pub quirks: bool,
+    /// Índices liberados, reaproveitados por `create`.
+    free: Vec<NodeId>,
+    /// Contador de mutações (ver [`Document::epoch`]).
+    epoch: u64,
+}
+
+impl Node {
+    fn new(data: NodeData) -> Node {
+        Node {
+            data,
+            parent: None,
+            first_child: None,
+            last_child: None,
+            prev_sibling: None,
+            next_sibling: None,
+        }
+    }
 }
 
 impl Default for Document {
@@ -92,26 +124,67 @@ impl Default for Document {
 
 impl Document {
     pub fn new() -> Self {
-        let root = Node {
-            data: NodeData::Document,
-            parent: None,
-            first_child: None,
-            last_child: None,
-            prev_sibling: None,
-            next_sibling: None,
-        };
         Self {
-            nodes: vec![root],
+            nodes: vec![Node::new(NodeData::Document)],
             quirks: false,
+            free: Vec::new(),
+            epoch: 0,
         }
     }
 
+    /// Tamanho da arena (inclui nós destacados e livres): limite dos índices.
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.nodes.len() <= 1
+    }
+
+    /// Nós na lista livre (slots à espera de reúso).
+    pub fn free_ids(&self) -> &[NodeId] {
+        &self.free
+    }
+
+    /// Nós em uso (arena menos os livres).
+    pub fn live_nodes(&self) -> usize {
+        self.nodes.len() - self.free.len()
+    }
+
+    /// Contador de mutações: muda a cada alteração da árvore, de atributos
+    /// ou de texto. Quem guarda estilo/layout compara para saber se ficou
+    /// velho.
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Marca o documento como alterado (ex.: folha de estilo trocada).
+    #[inline]
+    pub fn touch(&mut self) {
+        self.epoch += 1;
+    }
+
+    /// Memória aproximada da arena, em bytes.
+    pub fn heap_bytes(&self) -> usize {
+        let mut n = self.nodes.capacity() * std::mem::size_of::<Node>()
+            + self.free.capacity() * std::mem::size_of::<NodeId>();
+        for node in &self.nodes {
+            n += match &node.data {
+                NodeData::Element(e) => {
+                    e.tag.len()
+                        + e.attrs.capacity() * std::mem::size_of::<Attr>()
+                        + e.attrs
+                            .iter()
+                            .map(|a| a.name.len() + a.value.len())
+                            .sum::<usize>()
+                }
+                NodeData::Text(t) => t.capacity(),
+                NodeData::Comment(t) | NodeData::Doctype(t) => t.len(),
+                NodeData::Document => 0,
+            };
+        }
+        n
     }
 
     #[inline]
@@ -131,7 +204,9 @@ impl Document {
         }
     }
 
+    /// Acesso mutável a um elemento (conta como mutação).
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut ElementData> {
+        self.epoch += 1;
         match &mut self.nodes[id.index()].data {
             NodeData::Element(e) => Some(e),
             _ => None,
@@ -146,16 +221,14 @@ impl Document {
         self.tag(id) == Some(tag)
     }
 
+    /// Cria um nó destacado (sem pai). Reaproveita índices liberados.
     pub fn create(&mut self, data: NodeData) -> NodeId {
+        if let Some(id) = self.free.pop() {
+            self.nodes[id.index()] = Node::new(data);
+            return id;
+        }
         let id = NodeId(u32::try_from(self.nodes.len()).expect("documento grande demais"));
-        self.nodes.push(Node {
-            data,
-            parent: None,
-            first_child: None,
-            last_child: None,
-            prev_sibling: None,
-            next_sibling: None,
-        });
+        self.nodes.push(Node::new(data));
         id
     }
 
@@ -166,18 +239,30 @@ impl Document {
     /// Anexa `child` (ainda sem pai) como último filho de `parent`.
     pub fn append(&mut self, parent: NodeId, child: NodeId) {
         debug_assert!(self.nodes[child.index()].parent.is_none());
-        let last = self.nodes[parent.index()].last_child;
+        self.link(parent, child, None);
+    }
+
+    /// Liga `child` (sem pai) a `parent`, antes de `before` (ou no fim).
+    fn link(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
+        self.epoch += 1;
+        let prev = match before {
+            Some(b) => self.nodes[b.index()].prev_sibling,
+            None => self.nodes[parent.index()].last_child,
+        };
         {
             let c = &mut self.nodes[child.index()];
             c.parent = Some(parent);
-            c.prev_sibling = last;
-            c.next_sibling = None;
+            c.prev_sibling = prev;
+            c.next_sibling = before;
         }
-        match last {
-            Some(l) => self.nodes[l.index()].next_sibling = Some(child),
+        match prev {
+            Some(p) => self.nodes[p.index()].next_sibling = Some(child),
             None => self.nodes[parent.index()].first_child = Some(child),
         }
-        self.nodes[parent.index()].last_child = Some(child);
+        match before {
+            Some(b) => self.nodes[b.index()].prev_sibling = Some(child),
+            None => self.nodes[parent.index()].last_child = Some(child),
+        }
     }
 
     /// Anexa texto, fundindo com um nó de texto anterior adjacente.
@@ -188,6 +273,7 @@ impl Document {
         if let Some(last) = self.nodes[parent.index()].last_child {
             if let NodeData::Text(t) = &mut self.nodes[last.index()].data {
                 t.push_str(text);
+                self.epoch += 1;
                 return;
             }
         }
@@ -195,8 +281,207 @@ impl Document {
         self.append(parent, id);
     }
 
+    /// Insere `child` em `parent` antes de `before` (`None` = no fim). Se
+    /// `child` já tem pai, é movido. `before` precisa ser filho de `parent`.
+    /// Não verifica ciclos: quem chama garante que `child` não é ancestral
+    /// de `parent` (ver [`Document::contains`]).
+    pub fn insert_before(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
+        if before == Some(child) {
+            return;
+        }
+        debug_assert!(before.map_or(true, |b| self.nodes[b.index()].parent == Some(parent)));
+        self.detach(child);
+        self.link(parent, child, before);
+    }
+
+    /// Tira `id` do pai (a subárvore continua intacta e reutilizável).
+    pub fn detach(&mut self, id: NodeId) {
+        let Some(parent) = self.nodes[id.index()].parent else {
+            return;
+        };
+        self.epoch += 1;
+        let (prev, next) = {
+            let n = &self.nodes[id.index()];
+            (n.prev_sibling, n.next_sibling)
+        };
+        match prev {
+            Some(p) => self.nodes[p.index()].next_sibling = next,
+            None => self.nodes[parent.index()].first_child = next,
+        }
+        match next {
+            Some(n) => self.nodes[n.index()].prev_sibling = prev,
+            None => self.nodes[parent.index()].last_child = prev,
+        }
+        let n = &mut self.nodes[id.index()];
+        n.parent = None;
+        n.prev_sibling = None;
+        n.next_sibling = None;
+    }
+
+    /// Troca `old` (filho de algum nó) por `new` na mesma posição.
+    pub fn replace(&mut self, old: NodeId, new: NodeId) {
+        if old == new {
+            return;
+        }
+        let Some(parent) = self.nodes[old.index()].parent else {
+            return;
+        };
+        self.detach(new);
+        let next = self.nodes[old.index()].next_sibling;
+        self.detach(old);
+        self.link(parent, new, next);
+    }
+
+    /// Destaca todos os filhos de `id` e os devolve em ordem.
+    pub fn take_children(&mut self, id: NodeId) -> Vec<NodeId> {
+        let kids: Vec<NodeId> = self.children(id).collect();
+        for &k in &kids {
+            self.detach(k);
+        }
+        kids
+    }
+
+    /// Libera uma subárvore destacada: os índices voltam para a lista livre.
+    /// Quem chama garante que nada mais guarda esses `NodeId`.
+    pub fn free_subtree(&mut self, id: NodeId) {
+        if id == NodeId::ROOT {
+            return;
+        }
+        self.detach(id);
+        let mut stack = vec![id];
+        while let Some(n) = stack.pop() {
+            stack.extend(self.children(n));
+            self.nodes[n.index()] = Node::new(NodeData::Comment("".into()));
+            self.free.push(n);
+        }
+    }
+
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         self.nodes[id.index()].parent
+    }
+
+    pub fn first_child(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id.index()].first_child
+    }
+
+    pub fn last_child(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id.index()].last_child
+    }
+
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id.index()].next_sibling
+    }
+
+    pub fn prev_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id.index()].prev_sibling
+    }
+
+    /// `a` é `b` ou ancestral de `b` (`Node.contains`).
+    pub fn contains(&self, a: NodeId, b: NodeId) -> bool {
+        let mut cur = Some(b);
+        while let Some(c) = cur {
+            if c == a {
+                return true;
+            }
+            cur = self.nodes[c.index()].parent;
+        }
+        false
+    }
+
+    /// Raiz da árvore de `id` (o documento, se conectado).
+    pub fn root_of(&self, id: NodeId) -> NodeId {
+        let mut cur = id;
+        while let Some(p) = self.nodes[cur.index()].parent {
+            cur = p;
+        }
+        cur
+    }
+
+    /// Está ligado ao documento (`Node.isConnected`).
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        self.root_of(id) == NodeId::ROOT
+    }
+
+    /// Define (ou troca) um atributo. O nome deve vir em minúsculas para
+    /// elementos HTML.
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+        let NodeData::Element(e) = &mut self.nodes[id.index()].data else {
+            return;
+        };
+        match e.attrs.iter_mut().find(|a| &*a.name == name) {
+            Some(a) => {
+                if &*a.value == value {
+                    return;
+                }
+                a.value = value.into();
+            }
+            None => e.attrs.push(Attr {
+                name: name.into(),
+                value: value.into(),
+            }),
+        }
+        self.epoch += 1;
+    }
+
+    /// Remove um atributo; devolve se existia.
+    pub fn remove_attr(&mut self, id: NodeId, name: &str) -> bool {
+        let NodeData::Element(e) = &mut self.nodes[id.index()].data else {
+            return false;
+        };
+        let Some(i) = e.attrs.iter().position(|a| &*a.name == name) else {
+            return false;
+        };
+        e.attrs.remove(i);
+        self.epoch += 1;
+        true
+    }
+
+    /// Troca o texto de um nó de texto ou comentário.
+    pub fn set_text(&mut self, id: NodeId, text: &str) {
+        match &mut self.nodes[id.index()].data {
+            NodeData::Text(t) => {
+                if t != text {
+                    t.clear();
+                    t.push_str(text);
+                    self.epoch += 1;
+                }
+            }
+            NodeData::Comment(c) => *c = text.into(),
+            _ => {}
+        }
+    }
+
+    /// Copia `id` (e, se `deep`, os descendentes) como nova subárvore
+    /// destacada.
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let data = self.nodes[id.index()].data.clone();
+        let copy = self.create(data);
+        if deep {
+            let kids: Vec<NodeId> = self.children(id).collect();
+            for k in kids {
+                let c = self.clone_node(k, true);
+                self.link(copy, c, None);
+            }
+        }
+        copy
+    }
+
+    /// Copia os filhos de `src_parent` de outro documento (ex.: resultado de
+    /// um parse de fragmento) para este, como nós destacados.
+    pub fn import_children(&mut self, src: &Document, src_parent: NodeId) -> Vec<NodeId> {
+        src.children(src_parent)
+            .map(|c| self.import_node(src, c))
+            .collect()
+    }
+
+    /// Copia um nó (e os descendentes) de outro documento.
+    pub fn import_node(&mut self, src: &Document, node: NodeId) -> NodeId {
+        let copy = self.create(src.data(node).clone());
+        for c in src.children(node) {
+            let k = self.import_node(src, c);
+            self.link(copy, k, None);
+        }
+        copy
     }
 
     pub fn children(&self, id: NodeId) -> Children<'_> {
@@ -353,6 +638,119 @@ mod tests {
         assert_eq!(d.text_content(html), "olá mundo!");
         assert_eq!(d.descendants(NodeId::ROOT).count(), 5);
         assert_eq!(d.prev_element_sibling(p), None);
+    }
+
+    fn kids(d: &Document, id: NodeId) -> Vec<NodeId> {
+        d.children(id).collect()
+    }
+
+    /// Confere os elos de irmãos/pai nos dois sentidos.
+    fn check_links(d: &Document, parent: NodeId) {
+        let k = kids(d, parent);
+        assert_eq!(d.first_child(parent), k.first().copied());
+        assert_eq!(d.last_child(parent), k.last().copied());
+        for (i, &c) in k.iter().enumerate() {
+            assert_eq!(d.parent(c), Some(parent));
+            assert_eq!(d.prev_sibling(c), i.checked_sub(1).map(|j| k[j]));
+            assert_eq!(d.next_sibling(c), k.get(i + 1).copied());
+        }
+    }
+
+    #[test]
+    fn insert_before_detach_replace() {
+        let mut d = Document::new();
+        let root = d.create_element("div");
+        d.append(NodeId::ROOT, root);
+        let a = d.create_element("a");
+        let b = d.create_element("b");
+        let c = d.create_element("c");
+        d.insert_before(root, b, None);
+        d.insert_before(root, a, Some(b));
+        d.insert_before(root, c, None);
+        assert_eq!(kids(&d, root), [a, b, c]);
+        check_links(&d, root);
+
+        // Mover um nó que já tem pai.
+        d.insert_before(root, c, Some(a));
+        assert_eq!(kids(&d, root), [c, a, b]);
+        check_links(&d, root);
+
+        d.detach(a);
+        assert_eq!(kids(&d, root), [c, b]);
+        assert_eq!(d.parent(a), None);
+        check_links(&d, root);
+
+        d.replace(b, a);
+        assert_eq!(kids(&d, root), [c, a]);
+        assert!(!d.is_connected(b) && d.is_connected(a));
+        check_links(&d, root);
+
+        assert!(d.contains(root, a) && !d.contains(a, root));
+        let taken = d.take_children(root);
+        assert_eq!(taken, [c, a]);
+        assert_eq!(d.first_child(root), None);
+    }
+
+    #[test]
+    fn epoch_changes_on_mutation() {
+        let mut d = Document::new();
+        let e = d.create_element("p");
+        d.append(NodeId::ROOT, e);
+        let t0 = d.epoch();
+        d.set_attr(e, "class", "x");
+        assert!(d.epoch() > t0);
+        let t1 = d.epoch();
+        d.set_attr(e, "class", "x");
+        assert_eq!(d.epoch(), t1, "mesmo valor não conta");
+        assert!(d.remove_attr(e, "class"));
+        assert!(!d.remove_attr(e, "class"));
+        assert!(d.epoch() > t1);
+        d.append_text(e, "oi");
+        let tx = d.first_child(e).unwrap();
+        let t2 = d.epoch();
+        d.set_text(tx, "tchau");
+        assert!(d.epoch() > t2);
+        assert_eq!(d.text_content(e), "tchau");
+    }
+
+    #[test]
+    fn free_list_reuses_ids() {
+        let mut d = Document::new();
+        let div = d.create_element("div");
+        d.append(NodeId::ROOT, div);
+        let sub = d.create_element("ul");
+        d.append(div, sub);
+        let li = d.create_element("li");
+        d.append(sub, li);
+        let len = d.len();
+        d.free_subtree(sub);
+        assert_eq!(d.live_nodes(), len - 2);
+        assert_eq!(d.first_child(div), None);
+        let x = d.create_element("x");
+        let y = d.create_element("y");
+        assert!([sub, li].contains(&x) && [sub, li].contains(&y));
+        assert_eq!(d.len(), len, "sem crescer a arena");
+        assert_eq!(d.tag(x), Some("x"));
+        assert_eq!(d.parent(x), None);
+    }
+
+    #[test]
+    fn clone_and_import() {
+        let mut d = Document::new();
+        let p = d.create_element("p");
+        d.set_attr(p, "id", "a");
+        d.append_text(p, "texto");
+        let q = d.clone_node(p, true);
+        assert_ne!(p, q);
+        assert_eq!(d.element(q).unwrap().id(), Some("a"));
+        assert_eq!(d.text_content(q), "texto");
+        let shallow = d.clone_node(p, false);
+        assert_eq!(d.first_child(shallow), None);
+
+        let mut other = Document::new();
+        let imported = other.import_children(&d, p);
+        assert_eq!(imported.len(), 1);
+        assert_eq!(other.text_content(imported[0]), "texto");
     }
 
     #[test]

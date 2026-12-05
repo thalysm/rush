@@ -29,8 +29,13 @@ Fases do plano original, com o estado atual.
 - [x] Bytecode (ops de 8 bytes, caches inline), VM de registradores/pilha,
   closures, classes, exceções com pilha, heap em arena com *shapes* e
   coletor mark-sweep; os 249 bundles dos dois sites compilam.
-- [ ] Biblioteca padrão, RegExp, Promise e async.
-- [ ] DOM, eventos e Web APIs; layout incremental.
+- [x] Biblioteca padrão, RegExp próprio, Promise, async, geradores, módulos ES,
+  Proxy, BigInt, Intl (en-US, pt-BR); 221/221 casos do subconjunto do test262.
+- [x] DOM, eventos e Web APIs (`rush-webapi`, ADR 0011): tikritica (React) e
+  atlastreino (Next.js) rodam sem erros com `--js` / `RUSH_JS=1`.
+- [ ] Ligar o JS por padrão depois do isolamento por processo (ADR 0005).
+- [ ] Memória do JS: tikritica ainda usa ~68 MB de heap; NaN-boxing de `Value`.
+- [ ] `background-clip: text`, HTTP/2, `ReadableStream`.
 
 ## Fidelidade visual (meta: igual ao Chrome e ao Firefox)
 
@@ -43,7 +48,9 @@ Fases do plano original, com o estado atual.
   métricas da fonte; linhas `auto` da grade esticam até a altura do contêiner.
 - [ ] Moldagem de texto (ligaduras, `font-feature-settings`), raio por canto,
   `mix-blend-mode`, perspectiva 3D.
-- [ ] Transições e animações CSS.
+- [x] Transições e animações CSS, `:hover` incremental, rolagem suave e
+  pintura incremental, cache de camadas, `mask-image` (ADRs 0006, 0010).
+- [x] Rede: todos os métodos, CORS, cookies em disco, cache HTTP (ADR 0012).
 - [ ] Rolagem suave e pintura incremental (ADR 0006).
 - [ ] Comparação automática de capturas contra um navegador de referência.
 

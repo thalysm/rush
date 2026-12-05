@@ -4,6 +4,8 @@
 mod app;
 mod headless;
 mod internal;
+mod js;
+mod raster;
 mod ui;
 mod webfonts;
 
@@ -56,6 +58,11 @@ pub fn fatal(msg: &str) {
 
 fn main() {
     install_crash_log();
+    // `prefers-reduced-motion: reduce` (desligado por padrão): sem rolagem
+    // suave, e as páginas veem a preferência nas media queries.
+    if std::env::var_os("RUSH_REDUCED_MOTION").is_some_and(|v| v != "0") {
+        rush_engine::set_prefers_reduced_motion(true);
+    }
     let start_url = std::env::args()
         .nth(1)
         .map(|a| rush_core::resolve_input(&a))
@@ -68,9 +75,16 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let loader = internal::AppLoader {
-        net: rush_net::NetLoader::new(),
-    };
+    let loader = internal::AppLoader::shared();
+    // Na saída, os cookies do perfil vão para o disco (o cache já grava
+    // cada resposta).
+    struct FlushOnExit(rush_net::NetLoader);
+    impl Drop for FlushOnExit {
+        fn drop(&mut self) {
+            self.0.flush();
+        }
+    }
+    let _flush = FlushOnExit(loader.net.clone());
 
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--shot") {
@@ -78,6 +92,26 @@ fn main() {
             Ok(report) => println!("{report}"),
             Err(e) => {
                 fatal(&format!("rush --shot: {e}"));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--bench-anim") {
+        match headless::bench_anim(&args[2..], &fonts, &loader) {
+            Ok(report) => println!("{report}"),
+            Err(e) => {
+                fatal(&format!("rush --bench-anim: {e}"));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--bench-scroll") {
+        match headless::bench_scroll(&args[2..], &fonts, &loader) {
+            Ok(report) => println!("{report}"),
+            Err(e) => {
+                fatal(&format!("rush --bench-scroll: {e}"));
                 std::process::exit(1);
             }
         }

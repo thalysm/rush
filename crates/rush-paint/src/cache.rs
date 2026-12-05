@@ -1,0 +1,506 @@
+//! Cache de bitmaps de pintura (ADR 0009/0010).
+//!
+//! Numa animação de transformação ou opacidade (ex. o "Ken Burns" do herói
+//! de tikritica.com) só a matriz da camada muda entre quadros: o conteúdo
+//! dela e o que fica por cima continuam iguais. Rasterizar tudo de novo a
+//! cada quadro custa dezenas de ms; aqui guardamos:
+//!
+//! - o buffer (já filtrado) de cada camada viva (`Layer::live`), achado pelo
+//!   dono e validado por um hash do conteúdo;
+//! - o buffer pré-multiplicado das sequências de itens pintadas por cima de
+//!   uma camada viva ("grupos"), validado pelo hash dos itens e da posição.
+//!
+//! O cache é por thread, limitado a [`BUDGET`] bytes (some o que ficou mais
+//! tempo sem uso) e esquece entradas paradas há mais de [`IDLE`].
+
+use std::cell::RefCell;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
+
+use rush_gfx::{
+    Affine, DisplayItem, Filter, Gradient, GradientKind, Image, Layer, Mask, MaskImage, Radii, Rect,
+};
+
+/// Teto de memória do cache.
+const BUDGET: usize = 64 << 20;
+/// Entradas sem uso por mais que isto são soltas.
+const IDLE: Duration = Duration::from_secs(3);
+
+/// Um bitmap guardado (pixels pré-multiplicados 0xAARRGGBB).
+pub(crate) struct Entry {
+    /// Identidade estável entre quadros (camada ou posição do grupo).
+    pub slot: u64,
+    /// Hash do conteúdo e dos parâmetros de rasterização.
+    pub key: u64,
+    pub px: Vec<u32>,
+    pub w: usize,
+    pub h: usize,
+    used: Instant,
+}
+
+impl Entry {
+    pub fn new(slot: u64) -> Entry {
+        Entry {
+            slot,
+            key: 0,
+            px: Vec::new(),
+            w: 0,
+            h: 0,
+            used: Instant::now(),
+        }
+    }
+
+    /// Prepara um buffer transparente de `w`×`h` para `key` (reaproveita a
+    /// alocação).
+    pub fn reset(&mut self, key: u64, w: usize, h: usize) {
+        self.key = key;
+        self.w = w;
+        self.h = h;
+        self.px.clear();
+        self.px.resize(w * h, 0);
+    }
+
+    fn bytes(&self) -> usize {
+        self.px.capacity() * 4
+    }
+}
+
+#[derive(Default)]
+struct Store {
+    entries: Vec<Entry>,
+}
+
+thread_local! {
+    static STORE: RefCell<Store> = RefCell::new(Store::default());
+}
+
+/// Retira a entrada de `slot` (devolva com [`put`]). Tirar em vez de
+/// emprestar deixa a pintura recursiva usar o cache enquanto isso.
+pub(crate) fn take(slot: u64) -> Option<Entry> {
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        let i = s.entries.iter().position(|e| e.slot == slot)?;
+        Some(s.entries.swap_remove(i))
+    })
+}
+
+/// Guarda (ou devolve) uma entrada e aplica os limites.
+pub(crate) fn put(mut e: Entry) {
+    e.used = Instant::now();
+    if e.bytes() > BUDGET / 2 {
+        return;
+    }
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.entries.push(e);
+        let mut total: usize = s.entries.iter().map(Entry::bytes).sum();
+        while total > BUDGET {
+            // A mais antiga (nunca a que acabou de entrar, que é a última).
+            let Some((i, _)) = s
+                .entries
+                .iter()
+                .enumerate()
+                .take(s.entries.len() - 1)
+                .min_by_key(|(_, e)| e.used)
+            else {
+                break;
+            };
+            total -= s.entries.swap_remove(i).bytes();
+        }
+    });
+}
+
+/// Solta entradas paradas há muito tempo (chamado a cada pintura).
+pub(crate) fn expire() {
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.entries.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        s.entries.retain(|e| now.duration_since(e.used) < IDLE);
+    });
+}
+
+/// Solta toda a memória do cache de bitmaps desta thread (janela escondida,
+/// aba sem página).
+pub fn release_cache() {
+    STORE.with(|s| s.borrow_mut().entries = Vec::new());
+}
+
+/// Bytes ocupados pelo cache de bitmaps desta thread.
+pub fn cache_bytes() -> usize {
+    STORE.with(|s| s.borrow().entries.iter().map(Entry::bytes).sum())
+}
+
+// ------------------------------------------------------------------ hash
+
+/// Hash rápido (multiplicação e rotação), suficiente para validar conteúdo
+/// entre quadros.
+pub(crate) struct Fx(u64);
+
+impl Fx {
+    pub fn new(seed: u64) -> Fx {
+        Fx(seed ^ 0x9e37_79b9_7f4a_7c15)
+    }
+
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    pub fn f(&mut self, v: f32) {
+        self.add(v.to_bits() as u64);
+    }
+
+    pub fn rect(&mut self, r: &Rect) {
+        self.add(((r.x.to_bits() as u64) << 32) | r.y.to_bits() as u64);
+        self.add(((r.w.to_bits() as u64) << 32) | r.h.to_bits() as u64);
+    }
+
+    fn radii(&mut self, r: &Radii) {
+        for v in r.x.iter().chain(&r.y) {
+            self.f(*v);
+        }
+    }
+
+    pub fn affine(&mut self, m: &Affine) {
+        for v in [m.a, m.b, m.c, m.d, m.e, m.f] {
+            self.f(v);
+        }
+    }
+
+    fn gradient(&mut self, g: &Gradient) {
+        match g.kind {
+            GradientKind::Linear { angle } => {
+                self.add(1);
+                self.f(angle);
+            }
+            GradientKind::Radial { cx, cy, rx, ry } => {
+                self.add(2);
+                for v in [cx, cy, rx, ry] {
+                    self.f(v);
+                }
+            }
+        }
+        for (c, p) in &g.stops {
+            c.hash(self);
+            self.f(*p);
+        }
+    }
+
+    /// Imagem: endereço, tamanho e uma amostra dos pixels (um `Arc` solto
+    /// pode ter o endereço reusado por outra imagem).
+    fn image(&mut self, img: &Image) {
+        self.add(img as *const Image as usize as u64);
+        self.add(((img.width as u64) << 32) | img.height as u64);
+        let n = img.px.len();
+        if n > 0 {
+            for k in 0..16 {
+                self.add(img.px[k * (n - 1) / 15] as u64);
+            }
+        }
+    }
+
+    pub fn filters(&mut self, fs: &[Filter]) {
+        self.add(fs.len() as u64);
+        for f in fs {
+            match *f {
+                Filter::Blur(v) => {
+                    self.add(1);
+                    self.f(v);
+                }
+                Filter::DropShadow(s) => {
+                    self.add(2);
+                    for v in [s.x, s.y, s.blur, s.spread] {
+                        self.f(v);
+                    }
+                    s.color.hash(self);
+                    self.add(s.inset as u64);
+                }
+                Filter::Brightness(v) => self.tag_f(3, v),
+                Filter::Contrast(v) => self.tag_f(4, v),
+                Filter::Grayscale(v) => self.tag_f(5, v),
+                Filter::Saturate(v) => self.tag_f(6, v),
+                Filter::Opacity(v) => self.tag_f(7, v),
+                Filter::Invert(v) => self.tag_f(8, v),
+                Filter::Sepia(v) => self.tag_f(9, v),
+                Filter::HueRotate(v) => self.tag_f(10, v),
+            }
+        }
+    }
+
+    fn tag_f(&mut self, tag: u64, v: f32) {
+        self.add(tag);
+        self.f(v);
+    }
+
+    pub fn mask(&mut self, m: Option<&Mask>) {
+        let Some(m) = m else {
+            self.add(0);
+            return;
+        };
+        for ml in &m.layers {
+            match &ml.image {
+                MaskImage::Gradient(g) => self.gradient(g),
+                MaskImage::Image(i) => self.image(i),
+            }
+            self.add(ml.tiles.len() as u64);
+            for t in &ml.tiles {
+                self.rect(t);
+            }
+            self.rect(&ml.clip);
+            ml.composite.hash(self);
+            self.add(ml.luminance as u64);
+        }
+    }
+
+    pub fn layer(&mut self, l: &Layer) {
+        self.rect(&l.bounds);
+        self.f(l.opacity);
+        match &l.transform {
+            Some(m) => self.affine(m),
+            None => self.add(0),
+        }
+        self.filters(&l.filters);
+        self.filters(&l.backdrop);
+        self.rect(&l.backdrop_rect);
+        self.radii(&l.backdrop_radii);
+        match &l.clip {
+            Some(c) => self.rect(c),
+            None => self.add(0),
+        }
+        match &l.round_clip {
+            Some((r, radii)) => {
+                self.rect(r);
+                self.radii(radii);
+            }
+            None => self.add(0),
+        }
+        l.blend.hash(self);
+        self.add(l.owner as u64);
+        self.add(l.live as u64);
+        self.mask(l.mask.as_deref());
+    }
+
+    /// Hash de um item (camadas: só os campos da camada; os itens de dentro
+    /// entram um a um por quem percorre a lista).
+    pub fn item(&mut self, it: &DisplayItem) {
+        match it {
+            DisplayItem::Rect { rect, color } => {
+                self.add(1);
+                self.rect(rect);
+                color.hash(self);
+            }
+            DisplayItem::RoundRect { rect, radii, color } => {
+                self.add(2);
+                self.rect(rect);
+                self.radii(radii);
+                color.hash(self);
+            }
+            DisplayItem::Border {
+                rect,
+                widths,
+                colors,
+                radii,
+            } => {
+                self.add(3);
+                self.rect(rect);
+                for w in widths {
+                    self.f(*w);
+                }
+                colors.hash(self);
+                self.radii(radii);
+            }
+            DisplayItem::Text {
+                x,
+                baseline,
+                text,
+                font,
+                color,
+            } => {
+                self.add(4);
+                self.f(*x);
+                self.f(*baseline);
+                self.write(text.as_bytes());
+                // `FontSpec` cresce com o tempo: o `Debug` pega todos os
+                // campos.
+                let _ = fmt::Write::write_fmt(self, format_args!("{font:?}"));
+                color.hash(self);
+            }
+            DisplayItem::Gradient {
+                rect,
+                clip,
+                radii,
+                gradient,
+                alpha,
+            } => {
+                self.add(5);
+                self.rect(rect);
+                self.rect(clip);
+                self.radii(radii);
+                self.gradient(gradient);
+                self.f(*alpha);
+            }
+            DisplayItem::Image {
+                rect,
+                clip,
+                radii,
+                image,
+                alpha,
+            } => {
+                self.add(6);
+                self.rect(rect);
+                self.rect(clip);
+                self.radii(radii);
+                self.image(image);
+                self.f(*alpha);
+            }
+            DisplayItem::RoundBorder {
+                rect,
+                radii,
+                width,
+                color,
+            } => {
+                self.add(7);
+                self.rect(rect);
+                self.radii(radii);
+                self.f(*width);
+                color.hash(self);
+            }
+            DisplayItem::Clip(r) => {
+                self.add(8);
+                match r {
+                    Some(r) => self.rect(r),
+                    None => self.add(0),
+                }
+            }
+            DisplayItem::BoxShadow {
+                rect,
+                radii,
+                shadow,
+            } => {
+                self.add(9);
+                self.rect(rect);
+                self.radii(radii);
+                for v in [shadow.x, shadow.y, shadow.blur, shadow.spread] {
+                    self.f(v);
+                }
+                shadow.color.hash(self);
+                self.add(shadow.inset as u64);
+            }
+            DisplayItem::PushLayer(l) => {
+                self.add(10);
+                self.layer(l);
+            }
+            DisplayItem::PopLayer => self.add(11),
+        }
+    }
+
+    /// Hash de uma lista inteira (com o conteúdo das camadas).
+    pub fn items(&mut self, items: &[DisplayItem]) {
+        self.add(items.len() as u64);
+        for it in items {
+            self.item(it);
+        }
+    }
+
+    pub fn u64(&mut self, v: u64) {
+        self.add(v);
+    }
+}
+
+impl Hasher for Fx {
+    fn finish(&self) -> u64 {
+        // Mistura final: espalha os bits altos nos baixos.
+        let mut x = self.0;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^ (x >> 33)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let mut v = [0u8; 8];
+            v.copy_from_slice(c);
+            self.add(u64::from_le_bytes(v));
+        }
+        let rest = chunks.remainder();
+        let mut v = [0u8; 8];
+        v[..rest.len()].copy_from_slice(rest);
+        self.add(u64::from_le_bytes(v) ^ ((rest.len() as u64) << 59));
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.add(v as u64);
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.add(v as u64);
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.add(v);
+    }
+
+    fn write_usize(&mut self, v: usize) {
+        self.add(v as u64);
+    }
+}
+
+impl fmt::Write for Fx {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rush_gfx::Color;
+
+    fn h(items: &[DisplayItem]) -> u64 {
+        let mut f = Fx::new(0);
+        f.items(items);
+        f.finish()
+    }
+
+    #[test]
+    fn hash_sees_color_and_geometry() {
+        let a = DisplayItem::Rect {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            color: Color::rgb(1, 2, 3),
+        };
+        let mut b = a.clone();
+        assert_eq!(h(std::slice::from_ref(&a)), h(std::slice::from_ref(&b)));
+        b.translate(0.5, 0.0);
+        assert_ne!(h(std::slice::from_ref(&a)), h(&[b]));
+        let mut c = a.clone();
+        c.fade(0.5);
+        assert_ne!(h(&[a]), h(&[c]));
+    }
+
+    #[test]
+    fn store_respects_budget_and_slots() {
+        release_cache();
+        let mut e = Entry::new(7);
+        e.reset(1, 100, 100);
+        put(e);
+        assert!(cache_bytes() >= 40_000);
+        let e = take(7).expect("guardada");
+        assert_eq!((e.key, e.w, e.h), (1, 100, 100));
+        assert!(take(7).is_none(), "retirada");
+        put(e);
+        // Grande demais para o teto: não fica.
+        let mut big = Entry::new(8);
+        big.reset(1, 4096, 4096 + 16);
+        put(big);
+        assert!(take(8).is_none());
+        release_cache();
+        assert_eq!(cache_bytes(), 0);
+    }
+}

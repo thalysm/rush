@@ -68,8 +68,12 @@ struct CScope {
 }
 
 enum CtlKind {
-    /// Laço; `iter_reg` para `for-of` (fechar o iterador ao sair).
-    Loop { iter_reg: Option<u32> },
+    /// Laço; `iter_reg` para `for-of` (fechar o iterador ao sair);
+    /// `is_async` para `for await` (o fechamento espera o `return`).
+    Loop {
+        iter_reg: Option<u32>,
+        is_async: bool,
+    },
     /// Instrução rotulada que não é laço, ou `switch`.
     Breakable,
     /// Escopo com ambiente no heap (sair = `PopEnv`).
@@ -97,6 +101,8 @@ struct Ctl {
 enum Resolved {
     Reg(u32, BindKind, bool),
     Env(u16, u16, BindKind, bool),
+    /// Ligação importada (módulos): índice em `ModuleInfo.imports`.
+    Import(u32),
     Global,
 }
 
@@ -137,6 +143,11 @@ pub(crate) struct Compiler<'h> {
     sites: Vec<PropSite>,
     globals: Vec<GlobalDecls>,
     templates: Vec<(Vec<Option<StrRef>>, Vec<StrRef>)>,
+    regexps: Vec<RegExpLit>,
+    module_info: Option<ModuleInfo>,
+    /// Topo de módulo: todas as ligações vão para o ambiente (criado pelo
+    /// runtime antes da execução, para os imports de outros módulos).
+    force_env: bool,
     positions: Vec<(u32, u32)>,
     call_names: Vec<(u32, u32)>,
     cur_pos: u32,
@@ -306,6 +317,9 @@ impl<'h> Compiler<'h> {
             sites: Vec::new(),
             globals: Vec::new(),
             templates: Vec::new(),
+            regexps: Vec::new(),
+            module_info: None,
+            force_env: false,
             positions: Vec::new(),
             call_names: Vec::new(),
             cur_pos: 0,
@@ -342,6 +356,7 @@ impl<'h> Compiler<'h> {
             sites: self.sites,
             globals: self.globals,
             templates: self.templates,
+            regexps: self.regexps,
             n_regs: self.max_reg,
             n_params,
             rest_reg,
@@ -351,6 +366,7 @@ impl<'h> Compiler<'h> {
             call_names: self.call_names,
             name,
             script: self.script,
+            module: self.module_info.map(Rc::new),
         })
     }
 
@@ -395,11 +411,16 @@ impl<'h> Compiler<'h> {
                 return pc - 2;
             }
         }
-        // `Lt; JumpIfFalse t` → `JumpIfNot(CMP_LT, t)`.
-        if let Op::JumpIfFalse(t) = op {
+        // `Lt; JumpIfFalse t` → `JumpIfNot(CMP_LT, t)`; `Lt; JumpIfTrue t`
+        // → `JumpIfCmp(CMP_LT, t)`.
+        if let Op::JumpIfFalse(t) | Op::JumpIfTrue(t) = op {
             if pc >= 1 && self.barrier < pc {
                 if let Some(c) = crate::bytecode::cmp_code(self.ops[pc - 1]) {
-                    self.ops[pc - 1] = Op::JumpIfNot(c, t);
+                    self.ops[pc - 1] = if matches!(op, Op::JumpIfTrue(_)) {
+                        Op::JumpIfCmp(c, t)
+                    } else {
+                        Op::JumpIfNot(c, t)
+                    };
                     return pc - 1;
                 }
             }
@@ -434,6 +455,7 @@ impl<'h> Compiler<'h> {
             Op::JumpIfNotNullishKeep(_) => Op::JumpIfNotNullishKeep(t),
             Op::JumpIfNotUndefined(_) => Op::JumpIfNotUndefined(t),
             Op::JumpIfNot(c, _) => Op::JumpIfNot(c, t),
+            Op::JumpIfCmp(c, _) => Op::JumpIfCmp(c, t),
             Op::TryStart(_) => Op::TryStart(t),
             other => other,
         };
@@ -522,6 +544,7 @@ impl<'h> Compiler<'h> {
         always_check: bool,
     ) {
         let reg_mark = self.next_reg;
+        let force = self.force_env && self.scopes.is_empty();
         let mut names: HashMap<Atom, CBinding> = HashMap::new();
         let mut env_slots = Vec::new();
         for (n, k) in decls {
@@ -533,7 +556,7 @@ impl<'h> Compiler<'h> {
                 }
                 continue;
             }
-            let loc = if self.analysis.is_captured(key, n) {
+            let loc = if force || self.analysis.is_captured(key, n) {
                 let slot = env_slots.len() as u32;
                 env_slots.push((n.clone(), slot, *k));
                 Loc::Env(slot)
@@ -558,8 +581,8 @@ impl<'h> Compiler<'h> {
                 s.2 = b.kind;
             }
         }
-        let has_env = !env_slots.is_empty();
-        if has_env {
+        let has_env = !env_slots.is_empty() || force;
+        if has_env && !force {
             self.emit(Op::PushEnv(env_slots.len() as u32));
             self.ctl.push(Ctl {
                 kind: CtlKind::Env,
@@ -599,7 +622,7 @@ impl<'h> Compiler<'h> {
 
     fn exit_scope(&mut self) {
         let Some(s) = self.scopes.pop() else { return };
-        if s.has_env {
+        if s.has_env && !(self.force_env && self.scopes.is_empty()) {
             self.emit(Op::PopEnv);
             self.ctl.pop();
         }
@@ -659,6 +682,9 @@ impl<'h> Compiler<'h> {
             hops += 1;
             cur = s.parent.as_ref();
         }
+        if let Some(k) = self.script.imports.borrow().iter().position(|n| n == name) {
+            return Resolved::Import(k as u32);
+        }
         Resolved::Global
     }
 
@@ -687,6 +713,9 @@ impl<'h> Compiler<'h> {
                     self.emit(Op::CheckTdz(n));
                 }
             }
+            Resolved::Import(k) => {
+                self.emit(Op::GetImport(k));
+            }
             Resolved::Global => {
                 if &**name == "undefined" {
                     self.emit(Op::Undef);
@@ -705,6 +734,7 @@ impl<'h> Compiler<'h> {
         if !init {
             let (kind, check) = match &r {
                 Resolved::Reg(_, k, c) | Resolved::Env(_, _, k, c) => (*k, *c),
+                Resolved::Import(_) => (BindKind::Const, true),
                 Resolved::Global => (BindKind::Var, false),
             };
             if check {
@@ -735,6 +765,10 @@ impl<'h> Compiler<'h> {
             }
             Resolved::Env(h, s, _, _) => {
                 self.emit(Op::SetEnv(h, s));
+            }
+            Resolved::Import(_) => {
+                // Inicialização não acontece: imports são ligados pelo runtime.
+                self.emit(Op::Pop);
             }
             Resolved::Global => {
                 let s = self.site(name);
@@ -947,6 +981,10 @@ impl<'h> Compiler<'h> {
             }
         }
         self.hoist_functions(body, false)?;
+        if f.flags.is_generator {
+            // O objeto gerador nasce depois do prólogo (parâmetros já ligados).
+            self.emit(Op::InitialYield(f.flags.is_async as u8));
+        }
         match &f.body {
             FnBody::Block(b) => {
                 self.stmts(b)?;
@@ -964,41 +1002,7 @@ impl<'h> Compiler<'h> {
     fn program(&mut self, prog: &Program) -> CResult<()> {
         let body = &prog.body;
         if self.mode == Mode::Module {
-            // Módulo: escopo próprio, como uma função.
-            let mut decls: Vec<(Atom, BindKind)> = Vec::new();
-            let mut vars = Vec::new();
-            var_names(body, true, &mut vars);
-            decls.extend(vars.into_iter().map(|n| (n, BindKind::Var)));
-            for fd in fn_decls(body) {
-                if let Some(n) = &fd.name {
-                    decls.push((n.clone(), BindKind::Var));
-                }
-            }
-            let mut lx = Vec::new();
-            lexical_decls(body, true, &mut lx);
-            decls.extend(lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))));
-            self.enter_scope(FN_SCOPE, &decls, &HashMap::new(), false);
-            // TODO(marco 3): ligação real de imports; por ora ficam undefined.
-            for s in body {
-                if let StmtKind::Import(d) = &s.kind {
-                    let names: Vec<Atom> = d
-                        .default
-                        .iter()
-                        .chain(d.namespace.iter())
-                        .chain(d.named.iter().map(|(_, l)| l))
-                        .cloned()
-                        .collect();
-                    for n in names {
-                        self.emit(Op::Undef);
-                        self.store_name(&n, true);
-                    }
-                }
-            }
-            self.hoist_functions(body, false)?;
-            self.stmts(body)?;
-            self.emit(Op::Undef);
-            self.emit(Op::Return);
-            return Ok(());
+            return self.module_program(body);
         }
         // Script: declarações do topo são globais.
         let mut g = GlobalDecls::default();
@@ -1029,6 +1033,180 @@ impl<'h> Compiler<'h> {
         self.hoist_functions(body, false)?;
         self.stmts(body)?;
         self.emit(Op::GetReg(c));
+        self.emit(Op::Return);
+        Ok(())
+    }
+
+    /// Topo de um módulo: o ambiente (todas as ligações) é criado pelo
+    /// runtime; o prólogo (funções içadas, TDZ) roda na instanciação e para
+    /// no `InitialYield(2)`; o corpo roda como uma função async (TLA).
+    fn module_program(&mut self, body: &[Stmt]) -> CResult<()> {
+        let mut mi = ModuleInfo::default();
+        let req = |mi: &mut ModuleInfo, src: &[u16]| -> u32 {
+            let s: Rc<str> = Rc::from(String::from_utf16_lossy(src));
+            match mi.requests.iter().position(|r| *r == s) {
+                Some(i) => i as u32,
+                None => {
+                    mi.requests.push(s);
+                    (mi.requests.len() - 1) as u32
+                }
+            }
+        };
+        // Imports e pedidos, na ordem do fonte.
+        let mut import_locals: Vec<Atom> = Vec::new();
+        for s in body {
+            match &s.kind {
+                StmtKind::Import(d) => {
+                    let r = req(&mut mi, &d.source);
+                    if let Some(n) = &d.default {
+                        import_locals.push(n.clone());
+                        mi.imports
+                            .push((r, ImportName::Name(Atom::from("default"))));
+                    }
+                    if let Some(n) = &d.namespace {
+                        import_locals.push(n.clone());
+                        mi.imports.push((r, ImportName::Namespace));
+                    }
+                    for (imp, local) in &d.named {
+                        import_locals.push(local.clone());
+                        mi.imports.push((r, ImportName::Name(imp.clone())));
+                    }
+                }
+                StmtKind::Export(ExportDecl::Named {
+                    source: Some(src), ..
+                })
+                | StmtKind::Export(ExportDecl::All { source: src, .. }) => {
+                    req(&mut mi, src);
+                }
+                _ => {}
+            }
+        }
+        *self.script.imports.borrow_mut() = import_locals.clone();
+        let default_name = Atom::from("*default*");
+        let mut decls: Vec<(Atom, BindKind)> = Vec::new();
+        let mut vars = Vec::new();
+        var_names(body, true, &mut vars);
+        decls.extend(vars.into_iter().map(|n| (n, BindKind::Var)));
+        for fd in fn_decls(body) {
+            if let Some(n) = &fd.name {
+                decls.push((n.clone(), BindKind::Var));
+            }
+        }
+        let mut lx = Vec::new();
+        lexical_decls(body, true, &mut lx);
+        decls.extend(
+            lx.into_iter()
+                .filter(|(n, _)| !import_locals.contains(n))
+                .map(|(n, k)| (n, lex_bind_kind(k))),
+        );
+        let has_default_expr = body.iter().any(|s| match &s.kind {
+            StmtKind::Export(ExportDecl::Default(_)) => true,
+            StmtKind::Export(ExportDecl::DefaultDecl(d)) => match &d.kind {
+                StmtKind::Func(f) => f.name.is_none(),
+                StmtKind::Class(c) => c.name.is_none(),
+                _ => false,
+            },
+            _ => false,
+        });
+        if has_default_expr {
+            decls.push((default_name.clone(), BindKind::Const));
+        }
+        self.force_env = true;
+        self.enter_scope(FN_SCOPE, &decls, &HashMap::new(), false);
+        let slot_of = |c: &Self, n: &Atom| -> Option<u32> {
+            match c.scopes[0].names.get(n).map(|b| b.loc) {
+                Some(Loc::Env(s)) => Some(s),
+                _ => None,
+            }
+        };
+        // Exports.
+        for s in body {
+            let StmtKind::Export(d) = &s.kind else {
+                continue;
+            };
+            match d {
+                ExportDecl::Decl(st) => {
+                    let mut names = Vec::new();
+                    match &st.kind {
+                        StmtKind::Var(v) => {
+                            for d in &v.decls {
+                                pattern_names(&d.target, &mut names);
+                            }
+                        }
+                        StmtKind::Func(f) => names.extend(f.name.clone()),
+                        StmtKind::Class(c) => names.extend(c.name.clone()),
+                        _ => {}
+                    }
+                    for n in names {
+                        if let Some(sl) = slot_of(self, &n) {
+                            mi.local_exports.push((n, sl));
+                        }
+                    }
+                }
+                ExportDecl::DefaultDecl(st) => {
+                    let n = match &st.kind {
+                        StmtKind::Func(f) => f.name.clone(),
+                        StmtKind::Class(c) => c.name.clone(),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| default_name.clone());
+                    if let Some(sl) = slot_of(self, &n) {
+                        mi.local_exports.push((Atom::from("default"), sl));
+                    }
+                }
+                ExportDecl::Default(_) => {
+                    if let Some(sl) = slot_of(self, &default_name) {
+                        mi.local_exports.push((Atom::from("default"), sl));
+                    }
+                }
+                ExportDecl::Named {
+                    specs,
+                    source: None,
+                } => {
+                    for (local, exported) in specs {
+                        if let Some(k) = import_locals.iter().position(|n| n == local) {
+                            let (r, name) = mi.imports[k].clone();
+                            mi.indirect_exports.push((exported.clone(), r, name));
+                        } else if let Some(sl) = slot_of(self, local) {
+                            mi.local_exports.push((exported.clone(), sl));
+                        } else {
+                            return err(
+                                s.pos,
+                                format!("Export '{local}' is not defined in module"),
+                            );
+                        }
+                    }
+                }
+                ExportDecl::Named {
+                    specs,
+                    source: Some(src),
+                } => {
+                    let r = req(&mut mi, src);
+                    for (imp, exported) in specs {
+                        mi.indirect_exports.push((
+                            exported.clone(),
+                            r,
+                            ImportName::Name(imp.clone()),
+                        ));
+                    }
+                }
+                ExportDecl::All { alias, source } => {
+                    let r = req(&mut mi, source);
+                    match alias {
+                        Some(a) => mi
+                            .indirect_exports
+                            .push((a.clone(), r, ImportName::Namespace)),
+                        None => mi.star_exports.push(r),
+                    }
+                }
+            }
+        }
+        mi.env_size = self.scopes[0].env_slots.len() as u32;
+        self.module_info = Some(mi);
+        self.hoist_functions(body, false)?;
+        self.emit(Op::InitialYield(2));
+        self.stmts(body)?;
+        self.emit(Op::Undef);
         self.emit(Op::Return);
         Ok(())
     }
@@ -1106,7 +1284,12 @@ impl<'h> Compiler<'h> {
             | StmtKind::DoWhile(..) => self.loop_stmt(s, Vec::new())?,
             StmtKind::Return(e) => {
                 match e {
-                    Some(e) => self.expr(e)?,
+                    Some(e) => {
+                        self.expr(e)?;
+                        if self.flags.is_async && self.flags.is_generator {
+                            self.emit(Op::Await);
+                        }
+                    }
                     None => {
                         self.emit(Op::Undef);
                     }
@@ -1174,10 +1357,28 @@ impl<'h> Compiler<'h> {
             }
             StmtKind::Import(_) => {}
             StmtKind::Export(d) => match d {
-                ExportDecl::Decl(s) | ExportDecl::DefaultDecl(s) => self.stmt(s)?,
+                ExportDecl::Decl(s) => self.stmt(s)?,
+                ExportDecl::DefaultDecl(st) => {
+                    let dn = Atom::from("default");
+                    match &st.kind {
+                        StmtKind::Func(f) if f.name.is_none() => {
+                            self.closure(f, Some(&dn));
+                            self.store_name(&Atom::from("*default*"), true);
+                        }
+                        StmtKind::Class(c) if c.name.is_none() => {
+                            self.class(c, Some(&dn))?;
+                            self.store_name(&Atom::from("*default*"), true);
+                        }
+                        _ => self.stmt(st)?,
+                    }
+                }
                 ExportDecl::Default(e) => {
-                    self.expr(e)?;
-                    self.emit(Op::Pop);
+                    self.expr_named(e, &Atom::from("default"))?;
+                    if self.mode == Mode::Module {
+                        self.store_name(&Atom::from("*default*"), true);
+                    } else {
+                        self.emit(Op::Pop);
+                    }
                 }
                 _ => {}
             },
@@ -1219,24 +1420,51 @@ impl<'h> Compiler<'h> {
     fn loop_stmt(&mut self, s: &Stmt, labels: Vec<Atom>) -> CResult<()> {
         match &s.kind {
             StmtKind::While(t, body) => {
+                // Laço rotacionado: `Jump teste; corpo; teste: t; JumpIfTrue
+                // corpo` (o teste roda uma vez por volta, sem `Jump` extra).
+                let always = is_true_literal(t);
+                let jtest = if always {
+                    None
+                } else {
+                    Some(self.emit(Op::Jump(0)))
+                };
                 let top = self.here();
-                self.expr(t)?;
-                let jend = self.emit(Op::JumpIfFalse(0));
-                self.push_ctl(CtlKind::Loop { iter_reg: None }, labels);
+                self.push_ctl(
+                    CtlKind::Loop {
+                        iter_reg: None,
+                        is_async: false,
+                    },
+                    labels,
+                );
                 self.stmt(body)?;
                 let c = self.ctl.pop().expect("ctl");
+                let test_at = self.here();
                 for j in c.continues {
-                    self.patch(j, top);
+                    self.patch(j, test_at);
                 }
-                self.emit(Op::Jump(top as u32));
-                self.patch_here(jend);
+                match jtest {
+                    Some(j) => {
+                        self.patch(j, test_at);
+                        self.expr(t)?;
+                        self.emit(Op::JumpIfTrue(top as u32));
+                    }
+                    None => {
+                        self.emit(Op::Jump(top as u32));
+                    }
+                }
                 for b in c.breaks {
                     self.patch_here(b);
                 }
             }
             StmtKind::DoWhile(body, t) => {
                 let top = self.here();
-                self.push_ctl(CtlKind::Loop { iter_reg: None }, labels);
+                self.push_ctl(
+                    CtlKind::Loop {
+                        iter_reg: None,
+                        is_async: false,
+                    },
+                    labels,
+                );
                 self.stmt(body)?;
                 let c = self.ctl.pop().expect("ctl");
                 for j in c.continues {
@@ -1285,15 +1513,17 @@ impl<'h> Compiler<'h> {
                 if per_iter {
                     self.emit(Op::CopyEnv);
                 }
+                // Rotacionado como o `while`: o teste fica no fim.
+                let test = test.as_ref().filter(|t| !is_true_literal(t));
+                let jtest = test.map(|_| self.emit(Op::Jump(0)));
                 let top = self.here();
-                let jend = match test {
-                    Some(t) => {
-                        self.expr(t)?;
-                        Some(self.emit(Op::JumpIfFalse(0)))
-                    }
-                    None => None,
-                };
-                self.push_ctl(CtlKind::Loop { iter_reg: None }, labels);
+                self.push_ctl(
+                    CtlKind::Loop {
+                        iter_reg: None,
+                        is_async: false,
+                    },
+                    labels,
+                );
                 self.stmt(body)?;
                 let c = self.ctl.pop().expect("ctl");
                 for j in c.continues {
@@ -1305,9 +1535,15 @@ impl<'h> Compiler<'h> {
                 if let Some(u) = update {
                     self.expr_discard(u)?;
                 }
-                self.emit(Op::Jump(top as u32));
-                if let Some(j) = jend {
-                    self.patch_here(j);
+                match (jtest, test) {
+                    (Some(j), Some(t)) => {
+                        self.patch_here(j);
+                        self.expr(t)?;
+                        self.emit(Op::JumpIfTrue(top as u32));
+                    }
+                    _ => {
+                        self.emit(Op::Jump(top as u32));
+                    }
                 }
                 for b in c.breaks {
                     self.patch_here(b);
@@ -1334,7 +1570,13 @@ impl<'h> Compiler<'h> {
                     self.emit(Op::CopyEnv);
                 }
                 self.bind_for_head(left, is_decl)?;
-                self.push_ctl(CtlKind::Loop { iter_reg: None }, labels);
+                self.push_ctl(
+                    CtlKind::Loop {
+                        iter_reg: None,
+                        is_async: false,
+                    },
+                    labels,
+                );
                 self.stmt(body)?;
                 let c = self.ctl.pop().expect("ctl");
                 for j in c.continues {
@@ -1356,11 +1598,7 @@ impl<'h> Compiler<'h> {
                 body,
                 is_await,
             } => {
-                if *is_await {
-                    let m = self.str_const("'for await' ainda não é suportado");
-                    self.emit(Op::ThrowError(ERR_SYNTAX, m));
-                    return Ok(());
-                }
+                let is_async = *is_await;
                 let (decls, is_decl) = self.for_head_decls(left);
                 let scoped = !decls.is_empty();
                 if scoped {
@@ -1372,15 +1610,31 @@ impl<'h> Compiler<'h> {
                 let it = self.alloc_reg();
                 self.alloc_reg();
                 self.alloc_reg();
-                self.emit(Op::GetIterator);
+                self.emit(if is_async {
+                    Op::GetAsyncIterator
+                } else {
+                    Op::GetIterator
+                });
                 self.emit(Op::SetReg(it + 1));
                 self.emit(Op::SetReg(it));
                 self.emit(Op::False);
                 self.emit(Op::SetReg(it + 2));
                 let top = self.here();
-                self.emit(Op::IterNext(it));
+                if is_async {
+                    self.emit(Op::CallIterNext(it));
+                    self.emit(Op::Await);
+                    self.emit(Op::IterResultUnpack(it));
+                } else {
+                    self.emit(Op::IterNext(it));
+                }
                 let jdone = self.emit(Op::JumpIfTrue(0));
-                self.push_ctl(CtlKind::Loop { iter_reg: Some(it) }, labels);
+                self.push_ctl(
+                    CtlKind::Loop {
+                        iter_reg: Some(it),
+                        is_async,
+                    },
+                    labels,
+                );
                 let tstart = self.emit(Op::TryStart(0));
                 self.push_ctl(CtlKind::Try, Vec::new());
                 if per_iter {
@@ -1403,7 +1657,7 @@ impl<'h> Compiler<'h> {
                 for b in c.breaks {
                     self.patch_here(b);
                 }
-                self.emit(Op::IterClose(it));
+                self.emit_iter_close(it, is_async);
                 let jend = self.emit(Op::Jump(0));
                 self.patch_here(jdone);
                 self.emit(Op::Pop);
@@ -1631,6 +1885,18 @@ impl<'h> Compiler<'h> {
         Ok(())
     }
 
+    /// Fecha o iterador do `for-of` em `r` (no `for await`, espera o
+    /// resultado do `return`).
+    fn emit_iter_close(&mut self, r: u32, is_async: bool) {
+        if is_async {
+            self.emit(Op::AsyncCloseCall(r));
+            self.emit(Op::Await);
+            self.emit(Op::Pop);
+        } else {
+            self.emit(Op::IterClose(r));
+        }
+    }
+
     /// `return` com o valor no topo da pilha, passando pelos `finally`.
     fn emit_return(&mut self) {
         for i in (0..self.ctl.len()).rev() {
@@ -1641,9 +1907,12 @@ impl<'h> Compiler<'h> {
                 CtlKind::Try => {
                     self.emit(Op::TryEnd);
                 }
-                CtlKind::Loop { iter_reg: Some(r) } => {
-                    let r = *r;
-                    self.emit(Op::IterClose(r));
+                CtlKind::Loop {
+                    iter_reg: Some(r),
+                    is_async,
+                } => {
+                    let (r, a) = (*r, *is_async);
+                    self.emit_iter_close(r, a);
                 }
                 CtlKind::Finally {
                     kind_reg,
@@ -1678,9 +1947,12 @@ impl<'h> Compiler<'h> {
                 CtlKind::Try => {
                     self.emit(Op::TryEnd);
                 }
-                CtlKind::Loop { iter_reg: Some(r) } => {
-                    let r = *r;
-                    self.emit(Op::IterClose(r));
+                CtlKind::Loop {
+                    iter_reg: Some(r),
+                    is_async,
+                } => {
+                    let (r, a) = (*r, *is_async);
+                    self.emit_iter_close(r, a);
                 }
                 CtlKind::Finally {
                     kind_reg, jumps, ..
@@ -2366,9 +2638,9 @@ impl<'h> Compiler<'h> {
             }
             ExprKind::Super => return err(e.pos, "'super' inesperado"),
             ExprKind::Num(n) => self.push_num(*n),
-            ExprKind::BigInt(_) => {
-                let m = self.str_const("BigInt ainda não é suportado");
-                self.emit(Op::ThrowError(ERR_SYNTAX, m));
+            ExprKind::BigInt(b) => {
+                let i = self.str_const(b);
+                self.emit(Op::BigInt(i));
             }
             ExprKind::Str(s) => {
                 let i = self.units_const(s);
@@ -2381,12 +2653,14 @@ impl<'h> Compiler<'h> {
                 self.emit(Op::Null);
             }
             ExprKind::Regex { pattern, flags } => {
-                let s = self.site("RegExp");
-                self.emit(Op::GetGlobal(s));
-                self.emit(Op::Undef);
-                self.push_str(pattern);
-                self.push_str(flags);
-                self.emit(Op::New(2));
+                let pattern = self.heap.intern_pinned(pattern);
+                let flags = self.heap.intern_pinned(flags);
+                self.regexps.push(RegExpLit {
+                    pattern,
+                    flags,
+                    prog: std::cell::OnceCell::new(),
+                });
+                self.emit(Op::RegExp((self.regexps.len() - 1) as u32));
             }
             ExprKind::Template(t) => {
                 let first = t.quasis[0].0.clone().unwrap_or_else(|| Rc::from(&[][..]));
@@ -2581,34 +2855,39 @@ impl<'h> Compiler<'h> {
                     }
                 }
             }
-            ExprKind::Yield { arg, .. } => {
+            ExprKind::Yield { arg, delegate } => {
                 match arg {
                     Some(a) => self.expr(a)?,
                     None => {
                         self.emit(Op::Undef);
                     }
                 }
-                self.emit(Op::Yield);
+                self.at(e.pos);
+                if *delegate {
+                    self.yield_delegate()?;
+                } else {
+                    self.yield_value();
+                }
             }
             ExprKind::Await(a) => {
                 self.expr(a)?;
+                self.at(e.pos);
                 self.emit(Op::Await);
             }
             ExprKind::NewTarget => {
                 self.emit(Op::NewTarget);
             }
             ExprKind::ImportMeta => {
-                self.emit(Op::NewObject);
+                self.emit(Op::ImportMeta);
             }
             ExprKind::DynamicImport(a, b) => {
                 self.expr(a)?;
-                self.emit(Op::Pop);
                 if let Some(b) = b {
                     self.expr(b)?;
                     self.emit(Op::Pop);
                 }
-                let m = self.str_const("import() ainda não é suportado");
-                self.emit(Op::ThrowError(ERR_TYPE, m));
+                self.at(e.pos);
+                self.emit(Op::DynamicImport);
             }
             ExprKind::PrivateIn(n, x) => {
                 self.load_name(&private_name(n));
@@ -2618,6 +2897,53 @@ impl<'h> Compiler<'h> {
             ExprKind::Paren(x) => self.expr(x)?,
             ExprKind::ArrowParams(_) => return err(e.pos, "lista de parâmetros solta"),
         }
+        Ok(())
+    }
+
+    /// `yield v` (v no topo). Retomado com `next(x)`, salta para depois com
+    /// `x` na pilha; com `return(x)`, cai na sequência de retorno.
+    fn yield_value(&mut self) {
+        let is_async = self.flags.is_async;
+        if is_async {
+            self.emit(Op::Await);
+        }
+        let j = self.emit(Op::Yield(0));
+        if is_async {
+            self.emit(Op::Await);
+        }
+        self.emit_return();
+        let h = self.here();
+        self.ops[j] = Op::Yield(h as u32);
+    }
+
+    /// `yield* iterável` (iterável no topo).
+    fn yield_delegate(&mut self) -> CResult<()> {
+        let is_async = self.flags.is_async;
+        let r = self.alloc_reg();
+        self.alloc_reg();
+        self.alloc_reg();
+        self.emit(if is_async {
+            Op::GetAsyncIterator
+        } else {
+            Op::GetIterator
+        });
+        self.emit(Op::SetReg(r + 1));
+        self.emit(Op::SetReg(r));
+        self.emit(Op::Int(0));
+        self.emit(Op::SetReg(r + 2));
+        self.emit(Op::Undef);
+        self.here();
+        if is_async {
+            self.emit(Op::AsyncDelegateCall(r));
+            self.emit(Op::Await);
+            self.emit(Op::AsyncDelegateStep(r));
+        } else {
+            self.emit(Op::YieldDelegate(r));
+        }
+        let j = self.emit(Op::Jump(0));
+        self.here();
+        self.emit_return();
+        self.patch_here(j);
         Ok(())
     }
 
@@ -2868,4 +3194,9 @@ fn synth_ctor(c: &Class, name: &Atom) -> Rc<Function> {
         start: c.start,
         end: c.end,
     })
+}
+
+/// `true` literal (`while (true)`, `for (;;)` com teste constante).
+fn is_true_literal(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Bool(true))
 }

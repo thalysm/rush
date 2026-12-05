@@ -505,16 +505,16 @@ fn gradient(name: &str, args: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option
             .unwrap_or(part.len());
         let part: Vec<&Value> = part[..end].iter().collect();
         let Some(&first) = part.first() else { continue };
-        if let Some(c) = color(first) {
+        if let Some(col) = color(first) {
             let mut positions = part[1..].iter().filter_map(|v| match v {
-                Value::Percent(p) => Some(Some(p / 100.0)),
-                Value::Number(n) if *n == 0.0 => Some(Some(0.0)),
-                Value::Dim(..) | Value::Func(..) => Some(None),
+                Value::Percent(p) => Some(Some(Len::Pct(*p))),
+                Value::Number(n) if *n == 0.0 => Some(Some(Len::Px(0.0))),
+                Value::Dim(..) | Value::Func(..) => Some(length(v, c)),
                 _ => None,
             });
-            spec.stops.push((c, positions.next().flatten()));
+            spec.stops.push((col, positions.next().flatten()));
             if let Some(Some(second)) = positions.next() {
-                spec.stops.push((c, Some(second)));
+                spec.stops.push((col, Some(second)));
             }
             continue;
         }
@@ -575,42 +575,331 @@ fn gradient(name: &str, args: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option
     (!spec.stops.is_empty()).then_some(spec)
 }
 
-/// Camadas de `background` / `background-image`, a cor e o `background-size`.
-fn bg_layers(
-    vals: &[Value],
-    s: &ComputedStyle,
-    c: &LenCtx,
-) -> (Vec<BgImage>, Option<Color>, Option<BgSize>) {
-    let mut layers = Vec::new();
-    let mut color = None;
-    let mut size = None;
+/// Partes do atalho `background` (ou `mask`), já separadas.
+#[derive(Default)]
+struct BgParts {
+    layers: Vec<BgImage>,
+    color: Option<Color>,
+    size: Option<BgSize>,
+    position: Option<[BgPos; 2]>,
+    repeat: Option<[bool; 2]>,
+}
+
+/// Uma imagem de camada (`url()` ou degradê).
+fn bg_image(v: &Value, s: &ComputedStyle, c: &LenCtx) -> Option<BgImage> {
+    match v {
+        Value::Func(f, args) if f.contains("gradient") => {
+            gradient(f, args, s, c).map(|g| BgImage::Gradient(Arc::new(g)))
+        }
+        Value::Url(u) => Some(BgImage::Url(Arc::from(&**u))),
+        Value::Func(f, args) if f.eq_ignore_ascii_case("url") => match args.first() {
+            Some(Value::Str(u)) => Some(BgImage::Url(Arc::from(&**u))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Palavras de `background-position` / `mask-position`.
+fn is_pos_keyword(v: &Value) -> bool {
+    ["left", "right", "top", "bottom", "center"]
+        .iter()
+        .any(|k| v.is_ident(k))
+}
+
+/// Camadas de `background` / `background-image`, a cor, o tamanho, a
+/// posição e a repetição (os três últimos da primeira camada que os traz:
+/// valem para todas).
+fn bg_layers(vals: &[Value], s: &ComputedStyle, c: &LenCtx) -> BgParts {
+    let mut out = BgParts::default();
     for layer in vals.split(|v| *v == Value::Comma) {
+        let (mut pos, mut size, mut rep) = (Vec::new(), Vec::new(), Vec::new());
+        let mut after_slash = false;
         for v in layer {
+            if let Some(img) = bg_image(v, s, c) {
+                out.layers.push(img);
+                continue;
+            }
             match v {
-                Value::Func(f, args) if f.contains("gradient") => {
-                    if let Some(g) = gradient(f, args, s, c) {
-                        layers.push(BgImage::Gradient(Arc::new(g)));
-                    }
+                Value::Slash => after_slash = true,
+                Value::Ident(k) if k.eq_ignore_ascii_case("cover") => {
+                    out.size = Some(BgSize::Cover)
                 }
-                Value::Url(u) => layers.push(BgImage::Url(Arc::from(&**u))),
-                Value::Func(f, args) if f.eq_ignore_ascii_case("url") => {
-                    if let Some(Value::Str(u)) = args.first() {
-                        layers.push(BgImage::Url(Arc::from(&**u)));
-                    }
-                }
-                Value::Ident(k) if k.eq_ignore_ascii_case("cover") => size = Some(BgSize::Cover),
                 Value::Ident(k) if k.eq_ignore_ascii_case("contain") => {
-                    size = Some(BgSize::Contain)
+                    out.size = Some(BgSize::Contain)
+                }
+                Value::Ident(k)
+                    if [
+                        "repeat",
+                        "no-repeat",
+                        "repeat-x",
+                        "repeat-y",
+                        "space",
+                        "round",
+                    ]
+                    .iter()
+                    .any(|r| k.eq_ignore_ascii_case(r)) =>
+                {
+                    rep.push(v.clone())
+                }
+                Value::Ident(k) if after_slash && k.eq_ignore_ascii_case("auto") => {
+                    size.push(v.clone())
+                }
+                _ if is_pos_keyword(v) && !after_slash => pos.push(v.clone()),
+                Value::Number(_) | Value::Percent(_) | Value::Dim(..) => {
+                    if after_slash {
+                        size.push(v.clone());
+                    } else {
+                        pos.push(v.clone());
+                    }
                 }
                 other => {
                     if let Some(c) = color_or_current(other, s) {
-                        color = Some(c);
+                        out.color = Some(c);
                     }
                 }
             }
         }
+        if out.position.is_none() && !pos.is_empty() {
+            out.position = bg_position(&pos, c);
+        }
+        if out.size.is_none() && !size.is_empty() {
+            out.size = bg_size(&size, c);
+        }
+        if out.repeat.is_none() && !rep.is_empty() {
+            out.repeat = bg_repeat(&rep);
+        }
     }
-    (layers, color, size)
+    out
+}
+
+/// `background-size` / `mask-size` de uma camada.
+fn bg_size(vals: &[Value], c: &LenCtx) -> Option<BgSize> {
+    match vals {
+        [v] if v.is_ident("cover") => Some(BgSize::Cover),
+        [v] if v.is_ident("contain") => Some(BgSize::Contain),
+        [v] if v.is_ident("auto") => Some(BgSize::Auto),
+        [v] => Some(BgSize::Explicit(length(v, c)?, Len::Auto)),
+        [a, b] if a.is_ident("auto") && b.is_ident("auto") => Some(BgSize::Auto),
+        [a, b] => Some(BgSize::Explicit(length(a, c)?, length(b, c)?)),
+        _ => None,
+    }
+}
+
+/// `background-position` / `mask-position` de uma camada (1 a 4 valores,
+/// com deslocamento a partir das bordas: `right 10px bottom 20px`).
+fn bg_position(vals: &[Value], c: &LenCtx) -> Option<[BgPos; 2]> {
+    if vals.is_empty() || vals.len() > 4 {
+        return None;
+    }
+    let lp = |v: &Value| -> Option<BgPos> {
+        match length(v, c)? {
+            Len::Px(px) => Some(BgPos { frac: 0.0, px }),
+            Len::Pct(p) => Some(BgPos {
+                frac: p / 100.0,
+                px: 0.0,
+            }),
+            Len::Calc(px, p) => Some(BgPos {
+                frac: p / 100.0,
+                px,
+            }),
+            _ => None,
+        }
+    };
+    // Só a sintaxe de 3 e 4 valores tem deslocamento depois da palavra.
+    let offsets = vals.len() >= 3;
+    let mut out: [Option<BgPos>; 2] = [None, None];
+    // Próximo eixo para valores sem palavra (x, depois y).
+    let mut slot = 0usize;
+    let mut i = 0;
+    while i < vals.len() {
+        let v = &vals[i];
+        i += 1;
+        let k = v.ident().map(str::to_ascii_lowercase);
+        match k.as_deref() {
+            Some(k @ ("left" | "right" | "top" | "bottom")) => {
+                let axis = usize::from(matches!(k, "top" | "bottom"));
+                let mut off = BgPos::default();
+                if offsets {
+                    if let Some(o) = vals.get(i).and_then(&lp) {
+                        off = o;
+                        i += 1;
+                    }
+                }
+                out[axis] = Some(if matches!(k, "right" | "bottom") {
+                    BgPos {
+                        frac: 1.0 - off.frac,
+                        px: -off.px,
+                    }
+                } else {
+                    off
+                });
+                slot = 1 - axis;
+            }
+            Some("center") => {
+                if out[slot].is_some() {
+                    slot = 1 - slot;
+                }
+                out[slot] = Some(BgPos::CENTER);
+                slot = 1 - slot;
+            }
+            _ => {
+                let p = lp(v)?;
+                if out[slot].is_some() {
+                    slot = 1 - slot;
+                }
+                out[slot] = Some(p);
+                slot = 1 - slot;
+            }
+        }
+    }
+    Some([
+        out[0].unwrap_or(BgPos::CENTER),
+        out[1].unwrap_or(BgPos::CENTER),
+    ])
+}
+
+/// `background-repeat` / `mask-repeat` de uma camada: repete em (x, y)?
+/// `space` e `round` repetem como `repeat`.
+fn bg_repeat(vals: &[Value]) -> Option<[bool; 2]> {
+    let one = |v: &Value| match v.ident()?.to_ascii_lowercase().as_str() {
+        "repeat" | "space" | "round" => Some(true),
+        "no-repeat" => Some(false),
+        _ => None,
+    };
+    match vals {
+        [v] if v.is_ident("repeat-x") => Some([true, false]),
+        [v] if v.is_ident("repeat-y") => Some([false, true]),
+        [v] => one(v).map(|r| [r, r]),
+        [a, b] => Some([one(a)?, one(b)?]),
+        _ => None,
+    }
+}
+
+/// O único valor de uma camada.
+fn one(l: &[Value]) -> Option<&Value> {
+    match l {
+        [v] => Some(v),
+        _ => None,
+    }
+}
+
+/// Lista separada por vírgulas, uma entrada por camada.
+fn per_layer<T>(vals: &[Value], f: impl Fn(&[Value]) -> Option<T>) -> Option<Vec<T>> {
+    vals.split(|v| *v == Value::Comma).map(f).collect()
+}
+
+/// `mask-*` / `-webkit-mask-*`. Devolve `false` se não é uma delas.
+fn apply_mask(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> bool {
+    let name = name.strip_prefix("-webkit-").unwrap_or(name);
+    if !name.starts_with("mask") {
+        return false;
+    }
+    let composite = |v: &Value| -> Option<MaskComposite> {
+        Some(match v.ident()?.to_ascii_lowercase().as_str() {
+            "add" | "source-over" => MaskComposite::Add,
+            "subtract" | "source-out" => MaskComposite::Subtract,
+            "intersect" | "source-in" => MaskComposite::Intersect,
+            "exclude" | "xor" => MaskComposite::Exclude,
+            _ => return None,
+        })
+    };
+    let mode = |v: &Value| -> Option<bool> {
+        Some(match v.ident()?.to_ascii_lowercase().as_str() {
+            "luminance" => true,
+            "alpha" | "match-source" => false,
+            _ => return None,
+        })
+    };
+    if name == "mask" && vals.len() == 1 && vals[0].is_ident("none") {
+        s.mask = None;
+        return true;
+    }
+    let base = s.mask.clone();
+    let m = Arc::make_mut(s.mask.get_or_insert_with(Default::default));
+    let ok = match name {
+        "mask-image" => per_layer(vals, |l| {
+            let v = one(l)?;
+            if v.is_ident("none") {
+                Some(None)
+            } else {
+                bg_image(v, mask_style(), c).map(Some)
+            }
+        })
+        .map(|v| m.images = v)
+        .is_some(),
+        "mask-size" => per_layer(vals, |l| bg_size(l, c))
+            .map(|v| m.sizes = v)
+            .is_some(),
+        "mask-position" => per_layer(vals, |l| bg_position(l, c))
+            .map(|v| m.positions = v)
+            .is_some(),
+        "mask-repeat" => per_layer(vals, bg_repeat).map(|v| m.repeats = v).is_some(),
+        "mask-composite" => per_layer(vals, |l| composite(one(l)?))
+            .map(|v| m.composites = v)
+            .is_some(),
+        "mask-mode" => per_layer(vals, |l| mode(one(l)?))
+            .map(|v| m.luminance = v)
+            .is_some(),
+        "mask" => {
+            // Atalho: cada camada traz imagem, posição / tamanho, repetição,
+            // composição e modo; o que falta volta ao inicial.
+            let mut spec = MaskSpec::default();
+            for layer in vals.split(|v| *v == Value::Comma) {
+                let mut image = None;
+                let (mut pos, mut size, mut rep) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut comp, mut lum) = (MaskComposite::Add, false);
+                let mut after_slash = false;
+                for v in layer {
+                    if let Some(img) = bg_image(v, mask_style(), c) {
+                        image = Some(img);
+                    } else if *v == Value::Slash {
+                        after_slash = true;
+                    } else if let Some(k) = composite(v) {
+                        comp = k;
+                    } else if let Some(l) = mode(v) {
+                        lum = l;
+                    } else if bg_repeat(std::slice::from_ref(v)).is_some() {
+                        rep.push(v.clone());
+                    } else if after_slash {
+                        size.push(v.clone());
+                    } else if is_pos_keyword(v)
+                        || matches!(v, Value::Number(_) | Value::Percent(_) | Value::Dim(..))
+                    {
+                        pos.push(v.clone());
+                    }
+                }
+                spec.images.push(image);
+                spec.positions.push(if pos.is_empty() {
+                    [BgPos::default(); 2]
+                } else {
+                    bg_position(&pos, c).unwrap_or_default()
+                });
+                spec.sizes.push(if size.is_empty() {
+                    BgSize::Auto
+                } else {
+                    bg_size(&size, c).unwrap_or(BgSize::Auto)
+                });
+                spec.repeats.push(bg_repeat(&rep).unwrap_or([true, true]));
+                spec.composites.push(comp);
+                spec.luminance.push(lum);
+            }
+            *m = spec;
+            true
+        }
+        _ => false,
+    };
+    if !ok {
+        s.mask = base;
+    }
+    ok
+}
+
+/// Estilo de referência para degradês de máscara: só o alfa conta, e
+/// `currentColor` (que aqui fica preto) é opaco como quase sempre.
+fn mask_style() -> &'static ComputedStyle {
+    static S: std::sync::OnceLock<ComputedStyle> = std::sync::OnceLock::new();
+    S.get_or_init(ComputedStyle::initial)
 }
 
 fn track(v: &Value, c: &LenCtx) -> Option<Track> {
@@ -983,6 +1272,29 @@ fn transform_origin(vals: &[Value], c: &LenCtx) -> Option<[Len; 2]> {
     Some([x.unwrap_or(Len::Pct(50.0)), y.unwrap_or(Len::Pct(50.0))])
 }
 
+/// `border-radius`: 1 a 4 raios horizontais e, depois de `/`, 1 a 4
+/// verticais (sem `/`, iguais aos horizontais). Ordem dos cantos: topo-
+/// esquerdo, topo-direito, base-direito, base-esquerdo.
+fn border_radius(vals: &[Value], c: &LenCtx) -> Option<[(Len, Len); 4]> {
+    let slash = vals
+        .iter()
+        .position(|v| matches!(v, Value::Slash | Value::Delim('/')));
+    let (hv, vv) = match slash {
+        Some(i) => (&vals[..i], &vals[i + 1..]),
+        None => (vals, vals),
+    };
+    let side = |vs: &[Value]| -> Option<[Len; 4]> {
+        let lens: Option<Vec<Len>> = vs.iter().map(|v| length(v, c)).collect();
+        let lens = lens?;
+        if lens.is_empty() || lens.len() > 4 || lens.iter().any(|l| l.is_auto() || *l == Len::Fit) {
+            return None;
+        }
+        four(&lens)
+    };
+    let (h, v) = (side(hv)?, side(vv)?);
+    Some([(h[0], v[0]), (h[1], v[1]), (h[2], v[2]), (h[3], v[3])])
+}
+
 /// Aplica uma declaração já com `var()` resolvido. Retorna `false` se inválida.
 pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> bool {
     let v0 = match vals.first() {
@@ -1002,29 +1314,38 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             }
         };
     }
+    if name.contains("mask") {
+        return apply_mask(s, name, vals, c);
+    }
     match name {
-        "display" => set!(
-            s.display,
-            match kw {
-                "none" => Some(Display::None),
-                "inline" => Some(Display::Inline),
-                "block" | "flow-root" | "run-in" => Some(Display::Block),
-                "grid" => Some(Display::Grid),
-                "inline-grid" => Some(Display::InlineGrid),
-                "inline-block" | "inline-table" => Some(Display::InlineBlock),
-                "list-item" => Some(Display::ListItem),
-                "table" => Some(Display::Table),
-                "table-row-group" | "table-header-group" | "table-footer-group" =>
-                    Some(Display::TableRowGroup),
-                "table-row" => Some(Display::TableRow),
-                "table-cell" => Some(Display::TableCell),
-                "table-caption" | "table-column" | "table-column-group" => Some(Display::Block),
-                "flex" => Some(Display::Flex),
-                "inline-flex" => Some(Display::InlineFlex),
-                "contents" => Some(Display::Contents),
-                _ => None,
+        "display" => {
+            let ok = set!(
+                s.display,
+                match kw {
+                    "none" => Some(Display::None),
+                    "inline" => Some(Display::Inline),
+                    "block" | "run-in" | "flow-root" => Some(Display::Block),
+                    "grid" => Some(Display::Grid),
+                    "inline-grid" => Some(Display::InlineGrid),
+                    "inline-block" | "inline-table" => Some(Display::InlineBlock),
+                    "list-item" => Some(Display::ListItem),
+                    "table" => Some(Display::Table),
+                    "table-row-group" | "table-header-group" | "table-footer-group" =>
+                        Some(Display::TableRowGroup),
+                    "table-row" => Some(Display::TableRow),
+                    "table-cell" => Some(Display::TableCell),
+                    "table-caption" | "table-column" | "table-column-group" => Some(Display::Block),
+                    "flex" => Some(Display::Flex),
+                    "inline-flex" => Some(Display::InlineFlex),
+                    "contents" => Some(Display::Contents),
+                    _ => None,
+                }
+            );
+            if ok {
+                s.flow_root = kw == "flow-root";
             }
-        ),
+            ok
+        }
         "position" => set!(
             s.position,
             match kw {
@@ -1180,17 +1501,48 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             )
         }
         "background-image" => {
-            let (layers, _, _) = bg_layers(vals, s, c);
+            let layers = bg_layers(vals, s, c).layers;
             s.bg_layers = (!layers.is_empty()).then(|| Arc::from(layers));
             true
         }
+        // Só a primeira camada da lista vale para todas.
         "background-size" => set!(
             s.bg_size,
-            match kw {
-                "cover" => Some(BgSize::Cover),
-                "contain" => Some(BgSize::Contain),
-                _ => Some(BgSize::Auto),
+            vals.split(|v| *v == Value::Comma)
+                .next()
+                .and_then(|l| bg_size(l, c))
+        ),
+        "background-position" => set!(
+            s.bg_position,
+            vals.split(|v| *v == Value::Comma)
+                .next()
+                .and_then(|l| bg_position(l, c))
+        ),
+        "background-position-x" | "background-position-y" => {
+            let axis = usize::from(name.ends_with('y'));
+            let first = vals.split(|v| *v == Value::Comma).next().unwrap_or(&[]);
+            let p = match first {
+                [v] if v.is_ident("center") => Some(BgPos::CENTER),
+                [v] if v.is_ident("left") || v.is_ident("top") => Some(BgPos::default()),
+                [v] if v.is_ident("right") || v.is_ident("bottom") => {
+                    Some(BgPos { frac: 1.0, px: 0.0 })
+                }
+                [v] => bg_position(&[v.clone(), Value::Ident("top".into())], c).map(|p| p[0]),
+                _ => None,
+            };
+            match p {
+                Some(p) => {
+                    s.bg_position[axis] = p;
+                    true
+                }
+                None => false,
             }
+        }
+        "background-repeat" => set!(
+            s.bg_repeat,
+            vals.split(|v| *v == Value::Comma)
+                .next()
+                .and_then(bg_repeat)
         ),
         "color" => set!(
             s.color,
@@ -1202,10 +1554,12 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         ),
         "background-color" => set!(s.background, color_or_current(v0, s)),
         "background" => {
-            let (layers, color, size) = bg_layers(vals, s, c);
-            s.background = color.unwrap_or(Color::TRANSPARENT);
-            s.bg_layers = (!layers.is_empty()).then(|| Arc::from(layers));
-            s.bg_size = size.unwrap_or(BgSize::Auto);
+            let p = bg_layers(vals, s, c);
+            s.background = p.color.unwrap_or(Color::TRANSPARENT);
+            s.bg_layers = (!p.layers.is_empty()).then(|| Arc::from(p.layers));
+            s.bg_size = p.size.unwrap_or(BgSize::Auto);
+            s.bg_position = p.position.unwrap_or_default();
+            s.bg_repeat = p.repeat.unwrap_or([true, true]);
             true
         }
         "font-size" => set!(s.font_size, font_size(v0, c)),
@@ -1282,11 +1636,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         },
         "letter-spacing" => set!(
             s.letter_spacing,
-            if kw == "normal" {
-                Some(0.0)
-            } else {
-                px(v0, c)
-            }
+            if kw == "normal" { Some(0.0) } else { px(v0, c) }
         ),
         "font-feature-settings"
         | "font-variant"
@@ -1376,7 +1726,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 .collect();
             set!(s.border_color, cols.as_deref().and_then(four))
         }
-        "border-radius" => set!(s.radius, length(v0, c)),
+        "border-radius" => set!(s.radius, border_radius(vals, c)),
         "border-top-left-radius"
         | "border-top-right-radius"
         | "border-bottom-left-radius"
@@ -1385,13 +1735,43 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         | "border-start-end-radius"
         | "border-end-start-radius"
         | "border-end-end-radius" => {
-            // Um raio só para a caixa: fica o maior dos cantos declarados.
-            let Some(l) = length(v0, c) else { return false };
-            if matches!(l, Len::Pct(_)) || l.or_zero(0.0) > s.radius.or_zero(0.0) {
-                s.radius = l;
+            let corner = match name {
+                "border-top-left-radius" | "border-start-start-radius" => 0,
+                "border-top-right-radius" | "border-start-end-radius" => 1,
+                "border-bottom-right-radius" | "border-end-end-radius" => 2,
+                _ => 3,
+            };
+            let h = length(v0, c);
+            let v = vals.get(1).map_or(h, |v| length(v, c));
+            match (h, v) {
+                (Some(h), Some(v)) if !h.is_auto() && !v.is_auto() => {
+                    s.radius[corner] = (h, v);
+                    true
+                }
+                _ => false,
             }
-            true
         }
+        "float" => set!(
+            s.float,
+            match kw {
+                "left" | "inline-start" => Some(Float::Left),
+                "right" | "inline-end" => Some(Float::Right),
+                "none" => Some(Float::None),
+                _ => None,
+            }
+        ),
+        "clear" => set!(
+            s.clear,
+            match kw {
+                "left" | "inline-start" => Some(Clear::Left),
+                "right" | "inline-end" => Some(Clear::Right),
+                "both" => Some(Clear::Both),
+                "none" => Some(Clear::None),
+                _ => None,
+            }
+        ),
+        "mix-blend-mode" => set!(s.blend, Blend::from_keyword(kw)),
+        "background-blend-mode" => set!(s.bg_blend, Blend::from_keyword(kw)),
         "width" => set!(s.width, length(v0, c)),
         "height" => set!(s.height, length(v0, c)),
         "min-width" => set!(s.min_width, length(v0, c)),
@@ -1861,7 +2241,8 @@ fn font_variants(fv: &mut FontVariants, name: &str, vals: &[Value]) -> bool {
             let mut lig = [0u32; 2];
             let (mut num, mut caps) = (0u32, 0u32);
             if kw == "none" && group.map_or(true, |g| g == 0) {
-                lig[1] = feature::LIGA | feature::CLIG | feature::DLIG | feature::HLIG | feature::CALT;
+                lig[1] =
+                    feature::LIGA | feature::CLIG | feature::DLIG | feature::HLIG | feature::CALT;
             } else if kw != "normal" {
                 for v in vals {
                     let Some(k) = v.ident().map(|k| k.to_ascii_lowercase()) else {
@@ -1911,6 +2292,57 @@ mod tests {
     }
 
     #[test]
+    fn border_radius_corners() {
+        let mut s = ComputedStyle::initial();
+        assert!(!s.has_radius());
+        // Quatro valores: topo-esquerdo, topo-direito, base-direito, base-esquerdo.
+        assert!(apply_str(&mut s, "border-radius", "1px 2px 3px 4px"));
+        let r = s.radii(100.0, 100.0);
+        assert_eq!(r.x, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(r.y, r.x);
+        // Elíptico com `/`; porcentagem horizontal da largura, vertical da altura.
+        assert!(apply_str(&mut s, "border-radius", "10% / 20px 5px"));
+        let r = s.radii(200.0, 100.0);
+        assert_eq!(r.x, [20.0; 4]);
+        assert_eq!(r.y, [20.0, 5.0, 20.0, 5.0]);
+        // Tailwind `rounded-t-lg`: só os de cima.
+        assert!(apply_str(&mut s, "border-radius", "0"));
+        assert!(apply_str(&mut s, "border-top-left-radius", "8px"));
+        assert!(apply_str(&mut s, "border-top-right-radius", "8px"));
+        let r = s.radii(50.0, 50.0);
+        assert_eq!(r.x, [8.0, 8.0, 0.0, 0.0]);
+        assert!(apply_str(&mut s, "border-bottom-left-radius", "4px 6px"));
+        assert_eq!(s.radii(50.0, 50.0).y[3], 6.0);
+        // 50% num retângulo: elipse.
+        assert!(apply_str(&mut s, "border-radius", "50%"));
+        let r = s.radii(80.0, 40.0);
+        assert_eq!((r.x[0], r.y[0]), (40.0, 20.0));
+        assert!(!apply_str(&mut s, "border-radius", "auto"));
+    }
+
+    #[test]
+    fn float_clear_blend_flow_root() {
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(&mut s, "float", "right"));
+        assert!(apply_str(&mut s, "clear", "both"));
+        assert!(apply_str(&mut s, "mix-blend-mode", "multiply"));
+        assert!(apply_str(&mut s, "background-blend-mode", "screen"));
+        assert_eq!((s.float, s.clear), (Float::Right, Clear::Both));
+        assert_eq!((s.blend, s.bg_blend), (Blend::Multiply, Blend::Screen));
+        assert!(s.is_bfc_root(), "float cria contexto de formatação");
+        let mut b = ComputedStyle::initial();
+        assert!(apply_str(&mut b, "display", "flow-root"));
+        assert!(b.flow_root && b.display == Display::Block && b.is_bfc_root());
+        assert!(apply_str(&mut b, "display", "block"));
+        assert!(!b.flow_root && !b.is_bfc_root());
+        // Float vira bloco.
+        let mut f = ComputedStyle::initial();
+        assert!(apply_str(&mut f, "float", "left"));
+        f.finalize();
+        assert_eq!(f.display, Display::Block);
+    }
+
+    #[test]
     fn lengths_and_calc() {
         let l = |s: &str| length(&parse_value(s)[0], &C);
         assert_eq!(l("2em"), Some(Len::Px(32.0)));
@@ -1946,6 +2378,92 @@ mod tests {
     }
 
     #[test]
+    fn background_position_size_and_repeat() {
+        let mut s = ComputedStyle::initial();
+        apply_str(&mut s, "background-position", "right 10px bottom");
+        assert_eq!(
+            s.bg_position,
+            [
+                BgPos {
+                    frac: 1.0,
+                    px: -10.0
+                },
+                BgPos { frac: 1.0, px: 0.0 }
+            ]
+        );
+        apply_str(&mut s, "background-position", "-400px 0");
+        assert_eq!(
+            s.bg_position,
+            [
+                BgPos {
+                    frac: 0.0,
+                    px: -400.0
+                },
+                BgPos::default()
+            ]
+        );
+        apply_str(&mut s, "background-position", "top");
+        assert_eq!(s.bg_position, [BgPos::CENTER, BgPos::default()]);
+        apply_str(&mut s, "background-size", "54px 54px");
+        assert_eq!(s.bg_size, BgSize::Explicit(Len::Px(54.0), Len::Px(54.0)));
+        apply_str(&mut s, "background-size", "200% auto");
+        assert_eq!(s.bg_size, BgSize::Explicit(Len::Pct(200.0), Len::Auto));
+        apply_str(&mut s, "background-repeat", "repeat-x");
+        assert_eq!(s.bg_repeat, [true, false]);
+        apply_str(
+            &mut s,
+            "background",
+            "linear-gradient(red, blue) 100% 0 / 200% 100% no-repeat",
+        );
+        assert_eq!(
+            s.bg_position,
+            [BgPos { frac: 1.0, px: 0.0 }, BgPos::default()]
+        );
+        assert_eq!(
+            s.bg_size,
+            BgSize::Explicit(Len::Pct(200.0), Len::Pct(100.0))
+        );
+        assert_eq!(s.bg_repeat, [false, false]);
+    }
+
+    #[test]
+    fn mask_longhands_and_shorthand() {
+        let mut s = ComputedStyle::initial();
+        apply_str(
+            &mut s,
+            "-webkit-mask-image",
+            "radial-gradient(#000 30%, #0000 75%), none",
+        );
+        let m = s.mask.clone().expect("máscara");
+        assert!(m.is_active() && m.images.len() == 2 && m.images[1].is_none());
+        let BgImage::Gradient(g) = m.images[0].as_ref().unwrap() else {
+            panic!("{m:?}")
+        };
+        assert!(g.radial && g.stops[0].1 == Some(Len::Pct(30.0)));
+        apply_str(&mut s, "mask-composite", "intersect, exclude");
+        apply_str(&mut s, "-webkit-mask-composite", "source-out");
+        apply_str(&mut s, "mask-size", "10px 20px");
+        let m = s.mask.clone().unwrap();
+        assert_eq!(m.composites, vec![MaskComposite::Subtract]);
+        assert_eq!(
+            m.sizes,
+            vec![BgSize::Explicit(Len::Px(10.0), Len::Px(20.0))]
+        );
+        apply_str(
+            &mut s,
+            "mask",
+            "linear-gradient(90deg, #0000, #000 10% 90%, #0000) center / 50% no-repeat luminance",
+        );
+        let m = s.mask.clone().unwrap();
+        assert_eq!(m.images.len(), 1);
+        assert_eq!(m.positions, vec![[BgPos::CENTER, BgPos::CENTER]]);
+        assert_eq!(m.sizes, vec![BgSize::Explicit(Len::Pct(50.0), Len::Auto)]);
+        assert_eq!((m.repeats[0], m.luminance[0]), ([false, false], true));
+        apply_str(&mut s, "mask", "none");
+        assert!(s.mask.is_none());
+    }
+
+    #[test]
     fn background_gradient_layers() {
         let mut s = ComputedStyle::initial();
         apply_str(
@@ -1960,8 +2478,80 @@ mod tests {
             panic!("{layers:?}")
         };
         assert_eq!(g.angle, 90.0);
-        assert_eq!(g.stops[0], (Color::rgb(255, 0, 0), Some(0.1)));
+        assert_eq!(g.stops[0], (Color::rgb(255, 0, 0), Some(Len::Pct(10.0))));
         assert!(matches!(&layers[1], BgImage::Url(u) if &**u == "a.png"));
+    }
+
+    #[test]
+    fn font_feature_properties() {
+        use rush_gfx::{feature, font_settings, FontFeatures};
+        let mut s = ComputedStyle::initial();
+        assert_eq!(s.font().features, FontFeatures::DEFAULT);
+        assert!(apply_str(
+            &mut s,
+            "font-feature-settings",
+            "\"liga\" 0, \"tnum\", \"ss01\" on"
+        ));
+        let f = s.font().features;
+        assert!(!f.has(feature::LIGA) && f.has(feature::TNUM) && f.has(feature::SS01));
+        assert!(f.has(feature::CLIG) && f.has(feature::KERN));
+        // Tag desconhecida e valor > 1 vão para a tabela de listas raras.
+        assert!(apply_str(
+            &mut s,
+            "font-feature-settings",
+            "\"salt\" 2, \"zzzz\""
+        ));
+        let f = s.font().features;
+        assert!(f.has(feature::SALT));
+        let extra = font_settings::get(f.extra).unwrap();
+        assert_eq!(&extra[..], &[(*b"salt", 2.0), (*b"zzzz", 1.0)]);
+        assert!(!apply_str(&mut s, "font-feature-settings", "\"toolong\" 1"));
+        // font-variant-* e a precedência de font-feature-settings.
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(&mut s, "font-variant-ligatures", "none"));
+        assert!(!s.font().features.has(feature::LIGA));
+        assert!(!s.font().features.has(feature::CALT));
+        assert!(apply_str(&mut s, "font-feature-settings", "\"liga\""));
+        assert!(
+            s.font().features.has(feature::LIGA),
+            "feature-settings vence"
+        );
+        assert!(apply_str(
+            &mut s,
+            "font-variant-numeric",
+            "tabular-nums slashed-zero"
+        ));
+        assert!(s.font().features.has(feature::TNUM | feature::ZERO));
+        assert!(!apply_str(&mut s, "font-variant-numeric", "small-caps"));
+        assert!(apply_str(
+            &mut s,
+            "font-variant-ligatures",
+            "no-common-ligatures contextual"
+        ));
+        let f = s.font().features;
+        assert!(!f.has(feature::CLIG) && f.has(feature::CALT));
+        assert!(apply_str(&mut s, "font-kerning", "none"));
+        assert!(!s.font().features.has(feature::KERN));
+        // Variações, tamanho óptico e síntese.
+        assert!(apply_str(
+            &mut s,
+            "font-variation-settings",
+            "\"wght\" 650, \"slnt\" -10"
+        ));
+        let v = font_settings::get(s.font().features.variations).unwrap();
+        assert_eq!(&v[..], &[(*b"wght", 650.0), (*b"slnt", -10.0)]);
+        assert!(apply_str(&mut s, "font-optical-sizing", "none"));
+        assert!(apply_str(&mut s, "font-synthesis", "style"));
+        let fl = s.font().features.flags;
+        assert_eq!(
+            fl,
+            FontFeatures::NO_OPTICAL_SIZING | FontFeatures::NO_SYNTH_WEIGHT
+        );
+        assert!(apply_str(&mut s, "font-synthesis-weight", "auto"));
+        assert_eq!(s.font().features.flags, FontFeatures::NO_OPTICAL_SIZING);
+        // Herdadas.
+        let child = ComputedStyle::inherit_from(&s);
+        assert_eq!(child.font().features, s.font().features);
     }
 
     #[test]
@@ -1989,7 +2579,7 @@ mod tests {
         assert!(apply_str(&mut s, "line-height", "calc(1.75 / 1.25)"));
         assert_eq!(s.line_height, LineHeight::Factor(1.4));
         assert!(apply_str(&mut s, "border-radius", "calc(infinity * 1px)"));
-        assert_eq!(s.radius_px(40.0, 20.0), 10.0);
+        assert_eq!(s.radii(40.0, 20.0).as_uniform(), Some(10.0));
         assert!(apply_str(
             &mut s,
             "translate",

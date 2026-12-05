@@ -128,6 +128,9 @@ pub(crate) enum Op {
     /// Comparação + salto (fusão de `Lt; JumpIfFalse`...): compara os dois
     /// do topo com `CMP_*` e salta se o resultado for falso.
     JumpIfNot(u8, u32),
+    /// Igual a `JumpIfNot`, mas salta se a comparação for verdadeira (teste
+    /// no fim de laços rotacionados: `Lt; JumpIfTrue`).
+    JumpIfCmp(u8, u32),
     /// `r++`/`r--` num registrador, com o valor descartado.
     IncReg(u32),
     DecReg(u32),
@@ -192,9 +195,41 @@ pub(crate) enum Op {
     TryEnd,
     /// Lança erro: tipo (`ERR_*`) e mensagem (string).
     ThrowError(u8, u32),
-    // --- diversos
-    Yield,
+    // --- geradores e async
+    /// Fim do prólogo de um gerador: cria o objeto gerador e suspende
+    /// (1 = gerador assíncrono; 2 = topo de módulo, uma corrotina async).
+    InitialYield(u8),
+    /// Suspende entregando o topo. Ao retomar: `next` salta para o alvo com
+    /// o valor recebido; `return` segue na instrução seguinte (sequência de
+    /// retorno); `throw` lança no ponto.
+    Yield(u32),
     Await,
+    /// `yield*` síncrono: registradores `r` (iterador), `r+1` (next) e
+    /// `r+2` (modo da retomada); o valor recebido está no topo. Seguido de
+    /// `Jump(fim)` e da sequência de retorno.
+    YieldDelegate(u32),
+    /// `yield*` assíncrono, em três passos: chama o método do iterador,
+    /// `Await`, e examina o resultado.
+    AsyncDelegateCall(u32),
+    AsyncDelegateStep(u32),
+    /// `[obj]` → `[iter next]` (iterador assíncrono).
+    GetAsyncIterator,
+    /// Chama `next` do iterador em `r`/`r+1` → `[resultado]`.
+    CallIterNext(u32),
+    /// `[resultado]` → `[valor done]` (marca `r+2` quando acaba).
+    IterResultUnpack(u32),
+    /// Chama `return` do iterador em `r` se ainda aberto → `[resultado]`.
+    AsyncCloseCall(u32),
+    // --- diversos
+    /// Regexp literal (índice em `Code::regexps`).
+    RegExp(u32),
+    /// `BigInt` literal (índice em `strs`).
+    BigInt(u32),
+    ImportMeta,
+    /// `import(x)` → promise.
+    DynamicImport,
+    /// Lê uma ligação importada (índice em `ModuleInfo.imports`).
+    GetImport(u32),
 }
 
 pub(crate) const METHOD_ENUMERABLE: u8 = 1;
@@ -209,7 +244,7 @@ pub(crate) const PRIV_SETTER: u8 = 3;
 /// Campo público de instância.
 pub(crate) const FIELD_PUBLIC: u8 = 10;
 
-pub(crate) const ERR_TYPE: u8 = 0;
+// 0 = TypeError (o padrão para qualquer outro código).
 pub(crate) const ERR_SYNTAX: u8 = 1;
 pub(crate) const ERR_REFERENCE: u8 = 2;
 
@@ -248,6 +283,8 @@ pub(crate) struct Code {
     pub(crate) sites: Vec<PropSite>,
     pub(crate) globals: Vec<GlobalDecls>,
     pub(crate) templates: Vec<(Vec<Option<StrRef>>, Vec<StrRef>)>,
+    /// Regexps literais: padrão, flags e o programa compilado (cache).
+    pub(crate) regexps: Vec<RegExpLit>,
     /// Registradores (parâmetros primeiro).
     pub(crate) n_regs: u32,
     pub(crate) n_params: u32,
@@ -261,6 +298,32 @@ pub(crate) struct Code {
     pub(crate) call_names: Vec<(u32, u32)>,
     pub(crate) name: Atom,
     pub(crate) script: Rc<ScriptInfo>,
+    /// Registro estático do módulo (só no código de topo de um módulo).
+    pub(crate) module: Option<Rc<ModuleInfo>>,
+}
+
+/// Nome importado: um export do outro módulo ou o namespace inteiro.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImportName {
+    Name(Atom),
+    Namespace,
+}
+
+/// Descrição estática de um módulo, produzida pelo compilador.
+#[derive(Default, Debug)]
+pub(crate) struct ModuleInfo {
+    /// Especificadores pedidos (sem repetição), na ordem do fonte.
+    pub(crate) requests: Vec<Rc<str>>,
+    /// Ligações importadas: (pedido, nome). O índice é o de `GetImport`.
+    pub(crate) imports: Vec<(u32, ImportName)>,
+    /// (nome exportado, slot no ambiente do módulo).
+    pub(crate) local_exports: Vec<(Atom, u32)>,
+    /// (nome exportado, pedido, nome no outro módulo).
+    pub(crate) indirect_exports: Vec<(Atom, u32, ImportName)>,
+    /// `export * from` (pedidos).
+    pub(crate) star_exports: Vec<u32>,
+    /// Slots do ambiente do módulo.
+    pub(crate) env_size: u32,
 }
 
 impl Code {
@@ -296,6 +359,13 @@ impl Code {
             + self.sites.len() * std::mem::size_of::<PropSite>()
             + self.positions.len()
     }
+}
+
+/// Regexp literal de um `Code`, compilada no primeiro uso.
+pub(crate) struct RegExpLit {
+    pub(crate) pattern: StrRef,
+    pub(crate) flags: StrRef,
+    pub(crate) prog: OnceCell<Rc<crate::regexp::Program>>,
 }
 
 /// Codifica a tabela de posições (ver [`Code::positions`]).
@@ -342,6 +412,10 @@ pub(crate) struct ScriptInfo {
     pub(crate) name: String,
     pub(crate) source: Rc<str>,
     line_starts: OnceCell<Vec<u32>>,
+    /// Índice do registro de módulo (`u32::MAX` = script clássico).
+    pub(crate) module_id: std::cell::Cell<u32>,
+    /// Nomes locais importados (módulos), na ordem de `ModuleInfo.imports`.
+    pub(crate) imports: RefCell<Vec<Atom>>,
 }
 
 impl ScriptInfo {
@@ -350,6 +424,8 @@ impl ScriptInfo {
             name: name.to_string(),
             source,
             line_starts: OnceCell::new(),
+            module_id: std::cell::Cell::new(u32::MAX),
+            imports: RefCell::new(Vec::new()),
         }
     }
 

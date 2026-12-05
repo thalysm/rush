@@ -104,6 +104,125 @@ pub fn parse(html: &str) -> Document {
     b.doc
 }
 
+/// Analisa um fragmento HTML (`innerHTML`, `insertAdjacentHTML`). Os nós
+/// ficam como filhos da raiz do documento devolvido; o chamador os copia
+/// para o documento de destino ([`Document::import_children`]). `html`,
+/// `head` e `body` no fragmento são ignorados, como no algoritmo de
+/// fragmentos da especificação.
+pub fn parse_fragment(html: &str) -> Document {
+    let mut b = Builder {
+        doc: Document::new(),
+        stack: Vec::with_capacity(16),
+        html: Some(NodeId::ROOT),
+        head: Some(NodeId::ROOT),
+        body: Some(NodeId::ROOT),
+        mode: Mode::InBody,
+        saw_doctype: true,
+    };
+    for tok in Tokenizer::new(html) {
+        match tok {
+            Token::Doctype(_) => {}
+            t => b.token(t),
+        }
+    }
+    b.doc
+}
+
+/// Elementos cujo conteúdo é texto cru (não escapado na serialização).
+const RAW_SERIALIZE: &[&str] = &[
+    "script",
+    "style",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "plaintext",
+    "noscript",
+];
+
+/// Serializa os filhos de `id` (`innerHTML`).
+pub fn serialize_children(doc: &Document, id: NodeId) -> String {
+    let mut out = String::new();
+    let raw = doc.tag(id).is_some_and(|t| RAW_SERIALIZE.contains(&t));
+    for c in doc.children(id) {
+        serialize_into(doc, c, raw, &mut out);
+    }
+    out
+}
+
+/// Serializa o nó e os descendentes (`outerHTML`).
+pub fn serialize_node(doc: &Document, id: NodeId) -> String {
+    let mut out = String::new();
+    let raw = doc
+        .parent(id)
+        .and_then(|p| doc.tag(p))
+        .is_some_and(|t| RAW_SERIALIZE.contains(&t));
+    serialize_into(doc, id, raw, &mut out);
+    out
+}
+
+fn escape_into(s: &str, attr: bool, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            '"' if attr => out.push_str("&quot;"),
+            '<' if !attr => out.push_str("&lt;"),
+            '>' if !attr => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn serialize_into(doc: &Document, id: NodeId, raw_parent: bool, out: &mut String) {
+    match doc.data(id) {
+        NodeData::Text(t) => {
+            if raw_parent {
+                out.push_str(t);
+            } else {
+                escape_into(t, false, out);
+            }
+        }
+        NodeData::Comment(c) => {
+            out.push_str("<!--");
+            out.push_str(c);
+            out.push_str("-->");
+        }
+        NodeData::Doctype(n) => {
+            out.push_str("<!DOCTYPE ");
+            out.push_str(n);
+            out.push('>');
+        }
+        NodeData::Document => {
+            for c in doc.children(id) {
+                serialize_into(doc, c, false, out);
+            }
+        }
+        NodeData::Element(e) => {
+            out.push('<');
+            out.push_str(&e.tag);
+            for a in &e.attrs {
+                out.push(' ');
+                out.push_str(&a.name);
+                out.push_str("=\"");
+                escape_into(&a.value, true, out);
+                out.push('"');
+            }
+            out.push('>');
+            if VOID.contains(&&*e.tag) {
+                return;
+            }
+            let raw = RAW_SERIALIZE.contains(&&*e.tag);
+            for c in doc.children(id) {
+                serialize_into(doc, c, raw, out);
+            }
+            out.push_str("</");
+            out.push_str(&e.tag);
+            out.push('>');
+        }
+    }
+}
+
 impl Builder {
     fn current(&self) -> NodeId {
         *self.stack.last().unwrap_or(&NodeId::ROOT)
@@ -418,6 +537,22 @@ mod tests {
         assert_eq!(
             d.text_content(d.find_element("style").unwrap()),
             "p{color:red}"
+        );
+    }
+
+    #[test]
+    fn fragment_and_serialize_round_trip() {
+        let src = "<p class=\"a\">um &amp; <b>dois</b></p><img src=\"x.png\" alt=\"&quot;\">texto<!--c-->";
+        let f = parse_fragment(src);
+        assert_eq!(f.children(NodeId::ROOT).count(), 4);
+        assert_eq!(serialize_children(&f, NodeId::ROOT), src);
+        // Estrutura implícita não é criada num fragmento.
+        let f = parse_fragment("<li>a<li>b");
+        assert_eq!(tags_under(&f, NodeId::ROOT), ["li", "li"]);
+        let f = parse_fragment("<script>if (a < b) {}</script>");
+        assert_eq!(
+            serialize_children(&f, NodeId::ROOT),
+            "<script>if (a < b) {}</script>"
         );
     }
 

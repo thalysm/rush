@@ -1,0 +1,417 @@
+//! Execução de `<script>`.
+//!
+//! O documento chega inteiro (o motor não analisa o HTML aos poucos), então
+//! a ordem do navegador é reproduzida assim:
+//!
+//! 1. scripts clássicos do parser, sem `async`/`defer`, em ordem (cada um
+//!    espera o anterior; os externos são todos pedidos de uma vez, como o
+//!    *preload scanner* faz);
+//! 2. `defer` e módulos sem `async`, em ordem;
+//! 3. `DOMContentLoaded`;
+//! 4. `async` (clássicos e módulos) quando chegam;
+//! 5. `load` quando não há mais scripts do parser nem folhas pendentes.
+//!
+//! Scripts inseridos por JS: inline roda na hora; externos e módulos rodam
+//! quando chegam. `type` desconhecido (JSON, `importmap`, templates) não
+//! roda; `nomodule` é ignorado, já que módulos são suportados.
+
+use std::time::Instant;
+
+use rush_dom::NodeId;
+use rush_js::Runtime;
+
+use crate::dom::fire;
+use crate::state::{with, Purpose, ReadyState, ScriptMode, ScriptRec, ScriptStatus, State, Target};
+
+/// Tipo de um `<script>`: `Some(false)` clássico, `Some(true)` módulo,
+/// `None` não executa.
+fn script_kind(s: &State, id: NodeId) -> Option<bool> {
+    let e = s.doc.element(id)?;
+    let t = e.attr("type").map(|t| t.trim().to_ascii_lowercase());
+    match t.as_deref() {
+        None | Some("") => {}
+        Some("module") => return Some(true),
+        Some(t) if is_js_mime(t) => {}
+        _ => return None,
+    }
+    if let Some(l) = e.attr("language") {
+        if !l.is_empty() && !l.eq_ignore_ascii_case("javascript") && e.attr("type").is_none() {
+            return None;
+        }
+    }
+    if e.attr("nomodule").is_some() {
+        return None;
+    }
+    Some(false)
+}
+
+fn is_js_mime(t: &str) -> bool {
+    let t = t.split(';').next().unwrap_or("").trim();
+    matches!(
+        t,
+        "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "application/ecmascript"
+            | "text/ecmascript"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-javascript"
+            | "text/x-ecmascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+    )
+}
+
+/// Pede um script (ou acha no cache das pré-cargas).
+fn fetch_script(s: &mut State, idx: usize, url: &str) {
+    if let Some(entry) = s.script_cache.get(url) {
+        match entry {
+            Some(Ok(text)) => {
+                let text = text.clone();
+                let rec = &mut s.scripts[idx];
+                rec.text = Some(text);
+                rec.status = ScriptStatus::Ready;
+                if rec.mode == ScriptMode::Async {
+                    s.tasks.push_back(crate::state::Task::Script(idx));
+                }
+                return;
+            }
+            Some(Err(_)) => {
+                s.scripts[idx].status = ScriptStatus::Failed;
+                if s.scripts[idx].mode == ScriptMode::Async {
+                    s.tasks.push_back(crate::state::Task::Script(idx));
+                }
+                return;
+            }
+            None => {
+                // Pré-carga em curso: espera por ela (agora com pressa).
+                s.net.promote(url);
+                s.script_waiters.push((url.to_string(), idx));
+                return;
+            }
+        }
+    }
+    s.script_cache.insert(url.to_string(), None);
+    s.script_waiters.push((url.to_string(), idx));
+    s.request(url, Purpose::Prefetch(url.to_string()));
+}
+
+/// `<link rel=modulepreload>` e afins: começa a buscar já.
+pub(crate) fn prefetch(s: &mut State, url: &str) {
+    if s.script_cache.contains_key(url) {
+        return;
+    }
+    s.script_cache.insert(url.to_string(), None);
+    s.request_prio(
+        url,
+        Purpose::Prefetch(url.to_string()),
+        crate::net::PRIO_PRELOAD,
+    );
+}
+
+/// Resposta de um script (ou pré-carga): guarda no cache e acorda quem
+/// esperava.
+pub(crate) fn on_response(s: &mut State, url: &str, result: Result<rush_engine::Resource, String>) {
+    let entry = match result {
+        Ok(res) if (200..300).contains(&res.status) || res.status == 0 => {
+            Ok(rush_engine::decode_text(&res.body, &res.content_type))
+        }
+        Ok(res) => Err(format!("HTTP {}", res.status)),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = &entry {
+        s.log(&format!("[js] script {url}: {e}"));
+    }
+    let waiting: Vec<usize> = s
+        .script_waiters
+        .iter()
+        .filter(|(u, _)| u == url)
+        .map(|w| w.1)
+        .collect();
+    s.script_waiters.retain(|(u, _)| u != url);
+    for idx in waiting {
+        let rec = &mut s.scripts[idx];
+        match &entry {
+            Ok(t) => {
+                rec.text = Some(t.clone());
+                rec.status = ScriptStatus::Ready;
+            }
+            Err(_) => rec.status = ScriptStatus::Failed,
+        }
+        if rec.mode == ScriptMode::Async {
+            s.tasks.push_back(crate::state::Task::Script(idx));
+        }
+    }
+    // Módulos esperando dependências.
+    crate::modules::on_fetched(s, url, entry.is_ok());
+    if let Ok(t) = &entry {
+        crate::modules::warm(s, url, t);
+    }
+    s.script_cache.insert(url.to_string(), Some(entry));
+}
+
+/// Acha os scripts do documento carregado (chamado uma vez, no início).
+pub(crate) fn discover(s: &mut State) {
+    let ids: Vec<NodeId> = s
+        .doc
+        .descendants(NodeId::ROOT)
+        .filter(|&n| s.doc.is_tag(n, "script"))
+        .collect();
+    let base = s.base_url();
+    for id in ids {
+        s.started_scripts.insert(id);
+        let Some(module) = script_kind(s, id) else {
+            continue;
+        };
+        let e = s.doc.element(id).expect("script é elemento");
+        let src = e.attr("src").map(str::trim).filter(|v| !v.is_empty());
+        let url = src.and_then(|h| crate::url::resolve(&base, h));
+        if src.is_some() && url.is_none() {
+            continue;
+        }
+        let is_async = e.attr("async").is_some();
+        let mode = if module {
+            if is_async {
+                ScriptMode::Async
+            } else {
+                ScriptMode::Defer
+            }
+        } else if url.is_some() && is_async {
+            ScriptMode::Async
+        } else if url.is_some() && e.attr("defer").is_some() {
+            ScriptMode::Defer
+        } else {
+            ScriptMode::Sync
+        };
+        let text = if url.is_none() {
+            Some(s.doc.text_content(id))
+        } else {
+            None
+        };
+        let idx = s.scripts.len();
+        s.scripts.push(ScriptRec {
+            node: id,
+            module,
+            mode,
+            url: url.clone(),
+            status: if text.is_some() {
+                ScriptStatus::Ready
+            } else {
+                ScriptStatus::Fetching
+            },
+            text,
+        });
+        match mode {
+            ScriptMode::Sync => s.parser_queue.push_back(idx),
+            ScriptMode::Defer => s.defer_queue.push_back(idx),
+            ScriptMode::Async => s.async_pending += 1,
+        }
+        if let Some(u) = url {
+            fetch_script(s, idx, &u);
+        } else if mode == ScriptMode::Async {
+            s.tasks.push_back(crate::state::Task::Script(idx));
+        }
+    }
+}
+
+/// Um `<script>` foi conectado ao documento por JS.
+pub(crate) fn on_connected(rt: &mut Runtime, id: NodeId) {
+    let idx = with(|s| {
+        if s.started_scripts.contains(&id) || !s.doc.is_connected(id) {
+            return None;
+        }
+        let module = script_kind(s, id)?;
+        let e = s.doc.element(id)?;
+        let src = e
+            .attr("src")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let text = s.doc.text_content(id);
+        if src.is_none() && text.is_empty() {
+            // Sem conteúdo ainda: roda quando ganhar `src` ou texto.
+            return None;
+        }
+        s.started_scripts.insert(id);
+        let base = s.base_url();
+        let url = src.as_deref().and_then(|h| crate::url::resolve(&base, h));
+        if src.is_some() && url.is_none() {
+            s.tasks.push_back(crate::state::Task::Event {
+                target: Target::Node(id),
+                kind: "error",
+                bubbles: false,
+            });
+            return None;
+        }
+        let idx = s.scripts.len();
+        s.scripts.push(ScriptRec {
+            node: id,
+            module,
+            mode: ScriptMode::Async,
+            url: url.clone(),
+            status: if url.is_some() {
+                ScriptStatus::Fetching
+            } else {
+                ScriptStatus::Ready
+            },
+            text: url.is_none().then_some(text),
+        });
+        if let Some(u) = url {
+            fetch_script(s, idx, &u);
+            return None;
+        }
+        Some(idx)
+    });
+    // Inline inserido por JS: roda já (módulo inline espera as dependências).
+    if let Some(idx) = idx {
+        run(rt, idx);
+    }
+}
+
+/// Roda o script `idx` (ou dispara `error` se falhou).
+pub(crate) fn run(rt: &mut Runtime, idx: usize) {
+    let (node, module, status, url, text, external) = with(|s| {
+        let r = &mut s.scripts[idx];
+        let st = r.status;
+        if st != ScriptStatus::Done {
+            r.status = ScriptStatus::Done;
+        }
+        (
+            r.node,
+            r.module,
+            st,
+            r.url.clone(),
+            r.text.take(),
+            r.url.is_some(),
+        )
+    });
+    match status {
+        ScriptStatus::Done | ScriptStatus::Fetching => {}
+        ScriptStatus::Failed => {
+            fire(rt, Target::Node(node), "error", false);
+        }
+        ScriptStatus::Ready if module => {
+            let name = url.clone().unwrap_or_else(|| with(|s| s.url.href()));
+            crate::modules::start(rt, node, &name, text.unwrap_or_default(), external);
+        }
+        ScriptStatus::Ready => {
+            let name = url.unwrap_or_else(|| with(|s| format!("{}#inline", s.url.href())));
+            execute_classic(rt, node, &text.unwrap_or_default(), &name);
+            if external {
+                fire(rt, Target::Node(node), "load", false);
+            }
+        }
+    }
+}
+
+/// Avalia um script clássico com `document.currentScript` apontando para ele.
+pub(crate) fn execute_classic(rt: &mut Runtime, node: NodeId, text: &str, name: &str) {
+    let prev = with(|s| s.current_script.replace(node));
+    let t0 = Instant::now();
+    let r = rt.eval_script(text, name);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if let Err(e) = r {
+        crate::report_error(rt, &e);
+    }
+    // "Clean up after running script": com a pilha JS vazia, as
+    // microtarefas rodam ainda com `currentScript` apontando para o script
+    // (o Turbopack do Next.js depende disso).
+    if !rush_js::embed::js_running(rt) {
+        crate::checkpoint(rt);
+    }
+    with(|s| {
+        s.current_script = prev;
+        s.stats.scripts_run += 1;
+        s.stats.script_ms += ms;
+        if ms > 50.0 {
+            let short = name.rsplit('/').next().unwrap_or(name).to_string();
+            s.log(&format!("[js] {short}: {ms:.0} ms"));
+        }
+    });
+}
+
+/// Avança os scripts do parser e os eventos do ciclo de vida do
+/// documento. Chamado pelo laço de eventos depois de cada tarefa.
+pub(crate) fn pump(rt: &mut Runtime) {
+    loop {
+        enum Next {
+            Run(usize),
+            Dcl,
+            Load,
+            Wait,
+        }
+        let next = with(|s| {
+            if let Some(&i) = s.parser_queue.front() {
+                if s.scripts[i].status == ScriptStatus::Fetching {
+                    return Next::Wait;
+                }
+                s.parser_queue.pop_front();
+                return Next::Run(i);
+            }
+            if !s.dcl_fired {
+                if let Some(&i) = s.defer_queue.front() {
+                    if s.scripts[i].status == ScriptStatus::Fetching {
+                        return Next::Wait;
+                    }
+                    s.defer_queue.pop_front();
+                    return Next::Run(i);
+                }
+                if s.modules_pending > 0 && s.module_defer_block {
+                    return Next::Wait;
+                }
+                return Next::Dcl;
+            }
+            if !s.load_fired
+                && s.async_pending == 0
+                && s.pending_sheets == 0
+                && s.modules_pending == 0
+            {
+                return Next::Load;
+            }
+            Next::Wait
+        });
+        match next {
+            Next::Run(i) => {
+                run(rt, i);
+                crate::checkpoint(rt);
+            }
+            Next::Dcl => {
+                with(|s| {
+                    s.dcl_fired = true;
+                    s.ready_state = ReadyState::Interactive;
+                });
+                fire(rt, Target::Node(NodeId::ROOT), "readystatechange", false);
+                crate::checkpoint(rt);
+                fire(rt, Target::Node(NodeId::ROOT), "DOMContentLoaded", true);
+                crate::checkpoint(rt);
+            }
+            Next::Load => {
+                with(|s| {
+                    s.load_fired = true;
+                    s.ready_state = ReadyState::Complete;
+                });
+                fire(rt, Target::Node(NodeId::ROOT), "readystatechange", false);
+                crate::checkpoint(rt);
+                fire(rt, Target::Window, "load", false);
+                crate::checkpoint(rt);
+                fire(rt, Target::Window, "pageshow", false);
+                crate::checkpoint(rt);
+            }
+            Next::Wait => return,
+        }
+    }
+}
+
+/// Um script `async` do parser terminou (para o evento `load`).
+pub(crate) fn async_done(s: &mut State, idx: usize) {
+    let r = &s.scripts[idx];
+    // Só os do parser contam para o `load` (os inseridos por JS não).
+    if r.mode == ScriptMode::Async && s.async_counted.insert(idx) && idx < s.parser_script_count {
+        s.async_pending = s.async_pending.saturating_sub(1);
+    }
+}

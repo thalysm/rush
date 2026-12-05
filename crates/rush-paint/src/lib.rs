@@ -9,19 +9,35 @@
 //! `PopLayer` são desenhados num buffer temporário pré-multiplicado
 //! (0xAARRGGBB), do tamanho da área visível da camada mais a margem do
 //! desfoque, que depois é filtrado e composto no destino. Veja o ADR 0009.
+//!
+//! Camadas vivas (`Layer::live`, animadas pelo motor) e o que é pintado por
+//! cima delas ficam num cache de bitmaps entre quadros (módulo `cache`).
 
+mod cache;
 mod fx;
 
+pub use cache::{cache_bytes, release_cache};
+
 use std::cell::Cell;
+use std::hash::Hasher;
+
+use cache::{Entry, Fx};
 
 use rush_gfx::{
-    Affine, Color, DisplayItem, Filter, FontSpec, GlyphBitmap, GlyphSource, Gradient, GradientKind,
-    Image, Layer, Rect, Shadow,
+    Affine, Blend, Color, DisplayItem, Filter, FontSpec, GlyphBitmap, GlyphSource, Gradient,
+    GradientKind, Image, Layer, Mask, MaskComposite, MaskImage, Radii, Rect, Shadow,
 };
 
 /// Teto de pixels de um buffer de camada (≈ 48 MiB). Camadas maiores são
 /// rasterizadas em escala menor.
 const MAX_LAYER_PX: usize = 12 << 20;
+
+/// Teto de pixels do bitmap guardado de uma camada viva (o conteúdo inteiro,
+/// não só a parte visível).
+const LIVE_MAX_PX: usize = 4 << 20;
+
+/// Teto de pixels de um grupo guardado (itens por cima de uma camada viva).
+const GROUP_MAX_PX: usize = 6 << 20;
 
 thread_local! {
     /// Estatísticas da última pintura: (camadas, maior buffer em bytes).
@@ -152,6 +168,41 @@ fn gradient_lut(g: &Gradient) -> Vec<u32> {
         .collect()
 }
 
+/// `blend_pm(dst, src, 256)` com dois canais por multiplicação (mesmo
+/// arredondamento): composição de bitmaps inteiros sobre o destino opaco.
+#[inline]
+fn over_opaque(dst: u32, src: u32) -> u32 {
+    let a = src >> 24;
+    if a == 255 {
+        return src & 0x00ff_ffff;
+    }
+    if a == 0 {
+        return dst;
+    }
+    let inv = 255 - a;
+    // ⌊(d·inv + 127) / 255⌋ = (y + 1 + (y >> 8)) >> 8, com y = d·inv + 127.
+    let y = (dst & 0x00ff_00ff) * inv + 0x007f_007f;
+    let rb = ((y + 0x0001_0001 + ((y >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
+    let y = ((dst >> 8) & 0xff) * inv + 0x7f;
+    let g = (y + 1 + (y >> 8)) >> 8;
+    let mut rb = (src & 0x00ff_00ff) + rb;
+    // Satura cada canal em 255 (só com pixel pré-multiplicado inválido).
+    let over = (rb >> 8) & 0x0001_0001;
+    rb = (rb | (over * 0xff)) & 0x00ff_00ff;
+    let g = (((src >> 8) & 0xff) + g).min(255);
+    rb | (g << 8)
+}
+
+/// [`lerp_px`] sem desvios (mesmo resultado): para laços quentes, onde
+/// `a == b` é imprevisível.
+#[inline(always)]
+fn mix_px(a: u32, b: u32, t: u32) -> u32 {
+    let s = 256 - t;
+    let rb = (((a & 0x00ff_00ff) * s + (b & 0x00ff_00ff) * t) >> 8) & 0x00ff_00ff;
+    let ag = (((a >> 8) & 0x00ff_00ff) * s + ((b >> 8) & 0x00ff_00ff) * t) & 0xff00_ff00;
+    rb | ag
+}
+
 /// Interpola dois pixels de 4 canais com peso `t` (0..=256) para `b`,
 /// dois canais por multiplicação.
 #[inline]
@@ -186,6 +237,90 @@ fn round_coverage(px: f32, py: f32, r: &Rect, radius: f32) -> f32 {
     };
     let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - radius;
     (0.5 - d).clamp(0.0, 1.0)
+}
+
+/// Cantos arredondados de uma área pintada (fundo, degradê, imagem): diz se
+/// uma linha cruza algum canto e dá a cobertura dos pixels nela. Raio único
+/// usa o cálculo de sempre (caminho rápido).
+struct Corners {
+    r: Rect,
+    radii: Radii,
+    uniform: Option<f32>,
+    top: f32,
+    bottom: f32,
+    active: bool,
+}
+
+impl Corners {
+    fn new(r: &Rect, radii: &Radii) -> Self {
+        let uniform = radii.as_uniform().map(|u| u.min(r.w / 2.0).min(r.h / 2.0));
+        let (radii, top, bottom) = match uniform {
+            Some(u) => (Radii::uniform(u), r.y + u, r.bottom() - u),
+            None => {
+                let f = radii.fit(r.w, r.h);
+                let (t, b) = (f.y[0].max(f.y[1]), f.y[2].max(f.y[3]));
+                (f, r.y + t, r.bottom() - b)
+            }
+        };
+        Corners {
+            r: *r,
+            radii,
+            uniform,
+            top,
+            bottom,
+            active: radii.max() >= 0.5,
+        }
+    }
+
+    #[inline]
+    fn row(&self, py: f32) -> bool {
+        self.active && (py < self.top || py > self.bottom)
+    }
+
+    #[inline]
+    fn cov(&self, px: f32, py: f32) -> f32 {
+        match self.uniform {
+            Some(u) => round_coverage(px, py, &self.r, u),
+            None => fx::corners_cov(px, py, &self.r, &self.radii),
+        }
+    }
+}
+
+/// Para cada linha de centro `py`, a faixa [x0, x1) de pixels inteiros dentro
+/// de `r` (cantos `radii`), a pelo menos 1 px das bordas e fora das curvas.
+fn interior_skip(r: &Rect, radii: &Radii) -> impl Fn(f32) -> Option<(i32, i32)> {
+    let (r, radii) = (*r, *radii);
+    move |py| {
+        if r.w <= 2.0 || r.h <= 2.0 || py < r.y + 1.0 || py > r.bottom() - 1.0 {
+            return None;
+        }
+        let (mut x0, mut x1) = (r.x + 1.0, r.right() - 1.0);
+        let top = r.y + radii.y[0].max(radii.y[1]) + 1.0;
+        let bottom = r.bottom() - radii.y[2].max(radii.y[3]) - 1.0;
+        if py < top || py > bottom {
+            x0 += radii.x[0].max(radii.x[3]);
+            x1 -= radii.x[1].max(radii.x[2]);
+        }
+        let (a, b) = (x0.ceil() as i32, x1.floor() as i32);
+        (b > a).then_some((a, b))
+    }
+}
+
+/// Lado da borda (topo, direita, base, esquerda) a que pertence o ponto:
+/// o de menor distância relativa à largura, o que divide os cantos na
+/// diagonal entre o canto externo e o interno.
+fn border_side(px: f32, py: f32, r: &Rect, w: [f32; 4]) -> usize {
+    let d = [py - r.y, r.right() - px, r.bottom() - py, px - r.x];
+    let mut best = (f32::INFINITY, 0);
+    for i in 0..4 {
+        if w[i] > 0.0 {
+            let k = d[i] / w[i];
+            if k < best.0 {
+                best = (k, i);
+            }
+        }
+    }
+    best.1
 }
 
 #[inline]
@@ -390,6 +525,105 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Retângulo com um raio por canto (cantos elípticos inclusive). Raios
+    /// iguais usam [`Canvas::fill_round_rect`].
+    pub fn fill_rrect(&mut self, r: Rect, radii: &Radii, c: Color) {
+        if let Some(u) = radii.as_uniform() {
+            return self.fill_round_rect(r, u, c);
+        }
+        let radii = radii.fit(r.w, r.h);
+        if radii.max() < 0.5 {
+            return self.fill_rect(r, c);
+        }
+        if c.a == 0 {
+            return;
+        }
+        let b = self.bounds(r);
+        if b.is_empty() {
+            return;
+        }
+        let w = self.w as usize;
+        let ca = c.a as u32;
+        let pm = self.premul;
+        let top = r.y + radii.y[0].max(radii.y[1]);
+        let bottom = r.bottom() - radii.y[2].max(radii.y[3]);
+        for y in b.y0..b.y1 {
+            let py = y as f32 + 0.5;
+            let row = y as usize * w;
+            if py >= top && py <= bottom {
+                for p in &mut self.px[row + b.x0 as usize..row + b.x1 as usize] {
+                    *p = mix(*p, c, ca, pm);
+                }
+                continue;
+            }
+            for x in b.x0..b.x1 {
+                let cov = fx::corners_cov(x as f32 + 0.5, py, &r, &radii);
+                if cov > 0.0 {
+                    self.put(row + x as usize, c, (cov * ca as f32) as u32);
+                }
+            }
+        }
+    }
+
+    /// Borda arredondada com larguras e cores por lado (topo, direita, base,
+    /// esquerda); nos cantos a cor troca na diagonal. Borda uniforme usa
+    /// [`Canvas::stroke_round_rect`].
+    pub fn stroke_rrect(&mut self, r: Rect, radii: &Radii, widths: [f32; 4], colors: [Color; 4]) {
+        let same_w = widths.iter().all(|&v| v == widths[0]);
+        let same_c = colors.iter().all(|&v| v == colors[0]);
+        if same_w && same_c {
+            if let Some(u) = radii.as_uniform() {
+                return self.stroke_round_rect(r, u, widths[0], colors[0]);
+            }
+        }
+        let radii = radii.fit(r.w, r.h);
+        let b = self.bounds(r);
+        if b.is_empty() || colors.iter().all(|c| c.a == 0) || widths.iter().all(|&v| v <= 0.0) {
+            return;
+        }
+        let [wt, wr, wb, wl] = widths;
+        let inner = Rect::new(
+            r.x + wl,
+            r.y + wt,
+            (r.w - wl - wr).max(0.0),
+            (r.h - wt - wb).max(0.0),
+        );
+        let ir = radii.shrink(widths);
+        let skip = interior_skip(&inner, &ir);
+        let w = self.w as usize;
+        for y in b.y0..b.y1 {
+            let py = y as f32 + 0.5;
+            let row = y as usize * w;
+            let hole = skip(py);
+            let mut x = b.x0;
+            while x < b.x1 {
+                if let Some((h0, h1)) = hole {
+                    if x >= h0 && x < h1 {
+                        x = h1;
+                        continue;
+                    }
+                }
+                let px = x as f32 + 0.5;
+                let outer = fx::corners_cov(px, py, &r, &radii);
+                let inside = if inner.w > 0.0 && inner.h > 0.0 {
+                    fx::rrect_cov_radii(px, py, &inner, &ir)
+                } else {
+                    0.0
+                };
+                let cov = (outer - inside).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let c = if same_c {
+                        colors[0]
+                    } else {
+                        colors[border_side(px, py, &r, widths)]
+                    };
+                    self.put(row + x as usize, c, (cov * c.a as f32) as u32);
+                }
+                x += 1;
+            }
+        }
+    }
+
     /// Anel de largura `bw` com cantos arredondados (bordas de botões e cartões).
     pub fn stroke_round_rect(&mut self, r: Rect, radius: f32, bw: f32, c: Color) {
         let radius = radius.min(r.w / 2.0).min(r.h / 2.0);
@@ -399,11 +633,17 @@ impl<'a> Canvas<'a> {
         }
         let inner = r.inset(bw);
         let ir = (radius - bw).max(0.0);
+        // O miolo (dentro da curva interna) não recebe tinta: é pulado.
+        let skip = interior_skip(&inner, &Radii::uniform(ir));
         let w = self.w as usize;
         for y in b.y0..b.y1 {
             let py = y as f32 + 0.5;
             let row = y as usize * w;
+            let hole = skip(py);
             for x in b.x0..b.x1 {
+                if hole.is_some_and(|(h0, h1)| x >= h0 && x < h1) {
+                    continue;
+                }
                 let px = x as f32 + 0.5;
                 let outer = round_coverage(px, py, &r, radius);
                 let inside = if inner.w > 0.0 && inner.h > 0.0 {
@@ -454,18 +694,61 @@ impl<'a> Canvas<'a> {
         }
         let w = self.w as usize;
         let ca = c.a as u32;
+        let lut = Self::text_gamma(c);
         for py in y0..y1 {
             let src = ((py - y) * gw) as usize;
             let dst = py as usize * w;
             for px in x0..x1 {
-                let cov = g.coverage[src + (px - x) as usize] as u32;
+                let cov = g.coverage[src + (px - x) as usize];
                 if cov == 0 {
                     continue;
                 }
                 let i = dst + px as usize;
-                self.put(i, c, cov * ca / 255);
+                self.put(i, c, lut[cov as usize] as u32 * ca / 255);
             }
         }
+    }
+
+    /// Correção de cobertura dos glifos pela luminância da cor do texto,
+    /// como o Skia do Chrome no Windows (`SkMaskGamma` com os parâmetros
+    /// padrão do DirectWrite: gama 1,8 e contraste 1,0). Texto claro ganha
+    /// cobertura (sem isso, letra clara pequena sobre fundo escuro sai fina);
+    /// texto escuro ganha contraste. A mistura continua no espaço sRGB, e a
+    /// tabela já desfaz o que ela faz. 8 níveis de luminância × 256 (2 KB),
+    /// calculados uma vez. O alfa da cor não entra (como no Skia).
+    fn text_gamma(c: Color) -> &'static [u8; 256] {
+        const GAMMA: f32 = 1.8;
+        const CONTRAST: f32 = 1.0;
+        const LEVELS: usize = 8;
+        static LUTS: std::sync::OnceLock<Box<[[u8; 256]; LEVELS]>> = std::sync::OnceLock::new();
+        let luts = LUTS.get_or_init(|| {
+            let mut t = Box::new([[0u8; 256]; LEVELS]);
+            for (lvl, table) in t.iter_mut().enumerate() {
+                let src = lvl as f32 / (LEVELS - 1) as f32;
+                let dst = 1.0 - src; // fundo presumido: o inverso do texto
+                let (lin_src, lin_dst) = (src.powf(GAMMA), dst.powf(GAMMA));
+                // O contraste some à medida que o texto fica branco.
+                let k = CONTRAST * lin_dst;
+                for (i, v) in table.iter_mut().enumerate() {
+                    let a = i as f32 / 255.0;
+                    let a = a + (1.0 - a) * k * a;
+                    let r = if (src - dst).abs() < 1.0 / 256.0 {
+                        a
+                    } else {
+                        let out = (lin_src * a + (1.0 - a) * lin_dst).powf(1.0 / GAMMA);
+                        (out - dst) / (src - dst)
+                    };
+                    *v = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            t
+        });
+        // Luminância perceptual da cor (coeficientes Rec. 709 no espaço linear
+        // da gama acima), quantizada nos níveis da tabela.
+        let lin = |v: u8| (v as f32 / 255.0).powf(GAMMA);
+        let l = 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+        let lvl = (l.powf(1.0 / GAMMA) * (LEVELS - 1) as f32).round() as usize;
+        &luts[lvl.min(LEVELS - 1)]
     }
 
     /// Texto em px de dispositivo; `font` já deve estar na escala final.
@@ -570,12 +853,25 @@ impl<'a> Canvas<'a> {
     /// As cores saem de uma tabela pré-multiplicada (`GRAD_LUT` entradas),
     /// e o linear avança `t` por soma ao longo da linha: o custo por pixel
     /// fica em uma consulta e uma mistura.
-    pub fn fill_gradient(&mut self, r: Rect, radius: f32, g: &Gradient, alpha: f32) {
-        let b = self.bounds(r);
+    pub fn fill_gradient(&mut self, r: Rect, radii: &Radii, g: &Gradient, alpha: f32) {
+        self.fill_gradient_in(r, r, radii, g, alpha);
+    }
+
+    /// [`Canvas::fill_gradient`] com a geometria do degradê em `r` (um
+    /// ladrilho) e a parte visível em `clip` (cantos `radii`).
+    pub fn fill_gradient_in(
+        &mut self,
+        r: Rect,
+        clip: Rect,
+        radii: &Radii,
+        g: &Gradient,
+        alpha: f32,
+    ) {
+        let b = self.bounds(r.intersect(&clip));
         if b.is_empty() || g.stops.is_empty() || alpha <= 0.0 {
             return;
         }
-        let radius = radius.min(r.w / 2.0).min(r.h / 2.0);
+        let corners = Corners::new(&clip, radii);
         let w = self.w as usize;
         let lut = gradient_lut(g);
         let top = (GRAD_LUT - 1) as f32;
@@ -597,7 +893,7 @@ impl<'a> Canvas<'a> {
         for y in b.y0..b.y1 {
             let py = y as f32 + 0.5;
             let row = y as usize * w;
-            let corner_row = radius >= 0.5 && (py < r.y + radius || py > r.bottom() - radius);
+            let corner_row = corners.row(py);
             match g.kind {
                 GradientKind::Linear { .. } => {
                     // t(x) = t0 + x·dt, já na escala da tabela.
@@ -610,7 +906,7 @@ impl<'a> Canvas<'a> {
                             continue;
                         }
                         let k = if corner_row {
-                            (round_coverage(x as f32 + 0.5, py, &r, radius) * ka as f32) as u32
+                            (corners.cov(x as f32 + 0.5, py) * ka as f32) as u32
                         } else {
                             ka
                         };
@@ -643,7 +939,7 @@ impl<'a> Canvas<'a> {
                             continue;
                         }
                         let k = if corner_row {
-                            (round_coverage(x as f32 + 0.5, py, &r, radius) * ka as f32) as u32
+                            (corners.cov(x as f32 + 0.5, py) * ka as f32) as u32
                         } else {
                             ka
                         };
@@ -659,7 +955,7 @@ impl<'a> Canvas<'a> {
     ///
     /// A amostragem é em ponto fixo, com as colunas de origem e os pesos
     /// calculados uma vez por chamada.
-    pub fn draw_image(&mut self, img: &Image, dst: Rect, clip: Rect, radius: f32, alpha: f32) {
+    pub fn draw_image(&mut self, img: &Image, dst: Rect, clip: Rect, radii: &Radii, alpha: f32) {
         if img.width == 0 || img.height == 0 || dst.w <= 0.0 || dst.h <= 0.0 || alpha <= 0.0 {
             return;
         }
@@ -673,7 +969,7 @@ impl<'a> Canvas<'a> {
         let sy = img.height as f32 / dst.h;
         let nearest = sx > 2.0 || sy > 2.0;
         let ka = (alpha.min(1.0) * 256.0) as u32;
-        let radius = radius.min(clip.w / 2.0).min(clip.h / 2.0);
+        let corners = Corners::new(&clip, radii);
         // Por coluna de destino: coluna de origem (e a vizinha) e peso 0..=256.
         let cols: Vec<(usize, usize, u32)> = (b.x0..b.x1)
             .map(|x| {
@@ -714,11 +1010,11 @@ impl<'a> Canvas<'a> {
             } else {
                 (r0, r1)
             };
-            let corner_row = radius >= 0.5 && (py < clip.y + radius || py > clip.bottom() - radius);
+            let corner_row = corners.row(py);
             let row = y as usize * w;
             for (x, &(c0, c1, tx)) in (b.x0..b.x1).zip(&cols) {
                 let k = if corner_row {
-                    (round_coverage(x as f32 + 0.5, py, &clip, radius) * ka as f32) as u32
+                    (corners.cov(x as f32 + 0.5, py) * ka as f32) as u32
                 } else {
                     ka
                 };
@@ -758,6 +1054,7 @@ impl<'a> Canvas<'a> {
     ) {
         let t0 = std::time::Instant::now();
         STATS.with(|s| s.set((0, 0)));
+        cache::expire();
         self.draw_list_inner(items, ox, oy, scale, glyphs);
         if std::env::var_os("RUSH_PAINT_STATS").is_some() {
             let (n, max) = STATS.with(|s| s.get());
@@ -779,12 +1076,37 @@ impl<'a> Canvas<'a> {
         glyphs: &dyn GlyphSource,
     ) {
         let base = self.clip;
+        self.draw_items(items, ox, oy, scale, glyphs, base);
+    }
+
+    /// Desenha `items` a partir do recorte corrente; `Clip` recorta dentro
+    /// de `base` (o recorte de quem contém a lista).
+    fn draw_items(
+        &mut self,
+        items: &[DisplayItem],
+        ox: f32,
+        oy: f32,
+        scale: f32,
+        glyphs: &dyn GlyphSource,
+        base: IRect,
+    ) {
         let vis_top = (base.y0 as f32 - oy) / scale;
         let vis_bottom = (base.y1 as f32 - oy) / scale;
         let map =
             |r: &Rect| Rect::new(ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale);
+        // Já passou uma camada viva neste nível: o que vem por cima dela não
+        // muda entre quadros e vai para o cache em grupos.
+        let mut over_live = false;
         let mut i = 0;
         while i < items.len() {
+            if over_live {
+                let end = group_end(items, i);
+                if end > i {
+                    self.draw_group(&items[i..end], ox, oy, scale, glyphs, base);
+                    i = end;
+                    continue;
+                }
+            }
             let item = &items[i];
             i += 1;
             if let DisplayItem::PushLayer(l) = item {
@@ -797,6 +1119,7 @@ impl<'a> Canvas<'a> {
                 self.clip = base;
                 self.draw_layer(l, inner, ox, oy, scale, glyphs);
                 self.clip = saved;
+                over_live |= l.live || has_live(inner);
                 continue;
             }
             let (top, bottom) = item.y_range();
@@ -804,24 +1127,16 @@ impl<'a> Canvas<'a> {
                 continue;
             }
             match item {
-                DisplayItem::Clip(r) => {
-                    self.clip = base;
-                    if let Some(r) = r {
-                        let m = map(r);
-                        self.clip = IRect {
-                            x0: (m.x.round() as i32).max(base.x0),
-                            y0: (m.y.round() as i32).max(base.y0),
-                            x1: (m.right().round() as i32).min(base.x1),
-                            y1: (m.bottom().round() as i32).min(base.y1),
-                        };
-                    }
-                }
+                DisplayItem::Clip(r) => self.clip = clip_in(base, r.as_ref().map(&map)),
                 DisplayItem::Gradient {
                     rect,
-                    radius,
+                    clip,
+                    radii,
                     gradient,
                     alpha,
                 } => {
+                    let radii = radii.scale(scale);
+                    let clip = map(clip);
                     if let GradientKind::Radial { cx, cy, rx, ry } = gradient.kind {
                         let g = Gradient {
                             kind: GradientKind::Radial {
@@ -832,39 +1147,45 @@ impl<'a> Canvas<'a> {
                             },
                             stops: gradient.stops.clone(),
                         };
-                        self.fill_gradient(map(rect), radius * scale, &g, *alpha);
+                        self.fill_gradient_in(map(rect), clip, &radii, &g, *alpha);
                     } else {
-                        self.fill_gradient(map(rect), radius * scale, gradient, *alpha);
+                        self.fill_gradient_in(map(rect), clip, &radii, gradient, *alpha);
                     }
                 }
                 DisplayItem::Image {
                     rect,
                     clip,
-                    radius,
+                    radii,
                     image,
                     alpha,
-                } => self.draw_image(image, map(rect), map(clip), radius * scale, *alpha),
+                } => self.draw_image(image, map(rect), map(clip), &radii.scale(scale), *alpha),
                 DisplayItem::RoundBorder {
                     rect,
-                    radius,
+                    radii,
                     width,
                     color,
-                } => self.stroke_round_rect(
-                    map(rect),
-                    radius * scale,
-                    (width * scale).max(1.0),
-                    *color,
-                ),
+                } => {
+                    let w = (width * scale).max(1.0);
+                    self.stroke_rrect(map(rect), &radii.scale(scale), [w; 4], [*color; 4]);
+                }
                 DisplayItem::Rect { rect, color } => self.fill_rect(map(rect), *color),
-                DisplayItem::RoundRect {
-                    rect,
-                    radius,
-                    color,
-                } => self.fill_round_rect(map(rect), radius * scale, *color),
+                DisplayItem::RoundRect { rect, radii, color } => {
+                    self.fill_rrect(map(rect), &radii.scale(scale), *color)
+                }
                 DisplayItem::Border {
                     rect,
                     widths,
                     colors,
+                    radii,
+                } if !radii.is_zero() => {
+                    let w = widths.map(|v| if v > 0.0 { (v * scale).max(1.0) } else { 0.0 });
+                    self.stroke_rrect(map(rect), &radii.scale(scale), w, *colors);
+                }
+                DisplayItem::Border {
+                    rect,
+                    widths,
+                    colors,
+                    ..
                 } => {
                     // Bordas finas nunca somem com escala < 1.
                     let w = widths.map(|v| {
@@ -895,13 +1216,147 @@ impl<'a> Canvas<'a> {
                 }
                 DisplayItem::BoxShadow {
                     rect,
-                    radius,
+                    radii,
                     shadow,
-                } => self.draw_box_shadow(map(rect), radius * scale, &scale_shadow(shadow, scale)),
+                } => self.draw_box_shadow(
+                    map(rect),
+                    &radii.scale(scale),
+                    &scale_shadow(shadow, scale),
+                ),
                 DisplayItem::PushLayer(_) | DisplayItem::PopLayer => {}
             }
         }
         self.clip = base;
+    }
+
+    /// Desenha um grupo de itens por cima de uma camada viva: rasterizado
+    /// num bitmap pré-multiplicado guardado entre quadros e composto aqui.
+    /// Deixa o recorte corrente como os `Clip` do grupo deixariam.
+    fn draw_group(
+        &mut self,
+        run: &[DisplayItem],
+        ox: f32,
+        oy: f32,
+        scale: f32,
+        glyphs: &dyn GlyphSource,
+        base: IRect,
+    ) {
+        let vis_top = (base.y0 as f32 - oy) / scale;
+        let vis_bottom = (base.y1 as f32 - oy) / scale;
+        let map =
+            |r: &Rect| Rect::new(ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale);
+        let start_clip = self.clip;
+        // Hash do que pode aparecer, área pintada e recorte no fim.
+        let mut h = Fx::new(0x6772);
+        let mut area: Option<Rect> = None;
+        let mut end_clip = start_clip;
+        let mut j = 0;
+        while j < run.len() {
+            let it = &run[j];
+            if let DisplayItem::PushLayer(l) = it {
+                let end = matching_pop(run, j + 1);
+                let r = map(&l.outer_bounds());
+                if !irect_out(&r).intersect(&base).is_empty() {
+                    h.items(&run[j..(end + 1).min(run.len())]);
+                    area = Some(area.map_or(r, |a| a.union(&r)));
+                }
+                j = end + 1;
+                continue;
+            }
+            j += 1;
+            let (top, bottom) = it.y_range();
+            if bottom < vis_top || top > vis_bottom {
+                continue;
+            }
+            h.item(it);
+            if let DisplayItem::Clip(r) = it {
+                end_clip = clip_in(base, r.as_ref().map(&map));
+            } else {
+                let r = map(&it.bounds());
+                area = Some(area.map_or(r, |a| a.union(&r)));
+            }
+        }
+        let r = match area {
+            Some(a) => irect_out(&a.outset(2.0)).intersect(&base),
+            None => IRect {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            },
+        };
+        if r.is_empty() {
+            self.clip = end_clip;
+            return;
+        }
+        let (rw, rh) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
+        if rw * rh > GROUP_MAX_PX {
+            self.draw_items(run, ox, oy, scale, glyphs, base);
+            self.clip = end_clip;
+            return;
+        }
+        for v in [ox, oy, scale] {
+            h.f(v);
+        }
+        for q in [start_clip, base, r] {
+            h.u64(((q.x0 as u32 as u64) << 32) | q.y0 as u32 as u64);
+            h.u64(((q.x1 as u32 as u64) << 32) | q.y1 as u32 as u64);
+        }
+        let key = h.finish();
+        let slot = {
+            let mut f = Fx::new(0x736c);
+            f.u64(run.as_ptr() as usize as u64);
+            f.u64(run.len() as u64);
+            f.u64(((r.x0 as u32 as u64) << 32) | r.y0 as u32 as u64);
+            f.u64(((r.x1 as u32 as u64) << 32) | r.y1 as u32 as u64);
+            f.finish()
+        };
+        let mut e = cache::take(slot).unwrap_or_else(|| Entry::new(slot));
+        if e.key != key || e.w != rw || e.h != rh {
+            e.reset(key, rw, rh);
+            note_layer(rw * rh * 4);
+            let shift = |q: IRect| {
+                IRect {
+                    x0: q.x0 - r.x0,
+                    y0: q.y0 - r.y0,
+                    x1: q.x1 - r.x0,
+                    y1: q.y1 - r.y0,
+                }
+                .intersect(&IRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: rw as i32,
+                    y1: rh as i32,
+                })
+            };
+            let mut c = Canvas::layer(&mut e.px, rw, rh);
+            c.clip = shift(start_clip);
+            c.draw_items(
+                run,
+                ox - r.x0 as f32,
+                oy - r.y0 as f32,
+                scale,
+                glyphs,
+                shift(base),
+            );
+        }
+        let w = self.w as usize;
+        for (y, src) in (r.y0..r.y1).zip(e.px.chunks_exact(rw)) {
+            let row = y as usize * w + r.x0 as usize;
+            if self.premul {
+                for (x, &p) in src.iter().enumerate() {
+                    if p != 0 {
+                        self.put_pm(row + x, p, 256);
+                    }
+                }
+            } else {
+                for (d, &p) in self.px[row..row + rw].iter_mut().zip(src) {
+                    *d = over_opaque(*d, p);
+                }
+            }
+        }
+        cache::put(e);
+        self.clip = end_clip;
     }
 
     /// Retângulo inteiro (arredondado para fora) de `r`, recortado pelo clip.
@@ -917,12 +1372,36 @@ impl<'a> Canvas<'a> {
     /// `box-shadow` em px de dispositivo. Externa: a forma (caixa deslocada
     /// e expandida) desfocada, só fora da border box `rect`. Interna: o
     /// inverso da forma desfocada, só dentro da padding box `rect`.
-    pub fn draw_box_shadow(&mut self, rect: Rect, radius: f32, sh: &Shadow) {
+    pub fn draw_box_shadow(&mut self, rect: Rect, radii: &Radii, sh: &Shadow) {
         let c = sh.color;
         if c.a == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
-        let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+        // Raio único: as contas de sempre. Raios por canto: forma geral,
+        // com o maior raio nas estimativas de faixas.
+        let uniform = radii.as_uniform();
+        let box_radii = match uniform {
+            Some(u) => Radii::uniform(u.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0)),
+            None => radii.fit(rect.w, rect.h),
+        };
+        let radius = box_radii.max();
+        // Raios da forma da sombra (caixa expandida pelo `spread`).
+        let shape_radii = |shape: &Rect| match uniform {
+            Some(_) => {
+                let sr = if sh.inset {
+                    (radius - sh.spread).max(0.0)
+                } else if radius > 0.0 {
+                    (radius + sh.spread).max(0.0)
+                } else {
+                    0.0
+                };
+                Radii::uniform(sr.min(shape.w / 2.0).min(shape.h / 2.0))
+            }
+            None => {
+                let d = if sh.inset { -sh.spread } else { sh.spread };
+                box_radii.grow(d).fit(shape.w, shape.h)
+            }
+        };
         let sigma = sh.blur / 2.0;
         let k = if sigma >= 0.4 {
             fx::blur_extent(sigma) as f32
@@ -941,13 +1420,7 @@ impl<'a> Canvas<'a> {
             if shape.w <= 0.0 || shape.h <= 0.0 {
                 return;
             }
-            let sr = if radius > 0.0 {
-                (radius + sh.spread).max(0.0)
-            } else {
-                0.0
-            }
-            .min(shape.w / 2.0)
-            .min(shape.h / 2.0);
+            let sr = shape_radii(&shape);
             let area = shape.outset(k + 1.0);
             let b = self.bounds_out(area);
             if b.is_empty() {
@@ -957,7 +1430,7 @@ impl<'a> Canvas<'a> {
                 let (gx, gy) = (area.x.floor(), area.y.floor());
                 let gw = area.right().ceil() as i32 - gx as i32;
                 let gh = area.bottom().ceil() as i32 - gy as i32;
-                let m = fx::rrect_mask(gw, gh, shape.translate(-gx, -gy), sr, sigma);
+                let m = fx::rrect_mask(gw, gh, shape.translate(-gx, -gy), &sr, sigma);
                 (gx as i32, gy as i32, m)
             });
             // Faixa (em x) onde a border box pode cobrir parte do pixel.
@@ -988,10 +1461,10 @@ impl<'a> Canvas<'a> {
                         _ => {
                             let m = match mrow {
                                 Some((gx, m, r)) => m.in_row(r, x - gx) as f32 / 255.0,
-                                None => fx::rrect_cov(px, py, &shape, sr),
+                                None => fx::rrect_cov_radii(px, py, &shape, &sr),
                             };
                             let out = if covered {
-                                1.0 - fx::rrect_cov(px, py, &rect, radius)
+                                1.0 - fx::rrect_cov_radii(px, py, &rect, &box_radii)
                             } else {
                                 1.0
                             };
@@ -1011,10 +1484,7 @@ impl<'a> Canvas<'a> {
                 (rect.w - 2.0 * sh.spread).max(0.0),
                 (rect.h - 2.0 * sh.spread).max(0.0),
             );
-            let sr = (radius - sh.spread)
-                .max(0.0)
-                .min(shape.w / 2.0)
-                .min(shape.h / 2.0);
+            let sr = shape_radii(&shape);
             let b = self.bounds_out(rect);
             if b.is_empty() {
                 return;
@@ -1025,14 +1495,14 @@ impl<'a> Canvas<'a> {
                 let (gx, gy) = (area.x.floor(), area.y.floor());
                 let gw = area.right().ceil() as i32 - gx as i32;
                 let gh = area.bottom().ceil() as i32 - gy as i32;
-                let m = fx::rrect_mask(gw, gh, shape.translate(-gx, -gy), sr, sigma);
+                let m = fx::rrect_mask(gw, gh, shape.translate(-gx, -gy), &sr, sigma);
                 (gx as i32, gy as i32, m)
             });
             for y in b.y0..b.y1 {
                 let py = y as f32 + 0.5;
                 // No miolo da forma a sombra interna é nula: pula.
                 let inside = if has_shape {
-                    fx::interior_span(&shape, sr, k + 1.0, py)
+                    fx::interior_span(&shape, sr.max(), k + 1.0, py)
                 } else {
                     None
                 };
@@ -1048,10 +1518,10 @@ impl<'a> Canvas<'a> {
                     let px = x as f32 + 0.5;
                     let m = match &mask {
                         Some((gx, gy, m)) => m.at(x - gx, y - gy) as f32 / 255.0,
-                        None if has_shape => fx::rrect_cov(px, py, &shape, sr),
+                        None if has_shape => fx::rrect_cov_radii(px, py, &shape, &sr),
                         None => 0.0,
                     };
-                    let v = (1.0 - m) * fx::rrect_cov(px, py, &rect, radius);
+                    let v = (1.0 - m) * fx::rrect_cov_radii(px, py, &rect, &box_radii);
                     let a = (v * ca + 0.5) as u32;
                     if a > 0 {
                         self.put(row + x as usize, c, a);
@@ -1089,7 +1559,8 @@ impl<'a> Canvas<'a> {
         let dev = to_dev.then(&m);
         if !l.backdrop.is_empty() {
             let r = dev.map_rect(&l.backdrop_rect);
-            self.backdrop(r, l.backdrop_radius * scale, &l.backdrop, scale, cc);
+            let radii = l.backdrop_radii.scale(scale);
+            self.backdrop(r, &radii, &l.backdrop, scale, cc);
         }
         if inner.is_empty() {
             return;
@@ -1102,6 +1573,26 @@ impl<'a> Canvas<'a> {
         }
         let Some(inv) = dev.invert() else { return };
         let translation = m.is_translation();
+        // Recorte arredondado (overflow com border-radius), no espaço do pai.
+        let round = l
+            .round_clip
+            .map(|(r, radii)| (to_dev.map_rect(&r), radii.scale(scale)));
+        let k256 = (l.opacity.clamp(0.0, 1.0) * 256.0) as u32;
+        if l.live
+            && self.draw_live_layer(
+                l,
+                inner,
+                scale,
+                glyphs,
+                (&dev, &inv),
+                content,
+                cc,
+                round.as_ref(),
+                k256,
+            )
+        {
+            return;
+        }
         // Parte do conteúdo que pode aparecer: a área visível trazida para o
         // espaço local, com a margem que o desfoque lê de fora.
         let vis = inv.map_rect(&cc.to_rect()).outset(margin);
@@ -1146,8 +1637,15 @@ impl<'a> Canvas<'a> {
             c.draw_list_inner(inner, u.0, u.1, s, glyphs);
         }
         apply_filters(&mut buf, lw, lh, &l.filters, s);
-        let k256 = (l.opacity.clamp(0.0, 1.0) * 256.0) as u32;
+        if let Some(mask) = &l.mask {
+            apply_mask(&mut buf, lw, lh, mask, u, s, glyphs);
+        }
         let w = self.w as usize;
+        let out = match &round {
+            Some((r, _)) => out.intersect(&irect_out(r)),
+            None => out,
+        };
+        let mode = l.blend;
         if translation {
             let ys = out.y0.max(y0)..out.y1.min(y0 + lh as i32);
             let xs = out.x0.max(x0)..out.x1.min(x0 + lw as i32);
@@ -1157,7 +1655,7 @@ impl<'a> Canvas<'a> {
                 for x in xs.clone() {
                     let p = buf[src + (x - x0) as usize];
                     if p != 0 {
-                        self.put_pm(row + x as usize, p, k256);
+                        self.composite(row + x as usize, x, y, p, k256, round.as_ref(), mode);
                     }
                 }
             }
@@ -1167,23 +1665,281 @@ impl<'a> Canvas<'a> {
         let a = Affine::translate(u.0 - 0.5, u.1 - 0.5)
             .then(&Affine::scale(s, s))
             .then(&inv);
-        for y in out.y0..out.y1 {
-            let (mut fx, mut fy) = a.apply(out.x0 as f32 + 0.5, y as f32 + 0.5);
-            let row = y as usize * w;
-            for x in out.x0..out.x1 {
-                let p = sample_bilinear(&buf, lw, lh, fx, fy);
-                if p != 0 {
-                    self.put_pm(row + x as usize, p, k256);
+        self.composite_mapped(&buf, lw, lh, &a, out, k256, round.as_ref(), mode);
+    }
+
+    /// Camada viva: o bitmap do conteúdo inteiro (já filtrado) fica no
+    /// cache e cada quadro só o compõe com a matriz nova. Translações são
+    /// copiadas com deslocamento inteiro (sem reamostrar: texto nítido);
+    /// o resto é reamostrado (bilinear) de um bitmap rasterizado num degrau
+    /// de escala fixo. Devolve `false` se a camada é grande demais.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_live_layer(
+        &mut self,
+        l: &Layer,
+        inner: &[DisplayItem],
+        scale: f32,
+        glyphs: &dyn GlyphSource,
+        (dev, inv): (&Affine, &Affine),
+        content: Rect,
+        cc: IRect,
+        round: Option<&(Rect, Radii)>,
+        k256: u32,
+    ) -> bool {
+        let m = l.transform.unwrap_or(Affine::IDENTITY);
+        let translation = m.is_translation();
+        let s = scale
+            * if translation {
+                1.0
+            } else {
+                live_scale(m.max_scale())
+            };
+        let (x0, y0) = (
+            (content.x * s).floor() as i32,
+            (content.y * s).floor() as i32,
+        );
+        let x1 = (content.right() * s).ceil() as i32;
+        let y1 = (content.bottom() * s).ceil() as i32;
+        let (lw, lh) = ((x1 - x0).max(0) as usize, (y1 - y0).max(0) as usize);
+        if lw == 0 || lh == 0 || lw * lh > LIVE_MAX_PX {
+            return false;
+        }
+        let mut h = Fx::new(0x6c69);
+        h.items(inner);
+        h.filters(&l.filters);
+        h.mask(l.mask.as_deref());
+        h.f(s);
+        h.u64(((x0 as u32 as u64) << 32) | y0 as u32 as u64);
+        h.u64(((lw as u64) << 32) | lh as u64);
+        let key = h.finish();
+        let slot = {
+            let mut f = Fx::new(0x6c73);
+            f.u64(l.owner as u64);
+            f.f(scale);
+            f.finish()
+        };
+        let mut e = cache::take(slot).unwrap_or_else(|| Entry::new(slot));
+        if e.key != key || e.w != lw || e.h != lh {
+            e.reset(key, lw, lh);
+            note_layer(lw * lh * 4);
+            {
+                let mut c = Canvas::layer(&mut e.px, lw, lh);
+                let b = c.clip;
+                c.draw_items(inner, -x0 as f32, -y0 as f32, s, glyphs, b);
+            }
+            apply_filters(&mut e.px, lw, lh, &l.filters, s);
+            if let Some(mask) = &l.mask {
+                apply_mask(&mut e.px, lw, lh, mask, (-x0 as f32, -y0 as f32), s, glyphs);
+            }
+        }
+        let mut out = cc;
+        if let Some((r, _)) = round {
+            out = out.intersect(&irect_out(r));
+        }
+        let mode = l.blend;
+        if translation {
+            // Pixel (bx, by) do bitmap cai em (bx + dx, by + dy) no destino.
+            let (dx, dy) = (x0 + dev.e.round() as i32, y0 + dev.f.round() as i32);
+            let out = out.intersect(&IRect {
+                x0: dx,
+                y0: dy,
+                x1: dx + lw as i32,
+                y1: dy + lh as i32,
+            });
+            let w = self.w as usize;
+            let plain = k256 >= 256 && round.is_none() && mode == Blend::Normal && !self.premul;
+            for y in out.y0..out.y1 {
+                let src = (y - dy) as usize * lw;
+                let row = y as usize * w;
+                if plain {
+                    let n = (out.x1 - out.x0) as usize;
+                    let s = &e.px[src + (out.x0 - dx) as usize..][..n];
+                    for (d, &p) in self.px[row + out.x0 as usize..][..n].iter_mut().zip(s) {
+                        *d = over_opaque(*d, p);
+                    }
+                    continue;
                 }
-                fx += a.a;
-                fy += a.b;
+                for x in out.x0..out.x1 {
+                    let p = e.px[src + (x - dx) as usize];
+                    if p != 0 {
+                        self.composite(row + x as usize, x, y, p, k256, round, mode);
+                    }
+                }
+            }
+        } else {
+            let out = out.intersect(&irect_out(&dev.map_rect(&content)));
+            let a = Affine::translate(-x0 as f32 - 0.5, -y0 as f32 - 0.5)
+                .then(&Affine::scale(s, s))
+                .then(inv);
+            self.composite_mapped(&e.px, lw, lh, &a, out, k256, round, mode);
+        }
+        cache::put(e);
+        true
+    }
+
+    /// Compõe o bitmap `buf` (`lw`×`lh`, pré-multiplicado) em `out`; `a`
+    /// leva o centro de cada pixel do destino ao bitmap (bilinear).
+    /// Sem rotação, colunas e linhas de origem são calculadas uma vez.
+    #[allow(clippy::too_many_arguments)]
+    fn composite_mapped(
+        &mut self,
+        buf: &[u32],
+        lw: usize,
+        lh: usize,
+        a: &Affine,
+        out: IRect,
+        k256: u32,
+        round: Option<&(Rect, Radii)>,
+        mode: Blend,
+    ) {
+        if out.is_empty() {
+            return;
+        }
+        let w = self.w as usize;
+        let (ow, oh) = ((out.x1 - out.x0) as f32, (out.y1 - out.y0) as f32);
+        // Desvio do eixo menor que 1/256 de px na área toda: sem rotação.
+        let axis = (a.b * ow).abs() < 1.0 / 256.0
+            && (a.c * oh).abs() < 1.0 / 256.0
+            && a.a > 0.0
+            && a.d > 0.0;
+        if !axis {
+            for y in out.y0..out.y1 {
+                let (mut fx, mut fy) = a.apply(out.x0 as f32 + 0.5, y as f32 + 0.5);
+                let row = y as usize * w;
+                for x in out.x0..out.x1 {
+                    let p = sample_bilinear(buf, lw, lh, fx, fy);
+                    if p != 0 {
+                        self.composite(row + x as usize, x, y, p, k256, round, mode);
+                    }
+                    fx += a.a;
+                    fy += a.b;
+                }
+            }
+            return;
+        }
+        let (mx, my) = (
+            (out.x0 + out.x1) as f32 / 2.0,
+            (out.y0 + out.y1) as f32 / 2.0,
+        );
+        let split = |v: f32| {
+            let f = v.floor();
+            (f as i32, ((v - f) * 256.0) as u32)
+        };
+        let cols: Vec<(i32, u32)> = (out.x0..out.x1)
+            .map(|x| split(a.a * (x as f32 + 0.5) + a.c * my + a.e))
+            .collect();
+        let (lwi, lhi) = (lw as i32, lh as i32);
+        let at = |row: Option<&[u32]>, c: i32| match row {
+            Some(r) if c >= 0 && c < lwi => r[c as usize],
+            _ => 0,
+        };
+        // Colunas cujos dois vizinhos caem dentro do bitmap (contíguas: a
+        // coluna de origem cresce com x).
+        let ia = cols.iter().position(|c| c.0 >= 0).unwrap_or(cols.len());
+        let ib = cols
+            .iter()
+            .rposition(|c| c.0 <= lwi - 2)
+            .map_or(0, |i| i + 1)
+            .max(ia);
+        // Caso comum (opaco por cima de tudo, sem cantos nem mistura).
+        let plain = k256 >= 256 && round.is_none() && mode == Blend::Normal;
+        let mut vrow: Vec<u32> = Vec::new();
+        for y in out.y0..out.y1 {
+            let (r0, ty) = split(a.b * mx + a.d * (y as f32 + 0.5) + a.f);
+            if r0 < -1 || r0 >= lhi {
+                continue;
+            }
+            let row_of = |r: i32| (r >= 0 && r < lhi).then(|| &buf[r as usize * lw..][..lw]);
+            let (ra, rb) = (row_of(r0), row_of(r0 + 1));
+            let row = y as usize * w;
+            let edge = |c: &mut Self, x: i32, c0: i32, tx: u32| {
+                if c0 < -1 || c0 >= lwi {
+                    return;
+                }
+                let top = lerp_px(at(ra, c0), at(ra, c0 + 1), tx);
+                let bot = lerp_px(at(rb, c0), at(rb, c0 + 1), tx);
+                let p = lerp_px(top, bot, ty);
+                if p != 0 {
+                    c.composite(row + x as usize, x, y, p, k256, round, mode);
+                }
+            };
+            let (Some(sa), Some(sb)) = (ra, rb) else {
+                for (x, &(c0, tx)) in (out.x0..out.x1).zip(&cols) {
+                    edge(self, x, c0, tx);
+                }
+                continue;
+            };
+            for (x, &(c0, tx)) in (out.x0..).zip(&cols[..ia]) {
+                edge(self, x, c0, tx);
+            }
+            let x_ia = out.x0 + ia as i32;
+            if plain && !self.premul && ib > ia {
+                // Passada vertical numa linha só (vetorizável), depois a
+                // horizontal; sem desvios por pixel.
+                let (ca, cb) = (cols[ia].0 as usize, cols[ib - 1].0 as usize + 1);
+                vrow.clear();
+                vrow.extend(
+                    sa[ca..=cb]
+                        .iter()
+                        .zip(&sb[ca..=cb])
+                        .map(|(&p, &q)| mix_px(p, q, ty)),
+                );
+                let dst = &mut self.px[row + x_ia as usize..][..ib - ia];
+                for (d, &(c0, tx)) in dst.iter_mut().zip(&cols[ia..ib]) {
+                    let c = c0 as usize - ca;
+                    *d = over_opaque(*d, mix_px(vrow[c], vrow[c + 1], tx));
+                }
+            } else {
+                for (x, &(c0, tx)) in (x_ia..).zip(&cols[ia..ib]) {
+                    let c = c0 as usize;
+                    let top = lerp_px(sa[c], sa[c + 1], tx);
+                    let bot = lerp_px(sb[c], sb[c + 1], tx);
+                    let p = lerp_px(top, bot, ty);
+                    if p != 0 {
+                        self.composite(row + x as usize, x, y, p, k256, round, mode);
+                    }
+                }
+            }
+            for (x, &(c0, tx)) in (out.x0 + ib as i32..).zip(&cols[ib..]) {
+                edge(self, x, c0, tx);
             }
         }
     }
 
+    /// Compõe o pixel `p` (pré-multiplicado) de uma camada em (`x`, `y`):
+    /// cobertura `k`, recorte arredondado opcional e modo de mistura.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn composite(
+        &mut self,
+        i: usize,
+        x: i32,
+        y: i32,
+        p: u32,
+        k: u32,
+        round: Option<&(Rect, Radii)>,
+        mode: Blend,
+    ) {
+        let mut k = k;
+        if let Some((r, radii)) = round {
+            let c = fx::rrect_cov_radii(x as f32 + 0.5, y as f32 + 0.5, r, radii);
+            if c <= 0.0 {
+                return;
+            }
+            if c < 1.0 {
+                k = (k as f32 * c) as u32;
+            }
+        }
+        if mode == Blend::Normal {
+            self.put_pm(i, p, k);
+        } else {
+            self.px[i] = fx::blend_px(self.px[i], p, k, mode, self.premul);
+        }
+    }
+
     /// `backdrop-filter`: filtra o que já está desenhado sob `r` (cantos
-    /// `radius`), dentro do recorte `cc`.
-    fn backdrop(&mut self, r: Rect, radius: f32, filters: &[Filter], scale: f32, cc: IRect) {
+    /// `radii`), dentro do recorte `cc`.
+    fn backdrop(&mut self, r: Rect, radii: &Radii, filters: &[Filter], scale: f32, cc: IRect) {
         let region = cc.intersect(&irect_round(&r));
         if region.is_empty() {
             return;
@@ -1225,7 +1981,7 @@ impl<'a> Canvas<'a> {
             let src = (y - by) as usize * bw;
             let py = y as f32 + 0.5;
             for x in region.x0..region.x1 {
-                let cov = fx::rrect_cov(x as f32 + 0.5, py, &r, radius);
+                let cov = fx::rrect_cov_radii(x as f32 + 0.5, py, &r, radii);
                 if cov <= 0.0 {
                     continue;
                 }
@@ -1234,6 +1990,55 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+}
+
+/// Recorte de um `Clip` (já em px de dispositivo) dentro de `base`.
+fn clip_in(base: IRect, r: Option<Rect>) -> IRect {
+    match r {
+        None => base,
+        Some(m) => IRect {
+            x0: (m.x.round() as i32).max(base.x0),
+            y0: (m.y.round() as i32).max(base.y0),
+            x1: (m.right().round() as i32).min(base.x1),
+            y1: (m.bottom().round() as i32).min(base.y1),
+        },
+    }
+}
+
+/// Há camada viva em `items` (em qualquer profundidade)?
+fn has_live(items: &[DisplayItem]) -> bool {
+    items
+        .iter()
+        .any(|it| matches!(it, DisplayItem::PushLayer(l) if l.live))
+}
+
+/// Fim do grupo que começa em `start`: vai até uma camada que lê o que está
+/// embaixo (`backdrop-filter`, mistura) ou que muda entre quadros (viva).
+/// Camadas aninhadas que leem o fundo leem o buffer da camada mãe, não o
+/// destino: não cortam o grupo.
+fn group_end(items: &[DisplayItem], start: usize) -> usize {
+    let mut j = start;
+    while j < items.len() {
+        if let DisplayItem::PushLayer(l) = &items[j] {
+            let end = matching_pop(items, j + 1);
+            let inner = &items[(j + 1).min(end)..end];
+            if l.reads_backdrop() || l.live || has_live(inner) {
+                return j;
+            }
+            j = end + 1;
+        } else {
+            j += 1;
+        }
+    }
+    items.len()
+}
+
+/// Degrau da escala de rasterização de uma camada viva: potências de
+/// 2^(1/4) para cima (a escala animada muda todo quadro; o bitmap, não).
+fn live_scale(v: f32) -> f32 {
+    let v = v.clamp(1.0, 4.0);
+    let q = (v.log2() * 4.0 - 1e-3).ceil().max(0.0);
+    2f32.powf(q / 4.0).clamp(1.0, 4.0)
 }
 
 /// Índice do `PopLayer` que fecha o grupo aberto antes de `start`.
@@ -1320,6 +2125,88 @@ fn sample_bilinear(buf: &[u32], w: usize, h: usize, fx: f32, fy: f32) -> u32 {
 
 /// Aplica a lista de filtros a um buffer de camada (`s` = px de camada por
 /// px CSS). Filtros de cor consecutivos viram uma matriz só.
+/// `mask-image`: multiplica o buffer da camada (pré-multiplicado, espaço
+/// L = s·p + u) pela cobertura das camadas da máscara. Cada camada é pintada
+/// com o próprio rasterizador (degradês e imagens nos ladrilhos, recortados
+/// pela `clip`) e combinada com as de baixo por `mask-composite`.
+fn apply_mask(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    mask: &Mask,
+    u: (f32, f32),
+    s: f32,
+    glyphs: &dyn GlyphSource,
+) {
+    let mut acc: Vec<u8> = Vec::new();
+    let mut px = vec![0u32; w * h];
+    let mut items = Vec::new();
+    for (i, ml) in mask.layers.iter().enumerate() {
+        items.clear();
+        items.push(DisplayItem::Clip(Some(ml.clip)));
+        for &rect in &ml.tiles {
+            if rect.intersect(&ml.clip).is_empty() {
+                continue;
+            }
+            items.push(match &ml.image {
+                MaskImage::Gradient(g) => DisplayItem::Gradient {
+                    rect,
+                    clip: ml.clip,
+                    radii: Radii::default(),
+                    gradient: g.clone(),
+                    alpha: 1.0,
+                },
+                MaskImage::Image(img) => DisplayItem::Image {
+                    rect,
+                    clip: ml.clip,
+                    radii: Radii::default(),
+                    image: img.clone(),
+                    alpha: 1.0,
+                },
+            });
+        }
+        px.fill(0);
+        Canvas::layer(&mut px, w, h).draw_list_inner(&items, u.0, u.1, s, glyphs);
+        // Cobertura desta camada (alfa, ou luminância × alfa).
+        let cov = |p: u32| -> u32 {
+            let a = p >> 24;
+            if !ml.luminance || a == 0 {
+                return a;
+            }
+            // Pré-multiplicado: a luminância já vem vezes o alfa.
+            let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+            (r * 54 + g * 183 + b * 19) >> 8
+        };
+        if i == 0 {
+            acc = px.iter().map(|&p| cov(p) as u8).collect();
+            continue;
+        }
+        let op = ml.composite;
+        for (d, &p) in acc.iter_mut().zip(&px) {
+            let (a, b) = (cov(p), *d as u32);
+            let r = match op {
+                MaskComposite::Add => a + b * (255 - a) / 255,
+                MaskComposite::Subtract => a * (255 - b) / 255,
+                MaskComposite::Intersect => a * b / 255,
+                MaskComposite::Exclude => (a * (255 - b) + b * (255 - a)) / 255,
+            };
+            *d = r.min(255) as u8;
+        }
+    }
+    if acc.len() != buf.len() {
+        // Sem camadas: a máscara não deixa nada passar.
+        buf.fill(0);
+        return;
+    }
+    for (p, &m) in buf.iter_mut().zip(&acc) {
+        match m {
+            255 => {}
+            0 => *p = 0,
+            m => *p = mix_px(0, *p, m as u32 + 1),
+        }
+    }
+}
+
 fn apply_filters(buf: &mut [u32], w: usize, h: usize, filters: &[Filter], s: f32) {
     let mut pending: Option<fx::ColorMatrix> = None;
     let flush = |buf: &mut [u32], m: &mut Option<fx::ColorMatrix>| {
@@ -1401,6 +2288,84 @@ mod tests {
     }
 
     #[test]
+    fn over_opaque_matches_blend_pm() {
+        // Todos os alfas e canais (pré-multiplicados válidos) contra vários
+        // destinos: mesmo arredondamento do caminho geral.
+        for a in 0..=255u32 {
+            for c in (0..=a).step_by(3) {
+                let src = (a << 24) | (c << 16) | ((a - c / 2) << 8) | (c / 3);
+                for d in [0u32, 0x00ff_ffff, 0x0012_3456, 0x00ab_cdef, 0x0080_8080] {
+                    let want = if a == 255 {
+                        src & 0x00ff_ffff
+                    } else {
+                        blend_pm(d, src, 256)
+                    };
+                    assert_eq!(over_opaque(d, src), want, "a={a} c={c} d={d:06x}");
+                }
+            }
+        }
+    }
+
+    /// Camada viva (fundo animado) com texto por cima: o resultado com o
+    /// cache (quadros seguidos, só a matriz mudando) é o mesmo de pintar do
+    /// zero, e o cache é mesmo reusado.
+    #[test]
+    fn live_layer_and_group_reuse_matches_fresh_paint() {
+        release_cache();
+        let img = std::sync::Arc::new(Image {
+            width: 4,
+            height: 4,
+            px: (0..16).map(|i| 0xff00_0000 | (i * 15) << 8).collect(),
+        });
+        let list = |sx: f32| {
+            let mut l = Layer::new(Rect::new(0.0, 0.0, 40.0, 30.0));
+            l.transform = Some(
+                Affine::translate(20.0, 15.0)
+                    .then(&Affine::scale(sx, sx))
+                    .then(&Affine::translate(-20.0, -15.0)),
+            );
+            l.live = true;
+            l.owner = 9;
+            vec![
+                DisplayItem::PushLayer(Box::new(l)),
+                DisplayItem::Image {
+                    rect: Rect::new(0.0, 0.0, 40.0, 30.0),
+                    clip: Rect::new(0.0, 0.0, 40.0, 30.0),
+                    radii: Radii::ZERO,
+                    image: img.clone(),
+                    alpha: 1.0,
+                },
+                DisplayItem::PopLayer,
+                DisplayItem::Gradient {
+                    rect: Rect::new(0.0, 0.0, 40.0, 30.0),
+                    clip: Rect::new(0.0, 0.0, 40.0, 30.0),
+                    radii: Radii::ZERO,
+                    gradient: std::sync::Arc::new(Gradient {
+                        kind: GradientKind::Linear { angle: 180.0 },
+                        stops: vec![(Color::TRANSPARENT, 0.0), (Color::rgba(0, 0, 0, 200), 1.0)],
+                    }),
+                    alpha: 1.0,
+                },
+                rect_item(5.0, 10.0, Color::rgba(255, 0, 0, 128)),
+            ]
+        };
+        let mut last = Vec::new();
+        for (n, sx) in [1.0, 1.02, 1.05, 1.08].into_iter().enumerate() {
+            let items = list(sx);
+            let warm = draw(40, 30, &items);
+            let before = cache_bytes();
+            let again = draw(40, 30, &items);
+            assert_eq!(warm, again, "quadro {n}: do cache = pintado agora");
+            assert_eq!(cache_bytes(), before, "sem bitmaps novos");
+            last = again;
+        }
+        // Escala mudou: a imagem (verde em degradê) ficou maior.
+        assert_ne!(last, draw(40, 30, &list(1.0)));
+        release_cache();
+        assert_eq!(cache_bytes(), 0);
+    }
+
+    #[test]
     fn alpha_blend() {
         let px = canvas_px(1, 1, |c| {
             c.clear(Color::WHITE);
@@ -1440,7 +2405,7 @@ mod tests {
             60,
             &[DisplayItem::BoxShadow {
                 rect,
-                radius: 4.0,
+                radii: Radii::uniform(4.0),
                 shadow: shadow(8.0, 0.0, false),
             }],
         );
@@ -1460,7 +2425,7 @@ mod tests {
             60,
             &[DisplayItem::BoxShadow {
                 rect,
-                radius: 0.0,
+                radii: Radii::ZERO,
                 shadow: shadow(0.0, 2.0, false),
             }],
         );
@@ -1477,7 +2442,7 @@ mod tests {
             60,
             &[DisplayItem::BoxShadow {
                 rect,
-                radius: 0.0,
+                radii: Radii::ZERO,
                 shadow: shadow(6.0, 0.0, true),
             }],
         );
@@ -1559,6 +2524,60 @@ mod tests {
     }
 
     #[test]
+    fn mask_gradient_and_composite_cut_layer_alpha() {
+        // Máscara linear de transparente (esquerda) a opaco (direita), em
+        // ladrilhos de 20px; uma segunda camada (por cima) com `intersect`
+        // deixa só a faixa do topo.
+        let fade = std::sync::Arc::new(Gradient {
+            kind: GradientKind::Linear { angle: 90.0 },
+            stops: vec![(Color::TRANSPARENT, 0.0), (Color::BLACK, 1.0)],
+        });
+        let solid = std::sync::Arc::new(Gradient {
+            kind: GradientKind::Linear { angle: 180.0 },
+            stops: vec![(Color::BLACK, 0.0), (Color::BLACK, 1.0)],
+        });
+        let bx = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let mut l = Layer::new(bx);
+        l.mask = Some(Box::new(Mask {
+            layers: vec![
+                rush_gfx::MaskLayer {
+                    image: MaskImage::Gradient(fade),
+                    tiles: vec![
+                        Rect::new(0.0, 0.0, 20.0, 20.0),
+                        Rect::new(20.0, 0.0, 20.0, 20.0),
+                    ],
+                    clip: bx,
+                    composite: MaskComposite::Add,
+                    luminance: false,
+                },
+                rush_gfx::MaskLayer {
+                    image: MaskImage::Gradient(solid),
+                    tiles: vec![Rect::new(0.0, 0.0, 40.0, 5.0)],
+                    clip: bx,
+                    composite: MaskComposite::Intersect,
+                    luminance: false,
+                },
+            ],
+        }));
+        let items = [
+            DisplayItem::PushLayer(Box::new(l)),
+            DisplayItem::Rect {
+                rect: bx,
+                color: Color::rgb(255, 0, 0),
+            },
+            DisplayItem::PopLayer,
+        ];
+        let px = draw(40, 20, &items);
+        // `draw` pinta sobre branco: quanto mais máscara, menos verde.
+        let green = |x: usize, y: usize| (px[y * 40 + x] >> 8) & 0xff;
+        assert!(green(1, 2) > 230, "início do ladrilho quase transparente");
+        assert!(green(18, 2) < 40, "fim do ladrilho quase opaco");
+        assert!(green(21, 2) > 230, "o segundo ladrilho recomeça");
+        assert_eq!(px[2 * 40 + 18] >> 16 & 0xff, 255);
+        assert_eq!(green(18, 10), 255, "fora da faixa: a interseção apaga");
+    }
+
+    #[test]
     fn backdrop_blurs_what_is_behind() {
         // Listras pretas e brancas; o vidro por cima as mistura em cinza.
         let mut items: Vec<DisplayItem> = (0..10)
@@ -1583,5 +2602,127 @@ mod tests {
         });
         assert_eq!(px[0], 0xffffff, "canto externo continua branco");
         assert_eq!(px[10 * 20 + 10], 0x000000, "centro preenchido");
+    }
+
+    #[test]
+    fn per_corner_radii_round_only_their_corners() {
+        // Só os cantos de cima arredondados (Tailwind `rounded-t-lg`).
+        let radii = Radii {
+            x: [8.0, 8.0, 0.0, 0.0],
+            y: [8.0, 8.0, 0.0, 0.0],
+        };
+        let px = draw(
+            20,
+            20,
+            &[DisplayItem::RoundRect {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                radii,
+                color: Color::BLACK,
+            }],
+        );
+        assert_eq!(px[0], 0xffffff, "canto de cima arredondado");
+        assert_eq!(px[19], 0xffffff);
+        assert_eq!(px[19 * 20], 0x000000, "canto de baixo reto");
+        assert_eq!(px[19 * 20 + 19], 0x000000);
+        // Borda com lados de cores diferentes e cantos elípticos.
+        let px = draw(
+            30,
+            20,
+            &[DisplayItem::Border {
+                rect: Rect::new(0.0, 0.0, 30.0, 20.0),
+                radii: Radii {
+                    x: [10.0; 4],
+                    y: [5.0; 4],
+                },
+                widths: [2.0, 0.0, 2.0, 0.0],
+                colors: [
+                    Color::rgb(255, 0, 0),
+                    Color::BLACK,
+                    Color::rgb(0, 0, 255),
+                    Color::BLACK,
+                ],
+            }],
+        );
+        assert_eq!(px[15], 0xff0000, "borda de cima vermelha");
+        assert_eq!(px[19 * 30 + 15], 0x0000ff, "borda de baixo azul");
+        assert_eq!(px[10 * 30 + 15], 0xffffff, "miolo vazio");
+        assert_eq!(px[0], 0xffffff, "canto de fora vazio");
+    }
+
+    #[test]
+    fn layer_round_clip_cuts_corners() {
+        let mut l = Layer::new(Rect::new(0.0, 0.0, 20.0, 20.0));
+        l.round_clip = Some((Rect::new(0.0, 0.0, 20.0, 20.0), Radii::uniform(6.0)));
+        let items = [
+            DisplayItem::PushLayer(Box::new(l)),
+            DisplayItem::Rect {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                color: Color::BLACK,
+            },
+            DisplayItem::PopLayer,
+        ];
+        let px = draw(20, 20, &items);
+        assert_eq!(px[0], 0xffffff, "canto recortado");
+        assert_eq!(px[19 * 20 + 19], 0xffffff);
+        assert_eq!(px[10 * 20 + 10], 0x000000, "miolo intacto");
+        assert_eq!(px[10 * 20], 0x000000, "meio da lateral intacto");
+    }
+
+    #[test]
+    fn blend_modes_mix_with_backdrop() {
+        let gray = Color::rgb(128, 128, 128);
+        let run = |mode: Blend, top: Color| {
+            let mut l = Layer::new(Rect::new(0.0, 0.0, 4.0, 4.0));
+            l.blend = mode;
+            let items = [
+                DisplayItem::Rect {
+                    rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+                    color: gray,
+                },
+                DisplayItem::PushLayer(Box::new(l)),
+                DisplayItem::Rect {
+                    rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+                    color: top,
+                },
+                DisplayItem::PopLayer,
+            ];
+            draw(4, 4, &items)[5]
+        };
+        let red = Color::rgb(255, 0, 0);
+        assert_eq!(run(Blend::Multiply, red), 0x800000);
+        assert_eq!(run(Blend::Screen, red), 0xff8080);
+        assert_eq!(run(Blend::Difference, Color::WHITE), 0x7f7f7f);
+        assert_eq!(run(Blend::Darken, Color::WHITE), 0x808080);
+        assert_eq!(run(Blend::Lighten, Color::BLACK), 0x808080);
+        // Luminosidade do topo (branco) com a cor do fundo (cinza): branco.
+        assert_eq!(run(Blend::Luminosity, Color::WHITE), 0xffffff);
+        // Cor do topo com a luminância do fundo: vermelho escurecido.
+        let p = run(Blend::Color, red);
+        assert!((p >> 16) & 0xff > (p >> 8) & 0xff, "{p:06x}");
+        // Em camada transparente o modo vira composição normal.
+        assert_eq!(
+            fx::blend_px(0, 0xff00_ff00, 256, Blend::Multiply, true),
+            0xff00_ff00
+        );
+    }
+
+    #[test]
+    fn text_gamma_lut_is_monotonic_and_boosts_light_text() {
+        for v in [0u8, 40, 90, 128, 170, 220, 255] {
+            let t = Canvas::text_gamma(Color::rgb(v, v, v));
+            assert_eq!((t[0], t[255]), (0, 255), "extremos fixos ({v})");
+            assert!(t.windows(2).all(|w| w[0] <= w[1]), "monotônica ({v})");
+        }
+        // Texto branco: meia cobertura vira bem mais (gama 1,8, como o Chrome).
+        let white = Canvas::text_gamma(Color::WHITE);
+        assert!(white[128] > 170, "{}", white[128]);
+        // Texto preto: contraste realçado, sem engordar demais.
+        let black = Canvas::text_gamma(Color::BLACK);
+        assert!(black[128] >= 128 && black[128] < white[128]);
+        // O alfa não muda a tabela (o Skia usa só a cor).
+        assert!(std::ptr::eq(
+            Canvas::text_gamma(Color::rgba(255, 255, 255, 90)),
+            white
+        ));
     }
 }

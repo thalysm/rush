@@ -235,6 +235,10 @@ fn fmt_value(rt: &mut Runtime, v: Value, depth: usize, seen: &mut Vec<ObjRef>, o
                 out.push_str(&rt.key_display(Key::Sym(s)));
             }
         }
+        Value::BigInt(b) => {
+            out.push_str(&rt.heap.big(b).to_string_radix(10));
+            out.push('n');
+        }
         Value::Object(o) => fmt_object(rt, o, depth, seen, out),
     }
 }
@@ -246,6 +250,21 @@ fn fmt_object(rt: &mut Runtime, o: ObjRef, depth: usize, seen: &mut Vec<ObjRef>,
     }
     let mut prefix = String::new();
     let mut is_array = false;
+    // Itens internos (Map, Set, arrays tipados...) mostrados antes das chaves.
+    let mut pre: Vec<String> = Vec::new();
+    let mut skip_index = false;
+    let mut braces = false;
+    if let Some(done) = fmt_special(rt, o, depth, seen, out, &mut prefix, &mut pre) {
+        if done {
+            return;
+        }
+        skip_index = true;
+        braces = matches!(
+            rt.heap.obj(o).kind,
+            ObjKind::Map(_) | ObjKind::Set(_) | ObjKind::Promise(_) | ObjKind::ArrayBuffer(_)
+        );
+        is_array = !braces;
+    }
     match &rt.heap.obj(o).kind {
         ObjKind::Function(c) => {
             let is_class = matches!(
@@ -328,9 +347,11 @@ fn fmt_object(rt: &mut Runtime, o: ObjRef, depth: usize, seen: &mut Vec<ObjRef>,
         return;
     }
     seen.push(o);
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<String> = std::mem::take(&mut pre);
     let mut total_len = 0;
-    if is_array {
+    if skip_index {
+        // Itens já formatados por `fmt_special`.
+    } else if is_array {
         let els = rt.heap.obj(o).elements.clone();
         let mut holes = 0;
         for (i, e) in els.iter().enumerate() {
@@ -373,7 +394,7 @@ fn fmt_object(rt: &mut Runtime, o: ObjRef, depth: usize, seen: &mut Vec<ObjRef>,
         if a & ENUMERABLE == 0 {
             continue;
         }
-        if is_array {
+        if is_array || skip_index {
             if let Key::Index(_) = k {
                 continue;
             }
@@ -407,13 +428,17 @@ fn fmt_object(rt: &mut Runtime, o: ObjRef, depth: usize, seen: &mut Vec<ObjRef>,
         None
     };
     let multiline = total_len > 72 || parts.iter().any(|p| p.contains('\n'));
-    let (open, close) = if is_array { ("[", "]") } else { ("{", "}") };
+    let (open, close) = if is_array && !braces {
+        ("[", "]")
+    } else {
+        ("{", "}")
+    };
     if let Some(cn) = class_prefix {
         out.push_str(&cn);
         out.push(' ');
     } else if !prefix.is_empty() {
         out.push_str(&prefix);
-        if parts.is_empty() {
+        if parts.is_empty() && !skip_index {
             return;
         }
         out.push(' ');
@@ -443,6 +468,227 @@ fn fmt_object(rt: &mut Runtime, o: ObjRef, depth: usize, seen: &mut Vec<ObjRef>,
         out.push_str(&parts.join(", "));
         out.push(' ');
         out.push_str(close);
+    }
+}
+
+/// Tipos com estado interno visível. `Some(true)`: já escreveu tudo;
+/// `Some(false)`: preencheu `prefix`/`pre` e segue com as chaves comuns.
+fn fmt_special(
+    rt: &mut Runtime,
+    o: ObjRef,
+    depth: usize,
+    seen: &mut Vec<ObjRef>,
+    out: &mut String,
+    prefix: &mut String,
+    pre: &mut Vec<String>,
+) -> Option<bool> {
+    enum S {
+        Map(bool),
+        Promise,
+        RegExp,
+        Date(f64),
+        Big,
+        Proxy(Value),
+        Typed(&'static str),
+        Buffer,
+        Weak(&'static str),
+        Tagged,
+        Namespace,
+    }
+    let s = match &rt.heap.obj(o).kind {
+        ObjKind::Map(_) => S::Map(false),
+        ObjKind::Set(_) => S::Map(true),
+        ObjKind::Promise(_) => S::Promise,
+        ObjKind::RegExp(_) => S::RegExp,
+        ObjKind::Date(t) => S::Date(*t),
+        ObjKind::BigInt(_) => S::Big,
+        ObjKind::Proxy(p) => S::Proxy(p.target),
+        ObjKind::TypedArray(t) => S::Typed(ta_name(t.kind)),
+        ObjKind::ArrayBuffer(_) => S::Buffer,
+        ObjKind::WeakMap(_) => S::Weak("WeakMap"),
+        ObjKind::WeakSet(_) => S::Weak("WeakSet"),
+        ObjKind::WeakRef(_) => S::Weak("WeakRef"),
+        ObjKind::FinReg(_) => S::Weak("FinalizationRegistry"),
+        ObjKind::Coroutine(_) | ObjKind::NativeIter(_) | ObjKind::DataView(_) => S::Tagged,
+        ObjKind::Namespace(_) => S::Namespace,
+        _ => return None,
+    };
+    let deep = depth > 2;
+    match s {
+        S::Map(is_set) => {
+            let name = if is_set { "Set" } else { "Map" };
+            let n = match &rt.heap.obj(o).kind {
+                ObjKind::Map(m) | ObjKind::Set(m) => m.live(),
+                _ => 0,
+            };
+            *prefix = format!("{name}({n})");
+            if deep {
+                out.push_str(&format!("[{name}]"));
+                return Some(true);
+            }
+            seen.push(o);
+            let entries = super::collections::live_entries(rt, o);
+            for (k, v) in entries.iter().take(100) {
+                let mut t = String::new();
+                fmt_value(rt, *k, depth + 1, seen, &mut t);
+                if !is_set {
+                    t.push_str(" => ");
+                    fmt_value(rt, *v, depth + 1, seen, &mut t);
+                }
+                pre.push(t);
+            }
+            if entries.len() > 100 {
+                pre.push(format!("... {} more items", entries.len() - 100));
+            }
+            seen.pop();
+            Some(false)
+        }
+        S::Promise => {
+            *prefix = "Promise".into();
+            let (st, r) = match &rt.heap.obj(o).kind {
+                ObjKind::Promise(p) => (p.state, p.result),
+                _ => return None,
+            };
+            let mut t = String::new();
+            match st {
+                crate::heap::PState::Pending => t.push_str("<pending>"),
+                crate::heap::PState::Fulfilled => fmt_value(rt, r, depth + 1, seen, &mut t),
+                crate::heap::PState::Rejected => {
+                    t.push_str("<rejected> ");
+                    fmt_value(rt, r, depth + 1, seen, &mut t);
+                }
+            }
+            pre.push(t);
+            Some(false)
+        }
+        S::RegExp => {
+            let (src, fl) = match &rt.heap.obj(o).kind {
+                ObjKind::RegExp(r) => (r.source, r.flags),
+                _ => return None,
+            };
+            out.push('/');
+            out.push_str(&rt.heap.str(src).to_rust());
+            out.push('/');
+            out.push_str(&rt.heap.str(fl).to_rust());
+            Some(true)
+        }
+        S::Date(t) => {
+            if t.is_nan() {
+                out.push_str("Invalid Date");
+            } else {
+                out.push_str(&super::date::iso_string(t));
+            }
+            Some(true)
+        }
+        S::Big => {
+            let b = match &rt.heap.obj(o).kind {
+                ObjKind::BigInt(b) => *b,
+                _ => return None,
+            };
+            out.push_str(&format!(
+                "[BigInt: {}n]",
+                rt.heap.big(b).to_string_radix(10)
+            ));
+            Some(true)
+        }
+        S::Proxy(t) => {
+            // Como o Node: mostra o alvo, sem disparar armadilhas.
+            match t {
+                Value::Object(_) => fmt_value(rt, t, depth, seen, out),
+                _ => out.push_str("<Revoked Proxy>"),
+            }
+            Some(true)
+        }
+        S::Typed(name) => {
+            let n = rt.typed_array_len(o);
+            *prefix = format!("{name}({n})");
+            if deep {
+                out.push_str(&format!("[{name}]"));
+                return Some(true);
+            }
+            for i in 0..n.min(100) {
+                let v = rt.typed_array_get(o, i);
+                let mut t = String::new();
+                fmt_value(rt, v, depth + 1, seen, &mut t);
+                pre.push(t);
+            }
+            if n > 100 {
+                pre.push(format!("... {} more items", n - 100));
+            }
+            Some(false)
+        }
+        S::Buffer => {
+            *prefix = "ArrayBuffer".into();
+            let (bytes, len) = match &rt.heap.obj(o).kind {
+                ObjKind::ArrayBuffer(b) => (
+                    b.data
+                        .iter()
+                        .take(50)
+                        .map(|x| format!("{x:02x}"))
+                        .collect::<Vec<_>>(),
+                    b.data.len(),
+                ),
+                _ => return None,
+            };
+            let more = if len > 50 {
+                format!(" ... {} more bytes", len - 50)
+            } else {
+                String::new()
+            };
+            pre.push(format!("[Uint8Contents]: <{}{more}>", bytes.join(" ")));
+            pre.push(format!("byteLength: {len}"));
+            Some(false)
+        }
+        S::Weak(name) => {
+            out.push_str(name);
+            out.push_str(" { <items unknown> }");
+            Some(true)
+        }
+        S::Tagged => {
+            let tag = to_string_tag(rt, o).unwrap_or_else(|| "Object".into());
+            out.push_str(&format!("Object [{tag}] {{}}"));
+            Some(true)
+        }
+        S::Namespace => {
+            *prefix = "[Module: null prototype]".into();
+            None
+        }
+    }
+}
+
+/// `@@toStringTag` lido sem efeitos colaterais (só propriedades de dados).
+fn to_string_tag(rt: &mut Runtime, o: ObjRef) -> Option<String> {
+    let k = Key::Sym(rt.syms.to_string_tag);
+    let mut cur = Some(o);
+    while let Some(c) = cur {
+        if let Some((loc, a)) = rt.heap.find_own(c, k) {
+            if a & crate::heap::ACCESSOR != 0 {
+                return None;
+            }
+            return match rt.heap.read_loc(c, loc) {
+                Value::String(s) => Some(rt.heap.str(s).to_rust()),
+                _ => None,
+            };
+        }
+        cur = rt.heap.obj(c).proto;
+    }
+    None
+}
+
+fn ta_name(k: crate::heap::TaKind) -> &'static str {
+    use crate::heap::TaKind as T;
+    match k {
+        T::Int8 => "Int8Array",
+        T::Uint8 => "Uint8Array",
+        T::Uint8Clamped => "Uint8ClampedArray",
+        T::Int16 => "Int16Array",
+        T::Uint16 => "Uint16Array",
+        T::Int32 => "Int32Array",
+        T::Uint32 => "Uint32Array",
+        T::Float32 => "Float32Array",
+        T::Float64 => "Float64Array",
+        T::BigInt64 => "BigInt64Array",
+        T::BigUint64 => "BigUint64Array",
     }
 }
 

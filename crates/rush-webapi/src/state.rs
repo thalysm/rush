@@ -1,0 +1,508 @@
+//! Estado do lado Rust de uma página com JS: o documento (emprestado da
+//! `Page` durante cada entrada), as tabelas de objetos JS, filas de tarefas,
+//! timers, rede e scripts.
+//!
+//! As funções nativas do `rush-js` não recebem contexto (`fn(&mut Runtime,
+//! this, args)`), então o estado fica num `thread_local` enquanto o
+//! [`crate::WebRuntime`] está "dentro" (ver `WebRuntime::enter`). Cada nativa
+//! pega o estado com [`with`] por um instante e o solta antes de chamar JS
+//! de novo: um empréstimo nunca atravessa uma chamada ao JS.
+
+use std::cell::RefCell;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use rush_css::{Selector, Stylesheet};
+use rush_dom::{Document, NodeId};
+use rush_engine::ResourceLoader;
+use rush_js::{Root, Runtime, Value};
+
+use crate::net::Net;
+use crate::url::Url;
+
+thread_local! {
+    static CUR: RefCell<Option<Box<State>>> = const { RefCell::new(None) };
+}
+
+/// Executa `f` com o estado da página em curso.
+///
+/// # Panics
+/// Fora de `WebRuntime::enter` ou se já houver um empréstimo ativo (erro de
+/// programação: uma nativa chamou JS segurando o estado).
+pub(crate) fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    CUR.with(|c| {
+        let mut b = c.borrow_mut();
+        let s = b
+            .as_mut()
+            .expect("rush-webapi: estado acessado fora de WebRuntime::enter");
+        f(s)
+    })
+}
+
+/// Coloca o estado no `thread_local` (entrada).
+pub(crate) fn install(s: Box<State>) {
+    CUR.with(|c| {
+        let mut b = c.borrow_mut();
+        assert!(b.is_none(), "rush-webapi: entrada aninhada em WebRuntime");
+        *b = Some(s);
+    });
+}
+
+/// Tira o estado do `thread_local` (saída).
+pub(crate) fn uninstall() -> Box<State> {
+    CUR.with(|c| c.borrow_mut().take().expect("rush-webapi: estado ausente"))
+}
+
+/// Destino do log do JS (erros, avisos, tempos).
+pub type LogFn = Box<dyn FnMut(&str)>;
+
+/// Alvo de um evento disparado pelo lado Rust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Window,
+    Node(NodeId),
+}
+
+/// Tarefa da fila de tarefas (macrotarefa).
+pub(crate) enum Task {
+    /// Chama `f(...args)` com `this = undefined`.
+    Call(Root, Vec<Root>),
+    /// Evento simples (sem dados extras).
+    Event {
+        target: Target,
+        kind: &'static str,
+        bubbles: bool,
+    },
+    /// Resultado de uma busca de `fetch`/XHR: chama o callback.
+    Net(Root, Result<rush_engine::Response, String>),
+    /// Script de um elemento `<script>` ficou pronto (ou falhou).
+    Script(usize),
+    /// Chegou uma dependência (URL) do módulo `usize`.
+    ModuleCheck(usize, String),
+    /// O módulo `usize` pode ser avaliado (ou falhou).
+    Module(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadyState {
+    Loading,
+    Interactive,
+    Complete,
+}
+
+impl ReadyState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReadyState::Loading => "loading",
+            ReadyState::Interactive => "interactive",
+            ReadyState::Complete => "complete",
+        }
+    }
+}
+
+/// Um timer (`setTimeout`/`setInterval`).
+pub(crate) struct Timer {
+    pub callback: Root,
+    pub args: Vec<Root>,
+    pub interval: Option<f64>,
+    /// Aninhamento (o navegador força 4 ms a partir do 5º nível).
+    pub nesting: u32,
+}
+
+/// Entrada do heap de timers: (vencimento em µs, sequência, id).
+pub(crate) type TimerKey = std::cmp::Reverse<(u64, u64, u32)>;
+
+#[derive(Default)]
+pub(crate) struct Timers {
+    pub heap: BinaryHeap<TimerKey>,
+    pub map: HashMap<u32, Timer>,
+    pub next_id: u32,
+    pub seq: u64,
+    /// Nível de aninhamento do timer em execução.
+    pub nesting: u32,
+}
+
+/// O que fazer com a resposta de um pedido de rede.
+pub(crate) enum Purpose {
+    /// `fetch`/XHR: chama o callback JS com a resposta.
+    Callback(Root),
+    /// Folha de estilo de um `<link>`.
+    Sheet(NodeId),
+    /// Script ou módulo (pela URL): vai para o cache de scripts.
+    Prefetch(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptMode {
+    /// Do parser, sem `defer`/`async`: roda na ordem do documento.
+    Sync,
+    /// `defer` ou módulo do parser: depois do parse, em ordem.
+    Defer,
+    /// `async` (ou inserido por JS): quando chegar.
+    Async,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptStatus {
+    Fetching,
+    Ready,
+    Failed,
+    Done,
+}
+
+pub(crate) struct ScriptRec {
+    pub node: NodeId,
+    pub module: bool,
+    pub mode: ScriptMode,
+    pub url: Option<String>,
+    pub text: Option<String>,
+    pub status: ScriptStatus,
+}
+
+/// Registro de mutação para `MutationObserver`.
+#[derive(Clone, Debug)]
+pub(crate) struct MutationRec {
+    pub kind: &'static str,
+    pub target: NodeId,
+    pub added: Vec<NodeId>,
+    pub removed: Vec<NodeId>,
+    pub prev: Option<NodeId>,
+    pub next: Option<NodeId>,
+    pub attr: Option<String>,
+    pub old: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ObserveOpts {
+    pub child_list: bool,
+    pub attributes: bool,
+    pub character_data: bool,
+    pub subtree: bool,
+    pub attr_old: bool,
+    pub cdata_old: bool,
+    pub filter: Option<Vec<String>>,
+}
+
+pub(crate) struct ObserverReg {
+    pub observer: u32,
+    pub target: NodeId,
+    pub opts: ObserveOpts,
+}
+
+/// Navegação pedida pelo JS (`location.href = ...`), para o embutidor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavRequest {
+    Load { url: String, replace: bool },
+    Reload,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub scripts_run: u32,
+    pub script_ms: f64,
+    pub errors: Vec<String>,
+    pub console: Vec<String>,
+    pub tasks: u64,
+    pub timers_fired: u64,
+    pub frames: u64,
+    pub fetches: u32,
+}
+
+/// Caixa de um nó no último layout (px CSS, coordenadas do documento).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BoxRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// `position: fixed` (ou dentro de um): coordenadas da janela.
+    pub fixed: bool,
+}
+
+pub(crate) struct State {
+    pub doc: Document,
+    pub sheets: Vec<Stylesheet>,
+    pub url: Url,
+    pub loader: Arc<dyn ResourceLoader>,
+    /// Objeto JS de cada nó (identidade: o mesmo objeto sempre).
+    pub wrappers: Vec<Option<Root>>,
+    /// Nós com objeto JS que estão destacados (candidatos a coleta).
+    pub detached_wrapped: usize,
+    /// Protótipos das interfaces (índice = `wrap::IFACES`).
+    pub protos: Vec<Root>,
+    /// Outros objetos fixos: `window.location`, ganchos do prelúdio...
+    pub hooks: Option<Root>,
+    pub style_proto: Option<Root>,
+    pub computed_proto: Option<Root>,
+    pub token_list_proto: Option<Root>,
+    pub nodelist_proto: Option<Root>,
+    /// `el.style`, `el.classList`, `el.dataset` (um por nó, criados sob demanda).
+    pub style_objs: HashMap<NodeId, Root>,
+    pub classlist_objs: HashMap<NodeId, Root>,
+    pub dataset_objs: HashMap<NodeId, Root>,
+
+    /// `<script>` já iniciados (do parser, de `innerHTML` ou já executados).
+    pub started_scripts: std::collections::HashSet<NodeId>,
+    /// Nós removidos desde a última coleta de nós destacados.
+    pub removed_since_gc: usize,
+    pub tasks: VecDeque<Task>,
+    pub timers: Timers,
+    pub raf: Vec<(u32, Root)>,
+    pub raf_next: u32,
+    pub idle: Vec<(u32, Root)>,
+
+    pub net: Net,
+    pub requests: HashMap<u32, Purpose>,
+
+    pub scripts: Vec<ScriptRec>,
+    /// Próximo script do parser a rodar (índices em `scripts`).
+    pub parser_queue: VecDeque<usize>,
+    pub defer_queue: VecDeque<usize>,
+    pub current_script: Option<NodeId>,
+    pub ready_state: ReadyState,
+    pub dcl_fired: bool,
+    pub load_fired: bool,
+    /// Folhas de `<link>` pedidas e ainda não chegadas.
+    pub pending_sheets: usize,
+
+    pub mutation_regs: Vec<ObserverReg>,
+    pub mutation_queues: HashMap<u32, Vec<MutationRec>>,
+    pub mutation_notify_pending: bool,
+    /// Falta pôr a entrega dos registros na fila de microtarefas do JS.
+    pub mutation_queue_needed: bool,
+    /// Próximo id de `MutationObserver`.
+
+    /// `localStorage` e `sessionStorage` (em memória por enquanto).
+    pub local_storage: Vec<(String, String)>,
+    pub session_storage: Vec<(String, String)>,
+    pub cookies: Vec<(String, String)>,
+
+    pub nav_requests: Vec<NavRequest>,
+    /// URL mudou por `history.pushState` (o embutidor atualiza a barra).
+    pub url_changed: bool,
+
+    pub viewport: (f32, f32),
+    pub scroll: (f32, f32),
+    pub scroll_request: Option<(f32, f32)>,
+    pub dark: bool,
+    pub time_origin: Instant,
+    /// Adiantamento do relógio virtual (o modo sem janela pula esperas).
+    pub skew_ms: f64,
+    /// Relógio do último quadro de animação (ms; quadros a ~60 Hz).
+    pub last_frame: f64,
+
+    /// Folhas inseridas por JS (por elemento), anexadas às do carregamento.
+    pub base_sheets: usize,
+    pub sheet_cache: HashMap<String, Rc<Stylesheet>>,
+    pub sheets_dirty: bool,
+    /// Muda a cada recálculo das folhas (chave de caches).
+    pub sheets_gen: u64,
+    /// `<link>` cujas folhas já estão na base (nó, URL).
+    pub initial_links: Vec<(NodeId, String)>,
+    pub initial_styles: Vec<NodeId>,
+    /// `<link>` inseridos por JS esperando a folha (nó, URL).
+    pub pending_links: Vec<(NodeId, String)>,
+
+    /// Scripts por URL: `None` em busca; `Some(Ok(texto))` ou erro.
+    pub script_cache: HashMap<String, Option<Result<String, String>>>,
+    /// Módulos buscados de antemão (`modules::warm`).
+    pub warmed: usize,
+    /// Scripts esperando uma URL do cache (URL, índice em `scripts`).
+    pub script_waiters: Vec<(String, usize)>,
+    /// Scripts `async` do parser ainda não executados (seguram o `load`).
+    pub async_pending: usize,
+    pub async_counted: std::collections::HashSet<usize>,
+    /// Quantos scripts vieram do parser (os primeiros de `scripts`).
+    pub parser_script_count: usize,
+    pub module_jobs: Vec<crate::modules::ModuleJob>,
+    pub modules_pending: usize,
+    pub module_defer_block: bool,
+
+    pub selector_cache: HashMap<String, Rc<Vec<Selector>>>,
+    pub id_index: Option<(u64, HashMap<String, NodeId>)>,
+    /// Caixas do último layout (por nó) e a época do documento delas.
+    pub boxes: Option<(u64, HashMap<NodeId, BoxRect>)>,
+    pub doc_height: f32,
+    pub focused: Option<NodeId>,
+    pub rendered_epoch: u64,
+
+    /// `localStorage` mudou desde a última persistência.
+    pub storage_dirty: bool,
+    /// Corpos de respostas de `fetch` ainda não lidos: (id, tipo, bytes).
+    pub bodies: VecDeque<(u32, String, Vec<u8>)>,
+    /// Estado do gerador pseudoaleatório de `crypto`.
+    pub rng: u64,
+    /// Texto das folhas de `<style>` mexidas por CSSOM (`insertRule`).
+    pub cssom_text: HashMap<NodeId, String>,
+    /// `performance.timeOrigin` (ms desde a época Unix).
+    pub time_origin_epoch_ms: f64,
+    /// Estilos calculados para `getComputedStyle` (época do documento).
+    pub computed: Option<([u64; 3], rush_style::Styles)>,
+
+    /// Próximo id de corpo de resposta.
+    pub next_body: u32,
+    /// Algum script pediu geometria (o embutidor refaz o layout com caixas).
+    pub geometry_used: bool,
+    /// Elemento sob o ponteiro (para `mouseover`/`mouseout`).
+    pub hover: Option<NodeId>,
+    /// Folhas já entregues ao último layout.
+    pub rendered_sheets_gen: u64,
+
+    pub stats: Stats,
+    pub log: Option<LogFn>,
+}
+
+impl State {
+    pub fn new(url: Url, loader: Arc<dyn ResourceLoader>) -> State {
+        State {
+            doc: Document::new(),
+            sheets: Vec::new(),
+            url,
+            loader,
+            wrappers: Vec::new(),
+            detached_wrapped: 0,
+            protos: Vec::new(),
+            hooks: None,
+            style_proto: None,
+            computed_proto: None,
+            token_list_proto: None,
+            nodelist_proto: None,
+            style_objs: HashMap::new(),
+            classlist_objs: HashMap::new(),
+            dataset_objs: HashMap::new(),
+            started_scripts: std::collections::HashSet::new(),
+            removed_since_gc: 0,
+            tasks: VecDeque::new(),
+            timers: Timers::default(),
+            raf: Vec::new(),
+            raf_next: 1,
+            idle: Vec::new(),
+            net: Net::new(),
+            requests: HashMap::new(),
+            scripts: Vec::new(),
+            parser_queue: VecDeque::new(),
+            defer_queue: VecDeque::new(),
+            current_script: None,
+            ready_state: ReadyState::Loading,
+            dcl_fired: false,
+            load_fired: false,
+            pending_sheets: 0,
+            mutation_regs: Vec::new(),
+            mutation_queues: HashMap::new(),
+            mutation_notify_pending: false,
+            mutation_queue_needed: false,
+            local_storage: Vec::new(),
+            session_storage: Vec::new(),
+            cookies: Vec::new(),
+            nav_requests: Vec::new(),
+            url_changed: false,
+            viewport: (1280.0, 800.0),
+            scroll: (0.0, 0.0),
+            scroll_request: None,
+            dark: false,
+            time_origin: Instant::now(),
+            skew_ms: 0.0,
+            last_frame: f64::NEG_INFINITY,
+            base_sheets: 0,
+            sheet_cache: HashMap::new(),
+            sheets_dirty: false,
+            sheets_gen: 0,
+            initial_links: Vec::new(),
+            initial_styles: Vec::new(),
+            pending_links: Vec::new(),
+            script_cache: HashMap::new(),
+            warmed: 0,
+            script_waiters: Vec::new(),
+            async_pending: 0,
+            async_counted: std::collections::HashSet::new(),
+            parser_script_count: 0,
+            module_jobs: Vec::new(),
+            modules_pending: 0,
+            module_defer_block: true,
+            selector_cache: HashMap::new(),
+            id_index: None,
+            boxes: None,
+            doc_height: 0.0,
+            focused: None,
+            rendered_epoch: u64::MAX,
+            storage_dirty: false,
+            bodies: VecDeque::new(),
+            rng: {
+                let t = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0x9e37_79b9, |d| d.as_nanos() as u64);
+                t | 1
+            },
+            cssom_text: HashMap::new(),
+            time_origin_epoch_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+            computed: None,
+            next_body: 1,
+            geometry_used: false,
+            hover: None,
+            rendered_sheets_gen: 0,
+            stats: Stats::default(),
+            log: None,
+        }
+    }
+
+    /// Milissegundos desde a origem do tempo (`performance.now()`).
+    pub fn now(&self) -> f64 {
+        self.time_origin.elapsed().as_secs_f64() * 1000.0 + self.skew_ms
+    }
+
+    pub fn log(&mut self, msg: &str) {
+        match &mut self.log {
+            Some(f) => f(msg),
+            None => eprintln!("{msg}"),
+        }
+    }
+
+    /// Objeto JS já criado para o nó (sem criar).
+    pub fn wrapper(&self, rt: &Runtime, id: NodeId) -> Option<Value> {
+        self.wrappers
+            .get(id.index())
+            .copied()
+            .flatten()
+            .map(|r| rt.rooted(r))
+    }
+
+    /// URL base do documento (`<base href>` ou a própria URL).
+    pub fn base_url(&self) -> String {
+        let href = self.url.href();
+        self.doc
+            .find_element("base")
+            .and_then(|b| self.doc.element(b))
+            .and_then(|e| e.attr("href"))
+            .and_then(|h| crate::url::resolve(&href, h))
+            .unwrap_or(href)
+    }
+
+    /// Pede um recurso do documento (script, folha) à rede; a resposta volta
+    /// por `route_done`.
+    pub fn request(&mut self, url: &str, purpose: Purpose) -> u32 {
+        self.request_prio(url, purpose, crate::net::PRIO_HIGH)
+    }
+
+    /// [`State::request`] com prioridade na fila de rede.
+    pub fn request_prio(&mut self, url: &str, purpose: Purpose, prio: u8) -> u32 {
+        let dest = match purpose {
+            Purpose::Sheet(_) => rush_engine::Destination::Style,
+            Purpose::Prefetch(_) => rush_engine::Destination::Script,
+            Purpose::Callback(_) => rush_engine::Destination::Fetch,
+        };
+        let doc = self.url.href();
+        let req = rush_engine::Request::subresource(url, dest, Some(&doc));
+        self.send(req, prio, purpose)
+    }
+
+    /// Envia um pedido completo (`fetch`/XHR).
+    pub fn send(&mut self, req: rush_engine::Request, prio: u8, purpose: Purpose) -> u32 {
+        let id = self.net.start(req, prio, self.loader.clone());
+        self.requests.insert(id, purpose);
+        id
+    }
+}

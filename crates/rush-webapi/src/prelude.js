@@ -1,0 +1,2540 @@
+// Prelúdio das Web APIs do Rush: a parte escrita em JS (eventos, URL,
+// fetch, observadores, location/history/navigator...). Roda uma vez, na
+// criação da página, e devolve os ganchos que o lado Rust chama.
+//
+// N: nativas (crates/rush-webapi/src/window.rs e mo.rs);
+// G: o objeto global (window);
+// D: o objeto do documento.
+(function (N, G, D) {
+  'use strict';
+
+  var hasU8 = typeof G.Uint8Array === 'function';
+  // O Proxy parcial de builtins.js não serve para Storage/dataset.
+  var hasProxy = typeof G.Proxy === 'function' && !G.Proxy.__rushPartial;
+  var hasPromise = typeof G.Promise === 'function';
+  var hasMap = typeof G.Map === 'function';
+
+  function def(o, k, v) {
+    Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false });
+  }
+  function getter(o, k, get, set) {
+    Object.defineProperty(o, k, { get: get, set: set, configurable: true, enumerable: true });
+  }
+  function methods(o, m) {
+    for (var k in m) def(o, k, m[k]);
+  }
+  function bytes(arr) {
+    return hasU8 ? new G.Uint8Array(arr) : arr;
+  }
+  function resolved(v) {
+    return hasPromise ? Promise.resolve(v) : { then: function (f) { if (f) f(v); return this; } };
+  }
+  function rejected(e) {
+    return hasPromise ? Promise.reject(e) : { then: function (_, r) { if (r) r(e); return this; } };
+  }
+  function errText(e) {
+    try {
+      if (e && typeof e === 'object' && 'message' in e) {
+        var s = (e.name || 'Error') + ': ' + e.message;
+        if (e.stack) s += '\n' + String(e.stack).split('\n').filter(function (l) { return /^\s*at /.test(l); }).join('\n');
+        return s;
+      }
+      return String(e);
+    } catch (x) {
+      return 'erro';
+    }
+  }
+  function illegal() {
+    throw new TypeError('Illegal constructor');
+  }
+
+  // --------------------------------------------------------- DOMException
+  var DOM_CODES = {
+    IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
+    NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11,
+    SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15,
+    TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21,
+    QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25
+  };
+  function DOMException(message, name) {
+    var e = new Error(message === undefined ? '' : String(message));
+    Object.setPrototypeOf(e, new.target ? new.target.prototype : DOMException.prototype);
+    def(e, 'name', name === undefined ? 'Error' : String(name));
+    def(e, 'code', DOM_CODES[e.name] || 0);
+    // A pilha foi capturada como "Error: ..."; a primeira linha leva o nome.
+    if (typeof e.stack === 'string') {
+      var nl = e.stack.indexOf('\n');
+      def(e, 'stack', e.name + ': ' + e.message + (nl < 0 ? '' : e.stack.slice(nl)));
+    }
+    return e;
+  }
+  DOMException.prototype = Object.create(Error.prototype);
+  def(DOMException.prototype, 'constructor', DOMException);
+  // Constantes legadas (INDEX_SIZE_ERR...), sem RegExp.
+  for (var dk in DOM_CODES) {
+    var cname = '';
+    for (var ci = 0; ci < dk.length; ci++) {
+      var ch = dk[ci];
+      if (ci > 0 && ch >= 'A' && ch <= 'Z') cname += '_';
+      cname += ch.toUpperCase();
+    }
+    if (cname.slice(-6) === '_ERROR') cname = cname.slice(0, -6) + '_ERR';
+    DOMException[cname] = DOM_CODES[dk];
+  }
+  G.DOMException = DOMException;
+
+  // --------------------------------------------------------------- Event
+  var NONE = 0, CAPTURING = 1, AT_TARGET = 2, BUBBLING = 3;
+  var trustedFlag = false;
+
+  function Event(type, init) {
+    if (!new.target) throw new TypeError("Failed to construct 'Event': Please use the 'new' operator.");
+    if (arguments.length < 1) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present.");
+    init = init || {};
+    def(this, '_e', {
+      type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable,
+      composed: !!init.composed, target: null, current: null, phase: NONE, stop: false,
+      stopImm: false, canceled: false, passive: false, trusted: trustedFlag, ts: N.now(),
+      path: [], dispatching: false, init: true
+    });
+  }
+  var EP = Event.prototype;
+  [['NONE', 0], ['CAPTURING_PHASE', 1], ['AT_TARGET', 2], ['BUBBLING_PHASE', 3]].forEach(function (c) {
+    Object.defineProperty(Event, c[0], { value: c[1], enumerable: true });
+    Object.defineProperty(EP, c[0], { value: c[1], enumerable: true });
+  });
+  function ev(e) {
+    var s = e && e._e;
+    if (!s) throw new TypeError('Illegal invocation');
+    return s;
+  }
+  getter(EP, 'type', function () { return ev(this).type; });
+  getter(EP, 'target', function () { return ev(this).target; });
+  getter(EP, 'srcElement', function () { return ev(this).target; });
+  getter(EP, 'currentTarget', function () { return ev(this).current; });
+  getter(EP, 'eventPhase', function () { return ev(this).phase; });
+  getter(EP, 'bubbles', function () { return ev(this).bubbles; });
+  getter(EP, 'cancelable', function () { return ev(this).cancelable; });
+  getter(EP, 'composed', function () { return ev(this).composed; });
+  getter(EP, 'defaultPrevented', function () { return ev(this).canceled; });
+  getter(EP, 'isTrusted', function () { return ev(this).trusted; });
+  getter(EP, 'timeStamp', function () { return ev(this).ts; });
+  getter(EP, 'returnValue', function () { return !ev(this).canceled; }, function (v) { if (!v) this.preventDefault(); });
+  getter(EP, 'cancelBubble', function () { return ev(this).stop; }, function (v) { if (v) ev(this).stop = true; });
+  methods(EP, {
+    preventDefault: function () { var s = ev(this); if (s.cancelable && !s.passive) s.canceled = true; },
+    stopPropagation: function () { ev(this).stop = true; },
+    stopImmediatePropagation: function () { var s = ev(this); s.stop = s.stopImm = true; },
+    composedPath: function () { var s = ev(this); return s.dispatching ? s.path.slice() : []; },
+    initEvent: function (type, bubbles, cancelable) {
+      var s = ev(this);
+      if (s.dispatching) return;
+      s.type = String(type); s.bubbles = !!bubbles; s.cancelable = !!cancelable;
+      s.canceled = s.stop = s.stopImm = false;
+    }
+  });
+  G.Event = Event;
+
+  // Subclasses: nome, pai, campos do init (com o padrão).
+  function eventClass(name, parent, fields) {
+    var C = function (type, init) {
+      if (!new.target) throw new TypeError("Failed to construct '" + name + "': Please use the 'new' operator.");
+      var self = new parent(type, init);
+      Object.setPrototypeOf(self, new.target.prototype);
+      init = init || {};
+      for (var k in fields) {
+        var v = init[k];
+        def(self, '_' + k, v === undefined ? fields[k] : v);
+      }
+      return self;
+    };
+    Object.defineProperty(C, 'name', { value: name });
+    C.prototype = Object.create(parent.prototype);
+    def(C.prototype, 'constructor', C);
+    Object.setPrototypeOf(C, parent);
+    Object.keys(fields).forEach(function (k) {
+      getter(C.prototype, k, function () { return this['_' + k]; });
+    });
+    G[name] = C;
+    return C;
+  }
+  var CustomEvent = eventClass('CustomEvent', Event, { detail: null });
+  def(CustomEvent.prototype, 'initCustomEvent', function (t, b, c, d) { this.initEvent(t, b, c); def(this, '_detail', d); });
+  var UIEvent = eventClass('UIEvent', Event, { view: null, detail: 0, which: 0 });
+  var mods = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+  function withMods(o) { for (var k in mods) o[k] = mods[k]; return o; }
+  var MouseEvent = eventClass('MouseEvent', UIEvent, withMods({
+    screenX: 0, screenY: 0, clientX: 0, clientY: 0, button: 0, buttons: 0, relatedTarget: null,
+    movementX: 0, movementY: 0
+  }));
+  var MEP = MouseEvent.prototype;
+  getter(MEP, 'pageX', function () { return this._clientX + G.scrollX; });
+  getter(MEP, 'pageY', function () { return this._clientY + G.scrollY; });
+  getter(MEP, 'x', function () { return this._clientX; });
+  getter(MEP, 'y', function () { return this._clientY; });
+  getter(MEP, 'offsetX', function () { var r = this.target && this.target.getBoundingClientRect ? this.target.getBoundingClientRect() : { left: 0 }; return this._clientX - r.left; });
+  getter(MEP, 'offsetY', function () { var r = this.target && this.target.getBoundingClientRect ? this.target.getBoundingClientRect() : { top: 0 }; return this._clientY - r.top; });
+  def(MEP, 'getModifierState', function (k) { return k === 'Control' ? this._ctrlKey : k === 'Shift' ? this._shiftKey : k === 'Alt' ? this._altKey : k === 'Meta' ? this._metaKey : false; });
+  eventClass('PointerEvent', MouseEvent, { pointerId: 1, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: 'mouse', isPrimary: true });
+  def(G.PointerEvent.prototype, 'getCoalescedEvents', function () { return []; });
+  eventClass('WheelEvent', MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 });
+  eventClass('DragEvent', MouseEvent, { dataTransfer: null });
+  var KeyboardEvent = eventClass('KeyboardEvent', UIEvent, withMods({ key: '', code: '', location: 0, repeat: false, isComposing: false, charCode: 0, keyCode: 0 }));
+  def(KeyboardEvent.prototype, 'getModifierState', MEP.getModifierState);
+  getter(KeyboardEvent.prototype, 'which', function () { return this._keyCode || this._charCode; });
+  eventClass('FocusEvent', UIEvent, { relatedTarget: null });
+  eventClass('InputEvent', UIEvent, { data: null, inputType: '', isComposing: false, dataTransfer: null });
+  def(G.InputEvent.prototype, 'getTargetRanges', function () { return []; });
+  eventClass('CompositionEvent', UIEvent, { data: '' });
+  eventClass('TouchEvent', UIEvent, withMods({ touches: [], targetTouches: [], changedTouches: [] }));
+  eventClass('ErrorEvent', Event, { message: '', filename: '', lineno: 0, colno: 0, error: null });
+  eventClass('PromiseRejectionEvent', Event, { promise: null, reason: undefined });
+  eventClass('PopStateEvent', Event, { state: null, hasUAVisualTransition: false });
+  eventClass('HashChangeEvent', Event, { oldURL: '', newURL: '' });
+  eventClass('PageTransitionEvent', Event, { persisted: false });
+  eventClass('StorageEvent', Event, { key: null, oldValue: null, newValue: null, url: '', storageArea: null });
+  eventClass('MessageEvent', Event, { data: null, origin: '', lastEventId: '', source: null, ports: [] });
+  eventClass('ProgressEvent', Event, { lengthComputable: false, loaded: 0, total: 0 });
+  eventClass('AnimationEvent', Event, { animationName: '', elapsedTime: 0, pseudoElement: '' });
+  eventClass('TransitionEvent', Event, { propertyName: '', elapsedTime: 0, pseudoElement: '' });
+  eventClass('SubmitEvent', Event, { submitter: null });
+  eventClass('ToggleEvent', Event, { oldState: '', newState: '' });
+  eventClass('SecurityPolicyViolationEvent', Event, { blockedURI: '', violatedDirective: '' });
+  eventClass('ClipboardEvent', Event, { clipboardData: null });
+  eventClass('MediaQueryListEvent', Event, { media: '', matches: false });
+
+  // ---------------------------------------------------------- EventTarget
+  var ETP = G.EventTarget.prototype;
+  function EventTarget() {
+    if (!new.target) throw new TypeError("Failed to construct 'EventTarget': Please use the 'new' operator.");
+  }
+  EventTarget.prototype = ETP;
+  def(ETP, 'constructor', EventTarget);
+  G.EventTarget = EventTarget;
+
+  var PASSIVE_DEFAULT = { wheel: 1, mousewheel: 1, touchstart: 1, touchmove: 1 };
+  function lsOf(t, make) {
+    var m = t.__ls;
+    if (!m && make) { m = Object.create(null); def(t, '__ls', m); }
+    return m;
+  }
+  function isRootTarget(t) {
+    return t === G || t === D || t === D.documentElement || t === D.body;
+  }
+  methods(ETP, {
+    addEventListener: function (type, cb, opts) {
+      var t = this == null ? G : this;
+      if (cb == null) return;
+      var capture = false, once = false, passive, signal = null;
+      if (typeof opts === 'boolean') capture = opts;
+      else if (opts && typeof opts === 'object') {
+        capture = !!opts.capture; once = !!opts.once; passive = opts.passive; signal = opts.signal || null;
+      }
+      if (signal && signal.aborted) return;
+      type = String(type);
+      var m = lsOf(t, true);
+      var list = m[type] || (m[type] = []);
+      for (var i = 0; i < list.length; i++) if (list[i].cb === cb && list[i].capture === capture) return;
+      var l = {
+        cb: cb, capture: capture, once: once, removed: false,
+        passive: passive === undefined ? !!(PASSIVE_DEFAULT[type] && isRootTarget(t)) : !!passive
+      };
+      list.push(l);
+      if (signal) signal.addEventListener('abort', function () { t.removeEventListener(type, cb, { capture: capture }); });
+    },
+    removeEventListener: function (type, cb, opts) {
+      var t = this == null ? G : this;
+      var capture = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
+      var m = lsOf(t, false);
+      var list = m && m[String(type)];
+      if (!list) return;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].cb === cb && list[i].capture === capture) {
+          list[i].removed = true;
+          list.splice(i, 1);
+          return;
+        }
+      }
+    },
+    dispatchEvent: function (e) {
+      var t = this == null ? G : this;
+      var s = ev(e);
+      if (s.dispatching) throw new DOMException("Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched.", 'InvalidStateError');
+      s.trusted = false;
+      return dispatch(t, e);
+    }
+  });
+
+  function parentFor(t, type) {
+    if (t === G) return null;
+    if (t && t._parentTarget) return t._parentTarget;
+    if (!(t instanceof G.Node)) return null;
+    var p = t.parentNode;
+    if (p) return p;
+    if (t === D) return type === 'load' ? null : G;
+    return null;
+  }
+
+  function dispatch(target, e) {
+    var s = ev(e);
+    s.dispatching = true;
+    s.target = target;
+    var path = [target];
+    for (var p = parentFor(target, s.type); p; p = parentFor(p, s.type)) path.push(p);
+    s.path = path;
+    for (var i = path.length - 1; i > 0 && !s.stop; i--) { s.phase = CAPTURING; invoke(path[i], e, s, 1); }
+    if (!s.stop) { s.phase = AT_TARGET; invoke(target, e, s, 2); }
+    if (s.bubbles) for (var j = 1; j < path.length && !s.stop; j++) { s.phase = BUBBLING; invoke(path[j], e, s, 3); }
+    s.phase = NONE; s.current = null; s.dispatching = false; s.stop = s.stopImm = false;
+    return !s.canceled;
+  }
+
+  // Manipulador `on<tipo>` (propriedade ou atributo HTML).
+  function handlerOf(t, type) {
+    var hs = t.__on;
+    if (hs && type in hs) return hs[type];
+    if (t.getAttribute && t.nodeType === 1) {
+      var code = t.getAttribute('on' + type);
+      if (code != null) {
+        var f = null;
+        try {
+          f = type === 'error' && t === G ? new Function('event', 'source', 'lineno', 'colno', 'error', code) : new Function('event', code);
+        } catch (err) { reportException(err); }
+        if (!hs) { hs = Object.create(null); def(t, '__on', hs); }
+        hs[type] = f;
+        return f;
+      }
+    }
+    return null;
+  }
+
+  function callListener(cb, t, e) {
+    try {
+      if (typeof cb === 'function') return cb.call(t, e);
+      if (cb && typeof cb.handleEvent === 'function') return cb.handleEvent(e);
+    } catch (err) {
+      reportException(err);
+    }
+  }
+
+  function invoke(t, e, s, phase) {
+    s.current = t;
+    var m = t.__ls;
+    var list = m && m[s.type];
+    if (phase !== 1) {
+      var h = handlerOf(t, s.type);
+      if (typeof h === 'function') {
+        var r = callListener(h, t, e);
+        if (r === false && s.type !== 'mouseover' && s.type !== 'error') e.preventDefault();
+        else if (r === true && s.type === 'error' && t === G) e.preventDefault();
+      }
+    }
+    if (!list || s.stopImm) return;
+    var copy = list.slice();
+    for (var pass = phase === 2 ? 0 : 1; pass < 2; pass++) {
+      for (var i = 0; i < copy.length; i++) {
+        var l = copy[i];
+        if (l.removed) continue;
+        if (phase === 2) { if (l.capture !== (pass === 0)) continue; }
+        else if (phase === 1 && !l.capture) continue;
+        else if (phase === 3 && l.capture) continue;
+        if (l.once) t.removeEventListener(s.type, l.cb, { capture: l.capture });
+        s.passive = l.passive;
+        callListener(l.cb, t, e);
+        s.passive = false;
+        if (s.stopImm) return;
+      }
+      if (phase !== 2) break;
+    }
+  }
+
+  // Propriedades `on*`.
+  var HANDLERS = ('abort animationcancel animationend animationiteration animationstart auxclick beforeinput ' +
+    'beforetoggle blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag ' +
+    'dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus focusin ' +
+    'focusout formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart ' +
+    'mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing ' +
+    'pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup ' +
+    'progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select ' +
+    'selectionchange selectstart slotchange stalled submit suspend timeupdate toggle touchcancel touchend ' +
+    'touchmove touchstart transitioncancel transitionend transitionrun transitionstart volumechange ' +
+    'waiting wheel').split(' ');
+  var WIN_HANDLERS = 'afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload'.split(' ');
+  function defineHandler(o, type) {
+    Object.defineProperty(o, 'on' + type, {
+      configurable: true, enumerable: true,
+      get: function () { var hs = this.__on; return hs && type in hs ? hs[type] : handlerOf(this, type); },
+      set: function (f) {
+        var hs = this.__on;
+        if (!hs) { hs = Object.create(null); def(this, '__on', hs); }
+        hs[type] = typeof f === 'function' ? f : null;
+      }
+    });
+  }
+  HANDLERS.forEach(function (t) {
+    defineHandler(G.HTMLElement.prototype, t);
+    defineHandler(G.SVGElement.prototype, t);
+    defineHandler(G.Document.prototype, t);
+    defineHandler(G, t);
+  });
+  WIN_HANDLERS.forEach(function (t) { defineHandler(G, t); });
+  defineHandler(G.Document.prototype, 'readystatechange');
+  defineHandler(G.Document.prototype, 'visibilitychange');
+  defineHandler(G.Document.prototype, 'DOMContentLoaded');
+
+  function reportException(err) {
+    if (errorEvent(err)) N.error('Uncaught ' + errText(err));
+  }
+  // Dispara `error` na janela; `true` se ninguém cancelou.
+  function errorEvent(err) {
+    var e;
+    trustedFlag = true;
+    try {
+      e = new G.ErrorEvent('error', {
+        cancelable: true, message: err && err.message !== undefined ? String(err.message) : String(err),
+        error: err, filename: '', lineno: 0, colno: 0
+      });
+    } finally { trustedFlag = false; }
+    var go = true;
+    var h = G.__on && G.__on.error;
+    if (typeof h === 'function') {
+      try { if (h.call(G, e.message, '', 0, 0, err) === true) go = false; } catch (x) { /* nada */ }
+      var saved = G.__on.error;
+      G.__on.error = null;
+      if (!dispatch(G, e)) go = false;
+      G.__on.error = saved;
+    } else if (!dispatch(G, e)) go = false;
+    return go;
+  }
+  G.reportError = function (e) { reportException(e); };
+
+  // ------------------------------------------------------------- Window
+  G.window = G;
+  G.self = G;
+  G.frames = G;
+  G.parent = G;
+  G.top = G;
+  G.opener = null;
+  G.frameElement = null;
+  G.closed = false;
+  G.name = '';
+  G.length = 0;
+  G.status = '';
+  G.origin = '';
+  G.isSecureContext = true;
+  G.crossOriginIsolated = false;
+  G.document = D;
+  G.devicePixelRatio = 1;
+  var vp = function (i) { return function () { return N.viewport()[i]; }; };
+  getter(G, 'innerWidth', vp(0));
+  getter(G, 'innerHeight', vp(1));
+  getter(G, 'outerWidth', vp(0));
+  getter(G, 'outerHeight', function () { return N.viewport()[1] + 85; });
+  getter(G, 'scrollX', vp(2));
+  getter(G, 'scrollY', vp(3));
+  getter(G, 'pageXOffset', vp(2));
+  getter(G, 'pageYOffset', vp(3));
+  G.screenX = 0; G.screenY = 0; G.screenLeft = 0; G.screenTop = 0;
+  G.screen = {
+    width: 1920, height: 1080, availWidth: 1920, availHeight: 1032, availLeft: 0, availTop: 0,
+    colorDepth: 24, pixelDepth: 24, isExtended: false,
+    orientation: { type: 'landscape-primary', angle: 0, onchange: null, addEventListener: function () {}, removeEventListener: function () {} }
+  };
+  G.visualViewport = {
+    get width() { return N.viewport()[0]; }, get height() { return N.viewport()[1]; },
+    offsetLeft: 0, offsetTop: 0, get pageLeft() { return N.viewport()[2]; }, get pageTop() { return N.viewport()[3]; },
+    scale: 1, onresize: null, onscroll: null,
+    addEventListener: function () {}, removeEventListener: function () {}
+  };
+  methods(G, {
+    alert: function (m) { N.log('[js] alert: ' + m); },
+    confirm: function (m) { N.log('[js] confirm: ' + m); return false; },
+    prompt: function (m) { N.log('[js] prompt: ' + m); return null; },
+    print: function () {},
+    stop: function () {},
+    focus: function () {},
+    blur: function () {},
+    close: function () {},
+    moveTo: function () {}, moveBy: function () {}, resizeTo: function () {}, resizeBy: function () {},
+    open: function (url, target) {
+      if (url && (target === '_self' || target === '_top')) N.navigate(String(url), false);
+      else if (url) N.log('[js] window.open ignorado: ' + url);
+      return null;
+    },
+    getComputedStyle: function (el) { return N.computedStyle(el); },
+    getSelection: function () { return selection; },
+    postMessage: function (data) {
+      var origin = location.origin;
+      setTimeout(function () {
+        trustedFlag = true;
+        var e;
+        try { e = new G.MessageEvent('message', { data: data, origin: origin, source: G }); } finally { trustedFlag = false; }
+        dispatch(G, e);
+      }, 0);
+    },
+    matchMedia: function (q) { return new MediaQueryList(String(q)); },
+    structuredClone: function (v) { return clone(v, hasMap ? new Map() : null); }
+  });
+
+  // --------------------------------------------------------- matchMedia
+  var mqls = [];
+  function MediaQueryList(q) {
+    this.media = q;
+    this._m = N.matchMedia(q);
+    this.onchange = null;
+    def(this, '_ls', []);
+    mqls.push(this);
+  }
+  MediaQueryList.prototype = Object.create(ETP);
+  getter(MediaQueryList.prototype, 'matches', function () { return N.matchMedia(this.media); });
+  methods(MediaQueryList.prototype, {
+    constructor: MediaQueryList,
+    addListener: function (f) { this.addEventListener('change', f); },
+    removeListener: function (f) { this.removeEventListener('change', f); }
+  });
+  G.MediaQueryList = MediaQueryList;
+
+  function mediaChanged() {
+    for (var i = 0; i < mqls.length; i++) {
+      var m = mqls[i];
+      var now = N.matchMedia(m.media);
+      if (now !== m._m) {
+        m._m = now;
+        trustedFlag = true;
+        var e;
+        try { e = new G.MediaQueryListEvent('change', { media: m.media, matches: now }); } finally { trustedFlag = false; }
+        if (typeof m.onchange === 'function') callListener(m.onchange, m, e);
+        dispatch(m, e);
+      }
+    }
+  }
+
+  // ---------------------------------------------------- structuredClone
+  function clone(v, seen) {
+    if (v === null || typeof v !== 'object') {
+      if (typeof v === 'function' || typeof v === 'symbol') throw new DOMException(String(v) + ' could not be cloned.', 'DataCloneError');
+      return v;
+    }
+    if (seen && seen.has(v)) return seen.get(v);
+    var out;
+    if (Array.isArray(v)) {
+      out = [];
+      if (seen) seen.set(v, out);
+      for (var i = 0; i < v.length; i++) out[i] = clone(v[i], seen);
+      return out;
+    }
+    if (v instanceof Date) return new Date(v.getTime());
+    if (G.RegExp && v instanceof RegExp) return new RegExp(v.source, v.flags);
+    if (hasMap && v instanceof Map) {
+      out = new Map(); seen.set(v, out);
+      v.forEach(function (val, k) { out.set(clone(k, seen), clone(val, seen)); });
+      return out;
+    }
+    if (typeof G.Set === 'function' && v instanceof Set) {
+      out = new Set(); seen.set(v, out);
+      v.forEach(function (val) { out.add(clone(val, seen)); });
+      return out;
+    }
+    if (G.ArrayBuffer && ArrayBuffer.isView && ArrayBuffer.isView(v)) return v.slice();
+    if (v instanceof Error) { out = new Error(v.message); out.name = v.name; return out; }
+    if (v instanceof G.Node) throw new DOMException('Node could not be cloned.', 'DataCloneError');
+    out = {};
+    if (seen) seen.set(v, out);
+    for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) out[k] = clone(v[k], seen);
+    return out;
+  }
+
+  // ------------------------------------------------------- URL / params
+  var URL_PARTS = ['href', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin'];
+  function URLSearchParams(init) {
+    if (!new.target) throw new TypeError("Failed to construct 'URLSearchParams': Please use the 'new' operator.");
+    def(this, '_l', []);
+    def(this, '_u', null);
+    if (init == null) return;
+    if (typeof init === 'object') {
+      if (typeof init[G.Symbol.iterator] === 'function') {
+        var it = init[G.Symbol.iterator](), r;
+        while (!(r = it.next()).done) {
+          var pair = Array.from(r.value);
+          if (pair.length !== 2) throw new TypeError("Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements");
+          this._l.push([String(pair[0]), String(pair[1])]);
+        }
+      } else {
+        for (var k in init) if (Object.prototype.hasOwnProperty.call(init, k)) this._l.push([k, String(init[k])]);
+      }
+      return;
+    }
+    this._parse(String(init));
+  }
+  var USP = URLSearchParams.prototype;
+  methods(USP, {
+    _parse: function (s) {
+      var a = N.formParse(s);
+      this._l.length = 0;
+      for (var i = 0; i < a.length; i += 2) this._l.push([a[i], a[i + 1]]);
+    },
+    _sync: function () {
+      if (this._u) {
+        var q = this.toString();
+        this._u._setSearch(q ? '?' + q : '');
+      }
+    },
+    append: function (k, v) { this._l.push([String(k), String(v)]); this._sync(); },
+    delete: function (k, v) {
+      k = String(k);
+      this._l = this._l.filter(function (p) { return !(p[0] === k && (v === undefined || p[1] === String(v))); });
+      def(this, '_l', this._l);
+      this._sync();
+    },
+    get: function (k) { k = String(k); for (var i = 0; i < this._l.length; i++) if (this._l[i][0] === k) return this._l[i][1]; return null; },
+    getAll: function (k) { k = String(k); return this._l.filter(function (p) { return p[0] === k; }).map(function (p) { return p[1]; }); },
+    has: function (k, v) { k = String(k); return this._l.some(function (p) { return p[0] === k && (v === undefined || p[1] === String(v)); }); },
+    set: function (k, v) {
+      k = String(k); v = String(v);
+      var found = false, out = [];
+      for (var i = 0; i < this._l.length; i++) {
+        var p = this._l[i];
+        if (p[0] === k) { if (!found) { out.push([k, v]); found = true; } } else out.push(p);
+      }
+      if (!found) out.push([k, v]);
+      def(this, '_l', out);
+      this._sync();
+    },
+    sort: function () {
+      var l = this._l.map(function (p, i) { return [p, i]; });
+      l.sort(function (a, b) { return a[0][0] < b[0][0] ? -1 : a[0][0] > b[0][0] ? 1 : a[1] - b[1]; });
+      def(this, '_l', l.map(function (x) { return x[0]; }));
+      this._sync();
+    },
+    forEach: function (f, thisArg) { var l = this._l.slice(); for (var i = 0; i < l.length; i++) f.call(thisArg, l[i][1], l[i][0], this); },
+    keys: function () { return this._l.map(function (p) { return p[0]; })[G.Symbol.iterator](); },
+    values: function () { return this._l.map(function (p) { return p[1]; })[G.Symbol.iterator](); },
+    entries: function () { return this._l.map(function (p) { return [p[0], p[1]]; })[G.Symbol.iterator](); },
+    toString: function () { var a = []; this._l.forEach(function (p) { a.push(p[0], p[1]); }); return N.formSerialize(a); }
+  });
+  getter(USP, 'size', function () { return this._l.length; });
+  def(USP, G.Symbol.iterator, USP.entries);
+  G.URLSearchParams = URLSearchParams;
+
+  function URL(url, base) {
+    if (!new.target) throw new TypeError("Failed to construct 'URL': Please use the 'new' operator.");
+    var p = N.urlParse(String(url), base === undefined ? undefined : String(base));
+    if (!p) throw new TypeError("Failed to construct 'URL': Invalid URL");
+    def(this, '_p', p);
+    var sp = new URLSearchParams(p[8]);
+    def(sp, '_u', this);
+    def(this, '_sp', sp);
+  }
+  var UP = URL.prototype;
+  URL_PARTS.forEach(function (name, i) {
+    getter(UP, name, function () { return this._p[i]; }, name === 'origin' ? undefined : function (v) {
+      var p = N.urlSet(this._p[0], name, String(v));
+      if (p) {
+        def(this, '_p', p);
+        if (name === 'href' || name === 'search') this._sp._parse(p[8]);
+      }
+    });
+  });
+  getter(UP, 'searchParams', function () { return this._sp; });
+  methods(UP, {
+    _setSearch: function (q) { var p = N.urlSet(this._p[0], 'search', q); if (p) def(this, '_p', p); },
+    toString: function () { return this._p[0]; },
+    toJSON: function () { return this._p[0]; }
+  });
+  URL.canParse = function (u, b) { return !!N.urlParse(String(u), b === undefined ? undefined : String(b)); };
+  URL.parse = function (u, b) { try { return new URL(u, b); } catch (e) { return null; } };
+  var blobUrls = {};
+  var blobSeq = 0;
+  URL.createObjectURL = function (b) { var id = 'blob:' + location.origin + '/' + (++blobSeq); blobUrls[id] = b; return id; };
+  URL.revokeObjectURL = function (u) { delete blobUrls[u]; };
+  G.URL = URL;
+  G.webkitURL = URL;
+
+  // --------------------------------------------------- location/history
+  function parts() { return N.urlParse(N.locHref()); }
+  var location = Object.create(null);
+  function Location() { illegal(); }
+  Location.prototype = location;
+  URL_PARTS.forEach(function (name, i) {
+    getter(location, name, function () { return parts()[i]; }, name === 'origin' ? undefined : function (v) {
+      if (name === 'href') { N.navigate(String(v), false); return; }
+      var cur = parts();
+      var p = N.urlSet(cur[0], name, String(v));
+      if (!p) return;
+      if (name === 'hash') { setHash(cur[0], p[0]); return; }
+      N.navigate(p[0], false);
+    });
+  });
+  function setHash(oldUrl, newUrl) {
+    if (oldUrl === newUrl) return;
+    N.setUrl(newUrl);
+    hist.push(newUrl, null);
+    setTimeout(function () {
+      trustedFlag = true;
+      var e;
+      try { e = new G.HashChangeEvent('hashchange', { oldURL: oldUrl, newURL: newUrl }); } finally { trustedFlag = false; }
+      dispatch(G, e);
+    }, 0);
+  }
+  methods(location, {
+    assign: function (u) { navTo(String(u), false); },
+    replace: function (u) { navTo(String(u), true); },
+    reload: function () { N.reload(); },
+    toString: function () { return parts()[0]; },
+    valueOf: function () { return location; }
+  });
+  function navTo(u, replace) {
+    var cur = parts();
+    var p = N.urlParse(u, cur[0]);
+    if (p && p[9] && p[0].split('#')[0] === cur[0].split('#')[0]) { setHash(cur[0], p[0]); return; }
+    N.navigate(u, replace);
+  }
+  location.ancestorOrigins = [];
+  Object.defineProperty(G, 'location', {
+    get: function () { return location; },
+    set: function (v) { N.navigate(String(v), false); },
+    configurable: false, enumerable: true
+  });
+  Object.defineProperty(D, 'location', {
+    get: function () { return location; },
+    set: function (v) { N.navigate(String(v), false); },
+    configurable: true, enumerable: true
+  });
+  G.Location = Location;
+
+  var hist = {
+    entries: [{ url: N.locHref(), state: null }],
+    index: 0,
+    push: function (url, state) {
+      this.entries.length = this.index + 1;
+      this.entries.push({ url: url, state: state });
+      this.index++;
+    }
+  };
+  var history = {
+    get length() { return hist.entries.length; },
+    get state() { return hist.entries[hist.index].state; },
+    scrollRestoration: 'auto',
+    pushState: function (state, title, url) {
+      var s = clone(state, hasMap ? new Map() : null);
+      var u = url == null ? N.locHref() : N.setUrl(String(url));
+      hist.push(u, s);
+    },
+    replaceState: function (state, title, url) {
+      var s = clone(state, hasMap ? new Map() : null);
+      var u = url == null ? N.locHref() : N.setUrl(String(url));
+      hist.entries[hist.index] = { url: u, state: s };
+    },
+    go: function (n) {
+      n = Number(n) || 0;
+      if (n === 0) { N.reload(); return; }
+      var to = hist.index + n;
+      if (to < 0 || to >= hist.entries.length) { N.log('[js] history.go(' + n + ') sai da página'); return; }
+      setTimeout(function () {
+        var old = N.locHref();
+        hist.index = to;
+        var en = hist.entries[to];
+        N.setUrl(en.url);
+        trustedFlag = true;
+        var e;
+        try { e = new G.PopStateEvent('popstate', { state: en.state }); } finally { trustedFlag = false; }
+        dispatch(G, e);
+        if (old.split('#')[0] === en.url.split('#')[0] && old !== en.url) {
+          trustedFlag = true;
+          try { e = new G.HashChangeEvent('hashchange', { oldURL: old, newURL: en.url }); } finally { trustedFlag = false; }
+          dispatch(G, e);
+        }
+      }, 0);
+    },
+    back: function () { this.go(-1); },
+    forward: function () { this.go(1); }
+  };
+  G.history = history;
+  function History() { illegal(); }
+  History.prototype = Object.getPrototypeOf(history);
+  G.History = History;
+
+  // ---------------------------------------------------------- navigator
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  var brands = [{ brand: 'Chromium', version: '131' }, { brand: 'Not_A Brand', version: '24' }];
+  G.navigator = {
+    userAgent: UA,
+    appVersion: UA.slice(8),
+    appName: 'Netscape',
+    appCodeName: 'Mozilla',
+    product: 'Gecko',
+    productSub: '20030107',
+    vendor: 'Google Inc.',
+    vendorSub: '',
+    platform: 'Win32',
+    language: 'pt-BR',
+    languages: ['pt-BR', 'pt', 'en-US', 'en'],
+    onLine: true,
+    cookieEnabled: true,
+    hardwareConcurrency: 4,
+    deviceMemory: 8,
+    maxTouchPoints: 0,
+    doNotTrack: null,
+    webdriver: false,
+    pdfViewerEnabled: false,
+    connection: { effectiveType: '4g', rtt: 50, downlink: 10, saveData: false, addEventListener: function () {}, removeEventListener: function () {} },
+    userAgentData: {
+      brands: brands, mobile: false, platform: 'Windows',
+      getHighEntropyValues: function () { return resolved({ brands: brands, mobile: false, platform: 'Windows', platformVersion: '15.0.0', architecture: 'x86', bitness: '64', model: '', uaFullVersion: '131.0.0.0' }); },
+      toJSON: function () { return { brands: brands, mobile: false, platform: 'Windows' }; }
+    },
+    clipboard: {
+      writeText: function () { return resolved(undefined); },
+      readText: function () { return resolved(''); },
+      write: function () { return resolved(undefined); },
+      read: function () { return resolved([]); }
+    },
+    permissions: { query: function () { return resolved({ state: 'prompt', onchange: null, addEventListener: function () {} }); } },
+    storage: { estimate: function () { return resolved({ quota: 1 << 30, usage: 0 }); }, persist: function () { return resolved(false); }, persisted: function () { return resolved(false); } },
+    // POST `keepalive` com credenciais; tipos fora da lista segura vão em
+    // modo cors (com pré-voo), como no Chrome.
+    sendBeacon: function (url, data) {
+      var t = data instanceof G.Blob ? data.type : '';
+      var simple = !t || /^(text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)\b/i.test(t);
+      try {
+        G.fetch(url, { method: 'POST', body: data == null ? null : data, keepalive: true, credentials: 'include', mode: simple ? 'no-cors' : 'cors' }).catch(function () {});
+      } catch (e) { return false; }
+      return true;
+    },
+    javaEnabled: function () { return false; },
+    vibrate: function () { return false; },
+    registerProtocolHandler: function () {},
+    getGamepads: function () { return []; },
+    mediaCapabilities: { decodingInfo: function () { return resolved({ supported: false, smooth: false, powerEfficient: false }); } }
+  };
+  G.clientInformation = G.navigator;
+
+  // ------------------------------------------------------------ Storage
+  function Storage(kind) { def(this, '_k', kind); }
+  methods(Storage.prototype, {
+    getItem: function (k) { return N.storageGet(this._k, String(k)); },
+    setItem: function (k, v) { N.storageSet(this._k, String(k), String(v)); },
+    removeItem: function (k) { N.storageRemove(this._k, String(k)); },
+    clear: function () { N.storageClear(this._k); },
+    key: function (i) { return N.storageKey(this._k, Number(i)); }
+  });
+  getter(Storage.prototype, 'length', function () { return N.storageLen(this._k); });
+  function storageObject(kind) {
+    var st = new Storage(kind);
+    if (!hasProxy) return st;
+    return new Proxy(st, {
+      get: function (t, k) {
+        if (typeof k !== 'string' || k in t) { var v = t[k]; return typeof v === 'function' ? v.bind(t) : v; }
+        var r = t.getItem(k);
+        return r === null ? undefined : r;
+      },
+      set: function (t, k, v) { if (typeof k === 'string' && !(k in Storage.prototype)) t.setItem(k, v); else t[k] = v; return true; },
+      has: function (t, k) { return k in t || (typeof k === 'string' && t.getItem(k) !== null); },
+      deleteProperty: function (t, k) { t.removeItem(k); return true; },
+      ownKeys: function (t) { var o = []; for (var i = 0; i < t.length; i++) o.push(t.key(i)); return o; },
+      getOwnPropertyDescriptor: function (t, k) {
+        var v = typeof k === 'string' ? t.getItem(k) : null;
+        return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true };
+      }
+    });
+  }
+  G.Storage = Storage;
+  G.localStorage = storageObject(0);
+  G.sessionStorage = storageObject(1);
+
+  // ----------------------------------------------------------- crypto
+  G.crypto = {
+    getRandomValues: function (a) {
+      if (!a || typeof a.length !== 'number') throw new TypeError("Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not of type 'ArrayBufferView'.");
+      var per = a.BYTES_PER_ELEMENT || 1;
+      if (a.length * per > 65536) throw new DOMException("Failed to execute 'getRandomValues' on 'Crypto': The ArrayBufferView's byte length exceeds the number of bytes of entropy available via this API (65536).", 'QuotaExceededError');
+      var b = N.randomBytes(a.length * per);
+      for (var i = 0; i < a.length; i++) {
+        var v = 0;
+        for (var j = per - 1; j >= 0; j--) v = v * 256 + b[i * per + j];
+        a[i] = v;
+      }
+      return a;
+    },
+    randomUUID: function () {
+      var b = N.randomBytes(16);
+      b[6] = (b[6] & 15) | 64;
+      b[8] = (b[8] & 63) | 128;
+      var h = b.map(function (x) { return (x + 256).toString(16).slice(1); }).join('');
+      return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+    },
+    subtle: {
+      digest: function () { return rejected(new DOMException('crypto.subtle não suportado', 'NotSupportedError')); }
+    }
+  };
+
+  // ------------------------------------------------------ performance
+  var marks = [];
+  G.performance = {
+    timeOrigin: N.timeOrigin,
+    now: function () { return N.now(); },
+    mark: function (name, o) {
+      var e = { name: String(name), entryType: 'mark', startTime: o && o.startTime !== undefined ? o.startTime : N.now(), duration: 0, detail: o && o.detail !== undefined ? o.detail : null };
+      marks.push(e);
+      if (marks.length > 500) marks.shift();
+      return e;
+    },
+    measure: function (name, a, b) {
+      var find = function (n) { for (var i = marks.length - 1; i >= 0; i--) if (marks[i].name === n) return marks[i].startTime; return 0; };
+      var start = typeof a === 'string' ? find(a) : (a && a.start) || 0;
+      var end = typeof b === 'string' ? find(b) : N.now();
+      var e = { name: String(name), entryType: 'measure', startTime: start, duration: end - start, detail: null };
+      marks.push(e);
+      if (marks.length > 500) marks.shift();
+      return e;
+    },
+    getEntries: function () { return marks.slice(); },
+    getEntriesByType: function (t) {
+      if (t === 'navigation') return [{ name: N.locHref(), entryType: 'navigation', startTime: 0, duration: 0, type: 'navigate', domContentLoadedEventEnd: 0, loadEventEnd: 0, transferSize: 0 }];
+      return marks.filter(function (m) { return m.entryType === t; });
+    },
+    getEntriesByName: function (n, t) { return marks.filter(function (m) { return m.name === n && (!t || m.entryType === t); }); },
+    clearMarks: function (n) { marks = marks.filter(function (m) { return m.entryType !== 'mark' || (n !== undefined && m.name !== n); }); },
+    clearMeasures: function (n) { marks = marks.filter(function (m) { return m.entryType !== 'measure' || (n !== undefined && m.name !== n); }); },
+    clearResourceTimings: function () {},
+    setResourceTimingBufferSize: function () {},
+    addEventListener: function () {},
+    removeEventListener: function () {},
+    timing: { navigationStart: N.timeOrigin, fetchStart: N.timeOrigin, responseStart: N.timeOrigin, domLoading: N.timeOrigin, domInteractive: 0, domContentLoadedEventEnd: 0, loadEventEnd: 0 },
+    navigation: { type: 0, redirectCount: 0 },
+    toJSON: function () { return { timeOrigin: N.timeOrigin }; }
+  };
+  function PerformanceObserver(cb) { this._cb = cb; }
+  PerformanceObserver.prototype.observe = function () {};
+  PerformanceObserver.prototype.disconnect = function () {};
+  PerformanceObserver.prototype.takeRecords = function () { return []; };
+  PerformanceObserver.supportedEntryTypes = ['mark', 'measure', 'navigation'];
+  G.PerformanceObserver = PerformanceObserver;
+
+  // ------------------------------------------------ TextEncoder/Decoder
+  function TextEncoder() {}
+  methods(TextEncoder.prototype, {
+    encode: function (s) { return bytes(N.textEncode(s === undefined ? '' : String(s))); },
+    encodeInto: function (s, dest) {
+      var b = N.textEncode(String(s));
+      var n = Math.min(b.length, dest.length);
+      while (n > 0 && n < b.length && (b[n] & 0xc0) === 0x80) n--;
+      for (var i = 0; i < n; i++) dest[i] = b[i];
+      return { read: String(s).length, written: n };
+    }
+  });
+  getter(TextEncoder.prototype, 'encoding', function () { return 'utf-8'; });
+  G.TextEncoder = TextEncoder;
+  function TextDecoder(label, opts) {
+    var l = label === undefined ? 'utf-8' : String(label).trim().toLowerCase();
+    if (l === 'utf8' || l === 'unicode-1-1-utf-8') l = 'utf-8';
+    def(this, '_label', l);
+    def(this, '_fatal', !!(opts && opts.fatal));
+    def(this, '_ignoreBOM', !!(opts && opts.ignoreBOM));
+    def(this, '_rest', []);
+  }
+  methods(TextDecoder.prototype, {
+    decode: function (buf, opts) {
+      var arr = [];
+      if (buf != null) {
+        var src = buf;
+        if (src.byteLength !== undefined && src.length === undefined && hasU8) src = new G.Uint8Array(src);
+        for (var i = 0; i < src.length; i++) arr.push(src[i]);
+      }
+      if (this._rest.length) { arr = this._rest.concat(arr); def(this, '_rest', []); }
+      if (opts && opts.stream && this._label === 'utf-8') {
+        var cut = N.utf8Tail(arr);
+        if (cut) { def(this, '_rest', arr.slice(arr.length - cut)); arr = arr.slice(0, arr.length - cut); }
+      }
+      return N.textDecode(arr, this._label);
+    }
+  });
+  getter(TextDecoder.prototype, 'encoding', function () { return this._label; });
+  getter(TextDecoder.prototype, 'fatal', function () { return this._fatal; });
+  getter(TextDecoder.prototype, 'ignoreBOM', function () { return this._ignoreBOM; });
+  G.TextDecoder = TextDecoder;
+
+  // ------------------------------------------------- AbortController
+  function AbortSignal() { illegal(); }
+  AbortSignal.prototype = Object.create(ETP);
+  def(AbortSignal.prototype, 'constructor', AbortSignal);
+  function newSignal() {
+    var s = Object.create(AbortSignal.prototype);
+    def(s, '_aborted', false);
+    def(s, '_reason', undefined);
+    s.onabort = null;
+    return s;
+  }
+  function abortSignal(s, reason) {
+    if (s._aborted) return;
+    def(s, '_aborted', true);
+    def(s, '_reason', reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason);
+    var e = new Event('abort');
+    if (typeof s.onabort === 'function') callListener(s.onabort, s, e);
+    dispatch(s, e);
+  }
+  getter(AbortSignal.prototype, 'aborted', function () { return this._aborted; });
+  getter(AbortSignal.prototype, 'reason', function () { return this._reason; });
+  def(AbortSignal.prototype, 'throwIfAborted', function () { if (this._aborted) throw this._reason; });
+  AbortSignal.abort = function (r) { var s = newSignal(); abortSignal(s, r); return s; };
+  AbortSignal.timeout = function (ms) {
+    var s = newSignal();
+    setTimeout(function () { abortSignal(s, new DOMException('signal timed out', 'TimeoutError')); }, ms);
+    return s;
+  };
+  AbortSignal.any = function (list) {
+    var s = newSignal();
+    Array.from(list).forEach(function (o) {
+      if (o.aborted) abortSignal(s, o.reason);
+      else o.addEventListener('abort', function () { abortSignal(s, o.reason); });
+    });
+    return s;
+  };
+  function AbortController() { def(this, '_s', newSignal()); }
+  getter(AbortController.prototype, 'signal', function () { return this._s; });
+  def(AbortController.prototype, 'abort', function (r) { abortSignal(this._s, r); });
+  G.AbortSignal = AbortSignal;
+  G.AbortController = AbortController;
+
+  // ----------------------------------------------------- MessageChannel
+  function MessagePort() {
+    def(this, '_other', null);
+    def(this, '_closed', false);
+    this.onmessage = null;
+    this.onmessageerror = null;
+  }
+  MessagePort.prototype = Object.create(ETP);
+  methods(MessagePort.prototype, {
+    constructor: MessagePort,
+    postMessage: function (data) {
+      var to = this._other;
+      if (!to || this._closed) return;
+      N.postTask(function () {
+        if (to._closed) return;
+        trustedFlag = true;
+        var e;
+        try { e = new G.MessageEvent('message', { data: data }); } finally { trustedFlag = false; }
+        if (typeof to.onmessage === 'function') callListener(to.onmessage, to, e);
+        dispatch(to, e);
+      });
+    },
+    start: function () {},
+    close: function () { def(this, '_closed', true); }
+  });
+  function MessageChannel() {
+    var a = new MessagePort(), b = new MessagePort();
+    def(a, '_other', b);
+    def(b, '_other', a);
+    this.port1 = a;
+    this.port2 = b;
+  }
+  G.MessagePort = MessagePort;
+  G.MessageChannel = MessageChannel;
+  function BroadcastChannel(name) { this.name = String(name); this.onmessage = null; }
+  BroadcastChannel.prototype = Object.create(ETP);
+  methods(BroadcastChannel.prototype, { postMessage: function () {}, close: function () {} });
+  G.BroadcastChannel = BroadcastChannel;
+
+  // ---------------------------------------------------------- Blob
+  function toBytes(parts) {
+    var out = [];
+    (parts || []).forEach(function (p) {
+      if (typeof p === 'string') out = out.concat(N.textEncode(p));
+      else if (p instanceof Blob) out = out.concat(p._b);
+      else if (p && (p.length !== undefined || p.byteLength !== undefined)) {
+        var src = p.length === undefined && hasU8 ? new G.Uint8Array(p) : p;
+        for (var i = 0; i < src.length; i++) out.push(src[i] & 255);
+      } else out = out.concat(N.textEncode(String(p)));
+    });
+    return out;
+  }
+  function Blob(parts, opts) {
+    def(this, '_b', toBytes(parts));
+    def(this, '_t', opts && opts.type ? String(opts.type).toLowerCase() : '');
+  }
+  getter(Blob.prototype, 'size', function () { return this._b.length; });
+  getter(Blob.prototype, 'type', function () { return this._t; });
+  methods(Blob.prototype, {
+    text: function () { return resolved(N.textDecode(this._b)); },
+    arrayBuffer: function () { var u = bytes(this._b); return resolved(u.buffer || u); },
+    bytes: function () { return resolved(bytes(this._b)); },
+    slice: function (a, b, t) { var x = new Blob([], { type: t }); def(x, '_b', this._b.slice(a, b)); return x; },
+    stream: function () { var b = this._b; return new ReadableStream({ start: function (c) { c.enqueue(bytes(b)); c.close(); } }); }
+  });
+  G.Blob = Blob;
+  function File(parts, name, opts) {
+    var b = new Blob(parts, opts);
+    Object.setPrototypeOf(b, (new.target || File).prototype);
+    def(b, '_name', String(name));
+    def(b, '_lm', opts && opts.lastModified || Date.now());
+    return b;
+  }
+  File.prototype = Object.create(Blob.prototype);
+  def(File.prototype, 'constructor', File);
+  getter(File.prototype, 'name', function () { return this._name; });
+  getter(File.prototype, 'lastModified', function () { return this._lm; });
+  G.File = File;
+  function FileReader() { this.result = null; this.readyState = 0; this.error = null; }
+  FileReader.prototype = Object.create(ETP);
+  function readAs(kind) {
+    return function (blob) {
+      var self = this;
+      self.readyState = 1;
+      setTimeout(function () {
+        if (kind === 'text') self.result = N.textDecode(blob._b);
+        else if (kind === 'url') self.result = 'data:' + (blob._t || 'application/octet-stream') + ';base64,' + btoa(blob._b.map(function (c) { return String.fromCharCode(c); }).join(''));
+        else { var u = bytes(blob._b); self.result = u.buffer || u; }
+        self.readyState = 2;
+        ['load', 'loadend'].forEach(function (t) {
+          var e = new G.ProgressEvent(t, { lengthComputable: true, loaded: blob.size, total: blob.size });
+          if (typeof self['on' + t] === 'function') callListener(self['on' + t], self, e);
+          dispatch(self, e);
+        });
+      }, 0);
+    };
+  }
+  methods(FileReader.prototype, {
+    readAsText: readAs('text'), readAsDataURL: readAs('url'), readAsArrayBuffer: readAs('buf'), abort: function () {}
+  });
+  G.FileReader = FileReader;
+
+  // ------------------------------------------------------ ReadableStream
+  function ReadableStream(src) {
+    var self = this;
+    def(this, '_q', []);
+    def(this, '_waiting', []);
+    def(this, '_done', false);
+    def(this, '_err', null);
+    def(this, '_locked', false);
+    var ctrl = {
+      enqueue: function (c) {
+        if (self._waiting.length) self._waiting.shift().res({ value: c, done: false });
+        else self._q.push(c);
+      },
+      close: function () {
+        def(self, '_done', true);
+        while (self._waiting.length) self._waiting.shift().res({ value: undefined, done: true });
+      },
+      error: function (e) {
+        def(self, '_err', e);
+        while (self._waiting.length) self._waiting.shift().rej(e);
+      },
+      desiredSize: 1
+    };
+    if (src && typeof src.start === 'function') {
+      try {
+        var r = src.start(ctrl);
+        if (r && typeof r.then === 'function') r.then(null, function (e) { ctrl.error(e); });
+      } catch (e) { ctrl.error(e); }
+    }
+    def(this, '_pull', src && typeof src.pull === 'function' ? function () { return src.pull(ctrl); } : null);
+  }
+  methods(ReadableStream.prototype, {
+    getReader: function () {
+      var s = this;
+      if (s._locked) throw new TypeError('ReadableStream is locked');
+      def(s, '_locked', true);
+      return {
+        read: function () {
+          if (s._q.length) return resolved({ value: s._q.shift(), done: false });
+          if (s._err) return rejected(s._err);
+          if (s._done) return resolved({ value: undefined, done: true });
+          return new Promise(function (res, rej) {
+            s._waiting.push({ res: res, rej: rej });
+            if (s._pull) { try { s._pull(); } catch (e) { rej(e); } }
+          });
+        },
+        releaseLock: function () { def(s, '_locked', false); },
+        cancel: function () { def(s, '_done', true); return resolved(undefined); },
+        get closed() { return resolved(undefined); }
+      };
+    },
+    cancel: function () { def(this, '_done', true); return resolved(undefined); },
+    pipeThrough: function (t) { this.pipeTo(t.writable); return t.readable; },
+    pipeTo: function (w) {
+      var r = this.getReader();
+      var wr = w.getWriter ? w.getWriter() : w;
+      function step() {
+        return r.read().then(function (x) {
+          if (x.done) return wr.close && wr.close();
+          return resolved(wr.write(x.value)).then(step);
+        });
+      }
+      return step();
+    },
+    tee: function () { var a = this; return [a, a]; }
+  });
+  getter(ReadableStream.prototype, 'locked', function () { return this._locked; });
+  if (typeof G.Symbol.asyncIterator === 'symbol') {
+    def(ReadableStream.prototype, G.Symbol.asyncIterator, function () {
+      var r = this.getReader();
+      return { next: function () { return r.read(); }, return: function () { r.releaseLock(); return resolved({ done: true }); } };
+    });
+  }
+  G.ReadableStream = ReadableStream;
+  function WritableStream(sink) { def(this, '_sink', sink || {}); }
+  methods(WritableStream.prototype, {
+    getWriter: function () {
+      var k = this._sink;
+      return {
+        write: function (c) { return resolved(k.write && k.write(c)); },
+        close: function () { return resolved(k.close && k.close()); },
+        abort: function () { return resolved(undefined); },
+        releaseLock: function () {},
+        ready: resolved(undefined)
+      };
+    }
+  });
+  G.WritableStream = WritableStream;
+  function TransformStream(tr) {
+    var self = this;
+    var ctrl;
+    this.readable = new ReadableStream({ start: function (c) { ctrl = c; } });
+    this.writable = new WritableStream({
+      write: function (chunk) { return tr && tr.transform ? tr.transform(chunk, ctrl) : ctrl.enqueue(chunk); },
+      close: function () { if (tr && tr.flush) tr.flush(ctrl); ctrl.close(); }
+    });
+    void self;
+  }
+  G.TransformStream = TransformStream;
+
+  // ----------------------------------------------------------- Headers
+  function Headers(init) {
+    def(this, '_h', []);
+    if (init == null) return;
+    var self = this;
+    if (init instanceof Headers) init._h.forEach(function (p) { self.append(p[0], p[1]); });
+    else if (Array.isArray(init)) init.forEach(function (p) { self.append(p[0], p[1]); });
+    else if (typeof init === 'object') Object.keys(init).forEach(function (k) { self.append(k, init[k]); });
+  }
+  methods(Headers.prototype, {
+    append: function (k, v) { this._h.push([String(k).toLowerCase(), String(v).trim()]); },
+    set: function (k, v) { k = String(k).toLowerCase(); this.delete(k); this._h.push([k, String(v).trim()]); },
+    get: function (k) {
+      k = String(k).toLowerCase();
+      var v = this._h.filter(function (p) { return p[0] === k; }).map(function (p) { return p[1]; });
+      return v.length ? v.join(', ') : null;
+    },
+    getSetCookie: function () { return []; },
+    has: function (k) { k = String(k).toLowerCase(); return this._h.some(function (p) { return p[0] === k; }); },
+    delete: function (k) { k = String(k).toLowerCase(); def(this, '_h', this._h.filter(function (p) { return p[0] !== k; })); },
+    forEach: function (f, t) { var self = this; this._sorted().forEach(function (p) { f.call(t, p[1], p[0], self); }); },
+    _sorted: function () {
+      var names = [];
+      this._h.forEach(function (p) { if (names.indexOf(p[0]) < 0) names.push(p[0]); });
+      names.sort();
+      var self = this;
+      return names.map(function (n) { return [n, self.get(n)]; });
+    },
+    keys: function () { return this._sorted().map(function (p) { return p[0]; })[G.Symbol.iterator](); },
+    values: function () { return this._sorted().map(function (p) { return p[1]; })[G.Symbol.iterator](); },
+    entries: function () { return this._sorted()[G.Symbol.iterator](); }
+  });
+  def(Headers.prototype, G.Symbol.iterator, Headers.prototype.entries);
+  G.Headers = Headers;
+
+  function FormData(form) {
+    def(this, '_l', []);
+    if (form && form.elements) {
+      var self = this;
+      formFields(form).forEach(function (p) { self._l.push(p); });
+    }
+  }
+  methods(FormData.prototype, {
+    append: function (k, v) { this._l.push([String(k), v instanceof Blob ? v : String(v)]); },
+    set: function (k, v) { this.delete(k); this.append(k, v); },
+    get: function (k) { for (var i = 0; i < this._l.length; i++) if (this._l[i][0] === String(k)) return this._l[i][1]; return null; },
+    getAll: function (k) { return this._l.filter(function (p) { return p[0] === String(k); }).map(function (p) { return p[1]; }); },
+    has: function (k) { return this._l.some(function (p) { return p[0] === String(k); }); },
+    delete: function (k) { def(this, '_l', this._l.filter(function (p) { return p[0] !== String(k); })); },
+    forEach: function (f, t) { var self = this; this._l.forEach(function (p) { f.call(t, p[1], p[0], self); }); },
+    entries: function () { return this._l.slice()[G.Symbol.iterator](); },
+    keys: function () { return this._l.map(function (p) { return p[0]; })[G.Symbol.iterator](); },
+    values: function () { return this._l.map(function (p) { return p[1]; })[G.Symbol.iterator](); }
+  });
+  def(FormData.prototype, G.Symbol.iterator, FormData.prototype.entries);
+  G.FormData = FormData;
+
+  function formFields(form) {
+    var out = [];
+    Array.from(form.elements).forEach(function (el) {
+      var name = el.name;
+      if (!name || el.disabled) return;
+      var t = (el.type || '').toLowerCase();
+      if ((t === 'checkbox' || t === 'radio') && !el.checked) return;
+      if (t === 'submit' || t === 'button' || t === 'reset' || t === 'file' || t === 'image') return;
+      out.push([name, el.value]);
+    });
+    return out;
+  }
+
+  // ------------------------------------------------------ fetch & cia
+  function bodyMixin(P) {
+    methods(P, {
+      _take: function () {
+        if (this._used) return rejected(new TypeError('body stream already read'));
+        def(this, '_used', true);
+        return null;
+      },
+      text: function () {
+        var e = this._take();
+        if (e) return e;
+        return resolved(this._text());
+      },
+      json: function () {
+        var e = this._take();
+        if (e) return e;
+        var t = this._text();
+        try { return resolved(JSON.parse(t)); } catch (x) { return rejected(x); }
+      },
+      arrayBuffer: function () {
+        var e = this._take();
+        if (e) return e;
+        var u = bytes(this._bytes());
+        return resolved(u.buffer || u);
+      },
+      bytes: function () {
+        var e = this._take();
+        if (e) return e;
+        return resolved(bytes(this._bytes()));
+      },
+      blob: function () {
+        var e = this._take();
+        if (e) return e;
+        return resolved(new Blob([bytes(this._bytes())], { type: this.headers.get('content-type') || '' }));
+      },
+      formData: function () { return rejected(new TypeError('formData() não suportado')); }
+    });
+    getter(P, 'bodyUsed', function () { return !!this._used; });
+    getter(P, 'body', function () {
+      if (this._nobody) return null;
+      var self = this;
+      return new ReadableStream({
+        start: function (c) {
+          if (!self._used) { def(self, '_used', true); c.enqueue(bytes(self._bytes())); }
+          c.close();
+        }
+      });
+    });
+  }
+  // FormData → multipart/form-data (RFC 7578), como o navegador envia.
+  function multipart(fd) {
+    var bd = '----RushFormBoundary' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+    function esc(s) { return String(s).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22'); }
+    var out = [];
+    fd._l.forEach(function (p) {
+      var head = '--' + bd + '\r\nContent-Disposition: form-data; name="' + esc(p[0]) + '"';
+      if (p[1] instanceof Blob) {
+        head += '; filename="' + esc(p[1] instanceof File ? p[1].name : 'blob') + '"\r\nContent-Type: ' + (p[1].type || 'application/octet-stream');
+        out = out.concat(N.textEncode(head + '\r\n\r\n'), p[1]._b, N.textEncode('\r\n'));
+      } else {
+        out = out.concat(N.textEncode(head + '\r\n\r\n' + String(p[1]).replace(/\r?\n|\r/g, '\r\n') + '\r\n'));
+      }
+    });
+    out = out.concat(N.textEncode('--' + bd + '--\r\n'));
+    return { text: null, bytes: out, type: 'multipart/form-data; boundary=' + bd };
+  }
+  function bodyFrom(b) {
+    if (b == null) return { text: '', bytes: null, type: null };
+    if (typeof b === 'string') return { text: b, bytes: null, type: 'text/plain;charset=UTF-8' };
+    if (b instanceof URLSearchParams) return { text: b.toString(), bytes: null, type: 'application/x-www-form-urlencoded;charset=UTF-8' };
+    if (b instanceof Blob) return { text: null, bytes: b._b, type: b.type || null };
+    if (b instanceof FormData) return multipart(b);
+    if (b.byteLength !== undefined || b.length !== undefined) return { text: null, bytes: toBytes([b]), type: null };
+    return { text: String(b), bytes: null, type: 'text/plain;charset=UTF-8' };
+  }
+
+  function Request(input, init) {
+    init = init || {};
+    var base = input instanceof Request ? input : null;
+    var url = base ? base.url : String(input);
+    var p = N.urlParse(url, N.locHref());
+    if (!p) throw new TypeError("Failed to construct 'Request': Invalid URL");
+    this.url = p[0];
+    this.method = String(init.method || (base && base.method) || 'GET').toUpperCase();
+    this.headers = new Headers(init.headers || (base && base.headers));
+    this.signal = init.signal || (base && base.signal) || newSignal();
+    this.credentials = init.credentials || (base && base.credentials) || 'same-origin';
+    this.mode = init.mode || (base && base.mode) || 'cors';
+    if (this.mode === 'navigate') throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.");
+    this.cache = init.cache || (base && base.cache) || 'default';
+    this.redirect = init.redirect || (base && base.redirect) || 'follow';
+    this.referrer = 'about:client';
+    this.referrerPolicy = init.referrerPolicy || '';
+    this.integrity = init.integrity || '';
+    this.keepalive = !!init.keepalive;
+    if (init.body != null && (this.method === 'GET' || this.method === 'HEAD')) throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+    var raw = init.body !== undefined ? init.body : base && base._body;
+    // De outro Request, o corpo já serializado (a fronteira do multipart
+    // tem de bater com o content-type copiado).
+    var b = init.body === undefined && base ? base._bt : bodyFrom(raw);
+    def(this, '_body', raw);
+    def(this, '_bt', b);
+    def(this, '_nobody', raw == null);
+    if (b.type && !this.headers.has('content-type')) this.headers.set('content-type', b.type);
+  }
+  bodyMixin(Request.prototype);
+  methods(Request.prototype, {
+    _text: function () { return this._bt.text !== null ? this._bt.text : N.textDecode(this._bt.bytes); },
+    _bytes: function () { return this._bt.bytes || N.textEncode(this._bt.text); },
+    clone: function () { return new Request(this); }
+  });
+  G.Request = Request;
+
+  function Response(body, init) {
+    init = init || {};
+    var b = bodyFrom(body);
+    def(this, '_bt', b);
+    def(this, '_id', 0);
+    def(this, '_nobody', body == null);
+    this.status = init.status === undefined ? 200 : init.status;
+    this.statusText = init.statusText === undefined ? '' : String(init.statusText);
+    this.headers = new Headers(init.headers);
+    if (b.type && !this.headers.has('content-type')) this.headers.set('content-type', b.type);
+    this.type = 'default';
+    this.url = '';
+    this.redirected = false;
+  }
+  bodyMixin(Response.prototype);
+  getter(Response.prototype, 'ok', function () { return this.status >= 200 && this.status < 300; });
+  methods(Response.prototype, {
+    _text: function () {
+      if (this._id) { var t = N.bodyText(this._id); N.bodyFree(this._id); return t; }
+      return this._bt.text !== null ? this._bt.text : N.textDecode(this._bt.bytes);
+    },
+    _bytes: function () {
+      if (this._id) { var b = N.bodyBytes(this._id); N.bodyFree(this._id); return b; }
+      return this._bt.bytes || N.textEncode(this._bt.text);
+    },
+    clone: function () {
+      if (this._used) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
+      var r = new Response(null, { status: this.status, statusText: this.statusText, headers: this.headers });
+      var b = this._id ? { text: null, bytes: N.bodyBytes(this._id), type: null } : this._bt;
+      def(r, '_bt', b);
+      def(r, '_nobody', this._nobody);
+      r.url = this.url; r.type = this.type;
+      return r;
+    }
+  });
+  Response.json = function (data, init) {
+    var r = new Response(JSON.stringify(data), init);
+    r.headers.set('content-type', 'application/json');
+    return r;
+  };
+  Response.error = function () { var r = new Response(null, { status: 0 }); r.type = 'error'; return r; };
+  Response.redirect = function (u, s) { return new Response(null, { status: s || 302, headers: { location: String(u) } }); };
+  G.Response = Response;
+
+  // Cabeçalhos no formato de `getAllResponseHeaders` → Headers.
+  function parseHeaders(text) {
+    var h = new Headers();
+    String(text || '').split('\r\n').forEach(function (line) {
+      var i = line.indexOf(':');
+      if (i > 0) h.append(line.slice(0, i), line.slice(i + 1));
+    });
+    return h;
+  }
+  var NULL_BODY = { 101: 1, 103: 1, 204: 1, 205: 1, 304: 1 };
+
+  // Pedido à porta de rede. `o`: { url, method, headers: [[k, v]...], body
+  // (de `bodyFrom`) ou null, mode, credentials, redirect, cache, sync }.
+  // `cb(erro, status, statusText, url, cabeçalhos, idDoCorpo, redirecionado,
+  // tipo, bytesLocais)`. Devolve o id do pedido (0 para `blob:`).
+  function rawFetch(o, cb) {
+    if (o.url.indexOf('blob:') === 0) {
+      var blob = blobUrls[o.url];
+      var deliver = function () {
+        if (!blob) cb('blob inexistente');
+        else cb(null, 200, 'OK', o.url, blob.type ? 'content-type: ' + blob.type + '\r\ncontent-length: ' + blob.size + '\r\n' : '', 0, false, 'basic', blob._b);
+      };
+      if (o.sync) deliver(); else setTimeout(deliver, 0);
+      return 0;
+    }
+    var flat = [];
+    o.headers.forEach(function (p) { flat.push(p[0], p[1]); });
+    var body = null;
+    if (o.body) body = o.body.bytes ? o.body.bytes : o.body.text;
+    var opts = [o.mode || 'cors', o.credentials || 'same-origin', o.redirect || 'follow', o.cache || 'default', o.sync ? 'sync' : ''].join(' ');
+    return N.fetch(o.url, o.method, flat, body, opts, cb);
+  }
+
+  G.fetch = function (input, init) {
+    var req;
+    try { req = new Request(input, init); } catch (e) { return rejected(e); }
+    if (req.signal.aborted) return rejected(req.signal.reason);
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      var id = 0;
+      function onAbort() {
+        if (done) return;
+        done = true;
+        if (id) N.fetchAbort(id);
+        reject(req.signal.reason);
+      }
+      req.signal.addEventListener('abort', onAbort);
+      try {
+        id = rawFetch({
+          url: req.url, method: req.method, headers: req.headers._h,
+          body: req._nobody ? null : req._bt,
+          mode: req.mode, credentials: req.credentials, redirect: req.redirect, cache: req.cache
+        }, function (err, status, statusText, url, hdrs, bid, redirected, type, raw) {
+          req.signal.removeEventListener('abort', onAbort);
+          if (done) { if (bid) N.bodyFree(bid); return; }
+          done = true;
+          if (err) { reject(new TypeError('Failed to fetch')); return; }
+          var r = new Response(null, { status: status, statusText: statusText, headers: parseHeaders(hdrs) });
+          var nobody = req.method === 'HEAD' || NULL_BODY[status] === 1;
+          def(r, '_nobody', nobody);
+          if (raw) def(r, '_bt', { text: null, bytes: raw, type: null });
+          else def(r, '_id', bid);
+          r.url = url;
+          r.type = type;
+          r.redirected = !!redirected;
+          resolve(r);
+        });
+      } catch (e) {
+        req.signal.removeEventListener('abort', onAbort);
+        done = true;
+        reject(e);
+      }
+    });
+  };
+
+  // --------------------------------------------------- XMLHttpRequest
+  function XMLHttpRequest() {
+    this.readyState = 0;
+    this.status = 0;
+    this.statusText = '';
+    this.responseText = '';
+    this.response = '';
+    this.responseType = '';
+    this.responseURL = '';
+    this.responseXML = null;
+    this.timeout = 0;
+    this.withCredentials = false;
+    this.upload = Object.create(ETP);
+    def(this, '_h', []);
+    def(this, '_rh', new Headers());
+    def(this, '_id', 0);
+    def(this, '_gen', 0);
+  }
+  XMLHttpRequest.prototype = Object.create(ETP);
+  ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE'].forEach(function (n, i) { XMLHttpRequest[n] = i; XMLHttpRequest.prototype[n] = i; });
+  function xhrFire(x, type) {
+    var e = type === 'readystatechange' ? new Event(type) : new G.ProgressEvent(type, { lengthComputable: false });
+    if (typeof x['on' + type] === 'function') callListener(x['on' + type], x, e);
+    dispatch(x, e);
+  }
+  function xhrState(x, n) { x.readyState = n; xhrFire(x, 'readystatechange'); }
+  // Fim sem resposta (erro de rede, abort, tempo esgotado).
+  function xhrFail(x, kind) {
+    def(x, '_gen', x._gen + 1);
+    if (x._id) { N.fetchAbort(x._id); def(x, '_id', 0); }
+    x.status = 0;
+    x.statusText = '';
+    x.response = x.responseType === '' || x.responseType === 'text' ? '' : null;
+    x.responseText = '';
+    def(x, '_rh', new Headers());
+    xhrState(x, 4);
+    xhrFire(x, kind);
+    xhrFire(x, 'loadend');
+  }
+  methods(XMLHttpRequest.prototype, {
+    constructor: XMLHttpRequest,
+    open: function (method, url, async) {
+      var p = N.urlParse(String(url), N.locHref());
+      if (!p) throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL", 'SyntaxError');
+      var m = String(method);
+      if (/^(delete|get|head|options|post|put|patch)$/i.test(m)) m = m.toUpperCase();
+      def(this, '_gen', this._gen + 1);
+      if (this._id) { N.fetchAbort(this._id); def(this, '_id', 0); }
+      def(this, '_m', m);
+      def(this, '_u', p[0]);
+      def(this, '_sync', async === false);
+      def(this, '_h', []);
+      def(this, '_rh', new Headers());
+      def(this, '_sent', false);
+      this.status = 0;
+      this.statusText = '';
+      this.responseText = '';
+      this.response = '';
+      this.responseURL = '';
+      xhrState(this, 1);
+    },
+    setRequestHeader: function (k, v) {
+      if (this.readyState !== 1 || this._sent) throw new DOMException("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
+      k = String(k).toLowerCase();
+      v = String(v).trim();
+      for (var i = 0; i < this._h.length; i++) {
+        if (this._h[i][0] === k) { this._h[i][1] += ', ' + v; return; }
+      }
+      this._h.push([k, v]);
+    },
+    getResponseHeader: function (k) { return this._rh.get(k); },
+    getAllResponseHeaders: function () {
+      var s = '';
+      this._rh.forEach(function (v, k) { s += k + ': ' + v + '\r\n'; });
+      return s;
+    },
+    overrideMimeType: function () {},
+    abort: function () {
+      var busy = this._sent && this.readyState !== 4;
+      if (busy) {
+        def(this, '_sent', false);
+        xhrFail(this, 'abort');
+      } else {
+        def(this, '_gen', this._gen + 1);
+      }
+      if (this.readyState === 4) this.readyState = 0;
+    },
+    send: function (data) {
+      if (this.readyState !== 1 || this._sent) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
+      var x = this;
+      var bt = null;
+      if (data != null && x._m !== 'GET' && x._m !== 'HEAD') {
+        bt = data && data.nodeType === 9 && data.documentElement ? bodyFrom(data.documentElement.outerHTML) : bodyFrom(data);
+        var has = x._h.some(function (p) { return p[0] === 'content-type'; });
+        if (bt.type && !has) x._h.push(['content-type', bt.type]);
+      }
+      def(x, '_sent', true);
+      var gen = x._gen;
+      if (!x._sync) xhrFire(x, 'loadstart');
+      var timer = 0;
+      if (x.timeout > 0 && !x._sync) {
+        timer = setTimeout(function () {
+          if (x._gen !== gen) return;
+          def(x, '_sent', false);
+          xhrFail(x, 'timeout');
+        }, x.timeout);
+      }
+      var id = rawFetch({
+        url: x._u, method: x._m, headers: x._h, body: bt,
+        mode: 'cors', credentials: x.withCredentials ? 'include' : 'same-origin',
+        redirect: 'follow', cache: 'default', sync: x._sync
+      }, function (err, status, statusText, url, hdrs, bid, redirected, type, raw) {
+        if (timer) clearTimeout(timer);
+        if (x._gen !== gen) { if (bid) N.bodyFree(bid); return; }
+        def(x, '_id', 0);
+        def(x, '_sent', false);
+        if (err) {
+          if (x._sync) { def(x, '_serr', true); x.readyState = 4; return; }
+          xhrFail(x, 'error');
+          return;
+        }
+        x.status = status;
+        x.statusText = statusText;
+        x.responseURL = url;
+        def(x, '_rh', parseHeaders(hdrs));
+        var ct = x._rh.get('content-type') || '';
+        xhrState(x, 2);
+        xhrState(x, 3);
+        var rt = x.responseType;
+        if (rt === 'arraybuffer' || rt === 'blob') {
+          var u = bytes(raw || N.bodyBytes(bid));
+          x.response = rt === 'blob' ? new Blob([u], { type: ct }) : (u.buffer || u);
+        } else {
+          var t = raw ? N.textDecode(raw) : N.bodyText(bid);
+          x.responseText = t;
+          if (rt === 'json') { try { x.response = JSON.parse(t); } catch (e) { x.response = null; } }
+          else x.response = t;
+        }
+        if (bid) N.bodyFree(bid);
+        if (!x._sync) xhrFire(x, 'progress');
+        xhrState(x, 4);
+        xhrFire(x, 'load');
+        xhrFire(x, 'loadend');
+      });
+      if (x._gen === gen && x._sent) def(x, '_id', id);
+      if (x._serr) {
+        def(x, '_serr', false);
+        throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '" + x._u + "'.", 'NetworkError');
+      }
+    }
+  });
+  G.XMLHttpRequest = XMLHttpRequest;
+  function EventSource(url) { this.url = String(url); this.readyState = 2; N.log('[js] EventSource não suportado: ' + url); }
+  EventSource.prototype = Object.create(ETP);
+  EventSource.prototype.close = function () {};
+  G.EventSource = EventSource;
+  function WebSocket(url) {
+    this.url = String(url);
+    this.readyState = 3;
+    var self = this;
+    N.log('[js] WebSocket não suportado: ' + url);
+    setTimeout(function () {
+      var e = new Event('error');
+      if (typeof self.onerror === 'function') callListener(self.onerror, self, e);
+      dispatch(self, e);
+      var c = new Event('close');
+      if (typeof self.onclose === 'function') callListener(self.onclose, self, c);
+      dispatch(self, c);
+    }, 0);
+  }
+  WebSocket.prototype = Object.create(ETP);
+  methods(WebSocket.prototype, { send: function () {}, close: function () {} });
+  WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
+  G.WebSocket = WebSocket;
+
+  // ------------------------------------------------- MutationObserver
+  var observers = Object.create(null);
+  var moSeq = 0;
+  function MutationObserver(cb) {
+    if (typeof cb !== 'function') throw new TypeError("Failed to construct 'MutationObserver': parameter 1 is not of type 'Function'.");
+    def(this, '_id', ++moSeq);
+    def(this, '_cb', cb);
+  }
+  methods(MutationObserver.prototype, {
+    observe: function (target, opts) { observers[this._id] = this; N.moObserve(this._id, target, opts || {}); },
+    disconnect: function () { N.moDisconnect(this._id); delete observers[this._id]; },
+    takeRecords: function () { return records(N.moTake(this._id)); }
+  });
+  function MutationRecord() { illegal(); }
+  function records(list) {
+    return list.map(function (r) {
+      var o = Object.create(MutationRecord.prototype);
+      o.type = r[0]; o.target = r[1]; o.addedNodes = r[2]; o.removedNodes = r[3];
+      o.previousSibling = r[4]; o.nextSibling = r[5]; o.attributeName = r[6];
+      o.attributeNamespace = null; o.oldValue = r[7];
+      return o;
+    });
+  }
+  G.MutationObserver = MutationObserver;
+  G.WebKitMutationObserver = MutationObserver;
+  G.MutationRecord = MutationRecord;
+
+  // --------------------------------- IntersectionObserver/ResizeObserver
+  var geoObservers = [];
+  function rectObj(a) {
+    var r = Object.create(G.DOMRectReadOnly.prototype);
+    r.x = a[0]; r.y = a[1]; r.width = a[2]; r.height = a[3];
+    r.top = a[1]; r.left = a[0]; r.right = a[0] + a[2]; r.bottom = a[1] + a[3];
+    return r;
+  }
+  function DOMRectReadOnly(x, y, w, h) {
+    this.x = x || 0; this.y = y || 0; this.width = w || 0; this.height = h || 0;
+    this.top = this.y; this.left = this.x; this.right = this.x + this.width; this.bottom = this.y + this.height;
+  }
+  DOMRectReadOnly.prototype.toJSON = function () { return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, left: this.left, right: this.right, bottom: this.bottom }; };
+  DOMRectReadOnly.fromRect = function (r) { r = r || {}; return new DOMRectReadOnly(r.x, r.y, r.width, r.height); };
+  function DOMRect(x, y, w, h) { DOMRectReadOnly.call(this, x, y, w, h); }
+  DOMRect.prototype = Object.create(DOMRectReadOnly.prototype);
+  DOMRect.fromRect = function (r) { r = r || {}; return new DOMRect(r.x, r.y, r.width, r.height); };
+  G.DOMRectReadOnly = DOMRectReadOnly;
+  G.DOMRect = DOMRect;
+  G.DOMPoint = function DOMPoint(x, y, z, w) { this.x = x || 0; this.y = y || 0; this.z = z || 0; this.w = w === undefined ? 1 : w; };
+  G.DOMMatrix = function DOMMatrix() { this.a = 1; this.b = 0; this.c = 0; this.d = 1; this.e = 0; this.f = 0; this.is2D = true; this.isIdentity = true; };
+
+  function parseMargin(m) {
+    var p = String(m || '0px').trim().split(/\s+/).map(function (x) { return x; });
+    while (p.length < 4) p.push(p[p.length === 3 ? 1 : p.length === 2 ? 0 : 0]);
+    return p;
+  }
+  function marginPx(v, size) { return /%$/.test(v) ? parseFloat(v) * size / 100 : parseFloat(v) || 0; }
+
+  function IntersectionObserver(cb, opts) {
+    if (typeof cb !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'Function'.");
+    opts = opts || {};
+    def(this, '_cb', cb);
+    def(this, '_t', []);
+    this.root = opts.root || null;
+    this.rootMargin = opts.rootMargin || '0px 0px 0px 0px';
+    var th = opts.threshold === undefined ? [0] : [].concat(opts.threshold);
+    this.thresholds = th.sort();
+    this.scrollMargin = '0px';
+    this.delay = 0;
+    this.trackVisibility = false;
+  }
+  methods(IntersectionObserver.prototype, {
+    observe: function (el) {
+      if (this._t.some(function (t) { return t.el === el; })) return;
+      this._t.push({ el: el, last: null });
+      if (geoObservers.indexOf(this) < 0) geoObservers.push(this);
+      scheduleGeo();
+    },
+    unobserve: function (el) { def(this, '_t', this._t.filter(function (t) { return t.el !== el; })); },
+    disconnect: function () { def(this, '_t', []); var i = geoObservers.indexOf(this); if (i >= 0) geoObservers.splice(i, 1); },
+    takeRecords: function () { return []; },
+    _check: function () {
+      var v = N.viewport();
+      var m = parseMargin(this.rootMargin);
+      var root = [0, 0, v[0], v[1]];
+      if (this.root && this.root.nodeType === 1) { var rr = N.rect(this.root); if (rr) root = rr; }
+      var top = root[1] - marginPx(m[0], root[3]), right = root[0] + root[2] + marginPx(m[1], root[2]);
+      var bottom = root[1] + root[3] + marginPx(m[2], root[3]), left = root[0] - marginPx(m[3], root[2]);
+      var entries = [];
+      var self = this;
+      this._t.forEach(function (t) {
+        var r = N.rect(t.el);
+        var known = !!r;
+        if (!r) r = [0, 0, 0, 0];
+        var ix = Math.max(left, r[0]), iy = Math.max(top, r[1]);
+        var ax = Math.min(right, r[0] + r[2]), ay = Math.min(bottom, r[1] + r[3]);
+        var iw = Math.max(0, ax - ix), ih = Math.max(0, ay - iy);
+        var area = r[2] * r[3];
+        // Sem geometria (ainda sem layout para o nó): conta como visível,
+        // para que conteúdo preguiçoso apareça.
+        var inter = known ? (ix <= ax && iy <= ay && t.el.isConnected) : true;
+        var ratio = known ? (area > 0 ? (iw * ih) / area : (inter ? 1 : 0)) : 1;
+        var crossed = 0;
+        self.thresholds.forEach(function (th) { if (ratio >= th && (inter || th > 0)) crossed++; });
+        var key = (inter ? 1 : 0) + ':' + crossed;
+        if (t.last === key) return;
+        t.last = key;
+        var e = Object.create(IntersectionObserverEntry.prototype);
+        e.target = t.el; e.time = N.now(); e.isIntersecting = inter; e.isVisible = inter;
+        e.intersectionRatio = ratio; e.boundingClientRect = rectObj(r);
+        e.intersectionRect = rectObj(inter ? [ix, iy, iw, ih] : [0, 0, 0, 0]);
+        e.rootBounds = rectObj([left, top, right - left, bottom - top]);
+        entries.push(e);
+      });
+      if (entries.length) callListener(function () { return self._cb.call(self, entries, self); }, self);
+    }
+  });
+  function IntersectionObserverEntry() { illegal(); }
+  G.IntersectionObserver = IntersectionObserver;
+  G.IntersectionObserverEntry = IntersectionObserverEntry;
+
+  function ResizeObserver(cb) {
+    if (typeof cb !== 'function') throw new TypeError("Failed to construct 'ResizeObserver': parameter 1 is not of type 'Function'.");
+    def(this, '_cb', cb);
+    def(this, '_t', []);
+  }
+  methods(ResizeObserver.prototype, {
+    observe: function (el) {
+      if (this._t.some(function (t) { return t.el === el; })) return;
+      this._t.push({ el: el, last: null });
+      if (geoObservers.indexOf(this) < 0) geoObservers.push(this);
+      scheduleGeo();
+    },
+    unobserve: function (el) { def(this, '_t', this._t.filter(function (t) { return t.el !== el; })); },
+    disconnect: function () { def(this, '_t', []); var i = geoObservers.indexOf(this); if (i >= 0) geoObservers.splice(i, 1); },
+    _check: function () {
+      var entries = [];
+      this._t.forEach(function (t) {
+        var r = N.rect(t.el) || [0, 0, 0, 0];
+        var key = r[2] + 'x' + r[3];
+        if (t.last === key) return;
+        t.last = key;
+        var e = Object.create(ResizeObserverEntry.prototype);
+        e.target = t.el;
+        e.contentRect = rectObj([0, 0, r[2], r[3]]);
+        var size = [{ inlineSize: r[2], blockSize: r[3] }];
+        e.borderBoxSize = size; e.contentBoxSize = size; e.devicePixelContentBoxSize = size;
+        entries.push(e);
+      });
+      var self = this;
+      if (entries.length) callListener(function () { return self._cb.call(self, entries, self); }, self);
+    }
+  });
+  function ResizeObserverEntry() { illegal(); }
+  G.ResizeObserver = ResizeObserver;
+  G.ResizeObserverEntry = ResizeObserverEntry;
+
+  var geoScheduled = false;
+  function scheduleGeo() {
+    if (geoScheduled) return;
+    geoScheduled = true;
+    // Depois do próximo layout; sem layout, no próximo quadro.
+    requestAnimationFrame(function () { geoScheduled = false; runGeo(); });
+  }
+  function runGeo() {
+    geoObservers.slice().forEach(function (o) { o._check(); });
+  }
+
+  // -------------------------------------------- Image, Option, Text...
+  function Image(w, h) {
+    var img = D.createElement('img');
+    if (w !== undefined) img.width = w;
+    if (h !== undefined) img.height = h;
+    return img;
+  }
+  Image.prototype = G.HTMLImageElement.prototype;
+  G.Image = Image;
+  function Audio(src) { var a = D.createElement('audio'); if (src !== undefined) a.src = src; return a; }
+  Audio.prototype = G.HTMLAudioElement.prototype;
+  G.Audio = Audio;
+  function Option(text, value, defSel, sel) {
+    var o = D.createElement('option');
+    if (text !== undefined) o.textContent = String(text);
+    if (value !== undefined) o.value = String(value);
+    if (defSel) o.setAttribute('selected', '');
+    if (sel) o.selected = true;
+    return o;
+  }
+  Option.prototype = G.HTMLOptionElement.prototype;
+  G.Option = Option;
+  function replaceCtor(name, make) {
+    var old = G[name];
+    var C = function () { return make.apply(null, arguments); };
+    C.prototype = old.prototype;
+    def(old.prototype, 'constructor', C);
+    Object.defineProperty(C, 'name', { value: name });
+    G[name] = C;
+  }
+  replaceCtor('Text', function (t) { return D.createTextNode(t === undefined ? '' : String(t)); });
+  replaceCtor('Comment', function (t) { return D.createComment(t === undefined ? '' : String(t)); });
+  replaceCtor('DocumentFragment', function () { return D.createDocumentFragment(); });
+
+  // ------------------------------------------------- customElements
+  var registry = Object.create(null);
+  G.customElements = {
+    define: function (name, ctor) {
+      if (registry[name]) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': the name \"" + name + "\" has already been used with this registry", 'NotSupportedError');
+      registry[name] = ctor;
+    },
+    get: function (name) { return registry[name]; },
+    getName: function (c) { for (var k in registry) if (registry[k] === c) return k; return null; },
+    whenDefined: function (name) { return resolved(registry[name]); },
+    upgrade: function () {}
+  };
+
+  // ------------------------------------------------------ CSS e folhas
+  var cssProps = Object.create(null);
+  G.CSS = {
+    supports: function (a, b) {
+      if (b === undefined) {
+        var m = /^\s*\(?\s*([-a-zA-Z]+)\s*:\s*(.+?)\s*\)?\s*$/.exec(String(a));
+        if (!m) return false;
+        a = m[1];
+      }
+      a = String(a).toLowerCase();
+      if (a.indexOf('--') === 0) return true;
+      if (!(a in cssProps)) cssProps[a] = a in D.documentElement.style || a.replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); }) in D.documentElement.style;
+      return cssProps[a];
+    },
+    escape: function (s) {
+      s = String(s);
+      var out = '';
+      for (var i = 0; i < s.length; i++) {
+        var c = s.charCodeAt(i);
+        if (c === 0) out += '�';
+        else if ((c >= 1 && c <= 31) || c === 127 || (i === 0 && c >= 48 && c <= 57) || (i === 1 && c >= 48 && c <= 57 && s.charCodeAt(0) === 45)) out += '\\' + c.toString(16) + ' ';
+        else if (i === 0 && c === 45 && s.length === 1) out += '\\' + s[i];
+        else if (c >= 128 || c === 45 || c === 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) out += s[i];
+        else out += '\\' + s[i];
+      }
+      return out;
+    },
+    registerProperty: function () {}
+  };
+  function CSSStyleSheet() {
+    def(this, '_rules', []);
+    def(this, '_owner', null);
+    this.disabled = false;
+    this.href = null;
+    this.media = [];
+  }
+  getter(CSSStyleSheet.prototype, 'cssRules', function () { return this._rules.map(function (t) { return { cssText: t, type: 1 }; }); });
+  getter(CSSStyleSheet.prototype, 'rules', function () { return this.cssRules; });
+  getter(CSSStyleSheet.prototype, 'ownerNode', function () { return this._owner; });
+  methods(CSSStyleSheet.prototype, {
+    insertRule: function (rule, index) {
+      index = index === undefined ? 0 : Number(index);
+      if (index < 0 || index > this._rules.length) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + index + ') is larger than the maximum index (' + this._rules.length + ').', 'IndexSizeError');
+      this._rules.splice(index, 0, String(rule));
+      this._flush();
+      return index;
+    },
+    deleteRule: function (i) { this._rules.splice(Number(i), 1); this._flush(); },
+    addRule: function (sel, style, i) { return this.insertRule(sel + '{' + style + '}', i === undefined ? this._rules.length : i); },
+    removeRule: function (i) { this.deleteRule(i || 0); },
+    replaceSync: function (text) { def(this, '_rules', [String(text)]); this._flush(); },
+    replace: function (text) { this.replaceSync(text); return resolved(this); },
+    _flush: function () {
+      if (this._owner) N.setSheetText(this._owner, (this._owner.textContent || '') + '\n' + this._rules.join('\n'));
+    }
+  });
+  G.CSSStyleSheet = CSSStyleSheet;
+  function sheetOf(el) {
+    if (!el.isConnected) return null;
+    var s = el.__sheet;
+    if (!s) {
+      s = new CSSStyleSheet();
+      def(s, '_owner', el);
+      if (el.localName === 'link') s.href = el.href;
+      def(el, '__sheet', s);
+    }
+    return s;
+  }
+  getter(G.HTMLStyleElement.prototype, 'sheet', function () { return sheetOf(this); });
+  getter(G.HTMLLinkElement.prototype, 'sheet', function () { return /stylesheet/i.test(this.rel) ? sheetOf(this) : null; });
+  getter(G.Document.prototype, 'styleSheets', function () {
+    return Array.from(D.querySelectorAll('style, link[rel~="stylesheet"]')).map(sheetOf).filter(Boolean);
+  });
+  var adopted = [];
+  getter(G.Document.prototype, 'adoptedStyleSheets', function () { return adopted; }, function (v) { adopted = Array.from(v); });
+
+  // relList (o polyfill de modulepreload do Vite testa `supports`).
+  function relList(el) {
+    return {
+      get value() { return el.getAttribute('rel') || ''; },
+      get length() { return this.value.split(/\s+/).filter(Boolean).length; },
+      contains: function (t) { return this.value.split(/\s+/).indexOf(t) >= 0; },
+      supports: function (t) { return /^(modulepreload|preload|prefetch|preconnect|dns-prefetch|stylesheet|icon|manifest|noopener|noreferrer)$/.test(String(t).toLowerCase()); },
+      add: function (t) { if (!this.contains(t)) el.setAttribute('rel', (this.value + ' ' + t).trim()); },
+      remove: function (t) { el.setAttribute('rel', this.value.split(/\s+/).filter(function (x) { return x !== t; }).join(' ')); },
+      toString: function () { return this.value; }
+    };
+  }
+  ['HTMLLinkElement', 'HTMLAnchorElement', 'HTMLAreaElement'].forEach(function (n) {
+    getter(G[n].prototype, 'relList', function () { return relList(this); });
+  });
+
+  // ------------------------------------------- attributes (NamedNodeMap)
+  // Viva: `length` e o iterador releem os atributos do elemento (o React
+  // faz `while (attrs.length) el.removeAttributeNode(attrs[0])`).
+  var attrList = Object.getOwnPropertyDescriptor(G.Element.prototype, 'attributes').get;
+  function NamedNodeMap() { throw new TypeError('Illegal constructor'); }
+  function syncAttrs(m) {
+    var list = attrList.call(m._el);
+    for (var i = 0; i < list.length; i++) def(m, String(i), list[i]);
+    for (var j = list.length; j < m._n; j++) delete m[j];
+    m._n = list.length;
+    return list;
+  }
+  methods(NamedNodeMap.prototype, {
+    item: function (i) { var l = syncAttrs(this); return l[i] || null; },
+    getNamedItem: function (n) {
+      var l = syncAttrs(this), k = String(n).toLowerCase();
+      for (var i = 0; i < l.length; i++) if (l[i].name === k) return l[i];
+      return null;
+    },
+    getNamedItemNS: function (ns, n) { return this.getNamedItem(n); },
+    setNamedItem: function (a) { var old = this.getNamedItem(a.name); this._el.setAttribute(a.name, a.value); return old; },
+    removeNamedItem: function (n) {
+      var old = this.getNamedItem(n);
+      if (!old) throw new DOMException("Failed to execute 'removeNamedItem': No item with name '" + n + "' was found.", 'NotFoundError');
+      this._el.removeAttribute(n);
+      return old;
+    }
+  });
+  getter(NamedNodeMap.prototype, 'length', function () { syncAttrs(this); return this._n; });
+  if (typeof Symbol === 'function') {
+    def(NamedNodeMap.prototype, Symbol.iterator, function () { return syncAttrs(this)[Symbol.iterator](); });
+  }
+  G.NamedNodeMap = NamedNodeMap;
+  getter(G.Element.prototype, 'attributes', function () {
+    var m = this.__attrs;
+    if (!m) {
+      m = Object.create(NamedNodeMap.prototype);
+      def(m, '_el', this);
+      def(m, '_n', 0);
+      def(this, '__attrs', m);
+    }
+    syncAttrs(m);
+    return m;
+  });
+  methods(G.Element.prototype, {
+    getAttributeNode: function (n) { return this.attributes.getNamedItem(n); },
+    getAttributeNodeNS: function (ns, n) { return this.attributes.getNamedItem(n); },
+    setAttributeNode: function (a) { return this.attributes.setNamedItem(a); },
+    setAttributeNodeNS: function (a) { return this.attributes.setNamedItem(a); },
+    removeAttributeNode: function (a) {
+      if (!a || this.getAttribute(a.name) === null) throw new DOMException("Failed to execute 'removeAttributeNode' on 'Element': The node provided is owned by another element.", 'NotFoundError');
+      this.removeAttribute(a.name);
+      return a;
+    }
+  });
+
+  // ------------------------------------------------- Shadow DOM (mínimo)
+  // A raiz sombra é um fragmento destacado: a API funciona (o anunciador de
+  // rotas do Next.js, widgets que só guardam nós), mas o conteúdo dela não
+  // é desenhado nem entra em seletores do documento.
+  function ShadowRoot() { throw new TypeError('Illegal constructor'); }
+  ShadowRoot.prototype = Object.create(G.DocumentFragment.prototype);
+  def(ShadowRoot.prototype, 'constructor', ShadowRoot);
+  getter(ShadowRoot.prototype, 'innerHTML', function () {
+    var d = D.createElement('div');
+    d.appendChild(this.cloneNode(true));
+    return d.innerHTML;
+  }, function (v) {
+    var t = D.createElement('template');
+    t.innerHTML = v;
+    while (this.firstChild) this.removeChild(this.firstChild);
+    this.appendChild(t.content);
+  });
+  getter(ShadowRoot.prototype, 'activeElement', function () { return null; });
+  G.ShadowRoot = ShadowRoot;
+  methods(G.Element.prototype, {
+    attachShadow: function (init) {
+      if (this.__shadow) throw new DOMException("Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.", 'NotSupportedError');
+      var root = D.createDocumentFragment();
+      Object.setPrototypeOf(root, ShadowRoot.prototype);
+      def(root, 'host', this);
+      def(root, 'mode', (init && init.mode) || 'open');
+      def(root, 'delegatesFocus', !!(init && init.delegatesFocus));
+      def(root, 'adoptedStyleSheets', []);
+      def(this, '__shadow', root);
+      return root;
+    }
+  });
+  getter(G.Element.prototype, 'shadowRoot', function () {
+    var r = this.__shadow;
+    return r && r.mode === 'open' ? r : null;
+  });
+
+  // ------------------------------------------------------- dataset
+  function kebab(k) { return 'data-' + k.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); }); }
+  function camel(a) { return a.slice(5).replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); }); }
+  getter(G.HTMLElement.prototype, 'dataset', function () {
+    var el = this;
+    if (el.__ds) return el.__ds;
+    var ds;
+    if (hasProxy) {
+      ds = new Proxy(Object.create(null), {
+        get: function (t, k) { if (typeof k !== 'string') return undefined; var v = el.getAttribute(kebab(k)); return v === null ? undefined : v; },
+        set: function (t, k, v) { el.setAttribute(kebab(String(k)), String(v)); return true; },
+        has: function (t, k) { return typeof k === 'string' && el.hasAttribute(kebab(k)); },
+        deleteProperty: function (t, k) { el.removeAttribute(kebab(String(k))); return true; },
+        ownKeys: function () { return el.getAttributeNames().filter(function (a) { return a.indexOf('data-') === 0; }).map(camel); },
+        getOwnPropertyDescriptor: function (t, k) {
+          var v = typeof k === 'string' ? el.getAttribute(kebab(k)) : null;
+          return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true };
+        }
+      });
+    } else {
+      ds = {};
+      el.getAttributeNames().forEach(function (a) { if (a.indexOf('data-') === 0) ds[camel(a)] = el.getAttribute(a); });
+      return ds;
+    }
+    def(el, '__ds', ds);
+    return ds;
+  });
+  G.SVGElement && getter(G.SVGElement.prototype, 'dataset', Object.getOwnPropertyDescriptor(G.HTMLElement.prototype, 'dataset').get);
+
+  // ------------------------------------------- comportamento padrão
+  function closestTag(el, tags) {
+    for (var n = el; n && n.nodeType === 1; n = n.parentNode) if (tags.indexOf(n.localName) >= 0) return n;
+    return null;
+  }
+  function submitForm(form, submitter) {
+    trustedFlag = true;
+    var e;
+    try { e = new G.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter || null }); } finally { trustedFlag = false; }
+    if (!dispatch(form, e)) return;
+    var method = (form.getAttribute('method') || 'get').toLowerCase();
+    var action = form.getAttribute('action') || N.locHref();
+    var fields = formFields(form);
+    if (submitter && submitter.name) fields.push([submitter.name, submitter.value]);
+    if (method !== 'get') { N.log('[js] envio de formulário ' + method.toUpperCase() + ' não suportado: ' + action); return; }
+    var u = new URL(action, N.locHref());
+    var a = [];
+    fields.forEach(function (p) { a.push(p[0], p[1]); });
+    u.search = N.formSerialize(a);
+    N.navigate(u.href, false);
+  }
+  methods(G.HTMLFormElement.prototype, {
+    submit: function () { var m = (this.getAttribute('method') || 'get').toLowerCase(); if (m === 'get') { var u = new URL(this.getAttribute('action') || N.locHref(), N.locHref()); var a = []; formFields(this).forEach(function (p) { a.push(p[0], p[1]); }); u.search = N.formSerialize(a); N.navigate(u.href, false); } },
+    requestSubmit: function (s) { submitForm(this, s); }
+  });
+
+  // Ativação (clique): checkbox/radio, envio de formulário, links.
+  // `trusted`: veio da entrada real (o embutidor segue o link sozinho).
+  function activate(target, e, trusted) {
+    var t = target;
+    var label = closestTag(t, ['label']);
+    var input = closestTag(t, ['input', 'button', 'a', 'select', 'textarea']);
+    if (!input && label) {
+      var ctl = label.htmlFor ? D.getElementById(label.htmlFor) : label.querySelector('input,button,select,textarea');
+      if (ctl && ctl !== t) { ctl.click(); return; }
+    }
+    if (!input) return;
+    var type = (input.getAttribute('type') || '').toLowerCase();
+    if (input.localName === 'button' || (input.localName === 'input' && (type === 'submit' || type === 'image'))) {
+      var btype = input.localName === 'button' ? (type || 'submit') : type;
+      var form = input.form;
+      if (form && (btype === 'submit' || btype === 'image') && !input.disabled) submitForm(form, input);
+      else if (form && btype === 'reset') form.reset();
+    } else if (input.localName === 'a' && !trusted) {
+      var href = input.getAttribute('href');
+      if (href !== null && !input.hasAttribute('download')) {
+        var tgt = input.getAttribute('target');
+        if (!tgt || tgt === '_self' || tgt === '_top' || tgt === '_parent') navTo(input.href, false);
+      }
+    }
+  }
+  function preActivate(el) {
+    var input = closestTag(el, ['input']);
+    if (!input || input.disabled) return null;
+    var type = (input.getAttribute('type') || '').toLowerCase();
+    if (type === 'checkbox') { var old = input.checked; input.checked = !old; return function (ok) { if (!ok) input.checked = old; else changed(input); }; }
+    if (type === 'radio') {
+      if (input.checked) return null;
+      var prev = input.form ? Array.from(input.form.elements) : Array.from(D.querySelectorAll('input[type=radio]'));
+      prev = prev.filter(function (x) { return x !== input && x.type === 'radio' && x.name === input.name && x.checked; })[0];
+      input.checked = true;
+      return function (ok) { if (!ok) { input.checked = false; if (prev) prev.checked = true; } else changed(input); };
+    }
+    return null;
+  }
+  function changed(input) {
+    trustedFlag = true;
+    try {
+      dispatch(input, new G.InputEvent('input', { bubbles: true, composed: true }));
+      dispatch(input, new Event('change', { bubbles: true }));
+    } finally { trustedFlag = false; }
+  }
+  def(G.HTMLElement.prototype, 'click', function () {
+    if (this.disabled) return;
+    var post = preActivate(this);
+    var e = new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 });
+    var ok = dispatch(this, e);
+    if (post) post(ok);
+    if (ok) activate(this, e, false);
+  });
+
+  // --------------------------------------- outros stubs do documento
+  function Range() {
+    this.startContainer = D; this.startOffset = 0; this.endContainer = D; this.endOffset = 0; this.collapsed = true;
+  }
+  methods(Range.prototype, {
+    setStart: function (n, o) { this.startContainer = n; this.startOffset = o; },
+    setEnd: function (n, o) { this.endContainer = n; this.endOffset = o; this.collapsed = false; },
+    setStartBefore: function (n) { this.startContainer = n.parentNode; }, setStartAfter: function (n) { this.startContainer = n.parentNode; },
+    setEndBefore: function (n) { this.endContainer = n.parentNode; }, setEndAfter: function (n) { this.endContainer = n.parentNode; },
+    selectNode: function (n) { this.startContainer = this.endContainer = n.parentNode; },
+    selectNodeContents: function (n) { this.startContainer = this.endContainer = n; this.startOffset = 0; this.endOffset = n.childNodes ? n.childNodes.length : 0; },
+    collapse: function () { this.collapsed = true; },
+    cloneRange: function () { var r = new Range(); for (var k in this) if (Object.prototype.hasOwnProperty.call(this, k)) r[k] = this[k]; return r; },
+    detach: function () {},
+    deleteContents: function () {},
+    getBoundingClientRect: function () { return new DOMRect(); },
+    getClientRects: function () { return []; },
+    createContextualFragment: function (html) {
+      var t = D.createElement('template');
+      t.innerHTML = html;
+      var f = D.createDocumentFragment();
+      while (t.firstChild) f.appendChild(t.firstChild);
+      return f;
+    },
+    toString: function () { return ''; }
+  });
+  getter(Range.prototype, 'commonAncestorContainer', function () { return this.startContainer; });
+  G.Range = Range;
+  var selection = {
+    rangeCount: 0, isCollapsed: true, type: 'None', anchorNode: null, focusNode: null, anchorOffset: 0, focusOffset: 0,
+    removeAllRanges: function () {}, addRange: function () {}, getRangeAt: function () { return new Range(); },
+    collapse: function () {}, collapseToEnd: function () {}, collapseToStart: function () {}, extend: function () {},
+    selectAllChildren: function () {}, empty: function () {}, containsNode: function () { return false; },
+    toString: function () { return ''; }
+  };
+  var NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024 };
+  G.NodeFilter = NodeFilter;
+  function walker(root, what, filter) {
+    what = what === undefined ? 0xFFFFFFFF : what >>> 0;
+    function accept(n) {
+      if (!(what & (1 << (n.nodeType - 1)))) return 3;
+      if (!filter) return 1;
+      return typeof filter === 'function' ? filter(n) : filter.acceptNode(n);
+    }
+    function next(n, skipKids) {
+      if (!skipKids && n.firstChild) return n.firstChild;
+      while (n && n !== root) {
+        if (n.nextSibling) return n.nextSibling;
+        n = n.parentNode;
+      }
+      return null;
+    }
+    var w = {
+      root: root, whatToShow: what, filter: filter || null, currentNode: root,
+      nextNode: function () {
+        var n = this.currentNode;
+        for (;;) {
+          n = next(n, false);
+          if (!n) return null;
+          var r = accept(n);
+          if (r === 1) { this.currentNode = n; return n; }
+          if (r === 2) { var s = next(n, true); if (!s) return null; n = s; var r2 = accept(n); if (r2 === 1) { this.currentNode = n; return n; } }
+        }
+      },
+      previousNode: function () { return null; },
+      parentNode: function () { var p = this.currentNode.parentNode; if (p && p !== root.parentNode) { this.currentNode = p; return p; } return null; },
+      firstChild: function () { var c = this.currentNode.firstChild; while (c && accept(c) !== 1) c = c.nextSibling; if (c) this.currentNode = c; return c || null; },
+      nextSibling: function () { var c = this.currentNode.nextSibling; while (c && accept(c) !== 1) c = c.nextSibling; if (c) this.currentNode = c; return c || null; },
+      lastChild: function () { var c = this.currentNode.lastChild; while (c && accept(c) !== 1) c = c.previousSibling; if (c) this.currentNode = c; return c || null; },
+      previousSibling: function () { var c = this.currentNode.previousSibling; while (c && accept(c) !== 1) c = c.previousSibling; if (c) this.currentNode = c; return c || null; },
+      referenceNode: root, pointerBeforeReferenceNode: true, detach: function () {}
+    };
+    return w;
+  }
+  var fonts = {
+    status: 'loaded', size: 0, onloading: null, onloadingdone: null, onloadingerror: null,
+    check: function () { return true; },
+    load: function () { return resolved([]); },
+    add: function () {}, delete: function () { return false; }, clear: function () {}, has: function () { return false; },
+    forEach: function () {}, values: function () { return [][G.Symbol.iterator](); },
+    addEventListener: function () {}, removeEventListener: function () {}
+  };
+  fonts.ready = resolved(fonts);
+  function FontFace(family, src, desc) {
+    this.family = family; this.status = 'loaded'; this.style = desc && desc.style || 'normal'; this.weight = desc && desc.weight || 'normal'; this.display = 'auto';
+    this.loaded = resolved(this);
+  }
+  FontFace.prototype.load = function () { return resolved(this); };
+  G.FontFace = FontFace;
+  var DP = G.Document.prototype;
+  methods(DP, {
+    createEvent: function (t) {
+      var name = String(t).replace(/s$/, '');
+      var C = G[name] || (name === 'HTMLEvent' ? Event : null) || (name === 'UIEvent' ? UIEvent : null);
+      if (!C) throw new DOMException("Failed to execute 'createEvent' on 'Document': The provided event type ('" + t + "') is invalid.", 'NotSupportedError');
+      var e = new C('');
+      ev(e).init = false;
+      return e;
+    },
+    createRange: function () { return new Range(); },
+    createTreeWalker: walker,
+    createNodeIterator: function (root, what, filter) { var w = walker(root, what, filter); var first = true; return { nextNode: function () { if (first) { first = false; if (root.nodeType === 1 || root.nodeType === 9) return root; } return w.nextNode(); }, previousNode: function () { return null; }, detach: function () {} }; },
+    getSelection: function () { return selection; },
+    elementFromPoint: function () { return D.body; },
+    elementsFromPoint: function () { return [D.body, D.documentElement]; },
+    caretRangeFromPoint: function () { return null; },
+    exitFullscreen: function () { return resolved(undefined); },
+    exitPointerLock: function () {},
+    hasStorageAccess: function () { return resolved(true); },
+    requestStorageAccess: function () { return resolved(undefined); },
+    getAnimations: function () { return []; },
+    createAttribute: function (n) { return { name: String(n).toLowerCase(), value: '', specified: true }; },
+    createProcessingInstruction: function () { return D.createComment(''); },
+    createCDATASection: function (t) { return D.createTextNode(t); }
+  });
+  var docProps = {
+    defaultView: G, referrer: '', characterSet: 'UTF-8', charset: 'UTF-8', inputEncoding: 'UTF-8',
+    contentType: 'text/html', designMode: 'off', hidden: false, visibilityState: 'visible',
+    fullscreenElement: null, fullscreenEnabled: false, pointerLockElement: null, pictureInPictureElement: null,
+    fonts: fonts, timeline: { currentTime: 0 }, wasDiscarded: false, prerendering: false, xmlVersion: null,
+    implementation: {
+      hasFeature: function () { return true; },
+      createHTMLDocument: function () { throw new DOMException('createHTMLDocument não suportado', 'NotSupportedError'); }
+    }
+  };
+  Object.keys(docProps).forEach(function (k) { var v = docProps[k]; getter(DP, k, function () { return v; }); });
+  getter(DP, 'domain', function () { return location.hostname; });
+  getter(DP, 'lastModified', function () { return new Date().toLocaleString(); });
+  getter(DP, 'scrollingElement', function () { return this.documentElement; });
+  getter(DP, 'dir', function () { var h = this.documentElement; return h ? h.getAttribute('dir') || '' : ''; });
+  getter(DP, 'embeds', function () { return []; });
+  getter(DP, 'plugins', function () { return []; });
+  getter(DP, 'all', function () { return D.getElementsByTagName('*'); });
+
+  // Elementos: stubs que bibliotecas usam para detecção.
+  var ELP = G.Element.prototype;
+  methods(ELP, {
+    animate: function (keyframes, opts) {
+      var el = this;
+      var kf = Array.isArray(keyframes) ? keyframes[keyframes.length - 1] : keyframes;
+      var fill = opts && typeof opts === 'object' ? opts.fill : undefined;
+      var a = Object.create(ETP);
+      a.playState = 'finished'; a.currentTime = 0; a.playbackRate = 1; a.onfinish = null; a.oncancel = null; a.id = '';
+      a.effect = { getComputedTiming: function () { return { progress: 1 }; }, getKeyframes: function () { return [].concat(keyframes || []); }, updateTiming: function () {} };
+      a.cancel = function () {}; a.finish = function () {}; a.play = function () {}; a.pause = function () {}; a.reverse = function () {};
+      a.commitStyles = function () { applyFrame(el, kf); };
+      a.persist = function () {}; a.updatePlaybackRate = function () {};
+      if (kf && (fill === 'forwards' || fill === 'both')) applyFrame(el, kf);
+      a.finished = resolved(a);
+      a.ready = resolved(a);
+      setTimeout(function () { var e = new Event('finish'); if (typeof a.onfinish === 'function') callListener(a.onfinish, a, e); dispatch(a, e); }, 0);
+      return a;
+    },
+    attachInternals: function () { return { setFormValue: function () {}, setValidity: function () {}, states: { add: function () {}, delete: function () {}, has: function () { return false; } } }; },
+    requestFullscreen: function () { return rejected(new TypeError('fullscreen não suportado')); },
+    requestPointerLock: function () {},
+    checkVisibility: function () { return !!N.rect(this); },
+    computedStyleMap: function () { return { get: function () { return null; } }; }
+  });
+  function applyFrame(el, kf) {
+    if (!kf || typeof kf !== 'object' || !el.style) return;
+    for (var k in kf) {
+      if (k === 'offset' || k === 'easing' || k === 'composite') continue;
+      var v = kf[k];
+      if (Array.isArray(v)) v = v[v.length - 1];
+      try { el.style[k] = v; } catch (e) { /* nada */ }
+    }
+  }
+  methods(G.HTMLCanvasElement.prototype, {
+    getContext: function () { return null; },
+    toDataURL: function () { return 'data:,'; },
+    toBlob: function (cb) { setTimeout(function () { cb(null); }, 0); },
+    captureStream: function () { return null; },
+    transferControlToOffscreen: function () { throw new DOMException('não suportado', 'NotSupportedError'); }
+  });
+  methods(G.HTMLMediaElement.prototype, {
+    play: function () { return rejected(new DOMException('play() failed because the user didn\'t interact with the document first.', 'NotAllowedError')); }
+  });
+  methods(G.HTMLDialogElement.prototype, {
+    show: function () { this.setAttribute('open', ''); },
+    showModal: function () { this.setAttribute('open', ''); },
+    close: function (v) { this.removeAttribute('open'); if (v !== undefined) this.returnValue = v; dispatch(this, new Event('close')); }
+  });
+  getter(G.HTMLDialogElement.prototype, 'open', function () { return this.hasAttribute('open'); }, function (v) { if (v) this.setAttribute('open', ''); else this.removeAttribute('open'); });
+  getter(G.HTMLTemplateElement.prototype, 'content', function () {
+    if (this.__content) return this.__content;
+    var f = D.createDocumentFragment();
+    while (this.firstChild) f.appendChild(this.firstChild);
+    def(this, '__content', f);
+    return f;
+  });
+  methods(G.HTMLElement.prototype, {
+    showPopover: function () {}, hidePopover: function () {}, togglePopover: function () { return false; }
+  });
+
+  // ---------------------------------------------------- Intl (mínimo)
+  if (typeof G.Intl !== 'object') {
+    var group = function (s, sep) { return s.replace(/\B(?=(\d{3})+(?!\d))/g, sep); };
+    var NumberFormat = function (loc, o) {
+      o = o || {};
+      this._o = o;
+      this._pt = !loc || /^pt|^de|^es|^it|^fr/.test(String(Array.isArray(loc) ? loc[0] : loc));
+    };
+    NumberFormat.prototype.format = function (n) {
+      var o = this._o;
+      n = Number(n);
+      if (!isFinite(n)) return String(n);
+      var min = o.minimumFractionDigits, max = o.maximumFractionDigits;
+      if (o.style === 'currency') { if (min === undefined) min = 2; if (max === undefined) max = Math.max(2, min); }
+      if (o.style === 'percent') n = n * 100;
+      if (max === undefined) max = Math.max(min || 0, 3);
+      if (min === undefined) min = 0;
+      var s = Math.abs(n).toFixed(max);
+      var parts = s.split('.');
+      var frac = (parts[1] || '').replace(/0+$/, '');
+      while (frac.length < min) frac += '0';
+      var dec = this._pt ? ',' : '.', sep = this._pt ? '.' : ',';
+      var out = (o.useGrouping === false ? parts[0] : group(parts[0], sep)) + (frac ? dec + frac : '');
+      if (o.style === 'currency') {
+        var sym = { BRL: 'R$', USD: this._pt ? 'US$' : '$', EUR: '€', GBP: '£' }[o.currency] || o.currency;
+        out = sym + ' ' + out;
+      } else if (o.style === 'percent') out += this._pt ? '%' : '%';
+      return (n < 0 ? '-' : '') + out;
+    };
+    NumberFormat.prototype.formatToParts = function (n) { return [{ type: 'literal', value: this.format(n) }]; };
+    NumberFormat.prototype.resolvedOptions = function () { return { locale: this._pt ? 'pt-BR' : 'en-US', numberingSystem: 'latn', style: this._o.style || 'decimal' }; };
+    var MONTHS = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
+    var DAYS = ['domingo', 'segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado'];
+    var two = function (x) { return (x < 10 ? '0' : '') + x; };
+    var DateTimeFormat = function (loc, o) { this._o = o || {}; };
+    DateTimeFormat.prototype.format = function (d) {
+      d = d === undefined ? new Date() : new Date(d);
+      var o = this._o;
+      var p = [];
+      if (o.weekday) p.push(o.weekday === 'long' ? DAYS[d.getDay()] : DAYS[d.getDay()].slice(0, 3) + '.');
+      if (o.day || o.month || o.year || (!o.hour && !o.minute && !o.weekday)) {
+        if (o.month === 'long' || o.month === 'short') {
+          var m = o.month === 'long' ? MONTHS[d.getMonth()] : MONTHS[d.getMonth()].slice(0, 3) + '.';
+          p.push([o.day ? (o.day === '2-digit' ? two(d.getDate()) : d.getDate()) : null, m, o.year ? d.getFullYear() : null].filter(function (x) { return x !== null; }).join(' de '));
+        } else {
+          p.push([two(d.getDate()), two(d.getMonth() + 1), d.getFullYear()].join('/'));
+        }
+      }
+      if (o.hour || o.minute) p.push(two(d.getHours()) + ':' + two(d.getMinutes()) + (o.second ? ':' + two(d.getSeconds()) : ''));
+      return p.join(', ');
+    };
+    DateTimeFormat.prototype.formatToParts = function (d) { return [{ type: 'literal', value: this.format(d) }]; };
+    DateTimeFormat.prototype.resolvedOptions = function () { return { locale: 'pt-BR', timeZone: 'America/Sao_Paulo', calendar: 'gregory', numberingSystem: 'latn' }; };
+    var PluralRules = function (loc, o) { this._o = o || {}; };
+    PluralRules.prototype.select = function (n) { return this._o.type === 'ordinal' ? 'other' : (Math.abs(n) < 2 ? 'one' : 'other'); };
+    PluralRules.prototype.resolvedOptions = function () { return { locale: 'pt-BR', pluralCategories: ['one', 'other'] }; };
+    var RelativeTimeFormat = function () {};
+    RelativeTimeFormat.prototype.format = function (v, u) {
+      var n = Math.abs(v);
+      var names = { second: 'segundo', minute: 'minuto', hour: 'hora', day: 'dia', week: 'semana', month: 'mês', year: 'ano' };
+      var w = names[String(u).replace(/s$/, '')] || u;
+      var pl = n === 1 ? w : (w === 'mês' ? 'meses' : w + 's');
+      return v < 0 ? 'há ' + n + ' ' + pl : 'em ' + n + ' ' + pl;
+    };
+    var Collator = function () {};
+    Collator.prototype.compare = function (a, b) { return String(a).localeCompare(String(b)); };
+    G.Intl = {
+      NumberFormat: NumberFormat, DateTimeFormat: DateTimeFormat, PluralRules: PluralRules,
+      RelativeTimeFormat: RelativeTimeFormat, Collator: Collator,
+      getCanonicalLocales: function (l) { return [].concat(l || []); }
+    };
+  }
+
+  // ------------------------------------------- ganchos para o Rust
+  var CLASS_OF = {
+    focus: 'FocusEvent', blur: 'FocusEvent', focusin: 'FocusEvent', focusout: 'FocusEvent',
+    load: 'Event', error: 'Event', pageshow: 'PageTransitionEvent', pagehide: 'PageTransitionEvent'
+  };
+  function trusted(C, type, init) {
+    trustedFlag = true;
+    try { return new C(type, init); } finally { trustedFlag = false; }
+  }
+  return {
+    fire: function (target, type, bubbles, cancelable) {
+      var C = G[CLASS_OF[type]] || Event;
+      return dispatch(target, trusted(C, type, { bubbles: bubbles, cancelable: cancelable }));
+    },
+    // Entrada real do usuário. `kind`: classe do evento; devolve `false` se
+    // o padrão foi cancelado.
+    input: function (kind, target, type, init) {
+      init.view = G;
+      var C = G[kind] || Event;
+      var post = type === 'click' ? preActivate(target) : null;
+      var ok = dispatch(target, trusted(C, type, init));
+      if (post) post(ok);
+      if (ok && type === 'click') activate(target, null, true);
+      if (ok && type === 'mousedown') {
+        var f = closestFocusable(target);
+        if (f && f !== D.activeElement) f.focus();
+        else if (!f && D.activeElement && D.activeElement !== D.body) D.activeElement.blur();
+      }
+      if (ok && type === 'keydown') keyDefault(init);
+      return ok;
+    },
+    moDeliver: function (id, list) {
+      var o = observers[id];
+      if (!o) return;
+      var recs = records(list);
+      callListener(function () { return o._cb.call(o, recs, o); }, o);
+    },
+    afterLayout: runGeo,
+    mediaChanged: mediaChanged,
+    resized: function () { mediaChanged(); dispatch(G, trusted(UIEvent, 'resize', {})); runGeo(); },
+    scrolled: function () { dispatch(D, trusted(Event, 'scroll', { bubbles: true })); runGeo(); },
+    rejection: function (promise, reason) {
+      var e = trusted(G.PromiseRejectionEvent, 'unhandledrejection', { cancelable: true, promise: promise, reason: reason });
+      if (dispatch(G, e)) N.error('Uncaught (in promise) ' + errText(reason));
+    },
+    exception: reportException,
+    errorEvent: errorEvent,
+    storage: function (key, oldV, newV) { dispatch(G, trusted(G.StorageEvent, 'storage', { key: key, oldValue: oldV, newValue: newV, url: N.locHref(), storageArea: G.localStorage })); }
+  };
+
+  function closestFocusable(el) {
+    for (var n = el; n && n.nodeType === 1; n = n.parentNode) {
+      var t = n.localName;
+      if ((t === 'input' || t === 'textarea' || t === 'select' || t === 'button') && !n.disabled) return n;
+      if (t === 'a' && n.hasAttribute('href')) return n;
+      if (n.hasAttribute('tabindex') || n.isContentEditable) return n;
+    }
+    return null;
+  }
+  function keyDefault(init) {
+    var el = D.activeElement;
+    if (!el || (el.localName !== 'input' && el.localName !== 'textarea')) {
+      if (init.key === 'Enter' && el && el.localName === 'a') el.click();
+      return;
+    }
+    var key = init.key;
+    var v = el.value;
+    if (key === 'Enter') {
+      if (el.localName === 'textarea') { el.value = v + '\n'; inputEvent(el, '\n', 'insertLineBreak'); }
+      else if (el.form) submitForm(el.form, null);
+      return;
+    }
+    if (key === 'Backspace') {
+      if (!v) return;
+      el.value = v.slice(0, -1);
+      inputEvent(el, null, 'deleteContentBackward');
+      return;
+    }
+    if (key && key.length === 1 && !init.ctrlKey && !init.metaKey) {
+      el.value = v + key;
+      inputEvent(el, key, 'insertText');
+    }
+  }
+  function inputEvent(el, data, kind) {
+    dispatch(el, trusted(G.InputEvent, 'input', { bubbles: true, composed: true, data: data, inputType: kind }));
+  }
+})

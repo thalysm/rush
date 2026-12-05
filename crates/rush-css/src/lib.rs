@@ -144,7 +144,13 @@ impl MediaFeature {
                 "landscape"
             }),
             "prefers-color-scheme" => kw(if env.dark { "dark" } else { "light" }),
-            "prefers-reduced-motion" => kw("no-preference"),
+            "prefers-reduced-motion" => {
+                if prefers_reduced_motion() {
+                    self.value.is_none() || kw("reduce")
+                } else {
+                    kw("no-preference")
+                }
+            }
             "prefers-contrast" => kw("no-preference"),
             "hover" | "any-hover" => self.value.is_none() || kw("hover"),
             "pointer" | "any-pointer" => self.value.is_none() || kw("fine"),
@@ -182,6 +188,41 @@ pub struct Stylesheet {
     pub imports: Vec<Box<str>>,
     /// Regras `@font-face`, na ordem da folha.
     pub font_faces: Vec<FontFace>,
+    /// Regras `@keyframes` (com ou sem prefixo), na ordem da folha.
+    pub keyframes: Vec<Keyframes>,
+}
+
+/// Um bloco de `@keyframes`: as posições (`0%, 82%`, `from`, `to`) já como
+/// frações de 0 a 1 e as declarações (sem `!important`, que é ignorado).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keyframe {
+    pub offsets: Vec<f32>,
+    pub declarations: Vec<Declaration>,
+}
+
+/// Uma regra `@keyframes nome { ... }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keyframes {
+    pub name: Box<str>,
+    pub frames: Vec<Keyframe>,
+    /// `@media` em volta da regra, se houver.
+    pub media: Option<Arc<Media>>,
+    /// Camada (`@layer`): entre regras de mesmo nome, vence a de camada
+    /// maior e, empatando, a última.
+    pub layer: u32,
+}
+
+/// Preferência do usuário por menos movimento (`prefers-reduced-motion`).
+/// É do processo inteiro, como no sistema operacional; desligada por padrão.
+static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Liga ou desliga `prefers-reduced-motion: reduce` nas media queries.
+pub fn set_prefers_reduced_motion(on: bool) {
+    REDUCED_MOTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn prefers_reduced_motion() -> bool {
+    REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Uma origem de `src` em `@font-face`.
@@ -632,6 +673,13 @@ impl<'a> Parser<'a> {
                                     sheet.font_faces.push(f);
                                 }
                             }
+                            "keyframes" | "-webkit-keyframes" | "-moz-keyframes"
+                            | "-o-keyframes" => {
+                                let body = self.block();
+                                if let Some(k) = keyframes(&prelude, body, ctx) {
+                                    sheet.keyframes.push(k);
+                                }
+                            }
                             _ => {
                                 self.block();
                             }
@@ -776,6 +824,54 @@ fn font_face(body: &[Token], media: Option<Arc<Media>>) -> Option<FontFace> {
         }
     }
     (!f.family.is_empty() && !f.src.is_empty()).then_some(f)
+}
+
+/// Interpreta `@keyframes nome { 0%, 50% { ... } to { ... } }`. Seletores de
+/// quadro inválidos descartam só aquele quadro; sem nome, a regra inteira.
+fn keyframes(prelude: &[Token], body: &[Token], ctx: &Ctx) -> Option<Keyframes> {
+    let name: Box<str> = match trim_ws(prelude) {
+        [Token::Ident(n)] | [Token::Str(n)] => n.clone(),
+        _ => return None,
+    };
+    if name.is_empty() || name.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let mut frames = Vec::new();
+    for it in items(body) {
+        let Item::Block { prelude, body } = it else {
+            continue;
+        };
+        let mut offsets = Vec::new();
+        let mut ok = true;
+        for part in prelude.split(|t| *t == Token::Comma) {
+            match trim_ws(part) {
+                [Token::Percentage(p)] if (0.0..=100.0).contains(p) => offsets.push(p / 100.0),
+                [Token::Ident(k)] if k.eq_ignore_ascii_case("from") => offsets.push(0.0),
+                [Token::Ident(k)] if k.eq_ignore_ascii_case("to") => offsets.push(1.0),
+                _ => ok = false,
+            }
+        }
+        if !ok || offsets.is_empty() {
+            continue;
+        }
+        let declarations: Vec<Declaration> = items(body)
+            .into_iter()
+            .filter_map(|d| match d {
+                Item::Decl(d) => declaration(d).filter(|d| !d.important),
+                Item::Block { .. } => None,
+            })
+            .collect();
+        frames.push(Keyframe {
+            offsets,
+            declarations,
+        });
+    }
+    Some(Keyframes {
+        name,
+        frames,
+        media: ctx.media.clone(),
+        layer: ctx.layer,
+    })
 }
 
 /// Nome de família: uma string ou identificadores separados por espaço.
@@ -1141,6 +1237,58 @@ mod tests {
         assert_eq!(p.weight, Some((700, 700)));
         assert_eq!(p.src.len(), 3);
         assert_eq!(p.src[0], FontSrc::Local("Poppins Italic".into()));
+    }
+
+    #[test]
+    fn keyframes_rules() {
+        let s = parse_stylesheet(
+            "@keyframes spin{to{transform:rotate(360deg)}}\
+             @-webkit-keyframes 'fade' { from { opacity: 0 } 50%, 75% { opacity: .5 !important; color: red } TO { opacity: 1 } }\
+             @media (max-width: 10px) { @keyframes pulse { 50% { opacity: .5 } } }\
+             @layer utilities { @keyframes ping { 75%,to { opacity: 0; transform: scale(2) } bogus { x: y } } }\
+             @keyframes { 0% { opacity: 0 } } p { color: red }",
+        );
+        assert_eq!(s.rules.len(), 1, "regras de estilo seguem depois");
+        assert_eq!(s.keyframes.len(), 4, "sem nome é descartada");
+        let spin = &s.keyframes[0];
+        assert_eq!(&*spin.name, "spin");
+        assert_eq!(spin.frames.len(), 1);
+        assert_eq!(spin.frames[0].offsets, vec![1.0]);
+        assert_eq!(&*spin.frames[0].declarations[0].name, "transform");
+        let fade = &s.keyframes[1];
+        assert_eq!(&*fade.name, "fade");
+        assert_eq!(fade.frames.len(), 3);
+        assert_eq!(fade.frames[1].offsets, vec![0.5, 0.75]);
+        assert_eq!(
+            fade.frames[1].declarations.len(),
+            1,
+            "!important é ignorado em quadros"
+        );
+        assert_eq!(fade.frames[2].offsets, vec![1.0]);
+        assert!(s.keyframes[2].media.is_some());
+        let ping = &s.keyframes[3];
+        assert_ne!(ping.layer, UNLAYERED);
+        assert_eq!(ping.frames.len(), 1, "quadro com seletor inválido some");
+        assert_eq!(ping.frames[0].offsets, vec![0.75, 1.0]);
+    }
+
+    #[test]
+    fn reduced_motion_preference() {
+        let s = parse_stylesheet(
+            "@media (prefers-reduced-motion: reduce) { a { b: c } }\
+             @media (prefers-reduced-motion: no-preference) { a { b: c } }",
+        );
+        let env = MediaEnv {
+            width: 800.0,
+            height: 600.0,
+            dark: false,
+        };
+        let m = |i: usize| s.rules[i].media.as_ref().unwrap().matches(&env);
+        assert!(!m(0) && m(1), "padrão: sem preferência");
+        set_prefers_reduced_motion(true);
+        let (a, b) = (m(0), m(1));
+        set_prefers_reduced_motion(false);
+        assert!(a && !b);
     }
 
     #[test]

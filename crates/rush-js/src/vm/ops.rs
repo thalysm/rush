@@ -1,6 +1,8 @@
 //! Conversões e operadores com a semântica do ECMAScript (ToPrimitive,
 //! ToNumber, ToString, igualdades, `+`, comparação, `instanceof`).
 
+use crate::bigint::BigInt;
+use crate::bytecode::Op;
 use crate::heap::{ObjKind, Object};
 use crate::numconv;
 use crate::string::JsString;
@@ -22,6 +24,7 @@ impl Runtime {
             Value::Bool(b) => b,
             Value::Number(n) => !(n == 0.0 || n.is_nan()),
             Value::String(s) => !self.heap.str(s).is_empty(),
+            Value::BigInt(b) => !self.heap.big(b).is_zero(),
             Value::Symbol(_) | Value::Object(_) => true,
         }
     }
@@ -44,6 +47,7 @@ impl Runtime {
                 ),
                 ObjKind::Native(n) => n.ctor,
                 ObjKind::Bound(b) => self.is_constructor(Value::Object(b.target)),
+                ObjKind::Proxy(p) => p.ctor,
                 _ => false,
             },
             _ => false,
@@ -58,6 +62,7 @@ impl Runtime {
             Value::Number(_) => 3,
             Value::String(_) => 4,
             Value::Symbol(_) => 5,
+            Value::BigInt(_) => 7,
             Value::Object(o) => {
                 if self.heap.obj(o).is_callable() {
                     6
@@ -113,6 +118,9 @@ impl Runtime {
             Value::String(s) => self.string_to_number(s),
             Value::Symbol(_) => {
                 return Err(self.type_error("Cannot convert a Symbol value to a number"))
+            }
+            Value::BigInt(_) => {
+                return Err(self.type_error("Cannot convert a BigInt value to a number"))
             }
             Value::Object(_) => {
                 let p = self.to_primitive(v, Hint::Number)?;
@@ -177,6 +185,10 @@ impl Runtime {
             Value::Symbol(_) => {
                 return Err(self.type_error("Cannot convert a Symbol value to a string"))
             }
+            Value::BigInt(b) => {
+                let s = self.heap.big(b).to_string_radix(10);
+                self.alloc_str(JsString::from_latin1(s.into_bytes()))
+            }
             Value::Object(_) => {
                 let p = self.to_primitive(v, Hint::String)?;
                 return self.to_string(p);
@@ -200,6 +212,7 @@ impl Runtime {
             Value::Number(n) => (self.realm.number_proto, ObjKind::Number(n)),
             Value::String(s) => (self.realm.string_proto, ObjKind::String(s)),
             Value::Symbol(s) => (self.realm.symbol_proto, ObjKind::Symbol(s)),
+            Value::BigInt(b) => (self.realm.bigint_proto, ObjKind::BigInt(b)),
         };
         Ok(self.alloc_obj(Object::new(proto, kind)))
     }
@@ -234,6 +247,9 @@ impl Runtime {
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
             (Value::Symbol(x), Value::Symbol(y)) => x == y,
+            (Value::BigInt(x), Value::BigInt(y)) => {
+                x == y || self.heap.big(x).cmp(self.heap.big(y)) == std::cmp::Ordering::Equal
+            }
             _ => false,
         }
     }
@@ -263,6 +279,16 @@ impl Runtime {
             (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => false,
             (Value::Number(x), Value::String(s)) => x == self.string_to_number(s),
             (Value::String(s), Value::Number(y)) => self.string_to_number(s) == y,
+            (Value::BigInt(x), Value::Number(y)) | (Value::Number(y), Value::BigInt(x)) => {
+                self.heap.big(x).cmp_f64(y) == Some(std::cmp::Ordering::Equal)
+            }
+            (Value::BigInt(x), Value::String(s)) | (Value::String(s), Value::BigInt(x)) => {
+                let t = self.heap.str(s).to_rust();
+                match BigInt::parse_js(&t) {
+                    Some(y) => self.heap.big(x).cmp(&y) == std::cmp::Ordering::Equal,
+                    None => false,
+                }
+            }
             (Value::Bool(x), _) => return self.loose_equals(Value::Number(x as u8 as f64), b),
             (_, Value::Bool(y)) => return self.loose_equals(a, Value::Number(y as u8 as f64)),
             (Value::Object(_), Value::Object(_)) => self.strict_equals(a, b),
@@ -334,6 +360,9 @@ impl Runtime {
             let sb = self.to_string(pb)?;
             return Ok(self.concat_strings(sa, sb));
         }
+        if matches!(pa, Value::BigInt(_)) || matches!(pb, Value::BigInt(_)) {
+            return self.bigint_binop(Op::Add, pa, pb);
+        }
         let x = self.to_number(pa)?;
         let y = self.to_number(pb)?;
         Ok(Value::Number(x + y))
@@ -374,6 +403,9 @@ impl Runtime {
         if let (Value::String(x), Value::String(y)) = (pa, pb) {
             let o = self.heap.str(x).compare(self.heap.str(y));
             return Ok(Some(o == std::cmp::Ordering::Less));
+        }
+        if matches!(pa, Value::BigInt(_)) || matches!(pb, Value::BigInt(_)) {
+            return self.bigint_less(pa, pb);
         }
         let x = self.to_number(pa)?;
         let y = self.to_number(pb)?;
@@ -418,11 +450,224 @@ impl Runtime {
             return Err(self.type_error("Function has non-object prototype in instanceof check"));
         };
         loop {
-            match self.heap.obj(o).proto {
+            let next = if self.is_proxy(o) {
+                self.get_proto_r(o)?
+            } else {
+                self.heap.obj(o).proto
+            };
+            match next {
                 Some(x) if x == p => return Ok(true),
                 Some(x) => o = x,
                 None => return Ok(false),
             }
         }
+    }
+
+    // ------------------------------------------------------------ BigInt
+
+    pub(crate) fn new_bigint(&mut self, b: BigInt) -> Value {
+        let r = Value::BigInt(self.heap.alloc_bigint(b));
+        if self.in_native {
+            self.temp_roots.push(r);
+        }
+        r
+    }
+
+    /// BigInt literal (texto do fonte, sem o `n`).
+    pub(crate) fn bigint_literal(&mut self, s: StrRef) -> JsResult<Value> {
+        let t = self.heap.str(s).to_rust();
+        match BigInt::parse_literal(&t) {
+            Some(b) => Ok(self.new_bigint(b)),
+            None => Err(self.syntax_error(&format!("Invalid BigInt literal {t}"))),
+        }
+    }
+
+    /// ToNumeric: `Number` ou `BigInt`.
+    pub(crate) fn to_numeric(&mut self, v: Value) -> JsResult<Value> {
+        let p = match v {
+            Value::Number(_) | Value::BigInt(_) => return Ok(v),
+            Value::Object(_) => self.to_primitive(v, Hint::Number)?,
+            _ => v,
+        };
+        if let Value::BigInt(_) = p {
+            return Ok(p);
+        }
+        Ok(Value::Number(self.to_number(p)?))
+    }
+
+    /// ToBigInt.
+    pub(crate) fn to_bigint(&mut self, v: Value) -> JsResult<BigInt> {
+        let p = self.to_primitive(v, Hint::Number)?;
+        match p {
+            Value::BigInt(b) => Ok(self.heap.big(b).clone()),
+            Value::Bool(b) => Ok(BigInt::from_i64(b as i64)),
+            Value::String(s) => {
+                let t = self.heap.str(s).to_rust();
+                match BigInt::parse_js(&t) {
+                    Some(b) => Ok(b),
+                    None => Err(self.syntax_error(&format!("Cannot convert {t} to a BigInt"))),
+                }
+            }
+            Value::Number(n) => Err(self.type_error(&format!(
+                "Cannot convert {} to a BigInt",
+                numconv::number_to_string(n)
+            ))),
+            Value::Symbol(_) => Err(self.type_error("Cannot convert a Symbol value to a BigInt")),
+            _ => {
+                let d = crate::builtins::console::inspect(self, p);
+                Err(self.type_error(&format!("Cannot convert {d} to a BigInt")))
+            }
+        }
+    }
+
+    /// Caminho lento dos operadores aritméticos e de bits (`-`, `*`, `<<`...):
+    /// ToNumeric nos dois lados, com BigInt.
+    pub(crate) fn arith_slow(&mut self, op: Op, a: Value, b: Value) -> JsResult<Value> {
+        let mark = self.temp_roots.len();
+        let r = (|| {
+            let x = self.to_numeric(a)?;
+            self.temp_roots.push(x);
+            let y = self.to_numeric(b)?;
+            self.temp_roots.push(y);
+            match (x, y) {
+                (Value::Number(x), Value::Number(y)) => Ok(Value::Number(num_op(op, x, y))),
+                _ => self.bigint_binop(op, x, y),
+            }
+        })();
+        self.temp_roots.truncate(mark);
+        r
+    }
+
+    /// Operador binário com dois BigInt (TypeError se misturar tipos).
+    pub(crate) fn bigint_binop(&mut self, op: Op, x: Value, y: Value) -> JsResult<Value> {
+        let (Value::BigInt(a), Value::BigInt(b)) = (x, y) else {
+            return Err(
+                self.type_error("Cannot mix BigInt and other types, use explicit conversions")
+            );
+        };
+        let (a, b) = (self.heap.big(a), self.heap.big(b));
+        let r = match op {
+            Op::Add => a.add(b),
+            Op::Sub => a.sub(b),
+            Op::Mul => a.mul(b),
+            Op::Div => match a.div(b) {
+                Some(r) => r,
+                None => return Err(self.range_error("Division by zero")),
+            },
+            Op::Rem => match a.rem(b) {
+                Some(r) => r,
+                None => return Err(self.range_error("Division by zero")),
+            },
+            Op::Exp => {
+                if b.is_negative() {
+                    return Err(self.range_error("Exponent must be non-negative"));
+                }
+                match a.pow(b) {
+                    Some(r) => r,
+                    None => return Err(self.range_error("Maximum BigInt size exceeded")),
+                }
+            }
+            Op::BitAnd => a.and(b),
+            Op::BitOr => a.or(b),
+            Op::BitXor => a.xor(b),
+            Op::Shl | Op::Shr => {
+                let n = b
+                    .to_i64()
+                    .unwrap_or(if b.is_negative() { i64::MIN } else { i64::MAX });
+                let n = if op == Op::Shr { n.saturating_neg() } else { n };
+                if n >= 0 {
+                    match a.shl(n) {
+                        Some(r) => r,
+                        None => return Err(self.range_error("Maximum BigInt size exceeded")),
+                    }
+                } else {
+                    a.shr(n.saturating_neg())
+                }
+            }
+            Op::UShr => {
+                return Err(self.type_error("BigInts have no unsigned right shift, use >> instead"))
+            }
+            _ => return Err(self.type_error("Invalid BigInt operation")),
+        };
+        Ok(self.new_bigint(r))
+    }
+
+    /// `a < b` com pelo menos um BigInt (primitivos).
+    fn bigint_less(&mut self, a: Value, b: Value) -> JsResult<Option<bool>> {
+        use std::cmp::Ordering;
+        let big_of = |rt: &mut Runtime, v: Value| -> Option<BigInt> {
+            match v {
+                Value::BigInt(x) => Some(rt.heap.big(x).clone()),
+                Value::String(s) => BigInt::parse_js(&rt.heap.str(s).to_rust()),
+                _ => None,
+            }
+        };
+        let ord = match (a, b) {
+            (Value::BigInt(x), Value::BigInt(y)) => Some(self.heap.big(x).cmp(self.heap.big(y))),
+            (Value::BigInt(x), Value::String(_)) => {
+                let Some(y) = big_of(self, b) else {
+                    return Ok(None);
+                };
+                Some(self.heap.big(x).cmp(&y))
+            }
+            (Value::String(_), Value::BigInt(y)) => {
+                let Some(x) = big_of(self, a) else {
+                    return Ok(None);
+                };
+                Some(x.cmp(self.heap.big(y)))
+            }
+            (Value::BigInt(x), _) => {
+                let n = self.to_number(b)?;
+                self.heap.big(x).cmp_f64(n)
+            }
+            (_, Value::BigInt(y)) => {
+                let n = self.to_number(a)?;
+                self.heap.big(y).cmp_f64(n).map(Ordering::reverse)
+            }
+            _ => None,
+        };
+        Ok(ord.map(|o| o == Ordering::Less))
+    }
+
+    /// Operador unário numérico com BigInt: `-`, `~`, `++`, `--`.
+    pub(crate) fn numeric_unary(&mut self, op: Op, v: Value) -> JsResult<Value> {
+        let n = self.to_numeric(v)?;
+        match n {
+            Value::Number(x) => Ok(Value::Number(match op {
+                Op::Neg => -x,
+                Op::BitNot => !numconv::to_int32(x) as f64,
+                Op::Inc | Op::IncReg(_) => x + 1.0,
+                _ => x - 1.0,
+            })),
+            Value::BigInt(b) => {
+                let b = self.heap.big(b);
+                let r = match op {
+                    Op::Neg => b.neg(),
+                    Op::BitNot => b.not(),
+                    Op::Inc | Op::IncReg(_) => b.add(&BigInt::from_i64(1)),
+                    _ => b.sub(&BigInt::from_i64(1)),
+                };
+                Ok(self.new_bigint(r))
+            }
+            _ => Ok(n),
+        }
+    }
+}
+
+/// Operadores numéricos (`Number`) por instrução.
+pub(crate) fn num_op(op: Op, x: f64, y: f64) -> f64 {
+    match op {
+        Op::Sub => x - y,
+        Op::Mul => x * y,
+        Op::Div => x / y,
+        Op::Rem => x % y,
+        Op::Exp => crate::vm::interp::js_pow(x, y),
+        Op::Shl => numconv::to_int32(x).wrapping_shl(numconv::to_uint32(y) & 31) as f64,
+        Op::Shr => (numconv::to_int32(x) >> (numconv::to_uint32(y) & 31)) as f64,
+        Op::UShr => (numconv::to_uint32(x) >> (numconv::to_uint32(y) & 31)) as f64,
+        Op::BitAnd => (numconv::to_int32(x) & numconv::to_int32(y)) as f64,
+        Op::BitOr => (numconv::to_int32(x) | numconv::to_int32(y)) as f64,
+        Op::BitXor => (numconv::to_int32(x) ^ numconv::to_int32(y)) as f64,
+        _ => x + y,
     }
 }

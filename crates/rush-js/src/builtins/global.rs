@@ -19,6 +19,65 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, g, "encodeURI", encode_uri, 1);
     method(rt, g, "decodeURIComponent", decode_uri_component, 1);
     method(rt, g, "decodeURI", decode_uri, 1);
+    method(rt, g, "escape", escape, 1);
+    method(rt, g, "unescape", unescape, 1);
+}
+
+/// `escape` (Annex B): `%XX` para Latin-1 e `%uXXXX` para o resto.
+fn escape(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    let s = rt.to_string(arg(args, 0))?;
+    let units = rt.heap.str(s).to_units();
+    let mut out = String::with_capacity(units.len());
+    for c in units {
+        let keep =
+            c < 0x80 && ((c as u8).is_ascii_alphanumeric() || b"@*_+-./".contains(&(c as u8)));
+        if keep {
+            out.push(c as u8 as char);
+        } else if c < 0x100 {
+            out.push_str(&format!("%{c:02X}"));
+        } else {
+            out.push_str(&format!("%u{c:04X}"));
+        }
+    }
+    Ok(rt.str_value(&out))
+}
+
+/// `unescape` (Annex B): desfaz `%XX` e `%uXXXX`.
+fn unescape(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    let s = rt.to_string(arg(args, 0))?;
+    let u = rt.heap.str(s).to_units();
+    let hex = |cs: &[u16]| -> Option<u16> {
+        let mut v = 0u16;
+        for &c in cs {
+            let d = char::from_u32(c as u32)?.to_digit(16)?;
+            v = v * 16 + d as u16;
+        }
+        Some(v)
+    };
+    let mut out = Vec::with_capacity(u.len());
+    let mut i = 0;
+    while i < u.len() {
+        let c = u[i];
+        if c == b'%' as u16 {
+            if i + 6 <= u.len() && u[i + 1] == b'u' as u16 {
+                if let Some(v) = hex(&u[i + 2..i + 6]) {
+                    out.push(v);
+                    i += 6;
+                    continue;
+                }
+            }
+            if i + 3 <= u.len() {
+                if let Some(v) = hex(&u[i + 1..i + 3]) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    Ok(rt.units_value(out))
 }
 
 fn is_nan(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {

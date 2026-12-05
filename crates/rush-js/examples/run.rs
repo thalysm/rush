@@ -65,6 +65,15 @@ fn real_main() -> i32 {
     let before = rt.heap_bytes();
     rt.gc();
     let st = rt.heap_stats();
+    if std::env::var("RUSH_BREAKDOWN").is_ok() {
+        for (k, v) in rt.heap_breakdown() {
+            if k.starts_with('(') {
+                eprintln!("   {k:<28} {v:>8}");
+            } else {
+                eprintln!("   {k:<28} {:>8} KiB", v / 1024);
+            }
+        }
+    }
     eprintln!(
         "-- init {:.2?}, execução {:.2?}, heap {} KiB (após GC {} KiB: {} objetos, {} strings, {} coletas)",
         t_init,

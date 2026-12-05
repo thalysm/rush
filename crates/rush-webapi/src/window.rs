@@ -1,0 +1,1051 @@
+//! Nativas do objeto global: timers, `requestAnimationFrame`, base64,
+//! codificação de texto, URL, `localStorage`, `matchMedia`, rede, `crypto`
+//! e o necessário para o prelúdio montar `location`, `history` e cia.
+
+use std::cmp::Reverse;
+
+use rush_css::{MediaEnv, Stylesheet};
+use rush_dom::NodeId;
+use rush_js::embed as E;
+use rush_js::{Runtime, Value};
+
+use crate::dom::{arg, js_str, num_arg, rt_bool, str_arg, to_str, R};
+use crate::state::{with, NavRequest, Purpose, State, Timer};
+use crate::url::{self, Url};
+use crate::wrap::{node_of, wrap_opt};
+
+// ------------------------------------------------------------------ timers
+
+/// Atraso mínimo para timers aninhados (como o Chrome, a partir do 5º nível).
+const NESTED_MIN_MS: f64 = 4.0;
+
+fn add_timer(rt: &mut Runtime, args: &[Value], repeat: bool) -> R {
+    let mut cb = arg(args, 0);
+    if !E::is_callable(rt, cb) {
+        // `setTimeout("código", ms)`: avalia o texto no escopo global.
+        let src = to_str(rt, cb)?;
+        let f = rt.get(rt.global(), "Function").map_err(|e| e.value)?;
+        let s = rt.new_string(&src);
+        cb = rt.construct(f, &[s]).map_err(|e| e.value)?;
+    }
+    let ms = match arg(args, 1) {
+        Value::Undefined => 0.0,
+        v => rt.to_f64(v).map_err(|e| e.value)?,
+    };
+    let ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+    let callback = rt.root(cb);
+    let extra: Vec<_> = args.iter().skip(2).map(|&v| rt.root(v)).collect();
+    let id = with(|s| {
+        let t = &mut s.timers;
+        let nesting = t.nesting + 1;
+        let delay = if nesting > 5 {
+            ms.max(NESTED_MIN_MS)
+        } else {
+            ms
+        };
+        t.next_id += 1;
+        let id = t.next_id;
+        t.seq += 1;
+        let due = s.now() + delay;
+        let t = &mut s.timers;
+        t.heap.push(Reverse(((due * 1000.0) as u64, t.seq, id)));
+        t.map.insert(
+            id,
+            Timer {
+                callback,
+                args: extra,
+                interval: repeat.then_some(delay),
+                nesting,
+            },
+        );
+        id
+    });
+    Ok(Value::Number(id as f64))
+}
+
+fn set_timeout(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    add_timer(rt, args, false)
+}
+
+fn set_interval(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    add_timer(rt, args, true)
+}
+
+fn clear_timer(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = match arg(args, 0) {
+        Value::Number(n) => n as u32,
+        _ => return Ok(Value::Undefined),
+    };
+    if let Some(t) = with(|s| s.timers.map.remove(&id)) {
+        rt.unroot(t.callback);
+        for a in t.args {
+            rt.unroot(a);
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn request_animation_frame(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let cb = arg(args, 0);
+    if !E::is_callable(rt, cb) {
+        return Err(rt.type_error(
+            "Failed to execute 'requestAnimationFrame': parameter 1 is not of type 'Function'.",
+        ));
+    }
+    let r = rt.root(cb);
+    let id = with(|s| {
+        let id = s.raf_next;
+        s.raf_next += 1;
+        s.raf.push((id, r));
+        id
+    });
+    Ok(Value::Number(id as f64))
+}
+
+fn cancel_animation_frame(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = num_arg(rt, args, 0)? as u32;
+    let removed = with(|s| {
+        let i = s.raf.iter().position(|(k, _)| *k == id)?;
+        Some(s.raf.remove(i).1)
+    });
+    if let Some(r) = removed {
+        rt.unroot(r);
+    }
+    Ok(Value::Undefined)
+}
+
+fn request_idle_callback(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let cb = arg(args, 0);
+    if !E::is_callable(rt, cb) {
+        return Err(rt.type_error("parameter 1 is not of type 'Function'."));
+    }
+    let r = rt.root(cb);
+    let id = with(|s| {
+        let id = s.raf_next;
+        s.raf_next += 1;
+        s.idle.push((id, r));
+        id
+    });
+    Ok(Value::Number(id as f64))
+}
+
+fn cancel_idle_callback(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = num_arg(rt, args, 0)? as u32;
+    let removed = with(|s| {
+        let i = s.idle.iter().position(|(k, _)| *k == id)?;
+        Some(s.idle.remove(i).1)
+    });
+    if let Some(r) = removed {
+        rt.unroot(r);
+    }
+    Ok(Value::Undefined)
+}
+
+fn queue_microtask(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let cb = arg(args, 0);
+    if !E::is_callable(rt, cb) {
+        return Err(rt.type_error(
+            "Failed to execute 'queueMicrotask': parameter 1 is not of type 'Function'.",
+        ));
+    }
+    rt.queue_microtask(cb);
+    Ok(Value::Undefined)
+}
+
+fn now(_: &mut Runtime, _: Value, _: &[Value]) -> R {
+    Ok(Value::Number(with(|s| s.now())))
+}
+
+// ------------------------------------------------------------------ base64
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Decodifica base64 "perdoando" espaços (como `atob`). `None` se inválido.
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() % 4 == 0 {
+        while clean.last() == Some(&b'=') {
+            clean.pop();
+        }
+    }
+    if clean.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for b in clean {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn btoa(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let v = arg(args, 0);
+    let s = rt.to_rust_string(v).map_err(|e| e.value)?;
+    let mut bytes = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        if c as u32 > 255 {
+            return Err(crate::dom::dom_err(
+                rt,
+                "InvalidCharacterError",
+                "Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range.",
+            ));
+        }
+        bytes.push(c as u8);
+    }
+    Ok(js_str(rt, &base64_encode(&bytes)))
+}
+
+fn atob(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let s = str_arg(rt, args, 0)?;
+    match base64_decode(&s) {
+        Some(b) => {
+            let t: String = b.iter().map(|&c| c as char).collect();
+            Ok(js_str(rt, &t))
+        }
+        None => Err(crate::dom::dom_err(
+            rt,
+            "InvalidCharacterError",
+            "Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.",
+        )),
+    }
+}
+
+// ------------------------------------------------------------------- texto
+
+/// Bytes de um array/typed array JS (cada item & 0xff).
+pub(crate) fn bytes_of(rt: &mut Runtime, v: Value) -> Result<Vec<u8>, Value> {
+    if !v.is_object() {
+        return Ok(Vec::new());
+    }
+    // ArrayBuffer: lê por uma visão de bytes, se existir.
+    let len = rt.get(v, "length").map_err(|e| e.value)?;
+    let (src, len) = if len.is_undefined() {
+        let bl = rt.get(v, "byteLength").map_err(|e| e.value)?;
+        let g = rt.global();
+        let u8c = rt.get(g, "Uint8Array").map_err(|e| e.value)?;
+        if bl.is_undefined() || !E::is_callable(rt, u8c) {
+            return Ok(Vec::new());
+        }
+        let view = rt.construct(u8c, &[v]).map_err(|e| e.value)?;
+        (view, rt.to_f64(bl).map_err(|e| e.value)?)
+    } else {
+        (v, rt.to_f64(len).map_err(|e| e.value)?)
+    };
+    let n = if len.is_finite() {
+        len.max(0.0) as u32
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let x = rt.get_index(src, i).map_err(|e| e.value)?;
+        out.push(rt.to_f64(x).map_err(|e| e.value)? as i64 as u8);
+    }
+    Ok(out)
+}
+
+/// Array JS de números (o prelúdio converte para `Uint8Array`).
+pub(crate) fn bytes_value(rt: &mut Runtime, b: &[u8]) -> Value {
+    let vals: Vec<Value> = b.iter().map(|&x| Value::Number(x as f64)).collect();
+    rt.new_array(&vals)
+}
+
+fn text_encode(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let v = arg(args, 0);
+    let s = if v.is_undefined() {
+        String::new()
+    } else {
+        rt.to_rust_string(v).map_err(|e| e.value)?
+    };
+    Ok(bytes_value(rt, s.as_bytes()))
+}
+
+fn text_decode(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let b = bytes_of(rt, arg(args, 0))?;
+    let label = match arg(args, 1) {
+        Value::Undefined => String::new(),
+        v => rt
+            .to_rust_string(v)
+            .map_err(|e| e.value)?
+            .to_ascii_lowercase(),
+    };
+    let s = match label.as_str() {
+        "latin1" | "iso-8859-1" | "windows-1252" | "ascii" | "us-ascii" => {
+            b.iter().map(|&c| rush_html::cp1252(c)).collect()
+        }
+        "utf-16le" | "utf-16" => {
+            let u: Vec<u16> = b
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&u)
+        }
+        _ => {
+            let b = b.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&b);
+            String::from_utf8_lossy(b).into_owned()
+        }
+    };
+    Ok(js_str(rt, &s))
+}
+
+/// Quantos bytes do fim de `b` são um caractere UTF-8 incompleto (para o
+/// `TextDecoder` com `stream: true`).
+fn utf8_tail(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let b = bytes_of(rt, arg(args, 0))?;
+    let n = b.len();
+    let mut cut = 0;
+    for back in 1..=3.min(n) {
+        let c = b[n - back];
+        if c & 0xc0 == 0x80 {
+            continue;
+        }
+        let need = if c >= 0xf0 {
+            4
+        } else if c >= 0xe0 {
+            3
+        } else if c >= 0xc0 {
+            2
+        } else {
+            1
+        };
+        if need > back {
+            cut = back;
+        }
+        break;
+    }
+    Ok(Value::Number(cut as f64))
+}
+
+// --------------------------------------------------------------------- URL
+
+fn url_parts(rt: &mut Runtime, u: &Url) -> Value {
+    let parts = [
+        u.href(),
+        u.protocol(),
+        u.username.clone(),
+        u.password.clone(),
+        u.host_port(),
+        u.hostname(),
+        u.port_str(),
+        u.pathname(),
+        u.search(),
+        u.hash(),
+        u.origin(),
+    ];
+    let vals: Vec<Value> = parts.iter().map(|p| rt.new_string(p)).collect();
+    rt.new_array(&vals)
+}
+
+/// `N.urlParse(input, base?)` → `[href, protocol, username, password, host,
+/// hostname, port, pathname, search, hash, origin]` ou `null`.
+fn url_parse(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let input = str_arg(rt, args, 0)?;
+    let base = match arg(args, 1) {
+        Value::Undefined | Value::Null => None,
+        v => Some(to_str(rt, v)?),
+    };
+    let base = match base {
+        Some(b) => match Url::parse(&b) {
+            Some(u) => Some(u),
+            None => return Ok(Value::Null),
+        },
+        None => None,
+    };
+    match url::Url::parse_with(&input, base.as_ref()) {
+        Some(u) => Ok(url_parts(rt, &u)),
+        None => Ok(Value::Null),
+    }
+}
+
+/// `N.urlSet(href, parte, valor)` → partes novas (ou `null`).
+fn url_set(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let href = str_arg(rt, args, 0)?;
+    let part = str_arg(rt, args, 1)?;
+    let value = str_arg(rt, args, 2)?;
+    let Some(mut u) = Url::parse(&href) else {
+        return Ok(Value::Null);
+    };
+    if part == "href" {
+        return match Url::parse(&value) {
+            Some(n) => Ok(url_parts(rt, &n)),
+            None => Err(rt.type_error(&format!(
+                "Failed to set the 'href' property on 'URL': Invalid URL '{value}'"
+            ))),
+        };
+    }
+    u.set(&part, &value);
+    Ok(url_parts(rt, &u))
+}
+
+/// `N.formParse(texto)` → `[k1, v1, k2, v2, ...]`.
+fn form_parse(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let s = str_arg(rt, args, 0)?;
+    let s = s.strip_prefix('?').unwrap_or(&s);
+    let mut vals = Vec::new();
+    for (k, v) in url::parse_form(s) {
+        vals.push(rt.new_string(&k));
+        vals.push(rt.new_string(&v));
+    }
+    Ok(rt.new_array(&vals))
+}
+
+/// `N.formSerialize([k1, v1, ...])` → `k1=v1&...`.
+fn form_serialize(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let items = E::array_values(rt, arg(args, 0));
+    let mut out = String::new();
+    for pair in items.chunks(2) {
+        let k = to_str(rt, pair[0])?;
+        let v = match pair.get(1) {
+            Some(&v) => to_str(rt, v)?,
+            None => String::new(),
+        };
+        if !out.is_empty() {
+            out.push('&');
+        }
+        out.push_str(&url::form_encode(&k));
+        out.push('=');
+        out.push_str(&url::form_encode(&v));
+    }
+    Ok(js_str(rt, &out))
+}
+
+// ---------------------------------------------------------------- location
+
+fn loc_href(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    let h = with(|s| s.url.href());
+    Ok(js_str(rt, &h))
+}
+
+/// `N.navigate(url, replace)`: pede ao embutidor para navegar. Só o
+/// fragmento mudando vira `hashchange` (o prelúdio cuida).
+fn navigate(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let target = str_arg(rt, args, 0)?;
+    let replace = rt_bool(rt, arg(args, 1));
+    let abs = with(|s| Url::parse_with(&target, Some(&s.url)));
+    let Some(abs) = abs else {
+        return Err(crate::dom::dom_err(
+            rt,
+            "SyntaxError",
+            &format!("'{target}' is not a valid URL."),
+        ));
+    };
+    let href = abs.href();
+    with(|s| {
+        s.log(&format!("[js] navegação pedida: {href}"));
+        s.nav_requests.push(NavRequest::Load {
+            url: href.clone(),
+            replace,
+        });
+    });
+    Ok(js_str(rt, &href))
+}
+
+fn reload(_: &mut Runtime, _: Value, _: &[Value]) -> R {
+    with(|s| s.nav_requests.push(NavRequest::Reload));
+    Ok(Value::Undefined)
+}
+
+/// `N.setUrl(url)` (history.pushState/replaceState e mudança de hash):
+/// troca a URL do documento sem navegar. Exige a mesma origem.
+fn set_url(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let target = str_arg(rt, args, 0)?;
+    let r = with(|s| {
+        let u = Url::parse_with(&target, Some(&s.url))?;
+        if u.origin() != s.url.origin() {
+            return Some(Err(u.href()));
+        }
+        s.url = u;
+        s.url_changed = true;
+        Some(Ok(s.url.href()))
+    });
+    match r {
+        Some(Ok(h)) => Ok(js_str(rt, &h)),
+        Some(Err(h)) => Err(crate::dom::dom_err(
+            rt,
+            "SecurityError",
+            &format!("A history state object with URL '{h}' cannot be created in a document with a different origin."),
+        )),
+        None => Err(crate::dom::dom_err(rt, "SyntaxError", "Invalid URL")),
+    }
+}
+
+// ----------------------------------------------------------------- storage
+
+fn store(s: &mut State, kind: u32) -> &mut Vec<(String, String)> {
+    if kind == 0 {
+        &mut s.local_storage
+    } else {
+        &mut s.session_storage
+    }
+}
+
+fn kind_arg(rt: &mut Runtime, args: &[Value]) -> Result<u32, Value> {
+    Ok(num_arg(rt, args, 0)? as u32)
+}
+
+fn storage_get(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let kind = kind_arg(rt, args)?;
+    let key = str_arg(rt, args, 1)?;
+    let v = with(|s| {
+        store(s, kind)
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    });
+    Ok(match v {
+        Some(v) => js_str(rt, &v),
+        None => Value::Null,
+    })
+}
+
+/// Teto por origem, como os navegadores (≈5 MB de texto).
+const STORAGE_QUOTA: usize = 5 * 1024 * 1024;
+
+fn storage_set(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let kind = kind_arg(rt, args)?;
+    let key = str_arg(rt, args, 1)?;
+    let val = str_arg(rt, args, 2)?;
+    let ok = with(|s| {
+        let st = store(s, kind);
+        let used: usize = st
+            .iter()
+            .filter(|(k, _)| *k != key)
+            .map(|(k, v)| k.len() + v.len())
+            .sum();
+        if used + key.len() + val.len() > STORAGE_QUOTA {
+            return false;
+        }
+        match st.iter_mut().find(|(k, _)| *k == key) {
+            Some(e) => e.1 = val,
+            None => st.push((key, val)),
+        }
+        if kind == 0 {
+            s.storage_dirty = true;
+        }
+        true
+    });
+    if !ok {
+        return Err(crate::dom::dom_err(
+            rt,
+            "QuotaExceededError",
+            "Failed to execute 'setItem' on 'Storage': Setting the value exceeded the quota.",
+        ));
+    }
+    Ok(Value::Undefined)
+}
+
+fn storage_remove(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let kind = kind_arg(rt, args)?;
+    let key = str_arg(rt, args, 1)?;
+    with(|s| {
+        store(s, kind).retain(|(k, _)| *k != key);
+        if kind == 0 {
+            s.storage_dirty = true;
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+fn storage_clear(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let kind = kind_arg(rt, args)?;
+    with(|s| {
+        store(s, kind).clear();
+        if kind == 0 {
+            s.storage_dirty = true;
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+fn storage_key(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let kind = kind_arg(rt, args)?;
+    let i = num_arg(rt, args, 1)?;
+    let k = with(|s| {
+        if i < 0.0 {
+            return None;
+        }
+        store(s, kind).get(i as usize).map(|(k, _)| k.clone())
+    });
+    Ok(match k {
+        Some(k) => js_str(rt, &k),
+        None => Value::Null,
+    })
+}
+
+fn storage_len(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let kind = kind_arg(rt, args)?;
+    Ok(Value::Number(with(|s| store(s, kind).len()) as f64))
+}
+
+// ------------------------------------------------------------- matchMedia
+
+/// Analisa uma media query com o próprio `rush-css` (envolvendo-a numa
+/// regra `@media`).
+fn media_of(q: &str) -> Option<std::sync::Arc<rush_css::Media>> {
+    let sheet: Stylesheet = rush_css::parse_stylesheet(&format!("@media {q} {{ a {{ b: c }} }}"));
+    sheet.rules.first().and_then(|r| r.media.clone())
+}
+
+pub(crate) fn media_matches(s: &State, q: &str) -> bool {
+    let q = q.trim();
+    if q.is_empty() || q.eq_ignore_ascii_case("all") || q.eq_ignore_ascii_case("screen") {
+        return true;
+    }
+    let env = MediaEnv {
+        width: s.viewport.0,
+        height: s.viewport.1,
+        dark: s.dark,
+    };
+    match media_of(q) {
+        Some(m) => m.matches(&env),
+        None => false,
+    }
+}
+
+fn match_media(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let q = str_arg(rt, args, 0)?;
+    Ok(Value::Bool(with(|s| media_matches(s, &q))))
+}
+
+// ------------------------------------------------------------------- rede
+
+/// `N.fetch(url, método, [k, v, ...], corpo, "modo credenciais redirect
+/// cache", callback)` → id do pedido. Busca pela porta do motor numa thread
+/// de rede; `callback(erro, status, statusText, urlFinal, cabeçalhos,
+/// idDoCorpo, redirecionado, tipo)` roda como tarefa (`cabeçalhos` no
+/// formato de `getAllResponseHeaders`). O corpo é texto (UTF-8) ou bytes.
+fn fetch(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    use rush_engine::{CacheMode, Credentials, Destination, RedirectMode, Request, RequestMode};
+    let target = str_arg(rt, args, 0)?;
+    let method = match arg(args, 1) {
+        Value::Undefined | Value::Null => "GET".to_string(),
+        v => to_str(rt, v)?,
+    };
+    let cb = arg(args, 5);
+    if !E::is_callable(rt, cb) {
+        return Err(rt.type_error("fetch: callback"));
+    }
+    let doc = with(|s| s.url.clone());
+    let Some(abs) = Url::parse_with(&target, Some(&doc)).map(|u| u.href()) else {
+        return Err(rt.type_error(&format!(
+            "Failed to execute 'fetch' on 'Window': Failed to parse URL from {target}"
+        )));
+    };
+    let mut req = Request::new(&method, &abs);
+    // Métodos padronizados vão em maiúsculas; os outros, como vieram.
+    if !matches!(
+        req.method.as_str(),
+        "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH"
+    ) {
+        req.method = method.clone();
+    }
+    if matches!(req.method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+        return Err(rt.type_error(&format!(
+            "Failed to execute 'fetch' on 'Window': '{method}' HTTP method is unsupported."
+        )));
+    }
+    let hv = arg(args, 2);
+    if hv.is_object() {
+        let items = E::array_values(rt, hv);
+        for pair in items.chunks(2) {
+            let k = to_str(rt, pair[0])?;
+            let v = match pair.get(1) {
+                Some(&v) => to_str(rt, v)?,
+                None => String::new(),
+            };
+            if !rush_engine::forbidden_request_header(&k) {
+                req.headers.push((k, v));
+            }
+        }
+    }
+    let body = arg(args, 3);
+    if !matches!(body, Value::Undefined | Value::Null) {
+        if req.method == "GET" || req.method == "HEAD" {
+            return Err(rt.type_error(
+                "Failed to execute 'fetch' on 'Window': Request with GET/HEAD method cannot have body.",
+            ));
+        }
+        req.body = Some(if body.is_object() {
+            bytes_of(rt, body)?
+        } else {
+            to_str(rt, body)?.into_bytes()
+        });
+    }
+    let opts = match arg(args, 4) {
+        Value::Undefined | Value::Null => String::new(),
+        v => to_str(rt, v)?,
+    };
+    let mut o = opts.split(' ');
+    req.mode = match o.next().unwrap_or("") {
+        "no-cors" => RequestMode::NoCors,
+        "same-origin" => RequestMode::SameOrigin,
+        "navigate" => RequestMode::Navigate,
+        _ => RequestMode::Cors,
+    };
+    req.credentials = match o.next().unwrap_or("") {
+        "omit" => Credentials::Omit,
+        "include" => Credentials::Include,
+        _ => Credentials::SameOrigin,
+    };
+    req.redirect = match o.next().unwrap_or("") {
+        "error" => RedirectMode::Error,
+        "manual" => RedirectMode::Manual,
+        _ => RedirectMode::Follow,
+    };
+    req.cache = match o.next().unwrap_or("") {
+        "no-store" => CacheMode::NoStore,
+        "reload" => CacheMode::Reload,
+        "no-cache" => CacheMode::NoCache,
+        "force-cache" => CacheMode::ForceCache,
+        "only-if-cached" => CacheMode::OnlyIfCached,
+        _ => CacheMode::Default,
+    };
+    let sync = o.next() == Some("sync");
+    req.destination = Destination::Fetch;
+    let doc_href = doc.href();
+    req.origin = rush_engine::origin_of(&doc_href);
+    req.referrer = Some(doc_href);
+    let r = rt.root(cb);
+    let id = with(|s| {
+        s.stats.fetches += 1;
+        s.send(req, crate::net::PRIO_HIGH, Purpose::Callback(r))
+    });
+    if sync {
+        fetch_wait(rt, id, r);
+    }
+    Ok(Value::Number(id as f64))
+}
+
+/// XHR síncrono: espera o pedido `id` (as outras respostas seguem o
+/// caminho normal) e chama o callback já, antes de voltar.
+fn fetch_wait(rt: &mut Runtime, id: u32, cb: rush_js::Root) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let result = loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let got = with(|s| {
+            let d = s.net.wait(left)?;
+            if d.id == id {
+                s.requests.remove(&id);
+                return Some(Some(d.result));
+            }
+            crate::route_done(s, d);
+            Some(None)
+        });
+        match got {
+            Some(Some(r)) => break r,
+            Some(None) => {}
+            None => {
+                with(|s| {
+                    s.requests.remove(&id);
+                    s.net.abort(id);
+                });
+                break Err("tempo esgotado".to_string());
+            }
+        }
+    };
+    let f = rt.rooted(cb);
+    rt.unroot(cb);
+    let f = rt.temp_root(f);
+    let args = crate::net_args(rt, result);
+    for v in &args {
+        rt.temp_root(*v);
+    }
+    if let Err(e) = rt.call(f, Value::Undefined, &args) {
+        crate::report_error(rt, &e);
+    }
+}
+
+/// `N.fetchAbort(id)`: o pedido que ainda não saiu nem vai à rede (quem
+/// rejeita a promessa é o JS).
+fn fetch_abort(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = num_arg(rt, args, 0)? as u32;
+    with(|s| s.net.abort(id));
+    Ok(Value::Undefined)
+}
+
+fn body_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = num_arg(rt, args, 0)? as u32;
+    let t = with(|s| {
+        s.bodies
+            .iter()
+            .find(|b| b.0 == id)
+            .map(|(_, ct, b)| rush_engine::decode_text(b, ct))
+    });
+    Ok(js_str(rt, &t.unwrap_or_default()))
+}
+
+fn body_bytes(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = num_arg(rt, args, 0)? as u32;
+    let b = with(|s| s.bodies.iter().find(|b| b.0 == id).map(|b| b.2.clone()));
+    Ok(bytes_value(rt, &b.unwrap_or_default()))
+}
+
+fn body_free(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = num_arg(rt, args, 0)? as u32;
+    with(|s| s.bodies.retain(|b| b.0 != id));
+    Ok(Value::Undefined)
+}
+
+// ----------------------------------------------------------------- crypto
+
+/// Bytes pseudoaleatórios (xorshift64*, semente do relógio). **Não** é
+/// criptográfico: serve para ids (`randomUUID`) e chaves de cache.
+fn random_bytes(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let n = num_arg(rt, args, 0)?.clamp(0.0, 65536.0) as usize;
+    let bytes = with(|s| {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let mut x = s.rng;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            s.rng = x;
+            let v = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.truncate(n);
+        out
+    });
+    Ok(bytes_value(rt, &bytes))
+}
+
+// ---------------------------------------------------------------- geometria
+
+/// `N.rect(el)` → `[x, y, w, h]` na janela, ou `null` sem caixa.
+fn rect(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(id) = node_of(rt, arg(args, 0)) else {
+        return Ok(Value::Null);
+    };
+    let r = with(|s| {
+        s.geometry_used = true;
+        crate::geom::rect_in(s, id).map(|b| (b, s.scroll))
+    });
+    Ok(match r {
+        Some((b, sc)) => {
+            let (dx, dy) = if b.fixed { (0.0, 0.0) } else { sc };
+            let v = [b.x - dx, b.y - dy, b.w, b.h].map(|x| Value::Number(x as f64));
+            rt.new_array(&v)
+        }
+        None => Value::Null,
+    })
+}
+
+/// `N.viewport()` → `[largura, altura, scrollX, scrollY, alturaDoDocumento]`.
+fn viewport(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    let v = with(|s| {
+        [
+            s.viewport.0,
+            s.viewport.1,
+            s.scroll.0,
+            s.scroll.1,
+            s.doc_height.max(s.viewport.1),
+        ]
+    });
+    let vals = v.map(|x| Value::Number(x as f64));
+    Ok(rt.new_array(&vals))
+}
+
+fn scroll_to(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let cur = with(|s| s.scroll);
+    let (x, y) = crate::geom::scroll_args(rt, args, cur)?;
+    with(|s| crate::geom::request_scroll(s, x, y));
+    Ok(Value::Undefined)
+}
+
+fn scroll_by(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let (dx, dy) = crate::geom::scroll_args(rt, args, (0.0, 0.0))?;
+    with(|s| {
+        let (x, y) = s.scroll;
+        crate::geom::request_scroll(s, x + dx, y + dy)
+    });
+    Ok(Value::Undefined)
+}
+
+// -------------------------------------------------------------- folhas CSSOM
+
+/// `N.setSheetText(styleEl, css)`: texto da folha de um `<style>` mudado
+/// por `insertRule`/`deleteRule` (CSS-in-JS em modo rápido).
+fn set_sheet_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(id) = node_of(rt, arg(args, 0)) else {
+        return Ok(Value::Undefined);
+    };
+    let css = str_arg(rt, args, 1)?;
+    with(|s| {
+        s.cssom_text.insert(id, css);
+        s.sheets_dirty = true;
+    });
+    Ok(Value::Undefined)
+}
+
+// ------------------------------------------------------------------ outros
+
+fn log(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let m = str_arg(rt, args, 0)?;
+    with(|s| s.log(&m));
+    Ok(Value::Undefined)
+}
+
+/// `N.error(texto)`: erro não capturado (já formatado com a pilha).
+fn error(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let m = str_arg(rt, args, 0)?;
+    with(|s| {
+        s.log(&format!("[js] {m}"));
+        if s.stats.errors.len() < 200 {
+            s.stats.errors.push(m);
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+fn is_dark(_: &mut Runtime, _: Value, _: &[Value]) -> R {
+    Ok(Value::Bool(with(|s| s.dark)))
+}
+
+/// `N.nodeId(v)`: número do nó (para mapas no prelúdio) ou -1.
+fn node_id(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    Ok(Value::Number(
+        node_of(rt, arg(args, 0)).map_or(-1.0, |n| n.0 as f64),
+    ))
+}
+
+/// `N.nodeById(n)`: o objeto do nó `n` (se ainda for válido).
+fn node_by_id(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let n = num_arg(rt, args, 0)?;
+    if n < 0.0 {
+        return Ok(Value::Null);
+    }
+    let id = NodeId(n as u32);
+    let ok = with(|s| id.index() < s.doc.len());
+    Ok(if ok {
+        wrap_opt(rt, Some(id))
+    } else {
+        Value::Null
+    })
+}
+
+fn eval_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let src = str_arg(rt, args, 0)?;
+    let name = str_arg(rt, args, 1)?;
+    rt.eval_script(&src, &name).map_err(|e| e.value)
+}
+
+/// `N.postTask(f)`: tarefa sem o atraso mínimo dos timers (usada por
+/// `MessageChannel`, de que o agendador do React depende).
+fn post_task(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let f = arg(args, 0);
+    if !E::is_callable(rt, f) {
+        return Err(rt.type_error("postTask: callback"));
+    }
+    let r = rt.root(f);
+    with(|s| s.tasks.push_back(crate::state::Task::Call(r, Vec::new())));
+    Ok(Value::Undefined)
+}
+
+fn cookie_enabled(_: &mut Runtime, _: Value, _: &[Value]) -> R {
+    Ok(Value::Bool(true))
+}
+
+/// Instala as nativas no objeto `N` (para o prelúdio) e as globais diretas.
+pub(crate) fn install(rt: &mut Runtime, n: Value) {
+    let g = rt.global();
+    for (name, f, len) in [
+        ("setTimeout", set_timeout as rush_js::NativeFn, 2),
+        ("setInterval", set_interval, 2),
+        ("clearTimeout", clear_timer, 1),
+        ("clearInterval", clear_timer, 1),
+        ("requestAnimationFrame", request_animation_frame, 1),
+        ("cancelAnimationFrame", cancel_animation_frame, 1),
+        ("requestIdleCallback", request_idle_callback, 1),
+        ("cancelIdleCallback", cancel_idle_callback, 1),
+        ("queueMicrotask", queue_microtask, 1),
+        ("atob", atob, 1),
+        ("btoa", btoa, 1),
+        ("scrollTo", scroll_to, 2),
+        ("scroll", scroll_to, 2),
+        ("scrollBy", scroll_by, 2),
+    ] {
+        rt.define_function(g, name, f, len);
+    }
+    for (name, f, len) in [
+        ("now", now as rush_js::NativeFn, 0),
+        ("textEncode", text_encode, 1),
+        ("textDecode", text_decode, 2),
+        ("utf8Tail", utf8_tail, 1),
+        ("urlParse", url_parse, 2),
+        ("urlSet", url_set, 3),
+        ("formParse", form_parse, 1),
+        ("formSerialize", form_serialize, 1),
+        ("locHref", loc_href, 0),
+        ("navigate", navigate, 2),
+        ("reload", reload, 0),
+        ("setUrl", set_url, 1),
+        ("storageGet", storage_get, 2),
+        ("storageSet", storage_set, 3),
+        ("storageRemove", storage_remove, 2),
+        ("storageClear", storage_clear, 1),
+        ("storageKey", storage_key, 2),
+        ("storageLen", storage_len, 1),
+        ("matchMedia", match_media, 1),
+        ("fetch", fetch, 6),
+        ("fetchAbort", fetch_abort, 1),
+        ("bodyText", body_text, 1),
+        ("bodyBytes", body_bytes, 1),
+        ("bodyFree", body_free, 1),
+        ("randomBytes", random_bytes, 1),
+        ("rect", rect, 1),
+        ("viewport", viewport, 0),
+        ("setSheetText", set_sheet_text, 2),
+        ("log", log, 1),
+        ("error", error, 1),
+        ("isDark", is_dark, 0),
+        ("nodeId", node_id, 1),
+        ("nodeById", node_by_id, 1),
+        ("evalText", eval_text, 2),
+        ("cookieEnabled", cookie_enabled, 0),
+        ("postTask", post_task, 1),
+        ("computedStyle", crate::computed::get_computed_style, 2),
+        ("moObserve", crate::mo::observe, 3),
+        ("moDisconnect", crate::mo::disconnect, 1),
+        ("moTake", crate::mo::take_records, 1),
+    ] {
+        rt.define_function(n, name, f, len);
+    }
+    let origin = with(|s| s.time_origin_epoch_ms);
+    E::define_value(rt, n, "timeOrigin", Value::Number(origin), false);
+}

@@ -8,13 +8,14 @@
 //! globais, raízes do embutidor). A coleta só roda em pontos seguros, onde
 //! todo valor vivo está numa raiz.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use crate::bytecode::FuncInfo;
+use crate::bigint::BigInt;
+use crate::bytecode::{Code, FuncInfo};
 use crate::lexer::FastBuild;
 use crate::string::JsString;
-use crate::value::{EnvRef, Key, ObjRef, StrRef, SymRef, Value};
+use crate::value::{BigRef, EnvRef, Key, ObjRef, StrRef, SymRef, Value};
 use crate::vm::Runtime;
 
 /// Atributos de propriedade.
@@ -111,11 +112,33 @@ impl<T> Arena<T> {
                 if let Some(v) = self.items[i].take() {
                     f(i as u32, &v);
                 }
-                self.free.push(i as u32);
                 freed += 1;
             }
         }
         self.live -= freed;
+        if self.no_reuse {
+            return freed;
+        }
+        // A cauda vazia volta para o sistema (picos de lixo temporário não
+        // deixam a arena grande para sempre)...
+        while matches!(self.items.last(), Some(None)) {
+            self.items.pop();
+        }
+        let len = self.items.len();
+        if self.items.capacity() > 1024 && self.items.capacity() / 2 > len {
+            self.items.shrink_to(len + len / 4);
+        }
+        // ...e a lista de livres é refeita em ordem decrescente: `pop` dá o
+        // menor índice, o que concentra os vivos no começo da arena.
+        self.free.clear();
+        for i in (0..len).rev() {
+            if self.items[i].is_none() {
+                self.free.push(i as u32);
+            }
+        }
+        if self.free.capacity() > 1024 && self.free.capacity() / 2 > self.free.len() {
+            self.free.shrink_to_fit();
+        }
         freed
     }
 }
@@ -146,7 +169,6 @@ pub(crate) struct StrCell {
     pub(crate) interned: bool,
     /// Nunca coletada (nomes vindos do código compilado).
     pub(crate) pinned: bool,
-    pub(crate) hash: u64,
 }
 
 pub(crate) struct SymbolData {
@@ -157,7 +179,8 @@ pub(crate) struct SymbolData {
 
 pub(crate) struct Env {
     pub(crate) parent: Option<EnvRef>,
-    pub(crate) slots: Vec<Value>,
+    /// Tamanho fixo (decidido pelo compilador): sem a capacidade do `Vec`.
+    pub(crate) slots: Box<[Value]>,
 }
 
 pub(crate) struct Shape {
@@ -285,6 +308,248 @@ pub(crate) struct Accessor {
     pub(crate) set: Value,
 }
 
+// ------------------------------------------------- geradores e async
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CoKind {
+    Generator,
+    Async,
+    AsyncGenerator,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CoState {
+    /// Criado, corpo ainda não começou (geradores).
+    SuspendedStart,
+    /// Parado num `yield`.
+    SuspendedYield,
+    /// Rodando, ou parado num `await` (o frame fica salvo em `frame`).
+    Executing,
+    /// Gerador assíncrono esperando o valor de um `return(v)`.
+    AwaitingReturn,
+    Completed,
+}
+
+/// Frame suspenso: registradores e pilha de operandos copiados do frame.
+pub(crate) struct SavedFrame {
+    pub(crate) code: Rc<Code>,
+    pub(crate) pc: usize,
+    pub(crate) env: Option<EnvRef>,
+    pub(crate) this: Value,
+    pub(crate) callee: Option<ObjRef>,
+    pub(crate) new_target: Value,
+    /// `stack[base..]` no momento da suspensão.
+    pub(crate) regs: Vec<Value>,
+    /// Handlers de exceção ativos: (pc, sp relativo à base, ambiente).
+    pub(crate) handlers: Vec<(usize, usize, Option<EnvRef>)>,
+}
+
+/// Pedido pendente de um gerador assíncrono.
+pub(crate) struct AsyncGenRequest {
+    /// `RESUME_*` (next, throw, return).
+    pub(crate) mode: u8,
+    pub(crate) value: Value,
+    pub(crate) promise: ObjRef,
+}
+
+pub(crate) struct Coroutine {
+    pub(crate) kind: CoKind,
+    pub(crate) state: CoState,
+    pub(crate) frame: Option<Box<SavedFrame>>,
+    /// Funções async: a promise do resultado.
+    pub(crate) promise: Value,
+    pub(crate) queue: VecDeque<AsyncGenRequest>,
+    /// O último `yield` veio de `yield*`: o objeto resultado já está pronto.
+    pub(crate) raw_result: bool,
+}
+
+// ---------------------------------------------------------------- promises
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PState {
+    Pending,
+    Fulfilled,
+    Rejected,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ReactKind {
+    /// Handlers de JS (`then`); `cap` recebe o resultado.
+    Js,
+    /// Retoma a corrotina em `on_ful` (await).
+    Await,
+    /// Gerador assíncrono em `on_ful` esperando o valor de `return`.
+    AsyncGenReturn,
+    /// Iterador assíncrono criado de um síncrono: resolve `cap` com
+    /// `{ value, done }` (`on_rej` guarda `done`).
+    AsyncFromSync,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Reaction {
+    pub(crate) kind: ReactKind,
+    /// Promise derivada (`Undefined` se não houver) e suas funções de
+    /// resolução (`Undefined` = resolução interna, sem objetos de função).
+    pub(crate) cap: Value,
+    pub(crate) resolve: Value,
+    pub(crate) reject: Value,
+    pub(crate) on_ful: Value,
+    pub(crate) on_rej: Value,
+}
+
+pub(crate) struct PromiseData {
+    pub(crate) state: PState,
+    pub(crate) result: Value,
+    pub(crate) reactions: Vec<Reaction>,
+    pub(crate) handled: bool,
+}
+
+// ----------------------------------------------------------- coleções
+
+/// Chave de `Map`/`Set` com igualdade SameValueZero (strings internadas).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum MapKey {
+    Undef,
+    Null,
+    Bool(bool),
+    Num(u64),
+    Str(StrRef),
+    Sym(SymRef),
+    Obj(ObjRef),
+    Big(Box<str>),
+}
+
+/// Tabela ordenada de `Map`/`Set`: as apagadas viram `Empty` (os
+/// iteradores seguem por índice) e são compactadas quando ninguém itera.
+#[derive(Default)]
+pub(crate) struct MapData {
+    pub(crate) entries: Vec<(Value, Value)>,
+    pub(crate) index: HashMap<MapKey, u32, FastBuild>,
+    pub(crate) deleted: usize,
+    /// Iteradores vivos ainda não terminados (recontado a cada coleta).
+    pub(crate) iterating: u32,
+}
+
+impl MapData {
+    pub(crate) fn live(&self) -> usize {
+        self.entries.len() - self.deleted
+    }
+
+    /// Tira as entradas apagadas, se ninguém estiver iterando.
+    pub(crate) fn compact_if_needed(&mut self) {
+        if self.iterating > 0 || self.deleted < 16 || self.deleted * 2 < self.entries.len() {
+            return;
+        }
+        let mut new_pos = Vec::with_capacity(self.entries.len());
+        let mut n = 0u32;
+        for (k, _) in &self.entries {
+            new_pos.push(n);
+            if !k.is_empty() {
+                n += 1;
+            }
+        }
+        for v in self.index.values_mut() {
+            *v = new_pos[*v as usize];
+        }
+        self.entries.retain(|(k, _)| !k.is_empty());
+        self.deleted = 0;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum WeakKey {
+    Obj(ObjRef),
+    Sym(SymRef),
+}
+
+pub(crate) struct FinCell {
+    /// `None`: o alvo morreu e a célula espera o job de limpeza (até lá,
+    /// `unregister` ainda a remove, como no spec).
+    pub(crate) target: Option<WeakKey>,
+    pub(crate) held: Value,
+    pub(crate) token: Option<WeakKey>,
+}
+
+pub(crate) struct FinReg {
+    pub(crate) callback: Value,
+    pub(crate) cells: Vec<FinCell>,
+}
+
+/// Iterador nativo genérico (Map, Set, matchAll...).
+pub(crate) struct NativeIter {
+    /// Qual iterador é (`ITER_*` dos builtins).
+    pub(crate) tag: u8,
+    pub(crate) kind: IterKind,
+    pub(crate) target: Value,
+    pub(crate) index: usize,
+    pub(crate) done: bool,
+    pub(crate) extra: Vec<Value>,
+}
+
+// ------------------------------------------------------ outros exóticos
+
+pub(crate) struct RegExpData {
+    pub(crate) source: StrRef,
+    pub(crate) flags: StrRef,
+    pub(crate) prog: Rc<crate::regexp::Program>,
+}
+
+pub(crate) struct ProxyData {
+    /// `Null` depois de revogado.
+    pub(crate) target: Value,
+    pub(crate) handler: Value,
+    pub(crate) callable: bool,
+    pub(crate) ctor: bool,
+}
+
+pub(crate) struct BufData {
+    pub(crate) data: Vec<u8>,
+    pub(crate) detached: bool,
+    pub(crate) shared: bool,
+    pub(crate) max_len: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TaKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl TaKind {
+    pub(crate) fn size(self) -> usize {
+        match self {
+            TaKind::Int8 | TaKind::Uint8 | TaKind::Uint8Clamped => 1,
+            TaKind::Int16 | TaKind::Uint16 => 2,
+            TaKind::Int32 | TaKind::Uint32 | TaKind::Float32 => 4,
+            TaKind::Float64 | TaKind::BigInt64 | TaKind::BigUint64 => 8,
+        }
+    }
+
+    pub(crate) fn is_big(self) -> bool {
+        matches!(self, TaKind::BigInt64 | TaKind::BigUint64)
+    }
+}
+
+pub(crate) struct TypedArrayData {
+    pub(crate) buffer: ObjRef,
+    pub(crate) kind: TaKind,
+    /// Deslocamento em bytes.
+    pub(crate) offset: usize,
+    /// Comprimento em elementos (em bytes para DataView).
+    pub(crate) length: usize,
+    /// Acompanha o tamanho de um buffer redimensionável.
+    pub(crate) tracking: bool,
+}
+
 pub(crate) enum ObjKind {
     Ordinary,
     Array,
@@ -304,8 +569,97 @@ pub(crate) enum ObjKind {
     /// Objeto do embutidor (DOM, etc.): etiqueta e identificador livres.
     Host {
         tag: u32,
-        id: u64,
+        /// O `u64` do embutidor em duas metades (mantém `ObjKind` em 16
+        /// bytes: alinhamento 4 em vez de 8).
+        id: [u32; 2],
     },
+    /// Gerador, gerador assíncrono ou estado interno de função async.
+    Coroutine(Box<Coroutine>),
+    Promise(Box<PromiseData>),
+    Map(Box<MapData>),
+    Set(Box<MapData>),
+    // Caixa para manter `ObjKind` pequeno (o mapa tem 48 bytes).
+    #[allow(clippy::box_collection)]
+    WeakMap(Box<HashMap<WeakKey, Value, FastBuild>>),
+    #[allow(clippy::box_collection)]
+    WeakSet(Box<HashMap<WeakKey, Value, FastBuild>>),
+    /// Alvo do `WeakRef` (`None` depois de coletado).
+    WeakRef(Option<WeakKey>),
+    FinReg(Box<FinReg>),
+    NativeIter(Box<NativeIter>),
+    RegExp(Box<RegExpData>),
+    Date(f64),
+    BigInt(BigRef),
+    Proxy(Box<ProxyData>),
+    ArrayBuffer(Box<BufData>),
+    TypedArray(Box<TypedArrayData>),
+    DataView(Box<TypedArrayData>),
+    /// Objeto de namespace de módulo (índice do módulo).
+    Namespace(u32),
+}
+
+/// Elementos indexados de um objeto. A maioria dos objetos não tem nenhum,
+/// então o `Vec` fica numa caixa opcional: 8 bytes no `Object` em vez de 24.
+/// Ler um objeto sem elementos vê um `Vec` vazio; escrever cria a caixa.
+#[derive(Default)]
+#[allow(clippy::box_collection)]
+pub(crate) struct Elems(Option<Box<Vec<Value>>>);
+
+static NO_ELEMS: Vec<Value> = Vec::new();
+
+impl std::ops::Deref for Elems {
+    type Target = Vec<Value>;
+    #[inline]
+    fn deref(&self) -> &Vec<Value> {
+        match &self.0 {
+            Some(v) => v,
+            None => &NO_ELEMS,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Elems {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<Value> {
+        self.0.get_or_insert_with(Default::default)
+    }
+}
+
+impl From<Vec<Value>> for Elems {
+    fn from(v: Vec<Value>) -> Elems {
+        Elems(if v.is_empty() && v.capacity() == 0 {
+            None
+        } else {
+            Some(Box::new(v))
+        })
+    }
+}
+
+impl<'a> IntoIterator for &'a Elems {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl Elems {
+    /// Bytes fora do `Object` (caixa + capacidade).
+    fn heap_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |v| 24 + v.capacity() * 16)
+    }
+
+    /// Devolve a sobra de capacidade (no GC); sem elementos, solta a caixa.
+    fn trim(&mut self) {
+        if let Some(v) = &mut self.0 {
+            let (n, cap) = (v.len(), v.capacity());
+            if n == 0 {
+                self.0 = None;
+            } else if cap > n + n / 4 + 4 {
+                v.shrink_to(n + n / 8);
+            }
+        }
+    }
 }
 
 pub(crate) struct Object {
@@ -314,7 +668,7 @@ pub(crate) struct Object {
     pub(crate) slots: Vec<Value>,
     pub(crate) dict: Option<Box<Dict>>,
     /// Elementos indexados densos (`Value::Empty` = buraco).
-    pub(crate) elements: Vec<Value>,
+    pub(crate) elements: Elems,
     pub(crate) kind: ObjKind,
     pub(crate) extensible: bool,
     /// Elementos congelados (`Object.freeze`) ou selados.
@@ -329,7 +683,7 @@ impl Object {
             proto,
             slots: Vec::new(),
             dict: None,
-            elements: Vec::new(),
+            elements: Elems::default(),
             kind,
             extensible: true,
             elems_frozen: false,
@@ -344,16 +698,17 @@ impl Object {
 
     #[inline]
     pub(crate) fn is_callable(&self) -> bool {
-        matches!(
-            self.kind,
-            ObjKind::Function(_) | ObjKind::Native(_) | ObjKind::Bound(_)
-        )
+        match &self.kind {
+            ObjKind::Function(_) | ObjKind::Native(_) | ObjKind::Bound(_) => true,
+            ObjKind::Proxy(p) => p.callable,
+            _ => false,
+        }
     }
 
     fn approx_size(&self) -> usize {
         let mut n = std::mem::size_of::<Option<Object>>()
             + self.slots.capacity() * 16
-            + self.elements.capacity() * 16;
+            + self.elements.heap_bytes();
         if let Some(d) = &self.dict {
             n += d.entries.capacity() * std::mem::size_of::<DictEntry>() + d.map.capacity() * 16;
         }
@@ -364,6 +719,26 @@ impl Object {
             ObjKind::ArrayIter(_) | ObjKind::StringIter(_) => std::mem::size_of::<ArrayIter>(),
             ObjKind::ForIn(f) => std::mem::size_of::<ForIn>() + f.keys.capacity() * 16,
             ObjKind::Accessor(_) => std::mem::size_of::<Accessor>(),
+            ObjKind::Coroutine(c) => {
+                std::mem::size_of::<Coroutine>()
+                    + c.frame.as_ref().map_or(0, |f| {
+                        std::mem::size_of::<SavedFrame>() + f.regs.capacity() * 16
+                    })
+            }
+            ObjKind::Promise(p) => {
+                std::mem::size_of::<PromiseData>()
+                    + p.reactions.capacity() * std::mem::size_of::<Reaction>()
+            }
+            ObjKind::Map(m) | ObjKind::Set(m) => {
+                std::mem::size_of::<MapData>() + m.entries.capacity() * 32 + m.index.capacity() * 32
+            }
+            ObjKind::WeakMap(m) | ObjKind::WeakSet(m) => m.capacity() * 32,
+            ObjKind::FinReg(f) => f.cells.capacity() * std::mem::size_of::<FinCell>(),
+            ObjKind::NativeIter(i) => std::mem::size_of::<NativeIter>() + i.extra.capacity() * 16,
+            ObjKind::RegExp(_) => std::mem::size_of::<RegExpData>(),
+            ObjKind::Proxy(_) => std::mem::size_of::<ProxyData>(),
+            ObjKind::ArrayBuffer(b) => std::mem::size_of::<BufData>() + b.data.capacity(),
+            ObjKind::TypedArray(_) | ObjKind::DataView(_) => std::mem::size_of::<TypedArrayData>(),
             _ => 0,
         };
         n
@@ -385,8 +760,13 @@ pub(crate) struct Heap {
     pub(crate) strings: Arena<StrCell>,
     pub(crate) symbols: Arena<SymbolData>,
     pub(crate) envs: Arena<Env>,
+    pub(crate) bigints: Arena<BigInt>,
     shapes: Arena<Shape>,
-    intern: HashMap<u64, Vec<StrRef>, FastBuild>,
+    /// Strings internadas por hash de conteúdo: uma entrada de 12 bytes por
+    /// texto (sem `Vec` por balde). Colisões de hash, raras, vão para
+    /// `intern_more`; ele só tem um hash se `intern` também tiver.
+    intern: HashMap<u64, StrRef, FastBuild>,
+    intern_more: HashMap<u64, Vec<StrRef>, FastBuild>,
     /// Bytes alocados desde a última coleta (estimativa).
     pub(crate) debt: usize,
     pub(crate) threshold: usize,
@@ -406,8 +786,10 @@ impl Heap {
             strings: Arena::default(),
             symbols: Arena::default(),
             envs: Arena::default(),
+            bigints: Arena::default(),
             shapes: Arena::default(),
             intern: HashMap::default(),
+            intern_more: HashMap::default(),
             debt: 0,
             threshold: MIN_THRESHOLD,
             epoch: 1,
@@ -429,19 +811,23 @@ impl Heap {
         self.strings.no_reuse = on;
         self.symbols.no_reuse = on;
         self.envs.no_reuse = on;
+        self.bigints.no_reuse = on;
         self.shapes.no_reuse = on;
     }
 
     // ------------------------------------------------------------ alocação
 
     pub(crate) fn alloc_object(&mut self, o: Object) -> ObjRef {
-        self.debt += 64 + o.slots.capacity() * 16 + o.elements.capacity() * 16;
+        self.debt += 64 + o.slots.capacity() * 16 + o.elements.heap_bytes();
         ObjRef(self.objects.alloc(o))
     }
 
     pub(crate) fn alloc_env(&mut self, parent: Option<EnvRef>, slots: Vec<Value>) -> EnvRef {
         self.debt += 32 + slots.len() * 16;
-        EnvRef(self.envs.alloc(Env { parent, slots }))
+        EnvRef(self.envs.alloc(Env {
+            parent,
+            slots: slots.into_boxed_slice(),
+        }))
     }
 
     pub(crate) fn alloc_string(&mut self, s: JsString) -> StrRef {
@@ -450,8 +836,17 @@ impl Heap {
             s,
             interned: false,
             pinned: false,
-            hash: 0,
         }))
+    }
+
+    pub(crate) fn alloc_bigint(&mut self, b: BigInt) -> BigRef {
+        self.debt += 32 + b.byte_size();
+        BigRef(self.bigints.alloc(b))
+    }
+
+    #[inline]
+    pub(crate) fn big(&self, b: BigRef) -> &BigInt {
+        self.bigints.get(b.0)
     }
 
     pub(crate) fn alloc_symbol(&mut self, desc: Option<StrRef>, private: bool) -> SymRef {
@@ -490,12 +885,35 @@ impl Heap {
 
     // ------------------------------------------------------------ internação
 
+    /// Versão internada já existente de uma string (sem criar).
+    pub(crate) fn find_interned(&self, s: StrRef) -> Option<StrRef> {
+        let c = self.strings.get(s.0);
+        if c.interned {
+            return Some(s);
+        }
+        self.intern_lookup(c.s.content_hash(), &c.s)
+    }
+
     fn intern_lookup(&self, h: u64, s: &JsString) -> Option<StrRef> {
-        self.intern
+        let r = *self.intern.get(&h)?;
+        if self.strings.get(r.0).s.content_eq(s) {
+            return Some(r);
+        }
+        self.intern_more
             .get(&h)?
             .iter()
             .copied()
             .find(|r| self.strings.get(r.0).s.content_eq(s))
+    }
+
+    fn intern_insert(&mut self, h: u64, r: StrRef) {
+        use std::collections::hash_map::Entry;
+        match self.intern.entry(h) {
+            Entry::Vacant(v) => {
+                v.insert(r);
+            }
+            Entry::Occupied(_) => self.intern_more.entry(h).or_default().push(r),
+        }
     }
 
     /// Interna um texto (cria se não existir).
@@ -507,8 +925,7 @@ impl Heap {
         let r = self.alloc_string(s);
         let c = self.strings.get_mut(r.0);
         c.interned = true;
-        c.hash = h;
-        self.intern.entry(h).or_default().push(r);
+        self.intern_insert(h, r);
         r
     }
 
@@ -542,8 +959,7 @@ impl Heap {
         }
         let c = self.strings.get_mut(s.0);
         c.interned = true;
-        c.hash = h;
-        self.intern.entry(h).or_default().push(s);
+        self.intern_insert(h, s);
         s
     }
 
@@ -606,7 +1022,13 @@ impl Heap {
             len,
             transitions: Vec::new(),
         });
-        self.shapes.get_mut(shape).transitions.push((key, attrs, t));
+        let tr = &mut self.shapes.get_mut(shape).transitions;
+        // A maioria das shapes tem um único filho: sem isto o `Vec` já
+        // nasceria com 4 posições (64 bytes).
+        if tr.capacity() == 0 {
+            tr.reserve_exact(1);
+        }
+        tr.push((key, attrs, t));
         self.debt += 48;
         t
     }
@@ -847,13 +1269,18 @@ impl Heap {
     // ------------------------------------------------------------- coleta
 
     /// Coleta: marca a partir das raízes e varre. `roots` são valores;
-    /// `env_roots`, ambientes de frames e handlers.
-    pub(crate) fn collect(&mut self, roots: &[Value], env_roots: &[EnvRef]) {
+    /// `env_roots`, ambientes de frames e handlers. Devolve as limpezas de
+    /// `FinalizationRegistry` a agendar: (callback, valor guardado).
+    /// Coleta; devolve os `FinalizationRegistry` com células recém-mortas.
+    pub(crate) fn collect(&mut self, roots: &[Value], env_roots: &[EnvRef]) -> Vec<ObjRef> {
         self.objects.clear_marks();
         self.strings.clear_marks();
         self.symbols.clear_marks();
         self.envs.clear_marks();
+        self.bigints.clear_marks();
         self.shapes.clear_marks();
+        // Objetos com referências fracas, para o tratamento pós-marcação.
+        let mut weak_objs: Vec<u32> = Vec::new();
         {
             let oi = &self.objects.items;
             let si = &self.strings.items;
@@ -865,6 +1292,7 @@ impl Heap {
                 sm: &mut self.strings.marks,
                 ym: &mut self.symbols.marks,
                 em: &mut self.envs.marks,
+                bm: &mut self.bigints.marks,
                 hm: &mut self.shapes.marks,
                 go: Vec::new(),
                 ge: Vec::new(),
@@ -886,116 +1314,135 @@ impl Heap {
                 m.env(e);
             }
             loop {
-                if let Some(i) = m.go.pop() {
-                    let Some(ob) = &oi[i as usize] else { continue };
-                    if ob.shape != DICT_SHAPE {
-                        m.shape(ob.shape);
-                    }
-                    if let Some(p) = ob.proto {
-                        m.value(Value::Object(p));
-                    }
-                    for &v in &ob.slots {
-                        m.value(v);
-                    }
-                    for &v in &ob.elements {
-                        m.value(v);
-                    }
-                    if let Some(d) = &ob.dict {
-                        for e in &d.entries {
-                            if e.live {
-                                m.key(e.key);
-                                m.value(e.value);
+                m.drain(oi, ei, yi, hi, &mut weak_objs);
+                // Efêmerons: valores de WeakMap cuja chave está viva.
+                let mut progress = false;
+                for &w in &weak_objs {
+                    if let Some(Some(ob)) = oi.get(w as usize) {
+                        if let ObjKind::WeakMap(map) = &ob.kind {
+                            for (k, v) in map.iter() {
+                                if m.weak_alive(*k) && !m.is_marked_value(*v) {
+                                    m.value(*v);
+                                    progress = true;
+                                }
                             }
                         }
                     }
-                    match &ob.kind {
-                        ObjKind::Function(c) => {
-                            if let Some(e) = c.env {
-                                m.env(e);
-                            }
-                            if let Some(h) = c.home {
-                                m.value(Value::Object(h));
-                            }
-                            for &(k, f, _) in &c.fields {
-                                m.value(k);
-                                m.value(f);
-                            }
-                            m.value(c.this_val);
-                            m.value(c.new_target);
-                        }
-                        ObjKind::Native(n) => m.value(n.data),
-                        ObjKind::Bound(b) => {
-                            m.value(Value::Object(b.target));
-                            m.value(b.this);
-                            for &a in &b.args {
-                                m.value(a);
-                            }
-                        }
-                        ObjKind::String(s) => m.value(Value::String(*s)),
-                        ObjKind::Symbol(s) => m.value(Value::Symbol(*s)),
-                        ObjKind::ArrayIter(it) | ObjKind::StringIter(it) => m.value(it.target),
-                        ObjKind::ForIn(f) => {
-                            m.value(f.obj);
-                            for &k in &f.keys {
-                                m.value(k);
-                            }
-                        }
-                        ObjKind::Accessor(a) => {
-                            m.value(a.get);
-                            m.value(a.set);
-                        }
-                        _ => {}
+                }
+                if !progress {
+                    break;
+                }
+            }
+        }
+        // Referências fracas: limpa o que morreu.
+        let mut cleanups = Vec::new();
+        for &w in &weak_objs {
+            let om = &self.objects.marks;
+            let ym = &self.symbols.marks;
+            let alive = |k: WeakKey| match k {
+                WeakKey::Obj(o) => is_set(om, o.0),
+                WeakKey::Sym(s) => is_set(ym, s.0),
+            };
+            let Some(Some(ob)) = self.objects.items.get_mut(w as usize) else {
+                continue;
+            };
+            match &mut ob.kind {
+                ObjKind::WeakMap(map) | ObjKind::WeakSet(map) => {
+                    map.retain(|k, _| alive(*k));
+                }
+                ObjKind::WeakRef(v) => {
+                    if v.is_some_and(|k| !alive(k)) {
+                        *v = None;
                     }
+                }
+                ObjKind::FinReg(f) => {
+                    let mut died = false;
+                    for c in f.cells.iter_mut() {
+                        if c.target.is_some_and(|t| !alive(t)) {
+                            c.target = None;
+                            died = true;
+                        }
+                        if c.token.is_some_and(|t| !alive(t)) {
+                            c.token = None;
+                        }
+                    }
+                    if died {
+                        cleanups.push(ObjRef(w));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Recontagem de iteradores de Map/Set vivos (permite compactar).
+        let mut iter_counts: HashMap<u32, u32, FastBuild> = HashMap::default();
+        for (i, o) in self.objects.items.iter().enumerate() {
+            if let Some(o) = o {
+                if !is_set(&self.objects.marks, i as u32) {
                     continue;
                 }
-                if let Some(i) = m.ge.pop() {
-                    let Some(env) = &ei[i as usize] else { continue };
-                    if let Some(p) = env.parent {
-                        m.env(p);
+                if let ObjKind::NativeIter(it) = &o.kind {
+                    if let (false, Value::Object(t)) = (it.done, it.target) {
+                        *iter_counts.entry(t.0).or_default() += 1;
                     }
-                    for &v in &env.slots {
-                        m.value(v);
-                    }
-                    continue;
                 }
-                if let Some(i) = m.gy.pop() {
-                    if let Some(Some(s)) = yi.get(i as usize) {
-                        if let Some(d) = s.desc {
-                            set_bit(m.sm, d.0);
-                        }
-                    }
-                    continue;
+            }
+        }
+        for (i, o) in self.objects.items.iter_mut().enumerate() {
+            if let Some(o) = o {
+                if let ObjKind::Map(m) | ObjKind::Set(m) = &mut o.kind {
+                    m.iterating = iter_counts.get(&(i as u32)).copied().unwrap_or(0);
+                    m.compact_if_needed();
                 }
-                if let Some(i) = m.gh.pop() {
-                    if let Some(Some(sh)) = hi.get(i as usize) {
-                        m.key(sh.key);
-                        if sh.parent != u32::MAX {
-                            m.shape(sh.parent);
-                        }
-                    }
-                    continue;
-                }
-                break;
             }
         }
         // Varredura.
         let mut live_bytes = 0usize;
-        for o in self.objects.items.iter().flatten() {
-            live_bytes += o.approx_size();
+        for (i, o) in self.objects.items.iter_mut().enumerate() {
+            if let Some(o) = o {
+                if is_set(&self.objects.marks, i as u32) {
+                    // Sobreviventes ficam com o tamanho exato: o `Vec` cresce
+                    // dobrando (um objeto de 22 campos teria 32 slots).
+                    if o.slots.capacity() > o.slots.len() {
+                        o.slots.shrink_to_fit();
+                    }
+                    o.elements.trim();
+                    live_bytes += o.approx_size();
+                }
+            }
         }
         let freed_o = self.objects.sweep(|_, _| {});
         let freed_e = self.envs.sweep(|_, _| {});
+        self.bigints.sweep(|_, _| {});
         let intern = &mut self.intern;
+        let more = &mut self.intern_more;
         self.strings.sweep(|i, c| {
-            if c.interned {
-                if let Some(b) = intern.get_mut(&c.hash) {
-                    b.retain(|r| r.0 != i);
-                    if b.is_empty() {
-                        intern.remove(&c.hash);
+            if !c.interned {
+                return;
+            }
+            // O hash não fica na célula (8 bytes a menos por string).
+            let h = c.s.content_hash();
+            if intern.get(&h).is_some_and(|r| r.0 == i) {
+                // Sai da tabela principal; uma colisão (se houver) sobe.
+                let next = more.get_mut(&h).and_then(|b| b.pop());
+                match next {
+                    Some(n) => {
+                        intern.insert(h, n);
+                    }
+                    None => {
+                        intern.remove(&h);
                     }
                 }
             }
+            if let Some(b) = more.get_mut(&h) {
+                b.retain(|r| r.0 != i);
+                if b.is_empty() {
+                    more.remove(&h);
+                }
+            }
         });
+        if intern.capacity() > 1024 && intern.capacity() / 2 > intern.len() {
+            intern.shrink_to_fit();
+        }
         self.symbols.sweep(|_, _| {});
         // Shapes mortas saem da lista de transições do pai.
         let mut dead = Vec::new();
@@ -1016,7 +1463,10 @@ impl Heap {
             live_bytes += 48 + c.s.byte_size();
         }
         for e in self.envs.items.iter().flatten() {
-            live_bytes += 40 + e.slots.capacity() * 16;
+            live_bytes += 40 + e.slots.len() * 16;
+        }
+        for b in self.bigints.items.iter().flatten() {
+            live_bytes += 32 + b.byte_size();
         }
         if freed_o + freed_h + freed_e > 0 {
             self.epoch = self.epoch.wrapping_add(1);
@@ -1025,6 +1475,7 @@ impl Heap {
         self.debt = 0;
         self.last_live_bytes = live_bytes;
         self.threshold = live_bytes.max(MIN_THRESHOLD);
+        cleanups
     }
 
     /// Memória ocupada pelo heap (estimativa de bytes, incluindo arenas e
@@ -1041,15 +1492,100 @@ impl Heap {
         }
         n += self.envs.items.capacity() * std::mem::size_of::<Option<Env>>();
         for e in self.envs.items.iter().flatten() {
-            n += e.slots.capacity() * 16;
+            n += e.slots.len() * 16;
         }
         n += self.symbols.items.capacity() * std::mem::size_of::<Option<SymbolData>>();
+        n += self.bigints.items.capacity() * std::mem::size_of::<Option<BigInt>>();
+        for b in self.bigints.items.iter().flatten() {
+            n += b.byte_size();
+        }
         n += self.shapes.items.capacity() * std::mem::size_of::<Option<Shape>>();
         for s in self.shapes.items.iter().flatten() {
             n += s.transitions.capacity() * 16;
         }
-        n += self.intern.capacity() * 32;
+        n += self.intern.capacity() * 17 + self.intern_more.capacity() * 33;
         n
+    }
+
+    /// Memória por categoria (bytes), para diagnóstico.
+    pub(crate) fn breakdown(&self) -> Vec<(&'static str, usize)> {
+        let osz = std::mem::size_of::<Option<Object>>();
+        let mut slots = 0;
+        let mut elems = 0;
+        let mut dict = 0;
+        let mut funcs = 0;
+        let mut other_kind = 0;
+        let mut nfun = 0;
+        for o in self.objects.items.iter().flatten() {
+            slots += o.slots.capacity() * 16;
+            elems += o.elements.heap_bytes();
+            let base = osz + o.slots.capacity() * 16 + o.elements.heap_bytes();
+            let extra = o.approx_size() - base;
+            if let Some(d) = &o.dict {
+                dict +=
+                    d.entries.capacity() * std::mem::size_of::<DictEntry>() + d.map.capacity() * 16;
+            }
+            let dsz = o.dict.as_ref().map_or(0, |d| {
+                d.entries.capacity() * std::mem::size_of::<DictEntry>() + d.map.capacity() * 16
+            });
+            if let ObjKind::Function(_) = o.kind {
+                funcs += extra - dsz;
+                nfun += 1;
+            } else {
+                other_kind += extra - dsz;
+            }
+        }
+        let _ = nfun;
+        let mut env_slots = 0;
+        for e in self.envs.items.iter().flatten() {
+            env_slots += e.slots.len() * 16;
+        }
+        let mut str_bytes = 0;
+        for c in self.strings.items.iter().flatten() {
+            str_bytes += c.s.byte_size();
+        }
+        let mut trans = 0;
+        for s in self.shapes.items.iter().flatten() {
+            trans += s.transitions.capacity() * 16;
+        }
+        vec![
+            ("objetos: células vivas", self.objects.live * osz),
+            (
+                "objetos: células livres",
+                (self.objects.items.capacity() - self.objects.live) * osz,
+            ),
+            ("objetos: slots", slots),
+            ("objetos: elementos", elems),
+            ("objetos: dicionários", dict),
+            ("objetos: closures", funcs),
+            ("objetos: outros tipos", other_kind),
+            (
+                "strings: células",
+                self.strings.items.capacity() * std::mem::size_of::<Option<StrCell>>(),
+            ),
+            ("strings: conteúdo", str_bytes),
+            (
+                "ambientes: células",
+                self.envs.items.capacity() * std::mem::size_of::<Option<Env>>(),
+            ),
+            ("ambientes: slots", env_slots),
+            (
+                "shapes",
+                self.shapes.items.capacity() * std::mem::size_of::<Option<Shape>>() + trans,
+            ),
+            (
+                "tabela de internação",
+                self.intern.capacity() * 17 + self.intern_more.capacity() * 33,
+            ),
+            ("(tamanho Object)", std::mem::size_of::<Object>()),
+            ("(tamanho ObjKind)", std::mem::size_of::<ObjKind>()),
+            ("(tamanho StrCell)", std::mem::size_of::<Option<StrCell>>()),
+            ("(tamanho Env)", std::mem::size_of::<Option<Env>>()),
+            ("(tamanho Shape)", std::mem::size_of::<Option<Shape>>()),
+            ("(capacidade objetos)", self.objects.items.capacity()),
+            ("(capacidade strings)", self.strings.items.capacity()),
+            ("(shapes vivas)", self.shapes.live),
+        ]
     }
 
     pub(crate) fn counts(&self) -> (usize, usize, usize, usize) {
@@ -1067,6 +1603,7 @@ struct Marker<'a> {
     sm: &'a mut Vec<u64>,
     ym: &'a mut Vec<u64>,
     em: &'a mut Vec<u64>,
+    bm: &'a mut Vec<u64>,
     hm: &'a mut Vec<u64>,
     go: Vec<u32>,
     ge: Vec<u32>,
@@ -1083,7 +1620,27 @@ impl Marker<'_> {
             }
             Value::Symbol(s) if set_bit(self.ym, s.0) => self.gy.push(s.0),
             Value::Object(o) if set_bit(self.om, o.0) => self.go.push(o.0),
+            Value::BigInt(b) => {
+                set_bit(self.bm, b.0);
+            }
             _ => {}
+        }
+    }
+
+    fn is_marked_value(&self, v: Value) -> bool {
+        match v {
+            Value::String(s) => is_set(self.sm, s.0),
+            Value::Symbol(s) => is_set(self.ym, s.0),
+            Value::Object(o) => is_set(self.om, o.0),
+            Value::BigInt(b) => is_set(self.bm, b.0),
+            _ => true,
+        }
+    }
+
+    fn weak_alive(&self, k: WeakKey) -> bool {
+        match k {
+            WeakKey::Obj(o) => is_set(self.om, o.0),
+            WeakKey::Sym(s) => is_set(self.ym, s.0),
         }
     }
 
@@ -1104,6 +1661,182 @@ impl Marker<'_> {
     fn shape(&mut self, s: u32) {
         if set_bit(self.hm, s) {
             self.gh.push(s);
+        }
+    }
+
+    fn saved_frame(&mut self, f: &SavedFrame) {
+        if let Some(e) = f.env {
+            self.env(e);
+        }
+        self.value(f.this);
+        self.value(f.new_target);
+        if let Some(c) = f.callee {
+            self.value(Value::Object(c));
+        }
+        for &v in &f.regs {
+            self.value(v);
+        }
+        for h in &f.handlers {
+            if let Some(e) = h.2 {
+                self.env(e);
+            }
+        }
+    }
+
+    /// Esvazia as pilhas cinzas (marcação em largura, sem recursão).
+    fn drain(
+        &mut self,
+        oi: &[Option<Object>],
+        ei: &[Option<Env>],
+        yi: &[Option<SymbolData>],
+        hi: &[Option<Shape>],
+        weak_objs: &mut Vec<u32>,
+    ) {
+        loop {
+            if let Some(i) = self.go.pop() {
+                let Some(ob) = &oi[i as usize] else { continue };
+                if ob.shape != DICT_SHAPE {
+                    self.shape(ob.shape);
+                }
+                if let Some(p) = ob.proto {
+                    self.value(Value::Object(p));
+                }
+                for &v in &ob.slots {
+                    self.value(v);
+                }
+                for &v in &ob.elements {
+                    self.value(v);
+                }
+                if let Some(d) = &ob.dict {
+                    for e in &d.entries {
+                        if e.live {
+                            self.key(e.key);
+                            self.value(e.value);
+                        }
+                    }
+                }
+                match &ob.kind {
+                    ObjKind::Function(c) => {
+                        if let Some(e) = c.env {
+                            self.env(e);
+                        }
+                        if let Some(h) = c.home {
+                            self.value(Value::Object(h));
+                        }
+                        for &(k, f, _) in &c.fields {
+                            self.value(k);
+                            self.value(f);
+                        }
+                        self.value(c.this_val);
+                        self.value(c.new_target);
+                    }
+                    ObjKind::Native(n) => self.value(n.data),
+                    ObjKind::Bound(b) => {
+                        self.value(Value::Object(b.target));
+                        self.value(b.this);
+                        for &a in &b.args {
+                            self.value(a);
+                        }
+                    }
+                    ObjKind::String(s) => self.value(Value::String(*s)),
+                    ObjKind::Symbol(s) => self.value(Value::Symbol(*s)),
+                    ObjKind::BigInt(b) => self.value(Value::BigInt(*b)),
+                    ObjKind::ArrayIter(it) | ObjKind::StringIter(it) => self.value(it.target),
+                    ObjKind::ForIn(f) => {
+                        self.value(f.obj);
+                        for &k in &f.keys {
+                            self.value(k);
+                        }
+                    }
+                    ObjKind::Accessor(a) => {
+                        self.value(a.get);
+                        self.value(a.set);
+                    }
+                    ObjKind::Coroutine(c) => {
+                        if let Some(f) = &c.frame {
+                            self.saved_frame(f);
+                        }
+                        self.value(c.promise);
+                        for r in &c.queue {
+                            self.value(r.value);
+                            self.value(Value::Object(r.promise));
+                        }
+                    }
+                    ObjKind::Promise(p) => {
+                        self.value(p.result);
+                        for r in &p.reactions {
+                            self.value(r.cap);
+                            self.value(r.resolve);
+                            self.value(r.reject);
+                            self.value(r.on_ful);
+                            self.value(r.on_rej);
+                        }
+                    }
+                    ObjKind::Map(m) | ObjKind::Set(m) => {
+                        for &(k, v) in &m.entries {
+                            self.value(k);
+                            self.value(v);
+                        }
+                    }
+                    ObjKind::WeakMap(_) | ObjKind::WeakSet(_) | ObjKind::WeakRef(_) => {
+                        weak_objs.push(i);
+                    }
+                    ObjKind::FinReg(f) => {
+                        weak_objs.push(i);
+                        self.value(f.callback);
+                        for c in &f.cells {
+                            self.value(c.held);
+                        }
+                    }
+                    ObjKind::NativeIter(it) => {
+                        self.value(it.target);
+                        for &v in &it.extra {
+                            self.value(v);
+                        }
+                    }
+                    ObjKind::RegExp(r) => {
+                        self.value(Value::String(r.source));
+                        self.value(Value::String(r.flags));
+                    }
+                    ObjKind::Proxy(p) => {
+                        self.value(p.target);
+                        self.value(p.handler);
+                    }
+                    ObjKind::TypedArray(t) | ObjKind::DataView(t) => {
+                        self.value(Value::Object(t.buffer));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some(i) = self.ge.pop() {
+                let Some(env) = &ei[i as usize] else { continue };
+                if let Some(p) = env.parent {
+                    self.env(p);
+                }
+                for &v in &env.slots {
+                    self.value(v);
+                }
+                continue;
+            }
+            if let Some(i) = self.gy.pop() {
+                if let Some(Some(s)) = yi.get(i as usize) {
+                    if let Some(d) = s.desc {
+                        set_bit(self.sm, d.0);
+                    }
+                }
+                continue;
+            }
+            if let Some(i) = self.gh.pop() {
+                if let Some(Some(sh)) = hi.get(i as usize) {
+                    self.key(sh.key);
+                    if sh.parent != u32::MAX {
+                        self.shape(sh.parent);
+                    }
+                }
+                continue;
+            }
+            break;
         }
     }
 }

@@ -21,6 +21,7 @@ rush-svg = { path = "crates/rush-svg" }
 rush-font = { path = "crates/rush-font" }
 rush-engine = { path = "crates/rush-engine" }
 rush-core = { path = "crates/rush-core" }
+rush-webapi = { path = "crates/rush-webapi" }
 # Adaptadores de plataforma
 rush-net = { path = "crates/rush-net" }
 rush-text = { path = "crates/rush-text" }
@@ -32,6 +33,7 @@ softbuffer = "0.4.8"
 fontdue = "0.9.5"
 ureq = { version = "3.5.2", default-features = false, features = ["native-tls-no-default", "gzip", "brotli"] }
 url = "2.5.9"
+flate2 = "1.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [profile.dev]

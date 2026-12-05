@@ -1,34 +1,65 @@
 //! Modo sem janela, para desenvolvimento do motor:
 //!
 //! ```text
-//! rush --shot <url> <saida.png> [largura] [altura]
+//! rush --shot <url> <saida.png> [largura] [altura] [--at-ms N] [--js] [--js-ms N]
+//! rush --bench-scroll <url> [largura] [altura] [escala]
+//! rush --bench-anim <url> [ms] [largura] [altura]
 //! ```
 //!
-//! Carrega a página com o mesmo motor, fontes e rasterizador da janela e
-//! grava a página inteira (até 6000 px de altura) num PNG. Não abre janela.
+//! `--shot` carrega a página com o mesmo motor, fontes e rasterizador da
+//! janela e grava a página inteira (até 6000 px de altura) num PNG. Com
+//! `--at-ms N`, as animações e transições CSS são amostradas N ms depois do
+//! carregamento. Não abre janela.
+//!
+//! `--bench-scroll` mede a rolagem como a janela faz (rolagem suave, raster
+//! com deslocamento e faixas, `fixed` composto por cima) e confere que o
+//! resultado é igual a uma pintura completa.
+//!
+//! `--bench-anim` roda as animações CSS da primeira tela por `ms` (padrão
+//! 3000) com o relógio de quadros da janela e mede custo por quadro, quadros
+//! por segundo, CPU ocupada, layouts e a diferença para uma pintura nova.
 
 use std::time::Instant;
 
-use rush_engine::ResourceLoader;
+use rush_core::motion::SCROLL_MS;
+use rush_core::{FrameClock, SmoothScroll};
+use rush_engine::{Live, Page, ResourceLoader};
+use rush_gfx::Rect;
 use rush_paint::Canvas;
 use rush_text::Fonts;
 
+use crate::raster::{self, PageRaster};
+
 const MAX_H: u32 = 6000;
 
-pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Result<String, String> {
-    let url = args
-        .first()
-        .ok_or("uso: rush --shot <url> <saida.png> [largura] [altura]")?;
-    let out = args.get(1).ok_or("falta o arquivo de saída")?;
-    let w: u32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1280);
-    let vh: u32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(800);
-    let url = rush_core::resolve_input(url);
+/// Página carregada com fontes e imagens, e o relatório da carga.
+struct Loaded {
+    page: Page,
+    report: String,
+}
 
+fn load(url: &str, fonts: &Fonts, loader: &dyn ResourceLoader) -> Result<Loaded, String> {
+    load_js(url, fonts, loader, None)
+}
+
+/// `load`, rodando antes o JS da página (`--js`) numa janela `w`×`h`: as
+/// fontes e imagens buscadas são as do documento depois do JS.
+fn load_js(
+    url: &str,
+    fonts: &Fonts,
+    loader: &dyn ResourceLoader,
+    js: Option<(&crate::js::ShotOptions, f32, f32)>,
+) -> Result<Loaded, String> {
+    let url = rush_core::resolve_input(url);
     let t0 = Instant::now();
     let decoder = rush_image::Decoder;
     let mut page =
         rush_engine::load_document(&url, loader, Some(&decoder)).map_err(|e| e.to_string())?;
     let doc_ms = t0.elapsed().as_millis();
+    let js_report = match js {
+        Some((o, w, h)) => format!("\n{}", crate::js::run_for_shot(&mut page, w, h, fonts, o)),
+        None => String::new(),
+    };
 
     // Fontes e imagens em paralelo; as fontes entram no registro antes do
     // layout (aqui não há prazo: a captura espera todas).
@@ -66,24 +97,23 @@ pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resu
     page.stats.fonts = registered;
     page.stats.font_ms = font_time.as_millis() as u32;
     let load_ms = t0.elapsed().as_millis();
-    let t1 = Instant::now();
-    let tree = page.layout(w as f32, vh as f32, fonts);
-    let layout_ms = t1.elapsed().as_millis();
-    for _ in 0..3 { let t = Instant::now(); let _ = page.layout(w as f32, vh as f32, fonts); eprintln!("TMP layout {} ms", t.elapsed().as_millis()); }
-
-    let h = (tree.height.ceil() as u32).clamp(vh, MAX_H);
-    let mut px = vec![0u32; (w * h) as usize];
-    {
-        let mut c = Canvas::new(&mut px, w, h);
-        c.clear(tree.background);
-        c.draw_list(&tree.items, 0.0, 0.0, 1.0, fonts);
-        c.draw_list(&tree.fixed, 0.0, 0.0, 1.0, fonts);
-    }
-    std::fs::write(out, encode_png(&px, w, h)).map_err(|e| format!("{out}: {e}"))?;
-    Ok(format!(
-        "{url}\n  título: {}\n  nós: {} · folhas: {} · documento: {doc_ms} ms · subrecursos: {fetch_ms} ms · total: {load_ms} ms · layout: {layout_ms} ms\n  \
+    let net = crate::internal::AppLoader::shared().net;
+    let cs = net.cache_stats();
+    let net_report = format!(
+        "\n  rede: cache em memória {:.1} MB ({} respostas) · em disco {:.1} MB ({}) · acertos: {} · revalidados: {} · da rede: {} · cookies: {}",
+        cs.mem_bytes as f64 / 1048576.0,
+        cs.mem_entries,
+        cs.disk_bytes as f64 / 1048576.0,
+        cs.disk_entries,
+        cs.hits,
+        cs.revalidated,
+        cs.misses,
+        net.cookie_count(),
+    );
+    let report = format!(
+        "{url}\n  título: {}\n  nós: {} · folhas: {} · documento: {doc_ms} ms · subrecursos: {fetch_ms} ms · total: {load_ms} ms\n  \
          fontes: {} de {} pedidas ({} ms) · {:.1} KB baixados → {:.1} KB sfnt · decodificar: {:.1} ms · registrar: {:.1} ms · faces abertas: {}\n  \
-         imagens: {} · itens: {} · altura: {:.0}px → {out}",
+         imagens: {}{net_report}",
         page.title,
         page.stats.nodes,
         page.sheets.len(),
@@ -96,8 +126,292 @@ pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resu
         register_us as f64 / 1000.0,
         fonts.loaded_faces(),
         page.stats.images,
+    );
+    Ok(Loaded {
+        page,
+        report: format!("{report}{js_report}"),
+    })
+}
+
+/// Separa `--nome valor` dos argumentos posicionais.
+fn split_flag(args: &[String], name: &str) -> (Vec<String>, Option<String>) {
+    let mut rest = Vec::new();
+    let mut value = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == name {
+            value = it.next().cloned();
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    (rest, value)
+}
+
+pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Result<String, String> {
+    let (mut args, at_ms) = split_flag(args, "--at-ms");
+    let js = crate::js::ShotOptions::take(&mut args);
+    let at_ms: Option<f64> = match at_ms {
+        Some(v) => Some(v.parse().map_err(|_| format!("--at-ms inválido: {v}"))?),
+        None => None,
+    };
+    let url = args
+        .first()
+        .ok_or("uso: rush --shot <url> <saida.png> [largura] [altura] [--at-ms N]")?;
+    let out = args.get(1).ok_or("falta o arquivo de saída")?;
+    let w: u32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1280);
+    let vh: u32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(800);
+
+    let js_opts = js.on.then_some((&js, w as f32, vh as f32));
+    let Loaded { page, report } = load_js(url, fonts, loader, js_opts)?;
+    fonts.set_scope(Some(crate::webfonts::owner(0, 0)));
+    let t1 = Instant::now();
+    let (tree, anim) = match at_ms {
+        None => (page.layout(w as f32, vh as f32, fonts), String::new()),
+        Some(ms) => {
+            // Linha do tempo começando no carregamento; a página inteira
+            // conta como visível.
+            let mut live = Live::new(&page, w as f32, vh as f32, fonts, 0.0);
+            let view = Rect::new(0.0, 0.0, w as f32, MAX_H as f32);
+            live.frame(&page, ms, view, fonts);
+            let st = live.stats;
+            let anim = format!(
+                "\n  animação em {ms} ms: {} camadas · {} cores · {} layouts · próximo quadro: {}",
+                st.layers,
+                st.colors,
+                st.layouts,
+                live.next_frame(ms, view)
+                    .map_or("nenhum".to_string(), |t| format!("{t:.0} ms"))
+            );
+            (std::mem::take(&mut live.tree), anim)
+        }
+    };
+    let layout_ms = t1.elapsed().as_millis();
+
+    let h = (tree.height.ceil() as u32).clamp(vh, MAX_H);
+    let mut px = vec![0u32; (w * h) as usize];
+    {
+        let mut c = Canvas::new(&mut px, w, h);
+        c.clear(tree.background);
+        c.draw_list(&tree.items, 0.0, 0.0, 1.0, fonts);
+        c.draw_list(&tree.fixed, 0.0, 0.0, 1.0, fonts);
+    }
+    std::fs::write(out, encode_png(&px, w, h)).map_err(|e| format!("{out}: {e}"))?;
+    Ok(format!(
+        "{report} · layout: {layout_ms} ms · itens: {} · altura: {:.0}px → {out}{anim}",
         tree.items.len(),
         tree.height
+    ))
+}
+
+/// Estatísticas de uma série de tempos (ms): média, p50, p95, máximo.
+fn summary(v: &[f64]) -> String {
+    if v.is_empty() {
+        return "sem quadros".into();
+    }
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let at = |q: f64| s[((s.len() - 1) as f64 * q).round() as usize];
+    format!(
+        "{} quadros · média {:.2} ms · p50 {:.2} · p95 {:.2} · máx {:.2}",
+        s.len(),
+        s.iter().sum::<f64>() / s.len() as f64,
+        at(0.5),
+        at(0.95),
+        s[s.len() - 1]
+    )
+}
+
+/// Compõe o cartão como a janela: copia o raster na região mudada e pinta
+/// os `fixed` por cima.
+fn compose(
+    frame: &mut [u32],
+    raster: &PageRaster,
+    r: Rect,
+    tree: &rush_engine::LayoutTree,
+    s: f32,
+    fonts: &Fonts,
+) {
+    let (w, h) = raster.size();
+    raster::blit(raster.pixels(), w, r, frame, w, h, 0, 0);
+    let mut c = Canvas::new(frame, w, h);
+    c.set_clip(r);
+    c.draw_list(&tree.fixed, 0.0, 0.0, s, fonts);
+}
+
+pub fn bench_scroll(
+    args: &[String],
+    fonts: &Fonts,
+    loader: &dyn ResourceLoader,
+) -> Result<String, String> {
+    let url = args
+        .first()
+        .ok_or("uso: rush --bench-scroll <url> [largura] [altura] [escala]")?;
+    let w: f32 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(1280.0);
+    let vh: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(900.0);
+    let s: f32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(1.0);
+
+    let Loaded { page, report } = load(url, fonts, loader)?;
+    fonts.set_scope(Some(crate::webfonts::owner(0, 0)));
+    let t = Instant::now();
+    let mut live = Live::new(&page, w, vh, fonts, 0.0);
+    let live_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let (cw, ch) = ((w * s).round() as u32, (vh * s).round() as u32);
+    let whole = Rect::new(0.0, 0.0, cw as f32, ch as f32);
+    let mut raster = PageRaster::new();
+    let mut frame = vec![0u32; (cw * ch) as usize];
+    let mut generation = 1u64;
+
+    // Pintura completa, para comparar.
+    let mut full = Vec::new();
+    for _ in 0..3 {
+        let t = Instant::now();
+        raster.invalidate();
+        raster.update(&live.tree, generation, (cw, ch), s, 0, &[], fonts);
+        compose(&mut frame, &raster, whole, &live.tree, s, fonts);
+        full.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Rolagem: um "dente" de roda (100 px) a cada 3 quadros até o fim da
+    // página, quadros a 60 Hz, como a janela.
+    let max = (live.tree.height - vh).max(0.0);
+    let dt = 1000.0 / 60.0;
+    let mut sc = SmoothScroll::new();
+    let mut now = 0.0;
+    let mut times = Vec::new();
+    let mut painted = 0u64;
+    let mut fulls = 0;
+    let mut layouts = 0;
+    let mut i = 0u32;
+    while i < 20_000 {
+        if i % 3 == 0 && sc.target() < max {
+            sc.scroll_by(100.0, max, now, SCROLL_MS);
+        }
+        if !sc.animating() && sc.pos() >= max {
+            break;
+        }
+        let t = Instant::now();
+        let y = sc.tick(now);
+        let view = Rect::new(0.0, y, w, vh);
+        let up = live.frame(&page, now, view, fonts);
+        if up.full {
+            generation += 1;
+            layouts += 1;
+        }
+        let (work, changed) = raster.update(
+            &live.tree,
+            generation,
+            (cw, ch),
+            s,
+            (y * s).round() as i32,
+            &up.page,
+            fonts,
+        );
+        let mut region = changed;
+        for f in &up.fixed {
+            let r = raster::snap(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s).outset(2.0));
+            region = Some(region.map_or(r, |x| x.union(&r)));
+        }
+        if let Some(r) = region {
+            compose(
+                &mut frame,
+                &raster,
+                r.intersect(&whole),
+                &live.tree,
+                s,
+                fonts,
+            );
+        }
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        painted += work.painted;
+        fulls += work.full as u32;
+        now += dt;
+        i += 1;
+    }
+    let frames = times.len().max(1) as u64;
+    let end_y = sc.pos();
+
+    // O raster incremental tem que ser igual a uma pintura do zero.
+    let mut fresh = PageRaster::new();
+    fresh.update(
+        &live.tree,
+        generation,
+        (cw, ch),
+        s,
+        (end_y * s).round() as i32,
+        &[],
+        fonts,
+    );
+    let diff = raster
+        .pixels()
+        .iter()
+        .zip(fresh.pixels())
+        .filter(|(a, b)| a != b)
+        .count();
+
+    // Animações paradas no topo: 2 s de quadros pedidos pela página.
+    sc.jump(0.0);
+    raster.update(&live.tree, generation, (cw, ch), s, 0, &[], fonts);
+    let view = Rect::new(0.0, 0.0, w, vh);
+    let mut anim = Vec::new();
+    let mut anim_px = 0u64;
+    let start = now;
+    let mut clock = FrameClock::new(60.0);
+    while now < start + 2000.0 {
+        let Some(at) = clock.next(now, live.next_frame(now, view), true) else {
+            break;
+        };
+        now = at.max(now);
+        let t = Instant::now();
+        let up = live.frame(&page, now, view, fonts);
+        if up.full {
+            generation += 1;
+        }
+        let (work, changed) =
+            raster.update(&live.tree, generation, (cw, ch), s, 0, &up.page, fonts);
+        let mut region = changed;
+        for f in &up.fixed {
+            let r = raster::snap(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s).outset(2.0));
+            region = Some(region.map_or(r, |x| x.union(&r)));
+        }
+        if let Some(r) = region {
+            compose(
+                &mut frame,
+                &raster,
+                r.intersect(&whole),
+                &live.tree,
+                s,
+                fonts,
+            );
+        }
+        anim.push(t.elapsed().as_secs_f64() * 1000.0);
+        anim_px += work.painted;
+        clock.frame(now);
+        clock.cost(anim[anim.len() - 1]);
+        now += 0.01;
+    }
+    let idle = match live.next_frame(now, view) {
+        None => "nenhum (ocioso)".to_string(),
+        Some(t) => format!("em {:.0} ms", t - now),
+    };
+    let st = live.stats;
+    Ok(format!(
+        "{report}\n  viewport {w}×{vh} × {s} · altura {:.0}px · estilo+layout inicial {live_ms:.1} ms · camadas animadas {} · cores {}\n  \
+         pintura completa: {}\n  \
+         rolagem até {end_y:.0}px: {} · {:.0} px pintados/quadro ({:.1}% do cartão) · {fulls} completas · {layouts} layouts\n  \
+         raster incremental × pintura do zero: {diff} pixels diferentes\n  \
+         animações no topo (2 s): {} · {:.0} px pintados/quadro · CPU {:.0}%\n  \
+         próximo quadro pedido: {idle}",
+        live.tree.height,
+        st.layers,
+        st.colors,
+        summary(&full),
+        summary(&times),
+        painted as f64 / frames as f64,
+        painted as f64 / frames as f64 / (cw as f64 * ch as f64) * 100.0,
+        summary(&anim),
+        anim_px as f64 / anim.len().max(1) as f64,
+        anim.iter().sum::<f64>() / 20.0,
     ))
 }
 
@@ -169,4 +483,87 @@ fn adler32(data: &[u8]) -> u32 {
         b %= 65521;
     }
     (b << 16) | a
+}
+
+pub fn bench_anim(
+    args: &[String],
+    fonts: &Fonts,
+    loader: &dyn ResourceLoader,
+) -> Result<String, String> {
+    let url = args
+        .first()
+        .ok_or("uso: rush --bench-anim <url> [ms] [largura] [altura]")?;
+    let ms: f64 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(3000.0);
+    let w: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1280.0);
+    let vh: f32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(900.0);
+
+    let Loaded { page, report } = load(url, fonts, loader)?;
+    fonts.set_scope(Some(crate::webfonts::owner(0, 0)));
+    let mut live = Live::new(&page, w, vh, fonts, 0.0);
+    let (cw, ch) = (w as u32, vh as u32);
+    let whole = Rect::new(0.0, 0.0, cw as f32, ch as f32);
+    let view = Rect::new(0.0, 0.0, w, vh);
+    let mut raster = PageRaster::new();
+    let mut frame = vec![0u32; (cw * ch) as usize];
+    let mut generation = 1u64;
+    raster.update(&live.tree, generation, (cw, ch), 1.0, 0, &[], fonts);
+    let mut clock = FrameClock::new(60.0);
+    let (mut now, mut times, mut px, mut layouts) = (0.0, Vec::new(), 0u64, 0);
+    while now < ms {
+        let Some(at) = clock.next(now, live.next_frame(now, view), true) else {
+            break;
+        };
+        now = at.max(now);
+        if now >= ms {
+            break;
+        }
+        let t = Instant::now();
+        let up = live.frame(&page, now, view, fonts);
+        if up.full {
+            generation += 1;
+            layouts += 1;
+        }
+        let (work, changed) =
+            raster.update(&live.tree, generation, (cw, ch), 1.0, 0, &up.page, fonts);
+        let mut region = changed;
+        for f in &up.fixed {
+            let r = raster::snap(f.outset(2.0));
+            region = Some(region.map_or(r, |x| x.union(&r)));
+        }
+        if let Some(r) = region {
+            compose(
+                &mut frame,
+                &raster,
+                r.intersect(&whole),
+                &live.tree,
+                1.0,
+                fonts,
+            );
+        }
+        let dt = t.elapsed().as_secs_f64() * 1000.0;
+        times.push(dt);
+        px += work.painted;
+        clock.frame(now);
+        clock.cost(dt);
+        now += 0.01;
+    }
+    let busy: f64 = times.iter().sum();
+    // O raster incremental tem de bater com uma pintura do zero.
+    let diff = {
+        let mut r = PageRaster::new();
+        r.update(&live.tree, generation, (cw, ch), 1.0, 0, &[], fonts);
+        r.pixels()
+            .iter()
+            .zip(raster.pixels())
+            .filter(|(a, b)| a != b)
+            .count()
+    };
+    Ok(format!(
+        "{report}
+  animação {ms:.0} ms: {} · {:.0} px/quadro · {:.1} quadros/s · CPU {:.1}% · layouts {layouts} · pixels diferentes {diff}",
+        summary(&times),
+        px as f64 / times.len().max(1) as f64,
+        times.len() as f64 / (ms / 1000.0),
+        busy / ms * 100.0,
+    ))
 }

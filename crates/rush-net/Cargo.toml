@@ -10,3 +10,4 @@ publish.workspace = true
 rush-engine.workspace = true
 ureq.workspace = true
 url.workspace = true
+flate2.workspace = true

@@ -8,11 +8,15 @@
 //! marco 3.
 
 mod call;
+pub(crate) mod coro;
 mod interp;
+pub(crate) mod jobs;
+pub(crate) mod module;
 pub(crate) mod ops;
 pub(crate) mod props;
+pub(crate) mod proxy;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use crate::bytecode::{Code, ScriptInfo};
@@ -41,6 +45,8 @@ pub(crate) struct Frame {
     pub(crate) new_target: Value,
     pub(crate) construct: bool,
     pub(crate) derived: bool,
+    /// Corrotina dona do frame (gerador, função async).
+    pub(crate) co: Option<ObjRef>,
 }
 
 pub(crate) struct Handler {
@@ -76,11 +82,87 @@ pub(crate) struct Realm {
     pub(crate) object_ctor: Option<ObjRef>,
     pub(crate) array_ctor: Option<ObjRef>,
     pub(crate) function_ctor: Option<ObjRef>,
+    pub(crate) generator_proto: Option<ObjRef>,
+    pub(crate) async_generator_proto: Option<ObjRef>,
+    pub(crate) async_iterator_proto: Option<ObjRef>,
+    pub(crate) async_from_sync_proto: Option<ObjRef>,
+    pub(crate) generator_function_proto: Option<ObjRef>,
+    pub(crate) async_function_proto: Option<ObjRef>,
+    pub(crate) async_generator_function_proto: Option<ObjRef>,
+    pub(crate) promise_proto: Option<ObjRef>,
+    pub(crate) promise_ctor: Option<ObjRef>,
+    pub(crate) promise_then: Option<ObjRef>,
+    pub(crate) map_proto: Option<ObjRef>,
+    pub(crate) set_proto: Option<ObjRef>,
+    pub(crate) weakmap_proto: Option<ObjRef>,
+    pub(crate) weakset_proto: Option<ObjRef>,
+    pub(crate) weakref_proto: Option<ObjRef>,
+    pub(crate) finreg_proto: Option<ObjRef>,
+    pub(crate) map_iter_proto: Option<ObjRef>,
+    pub(crate) set_iter_proto: Option<ObjRef>,
+    pub(crate) regexp_proto: Option<ObjRef>,
+    pub(crate) regexp_ctor: Option<ObjRef>,
+    pub(crate) regexp_exec: Option<ObjRef>,
+    pub(crate) regexp_str_iter_proto: Option<ObjRef>,
+    pub(crate) date_proto: Option<ObjRef>,
+    pub(crate) bigint_proto: Option<ObjRef>,
+    pub(crate) array_buffer_proto: Option<ObjRef>,
+    pub(crate) shared_array_buffer_proto: Option<ObjRef>,
+    pub(crate) data_view_proto: Option<ObjRef>,
+    pub(crate) typed_array_proto: Option<ObjRef>,
+    pub(crate) typed_array_ctor: Option<ObjRef>,
+    pub(crate) typed_array_protos: [Option<ObjRef>; 11],
+    pub(crate) aggregate_error_proto: Option<ObjRef>,
+    pub(crate) iterator_helper_proto: Option<ObjRef>,
+    pub(crate) wrap_for_valid_iter_proto: Option<ObjRef>,
+    /// Par acessor `{get, set}` = %ThrowTypeError%, compartilhado pelo
+    /// `arguments.callee` de funções estritas.
+    pub(crate) strict_callee: Option<ObjRef>,
+    /// Símbolo privado onde os objetos `Intl.*` guardam suas opções.
+    pub(crate) intl_slot: Option<SymRef>,
+    pub(crate) intl_protos: [Option<ObjRef>; 8],
 }
 
 impl Realm {
     fn roots(&self) -> impl Iterator<Item = Value> + '_ {
         [
+            self.generator_proto,
+            self.async_generator_proto,
+            self.async_iterator_proto,
+            self.async_from_sync_proto,
+            self.generator_function_proto,
+            self.async_function_proto,
+            self.async_generator_function_proto,
+            self.promise_proto,
+            self.promise_ctor,
+            self.promise_then,
+            self.map_proto,
+            self.set_proto,
+            self.weakmap_proto,
+            self.weakset_proto,
+            self.weakref_proto,
+            self.finreg_proto,
+            self.map_iter_proto,
+            self.set_iter_proto,
+            self.regexp_proto,
+            self.regexp_ctor,
+            self.regexp_exec,
+            self.regexp_str_iter_proto,
+            self.date_proto,
+            self.bigint_proto,
+            self.array_buffer_proto,
+            self.shared_array_buffer_proto,
+            self.data_view_proto,
+            self.typed_array_proto,
+            self.typed_array_ctor,
+            self.aggregate_error_proto,
+            self.iterator_helper_proto,
+            self.wrap_for_valid_iter_proto,
+            self.strict_callee,
+        ]
+        .into_iter()
+        .chain(self.typed_array_protos)
+        .chain([
             self.global,
             self.object_proto,
             self.function_proto,
@@ -104,10 +186,11 @@ impl Realm {
             self.object_ctor,
             self.array_ctor,
             self.function_ctor,
-        ]
-        .into_iter()
+        ])
+        .chain(self.intl_protos)
         .flatten()
         .map(Value::Object)
+        .chain(self.intl_slot.map(Value::Symbol))
     }
 }
 
@@ -171,6 +254,11 @@ pub(crate) struct Atoms {
     pub(crate) raw: Key,
     pub(crate) return_: Key,
     pub(crate) to_json: Key,
+    pub(crate) then: Key,
+    pub(crate) last_index: Key,
+    pub(crate) index: Key,
+    pub(crate) input: Key,
+    pub(crate) groups: Key,
     pub(crate) empty: StrRef,
     /// Resultados de `typeof`: undefined, object, boolean, number, string,
     /// symbol, function, bigint.
@@ -235,6 +323,8 @@ pub struct HeapStats {
 }
 
 type ConsoleFn = Box<dyn FnMut(ConsoleLevel, &str)>;
+type RejectionFn = Box<dyn FnMut(&mut Runtime, Value, Value)>;
+type ExceptionFn = Box<dyn FnMut(&mut Runtime, &JsError)>;
 
 pub struct Runtime {
     pub(crate) heap: Heap,
@@ -260,12 +350,36 @@ pub struct Runtime {
     /// `new.target` da chamada nativa atual (`Undefined` se não é `new`).
     pub(crate) native_new_target: Value,
     pub(crate) native_callee: Option<ObjRef>,
+    /// Unidades UTF-16 da última string grande usada por RegExp (laços de
+    /// `exec` sobre o mesmo texto). Limpo a cada coleta.
+    pub(crate) units_cache: Option<(StrRef, Rc<[u16]>)>,
     console: Option<ConsoleFn>,
     gc_stress: bool,
     /// Registro de `Symbol.for`.
     pub(crate) symbol_registry: Vec<(StrRef, SymRef)>,
     /// Arrays em `join` (evita recursão infinita em estruturas cíclicas).
     pub(crate) join_stack: Vec<ObjRef>,
+    /// Fila de microtarefas (jobs de promises e `queueMicrotask`).
+    pub(crate) jobs: VecDeque<jobs::Job>,
+    /// Promises rejeitadas ainda sem handler (avisadas no fim do ciclo).
+    pub(crate) pending_rejections: Vec<ObjRef>,
+    rejection_hook: Option<RejectionFn>,
+    exception_hook: Option<ExceptionFn>,
+    /// Roda as microtarefas sozinho ao fim de `eval_script`/`call` quando a
+    /// pilha de JS fica vazia (o "checkpoint" do HTML).
+    auto_microtasks: bool,
+    in_checkpoint: bool,
+    /// Modo da retomada de uma corrotina (`RESUME_*`), lido pelo `yield*`.
+    pub(crate) resume_mode: u8,
+    /// Alvos de `WeakRef.deref()` mantidos vivos até o fim do job atual.
+    pub(crate) kept_alive: Vec<Value>,
+    /// Módulos ES carregados.
+    pub(crate) modules: module::Modules,
+    /// Objetos de template (`` tag`...` ``) por sítio: (código, índice). O
+    /// `Rc<Code>` impede que o endereço do código seja reaproveitado.
+    pub(crate) template_cache: HashMap<(usize, u32), (Rc<Code>, ObjRef), FastBuild>,
+    /// Fuso horário local fixado (minutos a leste de UTC); `None` = do SO.
+    pub(crate) date_tz_offset: Option<i32>,
 }
 
 impl Default for Runtime {
@@ -319,6 +433,11 @@ impl Runtime {
             raw: k("raw"),
             return_: k("return"),
             to_json: k("toJSON"),
+            then: k("then"),
+            last_index: k("lastIndex"),
+            index: k("index"),
+            input: k("input"),
+            groups: k("groups"),
             empty: heap.intern_pinned(""),
             typeofs: [
                 "undefined",
@@ -349,10 +468,22 @@ impl Runtime {
             in_native: false,
             native_new_target: Value::Undefined,
             native_callee: None,
+            units_cache: None,
             console: None,
             gc_stress: false,
             symbol_registry: Vec::new(),
             join_stack: Vec::new(),
+            jobs: VecDeque::new(),
+            pending_rejections: Vec::new(),
+            rejection_hook: None,
+            exception_hook: None,
+            auto_microtasks: true,
+            in_checkpoint: false,
+            resume_mode: 0,
+            kept_alive: Vec::new(),
+            modules: module::Modules::default(),
+            template_cache: HashMap::default(),
+            date_tz_offset: None,
         };
         crate::builtins::setup(&mut rt);
         rt
@@ -365,7 +496,23 @@ impl Runtime {
         let code = self
             .compile_script(src, filename)
             .map_err(|e| self.to_js_error(e))?;
-        self.run_code(code).map_err(|e| self.to_js_error(e))
+        let r = self.run_code(code);
+        let r = self.finish_outer(r);
+        r.map_err(|e| self.to_js_error(e))
+    }
+
+    /// Fim de uma execução vinda do embutidor: com a pilha de JS vazia,
+    /// roda as microtarefas (checkpoint), mantendo o resultado enraizado.
+    pub(crate) fn finish_outer(&mut self, r: JsResult<Value>) -> JsResult<Value> {
+        if self.auto_microtasks && self.frames.is_empty() && !self.in_checkpoint {
+            let v = match r {
+                Ok(v) | Err(v) => v,
+            };
+            let root = self.root(v);
+            self.run_microtasks();
+            self.unroot(root);
+        }
+        r
     }
 
     pub(crate) fn compile_script(&mut self, src: &str, filename: &str) -> JsResult<Rc<Code>> {
@@ -413,6 +560,7 @@ impl Runtime {
             new_target: Value::Undefined,
             construct: false,
             derived: false,
+            co: None,
         });
         self.pc = 0;
         let depth = self.frames.len() - 1;
@@ -530,6 +678,7 @@ impl Runtime {
             Some(_) => None,
             None => self.realm.object_proto,
         };
+        let id = [id as u32, (id >> 32) as u32];
         Value::Object(self.alloc_obj(Object::new(p, ObjKind::Host { tag, id })))
     }
 
@@ -537,7 +686,7 @@ impl Runtime {
     pub fn host_data(&self, v: Value) -> Option<(u32, u64)> {
         match v {
             Value::Object(o) => match self.heap.obj(o).kind {
-                ObjKind::Host { tag, id } => Some((tag, id)),
+                ObjKind::Host { tag, id } => Some((tag, id[0] as u64 | (id[1] as u64) << 32)),
                 _ => None,
             },
             _ => None,
@@ -628,13 +777,115 @@ impl Runtime {
     }
 
     pub fn call(&mut self, f: Value, this: Value, args: &[Value]) -> Result<Value, JsError> {
-        self.call_function(f, this, args)
-            .map_err(|e| self.to_js_error(e))
+        let r = self.call_function(f, this, args);
+        let r = self.finish_outer(r);
+        r.map_err(|e| self.to_js_error(e))
     }
 
     pub fn construct(&mut self, f: Value, args: &[Value]) -> Result<Value, JsError> {
-        self.construct_with(f, args, f)
-            .map_err(|e| self.to_js_error(e))
+        let r = self.construct_with(f, args, f);
+        let r = self.finish_outer(r);
+        r.map_err(|e| self.to_js_error(e))
+    }
+
+    // -------------------------------------------------------- microtarefas
+
+    /// Roda a fila de microtarefas até esvaziar (inclusive as que forem
+    /// criadas no caminho). O laço de eventos do navegador chama isto depois
+    /// de cada tarefa; exceções de `queueMicrotask` são relatadas e não
+    /// interrompem a fila. No fim, avisa as rejeições sem tratamento.
+    pub fn run_microtasks(&mut self) {
+        if self.in_checkpoint {
+            return;
+        }
+        self.in_checkpoint = true;
+        loop {
+            while let Some(job) = self.jobs.pop_front() {
+                if let Err(e) = self.run_job(job) {
+                    self.report_exception(e);
+                }
+                self.temp_roots.clear();
+            }
+            self.kept_alive.clear();
+            if !self.flush_rejections() && self.jobs.is_empty() {
+                break;
+            }
+        }
+        self.in_checkpoint = false;
+    }
+
+    /// `true` se há microtarefas na fila.
+    pub fn has_pending_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    /// Enfileira uma função como microtarefa (`queueMicrotask`).
+    pub fn queue_microtask(&mut self, f: Value) {
+        self.jobs.push_back(jobs::Job::Call(f, Value::Undefined));
+    }
+
+    /// Liga/desliga o checkpoint automático de microtarefas no fim de
+    /// `eval_script`, `eval_module`, `call` e `construct` (ligado por padrão).
+    pub fn set_auto_microtasks(&mut self, on: bool) {
+        self.auto_microtasks = on;
+    }
+
+    /// Recebe as promises rejeitadas sem handler: `(promise, motivo)`. Sem
+    /// isto, vão para o console como `Uncaught (in promise)`.
+    pub fn set_rejection_handler(&mut self, f: impl FnMut(&mut Runtime, Value, Value) + 'static) {
+        self.rejection_hook = Some(Box::new(f));
+    }
+
+    /// Recebe exceções não capturadas de microtarefas e callbacks internos.
+    /// Sem isto, vão para o console.
+    pub fn set_exception_handler(&mut self, f: impl FnMut(&mut Runtime, &JsError) + 'static) {
+        self.exception_hook = Some(Box::new(f));
+    }
+
+    /// Relata uma exceção que escapou de um job.
+    pub(crate) fn report_exception(&mut self, e: Value) {
+        let err = self.to_js_error(e);
+        if let Some(mut h) = self.exception_hook.take() {
+            h(self, &err);
+            if self.exception_hook.is_none() {
+                self.exception_hook = Some(h);
+            }
+        } else {
+            let msg = format!("Uncaught {err}");
+            self.console_out(ConsoleLevel::Error, &msg);
+        }
+    }
+
+    /// Avisa as rejeições não tratadas; `true` se avisou alguma.
+    fn flush_rejections(&mut self) -> bool {
+        if self.pending_rejections.is_empty() {
+            return false;
+        }
+        let list = std::mem::take(&mut self.pending_rejections);
+        let mut any = false;
+        for p in list {
+            let (handled, reason) = match &self.heap.obj(p).kind {
+                crate::heap::ObjKind::Promise(d) => (d.handled, d.result),
+                _ => continue,
+            };
+            if handled {
+                continue;
+            }
+            any = true;
+            let root = self.root(Value::Object(p));
+            if let Some(mut h) = self.rejection_hook.take() {
+                h(self, Value::Object(p), reason);
+                if self.rejection_hook.is_none() {
+                    self.rejection_hook = Some(h);
+                }
+            } else {
+                let err = self.to_js_error(reason);
+                let msg = format!("Uncaught (in promise) {err}");
+                self.console_out(ConsoleLevel::Error, &msg);
+            }
+            self.unroot(root);
+        }
+        any
     }
 
     /// Cria um TypeError (para funções nativas devolverem em `Err`).
@@ -697,6 +948,7 @@ impl Runtime {
 
     /// Coleta de lixo completa (só entre execuções ou em pontos seguros).
     pub fn gc(&mut self) {
+        self.units_cache = None;
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
         let mut envs = Vec::new();
@@ -706,10 +958,20 @@ impl Runtime {
             if let Some(c) = f.callee {
                 roots.push(Value::Object(c));
             }
+            if let Some(c) = f.co {
+                roots.push(Value::Object(c));
+            }
             if let Some(e) = f.env {
                 envs.push(e);
             }
         }
+        for j in &self.jobs {
+            j.roots(&mut roots);
+        }
+        roots.extend(self.pending_rejections.iter().map(|&p| Value::Object(p)));
+        roots.extend_from_slice(&self.kept_alive);
+        self.modules.roots(&mut roots, &mut envs);
+        roots.extend(self.template_cache.values().map(|(_, o)| Value::Object(*o)));
         for h in &self.handlers {
             if let Some(e) = h.env {
                 envs.push(e);
@@ -735,7 +997,10 @@ impl Runtime {
         if let Some(c) = self.native_callee {
             roots.push(Value::Object(c));
         }
-        self.heap.collect(&roots, &envs);
+        let cleanups = self.heap.collect(&roots, &envs);
+        for reg in cleanups {
+            self.jobs.push_back(jobs::Job::Cleanup(reg));
+        }
     }
 
     #[inline]
@@ -755,6 +1020,11 @@ impl Runtime {
     /// Bytes ocupados pelo heap de JS (estimativa).
     pub fn heap_bytes(&self) -> usize {
         self.heap.heap_bytes()
+    }
+
+    /// Memória do heap por categoria (nome, bytes), para diagnóstico.
+    pub fn heap_breakdown(&self) -> Vec<(&'static str, usize)> {
+        self.heap.breakdown()
     }
 
     pub fn heap_stats(&self) -> HeapStats {
@@ -806,7 +1076,7 @@ impl Runtime {
 
     pub(crate) fn alloc_array(&mut self, items: Vec<Value>) -> ObjRef {
         let mut o = Object::new(self.realm.array_proto, ObjKind::Array);
-        o.elements = items;
+        o.elements = items.into();
         self.alloc_obj(o)
     }
 

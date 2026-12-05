@@ -10,6 +10,11 @@
 //!   CSS Fonts 4 (peso mais próximo, estilo, `unicode-range`), usadas tanto
 //!   pelo motor (para saber o que baixar) quanto pelo adaptador de texto.
 //! - [`Kerning`]: kerning de pares do `GPOS` (ou da tabela `kern` antiga).
+//! - [`Gsub`]: substituições do `GSUB` (ligaduras, contextuais, `tnum`...),
+//!   a parte de substituição da moldagem de texto.
+//! - [`CharMap`] e [`subset`]: `cmap` próprio (para escolher fallback sem
+//!   abrir a fonte) e subconjunto de contornos (para abrir fontes grandes do
+//!   sistema só com os glifos usados).
 
 mod bits;
 mod brotli;
@@ -17,18 +22,22 @@ mod brotli;
 mod brotli_tables;
 pub mod face;
 mod glyf;
+mod gsub;
 mod inflate;
 mod kern;
 mod sfnt;
+mod subset;
 mod var;
 mod woff;
 mod woff2;
 
 pub use brotli::decompress as brotli_decompress;
 pub use face::{FaceDescriptor, UnicodeRanges};
+pub use gsub::{script_of, Glyph, Gsub, Tag};
 pub use inflate::zlib_decompress;
 pub use kern::Kerning;
 pub use sfnt::Sfnt;
+pub use subset::{glyph_count, subset, CharMap};
 pub use var::{instance, variation_axes, Axis};
 
 /// Tamanho máximo de uma fonte decodificada (proteção de memória).

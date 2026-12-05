@@ -2,27 +2,35 @@
 //!
 //! O laço de eventos usa `ControlFlow::Wait`: sem eventos, a aplicação não
 //! consome CPU (nada de polling nem de redesenho contínuo). Carregamentos
-//! rodam em threads e acordam a interface por `EventLoopProxy`.
+//! rodam em threads e acordam a interface por `EventLoopProxy`. Só enquanto
+//! há animação visível ou rolagem suave em curso o laço acorda por relógio
+//! (`ControlFlow::WaitUntil`, no máximo ~60 quadros/s), e cada quadro pinta
+//! só o que mudou (ver `raster` e o ADR 0010).
 
 use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use rush_core::{display_host, resolve_input, TabId, Tabs};
-use rush_engine::{Images, LayoutTree, Page, WebFont};
+use rush_core::motion::{SCROLL_MS, SCROLL_PAGE_MS};
+use rush_core::{display_host, resolve_input, FrameClock, SmoothScroll, TabId, Tabs};
+use rush_engine::{Images, Live, Page, Update, WebFont};
 use rush_gfx::{Color, FontSpec, Rect};
 use rush_paint::Canvas;
 use rush_text::Fonts;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event::{
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
+};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::internal::{error_page, AppLoader, HOME};
+use crate::raster::{self, PageRaster};
 use crate::ui::{self, Geom, Painter, CARD_RADIUS, SIDEBAR_W, THEME};
 use crate::webfonts::{self, Fetch};
 
@@ -47,16 +55,33 @@ pub enum UserEvent {
         seq: u64,
         fonts: Vec<WebFont>,
     },
+    /// O JS de uma página tem trabalho (resposta de rede): ver `crate::js`.
+    Js,
 }
 
 pub struct TabContent {
     page: Page,
     /// Dono das fontes da web desta página no registro de fontes.
     font_owner: u64,
-    /// Layout em cache e o viewport para o qual foi calculado. Abas em
-    /// segundo plano descartam o layout para economizar memória.
-    layout: Option<(LayoutTree, f32, f32)>,
+    /// Documento vivo: layout corrente (para o viewport em que foi
+    /// calculado), `:hover`, animações e transições. Abas em segundo plano o
+    /// descartam para economizar memória.
+    live: Option<Live>,
     layout_ms: u32,
+    /// Identidade do layout corrente: muda a cada layout novo, e o raster da
+    /// página então repinta tudo (ver [`next_gen`]).
+    generation: u64,
+    /// Rolagem suave (a posição exibida fica em `Tab::scroll_y`).
+    scroll: SmoothScroll,
+}
+
+/// Px CSS por "dente" da roda do mouse (o mesmo do Chrome).
+const WHEEL_STEP: f32 = 100.0;
+
+/// Gerações de layout, únicas entre abas.
+fn next_gen() -> u64 {
+    static GEN: AtomicU64 = AtomicU64::new(1);
+    GEN.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,6 +122,30 @@ pub struct App {
     compact: bool,
     peek: bool,
     scale: f32,
+    /// Origem do relógio dos quadros e das animações.
+    epoch: Instant,
+    clock: FrameClock,
+    /// Janela minimizada ou coberta: nada de quadros.
+    hidden: bool,
+    /// Quadro inteiro da janela (px físicos), mantido entre quadros para
+    /// recompor só o que mudou.
+    frame: Vec<u32>,
+    frame_size: (u32, u32),
+    raster: PageRaster,
+    /// A interface mudou: o próximo quadro recompõe a janela inteira.
+    full: bool,
+    /// Áreas do documento (px CSS) a repintar no raster.
+    damage: Vec<Rect>,
+    /// Áreas do cartão (px CSS da janela da página) a recompor (`fixed`).
+    fixed_damage: Vec<Rect>,
+    /// Rolagem (px físicos) do último quadro composto.
+    shown_scroll: Option<i32>,
+    /// Tempo do último quadro (ms), para o rodapé.
+    frame_ms: f32,
+    /// Reavaliar o que está sob o ponteiro (a rolagem suave terminou).
+    rehover: bool,
+    /// JS das páginas (`RUSH_JS=1`, ADR 0011).
+    js: crate::js::Pages,
 }
 
 impl App {
@@ -106,7 +155,9 @@ impl App {
         loader: AppLoader,
         start_url: String,
     ) -> Self {
+        let js = crate::js::Pages::new(proxy.clone());
         Self {
+            js,
             proxy,
             loader: Arc::new(loader),
             fonts,
@@ -124,6 +175,18 @@ impl App {
             compact: false,
             peek: false,
             scale: 1.0,
+            epoch: Instant::now(),
+            clock: FrameClock::new(60.0),
+            hidden: false,
+            frame: Vec::new(),
+            frame_size: (0, 0),
+            raster: PageRaster::new(),
+            full: true,
+            damage: Vec::new(),
+            fixed_damage: Vec::new(),
+            shown_scroll: None,
+            frame_ms: 0.0,
+            rehover: false,
         }
     }
 
@@ -147,10 +210,44 @@ impl App {
         Geom::new(w, h, self.tabs.len(), self.compact, self.peek)
     }
 
-    fn redraw(&self) {
+    /// A interface mudou: recompõe a janela inteira no próximo quadro (a
+    /// página em si só é repintada se o conteúdo dela mudou).
+    fn redraw(&mut self) {
+        self.full = true;
+        self.request_frame();
+    }
+
+    fn request_frame(&self) {
         if let Some(w) = &self.win {
             w.window.request_redraw();
         }
+    }
+
+    /// Relógio das animações e da rolagem (ms desde o início).
+    fn now(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Guarda o que um quadro ou o hover mudou na página ativa (para o
+    /// próximo quadro).
+    fn absorb(&mut self, up: Update) {
+        if up.is_empty() {
+            return;
+        }
+        if up.full {
+            if let Some(c) = self.tabs.active_mut().content.as_mut() {
+                c.generation = next_gen();
+            }
+            self.damage.clear();
+            self.fixed_damage.clear();
+        } else {
+            self.damage.extend(up.page);
+            self.fixed_damage.extend(up.fixed);
+        }
+    }
+
+    fn reduced_motion() -> bool {
+        rush_engine::prefers_reduced_motion()
     }
 
     fn update_title(&self) {
@@ -168,7 +265,7 @@ impl App {
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if i != active {
                 if let Some(c) = &mut t.content {
-                    c.layout = None;
+                    c.live = None;
                 }
             }
         }
@@ -367,6 +464,7 @@ impl App {
         fonts: Vec<WebFont>,
     ) {
         let loader = self.loader.clone();
+        let card = self.geom().card;
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
         };
@@ -396,9 +494,14 @@ impl App {
         tab.content = Some(TabContent {
             page,
             font_owner,
-            layout: None,
+            live: None,
+            generation: next_gen(),
+            scroll: SmoothScroll::new(),
             layout_ms: 0,
         });
+        if let Some(c) = tab.content.as_mut() {
+            self.js.attach(id, &mut c.page, (card.w, card.h));
+        }
         self.drop_unused_fonts();
         let is_active = self.tabs.active().id == id;
         if is_active {
@@ -420,7 +523,10 @@ impl App {
         if let Some(c) = tab.content.as_mut() {
             c.page.stats.images = images.len();
             c.page.images.extend(images);
-            c.layout = None; // as imagens mudam tamanhos: refaz o layout
+            // As imagens mudam tamanhos: o próximo quadro refaz o layout.
+            if let Some(l) = c.live.as_mut() {
+                l.invalidate();
+            }
         }
         if self.tabs.active().id == id {
             self.redraw();
@@ -442,7 +548,9 @@ impl App {
         let n = webfonts::register(&self.fonts, c.font_owner, fonts);
         if n > 0 {
             c.page.stats.fonts += n;
-            c.layout = None;
+            if let Some(l) = c.live.as_mut() {
+                l.invalidate();
+            }
             if self.tabs.active().id == id {
                 self.redraw();
             }
@@ -597,7 +705,7 @@ impl App {
         let g = self.geom();
         let tab = self.tabs.active();
         let c = tab.content.as_ref()?;
-        let (layout, _, _) = c.layout.as_ref()?;
+        let layout = &c.live.as_ref()?.tree;
         let href = layout.link_at(x - g.card.x, y - g.card.y + tab.scroll_y)?;
         c.page.resolve(href, &*self.loader)
     }
@@ -617,6 +725,10 @@ impl App {
             }
         }
         let hit = self.hit(x, y);
+        self.page_hover(hit == Hit::Page);
+        if hit == Hit::Page {
+            self.js_mouse(x, y);
+        }
         let link = if hit == Hit::Page {
             self.page_link_at(x, y)
         } else {
@@ -641,6 +753,36 @@ impl App {
         }
     }
 
+    /// Atualiza `:hover` da página com o ponteiro (`inside` = sobre ela).
+    fn page_hover(&mut self, inside: bool) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let now = self.now();
+        let card = self.geom().card;
+        let (mx, my) = self.mouse;
+        let fonts = &self.fonts;
+        let tab = self.tabs.active_mut();
+        let scroll_y = tab.scroll_y;
+        let Some(c) = tab.content.as_mut() else {
+            return;
+        };
+        let Some(live) = c.live.as_mut() else {
+            return;
+        };
+        let (vx, vy) = (mx - card.x, my - card.y);
+        let point = inside.then_some(((vx, vy + scroll_y), (vx, vy)));
+        fonts.set_scope(Some(c.font_owner));
+        let t0 = Instant::now();
+        if let Some(up) = live.hover_at(&c.page, point, fonts, now) {
+            if up.full {
+                c.layout_ms = t0.elapsed().as_millis() as u32;
+            }
+            self.absorb(up);
+            self.request_frame();
+        }
+    }
+
     fn on_click(&mut self, button: MouseButton) {
         let (x, y) = self.mouse;
         let hit = self.hit(x, y);
@@ -648,6 +790,9 @@ impl App {
             match hit {
                 Hit::Tab(i) | Hit::TabClose(i) => self.close_tab(i),
                 Hit::Page => {
+                    if !self.js_click(x, y, true) {
+                        return;
+                    }
                     if let Some(url) = self.page_link_at(x, y) {
                         self.new_background_tab(url);
                     }
@@ -683,6 +828,10 @@ impl App {
             Hit::TabClose(i) => self.close_tab(i),
             Hit::NewTab => self.new_tab(HOME, true),
             Hit::Page => {
+                // Eventos do DOM antes do padrão: o JS pode cancelar o link.
+                if !self.js_click(x, y, false) {
+                    return;
+                }
                 if let Some(url) = self.page_link_at(x, y) {
                     let ctrl = self.mods.control_key() || self.mods.super_key();
                     if ctrl {
@@ -696,21 +845,42 @@ impl App {
         }
     }
 
-    fn scroll_by(&mut self, dy: f32) {
+    /// Rola `dy` px CSS. `dur` > 0 anima (rolagem suave, desligada com
+    /// `prefers-reduced-motion`); 0 vai direto (trackpad, que já é suave).
+    fn scroll_by(&mut self, dy: f32, dur: f64) {
         if self.tabs.is_empty() {
             return;
         }
+        let now = self.now();
         let g = self.geom();
+        let dur = if Self::reduced_motion() { 0.0 } else { dur };
         let tab = self.tabs.active_mut();
-        let max = tab
-            .content
+        let scroll_y = tab.scroll_y;
+        let Some(c) = tab.content.as_mut() else {
+            return;
+        };
+        let max = c
+            .live
             .as_ref()
-            .and_then(|c| c.layout.as_ref())
-            .map_or(0.0, |(l, _, _)| (l.height - g.card.h).max(0.0));
-        let ny = (tab.scroll_y + dy).clamp(0.0, max);
-        if ny != tab.scroll_y {
-            tab.scroll_y = ny;
-            self.redraw();
+            .map_or(0.0, |l| (l.tree.height - g.card.h).max(0.0));
+        if dur > 0.0 {
+            c.scroll.scroll_by(dy, max, now, dur);
+        } else {
+            let target = (c.scroll.target() + dy).clamp(0.0, max);
+            c.scroll.jump(target);
+        }
+        let pos = c.scroll.tick(now);
+        if pos != scroll_y {
+            tab.scroll_y = pos;
+        }
+        let animating = c.scroll.animating();
+        if animating || pos != scroll_y {
+            self.request_frame();
+        }
+        if !animating && pos != scroll_y {
+            // Fim da rolagem: o que está sob o ponteiro mudou.
+            let (x, y) = self.mouse;
+            self.on_mouse_move(x, y);
         }
     }
 
@@ -758,17 +928,23 @@ impl App {
             }
             return;
         }
+        // A página vê a tecla antes (e pode cancelar a rolagem).
+        if !self.js_key(&ev) {
+            return;
+        }
 
         let (_, h) = self.logical_size();
         let page = (h - 2.0 * ui::GAP) * 0.9;
         match &ev.logical_key {
-            Key::Named(NamedKey::ArrowDown) => self.scroll_by(48.0),
-            Key::Named(NamedKey::ArrowUp) => self.scroll_by(-48.0),
-            Key::Named(NamedKey::PageDown) => self.scroll_by(page),
-            Key::Named(NamedKey::PageUp) => self.scroll_by(-page),
-            Key::Named(NamedKey::Space) => self.scroll_by(if shift { -page } else { page }),
-            Key::Named(NamedKey::Home) => self.scroll_by(-1e9),
-            Key::Named(NamedKey::End) => self.scroll_by(1e9),
+            Key::Named(NamedKey::ArrowDown) => self.scroll_by(48.0, SCROLL_MS),
+            Key::Named(NamedKey::ArrowUp) => self.scroll_by(-48.0, SCROLL_MS),
+            Key::Named(NamedKey::PageDown) => self.scroll_by(page, SCROLL_PAGE_MS),
+            Key::Named(NamedKey::PageUp) => self.scroll_by(-page, SCROLL_PAGE_MS),
+            Key::Named(NamedKey::Space) => {
+                self.scroll_by(if shift { -page } else { page }, SCROLL_PAGE_MS)
+            }
+            Key::Named(NamedKey::Home) => self.scroll_by(-1e9, SCROLL_PAGE_MS),
+            Key::Named(NamedKey::End) => self.scroll_by(1e9, SCROLL_PAGE_MS),
             Key::Named(NamedKey::Backspace) if alt => self.back(),
             _ => {}
         }
@@ -780,82 +956,258 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
+        let now = self.now();
         let card = self.geom().card;
         let (vw, vh) = (card.w, card.h);
         let fonts = &self.fonts;
         let tab = self.tabs.active_mut();
-        if let Some(c) = &mut tab.content {
-            let stale = c.layout.as_ref().map_or(true, |(_, w, h)| {
-                (w - vw).abs() > 0.5 || (h - vh).abs() > 0.5
-            });
-            if stale {
-                let t0 = Instant::now();
-                let tree = c.page.layout(vw, vh, fonts);
+        let Some(c) = &mut tab.content else {
+            return;
+        };
+        // Só as fontes da web desta navegação entram na escolha de faces.
+        fonts.set_scope(Some(c.font_owner));
+        let t0 = Instant::now();
+        match c.live.as_mut() {
+            Some(l) if (l.width - vw).abs() <= 0.5 && (l.height - vh).abs() <= 0.5 => {}
+            Some(l) => {
+                l.resize(&c.page, vw, vh, fonts, now);
                 c.layout_ms = t0.elapsed().as_millis() as u32;
-                c.layout = Some((tree, vw, vh));
+                c.generation = next_gen();
             }
-            if let Some((l, _, _)) = &c.layout {
-                tab.scroll_y = tab.scroll_y.clamp(0.0, (l.height - vh).max(0.0));
+            None => {
+                c.live = Some(Live::new(&c.page, vw, vh, fonts, now));
+                c.layout_ms = t0.elapsed().as_millis() as u32;
+                c.generation = next_gen();
             }
+        }
+        if let Some(l) = &c.live {
+            c.scroll.clamp((l.tree.height - vh).max(0.0));
+            tab.scroll_y = c.scroll.pos();
         }
     }
 
-    fn paint(&self, canvas: &mut Canvas) {
-        let s = self.scale();
-        let (w, h) = (canvas.width() as f32 / s, canvas.height() as f32 / s);
-        let g = Geom::new(w, h, self.tabs.len(), self.compact, self.peek);
-        let th = THEME;
-        let ph = canvas.height() as f32;
+    /// Avança a rolagem suave e as animações da aba ativa até `now` e
+    /// acumula o que precisa ser repintado.
+    fn tick(&mut self, now: f64) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let card = self.geom().card;
+        let fonts = &self.fonts;
+        let tab = self.tabs.active_mut();
+        let Some(c) = tab.content.as_mut() else {
+            return;
+        };
+        let Some(live) = c.live.as_mut() else {
+            return;
+        };
+        let was_scrolling = c.scroll.animating();
+        c.scroll.clamp((live.tree.height - card.h).max(0.0));
+        tab.scroll_y = c.scroll.tick(now);
+        fonts.set_scope(Some(c.font_owner));
+        let view = Rect::new(0.0, tab.scroll_y, card.w, card.h);
+        let t0 = Instant::now();
+        let up = live.frame(&c.page, now, view, fonts);
+        if up.full {
+            c.layout_ms = t0.elapsed().as_millis() as u32;
+            // A altura da página pode ter mudado.
+            c.scroll.clamp((live.tree.height - card.h).max(0.0));
+            tab.scroll_y = c.scroll.pos();
+        }
+        if was_scrolling && !c.scroll.animating() {
+            // Fim da rolagem: o que está sob o ponteiro mudou.
+            self.rehover = true;
+        }
+        self.absorb(up);
+    }
 
-        // Fundo da janela em degradê suave.
-        for y in 0..canvas.height() {
-            canvas.fill_rect(
-                Rect::new(0.0, y as f32, canvas.width() as f32, 1.0),
-                th.frame_at(y as f32, ph),
+    /// Quando a aba ativa quer o próximo quadro (ms do relógio), se quer.
+    fn wanted_frame(&self, now: f64) -> Option<f64> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let card = self.geom().card;
+        let tab = self.tabs.active();
+        let c = tab.content.as_ref()?;
+        let scroll = c.scroll.animating().then_some(now);
+        let view = Rect::new(0.0, tab.scroll_y, card.w, card.h);
+        let anim = c.live.as_ref().and_then(|l| l.next_frame(now, view));
+        match (scroll, anim) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Atualiza o raster da página e recompõe no quadro da janela o que
+    /// mudou. Devolve a região mudada (px físicos), ou `None`.
+    fn prepare(&mut self, fw: u32, fh: u32) -> Option<Rect> {
+        if (fw, fh) != self.frame_size {
+            self.frame = vec![0; fw as usize * fh as usize];
+            self.frame_size = (fw, fh);
+            self.full = true;
+        }
+        let s = self.scale;
+        let g = Geom::new(
+            fw as f32 / s,
+            fh as f32 / s,
+            self.tabs.len(),
+            self.compact,
+            self.peek,
+        );
+        let card = card_px(g.card, s);
+        let (cw, ch) = (card.w as u32, card.h as u32);
+        let mut region: Option<Rect> = None;
+        let damage = std::mem::take(&mut self.damage);
+        let fixed = std::mem::take(&mut self.fixed_damage);
+        let tab = (!self.tabs.is_empty()).then(|| self.tabs.active());
+        let current = tab.and_then(|t| {
+            let c = t.content.as_ref()?;
+            Some((t, c, c.live.as_ref()?))
+        });
+        match current {
+            Some((tab, c, live)) => {
+                let scroll = (tab.scroll_y * s).round() as i32;
+                self.fonts.set_scope(Some(c.font_owner));
+                let (_, changed) = self.raster.update(
+                    &live.tree,
+                    c.generation,
+                    (cw, ch),
+                    s,
+                    scroll,
+                    &damage,
+                    &self.fonts,
+                );
+                let mut add = |r: Rect| region = Some(region.map_or(r, |x| x.union(&r)));
+                if let Some(r) = changed {
+                    add(r.translate(card.x, card.y));
+                }
+                for f in fixed {
+                    let r = Rect::new(f.x * s, f.y * s, f.w * s, f.h * s).outset(2.0);
+                    add(raster::snap(r).translate(card.x, card.y));
+                }
+                if self.shown_scroll != Some(scroll) {
+                    // A barra de rolagem e o que está sob os `fixed` mudaram.
+                    add(card);
+                    self.shown_scroll = Some(scroll);
+                }
+            }
+            None => {
+                self.raster.release();
+                self.shown_scroll = None;
+            }
+        }
+        let mut px = std::mem::take(&mut self.frame);
+        let out = if self.full {
+            self.full = false;
+            self.compose(&mut px, None);
+            Some(Rect::new(0.0, 0.0, fw as f32, fh as f32))
+        } else {
+            region
+                .map(|r| r.intersect(&card))
+                .filter(|r| r.w > 0.0 && r.h > 0.0)
+                .inspect(|r| self.compose(&mut px, Some(*r)))
+        };
+        self.frame = px;
+        out
+    }
+
+    /// Compõe o quadro da janela: tudo (`region = None`) ou só `region`
+    /// (px físicos, dentro do cartão da página).
+    fn compose(&self, px: &mut [u32], region: Option<Rect>) {
+        let (fw, fh) = self.frame_size;
+        let s = self.scale;
+        let g = Geom::new(
+            fw as f32 / s,
+            fh as f32 / s,
+            self.tabs.len(),
+            self.compact,
+            self.peek,
+        );
+        let phys = card_px(g.card, s);
+        let th = THEME;
+        let ph = fh as f32;
+        let clip = region.unwrap_or(Rect::new(0.0, 0.0, fw as f32, fh as f32));
+        let tab = (!self.tabs.is_empty()).then(|| self.tabs.active());
+        let live = tab
+            .and_then(|t| t.content.as_ref())
+            .and_then(|c| c.live.as_ref());
+
+        if region.is_none() {
+            let mut canvas = Canvas::new(px, fw, fh);
+            // Fundo da janela em degradê suave.
+            for y in 0..fh {
+                canvas.fill_rect(
+                    Rect::new(0.0, y as f32, fw as f32, 1.0),
+                    th.frame_at(y as f32, ph),
+                );
+            }
+            let mut p = Painter {
+                c: &mut canvas,
+                s,
+                fonts: &self.fonts,
+            };
+            let card = g.card;
+            p.rrect(
+                Rect::new(card.x - 1.0, card.y - 1.0, card.w + 2.0, card.h + 2.0),
+                CARD_RADIUS + 1.0,
+                th.outline,
+            );
+            let bg = live.map_or(Color::WHITE, |l| l.tree.background);
+            p.rrect(card, CARD_RADIUS, bg);
+        }
+        // Conteúdo que rola: vem pronto do raster.
+        if live.is_some() && self.raster.size() == (phys.w as u32, phys.h as u32) {
+            raster::blit(
+                self.raster.pixels(),
+                phys.w as u32,
+                clip.translate(-phys.x, -phys.y),
+                px,
+                fw,
+                fh,
+                phys.x as i32,
+                phys.y as i32,
             );
         }
-
+        let mut canvas = Canvas::new(px, fw, fh);
+        canvas.set_clip(clip);
         let mut p = Painter {
-            c: canvas,
+            c: &mut canvas,
             s,
             fonts: &self.fonts,
         };
-        self.paint_card(&mut p, &g);
+        self.paint_card(&mut p, &g, phys, clip);
         if let Some(panel) = g.panel {
-            if self.compact {
-                // Barra flutuante sobre a página (modo compacto).
-                p.rrect(
-                    Rect::new(panel.x - 1.0, panel.y - 1.0, panel.w + 2.0, panel.h + 2.0),
-                    12.0,
-                    th.outline,
-                );
-                p.rrect(panel, 12.0, th.frame_at(panel.y * s, ph));
+            // Fora do modo compacto a barra lateral não encosta no cartão.
+            if region.is_none() || self.compact {
+                if self.compact {
+                    // Barra flutuante sobre a página (modo compacto).
+                    p.rrect(
+                        Rect::new(panel.x - 1.0, panel.y - 1.0, panel.w + 2.0, panel.h + 2.0),
+                        12.0,
+                        th.outline,
+                    );
+                    p.rrect(panel, 12.0, th.frame_at(panel.y * s, ph));
+                }
+                self.paint_sidebar(&mut p, &g);
             }
-            self.paint_sidebar(&mut p, &g);
         }
     }
 
-    fn paint_card(&self, p: &mut Painter, g: &Geom) {
-        let th = THEME;
+    /// O que fica por cima do conteúdo da página no cartão: elementos
+    /// `fixed`, barra de rolagem, cantos e a pílula do link.
+    fn paint_card(&self, p: &mut Painter, g: &Geom, phys: Rect, clip: Rect) {
         let s = p.s;
         let card = g.card;
-        let phys = Rect::new(card.x * s, card.y * s, card.w * s, card.h * s);
-        p.rrect(
-            Rect::new(card.x - 1.0, card.y - 1.0, card.w + 2.0, card.h + 2.0),
-            CARD_RADIUS + 1.0,
-            th.outline,
-        );
-
         let tab = (!self.tabs.is_empty()).then(|| self.tabs.active());
         let content = tab.and_then(|t| t.content.as_ref());
-        let layout = content.and_then(|c| c.layout.as_ref());
-        let bg = layout.map_or(Color::WHITE, |(l, _, _)| l.background);
-        p.rrect(card, CARD_RADIUS, bg);
+        let live = content.and_then(|c| c.live.as_ref());
 
-        if let (Some(tab), Some((l, _, _))) = (tab, layout) {
-            p.c.set_clip(phys);
-            p.c.draw_list(&l.items, phys.x, phys.y - tab.scroll_y * s, s, p.fonts);
-            // `position: fixed` não rola com a página.
+        if let (Some(tab), Some(c), Some(live)) = (tab, content, live) {
+            let l = &live.tree;
+            p.fonts.set_scope(Some(c.font_owner));
+            p.c.set_clip(phys.intersect(&clip));
+            // `position: fixed` não rola com a página: é composto por cima
+            // do raster a cada quadro (pode depender do que está embaixo).
             p.c.draw_list(&l.fixed, phys.x, phys.y, s, p.fonts);
             // Barra de rolagem fina, só quando há o que rolar.
             if l.height > card.h + 1.0 {
@@ -868,7 +1220,7 @@ impl App {
                     Color::rgba(0, 0, 0, 70),
                 );
             }
-            p.c.reset_clip();
+            p.c.set_clip(clip);
         } else if tab.is_some_and(|t| t.loading) {
             let f = FontSpec::new(13.0);
             let msg = "Carregando…";
@@ -1052,8 +1404,13 @@ impl App {
         if let Some(c) = tab.and_then(|t| t.content.as_ref()) {
             let st = &c.page.stats;
             let info = format!(
-                "{} nós · html {} ms · layout {} ms",
-                st.nodes, st.parse_ms, c.layout_ms
+                "{} nós · html {} ms · layout {:.0} ms · quadro {:.1} ms",
+                st.nodes,
+                st.parse_ms,
+                c.live
+                    .as_ref()
+                    .map_or(c.layout_ms as f32, |l| l.stats.layout_ms),
+                self.frame_ms
             );
             let x = g.panel.map_or(10.0, |r| r.x + 14.0);
             p.text(
@@ -1118,6 +1475,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
         self.scale = window.scale_factor() as f32;
+        // Quadros no ritmo da tela, até 60 por segundo.
+        let hz = window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map_or(60.0, |mhz| (mhz as f64 / 1000.0).min(60.0));
+        self.clock = FrameClock::new(hz);
         self.win = Some(Win {
             window,
             surface,
@@ -1126,6 +1489,50 @@ impl ApplicationHandler<UserEvent> for App {
         if self.tabs.is_empty() {
             let url = self.start_url.clone();
             self.new_tab(&url, url == HOME);
+        }
+    }
+
+    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+        // Hora do quadro pedido em `about_to_wait`.
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.request_frame();
+        }
+    }
+
+    /// Antes de dormir: decide se o laço acorda por relógio (animação ou
+    /// rolagem em curso, janela visível) ou só com o próximo evento.
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.pump_js();
+        if std::mem::take(&mut self.rehover) {
+            let (x, y) = self.mouse;
+            self.on_mouse_move(x, y);
+        }
+        let now = self.now();
+        let visible = !self.hidden
+            && self.win.as_ref().is_some_and(|w| {
+                let s = w.window.inner_size();
+                s.width > 0 && s.height > 0
+            });
+        let wanted = if visible {
+            self.wanted_frame(now)
+        } else {
+            None
+        };
+        match self.clock.next(now, wanted, visible) {
+            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(
+                self.epoch + Duration::from_secs_f64(t.max(0.0) / 1000.0),
+            )),
+            None => el.set_control_flow(ControlFlow::Wait),
+        }
+        // Timers e quadros de animação do JS acordam o laço.
+        if let Some(w) = self.js_wake() {
+            let sooner = match el.control_flow() {
+                ControlFlow::WaitUntil(t) => w < t,
+                _ => true,
+            };
+            if sooner {
+                el.set_control_flow(ControlFlow::WaitUntil(w));
+            }
         }
     }
 
@@ -1140,6 +1547,8 @@ impl ApplicationHandler<UserEvent> for App {
             } => self.on_loaded(tab, seq, url, result, fonts),
             UserEvent::Images { tab, seq, images } => self.on_images(tab, seq, images),
             UserEvent::Fonts { tab, seq, fonts } => self.on_fonts(tab, seq, fonts),
+            // O JS roda em `about_to_wait`, logo depois deste evento.
+            UserEvent::Js => {}
         }
     }
 
@@ -1149,7 +1558,17 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Resized(_) => self.redraw(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale = scale_factor as f32;
+                self.raster.invalidate();
                 self.redraw();
+            }
+            // Janela coberta ou minimizada: nenhum quadro até voltar.
+            WindowEvent::Occluded(hidden) => {
+                self.hidden = hidden;
+                if hidden {
+                    self.raster.release();
+                } else {
+                    self.redraw();
+                }
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
@@ -1157,6 +1576,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.on_mouse_move(position.x as f32 / s, position.y as f32 / s);
             }
             WindowEvent::CursorLeft { .. } => {
+                self.page_hover(false);
                 if self.hover_link.take().is_some() || self.hover != Hit::None {
                     self.hover = Hit::None;
                     self.redraw();
@@ -1168,14 +1588,14 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => self.on_click(button),
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / self.scale(),
+                // Roda com "dentes": rolagem animada. Trackpad (pixels): o
+                // sistema já suaviza, então vai direto.
+                let (dy, dur) = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => (-y * WHEEL_STEP, SCROLL_MS),
+                    MouseScrollDelta::PixelDelta(p) => (-(p.y as f32) / self.scale(), 0.0),
                 };
                 if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
-                    self.scroll_by(dy);
-                    let (x, y) = self.mouse;
-                    self.on_mouse_move(x, y);
+                    self.scroll_by(dy, dur);
                 }
             }
             WindowEvent::KeyboardInput {
@@ -1191,23 +1611,171 @@ impl ApplicationHandler<UserEvent> for App {
 
 impl App {
     fn render(&mut self) {
+        let t0 = Instant::now();
+        let now = self.now();
         self.ensure_layout();
+        self.tick(now);
+        self.clock.frame(now);
         let Some(mut win) = self.win.take() else {
             return;
         };
         let size = win.window.inner_size();
         if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+            let changed = self.prepare(w.get(), h.get());
             if win.surface.resize(w, h).is_ok() {
                 if let Ok(mut buffer) = win.surface.buffer_mut() {
-                    {
-                        let mut canvas = Canvas::new(&mut buffer[..], w.get(), h.get());
-                        // `paint` só lê o estado; a janela volta logo abaixo.
-                        self.paint(&mut canvas);
-                    }
-                    let _ = buffer.present();
+                    let whole = Rect::new(0.0, 0.0, w.get() as f32, h.get() as f32);
+                    // `age() == 1`: o buffer tem o quadro anterior, então basta
+                    // copiar a parte mudada. Sem mudança (pedido do sistema),
+                    // reapresenta o quadro inteiro.
+                    let r = match changed {
+                        Some(r) if buffer.age() == 1 => r,
+                        _ => whole,
+                    };
+                    raster::blit(&self.frame, w.get(), r, &mut buffer, w.get(), h.get(), 0, 0);
+                    let r = raster::snap(r).intersect(&whole);
+                    let damage = softbuffer::Rect {
+                        x: r.x as u32,
+                        y: r.y as u32,
+                        width: NonZeroU32::new(r.w as u32).unwrap_or(w),
+                        height: NonZeroU32::new(r.h as u32).unwrap_or(h),
+                    };
+                    let _ = buffer.present_with_damage(&[damage]);
                 }
             }
         }
         self.win = Some(win);
+        self.frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.clock.cost(self.frame_ms as f64);
+    }
+}
+
+/// Cartão da página em px físicos inteiros (o raster é alinhado a eles).
+fn card_px(card: Rect, s: f32) -> Rect {
+    let x0 = (card.x * s).round();
+    let y0 = (card.y * s).round();
+    let x1 = (card.right() * s).round();
+    let y1 = (card.bottom() * s).round();
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+// ------------------------------------------------- JS das páginas (ADR 0011)
+
+impl App {
+    /// Roda o JS da aba ativa e aplica o que ele pediu (layout novo,
+    /// título, URL, rolagem, navegação).
+    fn pump_js(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let alive: Vec<TabId> = self.tabs.iter().map(|t| t.id).collect();
+        self.js.retain(|id| alive.contains(&id));
+        let card = self.geom().card;
+        let fonts = &self.fonts;
+        let tab = self.tabs.active_mut();
+        let id = tab.id;
+        let scroll_y = tab.scroll_y;
+        let Some(c) = tab.content.as_mut() else {
+            return;
+        };
+        fonts.set_scope(Some(c.font_owner));
+        let out = self
+            .js
+            .pump(id, &mut c.page, (card.w, card.h), scroll_y, fonts);
+        let mut changed = false;
+        if out.dirty {
+            // Documento mudou: estilos e layout do zero no próximo quadro.
+            c.live = None;
+            changed = true;
+        }
+        if let Some(y) = out.scroll_y {
+            c.scroll.jump(y);
+            tab.scroll_y = y;
+            changed = true;
+        }
+        if let Some(t) = out.title {
+            tab.title = t;
+            changed = true;
+        }
+        if let Some(u) = &out.url {
+            tab.history.replace(u);
+            changed = true;
+        }
+        if out.url.is_some() {
+            self.sync_url_text();
+        }
+        if changed {
+            self.update_title();
+            self.redraw();
+        }
+        if let Some(u) = out.navigate {
+            self.navigate(u);
+        } else if out.reload {
+            self.reload();
+        }
+    }
+
+    /// Próximo despertar pedido pelo JS da aba ativa.
+    fn js_wake(&self) -> Option<Instant> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        self.js.next_wake(self.tabs.active().id)
+    }
+
+    /// Clique na página para o DOM; `false` se o JS cancelou o padrão.
+    fn js_click(&mut self, x: f32, y: f32, middle: bool) -> bool {
+        if self.tabs.is_empty() {
+            return true;
+        }
+        let card = self.geom().card;
+        let mods = crate::js::mods(self.mods);
+        let fonts = &self.fonts;
+        let tab = self.tabs.active_mut();
+        let id = tab.id;
+        let Some(c) = tab.content.as_mut() else {
+            return true;
+        };
+        fonts.set_scope(Some(c.font_owner));
+        let (vx, vy) = (x - card.x, y - card.y);
+        self.js.click(
+            id,
+            &mut c.page,
+            vx,
+            vy,
+            middle,
+            mods,
+            (card.w, card.h),
+            fonts,
+        )
+    }
+
+    fn js_mouse(&mut self, x: f32, y: f32) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let card = self.geom().card;
+        let tab = self.tabs.active_mut();
+        let id = tab.id;
+        if let Some(c) = tab.content.as_mut() {
+            self.js.mouse_move(id, &mut c.page, x - card.x, y - card.y);
+        }
+    }
+
+    /// Tecla para a página; `false` se o JS cancelou o padrão.
+    fn js_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.tabs.is_empty() {
+            return true;
+        }
+        let Some(key) = crate::js::key_name(&ev.logical_key) else {
+            return true;
+        };
+        let mods = crate::js::mods(self.mods);
+        let tab = self.tabs.active_mut();
+        let id = tab.id;
+        match tab.content.as_mut() {
+            Some(c) => self.js.key(id, &mut c.page, &key, mods),
+            None => true,
+        }
     }
 }

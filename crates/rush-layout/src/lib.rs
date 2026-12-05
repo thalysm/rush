@@ -29,13 +29,13 @@ use std::sync::Arc;
 use lines::{Atomic, Frag, FragKind, Lines};
 use rush_dom::{Document, ElementData, NodeData, NodeId};
 use rush_gfx::{
-    Affine, Color, DisplayItem, Filter, FontSpec, Gradient, GradientKind, Image, Layer, Rect,
-    Shadow, TextMeasurer,
+    Affine, Blend, Color, DisplayItem, Filter, FontSpec, Gradient, GradientKind, Image, Layer,
+    Mask, MaskImage, MaskLayer, Radii, Rect, Shadow, TextMeasurer,
 };
 use rush_style::{
-    Align, BgImage, BgSize, ComputedStyle, Display, GradSpec, Justify, Len, ListStyle, ObjectFit,
-    Position, RadialExtent, Styles, TextAlign, TextTransform, Track, TrackMax, WhiteSpace, BOTTOM,
-    LEFT, LINE_THROUGH, RIGHT, TOP, UNDERLINE,
+    Align, BgImage, BgPos, BgSize, Clear, ComputedStyle, Display, Float, GradSpec, Justify, Len,
+    ListStyle, MaskSpec, ObjectFit, Position, RadialExtent, Styles, TextAlign, TextTransform,
+    Track, TrackMax, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, RIGHT, TOP, UNDERLINE,
 };
 
 /// Imagem decodificada e seu tamanho intrínseco em px CSS.
@@ -80,6 +80,33 @@ pub struct LayoutTree {
     pub width: f32,
     pub height: f32,
     pub background: Color,
+    /// Itens cuja cor o motor troca sem layout (`ComputedStyle::paint_tag`).
+    pub tags: Vec<PaintTag>,
+}
+
+/// De onde vem a cor de um item marcado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TagProp {
+    /// `color`: texto, sublinhado, marcador de lista.
+    Color,
+    /// `background-color`.
+    Background,
+    /// `border-*-color` (todos os lados do item).
+    Border,
+    /// `background-position`: o retângulo do ladrilho (degradê ou imagem).
+    BgPosition,
+}
+
+/// Item da display list cuja cor segue uma propriedade de um elemento.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintTag {
+    /// Na lista `fixed` (senão em `items`).
+    pub fixed: bool,
+    pub index: usize,
+    pub node: NodeId,
+    pub prop: TagProp,
+    /// Alfa já aplicado ao item (opacidade de grupo dobrada no item).
+    pub alpha: f32,
 }
 
 impl LayoutTree {
@@ -110,11 +137,6 @@ pub fn layout_with(
     m: &dyn TextMeasurer,
     images: &Images,
 ) -> LayoutTree {
-    let timed = Timed {
-        inner: m,
-        us: std::cell::Cell::new(0.0),
-    };
-    let m: &dyn TextMeasurer = &timed;
     let mut l = Lay {
         doc,
         st: styles,
@@ -123,6 +145,7 @@ pub fn layout_with(
         items: Vec::new(),
         links: Vec::new(),
         hrefs: Vec::new(),
+        href_up: Vec::new(),
         table_cols: Vec::new(),
         pend: Vec::new(),
         layers: Vec::new(),
@@ -134,10 +157,11 @@ pub fn layout_with(
         cb_h: Some(viewport_h),
         static_pos: (0.0, 0.0),
         viewport: Rect::new(0.0, 0.0, viewport_w, viewport_h),
-        svg_cache: HashMap::new(),
         max_cache: RefCell::new(HashMap::new()),
         min_cache: RefCell::new(HashMap::new()),
         stats: Stats::default(),
+        floats: Vec::new(),
+        order: tree_order(doc),
     };
     let t0 = std::time::Instant::now();
     let mut background = Color::WHITE;
@@ -169,7 +193,7 @@ pub fn layout_with(
     if std::env::var_os("RUSH_LAYOUT_STATS").is_some_and(|v| v != "0") {
         let s = &l.stats;
         eprintln!(
-            "layout: {:.1} ms · blocos: {} · re-layouts: {} · grades refeitas: {} · tamanhos intrínsecos: {} · quebras de linha: {} · svg: {:.1} ms · medir: {:.1} ms",
+            "layout: {:.1} ms · blocos: {} · re-layouts: {} · grades refeitas: {} · tamanhos intrínsecos: {} · quebras de linha: {} · svg: {:.1} ms",
             t0.elapsed().as_secs_f64() * 1000.0,
             s.blocks.get(),
             s.relayouts.get(),
@@ -177,11 +201,10 @@ pub fn layout_with(
             s.intrinsic.get(),
             s.lines.get(),
             s.svg_us.get() as f64 / 1000.0,
-            timed.us.get() * 1000.0,
         );
     }
     let links = std::mem::take(&mut l.links);
-    let (items, fixed) = l.finish();
+    let (items, fixed, tags) = l.finish();
     LayoutTree {
         items,
         fixed,
@@ -189,6 +212,7 @@ pub fn layout_with(
         width: viewport_w,
         height: height.max(viewport_h),
         background,
+        tags,
     }
 }
 
@@ -219,6 +243,9 @@ struct It {
     /// `Lay::layers`; 0 = nenhuma.
     layer: u32,
     d: DisplayItem,
+    /// Cor que o motor troca sem layout: (elemento, propriedade, alfa já
+    /// aplicado ao item).
+    tag: Option<(NodeId, TagProp, f32)>,
 }
 
 impl It {
@@ -238,6 +265,102 @@ impl It {
 struct LNode {
     parent: u32,
     l: Layer,
+}
+
+/// Desfaz camadas que não mudam a pintura: recorte arredondado que nenhum
+/// conteúdo alcança (o miolo dos cantos) e grupos de `isolation` sem modo de
+/// mistura dentro. Itens e camadas filhas sobem para o pai, levando o
+/// recorte retangular da camada desfeita; ela fica marcada em `dead`.
+fn dissolve_plain(items: &mut [It], nodes: &mut [LNode], dead: &mut [bool]) {
+    let n = nodes.len();
+    if n == 0 {
+        return;
+    }
+    // Quais recortes arredondados algum conteúdo toca nos cantos.
+    let mut touched = vec![false; n + 1];
+    let any_round = nodes.iter().any(|x| x.l.round_clip.is_some());
+    if any_round {
+        let mark = |layer: u32, mut b: Rect, touched: &mut [bool]| {
+            let mut id = layer;
+            while id != 0 && !b.is_empty() {
+                // Conteúdo → espaço do pai, onde valem os recortes.
+                let l = &nodes[id as usize - 1].l;
+                if let Some(m) = l.transform {
+                    b = m.map_rect(&b);
+                }
+                b = b.outset(l.filter_margin());
+                if let Some(c) = l.clip {
+                    b = b.intersect(&c);
+                }
+                if let Some((r, radii)) = &l.round_clip {
+                    if corners_hit(&b, r, radii) {
+                        touched[id as usize] = true;
+                    }
+                }
+                id = nodes[id as usize - 1].parent;
+            }
+        };
+        for it in items.iter() {
+            let mut b = it.d.bounds();
+            if let Some(c) = it.clip {
+                b = b.intersect(&c);
+            }
+            mark(it.layer, b, &mut touched);
+        }
+    }
+    let mut blend_kid = vec![false; n + 1];
+    for (i, x) in nodes.iter().enumerate() {
+        if x.l.blend != Blend::Normal && !dead[i + 1] {
+            blend_kid[x.parent as usize] = true;
+        }
+    }
+    let mut gone = vec![false; n + 1];
+    for id in 1..=n {
+        let l = &mut nodes[id - 1].l;
+        if l.round_clip.is_some() && !touched[id] {
+            // Nada chega aos cantos: o recorte retangular basta.
+            l.round_clip = None;
+        }
+        gone[id] = !dead[id] && l.is_plain() && !blend_kid[id];
+    }
+    if !gone.iter().any(|&g| g) {
+        return;
+    }
+    let up = |nodes: &[LNode], mut id: u32, mut clip: Option<Rect>| {
+        while id != 0 && gone[id as usize] {
+            let l = &nodes[id as usize - 1];
+            if let Some(c) = l.l.clip {
+                clip = Some(clip.map_or(c, |k| k.intersect(&c)));
+            }
+            id = l.parent;
+        }
+        (id, clip)
+    };
+    for it in items.iter_mut() {
+        (it.layer, it.clip) = up(nodes, it.layer, it.clip);
+    }
+    for i in 0..n {
+        let (p, clip) = up(nodes, nodes[i].parent, nodes[i].l.clip);
+        nodes[i].parent = p;
+        nodes[i].l.clip = clip;
+    }
+    for (d, g) in dead.iter_mut().zip(&gone) {
+        *d |= *g;
+    }
+}
+
+/// `b` alcança a área de algum canto arredondado de `r`?
+fn corners_hit(b: &Rect, r: &Rect, radii: &Radii) -> bool {
+    let (x, y) = (&radii.x, &radii.y);
+    let boxes = [
+        Rect::new(r.x, r.y, x[0], y[0]),
+        Rect::new(r.right() - x[1], r.y, x[1], y[1]),
+        Rect::new(r.right() - x[2], r.bottom() - y[2], x[2], y[2]),
+        Rect::new(r.x, r.bottom() - y[3], x[3], y[3]),
+    ];
+    boxes
+        .iter()
+        .any(|c| c.w > 0.0 && c.h > 0.0 && !c.intersect(b).is_empty())
 }
 
 /// Monta uma display list final abrindo e fechando camadas conforme a
@@ -277,13 +400,15 @@ impl Emitter {
         }
     }
 
-    fn item(&mut self, clip: Option<Rect>, d: DisplayItem) {
+    /// Emite o item e devolve a posição dele na lista.
+    fn item(&mut self, clip: Option<Rect>, d: DisplayItem) -> usize {
         let cur = self.clips.last_mut().expect("nível raiz");
         if clip != *cur {
             self.out.push(DisplayItem::Clip(clip));
             *cur = clip;
         }
         self.out.push(d);
+        self.out.len() - 1
     }
 
     fn end(mut self) -> Vec<DisplayItem> {
@@ -361,6 +486,7 @@ enum Kind<'a> {
     Abs(bool),
     Inline,
     Block(&'a ComputedStyle),
+    Float,
 }
 
 #[derive(Clone, Copy)]
@@ -428,12 +554,19 @@ enum Act {
 
 struct Lay<'a> {
     doc: &'a Document,
+    /// Posição de cada nó na ordem da árvore (pré-ordem), indexada pelo id.
+    /// Os ids não servem: nós criados por script podem ter ids menores que
+    /// os dos pais (React cria os filhos antes de anexá-los).
+    order: Vec<u32>,
     st: &'a Styles,
     m: &'a dyn TextMeasurer,
     images: &'a Images,
     items: Vec<It>,
     links: Vec<LinkArea>,
     hrefs: Vec<Box<str>>,
+    /// Entrada de `hrefs` do elemento inline que contém esta (links e caixas
+    /// pedidas pelo motor aninhados).
+    href_up: Vec<Option<u32>>,
     table_cols: Vec<Vec<f32>>,
     pend: Vec<Pending>,
     layers: Vec<LNode>,
@@ -448,10 +581,22 @@ struct Lay<'a> {
     /// Posição estática para absolutos encontrados no conteúdo inline.
     static_pos: (f32, f32),
     viewport: Rect,
-    svg_cache: HashMap<(NodeId, u32, u32, u32), Arc<Image>>,
     max_cache: RefCell<HashMap<NodeId, f32>>,
     min_cache: RefCell<HashMap<NodeId, f32>>,
     stats: Stats,
+    /// Flutuantes do contexto de formatação de bloco atual (coordenadas da
+    /// página); cada raiz de BFC começa uma lista nova.
+    floats: Vec<FloatBox>,
+}
+
+/// Caixa de margem de um `float` já posicionado.
+#[derive(Clone, Copy, Debug)]
+struct FloatBox {
+    left: bool,
+    x0: f32,
+    x1: f32,
+    top: f32,
+    bottom: f32,
 }
 
 /// Contadores de trabalho do layout (`RUSH_LAYOUT_STATS=1` imprime no stderr).
@@ -463,35 +608,6 @@ struct Stats {
     intrinsic: std::cell::Cell<u32>,
     lines: std::cell::Cell<u32>,
     svg_us: std::cell::Cell<u32>,
-    measure_us: std::cell::Cell<u32>,
-}
-
-struct Timed<'m> {
-    inner: &'m dyn TextMeasurer,
-    us: std::cell::Cell<f64>,
-}
-
-impl TextMeasurer for Timed<'_> {
-    fn advance(&self, text: &str, font: &FontSpec) -> f32 {
-        let t = std::time::Instant::now();
-        let v = self.inner.advance(text, font);
-        let e = t.elapsed().as_secs_f64();
-        if e > 0.001 {
-            eprintln!("  lento: {:.1} ms {:?} {:?}", e * 1000.0, text, font);
-        }
-        self.us.set(self.us.get() + e);
-        v
-    }
-    fn line_metrics(&self, font: &FontSpec) -> rush_gfx::LineMetrics {
-        let t = std::time::Instant::now();
-        let v = self.inner.line_metrics(font);
-        let e = t.elapsed().as_secs_f64();
-        if e > 0.001 {
-            eprintln!("  lento lm: {:.1} ms {:?}", e * 1000.0, font);
-        }
-        self.us.set(self.us.get() + e);
-        v
-    }
 }
 
 impl Stats {
@@ -577,44 +693,6 @@ fn resolve_gradient(g: &GradSpec, r: Rect) -> Option<Gradient> {
     if n == 0 || r.w <= 0.0 || r.h <= 0.0 {
         return None;
     }
-    let mut pos: Vec<Option<f32>> = g.stops.iter().map(|s| s.1).collect();
-    if pos[0].is_none() {
-        pos[0] = Some(0.0);
-    }
-    if pos[n - 1].is_none() {
-        pos[n - 1] = Some(if n == 1 { 0.0 } else { 1.0 });
-    }
-    let mut last = 0.0f32;
-    for p in pos.iter_mut().flatten() {
-        *p = p.max(last);
-        last = *p;
-    }
-    let mut i = 0;
-    while i < n {
-        if pos[i].is_some() {
-            i += 1;
-            continue;
-        }
-        let a = i - 1;
-        let mut b = i;
-        while pos[b].is_none() {
-            b += 1;
-        }
-        let (pa, pb) = (pos[a].unwrap_or(0.0), pos[b].unwrap_or(1.0));
-        for (k, p) in pos.iter_mut().enumerate().take(b).skip(i) {
-            *p = Some(pa + (pb - pa) * (k - a) as f32 / (b - a) as f32);
-        }
-        i = b;
-    }
-    let mut stops: Vec<(Color, f32)> = g
-        .stops
-        .iter()
-        .zip(&pos)
-        .map(|(s, p)| (s.0, p.unwrap_or(0.0)))
-        .collect();
-    if stops.len() == 1 {
-        stops.push((stops[0].0, 1.0));
-    }
     let kind = if g.radial {
         let (cx, cy) = (g.at.0 * r.w, g.at.1 * r.h);
         let (fx, fy) = (cx.max(r.w - cx), cy.max(r.h - cy));
@@ -663,6 +741,57 @@ fn resolve_gradient(g: &GradSpec, r: Rect) -> Option<Gradient> {
         };
         GradientKind::Linear { angle }
     };
+    // Comprimento da linha do degradê (posições em px viram frações).
+    let line = match kind {
+        GradientKind::Linear { angle } => {
+            let a = angle.to_radians();
+            (r.w * a.sin()).abs() + (r.h * a.cos()).abs()
+        }
+        GradientKind::Radial { rx, .. } => rx,
+    }
+    .max(1e-3);
+    let mut pos: Vec<Option<f32>> = g
+        .stops
+        .iter()
+        .map(|s| s.1.and_then(|l| l.resolve(line)).map(|v| v / line))
+        .collect();
+    if pos[0].is_none() {
+        pos[0] = Some(0.0);
+    }
+    if pos[n - 1].is_none() {
+        pos[n - 1] = Some(if n == 1 { 0.0 } else { 1.0 });
+    }
+    let mut last = 0.0f32;
+    for p in pos.iter_mut().flatten() {
+        *p = p.max(last);
+        last = *p;
+    }
+    let mut i = 0;
+    while i < n {
+        if pos[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let a = i - 1;
+        let mut b = i;
+        while pos[b].is_none() {
+            b += 1;
+        }
+        let (pa, pb) = (pos[a].unwrap_or(0.0), pos[b].unwrap_or(1.0));
+        for (k, p) in pos.iter_mut().enumerate().take(b).skip(i) {
+            *p = Some(pa + (pb - pa) * (k - a) as f32 / (b - a) as f32);
+        }
+        i = b;
+    }
+    let mut stops: Vec<(Color, f32)> = g
+        .stops
+        .iter()
+        .zip(&pos)
+        .map(|(s, p)| (s.0, p.unwrap_or(0.0)))
+        .collect();
+    if stops.len() == 1 {
+        stops.push((stops[0].0, 1.0));
+    }
     Some(Gradient { kind, stops })
 }
 
@@ -672,7 +801,7 @@ fn resolve_gradient(g: &GradSpec, r: Rect) -> Option<Gradient> {
 fn shadow_items(
     s: &ComputedStyle,
     rect: Rect,
-    radius: f32,
+    radii: Radii,
 ) -> (Vec<DisplayItem>, Vec<DisplayItem>) {
     let (mut outer, mut inner) = (Vec::new(), Vec::new());
     let Some(list) = &s.box_shadow else {
@@ -685,7 +814,7 @@ fn shadow_items(
         (rect.w - bw[LEFT] - bw[RIGHT]).max(0.0),
         (rect.h - bw[TOP] - bw[BOTTOM]).max(0.0),
     );
-    let pad_radius = (radius - bw.iter().copied().fold(0.0, f32::max)).max(0.0);
+    let pad_radii = radii.shrink([bw[TOP], bw[RIGHT], bw[BOTTOM], bw[LEFT]]);
     for sh in list.iter().rev() {
         if sh.color.is_transparent() {
             continue;
@@ -694,14 +823,14 @@ fn shadow_items(
             if pad.w > 0.0 && pad.h > 0.0 {
                 inner.push(DisplayItem::BoxShadow {
                     rect: pad,
-                    radius: pad_radius,
+                    radii: pad_radii,
                     shadow: *sh,
                 });
             }
         } else {
             outer.push(DisplayItem::BoxShadow {
                 rect,
-                radius,
+                radii,
                 shadow: *sh,
             });
         }
@@ -709,38 +838,130 @@ fn shadow_items(
     (outer, inner)
 }
 
-/// Onde desenhar uma imagem de fundo dentro de `r`.
-fn bg_tiles(pic: &Picture, r: Rect, size: BgSize) -> Vec<Rect> {
-    let (pw, ph) = (pic.width.max(1e-3), pic.height.max(1e-3));
-    match size {
-        BgSize::Cover | BgSize::Contain => {
-            let k = if size == BgSize::Cover {
-                (r.w / pw).max(r.h / ph)
-            } else {
-                (r.w / pw).min(r.h / ph)
-            };
-            let (w, h) = (pw * k, ph * k);
-            vec![Rect::new(
-                r.x + (r.w - w) / 2.0,
-                r.y + (r.h - h) / 2.0,
-                w,
-                h,
-            )]
+/// Marca de cor para o motor, se o estilo pede (`ComputedStyle::paint_tag`).
+fn tag_of(s: &ComputedStyle, prop: TagProp) -> Option<(NodeId, TagProp)> {
+    let bit = match prop {
+        TagProp::Color => rush_style::TAG_TEXT,
+        TagProp::BgPosition => rush_style::TAG_BG,
+        _ => rush_style::TAG_BOX,
+    };
+    (s.paint_tag & bit != 0 && s.tag_node != 0).then(|| (NodeId(s.tag_node - 1), prop))
+}
+
+/// Borda de uma caixa: arredondada uniforme (caso comum, caminho rápido) ou
+/// com lados de larguras/cores próprias (com ou sem cantos).
+fn border_item(rect: Rect, radii: Radii, widths: [f32; 4], colors: [Color; 4]) -> DisplayItem {
+    let same = widths.iter().all(|&v| v == widths[0]) && colors.iter().all(|&c| c == colors[0]);
+    if same && !radii.is_zero() {
+        DisplayItem::RoundBorder {
+            rect,
+            radii,
+            width: widths[0],
+            color: colors[0],
         }
-        BgSize::Auto => {
-            let mut out = Vec::new();
-            let mut y = r.y;
-            while y < r.bottom() && out.len() < 256 {
-                let mut x = r.x;
-                while x < r.right() && out.len() < 256 {
-                    out.push(Rect::new(x, y, pw, ph));
-                    x += pw;
-                }
-                y += ph;
-            }
-            out
+    } else {
+        DisplayItem::Border {
+            rect,
+            widths,
+            colors,
+            radii,
         }
     }
+}
+
+/// Ordem da árvore (pré-ordem) de cada nó, indexada pelo id; nós fora da
+/// árvore ficam com `u32::MAX`.
+fn tree_order(doc: &Document) -> Vec<u32> {
+    let mut order = vec![u32::MAX; doc.len()];
+    if let Some(o) = order.get_mut(NodeId::ROOT.0 as usize) {
+        *o = 0;
+    }
+    for (i, n) in doc.descendants(NodeId::ROOT).enumerate() {
+        if let Some(o) = order.get_mut(n.0 as usize) {
+            *o = i as u32 + 1;
+        }
+    }
+    order
+}
+
+/// Máximo de ladrilhos por camada de fundo ou máscara.
+const BG_TILE_CAP: usize = 4096;
+
+/// Tamanho de um ladrilho de fundo ou máscara em `r`. `natural` é o tamanho
+/// próprio da imagem (degradês não têm: valem a caixa toda).
+fn tile_size(natural: Option<(f32, f32)>, r: Rect, size: BgSize) -> (f32, f32) {
+    let (nw, nh) = natural.unwrap_or((r.w, r.h));
+    let (nw, nh) = (nw.max(1e-3), nh.max(1e-3));
+    match size {
+        BgSize::Cover | BgSize::Contain => {
+            if natural.is_none() {
+                return (r.w, r.h);
+            }
+            let k = if size == BgSize::Cover {
+                (r.w / nw).max(r.h / nh)
+            } else {
+                (r.w / nw).min(r.h / nh)
+            };
+            (nw * k, nh * k)
+        }
+        BgSize::Auto => (nw, nh),
+        BgSize::Explicit(w, h) => match (w.resolve(r.w), h.resolve(r.h)) {
+            (Some(w), Some(h)) => (w, h),
+            // Um lado só: o outro segue a proporção da imagem (degradê:
+            // a caixa).
+            (Some(w), None) if natural.is_some() => (w, w * nh / nw),
+            (Some(w), None) => (w, r.h),
+            (None, Some(h)) if natural.is_some() => (h * nw / nh, h),
+            (None, Some(h)) => (r.w, h),
+            (None, None) => (nw, nh),
+        },
+    }
+}
+
+/// Ladrilhos de uma camada de fundo / máscara que tocam `r` (com
+/// `background-size`, `-position` e `-repeat`), no máximo `cap`.
+fn bg_tiles(
+    natural: Option<(f32, f32)>,
+    r: Rect,
+    size: BgSize,
+    pos: [BgPos; 2],
+    repeat: [bool; 2],
+    cap: usize,
+    slack: bool,
+) -> Vec<Rect> {
+    let (tw, th) = tile_size(natural, r, size);
+    if tw < 0.01 || th < 0.01 {
+        return Vec::new();
+    }
+    let x0 = r.x + pos[0].offset(r.w, tw);
+    let y0 = r.y + pos[1].offset(r.h, th);
+    // Primeira posição (recuada em passos inteiros até cobrir a borda) e
+    // quantas cabem.
+    // Com `slack` (posição animada): o ladrilho sem repetição sai mesmo fora
+    // da caixa, e a repetição começa um ladrilho antes, para que qualquer
+    // deslocamento em [0, t) continue cobrindo a caixa.
+    let span = |o: f32, t: f32, lo: f32, len: f32, rep: bool| -> (f32, usize) {
+        if !rep {
+            return (o, usize::from(slack || (o < lo + len && o + t > lo)));
+        }
+        let mut first = o - ((o - lo) / t).ceil() * t;
+        if slack {
+            first -= t;
+        }
+        (first, ((lo + len - first) / t).ceil().max(0.0) as usize)
+    };
+    let (fx, nx) = span(x0, tw, r.x, r.w, repeat[0]);
+    let (fy, ny) = span(y0, th, r.y, r.h, repeat[1]);
+    let mut out = Vec::with_capacity((nx * ny).min(cap));
+    for j in 0..ny {
+        for i in 0..nx {
+            if out.len() >= cap {
+                return out;
+            }
+            out.push(Rect::new(fx + i as f32 * tw, fy + j as f32 * th, tw, th));
+        }
+    }
+    out
 }
 
 /// Distribui o espaço livre de uma linha flex (algoritmo da especificação,
@@ -852,14 +1073,22 @@ impl<'a> Lay<'a> {
         }
     }
 
-    fn push(&mut self, mut d: DisplayItem) {
+    fn push(&mut self, d: DisplayItem) {
+        self.push_tagged(d, None);
+    }
+
+    /// Como [`Lay::push`], registrando a cor do item para o motor se o
+    /// estilo `s` pede (`ComputedStyle::paint_tag`).
+    fn push_tagged(&mut self, mut d: DisplayItem, tag: Option<(NodeId, TagProp)>) {
         d.fade(self.alpha);
+        let alpha = self.alpha.min(1.0);
         self.items.push(It {
             key: self.key,
             clip: None,
             fixed: self.fixed_mode,
             layer: self.layer,
             d,
+            tag: tag.map(|(n, p)| (n, p, alpha)),
         });
     }
 
@@ -912,8 +1141,12 @@ impl<'a> Lay<'a> {
         };
         let positioned = s.is_positioned();
         let z = if positioned { s.z_index } else { None };
-        // Transformações e filtros criam contexto de empilhamento.
-        let effects = s.has_transform() || s.has_filter();
+        // Transformações, filtros, modos de mistura e máscaras criam contexto
+        // de empilhamento, assim como elementos que o motor vai animar (como
+        // `will-change`).
+        let blend = s.blend != Blend::Normal;
+        let masked = s.mask.as_ref().is_some_and(|m| m.is_active());
+        let effects = s.has_transform() || s.has_filter() || blend || s.will_animate || masked;
         let lift = positioned || s.opacity < 1.0 || s.isolate || effects;
         let ctx = z.is_some()
             || s.opacity < 1.0
@@ -922,7 +1155,7 @@ impl<'a> Lay<'a> {
             || matches!(s.position, Position::Fixed | Position::Sticky);
         if lift {
             let zz = z.unwrap_or(0);
-            let seq = node.0;
+            let seq = self.order.get(node.0 as usize).copied().unwrap_or(node.0);
             match self.depth {
                 0 => self.key = (zz, 1, seq, 0, 0, 0),
                 1 => {
@@ -945,9 +1178,24 @@ impl<'a> Lay<'a> {
         // saber já se a transformação é só translação (caminho rápido, sem
         // camada) ou se precisa de camada.
         let tf_layer = s.has_transform() && !s.transform_matrix(0.0, 0.0).is_translation();
-        if s.opacity < 1.0 || s.has_filter() || tf_layer {
+        // `isolation: isolate` vira um grupo próprio: os modos de mistura de
+        // dentro só enxergam o que está nele (`finish` desfaz o grupo se
+        // ninguém mistura).
+        if s.opacity < 1.0
+            || s.has_filter()
+            || tf_layer
+            || blend
+            || s.isolate
+            || s.will_animate
+            || masked
+        {
             let mut l = Layer::new(Rect::default());
             l.opacity = s.opacity;
+            l.blend = s.blend;
+            if s.will_animate {
+                // Camada do motor: achada pelo dono, nunca desfeita.
+                l.owner = node.0 + 1;
+            }
             if let Some(f) = &s.filter {
                 l.filters = f.to_vec();
             }
@@ -996,19 +1244,22 @@ impl<'a> Lay<'a> {
 
     /// Ordena por camada de empilhamento, agrupa os itens de cada camada de
     /// efeitos entre `PushLayer`/`PopLayer` e insere as trocas de recorte.
-    fn finish(self) -> (Vec<DisplayItem>, Vec<DisplayItem>) {
+    fn finish(self) -> (Vec<DisplayItem>, Vec<DisplayItem>, Vec<PaintTag>) {
         let mut items = self.items;
         let mut nodes = self.layers;
         items.sort_by_key(|it| it.key);
         let n = nodes.len();
         let parent = |nodes: &[LNode], id: u32| nodes[id as usize - 1].parent;
 
-        // Grupos totalmente transparentes não pintam nada.
+        // Grupos totalmente transparentes não pintam nada (os do motor podem
+        // ficar visíveis no próximo quadro: ficam).
         let mut dead = vec![false; n + 1];
         for i in 0..n {
-            dead[i + 1] = nodes[i].l.opacity <= 0.002 || dead[nodes[i].parent as usize];
+            let l = &nodes[i].l;
+            dead[i + 1] = (l.opacity <= 0.002 && l.owner == 0) || dead[nodes[i].parent as usize];
         }
         items.retain(|it| !dead[it.layer as usize]);
+        dissolve_plain(&mut items, &mut nodes, &mut dead);
 
         // Grupo só de opacidade com um item: basta esmaecer o item.
         let mut direct = vec![0usize; n + 1];
@@ -1024,7 +1275,13 @@ impl<'a> Lay<'a> {
         let mut folded = vec![false; n + 1];
         for id in (1..=n).rev() {
             let l = &nodes[id - 1].l;
-            let simple = l.transform.is_none() && l.filters.is_empty() && l.backdrop.is_empty();
+            let simple = l.transform.is_none()
+                && l.filters.is_empty()
+                && l.backdrop.is_empty()
+                && l.round_clip.is_none()
+                && l.blend == Blend::Normal
+                && l.mask.is_none()
+                && l.owner == 0;
             if dead[id] || kids[id] > 0 || direct[id] > 1 || !simple {
                 continue;
             }
@@ -1037,6 +1294,9 @@ impl<'a> Lay<'a> {
             while it.layer != 0 && folded[it.layer as usize] {
                 let l = &nodes[it.layer as usize - 1].l;
                 it.d.fade(l.opacity);
+                if let Some(t) = &mut it.tag {
+                    t.2 *= l.opacity.min(1.0);
+                }
                 if let Some(c) = l.clip {
                     it.clip = Some(it.clip.map_or(c, |ic| ic.intersect(&c)));
                 }
@@ -1067,6 +1327,7 @@ impl<'a> Lay<'a> {
         let mut page = Emitter::new();
         let mut fixed = Emitter::new();
         let mut chain = Vec::new();
+        let mut tags = Vec::new();
         for it in items {
             let out = if it.fixed { &mut fixed } else { &mut page };
             chain.clear();
@@ -1077,9 +1338,18 @@ impl<'a> Lay<'a> {
             }
             chain.reverse();
             out.enter_chain(&chain, &nodes);
-            out.item(it.clip, it.d);
+            let index = out.item(it.clip, it.d);
+            if let Some((node, prop, alpha)) = it.tag {
+                tags.push(PaintTag {
+                    fixed: it.fixed,
+                    index,
+                    node,
+                    prop,
+                    alpha,
+                });
+            }
         }
-        (page.end(), fixed.end())
+        (page.end(), fixed.end(), tags)
     }
 
     /// Filhos para layout, com `display: contents` achatado.
@@ -1289,6 +1559,21 @@ impl<'a> Lay<'a> {
             self.marker(node, s, cx, cy);
         }
         let content_mark = self.mark();
+        let is_canvas = matches!(self.doc.tag(node), Some("html") | Some("body"));
+        // `overflow` com cantos arredondados: o conteúdo vai numa camada com
+        // recorte arredondado (desfeita em `finish` se nada chegar aos cantos).
+        let round_clip = s.clips()
+            && s.overflow[0]
+            && s.overflow[1]
+            && s.has_radius()
+            && !is_canvas
+            && !replaced;
+        let outer_layer = self.layer;
+        let clip_layer = if round_clip {
+            self.open_layer(Layer::new(Rect::default()))
+        } else {
+            0
+        };
         let mut ch = if replaced {
             let rh = rsize.unwrap_or(0.0);
             let h = hd.def.unwrap_or(rh);
@@ -1299,11 +1584,22 @@ impl<'a> Lay<'a> {
             }
             h
         } else {
-            match s.display {
+            // Raiz de BFC: flutuantes de fora não entram, os de dentro não
+            // saem e a altura automática os contém.
+            let bfc = s.is_bfc_root() || force.w.is_some() || self.doc.is_tag(node, "html");
+            let outer = bfc.then(|| std::mem::take(&mut self.floats));
+            let mut h = match s.display {
                 d if d.is_flex() => self.flex(node, s, cx, cy, hz.w, hd),
                 d if d.is_grid() => self.grid(node, s, cx, cy, hz.w, hd),
                 _ => self.flow(node, s, cx, cy, hz.w),
+            };
+            if let Some(outer) = outer {
+                let inner = std::mem::replace(&mut self.floats, outer);
+                if let Some(b) = inner.iter().map(|f| f.bottom).reduce(f32::max) {
+                    h = h.max(b - cy);
+                }
             }
+            h
         };
         if table {
             self.table_cols.pop();
@@ -1321,7 +1617,6 @@ impl<'a> Lay<'a> {
         if s.is_positioned() || s.contains_fixed() {
             self.place_pending_ex(start.pend, pad, false, s.contains_fixed());
         }
-        let is_canvas = matches!(self.doc.tag(node), Some("html") | Some("body"));
         if s.clips() && !is_canvas {
             let clip = Rect::new(
                 if s.overflow[0] { pad.x } else { -1e7 },
@@ -1330,6 +1625,18 @@ impl<'a> Lay<'a> {
                 if s.overflow[1] { pad.h } else { 2e7 },
             );
             self.clip_since(content_mark, clip);
+        }
+        if clip_layer != 0 {
+            let radii = s.radii(rect.w, rect.h).shrink([bt, hz.br, bb, hz.bl]);
+            self.layers[clip_layer as usize - 1].l.round_clip = Some((pad, radii));
+            self.layer = outer_layer;
+            // Absolutos ainda pendentes não são recortados por esta caixa.
+            let from = content_mark.pend.min(self.pend.len());
+            for p in &mut self.pend[from..] {
+                if p.layer == clip_layer {
+                    p.layer = outer_layer;
+                }
+            }
         }
         if !is_canvas {
             let bg = self.box_items(s, rect, box_key);
@@ -1346,6 +1653,13 @@ impl<'a> Lay<'a> {
                     href: href.into(),
                 });
             }
+        }
+        // Caixa pedida pelo motor (hover, animações; ver `ComputedStyle::anchor`).
+        if s.anchor {
+            self.links.push(LinkArea {
+                rect,
+                href: rush_style::anchor_href(node),
+            });
         }
         // Deslocamentos visuais: `position: relative` e `translate`.
         let (mut dx, mut dy) = (0.0, 0.0);
@@ -1375,16 +1689,73 @@ impl<'a> Lay<'a> {
                     .then(&m)
                     .then(&Affine::translate(-rect.x, -rect.y));
                 self.layers[saved.own as usize - 1].l.transform = Some(abs);
+                // Áreas clicáveis acompanham a transformação (caixa envolvente).
+                for l in &mut self.links[start.links..] {
+                    l.rect = abs.map_rect(&l.rect);
+                }
             }
         }
         if saved.own != 0 && s.backdrop_filter.is_some() {
             let l = &mut self.layers[saved.own as usize - 1].l;
             l.backdrop_rect = rect;
-            l.backdrop_radius = s.radius_px(rect.w, rect.h);
+            l.backdrop_radii = s.radii(rect.w, rect.h);
+        }
+        if saved.own != 0 {
+            if let Some(m) = s.mask.as_deref().filter(|m| m.is_active()) {
+                let mask = self.resolve_mask(m, rect).map(Box::new);
+                self.layers[saved.own as usize - 1].l.mask = mask;
+            }
         }
         self.shift(start, None, dx, dy);
         self.leave(saved);
         bh
+    }
+
+    /// `mask-*` resolvido contra a border box `rect` (origem e recorte da
+    /// máscara). Imagens ainda não carregadas e camadas `none` ficam de
+    /// fora; sem nenhuma camada, sem máscara.
+    fn resolve_mask(&self, m: &MaskSpec, rect: Rect) -> Option<Mask> {
+        fn nth<T: Copy>(v: &[T], i: usize, def: T) -> T {
+            if v.is_empty() {
+                def
+            } else {
+                v[i % v.len()]
+            }
+        }
+        let mut layers = Vec::new();
+        // A primeira camada do CSS fica por cima: pinta por último.
+        for (i, img) in m.images.iter().enumerate().rev() {
+            let Some(img) = img else { continue };
+            let size = nth(&m.sizes, i, BgSize::Auto);
+            let pos = nth(&m.positions, i, [BgPos::default(); 2]);
+            let rep = nth(&m.repeats, i, [true, true]);
+            let (image, natural) = match img {
+                BgImage::Gradient(g) => {
+                    let (tw, th) = tile_size(None, rect, size);
+                    let Some(gr) = resolve_gradient(g, Rect::new(0.0, 0.0, tw, th)) else {
+                        continue;
+                    };
+                    (MaskImage::Gradient(Arc::new(gr)), None)
+                }
+                BgImage::Url(u) => {
+                    let Some(pic) = self.images.get(&**u) else {
+                        continue;
+                    };
+                    (
+                        MaskImage::Image(pic.image.clone()),
+                        Some((pic.width, pic.height)),
+                    )
+                }
+            };
+            layers.push(MaskLayer {
+                image,
+                tiles: bg_tiles(natural, rect, size, pos, rep, BG_TILE_CAP, false),
+                clip: rect,
+                composite: nth(&m.composites, i, Default::default()),
+                luminance: nth(&m.luminance, i, false),
+            });
+        }
+        (!layers.is_empty()).then_some(Mask { layers })
     }
 
     /// Fundo (cor, degradês, imagens) e borda de uma caixa.
@@ -1393,9 +1764,10 @@ impl<'a> Lay<'a> {
         if !s.visible || rect.w <= 0.0 || rect.h <= 0.0 {
             return out;
         }
-        let radius = s.radius_px(rect.w, rect.h);
+        let radii = s.radii(rect.w, rect.h);
+        let round = !radii.is_zero();
         let (alpha, fixed, layer) = (self.alpha, self.fixed_mode, self.layer);
-        let mut add = |mut d: DisplayItem| {
+        let mut add_tagged = |mut d: DisplayItem, tag: Option<(NodeId, TagProp)>| {
             d.fade(alpha);
             out.push(It {
                 key,
@@ -1403,71 +1775,88 @@ impl<'a> Lay<'a> {
                 fixed,
                 layer,
                 d,
+                tag: tag.map(|(n, p)| (n, p, alpha.min(1.0))),
             });
         };
-        let (outer_sh, inset_sh) = shadow_items(s, rect, radius);
-        outer_sh.into_iter().for_each(&mut add);
-        if !s.background.is_transparent() {
-            add(if radius > 0.0 {
-                DisplayItem::RoundRect {
-                    rect,
-                    radius,
-                    color: s.background,
-                }
-            } else {
-                DisplayItem::Rect {
-                    rect,
-                    color: s.background,
-                }
-            });
+        let (outer_sh, inset_sh) = shadow_items(s, rect, radii);
+        outer_sh.into_iter().for_each(|d| add_tagged(d, None));
+        let bg_tag = tag_of(s, TagProp::Background);
+        if !s.background.is_transparent() || bg_tag.is_some() {
+            add_tagged(
+                if round {
+                    DisplayItem::RoundRect {
+                        rect,
+                        radii,
+                        color: s.background,
+                    }
+                } else {
+                    DisplayItem::Rect {
+                        rect,
+                        color: s.background,
+                    }
+                },
+                bg_tag,
+            );
         }
         if let Some(layers) = &s.bg_layers {
+            let (size, pos, rep) = (s.bg_size, s.bg_position, s.bg_repeat);
+            let pos_tag = tag_of(s, TagProp::BgPosition);
+            let slack = pos_tag.is_some();
             for layer in layers.iter().rev() {
                 match layer {
                     BgImage::Gradient(g) => {
-                        if let Some(gr) = resolve_gradient(g, rect) {
-                            add(DisplayItem::Gradient {
-                                rect,
-                                radius,
-                                gradient: Arc::new(gr),
-                                alpha: 1.0,
-                            });
+                        let tiles = bg_tiles(None, rect, size, pos, rep, BG_TILE_CAP, slack);
+                        // O degradê é relativo ao ladrilho: resolve uma vez
+                        // (todos têm o mesmo tamanho).
+                        let Some(first) = tiles.first() else {
+                            continue;
+                        };
+                        let Some(gr) = resolve_gradient(g, Rect::new(0.0, 0.0, first.w, first.h))
+                        else {
+                            continue;
+                        };
+                        let gr = Arc::new(gr);
+                        for t in tiles {
+                            add_tagged(
+                                DisplayItem::Gradient {
+                                    rect: t,
+                                    clip: rect,
+                                    radii,
+                                    gradient: gr.clone(),
+                                    alpha: 1.0,
+                                },
+                                pos_tag,
+                            );
                         }
                     }
                     BgImage::Url(u) => {
                         if let Some(pic) = self.images.get(&**u) {
-                            for dest in bg_tiles(pic, rect, s.bg_size) {
-                                add(DisplayItem::Image {
-                                    rect: dest,
-                                    clip: rect,
-                                    radius,
-                                    image: pic.image.clone(),
-                                    alpha: 1.0,
-                                });
+                            let nat = Some((pic.width, pic.height));
+                            for dest in bg_tiles(nat, rect, size, pos, rep, BG_TILE_CAP, slack) {
+                                add_tagged(
+                                    DisplayItem::Image {
+                                        rect: dest,
+                                        clip: rect,
+                                        radii,
+                                        image: pic.image.clone(),
+                                        alpha: 1.0,
+                                    },
+                                    pos_tag,
+                                );
                             }
                         }
                     }
                 }
             }
         }
-        inset_sh.into_iter().for_each(&mut add);
+        for d in inset_sh {
+            add_tagged(d, None);
+        }
         if s.has_border() {
-            let w = s.border_width;
-            let c = s.border_colors();
-            if radius > 0.0 && w.iter().all(|&v| v == w[0]) && c.iter().all(|&v| v == c[0]) {
-                add(DisplayItem::RoundBorder {
-                    rect,
-                    radius,
-                    width: w[0],
-                    color: c[0],
-                });
-            } else {
-                add(DisplayItem::Border {
-                    rect,
-                    widths: w,
-                    colors: c,
-                });
-            }
+            add_tagged(
+                border_item(rect, radii, s.border_width, s.border_colors()),
+                tag_of(s, TagProp::Border),
+            );
         }
         out
     }
@@ -1643,13 +2032,16 @@ impl<'a> Lay<'a> {
         let font = s.font();
         let w = self.m.advance(&text, &font);
         let (base, _) = self.line_box(s);
-        self.push(DisplayItem::Text {
-            x: cx - w - font.size * 0.5,
-            baseline: cy + base,
-            text: text.into(),
-            font,
-            color: s.color,
-        });
+        self.push_tagged(
+            DisplayItem::Text {
+                x: cx - w - font.size * 0.5,
+                baseline: cy + base,
+                text: text.into(),
+                font,
+                color: s.color,
+            },
+            tag_of(s, TagProp::Color),
+        );
     }
 
     fn classify(&self, child: NodeId) -> Kind<'a> {
@@ -1658,6 +2050,7 @@ impl<'a> Lay<'a> {
             NodeData::Element(_) => match self.style(child) {
                 Some(cs) if cs.display == Display::None => Kind::Skip,
                 Some(cs) if cs.is_out_of_flow() => Kind::Abs(cs.position == Position::Fixed),
+                Some(cs) if cs.float != Float::None => Kind::Float,
                 Some(cs) if cs.display.is_block_level() => Kind::Block(cs),
                 Some(_) => Kind::Inline,
                 None => Kind::Skip,
@@ -1681,7 +2074,9 @@ impl<'a> Lay<'a> {
                     fixed,
                     layer: self.layer,
                 }),
-                Kind::Inline => run.push(child),
+                // Flutuantes entram no trecho inline: ficam no topo dele e
+                // encurtam as linhas ao lado (ver `collect`).
+                Kind::Inline | Kind::Float => run.push(child),
                 Kind::Block(cs) => {
                     if !run.is_empty() {
                         let h = self.inline_run(&run, node, s, x, cursor + pending, w);
@@ -1693,9 +2088,17 @@ impl<'a> Lay<'a> {
                     }
                     let mt = cs.margin[TOP].or_zero(w);
                     let mb = cs.margin[BOTTOM].or_zero(w);
-                    let top = cursor + collapse(pending, mt);
+                    let mut top = cursor + collapse(pending, mt);
+                    if let Some(c) = self.clearance(cs.clear) {
+                        top = top.max(c);
+                    }
                     let h = if cs.display == Display::TableRow {
                         self.table_row(child, x, top, w)
+                    } else if cs.is_bfc_root() && !self.floats.is_empty() {
+                        // Raiz de BFC não se sobrepõe a flutuantes: fica ao lado.
+                        let (t, bx, bw) = self.beside_floats(cs, top, x, w);
+                        top = t;
+                        self.block(child, bx, top, bw)
                     } else {
                         self.block(child, x, top, w)
                     };
@@ -1756,6 +2159,13 @@ impl<'a> Lay<'a> {
                     });
                     return;
                 }
+                if s.float != Float::None {
+                    // O conteúdo do flutuante mexe em `static_pos`: guarda.
+                    let (x, y) = self.static_pos;
+                    self.place_float(node, s, x, y, avail);
+                    self.static_pos = (x, y);
+                    return;
+                }
                 if s.display == Display::Contents {
                     for c in doc.children(node) {
                         self.collect(c, container, link, avail, out);
@@ -1797,10 +2207,11 @@ impl<'a> Lay<'a> {
                     out.push(Piece::Atomic { a, link });
                     return;
                 }
-                let link = if &*e.tag == "a" {
+                let mut link = if &*e.tag == "a" {
                     match e.attr("href") {
                         Some(h) if !h.trim().is_empty() => {
                             self.hrefs.push(h.trim().into());
+                            self.href_up.push(link);
                             Some((self.hrefs.len() - 1) as u32)
                         }
                         _ => link,
@@ -1808,6 +2219,13 @@ impl<'a> Lay<'a> {
                 } else {
                     link
                 };
+                // Caixa pedida pelo motor num elemento inline (`:hover` em
+                // links de texto): uma área por fragmento.
+                if s.anchor {
+                    self.hrefs.push(rush_style::anchor_href(node));
+                    self.href_up.push(link);
+                    link = Some((self.hrefs.len() - 1) as u32);
+                }
                 let edge = |side: usize| {
                     s.margin[side].or_zero(avail)
                         + s.border_width[side]
@@ -1851,11 +2269,15 @@ impl<'a> Lay<'a> {
         }
 
         let mut atomics: Vec<Atomic> = Vec::new();
+        // Linhas ao lado de flutuantes ficam mais curtas (estimadas com a
+        // altura de linha do bloco).
+        let lh = self.line_h(cs);
+        let widths = self.line_widths(x, y, w, lh);
         Stats::bump(&self.stats.lines);
-        let mut done = break_lines(self.m, &pieces, w, cs, &mut atomics);
+        let mut done = break_lines(self.m, &pieces, w, &widths, cs, &mut atomics);
         // `text-wrap: balance`: a menor largura que mantém o número de
         // linhas (o Chrome só equilibra blocos de até 6 linhas).
-        if cs.text_balance && (2..=6).contains(&done.len()) && w > 0.0 {
+        if cs.text_balance && widths.is_empty() && (2..=6).contains(&done.len()) && w > 0.0 {
             let n = done.len();
             let widest = done
                 .iter()
@@ -1869,7 +2291,7 @@ impl<'a> Lay<'a> {
                 let mid = (lo + hi) / 2.0;
                 let mut scratch = Vec::new();
                 Stats::bump(&self.stats.lines);
-                if break_lines(self.m, &pieces, mid, cs, &mut scratch).len() <= n {
+                if break_lines(self.m, &pieces, mid, &[], cs, &mut scratch).len() <= n {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -1877,14 +2299,173 @@ impl<'a> Lay<'a> {
             }
             if hi < widest {
                 atomics.clear();
-                done = break_lines(self.m, &pieces, hi, cs, &mut atomics);
+                done = break_lines(self.m, &pieces, hi, &[], cs, &mut atomics);
             }
         }
         let mut cy = y;
-        for line in &done {
-            cy += self.emit_line(line, &atomics, cs, x, cy, w);
+        for (i, line) in done.iter().enumerate() {
+            let (lx, lw) = match widths.get(i) {
+                Some(&lw) => {
+                    let (l, r) = self.float_band(cy, lh, x, x + w);
+                    (l, lw.min(r - l).max(0.0))
+                }
+                None => (x, w),
+            };
+            cy += self.emit_line(line, &atomics, cs, lx, cy, lw);
         }
         cy - y
+    }
+
+    // ------------------------------------------------------------- flutuantes
+
+    /// Faixa livre [l, r) de [x0, x1) entre os flutuantes na altura y..y+h.
+    fn float_band(&self, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
+        let (mut l, mut r) = (x0, x1);
+        let h = h.max(0.01);
+        for f in &self.floats {
+            if f.top < y + h && f.bottom > y {
+                if f.left {
+                    l = l.max(f.x1);
+                } else {
+                    r = r.min(f.x0);
+                }
+            }
+        }
+        (l, r.max(l))
+    }
+
+    /// Onde `clear` empurra uma caixa: o fundo dos flutuantes do lado pedido.
+    fn clearance(&self, c: Clear) -> Option<f32> {
+        if c == Clear::None {
+            return None;
+        }
+        self.floats
+            .iter()
+            .filter(|f| match c {
+                Clear::Left => f.left,
+                Clear::Right => !f.left,
+                _ => true,
+            })
+            .map(|f| f.bottom)
+            .reduce(f32::max)
+    }
+
+    /// Larguras das linhas que começam em `y` (altura `lh` cada) enquanto
+    /// algum flutuante as encurta; vazio se nenhum alcança o bloco.
+    fn line_widths(&self, x: f32, y: f32, w: f32, lh: f32) -> Vec<f32> {
+        let reach = self
+            .floats
+            .iter()
+            .filter(|f| f.bottom > y && f.x0 < x + w && f.x1 > x)
+            .map(|f| f.bottom)
+            .fold(y, f32::max);
+        if reach <= y || lh <= 0.0 {
+            return Vec::new();
+        }
+        let n = (((reach - y) / lh).ceil() as usize).min(1000);
+        (0..n)
+            .map(|i| {
+                let (l, r) = self.float_band(y + i as f32 * lh, lh, x, x + w);
+                r - l
+            })
+            .collect()
+    }
+
+    /// Posição de uma raiz de BFC (bloco com `overflow`, `flow-root`...) que
+    /// não pode passar por baixo dos flutuantes: (topo, x, largura).
+    fn beside_floats(&self, cs: &ComputedStyle, top: f32, x: f32, w: f32) -> (f32, f32, f32) {
+        let need = if cs.width.is_auto() {
+            0.0
+        } else {
+            let hz = self.horizontal(cs, w);
+            hz.ml + hz.bp() + hz.w + hz.mr
+        };
+        let mut top = top;
+        for _ in 0..64 {
+            let (l, r) = self.float_band(top, 1.0, x, x + w);
+            if r - l >= need - 0.01 || (l <= x && r >= x + w) {
+                return (top, l, r - l);
+            }
+            match self
+                .floats
+                .iter()
+                .filter(|f| f.top <= top + 1.0 && f.bottom > top)
+                .map(|f| f.bottom)
+                .reduce(f32::min)
+            {
+                Some(b) => top = b,
+                None => break,
+            }
+        }
+        (top, x, w)
+    }
+
+    /// Diagrama um `float` e o encaixa a partir de `y` na faixa [x, x+w),
+    /// o mais alto possível e encostado no seu lado.
+    fn place_float(&mut self, node: NodeId, cs: &ComputedStyle, x: f32, y: f32, w: f32) {
+        let a = if self.is_replaced(node) {
+            self.atomic_block(node, cs, w)
+        } else {
+            // Largura "shrink-to-fit"; `Force` faz as % dos filhos valerem
+            // contra a própria caixa (e não contra a faixa toda).
+            let from = self.mark();
+            let hz = self.horizontal(cs, w);
+            let bw = if matches!(cs.width, Len::Auto | Len::Fit) {
+                (self.max_content(node) - hz.ml - hz.mr).min(w - hz.ml - hz.mr)
+            } else {
+                hz.w + hz.bp()
+            }
+            .max(0.0);
+            let mt = cs.margin[TOP].or_zero(w);
+            let mb = cs.margin[BOTTOM].or_zero(w);
+            let force = Force {
+                w: Some(bw),
+                h: None,
+            };
+            let h = self.block_ex(node, hz.ml, mt, w, force);
+            Atomic {
+                w: hz.ml + bw + hz.mr,
+                h: mt + h + mb,
+                from,
+                to: self.mark(),
+            }
+        };
+        let left = cs.float != Float::Right;
+        let mut y = y;
+        if let Some(c) = self.clearance(cs.clear) {
+            y = y.max(c);
+        }
+        // Um flutuante não sobe acima de um anterior.
+        if let Some(f) = self.floats.last() {
+            y = y.max(f.top);
+        }
+        let mut fx = if left { x } else { x + w - a.w };
+        for _ in 0..64 {
+            let (l, r) = self.float_band(y, a.h, x, x + w);
+            fx = if left { l } else { r - a.w };
+            if r - l >= a.w - 0.01 || (l <= x && r >= x + w) {
+                break;
+            }
+            // Não cabe: desce até o próximo fim de flutuante na faixa.
+            match self
+                .floats
+                .iter()
+                .filter(|f| f.top < y + a.h.max(0.01) && f.bottom > y)
+                .map(|f| f.bottom)
+                .reduce(f32::min)
+            {
+                Some(b) => y = b,
+                None => break,
+            }
+        }
+        self.shift(a.from, Some(a.to), fx, y);
+        self.floats.push(FloatBox {
+            left,
+            x0: fx,
+            x1: fx + a.w,
+            top: y,
+            bottom: y + a.h,
+        });
     }
 
     fn emit_line(
@@ -1922,11 +2503,15 @@ impl<'a> Lay<'a> {
             match &f.kind {
                 FragKind::Text { text, s, link, bg } => {
                     if s.visible {
-                        if *bg && !s.background.is_transparent() {
-                            self.push(DisplayItem::Rect {
-                                rect: Rect::new(fx, y, f.w, line_h),
-                                color: s.background,
-                            });
+                        let bg_tag = tag_of(s, TagProp::Background);
+                        if *bg && (!s.background.is_transparent() || bg_tag.is_some()) {
+                            self.push_tagged(
+                                DisplayItem::Rect {
+                                    rect: Rect::new(fx, y, f.w, line_h),
+                                    color: s.background,
+                                },
+                                bg_tag,
+                            );
                         }
                         let font = s.font();
                         // `opacity` de elementos inline (sem caixa própria).
@@ -1940,35 +2525,44 @@ impl<'a> Lay<'a> {
                                 self.text_shadow(fx, baseline, text, font, sh, fade);
                             }
                         }
-                        self.push(DisplayItem::Text {
-                            x: fx,
-                            baseline,
-                            text: text.as_str().into(),
-                            font,
-                            color: s.color.fade(fade),
-                        });
+                        let fg_tag = tag_of(s, TagProp::Color);
+                        self.push_tagged(
+                            DisplayItem::Text {
+                                x: fx,
+                                baseline,
+                                text: text.as_str().into(),
+                                font,
+                                color: s.color.fade(fade),
+                            },
+                            fg_tag,
+                        );
+                        if let Some(t) = self.items.last_mut().and_then(|it| it.tag.as_mut()) {
+                            t.2 *= fade.clamp(0.0, 1.0);
+                        }
                         let thick = (s.font_size / 14.0).max(1.0);
                         if s.decoration & UNDERLINE != 0 {
                             let uy = baseline + (s.font_size * 0.12).max(1.0);
-                            self.push(DisplayItem::Rect {
-                                rect: Rect::new(fx, uy, f.w, thick),
-                                color: s.color,
-                            });
+                            self.push_tagged(
+                                DisplayItem::Rect {
+                                    rect: Rect::new(fx, uy, f.w, thick),
+                                    color: s.color,
+                                },
+                                fg_tag,
+                            );
                         }
                         if s.decoration & LINE_THROUGH != 0 {
                             let ly = baseline - s.font_size * 0.3;
-                            self.push(DisplayItem::Rect {
-                                rect: Rect::new(fx, ly, f.w, thick),
-                                color: s.color,
-                            });
+                            self.push_tagged(
+                                DisplayItem::Rect {
+                                    rect: Rect::new(fx, ly, f.w, thick),
+                                    color: s.color,
+                                },
+                                fg_tag,
+                            );
                         }
                     }
                     if let Some(l) = link {
-                        let href = self.hrefs[*l as usize].clone();
-                        self.links.push(LinkArea {
-                            rect: Rect::new(fx, y, f.w, line_h),
-                            href,
-                        });
+                        self.push_links(*l, Rect::new(fx, y, f.w, line_h));
                     }
                 }
                 FragKind::Atomic { idx, link } => {
@@ -1976,16 +2570,33 @@ impl<'a> Lay<'a> {
                     let (dx, dy) = (fx, baseline - a.h);
                     self.shift(a.from, Some(a.to), dx, dy);
                     if let Some(l) = link {
-                        let href = self.hrefs[*l as usize].clone();
-                        self.links.push(LinkArea {
-                            rect: Rect::new(dx, dy, a.w, a.h),
-                            href,
-                        });
+                        self.push_links(*l, Rect::new(dx, dy, a.w, a.h));
                     }
                 }
             }
         }
         line_h
+    }
+
+    /// Áreas de um fragmento inline: o link mais interno e as caixas pedidas
+    /// pelo motor de todos os elementos inline que o contêm (de fora para
+    /// dentro: `link_at` acha o mais interno).
+    fn push_links(&mut self, l: u32, rect: Rect) {
+        let mut chain: Vec<Box<str>> = Vec::new();
+        let mut real = false;
+        let mut cur = Some(l);
+        while let Some(i) = cur {
+            let h = &self.hrefs[i as usize];
+            let anchor = rush_style::anchor_node(h).is_some();
+            if anchor || !real {
+                chain.push(h.clone());
+                real |= !anchor;
+            }
+            cur = self.href_up[i as usize];
+        }
+        for href in chain.into_iter().rev() {
+            self.links.push(LinkArea { rect, href });
+        }
     }
 
     /// Uma sombra de `text-shadow`: cópia deslocada do texto, desfocada numa
@@ -2182,7 +2793,13 @@ impl<'a> Lay<'a> {
         if content.w < 0.5 || content.h < 0.5 {
             return;
         }
-        let radius = s.radius_px(border.w, border.h);
+        // Curva da content box: os raios da borda recuados por borda e padding.
+        let radii = s.radii(border.w, border.h).shrink([
+            content.y - border.y,
+            border.right() - content.right(),
+            border.bottom() - content.bottom(),
+            content.x - border.x,
+        ]);
         let Some(e) = self.doc.element(node) else {
             return;
         };
@@ -2213,7 +2830,7 @@ impl<'a> Lay<'a> {
                 self.push(DisplayItem::Image {
                     rect: dest,
                     clip: content,
-                    radius,
+                    radii,
                     image,
                     alpha: 1.0,
                 });
@@ -2228,21 +2845,21 @@ impl<'a> Lay<'a> {
                     return;
                 }
                 let c = s.color;
-                let key = (node, pw, ph, u32::from_be_bytes([c.r, c.g, c.b, c.a]));
-                let doc = self.doc;
+                let key = (
+                    svg_hash(self.doc, node),
+                    pw,
+                    ph,
+                    u32::from_be_bytes([c.r, c.g, c.b, c.a]),
+                );
                 let t = std::time::Instant::now();
-                let image = self
-                    .svg_cache
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(rush_svg::rasterize(doc, node, pw, ph, c)))
-                    .clone();
+                let image = svg_raster(key, || rush_svg::rasterize(self.doc, node, pw, ph, c));
                 self.stats
                     .svg_us
                     .set(self.stats.svg_us.get() + t.elapsed().as_micros() as u32);
                 self.push(DisplayItem::Image {
                     rect: content,
                     clip: content,
-                    radius,
+                    radii,
                     image,
                     alpha: 1.0,
                 });
@@ -2267,18 +2884,18 @@ impl<'a> Lay<'a> {
                     let radius = if ty == "radio" { size / 2.0 } else { 3.0 };
                     self.push(DisplayItem::RoundRect {
                         rect,
-                        radius,
+                        radii: Radii::uniform(radius),
                         color: Color::rgb(0x76, 0x76, 0x80),
                     });
                     self.push(DisplayItem::RoundRect {
                         rect: rect.inset(1.0),
-                        radius: radius - 1.0,
+                        radii: Radii::uniform(radius - 1.0),
                         color: Color::WHITE,
                     });
                     if e.attr("checked").is_some() {
                         self.push(DisplayItem::RoundRect {
                             rect: rect.inset(3.0),
-                            radius: (radius - 3.0).max(1.0),
+                            radii: Radii::uniform((radius - 3.0).max(1.0)),
                             color: Color::rgb(0x25, 0x63, 0xeb),
                         });
                     }
@@ -2366,34 +2983,38 @@ impl<'a> Lay<'a> {
         let w = hz.bl + hz.pl + inner_w + hz.pr + hz.br;
         let h = bt + pt + lh * rows + pb + bb;
         let rect = Rect::new(0.0, 0.0, w, h);
-        let radius = s.radius_px(w, h);
-        let (outer_sh, inset_sh) = shadow_items(s, rect, radius);
+        let radii = s.radii(w, h);
+        let round = !radii.is_zero();
+        let (outer_sh, inset_sh) = shadow_items(s, rect, radii);
         for d in outer_sh {
             self.push(d);
         }
-        if !s.background.is_transparent() {
-            self.push(if radius > 0.0 {
-                DisplayItem::RoundRect {
-                    rect,
-                    radius,
-                    color: s.background,
-                }
-            } else {
-                DisplayItem::Rect {
-                    rect,
-                    color: s.background,
-                }
-            });
+        let bg_tag = tag_of(s, TagProp::Background);
+        if !s.background.is_transparent() || bg_tag.is_some() {
+            self.push_tagged(
+                if round {
+                    DisplayItem::RoundRect {
+                        rect,
+                        radii,
+                        color: s.background,
+                    }
+                } else {
+                    DisplayItem::Rect {
+                        rect,
+                        color: s.background,
+                    }
+                },
+                bg_tag,
+            );
         }
         for d in inset_sh {
             self.push(d);
         }
         if s.has_border() {
-            self.push(DisplayItem::Border {
-                rect,
-                widths: s.border_width,
-                colors: s.border_colors(),
-            });
+            self.push_tagged(
+                border_item(rect, radii, s.border_width, s.border_colors()),
+                tag_of(s, TagProp::Border),
+            );
         }
         if !label.is_empty() {
             let (base, _) = self.line_box(s);
@@ -2407,13 +3028,16 @@ impl<'a> Lay<'a> {
             } else {
                 hz.bl + hz.pl
             };
-            self.push(DisplayItem::Text {
-                x: tx,
-                baseline: bt + pt + base,
-                text: label.into(),
-                font,
-                color,
-            });
+            self.push_tagged(
+                DisplayItem::Text {
+                    x: tx,
+                    baseline: bt + pt + base,
+                    text: label.into(),
+                    font,
+                    color,
+                },
+                tag_of(s, TagProp::Color).filter(|_| !placeholder),
+            );
         }
         Some(Atomic {
             w,
@@ -2527,15 +3151,34 @@ impl<'a> Lay<'a> {
                 let mut inline_sum = 0.0f32;
                 let mut best = 0.0f32;
                 let mut count = 0usize;
+                // Espaço colapsável pendente entre trechos inline (largura de
+                // um espaço): só conta se vier conteúdo depois, na mesma linha.
+                let mut space = 0.0f32;
+                let inline_flow = !min && !row && grid_cols == 0;
                 for c in self.kids(node) {
                     if self.style(c).is_some_and(|cs| cs.is_out_of_flow()) {
                         continue;
                     }
-                    let cw = self.content_width_cached(c, min);
-                    let block = match doc.data(c) {
-                        NodeData::Element(_) => {
-                            self.style(c).is_some_and(|cs| cs.display.is_block_level())
+                    if inline_flow {
+                        if let Some((w, lead, trail, sp)) = self.text_extent(c) {
+                            if w > 0.0 {
+                                if inline_sum > 0.0 && (lead || space > 0.0) {
+                                    inline_sum += sp.max(space);
+                                }
+                                inline_sum += w;
+                                space = if trail { sp } else { 0.0 };
+                            } else if lead {
+                                space = space.max(sp);
+                            }
+                            continue;
                         }
+                    }
+                    let cw = self.content_width_cached(c, min);
+                    // Flutuantes ficam lado a lado com o conteúdo inline.
+                    let block = match doc.data(c) {
+                        NodeData::Element(_) => self.style(c).is_some_and(|cs| {
+                            cs.display.is_block_level() && cs.float == Float::None
+                        }),
                         _ => false,
                     };
                     if doc.is_tag(c, "br") {
@@ -2561,7 +3204,16 @@ impl<'a> Lay<'a> {
                         // Conteúdo inline quebra entre palavras: conta a maior.
                         best = best.max(cw);
                     } else {
+                        if cw > 0.0 {
+                            if inline_sum > 0.0 {
+                                inline_sum += space;
+                            }
+                            space = 0.0;
+                        }
                         inline_sum += cw;
+                    }
+                    if block || doc.is_tag(c, "br") {
+                        space = 0.0;
                     }
                 }
                 if grid_cols > 0 {
@@ -2576,6 +3228,34 @@ impl<'a> Lay<'a> {
             }
             _ => 0.0,
         }
+    }
+
+    /// Texto de espaços colapsáveis: (largura das palavras com um espaço
+    /// entre elas, começa com espaço, termina com espaço, largura do espaço).
+    /// `None` para nós que não são texto ou que preservam quebras.
+    fn text_extent(&self, node: NodeId) -> Option<(f32, bool, bool, f32)> {
+        let NodeData::Text(t) = self.doc.data(node) else {
+            return None;
+        };
+        let s = self.doc.parent(node).and_then(|p| self.style(p))?;
+        if s.white_space.keeps_newlines() {
+            return None;
+        }
+        let font = s.font();
+        let text = transform(t, s.text_transform);
+        let collapsed: String = text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        let w = if collapsed.is_empty() {
+            0.0
+        } else {
+            self.m.advance(&collapsed, &font)
+        };
+        let ws = |c: char| c.is_ascii_whitespace();
+        Some((
+            w,
+            text.starts_with(ws),
+            text.ends_with(ws),
+            self.m.advance(" ", &font),
+        ))
     }
 
     fn content_width_cached(&self, node: NodeId, min: bool) -> f32 {
@@ -2781,6 +3461,7 @@ impl<'a> Lay<'a> {
         };
         if !s.background.is_transparent()
             || s.bg_layers.is_some()
+            || s.mask.is_some()
             || s.has_border()
             || s.box_shadow.is_some()
             || s.has_filter()
@@ -2788,6 +3469,11 @@ impl<'a> Lay<'a> {
             || s.display.is_flex()
             || s.display.is_grid()
             || s.clips()
+            // Caixas pedidas pelo motor (hover, animações) e fundos marcados
+            // precisam do tamanho final.
+            || s.anchor
+            || s.will_animate
+            || s.paint_tag & rush_style::TAG_BOX != 0
         {
             return true;
         }
@@ -3536,6 +4222,65 @@ impl<'a> Lay<'a> {
     }
 }
 
+/// Hash (FNV-1a) do conteúdo de um `<svg>` inline: tags, atributos e texto
+/// da subárvore. Identifica o desenho entre um layout e outro.
+fn svg_hash(doc: &Document, root: NodeId) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: &[u8]| {
+        for &x in b {
+            h ^= x as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for n in std::iter::once(root).chain(doc.descendants(root)) {
+        match doc.data(n) {
+            NodeData::Element(e) => {
+                eat(e.tag.as_bytes());
+                for a in &e.attrs {
+                    eat(a.name.as_bytes());
+                    eat(a.value.as_bytes());
+                }
+            }
+            NodeData::Text(t) => eat(t.as_bytes()),
+            _ => eat(b"?"),
+        }
+    }
+    h
+}
+
+/// Teto de memória do cache de SVGs rasterizados (por thread).
+const SVG_CACHE_BYTES: usize = 8 << 20;
+
+/// Chave do cache de SVGs: (conteúdo, largura, altura, cor).
+type SvgKey = (u64, u32, u32, u32);
+
+thread_local! {
+    /// SVGs inline já rasterizados, por (conteúdo, largura, altura, cor). Vive
+    /// entre layouts: refazer o layout (janela redimensionada, imagem que
+    /// chegou) não rasteriza os ícones de novo.
+    static SVG_CACHE: RefCell<(HashMap<SvgKey, Arc<Image>>, usize)> =
+        RefCell::new((HashMap::new(), 0));
+}
+
+fn svg_raster(key: SvgKey, make: impl FnOnce() -> Image) -> Arc<Image> {
+    if let Some(img) = SVG_CACHE.with(|c| c.borrow().0.get(&key).cloned()) {
+        return img;
+    }
+    let img = Arc::new(make());
+    SVG_CACHE.with(|c| {
+        let (map, bytes) = &mut *c.borrow_mut();
+        if *bytes + img.bytes() > SVG_CACHE_BYTES {
+            map.clear();
+            *bytes = 0;
+        }
+        *bytes += img.bytes();
+        map.insert(key, img.clone());
+    });
+    img
+}
+
 fn transform<'t>(text: &'t str, t: TextTransform) -> std::borrow::Cow<'t, str> {
     match t {
         TextTransform::None => text.into(),
@@ -3561,14 +4306,17 @@ fn transform<'t>(text: &'t str, t: TextTransform) -> std::borrow::Cow<'t, str> {
 }
 
 /// Quebra as peças inline em linhas de largura `w`.
+/// `widths`: larguras próprias das primeiras linhas (ao lado de flutuantes).
 fn break_lines<'a>(
     m: &'a dyn TextMeasurer,
     pieces: &[Piece<'a>],
     w: f32,
+    widths: &[f32],
     cs: &ComputedStyle,
     atomics: &mut Vec<Atomic>,
 ) -> Vec<Vec<Frag<'a>>> {
     let mut lines = Lines::new(m, w);
+    lines.set_widths(widths);
     for p in pieces {
         match *p {
             Piece::Break => lines.newline(),

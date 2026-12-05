@@ -14,14 +14,18 @@
 //! A API pública é o [`Runtime`].
 
 pub mod ast;
+mod bigint;
 mod builtins;
 mod bytecode;
 mod compiler;
+pub mod embed;
 mod heap;
 pub mod lexer;
 mod numconv;
 pub mod parser;
+mod regexp;
 mod string;
+mod unicode;
 pub mod value;
 // As conversões seguem os nomes da especificação (ToNumber, ToString...) e
 // precisam de `&mut self` (podem alocar e chamar código JS).
@@ -31,4 +35,5 @@ mod vm;
 pub use lexer::SyntaxError;
 pub use parser::{parse_module, parse_script};
 pub use value::{ObjRef, Value};
+pub use vm::module::{resolve_specifier, ModuleLoader};
 pub use vm::{CompileStats, ConsoleLevel, HeapStats, JsError, NativeFn, Root, Runtime, VALUE_SIZE};

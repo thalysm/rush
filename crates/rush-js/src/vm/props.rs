@@ -145,6 +145,24 @@ impl Runtime {
 
     /// Cria o objeto `prototype` de uma função na primeira leitura.
     fn materialize_prototype(&mut self, f: ObjRef, loc: PropLoc) -> Value {
+        let gen = match &self.heap.obj(f).kind {
+            ObjKind::Function(c) if c.info.ast.flags.is_generator => {
+                Some(c.info.ast.flags.is_async)
+            }
+            _ => None,
+        };
+        if let Some(is_async) = gen {
+            // Geradores: o protótipo herda de %GeneratorPrototype% e não
+            // tem `constructor`.
+            let parent = if is_async {
+                self.realm.async_generator_proto
+            } else {
+                self.realm.generator_proto
+            };
+            let p = self.alloc_obj(Object::new(parent, ObjKind::Ordinary));
+            self.heap.write_loc(f, loc, Value::Object(p));
+            return Value::Object(p);
+        }
         let p = self.alloc_obj(Object::new(self.realm.object_proto, ObjKind::Ordinary));
         let ck = self.atoms.constructor;
         self.heap.add_prop(p, ck, Value::Object(f), HIDDEN);
@@ -173,19 +191,34 @@ impl Runtime {
                     _ => None,
                 }
             }
+            ObjKind::Namespace(id) => self
+                .namespace_get(*id, key)
+                .map(|v| OwnProp::Data(v, ENUMERABLE | WRITABLE)),
+            ObjKind::TypedArray(_) => self.typed_array_virtual(o, key),
             _ => None,
         }
     }
 
     /// Lê a propriedade própria (sem protótipo).
     pub(crate) fn get_own(&mut self, o: ObjRef, key: Key) -> Option<OwnProp> {
+        if self.is_proxy(o) {
+            return self.proxy_get_own(o, key).ok().flatten();
+        }
         if let Some(p) = self.virtual_own(o, key) {
             if let (OwnProp::Data(Value::Empty, a), Key::Index(i)) = (p, key) {
                 // Índice de String: o caractere.
-                if let ObjKind::String(s) = self.heap.obj(o).kind {
-                    let c = self.heap.str(s).at(i as usize);
-                    let v = self.char_string(c);
-                    return Some(OwnProp::Data(v, a));
+                match self.heap.obj(o).kind {
+                    ObjKind::String(s) => {
+                        let c = self.heap.str(s).at(i as usize);
+                        let v = self.char_string(c);
+                        return Some(OwnProp::Data(v, a));
+                    }
+                    // Elemento de array tipado (pode alocar um BigInt).
+                    ObjKind::TypedArray(_) => {
+                        let v = self.typed_array_get(o, i as usize);
+                        return Some(OwnProp::Data(v, a));
+                    }
+                    _ => {}
                 }
             }
             return Some(p);
@@ -213,10 +246,22 @@ impl Runtime {
         let mut cur = o;
         loop {
             let ob = self.heap.obj(cur);
-            let has_virtual = matches!(ob.kind, ObjKind::Array | ObjKind::String(_));
+            let has_virtual = match ob.kind {
+                ObjKind::Array
+                | ObjKind::String(_)
+                | ObjKind::Namespace(_)
+                | ObjKind::TypedArray(_) => true,
+                ObjKind::Proxy(_) => return self.proxy_get(cur, key, receiver),
+                _ => false,
+            };
             if has_virtual {
                 if let Some(p) = self.get_own(cur, key) {
                     return self.own_value(p, receiver);
+                }
+                if matches!(self.heap.obj(cur).kind, ObjKind::TypedArray(_))
+                    && self.ta_numeric_key(key)
+                {
+                    return Ok(Value::Undefined);
                 }
             } else if let Some((loc, attrs)) = self.heap.find_own(cur, key) {
                 let v = self.slot_value(cur, loc);
@@ -277,6 +322,10 @@ impl Runtime {
                 let p = self.realm.symbol_proto.expect("Symbol.prototype");
                 self.get_from(p, key, v)
             }
+            Value::BigInt(_) => match self.realm.bigint_proto {
+                Some(p) => self.get_from(p, key, v),
+                None => Ok(Value::Undefined),
+            },
             Value::Undefined | Value::Null | Value::Empty => {
                 let what = if matches!(v, Value::Null) {
                     "null"
@@ -298,6 +347,12 @@ impl Runtime {
     ) -> JsResult<Value> {
         if let Value::Object(o) = v {
             let ob = self.heap.obj(o);
+            if matches!(
+                ob.kind,
+                ObjKind::Proxy(_) | ObjKind::Namespace(_) | ObjKind::TypedArray(_)
+            ) {
+                return self.get_from(o, key, v);
+            }
             if !matches!(ob.kind, ObjKind::Array | ObjKind::String(_))
                 || !matches!(key, Key::Index(_))
             {
@@ -473,6 +528,7 @@ impl Runtime {
                     Value::String(_) => self.realm.string_proto,
                     Value::Number(_) => self.realm.number_proto,
                     Value::Bool(_) => self.realm.boolean_proto,
+                    Value::BigInt(_) => self.realm.bigint_proto,
                     _ => self.realm.symbol_proto,
                 };
                 let mut cur = proto;
@@ -524,6 +580,17 @@ impl Runtime {
         let mut cur = o;
         loop {
             let ob = self.heap.obj(cur);
+            match ob.kind {
+                ObjKind::Proxy(_) => return self.proxy_set(cur, key, v, receiver),
+                ObjKind::Namespace(_) if cur == o => return Ok(false),
+                ObjKind::TypedArray(_) => {
+                    if let Some(r) = self.typed_array_set(cur, key, v, receiver)? {
+                        return Ok(r);
+                    }
+                }
+                _ => {}
+            }
+            let ob = self.heap.obj(cur);
             if matches!(ob.kind, ObjKind::Array) && key == self.atoms.length {
                 if cur != o {
                     break;
@@ -574,6 +641,20 @@ impl Runtime {
         let Value::Object(r) = receiver else {
             return Ok(false);
         };
+        if self.is_proxy(r) {
+            return match self.get_own_r(r, key)? {
+                Some(OwnProp::Accessor(..)) => Ok(false),
+                Some(OwnProp::Data(_, a)) if a & WRITABLE == 0 => Ok(false),
+                Some(OwnProp::Data(..)) => {
+                    let d = PropDesc {
+                        value: Some(v),
+                        ..PropDesc::default()
+                    };
+                    self.define_own(r, key, d)
+                }
+                None => self.define_own(r, key, PropDesc::data(v, DEFAULT_ATTRS)),
+            };
+        }
         if r != o {
             if let Some(p) = self.get_own(r, key) {
                 return match p {
@@ -636,6 +717,16 @@ impl Runtime {
     /// [[DefineOwnProperty]] (versão simplificada do
     /// ValidateAndApplyPropertyDescriptor).
     pub(crate) fn define_own(&mut self, o: ObjRef, key: Key, d: PropDesc) -> JsResult<bool> {
+        match self.heap.obj(o).kind {
+            ObjKind::Proxy(_) => return self.proxy_define(o, key, d),
+            ObjKind::Namespace(_) => return Ok(false),
+            ObjKind::TypedArray(_) => {
+                if let Some(r) = self.typed_array_define(o, key, &d)? {
+                    return Ok(r);
+                }
+            }
+            _ => {}
+        }
         let ob = self.heap.obj(o);
         if matches!(ob.kind, ObjKind::Array) && key == self.atoms.length {
             if let Some(v) = d.value {
@@ -795,6 +886,9 @@ impl Runtime {
 
     /// [[Delete]].
     pub(crate) fn delete_prop(&mut self, o: ObjRef, key: Key) -> bool {
+        if self.is_proxy(o) {
+            return self.proxy_delete(o, key).unwrap_or(false);
+        }
         if let Some(p) = self.virtual_own(o, key) {
             let _ = p;
             return false;
@@ -819,6 +913,9 @@ impl Runtime {
     pub(crate) fn has_property(&mut self, o: ObjRef, key: Key) -> bool {
         let mut cur = Some(o);
         while let Some(c) = cur {
+            if self.is_proxy(c) {
+                return self.proxy_has(c, key).unwrap_or(false);
+            }
             if self.virtual_own(c, key).is_some() || self.heap.find_own(c, key).is_some() {
                 return true;
             }
@@ -828,11 +925,17 @@ impl Runtime {
     }
 
     pub(crate) fn has_own(&mut self, o: ObjRef, key: Key) -> bool {
+        if self.is_proxy(o) {
+            return self.proxy_get_own(o, key).ok().flatten().is_some();
+        }
         self.virtual_own(o, key).is_some() || self.heap.find_own(o, key).is_some()
     }
 
     /// [[OwnPropertyKeys]] com atributos (inclui virtuais).
     pub(crate) fn own_keys_attrs(&mut self, o: ObjRef) -> Vec<(Key, u8)> {
+        if self.is_proxy(o) {
+            return self.own_keys_r(o).unwrap_or_default();
+        }
         let mut keys = self.heap.own_keys(o);
         // Nomes privados (`#x`) não são visíveis por reflexão.
         keys.retain(|(k, _)| match k {
@@ -852,6 +955,23 @@ impl Runtime {
                 let mut v: Vec<(Key, u8)> =
                     (0..n as u32).map(|i| (Key::Index(i), ENUMERABLE)).collect();
                 v.push((self.atoms.length, 0));
+                v.extend(keys);
+                keys = v;
+            }
+            ObjKind::Namespace(id) => {
+                let mut v: Vec<(Key, u8)> = self
+                    .namespace_keys(*id)
+                    .into_iter()
+                    .map(|k| (k, ENUMERABLE | WRITABLE))
+                    .collect();
+                v.extend(keys);
+                keys = v;
+            }
+            ObjKind::TypedArray(_) => {
+                let n = self.typed_array_len(o);
+                let mut v: Vec<(Key, u8)> = (0..n as u32)
+                    .map(|i| (Key::Index(i), ENUMERABLE | WRITABLE))
+                    .collect();
                 v.extend(keys);
                 keys = v;
             }

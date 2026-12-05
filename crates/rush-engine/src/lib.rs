@@ -8,7 +8,16 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub use rush_css::FontDisplay;
+pub mod fetch;
+pub mod live;
+
+pub use fetch::{
+    forbidden_request_header, origin_of, same_origin, status_text, CacheMode, Credentials,
+    Destination, RedirectMode, Request, RequestMode, Response, ResponseType,
+};
+pub use live::{Anchor, Live, LiveStats, Update};
+
+pub use rush_css::{prefers_reduced_motion, set_prefers_reduced_motion, FontDisplay};
 pub use rush_dom::Document;
 pub use rush_font::FaceDescriptor;
 pub use rush_gfx::{Color, DisplayItem, Image, TextMeasurer};
@@ -29,6 +38,12 @@ pub struct Resource {
 }
 
 /// Porta de E/S do motor.
+///
+/// [`ResourceLoader::request`] é o modelo completo (método, cabeçalhos,
+/// corpo, credenciais, CORS, redirecionamentos; ver [`fetch`]).
+/// [`ResourceLoader::fetch`] e [`ResourceLoader::fetch_subresource`] são os
+/// atalhos de `GET` que o motor sempre usou; um carregador simples (os falsos
+/// dos testes) implementa só `fetch` e ganha um `request` que faz `GET`.
 pub trait ResourceLoader: Send + Sync {
     fn fetch(&self, url: &str) -> Result<Resource, String>;
     /// Resolve `href` relativo a `base`. `None` se inválido.
@@ -38,6 +53,29 @@ pub trait ResourceLoader: Send + Sync {
     fn fetch_subresource(&self, url: &str) -> Result<Resource, String> {
         self.fetch(url)
     }
+    /// Pedido completo. O padrão só sabe `GET`/`HEAD` (pelos atalhos).
+    fn request(&self, req: &Request) -> Result<Response, String> {
+        if req.method != "GET" && req.method != "HEAD" {
+            return Err(format!("{} não suportado por este carregador", req.method));
+        }
+        let r = if req.destination == Destination::Document {
+            self.fetch(&req.url)?
+        } else {
+            self.fetch_subresource(&req.url)?
+        };
+        Ok(Response::from_resource(r))
+    }
+    /// `document.cookie` para um documento em `url` (cookies sem
+    /// `HttpOnly`). `None`: o carregador não tem cookies.
+    fn document_cookie(&self, url: &str) -> Option<String> {
+        let _ = url;
+        None
+    }
+    /// `document.cookie = valor`. `false`: o carregador não tem cookies.
+    fn set_document_cookie(&self, url: &str, cookie: &str) -> bool {
+        let _ = (url, cookie);
+        false
+    }
 }
 
 /// Uma imagem a buscar: a chave usada no layout e o endereço absoluto.
@@ -45,10 +83,49 @@ pub trait ResourceLoader: Send + Sync {
 pub struct ImageRequest {
     pub key: String,
     pub url: String,
+    /// URL do documento que usa a imagem (`Referer`, contexto dos cookies).
+    pub referrer: Option<String>,
 }
 
-/// Busca e decodifica imagens em paralelo (até 8 conexões), respeitando o
-/// teto de memória. Pode rodar fora da thread que tem a [`Page`].
+/// Buscas de imagens simultâneas. O adaptador limita as conexões por host
+/// (6, como o Chrome); com mais buscas que isso, um host lento não segura
+/// as imagens dos outros.
+const IMAGE_FETCHERS: usize = 16;
+/// Decodificações simultâneas (cada uma pode ocupar dezenas de MB).
+const IMAGE_DECODERS: usize = 4;
+
+/// Semáforo contável mínimo (limita as decodificações simultâneas).
+struct Permits {
+    free: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+impl Permits {
+    fn new(n: usize) -> Permits {
+        Permits {
+            free: std::sync::Mutex::new(n),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        {
+            let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            while *g == 0 {
+                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            *g -= 1;
+        }
+        let r = f();
+        *self.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.cv.notify_one();
+        r
+    }
+}
+
+/// Busca e decodifica imagens em paralelo (até [`IMAGE_FETCHERS`] buscas e
+/// [`IMAGE_DECODERS`] decodificações), respeitando o teto de memória. Pode
+/// rodar fora da thread que tem a [`Page`].
 pub fn fetch_images(
     reqs: &[ImageRequest],
     loader: &dyn ResourceLoader,
@@ -60,26 +137,29 @@ pub fn fetch_images(
     if reqs.is_empty() {
         return images;
     }
-    let fetch_one = |url: &str| -> Option<Picture> {
-        let (bytes, ct) = if url.starts_with("data:") {
-            decode_data_uri(url)?
+    let permits = Permits::new(IMAGE_DECODERS);
+    let fetch_one = |r: &ImageRequest| -> Option<Picture> {
+        let (bytes, ct) = if r.url.starts_with("data:") {
+            decode_data_uri(&r.url)?
         } else {
-            let res = loader.fetch_subresource(url).ok()?;
-            if !(200..300).contains(&res.status) {
+            let req = Request::subresource(&r.url, Destination::Image, r.referrer.as_deref());
+            let res = loader.request(&req).ok()?;
+            if !res.ok() {
                 return None;
             }
-            (res.body, res.content_type)
+            let ct = res.content_type();
+            (res.body, ct)
         };
-        picture_from_bytes(&bytes, &ct, decoder)
+        permits.run(|| picture_from_bytes(&bytes, &ct, decoder))
     };
     let next = AtomicUsize::new(0);
     let pics: Mutex<Vec<Option<Picture>>> = Mutex::new(vec![None; reqs.len()]);
     std::thread::scope(|scope| {
-        for _ in 0..reqs.len().min(8) {
+        for _ in 0..reqs.len().min(IMAGE_FETCHERS) {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(r) = reqs.get(i) else { break };
-                let pic = fetch_one(&r.url);
+                let pic = fetch_one(r);
                 if let Ok(mut v) = pics.lock() {
                     v[i] = pic;
                 }
@@ -149,6 +229,8 @@ pub struct FontRequest {
     pub desc: FaceDescriptor,
     pub source: FontSource,
     pub display: FontDisplay,
+    /// URL do documento (`Referer`, contexto dos cookies).
+    pub referrer: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -288,8 +370,9 @@ pub fn fetch_fonts_each(
         let bytes = if url.starts_with("data:") {
             decode_data_uri(url)?.0
         } else {
-            let res = loader.fetch_subresource(url).ok()?;
-            if !(200..300).contains(&res.status) {
+            let req = Request::subresource(url, Destination::Font, r.referrer.as_deref());
+            let res = loader.request(&req).ok()?;
+            if !res.ok() {
                 return None;
             }
             res.body
@@ -519,6 +602,7 @@ impl Page {
                 desc,
                 source,
                 display,
+                referrer: Some(self.url.clone()),
             })
             .collect();
         // Mesma URL e descritores repetidos (folha incluída duas vezes).
@@ -557,6 +641,7 @@ impl Page {
                     out.push(ImageRequest {
                         key: key.to_string(),
                         url,
+                        referrer: Some(self.url.clone()),
                     });
                 }
             }
@@ -967,11 +1052,12 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
     }
 
     let fetch_css = |url: &str| -> Option<String> {
-        let res = loader.fetch_subresource(url).ok()?;
-        if !(200..300).contains(&res.status) {
+        let req = Request::subresource(url, Destination::Style, Some(base));
+        let res = loader.request(&req).ok()?;
+        if !res.ok() {
             return None;
         }
-        Some(decode_text(&res.body, &res.content_type))
+        Some(decode_text(&res.body, &res.content_type()))
     };
 
     // Busca as externas em paralelo, preservando a ordem.
@@ -1183,16 +1269,19 @@ mod tests {
                 desc: FaceDescriptor::new(20),
                 source: FontSource::Url("http://x/a.ttf".into()),
                 display: FontDisplay::Swap,
+                referrer: None,
             },
             FontRequest {
                 desc: FaceDescriptor::new(21),
                 source: FontSource::Url("http://x/missing.woff2".into()),
                 display: FontDisplay::Auto,
+                referrer: None,
             },
             FontRequest {
                 desc: FaceDescriptor::new(22),
                 source: FontSource::Local(vec!["Arial".into()]),
                 display: FontDisplay::Auto,
+                referrer: None,
             },
         ];
         let got = fetch_fonts(&reqs, &L(sfnt.clone()));

@@ -1,5 +1,5 @@
 //! Efeitos: desfoque (três caixas ≈ gaussiano), máscaras de sombra com
-//! cache e matriz de cor dos filtros.
+//! cache, matriz de cor dos filtros e modos de mistura.
 //!
 //! O desfoque usa três passadas de média em caixa por eixo (custo
 //! independente do raio) e, para desvios grandes, trabalha numa cópia
@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rush_gfx::{Filter, Rect};
+use rush_gfx::{Blend, Filter, Radii, Rect};
 
 // ------------------------------------------------------------- desfoque
 
@@ -247,6 +247,61 @@ pub(crate) fn rrect_cov(px: f32, py: f32, r: &Rect, radius: f32) -> f32 {
     edge.min((0.5 - d).clamp(0.0, 1.0))
 }
 
+/// Cobertura (0..1) do ponto (`dx`, `dy`), relativo ao centro de um canto de
+/// raios `rx` × `ry`, na curva do canto (sem as bordas retas). Circular:
+/// distância exata; elíptico: distância aproximada pelo gradiente.
+#[inline]
+pub(crate) fn corner_cov(dx: f32, dy: f32, rx: f32, ry: f32) -> f32 {
+    if rx < 0.5 || ry < 0.5 {
+        return 1.0;
+    }
+    if (rx - ry).abs() < 1e-3 {
+        let d = (dx * dx + dy * dy).sqrt() - rx;
+        return (0.5 - d).clamp(0.0, 1.0);
+    }
+    let (nx, ny) = (dx / rx, dy / ry);
+    let g = nx * nx + ny * ny - 1.0;
+    let grad = 2.0 * ((nx / rx).powi(2) + (ny / ry).powi(2)).sqrt();
+    if grad < 1e-6 {
+        return 1.0;
+    }
+    (0.5 - g / grad).clamp(0.0, 1.0)
+}
+
+/// Cobertura só dos cantos de um retângulo com raios `radii` (1 fora deles).
+#[inline]
+pub(crate) fn corners_cov(px: f32, py: f32, r: &Rect, radii: &Radii) -> f32 {
+    let (x, y) = (&radii.x, &radii.y);
+    let (rx, ry, cx, cy) = if px < r.x + x[0] && py < r.y + y[0] {
+        (x[0], y[0], r.x + x[0], r.y + y[0])
+    } else if px > r.right() - x[1] && py < r.y + y[1] {
+        (x[1], y[1], r.right() - x[1], r.y + y[1])
+    } else if px > r.right() - x[2] && py > r.bottom() - y[2] {
+        (x[2], y[2], r.right() - x[2], r.bottom() - y[2])
+    } else if px < r.x + x[3] && py > r.bottom() - y[3] {
+        (x[3], y[3], r.x + x[3], r.bottom() - y[3])
+    } else {
+        return 1.0;
+    };
+    corner_cov(px - cx, py - cy, rx, ry)
+}
+
+/// Como [`rrect_cov`], com um raio por canto (e cantos elípticos). Raios
+/// iguais caem no caminho de raio único (resultado idêntico).
+#[inline]
+pub(crate) fn rrect_cov_radii(px: f32, py: f32, r: &Rect, radii: &Radii) -> f32 {
+    if let Some(u) = radii.as_uniform() {
+        return rrect_cov(px, py, r, u);
+    }
+    let fx = (px - r.x + 0.5).clamp(0.0, 1.0) * (r.right() - px + 0.5).clamp(0.0, 1.0);
+    let fy = (py - r.y + 0.5).clamp(0.0, 1.0) * (r.bottom() - py + 0.5).clamp(0.0, 1.0);
+    let edge = fx * fy;
+    if edge <= 0.0 {
+        return edge;
+    }
+    edge.min(corners_cov(px, py, r, radii))
+}
+
 /// Faixa horizontal [x0, x1) de pixels da linha de centro `py` que estão
 /// dentro da forma com folga de `margin` px (cobertura certamente 1).
 pub(crate) fn interior_span(r: &Rect, radius: f32, margin: f32, py: f32) -> Option<(i32, i32)> {
@@ -338,7 +393,7 @@ const MASK_CACHE_BYTES: usize = 4 << 20;
 
 #[derive(Default)]
 struct MaskCache {
-    map: HashMap<[i32; 8], Rc<Mask>>,
+    map: HashMap<[i32; 15], Rc<Mask>>,
     bytes: usize,
 }
 
@@ -346,11 +401,12 @@ thread_local! {
     static MASKS: RefCell<MaskCache> = RefCell::new(MaskCache::default());
 }
 
-/// Máscara de `shape` (coordenadas da grade `gw` × `gh`, raio `radius`)
+/// Máscara de `shape` (coordenadas da grade `gw` × `gh`, cantos `radii`)
 /// desfocada com desvio `sigma`. Reaproveita máscaras iguais (cartões
 /// repetidos) num cache de no máximo 4 MiB.
-pub(crate) fn rrect_mask(gw: i32, gh: i32, shape: Rect, radius: f32, sigma: f32) -> Rc<Mask> {
+pub(crate) fn rrect_mask(gw: i32, gh: i32, shape: Rect, radii: &Radii, sigma: f32) -> Rc<Mask> {
     let k = blur_extent(sigma);
+    let radius = radii.max();
     let (ax, skip_x) = collapse(shape.x, shape.w, radius, k, gw);
     let (ay, skip_y) = collapse(shape.y, shape.h, radius, k, gh);
     let q = |v: f32| (v * 64.0).round() as i32;
@@ -361,8 +417,15 @@ pub(crate) fn rrect_mask(gw: i32, gh: i32, shape: Rect, radius: f32, sigma: f32)
         q(shape.y),
         q(shape.w) - skip_x * 64,
         q(shape.h) - skip_y * 64,
-        q(radius),
         q(sigma),
+        q(radii.x[0]),
+        q(radii.x[1]),
+        q(radii.x[2]),
+        q(radii.x[3]),
+        q(radii.y[0]),
+        q(radii.y[1]),
+        q(radii.y[2]),
+        q(radii.y[3]),
     ];
     if let Some(m) = MASKS.with(|c| c.borrow().map.get(&key).cloned()) {
         return m;
@@ -374,7 +437,7 @@ pub(crate) fn rrect_mask(gw: i32, gh: i32, shape: Rect, radius: f32, sigma: f32)
         let py = unmap(y as i32, ay, skip_y) as f32 + 0.5;
         for x in 0..w {
             let px = unmap(x as i32, ax, skip_x) as f32 + 0.5;
-            data[y * w + x] = (rrect_cov(px, py, &shape, radius) * 255.0 + 0.5) as u8;
+            data[y * w + x] = (rrect_cov_radii(px, py, &shape, radii) * 255.0 + 0.5) as u8;
         }
     }
     blur_plane(&mut data, w, h, sigma);
@@ -555,6 +618,143 @@ pub(crate) fn apply_matrix(px: &mut [u32], m: &ColorMatrix, opaque: bool) {
     }
 }
 
+// ------------------------------------------------------- modos de mistura
+
+/// Luminância (Rec. 601, como na especificação de compositing).
+#[inline]
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn clip_color(c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    c.map(|v| {
+        let mut v = v;
+        if n < 0.0 && l - n > 1e-6 {
+            v = l + (v - l) * l / (l - n);
+        }
+        if x > 1.0 && x - l > 1e-6 {
+            v = l + (v - l) * (1.0 - l) / (x - l);
+        }
+        v
+    })
+}
+
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    clip_color(c.map(|v| v + d))
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let (n, x) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    if x - n <= 1e-6 {
+        return [0.0; 3];
+    }
+    c.map(|v| (v - n) * s / (x - n))
+}
+
+/// Função de mistura B(Cb, Cs) de um canal (modos separáveis).
+#[inline]
+fn blend_channel(mode: Blend, b: f32, s: f32) -> f32 {
+    let multiply = |b: f32, s: f32| b * s;
+    let screen = |b: f32, s: f32| b + s - b * s;
+    let hard = |b: f32, s: f32| {
+        if s <= 0.5 {
+            multiply(b, 2.0 * s)
+        } else {
+            screen(b, 2.0 * s - 1.0)
+        }
+    };
+    match mode {
+        Blend::Multiply => multiply(b, s),
+        Blend::Screen => screen(b, s),
+        Blend::Overlay => hard(s, b),
+        Blend::Darken => b.min(s),
+        Blend::Lighten => b.max(s),
+        Blend::ColorDodge => {
+            if b <= 0.0 {
+                0.0
+            } else if s >= 1.0 {
+                1.0
+            } else {
+                (b / (1.0 - s)).min(1.0)
+            }
+        }
+        Blend::ColorBurn => {
+            if b >= 1.0 {
+                1.0
+            } else if s <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - b) / s).min(1.0)
+            }
+        }
+        Blend::HardLight => hard(b, s),
+        Blend::SoftLight => {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }
+        Blend::Difference => (b - s).abs(),
+        Blend::Exclusion => b + s - 2.0 * b * s,
+        _ => s,
+    }
+}
+
+/// B(Cb, Cs) com cores não pré-multiplicadas (0..1).
+pub(crate) fn blend_rgb(mode: Blend, b: [f32; 3], s: [f32; 3]) -> [f32; 3] {
+    match mode {
+        Blend::Hue => set_lum(set_sat(s, sat(b)), lum(b)),
+        Blend::Saturation => set_lum(set_sat(b, sat(s)), lum(b)),
+        Blend::Color => set_lum(s, lum(b)),
+        Blend::Luminosity => set_lum(b, lum(s)),
+        _ => [0, 1, 2].map(|i| blend_channel(mode, b[i], s[i])),
+    }
+}
+
+/// Compõe `src` (pré-multiplicado, cobertura `k` 0..=256) sobre `dst` com o
+/// modo `mode` (W3C Compositing: co = cs·(1−αb) + cb·(1−αs) + αs·αb·B).
+/// `layer`: destino pré-multiplicado com alfa; senão, opaco (0x00RRGGBB).
+pub(crate) fn blend_px(dst: u32, src: u32, k: u32, mode: Blend, layer: bool) -> u32 {
+    let kf = k.min(256) as f32 / 256.0;
+    let ch = |v: u32, sh: u32| ((v >> sh) & 0xff) as f32 / 255.0;
+    let sa = ch(src, 24) * kf;
+    if sa <= 0.0 {
+        return dst;
+    }
+    let cs = [ch(src, 16) * kf, ch(src, 8) * kf, ch(src, 0) * kf];
+    let ba = if layer { ch(dst, 24) } else { 1.0 };
+    let cb = [ch(dst, 16), ch(dst, 8), ch(dst, 0)];
+    let us = cs.map(|c| (c / sa).min(1.0));
+    let ub = if ba > 0.0 {
+        cb.map(|c| (c / ba).min(1.0))
+    } else {
+        [0.0; 3]
+    };
+    let mixed = blend_rgb(mode, ub, us);
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let o = [0, 1, 2].map(|i| q((1.0 - ba) * cs[i] + (1.0 - sa) * cb[i] + sa * ba * mixed[i]));
+    let rgb = (o[0] << 16) | (o[1] << 8) | o[2];
+    if layer {
+        (q(sa + ba - sa * ba) << 24) | rgb
+    } else {
+        rgb
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,7 +825,7 @@ mod tests {
     fn mask_nine_patch_matches_full() {
         // Forma grande o bastante para colapsar o miolo.
         let shape = Rect::new(20.0, 20.0, 200.0, 120.0);
-        let m = rrect_mask(240, 160, shape, 12.0, 4.0);
+        let m = rrect_mask(240, 160, shape, &Radii::uniform(12.0), 4.0);
         assert!(m.skip_x > 0 && m.skip_y > 0);
         assert!(m.w < 240);
         // Comparar com a máscara sem colapso (forma pequena demais para
@@ -646,7 +846,7 @@ mod tests {
             }
         }
         // Mesmos parâmetros: mesma máscara do cache.
-        let again = rrect_mask(240, 160, shape, 12.0, 4.0);
+        let again = rrect_mask(240, 160, shape, &Radii::uniform(12.0), 4.0);
         assert!(Rc::ptr_eq(&m, &again));
     }
 

@@ -46,6 +46,34 @@ pub(crate) fn init(rt: &mut Runtime) {
         };
         *slot = Some(p);
     }
+
+    // AggregateError(errors, message, options).
+    let p = new_plain(rt, Some(ep));
+    let c = constructor(rt, "AggregateError", aggregate_error_ctor, 2, p);
+    rt.heap.obj_mut(c).proto = Some(ec);
+    let nv = rt.str_value("AggregateError");
+    hidden(rt, p, "name", nv);
+    let e = Value::String(rt.atoms.empty);
+    hidden(rt, p, "message", e);
+    rt.realm.aggregate_error_proto = Some(p);
+}
+
+fn aggregate_error_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    let callee = rt.native_callee.map_or(Value::Undefined, Value::Object);
+    let nt = if rt.native_new_target.is_undefined() {
+        callee
+    } else {
+        rt.native_new_target
+    };
+    let dp = rt.realm.aggregate_error_proto;
+    let proto = rt.proto_from_ctor(nt, dp)?;
+    let o = rt.alloc_obj(Object::new(proto, ObjKind::Error));
+    init_error(rt, o, arg(args, 1), arg(args, 2))?;
+    let list = rt.iterate_to_vec(arg(args, 0))?;
+    let a = rt.alloc_array(list);
+    let k = super::key(rt, "errors");
+    rt.define_data(o, k, Value::Object(a), HIDDEN);
+    Ok(Value::Object(o))
 }
 
 /// Construtor comum a todos os tipos de erro: o protótipo vem do

@@ -18,5 +18,6 @@ rush-net.workspace = true
 rush-paint.workspace = true
 rush-text.workspace = true
 rush-image.workspace = true
+rush-webapi.workspace = true
 winit.workspace = true
 softbuffer.workspace = true

@@ -5,16 +5,26 @@
 //! `Err(valor lançado)`.
 
 pub(crate) mod array;
+mod bigint;
+mod clone;
+pub(crate) mod collections;
 pub(crate) mod console;
+pub(crate) mod date;
 mod error;
 mod function;
+pub(crate) mod generator;
 mod global;
+pub(crate) mod intl;
 mod json;
 mod math;
 mod number;
 mod object;
-mod string;
+pub(crate) mod promise;
+mod reflect;
+pub(crate) mod regexp;
+pub(crate) mod string;
 mod symbol;
+pub(crate) mod typed;
 
 use crate::heap::{NativeFn, ObjKind, Object, HIDDEN};
 use crate::value::{Key, ObjRef, Value};
@@ -45,10 +55,20 @@ pub(crate) fn setup(rt: &mut Runtime) {
     symbol::init(rt);
     error::init(rt);
     array::init(rt);
+    generator::init(rt);
     string::init(rt);
+    regexp::init(rt);
     number::init(rt);
     math::init(rt);
     json::init(rt);
+    promise::init(rt);
+    typed::init(rt);
+    collections::init(rt);
+    reflect::init(rt);
+    bigint::init(rt);
+    date::init(rt);
+    intl::init(rt);
+    clone::init(rt);
     global::init(rt);
     console::init(rt);
 }
@@ -99,6 +119,49 @@ pub(crate) fn getter(rt: &mut Runtime, obj: ObjRef, name: &str, f: NativeFn) {
         None,
         crate::heap::CONFIGURABLE,
     );
+}
+
+/// Define getter nativo com chave símbolo (`[Symbol.species]`...).
+pub(crate) fn getter_sym(
+    rt: &mut Runtime,
+    obj: ObjRef,
+    sym: crate::value::SymRef,
+    name: &str,
+    f: NativeFn,
+) {
+    let fo = rt.make_native(&format!("get {name}"), f, 0, false, Value::Undefined);
+    rt.define_accessor(
+        obj,
+        Key::Sym(sym),
+        Some(Value::Object(fo)),
+        None,
+        crate::heap::CONFIGURABLE,
+    );
+}
+
+/// SpeciesConstructor(o, default).
+pub(crate) fn species_constructor(
+    rt: &mut Runtime,
+    o: Value,
+    default: Value,
+) -> Result<Value, Value> {
+    let ck = rt.atoms.constructor;
+    let c = rt.get_prop(o, ck)?;
+    if c.is_undefined() {
+        return Ok(default);
+    }
+    if !c.is_object() {
+        return Err(rt.type_error("object.constructor is not an object"));
+    }
+    let sk = Key::Sym(rt.syms.species);
+    let s = rt.get_prop(c, sk)?;
+    if s.is_nullish() {
+        return Ok(default);
+    }
+    if rt.is_constructor(s) {
+        return Ok(s);
+    }
+    Err(rt.type_error("object.constructor[Symbol.species] is not a constructor"))
 }
 
 /// Valor constante (não gravável, não enumerável, não configurável).

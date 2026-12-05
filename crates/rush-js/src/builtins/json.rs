@@ -343,7 +343,7 @@ impl Ser {
         key: Key,
         mut v: Value,
     ) -> Result<bool, Value> {
-        if let Value::Object(_) = v {
+        if let Value::Object(_) | Value::BigInt(_) = v {
             let tk = rt.atoms.to_json;
             let f = rt.get_prop(v, tk)?;
             if rt.is_callable(f) {
@@ -360,10 +360,12 @@ impl Ser {
                 ObjKind::Number(_) => v = Value::Number(rt.to_number(v)?),
                 ObjKind::String(_) => v = Value::String(rt.to_string(v)?),
                 ObjKind::Boolean(b) => v = Value::Bool(b),
+                ObjKind::BigInt(b) => v = Value::BigInt(b),
                 _ => {}
             }
         }
         match v {
+            Value::BigInt(_) => return Err(rt.type_error("Do not know how to serialize a BigInt")),
             Value::Null => push_str(&mut self.out, "null"),
             Value::Bool(b) => push_str(&mut self.out, if b { "true" } else { "false" }),
             Value::String(s) => {
@@ -385,7 +387,7 @@ impl Ser {
                     return Err(rt.range_error("Maximum call stack size exceeded"));
                 }
                 self.stack.push(o);
-                let r = if rt.heap.obj(o).is_array() {
+                let r = if rt.is_array_r(v)? {
                     self.array(rt, o)
                 } else {
                     self.object(rt, o)
@@ -408,6 +410,12 @@ impl Ser {
     fn object(&mut self, rt: &mut Runtime, o: ObjRef) -> Result<(), Value> {
         let keys: Vec<Key> = match &self.allow {
             Some(k) => k.clone(),
+            None if rt.is_proxy(o) => rt
+                .own_keys_r(o)?
+                .into_iter()
+                .filter(|(k, a)| a & ENUMERABLE != 0 && !k.is_symbol())
+                .map(|(k, _)| k)
+                .collect(),
             None => rt
                 .own_keys_attrs(o)
                 .into_iter()

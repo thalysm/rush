@@ -128,12 +128,6 @@ impl Runtime {
                     }
                     _ => {}
                 }
-                if flags.is_generator || flags.is_async {
-                    // TODO(marco 3): geradores e async/await.
-                    return Err(
-                        self.type_error("funções geradoras e async ainda não são suportadas")
-                    );
-                }
                 let code = self.ensure_compiled(&info)?;
                 let base = fidx + 2;
                 let this = if flags.is_arrow {
@@ -189,10 +183,24 @@ impl Runtime {
                 if self.frames.len() >= MAX_FRAMES {
                     return Err(self.range_error("Maximum call stack size exceeded"));
                 }
+                // Função async: a corrotina (com a promise do resultado)
+                // existe desde o início; geradores criam a sua no
+                // `InitialYield`, depois do prólogo.
+                let co = if flags.is_async && !flags.is_generator {
+                    let c = self.new_coroutine(crate::heap::CoKind::Async, None);
+                    let p = self.new_promise();
+                    if let Some(cm) = self.co_mut(c) {
+                        cm.promise = Value::Object(p);
+                    }
+                    Some(c)
+                } else {
+                    None
+                };
                 if let Some(top) = self.frames.last_mut() {
                     top.pc = self.pc;
                 }
                 self.frames.push(Frame {
+                    co,
                     code,
                     pc: 0,
                     base,
@@ -247,6 +255,27 @@ impl Runtime {
                     }
                 });
                 self.setup_call(fidx, argc + n, nt)
+            }
+            ObjKind::Proxy(p) if p.callable => {
+                let this = self.stack[fidx + 1];
+                let args = self.stack[fidx + 2..fidx + 2 + argc].to_vec();
+                if self.native_depth >= MAX_NATIVE_DEPTH {
+                    return Err(self.range_error("Maximum call stack size exceeded"));
+                }
+                self.native_depth += 1;
+                let r = match new_target {
+                    Some(nt) => {
+                        if !self.is_constructor(fv) {
+                            self.native_depth -= 1;
+                            let d = crate::builtins::console::inspect(self, fv);
+                            return Err(self.type_error(&format!("{d} is not a constructor")));
+                        }
+                        self.proxy_construct(fo, &args, nt)
+                    }
+                    None => self.proxy_call(fo, this, &args),
+                };
+                self.native_depth -= 1;
+                Ok(Setup::Done(r?))
             }
             _ => {
                 let d = crate::builtins::console::inspect(self, fv);
@@ -342,7 +371,7 @@ impl Runtime {
     fn create_arguments(&mut self, args: Vec<Value>, callee: ObjRef, strict: bool) -> ObjRef {
         let n = args.len();
         let mut o = Object::new(self.realm.object_proto, ObjKind::Arguments);
-        o.elements = args;
+        o.elements = args.into();
         let a = self.alloc_obj(o);
         let lk = self.atoms.length;
         self.heap.add_prop(a, lk, Value::Number(n as f64), HIDDEN);
@@ -350,9 +379,12 @@ impl Runtime {
         if let Some(v) = self.realm.array_values {
             self.heap.add_prop(a, ik, Value::Object(v), HIDDEN);
         }
+        let ck = self.atoms.callee;
         if !strict {
-            let ck = self.atoms.callee;
             self.heap.add_prop(a, ck, Value::Object(callee), HIDDEN);
+        } else if let Some(acc) = self.realm.strict_callee {
+            self.heap
+                .add_prop(a, ck, Value::Object(acc), crate::heap::ACCESSOR);
         }
         a
     }
@@ -420,7 +452,13 @@ impl Runtime {
             this_val,
             new_target,
         }));
-        let fp = self.realm.function_proto;
+        let fp = match (fl.is_async, fl.is_generator) {
+            (true, true) => self.realm.async_generator_function_proto,
+            (false, true) => self.realm.generator_function_proto,
+            (true, false) => self.realm.async_function_proto,
+            _ => None,
+        }
+        .or(self.realm.function_proto);
         self.function_object(
             kind,
             fp,

@@ -69,12 +69,69 @@ p {{ color: #5d596f; }}
     )
 }
 
+/// Pasta do perfil (cookies, cache HTTP): `RUSH_PROFILE`, senão
+/// `%LOCALAPPDATA%\Rush` (Windows) ou `$XDG_DATA_HOME/rush` /
+/// `~/.local/share/rush`. `RUSH_PROFILE=` vazio: sem perfil (só memória).
+pub fn profile_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    if let Some(p) = std::env::var_os("RUSH_PROFILE") {
+        return (!p.is_empty()).then(|| PathBuf::from(p));
+    }
+    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+        return Some(PathBuf::from(p).join("Rush"));
+    }
+    if let Some(p) = std::env::var_os("XDG_DATA_HOME") {
+        return Some(PathBuf::from(p).join("rush"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/rush"))
+}
+
+/// A rede do processo: uma só, para que páginas, JS e sub-recursos dividam
+/// conexões vivas, cookies e cache.
+fn shared_net() -> NetLoader {
+    static NET: std::sync::OnceLock<NetLoader> = std::sync::OnceLock::new();
+    NET.get_or_init(|| match profile_dir() {
+        Some(dir) => NetLoader::with_profile(dir),
+        None => NetLoader::new(),
+    })
+    .clone()
+}
+
 /// Carregador da aplicação: páginas internas + rede.
+#[derive(Clone)]
 pub struct AppLoader {
     pub net: NetLoader,
 }
 
+impl AppLoader {
+    /// Carregador sobre a rede compartilhada do processo.
+    pub fn shared() -> AppLoader {
+        AppLoader { net: shared_net() }
+    }
+}
+
 impl ResourceLoader for AppLoader {
+    fn fetch_subresource(&self, url: &str) -> Result<Resource, String> {
+        self.net.fetch_subresource(url)
+    }
+
+    fn request(&self, req: &rush_engine::Request) -> Result<rush_engine::Response, String> {
+        if req.url.starts_with("about:") {
+            return self
+                .fetch(&req.url)
+                .map(rush_engine::Response::from_resource);
+        }
+        self.net.request(req)
+    }
+
+    fn document_cookie(&self, url: &str) -> Option<String> {
+        self.net.document_cookie(url)
+    }
+
+    fn set_document_cookie(&self, url: &str, cookie: &str) -> bool {
+        self.net.set_document_cookie(url, cookie)
+    }
+
     fn fetch(&self, url: &str) -> Result<Resource, String> {
         let html = match url {
             "about:home" | "about:newtab" => HOME_HTML,

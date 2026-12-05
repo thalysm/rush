@@ -39,6 +39,8 @@ pub(crate) struct Frag<'a> {
 pub(crate) struct Lines<'a> {
     m: &'a dyn TextMeasurer,
     w: f32,
+    /// Larguras das primeiras linhas, quando diferem de `w` (flutuantes).
+    widths: Vec<f32>,
     done: Vec<Vec<Frag<'a>>>,
     cur: Vec<Frag<'a>>,
     x: f32,
@@ -51,11 +53,21 @@ impl<'a> Lines<'a> {
         Self {
             m,
             w,
+            widths: Vec::new(),
             done: Vec::new(),
             cur: Vec::new(),
             x: 0.0,
             space: 0.0,
         }
+    }
+
+    pub fn set_widths(&mut self, widths: &[f32]) {
+        self.widths = widths.to_vec();
+    }
+
+    /// Largura da linha em construção.
+    fn width(&self) -> f32 {
+        self.widths.get(self.done.len()).copied().unwrap_or(self.w)
     }
 
     pub fn newline(&mut self) {
@@ -103,23 +115,19 @@ impl<'a> Lines<'a> {
     ) {
         let ww = self.m.advance(word, font);
         let mut sp = if self.cur.is_empty() { 0.0 } else { self.space };
-        if wraps && !self.cur.is_empty() && self.x + sp + ww > self.w + 0.01 {
+        if wraps && !self.cur.is_empty() && self.x + sp + ww > self.width() + 0.01 {
             self.newline();
             sp = 0.0;
         }
-        if wraps
-            && self.cur.is_empty()
-            && ww > self.w
-            && self.w > 0.0
-            && word.chars().nth(1).is_some()
-        {
+        let lw = self.width();
+        if wraps && self.cur.is_empty() && ww > lw && lw > 0.0 && word.chars().nth(1).is_some() {
             // Palavra maior que a linha (URLs longas): quebra por caractere.
             let mut chunk = String::new();
             let mut cw = 0.0;
             let mut buf = [0u8; 4];
             for ch in word.chars() {
                 let w1 = self.m.advance(ch.encode_utf8(&mut buf), font);
-                if cw + w1 > self.w && !chunk.is_empty() {
+                if cw + w1 > self.width() && !chunk.is_empty() {
                     self.place(&chunk, cw, 0.0, s, link, bg);
                     self.newline();
                     chunk.clear();
@@ -183,7 +191,7 @@ impl<'a> Lines<'a> {
 
     pub fn add_atomic(&mut self, idx: usize, w: f32, link: Option<u32>, wraps: bool) {
         let mut sp = if self.cur.is_empty() { 0.0 } else { self.space };
-        if wraps && !self.cur.is_empty() && self.x + sp + w > self.w + 0.01 {
+        if wraps && !self.cur.is_empty() && self.x + sp + w > self.width() + 0.01 {
             self.newline();
             sp = 0.0;
         }

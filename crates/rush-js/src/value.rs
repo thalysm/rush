@@ -17,6 +17,10 @@ pub struct StrRef(pub(crate) u32);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct SymRef(pub(crate) u32);
 
+/// Inteiro grande (`BigInt`) no heap.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct BigRef(pub(crate) u32);
+
 /// Ambiente léxico (variáveis capturadas por closures).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct EnvRef(pub(crate) u32);
@@ -39,6 +43,8 @@ pub enum Value {
     String(StrRef),
     Symbol(SymRef),
     Object(ObjRef),
+    /// `BigInt` (primitivo; o número mora no heap).
+    BigInt(BigRef),
     /// Interno, nunca visível ao JS: variável na zona morta temporal (TDZ),
     /// buraco de array e "propriedade ainda não materializada".
     Empty,
@@ -89,6 +95,7 @@ impl Value {
             (Value::Object(a), Value::Object(b)) => a == b,
             (Value::Symbol(a), Value::Symbol(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
+            (Value::BigInt(a), Value::BigInt(b)) => a == b,
             (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
             (Value::Empty, Value::Empty) => true,
             (Value::Bool(a), Value::Bool(b)) => a == b,

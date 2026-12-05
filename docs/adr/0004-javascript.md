@@ -55,3 +55,65 @@ A cada marco, a conformidade é medida com subconjuntos do test262.
   continuam incompletos.
 - Executar código de sites exige o isolamento por processo do ADR 0005 antes
   de o JS ficar ligado por padrão.
+
+## Situação do marco 3 (biblioteca padrão)
+
+Feito em `crates/rush-js`, sem dependências externas e sem `unsafe`:
+
+- **Funções suspensas**: geradores, `async`/`await`, geradores assíncronos e
+  `for await`, todos como corrotinas da VM (o quadro é guardado no heap).
+- **Promise** completa (`all`, `allSettled`, `any`, `race`,
+  `withResolvers`, `try`) com fila de microtarefas na ordem do spec;
+  rejeições sem tratamento vão para `set_rejection_handler`.
+- **RegExp** com motor próprio (backtracking compilado, flags `dgimsuyv`,
+  grupos nomeados, lookbehind, classes Unicode e propriedades `\p{…}`),
+  métodos de String com regex, `matchAll`, `replaceAll`, `Symbol.replace`
+  e companhia.
+- **Coleções**: Map, Set (com os métodos de conjunto do ES2025), WeakMap,
+  WeakSet, WeakRef e FinalizationRegistry (limpeza como job, depois da
+  coleta), Symbol com os símbolos bem conhecidos.
+- **Resto da biblioteca**: Object, Array ES2024 (`toSorted`, `with`,
+  `findLast`, `Array.fromAsync`, `groupBy`), String, Number, Math, Date
+  (com `Date.parse` dos formatos comuns), BigInt (`Value::BigInt`), Proxy e
+  Reflect (com as invariantes), typed arrays, ArrayBuffer (redimensionável),
+  DataView, `structuredClone`, JSON, Error com `cause`, AggregateError,
+  `escape`/`unescape`.
+- **Intl** só com `en-US` e `pt-BR` (os dois sites): NumberFormat (moeda,
+  porcentagem, unidades, compacto), DateTimeFormat, RelativeTimeFormat,
+  PluralRules, Collator, ListFormat e os `toLocale*`.
+- **Fuso horário**: não há API portável sem `unsafe` para ler o do sistema.
+  Vale o deslocamento dado pelo embutidor (`set_timezone_offset`), senão a
+  variável `TZ`, senão UTC.
+- **Módulos ES**: `set_module_loader` + `eval_module`, com ciclos, ligações
+  vivas, `import()` dinâmico, `import.meta` e `await` no topo.
+
+Adiado: `with` (lança SyntaxError ao executar) e `eval` direto (roda como
+indireto, no escopo global). Nenhum dos dois aparece nos bundles medidos.
+
+**Conformidade**: um subconjunto do test262 (221 casos, 12 áreas: geradores,
+async, promise, regexp, coleções, proxy/reflect, date, bigint, typed arrays,
+builtins, intl, linguagem) passa 100%, também com o GC em modo de estresse
+(`RUSH_T262_STRESS=1`). São 72 testes de integração ao todo.
+
+**Desempenho**: laços `while`/`for` agora têm o teste no fim (um salto a
+menos por volta) e `cmp; JumpIfTrue` vira `JumpIfCmp`. A instrução continua
+com 8 bytes. Laços e acesso a propriedades ficaram de 5% a 20% mais rápidos;
+chamadas ficaram iguais dentro do ruído e `push` cerca de 5% mais lento (a
+caixa dos elementos, abaixo).
+
+**Memória por objeto**: `Object` caiu de 96 para 72 bytes (`ObjKind` com 16;
+elementos numa caixa opcional, porque a maioria dos objetos não tem). A
+coleta devolve a sobra de `slots` e elementos dos sobreviventes e a cauda
+vazia das arenas, e reaproveita primeiro os índices baixos. `Env` guarda os
+slots num `Box<[Value]>`, a string internada não guarda mais o hash e a
+tabela de internação tem uma entrada por texto, sem `Vec` por balde. Numa
+carga sintética no estilo do React (157 mil objetos vivos), o heap depois
+do GC caiu de 95 MB para 44 MB, no mesmo tempo. As ~8,5 mil shapes do
+tikritica não vêm de explosão de transições: a maior parte são prefixos de
+literais grandes e únicos (dicionários de tradução), e só ~1,4 mil ficam em
+objetos. `heap_breakdown()` mostra a memória por categoria.
+
+**Bundles** (com o DOM de mentira de `examples/bundles.rs`): os 25 scripts
+do atlastreino.com rodam; só a inicialização do Next para em
+`ReadableStream`, que é Web API, não motor. O módulo de entrada do
+tikritica.com roda e o React monta a árvore.

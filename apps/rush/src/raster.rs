@@ -1,0 +1,348 @@
+//! Raster persistente do conteúdo da página (a parte que rola), em px
+//! físicos, para pintar só o que mudou (ADR 0010):
+//!
+//! - rolagem: as linhas já pintadas são deslocadas no buffer e só a faixa
+//!   que entrou na tela é pintada;
+//! - animações e `:hover`: só os retângulos danificados são repintados;
+//! - elementos `position: fixed` não ficam aqui: são compostos por cima a
+//!   cada quadro (dependem do que está embaixo, ex. `backdrop-filter`).
+//!
+//! A posição de rolagem do buffer é inteira em px físicos, então deslocar
+//! e repintar dá exatamente os mesmos pixels que uma pintura completa.
+
+use rush_engine::LayoutTree;
+use rush_gfx::{Color, GlyphSource, Rect};
+use rush_paint::Canvas;
+
+/// O que uma atualização fez (para medir).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Work {
+    /// Pintura completa (conteúdo novo, tamanho novo ou salto grande).
+    pub full: bool,
+    /// Linhas deslocadas (px físicos; positivo = conteúdo subiu).
+    pub shifted: i32,
+    /// Pixels pintados.
+    pub painted: u64,
+}
+
+pub struct PageRaster {
+    px: Vec<u32>,
+    w: u32,
+    h: u32,
+    /// Rolagem (px físicos) que o buffer mostra; `None` = conteúdo inválido.
+    scroll: Option<i32>,
+    /// Identidade do conteúdo pintado (aba, geração do layout, escala).
+    key: u64,
+}
+
+impl Default for PageRaster {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PageRaster {
+    pub fn new() -> Self {
+        PageRaster {
+            px: Vec::new(),
+            w: 0,
+            h: 0,
+            scroll: None,
+            key: 0,
+        }
+    }
+
+    pub fn pixels(&self) -> &[u32] {
+        &self.px
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.w, self.h)
+    }
+
+    /// Esquece o conteúdo (a próxima atualização pinta tudo).
+    pub fn invalidate(&mut self) {
+        self.scroll = None;
+    }
+
+    /// Solta a memória (aba sem página, janela escondida).
+    pub fn release(&mut self) {
+        self.px = Vec::new();
+        self.w = 0;
+        self.h = 0;
+        self.scroll = None;
+        // Bitmaps guardados das animações (camadas vivas e grupos).
+        rush_paint::release_cache();
+    }
+
+    /// Deixa o buffer (`w`×`h` px físicos) mostrando `tree` rolado em
+    /// `scroll` px físicos, com `damage` (px CSS do documento) repintado.
+    /// Devolve o trabalho feito e a região mudada (px físicos do buffer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        tree: &LayoutTree,
+        key: u64,
+        (w, h): (u32, u32),
+        scale: f32,
+        scroll: i32,
+        damage: &[Rect],
+        glyphs: &dyn GlyphSource,
+    ) -> (Work, Option<Rect>) {
+        let mut work = Work::default();
+        if w == 0 || h == 0 {
+            self.release();
+            return (work, None);
+        }
+        if (w, h) != (self.w, self.h) {
+            self.px = vec![0; (w * h) as usize];
+            self.w = w;
+            self.h = h;
+            self.scroll = None;
+        }
+        if key != self.key {
+            self.key = key;
+            self.scroll = None;
+        }
+        let whole = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let Some(old) = self.scroll else {
+            work.full = true;
+            work.painted += self.paint(tree, scale, scroll, whole, glyphs);
+            self.scroll = Some(scroll);
+            return (work, Some(whole));
+        };
+        let mut changed: Option<Rect> = None;
+        let d = scroll - old;
+        if d != 0 {
+            if d.unsigned_abs() >= h {
+                work.full = true;
+                work.painted += self.paint(tree, scale, scroll, whole, glyphs);
+            } else {
+                self.shift(d);
+                work.shifted = d;
+                let n = d.unsigned_abs() as f32;
+                let strip = if d > 0 {
+                    Rect::new(0.0, h as f32 - n, w as f32, n)
+                } else {
+                    Rect::new(0.0, 0.0, w as f32, n)
+                };
+                work.painted += self.paint(tree, scale, scroll, strip, glyphs);
+            }
+            self.scroll = Some(scroll);
+            changed = Some(whole);
+        }
+        // Documento (px CSS) → buffer (px físicos), com folga para o
+        // antisserrilhado das bordas; áreas vizinhas viram uma só (cada
+        // pintura percorre a lista inteira).
+        let rects = coalesce(
+            damage
+                .iter()
+                .map(|r| {
+                    let m = Rect::new(
+                        r.x * scale,
+                        r.y * scale - scroll as f32,
+                        r.w * scale,
+                        r.h * scale,
+                    )
+                    .outset(2.0);
+                    snap(m).intersect(&whole)
+                })
+                .filter(|m| m.w > 0.0 && m.h > 0.0)
+                .collect(),
+        );
+        for m in rects {
+            work.painted += self.paint(tree, scale, scroll, m, glyphs);
+            changed = Some(changed.map_or(m, |c| c.union(&m)));
+        }
+        (work, changed)
+    }
+
+    /// Desloca o conteúdo `d` linhas para cima (`d > 0`) ou para baixo.
+    fn shift(&mut self, d: i32) {
+        let row = self.w as usize;
+        let n = d.unsigned_abs() as usize * row;
+        let len = self.px.len();
+        if d > 0 {
+            self.px.copy_within(n..len, 0);
+        } else {
+            self.px.copy_within(0..len - n, n);
+        }
+    }
+
+    /// Pinta `r` (px físicos do buffer, alinhado) do zero. Devolve os pixels.
+    fn paint(
+        &mut self,
+        tree: &LayoutTree,
+        scale: f32,
+        scroll: i32,
+        r: Rect,
+        glyphs: &dyn GlyphSource,
+    ) -> u64 {
+        let mut c = Canvas::new(&mut self.px, self.w, self.h);
+        c.set_clip(r);
+        // O fundo do cartão é opaco: um fundo translúcido da página fica
+        // sobre branco, como na janela.
+        if tree.background.a < 255 {
+            c.fill_rect(r, Color::WHITE);
+        }
+        c.fill_rect(r, tree.background);
+        c.draw_list(&tree.items, 0.0, -(scroll as f32), scale, glyphs);
+        c.reset_clip();
+        (r.w * r.h) as u64
+    }
+}
+
+/// Arredonda para fora até px inteiros.
+pub fn snap(r: Rect) -> Rect {
+    let x0 = r.x.floor();
+    let y0 = r.y.floor();
+    Rect::new(x0, y0, r.right().ceil() - x0, r.bottom().ceil() - y0)
+}
+
+/// Copia `src` (`sw` px por linha), região `r` (px de `src`), para `dst`
+/// (`dw` px por linha) na posição `(dx, dy)` + `r.x/y`. Recorta nos limites.
+#[allow(clippy::too_many_arguments)]
+pub fn blit(src: &[u32], sw: u32, r: Rect, dst: &mut [u32], dw: u32, dh: u32, dx: i32, dy: i32) {
+    let sh = (src.len() / sw.max(1) as usize) as i32;
+    let r = snap(r);
+    let mut x0 = r.x as i32;
+    let mut y0 = r.y as i32;
+    let mut x1 = r.right() as i32;
+    let mut y1 = r.bottom() as i32;
+    x0 = x0.max(0).max(-dx);
+    y0 = y0.max(0).max(-dy);
+    x1 = x1.min(sw as i32).min(dw as i32 - dx);
+    y1 = y1.min(sh).min(dh as i32 - dy);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let n = (x1 - x0) as usize;
+    for y in y0..y1 {
+        let s = y as usize * sw as usize + x0 as usize;
+        let d = (y + dy) as usize * dw as usize + (x0 + dx) as usize;
+        dst[d..d + n].copy_from_slice(&src[s..s + n]);
+    }
+}
+
+/// Junta áreas que se tocam quando a união não pinta muito mais que as
+/// partes (ladrilhos de fundo, fragmentos de texto); muitas sobrando viram
+/// uma só caixa envolvente.
+fn coalesce(mut rs: Vec<Rect>) -> Vec<Rect> {
+    let area = |r: &Rect| r.w * r.h;
+    let mut merged = true;
+    while merged && rs.len() > 1 {
+        merged = false;
+        let mut i = 0;
+        while i < rs.len() {
+            let mut j = i + 1;
+            while j < rs.len() {
+                let u = rs[i].union(&rs[j]);
+                if area(&u) <= (area(&rs[i]) + area(&rs[j])) * 1.25 + 4096.0 {
+                    rs[i] = u;
+                    rs.swap_remove(j);
+                    merged = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    if rs.len() > 24 {
+        let all = rs.iter().skip(1).fold(rs[0], |a, r| a.union(r));
+        return vec![all];
+    }
+    rs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_joins_neighbours_and_keeps_far_apart() {
+        // Linha de ladrilhos vizinhos vira uma área; uma distante fica.
+        let mut rs: Vec<Rect> = (0..10)
+            .map(|i| Rect::new(i as f32 * 54.0, 0.0, 54.0, 54.0))
+            .collect();
+        rs.push(Rect::new(0.0, 2000.0, 10.0, 10.0));
+        let out = coalesce(rs);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out.contains(&Rect::new(0.0, 0.0, 540.0, 54.0)), "{out:?}");
+    }
+    use rush_engine::DisplayItem;
+    use rush_gfx::{FontSpec, GlyphBitmap};
+
+    struct NoGlyphs;
+    impl GlyphSource for NoGlyphs {
+        fn for_each_glyph(&self, _: &str, _: &FontSpec, _: &mut dyn FnMut(f32, &GlyphBitmap)) {}
+    }
+
+    fn page() -> LayoutTree {
+        // Faixas coloridas de 10 px: cada linha do documento tem cor própria.
+        let items = (0..200)
+            .map(|i| DisplayItem::Rect {
+                rect: Rect::new(0.0, i as f32 * 10.0, 50.0, 10.0),
+                color: Color::rgb(i as u8, (i * 7) as u8, 255 - i as u8),
+            })
+            .collect();
+        LayoutTree {
+            items,
+            height: 2000.0,
+            width: 50.0,
+            background: Color::WHITE,
+            ..Default::default()
+        }
+    }
+
+    fn fresh(tree: &LayoutTree, scroll: i32) -> Vec<u32> {
+        let mut r = PageRaster::new();
+        r.update(tree, 1, (40, 60), 1.5, scroll, &[], &NoGlyphs);
+        r.pixels().to_vec()
+    }
+
+    #[test]
+    fn scroll_shift_matches_full_paint() {
+        let tree = page();
+        let mut r = PageRaster::new();
+        let (w, _) = r.update(&tree, 1, (40, 60), 1.5, 0, &[], &NoGlyphs);
+        assert!(w.full);
+        for s in [7, 30, 29, 100, 13, 13, 500, 470] {
+            let (w, _) = r.update(&tree, 1, (40, 60), 1.5, s, &[], &NoGlyphs);
+            assert!(w.full || w.painted < 40 * 60 || w.shifted == 0);
+            assert_eq!(r.pixels(), &fresh(&tree, s)[..], "rolagem {s}");
+        }
+        // Dano repinta só a área pedida.
+        let (w, ch) = r.update(
+            &tree,
+            1,
+            (40, 60),
+            1.5,
+            470,
+            &[Rect::new(0.0, 320.0, 5.0, 5.0)],
+            &NoGlyphs,
+        );
+        assert!(!w.full && w.painted < 40 * 60);
+        assert!(ch.is_some());
+        // Conteúdo novo: pinta tudo.
+        let (w, _) = r.update(&tree, 2, (40, 60), 1.5, 470, &[], &NoGlyphs);
+        assert!(w.full);
+    }
+
+    #[test]
+    fn blit_clips() {
+        let src: Vec<u32> = (0..16).collect();
+        let mut dst = vec![0u32; 9];
+        blit(
+            &src,
+            4,
+            Rect::new(0.0, 0.0, 4.0, 4.0),
+            &mut dst,
+            3,
+            3,
+            -1,
+            -1,
+        );
+        assert_eq!(dst, vec![5, 6, 7, 9, 10, 11, 13, 14, 15]);
+    }
+}

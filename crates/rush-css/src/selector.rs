@@ -46,6 +46,16 @@ pub enum Pseudo {
     Empty,
     Not(Vec<Compound>),
     Is(Vec<Compound>),
+    /// `:hover`: o elemento ou um descendente está sob o ponteiro. Quem
+    /// calcula os estilos informa o estado (ver `rush-style`).
+    Hover,
+    /// `:is()` / `:matches()` com seletores complexos (`:is(.group:hover *)`,
+    /// a forma do `group-hover:` do Tailwind v4).
+    Matches(Vec<Selector>),
+    /// `:where()` com seletores complexos: como `Matches`, sem especificidade.
+    Where(Vec<Selector>),
+    /// `:not()` com seletores complexos.
+    NotMatches(Vec<Selector>),
     /// Estados dinâmicos ou pseudo-elementos ainda não suportados: nunca casa.
     Never,
 }
@@ -84,6 +94,13 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
                 a += best.0;
                 b += best.1;
                 t += best.2;
+            }
+            Pseudo::Where(_) => {}
+            Pseudo::Matches(list) | Pseudo::NotMatches(list) => {
+                let best = list.iter().map(|s| s.specificity).max().unwrap_or(0);
+                a += best >> 20;
+                b += (best >> 10) & 1023;
+                t += best & 1023;
             }
             _ => b += 1,
         }
@@ -271,6 +288,7 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "link" | "any-link" => Pseudo::Link,
         "root" => Pseudo::Root,
         "empty" => Pseudo::Empty,
+        "hover" => Pseudo::Hover,
         // Formas antigas de pseudo-elemento com um só `:`.
         _ => Pseudo::Never,
     }
@@ -289,9 +307,25 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
         }
         Some(out)
     };
+    // Seletores complexos (com combinadores) só quando a forma simples falha.
+    let complex = |args: &[Token]| -> Option<Vec<Selector>> {
+        let parts: Vec<&[Token]> = split_commas(args).collect();
+        let list: Vec<Selector> = parts.iter().filter_map(|p| parse_selector(p)).collect();
+        (!list.is_empty() && list.len() == parts.len()).then_some(list)
+    };
     Some(match name {
-        "not" => Pseudo::Not(compounds(args)?),
-        "is" | "where" | "matches" => Pseudo::Is(compounds(args)?),
+        "not" => match compounds(args) {
+            Some(c) => Pseudo::Not(c),
+            None => Pseudo::NotMatches(complex(args)?),
+        },
+        "where" => match compounds(args) {
+            Some(c) => Pseudo::Is(c),
+            None => Pseudo::Where(complex(args)?),
+        },
+        "is" | "matches" => match compounds(args) {
+            Some(c) => Pseudo::Is(c),
+            None => Pseudo::Matches(complex(args)?),
+        },
         "nth-child" => {
             let (a, b) = parse_nth(trim_ws(args))?;
             Pseudo::NthChild { a, b }
@@ -418,6 +452,27 @@ mod tests {
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].combinators, [Combinator::Descendant]);
         assert_eq!(list[2].subject().pseudos, [Pseudo::Never]);
+    }
+
+    #[test]
+    fn hover_and_complex_is() {
+        let s = sel("a:hover");
+        assert_eq!(s.subject().pseudos, [Pseudo::Hover]);
+        // `group-hover:` do Tailwind v4.
+        let s = sel(".group-hover\\:x:is(:where(.group):hover *)");
+        let Pseudo::Matches(list) = &s.subject().pseudos[0] else {
+            panic!("{s:?}");
+        };
+        assert_eq!(list[0].compounds.len(), 2);
+        assert_eq!(list[0].compounds[0].pseudos[1], Pseudo::Hover);
+        assert_eq!(
+            s.specificity,
+            3 << 10,
+            "classe + o mais específico da lista"
+        );
+        let s = sel("p:not(.a .b)");
+        assert!(matches!(s.subject().pseudos[0], Pseudo::NotMatches(_)));
+        assert_eq!(s.specificity, (2 << 10) | 1);
     }
 
     #[test]

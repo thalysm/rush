@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-pub use rush_gfx::{Affine, Filter, Shadow};
 use rush_gfx::{feature, Color, FontFeatures, FontSpec};
+pub use rush_gfx::{Affine, Blend, Filter, Radii, Shadow};
 
 /// Propriedades de recursos de fonte (todas herdadas). Cada propriedade
 /// guarda só a sua parte; [`FontVariants::features`] as combina na ordem do
@@ -122,6 +122,22 @@ impl Display {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+/// `clear`: de que lado os floats anteriores empurram a caixa para baixo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Position {
     Static,
     Relative,
@@ -224,11 +240,55 @@ pub enum ObjectFit {
     None,
 }
 
+/// `background-size` / `mask-size`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BgSize {
     Auto,
     Cover,
     Contain,
+    /// Largura e altura (`Len::Auto` = proporcional / tamanho natural).
+    Explicit(Len, Len),
+}
+
+/// Posição de uma camada de fundo ou máscara num eixo:
+/// `frac` × (caixa − ladrilho) + `px` (`right 10px` = 1 e −10).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct BgPos {
+    pub frac: f32,
+    pub px: f32,
+}
+
+impl BgPos {
+    pub const CENTER: BgPos = BgPos { frac: 0.5, px: 0.0 };
+
+    /// Deslocamento do ladrilho de tamanho `tile` numa caixa de tamanho `size`.
+    pub fn offset(self, size: f32, tile: f32) -> f32 {
+        self.frac * (size - tile) + self.px
+    }
+}
+
+pub use rush_gfx::MaskComposite;
+
+/// `mask-*` de um elemento: uma lista por propriedade. A de `mask-image`
+/// dá o número de camadas; as outras se repetem (como no CSS).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct MaskSpec {
+    /// `None` = `none` naquela camada.
+    pub images: Vec<Option<BgImage>>,
+    pub sizes: Vec<BgSize>,
+    pub positions: Vec<[BgPos; 2]>,
+    pub repeats: Vec<[bool; 2]>,
+    pub composites: Vec<MaskComposite>,
+    /// `mask-mode: luminance` (o padrão `match-source` é alfa para
+    /// degradês e imagens).
+    pub luminance: Vec<bool>,
+}
+
+impl MaskSpec {
+    /// Alguma camada pinta algo?
+    pub fn is_active(&self) -> bool {
+        self.images.iter().any(Option::is_some)
+    }
 }
 
 /// Degradê como declarado; o layout resolve contra o tamanho da caixa.
@@ -244,8 +304,8 @@ pub struct GradSpec {
     pub extent: RadialExtent,
     /// Centro do radial, em frações da caixa.
     pub at: (f32, f32),
-    /// Cor e posição (fração), se dada.
-    pub stops: Vec<(Color, Option<f32>)>,
+    /// Cor e posição (`%` ou comprimento na linha do degradê), se dada.
+    pub stops: Vec<(Color, Option<Len>)>,
     pub repeating: bool,
 }
 
@@ -362,6 +422,12 @@ pub struct ComputedStyle {
     pub background: Color,
     pub bg_layers: Option<Arc<[BgImage]>>,
     pub bg_size: BgSize,
+    /// `background-position` (x, y), igual para todas as camadas.
+    pub bg_position: [BgPos; 2],
+    /// `background-repeat` (x, y): repete no eixo?
+    pub bg_repeat: [bool; 2],
+    /// `mask-*` (e `-webkit-mask-*`).
+    pub mask: Option<Arc<MaskSpec>>,
     pub object_fit: ObjectFit,
     pub aspect_ratio: Option<f32>,
     pub font_size: f32,
@@ -387,7 +453,19 @@ pub struct ComputedStyle {
     pub border_width: [f32; 4],
     pub border_style: [bool; 4],
     pub border_color: [Option<Color>; 4],
-    pub radius: Len,
+    /// `border-*-radius`: (horizontal, vertical) de cada canto, na ordem
+    /// topo-esquerdo, topo-direito, base-direito, base-esquerdo.
+    pub radius: [(Len, Len); 4],
+    /// `float`.
+    pub float: Float,
+    /// `clear`.
+    pub clear: Clear,
+    /// `display: flow-root`: bloco que cria contexto de formatação próprio.
+    pub flow_root: bool,
+    /// `mix-blend-mode`.
+    pub blend: Blend,
+    /// `background-blend-mode` (o primeiro valor da lista).
+    pub bg_blend: Blend,
     pub width: Len,
     pub height: Len,
     pub min_width: Len,
@@ -411,7 +489,40 @@ pub struct ComputedStyle {
     pub order: i32,
     pub grid_cols: Option<Arc<GridCols>>,
     pub grid_col: GridPlace,
+    /// `animation-*` com os `@keyframes` já resolvidos (ver `anim`).
+    pub animation: Option<Arc<crate::anim::Animations>>,
+    /// `transition-*` (ver `anim`).
+    pub transition: Option<Arc<crate::anim::TransitionLists>>,
+    /// O motor precisa da border box deste elemento (hover, animações): o
+    /// layout a registra em `LayoutTree::links` com [`anchor_href`]. Nunca
+    /// vem da cascata.
+    pub anchor: bool,
+    /// O motor vai animar opacidade/transformação/filtro do elemento (como
+    /// `will-change`): o layout abre uma camada própria marcada com o
+    /// elemento (`Layer::owner`), cria contexto de empilhamento e contém os
+    /// `fixed` descendentes. Nunca vem da cascata.
+    pub will_animate: bool,
+    /// O motor vai trocar cores dos itens deste elemento sem layout
+    /// ([`TAG_TEXT`]: texto e decorações; [`TAG_BOX`]: fundo e borda, com o
+    /// fundo emitido mesmo transparente; [`TAG_BG`]: ladrilhos de fundo): o
+    /// layout registra esses itens em
+    /// `LayoutTree::tags` com o elemento [`ComputedStyle::tag_node`]. Nunca
+    /// vem da cascata.
+    pub paint_tag: u8,
+    /// Elemento dono dos itens marcados por [`ComputedStyle::paint_tag`]
+    /// (`NodeId` + 1).
+    pub tag_node: u32,
 }
+
+/// [`ComputedStyle::paint_tag`]: itens pintados com `color`.
+pub const TAG_TEXT: u8 = 1;
+/// [`ComputedStyle::paint_tag`]: fundo e borda da caixa.
+pub const TAG_BOX: u8 = 2;
+/// [`ComputedStyle::paint_tag`]: ladrilhos das imagens de fundo, que o motor
+/// desloca com `background-position` (o layout emite um ladrilho a mais
+/// antes de cada eixo repetido, e o ladrilho de eixos sem repetição mesmo
+/// fora da caixa).
+pub const TAG_BG: u8 = 4;
 
 impl ComputedStyle {
     pub fn initial() -> Self {
@@ -436,6 +547,9 @@ impl ComputedStyle {
             background: Color::TRANSPARENT,
             bg_layers: None,
             bg_size: BgSize::Auto,
+            bg_position: [BgPos::default(); 2],
+            bg_repeat: [true; 2],
+            mask: None,
             object_fit: ObjectFit::Fill,
             aspect_ratio: None,
             font_size: 16.0,
@@ -456,7 +570,12 @@ impl ComputedStyle {
             border_width: [3.0; 4],
             border_style: [false; 4],
             border_color: [None; 4],
-            radius: Len::Px(0.0),
+            radius: [(Len::Px(0.0), Len::Px(0.0)); 4],
+            float: Float::None,
+            clear: Clear::None,
+            flow_root: false,
+            blend: Blend::Normal,
+            bg_blend: Blend::Normal,
             width: Len::Auto,
             height: Len::Auto,
             min_width: Len::Auto,
@@ -480,6 +599,12 @@ impl ComputedStyle {
             order: 0,
             grid_cols: None,
             grid_col: GridPlace::default(),
+            animation: None,
+            transition: None,
+            anchor: false,
+            will_animate: false,
+            paint_tag: 0,
+            tag_node: 0,
         }
     }
 
@@ -546,13 +671,50 @@ impl ComputedStyle {
         self.position != Position::Static
     }
 
-    /// Raio em px para uma caixa `w` × `h` (porcentagem do menor lado).
-    pub fn radius_px(&self, w: f32, h: f32) -> f32 {
-        let r = match self.radius {
-            Len::Pct(p) => w.min(h) * p / 100.0,
-            l => l.or_zero(w),
-        };
-        r.clamp(0.0, w.min(h) / 2.0)
+    /// Tem algum canto arredondado?
+    pub fn has_radius(&self) -> bool {
+        self.radius.iter().any(|(h, v)| {
+            !matches!(h, Len::Px(x) if *x <= 0.0) && !matches!(v, Len::Px(y) if *y <= 0.0)
+        })
+    }
+
+    /// Raios em px para uma border box `w` × `h`: porcentagens do lado
+    /// correspondente (largura para o raio horizontal, altura para o
+    /// vertical) e a regra de sobreposição do CSS aplicada.
+    pub fn radii(&self, w: f32, h: f32) -> Radii {
+        if !self.has_radius() {
+            return Radii::ZERO;
+        }
+        let mut r = Radii::ZERO;
+        for (i, (rh, rv)) in self.radius.iter().enumerate() {
+            let (x, y) = (rh.or_zero(w).max(0.0), rv.or_zero(h).max(0.0));
+            // Um canto só arredonda se os dois raios forem positivos.
+            if x > 0.0 && y > 0.0 {
+                r.x[i] = x;
+                r.y[i] = y;
+            }
+        }
+        r.fit(w, h)
+    }
+
+    /// Cria contexto de formatação de bloco: os floats de fora não entram e
+    /// os de dentro ficam contidos (`overflow` ≠ `visible`, `flow-root`,
+    /// `inline-block`, células, flex/grid, floats e absolutos).
+    pub fn is_bfc_root(&self) -> bool {
+        self.clips()
+            || self.flow_root
+            || self.float != Float::None
+            || self.is_out_of_flow()
+            || matches!(
+                self.display,
+                Display::InlineBlock
+                    | Display::TableCell
+                    | Display::Table
+                    | Display::Flex
+                    | Display::InlineFlex
+                    | Display::Grid
+                    | Display::InlineGrid
+            )
     }
 
     /// Tem alguma transformação (`transform`, `translate`, `scale`, `rotate`)?
@@ -593,7 +755,10 @@ impl ComputedStyle {
 
     /// Transformações e filtros viram bloco contêiner até de `fixed`.
     pub fn contains_fixed(&self) -> bool {
-        self.has_transform() || self.filter.is_some() || self.backdrop_filter.is_some()
+        self.has_transform()
+            || self.filter.is_some()
+            || self.backdrop_filter.is_some()
+            || self.will_animate
     }
 
     pub fn clips(&self) -> bool {
@@ -608,6 +773,10 @@ impl ComputedStyle {
             }
         }
         if self.is_out_of_flow() {
+            // Absolutos não flutuam.
+            self.float = Float::None;
+        }
+        if self.is_out_of_flow() || self.float != Float::None {
             self.display = match self.display {
                 Display::Inline | Display::InlineBlock => Display::Block,
                 Display::InlineFlex => Display::Flex,
@@ -616,4 +785,19 @@ impl ComputedStyle {
             };
         }
     }
+}
+
+/// Prefixo do `href` das caixas de elementos marcados com
+/// [`ComputedStyle::anchor`] (nunca é um link de verdade).
+pub const ANCHOR_PREFIX: char = '\u{1}';
+
+/// `href` que identifica a caixa do elemento `node` em `LayoutTree::links`.
+pub fn anchor_href(node: rush_dom::NodeId) -> Box<str> {
+    format!("{ANCHOR_PREFIX}{}", node.0).into()
+}
+
+/// Lê de volta o elemento de um `href` de [`anchor_href`].
+pub fn anchor_node(href: &str) -> Option<rush_dom::NodeId> {
+    let n = href.strip_prefix(ANCHOR_PREFIX)?.parse().ok()?;
+    Some(rush_dom::NodeId(n))
 }

@@ -51,6 +51,30 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, sp, "normalize", normalize, 0);
     method(rt, sp, "search", search, 1);
     method(rt, sp, "match", match_, 1);
+    method(rt, sp, "matchAll", match_all, 1);
+    method(rt, sp, "isWellFormed", is_well_formed, 0);
+    method(rt, sp, "toWellFormed", to_well_formed, 0);
+    for (name, tag, attr) in [
+        ("anchor", "a", "name"),
+        ("big", "big", ""),
+        ("blink", "blink", ""),
+        ("bold", "b", ""),
+        ("fixed", "tt", ""),
+        ("fontcolor", "font", "color"),
+        ("fontsize", "font", "size"),
+        ("italics", "i", ""),
+        ("link", "a", "href"),
+        ("small", "small", ""),
+        ("strike", "strike", ""),
+        ("sub", "sub", ""),
+        ("sup", "sup", ""),
+    ] {
+        let data = rt.str_value(&format!("{tag}|{attr}"));
+        let len = if attr.is_empty() { 0 } else { 1 };
+        let f = rt.make_native(name, html_method, len, false, data);
+        let k = super::key(rt, name);
+        rt.define_data(sp, k, Value::Object(f), crate::heap::HIDDEN);
+    }
     let it = rt.syms.iterator;
     sym_method(rt, sp, it, "[Symbol.iterator]", iterator, 0);
 
@@ -172,7 +196,7 @@ fn find(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     (from..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == *needle)
 }
 
-fn sub(rt: &mut Runtime, s: StrRef, a: usize, b: usize) -> Value {
+pub(crate) fn sub(rt: &mut Runtime, s: StrRef, a: usize, b: usize) -> Value {
     let js = rt.heap.str(s);
     if a == 0 && b >= js.len() {
         return Value::String(s);
@@ -357,6 +381,9 @@ fn substr(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 
 fn split(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let sep = arg(args, 0);
+    if this.is_nullish() {
+        return Err(rt.type_error("String.prototype.split called on null or undefined"));
+    }
     if let Value::Object(_) = sep {
         let sk = Key::Sym(rt.syms.split);
         let f = rt.get_prop(sep, sk)?;
@@ -459,51 +486,30 @@ fn trim_end(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     trim_impl(rt, this, false, true)
 }
 
-/// GetSubstitution: `$&`, `$1`..., `` $` ``, `$'`, `$$`.
-fn substitute(h: &[u16], pos: usize, matched: &[u16], repl: &[u16], out: &mut Vec<u16>) {
-    let mut i = 0;
-    while i < repl.len() {
-        let c = repl[i];
-        if c == b'$' as u16 && i + 1 < repl.len() {
-            let d = repl[i + 1];
-            match d {
-                0x24 => {
-                    out.push(0x24);
-                    i += 2;
-                    continue;
-                }
-                0x26 => {
-                    out.extend_from_slice(matched);
-                    i += 2;
-                    continue;
-                }
-                0x60 => {
-                    out.extend_from_slice(&h[..pos]);
-                    i += 2;
-                    continue;
-                }
-                0x27 => {
-                    let e = (pos + matched.len()).min(h.len());
-                    out.extend_from_slice(&h[e..]);
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-}
-
 fn replace_impl(rt: &mut Runtime, this: Value, args: &[Value], all: bool) -> NResult {
     let pat = arg(args, 0);
     let rep = arg(args, 1);
-    if let Value::Object(_) = pat {
-        let rk = Key::Sym(rt.syms.replace);
-        let f = rt.get_prop(pat, rk)?;
-        if !f.is_nullish() {
-            return rt.call_function(f, pat, &[this, rep]);
+    if this.is_nullish() {
+        return Err(rt.type_error("String.prototype.replace called on null or undefined"));
+    }
+    if !pat.is_nullish() {
+        if all && super::regexp::is_regexp(rt, pat)? {
+            let fk = super::key(rt, "flags");
+            let f = rt.get_prop(pat, fk)?;
+            if f.is_nullish() {
+                return Err(rt.type_error("replaceAll must be called with a global RegExp"));
+            }
+            let fs = rt.to_rust(f)?;
+            if !fs.contains('g') {
+                return Err(rt.type_error("replaceAll must be called with a global RegExp"));
+            }
+        }
+        if pat.is_object() {
+            let rk = Key::Sym(rt.syms.replace);
+            let f = rt.get_prop(pat, rk)?;
+            if !f.is_nullish() {
+                return rt.call_function(f, pat, &[this, rep]);
+            }
         }
     }
     let s = this_str(rt, this)?;
@@ -544,7 +550,16 @@ fn replace_impl(rt: &mut Runtime, this: Value, args: &[Value], all: bool) -> NRe
             let rs = rt.to_string(r)?;
             out.extend(rt.heap.str(rs).units());
         } else {
-            substitute(&h, p, &n, &rep_units, &mut out);
+            super::regexp::get_substitution(
+                rt,
+                &n,
+                &h,
+                p,
+                &[],
+                &super::regexp::Named::None,
+                &rep_units,
+                &mut out,
+            )?;
         }
         last = p + n.len();
     }
@@ -632,51 +647,156 @@ fn concat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 fn locale_compare(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let a = this_str(rt, this)?;
     let b = rt.to_string(arg(args, 0))?;
-    let o = rt.heap.str(a).compare(rt.heap.str(b));
-    Ok(Value::Number(match o {
-        std::cmp::Ordering::Less => -1.0,
-        std::cmp::Ordering::Equal => 0.0,
-        std::cmp::Ordering::Greater => 1.0,
-    }))
+    super::intl::locale_compare(
+        rt,
+        Value::String(a),
+        Value::String(b),
+        arg(args, 1),
+        arg(args, 2),
+    )
 }
 
-fn normalize(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
-    // TODO: normalização Unicode (NFC/NFD) — por ora devolve a string.
-    Ok(Value::String(this_str(rt, this)?))
+fn normalize(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let u = units(rt, this)?;
+    let f = arg(args, 0);
+    let form = if f.is_undefined() {
+        "NFC".to_string()
+    } else {
+        rt.to_rust(f)?
+    };
+    let (compose, compat) = match form.as_str() {
+        "NFC" => (true, false),
+        "NFD" => (false, false),
+        "NFKC" => (true, true),
+        "NFKD" => (false, true),
+        _ => {
+            return Err(
+                rt.range_error("The normalization form should be one of NFC, NFD, NFKC, NFKD.")
+            )
+        }
+    };
+    // Caminho rápido: ASCII já está normalizado.
+    if u.iter().all(|&c| c < 0x80) {
+        return Ok(Value::String(this_str(rt, this)?));
+    }
+    let out = crate::unicode::normalize_utf16(&u, compose, compat);
+    Ok(rt.units_value(out))
+}
+
+fn is_well_formed(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let u = units(rt, this)?;
+    Ok(Value::Bool(
+        char::decode_utf16(u.iter().copied()).all(|c| c.is_ok()),
+    ))
+}
+
+fn to_well_formed(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let u = units(rt, this)?;
+    let mut out = Vec::with_capacity(u.len());
+    for c in char::decode_utf16(u.iter().copied()) {
+        let c = c.unwrap_or('\u{FFFD}');
+        let mut b = [0u16; 2];
+        out.extend_from_slice(c.encode_utf16(&mut b));
+    }
+    Ok(rt.units_value(out))
+}
+
+/// Métodos HTML do Anexo B (`"x".bold()` → `<b>x</b>`).
+fn html_method(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let spec = rt.callee_data();
+    let spec = rt.to_rust(spec)?;
+    let (tag, attr) = spec.split_once('|').unwrap_or((&spec, ""));
+    let s = this_str(rt, this)?;
+    let mut out = format!("<{tag}");
+    if !attr.is_empty() {
+        let v = rt.to_rust(arg(args, 0))?;
+        out.push_str(&format!(" {attr}=\"{}\"", v.replace('"', "&quot;")));
+    }
+    out.push('>');
+    let body = rt.heap.str(s).to_rust();
+    out.push_str(&body);
+    out.push_str(&format!("</{tag}>"));
+    Ok(rt.str_value(&out))
+}
+
+/// Cria uma RegExp e invoca nela o método de símbolo `sym`.
+fn regexp_invoke(
+    rt: &mut Runtime,
+    this: Value,
+    pattern: Value,
+    flags: Value,
+    sym: crate::value::SymRef,
+) -> NResult {
+    let s = this_str(rt, this)?;
+    let proto = rt.realm.regexp_proto;
+    let rx = super::regexp::regexp_create(rt, proto, pattern, flags)?;
+    let f = rt.get_prop(Value::Object(rx), Key::Sym(sym))?;
+    rt.call_function(f, Value::Object(rx), &[Value::String(s)])
 }
 
 fn search(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let p = arg(args, 0);
-    if let Value::Object(_) = p {
+    if this.is_nullish() {
+        return Err(rt.type_error("String.prototype.search called on null or undefined"));
+    }
+    if p.is_object() {
         let sk = Key::Sym(rt.syms.search);
         let f = rt.get_prop(p, sk)?;
         if !f.is_nullish() {
             return rt.call_function(f, p, &[this]);
         }
     }
-    index_of(rt, this, &[p])
+    let sym = rt.syms.search;
+    regexp_invoke(rt, this, p, Value::Undefined, sym)
 }
 
 fn match_(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let p = arg(args, 0);
-    if let Value::Object(_) = p {
+    if this.is_nullish() {
+        return Err(rt.type_error("String.prototype.match called on null or undefined"));
+    }
+    if p.is_object() {
         let mk = Key::Sym(rt.syms.match_);
         let f = rt.get_prop(p, mk)?;
         if !f.is_nullish() {
             return rt.call_function(f, p, &[this]);
         }
     }
-    // TODO(marco de RegExp): sem expressões regulares, casa como texto.
-    let s = this_str(rt, this)?;
-    let h = rt.heap.str(s).to_units();
-    let n = arg_units(rt, p)?;
-    match find(&h, &n, 0) {
-        Some(_) => {
-            let m = rt.units_value(n);
-            Ok(Value::Object(rt.alloc_array(vec![m])))
-        }
-        None => Ok(Value::Null),
+    let sym = rt.syms.match_;
+    regexp_invoke(rt, this, p, Value::Undefined, sym)
+}
+
+fn match_all(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let p = arg(args, 0);
+    if this.is_nullish() {
+        return Err(rt.type_error("String.prototype.matchAll called on null or undefined"));
     }
+    if !p.is_nullish() {
+        if super::regexp::is_regexp(rt, p)? {
+            let fk = super::key(rt, "flags");
+            let f = rt.get_prop(p, fk)?;
+            let global = if f.is_nullish() {
+                false
+            } else {
+                rt.to_rust(f)?.contains('g')
+            };
+            if !global {
+                return Err(rt.type_error(
+                    "String.prototype.matchAll called with a non-global RegExp argument",
+                ));
+            }
+        }
+        if p.is_object() {
+            let mk = Key::Sym(rt.syms.match_all);
+            let f = rt.get_prop(p, mk)?;
+            if !f.is_nullish() {
+                return rt.call_function(f, p, &[this]);
+            }
+        }
+    }
+    let g = rt.str_value("g");
+    let sym = rt.syms.match_all;
+    regexp_invoke(rt, this, p, g, sym)
 }
 
 // ------------------------------------------------------------- iterador

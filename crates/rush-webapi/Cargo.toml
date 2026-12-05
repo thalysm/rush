@@ -1,0 +1,17 @@
+[package]
+name = "rush-webapi"
+description = "DOM e Web APIs do Rush: liga o documento ao motor JavaScript (rush-js)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rush-js = { path = "../rush-js" }
+rush-dom.workspace = true
+rush-html.workspace = true
+rush-css.workspace = true
+rush-style.workspace = true
+rush-layout.workspace = true
+rush-gfx.workspace = true
+rush-engine.workspace = true
