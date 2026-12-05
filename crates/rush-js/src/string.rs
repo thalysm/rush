@@ -105,7 +105,6 @@ impl JsString {
         }
     }
 
-
     /// Hash do conteúdo (igual para Latin-1 e UTF-16 com o mesmo texto).
     pub fn content_hash(&self) -> u64 {
         hash_units(self.units())
@@ -215,20 +214,8 @@ pub fn hash_units(it: impl Iterator<Item = u16>) -> u64 {
 pub fn is_js_whitespace(c: u16) -> bool {
     matches!(
         c,
-        0x09 | 0x0a
-            | 0x0b
-            | 0x0c
-            | 0x0d
-            | 0x20
-            | 0xa0
-            | 0x1680
-            | 0x2000..=0x200a
-            | 0x2028
-            | 0x2029
-            | 0x202f
-            | 0x205f
-            | 0x3000
-            | 0xfeff
+        0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20 | 0xa0 | 0x1680 | 0x2000
+            ..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff
     )
 }
 

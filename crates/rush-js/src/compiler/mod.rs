@@ -69,9 +69,7 @@ struct CScope {
 
 enum CtlKind {
     /// Laço; `iter_reg` para `for-of` (fechar o iterador ao sair).
-    Loop {
-        iter_reg: Option<u32>,
-    },
+    Loop { iter_reg: Option<u32> },
     /// Instrução rotulada que não é laço, ou `switch`.
     Breakable,
     /// Escopo com ambiente no heap (sair = `PopEnv`).
@@ -367,7 +365,11 @@ impl<'h> Compiler<'h> {
                 let set = self.ops[pc - 1];
                 self.ops.truncate(pc - 2);
                 self.ops.push(set);
-                while self.positions.last().is_some_and(|p| p.0 as usize >= pc - 1) {
+                while self
+                    .positions
+                    .last()
+                    .is_some_and(|p| p.0 as usize >= pc - 1)
+                {
                     self.positions.pop();
                 }
                 // `GetReg r; Inc; SetReg r` (incremento descartado) → `IncReg r`.
@@ -471,8 +473,7 @@ impl<'h> Compiler<'h> {
     }
 
     fn key_of(&mut self, s: &str) -> Key {
-        if let Some(i) = crate::value::canonical_index(s.encode_utf16(), s.encode_utf16().count())
-        {
+        if let Some(i) = crate::value::canonical_index(s.encode_utf16(), s.encode_utf16().count()) {
             return Key::Index(i);
         }
         Key::Str(self.heap.intern_pinned(s))
@@ -638,8 +639,8 @@ impl<'h> Compiler<'h> {
         let mut hops: u32 = 0;
         for s in self.scopes.iter().rev() {
             if let Some(b) = s.names.get(name) {
-                let check =
-                    matches!(b.kind, BindKind::Let | BindKind::Const) && (!b.initialized || b.always_check);
+                let check = matches!(b.kind, BindKind::Let | BindKind::Const)
+                    && (!b.initialized || b.always_check);
                 return match b.loc {
                     Loc::Reg(r) => Resolved::Reg(r, b.kind, check),
                     Loc::Env(slot) => Resolved::Env(hops as u16, slot as u16, b.kind, check),
@@ -750,14 +751,12 @@ impl<'h> Compiler<'h> {
     }
 
     fn is_global_lexical(&self, name: &Atom) -> bool {
-        self.globals
-            .first()
-            .is_some_and(|g| {
-                g.lexicals.iter().any(|(k, _)| match k {
-                    Key::Str(s) => self.heap.str(*s).eq_str(name),
-                    _ => false,
-                })
+        self.globals.first().is_some_and(|g| {
+            g.lexicals.iter().any(|(k, _)| match k {
+                Key::Str(s) => self.heap.str(*s).eq_str(name),
+                _ => false,
             })
+        })
     }
 
     // ----------------------------------------------------------- funções
@@ -1067,15 +1066,13 @@ impl<'h> Compiler<'h> {
     fn stmt(&mut self, s: &Stmt) -> CResult<()> {
         self.at(s.pos);
         match &s.kind {
-            StmtKind::Expr(e) => {
-                match self.completion {
-                    Some(c) => {
-                        self.expr(e)?;
-                        self.emit(Op::SetReg(c));
-                    }
-                    None => self.expr_discard(e)?,
+            StmtKind::Expr(e) => match self.completion {
+                Some(c) => {
+                    self.expr(e)?;
+                    self.emit(Op::SetReg(c));
                 }
-            }
+                None => self.expr_discard(e)?,
+            },
             StmtKind::Var(d) => self.var_decl(d)?,
             StmtKind::Func(_) => {}
             StmtKind::Class(c) => {
@@ -1717,9 +1714,7 @@ impl<'h> Compiler<'h> {
                 Some(l) => {
                     c.labels.contains(l) && (!is_cont || matches!(c.kind, CtlKind::Loop { .. }))
                 }
-                None => {
-                    matches!(c.kind, CtlKind::Loop { .. }) || (!is_cont && c.is_switch)
-                }
+                None => matches!(c.kind, CtlKind::Loop { .. }) || (!is_cont && c.is_switch),
             }
         });
         match target {
@@ -1771,13 +1766,7 @@ impl<'h> Compiler<'h> {
             None => synth_ctor(c, &cname),
         };
         let scope = self.static_chain();
-        let info = make_func_info(
-            ctor_fn,
-            self.script.clone(),
-            scope,
-            cname,
-            (c.start, c.end),
-        );
+        let info = make_func_info(ctor_fn, self.script.clone(), scope, cname, (c.start, c.end));
         self.funcs.push(info);
         let fi = (self.funcs.len() - 1) as u32;
         self.at(c.start);
@@ -2782,8 +2771,8 @@ impl<'h> Compiler<'h> {
                         PropKey::BigInt(b) => b.to_string(),
                         k => prop_key_static(k).unwrap_or_default(),
                     };
-                    let is_proto = name == "__proto__"
-                        && matches!(k, PropKey::Name(_) | PropKey::Str(_));
+                    let is_proto =
+                        name == "__proto__" && matches!(k, PropKey::Name(_) | PropKey::Str(_));
                     if is_proto {
                         self.expr(v)?;
                         self.emit(Op::SetProtoLit);

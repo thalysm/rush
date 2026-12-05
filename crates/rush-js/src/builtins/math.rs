@@ -161,7 +161,9 @@ fn hypot(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     if nums.iter().any(|x| x.is_nan()) {
         return Ok(Value::Number(f64::NAN));
     }
-    Ok(Value::Number(nums.iter().map(|x| x * x).sum::<f64>().sqrt()))
+    Ok(Value::Number(
+        nums.iter().map(|x| x * x).sum::<f64>().sqrt(),
+    ))
 }
 
 fn max(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {

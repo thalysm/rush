@@ -4,7 +4,9 @@
 
 use std::rc::Rc;
 
-use crate::bytecode::{Code, FuncInfo, FIELD_PUBLIC, PRIV_FIELD, PRIV_GETTER, PRIV_METHOD, PRIV_SETTER};
+use crate::bytecode::{
+    Code, FuncInfo, FIELD_PUBLIC, PRIV_FIELD, PRIV_GETTER, PRIV_METHOD, PRIV_SETTER,
+};
 use crate::heap::{
     ArrayIter, Closure, CtorKind, IterKind, Native, NativeFn, ObjKind, Object, CONFIGURABLE,
     HIDDEN, WRITABLE,
@@ -22,7 +24,12 @@ pub(crate) enum Setup {
 
 impl Runtime {
     /// Chama `f` com `this` e argumentos (de Rust ou de funções nativas).
-    pub(crate) fn call_function(&mut self, f: Value, this: Value, args: &[Value]) -> JsResult<Value> {
+    pub(crate) fn call_function(
+        &mut self,
+        f: Value,
+        this: Value,
+        args: &[Value],
+    ) -> JsResult<Value> {
         let fidx = self.stack.len();
         self.stack.push(f);
         self.stack.push(this);
@@ -44,7 +51,12 @@ impl Runtime {
     }
 
     /// `new f(...args)` com `new.target` explícito.
-    pub(crate) fn construct_with(&mut self, f: Value, args: &[Value], nt: Value) -> JsResult<Value> {
+    pub(crate) fn construct_with(
+        &mut self,
+        f: Value,
+        args: &[Value],
+        nt: Value,
+    ) -> JsResult<Value> {
         if !self.is_constructor(f) {
             let d = crate::builtins::console::inspect(self, f);
             return Err(self.type_error(&format!("{d} is not a constructor")));
@@ -118,9 +130,9 @@ impl Runtime {
                 }
                 if flags.is_generator || flags.is_async {
                     // TODO(marco 3): geradores e async/await.
-                    return Err(self.type_error(
-                        "funções geradoras e async ainda não são suportadas",
-                    ));
+                    return Err(
+                        self.type_error("funções geradoras e async ainda não são suportadas")
+                    );
                 }
                 let code = self.ensure_compiled(&info)?;
                 let base = fidx + 2;
@@ -409,7 +421,13 @@ impl Runtime {
             new_target,
         }));
         let fp = self.realm.function_proto;
-        self.function_object(kind, fp, &name, length, ctor == CtorKind::Normal || fl.is_generator)
+        self.function_object(
+            kind,
+            fp,
+            &name,
+            length,
+            ctor == CtorKind::Normal || fl.is_generator,
+        )
     }
 
     pub(crate) fn make_native(
@@ -515,7 +533,13 @@ impl Runtime {
     }
 
     /// Define membro privado (`#x`) num objeto.
-    pub(crate) fn define_private(&mut self, o: ObjRef, sym: Value, v: Value, kind: u8) -> JsResult<()> {
+    pub(crate) fn define_private(
+        &mut self,
+        o: ObjRef,
+        sym: Value,
+        v: Value,
+        kind: u8,
+    ) -> JsResult<()> {
         let Value::Symbol(s) = sym else {
             return Err(self.type_error("nome privado inválido"));
         };
@@ -533,9 +557,9 @@ impl Runtime {
             _ => {
                 if existing {
                     let n = self.key_display(k);
-                    return Err(self.type_error(&format!(
-                        "Cannot initialize {n} twice on the same object"
-                    )));
+                    return Err(
+                        self.type_error(&format!("Cannot initialize {n} twice on the same object"))
+                    );
                 }
                 let attrs = if kind == PRIV_METHOD { 0 } else { WRITABLE };
                 self.heap.add_prop(o, k, v, attrs);
@@ -565,7 +589,8 @@ impl Runtime {
         let nk = self.atoms.next;
         let a = super::props::get_data_quiet(self, ap, ik);
         let b = super::props::get_data_quiet(self, aip, nk);
-        matches!(a, Some(Value::Object(x)) if x == av) && matches!(b, Some(Value::Object(x)) if x == an)
+        matches!(a, Some(Value::Object(x)) if x == av)
+            && matches!(b, Some(Value::Object(x)) if x == an)
     }
 
     /// Array comum com o iterador padrão (espalhar sem protocolo).

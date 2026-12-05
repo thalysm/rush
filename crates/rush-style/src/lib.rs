@@ -1,9 +1,9 @@
 //! Motor de estilo do Rush: casa seletores contra o DOM, aplica a cascata
-//! (origem, `!important`, especificidade, ordem), resolve `var()` e herança e
+//! (origem, `!important`, especificidade, ordem), resolve `var()` e heranÃ§a e
 //! produz um `ComputedStyle` por elemento.
 //!
-//! Desempenho: as regras são indexadas pelo seletor mais à direita (id,
-//! classe ou tag), então cada elemento só testa as regras que podem casar.
+//! Desempenho: as regras sÃ£o indexadas pelo seletor mais Ã  direita (id,
+//! classe ou tag), entÃ£o cada elemento sÃ³ testa as regras que podem casar.
 
 mod apply;
 mod computed;
@@ -25,8 +25,8 @@ fn ua_sheet() -> &'static Stylesheet {
     UA.get_or_init(|| parse_stylesheet(include_str!("ua.css")))
 }
 
-/// Regras extras do modo de compatibilidade (spec HTML, seção "Rendering"):
-/// tabelas não herdam fonte nem alinhamento do texto ao redor.
+/// Regras extras do modo de compatibilidade (spec HTML, seÃ§Ã£o "Rendering"):
+/// tabelas nÃ£o herdam fonte nem alinhamento do texto ao redor.
 fn quirks_sheet() -> &'static Stylesheet {
     static Q: OnceLock<Stylesheet> = OnceLock::new();
     Q.get_or_init(|| {
@@ -43,8 +43,8 @@ pub struct StyleContext {
     pub dark: bool,
 }
 
-/// Estilos computados de um documento. Elementos com estilos idênticos
-/// consecutivos (irmãos comuns, como `<li>`s) compartilham a mesma entrada.
+/// Estilos computados de um documento. Elementos com estilos idÃªnticos
+/// consecutivos (irmÃ£os comuns, como `<li>`s) compartilham a mesma entrada.
 #[derive(Debug, Default)]
 pub struct Styles {
     map: Vec<u32>,
@@ -276,7 +276,7 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
 
 type Vars = Arc<HashMap<Box<str>, Vec<Value>>>;
 
-/// Substitui `var(--x, fallback)` recursivamente. `None` = valor inválido.
+/// Substitui `var(--x, fallback)` recursivamente. `None` = valor invÃ¡lido.
 fn substitute(vals: &[Value], vars: &Vars, depth: u8) -> Option<Vec<Value>> {
     if depth > 8 {
         return None;
@@ -288,7 +288,7 @@ fn substitute(vals: &[Value], vars: &Vars, depth: u8) -> Option<Vec<Value>> {
                 let Some(Value::Ident(var)) = args.first() else {
                     return None;
                 };
-                // `--x: initial` é o valor "garantidamente inválido": vale o
+                // `--x: initial` Ã© o valor "garantidamente invÃ¡lido": vale o
                 // fallback (o Tailwind v4 zera assim `--tw-blur` e afins).
                 let val = vars.get(&**var).filter(
                     |v| !matches!(&v[..], [Value::Ident(k)] if k.eq_ignore_ascii_case("initial")),
@@ -316,7 +316,7 @@ fn has_var(vals: &[Value]) -> bool {
     })
 }
 
-/// Dicas de apresentação vindas de atributos HTML legados (`bgcolor`, `align`...).
+/// Dicas de apresentaÃ§Ã£o vindas de atributos HTML legados (`bgcolor`, `align`...).
 fn presentational_hints(el: &ElementData) -> Vec<Declaration> {
     let mut css = String::new();
     let tag = &*el.tag;
@@ -345,7 +345,7 @@ fn presentational_hints(el: &ElementData) -> Vec<Declaration> {
         "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "td" | "th" | "tr" | "caption"
     ) {
         if let Some(v) = el.attr("align") {
-            // Como nos navegadores: align=center também centraliza blocos filhos.
+            // Como nos navegadores: align=center tambÃ©m centraliza blocos filhos.
             let v = if v.eq_ignore_ascii_case("center") || v.eq_ignore_ascii_case("middle") {
                 "-webkit-center"
             } else {
@@ -390,9 +390,9 @@ fn presentational_hints(el: &ElementData) -> Vec<Declaration> {
     }
 }
 
-/// Sem JavaScript, animações de entrada (framer-motion e afins) nunca rodam e
-/// o conteúdo ficaria invisível para sempre: `style="opacity:0;
-/// transform:translateY(24px)"` é o estado inicial da animação, não o final.
+/// Sem JavaScript, animaÃ§Ãµes de entrada (framer-motion e afins) nunca rodam e
+/// o conteÃºdo ficaria invisÃ­vel para sempre: `style="opacity:0;
+/// transform:translateY(24px)"` Ã© o estado inicial da animaÃ§Ã£o, nÃ£o o final.
 /// Removemos esse estado inicial do estilo inline.
 fn hide_entry_animation(inline: &mut Vec<Declaration>) {
     let invisible = inline.iter().any(|d| {
@@ -444,13 +444,15 @@ pub fn compute_styles(doc: &Document, author: &[Stylesheet], ctx: &StyleContext)
     let empty_vars: Vars = Arc::new(HashMap::new());
     let mut root_font = 16.0f32;
     let mut cands = Vec::new();
+    let (mut t_match, mut t_vars, mut t_apply) = (0.0, 0.0, 0.0);
+    let t_all = std::time::Instant::now();
 
     for id in doc.descendants(NodeId::ROOT) {
         let Some(el) = doc.element(id) else { continue };
         let parent = parent_element(doc, id);
         let parent_style = parent.and_then(|p| styles.get(p)).cloned();
 
-        // Elementos dentro de `display: none` não precisam de estilo.
+        // Elementos dentro de `display: none` nÃ£o precisam de estilo.
         if parent_style
             .as_ref()
             .is_some_and(|p| p.display == Display::None)
@@ -459,8 +461,9 @@ pub fn compute_styles(doc: &Document, author: &[Stylesheet], ctx: &StyleContext)
             continue;
         }
 
+        let tq = std::time::Instant::now();
         index.candidates(el, &mut cands);
-        // (origem, camada, especificidade, ordem, declaração)
+        // (origem, camada, especificidade, ordem, declaraÃ§Ã£o)
         let mut matched: Vec<(u8, u32, u32, u32, &Declaration)> = Vec::with_capacity(16);
         for r in &cands {
             if matches_selector(doc, r.sel, id) {
@@ -469,6 +472,8 @@ pub fn compute_styles(doc: &Document, author: &[Stylesheet], ctx: &StyleContext)
                 }
             }
         }
+        t_match += tq.elapsed().as_secs_f64();
+        let tq = std::time::Instant::now();
         let hints = presentational_hints(el);
         for d in &hints {
             matched.push((1, 0, 0, 0, d));
@@ -478,7 +483,7 @@ pub fn compute_styles(doc: &Document, author: &[Stylesheet], ctx: &StyleContext)
         for d in &inline {
             matched.push((1, UNLAYERED, u32::MAX, u32::MAX, d));
         }
-        // Cascata: !important inverte a precedência de origem e de camada.
+        // Cascata: !important inverte a precedÃªncia de origem e de camada.
         matched.sort_by_key(|&(o, layer, s, ord, d)| {
             if d.important {
                 (true, u8::MAX - o, u32::MAX - layer, s, ord)
@@ -487,12 +492,12 @@ pub fn compute_styles(doc: &Document, author: &[Stylesheet], ctx: &StyleContext)
             }
         });
 
-        // Propriedades personalizadas: herdadas, copiadas só quando o elemento declara alguma.
+        // Propriedades personalizadas: herdadas, copiadas sÃ³ quando o elemento declara alguma.
         let parent_vars = parent
             .and_then(|p| vars_of.get(&p).cloned())
             .unwrap_or_else(|| empty_vars.clone());
         // O Tailwind declara dezenas de `--tw-*` em todo elemento (`*`), quase
-        // sempre com os mesmos valores do pai: aí o mapa do pai é reaproveitado.
+        // sempre com os mesmos valores do pai: aÃ­ o mapa do pai Ã© reaproveitado.
         let mut own: Vec<&Declaration> = Vec::new();
         for (_, _, _, _, d) in &matched {
             if d.name.starts_with("--") {
@@ -515,6 +520,8 @@ pub fn compute_styles(doc: &Document, author: &[Stylesheet], ctx: &StyleContext)
             Arc::new(map)
         };
 
+        t_vars += tq.elapsed().as_secs_f64();
+        let tq = std::time::Instant::now();
         let mut s = match &parent_style {
             Some(p) => ComputedStyle::inherit_from(p),
             None => ComputedStyle::initial(),
@@ -557,12 +564,13 @@ pub fn compute_styles(doc: &Document, author: &[Stylesheet], ctx: &StyleContext)
             root_font = s.font_size;
         }
         s.finalize();
+        t_apply += tq.elapsed().as_secs_f64();
 
         if !vars.is_empty() {
             vars_of.insert(id, vars);
         }
 
-        // Compartilha a entrada com o irmão anterior quando o estilo é idêntico.
+        // Compartilha a entrada com o irmÃ£o anterior quando o estilo Ã© idÃªntico.
         let shared = doc
             .prev_element_sibling(id)
             .map(|p| styles.map[p.index()])
@@ -575,6 +583,7 @@ pub fn compute_styles(doc: &Document, author: &[Stylesheet], ctx: &StyleContext)
             }
         };
     }
+    eprintln!("TMP estilo: total {:.1} casar {:.1} vars {:.1} aplicar {:.1}", t_all.elapsed().as_secs_f64()*1e3, t_match*1e3, t_vars*1e3, t_apply*1e3);
     styles
 }
 
@@ -639,6 +648,32 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "visibility" => s.visible = src.visible,
         "white-space" => s.white_space = src.white_space,
         "letter-spacing" => s.letter_spacing = src.letter_spacing,
+        "font-feature-settings" => {
+            s.font_variants.settings = src.font_variants.settings;
+            s.font_variants.settings_extra = src.font_variants.settings_extra;
+        }
+        "font-variant" => {
+            s.font_variants.ligatures = src.font_variants.ligatures;
+            s.font_variants.numeric = src.font_variants.numeric;
+            s.font_variants.caps = src.font_variants.caps;
+        }
+        "font-variant-ligatures" => s.font_variants.ligatures = src.font_variants.ligatures,
+        "font-variant-numeric" => s.font_variants.numeric = src.font_variants.numeric,
+        "font-variant-caps" => s.font_variants.caps = src.font_variants.caps,
+        "font-kerning" => s.font_variants.kerning = src.font_variants.kerning,
+        "font-variation-settings" => s.font_variants.variations = src.font_variants.variations,
+        "font-optical-sizing" | "font-synthesis" | "font-synthesis-weight"
+        | "font-synthesis-style" => {
+            use rush_gfx::FontFeatures as F;
+            let mask = match name {
+                "font-optical-sizing" => F::NO_OPTICAL_SIZING,
+                "font-synthesis-weight" => F::NO_SYNTH_WEIGHT,
+                "font-synthesis-style" => F::NO_SYNTH_STYLE,
+                _ => F::NO_SYNTH_WEIGHT | F::NO_SYNTH_STYLE,
+            };
+            let v = &mut s.font_variants.flags;
+            *v = (*v & !mask) | (src.font_variants.flags & mask);
+        }
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
             s.white_space = src.white_space;
             s.text_balance = src.text_balance;
@@ -691,7 +726,7 @@ mod tests {
         let a = st.get(by_id(&doc, "a")).unwrap();
         assert_eq!(a.color, Color::rgb(0, 128, 0), "classe vence tag");
         let b = st.get(by_id(&doc, "b")).unwrap();
-        assert_eq!(b.color, a.color, "cor é herdada");
+        assert_eq!(b.color, a.color, "cor Ã© herdada");
         assert_eq!(b.margin[TOP], Len::Px(20.0), "em usa o tamanho herdado");
         assert_eq!(b.display, Display::Block);
         let c = st.get(by_id(&doc, "c")).unwrap();

@@ -141,9 +141,9 @@ fn to_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
             format!("function {n}() {{ [native code] }}")
         }
         _ => {
-            return Err(rt.type_error(
-                "Function.prototype.toString requires that 'this' be a Function",
-            ))
+            return Err(
+                rt.type_error("Function.prototype.toString requires that 'this' be a Function")
+            )
         }
     };
     Ok(rt.str_value(&text))

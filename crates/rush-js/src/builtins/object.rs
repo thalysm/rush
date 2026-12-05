@@ -34,8 +34,20 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, c, "defineProperties", define_properties, 2);
     method(rt, c, "getOwnPropertyNames", get_own_property_names, 1);
     method(rt, c, "getOwnPropertySymbols", get_own_property_symbols, 1);
-    method(rt, c, "getOwnPropertyDescriptor", get_own_property_descriptor, 2);
-    method(rt, c, "getOwnPropertyDescriptors", get_own_property_descriptors, 1);
+    method(
+        rt,
+        c,
+        "getOwnPropertyDescriptor",
+        get_own_property_descriptor,
+        2,
+    );
+    method(
+        rt,
+        c,
+        "getOwnPropertyDescriptors",
+        get_own_property_descriptors,
+        1,
+    );
     method(rt, c, "getPrototypeOf", get_prototype_of, 1);
     method(rt, c, "setPrototypeOf", set_prototype_of, 2);
     method(rt, c, "freeze", freeze, 1);
@@ -52,7 +64,13 @@ pub(crate) fn init(rt: &mut Runtime) {
 fn object_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let v = arg(args, 0);
     let nt = rt.native_new_target;
-    if !nt.is_undefined() && rt.realm.object_ctor.map(Value::Object).is_some_and(|c| !c.same_ref(nt)) {
+    if !nt.is_undefined()
+        && rt
+            .realm
+            .object_ctor
+            .map(Value::Object)
+            .is_some_and(|c| !c.same_ref(nt))
+    {
         let op = rt.realm.object_proto;
         let p = rt.proto_from_ctor(nt, op)?;
         return Ok(Value::Object(new_plain(rt, p)));
@@ -200,7 +218,9 @@ fn create(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         Value::Null => None,
         v => {
             let d = super::console::inspect(rt, v);
-            return Err(rt.type_error(&format!("Object prototype may only be an Object or null: {d}")));
+            return Err(rt.type_error(&format!(
+                "Object prototype may only be an Object or null: {d}"
+            )));
         }
     };
     let o = new_plain(rt, p);
@@ -347,8 +367,10 @@ fn from_own(rt: &mut Runtime, p: OwnProp) -> Value {
             a
         }
     };
-    rt.heap.add_prop(o, ek, Value::Bool(attrs & ENUMERABLE != 0), d);
-    rt.heap.add_prop(o, ck, Value::Bool(attrs & CONFIGURABLE != 0), d);
+    rt.heap
+        .add_prop(o, ek, Value::Bool(attrs & ENUMERABLE != 0), d);
+    rt.heap
+        .add_prop(o, ck, Value::Bool(attrs & CONFIGURABLE != 0), d);
     Value::Object(o)
 }
 
@@ -459,7 +481,9 @@ fn set_prototype_of(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let p = arg(args, 1);
     if !matches!(p, Value::Object(_) | Value::Null) {
         let d = super::console::inspect(rt, p);
-        return Err(rt.type_error(&format!("Object prototype may only be an Object or null: {d}")));
+        return Err(rt.type_error(&format!(
+            "Object prototype may only be an Object or null: {d}"
+        )));
     }
     if let Value::Object(o) = t {
         if !set_proto(rt, o, p)? {
@@ -497,9 +521,9 @@ fn test_integrity(rt: &mut Runtime, o: ObjRef, frozen: bool) -> bool {
     if rt.heap.obj(o).extensible {
         return false;
     }
-    rt.own_keys_attrs(o).into_iter().all(|(_, a)| {
-        a & CONFIGURABLE == 0 && (!frozen || a & ACCESSOR != 0 || a & WRITABLE == 0)
-    })
+    rt.own_keys_attrs(o)
+        .into_iter()
+        .all(|(_, a)| a & CONFIGURABLE == 0 && (!frozen || a & ACCESSOR != 0 || a & WRITABLE == 0))
 }
 
 fn freeze(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {

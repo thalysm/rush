@@ -14,7 +14,8 @@ fn run_with(src: &str, stress: bool) -> String {
     let o = out.clone();
     rt.set_console(move |_, msg| o.borrow_mut().push(msg.to_string()));
     if let Err(e) = rt.eval_script(src, "test.js") {
-        out.borrow_mut().push(format!("Uncaught {}: {}", e.name, e.message));
+        out.borrow_mut()
+            .push(format!("Uncaught {}: {}", e.name, e.message));
     }
     rt.gc();
     let v = out.borrow().join("\n");
@@ -45,7 +46,10 @@ fn numeros_formatados() {
     assert_eq!(eval("String(0.1 + 0.2)"), "0.30000000000000004");
     assert_eq!(eval("1e21"), "1e+21");
     assert_eq!(eval("String(1e21)"), "1e+21");
-    assert_eq!(eval("String(123456789012345680000)"), "123456789012345680000");
+    assert_eq!(
+        eval("String(123456789012345680000)"),
+        "123456789012345680000"
+    );
     assert_eq!(eval("-0"), "-0");
     assert_eq!(eval("String(-0)"), "0");
     assert_eq!(eval("Object.is(-0, 0)"), "false");
@@ -100,14 +104,8 @@ fn operadores_e_coercao() {
     assert_eq!(eval("null ?? 'x'"), "x");
     assert_eq!(eval("0 || 'y'"), "y");
     assert_eq!(eval("1 && 2"), "2");
-    assert_eq!(
-        eval("({ valueOf() { return 7 } }) * 2"),
-        "14"
-    );
-    assert_eq!(
-        eval("`${{ toString() { return 'T' } }}`"),
-        "T"
-    );
+    assert_eq!(eval("({ valueOf() { return 7 } }) * 2"), "14");
+    assert_eq!(eval("`${{ toString() { return 'T' } }}`"), "T");
     assert_eq!(eval("'abc'[1]"), "b");
     assert_eq!(eval("'x' in {x: 1}"), "true");
     assert_eq!(eval("delete {}.x"), "true");
@@ -146,7 +144,9 @@ fn closures_e_escopos() {
 #[test]
 fn fibonacci_recursivo() {
     assert_eq!(
-        run("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } console.log(fib(25));"),
+        run(
+            "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } console.log(fib(25));"
+        ),
         "75025"
     );
 }
@@ -489,7 +489,9 @@ fn console_exibe_valores() {
 #[test]
 fn api_do_embutidor() {
     fn dobro(rt: &mut Runtime, _this: Value, args: &[Value]) -> Result<Value, Value> {
-        let n = rt.to_f64(args.first().copied().unwrap_or_default()).map_err(|e| e.value)?;
+        let n = rt
+            .to_f64(args.first().copied().unwrap_or_default())
+            .map_err(|e| e.value)?;
         Ok(Value::Number(n * 2.0))
     }
     fn falha(rt: &mut Runtime, _this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -513,20 +515,31 @@ fn api_do_embutidor() {
     rt.gc();
     let v = rt.eval_script("doRust.campo + '!'", "api.js").unwrap();
     assert_eq!(rt.display(v), "valor!");
-    let f = rt.eval_script("(function (a, b) { return a + b; })", "api.js").unwrap();
+    let f = rt
+        .eval_script("(function (a, b) { return a + b; })", "api.js")
+        .unwrap();
     let res = rt
-        .call(f, Value::Undefined, &[Value::Number(1.0), Value::Number(2.0)])
+        .call(
+            f,
+            Value::Undefined,
+            &[Value::Number(1.0), Value::Number(2.0)],
+        )
         .unwrap();
     assert_eq!(res.as_number(), Some(3.0));
     rt.unroot(r);
     rt.gc();
     let before = rt.heap_stats().objects;
-    rt.eval_script("var lixo = []; for (let i = 0; i < 1000; i++) lixo.push({ i }); lixo = null;", "api.js")
-        .unwrap();
+    rt.eval_script(
+        "var lixo = []; for (let i = 0; i < 1000; i++) lixo.push({ i }); lixo = null;",
+        "api.js",
+    )
+    .unwrap();
     rt.gc();
     let after = rt.heap_stats().objects;
     assert!(after <= before + 10, "{after} > {before}");
-    let e = rt.eval_script("throw new SyntaxError('x')", "api.js").unwrap_err();
+    let e = rt
+        .eval_script("throw new SyntaxError('x')", "api.js")
+        .unwrap_err();
     assert_eq!(e.name, "SyntaxError");
     let e = rt.eval_script("if (", "api.js").unwrap_err();
     assert_eq!(e.name, "SyntaxError");
@@ -535,9 +548,14 @@ fn api_do_embutidor() {
 #[test]
 fn lexicos_globais_entre_scripts() {
     let mut rt = Runtime::new();
-    rt.eval_script("let a = 1; const b = 2; var c = 3; function d() { return a + b; }", "1.js")
+    rt.eval_script(
+        "let a = 1; const b = 2; var c = 3; function d() { return a + b; }",
+        "1.js",
+    )
+    .unwrap();
+    let v = rt
+        .eval_script("a + b + c + d() + (typeof globalThis.a) .length", "2.js")
         .unwrap();
-    let v = rt.eval_script("a + b + c + d() + (typeof globalThis.a) .length", "2.js").unwrap();
     assert_eq!(v.as_number(), Some(18.0));
     let v = rt.eval_script("globalThis.c", "3.js").unwrap();
     assert_eq!(v.as_number(), Some(3.0));

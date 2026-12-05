@@ -1288,6 +1288,17 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 px(v0, c)
             }
         ),
+        "font-feature-settings"
+        | "font-variant"
+        | "font-variant-ligatures"
+        | "font-variant-numeric"
+        | "font-variant-caps"
+        | "font-kerning"
+        | "font-variation-settings"
+        | "font-optical-sizing"
+        | "font-synthesis"
+        | "font-synthesis-weight"
+        | "font-synthesis-style" => font_variants(&mut s.font_variants, name, vals),
         "text-transform" => set!(
             s.text_transform,
             match kw {
@@ -1676,6 +1687,211 @@ fn apply_font(s: &mut ComputedStyle, vals: &[Value], c: &LenCtx) -> bool {
     }
     apply_family(s, &vals[i.min(vals.len())..]);
     true
+}
+
+/// Tag OpenType de quatro caracteres ASCII imprimíveis (`"liga"`).
+fn ot_tag(v: &Value) -> Option<[u8; 4]> {
+    let Value::Str(s) = v else { return None };
+    let b = s.as_bytes();
+    (b.len() == 4 && b.iter().all(|c| (0x20..=0x7e).contains(c))).then(|| [b[0], b[1], b[2], b[3]])
+}
+
+/// Bits de `rush_gfx::feature` de uma palavra-chave de `font-variant-*`:
+/// (grupo, ligados, desligados). Grupos: 0 ligaduras, 1 números, 2 caixa.
+fn variant_keyword(k: &str) -> Option<(u8, u32, u32)> {
+    use rush_gfx::feature::*;
+    Some(match k {
+        "common-ligatures" => (0, LIGA | CLIG, 0),
+        "no-common-ligatures" => (0, 0, LIGA | CLIG),
+        "discretionary-ligatures" => (0, DLIG, 0),
+        "no-discretionary-ligatures" => (0, 0, DLIG),
+        "historical-ligatures" => (0, HLIG, 0),
+        "no-historical-ligatures" => (0, 0, HLIG),
+        "contextual" => (0, CALT, 0),
+        "no-contextual" => (0, 0, CALT),
+        "lining-nums" => (1, LNUM, 0),
+        "oldstyle-nums" => (1, ONUM, 0),
+        "proportional-nums" => (1, PNUM, 0),
+        "tabular-nums" => (1, TNUM, 0),
+        "diagonal-fractions" => (1, FRAC, 0),
+        "stacked-fractions" => (1, AFRC, 0),
+        "ordinal" => (1, ORDN, 0),
+        "slashed-zero" => (1, ZERO, 0),
+        "small-caps" => (2, SMCP, 0),
+        "all-small-caps" => (2, SMCP | C2SC, 0),
+        // Sem equivalente conhecido aqui: aceitas, sem efeito.
+        "petite-caps" | "all-petite-caps" | "unicase" | "titling-caps" => (2, 0, 0),
+        _ => return None,
+    })
+}
+
+/// `font-feature-settings`, `font-variant(-*)`, `font-kerning`,
+/// `font-variation-settings`, `font-optical-sizing` e `font-synthesis`.
+fn font_variants(fv: &mut FontVariants, name: &str, vals: &[Value]) -> bool {
+    use rush_gfx::{feature, font_settings, FontFeatures};
+    let kw = vals
+        .first()
+        .and_then(Value::ident)
+        .map(|k| k.to_ascii_lowercase());
+    let kw = kw.as_deref().unwrap_or("");
+    // Grupos separados por vírgula: (tag, valor opcional).
+    let tagged = |vals: &[Value]| -> Option<Vec<([u8; 4], Option<f32>)>> {
+        let mut out = Vec::new();
+        for g in vals.split(|v| matches!(v, Value::Comma)) {
+            let tag = ot_tag(g.first()?)?;
+            let val = match g.get(1) {
+                None => None,
+                Some(Value::Number(n)) => Some(*n),
+                Some(v) if v.is_ident("on") => Some(1.0),
+                Some(v) if v.is_ident("off") => Some(0.0),
+                Some(_) => return None,
+            };
+            if g.len() > 2 {
+                return None;
+            }
+            out.push((tag, val));
+        }
+        Some(out)
+    };
+    match name {
+        "font-feature-settings" => {
+            if kw == "normal" {
+                fv.settings = [0, 0];
+                fv.settings_extra = 0;
+                return true;
+            }
+            let Some(list) = tagged(vals) else {
+                return false;
+            };
+            let (mut on, mut off, mut extra) = (0u32, 0u32, Vec::new());
+            for (tag, val) in list {
+                let v = val.unwrap_or(1.0);
+                if v < 0.0 || v.fract() != 0.0 {
+                    return false;
+                }
+                match feature::bit(&tag) {
+                    Some(b) if v == 0.0 => {
+                        off |= b;
+                        on &= !b;
+                    }
+                    Some(b) => {
+                        on |= b;
+                        off &= !b;
+                        if v > 1.0 {
+                            extra.push((tag, v));
+                        }
+                    }
+                    None => extra.push((tag, v)),
+                }
+            }
+            fv.settings = [on, off];
+            fv.settings_extra = font_settings::intern(&extra);
+            true
+        }
+        "font-variation-settings" => {
+            if kw == "normal" {
+                fv.variations = 0;
+                return true;
+            }
+            let Some(list) = tagged(vals) else {
+                return false;
+            };
+            let mut axes = Vec::with_capacity(list.len());
+            for (tag, val) in list {
+                let Some(v) = val else { return false };
+                axes.push((tag, v));
+            }
+            fv.variations = font_settings::intern(&axes);
+            true
+        }
+        "font-kerning" => {
+            fv.kerning = match kw {
+                "auto" => 0,
+                "normal" => 1,
+                "none" => 2,
+                _ => return false,
+            };
+            true
+        }
+        "font-optical-sizing" => {
+            match kw {
+                "auto" => fv.flags &= !FontFeatures::NO_OPTICAL_SIZING,
+                "none" => fv.flags |= FontFeatures::NO_OPTICAL_SIZING,
+                _ => return false,
+            }
+            true
+        }
+        "font-synthesis" | "font-synthesis-weight" | "font-synthesis-style" => {
+            let both = FontFeatures::NO_SYNTH_WEIGHT | FontFeatures::NO_SYNTH_STYLE;
+            let mask = match name {
+                "font-synthesis-weight" => FontFeatures::NO_SYNTH_WEIGHT,
+                "font-synthesis-style" => FontFeatures::NO_SYNTH_STYLE,
+                _ => both,
+            };
+            let mut no = mask;
+            if name == "font-synthesis" {
+                if kw != "none" {
+                    for v in vals {
+                        match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
+                            Some("weight") => no &= !FontFeatures::NO_SYNTH_WEIGHT,
+                            Some("style") => no &= !FontFeatures::NO_SYNTH_STYLE,
+                            Some("small-caps" | "position") => {}
+                            _ => return false,
+                        }
+                    }
+                }
+            } else {
+                match kw {
+                    "auto" => no = 0,
+                    "none" => {}
+                    _ => return false,
+                }
+            }
+            fv.flags = (fv.flags & !mask) | no;
+            true
+        }
+        _ => {
+            // font-variant e longhands de palavras-chave.
+            let group = match name {
+                "font-variant-ligatures" => Some(0),
+                "font-variant-numeric" => Some(1),
+                "font-variant-caps" => Some(2),
+                _ => None,
+            };
+            let mut lig = [0u32; 2];
+            let (mut num, mut caps) = (0u32, 0u32);
+            if kw == "none" && group.map_or(true, |g| g == 0) {
+                lig[1] = feature::LIGA | feature::CLIG | feature::DLIG | feature::HLIG | feature::CALT;
+            } else if kw != "normal" {
+                for v in vals {
+                    let Some(k) = v.ident().map(|k| k.to_ascii_lowercase()) else {
+                        return false;
+                    };
+                    let Some((g, on, off)) = variant_keyword(&k) else {
+                        return false;
+                    };
+                    if group.is_some_and(|want| want != g) {
+                        return false;
+                    }
+                    match g {
+                        0 => lig = [(lig[0] | on) & !off, (lig[1] | off) & !on],
+                        1 => num |= on,
+                        _ => caps |= on,
+                    }
+                }
+            }
+            if group.map_or(true, |g| g == 0) {
+                fv.ligatures = lig;
+            }
+            if group.map_or(true, |g| g == 1) {
+                fv.numeric = num;
+            }
+            if group.map_or(true, |g| g == 2) {
+                fv.caps = caps;
+            }
+            true
+        }
+    }
 }
 
 #[cfg(test)]

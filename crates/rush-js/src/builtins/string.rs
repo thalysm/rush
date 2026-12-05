@@ -84,7 +84,9 @@ fn string_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     }
     let sp = rt.realm.string_proto;
     let proto = rt.proto_from_ctor(nt, sp)?;
-    Ok(Value::Object(rt.alloc_obj(Object::new(proto, ObjKind::String(s)))))
+    Ok(Value::Object(
+        rt.alloc_obj(Object::new(proto, ObjKind::String(s))),
+    ))
 }
 
 fn from_char_code(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
@@ -143,9 +145,9 @@ fn raw(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
 fn this_str(rt: &mut Runtime, this: Value) -> Result<StrRef, Value> {
     match this {
         Value::String(s) => Ok(s),
-        Value::Undefined | Value::Null => Err(rt.type_error(
-            "String.prototype method called on null or undefined",
-        )),
+        Value::Undefined | Value::Null => {
+            Err(rt.type_error("String.prototype method called on null or undefined"))
+        }
         v => rt.to_string(v),
     }
 }
@@ -169,7 +171,6 @@ fn find(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     }
     (from..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == *needle)
 }
-
 
 fn sub(rt: &mut Runtime, s: StrRef, a: usize, b: usize) -> Value {
     let js = rt.heap.str(s);
@@ -294,7 +295,9 @@ fn includes(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let n = rt.to_string(arg(args, 0))?;
     let len = rt.heap.str(h).len();
     let from = rt.to_integer(arg(args, 1))?.clamp(0.0, len as f64) as usize;
-    Ok(Value::Bool(rt.heap.str(h).index_of(rt.heap.str(n), from).is_some()))
+    Ok(Value::Bool(
+        rt.heap.str(h).index_of(rt.heap.str(n), from).is_some(),
+    ))
 }
 
 fn starts_with(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
@@ -533,7 +536,11 @@ fn replace_impl(rt: &mut Runtime, this: Value, args: &[Value], all: bool) -> NRe
         out.extend_from_slice(&h[last..p]);
         if functional {
             let m = rt.units_value(n.clone());
-            let r = rt.call_function(rep, Value::Undefined, &[m, Value::Number(p as f64), Value::String(s)])?;
+            let r = rt.call_function(
+                rep,
+                Value::Undefined,
+                &[m, Value::Number(p as f64), Value::String(s)],
+            )?;
             let rs = rt.to_string(r)?;
             out.extend(rt.heap.str(rs).units());
         } else {
@@ -718,4 +725,3 @@ fn string_iter_next(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let v = sub(rt, s, index, index + n);
     Ok(super::array::iter_result(rt, v, false))
 }
-

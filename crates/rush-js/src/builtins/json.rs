@@ -174,7 +174,10 @@ impl Parser<'_> {
                 self.i += 1;
             }
         }
-        let txt: String = self.s[start..self.i].iter().map(|&c| c as u8 as char).collect();
+        let txt: String = self.s[start..self.i]
+            .iter()
+            .map(|&c| c as u8 as char)
+            .collect();
         Ok(Value::Number(txt.parse::<f64>().unwrap_or(f64::NAN)))
     }
 
@@ -333,7 +336,13 @@ fn push_str(out: &mut Vec<u16>, s: &str) {
 
 impl Ser {
     /// Serializa `holder[key]`; `false` = undefined (omitir).
-    fn prop(&mut self, rt: &mut Runtime, holder: ObjRef, key: Key, mut v: Value) -> Result<bool, Value> {
+    fn prop(
+        &mut self,
+        rt: &mut Runtime,
+        holder: ObjRef,
+        key: Key,
+        mut v: Value,
+    ) -> Result<bool, Value> {
         if let Value::Object(_) = v {
             let tk = rt.atoms.to_json;
             let f = rt.get_prop(v, tk)?;
@@ -479,7 +488,10 @@ fn stringify(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
                 let k = match e {
                     Value::String(_) | Value::Number(_) => Some(rt.to_property_key(e)?),
                     Value::Object(eo)
-                        if matches!(rt.heap.obj(eo).kind, ObjKind::String(_) | ObjKind::Number(_)) =>
+                        if matches!(
+                            rt.heap.obj(eo).kind,
+                            ObjKind::String(_) | ObjKind::Number(_)
+                        ) =>
                     {
                         let s = rt.to_string(e)?;
                         Some(rt.heap.key_from_str(s))

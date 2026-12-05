@@ -798,9 +798,7 @@ fn merge_sort(
 fn sort(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let cmpf = arg(args, 0);
     if !cmpf.is_undefined() && !rt.is_callable(cmpf) {
-        return Err(rt.type_error(
-            "The comparison function must be either a function or undefined",
-        ));
+        return Err(rt.type_error("The comparison function must be either a function or undefined"));
     }
     let o = this_obj(rt, this)?;
     let ov = Value::Object(o);
@@ -856,7 +854,8 @@ fn sort(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         ob.elements.extend(vals);
         ob.elements
             .extend(std::iter::repeat(Value::Undefined).take(undefs));
-        ob.elements.extend(std::iter::repeat(Value::Empty).take(holes));
+        ob.elements
+            .extend(std::iter::repeat(Value::Empty).take(holes));
         return Ok(ov);
     }
     for (i, v) in vals.into_iter().enumerate() {
@@ -918,7 +917,9 @@ fn flatten_into(
     depth: f64,
     mapper: Option<(Value, Value)>,
 ) -> Result<(), Value> {
-    let Value::Object(so) = src else { return Ok(()) };
+    let Value::Object(so) = src else {
+        return Ok(());
+    };
     let n = length_of(rt, src)?;
     for i in 0..n {
         if !has_index(rt, so, i) {

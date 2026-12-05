@@ -23,11 +23,12 @@ mod numconv;
 pub mod parser;
 mod string;
 pub mod value;
+// As conversões seguem os nomes da especificação (ToNumber, ToString...) e
+// precisam de `&mut self` (podem alocar e chamar código JS).
+#[allow(clippy::wrong_self_convention)]
 mod vm;
 
 pub use lexer::SyntaxError;
 pub use parser::{parse_module, parse_script};
 pub use value::{ObjRef, Value};
-pub use vm::{
-    CompileStats, ConsoleLevel, HeapStats, JsError, NativeFn, Root, Runtime, VALUE_SIZE,
-};
+pub use vm::{CompileStats, ConsoleLevel, HeapStats, JsError, NativeFn, Root, Runtime, VALUE_SIZE};

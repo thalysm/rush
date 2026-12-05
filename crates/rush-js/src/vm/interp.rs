@@ -484,7 +484,11 @@ impl Runtime {
                         Value::Number(n) => n,
                         _ => tri!(self.to_number(v)),
                     };
-                    let d = if matches!(op, Op::IncReg(_)) { 1.0 } else { -1.0 };
+                    let d = if matches!(op, Op::IncReg(_)) {
+                        1.0
+                    } else {
+                        -1.0
+                    };
                     self.stack[slot] = Value::Number(n + d);
                 }
                 Op::InstanceOf => {
@@ -1076,16 +1080,21 @@ impl Runtime {
 
     // ------------------------------------------------------------ globais
 
-    fn global_get(&mut self, code: &crate::bytecode::Code, s: u32, for_typeof: bool) -> JsResult<Value> {
+    fn global_get(
+        &mut self,
+        code: &crate::bytecode::Code,
+        s: u32,
+        for_typeof: bool,
+    ) -> JsResult<Value> {
         let site = &code.sites[s as usize];
         let key = site.key;
         if !self.global_lex.is_empty() {
             if let Some(&(v, _)) = self.global_lex.get(&key) {
                 if v.is_empty() {
                     let n = self.key_display(key);
-                    return Err(self.reference_error(&format!(
-                        "Cannot access '{n}' before initialization"
-                    )));
+                    return Err(
+                        self.reference_error(&format!("Cannot access '{n}' before initialization"))
+                    );
                 }
                 return Ok(v);
             }
@@ -1110,9 +1119,9 @@ impl Runtime {
         if let Some(e) = self.global_lex.get_mut(&key) {
             if e.0.is_empty() {
                 let n = self.key_display(key);
-                return Err(self.reference_error(&format!(
-                    "Cannot access '{n}' before initialization"
-                )));
+                return Err(
+                    self.reference_error(&format!("Cannot access '{n}' before initialization"))
+                );
             }
             if e.1 {
                 return Err(self.type_error("Assignment to constant variable."));
@@ -1124,8 +1133,7 @@ impl Runtime {
         if self.ic_set(g, site.ic.get(), v) {
             return Ok(());
         }
-        if let Some(ic) = self.ic_dict_set(g, key, site.ic.get(), v) {
-            let _ = ic;
+        if self.ic_dict_set(g, key, site.ic.get(), v).is_some() {
             return Ok(());
         }
         if code.strict && !self.has_property(g, key) {
@@ -1146,7 +1154,13 @@ impl Runtime {
     }
 
     /// Escrita direta numa entrada de dicionário já conhecida pelo cache.
-    fn ic_dict_set(&mut self, o: ObjRef, key: Key, ic: crate::bytecode::Ic, v: Value) -> Option<()> {
+    fn ic_dict_set(
+        &mut self,
+        o: ObjRef,
+        key: Key,
+        ic: crate::bytecode::Ic,
+        v: Value,
+    ) -> Option<()> {
         if ic.epoch != self.heap.epoch || ic.shape != DICT_SHAPE || ic.holder != u32::MAX {
             return None;
         }
@@ -1165,17 +1179,22 @@ impl Runtime {
         for &(k, is_const) in &decls.lexicals {
             if self.global_lex.contains_key(&k) {
                 let n = self.key_display(k);
-                return Err(self.syntax_error(&format!("Identifier '{n}' has already been declared")));
+                return Err(
+                    self.syntax_error(&format!("Identifier '{n}' has already been declared"))
+                );
             }
             self.global_lex.insert(k, (Value::Empty, is_const));
         }
         for &k in decls.vars.iter().chain(decls.funcs.iter()) {
             if self.global_lex.contains_key(&k) {
                 let n = self.key_display(k);
-                return Err(self.syntax_error(&format!("Identifier '{n}' has already been declared")));
+                return Err(
+                    self.syntax_error(&format!("Identifier '{n}' has already been declared"))
+                );
             }
             if !self.has_own(g, k) {
-                self.heap.add_prop(g, k, Value::Undefined, WRITABLE | ENUMERABLE);
+                self.heap
+                    .add_prop(g, k, Value::Undefined, WRITABLE | ENUMERABLE);
             }
         }
         Ok(())
@@ -1210,15 +1229,21 @@ impl Runtime {
             } else {
                 "undefined"
             };
-            return Err(self.type_error(&format!(
-                "Cannot read properties of {what} (reading '{k}')"
-            )));
+            return Err(
+                self.type_error(&format!("Cannot read properties of {what} (reading '{k}')"))
+            );
         }
         let k = self.to_property_key(key)?;
         self.get_prop(obj, k)
     }
 
-    pub(crate) fn set_elem(&mut self, obj: Value, key: Value, v: Value, strict: bool) -> JsResult<()> {
+    pub(crate) fn set_elem(
+        &mut self,
+        obj: Value,
+        key: Value,
+        v: Value,
+        strict: bool,
+    ) -> JsResult<()> {
         if let (Value::Object(o), Value::Number(n)) = (obj, key) {
             let ob = self.heap.obj_mut(o);
             let i = n as usize;
@@ -1242,9 +1267,9 @@ impl Runtime {
             } else {
                 "undefined"
             };
-            return Err(self.type_error(&format!(
-                "Cannot set properties of {what} (setting '{k}')"
-            )));
+            return Err(
+                self.type_error(&format!("Cannot set properties of {what} (setting '{k}')"))
+            );
         }
         let k = self.to_property_key(key)?;
         self.set_prop(obj, k, v, strict)
@@ -1329,7 +1354,10 @@ impl Runtime {
             Value::Symbol(s) => self.key_display(Key::Sym(s)),
             _ => String::new(),
         };
-        let n = n.trim_start_matches("Symbol(").trim_end_matches(')').to_string();
+        let n = n
+            .trim_start_matches("Symbol(")
+            .trim_end_matches(')')
+            .to_string();
         Err(self.type_error(&format!(
             "Cannot read private member {n} from an object whose class did not declare it"
         )))
@@ -1357,9 +1385,8 @@ impl Runtime {
                 };
             }
         }
-        Err(self.type_error(
-            "Cannot write private member to an object whose class did not declare it",
-        ))
+        Err(self
+            .type_error("Cannot write private member to an object whose class did not declare it"))
     }
 
     // ------------------------------------------------------ literais
@@ -1409,7 +1436,11 @@ impl Runtime {
                     .desc
                     .map(|d| self.heap.str(d).to_rust())
                     .unwrap_or_default();
-                n = if d.is_empty() { String::new() } else { format!("[{d}]") };
+                n = if d.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{d}]")
+                };
             }
             let v = self.str_value(&format!("{prefix}{n}"));
             self.heap.write_loc(fo, loc, v);
@@ -1417,7 +1448,12 @@ impl Runtime {
     }
 
     /// CopyDataProperties (espalhamento e resto de objeto).
-    pub(crate) fn copy_data_props(&mut self, target: ObjRef, src: Value, exclude: &[Key]) -> JsResult<()> {
+    pub(crate) fn copy_data_props(
+        &mut self,
+        target: ObjRef,
+        src: Value,
+        exclude: &[Key],
+    ) -> JsResult<()> {
         if src.is_nullish() {
             return Ok(());
         }
@@ -1539,4 +1575,3 @@ fn js_pow(x: f64, y: f64) -> f64 {
     }
     x.powf(y)
 }
-

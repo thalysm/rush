@@ -104,5 +104,9 @@ fn value_of(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
 
 fn description(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let s = this_symbol(rt, this)?;
-    Ok(rt.heap.symbol(s).desc.map_or(Value::Undefined, Value::String))
+    Ok(rt
+        .heap
+        .symbol(s)
+        .desc
+        .map_or(Value::Undefined, Value::String))
 }

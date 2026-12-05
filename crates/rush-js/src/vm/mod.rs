@@ -362,7 +362,9 @@ impl Runtime {
 
     /// Executa um script clássico e devolve o valor de conclusão.
     pub fn eval_script(&mut self, src: &str, filename: &str) -> Result<Value, JsError> {
-        let code = self.compile_script(src, filename).map_err(|e| self.to_js_error(e))?;
+        let code = self
+            .compile_script(src, filename)
+            .map_err(|e| self.to_js_error(e))?;
         self.run_code(code).map_err(|e| self.to_js_error(e))
     }
 
@@ -476,7 +478,11 @@ impl Runtime {
         while let Some(code) = work.pop() {
             out.push_str(&format!(
                 "== {} (regs {}, params {})\n",
-                if code.name.is_empty() { "<top>" } else { &code.name },
+                if code.name.is_empty() {
+                    "<top>"
+                } else {
+                    &code.name
+                },
                 code.n_regs,
                 code.n_params
             ));

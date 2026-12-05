@@ -26,7 +26,9 @@ Fases do plano original, com o estado atual.
   de JS de atlastreino.com e tikritica.com (5,8 MB) sem erro.
 - [ ] Parser mais rápido: hoje ~14 MB/s; o tempo está nas alocações. Arena
   para a AST e pré-análise de funções internas (compiladas sob demanda).
-- [ ] Bytecode, VM, closures, exceções, coletor de lixo.
+- [x] Bytecode (ops de 8 bytes, caches inline), VM de registradores/pilha,
+  closures, classes, exceções com pilha, heap em arena com *shapes* e
+  coletor mark-sweep; os 249 bundles dos dois sites compilam.
 - [ ] Biblioteca padrão, RegExp, Promise e async.
 - [ ] DOM, eventos e Web APIs; layout incremental.
 

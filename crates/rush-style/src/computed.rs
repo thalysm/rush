@@ -3,7 +3,49 @@
 use std::sync::Arc;
 
 pub use rush_gfx::{Affine, Filter, Shadow};
-use rush_gfx::{Color, FontSpec};
+use rush_gfx::{feature, Color, FontFeatures, FontSpec};
+
+/// Propriedades de recursos de fonte (todas herdadas). Cada propriedade
+/// guarda só a sua parte; [`FontVariants::features`] as combina na ordem do
+/// CSS Fonts 4 §7.2: padrões → `font-kerning` e `font-variant-*` →
+/// `font-feature-settings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FontVariants {
+    /// `font-variant-ligatures`: [ligados, desligados] em bits de `feature`.
+    pub ligatures: [u32; 2],
+    /// `font-variant-numeric`: bits ligados.
+    pub numeric: u32,
+    /// `font-variant-caps`: bits ligados.
+    pub caps: u32,
+    /// `font-kerning`: 0 `auto`, 1 `normal`, 2 `none`.
+    pub kerning: u8,
+    /// `font-feature-settings`: [ligados, desligados] dos recursos conhecidos.
+    pub settings: [u32; 2],
+    /// `font-feature-settings`: id de `font_settings` dos demais (0 = nenhum).
+    pub settings_extra: u16,
+    /// `font-variation-settings`: id de `font_settings` (0 = `normal`).
+    pub variations: u16,
+    /// `FontFeatures::NO_*` de `font-optical-sizing` e `font-synthesis`.
+    pub flags: u8,
+}
+
+impl FontVariants {
+    pub fn features(&self) -> FontFeatures {
+        let mut m = feature::DEFAULT;
+        if self.kerning == 2 {
+            m &= !feature::KERN;
+        }
+        m = (m | self.ligatures[0]) & !self.ligatures[1];
+        m |= self.numeric | self.caps;
+        m = (m | self.settings[0]) & !self.settings[1];
+        FontFeatures {
+            mask: m,
+            extra: self.settings_extra,
+            variations: self.variations,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Comprimento ainda dependente do bloco contêiner.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -330,6 +372,9 @@ pub struct ComputedStyle {
     pub families: [u32; 4],
     /// `letter-spacing` em px (`normal` = 0).
     pub letter_spacing: f32,
+    /// `font-feature-settings`, `font-variant-*`, `font-kerning`,
+    /// `font-variation-settings`, `font-optical-sizing`, `font-synthesis`.
+    pub font_variants: FontVariants,
     /// `text-wrap: balance`.
     pub text_balance: bool,
     pub line_height: LineHeight,
@@ -399,6 +444,7 @@ impl ComputedStyle {
             mono: false,
             families: [0; 4],
             letter_spacing: 0.0,
+            font_variants: FontVariants::default(),
             text_balance: false,
             line_height: LineHeight::Normal,
             text_align: TextAlign::Left,
@@ -447,6 +493,7 @@ impl ComputedStyle {
             mono: p.mono,
             families: p.families,
             letter_spacing: p.letter_spacing,
+            font_variants: p.font_variants,
             text_balance: p.text_balance,
             line_height: p.line_height,
             text_align: p.text_align,
@@ -468,6 +515,7 @@ impl ComputedStyle {
             weight: self.font_weight,
             families: self.families,
             letter_spacing: self.letter_spacing,
+            features: self.font_variants.features(),
         }
     }
 

@@ -35,7 +35,9 @@ pub(crate) fn setup(rt: &mut Runtime) {
         })),
     ));
     rt.realm.function_proto = Some(fp);
-    let g = rt.heap.alloc_object(Object::new(Some(op), ObjKind::Ordinary));
+    let g = rt
+        .heap
+        .alloc_object(Object::new(Some(op), ObjKind::Ordinary));
     rt.realm.global = Some(g);
 
     object::init(rt);
@@ -90,7 +92,13 @@ pub(crate) fn sym_method(
 pub(crate) fn getter(rt: &mut Runtime, obj: ObjRef, name: &str, f: NativeFn) {
     let fo = rt.make_native(&format!("get {name}"), f, 0, false, Value::Undefined);
     let k = key(rt, name);
-    rt.define_accessor(obj, k, Some(Value::Object(fo)), None, crate::heap::CONFIGURABLE);
+    rt.define_accessor(
+        obj,
+        k,
+        Some(Value::Object(fo)),
+        None,
+        crate::heap::CONFIGURABLE,
+    );
 }
 
 /// Valor constante (não gravável, não enumerável, não configurável).
@@ -146,7 +154,12 @@ pub(crate) fn length_of(rt: &mut Runtime, v: Value) -> Result<usize, Value> {
 }
 
 /// Índice relativo (`slice`, `at`...): negativo conta do fim.
-pub(crate) fn relative_index(rt: &mut Runtime, v: Value, len: usize, default: usize) -> Result<usize, Value> {
+pub(crate) fn relative_index(
+    rt: &mut Runtime,
+    v: Value,
+    len: usize,
+    default: usize,
+) -> Result<usize, Value> {
     if v.is_undefined() {
         return Ok(default);
     }

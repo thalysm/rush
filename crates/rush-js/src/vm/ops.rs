@@ -133,7 +133,6 @@ impl Runtime {
         numconv::string_to_number(&js.to_units())
     }
 
-
     pub(crate) fn to_int32(&mut self, v: Value) -> JsResult<i32> {
         match v {
             Value::Number(n) => Ok(numconv::to_int32(n)),
@@ -341,7 +340,12 @@ impl Runtime {
     }
 
     /// Comparação abstrata `a < b`; `None` = undefined (NaN envolvido).
-    pub(crate) fn less_than(&mut self, a: Value, b: Value, left_first: bool) -> JsResult<Option<bool>> {
+    pub(crate) fn less_than(
+        &mut self,
+        a: Value,
+        b: Value,
+        left_first: bool,
+    ) -> JsResult<Option<bool>> {
         if let (Value::Number(x), Value::Number(y)) = (a, b) {
             return Ok(if x.is_nan() || y.is_nan() {
                 None
@@ -411,9 +415,7 @@ impl Runtime {
         let pk = self.atoms.prototype;
         let proto = self.get_prop(c, pk)?;
         let Value::Object(p) = proto else {
-            return Err(self.type_error(
-                "Function has non-object prototype in instanceof check",
-            ));
+            return Err(self.type_error("Function has non-object prototype in instanceof check"));
         };
         loop {
             match self.heap.obj(o).proto {

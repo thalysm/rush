@@ -69,6 +69,7 @@ pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resu
     let t1 = Instant::now();
     let tree = page.layout(w as f32, vh as f32, fonts);
     let layout_ms = t1.elapsed().as_millis();
+    for _ in 0..3 { let t = Instant::now(); let _ = page.layout(w as f32, vh as f32, fonts); eprintln!("TMP layout {} ms", t.elapsed().as_millis()); }
 
     let h = (tree.height.ceil() as u32).clamp(vh, MAX_H);
     let mut px = vec![0u32; (w * h) as usize];

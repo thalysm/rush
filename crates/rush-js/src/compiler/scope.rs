@@ -24,7 +24,10 @@ pub(crate) const TAG_CATCH: usize = 3;
 
 /// Identidade de um escopo: endereço do nó + etiqueta.
 pub(crate) fn scope_key<T>(node: &T, tag: usize) -> usize {
-    (node as *const T as usize).wrapping_mul(4).wrapping_add(tag) | 2usize.pow(62)
+    (node as *const T as usize)
+        .wrapping_mul(4)
+        .wrapping_add(tag)
+        | 2usize.pow(62)
 }
 
 #[derive(Default)]
@@ -459,7 +462,8 @@ impl Resolver {
                 self.stmt(body);
                 self.pop();
             }
-            StmtKind::ForIn { left, right, body } | StmtKind::ForOf {
+            StmtKind::ForIn { left, right, body }
+            | StmtKind::ForOf {
                 left, right, body, ..
             } => {
                 let mut names = Vec::new();

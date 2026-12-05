@@ -41,7 +41,9 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, np, "toPrecision", to_precision, 1);
     method(rt, np, "toExponential", to_exponential, 1);
 
-    let bp = rt.heap.alloc_object(Object::new(op, ObjKind::Boolean(false)));
+    let bp = rt
+        .heap
+        .alloc_object(Object::new(op, ObjKind::Boolean(false)));
     rt.realm.boolean_proto = Some(bp);
     constructor(rt, "Boolean", boolean_ctor, 1, bp);
     method(rt, bp, "toString", bool_to_string, 0);
@@ -60,7 +62,9 @@ fn number_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     }
     let np = rt.realm.number_proto;
     let proto = rt.proto_from_ctor(nt, np)?;
-    Ok(Value::Object(rt.alloc_obj(Object::new(proto, ObjKind::Number(n)))))
+    Ok(Value::Object(
+        rt.alloc_obj(Object::new(proto, ObjKind::Number(n))),
+    ))
 }
 
 fn this_number(rt: &mut Runtime, this: Value, name: &str) -> Result<f64, Value> {
@@ -79,7 +83,9 @@ fn this_number(rt: &mut Runtime, this: Value, name: &str) -> Result<f64, Value> 
 }
 
 fn is_integer(_: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    Ok(Value::Bool(matches!(arg(args, 0), Value::Number(n) if n.is_finite() && n.trunc() == n)))
+    Ok(Value::Bool(
+        matches!(arg(args, 0), Value::Number(n) if n.is_finite() && n.trunc() == n),
+    ))
 }
 
 fn is_safe_integer(_: &mut Runtime, _: Value, args: &[Value]) -> NResult {
@@ -88,11 +94,15 @@ fn is_safe_integer(_: &mut Runtime, _: Value, args: &[Value]) -> NResult {
 }
 
 fn is_finite(_: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    Ok(Value::Bool(matches!(arg(args, 0), Value::Number(n) if n.is_finite())))
+    Ok(Value::Bool(
+        matches!(arg(args, 0), Value::Number(n) if n.is_finite()),
+    ))
 }
 
 fn is_nan(_: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    Ok(Value::Bool(matches!(arg(args, 0), Value::Number(n) if n.is_nan())))
+    Ok(Value::Bool(
+        matches!(arg(args, 0), Value::Number(n) if n.is_nan()),
+    ))
 }
 
 pub(crate) fn parse_float(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
@@ -224,7 +234,9 @@ fn boolean_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     }
     let bp = rt.realm.boolean_proto;
     let proto = rt.proto_from_ctor(nt, bp)?;
-    Ok(Value::Object(rt.alloc_obj(Object::new(proto, ObjKind::Boolean(b)))))
+    Ok(Value::Object(
+        rt.alloc_obj(Object::new(proto, ObjKind::Boolean(b))),
+    ))
 }
 
 fn this_bool(rt: &mut Runtime, this: Value) -> Result<bool, Value> {

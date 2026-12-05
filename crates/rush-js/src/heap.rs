@@ -624,7 +624,6 @@ impl Heap {
         v
     }
 
-
     // ---------------------------------------------- propriedades (sem VM)
 
     /// Procura propriedade própria (sem getters, sem protótipo, sem
@@ -661,9 +660,10 @@ impl Heap {
         let ob = self.obj(o);
         match loc {
             PropLoc::Slot(i) => ob.slots[i as usize],
-            PropLoc::Dict(i) => ob.dict.as_ref().map_or(Value::Undefined, |d| {
-                d.entries[i as usize].value
-            }),
+            PropLoc::Dict(i) => ob
+                .dict
+                .as_ref()
+                .map_or(Value::Undefined, |d| d.entries[i as usize].value),
             PropLoc::Elem(i) => ob.elements[i as usize],
         }
     }
@@ -1008,10 +1008,7 @@ impl Heap {
         }
         for &(p, i) in &dead {
             if p != u32::MAX && self.shapes.is_marked(p) {
-                self.shapes
-                    .get_mut(p)
-                    .transitions
-                    .retain(|t| t.2 != i);
+                self.shapes.get_mut(p).transitions.retain(|t| t.2 != i);
             }
         }
         let freed_h = self.shapes.sweep(|_, _| {});

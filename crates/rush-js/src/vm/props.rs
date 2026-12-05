@@ -284,18 +284,22 @@ impl Runtime {
                     "undefined"
                 };
                 let k = self.key_display(key);
-                Err(self.type_error(&format!(
-                    "Cannot read properties of {what} (reading '{k}')"
-                )))
+                Err(self.type_error(&format!("Cannot read properties of {what} (reading '{k}')")))
             }
         }
     }
 
     /// Leitura com cache inline: guarda onde a propriedade foi achada.
-    pub(crate) fn get_prop_ic(&mut self, v: Value, key: Key, ic: &std::cell::Cell<Ic>) -> JsResult<Value> {
+    pub(crate) fn get_prop_ic(
+        &mut self,
+        v: Value,
+        key: Key,
+        ic: &std::cell::Cell<Ic>,
+    ) -> JsResult<Value> {
         if let Value::Object(o) = v {
             let ob = self.heap.obj(o);
-            if !matches!(ob.kind, ObjKind::Array | ObjKind::String(_)) || !matches!(key, Key::Index(_))
+            if !matches!(ob.kind, ObjKind::Array | ObjKind::String(_))
+                || !matches!(key, Key::Index(_))
             {
                 if let Some(entry) = self.ic_lookup(o, key) {
                     ic.set(entry);
@@ -443,7 +447,13 @@ impl Runtime {
     }
 
     /// [[Set]]; `strict` decide se falha silenciosa vira TypeError.
-    pub(crate) fn set_prop(&mut self, target: Value, key: Key, v: Value, strict: bool) -> JsResult<()> {
+    pub(crate) fn set_prop(
+        &mut self,
+        target: Value,
+        key: Key,
+        v: Value,
+        strict: bool,
+    ) -> JsResult<()> {
         let ok = match target {
             Value::Object(o) => self.set_on(o, key, v, target)?,
             Value::Undefined | Value::Null | Value::Empty => {
@@ -453,9 +463,9 @@ impl Runtime {
                     "undefined"
                 };
                 let k = self.key_display(key);
-                return Err(self.type_error(&format!(
-                    "Cannot set properties of {what} (setting '{k}')"
-                )));
+                return Err(
+                    self.type_error(&format!("Cannot set properties of {what} (setting '{k}')"))
+                );
             }
             _ => {
                 // Primitivo: só setters do protótipo têm efeito.
@@ -492,7 +502,13 @@ impl Runtime {
     }
 
     /// OrdinarySet; devolve `false` se a escrita foi recusada.
-    pub(crate) fn set_on(&mut self, o: ObjRef, key: Key, v: Value, receiver: Value) -> JsResult<bool> {
+    pub(crate) fn set_on(
+        &mut self,
+        o: ObjRef,
+        key: Key,
+        v: Value,
+        receiver: Value,
+    ) -> JsResult<bool> {
         // Caminho rápido: elemento de array denso.
         if let Key::Index(i) = key {
             let ob = self.heap.obj_mut(o);
@@ -691,7 +707,9 @@ impl Runtime {
                     if d.value.is_some() || d.writable.is_some() {
                         return Ok(false);
                     }
-                    if d.get.is_some_and(|x| !x.same_ref(g)) || d.set.is_some_and(|x| !x.same_ref(s)) {
+                    if d.get.is_some_and(|x| !x.same_ref(g))
+                        || d.set.is_some_and(|x| !x.same_ref(s))
+                    {
                         return Ok(false);
                     }
                     return Ok(true);
@@ -700,7 +718,11 @@ impl Runtime {
         }
         let mut attrs = cur_attrs;
         if let Some(e) = d.enumerable {
-            attrs = if e { attrs | ENUMERABLE } else { attrs & !ENUMERABLE };
+            attrs = if e {
+                attrs | ENUMERABLE
+            } else {
+                attrs & !ENUMERABLE
+            };
         }
         if let Some(c) = d.configurable {
             attrs = if c {
@@ -734,7 +756,11 @@ impl Runtime {
             attrs &= !WRITABLE;
         }
         if let Some(w) = d.writable {
-            attrs = if w { attrs | WRITABLE } else { attrs & !WRITABLE };
+            attrs = if w {
+                attrs | WRITABLE
+            } else {
+                attrs & !WRITABLE
+            };
         }
         if let Some(nv) = d.value {
             v = nv;
@@ -823,9 +849,8 @@ impl Runtime {
             }
             ObjKind::String(s) => {
                 let n = self.heap.str(*s).len();
-                let mut v: Vec<(Key, u8)> = (0..n as u32)
-                    .map(|i| (Key::Index(i), ENUMERABLE))
-                    .collect();
+                let mut v: Vec<(Key, u8)> =
+                    (0..n as u32).map(|i| (Key::Index(i), ENUMERABLE)).collect();
                 v.push((self.atoms.length, 0));
                 v.extend(keys);
                 keys = v;

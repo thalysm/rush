@@ -381,6 +381,9 @@ pub mod family {
     pub const SYSTEM_UI: u32 = 6;
     pub const EMOJI: u32 = 7;
     pub const MATH: u32 = 8;
+    /// `ui-sans-serif`: a fonte da interface do sistema (Segoe UI no
+    /// Windows), separada de `sans-serif` (Arial no Chrome do Windows).
+    pub const UI_SANS_SERIF: u32 = 9;
 
     /// Id de uma família pelo nome (sem aspas). Genéricas têm id fixo; as
     /// demais, um hash FNV-1a do nome em minúsculas, sempre >= 16.
@@ -388,7 +391,8 @@ pub mod family {
         let name = name.trim();
         let generic = match name.to_ascii_lowercase().as_str() {
             "serif" | "ui-serif" => SERIF,
-            "sans-serif" | "ui-sans-serif" => SANS_SERIF,
+            "sans-serif" => SANS_SERIF,
+            "ui-sans-serif" => UI_SANS_SERIF,
             "monospace" | "ui-monospace" => MONOSPACE,
             "cursive" => CURSIVE,
             "fantasy" => FANTASY,
@@ -427,6 +431,145 @@ pub struct FontSpec {
     pub families: [u32; 4],
     /// `letter-spacing` em px, somado depois de cada caractere.
     pub letter_spacing: f32,
+    /// Recursos OpenType, variações e síntese (`font-feature-settings`,
+    /// `font-variant-*`, `font-kerning`, `font-variation-settings`,
+    /// `font-optical-sizing`, `font-synthesis`), já combinados.
+    pub features: FontFeatures,
+}
+
+/// Recursos tipográficos OpenType conhecidos, um bit cada em
+/// [`FontFeatures::mask`]. Os que não estão aqui (ou com valor > 1, como
+/// `"salt" 2`) vão para a tabela de [`font_settings`].
+pub mod feature {
+    pub const LIGA: u32 = 1 << 0;
+    pub const CLIG: u32 = 1 << 1;
+    pub const CALT: u32 = 1 << 2;
+    pub const DLIG: u32 = 1 << 3;
+    pub const HLIG: u32 = 1 << 4;
+    pub const KERN: u32 = 1 << 5;
+    pub const TNUM: u32 = 1 << 6;
+    pub const PNUM: u32 = 1 << 7;
+    pub const LNUM: u32 = 1 << 8;
+    pub const ONUM: u32 = 1 << 9;
+    pub const ZERO: u32 = 1 << 10;
+    pub const FRAC: u32 = 1 << 11;
+    pub const AFRC: u32 = 1 << 12;
+    pub const ORDN: u32 = 1 << 13;
+    pub const SUPS: u32 = 1 << 14;
+    pub const SUBS: u32 = 1 << 15;
+    pub const SMCP: u32 = 1 << 16;
+    pub const C2SC: u32 = 1 << 17;
+    pub const CASE: u32 = 1 << 18;
+    pub const SALT: u32 = 1 << 19;
+    pub const SWSH: u32 = 1 << 20;
+    pub const CPSP: u32 = 1 << 21;
+    pub const SS01: u32 = 1 << 22;
+    // ss02..ss08 seguem em sequência (bits 23..29).
+    pub const SS08: u32 = 1 << 29;
+    pub const CV01: u32 = 1 << 30;
+    pub const CV02: u32 = 1 << 31;
+
+    /// Tag de cada bit, na ordem.
+    pub const TAGS: [[u8; 4]; 32] = [
+        *b"liga", *b"clig", *b"calt", *b"dlig", *b"hlig", *b"kern", *b"tnum", *b"pnum",
+        *b"lnum", *b"onum", *b"zero", *b"frac", *b"afrc", *b"ordn", *b"sups", *b"subs",
+        *b"smcp", *b"c2sc", *b"case", *b"salt", *b"swsh", *b"cpsp", *b"ss01", *b"ss02",
+        *b"ss03", *b"ss04", *b"ss05", *b"ss06", *b"ss07", *b"ss08", *b"cv01", *b"cv02",
+    ];
+
+    /// Ligados por padrão, como no Chrome para texto latino (além dos
+    /// obrigatórios `ccmp`, `locl`, `rlig`, que não se desligam).
+    pub const DEFAULT: u32 = LIGA | CLIG | CALT | KERN;
+
+    /// Ligaduras opcionais, desligadas quando `letter-spacing` ≠ 0.
+    pub const OPTIONAL_LIGATURES: u32 = LIGA | CLIG | DLIG | HLIG;
+
+    /// Bit de uma tag conhecida.
+    pub fn bit(tag: &[u8; 4]) -> Option<u32> {
+        TAGS.iter().position(|t| t == tag).map(|i| 1 << i)
+    }
+}
+
+/// Recursos de fonte computados, compactos (12 bytes, `Copy`): o comum fica
+/// num conjunto de bits; o raro, num id da tabela de [`font_settings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FontFeatures {
+    /// Bits de [`feature`] ligados (já com padrões e propriedades aplicados).
+    pub mask: u32,
+    /// Lista `(tag, valor)` de recursos fora de [`feature::TAGS`] ou com
+    /// valor > 1, aplicados depois da máscara (0 = nenhuma).
+    pub extra: u16,
+    /// `font-variation-settings`: lista `(eixo, valor)` (0 = `normal`).
+    pub variations: u16,
+    /// Bits `NO_*` abaixo.
+    pub flags: u8,
+}
+
+impl FontFeatures {
+    /// `font-optical-sizing: none`.
+    pub const NO_OPTICAL_SIZING: u8 = 1;
+    /// `font-synthesis` sem `weight`: nada de negrito sintético.
+    pub const NO_SYNTH_WEIGHT: u8 = 2;
+    /// `font-synthesis` sem `style`: nada de itálico sintético.
+    pub const NO_SYNTH_STYLE: u8 = 4;
+
+    pub const DEFAULT: FontFeatures = FontFeatures {
+        mask: feature::DEFAULT,
+        extra: 0,
+        variations: 0,
+        flags: 0,
+    };
+
+    pub fn has(&self, bit: u32) -> bool {
+        self.mask & bit != 0
+    }
+}
+
+impl Default for FontFeatures {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Tabela global (de todas as threads) das listas raras de
+/// `font-feature-settings` e `font-variation-settings`, com ids estáveis e
+/// sem repetição. Limitada: cheia, novas listas viram 0 (ignoradas).
+pub mod font_settings {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    /// `(tag, valor)` em ordem; para recursos, o valor é inteiro.
+    pub type List = Arc<[([u8; 4], f32)]>;
+
+    const MAX: usize = 4096;
+
+    fn table() -> &'static Mutex<Vec<List>> {
+        static T: OnceLock<Mutex<Vec<List>>> = OnceLock::new();
+        T.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    /// Id da lista (1..); 0 para lista vazia ou tabela cheia.
+    pub fn intern(list: &[([u8; 4], f32)]) -> u16 {
+        if list.is_empty() {
+            return 0;
+        }
+        let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = t.iter().position(|l| &l[..] == list) {
+            return i as u16 + 1;
+        }
+        if t.len() >= MAX {
+            return 0;
+        }
+        t.push(Arc::from(list));
+        t.len() as u16
+    }
+
+    pub fn get(id: u16) -> Option<List> {
+        if id == 0 {
+            return None;
+        }
+        let t = table().lock().unwrap_or_else(|e| e.into_inner());
+        t.get(id as usize - 1).cloned()
+    }
 }
 
 impl FontSpec {
@@ -439,6 +582,7 @@ impl FontSpec {
             weight: 400,
             families: [0; 4],
             letter_spacing: 0.0,
+            features: FontFeatures::DEFAULT,
         }
     }
 

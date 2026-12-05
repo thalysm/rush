@@ -471,7 +471,10 @@ mod tests {
         assert_eq!(number_to_string(0.000001), "0.000001");
         assert_eq!(number_to_string(-1.5e-10), "-1.5e-10");
         assert_eq!(number_to_string(5e-324), "5e-324");
-        assert_eq!(number_to_string(1.7976931348623157e308), "1.7976931348623157e+308");
+        assert_eq!(
+            number_to_string(1.7976931348623157e308),
+            "1.7976931348623157e+308"
+        );
         assert_eq!(number_to_string(-0.0), "0");
         assert_eq!(number_to_radix(255.0, 16), "ff");
         assert_eq!(number_to_radix(-10.0, 2), "-1010");
