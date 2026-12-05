@@ -1,0 +1,10 @@
+[package]
+name = "rush-html"
+description = "Tokenizador e construtor de árvore HTML do motor Rush"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rush-dom.workspace = true

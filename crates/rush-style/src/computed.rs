@@ -1,0 +1,571 @@
+//! Estilo computado: o resultado da cascata para um elemento.
+
+use std::sync::Arc;
+
+pub use rush_gfx::{Affine, Filter, Shadow};
+use rush_gfx::{Color, FontSpec};
+
+/// Comprimento ainda dependente do bloco contêiner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Len {
+    Auto,
+    Px(f32),
+    Pct(f32),
+    /// `calc()` linear: px + porcentagem.
+    Calc(f32, f32),
+    /// `fit-content`, `max-content`, `min-content`: encolhe até o conteúdo.
+    Fit,
+}
+
+impl Len {
+    pub fn resolve(self, base: f32) -> Option<f32> {
+        match self {
+            Len::Auto | Len::Fit => None,
+            Len::Px(v) => Some(v),
+            Len::Pct(p) => Some(base * p / 100.0),
+            Len::Calc(px, p) => Some(px + base * p / 100.0),
+        }
+    }
+
+    pub fn or_zero(self, base: f32) -> f32 {
+        self.resolve(base).unwrap_or(0.0)
+    }
+
+    pub fn is_auto(self) -> bool {
+        matches!(self, Len::Auto)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Display {
+    None,
+    Inline,
+    Block,
+    InlineBlock,
+    ListItem,
+    Table,
+    TableRowGroup,
+    TableRow,
+    TableCell,
+    Flex,
+    InlineFlex,
+    Grid,
+    InlineGrid,
+    /// A caixa some; os filhos participam do layout do pai.
+    Contents,
+}
+
+impl Display {
+    pub fn is_block_level(self) -> bool {
+        matches!(
+            self,
+            Display::Block
+                | Display::ListItem
+                | Display::Table
+                | Display::TableRowGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::Flex
+                | Display::Grid
+        )
+    }
+
+    pub fn is_flex(self) -> bool {
+        matches!(self, Display::Flex | Display::InlineFlex)
+    }
+
+    pub fn is_grid(self) -> bool {
+        matches!(self, Display::Grid | Display::InlineGrid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Right,
+    Center,
+    /// `-webkit-center` (de `<center>` e `align=center`): centraliza o texto
+    /// e também os blocos filhos de largura definida, como uma tabela.
+    BlockCenter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    NoWrap,
+    Pre,
+    PreWrap,
+    PreLine,
+}
+
+impl WhiteSpace {
+    pub fn collapses_spaces(self) -> bool {
+        matches!(
+            self,
+            WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine
+        )
+    }
+
+    pub fn keeps_newlines(self) -> bool {
+        matches!(
+            self,
+            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
+        )
+    }
+
+    pub fn wraps(self) -> bool {
+        !matches!(self, WhiteSpace::NoWrap | WhiteSpace::Pre)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextTransform {
+    None,
+    Upper,
+    Lower,
+    Capitalize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListStyle {
+    None,
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineHeight {
+    Normal,
+    Factor(f32),
+    Px(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Justify {
+    Start,
+    End,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+/// `align-items` / `align-self`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Stretch,
+    Start,
+    End,
+    Center,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectFit {
+    Fill,
+    Cover,
+    Contain,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BgSize {
+    Auto,
+    Cover,
+    Contain,
+}
+
+/// Degradê como declarado; o layout resolve contra o tamanho da caixa.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradSpec {
+    pub radial: bool,
+    /// Graus (linear). `to right` = 90.
+    pub angle: f32,
+    /// Para `to <canto>`: (dx, dy) em -1/1; o ângulo depende da caixa.
+    pub corner: Option<(f32, f32)>,
+    pub circle: bool,
+    /// Tamanho do radial: palavra-chave ou raios explícitos.
+    pub extent: RadialExtent,
+    /// Centro do radial, em frações da caixa.
+    pub at: (f32, f32),
+    /// Cor e posição (fração), se dada.
+    pub stops: Vec<(Color, Option<f32>)>,
+    pub repeating: bool,
+}
+
+/// `closest-side`, `farthest-corner`... ou raios dados (`50% 40%`, `200px`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RadialExtent {
+    ClosestSide,
+    ClosestCorner,
+    FarthestSide,
+    FarthestCorner,
+    Explicit(Len, Len),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BgImage {
+    Gradient(Arc<GradSpec>),
+    Url(Arc<str>),
+}
+
+/// Tamanho máximo de uma trilha de grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrackMax {
+    Px(f32),
+    Pct(f32),
+    Fr(f32),
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Track {
+    /// Mínimo em px; `None` = automático (conteúdo).
+    pub min: Option<f32>,
+    pub max: TrackMax,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridCols {
+    pub tracks: Vec<Track>,
+    /// `repeat(auto-fill | auto-fit, ...)`: as trilhas se repetem até encher.
+    pub auto_repeat: bool,
+}
+
+/// `grid-column`: início (1-based, negativo conta do fim, 0 = auto) e span.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GridPlace {
+    pub start: i16,
+    pub end: i16,
+    pub span: u16,
+}
+
+/// Uma função de `transform`. Translações podem ser em % da própria caixa;
+/// funções 3D já chegam achatadas para 2D.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransformFn {
+    Translate(Len, Len),
+    Scale(f32, f32),
+    /// Graus.
+    Rotate(f32),
+    /// Graus (x, y).
+    Skew(f32, f32),
+    Matrix(Affine),
+}
+
+impl TransformFn {
+    pub fn to_affine(self, w: f32, h: f32) -> Affine {
+        match self {
+            TransformFn::Translate(x, y) => Affine::translate(x.or_zero(w), y.or_zero(h)),
+            TransformFn::Scale(x, y) => Affine::scale(x, y),
+            TransformFn::Rotate(a) => Affine::rotate(a),
+            TransformFn::Skew(x, y) => Affine::skew(x, y),
+            TransformFn::Matrix(m) => m,
+        }
+    }
+}
+
+pub const UNDERLINE: u8 = 1;
+pub const LINE_THROUGH: u8 = 2;
+
+/// Índices dos lados em arrays de 4 posições.
+pub const TOP: usize = 0;
+pub const RIGHT: usize = 1;
+pub const BOTTOM: usize = 2;
+pub const LEFT: usize = 3;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputedStyle {
+    pub display: Display,
+    pub position: Position,
+    /// top, right, bottom, left.
+    pub inset: [Len; 4],
+    pub z_index: Option<i32>,
+    /// `isolation: isolate`: cria contexto de empilhamento.
+    pub isolate: bool,
+    pub opacity: f32,
+    /// Recorte por eixo (x, y): `overflow` diferente de `visible`.
+    pub overflow: [bool; 2],
+    /// Propriedade `translate`.
+    pub translate: [Len; 2],
+    /// Funções de `transform` (`None` = identidade).
+    pub transform: Option<Arc<[TransformFn]>>,
+    /// `transform-origin` (x, y).
+    pub transform_origin: [Len; 2],
+    /// Propriedade `scale` (x, y).
+    pub scale: [f32; 2],
+    /// Propriedade `rotate`, em graus.
+    pub rotate: f32,
+    /// `box-shadow`, já sem as sombras transparentes.
+    pub box_shadow: Option<Arc<[Shadow]>>,
+    /// `text-shadow` (herdada).
+    pub text_shadow: Option<Arc<[Shadow]>>,
+    pub filter: Option<Arc<[Filter]>>,
+    pub backdrop_filter: Option<Arc<[Filter]>>,
+    pub color: Color,
+    pub background: Color,
+    pub bg_layers: Option<Arc<[BgImage]>>,
+    pub bg_size: BgSize,
+    pub object_fit: ObjectFit,
+    pub aspect_ratio: Option<f32>,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub italic: bool,
+    pub mono: bool,
+    /// `font-family` como ids de `rush_gfx::family::id` (0 = fim).
+    pub families: [u32; 4],
+    /// `letter-spacing` em px (`normal` = 0).
+    pub letter_spacing: f32,
+    /// `text-wrap: balance`.
+    pub text_balance: bool,
+    pub line_height: LineHeight,
+    pub text_align: TextAlign,
+    pub decoration: u8,
+    pub white_space: WhiteSpace,
+    pub text_transform: TextTransform,
+    pub margin: [Len; 4],
+    pub padding: [Len; 4],
+    pub border_width: [f32; 4],
+    pub border_style: [bool; 4],
+    pub border_color: [Option<Color>; 4],
+    pub radius: Len,
+    pub width: Len,
+    pub height: Len,
+    pub min_width: Len,
+    pub max_width: Len,
+    pub min_height: Len,
+    pub max_height: Len,
+    pub border_box: bool,
+    pub list_style: ListStyle,
+    pub visible: bool,
+    pub flex_column: bool,
+    pub flex_reverse: bool,
+    pub flex_wrap: bool,
+    pub justify: Justify,
+    pub align_items: Align,
+    pub align_self: Option<Align>,
+    pub row_gap: f32,
+    pub col_gap: f32,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: Len,
+    pub order: i32,
+    pub grid_cols: Option<Arc<GridCols>>,
+    pub grid_col: GridPlace,
+}
+
+impl ComputedStyle {
+    pub fn initial() -> Self {
+        Self {
+            display: Display::Inline,
+            position: Position::Static,
+            inset: [Len::Auto; 4],
+            z_index: None,
+            isolate: false,
+            opacity: 1.0,
+            overflow: [false; 2],
+            translate: [Len::Px(0.0); 2],
+            transform: None,
+            transform_origin: [Len::Pct(50.0); 2],
+            scale: [1.0; 2],
+            rotate: 0.0,
+            box_shadow: None,
+            text_shadow: None,
+            filter: None,
+            backdrop_filter: None,
+            color: Color::BLACK,
+            background: Color::TRANSPARENT,
+            bg_layers: None,
+            bg_size: BgSize::Auto,
+            object_fit: ObjectFit::Fill,
+            aspect_ratio: None,
+            font_size: 16.0,
+            font_weight: 400,
+            italic: false,
+            mono: false,
+            families: [0; 4],
+            letter_spacing: 0.0,
+            text_balance: false,
+            line_height: LineHeight::Normal,
+            text_align: TextAlign::Left,
+            decoration: 0,
+            white_space: WhiteSpace::Normal,
+            text_transform: TextTransform::None,
+            margin: [Len::Px(0.0); 4],
+            padding: [Len::Px(0.0); 4],
+            border_width: [3.0; 4],
+            border_style: [false; 4],
+            border_color: [None; 4],
+            radius: Len::Px(0.0),
+            width: Len::Auto,
+            height: Len::Auto,
+            min_width: Len::Auto,
+            max_width: Len::Auto,
+            min_height: Len::Auto,
+            max_height: Len::Auto,
+            border_box: false,
+            list_style: ListStyle::Disc,
+            visible: true,
+            flex_column: false,
+            flex_reverse: false,
+            flex_wrap: false,
+            justify: Justify::Start,
+            align_items: Align::Stretch,
+            align_self: None,
+            row_gap: 0.0,
+            col_gap: 0.0,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: Len::Auto,
+            order: 0,
+            grid_cols: None,
+            grid_col: GridPlace::default(),
+        }
+    }
+
+    /// Estilo inicial com as propriedades herdadas copiadas do pai.
+    pub fn inherit_from(p: &ComputedStyle) -> Self {
+        Self {
+            color: p.color,
+            font_size: p.font_size,
+            font_weight: p.font_weight,
+            italic: p.italic,
+            mono: p.mono,
+            families: p.families,
+            letter_spacing: p.letter_spacing,
+            text_balance: p.text_balance,
+            line_height: p.line_height,
+            text_align: p.text_align,
+            decoration: p.decoration,
+            white_space: p.white_space,
+            text_transform: p.text_transform,
+            list_style: p.list_style,
+            visible: p.visible,
+            ..Self::initial()
+        }
+    }
+
+    pub fn font(&self) -> FontSpec {
+        FontSpec {
+            size: self.font_size,
+            bold: self.font_weight >= 600,
+            italic: self.italic,
+            mono: self.mono,
+            weight: self.font_weight,
+            families: self.families,
+            letter_spacing: self.letter_spacing,
+        }
+    }
+
+    /// Altura de linha em px; `normal` usa 1.2 × tamanho da fonte (o layout
+    /// troca pelas métricas reais da fonte quando as tem).
+    pub fn line_height_px(&self) -> f32 {
+        match self.line_height {
+            LineHeight::Normal => self.font_size * 1.2,
+            LineHeight::Factor(f) => self.font_size * f,
+            LineHeight::Px(px) => px,
+        }
+    }
+
+    pub fn border_colors(&self) -> [Color; 4] {
+        self.border_color.map(|c| c.unwrap_or(self.color))
+    }
+
+    pub fn has_border(&self) -> bool {
+        self.border_width.iter().any(|&w| w > 0.0)
+    }
+
+    pub fn is_out_of_flow(&self) -> bool {
+        matches!(self.position, Position::Absolute | Position::Fixed)
+    }
+
+    /// Cria bloco contêiner para descendentes `absolute`.
+    pub fn is_positioned(&self) -> bool {
+        self.position != Position::Static
+    }
+
+    /// Raio em px para uma caixa `w` × `h` (porcentagem do menor lado).
+    pub fn radius_px(&self, w: f32, h: f32) -> f32 {
+        let r = match self.radius {
+            Len::Pct(p) => w.min(h) * p / 100.0,
+            l => l.or_zero(w),
+        };
+        r.clamp(0.0, w.min(h) / 2.0)
+    }
+
+    /// Tem alguma transformação (`transform`, `translate`, `scale`, `rotate`)?
+    pub fn has_transform(&self) -> bool {
+        self.translate != [Len::Px(0.0); 2]
+            || self.transform.is_some()
+            || self.scale != [1.0; 2]
+            || self.rotate != 0.0
+    }
+
+    /// Matriz completa para uma border box `w` × `h`, relativa ao canto da
+    /// caixa: `T(origem) · translate · rotate · scale · transform · T(-origem)`.
+    pub fn transform_matrix(&self, w: f32, h: f32) -> Affine {
+        let (ox, oy) = (
+            self.transform_origin[0].or_zero(w),
+            self.transform_origin[1].or_zero(h),
+        );
+        let mut m = Affine::translate(
+            ox + self.translate[0].or_zero(w),
+            oy + self.translate[1].or_zero(h),
+        );
+        if self.rotate != 0.0 {
+            m = m.then(&Affine::rotate(self.rotate));
+        }
+        if self.scale != [1.0; 2] {
+            m = m.then(&Affine::scale(self.scale[0], self.scale[1]));
+        }
+        for f in self.transform.iter().flat_map(|t| t.iter()) {
+            m = m.then(&f.to_affine(w, h));
+        }
+        m.then(&Affine::translate(-ox, -oy))
+    }
+
+    /// `filter` ou `backdrop-filter` ativos.
+    pub fn has_filter(&self) -> bool {
+        self.filter.is_some() || self.backdrop_filter.is_some()
+    }
+
+    /// Transformações e filtros viram bloco contêiner até de `fixed`.
+    pub fn contains_fixed(&self) -> bool {
+        self.has_transform() || self.filter.is_some() || self.backdrop_filter.is_some()
+    }
+
+    pub fn clips(&self) -> bool {
+        self.overflow[0] || self.overflow[1]
+    }
+
+    /// Ajustes finais após aplicar todas as declarações.
+    pub(crate) fn finalize(&mut self) {
+        for i in 0..4 {
+            if !self.border_style[i] {
+                self.border_width[i] = 0.0;
+            }
+        }
+        if self.is_out_of_flow() {
+            self.display = match self.display {
+                Display::Inline | Display::InlineBlock => Display::Block,
+                Display::InlineFlex => Display::Flex,
+                Display::InlineGrid => Display::Grid,
+                d => d,
+            };
+        }
+    }
+}

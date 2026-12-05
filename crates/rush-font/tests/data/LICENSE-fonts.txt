@@ -1,0 +1,5 @@
+geist-latin.woff2: subconjunto latino da fonte Geist (variável, wght 100..900),
+como servida pelo Google Fonts / next/font.
+Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font).
+Licenciada sob a SIL Open Font License, versão 1.1 (https://openfontlicense.org).
+Usada aqui só como dado de teste do decodificador WOFF2.

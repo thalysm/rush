@@ -1,0 +1,33 @@
+//! Motor JavaScript do Rush, escrito do zero (ver docs/adr/0004).
+//!
+//! Camadas:
+//! - [`lexer`], [`parser`], [`ast`]: ECMAScript 2024 completo → AST;
+//! - `compiler`: AST → bytecode compacto (`Op` de 8 bytes), com análise de
+//!   escopo (variáveis em registradores ou em ambientes no heap), TDZ e
+//!   compilação preguiçosa de funções internas;
+//! - `vm`: interpretador de pilha com frames num `Vec` (JS → JS não recursa
+//!   no Rust), caches inline de propriedade e exceções;
+//! - `heap`: arenas com alças `Copy`, shapes (classes ocultas) com
+//!   dicionário de reserva e coletor mark-sweep preciso;
+//! - `builtins`: biblioteca padrão.
+//!
+//! A API pública é o [`Runtime`].
+
+pub mod ast;
+mod builtins;
+mod bytecode;
+mod compiler;
+mod heap;
+pub mod lexer;
+mod numconv;
+pub mod parser;
+mod string;
+pub mod value;
+mod vm;
+
+pub use lexer::SyntaxError;
+pub use parser::{parse_module, parse_script};
+pub use value::{ObjRef, Value};
+pub use vm::{
+    CompileStats, ConsoleLevel, HeapStats, JsError, NativeFn, Root, Runtime, VALUE_SIZE,
+};

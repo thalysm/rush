@@ -1,0 +1,10 @@
+[package]
+name = "rush-paint"
+description = "Rasterizador por software do motor Rush (display list → pixels)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rush-gfx.workspace = true

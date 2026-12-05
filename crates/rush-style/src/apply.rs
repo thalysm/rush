@@ -1,0 +1,1951 @@
+//! Interpretação de declarações CSS em campos do estilo computado.
+
+use std::sync::Arc;
+
+use crate::computed::*;
+use rush_css::{parse_color, Value};
+use rush_gfx::Color;
+
+/// Contexto para resolver unidades relativas.
+#[derive(Clone, Copy, Debug)]
+pub struct LenCtx {
+    pub font_size: f32,
+    pub root_font: f32,
+    pub vw: f32,
+    pub vh: f32,
+}
+
+/// Combinação linear px + % usada para avaliar `calc()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lin {
+    px: f32,
+    pct: f32,
+}
+
+fn unit_px(n: f32, unit: &str, c: &LenCtx) -> Option<f32> {
+    Some(match unit {
+        "px" => n,
+        "em" => n * c.font_size,
+        "rem" => n * c.root_font,
+        "ex" | "ch" => n * c.font_size * 0.5,
+        "pt" => n * 4.0 / 3.0,
+        "pc" => n * 16.0,
+        "in" => n * 96.0,
+        "cm" => n * 96.0 / 2.54,
+        "mm" => n * 96.0 / 25.4,
+        "q" => n * 96.0 / 101.6,
+        "vw" => n * c.vw / 100.0,
+        "vh" => n * c.vh / 100.0,
+        "vmin" => n * c.vw.min(c.vh) / 100.0,
+        "vmax" => n * c.vw.max(c.vh) / 100.0,
+        "dvh" | "svh" | "lvh" => n * c.vh / 100.0,
+        "dvw" | "svw" | "lvw" => n * c.vw / 100.0,
+        _ => return None,
+    })
+}
+
+fn lin(v: &Value, c: &LenCtx) -> Option<Lin> {
+    match v {
+        Value::Number(n) => Some(Lin { px: *n, pct: 0.0 }),
+        Value::Dim(n, u) => Some(Lin {
+            px: unit_px(*n, u, c)?,
+            pct: 0.0,
+        }),
+        Value::Percent(p) => Some(Lin { px: 0.0, pct: *p }),
+        // Constantes de `calc()`; `infinity` aparece em `rounded-full`.
+        Value::Ident(i) => {
+            let px = match i.to_ascii_lowercase().as_str() {
+                "infinity" => 1e7,
+                "-infinity" => -1e7,
+                "pi" => std::f32::consts::PI,
+                "e" => std::f32::consts::E,
+                _ => return None,
+            };
+            Some(Lin { px, pct: 0.0 })
+        }
+        Value::Func(name, args) => match &**name {
+            "calc" | "" => calc(args, c),
+            "min" | "max" | "clamp" => minmax(name, args, c),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Avalia `a + b - c * 2 / 4` respeitando precedência de `*` e `/`.
+fn calc(args: &[Value], c: &LenCtx) -> Option<Lin> {
+    calc_by(args, &|v| lin(v, c))
+}
+
+/// `calc()` com folhas interpretadas por `leaf` (comprimentos, ângulos).
+fn calc_by(args: &[Value], leaf: &dyn Fn(&Value) -> Option<Lin>) -> Option<Lin> {
+    let mut total = Lin { px: 0.0, pct: 0.0 };
+    let mut sign = 1.0;
+    let mut i = 0;
+    while i < args.len() {
+        let mut term = leaf(&args[i])?;
+        i += 1;
+        while i + 1 < args.len() {
+            match &args[i] {
+                Value::Delim('*') => {
+                    let k = match &args[i + 1] {
+                        Value::Number(n) => *n,
+                        other => {
+                            // `2 * 10px`: o termo atual é o escalar.
+                            let l = leaf(other)?;
+                            let k = term.px;
+                            term = l;
+                            k
+                        }
+                    };
+                    term.px *= k;
+                    term.pct *= k;
+                }
+                Value::Slash => {
+                    let Value::Number(n) = &args[i + 1] else {
+                        return None;
+                    };
+                    if *n == 0.0 {
+                        return None;
+                    }
+                    term.px /= n;
+                    term.pct /= n;
+                }
+                _ => break,
+            }
+            i += 2;
+        }
+        total.px += sign * term.px;
+        total.pct += sign * term.pct;
+        match args.get(i) {
+            Some(Value::Delim('+')) => sign = 1.0,
+            Some(Value::Delim('-')) => sign = -1.0,
+            // `- 10px` pode ter sido lido como número negativo colado.
+            Some(Value::Number(_) | Value::Dim(..) | Value::Percent(_)) => {
+                sign = 1.0;
+                continue;
+            }
+            None => break,
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(total)
+}
+
+/// `min()`, `max()`, `clamp()`. Com unidades mistas, prefere o termo em px
+/// (aproximação: `min(100%, 1200px)` vira 1200px).
+fn minmax(name: &str, args: &[Value], c: &LenCtx) -> Option<Lin> {
+    let parts: Vec<Lin> = args
+        .split(|v| *v == Value::Comma)
+        .map(|p| {
+            if p.len() == 1 {
+                lin(&p[0], c)
+            } else {
+                calc(p, c)
+            }
+        })
+        .collect::<Option<_>>()?;
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.iter().all(|l| l.pct == 0.0) {
+        let px = parts.iter().map(|l| l.px);
+        let v = match name {
+            "min" => px.fold(f32::INFINITY, f32::min),
+            "max" => px.fold(f32::NEG_INFINITY, f32::max),
+            _ => {
+                let v: Vec<f32> = px.collect();
+                if v.len() != 3 {
+                    return None;
+                }
+                v[1].clamp(v[0], v[2].max(v[0]))
+            }
+        };
+        return Some(Lin { px: v, pct: 0.0 });
+    }
+    if name == "clamp" && parts.len() == 3 {
+        return Some(parts[1]);
+    }
+    parts
+        .iter()
+        .copied()
+        .find(|l| l.pct == 0.0)
+        .or(parts.first().copied())
+}
+
+pub fn length(v: &Value, c: &LenCtx) -> Option<Len> {
+    if let Some(k) = v.ident() {
+        match k.to_ascii_lowercase().as_str() {
+            "auto" => return Some(Len::Auto),
+            "fit-content"
+            | "max-content"
+            | "min-content"
+            | "-webkit-fit-content"
+            | "-moz-fit-content"
+            | "-webkit-max-content" => return Some(Len::Fit),
+            _ => {}
+        }
+    }
+    let l = lin(v, c)?;
+    Some(if l.pct == 0.0 {
+        Len::Px(l.px)
+    } else if l.px == 0.0 {
+        Len::Pct(l.pct)
+    } else {
+        Len::Calc(l.px, l.pct)
+    })
+}
+
+fn px(v: &Value, c: &LenCtx) -> Option<f32> {
+    match length(v, c)? {
+        Len::Px(p) => Some(p),
+        _ => None,
+    }
+}
+
+/// Expande 1–4 valores para topo, direita, base, esquerda.
+fn four<T: Copy>(vals: &[T]) -> Option<[T; 4]> {
+    Some(match *vals {
+        [a] => [a, a, a, a],
+        [a, b] => [a, b, a, b],
+        [a, b, c] => [a, b, c, b],
+        [a, b, c, d] => [a, b, c, d],
+        _ => return None,
+    })
+}
+
+fn border_width_kw(v: &Value, c: &LenCtx) -> Option<f32> {
+    match v.ident() {
+        Some("thin") => Some(1.0),
+        Some("medium") => Some(3.0),
+        Some("thick") => Some(5.0),
+        _ => px(v, c).filter(|w| *w >= 0.0),
+    }
+}
+
+fn border_style_kw(v: &Value) -> Option<bool> {
+    match v.ident()?.to_ascii_lowercase().as_str() {
+        "none" | "hidden" => Some(false),
+        "solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset" => {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+fn color_or_current(v: &Value, s: &ComputedStyle) -> Option<Color> {
+    if v.is_ident("currentcolor") {
+        return Some(s.color);
+    }
+    parse_color(v)
+}
+
+/// Lê `border: 1px solid red` (qualquer ordem).
+fn border_shorthand(vals: &[Value], c: &LenCtx) -> Option<(f32, bool, Option<Color>)> {
+    let mut width = None;
+    let mut style = None;
+    let mut color = None;
+    for v in vals {
+        if let Some(st) = border_style_kw(v) {
+            style = Some(st);
+        } else if let Some(w) = border_width_kw(v, c) {
+            width = Some(w);
+        } else if v.is_ident("currentcolor") {
+            color = None;
+        } else {
+            color = Some(parse_color(v)?);
+        }
+    }
+    Some((width.unwrap_or(3.0), style.unwrap_or(false), color))
+}
+
+fn side_index(name: &str) -> Option<usize> {
+    Some(match name {
+        "top" => TOP,
+        "right" => RIGHT,
+        "bottom" => BOTTOM,
+        "left" => LEFT,
+        _ => return None,
+    })
+}
+
+fn font_size_kw(v: &Value, parent: f32) -> Option<f32> {
+    Some(match v.ident()? {
+        "xx-small" => 9.0,
+        "x-small" => 10.0,
+        "small" => 13.0,
+        "medium" => 16.0,
+        "large" => 18.0,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        "xxx-large" => 48.0,
+        "smaller" => parent * 0.833,
+        "larger" => parent * 1.2,
+        _ => return None,
+    })
+}
+
+fn font_size(v: &Value, c: &LenCtx) -> Option<f32> {
+    if let Some(s) = font_size_kw(v, c.font_size) {
+        return Some(s);
+    }
+    match length(v, c)? {
+        Len::Px(p) if p >= 0.0 => Some(p),
+        Len::Pct(p) => Some(c.font_size * p / 100.0),
+        Len::Calc(px, p) => Some(px + c.font_size * p / 100.0),
+        _ => None,
+    }
+}
+
+fn font_weight(v: &Value, parent: u16) -> Option<u16> {
+    match v {
+        Value::Number(n) if (1.0..=1000.0).contains(n) => Some(*n as u16),
+        Value::Ident(i) => Some(match i.to_ascii_lowercase().as_str() {
+            "normal" => 400,
+            "bold" => 700,
+            "bolder" => (parent + 300).min(900),
+            "lighter" => parent.saturating_sub(300).max(100),
+            _ => return None,
+        }),
+        _ => None,
+    }
+}
+
+/// Nomes de `font-family` separados por vírgula: identificadores
+/// consecutivos formam um nome (`Segoe UI`), strings valem inteiras.
+fn family_names(vals: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for v in vals {
+        match v {
+            Value::Ident(s) => {
+                if !cur.is_empty() {
+                    cur.push(' ');
+                }
+                cur.push_str(s);
+            }
+            Value::Str(s) => cur.push_str(s),
+            Value::Comma if !cur.is_empty() => out.push(std::mem::take(&mut cur)),
+            _ => {}
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Aplica `font-family`: lista de ids e o indicador `mono`.
+fn apply_family(s: &mut ComputedStyle, vals: &[Value]) -> bool {
+    let names = family_names(vals);
+    if names.is_empty() {
+        return false;
+    }
+    let mut ids = [0u32; 4];
+    for (slot, n) in ids.iter_mut().zip(names.iter()) {
+        *slot = rush_gfx::family::id(n);
+    }
+    let mono_words = ["mono", "courier", "consolas", "menlo", "monaco", "code"];
+    s.mono = names.iter().take(3).any(|f| {
+        let f = f.to_ascii_lowercase();
+        mono_words.iter().any(|m| f.contains(m))
+    });
+    s.families = ids;
+    true
+}
+
+/// Número puro, inclusive `calc(1.75 / 1.25)` (sem unidades).
+fn unitless(v: &Value) -> Option<f32> {
+    fn pure(vals: &[Value]) -> bool {
+        vals.iter().all(|v| match v {
+            Value::Number(_) | Value::Slash | Value::Delim(_) => true,
+            Value::Func(n, a) => &**n == "calc" && pure(a),
+            _ => false,
+        })
+    }
+    match v {
+        Value::Number(n) => Some(*n),
+        Value::Func(n, a) if &**n == "calc" && pure(a) => {
+            let c = LenCtx {
+                font_size: 0.0,
+                root_font: 0.0,
+                vw: 0.0,
+                vh: 0.0,
+            };
+            calc(a, &c).map(|l| l.px)
+        }
+        _ => None,
+    }
+}
+
+fn line_height(v: &Value, c: &LenCtx) -> Option<LineHeight> {
+    if let Some(n) = unitless(v) {
+        return Some(LineHeight::Factor(n));
+    }
+    Some(match v {
+        Value::Ident(i) if i.eq_ignore_ascii_case("normal") => LineHeight::Normal,
+        Value::Percent(p) => LineHeight::Px(c.font_size * p / 100.0),
+        other => match length(other, c)? {
+            Len::Px(p) => LineHeight::Px(p),
+            _ => return None,
+        },
+    })
+}
+
+fn list_style_kw(s: &str) -> Option<ListStyle> {
+    Some(match s {
+        "none" => ListStyle::None,
+        "disc" => ListStyle::Disc,
+        "circle" => ListStyle::Circle,
+        "square" => ListStyle::Square,
+        "decimal" | "decimal-leading-zero" => ListStyle::Decimal,
+        "lower-alpha" | "lower-latin" => ListStyle::LowerAlpha,
+        "upper-alpha" | "upper-latin" => ListStyle::UpperAlpha,
+        "lower-roman" => ListStyle::LowerRoman,
+        "upper-roman" => ListStyle::UpperRoman,
+        _ => return None,
+    })
+}
+
+fn align_kw(k: &str) -> Option<Align> {
+    Some(match k {
+        "stretch" | "normal" => Align::Stretch,
+        "flex-start" | "start" | "self-start" | "baseline" | "first" | "left" => Align::Start,
+        "flex-end" | "end" | "self-end" | "last" | "right" => Align::End,
+        "center" => Align::Center,
+        _ => return None,
+    })
+}
+
+fn justify_kw(k: &str) -> Option<Justify> {
+    Some(match k {
+        "flex-start" | "start" | "left" | "normal" | "stretch" => Justify::Start,
+        "flex-end" | "end" | "right" => Justify::End,
+        "center" => Justify::Center,
+        "space-between" => Justify::SpaceBetween,
+        "space-around" => Justify::SpaceAround,
+        "space-evenly" => Justify::SpaceEvenly,
+        _ => return None,
+    })
+}
+
+/// A última palavra-chave da lista (`safe center` → `center`).
+fn last_kw(vals: &[Value]) -> Option<String> {
+    vals.iter()
+        .rev()
+        .find_map(|v| v.ident())
+        .map(|k| k.to_ascii_lowercase())
+}
+
+fn angle_deg(v: &Value) -> Option<f32> {
+    match v {
+        Value::Dim(n, u) => Some(match &**u {
+            "deg" => *n,
+            "turn" => n * 360.0,
+            "rad" => n.to_degrees(),
+            "grad" => n * 0.9,
+            _ => return None,
+        }),
+        Value::Number(n) if *n == 0.0 => Some(0.0),
+        _ => None,
+    }
+}
+
+/// Posição (`at top left`, `50% 0%`) em frações da caixa.
+fn position_frac(vals: &[&Value]) -> (f32, f32) {
+    let mut x = None;
+    let mut y = None;
+    for v in vals {
+        match v {
+            Value::Ident(k) => match k.to_ascii_lowercase().as_str() {
+                "left" => x = Some(0.0),
+                "right" => x = Some(1.0),
+                "top" => y = Some(0.0),
+                "bottom" => y = Some(1.0),
+                _ => {}
+            },
+            Value::Percent(p) if x.is_none() => x = Some(p / 100.0),
+            Value::Percent(p) => y = Some(p / 100.0),
+            _ => {}
+        }
+    }
+    (x.unwrap_or(0.5), y.unwrap_or(0.5))
+}
+
+/// `linear-gradient(...)` / `radial-gradient(...)`.
+fn gradient(name: &str, args: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option<GradSpec> {
+    let name = name.trim_start_matches("-webkit-");
+    let radial = name.contains("radial");
+    if !radial && !name.contains("linear") {
+        return None;
+    }
+    let mut spec = GradSpec {
+        radial,
+        angle: 180.0,
+        corner: None,
+        circle: false,
+        extent: RadialExtent::FarthestCorner,
+        at: (0.5, 0.5),
+        stops: Vec::new(),
+        repeating: name.starts_with("repeating"),
+    };
+    let color = |v: &Value| {
+        if v.is_ident("currentcolor") {
+            Some(s.color)
+        } else {
+            parse_color(v)
+        }
+    };
+    for (i, part) in args.split(|v| *v == Value::Comma).enumerate() {
+        // `in oklab`, `in oklch longer hue`: o espaço de interpolação é ignorado.
+        let end = part
+            .iter()
+            .position(|v| v.is_ident("in"))
+            .unwrap_or(part.len());
+        let part: Vec<&Value> = part[..end].iter().collect();
+        let Some(&first) = part.first() else { continue };
+        if let Some(c) = color(first) {
+            let mut positions = part[1..].iter().filter_map(|v| match v {
+                Value::Percent(p) => Some(Some(p / 100.0)),
+                Value::Number(n) if *n == 0.0 => Some(Some(0.0)),
+                Value::Dim(..) | Value::Func(..) => Some(None),
+                _ => None,
+            });
+            spec.stops.push((c, positions.next().flatten()));
+            if let Some(Some(second)) = positions.next() {
+                spec.stops.push((c, Some(second)));
+            }
+            continue;
+        }
+        if i > 0 {
+            // Dica de cor (`, 30%,`) ou valor desconhecido: ignora.
+            continue;
+        }
+        if radial {
+            spec.circle = part.iter().any(|v| v.is_ident("circle"));
+            let at = part.iter().position(|v| v.is_ident("at"));
+            if let Some(k) = at {
+                spec.at = position_frac(&part[k + 1..]);
+            }
+            let mut sizes = Vec::new();
+            for v in &part[..at.unwrap_or(part.len())] {
+                match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
+                    Some("closest-side") => spec.extent = RadialExtent::ClosestSide,
+                    Some("closest-corner") => spec.extent = RadialExtent::ClosestCorner,
+                    Some("farthest-side") => spec.extent = RadialExtent::FarthestSide,
+                    Some("farthest-corner") => spec.extent = RadialExtent::FarthestCorner,
+                    Some(_) => {}
+                    None => {
+                        if let Some(l) = length(v, c).filter(|l| !matches!(l, Len::Auto | Len::Fit))
+                        {
+                            sizes.push(l);
+                        }
+                    }
+                }
+            }
+            match sizes[..] {
+                [r] => {
+                    spec.extent = RadialExtent::Explicit(r, r);
+                    spec.circle = true;
+                }
+                [rx, ry, ..] => spec.extent = RadialExtent::Explicit(rx, ry),
+                _ => {}
+            }
+        } else if let Some(a) = angle_deg(first) {
+            spec.angle = a;
+        } else if first.is_ident("to") {
+            let (mut dx, mut dy) = (0.0f32, 0.0f32);
+            for v in &part[1..] {
+                match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
+                    Some("left") => dx = -1.0,
+                    Some("right") => dx = 1.0,
+                    Some("top") => dy = -1.0,
+                    Some("bottom") => dy = 1.0,
+                    _ => {}
+                }
+            }
+            if dx != 0.0 && dy != 0.0 {
+                spec.corner = Some((dx, dy));
+            } else {
+                spec.angle = dy.atan2(dx).to_degrees() + 90.0;
+            }
+        }
+    }
+    (!spec.stops.is_empty()).then_some(spec)
+}
+
+/// Camadas de `background` / `background-image`, a cor e o `background-size`.
+fn bg_layers(
+    vals: &[Value],
+    s: &ComputedStyle,
+    c: &LenCtx,
+) -> (Vec<BgImage>, Option<Color>, Option<BgSize>) {
+    let mut layers = Vec::new();
+    let mut color = None;
+    let mut size = None;
+    for layer in vals.split(|v| *v == Value::Comma) {
+        for v in layer {
+            match v {
+                Value::Func(f, args) if f.contains("gradient") => {
+                    if let Some(g) = gradient(f, args, s, c) {
+                        layers.push(BgImage::Gradient(Arc::new(g)));
+                    }
+                }
+                Value::Url(u) => layers.push(BgImage::Url(Arc::from(&**u))),
+                Value::Func(f, args) if f.eq_ignore_ascii_case("url") => {
+                    if let Some(Value::Str(u)) = args.first() {
+                        layers.push(BgImage::Url(Arc::from(&**u)));
+                    }
+                }
+                Value::Ident(k) if k.eq_ignore_ascii_case("cover") => size = Some(BgSize::Cover),
+                Value::Ident(k) if k.eq_ignore_ascii_case("contain") => {
+                    size = Some(BgSize::Contain)
+                }
+                other => {
+                    if let Some(c) = color_or_current(other, s) {
+                        color = Some(c);
+                    }
+                }
+            }
+        }
+    }
+    (layers, color, size)
+}
+
+fn track(v: &Value, c: &LenCtx) -> Option<Track> {
+    let auto = Track {
+        min: None,
+        max: TrackMax::Auto,
+    };
+    Some(match v {
+        Value::Dim(n, u) if &**u == "fr" => Track {
+            min: None,
+            max: TrackMax::Fr(*n),
+        },
+        Value::Ident(_) => auto,
+        Value::Percent(p) => Track {
+            min: None,
+            max: TrackMax::Pct(*p),
+        },
+        Value::Func(f, args) if &**f == "minmax" => {
+            let mut parts = args.split(|v| *v == Value::Comma);
+            let a = parts.next()?.first()?;
+            let b = track(parts.next()?.first()?, c)?;
+            Track {
+                min: match length(a, c) {
+                    Some(Len::Px(p)) => Some(p),
+                    _ => None,
+                },
+                max: b.max,
+            }
+        }
+        Value::Func(f, _) if &**f == "fit-content" => auto,
+        other => match length(other, c)? {
+            Len::Px(p) => Track {
+                min: Some(p),
+                max: TrackMax::Px(p),
+            },
+            Len::Pct(p) => Track {
+                min: None,
+                max: TrackMax::Pct(p),
+            },
+            _ => auto,
+        },
+    })
+}
+
+/// `grid-template-columns`. `Some(None)` = `none`.
+fn grid_cols(vals: &[Value], c: &LenCtx) -> Option<Option<GridCols>> {
+    if vals
+        .first()
+        .is_some_and(|v| v.is_ident("none") || v.is_ident("subgrid"))
+    {
+        return Some(None);
+    }
+    let mut tracks = Vec::new();
+    let mut auto_repeat = false;
+    let mut in_names = false;
+    for v in vals {
+        match v {
+            Value::Delim('[') => in_names = true,
+            Value::Delim(']') => in_names = false,
+            _ if in_names => {}
+            Value::Func(f, args) if &**f == "repeat" => {
+                let mut parts = args.splitn(2, |v| *v == Value::Comma);
+                let count = parts.next()?.first()?;
+                let body: Vec<Track> = parts
+                    .next()?
+                    .iter()
+                    .filter(|v| !matches!(v, Value::Delim(_)))
+                    .map(|v| track(v, c))
+                    .collect::<Option<_>>()?;
+                match count {
+                    Value::Number(n) => {
+                        for _ in 0..(*n as usize).clamp(1, 64) {
+                            tracks.extend_from_slice(&body);
+                        }
+                    }
+                    _ => {
+                        // auto-fill / auto-fit: só a parte repetida importa.
+                        tracks = body;
+                        auto_repeat = true;
+                        break;
+                    }
+                }
+            }
+            other => tracks.push(track(other, c)?),
+        }
+    }
+    if tracks.is_empty() {
+        return None;
+    }
+    Some(Some(GridCols {
+        tracks,
+        auto_repeat,
+    }))
+}
+
+/// Uma ponta de `grid-column`: linha (`3`, `-1`) ou `span N`.
+fn grid_line(vals: &[Value]) -> Option<(i16, u16)> {
+    let mut span = false;
+    let mut n = None;
+    for v in vals {
+        match v {
+            Value::Ident(k) if k.eq_ignore_ascii_case("span") => span = true,
+            Value::Ident(k) if k.eq_ignore_ascii_case("auto") => {}
+            Value::Number(x) => n = Some(*x as i32),
+            _ => return None,
+        }
+    }
+    Some(match (span, n) {
+        (true, n) => (0, n.unwrap_or(1).clamp(1, 64) as u16),
+        (false, Some(n)) => (n.clamp(-64, 64) as i16, 0),
+        (false, None) => (0, 0),
+    })
+}
+
+// ------------------------------------------------------ efeitos visuais
+
+/// Ângulo em graus, inclusive `calc(45deg * -1)` (Tailwind v4).
+fn angle(v: &Value) -> Option<f32> {
+    fn leaf(v: &Value) -> Option<Lin> {
+        match v {
+            Value::Number(n) => Some(Lin { px: *n, pct: 0.0 }),
+            Value::Func(f, a) if &**f == "calc" || f.is_empty() => calc_by(a, &leaf),
+            other => angle_deg(other).map(|d| Lin { px: d, pct: 0.0 }),
+        }
+    }
+    match v {
+        Value::Func(f, a) if &**f == "calc" => calc_by(a, &leaf).map(|l| l.px),
+        other => angle_deg(other),
+    }
+}
+
+/// Fator (`1.5`, `150%`, `calc(105% * -1)`).
+fn factor(v: &Value, c: &LenCtx) -> Option<f32> {
+    match v {
+        Value::Number(n) => Some(*n),
+        Value::Percent(p) => Some(p / 100.0),
+        Value::Func(..) => {
+            let l = lin(v, c)?;
+            Some(if l.pct != 0.0 { l.pct / 100.0 } else { l.px })
+        }
+        _ => None,
+    }
+}
+
+/// Uma sombra (`inset? <x> <y> <blur>? <spread>? <cor>?`, em qualquer ordem
+/// entre comprimentos, cor e `inset`).
+fn shadow(part: &[Value], s: &ComputedStyle, c: &LenCtx, box_shadow: bool) -> Option<Shadow> {
+    let mut lens = Vec::with_capacity(4);
+    let mut color = None;
+    let mut inset = false;
+    for v in part {
+        if box_shadow && v.is_ident("inset") {
+            inset = true;
+        } else if let Some(Len::Px(p)) = length(v, c) {
+            lens.push(p);
+        } else {
+            color = Some(color_or_current(v, s)?);
+        }
+    }
+    let max = if box_shadow { 4 } else { 3 };
+    if lens.len() < 2 || lens.len() > max {
+        return None;
+    }
+    Some(Shadow {
+        x: lens[0],
+        y: lens[1],
+        blur: lens.get(2).copied().unwrap_or(0.0).max(0.0),
+        spread: lens.get(3).copied().unwrap_or(0.0),
+        color: color.unwrap_or(s.color),
+        inset,
+    })
+}
+
+/// Lista de sombras separadas por vírgula. Sombras transparentes (como os
+/// `0 0 #0000` que o Tailwind usa de enchimento) são descartadas: não
+/// custam nada na pintura. `Some(None)` = nenhuma sombra visível.
+fn shadow_list(
+    vals: &[Value],
+    s: &ComputedStyle,
+    c: &LenCtx,
+    box_shadow: bool,
+) -> Option<Option<Arc<[Shadow]>>> {
+    if vals.len() == 1 && vals[0].is_ident("none") {
+        return Some(None);
+    }
+    let mut out = Vec::new();
+    for part in vals.split(|v| *v == Value::Comma) {
+        if part.is_empty() {
+            continue;
+        }
+        let sh = shadow(part, s, c, box_shadow)?;
+        if !sh.color.is_transparent() {
+            out.push(sh);
+        }
+    }
+    Some((!out.is_empty()).then(|| Arc::from(out)))
+}
+
+/// `filter` / `backdrop-filter`. Funções neutras (`blur(0)`,
+/// `brightness(1)`) são descartadas para não criar camadas à toa.
+fn filter_list(vals: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option<Option<Arc<[Filter]>>> {
+    if vals.len() == 1 && vals[0].is_ident("none") {
+        return Some(None);
+    }
+    let mut out = Vec::new();
+    for v in vals {
+        let (name, args) = match v {
+            Value::Func(f, a) => (f.to_ascii_lowercase(), a),
+            // `url(#filtro)` de SVG: sem suporte, ignorado.
+            Value::Url(_) => continue,
+            _ => return None,
+        };
+        let amount = |def: f32| -> Option<f32> {
+            match args.first() {
+                None => Some(def),
+                Some(a) => factor(a, c).filter(|v| *v >= 0.0),
+            }
+        };
+        let f = match name.as_str() {
+            "blur" => {
+                let r = match args.first() {
+                    None => 0.0,
+                    Some(a) => match length(a, c)? {
+                        Len::Px(p) if p >= 0.0 => p,
+                        _ => return None,
+                    },
+                };
+                (r > 0.0).then_some(Filter::Blur(r))
+            }
+            "drop-shadow" => {
+                let sh = shadow(args, s, c, false)?;
+                (!sh.color.is_transparent()).then_some(Filter::DropShadow(sh))
+            }
+            "brightness" => {
+                let a = amount(1.0)?;
+                (a != 1.0).then_some(Filter::Brightness(a))
+            }
+            "contrast" => {
+                let a = amount(1.0)?;
+                (a != 1.0).then_some(Filter::Contrast(a))
+            }
+            "saturate" => {
+                let a = amount(1.0)?;
+                (a != 1.0).then_some(Filter::Saturate(a))
+            }
+            "grayscale" => {
+                let a = amount(1.0)?;
+                (a > 0.0).then_some(Filter::Grayscale(a.min(1.0)))
+            }
+            "sepia" => {
+                let a = amount(1.0)?;
+                (a > 0.0).then_some(Filter::Sepia(a.min(1.0)))
+            }
+            "invert" => {
+                let a = amount(1.0)?;
+                (a > 0.0).then_some(Filter::Invert(a.min(1.0)))
+            }
+            "opacity" => {
+                let a = amount(1.0)?;
+                (a < 1.0).then_some(Filter::Opacity(a))
+            }
+            "hue-rotate" => {
+                let a = match args.first() {
+                    None => 0.0,
+                    Some(a) => angle(a)?,
+                };
+                (a % 360.0 != 0.0).then_some(Filter::HueRotate(a))
+            }
+            _ => return None,
+        };
+        out.extend(f);
+    }
+    Some((!out.is_empty()).then(|| Arc::from(out)))
+}
+
+/// `transform`. Funções 3D são achatadas (a parte x/y fica, `perspective`
+/// e rotações fora do plano são ignoradas) para não invalidar a declaração.
+/// Funções neutras são descartadas. `Some(None)` = identidade.
+fn transform_list(vals: &[Value], c: &LenCtx) -> Option<Option<Arc<[TransformFn]>>> {
+    if vals.len() == 1 && vals[0].is_ident("none") {
+        return Some(None);
+    }
+    let zero = Len::Px(0.0);
+    let mut out = Vec::new();
+    for v in vals {
+        let Value::Func(f, args) = v else {
+            return None;
+        };
+        let a: Vec<&Value> = args.iter().filter(|v| **v != Value::Comma).collect();
+        let len = |i: usize| -> Option<Len> {
+            match a.get(i) {
+                None => Some(zero),
+                Some(v) => length(v, c).filter(|l| !matches!(l, Len::Auto | Len::Fit)),
+            }
+        };
+        let num = |i: usize| a.get(i).and_then(|v| factor(v, c));
+        let ang = |i: usize| a.get(i).map_or(Some(0.0), |v| angle(v));
+        let t = match f.to_ascii_lowercase().as_str() {
+            "translate" | "translate3d" => TransformFn::Translate(len(0)?, len(1)?),
+            "translatex" => TransformFn::Translate(len(0)?, zero),
+            "translatey" => TransformFn::Translate(zero, len(0)?),
+            "translatez" | "perspective" | "rotatex" | "rotatey" => continue,
+            "scale" | "scale3d" => {
+                let x = num(0)?;
+                TransformFn::Scale(x, if a.len() > 1 { num(1)? } else { x })
+            }
+            "scalex" => TransformFn::Scale(num(0)?, 1.0),
+            "scaley" => TransformFn::Scale(1.0, num(0)?),
+            "scalez" => continue,
+            "rotate" | "rotatez" => TransformFn::Rotate(ang(0)?),
+            "rotate3d" => {
+                // Só a rotação em torno de z (0, 0, 1) é plana.
+                let (x, y, z) = (num(0)?, num(1)?, num(2)?);
+                if x != 0.0 || y != 0.0 || z == 0.0 {
+                    continue;
+                }
+                TransformFn::Rotate(ang(3)? * z.signum())
+            }
+            "skew" => TransformFn::Skew(ang(0)?, ang(1)?),
+            "skewx" => TransformFn::Skew(ang(0)?, 0.0),
+            "skewy" => TransformFn::Skew(0.0, ang(0)?),
+            "matrix" if a.len() == 6 => {
+                let m: Vec<f32> = (0..6).map(num).collect::<Option<_>>()?;
+                TransformFn::Matrix(Affine::new(m[0], m[1], m[2], m[3], m[4], m[5]))
+            }
+            "matrix3d" if a.len() == 16 => {
+                let m: Vec<f32> = (0..16).map(num).collect::<Option<_>>()?;
+                TransformFn::Matrix(Affine::new(m[0], m[1], m[4], m[5], m[12], m[13]))
+            }
+            _ => return None,
+        };
+        let neutral = match t {
+            TransformFn::Translate(x, y) => x == zero && y == zero,
+            TransformFn::Scale(x, y) => x == 1.0 && y == 1.0,
+            TransformFn::Rotate(r) => r == 0.0,
+            TransformFn::Skew(x, y) => x == 0.0 && y == 0.0,
+            TransformFn::Matrix(m) => m == Affine::IDENTITY,
+        };
+        if !neutral {
+            out.push(t);
+        }
+    }
+    Some((!out.is_empty()).then(|| Arc::from(out)))
+}
+
+/// `transform-origin: right top`, `50% 100%`, `10px 0 0`.
+fn transform_origin(vals: &[Value], c: &LenCtx) -> Option<[Len; 2]> {
+    let mut x = None;
+    let mut y = None;
+    let mut centers = 0;
+    for v in vals.iter().take(3) {
+        match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
+            Some("left") => x = Some(Len::Pct(0.0)),
+            Some("right") => x = Some(Len::Pct(100.0)),
+            Some("top") => y = Some(Len::Pct(0.0)),
+            Some("bottom") => y = Some(Len::Pct(100.0)),
+            Some("center") => centers += 1,
+            Some(_) => return None,
+            None => {
+                let l = length(v, c)?;
+                if x.is_none() && centers == 0 {
+                    x = Some(l);
+                } else if y.is_none() {
+                    y = Some(l);
+                }
+                // Terceiro valor (z): ignorado.
+            }
+        }
+    }
+    Some([x.unwrap_or(Len::Pct(50.0)), y.unwrap_or(Len::Pct(50.0))])
+}
+
+/// Aplica uma declaração já com `var()` resolvido. Retorna `false` se inválida.
+pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> bool {
+    let v0 = match vals.first() {
+        Some(v) => v,
+        None => return false,
+    };
+    let kw = v0.ident().map(|k| k.to_ascii_lowercase());
+    let kw = kw.as_deref().unwrap_or("");
+    macro_rules! set {
+        ($field:expr, $val:expr) => {
+            match $val {
+                Some(x) => {
+                    $field = x;
+                    true
+                }
+                None => false,
+            }
+        };
+    }
+    match name {
+        "display" => set!(
+            s.display,
+            match kw {
+                "none" => Some(Display::None),
+                "inline" => Some(Display::Inline),
+                "block" | "flow-root" | "run-in" => Some(Display::Block),
+                "grid" => Some(Display::Grid),
+                "inline-grid" => Some(Display::InlineGrid),
+                "inline-block" | "inline-table" => Some(Display::InlineBlock),
+                "list-item" => Some(Display::ListItem),
+                "table" => Some(Display::Table),
+                "table-row-group" | "table-header-group" | "table-footer-group" =>
+                    Some(Display::TableRowGroup),
+                "table-row" => Some(Display::TableRow),
+                "table-cell" => Some(Display::TableCell),
+                "table-caption" | "table-column" | "table-column-group" => Some(Display::Block),
+                "flex" => Some(Display::Flex),
+                "inline-flex" => Some(Display::InlineFlex),
+                "contents" => Some(Display::Contents),
+                _ => None,
+            }
+        ),
+        "position" => set!(
+            s.position,
+            match kw {
+                "static" => Some(Position::Static),
+                "relative" => Some(Position::Relative),
+                "absolute" => Some(Position::Absolute),
+                "fixed" => Some(Position::Fixed),
+                "sticky" | "-webkit-sticky" => Some(Position::Sticky),
+                _ => None,
+            }
+        ),
+        "top" => set!(s.inset[TOP], length(v0, c)),
+        "right" | "inset-inline-end" => set!(s.inset[RIGHT], length(v0, c)),
+        "bottom" => set!(s.inset[BOTTOM], length(v0, c)),
+        "left" | "inset-inline-start" => set!(s.inset[LEFT], length(v0, c)),
+        "inset" => {
+            let lens: Option<Vec<Len>> = vals.iter().map(|v| length(v, c)).collect();
+            set!(s.inset, lens.as_deref().and_then(four))
+        }
+        "inset-inline" | "inset-block" => {
+            let lens: Option<Vec<Len>> = vals.iter().map(|v| length(v, c)).collect();
+            let Some(l) = lens else { return false };
+            let (a, b) = match l.as_slice() {
+                [a] => (*a, *a),
+                [a, b] => (*a, *b),
+                _ => return false,
+            };
+            if name == "inset-inline" {
+                s.inset[LEFT] = a;
+                s.inset[RIGHT] = b;
+            } else {
+                s.inset[TOP] = a;
+                s.inset[BOTTOM] = b;
+            }
+            true
+        }
+        "z-index" => set!(
+            s.z_index,
+            match v0 {
+                Value::Number(n) => Some(Some(*n as i32)),
+                _ if kw == "auto" => Some(None),
+                _ => None,
+            }
+        ),
+        "isolation" => set!(
+            s.isolate,
+            match kw {
+                "isolate" => Some(true),
+                "auto" => Some(false),
+                _ => None,
+            }
+        ),
+        "overflow" | "overflow-x" | "overflow-y" => {
+            let clip = |v: &Value| match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
+                Some("visible") => Some(false),
+                Some("hidden" | "clip" | "auto" | "scroll" | "overlay") => Some(true),
+                _ => None,
+            };
+            let Some(a) = clip(v0) else { return false };
+            match name {
+                "overflow-x" => s.overflow[0] = a,
+                "overflow-y" => s.overflow[1] = a,
+                _ => {
+                    let b = vals.get(1).and_then(clip).unwrap_or(a);
+                    s.overflow = [a, b];
+                }
+            }
+            true
+        }
+        "translate" => {
+            if kw == "none" {
+                s.translate = [Len::Px(0.0); 2];
+                return true;
+            }
+            let x = length(v0, c);
+            let y = vals.get(1).map_or(Some(Len::Px(0.0)), |v| length(v, c));
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    s.translate = [x, y];
+                    true
+                }
+                _ => false,
+            }
+        }
+        "transform" | "-webkit-transform" => set!(s.transform, transform_list(vals, c)),
+        "transform-origin" | "-webkit-transform-origin" => {
+            set!(s.transform_origin, transform_origin(vals, c))
+        }
+        "scale" => {
+            if kw == "none" {
+                s.scale = [1.0; 2];
+                return true;
+            }
+            let f: Option<Vec<f32>> = vals.iter().map(|v| factor(v, c)).collect();
+            set!(
+                s.scale,
+                match f.as_deref() {
+                    Some([x]) => Some([*x, *x]),
+                    Some([x, y, ..]) => Some([*x, *y]),
+                    _ => None,
+                }
+            )
+        }
+        "rotate" => set!(
+            s.rotate,
+            match vals {
+                _ if kw == "none" => Some(0.0),
+                [a] => angle(a),
+                // `z 45deg` gira no plano; `x`/`y` (3D) são ignorados.
+                [Value::Ident(axis), a] => angle(a).map(|d| {
+                    if axis.eq_ignore_ascii_case("z") {
+                        d
+                    } else {
+                        0.0
+                    }
+                }),
+                [x, y, z, a] => match (factor(x, c), factor(y, c), factor(z, c), angle(a)) {
+                    (Some(x), Some(y), Some(z), Some(d)) if x == 0.0 && y == 0.0 => {
+                        Some(d * z.signum())
+                    }
+                    (Some(_), Some(_), Some(_), Some(_)) => Some(0.0),
+                    _ => None,
+                },
+                _ => None,
+            }
+        ),
+        "box-shadow" | "-webkit-box-shadow" => set!(s.box_shadow, shadow_list(vals, s, c, true)),
+        "text-shadow" => set!(s.text_shadow, shadow_list(vals, s, c, false)),
+        "filter" | "-webkit-filter" => set!(s.filter, filter_list(vals, s, c)),
+        "backdrop-filter" | "-webkit-backdrop-filter" => {
+            set!(s.backdrop_filter, filter_list(vals, s, c))
+        }
+        "object-fit" => set!(
+            s.object_fit,
+            match kw {
+                "fill" => Some(ObjectFit::Fill),
+                "cover" => Some(ObjectFit::Cover),
+                "contain" | "scale-down" => Some(ObjectFit::Contain),
+                "none" => Some(ObjectFit::None),
+                _ => None,
+            }
+        ),
+        "aspect-ratio" => {
+            let nums: Vec<f32> = vals.iter().filter_map(unitless).collect();
+            set!(
+                s.aspect_ratio,
+                match nums.as_slice() {
+                    _ if kw == "auto" => Some(None),
+                    [a] if *a > 0.0 => Some(Some(*a)),
+                    [a, b] if *a > 0.0 && *b > 0.0 => Some(Some(a / b)),
+                    _ => None,
+                }
+            )
+        }
+        "background-image" => {
+            let (layers, _, _) = bg_layers(vals, s, c);
+            s.bg_layers = (!layers.is_empty()).then(|| Arc::from(layers));
+            true
+        }
+        "background-size" => set!(
+            s.bg_size,
+            match kw {
+                "cover" => Some(BgSize::Cover),
+                "contain" => Some(BgSize::Contain),
+                _ => Some(BgSize::Auto),
+            }
+        ),
+        "color" => set!(
+            s.color,
+            if kw == "currentcolor" {
+                Some(s.color)
+            } else {
+                parse_color(v0)
+            }
+        ),
+        "background-color" => set!(s.background, color_or_current(v0, s)),
+        "background" => {
+            let (layers, color, size) = bg_layers(vals, s, c);
+            s.background = color.unwrap_or(Color::TRANSPARENT);
+            s.bg_layers = (!layers.is_empty()).then(|| Arc::from(layers));
+            s.bg_size = size.unwrap_or(BgSize::Auto);
+            true
+        }
+        "font-size" => set!(s.font_size, font_size(v0, c)),
+        "font-weight" => set!(s.font_weight, font_weight(v0, s.font_weight)),
+        "font-style" => set!(
+            s.italic,
+            match kw {
+                "italic" | "oblique" => Some(true),
+                "normal" => Some(false),
+                _ => None,
+            }
+        ),
+        "font-family" => apply_family(s, vals),
+        "font" => apply_font(s, vals, c),
+        "line-height" => set!(s.line_height, line_height(v0, c)),
+        "text-align" => set!(
+            s.text_align,
+            match kw {
+                "left" | "start" | "justify" | "-webkit-left" => Some(TextAlign::Left),
+                "right" | "end" | "-webkit-right" => Some(TextAlign::Right),
+                "center" => Some(TextAlign::Center),
+                "-webkit-center" | "-moz-center" => Some(TextAlign::BlockCenter),
+                _ => None,
+            }
+        ),
+        "text-decoration" | "text-decoration-line" => {
+            let mut d = 0;
+            for v in vals {
+                match v.ident() {
+                    Some("underline") => d |= UNDERLINE,
+                    Some("line-through") => d |= LINE_THROUGH,
+                    _ => {}
+                }
+            }
+            if vals.iter().any(|v| v.is_ident("none")) || d != 0 {
+                s.decoration = d;
+            }
+            true
+        }
+        "white-space" => set!(
+            s.white_space,
+            match kw {
+                "normal" => Some(WhiteSpace::Normal),
+                "nowrap" => Some(WhiteSpace::NoWrap),
+                "pre" => Some(WhiteSpace::Pre),
+                "pre-wrap" | "break-spaces" => Some(WhiteSpace::PreWrap),
+                "pre-line" => Some(WhiteSpace::PreLine),
+                _ => None,
+            }
+        ),
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => match kw {
+            "nowrap" if name != "text-wrap-style" => {
+                s.white_space = WhiteSpace::NoWrap;
+                true
+            }
+            "wrap" if name != "text-wrap-style" => {
+                if s.white_space == WhiteSpace::NoWrap {
+                    s.white_space = WhiteSpace::Normal;
+                }
+                if name == "text-wrap" {
+                    s.text_balance = false;
+                }
+                true
+            }
+            "balance" if name != "text-wrap-mode" => {
+                s.text_balance = true;
+                true
+            }
+            "pretty" | "stable" | "auto" if name != "text-wrap-mode" => {
+                s.text_balance = false;
+                true
+            }
+            _ => false,
+        },
+        "letter-spacing" => set!(
+            s.letter_spacing,
+            if kw == "normal" {
+                Some(0.0)
+            } else {
+                px(v0, c)
+            }
+        ),
+        "text-transform" => set!(
+            s.text_transform,
+            match kw {
+                "none" => Some(TextTransform::None),
+                "uppercase" => Some(TextTransform::Upper),
+                "lowercase" => Some(TextTransform::Lower),
+                "capitalize" => Some(TextTransform::Capitalize),
+                _ => None,
+            }
+        ),
+        "margin" | "padding" => {
+            let lens: Option<Vec<Len>> = vals.iter().map(|v| length(v, c)).collect();
+            let Some(sides) = lens.as_deref().and_then(four) else {
+                return false;
+            };
+            if name == "margin" {
+                s.margin = sides;
+            } else {
+                if sides.iter().any(|l| l.is_auto()) {
+                    return false;
+                }
+                s.padding = sides;
+            }
+            true
+        }
+        "margin-inline" | "padding-inline" | "margin-block" | "padding-block" => {
+            let lens: Option<Vec<Len>> = vals.iter().map(|v| length(v, c)).collect();
+            let Some(l) = lens else { return false };
+            let (a, b) = match l.as_slice() {
+                [a] => (*a, *a),
+                [a, b] => (*a, *b),
+                _ => return false,
+            };
+            let arr = if name.starts_with("margin") {
+                &mut s.margin
+            } else {
+                &mut s.padding
+            };
+            if name.ends_with("inline") {
+                arr[LEFT] = a;
+                arr[RIGHT] = b;
+            } else {
+                arr[TOP] = a;
+                arr[BOTTOM] = b;
+            }
+            true
+        }
+        "border" => match border_shorthand(vals, c) {
+            Some((w, st, col)) => {
+                s.border_width = [w; 4];
+                s.border_style = [st; 4];
+                s.border_color = [col; 4];
+                true
+            }
+            None => false,
+        },
+        "border-width" => {
+            let w: Option<Vec<f32>> = vals.iter().map(|v| border_width_kw(v, c)).collect();
+            set!(s.border_width, w.as_deref().and_then(four))
+        }
+        "border-style" => {
+            let st: Option<Vec<bool>> = vals.iter().map(border_style_kw).collect();
+            set!(s.border_style, st.as_deref().and_then(four))
+        }
+        "border-color" => {
+            let cols: Option<Vec<Option<Color>>> = vals
+                .iter()
+                .map(|v| {
+                    if v.is_ident("currentcolor") {
+                        Some(None)
+                    } else {
+                        parse_color(v).map(Some)
+                    }
+                })
+                .collect();
+            set!(s.border_color, cols.as_deref().and_then(four))
+        }
+        "border-radius" => set!(s.radius, length(v0, c)),
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-left-radius"
+        | "border-bottom-right-radius"
+        | "border-start-start-radius"
+        | "border-start-end-radius"
+        | "border-end-start-radius"
+        | "border-end-end-radius" => {
+            // Um raio só para a caixa: fica o maior dos cantos declarados.
+            let Some(l) = length(v0, c) else { return false };
+            if matches!(l, Len::Pct(_)) || l.or_zero(0.0) > s.radius.or_zero(0.0) {
+                s.radius = l;
+            }
+            true
+        }
+        "width" => set!(s.width, length(v0, c)),
+        "height" => set!(s.height, length(v0, c)),
+        "min-width" => set!(s.min_width, length(v0, c)),
+        "min-height" => set!(s.min_height, length(v0, c)),
+        "max-width" => set!(
+            s.max_width,
+            if kw == "none" {
+                Some(Len::Auto)
+            } else {
+                length(v0, c)
+            }
+        ),
+        "max-height" => set!(
+            s.max_height,
+            if kw == "none" {
+                Some(Len::Auto)
+            } else {
+                length(v0, c)
+            }
+        ),
+        "box-sizing" => set!(
+            s.border_box,
+            match kw {
+                "border-box" => Some(true),
+                "content-box" => Some(false),
+                _ => None,
+            }
+        ),
+        "list-style-type" => set!(s.list_style, list_style_kw(kw)),
+        "list-style" => {
+            if let Some(ls) = vals
+                .iter()
+                .filter_map(|v| v.ident())
+                .find_map(|k| list_style_kw(&k.to_ascii_lowercase()))
+            {
+                s.list_style = ls;
+            }
+            true
+        }
+        "visibility" => set!(
+            s.visible,
+            match kw {
+                "visible" => Some(true),
+                "hidden" | "collapse" => Some(false),
+                _ => None,
+            }
+        ),
+        "opacity" => set!(
+            s.opacity,
+            match v0 {
+                Value::Percent(p) => Some((p / 100.0).clamp(0.0, 1.0)),
+                other => unitless(other).map(|n| n.clamp(0.0, 1.0)),
+            }
+        ),
+        "flex-direction" => {
+            let (col, rev) = match kw {
+                "row" => (false, false),
+                "row-reverse" => (false, true),
+                "column" => (true, false),
+                "column-reverse" => (true, true),
+                _ => return false,
+            };
+            s.flex_column = col;
+            s.flex_reverse = rev;
+            true
+        }
+        "flex-wrap" => set!(s.flex_wrap, Some(kw == "wrap" || kw == "wrap-reverse")),
+        "flex-flow" => {
+            for v in vals {
+                match v.ident() {
+                    Some("column") | Some("column-reverse") => s.flex_column = true,
+                    Some("row") | Some("row-reverse") => s.flex_column = false,
+                    Some("wrap") | Some("wrap-reverse") => s.flex_wrap = true,
+                    Some("nowrap") => s.flex_wrap = false,
+                    _ => {}
+                }
+            }
+            true
+        }
+        "justify-content" => set!(s.justify, last_kw(vals).as_deref().and_then(justify_kw)),
+        "align-items" | "place-items" => {
+            let k = if name == "place-items" {
+                v0.ident().map(|k| k.to_ascii_lowercase())
+            } else {
+                last_kw(vals)
+            };
+            set!(s.align_items, k.as_deref().and_then(align_kw))
+        }
+        "align-self" | "place-self" => set!(
+            s.align_self,
+            if kw == "auto" {
+                Some(None)
+            } else {
+                align_kw(kw).map(Some)
+            }
+        ),
+        "place-content" => {
+            if let Some(j) = last_kw(vals).as_deref().and_then(justify_kw) {
+                s.justify = j;
+            }
+            true
+        }
+        "gap" | "grid-gap" => {
+            let row = px(v0, c);
+            let col = vals.get(1).map_or(row, |v| px(v, c));
+            match (row, col) {
+                (Some(r), Some(cg)) => {
+                    s.row_gap = r;
+                    s.col_gap = cg;
+                    true
+                }
+                _ => false,
+            }
+        }
+        "row-gap" | "grid-row-gap" => set!(s.row_gap, px(v0, c)),
+        "column-gap" | "grid-column-gap" => set!(s.col_gap, px(v0, c)),
+        "flex-grow" => set!(s.flex_grow, unitless(v0)),
+        "flex-shrink" => set!(s.flex_shrink, unitless(v0)),
+        "flex-basis" => set!(
+            s.flex_basis,
+            if kw == "content" {
+                Some(Len::Auto)
+            } else {
+                length(v0, c)
+            }
+        ),
+        "order" => set!(s.order, unitless(v0).map(|n| n as i32)),
+        "flex" => {
+            // none | auto | <grow> [<shrink>] [<basis>]
+            let (g, sh, b) = match kw {
+                "none" => (0.0, 0.0, Len::Auto),
+                "auto" => (1.0, 1.0, Len::Auto),
+                "initial" => (0.0, 1.0, Len::Auto),
+                _ => {
+                    let mut nums = Vec::new();
+                    let mut basis = None;
+                    for v in vals {
+                        match v {
+                            Value::Number(n) if nums.len() < 2 => nums.push(*n),
+                            other => basis = length(other, c),
+                        }
+                    }
+                    if nums.is_empty() && basis.is_none() {
+                        return false;
+                    }
+                    let g = nums.first().copied().unwrap_or(1.0);
+                    let sh = nums.get(1).copied().unwrap_or(1.0);
+                    // `flex: 1` = `1 1 0%`.
+                    let b = basis.unwrap_or(if nums.is_empty() {
+                        Len::Auto
+                    } else {
+                        Len::Pct(0.0)
+                    });
+                    (g, sh, b)
+                }
+            };
+            s.flex_grow = g;
+            s.flex_shrink = sh;
+            s.flex_basis = b;
+            true
+        }
+        "grid-template-columns" => match grid_cols(vals, c) {
+            Some(g) => {
+                s.grid_cols = g.map(Arc::new);
+                true
+            }
+            None => false,
+        },
+        "grid-column" => {
+            let mut parts = vals.split(|v| *v == Value::Slash);
+            let Some(a) = parts.next().and_then(grid_line) else {
+                return false;
+            };
+            let b = parts.next().and_then(grid_line).unwrap_or((0, 0));
+            s.grid_col = GridPlace {
+                start: a.0,
+                end: b.0,
+                span: a.1.max(b.1),
+            };
+            true
+        }
+        "grid-column-start" | "grid-column-end" => match grid_line(vals) {
+            Some((n, sp)) => {
+                if name.ends_with("start") {
+                    s.grid_col.start = n;
+                } else {
+                    s.grid_col.end = n;
+                }
+                if sp > 0 {
+                    s.grid_col.span = sp;
+                }
+                true
+            }
+            None => false,
+        },
+        _ => {
+            if let Some(rest) = name
+                .strip_prefix("margin-")
+                .or_else(|| name.strip_prefix("padding-"))
+            {
+                let rest = match rest {
+                    "inline-start" => "left",
+                    "inline-end" => "right",
+                    "block-start" => "top",
+                    "block-end" => "bottom",
+                    r => r,
+                };
+                let Some(i) = side_index(rest) else {
+                    return false;
+                };
+                let Some(l) = length(v0, c) else { return false };
+                if name.starts_with('m') {
+                    s.margin[i] = l;
+                } else {
+                    s.padding[i] = l;
+                }
+                return true;
+            }
+            if let Some(rest) = name.strip_prefix("border-") {
+                if let Some(i) = side_index(rest) {
+                    return match border_shorthand(vals, c) {
+                        Some((w, st, col)) => {
+                            s.border_width[i] = w;
+                            s.border_style[i] = st;
+                            s.border_color[i] = col;
+                            true
+                        }
+                        None => false,
+                    };
+                }
+                if let Some((side, prop)) = rest.split_once('-') {
+                    if let Some(i) = side_index(side) {
+                        return match prop {
+                            "width" => set!(s.border_width[i], border_width_kw(v0, c)),
+                            "style" => set!(s.border_style[i], border_style_kw(v0)),
+                            "color" => {
+                                if kw == "currentcolor" {
+                                    s.border_color[i] = None;
+                                    true
+                                } else {
+                                    set!(s.border_color[i], parse_color(v0).map(Some))
+                                }
+                            }
+                            _ => false,
+                        };
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+/// `font: italic bold 12px/1.5 Georgia, serif`
+fn apply_font(s: &mut ComputedStyle, vals: &[Value], c: &LenCtx) -> bool {
+    let mut i = 0;
+    let mut italic = false;
+    let mut weight = 400u16;
+    while i < vals.len() {
+        let v = &vals[i];
+        match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
+            Some("italic") | Some("oblique") => italic = true,
+            Some("normal") | Some("small-caps") => {}
+            Some("bold") | Some("bolder") | Some("lighter") => {
+                weight = font_weight(v, s.font_weight).unwrap_or(700)
+            }
+            Some(k) if font_size_kw(v, c.font_size).is_some() || k.starts_with("ultra") => break,
+            Some(_) => return false,
+            None => match v {
+                Value::Number(n) if (*n as u16) % 100 == 0 => weight = *n as u16,
+                _ => break,
+            },
+        }
+        i += 1;
+    }
+    let Some(size) = vals.get(i).and_then(|v| font_size(v, c)) else {
+        return false;
+    };
+    i += 1;
+    s.font_size = size;
+    s.font_weight = weight;
+    s.italic = italic;
+    s.line_height = LineHeight::Normal;
+    if vals.get(i) == Some(&Value::Slash) {
+        let lc = LenCtx {
+            font_size: size,
+            ..*c
+        };
+        if let Some(lh) = vals.get(i + 1).and_then(|v| line_height(v, &lc)) {
+            s.line_height = lh;
+        }
+        i += 2;
+    }
+    apply_family(s, &vals[i.min(vals.len())..]);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rush_css::parse_value;
+
+    const C: LenCtx = LenCtx {
+        font_size: 16.0,
+        root_font: 16.0,
+        vw: 1000.0,
+        vh: 800.0,
+    };
+
+    fn apply_str(s: &mut ComputedStyle, name: &str, v: &str) -> bool {
+        apply(s, name, &parse_value(v), &C)
+    }
+
+    #[test]
+    fn lengths_and_calc() {
+        let l = |s: &str| length(&parse_value(s)[0], &C);
+        assert_eq!(l("2em"), Some(Len::Px(32.0)));
+        assert_eq!(l("50%"), Some(Len::Pct(50.0)));
+        assert_eq!(l("10vw"), Some(Len::Px(100.0)));
+        assert_eq!(l("calc(100% - 20px)"), Some(Len::Calc(-20.0, 100.0)));
+        assert_eq!(l("calc(2 * 8px + 1rem)"), Some(Len::Px(32.0)));
+        assert_eq!(l("min(100%, 1200px)"), Some(Len::Px(1200.0)));
+        assert_eq!(l("clamp(10px, 20px, 30px)"), Some(Len::Px(20.0)));
+    }
+
+    #[test]
+    fn shorthands() {
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(&mut s, "margin", "1px 2px 3px"));
+        assert_eq!(
+            s.margin,
+            [Len::Px(1.0), Len::Px(2.0), Len::Px(3.0), Len::Px(2.0)]
+        );
+        assert!(apply_str(&mut s, "border", "2px solid red"));
+        assert_eq!(s.border_width, [2.0; 4]);
+        assert!(s.border_style[0]);
+        assert!(apply_str(&mut s, "border-left", "none"));
+        assert!(!s.border_style[LEFT]);
+        assert!(apply_str(
+            &mut s,
+            "font",
+            "italic bold 20px/1.5 Menlo, monospace"
+        ));
+        assert!(s.italic && s.mono && s.font_weight == 700);
+        assert_eq!(s.font_size, 20.0);
+        assert_eq!(s.line_height, LineHeight::Factor(1.5));
+    }
+
+    #[test]
+    fn background_gradient_layers() {
+        let mut s = ComputedStyle::initial();
+        apply_str(
+            &mut s,
+            "background",
+            "linear-gradient(to right in oklab, #ff0000 10%, blue), url(a.png) center / cover, white",
+        );
+        assert_eq!(s.background, Color::WHITE);
+        assert_eq!(s.bg_size, BgSize::Cover);
+        let layers = s.bg_layers.clone().unwrap();
+        let BgImage::Gradient(g) = &layers[0] else {
+            panic!("{layers:?}")
+        };
+        assert_eq!(g.angle, 90.0);
+        assert_eq!(g.stops[0], (Color::rgb(255, 0, 0), Some(0.1)));
+        assert!(matches!(&layers[1], BgImage::Url(u) if &**u == "a.png"));
+    }
+
+    #[test]
+    fn font_family_list() {
+        use rush_gfx::family;
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(
+            &mut s,
+            "font-family",
+            "\"Inter Variable\", Segoe UI, system-ui, sans-serif, serif"
+        ));
+        assert_eq!(s.families[0], family::id("inter variable"));
+        assert_eq!(s.families[1], family::id("Segoe UI"));
+        assert_eq!(s.families[2], family::SYSTEM_UI);
+        assert_eq!(s.families[3], family::SANS_SERIF);
+        assert!(!s.mono);
+        assert!(s.families[0] >= 16);
+        let f = s.font();
+        assert_eq!((f.weight, f.families), (400, s.families));
+    }
+
+    #[test]
+    fn tailwind_v4_values() {
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(&mut s, "line-height", "calc(1.75 / 1.25)"));
+        assert_eq!(s.line_height, LineHeight::Factor(1.4));
+        assert!(apply_str(&mut s, "border-radius", "calc(infinity * 1px)"));
+        assert_eq!(s.radius_px(40.0, 20.0), 10.0);
+        assert!(apply_str(
+            &mut s,
+            "translate",
+            "calc(calc(1/2 * 100%) * -1) 0"
+        ));
+        assert_eq!(s.translate[0], Len::Pct(-50.0));
+        assert!(apply_str(&mut s, "flex", "1"));
+        assert_eq!(
+            (s.flex_grow, s.flex_shrink, s.flex_basis),
+            (1.0, 1.0, Len::Pct(0.0))
+        );
+        assert!(apply_str(
+            &mut s,
+            "grid-template-columns",
+            "repeat(3, minmax(0, 1fr))"
+        ));
+        assert_eq!(s.grid_cols.as_ref().unwrap().tracks.len(), 3);
+        assert!(apply_str(&mut s, "grid-column", "1 / -1"));
+        assert_eq!((s.grid_col.start, s.grid_col.end), (1, -1));
+        assert!(apply_str(&mut s, "grid-column", "span 2 / span 2"));
+        assert_eq!(s.grid_col.span, 2);
+        assert!(apply_str(&mut s, "inset", "0"));
+        assert_eq!(s.inset, [Len::Px(0.0); 4]);
+        assert!(apply_str(
+            &mut s,
+            "transform",
+            "translateY(24px) scale(0.9)"
+        ));
+        assert_eq!(
+            s.transform.as_deref(),
+            Some(
+                &[
+                    TransformFn::Translate(Len::Px(0.0), Len::Px(24.0)),
+                    TransformFn::Scale(0.9, 0.9)
+                ][..]
+            )
+        );
+    }
+
+    #[test]
+    fn box_shadow_lists() {
+        let mut s = ComputedStyle::initial();
+        s.color = Color::rgb(1, 2, 3);
+        // Composição do Tailwind v3/v4 com enchimentos transparentes.
+        assert!(apply_str(
+            &mut s,
+            "box-shadow",
+            "0 0 #0000, 0 0 #0000, 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1)"
+        ));
+        let sh = s.box_shadow.clone().unwrap();
+        assert_eq!(sh.len(), 2);
+        assert_eq!(
+            (sh[0].x, sh[0].y, sh[0].blur, sh[0].spread),
+            (0.0, 10.0, 15.0, -3.0)
+        );
+        assert_eq!(sh[0].color.a, 26);
+        assert!(!sh[0].inset);
+        // Só enchimentos: nenhuma sombra (não custa nada pintar).
+        assert!(apply_str(&mut s, "box-shadow", "0 0 #0000, 0 0 #0000"));
+        assert!(s.box_shadow.is_none());
+        assert!(apply_str(
+            &mut s,
+            "box-shadow",
+            "inset 0 2px 4px 0 red, 1em 1em"
+        ));
+        let sh = s.box_shadow.clone().unwrap();
+        assert!(sh[0].inset);
+        assert_eq!(sh[0].color, Color::rgb(255, 0, 0));
+        assert_eq!(
+            (sh[1].x, sh[1].color),
+            (16.0, Color::rgb(1, 2, 3)),
+            "currentcolor"
+        );
+        assert!(!apply_str(&mut s, "box-shadow", "1px"), "um comprimento só");
+        assert!(apply_str(&mut s, "box-shadow", "none"));
+        assert!(s.box_shadow.is_none());
+        assert!(apply_str(&mut s, "text-shadow", "0 1px 2px rgba(0,0,0,.5)"));
+        assert_eq!(s.text_shadow.as_ref().unwrap()[0].blur, 2.0);
+        assert!(!apply_str(&mut s, "text-shadow", "inset 0 1px red"));
+    }
+
+    #[test]
+    fn filters() {
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(
+            &mut s,
+            "filter",
+            "blur(8px) brightness(1.1) grayscale(100%) hue-rotate(90deg) drop-shadow(0 4px 3px rgb(0 0 0 / 0.07)) saturate(1)"
+        ));
+        let f = s.filter.clone().unwrap();
+        assert_eq!(f[0], Filter::Blur(8.0));
+        assert_eq!(f[1], Filter::Brightness(1.1));
+        assert_eq!(f[2], Filter::Grayscale(1.0));
+        assert_eq!(f[3], Filter::HueRotate(90.0));
+        assert!(matches!(f[4], Filter::DropShadow(sh) if sh.y == 4.0 && sh.blur == 3.0));
+        assert_eq!(f.len(), 5, "saturate(1) é neutro");
+        assert!(apply_str(
+            &mut s,
+            "backdrop-filter",
+            "blur(12px) saturate(180%)"
+        ));
+        assert_eq!(
+            s.backdrop_filter.as_deref(),
+            Some(&[Filter::Blur(12.0), Filter::Saturate(1.8)][..])
+        );
+        assert!(apply_str(&mut s, "filter", "blur(0)"));
+        assert!(s.filter.is_none());
+        assert!(!apply_str(&mut s, "filter", "wobble(3)"));
+        assert!(apply_str(&mut s, "filter", "none"));
+        assert!(s.filter.is_none());
+    }
+
+    #[test]
+    fn transforms() {
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(
+            &mut s,
+            "transform",
+            "translate3d(10px, 50%, 5px) rotate(calc(45deg * -1)) perspective(500px) rotateX(10deg) skewX(0) scale(1)"
+        ));
+        assert_eq!(
+            s.transform.as_deref(),
+            Some(
+                &[
+                    TransformFn::Translate(Len::Px(10.0), Len::Pct(50.0)),
+                    TransformFn::Rotate(-45.0)
+                ][..]
+            )
+        );
+        // Tailwind v3: tudo neutro vira identidade.
+        assert!(apply_str(
+            &mut s,
+            "transform",
+            "translate(0, 0) rotate(0) skewX(0) skewY(0) scaleX(1) scaleY(1)"
+        ));
+        assert!(s.transform.is_none());
+        assert!(!s.has_transform());
+        assert!(apply_str(&mut s, "scale", "105% 105%"));
+        assert_eq!(s.scale, [1.05, 1.05]);
+        assert!(apply_str(&mut s, "rotate", "calc(12deg * -1)"));
+        assert_eq!(s.rotate, -12.0);
+        assert!(apply_str(&mut s, "rotate", "x 30deg"));
+        assert_eq!(s.rotate, 0.0);
+        assert!(apply_str(&mut s, "transform-origin", "top left"));
+        assert_eq!(s.transform_origin, [Len::Pct(0.0), Len::Pct(0.0)]);
+        assert!(apply_str(&mut s, "transform-origin", "center bottom"));
+        assert_eq!(s.transform_origin, [Len::Pct(50.0), Len::Pct(100.0)]);
+        assert!(apply_str(&mut s, "transform-origin", "10px 20px 0"));
+        assert_eq!(s.transform_origin, [Len::Px(10.0), Len::Px(20.0)]);
+        assert!(apply_str(&mut s, "transform", "matrix(1, 0, 0, 1, 5, 6)"));
+        assert!(s.transform.is_some());
+        assert!(!apply_str(&mut s, "transform", "translate(1px) wobble(2)"));
+    }
+
+    #[test]
+    fn transform_matrix_order_and_origin() {
+        let mut s = ComputedStyle::initial();
+        // rotate(90deg) em torno do centro de uma caixa 100 × 50.
+        apply_str(&mut s, "transform", "rotate(90deg)");
+        let m = s.transform_matrix(100.0, 50.0);
+        let (x, y) = m.apply(50.0, 25.0);
+        assert!(
+            (x - 50.0).abs() < 1e-3 && (y - 25.0).abs() < 1e-3,
+            "centro fixo"
+        );
+        let (x, y) = m.apply(0.0, 0.0);
+        assert!((x - 75.0).abs() < 1e-3 && (y + 25.0).abs() < 1e-3);
+        // `translate` (propriedade) vem antes de `transform`; % da caixa.
+        apply_str(&mut s, "transform", "scale(2)");
+        apply_str(&mut s, "transform-origin", "0 0");
+        apply_str(&mut s, "translate", "10% 0");
+        let m = s.transform_matrix(100.0, 50.0);
+        assert_eq!(m.apply(1.0, 1.0), (12.0, 2.0));
+    }
+}

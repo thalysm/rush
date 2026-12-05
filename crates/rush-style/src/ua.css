@@ -1,0 +1,69 @@
+/* Folha de estilo padrão do Rush (user agent). Baseada no comportamento
+   descrito na seção "Rendering" da especificação HTML. */
+
+html, body, address, blockquote, center, dialog, div, figure, figcaption, footer, form,
+header, hr, legend, listing, main, p, plaintext, pre, search, xmp, article, aside, h1, h2,
+h3, h4, h5, h6, hgroup, nav, section, dir, dd, dl, dt, menu, ol, ul, fieldset, details,
+summary, optgroup, caption { display: block; }
+
+li { display: list-item; }
+table { display: table; }
+thead, tbody, tfoot { display: table-row-group; }
+tr { display: table-row; }
+td, th { display: table-cell; }
+img, input, button, select, textarea, video, canvas, iframe, meter, progress { display: inline-block; }
+
+head, script, style, title, meta, link, base, template, datalist, area, map, param,
+source, track, svg, math, object, embed, audio, noembed, noframes, rp, dialog:not([open]),
+input[type=hidden], [hidden] { display: none; }
+
+html { color: canvastext; font-size: 16px; line-height: normal; }
+body { margin: 8px; }
+
+p, dl, multicol, figure, ul, ol, menu, dir, blockquote, pre, listing, xmp, plaintext,
+fieldset, form { margin-top: 1em; margin-bottom: 1em; }
+form { margin-top: 0; }
+blockquote, figure { margin-left: 40px; margin-right: 40px; }
+dd { margin-left: 40px; }
+ul, ol, menu, dir { padding-left: 40px; }
+ul { list-style-type: disc; }
+ol { list-style-type: decimal; }
+ul ul, ol ul { list-style-type: circle; margin-top: 0; margin-bottom: 0; }
+ul ul ul, ol ul ul, ul ol ul { list-style-type: square; }
+ol ol, ul ol { margin-top: 0; margin-bottom: 0; }
+
+h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold; }
+h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; font-weight: bold; }
+h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; font-weight: bold; }
+h4 { font-size: 1em; margin-top: 1.33em; margin-bottom: 1.33em; font-weight: bold; }
+h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; font-weight: bold; }
+h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: bold; }
+
+b, strong, th, dt, summary, legend { font-weight: bold; }
+i, em, cite, var, dfn, address { font-style: italic; }
+pre, code, kbd, samp, tt, listing, xmp, plaintext { font-family: monospace; }
+pre, listing, xmp, plaintext { white-space: pre; }
+textarea { white-space: pre-wrap; }
+small, sub, sup { font-size: smaller; }
+big { font-size: larger; }
+center { text-align: -webkit-center; }
+th { text-align: center; padding: 1px; }
+td { padding: 1px; }
+table { border-spacing: 2px; }
+caption { text-align: center; }
+
+a:link { color: #0b57d0; text-decoration: underline; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+mark { background-color: yellow; color: black; }
+abbr[title] { text-decoration: underline; }
+
+hr { border: 1px solid #c4c4c4; margin: 0.5em auto; color: gray; }
+
+input, button, select, textarea {
+  font-size: 13.33px; border: 1px solid #8f8f9d; border-radius: 4px;
+  padding: 2px 6px; background-color: #ffffff; color: black;
+}
+button, input[type=submit], input[type=button], input[type=reset] { background-color: #e9e9ed; }
+input[type=checkbox], input[type=radio] { padding: 0; }
+fieldset { border: 2px solid #c0c0c0; padding: 0.35em 0.75em 0.625em; margin-left: 2px; margin-right: 2px; }

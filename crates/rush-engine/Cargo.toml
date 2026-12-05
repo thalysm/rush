@@ -1,0 +1,17 @@
+[package]
+name = "rush-engine"
+description = "Fachada do motor Rush: carrega documentos e executa o pipeline HTML → estilo → layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rush-gfx.workspace = true
+rush-dom.workspace = true
+rush-html.workspace = true
+rush-css.workspace = true
+rush-style.workspace = true
+rush-layout.workspace = true
+rush-svg.workspace = true
+rush-font.workspace = true

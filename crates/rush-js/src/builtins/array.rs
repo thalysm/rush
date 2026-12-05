@@ -1,0 +1,1019 @@
+//! `Array`, `Array.prototype` e o iterador de arrays.
+//!
+//! Os métodos seguem o algoritmo genérico (funcionam em array-likes), com
+//! atalhos para arrays densos de verdade.
+
+use crate::heap::{IterKind, ObjKind, Object, CONFIGURABLE};
+use crate::value::{Key, ObjRef, Value};
+use crate::vm::Runtime;
+
+use super::{
+    arg, constructor, get_index, index_key, length_of, method, new_plain, relative_index,
+    require_callable, sym_method, NResult,
+};
+
+/// Maior array suportado (elementos densos).
+const MAX_LEN: usize = 1 << 26;
+
+pub(crate) fn init(rt: &mut Runtime) {
+    let op = rt.realm.object_proto;
+    let ap = rt.heap.alloc_object(Object::new(op, ObjKind::Array));
+    rt.realm.array_proto = Some(ap);
+    let c = constructor(rt, "Array", array_ctor, 1, ap);
+    rt.realm.array_ctor = Some(c);
+    method(rt, c, "isArray", is_array, 1);
+    method(rt, c, "of", of, 0);
+    method(rt, c, "from", from, 1);
+
+    method(rt, ap, "push", push, 1);
+    method(rt, ap, "pop", pop, 0);
+    method(rt, ap, "shift", shift, 0);
+    method(rt, ap, "unshift", unshift, 1);
+    method(rt, ap, "slice", slice, 2);
+    method(rt, ap, "splice", splice, 2);
+    method(rt, ap, "concat", concat, 1);
+    method(rt, ap, "join", join, 1);
+    method(rt, ap, "toString", to_string, 0);
+    method(rt, ap, "toLocaleString", join, 0);
+    method(rt, ap, "indexOf", index_of, 1);
+    method(rt, ap, "lastIndexOf", last_index_of, 1);
+    method(rt, ap, "includes", includes, 1);
+    method(rt, ap, "map", map, 1);
+    method(rt, ap, "filter", filter, 1);
+    method(rt, ap, "forEach", for_each, 1);
+    method(rt, ap, "reduce", reduce, 1);
+    method(rt, ap, "reduceRight", reduce_right, 1);
+    method(rt, ap, "some", some, 1);
+    method(rt, ap, "every", every, 1);
+    method(rt, ap, "find", find, 1);
+    method(rt, ap, "findIndex", find_index, 1);
+    method(rt, ap, "findLast", find_last, 1);
+    method(rt, ap, "findLastIndex", find_last_index, 1);
+    method(rt, ap, "sort", sort, 1);
+    method(rt, ap, "reverse", reverse, 0);
+    method(rt, ap, "fill", fill, 1);
+    method(rt, ap, "flat", flat, 0);
+    method(rt, ap, "flatMap", flat_map, 1);
+    method(rt, ap, "at", at, 1);
+    method(rt, ap, "copyWithin", copy_within, 2);
+    method(rt, ap, "keys", keys, 0);
+    method(rt, ap, "entries", entries, 0);
+    let values_fn = method(rt, ap, "values", values, 0);
+    rt.realm.array_values = Some(values_fn);
+    let ik = Key::Sym(rt.syms.iterator);
+    rt.define_data(ap, ik, Value::Object(values_fn), crate::heap::HIDDEN);
+
+    // %IteratorPrototype% e %ArrayIteratorPrototype%.
+    let ip = new_plain(rt, op);
+    rt.realm.iterator_proto = Some(ip);
+    let it = rt.syms.iterator;
+    sym_method(rt, ip, it, "[Symbol.iterator]", return_this, 0);
+    let aip = new_plain(rt, Some(ip));
+    rt.realm.array_iter_proto = Some(aip);
+    let next = method(rt, aip, "next", array_iter_next, 0);
+    rt.realm.array_iter_next = Some(next);
+    let tag = Key::Sym(rt.syms.to_string_tag);
+    let tv = rt.heap.intern_pinned("Array Iterator");
+    rt.define_data(aip, tag, Value::String(tv), CONFIGURABLE);
+}
+
+fn return_this(_: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    Ok(this)
+}
+
+/// `{ value, done }`.
+pub(crate) fn iter_result(rt: &mut Runtime, v: Value, done: bool) -> Value {
+    let op = rt.realm.object_proto;
+    let o = new_plain(rt, op);
+    let (vk, dk) = (rt.atoms.value, rt.atoms.done);
+    let d = crate::heap::DEFAULT_ATTRS;
+    rt.heap.add_prop(o, vk, v, d);
+    rt.heap.add_prop(o, dk, Value::Bool(done), d);
+    Value::Object(o)
+}
+
+fn array_iter_next(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let Value::Object(o) = this else {
+        return Err(rt.type_error("next method called on incompatible receiver"));
+    };
+    if !matches!(rt.heap.obj(o).kind, ObjKind::ArrayIter(_)) {
+        return Err(rt.type_error("next method called on incompatible receiver"));
+    }
+    match rt.array_iter_step(o)? {
+        Some(v) => Ok(iter_result(rt, v, false)),
+        None => Ok(iter_result(rt, Value::Undefined, true)),
+    }
+}
+
+// ----------------------------------------------------------- utilidades
+
+fn this_obj(rt: &mut Runtime, this: Value) -> Result<ObjRef, Value> {
+    rt.to_object(this)
+}
+
+/// Array denso e extensível em que dá para mexer direto nos elementos.
+fn fast_array(rt: &Runtime, o: ObjRef) -> bool {
+    let ob = rt.heap.obj(o);
+    ob.is_array() && ob.extensible && !ob.elems_frozen && !ob.elems_sealed
+}
+
+fn set_index(rt: &mut Runtime, o: ObjRef, i: usize, v: Value) -> Result<(), Value> {
+    let k = index_key(rt, i);
+    rt.set_prop(Value::Object(o), k, v, true)
+}
+
+fn set_len(rt: &mut Runtime, o: ObjRef, n: usize) -> Result<(), Value> {
+    let lk = rt.atoms.length;
+    rt.set_prop(Value::Object(o), lk, Value::Number(n as f64), true)
+}
+
+fn has_index(rt: &mut Runtime, o: ObjRef, i: usize) -> bool {
+    if let Some(v) = rt.heap.obj(o).elements.get(i) {
+        if !v.is_empty() {
+            return true;
+        }
+    }
+    let k = index_key(rt, i);
+    rt.has_property(o, k)
+}
+
+fn delete_index(rt: &mut Runtime, o: ObjRef, i: usize) -> Result<(), Value> {
+    let k = index_key(rt, i);
+    if !rt.delete_prop(o, k) {
+        return Err(rt.type_error(&format!("Cannot delete property '{i}' of [object Array]")));
+    }
+    Ok(())
+}
+
+/// ArraySpeciesCreate simplificado: sempre um Array comum.
+fn new_array(rt: &mut Runtime, items: Vec<Value>) -> ObjRef {
+    rt.alloc_array(items)
+}
+
+fn check_len(rt: &mut Runtime, n: usize) -> Result<(), Value> {
+    if n > MAX_LEN {
+        return Err(rt.range_error("Invalid array length"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------- construtor
+
+fn array_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    let nt = rt.native_new_target;
+    let ap = rt.realm.array_proto;
+    let proto = if nt.is_undefined() {
+        ap
+    } else {
+        rt.proto_from_ctor(nt, ap)?
+    };
+    let items = if args.len() == 1 {
+        if let Value::Number(n) = args[0] {
+            let len = crate::numconv::to_uint32(n);
+            if len as f64 != n {
+                return Err(rt.range_error("Invalid array length"));
+            }
+            check_len(rt, len as usize)?;
+            vec![Value::Empty; len as usize]
+        } else {
+            vec![args[0]]
+        }
+    } else {
+        args.to_vec()
+    };
+    let mut o = Object::new(proto, ObjKind::Array);
+    o.elements = items;
+    Ok(Value::Object(rt.alloc_obj(o)))
+}
+
+fn is_array(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    Ok(Value::Bool(match arg(args, 0) {
+        Value::Object(o) => rt.heap.obj(o).is_array(),
+        _ => false,
+    }))
+}
+
+fn of(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    Ok(Value::Object(new_array(rt, args.to_vec())))
+}
+
+fn from(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    let src = arg(args, 0);
+    let mapf = arg(args, 1);
+    let this_arg = arg(args, 2);
+    if !mapf.is_undefined() {
+        require_callable(rt, mapf)?;
+    }
+    if src.is_nullish() {
+        let d = super::console::inspect(rt, src);
+        return Err(rt.type_error(&format!("{d} is not iterable")));
+    }
+    let ik = Key::Sym(rt.syms.iterator);
+    let iter_fn = rt.get_prop(src, ik)?;
+    let items = if !iter_fn.is_nullish() {
+        rt.iterate_to_vec(src)?
+    } else {
+        let n = length_of(rt, src)?;
+        check_len(rt, n)?;
+        let mut v = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = get_index(rt, src, i)?;
+            rt.temp_root(x);
+            v.push(x);
+        }
+        v
+    };
+    let a = new_array(rt, items);
+    if !mapf.is_undefined() {
+        let n = rt.heap.obj(a).elements.len();
+        for i in 0..n {
+            let x = rt.heap.obj(a).elements[i];
+            let r = rt.call_function(mapf, this_arg, &[x, Value::Number(i as f64)])?;
+            rt.heap.obj_mut(a).elements[i] = r;
+        }
+    }
+    Ok(Value::Object(a))
+}
+
+// --------------------------------------------------- pilha e fila
+
+fn push(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    if fast_array(rt, o) {
+        let ob = rt.heap.obj_mut(o);
+        if ob.elements.len() + args.len() <= MAX_LEN {
+            ob.elements.extend_from_slice(args);
+            return Ok(Value::Number(ob.elements.len() as f64));
+        }
+    }
+    let mut n = length_of(rt, Value::Object(o))?;
+    for &v in args {
+        set_index(rt, o, n, v)?;
+        n += 1;
+    }
+    set_len(rt, o, n)?;
+    Ok(Value::Number(n as f64))
+}
+
+fn pop(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    if fast_array(rt, o) {
+        let v = rt.heap.obj_mut(o).elements.pop();
+        return Ok(match v {
+            Some(v) if !v.is_empty() => v,
+            _ => Value::Undefined,
+        });
+    }
+    let n = length_of(rt, Value::Object(o))?;
+    if n == 0 {
+        set_len(rt, o, 0)?;
+        return Ok(Value::Undefined);
+    }
+    let v = get_index(rt, Value::Object(o), n - 1)?;
+    delete_index(rt, o, n - 1)?;
+    set_len(rt, o, n - 1)?;
+    Ok(v)
+}
+
+fn shift(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    if fast_array(rt, o) {
+        let ob = rt.heap.obj_mut(o);
+        if ob.elements.is_empty() {
+            return Ok(Value::Undefined);
+        }
+        let v = ob.elements.remove(0);
+        return Ok(if v.is_empty() { Value::Undefined } else { v });
+    }
+    let n = length_of(rt, Value::Object(o))?;
+    if n == 0 {
+        set_len(rt, o, 0)?;
+        return Ok(Value::Undefined);
+    }
+    let first = get_index(rt, Value::Object(o), 0)?;
+    for i in 1..n {
+        if has_index(rt, o, i) {
+            let v = get_index(rt, Value::Object(o), i)?;
+            set_index(rt, o, i - 1, v)?;
+        } else {
+            delete_index(rt, o, i - 1)?;
+        }
+    }
+    delete_index(rt, o, n - 1)?;
+    set_len(rt, o, n - 1)?;
+    Ok(first)
+}
+
+fn unshift(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    if fast_array(rt, o) {
+        let ob = rt.heap.obj_mut(o);
+        if ob.elements.len() + args.len() <= MAX_LEN {
+            ob.elements.splice(0..0, args.iter().copied());
+            return Ok(Value::Number(ob.elements.len() as f64));
+        }
+    }
+    let n = length_of(rt, Value::Object(o))?;
+    let k = args.len();
+    if k > 0 {
+        for i in (0..n).rev() {
+            if has_index(rt, o, i) {
+                let v = get_index(rt, Value::Object(o), i)?;
+                set_index(rt, o, i + k, v)?;
+            } else {
+                delete_index(rt, o, i + k)?;
+            }
+        }
+        for (j, &v) in args.iter().enumerate() {
+            set_index(rt, o, j, v)?;
+        }
+    }
+    set_len(rt, o, n + k)?;
+    Ok(Value::Number((n + k) as f64))
+}
+
+// ----------------------------------------------------- cópias e cortes
+
+fn slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    let start = relative_index(rt, arg(args, 0), n, 0)?;
+    let end = relative_index(rt, arg(args, 1), n, n)?;
+    if rt.heap.obj(o).is_array() {
+        let els = &rt.heap.obj(o).elements;
+        let e = end.min(els.len());
+        let items = if start < e {
+            els[start..e].to_vec()
+        } else {
+            Vec::new()
+        };
+        if items.iter().all(|v| !v.is_empty()) {
+            return Ok(Value::Object(new_array(rt, items)));
+        }
+    }
+    let a = new_array(rt, Vec::new());
+    let mut j = 0;
+    for i in start..end.max(start) {
+        if has_index(rt, o, i) {
+            let v = get_index(rt, Value::Object(o), i)?;
+            rt.heap.obj_mut(a).elements.resize(j, Value::Empty);
+            rt.heap.obj_mut(a).elements.push(v);
+        }
+        j += 1;
+    }
+    rt.heap.obj_mut(a).elements.resize(j, Value::Empty);
+    Ok(Value::Object(a))
+}
+
+fn splice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    let start = relative_index(rt, arg(args, 0), n, 0)?;
+    let del = match args.len() {
+        0 => 0,
+        1 => n - start,
+        _ => {
+            let d = rt.to_integer(args[1])?;
+            (d.max(0.0) as usize).min(n - start)
+        }
+    };
+    let items: &[Value] = if args.len() > 2 { &args[2..] } else { &[] };
+    check_len(rt, n - del + items.len())?;
+    if fast_array(rt, o) && rt.heap.obj(o).elements.len() == n {
+        let removed: Vec<Value> = rt
+            .heap
+            .obj_mut(o)
+            .elements
+            .splice(start..start + del, items.iter().copied())
+            .collect();
+        return Ok(Value::Object(new_array(rt, removed)));
+    }
+    // Genérico: lê tudo, edita e regrava.
+    let removed = new_array(rt, Vec::new());
+    for i in 0..del {
+        if has_index(rt, o, start + i) {
+            let v = get_index(rt, Value::Object(o), start + i)?;
+            rt.heap.obj_mut(removed).elements.resize(i, Value::Empty);
+            rt.heap.obj_mut(removed).elements.push(v);
+        }
+    }
+    rt.heap.obj_mut(removed).elements.resize(del, Value::Empty);
+    let ic = items.len();
+    if ic < del {
+        for k in start..n - del {
+            if has_index(rt, o, k + del) {
+                let v = get_index(rt, Value::Object(o), k + del)?;
+                set_index(rt, o, k + ic, v)?;
+            } else {
+                delete_index(rt, o, k + ic)?;
+            }
+        }
+        for k in (n - del + ic..n).rev() {
+            delete_index(rt, o, k)?;
+        }
+    } else if ic > del {
+        for k in (start..n - del).rev() {
+            if has_index(rt, o, k + del) {
+                let v = get_index(rt, Value::Object(o), k + del)?;
+                set_index(rt, o, k + ic, v)?;
+            } else {
+                delete_index(rt, o, k + ic)?;
+            }
+        }
+    }
+    for (j, &v) in items.iter().enumerate() {
+        set_index(rt, o, start + j, v)?;
+    }
+    set_len(rt, o, n - del + ic)?;
+    Ok(Value::Object(removed))
+}
+
+fn is_spreadable(rt: &mut Runtime, v: Value) -> Result<bool, Value> {
+    let Value::Object(o) = v else {
+        return Ok(false);
+    };
+    let sk = Key::Sym(rt.syms.is_concat_spreadable);
+    let s = rt.get_prop(v, sk)?;
+    if !s.is_undefined() {
+        return Ok(rt.to_boolean(s));
+    }
+    Ok(rt.heap.obj(o).is_array())
+}
+
+fn concat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let a = new_array(rt, Vec::new());
+    let first = [Value::Object(o)];
+    for &item in first.iter().chain(args.iter()) {
+        if is_spreadable(rt, item)? {
+            let Value::Object(io) = item else { continue };
+            if rt.heap.obj(io).is_array() {
+                let els = rt.heap.obj(io).elements.clone();
+                if els.iter().all(|v| !v.is_empty()) {
+                    let total = rt.heap.obj(a).elements.len() + els.len();
+                    check_len(rt, total)?;
+                    rt.heap.obj_mut(a).elements.extend(els);
+                    continue;
+                }
+            }
+            let n = length_of(rt, item)?;
+            let base = rt.heap.obj(a).elements.len();
+            check_len(rt, base + n)?;
+            for i in 0..n {
+                let v = if has_index(rt, io, i) {
+                    get_index(rt, item, i)?
+                } else {
+                    Value::Empty
+                };
+                rt.heap.obj_mut(a).elements.push(v);
+            }
+        } else {
+            rt.heap.obj_mut(a).elements.push(item);
+        }
+    }
+    Ok(Value::Object(a))
+}
+
+fn join(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    if rt.join_stack.contains(&o) {
+        return Ok(Value::String(rt.atoms.empty));
+    }
+    let sep_v = arg(args, 0);
+    let sep: Vec<u16> = if sep_v.is_undefined() {
+        vec![b',' as u16]
+    } else {
+        let s = rt.to_string(sep_v)?;
+        rt.heap.str(s).to_units()
+    };
+    let n = length_of(rt, Value::Object(o))?;
+    rt.join_stack.push(o);
+    let r = join_inner(rt, o, n, &sep);
+    rt.join_stack.pop();
+    let units = r?;
+    Ok(rt.units_value(units))
+}
+
+fn join_inner(rt: &mut Runtime, o: ObjRef, n: usize, sep: &[u16]) -> Result<Vec<u16>, Value> {
+    let mut out: Vec<u16> = Vec::new();
+    for i in 0..n {
+        if i > 0 {
+            out.extend_from_slice(sep);
+        }
+        let v = get_index(rt, Value::Object(o), i)?;
+        if v.is_nullish() {
+            continue;
+        }
+        let s = rt.to_string(v)?;
+        out.extend(rt.heap.str(s).units());
+    }
+    Ok(out)
+}
+
+fn to_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let jk = super::key(rt, "join");
+    let f = rt.get_prop(Value::Object(o), jk)?;
+    if rt.is_callable(f) {
+        return rt.call_function(f, Value::Object(o), &[]);
+    }
+    super::object::to_string(rt, Value::Object(o), &[])
+}
+
+// ------------------------------------------------------------- busca
+
+fn index_of(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    let target = arg(args, 0);
+    let start = relative_index(rt, arg(args, 1), n, 0)?;
+    if rt.heap.obj(o).is_array() {
+        let els = &rt.heap.obj(o).elements;
+        for (i, v) in els.iter().enumerate().skip(start) {
+            if !v.is_empty() && rt.strict_equals(*v, target) {
+                return Ok(Value::Number(i as f64));
+            }
+        }
+        return Ok(Value::Number(-1.0));
+    }
+    for i in start..n {
+        if has_index(rt, o, i) {
+            let v = get_index(rt, Value::Object(o), i)?;
+            if rt.strict_equals(v, target) {
+                return Ok(Value::Number(i as f64));
+            }
+        }
+    }
+    Ok(Value::Number(-1.0))
+}
+
+fn last_index_of(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    if n == 0 {
+        return Ok(Value::Number(-1.0));
+    }
+    let target = arg(args, 0);
+    let from = if args.len() > 1 {
+        let f = rt.to_integer(args[1])?;
+        if f < 0.0 {
+            let x = n as f64 + f;
+            if x < 0.0 {
+                return Ok(Value::Number(-1.0));
+            }
+            x as usize
+        } else {
+            (f as usize).min(n - 1)
+        }
+    } else {
+        n - 1
+    };
+    for i in (0..=from).rev() {
+        if has_index(rt, o, i) {
+            let v = get_index(rt, Value::Object(o), i)?;
+            if rt.strict_equals(v, target) {
+                return Ok(Value::Number(i as f64));
+            }
+        }
+    }
+    Ok(Value::Number(-1.0))
+}
+
+fn includes(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    let target = arg(args, 0);
+    let start = relative_index(rt, arg(args, 1), n, 0)?;
+    for i in start..n {
+        let v = get_index(rt, Value::Object(o), i)?;
+        if rt.same_value_zero(v, target) {
+            return Ok(Value::Bool(true));
+        }
+    }
+    Ok(Value::Bool(false))
+}
+
+// ------------------------------------------------------ iteração com função
+
+/// Percorre índices existentes chamando `f(valor, índice, array)`;
+/// `visit` decide se para (devolve `Some`).
+fn each<T>(
+    rt: &mut Runtime,
+    this: Value,
+    args: &[Value],
+    rev: bool,
+    skip_holes: bool,
+    mut visit: impl FnMut(&mut Runtime, usize, Value, Value) -> Result<Option<T>, Value>,
+) -> Result<Option<T>, Value> {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    let f = require_callable(rt, arg(args, 0))?;
+    let t = arg(args, 1);
+    let ov = Value::Object(o);
+    for j in 0..n {
+        let i = if rev { n - 1 - j } else { j };
+        if skip_holes && !has_index(rt, o, i) {
+            continue;
+        }
+        let v = get_index(rt, ov, i)?;
+        let r = rt.call_function(f, t, &[v, Value::Number(i as f64), ov])?;
+        if let Some(x) = visit(rt, i, v, r)? {
+            return Ok(Some(x));
+        }
+    }
+    Ok(None)
+}
+
+fn for_each(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    each::<()>(rt, this, args, false, true, |_, _, _, _| Ok(None))?;
+    Ok(Value::Undefined)
+}
+
+fn map(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let n = length_of(rt, Value::Object(o))?;
+    check_len(rt, n)?;
+    let a = new_array(rt, vec![Value::Empty; n]);
+    each::<()>(rt, Value::Object(o), args, false, true, |rt, i, _, r| {
+        if let Some(slot) = rt.heap.obj_mut(a).elements.get_mut(i) {
+            *slot = r;
+        }
+        Ok(None)
+    })?;
+    Ok(Value::Object(a))
+}
+
+fn filter(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let a = new_array(rt, Vec::new());
+    each::<()>(rt, this, args, false, true, |rt, _, v, r| {
+        if rt.to_boolean(r) {
+            rt.heap.obj_mut(a).elements.push(v);
+        }
+        Ok(None)
+    })?;
+    Ok(Value::Object(a))
+}
+
+fn some(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let r = each(rt, this, args, false, true, |rt, _, _, r| {
+        Ok(if rt.to_boolean(r) { Some(()) } else { None })
+    })?;
+    Ok(Value::Bool(r.is_some()))
+}
+
+fn every(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let r = each(rt, this, args, false, true, |rt, _, _, r| {
+        Ok(if rt.to_boolean(r) { None } else { Some(()) })
+    })?;
+    Ok(Value::Bool(r.is_none()))
+}
+
+fn find(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let r = each(rt, this, args, false, false, |rt, _, v, r| {
+        Ok(if rt.to_boolean(r) { Some(v) } else { None })
+    })?;
+    Ok(r.unwrap_or(Value::Undefined))
+}
+
+fn find_index(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let r = each(rt, this, args, false, false, |rt, i, _, r| {
+        Ok(if rt.to_boolean(r) { Some(i) } else { None })
+    })?;
+    Ok(Value::Number(r.map_or(-1.0, |i| i as f64)))
+}
+
+fn find_last(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let r = each(rt, this, args, true, false, |rt, _, v, r| {
+        Ok(if rt.to_boolean(r) { Some(v) } else { None })
+    })?;
+    Ok(r.unwrap_or(Value::Undefined))
+}
+
+fn find_last_index(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let r = each(rt, this, args, true, false, |rt, i, _, r| {
+        Ok(if rt.to_boolean(r) { Some(i) } else { None })
+    })?;
+    Ok(Value::Number(r.map_or(-1.0, |i| i as f64)))
+}
+
+fn reduce_impl(rt: &mut Runtime, this: Value, args: &[Value], rev: bool) -> NResult {
+    let o = this_obj(rt, this)?;
+    let ov = Value::Object(o);
+    let n = length_of(rt, ov)?;
+    let f = require_callable(rt, arg(args, 0))?;
+    let mut idx: Vec<usize> = Vec::new();
+    let order = |j: usize| if rev { n - 1 - j } else { j };
+    let mut j = 0;
+    let mut acc = if args.len() >= 2 {
+        args[1]
+    } else {
+        loop {
+            if j >= n {
+                return Err(rt.type_error("Reduce of empty array with no initial value"));
+            }
+            let i = order(j);
+            j += 1;
+            if has_index(rt, o, i) {
+                break get_index(rt, ov, i)?;
+            }
+        }
+    };
+    idx.clear();
+    while j < n {
+        let i = order(j);
+        j += 1;
+        if !has_index(rt, o, i) {
+            continue;
+        }
+        let v = get_index(rt, ov, i)?;
+        acc = rt.call_function(f, Value::Undefined, &[acc, v, Value::Number(i as f64), ov])?;
+    }
+    Ok(acc)
+}
+
+fn reduce(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    reduce_impl(rt, this, args, false)
+}
+
+fn reduce_right(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    reduce_impl(rt, this, args, true)
+}
+
+// ------------------------------------------------------------ ordenação
+
+/// Ordenação estável (merge sort) com comparador que pode lançar.
+fn merge_sort(
+    rt: &mut Runtime,
+    v: &mut Vec<Value>,
+    cmp: &mut dyn FnMut(&mut Runtime, Value, Value) -> Result<bool, Value>,
+) -> Result<(), Value> {
+    // `cmp(a, b)` = a deve vir depois de b (a > b).
+    let n = v.len();
+    if n < 2 {
+        return Ok(());
+    }
+    // Inserção para pedaços pequenos.
+    const RUN: usize = 16;
+    let mut start = 0;
+    while start < n {
+        let end = (start + RUN).min(n);
+        for i in start + 1..end {
+            let mut j = i;
+            while j > start && cmp(rt, v[j - 1], v[j])? {
+                v.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        start = end;
+    }
+    let mut width = RUN;
+    let mut buf = v.clone();
+    while width < n {
+        let mut lo = 0;
+        while lo < n {
+            let mid = (lo + width).min(n);
+            let hi = (lo + 2 * width).min(n);
+            let (mut i, mut j, mut k) = (lo, mid, lo);
+            while i < mid && j < hi {
+                if cmp(rt, v[i], v[j])? {
+                    buf[k] = v[j];
+                    j += 1;
+                } else {
+                    buf[k] = v[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            buf[k..k + (mid - i)].copy_from_slice(&v[i..mid]);
+            k += mid - i;
+            buf[k..k + (hi - j)].copy_from_slice(&v[j..hi]);
+            lo = hi;
+        }
+        std::mem::swap(v, &mut buf);
+        width *= 2;
+    }
+    Ok(())
+}
+
+fn sort(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let cmpf = arg(args, 0);
+    if !cmpf.is_undefined() && !rt.is_callable(cmpf) {
+        return Err(rt.type_error(
+            "The comparison function must be either a function or undefined",
+        ));
+    }
+    let o = this_obj(rt, this)?;
+    let ov = Value::Object(o);
+    let n = length_of(rt, ov)?;
+    let mut vals = Vec::with_capacity(n);
+    let mut undefs = 0;
+    for i in 0..n {
+        if !has_index(rt, o, i) {
+            continue;
+        }
+        let v = get_index(rt, ov, i)?;
+        if v.is_undefined() {
+            undefs += 1;
+        } else {
+            rt.temp_root(v);
+            vals.push(v);
+        }
+    }
+    let holes = n - vals.len() - undefs;
+    if cmpf.is_undefined() {
+        // Compara pelas strings (pré-calculadas).
+        let mut keyed: Vec<Value> = Vec::with_capacity(vals.len());
+        for &v in &vals {
+            let s = match v {
+                Value::String(_) => v,
+                _ => Value::String(rt.to_string(v)?),
+            };
+            keyed.push(s);
+        }
+        let mut idx: Vec<usize> = (0..vals.len()).collect();
+        idx.sort_by(|&a, &b| {
+            let (Value::String(x), Value::String(y)) = (keyed[a], keyed[b]) else {
+                return std::cmp::Ordering::Equal;
+            };
+            rt.heap.str(x).compare(rt.heap.str(y))
+        });
+        vals = idx.into_iter().map(|i| vals[i]).collect();
+    } else {
+        let mut cmp = |rt: &mut Runtime, a: Value, b: Value| -> Result<bool, Value> {
+            let r = rt.call_function(cmpf, Value::Undefined, &[a, b])?;
+            let x = match r {
+                Value::Number(x) => x,
+                _ => rt.to_number(r)?,
+            };
+            Ok(x > 0.0)
+        };
+        merge_sort(rt, &mut vals, &mut cmp)?;
+    }
+    let total = vals.len();
+    if fast_array(rt, o) && rt.heap.obj(o).elements.len() == n {
+        let ob = rt.heap.obj_mut(o);
+        ob.elements.clear();
+        ob.elements.extend(vals);
+        ob.elements
+            .extend(std::iter::repeat(Value::Undefined).take(undefs));
+        ob.elements.extend(std::iter::repeat(Value::Empty).take(holes));
+        return Ok(ov);
+    }
+    for (i, v) in vals.into_iter().enumerate() {
+        set_index(rt, o, i, v)?;
+    }
+    for i in total..total + undefs {
+        set_index(rt, o, i, Value::Undefined)?;
+    }
+    for i in total + undefs..n {
+        delete_index(rt, o, i)?;
+    }
+    Ok(ov)
+}
+
+fn reverse(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let ov = Value::Object(o);
+    if fast_array(rt, o) {
+        rt.heap.obj_mut(o).elements.reverse();
+        return Ok(ov);
+    }
+    let n = length_of(rt, ov)?;
+    for lo in 0..n / 2 {
+        let hi = n - 1 - lo;
+        let (le, he) = (has_index(rt, o, lo), has_index(rt, o, hi));
+        let lv = get_index(rt, ov, lo)?;
+        let hv = get_index(rt, ov, hi)?;
+        if he {
+            set_index(rt, o, lo, hv)?;
+        } else {
+            delete_index(rt, o, lo)?;
+        }
+        if le {
+            set_index(rt, o, hi, lv)?;
+        } else {
+            delete_index(rt, o, hi)?;
+        }
+    }
+    Ok(ov)
+}
+
+fn fill(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let ov = Value::Object(o);
+    let n = length_of(rt, ov)?;
+    let v = arg(args, 0);
+    let s = relative_index(rt, arg(args, 1), n, 0)?;
+    let e = relative_index(rt, arg(args, 2), n, n)?;
+    for i in s..e.max(s) {
+        set_index(rt, o, i, v)?;
+    }
+    Ok(ov)
+}
+
+fn flatten_into(
+    rt: &mut Runtime,
+    out: ObjRef,
+    src: Value,
+    depth: f64,
+    mapper: Option<(Value, Value)>,
+) -> Result<(), Value> {
+    let Value::Object(so) = src else { return Ok(()) };
+    let n = length_of(rt, src)?;
+    for i in 0..n {
+        if !has_index(rt, so, i) {
+            continue;
+        }
+        let mut v = get_index(rt, src, i)?;
+        if let Some((f, t)) = mapper {
+            v = rt.call_function(f, t, &[v, Value::Number(i as f64), src])?;
+        }
+        let is_arr = matches!(v, Value::Object(x) if rt.heap.obj(x).is_array());
+        if depth > 0.0 && is_arr {
+            flatten_into(rt, out, v, depth - 1.0, None)?;
+        } else {
+            let len = rt.heap.obj(out).elements.len();
+            check_len(rt, len + 1)?;
+            rt.heap.obj_mut(out).elements.push(v);
+        }
+    }
+    Ok(())
+}
+
+fn flat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let d = arg(args, 0);
+    let depth = if d.is_undefined() {
+        1.0
+    } else {
+        rt.to_integer(d)?
+    };
+    let a = new_array(rt, Vec::new());
+    flatten_into(rt, a, Value::Object(o), depth, None)?;
+    Ok(Value::Object(a))
+}
+
+fn flat_map(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let f = require_callable(rt, arg(args, 0))?;
+    let a = new_array(rt, Vec::new());
+    flatten_into(rt, a, Value::Object(o), 1.0, Some((f, arg(args, 1))))?;
+    Ok(Value::Object(a))
+}
+
+fn at(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let ov = Value::Object(o);
+    let n = length_of(rt, ov)? as f64;
+    let i = rt.to_integer(arg(args, 0))?;
+    let k = if i < 0.0 { n + i } else { i };
+    if k < 0.0 || k >= n {
+        return Ok(Value::Undefined);
+    }
+    get_index(rt, ov, k as usize)
+}
+
+fn copy_within(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    let ov = Value::Object(o);
+    let n = length_of(rt, ov)?;
+    let to = relative_index(rt, arg(args, 0), n, 0)?;
+    let from = relative_index(rt, arg(args, 1), n, 0)?;
+    let end = relative_index(rt, arg(args, 2), n, n)?;
+    let count = end.saturating_sub(from).min(n - to);
+    let mut items = Vec::with_capacity(count);
+    for i in 0..count {
+        let present = has_index(rt, o, from + i);
+        let v = if present {
+            get_index(rt, ov, from + i)?
+        } else {
+            Value::Empty
+        };
+        items.push(v);
+    }
+    for (i, v) in items.into_iter().enumerate() {
+        if v.is_empty() {
+            delete_index(rt, o, to + i)?;
+        } else {
+            set_index(rt, o, to + i, v)?;
+        }
+    }
+    Ok(ov)
+}
+
+// ------------------------------------------------------------ iteradores
+
+fn keys(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    Ok(rt.new_array_iter(Value::Object(o), IterKind::Keys))
+}
+
+fn values(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    Ok(rt.new_array_iter(Value::Object(o), IterKind::Values))
+}
+
+fn entries(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    Ok(rt.new_array_iter(Value::Object(o), IterKind::Entries))
+}

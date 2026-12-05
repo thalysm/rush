@@ -1,0 +1,12 @@
+[package]
+name = "rush-text"
+description = "Adaptador de fontes do Rush: descoberta de fontes do sistema, medição e cache de glifos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rush-gfx.workspace = true
+rush-font.workspace = true
+fontdue.workspace = true

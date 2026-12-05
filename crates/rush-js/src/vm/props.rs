@@ -1,0 +1,892 @@
+//! Operações de propriedade com a semântica completa: cadeia de protótipos,
+//! getters/setters, atributos e propriedades "virtuais" (`length` de array,
+//! índices de string, `prototype` criado sob demanda).
+
+use crate::bytecode::Ic;
+use crate::heap::{
+    Accessor, ObjKind, Object, PropLoc, ACCESSOR, CONFIGURABLE, DEFAULT_ATTRS, DICT_SHAPE,
+    ENUMERABLE, HIDDEN, WRITABLE,
+};
+use crate::string::JsString;
+use crate::value::{Key, ObjRef, Value};
+
+use super::{JsResult, Runtime};
+
+/// Descritor de propriedade (campos ausentes = `None`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PropDesc {
+    pub(crate) value: Option<Value>,
+    pub(crate) get: Option<Value>,
+    pub(crate) set: Option<Value>,
+    pub(crate) writable: Option<bool>,
+    pub(crate) enumerable: Option<bool>,
+    pub(crate) configurable: Option<bool>,
+}
+
+impl PropDesc {
+    pub(crate) fn data(v: Value, attrs: u8) -> PropDesc {
+        PropDesc {
+            value: Some(v),
+            get: None,
+            set: None,
+            writable: Some(attrs & WRITABLE != 0),
+            enumerable: Some(attrs & ENUMERABLE != 0),
+            configurable: Some(attrs & CONFIGURABLE != 0),
+        }
+    }
+
+    pub(crate) fn is_accessor(&self) -> bool {
+        self.get.is_some() || self.set.is_some()
+    }
+}
+
+/// Propriedade própria lida: valor (ou par get/set) e atributos.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OwnProp {
+    Data(Value, u8),
+    Accessor(Value, Value, u8),
+}
+
+/// Lê uma propriedade de dados pela cadeia sem chamar getters (para montar
+/// mensagens de erro sem efeitos colaterais).
+pub(crate) fn get_data_quiet(rt: &Runtime, o: ObjRef, key: Key) -> Option<Value> {
+    let mut cur = Some(o);
+    let mut n = 0;
+    while let Some(c) = cur {
+        if let Some((loc, attrs)) = rt.heap.find_own(c, key) {
+            if attrs & ACCESSOR != 0 {
+                return None;
+            }
+            return Some(rt.heap.read_loc(c, loc));
+        }
+        cur = rt.heap.obj(c).proto;
+        n += 1;
+        if n > 1000 {
+            break;
+        }
+    }
+    None
+}
+
+impl Runtime {
+    /// Define propriedade de dados nova ou sobrescreve (sem checagens).
+    pub(crate) fn define_data(&mut self, o: ObjRef, key: Key, v: Value, attrs: u8) {
+        match self.heap.find_own(o, key) {
+            Some((loc, a)) => {
+                if a != attrs {
+                    self.heap.set_attrs(o, key, attrs);
+                    if let Some((loc, _)) = self.heap.find_own(o, key) {
+                        self.heap.write_loc(o, loc, v);
+                    }
+                } else {
+                    self.heap.write_loc(o, loc, v);
+                }
+            }
+            None => self.heap.add_prop(o, key, v, attrs),
+        }
+    }
+
+    /// Define acessor (getter/setter); mescla com o par existente.
+    pub(crate) fn define_accessor(
+        &mut self,
+        o: ObjRef,
+        key: Key,
+        get: Option<Value>,
+        set: Option<Value>,
+        attrs: u8,
+    ) {
+        if let Some((loc, a)) = self.heap.find_own(o, key) {
+            if a & ACCESSOR != 0 {
+                if let Value::Object(acc) = self.heap.read_loc(o, loc) {
+                    if let ObjKind::Accessor(p) = &mut self.heap.obj_mut(acc).kind {
+                        if let Some(g) = get {
+                            p.get = g;
+                        }
+                        if let Some(s) = set {
+                            p.set = s;
+                        }
+                    }
+                    if a != attrs | ACCESSOR {
+                        self.heap.set_attrs(o, key, attrs | ACCESSOR);
+                    }
+                    return;
+                }
+            }
+        }
+        let acc = self.alloc_obj(Object::new(
+            None,
+            ObjKind::Accessor(Box::new(Accessor {
+                get: get.unwrap_or(Value::Undefined),
+                set: set.unwrap_or(Value::Undefined),
+            })),
+        ));
+        self.define_data(o, key, Value::Object(acc), attrs | ACCESSOR);
+    }
+
+    fn accessor_pair(&self, v: Value) -> (Value, Value) {
+        if let Value::Object(a) = v {
+            if let ObjKind::Accessor(p) = &self.heap.obj(a).kind {
+                return (p.get, p.set);
+            }
+        }
+        (Value::Undefined, Value::Undefined)
+    }
+
+    /// Valor de um slot, materializando o `prototype` preguiçoso.
+    fn slot_value(&mut self, o: ObjRef, loc: PropLoc) -> Value {
+        let v = self.heap.read_loc(o, loc);
+        if v.is_empty() {
+            if let PropLoc::Slot(_) | PropLoc::Dict(_) = loc {
+                return self.materialize_prototype(o, loc);
+            }
+        }
+        v
+    }
+
+    /// Cria o objeto `prototype` de uma função na primeira leitura.
+    fn materialize_prototype(&mut self, f: ObjRef, loc: PropLoc) -> Value {
+        let p = self.alloc_obj(Object::new(self.realm.object_proto, ObjKind::Ordinary));
+        let ck = self.atoms.constructor;
+        self.heap.add_prop(p, ck, Value::Object(f), HIDDEN);
+        self.heap.write_loc(f, loc, Value::Object(p));
+        Value::Object(p)
+    }
+
+    /// Propriedade própria virtual (comprimento de array, índices de
+    /// string), sem consultar slots.
+    fn virtual_own(&self, o: ObjRef, key: Key) -> Option<OwnProp> {
+        let ob = self.heap.obj(o);
+        match &ob.kind {
+            ObjKind::Array if key == self.atoms.length => {
+                let w = if ob.elems_frozen { 0 } else { WRITABLE };
+                Some(OwnProp::Data(Value::Number(ob.elements.len() as f64), w))
+            }
+            ObjKind::String(s) => {
+                let js = self.heap.str(*s);
+                if key == self.atoms.length {
+                    return Some(OwnProp::Data(Value::Number(js.len() as f64), 0));
+                }
+                match key {
+                    Key::Index(i) if (i as usize) < js.len() => {
+                        Some(OwnProp::Data(Value::Empty, ENUMERABLE))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Lê a propriedade própria (sem protótipo).
+    pub(crate) fn get_own(&mut self, o: ObjRef, key: Key) -> Option<OwnProp> {
+        if let Some(p) = self.virtual_own(o, key) {
+            if let (OwnProp::Data(Value::Empty, a), Key::Index(i)) = (p, key) {
+                // Índice de String: o caractere.
+                if let ObjKind::String(s) = self.heap.obj(o).kind {
+                    let c = self.heap.str(s).at(i as usize);
+                    let v = self.char_string(c);
+                    return Some(OwnProp::Data(v, a));
+                }
+            }
+            return Some(p);
+        }
+        let (loc, attrs) = self.heap.find_own(o, key)?;
+        let v = self.slot_value(o, loc);
+        if attrs & ACCESSOR != 0 {
+            let (g, s) = self.accessor_pair(v);
+            Some(OwnProp::Accessor(g, s, attrs & !ACCESSOR))
+        } else {
+            Some(OwnProp::Data(v, attrs))
+        }
+    }
+
+    pub(crate) fn char_string(&mut self, c: u16) -> Value {
+        if c < 0x80 {
+            let s = self.heap.intern_js(JsString::Latin1(Box::new([c as u8])));
+            return self.root_if_native(Value::String(s));
+        }
+        Value::String(self.alloc_str(JsString::from_units(vec![c])))
+    }
+
+    /// [[Get]] em um objeto, com `receiver` como `this` dos getters.
+    pub(crate) fn get_from(&mut self, o: ObjRef, key: Key, receiver: Value) -> JsResult<Value> {
+        let mut cur = o;
+        loop {
+            let ob = self.heap.obj(cur);
+            let has_virtual = matches!(ob.kind, ObjKind::Array | ObjKind::String(_));
+            if has_virtual {
+                if let Some(p) = self.get_own(cur, key) {
+                    return self.own_value(p, receiver);
+                }
+            } else if let Some((loc, attrs)) = self.heap.find_own(cur, key) {
+                let v = self.slot_value(cur, loc);
+                if attrs & ACCESSOR != 0 {
+                    let (g, _) = self.accessor_pair(v);
+                    return self.call_getter(g, receiver);
+                }
+                return Ok(v);
+            }
+            match self.heap.obj(cur).proto {
+                Some(p) => cur = p,
+                None => return Ok(Value::Undefined),
+            }
+        }
+    }
+
+    fn own_value(&mut self, p: OwnProp, receiver: Value) -> JsResult<Value> {
+        match p {
+            OwnProp::Data(v, _) => Ok(v),
+            OwnProp::Accessor(g, _, _) => self.call_getter(g, receiver),
+        }
+    }
+
+    fn call_getter(&mut self, g: Value, receiver: Value) -> JsResult<Value> {
+        if g.is_undefined() {
+            return Ok(Value::Undefined);
+        }
+        self.call_function(g, receiver, &[])
+    }
+
+    /// [[Get]] em qualquer valor (primitivos usam o protótipo do tipo).
+    pub(crate) fn get_prop(&mut self, v: Value, key: Key) -> JsResult<Value> {
+        match v {
+            Value::Object(o) => self.get_from(o, key, v),
+            Value::String(s) => {
+                let js = self.heap.str(s);
+                if key == self.atoms.length {
+                    return Ok(Value::Number(js.len() as f64));
+                }
+                if let Key::Index(i) = key {
+                    if (i as usize) < js.len() {
+                        let c = js.at(i as usize);
+                        return Ok(self.char_string(c));
+                    }
+                }
+                let p = self.realm.string_proto.expect("String.prototype");
+                self.get_from(p, key, v)
+            }
+            Value::Number(_) => {
+                let p = self.realm.number_proto.expect("Number.prototype");
+                self.get_from(p, key, v)
+            }
+            Value::Bool(_) => {
+                let p = self.realm.boolean_proto.expect("Boolean.prototype");
+                self.get_from(p, key, v)
+            }
+            Value::Symbol(_) => {
+                let p = self.realm.symbol_proto.expect("Symbol.prototype");
+                self.get_from(p, key, v)
+            }
+            Value::Undefined | Value::Null | Value::Empty => {
+                let what = if matches!(v, Value::Null) {
+                    "null"
+                } else {
+                    "undefined"
+                };
+                let k = self.key_display(key);
+                Err(self.type_error(&format!(
+                    "Cannot read properties of {what} (reading '{k}')"
+                )))
+            }
+        }
+    }
+
+    /// Leitura com cache inline: guarda onde a propriedade foi achada.
+    pub(crate) fn get_prop_ic(&mut self, v: Value, key: Key, ic: &std::cell::Cell<Ic>) -> JsResult<Value> {
+        if let Value::Object(o) = v {
+            let ob = self.heap.obj(o);
+            if !matches!(ob.kind, ObjKind::Array | ObjKind::String(_)) || !matches!(key, Key::Index(_))
+            {
+                if let Some(entry) = self.ic_lookup(o, key) {
+                    ic.set(entry);
+                }
+            }
+            return self.get_from(o, key, v);
+        }
+        self.get_prop(v, key)
+    }
+
+    /// Calcula a entrada de cache para (objeto, chave), se cacheável.
+    fn ic_lookup(&self, o: ObjRef, key: Key) -> Option<Ic> {
+        let ob = self.heap.obj(o);
+        if matches!(ob.kind, ObjKind::Array | ObjKind::String(_)) && key == self.atoms.length {
+            return None;
+        }
+        let epoch = self.heap.epoch;
+        match self.heap.find_own(o, key) {
+            Some((PropLoc::Slot(s), a)) if a & ACCESSOR == 0 => Some(Ic {
+                shape: ob.shape,
+                slot: s,
+                holder: u32::MAX,
+                holder_shape: 0,
+                epoch,
+            }),
+            Some((PropLoc::Dict(i), a)) if a & ACCESSOR == 0 => Some(Ic {
+                shape: DICT_SHAPE,
+                slot: i,
+                holder: u32::MAX,
+                holder_shape: 0,
+                epoch,
+            }),
+            Some(_) => None,
+            None => {
+                if ob.shape == DICT_SHAPE {
+                    return None;
+                }
+                let p = ob.proto?;
+                let pb = self.heap.obj(p);
+                if matches!(pb.kind, ObjKind::Array | ObjKind::String(_)) {
+                    return None;
+                }
+                match self.heap.find_own(p, key) {
+                    Some((PropLoc::Slot(s), a)) if a & ACCESSOR == 0 => Some(Ic {
+                        shape: ob.shape,
+                        slot: s,
+                        holder: p.0,
+                        holder_shape: pb.shape,
+                        epoch,
+                    }),
+                    Some((PropLoc::Dict(i), a)) if a & ACCESSOR == 0 => Some(Ic {
+                        shape: ob.shape,
+                        slot: i,
+                        holder: p.0,
+                        holder_shape: DICT_SHAPE,
+                        epoch,
+                    }),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Tenta o cache inline; `None` = falha (caminho lento).
+    #[inline]
+    pub(crate) fn ic_get(&self, o: ObjRef, key: Key, ic: Ic) -> Option<Value> {
+        if ic.epoch != self.heap.epoch {
+            return None;
+        }
+        let ob = self.heap.obj(o);
+        if ic.holder == u32::MAX {
+            if ic.shape == DICT_SHAPE {
+                let d = ob.dict.as_ref()?;
+                let e = d.entries.get(ic.slot as usize)?;
+                if e.live && e.key == key && e.attrs & ACCESSOR == 0 && !e.value.is_empty() {
+                    return Some(e.value);
+                }
+                return None;
+            }
+            if ob.shape != ic.shape {
+                return None;
+            }
+            let v = *ob.slots.get(ic.slot as usize)?;
+            return if v.is_empty() { None } else { Some(v) };
+        }
+        if ob.shape != ic.shape || ob.proto.map(|p| p.0) != Some(ic.holder) {
+            return None;
+        }
+        let h = self.heap.obj(ObjRef(ic.holder));
+        if ic.holder_shape == DICT_SHAPE {
+            let d = h.dict.as_ref()?;
+            let e = d.entries.get(ic.slot as usize)?;
+            if e.live && e.key == key && e.attrs & ACCESSOR == 0 && !e.value.is_empty() {
+                return Some(e.value);
+            }
+            return None;
+        }
+        if h.shape != ic.holder_shape {
+            return None;
+        }
+        let v = *h.slots.get(ic.slot as usize)?;
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    /// Escrita via cache: só propriedade própria de dados gravável já
+    /// existente.
+    #[inline]
+    pub(crate) fn ic_set(&mut self, o: ObjRef, ic: Ic, v: Value) -> bool {
+        if ic.epoch != self.heap.epoch || ic.holder != u32::MAX || ic.shape == DICT_SHAPE {
+            return false;
+        }
+        let ob = self.heap.obj_mut(o);
+        if ob.shape != ic.shape {
+            return false;
+        }
+        match ob.slots.get_mut(ic.slot as usize) {
+            Some(s) => {
+                *s = v;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Entrada de cache para escrita (propriedade própria gravável).
+    pub(crate) fn ic_for_set(&self, o: ObjRef, key: Key) -> Option<Ic> {
+        let ob = self.heap.obj(o);
+        if ob.shape == DICT_SHAPE || matches!(ob.kind, ObjKind::Array | ObjKind::String(_)) {
+            return None;
+        }
+        match self.heap.find_own(o, key) {
+            Some((PropLoc::Slot(s), a)) if a & ACCESSOR == 0 && a & WRITABLE != 0 => Some(Ic {
+                shape: ob.shape,
+                slot: s,
+                holder: u32::MAX,
+                holder_shape: 0,
+                epoch: self.heap.epoch,
+            }),
+            _ => None,
+        }
+    }
+
+    /// [[Set]]; `strict` decide se falha silenciosa vira TypeError.
+    pub(crate) fn set_prop(&mut self, target: Value, key: Key, v: Value, strict: bool) -> JsResult<()> {
+        let ok = match target {
+            Value::Object(o) => self.set_on(o, key, v, target)?,
+            Value::Undefined | Value::Null | Value::Empty => {
+                let what = if matches!(target, Value::Null) {
+                    "null"
+                } else {
+                    "undefined"
+                };
+                let k = self.key_display(key);
+                return Err(self.type_error(&format!(
+                    "Cannot set properties of {what} (setting '{k}')"
+                )));
+            }
+            _ => {
+                // Primitivo: só setters do protótipo têm efeito.
+                let proto = match target {
+                    Value::String(_) => self.realm.string_proto,
+                    Value::Number(_) => self.realm.number_proto,
+                    Value::Bool(_) => self.realm.boolean_proto,
+                    _ => self.realm.symbol_proto,
+                };
+                let mut cur = proto;
+                let mut done = false;
+                while let Some(c) = cur {
+                    if let Some(p) = self.get_own(c, key) {
+                        if let OwnProp::Accessor(_, s, _) = p {
+                            if !s.is_undefined() {
+                                self.call_function(s, target, &[v])?;
+                                done = true;
+                            }
+                        }
+                        break;
+                    }
+                    cur = self.heap.obj(c).proto;
+                }
+                done
+            }
+        };
+        if !ok && strict {
+            let k = self.key_display(key);
+            return Err(self.type_error(&format!(
+                "Cannot assign to read only property '{k}' of object"
+            )));
+        }
+        Ok(())
+    }
+
+    /// OrdinarySet; devolve `false` se a escrita foi recusada.
+    pub(crate) fn set_on(&mut self, o: ObjRef, key: Key, v: Value, receiver: Value) -> JsResult<bool> {
+        // Caminho rápido: elemento de array denso.
+        if let Key::Index(i) = key {
+            let ob = self.heap.obj_mut(o);
+            if !ob.elems_frozen {
+                if let Some(slot) = ob.elements.get_mut(i as usize) {
+                    if !slot.is_empty() {
+                        *slot = v;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let mut cur = o;
+        loop {
+            let ob = self.heap.obj(cur);
+            if matches!(ob.kind, ObjKind::Array) && key == self.atoms.length {
+                if cur != o {
+                    break;
+                }
+                return self.set_array_length(o, v);
+            }
+            if let ObjKind::String(s) = ob.kind {
+                let len = self.heap.str(s).len();
+                if key == self.atoms.length {
+                    return Ok(false);
+                }
+                if let Key::Index(i) = key {
+                    if (i as usize) < len {
+                        return Ok(false);
+                    }
+                }
+            }
+            if let Some((loc, attrs)) = self.heap.find_own(cur, key) {
+                if attrs & ACCESSOR != 0 {
+                    let acc = self.heap.read_loc(cur, loc);
+                    let (_, s) = self.accessor_pair(acc);
+                    if s.is_undefined() {
+                        return Ok(false);
+                    }
+                    self.call_function(s, receiver, &[v])?;
+                    return Ok(true);
+                }
+                if attrs & WRITABLE == 0 {
+                    return Ok(false);
+                }
+                if cur == o {
+                    if let PropLoc::Elem(_) = loc {
+                        if self.heap.obj(o).elems_frozen {
+                            return Ok(false);
+                        }
+                    }
+                    self.heap.write_loc(o, loc, v);
+                    return Ok(true);
+                }
+                break;
+            }
+            match self.heap.obj(cur).proto {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        // Propriedade nova no receptor.
+        let Value::Object(r) = receiver else {
+            return Ok(false);
+        };
+        if r != o {
+            if let Some(p) = self.get_own(r, key) {
+                return match p {
+                    OwnProp::Accessor(..) => Ok(false),
+                    OwnProp::Data(_, a) if a & WRITABLE == 0 => Ok(false),
+                    OwnProp::Data(_, a) => {
+                        self.define_data(r, key, v, a);
+                        Ok(true)
+                    }
+                };
+            }
+        }
+        let rb = self.heap.obj(r);
+        if !rb.extensible {
+            return Ok(false);
+        }
+        if let Key::Index(i) = key {
+            if rb.is_array() && i as usize >= (1 << 26) {
+                return Err(self.range_error("Invalid array length"));
+            }
+        }
+        self.heap.add_prop(r, key, v, DEFAULT_ATTRS);
+        Ok(true)
+    }
+
+    /// `array.length = v`.
+    pub(crate) fn set_array_length(&mut self, o: ObjRef, v: Value) -> JsResult<bool> {
+        let n = self.to_number(v)?;
+        let len = crate::numconv::to_uint32(n);
+        if len as f64 != n {
+            return Err(self.range_error("Invalid array length"));
+        }
+        if len as usize >= (1 << 26) {
+            return Err(self.range_error("Invalid array length"));
+        }
+        let ob = self.heap.obj_mut(o);
+        if ob.elems_frozen {
+            return Ok(ob.elements.len() == len as usize);
+        }
+        let old = ob.elements.len();
+        ob.elements.resize(len as usize, Value::Empty);
+        if (len as usize) < old {
+            // Índices especiais (com atributos) acima do novo comprimento.
+            let extra: Vec<Key> = self
+                .heap
+                .own_keys(o)
+                .into_iter()
+                .filter_map(|(k, _)| match k {
+                    Key::Index(i) if i >= len => Some(k),
+                    _ => None,
+                })
+                .collect();
+            for k in extra {
+                self.heap.remove_prop(o, k);
+            }
+        }
+        Ok(true)
+    }
+
+    /// [[DefineOwnProperty]] (versão simplificada do
+    /// ValidateAndApplyPropertyDescriptor).
+    pub(crate) fn define_own(&mut self, o: ObjRef, key: Key, d: PropDesc) -> JsResult<bool> {
+        let ob = self.heap.obj(o);
+        if matches!(ob.kind, ObjKind::Array) && key == self.atoms.length {
+            if let Some(v) = d.value {
+                self.set_array_length(o, v)?;
+            }
+            if d.writable == Some(false) {
+                self.heap.obj_mut(o).elems_frozen = true;
+            }
+            return Ok(true);
+        }
+        let existing = self.get_own(o, key);
+        let Some(cur) = existing else {
+            if !self.heap.obj(o).extensible {
+                return Ok(false);
+            }
+            let mut attrs = 0;
+            if d.enumerable == Some(true) {
+                attrs |= ENUMERABLE;
+            }
+            if d.configurable == Some(true) {
+                attrs |= CONFIGURABLE;
+            }
+            if d.is_accessor() {
+                self.define_accessor(o, key, d.get, d.set, attrs);
+            } else {
+                if d.writable == Some(true) {
+                    attrs |= WRITABLE;
+                }
+                if let (Key::Index(i), true) = (key, self.heap.obj(o).is_array()) {
+                    if i as usize >= (1 << 26) {
+                        return Err(self.range_error("Invalid array length"));
+                    }
+                }
+                self.heap
+                    .add_prop(o, key, d.value.unwrap_or(Value::Undefined), attrs);
+            }
+            return Ok(true);
+        };
+        let cur_attrs = match cur {
+            OwnProp::Data(_, a) | OwnProp::Accessor(_, _, a) => a,
+        };
+        if cur_attrs & CONFIGURABLE == 0 {
+            // Não configurável: só pode baixar `writable` ou trocar o valor
+            // se for gravável.
+            if d.configurable == Some(true) {
+                return Ok(false);
+            }
+            if let Some(e) = d.enumerable {
+                if e != (cur_attrs & ENUMERABLE != 0) {
+                    return Ok(false);
+                }
+            }
+            match cur {
+                OwnProp::Data(v, a) => {
+                    if d.is_accessor() {
+                        return Ok(false);
+                    }
+                    if a & WRITABLE == 0 {
+                        if d.writable == Some(true) {
+                            return Ok(false);
+                        }
+                        if let Some(nv) = d.value {
+                            return Ok(self.same_value(nv, v));
+                        }
+                        return Ok(true);
+                    }
+                }
+                OwnProp::Accessor(g, s, _) => {
+                    if d.value.is_some() || d.writable.is_some() {
+                        return Ok(false);
+                    }
+                    if d.get.is_some_and(|x| !x.same_ref(g)) || d.set.is_some_and(|x| !x.same_ref(s)) {
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        let mut attrs = cur_attrs;
+        if let Some(e) = d.enumerable {
+            attrs = if e { attrs | ENUMERABLE } else { attrs & !ENUMERABLE };
+        }
+        if let Some(c) = d.configurable {
+            attrs = if c {
+                attrs | CONFIGURABLE
+            } else {
+                attrs & !CONFIGURABLE
+            };
+        }
+        if d.is_accessor() {
+            let (mut g, mut s) = match cur {
+                OwnProp::Accessor(g, s, _) => (g, s),
+                _ => (Value::Undefined, Value::Undefined),
+            };
+            if let Some(x) = d.get {
+                g = x;
+            }
+            if let Some(x) = d.set {
+                s = x;
+            }
+            if let OwnProp::Data(..) = cur {
+                self.heap.remove_prop(o, key);
+            }
+            self.define_accessor(o, key, Some(g), Some(s), attrs & !WRITABLE);
+            return Ok(true);
+        }
+        let (mut v, was_accessor) = match cur {
+            OwnProp::Data(v, _) => (v, false),
+            OwnProp::Accessor(..) => (Value::Undefined, true),
+        };
+        if was_accessor {
+            attrs &= !WRITABLE;
+        }
+        if let Some(w) = d.writable {
+            attrs = if w { attrs | WRITABLE } else { attrs & !WRITABLE };
+        }
+        if let Some(nv) = d.value {
+            v = nv;
+        }
+        if was_accessor {
+            self.heap.remove_prop(o, key);
+            self.heap.add_prop(o, key, v, attrs);
+        } else {
+            self.define_data(o, key, v, attrs);
+        }
+        Ok(true)
+    }
+
+    /// CreateDataProperty (literais, `JSON.parse`, etc.).
+    pub(crate) fn create_data_prop(&mut self, o: ObjRef, key: Key, v: Value) -> JsResult<()> {
+        let ob = self.heap.obj(o);
+        if ob.dict.is_none() && !ob.is_array() {
+            if let Key::Str(_) | Key::Sym(_) = key {
+                if self.heap.find_own(o, key).is_none() && ob.extensible {
+                    self.heap.add_prop(o, key, v, DEFAULT_ATTRS);
+                    return Ok(());
+                }
+            }
+        }
+        let d = PropDesc::data(v, DEFAULT_ATTRS);
+        if !self.define_own(o, key, d)? {
+            let k = self.key_display(key);
+            return Err(self.type_error(&format!("Cannot define property {k}")));
+        }
+        Ok(())
+    }
+
+    /// [[Delete]].
+    pub(crate) fn delete_prop(&mut self, o: ObjRef, key: Key) -> bool {
+        if let Some(p) = self.virtual_own(o, key) {
+            let _ = p;
+            return false;
+        }
+        match self.heap.find_own(o, key) {
+            None => true,
+            Some((loc, a)) => {
+                if a & CONFIGURABLE == 0 {
+                    return false;
+                }
+                if let PropLoc::Elem(_) = loc {
+                    if self.heap.obj(o).elems_sealed {
+                        return false;
+                    }
+                }
+                self.heap.remove_prop(o, key)
+            }
+        }
+    }
+
+    /// [[HasProperty]].
+    pub(crate) fn has_property(&mut self, o: ObjRef, key: Key) -> bool {
+        let mut cur = Some(o);
+        while let Some(c) = cur {
+            if self.virtual_own(c, key).is_some() || self.heap.find_own(c, key).is_some() {
+                return true;
+            }
+            cur = self.heap.obj(c).proto;
+        }
+        false
+    }
+
+    pub(crate) fn has_own(&mut self, o: ObjRef, key: Key) -> bool {
+        self.virtual_own(o, key).is_some() || self.heap.find_own(o, key).is_some()
+    }
+
+    /// [[OwnPropertyKeys]] com atributos (inclui virtuais).
+    pub(crate) fn own_keys_attrs(&mut self, o: ObjRef) -> Vec<(Key, u8)> {
+        let mut keys = self.heap.own_keys(o);
+        // Nomes privados (`#x`) não são visíveis por reflexão.
+        keys.retain(|(k, _)| match k {
+            Key::Sym(s) => !self.heap.symbol(*s).private,
+            _ => true,
+        });
+        let ob = self.heap.obj(o);
+        match &ob.kind {
+            ObjKind::Array => {
+                let w = if ob.elems_frozen { 0 } else { WRITABLE };
+                let pos = keys.iter().position(|(k, _)| !matches!(k, Key::Index(_)));
+                let at = pos.unwrap_or(keys.len());
+                keys.insert(at, (self.atoms.length, w));
+            }
+            ObjKind::String(s) => {
+                let n = self.heap.str(*s).len();
+                let mut v: Vec<(Key, u8)> = (0..n as u32)
+                    .map(|i| (Key::Index(i), ENUMERABLE))
+                    .collect();
+                v.push((self.atoms.length, 0));
+                v.extend(keys);
+                keys = v;
+            }
+            _ => {}
+        }
+        keys
+    }
+
+    /// Chaves próprias enumeráveis do tipo string (Object.keys, for-in).
+    pub(crate) fn own_enum_string_keys(&mut self, o: ObjRef) -> Vec<Key> {
+        self.own_keys_attrs(o)
+            .into_iter()
+            .filter(|(k, a)| a & ENUMERABLE != 0 && !k.is_symbol() && !self.is_private_key(*k))
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    pub(crate) fn is_private_key(&self, k: Key) -> bool {
+        match k {
+            Key::Sym(s) => self.heap.symbol(s).private,
+            _ => false,
+        }
+    }
+
+    /// Chave como texto (para mensagens).
+    pub(crate) fn key_display(&self, k: Key) -> String {
+        match k {
+            Key::Index(i) => i.to_string(),
+            Key::Str(s) => self.heap.str(s).to_rust(),
+            Key::Sym(s) => {
+                let d = self
+                    .heap
+                    .symbol(s)
+                    .desc
+                    .map(|d| self.heap.str(d).to_rust())
+                    .unwrap_or_default();
+                format!("Symbol({d})")
+            }
+        }
+    }
+
+    /// Chave como valor JS (string ou símbolo).
+    pub(crate) fn key_to_value(&mut self, k: Key) -> Value {
+        match k {
+            Key::Index(i) => {
+                let s = i.to_string();
+                let r = self.heap.intern_str(&s);
+                self.root_if_native(Value::String(r))
+            }
+            Key::Str(s) => Value::String(s),
+            Key::Sym(s) => Value::Symbol(s),
+        }
+    }
+
+    /// Enraíza temporariamente se estiver dentro de uma função nativa.
+    #[inline]
+    pub(crate) fn root_if_native(&mut self, v: Value) -> Value {
+        if self.in_native {
+            self.temp_roots.push(v);
+        }
+        v
+    }
+}

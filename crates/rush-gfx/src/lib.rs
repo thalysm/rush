@@ -1,0 +1,840 @@
+//! Primitivas compartilhadas por todas as camadas do motor.
+//!
+//! Este crate não tem dependências. Ele define a "linguagem comum" entre
+//! estilo, layout e pintura: cores, retângulos, especificação de fonte,
+//! display list e as *portas* de texto (`TextMeasurer`, `GlyphSource`) que
+//! os adaptadores de fonte implementam.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const TRANSPARENT: Color = Color::rgba(0, 0, 0, 0);
+    pub const BLACK: Color = Color::rgb(0, 0, 0);
+    pub const WHITE: Color = Color::rgb(255, 255, 255);
+
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const fn hex(v: u32) -> Self {
+        Self::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+    }
+
+    pub const fn with_alpha(self, a: u8) -> Self {
+        Self { a, ..self }
+    }
+
+    pub const fn is_transparent(self) -> bool {
+        self.a == 0
+    }
+
+    /// Multiplica o alfa por `k` (0..1): usado por `opacity`.
+    pub fn fade(self, k: f32) -> Self {
+        if k >= 1.0 {
+            return self;
+        }
+        Self {
+            a: (self.a as f32 * k.max(0.0)).round() as u8,
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    pub fn translate(&self, dx: f32, dy: f32) -> Rect {
+        Rect::new(self.x + dx, self.y + dy, self.w, self.h)
+    }
+
+    pub fn intersect(&self, o: &Rect) -> Rect {
+        let x = self.x.max(o.x);
+        let y = self.y.max(o.y);
+        let r = self.right().min(o.right());
+        let b = self.bottom().min(o.bottom());
+        Rect::new(x, y, (r - x).max(0.0), (b - y).max(0.0))
+    }
+
+    pub fn inset(&self, d: f32) -> Rect {
+        Rect::new(
+            self.x + d,
+            self.y + d,
+            (self.w - 2.0 * d).max(0.0),
+            (self.h - 2.0 * d).max(0.0),
+        )
+    }
+
+    /// Cresce `d` para todos os lados (o contrário de [`Rect::inset`]).
+    pub fn outset(&self, d: f32) -> Rect {
+        Rect::new(self.x - d, self.y - d, self.w + 2.0 * d, self.h + 2.0 * d)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0.0 || self.h <= 0.0
+    }
+
+    /// Menor retângulo que contém os dois (retângulos vazios não contam).
+    pub fn union(&self, o: &Rect) -> Rect {
+        if o.is_empty() {
+            return *self;
+        }
+        if self.is_empty() {
+            return *o;
+        }
+        let x = self.x.min(o.x);
+        let y = self.y.min(o.y);
+        let r = self.right().max(o.right());
+        let b = self.bottom().max(o.bottom());
+        Rect::new(x, y, r - x, b - y)
+    }
+}
+
+/// Transformação afim 2D: `x' = a·x + c·y + e`, `y' = b·x + d·y + f`
+/// (a mesma convenção de `matrix(a, b, c, d, e, f)` do CSS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Affine {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub e: f32,
+    pub f: f32,
+}
+
+impl Default for Affine {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Affine {
+    pub const IDENTITY: Affine = Affine::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+
+    pub const fn new(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Self {
+        Self { a, b, c, d, e, f }
+    }
+
+    pub const fn translate(x: f32, y: f32) -> Self {
+        Self::new(1.0, 0.0, 0.0, 1.0, x, y)
+    }
+
+    pub const fn scale(sx: f32, sy: f32) -> Self {
+        Self::new(sx, 0.0, 0.0, sy, 0.0, 0.0)
+    }
+
+    /// Rotação em graus, no sentido horário (eixo y para baixo, como no CSS).
+    pub fn rotate(deg: f32) -> Self {
+        let (s, c) = deg.to_radians().sin_cos();
+        Self::new(c, s, -s, c, 0.0, 0.0)
+    }
+
+    /// `skew(ax, ay)` em graus.
+    pub fn skew(ax: f32, ay: f32) -> Self {
+        Self::new(
+            1.0,
+            ay.to_radians().tan(),
+            ax.to_radians().tan(),
+            1.0,
+            0.0,
+            0.0,
+        )
+    }
+
+    /// Composição `self × o`: aplica `o` primeiro e depois `self` (a ordem
+    /// em que as funções de `transform` se acumulam da esquerda para a direita).
+    pub fn then(&self, o: &Affine) -> Affine {
+        Affine {
+            a: self.a * o.a + self.c * o.b,
+            b: self.b * o.a + self.d * o.b,
+            c: self.a * o.c + self.c * o.d,
+            d: self.b * o.c + self.d * o.d,
+            e: self.a * o.e + self.c * o.f + self.e,
+            f: self.b * o.e + self.d * o.f + self.f,
+        }
+    }
+
+    pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+        (
+            self.a * x + self.c * y + self.e,
+            self.b * x + self.d * y + self.f,
+        )
+    }
+
+    pub fn det(&self) -> f32 {
+        self.a * self.d - self.b * self.c
+    }
+
+    pub fn invert(&self) -> Option<Affine> {
+        let det = self.det();
+        if det.abs() < 1e-9 || !det.is_finite() {
+            return None;
+        }
+        let k = 1.0 / det;
+        Some(Affine {
+            a: self.d * k,
+            b: -self.b * k,
+            c: -self.c * k,
+            d: self.a * k,
+            e: (self.c * self.f - self.d * self.e) * k,
+            f: (self.b * self.e - self.a * self.f) * k,
+        })
+    }
+
+    /// Só translação (sem escala, rotação nem inclinação)?
+    pub fn is_translation(&self) -> bool {
+        (self.a - 1.0).abs() < 1e-6
+            && self.b.abs() < 1e-6
+            && self.c.abs() < 1e-6
+            && (self.d - 1.0).abs() < 1e-6
+    }
+
+    /// Maior fator de escala linear (para rasterizar camadas ampliadas nítidas).
+    pub fn max_scale(&self) -> f32 {
+        let sx = (self.a * self.a + self.b * self.b).sqrt();
+        let sy = (self.c * self.c + self.d * self.d).sqrt();
+        sx.max(sy)
+    }
+
+    /// Caixa envolvente do retângulo transformado.
+    pub fn map_rect(&self, r: &Rect) -> Rect {
+        let pts = [
+            self.apply(r.x, r.y),
+            self.apply(r.right(), r.y),
+            self.apply(r.x, r.bottom()),
+            self.apply(r.right(), r.bottom()),
+        ];
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (x, y) in pts {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+
+    /// A mesma transformação depois de deslocar o conteúdo e o resultado por
+    /// (dx, dy): `T(d) · M · T(-d)`.
+    pub fn shifted(&self, dx: f32, dy: f32) -> Affine {
+        let (ex, ey) = (self.a * dx + self.c * dy, self.b * dx + self.d * dy);
+        Affine {
+            e: self.e + dx - ex,
+            f: self.f + dy - ey,
+            ..*self
+        }
+    }
+}
+
+/// Sombra de `box-shadow` / `text-shadow` / `drop-shadow()`, em px CSS.
+/// `blur` é o raio de desfoque do CSS (desvio padrão = `blur / 2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    pub x: f32,
+    pub y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+    pub inset: bool,
+}
+
+impl Shadow {
+    /// Quanto a sombra pode passar da forma que a projeta, para cada lado.
+    pub fn reach(&self) -> f32 {
+        self.x.abs().max(self.y.abs()) + self.spread.max(0.0) + self.blur * 1.5 + 1.0
+    }
+}
+
+/// Funções de `filter` / `backdrop-filter`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Filter {
+    /// Desvio padrão em px CSS.
+    Blur(f32),
+    DropShadow(Shadow),
+    Brightness(f32),
+    Contrast(f32),
+    Grayscale(f32),
+    Saturate(f32),
+    Opacity(f32),
+    Invert(f32),
+    Sepia(f32),
+    /// Graus.
+    HueRotate(f32),
+}
+
+impl Filter {
+    /// Quanto o filtro espalha tinta para fora da área original (px CSS).
+    pub fn margin(&self) -> f32 {
+        match self {
+            Filter::Blur(s) => (s * 3.0).ceil(),
+            Filter::DropShadow(s) => s.x.abs().max(s.y.abs()) + (s.blur * 1.5).ceil(),
+            _ => 0.0,
+        }
+    }
+}
+
+/// Grupo de itens desenhado num buffer à parte e depois composto no destino
+/// com opacidade, filtros e transformação (`opacity` de grupo, `filter`,
+/// `backdrop-filter`, `transform`). Coordenadas em px CSS.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layer {
+    /// Área ocupada pelo conteúdo, no espaço local (antes da transformação).
+    pub bounds: Rect,
+    pub opacity: f32,
+    /// Do espaço local para o do pai. `None` = identidade.
+    pub transform: Option<Affine>,
+    pub filters: Vec<Filter>,
+    /// `backdrop-filter`: filtros aplicados ao que já está desenhado sob
+    /// `backdrop_rect` (com cantos `backdrop_radius`) antes do conteúdo.
+    pub backdrop: Vec<Filter>,
+    pub backdrop_rect: Rect,
+    pub backdrop_radius: f32,
+    /// Recorte aplicado ao compor, no espaço do pai.
+    pub clip: Option<Rect>,
+}
+
+impl Layer {
+    pub fn new(bounds: Rect) -> Self {
+        Layer {
+            bounds,
+            opacity: 1.0,
+            transform: None,
+            filters: Vec::new(),
+            backdrop: Vec::new(),
+            backdrop_rect: Rect::default(),
+            backdrop_radius: 0.0,
+            clip: None,
+        }
+    }
+
+    /// Margem dos filtros (desfoque, sombra) em px CSS locais.
+    pub fn filter_margin(&self) -> f32 {
+        self.filters.iter().map(Filter::margin).sum()
+    }
+
+    /// Área que a camada pode pintar no espaço do pai.
+    pub fn outer_bounds(&self) -> Rect {
+        let mut r = self.bounds.outset(self.filter_margin());
+        if let Some(t) = &self.transform {
+            r = t.map_rect(&r);
+        }
+        if !self.backdrop.is_empty() {
+            r = r.union(&self.backdrop_rect);
+        }
+        match &self.clip {
+            Some(c) => r.intersect(c),
+            None => r,
+        }
+    }
+
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        self.bounds = self.bounds.translate(dx, dy);
+        self.backdrop_rect = self.backdrop_rect.translate(dx, dy);
+        if let Some(c) = &mut self.clip {
+            *c = c.translate(dx, dy);
+        }
+        if let Some(t) = &mut self.transform {
+            *t = t.shifted(dx, dy);
+        }
+    }
+}
+
+/// Famílias genéricas do CSS (ids reservados abaixo de 16).
+pub mod family {
+    pub const NONE: u32 = 0;
+    pub const SERIF: u32 = 1;
+    pub const SANS_SERIF: u32 = 2;
+    pub const MONOSPACE: u32 = 3;
+    pub const CURSIVE: u32 = 4;
+    pub const FANTASY: u32 = 5;
+    pub const SYSTEM_UI: u32 = 6;
+    pub const EMOJI: u32 = 7;
+    pub const MATH: u32 = 8;
+
+    /// Id de uma família pelo nome (sem aspas). Genéricas têm id fixo; as
+    /// demais, um hash FNV-1a do nome em minúsculas, sempre >= 16.
+    pub fn id(name: &str) -> u32 {
+        let name = name.trim();
+        let generic = match name.to_ascii_lowercase().as_str() {
+            "serif" | "ui-serif" => SERIF,
+            "sans-serif" | "ui-sans-serif" => SANS_SERIF,
+            "monospace" | "ui-monospace" => MONOSPACE,
+            "cursive" => CURSIVE,
+            "fantasy" => FANTASY,
+            "system-ui" | "-apple-system" | "blinkmacsystemfont" => SYSTEM_UI,
+            "emoji" | "apple color emoji" | "segoe ui emoji" | "noto color emoji" => EMOJI,
+            "math" => MATH,
+            _ => NONE,
+        };
+        if generic != NONE {
+            return generic;
+        }
+        let mut h: u32 = 0x811c_9dc5;
+        for b in name.bytes() {
+            h ^= b.to_ascii_lowercase() as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        if h < 16 {
+            h + 16
+        } else {
+            h
+        }
+    }
+}
+
+/// Especificação lógica de fonte. O adaptador de fontes escolhe a face real.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontSpec {
+    pub size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub mono: bool,
+    /// Peso CSS (100..=900).
+    pub weight: u16,
+    /// Lista de `font-family` em ordem de preferência, como ids de
+    /// [`family::id`]; `0` marca o fim da lista.
+    pub families: [u32; 4],
+    /// `letter-spacing` em px, somado depois de cada caractere.
+    pub letter_spacing: f32,
+}
+
+impl FontSpec {
+    pub const fn new(size: f32) -> Self {
+        Self {
+            size,
+            bold: false,
+            italic: false,
+            mono: false,
+            weight: 400,
+            families: [0; 4],
+            letter_spacing: 0.0,
+        }
+    }
+
+    pub const fn bold(mut self) -> Self {
+        self.bold = true;
+        self.weight = 700;
+        self
+    }
+
+    /// Índice compacto da face (0..=4), útil como chave de cache.
+    pub fn face(&self) -> u8 {
+        if self.mono {
+            4
+        } else {
+            (self.bold as u8) | ((self.italic as u8) << 1)
+        }
+    }
+
+    pub fn scaled(&self, s: f32) -> FontSpec {
+        FontSpec {
+            size: self.size * s,
+            letter_spacing: self.letter_spacing * s,
+            ..*self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LineMetrics {
+    pub ascent: f32,
+    pub descent: f32,
+    /// Espaço extra entre linhas recomendado pela fonte (`line-height:
+    /// normal` = ascent + descent + line_gap, como no Chrome).
+    pub line_gap: f32,
+}
+
+/// Porta usada pelo layout para medir texto (em px CSS).
+pub trait TextMeasurer {
+    fn advance(&self, text: &str, font: &FontSpec) -> f32;
+    fn line_metrics(&self, font: &FontSpec) -> LineMetrics;
+}
+
+/// Bitmap de cobertura (alpha) de um glifo já rasterizado.
+#[derive(Clone, Debug, Default)]
+pub struct GlyphBitmap {
+    pub width: u32,
+    pub height: u32,
+    /// Deslocamento horizontal a partir da caneta.
+    pub left: i32,
+    /// Deslocamento vertical a partir da linha de base (negativo = acima).
+    pub top: i32,
+    pub coverage: Vec<u8>,
+}
+
+/// Porta usada pela pintura para obter glifos rasterizados (em px de dispositivo).
+pub trait GlyphSource {
+    /// Chama `f(caneta_x, glifo)` para cada glifo de `text`, já com avanço aplicado.
+    fn for_each_glyph(&self, text: &str, font: &FontSpec, f: &mut dyn FnMut(f32, &GlyphBitmap));
+}
+
+/// Imagem decodificada: pixels 0xAARRGGBB com alfa pré-multiplicado.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub px: Vec<u32>,
+}
+
+impl Image {
+    /// Converte RGBA de 8 bits (não pré-multiplicado) para o formato interno.
+    pub fn from_rgba8(width: u32, height: u32, rgba: &[u8]) -> Image {
+        let px = rgba
+            .chunks_exact(4)
+            .map(|p| {
+                let a = p[3] as u32;
+                let pm = |c: u8| (c as u32 * a + 127) / 255;
+                (a << 24) | (pm(p[0]) << 16) | (pm(p[1]) << 8) | pm(p[2])
+            })
+            .collect();
+        Image { width, height, px }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.px.len() * 4
+    }
+
+    /// Reduz para caber em `max_w` × `max_h` (média de área, sem serrilhado).
+    /// Devolve a própria imagem se já couber.
+    pub fn downscale(self, max_w: u32, max_h: u32) -> Image {
+        let (w, h) = (self.width, self.height);
+        if w <= max_w && h <= max_h || w == 0 || h == 0 {
+            return self;
+        }
+        let k = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
+        let nw = ((w as f32 * k).round() as u32).max(1);
+        let nh = ((h as f32 * k).round() as u32).max(1);
+        let mut px = Vec::with_capacity((nw * nh) as usize);
+        for y in 0..nh {
+            let y0 = y * h / nh;
+            let y1 = ((y + 1) * h / nh).max(y0 + 1);
+            for x in 0..nw {
+                let x0 = x * w / nw;
+                let x1 = ((x + 1) * w / nw).max(x0 + 1);
+                let mut acc = [0u32; 4];
+                for sy in y0..y1 {
+                    for &p in &self.px[(sy * w + x0) as usize..(sy * w + x1) as usize] {
+                        acc[0] += p >> 24;
+                        acc[1] += (p >> 16) & 0xff;
+                        acc[2] += (p >> 8) & 0xff;
+                        acc[3] += p & 0xff;
+                    }
+                }
+                let n = (y1 - y0) * (x1 - x0);
+                let c = |v: u32| (v + n / 2) / n;
+                px.push((c(acc[0]) << 24) | (c(acc[1]) << 16) | (c(acc[2]) << 8) | c(acc[3]));
+            }
+        }
+        Image {
+            width: nw,
+            height: nh,
+            px,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GradientKind {
+    /// Ângulo CSS em graus (0 = para cima, 90 = para a direita).
+    Linear { angle: f32 },
+    /// Centro e raios em px, relativos ao canto do retângulo pintado.
+    Radial { cx: f32, cy: f32, rx: f32, ry: f32 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gradient {
+    pub kind: GradientKind,
+    /// Paradas com posição 0..1, em ordem crescente.
+    pub stops: Vec<(Color, f32)>,
+}
+
+impl Gradient {
+    /// Cor no ponto `t` (0..1) da linha do degradê.
+    pub fn at(&self, t: f32) -> Color {
+        let s = &self.stops;
+        let Some(first) = s.first() else {
+            return Color::TRANSPARENT;
+        };
+        if t <= first.1 {
+            return first.0;
+        }
+        for w in s.windows(2) {
+            let ((c0, p0), (c1, p1)) = (w[0], w[1]);
+            if t <= p1 {
+                let k = if p1 > p0 { (t - p0) / (p1 - p0) } else { 1.0 };
+                // Interpolação pré-multiplicada (evita halos escuros com transparente).
+                let (a0, a1) = (c0.a as f32, c1.a as f32);
+                let a = a0 + (a1 - a0) * k;
+                let ch = |x0: u8, x1: u8| {
+                    if a <= 0.0 {
+                        0
+                    } else {
+                        ((x0 as f32 * a0 * (1.0 - k) + x1 as f32 * a1 * k) / a).round() as u8
+                    }
+                };
+                return Color::rgba(
+                    ch(c0.r, c1.r),
+                    ch(c0.g, c1.g),
+                    ch(c0.b, c1.b),
+                    a.round() as u8,
+                );
+            }
+        }
+        s[s.len() - 1].0
+    }
+}
+
+/// Um comando de desenho. Coordenadas em px CSS, relativas ao documento.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DisplayItem {
+    Rect {
+        rect: Rect,
+        color: Color,
+    },
+    RoundRect {
+        rect: Rect,
+        radius: f32,
+        color: Color,
+    },
+    /// Larguras e cores na ordem topo, direita, base, esquerda.
+    Border {
+        rect: Rect,
+        widths: [f32; 4],
+        colors: [Color; 4],
+    },
+    Text {
+        x: f32,
+        baseline: f32,
+        text: Box<str>,
+        font: FontSpec,
+        color: Color,
+    },
+    Gradient {
+        rect: Rect,
+        radius: f32,
+        gradient: std::sync::Arc<Gradient>,
+        alpha: f32,
+    },
+    /// `rect` é onde a imagem inteira cairia (pode passar da caixa, como em
+    /// `object-fit: cover`); `clip` é a parte visível.
+    Image {
+        rect: Rect,
+        clip: Rect,
+        radius: f32,
+        image: std::sync::Arc<Image>,
+        alpha: f32,
+    },
+    /// Borda uniforme com cantos arredondados (anel entre `rect` e o
+    /// retângulo recuado `width`).
+    RoundBorder {
+        rect: Rect,
+        radius: f32,
+        width: f32,
+        color: Color,
+    },
+    /// Muda o recorte dos itens seguintes (`overflow: hidden`). `None` = sem recorte.
+    Clip(Option<Rect>),
+    /// Sombra de caixa. `rect`/`radius` são a border box (sombra externa) ou
+    /// a padding box (sombra `inset`) do elemento.
+    BoxShadow {
+        rect: Rect,
+        radius: f32,
+        shadow: Shadow,
+    },
+    /// Abre um grupo: os itens até o `PopLayer` correspondente são
+    /// desenhados à parte e compostos conforme a [`Layer`]. Dentro do grupo
+    /// o recorte começa vazio.
+    PushLayer(Box<Layer>),
+    PopLayer,
+}
+
+impl DisplayItem {
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        match self {
+            DisplayItem::Rect { rect, .. }
+            | DisplayItem::RoundRect { rect, .. }
+            | DisplayItem::Gradient { rect, .. }
+            | DisplayItem::RoundBorder { rect, .. }
+            | DisplayItem::BoxShadow { rect, .. }
+            | DisplayItem::Border { rect, .. } => *rect = rect.translate(dx, dy),
+            DisplayItem::PushLayer(l) => l.translate(dx, dy),
+            DisplayItem::PopLayer => {}
+            DisplayItem::Image { rect, clip, .. } => {
+                *rect = rect.translate(dx, dy);
+                *clip = clip.translate(dx, dy);
+            }
+            DisplayItem::Text { x, baseline, .. } => {
+                *x += dx;
+                *baseline += dy;
+            }
+            DisplayItem::Clip(Some(r)) => *r = r.translate(dx, dy),
+            DisplayItem::Clip(None) => {}
+        }
+    }
+
+    /// Aplica `opacity` (multiplica o alfa).
+    pub fn fade(&mut self, k: f32) {
+        if k >= 1.0 {
+            return;
+        }
+        match self {
+            DisplayItem::Rect { color, .. }
+            | DisplayItem::RoundRect { color, .. }
+            | DisplayItem::RoundBorder { color, .. }
+            | DisplayItem::Text { color, .. } => *color = color.fade(k),
+            DisplayItem::Border { colors, .. } => *colors = colors.map(|c| c.fade(k)),
+            DisplayItem::Gradient { alpha, .. } | DisplayItem::Image { alpha, .. } => *alpha *= k,
+            DisplayItem::BoxShadow { shadow, .. } => shadow.color = shadow.color.fade(k),
+            DisplayItem::PushLayer(l) => l.opacity *= k,
+            DisplayItem::Clip(_) | DisplayItem::PopLayer => {}
+        }
+    }
+
+    /// Área aproximada que o item pode pintar (para descarte e para medir
+    /// camadas). Texto usa uma estimativa larga (1em por caractere).
+    pub fn bounds(&self) -> Rect {
+        match self {
+            DisplayItem::Rect { rect, .. }
+            | DisplayItem::RoundRect { rect, .. }
+            | DisplayItem::Gradient { rect, .. }
+            | DisplayItem::RoundBorder { rect, .. }
+            | DisplayItem::Border { rect, .. } => *rect,
+            DisplayItem::Image { rect, clip, .. } => rect.intersect(clip),
+            DisplayItem::Text {
+                x,
+                baseline,
+                text,
+                font,
+                ..
+            } => {
+                let n = text.chars().count() as f32;
+                Rect::new(
+                    x - font.size * 0.25,
+                    baseline - font.size * 1.2,
+                    (n + 0.5) * font.size,
+                    font.size * 1.7,
+                )
+            }
+            DisplayItem::BoxShadow { rect, shadow, .. } => {
+                if shadow.inset {
+                    *rect
+                } else {
+                    rect.outset(shadow.reach())
+                }
+            }
+            DisplayItem::PushLayer(l) => l.outer_bounds(),
+            DisplayItem::Clip(_) | DisplayItem::PopLayer => Rect::new(-1e9, -1e9, 2e9, 2e9),
+        }
+    }
+
+    /// Faixa vertical aproximada ocupada pelo item (para descarte fora da tela).
+    pub fn y_range(&self) -> (f32, f32) {
+        match self {
+            DisplayItem::Text { baseline, font, .. } => {
+                (baseline - font.size * 1.2, baseline + font.size * 0.5)
+            }
+            DisplayItem::Clip(_) | DisplayItem::PopLayer => (f32::NEG_INFINITY, f32::INFINITY),
+            other => {
+                let b = other.bounds();
+                (b.y, b.bottom())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_contains_and_translate() {
+        let r = Rect::new(10.0, 10.0, 5.0, 5.0);
+        assert!(r.contains(10.0, 14.9));
+        assert!(!r.contains(15.0, 10.0));
+        assert_eq!(r.translate(1.0, 2.0), Rect::new(11.0, 12.0, 5.0, 5.0));
+    }
+
+    fn close(a: (f32, f32), b: (f32, f32)) -> bool {
+        (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4
+    }
+
+    #[test]
+    fn affine_compose_and_invert() {
+        // translate(10, 0) rotate(90deg): gira primeiro, depois desloca.
+        let m = Affine::translate(10.0, 0.0).then(&Affine::rotate(90.0));
+        assert!(close(m.apply(1.0, 0.0), (10.0, 1.0)));
+        let inv = m.invert().unwrap();
+        assert!(close(inv.apply(10.0, 1.0), (1.0, 0.0)));
+        assert!(Affine::scale(0.0, 1.0).invert().is_none());
+        // Origem: rotação de 180° em torno de (5, 5) leva (0, 0) a (10, 10).
+        let o = Affine::translate(5.0, 5.0)
+            .then(&Affine::rotate(180.0))
+            .then(&Affine::translate(-5.0, -5.0));
+        assert!(close(o.apply(0.0, 0.0), (10.0, 10.0)));
+        assert!(close(o.apply(5.0, 5.0), (5.0, 5.0)));
+        // Deslocar o conteúdo e o resultado mantém o centro fixo deslocado.
+        let s = o.shifted(3.0, 4.0);
+        assert!(close(s.apply(8.0, 9.0), (8.0, 9.0)));
+        assert!(Affine::translate(3.0, 1.0).is_translation());
+        assert!(!Affine::skew(10.0, 0.0).is_translation());
+        let b = Affine::rotate(90.0).map_rect(&Rect::new(0.0, 0.0, 10.0, 20.0));
+        assert!((b.w - 20.0).abs() < 1e-4 && (b.h - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn layer_bounds_and_translate() {
+        let mut l = Layer::new(Rect::new(0.0, 0.0, 10.0, 10.0));
+        l.filters.push(Filter::Blur(2.0));
+        assert_eq!(l.outer_bounds(), Rect::new(-6.0, -6.0, 22.0, 22.0));
+        l.transform = Some(Affine::scale(2.0, 2.0));
+        l.translate(5.0, 0.0);
+        let mut item = DisplayItem::PushLayer(Box::new(l));
+        item.fade(0.5);
+        let DisplayItem::PushLayer(l) = item else {
+            unreachable!()
+        };
+        assert_eq!(l.opacity, 0.5);
+        // Ponto (5, 0) do conteúdo deslocado vai para onde (0, 0) ia, + 5.
+        assert!(close(l.transform.unwrap().apply(5.0, 0.0), (5.0, 0.0)));
+    }
+
+    #[test]
+    fn font_face_index() {
+        assert_eq!(FontSpec::new(16.0).face(), 0);
+        assert_eq!(FontSpec::new(16.0).bold().face(), 1);
+        let mut m = FontSpec::new(16.0);
+        m.mono = true;
+        assert_eq!(m.face(), 4);
+    }
+}

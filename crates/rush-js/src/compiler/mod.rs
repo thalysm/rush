@@ -1,0 +1,2882 @@
+//! Compilador AST → bytecode.
+//!
+//! Um `Compiler` compila **uma** função (ou o topo de um script). Funções
+//! internas viram `FuncInfo` com a AST e a descrição estática dos ambientes
+//! externos; o corpo delas só é compilado na primeira chamada.
+//!
+//! Variáveis ficam em registradores do frame, a menos que alguma função
+//! interna as capture (ver `scope.rs`): essas vão para ambientes no heap,
+//! criados na entrada do escopo (`PushEnv`) e endereçados por (saltos, slot).
+
+pub(crate) mod scope;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::ast::*;
+use crate::bytecode::*;
+use crate::heap::Heap;
+use crate::lexer::Atom;
+use crate::value::{Key, StrRef};
+use scope::{
+    analyze_function, analyze_program, case_stmts, fn_decls, lexical_decls, lexical_decls_refs,
+    pattern_names, private_name, scope_key, var_names, Analysis, LexKind, FN_SCOPE, TAG_BLOCK,
+    TAG_CATCH, TAG_CLASS, TAG_LOOP,
+};
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompileError {
+    pub(crate) msg: String,
+    pub(crate) pos: u32,
+}
+
+type CResult<T> = Result<T, CompileError>;
+
+/// Tipos de conclusão de `finally`.
+const FIN_NORMAL: i32 = 0;
+const FIN_THROW: i32 = 1;
+const FIN_RETURN: i32 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Script,
+    Module,
+    Function,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Loc {
+    Reg(u32),
+    Env(u32),
+}
+
+#[derive(Clone)]
+struct CBinding {
+    loc: Loc,
+    kind: BindKind,
+    initialized: bool,
+    always_check: bool,
+}
+
+struct CScope {
+    names: HashMap<Atom, CBinding>,
+    env_slots: Vec<(Atom, u32, BindKind)>,
+    has_env: bool,
+    static_cache: Option<Rc<StaticScope>>,
+    reg_mark: u32,
+}
+
+enum CtlKind {
+    /// Laço; `iter_reg` para `for-of` (fechar o iterador ao sair).
+    Loop {
+        iter_reg: Option<u32>,
+    },
+    /// Instrução rotulada que não é laço, ou `switch`.
+    Breakable,
+    /// Escopo com ambiente no heap (sair = `PopEnv`).
+    Env,
+    /// Região com handler de exceção ativo (sair = `TryEnd`).
+    Try,
+    Finally {
+        kind_reg: u32,
+        val_reg: u32,
+        entries: Vec<usize>,
+        jumps: Vec<(usize, bool)>,
+        has_return: bool,
+    },
+}
+
+struct Ctl {
+    kind: CtlKind,
+    labels: Vec<Atom>,
+    /// `switch` aceita `break` sem rótulo.
+    is_switch: bool,
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+}
+
+enum Resolved {
+    Reg(u32, BindKind, bool),
+    Env(u16, u16, BindKind, bool),
+    Global,
+}
+
+/// Referência a um alvo de atribuição já avaliado na pilha.
+enum LRef {
+    Name(Atom),
+    /// `[obj]`
+    Prop(u32),
+    /// `[obj chave]`
+    Elem,
+    /// `[obj sym]`
+    Private,
+    /// `[home this]`
+    SuperProp(u32),
+    /// `[home this chave]`
+    SuperElem,
+}
+
+impl LRef {
+    fn depth(&self) -> usize {
+        match self {
+            LRef::Name(_) => 0,
+            LRef::Prop(_) => 1,
+            LRef::Elem | LRef::Private | LRef::SuperProp(_) => 2,
+            LRef::SuperElem => 3,
+        }
+    }
+}
+
+pub(crate) struct Compiler<'h> {
+    heap: &'h mut Heap,
+    script: Rc<ScriptInfo>,
+    ops: Vec<Op>,
+    strs: Vec<StrRef>,
+    str_idx: HashMap<StrRef, u32>,
+    nums: Vec<f64>,
+    funcs: Vec<Rc<FuncInfo>>,
+    sites: Vec<PropSite>,
+    globals: Vec<GlobalDecls>,
+    templates: Vec<(Vec<Option<StrRef>>, Vec<StrRef>)>,
+    positions: Vec<(u32, u32)>,
+    call_names: Vec<(u32, u32)>,
+    cur_pos: u32,
+    /// Último alvo de salto conhecido (limite do olho mágico).
+    barrier: usize,
+    next_reg: u32,
+    max_reg: u32,
+    scopes: Vec<CScope>,
+    outer: Option<Rc<StaticScope>>,
+    analysis: Analysis,
+    ctl: Vec<Ctl>,
+    chain_exits: Vec<Vec<usize>>,
+    strict: bool,
+    mode: Mode,
+    flags: FnFlags,
+    completion: Option<u32>,
+    /// Profundidade de blocos no topo do script (0 = topo do programa).
+    block_depth: u32,
+}
+
+/// Compila o topo de um script ou módulo.
+pub(crate) fn compile_program(
+    heap: &mut Heap,
+    prog: &Program,
+    script: Rc<ScriptInfo>,
+) -> CResult<Rc<Code>> {
+    let analysis = analyze_program(&prog.body, prog.module, prog.strict);
+    let mode = if prog.module {
+        Mode::Module
+    } else {
+        Mode::Script
+    };
+    let mut c = Compiler::new(heap, script, None, analysis, prog.strict, mode);
+    c.program(prog)?;
+    Ok(c.finish(Atom::from(""), 0, None, None))
+}
+
+/// Compila o corpo de uma função (na primeira chamada).
+pub(crate) fn compile_function(heap: &mut Heap, info: &FuncInfo) -> CResult<Rc<Code>> {
+    let f = &info.ast;
+    let analysis = analyze_function(f);
+    let mut c = Compiler::new(
+        heap,
+        info.script.clone(),
+        info.scope.clone(),
+        analysis,
+        f.flags.strict,
+        Mode::Function,
+    );
+    c.flags = f.flags;
+    let (rest, args) = c.function(f)?;
+    let n_params = f.params.len() as u32;
+    Ok(c.finish(info.name.clone(), n_params, rest, args))
+}
+
+/// Cria a `FuncInfo` de uma função.
+pub(crate) fn make_func_info(
+    f: Rc<Function>,
+    script: Rc<ScriptInfo>,
+    scope: Option<Rc<StaticScope>>,
+    name: Atom,
+    src_range: (u32, u32),
+) -> Rc<FuncInfo> {
+    let length = f
+        .params
+        .iter()
+        .take_while(|p| !matches!(p, Pattern::Default(..)))
+        .count() as u32;
+    Rc::new(FuncInfo {
+        ast: f,
+        script,
+        scope,
+        name,
+        code: RefCell::new(None),
+        length,
+        src_range,
+    })
+}
+
+fn err<T>(pos: u32, msg: impl Into<String>) -> CResult<T> {
+    Err(CompileError {
+        msg: msg.into(),
+        pos,
+    })
+}
+
+fn lex_bind_kind(k: LexKind) -> BindKind {
+    match k {
+        LexKind::Let | LexKind::Class => BindKind::Let,
+        LexKind::Const => BindKind::Const,
+        LexKind::Func => BindKind::Var,
+    }
+}
+
+fn is_anon_fn(e: &Expr) -> bool {
+    match &e.unparen().kind {
+        ExprKind::Function(f) => f.name.is_none(),
+        ExprKind::Arrow(_) => true,
+        ExprKind::Class(c) => c.name.is_none(),
+        _ => false,
+    }
+}
+
+/// Nome de exibição de uma expressão simples (`a.b.c`), para mensagens.
+fn expr_name(e: &Expr) -> Option<String> {
+    match &e.unparen().kind {
+        ExprKind::Ident(n) => Some(n.to_string()),
+        ExprKind::This => Some("this".into()),
+        ExprKind::Super => Some("super".into()),
+        ExprKind::Member {
+            obj,
+            prop: MemberProp::Name(n),
+            ..
+        } => Some(format!("{}.{n}", expr_name(obj)?)),
+        ExprKind::Member {
+            obj,
+            prop: MemberProp::Private(n),
+            ..
+        } => Some(format!("{}.#{n}", expr_name(obj)?)),
+        ExprKind::Member {
+            obj,
+            prop: MemberProp::Computed(_),
+            ..
+        } => Some(format!("{}[...]", expr_name(obj)?)),
+        ExprKind::OptionalChain(x) => expr_name(x),
+        _ => None,
+    }
+}
+
+fn prop_key_static(k: &PropKey) -> Option<String> {
+    match k {
+        PropKey::Name(n) => Some(n.to_string()),
+        PropKey::Str(s) => Some(String::from_utf16_lossy(s)),
+        PropKey::Num(n) => Some(crate::numconv::number_to_string(*n)),
+        _ => None,
+    }
+}
+
+fn is_loop(s: &Stmt) -> bool {
+    matches!(
+        s.kind,
+        StmtKind::For { .. }
+            | StmtKind::ForIn { .. }
+            | StmtKind::ForOf { .. }
+            | StmtKind::While(..)
+            | StmtKind::DoWhile(..)
+    )
+}
+
+impl<'h> Compiler<'h> {
+    fn new(
+        heap: &'h mut Heap,
+        script: Rc<ScriptInfo>,
+        outer: Option<Rc<StaticScope>>,
+        analysis: Analysis,
+        strict: bool,
+        mode: Mode,
+    ) -> Self {
+        Compiler {
+            heap,
+            script,
+            ops: Vec::new(),
+            strs: Vec::new(),
+            str_idx: HashMap::new(),
+            nums: Vec::new(),
+            funcs: Vec::new(),
+            sites: Vec::new(),
+            globals: Vec::new(),
+            templates: Vec::new(),
+            positions: Vec::new(),
+            call_names: Vec::new(),
+            cur_pos: 0,
+            barrier: 0,
+            next_reg: 0,
+            max_reg: 0,
+            scopes: Vec::new(),
+            outer,
+            analysis,
+            ctl: Vec::new(),
+            chain_exits: Vec::new(),
+            strict,
+            mode,
+            flags: FnFlags::default(),
+            completion: None,
+            block_depth: 0,
+        }
+    }
+
+    fn finish(
+        self,
+        name: Atom,
+        n_params: u32,
+        rest_reg: Option<u32>,
+        args_reg: Option<u32>,
+    ) -> Rc<Code> {
+        let mut ops = self.ops;
+        ops.shrink_to_fit();
+        Rc::new(Code {
+            ops,
+            strs: self.strs,
+            nums: self.nums,
+            funcs: self.funcs,
+            sites: self.sites,
+            globals: self.globals,
+            templates: self.templates,
+            n_regs: self.max_reg,
+            n_params,
+            rest_reg,
+            args_reg,
+            strict: self.strict,
+            positions: crate::bytecode::encode_positions(&self.positions),
+            call_names: self.call_names,
+            name,
+            script: self.script,
+        })
+    }
+
+    // ------------------------------------------------------------ emissão
+
+    fn emit(&mut self, op: Op) -> usize {
+        let pc = self.ops.len();
+        // Olho mágico: `Dup; Set*; Pop` (atribuição cujo valor é
+        // descartado) vira só `Set*`, se nenhum salto cai no meio.
+        if op == Op::Pop && pc >= 2 && self.barrier + 2 <= pc && self.ops[pc - 2] == Op::Dup {
+            if let Op::SetReg(_) | Op::SetEnv(..) | Op::SetGlobal(_) = self.ops[pc - 1] {
+                let set = self.ops[pc - 1];
+                self.ops.truncate(pc - 2);
+                self.ops.push(set);
+                while self.positions.last().is_some_and(|p| p.0 as usize >= pc - 1) {
+                    self.positions.pop();
+                }
+                // `GetReg r; Inc; SetReg r` (incremento descartado) → `IncReg r`.
+                let n = self.ops.len();
+                if n >= 3 && self.barrier + 3 <= n {
+                    if let (Op::GetReg(a), step, Op::SetReg(b)) =
+                        (self.ops[n - 3], self.ops[n - 2], self.ops[n - 1])
+                    {
+                        if a == b && (step == Op::Inc || step == Op::Dec) {
+                            self.ops.truncate(n - 3);
+                            self.ops.push(if step == Op::Inc {
+                                Op::IncReg(a)
+                            } else {
+                                Op::DecReg(a)
+                            });
+                            while self.positions.last().is_some_and(|p| p.0 as usize >= n - 2) {
+                                self.positions.pop();
+                            }
+                            return n - 3;
+                        }
+                    }
+                }
+                return pc - 2;
+            }
+        }
+        // `Lt; JumpIfFalse t` → `JumpIfNot(CMP_LT, t)`.
+        if let Op::JumpIfFalse(t) = op {
+            if pc >= 1 && self.barrier < pc {
+                if let Some(c) = crate::bytecode::cmp_code(self.ops[pc - 1]) {
+                    self.ops[pc - 1] = Op::JumpIfNot(c, t);
+                    return pc - 1;
+                }
+            }
+        }
+        if self.positions.last().map(|p| p.1) != Some(self.cur_pos) {
+            self.positions.push((pc as u32, self.cur_pos));
+        }
+        self.ops.push(op);
+        pc
+    }
+
+    fn at(&mut self, pos: u32) {
+        self.cur_pos = pos;
+    }
+
+    /// Posição atual (alvo de salto): impede o olho mágico de juntar
+    /// instruções através dela.
+    fn here(&mut self) -> usize {
+        self.barrier = self.ops.len();
+        self.ops.len()
+    }
+
+    fn patch(&mut self, at: usize, to: usize) {
+        let t = to as u32;
+        self.ops[at] = match self.ops[at] {
+            Op::Jump(_) => Op::Jump(t),
+            Op::JumpIfTrue(_) => Op::JumpIfTrue(t),
+            Op::JumpIfFalse(_) => Op::JumpIfFalse(t),
+            Op::JumpIfTrueKeep(_) => Op::JumpIfTrueKeep(t),
+            Op::JumpIfFalseKeep(_) => Op::JumpIfFalseKeep(t),
+            Op::JumpIfNotNullish(_) => Op::JumpIfNotNullish(t),
+            Op::JumpIfNotNullishKeep(_) => Op::JumpIfNotNullishKeep(t),
+            Op::JumpIfNotUndefined(_) => Op::JumpIfNotUndefined(t),
+            Op::JumpIfNot(c, _) => Op::JumpIfNot(c, t),
+            Op::TryStart(_) => Op::TryStart(t),
+            other => other,
+        };
+    }
+
+    fn patch_here(&mut self, at: usize) {
+        let h = self.here();
+        self.patch(at, h);
+    }
+
+    fn str_idx(&mut self, s: StrRef) -> u32 {
+        if let Some(&i) = self.str_idx.get(&s) {
+            return i;
+        }
+        let i = self.strs.len() as u32;
+        self.strs.push(s);
+        self.str_idx.insert(s, i);
+        i
+    }
+
+    fn str_const(&mut self, s: &str) -> u32 {
+        let r = self.heap.intern_pinned(s);
+        self.str_idx(r)
+    }
+
+    fn units_const(&mut self, u: &[u16]) -> u32 {
+        let r = self.heap.intern_units_pinned(u);
+        self.str_idx(r)
+    }
+
+    fn num_const(&mut self, n: f64) -> u32 {
+        if let Some(i) = self.nums.iter().position(|x| x.to_bits() == n.to_bits()) {
+            return i as u32;
+        }
+        self.nums.push(n);
+        (self.nums.len() - 1) as u32
+    }
+
+    fn key_of(&mut self, s: &str) -> Key {
+        if let Some(i) = crate::value::canonical_index(s.encode_utf16(), s.encode_utf16().count())
+        {
+            return Key::Index(i);
+        }
+        Key::Str(self.heap.intern_pinned(s))
+    }
+
+    fn site(&mut self, name: &str) -> u32 {
+        let key = self.key_of(name);
+        self.sites.push(PropSite {
+            key,
+            ic: Cell::new(Ic::default()),
+        });
+        (self.sites.len() - 1) as u32
+    }
+
+    fn alloc_reg(&mut self) -> u32 {
+        let r = self.next_reg;
+        self.next_reg += 1;
+        self.max_reg = self.max_reg.max(self.next_reg);
+        r
+    }
+
+    fn push_num(&mut self, n: f64) {
+        if n.fract() == 0.0 && n.abs() < 2147483647.0 && !(n == 0.0 && n.is_sign_negative()) {
+            self.emit(Op::Int(n as i32));
+        } else {
+            let i = self.num_const(n);
+            self.emit(Op::Num(i));
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        let i = self.str_const(s);
+        self.emit(Op::Str(i));
+    }
+
+    // ------------------------------------------------------------ escopos
+
+    /// Entra num escopo e declara os nomes. Ligações capturadas vão para um
+    /// ambiente no heap; as outras recebem registradores. `fixed` permite
+    /// fixar o registrador de uma ligação (parâmetros).
+    fn enter_scope(
+        &mut self,
+        key: usize,
+        decls: &[(Atom, BindKind)],
+        fixed: &HashMap<Atom, u32>,
+        always_check: bool,
+    ) {
+        let reg_mark = self.next_reg;
+        let mut names: HashMap<Atom, CBinding> = HashMap::new();
+        let mut env_slots = Vec::new();
+        for (n, k) in decls {
+            if let Some(b) = names.get_mut(n) {
+                // Redeclaração (`var` repetido, parâmetro e `var`): mantém a
+                // primeira, mas uma função vence um `var`.
+                if *k != BindKind::Var {
+                    b.kind = *k;
+                }
+                continue;
+            }
+            let loc = if self.analysis.is_captured(key, n) {
+                let slot = env_slots.len() as u32;
+                env_slots.push((n.clone(), slot, *k));
+                Loc::Env(slot)
+            } else if let Some(&r) = fixed.get(n) {
+                Loc::Reg(r)
+            } else {
+                Loc::Reg(self.alloc_reg())
+            };
+            names.insert(
+                n.clone(),
+                CBinding {
+                    loc,
+                    kind: *k,
+                    initialized: *k == BindKind::Var || *k == BindKind::FuncName,
+                    always_check,
+                },
+            );
+        }
+        // O tipo final de cada slot (depois de redeclarações).
+        for s in env_slots.iter_mut() {
+            if let Some(b) = names.get(&s.0) {
+                s.2 = b.kind;
+            }
+        }
+        let has_env = !env_slots.is_empty();
+        if has_env {
+            self.emit(Op::PushEnv(env_slots.len() as u32));
+            self.ctl.push(Ctl {
+                kind: CtlKind::Env,
+                labels: Vec::new(),
+                is_switch: false,
+                breaks: Vec::new(),
+                continues: Vec::new(),
+            });
+        }
+        self.scopes.push(CScope {
+            names,
+            env_slots,
+            has_env,
+            static_cache: None,
+            reg_mark,
+        });
+        // TDZ: ligações léxicas começam vazias.
+        let lex: Vec<(Atom, Loc)> = self
+            .scopes
+            .last()
+            .map(|s| {
+                s.names
+                    .iter()
+                    .filter(|(_, b)| matches!(b.kind, BindKind::Let | BindKind::Const))
+                    .map(|(n, b)| (n.clone(), b.loc))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (_, loc) in lex {
+            self.emit(Op::Empty);
+            match loc {
+                Loc::Reg(r) => self.emit(Op::SetReg(r)),
+                Loc::Env(s) => self.emit(Op::SetEnv(0, s as u16)),
+            };
+        }
+    }
+
+    fn exit_scope(&mut self) {
+        let Some(s) = self.scopes.pop() else { return };
+        if s.has_env {
+            self.emit(Op::PopEnv);
+            self.ctl.pop();
+        }
+        self.next_reg = s.reg_mark;
+    }
+
+    /// Cadeia estática de ambientes no ponto atual (para funções internas).
+    fn static_chain(&mut self) -> Option<Rc<StaticScope>> {
+        let mut parent = self.outer.clone();
+        for s in self.scopes.iter_mut() {
+            if !s.has_env {
+                continue;
+            }
+            if let Some(c) = &s.static_cache {
+                parent = Some(c.clone());
+                continue;
+            }
+            let st = Rc::new(StaticScope {
+                names: s
+                    .env_slots
+                    .iter()
+                    .map(|(n, slot, k)| StaticBinding {
+                        name: n.clone(),
+                        slot: *slot,
+                        kind: *k,
+                    })
+                    .collect(),
+                parent: parent.clone(),
+            });
+            s.static_cache = Some(st.clone());
+            parent = Some(st);
+        }
+        parent
+    }
+
+    fn resolve(&self, name: &Atom) -> Resolved {
+        let mut hops: u32 = 0;
+        for s in self.scopes.iter().rev() {
+            if let Some(b) = s.names.get(name) {
+                let check =
+                    matches!(b.kind, BindKind::Let | BindKind::Const) && (!b.initialized || b.always_check);
+                return match b.loc {
+                    Loc::Reg(r) => Resolved::Reg(r, b.kind, check),
+                    Loc::Env(slot) => Resolved::Env(hops as u16, slot as u16, b.kind, check),
+                };
+            }
+            if s.has_env {
+                hops += 1;
+            }
+        }
+        let mut cur = self.outer.as_ref();
+        while let Some(s) = cur {
+            if let Some(b) = s.names.iter().find(|b| &b.name == name) {
+                let check = matches!(b.kind, BindKind::Let | BindKind::Const);
+                return Resolved::Env(hops as u16, b.slot as u16, b.kind, check);
+            }
+            hops += 1;
+            cur = s.parent.as_ref();
+        }
+        Resolved::Global
+    }
+
+    fn mark_initialized(&mut self, name: &Atom) {
+        for s in self.scopes.iter_mut().rev() {
+            if let Some(b) = s.names.get_mut(name) {
+                b.initialized = true;
+                return;
+            }
+        }
+    }
+
+    fn load_name(&mut self, name: &Atom) {
+        match self.resolve(name) {
+            Resolved::Reg(r, _, check) => {
+                self.emit(Op::GetReg(r));
+                if check {
+                    let n = self.str_const(name);
+                    self.emit(Op::CheckTdz(n));
+                }
+            }
+            Resolved::Env(h, s, _, check) => {
+                self.emit(Op::GetEnv(h, s));
+                if check {
+                    let n = self.str_const(name);
+                    self.emit(Op::CheckTdz(n));
+                }
+            }
+            Resolved::Global => {
+                if &**name == "undefined" {
+                    self.emit(Op::Undef);
+                } else {
+                    let s = self.site(name);
+                    self.emit(Op::GetGlobal(s));
+                }
+            }
+        }
+    }
+
+    /// Guarda o topo da pilha (consumindo-o) na variável. `init` é a
+    /// inicialização da declaração (sem checagem de `const`/TDZ).
+    fn store_name(&mut self, name: &Atom, init: bool) {
+        let r = self.resolve(name);
+        if !init {
+            let (kind, check) = match &r {
+                Resolved::Reg(_, k, c) | Resolved::Env(_, _, k, c) => (*k, *c),
+                Resolved::Global => (BindKind::Var, false),
+            };
+            if check {
+                self.load_name(name);
+                self.emit(Op::Pop);
+            }
+            match kind {
+                BindKind::Const => {
+                    let n = self.str_const(name);
+                    self.emit(Op::ThrowConst(n));
+                    return;
+                }
+                BindKind::FuncName => {
+                    if self.strict {
+                        let n = self.str_const(name);
+                        self.emit(Op::ThrowConst(n));
+                    } else {
+                        self.emit(Op::Pop);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        match r {
+            Resolved::Reg(reg, _, _) => {
+                self.emit(Op::SetReg(reg));
+            }
+            Resolved::Env(h, s, _, _) => {
+                self.emit(Op::SetEnv(h, s));
+            }
+            Resolved::Global => {
+                let s = self.site(name);
+                if init && self.mode == Mode::Script && self.is_global_lexical(name) {
+                    self.emit(Op::InitGlobalLex(s));
+                } else {
+                    self.emit(Op::SetGlobal(s));
+                }
+            }
+        }
+        if init {
+            self.mark_initialized(name);
+        }
+    }
+
+    fn is_global_lexical(&self, name: &Atom) -> bool {
+        self.globals
+            .first()
+            .is_some_and(|g| {
+                g.lexicals.iter().any(|(k, _)| match k {
+                    Key::Str(s) => self.heap.str(*s).eq_str(name),
+                    _ => false,
+                })
+            })
+    }
+
+    // ----------------------------------------------------------- funções
+
+    fn add_func(&mut self, f: &Rc<Function>, name: Option<&Atom>) -> u32 {
+        let scope = self.static_chain();
+        let name = f
+            .name
+            .clone()
+            .or_else(|| name.cloned())
+            .unwrap_or_else(|| Atom::from(""));
+        let info = make_func_info(
+            f.clone(),
+            self.script.clone(),
+            scope,
+            name,
+            (f.start, f.end),
+        );
+        self.funcs.push(info);
+        (self.funcs.len() - 1) as u32
+    }
+
+    fn closure(&mut self, f: &Rc<Function>, name: Option<&Atom>) {
+        let i = self.add_func(f, name);
+        self.emit(Op::Closure(i));
+    }
+
+    /// Cria as funções declaradas numa lista e guarda nas ligações.
+    fn hoist_functions(&mut self, stmts: &[Stmt], in_block: bool) -> CResult<()> {
+        for f in fn_decls(stmts) {
+            let Some(name) = f.name.clone() else { continue };
+            self.at(f.start);
+            self.closure(f, None);
+            if self.mode == Mode::Script && self.scopes.len() <= 1 && !in_block {
+                let s = self.site(&name);
+                self.emit(Op::SetGlobal(s));
+                continue;
+            }
+            if in_block && !self.strict {
+                // Anexo B: também atribui ao `var` da função.
+                self.emit(Op::Dup);
+                self.store_name(&name, true);
+                self.store_to_fn_scope(&name);
+            } else {
+                self.store_name(&name, true);
+            }
+        }
+        Ok(())
+    }
+
+    /// Guarda no `var` de mesmo nome do escopo de função (Anexo B).
+    fn store_to_fn_scope(&mut self, name: &Atom) {
+        if self.mode == Mode::Script {
+            let s = self.site(name);
+            self.emit(Op::SetGlobal(s));
+            return;
+        }
+        let mut hops = 0u16;
+        for s in self.scopes.iter().skip(1).rev() {
+            if s.has_env {
+                hops += 1;
+            }
+        }
+        match self.scopes.first().and_then(|s| s.names.get(name)) {
+            Some(b) if b.kind == BindKind::Var => match b.loc {
+                Loc::Reg(r) => {
+                    self.emit(Op::SetReg(r));
+                }
+                Loc::Env(slot) => {
+                    self.emit(Op::SetEnv(hops, slot as u16));
+                }
+            },
+            _ => {
+                self.emit(Op::Pop);
+            }
+        }
+    }
+
+    /// Prólogo e corpo de uma função. Devolve os registradores de rest e
+    /// `arguments`.
+    fn function(&mut self, f: &Function) -> CResult<(Option<u32>, Option<u32>)> {
+        self.at(f.start);
+        let n_params = f.params.len() as u32;
+        self.next_reg = n_params;
+        self.max_reg = n_params;
+        let rest_reg = f.rest.as_ref().map(|_| self.alloc_reg());
+        let args_reg = if self.analysis.uses_arguments && !f.flags.is_arrow {
+            Some(self.alloc_reg())
+        } else {
+            None
+        };
+        let mut decls: Vec<(Atom, BindKind)> = Vec::new();
+        let mut fixed: HashMap<Atom, u32> = HashMap::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let mut names = Vec::new();
+            pattern_names(p, &mut names);
+            if let Pattern::Ident(n, _) = p {
+                fixed.insert(n.clone(), i as u32);
+            }
+            decls.extend(names.into_iter().map(|n| (n, BindKind::Var)));
+        }
+        if let Some(r) = &f.rest {
+            let mut names = Vec::new();
+            pattern_names(r, &mut names);
+            if let (Pattern::Ident(n, _), Some(rr)) = (r, rest_reg) {
+                fixed.insert(n.clone(), rr);
+            }
+            decls.extend(names.into_iter().map(|n| (n, BindKind::Var)));
+        }
+        let mut has_args_binding = false;
+        if let Some(ar) = args_reg {
+            let arguments = Atom::from("arguments");
+            if !decls.iter().any(|(n, _)| *n == arguments) {
+                fixed.insert(arguments.clone(), ar);
+                decls.push((arguments, BindKind::Var));
+                has_args_binding = true;
+            }
+        }
+        let body: &[Stmt] = match &f.body {
+            FnBody::Block(b) => b,
+            FnBody::Expr(_) => &[],
+        };
+        let mut vars = Vec::new();
+        var_names(body, self.strict, &mut vars);
+        decls.extend(vars.into_iter().map(|n| (n, BindKind::Var)));
+        for fd in fn_decls(body) {
+            if let Some(n) = &fd.name {
+                decls.push((n.clone(), BindKind::Var));
+            }
+        }
+        let mut lx = Vec::new();
+        lexical_decls(body, true, &mut lx);
+        decls.extend(lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))));
+        let mut fname = None;
+        if f.flags.named_expr {
+            if let Some(n) = &f.name {
+                if !decls.iter().any(|(d, _)| d == n) {
+                    decls.push((n.clone(), BindKind::FuncName));
+                    fname = Some(n.clone());
+                }
+            }
+        }
+        self.enter_scope(FN_SCOPE, &decls, &fixed, false);
+        // Parâmetros simples capturados: copia do registrador para o ambiente.
+        let copies: Vec<(u32, Atom)> = f
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| match p {
+                Pattern::Ident(n, _) => Some((i as u32, n.clone())),
+                _ => None,
+            })
+            .chain(match (&f.rest, rest_reg) {
+                (Some(Pattern::Ident(n, _)), Some(r)) => Some((r, n.clone())),
+                _ => None,
+            })
+            .chain(if has_args_binding {
+                args_reg.map(|r| (r, Atom::from("arguments")))
+            } else {
+                None
+            })
+            .collect();
+        for (reg, n) in copies {
+            if let Some(Loc::Env(slot)) = self.scopes[0].names.get(&n).map(|b| b.loc) {
+                self.emit(Op::GetReg(reg));
+                self.emit(Op::SetEnv(0, slot as u16));
+            }
+        }
+        if let Some(n) = fname {
+            self.emit(Op::Callee);
+            self.store_name(&n, true);
+        }
+        if f.flags.is_constructor && !f.flags.is_derived_constructor {
+            self.emit(Op::InitFields);
+        }
+        // Parâmetros com padrão ou desestruturação.
+        for (i, p) in f.params.iter().enumerate() {
+            if matches!(p, Pattern::Ident(..)) {
+                continue;
+            }
+            self.emit(Op::GetReg(i as u32));
+            self.bind_pattern(p, true)?;
+        }
+        if let (Some(r), Some(rr)) = (&f.rest, rest_reg) {
+            if !matches!(r, Pattern::Ident(..)) {
+                self.emit(Op::GetReg(rr));
+                self.bind_pattern(r, true)?;
+            }
+        }
+        self.hoist_functions(body, false)?;
+        match &f.body {
+            FnBody::Block(b) => {
+                self.stmts(b)?;
+                self.emit(Op::Undef);
+                self.emit(Op::Return);
+            }
+            FnBody::Expr(e) => {
+                self.expr(e)?;
+                self.emit(Op::Return);
+            }
+        }
+        Ok((rest_reg, args_reg))
+    }
+
+    fn program(&mut self, prog: &Program) -> CResult<()> {
+        let body = &prog.body;
+        if self.mode == Mode::Module {
+            // Módulo: escopo próprio, como uma função.
+            let mut decls: Vec<(Atom, BindKind)> = Vec::new();
+            let mut vars = Vec::new();
+            var_names(body, true, &mut vars);
+            decls.extend(vars.into_iter().map(|n| (n, BindKind::Var)));
+            for fd in fn_decls(body) {
+                if let Some(n) = &fd.name {
+                    decls.push((n.clone(), BindKind::Var));
+                }
+            }
+            let mut lx = Vec::new();
+            lexical_decls(body, true, &mut lx);
+            decls.extend(lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))));
+            self.enter_scope(FN_SCOPE, &decls, &HashMap::new(), false);
+            // TODO(marco 3): ligação real de imports; por ora ficam undefined.
+            for s in body {
+                if let StmtKind::Import(d) = &s.kind {
+                    let names: Vec<Atom> = d
+                        .default
+                        .iter()
+                        .chain(d.namespace.iter())
+                        .chain(d.named.iter().map(|(_, l)| l))
+                        .cloned()
+                        .collect();
+                    for n in names {
+                        self.emit(Op::Undef);
+                        self.store_name(&n, true);
+                    }
+                }
+            }
+            self.hoist_functions(body, false)?;
+            self.stmts(body)?;
+            self.emit(Op::Undef);
+            self.emit(Op::Return);
+            return Ok(());
+        }
+        // Script: declarações do topo são globais.
+        let mut g = GlobalDecls::default();
+        let mut vars = Vec::new();
+        var_names(body, self.strict, &mut vars);
+        for v in scope::dedup(vars) {
+            let k = self.key_of(&v);
+            g.vars.push(k);
+        }
+        for fd in fn_decls(body) {
+            if let Some(n) = &fd.name {
+                let k = self.key_of(n);
+                g.funcs.push(k);
+            }
+        }
+        let mut lx = Vec::new();
+        lexical_decls(body, true, &mut lx);
+        for (n, k) in lx {
+            let key = self.key_of(&n);
+            g.lexicals.push((key, k == LexKind::Const));
+        }
+        self.globals.push(g);
+        self.emit(Op::DeclareGlobals(0));
+        // Escopo vazio do topo (só para registradores e temporários).
+        self.enter_scope(FN_SCOPE, &[], &HashMap::new(), false);
+        let c = self.alloc_reg();
+        self.completion = Some(c);
+        self.hoist_functions(body, false)?;
+        self.stmts(body)?;
+        self.emit(Op::GetReg(c));
+        self.emit(Op::Return);
+        Ok(())
+    }
+
+    // ------------------------------------------------------- instruções
+
+    fn stmts(&mut self, list: &[Stmt]) -> CResult<()> {
+        for s in list {
+            self.stmt(s)?;
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, key: usize, list: &[Stmt]) -> CResult<()> {
+        let mut lx = Vec::new();
+        lexical_decls(list, false, &mut lx);
+        if lx.is_empty() {
+            self.block_depth += 1;
+            let r = self.stmts(list);
+            self.block_depth -= 1;
+            return r;
+        }
+        let decls: Vec<(Atom, BindKind)> =
+            lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))).collect();
+        self.enter_scope(key, &decls, &HashMap::new(), false);
+        self.block_depth += 1;
+        self.hoist_functions(list, true)?;
+        let r = self.stmts(list);
+        self.block_depth -= 1;
+        r?;
+        self.exit_scope();
+        Ok(())
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> CResult<()> {
+        self.at(s.pos);
+        match &s.kind {
+            StmtKind::Expr(e) => {
+                match self.completion {
+                    Some(c) => {
+                        self.expr(e)?;
+                        self.emit(Op::SetReg(c));
+                    }
+                    None => self.expr_discard(e)?,
+                }
+            }
+            StmtKind::Var(d) => self.var_decl(d)?,
+            StmtKind::Func(_) => {}
+            StmtKind::Class(c) => {
+                self.class(c, None)?;
+                match &c.name {
+                    Some(n) => self.store_name(n, true),
+                    None => {
+                        self.emit(Op::Pop);
+                    }
+                }
+            }
+            StmtKind::Block(b) => self.block(scope_key(s, TAG_BLOCK), b)?,
+            StmtKind::Empty | StmtKind::Debugger => {}
+            StmtKind::If(t, a, b) => {
+                self.expr(t)?;
+                let j = self.emit(Op::JumpIfFalse(0));
+                self.stmt(a)?;
+                if let Some(b) = b {
+                    let j2 = self.emit(Op::Jump(0));
+                    self.patch_here(j);
+                    self.stmt(b)?;
+                    self.patch_here(j2);
+                } else {
+                    self.patch_here(j);
+                }
+            }
+            StmtKind::For { .. }
+            | StmtKind::ForIn { .. }
+            | StmtKind::ForOf { .. }
+            | StmtKind::While(..)
+            | StmtKind::DoWhile(..) => self.loop_stmt(s, Vec::new())?,
+            StmtKind::Return(e) => {
+                match e {
+                    Some(e) => self.expr(e)?,
+                    None => {
+                        self.emit(Op::Undef);
+                    }
+                }
+                self.emit_return();
+            }
+            StmtKind::Break(label) => self.break_continue(label.as_ref(), false, s.pos)?,
+            StmtKind::Continue(label) => self.break_continue(label.as_ref(), true, s.pos)?,
+            StmtKind::Throw(e) => {
+                self.expr(e)?;
+                self.at(s.pos);
+                self.emit(Op::Throw);
+            }
+            StmtKind::Try {
+                block,
+                param,
+                handler,
+                finalizer,
+            } => {
+                let keys = (
+                    scope_key(block, TAG_BLOCK),
+                    handler.as_ref().map_or(0, |h| scope_key(h, TAG_CATCH)),
+                    finalizer.as_ref().map_or(0, |f| scope_key(f, TAG_BLOCK)),
+                );
+                self.try_stmt(
+                    keys,
+                    block,
+                    param.as_ref(),
+                    handler.as_deref(),
+                    finalizer.as_deref(),
+                )?
+            }
+            StmtKind::Switch(d, cases) => self.switch(s, d, cases, Vec::new())?,
+            StmtKind::Labeled(..) => {
+                let mut labels = Vec::new();
+                let mut cur = s;
+                while let StmtKind::Labeled(l, b) = &cur.kind {
+                    labels.push(l.clone());
+                    cur = b;
+                }
+                if is_loop(cur) {
+                    self.at(cur.pos);
+                    self.loop_stmt(cur, labels)?;
+                } else if let StmtKind::Switch(d, cases) = &cur.kind {
+                    self.switch(cur, d, cases, labels)?;
+                } else {
+                    self.ctl.push(Ctl {
+                        kind: CtlKind::Breakable,
+                        labels,
+                        is_switch: false,
+                        breaks: Vec::new(),
+                        continues: Vec::new(),
+                    });
+                    self.stmt(cur)?;
+                    let c = self.ctl.pop().expect("ctl");
+                    for b in c.breaks {
+                        self.patch_here(b);
+                    }
+                }
+            }
+            StmtKind::With(_, _) => {
+                // TODO: `with` exige resolução dinâmica de nomes.
+                let m = self.str_const("'with' ainda não é suportado");
+                self.emit(Op::ThrowError(ERR_SYNTAX, m));
+            }
+            StmtKind::Import(_) => {}
+            StmtKind::Export(d) => match d {
+                ExportDecl::Decl(s) | ExportDecl::DefaultDecl(s) => self.stmt(s)?,
+                ExportDecl::Default(e) => {
+                    self.expr(e)?;
+                    self.emit(Op::Pop);
+                }
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+
+    fn var_decl(&mut self, d: &VarDecl) -> CResult<()> {
+        for decl in &d.decls {
+            match &decl.init {
+                Some(init) => {
+                    match &decl.target {
+                        Pattern::Ident(n, _) => self.expr_named(init, n)?,
+                        _ => self.expr(init)?,
+                    }
+                    self.bind_pattern(&decl.target, true)?;
+                }
+                None => {
+                    if d.kind != VarKind::Var {
+                        self.emit(Op::Undef);
+                        self.bind_pattern(&decl.target, true)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_ctl(&mut self, kind: CtlKind, labels: Vec<Atom>) {
+        self.ctl.push(Ctl {
+            kind,
+            labels,
+            is_switch: false,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+    }
+
+    fn loop_stmt(&mut self, s: &Stmt, labels: Vec<Atom>) -> CResult<()> {
+        match &s.kind {
+            StmtKind::While(t, body) => {
+                let top = self.here();
+                self.expr(t)?;
+                let jend = self.emit(Op::JumpIfFalse(0));
+                self.push_ctl(CtlKind::Loop { iter_reg: None }, labels);
+                self.stmt(body)?;
+                let c = self.ctl.pop().expect("ctl");
+                for j in c.continues {
+                    self.patch(j, top);
+                }
+                self.emit(Op::Jump(top as u32));
+                self.patch_here(jend);
+                for b in c.breaks {
+                    self.patch_here(b);
+                }
+            }
+            StmtKind::DoWhile(body, t) => {
+                let top = self.here();
+                self.push_ctl(CtlKind::Loop { iter_reg: None }, labels);
+                self.stmt(body)?;
+                let c = self.ctl.pop().expect("ctl");
+                for j in c.continues {
+                    self.patch_here(j);
+                }
+                self.expr(t)?;
+                self.emit(Op::JumpIfTrue(top as u32));
+                for b in c.breaks {
+                    self.patch_here(b);
+                }
+            }
+            StmtKind::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                let mut decls = Vec::new();
+                if let Some(ForInit::Var(d)) = init {
+                    if d.kind != VarKind::Var {
+                        let k = if d.kind == VarKind::Let {
+                            BindKind::Let
+                        } else {
+                            BindKind::Const
+                        };
+                        let mut names = Vec::new();
+                        for decl in &d.decls {
+                            pattern_names(&decl.target, &mut names);
+                        }
+                        decls.extend(names.into_iter().map(|n| (n, k)));
+                    }
+                }
+                let scoped = !decls.is_empty();
+                if scoped {
+                    self.enter_scope(scope_key(s, TAG_LOOP), &decls, &HashMap::new(), false);
+                }
+                let per_iter = scoped && self.scopes.last().is_some_and(|sc| sc.has_env);
+                match init {
+                    Some(ForInit::Var(d)) => self.var_decl(d)?,
+                    Some(ForInit::Expr(e)) => {
+                        self.expr(e)?;
+                        self.emit(Op::Pop);
+                    }
+                    None => {}
+                }
+                if per_iter {
+                    self.emit(Op::CopyEnv);
+                }
+                let top = self.here();
+                let jend = match test {
+                    Some(t) => {
+                        self.expr(t)?;
+                        Some(self.emit(Op::JumpIfFalse(0)))
+                    }
+                    None => None,
+                };
+                self.push_ctl(CtlKind::Loop { iter_reg: None }, labels);
+                self.stmt(body)?;
+                let c = self.ctl.pop().expect("ctl");
+                for j in c.continues {
+                    self.patch_here(j);
+                }
+                if per_iter {
+                    self.emit(Op::CopyEnv);
+                }
+                if let Some(u) = update {
+                    self.expr_discard(u)?;
+                }
+                self.emit(Op::Jump(top as u32));
+                if let Some(j) = jend {
+                    self.patch_here(j);
+                }
+                for b in c.breaks {
+                    self.patch_here(b);
+                }
+                if scoped {
+                    self.exit_scope();
+                }
+            }
+            StmtKind::ForIn { left, right, body } => {
+                let (decls, is_decl) = self.for_head_decls(left);
+                let scoped = !decls.is_empty();
+                if scoped {
+                    self.enter_scope(scope_key(s, TAG_LOOP), &decls, &HashMap::new(), false);
+                }
+                let per_iter = scoped && self.scopes.last().is_some_and(|sc| sc.has_env);
+                self.expr(right)?;
+                self.emit(Op::ForInStart);
+                let it = self.alloc_reg();
+                self.emit(Op::SetReg(it));
+                let top = self.here();
+                self.emit(Op::ForInNext(it));
+                let jdone = self.emit(Op::JumpIfTrue(0));
+                if per_iter {
+                    self.emit(Op::CopyEnv);
+                }
+                self.bind_for_head(left, is_decl)?;
+                self.push_ctl(CtlKind::Loop { iter_reg: None }, labels);
+                self.stmt(body)?;
+                let c = self.ctl.pop().expect("ctl");
+                for j in c.continues {
+                    self.patch(j, top);
+                }
+                self.emit(Op::Jump(top as u32));
+                self.patch_here(jdone);
+                self.emit(Op::Pop);
+                for b in c.breaks {
+                    self.patch_here(b);
+                }
+                if scoped {
+                    self.exit_scope();
+                }
+            }
+            StmtKind::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => {
+                if *is_await {
+                    let m = self.str_const("'for await' ainda não é suportado");
+                    self.emit(Op::ThrowError(ERR_SYNTAX, m));
+                    return Ok(());
+                }
+                let (decls, is_decl) = self.for_head_decls(left);
+                let scoped = !decls.is_empty();
+                if scoped {
+                    self.enter_scope(scope_key(s, TAG_LOOP), &decls, &HashMap::new(), false);
+                }
+                let per_iter = scoped && self.scopes.last().is_some_and(|sc| sc.has_env);
+                self.expr(right)?;
+                self.at(s.pos);
+                let it = self.alloc_reg();
+                self.alloc_reg();
+                self.alloc_reg();
+                self.emit(Op::GetIterator);
+                self.emit(Op::SetReg(it + 1));
+                self.emit(Op::SetReg(it));
+                self.emit(Op::False);
+                self.emit(Op::SetReg(it + 2));
+                let top = self.here();
+                self.emit(Op::IterNext(it));
+                let jdone = self.emit(Op::JumpIfTrue(0));
+                self.push_ctl(CtlKind::Loop { iter_reg: Some(it) }, labels);
+                let tstart = self.emit(Op::TryStart(0));
+                self.push_ctl(CtlKind::Try, Vec::new());
+                if per_iter {
+                    self.emit(Op::CopyEnv);
+                }
+                self.bind_for_head(left, is_decl)?;
+                self.stmt(body)?;
+                self.ctl.pop();
+                self.emit(Op::TryEnd);
+                let c = self.ctl.pop().expect("ctl");
+                for j in c.continues {
+                    self.patch(j, top);
+                }
+                self.emit(Op::Jump(top as u32));
+                // Exceção no corpo: fecha o iterador e relança.
+                self.patch_here(tstart);
+                self.emit(Op::IterCloseQuiet(it));
+                self.emit(Op::Throw);
+                // `break`: fecha o iterador.
+                for b in c.breaks {
+                    self.patch_here(b);
+                }
+                self.emit(Op::IterClose(it));
+                let jend = self.emit(Op::Jump(0));
+                self.patch_here(jdone);
+                self.emit(Op::Pop);
+                self.patch_here(jend);
+                if scoped {
+                    self.exit_scope();
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn for_head_decls(&self, left: &ForHead) -> (Vec<(Atom, BindKind)>, bool) {
+        match left {
+            ForHead::Var(k, p) if *k != VarKind::Var => {
+                let bk = if *k == VarKind::Let {
+                    BindKind::Let
+                } else {
+                    BindKind::Const
+                };
+                let mut names = Vec::new();
+                pattern_names(p, &mut names);
+                (names.into_iter().map(|n| (n, bk)).collect(), true)
+            }
+            ForHead::Var(..) => (Vec::new(), true),
+            ForHead::Pattern(_) => (Vec::new(), false),
+        }
+    }
+
+    fn bind_for_head(&mut self, left: &ForHead, is_decl: bool) -> CResult<()> {
+        match left {
+            ForHead::Var(_, p) | ForHead::Pattern(p) => self.bind_pattern(p, is_decl),
+        }
+    }
+
+    fn switch(&mut self, s: &Stmt, d: &Expr, cases: &[Case], labels: Vec<Atom>) -> CResult<()> {
+        self.expr(d)?;
+        let disc = self.alloc_reg();
+        self.emit(Op::SetReg(disc));
+        let mut lx = Vec::new();
+        let all = case_stmts(cases);
+        lexical_decls_refs(&all, &mut lx);
+        let decls: Vec<(Atom, BindKind)> =
+            lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))).collect();
+        let scoped = !decls.is_empty();
+        if scoped {
+            self.enter_scope(scope_key(s, TAG_BLOCK), &decls, &HashMap::new(), true);
+            for c in cases {
+                self.hoist_functions(&c.body, true)?;
+            }
+        }
+        self.ctl.push(Ctl {
+            kind: CtlKind::Breakable,
+            labels,
+            is_switch: true,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+        let mut jumps = Vec::new();
+        for c in cases {
+            if let Some(t) = &c.test {
+                self.emit(Op::GetReg(disc));
+                self.expr(t)?;
+                self.emit(Op::StrictEq);
+                jumps.push(Some(self.emit(Op::JumpIfTrue(0))));
+            } else {
+                jumps.push(None);
+            }
+        }
+        let jdefault = self.emit(Op::Jump(0));
+        let mut default_target = None;
+        for (i, c) in cases.iter().enumerate() {
+            let h = self.here();
+            match jumps[i] {
+                Some(j) => self.patch(j, h),
+                None => default_target = Some(h),
+            }
+            self.stmts(&c.body)?;
+        }
+        let ctl = self.ctl.pop().expect("ctl");
+        let end = self.here();
+        self.patch(jdefault, default_target.unwrap_or(end));
+        for b in ctl.breaks {
+            self.patch(b, end);
+        }
+        if scoped {
+            self.exit_scope();
+        }
+        Ok(())
+    }
+
+    fn try_stmt(
+        &mut self,
+        (kblock, kcatch, kfin): (usize, usize, usize),
+        block: &[Stmt],
+        param: Option<&Pattern>,
+        handler: Option<&[Stmt]>,
+        finalizer: Option<&[Stmt]>,
+    ) -> CResult<()> {
+        let fin_regs = finalizer.map(|_| (self.alloc_reg(), self.alloc_reg()));
+        if let Some((k, v)) = fin_regs {
+            self.ctl.push(Ctl {
+                kind: CtlKind::Finally {
+                    kind_reg: k,
+                    val_reg: v,
+                    entries: Vec::new(),
+                    jumps: Vec::new(),
+                    has_return: false,
+                },
+                labels: Vec::new(),
+                is_switch: false,
+                breaks: Vec::new(),
+                continues: Vec::new(),
+            });
+        }
+        let t1 = self.emit(Op::TryStart(0));
+        self.push_ctl(CtlKind::Try, Vec::new());
+        self.block(kblock, block)?;
+        self.ctl.pop();
+        self.emit(Op::TryEnd);
+        let mut to_fin = Vec::new();
+        let mut to_end = Vec::new();
+        if let Some((k, _)) = fin_regs {
+            self.emit(Op::Int(FIN_NORMAL));
+            self.emit(Op::SetReg(k));
+            to_fin.push(self.emit(Op::Jump(0)));
+        } else {
+            to_end.push(self.emit(Op::Jump(0)));
+        }
+        self.patch_here(t1);
+        if let Some(h) = handler {
+            // Bloco catch, com o valor da exceção na pilha.
+            let t2 = fin_regs.map(|_| {
+                let t = self.emit(Op::TryStart(0));
+                self.push_ctl(CtlKind::Try, Vec::new());
+                t
+            });
+            let mut decls: Vec<(Atom, BindKind)> = Vec::new();
+            if let Some(p) = param {
+                let mut names = Vec::new();
+                pattern_names(p, &mut names);
+                decls.extend(names.into_iter().map(|n| (n, BindKind::Let)));
+            }
+            let mut lx = Vec::new();
+            lexical_decls(h, false, &mut lx);
+            decls.extend(lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))));
+            self.enter_scope(kcatch, &decls, &HashMap::new(), false);
+            match param {
+                Some(p) => self.bind_pattern(p, true)?,
+                None => {
+                    self.emit(Op::Pop);
+                }
+            }
+            self.hoist_functions(h, true)?;
+            self.stmts(h)?;
+            self.exit_scope();
+            if let Some(t2) = t2 {
+                self.ctl.pop();
+                self.emit(Op::TryEnd);
+                if let Some((k, _)) = fin_regs {
+                    self.emit(Op::Int(FIN_NORMAL));
+                    self.emit(Op::SetReg(k));
+                }
+                to_fin.push(self.emit(Op::Jump(0)));
+                self.patch_here(t2);
+            } else {
+                to_end.push(self.emit(Op::Jump(0)));
+            }
+        }
+        if let Some(fin) = finalizer {
+            let Some(Ctl {
+                kind:
+                    CtlKind::Finally {
+                        kind_reg,
+                        val_reg,
+                        entries,
+                        jumps,
+                        has_return,
+                    },
+                ..
+            }) = self.ctl.pop()
+            else {
+                unreachable!()
+            };
+            // Caminho de exceção: guarda o valor e marca THROW.
+            self.emit(Op::SetReg(val_reg));
+            self.emit(Op::Int(FIN_THROW));
+            self.emit(Op::SetReg(kind_reg));
+            for j in to_fin.into_iter().chain(entries) {
+                self.patch_here(j);
+            }
+            self.block(kfin, fin)?;
+            // Despacho conforme o motivo de entrada no finally.
+            self.emit(Op::GetReg(kind_reg));
+            self.emit(Op::Int(FIN_THROW));
+            self.emit(Op::StrictEq);
+            let j = self.emit(Op::JumpIfFalse(0));
+            self.emit(Op::GetReg(val_reg));
+            self.emit(Op::Throw);
+            self.patch_here(j);
+            if has_return {
+                self.emit(Op::GetReg(kind_reg));
+                self.emit(Op::Int(FIN_RETURN));
+                self.emit(Op::StrictEq);
+                let j = self.emit(Op::JumpIfFalse(0));
+                self.emit(Op::GetReg(val_reg));
+                self.emit_return();
+                self.patch_here(j);
+            }
+            for (i, (target, is_cont)) in jumps.into_iter().enumerate() {
+                self.emit(Op::GetReg(kind_reg));
+                self.emit(Op::Int(3 + i as i32));
+                self.emit(Op::StrictEq);
+                let j = self.emit(Op::JumpIfFalse(0));
+                self.jump_out(target, is_cont);
+                self.patch_here(j);
+            }
+        } else if handler.is_none() {
+            return err(self.cur_pos, "try sem catch nem finally");
+        }
+        for j in to_end {
+            self.patch_here(j);
+        }
+        Ok(())
+    }
+
+    /// `return` com o valor no topo da pilha, passando pelos `finally`.
+    fn emit_return(&mut self) {
+        for i in (0..self.ctl.len()).rev() {
+            match &mut self.ctl[i].kind {
+                CtlKind::Env => {
+                    self.emit(Op::PopEnv);
+                }
+                CtlKind::Try => {
+                    self.emit(Op::TryEnd);
+                }
+                CtlKind::Loop { iter_reg: Some(r) } => {
+                    let r = *r;
+                    self.emit(Op::IterClose(r));
+                }
+                CtlKind::Finally {
+                    kind_reg,
+                    val_reg,
+                    has_return,
+                    ..
+                } => {
+                    *has_return = true;
+                    let (k, v) = (*kind_reg, *val_reg);
+                    self.emit(Op::SetReg(v));
+                    self.emit(Op::Int(FIN_RETURN));
+                    self.emit(Op::SetReg(k));
+                    let j = self.emit(Op::Jump(0));
+                    if let CtlKind::Finally { entries, .. } = &mut self.ctl[i].kind {
+                        entries.push(j);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.emit(Op::Return);
+    }
+
+    /// Sai das estruturas até `target` e salta para o break/continue dele.
+    fn jump_out(&mut self, target: usize, is_cont: bool) {
+        for i in (target + 1..self.ctl.len()).rev() {
+            match &mut self.ctl[i].kind {
+                CtlKind::Env => {
+                    self.emit(Op::PopEnv);
+                }
+                CtlKind::Try => {
+                    self.emit(Op::TryEnd);
+                }
+                CtlKind::Loop { iter_reg: Some(r) } => {
+                    let r = *r;
+                    self.emit(Op::IterClose(r));
+                }
+                CtlKind::Finally {
+                    kind_reg, jumps, ..
+                } => {
+                    let k = *kind_reg;
+                    let id = jumps.len() as i32 + 3;
+                    jumps.push((target, is_cont));
+                    self.emit(Op::Int(id));
+                    self.emit(Op::SetReg(k));
+                    let j = self.emit(Op::Jump(0));
+                    if let CtlKind::Finally { entries, .. } = &mut self.ctl[i].kind {
+                        entries.push(j);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let j = self.emit(Op::Jump(0));
+        if is_cont {
+            self.ctl[target].continues.push(j);
+        } else {
+            self.ctl[target].breaks.push(j);
+        }
+    }
+
+    fn break_continue(&mut self, label: Option<&Atom>, is_cont: bool, pos: u32) -> CResult<()> {
+        let target = (0..self.ctl.len()).rev().find(|&i| {
+            let c = &self.ctl[i];
+            match label {
+                Some(l) => {
+                    c.labels.contains(l) && (!is_cont || matches!(c.kind, CtlKind::Loop { .. }))
+                }
+                None => {
+                    matches!(c.kind, CtlKind::Loop { .. }) || (!is_cont && c.is_switch)
+                }
+            }
+        });
+        match target {
+            Some(t) => {
+                self.jump_out(t, is_cont);
+                Ok(())
+            }
+            None => err(pos, "break/continue fora de laço"),
+        }
+    }
+
+    // ----------------------------------------------------------- classes
+
+    fn class(&mut self, c: &Rc<Class>, name_hint: Option<&Atom>) -> CResult<()> {
+        let key = scope_key(&**c, TAG_CLASS);
+        let mut decls: Vec<(Atom, BindKind)> = Vec::new();
+        if let Some(n) = &c.name {
+            decls.push((n.clone(), BindKind::Const));
+        }
+        let mut privs: Vec<Atom> = Vec::new();
+        for m in &c.members {
+            if let PropKey::Private(n) = &m.key {
+                let pn = private_name(n);
+                if !privs.contains(&pn) {
+                    privs.push(pn.clone());
+                    decls.push((pn, BindKind::Var));
+                }
+            }
+        }
+        self.enter_scope(key, &decls, &HashMap::new(), false);
+        for pn in &privs {
+            let s = self.str_const(pn);
+            self.emit(Op::NewPrivateName(s));
+            self.store_name(pn, true);
+        }
+        match &c.superclass {
+            Some(e) => self.expr(e)?,
+            None => {
+                self.emit(Op::Empty);
+            }
+        }
+        let cname = c
+            .name
+            .clone()
+            .or_else(|| name_hint.cloned())
+            .unwrap_or_else(|| Atom::from(""));
+        let ctor_fn = match &c.constructor {
+            Some(f) => f.clone(),
+            None => synth_ctor(c, &cname),
+        };
+        let scope = self.static_chain();
+        let info = make_func_info(
+            ctor_fn,
+            self.script.clone(),
+            scope,
+            cname,
+            (c.start, c.end),
+        );
+        self.funcs.push(info);
+        let fi = (self.funcs.len() - 1) as u32;
+        self.at(c.start);
+        self.emit(Op::CreateClass(fi));
+        let p_reg = self.alloc_reg();
+        let f_reg = self.alloc_reg();
+        self.emit(Op::SetReg(p_reg));
+        self.emit(Op::SetReg(f_reg));
+        // Elementos estáticos (campos e blocos), avaliados depois.
+        let mut statics: Vec<(&ClassMember, Option<u32>)> = Vec::new();
+        for m in &c.members {
+            let target = if m.is_static { f_reg } else { p_reg };
+            match &m.kind {
+                ClassMemberKind::Method(kind, f) => {
+                    let flags = match kind {
+                        MethodKind::Method => 0,
+                        MethodKind::Get => METHOD_GETTER,
+                        MethodKind::Set => METHOD_SETTER,
+                    };
+                    match &m.key {
+                        PropKey::Private(n) => {
+                            let pk = match kind {
+                                MethodKind::Method => PRIV_METHOD,
+                                MethodKind::Get => PRIV_GETTER,
+                                MethodKind::Set => PRIV_SETTER,
+                            };
+                            self.emit(Op::GetReg(f_reg));
+                            self.load_name(&private_name(n));
+                            self.closure(f, None);
+                            self.emit(Op::GetReg(target));
+                            self.emit(Op::SetHome);
+                            if m.is_static {
+                                self.emit(Op::DefinePrivate(pk));
+                            } else {
+                                self.emit(Op::DefineClassField(pk));
+                            }
+                            self.emit(Op::Pop);
+                        }
+                        PropKey::Computed(k) => {
+                            self.emit(Op::GetReg(target));
+                            self.expr(k)?;
+                            self.emit(Op::ToPropertyKey);
+                            self.closure(f, None);
+                            self.emit(Op::DefineMethodComputed(flags));
+                            self.emit(Op::Pop);
+                        }
+                        k => {
+                            let name = prop_key_static(k).unwrap_or_default();
+                            self.emit(Op::GetReg(target));
+                            let a = Atom::from(name.as_str());
+                            self.closure(f, Some(&a));
+                            let site = self.site(&name);
+                            self.emit(Op::DefineMethod(site, flags));
+                            self.emit(Op::Pop);
+                        }
+                    }
+                }
+                ClassMemberKind::Field(init) | ClassMemberKind::Accessor(init) => {
+                    // TODO: `accessor` vira campo comum.
+                    let is_priv = matches!(m.key, PropKey::Private(_));
+                    if m.is_static {
+                        let kr = self.alloc_reg();
+                        self.class_key(&m.key)?;
+                        self.emit(Op::SetReg(kr));
+                        statics.push((m, Some(kr)));
+                        continue;
+                    }
+                    self.emit(Op::GetReg(f_reg));
+                    self.class_key(&m.key)?;
+                    match init {
+                        Some(f) => {
+                            self.closure(f, None);
+                            self.emit(Op::GetReg(p_reg));
+                            self.emit(Op::SetHome);
+                        }
+                        None => {
+                            self.emit(Op::Undef);
+                        }
+                    }
+                    self.emit(Op::DefineClassField(if is_priv {
+                        PRIV_FIELD
+                    } else {
+                        FIELD_PUBLIC
+                    }));
+                    self.emit(Op::Pop);
+                }
+                ClassMemberKind::StaticBlock(_) => statics.push((m, None)),
+            }
+        }
+        if let Some(n) = &c.name {
+            self.emit(Op::GetReg(f_reg));
+            self.store_name(n, true);
+        }
+        for (m, kr) in statics {
+            match (&m.kind, kr) {
+                (ClassMemberKind::StaticBlock(f), _) => {
+                    self.closure(f, None);
+                    self.emit(Op::GetReg(f_reg));
+                    self.emit(Op::SetHome);
+                    self.emit(Op::GetReg(f_reg));
+                    self.emit(Op::Call(0));
+                    self.emit(Op::Pop);
+                }
+                (ClassMemberKind::Field(init) | ClassMemberKind::Accessor(init), Some(kr)) => {
+                    self.emit(Op::GetReg(f_reg));
+                    self.emit(Op::GetReg(kr));
+                    match init {
+                        Some(f) => {
+                            self.closure(f, None);
+                            self.emit(Op::GetReg(f_reg));
+                            self.emit(Op::SetHome);
+                            self.emit(Op::GetReg(f_reg));
+                            self.emit(Op::Call(0));
+                        }
+                        None => {
+                            self.emit(Op::Undef);
+                        }
+                    }
+                    if matches!(m.key, PropKey::Private(_)) {
+                        self.emit(Op::DefinePrivate(PRIV_FIELD));
+                    } else {
+                        self.emit(Op::DefineFieldComputed);
+                    }
+                    self.emit(Op::Pop);
+                }
+                _ => {}
+            }
+        }
+        self.emit(Op::GetReg(f_reg));
+        self.exit_scope();
+        Ok(())
+    }
+
+    /// Chave de um membro de classe na pilha (string, símbolo ou privado).
+    fn class_key(&mut self, k: &PropKey) -> CResult<()> {
+        match k {
+            PropKey::Private(n) => self.load_name(&private_name(n)),
+            PropKey::Computed(e) => {
+                self.expr(e)?;
+                self.emit(Op::ToPropertyKey);
+            }
+            PropKey::BigInt(b) => self.push_str(b),
+            k => {
+                let s = prop_key_static(k).unwrap_or_default();
+                self.push_str(&s);
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------- padrões
+
+    /// Atribui o topo da pilha (consumido) ao padrão.
+    fn bind_pattern(&mut self, p: &Pattern, init: bool) -> CResult<()> {
+        match p {
+            Pattern::Ident(n, pos) => {
+                self.at(*pos);
+                self.store_name(n, init);
+            }
+            Pattern::Default(inner, d) => {
+                self.emit(Op::Dup);
+                let j = self.emit(Op::JumpIfNotUndefined(0));
+                self.emit(Op::Pop);
+                match &**inner {
+                    Pattern::Ident(n, _) => self.expr_named(d, n)?,
+                    _ => self.expr(d)?,
+                }
+                self.patch_here(j);
+                self.bind_pattern(inner, init)?;
+            }
+            Pattern::Expr(e) => {
+                let r = self.lref(e)?;
+                match r.depth() {
+                    0 => {}
+                    1 => {
+                        self.emit(Op::Swap);
+                    }
+                    2 => {
+                        self.emit(Op::Rot3);
+                        self.emit(Op::Rot3);
+                    }
+                    _ => {
+                        self.emit(Op::Rot4);
+                        self.emit(Op::Rot4);
+                        self.emit(Op::Rot4);
+                    }
+                }
+                self.lref_set(&r);
+                self.emit(Op::Pop);
+            }
+            Pattern::Object { props, rest } => {
+                self.emit(Op::RequireObjectCoercible);
+                let keys_reg = if rest.is_some() {
+                    let r = self.alloc_reg();
+                    self.emit(Op::NewArray(0));
+                    self.emit(Op::SetReg(r));
+                    Some(r)
+                } else {
+                    None
+                };
+                for pp in props {
+                    self.emit(Op::Dup);
+                    match &pp.key {
+                        PropKey::Computed(k) => {
+                            self.expr(k)?;
+                            self.emit(Op::ToPropertyKey);
+                            if let Some(r) = keys_reg {
+                                self.emit(Op::Dup);
+                                self.emit(Op::GetReg(r));
+                                self.emit(Op::Swap);
+                                self.emit(Op::ArrayPush);
+                                self.emit(Op::Pop);
+                            }
+                            self.emit(Op::GetElem);
+                        }
+                        k => {
+                            let name = prop_key_static(k).unwrap_or_default();
+                            if let Some(r) = keys_reg {
+                                self.emit(Op::GetReg(r));
+                                self.push_str(&name);
+                                self.emit(Op::ArrayPush);
+                                self.emit(Op::Pop);
+                            }
+                            let site = self.site(&name);
+                            self.emit(Op::GetProp(site));
+                        }
+                    }
+                    self.bind_pattern(&pp.value, init)?;
+                }
+                match (rest, keys_reg) {
+                    (Some(r), Some(kr)) => {
+                        self.emit(Op::GetReg(kr));
+                        self.emit(Op::ObjectRest);
+                        self.bind_pattern(r, init)?;
+                    }
+                    _ => {
+                        self.emit(Op::Pop);
+                    }
+                }
+            }
+            Pattern::Array { elems, rest } => {
+                let it = self.alloc_reg();
+                self.alloc_reg();
+                self.alloc_reg();
+                self.emit(Op::GetIterator);
+                self.emit(Op::SetReg(it + 1));
+                self.emit(Op::SetReg(it));
+                self.emit(Op::False);
+                self.emit(Op::SetReg(it + 2));
+                for e in elems {
+                    self.emit(Op::IterStep(it));
+                    match e {
+                        Some(p) => self.bind_pattern(p, init)?,
+                        None => {
+                            self.emit(Op::Pop);
+                        }
+                    }
+                }
+                if let Some(r) = rest {
+                    self.emit(Op::IterRest(it));
+                    self.bind_pattern(r, init)?;
+                }
+                self.emit(Op::IterClose(it));
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------- referências
+
+    /// Avalia a base de um alvo de atribuição e devolve a referência.
+    fn lref(&mut self, e: &Expr) -> CResult<LRef> {
+        let e = e.unparen();
+        match &e.kind {
+            ExprKind::Ident(n) => Ok(LRef::Name(n.clone())),
+            ExprKind::Member { obj, prop, .. } => {
+                if matches!(obj.kind, ExprKind::Super) {
+                    self.emit(Op::LoadHome);
+                    self.emit(Op::This);
+                    return match prop {
+                        MemberProp::Name(n) => Ok(LRef::SuperProp(self.site(n))),
+                        MemberProp::Computed(k) => {
+                            self.expr(k)?;
+                            self.emit(Op::ToPropertyKey);
+                            Ok(LRef::SuperElem)
+                        }
+                        MemberProp::Private(_) => err(e.pos, "super.#x é inválido"),
+                    };
+                }
+                self.expr(obj)?;
+                match prop {
+                    MemberProp::Name(n) => Ok(LRef::Prop(self.site(n))),
+                    MemberProp::Computed(k) => {
+                        self.expr(k)?;
+                        self.emit(Op::ToPropertyKey);
+                        Ok(LRef::Elem)
+                    }
+                    MemberProp::Private(n) => {
+                        self.load_name(&private_name(n));
+                        Ok(LRef::Private)
+                    }
+                }
+            }
+            _ => err(e.pos, "alvo de atribuição inválido"),
+        }
+    }
+
+    /// Duplica a base e lê o valor atual: `[base]` → `[base valor]`.
+    fn lref_get(&mut self, r: &LRef) {
+        match r {
+            LRef::Name(n) => self.load_name(n),
+            LRef::Prop(s) => {
+                self.emit(Op::Dup);
+                self.emit(Op::GetProp(*s));
+            }
+            LRef::Elem => {
+                self.emit(Op::Dup2);
+                self.emit(Op::GetElem);
+            }
+            LRef::Private => {
+                self.emit(Op::Dup2);
+                self.emit(Op::GetPrivate);
+            }
+            LRef::SuperProp(s) => {
+                self.emit(Op::Dup2);
+                self.emit(Op::GetSuper(*s));
+            }
+            LRef::SuperElem => {
+                self.emit(Op::Dup3);
+                self.emit(Op::GetSuperElem);
+            }
+        }
+    }
+
+    /// `[base valor]` → `[valor]` (guarda).
+    fn lref_set(&mut self, r: &LRef) {
+        match r {
+            LRef::Name(n) => {
+                self.emit(Op::Dup);
+                self.store_name(n, false);
+            }
+            LRef::Prop(s) => {
+                self.emit(Op::SetProp(*s));
+            }
+            LRef::Elem => {
+                self.emit(Op::SetElem);
+            }
+            LRef::Private => {
+                self.emit(Op::SetPrivate);
+            }
+            LRef::SuperProp(s) => {
+                self.emit(Op::SetSuper(*s));
+            }
+            LRef::SuperElem => {
+                self.emit(Op::SetSuperElem);
+            }
+        }
+    }
+
+    /// Tira a base de debaixo do valor: `[base valor]` → `[valor]`.
+    fn drop_base(&mut self, depth: usize) {
+        match depth {
+            0 => {}
+            1 => {
+                self.emit(Op::Swap);
+                self.emit(Op::Pop);
+            }
+            2 => {
+                self.emit(Op::Rot3);
+                self.emit(Op::Pop);
+                self.emit(Op::Pop);
+            }
+            _ => {
+                self.emit(Op::Rot4);
+                self.emit(Op::Pop);
+                self.emit(Op::Pop);
+                self.emit(Op::Pop);
+            }
+        }
+    }
+
+    // ------------------------------------------------------- expressões
+
+    fn expr_named(&mut self, e: &Expr, name: &Atom) -> CResult<()> {
+        if !is_anon_fn(e) {
+            return self.expr(e);
+        }
+        match &e.unparen().kind {
+            ExprKind::Function(f) | ExprKind::Arrow(f) => {
+                self.at(e.pos);
+                self.closure(f, Some(name));
+                Ok(())
+            }
+            ExprKind::Class(c) => self.class(c, Some(name)),
+            _ => self.expr(e),
+        }
+    }
+
+    fn binop(op: BinOp) -> Op {
+        match op {
+            BinOp::Add => Op::Add,
+            BinOp::Sub => Op::Sub,
+            BinOp::Mul => Op::Mul,
+            BinOp::Div => Op::Div,
+            BinOp::Rem => Op::Rem,
+            BinOp::Exp => Op::Exp,
+            BinOp::Shl => Op::Shl,
+            BinOp::Shr => Op::Shr,
+            BinOp::UShr => Op::UShr,
+            BinOp::BitAnd => Op::BitAnd,
+            BinOp::BitOr => Op::BitOr,
+            BinOp::BitXor => Op::BitXor,
+            BinOp::Eq => Op::Eq,
+            BinOp::Ne => Op::Ne,
+            BinOp::StrictEq => Op::StrictEq,
+            BinOp::StrictNe => Op::StrictNe,
+            BinOp::Lt => Op::Lt,
+            BinOp::Gt => Op::Gt,
+            BinOp::Le => Op::Le,
+            BinOp::Ge => Op::Ge,
+            BinOp::In => Op::In,
+            BinOp::InstanceOf => Op::InstanceOf,
+        }
+    }
+
+    /// Checagem de `?.`: `[...n valores]` com o objeto testado no topo; se
+    /// for null/undefined, descarta `n` valores e sai da cadeia com
+    /// `undefined`.
+    fn optional_check(&mut self, n: usize) {
+        self.emit(Op::Dup);
+        let ok = self.emit(Op::JumpIfNotNullish(0));
+        for _ in 0..n {
+            self.emit(Op::Pop);
+        }
+        self.emit(Op::Undef);
+        let j = self.emit(Op::Jump(0));
+        if let Some(v) = self.chain_exits.last_mut() {
+            v.push(j);
+        }
+        self.patch_here(ok);
+    }
+
+    fn args(&mut self, args: &[ArrayElem]) -> CResult<Option<u32>> {
+        if args.iter().any(|a| matches!(a, ArrayElem::Spread(_))) {
+            self.emit(Op::NewArray(args.len() as u32));
+            for a in args {
+                match a {
+                    ArrayElem::Expr(e) => {
+                        self.expr(e)?;
+                        self.emit(Op::ArrayPush);
+                    }
+                    ArrayElem::Spread(e) => {
+                        self.expr(e)?;
+                        self.emit(Op::ArraySpread);
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        for a in args {
+            if let ArrayElem::Expr(e) = a {
+                self.expr(e)?;
+            }
+        }
+        Ok(Some(args.len() as u32))
+    }
+
+    /// Avalia o alvo de uma chamada: `[f this]`.
+    fn callee(&mut self, callee: &Expr) -> CResult<()> {
+        let c = callee.unparen();
+        match &c.kind {
+            ExprKind::Member {
+                obj,
+                prop,
+                optional,
+            } => {
+                if matches!(obj.kind, ExprKind::Super) {
+                    self.emit(Op::LoadHome);
+                    self.emit(Op::This);
+                    match prop {
+                        MemberProp::Name(n) => {
+                            let s = self.site(n);
+                            self.emit(Op::GetSuper(s));
+                        }
+                        MemberProp::Computed(k) => {
+                            self.expr(k)?;
+                            self.emit(Op::ToPropertyKey);
+                            self.emit(Op::GetSuperElem);
+                        }
+                        MemberProp::Private(_) => return err(c.pos, "super.#x inválido"),
+                    }
+                    self.emit(Op::This);
+                    return Ok(());
+                }
+                self.expr(obj)?;
+                if *optional {
+                    self.optional_check(1);
+                }
+                self.at(c.pos);
+                match prop {
+                    MemberProp::Name(n) => {
+                        let s = self.site(n);
+                        self.emit(Op::GetMethod(s));
+                    }
+                    MemberProp::Computed(k) => {
+                        self.expr(k)?;
+                        self.emit(Op::GetElemMethod);
+                    }
+                    MemberProp::Private(n) => {
+                        self.emit(Op::Dup);
+                        self.load_name(&private_name(n));
+                        self.emit(Op::GetPrivate);
+                        self.emit(Op::Swap);
+                    }
+                }
+            }
+            _ => {
+                self.expr(callee)?;
+                self.emit(Op::Undef);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_call_name(&mut self, pc: usize, callee: &Expr) {
+        if let Some(n) = expr_name(callee) {
+            let s = self.str_const(&n);
+            self.call_names.push((pc as u32, s));
+        }
+    }
+
+    /// Expressão cujo valor é descartado (`x++;`, atualização do `for`):
+    /// incremento pós-fixo vira pré-fixo, que é mais curto.
+    fn expr_discard(&mut self, e: &Expr) -> CResult<()> {
+        match &e.unparen().kind {
+            ExprKind::Update {
+                inc,
+                prefix: false,
+                target,
+            } => self.update(e.pos, target, *inc, true)?,
+            ExprKind::Seq(list) => {
+                for x in list {
+                    self.expr_discard(x)?;
+                }
+                return Ok(());
+            }
+            _ => self.expr(e)?,
+        }
+        self.emit(Op::Pop);
+        Ok(())
+    }
+
+    /// `++x`, `x--`...
+    fn update(&mut self, pos: u32, target: &Expr, inc: bool, prefix: bool) -> CResult<()> {
+        let r = self.lref(target)?;
+        self.lref_get(&r);
+        self.at(pos);
+        let step = if inc { Op::Inc } else { Op::Dec };
+        if prefix {
+            self.emit(step);
+            self.lref_set(&r);
+            return Ok(());
+        }
+        self.emit(Op::ToNumeric);
+        self.emit(Op::Dup);
+        if r.depth() == 3 {
+            // `super[k]++`: guarda o valor antigo num registrador.
+            let tmp = self.alloc_reg();
+            self.emit(Op::SetReg(tmp));
+            self.emit(step);
+            self.lref_set(&r);
+            self.emit(Op::Pop);
+            self.emit(Op::GetReg(tmp));
+            return Ok(());
+        }
+        match r.depth() {
+            0 => {}
+            1 => {
+                self.emit(Op::Rot3);
+            }
+            _ => {
+                self.emit(Op::Rot4);
+            }
+        }
+        self.emit(step);
+        self.lref_set(&r);
+        self.emit(Op::Pop);
+        Ok(())
+    }
+
+    fn expr(&mut self, e: &Expr) -> CResult<()> {
+        self.at(e.pos);
+        match &e.kind {
+            ExprKind::Ident(n) => self.load_name(n),
+            ExprKind::This => {
+                self.emit(Op::This);
+            }
+            ExprKind::Super => return err(e.pos, "'super' inesperado"),
+            ExprKind::Num(n) => self.push_num(*n),
+            ExprKind::BigInt(_) => {
+                let m = self.str_const("BigInt ainda não é suportado");
+                self.emit(Op::ThrowError(ERR_SYNTAX, m));
+            }
+            ExprKind::Str(s) => {
+                let i = self.units_const(s);
+                self.emit(Op::Str(i));
+            }
+            ExprKind::Bool(b) => {
+                self.emit(if *b { Op::True } else { Op::False });
+            }
+            ExprKind::Null => {
+                self.emit(Op::Null);
+            }
+            ExprKind::Regex { pattern, flags } => {
+                let s = self.site("RegExp");
+                self.emit(Op::GetGlobal(s));
+                self.emit(Op::Undef);
+                self.push_str(pattern);
+                self.push_str(flags);
+                self.emit(Op::New(2));
+            }
+            ExprKind::Template(t) => {
+                let first = t.quasis[0].0.clone().unwrap_or_else(|| Rc::from(&[][..]));
+                let i = self.units_const(&first);
+                self.emit(Op::Str(i));
+                for (k, x) in t.exprs.iter().enumerate() {
+                    self.expr(x)?;
+                    self.emit(Op::ToStr);
+                    self.emit(Op::Add);
+                    if let Some((Some(q), _)) = t.quasis.get(k + 1) {
+                        if !q.is_empty() {
+                            let i = self.units_const(q);
+                            self.emit(Op::Str(i));
+                            self.emit(Op::Add);
+                        }
+                    }
+                }
+            }
+            ExprKind::TaggedTemplate(tag, t) => {
+                self.callee(tag)?;
+                let cooked: Vec<Option<StrRef>> = t
+                    .quasis
+                    .iter()
+                    .map(|(c, _)| c.as_ref().map(|c| self.heap.intern_units_pinned(c)))
+                    .collect();
+                let raw: Vec<StrRef> = t
+                    .quasis
+                    .iter()
+                    .map(|(_, r)| self.heap.intern_pinned(r))
+                    .collect();
+                self.templates.push((cooked, raw));
+                self.emit(Op::TemplateObject((self.templates.len() - 1) as u32));
+                for x in &t.exprs {
+                    self.expr(x)?;
+                }
+                self.at(e.pos);
+                let pc = self.emit(Op::Call(t.exprs.len() as u32 + 1));
+                self.record_call_name(pc, tag);
+            }
+            ExprKind::Array(items) => {
+                self.emit(Op::NewArray(items.len() as u32));
+                for it in items {
+                    match it {
+                        None => {
+                            self.emit(Op::ArrayHole);
+                        }
+                        Some(ArrayElem::Expr(x)) => {
+                            self.expr(x)?;
+                            self.emit(Op::ArrayPush);
+                        }
+                        Some(ArrayElem::Spread(x)) => {
+                            self.expr(x)?;
+                            self.emit(Op::ArraySpread);
+                        }
+                    }
+                }
+            }
+            ExprKind::Object(props) => self.object_lit(props)?,
+            ExprKind::Function(f) | ExprKind::Arrow(f) => self.closure(f, None),
+            ExprKind::Class(c) => self.class(c, None)?,
+            ExprKind::Unary(op, x) => self.unary(*op, x, e.pos)?,
+            ExprKind::Update {
+                inc,
+                prefix,
+                target,
+            } => self.update(e.pos, target, *inc, *prefix)?,
+            ExprKind::Binary(op, a, b) => {
+                self.expr(a)?;
+                self.expr(b)?;
+                self.at(e.pos);
+                self.emit(Self::binop(*op));
+            }
+            ExprKind::Logical(op, a, b) => {
+                self.expr(a)?;
+                let j = self.emit(match op {
+                    LogicalOp::And => Op::JumpIfFalseKeep(0),
+                    LogicalOp::Or => Op::JumpIfTrueKeep(0),
+                    LogicalOp::Nullish => Op::JumpIfNotNullishKeep(0),
+                });
+                self.expr(b)?;
+                self.patch_here(j);
+            }
+            ExprKind::Assign { op, target, value } => self.assign(*op, target, value, e.pos)?,
+            ExprKind::Cond(t, a, b) => {
+                self.expr(t)?;
+                let j = self.emit(Op::JumpIfFalse(0));
+                self.expr(a)?;
+                let j2 = self.emit(Op::Jump(0));
+                self.patch_here(j);
+                self.expr(b)?;
+                self.patch_here(j2);
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                optional,
+            } => {
+                if matches!(callee.kind, ExprKind::Super) {
+                    let argc = self.args(args)?;
+                    self.at(e.pos);
+                    match argc {
+                        Some(n) => self.emit(Op::SuperCall(n)),
+                        None => self.emit(Op::SuperCallSpread),
+                    };
+                    self.emit(Op::SuperBind);
+                    return Ok(());
+                }
+                self.callee(callee)?;
+                if *optional {
+                    // `[f this]`: testa f.
+                    self.emit(Op::Swap);
+                    self.optional_check(2);
+                    self.emit(Op::Swap);
+                }
+                let argc = self.args(args)?;
+                self.at(e.pos);
+                let pc = match argc {
+                    Some(n) => self.emit(Op::Call(n)),
+                    None => self.emit(Op::CallSpread),
+                };
+                self.record_call_name(pc, callee);
+            }
+            ExprKind::New { callee, args } => {
+                self.expr(callee)?;
+                self.emit(Op::Undef);
+                let argc = self.args(args)?;
+                self.at(e.pos);
+                let pc = match argc {
+                    Some(n) => self.emit(Op::New(n)),
+                    None => self.emit(Op::NewSpread),
+                };
+                self.record_call_name(pc, callee);
+            }
+            ExprKind::Member {
+                obj,
+                prop,
+                optional,
+            } => {
+                if matches!(obj.kind, ExprKind::Super) {
+                    self.emit(Op::LoadHome);
+                    self.emit(Op::This);
+                    match prop {
+                        MemberProp::Name(n) => {
+                            let s = self.site(n);
+                            self.emit(Op::GetSuper(s));
+                        }
+                        MemberProp::Computed(k) => {
+                            self.expr(k)?;
+                            self.emit(Op::ToPropertyKey);
+                            self.emit(Op::GetSuperElem);
+                        }
+                        MemberProp::Private(_) => return err(e.pos, "super.#x inválido"),
+                    }
+                    return Ok(());
+                }
+                self.expr(obj)?;
+                if *optional {
+                    self.optional_check(1);
+                }
+                self.at(e.pos);
+                match prop {
+                    MemberProp::Name(n) => {
+                        let s = self.site(n);
+                        self.emit(Op::GetProp(s));
+                    }
+                    MemberProp::Computed(k) => {
+                        self.expr(k)?;
+                        self.at(e.pos);
+                        self.emit(Op::GetElem);
+                    }
+                    MemberProp::Private(n) => {
+                        self.load_name(&private_name(n));
+                        self.emit(Op::GetPrivate);
+                    }
+                }
+            }
+            ExprKind::OptionalChain(x) => {
+                self.chain_exits.push(Vec::new());
+                let r = self.expr(x);
+                let exits = self.chain_exits.pop().unwrap_or_default();
+                r?;
+                for j in exits {
+                    self.patch_here(j);
+                }
+            }
+            ExprKind::Seq(list) => {
+                for (i, x) in list.iter().enumerate() {
+                    if i + 1 < list.len() {
+                        self.expr_discard(x)?;
+                    } else {
+                        self.expr(x)?;
+                    }
+                }
+            }
+            ExprKind::Yield { arg, .. } => {
+                match arg {
+                    Some(a) => self.expr(a)?,
+                    None => {
+                        self.emit(Op::Undef);
+                    }
+                }
+                self.emit(Op::Yield);
+            }
+            ExprKind::Await(a) => {
+                self.expr(a)?;
+                self.emit(Op::Await);
+            }
+            ExprKind::NewTarget => {
+                self.emit(Op::NewTarget);
+            }
+            ExprKind::ImportMeta => {
+                self.emit(Op::NewObject);
+            }
+            ExprKind::DynamicImport(a, b) => {
+                self.expr(a)?;
+                self.emit(Op::Pop);
+                if let Some(b) = b {
+                    self.expr(b)?;
+                    self.emit(Op::Pop);
+                }
+                let m = self.str_const("import() ainda não é suportado");
+                self.emit(Op::ThrowError(ERR_TYPE, m));
+            }
+            ExprKind::PrivateIn(n, x) => {
+                self.load_name(&private_name(n));
+                self.expr(x)?;
+                self.emit(Op::HasPrivate);
+            }
+            ExprKind::Paren(x) => self.expr(x)?,
+            ExprKind::ArrowParams(_) => return err(e.pos, "lista de parâmetros solta"),
+        }
+        Ok(())
+    }
+
+    fn unary(&mut self, op: UnaryOp, x: &Expr, pos: u32) -> CResult<()> {
+        match op {
+            UnaryOp::Typeof => {
+                if let ExprKind::Ident(n) = &x.unparen().kind {
+                    if let Resolved::Global = self.resolve(n) {
+                        let s = self.site(n);
+                        self.emit(Op::TypeofGlobal(s));
+                        return Ok(());
+                    }
+                }
+                self.expr(x)?;
+                self.emit(Op::Typeof);
+            }
+            UnaryOp::Void => {
+                self.expr(x)?;
+                self.emit(Op::Pop);
+                self.emit(Op::Undef);
+            }
+            UnaryOp::Delete => {
+                let ux = x.unparen();
+                match &ux.kind {
+                    ExprKind::Member { obj, prop, .. } if !matches!(obj.kind, ExprKind::Super) => {
+                        self.expr(obj)?;
+                        self.at(pos);
+                        match prop {
+                            MemberProp::Name(n) => {
+                                let s = self.site(n);
+                                self.emit(Op::DeleteProp(s));
+                            }
+                            MemberProp::Computed(k) => {
+                                self.expr(k)?;
+                                self.emit(Op::DeleteElem);
+                            }
+                            MemberProp::Private(_) => return err(pos, "delete de campo privado"),
+                        }
+                    }
+                    ExprKind::Ident(n) => {
+                        if let Resolved::Global = self.resolve(n) {
+                            let s = self.site(n);
+                            self.emit(Op::DeleteGlobal(s));
+                        } else {
+                            self.emit(Op::False);
+                        }
+                    }
+                    ExprKind::OptionalChain(inner) => {
+                        // `delete a?.b`: avalia a cadeia; não apaga (raro).
+                        self.expr(inner)?;
+                        self.emit(Op::Pop);
+                        self.emit(Op::True);
+                    }
+                    _ => {
+                        self.expr(x)?;
+                        self.emit(Op::Pop);
+                        self.emit(Op::True);
+                    }
+                }
+            }
+            _ => {
+                self.expr(x)?;
+                self.at(pos);
+                self.emit(match op {
+                    UnaryOp::Neg => Op::Neg,
+                    UnaryOp::Plus => Op::Plus,
+                    UnaryOp::Not => Op::Not,
+                    UnaryOp::BitNot => Op::BitNot,
+                    _ => unreachable!(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, op: AssignOp, target: &Pattern, value: &Expr, pos: u32) -> CResult<()> {
+        match op {
+            AssignOp::Assign => match target {
+                Pattern::Ident(n, _) => {
+                    self.expr_named(value, n)?;
+                    self.emit(Op::Dup);
+                    self.at(pos);
+                    self.store_name(n, false);
+                }
+                Pattern::Expr(t) => {
+                    let r = self.lref(t)?;
+                    self.expr(value)?;
+                    self.at(pos);
+                    self.lref_set(&r);
+                }
+                p => {
+                    self.expr(value)?;
+                    self.emit(Op::Dup);
+                    self.bind_pattern(p, false)?;
+                }
+            },
+            AssignOp::Op(b) => {
+                let r = self.lref_pattern(target, pos)?;
+                self.lref_get(&r);
+                self.expr(value)?;
+                self.at(pos);
+                self.emit(Self::binop(b));
+                self.lref_set(&r);
+            }
+            AssignOp::Logical(l) => {
+                let r = self.lref_pattern(target, pos)?;
+                self.lref_get(&r);
+                let j = self.emit(match l {
+                    LogicalOp::And => Op::JumpIfFalseKeep(0),
+                    LogicalOp::Or => Op::JumpIfTrueKeep(0),
+                    LogicalOp::Nullish => Op::JumpIfNotNullishKeep(0),
+                });
+                match &r {
+                    LRef::Name(n) => {
+                        let n = n.clone();
+                        self.expr_named(value, &n)?
+                    }
+                    _ => self.expr(value)?,
+                }
+                self.lref_set(&r);
+                let jend = self.emit(Op::Jump(0));
+                self.patch_here(j);
+                self.drop_base(r.depth());
+                self.patch_here(jend);
+            }
+        }
+        Ok(())
+    }
+
+    /// Referência para o alvo simples de uma atribuição composta.
+    fn lref_pattern(&mut self, target: &Pattern, pos: u32) -> CResult<LRef> {
+        match target {
+            Pattern::Ident(n, _) => Ok(LRef::Name(n.clone())),
+            Pattern::Expr(e) => self.lref(e),
+            _ => err(pos, "alvo de atribuição composta inválido"),
+        }
+    }
+
+    fn object_lit(&mut self, props: &[ObjProp]) -> CResult<()> {
+        self.emit(Op::NewObject);
+        for p in props {
+            match p {
+                ObjProp::KeyValue(PropKey::Computed(k), v) => {
+                    self.expr(k)?;
+                    self.emit(Op::ToPropertyKey);
+                    self.expr(v)?;
+                    self.emit(Op::DefineFieldComputed);
+                }
+                ObjProp::KeyValue(k, v) => {
+                    let name = match k {
+                        PropKey::BigInt(b) => b.to_string(),
+                        k => prop_key_static(k).unwrap_or_default(),
+                    };
+                    let is_proto = name == "__proto__"
+                        && matches!(k, PropKey::Name(_) | PropKey::Str(_));
+                    if is_proto {
+                        self.expr(v)?;
+                        self.emit(Op::SetProtoLit);
+                        continue;
+                    }
+                    let a = Atom::from(name.as_str());
+                    self.expr_named(v, &a)?;
+                    let s = self.site(&name);
+                    self.emit(Op::DefineField(s));
+                }
+                ObjProp::Shorthand(n, pos) => {
+                    self.at(*pos);
+                    self.load_name(n);
+                    let s = self.site(n);
+                    self.emit(Op::DefineField(s));
+                }
+                ObjProp::CoverInit(_, _, pos) => {
+                    return err(*pos, "inicializador '=' fora de desestruturação")
+                }
+                ObjProp::Method(k, kind, f) => {
+                    let flags = METHOD_ENUMERABLE
+                        | match kind {
+                            MethodKind::Method => 0,
+                            MethodKind::Get => METHOD_GETTER,
+                            MethodKind::Set => METHOD_SETTER,
+                        };
+                    match k {
+                        PropKey::Computed(x) => {
+                            self.expr(x)?;
+                            self.emit(Op::ToPropertyKey);
+                            self.closure(f, None);
+                            self.emit(Op::DefineMethodComputed(flags));
+                        }
+                        k => {
+                            let name = prop_key_static(k).unwrap_or_default();
+                            let a = Atom::from(name.as_str());
+                            self.closure(f, Some(&a));
+                            let s = self.site(&name);
+                            self.emit(Op::DefineMethod(s, flags));
+                        }
+                    }
+                }
+                ObjProp::Spread(x) => {
+                    self.expr(x)?;
+                    self.emit(Op::CopyProps);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Construtor sintético: `constructor(...args) { super(...args) }` em
+/// classes derivadas, ou vazio.
+fn synth_ctor(c: &Class, name: &Atom) -> Rc<Function> {
+    let derived = c.superclass.is_some();
+    let args = Atom::from("args");
+    let body = if derived {
+        vec![Stmt {
+            pos: c.start,
+            kind: StmtKind::Expr(Box::new(Expr::new(
+                c.start,
+                ExprKind::Call {
+                    callee: Box::new(Expr::new(c.start, ExprKind::Super)),
+                    args: vec![ArrayElem::Spread(Expr::new(
+                        c.start,
+                        ExprKind::Ident(args.clone()),
+                    ))],
+                    optional: false,
+                },
+            ))),
+        }]
+    } else {
+        Vec::new()
+    };
+    Rc::new(Function {
+        name: Some(name.clone()),
+        params: Vec::new(),
+        rest: if derived {
+            Some(Pattern::Ident(args, c.start))
+        } else {
+            None
+        },
+        body: FnBody::Block(body),
+        flags: FnFlags {
+            is_method: true,
+            is_constructor: true,
+            is_derived_constructor: derived,
+            strict: true,
+            simple_params: !derived,
+            ..Default::default()
+        },
+        start: c.start,
+        end: c.end,
+    })
+}

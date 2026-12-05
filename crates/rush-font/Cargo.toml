@@ -1,0 +1,9 @@
+[package]
+name = "rush-font"
+description = "Contêineres de fonte do Rush (WOFF, WOFF2 com Brotli e zlib próprios), instâncias de fontes variáveis e regras de seleção de face"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]

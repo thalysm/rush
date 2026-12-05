@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/rush"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+
+[workspace.dependencies]
+# Motor (100% próprio)
+rush-gfx = { path = "crates/rush-gfx" }
+rush-dom = { path = "crates/rush-dom" }
+rush-html = { path = "crates/rush-html" }
+rush-css = { path = "crates/rush-css" }
+rush-style = { path = "crates/rush-style" }
+rush-layout = { path = "crates/rush-layout" }
+rush-paint = { path = "crates/rush-paint" }
+rush-svg = { path = "crates/rush-svg" }
+rush-font = { path = "crates/rush-font" }
+rush-engine = { path = "crates/rush-engine" }
+rush-core = { path = "crates/rush-core" }
+# Adaptadores de plataforma
+rush-net = { path = "crates/rush-net" }
+rush-text = { path = "crates/rush-text" }
+rush-image = { path = "crates/rush-image" }
+
+# Dependências externas: só nas bordas (ver docs/adr/0002)
+winit = "0.30.13"
+softbuffer = "0.4.8"
+fontdue = "0.9.5"
+ureq = { version = "3.5.2", default-features = false, features = ["native-tls-no-default", "gzip", "brotli"] }
+url = "2.5.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

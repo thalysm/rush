@@ -1,0 +1,17 @@
+[package]
+name = "rush-layout"
+description = "Layout do motor Rush: fluxo em bloco, texto, listas, tabelas e flexbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rush-gfx.workspace = true
+rush-dom.workspace = true
+rush-style.workspace = true
+rush-svg.workspace = true
+
+[dev-dependencies]
+rush-html.workspace = true
+rush-css.workspace = true

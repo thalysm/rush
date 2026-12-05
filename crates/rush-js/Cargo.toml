@@ -1,0 +1,9 @@
+[package]
+name = "rush-js"
+description = "Motor JavaScript próprio do Rush: léxico, parser, bytecode e VM, sem dependências externas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]

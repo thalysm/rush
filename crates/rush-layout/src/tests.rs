@@ -1,0 +1,416 @@
+use super::*;
+use rush_css::parse_stylesheet;
+use rush_gfx::LineMetrics;
+use rush_style::{compute_styles, StyleContext};
+
+/// Fonte monoespaçada fictícia: cada caractere mede metade do tamanho.
+struct Fixed;
+
+impl TextMeasurer for Fixed {
+    fn advance(&self, text: &str, font: &FontSpec) -> f32 {
+        text.chars().count() as f32 * (font.size * 0.5 + font.letter_spacing)
+    }
+
+    fn line_metrics(&self, font: &FontSpec) -> LineMetrics {
+        LineMetrics {
+            ascent: font.size * 0.8,
+            descent: font.size * 0.2,
+            line_gap: 0.0,
+        }
+    }
+}
+
+fn lay(html: &str, css: &str, w: f32) -> LayoutTree {
+    let doc = rush_html::parse(html);
+    let sheets = vec![parse_stylesheet(css)];
+    let ctx = StyleContext {
+        viewport_w: w,
+        viewport_h: 600.0,
+        dark: false,
+    };
+    let st = compute_styles(&doc, &sheets, &ctx);
+    layout(&doc, &st, w, 600.0, &Fixed)
+}
+
+fn texts(t: &LayoutTree) -> Vec<(f32, f32, String)> {
+    t.items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Text {
+                x, baseline, text, ..
+            } => Some((*x, *baseline, text.to_string())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn wraps_text_into_lines() {
+    // 16px → 8px por caractere; largura útil 100px = 12 caracteres.
+    let t = lay(
+        "<p>aaaa bbbb cccc dddd</p>",
+        "body { margin: 0 } p { margin: 0 }",
+        100.0,
+    );
+    let tx = texts(&t);
+    assert_eq!(tx.len(), 2, "{tx:?}");
+    assert_eq!(tx[0].2, "aaaa bbbb");
+    assert_eq!(tx[1].2, "cccc dddd");
+    assert!(tx[1].1 > tx[0].1, "segunda linha fica abaixo");
+}
+
+#[test]
+fn collapses_whitespace_across_elements() {
+    let t = lay(
+        "<p>um   <b>dois</b>\n  tres</p>",
+        "body{margin:0} p{margin:0}",
+        800.0,
+    );
+    let tx = texts(&t);
+    let all: Vec<&str> = tx.iter().map(|t| t.2.as_str()).collect();
+    assert_eq!(all, ["um", "dois", "tres"]);
+    // "um " = 3 chars → "dois" começa em x = 24.
+    assert_eq!(tx[1].0, 24.0);
+}
+
+#[test]
+fn margins_collapse_between_siblings() {
+    let t = lay(
+        "<div id=a></div><div id=b></div>",
+        "body{margin:0} div{height:10px; margin: 20px 0; background: red}",
+        300.0,
+    );
+    let rects: Vec<Rect> = t
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Rect { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rects.len(), 2);
+    assert_eq!(rects[0].y, 20.0);
+    assert_eq!(rects[1].y, 50.0, "20px colapsado entre os dois, não 40px");
+}
+
+#[test]
+fn centered_block_with_auto_margins() {
+    let t = lay(
+        "<div></div>",
+        "body{margin:0} div{width:100px;height:5px;margin:0 auto;background:blue}",
+        500.0,
+    );
+    match &t.items[0] {
+        DisplayItem::Rect { rect, .. } => assert_eq!(rect.x, 200.0),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn links_are_clickable() {
+    let t = lay(
+        "<p><a href='/x'>link</a></p>",
+        "body{margin:0} p{margin:0}",
+        400.0,
+    );
+    assert_eq!(t.link_at(5.0, 5.0), Some("/x"));
+    assert_eq!(t.link_at(300.0, 5.0), None);
+}
+
+#[test]
+fn list_markers_and_numbers() {
+    let t = lay("<ol><li>a<li>b</ol>", "", 400.0);
+    let tx = texts(&t);
+    assert!(tx.iter().any(|t| t.2 == "1."));
+    assert!(tx.iter().any(|t| t.2 == "2."));
+}
+
+#[test]
+fn table_columns_align() {
+    let t = lay(
+        "<table><tr><td>a</td><td>bbbbbbbb</td></tr><tr><td>cccc</td><td>d</td></tr></table>",
+        "body{margin:0} td{padding:0}",
+        800.0,
+    );
+    let tx = texts(&t);
+    let b = tx.iter().find(|t| t.2 == "bbbbbbbb").unwrap();
+    let d = tx.iter().find(|t| t.2 == "d").unwrap();
+    assert_eq!(b.0, d.0, "segunda coluna alinhada entre as linhas");
+}
+
+#[test]
+fn flex_row_places_items_side_by_side() {
+    let t = lay(
+        "<nav><a href=a>um</a><a href=b>dois</a></nav>",
+        "body{margin:0} nav{display:flex; gap:10px}",
+        800.0,
+    );
+    let tx = texts(&t);
+    assert_eq!(tx.len(), 2);
+    assert_eq!(tx[0].1, tx[1].1, "mesma linha");
+    assert_eq!(tx[1].0, 16.0 + 10.0);
+}
+
+#[test]
+fn display_none_and_pre() {
+    let t = lay(
+        "<p style='display:none'>x</p><pre>a  b\nc</pre>",
+        "body{margin:0}",
+        800.0,
+    );
+    let tx = texts(&t);
+    let all: Vec<&str> = tx.iter().map(|t| t.2.as_str()).collect();
+    assert_eq!(all, ["a  b", "c"]);
+}
+
+#[test]
+fn center_element_centers_narrow_table_but_not_cell_text_in_quirks() {
+    // Sem doctype (como o Hacker News): modo de compatibilidade.
+    let t = lay(
+        "<center><table width='50%' bgcolor='#00f'><tr><td>ab</td></tr></table></center>",
+        "body{margin:0} table{border-spacing:0} td{padding:0}",
+        400.0,
+    );
+    let bg = t.items.iter().find_map(|i| match i {
+        DisplayItem::Rect { rect, .. } => Some(*rect),
+        _ => None,
+    });
+    assert_eq!(bg.map(|r| (r.x, r.w)), Some((100.0, 200.0)));
+    let tx = texts(&t);
+    assert_eq!(
+        tx[0].0, 100.0,
+        "texto da célula alinhado à esquerda: {tx:?}"
+    );
+}
+
+#[test]
+fn inline_margins_and_padding_push_neighbors() {
+    // 16px → 8px por caractere. "ab" ocupa 16px; margin-right 5 + padding 3+3.
+    let t = lay(
+        "<p><b>ab</b><i>cd</i></p>",
+        "body{margin:0} p{margin:0} b{margin-right:5px;padding:0 3px;font-weight:normal}",
+        400.0,
+    );
+    let tx = texts(&t);
+    let cd = tx.iter().find(|t| t.2 == "cd").expect("cd");
+    let ab = tx.iter().find(|t| t.2 == "ab").expect("ab");
+    assert_eq!(ab.0, 3.0);
+    assert_eq!(cd.0, 3.0 + 16.0 + 3.0 + 5.0);
+}
+
+#[test]
+fn nbsp_is_not_collapsible_whitespace() {
+    let t = lay("<p>a\u{a0}\u{a0}b</p>", "body{margin:0} p{margin:0}", 400.0);
+    let tx = texts(&t);
+    assert_eq!(tx.len(), 1, "{tx:?}");
+    assert_eq!(tx[0].2, "a\u{a0}\u{a0}b");
+}
+
+fn layer_balance(items: &[DisplayItem]) -> (usize, i32) {
+    let (mut pushes, mut depth, mut min) = (0, 0i32, 0i32);
+    for i in items {
+        match i {
+            DisplayItem::PushLayer(_) => {
+                pushes += 1;
+                depth += 1;
+            }
+            DisplayItem::PopLayer => depth -= 1,
+            _ => {}
+        }
+        min = min.min(depth);
+    }
+    assert!(min >= 0, "PopLayer sem PushLayer");
+    (pushes, depth)
+}
+
+fn layers(items: &[DisplayItem]) -> Vec<&Layer> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::PushLayer(l) => Some(&**l),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn tailwind_shadow_composition_emits_box_shadows() {
+    // Tailwind v4: `--tw-*` com enchimentos `0 0 #0000` em `*`.
+    let css = "body{margin:0} * { --tw-shadow: 0 0 #0000; --tw-ring-shadow: 0 0 #0000; --tw-inset-shadow: 0 0 #0000 }
+        .card { width: 100px; height: 50px; background: white; border-radius: 8px;
+          --tw-shadow: 0 10px 15px -3px var(--tw-shadow-color, rgb(0 0 0 / 0.1)), 0 4px 6px -4px var(--tw-shadow-color, rgb(0 0 0 / 0.1));
+          box-shadow: var(--tw-inset-shadow), var(--tw-ring-shadow), var(--tw-shadow) }";
+    let t = lay("<div class=card></div>", css, 400.0);
+    let shadows: Vec<(usize, &Shadow)> = t
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| match d {
+            DisplayItem::BoxShadow { shadow, radius, .. } => {
+                assert_eq!(*radius, 8.0);
+                Some((i, shadow))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shadows.len(), 2, "{:?}", t.items);
+    // A primeira sombra da lista pinta por último (fica por cima).
+    assert_eq!(shadows[0].1.y, 4.0);
+    assert_eq!(shadows[1].1.y, 10.0);
+    let bg = t
+        .items
+        .iter()
+        .position(|d| matches!(d, DisplayItem::RoundRect { .. }))
+        .unwrap();
+    assert!(
+        shadows.iter().all(|(i, _)| *i < bg),
+        "sombras externas sob o fundo"
+    );
+}
+
+#[test]
+fn rotate_creates_layer_and_translate_does_not() {
+    let t = lay(
+        "<div id=a>x</div><div id=b>y</div>",
+        "body{margin:0} div{width:100px;height:20px;background:red} #a{transform:rotate(45deg)} #b{translate: 10px 0}",
+        400.0,
+    );
+    let (pushes, depth) = layer_balance(&t.items);
+    assert_eq!((pushes, depth), (1, 0));
+    let l = layers(&t.items)[0];
+    let m = l.transform.expect("matriz");
+    // Gira em torno do centro da caixa (50, 10).
+    let (cx, cy) = m.apply(50.0, 10.0);
+    assert!((cx - 50.0).abs() < 1e-3 && (cy - 10.0).abs() < 1e-3);
+    let b = l.bounds;
+    assert!(b.x <= 0.0 && b.y <= 0.0 && b.right() >= 100.0 && b.bottom() >= 20.0);
+    // #b só deslocado, sem camada.
+    let b = t
+        .items
+        .iter()
+        .rev()
+        .find_map(|d| match d {
+            DisplayItem::Rect { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((b.x, b.y), (10.0, 20.0));
+}
+
+#[test]
+fn opacity_groups_and_folding() {
+    let t = lay(
+        "<div id=a><p>um</p><p>dois</p></div><div id=b>só</div><div id=c>nada</div>",
+        "body{margin:0} p{margin:0} #a{opacity:.5;background:blue} #b{opacity:.5} #c{opacity:0}",
+        400.0,
+    );
+    let (pushes, depth) = layer_balance(&t.items);
+    assert_eq!(depth, 0);
+    assert_eq!(
+        pushes, 1,
+        "só #a vira grupo: #b tem um item, #c é invisível"
+    );
+    assert_eq!(layers(&t.items)[0].opacity, 0.5);
+    let tx = texts(&t);
+    assert!(tx.iter().all(|t| t.2 != "nada"));
+    let so = t.items.iter().find_map(|d| match d {
+        DisplayItem::Text { text, color, .. } if &**text == "só" => Some(*color),
+        _ => None,
+    });
+    assert_eq!(so.map(|c| c.a), Some(128), "item único esmaecido direto");
+}
+
+#[test]
+fn filters_backdrop_and_text_shadow_layers() {
+    let t = lay(
+        "<nav>menu</nav><h1>Título</h1><img id=i>",
+        "body{margin:0} nav{height:40px;backdrop-filter:blur(12px);background:rgb(0 0 0 / .5)}
+         h1{margin:0;text-shadow:0 2px 4px black, 1px 1px red} img{width:10px;height:10px;display:block;filter:grayscale(1)}",
+        400.0,
+    );
+    let (_, depth) = layer_balance(&t.items);
+    assert_eq!(depth, 0);
+    let ls = layers(&t.items);
+    let nav = ls.iter().find(|l| !l.backdrop.is_empty()).expect("vidro");
+    assert_eq!(nav.backdrop_rect, Rect::new(0.0, 0.0, 400.0, 40.0));
+    assert!(
+        ls.iter()
+            .any(|l| l.filters == [rush_gfx::Filter::Blur(2.0)]),
+        "sombra de texto desfocada"
+    );
+    // Sombra nítida: texto vermelho deslocado, antes do texto principal.
+    let tx: Vec<_> = t
+        .items
+        .iter()
+        .filter_map(|d| match d {
+            DisplayItem::Text { text, color, x, .. } if &**text == "Título" => Some((*color, *x)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tx.len(), 3);
+    assert_eq!(
+        tx[0],
+        (Color::rgb(255, 0, 0), 1.0),
+        "a última sombra pinta primeiro"
+    );
+    assert_eq!(tx[2].0, Color::BLACK);
+}
+
+#[test]
+fn transformed_parent_contains_fixed_and_clips_apply_outside() {
+    let t = lay(
+        "<div id=o><div id=r><span id=f>x</span></div></div>",
+        "body{margin:0} #o{overflow:hidden;width:50px;height:50px} #r{transform:rotate(10deg);height:30px}
+         #f{position:fixed;top:5px;left:5px}",
+        400.0,
+    );
+    assert!(t.fixed.is_empty(), "fixed sob transform rola com a página");
+    let (_, depth) = layer_balance(&t.items);
+    assert_eq!(depth, 0);
+    let l = layers(&t.items)[0];
+    assert_eq!(
+        l.clip,
+        Some(Rect::new(0.0, 0.0, 50.0, 50.0)),
+        "recorte do pai vale fora da rotação"
+    );
+}
+
+#[test]
+fn text_wrap_balance_evens_lines() {
+    // 8px por caractere, 200px = 25 caracteres. Sem balance: 25 + 5.
+    let html = "<p>aaaa bbbb cccc dddd eeee ffff</p>";
+    let t = lay(html, "body{margin:0} p{margin:0}", 200.0);
+    let tx = texts(&t);
+    assert_eq!(tx[0].2, "aaaa bbbb cccc dddd eeee");
+    let t = lay(html, "body{margin:0} p{margin:0; text-wrap: balance}", 200.0);
+    let tx = texts(&t);
+    assert_eq!(tx.len(), 2, "{tx:?}");
+    assert_eq!(tx[0].2, "aaaa bbbb cccc");
+    assert_eq!(tx[1].2, "dddd eeee ffff");
+}
+
+#[test]
+fn letter_spacing_widens_text() {
+    let t = lay(
+        "<p>ab <b>cd</b></p>",
+        "body{margin:0} p{margin:0; letter-spacing: 0.25em}",
+        800.0,
+    );
+    let tx = texts(&t);
+    // Cada caractere: 8px + 4px. "ab " = 3 caracteres → 36px.
+    assert_eq!(tx[1].0, 36.0, "{tx:?}");
+}
+
+#[test]
+fn grid_auto_row_stretches_in_flexed_container() {
+    // Herói do atlastreino: seção flex coluna com min-height; grid flex-1
+    // com uma linha auto e items-center → conteúdo centralizado na vertical.
+    let t = lay(
+        "<section><div class=g><p>oi</p></div></section>",
+        "body{margin:0} p{margin:0} section{display:flex; flex-direction:column; min-height:400px} \
+         .g{display:grid; flex:1; align-items:center}",
+        800.0,
+    );
+    let tx = texts(&t);
+    assert!(tx[0].1 > 180.0 && tx[0].1 < 220.0, "{tx:?}");
+}

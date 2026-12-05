@@ -1,0 +1,98 @@
+//! Páginas internas (`about:`) e páginas de erro. São HTML/CSS comuns,
+//! renderizados pelo próprio motor (servem também de teste visual).
+
+use rush_engine::{Resource, ResourceLoader};
+use rush_net::NetLoader;
+
+pub const HOME: &str = "about:home";
+
+const HOME_HTML: &str = r#"<!doctype html>
+<title>Nova aba</title>
+<style>
+body { margin: 0; background: #f5f3fa; color: #2a2737; font-family: sans-serif; }
+.wrap { max-width: 640px; margin: 0 auto; padding: 96px 28px 40px; }
+h1 { font-size: 48px; margin: 0; letter-spacing: -1px; color: #2a2737; }
+.sub { color: #77738a; margin: 6px 0 34px; font-size: 15px; }
+.grid { display: flex; flex-wrap: wrap; gap: 12px; }
+.card { display: block; width: 178px; padding: 14px 16px; background: #ffffff; border-radius: 12px;
+        border: 1px solid #e7e3f1; color: #2a2737; text-decoration: none; }
+.card b { display: block; margin-bottom: 3px; }
+.card span { color: #8b87a1; font-size: 13px; }
+.keys { margin-top: 44px; color: #77738a; font-size: 13px; line-height: 2; }
+kbd { font-family: monospace; font-size: 12px; background: #ebe7f5; color: #4a4660; border-radius: 4px; margin-right: 4px; }
+</style>
+<div class="wrap">
+  <h1>rush</h1>
+  <p class="sub">Navegador leve com motor próprio, escrito do zero em Rust.</p>
+  <div class="grid">
+    <a class="card" href="https://en.wikipedia.org/wiki/Web_browser"><b>Wikipedia</b><span>en.wikipedia.org</span></a>
+    <a class="card" href="https://news.ycombinator.com/"><b>Hacker News</b><span>news.ycombinator.com</span></a>
+    <a class="card" href="https://html.duckduckgo.com/html/"><b>DuckDuckGo</b><span>busca sem JavaScript</span></a>
+    <a class="card" href="https://doc.rust-lang.org/book/"><b>The Rust Book</b><span>doc.rust-lang.org</span></a>
+    <a class="card" href="https://lite.cnn.com/"><b>CNN Lite</b><span>lite.cnn.com</span></a>
+    <a class="card" href="https://text.npr.org/"><b>NPR Text</b><span>text.npr.org</span></a>
+  </div>
+  <div class="keys">
+    <kbd>&nbsp;Ctrl L&nbsp;</kbd> endereço &nbsp; <kbd>&nbsp;Ctrl T&nbsp;</kbd> nova aba &nbsp; <kbd>&nbsp;Ctrl W&nbsp;</kbd> fechar aba<br>
+    <kbd>&nbsp;Ctrl B&nbsp;</kbd> modo compacto &nbsp; <kbd>&nbsp;Alt ←&nbsp;</kbd> <kbd>&nbsp;Alt →&nbsp;</kbd> voltar e avançar<br>
+    <kbd>&nbsp;F5&nbsp;</kbd> recarregar &nbsp; <kbd>&nbsp;Ctrl Tab&nbsp;</kbd> próxima aba
+  </div>
+</div>
+"#;
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn error_page(url: &str, message: &str) -> String {
+    format!(
+        r#"<!doctype html><title>Erro ao carregar</title>
+<style>
+body {{ margin: 0; background: #f5f3fa; color: #2a2737; font-family: sans-serif; }}
+.box {{ max-width: 560px; margin: 0 auto; padding: 110px 28px; }}
+h1 {{ font-size: 26px; margin: 0 0 10px; }}
+.url {{ color: #6d5bd0; word-break: break-all; }}
+pre {{ background: #ebe7f5; color: #4a4660; padding: 12px 14px; border-radius: 8px; white-space: pre-wrap; }}
+p {{ color: #5d596f; }}
+</style>
+<div class="box">
+<h1>Não foi possível abrir a página</h1>
+<p class="url">{}</p>
+<pre>{}</pre>
+<p>Verifique o endereço e a conexão. Pressione F5 para tentar de novo.</p>
+</div>"#,
+        escape(url),
+        escape(message)
+    )
+}
+
+/// Carregador da aplicação: páginas internas + rede.
+pub struct AppLoader {
+    pub net: NetLoader,
+}
+
+impl ResourceLoader for AppLoader {
+    fn fetch(&self, url: &str) -> Result<Resource, String> {
+        let html = match url {
+            "about:home" | "about:newtab" => HOME_HTML,
+            "about:blank" => "",
+            u if u.starts_with("about:") => {
+                return Err(format!("página interna desconhecida: {u}"))
+            }
+            _ => return self.net.fetch(url),
+        };
+        Ok(Resource {
+            url: url.into(),
+            status: 200,
+            content_type: "text/html".into(),
+            body: html.as_bytes().to_vec(),
+        })
+    }
+
+    fn resolve(&self, base: &str, href: &str) -> Option<String> {
+        self.net.resolve(base, href)
+    }
+}

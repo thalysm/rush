@@ -1,0 +1,1212 @@
+//! Fachada do motor.
+//!
+//! O motor não sabe fazer rede: ele depende da porta [`ResourceLoader`],
+//! implementada fora (em `rush-net`, ou por um carregador falso nos testes).
+//! Isso mantém o núcleo testável e sem dependências externas.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub use rush_css::FontDisplay;
+pub use rush_dom::Document;
+pub use rush_font::FaceDescriptor;
+pub use rush_gfx::{Color, DisplayItem, Image, TextMeasurer};
+pub use rush_layout::{img_key, Images, LayoutTree, LinkArea, Picture};
+
+use rush_css::{parse_stylesheet, FontSrc, MediaEnv, Stylesheet, Value};
+use rush_dom::{NodeData, NodeId};
+use rush_style::{compute_styles, BgImage, Display, StyleContext, Styles};
+
+/// Resposta de uma busca de recurso.
+#[derive(Clone, Debug, Default)]
+pub struct Resource {
+    /// URL final, depois de redirecionamentos.
+    pub url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+/// Porta de E/S do motor.
+pub trait ResourceLoader: Send + Sync {
+    fn fetch(&self, url: &str) -> Result<Resource, String>;
+    /// Resolve `href` relativo a `base`. `None` se inválido.
+    fn resolve(&self, base: &str, href: &str) -> Option<String>;
+    /// Busca de sub-recurso (CSS, imagem): o adaptador pode usar um prazo
+    /// menor, para que um servidor lento não segure a página.
+    fn fetch_subresource(&self, url: &str) -> Result<Resource, String> {
+        self.fetch(url)
+    }
+}
+
+/// Uma imagem a buscar: a chave usada no layout e o endereço absoluto.
+#[derive(Clone, Debug)]
+pub struct ImageRequest {
+    pub key: String,
+    pub url: String,
+}
+
+/// Busca e decodifica imagens em paralelo (até 8 conexões), respeitando o
+/// teto de memória. Pode rodar fora da thread que tem a [`Page`].
+pub fn fetch_images(
+    reqs: &[ImageRequest],
+    loader: &dyn ResourceLoader,
+    decoder: Option<&dyn ImageDecoder>,
+) -> Images {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let mut images = Images::new();
+    if reqs.is_empty() {
+        return images;
+    }
+    let fetch_one = |url: &str| -> Option<Picture> {
+        let (bytes, ct) = if url.starts_with("data:") {
+            decode_data_uri(url)?
+        } else {
+            let res = loader.fetch_subresource(url).ok()?;
+            if !(200..300).contains(&res.status) {
+                return None;
+            }
+            (res.body, res.content_type)
+        };
+        picture_from_bytes(&bytes, &ct, decoder)
+    };
+    let next = AtomicUsize::new(0);
+    let pics: Mutex<Vec<Option<Picture>>> = Mutex::new(vec![None; reqs.len()]);
+    std::thread::scope(|scope| {
+        for _ in 0..reqs.len().min(8) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(r) = reqs.get(i) else { break };
+                let pic = fetch_one(&r.url);
+                if let Ok(mut v) = pics.lock() {
+                    v[i] = pic;
+                }
+            });
+        }
+    });
+    let pics = pics.into_inner().unwrap_or_default();
+    let mut used = 0usize;
+    for (r, pic) in reqs.iter().zip(pics) {
+        let Some(pic) = pic else { continue };
+        used += pic.image.bytes();
+        if used > IMAGE_BUDGET {
+            break;
+        }
+        images.insert(r.key.as_str().into(), pic);
+    }
+    images
+}
+
+/// Porta de decodificação de imagens raster (PNG, JPEG, WebP...),
+/// implementada fora do núcleo (em `rush-image`). SVG o motor faz sozinho.
+pub trait ImageDecoder: Send + Sync {
+    fn decode(&self, bytes: &[u8]) -> Option<Image>;
+}
+
+/// Lado máximo guardado de uma imagem; maiores são reduzidas ao carregar.
+const MAX_IMAGE_SIDE: u32 = 1600;
+/// Teto de memória para as imagens de uma página.
+const IMAGE_BUDGET: usize = 192 << 20;
+/// Teto de imagens buscadas por página.
+const MAX_IMAGES: usize = 96;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoadStats {
+    pub fetch_ms: u32,
+    pub parse_ms: u32,
+    pub css_ms: u32,
+    pub bytes: usize,
+    pub stylesheets: usize,
+    pub nodes: usize,
+    pub images: usize,
+    pub image_ms: u32,
+    /// Fontes da web carregadas (decodificadas) e o tempo gasto nelas.
+    pub fonts: usize,
+    pub font_ms: u32,
+}
+
+// ------------------------------------------------------------ fontes da web
+
+/// Teto de faces `@font-face` buscadas por página e de bytes decodificados.
+const MAX_FONTS: usize = 32;
+const FONT_BUDGET: usize = 48 << 20;
+
+/// De onde vem uma face `@font-face`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FontSource {
+    /// URL absoluta (ou `data:`) do melhor formato oferecido.
+    Url(String),
+    /// `local(nome)`: fontes instaladas, na ordem de preferência.
+    Local(Vec<String>),
+}
+
+/// Uma face a carregar, com os descritores já prontos para o adaptador de
+/// texto (`rush_text::Fonts::register_web_font`).
+#[derive(Clone, Debug)]
+pub struct FontRequest {
+    pub desc: FaceDescriptor,
+    pub source: FontSource,
+    pub display: FontDisplay,
+}
+
+#[derive(Clone, Debug)]
+pub enum FontData {
+    /// Bytes sfnt (TrueType/OpenType), já sem WOFF/WOFF2.
+    Sfnt(Vec<u8>),
+    /// Nomes de fontes instaladas (`local()`), na ordem de preferência.
+    Local(Vec<String>),
+}
+
+/// Uma face carregada.
+#[derive(Clone, Debug)]
+pub struct WebFont {
+    pub desc: FaceDescriptor,
+    pub data: FontData,
+    pub display: FontDisplay,
+    /// Bytes transferidos (antes de descomprimir).
+    pub transfer: usize,
+    /// Tempo de decodificação (WOFF/WOFF2 → sfnt), em µs.
+    pub decode_us: u32,
+}
+
+/// Conjunto de pontos de código presentes na página.
+struct CharSet(Vec<u64>);
+
+impl CharSet {
+    fn new() -> Self {
+        Self(vec![0; 0x11_0000 / 64])
+    }
+
+    fn insert(&mut self, c: char) {
+        let c = c as usize;
+        self.0[c / 64] |= 1 << (c % 64);
+    }
+
+    fn contains(&self, c: u32) -> bool {
+        let c = c as usize;
+        c < 0x11_0000 && self.0[c / 64] & (1 << (c % 64)) != 0
+    }
+
+    /// Alguma faixa (inclusiva) tem caractere da página? Vazia = todas.
+    fn any_in(&self, ranges: &[(u32, u32)]) -> bool {
+        if ranges.is_empty() {
+            return true;
+        }
+        ranges
+            .iter()
+            .any(|&(a, b)| (a..=b.min(0x10_ffff)).any(|c| self.contains(c)))
+    }
+}
+
+/// Posição de um formato de fonte na preferência (menor é melhor).
+fn format_rank(url: &str, format: Option<&str>) -> Option<u8> {
+    let f = match format {
+        Some(f) => f.to_string(),
+        None => {
+            let path = url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let ext = path.rsplit('.').next().unwrap_or("");
+            if let Some(rest) = url.strip_prefix("data:") {
+                let mime = rest.split([';', ',']).next().unwrap_or("");
+                mime.rsplit('/').next().unwrap_or("").to_string()
+            } else {
+                ext.to_string()
+            }
+        }
+    };
+    match f.as_str() {
+        "woff2" | "woff2-variations" | "font/woff2" => Some(0),
+        "woff" | "woff-variations" => Some(1),
+        "truetype"
+        | "opentype"
+        | "ttf"
+        | "otf"
+        | "truetype-variations"
+        | "opentype-variations"
+        | "font-sfnt"
+        | "sfnt" => Some(2),
+        "embedded-opentype" | "eot" | "svg" | "collection" | "ttc" => None,
+        _ => Some(3),
+    }
+}
+
+/// Melhor origem de um `@font-face`: a URL de formato preferido; sem URL
+/// suportada, os `local()` (o adaptador de texto usa o primeiro instalado).
+fn best_source(src: &[FontSrc]) -> Option<FontSource> {
+    let url = src
+        .iter()
+        .filter_map(|s| match s {
+            FontSrc::Url { url, format } => format_rank(url, format.as_deref()).map(|r| (r, url)),
+            FontSrc::Local(_) => None,
+        })
+        .min_by_key(|(r, _)| *r);
+    if let Some((_, u)) = url {
+        return Some(FontSource::Url(u.to_string()));
+    }
+    let local: Vec<String> = src
+        .iter()
+        .filter_map(|s| match s {
+            FontSrc::Local(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .collect();
+    (!local.is_empty()).then_some(FontSource::Local(local))
+}
+
+/// Busca e decodifica fontes em paralelo (até 8 conexões), chamando
+/// `on_font` à medida que cada uma fica pronta. Pode rodar fora da thread
+/// que tem a [`Page`].
+pub fn fetch_fonts_each(
+    reqs: &[FontRequest],
+    loader: &dyn ResourceLoader,
+    on_font: &(dyn Fn(WebFont) + Sync),
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if reqs.is_empty() {
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let used = AtomicUsize::new(0);
+    let fetch_one = |r: &FontRequest| -> Option<WebFont> {
+        let url = match &r.source {
+            FontSource::Local(n) => {
+                return Some(WebFont {
+                    desc: r.desc.clone(),
+                    data: FontData::Local(n.clone()),
+                    display: r.display,
+                    transfer: 0,
+                    decode_us: 0,
+                });
+            }
+            FontSource::Url(u) => u,
+        };
+        let bytes = if url.starts_with("data:") {
+            decode_data_uri(url)?.0
+        } else {
+            let res = loader.fetch_subresource(url).ok()?;
+            if !(200..300).contains(&res.status) {
+                return None;
+            }
+            res.body
+        };
+        let t0 = Instant::now();
+        let sfnt = rush_font::decode(&bytes).ok()?;
+        let decode_us = t0.elapsed().as_micros() as u32;
+        if used.fetch_add(sfnt.len(), Ordering::Relaxed) + sfnt.len() > FONT_BUDGET {
+            return None;
+        }
+        Some(WebFont {
+            desc: r.desc.clone(),
+            data: FontData::Sfnt(sfnt),
+            display: r.display,
+            transfer: bytes.len(),
+            decode_us,
+        })
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..reqs.len().min(8) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(r) = reqs.get(i) else { break };
+                if let Some(f) = fetch_one(r) {
+                    on_font(f);
+                }
+            });
+        }
+    });
+}
+
+/// Busca e decodifica todas as fontes pedidas (ver [`fetch_fonts_each`]),
+/// na ordem dos pedidos.
+pub fn fetch_fonts(reqs: &[FontRequest], loader: &dyn ResourceLoader) -> Vec<WebFont> {
+    let got = std::sync::Mutex::new(Vec::new());
+    fetch_fonts_each(reqs, loader, &|f| {
+        if let Ok(mut v) = got.lock() {
+            v.push(f);
+        }
+    });
+    let mut v = got.into_inner().unwrap_or_default();
+    // Ordem estável (a ordem dos pedidos), para o registro ser determinístico.
+    v.sort_by_key(|f| {
+        reqs.iter()
+            .position(|r| r.desc == f.desc)
+            .unwrap_or(usize::MAX)
+    });
+    v
+}
+
+/// Documento carregado e pronto para diagramar.
+pub struct Page {
+    pub url: String,
+    pub title: String,
+    pub status: u16,
+    pub doc: Document,
+    pub sheets: Vec<Stylesheet>,
+    pub stats: LoadStats,
+    pub images: Images,
+    base: String,
+}
+
+impl Page {
+    /// Monta uma página a partir de HTML já em memória.
+    pub fn from_html(url: &str, html: &str, loader: &dyn ResourceLoader) -> Page {
+        let t0 = Instant::now();
+        let doc = rush_html::parse(html);
+        let parse_ms = t0.elapsed().as_millis() as u32;
+
+        let base = doc
+            .find_element("base")
+            .and_then(|b| doc.element(b))
+            .and_then(|e| e.attr("href"))
+            .and_then(|h| loader.resolve(url, h))
+            .unwrap_or_else(|| url.to_string());
+
+        let t1 = Instant::now();
+        let sheets = collect_stylesheets(&doc, &base, loader);
+        let css_ms = t1.elapsed().as_millis() as u32;
+
+        let title = doc.title().unwrap_or_else(|| url.to_string());
+        let stats = LoadStats {
+            parse_ms,
+            css_ms,
+            bytes: html.len(),
+            stylesheets: sheets.len(),
+            nodes: doc.len(),
+            ..Default::default()
+        };
+        Page {
+            url: url.to_string(),
+            title,
+            status: 200,
+            doc,
+            sheets,
+            stats,
+            images: Images::new(),
+            base,
+        }
+    }
+
+    fn default_styles(&self) -> Styles {
+        let ctx = StyleContext {
+            viewport_w: 1280.0,
+            viewport_h: 800.0,
+            dark: false,
+        };
+        compute_styles(&self.doc, &self.sheets, &ctx)
+    }
+
+    /// Imagens e fontes que a página usa, com um só cálculo de estilos.
+    pub fn subresource_requests(
+        &self,
+        loader: &dyn ResourceLoader,
+    ) -> (Vec<ImageRequest>, Vec<FontRequest>) {
+        let styles = self.default_styles();
+        (
+            self.image_requests_with(&styles, loader),
+            self.font_requests_with(&styles),
+        )
+    }
+
+    /// Faces `@font-face` que a página realmente usa: famílias citadas por
+    /// elementos visíveis com texto, no peso/estilo que o CSS escolheria, e
+    /// só as fatias de `unicode-range` com caracteres da página. A fatia
+    /// latina vem primeiro.
+    pub fn font_requests(&self) -> Vec<FontRequest> {
+        self.font_requests_with(&self.default_styles())
+    }
+
+    fn font_requests_with(&self, styles: &Styles) -> Vec<FontRequest> {
+        let env = MediaEnv {
+            width: 1280.0,
+            height: 800.0,
+            dark: false,
+        };
+        // Todas as faces, na ordem das folhas.
+        let mut faces: Vec<(FaceDescriptor, FontSource, FontDisplay)> = Vec::new();
+        for sheet in &self.sheets {
+            for ff in &sheet.font_faces {
+                if ff.media.as_ref().is_some_and(|m| !m.matches(&env)) {
+                    continue;
+                }
+                let Some(source) = best_source(&ff.src) else {
+                    continue;
+                };
+                let mut desc = FaceDescriptor::new(rush_gfx::family::id(&ff.family));
+                desc.weight = ff.weight.unwrap_or((400, 400));
+                desc.italic = ff.italic;
+                desc.ranges = rush_font::UnicodeRanges::new(ff.unicode_range.clone());
+                desc.size_adjust = ff.size_adjust.unwrap_or(1.0);
+                desc.ascent_override = ff.ascent_override;
+                desc.descent_override = ff.descent_override;
+                desc.line_gap_override = ff.line_gap_override;
+                faces.push((desc, source, ff.display));
+            }
+        }
+        if faces.is_empty() {
+            return Vec::new();
+        }
+        // Caracteres da página e combinações (famílias, peso, itálico) usadas
+        // por elementos visíveis que têm texto.
+        let mut chars = CharSet::new();
+        let mut used: HashSet<([u32; 4], u16, bool)> = HashSet::new();
+        for n in self.doc.descendants(NodeId::ROOT) {
+            let NodeData::Text(t) = self.doc.data(n) else {
+                continue;
+            };
+            if t.trim().is_empty() {
+                continue;
+            }
+            let Some(p) = self.doc.parent(n) else {
+                continue;
+            };
+            let Some(s) = styles.get(p) else { continue };
+            if s.display == Display::None {
+                continue;
+            }
+            for c in t.chars() {
+                chars.insert(c);
+                // `text-transform` pode trocar a caixa.
+                for u in c.to_uppercase().chain(c.to_lowercase()) {
+                    chars.insert(u);
+                }
+            }
+            used.insert((s.families, s.font_weight, s.italic));
+        }
+        // Controles de formulário mostram texto de atributos.
+        for n in self.doc.descendants(NodeId::ROOT) {
+            let Some(e) = self.doc.element(n) else {
+                continue;
+            };
+            if !matches!(&*e.tag, "input" | "button" | "textarea" | "select") {
+                continue;
+            }
+            let Some(s) = styles.get(n) else { continue };
+            if s.display == Display::None {
+                continue;
+            }
+            for a in ["value", "placeholder"] {
+                if let Some(v) = e.attr(a) {
+                    v.chars().for_each(|c| chars.insert(c));
+                }
+            }
+            used.insert((s.families, s.font_weight, s.italic));
+        }
+        let mut wanted = vec![false; faces.len()];
+        for (families, weight, italic) in used {
+            for fam in families.iter().copied().take_while(|&f| f != 0) {
+                let of_family = faces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.0.family == fam)
+                    .map(|(i, f)| (i, &f.0));
+                for i in rush_font::face::select(of_family, weight, italic) {
+                    if chars.any_in(faces[i].0.ranges.ranges()) {
+                        wanted[i] = true;
+                    }
+                }
+            }
+        }
+        let mut out: Vec<FontRequest> = faces
+            .into_iter()
+            .zip(wanted)
+            .filter(|(_, w)| *w)
+            .map(|((desc, source, display), _)| FontRequest {
+                desc,
+                source,
+                display,
+            })
+            .collect();
+        // Mesma URL e descritores repetidos (folha incluída duas vezes).
+        let mut seen = HashSet::new();
+        out.retain(|r| seen.insert(format!("{:?}{:?}", r.source, r.desc)));
+        // Fatia latina primeiro.
+        out.sort_by_key(|r| !r.desc.ranges.contains('a' as u32));
+        out.truncate(MAX_FONTS);
+        out
+    }
+
+    /// Imagens que a página usa (`<img>` e `url()` de fundo de elementos
+    /// visíveis), já com o endereço absoluto.
+    pub fn image_requests(&self, loader: &dyn ResourceLoader) -> Vec<ImageRequest> {
+        self.image_requests_with(&self.default_styles(), loader)
+    }
+
+    fn image_requests_with(
+        &self,
+        styles: &Styles,
+        loader: &dyn ResourceLoader,
+    ) -> Vec<ImageRequest> {
+        let mut seen = HashSet::new();
+        let mut out: Vec<ImageRequest> = Vec::new();
+        let mut want = |key: &str| {
+            if out.len() < MAX_IMAGES
+                && !self.images.contains_key(key)
+                && seen.insert(key.to_string())
+            {
+                let url = if key.starts_with("data:") {
+                    Some(key.to_string())
+                } else {
+                    loader.resolve(&self.base, key)
+                };
+                if let Some(url) = url {
+                    out.push(ImageRequest {
+                        key: key.to_string(),
+                        url,
+                    });
+                }
+            }
+        };
+        for n in self.doc.descendants(NodeId::ROOT) {
+            let Some(e) = self.doc.element(n) else {
+                continue;
+            };
+            let Some(s) = styles.get(n) else { continue };
+            if s.display == Display::None {
+                continue;
+            }
+            if &*e.tag == "img" {
+                if let Some(k) = img_key(e) {
+                    want(k);
+                }
+            }
+            if let Some(layers) = &s.bg_layers {
+                for l in layers.iter() {
+                    if let BgImage::Url(u) = l {
+                        want(u);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Busca e decodifica as imagens da página (ver [`fetch_images`]).
+    pub fn fetch_images(
+        &mut self,
+        loader: &dyn ResourceLoader,
+        decoder: Option<&dyn ImageDecoder>,
+    ) {
+        let t0 = Instant::now();
+        let reqs = self.image_requests(loader);
+        let got = fetch_images(&reqs, loader, decoder);
+        self.images.extend(got);
+        self.stats.images = self.images.len();
+        self.stats.image_ms = t0.elapsed().as_millis() as u32;
+    }
+
+    /// Calcula estilos e layout para uma largura de viewport (px CSS).
+    pub fn layout(&self, width: f32, height: f32, m: &dyn TextMeasurer) -> LayoutTree {
+        let ctx = StyleContext {
+            viewport_w: width,
+            viewport_h: height,
+            dark: false,
+        };
+        let styles = compute_styles(&self.doc, &self.sheets, &ctx);
+        rush_layout::layout_with(&self.doc, &styles, width, height, m, &self.images)
+    }
+
+    /// Resolve um link relativo ao documento (respeitando `<base>`).
+    pub fn resolve(&self, href: &str, loader: &dyn ResourceLoader) -> Option<String> {
+        loader.resolve(&self.base, href)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum LoadError {
+    Network(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Network(e) => f.write_str(e),
+        }
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Busca `url` e monta a página (só imagens SVG, que o motor decodifica).
+pub fn load(url: &str, loader: &dyn ResourceLoader) -> Result<Page, LoadError> {
+    load_with(url, loader, None)
+}
+
+/// Busca `url`, monta a página e busca as imagens dela.
+pub fn load_with(
+    url: &str,
+    loader: &dyn ResourceLoader,
+    decoder: Option<&dyn ImageDecoder>,
+) -> Result<Page, LoadError> {
+    let mut page = load_document(url, loader, decoder)?;
+    page.fetch_images(loader, decoder);
+    Ok(page)
+}
+
+/// Busca `url` e monta a página sem buscar as imagens que ela referencia,
+/// para mostrar o texto antes (ver [`Page::image_requests`]). Uma URL que é
+/// ela própria uma imagem já vem decodificada.
+pub fn load_document(
+    url: &str,
+    loader: &dyn ResourceLoader,
+    decoder: Option<&dyn ImageDecoder>,
+) -> Result<Page, LoadError> {
+    let t0 = Instant::now();
+    let res = loader.fetch(url).map_err(LoadError::Network)?;
+    let fetch_ms = t0.elapsed().as_millis() as u32;
+    let ct = res.content_type.to_ascii_lowercase();
+    let mime = ct.split(';').next().unwrap_or("").trim();
+    let looks_html = res.body.iter().take(512).any(|&b| b == b'<');
+    let html = if mime.is_empty()
+        || mime.contains("html")
+        || mime.contains("xml")
+        || (mime == "application/octet-stream" && looks_html)
+    {
+        decode_text(&res.body, &ct)
+    } else if mime.starts_with("text/") || mime.contains("json") || mime.contains("javascript") {
+        format!("<pre>{}</pre>", escape_html(&decode_text(&res.body, &ct)))
+    } else if mime.starts_with("image/") {
+        if let Some(pic) = picture_from_bytes(&res.body, &ct, decoder) {
+            let name = res.url.rsplit('/').next().unwrap_or("imagem");
+            let html = format!(
+                "<title>{}</title><body style='margin:0;background:#1b1b1f;min-height:100vh;\
+                 display:flex;align-items:center;justify-content:center'>\
+                 <img src='rush-image' style='max-width:100%;height:auto'>",
+                escape_html(name)
+            );
+            let mut page = Page::from_html(&res.url, &html, loader);
+            page.images.insert("rush-image".into(), pic);
+            page.status = res.status;
+            page.stats.fetch_ms = fetch_ms;
+            page.stats.bytes = res.body.len();
+            page.stats.images = 1;
+            return Ok(page);
+        }
+        format!(
+            "<title>Imagem</title><body style='text-align:center;padding-top:80px;color:#555;font-family:sans-serif'>\
+             <h2>Imagem ({})</h2><p>O Rush ainda não decodifica imagens.</p>",
+            escape_html(mime)
+        )
+    } else {
+        format!(
+            "<title>Arquivo</title><body style='padding:40px;font-family:sans-serif'><h2>Conteúdo não exibível</h2>\
+             <p>Tipo: <code>{}</code> · {} bytes. Downloads ainda não são suportados.</p>",
+            escape_html(mime),
+            res.body.len()
+        )
+    };
+    let mut page = Page::from_html(&res.url, &html, loader);
+    page.status = res.status;
+    page.stats.fetch_ms = fetch_ms;
+    page.stats.bytes = res.body.len();
+    Ok(page)
+}
+
+/// Decodifica bytes de imagem: SVG com o rasterizador próprio, o resto pela
+/// porta [`ImageDecoder`].
+fn picture_from_bytes(
+    bytes: &[u8],
+    content_type: &str,
+    decoder: Option<&dyn ImageDecoder>,
+) -> Option<Picture> {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+    let is_svg = content_type.contains("svg") || head.contains("<svg");
+    if is_svg {
+        return svg_picture(&String::from_utf8_lossy(bytes));
+    }
+    let img = decoder?.decode(bytes)?;
+    let (w, h) = (img.width as f32, img.height as f32);
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    Some(Picture {
+        image: Arc::new(img.downscale(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)),
+        width: w,
+        height: h,
+    })
+}
+
+/// Rasteriza um documento SVG no dobro do tamanho intrínseco.
+fn svg_picture(text: &str) -> Option<Picture> {
+    let doc = rush_html::parse(text);
+    let root = doc.find_element("svg")?;
+    let e = doc.element(root)?;
+    let num = |n: &str| {
+        e.attr(n)
+            .map(str::trim)
+            .filter(|v| !v.ends_with('%'))
+            .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+    };
+    let vb: Vec<f32> = e
+        .attr("viewBox")
+        .or_else(|| e.attr("viewbox"))
+        .map(|v| {
+            v.split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter_map(|n| n.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let ratio = (vb.len() == 4 && vb[3] > 0.0).then(|| vb[2] / vb[3]);
+    let (w, h) = match (num("width"), num("height"), ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(r)) => (w, w / r),
+        (None, Some(h), Some(r)) => (h * r, h),
+        (None, None, Some(_)) => (vb[2], vb[3]),
+        _ => (300.0, 150.0),
+    };
+    let k = 2.0f32.min(2048.0 / w.max(h).max(1.0));
+    let img = rush_svg::rasterize(
+        &doc,
+        root,
+        (w * k).ceil().max(1.0) as u32,
+        (h * k).ceil().max(1.0) as u32,
+        Color::BLACK,
+    );
+    Some(Picture {
+        image: Arc::new(img),
+        width: w,
+        height: h,
+    })
+}
+
+/// `data:[<mime>][;base64],<dados>`.
+fn decode_data_uri(uri: &str) -> Option<(Vec<u8>, String)> {
+    let rest = uri.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("").to_string();
+    let bytes = if meta.ends_with(";base64") {
+        base64(data)?
+    } else {
+        percent_decode(data)
+    };
+    Some((bytes, mime))
+}
+
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            c if c.is_ascii_whitespace() => continue,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(v) = s
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Torna absolutas as `url()` de uma folha (relativas à própria folha), para
+/// que a chave da imagem seja a mesma no layout e na busca.
+fn absolutize_urls(sheet: &mut Stylesheet, base: &str, loader: &dyn ResourceLoader) {
+    fn walk(vals: &mut [Value], base: &str, loader: &dyn ResourceLoader) {
+        for v in vals.iter_mut() {
+            let url = match v {
+                Value::Url(u) => Some(u.to_string()),
+                Value::Func(f, args) if f.eq_ignore_ascii_case("url") => match args.first() {
+                    Some(Value::Str(u)) => Some(u.to_string()),
+                    _ => None,
+                },
+                Value::Func(_, args) => {
+                    walk(args, base, loader);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(u) = url {
+                if !u.starts_with("data:") {
+                    if let Some(abs) = loader.resolve(base, &u) {
+                        *v = Value::Url(abs.into());
+                    }
+                }
+            }
+        }
+    }
+    for rule in &mut sheet.rules {
+        for d in &mut rule.declarations {
+            if d.name.contains("background") || d.name.contains("image") || d.name.starts_with("--")
+            {
+                walk(&mut d.value, base, loader);
+            }
+        }
+    }
+    // `src` de `@font-face` também é relativo à folha.
+    for ff in &mut sheet.font_faces {
+        for s in &mut ff.src {
+            if let FontSrc::Url { url, .. } = s {
+                if !url.starts_with("data:") {
+                    if let Some(abs) = loader.resolve(base, url) {
+                        *url = abs.into();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decodifica bytes de texto: BOM, `charset` do cabeçalho ou de `<meta>`.
+pub fn decode_text(bytes: &[u8], content_type: &str) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if bytes.len() >= 2 && (bytes[..2] == [0xff, 0xfe] || bytes[..2] == [0xfe, 0xff]) {
+        let le = bytes[0] == 0xff;
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| {
+                if le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let charset = charset_of(content_type).or_else(|| {
+        let head = &bytes[..bytes.len().min(2048)];
+        let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+        let i = head.find("charset=")?;
+        let rest = head[i + 8..].trim_start_matches(['"', '\'']);
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(rest.len());
+        Some(rest[..end].to_string())
+    });
+    match charset.as_deref() {
+        Some(
+            "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" | "us-ascii" | "ascii"
+            | "iso-8859-15",
+        ) => bytes.iter().map(|&b| rush_html::cp1252(b)).collect(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn charset_of(content_type: &str) -> Option<String> {
+    let i = content_type.find("charset=")?;
+    let v =
+        content_type[i + 8..].trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace());
+    let v = v.split(';').next().unwrap_or("").trim();
+    (!v.is_empty()).then(|| v.to_ascii_lowercase())
+}
+
+enum SheetSource {
+    Inline(String),
+    Link(String),
+}
+
+/// Coleta `<style>` e `<link rel=stylesheet>` em ordem de documento.
+/// Folhas externas (e seus `@import`) são baixadas em paralelo.
+fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) -> Vec<Stylesheet> {
+    let mut sources = Vec::new();
+    for n in doc.descendants(NodeId::ROOT) {
+        let Some(e) = doc.element(n) else { continue };
+        let media_ok = e.attr("media").map_or(true, |m| {
+            let m = m.to_ascii_lowercase();
+            !(m.contains("print") || m.contains("speech"))
+                || m.contains("screen")
+                || m.contains("all")
+        });
+        if !media_ok {
+            continue;
+        }
+        match &*e.tag {
+            "style" => sources.push(SheetSource::Inline(doc.text_content(n))),
+            "link" => {
+                let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
+                let is_sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet")
+                    && !rel.split_ascii_whitespace().any(|r| r == "alternate");
+                if is_sheet {
+                    if let Some(url) = e.attr("href").and_then(|h| loader.resolve(base, h)) {
+                        sources.push(SheetSource::Link(url));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let fetch_css = |url: &str| -> Option<String> {
+        let res = loader.fetch_subresource(url).ok()?;
+        if !(200..300).contains(&res.status) {
+            return None;
+        }
+        Some(decode_text(&res.body, &res.content_type))
+    };
+
+    // Busca as externas em paralelo, preservando a ordem.
+    let fetched: Vec<Option<(String, String)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sources
+            .iter()
+            .map(|s| match s {
+                SheetSource::Inline(_) => None,
+                SheetSource::Link(url) => {
+                    let fetch_css = &fetch_css;
+                    Some(scope.spawn(move || fetch_css(url).map(|css| (url.clone(), css))))
+                }
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.and_then(|h| h.join().ok().flatten()))
+            .collect()
+    });
+
+    let mut sheets = Vec::new();
+    for (src, fetched) in sources.iter().zip(fetched) {
+        let (sheet_base, css) = match (src, fetched) {
+            (SheetSource::Inline(css), _) => (base.to_string(), css.clone()),
+            (SheetSource::Link(_), Some((url, css))) => (url, css),
+            (SheetSource::Link(_), None) => continue,
+        };
+        let mut sheet = parse_stylesheet(&css);
+        // Um nível de @import é suficiente para a grande maioria dos sites.
+        for imp in &sheet.imports {
+            if let Some(url) = loader.resolve(&sheet_base, imp) {
+                if let Some(css) = fetch_css(&url) {
+                    let mut s = parse_stylesheet(&css);
+                    absolutize_urls(&mut s, &url, loader);
+                    sheets.push(s);
+                }
+            }
+        }
+        absolutize_urls(&mut sheet, &sheet_base, loader);
+        sheets.push(sheet);
+    }
+    sheets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct FakeLoader(HashMap<&'static str, (&'static str, &'static str)>);
+
+    impl ResourceLoader for FakeLoader {
+        fn fetch(&self, url: &str) -> Result<Resource, String> {
+            let (ct, body) = self.0.get(url).ok_or_else(|| format!("404 {url}"))?;
+            Ok(Resource {
+                url: url.into(),
+                status: 200,
+                content_type: ct.to_string(),
+                body: body.as_bytes().to_vec(),
+            })
+        }
+
+        fn resolve(&self, base: &str, href: &str) -> Option<String> {
+            if href.contains("://") {
+                return Some(href.into());
+            }
+            let dir = &base[..base.rfind('/')? + 1];
+            Some(format!("{dir}{href}"))
+        }
+    }
+
+    #[test]
+    fn loads_page_with_external_css_and_import() {
+        let mut m = HashMap::new();
+        m.insert(
+            "http://t/a/index.html",
+            (
+                "text/html; charset=utf-8",
+                "<title>Olá</title><link rel=stylesheet href=s.css><style>p{color:red}</style><p>x",
+            ),
+        );
+        m.insert(
+            "http://t/a/s.css",
+            ("text/css", "@import 'b.css'; body{margin:0}"),
+        );
+        m.insert("http://t/a/b.css", ("text/css", "h1{color:blue}"));
+        let loader = FakeLoader(m);
+        let page = load("http://t/a/index.html", &loader).unwrap();
+        assert_eq!(page.title, "Olá");
+        assert_eq!(page.sheets.len(), 3, "import + link + style");
+        assert_eq!(
+            page.resolve("c.html", &loader).as_deref(),
+            Some("http://t/a/c.html")
+        );
+    }
+
+    #[test]
+    fn decodes_latin1() {
+        let s = decode_text(&[0x63, 0x61, 0x66, 0xe9], "text/html; charset=ISO-8859-1");
+        assert_eq!(s, "café");
+        let s = decode_text(b"<meta charset=\"windows-1252\">\x93ok\x94", "text/html");
+        assert!(s.ends_with("\u{201c}ok\u{201d}"));
+    }
+
+    #[test]
+    fn data_uri_and_svg_images() {
+        let (b, mime) = decode_data_uri("data:text/plain;base64,T2zDoQ==").unwrap();
+        assert_eq!(mime, "text/plain");
+        assert_eq!(String::from_utf8(b).unwrap(), "Olá");
+        let (b, _) = decode_data_uri("data:image/svg+xml,%3Csvg%3E").unwrap();
+        assert_eq!(b, b"<svg>");
+        let pic =
+            svg_picture("<svg viewBox='0 0 20 10'><rect width='20' height='10'/></svg>").unwrap();
+        assert_eq!((pic.width, pic.height), (20.0, 10.0));
+        assert_eq!((pic.image.width, pic.image.height), (40, 20));
+    }
+
+    #[test]
+    fn css_urls_become_absolute() {
+        let mut m = HashMap::new();
+        m.insert(
+            "http://t/a/index.html",
+            (
+                "text/html",
+                "<link rel=stylesheet href=css/s.css><div class=h>x</div>",
+            ),
+        );
+        m.insert(
+            "http://t/a/css/s.css",
+            ("text/css", ".h{background:url(bg.png) red}"),
+        );
+        let page = load("http://t/a/index.html", &FakeLoader(m)).unwrap();
+        let d = &page.sheets[0].rules[0].declarations[0];
+        assert!(d
+            .value
+            .iter()
+            .any(|v| *v == Value::Url("http://t/a/css/bg.png".into())));
+    }
+
+    #[test]
+    fn font_requests_only_for_used_faces() {
+        let css = "@font-face{font-family:P;font-weight:400;src:url(f/p400-ext.woff2) format('woff2');unicode-range:U+100-24F}\
+             @font-face{font-family:P;font-weight:400;src:url(f/p400.ttf),url(f/p400.woff2) format('woff2'),url(f/p400.woff);unicode-range:U+0-FF}\
+             @font-face{font-family:P;font-weight:700;src:url(f/p700.woff2);unicode-range:U+0-FF}\
+             @font-face{font-family:P;font-weight:900;src:url(f/p900.woff2);unicode-range:U+0-FF}\
+             @font-face{font-family:Cyr;src:url(f/cyr.woff2);unicode-range:U+400-4FF}\
+             @font-face{font-family:Unused;src:url(f/u.woff2)}\
+             @font-face{font-family:'P Fallback';src:local(Arial);size-adjust:110%}\
+             body{font-family:P,'P Fallback',Cyr,sans-serif} b{font-weight:bold}";
+        let mut m = HashMap::new();
+        m.insert(
+            "http://t/a/index.html",
+            (
+                "text/html",
+                "<link rel=stylesheet href=css/s.css><p>Olá <b>mundo</b></p><div style=display:none>Привет</div>",
+            ),
+        );
+        m.insert("http://t/a/css/s.css", ("text/css", css));
+        let loader = FakeLoader(m);
+        let page = load("http://t/a/index.html", &loader).unwrap();
+        let reqs = page.font_requests();
+        let urls: Vec<String> = reqs
+            .iter()
+            .map(|r| match &r.source {
+                FontSource::Url(u) => u.clone(),
+                FontSource::Local(n) => format!("local:{}", n.join("|")),
+            })
+            .collect();
+        // 400 e 700 latinos (woff2 preferido), o local(); nada de latin-ext
+        // (sem caracteres), 900 (peso não usado), cirílico (oculto) e Unused.
+        assert_eq!(
+            urls,
+            vec![
+                "http://t/a/css/f/p400.woff2",
+                "http://t/a/css/f/p700.woff2",
+                "local:Arial"
+            ],
+            "{reqs:#?}"
+        );
+        assert_eq!(reqs[1].desc.weight, (700, 700));
+        assert!((reqs[2].desc.size_adjust - 1.1).abs() < 1e-6);
+        assert_eq!(reqs[0].desc.family, rush_gfx::family::id("P"));
+    }
+
+    #[test]
+    fn fetches_and_decodes_fonts() {
+        // Um sfnt mínimo (só o diretório) passa pelo decodificador como está.
+        let sfnt = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        struct L(Vec<u8>);
+        impl ResourceLoader for L {
+            fn fetch(&self, url: &str) -> Result<Resource, String> {
+                if url.ends_with(".ttf") {
+                    Ok(Resource {
+                        url: url.into(),
+                        status: 200,
+                        content_type: "font/ttf".into(),
+                        body: self.0.clone(),
+                    })
+                } else {
+                    Err("404".into())
+                }
+            }
+            fn resolve(&self, _: &str, h: &str) -> Option<String> {
+                Some(h.into())
+            }
+        }
+        let reqs = vec![
+            FontRequest {
+                desc: FaceDescriptor::new(20),
+                source: FontSource::Url("http://x/a.ttf".into()),
+                display: FontDisplay::Swap,
+            },
+            FontRequest {
+                desc: FaceDescriptor::new(21),
+                source: FontSource::Url("http://x/missing.woff2".into()),
+                display: FontDisplay::Auto,
+            },
+            FontRequest {
+                desc: FaceDescriptor::new(22),
+                source: FontSource::Local(vec!["Arial".into()]),
+                display: FontDisplay::Auto,
+            },
+        ];
+        let got = fetch_fonts(&reqs, &L(sfnt.clone()));
+        assert_eq!(got.len(), 2);
+        assert!(matches!(&got[0].data, FontData::Sfnt(b) if *b == sfnt));
+        assert!(matches!(&got[1].data, FontData::Local(n) if n == &["Arial"]));
+    }
+
+    #[test]
+    fn plain_text_is_preformatted() {
+        let mut m = HashMap::new();
+        m.insert("http://t/x.txt", ("text/plain", "a < b"));
+        let page = load("http://t/x.txt", &FakeLoader(m)).unwrap();
+        let pre = page.doc.find_element("pre").unwrap();
+        assert_eq!(page.doc.text_content(pre), "a < b");
+    }
+}
