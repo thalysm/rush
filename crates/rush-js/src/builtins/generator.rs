@@ -74,7 +74,7 @@ fn link_proto(rt: &mut Runtime, f: ObjRef, p: ObjRef) {
 fn fn_ctor(rt: &mut Runtime, proto: ObjRef, name: &str, f: crate::heap::NativeFn) {
     let c = rt.make_native(name, f, 1, true, Value::Undefined);
     if let Some(fc) = rt.realm.function_ctor {
-        rt.heap.obj_mut(c).proto = Some(fc);
+        rt.heap.obj_mut(c).set_proto(Some(fc));
     }
     let pk = rt.atoms.prototype;
     rt.define_data(c, pk, Value::Object(proto), 0);

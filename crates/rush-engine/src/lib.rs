@@ -9,19 +9,26 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub mod fetch;
+pub mod images;
 pub mod live;
 
 pub use fetch::{
-    forbidden_request_header, origin_of, same_origin, status_text, CacheMode, Credentials,
-    Destination, RedirectMode, Request, RequestMode, Response, ResponseType,
+    forbidden_request_header, origin_of, same_origin, status_text, BodySink, CacheMode, Credentials,
+    Destination, RedirectMode, Request, RequestMode, Response, ResponseType, SocketEvent,
+    SocketHandle, SocketRequest,
 };
+pub use images::{FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUDGET};
 pub use live::{Anchor, Live, LiveStats, Update};
 
 pub use rush_css::{prefers_reduced_motion, set_prefers_reduced_motion, FontDisplay};
 pub use rush_dom::Document;
 pub use rush_font::FaceDescriptor;
 pub use rush_gfx::{Color, DisplayItem, Image, TextMeasurer};
-pub use rush_layout::{img_key, Images, LayoutTree, LinkArea, Picture};
+pub use rush_layout::{
+    collect_text_runs, extract_selected_text, hit_test_text, hit_test_text_strict, img_key,
+    select_all_range, selection_rects, word_range_at, Images, LayoutTree, LinkArea, Picture,
+    TextPos, TextRun,
+};
 
 use rush_css::{parse_stylesheet, FontSrc, MediaEnv, Stylesheet, Value};
 use rush_dom::{NodeData, NodeId};
@@ -76,6 +83,27 @@ pub trait ResourceLoader: Send + Sync {
         let _ = (url, cookie);
         false
     }
+    /// Pedido com o corpo entregue em partes, à medida que chega (`fetch`
+    /// com `ReadableStream`, `EventSource`). O padrão busca tudo e entrega
+    /// de uma vez.
+    fn request_streaming(&self, req: &Request, sink: &mut dyn BodySink) -> Result<(), String> {
+        let mut r = self.request(req)?;
+        let body = std::mem::take(&mut r.body);
+        if sink.head(&r) && !body.is_empty() {
+            sink.data(&body);
+        }
+        Ok(())
+    }
+    /// Abre um WebSocket; os eventos chegam por `on_event` (de outra
+    /// thread). O padrão não sabe abrir.
+    fn open_socket(
+        &self,
+        req: &SocketRequest,
+        on_event: Box<dyn FnMut(SocketEvent) + Send>,
+    ) -> Result<Arc<dyn SocketHandle>, String> {
+        let _ = (req, on_event);
+        Err("WebSocket não suportado por este carregador".into())
+    }
 }
 
 /// Uma imagem a buscar: a chave usada no layout e o endereço absoluto.
@@ -85,6 +113,11 @@ pub struct ImageRequest {
     pub url: String,
     /// URL do documento que usa a imagem (`Referer`, contexto dos cookies).
     pub referrer: Option<String>,
+    /// Tamanho alvo em px físicos para decodificar reduzido (`None` usa o teto
+    /// do viewport).
+    pub target_px: Option<(u32, u32)>,
+    /// `loading="lazy"` no HTML: adiada até ficar perto do viewport.
+    pub lazy: bool,
 }
 
 /// Buscas de imagens simultâneas. O adaptador limita as conexões por host
@@ -131,14 +164,32 @@ pub fn fetch_images(
     loader: &dyn ResourceLoader,
     decoder: Option<&dyn ImageDecoder>,
 ) -> Images {
+    let mut images = Images::new();
+    let mut used = 0usize;
+    for item in fetch_images_store(reqs, loader, decoder) {
+        used += item.picture.image.bytes();
+        if used > IMAGE_BUDGET {
+            break;
+        }
+        images.insert(item.key.into_boxed_str(), item.picture);
+    }
+    images
+}
+
+/// Busca e decodifica imagens em paralelo preservando metadados e bytes
+/// comprimidos para o [`ImageStore`] (LRU + eviction em segundo plano).
+pub fn fetch_images_store(
+    reqs: &[ImageRequest],
+    loader: &dyn ResourceLoader,
+    decoder: Option<&dyn ImageDecoder>,
+) -> Vec<FetchedImage> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
-    let mut images = Images::new();
     if reqs.is_empty() {
-        return images;
+        return Vec::new();
     }
     let permits = Permits::new(IMAGE_DECODERS);
-    let fetch_one = |r: &ImageRequest| -> Option<Picture> {
+    let fetch_one = |r: &ImageRequest| -> Option<FetchedImage> {
         let (bytes, ct) = if r.url.starts_with("data:") {
             decode_data_uri(&r.url)?
         } else {
@@ -150,10 +201,24 @@ pub fn fetch_images(
             let ct = res.content_type();
             (res.body, ct)
         };
-        permits.run(|| picture_from_bytes(&bytes, &ct, decoder))
+        let pic = permits.run(|| picture_from_bytes_scaled(&bytes, &ct, decoder, r.target_px))?;
+        let raw = if bytes.len() <= (2 << 20) {
+            Some(Arc::<[u8]>::from(bytes))
+        } else {
+            None
+        };
+        Some(FetchedImage {
+            key: r.key.clone(),
+            url: r.url.clone(),
+            referrer: r.referrer.clone(),
+            content_type: ct,
+            raw,
+            target_px: r.target_px,
+            picture: pic,
+        })
     };
     let next = AtomicUsize::new(0);
-    let pics: Mutex<Vec<Option<Picture>>> = Mutex::new(vec![None; reqs.len()]);
+    let pics: Mutex<Vec<Option<FetchedImage>>> = Mutex::new(vec![None; reqs.len()]);
     std::thread::scope(|scope| {
         for _ in 0..reqs.len().min(IMAGE_FETCHERS) {
             scope.spawn(|| loop {
@@ -166,29 +231,31 @@ pub fn fetch_images(
             });
         }
     });
-    let pics = pics.into_inner().unwrap_or_default();
-    let mut used = 0usize;
-    for (r, pic) in reqs.iter().zip(pics) {
-        let Some(pic) = pic else { continue };
-        used += pic.image.bytes();
-        if used > IMAGE_BUDGET {
-            break;
-        }
-        images.insert(r.key.as_str().into(), pic);
-    }
-    images
+    pics.into_inner()
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Porta de decodificação de imagens raster (PNG, JPEG, WebP...),
 /// implementada fora do núcleo (em `rush-image`). SVG o motor faz sozinho.
 pub trait ImageDecoder: Send + Sync {
     fn decode(&self, bytes: &[u8]) -> Option<Image>;
+    fn decode_scaled(&self, bytes: &[u8], max_w: u32, max_h: u32) -> Option<Image> {
+        self.decode(bytes).map(|img| img.downscale(max_w, max_h))
+    }
+    fn dimensions(&self, _bytes: &[u8]) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// Lado máximo guardado de uma imagem; maiores são reduzidas ao carregar.
 const MAX_IMAGE_SIDE: u32 = 1600;
-/// Teto de memória para as imagens de uma página.
-const IMAGE_BUDGET: usize = 192 << 20;
+/// Teto padrão de decodificação quando o tamanho de layout ainda não é conhecido.
+const DEFAULT_VIEWPORT_CAP: (u32, u32) = (1280, 800);
+/// Teto de memória para as imagens de uma página (48 MiB).
+const IMAGE_BUDGET: usize = IMAGE_LRU_BUDGET;
 /// Teto de imagens buscadas por página.
 const MAX_IMAGES: usize = 96;
 
@@ -432,12 +499,22 @@ pub struct Page {
     pub sheets: Vec<Stylesheet>,
     pub stats: LoadStats,
     pub images: Images,
+    pub frames: rush_layout::Frames,
     base: String,
 }
 
 impl Page {
     /// Monta uma página a partir de HTML já em memória.
     pub fn from_html(url: &str, html: &str, loader: &dyn ResourceLoader) -> Page {
+        Self::from_html_depth(url, html, loader, 0)
+    }
+
+    fn from_html_depth(
+        url: &str,
+        html: &str,
+        loader: &dyn ResourceLoader,
+        depth: u8,
+    ) -> Page {
         let t0 = Instant::now();
         let doc = rush_html::parse(html);
         let parse_ms = t0.elapsed().as_millis() as u32;
@@ -452,6 +529,25 @@ impl Page {
         let t1 = Instant::now();
         let sheets = collect_stylesheets(&doc, &base, loader);
         let css_ms = t1.elapsed().as_millis() as u32;
+
+        let mut frames = rush_layout::Frames::new();
+        if depth < 2 {
+            for n in doc.descendants(NodeId::ROOT) {
+                if let Some(e) = doc.element(n).filter(|e| &*e.tag == "iframe") {
+                    if let Some(srcdoc) = e.attr("srcdoc") {
+                        let sub = Page::from_html_depth(&base, srcdoc, loader, depth + 1);
+                        frames.insert(
+                            n,
+                            rush_layout::FrameDoc {
+                                doc: sub.doc,
+                                sheets: sub.sheets,
+                                images: sub.images,
+                            },
+                        );
+                    }
+                }
+            }
+        }
 
         let title = doc.title().unwrap_or_else(|| url.to_string());
         let stats = LoadStats {
@@ -470,6 +566,7 @@ impl Page {
             sheets,
             stats,
             images: Images::new(),
+            frames,
             base,
         }
     }
@@ -483,6 +580,53 @@ impl Page {
         compute_styles(&self.doc, &self.sheets, &ctx)
     }
 
+    /// URL do favicon (`<link rel="icon">` / `shortcut icon`, ou `/favicon.ico`).
+    pub fn favicon_url(&self, loader: &dyn ResourceLoader) -> Option<String> {
+        if !self.url.starts_with("http://") && !self.url.starts_with("https://") {
+            return None;
+        }
+        for n in self.doc.descendants(NodeId::ROOT) {
+            let Some(el) = self.doc.element(n) else {
+                continue;
+            };
+            if !el.tag.eq_ignore_ascii_case("link") {
+                continue;
+            }
+            let has_icon_rel = el.attr("rel").is_some_and(|r| {
+                r.split_ascii_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("icon"))
+            });
+            if !has_icon_rel {
+                continue;
+            }
+            if let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(resolved) = loader.resolve(&self.base, href) {
+                    return Some(resolved);
+                }
+            }
+        }
+        loader.resolve(&self.url, "/favicon.ico")
+    }
+
+    /// Se existe `<a download ...>` para `href`, devolve `Some(nome_sugerido)`.
+    pub fn link_download(&self, href: &str) -> Option<Option<String>> {
+        for n in self.doc.descendants(NodeId::ROOT) {
+            let Some(el) = self.doc.element(n) else {
+                continue;
+            };
+            if !el.tag.eq_ignore_ascii_case("a") {
+                continue;
+            }
+            if el.attr("href") == Some(href) {
+                if let Some(dl) = el.attr("download") {
+                    let name = dl.trim();
+                    return Some((!name.is_empty()).then(|| name.to_string()));
+                }
+            }
+        }
+        None
+    }
+
     /// Imagens e fontes que a página usa, com um só cálculo de estilos.
     pub fn subresource_requests(
         &self,
@@ -490,7 +634,7 @@ impl Page {
     ) -> (Vec<ImageRequest>, Vec<FontRequest>) {
         let styles = self.default_styles();
         (
-            self.image_requests_with(&styles, loader),
+            self.image_requests_filtered(&styles, loader, None),
             self.font_requests_with(&styles),
         )
     }
@@ -617,19 +761,137 @@ impl Page {
     /// Imagens que a página usa (`<img>` e `url()` de fundo de elementos
     /// visíveis), já com o endereço absoluto.
     pub fn image_requests(&self, loader: &dyn ResourceLoader) -> Vec<ImageRequest> {
-        self.image_requests_with(&self.default_styles(), loader)
+        self.image_requests_filtered(&self.default_styles(), loader, None)
     }
 
-    fn image_requests_with(
+    /// Imagens ainda não incluídas em `exclude` (para buscar imagens inseridas
+    /// dinamicamente sem repetir pedidos que já falharam).
+    pub fn image_requests_unseen(
+        &self,
+        styles: Option<&Styles>,
+        loader: &dyn ResourceLoader,
+        exclude: &HashSet<String>,
+    ) -> Vec<ImageRequest> {
+        match styles {
+            Some(s) => self.image_requests_filtered(s, loader, Some(exclude)),
+            None => self.image_requests_filtered(&self.default_styles(), loader, Some(exclude)),
+        }
+    }
+
+    /// Chaves de imagens cujos nós estão próximos da faixa vertical
+    /// `[y_min, y_max]` do documento (para LRU e re-decodificação).
+    pub fn viewport_image_keys(
+        &self,
+        styles: &Styles,
+        anchors: &std::collections::HashMap<NodeId, Anchor>,
+        y_min: f32,
+        y_max: f32,
+    ) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut push = |k: &str| {
+            if seen.insert(k.to_string()) {
+                out.push(k.to_string());
+            }
+        };
+        for n in self.doc.descendants(NodeId::ROOT) {
+            let Some(a) = anchors.get(&n) else { continue };
+            if !a.fixed && (a.rect.y + a.rect.h < y_min || a.rect.y > y_max) {
+                continue;
+            }
+            let Some(e) = self.doc.element(n) else {
+                continue;
+            };
+            let Some(s) = styles.get(n) else { continue };
+            if s.display == Display::None {
+                continue;
+            }
+            if &*e.tag == "img" {
+                if let Some(k) = img_key(e) {
+                    push(k);
+                }
+            } else if &*e.tag == "video" {
+                if let Some(p) = e.attr("poster").map(str::trim).filter(|s| !s.is_empty()) {
+                    push(p);
+                }
+            }
+            if let Some(layers) = &s.bg_layers {
+                for l in layers.iter() {
+                    if let BgImage::Url(u) = l {
+                        push(u);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Pedidos de imagens (`loading="lazy"` ou ainda não pedidas) que
+    /// entraram na faixa `[y_min, y_max]`.
+    pub fn viewport_image_requests(
+        &self,
+        styles: &Styles,
+        anchors: &std::collections::HashMap<NodeId, Anchor>,
+        loader: &dyn ResourceLoader,
+        exclude: &HashSet<String>,
+        y_min: f32,
+        y_max: f32,
+    ) -> Vec<ImageRequest> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for n in self.doc.descendants(NodeId::ROOT) {
+            let Some(a) = anchors.get(&n) else { continue };
+            if !a.fixed && (a.rect.y + a.rect.h < y_min || a.rect.y > y_max) {
+                continue;
+            }
+            let Some(e) = self.doc.element(n) else {
+                continue;
+            };
+            let Some(s) = styles.get(n) else { continue };
+            if s.display == Display::None {
+                continue;
+            }
+            if &*e.tag == "img" {
+                if let Some(k) = img_key(e) {
+                    if !self.images.contains_key(k)
+                        && !exclude.contains(k)
+                        && seen.insert(k.to_string())
+                    {
+                        let url = if k.starts_with("data:") {
+                            Some(k.to_string())
+                        } else {
+                            loader.resolve(&self.base, k)
+                        };
+                        if let Some(url) = url {
+                            let tw = (a.rect.w.ceil() as u32).clamp(1, MAX_IMAGE_SIDE);
+                            let th = (a.rect.h.ceil() as u32).clamp(1, MAX_IMAGE_SIDE);
+                            out.push(ImageRequest {
+                                key: k.to_string(),
+                                url,
+                                referrer: Some(self.url.clone()),
+                                target_px: (a.rect.w >= 1.0 && a.rect.h >= 1.0).then_some((tw, th)),
+                                lazy: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn image_requests_filtered(
         &self,
         styles: &Styles,
         loader: &dyn ResourceLoader,
+        exclude: Option<&HashSet<String>>,
     ) -> Vec<ImageRequest> {
         let mut seen = HashSet::new();
         let mut out: Vec<ImageRequest> = Vec::new();
-        let mut want = |key: &str| {
+        let mut want = |key: &str, target_px: Option<(u32, u32)>, lazy: bool| {
             if out.len() < MAX_IMAGES
                 && !self.images.contains_key(key)
+                && !exclude.is_some_and(|e| e.contains(key))
                 && seen.insert(key.to_string())
             {
                 let url = if key.starts_with("data:") {
@@ -642,8 +904,25 @@ impl Page {
                         key: key.to_string(),
                         url,
                         referrer: Some(self.url.clone()),
+                        target_px,
+                        lazy,
                     });
                 }
+            }
+        };
+        let attr_px = |e: &rush_dom::ElementData, name: &str| -> Option<u32> {
+            e.attr(name)
+                .map(str::trim)
+                .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| *v >= 1.0 && v.is_finite())
+                .map(|v| (v.ceil() as u32).clamp(1, MAX_IMAGE_SIDE))
+        };
+        let len_px = |l: rush_style::Len| -> Option<u32> {
+            match l {
+                rush_style::Len::Px(v) if v >= 1.0 && v.is_finite() => {
+                    Some((v.ceil() as u32).clamp(1, MAX_IMAGE_SIDE))
+                }
+                _ => None,
             }
         };
         for n in self.doc.descendants(NodeId::ROOT) {
@@ -654,15 +933,30 @@ impl Page {
             if s.display == Display::None {
                 continue;
             }
+            let lazy = e
+                .attr("loading")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
+            let tw = len_px(s.width).or_else(|| attr_px(e, "width"));
+            let th = len_px(s.height).or_else(|| attr_px(e, "height"));
+            let target_px = match (tw, th) {
+                (Some(w), Some(h)) => Some((w, h)),
+                (Some(w), None) => Some((w, MAX_IMAGE_SIDE)),
+                (None, Some(h)) => Some((MAX_IMAGE_SIDE, h)),
+                (None, None) => None,
+            };
             if &*e.tag == "img" {
                 if let Some(k) = img_key(e) {
-                    want(k);
+                    want(k, target_px, lazy);
+                }
+            } else if &*e.tag == "video" {
+                if let Some(p) = e.attr("poster").map(str::trim).filter(|s| !s.is_empty()) {
+                    want(p, target_px, false);
                 }
             }
             if let Some(layers) = &s.bg_layers {
                 for l in layers.iter() {
                     if let BgImage::Url(u) = l {
-                        want(u);
+                        want(u, target_px, false);
                     }
                 }
             }
@@ -670,7 +964,8 @@ impl Page {
         out
     }
 
-    /// Busca e decodifica as imagens da página (ver [`fetch_images`]).
+    /// Busca e decodifica as imagens da página (ver [`fetch_images`]) e
+    /// subdocumentos `<iframe>`.
     pub fn fetch_images(
         &mut self,
         loader: &dyn ResourceLoader,
@@ -680,6 +975,37 @@ impl Page {
         let reqs = self.image_requests(loader);
         let got = fetch_images(&reqs, loader, decoder);
         self.images.extend(got);
+        let iframe_nodes: Vec<(NodeId, String)> = self
+            .doc
+            .descendants(NodeId::ROOT)
+            .filter_map(|n| {
+                let e = self.doc.element(n).filter(|e| &*e.tag == "iframe")?;
+                if self.frames.contains_key(&n) {
+                    return None;
+                }
+                let src = e.attr("src").map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("about:blank"))?;
+                let abs = loader.resolve(&self.base, src)?;
+                Some((n, abs))
+            })
+            .take(8)
+            .collect();
+        for (n, abs) in iframe_nodes {
+            if let Ok(r) = loader.fetch_subresource(&abs) {
+                let html = decode_text(&r.body, &r.content_type);
+                let mut sub = Page::from_html_depth(&abs, &html, loader, 1);
+                let sreqs = sub.image_requests(loader);
+                let sgot = fetch_images(&sreqs, loader, decoder);
+                sub.images.extend(sgot);
+                self.frames.insert(
+                    n,
+                    rush_layout::FrameDoc {
+                        doc: sub.doc,
+                        sheets: sub.sheets,
+                        images: sub.images,
+                    },
+                );
+            }
+        }
         self.stats.images = self.images.len();
         self.stats.image_ms = t0.elapsed().as_millis() as u32;
     }
@@ -692,7 +1018,17 @@ impl Page {
             dark: false,
         };
         let styles = compute_styles(&self.doc, &self.sheets, &ctx);
-        rush_layout::layout_with(&self.doc, &styles, width, height, m, &self.images)
+        rush_layout::layout_with_frames(
+            &self.doc,
+            &styles,
+            width,
+            height,
+            m,
+            &self.images,
+            Some(&self.frames),
+            [0.0, 0.0],
+            &std::collections::HashMap::new(),
+        )
     }
 
     /// Resolve um link relativo ao documento (respeitando `<base>`).
@@ -796,19 +1132,37 @@ pub fn load_document(
 }
 
 /// Decodifica bytes de imagem: SVG com o rasterizador próprio, o resto pela
-/// porta [`ImageDecoder`].
+/// porta [`ImageDecoder`] usando `decode_scaled` quando há tamanho alvo (ou o
+/// teto do viewport por padrão).
 fn picture_from_bytes(
     bytes: &[u8],
     content_type: &str,
     decoder: Option<&dyn ImageDecoder>,
+) -> Option<Picture> {
+    picture_from_bytes_scaled(bytes, content_type, decoder, None)
+}
+
+pub(crate) fn picture_from_bytes_scaled(
+    bytes: &[u8],
+    content_type: &str,
+    decoder: Option<&dyn ImageDecoder>,
+    target_px: Option<(u32, u32)>,
 ) -> Option<Picture> {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
     let is_svg = content_type.contains("svg") || head.contains("<svg");
     if is_svg {
         return svg_picture(&String::from_utf8_lossy(bytes));
     }
-    let img = decoder?.decode(bytes)?;
-    let (w, h) = (img.width as f32, img.height as f32);
+    let dec = decoder?;
+    let (mw, mh) = target_px.unwrap_or(DEFAULT_VIEWPORT_CAP);
+    let mw = mw.clamp(1, MAX_IMAGE_SIDE);
+    let mh = mh.clamp(1, MAX_IMAGE_SIDE);
+    let dims = dec.dimensions(bytes);
+    let img = dec.decode_scaled(bytes, mw, mh)?;
+    let (w, h) = match dims {
+        Some((ow, oh)) if ow > 0 && oh > 0 => (ow as f32, oh as f32),
+        _ => (img.width as f32, img.height as f32),
+    };
     if w < 1.0 || h < 1.0 {
         return None;
     }
@@ -1060,23 +1414,48 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
         Some(decode_text(&res.body, &res.content_type()))
     };
 
-    // Busca as externas em paralelo, preservando a ordem.
-    let fetched: Vec<Option<(String, String)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = sources
-            .iter()
-            .map(|s| match s {
-                SheetSource::Inline(_) => None,
-                SheetSource::Link(url) => {
-                    let fetch_css = &fetch_css;
-                    Some(scope.spawn(move || fetch_css(url).map(|css| (url.clone(), css))))
-                }
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.and_then(|h| h.join().ok().flatten()))
-            .collect()
-    });
+    // Busca as externas em paralelo (até 6 threads), preservando a ordem.
+    let link_indices: Vec<usize> = sources
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| matches!(s, SheetSource::Link(_)).then_some(i))
+        .collect();
+    let mut fetched: Vec<Option<(String, String)>> = vec![None; sources.len()];
+    if !link_indices.is_empty() {
+        let workers = link_indices.len().min(6);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let batches = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if k >= link_indices.len() {
+                                break;
+                            }
+                            let idx = link_indices[k];
+                            if let SheetSource::Link(url) = &sources[idx] {
+                                if let Some(css) = fetch_css(url) {
+                                    out.push((idx, (url.clone(), css)));
+                                }
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect::<Vec<_>>()
+        });
+        for batch in batches {
+            for (idx, item) in batch {
+                fetched[idx] = Some(item);
+            }
+        }
+    }
 
     let mut sheets = Vec::new();
     for (src, fetched) in sources.iter().zip(fetched) {

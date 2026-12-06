@@ -11,10 +11,10 @@ table { display: table; }
 thead, tbody, tfoot { display: table-row-group; }
 tr { display: table-row; }
 td, th { display: table-cell; }
-img, input, button, select, textarea, video, canvas, iframe, meter, progress { display: inline-block; }
+img, svg, input, button, select, textarea, video, audio[controls], canvas, iframe, meter, progress { display: inline-block; }
 
 head, script, style, title, meta, link, base, template, datalist, area, map, param,
-source, track, svg, math, object, embed, audio, noembed, noframes, rp, dialog:not([open]),
+source, track, math, object, embed, audio:not([controls]), noembed, noframes, rp, dialog:not([open]),
 input[type=hidden], [hidden] { display: none; }
 
 html { color: canvastext; font-size: 16px; line-height: normal; }
@@ -60,10 +60,23 @@ abbr[title] { text-decoration: underline; }
 
 hr { border: 1px solid #c4c4c4; margin: 0.5em auto; color: gray; }
 
+/* Controles com as medidas do Chrome (o tema nativo pinta a borda de 2px
+   como 1px arredondado; aqui 1px + 1px a mais de padding dá a mesma caixa). */
 input, button, select, textarea {
-  font-size: 13.33px; border: 1px solid #8f8f9d; border-radius: 4px;
-  padding: 2px 6px; background-color: #ffffff; color: black;
+  font-size: 13.333px; font-family: Arial, sans-serif; letter-spacing: normal;
+  color: black; background-color: #ffffff;
 }
-button, input[type=submit], input[type=button], input[type=reset] { background-color: #e9e9ed; }
-input[type=checkbox], input[type=radio] { padding: 0; }
+input { border: 1px solid #767676; border-radius: 2px; padding: 2px 3px; }
+textarea { border: 1px solid #767676; border-radius: 2px; padding: 3px; font-family: monospace; }
+select { border: 1px solid #767676; border-radius: 3px; padding: 1px 0 1px 4px; }
+button, input[type=submit], input[type=button], input[type=reset] {
+  border: 1px solid #767676; border-radius: 3px; padding: 2px 7px; background-color: #efefef;
+}
+input[type=checkbox] { margin: 3px 3px 3px 4px; padding: 0; border: 0; background: none; }
+input[type=radio] { margin: 3px 3px 0 5px; padding: 0; border: 0; background: none; }
+input[type=range] { margin: 2px; padding: 0; border: 0; background: none; }
+input[type=color] { width: 50px; height: 27px; padding: 1px 2px; background-color: #efefef; border-radius: 3px; }
+:focus-visible { outline: auto 1px -webkit-focus-ring-color; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
 fieldset { border: 2px solid #c0c0c0; padding: 0.35em 0.75em 0.625em; margin-left: 2px; margin-right: 2px; }

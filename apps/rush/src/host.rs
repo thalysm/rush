@@ -1,0 +1,1231 @@
+//! Lado do navegador de cada processo de página (ADR 0005).
+//!
+//! [`Host`] cria o renderer (processo com sandbox, ou thread com
+//! `--single-process`), fala com ele pelo protocolo do `rush-ipc` e presta
+//! a ele o serviço de rede: todo pedido do renderer passa pelas regras
+//! daqui antes de chegar ao `rush-net` (que aplica CORS, cookies e cache):
+//!
+//! - o processo fica travado na origem do documento que o navegador
+//!   entregou (`Commit`): o renderer não escolhe a própria origem nem o
+//!   referenciador; navegações e `file:` (fora de documentos `file:`) são
+//!   recusadas, e `document.cookie` só vale para a origem travada;
+//! - respostas de outra origem em modo `no-cors` com JSON, ou HTML/XML com
+//!   `nosniff`, chegam vazias (uma versão pequena do ORB do Chrome), e
+//!   respostas opacas de `fetch()` chegam sem corpo.
+//!
+//! Uma thread por renderer lê o cano; um grupo de threads atende a rede; um
+//! vigia manda batimentos (`Ping`) e encerra quem não responde.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+use rush_engine::{
+    origin_of, BodySink, Destination, Request, RequestMode, Resource, ResourceLoader, Response,
+    SocketEvent, SocketHandle, SocketRequest,
+};
+use rush_ipc::{
+    read_message, write_message, Commit, FetchRequest, Frame, Surface, ToBrowser, ToRenderer,
+    Viewport, WsEventMsg,
+};
+
+use crate::convert;
+use crate::internal::AppLoader;
+
+/// Como isolar as páginas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isolation {
+    /// Um processo por renderer (`rush --renderer`), com ou sem sandbox.
+    Process { sandbox: bool },
+    /// Renderer numa thread do navegador (`--single-process`).
+    Thread,
+}
+
+impl Isolation {
+    /// Do ambiente: `RUSH_SINGLE_PROCESS=1` (ou `--single-process`) usa
+    /// threads; `RUSH_NO_SANDBOX=1` cria processos sem sandbox.
+    pub fn from_env(single_process_flag: bool) -> Isolation {
+        let on = |k: &str| std::env::var_os(k).is_some_and(|v| v != "0");
+        if single_process_flag || on("RUSH_SINGLE_PROCESS") {
+            Isolation::Thread
+        } else {
+            Isolation::Process {
+                sandbox: !on("RUSH_NO_SANDBOX"),
+            }
+        }
+    }
+
+    pub fn isolated(self) -> bool {
+        matches!(self, Isolation::Process { .. })
+    }
+}
+
+/// O que um renderer manda para quem o usa (janela ou modo sem janela).
+pub enum HostEvent {
+    Msg(ToBrowser),
+    /// O processo acabou (queda, travamento, mensagem inválida).
+    Gone(String),
+}
+
+pub type Sink = Arc<dyn Fn(u64, HostEvent) + Send + Sync>;
+
+struct Shared {
+    id: u64,
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    /// URL do documento entregue ao renderer (trava de origem).
+    lock: Mutex<Option<String>>,
+    hello: AtomicBool,
+    /// Batimento pendente: número e hora do envio.
+    ping: Mutex<Option<(u64, Instant)>>,
+    last_ping: Mutex<Instant>,
+    ping_seq: AtomicU64,
+    hung: AtomicBool,
+    dead: AtomicBool,
+    child: Option<rush_sys::Child>,
+    nav_gen: AtomicU64,
+    in_flight: AtomicUsize,
+    streams: Mutex<HashMap<u32, Arc<AtomicBool>>>,
+    sockets: Mutex<HashMap<u32, Arc<dyn SocketHandle>>>,
+    sink: Sink,
+    gone_sent: AtomicBool,
+}
+
+impl Shared {
+    fn send(&self, m: &ToRenderer) -> bool {
+        if self.dead.load(Ordering::Relaxed) {
+            return false;
+        }
+        let frame = m.encode();
+        let mut w = match self.writer.lock() {
+            Ok(w) => w,
+            Err(_) => return false,
+        };
+        match w.as_mut() {
+            Some(w) => write_message(&mut **w, &frame).is_ok(),
+            None => false,
+        }
+    }
+
+    fn kill(&self) {
+        if let Ok(mut st) = self.streams.lock() {
+            for (_, flag) in st.drain() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut ws) = self.sockets.lock() {
+            for (_, h) in ws.drain() {
+                h.close(1001, "renderer encerrado");
+            }
+        }
+        if let Some(c) = &self.child {
+            c.kill();
+        }
+    }
+
+    /// Avisa o fim uma vez só.
+    fn gone(&self, reason: String) {
+        self.dead.store(true, Ordering::Relaxed);
+        if !self.gone_sent.swap(true, Ordering::Relaxed) {
+            (self.sink)(self.id, HostEvent::Gone(reason));
+        }
+    }
+
+    /// Mensagem inválida ou fora do protocolo: o renderer é tratado como
+    /// comprometido e encerrado.
+    fn hostile(&self, why: &str) {
+        eprintln!("rush: renderer {} encerrado: {why}", self.id);
+        self.kill();
+        self.gone(format!("o processo da página violou o protocolo ({why})"));
+    }
+}
+
+/// Seção de quadros do lado do navegador.
+struct Surf {
+    shm: rush_sys::Shm,
+    w: u32,
+    h: u32,
+}
+
+/// Um renderer visto do navegador.
+pub struct Host {
+    pub id: u64,
+    shared: Arc<Shared>,
+    loader: Arc<AppLoader>,
+    surface: Option<Surf>,
+    /// Sem memória compartilhada (fora do Windows): pixels pela mensagem.
+    inline: bool,
+    view: Viewport,
+    /// Tamanho (px físicos) da superfície pedida por último.
+    size: (u32, u32),
+    /// Site (esquema + domínio registrável) do documento atual.
+    pub site: String,
+    /// Descrição da sandbox aplicada.
+    pub sandbox: String,
+    /// Tempo para criar o processo (ms).
+    pub spawn_ms: f64,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Teto de pedidos de rede em curso por renderer.
+const MAX_IN_FLIGHT: usize = 512;
+
+/// Prazo do batimento: sem `Pong` nesse tempo, o renderer é dado como
+/// travado e encerrado (`RUSH_HANG_MS` muda; padrão 10 s).
+fn hang_timeout() -> Duration {
+    let ms = std::env::var("RUSH_HANG_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000u64);
+    Duration::from_millis(ms.max(200))
+}
+
+impl Host {
+    /// Cria o renderer e manda o `Init`.
+    pub fn spawn(iso: Isolation, loader: Arc<AppLoader>, sink: Sink, js: bool) -> io::Result<Host> {
+        let t0 = Instant::now();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (child, to_child, from_child, sandbox) = match iso {
+            Isolation::Process { sandbox } => {
+                let exe = std::env::current_exe()?;
+                let opts = rush_sys::SpawnOptions {
+                    sandbox,
+                    ..Default::default()
+                };
+                let (child, io) = rush_sys::Child::spawn(&exe, &["--renderer".to_string()], &opts)?;
+                let desc = format!("processo {} ({})", child.pid(), child.sandbox().describe());
+                (Some(child), io.to_child, io.from_child, desc)
+            }
+            Isolation::Thread => {
+                let (r_in, w_in) = rush_ipc::mem_pipe();
+                let (r_out, w_out) = rush_ipc::mem_pipe();
+                std::thread::Builder::new()
+                    .name(format!("rush-renderer-{id}"))
+                    .spawn(move || {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::renderer::run(Box::new(r_in), Box::new(w_out), true)
+                        }));
+                    })?;
+                (
+                    None,
+                    Box::new(w_in) as Box<dyn Write + Send>,
+                    Box::new(r_out) as Box<dyn io::Read + Send>,
+                    "thread do navegador (sem isolamento)".to_string(),
+                )
+            }
+        };
+        let shared = Arc::new(Shared {
+            id,
+            writer: Mutex::new(Some(to_child)),
+            lock: Mutex::new(None),
+            hello: AtomicBool::new(false),
+            ping: Mutex::new(None),
+            last_ping: Mutex::new(Instant::now()),
+            ping_seq: AtomicU64::new(0),
+            hung: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            child,
+            nav_gen: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            streams: Mutex::new(HashMap::new()),
+            sockets: Mutex::new(HashMap::new()),
+            sink,
+            gone_sent: AtomicBool::new(false),
+        });
+        spawn_reader(shared.clone(), from_child, loader.clone())?;
+        watchdog()
+            .lock()
+            .map_err(|_| io::ErrorKind::Other)?
+            .push(Arc::downgrade(&shared));
+        shared.send(&ToRenderer::Init {
+            js,
+            reduced_motion: rush_engine::prefers_reduced_motion(),
+        });
+        Ok(Host {
+            id,
+            shared,
+            loader,
+            surface: None,
+            inline: !cfg!(windows),
+            view: Viewport {
+                width: 0.0,
+                height: 0.0,
+                scale: 1.0,
+            },
+            size: (0, 0),
+            site: String::new(),
+            sandbox,
+            spawn_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    pub fn send(&self, m: &ToRenderer) -> bool {
+        self.shared.send(m)
+    }
+
+    pub fn alive(&self) -> bool {
+        !self.shared.dead.load(Ordering::Relaxed)
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.shared.child.as_ref().map(rush_sys::Child::pid)
+    }
+
+    pub fn memory(&self) -> Option<rush_sys::Memory> {
+        self.shared.child.as_ref().and_then(rush_sys::Child::memory)
+    }
+
+    /// Entrega o documento buscado pelo navegador (ou o erro da busca) e
+    /// trava o processo na origem dele.
+    pub fn commit(&mut self, nav: u64, url: &str, res: Result<Resource, String>) {
+        let (final_url, commit) = match res {
+            Ok(r) => (
+                r.url.clone(),
+                Commit {
+                    nav,
+                    url: r.url,
+                    status: r.status,
+                    content_type: r.content_type,
+                    body: r.body,
+                    error: None,
+                },
+            ),
+            Err(e) => (
+                url.to_string(),
+                Commit {
+                    nav,
+                    url: url.to_string(),
+                    status: 0,
+                    content_type: String::new(),
+                    body: Vec::new(),
+                    error: Some(e.chars().take(4000).collect()),
+                },
+            ),
+        };
+        self.shared.nav_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut st) = self.shared.streams.lock() {
+            for (_, flag) in st.drain() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut ws) = self.shared.sockets.lock() {
+            for (_, h) in ws.drain() {
+                h.close(1001, "nova navegação");
+            }
+        }
+        self.site = site_of(&final_url);
+        let storage_entries = origin_of(&final_url)
+            .map(|orig| crate::storage::shared_storage().load_origin(&orig))
+            .unwrap_or_default();
+        if let Ok(mut l) = self.shared.lock.lock() {
+            *l = Some(final_url);
+        }
+        self.send(&ToRenderer::StorageData {
+            id: 0,
+            entries: storage_entries,
+        });
+        self.send(&ToRenderer::Commit(commit));
+    }
+
+    /// Viewport (px CSS) e superfície de `w`×`h` px físicos. A seção só é
+    /// recriada quando não cabe (arredondada para cima, para o arraste da
+    /// borda da janela não criar uma por quadro).
+    pub fn resize(&mut self, view: Viewport, (w, h): (u32, u32)) {
+        if self.surface.is_some() && view == self.view && (w, h) == self.size {
+            return;
+        }
+        self.view = view;
+        self.size = (w, h);
+        let w = w.clamp(1, rush_ipc::MAX_SIDE);
+        let h = h.clamp(1, rush_ipc::MAX_SIDE);
+        let need = w as usize * h as usize * 4;
+        if !self.inline {
+            let fits = self.surface.as_ref().is_some_and(|s| s.shm.len() >= need);
+            if !fits {
+                let round = |v: u32| (v.div_ceil(256) * 256).min(rush_ipc::MAX_SIDE) as usize;
+                let cap = (round(w) * round(h) * 4).max(need);
+                match rush_sys::Shm::create(cap) {
+                    Ok(shm) => self.surface = Some(Surf { shm, w, h }),
+                    Err(_) => {
+                        self.inline = true;
+                        self.surface = None;
+                    }
+                }
+            }
+        }
+        let surface = match self.surface.as_mut() {
+            Some(s) if !self.inline => {
+                s.w = w;
+                s.h = h;
+                let handle = match &self.shared.child {
+                    Some(c) => c.share(&s.shm),
+                    None => s.shm.share_with_self(),
+                };
+                match handle {
+                    Ok(handle) => Surface {
+                        width: w,
+                        height: h,
+                        handle,
+                        bytes: s.shm.len() as u64,
+                    },
+                    Err(_) => Surface {
+                        width: w,
+                        height: h,
+                        handle: 0,
+                        bytes: 0,
+                    },
+                }
+            }
+            _ => Surface {
+                width: w,
+                height: h,
+                handle: 0,
+                bytes: 0,
+            },
+        };
+        if surface.handle == 0 {
+            self.inline = true;
+        }
+        self.send(&ToRenderer::Resize {
+            view,
+            surface: Some(surface),
+        });
+    }
+
+    /// Aba em segundo plano: o renderer solta layout e raster, e a seção
+    /// some dos dois lados.
+    pub fn hide(&mut self) {
+        self.send(&ToRenderer::Visibility(false));
+        self.send(&ToRenderer::Resize {
+            view: self.view,
+            surface: None,
+        });
+        self.surface = None;
+        self.size = (0, 0);
+    }
+
+    pub fn show(&mut self, view: Viewport, size: (u32, u32)) {
+        self.resize(view, size);
+        self.send(&ToRenderer::Visibility(true));
+    }
+
+    /// Copia os retângulos do quadro para `dst` (`dw`×`dh` px) e libera a
+    /// superfície (`FrameAck`). Devolve `false` se o quadro não serve (de um
+    /// tamanho antigo); ele é confirmado mesmo assim.
+    pub fn take_frame(&self, f: &Frame, dst: &mut [u32], dw: u32, dh: u32) -> bool {
+        let ok = (f.width, f.height) == self.size
+            && (f.width, f.height) == (dw, dh)
+            && dst.len() >= dw as usize * dh as usize;
+        if ok {
+            match (&f.pixels, &self.surface) {
+                (Some(px), _) => {
+                    let mut at = 0usize;
+                    for r in &f.rects {
+                        for y in 0..r.h as usize {
+                            let n = r.w as usize;
+                            let d = (r.y as usize + y) * dw as usize + r.x as usize;
+                            dst[d..d + n].copy_from_slice(&px[at..at + n]);
+                            at += n;
+                        }
+                    }
+                }
+                (None, Some(s)) => {
+                    for r in &f.rects {
+                        s.shm.copy_rect_out(
+                            f.width as usize,
+                            (r.x as usize, r.y as usize, r.w as usize, r.h as usize),
+                            dst,
+                            dw as usize,
+                            r.x as usize,
+                            r.y as usize,
+                        );
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        self.send(&ToRenderer::FrameAck);
+        ok
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.loader.net.flush();
+        self.shared.send(&ToRenderer::Shutdown);
+        // Fechar o cano encerra a thread (`--single-process`); o processo
+        // morre com o Job.
+        if let Ok(mut w) = self.shared.writer.lock() {
+            *w = None;
+        }
+        self.shared.dead.store(true, Ordering::Relaxed);
+        self.shared.gone_sent.store(true, Ordering::Relaxed);
+        self.shared.kill();
+    }
+}
+
+/// Site de uma URL: esquema + domínio registrável (`https://exemplo.com.br`).
+/// Documentos do mesmo site dividem o processo; outro site, processo novo.
+pub fn site_of(url: &str) -> String {
+    match origin_of(url) {
+        Some(o) => {
+            let (scheme, rest) = o.split_once("://").unwrap_or(("", &o));
+            let host = rest.rsplit_once(':').map_or(rest, |(h, p)| {
+                if p.bytes().all(|b| b.is_ascii_digit()) {
+                    h
+                } else {
+                    rest
+                }
+            });
+            format!("{scheme}://{}", rush_net::registrable_domain(host))
+        }
+        None => url.split(':').next().unwrap_or("").to_string() + ":",
+    }
+}
+
+fn exit_reason(code: Option<i64>) -> String {
+    match code {
+        Some(0xC000_0409) => "o processo da página foi abortado".into(),
+        Some(0xC000_0005) => "o processo da página fez um acesso inválido à memória".into(),
+        Some(0xC000_0017) | Some(0xC000_012D) => "o processo da página ficou sem memória".into(),
+        Some(0xC000_00FD) => "estouro de pilha no processo da página".into(),
+        Some(0xE052_5553) => "o processo da página caiu (about:crash)".into(),
+        Some(0xDEAD) => "o processo da página foi encerrado".into(),
+        Some(c) => format!("o processo da página terminou (código {c:#x})"),
+        None => "o processo da página terminou".into(),
+    }
+}
+
+fn spawn_reader(
+    shared: Arc<Shared>,
+    mut input: Box<dyn io::Read + Send>,
+    loader: Arc<AppLoader>,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name(format!("rush-host-{}", shared.id))
+        .spawn(move || {
+            let media = crate::media::MediaManager::new();
+            loop {
+                let bytes = match read_message(&mut input) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => break,
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                        shared.hostile("tamanho de mensagem inválido");
+                        break;
+                    }
+                    Err(_) => break,
+                };
+                let msg = match ToBrowser::decode(&bytes) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        shared.hostile(e.0);
+                        break;
+                    }
+                };
+                if !shared.hello.load(Ordering::Relaxed) {
+                    match msg {
+                        ToBrowser::Hello { version, .. } if version == rush_ipc::VERSION => {
+                            shared.hello.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                        _ => {
+                            shared.hostile("sem Hello ou versão diferente");
+                            break;
+                        }
+                    }
+                }
+                match msg {
+                    ToBrowser::Hello { .. } => {
+                        shared.hostile("Hello repetido");
+                        break;
+                    }
+                    ToBrowser::Fetch { id, req } => submit(&shared, &loader, id, req, false),
+                    ToBrowser::FetchStream { id, req } => submit(&shared, &loader, id, req, true),
+                    ToBrowser::StreamCancel(id) => {
+                        if let Ok(st) = shared.streams.lock() {
+                            if let Some(flag) = st.get(&id) {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    ToBrowser::WsOpen { id, url, protocols } => {
+                        open_ws(&shared, &loader, id, url, protocols);
+                    }
+                    ToBrowser::WsSend { id, binary, data } => {
+                        let handle = shared
+                            .sockets
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.get(&id).cloned());
+                        if let Some(h) = handle {
+                            if binary {
+                                h.send_binary(&data);
+                            } else if let Ok(text) = std::str::from_utf8(&data) {
+                                h.send_text(text);
+                            }
+                        }
+                    }
+                    ToBrowser::WsClose { id, code, reason } => {
+                        let handle = shared
+                            .sockets
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.get(&id).cloned());
+                        if let Some(h) = handle {
+                            h.close(code, &reason);
+                        }
+                    }
+                    ToBrowser::GetCookie { id, url } => {
+                        let value = cookie_allowed(&shared, &url)
+                            .then(|| loader.document_cookie(&url))
+                            .flatten();
+                        shared.send(&ToRenderer::CookieValue { id, value });
+                    }
+                    ToBrowser::SetCookie { url, cookie } => {
+                        if cookie_allowed(&shared, &url) {
+                            loader.set_document_cookie(&url, &cookie);
+                        }
+                    }
+                    ToBrowser::GetStorage { id, url } => {
+                        let entries = if cookie_allowed(&shared, &url) {
+                            let origin = origin_of(&url).unwrap_or_default();
+                            crate::storage::shared_storage().load_origin(&origin)
+                        } else {
+                            Vec::new()
+                        };
+                        shared.send(&ToRenderer::StorageData { id, entries });
+                    }
+                    ToBrowser::SetStorage { url, entries } => {
+                        if cookie_allowed(&shared, &url) {
+                            if let Some(origin) = origin_of(&url) {
+                                crate::storage::shared_storage().save_origin(&origin, entries);
+                            }
+                        }
+                    }
+                    ToBrowser::Committed { .. } => {
+                        loader.net.flush();
+                        (shared.sink)(shared.id, HostEvent::Msg(msg));
+                    }
+                    ToBrowser::Pong(n) => {
+                        if let Ok(mut p) = shared.ping.lock() {
+                            if p.is_some_and(|(s, _)| s == n) {
+                                *p = None;
+                            }
+                        }
+                    }
+                    ToBrowser::MediaCommand { id, cmd } => {
+                        let sh = Arc::clone(&shared);
+                        let l: Arc<dyn rush_engine::ResourceLoader> =
+                            Arc::clone(&loader) as Arc<dyn rush_engine::ResourceLoader>;
+                        media.handle_command(id, cmd, &l, &move |msg| {
+                            sh.send(&msg);
+                        });
+                    }
+                    m => (shared.sink)(shared.id, HostEvent::Msg(m)),
+                }
+            }
+            if shared.dead.load(Ordering::Relaxed) && shared.gone_sent.load(Ordering::Relaxed) {
+                return;
+            }
+            let code = shared
+                .child
+                .as_ref()
+                .and_then(|c| c.wait_timeout(Duration::from_millis(1000)));
+            let reason = if shared.hung.load(Ordering::Relaxed) {
+                "a página parou de responder".to_string()
+            } else {
+                exit_reason(code)
+            };
+            shared.gone(reason);
+        })
+        .map(|_| ())
+}
+
+fn cookie_allowed(shared: &Shared, url: &str) -> bool {
+    let lock = shared.lock.lock().ok().and_then(|l| l.clone());
+    match (lock.as_deref().and_then(origin_of), origin_of(url)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+// --------------------------------------------------------- serviço de rede
+
+/// Ajusta um pedido do renderer às regras do processo, ou recusa.
+pub fn police(lock: Option<&str>, mut req: Request) -> Result<Request, String> {
+    let lock = lock.ok_or("nenhum documento neste processo")?;
+    if req.destination == Destination::Document || req.mode == RequestMode::Navigate {
+        return Err("navegações são feitas pelo navegador".into());
+    }
+    let scheme = req
+        .url
+        .split_once(':')
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match scheme.as_str() {
+        "http" | "https" => {}
+        "file" if lock.starts_with("file:") => {}
+        _ => return Err(format!("esquema recusado para a página: {scheme}")),
+    }
+    // A origem e o referenciador são os do documento, não os que o
+    // renderer diz.
+    let origin = origin_of(lock);
+    let referrer_ok = req
+        .referrer
+        .as_deref()
+        .map_or(true, |r| origin_of(r) == origin);
+    if !referrer_ok {
+        req.referrer = Some(lock.to_string());
+    }
+    req.origin = origin;
+    Ok(req)
+}
+
+/// ORB pequeno: o que um documento de outra origem não pode ler em modo
+/// `no-cors` não chega ao processo da página.
+pub fn orb_should_strip(req: &Request, res: &Response) -> bool {
+    let cross = origin_of(&res.url) != req.origin;
+    if !cross || req.mode != RequestMode::NoCors {
+        return false;
+    }
+    let ct = res.content_type().to_ascii_lowercase();
+    let mime = ct.split(';').next().unwrap_or("").trim().to_string();
+    let nosniff = res
+        .header("x-content-type-options")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("nosniff"));
+    let json = mime == "application/json" || mime == "text/json" || mime.ends_with("+json");
+    let html = mime == "text/html";
+    let xml = (mime == "text/xml" || mime == "application/xml" || mime.ends_with("+xml"))
+        && !mime.contains("svg");
+    let opaque_fetch = matches!(req.destination, Destination::Fetch)
+        && res.kind == rush_engine::ResponseType::Opaque;
+    json || ((html || xml) && nosniff) || opaque_fetch
+}
+
+pub fn orb_filter(req: &Request, mut res: Response) -> Response {
+    if orb_should_strip(req, &res) {
+        res.body.clear();
+        res.headers.retain(|(k, _)| k == "content-type");
+    }
+    res
+}
+
+struct Job {
+    shared: Arc<Shared>,
+    loader: Arc<AppLoader>,
+    id: u32,
+    nav_gen: u64,
+    req: FetchRequest,
+    streaming: bool,
+}
+
+struct Pool {
+    queue: Mutex<VecDeque<Job>>,
+    cv: Condvar,
+}
+
+const NET_WORKERS: usize = 24;
+
+fn pool() -> &'static Pool {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        for i in 0..NET_WORKERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("rush-net-{i}"))
+                .spawn(net_worker);
+        }
+        Pool {
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+        }
+    })
+}
+
+fn submit(
+    shared: &Arc<Shared>,
+    loader: &Arc<AppLoader>,
+    id: u32,
+    req: FetchRequest,
+    streaming: bool,
+) {
+    let nav_gen = shared.nav_gen.load(Ordering::Acquire);
+    if shared.in_flight.fetch_add(1, Ordering::Relaxed) >= MAX_IN_FLIGHT {
+        shared.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let msg = "pedidos demais em curso".to_string();
+        if streaming {
+            shared.send(&ToRenderer::StreamEnd {
+                id,
+                error: Some(msg),
+            });
+        } else {
+            shared.send(&ToRenderer::FetchDone {
+                id,
+                result: Err(msg),
+            });
+        }
+        return;
+    }
+    let p = pool();
+    if let Ok(mut q) = p.queue.lock() {
+        q.push_back(Job {
+            shared: shared.clone(),
+            loader: loader.clone(),
+            id,
+            nav_gen,
+            req,
+            streaming,
+        });
+    }
+    p.cv.notify_one();
+}
+
+struct IpcStreamSink<'a> {
+    shared: &'a Shared,
+    id: u32,
+    nav_gen: u64,
+    req: &'a Request,
+    cancel: Arc<AtomicBool>,
+    orb_blocked: bool,
+    sent_bytes: usize,
+}
+
+impl BodySink for IpcStreamSink<'_> {
+    fn head(&mut self, resp: &Response) -> bool {
+        if self.shared.dead.load(Ordering::Relaxed)
+            || self.cancel.load(Ordering::Relaxed)
+            || self.shared.nav_gen.load(Ordering::Relaxed) != self.nav_gen
+        {
+            return false;
+        }
+        self.orb_blocked = orb_should_strip(self.req, resp);
+        let mut r = resp.clone();
+        r.body.clear();
+        if self.orb_blocked {
+            r.headers.retain(|(k, _)| k == "content-type");
+        }
+        self.shared.send(&ToRenderer::StreamHead {
+            id: self.id,
+            resp: convert::response_to_ipc(r),
+        });
+        !self.orb_blocked
+    }
+
+    fn data(&mut self, chunk: &[u8]) -> bool {
+        if self.orb_blocked
+            || self.shared.dead.load(Ordering::Relaxed)
+            || self.cancel.load(Ordering::Relaxed)
+            || self.shared.nav_gen.load(Ordering::Relaxed) != self.nav_gen
+        {
+            return false;
+        }
+        let avail = rush_ipc::MAX_BODY.saturating_sub(self.sent_bytes);
+        if avail == 0 {
+            return false;
+        }
+        let take = chunk.len().min(avail);
+        self.sent_bytes += take;
+        self.shared.send(&ToRenderer::StreamChunk {
+            id: self.id,
+            data: chunk[..take].to_vec(),
+        });
+        take == chunk.len()
+    }
+}
+
+fn open_ws(
+    shared: &Arc<Shared>,
+    loader: &Arc<AppLoader>,
+    id: u32,
+    url: String,
+    protocols: Vec<String>,
+) {
+    let lock = shared.lock.lock().ok().and_then(|l| l.clone());
+    let Some(lock) = lock else {
+        shared.send(&ToRenderer::WsEvent {
+            id,
+            event: WsEventMsg::Error("nenhum documento neste processo".into()),
+        });
+        return;
+    };
+    let scheme = url
+        .split_once(':')
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(scheme.as_str(), "ws" | "wss") {
+        shared.send(&ToRenderer::WsEvent {
+            id,
+            event: WsEventMsg::Error(format!("esquema recusado para WebSocket: {scheme}")),
+        });
+        return;
+    }
+    let req = SocketRequest {
+        url,
+        protocols,
+        origin: origin_of(&lock),
+    };
+    let s = shared.clone();
+    let cb = Box::new(move |ev: SocketEvent| {
+        let closed = matches!(ev, SocketEvent::Closed { .. });
+        let msg = match ev {
+            SocketEvent::Open {
+                protocol,
+                extensions,
+            } => WsEventMsg::Open {
+                protocol,
+                extensions,
+            },
+            SocketEvent::Text(t) => WsEventMsg::Text(t),
+            SocketEvent::Binary(b) => WsEventMsg::Binary(b),
+            SocketEvent::Error(e) => WsEventMsg::Error(e),
+            SocketEvent::Closed {
+                code,
+                reason,
+                clean,
+            } => WsEventMsg::Closed {
+                code,
+                reason,
+                clean,
+            },
+        };
+        s.send(&ToRenderer::WsEvent { id, event: msg });
+        if closed {
+            if let Ok(mut map) = s.sockets.lock() {
+                map.remove(&id);
+            }
+        }
+    });
+    match loader.open_socket(&req, cb) {
+        Ok(handle) => {
+            if let Ok(mut map) = shared.sockets.lock() {
+                map.insert(id, handle);
+            }
+        }
+        Err(e) => {
+            shared.send(&ToRenderer::WsEvent {
+                id,
+                event: WsEventMsg::Error(e),
+            });
+            shared.send(&ToRenderer::WsEvent {
+                id,
+                event: WsEventMsg::Closed {
+                    code: 1006,
+                    reason: String::new(),
+                    clean: false,
+                },
+            });
+        }
+    }
+}
+
+fn net_worker() {
+    let p = pool();
+    loop {
+        let job = {
+            let mut q = match p.queue.lock() {
+                Ok(q) => q,
+                Err(_) => return,
+            };
+            loop {
+                if let Some(j) = q.pop_front() {
+                    break j;
+                }
+                q = match p.cv.wait(q) {
+                    Ok(q) => q,
+                    Err(_) => return,
+                };
+            }
+        };
+        let shared = job.shared;
+        if shared.dead.load(Ordering::Relaxed) {
+            shared.in_flight.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
+        if shared.nav_gen.load(Ordering::Acquire) != job.nav_gen {
+            if job.streaming {
+                shared.send(&ToRenderer::StreamEnd {
+                    id: job.id,
+                    error: Some("navegação cancelada".into()),
+                });
+            } else {
+                shared.send(&ToRenderer::FetchDone {
+                    id: job.id,
+                    result: Err("navegação cancelada".into()),
+                });
+            }
+            shared.in_flight.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
+        let lock = shared.lock.lock().ok().and_then(|l| l.clone());
+        let req = police(lock.as_deref(), convert::request_from_ipc(job.req));
+        if job.streaming {
+            let cancel = Arc::new(AtomicBool::new(false));
+            if let Ok(mut st) = shared.streams.lock() {
+                st.insert(job.id, cancel.clone());
+            }
+            let error = match req {
+                Ok(req) => {
+                    let mut sink = IpcStreamSink {
+                        shared: &shared,
+                        id: job.id,
+                        nav_gen: job.nav_gen,
+                        req: &req,
+                        cancel,
+                        orb_blocked: false,
+                        sent_bytes: 0,
+                    };
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job.loader.request_streaming(&req, &mut sink)
+                    }))
+                    .unwrap_or_else(|_| Err("falha interna da rede".into()));
+                    res.err().map(|e| e.chars().take(4000).collect())
+                }
+                Err(e) => Some(e.chars().take(4000).collect()),
+            };
+            if let Ok(mut st) = shared.streams.lock() {
+                st.remove(&job.id);
+            }
+            shared.send(&ToRenderer::StreamEnd { id: job.id, error });
+            shared.in_flight.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
+        let result = req.and_then(|req| {
+            let res =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.loader.request(&req)))
+                    .unwrap_or_else(|_| Err("falha interna da rede".into()))?;
+            let mut res = orb_filter(&req, res);
+            if res.body.len() > rush_ipc::MAX_BODY {
+                res.body.truncate(rush_ipc::MAX_BODY);
+            }
+            Ok(convert::response_to_ipc(res))
+        });
+        shared.send(&ToRenderer::FetchDone {
+            id: job.id,
+            result: result.map_err(|e| e.chars().take(4000).collect()),
+        });
+        shared.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+// ------------------------------------------------------------------ vigia
+
+fn watchdog() -> &'static Mutex<Vec<Weak<Shared>>> {
+    static LIST: OnceLock<Mutex<Vec<Weak<Shared>>>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("rush-watchdog".into())
+            .spawn(watch);
+        Mutex::new(Vec::new())
+    })
+}
+
+/// Batimentos: um `Ping` por segundo para cada renderer vivo; sem resposta
+/// dentro do prazo, o processo é encerrado e a aba mostra o erro.
+fn watch() {
+    let limit = hang_timeout();
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let list: Vec<Arc<Shared>> = match watchdog().lock() {
+            Ok(mut l) => {
+                l.retain(|w| w.upgrade().is_some_and(|s| !s.dead.load(Ordering::Relaxed)));
+                l.iter().filter_map(Weak::upgrade).collect()
+            }
+            Err(_) => return,
+        };
+        for s in list {
+            if !s.hello.load(Ordering::Relaxed) {
+                continue;
+            }
+            let pending = s.ping.lock().ok().and_then(|p| *p);
+            match pending {
+                Some((_, at)) if at.elapsed() > limit => {
+                    s.hung.store(true, Ordering::Relaxed);
+                    eprintln!("rush: renderer {} não responde há {:?}", s.id, at.elapsed());
+                    match &s.child {
+                        Some(c) => c.kill(),
+                        // Thread: não há como matar; a aba é dada como perdida.
+                        None => s.gone("a página parou de responder".into()),
+                    }
+                    if let Ok(mut p) = s.ping.lock() {
+                        *p = None;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    let due = s
+                        .last_ping
+                        .lock()
+                        .map(|t| t.elapsed() >= Duration::from_secs(1))
+                        .unwrap_or(false);
+                    if due {
+                        let n = s.ping_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Ok(mut p) = s.ping.lock() {
+                            *p = Some((n, Instant::now()));
+                        }
+                        if let Ok(mut t) = s.last_ping.lock() {
+                            *t = Instant::now();
+                        }
+                        s.send(&ToRenderer::Ping(n));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Resultado de uma busca de navegação: documento ou anexo para download.
+pub struct NavFetch {
+    pub resource: Resource,
+    pub attachment: Option<Option<String>>,
+}
+
+/// Extrai `Some(Some(nome))` ou `Some(None)` quando `Content-Disposition` é `attachment`.
+pub fn parse_content_disposition_attachment(value: &str) -> Option<Option<String>> {
+    let mut parts = value.split(';');
+    let disp = parts.next()?.trim();
+    if !disp.eq_ignore_ascii_case("attachment") {
+        return None;
+    }
+    let mut name: Option<String> = None;
+    for part in parts {
+        let p = part.trim();
+        if let Some((k, v)) = p.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"');
+            if k.eq_ignore_ascii_case("filename*") {
+                let decoded = v.split("''").nth(1).unwrap_or(v);
+                if !decoded.is_empty() {
+                    name = Some(decoded.to_string());
+                    break;
+                }
+            } else if k.eq_ignore_ascii_case("filename") && !v.is_empty() && name.is_none() {
+                name = Some(v.to_string());
+            }
+        }
+    }
+    Some(name)
+}
+
+/// Busca o documento de uma navegação (no navegador, nunca no renderer),
+/// detectando respostas `Content-Disposition: attachment` para download.
+pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFetch, String> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let mut res =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader.request(&Request::get(url))))
+                .unwrap_or_else(|_| Err("falha interna da rede".into()))?;
+        let attachment = res
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
+            .and_then(|(_, v)| parse_content_disposition_attachment(v));
+        let content_type = res
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        if attachment.is_none() {
+            res.body.truncate(rush_ipc::MAX_BODY);
+        }
+        return Ok(NavFetch {
+            resource: Resource {
+                url: res.url,
+                status: res.status,
+                content_type,
+                body: res.body,
+            },
+            attachment,
+        });
+    }
+    fetch_document(loader, url).map(|resource| NavFetch {
+        resource,
+        attachment: None,
+    })
+}
+
+/// Busca o documento de uma navegação (no navegador, nunca no renderer).
+pub fn fetch_document(loader: &AppLoader, url: &str) -> Result<Resource, String> {
+    match url {
+        // Páginas de teste do isolamento: o renderer as reconhece.
+        "about:crash" | "about:hang" => Ok(Resource {
+            url: url.to_string(),
+            status: 200,
+            content_type: "text/html".into(),
+            body: Vec::new(),
+        }),
+        _ => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader.fetch(url)))
+            .unwrap_or_else(|_| Err("falha interna da rede".into())),
+    }
+    .map(|mut r| {
+        r.body.truncate(rush_ipc::MAX_BODY);
+        r
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_locked_to_the_document_origin() {
+        let lock = Some("https://a.com/p");
+        let mut r = Request::subresource("https://cdn.com/x.png", Destination::Image, None);
+        r.origin = Some("https://evil.com".into());
+        r.referrer = Some("https://evil.com/".into());
+        let r = police(lock, r).unwrap();
+        assert_eq!(r.origin.as_deref(), Some("https://a.com"));
+        assert_eq!(r.referrer.as_deref(), Some("https://a.com/p"));
+        // Navegação, file: e sem documento: recusados.
+        assert!(police(lock, Request::get("https://b.com/")).is_err());
+        let f = Request::subresource("file:///C:/x", Destination::Image, None);
+        assert!(police(lock, f.clone()).is_err());
+        assert!(police(Some("file:///C:/a.html"), f).is_ok());
+        let x = Request::subresource("https://a.com/x", Destination::Image, None);
+        assert!(police(None, x).is_err());
+    }
+
+    #[test]
+    fn orb_blocks_cross_origin_json_in_no_cors() {
+        let req = police(
+            Some("https://a.com/"),
+            Request::subresource("https://b.com/d.json", Destination::Script, None),
+        )
+        .unwrap();
+        let res = Response {
+            url: "https://b.com/d.json".into(),
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: b"{\"secret\":1}".to_vec(),
+            ..Response::default()
+        };
+        assert!(orb_filter(&req, res.clone()).body.is_empty());
+        // Mesma origem passa.
+        let same = police(
+            Some("https://b.com/"),
+            Request::subresource("https://b.com/d.json", Destination::Script, None),
+        )
+        .unwrap();
+        assert!(!orb_filter(&same, res).body.is_empty());
+        // Imagem de outra origem passa.
+        let img = Response {
+            url: "https://b.com/i.png".into(),
+            headers: vec![("content-type".into(), "image/png".into())],
+            body: vec![1, 2, 3],
+            ..Response::default()
+        };
+        assert_eq!(orb_filter(&req, img).body, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn sites() {
+        assert_eq!(
+            site_of("https://www.atlastreino.com/x"),
+            "https://atlastreino.com"
+        );
+        assert_eq!(site_of("https://a.b.co.uk:8443/"), "https://b.co.uk");
+        assert_eq!(site_of("http://127.0.0.1:8080/"), "http://127.0.0.1");
+        assert_eq!(site_of("about:home"), "about:");
+        assert_eq!(site_of("file:///C:/a.html"), "file:");
+    }
+}

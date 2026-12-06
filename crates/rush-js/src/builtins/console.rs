@@ -352,7 +352,7 @@ fn fmt_object(rt: &mut Runtime, o: ObjRef, depth: usize, seen: &mut Vec<ObjRef>,
     if skip_index {
         // Itens já formatados por `fmt_special`.
     } else if is_array {
-        let els = rt.heap.obj(o).elements.clone();
+        let els = rt.heap.obj(o).elements().to_vec();
         let mut holes = 0;
         for (i, e) in els.iter().enumerate() {
             if i >= 100 {
@@ -381,7 +381,7 @@ fn fmt_object(rt: &mut Runtime, o: ObjRef, depth: usize, seen: &mut Vec<ObjRef>,
             ));
         }
     } else if matches!(rt.heap.obj(o).kind, ObjKind::Arguments) {
-        let els = rt.heap.obj(o).elements.clone();
+        let els = rt.heap.obj(o).elements().to_vec();
         for e in els {
             let mut s = String::new();
             fmt_value(rt, e, depth + 1, seen, &mut s);
@@ -670,7 +670,7 @@ fn to_string_tag(rt: &mut Runtime, o: ObjRef) -> Option<String> {
                 _ => None,
             };
         }
-        cur = rt.heap.obj(c).proto;
+        cur = rt.heap.obj(c).proto();
     }
     None
 }
@@ -700,7 +700,7 @@ fn has_visible_keys(rt: &mut Runtime, o: ObjRef) -> bool {
 
 /// Nome da classe para objetos de classes de usuário (`Foo { x: 1 }`).
 fn class_name(rt: &mut Runtime, o: ObjRef) -> Option<String> {
-    let p = rt.heap.obj(o).proto?;
+    let p = rt.heap.obj(o).proto()?;
     if Some(p) == rt.realm.object_proto {
         return None;
     }

@@ -1,0 +1,11 @@
+[package]
+name = "rush-canvas"
+description = "Canvas 2D do motor Rush: estado, caminhos, rasterizador antisserrilhado, composição e PNG"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rush-gfx.workspace = true
+rush-css.workspace = true

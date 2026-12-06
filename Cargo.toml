@@ -19,28 +19,68 @@ rush-layout = { path = "crates/rush-layout" }
 rush-paint = { path = "crates/rush-paint" }
 rush-svg = { path = "crates/rush-svg" }
 rush-font = { path = "crates/rush-font" }
+rush-unicode = { path = "crates/rush-unicode" }
 rush-engine = { path = "crates/rush-engine" }
 rush-core = { path = "crates/rush-core" }
 rush-webapi = { path = "crates/rush-webapi" }
+rush-canvas = { path = "crates/rush-canvas" }
 # Adaptadores de plataforma
 rush-net = { path = "crates/rush-net" }
 rush-text = { path = "crates/rush-text" }
 rush-image = { path = "crates/rush-image" }
+# Processos (ADR 0005): protocolo próprio e adaptador do sistema
+rush-ipc = { path = "crates/rush-ipc" }
+rush-sys = { path = "crates/rush-sys" }
 
 # Dependências externas: só nas bordas (ver docs/adr/0002)
 winit = "0.30.13"
 softbuffer = "0.4.8"
 fontdue = "0.9.5"
-ureq = { version = "3.5.2", default-features = false, features = ["native-tls-no-default", "gzip", "brotli"] }
+native-tls = { version = "0.2.18", features = ["alpn"] }
+brotli-decompressor = "5.0.3"
 url = "2.5.9"
 flate2 = "1.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+symphonia = { version = "0.5.4", default-features = false, features = ["mp3", "aac", "vorbis", "flac", "wav", "isomp4", "mkv", "pcm"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.dev.package.rush-paint]
+opt-level = 3
+
+[profile.dev.package.rush-layout]
+opt-level = 3
+
+[profile.dev.package.rush-style]
+opt-level = 3
+
+[profile.dev.package.rush-gfx]
+opt-level = 3
+
+[profile.dev.package.rush-js]
+opt-level = 3
+
+[profile.dev.package.rush-svg]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

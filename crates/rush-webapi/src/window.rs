@@ -736,7 +736,11 @@ fn fetch(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         "only-if-cached" => CacheMode::OnlyIfCached,
         _ => CacheMode::Default,
     };
-    let sync = o.next() == Some("sync");
+    // Último item: `sync` (XHR síncrono) ou `stream` (corpo em fluxo; o
+    // callback recebe partes, ver `net::run_feed`).
+    let last = o.next();
+    let sync = last == Some("sync");
+    let stream = last == Some("stream");
     req.destination = Destination::Fetch;
     let doc_href = doc.href();
     req.origin = rush_engine::origin_of(&doc_href);
@@ -744,7 +748,14 @@ fn fetch(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let r = rt.root(cb);
     let id = with(|s| {
         s.stats.fetches += 1;
-        s.send(req, crate::net::PRIO_HIGH, Purpose::Callback(r))
+        if stream {
+            let loader = s.loader.clone();
+            let id = s.net.start_stream(req, crate::net::PRIO_HIGH, loader);
+            s.requests.insert(id, Purpose::Stream(r));
+            id
+        } else {
+            s.send(req, crate::net::PRIO_HIGH, Purpose::Callback(r))
+        }
     });
     if sync {
         fetch_wait(rt, id, r);
@@ -759,13 +770,16 @@ fn fetch_wait(rt: &mut Runtime, id: u32, cb: rush_js::Root) {
     let result = loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let got = with(|s| {
-            let d = s.net.wait(left)?;
-            if d.id == id {
-                s.requests.remove(&id);
-                return Some(Some(d.result));
+            match s.net.wait(left)? {
+                crate::net::Event::Done(d) if d.id == id => {
+                    s.requests.remove(&id);
+                    Some(Some(d.result))
+                }
+                ev => {
+                    crate::net::route(s, ev);
+                    Some(None)
+                }
             }
-            crate::route_done(s, d);
-            Some(None)
         });
         match got {
             Some(Some(r)) => break r,
@@ -824,25 +838,119 @@ fn body_free(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 
 // ----------------------------------------------------------------- crypto
 
-/// Bytes pseudoaleatórios (xorshift64*, semente do relógio). **Não** é
-/// criptográfico: serve para ids (`randomUUID`) e chaves de cache.
+/// Preenche `out` com bytes aleatórios criptográficos do sistema operacional
+/// (`BCryptGenRandom` no Windows; `/dev/urandom` nos demais).
+pub(crate) fn fill_os_random(out: &mut [u8]) -> Result<(), ()> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        for chunk in out.chunks_mut(u32::MAX as usize) {
+            let status = unsafe {
+                BCryptGenRandom(
+                    core::ptr::null_mut(),
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status != 0 {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom").map_err(|_| ())?;
+        f.read_exact(out).map_err(|_| ())
+    }
+}
+
+/// Bytes aleatórios criptográficos (`crypto.getRandomValues` / `randomUUID`).
 fn random_bytes(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let n = num_arg(rt, args, 0)?.clamp(0.0, 65536.0) as usize;
-    let bytes = with(|s| {
-        let mut out = Vec::with_capacity(n);
-        while out.len() < n {
-            let mut x = s.rng;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            s.rng = x;
-            let v = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.truncate(n);
-        out
-    });
+    let mut bytes = vec![0u8; n];
+    if fill_os_random(&mut bytes).is_err() {
+        return Err(rt.type_error("CSPRNG do sistema indisponível"));
+    }
     Ok(bytes_value(rt, &bytes))
+}
+
+fn subtle_alg(rt: &mut Runtime, v: Value) -> Result<Option<crate::subtle::Alg>, Value> {
+    let s = to_str(rt, v)?;
+    Ok(crate::subtle::Alg::from_name(&s))
+}
+
+fn subtle_digest(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(alg) = subtle_alg(rt, arg(args, 0))? else {
+        return Ok(Value::Null);
+    };
+    let data = bytes_of(rt, arg(args, 1))?;
+    Ok(bytes_value(rt, &crate::subtle::digest(alg, &data)))
+}
+
+fn subtle_hmac(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(alg) = subtle_alg(rt, arg(args, 0))? else {
+        return Ok(Value::Null);
+    };
+    let key = bytes_of(rt, arg(args, 1))?;
+    let data = bytes_of(rt, arg(args, 2))?;
+    Ok(bytes_value(rt, &crate::subtle::hmac(alg, &key, &data)))
+}
+
+fn subtle_verify_hmac(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(alg) = subtle_alg(rt, arg(args, 0))? else {
+        return Ok(Value::Null);
+    };
+    let key = bytes_of(rt, arg(args, 1))?;
+    let sig = bytes_of(rt, arg(args, 2))?;
+    let data = bytes_of(rt, arg(args, 3))?;
+    let expected = crate::subtle::hmac(alg, &key, &data);
+    Ok(Value::Bool(crate::subtle::constant_eq(&sig, &expected)))
+}
+
+fn subtle_pbkdf2(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(alg) = subtle_alg(rt, arg(args, 0))? else {
+        return Ok(Value::Null);
+    };
+    let pass = bytes_of(rt, arg(args, 1))?;
+    let salt = bytes_of(rt, arg(args, 2))?;
+    let iters = num_arg(rt, args, 3)?.clamp(1.0, 10_000_000.0) as u32;
+    let out_len = num_arg(rt, args, 4)?.clamp(0.0, 65536.0) as usize;
+    Ok(bytes_value(
+        rt,
+        &crate::subtle::pbkdf2(alg, &pass, &salt, iters, out_len),
+    ))
+}
+
+fn subtle_hkdf(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(alg) = subtle_alg(rt, arg(args, 0))? else {
+        return Ok(Value::Null);
+    };
+    let ikm = bytes_of(rt, arg(args, 1))?;
+    let salt = bytes_of(rt, arg(args, 2))?;
+    let info = bytes_of(rt, arg(args, 3))?;
+    let out_len = num_arg(rt, args, 4)?.clamp(0.0, 65536.0) as usize;
+    if out_len > 255 * alg.output_len() {
+        return Ok(Value::Null);
+    }
+    Ok(bytes_value(
+        rt,
+        &crate::subtle::hkdf(alg, &ikm, &salt, &info, out_len),
+    ))
 }
 
 // ---------------------------------------------------------------- geometria
@@ -881,19 +989,62 @@ fn viewport(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(rt.new_array(&vals))
 }
 
+fn hit(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let x = num_arg(rt, args, 0)? as f32;
+    let y = num_arg(rt, args, 1)? as f32;
+    let id = with(|s| {
+        s.geometry_used = true;
+        crate::hit_test_in(s, &s.doc, x, y)
+    });
+    Ok(crate::wrap::wrap_opt(rt, id))
+}
+
+fn hits(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let x = num_arg(rt, args, 0)? as f32;
+    let y = num_arg(rt, args, 1)? as f32;
+    let ids = with(|s| {
+        s.geometry_used = true;
+        crate::hit_tests_in(s, &s.doc, x, y)
+    });
+    let vals: Vec<Value> = ids.into_iter().map(|id| crate::wrap::wrap(rt, id)).collect();
+    Ok(rt.new_array(&vals))
+}
+
+fn open_tab(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let u = str_arg(rt, args, 0)?;
+    with(|s| {
+        let base = s.base_url();
+        if let Some(resolved) = crate::url::resolve(&base, &u) {
+            s.nav_requests.push(NavRequest::NewTab(resolved));
+        }
+    });
+    Ok(Value::Undefined)
+}
+
 fn scroll_to(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let cur = with(|s| s.scroll);
     let (x, y) = crate::geom::scroll_args(rt, args, cur)?;
-    with(|s| crate::geom::request_scroll(s, x, y));
+    let changed = with(|s| {
+        let before = s.scroll;
+        crate::geom::request_scroll(s, x, y);
+        s.scroll != before
+    });
+    if changed {
+        crate::dom::call_hook(rt, "scrolled", &[]);
+    }
     Ok(Value::Undefined)
 }
 
 fn scroll_by(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let (dx, dy) = crate::geom::scroll_args(rt, args, (0.0, 0.0))?;
-    with(|s| {
-        let (x, y) = s.scroll;
-        crate::geom::request_scroll(s, x + dx, y + dy)
+    let changed = with(|s| {
+        let before = s.scroll;
+        crate::geom::request_scroll(s, before.0 + dx, before.1 + dy);
+        s.scroll != before
     });
+    if changed {
+        crate::dom::call_hook(rt, "scrolled", &[]);
+    }
     Ok(Value::Undefined)
 }
 
@@ -981,7 +1132,70 @@ fn cookie_enabled(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(Value::Bool(true))
 }
 
+fn attach_shadow(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(host) = node_of(rt, arg(args, 0)) else {
+        return Ok(Value::Undefined);
+    };
+    let Some(root) = node_of(rt, arg(args, 1)) else {
+        return Ok(Value::Undefined);
+    };
+    with(|s| s.doc.set_shadow_root(host, root));
+    Ok(Value::Undefined)
+}
+
+fn iframe_set_html(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(node) = node_of(rt, arg(args, 0)) else {
+        return Ok(Value::Undefined);
+    };
+    let html = str_arg(rt, args, 1)?;
+    with(|s| {
+        s.iframe_pending.insert(node, html);
+    });
+    Ok(Value::Undefined)
+}
+
+fn post_message_opener(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let data = str_arg(rt, args, 0)?;
+    let target_origin = if args.len() > 1 {
+        str_arg(rt, args, 1)?
+    } else {
+        "*".to_string()
+    };
+    with(|s| {
+        s.post_messages.push((target_origin, data, true));
+    });
+    Ok(Value::Undefined)
+}
+
+fn post_message_child(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let data = str_arg(rt, args, 0)?;
+    let target_origin = if args.len() > 1 {
+        str_arg(rt, args, 1)?
+    } else {
+        "*".to_string()
+    };
+    with(|s| {
+        s.post_messages.push((target_origin, data, false));
+    });
+    Ok(Value::Undefined)
+}
+
 /// Instala as nativas no objeto `N` (para o prelúdio) e as globais diretas.
+fn get_selection_text(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    let text = with(|s| s.selection_text.clone());
+    Ok(rt.new_string(&text))
+}
+
+fn clear_selection(_: &mut Runtime, _: Value, _: &[Value]) -> R {
+    with(|s| {
+        if !s.selection_text.is_empty() {
+            s.selection_text.clear();
+        }
+        s.selection_cleared = true;
+    });
+    Ok(Value::Undefined)
+}
+
 pub(crate) fn install(rt: &mut Runtime, n: Value) {
     let g = rt.global();
     for (name, f, len) in [
@@ -1013,6 +1227,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("formSerialize", form_serialize, 1),
         ("locHref", loc_href, 0),
         ("navigate", navigate, 2),
+        ("openTab", open_tab, 1),
         ("reload", reload, 0),
         ("setUrl", set_url, 1),
         ("storageGet", storage_get, 2),
@@ -1028,7 +1243,14 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("bodyBytes", body_bytes, 1),
         ("bodyFree", body_free, 1),
         ("randomBytes", random_bytes, 1),
+        ("subtleDigest", subtle_digest, 2),
+        ("subtleHmac", subtle_hmac, 3),
+        ("subtleVerifyHmac", subtle_verify_hmac, 4),
+        ("subtlePbkdf2", subtle_pbkdf2, 5),
+        ("subtleHkdf", subtle_hkdf, 5),
         ("rect", rect, 1),
+        ("hit", hit, 2),
+        ("hits", hits, 2),
         ("viewport", viewport, 0),
         ("setSheetText", set_sheet_text, 2),
         ("log", log, 1),
@@ -1043,9 +1265,20 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("moObserve", crate::mo::observe, 3),
         ("moDisconnect", crate::mo::disconnect, 1),
         ("moTake", crate::mo::take_records, 1),
+        ("attachShadow", attach_shadow, 2),
+        ("iframeSetHtml", iframe_set_html, 2),
+        ("postMessageOpener", post_message_opener, 2),
+        ("postMessageChild", post_message_child, 2),
+        ("pickFile", crate::dom::pick_file, 1),
+        ("mediaPlay", crate::dom::media_play_js, 1),
+        ("getSelectionText", get_selection_text, 0),
+        ("clearSelection", clear_selection, 0),
     ] {
         rt.define_function(n, name, f, len);
     }
+    crate::net::install(rt, n);
+    crate::canvas::install(rt, n);
+    crate::worker::install(rt, n);
     let origin = with(|s| s.time_origin_epoch_ms);
     E::define_value(rt, n, "timeOrigin", Value::Number(origin), false);
 }

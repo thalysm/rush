@@ -20,24 +20,28 @@ mod bits;
 mod brotli;
 #[rustfmt::skip]
 mod brotli_tables;
+pub mod color;
 pub mod face;
 mod glyf;
 mod gsub;
 mod inflate;
 mod kern;
+mod ot;
 mod sfnt;
+pub mod shape;
 mod subset;
 mod var;
 mod woff;
 mod woff2;
 
 pub use brotli::decompress as brotli_decompress;
+pub use color::ColorFont;
 pub use face::{FaceDescriptor, UnicodeRanges};
 pub use gsub::{script_of, Glyph, Gsub, Tag};
 pub use inflate::zlib_decompress;
 pub use kern::Kerning;
-pub use sfnt::Sfnt;
-pub use subset::{glyph_count, subset, CharMap};
+pub use sfnt::{face_count, Sfnt};
+pub use subset::{glyph_count, glyph_count_face, subset, subset_face, CharMap};
 pub use var::{instance, variation_axes, Axis};
 
 /// Tamanho máximo de uma fonte decodificada (proteção de memória).
@@ -99,7 +103,12 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, Error> {
         }
         Format::Woff => woff::decode(data),
         Format::Woff2 => woff2::decode(data),
-        Format::Collection => Err(Error::Unsupported("coleção de fontes")),
+        // Coleção: a primeira face, como fonte avulsa.
+        Format::Collection => {
+            let s = Sfnt::parse_index(data, 0)?;
+            let tables = s.tables.iter().map(|&(t, o, l)| (t, data[o..o + l].to_vec())).collect();
+            Ok(sfnt::build(s.flavor, tables))
+        }
         Format::Unknown => Err(Error::Invalid("formato de fonte desconhecido")),
     }
 }

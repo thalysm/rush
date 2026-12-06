@@ -1,47 +1,59 @@
 //! Rede do Rush.
 //!
-//! HTTP/1.1 via `ureq` (síncrono, sem runtime async) com o TLS nativo do
-//! sistema operacional: SChannel no Windows, Security.framework no macOS e
-//! OpenSSL no Linux. Os certificados são validados pelo repositório de
-//! confiança do próprio sistema, que recebe as atualizações dele. Não há
-//! criptografia própria nem opção para desligar a validação.
+//! Transporte próprio (ver ADR 0012): HTTP/1.1 ([`h1`]) e HTTP/2 ([`h2`],
+//! com HPACK em [`hpack`]) sobre TCP com *happy eyeballs* e o TLS nativo
+//! do sistema operacional (SChannel no Windows, Security.framework no
+//! macOS e OpenSSL no Linux), com ALPN. Os certificados são validados pelo
+//! repositório de confiança do próprio sistema. Não há criptografia própria
+//! nem opção para desligar a validação.
 //!
-//! Por cima do transporte, o que o navegador faz (ver ADR 0012):
+//! Por cima do transporte, o que o navegador faz:
 //!
 //! - o modelo de pedido do padrão Fetch ([`rush_engine::Request`]): método,
 //!   cabeçalhos, corpo, credenciais, redirecionamentos (com a troca de
 //!   método do 301/302/303), `Referer` com a política
 //!   `strict-origin-when-cross-origin` e os `Sec-Fetch-*`;
+//! - corpo em fluxo ([`ResourceLoader::request_streaming`]): os pedaços
+//!   chegam a quem pediu à medida que chegam da rede;
 //! - CORS ([`cors`]): pedidos simples, pré-voo com cache e bloqueio de
 //!   respostas de outra origem sem `Access-Control-Allow-Origin`;
 //! - cookies ([`cookies`]), aplicados a todo pedido e persistidos no perfil;
-//! - cache HTTP ([`cache`]) em memória e em disco, com revalidação;
-//! - no máximo 6 conexões por host, reaproveitadas (keep-alive), com fila
-//!   por prioridade ([`http::Limiter`]).
+//! - cache HTTP ([`cache`]) em memória e em disco, com revalidação,
+//!   `stale-while-revalidate` e intervalos (`Range`) servidos do cache;
+//! - HSTS ([`hsts`]) e o proxy do sistema ([`proxy`]);
+//! - WebSocket ([`ws`]).
 //!
 //! `RUSH_NET_LOG=1` registra cada salto: tempo, espera pela vaga de
-//! conexão, status, bytes e se veio do cache. Valores de cookies nunca vão
-//! para o log.
+//! conexão, status, bytes, protocolo e se veio do cache. Valores de
+//! cookies nunca vão para o log. `RUSH_HTTP2=0` desliga o HTTP/2.
 
 mod cache;
+mod conn;
 mod cookies;
 mod cors;
 mod date;
+mod h1;
+mod h2;
+mod hpack;
+mod hsts;
 mod http;
+mod proxy;
 mod psl;
+mod ws;
 
-use std::collections::HashMap;
+#[cfg(test)]
+mod tests_local;
+
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use rush_engine::{
-    same_origin, CacheMode, Credentials, Destination, RedirectMode, Request, RequestMode, Resource,
-    ResourceLoader, Response, ResponseType,
+    same_origin, BodySink, CacheMode, Credentials, Destination, RedirectMode, Request, RequestMode,
+    Resource, ResourceLoader, Response, ResponseType, SocketEvent, SocketHandle, SocketRequest,
 };
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-use ureq::Agent;
 use url::Url;
 
 pub use cache::CacheStats;
@@ -51,18 +63,25 @@ pub use psl::registrable_domain;
 const MAX_REDIRECTS: usize = 20;
 /// `Accept-Language` do Chrome em português do Brasil.
 const ACCEPT_LANGUAGE: &str = "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7";
-/// O que o `ureq` envia em `Accept-Encoding` (e decodifica sozinho).
+/// Codificações que o transporte decodifica.
 const ACCEPT_ENCODING: &str = "gzip, deflate, br";
 /// Intervalo mínimo entre gravações automáticas dos cookies.
 const COOKIE_SAVE_EVERY: Duration = Duration::from_secs(2);
+/// Corpo acumulado para o cache ao entregar em fluxo (acima disso, não
+/// guarda).
+const STREAM_CACHE_MAX: usize = 4 << 20;
+/// Corpo de redirecionamento lido para reaproveitar a conexão.
+const DRAIN_MAX: u64 = 64 * 1024;
 
-/// User-Agent no formato que os sites esperam, com o nome e a versão do Rush.
+/// User-Agent compatível com desktop moderno (o mesmo exposto no JS em `navigator.userAgent`).
 pub fn user_agent() -> String {
+    let platform = match std::env::consts::OS {
+        "windows" => "Windows NT 10.0; Win64; x64",
+        "macos" => "Macintosh; Intel Mac OS X 10_15_7",
+        _ => "X11; Linux x86_64",
+    };
     format!(
-        "Mozilla/5.0 ({}; {}) Rush/{}",
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        env!("CARGO_PKG_VERSION")
+        "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     )
 }
 
@@ -78,13 +97,17 @@ fn accept_for(d: Destination) -> &'static str {
     }
 }
 
-/// Prazo total de um pedido por destino.
-fn timeout_for(d: Destination) -> Duration {
-    match d {
-        Destination::Document => Duration::from_secs(30),
-        Destination::Fetch => Duration::from_secs(60),
-        _ => Duration::from_secs(12),
-    }
+/// Prazos de um pedido por destino: o total e o de "parado" (nenhum byte
+/// por N s). Parado antes de qualquer byte da resposta, um pedido
+/// idempotente é repetido numa conexão nova (ver [`http`]).
+fn clock_for(d: Destination) -> http::Clock {
+    let (total, stall) = match d {
+        Destination::Document => (30, 10),
+        // `fetch` pode ser uma consulta lenta ou *long polling*.
+        Destination::Fetch => (60, 30),
+        _ => (12, 5),
+    };
+    http::Clock::new(Duration::from_secs(total), Duration::from_secs(stall))
 }
 
 /// Cabeçalhos que o autor não controla (Fetch: "forbidden request-header").
@@ -100,7 +123,12 @@ fn is_redirect(status: u16) -> bool {
 fn site_of(url: &str) -> Option<(String, String)> {
     let u = Url::parse(url).ok()?;
     let host = u.host_str()?;
-    Some((u.scheme().to_string(), psl::registrable_domain(host)))
+    let scheme = match u.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        s => s,
+    };
+    Some((scheme.to_string(), psl::registrable_domain(host)))
 }
 
 /// `Referer` pela política `strict-origin-when-cross-origin`.
@@ -128,15 +156,41 @@ struct Pending {
     cv: Condvar,
 }
 
+/// Opções do carregador.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Oferecer HTTP/2 por ALPN (padrão: sim; `RUSH_HTTP2=0` desliga).
+    pub http2: bool,
+    /// HTTP/2 sem TLS por conhecimento prévio em `http://` (para testes
+    /// locais; RFC 9113, seção 3.3).
+    pub h2c_prior_knowledge: bool,
+    /// Usar o proxy do sistema (padrão: sim).
+    pub system_proxy: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            http2: true,
+            h2c_prior_knowledge: false,
+            system_proxy: true,
+        }
+    }
+}
+
 struct Inner {
-    agent: Agent,
-    limiter: http::Limiter,
+    transport: http::Transport,
     jar: Mutex<cookies::CookieJar>,
     cookie_file: Option<PathBuf>,
-    last_save: Mutex<Instant>,
+    last_save: Mutex<Option<Instant>>,
     cache: cache::HttpCache,
     preflight: cors::PreflightCache,
     inflight: Mutex<HashMap<String, Arc<Pending>>>,
+    hsts: hsts::Hsts,
+    /// Revalidações por trás (`stale-while-revalidate`) em curso.
+    revalidating: Mutex<HashSet<String>>,
+    /// A si mesmo, para as threads de revalidação.
+    me: OnceLock<Weak<Inner>>,
     log: bool,
 }
 
@@ -156,33 +210,24 @@ impl Default for NetLoader {
 impl NetLoader {
     /// Sem perfil: cookies e cache só em memória.
     pub fn new() -> Self {
-        Self::build(None)
+        Self::with_options(None, Options::default())
     }
 
-    /// Com perfil em `dir`: `Cookies.txt` e a pasta `Cache`.
+    /// Com perfil em `dir`: `Cookies.txt`, `HSTS.txt` e a pasta `Cache`.
     pub fn with_profile(dir: impl Into<PathBuf>) -> Self {
-        Self::build(Some(dir.into()))
+        Self::with_options(Some(dir.into()), Options::default())
     }
 
-    fn build(profile: Option<PathBuf>) -> Self {
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::NativeTls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .build();
-        let agent: Agent = Agent::config_builder()
-            .tls_config(tls)
-            .user_agent(user_agent())
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .max_redirects(0)
-            // Conexões vivas: as 6 por host e até 64 no total, por 90 s (o
-            // padrão do ureq é 3 por host e 15 s, o que fazia cada leva de
-            // imagens abrir conexões e handshakes TLS novos).
-            .max_idle_connections(64)
-            .max_idle_connections_per_host(http::PER_HOST)
-            .max_idle_age(Duration::from_secs(90))
-            .build()
-            .into();
+    pub fn with_options(profile: Option<PathBuf>, opts: Options) -> Self {
+        let log = std::env::var_os("RUSH_NET_LOG").is_some_and(|v| v != "0");
+        let proxy = if opts.system_proxy {
+            proxy::ProxyConfig::from_system(log)
+        } else {
+            proxy::ProxyConfig::default()
+        };
+        let mut transport = http::Transport::new(proxy, log);
+        transport.http2 &= opts.http2;
+        transport.h2c = opts.h2c_prior_knowledge;
         let now = date::now_secs();
         let cookie_file = profile.as_ref().map(|p| p.join("Cookies.txt"));
         let jar = cookie_file
@@ -193,19 +238,21 @@ impl NetLoader {
         if let Some(p) = &profile {
             let _ = std::fs::create_dir_all(p);
         }
-        NetLoader {
-            inner: Arc::new(Inner {
-                agent,
-                limiter: http::Limiter::default(),
-                jar: Mutex::new(jar),
-                cookie_file,
-                last_save: Mutex::new(Instant::now()),
-                cache: cache::HttpCache::new(profile.map(|p| p.join("Cache"))),
-                preflight: cors::PreflightCache::default(),
-                inflight: Mutex::new(HashMap::new()),
-                log: std::env::var_os("RUSH_NET_LOG").is_some_and(|v| v != "0"),
-            }),
-        }
+        let inner = Arc::new(Inner {
+            transport,
+            jar: Mutex::new(jar),
+            cookie_file,
+            last_save: Mutex::new(None),
+            hsts: hsts::Hsts::new(profile.as_ref().map(|p| p.join("HSTS.txt")), now),
+            cache: cache::HttpCache::new(profile.map(|p| p.join("Cache"))),
+            preflight: cors::PreflightCache::default(),
+            inflight: Mutex::new(HashMap::new()),
+            revalidating: Mutex::new(HashSet::new()),
+            me: OnceLock::new(),
+            log,
+        });
+        let _ = inner.me.set(Arc::downgrade(&inner));
+        NetLoader { inner }
     }
 
     /// Grava os cookies no perfil (se mudaram).
@@ -236,6 +283,149 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Linha do log de uma resposta, completada quando o corpo termina.
+struct LogNote {
+    t0: Instant,
+    /// Com `{corpo}` no lugar dos bytes (ou do erro).
+    line: String,
+}
+
+/// Corpo de uma resposta ainda por entregar.
+enum Src {
+    /// Já inteiro (cache, 304 revalidado, redirecionamento manual).
+    Ready(Vec<u8>),
+    /// Da rede, em fluxo; `store` é a entrada a gravar no cache quando o
+    /// corpo terminar.
+    Net {
+        body: http::Body,
+        store: Option<Box<cache::Entry>>,
+        log: Option<LogNote>,
+    },
+}
+
+/// Uma resposta com o corpo por ler.
+struct Fetched {
+    resp: Response,
+    src: Src,
+}
+
+impl Fetched {
+    /// Resposta já inteira.
+    fn ready(mut resp: Response) -> Fetched {
+        let b = std::mem::take(&mut resp.body);
+        Fetched {
+            resp,
+            src: Src::Ready(b),
+        }
+    }
+
+    /// Lê o corpo inteiro.
+    fn into_response(self, inner: &Inner) -> Result<Response, String> {
+        let mut resp = self.resp;
+        match self.src {
+            Src::Ready(b) => resp.body = b,
+            Src::Net {
+                mut body,
+                store,
+                log,
+            } => {
+                let r = body.read_all();
+                inner.log_body(log, &r.as_ref().map(Vec::len).map_err(String::clone));
+                resp.body = r?;
+                if let Some(mut e) = store {
+                    e.body = resp.body.clone();
+                    inner.cache.store(*e);
+                }
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Entrega o cabeçalho e os pedaços a `sink` à medida que chegam.
+    fn stream(self, inner: &Inner, sink: &mut dyn BodySink) -> Result<(), String> {
+        let resp = self.resp;
+        match self.src {
+            Src::Ready(b) => {
+                if sink.head(&resp) && !b.is_empty() {
+                    sink.data(&b);
+                }
+                Ok(())
+            }
+            Src::Net {
+                mut body,
+                mut store,
+                log,
+            } => {
+                if !sink.head(&resp) {
+                    inner.log_body(log, &Err("cancelado".into()));
+                    return Ok(());
+                }
+                let mut acc = Vec::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match body.read_chunk(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if store.is_some() {
+                                if acc.len() + n > STREAM_CACHE_MAX {
+                                    store = None;
+                                    acc = Vec::new();
+                                } else {
+                                    acc.extend_from_slice(&buf[..n]);
+                                }
+                            }
+                            if !sink.data(&buf[..n]) {
+                                // Cancelado: a conexão HTTP/1.1 fecha com o
+                                // corpo; no HTTP/2 o fluxo leva RST_STREAM.
+                                inner.log_body(log, &Err("cancelado".into()));
+                                return Ok(());
+                            }
+                        }
+                        Err(e) => {
+                            inner.log_body(log, &Err(e.clone()));
+                            return Err(e);
+                        }
+                    }
+                }
+                inner.log_body(log, &Ok(body.bytes as usize));
+                if let Some(mut e) = store {
+                    e.body = acc;
+                    inner.cache.store(*e);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Descarta o corpo (redirecionamentos, pré-voos, 304); lê um pouco
+    /// para a conexão HTTP/1.1 poder voltar ao grupo.
+    fn discard(self, inner: &Inner) {
+        if let Src::Net { mut body, log, .. } = self.src {
+            let mut buf = vec![0u8; 16 * 1024];
+            let mut r = Ok(0);
+            while body.bytes < DRAIN_MAX {
+                match body.read_chunk(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => r = Ok(body.bytes as usize),
+                    Err(e) => {
+                        r = Err(e);
+                        break;
+                    }
+                }
+            }
+            inner.log_body(log, &r);
+        }
+    }
+}
+
+/// O que [`Inner::send`] devolve: a resposta em fluxo e os tempos do
+/// pedido e da resposta (para a idade no cache).
+struct Sent {
+    fetched: Fetched,
+    request_time: i64,
+    response_time: i64,
+}
+
 impl Inner {
     fn jar(&self) -> std::sync::MutexGuard<'_, cookies::CookieJar> {
         self.jar.lock().unwrap_or_else(|e| e.into_inner())
@@ -255,7 +445,7 @@ impl Inner {
         if let Err(e) = write_atomic(file, &text) {
             eprintln!("[rede] não foi possível gravar os cookies: {e}");
         }
-        *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 
     /// Grava os cookies se mudaram e já faz um tempo desde a última vez.
@@ -266,7 +456,7 @@ impl Inner {
         let due = self
             .last_save
             .lock()
-            .map_or(true, |t| t.elapsed() >= COOKIE_SAVE_EVERY);
+            .map_or(true, |t| t.map_or(true, |prev| prev.elapsed() >= COOKIE_SAVE_EVERY));
         if due {
             self.save_cookies();
         }
@@ -276,6 +466,21 @@ impl Inner {
         if self.log {
             eprintln!("{msg}");
         }
+    }
+
+    fn log_body(&self, note: Option<LogNote>, r: &Result<usize, String>) {
+        let Some(n) = note else {
+            return;
+        };
+        let what = match r {
+            Ok(b) => format!("{b}B"),
+            Err(e) => format!("corpo: {e}"),
+        };
+        eprintln!(
+            "[rede] {:>5} ms  {}",
+            n.t0.elapsed().as_millis(),
+            n.line.replace("{corpo}", &what)
+        );
     }
 
     /// Contexto dos cookies de um pedido.
@@ -302,6 +507,24 @@ impl Inner {
                 .as_deref()
                 .map_or(true, |o| same_origin(o, &req.url)),
             Credentials::Include => true,
+        }
+    }
+
+    /// Guarda os `Set-Cookie` de uma resposta.
+    fn take_cookies(&self, req: &Request, url: &Url, headers: &[(String, String)]) {
+        let ctx = self.cookie_context(req);
+        let now = date::now_secs();
+        let mut any = false;
+        {
+            let mut jar = self.jar();
+            for (k, v) in headers {
+                if k == "set-cookie" {
+                    any |= jar.set(url, v, ctx, now);
+                }
+            }
+        }
+        if any {
+            self.maybe_save_cookies();
         }
     }
 
@@ -333,14 +556,21 @@ impl Inner {
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
         let has = |h: &[(String, String)], n: &str| h.iter().any(|(k, _)| k == n);
+        h.push(("user-agent".into(), user_agent()));
         if !has(&h, "accept") {
             h.push(("accept".into(), accept_for(cur.destination).into()));
         }
         if !has(&h, "accept-language") {
             h.push(("accept-language".into(), ACCEPT_LANGUAGE.into()));
         }
-        // O `ureq` decodifica gzip e br; `deflate` é decodificado em `http::send`.
-        h.push(("accept-encoding".into(), ACCEPT_ENCODING.into()));
+        // Intervalos de bytes valem sobre o corpo sem compressão (como o
+        // Chrome faz com mídia).
+        let enc = if has(&h, "range") {
+            "identity"
+        } else {
+            ACCEPT_ENCODING
+        };
+        h.push(("accept-encoding".into(), enc.into()));
         let unsafe_method = cur.method != "GET" && cur.method != "HEAD";
         if !origin_hdr.is_empty() && ((cur.mode == RequestMode::Cors && tainted) || unsafe_method) {
             h.push(("origin".into(), origin_hdr.into()));
@@ -385,18 +615,28 @@ impl Inner {
         }
     }
 
-    /// Main fetch: redirecionamentos, CORS e tipo da resposta.
-    fn http_fetch(&self, req: &Request) -> Result<Response, String> {
+    /// Troca `http://` por `https://` para hosts HSTS.
+    fn hsts_upgrade(&self, url: &str) -> Option<String> {
+        let up = self.hsts.upgrade(url, date::now_secs())?;
+        self.log(&format!("[rede] HSTS: {url} -> {up}"));
+        Some(up)
+    }
+
+    /// Main fetch: HSTS, redirecionamentos, CORS e tipo da resposta.
+    fn http_fetch(&self, req: &Request, streaming: bool) -> Result<Fetched, String> {
         let origin = req.origin.clone();
         let cross_now = |u: &str| origin.as_deref().is_some_and(|o| !same_origin(o, u));
-        if req.mode == RequestMode::SameOrigin && cross_now(&req.url) {
+        let mut cur = req.clone();
+        if let Some(up) = self.hsts_upgrade(&cur.url) {
+            cur.url = up;
+        }
+        if req.mode == RequestMode::SameOrigin && cross_now(&cur.url) {
             return Err(format!(
                 "pedido same-origin para outra origem bloqueado: {}",
                 req.url
             ));
         }
         let credentials = req.credentials == Credentials::Include;
-        let mut cur = req.clone();
         let mut redirected = false;
         let mut tainted = false;
         let mut tainted_origin = false;
@@ -413,44 +653,47 @@ impl Inner {
             if cors && cors::needs_preflight(&cur) {
                 self.preflight(&cur, &origin_hdr, credentials)?;
             }
-            let resp = self.fetch_hop(&cur, &origin_hdr, tainted)?;
+            let fetched = self.fetch_hop(&cur, &origin_hdr, tainted, streaming)?;
             if cors {
-                if let Err(e) = cors::check(&resp.headers, &origin_hdr, credentials) {
+                if let Err(e) = cors::check(&fetched.resp.headers, &origin_hdr, credentials) {
+                    fetched.discard(self);
                     return Err(self.cors_blocked(req, &e));
                 }
             }
-            let location = if is_redirect(resp.status) {
-                resp.header("location")
+            let location = if is_redirect(fetched.resp.status) {
+                fetched.resp.header("location")
             } else {
                 None
             };
             let Some(location) = location else {
-                let mut resp = resp;
-                resp.url = cur.url.clone();
-                resp.redirected = redirected;
-                resp.kind = if !tainted {
+                let mut f = fetched;
+                f.resp.url = cur.url.clone();
+                f.resp.redirected = redirected;
+                f.resp.kind = if !tainted {
                     ResponseType::Basic
                 } else if cur.mode == RequestMode::Cors {
-                    resp.headers = cors::filter_exposed(&resp.headers, credentials);
+                    f.resp.headers = cors::filter_exposed(&f.resp.headers, credentials);
                     ResponseType::Cors
                 } else {
                     // O corpo fica (o motor usa imagens/CSS de outra
                     // origem); quem entrega ao JS esconde tudo.
                     ResponseType::Opaque
                 };
-                return Ok(resp);
+                return Ok(f);
             };
+            let status = fetched.resp.status;
+            fetched.discard(self);
             match cur.redirect {
                 RedirectMode::Error => {
                     return Err(format!("redirecionamento com redirect=error: {}", cur.url))
                 }
                 RedirectMode::Manual => {
-                    return Ok(Response {
+                    return Ok(Fetched::ready(Response {
                         url: cur.url.clone(),
                         kind: ResponseType::OpaqueRedirect,
                         redirected,
                         ..Response::default()
-                    })
+                    }))
                 }
                 RedirectMode::Follow => {}
             }
@@ -466,7 +709,10 @@ impl Inner {
             if cors && (!next.username().is_empty() || next.password().is_some()) {
                 return Err("redirecionamento CORS para URL com credenciais".into());
             }
-            let next = next.to_string();
+            let mut next = next.to_string();
+            if let Some(up) = self.hsts_upgrade(&next) {
+                next = up;
+            }
             if !same_origin(&next, &cur.url)
                 && origin.as_deref().is_some_and(|o| !same_origin(o, &cur.url))
             {
@@ -474,8 +720,8 @@ impl Inner {
             }
             // Fetch 4.4, passo 12: 301/302 com POST e 303 (fora GET/HEAD)
             // viram GET sem corpo.
-            if ((resp.status == 301 || resp.status == 302) && cur.method == "POST")
-                || (resp.status == 303 && cur.method != "GET" && cur.method != "HEAD")
+            if ((status == 301 || status == 302) && cur.method == "POST")
+                || (status == 303 && cur.method != "GET" && cur.method != "HEAD")
             {
                 cur.method = "GET".into();
                 cur.body = None;
@@ -517,6 +763,7 @@ impl Inner {
         }
         let url = Url::parse(&req.url).map_err(|e| e.to_string())?;
         let mut h = vec![
+            ("user-agent".to_string(), user_agent()),
             ("accept".to_string(), "*/*".to_string()),
             ("origin".to_string(), origin_hdr.to_string()),
             (
@@ -535,10 +782,54 @@ impl Inner {
             h.push(("sec-fetch-mode".into(), "cors".into()));
             h.push(("sec-fetch-dest".into(), "empty".into()));
         }
-        let raw = self.send(req, &url, "OPTIONS", &h, None, "pré-voo")?;
+        let sent = self.send(req, &url, "OPTIONS", &h, None, "pré-voo")?;
+        let (status, headers) = (sent.fetched.resp.status, sent.fetched.resp.headers.clone());
+        sent.fetched.discard(self);
         self.preflight
-            .record(raw.status, &raw.headers, req, origin_hdr, credentials, now)
+            .record(status, &headers, req, origin_hdr, credentials, now)
             .map_err(|e| self.cors_blocked(req, &e))
+    }
+
+    /// Responde um `Range` simples a partir de uma entrada inteira (200) do
+    /// cache: 206 com o pedaço, ou 416 se o intervalo não cabe.
+    fn range_from_cache(&self, cur: &Request, range: &str, e: &cache::Entry) -> Option<Fetched> {
+        if e.status != 200 {
+            return None;
+        }
+        let len = e.body.len() as u64;
+        let r = cache::byte_range(range, len)?;
+        let mut headers: Vec<(String, String)> = e
+            .headers
+            .iter()
+            .filter(|(k, _)| k != "content-length" && k != "content-range")
+            .cloned()
+            .collect();
+        let (status, body) = match r {
+            Ok((a, b)) => {
+                headers.push(("content-range".into(), format!("bytes {a}-{b}/{len}")));
+                (206, e.body[a as usize..=b as usize].to_vec())
+            }
+            Err(()) => {
+                headers.push(("content-range".into(), format!("bytes */{len}")));
+                (416, Vec::new())
+            }
+        };
+        headers.push(("content-length".into(), body.len().to_string()));
+        self.cache.count_hit();
+        self.log(&format!(
+            "[rede]     0 ms  {status} {}B  cache (intervalo)  {}",
+            body.len(),
+            cur.url
+        ));
+        Some(Fetched::ready(Response {
+            url: e.url.clone(),
+            status,
+            status_text: rush_engine::status_text(status).to_string(),
+            headers,
+            body,
+            from_cache: true,
+            ..Response::default()
+        }))
     }
 
     /// Um salto, passando pelo cache e juntando pedidos iguais em curso.
@@ -547,7 +838,8 @@ impl Inner {
         cur: &Request,
         origin_hdr: &str,
         tainted: bool,
-    ) -> Result<Response, String> {
+        streaming: bool,
+    ) -> Result<Fetched, String> {
         let url = Url::parse(&cur.url).map_err(|e| e.to_string())?;
         let wire = self.wire_headers(cur, &url, origin_hdr, tainted);
         let mut mode = cur.cache;
@@ -567,6 +859,22 @@ impl Inner {
         {
             mode = CacheMode::NoCache;
         }
+        let vary_ok =
+            |e: &cache::Entry| e.vary.iter().all(|(k, v)| Self::vary_value(&wire, k) == *v);
+        // Intervalo: servido de uma entrada inteira e fresca, se houver;
+        // senão vai à rede sem passar pelo cache (206 não é guardado).
+        if let Some(range) = cur.header("range") {
+            if cur.method == "GET" && matches!(mode, CacheMode::Default | CacheMode::ForceCache) {
+                let key = Self::cache_key(cur);
+                let now = date::now_ms();
+                let hit = self.cache.lookup(&key).filter(|e| {
+                    vary_ok(e) && (mode == CacheMode::ForceCache || cache::is_fresh(e, now))
+                });
+                if let Some(f) = hit.and_then(|e| self.range_from_cache(cur, range, &e)) {
+                    return Ok(f);
+                }
+            }
+        }
         let cacheable = cur.method == "GET"
             && mode != CacheMode::NoStore
             && cur.header("authorization").is_none()
@@ -575,7 +883,7 @@ impl Inner {
             let r = self.network(cur, &url, &wire, None, None);
             // Métodos que mudam o recurso invalidam o que o cache tem dele.
             if matches!(cur.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
-                && r.as_ref().is_ok_and(|r| r.status < 400)
+                && r.as_ref().is_ok_and(|r| r.resp.status < 400)
             {
                 let mut get = cur.clone();
                 get.method = "GET".into();
@@ -587,11 +895,7 @@ impl Inner {
         let now = date::now_ms();
         let mut stale = None;
         if mode != CacheMode::Reload {
-            let hit = self
-                .cache
-                .lookup(&key)
-                .filter(|e| e.vary.iter().all(|(k, v)| Self::vary_value(&wire, k) == *v));
-            if let Some(e) = hit {
+            if let Some(e) = self.cache.lookup(&key).filter(|e| vary_ok(e)) {
                 let fresh = cache::is_fresh(&e, now);
                 if fresh && mode == CacheMode::Default
                     || matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached)
@@ -603,7 +907,20 @@ impl Inner {
                         e.body.len(),
                         cur.url
                     ));
-                    return Ok(entry_response(&e));
+                    return Ok(Fetched::ready(entry_response(&e)));
+                }
+                if mode == CacheMode::Default && cache::within_swr(&e, now) {
+                    // stale-while-revalidate (RFC 5861): serve já e
+                    // revalida por trás.
+                    self.cache.count_hit();
+                    self.log(&format!(
+                        "[rede]     0 ms  {} {}B  cache (velho, revalidando)  {}",
+                        e.status,
+                        e.body.len(),
+                        cur.url
+                    ));
+                    self.revalidate_later(cur, &url, &wire, &key, e.clone());
+                    return Ok(Fetched::ready(entry_response(&e)));
                 }
                 stale = Some(e);
             }
@@ -612,8 +929,9 @@ impl Inner {
             return Err(format!("only-if-cached: fora do cache: {}", cur.url));
         }
         // Pedido igual em curso (ex.: a mesma folha pedida pelo motor e
-        // pelo JS): espera a resposta dele em vez de buscar de novo.
-        let coalesce = cur.headers.is_empty() && stale.is_none();
+        // pelo JS): espera a resposta dele em vez de buscar de novo. Quem
+        // recebe em fluxo não entra (nem espera nem é esperado).
+        let coalesce = !streaming && cur.headers.is_empty() && stale.is_none();
         if coalesce {
             let waiting = {
                 let mut m = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
@@ -636,25 +954,72 @@ impl Inner {
                 while g.is_none() {
                     g = p.cv.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
-                return g.clone().unwrap_or_else(|| Err("pedido perdido".into()));
+                return g
+                    .clone()
+                    .unwrap_or_else(|| Err("pedido perdido".into()))
+                    .map(Fetched::ready);
             }
         }
         let r = self.network(cur, &url, &wire, Some(&key), stale);
-        if coalesce {
-            let p = self
-                .inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
-            if let Some(p) = p {
-                *p.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
-                p.cv.notify_all();
-            }
+        if !coalesce {
+            return r;
         }
-        r
+        let full = r.and_then(|f| f.into_response(self));
+        let p = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        if let Some(p) = p {
+            *p.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(full.clone());
+            p.cv.notify_all();
+        }
+        full.map(Fetched::ready)
     }
 
-    /// Vai à rede (condicional se há entrada velha) e atualiza o cache.
+    /// `stale-while-revalidate`: pedido condicional numa thread à parte
+    /// (um por chave de cada vez).
+    fn revalidate_later(
+        &self,
+        cur: &Request,
+        url: &Url,
+        wire: &[(String, String)],
+        key: &str,
+        stale: Arc<cache::Entry>,
+    ) {
+        let Some(me) = self.me.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let fresh_key = self
+            .revalidating
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
+        if !fresh_key {
+            return;
+        }
+        let (cur, url, wire, key2) = (cur.clone(), url.clone(), wire.to_vec(), key.to_string());
+        let spawned = std::thread::Builder::new()
+            .name("rush-swr".into())
+            .spawn(move || {
+                if let Ok(f) = me.network(&cur, &url, &wire, Some(&key2), Some(stale)) {
+                    let _ = f.into_response(&me);
+                }
+                me.revalidating
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key2);
+            });
+        if spawned.is_err() {
+            self.revalidating
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(key);
+        }
+    }
+
+    /// Vai à rede (condicional se há entrada velha) e prepara a gravação
+    /// no cache para quando o corpo terminar.
     fn network(
         &self,
         cur: &Request,
@@ -662,15 +1027,19 @@ impl Inner {
         wire: &[(String, String)],
         key: Option<&str>,
         stale: Option<Arc<cache::Entry>>,
-    ) -> Result<Response, String> {
+    ) -> Result<Fetched, String> {
         let mut headers = wire.to_vec();
         if let Some(e) = &stale {
             headers.extend(cache::validators(e));
         }
-        let raw = self.send(cur, url, &cur.method, &headers, cur.body.as_deref(), "")?;
-        if let (Some(e), 304) = (&stale, raw.status) {
+        let sent = self.send(cur, url, &cur.method, &headers, cur.body.as_deref(), "")?;
+        let (request_time, response_time) = (sent.request_time, sent.response_time);
+        let mut fetched = sent.fetched;
+        if let (Some(e), 304) = (&stale, fetched.resp.status) {
+            let fresh_headers = std::mem::take(&mut fetched.resp.headers);
+            fetched.discard(self);
             let mut updated = (**e).clone();
-            for (k, v) in &raw.headers {
+            for (k, v) in &fresh_headers {
                 if cache::keep_header(k)
                     && !matches!(k.as_str(), "content-length" | "content-encoding")
                 {
@@ -678,58 +1047,60 @@ impl Inner {
                     updated.headers.push((k.clone(), v.clone()));
                 }
             }
-            updated.request_time = raw.request_time;
-            updated.response_time = raw.response_time;
+            updated.request_time = request_time;
+            updated.response_time = response_time;
             let e = self.cache.store(updated);
             self.cache.count_revalidated();
-            return Ok(entry_response(&e));
+            return Ok(Fetched::ready(entry_response(&e)));
         }
-        let resp = Response {
-            url: cur.url.clone(),
-            status: raw.status,
-            status_text: raw.status_text,
-            headers: raw.headers,
-            body: raw.body,
-            ..Response::default()
+        let Some(key) = key else {
+            return Ok(fetched);
         };
-        if let Some(key) = key {
-            self.cache.count_miss();
-            if cache::storable(resp.status, &resp.headers, raw.response_time) {
-                let vary: Vec<(String, String)> = resp
-                    .header("vary")
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(|v| v.trim().to_ascii_lowercase())
-                    .filter(|v| !v.is_empty())
-                    .map(|v| {
-                        let val = Self::vary_value(wire, &v);
-                        (v, val)
-                    })
-                    .collect();
-                self.cache.store(cache::Entry {
-                    key: key.to_string(),
-                    url: cur.url.clone(),
-                    status: resp.status,
-                    headers: resp
-                        .headers
-                        .iter()
-                        .filter(|(k, _)| cache::keep_header(k))
-                        .cloned()
-                        .collect(),
-                    vary,
-                    request_time: raw.request_time,
-                    response_time: raw.response_time,
-                    body: resp.body.clone(),
-                });
-            } else if stale.is_some() {
-                self.cache.remove(key);
+        self.cache.count_miss();
+        let resp = &fetched.resp;
+        if cache::storable(resp.status, &resp.headers, response_time) {
+            let vary: Vec<(String, String)> = resp
+                .header("vary")
+                .unwrap_or_default()
+                .split(',')
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    let val = Self::vary_value(wire, &v);
+                    (v, val)
+                })
+                .collect();
+            let entry = cache::Entry {
+                key: key.to_string(),
+                url: cur.url.clone(),
+                status: resp.status,
+                headers: resp
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| cache::keep_header(k))
+                    .cloned()
+                    .collect(),
+                vary,
+                request_time,
+                response_time,
+                body: Vec::new(),
+            };
+            match &mut fetched.src {
+                Src::Net { store, .. } => *store = Some(Box::new(entry)),
+                Src::Ready(b) => {
+                    let mut entry = entry;
+                    entry.body = b.clone();
+                    self.cache.store(entry);
+                }
             }
+        } else if stale.is_some() {
+            self.cache.remove(key);
         }
-        Ok(resp)
+        Ok(fetched)
     }
 
-    /// Envia pelo transporte, respeitando o limite por host; guarda os
-    /// cookies da resposta e registra no log.
+    /// Envia pelo transporte; guarda os cookies e o HSTS da resposta e
+    /// prepara a linha do log (escrita quando o corpo terminar).
     fn send(
         &self,
         cur: &Request,
@@ -738,70 +1109,165 @@ impl Inner {
         headers: &[(String, String)],
         body: Option<&[u8]>,
         tag: &str,
-    ) -> Result<http::Raw, String> {
-        let host = format!(
-            "{}:{}",
-            url.host_str().unwrap_or(""),
-            url.port_or_known_default().unwrap_or(0)
-        );
-        let permit = self.limiter.acquire(&host, cur.destination.priority());
-        let waited = permit.waited;
+    ) -> Result<Sent, String> {
         let t0 = Instant::now();
-        let r = http::send(
-            &self.agent,
+        let hop = http::Hop {
             method,
-            url.as_str(),
+            url,
             headers,
             body,
-            timeout_for(cur.destination),
-        );
-        drop(permit);
-        if self.log {
-            let what = match &r {
-                Ok(raw) => format!("{} {}B", raw.status, raw.body.len()),
-                Err(e) => format!("erro: {e}"),
-            };
-            let wait = if waited.as_millis() > 0 {
-                format!("  espera {} ms", waited.as_millis())
+            priority: cur.destination.priority(),
+            clock: clock_for(cur.destination),
+        };
+        let method_s = if method == "GET" {
+            String::new()
+        } else {
+            format!("{method} ")
+        };
+        let raw = match self.transport.send(&hop) {
+            Ok(raw) => raw,
+            Err(e) => {
+                if self.log {
+                    eprintln!(
+                        "[rede] {:>5} ms  erro: {e}  {method_s}{url}",
+                        t0.elapsed().as_millis()
+                    );
+                }
+                return Err(e);
+            }
+        };
+        if method != "OPTIONS" && Self::uses_cookies(cur) {
+            self.take_cookies(cur, url, &raw.headers);
+        }
+        if let Some((_, v)) = raw
+            .headers
+            .iter()
+            .find(|(k, _)| k == "strict-transport-security")
+        {
+            self.hsts.observe(url, v, date::now_secs());
+        }
+        let log = self.log.then(|| {
+            let wait = if raw.waited.as_millis() > 0 {
+                format!("  espera {} ms", raw.waited.as_millis())
             } else {
                 String::new()
-            };
-            let method = if method == "GET" {
-                String::new()
-            } else {
-                format!("{method} ")
             };
             let conditional = headers
                 .iter()
                 .any(|(k, _)| k == "if-none-match" || k == "if-modified-since");
-            let note = match (tag.is_empty(), conditional) {
+            let mut note = match (tag.is_empty(), conditional) {
                 (false, _) => format!("  ({tag})"),
                 (true, true) => "  (condicional)".to_string(),
                 (true, false) => String::new(),
             };
-            eprintln!(
-                "[rede] {:>5} ms  {what}{wait}  {method}{url}{note}",
-                t0.elapsed().as_millis()
-            );
+            let retries = if raw.retries > 0 {
+                format!(", repetido {}x", raw.retries)
+            } else {
+                String::new()
+            };
+            note.push_str(&format!(
+                "  [{}{}{retries}]",
+                raw.proto,
+                if raw.reused { "" } else { " nova" },
+            ));
+            LogNote {
+                t0,
+                line: format!("{} {{corpo}}{wait}  {method_s}{url}{note}", raw.status),
+            }
+        });
+        let resp = Response {
+            url: cur.url.clone(),
+            status: raw.status,
+            status_text: raw.status_text,
+            headers: raw.headers,
+            ..Response::default()
+        };
+        Ok(Sent {
+            fetched: Fetched {
+                resp,
+                src: Src::Net {
+                    body: raw.body,
+                    store: None,
+                    log,
+                },
+            },
+            request_time: raw.request_time,
+            response_time: raw.response_time,
+        })
+    }
+
+    /// Abre o WebSocket (numa thread própria): conexão HTTP/1.1 exclusiva,
+    /// aperto de mão com `Origin` e cookies, e depois o laço do socket.
+    fn socket_thread(
+        &self,
+        sock: Arc<ws::Socket>,
+        url: Url,
+        req: SocketRequest,
+        mut on_event: Box<dyn FnMut(SocketEvent) + Send>,
+    ) {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(30);
+        let mut http_url = url.clone();
+        let _ = http_url.set_scheme(if url.scheme() == "wss" {
+            "https"
+        } else {
+            "http"
+        });
+        let conn = match self.transport.dial_h1(&url, deadline) {
+            Ok(c) => c,
+            Err(e) => {
+                self.log(&format!("[rede] WebSocket {url}: {e}"));
+                return sock.fail(&e.to_string(), &mut *on_event);
+            }
+        };
+        // Para os cookies, o aperto de mão é um pedido de outra origem com
+        // credenciais (as regras de SameSite valem como num `fetch`).
+        let as_req = Request {
+            url: http_url.to_string(),
+            origin: req.origin.clone(),
+            destination: Destination::Fetch,
+            mode: RequestMode::Cors,
+            credentials: Credentials::Include,
+            ..Request::get(http_url.as_str())
+        };
+        let mut headers = vec![
+            ("User-Agent".to_string(), user_agent()),
+            ("Accept-Language".to_string(), ACCEPT_LANGUAGE.to_string()),
+        ];
+        if let Some(o) = &req.origin {
+            headers.push(("Origin".into(), o.clone()));
         }
-        let raw = r?;
-        if method != "OPTIONS" && Self::uses_cookies(cur) {
-            let ctx = self.cookie_context(cur);
-            let now = date::now_secs();
-            let mut any = false;
-            {
-                let mut jar = self.jar();
-                for (k, v) in &raw.headers {
-                    if k == "set-cookie" {
-                        any |= jar.set(url, v, ctx, now);
+        let ctx = self.cookie_context(&as_req);
+        if let Some(c) = self.jar().get(&http_url, ctx, date::now_secs()) {
+            headers.push(("Cookie".into(), c));
+        }
+        match ws::handshake(
+            conn,
+            &http::authority(&url),
+            &http::path_of(&url),
+            &req.protocols,
+            &headers,
+            deadline,
+        ) {
+            Ok(o) => {
+                self.take_cookies(&as_req, &http_url, &o.head.headers);
+                self.log(&format!(
+                    "[rede] {:>5} ms  101 WebSocket aberto{}  {url}",
+                    t0.elapsed().as_millis(),
+                    if o.deflate.is_some() {
+                        " (deflate)"
+                    } else {
+                        ""
                     }
-                }
+                ));
+                sock.run(o, on_event);
+                self.log(&format!("[rede] WebSocket fechado  {url}"));
             }
-            if any {
-                self.maybe_save_cookies();
+            Err(e) => {
+                self.log(&format!("[rede] WebSocket {url}: {e}"));
+                sock.fail(&e, &mut *on_event);
             }
         }
-        Ok(raw)
     }
 }
 
@@ -902,6 +1368,21 @@ fn directory_listing(path: &std::path::Path) -> String {
     html
 }
 
+/// Resolve `href` relativo a `base` sem rede nem estado: o mesmo que
+/// `NetLoader::resolve`, para quem não tem um `NetLoader` (o processo de
+/// página, que não acessa a rede; ADR 0005).
+pub fn resolve_url(base: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.starts_with("javascript:") || href.starts_with("mailto:") || href.starts_with("tel:") {
+        return None;
+    }
+    let joined = match Url::parse(base) {
+        Ok(b) => b.join(href).ok()?,
+        Err(_) => Url::parse(href).ok()?,
+    };
+    Some(joined.to_string())
+}
+
 impl ResourceLoader for NetLoader {
     fn fetch(&self, url: &str) -> Result<Resource, String> {
         let mut r = Request::get(url);
@@ -917,25 +1398,56 @@ impl ResourceLoader for NetLoader {
     fn request(&self, req: &Request) -> Result<Response, String> {
         let parsed = Url::parse(&req.url).map_err(|e| format!("URL inválida: {e}"))?;
         match parsed.scheme() {
-            "http" | "https" => self.inner.http_fetch(req),
+            "http" | "https" => self
+                .inner
+                .http_fetch(req, false)?
+                .into_response(&self.inner),
             "file" => file(&parsed).map(Response::from_resource),
             other => Err(format!("esquema não suportado: {other}")),
         }
     }
 
-    fn resolve(&self, base: &str, href: &str) -> Option<String> {
-        let href = href.trim();
-        if href.starts_with("javascript:")
-            || href.starts_with("mailto:")
-            || href.starts_with("tel:")
-        {
-            return None;
+    fn request_streaming(&self, req: &Request, sink: &mut dyn BodySink) -> Result<(), String> {
+        let parsed = Url::parse(&req.url).map_err(|e| format!("URL inválida: {e}"))?;
+        match parsed.scheme() {
+            "http" | "https" => self.inner.http_fetch(req, true)?.stream(&self.inner, sink),
+            _ => {
+                let mut r = self.request(req)?;
+                let body = std::mem::take(&mut r.body);
+                if sink.head(&r) && !body.is_empty() {
+                    sink.data(&body);
+                }
+                Ok(())
+            }
         }
-        let joined = match Url::parse(base) {
-            Ok(b) => b.join(href).ok()?,
-            Err(_) => Url::parse(href).ok()?,
-        };
-        Some(joined.to_string())
+    }
+
+    fn open_socket(
+        &self,
+        req: &SocketRequest,
+        on_event: Box<dyn FnMut(SocketEvent) + Send>,
+    ) -> Result<Arc<dyn SocketHandle>, String> {
+        let mut url = Url::parse(&req.url).map_err(|e| format!("URL inválida: {e}"))?;
+        if !matches!(url.scheme(), "ws" | "wss") {
+            return Err(format!("esquema não suportado: {}", url.scheme()));
+        }
+        if url.fragment().is_some() {
+            return Err("URL de WebSocket com fragmento".into());
+        }
+        if let Some(up) = self.inner.hsts_upgrade(url.as_str()) {
+            url = Url::parse(&up).map_err(|e| e.to_string())?;
+        }
+        let sock = ws::Socket::new();
+        let (inner, s, req) = (self.inner.clone(), sock.clone(), req.clone());
+        std::thread::Builder::new()
+            .name("rush-ws".into())
+            .spawn(move || inner.socket_thread(s, url, req, on_event))
+            .map_err(|e| e.to_string())?;
+        Ok(sock)
+    }
+
+    fn resolve(&self, base: &str, href: &str) -> Option<String> {
+        resolve_url(base, href)
     }
 
     fn document_cookie(&self, url: &str) -> Option<String> {

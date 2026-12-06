@@ -76,6 +76,9 @@ pub struct CacheControl {
     pub no_cache: bool,
     pub max_age: Option<i64>,
     pub immutable: bool,
+    /// `stale-while-revalidate` (s): por quanto tempo depois de vencer a
+    /// entrada ainda pode ser servida enquanto é revalidada por trás.
+    pub swr: Option<i64>,
 }
 
 impl CacheControl {
@@ -97,6 +100,9 @@ impl CacheControl {
                         }
                     }
                     "immutable" => cc.immutable = true,
+                    "stale-while-revalidate" => {
+                        cc.swr = val.and_then(|v| v.parse::<i64>().ok()).map(|n| n.max(0));
+                    }
                     _ => {}
                 }
             }
@@ -174,6 +180,52 @@ pub fn is_fresh(e: &Entry, now: i64) -> bool {
     !cc.no_cache && current_age(e, now) < freshness_lifetime(e.status, &e.headers, e.response_time)
 }
 
+/// Vencida, mas dentro da janela de `stale-while-revalidate`: pode ser
+/// servida já e revalidada por trás (RFC 5861).
+pub fn within_swr(e: &Entry, now: i64) -> bool {
+    let cc = CacheControl::of(&e.headers);
+    let Some(swr) = cc.swr else {
+        return false;
+    };
+    if cc.no_cache {
+        return false;
+    }
+    let life = freshness_lifetime(e.status, &e.headers, e.response_time);
+    let age = current_age(e, now);
+    age >= life && age < life + swr.saturating_mul(1000)
+}
+
+/// Um intervalo `Range: bytes=a-b` (só um; `a-`, `-n` também) sobre um
+/// corpo de `len` bytes. `None`: não é um intervalo simples que se saiba
+/// atender; `Some(Err)`: fora do corpo (416).
+pub fn byte_range(spec: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
+    let s = spec.trim().strip_prefix("bytes=")?.trim();
+    if s.contains(',') {
+        return None;
+    }
+    let (a, b) = s.split_once('-')?;
+    let (a, b) = (a.trim(), b.trim());
+    let r = if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        if n == 0 || len == 0 {
+            return Some(Err(()));
+        }
+        (len.saturating_sub(n), len - 1)
+    } else {
+        let start: u64 = a.parse().ok()?;
+        let end = if b.is_empty() {
+            len.saturating_sub(1)
+        } else {
+            b.parse::<u64>().ok()?.min(len.saturating_sub(1))
+        };
+        if start >= len || end < start {
+            return Some(Err(()));
+        }
+        (start, end)
+    };
+    Some(Ok(r))
+}
+
 /// Tem validador para um pedido condicional?
 pub fn validators(e: &Entry) -> Vec<(String, String)> {
     let mut v = Vec::new();
@@ -202,8 +254,10 @@ pub fn storable(status: u16, headers: &[(String, String)], response_time: i64) -
     if !explicit && !heuristically_cacheable(status) {
         return false;
     }
-    // Sem validade nem validador, a entrada nunca seria usada.
+    // Sem validade, janela de `stale-while-revalidate` nem validador, a
+    // entrada nunca seria usada.
     freshness_lifetime(status, headers, response_time) > 0
+        || cc.swr.is_some_and(|s| s > 0)
         || header(headers, "etag").is_some()
         || header(headers, "last-modified").is_some()
 }
@@ -662,6 +716,38 @@ mod tests {
         }
         assert!(c.stats().disk_bytes <= 10_000);
         assert!(c.lookup("k").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_cache_cap_is_256mb_and_evicts_lru_oldest() {
+        assert_eq!(DISK_LIMIT, 256 << 20);
+        let dir = std::env::temp_dir().join(format!("rush-cache-lru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let entry = |k: &str, n: usize| Entry {
+            key: k.to_string(),
+            url: format!("https://a.com/{k}"),
+            status: 200,
+            headers: h(&[("cache-control", "max-age=60")]),
+            vary: Vec::new(),
+            request_time: 1,
+            response_time: 2,
+            body: vec![3u8; n],
+        };
+        let c = HttpCache::with_limits(Some(dir.clone()), 64, 5_000);
+        c.store(entry("first", 1_800));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        c.store(entry("second", 1_800));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Touch "first" so "second" becomes the least recently used entry.
+        assert!(c.lookup("first").is_some());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        c.store(entry("third", 1_800));
+        let s = c.stats();
+        assert!(s.disk_bytes <= 5_000, "{s:?}");
+        assert!(c.lookup("first").is_some(), "recently used entry kept");
+        assert!(c.lookup("second").is_none(), "oldest LRU entry evicted");
+        assert!(c.lookup("third").is_some(), "newest entry kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

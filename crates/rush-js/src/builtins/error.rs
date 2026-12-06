@@ -31,7 +31,7 @@ pub(crate) fn init(rt: &mut Runtime) {
     for name in kinds {
         let p = new_plain(rt, Some(ep));
         let c = constructor(rt, name, error_ctor, 1, p);
-        rt.heap.obj_mut(c).proto = Some(ec);
+        rt.heap.obj_mut(c).set_proto(Some(ec));
         let nv = rt.str_value(name);
         hidden(rt, p, "name", nv);
         let e = Value::String(rt.atoms.empty);
@@ -50,7 +50,7 @@ pub(crate) fn init(rt: &mut Runtime) {
     // AggregateError(errors, message, options).
     let p = new_plain(rt, Some(ep));
     let c = constructor(rt, "AggregateError", aggregate_error_ctor, 2, p);
-    rt.heap.obj_mut(c).proto = Some(ec);
+    rt.heap.obj_mut(c).set_proto(Some(ec));
     let nv = rt.str_value("AggregateError");
     hidden(rt, p, "name", nv);
     let e = Value::String(rt.atoms.empty);

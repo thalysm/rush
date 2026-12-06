@@ -101,6 +101,8 @@ pub struct Document {
     free: Vec<NodeId>,
     /// Contador de mutações (ver [`Document::epoch`]).
     epoch: u64,
+    /// Shadow roots anexados por host (`Element -> DocumentFragment`).
+    shadows: std::collections::HashMap<NodeId, NodeId>,
 }
 
 impl Node {
@@ -129,6 +131,7 @@ impl Document {
             quirks: false,
             free: Vec::new(),
             epoch: 0,
+            shadows: std::collections::HashMap::new(),
         }
     }
 
@@ -351,9 +354,29 @@ impl Document {
         let mut stack = vec![id];
         while let Some(n) = stack.pop() {
             stack.extend(self.children(n));
+            if let Some(sr) = self.shadows.remove(&n) {
+                stack.push(sr);
+            }
             self.nodes[n.index()] = Node::new(NodeData::Comment("".into()));
             self.free.push(n);
         }
+    }
+
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        self.shadows.get(&host).copied()
+    }
+
+    pub fn set_shadow_root(&mut self, host: NodeId, root: NodeId) {
+        self.shadows.insert(host, root);
+        self.epoch += 1;
+    }
+
+    pub fn has_shadows(&self) -> bool {
+        !self.shadows.is_empty()
+    }
+
+    pub fn shadows(&self) -> &std::collections::HashMap<NodeId, NodeId> {
+        &self.shadows
     }
 
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {

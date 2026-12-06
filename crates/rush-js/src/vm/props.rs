@@ -38,6 +38,10 @@ impl PropDesc {
     pub(crate) fn is_accessor(&self) -> bool {
         self.get.is_some() || self.set.is_some()
     }
+
+    pub(crate) fn is_data(&self) -> bool {
+        self.value.is_some() || self.writable.is_some()
+    }
 }
 
 /// Propriedade própria lida: valor (ou par get/set) e atributos.
@@ -59,7 +63,7 @@ pub(crate) fn get_data_quiet(rt: &Runtime, o: ObjRef, key: Key) -> Option<Value>
             }
             return Some(rt.heap.read_loc(c, loc));
         }
-        cur = rt.heap.obj(c).proto;
+        cur = rt.heap.obj(c).proto();
         n += 1;
         if n > 1000 {
             break;
@@ -176,8 +180,8 @@ impl Runtime {
         let ob = self.heap.obj(o);
         match &ob.kind {
             ObjKind::Array if key == self.atoms.length => {
-                let w = if ob.elems_frozen { 0 } else { WRITABLE };
-                Some(OwnProp::Data(Value::Number(ob.elements.len() as f64), w))
+                let w = if ob.elems_frozen() { 0 } else { WRITABLE };
+                Some(OwnProp::Data(Value::Number(ob.elements().len() as f64), w))
             }
             ObjKind::String(s) => {
                 let js = self.heap.str(*s);
@@ -271,7 +275,7 @@ impl Runtime {
                 }
                 return Ok(v);
             }
-            match self.heap.obj(cur).proto {
+            match self.heap.obj(cur).proto() {
                 Some(p) => cur = p,
                 None => return Ok(Value::Undefined),
             }
@@ -297,10 +301,10 @@ impl Runtime {
         match v {
             Value::Object(o) => self.get_from(o, key, v),
             Value::String(s) => {
-                let js = self.heap.str(s);
                 if key == self.atoms.length {
-                    return Ok(Value::Number(js.len() as f64));
+                    return Ok(Value::Number(self.heap.str_len(s) as f64));
                 }
+                let js = self.heap.str(s);
                 if let Key::Index(i) = key {
                     if (i as usize) < js.len() {
                         let c = js.at(i as usize);
@@ -392,7 +396,7 @@ impl Runtime {
                 if ob.shape == DICT_SHAPE {
                     return None;
                 }
-                let p = ob.proto?;
+                let p = ob.proto()?;
                 let pb = self.heap.obj(p);
                 if matches!(pb.kind, ObjKind::Array | ObjKind::String(_)) {
                     return None;
@@ -427,35 +431,37 @@ impl Runtime {
         let ob = self.heap.obj(o);
         if ic.holder == u32::MAX {
             if ic.shape == DICT_SHAPE {
-                let d = ob.dict.as_ref()?;
+                let d = ob.dict()?;
                 let e = d.entries.get(ic.slot as usize)?;
-                if e.live && e.key == key && e.attrs & ACCESSOR == 0 && !e.value.is_empty() {
-                    return Some(e.value);
+                let v = e.value();
+                if e.live() && e.key() == key && e.attrs() & ACCESSOR == 0 && !v.is_empty() {
+                    return Some(v);
                 }
                 return None;
             }
             if ob.shape != ic.shape {
                 return None;
             }
-            let v = *ob.slots.get(ic.slot as usize)?;
+            let v = ob.slot(ic.slot as usize);
             return if v.is_empty() { None } else { Some(v) };
         }
-        if ob.shape != ic.shape || ob.proto.map(|p| p.0) != Some(ic.holder) {
+        if ob.shape != ic.shape || ob.proto().map(|p| p.0) != Some(ic.holder) {
             return None;
         }
         let h = self.heap.obj(ObjRef(ic.holder));
         if ic.holder_shape == DICT_SHAPE {
-            let d = h.dict.as_ref()?;
+            let d = h.dict()?;
             let e = d.entries.get(ic.slot as usize)?;
-            if e.live && e.key == key && e.attrs & ACCESSOR == 0 && !e.value.is_empty() {
-                return Some(e.value);
+            let v = e.value();
+            if e.live() && e.key() == key && e.attrs() & ACCESSOR == 0 && !v.is_empty() {
+                return Some(v);
             }
             return None;
         }
         if h.shape != ic.holder_shape {
             return None;
         }
-        let v = *h.slots.get(ic.slot as usize)?;
+        let v = h.slot(ic.slot as usize);
         if v.is_empty() {
             None
         } else {
@@ -474,13 +480,8 @@ impl Runtime {
         if ob.shape != ic.shape {
             return false;
         }
-        match ob.slots.get_mut(ic.slot as usize) {
-            Some(s) => {
-                *s = v;
-                true
-            }
-            None => false,
-        }
+        ob.set_slot(ic.slot as usize, v);
+        true
     }
 
     /// Entrada de cache para escrita (propriedade própria gravável).
@@ -543,7 +544,7 @@ impl Runtime {
                         }
                         break;
                     }
-                    cur = self.heap.obj(c).proto;
+                    cur = self.heap.obj(c).proto();
                 }
                 done
             }
@@ -568,13 +569,8 @@ impl Runtime {
         // Caminho rápido: elemento de array denso.
         if let Key::Index(i) = key {
             let ob = self.heap.obj_mut(o);
-            if !ob.elems_frozen {
-                if let Some(slot) = ob.elements.get_mut(i as usize) {
-                    if !slot.is_empty() {
-                        *slot = v;
-                        return Ok(true);
-                    }
-                }
+            if !ob.elems_frozen() && ob.elements_mut().set_existing(i as usize, v) {
+                return Ok(true);
             }
         }
         let mut cur = o;
@@ -598,7 +594,7 @@ impl Runtime {
                 return self.set_array_length(o, v);
             }
             if let ObjKind::String(s) = ob.kind {
-                let len = self.heap.str(s).len();
+                let len = self.heap.str_len(s);
                 if key == self.atoms.length {
                     return Ok(false);
                 }
@@ -623,7 +619,7 @@ impl Runtime {
                 }
                 if cur == o {
                     if let PropLoc::Elem(_) = loc {
-                        if self.heap.obj(o).elems_frozen {
+                        if self.heap.obj(o).elems_frozen() {
                             return Ok(false);
                         }
                     }
@@ -632,7 +628,7 @@ impl Runtime {
                 }
                 break;
             }
-            match self.heap.obj(cur).proto {
+            match self.heap.obj(cur).proto() {
                 Some(p) => cur = p,
                 None => break,
             }
@@ -668,7 +664,7 @@ impl Runtime {
             }
         }
         let rb = self.heap.obj(r);
-        if !rb.extensible {
+        if !rb.extensible() {
             return Ok(false);
         }
         if let Key::Index(i) = key {
@@ -691,11 +687,11 @@ impl Runtime {
             return Err(self.range_error("Invalid array length"));
         }
         let ob = self.heap.obj_mut(o);
-        if ob.elems_frozen {
-            return Ok(ob.elements.len() == len as usize);
+        if ob.elems_frozen() {
+            return Ok(ob.elements().len() == len as usize);
         }
-        let old = ob.elements.len();
-        ob.elements.resize(len as usize, Value::Empty);
+        let old = ob.elements().len();
+        ob.elements_mut().resize(len as usize, Value::Empty);
         if (len as usize) < old {
             // Índices especiais (com atributos) acima do novo comprimento.
             let extra: Vec<Key> = self
@@ -733,13 +729,13 @@ impl Runtime {
                 self.set_array_length(o, v)?;
             }
             if d.writable == Some(false) {
-                self.heap.obj_mut(o).elems_frozen = true;
+                self.heap.obj_mut(o).set_elems_frozen(true);
             }
             return Ok(true);
         }
         let existing = self.get_own(o, key);
         let Some(cur) = existing else {
-            if !self.heap.obj(o).extensible {
+            if !self.heap.obj(o).extensible() {
                 return Ok(false);
             }
             let mut attrs = 0;
@@ -822,7 +818,9 @@ impl Runtime {
                 attrs & !CONFIGURABLE
             };
         }
-        if d.is_accessor() {
+        // Descritor genérico (sem value/writable nem get/set) preserva o tipo
+        // atual da propriedade, incluindo getters/setters já existentes.
+        if d.is_accessor() || (!d.is_data() && matches!(cur, OwnProp::Accessor(..))) {
             let (mut g, mut s) = match cur {
                 OwnProp::Accessor(g, s, _) => (g, s),
                 _ => (Value::Undefined, Value::Undefined),
@@ -868,9 +866,9 @@ impl Runtime {
     /// CreateDataProperty (literais, `JSON.parse`, etc.).
     pub(crate) fn create_data_prop(&mut self, o: ObjRef, key: Key, v: Value) -> JsResult<()> {
         let ob = self.heap.obj(o);
-        if ob.dict.is_none() && !ob.is_array() {
+        if !ob.is_dict() && !ob.is_array() {
             if let Key::Str(_) | Key::Sym(_) = key {
-                if self.heap.find_own(o, key).is_none() && ob.extensible {
+                if self.heap.find_own(o, key).is_none() && ob.extensible() {
                     self.heap.add_prop(o, key, v, DEFAULT_ATTRS);
                     return Ok(());
                 }
@@ -900,7 +898,7 @@ impl Runtime {
                     return false;
                 }
                 if let PropLoc::Elem(_) = loc {
-                    if self.heap.obj(o).elems_sealed {
+                    if self.heap.obj(o).elems_sealed() {
                         return false;
                     }
                 }
@@ -919,7 +917,7 @@ impl Runtime {
             if self.virtual_own(c, key).is_some() || self.heap.find_own(c, key).is_some() {
                 return true;
             }
-            cur = self.heap.obj(c).proto;
+            cur = self.heap.obj(c).proto();
         }
         false
     }
@@ -945,7 +943,7 @@ impl Runtime {
         let ob = self.heap.obj(o);
         match &ob.kind {
             ObjKind::Array => {
-                let w = if ob.elems_frozen { 0 } else { WRITABLE };
+                let w = if ob.elems_frozen() { 0 } else { WRITABLE };
                 let pos = keys.iter().position(|(k, _)| !matches!(k, Key::Index(_)));
                 let at = pos.unwrap_or(keys.len());
                 keys.insert(at, (self.atoms.length, w));

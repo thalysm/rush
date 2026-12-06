@@ -21,9 +21,11 @@
 //!   [`WebRuntime::run_animation_frame`], [`WebRuntime::click`]...), e
 //!   [`WebRuntime::next_wake_time`] diz quando acordar.
 
+mod canvas;
 mod computed;
 mod dom;
 mod geom;
+mod idna;
 mod mo;
 mod modules;
 mod net;
@@ -31,8 +33,10 @@ mod scripts;
 mod sheets;
 mod state;
 mod style_decl;
+pub mod subtle;
 pub mod url;
 mod window;
+mod worker;
 mod wrap;
 
 use std::sync::Arc;
@@ -44,14 +48,40 @@ use rush_js::embed as E;
 use rush_js::{ConsoleLevel, JsError, Runtime, Value};
 use rush_style::{Position, StyleContext};
 
-pub use state::{BoxRect, LogFn, NavRequest, Stats};
+pub use state::{BoxRect, DomMutation, LogFn, MediaCmd, NavRequest, PickedFileData, Stats};
 
 use state::{with, Purpose, State, Target, Task};
 
-/// Intervalo entre quadros de animação (60 Hz), em ms.
-pub const FRAME_MS: f64 = 1000.0 / 60.0;
+/// Intervalo entre quadros de animação (120 Hz), em ms.
+pub const FRAME_MS: f64 = 1000.0 / 120.0;
 
 const PRELUDE: &str = include_str!("prelude.js");
+/// Partes do prelúdio em arquivos próprios, coladas nas marcas de lá.
+const STREAMS: &str = include_str!("streams.js");
+const SOCKETS: &str = include_str!("sockets.js");
+const CANVAS: &str = include_str!("canvas.js");
+
+/// O prelúdio completo (com Streams/Blob e EventSource/WebSocket colados
+/// nas marcas `@rede:...@`), montado uma vez.
+fn prelude_source() -> &'static str {
+    static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SRC.get_or_init(|| {
+        let mut out =
+            String::with_capacity(PRELUDE.len() + STREAMS.len() + SOCKETS.len() + CANVAS.len());
+        for line in PRELUDE.split_inclusive('\n') {
+            if line.trim_start().starts_with("// @rede:fluxos@") {
+                out.push_str(STREAMS);
+            } else if line.trim_start().starts_with("// @rede:soquetes@") {
+                out.push_str(SOCKETS);
+            } else if line.trim_start().starts_with("// @dom:canvas@") {
+                out.push_str(CANVAS);
+            } else {
+                out.push_str(line);
+            }
+        }
+        out
+    })
+}
 /// Embutidos da linguagem que o `rush-js` ainda não tem (só os que faltam).
 const BUILTINS: &str = include_str!("builtins.js");
 
@@ -181,6 +211,34 @@ impl WebRuntime {
     fn exit(&mut self, page: &mut Page) {
         let mut s = state::uninstall();
         sheets::ensure(&mut s);
+        crate::canvas::sync_to_page(&mut s, &mut page.images);
+        // Sincroniza `<iframe srcdoc>` novos/editados para `page.frames`.
+        let mut iframes: Vec<(NodeId, String)> = s.iframe_pending.drain().collect();
+        for n in s.doc.descendants(NodeId::ROOT) {
+            if let Some(e) = s.doc.element(n).filter(|e| &*e.tag == "iframe") {
+                if let Some(sd) = e.attr("srcdoc") {
+                    if s.iframe_srcdoc_cache.get(&n).map(String::as_str) != Some(sd) {
+                        s.iframe_srcdoc_cache.insert(n, sd.to_string());
+                        iframes.push((n, sd.to_string()));
+                    }
+                }
+            }
+        }
+        if !iframes.is_empty() {
+            let base = s.base_url();
+            for (n, html) in iframes {
+                let sub = Page::from_html(&base, &html, &*s.loader);
+                page.frames.insert(
+                    n,
+                    rush_layout::FrameDoc {
+                        doc: sub.doc,
+                        sheets: sub.sheets,
+                        images: sub.images,
+                    },
+                );
+            }
+            s.canvas_dirty = true;
+        }
         std::mem::swap(&mut s.doc, &mut page.doc);
         std::mem::swap(&mut s.sheets, &mut page.sheets);
         if let Some(t) = page.doc.title() {
@@ -209,6 +267,7 @@ impl WebRuntime {
 
     /// Função chamada (de qualquer thread) quando chega resposta da rede.
     pub fn set_waker(&mut self, f: Arc<dyn Fn() + Send + Sync>) {
+        self.st_mut().waker = Some(f.clone());
         if let Ok(mut w) = self.st_mut().net.waker.lock() {
             *w = Some(f);
         }
@@ -230,8 +289,8 @@ impl WebRuntime {
     /// Recolhe as respostas de rede já chegadas (viram tarefas).
     fn poll_network(&mut self) {
         let s = self.st_mut();
-        for d in s.net.poll() {
-            route_done(s, d);
+        for ev in s.net.poll() {
+            net::route(s, ev);
         }
     }
 
@@ -239,8 +298,8 @@ impl WebRuntime {
     pub fn wait_network(&mut self, timeout: Duration) -> bool {
         let s = self.st_mut();
         match s.net.wait(timeout) {
-            Some(d) => {
-                route_done(s, d);
+            Some(ev) => {
+                net::route(s, ev);
                 true
             }
             None => false,
@@ -263,6 +322,7 @@ impl WebRuntime {
         self.poll_network();
         let t0 = std::time::Instant::now();
         self.inside(page, |rt| {
+            crate::worker::poll(rt);
             let mut n = 0;
             scripts::pump(rt);
             checkpoint(rt);
@@ -275,6 +335,8 @@ impl WebRuntime {
                     break;
                 }
             }
+            crate::worker::poll(rt);
+            checkpoint(rt);
             with(|s| s.stats.tasks += n as u64);
             n
         })
@@ -282,10 +344,16 @@ impl WebRuntime {
 
     /// Roda os timers vencidos (cada um como tarefa). Devolve quantos.
     pub fn run_timers(&mut self, page: &mut Page) -> usize {
-        if self.st().timers.heap.is_empty() {
+        let has_playing_media = self
+            .st()
+            .media
+            .values()
+            .any(|m| !m.paused && !m.has_external_engine);
+        if self.st().timers.heap.is_empty() && !has_playing_media {
             return 0;
         }
         self.inside(page, |rt| {
+            with(dom::media_tick);
             let now_us = with(|s| (s.now() * 1000.0) as u64);
             let mut fired = 0;
             while fired < 1000 {
@@ -413,6 +481,10 @@ impl WebRuntime {
             let frame = now.max(s.last_frame + FRAME_MS);
             t = Some(t.map_or(frame, |x| x.min(frame)));
         }
+        if s.media.values().any(|m| !m.paused && !m.has_external_engine) {
+            let tick = now + 100.0;
+            t = Some(t.map_or(tick, |x| x.min(tick)));
+        }
         t
     }
 
@@ -432,13 +504,36 @@ impl WebRuntime {
     /// / [`WebRuntime::layout`].
     pub fn is_dirty(&self, page: &Page) -> bool {
         let s = self.st();
-        page.doc.epoch() != s.rendered_epoch || s.sheets_gen != s.rendered_sheets_gen
+        s.canvas_dirty || page.doc.epoch() != s.rendered_epoch || s.sheets_gen != s.rendered_sheets_gen
     }
 
     /// O embutidor diagramou a página no estado atual.
     pub fn mark_rendered(&mut self, page: &Page) {
         let epoch = page.doc.epoch();
         let s = self.st_mut();
+        s.canvas_dirty = false;
+        s.rendered_epoch = epoch;
+        s.rendered_sheets_gen = s.sheets_gen;
+    }
+
+    /// Mutações granulares acumuladas desde a última coleta.
+    pub fn take_mutations(&mut self) -> Vec<DomMutation> {
+        std::mem::take(&mut self.st_mut().mutations)
+    }
+
+    /// Compartilha as caixas calculadas pelo motor (`Live`) com o JS,
+    /// evitando refazer o layout do zero apenas para consultas de geometria.
+    pub fn set_boxes(
+        &mut self,
+        page: &Page,
+        doc_height: f32,
+        boxes: std::collections::HashMap<NodeId, BoxRect>,
+    ) {
+        let epoch = page.doc.epoch();
+        let s = self.st_mut();
+        s.boxes = Some((epoch, boxes));
+        s.doc_height = doc_height;
+        s.canvas_dirty = false;
         s.rendered_epoch = epoch;
         s.rendered_sheets_gen = s.sheets_gen;
     }
@@ -496,7 +591,17 @@ impl WebRuntime {
                 }
             }
         }
-        let mut tree = rush_layout::layout_with(&page.doc, &styles, width, height, m, &page.images);
+        let mut tree = rush_layout::layout_with_frames(
+            &page.doc,
+            &styles,
+            width,
+            height,
+            m,
+            &page.images,
+            Some(&page.frames),
+            [0.0, 0.0],
+            &std::collections::HashMap::new(),
+        );
         let mut boxes = std::collections::HashMap::new();
         let mut links = Vec::with_capacity(tree.links.len());
         for l in std::mem::take(&mut tree.links) {
@@ -523,6 +628,7 @@ impl WebRuntime {
             let s = self.st_mut();
             s.boxes = Some((epoch, boxes));
             s.doc_height = tree.height;
+            s.canvas_dirty = false;
             s.rendered_epoch = epoch;
             s.rendered_sheets_gen = s.sheets_gen;
         }
@@ -563,34 +669,33 @@ impl WebRuntime {
 
     /// Elemento mais profundo sob o ponto (coordenadas da janela).
     pub fn hit_test(&self, page: &Page, x: f32, y: f32) -> Option<NodeId> {
-        let s = self.st();
-        let (_, boxes) = s.boxes.as_ref()?;
-        let (sx, sy) = s.scroll;
-        let mut best: Option<(NodeId, usize, bool)> = None;
-        for (&n, b) in boxes {
-            if n.index() >= page.doc.len() || !page.doc.is_connected(n) {
-                continue;
-            }
-            let (px, py) = if b.fixed { (x, y) } else { (x + sx, y + sy) };
-            if px < b.x || py < b.y || px >= b.x + b.w || py >= b.y + b.h {
-                continue;
-            }
-            // Mais fundo na árvore ganha; `fixed` ganha do fluxo normal.
-            let depth = depth_of(page, n);
-            let better = match best {
-                None => true,
-                Some((_, d, f)) => (b.fixed && !f) || (b.fixed == f && depth > d),
-            };
-            if better {
-                best = Some((n, depth, b.fixed));
-            }
-        }
-        best.map(|b| b.0)
+        hit_test_in(self.st(), &page.doc, x, y)
+    }
+
+    /// Todos os elementos sob o ponto (coordenadas da janela), do mais alto ao mais baixo.
+    pub fn hit_tests(&self, page: &Page, x: f32, y: f32) -> Vec<NodeId> {
+        hit_tests_in(self.st(), &page.doc, x, y)
     }
 
     /// Movimento do ponteiro: `pointermove`/`mousemove` e, se o elemento sob
     /// o ponteiro mudou, `mouseout`/`mouseover` (e os `*leave`/`*enter`).
     pub fn mouse_move(&mut self, page: &mut Page, x: f32, y: f32) {
+        if let Some(range_id) = self.st().active_range {
+            self.inside(page, |rt| {
+                update_range_from_x(rt, range_id, x, false);
+                checkpoint(rt);
+                scripts::pump(rt);
+            });
+            return;
+        }
+        if let Some(media_id) = self.st().active_media_scrub {
+            self.inside(page, |rt| {
+                scrub_media_from_x(media_id, x);
+                checkpoint(rt);
+                scripts::pump(rt);
+            });
+            return;
+        }
         let Some(target) = self.hit_test(page, x, y) else {
             return;
         };
@@ -737,10 +842,8 @@ impl WebRuntime {
         });
     }
 
-    /// Clique completo (pointerdown, mousedown, foco, pointerup, mouseup,
-    /// click) no ponto (coordenadas da janela). Devolve `false` se o JS
-    /// cancelou o padrão (o embutidor não deve seguir o link).
-    pub fn click(
+    /// Pressionar botão do ponteiro (`pointerdown`, `mousedown`, foco).
+    pub fn mouse_down(
         &mut self,
         page: &mut Page,
         x: f32,
@@ -749,6 +852,13 @@ impl WebRuntime {
         mods: Modifiers,
     ) -> bool {
         let Some(target) = self.hit_test(page, x, y) else {
+            if button == Button::Left {
+                self.inside(page, |rt| {
+                    dom::set_focus_node(rt, None, false);
+                    checkpoint(rt);
+                    scripts::pump(rt);
+                });
+            }
             return true;
         };
         let b = match button {
@@ -757,7 +867,7 @@ impl WebRuntime {
             Button::Right => 2,
         };
         self.inside(page, |rt| {
-            mouse_event(
+            let p_ok = mouse_event(
                 rt,
                 "PointerEvent",
                 target,
@@ -769,7 +879,7 @@ impl WebRuntime {
                 true,
                 true,
             );
-            mouse_event(
+            let m_ok = mouse_event(
                 rt,
                 "MouseEvent",
                 target,
@@ -781,7 +891,70 @@ impl WebRuntime {
                 true,
                 true,
             );
+            let ok = p_ok && m_ok;
+            if button == Button::Left && ok {
+                let focus_target = find_focus_target(target);
+                dom::set_focus_node(rt, focus_target, false);
+                if let Some(ft) = focus_target {
+                    let is_range = with(|s| {
+                        s.doc.is_tag(ft, "input")
+                            && s.doc
+                                .element(ft)
+                                .and_then(|e| e.attr("type"))
+                                .is_some_and(|t| t.eq_ignore_ascii_case("range"))
+                    });
+                    if is_range {
+                        with(|s| s.active_range = Some(ft));
+                        update_range_from_x(rt, ft, x, false);
+                    } else if is_media_track_hit(target, x, y) {
+                        with(|s| s.active_media_scrub = Some(target));
+                        scrub_media_from_x(target, x);
+                    } else if with(|s| dom::is_editable_or_select(&s.doc, ft)) {
+                        position_caret_from_x(ft, x);
+                    }
+                }
+            }
             checkpoint(rt);
+            scripts::pump(rt);
+            with(|s| dom::sync_caret(s));
+            ok
+        })
+    }
+
+    /// Soltar botão do ponteiro (`pointerup`, `mouseup`, `click`/`auxclick`/`contextmenu`, `dblclick`).
+    pub fn mouse_up(
+        &mut self,
+        page: &mut Page,
+        x: f32,
+        y: f32,
+        button: Button,
+        mods: Modifiers,
+    ) -> bool {
+        let was_range = self.st_mut().active_range.take();
+        if let Some(range_id) = was_range {
+            self.inside(page, |rt| {
+                update_range_from_x(rt, range_id, x, true);
+                checkpoint(rt);
+                scripts::pump(rt);
+            });
+        }
+        let was_media_scrub = self.st_mut().active_media_scrub.take();
+        if let Some(media_id) = was_media_scrub {
+            self.inside(page, |rt| {
+                scrub_media_from_x(media_id, x);
+                checkpoint(rt);
+                scripts::pump(rt);
+            });
+        }
+        let Some(target) = self.hit_test(page, x, y) else {
+            return true;
+        };
+        let b = match button {
+            Button::Left => 0,
+            Button::Middle => 1,
+            Button::Right => 2,
+        };
+        self.inside(page, |rt| {
             mouse_event(
                 rt,
                 "PointerEvent",
@@ -815,10 +988,65 @@ impl WebRuntime {
                 "auxclick"
             };
             let ok = mouse_event(rt, "MouseEvent", target, kind, x, y, b, mods, true, true);
+            if b == 0
+                && ok
+                && was_range.is_none()
+                && was_media_scrub.is_none()
+                && !handle_media_control_click(target, x, y)
+            {
+                activate_target(rt, target);
+            }
+            if b == 0 {
+                let now = std::time::Instant::now();
+                let is_dbl = with(|s| {
+                    let hit = s.last_click.as_ref().is_some_and(|(t, lx, ly, ln)| {
+                        *ln == target
+                            && now.duration_since(*t) <= Duration::from_millis(500)
+                            && (*lx - x).abs() <= 4.0
+                            && (*ly - y).abs() <= 4.0
+                    });
+                    if hit {
+                        s.last_click = None;
+                    } else {
+                        s.last_click = Some((now, x, y, target));
+                    }
+                    hit
+                });
+                if is_dbl {
+                    mouse_event(
+                        rt,
+                        "MouseEvent",
+                        target,
+                        "dblclick",
+                        x,
+                        y,
+                        b,
+                        mods,
+                        true,
+                        true,
+                    );
+                }
+            }
             checkpoint(rt);
             scripts::pump(rt);
+            with(|s| dom::sync_caret(s));
             ok
         })
+    }
+
+    /// Clique completo (pointerdown, mousedown, foco, pointerup, mouseup,
+    /// click) no ponto (coordenadas da janela). Devolve `false` se o JS
+    /// cancelou o padrão (o embutidor não deve seguir o link).
+    pub fn click(
+        &mut self,
+        page: &mut Page,
+        x: f32,
+        y: f32,
+        button: Button,
+        mods: Modifiers,
+    ) -> bool {
+        self.mouse_down(page, x, y, button, mods);
+        self.mouse_up(page, x, y, button, mods)
     }
 
     /// Tecla (`keydown` com `down`, senão `keyup`) no elemento em foco.
@@ -830,6 +1058,21 @@ impl WebRuntime {
         key: &str,
         code: &str,
         down: bool,
+        mods: Modifiers,
+    ) -> bool {
+        self.key_with_text(page, key, code, "", down, false, mods)
+    }
+
+    /// Tecla com texto gerado (`ev.text` do sistema) e `repeat`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn key_with_text(
+        &mut self,
+        page: &mut Page,
+        key: &str,
+        code: &str,
+        text: &str,
+        down: bool,
+        repeat: bool,
         mods: Modifiers,
     ) -> bool {
         self.inside(page, |rt| {
@@ -847,6 +1090,7 @@ impl WebRuntime {
             let _ = rt.set(init, "code", c);
             let kc = key_code(key);
             let _ = rt.set(init, "keyCode", Value::Number(kc as f64));
+            let _ = rt.set(init, "repeat", Value::Bool(repeat));
             let _ = rt.set(init, "bubbles", Value::Bool(true));
             let _ = rt.set(init, "cancelable", Value::Bool(true));
             let _ = rt.set(init, "composed", Value::Bool(true));
@@ -854,10 +1098,114 @@ impl WebRuntime {
             let kind = rt.new_string("KeyboardEvent");
             let ty = rt.new_string(if down { "keydown" } else { "keyup" });
             let r = dom::call_hook(rt, "input", &[kind, t, ty, init]);
+            let mut ok = !matches!(r, Value::Bool(false));
+            if down && ok && handle_default_key(rt, target, key, text, mods) {
+                ok = false;
+            }
             checkpoint(rt);
             scripts::pump(rt);
-            !matches!(r, Value::Bool(false))
+            with(|s| dom::sync_caret(s));
+            ok
         })
+    }
+
+    /// Texto colado ou de composição (IME) para o elemento em foco.
+    pub fn text_input(&mut self, page: &mut Page, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.inside(page, |rt| {
+            if let Some(f) = with(|s| s.focused.filter(|f| s.doc.is_connected(*f))) {
+                insert_text_into(rt, f, text);
+            }
+            checkpoint(rt);
+            scripts::pump(rt);
+        });
+    }
+
+    /// Cola texto da área de transferência no elemento editável em foco.
+    pub fn paste(&mut self, page: &mut Page, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.inside(page, |rt| {
+            if let Some(f) = with(|s| s.focused.filter(|f| s.doc.is_connected(*f))) {
+                let single_line = with(|s| s.doc.is_tag(f, "input"));
+                let clean = if single_line {
+                    text.replace(['\r', '\n'], " ")
+                } else {
+                    text.replace("\r\n", "\n")
+                };
+                insert_text_into(rt, f, &clean);
+            }
+            checkpoint(rt);
+            scripts::pump(rt);
+        });
+    }
+
+    /// Texto copiado/recortado para a área de transferência do sistema.
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.st_mut().clipboard_out.take()
+    }
+
+    /// Atualiza o texto selecionado na página (para `window.getSelection()`).
+    pub fn set_selection_text(&mut self, text: String) {
+        let s = self.st_mut();
+        s.selection_text = text;
+        s.selection_cleared = false;
+    }
+
+    /// Texto selecionado na página atualmente sincronizado com o JS.
+    pub fn selection_text(&self) -> &str {
+        &self.st().selection_text
+    }
+
+    /// `true` se o JS pediu para limpar a seleção (`removeAllRanges()` / `empty()`).
+    pub fn take_selection_cleared(&mut self) -> bool {
+        std::mem::take(&mut self.st_mut().selection_cleared)
+    }
+
+    /// `true` se o foco está em um campo de texto, `<textarea>`, `<select>` ou `[contenteditable]`.
+    pub fn has_text_focus(&self, page: &Page) -> bool {
+        let s = self.st();
+        let Some(f) = s.focused else {
+            return false;
+        };
+        f.index() < page.doc.len()
+            && page.doc.is_connected(f)
+            && dom::is_editable_or_select(&page.doc, f)
+    }
+
+    /// Nó editável em foco e posição do cursor (índice de `char`), para pintar o caret.
+    pub fn focused_caret(&self, page: &Page) -> Option<(NodeId, usize)> {
+        let s = self.st();
+        let f = s.focused?;
+        if f.index() >= page.doc.len() || !page.doc.is_connected(f) {
+            return None;
+        }
+        let el = page.doc.element(f)?;
+        let is_text = match &*el.tag {
+            "textarea" => true,
+            "input" => dom::is_text_input_type(el.attr("type").unwrap_or("text")),
+            _ => false,
+        };
+        if !is_text || el.attr("disabled").is_some() {
+            return None;
+        }
+        let pos = s.carets.get(&f).map_or_else(
+            || {
+                let v = if &*el.tag == "textarea" {
+                    el.attr("value")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| page.doc.text_content(f))
+                } else {
+                    el.attr("value").unwrap_or("").to_string()
+                };
+                v.chars().count()
+            },
+            |(_, c)| *c,
+        );
+        Some((f, pos))
     }
 
     /// Navegações pedidas pelo JS desde a última chamada.
@@ -895,6 +1243,148 @@ impl WebRuntime {
         }
     }
 
+    /// Mensagens `postMessage` pendentes para outras abas (`(target_origin, json_data, to_opener)`).
+    pub fn take_post_messages(&mut self) -> Vec<(String, String, bool)> {
+        std::mem::take(&mut self.st_mut().post_messages)
+    }
+
+    /// Informa ao JS se a aba tem um `window.opener`.
+    pub fn set_has_opener(&mut self, page: &mut Page, has_opener: bool) {
+        self.inside(page, |rt| {
+            with(|s| s.has_opener = has_opener);
+            let g = rt.global();
+            if let Ok(Value::Object(f)) = rt.get(g, "__rush_set_opener") {
+                let _ = rt.call(Value::Object(f), g, &[Value::Bool(has_opener)]);
+            }
+            checkpoint(rt);
+        });
+    }
+
+    /// Entrega um `MessageEvent` vindo de outra aba (`window.opener` ou aba filha).
+    pub fn dispatch_post_message(
+        &mut self,
+        page: &mut Page,
+        data_json: &str,
+        origin: &str,
+        source_is_opener: bool,
+    ) {
+        self.inside(page, |rt| {
+            let g = rt.global();
+            if let Ok(Value::Object(f)) = rt.get(g, "__rush_dispatch_message") {
+                let d = rt.new_string(data_json);
+                let o = rt.new_string(origin);
+                let s = Value::Bool(source_is_opener);
+                let _ = rt.call(Value::Object(f), g, &[d, o, s]);
+            }
+            checkpoint(rt);
+            scripts::pump(rt);
+        });
+    }
+
+    /// Pedidos pendentes de abertura do seletor nativo de arquivos (`id, accept, multiple`).
+    pub fn take_file_picks(&mut self) -> Vec<(u32, String, bool)> {
+        std::mem::take(&mut self.st_mut().pending_file_picks)
+            .into_iter()
+            .map(|r| (r.id, r.accept, r.multiple))
+            .collect()
+    }
+
+    /// Comandos pendentes para o motor de mídia externo (`(node_id, MediaCmd)`).
+    pub fn take_media_commands(&mut self) -> Vec<(u32, MediaCmd)> {
+        std::mem::take(&mut self.st_mut().media_cmds)
+    }
+
+    /// Atualiza o estado de um `<audio>`/`<video>` a partir do motor de mídia externo.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_media_state(
+        &mut self,
+        page: &mut Page,
+        id: u32,
+        ready_state: u8,
+        duration: f64,
+        current_time: f64,
+        paused: bool,
+        ended: bool,
+        _error: bool,
+    ) {
+        let node = NodeId(id);
+        let s = self.st_mut();
+        let mut events: Vec<&'static str> = Vec::new();
+        {
+            let st = s.media.entry(node).or_default();
+            st.has_external_engine = true;
+            let was_ready = st.ready_state;
+            let was_paused = st.paused;
+            let was_ended = st.ended;
+            let prev_time = st.current_time;
+            st.ready_state = ready_state;
+            st.duration = duration;
+            st.current_time = current_time;
+            st.paused = paused;
+            st.ended = ended;
+            if was_ready == 0 && ready_state >= 1 {
+                events.push("loadedmetadata");
+            }
+            if was_ready < 4 && ready_state >= 4 {
+                events.push("canplay");
+            }
+            if (current_time - prev_time).abs() > 0.01 {
+                events.push("timeupdate");
+            }
+            if !was_paused && paused {
+                events.push("pause");
+            }
+            if !was_ended && ended {
+                events.push("ended");
+            }
+            rush_layout::set_media_ui_state(
+                node,
+                Some(rush_layout::MediaUiState {
+                    current_time: st.current_time,
+                    duration: st.duration,
+                    paused: st.paused,
+                    muted: st.muted,
+                }),
+            );
+        }
+        for kind in events {
+            s.tasks.push_back(Task::Event {
+                target: Target::Node(node),
+                kind,
+                bubbles: false,
+            });
+        }
+        page.doc.touch();
+    }
+
+    /// Aplica os arquivos selecionados no seletor nativo para o `<input type="file">` correspondente.
+    pub fn apply_picked_files(
+        &mut self,
+        page: &mut Page,
+        id: u32,
+        files: Vec<PickedFileData>,
+    ) {
+        self.inside(page, |rt| {
+            let node = with(|s| s.file_pick_nodes.remove(&id));
+            let Some(node) = node else {
+                return;
+            };
+            if files.is_empty() || !with(|s| s.doc.is_connected(node)) {
+                return;
+            }
+            let first_name = files[0].name.clone();
+            let fakepath = format!("C:\\fakepath\\{first_name}");
+            with(|s| {
+                s.doc.set_attr(node, "value", &fakepath);
+                s.input_files.insert(node, files);
+            });
+            dom::fire(rt, Target::Node(node), "input", true);
+            dom::fire(rt, Target::Node(node), "change", true);
+            checkpoint(rt);
+            scripts::pump(rt);
+        });
+    }
+
     pub fn cookies(&self) -> &[(String, String)] {
         &self.st().cookies
     }
@@ -926,10 +1416,14 @@ impl WebRuntime {
         }
     }
 
-    /// Roda o coletor do JS e libera os nós destacados que nenhum objeto
-    /// JS alcança mais.
+    /// Roda o coletor do JS, libera os nós destacados que nenhum objeto
+    /// JS alcança mais e descarta fontes de scripts já executados.
     pub fn collect_garbage(&mut self, page: &mut Page) {
         self.inside(page, collect_detached);
+        let s = self.st_mut();
+        if s.script_waiters.is_empty() && s.modules_pending == 0 {
+            s.script_cache.retain(|_, v| v.is_none());
+        }
     }
 
     /// Avalia um script avulso (depuração e testes).
@@ -1102,7 +1596,7 @@ fn setup(rt: &mut Runtime) {
     }
 
     let doc = wrap::wrap(rt, NodeId::ROOT);
-    let f = match rt.eval_script(PRELUDE, "rush:prelude.js") {
+    let f = match rt.eval_script(prelude_source(), "rush:prelude.js") {
         Ok(f) => f,
         Err(e) => {
             with(|s| s.log(&format!("[js] prelúdio não compilou: {e}\n{}", e.stack)));
@@ -1149,7 +1643,7 @@ pub(crate) fn route_done(s: &mut State, d: net::Done) {
             sheets::on_sheet_response(s, n, d.result.map(rush_engine::Response::into_resource))
         }
         Some(Purpose::Callback(r)) => s.tasks.push_back(Task::Net(r, d.result)),
-        None => {}
+        Some(Purpose::Stream(_) | Purpose::Socket(_)) | None => {}
     }
 }
 
@@ -1196,6 +1690,7 @@ fn run_task(rt: &mut Runtime, task: Task) {
                 report_error(rt, &e);
             }
         }
+        Task::Feed(cb, feed, last) => net::run_feed(rt, cb, feed, last),
         Task::Script(idx) => {
             scripts::run(rt, idx);
             with(|s| scripts::async_done(s, idx));
@@ -1343,14 +1838,58 @@ fn leave_chain(from: NodeId, to: NodeId) -> Vec<NodeId> {
     })
 }
 
-fn depth_of(page: &Page, n: NodeId) -> usize {
+fn depth_of_doc(doc: &rush_dom::Document, n: NodeId) -> usize {
     let mut d = 0;
-    let mut cur = page.doc.parent(n);
+    let mut cur = doc.parent(n);
     while let Some(c) = cur {
         d += 1;
-        cur = page.doc.parent(c);
+        cur = doc.parent(c);
     }
     d
+}
+
+pub(crate) fn hit_test_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -> Option<NodeId> {
+    let (_, boxes) = s.boxes.as_ref()?;
+    let (sx, sy) = s.scroll;
+    let mut best: Option<(NodeId, usize, bool)> = None;
+    for (&n, b) in boxes {
+        if n.index() >= doc.len() || !doc.is_connected(n) {
+            continue;
+        }
+        let (px, py) = if b.fixed { (x, y) } else { (x + sx, y + sy) };
+        if px < b.x || py < b.y || px >= b.x + b.w || py >= b.y + b.h {
+            continue;
+        }
+        let depth = depth_of_doc(doc, n);
+        let better = match best {
+            None => true,
+            Some((_, d, f)) => (b.fixed && !f) || (b.fixed == f && depth > d),
+        };
+        if better {
+            best = Some((n, depth, b.fixed));
+        }
+    }
+    best.map(|b| b.0)
+}
+
+pub(crate) fn hit_tests_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -> Vec<NodeId> {
+    let Some((_, boxes)) = s.boxes.as_ref() else {
+        return Vec::new();
+    };
+    let (sx, sy) = s.scroll;
+    let mut hits: Vec<(NodeId, usize, bool)> = Vec::new();
+    for (&n, b) in boxes {
+        if n.index() >= doc.len() || !doc.is_connected(n) {
+            continue;
+        }
+        let (px, py) = if b.fixed { (x, y) } else { (x + sx, y + sy) };
+        if px < b.x || py < b.y || px >= b.x + b.w || py >= b.y + b.h {
+            continue;
+        }
+        hits.push((n, depth_of_doc(doc, n), b.fixed));
+    }
+    hits.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+    hits.into_iter().map(|(n, _, _)| n).collect()
 }
 
 fn is_fixed(page: &Page, styles: &rush_style::Styles, n: NodeId) -> bool {
@@ -1463,6 +2002,7 @@ fn collect_detached(rt: &mut Runtime) {
                 unroot.extend(s.dataset_objs.remove(id));
                 s.cssom_text.remove(id);
                 s.started_scripts.remove(id);
+                s.canvases.remove(id);
             }
             s.initial_styles.retain(|n| !ids.contains(n));
             freed += ids.len();
@@ -1477,5 +2017,720 @@ fn collect_detached(rt: &mut Runtime) {
     });
     for r in unroot {
         rt.unroot(r);
+    }
+}
+
+// ------------------------------------------------------------------ Fase 2: interação
+
+fn find_focus_target(mut cur: NodeId) -> Option<NodeId> {
+    with(|s| loop {
+        if dom::is_focusable(&s.doc, cur) {
+            return Some(cur);
+        }
+        cur = s.doc.parent(cur)?;
+    })
+}
+
+fn position_caret_from_x(id: NodeId, x: f32) {
+    with(|s| {
+        let len = dom::editable_text(s, id).chars().count();
+        let pos = if let Some((_, boxes)) = &s.boxes {
+            if let Some(b) = boxes.get(&id) {
+                let rel = (x + s.scroll.0 - b.x - 4.0).max(0.0);
+                let approx = (rel / 8.0).round() as usize;
+                approx.min(len)
+            } else {
+                len
+            }
+        } else {
+            len
+        };
+        s.carets.insert(id, (pos, pos));
+        s.doc.touch();
+    });
+}
+
+fn media_controls_for_node(
+    s: &State,
+    id: NodeId,
+    x: f32,
+    y: f32,
+) -> Option<(bool, rush_layout::MediaControlsLayout, f32, f32)> {
+    let e = s.doc.element(id)?;
+    let is_video = match &*e.tag {
+        "video" => true,
+        "audio" => false,
+        _ => return None,
+    };
+    e.attr("controls")?;
+    let (_, boxes) = s.boxes.as_ref()?;
+    let b = boxes.get(&id)?;
+    let px = if b.fixed { x } else { x + s.scroll.0 };
+    let py = if b.fixed { y } else { y + s.scroll.1 };
+    let rect = rush_gfx::Rect::new(b.x, b.y, b.w, b.h);
+    Some((
+        is_video,
+        rush_layout::media_controls_layout(rect, is_video),
+        px,
+        py,
+    ))
+}
+
+fn point_in_rect(r: rush_gfx::Rect, x: f32, y: f32, pad_y: f32) -> bool {
+    x >= r.x && x <= r.right() && y >= r.y - pad_y && y <= r.bottom() + pad_y
+}
+
+fn is_media_track_hit(id: NodeId, x: f32, y: f32) -> bool {
+    with(|s| {
+        let Some((_, lay, px, py)) = media_controls_for_node(s, id, x, y) else {
+            return false;
+        };
+        lay.track.w >= 8.0 && point_in_rect(lay.track, px, py, 6.0)
+    })
+}
+
+fn scrub_media_from_x(id: NodeId, x: f32) {
+    with(|s| {
+        let Some((_, lay, px, _)) = media_controls_for_node(s, id, x, 0.0) else {
+            return;
+        };
+        if lay.track.w < 1.0 {
+            return;
+        }
+        let frac = ((px - lay.track.x) / lay.track.w).clamp(0.0, 1.0) as f64;
+        let dur = s.media.get(&id).map_or(f64::NAN, |m| m.duration);
+        if dur.is_finite() && dur > 0.0 {
+            dom::media_seek_node(s, id, frac * dur);
+        }
+    });
+}
+
+fn handle_media_control_click(id: NodeId, x: f32, y: f32) -> bool {
+    with(|s| {
+        let Some((is_video, lay, px, py)) = media_controls_for_node(s, id, x, y) else {
+            return false;
+        };
+        if point_in_rect(lay.play_btn, px, py, 4.0) {
+            let paused = s.media.get(&id).map_or(true, |m| m.paused);
+            if paused {
+                dom::media_play_node(s, id);
+            } else {
+                dom::media_pause_node(s, id);
+            }
+            return true;
+        }
+        if point_in_rect(lay.mute_btn, px, py, 4.0) {
+            dom::media_toggle_mute_node(s, id);
+            return true;
+        }
+        if lay.track.w >= 8.0 && point_in_rect(lay.track, px, py, 6.0) {
+            let frac = ((px - lay.track.x) / lay.track.w).clamp(0.0, 1.0) as f64;
+            let dur = s.media.get(&id).map_or(f64::NAN, |m| m.duration);
+            if dur.is_finite() && dur > 0.0 {
+                dom::media_seek_node(s, id, frac * dur);
+            }
+            return true;
+        }
+        if is_video {
+            let paused = s.media.get(&id).map_or(true, |m| m.paused);
+            if paused {
+                dom::media_play_node(s, id);
+            } else {
+                dom::media_pause_node(s, id);
+            }
+            return true;
+        }
+        false
+    })
+}
+
+fn update_range_from_x(rt: &mut Runtime, id: NodeId, x: f32, fire_change: bool) {
+    let changed = with(|s| {
+        let Some((_, boxes)) = &s.boxes else {
+            return None;
+        };
+        let b = boxes.get(&id)?;
+        let e = s.doc.element(id)?;
+        let num = |n: &str, d: f32| {
+            e.attr(n)
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(d)
+        };
+        let lo = num("min", 0.0);
+        let hi = num("max", 100.0);
+        let step = num("step", 1.0).max(0.0001);
+        let px = if b.fixed { x } else { x + s.scroll.0 };
+        let frac = if b.w > 1.0 {
+            ((px - b.x) / b.w).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let raw = lo + frac * (hi - lo);
+        let stepped = (lo + ((raw - lo) / step).round() * step).clamp(lo, hi);
+        let formatted = if (stepped - stepped.round()).abs() < 1e-4 {
+            format!("{}", stepped.round() as i64)
+        } else {
+            format!("{stepped:.4}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string()
+        };
+        let old = e.attr("value").unwrap_or("").to_string();
+        let diff = old != formatted;
+        Some((formatted, diff))
+    });
+    if let Some((val, diff)) = changed {
+        if diff {
+            dom::set_attr(rt, id, "value", &val);
+            dom::fire(rt, Target::Node(id), "input", true);
+        }
+        if fire_change {
+            dom::fire(rt, Target::Node(id), "change", true);
+        }
+    }
+}
+
+fn toggle_check_or_radio(rt: &mut Runtime, id: NodeId) {
+    let action = with(|s| {
+        let e = s.doc.element(id)?;
+        if !s.doc.is_tag(id, "input") || e.attr("disabled").is_some() {
+            return None;
+        }
+        let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
+        let checked = e.attr("checked").is_some();
+        match ty.as_str() {
+            "checkbox" => Some((false, !checked, Vec::new())),
+            "radio" => {
+                let name = e.attr("name").map(str::to_string);
+                let others = match name {
+                    Some(n) if !n.is_empty() => s
+                        .doc
+                        .descendants(NodeId::ROOT)
+                        .filter(|&d| {
+                            d != id
+                                && s.doc.is_tag(d, "input")
+                                && s.doc
+                                    .element(d)
+                                    .is_some_and(|el| el.attr("name") == Some(n.as_str()))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                Some((true, true, others))
+            }
+            _ => None,
+        }
+    });
+    if let Some((is_radio, next, others)) = action {
+        if is_radio {
+            for o in others {
+                dom::remove_attr(rt, o, "checked");
+            }
+        }
+        if next {
+            dom::set_attr(rt, id, "checked", "");
+        } else {
+            dom::remove_attr(rt, id, "checked");
+        }
+        dom::fire(rt, Target::Node(id), "input", true);
+        dom::fire(rt, Target::Node(id), "change", true);
+    }
+}
+
+fn activate_target(rt: &mut Runtime, mut target: NodeId) {
+    // Verifica se o clique caiu em um <label> (ou dentro dele).
+    let label_target = with(|s| {
+        let mut cur = Some(target);
+        while let Some(c) = cur {
+            if s.doc.is_tag(c, "label") {
+                if let Some(for_id) = s.doc.element(c).and_then(|e| e.attr("for")) {
+                    if !for_id.is_empty() {
+                        return s.doc.descendants(NodeId::ROOT).find(|&d| {
+                            s.doc.element(d).and_then(|e| e.id()) == Some(for_id)
+                        });
+                    }
+                }
+                return s.doc.descendants(c).find(|&d| {
+                    matches!(
+                        s.doc.tag(d),
+                        Some("input" | "textarea" | "select" | "button")
+                    )
+                });
+            }
+            cur = s.doc.parent(c);
+        }
+        None
+    });
+    if let Some(lt) = label_target {
+        if lt != target {
+            dom::set_focus_node(rt, Some(lt), false);
+            target = lt;
+        }
+    }
+
+    let kind = with(|s| {
+        let mut cur = Some(target);
+        while let Some(c) = cur {
+            if let Some(e) = s.doc.element(c) {
+                match &*e.tag {
+                    "input" => {
+                        let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
+                        return Some((c, ty));
+                    }
+                    "button" => {
+                        let ty = e.attr("type").unwrap_or("submit").to_ascii_lowercase();
+                        return Some((c, format!("button:{ty}")));
+                    }
+                    "select" => return Some((c, "select".into())),
+                    _ => {}
+                }
+            }
+            cur = s.doc.parent(c);
+        }
+        None
+    });
+
+    let Some((ctl, kind)) = kind else {
+        return;
+    };
+    match kind.as_str() {
+        "checkbox" | "radio" => toggle_check_or_radio(rt, ctl),
+        "select" => cycle_select(rt, ctl, 1),
+        "submit" | "button:submit" => {
+            if let Some(form_id) = find_form_ancestor(ctl) {
+                dom::submit_form(rt, form_id, Some(ctl), true);
+            }
+        }
+        "reset" | "button:reset" => {
+            if let Some(form_id) = find_form_ancestor(ctl) {
+                dom::fire(rt, Target::Node(form_id), "reset", true);
+            }
+        }
+        "file" => with(|s| s.queue_file_pick(ctl)),
+        _ => {}
+    }
+}
+
+fn find_form_ancestor(id: NodeId) -> Option<NodeId> {
+    with(|s| {
+        if let Some(fid) = s.doc.element(id).and_then(|e| e.attr("form")) {
+            if !fid.is_empty() {
+                if let Some(f) = s.doc.descendants(NodeId::ROOT).find(|&d| {
+                    s.doc.is_tag(d, "form") && s.doc.element(d).and_then(|e| e.id()) == Some(fid)
+                }) {
+                    return Some(f);
+                }
+            }
+        }
+        let mut cur = s.doc.parent(id);
+        while let Some(c) = cur {
+            if s.doc.is_tag(c, "form") {
+                return Some(c);
+            }
+            cur = s.doc.parent(c);
+        }
+        None
+    })
+}
+
+fn cycle_select(rt: &mut Runtime, select_id: NodeId, delta: isize) {
+    let next_opt = with(|s| {
+        let opts: Vec<NodeId> = s
+            .doc
+            .descendants(select_id)
+            .filter(|&d| s.doc.is_tag(d, "option"))
+            .collect();
+        if opts.is_empty() {
+            return None;
+        }
+        let cur = opts
+            .iter()
+            .position(|&o| s.doc.element(o).is_some_and(|e| e.attr("selected").is_some()))
+            .unwrap_or(0);
+        let next = (cur as isize + delta).rem_euclid(opts.len() as isize) as usize;
+        Some((opts, next))
+    });
+    if let Some((opts, next)) = next_opt {
+        for (i, o) in opts.into_iter().enumerate() {
+            if i == next {
+                dom::set_attr(rt, o, "selected", "");
+            } else {
+                dom::remove_attr(rt, o, "selected");
+            }
+        }
+        dom::fire(rt, Target::Node(select_id), "input", true);
+        dom::fire(rt, Target::Node(select_id), "change", true);
+    }
+}
+
+fn cycle_tab_focus(rt: &mut Runtime, reverse: bool) {
+    let next = with(|s| {
+        let mut list: Vec<(i32, usize, NodeId)> = Vec::new();
+        for (order, d) in s.doc.descendants(NodeId::ROOT).enumerate() {
+            if let Some(ti) = dom::is_tabbable(&s.doc, d) {
+                list.push((ti, order, d));
+            }
+        }
+        if list.is_empty() {
+            return None;
+        }
+        list.sort_by_key(|&(ti, order, _)| (if ti == 0 { i32::MAX } else { ti }, order));
+        let cur_idx = s
+            .focused
+            .and_then(|f| list.iter().position(|&(_, _, d)| d == f));
+        let idx = match cur_idx {
+            Some(i) => {
+                if reverse {
+                    (i + list.len() - 1) % list.len()
+                } else {
+                    (i + 1) % list.len()
+                }
+            }
+            None => {
+                if reverse {
+                    list.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        Some(list[idx].2)
+    });
+    if let Some(n) = next {
+        dom::set_focus_node(rt, Some(n), true);
+    }
+}
+
+fn handle_default_key(
+    rt: &mut Runtime,
+    target: NodeId,
+    key: &str,
+    text: &str,
+    mods: Modifiers,
+) -> bool {
+    if key == "Tab" && !mods.ctrl && !mods.alt && !mods.meta {
+        cycle_tab_focus(rt, mods.shift);
+        return true;
+    }
+
+    let info = with(|s| {
+        let e = s.doc.element(target)?;
+        if e.attr("disabled").is_some() {
+            return None;
+        }
+        let ro = e.attr("readonly").is_some();
+        let tag = e.tag.to_string();
+        let ty = if tag == "input" {
+            e.attr("type").unwrap_or("text").to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let ce = dom::is_contenteditable(&s.doc, target);
+        Some((tag, ty, ro, ce))
+    });
+    let Some((tag, ty, readonly, contenteditable)) = info else {
+        return false;
+    };
+
+    if tag == "input" && (ty == "checkbox" || ty == "radio") {
+        if key == " " {
+            toggle_check_or_radio(rt, target);
+            return true;
+        }
+        return false;
+    }
+
+    if tag == "input" && ty == "range" {
+        let delta = match key {
+            "ArrowLeft" | "ArrowDown" => Some(-1.0f32),
+            "ArrowRight" | "ArrowUp" => Some(1.0f32),
+            "Home" => Some(-1e9),
+            "End" => Some(1e9),
+            _ => None,
+        };
+        if let Some(dir) = delta {
+            let next_val = with(|s| {
+                let e = s.doc.element(target)?;
+                let num = |n: &str, d: f32| {
+                    e.attr(n)
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .unwrap_or(d)
+                };
+                let lo = num("min", 0.0);
+                let hi = num("max", 100.0);
+                let step = num("step", 1.0).max(0.0001);
+                let cur = num("value", (lo + hi) / 2.0);
+                let next = if dir < -1e6 {
+                    lo
+                } else if dir > 1e6 {
+                    hi
+                } else {
+                    (cur + dir * step).clamp(lo, hi)
+                };
+                Some(if (next - next.round()).abs() < 1e-4 {
+                    format!("{}", next.round() as i64)
+                } else {
+                    format!("{next:.4}")
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_string()
+                })
+            });
+            if let Some(v) = next_val {
+                dom::set_attr(rt, target, "value", &v);
+                dom::fire(rt, Target::Node(target), "input", true);
+                dom::fire(rt, Target::Node(target), "change", true);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if tag == "select" {
+        match key {
+            "ArrowDown" | "ArrowRight" => {
+                cycle_select(rt, target, 1);
+                return true;
+            }
+            "ArrowUp" | "ArrowLeft" => {
+                cycle_select(rt, target, -1);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
+    if tag == "button" || (tag == "input" && matches!(ty.as_str(), "submit" | "button" | "reset"))
+    {
+        if key == "Enter" || key == " " {
+            activate_target(rt, target);
+            return true;
+        }
+        return false;
+    }
+
+    let is_text = tag == "textarea"
+        || (tag == "input" && dom::is_text_input_type(&ty))
+        || contenteditable;
+    if !is_text {
+        return false;
+    }
+
+    let ctrl = mods.ctrl || mods.meta;
+    if ctrl {
+        if key.eq_ignore_ascii_case("a") {
+            with(|s| {
+                let len = dom::editable_text(s, target).chars().count();
+                s.carets.insert(target, (0, len));
+                s.doc.touch();
+            });
+            return true;
+        }
+        if key.eq_ignore_ascii_case("c") || key.eq_ignore_ascii_case("x") {
+            let cut = key.eq_ignore_ascii_case("x") && !readonly;
+            if ty != "password" {
+                let copied = with(|s| {
+                    let val = dom::editable_text(s, target);
+                    let len = val.chars().count();
+                    let (a, b) = s.carets.get(&target).copied().unwrap_or((len, len));
+                    let (lo, hi) = (a.min(b).min(len), a.max(b).min(len));
+                    if lo == hi {
+                        return None;
+                    }
+                    let slice: String = val.chars().skip(lo).take(hi - lo).collect();
+                    s.clipboard_out = Some(slice);
+                    if cut {
+                        let mut new_val = String::new();
+                        new_val.extend(val.chars().take(lo));
+                        new_val.extend(val.chars().skip(hi));
+                        s.carets.insert(target, (lo, lo));
+                        s.dirty_value = Some(target);
+                        Some(new_val)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(new_val) = copied {
+                    dom::set_editable_text(rt, target, &new_val);
+                    dom::fire(rt, Target::Node(target), "input", true);
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    match key {
+        "ArrowLeft" => {
+            with(|s| {
+                let len = dom::editable_text(s, target).chars().count();
+                let (a, c) = s.carets.get(&target).copied().unwrap_or((len, len));
+                let nc = if !mods.shift && a != c {
+                    a.min(c)
+                } else {
+                    c.saturating_sub(1)
+                };
+                let na = if mods.shift { a } else { nc };
+                s.carets.insert(target, (na, nc));
+                s.doc.touch();
+            });
+            true
+        }
+        "ArrowRight" => {
+            with(|s| {
+                let len = dom::editable_text(s, target).chars().count();
+                let (a, c) = s.carets.get(&target).copied().unwrap_or((len, len));
+                let nc = if !mods.shift && a != c {
+                    a.max(c).min(len)
+                } else {
+                    (c + 1).min(len)
+                };
+                let na = if mods.shift { a } else { nc };
+                s.carets.insert(target, (na, nc));
+                s.doc.touch();
+            });
+            true
+        }
+        "Home" => {
+            with(|s| {
+                let len = dom::editable_text(s, target).chars().count();
+                let (a, _) = s.carets.get(&target).copied().unwrap_or((len, len));
+                let na = if mods.shift { a } else { 0 };
+                s.carets.insert(target, (na, 0));
+                s.doc.touch();
+            });
+            true
+        }
+        "End" => {
+            with(|s| {
+                let len = dom::editable_text(s, target).chars().count();
+                let (a, _) = s.carets.get(&target).copied().unwrap_or((len, len));
+                let na = if mods.shift { a } else { len };
+                s.carets.insert(target, (na, len));
+                s.doc.touch();
+            });
+            true
+        }
+        "Backspace" => {
+            if !readonly {
+                let next = with(|s| {
+                    let val = dom::editable_text(s, target);
+                    let len = val.chars().count();
+                    let (a, c) = s.carets.get(&target).copied().unwrap_or((len, len));
+                    let (lo, hi) = (a.min(c).min(len), a.max(c).min(len));
+                    let (del_lo, del_hi) = if lo != hi {
+                        (lo, hi)
+                    } else if lo > 0 {
+                        (lo - 1, lo)
+                    } else {
+                        return None;
+                    };
+                    let mut out = String::new();
+                    out.extend(val.chars().take(del_lo));
+                    out.extend(val.chars().skip(del_hi));
+                    s.carets.insert(target, (del_lo, del_lo));
+                    s.dirty_value = Some(target);
+                    Some(out)
+                });
+                if let Some(v) = next {
+                    dom::set_editable_text(rt, target, &v);
+                    dom::fire(rt, Target::Node(target), "input", true);
+                }
+            }
+            true
+        }
+        "Delete" => {
+            if !readonly {
+                let next = with(|s| {
+                    let val = dom::editable_text(s, target);
+                    let len = val.chars().count();
+                    let (a, c) = s.carets.get(&target).copied().unwrap_or((len, len));
+                    let (lo, hi) = (a.min(c).min(len), a.max(c).min(len));
+                    let (del_lo, del_hi) = if lo != hi {
+                        (lo, hi)
+                    } else if hi < len {
+                        (hi, hi + 1)
+                    } else {
+                        return None;
+                    };
+                    let mut out = String::new();
+                    out.extend(val.chars().take(del_lo));
+                    out.extend(val.chars().skip(del_hi));
+                    s.carets.insert(target, (del_lo, del_lo));
+                    s.dirty_value = Some(target);
+                    Some(out)
+                });
+                if let Some(v) = next {
+                    dom::set_editable_text(rt, target, &v);
+                    dom::fire(rt, Target::Node(target), "input", true);
+                }
+            }
+            true
+        }
+        "Enter" => {
+            if tag == "textarea" || contenteditable {
+                if !readonly {
+                    insert_text_into(rt, target, "\n");
+                }
+            } else if tag == "input" {
+                let dirty = with(|s| {
+                    if s.dirty_value == Some(target) {
+                        s.dirty_value = None;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if dirty {
+                    dom::fire(rt, Target::Node(target), "change", true);
+                }
+                if let Some(form_id) = find_form_ancestor(target) {
+                    dom::submit_form(rt, form_id, None, true);
+                }
+            }
+            true
+        }
+        _ => {
+            let txt = if !text.is_empty() {
+                text
+            } else if key.chars().count() == 1 && !key.chars().next().is_some_and(char::is_control) {
+                key
+            } else {
+                ""
+            };
+            if !txt.is_empty() && !mods.alt && !readonly {
+                insert_text_into(rt, target, txt);
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn insert_text_into(rt: &mut Runtime, target: NodeId, text: &str) {
+    let next = with(|s| {
+        let e = s.doc.element(target)?;
+        if e.attr("disabled").is_some() || e.attr("readonly").is_some() {
+            return None;
+        }
+        if !dom::is_editable_or_select(&s.doc, target) || s.doc.is_tag(target, "select") {
+            return None;
+        }
+        let val = dom::editable_text(s, target);
+        let len = val.chars().count();
+        let (a, c) = s.carets.get(&target).copied().unwrap_or((len, len));
+        let (lo, hi) = (a.min(c).min(len), a.max(c).min(len));
+        let mut out = String::new();
+        out.extend(val.chars().take(lo));
+        out.push_str(text);
+        out.extend(val.chars().skip(hi));
+        let new_pos = lo + text.chars().count();
+        s.carets.insert(target, (new_pos, new_pos));
+        s.dirty_value = Some(target);
+        Some(out)
+    });
+    if let Some(v) = next {
+        dom::set_editable_text(rt, target, &v);
+        dom::fire(rt, Target::Node(target), "input", true);
     }
 }

@@ -122,7 +122,7 @@ impl Parser<'_> {
                 }
                 loop {
                     let v = self.value(rt, depth + 1)?;
-                    rt.heap.obj_mut(a).elements.push(v);
+                    rt.heap.obj_mut(a).elements_mut().push(v);
                     self.ws();
                     if self.eat(b',') {
                         continue;
@@ -263,7 +263,7 @@ fn internalize(rt: &mut Runtime, holder: ObjRef, key: Key, reviver: Value) -> NR
     let val = rt.get_from(holder, key, Value::Object(holder))?;
     if let Value::Object(o) = val {
         let keys: Vec<Key> = if rt.heap.obj(o).is_array() {
-            let n = rt.heap.obj(o).elements.len();
+            let n = rt.heap.obj(o).elements().len();
             (0..n as u32).map(Key::Index).collect()
         } else {
             rt.own_enum_string_keys(o)

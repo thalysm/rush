@@ -457,18 +457,32 @@
     close: function () {},
     moveTo: function () {}, moveBy: function () {}, resizeTo: function () {}, resizeBy: function () {},
     open: function (url, target) {
-      if (url && (target === '_self' || target === '_top')) N.navigate(String(url), false);
-      else if (url) N.log('[js] window.open ignorado: ' + url);
+      if (url && (target === '_self' || target === '_top')) {
+        N.navigate(String(url), false);
+        return G;
+      }
+      if (url) {
+        N.openTab(String(url));
+        return {
+          closed: false,
+          postMessage: function (data, targetOrigin) {
+            var json = JSON.stringify(data === undefined ? null : data);
+            N.postMessageChild(json, targetOrigin == null ? '*' : String(targetOrigin));
+          }
+        };
+      }
       return null;
     },
     getComputedStyle: function (el) { return N.computedStyle(el); },
     getSelection: function () { return selection; },
-    postMessage: function (data) {
-      var origin = location.origin;
+    postMessage: function (data, targetOrigin) {
+      var origin = location.origin || '';
+      if (targetOrigin && targetOrigin !== '*' && targetOrigin !== origin) return;
+      var cloned = clone(data, hasMap ? new Map() : null);
       setTimeout(function () {
         trustedFlag = true;
         var e;
-        try { e = new G.MessageEvent('message', { data: data, origin: origin, source: G }); } finally { trustedFlag = false; }
+        try { e = new G.MessageEvent('message', { data: cloned, origin: origin, source: G }); } finally { trustedFlag = false; }
         dispatch(G, e);
       }, 0);
     },
@@ -863,9 +877,102 @@
       var h = b.map(function (x) { return (x + 256).toString(16).slice(1); }).join('');
       return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
     },
-    subtle: {
-      digest: function () { return rejected(new DOMException('crypto.subtle não suportado', 'NotSupportedError')); }
-    }
+    subtle: (function () {
+      function algName(a) {
+        return typeof a === 'string' ? a : (a && a.name ? String(a.name) : '');
+      }
+      function bufBytes(v) {
+        if (v instanceof ArrayBuffer) return new Uint8Array(v);
+        if (v && v.buffer instanceof ArrayBuffer) return new Uint8Array(v.buffer, v.byteOffset || 0, v.byteLength);
+        return new Uint8Array(v || 0);
+      }
+      function toBuf(arr) { return new Uint8Array(arr).buffer; }
+      function CryptoKey(type, extractable, algorithm, usages, raw) {
+        this.type = type;
+        this.extractable = !!extractable;
+        this.algorithm = algorithm;
+        this.usages = Array.isArray(usages) ? usages.slice() : [];
+        this._raw = raw;
+      }
+      G.CryptoKey = CryptoKey;
+      function notSup(msg) { return rejected(new DOMException(msg || 'algoritmo não suportado', 'NotSupportedError')); }
+      function opErr(msg) { return rejected(new DOMException(msg || 'operação inválida', 'OperationError')); }
+      return {
+        digest: function (alg, data) {
+          var b = N.subtleDigest(algName(alg), bufBytes(data));
+          return b === null ? notSup('digest não suportado') : Promise.resolve(toBuf(b));
+        },
+        importKey: function (format, keyData, alg, extractable, usages) {
+          if (format !== 'raw') return notSup('formato não suportado: ' + format);
+          var name = algName(alg).toUpperCase();
+          var raw = bufBytes(keyData).slice();
+          if (name === 'HMAC') {
+            var hash = algName(alg && alg.hash);
+            if (!hash) return notSup('HMAC exige hash');
+            return Promise.resolve(new CryptoKey('secret', extractable, { name: 'HMAC', hash: { name: hash.toUpperCase() } }, usages, raw));
+          }
+          if (name === 'PBKDF2' || name === 'HKDF') {
+            return Promise.resolve(new CryptoKey('secret', extractable, { name: name }, usages, raw));
+          }
+          return notSup('algoritmo não suportado: ' + name);
+        },
+        exportKey: function (format, key) {
+          if (format !== 'raw') return notSup('formato não suportado');
+          if (!key || !key.extractable) return rejected(new DOMException('chave não exportável', 'InvalidAccessError'));
+          return Promise.resolve(key._raw.slice().buffer);
+        },
+        generateKey: function (alg, extractable, usages) {
+          var name = algName(alg).toUpperCase();
+          if (name === 'HMAC') {
+            var hash = algName(alg && alg.hash).toUpperCase();
+            var len = hash === 'SHA-1' ? 64 : (hash === 'SHA-384' || hash === 'SHA-512' ? 128 : (hash === 'SHA-256' ? 64 : 0));
+            if (!len) return notSup('hash não suportado');
+            var raw = new Uint8Array(N.randomBytes(len));
+            return Promise.resolve(new CryptoKey('secret', extractable, { name: 'HMAC', hash: { name: hash } }, usages, raw));
+          }
+          return notSup('generateKey: ' + name);
+        },
+        sign: function (alg, key, data) {
+          if (algName(alg).toUpperCase() !== 'HMAC' || !key || !key.algorithm || key.algorithm.name !== 'HMAC') return notSup();
+          var b = N.subtleHmac(algName(key.algorithm.hash), key._raw, bufBytes(data));
+          return b === null ? notSup() : Promise.resolve(toBuf(b));
+        },
+        verify: function (alg, key, sig, data) {
+          if (algName(alg).toUpperCase() !== 'HMAC' || !key || !key.algorithm || key.algorithm.name !== 'HMAC') return notSup();
+          var ok = N.subtleVerifyHmac(algName(key.algorithm.hash), key._raw, bufBytes(sig), bufBytes(data));
+          return ok === null ? notSup() : Promise.resolve(Boolean(ok));
+        },
+        deriveBits: function (alg, baseKey, length) {
+          var name = algName(alg).toUpperCase();
+          if (typeof length !== 'number' || length < 0 || (length % 8) !== 0) return opErr('length inválido');
+          var bytes = length / 8;
+          if (!baseKey || !baseKey._raw) return opErr('chave inválida');
+          if (name === 'PBKDF2') {
+            var it = Number(alg.iterations || 0);
+            if (!(it >= 1)) return opErr('iterations inválido');
+            var out = N.subtlePbkdf2(algName(alg.hash), baseKey._raw, bufBytes(alg.salt), it, bytes);
+            return out === null ? notSup() : Promise.resolve(toBuf(out));
+          }
+          if (name === 'HKDF') {
+            var out = N.subtleHkdf(algName(alg.hash), baseKey._raw, bufBytes(alg.salt), bufBytes(alg.info), bytes);
+            return out === null ? opErr('HKDF inválido') : Promise.resolve(toBuf(out));
+          }
+          return notSup();
+        },
+        deriveKey: function (alg, baseKey, derivedKeyType, extractable, usages) {
+          var dl = derivedKeyType && derivedKeyType.length;
+          var dname = algName(derivedKeyType).toUpperCase();
+          if (!dl && dname === 'HMAC') {
+            var hn = algName(derivedKeyType && derivedKeyType.hash).toUpperCase();
+            dl = hn === 'SHA-1' ? 160 : (hn === 'SHA-384' ? 384 : (hn === 'SHA-512' ? 512 : 256));
+          }
+          var self = this;
+          return this.deriveBits(alg, baseKey, dl || 256).then(function (bits) {
+            return self.importKey('raw', bits, derivedKeyType, extractable, usages);
+          });
+        }
+      };
+    })()
   };
 
   // ------------------------------------------------------ performance
@@ -1035,168 +1142,7 @@
   methods(BroadcastChannel.prototype, { postMessage: function () {}, close: function () {} });
   G.BroadcastChannel = BroadcastChannel;
 
-  // ---------------------------------------------------------- Blob
-  function toBytes(parts) {
-    var out = [];
-    (parts || []).forEach(function (p) {
-      if (typeof p === 'string') out = out.concat(N.textEncode(p));
-      else if (p instanceof Blob) out = out.concat(p._b);
-      else if (p && (p.length !== undefined || p.byteLength !== undefined)) {
-        var src = p.length === undefined && hasU8 ? new G.Uint8Array(p) : p;
-        for (var i = 0; i < src.length; i++) out.push(src[i] & 255);
-      } else out = out.concat(N.textEncode(String(p)));
-    });
-    return out;
-  }
-  function Blob(parts, opts) {
-    def(this, '_b', toBytes(parts));
-    def(this, '_t', opts && opts.type ? String(opts.type).toLowerCase() : '');
-  }
-  getter(Blob.prototype, 'size', function () { return this._b.length; });
-  getter(Blob.prototype, 'type', function () { return this._t; });
-  methods(Blob.prototype, {
-    text: function () { return resolved(N.textDecode(this._b)); },
-    arrayBuffer: function () { var u = bytes(this._b); return resolved(u.buffer || u); },
-    bytes: function () { return resolved(bytes(this._b)); },
-    slice: function (a, b, t) { var x = new Blob([], { type: t }); def(x, '_b', this._b.slice(a, b)); return x; },
-    stream: function () { var b = this._b; return new ReadableStream({ start: function (c) { c.enqueue(bytes(b)); c.close(); } }); }
-  });
-  G.Blob = Blob;
-  function File(parts, name, opts) {
-    var b = new Blob(parts, opts);
-    Object.setPrototypeOf(b, (new.target || File).prototype);
-    def(b, '_name', String(name));
-    def(b, '_lm', opts && opts.lastModified || Date.now());
-    return b;
-  }
-  File.prototype = Object.create(Blob.prototype);
-  def(File.prototype, 'constructor', File);
-  getter(File.prototype, 'name', function () { return this._name; });
-  getter(File.prototype, 'lastModified', function () { return this._lm; });
-  G.File = File;
-  function FileReader() { this.result = null; this.readyState = 0; this.error = null; }
-  FileReader.prototype = Object.create(ETP);
-  function readAs(kind) {
-    return function (blob) {
-      var self = this;
-      self.readyState = 1;
-      setTimeout(function () {
-        if (kind === 'text') self.result = N.textDecode(blob._b);
-        else if (kind === 'url') self.result = 'data:' + (blob._t || 'application/octet-stream') + ';base64,' + btoa(blob._b.map(function (c) { return String.fromCharCode(c); }).join(''));
-        else { var u = bytes(blob._b); self.result = u.buffer || u; }
-        self.readyState = 2;
-        ['load', 'loadend'].forEach(function (t) {
-          var e = new G.ProgressEvent(t, { lengthComputable: true, loaded: blob.size, total: blob.size });
-          if (typeof self['on' + t] === 'function') callListener(self['on' + t], self, e);
-          dispatch(self, e);
-        });
-      }, 0);
-    };
-  }
-  methods(FileReader.prototype, {
-    readAsText: readAs('text'), readAsDataURL: readAs('url'), readAsArrayBuffer: readAs('buf'), abort: function () {}
-  });
-  G.FileReader = FileReader;
-
-  // ------------------------------------------------------ ReadableStream
-  function ReadableStream(src) {
-    var self = this;
-    def(this, '_q', []);
-    def(this, '_waiting', []);
-    def(this, '_done', false);
-    def(this, '_err', null);
-    def(this, '_locked', false);
-    var ctrl = {
-      enqueue: function (c) {
-        if (self._waiting.length) self._waiting.shift().res({ value: c, done: false });
-        else self._q.push(c);
-      },
-      close: function () {
-        def(self, '_done', true);
-        while (self._waiting.length) self._waiting.shift().res({ value: undefined, done: true });
-      },
-      error: function (e) {
-        def(self, '_err', e);
-        while (self._waiting.length) self._waiting.shift().rej(e);
-      },
-      desiredSize: 1
-    };
-    if (src && typeof src.start === 'function') {
-      try {
-        var r = src.start(ctrl);
-        if (r && typeof r.then === 'function') r.then(null, function (e) { ctrl.error(e); });
-      } catch (e) { ctrl.error(e); }
-    }
-    def(this, '_pull', src && typeof src.pull === 'function' ? function () { return src.pull(ctrl); } : null);
-  }
-  methods(ReadableStream.prototype, {
-    getReader: function () {
-      var s = this;
-      if (s._locked) throw new TypeError('ReadableStream is locked');
-      def(s, '_locked', true);
-      return {
-        read: function () {
-          if (s._q.length) return resolved({ value: s._q.shift(), done: false });
-          if (s._err) return rejected(s._err);
-          if (s._done) return resolved({ value: undefined, done: true });
-          return new Promise(function (res, rej) {
-            s._waiting.push({ res: res, rej: rej });
-            if (s._pull) { try { s._pull(); } catch (e) { rej(e); } }
-          });
-        },
-        releaseLock: function () { def(s, '_locked', false); },
-        cancel: function () { def(s, '_done', true); return resolved(undefined); },
-        get closed() { return resolved(undefined); }
-      };
-    },
-    cancel: function () { def(this, '_done', true); return resolved(undefined); },
-    pipeThrough: function (t) { this.pipeTo(t.writable); return t.readable; },
-    pipeTo: function (w) {
-      var r = this.getReader();
-      var wr = w.getWriter ? w.getWriter() : w;
-      function step() {
-        return r.read().then(function (x) {
-          if (x.done) return wr.close && wr.close();
-          return resolved(wr.write(x.value)).then(step);
-        });
-      }
-      return step();
-    },
-    tee: function () { var a = this; return [a, a]; }
-  });
-  getter(ReadableStream.prototype, 'locked', function () { return this._locked; });
-  if (typeof G.Symbol.asyncIterator === 'symbol') {
-    def(ReadableStream.prototype, G.Symbol.asyncIterator, function () {
-      var r = this.getReader();
-      return { next: function () { return r.read(); }, return: function () { r.releaseLock(); return resolved({ done: true }); } };
-    });
-  }
-  G.ReadableStream = ReadableStream;
-  function WritableStream(sink) { def(this, '_sink', sink || {}); }
-  methods(WritableStream.prototype, {
-    getWriter: function () {
-      var k = this._sink;
-      return {
-        write: function (c) { return resolved(k.write && k.write(c)); },
-        close: function () { return resolved(k.close && k.close()); },
-        abort: function () { return resolved(undefined); },
-        releaseLock: function () {},
-        ready: resolved(undefined)
-      };
-    }
-  });
-  G.WritableStream = WritableStream;
-  function TransformStream(tr) {
-    var self = this;
-    var ctrl;
-    this.readable = new ReadableStream({ start: function (c) { ctrl = c; } });
-    this.writable = new WritableStream({
-      write: function (chunk) { return tr && tr.transform ? tr.transform(chunk, ctrl) : ctrl.enqueue(chunk); },
-      close: function () { if (tr && tr.flush) tr.flush(ctrl); ctrl.close(); }
-    });
-    void self;
-  }
-  G.TransformStream = TransformStream;
+  // @rede:fluxos@ (streams.js: Blob/File/FileReader e Streams; ver lib.rs)
 
   // ----------------------------------------------------------- Headers
   function Headers(init) {
@@ -1262,59 +1208,77 @@
       if (!name || el.disabled) return;
       var t = (el.type || '').toLowerCase();
       if ((t === 'checkbox' || t === 'radio') && !el.checked) return;
-      if (t === 'submit' || t === 'button' || t === 'reset' || t === 'file' || t === 'image') return;
+      if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image') return;
+      if (t === 'file') {
+        var fs = el.files;
+        if (fs) { for (var i = 0; i < fs.length; i++) out.push([name, fs[i]]); }
+        return;
+      }
       out.push([name, el.value]);
     });
     return out;
   }
 
   // ------------------------------------------------------ fetch & cia
+  // Corpo de Request/Response. Três fontes possíveis: `_net` (NetBody: o
+  // corpo chegando da rede, em pedaços guardados no lado Rust), `_stream`
+  // (um ReadableStream; também o de `body` depois de acessado) ou `_bt`
+  // (texto/bytes já em mãos).
   function bodyMixin(P) {
     methods(P, {
-      _take: function () {
-        if (this._used) return rejected(new TypeError('body stream already read'));
+      _take: function (what) {
+        if (this.bodyUsed) return rejected(new TypeError("Failed to execute '" + what + "' on '" + (this instanceof Request ? 'Request' : 'Response') + "': body stream already read"));
+        if (this._stream && this._stream._reader) return rejected(new TypeError("Failed to execute '" + what + "': body stream is locked"));
         def(this, '_used', true);
         return null;
       },
-      text: function () {
-        var e = this._take();
-        if (e) return e;
+      _allText: function () {
+        if (this._nobody) return resolved('');
+        if (this._stream) return readAll(this._stream).then(function (b) { return N.textDecode(b); });
+        if (this._net) return this._net.take(N.chunksText);
         return resolved(this._text());
       },
-      json: function () {
-        var e = this._take();
-        if (e) return e;
-        var t = this._text();
-        try { return resolved(JSON.parse(t)); } catch (x) { return rejected(x); }
-      },
-      arrayBuffer: function () {
-        var e = this._take();
-        if (e) return e;
-        var u = bytes(this._bytes());
-        return resolved(u.buffer || u);
-      },
-      bytes: function () {
-        var e = this._take();
-        if (e) return e;
+      _allBytes: function () {
+        if (this._nobody) return resolved(bytes([]));
+        if (this._stream) return readAll(this._stream);
+        if (this._net) return this._net.take(function (ids) { return bytes(N.chunksBytes(ids)); });
         return resolved(bytes(this._bytes()));
       },
+      text: function () {
+        return this._take('text') || this._allText();
+      },
+      json: function () {
+        return this._take('json') || this._allText().then(function (t) { return JSON.parse(t); });
+      },
+      arrayBuffer: function () {
+        return this._take('arrayBuffer') || this._allBytes().then(bufferOf);
+      },
+      bytes: function () {
+        return this._take('bytes') || this._allBytes();
+      },
       blob: function () {
-        var e = this._take();
-        if (e) return e;
-        return resolved(new Blob([bytes(this._bytes())], { type: this.headers.get('content-type') || '' }));
+        var t = this.headers.get('content-type') || '';
+        return this._take('blob') || this._allBytes().then(function (u) { return new Blob([u], { type: t }); });
       },
       formData: function () { return rejected(new TypeError('formData() não suportado')); }
     });
-    getter(P, 'bodyUsed', function () { return !!this._used; });
+    getter(P, 'bodyUsed', function () { return !!this._used || !!(this._stream && this._stream._disturbed); });
     getter(P, 'body', function () {
       if (this._nobody) return null;
-      var self = this;
-      return new ReadableStream({
-        start: function (c) {
-          if (!self._used) { def(self, '_used', true); c.enqueue(bytes(self._bytes())); }
-          c.close();
+      if (!this._stream) {
+        if (this._net) def(this, '_stream', this._net.stream());
+        else {
+          var self = this;
+          var used = !!this._used;
+          def(this, '_stream', new ReadableStream({
+            start: function (c) {
+              if (!used) c.enqueue(bytes(self._bytes()));
+              c.close();
+            }
+          }));
         }
-      });
+      }
+      return this._stream;
     });
   }
   // FormData → multipart/form-data (RFC 7578), como o navegador envia.
@@ -1340,6 +1304,7 @@
     if (b instanceof URLSearchParams) return { text: b.toString(), bytes: null, type: 'application/x-www-form-urlencoded;charset=UTF-8' };
     if (b instanceof Blob) return { text: null, bytes: b._b, type: b.type || null };
     if (b instanceof FormData) return multipart(b);
+    if (b instanceof ReadableStream) return { text: null, bytes: null, type: null, stream: b };
     if (b.byteLength !== undefined || b.length !== undefined) return { text: null, bytes: toBytes([b]), type: null };
     return { text: String(b), bytes: null, type: 'text/plain;charset=UTF-8' };
   }
@@ -1368,25 +1333,36 @@
     // De outro Request, o corpo já serializado (a fronteira do multipart
     // tem de bater com o content-type copiado).
     var b = init.body === undefined && base ? base._bt : bodyFrom(raw);
+    if (b.stream && (b.stream._reader || b.stream._disturbed)) throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used.");
     def(this, '_body', raw);
     def(this, '_bt', b);
     def(this, '_nobody', raw == null);
+    if (b.stream) def(this, '_stream', b.stream);
     if (b.type && !this.headers.has('content-type')) this.headers.set('content-type', b.type);
   }
   bodyMixin(Request.prototype);
   methods(Request.prototype, {
     _text: function () { return this._bt.text !== null ? this._bt.text : N.textDecode(this._bt.bytes); },
     _bytes: function () { return this._bt.bytes || N.textEncode(this._bt.text); },
-    clone: function () { return new Request(this); }
+    clone: function () {
+      if (this.bodyUsed) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
+      if (!this._stream) return new Request(this);
+      var t = this._stream.tee();
+      def(this, '_stream', t[0]);
+      def(this._bt, 'stream', t[0]);
+      var r = new Request(this, { body: t[1] });
+      return r;
+    }
   });
   G.Request = Request;
 
   function Response(body, init) {
     init = init || {};
     var b = bodyFrom(body);
+    if (b.stream && (b.stream._reader || b.stream._disturbed)) throw new TypeError("Failed to construct 'Response': Response body object should not be disturbed or locked");
     def(this, '_bt', b);
-    def(this, '_id', 0);
     def(this, '_nobody', body == null);
+    if (b.stream) def(this, '_stream', b.stream);
     this.status = init.status === undefined ? 200 : init.status;
     this.statusText = init.statusText === undefined ? '' : String(init.statusText);
     this.headers = new Headers(init.headers);
@@ -1398,21 +1374,22 @@
   bodyMixin(Response.prototype);
   getter(Response.prototype, 'ok', function () { return this.status >= 200 && this.status < 300; });
   methods(Response.prototype, {
-    _text: function () {
-      if (this._id) { var t = N.bodyText(this._id); N.bodyFree(this._id); return t; }
-      return this._bt.text !== null ? this._bt.text : N.textDecode(this._bt.bytes);
-    },
-    _bytes: function () {
-      if (this._id) { var b = N.bodyBytes(this._id); N.bodyFree(this._id); return b; }
-      return this._bt.bytes || N.textEncode(this._bt.text);
-    },
+    _text: function () { return this._bt.text !== null ? this._bt.text : N.textDecode(this._bt.bytes); },
+    _bytes: function () { return this._bt.bytes || N.textEncode(this._bt.text); },
     clone: function () {
-      if (this._used) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
+      if (this.bodyUsed || (this._stream && this._stream._reader)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
       var r = new Response(null, { status: this.status, statusText: this.statusText, headers: this.headers });
-      var b = this._id ? { text: null, bytes: N.bodyBytes(this._id), type: null } : this._bt;
-      def(r, '_bt', b);
+      def(r, '_bt', this._bt);
       def(r, '_nobody', this._nobody);
-      r.url = this.url; r.type = this.type;
+      if (!this._nobody && (this._net || this._stream)) {
+        // Os dois lados leem do mesmo fluxo (`tee`).
+        var t = this.body.tee();
+        def(this, '_stream', t[0]);
+        def(r, '_stream', t[1]);
+      }
+      r.url = this.url;
+      r.type = this.type;
+      r.redirected = this.redirected;
       return r;
     }
   });
@@ -1450,54 +1427,106 @@
       if (o.sync) deliver(); else setTimeout(deliver, 0);
       return 0;
     }
+    var a = rawOpts(o, o.sync ? 'sync' : '');
+    return N.fetch(o.url, o.method, a[0], a[1], a[2], cb);
+  }
+  function rawOpts(o, last) {
     var flat = [];
     o.headers.forEach(function (p) { flat.push(p[0], p[1]); });
     var body = null;
     if (o.body) body = o.body.bytes ? o.body.bytes : o.body.text;
-    var opts = [o.mode || 'cors', o.credentials || 'same-origin', o.redirect || 'follow', o.cache || 'default', o.sync ? 'sync' : ''].join(' ');
-    return N.fetch(o.url, o.method, flat, body, opts, cb);
+    var opts = [o.mode || 'cors', o.credentials || 'same-origin', o.redirect || 'follow', o.cache || 'default', last].join(' ');
+    return [flat, body, opts];
+  }
+
+  // Pedido em fluxo (mesmo `o` de `rawFetch`): `cb('head', status,
+  // statusText, url, cabeçalhos, redirecionado, tipo)`, depois
+  // `cb('data', idDoPedaço, n)` a cada pedaço (os bytes ficam no lado Rust
+  // até `N.chunkBytes`/`chunksText`/`chunksFree`), `cb('raw', bytes)` (só
+  // `blob:`) e por fim `cb('end')` ou `cb('error', msg)`. Devolve o id do
+  // pedido (0 para `blob:`).
+  function rawStream(o, cb) {
+    if (o.url.indexOf('blob:') === 0) {
+      var blob = blobUrls[o.url];
+      setTimeout(function () {
+        if (!blob) { cb('error', 'blob inexistente'); return; }
+        cb('head', 200, 'OK', o.url, (blob.type ? 'content-type: ' + blob.type + '\r\n' : '') + 'content-length: ' + blob.size + '\r\n', false, 'basic');
+        cb('raw', blob._b);
+        cb('end');
+      }, 0);
+      return 0;
+    }
+    var a = rawOpts(o, 'stream');
+    return N.fetch(o.url, o.method, a[0], a[1], a[2], cb);
+  }
+
+  function sendFetch(req) {
+    return new Promise(function (resolve, reject) {
+      var res = null;
+      var body = null;
+      var id = 0;
+      var settled = false;
+      function onAbort() {
+        var e = req.signal.reason;
+        if (id) N.fetchAbort(id);
+        if (!settled) { settled = true; reject(e); }
+        else if (body) body.end(e);
+      }
+      function cleanup() { req.signal.removeEventListener('abort', onAbort); }
+      req.signal.addEventListener('abort', onAbort);
+      try {
+        id = rawStream({
+          url: req.url, method: req.method, headers: req.headers._h,
+          body: req._nobody ? null : req._bt,
+          mode: req.mode, credentials: req.credentials, redirect: req.redirect, cache: req.cache
+        }, function (kind, a, b, c, d, e, f) {
+          if (kind === 'head') {
+            if (settled) return;
+            settled = true;
+            res = new Response(null, { status: a, statusText: b, headers: parseHeaders(d) });
+            var nobody = req.method === 'HEAD' || NULL_BODY[a] === 1;
+            def(res, '_nobody', nobody);
+            if (!nobody) { body = new NetBody(id); def(res, '_net', body); }
+            res.url = c;
+            res.type = f;
+            res.redirected = !!e;
+            resolve(res);
+          } else if (kind === 'data') {
+            if (body) body.push(a); else N.chunksFree([a]);
+          } else if (kind === 'raw') {
+            // `blob:`: o corpo já está aqui (chega antes de qualquer leitura).
+            if (res && body) { def(res, '_net', null); def(res, '_bt', { text: null, bytes: a, type: null }); body = null; }
+          } else if (kind === 'end') {
+            cleanup();
+            if (body) body.end(null);
+          } else if (kind === 'error') {
+            cleanup();
+            if (!settled) { settled = true; reject(new TypeError('Failed to fetch')); }
+            else if (body) body.end(new TypeError('network error'));
+          }
+        });
+      } catch (x) {
+        cleanup();
+        settled = true;
+        reject(x);
+      }
+    });
   }
 
   G.fetch = function (input, init) {
     var req;
     try { req = new Request(input, init); } catch (e) { return rejected(e); }
     if (req.signal.aborted) return rejected(req.signal.reason);
-    return new Promise(function (resolve, reject) {
-      var done = false;
-      var id = 0;
-      function onAbort() {
-        if (done) return;
-        done = true;
-        if (id) N.fetchAbort(id);
-        reject(req.signal.reason);
-      }
-      req.signal.addEventListener('abort', onAbort);
-      try {
-        id = rawFetch({
-          url: req.url, method: req.method, headers: req.headers._h,
-          body: req._nobody ? null : req._bt,
-          mode: req.mode, credentials: req.credentials, redirect: req.redirect, cache: req.cache
-        }, function (err, status, statusText, url, hdrs, bid, redirected, type, raw) {
-          req.signal.removeEventListener('abort', onAbort);
-          if (done) { if (bid) N.bodyFree(bid); return; }
-          done = true;
-          if (err) { reject(new TypeError('Failed to fetch')); return; }
-          var r = new Response(null, { status: status, statusText: statusText, headers: parseHeaders(hdrs) });
-          var nobody = req.method === 'HEAD' || NULL_BODY[status] === 1;
-          def(r, '_nobody', nobody);
-          if (raw) def(r, '_bt', { text: null, bytes: raw, type: null });
-          else def(r, '_id', bid);
-          r.url = url;
-          r.type = type;
-          r.redirected = !!redirected;
-          resolve(r);
-        });
-      } catch (e) {
-        req.signal.removeEventListener('abort', onAbort);
-        done = true;
-        reject(e);
-      }
-    });
+    if (req._stream) {
+      // Corpo do pedido em fluxo: lido inteiro antes do envio (sem upload
+      // em fluxo).
+      if (req.bodyUsed || req._stream._reader) return rejected(new TypeError("Failed to execute 'fetch' on 'Window': Cannot construct a Request with a Request object that has already been used."));
+      return readAll(req._stream).then(function (b) {
+        def(req, '_bt', { text: null, bytes: b, type: null });
+        return sendFetch(req);
+      });
+    }
+    return sendFetch(req);
   };
 
   // --------------------------------------------------- XMLHttpRequest
@@ -1652,28 +1681,7 @@
     }
   });
   G.XMLHttpRequest = XMLHttpRequest;
-  function EventSource(url) { this.url = String(url); this.readyState = 2; N.log('[js] EventSource não suportado: ' + url); }
-  EventSource.prototype = Object.create(ETP);
-  EventSource.prototype.close = function () {};
-  G.EventSource = EventSource;
-  function WebSocket(url) {
-    this.url = String(url);
-    this.readyState = 3;
-    var self = this;
-    N.log('[js] WebSocket não suportado: ' + url);
-    setTimeout(function () {
-      var e = new Event('error');
-      if (typeof self.onerror === 'function') callListener(self.onerror, self, e);
-      dispatch(self, e);
-      var c = new Event('close');
-      if (typeof self.onclose === 'function') callListener(self.onclose, self, c);
-      dispatch(self, c);
-    }, 0);
-  }
-  WebSocket.prototype = Object.create(ETP);
-  methods(WebSocket.prototype, { send: function () {}, close: function () {} });
-  WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
-  G.WebSocket = WebSocket;
+  // @rede:soquetes@ (sockets.js: EventSource e WebSocket; ver lib.rs)
 
   // ------------------------------------------------- MutationObserver
   var observers = Object.create(null);
@@ -1831,6 +1839,7 @@
   G.ResizeObserverEntry = ResizeObserverEntry;
 
   var geoScheduled = false;
+  var lastGeoRun = -1000;
   function scheduleGeo() {
     if (geoScheduled) return;
     geoScheduled = true;
@@ -1838,7 +1847,13 @@
     requestAnimationFrame(function () { geoScheduled = false; runGeo(); });
   }
   function runGeo() {
+    lastGeoRun = N.now();
     geoObservers.slice().forEach(function (o) { o._check(); });
+  }
+  function onScrollGeo() {
+    if (!geoObservers.length) return;
+    if (N.now() - lastGeoRun >= 50) runGeo();
+    else scheduleGeo();
   }
 
   // -------------------------------------------- Image, Option, Text...
@@ -1877,15 +1892,153 @@
 
   // ------------------------------------------------- customElements
   var registry = Object.create(null);
+  var ceWaiters = Object.create(null);
+  var pendingCeEl = null;
+  replaceCtor('HTMLElement', function () {
+    if (pendingCeEl) { var e = pendingCeEl; pendingCeEl = null; return e; }
+    throw new TypeError('Illegal constructor');
+  });
+  function ceUpgrade(el) {
+    if (!el || el.nodeType !== 1 || el.__ceDone) return;
+    var ctor = registry[el.localName];
+    if (!ctor) return;
+    el.__ceDone = true;
+    Object.setPrototypeOf(el, ctor.prototype);
+    var obs = Array.isArray(ctor.observedAttributes) ? ctor.observedAttributes.map(function (a) { return String(a).toLowerCase(); }) : [];
+    def(el, '__ceObs', obs);
+    pendingCeEl = el;
+    try { new ctor(); } finally { pendingCeEl = null; }
+    if (typeof el.attributeChangedCallback === 'function') {
+      for (var i = 0; i < obs.length; i++) {
+        var v = el.getAttribute(obs[i]);
+        if (v !== null) el.attributeChangedCallback(obs[i], null, v);
+      }
+    }
+    if (el.isConnected && !el.__ceConn && typeof el.connectedCallback === 'function') {
+      el.__ceConn = true;
+      el.connectedCallback();
+    }
+  }
+  function ceWalk(root, kind) {
+    if (!root) return;
+    if (root.nodeType === 1) {
+      if (kind === 'up') ceUpgrade(root);
+      else if (kind === 'conn' && root.__ceDone && !root.__ceConn && typeof root.connectedCallback === 'function') {
+        root.__ceConn = true;
+        root.connectedCallback();
+      } else if (kind === 'disc' && root.__ceDone && root.__ceConn && typeof root.disconnectedCallback === 'function') {
+        root.__ceConn = false;
+        root.disconnectedCallback();
+      }
+    }
+    if (root.__shadow) ceWalk(root.__shadow, kind);
+    for (var c = root.firstChild; c; c = c.nextSibling) ceWalk(c, kind);
+  }
+  var origIsConn = Object.getOwnPropertyDescriptor(G.Node.prototype, 'isConnected').get;
+  if (origIsConn) {
+    getter(G.Node.prototype, 'isConnected', function () {
+      var cur = this;
+      while (cur) {
+        if (origIsConn.call(cur)) return true;
+        var r = cur.getRootNode();
+        if (!r || !r.host) return false;
+        cur = r.host;
+      }
+      return false;
+    });
+  }
+  var origCreateEl = G.Document.prototype.createElement;
+  def(G.Document.prototype, 'createElement', function (tag) {
+    var el = origCreateEl.apply(this, arguments);
+    if (registry[el.localName]) ceUpgrade(el);
+    return el;
+  });
+  var origAppend = G.Node.prototype.appendChild;
+  var origInsertBefore = G.Node.prototype.insertBefore;
+  var origRemoveChild = G.Node.prototype.removeChild;
+  var origReplaceChild = G.Node.prototype.replaceChild;
+  function ceAfterInsert(parent, ch) {
+    if (!parent || !parent.isConnected || !ch) return null;
+    if (ch.nodeType === 11) {
+      var list = [];
+      for (var c = ch.firstChild; c; c = c.nextSibling) list.push(c);
+      return function () {
+        for (var i = 0; i < list.length; i++) { ceWalk(list[i], 'up'); ceWalk(list[i], 'conn'); }
+      };
+    }
+    if (!ch.isConnected) {
+      return function () { ceWalk(ch, 'up'); ceWalk(ch, 'conn'); };
+    }
+    return null;
+  }
+  def(G.Node.prototype, 'appendChild', function (ch) {
+    var done = ceAfterInsert(this, ch);
+    var res = origAppend.apply(this, arguments);
+    if (done) done();
+    return res;
+  });
+  def(G.Node.prototype, 'insertBefore', function (ch, ref) {
+    var done = ceAfterInsert(this, ch);
+    var res = origInsertBefore.apply(this, arguments);
+    if (done) done();
+    return res;
+  });
+  def(G.Node.prototype, 'removeChild', function (ch) {
+    var wasConn = !!(ch && ch.isConnected);
+    var res = origRemoveChild.apply(this, arguments);
+    if (wasConn) ceWalk(ch, 'disc');
+    return res;
+  });
+  def(G.Node.prototype, 'replaceChild', function (n, o) {
+    var oldConn = !!(o && o.isConnected);
+    var done = ceAfterInsert(this, n);
+    var res = origReplaceChild.apply(this, arguments);
+    if (oldConn) ceWalk(o, 'disc');
+    if (done) done();
+    return res;
+  });
+  var origSetAttr = G.Element.prototype.setAttribute;
+  var origRemAttr = G.Element.prototype.removeAttribute;
+  def(G.Element.prototype, 'setAttribute', function (k, v) {
+    var lk = String(k).toLowerCase();
+    var old = this.__ceObs && this.__ceObs.indexOf(lk) >= 0 ? this.getAttribute(lk) : undefined;
+    origSetAttr.apply(this, arguments);
+    if (old !== undefined && typeof this.attributeChangedCallback === 'function') {
+      var nv = this.getAttribute(lk);
+      if (old !== nv) this.attributeChangedCallback(lk, old, nv);
+    }
+  });
+  def(G.Element.prototype, 'removeAttribute', function (k) {
+    var lk = String(k).toLowerCase();
+    var old = this.__ceObs && this.__ceObs.indexOf(lk) >= 0 ? this.getAttribute(lk) : undefined;
+    origRemAttr.apply(this, arguments);
+    if (old !== undefined && old !== null && typeof this.attributeChangedCallback === 'function') {
+      this.attributeChangedCallback(lk, old, null);
+    }
+  });
+  var ihDesc = Object.getOwnPropertyDescriptor(G.Element.prototype, 'innerHTML');
+  if (ihDesc && ihDesc.set) {
+    getter(G.Element.prototype, 'innerHTML', ihDesc.get, function (v) {
+      ihDesc.set.call(this, v);
+      if (this.isConnected) { for (var c = this.firstChild; c; c = c.nextSibling) ceWalk(c, 'up'); }
+    });
+  }
   G.customElements = {
     define: function (name, ctor) {
+      name = String(name);
+      if (name.indexOf('-') < 0 || /[A-Z]/.test(name)) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': \"" + name + "\" is not a valid custom element name", 'SyntaxError');
       if (registry[name]) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': the name \"" + name + "\" has already been used with this registry", 'NotSupportedError');
       registry[name] = ctor;
+      if (D.documentElement) ceWalk(D.documentElement, 'up');
+      if (ceWaiters[name]) { ceWaiters[name].forEach(function (res) { res(ctor); }); delete ceWaiters[name]; }
     },
     get: function (name) { return registry[name]; },
     getName: function (c) { for (var k in registry) if (registry[k] === c) return k; return null; },
-    whenDefined: function (name) { return resolved(registry[name]); },
-    upgrade: function () {}
+    whenDefined: function (name) {
+      if (registry[name]) return resolved(registry[name]);
+      return new Promise(function (res) { (ceWaiters[name] || (ceWaiters[name] = [])).push(res); });
+    },
+    upgrade: function (root) { ceWalk(root, 'up'); }
   };
 
   // ------------------------------------------------------ CSS e folhas
@@ -2013,6 +2166,19 @@
     def(NamedNodeMap.prototype, Symbol.iterator, function () { return syncAttrs(this)[Symbol.iterator](); });
   }
   G.NamedNodeMap = NamedNodeMap;
+  if (typeof G.DOMTokenList === 'function') {
+    var TLP = G.DOMTokenList.prototype;
+    methods(TLP, {
+      values: function () { return this.__tokens()[Symbol.iterator](); },
+      keys: function () { return this.__tokens().map(function (_, i) { return i; })[Symbol.iterator](); },
+      entries: function () { return this.__tokens().map(function (v, i) { return [i, v]; })[Symbol.iterator](); },
+      forEach: function (fn, thisArg) {
+        var list = this.__tokens();
+        for (var i = 0; i < list.length; i++) fn.call(thisArg, list[i], i, this);
+      }
+    });
+    if (typeof Symbol === 'function') def(TLP, Symbol.iterator, TLP.values);
+  }
   getter(G.Element.prototype, 'attributes', function () {
     var m = this.__attrs;
     if (!m) {
@@ -2065,6 +2231,7 @@
       def(root, 'delegatesFocus', !!(init && init.delegatesFocus));
       def(root, 'adoptedStyleSheets', []);
       def(this, '__shadow', root);
+      N.attachShadow(this, root);
       return root;
     }
   });
@@ -2123,10 +2290,7 @@
     u.search = N.formSerialize(a);
     N.navigate(u.href, false);
   }
-  methods(G.HTMLFormElement.prototype, {
-    submit: function () { var m = (this.getAttribute('method') || 'get').toLowerCase(); if (m === 'get') { var u = new URL(this.getAttribute('action') || N.locHref(), N.locHref()); var a = []; formFields(this).forEach(function (p) { a.push(p[0], p[1]); }); u.search = N.formSerialize(a); N.navigate(u.href, false); } },
-    requestSubmit: function (s) { submitForm(this, s); }
-  });
+  // `HTMLFormElement.submit` e `requestSubmit` são implementados em `dom.rs` (GET e POST).
 
   // Ativação (clique): checkbox/radio, envio de formulário, links.
   // `trusted`: veio da entrada real (o embutidor segue o link sozinho).
@@ -2151,6 +2315,8 @@
         var tgt = input.getAttribute('target');
         if (!tgt || tgt === '_self' || tgt === '_top' || tgt === '_parent') navTo(input.href, false);
       }
+    } else if (input.localName === 'input' && type === 'file' && !input.disabled) {
+      N.pickFile(input);
     }
   }
   function preActivate(el) {
@@ -2212,12 +2378,15 @@
   getter(Range.prototype, 'commonAncestorContainer', function () { return this.startContainer; });
   G.Range = Range;
   var selection = {
-    rangeCount: 0, isCollapsed: true, type: 'None', anchorNode: null, focusNode: null, anchorOffset: 0, focusOffset: 0,
-    removeAllRanges: function () {}, addRange: function () {}, getRangeAt: function () { return new Range(); },
-    collapse: function () {}, collapseToEnd: function () {}, collapseToStart: function () {}, extend: function () {},
-    selectAllChildren: function () {}, empty: function () {}, containsNode: function () { return false; },
-    toString: function () { return ''; }
+    anchorNode: null, focusNode: null, anchorOffset: 0, focusOffset: 0,
+    removeAllRanges: function () { N.clearSelection(); }, addRange: function () {}, getRangeAt: function () { return new Range(); },
+    collapse: function () { N.clearSelection(); }, collapseToEnd: function () { N.clearSelection(); }, collapseToStart: function () { N.clearSelection(); }, extend: function () {},
+    selectAllChildren: function () {}, empty: function () { N.clearSelection(); }, containsNode: function () { return false; },
+    toString: function () { return N.getSelectionText(); }
   };
+  getter(selection, 'rangeCount', function () { return N.getSelectionText().length > 0 ? 1 : 0; });
+  getter(selection, 'isCollapsed', function () { return N.getSelectionText().length === 0; });
+  getter(selection, 'type', function () { return N.getSelectionText().length > 0 ? 'Range' : 'None'; });
   var NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024 };
   G.NodeFilter = NodeFilter;
   function walker(root, what, filter) {
@@ -2286,8 +2455,16 @@
     createTreeWalker: walker,
     createNodeIterator: function (root, what, filter) { var w = walker(root, what, filter); var first = true; return { nextNode: function () { if (first) { first = false; if (root.nodeType === 1 || root.nodeType === 9) return root; } return w.nextNode(); }, previousNode: function () { return null; }, detach: function () {} }; },
     getSelection: function () { return selection; },
-    elementFromPoint: function () { return D.body; },
-    elementsFromPoint: function () { return [D.body, D.documentElement]; },
+    elementFromPoint: function (x, y) {
+      if (typeof x !== 'number' || typeof y !== 'number' || !isFinite(x) || !isFinite(y)) return null;
+      if (x < 0 || y < 0 || x >= G.innerWidth || y >= G.innerHeight) return null;
+      return N.hit(x, y);
+    },
+    elementsFromPoint: function (x, y) {
+      if (typeof x !== 'number' || typeof y !== 'number' || !isFinite(x) || !isFinite(y)) return [];
+      if (x < 0 || y < 0 || x >= G.innerWidth || y >= G.innerHeight) return [];
+      return N.hits(x, y);
+    },
     caretRangeFromPoint: function () { return null; },
     exitFullscreen: function () { return resolved(undefined); },
     exitPointerLock: function () {},
@@ -2298,6 +2475,60 @@
     createProcessingInstruction: function () { return D.createComment(''); },
     createCDATASection: function (t) { return D.createTextNode(t); }
   });
+  function makeSubDocument(title, htmlSrc) {
+    var doc = Object.create(D);
+    var root = D.createElement('html');
+    var head = D.createElement('head');
+    var body = D.createElement('body');
+    root.appendChild(head);
+    root.appendChild(body);
+    if (title !== undefined && title !== null) {
+      var t = D.createElement('title');
+      t.textContent = String(title);
+      head.appendChild(t);
+    }
+    if (htmlSrc !== undefined && htmlSrc !== null) {
+      var s = String(htmlSrc);
+      var bm = /<body[^>]*>([\s\S]*?)<\/body>/i.exec(s);
+      var hm = /<head[^>]*>([\s\S]*?)<\/head>/i.exec(s);
+      if (hm) head.innerHTML = hm[1];
+      if (bm) {
+        body.innerHTML = bm[1];
+      } else {
+        body.innerHTML = s
+          .replace(/<!doctype[^>]*>/i, '')
+          .replace(/<\/?html[^>]*>/gi, '')
+          .replace(/<head[^>]*>[\s\S]*?<\/head>/i, '');
+      }
+    }
+    getter(doc, 'nodeType', function () { return 9; });
+    getter(doc, 'documentElement', function () { return root; });
+    getter(doc, 'head', function () { return head; });
+    getter(doc, 'body', function () { return body; });
+    getter(doc, 'title', function () {
+      var el = head.querySelector('title');
+      return el ? el.textContent : '';
+    }, function (v) {
+      var el = head.querySelector('title');
+      if (!el) { el = D.createElement('title'); head.appendChild(el); }
+      el.textContent = String(v);
+    });
+    def(doc, 'querySelector', function (sel) { return root.querySelector(sel); });
+    def(doc, 'querySelectorAll', function (sel) { return root.querySelectorAll(sel); });
+    def(doc, 'getElementsByTagName', function (t) { return root.getElementsByTagName(t); });
+    def(doc, 'getElementsByClassName', function (c) { return root.getElementsByClassName(c); });
+    def(doc, 'getElementById', function (id) {
+      return root.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
+    });
+    return doc;
+  }
+  function DOMParser() {}
+  methods(DOMParser.prototype, {
+    parseFromString: function (str, type) {
+      return makeSubDocument(undefined, str);
+    }
+  });
+  G.DOMParser = DOMParser;
   var docProps = {
     defaultView: G, referrer: '', characterSet: 'UTF-8', charset: 'UTF-8', inputEncoding: 'UTF-8',
     contentType: 'text/html', designMode: 'off', hidden: false, visibilityState: 'visible',
@@ -2305,7 +2536,16 @@
     fonts: fonts, timeline: { currentTime: 0 }, wasDiscarded: false, prerendering: false, xmlVersion: null,
     implementation: {
       hasFeature: function () { return true; },
-      createHTMLDocument: function () { throw new DOMException('createHTMLDocument não suportado', 'NotSupportedError'); }
+      createHTMLDocument: function (title) { return makeSubDocument(title, undefined); },
+      createDocumentType: function (q, pub, sys) { return { nodeType: 10, name: String(q || ''), publicId: String(pub || ''), systemId: String(sys || '') }; },
+      createDocument: function (ns, q) {
+        var d = makeSubDocument(undefined, undefined);
+        if (q) {
+          while (d.documentElement.firstChild) d.documentElement.removeChild(d.documentElement.firstChild);
+          d.documentElement.appendChild(D.createElement(String(q)));
+        }
+        return d;
+      }
     }
   };
   Object.keys(docProps).forEach(function (k) { var v = docProps[k]; getter(DP, k, function () { return v; }); });
@@ -2317,24 +2557,305 @@
   getter(DP, 'plugins', function () { return []; });
   getter(DP, 'all', function () { return D.getElementsByTagName('*'); });
 
-  // Elementos: stubs que bibliotecas usam para detecção.
+  // Web Animations API (WAAPI) dirigida por requestAnimationFrame.
+  var waapiAnims = [];
+  var waapiRaf = false;
+  var WAAPI_COLORS = {
+    transparent: [0, 0, 0, 0], black: [0, 0, 0, 1], white: [255, 255, 255, 1],
+    red: [255, 0, 0, 1], green: [0, 128, 0, 1], blue: [0, 0, 255, 1],
+    yellow: [255, 255, 0, 1], cyan: [0, 255, 255, 1], magenta: [255, 0, 255, 1],
+    gray: [128, 128, 128, 1], grey: [128, 128, 128, 1], orange: [255, 165, 0, 1]
+  };
+  function parseColorStr(s) {
+    s = String(s).trim().toLowerCase();
+    if (WAAPI_COLORS[s]) return WAAPI_COLORS[s];
+    var m = /^#([0-9a-f]{3,8})$/.exec(s);
+    if (m) {
+      var h = m[1];
+      if (h.length === 3 || h.length === 4) {
+        return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16), h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1];
+      }
+      if (h.length === 6 || h.length === 8) {
+        return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
+      }
+    }
+    m = /^rgba?\(\s*([^)]+)\)$/.exec(s);
+    if (m) {
+      var p = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+      if (p.length >= 3 && !isNaN(p[0]) && !isNaN(p[1]) && !isNaN(p[2])) {
+        return [p[0], p[1], p[2], p.length >= 4 && !isNaN(p[3]) ? p[3] : 1];
+      }
+    }
+    return null;
+  }
+  function parseNumUnit(v) {
+    if (typeof v === 'number' && isFinite(v)) return [v, ''];
+    var m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z%]*)$/i.exec(String(v).trim());
+    return m ? [parseFloat(m[1]), m[2]] : null;
+  }
+  function parseTransformFns(s) {
+    var out = [], re = /([a-zA-Z]+)\(([^)]*)\)/g, m;
+    while ((m = re.exec(String(s))) !== null) {
+      var args = m[2].split(',').map(function (x) { return parseNumUnit(x); });
+      if (args.some(function (a) { return !a; })) return null;
+      out.push({ fn: m[1], args: args });
+    }
+    return out.length ? out : null;
+  }
+  function lerpVal(a, b, t) {
+    if (a === b) return t < 0.5 ? a : b;
+    var na = parseNumUnit(a), nb = parseNumUnit(b);
+    if (na && nb && (na[1] === nb[1] || na[0] === 0 || nb[0] === 0)) {
+      var unit = na[1] || nb[1];
+      var v = na[0] + (nb[0] - na[0]) * t;
+      return unit ? (Math.round(v * 1000) / 1000) + unit : String(Math.round(v * 10000) / 10000);
+    }
+    var ca = parseColorStr(a), cb = parseColorStr(b);
+    if (ca && cb) {
+      var r = Math.round(ca[0] + (cb[0] - ca[0]) * t);
+      var g = Math.round(ca[1] + (cb[1] - ca[1]) * t);
+      var bl = Math.round(ca[2] + (cb[2] - ca[2]) * t);
+      var al = Math.round((ca[3] + (cb[3] - ca[3]) * t) * 1000) / 1000;
+      return 'rgba(' + r + ',' + g + ',' + bl + ',' + al + ')';
+    }
+    var ta = parseTransformFns(a), tb = parseTransformFns(b);
+    if (ta && tb && ta.length === tb.length && ta.every(function (x, i) { return x.fn === tb[i].fn && x.args.length === tb[i].args.length; })) {
+      return ta.map(function (x, i) {
+        var vals = x.args.map(function (argA, j) {
+          var argB = tb[i].args[j];
+          var u = argA[1] || argB[1];
+          var v = Math.round((argA[0] + (argB[0] - argA[0]) * t) * 1000) / 1000;
+          return v + u;
+        });
+        return x.fn + '(' + vals.join(', ') + ')';
+      }).join(' ');
+    }
+    return t < 0.5 ? a : b;
+  }
+  function cubicBezierAt(x1, y1, x2, y2, t) {
+    if (t <= 0) return 0; if (t >= 1) return 1;
+    var u = t;
+    for (var i = 0; i < 6; i++) {
+      var iu = 1 - u;
+      var x = 3 * iu * iu * u * x1 + 3 * iu * u * u * x2 + u * u * u;
+      var dx = 3 * iu * iu * x1 + 6 * iu * u * (x2 - x1) + 3 * u * u * (1 - x2);
+      if (Math.abs(dx) < 1e-6) break;
+      u = Math.max(0, Math.min(1, u - (x - t) / dx));
+    }
+    var iu = 1 - u;
+    return 3 * iu * iu * u * y1 + 3 * iu * u * u * y2 + u * u * u;
+  }
+  function makeEasing(name) {
+    var s = String(name || 'linear').trim().toLowerCase();
+    if (s === 'linear') return function (t) { return t; };
+    if (s === 'ease') return function (t) { return cubicBezierAt(0.25, 0.1, 0.25, 1, t); };
+    if (s === 'ease-in') return function (t) { return cubicBezierAt(0.42, 0, 1, 1, t); };
+    if (s === 'ease-out') return function (t) { return cubicBezierAt(0, 0, 0.58, 1, t); };
+    if (s === 'ease-in-out') return function (t) { return cubicBezierAt(0.42, 0, 0.58, 1, t); };
+    var m = /^cubic-bezier\(\s*([^)]+)\)$/.exec(s);
+    if (m) {
+      var p = m[1].split(',').map(Number);
+      if (p.length === 4 && p.every(isFinite)) return function (t) { return cubicBezierAt(p[0], p[1], p[2], p[3], t); };
+    }
+    m = /^steps\(\s*(\d+)(?:\s*,\s*([^)]+))?\)$/.exec(s);
+    if (m) {
+      var n = Math.max(1, parseInt(m[1], 10));
+      var start = m[2] && m[2].indexOf('start') >= 0;
+      return function (t) { return Math.min(1, (Math.floor(t * n) + (start ? 1 : 0)) / n); };
+    }
+    return function (t) { return t; };
+  }
+  function normalizeKeyframes(kf) {
+    var list = [];
+    if (Array.isArray(kf)) {
+      list = kf.map(function (o) { return Object.assign({}, o || {}); });
+    } else if (kf && typeof kf === 'object') {
+      var props = [], maxLen = 0;
+      for (var k in kf) {
+        if (k === 'offset' || k === 'easing' || k === 'composite') continue;
+        var arr = Array.isArray(kf[k]) ? kf[k] : [kf[k]];
+        props.push([k, arr]);
+        if (arr.length > maxLen) maxLen = arr.length;
+      }
+      for (var i = 0; i < maxLen; i++) {
+        var frame = {};
+        props.forEach(function (p) { if (i < p[1].length) frame[p[0]] = p[1][i]; });
+        list.push(frame);
+      }
+    }
+    if (!list.length) return [];
+    var n = list.length;
+    for (var i = 0; i < n; i++) {
+      if (list[i].offset === undefined || list[i].offset === null) {
+        list[i].offset = n === 1 ? 1 : i / (n - 1);
+      } else {
+        list[i].offset = Number(list[i].offset);
+      }
+    }
+    list.sort(function (a, b) { return a.offset - b.offset; });
+    return list;
+  }
+  function sampleKeyframes(el, frames, progress) {
+    if (!frames.length || !el.style) return;
+    var props = Object.create(null);
+    frames.forEach(function (f) {
+      for (var k in f) if (k !== 'offset' && k !== 'easing' && k !== 'composite') props[k] = true;
+    });
+    for (var prop in props) {
+      var pts = [];
+      frames.forEach(function (f) { if (f[prop] !== undefined) pts.push({ offset: f.offset, val: f[prop] }); });
+      if (!pts.length) continue;
+      var val;
+      if (progress <= pts[0].offset || pts.length === 1) val = pts[0].val;
+      else if (progress >= pts[pts.length - 1].offset) val = pts[pts.length - 1].val;
+      else {
+        for (var i = 0; i < pts.length - 1; i++) {
+          if (progress >= pts[i].offset && progress <= pts[i + 1].offset) {
+            var span = pts[i + 1].offset - pts[i].offset;
+            var localT = span > 0 ? (progress - pts[i].offset) / span : 1;
+            val = lerpVal(pts[i].val, pts[i + 1].val, localT);
+            break;
+          }
+        }
+      }
+      try { el.style[prop] = val; } catch (e) { /* nada */ }
+    }
+  }
+  function tickWaapi(now) {
+    waapiRaf = false;
+    var next = [];
+    for (var i = 0; i < waapiAnims.length; i++) {
+      var a = waapiAnims[i];
+      if (a.playState !== 'running') continue;
+      if (a._start === null) a._start = now - a.currentTime / (a.playbackRate || 1);
+      var elapsed = (now - a._start) * a.playbackRate;
+      a.currentTime = elapsed;
+      var activeDur = a._dur * a._iters;
+      if (elapsed < a._delay) {
+        if (a._fill === 'backwards' || a._fill === 'both') {
+          var p0 = (a._dir === 'reverse' || a._dir === 'alternate-reverse') ? 1 : 0;
+          sampleKeyframes(a._el, a._frames, a._ease(p0));
+        }
+        next.push(a);
+        continue;
+      }
+      var activeTime = elapsed - a._delay;
+      if (isFinite(activeDur) && activeTime >= activeDur) {
+        var iterIdx = a._iters > 0 ? Math.max(0, Math.ceil(a._iters) - 1) : 0;
+        var rev = a._dir === 'reverse' || (a._dir === 'alternate' && iterIdx % 2 === 1) || (a._dir === 'alternate-reverse' && iterIdx % 2 === 0);
+        var endP = a._dur > 0 ? (rev ? 0 : 1) : 1;
+        a.playState = 'finished';
+        a.currentTime = a._delay + activeDur;
+        if (a._fill === 'forwards' || a._fill === 'both') sampleKeyframes(a._el, a._frames, a._ease(endP));
+        a._resolve(a);
+        var ev = new Event('finish');
+        if (typeof a.onfinish === 'function') callListener(a.onfinish, a, ev);
+        dispatch(a, ev);
+        continue;
+      }
+      var iter = a._dur > 0 ? Math.floor(activeTime / a._dur) : 0;
+      var rawP = a._dur > 0 ? (activeTime % a._dur) / a._dur : 1;
+      var rev = a._dir === 'reverse' || (a._dir === 'alternate' && iter % 2 === 1) || (a._dir === 'alternate-reverse' && iter % 2 === 0);
+      var p = rev ? 1 - rawP : rawP;
+      a._progress = a._ease(p);
+      sampleKeyframes(a._el, a._frames, a._progress);
+      next.push(a);
+    }
+    waapiAnims = next;
+    if (waapiAnims.length && !waapiRaf) {
+      waapiRaf = true;
+      requestAnimationFrame(tickWaapi);
+    }
+  }
+  function scheduleWaapi() {
+    if (!waapiRaf && waapiAnims.length) {
+      waapiRaf = true;
+      requestAnimationFrame(tickWaapi);
+    }
+  }
+
   var ELP = G.Element.prototype;
   methods(ELP, {
     animate: function (keyframes, opts) {
       var el = this;
-      var kf = Array.isArray(keyframes) ? keyframes[keyframes.length - 1] : keyframes;
-      var fill = opts && typeof opts === 'object' ? opts.fill : undefined;
+      var o = typeof opts === 'number' ? { duration: opts } : (opts && typeof opts === 'object' ? opts : {});
+      var frames = normalizeKeyframes(keyframes);
+      var dur = Math.max(0, Number(o.duration) || 0);
+      var delay = Number(o.delay) || 0;
+      var iters = o.iterations === undefined ? 1 : Math.max(0, Number(o.iterations));
+      var dir = o.direction || 'normal';
+      var fill = o.fill || 'none';
+      var ease = makeEasing(o.easing);
       var a = Object.create(ETP);
-      a.playState = 'finished'; a.currentTime = 0; a.playbackRate = 1; a.onfinish = null; a.oncancel = null; a.id = '';
-      a.effect = { getComputedTiming: function () { return { progress: 1 }; }, getKeyframes: function () { return [].concat(keyframes || []); }, updateTiming: function () {} };
-      a.cancel = function () {}; a.finish = function () {}; a.play = function () {}; a.pause = function () {}; a.reverse = function () {};
-      a.commitStyles = function () { applyFrame(el, kf); };
-      a.persist = function () {}; a.updatePlaybackRate = function () {};
-      if (kf && (fill === 'forwards' || fill === 'both')) applyFrame(el, kf);
-      a.finished = resolved(a);
+      var resFn, rejFn, settled = false;
+      a.finished = new Promise(function (res, rej) { resFn = res; rejFn = rej; });
       a.ready = resolved(a);
-      setTimeout(function () { var e = new Event('finish'); if (typeof a.onfinish === 'function') callListener(a.onfinish, a, e); dispatch(a, e); }, 0);
+      a._el = el; a._frames = frames; a._dur = dur; a._delay = delay; a._iters = iters;
+      a._dir = dir; a._fill = fill; a._ease = ease; a._start = N.now(); a._progress = 0;
+      a._resolve = function (v) { if (!settled) { settled = true; resFn(v); } };
+      a._reject = function (e) { if (!settled) { settled = true; rejFn(e); } };
+      a.id = o.id ? String(o.id) : '';
+      a.playState = 'running'; a.currentTime = 0; a.playbackRate = 1;
+      a.onfinish = null; a.oncancel = null;
+      a.effect = {
+        getComputedTiming: function () { return { progress: a.playState === 'finished' ? 1 : a._progress, duration: dur, delay: delay, iterations: iters, fill: fill }; },
+        getKeyframes: function () { return frames.slice(); },
+        updateTiming: function (t) { if (t && t.duration !== undefined) a._dur = Math.max(0, Number(t.duration) || 0); }
+      };
+      a.cancel = function () {
+        if (a.playState === 'idle') return;
+        a.playState = 'idle';
+        var idx = waapiAnims.indexOf(a);
+        if (idx >= 0) waapiAnims.splice(idx, 1);
+        a._reject(new DOMException('The user aborted a request.', 'AbortError'));
+        setTimeout(function () {
+          var e = new Event('cancel');
+          if (typeof a.oncancel === 'function') callListener(a.oncancel, a, e);
+          dispatch(a, e);
+        }, 0);
+      };
+      a.finish = function () {
+        if (a.playState === 'finished') return;
+        a.playState = 'finished';
+        var idx = waapiAnims.indexOf(a);
+        if (idx >= 0) waapiAnims.splice(idx, 1);
+        var activeDur = a._dur * a._iters;
+        a.currentTime = isFinite(activeDur) ? a._delay + activeDur : a.currentTime;
+        a._progress = 1;
+        if (fill === 'forwards' || fill === 'both') sampleKeyframes(el, frames, 1);
+        a._resolve(a);
+        var e = new Event('finish');
+        if (typeof a.onfinish === 'function') callListener(a.onfinish, a, e);
+        dispatch(a, e);
+      };
+      a.pause = function () { if (a.playState === 'running') a.playState = 'paused'; };
+      a.play = function () {
+        if (a.playState === 'running') return;
+        a.playState = 'running';
+        a._start = N.now() - a.currentTime / (a.playbackRate || 1);
+        if (waapiAnims.indexOf(a) < 0) waapiAnims.push(a);
+        scheduleWaapi();
+      };
+      a.reverse = function () { a.playbackRate = -a.playbackRate; };
+      a.commitStyles = function () { if (frames.length) sampleKeyframes(el, frames, a.playState === 'finished' ? 1 : a._progress); };
+      a.persist = function () {};
+      a.updatePlaybackRate = function (r) { a.playbackRate = Number(r) || 1; };
+      if (dur === 0 && delay <= 0 && isFinite(iters)) {
+        a.playState = 'finished';
+        a._progress = 1;
+        if (frames.length && (fill === 'forwards' || fill === 'both')) sampleKeyframes(el, frames, 1);
+        a._resolve(a);
+        setTimeout(function () { var e = new Event('finish'); if (typeof a.onfinish === 'function') callListener(a.onfinish, a, e); dispatch(a, e); }, 0);
+      } else {
+        if (delay <= 0 && frames.length) sampleKeyframes(el, frames, ease(0));
+        waapiAnims.push(a);
+        scheduleWaapi();
+      }
       return a;
+    },
+    getAnimations: function () {
+      var el = this;
+      return waapiAnims.filter(function (a) { return a._el === el; });
     },
     attachInternals: function () { return { setFormValue: function () {}, setValidity: function () {}, states: { add: function () {}, delete: function () {}, has: function () { return false; } } }; },
     requestFullscreen: function () { return rejected(new TypeError('fullscreen não suportado')); },
@@ -2342,25 +2863,157 @@
     checkVisibility: function () { return !!N.rect(this); },
     computedStyleMap: function () { return { get: function () { return null; } }; }
   });
-  function applyFrame(el, kf) {
-    if (!kf || typeof kf !== 'object' || !el.style) return;
-    for (var k in kf) {
-      if (k === 'offset' || k === 'easing' || k === 'composite') continue;
-      var v = kf[k];
-      if (Array.isArray(v)) v = v[v.length - 1];
-      try { el.style[k] = v; } catch (e) { /* nada */ }
-    }
+  // @dom:canvas@
+  function canvasDim(el, attr, defVal) {
+    var v = el.getAttribute(attr);
+    if (v === null) return defVal;
+    var n = parseInt(v, 10);
+    return isNaN(n) || n < 0 ? defVal : n;
   }
+  getter(G.HTMLCanvasElement.prototype, 'width', function () {
+    return canvasDim(this, 'width', 300);
+  }, function (v) {
+    var n = parseInt(v, 10);
+    var w = isNaN(n) || n < 0 ? 300 : n;
+    this.setAttribute('width', String(w));
+    N.canvasResize(N.nodeId(this), w, canvasDim(this, 'height', 150));
+  });
+  getter(G.HTMLCanvasElement.prototype, 'height', function () {
+    return canvasDim(this, 'height', 150);
+  }, function (v) {
+    var n = parseInt(v, 10);
+    var h = isNaN(n) || n < 0 ? 150 : n;
+    this.setAttribute('height', String(h));
+    N.canvasResize(N.nodeId(this), canvasDim(this, 'width', 300), h);
+  });
   methods(G.HTMLCanvasElement.prototype, {
-    getContext: function () { return null; },
-    toDataURL: function () { return 'data:,'; },
-    toBlob: function (cb) { setTimeout(function () { cb(null); }, 0); },
+    getContext: function (kind) {
+      if (String(kind || '').toLowerCase() !== '2d') return null;
+      if (!this.__ctx2d) {
+        N.canvasInit(N.nodeId(this));
+        def(this, '__ctx2d', new CanvasRenderingContext2D(this));
+      }
+      return this.__ctx2d;
+    },
+    toDataURL: function () { return N.canvasToDataUrl(N.nodeId(this)); },
+    toBlob: function (cb, type) {
+      var url = N.canvasToDataUrl(N.nodeId(this));
+      var b64 = url.indexOf(',') >= 0 ? url.slice(url.indexOf(',') + 1) : '';
+      var bin = atob(b64);
+      var arr = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      var blob = typeof Blob === 'function' ? new Blob([arr], { type: type || 'image/png' }) : null;
+      setTimeout(function () { if (typeof cb === 'function') cb(blob); }, 0);
+    },
     captureStream: function () { return null; },
     transferControlToOffscreen: function () { throw new DOMException('não suportado', 'NotSupportedError'); }
   });
   methods(G.HTMLMediaElement.prototype, {
-    play: function () { return rejected(new DOMException('play() failed because the user didn\'t interact with the document first.', 'NotAllowedError')); }
+    play: function () {
+      N.mediaPlay(this);
+      return resolved(undefined);
+    }
   });
+  getter(G.HTMLIFrameElement.prototype, 'srcdoc', function () { return this.getAttribute('srcdoc') || ''; }, function (v) {
+    var html = String(v);
+    this.setAttribute('srcdoc', html);
+    this.__idoc = null;
+    N.iframeSetHtml(this, html);
+  });
+  getter(G.HTMLIFrameElement.prototype, 'contentDocument', function () {
+    if (!this.__idoc) {
+      var html = this.getAttribute('srcdoc') || '<!doctype html><html><head></head><body></body></html>';
+      this.__idoc = new G.DOMParser().parseFromString(html, 'text/html');
+    }
+    return this.__idoc;
+  });
+  getter(G.HTMLIFrameElement.prototype, 'contentWindow', function () {
+    var fr = this;
+    if (!this.__iwin) {
+      var w = Object.create(ETP);
+      w.onmessage = null;
+      getter(w, 'document', function () { return fr.contentDocument; });
+      getter(w, 'self', function () { return w; });
+      getter(w, 'window', function () { return w; });
+      w.parent = G;
+      w.top = G;
+      w.postMessage = function (data, targetOrigin) {
+        var origin = location.origin || '';
+        if (targetOrigin && targetOrigin !== '*' && targetOrigin !== origin) return;
+        var cloned = clone(data, hasMap ? new Map() : null);
+        setTimeout(function () {
+          trustedFlag = true;
+          var e;
+          try { e = new G.MessageEvent('message', { data: cloned, origin: origin, source: G }); } finally { trustedFlag = false; }
+          if (typeof w.onmessage === 'function') callListener(w.onmessage, w, e);
+          dispatch(w, e);
+        }, 0);
+      };
+      this.__iwin = w;
+    }
+    return this.__iwin;
+  });
+
+  def(G, '__rush_make_file_list', function (items) {
+    var list = {
+      length: items.length,
+      item: function (i) { return (i >= 0 && i < this.length) ? this[i] : null; }
+    };
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      list[i] = new G.File([bytes(it[2])], it[0], { type: it[1], lastModified: it[3] });
+    }
+    if (G.Symbol && G.Symbol.iterator) {
+      def(list, G.Symbol.iterator, function () {
+        var idx = 0;
+        return { next: function () { return idx < list.length ? { value: list[idx++], done: false } : { value: undefined, done: true }; } };
+      });
+    }
+    return list;
+  });
+
+  def(G, '__rush_set_opener', function (has) {
+    if (has) {
+      G.opener = {
+        closed: false,
+        postMessage: function (data, targetOrigin) {
+          var json = JSON.stringify(data === undefined ? null : data);
+          N.postMessageOpener(json, targetOrigin == null ? '*' : String(targetOrigin));
+        }
+      };
+    } else {
+      G.opener = null;
+    }
+  });
+  def(G, '__rush_dispatch_message', function (jsonData, origin, sourceIsOpener) {
+    var data;
+    try { data = JSON.parse(jsonData); } catch (_) { data = jsonData; }
+    var src = sourceIsOpener ? G.opener : null;
+    trustedFlag = true;
+    var e;
+    try { e = new G.MessageEvent('message', { data: data, origin: origin, source: src }); } finally { trustedFlag = false; }
+    dispatch(G, e);
+  });
+  // ----------------------------------------------------------- Web Workers
+  var activeWorkers = Object.create(null);
+  function Worker(url) {
+    if (arguments.length < 1) throw new TypeError("Failed to construct 'Worker': 1 argument required.");
+    var u = String(url);
+    var inline = null;
+    if (blobUrls[u]) inline = N.textDecode(blobUrls[u]._b);
+    var id = N.workerSpawn(u, inline);
+    def(this, '_wid', id);
+    this.onmessage = null;
+    this.onerror = null;
+    activeWorkers[id] = this;
+  }
+  Worker.prototype = Object.create(EventTarget.prototype);
+  def(Worker.prototype, 'constructor', Worker);
+  methods(Worker.prototype, {
+    postMessage: function (data) { N.workerSend(this._wid, JSON.stringify(data === undefined ? null : data)); },
+    terminate: function () { N.workerTerminate(this._wid); delete activeWorkers[this._wid]; }
+  });
+  G.Worker = Worker;
   methods(G.HTMLDialogElement.prototype, {
     show: function () { this.setAttribute('open', ''); },
     showModal: function () { this.setAttribute('open', ''); },
@@ -2470,17 +3123,7 @@
     input: function (kind, target, type, init) {
       init.view = G;
       var C = G[kind] || Event;
-      var post = type === 'click' ? preActivate(target) : null;
-      var ok = dispatch(target, trusted(C, type, init));
-      if (post) post(ok);
-      if (ok && type === 'click') activate(target, null, true);
-      if (ok && type === 'mousedown') {
-        var f = closestFocusable(target);
-        if (f && f !== D.activeElement) f.focus();
-        else if (!f && D.activeElement && D.activeElement !== D.body) D.activeElement.blur();
-      }
-      if (ok && type === 'keydown') keyDefault(init);
-      return ok;
+      return dispatch(target, trusted(C, type, init));
     },
     moDeliver: function (id, list) {
       var o = observers[id];
@@ -2489,9 +3132,24 @@
       callListener(function () { return o._cb.call(o, recs, o); }, o);
     },
     afterLayout: runGeo,
+    workerDispatch: function (id, kind, payload) {
+      var w = activeWorkers[id];
+      if (!w) return;
+      if (kind === 'message') {
+        var ev = new Event('message');
+        ev.data = JSON.parse(payload);
+        if (typeof w.onmessage === 'function') w.onmessage.call(w, ev);
+        w.dispatchEvent(ev);
+      } else if (kind === 'error') {
+        var ev = new Event('error');
+        ev.message = payload;
+        if (typeof w.onerror === 'function') w.onerror.call(w, ev);
+        w.dispatchEvent(ev);
+      }
+    },
     mediaChanged: mediaChanged,
     resized: function () { mediaChanged(); dispatch(G, trusted(UIEvent, 'resize', {})); runGeo(); },
-    scrolled: function () { dispatch(D, trusted(Event, 'scroll', { bubbles: true })); runGeo(); },
+    scrolled: function () { dispatch(D, trusted(Event, 'scroll', { bubbles: true })); onScrollGeo(); },
     rejection: function (promise, reason) {
       var e = trusted(G.PromiseRejectionEvent, 'unhandledrejection', { cancelable: true, promise: promise, reason: reason });
       if (dispatch(G, e)) N.error('Uncaught (in promise) ' + errText(reason));

@@ -1,0 +1,708 @@
+use super::*;
+
+fn body(frame: &[u8]) -> &[u8] {
+    let n = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    assert_eq!(n, frame.len() - 4, "prefixo de tamanho");
+    &frame[4..]
+}
+
+fn to_renderer_samples() -> Vec<ToRenderer> {
+    let mods = Mods {
+        ctrl: true,
+        shift: false,
+        alt: true,
+        meta: false,
+    };
+    vec![
+        ToRenderer::Init {
+            js: true,
+            reduced_motion: false,
+        },
+        ToRenderer::Commit(Commit {
+            nav: 3,
+            url: "https://exemplo.com/ã".into(),
+            status: 200,
+            content_type: "text/html; charset=utf-8".into(),
+            body: b"<p>oi</p>".to_vec(),
+            error: None,
+        }),
+        ToRenderer::Commit(Commit {
+            nav: 4,
+            url: "https://x.invalid/".into(),
+            status: 0,
+            content_type: String::new(),
+            body: Vec::new(),
+            error: Some("DNS falhou".into()),
+        }),
+        ToRenderer::Resize {
+            view: Viewport {
+                width: 1024.0,
+                height: 700.5,
+                scale: 1.25,
+            },
+            surface: Some(Surface {
+                width: 1280,
+                height: 876,
+                handle: 0x1234,
+                bytes: 1280 * 876 * 4,
+            }),
+        },
+        ToRenderer::Resize {
+            view: Viewport {
+                width: 10.0,
+                height: 10.0,
+                scale: 1.0,
+            },
+            surface: None,
+        },
+        ToRenderer::Visibility(false),
+        ToRenderer::Input {
+            seq: 9,
+            event: InputEvent::MouseMove { x: 1.5, y: -2.0 },
+        },
+        ToRenderer::Input {
+            seq: 10,
+            event: InputEvent::MouseLeave,
+        },
+        ToRenderer::Input {
+            seq: 11,
+            event: InputEvent::Click {
+                x: 3.0,
+                y: 4.0,
+                button: Button::Middle,
+                mods,
+            },
+        },
+        ToRenderer::Input {
+            seq: 12,
+            event: InputEvent::Wheel {
+                dy: -100.0,
+                smooth: true,
+            },
+        },
+        ToRenderer::Input {
+            seq: 13,
+            event: InputEvent::Key {
+                key: "ArrowDown".into(),
+                mods,
+            },
+        },
+        ToRenderer::Input {
+            seq: 14,
+            event: InputEvent::MouseDown {
+                x: 12.5,
+                y: 34.0,
+                button: Button::Left,
+                mods,
+            },
+        },
+        ToRenderer::Input {
+            seq: 15,
+            event: InputEvent::MouseUp {
+                x: 12.5,
+                y: 34.0,
+                button: Button::Right,
+                mods,
+            },
+        },
+        ToRenderer::Input {
+            seq: 16,
+            event: InputEvent::KeyDown {
+                key: "a".into(),
+                code: "KeyA".into(),
+                text: "a".into(),
+                mods,
+                repeat: true,
+            },
+        },
+        ToRenderer::Input {
+            seq: 17,
+            event: InputEvent::KeyUp {
+                key: "a".into(),
+                code: "KeyA".into(),
+                mods,
+            },
+        },
+        ToRenderer::Input {
+            seq: 18,
+            event: InputEvent::TextInput("olá".into()),
+        },
+        ToRenderer::Input {
+            seq: 19,
+            event: InputEvent::Paste("colado".into()),
+        },
+        ToRenderer::Input {
+            seq: 20,
+            event: InputEvent::ScrollTo(123.5),
+        },
+        ToRenderer::FrameAck,
+        ToRenderer::Ping(77),
+        ToRenderer::FetchDone {
+            id: 5,
+            result: Ok(FetchResponse {
+                url: "https://a.com/x.css".into(),
+                status: 200,
+                status_text: "OK".into(),
+                headers: vec![("content-type".into(), "text/css".into())],
+                body: b"p{color:red}".to_vec(),
+                redirected: true,
+                kind: 1,
+                from_cache: true,
+            }),
+        },
+        ToRenderer::FetchDone {
+            id: 6,
+            result: Err("recusado".into()),
+        },
+        ToRenderer::CookieValue {
+            id: 7,
+            value: Some("a=1; b=2".into()),
+        },
+        ToRenderer::CookieValue { id: 8, value: None },
+        ToRenderer::Capture {
+            max_height: 6000,
+            js_wait_ms: 1500,
+        },
+        ToRenderer::Shutdown,
+        ToRenderer::StreamHead {
+            id: 9,
+            resp: FetchResponse {
+                url: "https://a.com/stream".into(),
+                status: 200,
+                status_text: "OK".into(),
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: Vec::new(),
+                redirected: false,
+                kind: 0,
+                from_cache: false,
+            },
+        },
+        ToRenderer::StreamChunk {
+            id: 9,
+            data: b"data: oi\n\n".to_vec(),
+        },
+        ToRenderer::StreamEnd {
+            id: 9,
+            error: None,
+        },
+        ToRenderer::WsEvent {
+            id: 10,
+            event: WsEventMsg::Open {
+                protocol: "chat".into(),
+                extensions: String::new(),
+            },
+        },
+        ToRenderer::WsEvent {
+            id: 10,
+            event: WsEventMsg::Text("ola".into()),
+        },
+        ToRenderer::WsEvent {
+            id: 10,
+            event: WsEventMsg::Binary(vec![1, 2, 3]),
+        },
+        ToRenderer::WsEvent {
+            id: 10,
+            event: WsEventMsg::Closed {
+                code: 1000,
+                reason: "bye".into(),
+                clean: true,
+            },
+        },
+        ToRenderer::Stop,
+        ToRenderer::Find {
+            query: "rush".into(),
+            forward: true,
+            step: false,
+        },
+        ToRenderer::ContextQuery {
+            id: 42,
+            x: 120.5,
+            y: 340.25,
+        },
+        ToRenderer::StorageData {
+            id: 7,
+            entries: vec![("theme".into(), "dark".into()), ("token".into(), "abc".into())],
+        },
+        ToRenderer::PostMessage {
+            data: "{\"ok\":true}".into(),
+            origin: "https://child.example".into(),
+            source_is_opener: false,
+        },
+        ToRenderer::SetOpener(true),
+        ToRenderer::FilePicked {
+            id: 99,
+            files: vec![PickedFile {
+                name: "hello.txt".into(),
+                mime: "text/plain".into(),
+                bytes: b"hello world".to_vec(),
+                last_modified: 1_700_000_000_000,
+            }],
+        },
+    ]
+}
+
+fn to_browser_samples() -> Vec<ToBrowser> {
+    vec![
+        ToBrowser::Hello {
+            version: VERSION,
+            pid: 4242,
+        },
+        ToBrowser::Fetch {
+            id: 1,
+            req: FetchRequest {
+                url: "https://a.com/api".into(),
+                method: "POST".into(),
+                headers: vec![("x-a".into(), "1".into())],
+                body: Some(b"{}".to_vec()),
+                mode: 3,
+                credentials: 1,
+                redirect: 0,
+                cache: 2,
+                referrer: Some("https://a.com/".into()),
+                origin: Some("https://a.com".into()),
+                destination: 5,
+            },
+        },
+        ToBrowser::Fetch {
+            id: 2,
+            req: FetchRequest {
+                url: "https://b.com/i.png".into(),
+                method: "GET".into(),
+                ..FetchRequest::default()
+            },
+        },
+        ToBrowser::GetCookie {
+            id: 3,
+            url: "https://a.com/".into(),
+        },
+        ToBrowser::SetCookie {
+            url: "https://a.com/".into(),
+            cookie: "x=1; Path=/".into(),
+        },
+        ToBrowser::Committed {
+            nav: 2,
+            url: "https://a.com/".into(),
+            title: "Início".into(),
+        },
+        ToBrowser::Loaded { nav: 2 },
+        ToBrowser::Title("Título".into()),
+        ToBrowser::Url("https://a.com/#b".into()),
+        ToBrowser::HistoryPush("https://a.com/next".into()),
+        ToBrowser::Copy("copiado".into()),
+        ToBrowser::Frame(Frame {
+            seq: 1,
+            input: 13,
+            width: 4,
+            height: 3,
+            rects: vec![
+                IRect {
+                    x: 0,
+                    y: 0,
+                    w: 2,
+                    h: 1,
+                },
+                IRect {
+                    x: 3,
+                    y: 2,
+                    w: 1,
+                    h: 1,
+                },
+            ],
+            pixels: Some(vec![0xFF0000, 0x00FF00, 0x0000FF]),
+            page_height: 3000.0,
+            scroll_y: 120.0,
+            paint_us: 900,
+        }),
+        ToBrowser::Frame(Frame {
+            seq: 2,
+            input: 0,
+            width: 1000,
+            height: 800,
+            rects: vec![IRect {
+                x: 0,
+                y: 0,
+                w: 1000,
+                h: 800,
+            }],
+            pixels: None,
+            page_height: 800.0,
+            scroll_y: 0.0,
+            paint_us: 0,
+        }),
+        ToBrowser::Cursor(Cursor::Pointer),
+        ToBrowser::HoverLink(Some("https://a.com/b".into())),
+        ToBrowser::HoverLink(None),
+        ToBrowser::Open {
+            url: "https://c.com/".into(),
+            disposition: Disposition::Background,
+        },
+        ToBrowser::Open {
+            url: "https://d.com/".into(),
+            disposition: Disposition::NewTab,
+        },
+        ToBrowser::Reload,
+        ToBrowser::Pong(77),
+        ToBrowser::Stats(PageStats {
+            nodes: 10,
+            parse_ms: 2,
+            layout_ms: 3.5,
+        }),
+        ToBrowser::Captured {
+            width: 2,
+            height: 2,
+            pixels: vec![1, 2, 3, 4],
+            report: "ok".into(),
+        },
+        ToBrowser::FetchStream {
+            id: 2,
+            req: FetchRequest {
+                url: "https://a.com/s".into(),
+                method: "GET".into(),
+                ..FetchRequest::default()
+            },
+        },
+        ToBrowser::StreamCancel(2),
+        ToBrowser::WsOpen {
+            id: 3,
+            url: "wss://a.com/ws".into(),
+            protocols: vec!["chat".into()],
+        },
+        ToBrowser::WsSend {
+            id: 3,
+            binary: false,
+            data: b"hi".to_vec(),
+        },
+        ToBrowser::WsClose {
+            id: 3,
+            code: 1000,
+            reason: "done".into(),
+        },
+        ToBrowser::FindResult {
+            current: 2,
+            total: 5,
+        },
+        ToBrowser::ContextMenu {
+            id: 42,
+            x: 120.5,
+            y: 340.25,
+            link: Some("https://a.com/next".into()),
+        },
+        ToBrowser::ContextMenu {
+            id: 43,
+            x: 10.0,
+            y: 20.0,
+            link: None,
+        },
+        ToBrowser::Favicon {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        },
+        ToBrowser::Download {
+            url: "https://a.com/file.zip".into(),
+            filename: Some("file.zip".into()),
+        },
+        ToBrowser::GetStorage {
+            id: 7,
+            url: "https://a.com/app".into(),
+        },
+        ToBrowser::SetStorage {
+            url: "https://a.com/app".into(),
+            entries: vec![("k".into(), "v".into())],
+        },
+        ToBrowser::PostMessage {
+            target_origin: "https://a.com".into(),
+            data: "{\"hi\":1}".into(),
+            source_url: "https://b.com/popup".into(),
+            to_opener: true,
+        },
+        ToBrowser::PickFile {
+            id: 99,
+            accept: ".png,image/*".into(),
+            multiple: true,
+        },
+    ]
+}
+
+#[test]
+fn every_message_round_trips() {
+    for m in to_renderer_samples() {
+        let f = m.encode();
+        assert_eq!(ToRenderer::decode(body(&f)).as_ref(), Ok(&m), "{m:?}");
+    }
+    for m in to_browser_samples() {
+        let f = m.encode();
+        assert_eq!(ToBrowser::decode(body(&f)).as_ref(), Ok(&m), "{m:?}");
+    }
+}
+
+#[test]
+fn truncated_and_extended_messages_are_rejected() {
+    for m in to_browser_samples() {
+        let f = m.encode();
+        let b = body(&f);
+        for cut in 0..b.len() {
+            assert!(
+                ToBrowser::decode(&b[..cut]).is_err(),
+                "{m:?} cortada em {cut}"
+            );
+        }
+        let mut longer = b.to_vec();
+        longer.push(0);
+        assert!(ToBrowser::decode(&longer).is_err(), "sobra: {m:?}");
+    }
+    for m in to_renderer_samples() {
+        let f = m.encode();
+        let b = body(&f);
+        for cut in 0..b.len() {
+            assert!(ToRenderer::decode(&b[..cut]).is_err());
+        }
+    }
+}
+
+#[test]
+fn hostile_fields_are_rejected() {
+    // Retângulo fora do quadro.
+    let bad = ToBrowser::Frame(Frame {
+        seq: 1,
+        input: 0,
+        width: 10,
+        height: 10,
+        rects: vec![IRect {
+            x: 5,
+            y: 5,
+            w: 6,
+            h: 1,
+        }],
+        pixels: None,
+        page_height: 0.0,
+        scroll_y: 0.0,
+        paint_us: 0,
+    });
+    assert!(ToBrowser::decode(body(&bad.encode())).is_err());
+    // Retângulo vazio e soma de x+w que daria a volta em u32.
+    for r in [
+        IRect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 1,
+        },
+        IRect {
+            x: u32::MAX,
+            y: 0,
+            w: 2,
+            h: 1,
+        },
+    ] {
+        let bad = ToBrowser::Frame(Frame {
+            seq: 1,
+            input: 0,
+            width: 10,
+            height: 10,
+            rects: vec![r],
+            pixels: None,
+            page_height: 0.0,
+            scroll_y: 0.0,
+            paint_us: 0,
+        });
+        assert!(ToBrowser::decode(body(&bad.encode())).is_err(), "{r:?}");
+    }
+    // Quadro maior que o teto.
+    let bad = ToBrowser::Frame(Frame {
+        seq: 1,
+        input: 0,
+        width: MAX_SIDE + 1,
+        height: 1,
+        rects: vec![],
+        pixels: None,
+        page_height: 0.0,
+        scroll_y: 0.0,
+        paint_us: 0,
+    });
+    assert!(ToBrowser::decode(body(&bad.encode())).is_err());
+    // Injeção de cabeçalho e método que não é token.
+    for (method, hk, hv) in [
+        ("GET", "x", "a\r\nHost: evil"),
+        ("GET", "bad name", "v"),
+        ("GE T", "x", "v"),
+        ("", "x", "v"),
+    ] {
+        let m = ToBrowser::Fetch {
+            id: 1,
+            req: FetchRequest {
+                url: "https://a.com/".into(),
+                method: method.into(),
+                headers: vec![(hk.into(), hv.into())],
+                ..FetchRequest::default()
+            },
+        };
+        assert!(
+            ToBrowser::decode(body(&m.encode())).is_err(),
+            "{method:?} {hk:?} {hv:?}"
+        );
+    }
+    // Enumeração fora da faixa.
+    let m = ToBrowser::Fetch {
+        id: 1,
+        req: FetchRequest {
+            url: "https://a.com/".into(),
+            method: "GET".into(),
+            destination: DESTINATION_MAX + 1,
+            ..FetchRequest::default()
+        },
+    };
+    assert!(ToBrowser::decode(body(&m.encode())).is_err());
+    // Assinatura errada no Hello.
+    let mut f = ToBrowser::Hello { version: 1, pid: 1 }.encode();
+    f[5] ^= 0xFF;
+    assert!(ToBrowser::decode(body(&f)).is_err());
+    // Captura que anuncia mais pixels do que traz.
+    let mut f = ToBrowser::Captured {
+        width: 2,
+        height: 2,
+        pixels: vec![1, 2, 3, 4],
+        report: String::new(),
+    }
+    .encode();
+    f[5..9].copy_from_slice(&1000u32.to_le_bytes());
+    assert!(ToBrowser::decode(body(&f)).is_err());
+    // Superfície que não cabe no objeto anunciado.
+    let m = ToRenderer::Resize {
+        view: Viewport {
+            width: 10.0,
+            height: 10.0,
+            scale: 1.0,
+        },
+        surface: Some(Surface {
+            width: 100,
+            height: 100,
+            handle: 8,
+            bytes: 100,
+        }),
+    };
+    assert!(ToRenderer::decode(body(&m.encode())).is_err());
+    // Escala absurda.
+    let m = ToRenderer::Resize {
+        view: Viewport {
+            width: 10.0,
+            height: 10.0,
+            scale: 1000.0,
+        },
+        surface: None,
+    };
+    assert!(ToRenderer::decode(body(&m.encode())).is_err());
+}
+
+/// Gerador pseudoaleatório pequeno (xorshift), para não depender de crates.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+}
+
+#[test]
+fn random_and_mutated_input_never_panics() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    // Bytes aleatórios.
+    for _ in 0..20_000 {
+        let n = (rng.next() % 64) as usize;
+        let b: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+        let _ = ToBrowser::decode(&b);
+        let _ = ToRenderer::decode(&b);
+    }
+    // Mensagens válidas com bytes trocados: decodificam ou dão erro, sem
+    // pânico nem alocação gigante.
+    let frames: Vec<Vec<u8>> = to_browser_samples()
+        .iter()
+        .map(ToBrowser::encode)
+        .chain(to_renderer_samples().iter().map(ToRenderer::encode))
+        .collect();
+    for f in &frames {
+        for _ in 0..400 {
+            let mut b = f[4..].to_vec();
+            let flips = 1 + rng.next() % 4;
+            for _ in 0..flips {
+                let i = (rng.next() as usize) % b.len();
+                b[i] = rng.next() as u8;
+            }
+            let _ = ToBrowser::decode(&b);
+            let _ = ToRenderer::decode(&b);
+        }
+    }
+}
+
+#[test]
+fn framing_over_pipe() {
+    let (mut r, mut w) = mem_pipe();
+    let msgs = to_browser_samples();
+    let writer = std::thread::spawn(move || {
+        for m in &msgs {
+            write_message(&mut w, &m.encode()).unwrap();
+        }
+    });
+    let mut got = Vec::new();
+    while let Some(b) = read_message(&mut r).unwrap() {
+        got.push(ToBrowser::decode(&b).unwrap());
+    }
+    writer.join().unwrap();
+    assert_eq!(got, to_browser_samples());
+}
+
+#[test]
+fn framing_rejects_bad_lengths() {
+    // Tamanho zero e acima do teto.
+    for n in [0u32, MAX_MESSAGE as u32 + 1, u32::MAX] {
+        let mut b: &[u8] = &n.to_le_bytes();
+        assert!(read_message(&mut b).is_err(), "{n}");
+    }
+    // Prefixo cortado e corpo menor que o anunciado.
+    let mut b: &[u8] = &[5, 0];
+    assert!(read_message(&mut b).is_err());
+    let mut b: &[u8] = &[5, 0, 0, 0, 1, 2];
+    assert!(read_message(&mut b).is_err());
+    // Fim limpo entre mensagens.
+    let mut b: &[u8] = &[];
+    assert!(read_message(&mut b).unwrap().is_none());
+}
+
+#[test]
+fn mem_pipe_reports_broken_pipe() {
+    let (r, mut w) = mem_pipe();
+    drop(r);
+    assert!(w.write_all(b"x").is_err());
+}
+
+#[test]
+fn favicon_rejects_invalid_dimensions_or_length() {
+    let zero = ToBrowser::Favicon {
+        width: 0,
+        height: 16,
+        rgba: Vec::new(),
+    }
+    .encode();
+    assert!(ToBrowser::decode(body(&zero)).is_err());
+
+    let too_big = ToBrowser::Favicon {
+        width: MAX_FAVICON_SIDE + 1,
+        height: 16,
+        rgba: vec![0; ((MAX_FAVICON_SIDE + 1) * 16 * 4) as usize],
+    }
+    .encode();
+    assert!(ToBrowser::decode(body(&too_big)).is_err());
+
+    let mismatch = ToBrowser::Favicon {
+        width: 2,
+        height: 2,
+        rgba: vec![0; 12],
+    }
+    .encode();
+    assert!(ToBrowser::decode(body(&mismatch)).is_err());
+}

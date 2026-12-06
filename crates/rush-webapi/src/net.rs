@@ -1,24 +1,49 @@
-//! Rede dos scripts (`fetch`, XHR, scripts e folhas inseridos por JS): um
-//! pequeno grupo de threads chama a porta `ResourceLoader` do motor e
-//! devolve as respostas por um canal. O laço de eventos recolhe as
-//! respostas (`poll`) e as transforma em tarefas na thread da página.
+//! Rede dos scripts (`fetch`, XHR, `EventSource`, `WebSocket`, scripts e
+//! folhas inseridos por JS): um pequeno grupo de threads chama a porta
+//! `ResourceLoader` do motor e devolve as respostas por um canal. O laço de
+//! eventos recolhe o que chegou (`poll`) e transforma em tarefas na thread
+//! da página.
 //!
 //! A fila tem prioridade: `fetch`/XHR, folhas e os scripts de que o
 //! documento precisa passam à frente das pré-cargas especulativas (as rotas
 //! preguiçosas achadas em `import("...")`), e uma pré-carga que vira
 //! necessária é promovida ([`Net::promote`]). Pedidos abortados que ainda
 //! não saíram nem chegam à rede.
+//!
+//! `fetch` recebe o corpo em fluxo ([`Net::start_stream`]): o cabeçalho
+//! resolve a promessa e os pedaços vêm depois, cada um guardado aqui (o JS
+//! recebe só o id) até alguém pedir os bytes ou o texto. Assim
+//! `response.text()` decodifica tudo de uma vez no lado Rust, e
+//! `response.body.getReader()` vê os pedaços à medida que chegam.
+//!
+//! WebSockets ([`Net::open_socket`]) entregam os eventos pelo mesmo canal;
+//! não contam como pedido em curso (a página não fica "carregando" por
+//! causa de um socket aberto).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use rush_engine::{Request, ResourceLoader, Response};
+use rush_engine::{
+    BodySink, Request, ResourceLoader, Response, ResponseType, SocketEvent, SocketHandle,
+    SocketRequest,
+};
+use rush_js::embed as E;
+use rush_js::{Root, Runtime, Value};
+
+use crate::dom::{arg, js_str, num_arg, str_arg, to_str, R};
+use crate::state::{with, Purpose, State, Task};
 
 /// Threads de rede. O carregador limita as conexões por host (6, como o
 /// navegador); mais threads deixam hosts diferentes andarem juntos.
 const WORKERS: usize = 8;
+/// Pedidos em fluxo podem ficar abertos muito tempo (SSE): threads a mais
+/// para eles não segurarem a fila dos outros.
+const STREAM_WORKERS: usize = 8;
+/// Pedaços guardados à espera do JS, no total. Acima disso os mais antigos
+/// são descartados (uma resposta cujo corpo ninguém lê).
+const CHUNKS_MAX: usize = 128 << 20;
 
 /// Prioridades da fila (maior primeiro).
 pub(crate) const PRIO_HIGH: u8 = 3;
@@ -35,6 +60,7 @@ struct Job {
     prio: u8,
     req: Request,
     loader: Arc<dyn ResourceLoader>,
+    stream: bool,
 }
 
 #[derive(Default)]
@@ -49,22 +75,64 @@ struct Shared {
     aborted: Mutex<HashSet<u32>>,
 }
 
+impl Shared {
+    fn is_aborted(&self, id: u32) -> bool {
+        self.aborted.lock().map(|a| a.contains(&id)).unwrap_or(false)
+    }
+}
+
+/// Resposta inteira de um pedido.
 pub(crate) struct Done {
     pub id: u32,
     pub result: Result<Response, String>,
 }
 
+/// Parte de uma resposta em fluxo.
+pub(crate) enum Part {
+    /// Cabeçalho (corpo vazio).
+    Head(Response),
+    Data(Vec<u8>),
+    /// Fim (ou falha, antes ou depois do cabeçalho).
+    End(Result<(), String>),
+}
+
+/// O que chega da rede.
+pub(crate) enum Event {
+    Done(Done),
+    Part(u32, Part),
+    Socket(u32, SocketEvent),
+}
+
+/// O que um callback de fluxo/socket recebe (ver [`run_feed`]).
+pub(crate) enum Feed {
+    Head(Response),
+    /// Id do pedaço guardado e o tamanho.
+    Data(u32, usize),
+    End,
+    Error(String),
+    Socket(SocketEvent),
+}
+
 pub(crate) struct Net {
     shared: Arc<Shared>,
     workers: usize,
-    done_tx: Sender<Done>,
-    done_rx: Receiver<Done>,
+    streams_open: usize,
+    done_tx: Sender<Event>,
+    done_rx: Receiver<Event>,
     next_id: u32,
-    /// Pedidos enviados e ainda não recolhidos.
+    /// Pedidos enviados e ainda não terminados.
     pub in_flight: usize,
     /// URL de cada pedido em curso (diagnóstico).
     urls: HashMap<u32, String>,
     pub waker: Arc<Mutex<Option<Waker>>>,
+    /// Pedidos que entregam em fluxo.
+    streaming: HashSet<u32>,
+    /// Pedaços de corpo à espera do JS: id → bytes (em ordem de chegada).
+    chunks: HashMap<u32, Vec<u8>>,
+    chunk_order: VecDeque<u32>,
+    chunk_bytes: usize,
+    next_chunk: u32,
+    sockets: HashMap<u32, Arc<dyn SocketHandle>>,
 }
 
 impl Drop for Net {
@@ -74,6 +142,54 @@ impl Drop for Net {
             q.jobs.clear();
         }
         self.shared.cv.notify_all();
+        // Pedidos em fluxo param no próximo pedaço; sockets fecham.
+        if let Ok(mut a) = self.shared.aborted.lock() {
+            a.extend(self.streaming.iter().copied());
+        }
+        for s in self.sockets.values() {
+            s.close(1001, "");
+        }
+    }
+}
+
+fn wake(waker: &Mutex<Option<Waker>>) {
+    if let Ok(w) = waker.lock() {
+        if let Some(w) = w.as_ref() {
+            w();
+        }
+    }
+}
+
+/// Entrega as partes de um pedido em fluxo pelo canal.
+struct Sink {
+    id: u32,
+    tx: Sender<Event>,
+    shared: Arc<Shared>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl Sink {
+    fn send(&self, p: Part) -> bool {
+        let ok = self.tx.send(Event::Part(self.id, p)).is_ok();
+        wake(&self.waker);
+        ok
+    }
+}
+
+impl BodySink for Sink {
+    fn head(&mut self, resp: &Response) -> bool {
+        if self.shared.is_aborted(self.id) || !self.send(Part::Head(resp.clone())) {
+            return false;
+        }
+        // Resposta opaca: o JS não vê o corpo, então nem o lê.
+        !matches!(
+            resp.kind,
+            ResponseType::Opaque | ResponseType::OpaqueRedirect
+        )
+    }
+
+    fn data(&mut self, chunk: &[u8]) -> bool {
+        !self.shared.is_aborted(self.id) && self.send(Part::Data(chunk.to_vec()))
     }
 }
 
@@ -87,29 +203,80 @@ impl Net {
                 aborted: Mutex::new(HashSet::new()),
             }),
             workers: 0,
+            streams_open: 0,
             done_tx,
             done_rx,
             next_id: 1,
             in_flight: 0,
             urls: HashMap::new(),
             waker: Arc::new(Mutex::new(None)),
+            streaming: HashSet::new(),
+            chunks: HashMap::new(),
+            chunk_order: VecDeque::new(),
+            chunk_bytes: 0,
+            next_chunk: 1,
+            sockets: HashMap::new(),
         }
     }
 
-    /// Começa a buscar; devolve o identificador do pedido.
-    pub fn start(&mut self, req: Request, prio: u8, loader: Arc<dyn ResourceLoader>) -> u32 {
+    fn new_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
+        id
+    }
+
+    /// Começa a buscar (resposta inteira); devolve o id do pedido.
+    pub fn start(&mut self, req: Request, prio: u8, loader: Arc<dyn ResourceLoader>) -> u32 {
+        self.enqueue(req, prio, loader, false)
+    }
+
+    /// Começa a buscar entregando o corpo em fluxo ([`Part`]).
+    pub fn start_stream(
+        &mut self,
+        req: Request,
+        prio: u8,
+        loader: Arc<dyn ResourceLoader>,
+    ) -> u32 {
+        self.enqueue(req, prio, loader, true)
+    }
+
+    fn enqueue(
+        &mut self,
+        req: Request,
+        prio: u8,
+        loader: Arc<dyn ResourceLoader>,
+        stream: bool,
+    ) -> u32 {
+        let id = self.new_id();
         self.in_flight += 1;
         self.urls.insert(id, req.url.clone());
         if let Some(rest) = req.url.strip_prefix("data:") {
-            let _ = self.done_tx.send(Done {
-                id,
-                result: data_url(&req.url, rest),
-            });
+            let result = data_url(&req.url, rest);
+            let tx = &self.done_tx;
+            if stream {
+                self.streaming.insert(id);
+                let _ = match result {
+                    Ok(mut r) => {
+                        let body = std::mem::take(&mut r.body);
+                        let _ = tx.send(Event::Part(id, Part::Head(r)));
+                        let _ = tx.send(Event::Part(id, Part::Data(body)));
+                        tx.send(Event::Part(id, Part::End(Ok(()))))
+                    }
+                    Err(e) => tx.send(Event::Part(id, Part::End(Err(e)))),
+                };
+            } else {
+                let _ = tx.send(Event::Done(Done { id, result }));
+            }
             return id;
         }
-        if self.workers < WORKERS && self.in_flight > self.workers {
+        if stream {
+            self.streaming.insert(id);
+            self.streams_open += 1;
+        }
+        // Cada fluxo aberto pode prender uma thread por muito tempo: o teto
+        // cresce com eles.
+        let cap = WORKERS + self.streams_open.min(STREAM_WORKERS);
+        if self.workers < cap && self.in_flight > self.workers {
             self.spawn_worker();
         }
         if let Ok(mut q) = self.shared.queue.lock() {
@@ -118,6 +285,7 @@ impl Net {
                 prio,
                 req,
                 loader,
+                stream,
             });
         }
         self.shared.cv.notify_one();
@@ -141,7 +309,8 @@ impl Net {
         v.into_iter().map(|p| p.1).collect()
     }
 
-    /// Aborta um pedido: se ainda não saiu, nem vai à rede.
+    /// Aborta um pedido: se ainda não saiu, nem vai à rede; em fluxo, para
+    /// no próximo pedaço.
     pub fn abort(&mut self, id: u32) {
         if let Ok(mut a) = self.shared.aborted.lock() {
             a.insert(id);
@@ -179,24 +348,39 @@ impl Net {
                         };
                     }
                 };
-                let aborted = shared
-                    .aborted
-                    .lock()
-                    .map(|mut a| a.remove(&job.id))
-                    .unwrap_or(false);
-                let result = if aborted {
-                    Err(ABORTED.to_string())
+                let ev = if job.stream {
+                    let r = if shared.is_aborted(job.id) {
+                        Err(ABORTED.to_string())
+                    } else {
+                        let mut sink = Sink {
+                            id: job.id,
+                            tx: done.clone(),
+                            shared: shared.clone(),
+                            waker: waker.clone(),
+                        };
+                        job.loader.request_streaming(&job.req, &mut sink)
+                    };
+                    if let Ok(mut a) = shared.aborted.lock() {
+                        a.remove(&job.id);
+                    }
+                    Event::Part(job.id, Part::End(r))
                 } else {
-                    job.loader.request(&job.req)
+                    let aborted = shared
+                        .aborted
+                        .lock()
+                        .map(|mut a| a.remove(&job.id))
+                        .unwrap_or(false);
+                    let result = if aborted {
+                        Err(ABORTED.to_string())
+                    } else {
+                        job.loader.request(&job.req)
+                    };
+                    Event::Done(Done { id: job.id, result })
                 };
-                if done.send(Done { id: job.id, result }).is_err() {
+                if done.send(ev).is_err() {
                     return;
                 }
-                if let Ok(w) = waker.lock() {
-                    if let Some(w) = w.as_ref() {
-                        w();
-                    }
-                }
+                wake(&waker);
             })
             .is_ok();
         if ok {
@@ -204,25 +388,367 @@ impl Net {
         }
     }
 
-    /// Respostas já chegadas (sem esperar).
-    pub fn poll(&mut self) -> Vec<Done> {
-        let v: Vec<Done> = self.done_rx.try_iter().collect();
-        self.in_flight -= v.len().min(self.in_flight);
-        for d in &v {
-            self.urls.remove(&d.id);
+    /// Conta o fim de um pedido.
+    fn finished(&mut self, e: &Event) {
+        let id = match e {
+            Event::Done(d) => d.id,
+            Event::Part(id, Part::End(_)) => {
+                if self.streaming.remove(id) {
+                    self.streams_open = self.streams_open.saturating_sub(1);
+                }
+                *id
+            }
+            _ => return,
+        };
+        self.in_flight = self.in_flight.saturating_sub(1);
+        self.urls.remove(&id);
+    }
+
+    /// O que já chegou (sem esperar).
+    pub fn poll(&mut self) -> Vec<Event> {
+        let v: Vec<Event> = self.done_rx.try_iter().collect();
+        for e in &v {
+            self.finished(e);
         }
         v
     }
 
-    /// Espera até `timeout` pela próxima resposta.
-    pub fn wait(&mut self, timeout: Duration) -> Option<Done> {
+    /// Espera até `timeout` pelo próximo evento (se há pedido em curso).
+    pub fn wait(&mut self, timeout: Duration) -> Option<Event> {
         if self.in_flight == 0 {
             return None;
         }
-        let d = self.done_rx.recv_timeout(timeout).ok()?;
-        self.in_flight -= 1;
-        self.urls.remove(&d.id);
-        Some(d)
+        let e = self.done_rx.recv_timeout(timeout).ok()?;
+        self.finished(&e);
+        Some(e)
+    }
+
+    /// Guarda um pedaço de corpo; devolve o id.
+    fn keep_chunk(&mut self, b: Vec<u8>) -> u32 {
+        let id = self.next_chunk;
+        self.next_chunk = self.next_chunk.wrapping_add(1).max(1);
+        self.chunk_bytes += b.len();
+        self.chunks.insert(id, b);
+        self.chunk_order.push_back(id);
+        while self.chunk_bytes > CHUNKS_MAX {
+            let Some(old) = self.chunk_order.pop_front() else {
+                break;
+            };
+            if let Some(b) = self.chunks.remove(&old) {
+                self.chunk_bytes -= b.len();
+            }
+        }
+        id
+    }
+
+    /// Tira (e esquece) os pedaços `ids`, concatenados.
+    fn take_chunks(&mut self, ids: &[u32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(b) = self.chunks.remove(id) {
+                self.chunk_bytes -= b.len();
+                if out.is_empty() {
+                    out = b;
+                } else {
+                    out.extend_from_slice(&b);
+                }
+            }
+        }
+        if self.chunks.is_empty() {
+            self.chunk_order.clear();
+        } else if self.chunk_order.len() > 2 * self.chunks.len() + 64 {
+            let chunks = &self.chunks;
+            self.chunk_order.retain(|id| chunks.contains_key(id));
+        }
+        out
+    }
+
+    /// Abre um WebSocket; os eventos chegam como [`Event::Socket`].
+    pub fn open_socket(&mut self, req: SocketRequest, loader: Arc<dyn ResourceLoader>) -> u32 {
+        let id = self.new_id();
+        let tx = self.done_tx.clone();
+        let waker = self.waker.clone();
+        let on_event = Box::new(move |e: SocketEvent| {
+            let _ = tx.send(Event::Socket(id, e));
+            wake(&waker);
+        });
+        match loader.open_socket(&req, on_event) {
+            Ok(h) => {
+                self.sockets.insert(id, h);
+            }
+            Err(e) => {
+                let _ = self.done_tx.send(Event::Socket(id, SocketEvent::Error(e)));
+                let _ = self.done_tx.send(Event::Socket(
+                    id,
+                    SocketEvent::Closed {
+                        code: 1006,
+                        reason: String::new(),
+                        clean: false,
+                    },
+                ));
+                wake(&self.waker);
+            }
+        }
+        id
+    }
+}
+
+/// Encaminha o que chegou: respostas inteiras para o caminho de sempre,
+/// partes de fluxo e eventos de socket para os callbacks JS.
+pub(crate) fn route(s: &mut State, ev: Event) {
+    match ev {
+        Event::Done(d) => crate::route_done(s, d),
+        Event::Part(id, part) => {
+            let Some(Purpose::Stream(cb)) = s.requests.get(&id) else {
+                return;
+            };
+            let cb = *cb;
+            let (feed, last) = match part {
+                Part::Head(r) => (Feed::Head(r), false),
+                Part::Data(b) => {
+                    let n = b.len();
+                    (Feed::Data(s.net.keep_chunk(b), n), false)
+                }
+                Part::End(Ok(())) => (Feed::End, true),
+                Part::End(Err(e)) => (Feed::Error(e), true),
+            };
+            if last {
+                s.requests.remove(&id);
+            }
+            s.tasks.push_back(Task::Feed(cb, feed, last));
+        }
+        Event::Socket(id, e) => {
+            let Some(Purpose::Socket(cb)) = s.requests.get(&id) else {
+                return;
+            };
+            let cb = *cb;
+            let last = matches!(e, SocketEvent::Closed { .. });
+            if last {
+                s.requests.remove(&id);
+                s.net.sockets.remove(&id);
+            }
+            s.tasks.push_back(Task::Feed(cb, Feed::Socket(e), last));
+        }
+    }
+}
+
+/// Chama o callback de um fluxo (`'head'|'data'|'end'|'error', ...`) ou de
+/// um socket (`'open'|'text'|'binary'|'error'|'close', ...`). `last`:
+/// solta a raiz do callback.
+pub(crate) fn run_feed(rt: &mut Runtime, cb: Root, feed: Feed, last: bool) {
+    let f = rt.rooted(cb);
+    if last {
+        rt.unroot(cb);
+    }
+    let f = rt.temp_root(f);
+    let mut args: Vec<Value> = Vec::new();
+    let push_str = |rt: &mut Runtime, args: &mut Vec<Value>, s: &str| {
+        let v = rt.new_string(s);
+        args.push(rt.temp_root(v));
+    };
+    match feed {
+        Feed::Head(res) => {
+            let js = for_script(res);
+            push_str(rt, &mut args, "head");
+            args.push(Value::Number(js.status as f64));
+            push_str(rt, &mut args, &js.status_text);
+            push_str(rt, &mut args, &js.url);
+            push_str(rt, &mut args, &js.headers);
+            args.push(Value::Bool(js.redirected));
+            push_str(rt, &mut args, js.kind);
+        }
+        Feed::Data(id, n) => {
+            push_str(rt, &mut args, "data");
+            args.push(Value::Number(id as f64));
+            args.push(Value::Number(n as f64));
+        }
+        Feed::End => push_str(rt, &mut args, "end"),
+        Feed::Error(e) => {
+            if e != ABORTED {
+                with(|s| s.log(&format!("[js] fetch falhou: {e}")));
+            }
+            push_str(rt, &mut args, "error");
+            push_str(rt, &mut args, &e);
+        }
+        Feed::Socket(e) => match e {
+            SocketEvent::Open {
+                protocol,
+                extensions,
+            } => {
+                push_str(rt, &mut args, "open");
+                push_str(rt, &mut args, &protocol);
+                push_str(rt, &mut args, &extensions);
+            }
+            SocketEvent::Text(t) => {
+                push_str(rt, &mut args, "text");
+                push_str(rt, &mut args, &t);
+            }
+            SocketEvent::Binary(b) => {
+                push_str(rt, &mut args, "binary");
+                let v = crate::window::bytes_value(rt, &b);
+                args.push(rt.temp_root(v));
+            }
+            SocketEvent::Error(m) => {
+                with(|s| s.log(&format!("[js] WebSocket: {m}")));
+                push_str(rt, &mut args, "error");
+                push_str(rt, &mut args, &m);
+            }
+            SocketEvent::Closed {
+                code,
+                reason,
+                clean,
+            } => {
+                push_str(rt, &mut args, "close");
+                args.push(Value::Number(code as f64));
+                push_str(rt, &mut args, &reason);
+                args.push(Value::Bool(clean));
+            }
+        },
+    }
+    if let Err(e) = rt.call(f, Value::Undefined, &args) {
+        crate::report_error(rt, &e);
+    }
+}
+
+// ------------------------------------------------------------- nativas
+
+/// Ids de um array JS.
+fn ids_arg(rt: &mut Runtime, v: Value) -> Result<Vec<u32>, Value> {
+    if !v.is_object() {
+        return Ok(Vec::new());
+    }
+    let items = E::array_values(rt, v);
+    let mut out = Vec::with_capacity(items.len());
+    for x in items {
+        out.push(rt.to_f64(x).map_err(|e| e.value)? as u32);
+    }
+    Ok(out)
+}
+
+/// `N.chunkBytes(id)`: os bytes de um pedaço (e o esquece).
+fn chunk_bytes(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = num_arg(rt, args, 0)? as u32;
+    let b = with(|s| s.net.take_chunks(&[id]));
+    Ok(crate::window::bytes_value(rt, &b))
+}
+
+/// `N.chunksBytes([ids])`: os pedaços concatenados.
+fn chunks_bytes(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let ids = ids_arg(rt, arg(args, 0))?;
+    let b = with(|s| s.net.take_chunks(&ids));
+    Ok(crate::window::bytes_value(rt, &b))
+}
+
+/// `N.chunksText([ids])`: os pedaços concatenados, como UTF-8 (o
+/// `Response.text()` do Fetch: sempre UTF-8, BOM ignorado).
+fn chunks_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let ids = ids_arg(rt, arg(args, 0))?;
+    let b = with(|s| s.net.take_chunks(&ids));
+    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b);
+    Ok(js_str(rt, &String::from_utf8_lossy(b)))
+}
+
+/// `N.chunksFree([ids])`.
+fn chunks_free(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let ids = ids_arg(rt, arg(args, 0))?;
+    with(|s| s.net.take_chunks(&ids));
+    Ok(Value::Undefined)
+}
+
+/// `N.wsOpen(url, [protocolos], callback)` → id. A URL já vem absoluta e
+/// validada (`ws:`/`wss:`) do prelúdio.
+fn ws_open(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let url = str_arg(rt, args, 0)?;
+    let protocols = {
+        let v = arg(args, 1);
+        let mut out = Vec::new();
+        if v.is_object() {
+            for x in E::array_values(rt, v) {
+                out.push(to_str(rt, x)?);
+            }
+        }
+        out
+    };
+    let cb = arg(args, 2);
+    if !E::is_callable(rt, cb) {
+        return Err(rt.type_error("WebSocket: callback"));
+    }
+    let r = rt.root(cb);
+    let id = with(|s| {
+        let origin = rush_engine::origin_of(&s.url.href());
+        s.stats.fetches += 1;
+        let loader = s.loader.clone();
+        let id = s.net.open_socket(
+            SocketRequest {
+                url,
+                protocols,
+                origin,
+            },
+            loader,
+        );
+        s.requests.insert(id, Purpose::Socket(r));
+        id
+    });
+    Ok(Value::Number(id as f64))
+}
+
+fn socket_of(rt: &mut Runtime, args: &[Value]) -> Result<Option<Arc<dyn SocketHandle>>, Value> {
+    let id = num_arg(rt, args, 0)? as u32;
+    Ok(with(|s| s.net.sockets.get(&id).cloned()))
+}
+
+/// `N.wsSend(id, dados)` → `false` se já não está aberto. Texto vai como
+/// texto; arrays/`ArrayBuffer`/visões, como binário.
+fn ws_send(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(h) = socket_of(rt, args)? else {
+        return Ok(Value::Bool(false));
+    };
+    let v = arg(args, 1);
+    let ok = if v.is_object() {
+        let b = crate::window::bytes_of(rt, v)?;
+        h.send_binary(&b)
+    } else {
+        let t = to_str(rt, v)?;
+        h.send_text(&t)
+    };
+    Ok(Value::Bool(ok))
+}
+
+/// `N.wsClose(id, código, motivo)`.
+fn ws_close(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    if let Some(h) = socket_of(rt, args)? {
+        let code = match arg(args, 1) {
+            Value::Undefined => 1000.0,
+            v => rt.to_f64(v).map_err(|e| e.value)?,
+        };
+        let reason = match arg(args, 2) {
+            Value::Undefined => String::new(),
+            v => to_str(rt, v)?,
+        };
+        h.close(code as u16, &reason);
+    }
+    Ok(Value::Undefined)
+}
+
+/// `N.wsBuffered(id)`: bytes na fila de envio.
+fn ws_buffered(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let n = socket_of(rt, args)?.map_or(0, |h| h.buffered());
+    Ok(Value::Number(n as f64))
+}
+
+/// Registra as nativas de rede em fluxo e de WebSocket em `n`.
+pub(crate) fn install(rt: &mut Runtime, n: Value) {
+    for (name, f, len) in [
+        ("chunkBytes", chunk_bytes as rush_js::NativeFn, 1),
+        ("chunksBytes", chunks_bytes, 1),
+        ("chunksText", chunks_text, 1),
+        ("chunksFree", chunks_free, 1),
+        ("wsOpen", ws_open, 3),
+        ("wsSend", ws_send, 2),
+        ("wsClose", ws_close, 3),
+        ("wsBuffered", ws_buffered, 1),
+    ] {
+        rt.define_function(n, name, f, len);
     }
 }
 
@@ -242,7 +768,6 @@ pub(crate) struct ScriptResponse {
 /// Filtra a resposta para o JS: opaca não mostra nada; `Set-Cookie` nunca
 /// aparece.
 pub(crate) fn for_script(res: Response) -> ScriptResponse {
-    use rush_engine::ResponseType;
     let kind = res.kind.as_str();
     match res.kind {
         ResponseType::Opaque | ResponseType::OpaqueRedirect => ScriptResponse {

@@ -99,13 +99,13 @@ pub fn new_target(rt: &Runtime) -> Value {
 /// Troca o `[[Prototype]]` de um objeto.
 pub fn set_prototype(rt: &mut Runtime, obj: Value, proto: Value) {
     if let Value::Object(o) = obj {
-        rt.heap.obj_mut(o).proto = proto.as_object();
+        rt.heap.obj_mut(o).set_proto(proto.as_object());
     }
 }
 
 pub fn get_prototype(rt: &Runtime, obj: Value) -> Value {
     match obj {
-        Value::Object(o) => rt.heap.obj(o).proto.map_or(Value::Null, Value::Object),
+        Value::Object(o) => rt.heap.obj(o).proto().map_or(Value::Null, Value::Object),
         _ => Value::Null,
     }
 }
@@ -134,11 +134,7 @@ pub fn array_values(rt: &mut Runtime, v: Value) -> Vec<Value> {
     if let Value::Object(o) = v {
         let ob = rt.heap.obj(o);
         if ob.is_array() {
-            return ob
-                .elements
-                .iter()
-                .map(|x| if x.is_empty() { Value::Undefined } else { *x })
-                .collect();
+            return ob.elements().to_vec_filled();
         }
         let Ok(n) = crate::builtins::length_of(rt, v) else {
             return Vec::new();
@@ -184,6 +180,9 @@ pub fn object_alive(rt: &Runtime, index: u32) -> bool {
         .items
         .get(index as usize)
         .is_some_and(Option::is_some)
+        // Morto numa coleta automática e ainda não destruído (varredura
+        // preguiçosa): não existe mais.
+        && !rt.heap.objects.is_pending(index)
 }
 
 /// Há código JS na pilha (a nativa atual foi chamada de dentro do JS). O

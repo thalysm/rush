@@ -1,0 +1,9 @@
+[package]
+name = "rush-unicode"
+description = "Texto internacional do Rush: bidi (UAX #9), quebra de linha (UAX #14), grafemas (UAX #29), scripts e propriedades Unicode em tabelas compactas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]

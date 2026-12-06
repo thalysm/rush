@@ -1,0 +1,13 @@
+[package]
+name = "rush-sys"
+description = "Adaptador de sistema do Rush: processos de página com sandbox, memória compartilhada e medidas de memória"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Dependência externa só aqui (ADR 0002): chamadas cruas da API do Windows
+# para token restrito, Job Object, lista de handles herdados e seções de
+# memória compartilhada.
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

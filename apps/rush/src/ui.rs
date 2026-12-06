@@ -58,6 +58,7 @@ impl Theme {
 /// Posições de todos os elementos da interface, em px lógicos.
 pub struct Geom {
     pub panel: Option<Rect>,
+    pub logo: Rect,
     pub back: Rect,
     pub forward: Rect,
     pub reload: Rect,
@@ -75,7 +76,7 @@ impl Geom {
         let left = ox + 10.0;
         let right = ox + SIDEBAR_W - 8.0;
         let iw = right - left;
-        let btn = |i: f32| Rect::new(left + i * 32.0, 10.0, 28.0, 28.0);
+        let btn = |i: f32| Rect::new(left + 28.0 + i * 30.0, 10.0, 28.0, 28.0);
         let tabs: Vec<Rect> = (0..tab_count)
             .map(|i| Rect::new(left, TABS_TOP + i as f32 * (TAB_H + TAB_GAP), iw, TAB_H))
             .collect();
@@ -92,6 +93,7 @@ impl Geom {
         };
         Geom {
             panel,
+            logo: Rect::new(left + 2.0, 13.0, 22.0, 22.0),
             back: btn(0.0),
             forward: btn(1.0),
             reload: btn(2.0),

@@ -74,6 +74,7 @@ pub(crate) fn embolden(b: &GlyphBitmap, e: f32) -> GlyphBitmap {
         left: b.left - half,
         top: b.top - half,
         coverage,
+        rgba: Vec::new(),
     }
 }
 
@@ -116,6 +117,7 @@ pub(crate) fn oblique(b: &GlyphBitmap) -> GlyphBitmap {
         left: b.left + base as i32,
         top: b.top,
         coverage,
+        rgba: Vec::new(),
     }
 }
 
@@ -130,6 +132,7 @@ mod tests {
             left: 1,
             top: -2,
             coverage: vec![255; 4],
+            rgba: Vec::new(),
         }
     }
 
@@ -152,6 +155,7 @@ mod tests {
             left: 0,
             top: -8,
             coverage: vec![255; 8],
+            rgba: Vec::new(),
         };
         let o = oblique(&tall);
         assert!(o.width >= 3);

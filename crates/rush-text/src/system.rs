@@ -325,12 +325,118 @@ pub(crate) static FAMILIES: &[KnownFamily] = &[
         faces: &[face!(400, false, ["seguiemj.ttf"])],
     },
     KnownFamily {
+        names: &["Apple Color Emoji"],
+        faces: &[face!(400, false, ["Apple Color Emoji.ttc"])],
+    },
+    KnownFamily {
+        names: &["Noto Color Emoji"],
+        faces: &[face!(400, false, ["NotoColorEmoji.ttf"])],
+    },
+    KnownFamily {
         names: &["Apple Symbols"],
         faces: &[face!(400, false, ["Apple Symbols.ttf"])],
     },
     KnownFamily {
         names: &["Noto Sans Symbols2"],
         faces: &[face!(400, false, ["NotoSansSymbols2-Regular.ttf"])],
+    },
+    KnownFamily {
+        names: &["Nirmala UI"],
+        faces: &[
+            face!(400, false, ["Nirmala.ttc", "NirmalaUI.ttf", "nirmala.ttf"]),
+            face!(700, false, ["NirmalaB.ttf"]),
+        ],
+    },
+    KnownFamily {
+        names: &["Mangal"],
+        faces: &[
+            face!(400, false, ["mangal.ttf"]),
+            face!(700, false, ["mangalb.ttf"]),
+        ],
+    },
+    KnownFamily {
+        names: &["Yu Gothic"],
+        faces: &[
+            face!(300, false, ["YuGothL.ttc"]),
+            face!(400, false, ["YuGothR.ttc"]),
+            face!(500, false, ["YuGothM.ttc"]),
+            face!(700, false, ["YuGothB.ttc"]),
+        ],
+    },
+    KnownFamily {
+        names: &["Meiryo"],
+        faces: &[
+            face!(400, false, ["meiryo.ttc"]),
+            face!(700, false, ["meiryob.ttc"]),
+        ],
+    },
+    KnownFamily {
+        names: &["MS Gothic"],
+        faces: &[face!(400, false, ["msgothic.ttc"])],
+    },
+    KnownFamily {
+        names: &["Microsoft YaHei"],
+        faces: &[
+            face!(300, false, ["msyhl.ttc"]),
+            face!(400, false, ["msyh.ttc"]),
+            face!(700, false, ["msyhbd.ttc"]),
+        ],
+    },
+    KnownFamily {
+        names: &["SimSun"],
+        faces: &[face!(400, false, ["simsun.ttc"])],
+    },
+    KnownFamily {
+        names: &["Microsoft JhengHei"],
+        faces: &[
+            face!(300, false, ["msjhl.ttc"]),
+            face!(400, false, ["msjh.ttc"]),
+            face!(700, false, ["msjhbd.ttc"]),
+        ],
+    },
+    KnownFamily {
+        names: &["MingLiU"],
+        faces: &[face!(400, false, ["mingliu.ttc"])],
+    },
+    KnownFamily {
+        names: &["Malgun Gothic"],
+        faces: &[
+            face!(300, false, ["malgunsl.ttf"]),
+            face!(400, false, ["malgun.ttf"]),
+            face!(700, false, ["malgunbd.ttf"]),
+        ],
+    },
+    KnownFamily {
+        names: &["Gulim"],
+        faces: &[face!(400, false, ["gulim.ttc"])],
+    },
+    KnownFamily {
+        names: &["Noto Sans Arabic"],
+        faces: &[face!(400, false, ["NotoSansArabic-Regular.ttf"])],
+    },
+    KnownFamily {
+        names: &["Noto Sans Hebrew"],
+        faces: &[face!(400, false, ["NotoSansHebrew-Regular.ttf"])],
+    },
+    KnownFamily {
+        names: &["Noto Sans Devanagari"],
+        faces: &[face!(400, false, ["NotoSansDevanagari-Regular.ttf"])],
+    },
+    KnownFamily {
+        names: &["Noto Sans JP", "Noto Sans CJK JP"],
+        faces: &[face!(400, false, ["NotoSansJP-Regular.ttf", "NotoSansCJK-Regular.ttc"])],
+    },
+    KnownFamily {
+        names: &["Noto Sans SC", "Noto Sans CJK SC"],
+        faces: &[face!(400, false, ["NotoSansSC-Regular.ttf"])],
+    },
+    KnownFamily {
+        names: &["Noto Sans TC", "Noto Sans CJK TC"],
+        faces: &[face!(400, false, ["NotoSansTC-Regular.ttf"])],
+    },
+    KnownFamily {
+        names: &["Noto Sans KR", "Noto Sans CJK KR"],
+        faces: &[face!(400, false, ["NotoSansKR-Regular.ttf"])],
     },
 ];
 
@@ -351,7 +457,13 @@ pub(crate) fn generic_candidates(id: u32) -> &'static [&'static str] {
         ],
         family::CURSIVE => &["Comic Sans MS", "Segoe UI", "Arial", "DejaVu Sans"],
         family::FANTASY => &["Impact", "Segoe UI", "Arial", "DejaVu Sans"],
-        family::EMOJI => &["Segoe UI Emoji", "Segoe UI Symbol", "Noto Sans Symbols2"],
+        family::EMOJI => &[
+            "Segoe UI Emoji",
+            "Apple Color Emoji",
+            "Noto Color Emoji",
+            "Segoe UI Symbol",
+            "Noto Sans Symbols2",
+        ],
         family::MATH => &["Cambria", "Times New Roman", "DejaVu Serif"],
         // system-ui, ui-sans-serif e a fonte padrão.
         _ => DEFAULT_SANS,
@@ -365,10 +477,67 @@ pub(crate) const DEFAULT_SANS: &[&str] =
 pub(crate) const FALLBACKS: &[&str] = &[
     "Segoe UI Symbol",
     "Segoe UI Emoji",
+    "Apple Color Emoji",
+    "Noto Color Emoji",
     "Apple Symbols",
+    "Tahoma",
+    "Nirmala UI",
+    "Mangal",
+    "Microsoft YaHei",
+    "Yu Gothic",
+    "Microsoft JhengHei",
+    "Malgun Gothic",
+    "SimSun",
+    "Meiryo",
+    "MS Gothic",
+    "MingLiU",
+    "Gulim",
+    "Noto Sans Arabic",
+    "Noto Sans Hebrew",
+    "Noto Sans Devanagari",
+    "Noto Sans SC",
+    "Noto Sans JP",
+    "Noto Sans TC",
+    "Noto Sans KR",
     "DejaVu Sans",
     "Noto Sans Symbols2",
 ];
+
+/// Famílias preferidas por escrita (árabe, hebraico, índico, CJK: japonês,
+/// chinês simplificado/tradicional, coreano).
+pub(crate) fn script_fallbacks(script: rush_unicode::Script) -> &'static [&'static str] {
+    match &script.code() {
+        b"Hira" | b"Kana" | b"Hrkt" => &["Yu Gothic", "Meiryo", "MS Gothic", "Noto Sans JP"],
+        b"Hang" => &["Malgun Gothic", "Gulim", "Noto Sans KR"],
+        b"Bopo" => &["Microsoft JhengHei", "MingLiU", "Noto Sans TC"],
+        b"Hani" => &[
+            "Microsoft YaHei",
+            "Yu Gothic",
+            "Microsoft JhengHei",
+            "Malgun Gothic",
+            "SimSun",
+            "Noto Sans SC",
+            "Noto Sans JP",
+        ],
+        b"Deva" | b"Beng" | b"Guru" | b"Gujr" | b"Orya" | b"Taml" | b"Telu" | b"Knda"
+        | b"Mlym" => &["Nirmala UI", "Mangal", "Noto Sans Devanagari"],
+        b"Arab" | b"Syrc" => &[
+            "Tahoma",
+            "Segoe UI",
+            "Arial",
+            "Times New Roman",
+            "Noto Sans Arabic",
+        ],
+        b"Hebr" => &[
+            "Segoe UI",
+            "Arial",
+            "Tahoma",
+            "Times New Roman",
+            "Noto Sans Hebrew",
+        ],
+        _ => &[],
+    }
+}
 
 pub(crate) fn font_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();

@@ -39,6 +39,13 @@ pub fn parse_script(src: &str) -> PResult<Program> {
     Parser::new(src, false).parse_program()
 }
 
+/// Analisa o código de um `eval` direto (estrito se o chamador é estrito).
+pub(crate) fn parse_eval(src: &str, strict: bool) -> PResult<Program> {
+    let mut p = Parser::new(src, false);
+    p.ctx.strict = strict;
+    p.parse_program()
+}
+
 /// Analisa um módulo ES (estrito, `import`/`export`, `await` no topo).
 pub fn parse_module(src: &str) -> PResult<Program> {
     Parser::new(src, true).parse_program()

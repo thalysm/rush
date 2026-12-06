@@ -17,7 +17,7 @@ pub(crate) fn init(rt: &mut Runtime) {
     rt.realm.function_ctor = Some(c);
     // %ThrowTypeError% e o par acessor do `arguments.callee` estrito.
     let tte = rt.make_native("", throw_type_error, 0, false, Value::Undefined);
-    rt.heap.obj_mut(tte).extensible = false;
+    rt.heap.obj_mut(tte).set_extensible(false);
     let acc = rt.alloc_obj(crate::heap::Object::new(
         None,
         crate::heap::ObjKind::Accessor(Box::new(crate::heap::Accessor {
@@ -82,8 +82,8 @@ pub(crate) fn list_from_array_like(rt: &mut Runtime, v: Value) -> Result<Vec<Val
     if let Value::Object(o) = v {
         let ob = rt.heap.obj(o);
         // Caminho rápido: array denso (sem buracos) copia os elementos.
-        if ob.is_array() && ob.elements.iter().all(|x| !x.is_empty()) {
-            return Ok(ob.elements.clone());
+        if ob.is_array() && ob.elements().iter().all(|x| !x.is_empty()) {
+            return Ok(ob.elements().to_vec());
         }
     } else {
         return Err(rt.type_error("CreateListFromArrayLike called on non-object"));
@@ -122,7 +122,7 @@ fn bind(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         Value::String(s) => rt.heap.str(s).to_rust(),
         _ => String::new(),
     };
-    let proto = rt.heap.obj(target).proto;
+    let proto = rt.heap.obj(target).proto();
     let b = rt.alloc_obj(Object::new(
         proto,
         ObjKind::Bound(Box::new(Bound {

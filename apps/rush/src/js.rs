@@ -1,25 +1,37 @@
-//! JavaScript das páginas (ADR 0011), ligado só por pedido:
+//! JavaScript das páginas (ADR 0011).
 //!
-//! - modo sem janela: `rush --shot <url> <saida.png> [w] [h] --js [--js-ms N]`;
-//! - janela: variável de ambiente `RUSH_JS=1`.
+//! Na janela, o JS roda no processo de página (renderer) com sandbox
+//! (ADR 0005) e fica **ligado por padrão**; `RUSH_JS=0` desliga. No modo de
+//! um processo só (`--single-process`) ele fica desligado, a menos que
+//! `RUSH_JS=1` peça: ali o código dos sites rodaria sem isolamento.
 //!
-//! Ficar desligado por padrão é deliberado: rodar código de sites exige o
-//! isolamento por processo do ADR 0005 antes.
+//! Sem janela: `rush --shot <url> <saida.png> [w] [h] --js [--js-ms N]`.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rush_core::TabId;
-use rush_engine::{Page, TextMeasurer};
-use rush_webapi::{Button, Modifiers, NavRequest, Options, WebRuntime};
-use winit::event_loop::EventLoopProxy;
+use rush_engine::{Live, Page, ResourceLoader, TextMeasurer};
+use rush_webapi::{
+    BoxRect, Button, DomMutation, MediaCmd, Modifiers, NavRequest, Options, PickedFileData,
+    WebRuntime,
+};
 
-use crate::app::UserEvent;
+/// Escolha explícita por ambiente: `RUSH_JS=1`/`true` liga, `RUSH_JS=0`/
+/// `false` desliga, ausente fica com o padrão do modo.
+pub fn env_choice() -> Option<bool> {
+    let v = std::env::var("RUSH_JS").ok()?;
+    if v == "1" || v.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if v == "0" || v.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
 
-/// JS ligado na janela (`RUSH_JS=1`).
-pub fn enabled() -> bool {
-    std::env::var("RUSH_JS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+/// JS ligado na janela: por padrão só com renderers isolados.
+pub fn enabled(isolated: bool) -> bool {
+    env_choice().unwrap_or(isolated)
 }
 
 /// Opções de `--shot` para o JS: `--js` e `--js-ms N`.
@@ -67,12 +79,12 @@ impl ShotOptions {
 /// além do tempo de espera) ou estourar o teto. Devolve o relatório.
 pub fn run_for_shot(
     page: &mut Page,
+    loader: Arc<dyn ResourceLoader>,
     w: f32,
     h: f32,
     m: &dyn TextMeasurer,
     opts: &ShotOptions,
 ) -> String {
-    let loader = Arc::new(crate::internal::AppLoader::shared());
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(opts.budget_ms);
     let mut web = WebRuntime::new(
@@ -99,6 +111,8 @@ pub fn run_for_shot(
         for n in web.take_nav_requests() {
             navs.push(match n {
                 NavRequest::Load { url, .. } => url,
+                NavRequest::Post { url, .. } => url,
+                NavRequest::NewTab(url) => url,
                 NavRequest::Reload => "(reload)".into(),
             });
         }
@@ -158,13 +172,8 @@ pub fn run_for_shot(
     }
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let st = web.stats().clone();
-    let heap_before = web.memory(page).js_heap;
-    // Memória viva (depois de uma coleta), não o lixo acumulado.
-    web.collect_garbage(page);
-    let mem = web.memory(page);
     let mut out = format!(
-        "  js: {} scripts em {:.0} ms (total {:.0} ms, {} layouts em {:.0} ms) · tarefas: {} · timers: {} · quadros: {} · fetches: {} · tempo pulado: {:.0} ms\n  \
-         js memória: heap {:.1} MB (antes da coleta {:.1} MB; {} objetos, {} strings, {} ambientes, {} formas) · DOM {} nós ({:.1} MB) · wrappers {} · scripts em cache {:.1} MB · console: {} linhas · erros: {}",
+        "  js: {} scripts em {:.0} ms (total {:.0} ms, {} layouts em {:.0} ms) · tarefas: {} · timers: {} · quadros: {} · fetches: {} · tempo pulado: {:.0} ms\n{}",
         st.scripts_run,
         st.script_ms,
         total_ms,
@@ -175,6 +184,22 @@ pub fn run_for_shot(
         st.frames,
         st.fetches,
         skipped,
+        memory_report(&mut web, page),
+    );
+    for n in navs {
+        out.push_str(&format!("\n  navegação pedida pelo JS (ignorada): {n}"));
+    }
+    out
+}
+
+/// Memória viva do JS e do DOM (depois de uma coleta) e erros.
+fn memory_report(web: &mut WebRuntime, page: &mut Page) -> String {
+    let st = web.stats().clone();
+    let heap_before = web.memory(page).js_heap;
+    web.collect_garbage(page);
+    let mem = web.memory(page);
+    let mut out = format!(
+        "  js memória: heap {:.1} MB (antes da coleta {:.1} MB; {} objetos, {} strings, {} ambientes, {} formas) · DOM {} nós ({:.1} MB) · wrappers {} · scripts em cache {:.1} MB · console: {} linhas · erros: {}",
         mem.js_heap as f64 / 1048576.0,
         heap_before as f64 / 1048576.0,
         mem.js_counts.0,
@@ -192,21 +217,22 @@ pub fn run_for_shot(
         out.push_str("\n  ! ");
         out.push_str(&e.replace('\n', "\n    "));
     }
-    for n in navs {
-        out.push_str(&format!("\n  navegação pedida pelo JS (ignorada): {n}"));
-    }
     out
 }
 
-// ------------------------------------------------------------- janela
+// ------------------------------------------------- página no renderer
 
-/// O que o JS de uma aba pede à janela depois de rodar.
+/// O que o JS pede depois de rodar.
 #[derive(Default)]
 pub struct Pumped {
     /// O documento mudou: refazer o layout.
     pub dirty: bool,
+    /// Mutações granulares acumuladas neste turno.
+    pub mutations: Vec<DomMutation>,
     /// Navegação pedida (`location.href = ...`).
     pub navigate: Option<String>,
+    /// Novas abas pedidas (`window.open` / `target="_blank"`).
+    pub new_tabs: Vec<String>,
     pub reload: bool,
     /// URL nova sem navegação (`history.pushState`).
     pub url: Option<String>,
@@ -214,218 +240,322 @@ pub struct Pumped {
     pub scroll_y: Option<f32>,
     /// `document.title` mudou.
     pub title: Option<String>,
+    /// Texto copiado/recortado para a área de transferência do navegador.
+    pub clipboard: Option<String>,
+    /// O JS chamou `getSelection().removeAllRanges()` / `empty()`.
+    pub selection_cleared: bool,
+    /// `localStorage` modificado pela página nesta rodada.
+    pub local_storage: Option<Vec<(String, String)>>,
+    /// Mensagens `postMessage` pendentes: `(target_origin, json_data, to_opener)`.
+    pub post_messages: Vec<(String, String, bool)>,
+    /// Pedidos de abertura do seletor nativo de arquivos (`id, accept, multiple`).
+    pub file_picks: Vec<(u32, String, bool)>,
+    /// Comandos de mídia para o processo do navegador.
+    pub media_commands: Vec<(u32, MediaCmd)>,
 }
 
-struct TabJs {
+/// O `WebRuntime` da página do renderer.
+pub struct PageJs {
     web: WebRuntime,
     title: String,
     scroll_y: f32,
     last_layout: Option<Instant>,
+    layout_cost: Duration,
+    /// `RUSH_PROFILE_RENDERER`: pumps lentos no stderr.
+    profile: bool,
 }
 
-/// Os `WebRuntime` das abas com JS (`RUSH_JS=1`), na thread da interface.
-pub struct Pages {
-    on: bool,
-    tabs: HashMap<TabId, TabJs>,
-    proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
-}
-
-impl Pages {
-    pub fn new(proxy: EventLoopProxy<UserEvent>) -> Pages {
-        Pages {
-            on: enabled(),
-            tabs: HashMap::new(),
-            proxy: Arc::new(Mutex::new(proxy)),
-        }
-    }
-
-    /// Página nova na aba: começa a rodar os scripts dela (se o JS está
-    /// ligado). Substitui o runtime da página anterior.
-    pub fn attach(&mut self, tab: TabId, page: &mut Page, viewport: (f32, f32)) {
-        self.tabs.remove(&tab);
-        if !self.on || page.url.starts_with("rush:") {
-            return;
-        }
-        let loader = Arc::new(crate::internal::AppLoader::shared());
+impl PageJs {
+    /// Começa a rodar os scripts da página. `waker` é chamado (de outra
+    /// thread) quando chega trabalho da rede.
+    pub fn attach(
+        page: &mut Page,
+        loader: Arc<dyn ResourceLoader>,
+        viewport: (f32, f32),
+        local_storage: Vec<(String, String)>,
+        waker: Arc<dyn Fn() + Send + Sync>,
+    ) -> PageJs {
         let mut web = WebRuntime::new(
             page,
             loader,
             Options {
                 viewport,
+                local_storage,
                 log: Some(Box::new(|m| eprintln!("{m}"))),
                 ..Options::default()
             },
         );
-        let proxy = self.proxy.clone();
-        web.set_waker(Arc::new(move || {
-            if let Ok(p) = proxy.lock() {
-                let _ = p.send_event(UserEvent::Js);
-            }
-        }));
-        self.tabs.insert(
-            tab,
-            TabJs {
-                web,
-                title: page.title.clone(),
-                scroll_y: 0.0,
-                last_layout: None,
-            },
-        );
+        web.set_waker(waker);
+        PageJs {
+            web,
+            title: page.title.clone(),
+            scroll_y: 0.0,
+            last_layout: None,
+            layout_cost: Duration::ZERO,
+            profile: std::env::var_os("RUSH_PROFILE_RENDERER").is_some(),
+        }
     }
 
-    /// Esquece abas que não existem mais.
-    pub fn retain(&mut self, alive: impl Fn(TabId) -> bool) {
-        self.tabs.retain(|id, _| alive(*id));
-    }
-
-    /// Roda tarefas, timers e o quadro de animação da aba (até ~8 ms de
-    /// tarefas, para a janela seguir respondendo).
+    /// Roda tarefas, timers e (se `frame`) o quadro de animação, até ~8 ms
+    /// de tarefas para a página seguir respondendo.
     pub fn pump(
         &mut self,
-        tab: TabId,
         page: &mut Page,
         viewport: (f32, f32),
         scroll_y: f32,
+        frame: bool,
         m: &dyn TextMeasurer,
     ) -> Pumped {
         let mut out = Pumped::default();
-        let Some(t) = self.tabs.get_mut(&tab) else {
-            return out;
-        };
-        let web = &mut t.web;
+        let web = &mut self.web;
+        let t0 = Instant::now();
         web.resize(page, viewport.0, viewport.1);
-        if (scroll_y - t.scroll_y).abs() > 0.5 {
-            t.scroll_y = scroll_y;
+        if (scroll_y - self.scroll_y).abs() > 0.5 {
+            self.scroll_y = scroll_y;
             web.scrolled(page, 0.0, scroll_y);
         }
+        let t1 = Instant::now();
         web.run_tasks(page, Duration::from_millis(8));
+        let t2 = Instant::now();
         web.run_timers(page);
-        web.run_animation_frame(page);
+        let t3 = Instant::now();
+        if frame {
+            web.run_animation_frame(page);
+        }
+        let t4 = Instant::now();
         for n in web.take_nav_requests() {
             match n {
                 NavRequest::Load { url, .. } => out.navigate = Some(url),
+                NavRequest::Post { url, .. } => out.navigate = Some(url),
+                NavRequest::NewTab(url) => out.new_tabs.push(url),
                 NavRequest::Reload => out.reload = true,
             }
         }
+        out.mutations = web.take_mutations();
+        out.clipboard = web.take_clipboard();
+        out.selection_cleared = web.take_selection_cleared();
+        out.local_storage = web.take_local_storage();
+        out.post_messages = web.take_post_messages();
+        out.file_picks = web.take_file_picks();
+        out.media_commands = web.take_media_commands();
         out.url = web.take_url_change();
         if let Some((_, y)) = web.take_scroll_request() {
-            t.scroll_y = y;
+            self.scroll_y = y;
             out.scroll_y = Some(y);
         }
         if web.is_dirty(page) {
             out.dirty = true;
             // Geometria para os scripts (e observadores de interseção), no
-            // máximo a cada 100 ms enquanto a página muda.
-            let due = t
-                .last_layout
-                .map_or(true, |l| l.elapsed() > Duration::from_millis(100));
-            if web.geometry_used() && due {
+            // máximo a cada max(100 ms, 4 × o custo do último layout)
+            // enquanto a página muda: um layout do zero custa dezenas de ms
+            // numa página grande.
+            let gap = (self.layout_cost * 4).max(Duration::from_millis(100));
+            let due = self.last_layout.map_or(true, |l| l.elapsed() > gap);
+            if web.geometry_used() && !web.boxes_current(page) && due {
+                let t0 = Instant::now();
                 let _ = web.layout(page, viewport.0, viewport.1, m);
-                t.last_layout = Some(Instant::now());
+                self.layout_cost = t0.elapsed();
+                self.last_layout = Some(Instant::now());
             } else {
                 web.mark_rendered(page);
             }
         }
+        if self.profile && t0.elapsed() > Duration::from_millis(30) {
+            let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.0;
+            eprintln!(
+                "rush --renderer: JS {:.0} ms: rolagem/tamanho {:.0} · tarefas {:.0} · timers {:.0} · quadro {:.0} · layout {:.0}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                ms(t0, t1),
+                ms(t1, t2),
+                ms(t2, t3),
+                ms(t3, t4),
+                t4.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
         let title = page.doc.title().unwrap_or_default();
-        if !title.is_empty() && title != t.title {
-            t.title = title.clone();
+        if !title.is_empty() && title != self.title {
+            self.title = title.clone();
             out.title = Some(title);
         }
         out
     }
 
-    /// Quando a aba precisa rodar de novo (timers, quadro de animação).
-    pub fn next_wake(&self, tab: TabId) -> Option<Instant> {
-        let t = self.tabs.get(&tab)?;
-        let at = t.web.next_wake_time()?;
-        let wait = (at - t.web.now()).max(0.0);
+    /// Quando a página precisa rodar de novo (timers, quadro de animação).
+    pub fn next_wake(&self) -> Option<Instant> {
+        let at = self.web.next_wake_time()?;
+        let wait = (at - self.web.now()).max(0.0);
         Some(Instant::now() + Duration::from_secs_f64(wait / 1000.0))
     }
 
-    /// Clique na página (px CSS da janela da página): eventos do DOM antes
-    /// do padrão. Devolve `false` se o JS cancelou (não seguir o link).
-    #[allow(clippy::too_many_arguments)]
-    pub fn click(
+    /// Informa se esta aba possui `window.opener`.
+    pub fn set_has_opener(&mut self, page: &mut Page, has_opener: bool) {
+        self.web.set_has_opener(page, has_opener);
+    }
+
+    /// Entrega um `MessageEvent` vindo de outra aba.
+    pub fn dispatch_post_message(
         &mut self,
-        tab: TabId,
+        page: &mut Page,
+        data: &str,
+        origin: &str,
+        source_is_opener: bool,
+    ) {
+        self.web
+            .dispatch_post_message(page, data, origin, source_is_opener);
+    }
+
+    /// Aplica os arquivos selecionados no seletor nativo para `<input type="file">`.
+    pub fn apply_picked_files(
+        &mut self,
+        page: &mut Page,
+        id: u32,
+        files: Vec<PickedFileData>,
+    ) {
+        self.web.apply_picked_files(page, id, files);
+    }
+
+    /// Aplica o estado atualizado de um `<audio>`/`<video>` vindo do navegador.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_media_state(
+        &mut self,
+        page: &mut Page,
+        id: u32,
+        ready_state: u8,
+        duration: f64,
+        current_time: f64,
+        paused: bool,
+        ended: bool,
+        error: bool,
+    ) {
+        self.web.apply_media_state(
+            page,
+            id,
+            ready_state,
+            duration,
+            current_time,
+            paused,
+            ended,
+            error,
+        );
+    }
+
+    /// Sem tarefas nem rede pendentes (para a captura sem janela).
+    pub fn quiet(&self) -> bool {
+        self.web.is_quiet() && self.web.network_pending() == 0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mouse_down(
+        &mut self,
         page: &mut Page,
         x: f32,
         y: f32,
-        middle: bool,
+        button: Button,
         mods: Modifiers,
         viewport: (f32, f32),
         m: &dyn TextMeasurer,
     ) -> bool {
-        let Some(t) = self.tabs.get_mut(&tab) else {
-            return true;
-        };
-        if !t.web.boxes_current(page) {
-            let _ = t.web.layout(page, viewport.0, viewport.1, m);
-            t.last_layout = Some(Instant::now());
+        if !self.web.boxes_current(page) {
+            let _ = self.web.layout(page, viewport.0, viewport.1, m);
+            self.last_layout = Some(Instant::now());
         }
-        let b = if middle { Button::Middle } else { Button::Left };
-        t.web.click(page, x, y, b, mods)
+        self.web.mouse_down(page, x, y, button, mods)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mouse_up(
+        &mut self,
+        page: &mut Page,
+        x: f32,
+        y: f32,
+        button: Button,
+        mods: Modifiers,
+        viewport: (f32, f32),
+        m: &dyn TextMeasurer,
+    ) -> bool {
+        if !self.web.boxes_current(page) {
+            let _ = self.web.layout(page, viewport.0, viewport.1, m);
+            self.last_layout = Some(Instant::now());
+        }
+        self.web.mouse_up(page, x, y, button, mods)
     }
 
     /// Ponteiro sobre a página (só com as caixas em dia: nada de layout
     /// extra a cada movimento).
-    pub fn mouse_move(&mut self, tab: TabId, page: &mut Page, x: f32, y: f32) {
-        if let Some(t) = self.tabs.get_mut(&tab) {
-            if t.web.boxes_current(page) {
-                t.web.mouse_move(page, x, y);
-            }
+    pub fn mouse_move(&mut self, page: &mut Page, x: f32, y: f32) {
+        if self.web.boxes_current(page) {
+            self.web.mouse_move(page, x, y);
         }
     }
 
-    /// Tecla para a página. Devolve `false` se o JS cancelou o padrão.
-    pub fn key(&mut self, tab: TabId, page: &mut Page, key: &str, mods: Modifiers) -> bool {
-        match self.tabs.get_mut(&tab) {
-            Some(t) => {
-                let ok = t.web.key(page, key, "", true, mods);
-                t.web.key(page, key, "", false, mods);
-                ok
-            }
-            None => true,
-        }
+    #[allow(clippy::too_many_arguments)]
+    pub fn key_event(
+        &mut self,
+        page: &mut Page,
+        key: &str,
+        code: &str,
+        text: &str,
+        down: bool,
+        repeat: bool,
+        mods: Modifiers,
+    ) -> bool {
+        self.web
+            .key_with_text(page, key, code, text, down, repeat, mods)
     }
-}
 
-/// Modificadores do winit para os eventos do DOM.
-pub fn mods(m: winit::keyboard::ModifiersState) -> Modifiers {
-    Modifiers {
-        ctrl: m.control_key(),
-        shift: m.shift_key(),
-        alt: m.alt_key(),
-        meta: m.super_key(),
+    pub fn text_input(&mut self, page: &mut Page, text: &str) {
+        self.web.text_input(page, text);
     }
-}
 
-/// `KeyboardEvent.key` de uma tecla do winit.
-pub fn key_name(k: &winit::keyboard::Key) -> Option<String> {
-    use winit::keyboard::{Key, NamedKey};
-    let named = match k {
-        Key::Character(c) => return Some(c.to_string()),
-        Key::Named(n) => n,
-        _ => return None,
-    };
-    Some(
-        match named {
-            NamedKey::Enter => "Enter",
-            NamedKey::Tab => "Tab",
-            NamedKey::Space => " ",
-            NamedKey::Backspace => "Backspace",
-            NamedKey::Delete => "Delete",
-            NamedKey::Escape => "Escape",
-            NamedKey::ArrowDown => "ArrowDown",
-            NamedKey::ArrowUp => "ArrowUp",
-            NamedKey::ArrowLeft => "ArrowLeft",
-            NamedKey::ArrowRight => "ArrowRight",
-            NamedKey::Home => "Home",
-            NamedKey::End => "End",
-            NamedKey::PageUp => "PageUp",
-            NamedKey::PageDown => "PageDown",
-            _ => return None,
-        }
-        .to_string(),
-    )
+    pub fn paste(&mut self, page: &mut Page, text: &str) {
+        self.web.paste(page, text);
+    }
+
+    pub fn has_text_focus(&self, page: &Page) -> bool {
+        self.web.has_text_focus(page)
+    }
+
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.web.take_clipboard()
+    }
+
+    pub fn set_selection_text(&mut self, text: String) {
+        self.web.set_selection_text(text);
+    }
+
+    pub fn take_selection_cleared(&mut self) -> bool {
+        self.web.take_selection_cleared()
+    }
+
+    /// Compartilha as caixas de `Live` com o runtime JS para evitar layouts duplicados.
+    pub fn sync_boxes(&mut self, page: &Page, live: &Live) {
+        let boxes = live
+            .anchors()
+            .iter()
+            .map(|(&id, a)| {
+                (
+                    id,
+                    BoxRect {
+                        x: a.rect.x,
+                        y: a.rect.y,
+                        w: a.rect.w,
+                        h: a.rect.h,
+                        fixed: a.fixed,
+                    },
+                )
+            })
+            .collect();
+        self.web.set_boxes(page, live.tree.height, boxes);
+    }
+
+    /// Roda o coletor do JS e limpa fontes de scripts em cache (chamado ao
+    /// ir para segundo plano ou quando ocioso).
+    pub fn gc(&mut self, page: &mut Page) {
+        self.web.collect_garbage(page);
+    }
+
+    /// Relatório de memória do JS (captura sem janela).
+    pub fn report(&mut self, page: &mut Page) -> String {
+        memory_report(&mut self.web, page)
+    }
 }

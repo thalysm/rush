@@ -165,7 +165,7 @@ pub(crate) fn init(rt: &mut Runtime) {
         let p = new_plain(rt, Some(tap));
         rt.realm.typed_array_protos[i] = Some(p);
         let c = rt.make_native(name, ta_ctor, 3, true, Value::Number(i as f64));
-        rt.heap.obj_mut(c).proto = Some(ta);
+        rt.heap.obj_mut(c).set_proto(Some(ta));
         let pk = rt.atoms.prototype;
         rt.define_data(c, pk, Value::Object(p), 0);
         let ck = rt.atoms.constructor;
@@ -624,7 +624,7 @@ fn ab_slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let n = b.saturating_sub(a);
     let (shared, proto) = {
         let d = buf_data(rt, o);
-        (d.shared, rt.heap.obj(o).proto)
+        (d.shared, rt.heap.obj(o).proto())
     };
     let nb = alloc_buffer(rt, proto, n, None, shared)?;
     if n > 0 {
@@ -762,7 +762,7 @@ fn alloc_typed(
 pub(crate) fn clone_typed(rt: &mut Runtime, o: ObjRef) -> Result<ObjRef, Value> {
     let kind = ta_kind(rt, o).expect("typed array");
     let len = rt.typed_array_len(o);
-    let proto = rt.heap.obj(o).proto;
+    let proto = rt.heap.obj(o).proto();
     let n = alloc_typed(rt, proto, kind, len)?;
     copy_elements(rt, o, n, len);
     Ok(n)
@@ -902,10 +902,8 @@ fn collect_source(rt: &mut Runtime, v: Value) -> Result<Vec<Value>, Value> {
             return Ok(rt
                 .heap
                 .obj(o)
-                .elements
-                .iter()
-                .map(|x| if x.is_empty() { Value::Undefined } else { *x })
-                .collect());
+                .elements()
+                .to_vec_filled());
         }
     }
     let ik = Key::Sym(rt.syms.iterator);
@@ -945,10 +943,10 @@ fn species_create(rt: &mut Runtime, ex: ObjRef, len: usize) -> Result<ObjRef, Va
     let proto = rt.realm.typed_array_protos[ki];
     // Caminho rápido: sem subclasse nem `constructor` próprio.
     let ck = rt.atoms.constructor;
-    if rt.heap.obj(ex).proto == proto && rt.heap.find_own(ex, ck).is_none() {
+    if rt.heap.obj(ex).proto() == proto && rt.heap.find_own(ex, ck).is_none() {
         if let Some(p) = proto {
             if let Some(Value::Object(c)) = crate::vm::props::get_data_quiet(rt, p, ck) {
-                if rt.heap.obj(c).proto == rt.realm.typed_array_ctor {
+                if rt.heap.obj(c).proto() == rt.realm.typed_array_ctor {
                     let sk = Key::Sym(rt.syms.species);
                     let s = rt.get_prop(Value::Object(c), sk)?;
                     if s.same_ref(Value::Object(c)) {

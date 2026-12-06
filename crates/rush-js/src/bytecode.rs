@@ -194,6 +194,7 @@ pub(crate) enum Op {
     TryStart(u32),
     TryEnd,
     /// Lança erro: tipo (`ERR_*`) e mensagem (string).
+    #[allow(dead_code)]
     ThrowError(u8, u32),
     // --- geradores e async
     /// Fim do prólogo de um gerador: cria o objeto gerador e suspende
@@ -230,6 +231,41 @@ pub(crate) enum Op {
     DynamicImport,
     /// Lê uma ligação importada (índice em `ModuleInfo.imports`).
     GetImport(u32),
+    // --- `with` e `eval` direto
+    /// `[valor]` → `[]`: converte em objeto e empilha um ambiente de `with`
+    /// (slot 0 = o objeto).
+    EnterWith,
+    /// Consulta de nome dentro de `with` (índice em `Code::withs`): se o
+    /// objeto do `with` tem a propriedade (e `@@unscopables` não a esconde),
+    /// empilha o objeto e salta para o caminho do objeto; senão segue para a
+    /// resolução estática.
+    WithHas(u32),
+    /// `eval(...)` direto (índice em `Code::evals`), logo antes do
+    /// `Call(argc)`: se o alvo é o `eval` intrínseco, roda o código no escopo
+    /// do chamador e pula o `Call`; senão segue para a chamada comum.
+    DirectEval(u32),
+}
+
+/// Consulta dinâmica de nome num `with` ([`Op::WithHas`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WithRef {
+    /// Saltos de ambiente até o ambiente do `with`.
+    pub(crate) hops: u16,
+    /// Sítio com a chave do nome.
+    pub(crate) site: u32,
+    /// Início do caminho do objeto.
+    pub(crate) target: u32,
+}
+
+/// Sítio de `eval` direto ([`Op::DirectEval`]).
+pub(crate) struct EvalSite {
+    pub(crate) argc: u32,
+    /// Cadeia estática de ambientes no ponto da chamada: o código avaliado
+    /// resolve os nomes do chamador por ela.
+    pub(crate) scope: Option<Rc<StaticScope>>,
+    /// `var`/funções do código avaliado vão para o objeto global (código
+    /// global não estrito); senão ficam locais ao `eval`.
+    pub(crate) var_global: bool,
 }
 
 pub(crate) const METHOD_ENUMERABLE: u8 = 1;
@@ -273,6 +309,8 @@ pub(crate) struct GlobalDecls {
     pub(crate) vars: Vec<Key>,
     pub(crate) funcs: Vec<Key>,
     pub(crate) lexicals: Vec<(Key, bool)>,
+    /// Declarações de `eval` (as propriedades criadas são configuráveis).
+    pub(crate) from_eval: bool,
 }
 
 pub(crate) struct Code {
@@ -300,6 +338,9 @@ pub(crate) struct Code {
     pub(crate) script: Rc<ScriptInfo>,
     /// Registro estático do módulo (só no código de topo de um módulo).
     pub(crate) module: Option<Rc<ModuleInfo>>,
+    /// Consultas de `with` e sítios de `eval` direto (quase sempre vazios).
+    pub(crate) withs: Vec<WithRef>,
+    pub(crate) evals: Vec<EvalSite>,
 }
 
 /// Nome importado: um export do outro módulo ou o namespace inteiro.
@@ -473,6 +514,8 @@ pub(crate) struct StaticBinding {
 pub(crate) struct StaticScope {
     pub(crate) names: Vec<StaticBinding>,
     pub(crate) parent: Option<Rc<StaticScope>>,
+    /// Ambiente de `with` (o slot 0 guarda o objeto; nomes são dinâmicos).
+    pub(crate) is_with: bool,
 }
 
 /// Função ainda não necessariamente compilada.
@@ -481,6 +524,9 @@ pub(crate) struct FuncInfo {
     pub(crate) script: Rc<ScriptInfo>,
     pub(crate) scope: Option<Rc<StaticScope>>,
     pub(crate) name: Atom,
+    /// `name` internado e fixo, criado na primeira closure: as closures da
+    /// mesma função compartilham a string do `name`.
+    pub(crate) name_str: Cell<Option<StrRef>>,
     pub(crate) code: RefCell<Option<Rc<Code>>>,
     /// `length` da função: parâmetros antes do primeiro com padrão.
     pub(crate) length: u32,

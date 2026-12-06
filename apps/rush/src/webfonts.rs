@@ -5,14 +5,15 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use rush_engine::{
-    FontData, FontDisplay, FontRequest, ImageDecoder, ImageRequest, Images, ResourceLoader, WebFont,
+    FetchedImage, FontData, FontDisplay, FontRequest, ImageDecoder, ImageRequest, ResourceLoader,
+    WebFont,
 };
 use rush_text::Fonts;
 
 /// Quanto o primeiro desenho espera pelas fontes da página. O Chrome
 /// bloqueia o texto por até 3 s em `font-display: auto/block`; aqui um
 /// pouco menos, e o que chegar depois entra por [`Fetch::Late`].
-pub const FONT_BUDGET: Duration = Duration::from_millis(2500);
+pub const FONT_BUDGET: Duration = Duration::from_millis(350);
 
 /// Desliga as fontes da web (para comparar): `RUSH_NO_WEBFONTS=1`.
 pub fn disabled() -> bool {
@@ -43,13 +44,13 @@ pub enum Fetch {
     Early(Vec<WebFont>),
     /// Fonte que chegou depois do prazo.
     Late(WebFont),
-    Images(Images),
+    Images(Vec<FetchedImage>),
 }
 
 enum Msg {
     Font(WebFont),
     FontsDone,
-    Images(Images),
+    Images(Vec<FetchedImage>),
 }
 
 /// Busca fontes e imagens em paralelo. Espera as fontes até `budget` e
@@ -95,7 +96,7 @@ pub fn fetch_all<L, D>(
             .name("rush-images".into())
             .spawn(move || {
                 let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    rush_engine::fetch_images(&images, &*loader, Some(&decoder))
+                    rush_engine::fetch_images_store(&images, &*loader, Some(&decoder))
                 }))
                 .unwrap_or_default();
                 let _ = tx.send(Msg::Images(got));

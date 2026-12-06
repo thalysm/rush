@@ -228,7 +228,7 @@ fn value_of(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
 fn char_at(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let s = this_str(rt, this)?;
     let i = rt.to_integer(arg(args, 0))?;
-    let len = rt.heap.str(s).len();
+    let len = rt.heap.str_len(s);
     if i < 0.0 || i >= len as f64 {
         return Ok(Value::String(rt.atoms.empty));
     }
@@ -267,7 +267,7 @@ fn code_point_at(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 
 fn at(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let s = this_str(rt, this)?;
-    let len = rt.heap.str(s).len() as f64;
+    let len = rt.heap.str_len(s) as f64;
     let i = rt.to_integer(arg(args, 0))?;
     let k = if i < 0.0 { len + i } else { i };
     if k < 0.0 || k >= len {
@@ -280,7 +280,7 @@ fn at(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 fn index_of(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let h = this_str(rt, this)?;
     let n = rt.to_string(arg(args, 0))?;
-    let len = rt.heap.str(h).len();
+    let len = rt.heap.str_len(h);
     let from = rt.to_integer(arg(args, 1))?.clamp(0.0, len as f64) as usize;
     let r = rt.heap.str(h).index_of(rt.heap.str(n), from);
     Ok(Value::Number(r.map_or(-1.0, |i| i as f64)))
@@ -289,7 +289,7 @@ fn index_of(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 fn last_index_of(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let h = this_str(rt, this)?;
     let n = rt.to_string(arg(args, 0))?;
-    let len = rt.heap.str(h).len();
+    let len = rt.heap.str_len(h);
     let p = rt.to_number(arg(args, 1))?;
     let from = if p.is_nan() {
         len
@@ -317,7 +317,7 @@ fn includes(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let h = this_str(rt, this)?;
     not_regexp(rt, arg(args, 0), "includes")?;
     let n = rt.to_string(arg(args, 0))?;
-    let len = rt.heap.str(h).len();
+    let len = rt.heap.str_len(h);
     let from = rt.to_integer(arg(args, 1))?.clamp(0.0, len as f64) as usize;
     Ok(Value::Bool(
         rt.heap.str(h).index_of(rt.heap.str(n), from).is_some(),
@@ -347,7 +347,7 @@ fn ends_with(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 
 fn slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let s = this_str(rt, this)?;
-    let len = rt.heap.str(s).len();
+    let len = rt.heap.str_len(s);
     let a = relative_index(rt, arg(args, 0), len, 0)?;
     let b = relative_index(rt, arg(args, 1), len, len)?;
     Ok(sub(rt, s, a, b))
@@ -355,7 +355,7 @@ fn slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 
 fn substring(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let s = this_str(rt, this)?;
-    let len = rt.heap.str(s).len() as f64;
+    let len = rt.heap.str_len(s) as f64;
     let a = rt.to_integer(arg(args, 0))?.clamp(0.0, len) as usize;
     let e = arg(args, 1);
     let b = if e.is_undefined() {
@@ -368,7 +368,7 @@ fn substring(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 
 fn substr(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let s = this_str(rt, this)?;
-    let len = rt.heap.str(s).len();
+    let len = rt.heap.str_len(s);
     let a = relative_index(rt, arg(args, 0), len, 0)?;
     let l = arg(args, 1);
     let n = if l.is_undefined() {
@@ -403,7 +403,7 @@ fn split(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         return Ok(Value::Object(a));
     }
     if sep.is_undefined() {
-        rt.heap.obj_mut(a).elements.push(Value::String(s));
+        rt.heap.obj_mut(a).elements_mut().push(Value::String(s));
         return Ok(Value::Object(a));
     }
     let h = rt.heap.str(s).to_units();
@@ -428,7 +428,7 @@ fn split(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     }
     for (x, y) in parts {
         let v = sub(rt, s, x, y);
-        rt.heap.obj_mut(a).elements.push(v);
+        rt.heap.obj_mut(a).elements_mut().push(v);
     }
     Ok(Value::Object(a))
 }
@@ -582,7 +582,7 @@ fn repeat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         let d = crate::numconv::number_to_string(n);
         return Err(rt.range_error(&format!("Invalid count value: {d}")));
     }
-    let len = rt.heap.str(s).len();
+    let len = rt.heap.str_len(s);
     if (len as f64) * n > (1u64 << 29) as f64 {
         return Err(rt.range_error("Invalid string length"));
     }
@@ -597,7 +597,7 @@ fn repeat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 fn pad(rt: &mut Runtime, this: Value, args: &[Value], at_start: bool) -> NResult {
     let s = this_str(rt, this)?;
     let max = rt.to_integer(arg(args, 0))?;
-    let len = rt.heap.str(s).len();
+    let len = rt.heap.str_len(s);
     if max <= len as f64 {
         return Ok(Value::String(s));
     }

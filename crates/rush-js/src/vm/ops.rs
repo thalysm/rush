@@ -323,16 +323,17 @@ impl Runtime {
     }
 
     pub(crate) fn concat_strings(&mut self, a: StrRef, b: StrRef) -> Value {
-        let ja = self.heap.str(a);
-        if ja.is_empty() {
+        if self.heap.str_len(a) == 0 {
             return Value::String(b);
         }
-        let jb = self.heap.str(b);
-        if jb.is_empty() {
+        if self.heap.str_len(b) == 0 {
             return Value::String(a);
         }
-        let s = ja.concat(jb);
-        Value::String(self.alloc_str(s))
+        let s = self.heap.concat(a, b);
+        if self.in_native {
+            self.temp_roots.push(Value::String(s));
+        }
+        Value::String(s)
     }
 
     /// Operador `+`.
@@ -453,7 +454,7 @@ impl Runtime {
             let next = if self.is_proxy(o) {
                 self.get_proto_r(o)?
             } else {
-                self.heap.obj(o).proto
+                self.heap.obj(o).proto()
             };
             match next {
                 Some(x) if x == p => return Ok(true),

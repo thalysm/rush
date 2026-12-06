@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use rush_dom::NodeId;
+use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, DisplayItem, Rect, TextMeasurer};
 use rush_layout::TagProp;
 use rush_style::anim::{self, AnimValue, KeyframeSet, Prop, Transition};
@@ -84,6 +84,11 @@ struct ColorSlot {
     /// `background-position`: ladrilho, posição e repetição do layout (o
     /// remendo desloca o ladrilho pela diferença).
     origin: Option<BgOrigin>,
+    /// Ícone SVG (`<svg>` e a cor com que foi rasterizado): o remendo
+    /// rasteriza de novo quando a cor muda.
+    svg: Option<(NodeId, Color)>,
+    /// Índice da sombra em `box-shadow` quando `prop == Prop::BoxShadow`.
+    shadow_index: Option<usize>,
 }
 
 /// Ladrilho de fundo como o layout o emitiu.
@@ -157,8 +162,17 @@ pub struct Live {
     colors: Vec<ColorSlot>,
     /// Elementos com camada preparada / com cores preparadas (por prop).
     layer_nodes: HashSet<NodeId>,
+    /// Pediram camada mas não pintaram nada (imagem ainda sem dados...):
+    /// mudar transformação/opacidade deles não aparece, então não pede
+    /// layout. O layout seguinte (quando a imagem chega) prepara de novo.
+    blank_layers: HashSet<NodeId>,
     color_nodes: HashSet<(NodeId, Prop)>,
+    box_scrolls: HashMap<NodeId, [f32; 2]>,
+    sticky_offsets: HashMap<NodeId, (f32, f32)>,
+    last_view: Rect,
     stale: bool,
+    /// Registra caixas de todos os elementos visíveis (para compartilhar com o JS).
+    track_boxes: bool,
     /// Quando o próximo layout do caminho lento pode acontecer.
     slow_at: f64,
     pub stats: LiveStats,
@@ -187,12 +201,27 @@ fn tag_prop(p: TagProp) -> Prop {
         TagProp::Background => Prop::BackgroundColor,
         TagProp::Border => Prop::BorderColor,
         TagProp::BgPosition => Prop::BackgroundPosition,
+        TagProp::Svg(_) => Prop::Color,
+        TagProp::BoxShadow(_) => Prop::BoxShadow,
     }
 }
 
 impl Live {
     /// Estilos, animações (começando em `now`) e layout de `page`.
     pub fn new(page: &Page, width: f32, height: f32, m: &dyn TextMeasurer, now: f64) -> Live {
+        Self::new_with_boxes(page, width, height, m, now, false)
+    }
+
+    /// Como [`Live::new`], opcionalmente registrando as caixas de todos os
+    /// elementos visíveis para compartilhamento com o JS.
+    pub fn new_with_boxes(
+        page: &Page,
+        width: f32,
+        height: f32,
+        m: &dyn TextMeasurer,
+        now: f64,
+        track_boxes: bool,
+    ) -> Live {
         let c = ctx(width, height);
         let t0 = std::time::Instant::now();
         let sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
@@ -201,13 +230,10 @@ impl Live {
         let style_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let mut live = Live {
             tree: LayoutTree {
-                items: Vec::new(),
-                fixed: Vec::new(),
-                links: Vec::new(),
                 width,
                 height,
                 background: Color::WHITE,
-                tags: Vec::new(),
+                ..LayoutTree::default()
             },
             width,
             height,
@@ -225,8 +251,13 @@ impl Live {
             layers: Vec::new(),
             colors: Vec::new(),
             layer_nodes: HashSet::new(),
+            blank_layers: HashSet::new(),
             color_nodes: HashSet::new(),
+            box_scrolls: HashMap::new(),
+            sticky_offsets: HashMap::new(),
+            last_view: Rect::new(0.0, 0.0, width, height),
             stale: true,
+            track_boxes,
             slow_at: 0.0,
             stats: LiveStats {
                 style_ms,
@@ -290,6 +321,18 @@ impl Live {
         self.sheets_changed = true;
     }
 
+    /// O documento mudou pelo JS: refaz cascata e layout preservando
+    /// animações, transições e `:hover`.
+    pub fn invalidate_dom(&mut self) {
+        self.sheets_changed = true;
+        self.stale = true;
+    }
+
+    /// Estilos base mais recentes da árvore.
+    pub fn styles(&self) -> &Styles {
+        &self.base
+    }
+
     /// Recalcula o que [`Live::invalidate_attr`] e afins pediram.
     fn flush_dom(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) -> Update {
         let c = ctx(self.width, self.height);
@@ -305,9 +348,19 @@ impl Live {
         self.restyle(page, m, now, Restyle::Only(forced), false)
     }
 
+    /// Elementos cujo `:hover` pode mudar algum estilo (ferramentas e testes).
+    pub fn sensitive(&self) -> &[NodeId] {
+        &self.sensitive
+    }
+
     /// Caixa de um elemento marcado (hover, animação).
     pub fn anchor(&self, n: NodeId) -> Option<Anchor> {
         self.anchors.get(&n).copied()
+    }
+
+    /// Todas as caixas registradas no último layout.
+    pub fn anchors(&self) -> &HashMap<NodeId, Anchor> {
+        &self.anchors
     }
 
     /// Elementos sob o ponteiro mudaram? `doc` e `view` são o ponto em px
@@ -380,6 +433,8 @@ impl Live {
                     .collect();
                 self.base = new;
                 self.memo = memo;
+                self.hover.retain(|n| self.base.get(*n).is_some());
+                self.state.retain(|n, _| self.base.get(*n).is_some());
                 changed
             }
             Restyle::Only(forced) => anim::restyle_hover(
@@ -413,6 +468,14 @@ impl Live {
             }
             if !relayout && !self.can_patch(page, n, old, cur) {
                 relayout = true;
+                if debug_enabled() {
+                    eprintln!(
+                        "[live] layout por <{}> (cor marcada: {}): {}",
+                        doc.tag(n).unwrap_or("?"),
+                        self.color_nodes.contains(&(n, Prop::Color)),
+                        style_diff(old, cur)
+                    );
+                }
             }
         }
         let started = self.sync_animations(page, now);
@@ -423,6 +486,19 @@ impl Live {
         // Transição nova numa propriedade de camada sem camada preparada.
         if !relayout {
             relayout = dirty.iter().any(|n| !self.prepared_for_tracks(*n));
+            if relayout && debug_enabled() {
+                for n in dirty.iter().filter(|n| !self.prepared_for_tracks(**n)) {
+                    let props: Vec<Prop> = self
+                        .state
+                        .get(n)
+                        .map(|s| s.trans.iter().map(|t| t.prop).collect())
+                        .unwrap_or_default();
+                    eprintln!(
+                        "[live] layout por transição sem preparo em <{}>: {props:?}",
+                        doc.tag(*n).unwrap_or("?")
+                    );
+                }
+            }
         }
         if relayout {
             self.layout(page, m, now);
@@ -433,7 +509,7 @@ impl Live {
         }
         let mut up = Update::default();
         for n in dirty {
-            up.merge(self.patch_node(n, now));
+            up.merge(self.patch_node(&page.doc, n, now));
         }
         up
     }
@@ -442,20 +518,28 @@ impl Live {
     fn can_patch(&self, page: &Page, n: NodeId, old: &ComputedStyle, cur: &ComputedStyle) -> bool {
         let (mut a, mut b) = (old.clone(), cur.clone());
         for s in [&mut a, &mut b] {
-            s.opacity = 1.0;
-            s.transform = None;
-            s.translate = [rush_style::Len::Px(0.0); 2];
-            s.scale = [1.0; 2];
-            s.rotate = 0.0;
-            s.filter = None;
-            s.color = Color::BLACK;
-            s.background = Color::TRANSPARENT;
-            s.bg_position = Default::default();
-            s.border_color = [None; 4];
-            s.animation = None;
-            s.transition = None;
+            normalize_patchable(s);
+            // Pseudo-elementos herdam a cor do dono: compara sem as cores.
+            if let Some(p) = s.pseudo.as_mut() {
+                let p = Arc::make_mut(p);
+                for ps in [
+                    &mut p.before,
+                    &mut p.after,
+                    &mut p.marker,
+                    &mut p.placeholder,
+                    &mut p.selection,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    normalize_patchable(ps);
+                }
+            }
         }
         if a != b {
+            if debug_enabled() {
+                eprintln!("[live]   não remendável: {}", style_diff(&a, &b));
+            }
             return false;
         }
         for p in Prop::ALL {
@@ -463,16 +547,39 @@ impl Live {
                 continue;
             }
             let ok = if p.is_layer() {
-                self.layer_nodes.contains(&n)
+                self.layer_nodes.contains(&n) || self.blank_layers.contains(&n)
             } else if p == Prop::Color {
-                // Ícones SVG pintam com `currentColor` na rasterização.
-                !in_svg(page, n) && self.color_nodes.contains(&(n, p))
+                // Dentro de um SVG a cor só existe na rasterização do `<svg>`
+                // (que tem marca própria).
+                match svg_root(page, n) {
+                    // Mesma cor do `<svg>`: vem junto na rasterização
+                    // nova dele.
+                    Some(root) => {
+                        self.color_nodes.contains(&(root, p))
+                            && self.base.get(root).is_some_and(|b| b.color == cur.color)
+                    }
+                    None => self.color_nodes.contains(&(n, p)),
+                }
+            } else if p == Prop::BorderColor && !has_border(old) && !has_border(cur) {
+                // `currentColor` numa borda que não existe: nada a pintar.
+                true
+            } else if p == Prop::BoxShadow {
+                let slots = self
+                    .colors
+                    .iter()
+                    .filter(|c| c.owner == n && c.prop == Prop::BoxShadow)
+                    .count();
+                let need = cur.box_shadow.as_ref().map_or(0, |v| v.len());
+                self.color_nodes.contains(&(n, p)) && slots >= need
             } else if p.is_patchable() {
                 self.color_nodes.contains(&(n, p))
             } else {
                 false
             };
             if !ok {
+                if debug_enabled() {
+                    eprintln!("[live]   sem preparo para {p:?}");
+                }
                 return false;
             }
         }
@@ -493,7 +600,7 @@ impl Live {
         }
         props.iter().all(|&p| {
             if p.is_layer() {
-                self.layer_nodes.contains(&n)
+                self.layer_nodes.contains(&n) || self.blank_layers.contains(&n)
             } else if p.is_patchable() {
                 self.color_nodes.contains(&(n, p))
             } else {
@@ -690,12 +797,16 @@ impl Live {
         } else {
             Update::default()
         };
+        let t0 = std::time::Instant::now();
         if self.stale {
             self.layout(page, m, now);
-            return Update {
+            let mut up = Update {
                 full: true,
                 ..Default::default()
             };
+            self.last_view = view;
+            let _ = self.sync_sticky(view, &mut up);
+            return up;
         }
         let nodes: Vec<NodeId> = self.state.keys().copied().collect();
         // Caminho lento: alguma faixa visível que só o layout aplica.
@@ -709,10 +820,13 @@ impl Live {
         if slow && now >= self.slow_at {
             self.layout(page, m, now);
             self.drop_finished(now);
-            return Update {
+            let mut up = Update {
                 full: true,
                 ..Default::default()
             };
+            self.last_view = view;
+            let _ = self.sync_sticky(view, &mut up);
+            return up;
         }
         let mut up = dom;
         for n in nodes {
@@ -723,10 +837,105 @@ impl Live {
             if a > now || b <= last || self.slow(n) || !self.visible(n, view) {
                 continue;
             }
-            up.merge(self.patch_node(n, now));
+            up.merge(self.patch_node(&page.doc, n, now));
         }
+        if view != self.last_view || !self.tree.sticky.is_empty() {
+            self.last_view = view;
+            self.sync_sticky(view, &mut up);
+        }
+        let _ = t0;
         self.drop_finished(now);
         up
+    }
+
+    /// Rola a caixa interna com `overflow: auto/scroll` sob `(doc_x, doc_y)`, se houver.
+    /// Retorna `true` se o evento foi consumido pela caixa (sem vazar para a página).
+    pub fn scroll_box_at(&mut self, doc_x: f32, doc_y: f32, dx: f32, dy: f32) -> bool {
+        for sc in self.tree.scrolls.iter().rev() {
+            if !sc.rect.contains(doc_x, doc_y) {
+                continue;
+            }
+            let can_y = (dy > 0.0 && sc.scroll[1] < sc.max[1] - 0.5)
+                || (dy < 0.0 && sc.scroll[1] > 0.5);
+            let can_x = (dx > 0.0 && sc.scroll[0] < sc.max[0] - 0.5)
+                || (dx < 0.0 && sc.scroll[0] > 0.5);
+            if can_x || can_y || sc.overscroll_contain[1] {
+                let nx = (sc.scroll[0] + dx).clamp(0.0, sc.max[0]);
+                let ny = (sc.scroll[1] + dy).clamp(0.0, sc.max[1]);
+                self.box_scrolls.insert(sc.node, [nx, ny]);
+                self.stale = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Atualiza os deslocamentos de elementos `position: sticky` conforme `view`.
+    fn sync_sticky(&mut self, view: Rect, up: &mut Update) -> bool {
+        if self.tree.sticky.is_empty() {
+            self.sticky_offsets.clear();
+            return false;
+        }
+        let mut changed = false;
+        let sticky = self.tree.sticky.clone();
+        let scrolls = self.tree.scrolls.clone();
+        for sb in sticky {
+            let (sx, sy) = rush_layout::sticky_offset(&sb, view, &scrolls);
+            let old = self.sticky_offsets.get(&sb.node).copied().unwrap_or((0.0, 0.0));
+            if (sx - old.0).abs() <= 0.25 && (sy - old.1).abs() <= 0.25 && !self.sticky_offsets.is_empty() {
+                continue;
+            }
+            let owner = sb.node.0 + 1;
+            let base_tf = self
+                .state
+                .get(&sb.node)
+                .and_then(|_| self.shown(sb.node, self.state.get(&sb.node).map_or(0.0, |s| s.patched)))
+                .filter(|s| s.has_transform())
+                .map(|s| {
+                    let a = self.anchors.get(&sb.node).map_or(sb.rect, |a| a.rect);
+                    let m = s.transform_matrix(a.w, a.h);
+                    Affine::translate(a.x, a.y)
+                        .then(&m)
+                        .then(&Affine::translate(-a.x, -a.y))
+                });
+            let mut chain: Vec<usize> = Vec::new();
+            let mut found = None;
+            for (i, it) in self.tree.items.iter().enumerate() {
+                match it {
+                    DisplayItem::PushLayer(l) => {
+                        if l.owner == owner {
+                            found = Some((i, chain.clone()));
+                            break;
+                        }
+                        chain.push(i);
+                    }
+                    DisplayItem::PopLayer => {
+                        chain.pop();
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((idx, chain)) = found {
+                let before = outer_in_list(&self.tree.items, idx, &chain);
+                if let Some(DisplayItem::PushLayer(l)) = self.tree.items.get_mut(idx) {
+                    l.transform = if sx == 0.0 && sy == 0.0 {
+                        base_tf
+                    } else {
+                        let t = Affine::translate(sx, sy);
+                        Some(match base_tf {
+                            Some(m) => t.then(&m),
+                            None => t,
+                        })
+                    };
+                }
+                grow_chain(&mut self.tree.items, idx, &chain);
+                let after = outer_in_list(&self.tree.items, idx, &chain);
+                up.page.push(before.union(&after));
+                self.sticky_offsets.insert(sb.node, (sx, sy));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Remove transições terminadas (o valor final já é o da base).
@@ -772,10 +981,57 @@ impl Live {
 
     /// Refaz o layout com as marcas e aplica os valores de `now`.
     fn layout(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) {
+        // `ch`/`ex`/`cap`/`ic` com fonte ainda sem medida usaram valores de
+        // reserva: mede e refaz a cascata (só na primeira vez de cada fonte).
+        if rush_style::measure_missing_fonts(m) {
+            let c = ctx(self.width, self.height);
+            let (base, memo) =
+                anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover);
+            self.base = base;
+            self.memo = memo;
+        }
+        self.layout_once(page, m, now);
+        // `@container`: com os contêineres medidos, a cascata pode mudar;
+        // um segundo passo aplica (as medidas do segundo valem no próximo).
+        if rush_style::uses_containers(&page.sheets) {
+            let found = self.measure_containers(page);
+            if found != rush_style::containers() {
+                rush_style::set_containers(found);
+                let c = ctx(self.width, self.height);
+                let (base, memo) =
+                    anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover);
+                self.base = base;
+                self.memo = memo;
+                self.layout_once(page, m, now);
+            }
+        }
+    }
+
+    /// Content boxes dos elementos com `container-type` (do último layout).
+    fn measure_containers(&self, page: &Page) -> Vec<rush_style::ContainerBox> {
+        rush_style::container_elements(&page.doc, &self.base)
+            .into_iter()
+            .filter_map(|(n, names)| {
+                let a = self.anchors.get(&n)?;
+                let s = self.base.get(n)?;
+                let bw = s.border_width;
+                let p = |i: usize| s.padding[i].or_zero(a.rect.w);
+                Some(rush_style::ContainerBox {
+                    node: n,
+                    width: (a.rect.w - bw[1] - bw[3] - p(1) - p(3)).max(0.0),
+                    height: (a.rect.h - bw[0] - bw[2] - p(0) - p(2)).max(0.0),
+                    names,
+                })
+            })
+            .collect()
+    }
+
+    fn layout_once(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) {
         let t0 = std::time::Instant::now();
         let doc = &page.doc;
         let mut ls = self.base.clone();
         self.layer_nodes.clear();
+        self.blank_layers.clear();
         self.color_nodes.clear();
 
         let nodes: Vec<NodeId> = doc
@@ -783,6 +1039,27 @@ impl Live {
             .filter(|&n| doc.element(n).is_some())
             .collect();
         let sensitive: HashSet<NodeId> = self.sensitive.iter().copied().collect();
+        // Alvos de hover que mudam transformação/opacidade/filtro: camada
+        // pronta desde já, para o hover (e a transição dele) só remendar.
+        let (hover_layers, hover_colors) = self.hover_index.paint_subjects(doc);
+        if debug_enabled() {
+            eprintln!(
+                "[live] hover prepara {} camadas e {} cores",
+                hover_layers.len(),
+                hover_colors.len()
+            );
+        }
+        let hover_layers: HashSet<NodeId> = hover_layers.into_iter().collect();
+        let hover_colors: HashSet<NodeId> = hover_colors.into_iter().collect();
+        // Contêineres de `@container`: o motor mede as caixas deles.
+        let containers: HashSet<NodeId> = if rush_style::uses_containers(&page.sheets) {
+            rush_style::container_elements(doc, &self.base)
+                .into_iter()
+                .map(|c| c.0)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut requested: Vec<NodeId> = Vec::new();
         for &n in &nodes {
             let Some(base) = self.base.get(n) else {
@@ -801,7 +1078,9 @@ impl Live {
                     props.extend(set.props.iter().map(|p| p.prop));
                 }
             }
-            let wants_layer = live && !canvas && props.iter().any(|p| p.is_layer());
+            let wants_layer = !canvas
+                && ((live && props.iter().any(|p| p.is_layer()))
+                    || (hover_layers.contains(&n) && !inside_svg(page, n)));
             // Cores: quem anima cor, quem tem `:hover` e quem transiciona cor.
             let color_trans = base
                 .transition
@@ -810,10 +1089,22 @@ impl Live {
             let wants_colors = !canvas
                 && ((live && props.iter().any(|p| p.is_color()))
                     || sensitive.contains(&n)
+                    || hover_colors.contains(&n)
                     || color_trans);
-            let needs_anchor =
-                sensitive.contains(&n) || wants_layer || !vals.is_empty() || color_trans;
-            if !needs_anchor && !wants_colors && vals.is_empty() {
+            let wants_shadow = !canvas
+                && ((live && props.contains(&Prop::BoxShadow))
+                    || hover_colors.contains(&n)
+                    || base
+                        .transition
+                        .as_ref()
+                        .is_some_and(|t| t.any_for(|p| p == Prop::BoxShadow)));
+            let needs_anchor = sensitive.contains(&n)
+                || wants_layer
+                || wants_shadow
+                || !vals.is_empty()
+                || color_trans
+                || containers.contains(&n);
+            if !needs_anchor && !wants_colors && !wants_shadow && vals.is_empty() && !self.track_boxes {
                 continue;
             }
             let Some(s) = ls.get_mut(n) else { continue };
@@ -824,7 +1115,9 @@ impl Live {
                     anim::write(*p, s, v);
                 }
             }
-            s.anchor = needs_anchor;
+            if needs_anchor || (self.track_boxes && s.display != rush_style::Display::None) {
+                s.anchor = true;
+            }
             if needs_anchor {
                 requested.push(n);
             }
@@ -849,18 +1142,37 @@ impl Live {
                 s.paint_tag |= rush_style::TAG_BG;
                 self.color_nodes.insert((n, Prop::BackgroundPosition));
             }
+            if wants_shadow {
+                s.tag_node = n.0 + 1;
+                s.paint_tag |= rush_style::TAG_BOX;
+                self.color_nodes.insert((n, Prop::BoxShadow));
+                if s.box_shadow.is_none() {
+                    s.box_shadow = Some(Arc::from([rush_gfx::Shadow {
+                        x: 0.0,
+                        y: 0.0,
+                        blur: 0.0,
+                        spread: 0.0,
+                        color: Color::TRANSPARENT,
+                        inset: false,
+                    }]));
+                }
+            }
             if wants_colors {
                 let owner = n.0 + 1;
                 s.tag_node = owner;
                 s.paint_tag |= rush_style::TAG_BOX;
-                if tag != "svg" && !in_svg(page, n) {
+                if tag == "svg" {
+                    // Ícone: a rasterização segue a cor (marca `Svg`).
+                    s.paint_tag |= rush_style::TAG_TEXT;
+                    self.color_nodes.insert((n, Prop::Color));
+                } else if !inside_svg(page, n) {
                     s.paint_tag |= rush_style::TAG_TEXT;
                     let base_color = base.color;
                     self.color_nodes.insert((n, Prop::Color));
                     // Descendentes que herdam a cor seguem a do elemento.
                     let mut stack: Vec<NodeId> = doc.children(n).collect();
                     while let Some(d) = stack.pop() {
-                        if doc.element(d).is_none() || doc.tag(d) == Some("svg") {
+                        if doc.element(d).is_none() {
                             continue;
                         }
                         let Some(ds) = self.base.get(d) else { continue };
@@ -872,7 +1184,11 @@ impl Live {
                             dm.tag_node = owner;
                         }
                         self.color_nodes.insert((d, Prop::Color));
-                        stack.extend(doc.children(d));
+                        // O `<svg>` é rasterizado inteiro: os filhos dele
+                        // não têm itens próprios.
+                        if doc.tag(d) != Some("svg") {
+                            stack.extend(doc.children(d));
+                        }
                     }
                 }
                 for p in [Prop::BackgroundColor, Prop::BorderColor] {
@@ -882,7 +1198,18 @@ impl Live {
         }
         let t_style = t0.elapsed().as_secs_f32() * 1000.0;
 
-        let mut tree = rush_layout::layout_with(doc, &ls, self.width, self.height, m, &page.images);
+        let mut tree = rush_layout::layout_with_frames(
+            doc,
+            &ls,
+            self.width,
+            self.height,
+            m,
+            &page.images,
+            Some(&page.frames),
+            [0.0, 0.0],
+            &self.box_scrolls,
+        );
+        self.sticky_offsets.clear();
         // Caixas pedidas (anchors) saem da lista de links.
         self.anchors.clear();
         self.parts.clear();
@@ -944,6 +1271,14 @@ impl Live {
                             }
                             _ => None,
                         };
+                        let svg = match t.prop {
+                            TagProp::Svg(e) => self.base.get(e).map(|b| (e, b.color)),
+                            _ => None,
+                        };
+                        let shadow_index = match t.prop {
+                            TagProp::BoxShadow(idx) => Some(idx),
+                            _ => None,
+                        };
                         self.colors.push(ColorSlot {
                             owner: t.node,
                             prop,
@@ -952,6 +1287,8 @@ impl Live {
                             alpha: t.alpha,
                             chain: chain.clone(),
                             origin,
+                            svg,
+                            shadow_index,
                         });
                     }
                 }
@@ -978,6 +1315,17 @@ impl Live {
         }
         // Camada não encontrada (elemento inline...): fica no caminho lento.
         let found: HashSet<NodeId> = self.layers.iter().map(|s| s.node).collect();
+        // Sem camada: se o elemento é de bloco/atômico, nada dele (nem dos
+        // descendentes) foi pintado, pois a camada do dono sempre aparece
+        // na cadeia de quem pinta dentro dela.
+        for &n in self.layer_nodes.iter().filter(|n| !found.contains(n)) {
+            let inline = ls
+                .get(n)
+                .map_or(true, |s| s.display == rush_style::Display::Inline);
+            if !inline {
+                self.blank_layers.insert(n);
+            }
+        }
         self.layer_nodes.retain(|n| found.contains(n));
         self.tree = tree;
         self.stale = false;
@@ -988,7 +1336,7 @@ impl Live {
         prepared.sort_unstable();
         prepared.dedup();
         for n in prepared {
-            self.patch_node(n, now);
+            self.patch_node(doc, n, now);
         }
         let cost = t0.elapsed().as_secs_f32() * 1000.0;
         self.stats.layouts += 1;
@@ -1003,7 +1351,7 @@ impl Live {
 
     /// Aplica os valores de `now` de `n` na display list e devolve as áreas
     /// mudadas.
-    fn patch_node(&mut self, n: NodeId, now: f64) -> Update {
+    fn patch_node(&mut self, doc: &Document, n: NodeId, now: f64) -> Update {
         let mut up = Update::default();
         if let Some(st) = self.state.get_mut(&n) {
             st.patched = now;
@@ -1039,7 +1387,7 @@ impl Live {
                     .as_deref()
                     .map(<[_]>::to_vec)
                     .unwrap_or_default();
-                let transform = if shown.has_transform() {
+                let base_transform = if shown.has_transform() {
                     let a = anchor.map_or(l.bounds, |a| a.rect);
                     let m = shown.transform_matrix(a.w, a.h);
                     Some(
@@ -1049,6 +1397,16 @@ impl Live {
                     )
                 } else {
                     None
+                };
+                let transform = match self.sticky_offsets.get(&n).copied() {
+                    Some((sx, sy)) if sx != 0.0 || sy != 0.0 => {
+                        let t = Affine::translate(sx, sy);
+                        Some(match base_transform {
+                            Some(m) => t.then(&m),
+                            None => t,
+                        })
+                    }
+                    _ => base_transform,
                 };
                 // Mudança invisível (menos de meio nível de alfa e de um
                 // terço de px nos cantos): não repinta. Animações lentas
@@ -1131,6 +1489,53 @@ impl Live {
                 }
                 continue;
             }
+            if let (Some((svg, drawn)), DisplayItem::Image { image, .. }) = (slot.svg, &mut *it) {
+                // Ícone: rasteriza de novo no mesmo tamanho com a cor nova.
+                let c = shown.color;
+                if c != drawn {
+                    *image = Arc::new(rush_svg::rasterize(doc, svg, image.width, image.height, c));
+                    self.colors[ci].svg = Some((svg, c));
+                    let list = if slot.fixed {
+                        &self.tree.fixed
+                    } else {
+                        &self.tree.items
+                    };
+                    let b = map_chain(list, &slot.chain, list[slot.index].bounds());
+                    let out = if slot.fixed {
+                        &mut up.fixed
+                    } else {
+                        &mut up.page
+                    };
+                    out.push(b);
+                }
+                continue;
+            }
+            if let (Some(idx), DisplayItem::BoxShadow { shadow, .. }) =
+                (slot.shadow_index, &mut *it)
+            {
+                let next_sh = match shown.box_shadow.as_deref().and_then(|l| l.get(idx)) {
+                    Some(&sh) => rush_gfx::Shadow {
+                        color: fade(sh.color),
+                        ..sh
+                    },
+                    None => rush_gfx::Shadow {
+                        color: Color::TRANSPARENT,
+                        ..*shadow
+                    },
+                };
+                if *shadow != next_sh {
+                    *shadow = next_sh;
+                    let b = it.bounds().union(&before);
+                    let b = map_chain(list, &slot.chain, b);
+                    let out = if slot.fixed {
+                        &mut up.fixed
+                    } else {
+                        &mut up.page
+                    };
+                    out.push(b);
+                }
+                continue;
+            }
             match it {
                 DisplayItem::Rect { color, .. }
                 | DisplayItem::RoundRect { color, .. }
@@ -1171,6 +1576,48 @@ impl Live {
 }
 
 /// Valor exibido de `p` segundo as faixas de um elemento (`None` = base).
+/// `RUSH_LIVE_DEBUG=1`: explica no stderr por que um restilo refez o layout.
+fn debug_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSH_LIVE_DEBUG").is_some_and(|v| v != "0"))
+}
+
+/// Campos que diferem entre dois estilos (pela forma de depuração), para
+/// diagnóstico.
+fn style_diff(a: &ComputedStyle, b: &ComputedStyle) -> String {
+    let (da, db) = (format!("{a:?}"), format!("{b:?}"));
+    // Campos de nível 0: separa nas vírgulas fora de parênteses/chaves.
+    fn fields(s: &str) -> Vec<&str> {
+        let body = s
+            .find('{')
+            .map_or(s, |i| &s[i + 1..s.len().saturating_sub(1)]);
+        let mut out = Vec::new();
+        let (mut depth, mut start) = (0i32, 0usize);
+        for (i, c) in body.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    out.push(body[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(body[start..].trim());
+        out
+    }
+    let (fa, fb) = (fields(&da), fields(&db));
+    let mut out = Vec::new();
+    for (x, y) in fa.iter().zip(&fb) {
+        if x != y {
+            let short = |s: &str| s.chars().take(160).collect::<String>();
+            out.push(format!("{} → {}", short(x), short(y)));
+        }
+    }
+    out.join(" · ")
+}
+
 fn current_value(
     st: &NodeState,
     base: &ComputedStyle,
@@ -1229,15 +1676,45 @@ fn moved(a: &Option<Affine>, b: &Option<Affine>, r: &Rect) -> f32 {
 }
 
 /// O elemento está dentro de um `<svg>` (pintado como imagem)?
-fn in_svg(page: &Page, n: NodeId) -> bool {
+/// Zera o que o remendo aplica sem layout (camada, cores, posição do
+/// fundo, animações), para comparar o resto de dois estilos.
+fn normalize_patchable(s: &mut ComputedStyle) {
+    s.opacity = 1.0;
+    s.transform = None;
+    s.translate = [rush_style::Len::Px(0.0); 2];
+    s.scale = [1.0; 2];
+    s.rotate = 0.0;
+    s.filter = None;
+    s.color = Color::BLACK;
+    s.background = Color::TRANSPARENT;
+    s.bg_position = Default::default();
+    s.border_color = [None; 4];
+    s.box_shadow = None;
+    s.animation = None;
+    s.transition = None;
+}
+
+/// `n` está dentro de um `<svg>` (sem contar o próprio `<svg>`)?
+/// Alguma borda visível (largura e estilo)?
+fn has_border(s: &ComputedStyle) -> bool {
+    (0..4).any(|i| s.border_width[i] > 0.0 && s.border_style[i])
+}
+
+fn inside_svg(page: &Page, n: NodeId) -> bool {
+    svg_root(page, n).is_some()
+}
+
+/// O `<svg>` mais externo que contém `n` (sem contar o próprio `n`).
+fn svg_root(page: &Page, n: NodeId) -> Option<NodeId> {
+    let mut found = None;
     let mut cur = page.doc.parent(n);
     while let Some(p) = cur {
         if page.doc.tag(p) == Some("svg") {
-            return true;
+            found = Some(p);
         }
         cur = page.doc.parent(p);
     }
-    page.doc.tag(n) == Some("svg")
+    found
 }
 
 /// O elemento fica preso à janela (`fixed` sem ancestral transformado)?
@@ -1552,5 +2029,24 @@ mod tests {
         // Quadros seguintes respeitam o intervalo do caminho lento.
         let next = l.next_frame(500.0, view).unwrap();
         assert!(next >= 500.0 + 16.0 - 1e-6);
+    }
+
+    #[test]
+    fn box_shadow_hover_patches_without_layout() {
+        let p = page(
+            "<style>.card { width: 100px; height: 60px; background: white; }
+             .card:hover { box-shadow: 0 8px 24px rgba(0,0,0,0.25); }</style>
+             <div id=c class=card></div>",
+        );
+        let c = el(&p, "c");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let r = l.anchor(c).unwrap().rect;
+        let pt = (r.x + 10.0, r.y + 10.0);
+        let up = l
+            .hover_at(&p, Some((pt, pt)), &Mono, 10.0)
+            .expect("hover atualiza");
+        assert!(!up.full, "box-shadow no hover deve remendar sem refazer layout");
+        assert!(!up.page.is_empty(), "área da sombra entra no dano");
+        assert_eq!(l.stats.layouts, 1, "apenas o layout inicial");
     }
 }

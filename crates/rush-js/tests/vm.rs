@@ -610,3 +610,76 @@ fn otimizacoes_preservam_semantica() {
     "#;
     assert_eq!(run(src), "5,1,NaN,2,2,2,cmp,10,6,number,3,2,3");
 }
+
+#[test]
+fn geracional_barreira_e_cordas() {
+    // Objetos e ambientes velhos que passam a apontar para jovens (a
+    // barreira de escrita precisa lembrá-los), Map/WeakMap velhos, e
+    // cordas (concatenações longas) sob coleta em todo ponto seguro.
+    let src = r#"
+        const velho = { lista: [] }; const mapa = new Map(); const fraco = new WeakMap();
+        let capturado = null; const ler = () => capturado;
+        const chaves = [];
+        for (let i = 0; i < 300; i++) {
+            velho['k' + (i % 7)] = { i, s: 'v' + i };
+            velho.lista.push({ i });
+            mapa.set('m' + (i % 11), [i, { t: 'x' + i }]);
+            const k = { i }; chaves.push(k); fraco.set(k, { valor: i * 2 });
+            capturado = { ultimo: 'c' + i };
+        }
+        let s = '';
+        for (let i = 0; i < 2000; i++) { s += 'ab' + (i & 7); }
+        let t = 'início-';
+        for (let i = 0; i < 300; i++) { t = t + 'é' + i; }
+        const u = s + t;
+        console.log(velho.k3.s, velho.lista.length, velho.lista[299].i, mapa.get('m5')[1].t);
+        console.log(fraco.get(chaves[123]).valor, ler().ultimo);
+        console.log(s.length, s.slice(0, 7), s.slice(-3), s.indexOf('ab7ab0'));
+        console.log(t.length, t.slice(0, 9), t.charCodeAt(7), u.length, u === s + t);
+        const o = {}; o[s.slice(0, 300) + 'z'] = 1; console.log(Object.keys(o)[0].length);
+    "#;
+    assert_eq!(
+        run(src),
+        "v297 300 299 x291\n246 c299\n6000 ab0ab1a ab7 21\n1097 início-é0 233 7097 true\n301"
+    );
+}
+
+#[test]
+fn with_e_eval_direto() {
+    let src = r#"
+        let x = 10;
+        const obj = { a: 1, b: 2, [Symbol.unscopables]: { b: true } };
+        let b = 99;
+        with (obj) {
+            a = a + x;
+            console.log(a, b);
+            const fn = () => a + b;
+            console.log(fn());
+        }
+        console.log(obj.a);
+
+        function testeEval(p) {
+            let local = 5;
+            const r1 = eval("p + local");
+            const r2 = eval("'use strict'; var vazou = 1; local + 1");
+            const r3 = (function () {
+                const eval = (s) => "sombra:" + s;
+                return eval("oi");
+            })();
+            console.log(r1, r2, typeof vazou, r3);
+            try {
+                eval("throw new Error('boom')");
+            } catch (e) {
+                console.log(e.message);
+            }
+        }
+        testeEval(7);
+        const indirect = eval;
+        var gvar = 42;
+        console.log(indirect("gvar + 1"));
+    "#;
+    assert_eq!(
+        run(src),
+        "11 99\n110\n11\n12 6 undefined sombra:oi\nboom\n43"
+    );
+}

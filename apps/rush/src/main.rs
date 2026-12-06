@@ -2,10 +2,16 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod convert;
 mod headless;
+mod host;
 mod internal;
+mod isolated;
 mod js;
+mod media;
 mod raster;
+mod renderer;
+mod storage;
 mod ui;
 mod webfonts;
 
@@ -56,16 +62,49 @@ pub fn fatal(msg: &str) {
     }
 }
 
+/// Roda um comando sem janela: relatório no stdout, erro no stderr.
+fn run_cli(name: &str, r: Result<String, String>) -> ! {
+    match r {
+        Ok(report) => {
+            println!("{report}");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            fatal(&format!("rush {name}: {e}"));
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
+    rush_sys::enable_high_res_timer();
+    let mut args: Vec<String> = std::env::args().collect();
+    // Processo de página (ADR 0005): antes de tudo, sem perfil nem rede.
+    if args.get(1).map(String::as_str) == Some("--renderer") {
+        std::process::exit(renderer::run_process());
+    }
     install_crash_log();
     // `prefers-reduced-motion: reduce` (desligado por padrão): sem rolagem
     // suave, e as páginas veem a preferência nas media queries.
     if std::env::var_os("RUSH_REDUCED_MOTION").is_some_and(|v| v != "0") {
         rush_engine::set_prefers_reduced_motion(true);
     }
-    let start_url = std::env::args()
-        .nth(1)
-        .map(|a| rush_core::resolve_input(&a))
+    let cmd = args.get(1).cloned().unwrap_or_default();
+    let isolated = args.iter().any(|a| a == "--isolated");
+    // Comandos sem janela pelo caminho isolado (processo de página).
+    match cmd.as_str() {
+        "--shot" if isolated => run_cli("--shot", isolated::shot(&args[2..])),
+        "--bench-scroll" if isolated => {
+            run_cli("--bench-scroll", isolated::bench_scroll(&args[2..]))
+        }
+        "--selftest-crash" => run_cli("--selftest-crash", isolated::selftest_crash(&args[2..])),
+        _ => {}
+    }
+    let single = isolated::take_flag(&mut args, "--single-process");
+    let start_url = args
+        .get(1)
+        .filter(|a| !a.starts_with("--"))
+        .map(|a| rush_core::resolve_input(a))
         .unwrap_or_else(|| internal::HOME.to_string());
 
     let fonts = match rush_text::Fonts::system() {
@@ -86,7 +125,6 @@ fn main() {
     }
     let _flush = FlushOnExit(loader.net.clone());
 
-    let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--shot") {
         match headless::shot(&args[2..], &fonts, &loader) {
             Ok(report) => println!("{report}"),
@@ -117,6 +155,16 @@ fn main() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("--compare") {
+        match headless::compare(&args[2..]) {
+            Ok(report) => println!("{report}"),
+            Err(e) => {
+                fatal(&format!("rush --compare: {e}"));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     let event_loop = match EventLoop::<app::UserEvent>::with_user_event().build() {
         Ok(el) => el,
@@ -129,7 +177,8 @@ fn main() {
     };
     // Sem eventos, sem trabalho: a aplicação dorme até algo acontecer.
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = app::App::new(event_loop.create_proxy(), fonts, loader, start_url);
+    let iso = host::Isolation::from_env(single);
+    let mut app = app::App::new(event_loop.create_proxy(), fonts, loader, start_url, iso);
     if let Err(e) = event_loop.run_app(&mut app) {
         fatal(&format!("rush: {e}"));
         std::process::exit(1);

@@ -7,8 +7,8 @@
 //! caminhos opacos (`mailto:`, `data:`, `javascript:`) e os conjuntos de
 //! codificação por cento de cada componente.
 //!
-//! Simplificação: domínios não ASCII ficam em minúsculas sem conversão
-//! Punycode (IDNA).
+//! Domínios de esquemas especiais passam pelo "domain to ASCII" (UTS #46 e
+//! Punycode, no módulo `idna`): `münchen.de` vira `xn--mnchen-3ya.de`.
 
 use std::fmt::Write;
 
@@ -391,10 +391,9 @@ fn parse_host(input: &str, special: bool) -> Option<String> {
         }
         return Some(encode(input, c0));
     }
-    let domain = percent_decode(input).to_lowercase();
-    if domain.is_empty() {
-        return None;
-    }
+    // Host de esquema especial: decodifica por cento (UTF-8 sem BOM),
+    // "domain to ASCII" (UTS #46 + Punycode), proibidos e, por fim, IPv4.
+    let domain = crate::idna::domain_to_ascii(&percent_decode(input), false)?;
     if domain.chars().any(|c| {
         matches!(
             c,
@@ -1142,6 +1141,49 @@ mod tests {
         assert!(u.set("protocol", "http:"));
         assert!(u.set("host", "outro.com:81"));
         assert_eq!(u.href(), "http://user:pw@outro.com:81/x%20y?a=b");
+    }
+
+    /// Hosts internacionalizados (IDNA), casos no espírito do WPT.
+    #[test]
+    fn idna_hosts() {
+        let host = |s: &str| Url::parse(s).map(|u| u.hostname());
+        let cases: &[(&str, Option<&str>)] = &[
+            ("http://münchen.de/", Some("xn--mnchen-3ya.de")),
+            ("http://Bücher.example/", Some("xn--bcher-kva.example")),
+            ("http://例え.テスト/", Some("xn--r8jz45g.xn--zckzah")),
+            ("http://ＥＸＡＭＰＬＥ．com/", Some("example.com")),
+            ("http://a.b.c。d/", Some("a.b.c.d")),
+            ("http://ex\u{ad}ample.com/", Some("example.com")),
+            ("http://faß.de/", Some("xn--fa-hia.de")),
+            ("http://XN--MNCHEN-3YA.de/", Some("xn--mnchen-3ya.de")),
+            ("http://m%C3%BCnchen.de/", Some("xn--mnchen-3ya.de")),
+            ("https://☕.us/x", Some("xn--53h.us")),
+            ("http://xn--a.com/", None),
+            ("http://xn--/", None),
+            ("http://a\u{200d}b.com/", None),
+            ("http://%C3%28.com/", None),
+            // U+3000 vira espaço, proibido em host.
+            ("http://a\u{3000}b.com/", None),
+            // Largura total que vira número: IPv4.
+            ("http://１２７.０.０.１/", Some("127.0.0.1")),
+            // Esquema não especial: host opaco, sem IDNA.
+            ("foo://münchen.de/", Some("m%C3%BCnchen.de")),
+        ];
+        for (input, want) in cases {
+            assert_eq!(host(input).as_deref(), *want, "entrada {input:?}");
+        }
+        assert_eq!(
+            Url::parse("http://münchen.de/ä?ö#ü").unwrap().href(),
+            "http://xn--mnchen-3ya.de/%C3%A4?%C3%B6#%C3%BC"
+        );
+        let mut u = Url::parse("http://a.com/").unwrap();
+        assert!(u.set("hostname", "bücher.example"));
+        assert_eq!(u.hostname(), "xn--bcher-kva.example");
+        assert!(!u.set("hostname", "xn--a"));
+        assert_eq!(
+            crate::idna::domain_to_unicode("xn--mnchen-3ya.de"),
+            "münchen.de"
+        );
     }
 
     #[test]

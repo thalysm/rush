@@ -290,6 +290,54 @@ impl Response {
     }
 }
 
+/// Quem recebe uma resposta em partes, à medida que chega
+/// ([`crate::ResourceLoader::request_streaming`]).
+pub trait BodySink {
+    /// Cabeçalho da resposta (com `body` vazio; o corpo vem em
+    /// [`BodySink::data`]). `false` cancela o pedido.
+    fn head(&mut self, resp: &Response) -> bool;
+    /// Um pedaço do corpo (já sem `Content-Encoding`). `false` cancela.
+    fn data(&mut self, chunk: &[u8]) -> bool;
+}
+
+/// Pedido de abertura de um WebSocket.
+#[derive(Clone, Debug, Default)]
+pub struct SocketRequest {
+    /// `ws://` ou `wss://`.
+    pub url: String,
+    /// Subprotocolos oferecidos (`Sec-WebSocket-Protocol`).
+    pub protocols: Vec<String>,
+    /// Origem do documento (`Origin`); também decide os cookies.
+    pub origin: Option<String>,
+}
+
+/// Evento de um WebSocket (entregue de outra thread).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketEvent {
+    /// Aperto de mão aceito: subprotocolo e extensões escolhidos.
+    Open {
+        protocol: String,
+        extensions: String,
+    },
+    Text(String),
+    Binary(Vec<u8>),
+    /// Falha (antes ou depois de abrir); vem seguido de `Closed`.
+    Error(String),
+    /// Fechou: código, motivo e se o fechamento foi limpo.
+    Closed { code: u16, reason: String, clean: bool },
+}
+
+/// Um WebSocket aberto.
+pub trait SocketHandle: Send + Sync {
+    /// Envia texto; `false` se já não está aberto.
+    fn send_text(&self, text: &str) -> bool;
+    fn send_binary(&self, data: &[u8]) -> bool;
+    /// Começa o fechamento (código 1000 ou 3000–4999).
+    fn close(&self, code: u16, reason: &str);
+    /// Bytes na fila de envio (`bufferedAmount`).
+    fn buffered(&self) -> usize;
+}
+
 /// Frase de status padrão (`statusText`), como o Chrome mostra em HTTP/1.1.
 pub fn status_text(status: u16) -> &'static str {
     match status {

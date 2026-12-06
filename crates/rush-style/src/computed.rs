@@ -402,6 +402,8 @@ pub struct ComputedStyle {
     pub opacity: f32,
     /// Recorte por eixo (x, y): `overflow` diferente de `visible`.
     pub overflow: [bool; 2],
+    /// Rolagem por eixo (x, y): `overflow` é `auto`, `scroll` ou `overlay`.
+    pub overflow_scroll: [bool; 2],
     /// Propriedade `translate`.
     pub translate: [Len; 2],
     /// Funções de `transform` (`None` = identidade).
@@ -481,6 +483,8 @@ pub struct ComputedStyle {
     pub justify: Justify,
     pub align_items: Align,
     pub align_self: Option<Align>,
+    pub justify_items: Align,
+    pub justify_self: Option<Align>,
     pub row_gap: f32,
     pub col_gap: f32,
     pub flex_grow: f32,
@@ -489,6 +493,7 @@ pub struct ComputedStyle {
     pub order: i32,
     pub grid_cols: Option<Arc<GridCols>>,
     pub grid_col: GridPlace,
+    pub grid_row: GridPlace,
     /// `animation-*` com os `@keyframes` já resolvidos (ver `anim`).
     pub animation: Option<Arc<crate::anim::Animations>>,
     /// `transition-*` (ver `anim`).
@@ -512,6 +517,15 @@ pub struct ComputedStyle {
     /// Elemento dono dos itens marcados por [`ComputedStyle::paint_tag`]
     /// (`NodeId` + 1).
     pub tag_node: u32,
+    /// Propriedades raras não herdadas ([`crate::Ext`]; ver
+    /// [`ComputedStyle::ext`]).
+    pub ext: Option<Arc<crate::Ext>>,
+    /// Propriedades raras herdadas ([`crate::Inh`]; ver
+    /// [`ComputedStyle::inh`]).
+    pub inh: Option<Arc<crate::Inh>>,
+    /// Estilos dos pseudo-elementos (`::before`, `::after`, `::marker`,
+    /// `::placeholder`, `::selection`).
+    pub pseudo: Option<Arc<crate::Pseudos>>,
 }
 
 /// [`ComputedStyle::paint_tag`]: itens pintados com `color`.
@@ -534,6 +548,7 @@ impl ComputedStyle {
             isolate: false,
             opacity: 1.0,
             overflow: [false; 2],
+            overflow_scroll: [false; 2],
             translate: [Len::Px(0.0); 2],
             transform: None,
             transform_origin: [Len::Pct(50.0); 2],
@@ -591,6 +606,8 @@ impl ComputedStyle {
             justify: Justify::Start,
             align_items: Align::Stretch,
             align_self: None,
+            justify_items: Align::Stretch,
+            justify_self: None,
             row_gap: 0.0,
             col_gap: 0.0,
             flex_grow: 0.0,
@@ -599,12 +616,16 @@ impl ComputedStyle {
             order: 0,
             grid_cols: None,
             grid_col: GridPlace::default(),
+            grid_row: GridPlace::default(),
             animation: None,
             transition: None,
             anchor: false,
             will_animate: false,
             paint_tag: 0,
             tag_node: 0,
+            ext: None,
+            inh: None,
+            pseudo: None,
         }
     }
 
@@ -627,6 +648,7 @@ impl ComputedStyle {
             text_transform: p.text_transform,
             list_style: p.list_style,
             visible: p.visible,
+            inh: p.inh.clone(),
             ..Self::initial()
         }
     }

@@ -202,10 +202,10 @@ fn set_proto(rt: &mut Runtime, o: ObjRef, p: Value) -> Result<bool, Value> {
         return rt.set_proto_r(o, p);
     }
     let np = p.as_object();
-    if rt.heap.obj(o).proto == np {
+    if rt.heap.obj(o).proto() == np {
         return Ok(true);
     }
-    if !rt.heap.obj(o).extensible {
+    if !rt.heap.obj(o).extensible() {
         return Ok(false);
     }
     let mut cur = np;
@@ -213,9 +213,9 @@ fn set_proto(rt: &mut Runtime, o: ObjRef, p: Value) -> Result<bool, Value> {
         if c == o {
             return Err(rt.type_error("Cyclic __proto__ value"));
         }
-        cur = rt.heap.obj(c).proto;
+        cur = rt.heap.obj(c).proto();
     }
-    rt.heap.obj_mut(o).proto = np;
+    rt.heap.obj_mut(o).set_proto(np);
     rt.heap.epoch = rt.heap.epoch.wrapping_add(1);
     Ok(true)
 }
@@ -277,7 +277,7 @@ fn values(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
             continue;
         }
         let v = rt.get_from(o, k, Value::Object(o))?;
-        rt.heap.obj_mut(a).elements.push(v);
+        rt.heap.obj_mut(a).elements_mut().push(v);
     }
     Ok(Value::Object(a))
 }
@@ -292,7 +292,7 @@ fn entries(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         let v = rt.get_from(o, k, Value::Object(o))?;
         let kv = rt.key_to_value(k);
         let pair = rt.alloc_array(vec![kv, v]);
-        rt.heap.obj_mut(a).elements.push(Value::Object(pair));
+        rt.heap.obj_mut(a).elements_mut().push(Value::Object(pair));
     }
     Ok(Value::Object(a))
 }
@@ -535,16 +535,16 @@ fn set_integrity(rt: &mut Runtime, o: ObjRef, freeze: bool) {
         }
     }
     let ob = rt.heap.obj_mut(o);
-    ob.extensible = false;
-    ob.elems_sealed = true;
+    ob.set_extensible(false);
+    ob.set_elems_sealed(true);
     if freeze {
-        ob.elems_frozen = true;
+        ob.set_elems_frozen(true);
     }
     rt.heap.epoch = rt.heap.epoch.wrapping_add(1);
 }
 
 fn test_integrity(rt: &mut Runtime, o: ObjRef, frozen: bool) -> bool {
-    if rt.heap.obj(o).extensible {
+    if rt.heap.obj(o).extensible() {
         return false;
     }
     rt.own_keys_attrs(o)

@@ -13,7 +13,7 @@ use rush_dom::{NodeData, NodeId};
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
 
-use crate::state::{with, MutationRec, State, Target, Task};
+use crate::state::{with, DomMutation, MutationRec, State, Target, Task};
 use crate::style_decl;
 use crate::wrap::{node_list, node_of, this_node, wrap, wrap_opt, TAG_CLASSLIST, TAG_STYLE};
 
@@ -91,6 +91,16 @@ pub(crate) fn call_hook(rt: &mut Runtime, name: &str, args: &[Value]) -> Value {
 
 /// Dispara um evento simples (`load`, `error`...) agora.
 pub(crate) fn fire(rt: &mut Runtime, target: Target, kind: &str, bubbles: bool) -> bool {
+    fire_cancelable(rt, target, kind, bubbles, false)
+}
+
+pub(crate) fn fire_cancelable(
+    rt: &mut Runtime,
+    target: Target,
+    kind: &str,
+    bubbles: bool,
+    cancelable: bool,
+) -> bool {
     let t = match target {
         Target::Window => rt.global(),
         Target::Node(n) => wrap(rt, n),
@@ -99,7 +109,7 @@ pub(crate) fn fire(rt: &mut Runtime, target: Target, kind: &str, bubbles: bool) 
     let v = call_hook(
         rt,
         "fire",
-        &[t, k, Value::Bool(bubbles), Value::Bool(false)],
+        &[t, k, Value::Bool(bubbles), Value::Bool(cancelable)],
     );
     !matches!(v, Value::Bool(false))
 }
@@ -246,6 +256,9 @@ pub(crate) fn insert(
         for &n in &nodes {
             s.doc.insert_before(parent, n, before);
         }
+        if s.doc.is_connected(parent) {
+            s.record_mutation(DomMutation::Subtree(parent));
+        }
         record(
             s,
             MutationRec {
@@ -280,6 +293,9 @@ pub(crate) fn remove(rt: &mut Runtime, node: NodeId) {
         let (prev, next) = (s.doc.prev_sibling(node), s.doc.next_sibling(node));
         s.doc.detach(node);
         s.removed_since_gc += 1;
+        if was_connected {
+            s.record_mutation(DomMutation::Subtree(parent));
+        }
         record(
             s,
             MutationRec {
@@ -337,7 +353,10 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
         match tag.as_str() {
             "script" => crate::scripts::on_connected(rt, id),
             "link" => crate::sheets::on_link_connected(rt, id),
-            "style" => with(|s| s.sheets_dirty = true),
+            "style" => with(|s| {
+                s.sheets_dirty = true;
+                s.record_mutation(DomMutation::StyleSheets);
+            }),
             "img" => with(|s| queue_img_load(s, id)),
             "iframe" => with(|s| {
                 s.tasks.push_back(Task::Event {
@@ -362,6 +381,7 @@ fn on_disconnected(s: &mut State, node: NodeId) {
         .any(|n| matches!(s.doc.tag(n), Some("style" | "link")));
     if touches_sheets {
         s.sheets_dirty = true;
+        s.record_mutation(DomMutation::StyleSheets);
     }
 }
 
@@ -391,6 +411,12 @@ pub(crate) fn set_attr(rt: &mut Runtime, id: NodeId, name: &str, value: &str) {
         }
         let tag = e.tag.to_string();
         s.doc.set_attr(id, name, value);
+        if s.doc.is_connected(id) {
+            s.record_mutation(DomMutation::Attr {
+                node: id,
+                name: name.to_string(),
+            });
+        }
         record(
             s,
             MutationRec {
@@ -418,6 +444,12 @@ pub(crate) fn remove_attr(rt: &mut Runtime, id: NodeId, name: &str) {
         let old = e.attr(name).map(str::to_string)?;
         let tag = e.tag.to_string();
         s.doc.remove_attr(id, name);
+        if s.doc.is_connected(id) {
+            s.record_mutation(DomMutation::Attr {
+                node: id,
+                name: name.to_string(),
+            });
+        }
         record(
             s,
             MutationRec {
@@ -446,10 +478,17 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
     match (tag, name) {
         ("link", "href" | "rel" | "media" | "disabled") => {
             crate::sheets::on_link_connected(rt, id);
-            with(|s| s.sheets_dirty = true);
+            with(|s| {
+                s.sheets_dirty = true;
+                s.record_mutation(DomMutation::StyleSheets);
+            });
         }
-        ("style", "media") => with(|s| s.sheets_dirty = true),
+        ("style", "media") => with(|s| {
+            s.sheets_dirty = true;
+            s.record_mutation(DomMutation::StyleSheets);
+        }),
         ("img", "src" | "srcset") => with(|s| queue_img_load(s, id)),
+        ("audio" | "video", "src") => with(|s| media_load(s, id)),
         ("script", "src") => crate::scripts::on_connected(rt, id),
         _ => {}
     }
@@ -469,6 +508,10 @@ fn set_data(s: &mut State, id: NodeId, text: &str) {
     let parent_style = s.doc.parent(id).is_some_and(|p| s.doc.is_tag(p, "style"));
     if parent_style {
         s.sheets_dirty = true;
+        s.record_mutation(DomMutation::StyleSheets);
+    } else if s.doc.is_connected(id) {
+        let target = s.doc.parent(id).unwrap_or(id);
+        s.record_mutation(DomMutation::Subtree(target));
     }
     record(
         s,
@@ -1405,38 +1448,201 @@ fn closest(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 
 // --------------------------------------------------- foco e geometria
 
-fn focus(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let prev = with(|s| {
-        let p = s.focused;
-        s.focused = Some(id);
-        p
+pub(crate) fn is_contenteditable(doc: &rush_dom::Document, id: NodeId) -> bool {
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if let Some(e) = doc.element(n) {
+            if let Some(v) = e.attr("contenteditable") {
+                if v.eq_ignore_ascii_case("false") {
+                    return false;
+                }
+                if v.is_empty() || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("plaintext-only") {
+                    return true;
+                }
+            }
+        }
+        cur = doc.parent(n);
+    }
+    false
+}
+
+pub(crate) fn is_text_input_type(ty: &str) -> bool {
+    !matches!(
+        ty.to_ascii_lowercase().as_str(),
+        "button" | "checkbox" | "color" | "file" | "hidden" | "image" | "radio" | "range" | "reset" | "submit"
+    )
+}
+
+pub(crate) fn is_editable_or_select(doc: &rush_dom::Document, id: NodeId) -> bool {
+    let Some(e) = doc.element(id) else {
+        return false;
+    };
+    match &*e.tag {
+        "textarea" | "select" => e.attr("disabled").is_none(),
+        "input" => {
+            e.attr("disabled").is_none()
+                && is_text_input_type(e.attr("type").unwrap_or("text"))
+        }
+        _ => is_contenteditable(doc, id),
+    }
+}
+
+pub(crate) fn is_focusable(doc: &rush_dom::Document, id: NodeId) -> bool {
+    let Some(e) = doc.element(id) else {
+        return false;
+    };
+    if e.attr("disabled").is_some() {
+        return false;
+    }
+    if let Some(ti) = e.attr("tabindex") {
+        if ti.trim().parse::<i32>().is_ok() {
+            return true;
+        }
+    }
+    match &*e.tag {
+        "a" => e.attr("href").is_some(),
+        "button" | "select" | "textarea" => true,
+        "input" => !e
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        _ => is_contenteditable(doc, id),
+    }
+}
+
+pub(crate) fn is_tabbable(doc: &rush_dom::Document, id: NodeId) -> Option<i32> {
+    let e = doc.element(id)?;
+    if e.attr("disabled").is_some() {
+        return None;
+    }
+    if let Some(ti) = e.attr("tabindex") {
+        if let Ok(v) = ti.trim().parse::<i32>() {
+            return if v < 0 { None } else { Some(v) };
+        }
+    }
+    let ok = match &*e.tag {
+        "a" => e.attr("href").is_some(),
+        "button" | "select" | "textarea" => true,
+        "input" => !e
+            .attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        _ => is_contenteditable(doc, id),
+    };
+    ok.then_some(0)
+}
+
+pub(crate) fn editable_text(s: &State, id: NodeId) -> String {
+    match s.doc.tag(id) {
+        Some("textarea") => s
+            .doc
+            .element(id)
+            .and_then(|e| e.attr("value"))
+            .map(str::to_string)
+            .unwrap_or_else(|| s.doc.text_content(id)),
+        Some("input") => s
+            .doc
+            .element(id)
+            .and_then(|e| e.attr("value"))
+            .unwrap_or("")
+            .to_string(),
+        _ => s.doc.text_content(id),
+    }
+}
+
+pub(crate) fn set_editable_text(rt: &mut Runtime, id: NodeId, text: &str) {
+    let tag = with(|s| s.doc.tag(id).map(str::to_string));
+    match tag.as_deref() {
+        Some("input") | Some("textarea") => set_attr(rt, id, "value", text),
+        _ => {
+            let _ = set_text_content(rt, id, text);
+        }
+    }
+}
+
+pub(crate) fn sync_caret(s: &State) {
+    let caret = s.focused.and_then(|f| {
+        if !s.doc.is_connected(f) {
+            return None;
+        }
+        let e = s.doc.element(f)?;
+        let is_text = match &*e.tag {
+            "textarea" => true,
+            "input" => is_text_input_type(e.attr("type").unwrap_or("text")),
+            _ => false,
+        };
+        if !is_text || e.attr("disabled").is_some() {
+            return None;
+        }
+        let pos = s
+            .carets
+            .get(&f)
+            .map_or_else(|| editable_text(s, f).chars().count(), |(_, c)| *c);
+        Some((f, pos))
     });
-    if prev == Some(id) {
-        return Ok(Value::Undefined);
+    rush_style::set_caret(caret);
+}
+
+pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: bool) {
+    let (prev, changed_node, prev_dirty) = with(|s| {
+        let prev = s.focused;
+        if prev == target {
+            if s.focus_visible != visible {
+                s.focus_visible = visible;
+                rush_style::set_focus(target, visible);
+                s.doc.touch();
+            }
+            return (prev, false, None);
+        }
+        let dirty = prev.filter(|&p| s.dirty_value == Some(p));
+        if dirty.is_some() {
+            s.dirty_value = None;
+        }
+        s.focused = target;
+        s.focus_visible = visible;
+        rush_style::set_focus(target, visible);
+        if let Some(id) = target {
+            if !s.carets.contains_key(&id) && is_editable_or_select(&s.doc, id) {
+                let len = editable_text(s, id).chars().count();
+                s.carets.insert(id, (len, len));
+            }
+        }
+        s.doc.touch();
+        sync_caret(s);
+        (prev, true, dirty)
+    });
+    if !changed_node {
+        return;
+    }
+    if let Some(p) = prev_dirty {
+        if with(|s| s.doc.is_connected(p)) {
+            fire(rt, Target::Node(p), "change", true);
+        }
     }
     if let Some(p) = prev {
-        fire(rt, Target::Node(p), "blur", false);
-        fire(rt, Target::Node(p), "focusout", true);
+        if with(|s| s.doc.is_connected(p)) {
+            fire(rt, Target::Node(p), "blur", false);
+            fire(rt, Target::Node(p), "focusout", true);
+        }
     }
-    fire(rt, Target::Node(id), "focus", false);
-    fire(rt, Target::Node(id), "focusin", true);
+    if let Some(id) = target {
+        if with(|s| s.doc.is_connected(id)) {
+            fire(rt, Target::Node(id), "focus", false);
+            fire(rt, Target::Node(id), "focusin", true);
+        }
+    }
+}
+
+fn focus(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    if with(|s| s.doc.is_connected(id)) {
+        set_focus_node(rt, Some(id), false);
+    }
     Ok(Value::Undefined)
 }
 
 fn blur(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let was = with(|s| {
-        if s.focused == Some(id) {
-            s.focused = None;
-            true
-        } else {
-            false
-        }
-    });
-    if was {
-        fire(rt, Target::Node(id), "blur", false);
-        fire(rt, Target::Node(id), "focusout", true);
+    if with(|s| s.focused == Some(id)) {
+        set_focus_node(rt, None, false);
     }
     Ok(Value::Undefined)
 }
@@ -2685,15 +2891,25 @@ fn get_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
         }
         "option" => option_value(s, id),
         "input" => {
-            let v = s
-                .doc
-                .element(id)
-                .and_then(|e| e.attr("value"))
-                .map(str::to_string);
-            match v {
-                Some(v) => v,
-                None if matches!(input_type(s, id).as_str(), "checkbox" | "radio") => "on".into(),
-                None => String::new(),
+            if input_type(s, id) == "file" {
+                s.input_files
+                    .get(&id)
+                    .and_then(|fs| fs.first())
+                    .map(|f| format!("C:\\fakepath\\{}", f.name))
+                    .unwrap_or_default()
+            } else {
+                let v = s
+                    .doc
+                    .element(id)
+                    .and_then(|e| e.attr("value"))
+                    .map(str::to_string);
+                match v {
+                    Some(v) => v,
+                    None if matches!(input_type(s, id).as_str(), "checkbox" | "radio") => {
+                        "on".into()
+                    }
+                    None => String::new(),
+                }
             }
         }
         _ => s
@@ -2727,8 +2943,51 @@ fn set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         }
         return Ok(Value::Undefined);
     }
+    if tag == "input" && with(|s| input_type(s, id) == "file") {
+        if v.is_empty() {
+            with(|s| {
+                s.input_files.remove(&id);
+            });
+            remove_attr(rt, id, "value");
+        }
+        return Ok(Value::Undefined);
+    }
     // O valor aparece na tela pelo atributo (o layout lê `value`).
     set_attr(rt, id, "value", &v);
+    Ok(Value::Undefined)
+}
+
+fn get_files(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let files = with(|s| {
+        if !s.doc.is_tag(id, "input") || input_type(s, id) != "file" {
+            return None;
+        }
+        Some(s.input_files.get(&id).cloned().unwrap_or_default())
+    });
+    let Some(files) = files else {
+        return Ok(Value::Null);
+    };
+    let mut items = Vec::with_capacity(files.len());
+    for f in files {
+        let name = rt.new_string(&f.name);
+        let mime = rt.new_string(&f.mime);
+        let byte_vals: Vec<Value> = f.bytes.into_iter().map(|b| Value::Number(b as f64)).collect();
+        let bytes_arr = rt.new_array(&byte_vals);
+        let lm = Value::Number(f.last_modified as f64);
+        items.push(rt.new_array(&[name, mime, bytes_arr, lm]));
+    }
+    let items_arr = rt.new_array(&items);
+    let g = rt.global();
+    if let Ok(Value::Object(maker)) = rt.get(g, "__rush_make_file_list") {
+        return rt.call(Value::Object(maker), g, &[items_arr]).map_err(|e| e.value);
+    }
+    Ok(Value::Null)
+}
+
+pub(crate) fn pick_file(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let node = node_arg(rt, args, 0)?;
+    with(|s| s.queue_file_pick(node));
     Ok(Value::Undefined)
 }
 
@@ -2876,18 +3135,271 @@ fn get_option_label(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     }
 }
 
+fn form_of_control(s: &State, id: NodeId) -> Option<NodeId> {
+    if let Some(fid) = s.doc.element(id).and_then(|e| e.attr("form")) {
+        if !fid.is_empty() {
+            if let Some(f) = s.doc.descendants(NodeId::ROOT).find(|&d| {
+                s.doc.is_tag(d, "form") && s.doc.element(d).and_then(|e| e.id()) == Some(fid)
+            }) {
+                return Some(f);
+            }
+        }
+    }
+    let mut cur = s.doc.parent(id);
+    while let Some(c) = cur {
+        if s.doc.is_tag(c, "form") {
+            return Some(c);
+        }
+        cur = s.doc.parent(c);
+    }
+    None
+}
+
+fn form_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b' ' => out.push('+'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xF) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn submit_form(
+    rt: &mut Runtime,
+    form_id: NodeId,
+    submitter: Option<NodeId>,
+    fire_event: bool,
+) {
+    if fire_event && !fire_cancelable(rt, Target::Node(form_id), "submit", true, true) {
+        return;
+    }
+    let nav = with(|s| {
+        let form_el = s.doc.element(form_id)?;
+        let raw_action = submitter
+            .and_then(|sub| s.doc.element(sub)?.attr("formaction"))
+            .or_else(|| form_el.attr("action"))
+            .unwrap_or("");
+        let cur_href = s.url.href();
+        let mut target_url = if raw_action.is_empty() {
+            cur_href.split('#').next().unwrap_or(&cur_href).to_string()
+        } else {
+            crate::url::resolve(&cur_href, raw_action).unwrap_or_else(|| cur_href.clone())
+        };
+        let method = submitter
+            .and_then(|sub| s.doc.element(sub)?.attr("formmethod"))
+            .or_else(|| form_el.attr("method"))
+            .unwrap_or("get")
+            .to_ascii_lowercase();
+        let enctype = submitter
+            .and_then(|sub| s.doc.element(sub)?.attr("formenctype"))
+            .or_else(|| form_el.attr("enctype"))
+            .unwrap_or("application/x-www-form-urlencoded")
+            .to_ascii_lowercase();
+
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut file_parts: Vec<(String, crate::state::PickedFileData)> = Vec::new();
+        for d in s.doc.descendants(NodeId::ROOT) {
+            if form_of_control(s, d) != Some(form_id) {
+                continue;
+            }
+            let Some(el) = s.doc.element(d) else {
+                continue;
+            };
+            if el.attr("disabled").is_some() {
+                continue;
+            }
+            let Some(name) = el.attr("name").filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            match &*el.tag {
+                "input" => {
+                    let ty = input_type(s, d);
+                    match ty.as_str() {
+                        "checkbox" | "radio" => {
+                            if el.attr("checked").is_none() {
+                                continue;
+                            }
+                            let val = el.attr("value").unwrap_or("on").to_string();
+                            pairs.push((name.to_string(), val));
+                        }
+                        "submit" | "button" | "reset" | "image" => {
+                            if submitter != Some(d) {
+                                continue;
+                            }
+                            let val = el.attr("value").unwrap_or("").to_string();
+                            pairs.push((name.to_string(), val));
+                        }
+                        "file" => {
+                            if let Some(files) = s.input_files.get(&d) {
+                                for f in files {
+                                    file_parts.push((name.to_string(), f.clone()));
+                                }
+                            }
+                        }
+                        _ => {
+                            let val = el.attr("value").unwrap_or("").to_string();
+                            pairs.push((name.to_string(), val));
+                        }
+                    }
+                }
+                "button" => {
+                    if submitter != Some(d) {
+                        continue;
+                    }
+                    let val = el.attr("value").unwrap_or("").to_string();
+                    pairs.push((name.to_string(), val));
+                }
+                "textarea" => {
+                    let val = editable_text(s, d);
+                    pairs.push((name.to_string(), val));
+                }
+                "select" => {
+                    let opts = options_of(s, d);
+                    if el.attr("multiple").is_some() {
+                        for o in opts {
+                            if s.doc.element(o).is_some_and(|oe| oe.attr("selected").is_some()) {
+                                pairs.push((name.to_string(), option_value(s, o)));
+                            }
+                        }
+                    } else {
+                        let i = selected_index(s, d);
+                        if i >= 0 {
+                            if let Some(&o) = opts.get(i as usize) {
+                                pairs.push((name.to_string(), option_value(s, o)));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if method == "post" {
+            if enctype == "multipart/form-data" {
+                let boundary = "----RushFormBoundary7e8b9c";
+                let mut body = Vec::new();
+                for (k, v) in &pairs {
+                    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                    body.extend_from_slice(
+                        format!(
+                            "Content-Disposition: form-data; name=\"{}\"\r\n\r\n{}\r\n",
+                            k.replace('"', "\\\""),
+                            v
+                        )
+                        .as_bytes(),
+                    );
+                }
+                for (k, f) in &file_parts {
+                    let mime = if f.mime.is_empty() {
+                        "application/octet-stream"
+                    } else {
+                        &f.mime
+                    };
+                    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                    body.extend_from_slice(
+                        format!(
+                            "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {mime}\r\n\r\n",
+                            k.replace('"', "\\\""),
+                            f.name.replace('"', "\\\""),
+                        )
+                        .as_bytes(),
+                    );
+                    body.extend_from_slice(&f.bytes);
+                    body.extend_from_slice(b"\r\n");
+                }
+                body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+                Some(crate::state::NavRequest::Post {
+                    url: target_url,
+                    content_type: format!("multipart/form-data; boundary={boundary}"),
+                    body,
+                })
+            } else {
+                let encoded = pairs
+                    .iter()
+                    .map(|(k, v)| {
+                        format!("{}={}", form_encode_component(k), form_encode_component(v))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&");
+                Some(crate::state::NavRequest::Post {
+                    url: target_url,
+                    content_type: "application/x-www-form-urlencoded".into(),
+                    body: encoded.into_bytes(),
+                })
+            }
+        } else {
+            let encoded = pairs
+                .iter()
+                .map(|(k, v)| {
+                    format!("{}={}", form_encode_component(k), form_encode_component(v))
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            let base = target_url.split('#').next().unwrap_or(&target_url);
+            let base_no_q = base.split('?').next().unwrap_or(base);
+            target_url = if encoded.is_empty() {
+                base_no_q.to_string()
+            } else {
+                format!("{base_no_q}?{encoded}")
+            };
+            Some(crate::state::NavRequest::Load {
+                url: target_url,
+                replace: false,
+            })
+        }
+    });
+    if let Some(req) = nav {
+        with(|s| s.nav_requests.push(req));
+    }
+}
+
+fn form_submit(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    submit_form(rt, id, None, false);
+    Ok(Value::Undefined)
+}
+
+fn form_request_submit(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let sub = node_of(rt, arg(args, 0));
+    submit_form(rt, id, sub, true);
+    Ok(Value::Undefined)
+}
+
+fn form_reset(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    if !fire(rt, Target::Node(id), "reset", true) {
+        return Ok(Value::Undefined);
+    }
+    let nodes: Vec<NodeId> = with(|s| {
+        s.doc
+            .descendants(NodeId::ROOT)
+            .filter(|&d| form_of_control(s, d) == Some(id))
+            .collect()
+    });
+    for n in nodes {
+        let tag = with(|s| s.doc.tag(n).map(str::to_string));
+        if tag.as_deref() == Some("textarea") {
+            let def = with(|s| s.doc.text_content(n));
+            set_attr(rt, n, "value", &def);
+        }
+    }
+    Ok(Value::Undefined)
+}
+
 fn get_form(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let f = with(|s| {
-        let mut cur = s.doc.parent(id);
-        while let Some(c) = cur {
-            if s.doc.is_tag(c, "form") {
-                return Some(c);
-            }
-            cur = s.doc.parent(c);
-        }
-        None
-    });
+    let f = with(|s| form_of_control(s, id));
     Ok(wrap_opt(rt, f))
 }
 
@@ -3110,12 +3622,74 @@ fn get_is_content_editable(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     })))
 }
 
-fn select_noop(_: &mut Runtime, _: Value, _: &[Value]) -> R {
+fn select_all_fn(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    with(|s| {
+        let len = editable_text(s, id).chars().count();
+        s.carets.insert(id, (0, len));
+        s.doc.touch();
+    });
     Ok(Value::Undefined)
 }
 
-fn ret_zero(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(Value::Number(0.0))
+fn set_selection_range_fn(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let start = num_arg(rt, args, 0)?.max(0.0) as usize;
+    let end = num_arg(rt, args, 1)?.max(0.0) as usize;
+    with(|s| {
+        let len = editable_text(s, id).chars().count();
+        s.carets.insert(id, (start.min(len), end.min(len)));
+        s.doc.touch();
+    });
+    Ok(Value::Undefined)
+}
+
+fn get_selection_start(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let pos = with(|s| {
+        let len = editable_text(s, id).chars().count();
+        s.carets
+            .get(&id)
+            .map_or(len, |(a, b)| (*a).min(*b).min(len))
+    });
+    Ok(Value::Number(pos as f64))
+}
+
+fn set_selection_start(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let start = num_arg(rt, args, 0)?.max(0.0) as usize;
+    with(|s| {
+        let len = editable_text(s, id).chars().count();
+        let (_, b) = s.carets.get(&id).copied().unwrap_or((len, len));
+        let s_clamped = start.min(len);
+        s.carets.insert(id, (s_clamped, b.max(s_clamped).min(len)));
+        s.doc.touch();
+    });
+    Ok(Value::Undefined)
+}
+
+fn get_selection_end(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let pos = with(|s| {
+        let len = editable_text(s, id).chars().count();
+        s.carets
+            .get(&id)
+            .map_or(len, |(a, b)| (*a).max(*b).min(len))
+    });
+    Ok(Value::Number(pos as f64))
+}
+
+fn set_selection_end(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let end = num_arg(rt, args, 0)?.max(0.0) as usize;
+    with(|s| {
+        let len = editable_text(s, id).chars().count();
+        let (a, _) = s.carets.get(&id).copied().unwrap_or((len, len));
+        let e_clamped = end.min(len);
+        s.carets.insert(id, (a.min(e_clamped), e_clamped));
+        s.doc.touch();
+    });
+    Ok(Value::Undefined)
 }
 
 fn ret_true(_: &mut Runtime, _: Value, _: &[Value]) -> R {
@@ -3360,17 +3934,17 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     }
     for name in ["HTMLInputElement", "HTMLTextAreaElement"] {
         let p = by_name(name);
-        method(rt, p, "select", select_noop, 0);
-        method(rt, p, "setSelectionRange", select_noop, 2);
-        method(rt, p, "setRangeText", select_noop, 1);
-        acc(rt, p, "selectionStart", ret_zero, Some(noop));
-        acc(rt, p, "selectionEnd", ret_zero, Some(noop));
+        method(rt, p, "select", select_all_fn, 0);
+        method(rt, p, "setSelectionRange", set_selection_range_fn, 2);
+        method(rt, p, "setRangeText", noop, 1);
+        acc(rt, p, "selectionStart", get_selection_start, Some(set_selection_start));
+        acc(rt, p, "selectionEnd", get_selection_end, Some(set_selection_end));
         acc(rt, p, "selectionDirection", ret_null, Some(noop));
     }
     let input = by_name("HTMLInputElement");
     acc(rt, input, "checked", get_checked, Some(set_checked));
     acc(rt, input, "indeterminate", ret_false, Some(noop));
-    acc(rt, input, "files", ret_null, None);
+    acc(rt, input, "files", get_files, None);
     acc(rt, input, "list", ret_null, None);
     let select = by_name("HTMLSelectElement");
     acc(
@@ -3394,7 +3968,9 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     acc(rt, option, "label", get_option_label, None);
     let form = by_name("HTMLFormElement");
     acc(rt, form, "elements", get_form_elements, None);
-    method(rt, form, "reset", noop, 0);
+    method(rt, form, "submit", form_submit, 0);
+    method(rt, form, "requestSubmit", form_request_submit, 0);
+    method(rt, form, "reset", form_reset, 0);
     method(rt, form, "checkValidity", ret_true, 0);
     method(rt, form, "reportValidity", ret_true, 0);
     let textarea = by_name("HTMLTextAreaElement");
@@ -3434,16 +4010,17 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
         acc(rt, p, "text", get_text_content, Some(set_text_content_fn));
     }
     let media = protos[I_MEDIA];
-    for (n, v) in [("paused", true), ("ended", false), ("seeking", false)] {
-        let f: Getter = if v { ret_true } else { ret_false };
-        acc(rt, media, n, f, None);
-    }
-    acc(rt, media, "currentTime", ret_zero, Some(noop));
-    acc(rt, media, "readyState", ret_zero, None);
-    acc(rt, media, "muted", get_checked_muted, Some(set_muted));
-    method(rt, media, "pause", noop, 0);
-    method(rt, media, "load", noop, 0);
-    method(rt, media, "canPlayType", ret_empty_string, 1);
+    acc(rt, media, "paused", media_paused, None);
+    acc(rt, media, "ended", media_ended, None);
+    acc(rt, media, "seeking", ret_false, None);
+    acc(rt, media, "currentTime", media_get_current_time, Some(media_set_current_time));
+    acc(rt, media, "duration", media_get_duration, None);
+    acc(rt, media, "volume", media_get_volume, Some(media_set_volume_prop));
+    acc(rt, media, "readyState", media_get_ready_state, None);
+    acc(rt, media, "muted", media_get_muted, Some(media_set_muted_prop));
+    method(rt, media, "pause", media_pause_fn, 0);
+    method(rt, media, "load", media_load_fn, 0);
+    method(rt, media, "canPlayType", media_can_play_type, 1);
 
     // CharacterData / Text.
     acc(rt, chardata, "data", get_data, Some(set_node_value));
@@ -3514,21 +4091,364 @@ pub(crate) fn node_constants() -> &'static [(&'static str, u32)] {
     NODE_CONSTANTS
 }
 
-fn get_checked_muted(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+fn sync_media_ui(s: &State, id: NodeId) {
+    if let Some(st) = s.media.get(&id) {
+        rush_layout::set_media_ui_state(
+            id,
+            Some(rush_layout::MediaUiState {
+                current_time: st.current_time,
+                duration: st.duration,
+                paused: st.paused,
+                muted: st.muted,
+            }),
+        );
+    }
+}
+
+fn queue_media_event(s: &mut State, id: NodeId, kind: &'static str) {
+    s.tasks.push_back(Task::Event {
+        target: Target::Node(id),
+        kind,
+        bubbles: false,
+    });
+}
+
+fn resolve_media_src(s: &State, id: NodeId) -> String {
+    let raw = s
+        .doc
+        .element(id)
+        .and_then(|e| e.attr("src").map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
+        .or_else(|| {
+            s.doc.children(id).find_map(|c| {
+                if s.doc.is_tag(c, "source") {
+                    s.doc
+                        .element(c)?
+                        .attr("src")
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        });
+    match raw {
+        Some(r) => s.loader.resolve(&s.url.href(), &r).unwrap_or(r),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn media_load(s: &mut State, id: NodeId) {
+    let src = resolve_media_src(s, id);
+    let default_muted = s
+        .doc
+        .element(id)
+        .is_some_and(|e| e.attr("muted").is_some());
+    let has_external = {
+        let st = s.media.entry(id).or_default();
+        if st.src.is_empty() && default_muted {
+            st.muted = true;
+        }
+        st.src = src.clone();
+        st.current_time = 0.0;
+        st.ended = false;
+        st.paused = true;
+        st.ready_state = 0;
+        st.duration = f64::NAN;
+        st.last_tick_ms = None;
+        st.has_external_engine
+    };
+    if !src.is_empty() {
+        s.media_cmds.push((id.0, crate::state::MediaCmd::Load(src)));
+        if !has_external {
+            if let Some(st) = s.media.get_mut(&id) {
+                st.ready_state = 4;
+                if !st.duration.is_finite() {
+                    st.duration = 10.0;
+                }
+            }
+            queue_media_event(s, id, "loadedmetadata");
+            queue_media_event(s, id, "canplay");
+        }
+    }
+    sync_media_ui(s, id);
+    s.doc.touch();
+}
+
+pub(crate) fn media_play_node(s: &mut State, id: NodeId) {
+    let needs_load = s
+        .media
+        .get(&id)
+        .map_or(true, |st| st.src.is_empty());
+    if needs_load {
+        let src = resolve_media_src(s, id);
+        if !src.is_empty() {
+            media_load(s, id);
+        }
+    }
+    let now = s.now();
+    let was_paused = {
+        let st = s.media.entry(id).or_default();
+        if st.ended {
+            st.current_time = 0.0;
+            st.ended = false;
+        }
+        let wp = st.paused;
+        st.paused = false;
+        st.last_tick_ms = Some(now);
+        wp
+    };
+    s.media_cmds.push((id.0, crate::state::MediaCmd::Play));
+    if was_paused {
+        queue_media_event(s, id, "play");
+    }
+    sync_media_ui(s, id);
+    s.doc.touch();
+}
+
+pub(crate) fn media_pause_node(s: &mut State, id: NodeId) {
+    let was_paused = {
+        let st = s.media.entry(id).or_default();
+        let wp = st.paused;
+        st.paused = true;
+        st.last_tick_ms = None;
+        wp
+    };
+    s.media_cmds.push((id.0, crate::state::MediaCmd::Pause));
+    if !was_paused {
+        queue_media_event(s, id, "pause");
+    }
+    sync_media_ui(s, id);
+    s.doc.touch();
+}
+
+pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
+    let clamped = {
+        let st = s.media.entry(id).or_default();
+        let mut t = if time_secs.is_finite() && time_secs >= 0.0 {
+            time_secs
+        } else {
+            0.0
+        };
+        if st.duration.is_finite() && st.duration >= 0.0 {
+            t = t.min(st.duration);
+        }
+        st.current_time = t;
+        st.ended = false;
+        t
+    };
+    s.media_cmds
+        .push((id.0, crate::state::MediaCmd::Seek(clamped)));
+    queue_media_event(s, id, "timeupdate");
+    sync_media_ui(s, id);
+    s.doc.touch();
+}
+
+pub(crate) fn media_toggle_mute_node(s: &mut State, id: NodeId) {
+    let (vol, muted) = {
+        let st = s.media.entry(id).or_default();
+        st.muted = !st.muted;
+        (st.volume, st.muted)
+    };
+    s.media_cmds
+        .push((id.0, crate::state::MediaCmd::SetVolume(vol, muted)));
+    queue_media_event(s, id, "volumechange");
+    sync_media_ui(s, id);
+    s.doc.touch();
+}
+
+pub(crate) fn media_tick(s: &mut State) {
+    let now = s.now();
+    let playing_ids: Vec<NodeId> = s
+        .media
+        .iter()
+        .filter(|(_, st)| !st.paused && !st.has_external_engine)
+        .map(|(&id, _)| id)
+        .collect();
+    for id in playing_ids {
+        let is_loop = s
+            .doc
+            .element(id)
+            .is_some_and(|e| e.attr("loop").is_some());
+        let mut events: Vec<&'static str> = Vec::new();
+        if let Some(st) = s.media.get_mut(&id) {
+            let prev = st.last_tick_ms.unwrap_or(now);
+            let dt = ((now - prev) / 1000.0).max(0.0);
+            st.last_tick_ms = Some(now);
+            if dt > 0.0 {
+                st.current_time += dt;
+                if st.duration.is_finite() && st.current_time >= st.duration {
+                    if is_loop {
+                        st.current_time = 0.0;
+                        events.push("timeupdate");
+                    } else {
+                        st.current_time = st.duration;
+                        st.paused = true;
+                        st.ended = true;
+                        st.last_tick_ms = None;
+                        events.push("timeupdate");
+                        events.push("pause");
+                        events.push("ended");
+                    }
+                } else {
+                    events.push("timeupdate");
+                }
+            }
+        }
+        for kind in events {
+            queue_media_event(s, id, kind);
+        }
+        sync_media_ui(s, id);
+        s.doc.touch();
+    }
+}
+
+pub(crate) fn media_play_js(rt: &mut Runtime, _this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    with(|s| media_play_node(s, id));
+    Ok(Value::Undefined)
+}
+
+fn media_pause_fn(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    with(|s| media_pause_node(s, id));
+    Ok(Value::Undefined)
+}
+
+fn media_load_fn(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    with(|s| media_load(s, id));
+    Ok(Value::Undefined)
+}
+
+fn media_paused(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
     Ok(Value::Bool(with(|s| {
-        s.doc.element(id).is_some_and(|e| e.attr("muted").is_some())
+        s.media.get(&id).map_or(true, |st| st.paused)
     })))
 }
 
-fn set_muted(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+fn media_ended(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    if rt_bool(rt, arg(args, 0)) {
+    Ok(Value::Bool(with(|s| {
+        s.media.get(&id).is_some_and(|st| st.ended)
+    })))
+}
+
+fn media_get_current_time(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    Ok(Value::Number(with(|s| {
+        s.media.get(&id).map_or(0.0, |st| st.current_time)
+    })))
+}
+
+fn media_set_current_time(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let v = match arg(args, 0) {
+        Value::Number(n) => n,
+        other => to_str(rt, other)?.trim().parse::<f64>().unwrap_or(0.0),
+    };
+    with(|s| media_seek_node(s, id, v));
+    Ok(Value::Undefined)
+}
+
+fn media_get_duration(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    Ok(Value::Number(with(|s| {
+        s.media.get(&id).map_or(f64::NAN, |st| st.duration)
+    })))
+}
+
+fn media_get_ready_state(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    Ok(Value::Number(with(|s| {
+        s.media.get(&id).map_or(0.0, |st| st.ready_state as f64)
+    })))
+}
+
+fn media_get_volume(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    Ok(Value::Number(with(|s| {
+        s.media.get(&id).map_or(1.0, |st| st.volume as f64)
+    })))
+}
+
+fn media_set_volume_prop(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let v = match arg(args, 0) {
+        Value::Number(n) => n,
+        other => to_str(rt, other)?.trim().parse::<f64>().unwrap_or(1.0),
+    };
+    let vol = if v.is_finite() {
+        (v as f32).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    with(|s| {
+        let (changed, muted) = {
+            let st = s.media.entry(id).or_default();
+            let ch = (st.volume - vol).abs() > 1e-6;
+            st.volume = vol;
+            (ch, st.muted)
+        };
+        if changed {
+            s.media_cmds
+                .push((id.0, crate::state::MediaCmd::SetVolume(vol, muted)));
+            queue_media_event(s, id, "volumechange");
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+fn media_get_muted(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    Ok(Value::Bool(with(|s| {
+        if let Some(st) = s.media.get(&id) {
+            st.muted
+        } else {
+            s.doc.element(id).is_some_and(|e| e.attr("muted").is_some())
+        }
+    })))
+}
+
+fn media_set_muted_prop(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let muted = rt_bool(rt, arg(args, 0));
+    if muted {
         set_attr(rt, id, "muted", "");
     } else {
         remove_attr(rt, id, "muted");
     }
+    with(|s| {
+        let (changed, vol) = {
+            let st = s.media.entry(id).or_default();
+            let ch = st.muted != muted;
+            st.muted = muted;
+            (ch, st.volume)
+        };
+        if changed {
+            s.media_cmds
+                .push((id.0, crate::state::MediaCmd::SetVolume(vol, muted)));
+            queue_media_event(s, id, "volumechange");
+            sync_media_ui(s, id);
+            s.doc.touch();
+        }
+    });
     Ok(Value::Undefined)
+}
+
+fn media_can_play_type(rt: &mut Runtime, _this: Value, args: &[Value]) -> R {
+    let ty = str_arg(rt, args, 0)?.trim().to_ascii_lowercase();
+    let mime = ty.split(';').next().unwrap_or("").trim();
+    let res = match mime {
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/mpeg" | "audio/mp3"
+        | "audio/mp4" | "audio/aac" | "audio/ogg" | "audio/flac" | "audio/webm"
+        | "video/mp4" | "video/webm" | "video/ogg" => "probably",
+        "application/ogg" => "maybe",
+        m if m.starts_with("audio/") || m.starts_with("video/") => "maybe",
+        _ => "",
+    };
+    Ok(rt.new_string(res))
 }
 
 /// Instala o protótipo do `CSSStyleDeclaration` e do `DOMTokenList`.

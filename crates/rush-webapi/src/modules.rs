@@ -418,8 +418,8 @@ pub(crate) fn install_loader(rt: &mut Runtime) {
                 None => {
                     // Espera a rede; outras respostas viram tarefas.
                     let got = with(|s| {
-                        let d = s.net.wait(Duration::from_secs(30))?;
-                        crate::route_done(s, d);
+                        let ev = s.net.wait(Duration::from_secs(30))?;
+                        crate::net::route(s, ev);
                         Some(())
                     });
                     if got.is_none() {

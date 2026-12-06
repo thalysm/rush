@@ -203,7 +203,7 @@ pub(crate) fn new_plain(rt: &mut Runtime, proto: Option<ObjRef>) -> ObjRef {
 pub(crate) fn length_of(rt: &mut Runtime, v: Value) -> Result<usize, Value> {
     if let Value::Object(o) = v {
         if rt.heap.obj(o).is_array() {
-            return Ok(rt.heap.obj(o).elements.len());
+            return Ok(rt.heap.obj(o).elements().len());
         }
     }
     let lk = rt.atoms.length;
@@ -237,9 +237,9 @@ pub(crate) fn relative_index(
 /// Lê `obj[i]` com fast path para arrays densos.
 pub(crate) fn get_index(rt: &mut Runtime, v: Value, i: usize) -> Result<Value, Value> {
     if let Value::Object(o) = v {
-        if let Some(x) = rt.heap.obj(o).elements.get(i) {
+        if let Some(x) = rt.heap.obj(o).elements().get(i) {
             if !x.is_empty() {
-                return Ok(*x);
+                return Ok(x);
             }
         }
     }

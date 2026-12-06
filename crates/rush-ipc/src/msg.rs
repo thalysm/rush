@@ -1,0 +1,1664 @@
+//! Mensagens entre o navegador e um processo de página (renderer).
+//!
+//! Formato no fio: `u32` (tamanho do corpo, little-endian) + corpo. O corpo
+//! começa com a etiqueta da mensagem (um byte) e segue com os campos na
+//! ordem declarada. As duas pontas checam tetos de tamanho, faixas de
+//! números e enumerações; o navegador trata o renderer como hostil e encerra
+//! o processo na primeira mensagem inválida.
+
+use crate::wire::{Dec, DecodeError, Enc, Result};
+
+/// Versão do protocolo. Muda a cada alteração incompatível no fio.
+pub const VERSION: u32 = 1;
+/// Assinatura do `Hello` ("RUSH").
+pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
+
+/// Teto de uma mensagem inteira.
+pub const MAX_MESSAGE: usize = 64 << 20;
+/// Teto de um corpo de resposta ou de documento (sobra folga para o resto).
+pub const MAX_BODY: usize = MAX_MESSAGE - (1 << 20);
+/// Teto de uma URL (o mesmo do Chrome).
+pub const MAX_URL: usize = 2 << 20;
+/// Teto de textos curtos (título, mensagem de erro, cookie, relatório).
+pub const MAX_TEXT: usize = 64 << 10;
+/// Cabeçalhos por pedido ou resposta.
+pub const MAX_HEADERS: usize = 256;
+/// Retângulos de dano por quadro.
+pub const MAX_RECTS: usize = 256;
+/// Lado máximo de uma superfície ou captura (px físicos).
+pub const MAX_SIDE: u32 = 16384;
+/// Lado máximo de um favicon (px).
+pub const MAX_FAVICON_SIDE: u32 = 64;
+/// Nome de tecla (`KeyboardEvent.key`).
+pub const MAX_KEY: usize = 64;
+/// Máximo de entradas em `localStorage` por origem.
+pub const MAX_STORAGE_ENTRIES: usize = 4096;
+/// Máximo de arquivos selecionados em `<input type="file">`.
+pub const MAX_PICKED_FILES: usize = 64;
+/// Teto de bytes por arquivo selecionado em `<input type="file">` (16 MiB).
+pub const MAX_PICKED_FILE_BYTES: usize = 16 << 20;
+
+/// Arquivo selecionado pelo usuário no seletor nativo (`<input type="file">`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickedFile {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub last_modified: u64,
+}
+
+// ------------------------------------------------------------------ tipos
+
+/// Teclas modificadoras.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl Mods {
+    fn bits(self) -> u8 {
+        self.ctrl as u8 | (self.shift as u8) << 1 | (self.alt as u8) << 2 | (self.meta as u8) << 3
+    }
+
+    fn from_bits(b: u8) -> Result<Mods> {
+        if b > 0x0F {
+            return Err(DecodeError("modificadores inválidos"));
+        }
+        Ok(Mods {
+            ctrl: b & 1 != 0,
+            shift: b & 2 != 0,
+            alt: b & 4 != 0,
+            meta: b & 8 != 0,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Entrada do usuário sobre a página. Coordenadas em px CSS relativos ao
+/// canto do viewport.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputEvent {
+    MouseMove {
+        x: f32,
+        y: f32,
+    },
+    MouseLeave,
+    Click {
+        x: f32,
+        y: f32,
+        button: Button,
+        mods: Mods,
+    },
+    /// Rolagem vertical (px CSS); `smooth` anima (roda com dentes).
+    Wheel {
+        dy: f32,
+        smooth: bool,
+    },
+    /// Tecla pressionada (`KeyboardEvent.key`).
+    Key {
+        key: String,
+        mods: Mods,
+    },
+    MouseDown {
+        x: f32,
+        y: f32,
+        button: Button,
+        mods: Mods,
+    },
+    MouseUp {
+        x: f32,
+        y: f32,
+        button: Button,
+        mods: Mods,
+    },
+    KeyDown {
+        key: String,
+        code: String,
+        text: String,
+        mods: Mods,
+        repeat: bool,
+    },
+    KeyUp {
+        key: String,
+        code: String,
+        mods: Mods,
+    },
+    TextInput(String),
+    Paste(String),
+    ScrollTo(f32),
+}
+
+/// Viewport da página: tamanho em px CSS e escala (px físicos por px CSS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+}
+
+/// Superfície de memória compartilhada onde o renderer entrega os quadros:
+/// `width`×`height` px físicos (`u32` 0x00RRGGBB, linhas contíguas).
+/// `handle` é o identificador do objeto já duplicado para o processo do
+/// renderer; 0 = sem memória compartilhada (pixels vão na mensagem).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Surface {
+    pub width: u32,
+    pub height: u32,
+    pub handle: u64,
+    /// Tamanho do objeto em bytes (cabe `width * height * 4`).
+    pub bytes: u64,
+}
+
+/// Documento já buscado pelo navegador, entregue para o renderer montar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Commit {
+    /// Número da navegação (respostas de navegações antigas são ignoradas).
+    pub nav: u64,
+    /// URL final (depois de redirecionamentos).
+    pub url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+    /// Falha da navegação: o renderer mostra a página de erro.
+    pub error: Option<String>,
+}
+
+/// Pedido de rede do renderer (espelho de `rush_engine::Request`). As
+/// enumerações vão como números; as faixas estão nas constantes `*_MAX`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FetchRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub mode: u8,
+    pub credentials: u8,
+    pub redirect: u8,
+    pub cache: u8,
+    pub referrer: Option<String>,
+    pub origin: Option<String>,
+    pub destination: u8,
+}
+
+pub const MODE_MAX: u8 = 3;
+pub const CREDENTIALS_MAX: u8 = 2;
+pub const REDIRECT_MAX: u8 = 2;
+pub const CACHE_MAX: u8 = 5;
+pub const DESTINATION_MAX: u8 = 6;
+pub const KIND_MAX: u8 = 3;
+
+/// Resposta de rede (espelho de `rush_engine::Response`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FetchResponse {
+    pub url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub redirected: bool,
+    pub kind: u8,
+    pub from_cache: bool,
+}
+
+/// Retângulo inteiro (px físicos da superfície).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Quadro pronto na superfície (ou, sem memória compartilhada, nos
+/// `pixels`, retângulo após retângulo).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub seq: u64,
+    /// Última entrada (`ToRenderer::Input::seq`) cujo efeito está no quadro.
+    pub input: u64,
+    /// Tamanho da superfície para o qual o quadro foi pintado.
+    pub width: u32,
+    pub height: u32,
+    /// Áreas mudadas desde o quadro anterior.
+    pub rects: Vec<IRect>,
+    pub pixels: Option<Vec<u32>>,
+    /// Altura do documento e rolagem (px CSS), para a barra de rolagem.
+    pub page_height: f32,
+    pub scroll_y: f32,
+    /// Custo do quadro no renderer (µs), para medir.
+    pub paint_us: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Default,
+    Pointer,
+    Text,
+}
+
+/// Onde abrir um link pedido pela página.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    Current,
+    /// Aba em segundo plano (Ctrl+clique, botão do meio).
+    Background,
+    /// Nova aba em primeiro plano (`target="_blank"`, `window.open`).
+    NewTab,
+}
+
+/// Diagnóstico do motor para o rodapé.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PageStats {
+    pub nodes: u32,
+    pub parse_ms: u32,
+    pub layout_ms: f32,
+}
+
+/// Navegador → renderer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToRenderer {
+    /// Primeira mensagem, resposta ao `Hello`.
+    Init {
+        js: bool,
+        reduced_motion: bool,
+    },
+    Commit(Commit),
+    /// Tamanho do viewport e superfície nova (`None`: soltar a memória).
+    Resize {
+        view: Viewport,
+        surface: Option<Surface>,
+    },
+    Visibility(bool),
+    Input {
+        seq: u64,
+        event: InputEvent,
+    },
+    /// O navegador terminou de copiar o último quadro: a superfície pode
+    /// ser reescrita.
+    FrameAck,
+    /// Batimento: o renderer responde `Pong` da thread principal.
+    Ping(u64),
+    FetchDone {
+        id: u32,
+        result: std::result::Result<FetchResponse, String>,
+    },
+    CookieValue {
+        id: u32,
+        value: Option<String>,
+    },
+    /// Modo sem janela: pintar a página inteira (até `max_height`) quando
+    /// terminar de carregar (e o JS sossegar, até `js_wait_ms`).
+    Capture {
+        max_height: u32,
+        js_wait_ms: u32,
+    },
+    Shutdown,
+    StreamHead {
+        id: u32,
+        resp: FetchResponse,
+    },
+    StreamChunk {
+        id: u32,
+        data: Vec<u8>,
+    },
+    StreamEnd {
+        id: u32,
+        error: Option<String>,
+    },
+    WsEvent {
+        id: u32,
+        event: WsEventMsg,
+    },
+    /// Para o carregamento da navegação atual sem encerrar o processo.
+    Stop,
+    /// Busca de texto na página (`Ctrl+F`).
+    Find {
+        query: String,
+        forward: bool,
+        step: bool,
+    },
+    /// Consulta de menu de contexto (botão direito em `x, y` CSS).
+    ContextQuery {
+        id: u32,
+        x: f32,
+        y: f32,
+    },
+    /// Dados do `localStorage` da origem carregados pelo navegador.
+    StorageData {
+        id: u32,
+        entries: Vec<(String, String)>,
+    },
+    /// Mensagem `window.postMessage` entregue ao renderer.
+    PostMessage {
+        data: String,
+        origin: String,
+        source_is_opener: bool,
+    },
+    /// Informa ao renderer se a aba tem um `window.opener`.
+    SetOpener(bool),
+    /// Resultado do seletor nativo de arquivos para `<input type="file">`.
+    FilePicked {
+        id: u32,
+        files: Vec<PickedFile>,
+    },
+    /// Estado atualizado de um `<audio>`/`<video>` no processo do navegador.
+    MediaState(MediaStateMsg),
+}
+
+/// Estado de reprodução de mídia enviado ao renderer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaStateMsg {
+    pub id: u32,
+    pub ready_state: u8,
+    pub duration: f64,
+    pub current_time: f64,
+    pub paused: bool,
+    pub ended: bool,
+    pub error: bool,
+}
+
+/// Comando de mídia do renderer para o processo do navegador.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MediaCommandKind {
+    Load { url: String },
+    Play,
+    Pause,
+    Seek { time_secs: f64 },
+    SetVolume { volume: f32, muted: bool },
+    Dispose,
+}
+
+/// Evento de WebSocket no IPC (espelho de `rush_engine::SocketEvent`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WsEventMsg {
+    Open {
+        protocol: String,
+        extensions: String,
+    },
+    Text(String),
+    Binary(Vec<u8>),
+    Error(String),
+    Closed {
+        code: u16,
+        reason: String,
+        clean: bool,
+    },
+}
+
+/// Renderer → navegador.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToBrowser {
+    Hello {
+        version: u32,
+        pid: u32,
+    },
+    Fetch {
+        id: u32,
+        req: FetchRequest,
+    },
+    GetCookie {
+        id: u32,
+        url: String,
+    },
+    SetCookie {
+        url: String,
+        cookie: String,
+    },
+    /// O documento da navegação `nav` foi montado.
+    Committed {
+        nav: u64,
+        url: String,
+        title: String,
+    },
+    /// Imagens e fontes da navegação chegaram.
+    Loaded {
+        nav: u64,
+    },
+    Title(String),
+    /// URL nova sem navegação (`history.replaceState`).
+    Url(String),
+    /// URL nova empurrada no histórico (`history.pushState`).
+    HistoryPush(String),
+    Frame(Frame),
+    Cursor(Cursor),
+    HoverLink(Option<String>),
+    Open {
+        url: String,
+        disposition: Disposition,
+    },
+    Reload,
+    Pong(u64),
+    Stats(PageStats),
+    Captured {
+        width: u32,
+        height: u32,
+        pixels: Vec<u32>,
+        report: String,
+    },
+    FetchStream {
+        id: u32,
+        req: FetchRequest,
+    },
+    StreamCancel(u32),
+    WsOpen {
+        id: u32,
+        url: String,
+        protocols: Vec<String>,
+    },
+    WsSend {
+        id: u32,
+        binary: bool,
+        data: Vec<u8>,
+    },
+    WsClose {
+        id: u32,
+        code: u16,
+        reason: String,
+    },
+    Copy(String),
+    FindResult {
+        current: u32,
+        total: u32,
+    },
+    ContextMenu {
+        id: u32,
+        x: f32,
+        y: f32,
+        link: Option<String>,
+    },
+    Favicon {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    Download {
+        url: String,
+        filename: Option<String>,
+    },
+    GetStorage {
+        id: u32,
+        url: String,
+    },
+    SetStorage {
+        url: String,
+        entries: Vec<(String, String)>,
+    },
+    PostMessage {
+        target_origin: String,
+        data: String,
+        source_url: String,
+        to_opener: bool,
+    },
+    PickFile {
+        id: u32,
+        accept: String,
+        multiple: bool,
+    },
+    /// Comando de reprodução para `<audio>`/`<video>`.
+    MediaCommand {
+        id: u32,
+        cmd: MediaCommandKind,
+    },
+}
+
+// --------------------------------------------------------------- validação
+
+/// Caracteres de `token` (RFC 9110): nomes de método e de cabeçalho.
+fn is_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn header_value_ok(s: &str) -> bool {
+    !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+fn put_headers(e: &mut Enc, h: &[(String, String)]) {
+    e.len(h.len());
+    for (k, v) in h {
+        e.str(k);
+        e.str(v);
+    }
+}
+
+fn get_headers(d: &mut Dec) -> Result<Vec<(String, String)>> {
+    let n = d.count(MAX_HEADERS, 8)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let k = d.str(1024)?;
+        let v = d.str(MAX_TEXT)?;
+        if !is_token(&k) || !header_value_ok(&v) {
+            return Err(DecodeError("cabeçalho inválido"));
+        }
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+fn small(d: &mut Dec, max: u8) -> Result<u8> {
+    let v = d.u8()?;
+    if v > max {
+        return Err(DecodeError("enumeração fora da faixa"));
+    }
+    Ok(v)
+}
+
+fn put_view(e: &mut Enc, v: &Viewport) {
+    e.f32(v.width);
+    e.f32(v.height);
+    e.f32(v.scale);
+}
+
+fn get_view(d: &mut Dec) -> Result<Viewport> {
+    Ok(Viewport {
+        width: d.f32_in(0.0, 100_000.0)?,
+        height: d.f32_in(0.0, 100_000.0)?,
+        scale: d.f32_in(0.1, 16.0)?,
+    })
+}
+
+fn put_mods(e: &mut Enc, m: Mods) {
+    e.u8(m.bits());
+}
+
+fn get_mods(d: &mut Dec) -> Result<Mods> {
+    Mods::from_bits(d.u8()?)
+}
+
+/// Coordenada de ponteiro: generosa (o ponteiro pode sair do viewport),
+/// mas finita e limitada.
+fn get_coord(d: &mut Dec) -> Result<f32> {
+    d.f32_in(-1.0e6, 1.0e6)
+}
+
+fn put_req(e: &mut Enc, req: &FetchRequest) {
+    e.str(&req.url);
+    e.str(&req.method);
+    put_headers(e, &req.headers);
+    match &req.body {
+        Some(b) => {
+            e.u8(1);
+            e.bytes(b);
+        }
+        None => e.u8(0),
+    }
+    e.u8(req.mode);
+    e.u8(req.credentials);
+    e.u8(req.redirect);
+    e.u8(req.cache);
+    e.opt_str(req.referrer.as_deref());
+    e.opt_str(req.origin.as_deref());
+    e.u8(req.destination);
+}
+
+fn get_req(d: &mut Dec) -> Result<FetchRequest> {
+    let url = d.str(MAX_URL)?;
+    let method = d.str(32)?;
+    if !is_token(&method) {
+        return Err(DecodeError("método inválido"));
+    }
+    let headers = get_headers(d)?;
+    let body = if d.bool()? {
+        Some(d.bytes(MAX_BODY)?.to_vec())
+    } else {
+        None
+    };
+    Ok(FetchRequest {
+        url,
+        method,
+        headers,
+        body,
+        mode: small(d, MODE_MAX)?,
+        credentials: small(d, CREDENTIALS_MAX)?,
+        redirect: small(d, REDIRECT_MAX)?,
+        cache: small(d, CACHE_MAX)?,
+        referrer: d.opt_str(MAX_URL)?,
+        origin: d.opt_str(MAX_URL)?,
+        destination: small(d, DESTINATION_MAX)?,
+    })
+}
+
+fn put_resp(e: &mut Enc, r: &FetchResponse) {
+    e.str(&r.url);
+    e.u16(r.status);
+    e.str(&r.status_text);
+    put_headers(e, &r.headers);
+    e.bytes(&r.body);
+    e.bool(r.redirected);
+    e.u8(r.kind);
+    e.bool(r.from_cache);
+}
+
+fn get_resp(d: &mut Dec) -> Result<FetchResponse> {
+    Ok(FetchResponse {
+        url: d.str(MAX_URL)?,
+        status: d.u16()?,
+        status_text: d.str(1024)?,
+        headers: get_headers(d)?,
+        body: d.bytes(MAX_BODY)?.to_vec(),
+        redirected: d.bool()?,
+        kind: small(d, KIND_MAX)?,
+        from_cache: d.bool()?,
+    })
+}
+
+// ----------------------------------------------------------- codificação
+
+impl ToRenderer {
+    /// Mensagem pronta para escrever no canal (com o prefixo de tamanho).
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            ToRenderer::Init { js, reduced_motion } => {
+                let mut e = Enc::new(1);
+                e.bool(*js);
+                e.bool(*reduced_motion);
+                e.finish()
+            }
+            ToRenderer::Commit(c) => {
+                let mut e = Enc::new(2);
+                e.u64(c.nav);
+                e.str(&c.url);
+                e.u16(c.status);
+                e.str(&c.content_type);
+                e.bytes(&c.body);
+                e.opt_str(c.error.as_deref());
+                e.finish()
+            }
+            ToRenderer::Resize { view, surface } => {
+                let mut e = Enc::new(3);
+                put_view(&mut e, view);
+                match surface {
+                    Some(s) => {
+                        e.u8(1);
+                        e.u32(s.width);
+                        e.u32(s.height);
+                        e.u64(s.handle);
+                        e.u64(s.bytes);
+                    }
+                    None => e.u8(0),
+                }
+                e.finish()
+            }
+            ToRenderer::Visibility(v) => {
+                let mut e = Enc::new(4);
+                e.bool(*v);
+                e.finish()
+            }
+            ToRenderer::Input { seq, event } => {
+                let mut e = Enc::new(5);
+                e.u64(*seq);
+                match event {
+                    InputEvent::MouseMove { x, y } => {
+                        e.u8(0);
+                        e.f32(*x);
+                        e.f32(*y);
+                    }
+                    InputEvent::MouseLeave => e.u8(1),
+                    InputEvent::Click { x, y, button, mods } => {
+                        e.u8(2);
+                        e.f32(*x);
+                        e.f32(*y);
+                        e.u8(*button as u8);
+                        put_mods(&mut e, *mods);
+                    }
+                    InputEvent::Wheel { dy, smooth } => {
+                        e.u8(3);
+                        e.f32(*dy);
+                        e.bool(*smooth);
+                    }
+                    InputEvent::Key { key, mods } => {
+                        e.u8(4);
+                        e.str(key);
+                        put_mods(&mut e, *mods);
+                    }
+                    InputEvent::MouseDown { x, y, button, mods } => {
+                        e.u8(5);
+                        e.f32(*x);
+                        e.f32(*y);
+                        e.u8(*button as u8);
+                        put_mods(&mut e, *mods);
+                    }
+                    InputEvent::MouseUp { x, y, button, mods } => {
+                        e.u8(6);
+                        e.f32(*x);
+                        e.f32(*y);
+                        e.u8(*button as u8);
+                        put_mods(&mut e, *mods);
+                    }
+                    InputEvent::KeyDown {
+                        key,
+                        code,
+                        text,
+                        mods,
+                        repeat,
+                    } => {
+                        e.u8(7);
+                        e.str(key);
+                        e.str(code);
+                        e.str(text);
+                        put_mods(&mut e, *mods);
+                        e.bool(*repeat);
+                    }
+                    InputEvent::KeyUp { key, code, mods } => {
+                        e.u8(8);
+                        e.str(key);
+                        e.str(code);
+                        put_mods(&mut e, *mods);
+                    }
+                    InputEvent::TextInput(s) => {
+                        e.u8(9);
+                        e.str(s);
+                    }
+                    InputEvent::Paste(s) => {
+                        e.u8(10);
+                        e.str(s);
+                    }
+                    InputEvent::ScrollTo(y) => {
+                        e.u8(11);
+                        e.f32(*y);
+                    }
+                }
+                e.finish()
+            }
+            ToRenderer::FrameAck => Enc::new(6).finish(),
+            ToRenderer::Ping(n) => {
+                let mut e = Enc::new(7);
+                e.u64(*n);
+                e.finish()
+            }
+            ToRenderer::FetchDone { id, result } => {
+                let mut e = Enc::new(8);
+                e.u32(*id);
+                match result {
+                    Ok(r) => {
+                        e.u8(1);
+                        put_resp(&mut e, r);
+                    }
+                    Err(msg) => {
+                        e.u8(0);
+                        e.str(msg);
+                    }
+                }
+                e.finish()
+            }
+            ToRenderer::CookieValue { id, value } => {
+                let mut e = Enc::new(9);
+                e.u32(*id);
+                e.opt_str(value.as_deref());
+                e.finish()
+            }
+            ToRenderer::Capture {
+                max_height,
+                js_wait_ms,
+            } => {
+                let mut e = Enc::new(10);
+                e.u32(*max_height);
+                e.u32(*js_wait_ms);
+                e.finish()
+            }
+            ToRenderer::Shutdown => Enc::new(11).finish(),
+            ToRenderer::StreamHead { id, resp } => {
+                let mut e = Enc::new(12);
+                e.u32(*id);
+                put_resp(&mut e, resp);
+                e.finish()
+            }
+            ToRenderer::StreamChunk { id, data } => {
+                let mut e = Enc::new(13);
+                e.u32(*id);
+                e.bytes(data);
+                e.finish()
+            }
+            ToRenderer::StreamEnd { id, error } => {
+                let mut e = Enc::new(14);
+                e.u32(*id);
+                e.opt_str(error.as_deref());
+                e.finish()
+            }
+            ToRenderer::WsEvent { id, event } => {
+                let mut e = Enc::new(15);
+                e.u32(*id);
+                match event {
+                    WsEventMsg::Open {
+                        protocol,
+                        extensions,
+                    } => {
+                        e.u8(0);
+                        e.str(protocol);
+                        e.str(extensions);
+                    }
+                    WsEventMsg::Text(t) => {
+                        e.u8(1);
+                        e.str(t);
+                    }
+                    WsEventMsg::Binary(b) => {
+                        e.u8(2);
+                        e.bytes(b);
+                    }
+                    WsEventMsg::Error(err) => {
+                        e.u8(3);
+                        e.str(err);
+                    }
+                    WsEventMsg::Closed {
+                        code,
+                        reason,
+                        clean,
+                    } => {
+                        e.u8(4);
+                        e.u16(*code);
+                        e.str(reason);
+                        e.bool(*clean);
+                    }
+                }
+                e.finish()
+            }
+            ToRenderer::Stop => Enc::new(16).finish(),
+            ToRenderer::Find {
+                query,
+                forward,
+                step,
+            } => {
+                let mut e = Enc::new(17);
+                e.str(query);
+                e.bool(*forward);
+                e.bool(*step);
+                e.finish()
+            }
+            ToRenderer::ContextQuery { id, x, y } => {
+                let mut e = Enc::new(18);
+                e.u32(*id);
+                e.f32(*x);
+                e.f32(*y);
+                e.finish()
+            }
+            ToRenderer::StorageData { id, entries } => {
+                let mut e = Enc::new(19);
+                e.u32(*id);
+                e.len(entries.len());
+                for (k, v) in entries {
+                    e.str(k);
+                    e.str(v);
+                }
+                e.finish()
+            }
+            ToRenderer::PostMessage {
+                data,
+                origin,
+                source_is_opener,
+            } => {
+                let mut e = Enc::new(20);
+                e.str(data);
+                e.str(origin);
+                e.bool(*source_is_opener);
+                e.finish()
+            }
+            ToRenderer::SetOpener(v) => {
+                let mut e = Enc::new(21);
+                e.bool(*v);
+                e.finish()
+            }
+            ToRenderer::FilePicked { id, files } => {
+                let mut e = Enc::new(22);
+                e.u32(*id);
+                e.len(files.len());
+                for f in files {
+                    e.str(&f.name);
+                    e.str(&f.mime);
+                    e.bytes(&f.bytes);
+                    e.u64(f.last_modified);
+                }
+                e.finish()
+            }
+            ToRenderer::MediaState(st) => {
+                let mut e = Enc::new(23);
+                e.u32(st.id);
+                e.u8(st.ready_state);
+                e.u64(st.duration.to_bits());
+                e.u64(st.current_time.to_bits());
+                e.bool(st.paused);
+                e.bool(st.ended);
+                e.bool(st.error);
+                e.finish()
+            }
+        }
+    }
+
+    /// Decodifica o corpo de uma mensagem (sem o prefixo de tamanho).
+    pub fn decode(b: &[u8]) -> Result<ToRenderer> {
+        let mut d = Dec::new(b);
+        let m = match d.u8()? {
+            1 => ToRenderer::Init {
+                js: d.bool()?,
+                reduced_motion: d.bool()?,
+            },
+            2 => ToRenderer::Commit(Commit {
+                nav: d.u64()?,
+                url: d.str(MAX_URL)?,
+                status: d.u16()?,
+                content_type: d.str(1024)?,
+                body: d.bytes(MAX_BODY)?.to_vec(),
+                error: d.opt_str(MAX_TEXT)?,
+            }),
+            3 => {
+                let view = get_view(&mut d)?;
+                let surface = if d.bool()? {
+                    let s = Surface {
+                        width: d.u32()?,
+                        height: d.u32()?,
+                        handle: d.u64()?,
+                        bytes: d.u64()?,
+                    };
+                    if s.width > MAX_SIDE
+                        || s.height > MAX_SIDE
+                        || (s.handle != 0 && s.bytes < s.width as u64 * s.height as u64 * 4)
+                    {
+                        return Err(DecodeError("superfície inválida"));
+                    }
+                    Some(s)
+                } else {
+                    None
+                };
+                ToRenderer::Resize { view, surface }
+            }
+            4 => ToRenderer::Visibility(d.bool()?),
+            5 => {
+                let seq = d.u64()?;
+                let event = match d.u8()? {
+                    0 => InputEvent::MouseMove {
+                        x: get_coord(&mut d)?,
+                        y: get_coord(&mut d)?,
+                    },
+                    1 => InputEvent::MouseLeave,
+                    2 => InputEvent::Click {
+                        x: get_coord(&mut d)?,
+                        y: get_coord(&mut d)?,
+                        button: match d.u8()? {
+                            0 => Button::Left,
+                            1 => Button::Middle,
+                            2 => Button::Right,
+                            _ => return Err(DecodeError("botão inválido")),
+                        },
+                        mods: get_mods(&mut d)?,
+                    },
+                    3 => InputEvent::Wheel {
+                        dy: d.f32_in(-1.0e9, 1.0e9)?,
+                        smooth: d.bool()?,
+                    },
+                    4 => InputEvent::Key {
+                        key: d.str(MAX_KEY)?,
+                        mods: get_mods(&mut d)?,
+                    },
+                    5 => InputEvent::MouseDown {
+                        x: get_coord(&mut d)?,
+                        y: get_coord(&mut d)?,
+                        button: match d.u8()? {
+                            0 => Button::Left,
+                            1 => Button::Middle,
+                            2 => Button::Right,
+                            _ => return Err(DecodeError("botão inválido")),
+                        },
+                        mods: get_mods(&mut d)?,
+                    },
+                    6 => InputEvent::MouseUp {
+                        x: get_coord(&mut d)?,
+                        y: get_coord(&mut d)?,
+                        button: match d.u8()? {
+                            0 => Button::Left,
+                            1 => Button::Middle,
+                            2 => Button::Right,
+                            _ => return Err(DecodeError("botão inválido")),
+                        },
+                        mods: get_mods(&mut d)?,
+                    },
+                    7 => InputEvent::KeyDown {
+                        key: d.str(MAX_KEY)?,
+                        code: d.str(MAX_KEY)?,
+                        text: d.str(MAX_TEXT)?,
+                        mods: get_mods(&mut d)?,
+                        repeat: d.bool()?,
+                    },
+                    8 => InputEvent::KeyUp {
+                        key: d.str(MAX_KEY)?,
+                        code: d.str(MAX_KEY)?,
+                        mods: get_mods(&mut d)?,
+                    },
+                    9 => InputEvent::TextInput(d.str(MAX_TEXT)?),
+                    10 => InputEvent::Paste(d.str(MAX_TEXT)?),
+                    11 => InputEvent::ScrollTo(d.f32_in(0.0, 1.0e9)?),
+                    _ => return Err(DecodeError("entrada desconhecida")),
+                };
+                ToRenderer::Input { seq, event }
+            }
+            6 => ToRenderer::FrameAck,
+            7 => ToRenderer::Ping(d.u64()?),
+            8 => {
+                let id = d.u32()?;
+                let result = if d.bool()? {
+                    Ok(get_resp(&mut d)?)
+                } else {
+                    Err(d.str(MAX_TEXT)?)
+                };
+                ToRenderer::FetchDone { id, result }
+            }
+            9 => ToRenderer::CookieValue {
+                id: d.u32()?,
+                value: d.opt_str(MAX_TEXT)?,
+            },
+            10 => ToRenderer::Capture {
+                max_height: d.u32()?.min(MAX_SIDE),
+                js_wait_ms: d.u32()?,
+            },
+            11 => ToRenderer::Shutdown,
+            12 => ToRenderer::StreamHead {
+                id: d.u32()?,
+                resp: get_resp(&mut d)?,
+            },
+            13 => ToRenderer::StreamChunk {
+                id: d.u32()?,
+                data: d.bytes(MAX_BODY)?.to_vec(),
+            },
+            14 => ToRenderer::StreamEnd {
+                id: d.u32()?,
+                error: d.opt_str(MAX_TEXT)?,
+            },
+            15 => {
+                let id = d.u32()?;
+                let event = match d.u8()? {
+                    0 => WsEventMsg::Open {
+                        protocol: d.str(1024)?,
+                        extensions: d.str(1024)?,
+                    },
+                    1 => WsEventMsg::Text(d.str(MAX_BODY)?),
+                    2 => WsEventMsg::Binary(d.bytes(MAX_BODY)?.to_vec()),
+                    3 => WsEventMsg::Error(d.str(MAX_TEXT)?),
+                    4 => WsEventMsg::Closed {
+                        code: d.u16()?,
+                        reason: d.str(MAX_TEXT)?,
+                        clean: d.bool()?,
+                    },
+                    _ => return Err(DecodeError("evento de websocket inválido")),
+                };
+                ToRenderer::WsEvent { id, event }
+            }
+            16 => ToRenderer::Stop,
+            17 => ToRenderer::Find {
+                query: d.str(MAX_TEXT)?,
+                forward: d.bool()?,
+                step: d.bool()?,
+            },
+            18 => ToRenderer::ContextQuery {
+                id: d.u32()?,
+                x: get_coord(&mut d)?,
+                y: get_coord(&mut d)?,
+            },
+            19 => {
+                let id = d.u32()?;
+                let n = d.count(MAX_STORAGE_ENTRIES, 8)?;
+                let mut entries = Vec::with_capacity(n);
+                for _ in 0..n {
+                    entries.push((d.str(MAX_TEXT)?, d.str(MAX_BODY)?));
+                }
+                ToRenderer::StorageData { id, entries }
+            }
+            20 => ToRenderer::PostMessage {
+                data: d.str(MAX_BODY)?,
+                origin: d.str(MAX_URL)?,
+                source_is_opener: d.bool()?,
+            },
+            21 => ToRenderer::SetOpener(d.bool()?),
+            22 => {
+                let id = d.u32()?;
+                let n = d.count(MAX_PICKED_FILES, 20)?;
+                let mut files = Vec::with_capacity(n);
+                for _ in 0..n {
+                    files.push(PickedFile {
+                        name: d.str(MAX_TEXT)?,
+                        mime: d.str(1024)?,
+                        bytes: d.bytes(MAX_PICKED_FILE_BYTES)?.to_vec(),
+                        last_modified: d.u64()?,
+                    });
+                }
+                ToRenderer::FilePicked { id, files }
+            }
+            23 => {
+                let id = d.u32()?;
+                let ready_state = d.u8()?;
+                if ready_state > 4 {
+                    return Err(DecodeError("ready_state de mídia inválido"));
+                }
+                let duration = f64::from_bits(d.u64()?);
+                let current_time = f64::from_bits(d.u64()?);
+                if !current_time.is_finite() || current_time < 0.0 {
+                    return Err(DecodeError("current_time de mídia inválido"));
+                }
+                let paused = d.bool()?;
+                let ended = d.bool()?;
+                let error = d.bool()?;
+                ToRenderer::MediaState(MediaStateMsg {
+                    id,
+                    ready_state,
+                    duration,
+                    current_time,
+                    paused,
+                    ended,
+                    error,
+                })
+            }
+            _ => return Err(DecodeError("mensagem desconhecida")),
+        };
+        d.end()?;
+        Ok(m)
+    }
+}
+
+impl ToBrowser {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            ToBrowser::Hello { version, pid } => {
+                let mut e = Enc::new(1);
+                e.u32(MAGIC);
+                e.u32(*version);
+                e.u32(*pid);
+                e.finish()
+            }
+            ToBrowser::Fetch { id, req } => {
+                let mut e = Enc::new(2);
+                e.u32(*id);
+                put_req(&mut e, req);
+                e.finish()
+            }
+            ToBrowser::GetCookie { id, url } => {
+                let mut e = Enc::new(3);
+                e.u32(*id);
+                e.str(url);
+                e.finish()
+            }
+            ToBrowser::SetCookie { url, cookie } => {
+                let mut e = Enc::new(4);
+                e.str(url);
+                e.str(cookie);
+                e.finish()
+            }
+            ToBrowser::Committed { nav, url, title } => {
+                let mut e = Enc::new(5);
+                e.u64(*nav);
+                e.str(url);
+                e.str(title);
+                e.finish()
+            }
+            ToBrowser::Loaded { nav } => {
+                let mut e = Enc::new(6);
+                e.u64(*nav);
+                e.finish()
+            }
+            ToBrowser::Title(t) => {
+                let mut e = Enc::new(7);
+                e.str(t);
+                e.finish()
+            }
+            ToBrowser::Url(u) => {
+                let mut e = Enc::new(8);
+                e.str(u);
+                e.finish()
+            }
+            ToBrowser::HistoryPush(u) => {
+                let mut e = Enc::new(22);
+                e.str(u);
+                e.finish()
+            }
+            ToBrowser::Frame(f) => {
+                let mut e = Enc::new(9);
+                e.u64(f.seq);
+                e.u64(f.input);
+                e.u32(f.width);
+                e.u32(f.height);
+                e.len(f.rects.len());
+                for r in &f.rects {
+                    e.u32(r.x);
+                    e.u32(r.y);
+                    e.u32(r.w);
+                    e.u32(r.h);
+                }
+                match &f.pixels {
+                    Some(px) => {
+                        e.u8(1);
+                        e.pixels_raw(px);
+                    }
+                    None => e.u8(0),
+                }
+                e.f32(f.page_height);
+                e.f32(f.scroll_y);
+                e.u32(f.paint_us);
+                e.finish()
+            }
+            ToBrowser::Cursor(c) => {
+                let mut e = Enc::new(10);
+                e.u8(*c as u8);
+                e.finish()
+            }
+            ToBrowser::HoverLink(l) => {
+                let mut e = Enc::new(11);
+                e.opt_str(l.as_deref());
+                e.finish()
+            }
+            ToBrowser::Open { url, disposition } => {
+                let mut e = Enc::new(12);
+                e.str(url);
+                e.u8(*disposition as u8);
+                e.finish()
+            }
+            ToBrowser::Reload => Enc::new(13).finish(),
+            ToBrowser::Pong(n) => {
+                let mut e = Enc::new(14);
+                e.u64(*n);
+                e.finish()
+            }
+            ToBrowser::Stats(s) => {
+                let mut e = Enc::new(15);
+                e.u32(s.nodes);
+                e.u32(s.parse_ms);
+                e.f32(s.layout_ms);
+                e.finish()
+            }
+            ToBrowser::Captured {
+                width,
+                height,
+                pixels,
+                report,
+            } => {
+                let mut e = Enc::new(16);
+                e.u32(*width);
+                e.u32(*height);
+                e.pixels_raw(pixels);
+                e.str(report);
+                e.finish()
+            }
+            ToBrowser::FetchStream { id, req } => {
+                let mut e = Enc::new(17);
+                e.u32(*id);
+                put_req(&mut e, req);
+                e.finish()
+            }
+            ToBrowser::StreamCancel(id) => {
+                let mut e = Enc::new(18);
+                e.u32(*id);
+                e.finish()
+            }
+            ToBrowser::WsOpen { id, url, protocols } => {
+                let mut e = Enc::new(19);
+                e.u32(*id);
+                e.str(url);
+                e.len(protocols.len());
+                for p in protocols {
+                    e.str(p);
+                }
+                e.finish()
+            }
+            ToBrowser::WsSend { id, binary, data } => {
+                let mut e = Enc::new(20);
+                e.u32(*id);
+                e.bool(*binary);
+                e.bytes(data);
+                e.finish()
+            }
+            ToBrowser::WsClose { id, code, reason } => {
+                let mut e = Enc::new(21);
+                e.u32(*id);
+                e.u16(*code);
+                e.str(reason);
+                e.finish()
+            }
+            ToBrowser::Copy(s) => {
+                let mut e = Enc::new(23);
+                e.str(s);
+                e.finish()
+            }
+            ToBrowser::FindResult { current, total } => {
+                let mut e = Enc::new(24);
+                e.u32(*current);
+                e.u32(*total);
+                e.finish()
+            }
+            ToBrowser::ContextMenu { id, x, y, link } => {
+                let mut e = Enc::new(25);
+                e.u32(*id);
+                e.f32(*x);
+                e.f32(*y);
+                e.opt_str(link.as_deref());
+                e.finish()
+            }
+            ToBrowser::Favicon {
+                width,
+                height,
+                rgba,
+            } => {
+                let mut e = Enc::new(26);
+                e.u32(*width);
+                e.u32(*height);
+                e.bytes(rgba);
+                e.finish()
+            }
+            ToBrowser::Download { url, filename } => {
+                let mut e = Enc::new(27);
+                e.str(url);
+                e.opt_str(filename.as_deref());
+                e.finish()
+            }
+            ToBrowser::GetStorage { id, url } => {
+                let mut e = Enc::new(28);
+                e.u32(*id);
+                e.str(url);
+                e.finish()
+            }
+            ToBrowser::SetStorage { url, entries } => {
+                let mut e = Enc::new(29);
+                e.str(url);
+                e.len(entries.len());
+                for (k, v) in entries {
+                    e.str(k);
+                    e.str(v);
+                }
+                e.finish()
+            }
+            ToBrowser::PostMessage {
+                target_origin,
+                data,
+                source_url,
+                to_opener,
+            } => {
+                let mut e = Enc::new(30);
+                e.str(target_origin);
+                e.str(data);
+                e.str(source_url);
+                e.bool(*to_opener);
+                e.finish()
+            }
+            ToBrowser::PickFile {
+                id,
+                accept,
+                multiple,
+            } => {
+                let mut e = Enc::new(31);
+                e.u32(*id);
+                e.str(accept);
+                e.bool(*multiple);
+                e.finish()
+            }
+            ToBrowser::MediaCommand { id, cmd } => {
+                let mut e = Enc::new(32);
+                e.u32(*id);
+                match cmd {
+                    MediaCommandKind::Load { url } => {
+                        e.u8(0);
+                        e.str(url);
+                    }
+                    MediaCommandKind::Play => e.u8(1),
+                    MediaCommandKind::Pause => e.u8(2),
+                    MediaCommandKind::Seek { time_secs } => {
+                        e.u8(3);
+                        let t = if time_secs.is_finite() && *time_secs >= 0.0 {
+                            *time_secs
+                        } else {
+                            0.0
+                        };
+                        e.u64(t.to_bits());
+                    }
+                    MediaCommandKind::SetVolume { volume, muted } => {
+                        e.u8(4);
+                        e.f32(volume.clamp(0.0, 1.0));
+                        e.bool(*muted);
+                    }
+                    MediaCommandKind::Dispose => e.u8(5),
+                }
+                e.finish()
+            }
+        }
+    }
+
+    pub fn decode(b: &[u8]) -> Result<ToBrowser> {
+        let mut d = Dec::new(b);
+        let m = match d.u8()? {
+            1 => {
+                if d.u32()? != MAGIC {
+                    return Err(DecodeError("assinatura errada"));
+                }
+                ToBrowser::Hello {
+                    version: d.u32()?,
+                    pid: d.u32()?,
+                }
+            }
+            2 => ToBrowser::Fetch {
+                id: d.u32()?,
+                req: get_req(&mut d)?,
+            },
+            3 => ToBrowser::GetCookie {
+                id: d.u32()?,
+                url: d.str(MAX_URL)?,
+            },
+            4 => ToBrowser::SetCookie {
+                url: d.str(MAX_URL)?,
+                cookie: d.str(MAX_TEXT)?,
+            },
+            5 => ToBrowser::Committed {
+                nav: d.u64()?,
+                url: d.str(MAX_URL)?,
+                title: d.str(MAX_TEXT)?,
+            },
+            6 => ToBrowser::Loaded { nav: d.u64()? },
+            7 => ToBrowser::Title(d.str(MAX_TEXT)?),
+            8 => ToBrowser::Url(d.str(MAX_URL)?),
+            9 => {
+                let seq = d.u64()?;
+                let input = d.u64()?;
+                let width = d.u32()?;
+                let height = d.u32()?;
+                if width > MAX_SIDE || height > MAX_SIDE {
+                    return Err(DecodeError("quadro grande demais"));
+                }
+                let n = d.count(MAX_RECTS, 16)?;
+                let mut rects = Vec::with_capacity(n);
+                let mut area = 0u64;
+                for _ in 0..n {
+                    let r = IRect {
+                        x: d.u32()?,
+                        y: d.u32()?,
+                        w: d.u32()?,
+                        h: d.u32()?,
+                    };
+                    let inside = r.w > 0
+                        && r.h > 0
+                        && r.x as u64 + r.w as u64 <= width as u64
+                        && r.y as u64 + r.h as u64 <= height as u64;
+                    if !inside {
+                        return Err(DecodeError("retângulo fora do quadro"));
+                    }
+                    area += r.w as u64 * r.h as u64;
+                    rects.push(r);
+                }
+                let pixels = if d.bool()? {
+                    if area * 4 > d.remaining() as u64 {
+                        return Err(DecodeError("pixels faltando"));
+                    }
+                    Some(d.pixels_raw(area as usize)?)
+                } else {
+                    None
+                };
+                ToBrowser::Frame(Frame {
+                    seq,
+                    input,
+                    width,
+                    height,
+                    rects,
+                    pixels,
+                    page_height: d.f32_in(0.0, 1.0e9)?,
+                    scroll_y: d.f32_in(0.0, 1.0e9)?,
+                    paint_us: d.u32()?,
+                })
+            }
+            10 => ToBrowser::Cursor(match d.u8()? {
+                0 => Cursor::Default,
+                1 => Cursor::Pointer,
+                2 => Cursor::Text,
+                _ => return Err(DecodeError("cursor inválido")),
+            }),
+            11 => ToBrowser::HoverLink(d.opt_str(MAX_URL)?),
+            12 => ToBrowser::Open {
+                url: d.str(MAX_URL)?,
+                disposition: match d.u8()? {
+                    0 => Disposition::Current,
+                    1 => Disposition::Background,
+                    2 => Disposition::NewTab,
+                    _ => return Err(DecodeError("destino inválido")),
+                },
+            },
+            13 => ToBrowser::Reload,
+            14 => ToBrowser::Pong(d.u64()?),
+            15 => ToBrowser::Stats(PageStats {
+                nodes: d.u32()?,
+                parse_ms: d.u32()?,
+                layout_ms: d.f32_in(0.0, 1.0e9)?,
+            }),
+            16 => {
+                let width = d.u32()?;
+                let height = d.u32()?;
+                if width > MAX_SIDE || height > MAX_SIDE {
+                    return Err(DecodeError("captura grande demais"));
+                }
+                let n = width as u64 * height as u64;
+                if n * 4 > d.remaining() as u64 {
+                    return Err(DecodeError("pixels faltando"));
+                }
+                ToBrowser::Captured {
+                    width,
+                    height,
+                    pixels: d.pixels_raw(n as usize)?,
+                    report: d.str(MAX_TEXT)?,
+                }
+            }
+            17 => ToBrowser::FetchStream {
+                id: d.u32()?,
+                req: get_req(&mut d)?,
+            },
+            18 => ToBrowser::StreamCancel(d.u32()?),
+            19 => {
+                let id = d.u32()?;
+                let url = d.str(MAX_URL)?;
+                let n = d.count(64, 4)?;
+                let mut protocols = Vec::with_capacity(n);
+                for _ in 0..n {
+                    protocols.push(d.str(1024)?);
+                }
+                ToBrowser::WsOpen { id, url, protocols }
+            }
+            20 => ToBrowser::WsSend {
+                id: d.u32()?,
+                binary: d.bool()?,
+                data: d.bytes(MAX_BODY)?.to_vec(),
+            },
+            21 => ToBrowser::WsClose {
+                id: d.u32()?,
+                code: d.u16()?,
+                reason: d.str(MAX_TEXT)?,
+            },
+            22 => ToBrowser::HistoryPush(d.str(MAX_URL)?),
+            23 => ToBrowser::Copy(d.str(MAX_TEXT)?),
+            24 => ToBrowser::FindResult {
+                current: d.u32()?,
+                total: d.u32()?,
+            },
+            25 => ToBrowser::ContextMenu {
+                id: d.u32()?,
+                x: get_coord(&mut d)?,
+                y: get_coord(&mut d)?,
+                link: d.opt_str(MAX_URL)?,
+            },
+            26 => {
+                let width = d.u32()?;
+                let height = d.u32()?;
+                if width == 0
+                    || height == 0
+                    || width > MAX_FAVICON_SIDE
+                    || height > MAX_FAVICON_SIDE
+                {
+                    return Err(DecodeError("favicon inválido"));
+                }
+                let expected = (width as usize) * (height as usize) * 4;
+                let rgba = d.bytes(expected)?.to_vec();
+                if rgba.len() != expected {
+                    return Err(DecodeError("tamanho de favicon inválido"));
+                }
+                ToBrowser::Favicon {
+                    width,
+                    height,
+                    rgba,
+                }
+            }
+            27 => ToBrowser::Download {
+                url: d.str(MAX_URL)?,
+                filename: d.opt_str(MAX_TEXT)?,
+            },
+            28 => ToBrowser::GetStorage {
+                id: d.u32()?,
+                url: d.str(MAX_URL)?,
+            },
+            29 => {
+                let url = d.str(MAX_URL)?;
+                let n = d.count(MAX_STORAGE_ENTRIES, 8)?;
+                let mut entries = Vec::with_capacity(n);
+                for _ in 0..n {
+                    entries.push((d.str(MAX_TEXT)?, d.str(MAX_BODY)?));
+                }
+                ToBrowser::SetStorage { url, entries }
+            }
+            30 => ToBrowser::PostMessage {
+                target_origin: d.str(MAX_URL)?,
+                data: d.str(MAX_BODY)?,
+                source_url: d.str(MAX_URL)?,
+                to_opener: d.bool()?,
+            },
+            31 => ToBrowser::PickFile {
+                id: d.u32()?,
+                accept: d.str(MAX_TEXT)?,
+                multiple: d.bool()?,
+            },
+            32 => {
+                let id = d.u32()?;
+                let kind = d.u8()?;
+                let cmd = match kind {
+                    0 => MediaCommandKind::Load {
+                        url: d.str(MAX_URL)?,
+                    },
+                    1 => MediaCommandKind::Play,
+                    2 => MediaCommandKind::Pause,
+                    3 => {
+                        let time_secs = f64::from_bits(d.u64()?);
+                        if !time_secs.is_finite() || time_secs < 0.0 {
+                            return Err(DecodeError("seek de mídia inválido"));
+                        }
+                        MediaCommandKind::Seek { time_secs }
+                    }
+                    4 => MediaCommandKind::SetVolume {
+                        volume: d.f32()?.clamp(0.0, 1.0),
+                        muted: d.bool()?,
+                    },
+                    5 => MediaCommandKind::Dispose,
+                    _ => return Err(DecodeError("comando de mídia desconhecido")),
+                };
+                ToBrowser::MediaCommand { id, cmd }
+            }
+            _ => return Err(DecodeError("mensagem desconhecida")),
+        };
+        d.end()?;
+        Ok(m)
+    }
+}

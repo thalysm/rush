@@ -13,6 +13,38 @@ pub struct LenCtx {
     pub root_font: f32,
     pub vw: f32,
     pub vh: f32,
+    /// Fonte do elemento, para `ch`/`ex`/`cap`/`ic` (sem ela, valores de
+    /// reserva).
+    pub font: Option<rush_gfx::FontSpec>,
+    /// Altura de linha do elemento e da raiz (`lh`, `rlh`), em px.
+    pub lh: f32,
+    pub rlh: f32,
+    /// Content box do contêiner de consulta mais próximo (`cqw`, `cqh`...);
+    /// sem contêiner, a janela.
+    pub cq: (f32, f32),
+}
+
+impl LenCtx {
+    /// Contexto com fonte `font_size`, raiz `root_font` e janela `vw`×`vh`
+    /// (alturas de linha `normal` e a janela como contêiner).
+    pub const fn new(font_size: f32, root_font: f32, vw: f32, vh: f32) -> LenCtx {
+        LenCtx {
+            font_size,
+            root_font,
+            vw,
+            vh,
+            font: None,
+            lh: font_size * 1.2,
+            rlh: root_font * 1.2,
+            cq: (vw, vh),
+        }
+    }
+
+    fn font_units(&self) -> crate::units::FontUnits {
+        self.font
+            .as_ref()
+            .map_or(crate::units::FontUnits::FALLBACK, crate::units::font_units)
+    }
 }
 
 /// Combinação linear px + % usada para avaliar `calc()`.
@@ -27,7 +59,27 @@ fn unit_px(n: f32, unit: &str, c: &LenCtx) -> Option<f32> {
         "px" => n,
         "em" => n * c.font_size,
         "rem" => n * c.root_font,
-        "ex" | "ch" => n * c.font_size * 0.5,
+        "ch" => n * c.font_size * c.font_units().ch,
+        "ex" => n * c.font_size * c.font_units().ex,
+        "cap" => n * c.font_size * c.font_units().cap,
+        "ic" => n * c.font_size * c.font_units().ic,
+        "rex" | "rch" | "rcap" | "ric" => {
+            // Da raiz: a fonte dela não está à mão; proporção de reserva.
+            let u = crate::units::FontUnits::FALLBACK;
+            n * c.root_font
+                * match unit {
+                    "rex" => u.ex,
+                    "rch" => u.ch,
+                    "rcap" => u.cap,
+                    _ => u.ic,
+                }
+        }
+        "lh" => n * c.lh,
+        "rlh" => n * c.rlh,
+        "cqw" | "cqi" => n * c.cq.0 / 100.0,
+        "cqh" | "cqb" => n * c.cq.1 / 100.0,
+        "cqmin" => n * c.cq.0.min(c.cq.1) / 100.0,
+        "cqmax" => n * c.cq.0.max(c.cq.1) / 100.0,
         "pt" => n * 4.0 / 3.0,
         "pc" => n * 16.0,
         "in" => n * 96.0,
@@ -367,12 +419,7 @@ fn unitless(v: &Value) -> Option<f32> {
     match v {
         Value::Number(n) => Some(*n),
         Value::Func(n, a) if &**n == "calc" && pure(a) => {
-            let c = LenCtx {
-                font_size: 0.0,
-                root_font: 0.0,
-                vw: 0.0,
-                vh: 0.0,
-            };
+            let c = LenCtx::new(0.0, 0.0, 0.0, 0.0);
             calc(a, &c).map(|l| l.px)
         }
         _ => None,
@@ -416,6 +463,28 @@ fn align_kw(k: &str) -> Option<Align> {
         "center" => Align::Center,
         _ => return None,
     })
+}
+
+fn align_self_kw(k: &str) -> Option<Option<Align>> {
+    if k == "auto" {
+        Some(None)
+    } else {
+        align_kw(k).map(Some)
+    }
+}
+
+fn place_pair<T: Copy>(vals: &[Value], parse: impl Fn(&str) -> Option<T>) -> Option<(T, T)> {
+    let mut kws = vals
+        .iter()
+        .filter_map(|v| v.ident())
+        .map(|k| k.to_ascii_lowercase())
+        .filter(|k| k != "safe" && k != "unsafe");
+    let first = parse(&kws.next()?)?;
+    let second = match kws.next() {
+        Some(k) => parse(&k)?,
+        None => first,
+    };
+    Some((first, second))
 }
 
 fn justify_kw(k: &str) -> Option<Justify> {
@@ -674,7 +743,7 @@ fn bg_layers(vals: &[Value], s: &ComputedStyle, c: &LenCtx) -> BgParts {
 }
 
 /// `background-size` / `mask-size` de uma camada.
-fn bg_size(vals: &[Value], c: &LenCtx) -> Option<BgSize> {
+pub(crate) fn bg_size(vals: &[Value], c: &LenCtx) -> Option<BgSize> {
     match vals {
         [v] if v.is_ident("cover") => Some(BgSize::Cover),
         [v] if v.is_ident("contain") => Some(BgSize::Contain),
@@ -688,7 +757,7 @@ fn bg_size(vals: &[Value], c: &LenCtx) -> Option<BgSize> {
 
 /// `background-position` / `mask-position` de uma camada (1 a 4 valores,
 /// com deslocamento a partir das bordas: `right 10px bottom 20px`).
-fn bg_position(vals: &[Value], c: &LenCtx) -> Option<[BgPos; 2]> {
+pub(crate) fn bg_position(vals: &[Value], c: &LenCtx) -> Option<[BgPos; 2]> {
     if vals.is_empty() || vals.len() > 4 {
         return None;
     }
@@ -761,7 +830,7 @@ fn bg_position(vals: &[Value], c: &LenCtx) -> Option<[BgPos; 2]> {
 
 /// `background-repeat` / `mask-repeat` de uma camada: repete em (x, y)?
 /// `space` e `round` repetem como `repeat`.
-fn bg_repeat(vals: &[Value]) -> Option<[bool; 2]> {
+pub(crate) fn bg_repeat(vals: &[Value]) -> Option<[bool; 2]> {
     let one = |v: &Value| match v.ident()?.to_ascii_lowercase().as_str() {
         "repeat" | "space" | "round" => Some(true),
         "no-repeat" => Some(false),
@@ -1317,6 +1386,15 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
     if name.contains("mask") {
         return apply_mask(s, name, vals, c);
     }
+    if let Some(ok) = crate::ext::apply(s, name, vals, c) {
+        return ok;
+    }
+    if matches!(
+        name,
+        "background" | "background-size" | "background-position" | "background-repeat"
+    ) {
+        crate::ext::bg_lists(s, name, vals, c);
+    }
     match name {
         "display" => {
             let ok = set!(
@@ -1399,18 +1477,26 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             }
         ),
         "overflow" | "overflow-x" | "overflow-y" => {
-            let clip = |v: &Value| match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
-                Some("visible") => Some(false),
-                Some("hidden" | "clip" | "auto" | "scroll" | "overlay") => Some(true),
+            let mode = |v: &Value| match v.ident().map(|k| k.to_ascii_lowercase()).as_deref() {
+                Some("visible") => Some((false, false)),
+                Some("hidden" | "clip") => Some((true, false)),
+                Some("auto" | "scroll" | "overlay") => Some((true, true)),
                 _ => None,
             };
-            let Some(a) = clip(v0) else { return false };
+            let Some((c0, s0)) = mode(v0) else { return false };
             match name {
-                "overflow-x" => s.overflow[0] = a,
-                "overflow-y" => s.overflow[1] = a,
+                "overflow-x" => {
+                    s.overflow[0] = c0;
+                    s.overflow_scroll[0] = s0;
+                }
+                "overflow-y" => {
+                    s.overflow[1] = c0;
+                    s.overflow_scroll[1] = s0;
+                }
                 _ => {
-                    let b = vals.get(1).and_then(clip).unwrap_or(a);
-                    s.overflow = [a, b];
+                    let (c1, s1) = vals.get(1).and_then(mode).unwrap_or((c0, s0));
+                    s.overflow = [c0, c1];
+                    s.overflow_scroll = [s0, s1];
                 }
             }
             true
@@ -1852,22 +1938,29 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             true
         }
         "justify-content" => set!(s.justify, last_kw(vals).as_deref().and_then(justify_kw)),
-        "align-items" | "place-items" => {
-            let k = if name == "place-items" {
-                v0.ident().map(|k| k.to_ascii_lowercase())
-            } else {
-                last_kw(vals)
-            };
-            set!(s.align_items, k.as_deref().and_then(align_kw))
-        }
-        "align-self" | "place-self" => set!(
-            s.align_self,
-            if kw == "auto" {
-                Some(None)
-            } else {
-                align_kw(kw).map(Some)
+        "align-items" => set!(s.align_items, last_kw(vals).as_deref().and_then(align_kw)),
+        "justify-items" => set!(s.justify_items, last_kw(vals).as_deref().and_then(align_kw)),
+        "place-items" => match place_pair(vals, align_kw) {
+            Some((a, j)) => {
+                s.align_items = a;
+                s.justify_items = j;
+                true
             }
+            None => false,
+        },
+        "align-self" => set!(s.align_self, last_kw(vals).as_deref().and_then(align_self_kw)),
+        "justify-self" => set!(
+            s.justify_self,
+            last_kw(vals).as_deref().and_then(align_self_kw)
         ),
+        "place-self" => match place_pair(vals, align_self_kw) {
+            Some((a, j)) => {
+                s.align_self = a;
+                s.justify_self = j;
+                true
+            }
+            None => false,
+        },
         "place-content" => {
             if let Some(j) = last_kw(vals).as_deref().and_then(justify_kw) {
                 s.justify = j;
@@ -1940,33 +2033,87 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             }
             None => false,
         },
-        "grid-column" => {
+        "grid-column" | "grid-row" => {
             let mut parts = vals.split(|v| *v == Value::Slash);
             let Some(a) = parts.next().and_then(grid_line) else {
                 return false;
             };
-            let b = parts.next().and_then(grid_line).unwrap_or((0, 0));
-            s.grid_col = GridPlace {
+            let b = match parts.next() {
+                Some(v) => match grid_line(v) {
+                    Some(x) => x,
+                    None => return false,
+                },
+                None => (0, 0),
+            };
+            if parts.next().is_some() {
+                return false;
+            }
+            let gp = GridPlace {
                 start: a.0,
                 end: b.0,
                 span: a.1.max(b.1),
             };
+            if name == "grid-row" {
+                s.grid_row = gp;
+            } else {
+                s.grid_col = gp;
+            }
             true
         }
-        "grid-column-start" | "grid-column-end" => match grid_line(vals) {
-            Some((n, sp)) => {
-                if name.ends_with("start") {
-                    s.grid_col.start = n;
-                } else {
-                    s.grid_col.end = n;
+        "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
+            match grid_line(vals) {
+                Some((n, sp)) => {
+                    let gp = if name.starts_with("grid-row") {
+                        &mut s.grid_row
+                    } else {
+                        &mut s.grid_col
+                    };
+                    if name.ends_with("start") {
+                        gp.start = n;
+                    } else {
+                        gp.end = n;
+                    }
+                    if sp > 0 {
+                        gp.span = sp;
+                    }
+                    true
                 }
-                if sp > 0 {
-                    s.grid_col.span = sp;
-                }
-                true
+                None => false,
             }
-            None => false,
-        },
+        }
+        "grid-area" => {
+            let mut parts = vals.split(|v| *v == Value::Slash);
+            let Some(p0) = parts.next().and_then(grid_line) else {
+                return false;
+            };
+            let opt = |p: Option<&[Value]>| -> Option<(i16, u16)> {
+                match p {
+                    Some(v) => grid_line(v),
+                    None => Some((0, 0)),
+                }
+            };
+            let (Some(p1), Some(p2), Some(p3)) = (
+                opt(parts.next()),
+                opt(parts.next()),
+                opt(parts.next()),
+            ) else {
+                return false;
+            };
+            if parts.next().is_some() {
+                return false;
+            }
+            s.grid_row = GridPlace {
+                start: p0.0,
+                end: p2.0,
+                span: p0.1.max(p2.1),
+            };
+            s.grid_col = GridPlace {
+                start: p1.0,
+                end: p3.0,
+                span: p1.1.max(p3.1),
+            };
+            true
+        }
         _ => {
             if let Some(rest) = name
                 .strip_prefix("margin-")
@@ -2058,6 +2205,7 @@ fn apply_font(s: &mut ComputedStyle, vals: &[Value], c: &LenCtx) -> bool {
     if vals.get(i) == Some(&Value::Slash) {
         let lc = LenCtx {
             font_size: size,
+            lh: size * 1.2,
             ..*c
         };
         if let Some(lh) = vals.get(i + 1).and_then(|v| line_height(v, &lc)) {
@@ -2280,12 +2428,7 @@ mod tests {
     use super::*;
     use rush_css::parse_value;
 
-    const C: LenCtx = LenCtx {
-        font_size: 16.0,
-        root_font: 16.0,
-        vw: 1000.0,
-        vh: 800.0,
-    };
+    const C: LenCtx = LenCtx::new(16.0, 16.0, 1000.0, 800.0);
 
     fn apply_str(s: &mut ComputedStyle, name: &str, v: &str) -> bool {
         apply(s, name, &parse_value(v), &C)
@@ -2753,5 +2896,40 @@ mod tests {
         apply_str(&mut s, "translate", "10% 0");
         let m = s.transform_matrix(100.0, 50.0);
         assert_eq!(m.apply(1.0, 1.0), (12.0, 2.0));
+    }
+
+    #[test]
+    fn grid_justify_and_area() {
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(&mut s, "justify-items", "center"));
+        assert_eq!(s.justify_items, Align::Center);
+        assert!(apply_str(&mut s, "justify-self", "end"));
+        assert_eq!(s.justify_self, Some(Align::End));
+        assert!(apply_str(&mut s, "place-items", "start end"));
+        assert_eq!(s.align_items, Align::Start);
+        assert_eq!(s.justify_items, Align::End);
+        assert!(apply_str(&mut s, "place-items", "center"));
+        assert_eq!(s.align_items, Align::Center);
+        assert_eq!(s.justify_items, Align::Center);
+        assert!(apply_str(&mut s, "place-self", "end center"));
+        assert_eq!(s.align_self, Some(Align::End));
+        assert_eq!(s.justify_self, Some(Align::Center));
+        assert!(apply_str(&mut s, "place-self", "auto"));
+        assert_eq!(s.align_self, None);
+        assert_eq!(s.justify_self, None);
+
+        assert!(apply_str(&mut s, "grid-area", "1/1"));
+        assert_eq!((s.grid_row.start, s.grid_row.end, s.grid_row.span), (1, 0, 0));
+        assert_eq!((s.grid_col.start, s.grid_col.end, s.grid_col.span), (1, 0, 0));
+
+        assert!(apply_str(&mut s, "grid-area", "2 / 1 / 4 / span 2"));
+        assert_eq!((s.grid_row.start, s.grid_row.end, s.grid_row.span), (2, 4, 0));
+        assert_eq!((s.grid_col.start, s.grid_col.end, s.grid_col.span), (1, 0, 2));
+
+        assert!(apply_str(&mut s, "grid-row", "3 / -1"));
+        assert_eq!((s.grid_row.start, s.grid_row.end), (3, -1));
+        assert!(apply_str(&mut s, "grid-row-start", "2"));
+        assert!(apply_str(&mut s, "grid-row-end", "span 3"));
+        assert_eq!((s.grid_row.start, s.grid_row.span), (2, 3));
     }
 }

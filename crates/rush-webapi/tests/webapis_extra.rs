@@ -1,0 +1,312 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rush_engine::{Page, Resource, ResourceLoader};
+use rush_gfx::{Color, DisplayItem, FontSpec, Image, LineMetrics, TextMeasurer};
+use rush_layout::Picture;
+use rush_webapi::{Options, WebRuntime};
+
+struct FakeLoader {
+    pages: HashMap<String, (&'static str, &'static [u8])>,
+}
+impl ResourceLoader for FakeLoader {
+    fn fetch(&self, url: &str) -> Result<Resource, String> {
+        if let Some((ct, body)) = self.pages.get(url) {
+            return Ok(Resource {
+                url: url.into(),
+                status: 200,
+                content_type: (*ct).into(),
+                body: body.to_vec(),
+            });
+        }
+        Err(format!("not found: {url}"))
+    }
+    fn resolve(&self, base: &str, rel: &str) -> Option<String> {
+        if rel.starts_with("http://") || rel.starts_with("https://") {
+            return Some(rel.to_string());
+        }
+        let b = base.rsplit_once('/').map_or(base, |p| p.0);
+        Some(format!("{b}/{rel}"))
+    }
+}
+
+struct DummyM;
+impl TextMeasurer for DummyM {
+    fn advance(&self, text: &str, font: &FontSpec) -> f32 {
+        text.chars().count() as f32 * font.size * 0.5
+    }
+    fn line_metrics(&self, font: &FontSpec) -> LineMetrics {
+        LineMetrics {
+            ascent: font.size * 0.8,
+            descent: font.size * 0.2,
+            line_gap: 0.0,
+        }
+    }
+}
+
+#[test]
+fn custom_elements_and_rendered_shadow_dom_with_slot() {
+    let loader = Arc::new(FakeLoader {
+        pages: HashMap::new(),
+    });
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body style='margin:0'><my-card kind='v1'><span>LIGHT</span></my-card></body>",
+        loader.as_ref(),
+    );
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    web.eval(
+        &mut page,
+        r#"
+        window.log = [];
+        class MyCard extends HTMLElement {
+          static get observedAttributes() { return ['kind']; }
+          constructor() {
+            super();
+            this._root = this.attachShadow({ mode: 'open' });
+            this._root.innerHTML = '<style>p{color:red}</style><p>SHADOW</p><slot></slot>';
+          }
+          connectedCallback() { window.log.push('conn'); }
+          disconnectedCallback() { window.log.push('disc'); }
+          attributeChangedCallback(n, o, v) { window.log.push('attr:' + n + ':' + o + '->' + v); }
+        }
+        customElements.define('my-card', MyCard);
+        const card = document.querySelector('my-card');
+        card.setAttribute('kind', 'v2');
+        window.logStr = window.log.join('|');
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        web.eval(&mut page, "window.logStr").unwrap(),
+        "attr:kind:null->v1|conn|attr:kind:v1->v2"
+    );
+
+    let tree = web.layout(&mut page, 400.0, 200.0, &DummyM);
+    let mut texts: Vec<(String, Color)> = tree
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::Text { text, color, .. } => Some((text.to_string(), *color)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|(t, c)| t == "SHADOW" && *c == Color::rgb(255, 0, 0)),
+        "Shadow DOM com <style> não renderizou em vermelho: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|(t, _)| t == "LIGHT"),
+        "Slot não distribuiu filho light DOM: {texts:?}"
+    );
+    texts.clear();
+}
+
+#[test]
+fn video_poster_and_iframe_srcdoc_and_src_render() {
+    let mut pages: HashMap<String, (&'static str, &'static [u8])> = HashMap::new();
+    pages.insert(
+        "https://ex.test/sub.html".into(),
+        ("text/html", b"<body style='margin:0;background:#00ff00'><p>IFRAME_SRC</p></body>"),
+    );
+    let loader = Arc::new(FakeLoader { pages });
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body style='margin:0'>
+           <video poster='poster.png' width='40' height='20'></video>
+           <iframe srcdoc=\"<body style='margin:0'><p>SRCDOC</p></body>\" width='120' height='40'></iframe>
+           <iframe src='sub.html' width='120' height='40'></iframe>
+         </body>",
+        loader.as_ref(),
+    );
+    page.images.insert(
+        "poster.png".into(),
+        Picture {
+            image: Arc::new(Image::from_rgba8(2, 2, &[255, 0, 255, 255].repeat(4))),
+            width: 2.0,
+            height: 2.0,
+        },
+    );
+    let reqs = page.image_requests(loader.as_ref());
+    assert!(reqs.is_empty(), "poster já em cache não deve repedir: {reqs:?}");
+    page.fetch_images(loader.as_ref(), None);
+
+    let tree = page.layout(400.0, 200.0, &DummyM);
+    let has_poster = tree.items.iter().any(|it| match it {
+        DisplayItem::Image { image, .. } => image.px.first() == Some(&0xffff_00ff),
+        _ => false,
+    });
+    assert!(has_poster, "esperava imagem poster do <video>");
+
+    let texts: Vec<String> = tree
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "SRCDOC"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "IFRAME_SRC"), "{texts:?}");
+}
+
+#[test]
+fn web_worker_runs_blob_and_external_scripts() {
+    let mut pages: HashMap<String, (&'static str, &'static [u8])> = HashMap::new();
+    pages.insert(
+        "https://ex.test/w.js".into(),
+        ("application/javascript", b"onmessage = function(e) { postMessage({ doubled: e.data * 2 }); };"),
+    );
+    let loader = Arc::new(FakeLoader { pages });
+    let mut page = Page::from_html("https://ex.test/index.html", "<body></body>", loader.as_ref());
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    web.eval(
+        &mut page,
+        r#"
+        window.out = [];
+        const b = new Blob(["onmessage = e => postMessage('pong:' + e.data);"], { type: 'application/javascript' });
+        const w1 = new Worker(URL.createObjectURL(b));
+        w1.onmessage = e => { window.out.push(e.data); w1.terminate(); };
+        w1.postMessage('ping');
+
+        const w2 = new Worker('w.js');
+        w2.onmessage = e => { window.out.push('n:' + e.data.doubled); w2.terminate(); };
+        w2.postMessage(21);
+        "#,
+    )
+    .unwrap();
+
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        web.run_tasks(&mut page, Duration::from_millis(50));
+        if web.eval(&mut page, "String(window.out.length)").unwrap() == "2" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = web.eval(&mut page, "window.out.slice().sort().join('|')").unwrap();
+    assert_eq!(out, "n:42|pong:ping");
+}
+
+#[test]
+fn post_message_opener_and_iframe() {
+    let loader = Arc::new(FakeLoader {
+        pages: HashMap::new(),
+    });
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body><iframe id='fr'></iframe></body>",
+        loader.as_ref(),
+    );
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    web.set_has_opener(&mut page, true);
+    web.eval(
+        &mut page,
+        r#"
+        window.log = [];
+        window.addEventListener('message', e => window.log.push('win:' + e.origin + ':' + JSON.stringify(e.data)));
+        window.opener.postMessage({ ok: 1 }, 'https://parent.test');
+
+        const fr = document.getElementById('fr');
+        fr.contentWindow.addEventListener('message', e => window.log.push('iframe:' + e.data.hello));
+        fr.contentWindow.postMessage({ hello: 'frame' }, '*');
+        fr.contentWindow.parent.postMessage({ back: 'parent' }, '*');
+        "#,
+    )
+    .unwrap();
+
+    let queued = web.take_post_messages();
+    assert_eq!(
+        queued,
+        vec![(
+            "https://parent.test".to_string(),
+            "{\"ok\":1}".to_string(),
+            true
+        )]
+    );
+
+    web.dispatch_post_message(&mut page, "{\"reply\":42}", "https://child.test", false);
+    web.advance_clock(50.0);
+    web.run_timers(&mut page);
+    web.run_tasks(&mut page, Duration::from_millis(50));
+
+    let log = web.eval(&mut page, "window.log.join('|')").unwrap();
+    assert!(log.contains("win:https://child.test:{\"reply\":42}"), "{log}");
+    assert!(log.contains("iframe:frame"), "{log}");
+    assert!(log.contains("win:https://ex.test:{\"back\":\"parent\"}"), "{log}");
+}
+
+#[test]
+fn input_file_picked_populates_files_fakepath_change_and_formdata() {
+    use rush_webapi::{NavRequest, PickedFileData};
+
+    let loader = Arc::new(FakeLoader {
+        pages: HashMap::new(),
+    });
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body><form id='fm' enctype='multipart/form-data' method='post' action='/upload'><input id='f' type='file' name='doc' accept='.txt'></form></body>",
+        loader.as_ref(),
+    );
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    web.eval(
+        &mut page,
+        r#"
+        window.events = [];
+        const inp = document.getElementById('f');
+        inp.addEventListener('input', () => window.events.push('input'));
+        inp.addEventListener('change', () => window.events.push('change:' + inp.value + ':' + inp.files.length + ':' + inp.files[0].name + ':' + inp.files[0].size));
+        inp.click();
+        "#,
+    )
+    .unwrap();
+
+    let picks = web.take_file_picks();
+    assert_eq!(picks.len(), 1);
+    let (id, accept, multiple) = (&picks[0].0, &picks[0].1, picks[0].2);
+    assert_eq!(accept, ".txt");
+    assert!(!multiple);
+
+    web.apply_picked_files(
+        &mut page,
+        *id,
+        vec![PickedFileData {
+            name: "note.txt".into(),
+            mime: "text/plain".into(),
+            bytes: b"abc123".to_vec(),
+            last_modified: 12345,
+        }],
+    );
+
+    let evs = web.eval(&mut page, "window.events.join('|')").unwrap();
+    assert_eq!(evs, "input|change:C:\\fakepath\\note.txt:1:note.txt:6");
+
+    let fd_name = web
+        .eval(
+            &mut page,
+            "new FormData(document.getElementById('fm')).get('doc').name",
+        )
+        .unwrap();
+    assert_eq!(fd_name, "note.txt");
+
+    web.eval(&mut page, "document.getElementById('fm').submit()")
+        .unwrap();
+    let navs = web.take_nav_requests();
+    match navs.as_slice() {
+        [NavRequest::Post {
+            url,
+            content_type,
+            body,
+        }] => {
+            assert_eq!(url, "https://ex.test/upload");
+            assert!(content_type.starts_with("multipart/form-data; boundary="));
+            let s = String::from_utf8_lossy(body);
+            assert!(s.contains("filename=\"note.txt\""), "{s}");
+            assert!(s.contains("abc123"), "{s}");
+        }
+        other => panic!("esperava NavRequest::Post, veio {other:?}"),
+    }
+}

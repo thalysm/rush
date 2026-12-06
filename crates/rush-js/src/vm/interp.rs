@@ -5,6 +5,8 @@
 //! que podem chamar JS (getters, `valueOf`...) leem os operandos sem tirá-los
 //! da pilha e só os removem no fim.
 
+use std::rc::Rc;
+
 use crate::bytecode::{
     Op, CMP_EQ, CMP_GE, CMP_GT, CMP_LE, CMP_LT, CMP_STRICT_EQ, CMP_STRICT_NE, ERR_REFERENCE,
     ERR_SYNTAX, METHOD_ENUMERABLE, METHOD_GETTER, METHOD_SETTER,
@@ -189,31 +191,27 @@ impl Runtime {
                 }
                 Op::GetEnv(h, s) => {
                     let e = self.env_at(fi, h);
-                    let v = self.heap.env(e).slots[s as usize];
+                    let v = self.heap.env(e).get(s as usize);
                     self.stack.push(v);
                 }
                 Op::SetEnv(h, s) => {
                     let v = pop!();
                     let e = self.env_at(fi, h);
-                    self.heap.env_mut(e).slots[s as usize] = v;
+                    self.heap.env_mut(e).set(s as usize, v);
                 }
                 Op::PushEnv(n) => {
                     let parent = self.frames[fi].env;
-                    let e = self
-                        .heap
-                        .alloc_env(parent, vec![Value::Undefined; n as usize]);
+                    let e = self.heap.alloc_env(parent, n as usize);
                     self.frames[fi].env = Some(e);
                 }
                 Op::PopEnv => {
                     if let Some(e) = self.frames[fi].env {
-                        self.frames[fi].env = self.heap.env(e).parent;
+                        self.frames[fi].env = self.heap.env(e).parent();
                     }
                 }
                 Op::CopyEnv => {
                     if let Some(e) = self.frames[fi].env {
-                        let env = self.heap.env(e);
-                        let (parent, slots) = (env.parent, env.slots.to_vec());
-                        let ne = self.heap.alloc_env(parent, slots);
+                        let ne = self.heap.copy_env(e);
                         self.frames[fi].env = Some(ne);
                     }
                 }
@@ -691,7 +689,7 @@ impl Runtime {
                     self.maybe_gc();
                     let arr = pop!();
                     let args = match arr {
-                        Value::Object(o) => self.heap.obj(o).elements.clone(),
+                        Value::Object(o) => self.heap.obj(o).elements().to_vec(),
                         _ => Vec::new(),
                     };
                     let argc = args.len();
@@ -726,12 +724,12 @@ impl Runtime {
                     } else {
                         let arr = pop!();
                         match arr {
-                            Value::Object(o) => self.heap.obj(o).elements.clone(),
+                            Value::Object(o) => self.heap.obj(o).elements().to_vec(),
                             _ => Vec::new(),
                         }
                     };
                     let callee = self.frames[fi].callee;
-                    let parent = callee.and_then(|c| self.heap.obj(c).proto);
+                    let parent = callee.and_then(|c| self.heap.obj(c).proto());
                     let pv = parent.map_or(Value::Null, Value::Object);
                     if !self.is_constructor(pv) {
                         throw!(self.type_error("Super constructor is not a constructor"));
@@ -814,12 +812,12 @@ impl Runtime {
                 Op::ArrayPush => {
                     let v = pop!();
                     if let Value::Object(a) = top!() {
-                        self.heap.obj_mut(a).elements.push(v);
+                        self.heap.obj_mut(a).elements_mut().push(v);
                     }
                 }
                 Op::ArrayHole => {
                     if let Value::Object(a) = top!() {
-                        self.heap.obj_mut(a).elements.push(Value::Empty);
+                        self.heap.obj_mut(a).elements_mut().push(Value::Empty);
                     }
                 }
                 Op::ArraySpread => {
@@ -835,7 +833,7 @@ impl Runtime {
                     };
                     self.stack.pop();
                     if let Value::Object(a) = top!() {
-                        self.heap.obj_mut(a).elements.extend(items);
+                        self.heap.obj_mut(a).elements_mut().extend(items);
                     }
                     self.temp_roots.truncate(mark);
                 }
@@ -887,8 +885,8 @@ impl Runtime {
                     let p = pop!();
                     if let Value::Object(o) = top!() {
                         match p {
-                            Value::Object(po) => self.heap.obj_mut(o).proto = Some(po),
-                            Value::Null => self.heap.obj_mut(o).proto = None,
+                            Value::Object(po) => self.heap.obj_mut(o).set_proto(Some(po)),
+                            Value::Null => self.heap.obj_mut(o).set_proto(None),
                             _ => {}
                         }
                     }
@@ -896,7 +894,7 @@ impl Runtime {
                 Op::ObjectRest => {
                     let (src, keys) = (peek!(1), peek!(0));
                     let excl: Vec<Value> = match keys {
-                        Value::Object(k) => self.heap.obj(k).elements.clone(),
+                        Value::Object(k) => self.heap.obj(k).elements().to_vec(),
                         _ => Vec::new(),
                     };
                     let mut ex = Vec::with_capacity(excl.len());
@@ -1037,7 +1035,7 @@ impl Runtime {
                         let (it, next) = (self.stack[r], self.stack[r + 1]);
                         loop {
                             match self.iter_step(it, next) {
-                                Ok(Some(v)) => self.heap.obj_mut(a).elements.push(v),
+                                Ok(Some(v)) => self.heap.obj_mut(a).elements_mut().push(v),
                                 Ok(None) => break,
                                 Err(e) => {
                                     self.stack[r + 2] = Value::Bool(true);
@@ -1312,8 +1310,85 @@ impl Runtime {
                         }
                     }
                 }
+                Op::EnterWith => {
+                    let v = top!();
+                    if v.is_nullish() {
+                        throw!(self.type_error("Cannot convert undefined or null to object"));
+                    }
+                    let o = tri!(self.to_object(v));
+                    set_top!(Value::Object(o));
+                    let parent = self.frames[fi].env;
+                    let e = self.heap.alloc_env(parent, 1);
+                    self.heap.env_mut(e).set(0, Value::Object(o));
+                    self.frames[fi].env = Some(e);
+                    self.stack.pop();
+                }
+                Op::WithHas(i) => {
+                    let w = code.withs[i as usize];
+                    let e = self.env_at(fi, w.hops);
+                    if let Value::Object(o) = self.heap.env(e).get(0) {
+                        let key = code.sites[w.site as usize].key;
+                        if tri!(self.with_has(o, key)) {
+                            self.stack.push(Value::Object(o));
+                            ip = w.target as usize;
+                        }
+                    }
+                }
+                Op::DirectEval(i) => {
+                    let argc = code.evals[i as usize].argc as usize;
+                    let fidx = self.stack.len() - argc - 2;
+                    let f = self.stack[fidx];
+                    if f.is_object() && f.as_object() == self.realm.eval_fn {
+                        let arg = if argc > 0 {
+                            self.stack[fidx + 2]
+                        } else {
+                            Value::Undefined
+                        };
+                        let r = match arg {
+                            Value::String(s) => self.direct_eval(&code, i, fi, s),
+                            v => Ok(v),
+                        };
+                        let v = tri!(r);
+                        self.stack.truncate(fidx);
+                        self.stack.push(v);
+                        // Pula o `Call` que segue.
+                        ip += 1;
+                        self.pc = ip;
+                    }
+                }
             }
         }
+    }
+
+    /// `HasBinding` de um ambiente de `with`: a propriedade existe e não está
+    /// em `@@unscopables`.
+    fn with_has(&mut self, o: ObjRef, key: Key) -> JsResult<bool> {
+        if !self.has_property_r(o, key)? {
+            return Ok(false);
+        }
+        let uk = Key::Sym(self.syms.unscopables);
+        if let Value::Object(u) = self.get_prop(Value::Object(o), uk)? {
+            let blocked = self.get_prop(Value::Object(u), key)?;
+            return Ok(!self.to_boolean(blocked));
+        }
+        Ok(true)
+    }
+
+    /// `eval` direto: compila `src` com a cadeia estática do sítio e roda num
+    /// frame com o ambiente, o `this` e a função do chamador.
+    fn direct_eval(
+        &mut self,
+        code: &Rc<crate::bytecode::Code>,
+        i: u32,
+        fi: usize,
+        src: crate::value::StrRef,
+    ) -> JsResult<Value> {
+        let site = &code.evals[i as usize];
+        let text = self.heap.str(src).to_rust();
+        let c = self.compile_eval_src(&text, code.strict, site.scope.clone(), site.var_global)?;
+        let f = &self.frames[fi];
+        let (env, this, callee, nt) = (f.env, f.this, f.callee, f.new_target);
+        self.run_eval_code(c, env, this, callee, nt)
     }
 
     /// Comparação genérica (`CMP_*`), com coerção.
@@ -1333,7 +1408,7 @@ impl Runtime {
     fn env_at(&self, fi: usize, hops: u16) -> crate::value::EnvRef {
         let mut e = self.frames[fi].env.expect("ambiente ausente");
         for _ in 0..hops {
-            e = self.heap.env(e).parent.expect("cadeia de ambientes curta");
+            e = self.heap.env(e).parent().expect("cadeia de ambientes curta");
         }
         e
     }
@@ -1414,9 +1489,6 @@ impl Runtime {
                 "Cannot assign to read only property '{n}' of object"
             )));
         }
-        if let Some(e) = self.heap.obj(g).dict.as_ref() {
-            let _ = e;
-        }
         Ok(())
     }
 
@@ -1431,10 +1503,10 @@ impl Runtime {
         if ic.epoch != self.heap.epoch || ic.shape != DICT_SHAPE || ic.holder != u32::MAX {
             return None;
         }
-        let d = self.heap.obj_mut(o).dict.as_mut()?;
+        let d = self.heap.obj_mut(o).dict_mut()?;
         let e = d.entries.get_mut(ic.slot as usize)?;
-        if e.live && e.key == key && e.attrs & ACCESSOR == 0 && e.attrs & WRITABLE != 0 {
-            e.value = v;
+        if e.live() && e.key() == key && e.attrs() & ACCESSOR == 0 && e.attrs() & WRITABLE != 0 {
+            e.set_value(v);
             return Some(());
         }
         None
@@ -1460,8 +1532,12 @@ impl Runtime {
                 );
             }
             if !self.has_own(g, k) {
-                self.heap
-                    .add_prop(g, k, Value::Undefined, WRITABLE | ENUMERABLE);
+                let attrs = if decls.from_eval {
+                    WRITABLE | ENUMERABLE | CONFIGURABLE
+                } else {
+                    WRITABLE | ENUMERABLE
+                };
+                self.heap.add_prop(g, k, Value::Undefined, attrs);
             }
         }
         Ok(())
@@ -1474,9 +1550,9 @@ impl Runtime {
             let ob = self.heap.obj(o);
             let i = n as usize;
             if i as f64 == n {
-                if let Some(v) = ob.elements.get(i) {
+                if let Some(v) = ob.elements().get(i) {
                     if !v.is_empty() {
-                        return Ok(*v);
+                        return Ok(v);
                     }
                 }
             }
@@ -1514,15 +1590,13 @@ impl Runtime {
         if let (Value::Object(o), Value::Number(n)) = (obj, key) {
             let ob = self.heap.obj_mut(o);
             let i = n as usize;
-            if i as f64 == n && !ob.elems_frozen {
-                if let Some(slot) = ob.elements.get_mut(i) {
-                    if !slot.is_empty() {
-                        *slot = v;
-                        return Ok(());
-                    }
+            if i as f64 == n && !ob.elems_frozen() {
+                if ob.elements().has(i) {
+                    ob.elements_mut().set(i, v);
+                    return Ok(());
                 }
-                if i == ob.elements.len() && ob.is_array() && ob.extensible {
-                    ob.elements.push(v);
+                if i == ob.elements().len() && ob.is_array() && ob.extensible() {
+                    ob.elements_mut().push(v);
                     return Ok(());
                 }
             }
@@ -1556,7 +1630,7 @@ impl Runtime {
                 Err(self.type_error("Cannot convert undefined or null to object"))
             }
             Value::String(s) => {
-                let len = self.heap.str(s).len();
+                let len = self.heap.str_len(s);
                 Ok(match key {
                     Key::Index(i) => i as usize >= len,
                     k => k != self.atoms.length,
@@ -1570,7 +1644,7 @@ impl Runtime {
 
     fn super_base(&mut self, home: Value) -> JsResult<Value> {
         match home {
-            Value::Object(h) => Ok(self.heap.obj(h).proto.map_or(Value::Null, Value::Object)),
+            Value::Object(h) => Ok(self.heap.obj(h).proto().map_or(Value::Null, Value::Object)),
             _ => Err(self.syntax_error("'super' fora de método")),
         }
     }
@@ -1773,16 +1847,16 @@ impl Runtime {
         let r = self.alloc_array(rv);
         {
             let ro = self.heap.obj_mut(r);
-            ro.elems_frozen = true;
-            ro.elems_sealed = true;
-            ro.extensible = false;
+            ro.set_elems_frozen(true);
+            ro.set_elems_sealed(true);
+            ro.set_extensible(false);
         }
         let rk = self.atoms.raw;
         self.heap.add_prop(a, rk, Value::Object(r), 0);
         let ao = self.heap.obj_mut(a);
-        ao.elems_frozen = true;
-        ao.elems_sealed = true;
-        ao.extensible = false;
+        ao.set_elems_frozen(true);
+        ao.set_elems_sealed(true);
+        ao.set_extensible(false);
         self.stack.pop();
         Value::Object(a)
     }
@@ -1819,7 +1893,7 @@ impl Runtime {
                         }
                     }
                 } else {
-                    self.heap.obj(c).proto
+                    self.heap.obj(c).proto()
                 };
             }
             self.stack.pop();

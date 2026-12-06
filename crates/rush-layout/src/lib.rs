@@ -21,6 +21,12 @@
 //! translação e linhas de grid explícitas.
 
 mod lines;
+pub mod selection;
+
+pub use selection::{
+    collect_text_runs, extract_selected_text, hit_test_text, hit_test_text_strict,
+    select_all_range, selection_rects, word_range_at, TextPos, TextRun,
+};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,10 +36,10 @@ use lines::{Atomic, Frag, FragKind, Lines};
 use rush_dom::{Document, ElementData, NodeData, NodeId};
 use rush_gfx::{
     Affine, Blend, Color, DisplayItem, Filter, FontSpec, Gradient, GradientKind, Image, Layer,
-    Mask, MaskImage, MaskLayer, Radii, Rect, Shadow, TextMeasurer,
+    Mask, MaskComposite, MaskImage, MaskLayer, Radii, Rect, Shadow, TextMeasurer,
 };
 use rush_style::{
-    Align, BgImage, BgPos, BgSize, Clear, ComputedStyle, Display, Float, GradSpec, Justify, Len,
+    Align, BgBox, BgImage, BgPos, BgSize, Clear, ComputedStyle, Display, Float, GradSpec, Justify, Len,
     ListStyle, MaskSpec, ObjectFit, Position, RadialExtent, Styles, TextAlign, TextTransform,
     Track, TrackMax, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, RIGHT, TOP, UNDERLINE,
 };
@@ -49,6 +55,17 @@ pub struct Picture {
 /// Imagens já baixadas, pela URL como aparece no `src` do documento ou, para
 /// `url()` do CSS, já absoluta.
 pub type Images = HashMap<Box<str>, Picture>;
+
+/// Subdocumento de um `<iframe>`, diagramado no tamanho da caixa do quadro.
+#[derive(Clone, Debug)]
+pub struct FrameDoc {
+    pub doc: Document,
+    pub sheets: Vec<rush_css::Stylesheet>,
+    pub images: Images,
+}
+
+/// Mapa de `<iframe>` prontos por `NodeId`.
+pub type Frames = HashMap<NodeId, FrameDoc>;
 
 /// Chave da imagem de um `<img>`: `src`, ou a primeira opção do `srcset`.
 pub fn img_key(e: &ElementData) -> Option<&str> {
@@ -68,6 +85,34 @@ pub fn img_key(e: &ElementData) -> Option<&str> {
 pub struct LinkArea {
     pub rect: Rect,
     pub href: Box<str>,
+    pub new_tab: bool,
+}
+
+/// Elemento `position: sticky`: acompanha a rolagem dentro de `bounds`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickyBox {
+    pub node: NodeId,
+    /// Border box natural (no fluxo, antes do deslocamento sticky).
+    pub rect: Rect,
+    /// Bloco contêiner que limita o movimento do elemento.
+    pub bounds: Rect,
+    /// `[top, right, bottom, left]` resolvidos em px.
+    pub inset: [Option<f32>; 4],
+    /// Contêiner com `overflow: auto/scroll` que o contém (`None` = janela).
+    pub scroll_parent: Option<NodeId>,
+}
+
+/// Caixa com `overflow: auto` ou `scroll` cujo conteúdo excede a caixa.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollBox {
+    pub node: NodeId,
+    /// Área visível (padding box em coordenadas da página).
+    pub rect: Rect,
+    /// Limite máximo de rolagem `(max_x, max_y)`.
+    pub max: [f32; 2],
+    /// Rolagem aplicada `(sx, sy)`.
+    pub scroll: [f32; 2],
+    pub overscroll_contain: [bool; 2],
 }
 
 #[derive(Debug, Default)]
@@ -82,7 +127,40 @@ pub struct LayoutTree {
     pub background: Color,
     /// Itens cuja cor o motor troca sem layout (`ComputedStyle::paint_tag`).
     pub tags: Vec<PaintTag>,
+    pub sticky: Vec<StickyBox>,
+    pub scrolls: Vec<ScrollBox>,
 }
+
+/// O que um controle de formulário mostra (ver `Lay::control_info`).
+struct Control {
+    node: NodeId,
+    label: String,
+    content_w: f32,
+    rows: f32,
+    placeholder: bool,
+    kind: CtlKind,
+}
+
+/// Desenho nativo de um controle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CtlKind {
+    /// Campo de texto (valor ou placeholder).
+    Text,
+    /// Botão: rótulo centralizado.
+    Button,
+    /// `select`: rótulo e seta.
+    Select,
+    Check { radio: bool, checked: bool },
+    /// `range`: trilho e polegar na fração do valor.
+    Range { frac: f32 },
+    /// `color`: amostra da cor.
+    Swatch(Color),
+    /// `appearance: none`: só a caixa do CSS.
+    Plain,
+}
+
+/// Marca de cor de um item (dono e propriedade).
+type Tag = Option<(NodeId, TagProp)>;
 
 /// De onde vem a cor de um item marcado.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -95,6 +173,11 @@ pub enum TagProp {
     Border,
     /// `background-position`: o retângulo do ladrilho (degradê ou imagem).
     BgPosition,
+    /// `color` de um `<svg>` rasterizado (o `currentColor` do ícone): o motor
+    /// rasteriza de novo o elemento indicado com a cor nova.
+    Svg(NodeId),
+    /// `box-shadow` (índice da sombra na lista do elemento).
+    BoxShadow(usize),
 }
 
 /// Item da display list cuja cor segue uma propriedade de um elemento.
@@ -111,11 +194,14 @@ pub struct PaintTag {
 
 impl LayoutTree {
     pub fn link_at(&self, x: f32, y: f32) -> Option<&str> {
+        self.link_area_at(x, y).map(|l| &*l.href)
+    }
+
+    pub fn link_area_at(&self, x: f32, y: f32) -> Option<&LinkArea> {
         self.links
             .iter()
             .rev()
             .find(|l| l.rect.contains(x, y))
-            .map(|l| &*l.href)
     }
 }
 
@@ -137,6 +223,63 @@ pub fn layout_with(
     m: &dyn TextMeasurer,
     images: &Images,
 ) -> LayoutTree {
+    layout_with_scrolls(
+        doc,
+        styles,
+        viewport_w,
+        viewport_h,
+        m,
+        images,
+        [0.0, 0.0],
+        &HashMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layout_with_scrolls(
+    doc: &Document,
+    styles: &Styles,
+    viewport_w: f32,
+    viewport_h: f32,
+    m: &dyn TextMeasurer,
+    images: &Images,
+    view_scroll: [f32; 2],
+    box_scrolls: &HashMap<NodeId, [f32; 2]>,
+) -> LayoutTree {
+    layout_with_frames(
+        doc,
+        styles,
+        viewport_w,
+        viewport_h,
+        m,
+        images,
+        None,
+        view_scroll,
+        box_scrolls,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layout_with_frames(
+    doc: &Document,
+    styles: &Styles,
+    viewport_w: f32,
+    viewport_h: f32,
+    m: &dyn TextMeasurer,
+    images: &Images,
+    frames: Option<&Frames>,
+    view_scroll: [f32; 2],
+    box_scrolls: &HashMap<NodeId, [f32; 2]>,
+) -> LayoutTree {
+    // Fontes pedidas por `ch`/`ex`/`cap`/`ic` nesta cascata: medidas agora
+    // valem na próxima (o `Live` refaz a cascata na hora).
+    rush_style::measure_missing_fonts(m);
+    // `::before`/`::after` viram elementos numa cópia do documento.
+    let generated = rush_style::materialize_pseudos(doc, styles);
+    let (doc, styles) = match &generated {
+        Some((d, s)) => (d, s),
+        None => (doc, styles),
+    };
     let mut l = Lay {
         doc,
         st: styles,
@@ -162,6 +305,12 @@ pub fn layout_with(
         stats: Stats::default(),
         floats: Vec::new(),
         order: tree_order(doc),
+        frames,
+        box_scrolls,
+        sticky_pend: Vec::new(),
+        scroll_stack: Vec::new(),
+        sticky_out: Vec::new(),
+        scrolls_out: Vec::new(),
     };
     let t0 = std::time::Instant::now();
     let mut background = Color::WHITE;
@@ -190,6 +339,17 @@ pub fn layout_with(
             }
         }
     }
+    let page_h = height.max(viewport_h);
+    let page_bounds = Rect::new(0.0, 0.0, viewport_w, page_h);
+    for p in l.sticky_pend.drain(..) {
+        l.sticky_out.push(StickyBox {
+            node: p.node,
+            rect: p.rect,
+            bounds: page_bounds,
+            inset: p.inset,
+            scroll_parent: p.scroll_parent,
+        });
+    }
     if std::env::var_os("RUSH_LAYOUT_STATS").is_some_and(|v| v != "0") {
         let s = &l.stats;
         eprintln!(
@@ -204,15 +364,90 @@ pub fn layout_with(
         );
     }
     let links = std::mem::take(&mut l.links);
+    let sticky = std::mem::take(&mut l.sticky_out);
+    let scrolls = std::mem::take(&mut l.scrolls_out);
     let (items, fixed, tags) = l.finish();
-    LayoutTree {
+    let mut tree = LayoutTree {
         items,
         fixed,
         links,
         width: viewport_w,
-        height: height.max(viewport_h),
+        height: page_h,
         background,
         tags,
+        sticky,
+        scrolls,
+    };
+    if view_scroll[0] != 0.0 || view_scroll[1] != 0.0 {
+        apply_sticky(
+            &mut tree,
+            Rect::new(view_scroll[0], view_scroll[1], viewport_w, viewport_h),
+        );
+    }
+    tree
+}
+
+/// Deslocamento `(dx, dy)` de um elemento `sticky` dada a área visível `view`
+/// e as caixas roláveis `scrolls`.
+pub fn sticky_offset(sb: &StickyBox, view: Rect, scrolls: &[ScrollBox]) -> (f32, f32) {
+    let port = sb
+        .scroll_parent
+        .and_then(|id| scrolls.iter().find(|s| s.node == id))
+        .map_or(view, |sc| {
+            Rect::new(
+                sc.rect.x + sc.scroll[0],
+                sc.rect.y + sc.scroll[1],
+                sc.rect.w,
+                sc.rect.h,
+            )
+        });
+    let dx = match (sb.inset[LEFT], sb.inset[RIGHT]) {
+        (Some(l), _) if sb.rect.x < port.x + l => {
+            let max_move = (sb.bounds.right() - sb.rect.w - sb.rect.x).max(0.0);
+            (port.x + l - sb.rect.x).min(max_move)
+        }
+        (_, Some(r)) if sb.rect.right() > port.right() - r => {
+            let min_move = (sb.bounds.x - sb.rect.x).min(0.0);
+            (port.right() - r - sb.rect.w - sb.rect.x).max(min_move)
+        }
+        _ => 0.0,
+    };
+    let dy = match (sb.inset[TOP], sb.inset[BOTTOM]) {
+        (Some(t), _) if sb.rect.y < port.y + t => {
+            let max_move = (sb.bounds.bottom() - sb.rect.h - sb.rect.y).max(0.0);
+            (port.y + t - sb.rect.y).min(max_move)
+        }
+        (_, Some(b)) if sb.rect.bottom() > port.bottom() - b => {
+            let min_move = (sb.bounds.y - sb.rect.y).min(0.0);
+            (port.bottom() - b - sb.rect.h - sb.rect.y).max(min_move)
+        }
+        _ => 0.0,
+    };
+    (dx, dy)
+}
+
+fn apply_sticky(tree: &mut LayoutTree, view: Rect) {
+    if tree.sticky.is_empty() {
+        return;
+    }
+    let scrolls = tree.scrolls.clone();
+    for sb in &tree.sticky {
+        let (dx, dy) = sticky_offset(sb, view, &scrolls);
+        if dx == 0.0 && dy == 0.0 {
+            continue;
+        }
+        let owner = sb.node.0 + 1;
+        for it in &mut tree.items {
+            if let DisplayItem::PushLayer(l) = it {
+                if l.owner == owner {
+                    let t = Affine::translate(dx, dy);
+                    l.transform = Some(match l.transform {
+                        Some(m) => t.then(&m),
+                        None => t,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -232,6 +467,8 @@ pub(crate) struct Mark {
     links: usize,
     pend: usize,
     layers: usize,
+    sticky: usize,
+    scrolls: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -563,7 +800,7 @@ struct Lay<'a> {
     images: &'a Images,
     items: Vec<It>,
     links: Vec<LinkArea>,
-    hrefs: Vec<Box<str>>,
+    hrefs: Vec<(Box<str>, bool)>,
     /// Entrada de `hrefs` do elemento inline que contém esta (links e caixas
     /// pedidas pelo motor aninhados).
     href_up: Vec<Option<u32>>,
@@ -587,6 +824,19 @@ struct Lay<'a> {
     /// Flutuantes do contexto de formatação de bloco atual (coordenadas da
     /// página); cada raiz de BFC começa uma lista nova.
     floats: Vec<FloatBox>,
+    frames: Option<&'a Frames>,
+    box_scrolls: &'a HashMap<NodeId, [f32; 2]>,
+    sticky_pend: Vec<PendingSticky>,
+    scroll_stack: Vec<NodeId>,
+    sticky_out: Vec<StickyBox>,
+    scrolls_out: Vec<ScrollBox>,
+}
+
+struct PendingSticky {
+    node: NodeId,
+    rect: Rect,
+    inset: [Option<f32>; 4],
+    scroll_parent: Option<NodeId>,
 }
 
 /// Caixa de margem de um `float` já posicionado.
@@ -798,15 +1048,18 @@ fn resolve_gradient(g: &GradSpec, r: Rect) -> Option<Gradient> {
 /// Sombras de `box-shadow` de uma caixa: (externas, internas), já na ordem
 /// de pintura (a primeira sombra da lista fica por cima). As externas vão
 /// sob o fundo; as `inset`, sobre o fundo e sob a borda.
+type TaggedShadow = (DisplayItem, Option<(NodeId, TagProp)>);
+
 fn shadow_items(
     s: &ComputedStyle,
     rect: Rect,
     radii: Radii,
-) -> (Vec<DisplayItem>, Vec<DisplayItem>) {
+) -> (Vec<TaggedShadow>, Vec<TaggedShadow>) {
     let (mut outer, mut inner) = (Vec::new(), Vec::new());
     let Some(list) = &s.box_shadow else {
         return (outer, inner);
     };
+    let keep_transparent = (s.paint_tag & rush_style::TAG_BOX) != 0;
     let bw = s.border_width;
     let pad = Rect::new(
         rect.x + bw[LEFT],
@@ -815,24 +1068,31 @@ fn shadow_items(
         (rect.h - bw[TOP] - bw[BOTTOM]).max(0.0),
     );
     let pad_radii = radii.shrink([bw[TOP], bw[RIGHT], bw[BOTTOM], bw[LEFT]]);
-    for sh in list.iter().rev() {
-        if sh.color.is_transparent() {
+    for (idx, sh) in list.iter().enumerate().rev() {
+        if sh.color.is_transparent() && !keep_transparent {
             continue;
         }
+        let tag = tag_of(s, TagProp::BoxShadow(idx));
         if sh.inset {
             if pad.w > 0.0 && pad.h > 0.0 {
-                inner.push(DisplayItem::BoxShadow {
-                    rect: pad,
-                    radii: pad_radii,
-                    shadow: *sh,
-                });
+                inner.push((
+                    DisplayItem::BoxShadow {
+                        rect: pad,
+                        radii: pad_radii,
+                        shadow: *sh,
+                    },
+                    tag,
+                ));
             }
         } else {
-            outer.push(DisplayItem::BoxShadow {
-                rect,
-                radii,
-                shadow: *sh,
-            });
+            outer.push((
+                DisplayItem::BoxShadow {
+                    rect,
+                    radii,
+                    shadow: *sh,
+                },
+                tag,
+            ));
         }
     }
     (outer, inner)
@@ -841,11 +1101,41 @@ fn shadow_items(
 /// Marca de cor para o motor, se o estilo pede (`ComputedStyle::paint_tag`).
 fn tag_of(s: &ComputedStyle, prop: TagProp) -> Option<(NodeId, TagProp)> {
     let bit = match prop {
-        TagProp::Color => rush_style::TAG_TEXT,
+        TagProp::Color | TagProp::Svg(_) => rush_style::TAG_TEXT,
         TagProp::BgPosition => rush_style::TAG_BG,
         _ => rush_style::TAG_BOX,
     };
     (s.paint_tag & bit != 0 && s.tag_node != 0).then(|| (NodeId(s.tag_node - 1), prop))
+}
+
+/// `outline` em volta da border box `rect` (segue os cantos arredondados).
+/// `outline-style: auto` é o anel de foco do Chrome (2px escuro).
+fn outline_item(s: &ComputedStyle, rect: Rect, radii: Radii) -> Option<DisplayItem> {
+    let o = s.ext.as_ref()?.outline;
+    if !o.visible || o.width <= 0.0 {
+        return None;
+    }
+    let (w, color) = if o.auto {
+        (o.width.max(2.0), o.color.unwrap_or(rush_style::FOCUS_RING))
+    } else {
+        (o.width, o.color.unwrap_or(s.color))
+    };
+    if color.a == 0 {
+        return None;
+    }
+    let grow = o.offset + w;
+    let outer = rect.outset(grow);
+    let r = if radii.is_zero() {
+        // Anel de foco: cantos levemente arredondados como no Chrome.
+        if o.auto {
+            Radii::uniform(w)
+        } else {
+            radii
+        }
+    } else {
+        radii.shrink([-grow; 4])
+    };
+    Some(border_item(outer, r, [w; 4], [color; 4]))
 }
 
 /// Borda de uma caixa: arredondada uniforme (caso comum, caminho rápido) ou
@@ -929,6 +1219,22 @@ fn bg_tiles(
     cap: usize,
     slack: bool,
 ) -> Vec<Rect> {
+    bg_tiles_in(natural, r, r, size, pos, repeat, cap, slack)
+}
+
+/// Como [`bg_tiles`], posicionando em `r` (`background-origin`) e cobrindo
+/// `cover` (`background-clip`).
+#[allow(clippy::too_many_arguments)]
+fn bg_tiles_in(
+    natural: Option<(f32, f32)>,
+    r: Rect,
+    cover: Rect,
+    size: BgSize,
+    pos: [BgPos; 2],
+    repeat: [bool; 2],
+    cap: usize,
+    slack: bool,
+) -> Vec<Rect> {
     let (tw, th) = tile_size(natural, r, size);
     if tw < 0.01 || th < 0.01 {
         return Vec::new();
@@ -950,8 +1256,8 @@ fn bg_tiles(
         }
         (first, ((lo + len - first) / t).ceil().max(0.0) as usize)
     };
-    let (fx, nx) = span(x0, tw, r.x, r.w, repeat[0]);
-    let (fy, ny) = span(y0, th, r.y, r.h, repeat[1]);
+    let (fx, nx) = span(x0, tw, cover.x, cover.w, repeat[0]);
+    let (fy, ny) = span(y0, th, cover.y, cover.h, repeat[1]);
     let mut out = Vec::with_capacity((nx * ny).min(cap));
     for j in 0..ny {
         for i in 0..nx {
@@ -1070,6 +1376,8 @@ impl<'a> Lay<'a> {
             links: self.links.len(),
             pend: self.pend.len(),
             layers: self.layers.len(),
+            sticky: self.sticky_out.len(),
+            scrolls: self.scrolls_out.len(),
         }
     }
 
@@ -1118,6 +1426,15 @@ impl<'a> Lay<'a> {
         for p in &mut self.pend[from.pend.min(end)..end] {
             p.x += dx;
             p.y += dy;
+        }
+        let s_end = to.sticky.min(self.sticky_out.len());
+        for s in &mut self.sticky_out[from.sticky.min(s_end)..s_end] {
+            s.rect = s.rect.translate(dx, dy);
+            s.bounds = s.bounds.translate(dx, dy);
+        }
+        let sc_end = to.scrolls.min(self.scrolls_out.len());
+        for sc in &mut self.scrolls_out[from.scrolls.min(sc_end)..sc_end] {
+            sc.rect = sc.rect.translate(dx, dy);
         }
         self.shift_layers(from, to, dx, dy);
     }
@@ -1181,6 +1498,7 @@ impl<'a> Lay<'a> {
         // `isolation: isolate` vira um grupo próprio: os modos de mistura de
         // dentro só enxergam o que está nele (`finish` desfaz o grupo se
         // ninguém mistura).
+        let sticky = s.position == Position::Sticky;
         if s.opacity < 1.0
             || s.has_filter()
             || tf_layer
@@ -1188,11 +1506,12 @@ impl<'a> Lay<'a> {
             || s.isolate
             || s.will_animate
             || masked
+            || sticky
         {
             let mut l = Layer::new(Rect::default());
             l.opacity = s.opacity;
             l.blend = s.blend;
-            if s.will_animate {
+            if s.will_animate || sticky {
                 // Camada do motor: achada pelo dono, nunca desfeita.
                 l.owner = node.0 + 1;
             }
@@ -1456,6 +1775,19 @@ impl<'a> Lay<'a> {
         let replaced = self.is_replaced(node);
         let mut hz = self.horizontal(s, cb_w);
         let mut rsize = None;
+        // Controles de formulário em bloco (ou itens flex/grid): largura e
+        // altura intrínsecas como no inline, e o desenho nativo dentro.
+        let control = match self.doc.element(node) {
+            Some(e) if matches!(&*e.tag, "input" | "textarea" | "select") => {
+                self.control_info(node, e, s)
+            }
+            _ => None,
+        };
+        if let Some(c) = &control {
+            if force.w.is_none() && matches!(s.width, Len::Auto | Len::Fit) {
+                hz.w = c.content_w;
+            }
+        }
         if replaced {
             let (w, h) = self.replaced_size(node, s, cb_w, parent_cb_h, force);
             rsize = Some(h);
@@ -1559,7 +1891,13 @@ impl<'a> Lay<'a> {
             self.marker(node, s, cx, cy);
         }
         let content_mark = self.mark();
+        let sticky_pend_mark = self.sticky_pend.len();
         let is_canvas = matches!(self.doc.tag(node), Some("html") | Some("body"));
+        let is_scroller =
+            !is_canvas && !replaced && control.is_none() && (s.overflow_scroll[0] || s.overflow_scroll[1]);
+        if is_scroller {
+            self.scroll_stack.push(node);
+        }
         // `overflow` com cantos arredondados: o conteúdo vai numa camada com
         // recorte arredondado (desfeita em `finish` se nada chegar aos cantos).
         let round_clip = s.clips()
@@ -1574,7 +1912,19 @@ impl<'a> Lay<'a> {
         } else {
             0
         };
-        let mut ch = if replaced {
+        let mut ch = if let Some(c) = &control {
+            let lh = self.line_h(s);
+            let h = hd.def.unwrap_or(match c.kind {
+                CtlKind::Check { .. } => 13.0,
+                CtlKind::Range { .. } => 16.0,
+                CtlKind::Plain => 0.0,
+                _ => lh * c.rows,
+            });
+            if s.visible {
+                self.control_paint(c, s, Rect::new(cx, cy, hz.w, h), true);
+            }
+            h
+        } else if replaced {
             let rh = rsize.unwrap_or(0.0);
             let h = hd.def.unwrap_or(rh);
             if s.visible {
@@ -1601,9 +1951,26 @@ impl<'a> Lay<'a> {
             }
             h
         };
+        if is_scroller {
+            self.scroll_stack.pop();
+        }
         if table {
             self.table_cols.pop();
         }
+        let raw_ch = ch;
+        let content_w = if is_scroller && s.overflow_scroll[0] {
+            let mut max_r = cx + hz.w + hz.pr;
+            for it in &self.items[content_mark.items..] {
+                let b = it.d.bounds();
+                if b.w > 0.0 && b.right().is_finite() {
+                    max_r = max_r.max(b.right());
+                }
+            }
+            (max_r - (bx + hz.bl)).max(hz.w + hz.pl + hz.pr)
+        } else {
+            hz.w + hz.pl + hz.pr
+        };
+        let content_h = raw_ch + pt + pb;
         ch = hd.clamp(hd.def.unwrap_or(ch));
         self.cb_h = parent_cb_h;
 
@@ -1612,10 +1979,55 @@ impl<'a> Lay<'a> {
         let rect = Rect::new(bx, y, bw, bh);
         let pad = Rect::new(bx + hz.bl, y + bt, hz.w + hz.pl + hz.pr, ch + pt + pb);
 
+        if sticky_pend_mark < self.sticky_pend.len() {
+            let bounds = if is_scroller {
+                Rect::new(pad.x, pad.y, content_w.max(pad.w), content_h.max(pad.h))
+            } else {
+                pad
+            };
+            for p in self.sticky_pend.drain(sticky_pend_mark..) {
+                self.sticky_out.push(StickyBox {
+                    node: p.node,
+                    rect: p.rect,
+                    bounds,
+                    inset: p.inset,
+                    scroll_parent: p.scroll_parent,
+                });
+            }
+        }
+
         // Absolutos que têm este elemento como bloco contêiner.
         // Transformações e filtros também contêm os `fixed` descendentes.
         if s.is_positioned() || s.contains_fixed() {
             self.place_pending_ex(start.pend, pad, false, s.contains_fixed());
+        }
+        if is_scroller {
+            let max_x = if s.overflow_scroll[0] {
+                (content_w - pad.w).max(0.0)
+            } else {
+                0.0
+            };
+            let max_y = if s.overflow_scroll[1] {
+                (content_h - pad.h).max(0.0)
+            } else {
+                0.0
+            };
+            let [rx, ry] = self.box_scrolls.get(&node).copied().unwrap_or([0.0, 0.0]);
+            let sx = if max_x > 0.0 { rx.clamp(0.0, max_x) } else { 0.0 };
+            let sy = if max_y > 0.0 { ry.clamp(0.0, max_y) } else { 0.0 };
+            if sx != 0.0 || sy != 0.0 {
+                self.shift(content_mark, None, -sx, -sy);
+            }
+            if max_x > 0.5 || max_y > 0.5 {
+                self.scrolls_out.push(ScrollBox {
+                    node,
+                    rect: pad,
+                    max: [max_x, max_y],
+                    scroll: [sx, sy],
+                    overscroll_contain: s.ext().scroll.overscroll_contain,
+                });
+                self.paint_scrollbar(s, pad, content_w, content_h, sx, sy, max_x, max_y);
+            }
         }
         if s.clips() && !is_canvas {
             let clip = Rect::new(
@@ -1639,7 +2051,34 @@ impl<'a> Lay<'a> {
             }
         }
         if !is_canvas {
-            let bg = self.box_items(s, rect, box_key);
+            let mut bg = self.box_items(s, rect, box_key);
+            if s.bg_clip_text() && s.visible {
+                // Glifos do conteúdo (na camada do elemento) como máscara.
+                let own = self.layer;
+                let texts: Vec<DisplayItem> = self.items[start.items..]
+                    .iter()
+                    .filter(|it| it.layer == own)
+                    .filter_map(|it| match &it.d {
+                        DisplayItem::Text {
+                            x,
+                            baseline,
+                            text,
+                            font,
+                            ..
+                        } => Some(DisplayItem::Text {
+                            x: *x,
+                            baseline: *baseline,
+                            text: text.clone(),
+                            font: *font,
+                            color: Color::BLACK,
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                // Sombras e borda antes; o fundo recortado logo depois.
+                let clipped = self.clip_text_bg(s, rect, texts, box_key);
+                bg.extend(clipped);
+            }
             if !bg.is_empty() {
                 let at = start.items;
                 self.items.splice(at..at, bg);
@@ -1648,9 +2087,13 @@ impl<'a> Lay<'a> {
         // `<a>` como bloco (cartões, menus): a caixa inteira é clicável.
         if let Some(e) = self.doc.element(node).filter(|e| &*e.tag == "a") {
             if let Some(href) = e.attr("href").map(str::trim).filter(|h| !h.is_empty()) {
+                let new_tab = e
+                    .attr("target")
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
                 self.links.push(LinkArea {
                     rect,
                     href: href.into(),
+                    new_tab,
                 });
             }
         }
@@ -1659,6 +2102,7 @@ impl<'a> Lay<'a> {
             self.links.push(LinkArea {
                 rect,
                 href: rush_style::anchor_href(node),
+                new_tab: false,
             });
         }
         // Deslocamentos visuais: `position: relative` e `translate`.
@@ -1707,8 +2151,76 @@ impl<'a> Lay<'a> {
             }
         }
         self.shift(start, None, dx, dy);
+        if s.position == Position::Sticky {
+            let inset = [
+                resolve_h(s.inset[TOP], parent_cb_h),
+                s.inset[RIGHT].resolve(cb_w),
+                resolve_h(s.inset[BOTTOM], parent_cb_h),
+                s.inset[LEFT].resolve(cb_w),
+            ];
+            self.sticky_pend.push(PendingSticky {
+                node,
+                rect: rect.translate(dx, dy),
+                inset,
+                scroll_parent: self.scroll_stack.last().copied(),
+            });
+        }
         self.leave(saved);
         bh
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_scrollbar(
+        &mut self,
+        s: &ComputedStyle,
+        pad: Rect,
+        content_w: f32,
+        content_h: f32,
+        sx: f32,
+        sy: f32,
+        max_x: f32,
+        max_y: f32,
+    ) {
+        let sb = s.ext().scroll;
+        if !s.visible || sb.scrollbar_width == 2 || pad.w <= 4.0 || pad.h <= 4.0 {
+            return;
+        }
+        let bar = if sb.scrollbar_width == 1 { 6.0 } else { 8.0 };
+        let (thumb_col, track_col) = sb
+            .scrollbar_color
+            .unwrap_or((Color::rgba(0, 0, 0, 95), Color::rgba(0, 0, 0, 16)));
+        if max_y > 0.5 && content_h > pad.h {
+            let track_h = (pad.h - if max_x > 0.5 { bar } else { 0.0 }).max(0.0);
+            if track_h > 0.0 {
+                self.push(DisplayItem::Rect {
+                    rect: Rect::new(pad.right() - bar, pad.y, bar, track_h),
+                    color: track_col,
+                });
+                let th = (track_h * (pad.h / content_h)).clamp(16.0f32.min(track_h), track_h);
+                let ty = pad.y + (sy / max_y) * (track_h - th);
+                self.push(DisplayItem::RoundRect {
+                    rect: Rect::new(pad.right() - bar + 1.0, ty + 1.0, (bar - 2.0).max(1.0), (th - 2.0).max(1.0)),
+                    radii: Radii::uniform(bar / 2.0),
+                    color: thumb_col,
+                });
+            }
+        }
+        if max_x > 0.5 && content_w > pad.w {
+            let track_w = (pad.w - if max_y > 0.5 { bar } else { 0.0 }).max(0.0);
+            if track_w > 0.0 {
+                self.push(DisplayItem::Rect {
+                    rect: Rect::new(pad.x, pad.bottom() - bar, track_w, bar),
+                    color: track_col,
+                });
+                let tw = (track_w * (pad.w / content_w)).clamp(16.0f32.min(track_w), track_w);
+                let tx = pad.x + (sx / max_x) * (track_w - tw);
+                self.push(DisplayItem::RoundRect {
+                    rect: Rect::new(tx + 1.0, pad.bottom() - bar + 1.0, (tw - 2.0).max(1.0), (bar - 2.0).max(1.0)),
+                    radii: Radii::uniform(bar / 2.0),
+                    color: thumb_col,
+                });
+            }
+        }
     }
 
     /// `mask-*` resolvido contra a border box `rect` (origem e recorte da
@@ -1759,13 +2271,185 @@ impl<'a> Lay<'a> {
     }
 
     /// Fundo (cor, degradês, imagens) e borda de uma caixa.
+    /// Cor e imagens de fundo de uma caixa de borda `rect` (com cantos
+    /// `radii`), com tamanho/posição/repetição por camada e as caixas de
+    /// `background-origin`/`background-clip`.
+    fn bg_items(&self, s: &ComputedStyle, rect: Rect, radii: Radii) -> Vec<(DisplayItem, Tag)> {
+        let mut out = Vec::new();
+        let lists = s.bg_lists();
+        let n = s.bg_layers.as_ref().map_or(1, |l| l.len().max(1));
+        // Caixas: borda, padding e conteúdo.
+        let bw = s.border_width;
+        let pad = Rect::new(
+            rect.x + bw[LEFT],
+            rect.y + bw[TOP],
+            (rect.w - bw[LEFT] - bw[RIGHT]).max(0.0),
+            (rect.h - bw[TOP] - bw[BOTTOM]).max(0.0),
+        );
+        let p = |i: usize| s.padding[i].or_zero(rect.w);
+        let content = Rect::new(
+            pad.x + p(LEFT),
+            pad.y + p(TOP),
+            (pad.w - p(LEFT) - p(RIGHT)).max(0.0),
+            (pad.h - p(TOP) - p(BOTTOM)).max(0.0),
+        );
+        let boxed = |b: BgBox| -> (Rect, Radii) {
+            let inner = match b {
+                BgBox::Border | BgBox::Text => return (rect, radii),
+                BgBox::Padding => pad,
+                BgBox::Content => content,
+            };
+            (
+                inner,
+                radii.shrink([
+                    inner.y - rect.y,
+                    rect.right() - inner.right(),
+                    rect.bottom() - inner.bottom(),
+                    inner.x - rect.x,
+                ]),
+            )
+        };
+        let bg_tag = tag_of(s, TagProp::Background);
+        if !s.background.is_transparent() || bg_tag.is_some() {
+            let (cr, cradii) = boxed(lists.map_or(BgBox::Border, |l| l.clip(n - 1)));
+            out.push((
+                if cradii.is_zero() {
+                    DisplayItem::Rect {
+                        rect: cr,
+                        color: s.background,
+                    }
+                } else {
+                    DisplayItem::RoundRect {
+                        rect: cr,
+                        radii: cradii,
+                        color: s.background,
+                    }
+                },
+                bg_tag,
+            ));
+        }
+        let Some(layers) = &s.bg_layers else {
+            return out;
+        };
+        let pos_tag = tag_of(s, TagProp::BgPosition);
+        let slack = pos_tag.is_some();
+        for (i, layer) in layers.iter().enumerate().rev() {
+            let (size, pos, rep) = match lists {
+                Some(l) => (
+                    l.size(i, s.bg_size),
+                    l.position(i, s.bg_position),
+                    l.repeat(i, s.bg_repeat),
+                ),
+                None => (s.bg_size, s.bg_position, s.bg_repeat),
+            };
+            let (clip, cradii) = boxed(lists.map_or(BgBox::Border, |l| l.clip(i)));
+            let mut area = boxed(lists.map_or(BgBox::Padding, |l| l.origin(i))).0;
+            if lists.is_some_and(|l| l.is_fixed(i)) {
+                // `background-attachment: fixed`: a área é a janela.
+                area = Rect::new(rect.x, rect.y, self.viewport.w, self.viewport.h);
+            }
+            match layer {
+                BgImage::Gradient(g) => {
+                    let tiles = bg_tiles_in(None, area, clip, size, pos, rep, BG_TILE_CAP, slack);
+                    // O degradê é relativo ao ladrilho: resolve uma vez
+                    // (todos têm o mesmo tamanho).
+                    let Some(first) = tiles.first() else {
+                        continue;
+                    };
+                    let Some(gr) = resolve_gradient(g, Rect::new(0.0, 0.0, first.w, first.h))
+                    else {
+                        continue;
+                    };
+                    let gr = Arc::new(gr);
+                    for t in tiles {
+                        out.push((
+                            DisplayItem::Gradient {
+                                rect: t,
+                                clip,
+                                radii: cradii,
+                                gradient: gr.clone(),
+                                alpha: 1.0,
+                            },
+                            pos_tag,
+                        ));
+                    }
+                }
+                BgImage::Url(u) => {
+                    if let Some(pic) = self.images.get(&**u) {
+                        let nat = Some((pic.width, pic.height));
+                        for dest in bg_tiles_in(nat, area, clip, size, pos, rep, BG_TILE_CAP, slack)
+                        {
+                            out.push((
+                                DisplayItem::Image {
+                                    rect: dest,
+                                    clip,
+                                    radii: cradii,
+                                    image: pic.image.clone(),
+                                    alpha: 1.0,
+                                },
+                                pos_tag,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `background-clip: text`: o fundo de `s` sobre `rect` numa camada
+    /// mascarada pelos glifos `texts`. Devolve os itens (na camada nova,
+    /// filha da atual).
+    fn clip_text_bg(
+        &mut self,
+        s: &ComputedStyle,
+        rect: Rect,
+        texts: Vec<DisplayItem>,
+        key: Key,
+    ) -> Vec<It> {
+        if texts.is_empty() {
+            return Vec::new();
+        }
+        let radii = s.radii(rect.w, rect.h);
+        let bg = self.bg_items(s, rect, radii);
+        if bg.is_empty() {
+            return Vec::new();
+        }
+        let mut l = Layer::new(rect);
+        l.mask = Some(Box::new(Mask {
+            layers: vec![MaskLayer {
+                image: MaskImage::Items(texts),
+                tiles: Vec::new(),
+                clip: rect,
+                composite: MaskComposite::default(),
+                luminance: false,
+            }],
+        }));
+        let outer = self.layer;
+        let id = self.open_layer(l);
+        self.layer = outer;
+        let (alpha, fixed) = (self.alpha, self.fixed_mode);
+        bg.into_iter()
+            .map(|(mut d, tag)| {
+                d.fade(alpha);
+                It {
+                    key,
+                    clip: None,
+                    fixed,
+                    layer: id,
+                    d,
+                    tag: tag.map(|(n, p)| (n, p, alpha.min(1.0))),
+                }
+            })
+            .collect()
+    }
+
     fn box_items(&self, s: &ComputedStyle, rect: Rect, key: Key) -> Vec<It> {
         let mut out = Vec::new();
         if !s.visible || rect.w <= 0.0 || rect.h <= 0.0 {
             return out;
         }
         let radii = s.radii(rect.w, rect.h);
-        let round = !radii.is_zero();
         let (alpha, fixed, layer) = (self.alpha, self.fixed_mode, self.layer);
         let mut add_tagged = |mut d: DisplayItem, tag: Option<(NodeId, TagProp)>| {
             d.fade(alpha);
@@ -1779,84 +2463,25 @@ impl<'a> Lay<'a> {
             });
         };
         let (outer_sh, inset_sh) = shadow_items(s, rect, radii);
-        outer_sh.into_iter().for_each(|d| add_tagged(d, None));
-        let bg_tag = tag_of(s, TagProp::Background);
-        if !s.background.is_transparent() || bg_tag.is_some() {
-            add_tagged(
-                if round {
-                    DisplayItem::RoundRect {
-                        rect,
-                        radii,
-                        color: s.background,
-                    }
-                } else {
-                    DisplayItem::Rect {
-                        rect,
-                        color: s.background,
-                    }
-                },
-                bg_tag,
-            );
-        }
-        if let Some(layers) = &s.bg_layers {
-            let (size, pos, rep) = (s.bg_size, s.bg_position, s.bg_repeat);
-            let pos_tag = tag_of(s, TagProp::BgPosition);
-            let slack = pos_tag.is_some();
-            for layer in layers.iter().rev() {
-                match layer {
-                    BgImage::Gradient(g) => {
-                        let tiles = bg_tiles(None, rect, size, pos, rep, BG_TILE_CAP, slack);
-                        // O degradê é relativo ao ladrilho: resolve uma vez
-                        // (todos têm o mesmo tamanho).
-                        let Some(first) = tiles.first() else {
-                            continue;
-                        };
-                        let Some(gr) = resolve_gradient(g, Rect::new(0.0, 0.0, first.w, first.h))
-                        else {
-                            continue;
-                        };
-                        let gr = Arc::new(gr);
-                        for t in tiles {
-                            add_tagged(
-                                DisplayItem::Gradient {
-                                    rect: t,
-                                    clip: rect,
-                                    radii,
-                                    gradient: gr.clone(),
-                                    alpha: 1.0,
-                                },
-                                pos_tag,
-                            );
-                        }
-                    }
-                    BgImage::Url(u) => {
-                        if let Some(pic) = self.images.get(&**u) {
-                            let nat = Some((pic.width, pic.height));
-                            for dest in bg_tiles(nat, rect, size, pos, rep, BG_TILE_CAP, slack) {
-                                add_tagged(
-                                    DisplayItem::Image {
-                                        rect: dest,
-                                        clip: rect,
-                                        radii,
-                                        image: pic.image.clone(),
-                                        alpha: 1.0,
-                                    },
-                                    pos_tag,
-                                );
-                            }
-                        }
-                    }
-                }
+        outer_sh.into_iter().for_each(|(d, tag)| add_tagged(d, tag));
+        // `background-clip: text`: o fundo vai numa camada mascarada pelo
+        // texto (ver `clip_text_bg`), não aqui.
+        if !s.bg_clip_text() {
+            for (d, tag) in self.bg_items(s, rect, radii) {
+                add_tagged(d, tag);
             }
         }
-        for d in inset_sh {
-            add_tagged(d, None);
+        for (d, tag) in inset_sh {
+            add_tagged(d, tag);
         }
         if s.has_border() {
             add_tagged(
                 border_item(rect, radii, s.border_width, s.border_colors()),
                 tag_of(s, TagProp::Border),
             );
+        }
+        if let Some(d) = outline_item(s, rect, radii) {
+            add_tagged(d, None);
         }
         out
     }
@@ -2029,18 +2654,43 @@ impl<'a> Lay<'a> {
         if !s.visible {
             return;
         }
-        let font = s.font();
-        let w = self.m.advance(&text, &font);
         let (base, _) = self.line_box(s);
+        // `list-style-image`: a imagem no lugar do marcador.
+        if let Some(pic) = s
+            .inh()
+            .list_style_image
+            .as_deref()
+            .and_then(|u| self.images.get(u))
+        {
+            let (w, h) = (pic.width, pic.height);
+            let r = Rect::new(cx - w - s.font_size * 0.5, cy + base - h, w, h);
+            self.push(DisplayItem::Image {
+                rect: r,
+                clip: r,
+                radii: Radii::default(),
+                image: pic.image.clone(),
+                alpha: 1.0,
+            });
+            return;
+        }
+        // `::marker` muda cor e fonte do marcador.
+        let ms = s.pseudo(rush_style::PseudoElement::Marker).unwrap_or(s);
+        let font = ms.font();
+        let w = self.m.advance(&text, &font);
+        let x = if s.inh().list_inside {
+            cx
+        } else {
+            cx - w - font.size * 0.5
+        };
         self.push_tagged(
             DisplayItem::Text {
-                x: cx - w - font.size * 0.5,
+                x,
                 baseline: cy + base,
                 text: text.into(),
                 font,
-                color: s.color,
+                color: ms.color,
             },
-            tag_of(s, TagProp::Color),
+            tag_of(s, TagProp::Color).filter(|_| ms.color == s.color),
         );
     }
 
@@ -2210,7 +2860,10 @@ impl<'a> Lay<'a> {
                 let mut link = if &*e.tag == "a" {
                     match e.attr("href") {
                         Some(h) if !h.trim().is_empty() => {
-                            self.hrefs.push(h.trim().into());
+                            let new_tab = e
+                                .attr("target")
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
+                            self.hrefs.push((h.trim().into(), new_tab));
                             self.href_up.push(link);
                             Some((self.hrefs.len() - 1) as u32)
                         }
@@ -2222,7 +2875,7 @@ impl<'a> Lay<'a> {
                 // Caixa pedida pelo motor num elemento inline (`:hover` em
                 // links de texto): uma área por fragmento.
                 if s.anchor {
-                    self.hrefs.push(rush_style::anchor_href(node));
+                    self.hrefs.push((rush_style::anchor_href(node), false));
                     self.href_up.push(link);
                     link = Some((self.hrefs.len() - 1) as u32);
                 }
@@ -2498,104 +3151,390 @@ impl<'a> Lay<'a> {
             TextAlign::Center | TextAlign::BlockCenter => ((w - line_w) / 2.0).max(0.0),
             TextAlign::Right => (w - line_w).max(0.0),
         };
+        let has_bidi = cs.inh().rtl
+            || frags.iter().any(|f| match &f.kind {
+                FragKind::Text { text, s, .. } => {
+                    s.inh().rtl || rush_unicode::bidi::needs_bidi(text)
+                }
+                FragKind::Atomic { .. } => false,
+            });
+        if has_bidi && !frags.is_empty() {
+            self.emit_line_bidi(frags, atomics, cs, x + off, y, baseline, line_h);
+            return line_h;
+        }
         for f in frags {
             let fx = x + off + f.x;
             match &f.kind {
                 FragKind::Text { text, s, link, bg } => {
-                    if s.visible {
-                        let bg_tag = tag_of(s, TagProp::Background);
-                        if *bg && (!s.background.is_transparent() || bg_tag.is_some()) {
-                            self.push_tagged(
-                                DisplayItem::Rect {
-                                    rect: Rect::new(fx, y, f.w, line_h),
-                                    color: s.background,
-                                },
-                                bg_tag,
-                            );
-                        }
-                        let font = s.font();
-                        // `opacity` de elementos inline (sem caixa própria).
-                        let fade = if s.display == Display::Inline {
-                            s.opacity
-                        } else {
-                            1.0
-                        };
-                        if let Some(shadows) = &s.text_shadow {
-                            for sh in shadows.iter().rev() {
-                                self.text_shadow(fx, baseline, text, font, sh, fade);
-                            }
-                        }
-                        let fg_tag = tag_of(s, TagProp::Color);
-                        self.push_tagged(
-                            DisplayItem::Text {
-                                x: fx,
-                                baseline,
-                                text: text.as_str().into(),
-                                font,
-                                color: s.color.fade(fade),
-                            },
-                            fg_tag,
-                        );
-                        if let Some(t) = self.items.last_mut().and_then(|it| it.tag.as_mut()) {
-                            t.2 *= fade.clamp(0.0, 1.0);
-                        }
-                        let thick = (s.font_size / 14.0).max(1.0);
-                        if s.decoration & UNDERLINE != 0 {
-                            let uy = baseline + (s.font_size * 0.12).max(1.0);
-                            self.push_tagged(
-                                DisplayItem::Rect {
-                                    rect: Rect::new(fx, uy, f.w, thick),
-                                    color: s.color,
-                                },
-                                fg_tag,
-                            );
-                        }
-                        if s.decoration & LINE_THROUGH != 0 {
-                            let ly = baseline - s.font_size * 0.3;
-                            self.push_tagged(
-                                DisplayItem::Rect {
-                                    rect: Rect::new(fx, ly, f.w, thick),
-                                    color: s.color,
-                                },
-                                fg_tag,
-                            );
-                        }
-                    }
-                    if let Some(l) = link {
-                        self.push_links(*l, Rect::new(fx, y, f.w, line_h));
-                    }
+                    self.emit_text_frag(fx, y, f.w, baseline, line_h, text, s, *link, *bg);
                 }
                 FragKind::Atomic { idx, link } => {
-                    let a = atomics[*idx];
-                    let (dx, dy) = (fx, baseline - a.h);
-                    self.shift(a.from, Some(a.to), dx, dy);
-                    if let Some(l) = link {
-                        self.push_links(*l, Rect::new(dx, dy, a.w, a.h));
-                    }
+                    self.emit_atomic_frag(fx, baseline, atomics[*idx], *link);
                 }
             }
         }
         line_h
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_text_frag(
+        &mut self,
+        fx: f32,
+        y: f32,
+        w: f32,
+        baseline: f32,
+        line_h: f32,
+        text: &str,
+        s: &'a ComputedStyle,
+        link: Option<u32>,
+        bg: bool,
+    ) {
+        if s.visible {
+            let bg_tag = tag_of(s, TagProp::Background);
+            if bg && (!s.background.is_transparent() || bg_tag.is_some()) {
+                self.push_tagged(
+                    DisplayItem::Rect {
+                        rect: Rect::new(fx, y, w, line_h),
+                        color: s.background,
+                    },
+                    bg_tag,
+                );
+            }
+            let font = s.font();
+            // `opacity` de elementos inline (sem caixa própria).
+            let fade = if s.display == Display::Inline {
+                s.opacity
+            } else {
+                1.0
+            };
+            if let Some(shadows) = &s.text_shadow {
+                for sh in shadows.iter().rev() {
+                    self.text_shadow(fx, baseline, text, font, sh, fade);
+                }
+            }
+            let fg_tag = tag_of(s, TagProp::Color);
+            if s.bg_clip_text() && s.display == Display::Inline {
+                // Fundo recortado pelos glifos deste pedaço.
+                let glyphs = DisplayItem::Text {
+                    x: fx,
+                    baseline,
+                    text: text.into(),
+                    font,
+                    color: Color::BLACK,
+                };
+                let key = self.key;
+                let area = Rect::new(fx, y, w, line_h);
+                let items = self.clip_text_bg(s, area, vec![glyphs], key);
+                self.items.extend(items);
+            }
+            self.push_tagged(
+                DisplayItem::Text {
+                    x: fx,
+                    baseline,
+                    text: text.into(),
+                    font,
+                    color: s.color.fade(fade),
+                },
+                fg_tag,
+            );
+            if let Some(t) = self.items.last_mut().and_then(|it| it.tag.as_mut()) {
+                t.2 *= fade.clamp(0.0, 1.0);
+            }
+            let thick = (s.font_size / 14.0).max(1.0);
+            if s.decoration & UNDERLINE != 0 {
+                let uy = baseline + (s.font_size * 0.12).max(1.0);
+                self.push_tagged(
+                    DisplayItem::Rect {
+                        rect: Rect::new(fx, uy, w, thick),
+                        color: s.color,
+                    },
+                    fg_tag,
+                );
+            }
+            if s.decoration & LINE_THROUGH != 0 {
+                let ly = baseline - s.font_size * 0.3;
+                self.push_tagged(
+                    DisplayItem::Rect {
+                        rect: Rect::new(fx, ly, w, thick),
+                        color: s.color,
+                    },
+                    fg_tag,
+                );
+            }
+        }
+        if let Some(l) = link {
+            self.push_links(l, Rect::new(fx, y, w, line_h));
+        }
+    }
+
+    fn emit_atomic_frag(&mut self, fx: f32, baseline: f32, a: Atomic, link: Option<u32>) {
+        let (dx, dy) = (fx, baseline - a.h);
+        self.shift(a.from, Some(a.to), dx, dy);
+        if let Some(l) = link {
+            self.push_links(l, Rect::new(dx, dy, a.w, a.h));
+        }
+    }
+
+    /// Reordenação bidirecional (UAX #9) de uma linha e emissão visual da
+    /// esquerda para a direita.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_line_bidi(
+        &mut self,
+        frags: &[Frag<'a>],
+        atomics: &[Atomic],
+        cs: &ComputedStyle,
+        x0: f32,
+        y: f32,
+        baseline: f32,
+        line_h: f32,
+    ) {
+        #[derive(Clone, Copy)]
+        enum BItem<'a> {
+            Char {
+                ch: char,
+                s: &'a ComputedStyle,
+                link: Option<u32>,
+                bg: bool,
+            },
+            Gap {
+                w: f32,
+            },
+            Atomic {
+                idx: usize,
+                w: f32,
+                link: Option<u32>,
+            },
+        }
+
+        let mut items: Vec<BItem<'a>> = Vec::new();
+        let mut chars: Vec<char> = Vec::new();
+        let mut cur_x = 0.0f32;
+        for f in frags {
+            if f.x > cur_x + 0.01 {
+                items.push(BItem::Gap { w: f.x - cur_x });
+                chars.push(' ');
+            }
+            match &f.kind {
+                FragKind::Text { text, s, link, bg } => {
+                    for ch in text.chars() {
+                        items.push(BItem::Char {
+                            ch,
+                            s,
+                            link: *link,
+                            bg: *bg,
+                        });
+                        chars.push(ch);
+                    }
+                }
+                FragKind::Atomic { idx, link } => {
+                    items.push(BItem::Atomic {
+                        idx: *idx,
+                        w: atomics[*idx].w,
+                        link: *link,
+                    });
+                    chars.push('\u{FFFC}');
+                }
+            }
+            cur_x = f.x + f.w;
+        }
+        if chars.is_empty() {
+            return;
+        }
+        let line_str: String = chars.iter().collect();
+        let cls = rush_unicode::bidi::classes(&line_str);
+        let base = if cs.inh().rtl { Some(1) } else { Some(0) };
+        let para = rush_unicode::bidi::resolve(&chars, &cls, base);
+        let levels = rush_unicode::bidi::line_levels(&cls, &para, 0..chars.len());
+        let vruns = rush_unicode::bidi::visual_runs(&levels);
+
+        let is_bidi_ctrl = |c: char| {
+            matches!(
+                c,
+                '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        };
+
+        let mut vx = x0;
+        for (rs, re, level) in vruns {
+            if level % 2 == 0 {
+                // Trecho LTR: agrupa caracteres contíguos do mesmo estilo.
+                let mut i = rs;
+                while i < re {
+                    match items[i] {
+                        BItem::Gap { w } => {
+                            vx += w;
+                            i += 1;
+                        }
+                        BItem::Atomic { idx, w, link } => {
+                            self.emit_atomic_frag(vx, baseline, atomics[idx], link);
+                            vx += w;
+                            i += 1;
+                        }
+                        BItem::Char { ch, s, link, bg } => {
+                            let mut txt = String::new();
+                            if !is_bidi_ctrl(ch) {
+                                txt.push(ch);
+                            }
+                            let mut j = i + 1;
+                            while j < re {
+                                match items[j] {
+                                    BItem::Char {
+                                        ch: c2,
+                                        s: s2,
+                                        link: l2,
+                                        bg: b2,
+                                    } if std::ptr::eq(s2, s) && l2 == link && b2 == bg => {
+                                        if !is_bidi_ctrl(c2) {
+                                            txt.push(c2);
+                                        }
+                                        j += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if !txt.is_empty() {
+                                let w = self.m.advance(&txt, &s.font());
+                                self.emit_text_frag(vx, y, w, baseline, line_h, &txt, s, link, bg);
+                                vx += w;
+                            }
+                            i = j;
+                        }
+                    }
+                }
+            } else {
+                // Trecho RTL: agrupa palavras do mesmo script RTL em ordem lógica
+                // (para o `rush-text` moldar e espelhar a palavra), e emite as
+                // unidades da direita para a esquerda visualmente.
+                enum Unit<'a> {
+                    Gap(f32),
+                    Atomic(usize, f32, Option<u32>),
+                    Text {
+                        txt: String,
+                        s: &'a ComputedStyle,
+                        link: Option<u32>,
+                        bg: bool,
+                    },
+                }
+                let mut units: Vec<Unit<'a>> = Vec::new();
+                let mut i = rs;
+                while i < re {
+                    match items[i] {
+                        BItem::Gap { w } => {
+                            units.push(Unit::Gap(w));
+                            i += 1;
+                        }
+                        BItem::Atomic { idx, w, link } => {
+                            units.push(Unit::Atomic(idx, w, link));
+                            i += 1;
+                        }
+                        BItem::Char { ch, s, link, bg } => {
+                            if is_bidi_ctrl(ch) {
+                                i += 1;
+                                continue;
+                            }
+                            if ch.is_whitespace() {
+                                units.push(Unit::Text {
+                                    txt: ch.to_string(),
+                                    s,
+                                    link,
+                                    bg,
+                                });
+                                i += 1;
+                                continue;
+                            }
+                            let sc = rush_unicode::script(ch);
+                            if !sc.is_rtl() {
+                                let mch = rush_unicode::mirror(ch).unwrap_or(ch);
+                                units.push(Unit::Text {
+                                    txt: mch.to_string(),
+                                    s,
+                                    link,
+                                    bg,
+                                });
+                                i += 1;
+                                continue;
+                            }
+                            let mut txt = String::new();
+                            txt.push(ch);
+                            let mut j = i + 1;
+                            while j < re {
+                                match items[j] {
+                                    BItem::Char {
+                                        ch: c2,
+                                        s: s2,
+                                        link: l2,
+                                        bg: b2,
+                                    } if std::ptr::eq(s2, s)
+                                        && l2 == link
+                                        && b2 == bg
+                                        && !c2.is_whitespace() =>
+                                    {
+                                        if is_bidi_ctrl(c2) {
+                                            j += 1;
+                                            continue;
+                                        }
+                                        let sc2 = rush_unicode::script(c2);
+                                        let same_or_mark = sc2 == sc
+                                            || (sc2.is_neutral()
+                                                && matches!(
+                                                    rush_unicode::general_category(c2),
+                                                    rush_unicode::GeneralCategory::Mn
+                                                        | rush_unicode::GeneralCategory::Mc
+                                                ));
+                                        if !same_or_mark {
+                                            break;
+                                        }
+                                        txt.push(c2);
+                                        j += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            units.push(Unit::Text { txt, s, link, bg });
+                            i = j;
+                        }
+                    }
+                }
+                for u in units.into_iter().rev() {
+                    match u {
+                        Unit::Gap(w) => vx += w,
+                        Unit::Atomic(idx, w, link) => {
+                            self.emit_atomic_frag(vx, baseline, atomics[idx], link);
+                            vx += w;
+                        }
+                        Unit::Text { txt, s, link, bg } => {
+                            let w = self.m.advance(&txt, &s.font());
+                            self.emit_text_frag(vx, y, w, baseline, line_h, &txt, s, link, bg);
+                            vx += w;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Áreas de um fragmento inline: o link mais interno e as caixas pedidas
     /// pelo motor de todos os elementos inline que o contêm (de fora para
     /// dentro: `link_at` acha o mais interno).
     fn push_links(&mut self, l: u32, rect: Rect) {
-        let mut chain: Vec<Box<str>> = Vec::new();
+        let mut chain: Vec<(Box<str>, bool)> = Vec::new();
         let mut real = false;
         let mut cur = Some(l);
         while let Some(i) = cur {
-            let h = &self.hrefs[i as usize];
+            let (h, new_tab) = &self.hrefs[i as usize];
             let anchor = rush_style::anchor_node(h).is_some();
             if anchor || !real {
-                chain.push(h.clone());
+                chain.push((h.clone(), *new_tab));
                 real |= !anchor;
             }
             cur = self.href_up[i as usize];
         }
-        for href in chain.into_iter().rev() {
-            self.links.push(LinkArea { rect, href });
+        for (href, new_tab) in chain.into_iter().rev() {
+            self.links.push(LinkArea {
+                rect,
+                href,
+                new_tab,
+            });
         }
     }
 
@@ -2658,7 +3597,7 @@ impl<'a> Lay<'a> {
     fn is_replaced(&self, node: NodeId) -> bool {
         matches!(
             self.doc.tag(node),
-            Some("img" | "svg" | "video" | "iframe" | "canvas" | "embed" | "object")
+            Some("img" | "svg" | "video" | "audio" | "iframe" | "canvas" | "embed" | "object")
         )
     }
 
@@ -2711,6 +3650,7 @@ impl<'a> Lay<'a> {
                     _ => (w, h, ratio),
                 }
             }
+            "audio" => (Some(w.unwrap_or(300.0)), Some(h.unwrap_or(40.0)), None),
             _ => (
                 Some(w.unwrap_or(300.0)),
                 Some(h.unwrap_or(150.0)),
@@ -2805,35 +3745,83 @@ impl<'a> Lay<'a> {
         };
         match &*e.tag {
             "img" => {
-                let Some(pic) = img_key(e).and_then(|k| self.images.get(k)) else {
-                    return;
-                };
-                let (iw, ih) = (pic.width.max(1e-3), pic.height.max(1e-3));
-                let dest = match s.object_fit {
-                    ObjectFit::Fill => content,
-                    fit => {
-                        let k = match fit {
-                            ObjectFit::Cover => (content.w / iw).max(content.h / ih),
-                            ObjectFit::Contain => (content.w / iw).min(content.h / ih),
-                            _ => 1.0,
-                        };
-                        let (w, h) = (iw * k, ih * k);
-                        Rect::new(
-                            content.x + (content.w - w) / 2.0,
-                            content.y + (content.h - h) / 2.0,
-                            w,
-                            h,
-                        )
-                    }
-                };
-                let image = pic.image.clone();
-                self.push(DisplayItem::Image {
-                    rect: dest,
-                    clip: content,
+                if let Some(pic) = img_key(e).and_then(|k| self.images.get(k)) {
+                    self.paint_fit_image(pic, s, content, radii);
+                }
+            }
+            "video" => {
+                self.push(DisplayItem::RoundRect {
+                    rect: content,
                     radii,
-                    image,
-                    alpha: 1.0,
+                    color: Color::rgb(18, 18, 22),
                 });
+                let poster = e
+                    .attr("poster")
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .and_then(|k| self.images.get(k));
+                if let Some(pic) = poster {
+                    self.paint_fit_image(pic, s, content, radii);
+                }
+                if e.attr("controls").is_some() {
+                    self.paint_media_controls(node, content, true);
+                } else if poster.is_none() {
+                    let d = content.w.min(content.h).clamp(16.0, 44.0);
+                    let cx = content.x + content.w / 2.0;
+                    let cy = content.y + content.h / 2.0;
+                    self.push(DisplayItem::RoundRect {
+                        rect: Rect::new(cx - d / 2.0, cy - d / 2.0, d, d),
+                        radii: Radii::uniform(d / 2.0),
+                        color: Color::rgba(0, 0, 0, 150),
+                    });
+                    let tw = (d * 0.36).max(6.0);
+                    for col in 0..=tw as i32 {
+                        let frac = col as f32 / tw;
+                        let half = (tw * 0.58 * (1.0 - frac)).max(1.0);
+                        self.push(DisplayItem::Rect {
+                            rect: Rect::new(
+                                cx - tw * 0.35 + col as f32,
+                                cy - half,
+                                1.5,
+                                half * 2.0,
+                            ),
+                            color: Color::WHITE,
+                        });
+                    }
+                }
+            }
+            "audio" => {
+                if e.attr("controls").is_some() {
+                    self.paint_media_controls(node, content, false);
+                }
+            }
+            "iframe" => {
+                if let Some(sub) = self.frames.and_then(|f| f.get(&node)) {
+                    let mark = self.mark();
+                    let ctx = rush_style::StyleContext {
+                        viewport_w: content.w,
+                        viewport_h: content.h,
+                        dark: false,
+                    };
+                    let sub_styles = rush_style::compute_styles(&sub.doc, &sub.sheets, &ctx);
+                    let sub_tree = layout_with(
+                        &sub.doc,
+                        &sub_styles,
+                        content.w,
+                        content.h,
+                        self.m,
+                        &sub.images,
+                    );
+                    self.push(DisplayItem::Rect {
+                        rect: content,
+                        color: sub_tree.background,
+                    });
+                    for mut it in sub_tree.items.into_iter().chain(sub_tree.fixed) {
+                        it.translate(content.x, content.y);
+                        self.push(it);
+                    }
+                    self.clip_since(mark, content);
+                }
             }
             "svg" => {
                 // Rasterizado a 2x para ficar nítido em telas de alta densidade.
@@ -2856,11 +3844,27 @@ impl<'a> Lay<'a> {
                 self.stats
                     .svg_us
                     .set(self.stats.svg_us.get() + t.elapsed().as_micros() as u32);
+                self.push_tagged(
+                    DisplayItem::Image {
+                        rect: content,
+                        clip: content,
+                        radii,
+                        image,
+                        alpha: 1.0,
+                    },
+                    tag_of(s, TagProp::Svg(node)),
+                );
+            }
+            "canvas" => {
+                let key = format!("__canvas:{}", node.0);
+                let Some(pic) = self.images.get(key.as_str()) else {
+                    return;
+                };
                 self.push(DisplayItem::Image {
                     rect: content,
                     clip: content,
                     radii,
-                    image,
+                    image: pic.image.clone(),
                     alpha: 1.0,
                 });
             }
@@ -2868,43 +3872,101 @@ impl<'a> Lay<'a> {
         }
     }
 
-    /// Controles de formulário desenhados de forma estática (ainda sem interação).
-    fn control(&mut self, node: NodeId, e: &ElementData, s: &ComputedStyle) -> Option<Atomic> {
-        let from = self.mark();
+    fn paint_fit_image(
+        &mut self,
+        pic: &Picture,
+        s: &ComputedStyle,
+        content: Rect,
+        radii: Radii,
+    ) {
+        let (iw, ih) = (pic.width.max(1e-3), pic.height.max(1e-3));
+        let dest = match s.object_fit {
+            ObjectFit::Fill => content,
+            fit => {
+                let k = match fit {
+                    ObjectFit::Cover => (content.w / iw).max(content.h / ih),
+                    ObjectFit::Contain => (content.w / iw).min(content.h / ih),
+                    _ => 1.0,
+                };
+                let (w, h) = (iw * k, ih * k);
+                Rect::new(
+                    content.x + (content.w - w) / 2.0,
+                    content.y + (content.h - h) / 2.0,
+                    w,
+                    h,
+                )
+            }
+        };
+        self.push(DisplayItem::Image {
+            rect: dest,
+            clip: content,
+            radii,
+            image: pic.image.clone(),
+            alpha: 1.0,
+        });
+    }
+
+    /// O que um controle de formulário mostra (texto, largura intrínseca do
+    /// conteúdo, linhas e o desenho nativo). `None`: não aparece.
+    fn control_info(&self, node: NodeId, e: &ElementData, s: &ComputedStyle) -> Option<Control> {
         let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
         let font = s.font();
         let char_w = self.m.advance("0", &font);
-        let mut placeholder = false;
-        let (label, content_w, rows): (String, f32, f32) = match &*e.tag {
+        let native = !s.ext().appearance_none;
+        let mut c = Control {
+            node,
+            label: String::new(),
+            content_w: 0.0,
+            rows: 1.0,
+            placeholder: false,
+            kind: CtlKind::Text,
+        };
+        match &*e.tag {
             "input" => match ty.as_str() {
                 "hidden" | "image" | "file" => return None,
                 "checkbox" | "radio" => {
-                    let size = 13.0;
-                    let rect = Rect::new(1.0, 1.0, size, size);
-                    let radius = if ty == "radio" { size / 2.0 } else { 3.0 };
-                    self.push(DisplayItem::RoundRect {
-                        rect,
-                        radii: Radii::uniform(radius),
-                        color: Color::rgb(0x76, 0x76, 0x80),
-                    });
-                    self.push(DisplayItem::RoundRect {
-                        rect: rect.inset(1.0),
-                        radii: Radii::uniform(radius - 1.0),
-                        color: Color::WHITE,
-                    });
-                    if e.attr("checked").is_some() {
-                        self.push(DisplayItem::RoundRect {
-                            rect: rect.inset(3.0),
-                            radii: Radii::uniform((radius - 3.0).max(1.0)),
-                            color: Color::rgb(0x25, 0x63, 0xeb),
-                        });
-                    }
-                    return Some(Atomic {
-                        w: size + 4.0,
-                        h: size + 2.0,
-                        from,
-                        to: self.mark(),
-                    });
+                    let checked = e.attr("checked").is_some();
+                    c.kind = if native {
+                        CtlKind::Check {
+                            radio: ty == "radio",
+                            checked,
+                        }
+                    } else {
+                        CtlKind::Plain
+                    };
+                    c.content_w = if native { 13.0 } else { 0.0 };
+                }
+                "range" => {
+                    let num = |n: &str, d: f32| {
+                        e.attr(n)
+                            .and_then(|v| v.trim().parse::<f32>().ok())
+                            .unwrap_or(d)
+                    };
+                    let (lo, hi) = (num("min", 0.0), num("max", 100.0));
+                    let v = num("value", (lo + hi) / 2.0);
+                    let frac = if hi > lo {
+                        ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    c.kind = if native {
+                        CtlKind::Range { frac }
+                    } else {
+                        CtlKind::Plain
+                    };
+                    c.content_w = 129.0;
+                }
+                "color" => {
+                    c.kind = CtlKind::Swatch(
+                        e.attr("value")
+                            .and_then(|v| {
+                                let h = v.trim().strip_prefix('#')?;
+                                let n = u32::from_str_radix(h, 16).ok().filter(|_| h.len() == 6)?;
+                                Some(Color::rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
+                            })
+                            .unwrap_or(Color::BLACK),
+                    );
+                    c.content_w = 44.0;
                 }
                 "submit" | "button" | "reset" => {
                     let default = match ty.as_str() {
@@ -2912,16 +3974,16 @@ impl<'a> Lay<'a> {
                         "reset" => "Redefinir",
                         _ => "",
                     };
-                    let v = e.attr("value").unwrap_or(default).to_string();
-                    let w = self.m.advance(&v, &font);
-                    (v, w, 1.0)
+                    c.label = e.attr("value").unwrap_or(default).to_string();
+                    c.content_w = self.m.advance(&c.label, &font);
+                    c.kind = CtlKind::Button;
                 }
                 _ => {
-                    let v = match e.attr("value").filter(|v| !v.is_empty()) {
+                    c.label = match e.attr("value").filter(|v| !v.is_empty()) {
                         Some(v) if ty == "password" => "•".repeat(v.chars().count()),
                         Some(v) => v.to_string(),
                         None => {
-                            placeholder = true;
+                            c.placeholder = true;
                             e.attr("placeholder").unwrap_or("").to_string()
                         }
                     };
@@ -2929,7 +3991,7 @@ impl<'a> Lay<'a> {
                         .attr("size")
                         .and_then(|v| v.parse::<f32>().ok())
                         .unwrap_or(20.0);
-                    (v, size * char_w, 1.0)
+                    c.content_w = size * char_w;
                 }
             },
             "textarea" => {
@@ -2937,13 +3999,20 @@ impl<'a> Lay<'a> {
                     .attr("cols")
                     .and_then(|v| v.parse::<f32>().ok())
                     .unwrap_or(20.0);
-                let rows = e
+                c.rows = e
                     .attr("rows")
                     .and_then(|v| v.parse::<f32>().ok())
                     .unwrap_or(2.0);
-                let text = self.doc.text_content(node);
-                let first = text.lines().next().unwrap_or("").to_string();
-                (first, cols * char_w, rows)
+                let text = e
+                    .attr("value")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.doc.text_content(node));
+                c.label = text.lines().next().unwrap_or("").to_string();
+                if c.label.is_empty() {
+                    c.placeholder = true;
+                    c.label = e.attr("placeholder").unwrap_or("").to_string();
+                }
+                c.content_w = cols * char_w;
             }
             _ => {
                 // select: opção marcada ou a primeira.
@@ -2960,34 +4029,238 @@ impl<'a> Lay<'a> {
                             .is_some_and(|el| el.attr("selected").is_some())
                     })
                     .or(opts.first().copied());
-                let label = chosen
+                c.label = chosen
                     .map(|o| doc.text_content(o).trim().to_string())
                     .unwrap_or_default();
                 let widest = opts
                     .iter()
                     .map(|&o| self.m.advance(doc.text_content(o).trim(), &font))
                     .fold(0.0f32, f32::max);
-                (format!("{label}  ▾"), widest + char_w * 3.0, 1.0)
+                // Espaço da seta (como no Chrome: ~20px à direita).
+                c.content_w = widest + if native { 20.0 } else { 0.0 };
+                c.kind = if native { CtlKind::Select } else { CtlKind::Text };
             }
-        };
-        let hz = self.horizontal(s, content_w);
+        }
+        Some(c)
+    }
+
+    /// Desenha o conteúdo de um controle (texto, marca, trilho...) na
+    /// content box `content`.
+    fn control_paint(&mut self, c: &Control, s: &ComputedStyle, content: Rect, centered: bool) {
+        let accent = s.inh().accent_color.unwrap_or(Color::rgb(0x00, 0x75, 0xff));
+        let font = s.font();
+        match c.kind {
+            CtlKind::Check { radio, checked } => {
+                let size = content.w.min(content.h).max(0.0);
+                let r = Rect::new(
+                    content.x + (content.w - size) / 2.0,
+                    content.y + (content.h - size) / 2.0,
+                    size,
+                    size,
+                );
+                let radius = if radio { size / 2.0 } else { 2.0 };
+                let edge = if checked {
+                    accent
+                } else {
+                    Color::rgb(0x76, 0x76, 0x76)
+                };
+                self.push(DisplayItem::RoundRect {
+                    rect: r,
+                    radii: Radii::uniform(radius),
+                    color: edge,
+                });
+                let fill = if checked && !radio { accent } else { Color::WHITE };
+                self.push(DisplayItem::RoundRect {
+                    rect: r.inset(1.0),
+                    radii: Radii::uniform((radius - 1.0).max(0.0)),
+                    color: fill,
+                });
+                if checked && radio {
+                    let k = size * 0.27;
+                    self.push(DisplayItem::RoundRect {
+                        rect: r.inset(size / 2.0 - k),
+                        radii: Radii::uniform(k),
+                        color: accent,
+                    });
+                } else if checked {
+                    // Marca de seleção: dois traços brancos.
+                    let u = size / 13.0;
+                    let pts = [(3.0, 6.5), (5.5, 9.0), (10.0, 4.0)];
+                    for w in pts.windows(2) {
+                        let (a, b) = (w[0], w[1]);
+                        let steps = 8;
+                        for i in 0..=steps {
+                            let t = i as f32 / steps as f32;
+                            let (px, py) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                            self.push(DisplayItem::RoundRect {
+                                rect: Rect::new(
+                                    r.x + (px - 0.9) * u,
+                                    r.y + (py - 0.9) * u,
+                                    1.8 * u,
+                                    1.8 * u,
+                                ),
+                                radii: Radii::uniform(0.9 * u),
+                                color: Color::WHITE,
+                            });
+                        }
+                    }
+                }
+            }
+            CtlKind::Range { frac } => {
+                let th = 16.0f32.min(content.h);
+                let cy = content.y + content.h / 2.0;
+                let track = Rect::new(content.x, cy - 2.0, content.w, 4.0);
+                self.push(DisplayItem::RoundRect {
+                    rect: track,
+                    radii: Radii::uniform(2.0),
+                    color: Color::rgb(0xb2, 0xb2, 0xb2),
+                });
+                self.push(DisplayItem::RoundRect {
+                    rect: track.inset(1.0),
+                    radii: Radii::uniform(1.0),
+                    color: Color::rgb(0xef, 0xef, 0xef),
+                });
+                let tx = content.x + (content.w - th) * frac;
+                self.push(DisplayItem::RoundRect {
+                    rect: Rect::new(content.x, cy - 2.0, tx - content.x + th / 2.0, 4.0),
+                    radii: Radii::uniform(2.0),
+                    color: accent,
+                });
+                self.push(DisplayItem::RoundRect {
+                    rect: Rect::new(tx, cy - th / 2.0, th, th),
+                    radii: Radii::uniform(th / 2.0),
+                    color: accent,
+                });
+            }
+            CtlKind::Swatch(col) => {
+                let r = content.inset(2.0);
+                self.push(DisplayItem::Rect {
+                    rect: r,
+                    color: Color::rgb(0x76, 0x76, 0x76),
+                });
+                self.push(DisplayItem::Rect {
+                    rect: r.inset(1.0),
+                    color: col,
+                });
+            }
+            CtlKind::Plain => {}
+            CtlKind::Text | CtlKind::Button | CtlKind::Select => {
+                if c.kind == CtlKind::Select {
+                    // Seta do Chrome: um "v" fino à direita.
+                    let col = s.color;
+                    let (ax, ay) = (content.right() - 11.0, content.y + content.h / 2.0 - 2.0);
+                    for i in 0..=8 {
+                        let f = i as f32;
+                        self.push(DisplayItem::Rect {
+                            rect: Rect::new(ax + f, ay + f.min(8.0 - f) * 0.6, 1.3, 1.3),
+                            color: col,
+                        });
+                    }
+                }
+                let (base, lh) = self.line_box(s);
+                let has_caret = if c.kind == CtlKind::Text {
+                    rush_style::caret().filter(|(n, _)| *n == c.node)
+                } else {
+                    None
+                };
+                let ty = if centered && c.rows <= 1.0 {
+                    content.y + (content.h - lh) / 2.0
+                } else {
+                    content.y
+                };
+                let tw = if c.label.is_empty() {
+                    0.0
+                } else {
+                    self.m.advance(&c.label, &font)
+                };
+                let tx = match (c.kind, s.text_align) {
+                    (CtlKind::Button, _) | (_, TextAlign::Center) => {
+                        content.x + (content.w - tw) / 2.0
+                    }
+                    (_, TextAlign::Right) => content.right() - tw,
+                    _ => content.x,
+                };
+                if !c.label.is_empty() {
+                    let color = if c.placeholder {
+                        s.pseudo(rush_style::PseudoElement::Placeholder)
+                            .map_or(Color::rgb(0x75, 0x75, 0x75), |p| p.color)
+                    } else {
+                        s.color
+                    };
+                    self.push_tagged(
+                        DisplayItem::Text {
+                            x: tx,
+                            baseline: ty + base,
+                            text: c.label.clone().into(),
+                            font,
+                            color,
+                        },
+                        tag_of(s, TagProp::Color).filter(|_| !c.placeholder),
+                    );
+                }
+                if let Some((_, pos)) = has_caret {
+                    let prefix_w = if c.placeholder || pos == 0 {
+                        0.0
+                    } else {
+                        let prefix: String = c.label.chars().take(pos).collect();
+                        self.m.advance(&prefix, &font)
+                    };
+                    let caret_x = (tx + prefix_w).clamp(content.x, content.right().max(content.x));
+                    let caret_color = s.inh().caret_color.unwrap_or(s.color);
+                    self.push(DisplayItem::Rect {
+                        rect: Rect::new(caret_x, ty + 1.0, 1.5, (lh - 2.0).max(10.0)),
+                        color: caret_color,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Controles de formulário inline (ainda sem interação): caixa no
+    /// tamanho intrínseco e o desenho nativo dentro.
+    fn control(&mut self, node: NodeId, e: &ElementData, s: &ComputedStyle) -> Option<Atomic> {
+        let from = self.mark();
+        let c = self.control_info(node, e, s)?;
+        if let CtlKind::Check { .. } = c.kind {
+            let size = match (s.width, s.height) {
+                (Len::Px(w), _) => w,
+                (_, Len::Px(h)) => h,
+                _ => 13.0,
+            };
+            let content = Rect::new(0.0, 0.0, size, size);
+            self.control_paint(&c, s, content, true);
+            return Some(Atomic {
+                w: size,
+                h: size,
+                from,
+                to: self.mark(),
+            });
+        }
+        let hz = self.horizontal(s, c.content_w);
         let inner_w = match s.width {
             Len::Px(_) => hz.w,
-            _ => content_w,
+            _ => c.content_w,
         };
         let lh = self.line_h(s);
         let pt = s.padding[TOP].or_zero(0.0);
         let pb = s.padding[BOTTOM].or_zero(0.0);
         let bt = s.border_width[TOP];
         let bb = s.border_width[BOTTOM];
+        let inner_h = match s.height {
+            Len::Px(h) if s.border_box => (h - bt - bb - pt - pb).max(0.0),
+            Len::Px(h) => h,
+            _ if matches!(c.kind, CtlKind::Range { .. }) => 16.0,
+            _ if c.kind == CtlKind::Plain => 0.0,
+            _ => lh * c.rows,
+        };
         let w = hz.bl + hz.pl + inner_w + hz.pr + hz.br;
-        let h = bt + pt + lh * rows + pb + bb;
+        let h = bt + pt + inner_h + pb + bb;
         let rect = Rect::new(0.0, 0.0, w, h);
         let radii = s.radii(w, h);
         let round = !radii.is_zero();
         let (outer_sh, inset_sh) = shadow_items(s, rect, radii);
-        for d in outer_sh {
-            self.push(d);
+        for (d, tag) in outer_sh {
+            self.push_tagged(d, tag);
         }
         let bg_tag = tag_of(s, TagProp::Background);
         if !s.background.is_transparent() || bg_tag.is_some() {
@@ -3007,8 +4280,8 @@ impl<'a> Lay<'a> {
                 bg_tag,
             );
         }
-        for d in inset_sh {
-            self.push(d);
+        for (d, tag) in inset_sh {
+            self.push_tagged(d, tag);
         }
         if s.has_border() {
             self.push_tagged(
@@ -3016,29 +4289,11 @@ impl<'a> Lay<'a> {
                 tag_of(s, TagProp::Border),
             );
         }
-        if !label.is_empty() {
-            let (base, _) = self.line_box(s);
-            let color = if placeholder {
-                Color::rgb(0x75, 0x75, 0x80)
-            } else {
-                s.color
-            };
-            let tx = if &*e.tag == "input" && matches!(ty.as_str(), "submit" | "button" | "reset") {
-                (w - self.m.advance(&label, &font)) / 2.0
-            } else {
-                hz.bl + hz.pl
-            };
-            self.push_tagged(
-                DisplayItem::Text {
-                    x: tx,
-                    baseline: bt + pt + base,
-                    text: label.into(),
-                    font,
-                    color,
-                },
-                tag_of(s, TagProp::Color).filter(|_| !placeholder),
-            );
+        if let Some(d) = outline_item(s, rect, radii) {
+            self.push(d);
         }
+        let content = Rect::new(hz.bl + hz.pl, bt + pt, inner_w, inner_h);
+        self.control_paint(&c, s, content, true);
         Some(Atomic {
             w,
             h,
@@ -3047,9 +4302,7 @@ impl<'a> Lay<'a> {
         })
     }
 
-    // ------------------------------------------------------- intrinsic size
-
-    /// Largura max-content aproximada (margin box) de um nó.
+    /// Largura max-content (sem quebras opcionais), com cache.
     fn max_content(&self, node: NodeId) -> f32 {
         if let Some(v) = self.max_cache.borrow().get(&node) {
             return *v;
@@ -3120,6 +4373,14 @@ impl<'a> Lay<'a> {
                         w = w.min(if s.border_box { mx } else { mx + bp });
                     }
                     return margins + w;
+                }
+                if matches!(&*e.tag, "input" | "textarea" | "select") {
+                    if min && matches!(s.width, Len::Pct(_) | Len::Calc(..)) {
+                        return margins + bp;
+                    }
+                    return margins
+                        + bp
+                        + self.control_info(node, e, s).map_or(0.0, |c| c.content_w);
                 }
                 if self.is_replaced(node) {
                     if min && matches!(s.width, Len::Pct(_) | Len::Calc(..)) {
@@ -3956,37 +5217,125 @@ impl<'a> Lay<'a> {
         let n = tracks.len().max(1);
         let cg = s.col_gap;
 
-        // Posicionamento automático por linhas.
-        let mut cells: Vec<(usize, usize, usize)> = Vec::with_capacity(items.len());
-        let (mut r, mut c) = (0usize, 0usize);
-        for it in &items {
-            let gp = it.s.map(|cs| cs.grid_col).unwrap_or_default();
-            let line = |v: i16| -> Option<usize> {
-                match v {
-                    0 => None,
-                    v if v > 0 => Some((v as usize - 1).min(n)),
-                    v => Some((n as i32 + 1 + v as i32).clamp(0, n as i32) as usize),
-                }
-            };
-            let start = line(gp.start);
-            let end = line(gp.end);
-            let span = match (start, end) {
-                (Some(a), Some(b)) if b > a => b - a,
-                _ => gp.span.max(1) as usize,
+        // Posicionamento explícito (`grid-area`/`grid-row`/`grid-column`) e automático.
+        let line_col = |v: i16| -> Option<usize> {
+            match v {
+                0 => None,
+                v if v > 0 => Some((v as usize - 1).min(n)),
+                v => Some((n as i32 + 1 + v as i32).clamp(0, n as i32) as usize),
             }
-            .clamp(1, n);
-            if let Some(st) = start {
-                let st = st.min(n - span);
+        };
+        let line_row = |v: i16| -> Option<usize> {
+            if v > 0 {
+                Some((v as usize - 1).min(1024))
+            } else {
+                None
+            }
+        };
+        struct PendingCell {
+            r_start: Option<usize>,
+            r_span: usize,
+            c_start: Option<usize>,
+            c_span: usize,
+        }
+        let specs: Vec<PendingCell> = items
+            .iter()
+            .map(|it| {
+                let gcol = it.s.map(|cs| cs.grid_col).unwrap_or_default();
+                let grow = it.s.map(|cs| cs.grid_row).unwrap_or_default();
+                let c_start = line_col(gcol.start);
+                let c_end = line_col(gcol.end);
+                let c_span = match (c_start, c_end) {
+                    (Some(a), Some(b)) if b > a => b - a,
+                    _ => gcol.span.max(1) as usize,
+                }
+                .clamp(1, n);
+                let r_start = line_row(grow.start);
+                let r_end = line_row(grow.end);
+                let r_span = match (r_start, r_end) {
+                    (Some(a), Some(b)) if b > a => b - a,
+                    _ => grow.span.max(1) as usize,
+                }
+                .clamp(1, 1024);
+                PendingCell {
+                    r_start,
+                    r_span,
+                    c_start,
+                    c_span,
+                }
+            })
+            .collect();
+
+        let mut cells: Vec<(usize, usize, usize)> = vec![(0, 0, 1); items.len()];
+        let mut occupied: Vec<Vec<bool>> = Vec::new();
+        let is_free = |occ: &[Vec<bool>], r: usize, rs: usize, c: usize, cs: usize| -> bool {
+            for rr in r..r + rs {
+                if let Some(row_occ) = occ.get(rr) {
+                    for cc in c..c + cs {
+                        if row_occ.get(cc).copied().unwrap_or(false) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        let mark_occ = |occ: &mut Vec<Vec<bool>>, r: usize, rs: usize, c: usize, cs: usize| {
+            if occ.len() < r + rs {
+                occ.resize_with(r + rs, || vec![false; n]);
+            }
+            for row_occ in &mut occ[r..r + rs] {
+                for cell in &mut row_occ[c..(c + cs).min(n)] {
+                    *cell = true;
+                }
+            }
+        };
+
+        // Passada 1: itens com linha explícita (ex.: `grid-area: 1/1` ou `grid-row: 2`).
+        for (idx, sp) in specs.iter().enumerate() {
+            let Some(row) = sp.r_start else { continue };
+            let col = if let Some(st) = sp.c_start {
+                st.min(n - sp.c_span)
+            } else {
+                (0..=n - sp.c_span)
+                    .find(|&c| is_free(&occupied, row, sp.r_span, c, sp.c_span))
+                    .unwrap_or(0)
+            };
+            cells[idx] = (row, col, sp.c_span);
+            mark_occ(&mut occupied, row, sp.r_span, col, sp.c_span);
+        }
+
+        // Passada 2: itens com linha automática.
+        let (mut r, mut c) = (0usize, 0usize);
+        for (idx, sp) in specs.iter().enumerate() {
+            if sp.r_start.is_some() {
+                continue;
+            }
+            let col = if let Some(st) = sp.c_start {
+                let st = st.min(n - sp.c_span);
                 if st < c {
                     r += 1;
                 }
-                c = st;
-            } else if c + span > n {
-                r += 1;
-                c = 0;
-            }
-            cells.push((r, c, span));
-            c += span;
+                while !is_free(&occupied, r, sp.r_span, st, sp.c_span) {
+                    r += 1;
+                }
+                st
+            } else {
+                loop {
+                    if c + sp.c_span > n {
+                        r += 1;
+                        c = 0;
+                        continue;
+                    }
+                    if is_free(&occupied, r, sp.r_span, c, sp.c_span) {
+                        break c;
+                    }
+                    c += 1;
+                }
+            };
+            cells[idx] = (r, col, sp.c_span);
+            mark_occ(&mut occupied, r, sp.r_span, col, sp.c_span);
+            c = col + sp.c_span;
             if c >= n {
                 r += 1;
                 c = 0;
@@ -4043,17 +5392,18 @@ impl<'a> Lay<'a> {
 
         // Linhas da grade.
         let mut cy = y;
-        let mut i = 0;
-        let rows = cells.last().map_or(0, |c| c.0 + 1);
+        let rows = cells.iter().map(|c| c.0 + 1).max().unwrap_or(0);
         for row in 0..rows {
             let mut placed = Vec::new();
             let mut aligns = Vec::new();
-            while i < items.len() && cells[i].0 == row {
-                let (_, col, span) = cells[i];
-                let it = &items[i];
+            for (idx, it) in items.iter().enumerate() {
+                if cells[idx].0 != row {
+                    continue;
+                }
+                let (_, col, span) = cells[idx];
                 let cw = size[col..col + span].iter().sum::<f32>() + cg * (span - 1) as f32;
                 let ix0 = x + col_x[col];
-                let (m, bw, align, h_auto) = match it.s {
+                let (m, bw, ox, align, h_auto) = match it.s {
                     Some(cs) => {
                         let m = [
                             cs.margin[TOP].or_zero(cw),
@@ -4061,22 +5411,76 @@ impl<'a> Lay<'a> {
                             cs.margin[BOTTOM].or_zero(cw),
                             cs.margin[LEFT].or_zero(cw),
                         ];
-                        let bw = if matches!(cs.width, Len::Auto) {
-                            cw - m[LEFT] - m[RIGHT]
+                        let (al, ar) = (cs.margin[LEFT].is_auto(), cs.margin[RIGHT].is_auto());
+                        let justify = cs.justify_self.unwrap_or(s.justify_items);
+                        let bp = cs.border_width[LEFT]
+                            + cs.border_width[RIGHT]
+                            + cs.padding[LEFT].or_zero(cw)
+                            + cs.padding[RIGHT].or_zero(cw);
+                        let to_b = |v: f32| if cs.border_box { v.max(bp) } else { v + bp };
+                        let room = (cw - m[LEFT] - m[RIGHT]).max(0.0);
+                        let mut bw = match cs.width {
+                            Len::Auto if justify == Align::Stretch && !al && !ar => room,
+                            Len::Auto | Len::Fit => {
+                                let c = if self.is_replaced(it.node) {
+                                    self.replaced_size(it.node, cs, cw, None, Force::default()).0
+                                        + bp
+                                } else {
+                                    self.max_content(it.node) - m[LEFT] - m[RIGHT]
+                                };
+                                c.min(room)
+                            }
+                            l => l.resolve(cw).map_or(room, to_b),
+                        };
+                        if let Some(mx) = cs.max_width.resolve(cw) {
+                            bw = bw.min(to_b(mx));
+                        }
+                        if let Some(mn) = cs.min_width.resolve(cw) {
+                            bw = bw.max(to_b(mn));
+                        }
+                        let bw = bw.max(0.0);
+                        let free = room - bw;
+                        let ox = if al && ar {
+                            free / 2.0
+                        } else if al {
+                            free
+                        } else if ar {
+                            0.0
                         } else {
-                            let hz = self.horizontal(cs, cw);
-                            hz.w + hz.bp()
+                            match justify {
+                                Align::Center => free / 2.0,
+                                Align::End => free,
+                                _ => 0.0,
+                            }
                         };
                         (
                             m,
-                            bw.max(0.0),
+                            bw,
+                            ox,
                             cs.align_self.unwrap_or(s.align_items),
                             cs.height.is_auto() && cs.aspect_ratio.is_none(),
                         )
                     }
-                    None => ([0.0; 4], cw, s.align_items, true),
+                    None => {
+                        let bw = if s.justify_items == Align::Stretch {
+                            cw
+                        } else {
+                            it.run
+                                .iter()
+                                .map(|&n| self.max_content(n))
+                                .sum::<f32>()
+                                .min(cw)
+                        };
+                        let free = cw - bw;
+                        let ox = match s.justify_items {
+                            Align::Center => free / 2.0,
+                            Align::End => free,
+                            _ => 0.0,
+                        };
+                        ([0.0; 4], bw, ox, s.align_items, true)
+                    }
                 };
-                let ix = ix0 + m[LEFT];
+                let ix = ix0 + m[LEFT] + ox;
                 let iy = cy + m[TOP];
                 let from = self.mark();
                 let h = self.place_item(it, node, s, ix, iy, bw, cw, None);
@@ -4093,7 +5497,6 @@ impl<'a> Lay<'a> {
                     forced: false,
                 });
                 aligns.push((m, align, h_auto));
-                i += 1;
             }
             let row_h = placed
                 .iter()
@@ -4362,7 +5765,7 @@ fn add_text<'a>(
                     if !first {
                         lines.space(s, &font);
                     }
-                    lines.word(word, s, &font, link, bg, wraps);
+                    add_word_unicode(lines, word, s, &font, link, bg, wraps);
                     first = false;
                 }
                 if seg.ends_with(|c: char| c.is_ascii_whitespace()) && !seg.is_empty() {
@@ -4389,7 +5792,7 @@ fn add_text<'a>(
                 for ch in line.chars() {
                     if ch == ' ' {
                         if !word.is_empty() {
-                            lines.word(&word, s, &font, link, bg, true);
+                            add_word_unicode(lines, &word, s, &font, link, bg, true);
                             word.clear();
                         }
                         lines.add_space_force(s, &font);
@@ -4398,9 +5801,338 @@ fn add_text<'a>(
                     }
                 }
                 if !word.is_empty() {
-                    lines.word(&word, s, &font, link, bg, true);
+                    add_word_unicode(lines, &word, s, &font, link, bg, true);
                 }
             }
+        }
+    }
+}
+
+/// Passa uma palavra para [`Lines`] dividindo nas oportunidades Unicode
+/// (UAX #14) conforme `word-break` e `line-break`.
+fn add_word_unicode<'a>(
+    lines: &mut Lines<'a>,
+    chunk: &str,
+    s: &'a ComputedStyle,
+    font: &FontSpec,
+    link: Option<u32>,
+    bg: bool,
+    wraps: bool,
+) {
+    let inh = s.inh();
+    let opts = rush_unicode::linebreak::Options {
+        strictness: match inh.line_break {
+            1 => rush_unicode::linebreak::Strictness::Strict,
+            2 => rush_unicode::linebreak::Strictness::Loose,
+            3 => rush_unicode::linebreak::Strictness::Anywhere,
+            _ => rush_unicode::linebreak::Strictness::Normal,
+        },
+        word_break: match inh.word_break {
+            1 => rush_unicode::linebreak::WordBreak::BreakAll,
+            2 => rush_unicode::linebreak::WordBreak::KeepAll,
+            _ => rush_unicode::linebreak::WordBreak::Normal,
+        },
+        css: true,
+    };
+    if wraps && inh.line_break == 3 {
+        let mut start = 0usize;
+        let mut prev_ok = false;
+        for (idx, ch) in chunk.char_indices() {
+            let is_mark = matches!(
+                rush_unicode::general_category(ch),
+                rush_unicode::GeneralCategory::Mn | rush_unicode::GeneralCategory::Mc
+            );
+            if prev_ok && !is_mark && idx > start {
+                lines.word(&chunk[start..idx], s, font, link, bg, true);
+                start = idx;
+            }
+            prev_ok = true;
+        }
+        if start < chunk.len() {
+            lines.word(&chunk[start..], s, font, link, bg, true);
+        }
+        return;
+    }
+    if !wraps
+        || (opts.word_break == rush_unicode::linebreak::WordBreak::Normal
+            && chunk.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        lines.word(chunk, s, font, link, bg, wraps);
+        return;
+    }
+    let chars: Vec<char> = chunk.chars().collect();
+    if chars.len() <= 1 {
+        lines.word(chunk, s, font, link, bg, wraps);
+        return;
+    }
+    let b = rush_unicode::linebreak::breaks(&chars, &opts);
+    let mut byte_offs: Vec<usize> = chunk.char_indices().map(|(i, _)| i).collect();
+    byte_offs.push(chunk.len());
+    let mut start = 0usize;
+    for i in 1..chars.len() {
+        match b[i] {
+            rush_unicode::linebreak::Break::None => {}
+            rush_unicode::linebreak::Break::Allowed => {
+                let piece = &chunk[byte_offs[start]..byte_offs[i]];
+                lines.word(piece, s, font, link, bg, true);
+                start = i;
+            }
+            rush_unicode::linebreak::Break::Mandatory => {
+                let piece = &chunk[byte_offs[start]..byte_offs[i]];
+                if !piece.is_empty() {
+                    lines.word(piece, s, font, link, bg, true);
+                }
+                lines.newline();
+                start = i;
+            }
+        }
+    }
+    if start < chars.len() {
+        lines.word(&chunk[byte_offs[start]..], s, font, link, bg, true);
+    }
+}
+
+/// Estado visual de um elemento `<audio>`/`<video>` sincronizado pelo `rush-webapi`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaUiState {
+    pub current_time: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub muted: bool,
+}
+
+impl Default for MediaUiState {
+    fn default() -> Self {
+        Self {
+            current_time: 0.0,
+            duration: f64::NAN,
+            paused: true,
+            muted: false,
+        }
+    }
+}
+
+thread_local! {
+    static MEDIA_UI_STATE: RefCell<HashMap<NodeId, MediaUiState>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Atualiza (ou remove, se `None`) o estado visual de um elemento de mídia.
+pub fn set_media_ui_state(node: NodeId, state: Option<MediaUiState>) {
+    MEDIA_UI_STATE.with(|m| {
+        let mut map = m.borrow_mut();
+        match state {
+            Some(st) => {
+                map.insert(node, st);
+            }
+            None => {
+                map.remove(&node);
+            }
+        }
+    });
+}
+
+fn media_ui_state(node: NodeId) -> MediaUiState {
+    MEDIA_UI_STATE.with(|m| m.borrow().get(&node).copied().unwrap_or_default())
+}
+
+/// Geometria da barra de controles nativa de `<audio controls>` e `<video controls>`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaControlsLayout {
+    pub bar: Rect,
+    pub play_btn: Rect,
+    pub track: Rect,
+    pub mute_btn: Rect,
+    pub time_x: f32,
+    pub time_y: f32,
+    pub show_time: bool,
+}
+
+/// Calcula os retângulos dos botões e da barra de progresso para hit-testing e pintura.
+pub fn media_controls_layout(content: Rect, is_video: bool) -> MediaControlsLayout {
+    let bar_h = if is_video {
+        content.h.min(40.0)
+    } else {
+        content.h
+    };
+    let bar = if is_video {
+        Rect::new(content.x, content.bottom() - bar_h, content.w, bar_h)
+    } else {
+        content
+    };
+    let btn_h = 28.0f32.min(bar.h);
+    let btn_y = bar.y + (bar.h - btn_h) * 0.5;
+    let play_btn = Rect::new(bar.x + 4.0, btn_y, 28.0f32.min(bar.w), btn_h);
+    let mute_w = 28.0f32.min(bar.w);
+    let mute_x = (bar.right() - mute_w - 4.0).max(play_btn.right() + 2.0);
+    let mute_btn = Rect::new(mute_x, btn_y, mute_w, btn_h);
+    let show_time = bar.w >= 180.0;
+    let time_w = if show_time { 76.0 } else { 0.0 };
+    let time_x = play_btn.right() + 6.0;
+    let time_y = bar.y + (bar.h - 12.0) * 0.5;
+    let track_x0 = if show_time {
+        time_x + time_w + 6.0
+    } else {
+        play_btn.right() + 6.0
+    };
+    let track_x1 = (mute_btn.x - 8.0).max(track_x0);
+    let track = Rect::new(
+        track_x0,
+        bar.y + (bar.h - 6.0) * 0.5,
+        (track_x1 - track_x0).max(0.0),
+        6.0,
+    );
+    MediaControlsLayout {
+        bar,
+        play_btn,
+        track,
+        mute_btn,
+        time_x,
+        time_y,
+        show_time,
+    }
+}
+
+fn format_mm_ss(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "--:--".into();
+    }
+    let total = secs.floor() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    format!("{m:02}:{s:02}")
+}
+
+impl<'a> Lay<'a> {
+    fn paint_media_controls(&mut self, node: NodeId, content: Rect, is_video: bool) {
+        let st = media_ui_state(node);
+        let lay = media_controls_layout(content, is_video);
+        if lay.bar.w < 4.0 || lay.bar.h < 4.0 {
+            return;
+        }
+        let bar_radii = if is_video {
+            Radii::ZERO
+        } else {
+            Radii::uniform(6.0)
+        };
+        self.push(DisplayItem::RoundRect {
+            rect: lay.bar,
+            radii: bar_radii,
+            color: Color::rgba(24, 26, 32, if is_video { 215 } else { 245 }),
+        });
+
+        // Botão Play / Pause.
+        let pcx = lay.play_btn.x + lay.play_btn.w * 0.5;
+        let pcy = lay.play_btn.y + lay.play_btn.h * 0.5;
+        if st.paused {
+            let tw = 9.0f32.min(lay.play_btn.w * 0.45);
+            for col in 0..=tw as i32 {
+                let frac = col as f32 / tw.max(1.0);
+                let half = (tw * 0.6 * (1.0 - frac)).max(1.0);
+                self.push(DisplayItem::Rect {
+                    rect: Rect::new(
+                        pcx - tw * 0.35 + col as f32,
+                        pcy - half,
+                        1.5,
+                        half * 2.0,
+                    ),
+                    color: Color::WHITE,
+                });
+            }
+        } else {
+            let bar_h = 12.0f32.min(lay.play_btn.h * 0.6);
+            self.push(DisplayItem::Rect {
+                rect: Rect::new(pcx - 4.5, pcy - bar_h * 0.5, 3.0, bar_h),
+                color: Color::WHITE,
+            });
+            self.push(DisplayItem::Rect {
+                rect: Rect::new(pcx + 1.5, pcy - bar_h * 0.5, 3.0, bar_h),
+                color: Color::WHITE,
+            });
+        }
+
+        // Texto mm:ss / mm:ss.
+        if lay.show_time {
+            let label = format!(
+                "{} / {}",
+                format_mm_ss(st.current_time),
+                format_mm_ss(st.duration)
+            );
+            let mut font = FontSpec::new(11.0);
+            font.mono = true;
+            self.push(DisplayItem::Text {
+                x: lay.time_x,
+                baseline: lay.time_y + 10.0,
+                text: label.into(),
+                font,
+                color: Color::rgb(230, 234, 240),
+            });
+        }
+
+        // Barra de progresso / scrub.
+        if lay.track.w >= 8.0 {
+            self.push(DisplayItem::RoundRect {
+                rect: lay.track,
+                radii: Radii::uniform(3.0),
+                color: Color::rgba(255, 255, 255, 65),
+            });
+            let frac = if st.duration.is_finite() && st.duration > 0.0 {
+                (st.current_time / st.duration).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let fill_w = lay.track.w * frac;
+            if fill_w > 0.5 {
+                self.push(DisplayItem::RoundRect {
+                    rect: Rect::new(lay.track.x, lay.track.y, fill_w, lay.track.h),
+                    radii: Radii::uniform(3.0),
+                    color: Color::rgb(74, 158, 255),
+                });
+            }
+            let thumb_r = 5.0;
+            let tx = lay.track.x + fill_w - thumb_r;
+            let ty = lay.track.y + lay.track.h * 0.5 - thumb_r;
+            self.push(DisplayItem::RoundRect {
+                rect: Rect::new(tx, ty, thumb_r * 2.0, thumb_r * 2.0),
+                radii: Radii::uniform(thumb_r),
+                color: Color::WHITE,
+            });
+        }
+
+        // Botão Mute / Unmute.
+        let mcx = lay.mute_btn.x + lay.mute_btn.w * 0.5;
+        let mcy = lay.mute_btn.y + lay.mute_btn.h * 0.5;
+        let sp_col = if st.muted {
+            Color::rgb(155, 160, 170)
+        } else {
+            Color::WHITE
+        };
+        self.push(DisplayItem::Rect {
+            rect: Rect::new(mcx - 6.0, mcy - 3.0, 4.0, 6.0),
+            color: sp_col,
+        });
+        self.push(DisplayItem::Rect {
+            rect: Rect::new(mcx - 2.0, mcy - 5.5, 3.0, 11.0),
+            color: sp_col,
+        });
+        if st.muted {
+            self.push(DisplayItem::Rect {
+                rect: Rect::new(mcx + 3.0, mcy - 3.0, 5.0, 2.0),
+                color: Color::rgb(235, 95, 95),
+            });
+            self.push(DisplayItem::Rect {
+                rect: Rect::new(mcx + 3.0, mcy + 1.0, 5.0, 2.0),
+                color: Color::rgb(235, 95, 95),
+            });
+        } else {
+            self.push(DisplayItem::Rect {
+                rect: Rect::new(mcx + 3.0, mcy - 4.0, 2.0, 8.0),
+                color: sp_col,
+            });
+            self.push(DisplayItem::Rect {
+                rect: Rect::new(mcx + 6.0, mcy - 6.0, 2.0, 12.0),
+                color: sp_col,
+            });
         }
     }
 }

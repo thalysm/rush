@@ -14,7 +14,7 @@ pub(crate) fn init(rt: &mut Runtime) {
     constant(rt, g, "Infinity", Value::Number(f64::INFINITY));
     method(rt, g, "isNaN", is_nan, 1);
     method(rt, g, "isFinite", is_finite, 1);
-    method(rt, g, "eval", eval, 1);
+    rt.realm.eval_fn = Some(method(rt, g, "eval", eval, 1));
     method(rt, g, "encodeURIComponent", encode_uri_component, 1);
     method(rt, g, "encodeURI", encode_uri, 1);
     method(rt, g, "decodeURIComponent", decode_uri_component, 1);
@@ -88,8 +88,8 @@ fn is_finite(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     Ok(Value::Bool(rt.to_number(arg(args, 0))?.is_finite()))
 }
 
-/// `eval` indireto: roda no escopo global.
-// TODO: eval direto (escopo local) não é suportado; vira indireto.
+/// `eval` indireto: roda no escopo global. O `eval` direto (escopo do
+/// chamador) é tratado pela VM em `Op::DirectEval`.
 fn eval(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let Value::String(s) = arg(args, 0) else {
         return Ok(arg(args, 0));

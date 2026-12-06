@@ -157,7 +157,7 @@ fn clone_value(rt: &mut Runtime, v: Value, memo: &mut HashMap<ObjRef, ObjRef>) -
         }
         K::Array | K::Plain => {
             let c = if matches!(k, K::Array) {
-                let n = rt.heap.obj(o).elements.len();
+                let n = rt.heap.obj(o).elements().len();
                 rt.alloc_array(Vec::with_capacity(n))
             } else {
                 let op = rt.realm.object_proto;

@@ -152,18 +152,19 @@ fn take_eval_state(rt: &mut Runtime) -> Option<(ObjRef, usize, Vec<u32>)> {
     let Value::Object(d) = rt.callee_data() else {
         return None;
     };
-    let el = &rt.heap.obj(d).elements;
-    let Some(Value::Object(cap)) = el.first().copied() else {
+    let el = rt.heap.obj(d).elements();
+    let Some(Value::Object(cap)) = el.get(0) else {
         return None;
     };
     let i = match el.get(1) {
-        Some(Value::Number(n)) => *n as usize,
+        Some(Value::Number(n)) => n as usize,
         _ => return None,
     };
-    let order = el[2..]
+    let order = el
         .iter()
+        .skip(2)
         .map(|v| match v {
-            Value::Number(n) => *n as u32,
+            Value::Number(n) => n as u32,
             _ => 0,
         })
         .collect();
@@ -325,7 +326,7 @@ impl Runtime {
         };
         let env = self
             .heap
-            .alloc_env(None, vec![Value::Undefined; size as usize]);
+.alloc_env(None, size as usize);
         self.modules.list[id as usize].env = Some(env);
         // Prólogo: funções içadas e TDZ, até o `InitialYield(2)`.
         let co = self.run_module_code(code, env)?;
@@ -430,7 +431,7 @@ impl Runtime {
             return Value::Object(ns);
         }
         let mut o = Object::new(None, ObjKind::Namespace(id));
-        o.extensible = false;
+        o.set_extensible(false);
         let ns = self.alloc_obj(o);
         self.modules.list[id as usize].namespace = Some(ns);
         let tk = Key::Sym(self.syms.to_string_tag);
@@ -462,9 +463,7 @@ impl Runtime {
             Cell::Binding(e, slot) => self
                 .heap
                 .env(e)
-                .slots
-                .get(slot as usize)
-                .copied()
+                .get_opt(slot as usize)
                 .unwrap_or(Value::Undefined),
             Cell::Namespace(m) => self.modules.list[m as usize]
                 .namespace

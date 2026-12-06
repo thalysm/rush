@@ -9,9 +9,10 @@ publish.workspace = true
 [dependencies]
 rush-gfx.workspace = true
 rush-dom.workspace = true
+rush-css.workspace = true
 rush-style.workspace = true
 rush-svg.workspace = true
+rush-unicode.workspace = true
 
 [dev-dependencies]
 rush-html.workspace = true
-rush-css.workspace = true

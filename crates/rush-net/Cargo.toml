@@ -1,6 +1,6 @@
 [package]
 name = "rush-net"
-description = "Adaptador de rede do Rush: HTTP(S) com o TLS do sistema operacional, file:// e resolução de URLs"
+description = "Adaptador de rede do Rush: HTTP/1.1, HTTP/2 e WebSocket com o TLS do sistema operacional, file:// e resolução de URLs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 rush-engine.workspace = true
-ureq.workspace = true
+native-tls.workspace = true
+brotli-decompressor.workspace = true
 url.workspace = true
 flate2.workspace = true

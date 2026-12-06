@@ -56,8 +56,95 @@ pub enum Pseudo {
     Where(Vec<Selector>),
     /// `:not()` com seletores complexos.
     NotMatches(Vec<Selector>),
-    /// Estados dinâmicos ou pseudo-elementos ainda não suportados: nunca casa.
+    /// `:nth-child(An+B of S)`, `:nth-last-child()`, `:nth-of-type()`,
+    /// `:nth-last-of-type()`.
+    Nth(Box<Nth>),
+    /// `:has()`: algum elemento na relação indicada (descendente, filho,
+    /// irmão seguinte, irmãos seguintes) casa o seletor.
+    Has(Vec<(Combinator, Selector)>),
+    /// `:focus`: o elemento tem o foco (estado informado por quem calcula os
+    /// estilos, como o do hover).
+    Focus,
+    /// `:focus-visible`: foco que deve ser mostrado (teclado, campos de texto).
+    FocusVisible,
+    /// `:focus-within`: o elemento ou um descendente tem o foco.
+    FocusWithin,
+    /// `:checked` (atributo `checked` de checkbox/radio, `selected` de option).
+    Checked,
+    /// `:disabled` / `:enabled` (o booleano é "desabilitado").
+    Disabled(bool),
+    /// `:placeholder-shown`: campo vazio com `placeholder`.
+    PlaceholderShown,
+    /// `:required` / `:optional` (o booleano é "obrigatório").
+    Required(bool),
+    /// `:read-only` / `:read-write` (o booleano é "só leitura").
+    ReadOnly(bool),
+    /// Sempre casa (`:defined`, `:scope` fora de `:has`).
+    Always,
+    /// Estados dinâmicos ainda não suportados: nunca casa.
     Never,
+}
+
+/// Argumentos das pseudo-classes `:nth-*`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Nth {
+    pub a: i32,
+    pub b: i32,
+    /// Conta a partir do fim (`nth-last-*`).
+    pub last: bool,
+    /// Conta só irmãos da mesma tag (`*-of-type`).
+    pub of_type: bool,
+    /// `of S`: conta só irmãos que casam um destes seletores.
+    pub of: Vec<Selector>,
+}
+
+impl Nth {
+    /// A posição `n` (a partir de 1) satisfaz An+B?
+    pub fn hits(&self, n: i32) -> bool {
+        if self.a == 0 {
+            n == self.b
+        } else {
+            let d = n - self.b;
+            d % self.a == 0 && d / self.a >= 0
+        }
+    }
+}
+
+/// Pseudo-elemento no fim de um seletor (`::before`, `::marker`...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PseudoElement {
+    Before,
+    After,
+    Marker,
+    Placeholder,
+    Selection,
+    FirstLine,
+    FirstLetter,
+    Backdrop,
+    FileSelectorButton,
+    /// Outros (`::-webkit-scrollbar`...): reconhecidos, nunca gerados.
+    Other,
+}
+
+impl PseudoElement {
+    fn parse(name: &str) -> PseudoElement {
+        match name.to_ascii_lowercase().as_str() {
+            "before" => PseudoElement::Before,
+            "after" => PseudoElement::After,
+            "marker" => PseudoElement::Marker,
+            "placeholder" | "-webkit-input-placeholder" | "-moz-placeholder" => {
+                PseudoElement::Placeholder
+            }
+            "selection" | "-moz-selection" => PseudoElement::Selection,
+            "first-line" => PseudoElement::FirstLine,
+            "first-letter" => PseudoElement::FirstLetter,
+            "backdrop" => PseudoElement::Backdrop,
+            "file-selector-button" | "-webkit-file-upload-button" => {
+                PseudoElement::FileSelectorButton
+            }
+            _ => PseudoElement::Other,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,6 +154,8 @@ pub struct Compound {
     pub classes: Vec<Box<str>>,
     pub attrs: Vec<AttrSelector>,
     pub pseudos: Vec<Pseudo>,
+    /// Pseudo-elemento (só no último composto de um seletor).
+    pub pseudo_element: Option<PseudoElement>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,12 +170,17 @@ impl Selector {
     pub fn subject(&self) -> &Compound {
         self.compounds.last().expect("seletor vazio")
     }
+
+    /// O pseudo-elemento que o seletor estiliza (`None`: o próprio elemento).
+    pub fn pseudo_element(&self) -> Option<PseudoElement> {
+        self.subject().pseudo_element
+    }
 }
 
 fn spec_of(c: &Compound) -> (u32, u32, u32) {
     let mut a = c.id.is_some() as u32;
     let mut b = (c.classes.len() + c.attrs.len()) as u32;
-    let mut t = c.tag.is_some() as u32;
+    let mut t = c.tag.is_some() as u32 + c.pseudo_element.is_some() as u32;
     for p in &c.pseudos {
         match p {
             Pseudo::Not(list) | Pseudo::Is(list) => {
@@ -102,6 +196,19 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
                 b += (best >> 10) & 1023;
                 t += best & 1023;
             }
+            Pseudo::Has(list) => {
+                let best = list.iter().map(|s| s.1.specificity).max().unwrap_or(0);
+                a += best >> 20;
+                b += (best >> 10) & 1023;
+                t += best & 1023;
+            }
+            Pseudo::Nth(n) => {
+                let best = n.of.iter().map(|s| s.specificity).max().unwrap_or(0);
+                a += best >> 20;
+                b += 1 + ((best >> 10) & 1023);
+                t += best & 1023;
+            }
+            Pseudo::Always => {}
             _ => b += 1,
         }
     }
@@ -188,6 +295,13 @@ pub fn parse_selector(tokens: &[Token]) -> Option<Selector> {
     if compounds.is_empty() || pending.is_some_and(|p| p != Combinator::Descendant) {
         return None;
     }
+    // Pseudo-elemento só no sujeito.
+    if compounds[..compounds.len() - 1]
+        .iter()
+        .any(|c: &Compound| c.pseudo_element.is_some())
+    {
+        return None;
+    }
     let (a, b, c) = compounds
         .iter()
         .map(spec_of)
@@ -235,21 +349,39 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
                 let j = if element { i + 2 } else { i + 1 };
                 match t.get(j) {
                     Some(Token::Ident(n)) => {
-                        c.pseudos.push(if element {
-                            Pseudo::Never
+                        // Formas antigas com um só `:` (`:before`).
+                        let legacy = !element
+                            && matches!(
+                                n.to_ascii_lowercase().as_str(),
+                                "before" | "after" | "first-line" | "first-letter"
+                            );
+                        if element || legacy {
+                            if c.pseudo_element.is_some() {
+                                return None;
+                            }
+                            c.pseudo_element = Some(PseudoElement::parse(n));
+                        } else if c.pseudo_element.is_some() {
+                            // Depois do pseudo-elemento só estados (`::before:hover`).
+                            match simple_pseudo(n) {
+                                p @ (Pseudo::Hover | Pseudo::Focus | Pseudo::FocusVisible) => {
+                                    c.pseudos.push(p)
+                                }
+                                _ => c.pseudos.push(Pseudo::Never),
+                            }
                         } else {
-                            simple_pseudo(n)
-                        });
+                            c.pseudos.push(simple_pseudo(n));
+                        }
                         i = j + 1;
                     }
                     Some(Token::Function(f)) => {
                         let close = matching_paren(t, j + 1)?;
                         let args = &t[j + 1..close];
-                        c.pseudos.push(if element {
-                            Pseudo::Never
+                        if element {
+                            // `::part()`, `::slotted()`, `::highlight()`...
+                            c.pseudo_element = Some(PseudoElement::Other);
                         } else {
-                            func_pseudo(f, args)?
-                        });
+                            c.pseudos.push(func_pseudo(f, args)?);
+                        }
                         i = close + 1;
                     }
                     _ => return None,
@@ -289,7 +421,25 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "root" => Pseudo::Root,
         "empty" => Pseudo::Empty,
         "hover" => Pseudo::Hover,
-        // Formas antigas de pseudo-elemento com um só `:`.
+        "focus" => Pseudo::Focus,
+        "focus-visible" => Pseudo::FocusVisible,
+        "focus-within" => Pseudo::FocusWithin,
+        "checked" => Pseudo::Checked,
+        "disabled" => Pseudo::Disabled(true),
+        "enabled" => Pseudo::Disabled(false),
+        "placeholder-shown" => Pseudo::PlaceholderShown,
+        "required" => Pseudo::Required(true),
+        "optional" => Pseudo::Required(false),
+        "read-only" => Pseudo::ReadOnly(true),
+        "read-write" => Pseudo::ReadOnly(false),
+        "defined" | "scope" => Pseudo::Always,
+        "only-of-type" => Pseudo::Nth(Box::new(Nth {
+            a: 0,
+            b: 0,
+            last: false,
+            of_type: true,
+            of: Vec::new(),
+        })),
         _ => Pseudo::Never,
     }
 }
@@ -326,9 +476,47 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
             Some(c) => Pseudo::Is(c),
             None => Pseudo::Matches(complex(args)?),
         },
-        "nth-child" => {
-            let (a, b) = parse_nth(trim_ws(args))?;
-            Pseudo::NthChild { a, b }
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+            let args = trim_ws(args);
+            // `An+B of S` (só nos `nth-*-child`).
+            let of_at = args
+                .iter()
+                .position(|t| matches!(t, Token::Ident(w) if w.eq_ignore_ascii_case("of")));
+            let (nth, of) = match of_at {
+                Some(k) if !name.ends_with("of-type") => (&args[..k], complex(&args[k + 1..])?),
+                _ => (args, Vec::new()),
+            };
+            let (a, b) = parse_nth(trim_ws(nth))?;
+            if name == "nth-child" && of.is_empty() {
+                Pseudo::NthChild { a, b }
+            } else {
+                Pseudo::Nth(Box::new(Nth {
+                    a,
+                    b,
+                    last: name.starts_with("nth-last"),
+                    of_type: name.ends_with("of-type"),
+                    of,
+                }))
+            }
+        }
+        "has" => {
+            let mut list = Vec::new();
+            for part in split_commas(args) {
+                let part = trim_ws(part);
+                let (comb, rest) = match part.first() {
+                    Some(Token::Delim('>')) => (Combinator::Child, &part[1..]),
+                    Some(Token::Delim('+')) => (Combinator::NextSibling, &part[1..]),
+                    Some(Token::Delim('~')) => (Combinator::SubsequentSibling, &part[1..]),
+                    _ => (Combinator::Descendant, part),
+                };
+                if let Some(s) = parse_selector(rest).filter(|s| s.pseudo_element().is_none()) {
+                    list.push((comb, s));
+                }
+            }
+            if list.is_empty() {
+                return None;
+            }
+            Pseudo::Has(list)
         }
         _ => Pseudo::Never,
     })
@@ -451,7 +639,39 @@ mod tests {
         let list = parse_selector_list(&tokenize("div p, .a  .b , h1::before"));
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].combinators, [Combinator::Descendant]);
-        assert_eq!(list[2].subject().pseudos, [Pseudo::Never]);
+        assert_eq!(list[2].pseudo_element(), Some(PseudoElement::Before));
+        assert_eq!(list[2].specificity, 2, "tag + pseudo-elemento");
+    }
+
+    #[test]
+    fn pseudo_elements_and_new_pseudo_classes() {
+        assert_eq!(sel("p:after").pseudo_element(), Some(PseudoElement::After));
+        assert_eq!(sel("::placeholder").pseudo_element(), Some(PseudoElement::Placeholder));
+        assert_eq!(sel("li::marker").pseudo_element(), Some(PseudoElement::Marker));
+        assert_eq!(sel("*::selection").pseudo_element(), Some(PseudoElement::Selection));
+        assert_eq!(sel("::-webkit-scrollbar").pseudo_element(), Some(PseudoElement::Other));
+        // Pseudo-elemento fora do sujeito: inválido.
+        assert!(parse_selector(&tokenize("p::before span")).is_none());
+        let s = sel("a::before:hover");
+        assert_eq!(s.subject().pseudos, [Pseudo::Hover]);
+        assert_eq!(sel("input:focus-visible").subject().pseudos, [Pseudo::FocusVisible]);
+        let s = sel("div:has(> img, + p)");
+        let Pseudo::Has(list) = &s.subject().pseudos[0] else {
+            panic!("{s:?}");
+        };
+        assert_eq!(list[0].0, Combinator::Child);
+        assert_eq!(list[1].0, Combinator::NextSibling);
+        assert_eq!(s.specificity, 2, "div + o mais específico (img/p)");
+        let s = sel("li:nth-child(2n+1 of .x)");
+        let Pseudo::Nth(n) = &s.subject().pseudos[0] else {
+            panic!("{s:?}");
+        };
+        assert_eq!((n.a, n.b, n.last, n.of_type, n.of.len()), (2, 1, false, false, 1));
+        let s = sel("p:nth-last-of-type(2)");
+        let Pseudo::Nth(n) = &s.subject().pseudos[0] else {
+            panic!("{s:?}");
+        };
+        assert!(n.last && n.of_type && n.hits(2) && !n.hits(1));
     }
 
     #[test]

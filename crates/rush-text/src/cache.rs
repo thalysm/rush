@@ -78,6 +78,8 @@ pub(crate) struct ShapedGlyph {
     pub px: f32,
     /// Posição da caneta desde o início da palavra, sem `letter-spacing`.
     pub x: f32,
+    /// Deslocamento vertical (`GPOS`, positivo para baixo em px).
+    pub y: f32,
     /// Caracteres antes do glifo (cada um soma um `letter-spacing`).
     pub chars_before: u16,
 }

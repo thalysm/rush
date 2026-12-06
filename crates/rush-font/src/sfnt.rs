@@ -84,8 +84,26 @@ pub struct Sfnt<'a> {
 }
 
 impl<'a> Sfnt<'a> {
+    /// Abre a fonte (numa coleção `.ttc`, a primeira face).
     pub fn parse(data: &'a [u8]) -> Result<Self, Error> {
-        let mut r = Reader::new(data);
+        Self::parse_index(data, 0)
+    }
+
+    /// Abre a face `index` de uma coleção `.ttc` (ou a fonte, se não for
+    /// coleção e `index` for 0). Os deslocamentos das tabelas de uma coleção
+    /// são relativos ao arquivo inteiro, então `data` continua sendo ele.
+    pub fn parse_index(data: &'a [u8], index: u32) -> Result<Self, Error> {
+        let start = if be32(data, 0) == Some(TTCF) {
+            if index >= face_count(data) {
+                return Err(Error::Invalid("índice de face da coleção"));
+            }
+            be32(data, 12 + 4 * index as usize).ok_or(Error::Truncated)? as usize
+        } else if index == 0 {
+            0
+        } else {
+            return Err(Error::Invalid("índice de face sem coleção"));
+        };
+        let mut r = Reader::at(data, start);
         let flavor = r.u32()?;
         if !matches!(flavor, 0x0001_0000 | 0x4f54_544f | 0x7472_7565) {
             return Err(Error::Invalid("assinatura sfnt"));
@@ -115,6 +133,17 @@ impl<'a> Sfnt<'a> {
             .iter()
             .find(|t| &t.0 == tag)
             .map(|&(_, o, l)| &self.data[o..o + l])
+    }
+}
+
+const TTCF: u32 = 0x7474_6366;
+
+/// Quantas faces o arquivo tem (1 se não for coleção `.ttc`).
+pub fn face_count(data: &[u8]) -> u32 {
+    if be32(data, 0) == Some(TTCF) {
+        be32(data, 8).unwrap_or(0).min(256)
+    } else {
+        1
     }
 }
 

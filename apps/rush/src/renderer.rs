@@ -1,0 +1,2992 @@
+//! Processo de página (renderer), ADR 0005.
+//!
+//! Roda o documento de uma aba: HTML, CSS, layout, JS, animações, rolagem e
+//! pintura. Não tem rede nem disco: todo pedido vai ao navegador pelo IPC
+//! ([`IpcLoader`]), e o documento chega pronto no `Commit` (quem busca a
+//! navegação é o navegador). Os quadros vão para a superfície de memória
+//! compartilhada que o navegador entrega no `Resize` (ou, sem ela, os
+//! pixels vão na mensagem), com os retângulos que mudaram.
+//!
+//! O mesmo código roda como processo (`rush --renderer`, com sandbox) ou
+//! numa thread do navegador (`--single-process`), sobre um cano em memória.
+//!
+//! Threads: a principal (laço de eventos e tudo do documento), a leitora do
+//! cano (entrega respostas de rede às threads que esperam e o resto ao
+//! laço), a de carregamento de cada navegação e as de busca de fontes e
+//! imagens (que esperam respostas do navegador).
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rush_core::motion::{SCROLL_MS, SCROLL_PAGE_MS};
+use rush_core::{FrameClock, SmoothScroll};
+use rush_engine::{
+    BodySink, Destination, FetchedImage, ImageStore, Live, Page, Request, Resource,
+    ResourceLoader, Response, SocketEvent, SocketHandle, SocketRequest, TextPos, TextRun, Update,
+    WebFont,
+};
+use rush_gfx::{Color, DisplayItem, Rect};
+use rush_ipc::{
+    read_message, write_message, Button, Commit, Cursor, Disposition, FetchResponse, Frame, IRect,
+    InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport, WsEventMsg,
+};
+use rush_paint::Canvas;
+use rush_text::Fonts;
+use rush_webapi::{DomMutation, MediaCmd, Modifiers, PickedFileData};
+
+use crate::convert;
+use crate::js::PageJs;
+use crate::raster::{self, PageRaster};
+use crate::webfonts::{self, Fetch};
+
+// ------------------------------------------------------------ saída
+
+/// Ponta de escrita do cano, dividida entre as threads.
+pub struct Out {
+    w: Mutex<Box<dyn Write + Send>>,
+    broken: AtomicBool,
+}
+
+impl Out {
+    fn new(w: Box<dyn Write + Send>) -> Arc<Out> {
+        Arc::new(Out {
+            w: Mutex::new(w),
+            broken: AtomicBool::new(false),
+        })
+    }
+
+    pub fn send(&self, m: &ToBrowser) -> bool {
+        if self.broken.load(Ordering::Relaxed) {
+            return false;
+        }
+        let frame = m.encode();
+        let ok = match self.w.lock() {
+            Ok(mut w) => write_message(&mut **w, &frame).is_ok(),
+            Err(_) => false,
+        };
+        if !ok {
+            self.broken.store(true, Ordering::Relaxed);
+        }
+        ok
+    }
+}
+
+// ------------------------------------------------- rede pelo navegador
+
+enum Reply {
+    Fetch(Result<FetchResponse, String>),
+    Cookie(Option<String>),
+}
+
+enum StreamEv {
+    Head(FetchResponse),
+    Chunk(Vec<u8>),
+    End(Option<String>),
+}
+
+type WsCb = Box<dyn FnMut(SocketEvent) + Send>;
+
+struct IpcSocketHandle {
+    id: u32,
+    out: Arc<Out>,
+    closed: AtomicBool,
+}
+
+impl SocketHandle for IpcSocketHandle {
+    fn send_text(&self, text: &str) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.out.send(&ToBrowser::WsSend {
+            id: self.id,
+            binary: false,
+            data: text.as_bytes().to_vec(),
+        })
+    }
+
+    fn send_binary(&self, data: &[u8]) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.out.send(&ToBrowser::WsSend {
+            id: self.id,
+            binary: true,
+            data: data.to_vec(),
+        })
+    }
+
+    fn close(&self, code: u16, reason: &str) {
+        if !self.closed.swap(true, Ordering::Relaxed) {
+            self.out.send(&ToBrowser::WsClose {
+                id: self.id,
+                code,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    fn buffered(&self) -> usize {
+        0
+    }
+}
+
+/// Porta de rede do renderer: cada pedido vira uma mensagem `Fetch` e a
+/// thread que pediu espera a resposta (o motor e o JS já chamam a porta de
+/// várias threads). O navegador aplica as regras (CORS, cookies, origem
+/// travada do processo) e pode recusar.
+pub struct IpcLoader {
+    out: Arc<Out>,
+    next: AtomicU32,
+    nav: AtomicU64,
+    waiting: Mutex<HashMap<u32, (u64, mpsc::Sender<Reply>)>>,
+    streams: Mutex<HashMap<u32, (u64, mpsc::Sender<StreamEv>)>>,
+    sockets: Mutex<HashMap<u32, WsCb>>,
+    /// Documento da navegação em curso, entregue pelo navegador.
+    doc: Mutex<Option<Resource>>,
+    closed: AtomicBool,
+}
+
+impl IpcLoader {
+    fn new(out: Arc<Out>) -> Arc<IpcLoader> {
+        Arc::new(IpcLoader {
+            out,
+            next: AtomicU32::new(1),
+            nav: AtomicU64::new(0),
+            waiting: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            sockets: Mutex::new(HashMap::new()),
+            doc: Mutex::new(None),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn set_nav(&self, nav: u64) {
+        self.nav.store(nav, Ordering::SeqCst);
+        if let Ok(mut w) = self.waiting.lock() {
+            w.retain(|_, (n, _)| *n >= nav);
+        }
+        if let Ok(mut s) = self.streams.lock() {
+            s.retain(|_, (n, _)| *n >= nav);
+        }
+        if let Ok(mut ws) = self.sockets.lock() {
+            for (_, mut cb) in ws.drain() {
+                cb(SocketEvent::Closed {
+                    code: 1001,
+                    reason: String::new(),
+                    clean: true,
+                });
+            }
+        }
+    }
+
+    fn call(&self, make: impl FnOnce(u32) -> ToBrowser) -> Option<Reply> {
+        if self.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let nav = self.nav.load(Ordering::Acquire);
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.waiting.lock().ok()?.insert(id, (nav, tx));
+        if !self.out.send(&make(id)) {
+            self.waiting.lock().ok()?.remove(&id);
+            return None;
+        }
+        rx.recv().ok()
+    }
+
+    fn complete(&self, id: u32, reply: Reply) {
+        let entry = self.waiting.lock().ok().and_then(|mut w| w.remove(&id));
+        if let Some((nav, tx)) = entry {
+            if nav >= self.nav.load(Ordering::Acquire) {
+                let _ = tx.send(reply);
+            }
+        }
+    }
+
+    fn stream_event(&self, id: u32, ev: StreamEv) {
+        let done = matches!(ev, StreamEv::End(_));
+        let entry = self.streams.lock().ok().and_then(|mut s| {
+            if done {
+                s.remove(&id)
+            } else {
+                s.get(&id).cloned()
+            }
+        });
+        if let Some((nav, tx)) = entry {
+            if nav >= self.nav.load(Ordering::Acquire) {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+
+    fn ws_event(&self, id: u32, ev: WsEventMsg) {
+        let closed = matches!(ev, WsEventMsg::Closed { .. });
+        let ev = match ev {
+            WsEventMsg::Open {
+                protocol,
+                extensions,
+            } => SocketEvent::Open {
+                protocol,
+                extensions,
+            },
+            WsEventMsg::Text(t) => SocketEvent::Text(t),
+            WsEventMsg::Binary(b) => SocketEvent::Binary(b),
+            WsEventMsg::Error(e) => SocketEvent::Error(e),
+            WsEventMsg::Closed {
+                code,
+                reason,
+                clean,
+            } => SocketEvent::Closed {
+                code,
+                reason,
+                clean,
+            },
+        };
+        if closed {
+            let cb = self.sockets.lock().ok().and_then(|mut s| s.remove(&id));
+            if let Some(mut cb) = cb {
+                cb(ev);
+            }
+        } else if let Ok(mut s) = self.sockets.lock() {
+            if let Some(cb) = s.get_mut(&id) {
+                cb(ev);
+            }
+        }
+    }
+
+    /// O navegador foi embora: solta todas as threads que esperam.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        if let Ok(mut w) = self.waiting.lock() {
+            w.clear();
+        }
+        if let Ok(mut s) = self.streams.lock() {
+            s.clear();
+        }
+        if let Ok(mut ws) = self.sockets.lock() {
+            for (_, mut cb) in ws.drain() {
+                cb(SocketEvent::Closed {
+                    code: 1006,
+                    reason: String::new(),
+                    clean: false,
+                });
+            }
+        }
+    }
+}
+
+impl ResourceLoader for IpcLoader {
+    fn fetch(&self, url: &str) -> Result<Resource, String> {
+        // Só o documento entregue no `Commit`: navegações são do navegador.
+        let mut doc = self.doc.lock().map_err(|_| "carregador envenenado")?;
+        match doc.take() {
+            Some(d) if d.url == url => Ok(d),
+            other => {
+                *doc = other;
+                Err("o processo de página não busca documentos".into())
+            }
+        }
+    }
+
+    fn fetch_subresource(&self, url: &str) -> Result<Resource, String> {
+        self.request(&Request::subresource(url, Destination::Other, None))
+            .map(Response::into_resource)
+    }
+
+    fn request(&self, req: &Request) -> Result<Response, String> {
+        let ipc = convert::request_to_ipc(req);
+        match self.call(|id| ToBrowser::Fetch { id, req: ipc }) {
+            Some(Reply::Fetch(r)) => r.map(convert::response_from_ipc),
+            _ => Err("sem conexão com o navegador".into()),
+        }
+    }
+
+    fn resolve(&self, base: &str, href: &str) -> Option<String> {
+        rush_net::resolve_url(base, href)
+    }
+
+    fn document_cookie(&self, url: &str) -> Option<String> {
+        let url = url.to_string();
+        match self.call(|id| ToBrowser::GetCookie { id, url }) {
+            Some(Reply::Cookie(c)) => c,
+            _ => None,
+        }
+    }
+
+    fn set_document_cookie(&self, url: &str, cookie: &str) -> bool {
+        self.out.send(&ToBrowser::SetCookie {
+            url: url.to_string(),
+            cookie: cookie.chars().take(rush_ipc::MAX_TEXT / 4).collect(),
+        })
+    }
+
+    fn request_streaming(&self, req: &Request, sink: &mut dyn BodySink) -> Result<(), String> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err("sem conexão com o navegador".into());
+        }
+        let nav = self.nav.load(Ordering::Acquire);
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.streams
+            .lock()
+            .map_err(|_| "carregador envenenado")?
+            .insert(id, (nav, tx));
+        let ipc = convert::request_to_ipc(req);
+        if !self.out.send(&ToBrowser::FetchStream { id, req: ipc }) {
+            if let Ok(mut s) = self.streams.lock() {
+                s.remove(&id);
+            }
+            return Err("sem conexão com o navegador".into());
+        }
+        let mut res = Ok(());
+        let mut aborted = false;
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                StreamEv::Head(r) => {
+                    if !sink.head(&convert::response_from_ipc(r)) {
+                        aborted = true;
+                        let _ = self.out.send(&ToBrowser::StreamCancel(id));
+                        break;
+                    }
+                }
+                StreamEv::Chunk(c) => {
+                    if !sink.data(&c) {
+                        aborted = true;
+                        let _ = self.out.send(&ToBrowser::StreamCancel(id));
+                        break;
+                    }
+                }
+                StreamEv::End(err) => {
+                    if let Some(e) = err {
+                        res = Err(e);
+                    }
+                    break;
+                }
+            }
+        }
+        if aborted {
+            if let Ok(mut s) = self.streams.lock() {
+                s.remove(&id);
+            }
+        }
+        res
+    }
+
+    fn open_socket(
+        &self,
+        req: &SocketRequest,
+        on_event: Box<dyn FnMut(SocketEvent) + Send>,
+    ) -> Result<Arc<dyn SocketHandle>, String> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err("sem conexão com o navegador".into());
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.sockets
+            .lock()
+            .map_err(|_| "carregador envenenado")?
+            .insert(id, on_event);
+        if !self.out.send(&ToBrowser::WsOpen {
+            id,
+            url: req.url.clone(),
+            protocols: req.protocols.clone(),
+        }) {
+            if let Ok(mut s) = self.sockets.lock() {
+                s.remove(&id);
+            }
+            return Err("sem conexão com o navegador".into());
+        }
+        Ok(Arc::new(IpcSocketHandle {
+            id,
+            out: self.out.clone(),
+            closed: AtomicBool::new(false),
+        }))
+    }
+}
+
+// ------------------------------------------------------------ eventos
+
+enum Event {
+    Msg(ToRenderer),
+    Loaded {
+        nav: u64,
+        url: String,
+        error: bool,
+        result: Result<Box<Page>, String>,
+        fonts: Vec<WebFont>,
+        requested_images: HashSet<String>,
+    },
+    Images {
+        nav: u64,
+        images: Vec<FetchedImage>,
+        dynamic: bool,
+    },
+    Fonts {
+        nav: u64,
+        fonts: Vec<WebFont>,
+    },
+    LoadDone {
+        nav: u64,
+    },
+    /// O JS tem trabalho (resposta de rede).
+    Js,
+    Quit,
+}
+
+/// Onde os quadros são entregues.
+enum Surface {
+    Shared {
+        shm: rush_sys::Shm,
+        w: u32,
+        h: u32,
+    },
+    /// Sem memória compartilhada: o quadro fica aqui e os retângulos
+    /// mudados vão na mensagem.
+    Inline {
+        px: Vec<u32>,
+        w: u32,
+        h: u32,
+    },
+}
+
+impl Surface {
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Surface::Shared { w, h, .. } | Surface::Inline { w, h, .. } => (*w, *h),
+        }
+    }
+
+    fn pixels(&mut self) -> &mut [u32] {
+        match self {
+            Surface::Shared { shm, w, h } => {
+                let n = *w as usize * *h as usize;
+                &mut shm.pixels_mut()[..n]
+            }
+            Surface::Inline { px, .. } => px,
+        }
+    }
+}
+
+struct PageState {
+    page: Page,
+    live: Option<Live>,
+    generation: u64,
+    scroll: SmoothScroll,
+    scroll_y: f32,
+    js: Option<PageJs>,
+    layout_ms: u32,
+    font_owner: u64,
+    /// O JS mudou o documento e o layout ainda não refletiu.
+    dom_dirty: bool,
+    /// Mutações granulares acumuladas para invalidação incremental.
+    dom_mutations: Vec<DomMutation>,
+    /// O JS pode ter inserido novas imagens.
+    images_dirty: bool,
+    /// Chaves de imagem já pedidas ao carregador (iniciais e dinâmicas).
+    requested_images: HashSet<String>,
+    /// Buscas em segundo plano de imagens dinâmicas em andamento.
+    pending_images: usize,
+    /// Cache LRU (48 MiB) de imagens decodificadas + metadados para re-decodificar.
+    image_store: ImageStore,
+    /// Controle de cadência da sincronização de imagens do viewport.
+    last_image_sync_y: Option<f32>,
+    last_image_sync_at: Instant,
+    force_image_sync: bool,
+    pending_image_invalidate: bool,
+    restoring_images: HashSet<String>,
+    /// Último layout do zero e quanto custou (para espaçar os próximos).
+    last_rebuild: Instant,
+    rebuild_cost: Duration,
+    /// Busca na página (`Ctrl+F`).
+    find_query: String,
+    find_matches: Vec<Rect>,
+    find_current: Option<usize>,
+    /// Seleção de texto na página.
+    text_runs: Vec<TextRun>,
+    text_runs_gen: u64,
+    sel_anchor: Option<TextPos>,
+    sel_focus: Option<TextPos>,
+    sel_rects: Vec<Rect>,
+    sel_text: String,
+    sel_dragging: bool,
+    sel_drag_origin: (f32, f32),
+    sel_moved: bool,
+    sel_last_click: Option<(Instant, f32, f32)>,
+}
+
+struct CaptureReq {
+    max_height: u32,
+    deadline: Instant,
+}
+
+/// Opções vindas do navegador (`Init`).
+#[derive(Clone, Copy)]
+struct Config {
+    js: bool,
+}
+
+struct Renderer {
+    out: Arc<Out>,
+    tx: Sender<Event>,
+    loader: Arc<IpcLoader>,
+    fonts: Fonts,
+    cfg: Config,
+    thread_mode: bool,
+    nav: u64,
+    page: Option<PageState>,
+    loaded_nav: u64,
+    view: Viewport,
+    surface: Option<Surface>,
+    visible: bool,
+    raster: PageRaster,
+    damage: Vec<Rect>,
+    fixed_damage: Vec<Rect>,
+    full: bool,
+    shown_scroll: Option<i32>,
+    shown_gen: u64,
+    frame_seq: u64,
+    awaiting_ack: bool,
+    last_input: u64,
+    mouse: Option<(f32, f32)>,
+    hover_link: Option<String>,
+    cursor: Cursor,
+    rehover: bool,
+    epoch: Instant,
+    clock: FrameClock,
+    capture: Option<CaptureReq>,
+    next_gen: u64,
+    last_hidden_pump: Instant,
+    /// Última rodada do JS e última entrada de rolagem (a rolagem tem
+    /// prioridade sobre o JS).
+    last_js_pump: Instant,
+    last_scroll_input: Instant,
+    quit: bool,
+    /// `RUSH_PROFILE_RENDERER=1`: tempo do laço por segundo no stderr.
+    profile: Option<Profile>,
+    has_opener: bool,
+    preloaded_storage: Option<Vec<(String, String)>>,
+}
+
+struct Profile {
+    since: Instant,
+    js: Duration,
+    frame: Duration,
+    turns: u32,
+    frames: u64,
+}
+
+impl Profile {
+    fn new(frames: u64) -> Profile {
+        Profile {
+            since: Instant::now(),
+            js: Duration::ZERO,
+            frame: Duration::ZERO,
+            turns: 0,
+            frames,
+        }
+    }
+}
+
+/// `rush --renderer`: processo de página.
+pub fn run_process() -> i32 {
+    let (input, output) = match rush_sys::renderer_stdio() {
+        Ok(io) => io,
+        Err(e) => {
+            eprintln!("rush --renderer: {e}");
+            return 2;
+        }
+    };
+    run(input, output, false);
+    0
+}
+
+/// Laço do renderer sobre um par de canos (processo ou thread).
+pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mode: bool) {
+    let out = Out::new(output);
+    out.send(&ToBrowser::Hello {
+        version: rush_ipc::VERSION,
+        pid: std::process::id(),
+    });
+    let (tx, rx) = mpsc::channel::<Event>();
+    let loader = IpcLoader::new(out.clone());
+    spawn_reader(input, tx.clone(), loader.clone(), thread_mode);
+
+    let fonts = match Fonts::system() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("rush --renderer: {e}");
+            return;
+        }
+    };
+    let mut r = Renderer {
+        out,
+        tx,
+        loader,
+        fonts,
+        cfg: Config { js: false },
+        thread_mode,
+        nav: 0,
+        page: None,
+        loaded_nav: 0,
+        view: Viewport {
+            width: 800.0,
+            height: 600.0,
+            scale: 1.0,
+        },
+        surface: None,
+        visible: true,
+        raster: PageRaster::new(),
+        damage: Vec::new(),
+        fixed_damage: Vec::new(),
+        full: true,
+        shown_scroll: None,
+        shown_gen: 0,
+        frame_seq: 0,
+        awaiting_ack: false,
+        last_input: 0,
+        mouse: None,
+        hover_link: None,
+        cursor: Cursor::Default,
+        rehover: false,
+        epoch: Instant::now(),
+        clock: FrameClock::new(120.0),
+        capture: None,
+        next_gen: 1,
+        last_hidden_pump: Instant::now(),
+        last_js_pump: Instant::now(),
+        last_scroll_input: Instant::now() - Duration::from_secs(10),
+        quit: false,
+        profile: std::env::var_os("RUSH_PROFILE_RENDERER").map(|_| Profile::new(0)),
+        has_opener: false,
+        preloaded_storage: None,
+    };
+    r.main_loop(rx);
+}
+
+fn spawn_reader(
+    mut input: Box<dyn Read + Send>,
+    tx: Sender<Event>,
+    loader: Arc<IpcLoader>,
+    thread_mode: bool,
+) {
+    let _ = std::thread::Builder::new()
+        .name("rush-ipc-in".into())
+        .spawn(move || {
+            // Até o navegador fechar o canal (ou morrer).
+            while let Ok(Some(b)) = read_message(&mut input) {
+                match ToRenderer::decode(&b) {
+                    Ok(ToRenderer::FetchDone { id, result }) => {
+                        loader.complete(id, Reply::Fetch(result))
+                    }
+                    Ok(ToRenderer::CookieValue { id, value }) => {
+                        loader.complete(id, Reply::Cookie(value))
+                    }
+                    Ok(ToRenderer::StorageData { id, entries }) => {
+                        if tx
+                            .send(Event::Msg(ToRenderer::StorageData { id, entries }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(ToRenderer::StreamHead { id, resp }) => {
+                        loader.stream_event(id, StreamEv::Head(resp))
+                    }
+                    Ok(ToRenderer::StreamChunk { id, data }) => {
+                        loader.stream_event(id, StreamEv::Chunk(data))
+                    }
+                    Ok(ToRenderer::StreamEnd { id, error }) => {
+                        loader.stream_event(id, StreamEv::End(error))
+                    }
+                    Ok(ToRenderer::WsEvent { id, event }) => loader.ws_event(id, event),
+                    Ok(m) => {
+                        if tx.send(Event::Msg(m)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("rush --renderer: {e}");
+                        break;
+                    }
+                }
+            }
+            loader.close();
+            let _ = tx.send(Event::Quit);
+            if !thread_mode {
+                // Sem navegador não há o que fazer: sai sem esperar threads
+                // presas em buscas.
+                std::thread::sleep(Duration::from_millis(200));
+                std::process::exit(0);
+            }
+        });
+}
+
+/// Durante a rolagem, intervalo mínimo entre rodadas do JS e entre
+/// refações do layout pedidas pelo JS.
+const SCROLL_JS_GAP: Duration = Duration::from_millis(1000);
+
+/// Mesma URL a menos do fragmento (`#...`): não recarrega a página.
+fn same_document(a: &str, b: &str) -> bool {
+    let strip = |u: &str| u.split('#').next().unwrap_or(u).to_string();
+    a.contains('#') && strip(a) == strip(b)
+}
+
+fn mods(m: Mods) -> Modifiers {
+    Modifiers {
+        ctrl: m.ctrl,
+        shift: m.shift,
+        alt: m.alt,
+        meta: m.meta,
+    }
+}
+
+/// Agrupa eventos consecutivos de ponteiro (`MouseMove`) e rolagem (`Wheel`)
+/// recebidos no mesmo quadro para evitar múltiplos hit-tests e layouts.
+fn coalesce_events(events: Vec<Event>) -> Vec<Event> {
+    let mut out: Vec<Event> = Vec::with_capacity(events.len());
+    for ev in events {
+        match (out.last_mut(), &ev) {
+            (
+                Some(Event::Msg(ToRenderer::Input {
+                    seq: prev_seq,
+                    event: InputEvent::MouseMove { x: px, y: py },
+                })),
+                Event::Msg(ToRenderer::Input {
+                    seq,
+                    event: InputEvent::MouseMove { x, y },
+                }),
+            ) => {
+                *prev_seq = *seq;
+                *px = *x;
+                *py = *y;
+            }
+            (
+                Some(Event::Msg(ToRenderer::Input {
+                    seq: prev_seq,
+                    event:
+                        InputEvent::Wheel {
+                            dy: prev_dy,
+                            smooth: prev_smooth,
+                        },
+                })),
+                Event::Msg(ToRenderer::Input {
+                    seq,
+                    event: InputEvent::Wheel { dy, smooth },
+                }),
+            ) if *prev_smooth == *smooth => {
+                *prev_seq = *seq;
+                *prev_dy += *dy;
+            }
+            _ => out.push(ev),
+        }
+    }
+    out
+}
+
+impl Renderer {
+    fn now(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64() * 1000.0
+    }
+
+    fn gen(&mut self) -> u64 {
+        self.next_gen += 1;
+        self.next_gen
+    }
+
+    fn main_loop(&mut self, rx: Receiver<Event>) {
+        let mut batch = Vec::new();
+        loop {
+            let wait = self.wait_time();
+            if wait.is_zero() {
+                match rx.try_recv() {
+                    Ok(ev) => batch.push(ev),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            } else {
+                let deadline = Instant::now() + wait;
+                if wait >= Duration::from_millis(2) {
+                    let sleep_for = if wait < Duration::from_millis(20) {
+                        wait - Duration::from_millis(2)
+                    } else {
+                        wait
+                    };
+                    match rx.recv_timeout(sleep_for) {
+                        Ok(ev) => batch.push(ev),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                if batch.is_empty() {
+                    let mut disconnected = false;
+                    while Instant::now() < deadline {
+                        match rx.try_recv() {
+                            Ok(ev) => {
+                                batch.push(ev);
+                                break;
+                            }
+                            Err(TryRecvError::Empty) => std::thread::yield_now(),
+                            Err(TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if disconnected {
+                        break;
+                    }
+                }
+            }
+            while let Ok(ev) = rx.try_recv() {
+                batch.push(ev);
+            }
+            for ev in coalesce_events(std::mem::take(&mut batch)) {
+                self.handle(ev);
+                if self.quit {
+                    break;
+                }
+            }
+            if self.quit {
+                break;
+            }
+            let t0 = Instant::now();
+            if self.scrolling() {
+                self.maybe_frame();
+            }
+            self.pump_js();
+            let t1 = Instant::now();
+            if !self.scrolling() {
+                if let Some(p) = self.page.as_mut() {
+                    if std::mem::take(&mut p.pending_image_invalidate) {
+                        if let Some(l) = p.live.as_mut() {
+                            l.invalidate();
+                        }
+                        self.full = true;
+                    }
+                }
+            }
+            self.apply_dom_changes();
+            self.maybe_frame();
+            self.queue_dynamic_images();
+            if let Some(pr) = self.profile.as_mut() {
+                pr.js += t1 - t0;
+                pr.frame += t1.elapsed();
+                pr.turns += 1;
+                if pr.since.elapsed() >= Duration::from_secs(1) {
+                    eprintln!(
+                        "rush --renderer: 1 s: {} voltas · JS {:.0} ms · quadros {:.0} ms ({} enviados)",
+                        pr.turns,
+                        pr.js.as_secs_f64() * 1000.0,
+                        pr.frame.as_secs_f64() * 1000.0,
+                        self.frame_seq - pr.frames,
+                    );
+                    *pr = Profile::new(self.frame_seq);
+                }
+            }
+            if std::mem::take(&mut self.rehover) {
+                if let Some((x, y)) = self.mouse {
+                    self.mouse_move(x, y);
+                    self.maybe_frame();
+                }
+            }
+            self.maybe_capture();
+        }
+    }
+
+    /// Quanto dormir até o próximo trabalho com hora marcada.
+    fn wait_time(&self) -> Duration {
+        let now_i = Instant::now();
+        let mut until = now_i + Duration::from_secs(1);
+        let mut sooner = |t: Instant| {
+            if t < until {
+                until = t;
+            }
+        };
+        if let Some(js) = self.page.as_ref().and_then(|p| p.js.as_ref()) {
+            if let Some(w) = js.next_wake() {
+                // Em segundo plano, timers no máximo uma vez por segundo.
+                let w = if self.visible {
+                    w
+                } else {
+                    w.max(self.last_hidden_pump + Duration::from_secs(1))
+                };
+                sooner(w);
+            }
+        }
+        if let Some(t) = self.rebuild_due() {
+            sooner(t);
+        }
+        if self.can_frame() {
+            if self.dirty() {
+                return Duration::ZERO;
+            }
+            let now = self.now();
+            if let Some(t) = self.clock.next(now, self.wanted_frame(now), true) {
+                sooner(self.epoch + Duration::from_secs_f64(t.max(0.0) / 1000.0));
+            }
+        }
+        if let Some(c) = &self.capture {
+            sooner(c.deadline.min(now_i + Duration::from_millis(50)));
+        }
+        until.saturating_duration_since(now_i)
+    }
+
+    fn handle(&mut self, ev: Event) {
+        match ev {
+            Event::Msg(m) => self.message(m),
+            Event::Loaded {
+                nav,
+                url,
+                error,
+                result,
+                fonts,
+                requested_images,
+            } => self.on_loaded(nav, url, error, result, fonts, requested_images),
+            Event::Images {
+                nav,
+                images,
+                dynamic,
+            } => {
+                let scrolling = self.scrolling();
+                if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
+                    if dynamic {
+                        p.pending_images = p.pending_images.saturating_sub(1);
+                    }
+                    if !images.is_empty() {
+                        for item in images {
+                            p.restoring_images.remove(&item.key);
+                            p.image_store.insert_fetched(item, &mut p.page.images);
+                        }
+                        p.page.stats.images = p.page.images.len();
+                        if scrolling {
+                            p.pending_image_invalidate = true;
+                        } else {
+                            if let Some(l) = p.live.as_mut() {
+                                l.invalidate();
+                            }
+                            self.full = true;
+                        }
+                    }
+                }
+            }
+            Event::Fonts { nav, fonts } => {
+                if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
+                    let n = webfonts::register(&self.fonts, p.font_owner, fonts);
+                    if n > 0 {
+                        p.page.stats.fonts += n;
+                        if let Some(l) = p.live.as_mut() {
+                            l.invalidate();
+                        }
+                    }
+                }
+            }
+            Event::LoadDone { nav } => {
+                if nav == self.nav {
+                    self.loaded_nav = nav;
+                    self.out.send(&ToBrowser::Loaded { nav });
+                }
+            }
+            Event::Js => {}
+            Event::Quit => self.quit = true,
+        }
+    }
+
+    fn message(&mut self, m: ToRenderer) {
+        match m {
+            ToRenderer::Init { js, reduced_motion } => {
+                self.cfg.js = js;
+                rush_engine::set_prefers_reduced_motion(reduced_motion);
+            }
+            ToRenderer::Commit(c) => self.commit(c),
+            ToRenderer::Resize { view, surface } => {
+                self.view = view;
+                self.surface = surface.and_then(|s| {
+                    if s.handle == 0 {
+                        Some(Surface::Inline {
+                            px: vec![0; s.width as usize * s.height as usize],
+                            w: s.width,
+                            h: s.height,
+                        })
+                    } else {
+                        // SAFETY: o handle veio do navegador para este processo
+                        // (ou para esta thread) e só este `Shm` o usa.
+                        match unsafe { rush_sys::Shm::open(s.handle, s.bytes as usize) } {
+                            Ok(shm) if shm.len() >= s.width as usize * s.height as usize * 4 => {
+                                Some(Surface::Shared {
+                                    shm,
+                                    w: s.width,
+                                    h: s.height,
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                });
+                if self.surface.is_none() {
+                    self.raster.release();
+                }
+                // Superfície nova: nada pendente de confirmação nela.
+                self.awaiting_ack = false;
+                self.full = true;
+            }
+            ToRenderer::Visibility(v) => {
+                self.visible = v;
+                if !v {
+                    // Segundo plano: solta layout, raster, bitmaps decodificados e
+                    // roda GC no runtime JS para devolver memória ao SO.
+                    self.raster.release();
+                    if let Some(p) = self.page.as_mut() {
+                        p.live = None;
+                        p.image_store.evict_all(&mut p.page.images);
+                        p.restoring_images.clear();
+                        p.last_image_sync_y = None;
+                        p.page.stats.images = p.page.images.len();
+                        if let Some(js) = p.js.as_mut() {
+                            js.gc(&mut p.page);
+                        }
+                    }
+                    if !self.thread_mode {
+                        rush_sys::trim_memory();
+                    }
+                } else if let Some(p) = self.page.as_mut() {
+                    p.force_image_sync = true;
+                }
+                self.full = true;
+            }
+            ToRenderer::Input { seq, event } => {
+                self.last_input = seq;
+                self.input(event);
+            }
+            ToRenderer::FrameAck => self.awaiting_ack = false,
+            ToRenderer::Ping(n) => {
+                self.out.send(&ToBrowser::Pong(n));
+            }
+            ToRenderer::Capture {
+                max_height,
+                js_wait_ms,
+            } => {
+                self.capture = Some(CaptureReq {
+                    max_height: max_height.max(1),
+                    deadline: Instant::now() + Duration::from_millis(js_wait_ms as u64),
+                });
+            }
+            ToRenderer::Shutdown => self.quit = true,
+            ToRenderer::Stop => {
+                self.nav = self.nav.saturating_add(1);
+                self.loader.set_nav(self.nav);
+            }
+            ToRenderer::Find {
+                query,
+                forward,
+                step,
+            } => self.find_in_page(&query, forward, step),
+            ToRenderer::ContextQuery { id, x, y } => {
+                let link = self.link_at(x, y).map(|(u, _)| u);
+                self.out.send(&ToBrowser::ContextMenu { id, x, y, link });
+            }
+            ToRenderer::SetOpener(v) => {
+                self.has_opener = v;
+                if let Some(p) = self.page.as_mut() {
+                    if let Some(js) = p.js.as_mut() {
+                        js.set_has_opener(&mut p.page, v);
+                    }
+                }
+            }
+            ToRenderer::PostMessage {
+                data,
+                origin,
+                source_is_opener,
+            } => {
+                if let Some(p) = self.page.as_mut() {
+                    if let Some(js) = p.js.as_mut() {
+                        js.dispatch_post_message(&mut p.page, &data, &origin, source_is_opener);
+                        p.dom_dirty = true;
+                        let _ = self.tx.send(Event::Js);
+                    }
+                }
+            }
+            ToRenderer::FilePicked { id, files } => {
+                if let Some(p) = self.page.as_mut() {
+                    if let Some(js) = p.js.as_mut() {
+                        let data = files
+                            .into_iter()
+                            .map(|f| PickedFileData {
+                                name: f.name,
+                                mime: f.mime,
+                                bytes: f.bytes,
+                                last_modified: f.last_modified,
+                            })
+                            .collect();
+                        js.apply_picked_files(&mut p.page, id, data);
+                        p.dom_dirty = true;
+                        let _ = self.tx.send(Event::Js);
+                    }
+                }
+            }
+            ToRenderer::MediaState(st) => {
+                if let Some(p) = self.page.as_mut() {
+                    if let Some(js) = p.js.as_mut() {
+                        js.apply_media_state(
+                            &mut p.page,
+                            st.id,
+                            st.ready_state,
+                            st.duration,
+                            st.current_time,
+                            st.paused,
+                            st.ended,
+                            st.error,
+                        );
+                        p.dom_dirty = true;
+                        let _ = self.tx.send(Event::Js);
+                    }
+                }
+            }
+            ToRenderer::StorageData { id: 0, entries } => {
+                self.preloaded_storage = Some(entries);
+            }
+            // Respondidos na thread leitora.
+            ToRenderer::FetchDone { .. }
+            | ToRenderer::CookieValue { .. }
+            | ToRenderer::StorageData { .. }
+            | ToRenderer::StreamHead { .. }
+            | ToRenderer::StreamChunk { .. }
+            | ToRenderer::StreamEnd { .. }
+            | ToRenderer::WsEvent { .. } => {}
+        }
+    }
+
+    // ---------------------------------------------------- navegação
+
+    fn commit(&mut self, c: Commit) {
+        // Páginas de teste do isolamento (só derrubam este processo).
+        match c.url.as_str() {
+            "about:crash" => {
+                if self.thread_mode {
+                    panic!("about:crash");
+                }
+                rush_sys::crash();
+            }
+            "about:hang" => loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            },
+            _ => {}
+        }
+        if c.nav < self.nav {
+            return;
+        }
+        self.nav = c.nav;
+        self.page = None;
+        self.hover_link = None;
+        self.full = true;
+        self.loader.set_nav(c.nav);
+        let nav = c.nav;
+        let url = c.url.clone();
+        let error = c.error.clone();
+        if error.is_none() {
+            if let Ok(mut d) = self.loader.doc.lock() {
+                *d = Some(Resource {
+                    url: c.url,
+                    status: c.status,
+                    content_type: c.content_type,
+                    body: c.body,
+                });
+            }
+        } else if let Ok(mut d) = self.loader.doc.lock() {
+            *d = None;
+        }
+        let loader = self.loader.clone();
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rush-load".into())
+            .spawn(move || load(nav, url, error, loader, tx));
+        if spawned.is_err() {
+            eprintln!("rush --renderer: não foi possível criar a thread de carga");
+        }
+    }
+
+    fn on_loaded(
+        &mut self,
+        nav: u64,
+        url: String,
+        error: bool,
+        result: Result<Box<Page>, String>,
+        fonts: Vec<WebFont>,
+        mut requested_images: HashSet<String>,
+    ) {
+        if nav != self.nav {
+            return;
+        }
+        let mut error = error;
+        let mut page = match result {
+            Ok(p) => *p,
+            Err(msg) => {
+                error = true;
+                error_page(&url, &msg, &*self.loader)
+            }
+        };
+        requested_images.extend(page.images.keys().map(|k| k.to_string()));
+        let font_owner = webfonts::owner(0, nav);
+        let t0 = Instant::now();
+        page.stats.fonts = webfonts::register(&self.fonts, font_owner, fonts);
+        page.stats.font_ms += t0.elapsed().as_millis() as u32;
+        self.fonts.retain_owners(|o| o == font_owner);
+        let js = (self.cfg.js && !error && !page.url.starts_with("about:")).then(|| {
+            let local_storage = self.preloaded_storage.take().unwrap_or_default();
+            let tx = Mutex::new(self.tx.clone());
+            let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Ok(t) = tx.lock() {
+                    let _ = t.send(Event::Js);
+                }
+            });
+            let loader: Arc<dyn ResourceLoader> = self.loader.clone();
+            PageJs::attach(
+                &mut page,
+                loader,
+                (self.view.width, self.view.height),
+                local_storage,
+                waker,
+            )
+        });
+        let js = js.map(|mut j| {
+            if self.has_opener {
+                j.set_has_opener(&mut page, true);
+            }
+            j
+        });
+        let has_js = js.is_some();
+        let favicon_url = (!error).then(|| page.favicon_url(&*self.loader)).flatten();
+        self.out.send(&ToBrowser::Committed {
+            nav,
+            url: page.url.clone(),
+            title: clip(&page.title, 2048),
+        });
+        if let Some(icon_url) = favicon_url {
+            let loader = self.loader.clone();
+            let out = self.out.clone();
+            let _ = std::thread::Builder::new()
+                .name("rush-favicon".into())
+                .spawn(move || {
+                    if let Ok(res) = loader.fetch_subresource(&icon_url) {
+                        if loader.nav.load(Ordering::Acquire) != nav || res.body.is_empty() {
+                            return;
+                        }
+                        if let Some((width, height, rgba)) =
+                            rush_image::Decoder.decode_rgba_scaled(&res.body, 32, 32)
+                        {
+                            if loader.nav.load(Ordering::Acquire) == nav {
+                                out.send(&ToBrowser::Favicon {
+                                    width,
+                                    height,
+                                    rgba,
+                                });
+                            }
+                        }
+                    }
+                });
+        }
+        let generation = self.gen();
+        self.page = Some(PageState {
+            page,
+            live: None,
+            generation,
+            scroll: SmoothScroll::new(),
+            scroll_y: 0.0,
+            js,
+            layout_ms: 0,
+            font_owner,
+            dom_dirty: false,
+            dom_mutations: Vec::new(),
+            images_dirty: has_js,
+            requested_images,
+            pending_images: 0,
+            image_store: ImageStore::default(),
+            last_image_sync_y: None,
+            last_image_sync_at: Instant::now(),
+            force_image_sync: true,
+            pending_image_invalidate: false,
+            restoring_images: HashSet::new(),
+            last_rebuild: Instant::now(),
+            rebuild_cost: Duration::ZERO,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_current: None,
+            text_runs: Vec::new(),
+            text_runs_gen: u64::MAX,
+            sel_anchor: None,
+            sel_focus: None,
+            sel_rects: Vec::new(),
+            sel_text: String::new(),
+            sel_dragging: false,
+            sel_drag_origin: (0.0, 0.0),
+            sel_moved: false,
+            sel_last_click: None,
+        });
+        self.hover_link = None;
+        self.full = true;
+    }
+
+    // ------------------------------------------------------------- JS
+
+    /// Quando refazer estilo e layout depois de mudanças do JS. Sem
+    /// invalidação incremental vinda do DOM, cada refação é do zero (dezenas
+    /// de ms numa página grande): com a página mudando sem parar (contadores,
+    /// carrosséis por timer), refazer a cada quadro derrubaria a rolagem.
+    /// Então as mudanças se juntam: no máximo uma refação a cada
+    /// max(100 ms, 4 × o custo da última) (≤ 20% de CPU), e durante a
+    /// rolagem a página rola com o layout que tem por até 750 ms.
+    fn rebuild_due(&self) -> Option<Instant> {
+        let p = self.page.as_ref()?;
+        if !p.dom_dirty || p.live.is_none() || !self.visible {
+            return None;
+        }
+        let granular = !p.dom_mutations.is_empty()
+            && !p
+                .dom_mutations
+                .iter()
+                .any(|m| matches!(m, DomMutation::Full | DomMutation::StyleSheets));
+        let mut gap = if granular {
+            Duration::from_millis(16)
+        } else {
+            (p.rebuild_cost * 4).max(Duration::from_millis(16))
+        };
+        if self.scrolling() {
+            gap = gap.max(SCROLL_JS_GAP);
+        }
+        Some(p.last_rebuild + gap)
+    }
+
+    /// O usuário está rolando (animação de rolagem ou roda há pouco).
+    fn scrolling(&self) -> bool {
+        self.last_scroll_input.elapsed() < Duration::from_millis(200)
+            || self.page.as_ref().is_some_and(|p| p.scroll.animating())
+    }
+
+    fn apply_dom_changes(&mut self) {
+        let due = self.rebuild_due();
+        let Some(p) = self.page.as_mut() else { return };
+        if !p.dom_dirty {
+            return;
+        }
+        if p.live.is_none() || due.is_some_and(|t| Instant::now() >= t) {
+            let mutations = std::mem::take(&mut p.dom_mutations);
+            if let Some(l) = p.live.as_mut() {
+                if mutations.is_empty() {
+                    l.invalidate_dom();
+                } else {
+                    for m in mutations {
+                        match m {
+                            DomMutation::Attr { node, name } => {
+                                l.invalidate_attr(&p.page, node, &name);
+                            }
+                            DomMutation::Subtree(node) => {
+                                l.invalidate_subtree(&p.page, node);
+                            }
+                            DomMutation::StyleSheets => {
+                                l.invalidate_style_sheets();
+                            }
+                            DomMutation::Full => {
+                                l.invalidate_dom();
+                            }
+                        }
+                    }
+                }
+            }
+            p.dom_dirty = false;
+            self.rehover = true;
+        }
+    }
+
+    fn queue_dynamic_images(&mut self) {
+        let can_frame = self.can_frame();
+        let capturing = self.capture.is_some();
+        let Some(p) = self.page.as_mut() else { return };
+        if !p.images_dirty {
+            return;
+        }
+        // Espera o próximo layout para reaproveitar os estilos de `live`, a menos
+        // que não haja quadro ativo (captura ou aba em segundo plano).
+        if p.dom_dirty && can_frame && !capturing {
+            return;
+        }
+        p.images_dirty = false;
+        let mut reqs = p.page.image_requests_unseen(
+            p.live.as_ref().map(Live::styles),
+            &*self.loader,
+            &p.requested_images,
+        );
+        reqs.retain(|r| !r.lazy);
+        if reqs.is_empty() {
+            return;
+        }
+        for r in &reqs {
+            p.requested_images.insert(r.key.clone());
+        }
+        p.pending_images += 1;
+        let nav = self.nav;
+        let loader = self.loader.clone();
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rush-dyn-images".into())
+            .spawn(move || {
+                let decoder = rush_image::Decoder;
+                let got = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    rush_engine::fetch_images_store(&reqs, &*loader, Some(&decoder))
+                }))
+                .unwrap_or_default();
+                let _ = tx.send(Event::Images {
+                    nav,
+                    images: got,
+                    dynamic: true,
+                });
+            });
+        if spawned.is_err() {
+            p.pending_images = p.pending_images.saturating_sub(1);
+        }
+    }
+
+    fn pump_js(&mut self) {
+        let visible = self.visible;
+        if !visible {
+            if self.last_hidden_pump.elapsed() < Duration::from_secs(1) {
+                // Só tarefas de rede em segundo plano: timers esperam.
+                return;
+            }
+            self.last_hidden_pump = Instant::now();
+        } else if self.scrolling() && self.last_js_pump.elapsed() < SCROLL_JS_GAP {
+            // Rolando: os quadros primeiro. Tarefas, timers e
+            // `requestAnimationFrame` da página (que em sites reais forçam
+            // layouts de centenas de ms) rodam no máximo uma vez por
+            // segundo até a rolagem parar, como a rolagem assíncrona dos
+            // outros navegadores: a página vê a rolagem com atraso.
+            return;
+        }
+        self.last_js_pump = Instant::now();
+        let view = (self.view.width, self.view.height);
+        let Some(p) = self.page.as_mut() else { return };
+        let Some(js) = p.js.as_mut() else { return };
+        self.fonts.set_scope(Some(p.font_owner));
+        let out = js.pump(&mut p.page, view, p.scroll_y, visible, &self.fonts);
+        if out.dirty {
+            // Documento mudou: estilos e layout incrementais/do zero, quando couber
+            // (`apply_dom_changes`).
+            p.dom_dirty = true;
+            p.images_dirty = true;
+            if !out.mutations.is_empty() {
+                if p.dom_mutations.len() + out.mutations.len() > 64 {
+                    p.dom_mutations.clear();
+                    p.dom_mutations.push(DomMutation::Full);
+                } else {
+                    p.dom_mutations.extend(out.mutations);
+                }
+            }
+        }
+        for u in out.new_tabs {
+            self.out.send(&ToBrowser::Open {
+                url: u,
+                disposition: Disposition::NewTab,
+            });
+        }
+        if let Some(y) = out.scroll_y {
+            p.scroll.jump(y);
+            p.scroll_y = y;
+        }
+        if let Some(t) = out.title {
+            self.out.send(&ToBrowser::Title(clip(&t, 2048)));
+        }
+        if let Some(u) = out.url {
+            self.out.send(&ToBrowser::HistoryPush(u));
+        }
+        if let Some(u) = out.navigate {
+            self.out.send(&ToBrowser::Open {
+                url: u,
+                disposition: Disposition::Current,
+            });
+        } else if out.reload {
+            self.out.send(&ToBrowser::Reload);
+        }
+        if let Some(clip) = out.clipboard {
+            self.out.send(&ToBrowser::Copy(clip));
+        }
+        if out.selection_cleared && clear_page_selection(p) {
+            self.full = true;
+        }
+        if let Some(entries) = out.local_storage {
+            self.out.send(&ToBrowser::SetStorage {
+                url: p.page.url.clone(),
+                entries,
+            });
+        }
+        for (target_origin, data, to_opener) in out.post_messages {
+            self.out.send(&ToBrowser::PostMessage {
+                target_origin,
+                data,
+                source_url: p.page.url.clone(),
+                to_opener,
+            });
+        }
+        for (id, accept, multiple) in out.file_picks {
+            self.out.send(&ToBrowser::PickFile {
+                id,
+                accept,
+                multiple,
+            });
+        }
+        for (id, cmd) in out.media_commands {
+            let ipc_cmd = match cmd {
+                MediaCmd::Load(url) => MediaCommandKind::Load { url },
+                MediaCmd::Play => MediaCommandKind::Play,
+                MediaCmd::Pause => MediaCommandKind::Pause,
+                MediaCmd::Seek(time_secs) => MediaCommandKind::Seek { time_secs },
+                MediaCmd::SetVolume(volume, muted) => {
+                    MediaCommandKind::SetVolume { volume, muted }
+                }
+                MediaCmd::Dispose => MediaCommandKind::Dispose,
+            };
+            self.out.send(&ToBrowser::MediaCommand { id, cmd: ipc_cmd });
+        }
+    }
+
+    // ---------------------------------------------------------- entrada
+
+    fn input(&mut self, ev: InputEvent) {
+        match ev {
+            InputEvent::MouseMove { x, y } => {
+                self.mouse = Some((x, y));
+                self.mouse_move(x, y);
+            }
+            InputEvent::MouseLeave => {
+                self.mouse = None;
+                self.hover(None);
+                self.set_link(None);
+            }
+            InputEvent::Click {
+                x,
+                y,
+                button,
+                mods: m,
+            } => self.click(x, y, button, m),
+            InputEvent::MouseDown {
+                x,
+                y,
+                button,
+                mods: m,
+            } => self.mouse_down(x, y, button, m),
+            InputEvent::MouseUp {
+                x,
+                y,
+                button,
+                mods: m,
+            } => self.mouse_up(x, y, button, m),
+            InputEvent::Wheel { dy, smooth } => {
+                self.scroll_by(dy, if smooth { SCROLL_MS } else { 0.0 })
+            }
+            InputEvent::ScrollTo(y) => self.scroll_to(y),
+            InputEvent::Key { key, mods: m } => self.key(&key, m),
+            InputEvent::KeyDown {
+                key,
+                code,
+                text,
+                mods: m,
+                repeat,
+            } => self.key_down(&key, &code, &text, m, repeat),
+            InputEvent::KeyUp {
+                key,
+                code,
+                mods: m,
+            } => self.key_up(&key, &code, m),
+            InputEvent::TextInput(s) => self.text_input(&s),
+            InputEvent::Paste(s) => self.paste(&s),
+        }
+    }
+
+    fn hover(&mut self, point: Option<(f32, f32)>) {
+        let now = self.now();
+        let Some(p) = self.page.as_mut() else { return };
+        let Some(live) = p.live.as_mut() else { return };
+        let point = point.map(|(x, y)| ((x, y + p.scroll_y), (x, y)));
+        self.fonts.set_scope(Some(p.font_owner));
+        let t0 = Instant::now();
+        if let Some(up) = live.hover_at(&p.page, point, &self.fonts, now) {
+            if up.full {
+                p.layout_ms = t0.elapsed().as_millis() as u32;
+                if let Some(js) = p.js.as_mut() {
+                    js.sync_boxes(&p.page, live);
+                }
+            }
+            self.absorb(up);
+        }
+    }
+
+    fn link_at_raw(&self, x: f32, y: f32) -> Option<((String, String), bool)> {
+        let p = self.page.as_ref()?;
+        let area = p.live.as_ref()?.tree.link_area_at(x, y + p.scroll_y)?;
+        let url = p.page.resolve(&area.href, &*self.loader)?;
+        Some(((url, area.href.to_string()), area.new_tab))
+    }
+
+    fn link_at(&self, x: f32, y: f32) -> Option<(String, bool)> {
+        self.link_at_raw(x, y)
+            .map(|((url, _), new_tab)| (url, new_tab))
+    }
+
+    fn find_in_page(&mut self, query: &str, forward: bool, step: bool) {
+        let Some(p) = self.page.as_mut() else {
+            self.out.send(&ToBrowser::FindResult {
+                current: 0,
+                total: 0,
+            });
+            return;
+        };
+        if query.is_empty() {
+            let had = !p.find_matches.is_empty();
+            p.find_query.clear();
+            p.find_matches.clear();
+            p.find_current = None;
+            self.out.send(&ToBrowser::FindResult {
+                current: 0,
+                total: 0,
+            });
+            if had {
+                self.full = true;
+            }
+            return;
+        }
+        let recompute = !step || p.find_query != query;
+        if recompute {
+            p.find_query = query.to_string();
+            p.find_matches.clear();
+            if let Some(live) = p.live.as_ref() {
+                let q_chars: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+                if !q_chars.is_empty() {
+                    self.fonts.set_scope(Some(p.font_owner));
+                    let fonts: &dyn rush_gfx::TextMeasurer = &self.fonts;
+                    for item in &live.tree.items {
+                        let DisplayItem::Text {
+                            x,
+                            baseline,
+                            text,
+                            font,
+                            ..
+                        } = item
+                        else {
+                            continue;
+                        };
+                        let t_chars: Vec<(usize, char)> = text
+                            .char_indices()
+                            .flat_map(|(bi, c)| c.to_lowercase().map(move |lc| (bi, lc)))
+                            .collect();
+                        if t_chars.len() < q_chars.len() {
+                            continue;
+                        }
+                        let lm = fonts.line_metrics(font);
+                        let h = (lm.ascent + lm.descent).max(font.size);
+                        let mut i = 0;
+                        while i + q_chars.len() <= t_chars.len() {
+                            let matched = (0..q_chars.len()).all(|j| t_chars[i + j].1 == q_chars[j]);
+                            if matched {
+                                let start_b = t_chars[i].0;
+                                let end_b = if i + q_chars.len() < t_chars.len() {
+                                    t_chars[i + q_chars.len()].0
+                                } else {
+                                    text.len()
+                                };
+                                let prefix_w = fonts.advance(&text[..start_b], font);
+                                let match_w = fonts.advance(&text[start_b..end_b], font).max(4.0);
+                                p.find_matches.push(Rect::new(
+                                    x + prefix_w,
+                                    baseline - lm.ascent,
+                                    match_w,
+                                    h,
+                                ));
+                                i += q_chars.len();
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            p.find_current = if p.find_matches.is_empty() {
+                None
+            } else {
+                let sy = p.scroll_y;
+                Some(
+                    p.find_matches
+                        .iter()
+                        .position(|r| r.bottom() >= sy)
+                        .unwrap_or(0),
+                )
+            };
+        } else if !p.find_matches.is_empty() {
+            let n = p.find_matches.len();
+            let cur = p.find_current.unwrap_or(0);
+            p.find_current = Some(if forward {
+                (cur + 1) % n
+            } else {
+                (cur + n - 1) % n
+            });
+        }
+        let current = p.find_current.map_or(0, |i| i as u32 + 1);
+        let total = p.find_matches.len() as u32;
+        let scroll_target = p.find_current.and_then(|idx| {
+            let r = p.find_matches[idx];
+            if r.y < p.scroll_y + 16.0 || r.bottom() > p.scroll_y + self.view.height - 16.0 {
+                Some((r.y - self.view.height * 0.35).max(0.0))
+            } else {
+                None
+            }
+        });
+        self.out.send(&ToBrowser::FindResult { current, total });
+        self.full = true;
+        if let Some(target) = scroll_target {
+            self.scroll_to(target);
+        }
+    }
+
+    fn set_link(&mut self, link: Option<String>) {
+        if link != self.hover_link {
+            let cursor = if link.is_some() {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            };
+            self.hover_link = link.clone();
+            self.out.send(&ToBrowser::HoverLink(link));
+            if cursor != self.cursor {
+                self.cursor = cursor;
+                self.out.send(&ToBrowser::Cursor(cursor));
+            }
+        }
+    }
+
+    fn mouse_move(&mut self, x: f32, y: f32) {
+        let mut updated_sel = false;
+        if let Some(p) = self.page.as_mut() {
+            if p.sel_dragging {
+                let dx = x - p.sel_drag_origin.0;
+                let dy = y - p.sel_drag_origin.1;
+                if p.sel_moved || (dx * dx + dy * dy).sqrt() > 3.0 {
+                    p.sel_moved = true;
+                    ensure_text_runs(p, &self.fonts);
+                    if let Some(anchor) = p.sel_anchor {
+                        self.fonts.set_scope(Some(p.font_owner));
+                        if let Some(focus) = rush_engine::hit_test_text(
+                            &p.text_runs,
+                            x,
+                            y + p.scroll_y,
+                            &self.fonts,
+                        ) {
+                            apply_page_selection(p, anchor, focus, &self.fonts);
+                            updated_sel = true;
+                        }
+                    }
+                }
+            }
+        }
+        if updated_sel {
+            self.full = true;
+        }
+        self.hover(Some((x, y)));
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                js.mouse_move(&mut p.page, x, y);
+            }
+        }
+        let link = self.link_at(x, y).map(|(u, _)| u);
+        self.set_link(link);
+    }
+
+    fn mouse_down(&mut self, x: f32, y: f32, button: Button, m: Mods) {
+        let view = (self.view.width, self.view.height);
+        let b = match button {
+            Button::Left => rush_webapi::Button::Left,
+            Button::Middle => rush_webapi::Button::Middle,
+            Button::Right => rush_webapi::Button::Right,
+        };
+        let mut text_focus = false;
+        let mut js_cleared_sel = false;
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                self.fonts.set_scope(Some(p.font_owner));
+                let _ = js.mouse_down(&mut p.page, x, y, b, mods(m), view, &self.fonts);
+                text_focus = js.has_text_focus(&p.page);
+                js_cleared_sel = js.take_selection_cleared();
+            }
+        }
+        if button != Button::Left {
+            if js_cleared_sel {
+                if let Some(p) = self.page.as_mut() {
+                    if clear_page_selection(p) {
+                        self.full = true;
+                    }
+                }
+            }
+            return;
+        }
+        let Some(p) = self.page.as_mut() else {
+            return;
+        };
+        if text_focus {
+            p.sel_dragging = false;
+            p.sel_moved = false;
+            p.sel_last_click = None;
+            if clear_page_selection(p) {
+                self.full = true;
+            }
+            return;
+        }
+        let doc_x = x;
+        let doc_y = y + p.scroll_y;
+        let now = Instant::now();
+        let is_dbl = p.sel_last_click.as_ref().is_some_and(|(t, lx, ly)| {
+            now.duration_since(*t) <= Duration::from_millis(500)
+                && (*lx - x).abs() <= 4.0
+                && (*ly - y).abs() <= 4.0
+        });
+        ensure_text_runs(p, &self.fonts);
+        self.fonts.set_scope(Some(p.font_owner));
+        if is_dbl {
+            p.sel_last_click = None;
+            p.sel_dragging = false;
+            p.sel_moved = true;
+            if let Some((a, b)) = rush_engine::word_range_at(&p.text_runs, doc_x, doc_y, &self.fonts)
+            {
+                apply_page_selection(p, a, b, &self.fonts);
+            } else {
+                clear_page_selection(p);
+            }
+            self.full = true;
+            return;
+        }
+        p.sel_last_click = Some((now, x, y));
+        p.sel_dragging = true;
+        p.sel_drag_origin = (x, y);
+        p.sel_moved = false;
+        if clear_page_selection(p) {
+            self.full = true;
+        }
+        p.sel_anchor = rush_engine::hit_test_text(&p.text_runs, doc_x, doc_y, &self.fonts);
+        p.sel_focus = p.sel_anchor;
+    }
+
+    fn mouse_up(&mut self, x: f32, y: f32, button: Button, m: Mods) {
+        let middle = button == Button::Middle;
+        let view = (self.view.width, self.view.height);
+        let b = match button {
+            Button::Left => rush_webapi::Button::Left,
+            Button::Middle => rush_webapi::Button::Middle,
+            Button::Right => rush_webapi::Button::Right,
+        };
+        let mut was_dragged = false;
+        if button == Button::Left {
+            if let Some(p) = self.page.as_mut() {
+                was_dragged = p.sel_moved;
+                p.sel_dragging = false;
+                p.sel_moved = false;
+                if !was_dragged && clear_page_selection(p) {
+                    self.full = true;
+                }
+            }
+        }
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                self.fonts.set_scope(Some(p.font_owner));
+                let ok = js.mouse_up(&mut p.page, x, y, b, mods(m), view, &self.fonts);
+                if js.take_selection_cleared() && clear_page_selection(p) {
+                    self.full = true;
+                }
+                if !ok {
+                    return;
+                }
+            }
+        }
+        if button == Button::Right || was_dragged {
+            return;
+        }
+        let Some((url, new_tab)) = self.link_at_raw(x, y) else {
+            return;
+        };
+        let (resolved, raw_href) = url;
+        if !middle && !m.ctrl && !m.meta {
+            if let Some(filename) = self
+                .page
+                .as_ref()
+                .and_then(|p| p.page.link_download(&raw_href))
+            {
+                self.out.send(&ToBrowser::Download {
+                    url: resolved,
+                    filename,
+                });
+                return;
+            }
+        }
+        let current = self.page.as_ref().map_or("", |p| p.page.url.as_str());
+        let disposition = if middle || m.ctrl || m.meta {
+            Disposition::Background
+        } else if new_tab {
+            Disposition::NewTab
+        } else if same_document(&resolved, current) {
+            return;
+        } else {
+            Disposition::Current
+        };
+        self.out.send(&ToBrowser::Open {
+            url: resolved,
+            disposition,
+        });
+    }
+
+    fn click(&mut self, x: f32, y: f32, button: Button, m: Mods) {
+        self.mouse_down(x, y, button, m);
+        self.mouse_up(x, y, button, m);
+    }
+
+    fn key(&mut self, key: &str, m: Mods) {
+        self.key_down(key, "", "", m, false);
+        self.key_up(key, "", m);
+    }
+
+    fn key_down(&mut self, key: &str, code: &str, text: &str, m: Mods, repeat: bool) {
+        let mut text_focus = false;
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                let ok = js.key_event(&mut p.page, key, code, text, true, repeat, mods(m));
+                if let Some(clip) = js.take_clipboard() {
+                    self.out.send(&ToBrowser::Copy(clip));
+                }
+                if !ok {
+                    return;
+                }
+                text_focus = js.has_text_focus(&p.page);
+            }
+        }
+        if text_focus {
+            return;
+        }
+        if (m.ctrl || m.meta) && !m.alt {
+            if key.eq_ignore_ascii_case("c") || code == "KeyC" {
+                if let Some(p) = self.page.as_ref() {
+                    if !p.sel_text.is_empty() {
+                        self.out.send(&ToBrowser::Copy(p.sel_text.clone()));
+                        return;
+                    }
+                }
+            } else if key.eq_ignore_ascii_case("a") || code == "KeyA" {
+                if let Some(p) = self.page.as_mut() {
+                    ensure_text_runs(p, &self.fonts);
+                    if let Some((a, b)) = rush_engine::select_all_range(&p.text_runs) {
+                        apply_page_selection(p, a, b, &self.fonts);
+                        self.full = true;
+                    }
+                    return;
+                }
+            }
+        }
+        let page = self.view.height * 0.9;
+        match key {
+            "ArrowDown" => self.scroll_by(48.0, SCROLL_MS),
+            "ArrowUp" => self.scroll_by(-48.0, SCROLL_MS),
+            "PageDown" => self.scroll_by(page, SCROLL_PAGE_MS),
+            "PageUp" => self.scroll_by(-page, SCROLL_PAGE_MS),
+            " " => self.scroll_by(if m.shift { -page } else { page }, SCROLL_PAGE_MS),
+            "Home" => self.scroll_by(-1e9, SCROLL_PAGE_MS),
+            "End" => self.scroll_by(1e9, SCROLL_PAGE_MS),
+            _ => {}
+        }
+    }
+
+    fn key_up(&mut self, key: &str, code: &str, m: Mods) {
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                js.key_event(&mut p.page, key, code, "", false, false, mods(m));
+            }
+        }
+    }
+
+    fn text_input(&mut self, text: &str) {
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                js.text_input(&mut p.page, text);
+            }
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                js.paste(&mut p.page, text);
+            }
+        }
+    }
+
+    fn scroll_to(&mut self, y: f32) {
+        let vh = self.view.height;
+        let Some(p) = self.page.as_mut() else { return };
+        let max = p
+            .live
+            .as_ref()
+            .map_or(0.0, |l| (l.tree.height - vh).max(0.0));
+        let target = y.clamp(0.0, max);
+        p.scroll.jump(target);
+        p.scroll_y = target;
+    }
+
+    /// Rola `dy` px CSS. `dur` > 0 anima (desligada com
+    /// `prefers-reduced-motion`); 0 vai direto (trackpad).
+    fn scroll_by(&mut self, dy: f32, dur: f64) {
+        self.last_scroll_input = Instant::now();
+        let now = self.now();
+        let vh = self.view.height;
+        let mouse = self.mouse;
+        let dur = if rush_engine::prefers_reduced_motion() {
+            0.0
+        } else {
+            dur
+        };
+        let Some(p) = self.page.as_mut() else { return };
+        if let (Some((mx, my)), Some(live)) = (mouse, p.live.as_mut()) {
+            if live.scroll_box_at(mx, my + p.scroll_y, 0.0, dy) {
+                self.rehover = true;
+                return;
+            }
+        }
+        let max = p
+            .live
+            .as_ref()
+            .map_or(0.0, |l| (l.tree.height - vh).max(0.0));
+        if dur > 0.0 {
+            p.scroll.scroll_by(dy, max, now, dur);
+        } else {
+            let target = (p.scroll.target() + dy).clamp(0.0, max);
+            p.scroll.jump(target);
+        }
+        let before = p.scroll_y;
+        p.scroll_y = p.scroll.tick(now);
+        if !p.scroll.animating() && p.scroll_y != before {
+            self.rehover = true;
+        }
+    }
+
+    // ----------------------------------------------------------- quadros
+
+    fn absorb(&mut self, up: Update) {
+        if up.is_empty() {
+            return;
+        }
+        if up.full {
+            let g = self.gen();
+            if let Some(p) = self.page.as_mut() {
+                p.generation = g;
+            }
+            self.damage.clear();
+            self.fixed_damage.clear();
+        } else {
+            self.damage.extend(up.page);
+            self.fixed_damage.extend(up.fixed);
+        }
+    }
+
+    fn can_frame(&self) -> bool {
+        self.visible && !self.awaiting_ack && self.surface.is_some() && self.page.is_some()
+    }
+
+    /// Há mudança à espera de um quadro.
+    fn dirty(&self) -> bool {
+        let Some(p) = self.page.as_ref() else {
+            return false;
+        };
+        self.full
+            || p.live.is_none()
+            || p.generation != self.shown_gen
+            || !self.damage.is_empty()
+            || !self.fixed_damage.is_empty()
+            || p.live.as_ref().is_some_and(|l| l.needs_layout())
+            || self.shown_scroll != Some((p.scroll_y * self.view.scale).round() as i32)
+    }
+
+    /// Quando a página quer o próximo quadro (rolagem suave, animações).
+    fn wanted_frame(&self, now: f64) -> Option<f64> {
+        let p = self.page.as_ref()?;
+        let scroll = p.scroll.animating().then_some(now);
+        let view = Rect::new(0.0, p.scroll_y, self.view.width, self.view.height);
+        let anim = p.live.as_ref().and_then(|l| l.next_frame(now, view));
+        match (scroll, anim) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn maybe_frame(&mut self) {
+        if !self.can_frame() {
+            return;
+        }
+        let now = self.now();
+        let due = self.dirty()
+            || self
+                .clock
+                .next(now, self.wanted_frame(now), true)
+                .is_some_and(|t| t <= now + 0.5);
+        if due {
+            self.render(now);
+        }
+    }
+
+    fn ensure_layout(&mut self, now: f64) {
+        let (vw, vh) = (self.view.width, self.view.height);
+        let g = self.next_gen + 1;
+        let Some(p) = self.page.as_mut() else { return };
+        self.fonts.set_scope(Some(p.font_owner));
+        let t0 = Instant::now();
+        let mut fresh = false;
+        match p.live.as_mut() {
+            Some(l) if (l.width - vw).abs() <= 0.5 && (l.height - vh).abs() <= 0.5 => {}
+            Some(l) => {
+                l.resize(&p.page, vw, vh, &self.fonts, now);
+                fresh = true;
+            }
+            None => {
+                p.live = Some(Live::new_with_boxes(
+                    &p.page,
+                    vw,
+                    vh,
+                    &self.fonts,
+                    now,
+                    p.js.is_some(),
+                ));
+                fresh = true;
+            }
+        }
+        if fresh {
+            p.last_rebuild = Instant::now();
+            p.rebuild_cost = t0.elapsed();
+            p.layout_ms = t0.elapsed().as_millis() as u32;
+            p.generation = g;
+            self.next_gen = g;
+            if let Some(l) = &p.live {
+                if let Some(js) = p.js.as_mut() {
+                    js.sync_boxes(&p.page, l);
+                }
+                p.scroll.clamp((l.tree.height - vh).max(0.0));
+                p.scroll_y = p.scroll.pos();
+                let st = &p.page.stats;
+                self.out.send(&ToBrowser::Stats(PageStats {
+                    nodes: st.nodes as u32,
+                    parse_ms: st.parse_ms,
+                    layout_ms: l.stats.layout_ms,
+                }));
+            }
+        }
+    }
+
+    fn tick(&mut self, now: f64) {
+        let (vw, vh) = (self.view.width, self.view.height);
+        let Some(p) = self.page.as_mut() else { return };
+        let Some(live) = p.live.as_mut() else { return };
+        let was_scrolling = p.scroll.animating();
+        p.scroll.clamp((live.tree.height - vh).max(0.0));
+        p.scroll_y = p.scroll.tick(now);
+        self.fonts.set_scope(Some(p.font_owner));
+        let view = Rect::new(0.0, p.scroll_y, vw, vh);
+        let t0 = Instant::now();
+        let up = live.frame(&p.page, now, view, &self.fonts);
+        if up.full {
+            let cost = t0.elapsed();
+            p.last_rebuild = Instant::now();
+            p.rebuild_cost = cost;
+            p.layout_ms = cost.as_millis() as u32;
+            p.scroll.clamp((live.tree.height - vh).max(0.0));
+            p.scroll_y = p.scroll.pos();
+            if let Some(js) = p.js.as_mut() {
+                js.sync_boxes(&p.page, live);
+            }
+        }
+        if was_scrolling && !p.scroll.animating() {
+            self.rehover = true;
+        }
+        self.absorb(up);
+    }
+
+    fn sync_viewport_images(&mut self) {
+        let Some(p) = self.page.as_mut() else { return };
+        let Some(live) = p.live.as_mut() else { return };
+        p.last_image_sync_y = Some(p.scroll_y);
+        p.last_image_sync_at = Instant::now();
+        p.force_image_sync = false;
+        let y_min = (p.scroll_y - self.view.height).max(0.0);
+        let y_max = p.scroll_y + self.view.height * 2.0;
+        let keys = p
+            .page
+            .viewport_image_keys(live.styles(), live.anchors(), y_min, y_max);
+        let (mut restore_tasks, mut missing) = p.image_store.plan_restore(&keys, &p.page.images);
+        restore_tasks.retain(|t| p.restoring_images.insert(t.key.clone()));
+        let lazy_reqs = p.page.viewport_image_requests(
+            live.styles(),
+            live.anchors(),
+            &*self.loader,
+            &p.requested_images,
+            y_min,
+            y_max,
+        );
+        for r in lazy_reqs {
+            if p.requested_images.insert(r.key.clone()) {
+                missing.push(r);
+            }
+        }
+        if !restore_tasks.is_empty() || !missing.is_empty() {
+            p.pending_images += 1;
+            let nav = self.nav;
+            let loader = self.loader.clone();
+            let tx = self.tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("rush-view-images".into())
+                .spawn(move || {
+                    let decoder = rush_image::Decoder;
+                    let mut got = Vec::with_capacity(restore_tasks.len() + missing.len());
+                    for task in restore_tasks {
+                        match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            task.decode(&decoder)
+                        })) {
+                            Ok(Ok(fetched)) => got.push(fetched),
+                            Ok(Err(req)) => missing.push(req),
+                            Err(_) => {}
+                        }
+                    }
+                    if !missing.is_empty() {
+                        let fetched = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            rush_engine::fetch_images_store(&missing, &*loader, Some(&decoder))
+                        }))
+                        .unwrap_or_default();
+                        got.extend(fetched);
+                    }
+                    let _ = tx.send(Event::Images {
+                        nav,
+                        images: got,
+                        dynamic: true,
+                    });
+                });
+            if spawned.is_err() {
+                p.pending_images = p.pending_images.saturating_sub(1);
+            }
+        }
+    }
+
+    fn render(&mut self, now: f64) {
+        let t0 = Instant::now();
+        self.ensure_layout(now);
+        self.tick(now);
+        let should_sync_images = self.page.as_ref().is_some_and(|p| {
+            p.force_image_sync
+                || p.last_image_sync_y
+                    .map_or(true, |y| (p.scroll_y - y).abs() >= 160.0)
+                || p.last_image_sync_at.elapsed() >= Duration::from_millis(120)
+        });
+        let s = self.view.scale;
+        let Some(surface) = self.surface.as_mut() else {
+            return;
+        };
+        let (pw, ph) = surface.size();
+        let Some(p) = self.page.as_ref() else { return };
+        let Some(live) = p.live.as_ref() else { return };
+        let whole = Rect::new(0.0, 0.0, pw as f32, ph as f32);
+        let scroll = (p.scroll_y * s).round() as i32;
+        let damage = std::mem::take(&mut self.damage);
+        let fixed = std::mem::take(&mut self.fixed_damage);
+        self.fonts.set_scope(Some(p.font_owner));
+        let (_, changed) = self.raster.update(
+            &live.tree,
+            p.generation,
+            (pw, ph),
+            s,
+            scroll,
+            &damage,
+            &self.fonts,
+        );
+        let scroll_delta = (!self.full && self.shown_gen == p.generation)
+            .then_some(self.shown_scroll)
+            .flatten()
+            .map(|old| scroll - old)
+            .filter(|&d| d != 0 && d.unsigned_abs() < ph);
+        let rects_to_paint: Vec<Rect> = if let Some(d) = scroll_delta {
+            let n = d.unsigned_abs();
+            let mut dirty_rects = Vec::new();
+            let strip = if d > 0 {
+                Rect::new(0.0, (ph - n) as f32, pw as f32, n as f32)
+            } else {
+                Rect::new(0.0, 0.0, pw as f32, n as f32)
+            };
+            dirty_rects.push(strip);
+            for r in &damage {
+                let m = raster::snap(
+                    Rect::new(r.x * s, r.y * s - scroll as f32, r.w * s, r.h * s).outset(2.0),
+                )
+                .intersect(&whole);
+                if m.w > 0.0 && m.h > 0.0 {
+                    dirty_rects.push(m);
+                }
+            }
+            for f in &fixed {
+                let m = raster::snap(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s).outset(2.0))
+                    .intersect(&whole);
+                if m.w > 0.0 && m.h > 0.0 {
+                    dirty_rects.push(m);
+                }
+            }
+            for item in &live.tree.fixed {
+                if matches!(item, DisplayItem::Clip(_) | DisplayItem::PopLayer) {
+                    continue;
+                }
+                let b = item.bounds();
+                let fr = raster::snap(Rect::new(b.x * s, b.y * s, b.w * s, b.h * s).outset(2.0))
+                    .intersect(&whole);
+                if fr.w > 0.0 && fr.h > 0.0 {
+                    dirty_rects.push(fr);
+                    let fr_shifted = raster::snap(Rect::new(
+                        fr.x,
+                        fr.y - d as f32,
+                        fr.w,
+                        fr.h,
+                    ))
+                    .intersect(&whole);
+                    if fr_shifted.w > 0.0 && fr_shifted.h > 0.0 {
+                        dirty_rects.push(fr_shifted);
+                    }
+                }
+            }
+            self.full = false;
+            self.shown_scroll = Some(scroll);
+            self.shown_gen = p.generation;
+            let coalesced = raster::coalesce(dirty_rects);
+            if coalesced.is_empty() {
+                return;
+            }
+            coalesced
+        } else {
+            let mut region = changed;
+            let mut add = |r: Rect| region = Some(region.map_or(r, |x| x.union(&r)));
+            for f in fixed {
+                add(raster::snap(
+                    Rect::new(f.x * s, f.y * s, f.w * s, f.h * s).outset(2.0),
+                ));
+            }
+            if self.full || self.shown_scroll != Some(scroll) || self.shown_gen != p.generation {
+                add(whole);
+            }
+            self.full = false;
+            self.shown_scroll = Some(scroll);
+            self.shown_gen = p.generation;
+            let Some(r) = region
+                .map(|r| raster::snap(r).intersect(&whole))
+                .filter(|r| r.w > 0.0 && r.h > 0.0)
+            else {
+                return;
+            };
+            vec![r]
+        };
+        // Compõe na superfície: desloca em-lugar na rolagem e repinta só as faixas/fixed/danos.
+        let px = surface.pixels();
+        if let Some(d) = scroll_delta {
+            let row = pw as usize;
+            let total = row * ph as usize;
+            let shift_px = d.unsigned_abs() as usize * row;
+            if d > 0 {
+                px.copy_within(shift_px..total, 0);
+            } else {
+                px.copy_within(0..total - shift_px, shift_px);
+            }
+        }
+        for &r in &rects_to_paint {
+            raster::blit(self.raster.pixels(), pw, r, px, pw, ph, 0, 0);
+            let mut c = Canvas::new(px, pw, ph);
+            c.set_clip(r);
+            for m in &p.sel_rects {
+                let sr = Rect::new(m.x * s, m.y * s - scroll as f32, m.w * s, m.h * s);
+                let hit = sr.intersect(&r);
+                if hit.w > 0.0 && hit.h > 0.0 {
+                    c.fill_rect(sr, Color::rgba(76, 132, 255, 95));
+                }
+            }
+            for (i, m) in p.find_matches.iter().enumerate() {
+                let sr = Rect::new(m.x * s, m.y * s - scroll as f32, m.w * s, m.h * s);
+                let hit = sr.intersect(&r);
+                if hit.w > 0.0 && hit.h > 0.0 {
+                    let col = if p.find_current == Some(i) {
+                        Color::rgba(255, 145, 50, 155)
+                    } else {
+                        Color::rgba(255, 235, 59, 115)
+                    };
+                    c.fill_rect(sr, col);
+                }
+            }
+            c.draw_list(&live.tree.fixed, 0.0, 0.0, s, &self.fonts);
+        }
+        let rects: Vec<IRect> = rects_to_paint
+            .iter()
+            .map(|r| IRect {
+                x: r.x as u32,
+                y: r.y as u32,
+                w: r.w as u32,
+                h: r.h as u32,
+            })
+            .collect();
+        let pixels = match surface {
+            Surface::Shared { .. } => None,
+            Surface::Inline { px, w, .. } => {
+                let total: usize = rects.iter().map(|r| r.w as usize * r.h as usize).sum();
+                let mut v = Vec::with_capacity(total);
+                for rect in &rects {
+                    for y in rect.y..rect.y + rect.h {
+                        let at = y as usize * *w as usize + rect.x as usize;
+                        v.extend_from_slice(&px[at..at + rect.w as usize]);
+                    }
+                }
+                Some(v)
+            }
+        };
+        self.frame_seq += 1;
+        let paint_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        self.clock.frame(now);
+        self.clock.cost(paint_us as f64 / 1000.0);
+        let frame = Frame {
+            seq: self.frame_seq,
+            input: self.last_input,
+            width: pw,
+            height: ph,
+            rects,
+            pixels,
+            page_height: live.tree.height.max(0.0),
+            scroll_y: p.scroll_y.max(0.0),
+            paint_us,
+        };
+        if self.out.send(&ToBrowser::Frame(frame)) {
+            self.awaiting_ack = true;
+        }
+        if should_sync_images {
+            self.sync_viewport_images();
+        }
+    }
+
+    // ------------------------------------------------- captura sem janela
+
+    fn maybe_capture(&mut self) {
+        if self.capture.is_none() || self.page.is_none() || self.loaded_nav != self.nav || self.nav == 0 {
+            return;
+        }
+        self.queue_dynamic_images();
+        let Some(c) = &self.capture else { return };
+        let js_quiet = self
+            .page
+            .as_ref()
+            .and_then(|p| p.js.as_ref())
+            .map_or(true, PageJs::quiet);
+        let pending_images = self.page.as_ref().is_some_and(|p| p.pending_images > 0);
+        if (!js_quiet || pending_images) && Instant::now() < c.deadline {
+            return;
+        }
+        let max_h = c.max_height;
+        self.capture = None;
+        let (w, vh) = (self.view.width, self.view.height);
+        let Some(p) = self.page.as_mut() else { return };
+        self.fonts.set_scope(Some(p.font_owner));
+        let t0 = Instant::now();
+        let tree = p.page.layout(w, vh, &self.fonts);
+        let layout_ms = t0.elapsed().as_millis();
+        let pw = w.round().max(1.0) as u32;
+        let h = (tree.height.ceil() as u32).clamp(vh.round().max(1.0) as u32, max_h);
+        let mut px = vec![0u32; pw as usize * h as usize];
+        {
+            let mut c = Canvas::new(&mut px, pw, h);
+            c.clear(tree.background);
+            c.draw_list(&tree.items, 0.0, 0.0, 1.0, &self.fonts);
+            c.draw_list(&tree.fixed, 0.0, 0.0, 1.0, &self.fonts);
+        }
+        let st = &p.page.stats;
+        let mut report = format!(
+            "  título: {}\n  nós: {} · fontes da web: {} · imagens: {} · layout: {layout_ms} ms · itens: {} · altura: {:.0}px",
+            p.page.title,
+            st.nodes,
+            st.fonts,
+            st.images,
+            tree.items.len(),
+            tree.height
+        );
+        if let Some(js) = p.js.as_mut() {
+            report.push('\n');
+            report.push_str(&js.report(&mut p.page));
+        }
+        // Para onde vai a memória do renderer.
+        let images: usize = p
+            .page
+            .images
+            .values()
+            .map(|pic| pic.image.px.len() * 4)
+            .sum();
+        let (rw, rh) = self.raster.size();
+        report.push_str(&format!(
+            "\n  partes: imagens decodificadas {:.1} MB ({}) · raster {:.1} MB · cache de camadas {:.1} MB · faces de fonte abertas {}",
+            images as f64 / 1048576.0,
+            p.page.images.len(),
+            (rw as usize * rh as usize * 4) as f64 / 1048576.0,
+            rush_paint::cache_bytes() as f64 / 1048576.0,
+            self.fonts.loaded_faces(),
+        ));
+        if let Some(m) = rush_sys::self_memory() {
+            report.push_str(&format!(
+                "\n  renderer: conjunto de trabalho {:.1} MB (pico {:.1}) · privada {:.1} MB",
+                m.working_set as f64 / 1048576.0,
+                m.peak_working_set as f64 / 1048576.0,
+                m.private as f64 / 1048576.0
+            ));
+        }
+        if std::env::var_os("RUSH_SANDBOX_PROBE").is_some() {
+            report.push_str(&probe());
+        }
+        self.out.send(&ToBrowser::Captured {
+            width: pw,
+            height: h,
+            pixels: px,
+            report: clip(&report, rush_ipc::MAX_TEXT - 16),
+        });
+    }
+}
+
+/// Texto cortado em `max` bytes (na fronteira de um caractere).
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn error_page(url: &str, msg: &str, loader: &dyn ResourceLoader) -> Page {
+    let mut p = Page::from_html(url, &crate::internal::error_page(url, msg), loader);
+    p.title = "Erro ao carregar".into();
+    p
+}
+
+/// Thread de carga de uma navegação: monta o documento (as folhas de
+/// estilo vêm pelo IPC), depois fontes (até o prazo do primeiro desenho) e
+/// imagens.
+fn load(nav: u64, url: String, error: Option<String>, loader: Arc<IpcLoader>, tx: Sender<Event>) {
+    let decoder = rush_image::Decoder;
+    let is_error = error.is_some();
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let page = match &error {
+            Some(msg) => Ok(error_page(&url, msg, &*loader)),
+            None => rush_engine::load_document(&url, &*loader, Some(&decoder)),
+        };
+        page.map(|page| {
+            let (mut images, fonts) = page.subresource_requests(&*loader);
+            images.retain(|r| !r.lazy);
+            (page, images, fonts)
+        })
+    }));
+    let (result, images, fonts) = match outcome {
+        Ok(Ok((page, images, fonts))) => (Ok(Box::new(page)), images, fonts),
+        Ok(Err(e)) => (Err(e.to_string()), Vec::new(), Vec::new()),
+        Err(_) => (
+            Err("falha interna do motor ao processar a página".to_string()),
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
+    let fonts = if webfonts::disabled() {
+        Vec::new()
+    } else {
+        fonts
+    };
+    let t0 = Instant::now();
+    let requested_images: HashSet<String> = images.iter().map(|r| r.key.clone()).collect();
+    let mut loaded = Some((url, result, requested_images));
+    webfonts::fetch_all(
+        loader,
+        fonts,
+        images,
+        decoder,
+        webfonts::FONT_BUDGET,
+        |ev| {
+            let ev = match ev {
+                Fetch::Early(fonts) => {
+                    let Some((url, mut result, requested_images)) = loaded.take() else {
+                        return;
+                    };
+                    if let Ok(page) = &mut result {
+                        page.stats.font_ms = t0.elapsed().as_millis() as u32;
+                    }
+                    Event::Loaded {
+                        nav,
+                        url,
+                        error: is_error,
+                        result,
+                        fonts,
+                        requested_images,
+                    }
+                }
+                Fetch::Late(f) => Event::Fonts {
+                    nav,
+                    fonts: vec![f],
+                },
+                Fetch::Images(images) => Event::Images {
+                    nav,
+                    images,
+                    dynamic: false,
+                },
+            };
+            let _ = tx.send(ev);
+        },
+    );
+    let _ = tx.send(Event::LoadDone { nav });
+}
+
+/// Testa o que a sandbox bloqueia (`RUSH_SANDBOX_PROBE=1`, só na captura).
+fn probe() -> String {
+    let mut out = String::from("\n  sandbox (testado de dentro do renderer):");
+    let mut line = |what: &str, allowed: bool| {
+        out.push_str(&format!(
+            "\n    {what}: {}",
+            if allowed { "PERMITIDO" } else { "bloqueado" }
+        ));
+    };
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    if let Some(h) = &home {
+        line(
+            "listar a pasta do usuário",
+            std::fs::read_dir(h).is_ok_and(|mut d| d.next().is_some()),
+        );
+    }
+    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+        let f = std::path::Path::new(&p).join("Rush").join("Cookies.txt");
+        line("ler os cookies do perfil", std::fs::read(&f).is_ok());
+    }
+    let tmp = std::env::temp_dir().join(format!("rush-probe-{}.txt", std::process::id()));
+    let wrote = std::fs::write(&tmp, b"x").is_ok();
+    let _ = std::fs::remove_file(&tmp);
+    line("gravar na pasta temporária", wrote);
+    if let Some(h) = &home {
+        let f = std::path::Path::new(h).join(format!("rush-probe-{}.txt", std::process::id()));
+        let wrote = std::fs::write(&f, b"x").is_ok();
+        let _ = std::fs::remove_file(&f);
+        line("gravar na pasta do usuário", wrote);
+    }
+    let sysfont = std::path::Path::new("C:\\Windows\\Fonts\\segoeui.ttf");
+    if cfg!(windows) {
+        line("ler fontes do sistema", std::fs::metadata(sysfont).is_ok());
+    }
+    let spawned = std::process::Command::new(if cfg!(windows) { "cmd.exe" } else { "sh" })
+        .arg(if cfg!(windows) { "/c" } else { "-c" })
+        .arg("exit 0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok();
+    line("criar processos", spawned);
+    let net = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([1, 1, 1, 1], 443)),
+        Duration::from_millis(1500),
+    )
+    .is_ok();
+    line("abrir conexão TCP direta (1.1.1.1:443)", net);
+    let udp = std::net::UdpSocket::bind("0.0.0.0:0").is_ok();
+    line("criar socket UDP", udp);
+    out
+}
+
+fn ensure_text_runs(p: &mut PageState, fonts: &Fonts) {
+    if p.text_runs_gen != p.generation {
+        p.text_runs = p.live.as_ref().map_or_else(Vec::new, |live| {
+            fonts.set_scope(Some(p.font_owner));
+            rush_engine::collect_text_runs(&live.tree.items, fonts)
+        });
+        p.text_runs_gen = p.generation;
+    }
+}
+
+fn clear_page_selection(p: &mut PageState) -> bool {
+    let had = !p.sel_rects.is_empty() || !p.sel_text.is_empty() || p.sel_anchor.is_some();
+    p.sel_anchor = None;
+    p.sel_focus = None;
+    p.sel_rects.clear();
+    p.sel_text.clear();
+    if let Some(js) = p.js.as_mut() {
+        js.set_selection_text(String::new());
+    }
+    had
+}
+
+fn apply_page_selection(p: &mut PageState, a: TextPos, b: TextPos, fonts: &Fonts) {
+    p.sel_anchor = Some(a);
+    p.sel_focus = Some(b);
+    if a == b {
+        p.sel_rects.clear();
+        p.sel_text.clear();
+    } else {
+        fonts.set_scope(Some(p.font_owner));
+        p.sel_rects = rush_engine::selection_rects(&p.text_runs, a, b, fonts);
+        p.sel_text = rush_engine::extract_selected_text(&p.text_runs, a, b);
+    }
+    if let Some(js) = p.js.as_mut() {
+        js.set_selection_text(p.sel_text.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rush_engine::TextMeasurer;
+
+    #[test]
+    fn coalesce_events_merges_mousemove_and_wheel() {
+        let events = vec![
+            Event::Msg(ToRenderer::Input {
+                seq: 1,
+                event: InputEvent::MouseMove { x: 1.0, y: 2.0 },
+            }),
+            Event::Msg(ToRenderer::Input {
+                seq: 2,
+                event: InputEvent::MouseMove { x: 10.0, y: 20.0 },
+            }),
+            Event::Msg(ToRenderer::Input {
+                seq: 3,
+                event: InputEvent::Wheel {
+                    dy: 30.0,
+                    smooth: true,
+                },
+            }),
+            Event::Msg(ToRenderer::Input {
+                seq: 4,
+                event: InputEvent::Wheel {
+                    dy: 45.0,
+                    smooth: true,
+                },
+            }),
+            Event::Msg(ToRenderer::Input {
+                seq: 5,
+                event: InputEvent::Click {
+                    x: 10.0,
+                    y: 20.0,
+                    button: Button::Left,
+                    mods: Mods::default(),
+                },
+            }),
+            Event::Msg(ToRenderer::Input {
+                seq: 6,
+                event: InputEvent::MouseMove { x: 15.0, y: 25.0 },
+            }),
+        ];
+        let out = coalesce_events(events);
+        assert_eq!(out.len(), 4);
+        assert!(matches!(
+            out[0],
+            Event::Msg(ToRenderer::Input {
+                seq: 2,
+                event: InputEvent::MouseMove { x: 10.0, y: 20.0 }
+            })
+        ));
+        assert!(matches!(
+            out[1],
+            Event::Msg(ToRenderer::Input {
+                seq: 4,
+                event: InputEvent::Wheel { dy: 75.0, smooth: true }
+            })
+        ));
+        assert!(matches!(
+            out[2],
+            Event::Msg(ToRenderer::Input {
+                seq: 5,
+                event: InputEvent::Click { .. }
+            })
+        ));
+        assert!(matches!(
+            out[3],
+            Event::Msg(ToRenderer::Input {
+                seq: 6,
+                event: InputEvent::MouseMove { x: 15.0, y: 25.0 }
+            })
+        ));
+    }
+
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn decode_sent(buf: &[u8]) -> Vec<ToBrowser> {
+        let mut cur = std::io::Cursor::new(buf);
+        let mut msgs = Vec::new();
+        while let Ok(Some(frame)) = read_message(&mut cur) {
+            if let Ok(msg) = ToBrowser::decode(&frame) {
+                msgs.push(msg);
+            }
+        }
+        msgs
+    }
+
+    fn test_renderer(html: &str, with_js: bool) -> (Renderer, Arc<Mutex<Vec<u8>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let out = Out::new(Box::new(SharedWriter(sent.clone())));
+        let loader = IpcLoader::new(out.clone());
+        let (tx, _rx) = mpsc::channel();
+        let fonts = Fonts::system().expect("system fonts");
+        let mut r = Renderer {
+            out,
+            tx,
+            loader: loader.clone(),
+            fonts,
+            cfg: Config { js: with_js },
+            thread_mode: true,
+            nav: 1,
+            page: None,
+            loaded_nav: 1,
+            view: Viewport {
+                width: 800.0,
+                height: 600.0,
+                scale: 1.0,
+            },
+            surface: Some(Surface::Inline {
+                px: vec![0; 800 * 600],
+                w: 800,
+                h: 600,
+            }),
+            visible: true,
+            raster: PageRaster::new(),
+            damage: Vec::new(),
+            fixed_damage: Vec::new(),
+            full: true,
+            shown_scroll: None,
+            shown_gen: 0,
+            frame_seq: 0,
+            awaiting_ack: false,
+            last_input: 0,
+            mouse: None,
+            hover_link: None,
+            cursor: Cursor::Default,
+            rehover: false,
+            epoch: Instant::now(),
+            clock: FrameClock::new(60.0),
+            capture: None,
+            next_gen: 1,
+            last_hidden_pump: Instant::now(),
+            last_js_pump: Instant::now(),
+            last_scroll_input: Instant::now(),
+            quit: false,
+            profile: None,
+            has_opener: false,
+            preloaded_storage: None,
+        };
+        let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
+        let js = if with_js {
+            let mut pj = PageJs::attach(
+                &mut page,
+                loader,
+                (800.0, 600.0),
+                Vec::new(),
+                Arc::new(|| {}),
+            );
+            let _ = pj.pump(&mut page, (800.0, 600.0), 0.0, false, &r.fonts);
+            Some(pj)
+        } else {
+            None
+        };
+        let live = Live::new(&page, 800.0, 600.0, &r.fonts, 0.0);
+        let generation = r.gen();
+        r.page = Some(PageState {
+            page,
+            live: Some(live),
+            generation,
+            scroll: SmoothScroll::new(),
+            scroll_y: 0.0,
+            js,
+            layout_ms: 0,
+            font_owner: 0,
+            dom_dirty: false,
+            dom_mutations: Vec::new(),
+            images_dirty: false,
+            requested_images: HashSet::new(),
+            pending_images: 0,
+            image_store: ImageStore::default(),
+            last_image_sync_y: None,
+            last_image_sync_at: Instant::now(),
+            force_image_sync: false,
+            pending_image_invalidate: false,
+            restoring_images: HashSet::new(),
+            last_rebuild: Instant::now(),
+            rebuild_cost: Duration::ZERO,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_current: None,
+            text_runs: Vec::new(),
+            text_runs_gen: u64::MAX,
+            sel_anchor: None,
+            sel_focus: None,
+            sel_rects: Vec::new(),
+            sel_text: String::new(),
+            sel_dragging: false,
+            sel_drag_origin: (0.0, 0.0),
+            sel_moved: false,
+            sel_last_click: None,
+        });
+        (r, sent)
+    }
+
+    #[test]
+    fn page_text_selection_drag_dblclick_ctrl_a_ctrl_c() {
+        let (mut r, sent) = test_renderer("<p>Hello world</p>", false);
+        {
+            let p = r.page.as_mut().unwrap();
+            ensure_text_runs(p, &r.fonts);
+            assert!(!p.text_runs.is_empty());
+        }
+        let run = r.page.as_ref().unwrap().text_runs[0].clone();
+        let mid_y = run.top + run.height * 0.5;
+        let x_start = run.x;
+        let x_end = run.x + run.width;
+
+        // Drag across the text run
+        r.mouse_down(x_start, mid_y, Button::Left, Mods::default());
+        r.mouse_move(x_end, mid_y);
+        r.mouse_up(x_end, mid_y, Button::Left, Mods::default());
+        assert_eq!(r.page.as_ref().unwrap().sel_text, "Hello world");
+        assert!(!r.page.as_ref().unwrap().sel_rects.is_empty());
+
+        // Ctrl+C emits ToBrowser::Copy("Hello world")
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        r.key_down("c", "KeyC", "", ctrl, false);
+        let msgs = decode_sent(&sent.lock().unwrap());
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, ToBrowser::Copy(t) if t == "Hello world")));
+
+        // Click without drag on empty space clears selection
+        r.click(700.0, 500.0, Button::Left, Mods::default());
+        assert!(r.page.as_ref().unwrap().sel_text.is_empty());
+        assert!(r.page.as_ref().unwrap().sel_rects.is_empty());
+
+        // Double-click selects the word under cursor ("Hello")
+        let hello_x = run.x + r.fonts.advance("He", &run.font);
+        r.click(hello_x, mid_y, Button::Left, Mods::default());
+        r.click(hello_x, mid_y, Button::Left, Mods::default());
+        assert_eq!(r.page.as_ref().unwrap().sel_text, "Hello");
+
+        // Ctrl+A selects all document text
+        r.key_down("a", "KeyA", "", ctrl, false);
+        assert_eq!(r.page.as_ref().unwrap().sel_text, "Hello world");
+    }
+}

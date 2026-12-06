@@ -305,6 +305,20 @@ pub(crate) fn run(rt: &mut Runtime, idx: usize) {
             if external {
                 fire(rt, Target::Node(node), "load", false);
             }
+            if let Some(u) = with(|s| {
+                s.scripts[idx].url.clone().filter(|u| {
+                    s.modules_pending == 0
+                        && s.module_jobs.iter().all(|j| j.done)
+                        && !s.script_waiters.iter().any(|(w, _)| w == u)
+                        && !s.scripts.iter().enumerate().any(|(i, r)| {
+                            i != idx && r.status != ScriptStatus::Done && r.url.as_deref() == Some(u.as_str())
+                        })
+                })
+            }) {
+                with(|s| {
+                    s.script_cache.remove(&u);
+                });
+            }
         }
     }
 }
@@ -394,6 +408,9 @@ pub(crate) fn pump(rt: &mut Runtime) {
                 with(|s| {
                     s.load_fired = true;
                     s.ready_state = ReadyState::Complete;
+                    if s.script_waiters.is_empty() && s.modules_pending == 0 {
+                        s.script_cache.retain(|_, v| v.is_none());
+                    }
                 });
                 fire(rt, Target::Node(NodeId::ROOT), "readystatechange", false);
                 crate::checkpoint(rt);

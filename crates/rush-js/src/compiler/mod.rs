@@ -43,6 +43,8 @@ enum Mode {
     Script,
     Module,
     Function,
+    /// Código de `eval` direto.
+    Eval,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +67,8 @@ struct CScope {
     has_env: bool,
     static_cache: Option<Rc<StaticScope>>,
     reg_mark: u32,
+    /// Escopo de `with` (ambiente de 1 slot com o objeto).
+    is_with: bool,
 }
 
 enum CtlKind {
@@ -166,6 +170,15 @@ pub(crate) struct Compiler<'h> {
     completion: Option<u32>,
     /// Profundidade de blocos no topo do script (0 = topo do programa).
     block_depth: u32,
+    /// `with` abertos nesta função; `outer_with`: há `with` na cadeia
+    /// estática externa. Sem nenhum dos dois, nomes não precisam de checagem
+    /// dinâmica.
+    with_count: u32,
+    outer_with: bool,
+    withs: Vec<WithRef>,
+    evals: Vec<EvalSite>,
+    /// `eval` direto não estrito em código global: `var` vai para o global.
+    eval_var_global: bool,
 }
 
 /// Compila o topo de um script ou módulo.
@@ -182,6 +195,24 @@ pub(crate) fn compile_program(
     };
     let mut c = Compiler::new(heap, script, None, analysis, prog.strict, mode);
     c.program(prog)?;
+    Ok(c.finish(Atom::from(""), 0, None, None))
+}
+
+/// Compila o código de um `eval` direto. `outer` é a cadeia estática do
+/// ponto da chamada (os ambientes do chamador, em tempo de execução).
+pub(crate) fn compile_eval(
+    heap: &mut Heap,
+    prog: &Program,
+    script: Rc<ScriptInfo>,
+    outer: Option<Rc<StaticScope>>,
+    var_global: bool,
+) -> CResult<Rc<Code>> {
+    // Todos os nomes declarados no topo entram na análise (como num módulo),
+    // para que closures internas capturem as ligações locais do `eval`.
+    let analysis = analyze_program(&prog.body, true, prog.strict);
+    let mut c = Compiler::new(heap, script, outer, analysis, prog.strict, Mode::Eval);
+    c.eval_var_global = var_global && !prog.strict;
+    c.eval_program(prog)?;
     Ok(c.finish(Atom::from(""), 0, None, None))
 }
 
@@ -221,6 +252,7 @@ pub(crate) fn make_func_info(
         script,
         scope,
         name,
+        name_str: std::cell::Cell::new(None),
         code: RefCell::new(None),
         length,
         src_range,
@@ -306,6 +338,12 @@ impl<'h> Compiler<'h> {
         strict: bool,
         mode: Mode,
     ) -> Self {
+        let mut outer_with = false;
+        let mut cur = outer.as_ref();
+        while let Some(s) = cur {
+            outer_with |= s.is_with;
+            cur = s.parent.as_ref();
+        }
         Compiler {
             heap,
             script,
@@ -336,6 +374,11 @@ impl<'h> Compiler<'h> {
             flags: FnFlags::default(),
             completion: None,
             block_depth: 0,
+            with_count: 0,
+            outer_with,
+            withs: Vec::new(),
+            evals: Vec::new(),
+            eval_var_global: false,
         }
     }
 
@@ -367,6 +410,8 @@ impl<'h> Compiler<'h> {
             name,
             script: self.script,
             module: self.module_info.map(Rc::new),
+            withs: self.withs,
+            evals: self.evals,
         })
     }
 
@@ -598,6 +643,7 @@ impl<'h> Compiler<'h> {
             has_env,
             static_cache: None,
             reg_mark,
+            is_with: false,
         });
         // TDZ: ligações léxicas começam vazias.
         let lex: Vec<(Atom, Loc)> = self
@@ -651,6 +697,7 @@ impl<'h> Compiler<'h> {
                     })
                     .collect(),
                 parent: parent.clone(),
+                is_with: s.is_with,
             });
             s.static_cache = Some(st.clone());
             parent = Some(st);
@@ -697,7 +744,98 @@ impl<'h> Compiler<'h> {
         }
     }
 
+    /// Saltos até os ambientes de `with` atravessados antes de achar a
+    /// ligação de `name` (do mais interno para fora). Vazio fora de `with`.
+    fn with_hops(&self, name: &Atom) -> Vec<u16> {
+        let mut out = Vec::new();
+        if self.with_count == 0 && !self.outer_with {
+            return out;
+        }
+        let mut hops: u32 = 0;
+        for s in self.scopes.iter().rev() {
+            if s.names.contains_key(name) {
+                return out;
+            }
+            if s.is_with {
+                out.push(hops as u16);
+            }
+            if s.has_env {
+                hops += 1;
+            }
+        }
+        let mut cur = self.outer.as_ref();
+        while let Some(s) = cur {
+            if s.names.iter().any(|b| &b.name == name) {
+                return out;
+            }
+            if s.is_with {
+                out.push(hops as u16);
+            }
+            hops += 1;
+            cur = s.parent.as_ref();
+        }
+        out
+    }
+
+    /// Começa uma referência a `name` que pode cair num objeto de `with`:
+    /// emite as consultas (`WithHas`) e devolve os índices a ligar ao caminho
+    /// do objeto. `None` = resolução só estática.
+    fn with_begin(&mut self, name: &Atom) -> Option<(Vec<usize>, u32)> {
+        let hops = self.with_hops(name);
+        if hops.is_empty() {
+            return None;
+        }
+        let site = self.site(name);
+        let mut refs = Vec::with_capacity(hops.len());
+        for h in hops {
+            refs.push(self.withs.len());
+            self.withs.push(WithRef {
+                hops: h,
+                site,
+                target: 0,
+            });
+            self.emit(Op::WithHas((self.withs.len() - 1) as u32));
+        }
+        Some((refs, site))
+    }
+
+    /// Fim do caminho estático: salta o caminho do objeto, que começa aqui
+    /// (com o objeto do `with` no topo). Devolve o salto a remendar no fim.
+    fn with_object_path(&mut self, refs: Vec<usize>) -> usize {
+        let j = self.emit(Op::Jump(0));
+        let t = self.here() as u32;
+        for i in refs {
+            self.withs[i].target = t;
+        }
+        j
+    }
+
     fn load_name(&mut self, name: &Atom) {
+        let Some((refs, site)) = self.with_begin(name) else {
+            return self.load_name_static(name);
+        };
+        self.load_name_static(name);
+        let j = self.with_object_path(refs);
+        self.emit(Op::GetProp(site));
+        self.patch_here(j);
+    }
+
+    /// Guarda o topo da pilha (consumindo-o) na variável. `init` é a
+    /// inicialização da declaração (sem checagem de `const`/TDZ).
+    fn store_name(&mut self, name: &Atom, init: bool) {
+        let Some((refs, site)) = self.with_begin(name) else {
+            return self.store_name_static(name, init);
+        };
+        self.store_name_static(name, init);
+        let j = self.with_object_path(refs);
+        // `[valor obj]` → `[obj valor]` → `SetProp` → descarta.
+        self.emit(Op::Swap);
+        self.emit(Op::SetProp(site));
+        self.emit(Op::Pop);
+        self.patch_here(j);
+    }
+
+    fn load_name_static(&mut self, name: &Atom) {
         match self.resolve(name) {
             Resolved::Reg(r, _, check) => {
                 self.emit(Op::GetReg(r));
@@ -729,7 +867,7 @@ impl<'h> Compiler<'h> {
 
     /// Guarda o topo da pilha (consumindo-o) na variável. `init` é a
     /// inicialização da declaração (sem checagem de `const`/TDZ).
-    fn store_name(&mut self, name: &Atom, init: bool) {
+    fn store_name_static(&mut self, name: &Atom, init: bool) {
         let r = self.resolve(name);
         if !init {
             let (kind, check) = match &r {
@@ -738,7 +876,7 @@ impl<'h> Compiler<'h> {
                 Resolved::Global => (BindKind::Var, false),
             };
             if check {
-                self.load_name(name);
+                self.load_name_static(name);
                 self.emit(Op::Pop);
             }
             match kind {
@@ -824,7 +962,7 @@ impl<'h> Compiler<'h> {
             let Some(name) = f.name.clone() else { continue };
             self.at(f.start);
             self.closure(f, None);
-            if self.mode == Mode::Script && self.scopes.len() <= 1 && !in_block {
+            if self.global_vars() && self.scopes.len() <= 1 && !in_block {
                 let s = self.site(&name);
                 self.emit(Op::SetGlobal(s));
                 continue;
@@ -843,7 +981,7 @@ impl<'h> Compiler<'h> {
 
     /// Guarda no `var` de mesmo nome do escopo de função (Anexo B).
     fn store_to_fn_scope(&mut self, name: &Atom) {
-        if self.mode == Mode::Script {
+        if self.global_vars() {
             let s = self.site(name);
             self.emit(Op::SetGlobal(s));
             return;
@@ -1028,6 +1166,60 @@ impl<'h> Compiler<'h> {
         self.emit(Op::DeclareGlobals(0));
         // Escopo vazio do topo (só para registradores e temporários).
         self.enter_scope(FN_SCOPE, &[], &HashMap::new(), false);
+        let c = self.alloc_reg();
+        self.completion = Some(c);
+        self.hoist_functions(body, false)?;
+        self.stmts(body)?;
+        self.emit(Op::GetReg(c));
+        self.emit(Op::Return);
+        Ok(())
+    }
+
+    /// `var` e funções do topo vão para o objeto global.
+    fn global_vars(&self) -> bool {
+        self.mode == Mode::Script || (self.mode == Mode::Eval && self.eval_var_global)
+    }
+
+    /// Topo do código de um `eval` direto. Declarações léxicas ficam num
+    /// escopo próprio; `var`/funções vão para o global (código global não
+    /// estrito) ou também ficam locais. Limitação conhecida: um `eval` não
+    /// estrito dentro de função não cria `var` visível no resto da função.
+    fn eval_program(&mut self, prog: &Program) -> CResult<()> {
+        let body = &prog.body;
+        let mut decls: Vec<(Atom, BindKind)> = Vec::new();
+        if self.eval_var_global {
+            let mut g = GlobalDecls {
+                from_eval: true,
+                ..GlobalDecls::default()
+            };
+            let mut vars = Vec::new();
+            var_names(body, self.strict, &mut vars);
+            for v in scope::dedup(vars) {
+                let k = self.key_of(&v);
+                g.vars.push(k);
+            }
+            for fd in fn_decls(body) {
+                if let Some(n) = &fd.name {
+                    let k = self.key_of(n);
+                    g.funcs.push(k);
+                }
+            }
+            self.globals.push(g);
+            self.emit(Op::DeclareGlobals(0));
+        } else {
+            let mut vars = Vec::new();
+            var_names(body, self.strict, &mut vars);
+            decls.extend(vars.into_iter().map(|n| (n, BindKind::Var)));
+            for fd in fn_decls(body) {
+                if let Some(n) = &fd.name {
+                    decls.push((n.clone(), BindKind::Var));
+                }
+            }
+        }
+        let mut lx = Vec::new();
+        lexical_decls(body, true, &mut lx);
+        decls.extend(lx.into_iter().map(|(n, k)| (n, lex_bind_kind(k))));
+        self.enter_scope(FN_SCOPE, &decls, &HashMap::new(), false);
         let c = self.alloc_reg();
         self.completion = Some(c);
         self.hoist_functions(body, false)?;
@@ -1350,10 +1542,33 @@ impl<'h> Compiler<'h> {
                     }
                 }
             }
-            StmtKind::With(_, _) => {
-                // TODO: `with` exige resolução dinâmica de nomes.
-                let m = self.str_const("'with' ainda não é suportado");
-                self.emit(Op::ThrowError(ERR_SYNTAX, m));
+            StmtKind::With(o, body) => {
+                // O objeto vai para um ambiente de 1 slot; nomes resolvidos
+                // dentro do corpo (inclusive em funções internas, pela cadeia
+                // estática) consultam o objeto antes da ligação estática.
+                self.expr(o)?;
+                self.at(s.pos);
+                self.emit(Op::EnterWith);
+                self.ctl.push(Ctl {
+                    kind: CtlKind::Env,
+                    labels: Vec::new(),
+                    is_switch: false,
+                    breaks: Vec::new(),
+                    continues: Vec::new(),
+                });
+                self.scopes.push(CScope {
+                    names: HashMap::new(),
+                    env_slots: vec![(Atom::from(" with"), 0, BindKind::Var)],
+                    has_env: true,
+                    static_cache: None,
+                    reg_mark: self.next_reg,
+                    is_with: true,
+                });
+                self.with_count += 1;
+                let r = self.stmt(body);
+                self.with_count -= 1;
+                r?;
+                self.exit_scope();
             }
             StmtKind::Import(_) => {}
             StmtKind::Export(d) => match d {
@@ -2555,6 +2770,18 @@ impl<'h> Compiler<'h> {
                     }
                 }
             }
+            ExprKind::Ident(n) => {
+                // Dentro de `with`, `f()` achado no objeto recebe o objeto
+                // como `this`.
+                let with = self.with_begin(n);
+                self.load_name_static(n);
+                self.emit(Op::Undef);
+                if let Some((refs, site)) = with {
+                    let j = self.with_object_path(refs);
+                    self.emit(Op::GetMethod(site));
+                    self.patch_here(j);
+                }
+            }
             _ => {
                 self.expr(callee)?;
                 self.emit(Op::Undef);
@@ -2777,6 +3004,20 @@ impl<'h> Compiler<'h> {
                 }
                 let argc = self.args(args)?;
                 self.at(e.pos);
+                if let (Some(n), false) = (argc, *optional) {
+                    if scope::is_direct_eval(callee) {
+                        let scope = self.static_chain();
+                        let var_global = !self.strict
+                            && (self.mode == Mode::Script
+                                || (self.mode == Mode::Eval && self.eval_var_global));
+                        self.evals.push(EvalSite {
+                            argc: n,
+                            scope,
+                            var_global,
+                        });
+                        self.emit(Op::DirectEval((self.evals.len() - 1) as u32));
+                    }
+                }
                 let pc = match argc {
                     Some(n) => self.emit(Op::Call(n)),
                     None => self.emit(Op::CallSpread),
@@ -2951,11 +3192,21 @@ impl<'h> Compiler<'h> {
         match op {
             UnaryOp::Typeof => {
                 if let ExprKind::Ident(n) = &x.unparen().kind {
+                    let with = self.with_begin(n);
                     if let Resolved::Global = self.resolve(n) {
                         let s = self.site(n);
                         self.emit(Op::TypeofGlobal(s));
-                        return Ok(());
+                    } else {
+                        self.load_name_static(n);
+                        self.emit(Op::Typeof);
                     }
+                    if let Some((refs, site)) = with {
+                        let j = self.with_object_path(refs);
+                        self.emit(Op::GetProp(site));
+                        self.emit(Op::Typeof);
+                        self.patch_here(j);
+                    }
+                    return Ok(());
                 }
                 self.expr(x)?;
                 self.emit(Op::Typeof);
@@ -2984,11 +3235,17 @@ impl<'h> Compiler<'h> {
                         }
                     }
                     ExprKind::Ident(n) => {
+                        let with = self.with_begin(n);
                         if let Resolved::Global = self.resolve(n) {
                             let s = self.site(n);
                             self.emit(Op::DeleteGlobal(s));
                         } else {
                             self.emit(Op::False);
+                        }
+                        if let Some((refs, site)) = with {
+                            let j = self.with_object_path(refs);
+                            self.emit(Op::DeleteProp(site));
+                            self.patch_here(j);
                         }
                     }
                     ExprKind::OptionalChain(inner) => {

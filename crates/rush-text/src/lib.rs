@@ -37,7 +37,7 @@ use std::rc::Rc;
 
 use cache::{FxMap, Shaped, ShapedGlyph, WordCache, WordMeta};
 use fontdue::{Font, FontSettings};
-use rush_font::{face, CharMap, Gsub, Tag};
+use rush_font::{face, shape, CharMap, ColorFont, Tag};
 use rush_gfx::{
     family, feature, font_settings, FontFeatures, FontSpec, GlyphBitmap, GlyphSource, LineMetrics,
     TextMeasurer,
@@ -62,11 +62,13 @@ fn size_key(px: f32) -> u16 {
 /// Uma fonte lida pelo fontdue (um arquivo ou uma instância).
 struct Face {
     font: Font,
-    /// Kerning de pares (`GPOS`/`kern`), compartilhado entre instâncias.
+    /// Kerning legado (`kern`, usado só quando a fonte não tem `GPOS`).
     kern: Option<Rc<rush_font::Kerning>>,
-    /// Substituições (`GSUB`/`GDEF`), compartilhadas entre instâncias.
-    gsub: Option<Rc<Gsub>>,
-    /// Unidades por em, para converter o kerning em px.
+    /// Tabelas de moldagem (`GSUB`/`GPOS`/`GDEF`), compartilhadas entre instâncias.
+    layout: Rc<shape::Layout>,
+    /// Tabelas de emoji colorido (`COLR`/`CPAL`), se houver.
+    colr: Option<Rc<ColorFont>>,
+    /// Unidades por em, para converter a moldagem em px.
     upem: f32,
     /// Peso real (do `OS/2` ou da instância), para decidir o negrito sintético.
     weight: u16,
@@ -120,6 +122,13 @@ fn read_cmap(path: &std::path::Path) -> Option<CharMap> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut head = [0u8; 12];
     f.read_exact(&mut head).ok()?;
+    if &head[..4] == b"ttcf" {
+        let mut off_buf = [0u8; 4];
+        f.read_exact(&mut off_buf).ok()?;
+        let face_off = u32::from_be_bytes(off_buf) as u64;
+        f.seek(SeekFrom::Start(face_off)).ok()?;
+        f.read_exact(&mut head).ok()?;
+    }
     if !matches!(&head[..4], [0, 1, 0, 0] | b"OTTO" | b"true") {
         return None;
     }
@@ -200,8 +209,8 @@ enum Data {
     Gone,
 }
 
-/// Plano de `GSUB`: (lookup, valor do recurso), em ordem.
-type Plan = Rc<[(u16, u32)]>;
+/// Plano de moldagem (`GSUB`/`GPOS`), compartilhado por chave.
+type Plan = Rc<shape::Plan>;
 
 /// Chave de instância: (wght, opsz, id de `font-variation-settings`).
 type InstanceKey = (u16, u16, u16);
@@ -282,8 +291,8 @@ struct Registry {
     resolved: FxMap<(u32, char, u16), Resolved>,
     metrics: FxMap<(u32, u16), LineMetrics>,
     glyphs: FxMap<(u32, u16, u16, u8), Rc<GlyphBitmap>>,
-    /// Planos de `GSUB` por (face, recursos, script).
-    plans: FxMap<(u32, u64, Tag), Plan>,
+    /// Planos de moldagem por (face, recursos, script, rtl).
+    plans: FxMap<(u32, u64, rush_unicode::Script, bool), Plan>,
     words: WordCache,
     dirs: Vec<PathBuf>,
     /// Fonte forçada por `RUSH_FONT` (vira a regular da fonte padrão).
@@ -334,8 +343,12 @@ fn kerning(bytes: &[u8]) -> Option<Rc<rush_font::Kerning>> {
     rush_font::Kerning::parse(bytes).map(Rc::new)
 }
 
-fn gsub(bytes: &[u8]) -> Option<Rc<Gsub>> {
-    Gsub::parse(bytes).map(Rc::new)
+fn ot_layout(bytes: &[u8]) -> Rc<shape::Layout> {
+    Rc::new(shape::Layout::parse(bytes))
+}
+
+fn color_font(bytes: &[u8]) -> Option<Rc<ColorFont>> {
+    ColorFont::parse(bytes).map(Rc::new)
 }
 
 /// Lê uma fonte com o fontdue. Ele só carrega os glifos alcançáveis pelo
@@ -375,9 +388,7 @@ fn effective_mask(font: &FontSpec) -> u32 {
 fn feature_list(mask: u32, extra: u16) -> Vec<(Tag, u32)> {
     let mut v: Vec<(Tag, u32)> = vec![(*b"ccmp", 1), (*b"locl", 1), (*b"rlig", 1), (*b"rclt", 1)];
     for (i, t) in feature::TAGS.iter().enumerate() {
-        if mask & (1 << i) != 0 {
-            v.push((*t, 1));
-        }
+        v.push((*t, u32::from(mask & (1 << i) != 0)));
     }
     if let Some(list) = font_settings::get(extra) {
         v.extend(list.iter().map(|&(t, val)| (t, val.max(0.0) as u32)));
@@ -598,12 +609,12 @@ impl Registry {
         let mut lazy = None;
         let hint = self.hint.take();
         self.sources[si].cmap = None;
-        let (font, weight, axes, kern, subs) = match &self.sources[si].data {
+        let (font, weight, axes, kern, layout, colr) = match &self.sources[si].data {
             Data::Bytes(b) => {
                 let font = parse_font(b);
                 let axes = rush_font::variation_axes(b);
                 let w = os2_weight(b).unwrap_or(self.sources[si].desc.weight.0);
-                (font, w, axes, kerning(b), gsub(b))
+                (font, w, axes, kerning(b), ot_layout(b), color_font(b))
             }
             Data::Files(paths) => {
                 let mut found = None;
@@ -634,16 +645,22 @@ impl Registry {
                     }
                     if let Some(f) = opened.or_else(|| parse_font(&bytes)) {
                         let w = os2_weight(&bytes).unwrap_or(400);
-                        found = Some((f, w, kerning(&bytes), gsub(&bytes)));
+                        found = Some((
+                            f,
+                            w,
+                            kerning(&bytes),
+                            ot_layout(&bytes),
+                            color_font(&bytes),
+                        ));
                         break;
                     }
                 }
                 match found {
-                    Some((f, w, k, g)) => (Some(f), w, Vec::new(), k, g),
-                    None => (None, 0, Vec::new(), None, None),
+                    Some((f, w, k, l, c)) => (Some(f), w, Vec::new(), k, l, c),
+                    None => (None, 0, Vec::new(), None, Rc::default(), None),
                 }
             }
-            Data::Gone => (None, 0, Vec::new(), None, None),
+            Data::Gone => (None, 0, Vec::new(), None, Rc::default(), None),
         };
         let Some(font) = font else {
             self.sources[si].base = Slot::Failed;
@@ -666,7 +683,8 @@ impl Registry {
             font,
             weight: base_weight,
             kern,
-            gsub: subs,
+            layout,
+            colr,
             upem,
             lazy,
         });
@@ -756,9 +774,9 @@ impl Registry {
         let inst = rush_font::instance(bytes, &coords)
             .ok()
             .and_then(|b| parse_font(&b));
-        let (kern, subs, base_weight) = match self.faces[base as usize].as_ref() {
-            Some(f) => (f.kern.clone(), f.gsub.clone(), f.weight),
-            None => (None, None, 400),
+        let (kern, layout, colr, base_weight) = match self.faces[base as usize].as_ref() {
+            Some(f) => (f.kern.clone(), f.layout.clone(), f.colr.clone(), f.weight),
+            None => (None, Rc::default(), None, 400),
         };
         let id = match inst {
             Some(font) => {
@@ -767,7 +785,8 @@ impl Registry {
                     font,
                     weight: if kw > 0 { kw } else { base_weight },
                     kern,
-                    gsub: subs,
+                    layout,
+                    colr,
                     upem,
                     lazy: None,
                 })
@@ -793,7 +812,35 @@ impl Registry {
         let mut order: Vec<Entry> = entries.to_vec();
         if emoji_presentation(c) {
             let symbol = family::id("Segoe UI Symbol");
-            order.sort_by_key(|e| self.sources[e.source as usize].desc.family == symbol);
+            let e0 = family::id("Segoe UI Emoji");
+            let e1 = family::id("Apple Color Emoji");
+            let e2 = family::id("Noto Color Emoji");
+            order.sort_by_key(|e| {
+                let fam = self.sources[e.source as usize].desc.family;
+                if fam == e0 || fam == e1 || fam == e2 {
+                    0u8
+                } else if fam == symbol {
+                    2
+                } else {
+                    1
+                }
+            });
+        } else {
+            let pref = system::script_fallbacks(rush_unicode::script(ch));
+            if !pref.is_empty() {
+                let pref_ids: Vec<u32> = pref.iter().map(|n| family::id(n)).collect();
+                let fb_ids: Vec<u32> = system::FALLBACKS.iter().map(|n| family::id(n)).collect();
+                order.sort_by_key(|e| {
+                    let fam = self.sources[e.source as usize].desc.family;
+                    if let Some(pos) = pref_ids.iter().position(|&id| id == fam) {
+                        (1u8, pos)
+                    } else if fb_ids.contains(&fam) {
+                        (2u8, 0)
+                    } else {
+                        (0u8, 0)
+                    }
+                });
+            }
         }
         let mut first: Option<Entry> = None;
         let mut found: Option<(Entry, u32)> = None;
@@ -873,23 +920,9 @@ impl Registry {
         Some(r)
     }
 
-    /// Plano de `GSUB` (cacheado) de uma face para recursos e script.
-    fn plan(&mut self, face: u32, g: &Gsub, feat: u64, script: Tag) -> Plan {
-        let key = (face, feat, script);
-        if let Some(p) = self.plans.get(&key) {
-            return p.clone();
-        }
-        let list = feature_list(feat as u32, (feat >> 32) as u16);
-        let p: Plan = g.plan(script, None, &list).into();
-        if self.plans.len() >= 256 {
-            self.plans.clear();
-        }
-        self.plans.insert(key, p.clone());
-        p
-    }
-
     /// Molda uma palavra (sem espaços): caracteres → glifos da cadeia,
-    /// `GSUB` por trecho de mesma face, avanços com kerning. Cacheada.
+    /// `GSUB`/`GPOS` (árabe, índico, hebraico, ligaduras, marcas) por trecho
+    /// de mesmo script e mesma face. Cacheada.
     fn word(&mut self, chain: u32, font: &FontSpec, text: &str) -> Rc<Shaped> {
         let feat = effective_mask(font) as u64 | (font.features.extra as u64) << 32;
         let meta = WordMeta {
@@ -912,78 +945,112 @@ impl Registry {
             .map(|&c| self.resolve(chain, c, font.size))
             .collect();
         let kern_on = feat as u32 & feature::KERN != 0;
+        let script_runs = rush_unicode::script::runs(&chars);
         let mut out = Vec::with_capacity(chars.len());
         let mut pen = 0.0f32;
-        let mut i = 0;
-        let mut buf: Vec<rush_font::Glyph> = Vec::new();
-        while i < chars.len() {
-            let Some(r0) = res[i] else {
-                i += 1;
-                continue;
-            };
-            let mut j = i + 1;
-            while j < chars.len()
-                && res[j].is_some_and(|r| r.face == r0.face && r.px == r0.px && r.synth == r0.synth)
-            {
-                j += 1;
-            }
-            buf.clear();
-            buf.extend((i..j).map(|k| rush_font::Glyph {
-                id: res[k].map_or(0, |r| r.gid),
-                cluster: k as u32,
-            }));
-            let subs = self.faces[r0.face as usize]
-                .as_ref()
-                .and_then(|f| f.gsub.clone());
-            if let Some(g) = subs {
-                let script = chars[i..j]
-                    .iter()
-                    .find_map(|&c| rush_font::script_of(c))
-                    .unwrap_or(*b"DFLT");
-                let plan = self.plan(r0.face, &g, feat, script);
-                if !plan.is_empty() {
-                    g.apply(&plan, &mut buf);
-                    // Glifos novos do `GSUB` (ligaduras...) entram no
-                    // subconjunto antes do desenho.
-                    if let Some(lazy) = self.faces[r0.face as usize]
-                        .as_mut()
-                        .and_then(|f| f.lazy.as_mut())
-                    {
-                        for g in &buf {
-                            if let Some(w) = lazy.want.get_mut(g.id as usize) {
-                                *w = true;
-                            }
+        let mut sbuf: Vec<shape::Shaped> = Vec::new();
+        for (rs, re, script) in script_runs {
+            let rtl = script.is_rtl()
+                || chars[rs..re].iter().any(|&c| {
+                    matches!(
+                        rush_unicode::bidi_class(c),
+                        rush_unicode::BidiClass::R | rush_unicode::BidiClass::AL
+                    )
+                });
+            let mut i = rs;
+            while i < re {
+                let Some(r0) = res[i] else {
+                    i += 1;
+                    continue;
+                };
+                let mut j = i + 1;
+                while j < re
+                    && res[j]
+                        .is_some_and(|r| r.face == r0.face && r.px == r0.px && r.synth == r0.synth)
+                {
+                    j += 1;
+                }
+                let (layout, upem) = match self.faces[r0.face as usize].as_ref() {
+                    Some(f) => (f.layout.clone(), f.upem),
+                    None => {
+                        i = j;
+                        continue;
+                    }
+                };
+                let plan = {
+                    let f = self.faces[r0.face as usize].as_ref().unwrap();
+                    let glyph = |c: char| f.font.lookup_glyph_index(c);
+                    // O plano só depende de face/feat/script/rtl; evita recomputar.
+                    let key = (r0.face, feat, script, rtl);
+                    if let Some(p) = self.plans.get(&key) {
+                        p.clone()
+                    } else {
+                        let list = feature_list(feat as u32, (feat >> 32) as u16);
+                        let p = Rc::new(shape::Plan::new(&layout, script, rtl, None, &list, &glyph));
+                        if self.plans.len() >= 256 {
+                            self.plans.clear();
+                        }
+                        self.plans.insert(key, p.clone());
+                        p
+                    }
+                };
+                let Some(face) = self.faces[r0.face as usize].as_ref() else {
+                    i = j;
+                    continue;
+                };
+                let scale = r0.px / upem;
+                let glyph = |c: char| face.font.lookup_glyph_index(c);
+                let advance = |gid: u16| -> i32 {
+                    face.font.metrics_indexed(gid, upem).advance_width.round() as i32
+                };
+                let fref = shape::FontRef {
+                    layout: &layout,
+                    glyph: &glyph,
+                    advance: &advance,
+                    coords: &[],
+                };
+                sbuf.clear();
+                shape::shape(&fref, &plan, &chars[i..j], i as u32, &mut sbuf);
+                let use_legacy_kern = kern_on && !layout.has_gpos() && face.kern.is_some();
+                let kern_tbl = face.kern.clone();
+                let mut prev: Option<u16> = None;
+                for sg in &sbuf {
+                    if let (Some(p), true, Some(k)) = (prev, use_legacy_kern, kern_tbl.as_ref()) {
+                        pen += k.get(p, sg.glyph) as f32 * scale;
+                    }
+                    let orig = res.get(sg.cluster as usize).copied().flatten();
+                    let adv = if sg.x_offset == 0 && sg.y_offset == 0 {
+                        match orig {
+                            Some(o) if o.gid == sg.glyph && (sg.x_advance as f32 * scale - o.advance).abs() < 0.01 => o.advance,
+                            _ => sg.x_advance as f32 * scale,
+                        }
+                    } else {
+                        sg.x_advance as f32 * scale
+                    };
+                    out.push(ShapedGlyph {
+                        face: r0.face,
+                        gid: sg.glyph,
+                        synth: r0.synth,
+                        px: r0.px,
+                        x: pen + sg.x_offset as f32 * scale,
+                        y: -sg.y_offset as f32 * scale,
+                        chars_before: sg.cluster.min(u16::MAX as u32) as u16,
+                    });
+                    pen += adv;
+                    prev = Some(sg.glyph);
+                }
+                if let Some(lazy) = self.faces[r0.face as usize]
+                    .as_mut()
+                    .and_then(|f| f.lazy.as_mut())
+                {
+                    for sg in &sbuf {
+                        if let Some(w) = lazy.want.get_mut(sg.glyph as usize) {
+                            *w = true;
                         }
                     }
                 }
-            }
-            let Some(face) = self.faces[r0.face as usize].as_ref() else {
                 i = j;
-                continue;
-            };
-            let scale = r0.px / face.upem;
-            let mut prev: Option<u16> = None;
-            for g in &buf {
-                if let (Some(p), true, Some(k)) = (prev, kern_on, face.kern.as_ref()) {
-                    pen += k.get(p, g.id) as f32 * scale;
-                }
-                let orig = res.get(g.cluster as usize).copied().flatten();
-                let adv = match orig {
-                    Some(o) if o.gid == g.id => o.advance,
-                    _ => face.font.metrics_indexed(g.id, r0.px).advance_width,
-                };
-                out.push(ShapedGlyph {
-                    face: r0.face,
-                    gid: g.id,
-                    synth: r0.synth,
-                    px: r0.px,
-                    x: pen,
-                    chars_before: g.cluster.min(u16::MAX as u32) as u16,
-                });
-                pen += adv;
-                prev = Some(g.id);
             }
-            i = j;
         }
         Shaped::new(out, pen, chars.len() as u32)
     }
@@ -1029,13 +1096,96 @@ impl Registry {
         }
     }
 
-    /// Bitmap (cacheado) de um glifo, com negrito/itálico sintéticos.
+    /// Bitmap (cacheado) de um glifo, com emoji colorido (`COLR`/`CPAL`) e
+    /// negrito/itálico sintéticos.
     fn bitmap(&mut self, g: &ShapedGlyph, misses: &Cell<u64>) -> Option<Rc<GlyphBitmap>> {
         let key = (g.face, g.gid, size_key(g.px), g.synth);
         if let Some(b) = self.glyphs.get(&key) {
             return Some(b.clone());
         }
         misses.set(misses.get() + 1);
+        if let Some(colr) = self.faces[g.face as usize]
+            .as_ref()
+            .and_then(|f| f.colr.clone())
+        {
+            if let Some(layers) = colr.layers(g.gid) {
+                let path = self.faces[g.face as usize]
+                    .as_ref()
+                    .and_then(|f| f.lazy.as_ref().map(|l| l.path.clone()));
+                let gids: Vec<u16> = layers.iter().map(|&(lg, _)| lg).collect();
+                let layer_font = path
+                    .as_deref()
+                    .and_then(|p| std::fs::read(p).ok())
+                    .and_then(|b| rush_font::color::layer_subset(&b, &gids))
+                    .and_then(|sub| parse_font(&sub));
+                let face = self.faces[g.face as usize].as_ref()?;
+                let rfont = layer_font.as_ref().unwrap_or(&face.font);
+                let mut rasters = Vec::with_capacity(layers.len());
+                let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
+                let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
+                for &(lg, color) in &layers {
+                    let (m, cov) = rfont.rasterize_indexed(lg, g.px);
+                    if m.width == 0 || m.height == 0 {
+                        continue;
+                    }
+                    let x0 = m.xmin;
+                    let y0 = -(m.height as i32 + m.ymin);
+                    min_x = min_x.min(x0);
+                    min_y = min_y.min(y0);
+                    max_x = max_x.max(x0 + m.width as i32);
+                    max_y = max_y.max(y0 + m.height as i32);
+                    rasters.push((x0, y0, m.width, m.height, cov, color));
+                }
+                if !rasters.is_empty() && max_x > min_x && max_y > min_y {
+                    let w = (max_x - min_x) as usize;
+                    let h = (max_y - min_y) as usize;
+                    let mut rgba = vec![0u32; w * h];
+                    let mut fg: Vec<u8> = Vec::new();
+                    for (lx, ly, lw, lh, cov, color) in rasters {
+                        for row in 0..lh {
+                            let dy = (ly - min_y) as usize + row;
+                            for col in 0..lw {
+                                let a = cov[row * lw + col] as u32;
+                                if a == 0 {
+                                    continue;
+                                }
+                                let dx = (lx - min_x) as usize + col;
+                                let idx = dy * w + dx;
+                                match color {
+                                    Some([r, gr, bl, ca]) => {
+                                        let sa = (a * ca as u32 + 127) / 255;
+                                        let sr = (r as u32 * sa + 127) / 255;
+                                        let sg = (gr as u32 * sa + 127) / 255;
+                                        let sb = (bl as u32 * sa + 127) / 255;
+                                        let src = (sa << 24) | (sr << 16) | (sg << 8) | sb;
+                                        rgba[idx] = premul_over(rgba[idx], src);
+                                    }
+                                    None => {
+                                        if fg.is_empty() {
+                                            fg.resize(w * h, 0);
+                                        }
+                                        fg[idx] = fg[idx].saturating_add(a as u8);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let b = Rc::new(GlyphBitmap {
+                        width: w as u32,
+                        height: h as u32,
+                        left: min_x,
+                        top: min_y,
+                        coverage: fg,
+                        rgba,
+                    });
+                    if self.glyphs.len() >= GLYPH_CACHE_MAX {
+                        self.glyphs.clear();
+                    }
+                    self.glyphs.insert(key, b.clone());
+                    return Some(b);
+                }
+            }
+        }
         self.ensure(g.face, g.gid);
         let face = self.faces[g.face as usize].as_ref()?;
         let (m, coverage) = face.font.rasterize_indexed(g.gid, g.px);
@@ -1045,6 +1195,7 @@ impl Registry {
             left: m.xmin,
             top: -(m.height as i32 + m.ymin),
             coverage,
+            rgba: Vec::new(),
         };
         if g.synth & 1 != 0 {
             b = synth::embolden(&b, synth::bold_extra(g.px));
@@ -1352,11 +1503,34 @@ impl TextMeasurer for Fonts {
     }
 }
 
+fn premul_over(dst: u32, src: u32) -> u32 {
+    let sa = src >> 24;
+    if sa == 255 || dst == 0 {
+        return src;
+    }
+    if sa == 0 {
+        return dst;
+    }
+    let inv = 255 - sa;
+    let da = (((dst >> 24) * inv + 127) / 255) + sa;
+    let ch = |sh: u32| ((((dst >> sh) & 0xff) * inv + 127) / 255 + ((src >> sh) & 0xff)).min(255);
+    (da.min(255) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
 impl GlyphSource for Fonts {
     fn for_each_glyph(&self, text: &str, font: &FontSpec, f: &mut dyn FnMut(f32, &GlyphBitmap)) {
+        self.for_each_glyph_xy(text, font, &mut |x, _, g| f(x, g));
+    }
+
+    fn for_each_glyph_xy(
+        &self,
+        text: &str,
+        font: &FontSpec,
+        f: &mut dyn FnMut(f32, f32, &GlyphBitmap),
+    ) {
         // Junta os glifos primeiro e só depois chama `f`, sem o registro
         // emprestado.
-        let mut out: Vec<(f32, Rc<GlyphBitmap>)> = Vec::with_capacity(text.len());
+        let mut out: Vec<(f32, f32, Rc<GlyphBitmap>)> = Vec::with_capacity(text.len());
         {
             let mut r = self.reg.borrow_mut();
             let chain = r.chain(font, self.scope.get());
@@ -1373,14 +1547,14 @@ impl GlyphSource for Fonts {
                 let s = r.word(chain, font, seg);
                 for g in s.glyphs.iter() {
                     if let Some(b) = r.bitmap(g, &self.misses) {
-                        out.push((pen + g.x + ls * g.chars_before as f32, b));
+                        out.push((pen + g.x + ls * g.chars_before as f32, g.y, b));
                     }
                 }
                 pen += s.width + ls * s.chars as f32;
             }
         }
-        for (pen, b) in &out {
-            f(*pen, b);
+        for (pen, dy, b) in &out {
+            f(*pen, *dy, b);
         }
     }
 }
@@ -1746,5 +1920,36 @@ mod tests {
             widths[1] > widths[0],
             "negrito sintético engorda: {widths:?}"
         );
+    }
+
+    #[test]
+    fn international_shaping_cjk_and_color_emoji() {
+        let Ok(fonts) = Fonts::system() else {
+            return;
+        };
+        let s = spec(&["sans-serif"], 400);
+        // Árabe: moldagem RTL com formas contextuais (os dois glifos diferem
+        // da forma isolada ou têm ordenação visual invertida).
+        let ar = glyphs(&fonts, "مرحبا", &s);
+        assert!(!ar.is_empty());
+        assert!(fonts.advance("مرحبا", &s) > 1.0);
+        // Devanágari: sílabas e reordenação de matras.
+        let hi = glyphs(&fonts, "हिन्दी", &s);
+        assert!(!hi.is_empty());
+        assert!(fonts.advance("हिन्दी", &s) > 1.0);
+        // Japonês, chinês e coreano: fontes por escrita.
+        assert!(fonts.advance("こんにちは", &s) > 10.0);
+        assert!(fonts.advance("你好世界", &s) > 10.0);
+        assert!(fonts.advance("안녕하세요", &s) > 10.0);
+        // Emoji colorido (COLR/CPAL no Windows).
+        if cfg!(windows) {
+            let mut got_color = false;
+            fonts.for_each_glyph("🌲", &s, &mut |_, b| {
+                if !b.rgba.is_empty() && b.rgba.iter().any(|&p| p >> 24 > 0) {
+                    got_color = true;
+                }
+            });
+            assert!(got_color, "emoji colorido deve preencher rgba via COLR/CPAL");
+        }
     }
 }

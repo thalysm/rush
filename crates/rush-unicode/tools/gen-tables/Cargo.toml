@@ -1,0 +1,13 @@
+[package]
+name = "gen-tables"
+description = "Gera as tabelas compactas de rush-unicode a partir dos dados Unicode do ICU4X (ferramenta, fora do workspace)"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Fora do workspace do Rush: só esta ferramenta usa o ICU4X.
+[workspace]
+
+[dependencies]
+icu_properties = "2.4"
+icu_normalizer = "2.4"

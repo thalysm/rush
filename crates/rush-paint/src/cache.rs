@@ -22,8 +22,8 @@ use rush_gfx::{
     Affine, DisplayItem, Filter, Gradient, GradientKind, Image, Layer, Mask, MaskImage, Radii, Rect,
 };
 
-/// Teto de memória do cache.
-const BUDGET: usize = 64 << 20;
+/// Teto de memória do cache (16 MiB).
+const BUDGET: usize = 16 << 20;
 /// Entradas sem uso por mais que isto são soltas.
 const IDLE: Duration = Duration::from_secs(3);
 
@@ -37,6 +37,7 @@ pub(crate) struct Entry {
     pub w: usize,
     pub h: usize,
     used: Instant,
+    seq: u64,
 }
 
 impl Entry {
@@ -48,6 +49,7 @@ impl Entry {
             w: 0,
             h: 0,
             used: Instant::now(),
+            seq: 0,
         }
     }
 
@@ -69,6 +71,7 @@ impl Entry {
 #[derive(Default)]
 struct Store {
     entries: Vec<Entry>,
+    next_seq: u64,
 }
 
 thread_local! {
@@ -93,6 +96,8 @@ pub(crate) fn put(mut e: Entry) {
     }
     STORE.with(|s| {
         let mut s = s.borrow_mut();
+        s.next_seq = s.next_seq.wrapping_add(1);
+        e.seq = s.next_seq;
         s.entries.push(e);
         let mut total: usize = s.entries.iter().map(Entry::bytes).sum();
         while total > BUDGET {
@@ -102,7 +107,7 @@ pub(crate) fn put(mut e: Entry) {
                 .iter()
                 .enumerate()
                 .take(s.entries.len() - 1)
-                .min_by_key(|(_, e)| e.used)
+                .min_by_key(|(_, e)| e.seq)
             else {
                 break;
             };
@@ -246,6 +251,7 @@ impl Fx {
             match &ml.image {
                 MaskImage::Gradient(g) => self.gradient(g),
                 MaskImage::Image(i) => self.image(i),
+                MaskImage::Items(list) => self.items(list),
             }
             self.add(ml.tiles.len() as u64);
             for t in &ml.tiles {
@@ -500,6 +506,39 @@ mod tests {
         big.reset(1, 4096, 4096 + 16);
         put(big);
         assert!(take(8).is_none());
+        release_cache();
+        assert_eq!(cache_bytes(), 0);
+    }
+
+    #[test]
+    fn lru_evicts_oldest_at_16mib_cap() {
+        release_cache();
+        // Cada entrada 1024x1024 ocupa 4 MiB; 4 entradas = 16 MiB exatos.
+        for slot in 1..=4 {
+            let mut e = Entry::new(slot);
+            e.reset(slot, 1024, 1024);
+            put(e);
+        }
+        assert_eq!(cache_bytes(), 16 << 20);
+
+        // Reacessa o slot 1 para que o slot 2 passe a ser o mais antigo (LRU).
+        let e1 = take(1).expect("slot 1 presente");
+        put(e1);
+        assert_eq!(cache_bytes(), 16 << 20);
+
+        // Inserir o slot 5 (4 MiB) deve despejar o slot 2 e manter <= 16 MiB.
+        let mut e5 = Entry::new(5);
+        e5.reset(5, 1024, 1024);
+        put(e5);
+        assert!(cache_bytes() <= (16 << 20));
+        assert_eq!(cache_bytes(), 16 << 20);
+
+        assert!(take(2).is_none(), "slot 2 (LRU) deve ter sido despejado");
+        assert!(take(1).is_some(), "slot 1 re-usado deve permanecer");
+        assert!(take(3).is_some(), "slot 3 deve permanecer");
+        assert!(take(4).is_some(), "slot 4 deve permanecer");
+        assert!(take(5).is_some(), "slot 5 recem-inserido deve permanecer");
+
         release_cache();
         assert_eq!(cache_bytes(), 0);
     }

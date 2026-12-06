@@ -173,6 +173,12 @@ struct HoverRule {
     /// Sujeito do seletor (o elemento que muda de estilo).
     subject: rush_css::Compound,
     reach: Reach,
+    /// A regra muda opacidade, transformação ou filtro (o motor prepara uma
+    /// camada para o sujeito, e o hover vira só remendo).
+    layer: bool,
+    /// A regra muda cores (texto, fundo, borda): o motor marca os itens do
+    /// sujeito para remendar a cor.
+    color: bool,
 }
 
 /// Índice dos seletores com `:hover`, para recalcular só os elementos que
@@ -189,6 +195,19 @@ impl HoverIndex {
         let mut sites = Vec::new();
         for sheet in author {
             for rule in &sheet.rules {
+                let layer = rule.declarations.iter().any(|d| {
+                    props_of(&d.name).iter().any(|p| p.is_layer())
+                        || (d.name.starts_with("--")
+                            && ["translate", "scale", "rotate", "opacity", "blur", "skew"]
+                                .iter()
+                                .any(|w| d.name.contains(w)))
+                });
+                let color = rule.declarations.iter().any(|d| {
+                    props_of(&d.name)
+                        .iter()
+                        .any(|p| p.is_color() || *p == Prop::BoxShadow)
+                        || (d.name.starts_with("--") && d.name.contains("color"))
+                });
                 for sel in &rule.selectors {
                     sites.clear();
                     hover_sites(sel, &mut sites);
@@ -197,9 +216,18 @@ impl HoverIndex {
                             hovered: c.clone(),
                             subject: sel.subject().clone(),
                             reach,
+                            layer,
+                            color,
                         };
-                        if !rules.contains(&r) {
-                            rules.push(r);
+                        let same = rules.iter_mut().find(|o| {
+                            o.reach == r.reach && o.hovered == r.hovered && o.subject == r.subject
+                        });
+                        match same {
+                            Some(o) => {
+                                o.layer |= r.layer;
+                                o.color |= r.color;
+                            }
+                            None => rules.push(r),
                         }
                     }
                 }
@@ -210,6 +238,36 @@ impl HoverIndex {
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// Elementos que algum hover pode transformar, esmaecer ou filtrar, e os
+    /// que ele pode mudar de cor (em ordem de documento): com camada e cores
+    /// marcadas desde o layout, o hover só remenda a display list.
+    pub fn paint_subjects(&self, doc: &Document) -> (Vec<NodeId>, Vec<NodeId>) {
+        let (mut layer, mut color) = (Vec::new(), Vec::new());
+        let rules: Vec<&HoverRule> = self.rules.iter().filter(|r| r.layer || r.color).collect();
+        if rules.is_empty() {
+            return (layer, color);
+        }
+        for n in doc.descendants(NodeId::ROOT) {
+            if doc.element(n).is_none() {
+                continue;
+            }
+            let (mut l, mut c) = (false, false);
+            for r in &rules {
+                if (r.layer && !l || r.color && !c) && crate::static_match(doc, &r.subject, n) {
+                    l |= r.layer;
+                    c |= r.color;
+                }
+            }
+            if l {
+                layer.push(n);
+            }
+            if c {
+                color.push(n);
+            }
+        }
+        (layer, color)
     }
 
     /// Elementos a recalcular quando os de `flipped` entram ou saem do
@@ -1117,10 +1175,13 @@ impl Prop {
         )
     }
 
-    /// Remendável na display list sem layout: camadas, cores e a posição
-    /// dos ladrilhos de fundo.
+    /// Remendável na display list sem layout: camadas, cores, posição
+    /// dos ladrilhos de fundo e sombras (`box-shadow`).
     pub fn is_patchable(self) -> bool {
-        self.is_layer() || self.is_color() || self == Prop::BackgroundPosition
+        self.is_layer()
+            || self.is_color()
+            || self == Prop::BackgroundPosition
+            || self == Prop::BoxShadow
     }
 
     /// Só cor de itens já existentes (fundo, texto, borda).

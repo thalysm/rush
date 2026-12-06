@@ -1,26 +1,206 @@
-# ADR 0005: Processo único com threads agora; multiprocesso com sandbox depois
+# ADR 0005: Um processo por página, com sandbox
 
-- Status: aceito (provisório)
-- Data: 2026-12-05
+- Status: aceito
+- Data: 2026-12-05 (substitui "processo único com threads agora", da mesma data)
+
+## Contexto
+
+Com o JavaScript (ADR 0004) as páginas rodam código de terceiros. Um erro no
+motor (parser, layout, VM) explorado por uma página não pode chegar ao perfil
+(cookies, cache, disco) nem às outras abas, e uma página que trava ou cai não
+pode levar o navegador junto.
 
 ## Decisão
 
-Fase atual: um processo. A interface fica numa thread e cada navegação roda numa
-thread de carregamento. Panics do motor são capturados (`catch_unwind`) e viram uma
-página de erro.
+Dois papéis, o mesmo executável:
 
-## Por que é aceitável agora
+- **Navegador** (`rush`): janela, abas, interface, composição dos quadros,
+  rede (`rush-net`: conexões, TLS, CORS, cookies, cache em disco) e perfil.
+  Busca o documento de cada navegação e escolhe o processo que o recebe.
+- **Renderer** (`rush --renderer`): o documento de uma aba. HTML, CSS,
+  estilo, layout, JS, animações, rolagem e pintura. Não tem rede, disco nem
+  janela: pede tudo ao navegador pelo IPC.
 
-Sem JavaScript, o conteúdo não executa código arbitrário. A superfície de ataque é
-o parsing (HTML/CSS/texto), feito em Rust seguro, sem `unsafe` no motor.
+```text
+  navegador (rush.exe)                          renderer (rush.exe --renderer)
+  ┌──────────────────────────┐   canos anônimos   ┌────────────────────────────┐
+  │ janela, abas, interface  │ ── ToRenderer ──▶ │ Page, Live, PageJs (rush-js)│
+  │ Host por aba ─ vigia     │ ◀── ToBrowser ─── │ IpcLoader (porta de rede)   │
+  │ serviço de rede (24 thr.)│                   │ PageRaster                  │
+  │ rush-net, perfil, cache  │ ◀═ seção (quadros) │ compõe raster + fixed      │
+  └──────────────────────────┘                   └────────────────────────────┘
+```
 
-## Plano
+Crates:
 
-Antes de integrar JavaScript (ADR 0004), separar:
+| Crate | Papel | Dependências |
+|---|---|---|
+| `rush-ipc` (núcleo) | protocolo: mensagens, codificação, validação, enquadramento, cano em memória | nenhuma |
+| `rush-sys` (adaptador) | criar o processo com sandbox, canos, memória compartilhada, memória por processo | `windows-sys` (só no Windows) |
+| `apps/rush` | `host.rs` (lado do navegador), `renderer.rs` (o processo de página), `isolated.rs` (modo sem janela) | |
 
-- processo do navegador (interface, abas, perfil);
-- processo(s) de conteúdo por site (parse, estilo, layout, script), com sandbox do SO
-  (AppContainer/Job Objects no Windows, seccomp/namespaces no Linux, Seatbelt no macOS);
-- serviço de rede.
+### Processos por site
 
-O `Page` já é `Send` e o motor não depende da janela, o que facilita a mudança para IPC.
+- O site de um documento é esquema + domínio registrável
+  (`https://www.atlastreino.com/x` → `https://atlastreino.com`, com a lista
+  de sufixos públicos do `rush-net`).
+- Cada aba tem o seu renderer. Navegar para o **mesmo site** reaproveita o
+  processo; **outro site** cria um processo novo e o antigo é encerrado
+  (o documento só é entregue depois de buscado, então a troca acontece com a
+  resposta em mãos, depois de redirecionamentos).
+- Abas não dividem processo, nem do mesmo site: o custo de um processo vazio
+  é pequeno (ver medições) e uma aba que cai não leva outra junto.
+- O processo é criado já no clique, em paralelo com a busca do documento
+  (o custo da criação some atrás da rede).
+- Fechar a aba encerra o processo. Aba em segundo plano: o renderer solta
+  layout, raster e a seção de quadros; timers do JS rodam no máximo uma vez
+  por segundo.
+
+### Fluxo
+
+| De → para | Mensagens |
+|---|---|
+| navegador → renderer | `Init` (JS ligado, `prefers-reduced-motion`), `Commit` (documento buscado ou erro), `Resize` (viewport, escala e a seção de quadros), `Visibility`, `Input` (mouse, clique, roda, tecla, com número de sequência), `FrameAck`, `Ping`, `FetchDone`, `CookieValue`, `Capture` (modo sem janela), `Shutdown` |
+| renderer → navegador | `Hello` (versão), `Fetch`, `GetCookie`, `SetCookie`, `Committed` (título), `Loaded`, `Title`, `Url` (`pushState`), `Frame`, `Cursor`, `HoverLink`, `Open` (navegar ou nova aba), `Reload`, `Pong`, `Stats`, `Captured` |
+
+**Rede.** O `IpcLoader` do renderer implementa `ResourceLoader`: cada
+pedido (folhas, scripts, fontes, imagens, `fetch()`/XHR do JS) vira um `Fetch`
+e a thread que pediu espera o `FetchDone`. Do lado do navegador, um grupo de 24
+threads atende, até 512 pedidos em curso por renderer. Antes do `rush-net`
+(que aplica CORS, cookies e cache):
+
+- **Trava de origem:** o processo fica preso ao documento entregue no
+  `Commit`. `origin` e `referrer` do pedido são reescritos para os do
+  documento (o renderer não escolhe a própria origem); navegações e
+  `Destination::Document` são recusados (quem navega é o navegador);
+  `file:` só a partir de documentos `file:`; só `http`/`https`.
+- **Cookies de `document.cookie`:** só da origem travada.
+- **ORB pequeno:** resposta de outra origem em `no-cors` com JSON, ou
+  HTML/XML com `nosniff`, chega vazia; resposta opaca de `fetch()` chega sem
+  corpo. Assim um renderer comprometido não lê dados de outros sites pelo
+  `<script src>`/`<img src>`.
+
+**Quadros.** O navegador cria uma seção de memória (`CreateFileMapping`) do
+tamanho do cartão da página (arredondado para cima em blocos de 256 px, para
+redimensionar a janela não recriar a seção a cada quadro) e duplica o handle
+para dentro do renderer, que o recebe no `Resize`. O renderer pinta no seu
+`PageRaster` privado (rolagem por cópia, faixas, camadas; ADR 0010), compõe
+raster + `position: fixed` na seção e manda `Frame` com o retângulo mudado.
+O navegador copia só esse retângulo para a sua cópia da página e confirma
+(`FrameAck`); até a confirmação o renderer não escreve na seção (um quadro
+em voo, sem rasgos). A cópia do lado do navegador deixa a janela recompor a
+interface por cima (barra lateral flutuante, pílula do link, aviso de queda)
+sem pedir nada ao renderer. Fora do Windows os pixels do retângulo vão na
+própria mensagem.
+
+**Entrada.** O navegador manda a entrada já em px CSS do cartão. A roda vai
+como deslocamento (animado para "dentes", direto para trackpad); a rolagem
+roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
+(`input`), e a janela mede entrada → quadro na tela (rodapé).
+
+### Protocolo (`rush-ipc`)
+
+- Mensagem: `u32` de tamanho (little-endian) + tag + campos. Teto de 64 MiB
+  por mensagem; tamanho 0 ou acima do teto é erro de enquadramento.
+- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 1`); versão diferente
+  encerra o processo.
+- Tudo tem teto: URL 2 MiB, texto 64 KiB, 256 cabeçalhos, corpo
+  64 MiB − 1 MiB, 256 retângulos, lado da superfície 16384 px, nome de tecla
+  64 bytes. Contagens são conferidas contra o que ainda resta na mensagem
+  antes de alocar.
+- Validação no recebimento: UTF-8, `bool` só 0/1, `f32` finitos e em faixa
+  (coordenadas ±10⁶, escala 0,1–16), enumerações em faixa, nome de método e
+  de cabeçalho como *token* HTTP, valor de cabeçalho sem CR/LF/NUL,
+  retângulos não vazios e dentro do quadro, número de pixels igual à área,
+  seção com bytes suficientes, nada sobrando no fim da mensagem.
+- **O renderer é tratado como hostil:** mensagem que não decodifica, fora de
+  ordem ou repetida (`Hello`) encerra o processo e a aba mostra o erro.
+
+### Sandbox (Windows)
+
+| Camada | O que faz |
+|---|---|
+| Token restrito | `CreateRestrictedToken` com `DISABLE_MAX_PRIVILEGE`; Administradores só para negar; SIDs restritivos {Users, Everyone, RESTRICTED, logon}: o acesso precisa passar também por eles, o que corta a pasta e o registro do usuário |
+| Integridade baixa | rótulo *Low*: não escreve em nada de integridade média (perfil, documentos, temp do usuário), não manda mensagens para janelas de integridade maior |
+| DACL padrão | objetos criados pelo renderer (threads, eventos) só para o usuário, RESTRICTED, a sessão e o SYSTEM: sem isso o token restrito não abre os próprios objetos |
+| Job Object | `KILL_ON_JOB_CLOSE` (morre com o navegador), `DIE_ON_UNHANDLED_EXCEPTION`, 1 processo ativo, 1 GiB de memória, restrições de interface (área de transferência, átomos globais, handles de janelas alheias, desktop, configurações do sistema, sair do Windows) |
+| Política de filhos | `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`: não cria processos |
+| Handles | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: só os dois canos são herdados |
+| Mitigações | DEP, término na corrupção de heap, ASLR (bottom-up, alta entropia), *strict handle checks*, sem pontos de extensão (hooks, AppInit), **sem código dinâmico**, **só binários assinados pela Microsoft** além do próprio executável, sem fontes não-sistema no kernel, sem imagens remotas ou de integridade baixa. Se o sistema recusar o conjunto, cai para um conjunto básico e depois para nenhum (o relatório diz o que valeu) |
+| Outros | criado suspenso, entra no Job antes de rodar; pasta de trabalho é a do sistema; caixas de erro do sistema desligadas |
+
+`RUSH_SANDBOX_PROBE=1` faz o renderer testar de dentro, na captura, o que
+consegue (ver medições). Comparado ao Chrome:
+
+| Chrome (renderer) | Rush |
+|---|---|
+| token *lockdown* (SIDs restritivos só com NULL), integridade *untrusted* | token restrito com Users/Everyone (para ler fontes e DLLs do sistema), integridade baixa |
+| AppContainer / LPAC: **sem rede**, sem sistema de arquivos | **falta**: o renderer ainda abre sockets (a sandbox não bloqueia a rede; quem passa as regras de origem é o navegador, mas um renderer comprometido poderia falar direto com a rede). Próximo passo: AppContainer sem capacidades |
+| *win32k lockdown* (sem `user32`/`gdi32`) | **falta**: o executável importa `user32` (winit) e o renderer o carrega |
+| broker de arquivos e fontes | fontes do sistema lidas direto do disco (permitido pelo token); fontes do usuário (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`) não carregam |
+| Job, mitigações, lista de handles, sem filhos | igual |
+| site isolation com processos compartilhados por site e limite de processos | um processo por aba, troca por site; sem limite de processos |
+
+Fora do Windows: processos separados, mesmo protocolo e mesmas regras de rede,
+**sem sandbox** e sem memória compartilhada (pixels pelo cano). seccomp e
+namespaces (Linux) e Seatbelt (macOS) ficam para depois.
+
+`RUSH_NO_SANDBOX=1` cria os processos sem sandbox (diagnóstico).
+`--single-process` (ou `RUSH_SINGLE_PROCESS=1`) roda cada renderer numa
+thread do navegador, sobre um cano em memória, com o mesmo protocolo: serve
+para comparar o custo do isolamento.
+
+### Quedas e travamentos
+
+- **Queda:** o cano fecha; o navegador lê o código de saída e a aba mostra,
+  desenhado pelo navegador, "Esta página travou", o motivo e um botão
+  **Recarregar** (cria um processo novo). O resto do navegador segue.
+- **Travamento:** um vigia manda `Ping` a cada segundo; sem `Pong` em
+  `RUSH_HANG_MS` (padrão 10 s), o processo é encerrado e a aba mostra "A
+  página parou de responder". Em `--single-process` não há como matar a
+  thread: a aba é dada como perdida.
+- **Protocolo violado:** o processo é encerrado na hora.
+- **Memória:** acima de 1 GiB o Job nega a alocação, o processo cai e a aba
+  mostra o erro.
+- Páginas de teste: `about:crash` (exceção não tratada no renderer: sai na
+  hora pelo Job, sem passar pelo relatório de erros do Windows, que seguraria
+  o processo por segundos) e `about:hang` (laço infinito).
+- `rush --selftest-crash <url>` derruba um renderer, trava outro e confere
+  que um terceiro carrega `url`.
+
+### JavaScript ligado por padrão
+
+Na janela, com renderers em processo, o JS fica **ligado**; `RUSH_JS=0`
+desliga. Em `--single-process` fica desligado, a menos que `RUSH_JS=1` peça.
+
+### Modo sem janela
+
+- `rush --shot <url> <png> [w] [h] [--js]`: como antes, tudo no processo.
+- `rush --shot ... --isolated`: a captura sai do renderer com sandbox, com
+  a rede pelo navegador; o relatório traz o tempo de criação do processo, a
+  sandbox aplicada e a memória dos dois processos.
+- `rush --bench-scroll <url> [w] [h] [escala] --isolated`: rolagem pelo
+  caminho da janela (entrada → renderer → seção → cópia no navegador).
+- Os dois aceitam `--single-process`.
+
+## Medições
+
+MEDICOES
+
+## Consequências
+
+- Uma página comprometida fica sem os privilégios do usuário e sem o perfil;
+  cookies e cache só passam pelas regras do navegador.
+- Cada aba custa um processo; abas em segundo plano soltam raster e layout.
+- `ResourceLoader` ganhou implementações dos dois lados; APIs novas de rede
+  na porta (por exemplo fluxos ou WebSocket) precisam de mensagens no
+  protocolo para funcionar no renderer.
+
+## Lacunas
+
+- Rede não bloqueada na sandbox (AppContainer) e sem *win32k lockdown*.
+- Linux e macOS sem sandbox.
+- Um processo por aba, sem limite nem compartilhamento entre abas do mesmo site.
+- Iframes de outro site rodam no processo do documento principal (sem
+  isolamento por frame).
+- Fontes instaladas só para o usuário não carregam no renderer.

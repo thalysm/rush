@@ -74,16 +74,16 @@ fn executor_capture(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let Value::Object(rec) = rt.callee_data() else {
         return Ok(Value::Undefined);
     };
-    let els = &rt.heap.obj(rec).elements;
-    if !els[0].is_undefined() || !els[1].is_undefined() {
+    let els = rt.heap.obj(rec).elements();
+    if !els.at(0).is_undefined() || !els.at(1).is_undefined() {
         return Err(
             rt.type_error("Promise executor has already been invoked with non-undefined arguments")
         );
     }
     let (a, b) = (arg(args, 0), arg(args, 1));
-    let els = &mut rt.heap.obj_mut(rec).elements;
-    els[0] = a;
-    els[1] = b;
+    let els = rt.heap.obj_mut(rec).elements_mut();
+    els.set(0, a);
+    els.set(1, b);
     Ok(Value::Undefined)
 }
 
@@ -104,7 +104,7 @@ pub(crate) fn new_capability(rt: &mut Runtime, c: Value) -> Result<Cap, Value> {
     let ex = rt.make_native("", executor_capture, 2, false, Value::Object(rec));
     let p = rt.construct_with(c, &[Value::Object(ex)], c)?;
     rt.temp_root(p);
-    let els = rt.heap.obj(rec).elements.clone();
+    let els = rt.heap.obj(rec).elements().to_vec();
     if !rt.is_callable(els[0]) || !rt.is_callable(els[1]) {
         return Err(rt.type_error("Promise resolve or reject function is not callable"));
     }
@@ -152,7 +152,7 @@ fn species_ctor(rt: &mut Runtime, o: Value) -> Result<Value, Value> {
         .promise_ctor
         .map_or(Value::Undefined, Value::Object);
     if let Value::Object(oo) = o {
-        if rt.heap.obj(oo).proto == rt.realm.promise_proto {
+        if rt.heap.obj(oo).proto() == rt.realm.promise_proto {
             let ck = rt.atoms.constructor;
             if rt.heap.find_own(oo, ck).is_none() {
                 // Caminho rápido: promise nativa comum.
@@ -213,7 +213,7 @@ fn then(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 
 fn invoke_then(rt: &mut Runtime, p: Value, f: Value, r: Value) -> NResult {
     if let Value::Object(o) = p {
-        if rt.is_promise(p) && rt.heap.obj(o).proto == rt.realm.promise_proto {
+        if rt.is_promise(p) && rt.heap.obj(o).proto() == rt.realm.promise_proto {
             let tk = rt.atoms.then;
             if rt.heap.find_own(o, tk).is_none() {
                 if let (Some(pp), Some(t)) = (rt.realm.promise_proto, rt.realm.promise_then) {
@@ -238,8 +238,8 @@ fn catch(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 fn finally_data(rt: &mut Runtime) -> (Value, Value) {
     match rt.callee_data() {
         Value::Object(d) => {
-            let e = &rt.heap.obj(d).elements;
-            (e[0], e[1])
+            let e = rt.heap.obj(d).elements();
+            (e.at(0), e.at(1))
         }
         _ => (Value::Undefined, Value::Undefined),
     }
@@ -358,13 +358,13 @@ fn comb_element(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         return Ok(Value::Undefined);
     };
     let (st, idx, called, is_rej) = {
-        let e = &rt.heap.obj(d).elements;
-        (e[0], e[1], e[2], e[3])
+        let e = rt.heap.obj(d).elements();
+        (e.at(0), e.at(1), e.at(2), e.at(3))
     };
     if matches!(called, Value::Bool(true)) {
         return Ok(Value::Undefined);
     }
-    rt.heap.obj_mut(d).elements[2] = Value::Bool(true);
+    rt.heap.obj_mut(d).elements_mut().set(2, Value::Bool(true));
     let Value::Object(st) = st else {
         return Ok(Value::Undefined);
     };
@@ -374,8 +374,8 @@ fn comb_element(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     };
     let x = arg(args, 0);
     let (vals, kind) = {
-        let e = &rt.heap.obj(st).elements;
-        (e[0], e[5])
+        let e = rt.heap.obj(st).elements();
+        (e.at(0), e.at(5))
     };
     let kind = match kind {
         Value::Number(n) => n as u8,
@@ -394,24 +394,24 @@ fn comb_element(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         x
     };
     if let Value::Object(va) = vals {
-        let els = &mut rt.heap.obj_mut(va).elements;
+        let els = rt.heap.obj_mut(va).elements_mut();
         if els.len() <= i {
             els.resize(i + 1, Value::Undefined);
         }
-        els[i] = item;
+        els.set(i, item);
     }
     comb_dec(rt, st)
 }
 
 /// Decrementa os restantes; no zero, conclui.
 fn comb_dec(rt: &mut Runtime, st: ObjRef) -> NResult {
-    let left = match rt.heap.obj(st).elements[1] {
+    let left = match rt.heap.obj(st).elements().at(1) {
         Value::Number(n) => n - 1.0,
         _ => 0.0,
     };
-    rt.heap.obj_mut(st).elements[1] = Value::Number(left);
+    rt.heap.obj_mut(st).elements_mut().set(1, Value::Number(left));
     if left == 0.0 {
-        let e = rt.heap.obj(st).elements.clone();
+        let e = rt.heap.obj(st).elements().to_vec();
         let cap = Cap {
             promise: e[2],
             resolve: e[3],
@@ -474,12 +474,12 @@ fn combinator_body(rt: &mut Runtime, c: Value, iterable: Value, kind: u8, cap: &
     while let Some(x) = rt.iter_step(it, next)? {
         let r = (|| {
             if let Value::Object(va) = vals {
-                rt.heap.obj_mut(va).elements.push(Value::Undefined);
+                rt.heap.obj_mut(va).elements_mut().push(Value::Undefined);
             }
             let p = rt.call_function(pres, c, &[x])?;
             rt.temp_root(p);
-            if let Value::Number(n) = rt.heap.obj(st).elements[1] {
-                rt.heap.obj_mut(st).elements[1] = Value::Number(n + 1.0);
+            if let Value::Number(n) = rt.heap.obj(st).elements().at(1) {
+                rt.heap.obj_mut(st).elements_mut().set(1, Value::Number(n + 1.0));
             }
             let mk = |rt: &mut Runtime, rej: bool| -> Value {
                 let d = rt.alloc_array(vec![

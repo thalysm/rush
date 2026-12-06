@@ -1,0 +1,967 @@
+//! Propriedades raras, guardadas fora do caminho quente do `ComputedStyle`
+//! (um `Arc` opcional, criado só quando a cascata declara alguma delas):
+//! `content` e contadores, listas de `background-*` por camada,
+//! `background-clip`/`-origin`/`-attachment`, `outline`, `appearance`,
+//! `accent-color`, `caret-color`, `quotes`, `list-style-image`, contêineres
+//! (`container-type`) e rolagem (`scroll-snap-*`, `overscroll-behavior`,
+//! `scrollbar-width`). Também os estilos dos pseudo-elementos do elemento.
+
+use std::sync::Arc;
+
+use rush_css::{parse_color, Value};
+use rush_gfx::Color;
+
+use crate::apply::{bg_position, bg_repeat, bg_size, length};
+use crate::{BgPos, BgSize, ComputedStyle, LenCtx, Len, ListStyle};
+
+/// Um pedaço de `content` (`::before`/`::after`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContentItem {
+    Text(Box<str>),
+    /// `attr(nome)`.
+    Attr(Box<str>),
+    /// `counter(nome, estilo)`.
+    Counter(Box<str>, ListStyle),
+    /// `counters(nome, "separador", estilo)`.
+    Counters(Box<str>, Box<str>, ListStyle),
+    OpenQuote,
+    CloseQuote,
+    NoOpenQuote,
+    NoCloseQuote,
+    /// `url()`: imagem no lugar do texto.
+    Url(Box<str>),
+}
+
+/// Caixa de referência de `background-clip` / `background-origin`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BgBox {
+    #[default]
+    Border,
+    Padding,
+    Content,
+    /// `background-clip: text`: o fundo só aparece dentro dos glifos.
+    Text,
+}
+
+/// `background-*` por camada (a lista mais curta se repete, como na spec).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BgLists {
+    pub sizes: Vec<BgSize>,
+    pub positions: Vec<[BgPos; 2]>,
+    pub repeats: Vec<[bool; 2]>,
+    pub clips: Vec<BgBox>,
+    pub origins: Vec<BgBox>,
+    /// `background-attachment: fixed` por camada.
+    pub fixed: Vec<bool>,
+}
+
+fn cycle<T: Copy>(list: &[T], i: usize, or: T) -> T {
+    if list.is_empty() {
+        or
+    } else {
+        list[i % list.len()]
+    }
+}
+
+impl BgLists {
+    pub fn size(&self, i: usize, or: BgSize) -> BgSize {
+        cycle(&self.sizes, i, or)
+    }
+    pub fn position(&self, i: usize, or: [BgPos; 2]) -> [BgPos; 2] {
+        cycle(&self.positions, i, or)
+    }
+    pub fn repeat(&self, i: usize, or: [bool; 2]) -> [bool; 2] {
+        cycle(&self.repeats, i, or)
+    }
+    pub fn clip(&self, i: usize) -> BgBox {
+        cycle(&self.clips, i, BgBox::Border)
+    }
+    pub fn origin(&self, i: usize) -> BgBox {
+        cycle(&self.origins, i, BgBox::Padding)
+    }
+    pub fn is_fixed(&self, i: usize) -> bool {
+        cycle(&self.fixed, i, false)
+    }
+}
+
+/// `outline`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outline {
+    pub width: f32,
+    /// `outline-style` diferente de `none`/`hidden`.
+    pub visible: bool,
+    /// `outline-style: auto`: o anel de foco do navegador.
+    pub auto: bool,
+    pub dashed: bool,
+    /// `None` = `currentColor` (ou a cor do anel de foco, com `auto`).
+    pub color: Option<Color>,
+    pub offset: f32,
+}
+
+impl Default for Outline {
+    fn default() -> Self {
+        Outline {
+            width: 3.0,
+            visible: false,
+            auto: false,
+            dashed: false,
+            color: None,
+            offset: 0.0,
+        }
+    }
+}
+
+/// Cor do anel de foco do Chrome (`-webkit-focus-ring-color`).
+pub const FOCUS_RING: Color = Color {
+    r: 0x10,
+    g: 0x10,
+    b: 0x10,
+    a: 255,
+};
+
+/// Eixos de `scroll-snap-type` e alinhamento de `scroll-snap-align`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Snap {
+    #[default]
+    None,
+    Start,
+    Center,
+    End,
+}
+
+/// Propriedades de rolagem de um contêiner.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollProps {
+    /// `scroll-snap-type`: (x, y) ligados e se é `mandatory`.
+    pub snap_axes: [bool; 2],
+    pub snap_mandatory: bool,
+    /// `scroll-snap-align` (x, y) do filho.
+    pub snap_align: [Snap; 2],
+    /// `overscroll-behavior` (x, y): `contain`/`none` não propagam a rolagem.
+    pub overscroll_contain: [bool; 2],
+    /// `scrollbar-width`: 0 auto, 1 thin, 2 none.
+    pub scrollbar_width: u8,
+    /// `scrollbar-color`: (polegar, trilho).
+    pub scrollbar_color: Option<(Color, Color)>,
+    /// `scroll-padding` (topo, direita, base, esquerda) em px.
+    pub padding: [f32; 4],
+}
+
+/// Contêiner de consulta (`container-type`, `container-name`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerSpec {
+    /// 1 = `inline-size`, 2 = `size`.
+    pub kind: u8,
+    pub names: Vec<Box<str>>,
+}
+
+/// Propriedades raras não herdadas.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ext {
+    /// `None` = `normal`/`none` (sem caixa gerada em `::before`/`::after`).
+    pub content: Option<Arc<[ContentItem]>>,
+    pub counter_reset: Vec<(Box<str>, i32)>,
+    pub counter_increment: Vec<(Box<str>, i32)>,
+    pub counter_set: Vec<(Box<str>, i32)>,
+    pub bg: Option<Arc<BgLists>>,
+    pub outline: Outline,
+    /// `appearance: none`: controles de formulário sem o desenho nativo.
+    pub appearance_none: bool,
+    pub container: Option<ContainerSpec>,
+    pub scroll: ScrollProps,
+}
+
+/// Par de strings para aspas tipográficas (`quotes`).
+pub type QuotePairs = Arc<[(Box<str>, Box<str>)]>;
+
+/// Propriedades raras herdadas.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Inh {
+    pub accent_color: Option<Color>,
+    pub caret_color: Option<Color>,
+    /// `quotes` (`None` = `auto`: aspas do idioma, “ ” e ‘ ’).
+    pub quotes: Option<QuotePairs>,
+    /// `list-style-image: url()`.
+    pub list_style_image: Option<Box<str>>,
+    /// `list-style-position: inside`.
+    pub list_inside: bool,
+    /// `direction: rtl`.
+    pub rtl: bool,
+    /// `word-break`: 0 normal, 1 break-all, 2 keep-all.
+    pub word_break: u8,
+    /// `line-break`: 0 normal/auto, 1 strict, 2 loose, 3 anywhere.
+    pub line_break: u8,
+}
+
+/// Estilos dos pseudo-elementos de um elemento (só os que alguma regra
+/// estiliza; `before`/`after` só com `content`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pseudos {
+    pub before: Option<ComputedStyle>,
+    pub after: Option<ComputedStyle>,
+    pub marker: Option<ComputedStyle>,
+    pub placeholder: Option<ComputedStyle>,
+    pub selection: Option<ComputedStyle>,
+}
+
+impl ComputedStyle {
+    /// Propriedades raras não herdadas (padrões se nenhuma foi declarada).
+    pub fn ext(&self) -> &Ext {
+        static DEFAULT: std::sync::OnceLock<Ext> = std::sync::OnceLock::new();
+        self.ext
+            .as_deref()
+            .unwrap_or_else(|| DEFAULT.get_or_init(Ext::default))
+    }
+
+    /// Propriedades raras herdadas (padrões se nenhuma foi declarada).
+    pub fn inh(&self) -> &Inh {
+        static DEFAULT: std::sync::OnceLock<Inh> = std::sync::OnceLock::new();
+        self.inh
+            .as_deref()
+            .unwrap_or_else(|| DEFAULT.get_or_init(Inh::default))
+    }
+
+    pub fn ext_mut(&mut self) -> &mut Ext {
+        Arc::make_mut(self.ext.get_or_insert_with(Default::default))
+    }
+
+    pub fn inh_mut(&mut self) -> &mut Inh {
+        Arc::make_mut(self.inh.get_or_insert_with(Default::default))
+    }
+
+    /// Listas de `background-*` por camada, se declaradas.
+    pub fn bg_lists(&self) -> Option<&BgLists> {
+        self.ext.as_ref()?.bg.as_deref()
+    }
+
+    /// `background-clip: text` em alguma camada.
+    pub fn bg_clip_text(&self) -> bool {
+        self.bg_lists()
+            .is_some_and(|b| b.clips.contains(&BgBox::Text))
+    }
+
+    /// Estilo de um pseudo-elemento, se alguma regra o estiliza.
+    pub fn pseudo(&self, which: rush_css::PseudoElement) -> Option<&ComputedStyle> {
+        use rush_css::PseudoElement as P;
+        let p = self.pseudo.as_deref()?;
+        match which {
+            P::Before => p.before.as_ref(),
+            P::After => p.after.as_ref(),
+            P::Marker => p.marker.as_ref(),
+            P::Placeholder => p.placeholder.as_ref(),
+            P::Selection => p.selection.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+fn bg_box(v: &Value) -> Option<BgBox> {
+    Some(match v.ident()?.to_ascii_lowercase().as_str() {
+        "border-box" => BgBox::Border,
+        "padding-box" => BgBox::Padding,
+        "content-box" => BgBox::Content,
+        "text" => BgBox::Text,
+        _ => return None,
+    })
+}
+
+fn counter_style(v: Option<&Value>) -> ListStyle {
+    let Some(k) = v.and_then(Value::ident) else {
+        return ListStyle::Decimal;
+    };
+    match k.to_ascii_lowercase().as_str() {
+        "none" => ListStyle::None,
+        "disc" => ListStyle::Disc,
+        "circle" => ListStyle::Circle,
+        "square" => ListStyle::Square,
+        "lower-alpha" | "lower-latin" => ListStyle::LowerAlpha,
+        "upper-alpha" | "upper-latin" => ListStyle::UpperAlpha,
+        "lower-roman" => ListStyle::LowerRoman,
+        "upper-roman" => ListStyle::UpperRoman,
+        _ => ListStyle::Decimal,
+    }
+}
+
+/// `content` como lista de itens (`None` = `normal`/`none`).
+fn content(vals: &[Value]) -> Option<Option<Arc<[ContentItem]>>> {
+    if let [v] = vals {
+        if v.is_ident("none") || v.is_ident("normal") {
+            return Some(None);
+        }
+    }
+    let mut out = Vec::new();
+    for v in vals {
+        match v {
+            // Texto alternativo (`content: "x" / "alt"`): ignorado.
+            Value::Slash => break,
+            Value::Str(s) => out.push(ContentItem::Text(s.clone())),
+            Value::Url(u) => out.push(ContentItem::Url(u.clone())),
+            Value::Ident(k) => out.push(match k.to_ascii_lowercase().as_str() {
+                "open-quote" => ContentItem::OpenQuote,
+                "close-quote" => ContentItem::CloseQuote,
+                "no-open-quote" => ContentItem::NoOpenQuote,
+                "no-close-quote" => ContentItem::NoCloseQuote,
+                _ => return None,
+            }),
+            Value::Func(f, args) => {
+                let parts: Vec<&[Value]> = args.split(|a| *a == Value::Comma).collect();
+                let first = parts.first().and_then(|p| p.first());
+                match &**f {
+                    "attr" => out.push(ContentItem::Attr(first?.ident()?.into())),
+                    "counter" => out.push(ContentItem::Counter(
+                        first?.ident()?.into(),
+                        counter_style(parts.get(1).and_then(|p| p.first())),
+                    )),
+                    "counters" => {
+                        let sep = match parts.get(1).and_then(|p| p.first()) {
+                            Some(Value::Str(s)) => s.clone(),
+                            _ => return None,
+                        };
+                        out.push(ContentItem::Counters(
+                            first?.ident()?.into(),
+                            sep,
+                            counter_style(parts.get(2).and_then(|p| p.first())),
+                        ))
+                    }
+                    "url" => {
+                        if let Some(Value::Str(u)) = first {
+                            out.push(ContentItem::Url(u.clone()));
+                        }
+                    }
+                    // Degradês e afins: sem imagem gerada.
+                    _ => {}
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(Some(Arc::from(out)))
+}
+
+/// `counter-reset` / `counter-increment` / `counter-set`.
+fn counter_list(vals: &[Value], default: i32) -> Option<Vec<(Box<str>, i32)>> {
+    if let [v] = vals {
+        if v.is_ident("none") {
+            return Some(Vec::new());
+        }
+    }
+    let mut out: Vec<(Box<str>, i32)> = Vec::new();
+    for v in vals {
+        match v {
+            Value::Ident(n) => out.push((n.clone(), default)),
+            Value::Func(f, a) if &**f == "reversed" => {
+                if let Some(n) = a.first().and_then(Value::ident) {
+                    out.push((n.into(), default));
+                }
+            }
+            Value::Number(k) => out.last_mut()?.1 = *k as i32,
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn color_of(v: &Value, s: &ComputedStyle) -> Option<Color> {
+    if v.is_ident("currentcolor") {
+        Some(s.color)
+    } else {
+        parse_color(v)
+    }
+}
+
+fn px(v: &Value, c: &LenCtx) -> Option<f32> {
+    match length(v, c)? {
+        Len::Px(p) => Some(p),
+        _ => None,
+    }
+}
+
+fn outline_width(v: &Value, c: &LenCtx) -> Option<f32> {
+    match v.ident() {
+        Some("thin") => Some(1.0),
+        Some("medium") => Some(3.0),
+        Some("thick") => Some(5.0),
+        _ => px(v, c).filter(|w| *w >= 0.0),
+    }
+}
+
+fn outline_style(o: &mut Outline, k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    match k.as_str() {
+        "none" | "hidden" => {
+            o.visible = false;
+            o.auto = false;
+        }
+        "auto" => {
+            o.visible = true;
+            o.auto = true;
+            o.dashed = false;
+        }
+        "solid" | "double" | "groove" | "ridge" | "inset" | "outset" => {
+            o.visible = true;
+            o.auto = false;
+            o.dashed = false;
+        }
+        "dashed" | "dotted" => {
+            o.visible = true;
+            o.auto = false;
+            o.dashed = true;
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn snap(k: &str) -> Option<Snap> {
+    Some(match k {
+        "none" => Snap::None,
+        "start" => Snap::Start,
+        "center" => Snap::Center,
+        "end" => Snap::End,
+        _ => return None,
+    })
+}
+
+/// Propriedades deste módulo. `None`: não é daqui (segue para o resto da
+/// cascata); `Some(ok)`: aplicada (ou inválida).
+pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> Option<bool> {
+    let v0 = vals.first()?;
+    let kw = v0.ident().map(str::to_ascii_lowercase).unwrap_or_default();
+    let ok = match name {
+        "content" => match content(vals) {
+            Some(v) => {
+                if v.is_some() || s.ext.is_some() {
+                    s.ext_mut().content = v;
+                }
+                true
+            }
+            None => false,
+        },
+        "counter-reset" | "counter-increment" | "counter-set" => {
+            let default = i32::from(name == "counter-increment");
+            match counter_list(vals, default) {
+                Some(list) => {
+                    if !list.is_empty() || s.ext.is_some() {
+                        let e = s.ext_mut();
+                        match name {
+                            "counter-reset" => e.counter_reset = list,
+                            "counter-increment" => e.counter_increment = list,
+                            _ => e.counter_set = list,
+                        }
+                    }
+                    true
+                }
+                None => false,
+            }
+        }
+        "quotes" => {
+            if kw == "auto" {
+                if s.inh.is_some() {
+                    s.inh_mut().quotes = None;
+                }
+                true
+            } else if kw == "none" {
+                s.inh_mut().quotes = Some(Arc::from(Vec::new()));
+                true
+            } else {
+                let strs: Vec<Box<str>> = vals
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Str(x) => Some(x.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if strs.len() < 2 || strs.len() % 2 != 0 {
+                    return Some(false);
+                }
+                let pairs: Vec<(Box<str>, Box<str>)> = strs
+                    .chunks(2)
+                    .map(|p| (p[0].clone(), p[1].clone()))
+                    .collect();
+                s.inh_mut().quotes = Some(Arc::from(pairs));
+                true
+            }
+        }
+        "accent-color" => {
+            let c = if kw == "auto" { None } else { color_of(v0, s) };
+            if c.is_none() && kw != "auto" {
+                return Some(false);
+            }
+            if c.is_some() || s.inh.is_some() {
+                s.inh_mut().accent_color = c;
+            }
+            true
+        }
+        "caret-color" => {
+            let c = if kw == "auto" { None } else { color_of(v0, s) };
+            if c.is_none() && kw != "auto" {
+                return Some(false);
+            }
+            if c.is_some() || s.inh.is_some() {
+                s.inh_mut().caret_color = c;
+            }
+            true
+        }
+        "list-style-image" => {
+            let url = match v0 {
+                Value::Url(u) => Some(u.clone()),
+                Value::Func(f, a) if &**f == "url" => match a.first() {
+                    Some(Value::Str(u)) => Some(u.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if url.is_some() || s.inh.is_some() {
+                s.inh_mut().list_style_image = url;
+            }
+            true
+        }
+        "list-style-position" => {
+            let inside = kw == "inside";
+            if inside || s.inh.is_some() {
+                s.inh_mut().list_inside = inside;
+            }
+            true
+        }
+        "direction" => {
+            let rtl = match kw.as_str() {
+                "rtl" => true,
+                "ltr" => false,
+                _ => return Some(false),
+            };
+            if rtl || s.inh.is_some() {
+                s.inh_mut().rtl = rtl;
+            }
+            true
+        }
+        "word-break" => {
+            let wb = match kw.as_str() {
+                "normal" => 0,
+                "break-all" => 1,
+                "keep-all" => 2,
+                "break-word" => 0,
+                _ => return Some(false),
+            };
+            if wb != 0 || s.inh.is_some() {
+                s.inh_mut().word_break = wb;
+            }
+            true
+        }
+        "line-break" => {
+            let lb = match kw.as_str() {
+                "auto" | "normal" => 0,
+                "strict" => 1,
+                "loose" => 2,
+                "anywhere" => 3,
+                _ => return Some(false),
+            };
+            if lb != 0 || s.inh.is_some() {
+                s.inh_mut().line_break = lb;
+            }
+            true
+        }
+        "appearance" | "-webkit-appearance" | "-moz-appearance" => {
+            let none = kw == "none";
+            if none || s.ext.is_some() {
+                s.ext_mut().appearance_none = none;
+            }
+            true
+        }
+        "outline" => {
+            let mut o = Outline::default();
+            for v in vals {
+                if let Some(k) = v.ident() {
+                    if outline_style(&mut o, k) {
+                        continue;
+                    }
+                    if k.eq_ignore_ascii_case("-webkit-focus-ring-color") {
+                        o.color = Some(FOCUS_RING);
+                        continue;
+                    }
+                    if k.eq_ignore_ascii_case("invert") || k.eq_ignore_ascii_case("currentcolor") {
+                        o.color = None;
+                        continue;
+                    }
+                }
+                if let Some(w) = outline_width(v, c) {
+                    o.width = w;
+                } else if let Some(col) = color_of(v, s) {
+                    o.color = Some(col);
+                } else {
+                    return Some(false);
+                }
+            }
+            let offset = s.ext().outline.offset;
+            if o.visible || s.ext.is_some() {
+                s.ext_mut().outline = Outline { offset, ..o };
+            }
+            true
+        }
+        "outline-style" => {
+            let mut o = s.ext().outline;
+            if !outline_style(&mut o, &kw) {
+                return Some(false);
+            }
+            if o != s.ext().outline {
+                s.ext_mut().outline = o;
+            }
+            true
+        }
+        "outline-width" => match outline_width(v0, c) {
+            Some(w) => {
+                if w != s.ext().outline.width {
+                    s.ext_mut().outline.width = w;
+                }
+                true
+            }
+            None => false,
+        },
+        "outline-color" => {
+            let col = if kw == "-webkit-focus-ring-color" {
+                Some(FOCUS_RING)
+            } else if kw == "currentcolor" || kw == "invert" || kw == "auto" {
+                None
+            } else {
+                match color_of(v0, s) {
+                    Some(x) => Some(x),
+                    None => return Some(false),
+                }
+            };
+            if col != s.ext().outline.color {
+                s.ext_mut().outline.color = col;
+            }
+            true
+        }
+        "outline-offset" => match px(v0, c) {
+            Some(o) => {
+                if o != s.ext().outline.offset {
+                    s.ext_mut().outline.offset = o;
+                }
+                true
+            }
+            None => false,
+        },
+        "background-clip" | "-webkit-background-clip" | "background-origin" => {
+            let boxes: Option<Vec<BgBox>> = vals
+                .split(|v| *v == Value::Comma)
+                .map(|l| l.first().and_then(bg_box))
+                .collect();
+            let Some(boxes) = boxes else {
+                return Some(false);
+            };
+            let clip = name != "background-origin";
+            let default = if clip { BgBox::Border } else { BgBox::Padding };
+            if boxes.iter().all(|b| *b == default) && s.bg_lists().is_none() {
+                return Some(true);
+            }
+            let lists = bg_lists_mut(s);
+            if clip {
+                lists.clips = boxes;
+            } else {
+                lists.origins = boxes;
+            }
+            true
+        }
+        "background-attachment" => {
+            let fixed: Vec<bool> = vals
+                .split(|v| *v == Value::Comma)
+                .map(|l| l.first().is_some_and(|v| v.is_ident("fixed")))
+                .collect();
+            if fixed.iter().any(|f| *f) || s.bg_lists().is_some() {
+                bg_lists_mut(s).fixed = fixed;
+            }
+            true
+        }
+        "container-type" => {
+            let kind = match kw.as_str() {
+                "inline-size" => 1,
+                "size" => 2,
+                "normal" => 0,
+                _ => return Some(false),
+            };
+            if kind != 0 || s.ext.is_some() {
+                let e = s.ext_mut();
+                e.container.get_or_insert_with(Default::default).kind = kind;
+            }
+            true
+        }
+        "container-name" => {
+            let names: Vec<Box<str>> = vals
+                .iter()
+                .filter_map(|v| v.ident().filter(|k| !k.eq_ignore_ascii_case("none")).map(Into::into))
+                .collect();
+            if !names.is_empty() || s.ext.is_some() {
+                s.ext_mut().container.get_or_insert_with(Default::default).names = names;
+            }
+            true
+        }
+        "container" => {
+            // `container: nome / inline-size`.
+            let mut parts = vals.split(|v| *v == Value::Slash);
+            let names: Vec<Box<str>> = parts
+                .next()
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|v| v.ident().filter(|k| !k.eq_ignore_ascii_case("none")).map(Into::into))
+                .collect();
+            let kind = match parts.next().and_then(|p| p.first()).and_then(Value::ident) {
+                Some(k) if k.eq_ignore_ascii_case("inline-size") => 1,
+                Some(k) if k.eq_ignore_ascii_case("size") => 2,
+                _ => 0,
+            };
+            if kind != 0 || !names.is_empty() || s.ext.is_some() {
+                s.ext_mut().container = Some(ContainerSpec { kind, names });
+            }
+            true
+        }
+        "scroll-snap-type" => {
+            let axes = match kw.as_str() {
+                "none" => [false, false],
+                "x" | "inline" => [true, false],
+                "y" | "block" => [false, true],
+                "both" => [true, true],
+                _ => return Some(false),
+            };
+            let mandatory = vals.iter().any(|v| v.is_ident("mandatory"));
+            if axes != [false, false] || s.ext.is_some() {
+                let sc = &mut s.ext_mut().scroll;
+                sc.snap_axes = axes;
+                sc.snap_mandatory = mandatory;
+            }
+            true
+        }
+        "scroll-snap-align" => {
+            let a: Option<Vec<Snap>> = vals.iter().map(|v| v.ident().and_then(|k| snap(&k.to_ascii_lowercase()))).collect();
+            let Some(a) = a else { return Some(false) };
+            let (y, x) = match a.as_slice() {
+                [one] => (*one, *one),
+                [b, i] => (*b, *i),
+                _ => return Some(false),
+            };
+            if (x, y) != (Snap::None, Snap::None) || s.ext.is_some() {
+                s.ext_mut().scroll.snap_align = [x, y];
+            }
+            true
+        }
+        "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" => {
+            let contain: Vec<bool> = vals.iter().map(|v| !v.is_ident("auto")).collect();
+            let pair = match (name, contain.as_slice()) {
+                ("overscroll-behavior", [one]) => [*one, *one],
+                ("overscroll-behavior", [x, y]) => [*x, *y],
+                ("overscroll-behavior-x", [one]) => [*one, s.ext().scroll.overscroll_contain[1]],
+                ("overscroll-behavior-y", [one]) => [s.ext().scroll.overscroll_contain[0], *one],
+                _ => return Some(false),
+            };
+            if pair != s.ext().scroll.overscroll_contain {
+                s.ext_mut().scroll.overscroll_contain = pair;
+            }
+            true
+        }
+        "scrollbar-width" => {
+            let w = match kw.as_str() {
+                "auto" => 0,
+                "thin" => 1,
+                "none" => 2,
+                _ => return Some(false),
+            };
+            if w != s.ext().scroll.scrollbar_width {
+                s.ext_mut().scroll.scrollbar_width = w;
+            }
+            true
+        }
+        "scrollbar-color" => {
+            let pair = match vals {
+                [a, b] => match (color_of(a, s), color_of(b, s)) {
+                    (Some(a), Some(b)) => Some((a, b)),
+                    _ => return Some(false),
+                },
+                _ => None,
+            };
+            if pair != s.ext().scroll.scrollbar_color {
+                s.ext_mut().scroll.scrollbar_color = pair;
+            }
+            true
+        }
+        "scroll-padding" | "scroll-padding-top" | "scroll-padding-block-start" => {
+            let Some(p) = px(v0, c) else { return Some(true) };
+            if name == "scroll-padding" {
+                s.ext_mut().scroll.padding = [p; 4];
+            } else if p != s.ext().scroll.padding[0] {
+                s.ext_mut().scroll.padding[0] = p;
+            }
+            true
+        }
+        _ => return None,
+    };
+    Some(ok)
+}
+
+fn bg_lists_mut(s: &mut ComputedStyle) -> &mut BgLists {
+    let e = s.ext_mut();
+    Arc::make_mut(e.bg.get_or_insert_with(Default::default))
+}
+
+/// Listas por camada de `background`, `background-size`,
+/// `background-position` e `background-repeat` (os campos de uma camada só
+/// do `ComputedStyle` continuam com a primeira).
+pub(crate) fn bg_lists(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) {
+    let layers: Vec<&[Value]> = vals.split(|v| *v == Value::Comma).collect();
+    match name {
+        "background" => {
+            // Cada camada: tamanho depois da barra, posição antes, repetição,
+            // caixas (a primeira vale para origin e clip; a segunda, clip).
+            let mut l = BgLists::default();
+            let mut any = false;
+            for layer in &layers {
+                let (mut pos, mut size, mut rep, mut boxes) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let mut fixed = false;
+                let mut after_slash = false;
+                for v in layer.iter() {
+                    match v {
+                        Value::Slash => after_slash = true,
+                        Value::Ident(k) => {
+                            let k = k.to_ascii_lowercase();
+                            if let Some(b) = bg_box(v) {
+                                boxes.push(b);
+                            } else if k == "fixed" {
+                                fixed = true;
+                            } else if matches!(
+                                k.as_str(),
+                                "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
+                            ) {
+                                rep.push(v.clone());
+                            } else if after_slash
+                                && matches!(k.as_str(), "auto" | "cover" | "contain")
+                            {
+                                size.push(v.clone());
+                            } else if !after_slash
+                                && matches!(k.as_str(), "left" | "right" | "top" | "bottom" | "center")
+                            {
+                                pos.push(v.clone());
+                            }
+                        }
+                        Value::Number(_) | Value::Percent(_) | Value::Dim(..) => {
+                            if after_slash {
+                                size.push(v.clone());
+                            } else {
+                                pos.push(v.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                l.sizes.push(bg_size(&size, c).unwrap_or(BgSize::Auto));
+                l.positions.push(bg_position(&pos, c).unwrap_or_default());
+                l.repeats.push(bg_repeat(&rep).unwrap_or([true, true]));
+                let (o, cl) = match boxes.as_slice() {
+                    [] => (BgBox::Padding, BgBox::Border),
+                    [one] => (*one, *one),
+                    [a, b, ..] => (*a, *b),
+                };
+                l.origins.push(if o == BgBox::Text { BgBox::Padding } else { o });
+                l.clips.push(cl);
+                l.fixed.push(fixed);
+                any |= layers.len() > 1
+                    || cl != BgBox::Border
+                    || o != BgBox::Padding
+                    || fixed;
+            }
+            if any {
+                s.ext_mut().bg = Some(Arc::new(l));
+            } else if s.bg_lists().is_some() {
+                s.ext_mut().bg = None;
+            }
+        }
+        "background-size" | "background-position" | "background-repeat" => {
+            if layers.len() < 2 && s.bg_lists().is_none() {
+                return;
+            }
+            let l = bg_lists_mut(s);
+            match name {
+                "background-size" => {
+                    l.sizes = layers
+                        .iter()
+                        .map(|v| bg_size(v, c).unwrap_or(BgSize::Auto))
+                        .collect()
+                }
+                "background-position" => {
+                    l.positions = layers
+                        .iter()
+                        .map(|v| bg_position(v, c).unwrap_or_default())
+                        .collect()
+                }
+                _ => {
+                    l.repeats = layers
+                        .iter()
+                        .map(|v| bg_repeat(v).unwrap_or([true, true]))
+                        .collect()
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Texto de um contador no estilo de lista dado (`counter()`, marcadores).
+pub fn format_counter(n: i32, style: ListStyle) -> String {
+    match style {
+        ListStyle::None => String::new(),
+        ListStyle::Disc => "•".into(),
+        ListStyle::Circle => "◦".into(),
+        ListStyle::Square => "▪".into(),
+        ListStyle::Decimal => n.to_string(),
+        ListStyle::LowerAlpha | ListStyle::UpperAlpha => {
+            if n <= 0 {
+                return n.to_string();
+            }
+            let mut k = n as u32;
+            let mut out = Vec::new();
+            while k > 0 {
+                k -= 1;
+                out.push(b'a' + (k % 26) as u8);
+                k /= 26;
+            }
+            out.reverse();
+            let s = String::from_utf8(out).unwrap_or_default();
+            if style == ListStyle::UpperAlpha {
+                s.to_ascii_uppercase()
+            } else {
+                s
+            }
+        }
+        ListStyle::LowerRoman | ListStyle::UpperRoman => {
+            if !(1..4000).contains(&n) {
+                return n.to_string();
+            }
+            let table = [
+                (1000, "m"),
+                (900, "cm"),
+                (500, "d"),
+                (400, "cd"),
+                (100, "c"),
+                (90, "xc"),
+                (50, "l"),
+                (40, "xl"),
+                (10, "x"),
+                (9, "ix"),
+                (5, "v"),
+                (4, "iv"),
+                (1, "i"),
+            ];
+            let mut k = n;
+            let mut s = String::new();
+            for (v, r) in table {
+                while k >= v {
+                    s.push_str(r);
+                    k -= v;
+                }
+            }
+            if style == ListStyle::UpperRoman {
+                s.to_ascii_uppercase()
+            } else {
+                s
+            }
+        }
+    }
+}

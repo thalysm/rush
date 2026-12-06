@@ -26,7 +26,12 @@ impl CharMap {
     /// Lê o `cmap` de um sfnt e guarda a melhor subtabela Unicode: formato
     /// 12 (todos os planos) se houver, senão formato 4 (BMP).
     pub fn parse(sfnt: &[u8]) -> Option<Self> {
-        Self::from_table(Sfnt::parse(sfnt).ok()?.table(b"cmap")?)
+        Self::parse_face(sfnt, 0)
+    }
+
+    /// `cmap` da face `index` de uma coleção (`.ttc`).
+    pub fn parse_face(sfnt: &[u8], index: u32) -> Option<Self> {
+        Self::from_table(Sfnt::parse_index(sfnt, index).ok()?.table(b"cmap")?)
     }
 
     /// Como [`CharMap::parse`], a partir da tabela `cmap` já recortada (para
@@ -142,16 +147,22 @@ impl CharMap {
     }
 }
 
-/// Tabelas que o rasterizador usa; o resto (dicas, `GPOS`, `post`, cores,
-/// `DSIG`...) não entra no subconjunto.
-const KEEP: [&[u8; 4]; 12] = [
+/// Tabelas que o rasterizador e o shaper usam (contornos, métricas,
+/// `GSUB`/`GPOS`/`GDEF`, emoji colorido `COLR`/`CPAL`); o resto (dicas,
+/// `post`, `DSIG`...) não entra no subconjunto.
+const KEEP: [&[u8; 4]; 15] = [
     b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"kern", b"GSUB", b"vhea",
-    b"vmtx", b"GDEF",
+    b"vmtx", b"GDEF", b"GPOS", b"COLR", b"CPAL",
 ];
 
 /// Número de glifos (`maxp`).
 pub fn glyph_count(sfnt: &[u8]) -> u16 {
-    Sfnt::parse(sfnt)
+    glyph_count_face(sfnt, 0)
+}
+
+/// Número de glifos da face `index` de uma coleção (`.ttc`).
+pub fn glyph_count_face(sfnt: &[u8], index: u32) -> u16 {
+    Sfnt::parse_index(sfnt, index)
         .ok()
         .and_then(|s| be16(s.table(b"maxp")?, 4))
         .unwrap_or(0)
@@ -162,7 +173,13 @@ pub fn glyph_count(sfnt: &[u8]) -> u16 {
 /// os componentes dos compostos também marcados. `None` para fontes sem
 /// `glyf` (CFF) ou malformadas.
 pub fn subset(sfnt: &[u8], keep: &mut Vec<bool>) -> Option<Vec<u8>> {
-    let s = Sfnt::parse(sfnt).ok()?;
+    subset_face(sfnt, 0, keep)
+}
+
+/// [`subset`] da face `index` de uma coleção (`.ttc`): o resultado é uma
+/// fonte avulsa, com os mesmos ids de glifo.
+pub fn subset_face(sfnt: &[u8], index: u32, keep: &mut Vec<bool>) -> Option<Vec<u8>> {
+    let s = Sfnt::parse_index(sfnt, index).ok()?;
     let head = s.table(b"head")?;
     let n = be16(s.table(b"maxp")?, 4)? as usize;
     let long = be16(head, 50)? != 0;
@@ -268,7 +285,8 @@ mod tests {
         let len = |g: usize| be32(loca, g * 4 + 4).unwrap() - be32(loca, g * 4).unwrap();
         assert!(len(78) > 0);
         assert_eq!(len(81), 0);
-        assert!(s.table(b"GPOS").is_none());
+        assert!(s.table(b"post").is_none());
+        assert!(s.table(b"prep").is_none());
         assert!(s.table(b"GSUB").is_some());
         // O cmap continua inteiro.
         assert_eq!(CharMap::parse(&small).unwrap().glyph('i' as u32), 81);

@@ -9,4 +9,5 @@ publish.workspace = true
 [dependencies]
 rush-gfx.workspace = true
 rush-font.workspace = true
+rush-unicode.workspace = true
 fontdue.workspace = true

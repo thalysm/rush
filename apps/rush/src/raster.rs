@@ -186,7 +186,11 @@ impl PageRaster {
             c.fill_rect(r, Color::WHITE);
         }
         c.fill_rect(r, tree.background);
-        c.draw_list(&tree.items, 0.0, -(scroll as f32), scale, glyphs);
+        if r.w * r.h > 256.0 * 256.0 {
+            c.draw_list_parallel(&tree.items, 0.0, -(scroll as f32), scale, glyphs);
+        } else {
+            c.draw_list(&tree.items, 0.0, -(scroll as f32), scale, glyphs);
+        }
         c.reset_clip();
         (r.w * r.h) as u64
     }
@@ -227,7 +231,7 @@ pub fn blit(src: &[u32], sw: u32, r: Rect, dst: &mut [u32], dw: u32, dh: u32, dx
 /// Junta áreas que se tocam quando a união não pinta muito mais que as
 /// partes (ladrilhos de fundo, fragmentos de texto); muitas sobrando viram
 /// uma só caixa envolvente.
-fn coalesce(mut rs: Vec<Rect>) -> Vec<Rect> {
+pub fn coalesce(mut rs: Vec<Rect>) -> Vec<Rect> {
     let area = |r: &Rect| r.w * r.h;
     let mut merged = true;
     while merged && rs.len() > 1 {

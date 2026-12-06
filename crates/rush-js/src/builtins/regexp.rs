@@ -184,7 +184,7 @@ fn pristine(rt: &mut Runtime, r: Value) -> Result<bool, Value> {
 /// Letras de flags (`Get(R, "flags")`), como texto Rust.
 fn flags_text(rt: &mut Runtime, r: Value) -> Result<String, Value> {
     if let Some(o) = regexp_ref(rt, r) {
-        if rt.heap.obj(o).proto == rt.realm.regexp_proto && pristine(rt, r)? {
+        if rt.heap.obj(o).proto() == rt.realm.regexp_proto && pristine(rt, r)? {
             // Caminho rápido: getters intrínsecos.
             let fk = key(rt, "flags");
             if rt.heap.find_own(o, fk).is_none() {
@@ -1022,7 +1022,7 @@ fn sym_match(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         }
         let m0 = super::get_index(rt, res, 0)?;
         let ms = rt.to_string(m0)?;
-        rt.heap.obj_mut(a).elements.push(Value::String(ms));
+        rt.heap.obj_mut(a).elements_mut().push(Value::String(ms));
         n += 1;
         if rt.heap.str(ms).is_empty() {
             let li = get_last_index(rt, this)?;
@@ -1175,8 +1175,8 @@ fn sym_split(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let su = str_units(rt, sv);
     let size = su.len();
     let push = |rt: &mut Runtime, v: Value| -> bool {
-        rt.heap.obj_mut(a).elements.push(v);
-        rt.heap.obj(a).elements.len() >= limit
+        rt.heap.obj_mut(a).elements_mut().push(v);
+        rt.heap.obj(a).elements().len() >= limit
     };
     if fast {
         let o = regexp_ref(rt, this).expect("regexp");

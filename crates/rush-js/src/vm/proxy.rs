@@ -387,7 +387,7 @@ impl Runtime {
             if self.has_own(c, key) {
                 return Ok(true);
             }
-            cur = self.heap.obj(c).proto;
+            cur = self.heap.obj(c).proto();
         }
         Ok(false)
     }
@@ -430,7 +430,7 @@ impl Runtime {
         if self.is_proxy(o) {
             return self.proxy_get_proto(o);
         }
-        Ok(self.heap.obj(o).proto)
+        Ok(self.heap.obj(o).proto())
     }
 
     /// [[SetPrototypeOf]] (recusa ciclos e objetos não extensíveis).
@@ -443,10 +443,10 @@ impl Runtime {
             Value::Null => None,
             _ => return Err(self.type_error("Object prototype may only be an Object or null")),
         };
-        if self.heap.obj(o).proto == np {
+        if self.heap.obj(o).proto() == np {
             return Ok(true);
         }
-        if !self.heap.obj(o).extensible {
+        if !self.heap.obj(o).extensible() {
             return Ok(false);
         }
         let mut cur = np;
@@ -457,9 +457,9 @@ impl Runtime {
             if self.is_proxy(c) {
                 break;
             }
-            cur = self.heap.obj(c).proto;
+            cur = self.heap.obj(c).proto();
         }
-        self.heap.obj_mut(o).proto = np;
+        self.heap.obj_mut(o).set_proto(np);
         self.heap.epoch = self.heap.epoch.wrapping_add(1);
         Ok(true)
     }
@@ -468,14 +468,14 @@ impl Runtime {
         if self.is_proxy(o) {
             return self.proxy_is_extensible(o);
         }
-        Ok(self.heap.obj(o).extensible)
+        Ok(self.heap.obj(o).extensible())
     }
 
     pub(crate) fn prevent_extensions_r(&mut self, o: ObjRef) -> JsResult<bool> {
         if self.is_proxy(o) {
             return self.proxy_prevent_extensions(o);
         }
-        self.heap.obj_mut(o).extensible = false;
+        self.heap.obj_mut(o).set_extensible(false);
         Ok(true)
     }
 

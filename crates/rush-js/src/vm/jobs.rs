@@ -166,7 +166,7 @@ impl Runtime {
     /// com o protótipo padrão).
     fn has_intact_then(&self, o: ObjRef) -> bool {
         let ob = self.heap.obj(o);
-        if !matches!(ob.kind, ObjKind::Promise(_)) || ob.proto != self.realm.promise_proto {
+        if !matches!(ob.kind, ObjKind::Promise(_)) || ob.proto() != self.realm.promise_proto {
             return false;
         }
         let (Some(pp), Some(then)) = (self.realm.promise_proto, self.realm.promise_then) else {
@@ -452,12 +452,12 @@ fn take_record(rt: &mut Runtime) -> Option<ObjRef> {
         return None;
     };
     let ob = rt.heap.obj_mut(rec);
-    if matches!(ob.elements.get(1), Some(Value::Bool(true))) {
+    if matches!(ob.elements().get(1), Some(Value::Bool(true))) {
         return None;
     }
-    let p = ob.elements.first().copied();
-    if let Some(slot) = ob.elements.get_mut(1) {
-        *slot = Value::Bool(true);
+    let p = ob.elements().get(0);
+    if ob.elements().len() > 1 {
+        ob.elements_mut().set(1, Value::Bool(true));
     }
     match p {
         Some(Value::Object(p)) => Some(p),

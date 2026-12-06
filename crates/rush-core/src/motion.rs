@@ -99,11 +99,11 @@ impl SmoothScroll {
 /// Decide quando o próximo quadro deve ser desenhado: nunca antes de um
 /// intervalo de atualização da tela depois do anterior, e nunca se ninguém
 /// pediu (nem com a janela escondida). Quadros caros espaçam os
-/// seguintes (no máximo metade do tempo desenhando), para uma animação
-/// pesada não tomar a CPU toda.
+/// seguintes pelo próprio custo, para uma animação pesada não tomar a
+/// CPU toda.
 #[derive(Clone, Debug)]
 pub struct FrameClock {
-    /// ms entre quadros (16,67 a 60 Hz).
+    /// ms entre quadros (8,33 a 120 Hz).
     pub interval: f64,
     last: Option<f64>,
     /// Custo (ms) do último quadro.
@@ -134,7 +134,7 @@ impl FrameClock {
     /// `None` = nada animando) e se a janela está visível.
     pub fn next(&self, now: f64, wanted: Option<f64>, visible: bool) -> Option<f64> {
         let wanted = wanted.filter(|_| visible)?;
-        let gap = self.interval.max(2.0 * self.cost);
+        let gap = self.interval.max(self.cost);
         let earliest = self.last.map_or(now, |l| l + gap);
         Some(wanted.max(earliest).max(now))
     }
@@ -184,9 +184,24 @@ mod tests {
         assert_eq!(c.next(20.0, Some(20.0), false), None);
         // Quadro atrasado: desenha já.
         assert_eq!(c.next(100.0, Some(30.0), true), Some(100.0));
-        // Quadro caro (40 ms): o próximo espera 80 ms.
+        // Quadro caro (40 ms): o próximo espera 40 ms.
         c.frame(100.0);
         c.cost(40.0);
-        assert_eq!(c.next(101.0, Some(101.0), true), Some(180.0));
+        assert_eq!(c.next(101.0, Some(101.0), true), Some(140.0));
+    }
+
+    #[test]
+    fn frame_clock_120hz_locks_to_8_33ms() {
+        let mut c = FrameClock::new(120.0);
+        assert!((c.interval - 1000.0 / 120.0).abs() < 1e-9);
+        c.frame(0.0);
+        c.cost(2.0);
+        let n = c.next(1.0, Some(1.0), true).unwrap();
+        assert!((n - 1000.0 / 120.0).abs() < 1e-9);
+        // Custo de 5 ms (< 8.33 ms): continua travado em 120 Hz sem penalidade 2x.
+        c.frame(10.0);
+        c.cost(5.0);
+        let n2 = c.next(11.0, Some(11.0), true).unwrap();
+        assert!((n2 - (10.0 + 1000.0 / 120.0)).abs() < 1e-9);
     }
 }

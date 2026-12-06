@@ -57,7 +57,15 @@ fn load_js(
         rush_engine::load_document(&url, loader, Some(&decoder)).map_err(|e| e.to_string())?;
     let doc_ms = t0.elapsed().as_millis();
     let js_report = match js {
-        Some((o, w, h)) => format!("\n{}", crate::js::run_for_shot(&mut page, w, h, fonts, o)),
+        Some((o, w, h)) => {
+            // O JS guarda a porta de rede (respostas chegam depois).
+            let loader: std::sync::Arc<dyn ResourceLoader> =
+                std::sync::Arc::new(crate::internal::AppLoader::shared());
+            format!(
+                "\n{}",
+                crate::js::run_for_shot(&mut page, loader, w, h, fonts, o)
+            )
+        }
         None => String::new(),
     };
 
@@ -134,7 +142,7 @@ fn load_js(
 }
 
 /// Separa `--nome valor` dos argumentos posicionais.
-fn split_flag(args: &[String], name: &str) -> (Vec<String>, Option<String>) {
+pub fn split_flag(args: &[String], name: &str) -> (Vec<String>, Option<String>) {
     let mut rest = Vec::new();
     let mut value = None;
     let mut it = args.iter();
@@ -205,7 +213,7 @@ pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resu
 }
 
 /// Estatísticas de uma série de tempos (ms): média, p50, p95, máximo.
-fn summary(v: &[f64]) -> String {
+pub fn summary(v: &[f64]) -> String {
     if v.is_empty() {
         return "sem quadros".into();
     }
@@ -418,7 +426,7 @@ pub fn bench_scroll(
 // ------------------------------------------------------------ PNG mínimo
 // Deflate "stored" (sem compressão): simples e suficiente para depuração.
 
-fn encode_png(px: &[u32], w: u32, h: u32) -> Vec<u8> {
+pub fn encode_png(px: &[u32], w: u32, h: u32) -> Vec<u8> {
     let mut raw = Vec::with_capacity((w * 3 + 1) as usize * h as usize);
     for row in px.chunks(w as usize) {
         raw.push(0); // filtro: nenhum
@@ -566,4 +574,160 @@ pub fn bench_anim(
         times.len() as f64 / (ms / 1000.0),
         busy / ms * 100.0,
     ))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionDiff {
+    pub col: usize,
+    pub row: usize,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub rmse: f64,
+    pub diff_pct: f64,
+    pub max_delta: u8,
+}
+
+/// Compara dois bitmaps (RGB/ARGB pré-multiplicado em `u32`, `(px, w, h)`) região
+/// por região numa grade `cols × rows`. Retorna `(match_pct_total, rmse_total, regiões)`.
+pub fn compare_regions(
+    a: (&[u32], u32, u32),
+    b: (&[u32], u32, u32),
+    cols: usize,
+    rows: usize,
+) -> (f64, f64, Vec<RegionDiff>) {
+    let (a_px, a_w, a_h) = a;
+    let (b_px, b_w, b_h) = b;
+    let w = a_w.min(b_w);
+    let h = a_h.min(b_h);
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    if w == 0 || h == 0 {
+        return (0.0, 255.0, Vec::new());
+    }
+    let mut regions = Vec::with_capacity(cols * rows);
+    let mut total_sq = 0u64;
+    let mut total_diff = 0u64;
+    let total_px = w as u64 * h as u64;
+
+    for row in 0..rows {
+        let y0 = (row as u32 * h) / rows as u32;
+        let y1 = ((row as u32 + 1) * h) / rows as u32;
+        for col in 0..cols {
+            let x0 = (col as u32 * w) / cols as u32;
+            let x1 = ((col as u32 + 1) * w) / cols as u32;
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let mut sq = 0u64;
+            let mut diff_cnt = 0u64;
+            let mut max_d = 0u8;
+            let cnt = (x1 - x0) as u64 * (y1 - y0) as u64;
+            for py in y0..y1 {
+                let ra = py as usize * a_w as usize;
+                let rb = py as usize * b_w as usize;
+                for px in x0..x1 {
+                    let pa = a_px[ra + px as usize];
+                    let pb = b_px[rb + px as usize];
+                    let dr = (((pa >> 16) & 0xff) as i32 - ((pb >> 16) & 0xff) as i32).abs();
+                    let dg = (((pa >> 8) & 0xff) as i32 - ((pb >> 8) & 0xff) as i32).abs();
+                    let db = ((pa & 0xff) as i32 - (pb & 0xff) as i32).abs();
+                    let d = dr.max(dg).max(db) as u8;
+                    if d > 8 {
+                        diff_cnt += 1;
+                    }
+                    max_d = max_d.max(d);
+                    sq += (dr * dr + dg * dg + db * db) as u64;
+                }
+            }
+            total_sq += sq;
+            total_diff += diff_cnt;
+            let rmse = (sq as f64 / (cnt * 3) as f64).sqrt();
+            let diff_pct = diff_cnt as f64 * 100.0 / cnt as f64;
+            regions.push(RegionDiff {
+                col,
+                row,
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+                rmse,
+                diff_pct,
+                max_delta: max_d,
+            });
+        }
+    }
+    let rmse_all = (total_sq as f64 / (total_px * 3) as f64).sqrt();
+    let match_pct = 100.0 - (total_diff as f64 * 100.0 / total_px as f64);
+    (match_pct, rmse_all, regions)
+}
+
+pub fn compare(args: &[String]) -> Result<String, String> {
+    let a_path = args
+        .first()
+        .ok_or("uso: rush --compare <rush.png> <chrome.png> [cols] [rows]")?;
+    let b_path = args
+        .get(1)
+        .ok_or("uso: rush --compare <rush.png> <chrome.png> [cols] [rows]")?;
+    let cols: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(4);
+    let rows: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(4);
+
+    let dec = rush_image::Decoder;
+    use rush_engine::ImageDecoder as _;
+    let a_bytes = std::fs::read(a_path).map_err(|e| format!("{a_path}: {e}"))?;
+    let b_bytes = std::fs::read(b_path).map_err(|e| format!("{b_path}: {e}"))?;
+    let a = dec
+        .decode(&a_bytes)
+        .ok_or_else(|| format!("{a_path}: imagem inválida"))?;
+    let b = dec
+        .decode(&b_bytes)
+        .ok_or_else(|| format!("{b_path}: imagem inválida"))?;
+
+    let (match_pct, rmse, regions) =
+        compare_regions((&a.px, a.width, a.height), (&b.px, b.width, b.height), cols, rows);
+    let mut out = format!(
+        "comparação {a_path} ({}x{}) vs {b_path} ({}x{}) · grade {cols}x{rows}\n  semelhança: {match_pct:.2}% · RMSE: {rmse:.2}\n",
+        a.width, a.height, b.width, b.height
+    );
+    for r in &regions {
+        out.push_str(&format!(
+            "  [{},{}] ({}..{}, {}..{}): diff {:5.2}% · rmse {:5.2} · maxΔ {}\n",
+            r.row,
+            r.col,
+            r.x,
+            r.x + r.w,
+            r.y,
+            r.y + r.h,
+            r.diff_pct,
+            r.rmse,
+            r.max_delta
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_regions_identifies_changed_quadrant() {
+        let mut a = vec![0xffff_ffffu32; 8 * 8];
+        let mut b = a.clone();
+        // Altera apenas o quadrante inferior direito (x=4..8, y=4..8).
+        for y in 4..8 {
+            for x in 4..8 {
+                b[y * 8 + x] = 0xff00_0000;
+            }
+        }
+        let (match_pct, _rmse, regions) = compare_regions((&a, 8, 8), (&b, 8, 8), 2, 2);
+        assert!((match_pct - 75.0).abs() < 0.01, "{match_pct}");
+        assert_eq!(regions[0].diff_pct, 0.0);
+        assert_eq!(regions[1].diff_pct, 0.0);
+        assert_eq!(regions[2].diff_pct, 0.0);
+        assert_eq!(regions[3].diff_pct, 100.0);
+        assert_eq!(regions[3].max_delta, 255);
+        let _ = &mut a;
+    }
 }

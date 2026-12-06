@@ -19,7 +19,7 @@ pub(crate) mod proxy;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use crate::bytecode::{Code, ScriptInfo};
+use crate::bytecode::{Code, ScriptInfo, StaticScope};
 use crate::heap::{Heap, ObjKind, Object};
 use crate::lexer::FastBuild;
 use crate::string::JsString;
@@ -118,6 +118,8 @@ pub(crate) struct Realm {
     /// Par acessor `{get, set}` = %ThrowTypeError%, compartilhado pelo
     /// `arguments.callee` de funções estritas.
     pub(crate) strict_callee: Option<ObjRef>,
+    /// %eval% (identifica o `eval` direto).
+    pub(crate) eval_fn: Option<ObjRef>,
     /// Símbolo privado onde os objetos `Intl.*` guardam suas opções.
     pub(crate) intl_slot: Option<SymRef>,
     pub(crate) intl_protos: [Option<ObjRef>; 8],
@@ -159,6 +161,7 @@ impl Realm {
             self.iterator_helper_proto,
             self.wrap_for_valid_iter_proto,
             self.strict_callee,
+            self.eval_fn,
         ]
         .into_iter()
         .chain(self.typed_array_protos)
@@ -320,6 +323,12 @@ pub struct HeapStats {
     pub envs: usize,
     pub shapes: usize,
     pub collections: u32,
+    /// Coletas menores (só a geração jovem) entre as `collections`.
+    pub minor_collections: u32,
+    /// Maior pausa de coleta, em microssegundos.
+    pub max_pause_us: u64,
+    /// Soma das pausas de coleta, em microssegundos.
+    pub total_pause_us: u64,
 }
 
 type ConsoleFn = Box<dyn FnMut(ConsoleLevel, &str)>;
@@ -355,6 +364,9 @@ pub struct Runtime {
     pub(crate) units_cache: Option<(StrRef, Rc<[u16]>)>,
     console: Option<ConsoleFn>,
     gc_stress: bool,
+    /// Diagnóstico (`RUSH_JS_DIAG`): cada coleta e o detalhamento do heap
+    /// vão para o stderr.
+    diag: bool,
     /// Registro de `Symbol.for`.
     pub(crate) symbol_registry: Vec<(StrRef, SymRef)>,
     /// Arrays em `join` (evita recursão infinita em estruturas cíclicas).
@@ -471,6 +483,7 @@ impl Runtime {
             units_cache: None,
             console: None,
             gc_stress: false,
+            diag: std::env::var_os("RUSH_JS_DIAG").is_some(),
             symbol_registry: Vec::new(),
             join_stack: Vec::new(),
             jobs: VecDeque::new(),
@@ -532,6 +545,78 @@ impl Runtime {
                 Err(self.syntax_error(&msg))
             }
         }
+    }
+
+    pub(crate) fn compile_eval_src(
+        &mut self,
+        src: &str,
+        strict: bool,
+        scope: Option<Rc<StaticScope>>,
+        var_global: bool,
+    ) -> JsResult<Rc<Code>> {
+        let prog = match crate::parser::parse_eval(src, strict) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("{} (eval:{}:{})", e.msg, e.line, e.col);
+                return Err(self.syntax_error(&msg));
+            }
+        };
+        let script = Rc::new(ScriptInfo::new("eval", Rc::from(src)));
+        match crate::compiler::compile_eval(
+            &mut self.heap,
+            &prog,
+            script.clone(),
+            scope,
+            var_global,
+        ) {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                let (l, c) = script.line_col(e.pos);
+                let msg = format!("{} (eval:{l}:{c})", e.msg);
+                Err(self.syntax_error(&msg))
+            }
+        }
+    }
+
+    /// Executa um `Code` de `eval` direto no frame/escopo do chamador.
+    pub(crate) fn run_eval_code(
+        &mut self,
+        code: Rc<Code>,
+        env: Option<EnvRef>,
+        this: Value,
+        callee: Option<ObjRef>,
+        new_target: Value,
+    ) -> JsResult<Value> {
+        if self.native_depth >= MAX_NATIVE_DEPTH || self.frames.len() >= MAX_FRAMES {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        self.stack
+            .push(callee.map_or(Value::Undefined, Value::Object));
+        self.stack.push(this);
+        let base = self.stack.len();
+        self.stack
+            .resize(base + code.n_regs as usize, Value::Undefined);
+        if let Some(f) = self.frames.last_mut() {
+            f.pc = self.pc;
+        }
+        self.frames.push(Frame {
+            code,
+            pc: 0,
+            base,
+            env,
+            this,
+            callee,
+            new_target,
+            construct: false,
+            derived: false,
+            co: None,
+        });
+        self.pc = 0;
+        let depth = self.frames.len() - 1;
+        self.native_depth += 1;
+        let r = self.run_from_native(depth);
+        self.native_depth -= 1;
+        r
     }
 
     /// Executa um `Code` de topo de script (sem argumentos, `this` global).
@@ -948,6 +1033,15 @@ impl Runtime {
 
     /// Coleta de lixo completa (só entre execuções ou em pontos seguros).
     pub fn gc(&mut self) {
+        self.collect_garbage(true, false);
+    }
+
+    /// Coleta completa ou só da geração jovem (ver `Heap::collect`).
+    /// `lazy`: a destruição das células mortas fica para as alocações
+    /// seguintes (pausa menor); a coleta pedida pelo embutidor não usa,
+    /// para que a memória medida logo depois seja a real.
+    fn collect_garbage(&mut self, full: bool, lazy: bool) {
+        let t0 = std::time::Instant::now();
         self.units_cache = None;
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
@@ -997,16 +1091,34 @@ impl Runtime {
         if let Some(c) = self.native_callee {
             roots.push(Value::Object(c));
         }
-        let cleanups = self.heap.collect(&roots, &envs);
+        let cleanups = self.heap.collect(&roots, &envs, full, lazy);
         for reg in cleanups {
             self.jobs.push_back(jobs::Job::Cleanup(reg));
+        }
+        let us = t0.elapsed().as_micros() as u64;
+        self.heap.max_pause_us = self.heap.max_pause_us.max(us);
+        self.heap.total_pause_us += us;
+        if self.diag {
+            eprintln!(
+                "[rush-js gc] {} {} µs (marcação {} µs), vivos {} KiB",
+                if full { "completa" } else { "menor" },
+                us,
+                self.heap.last_mark_us,
+                self.heap.last_live_bytes / 1024
+            );
         }
     }
 
     #[inline]
     pub(crate) fn maybe_gc(&mut self) {
         if self.heap.debt > self.heap.threshold || self.gc_stress {
-            self.gc();
+            // No modo de teste, alterna: duas menores para cada completa.
+            let full = if self.gc_stress {
+                self.heap.gc_count % 3 == 0
+            } else {
+                self.heap.wants_full()
+            };
+            self.collect_garbage(full, true);
         }
     }
 
@@ -1029,6 +1141,18 @@ impl Runtime {
 
     pub fn heap_stats(&self) -> HeapStats {
         let (objects, strings, envs, shapes) = self.heap.counts();
+        if self.diag {
+            for (k, v) in self.heap.breakdown() {
+                eprintln!("[rush-js heap] {k:<28} {v:>9}");
+            }
+            eprintln!(
+                "[rush-js heap] coletas {} (menores {}), pausa máx {} µs, total {} µs",
+                self.heap.gc_count,
+                self.heap.minor_count,
+                self.heap.max_pause_us,
+                self.heap.total_pause_us
+            );
+        }
         HeapStats {
             bytes: self.heap.heap_bytes(),
             objects,
@@ -1036,6 +1160,9 @@ impl Runtime {
             envs,
             shapes,
             collections: self.heap.gc_count,
+            minor_collections: self.heap.minor_count,
+            max_pause_us: self.heap.max_pause_us,
+            total_pause_us: self.heap.total_pause_us,
         }
     }
 
@@ -1075,8 +1202,7 @@ impl Runtime {
     }
 
     pub(crate) fn alloc_array(&mut self, items: Vec<Value>) -> ObjRef {
-        let mut o = Object::new(self.realm.array_proto, ObjKind::Array);
-        o.elements = items.into();
+        let o = Object::with_elements(self.realm.array_proto, ObjKind::Array, items);
         self.alloc_obj(o)
     }
 

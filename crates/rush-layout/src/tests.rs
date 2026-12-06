@@ -642,3 +642,262 @@ fn max_content_keeps_space_between_text_nodes() {
     assert_eq!(tx[0].2, "ab 1", "{tx:?}");
     assert_eq!(tx[0].1, tx[1].1, "mesma linha: {tx:?}");
 }
+
+#[test]
+fn unicode_linebreak_wraps_cjk_and_hyphens() {
+    // Largura fixa (16px ~ 2 chars no medidor sintético): "你好世界" quebra
+    // entre ideogramas sem precisar de espaços.
+    let t = lay("你好世界", "body{margin:0; font-size:16px}", 20.0);
+    let tx = texts(&t);
+    assert!(tx.len() >= 2, "esperava quebra CJK: {tx:?}");
+    assert_ne!(tx[0].1, tx[1].1, "linhas diferentes: {tx:?}");
+
+    // Quebra após hífen (UAX #14 BA/HY) quando a palavra composta não cabe.
+    let t = lay("alpha-beta", "body{margin:0; font-size:16px}", 50.0);
+    let tx = texts(&t);
+    assert_eq!(tx.len(), 2, "{tx:?}");
+    assert_eq!(tx[0].2, "alpha-");
+    assert_eq!(tx[1].2, "beta");
+}
+
+#[test]
+fn bidi_reorders_mixed_ltr_rtl_and_arabic_words() {
+    // Parágrafo LTR com trecho hebraico e duas palavras hebraicas em RTL.
+    let t = lay(
+        "<p>Olá שלום mundo</p><p dir='rtl' style='direction:rtl'>אב גד</p>",
+        "body{margin:0}",
+        400.0,
+    );
+    let tx = texts(&t);
+    assert_eq!(tx[0].2, "Olá ");
+    assert_eq!(tx[1].2, "שלום");
+    assert_eq!(tx[2].2, " mundo");
+    assert!(tx[0].0 < tx[1].0 && tx[1].0 < tx[2].0, "{tx:?}");
+
+    // Na segunda linha ("אב גד" com direction:rtl), "גד" fica à esquerda de "אב".
+    let line2: Vec<_> = tx[3..].iter().filter(|x| x.2.trim() != "").collect();
+    assert_eq!(line2.len(), 2, "{tx:?}");
+    assert_eq!(line2[0].2, "גד");
+    assert_eq!(line2[1].2, "אב");
+    assert!(line2[0].0 < line2[1].0, "{line2:?}");
+}
+
+#[test]
+fn sticky_and_overflow_scroll_clamp_correctly() {
+    let sheet = [parse_stylesheet("body{margin:0}")];
+    // Sticky preso a top: 10px num contêiner de 300px, rolado para y = 80 e y = 500.
+    let doc = rush_html::parse(
+        "<div style='height:300px'><div style='position:sticky; top:10px; height:40px'>s</div></div>",
+    );
+    let styles = compute_styles(
+        &doc,
+        &sheet,
+        &StyleContext {
+            viewport_w: 200.0,
+            viewport_h: 100.0,
+            dark: false,
+        },
+    );
+    let tree = crate::layout_with_scrolls(
+        &doc,
+        &styles,
+        200.0,
+        100.0,
+        &Fixed,
+        &Images::new(),
+        [0.0, 0.0],
+        &std::collections::HashMap::new(),
+    );
+    assert_eq!(tree.sticky.len(), 1);
+    let sb = &tree.sticky[0];
+    assert_eq!(
+        crate::sticky_offset(sb, Rect::new(0.0, 0.0, 200.0, 100.0), &[]),
+        (0.0, 10.0)
+    );
+    assert_eq!(
+        crate::sticky_offset(sb, Rect::new(0.0, 80.0, 200.0, 100.0), &[]),
+        (0.0, 90.0)
+    );
+    // Clampado no limite inferior do contêiner (bounds.bottom() - rect.h = 300 - 40 = 260).
+    assert_eq!(
+        crate::sticky_offset(sb, Rect::new(0.0, 500.0, 200.0, 100.0), &[]),
+        (0.0, 260.0)
+    );
+
+    // Caixa com overflow:auto desloca o conteúdo interno quando há box_scroll.
+    let sdoc = rush_html::parse(
+        "<div id=sc style='height:50px; overflow:auto'><div style='height:120px; background:red'></div></div>",
+    );
+    let sstyles = compute_styles(
+        &sdoc,
+        &sheet,
+        &StyleContext {
+            viewport_w: 200.0,
+            viewport_h: 200.0,
+            dark: false,
+        },
+    );
+    let sc_id = sdoc
+        .descendants(NodeId::ROOT)
+        .find(|&n| sdoc.element(n).and_then(|e| e.attr("id")) == Some("sc"))
+        .unwrap();
+    let mut bscroll = std::collections::HashMap::new();
+    bscroll.insert(sc_id, [0.0, 30.0]);
+    let stree = crate::layout_with_scrolls(
+        &sdoc,
+        &sstyles,
+        200.0,
+        200.0,
+        &Fixed,
+        &Images::new(),
+        [0.0, 0.0],
+        &bscroll,
+    );
+    assert_eq!(stree.scrolls.len(), 1);
+    assert_eq!(stree.scrolls[0].max[1], 70.0);
+    assert_eq!(stree.scrolls[0].scroll[1], 30.0);
+    assert_eq!(fills(&stree, Color::rgb(255, 0, 0))[0].y, -30.0);
+}
+
+#[test]
+fn grid_justify_items_and_area_overlap() {
+    // justify-items: center + justify-self: end shrink auto-width items and align horizontally.
+    let tree = lay(
+        r#"<div style="display:grid; grid-template-columns: 200px; justify-items: center">
+            <div style="height:20px; background:red">ab</div>
+            <div style="justify-self:end; height:20px; background:blue">cd</div>
+        </div>"#,
+        "body { margin: 0 }",
+        400.0,
+    );
+    let r = fills(&tree, Color::rgb(255, 0, 0))[0];
+    let b = fills(&tree, Color::rgb(0, 0, 255))[0];
+    assert!(r.w < 200.0 && r.w > 0.0, "auto-width item shrinks: {}", r.w);
+    assert!(
+        (r.x - (200.0 - r.w) / 2.0).abs() < 0.1,
+        "centered x={}, w={}",
+        r.x,
+        r.w
+    );
+    assert!(
+        (b.x - (200.0 - b.w)).abs() < 0.1,
+        "end-aligned x={}, w={}",
+        b.x,
+        b.w
+    );
+
+    // grid-area: 1/1 places multiple items in the same cell (0, 0) instead of stacking rows.
+    let tree2 = lay(
+        r#"<div style="display:grid; grid-template-columns: 100px 100px">
+            <div style="grid-area:1/1; height:20px; background:red"></div>
+            <div style="grid-area:1/1; height:20px; background:green"></div>
+            <div style="height:20px; background:blue"></div>
+        </div>"#,
+        "body { margin: 0 }",
+        400.0,
+    );
+    let r2 = fills(&tree2, Color::rgb(255, 0, 0))[0];
+    let g2 = fills(&tree2, Color::rgb(0, 128, 0))[0];
+    let b2 = fills(&tree2, Color::rgb(0, 0, 255))[0];
+    assert_eq!((r2.x, r2.y), (0.0, 0.0));
+    assert_eq!((g2.x, g2.y), (0.0, 0.0));
+    assert_eq!((b2.x, b2.y), (100.0, 0.0));
+}
+
+#[test]
+fn shadow_dom_slot_layout() {
+    let mut doc = rush_html::parse(
+        r#"<div id="host"><div style="height:15px; background:red"></div><div slot="unused" style="height:15px; background:blue"></div></div>"#,
+    );
+    let host = doc
+        .descendants(NodeId::ROOT)
+        .find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some("host"))
+        .unwrap();
+    let frag = doc.create(rush_dom::NodeData::Document);
+    let style_el = doc.create_element("style");
+    doc.append_text(style_el, ".wrap { padding-top: 10px }");
+    doc.append(frag, style_el);
+    let wrap = doc.create_element("div");
+    doc.set_attr(wrap, "class", "wrap");
+    let slot = doc.create_element("slot");
+    doc.append(wrap, slot);
+    doc.append(frag, wrap);
+    doc.set_shadow_root(host, frag);
+
+    let styles = compute_styles(
+        &doc,
+        &[rush_css::parse_stylesheet("body { margin: 0 }")],
+        &StyleContext {
+            viewport_w: 200.0,
+            viewport_h: 200.0,
+            dark: false,
+        },
+    );
+    let tree = crate::layout(&doc, &styles, 200.0, 200.0, &Fixed);
+    let red = fills(&tree, Color::rgb(255, 0, 0));
+    assert_eq!(red.len(), 1);
+    assert_eq!(red[0].y, 10.0, "slotted child sits inside shadow .wrap");
+    assert!(
+        fills(&tree, Color::rgb(0, 0, 255)).is_empty(),
+        "unmatched light-DOM child is not rendered"
+    );
+}
+
+#[test]
+fn target_blank_sets_link_area_new_tab() {
+    let doc = rush_html::parse(
+        r#"<body style="margin:0"><a href="/a" target="_blank">go</a> <a href="/b">stay</a></body>"#,
+    );
+    let styles = compute_styles(
+        &doc,
+        &[rush_css::parse_stylesheet("body { margin: 0 }")],
+        &StyleContext {
+            viewport_w: 300.0,
+            viewport_h: 100.0,
+            dark: false,
+        },
+    );
+    let tree = crate::layout(&doc, &styles, 300.0, 100.0, &Fixed);
+    let blank = tree.links.iter().find(|l| &*l.href == "/a").expect("link /a");
+    let same = tree.links.iter().find(|l| &*l.href == "/b").expect("link /b");
+    assert!(blank.new_tab);
+    assert!(!same.new_tab);
+}
+
+#[test]
+fn audio_and_video_controls_layout_and_paint() {
+    let doc = rush_html::parse(
+        r#"<body style="margin:0"><audio id="a1"></audio><audio id="a2" controls></audio><video id="v1" controls></video></body>"#,
+    );
+    let styles = compute_styles(
+        &doc,
+        &[rush_css::parse_stylesheet("body { margin: 0 }")],
+        &StyleContext {
+            viewport_w: 800.0,
+            viewport_h: 400.0,
+            dark: false,
+        },
+    );
+    let tree = crate::layout(&doc, &styles, 800.0, 400.0, &Fixed);
+    // <audio> without controls is display:none; <audio controls> is 300x40; <video controls> is 300x150.
+    let bar_bg = fills(&tree, Color::rgba(24, 26, 32, 245));
+    assert_eq!(bar_bg.len(), 1, "expected 1 audio controls bar");
+    assert_eq!(bar_bg[0].w, 300.0);
+    assert_eq!(bar_bg[0].h, 40.0);
+
+    let video_bar = fills(&tree, Color::rgba(24, 26, 32, 215));
+    assert_eq!(video_bar.len(), 1, "expected 1 video overlay controls bar");
+    assert_eq!(video_bar[0].w, 300.0);
+    assert_eq!(video_bar[0].h, 40.0);
+
+    let time_texts: Vec<_> = tree
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::Text { text, .. } if text.contains('/') => Some(text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(time_texts.len(), 2, "expected mm:ss / mm:ss on both audio and video");
+    assert_eq!(time_texts[0], "00:00 / --:--");
+}

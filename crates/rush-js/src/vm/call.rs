@@ -113,7 +113,7 @@ impl Runtime {
                 let info = c.info.clone();
                 let env = c.env;
                 let ctor = c.ctor;
-                let (athis, ant) = (c.this_val, c.new_target);
+                let (athis, ant) = (c.this_val(), c.new_target());
                 let flags = info.ast.flags;
                 match new_target {
                     Some(_) if ctor == CtorKind::None => {
@@ -370,8 +370,7 @@ impl Runtime {
 
     fn create_arguments(&mut self, args: Vec<Value>, callee: ObjRef, strict: bool) -> ObjRef {
         let n = args.len();
-        let mut o = Object::new(self.realm.object_proto, ObjKind::Arguments);
-        o.elements = args.into();
+        let o = Object::with_elements(self.realm.object_proto, ObjKind::Arguments, args);
         let a = self.alloc_obj(o);
         let lk = self.atoms.length;
         self.heap.add_prop(a, lk, Value::Number(n as f64), HIDDEN);
@@ -397,7 +396,7 @@ impl Runtime {
         &mut self,
         kind: ObjKind,
         proto: Option<ObjRef>,
-        name: &str,
+        name: Value,
         length: u32,
         lazy_prototype: bool,
     ) -> ObjRef {
@@ -406,8 +405,7 @@ impl Runtime {
         let nk = self.atoms.name;
         self.heap
             .add_prop(f, lk, Value::Number(length as f64), CONFIGURABLE);
-        let nv = self.str_value(name);
-        self.heap.add_prop(f, nk, nv, CONFIGURABLE);
+        self.heap.add_prop(f, nk, name, CONFIGURABLE);
         if lazy_prototype {
             let pk = self.atoms.prototype;
             self.heap.add_prop(f, pk, Value::Empty, WRITABLE);
@@ -436,22 +434,23 @@ impl Runtime {
         } else {
             CtorKind::Normal
         };
-        let name = info.name.clone();
+        let name = match info.name_str.get() {
+            Some(s) => s,
+            None => {
+                let s = self.heap.intern_pinned(&info.name);
+                info.name_str.set(Some(s));
+                s
+            }
+        };
         let length = info.length;
         let (this_val, new_target) = if fl.is_arrow {
             (this_val, new_target)
         } else {
             (Value::Undefined, Value::Undefined)
         };
-        let kind = ObjKind::Function(Box::new(Closure {
-            info,
-            env,
-            home,
-            fields: Vec::new(),
-            ctor,
-            this_val,
-            new_target,
-        }));
+        let kind = ObjKind::Function(Box::new(Closure::new(
+            info, env, home, ctor, this_val, new_target,
+        )));
         let fp = match (fl.is_async, fl.is_generator) {
             (true, true) => self.realm.async_generator_function_proto,
             (false, true) => self.realm.generator_function_proto,
@@ -462,7 +461,7 @@ impl Runtime {
         self.function_object(
             kind,
             fp,
-            &name,
+            Value::String(name),
             length,
             ctor == CtorKind::Normal || fl.is_generator,
         )
@@ -477,10 +476,11 @@ impl Runtime {
         data: Value,
     ) -> ObjRef {
         let fp = self.realm.function_proto;
+        let nv = Value::String(self.heap.intern_str(name));
         self.function_object(
             ObjKind::Native(Box::new(Native { f, ctor, data })),
             fp,
-            name,
+            nv,
             length,
             false,
         )
@@ -519,20 +519,21 @@ impl Runtime {
         let p = self.alloc_obj(Object::new(proto_parent, ObjKind::Ordinary));
         let name = info.name.clone();
         let length = info.length;
-        let kind = ObjKind::Function(Box::new(Closure {
+        let ctor = if derived {
+            CtorKind::Derived
+        } else {
+            CtorKind::Base
+        };
+        let kind = ObjKind::Function(Box::new(Closure::new(
             info,
             env,
-            home: Some(p),
-            fields: Vec::new(),
-            ctor: if derived {
-                CtorKind::Derived
-            } else {
-                CtorKind::Base
-            },
-            this_val: Value::Undefined,
-            new_target: Value::Undefined,
-        }));
-        let f = self.function_object(kind, ctor_parent, &name, length, false);
+            Some(p),
+            ctor,
+            Value::Undefined,
+            Value::Undefined,
+        )));
+        let nv = self.str_value(&name);
+        let f = self.function_object(kind, ctor_parent, nv, length, false);
         let pk = self.atoms.prototype;
         self.heap.add_prop(f, pk, Value::Object(p), 0);
         let ck = self.atoms.constructor;
@@ -543,7 +544,7 @@ impl Runtime {
     /// Inicializa os campos de classe de `ctor` em `this`.
     pub(crate) fn init_fields(&mut self, ctor: ObjRef, this: Value) -> JsResult<()> {
         let fields = match &self.heap.obj(ctor).kind {
-            ObjKind::Function(c) if !c.fields.is_empty() => c.fields.clone(),
+            ObjKind::Function(c) if !c.fields.is_empty() => c.fields.to_vec(),
             _ => return Ok(()),
         };
         let Value::Object(t) = this else {
@@ -621,7 +622,7 @@ impl Runtime {
         ) else {
             return false;
         };
-        if self.heap.obj(o).proto != Some(ap) {
+        if self.heap.obj(o).proto() != Some(ap) {
             return false;
         }
         let nk = self.atoms.next;
@@ -687,7 +688,7 @@ impl Runtime {
             return Ok(None);
         }
         let len = match target {
-            Value::Object(o) if self.heap.obj(o).is_array() => self.heap.obj(o).elements.len(),
+            Value::Object(o) if self.heap.obj(o).is_array() => self.heap.obj(o).elements().len(),
             Value::Object(o) if matches!(self.heap.obj(o).kind, ObjKind::Arguments) => {
                 let lk = self.atoms.length;
                 let l = self.get_prop(Value::Object(o), lk)?;
@@ -716,9 +717,8 @@ impl Runtime {
                     Value::Object(o) => self
                         .heap
                         .obj(o)
-                        .elements
+                        .elements()
                         .get(index as usize)
-                        .copied()
                         .filter(|v| !v.is_empty()),
                     _ => None,
                 };
@@ -787,13 +787,7 @@ impl Runtime {
     pub(crate) fn iterate_to_vec(&mut self, v: Value) -> JsResult<Vec<Value>> {
         if self.is_plain_array(v) {
             if let Value::Object(o) = v {
-                let els: Vec<Value> = self
-                    .heap
-                    .obj(o)
-                    .elements
-                    .iter()
-                    .map(|x| if x.is_empty() { Value::Undefined } else { *x })
-                    .collect();
+                let els: Vec<Value> = self.heap.obj(o).elements().to_vec_filled();
                 return Ok(els);
             }
         }

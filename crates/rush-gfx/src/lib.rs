@@ -574,6 +574,9 @@ impl Layer {
 pub enum MaskImage {
     Gradient(std::sync::Arc<Gradient>),
     Image(std::sync::Arc<Image>),
+    /// Itens desenhados como máscara (o alfa deles): `background-clip:
+    /// text` usa os glifos do texto do elemento. Os ladrilhos não contam.
+    Items(Vec<DisplayItem>),
 }
 
 /// `mask-composite` entre uma camada de máscara e as de baixo.
@@ -611,6 +614,11 @@ impl Mask {
             l.clip = l.clip.translate(dx, dy);
             for t in &mut l.tiles {
                 *t = t.translate(dx, dy);
+            }
+            if let MaskImage::Items(items) = &mut l.image {
+                for it in items {
+                    it.translate(dx, dy);
+                }
             }
         }
     }
@@ -869,9 +877,20 @@ pub struct LineMetrics {
 pub trait TextMeasurer {
     fn advance(&self, text: &str, font: &FontSpec) -> f32;
     fn line_metrics(&self, font: &FontSpec) -> LineMetrics;
+    /// Altura-x da fonte primária em px (unidade `ex`). Sem a métrica da
+    /// fonte (`OS/2.sxHeight`), metade do tamanho, como a reserva do CSS.
+    fn x_height(&self, font: &FontSpec) -> f32 {
+        font.size * 0.5
+    }
+    /// Altura das maiúsculas em px (unidade `cap`, `OS/2.sCapHeight`).
+    fn cap_height(&self, font: &FontSpec) -> f32 {
+        font.size * 0.7
+    }
 }
 
 /// Bitmap de cobertura (alpha) de um glifo já rasterizado.
+/// Quando `rgba` não está vazio, o glifo é colorido (emoji `COLR`/`CPAL`,
+/// pixels `0xAARRGGBB` com alfa pré-multiplicado; `0` usa a cor do texto).
 #[derive(Clone, Debug, Default)]
 pub struct GlyphBitmap {
     pub width: u32,
@@ -881,12 +900,23 @@ pub struct GlyphBitmap {
     /// Deslocamento vertical a partir da linha de base (negativo = acima).
     pub top: i32,
     pub coverage: Vec<u8>,
+    pub rgba: Vec<u32>,
 }
 
 /// Porta usada pela pintura para obter glifos rasterizados (em px de dispositivo).
 pub trait GlyphSource {
     /// Chama `f(caneta_x, glifo)` para cada glifo de `text`, já com avanço aplicado.
     fn for_each_glyph(&self, text: &str, font: &FontSpec, f: &mut dyn FnMut(f32, &GlyphBitmap));
+    /// Como [`GlyphSource::for_each_glyph`], entregando também `dy` (deslocamento
+    /// vertical do `GPOS`, positivo para baixo em px de dispositivo).
+    fn for_each_glyph_xy(
+        &self,
+        text: &str,
+        font: &FontSpec,
+        f: &mut dyn FnMut(f32, f32, &GlyphBitmap),
+    ) {
+        self.for_each_glyph(text, font, &mut |x, g| f(x, 0.0, g));
+    }
 }
 
 /// Imagem decodificada: pixels 0xAARRGGBB com alfa pré-multiplicado.

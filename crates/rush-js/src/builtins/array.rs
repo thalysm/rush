@@ -145,7 +145,7 @@ fn this_obj(rt: &mut Runtime, this: Value) -> Result<ObjRef, Value> {
 /// Array denso e extensível em que dá para mexer direto nos elementos.
 fn fast_array(rt: &Runtime, o: ObjRef) -> bool {
     let ob = rt.heap.obj(o);
-    ob.is_array() && ob.extensible && !ob.elems_frozen && !ob.elems_sealed
+    ob.is_array() && ob.extensible() && !ob.elems_frozen() && !ob.elems_sealed()
 }
 
 fn set_index(rt: &mut Runtime, o: ObjRef, i: usize, v: Value) -> Result<(), Value> {
@@ -159,7 +159,7 @@ fn set_len(rt: &mut Runtime, o: ObjRef, n: usize) -> Result<(), Value> {
 }
 
 fn has_index(rt: &mut Runtime, o: ObjRef, i: usize) -> bool {
-    if let Some(v) = rt.heap.obj(o).elements.get(i) {
+    if let Some(v) = rt.heap.obj(o).elements().get(i) {
         if !v.is_empty() {
             return true;
         }
@@ -212,8 +212,7 @@ fn array_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     } else {
         args.to_vec()
     };
-    let mut o = Object::new(proto, ObjKind::Array);
-    o.elements = items.into();
+    let o = Object::with_elements(proto, ObjKind::Array, items);
     Ok(Value::Object(rt.alloc_obj(o)))
 }
 
@@ -253,11 +252,11 @@ fn from(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     };
     let a = new_array(rt, items);
     if !mapf.is_undefined() {
-        let n = rt.heap.obj(a).elements.len();
+        let n = rt.heap.obj(a).elements().len();
         for i in 0..n {
-            let x = rt.heap.obj(a).elements[i];
+            let x = rt.heap.obj(a).elements().at(i);
             let r = rt.call_function(mapf, this_arg, &[x, Value::Number(i as f64)])?;
-            rt.heap.obj_mut(a).elements[i] = r;
+            rt.heap.obj_mut(a).elements_mut().set(i, r);
         }
     }
     Ok(Value::Object(a))
@@ -269,9 +268,9 @@ fn push(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let o = this_obj(rt, this)?;
     if fast_array(rt, o) {
         let ob = rt.heap.obj_mut(o);
-        if ob.elements.len() + args.len() <= MAX_LEN {
-            ob.elements.extend_from_slice(args);
-            return Ok(Value::Number(ob.elements.len() as f64));
+        if ob.elements().len() + args.len() <= MAX_LEN {
+            ob.elements_mut().extend(args.iter().copied());
+            return Ok(Value::Number(ob.elements().len() as f64));
         }
     }
     let mut n = length_of(rt, Value::Object(o))?;
@@ -286,7 +285,7 @@ fn push(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 fn pop(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let o = this_obj(rt, this)?;
     if fast_array(rt, o) {
-        let v = rt.heap.obj_mut(o).elements.pop();
+        let v = rt.heap.obj_mut(o).elements_mut().pop();
         return Ok(match v {
             Some(v) if !v.is_empty() => v,
             _ => Value::Undefined,
@@ -307,10 +306,10 @@ fn shift(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let o = this_obj(rt, this)?;
     if fast_array(rt, o) {
         let ob = rt.heap.obj_mut(o);
-        if ob.elements.is_empty() {
+        if ob.elements().is_empty() {
             return Ok(Value::Undefined);
         }
-        let v = ob.elements.remove(0);
+        let v = ob.elements_mut().remove(0);
         return Ok(if v.is_empty() { Value::Undefined } else { v });
     }
     let n = length_of(rt, Value::Object(o))?;
@@ -336,9 +335,9 @@ fn unshift(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let o = this_obj(rt, this)?;
     if fast_array(rt, o) {
         let ob = rt.heap.obj_mut(o);
-        if ob.elements.len() + args.len() <= MAX_LEN {
-            ob.elements.splice(0..0, args.iter().copied());
-            return Ok(Value::Number(ob.elements.len() as f64));
+        if ob.elements().len() + args.len() <= MAX_LEN {
+            ob.elements_mut().splice(0..0, args.iter().copied());
+            return Ok(Value::Number(ob.elements().len() as f64));
         }
     }
     let n = length_of(rt, Value::Object(o))?;
@@ -368,10 +367,10 @@ fn slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let start = relative_index(rt, arg(args, 0), n, 0)?;
     let end = relative_index(rt, arg(args, 1), n, n)?;
     if rt.heap.obj(o).is_array() {
-        let els = &rt.heap.obj(o).elements;
+        let els = rt.heap.obj(o).elements();
         let e = end.min(els.len());
         let items = if start < e {
-            els[start..e].to_vec()
+            els.slice(start, e)
         } else {
             Vec::new()
         };
@@ -384,12 +383,12 @@ fn slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     for i in start..end.max(start) {
         if has_index(rt, o, i) {
             let v = get_index(rt, Value::Object(o), i)?;
-            rt.heap.obj_mut(a).elements.resize(j, Value::Empty);
-            rt.heap.obj_mut(a).elements.push(v);
+            rt.heap.obj_mut(a).elements_mut().resize(j, Value::Empty);
+            rt.heap.obj_mut(a).elements_mut().push(v);
         }
         j += 1;
     }
-    rt.heap.obj_mut(a).elements.resize(j, Value::Empty);
+    rt.heap.obj_mut(a).elements_mut().resize(j, Value::Empty);
     Ok(Value::Object(a))
 }
 
@@ -407,13 +406,12 @@ fn splice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     };
     let items: &[Value] = if args.len() > 2 { &args[2..] } else { &[] };
     check_len(rt, n - del + items.len())?;
-    if fast_array(rt, o) && rt.heap.obj(o).elements.len() == n {
+    if fast_array(rt, o) && rt.heap.obj(o).elements().len() == n {
         let removed: Vec<Value> = rt
             .heap
             .obj_mut(o)
-            .elements
-            .splice(start..start + del, items.iter().copied())
-            .collect();
+            .elements_mut()
+            .splice(start..start + del, items.iter().copied());
         return Ok(Value::Object(new_array(rt, removed)));
     }
     // Genérico: lê tudo, edita e regrava.
@@ -421,11 +419,11 @@ fn splice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     for i in 0..del {
         if has_index(rt, o, start + i) {
             let v = get_index(rt, Value::Object(o), start + i)?;
-            rt.heap.obj_mut(removed).elements.resize(i, Value::Empty);
-            rt.heap.obj_mut(removed).elements.push(v);
+            rt.heap.obj_mut(removed).elements_mut().resize(i, Value::Empty);
+            rt.heap.obj_mut(removed).elements_mut().push(v);
         }
     }
-    rt.heap.obj_mut(removed).elements.resize(del, Value::Empty);
+    rt.heap.obj_mut(removed).elements_mut().resize(del, Value::Empty);
     let ic = items.len();
     if ic < del {
         for k in start..n - del {
@@ -476,16 +474,16 @@ fn concat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         if is_spreadable(rt, item)? {
             let Value::Object(io) = item else { continue };
             if rt.heap.obj(io).is_array() {
-                let els = rt.heap.obj(io).elements.clone();
+                let els = rt.heap.obj(io).elements().to_vec();
                 if els.iter().all(|v| !v.is_empty()) {
-                    let total = rt.heap.obj(a).elements.len() + els.len();
+                    let total = rt.heap.obj(a).elements().len() + els.len();
                     check_len(rt, total)?;
-                    rt.heap.obj_mut(a).elements.extend(els);
+                    rt.heap.obj_mut(a).elements_mut().extend(els);
                     continue;
                 }
             }
             let n = length_of(rt, item)?;
-            let base = rt.heap.obj(a).elements.len();
+            let base = rt.heap.obj(a).elements().len();
             check_len(rt, base + n)?;
             for i in 0..n {
                 let v = if has_index(rt, io, i) {
@@ -493,10 +491,10 @@ fn concat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
                 } else {
                     Value::Empty
                 };
-                rt.heap.obj_mut(a).elements.push(v);
+                rt.heap.obj_mut(a).elements_mut().push(v);
             }
         } else {
-            rt.heap.obj_mut(a).elements.push(item);
+            rt.heap.obj_mut(a).elements_mut().push(item);
         }
     }
     Ok(Value::Object(a))
@@ -556,9 +554,9 @@ fn index_of(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let target = arg(args, 0);
     let start = relative_index(rt, arg(args, 1), n, 0)?;
     if rt.heap.obj(o).is_array() {
-        let els = &rt.heap.obj(o).elements;
+        let els = rt.heap.obj(o).elements();
         for (i, v) in els.iter().enumerate().skip(start) {
-            if !v.is_empty() && rt.strict_equals(*v, target) {
+            if !v.is_empty() && rt.strict_equals(v, target) {
                 return Ok(Value::Number(i as f64));
             }
         }
@@ -663,8 +661,9 @@ fn map(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     check_len(rt, n)?;
     let a = new_array(rt, vec![Value::Empty; n]);
     each::<()>(rt, Value::Object(o), args, false, true, |rt, i, _, r| {
-        if let Some(slot) = rt.heap.obj_mut(a).elements.get_mut(i) {
-            *slot = r;
+        let el = rt.heap.obj_mut(a).elements_mut();
+        if i < el.len() {
+            el.set(i, r);
         }
         Ok(None)
     })?;
@@ -675,7 +674,7 @@ fn filter(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let a = new_array(rt, Vec::new());
     each::<()>(rt, this, args, false, true, |rt, _, v, r| {
         if rt.to_boolean(r) {
-            rt.heap.obj_mut(a).elements.push(v);
+            rt.heap.obj_mut(a).elements_mut().push(v);
         }
         Ok(None)
     })?;
@@ -876,13 +875,13 @@ fn sort(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         merge_sort(rt, &mut vals, &mut cmp)?;
     }
     let total = vals.len();
-    if fast_array(rt, o) && rt.heap.obj(o).elements.len() == n {
+    if fast_array(rt, o) && rt.heap.obj(o).elements().len() == n {
         let ob = rt.heap.obj_mut(o);
-        ob.elements.clear();
-        ob.elements.extend(vals);
-        ob.elements
+        ob.elements_mut().clear();
+        ob.elements_mut().extend(vals);
+        ob.elements_mut()
             .extend(std::iter::repeat(Value::Undefined).take(undefs));
-        ob.elements
+        ob.elements_mut()
             .extend(std::iter::repeat(Value::Empty).take(holes));
         return Ok(ov);
     }
@@ -902,7 +901,7 @@ fn reverse(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let o = this_obj(rt, this)?;
     let ov = Value::Object(o);
     if fast_array(rt, o) {
-        rt.heap.obj_mut(o).elements.reverse();
+        rt.heap.obj_mut(o).elements_mut().reverse();
         return Ok(ov);
     }
     let n = length_of(rt, ov)?;
@@ -961,9 +960,9 @@ fn flatten_into(
         if depth > 0.0 && is_arr {
             flatten_into(rt, out, v, depth - 1.0, None)?;
         } else {
-            let len = rt.heap.obj(out).elements.len();
+            let len = rt.heap.obj(out).elements().len();
             check_len(rt, len + 1)?;
-            rt.heap.obj_mut(out).elements.push(v);
+            rt.heap.obj_mut(out).elements_mut().push(v);
         }
     }
     Ok(())
@@ -1052,8 +1051,8 @@ fn entries(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
 /// Cópia densa (buracos viram `undefined`) dos `n` primeiros elementos.
 fn dense_copy(rt: &mut Runtime, o: ObjRef, n: usize) -> Result<Vec<Value>, Value> {
     check_len(rt, n)?;
-    if rt.heap.obj(o).is_array() && rt.heap.obj(o).elements.len() == n {
-        let els = &rt.heap.obj(o).elements;
+    if rt.heap.obj(o).is_array() && rt.heap.obj(o).elements().len() == n {
+        let els = rt.heap.obj(o).elements();
         if els.iter().all(|v| !v.is_empty()) {
             return Ok(els.to_vec());
         }

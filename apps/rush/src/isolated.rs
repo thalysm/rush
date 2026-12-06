@@ -1,0 +1,409 @@
+//! Modo sem janela com o renderer isolado (ADR 0005): o mesmo caminho da
+//! janela (processo de página com sandbox, rede pelo navegador, quadros em
+//! memória compartilhada), dirigido por linha de comando.
+//!
+//! ```text
+//! rush --shot <url> <saida.png> [largura] [altura] --isolated [--js] [--js-ms N]
+//! rush --bench-scroll <url> [largura] [altura] [escala] --isolated
+//! rush --selftest-crash <url>
+//! ```
+//!
+//! `--single-process` (ou `RUSH_SINGLE_PROCESS=1`) roda o mesmo renderer
+//! numa thread, para comparar o custo do isolamento.
+
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rush_ipc::{InputEvent, ToBrowser, ToRenderer, Viewport};
+
+use crate::headless::{encode_png, split_flag, summary};
+use crate::host::{self, Host, HostEvent, Isolation};
+use crate::internal::AppLoader;
+
+/// Um renderer dirigido sem janela.
+struct Session {
+    host: Host,
+    rx: Receiver<(u64, HostEvent)>,
+    /// Cópia do último quadro (px físicos), como a janela guarda.
+    px: Vec<u32>,
+    size: (u32, u32),
+    frames: u64,
+}
+
+impl Session {
+    fn open(iso: Isolation, loader: Arc<AppLoader>, js: bool) -> Result<Session, String> {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let sink: host::Sink = Arc::new(move |id, ev| {
+            if let Ok(t) = tx.lock() {
+                let _ = t.send((id, ev));
+            }
+        });
+        let host = Host::spawn(iso, loader, sink, js)
+            .map_err(|e| format!("não foi possível criar o renderer: {e}"))?;
+        Ok(Session {
+            host,
+            rx,
+            px: Vec::new(),
+            size: (0, 0),
+            frames: 0,
+        })
+    }
+
+    fn resize(&mut self, w: u32, h: u32, scale: f32) {
+        let view = Viewport {
+            width: w as f32 / scale,
+            height: h as f32 / scale,
+            scale,
+        };
+        self.px = vec![0; w as usize * h as usize];
+        self.size = (w, h);
+        self.host.show(view, (w, h));
+    }
+
+    /// Busca o documento no navegador e entrega ao renderer.
+    fn navigate(&mut self, loader: &AppLoader, nav: u64, url: &str) {
+        let res = host::fetch_document(loader, url);
+        self.host.commit(nav, url, res);
+    }
+
+    /// Espera mensagens até `f` devolver algo. Quadros são copiados e
+    /// confirmados no caminho; o fim do renderer vira erro.
+    fn wait<T>(
+        &mut self,
+        timeout: Duration,
+        mut f: impl FnMut(&mut Session, &ToBrowser) -> Option<T>,
+    ) -> Result<T, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (_, ev) = match self.rx.recv_timeout(left) {
+                Ok(e) => e,
+                Err(RecvTimeoutError::Timeout) => return Err("tempo esgotado".into()),
+                Err(RecvTimeoutError::Disconnected) => return Err("renderer sumiu".into()),
+            };
+            let m = match ev {
+                HostEvent::Gone(reason) => return Err(reason),
+                HostEvent::Msg(m) => m,
+            };
+            if let ToBrowser::Frame(fr) = &m {
+                let (w, h) = self.size;
+                if self.host.take_frame(fr, &mut self.px, w, h) {
+                    self.frames += 1;
+                }
+            }
+            if let Some(v) = f(self, &m) {
+                return Ok(v);
+            }
+        }
+    }
+}
+
+fn mb(b: u64) -> f64 {
+    b as f64 / 1048576.0
+}
+
+/// Memória do navegador e do renderer, para os relatórios.
+fn memory_line(s: &Session) -> String {
+    let me = rush_sys::self_memory();
+    let child = s.host.memory();
+    let mut out = String::from("\n  memória:");
+    if let Some(m) = me {
+        out.push_str(&format!(
+            " navegador {:.1} MB (privada {:.1})",
+            mb(m.working_set),
+            mb(m.private)
+        ));
+    }
+    match child {
+        Some(m) => out.push_str(&format!(
+            " · renderer (pid {}) {:.1} MB (pico {:.1}, privada {:.1})",
+            s.host.pid().unwrap_or(0),
+            mb(m.working_set),
+            mb(m.peak_working_set),
+            mb(m.private)
+        )),
+        None => out.push_str(" · renderer na mesma thread/processo"),
+    }
+    out
+}
+
+fn args_iso(args: &mut Vec<String>) -> Isolation {
+    let single = take_flag(args, "--single-process");
+    take_flag(args, "--isolated");
+    Isolation::from_env(single)
+}
+
+pub fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+    let n = args.len();
+    args.retain(|a| a != name);
+    args.len() != n
+}
+
+/// `--shot ... --isolated`: a captura feita pelo processo de página.
+pub fn shot(args: &[String]) -> Result<String, String> {
+    let mut args = args.to_vec();
+    let iso = args_iso(&mut args);
+    let explicit_ms = args.iter().any(|a| a == "--js-ms");
+    let js = crate::js::ShotOptions::take(&mut args);
+    let (args, _) = split_flag(&args, "--at-ms");
+    let url = args
+        .first()
+        .ok_or("uso: rush --shot <url> <saida.png> [largura] [altura] --isolated [--js]")?;
+    let url = rush_core::resolve_input(url);
+    let out = args.get(1).ok_or("falta o arquivo de saída")?;
+    let w: u32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1280);
+    let vh: u32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(800);
+    let js_on = js.on || crate::js::env_choice().unwrap_or(false);
+
+    let t0 = Instant::now();
+    let loader = Arc::new(AppLoader::shared());
+    let mut s = Session::open(iso, loader.clone(), js_on)?;
+    let spawn_ms = s.host.spawn_ms;
+    s.resize(w, vh, 1.0);
+    // A busca do documento (no navegador) corre em paralelo com a
+    // inicialização do processo.
+    s.navigate(&loader, 1, &url);
+    let doc_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut first_frame = None;
+    let mut committed = None;
+    s.wait(Duration::from_secs(60), |s, m| {
+        match m {
+            ToBrowser::Committed { .. } => committed = Some(t0.elapsed()),
+            ToBrowser::Frame(_) if first_frame.is_none() && s.frames > 0 => {
+                first_frame = Some(t0.elapsed())
+            }
+            ToBrowser::Loaded { .. } => return Some(()),
+            _ => {}
+        }
+        None
+    })?;
+    if first_frame.is_none() {
+        // O quadro sai logo depois do `Loaded`.
+        let _ = s.wait(Duration::from_secs(5), |s, _| {
+            (s.frames > 0).then(|| first_frame = Some(t0.elapsed()))
+        });
+    }
+    // Memória com a página assentada (a captura em si aloca a página
+    // inteira e infla o número). Páginas com timers eternos nunca ficam
+    // quietas: sem `--js-ms`, o JS tem 3 s.
+    let settle = if js_on { 3000 } else { 500 };
+    let _ = s.wait(Duration::from_millis(settle), |_, _| None::<()>);
+    let settled = memory_line(&s);
+    // Aba em segundo plano: o renderer solta layout, raster e camadas.
+    s.host.hide();
+    let _ = s.wait(Duration::from_millis(1500), |_, _| None::<()>);
+    let hidden = memory_line(&s);
+    let js_wait = if explicit_ms { js.budget_ms } else { 0 };
+    s.host.send(&ToRenderer::Capture {
+        max_height: 6000,
+        js_wait_ms: if js_on {
+            js_wait.min(u32::MAX as u64) as u32
+        } else {
+            0
+        },
+    });
+    let (cw, ch, px, report): (u32, u32, Vec<u32>, String) =
+        s.wait(Duration::from_secs(120), |_, m| match m {
+            ToBrowser::Captured {
+                width,
+                height,
+                pixels,
+                report,
+            } => Some((*width, *height, pixels.clone(), report.clone())),
+            _ => None,
+        })?;
+    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    std::fs::write(out, encode_png(&px, cw, ch)).map_err(|e| format!("{out}: {e}"))?;
+    let ms = |d: Option<Duration>| {
+        d.map_or("—".to_string(), |d| {
+            format!("{:.0} ms", d.as_secs_f64() * 1000.0)
+        })
+    };
+    Ok(format!(
+        "{url} (isolado)\n  renderer: {} · criar: {spawn_ms:.1} ms · documento (navegador): {doc_ms:.0} ms · \
+         Committed: {} · primeiro quadro: {} · captura: {total_ms:.0} ms · JS: {}\n{report}\n  \
+         assentada ({settle} ms depois da carga):{}\n  em segundo plano:{}\n  depois da captura:{}\n  → {out} ({cw}×{ch})",
+        s.host.sandbox,
+        ms(committed),
+        ms(first_frame),
+        if js_on { "ligado" } else { "desligado" },
+        settled.trim_start_matches("\n  memória:"),
+        hidden.trim_start_matches("\n  memória:"),
+        memory_line(&s).trim_start_matches("\n  memória:"),
+    ))
+}
+
+/// `--bench-scroll ... --isolated`: rolagem pelo caminho da janela. Um
+/// "dente" de roda (100 px, animado) a cada 50 ms; mede o tempo entre
+/// quadros, o custo de cada quadro no renderer e entrada → quadro (até o
+/// quadro estar copiado no navegador).
+pub fn bench_scroll(args: &[String]) -> Result<String, String> {
+    let mut args = args.to_vec();
+    let iso = args_iso(&mut args);
+    let url = args
+        .first()
+        .ok_or("uso: rush --bench-scroll <url> [largura] [altura] [escala] --isolated")?;
+    let url = rush_core::resolve_input(url);
+    let w: f32 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(1280.0);
+    let vh: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(900.0);
+    let scale: f32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let js = crate::js::enabled(iso.isolated());
+
+    let loader = Arc::new(AppLoader::shared());
+    let mut s = Session::open(iso, loader.clone(), js)?;
+    let (pw, ph) = ((w * scale).round() as u32, (vh * scale).round() as u32);
+    s.resize(pw, ph, scale);
+    s.navigate(&loader, 1, &url);
+    s.wait(Duration::from_secs(60), |_, m| {
+        matches!(m, ToBrowser::Loaded { .. }).then_some(())
+    })?;
+    // Página assentada: espera os quadros pararem.
+    let _ = s.wait(Duration::from_millis(1500), |_, _| None::<()>);
+
+    // Entrada isolada: uma tecla de rolagem direta, quadro a quadro.
+    let mut latency = Vec::new();
+    let mut seq = 0u64;
+    for i in 0..40 {
+        seq += 1;
+        let dy = if i % 2 == 0 { 60.0 } else { -60.0 };
+        let t = Instant::now();
+        s.host.send(&ToRenderer::Input {
+            seq,
+            event: InputEvent::Wheel { dy, smooth: false },
+        });
+        let r = s.wait(Duration::from_secs(5), |_, m| match m {
+            ToBrowser::Frame(f) if f.input >= seq => Some(()),
+            _ => None,
+        });
+        if r.is_ok() {
+            latency.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    // Rolagem suave contínua até o fim da página.
+    let mut gaps = Vec::new();
+    let mut paint = Vec::new();
+    let mut page_h = 0.0f32;
+    let mut last_y = -1.0f32;
+    let mut last_frame: Option<Instant> = None;
+    let mut next_wheel = Instant::now();
+    let start = Instant::now();
+    let mut stalled = Instant::now();
+    loop {
+        if Instant::now() >= next_wheel {
+            seq += 1;
+            s.host.send(&ToRenderer::Input {
+                seq,
+                event: InputEvent::Wheel {
+                    dy: 100.0,
+                    smooth: true,
+                },
+            });
+            next_wheel += Duration::from_millis(50);
+        }
+        let wait = next_wheel.saturating_duration_since(Instant::now());
+        let got = s.wait(wait.max(Duration::from_millis(1)), |_, m| match m {
+            ToBrowser::Frame(f) => Some((f.paint_us, f.scroll_y, f.page_height)),
+            _ => None,
+        });
+        match got {
+            Ok((us, y, h)) => {
+                let now = Instant::now();
+                if let Some(prev) = last_frame {
+                    gaps.push((now - prev).as_secs_f64() * 1000.0);
+                }
+                last_frame = Some(now);
+                paint.push(us as f64 / 1000.0);
+                page_h = h;
+                if y != last_y {
+                    stalled = now;
+                }
+                last_y = y;
+            }
+            Err(e) if e != "tempo esgotado" => return Err(e),
+            Err(_) => {}
+        }
+        let at_end = page_h > 0.0 && last_y >= page_h - vh - 1.0;
+        if at_end
+            || stalled.elapsed() > Duration::from_secs(2)
+            || start.elapsed() > Duration::from_secs(30)
+        {
+            break;
+        }
+    }
+    let secs = start.elapsed().as_secs_f64();
+    Ok(format!(
+        "{url} (rolagem, {})\n  viewport {w}×{vh} × {scale} · altura {page_h:.0}px · JS {}\n  \
+         entrada → quadro copiado no navegador: {}\n  \
+         rolagem suave até {last_y:.0}px em {secs:.1} s · {:.1} quadros/s\n  \
+         intervalo entre quadros: {}\n  \
+         custo do quadro no renderer: {}{}",
+        s.host.sandbox,
+        if js { "ligado" } else { "desligado" },
+        summary(&latency),
+        gaps.len() as f64 / secs,
+        summary(&gaps),
+        summary(&paint),
+        memory_line(&s),
+    ))
+}
+
+/// `--selftest-crash <url>`: derruba um renderer (`about:crash`) e trava
+/// outro (`about:hang`, com `RUSH_HANG_MS`), confere que o navegador
+/// percebe e que um renderer novo carrega `url` em seguida.
+pub fn selftest_crash(args: &[String]) -> Result<String, String> {
+    let mut args = args.to_vec();
+    let iso = args_iso(&mut args);
+    let url = rush_core::resolve_input(args.first().map_or("about:home", String::as_str));
+    let loader = Arc::new(AppLoader::shared());
+    let mut out = String::new();
+
+    let mut s = Session::open(iso, loader.clone(), false)?;
+    s.resize(640, 480, 1.0);
+    let t = Instant::now();
+    s.navigate(&loader, 1, "about:crash");
+    let reason = match s.wait(Duration::from_secs(10), |_, _| None::<()>) {
+        Err(e) if e != "tempo esgotado" => e,
+        _ => return Err("o renderer não caiu com about:crash".into()),
+    };
+    out.push_str(&format!(
+        "queda: \"{reason}\" percebida em {:.0} ms\n",
+        t.elapsed().as_secs_f64() * 1000.0
+    ));
+    // O navegador segue: renderer novo, como a aba faz no "Recarregar".
+    drop(s);
+
+    let mut s = Session::open(iso, loader.clone(), false)?;
+    s.resize(640, 480, 1.0);
+    let t = Instant::now();
+    s.navigate(&loader, 2, "about:hang");
+    let limit = std::env::var("RUSH_HANG_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000u64);
+    let reason = match s.wait(Duration::from_millis(limit + 5000), |_, _| None::<()>) {
+        Err(e) if e != "tempo esgotado" => e,
+        _ => return Err("o travamento não foi percebido".into()),
+    };
+    out.push_str(&format!(
+        "travamento: \"{reason}\" percebido em {:.0} ms (prazo {limit} ms)\n",
+        t.elapsed().as_secs_f64() * 1000.0
+    ));
+    drop(s);
+
+    let mut s = Session::open(iso, loader.clone(), false)?;
+    s.resize(640, 480, 1.0);
+    s.navigate(&loader, 3, &url);
+    let title = s.wait(Duration::from_secs(60), |_, m| match m {
+        ToBrowser::Committed { title, .. } => Some(title.clone()),
+        _ => None,
+    })?;
+    s.wait(Duration::from_secs(30), |s, _| (s.frames > 0).then_some(()))?;
+    out.push_str(&format!(
+        "recuperado: renderer novo carregou {url} (título \"{title}\", {} quadro(s))",
+        s.frames
+    ));
+    Ok(out)
+}

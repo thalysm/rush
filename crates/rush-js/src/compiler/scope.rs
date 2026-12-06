@@ -326,6 +326,23 @@ impl Resolver {
         }
     }
 
+    /// `eval` direto: o código avaliado pode ler qualquer nome visível, então
+    /// todas as ligações dos escopos da função analisada vão para ambientes
+    /// (e o objeto `arguments` passa a existir).
+    fn eval_capture(&mut self) {
+        for s in &self.scopes {
+            if s.level != 0 {
+                continue;
+            }
+            for n in &s.names {
+                self.out.captured.insert((s.key, n.clone()));
+            }
+            if s.implicit_args {
+                self.out.uses_arguments = true;
+            }
+        }
+    }
+
     /// Declarações do escopo de função.
     fn function_body(&mut self, f: &Function, key: usize) {
         let saved_strict = self.strict;
@@ -695,7 +712,14 @@ impl Resolver {
                 self.expr(b);
                 self.expr(c);
             }
-            ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
+                if is_direct_eval(callee) {
+                    self.eval_capture();
+                }
+                self.expr(callee);
+                self.args(args);
+            }
+            ExprKind::New { callee, args } => {
                 self.expr(callee);
                 self.args(args);
             }
@@ -730,6 +754,11 @@ impl Resolver {
             ExprKind::ArrowParams(items) => self.args(items),
         }
     }
+}
+
+/// Chamada `eval(...)` (ou `(eval)(...)`) que pode ser um `eval` direto.
+pub(crate) fn is_direct_eval(callee: &Expr) -> bool {
+    matches!(&callee.unparen().kind, ExprKind::Ident(n) if &**n == "eval")
 }
 
 /// Nome interno da ligação de um nome privado (`#x`).

@@ -22,6 +22,66 @@ use rush_js::{Root, Runtime, Value};
 use crate::net::Net;
 use crate::url::Url;
 
+/// Pedido de abertura do seletor nativo de arquivos (`<input type="file">`).
+#[derive(Clone, Debug)]
+pub struct FilePickerRequest {
+    pub id: u32,
+    pub accept: String,
+    pub multiple: bool,
+}
+
+/// Arquivo selecionado em `<input type="file">`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickedFileData {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub last_modified: u64,
+}
+
+/// Comando enviado do `rush-webapi` para o motor de mídia do navegador.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MediaCmd {
+    Load(String),
+    Play,
+    Pause,
+    Seek(f64),
+    SetVolume(f32, bool),
+    Dispose,
+}
+
+/// Estado de um `<audio>` ou `<video>` no `rush-webapi`.
+#[derive(Clone, Debug)]
+pub struct MediaElementState {
+    pub ready_state: u8,
+    pub duration: f64,
+    pub current_time: f64,
+    pub paused: bool,
+    pub ended: bool,
+    pub volume: f32,
+    pub muted: bool,
+    pub src: String,
+    pub has_external_engine: bool,
+    pub last_tick_ms: Option<f64>,
+}
+
+impl Default for MediaElementState {
+    fn default() -> Self {
+        Self {
+            ready_state: 0,
+            duration: f64::NAN,
+            current_time: 0.0,
+            paused: true,
+            ended: false,
+            volume: 1.0,
+            muted: false,
+            src: String::new(),
+            has_external_engine: false,
+            last_tick_ms: None,
+        }
+    }
+}
+
 thread_local! {
     static CUR: RefCell<Option<Box<State>>> = const { RefCell::new(None) };
 }
@@ -77,6 +137,9 @@ pub(crate) enum Task {
     },
     /// Resultado de uma busca de `fetch`/XHR: chama o callback.
     Net(Root, Result<rush_engine::Response, String>),
+    /// Parte de uma resposta em fluxo ou evento de WebSocket; `bool`: a
+    /// última (solta a raiz do callback). Ver `net::run_feed`.
+    Feed(Root, crate::net::Feed, bool),
     /// Script de um elemento `<script>` ficou pronto (ou falhou).
     Script(usize),
     /// Chegou uma dependência (URL) do módulo `usize`.
@@ -128,6 +191,10 @@ pub(crate) struct Timers {
 pub(crate) enum Purpose {
     /// `fetch`/XHR: chama o callback JS com a resposta.
     Callback(Root),
+    /// `fetch` em fluxo: o callback recebe cabeçalho, pedaços e o fim.
+    Stream(Root),
+    /// WebSocket: o callback recebe os eventos.
+    Socket(Root),
     /// Folha de estilo de um `<link>`.
     Sheet(NodeId),
     /// Script ou módulo (pela URL): vai para o cache de scripts.
@@ -195,7 +262,18 @@ pub(crate) struct ObserverReg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavRequest {
     Load { url: String, replace: bool },
+    Post { url: String, content_type: String, body: Vec<u8> },
+    NewTab(String),
     Reload,
+}
+
+/// Mutação granular do DOM para invalidação incremental no motor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DomMutation {
+    Attr { node: NodeId, name: String },
+    Subtree(NodeId),
+    StyleSheets,
+    Full,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -280,6 +358,7 @@ pub(crate) struct State {
     pub cookies: Vec<(String, String)>,
 
     pub nav_requests: Vec<NavRequest>,
+    pub mutations: Vec<DomMutation>,
     /// URL mudou por `history.pushState` (o embutidor atualiza a barra).
     pub url_changed: bool,
 
@@ -326,14 +405,57 @@ pub(crate) struct State {
     pub boxes: Option<(u64, HashMap<NodeId, BoxRect>)>,
     pub doc_height: f32,
     pub focused: Option<NodeId>,
+    pub focus_visible: bool,
+    /// Posição do cursor / seleção por nó de texto: `(âncora, cursor)` em índices de `char`.
+    pub carets: HashMap<NodeId, (usize, usize)>,
+    /// Nó editável cujo valor mudou desde que recebeu foco (dispara `change` no `blur`).
+    pub dirty_value: Option<NodeId>,
+    /// Texto copiado/recortado para a área de transferência do navegador.
+    pub clipboard_out: Option<String>,
+    /// Texto atualmente selecionado na página (para `window.getSelection()`).
+    pub selection_text: String,
+    /// `true` quando o JS chamou `getSelection().removeAllRanges()` / `empty()`.
+    pub selection_cleared: bool,
+    /// Controle `<input type="range">` sendo arrastado.
+    pub active_range: Option<NodeId>,
+    /// Controle `<audio>`/`<video>` sendo arrastado na barra de progresso.
+    pub active_media_scrub: Option<NodeId>,
+    /// Estado de cada `<audio>`/`<video>` por `NodeId`.
+    pub media: HashMap<NodeId, MediaElementState>,
+    /// Comandos pendentes para o motor de mídia externo (`NodeId.0, MediaCmd`).
+    pub media_cmds: Vec<(u32, MediaCmd)>,
+    /// Último clique esquerdo (para detectar `dblclick`).
+    pub last_click: Option<(Instant, f32, f32, NodeId)>,
     pub rendered_epoch: u64,
+    /// `<canvas>` com `Context2D` aberto por JS e objetos de apoio.
+    pub canvases: HashMap<NodeId, crate::canvas::CanvasRec>,
+    pub canvas_paths: HashMap<u32, rush_canvas::Path>,
+    pub canvas_gradients: HashMap<u32, rush_canvas::Gradient>,
+    pub canvas_patterns: HashMap<u32, rush_canvas::Pattern>,
+    pub next_canvas_obj: u32,
+    pub canvas_dirty: bool,
+    pub workers: HashMap<u32, crate::worker::WorkerHost>,
+    pub next_worker: u32,
+    pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// HTML editado em `<iframe>` (`srcdoc` / `contentDocument`) a sincronizar em `Page::frames`.
+    pub iframe_pending: HashMap<NodeId, String>,
+    pub iframe_srcdoc_cache: HashMap<NodeId, String>,
 
     /// `localStorage` mudou desde a última persistência.
     pub storage_dirty: bool,
+    /// A aba foi aberta por outra (`window.opener`).
+    pub has_opener: bool,
+    /// Mensagens `postMessage` pendentes para envio via IPC: `(target_origin, json_data, to_opener)`.
+    pub post_messages: Vec<(String, String, bool)>,
+    /// Arquivos selecionados por nó `<input type="file">`.
+    pub input_files: HashMap<NodeId, Vec<PickedFileData>>,
+    /// Pedidos pendentes de seletor nativo de arquivos.
+    pub pending_file_picks: Vec<FilePickerRequest>,
+    pub next_file_pick_id: u32,
+    /// Mapeia `id` do pedido de arquivo → nó `<input>`.
+    pub file_pick_nodes: HashMap<u32, NodeId>,
     /// Corpos de respostas de `fetch` ainda não lidos: (id, tipo, bytes).
     pub bodies: VecDeque<(u32, String, Vec<u8>)>,
-    /// Estado do gerador pseudoaleatório de `crypto`.
-    pub rng: u64,
     /// Texto das folhas de `<style>` mexidas por CSSOM (`insertRule`).
     pub cssom_text: HashMap<NodeId, String>,
     /// `performance.timeOrigin` (ms desde a época Unix).
@@ -397,6 +519,7 @@ impl State {
             session_storage: Vec::new(),
             cookies: Vec::new(),
             nav_requests: Vec::new(),
+            mutations: Vec::new(),
             url_changed: false,
             viewport: (1280.0, 800.0),
             scroll: (0.0, 0.0),
@@ -426,15 +549,37 @@ impl State {
             boxes: None,
             doc_height: 0.0,
             focused: None,
+            focus_visible: false,
+            carets: HashMap::new(),
+            dirty_value: None,
+            clipboard_out: None,
+            selection_text: String::new(),
+            selection_cleared: false,
+            active_range: None,
+            active_media_scrub: None,
+            media: HashMap::new(),
+            media_cmds: Vec::new(),
+            last_click: None,
             rendered_epoch: u64::MAX,
+            canvases: HashMap::new(),
+            canvas_paths: HashMap::new(),
+            canvas_gradients: HashMap::new(),
+            canvas_patterns: HashMap::new(),
+            next_canvas_obj: 1,
+            canvas_dirty: false,
+            workers: HashMap::new(),
+            next_worker: 0,
+            waker: None,
+            iframe_pending: HashMap::new(),
+            iframe_srcdoc_cache: HashMap::new(),
             storage_dirty: false,
+            has_opener: false,
+            post_messages: Vec::new(),
+            input_files: HashMap::new(),
+            pending_file_picks: Vec::new(),
+            next_file_pick_id: 1,
+            file_pick_nodes: HashMap::new(),
             bodies: VecDeque::new(),
-            rng: {
-                let t = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0x9e37_79b9, |d| d.as_nanos() as u64);
-                t | 1
-            },
             cssom_text: HashMap::new(),
             time_origin_epoch_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -459,6 +604,30 @@ impl State {
             Some(f) => f(msg),
             None => eprintln!("{msg}"),
         }
+    }
+
+    /// Agenda a abertura do seletor nativo de arquivos para um `<input type="file">`.
+    pub fn queue_file_pick(&mut self, node: NodeId) {
+        let Some(el) = self.doc.element(node) else {
+            return;
+        };
+        if &*el.tag != "input" || el.attr("disabled").is_some() {
+            return;
+        }
+        let ty = el.attr("type").unwrap_or("text").to_ascii_lowercase();
+        if ty != "file" {
+            return;
+        }
+        let accept = el.attr("accept").unwrap_or("").to_string();
+        let multiple = el.attr("multiple").is_some();
+        let id = self.next_file_pick_id;
+        self.next_file_pick_id = self.next_file_pick_id.wrapping_add(1).max(1);
+        self.file_pick_nodes.insert(id, node);
+        self.pending_file_picks.push(FilePickerRequest {
+            id,
+            accept,
+            multiple,
+        });
     }
 
     /// Objeto JS já criado para o nó (sem criar).
@@ -492,7 +661,9 @@ impl State {
         let dest = match purpose {
             Purpose::Sheet(_) => rush_engine::Destination::Style,
             Purpose::Prefetch(_) => rush_engine::Destination::Script,
-            Purpose::Callback(_) => rush_engine::Destination::Fetch,
+            Purpose::Callback(_) | Purpose::Stream(_) | Purpose::Socket(_) => {
+                rush_engine::Destination::Fetch
+            }
         };
         let doc = self.url.href();
         let req = rush_engine::Request::subresource(url, dest, Some(&doc));
@@ -504,5 +675,18 @@ impl State {
         let id = self.net.start(req, prio, self.loader.clone());
         self.requests.insert(id, purpose);
         id
+    }
+
+    /// Registra uma mutação granular do DOM para invalidação incremental.
+    pub fn record_mutation(&mut self, m: DomMutation) {
+        if matches!(self.mutations.first(), Some(DomMutation::Full)) {
+            return;
+        }
+        if matches!(m, DomMutation::Full) || self.mutations.len() >= 64 {
+            self.mutations.clear();
+            self.mutations.push(DomMutation::Full);
+            return;
+        }
+        self.mutations.push(m);
     }
 }

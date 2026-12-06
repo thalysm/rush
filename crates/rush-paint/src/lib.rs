@@ -28,9 +28,9 @@ use rush_gfx::{
     GradientKind, Image, Layer, Mask, MaskComposite, MaskImage, Radii, Rect, Shadow,
 };
 
-/// Teto de pixels de um buffer de camada (≈ 48 MiB). Camadas maiores são
+/// Teto de pixels de um buffer de camada (≈ 16 MiB). Camadas maiores são
 /// rasterizadas em escala menor.
-const MAX_LAYER_PX: usize = 12 << 20;
+const MAX_LAYER_PX: usize = 4 << 20;
 
 /// Teto de pixels do bitmap guardado de uma camada viva (o conteúdo inteiro,
 /// não só a parte visível).
@@ -694,6 +694,29 @@ impl<'a> Canvas<'a> {
         }
         let w = self.w as usize;
         let ca = c.a as u32;
+        if !g.rgba.is_empty() {
+            let k = (ca * 256) / 255;
+            let has_fg = !g.coverage.is_empty();
+            for py in y0..y1 {
+                let src_row = ((py - y) * gw) as usize;
+                let dst = py as usize * w;
+                for px in x0..x1 {
+                    let idx = src_row + (px - x) as usize;
+                    let i = dst + px as usize;
+                    let p = g.rgba[idx];
+                    if p >> 24 != 0 {
+                        self.put_pm(i, p, k);
+                    }
+                    if has_fg {
+                        let cov = g.coverage[idx] as u32;
+                        if cov != 0 {
+                            self.put(i, c, cov * ca / 255);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let lut = Self::text_gamma(c);
         for py in y0..y1 {
             let src = ((py - y) * gw) as usize;
@@ -761,10 +784,10 @@ impl<'a> Canvas<'a> {
         font: &FontSpec,
         c: Color,
     ) {
-        let by = baseline.round() as i32;
-        glyphs.for_each_glyph(text, font, &mut |pen, g| {
+        glyphs.for_each_glyph_xy(text, font, &mut |pen, dy, g| {
             let gx = (x + pen).round() as i32 + g.left;
-            self.draw_glyph(g, gx, by + g.top, c);
+            let gy = (baseline + dy).round() as i32 + g.top;
+            self.draw_glyph(g, gx, gy, c);
         });
     }
 
@@ -1055,7 +1078,18 @@ impl<'a> Canvas<'a> {
         let t0 = std::time::Instant::now();
         STATS.with(|s| s.set((0, 0)));
         cache::expire();
-        self.draw_list_inner(items, ox, oy, scale, glyphs);
+        let base = self.clip;
+        let area = (base.x1 - base.x0).max(0) as usize * (base.y1 - base.y0).max(0) as usize;
+        if area > 512 * 512
+            && !self.premul
+            && self.w > 0
+            && items.len() >= 16
+            && !has_cross_stripe_effects(items)
+        {
+            self.draw_list_parallel_clipped(items, ox, oy, scale, glyphs, base);
+        } else {
+            self.draw_list_inner(items, ox, oy, scale, glyphs);
+        }
         if std::env::var_os("RUSH_PAINT_STATS").is_some() {
             let (n, max) = STATS.with(|s| s.get());
             eprintln!(
@@ -1065,6 +1099,79 @@ impl<'a> Canvas<'a> {
                 t0.elapsed().as_secs_f64() * 1000.0
             );
         }
+    }
+
+    /// Desenha uma display list em paralelo por faixas horizontais quando o
+    /// alvo e a lista comportam paralelismo; caso contrário usa `draw_list_inner`.
+    pub fn draw_list_parallel(
+        &mut self,
+        items: &[DisplayItem],
+        ox: f32,
+        oy: f32,
+        scale: f32,
+        glyphs: &dyn GlyphSource,
+    ) {
+        STATS.with(|s| s.set((0, 0)));
+        cache::expire();
+        let base = self.clip;
+        if !self.premul
+            && self.w > 0
+            && items.len() >= 16
+            && !has_cross_stripe_effects(items)
+        {
+            self.draw_list_parallel_clipped(items, ox, oy, scale, glyphs, base);
+        } else {
+            self.draw_list_inner(items, ox, oy, scale, glyphs);
+        }
+    }
+
+    fn draw_list_parallel_clipped(
+        &mut self,
+        items: &[DisplayItem],
+        ox: f32,
+        oy: f32,
+        scale: f32,
+        glyphs: &dyn GlyphSource,
+        base: IRect,
+    ) {
+        let n_threads = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(1, 8);
+        let clip_h = (base.y1 - base.y0).max(0) as usize;
+        if n_threads <= 1 || clip_h < 128 {
+            self.draw_list_inner(items, ox, oy, scale, glyphs);
+            return;
+        }
+        let vis_top = (base.y0 as f32 - oy) / scale;
+        let vis_bottom = (base.y1 as f32 - oy) / scale;
+        let snap = TextSnapshot::build(items, scale, vis_top, vis_bottom, glyphs);
+
+        let w = self.w as usize;
+        let y_start = base.y0.max(0) as usize;
+        let y_end = (base.y1 as usize).min(self.h as usize);
+        if y_start >= y_end {
+            return;
+        }
+        let rows = y_end - y_start;
+        let stripe_rows = rows.div_ceil(n_threads).max(64);
+        let slice = &mut self.px[y_start * w..y_end * w];
+        std::thread::scope(|scope| {
+            for (idx, chunk) in slice.chunks_mut(stripe_rows * w).enumerate() {
+                let sy0 = y_start + idx * stripe_rows;
+                let sh = (chunk.len() / w) as u32;
+                let mut c = Canvas::new(chunk, self.w as u32, sh);
+                c.clip = IRect {
+                    x0: base.x0,
+                    y0: 0,
+                    x1: base.x1,
+                    y1: sh as i32,
+                };
+                let snap_ref = &snap;
+                scope.spawn(move || {
+                    c.draw_list_inner(items, ox, oy - sy0 as f32, scale, snap_ref);
+                });
+            }
+        });
     }
 
     fn draw_list_inner(
@@ -2144,6 +2251,9 @@ fn apply_mask(
     for (i, ml) in mask.layers.iter().enumerate() {
         items.clear();
         items.push(DisplayItem::Clip(Some(ml.clip)));
+        if let MaskImage::Items(list) = &ml.image {
+            items.extend(list.iter().cloned());
+        }
         for &rect in &ml.tiles {
             if rect.intersect(&ml.clip).is_empty() {
                 continue;
@@ -2163,6 +2273,7 @@ fn apply_mask(
                     image: img.clone(),
                     alpha: 1.0,
                 },
+                MaskImage::Items(_) => continue,
             });
         }
         px.fill(0);
@@ -2259,6 +2370,90 @@ fn drop_shadow(buf: &mut [u32], w: usize, h: usize, sh: &Shadow) {
             let src = buf[i];
             // Conteúdo por cima da sombra: src + sombra · (1 − αsrc).
             buf[i] = blend_pm_layer(shadow, src, 256);
+        }
+    }
+}
+
+fn has_cross_stripe_effects(items: &[DisplayItem]) -> bool {
+    items.iter().any(|it| match it {
+        DisplayItem::PushLayer(l) => l.live || !l.filters.is_empty(),
+        _ => false,
+    })
+}
+
+fn font_key(f: &FontSpec) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&f.size.to_bits(), &mut h);
+    std::hash::Hash::hash(&f.bold, &mut h);
+    std::hash::Hash::hash(&f.italic, &mut h);
+    std::hash::Hash::hash(&f.mono, &mut h);
+    std::hash::Hash::hash(&f.weight, &mut h);
+    std::hash::Hash::hash(&f.families, &mut h);
+    std::hash::Hash::hash(&f.letter_spacing.to_bits(), &mut h);
+    std::hash::Hash::hash(&f.features.mask, &mut h);
+    std::hash::Hash::hash(&f.features.extra, &mut h);
+    std::hash::Hash::hash(&f.features.variations, &mut h);
+    std::hash::Hash::hash(&f.features.flags, &mut h);
+    h.finish()
+}
+
+type GlyphRun = Vec<(f32, f32, GlyphBitmap)>;
+
+/// Pré-resolve os glifos dos itens de texto visíveis na thread principal para
+/// que as faixas paralelas rasterizem sem depender de `GlyphSource: Sync`.
+struct TextSnapshot {
+    entries: std::collections::HashMap<(String, u64), GlyphRun>,
+}
+
+impl TextSnapshot {
+    fn build(
+        items: &[DisplayItem],
+        scale: f32,
+        vis_top: f32,
+        vis_bottom: f32,
+        glyphs: &dyn GlyphSource,
+    ) -> Self {
+        let mut entries = std::collections::HashMap::new();
+        for it in items {
+            let DisplayItem::Text { text, font, .. } = it else {
+                continue;
+            };
+            let (top, bottom) = it.y_range();
+            if bottom < vis_top || top > vis_bottom {
+                continue;
+            }
+            let sf = font.scaled(scale);
+            let fk = font_key(&sf);
+            let k = (text.to_string(), fk);
+            if entries.contains_key(&k) {
+                continue;
+            }
+            let mut list = Vec::new();
+            glyphs.for_each_glyph_xy(text, &sf, &mut |x, dy, g| {
+                list.push((x, dy, g.clone()));
+            });
+            entries.insert(k, list);
+        }
+        Self { entries }
+    }
+}
+
+impl GlyphSource for TextSnapshot {
+    fn for_each_glyph(&self, text: &str, font: &FontSpec, f: &mut dyn FnMut(f32, &GlyphBitmap)) {
+        self.for_each_glyph_xy(text, font, &mut |x, _, g| f(x, g));
+    }
+
+    fn for_each_glyph_xy(
+        &self,
+        text: &str,
+        font: &FontSpec,
+        f: &mut dyn FnMut(f32, f32, &GlyphBitmap),
+    ) {
+        let fk = font_key(font);
+        if let Some(list) = self.entries.get(&(text.to_string(), fk)) {
+            for (x, dy, g) in list {
+                f(*x, *dy, g);
+            }
         }
     }
 }
@@ -2724,5 +2919,37 @@ mod tests {
             Canvas::text_gamma(Color::rgba(255, 255, 255, 90)),
             white
         ));
+    }
+
+    #[test]
+    fn parallel_stripe_rasterization_matches_sequential() {
+        let mut items = Vec::new();
+        for i in 0..32 {
+            let y = (i as f32) * 18.0 + 10.0;
+            items.push(DisplayItem::RoundRect {
+                rect: Rect::new(20.0 + (i % 4) as f32 * 140.0, y, 120.0, 14.0),
+                radii: Radii::uniform(4.0),
+                color: Color::rgba((i * 7) as u8, 100, (255 - i * 5) as u8, 220),
+            });
+        }
+        items.push(DisplayItem::BoxShadow {
+            rect: Rect::new(200.0, 200.0, 200.0, 200.0),
+            radii: Radii::uniform(8.0),
+            shadow: shadow(10.0, 2.0, false),
+        });
+        let (w, h) = (640u32, 640u32);
+        let mut par = vec![0u32; (w * h) as usize];
+        {
+            let mut c = Canvas::new(&mut par, w, h);
+            c.clear(Color::WHITE);
+            c.draw_list(&items, 0.0, 0.0, 1.0, &NoGlyphs);
+        }
+        let mut seq = vec![0u32; (w * h) as usize];
+        {
+            let mut c = Canvas::new(&mut seq, w, h);
+            c.clear(Color::WHITE);
+            c.draw_list_inner(&items, 0.0, 0.0, 1.0, &NoGlyphs);
+        }
+        assert_eq!(par, seq, "rasterização paralela por faixas deve ser idêntica à sequencial");
     }
 }

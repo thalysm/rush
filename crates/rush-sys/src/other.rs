@@ -1,0 +1,181 @@
+//! Fora do Windows: processo separado, sem sandbox do sistema (seccomp,
+//! namespaces e Seatbelt ficam para depois, ADR 0005) e sem memória
+//! compartilhada (os quadros vão pelo cano).
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::{ChildIo, Memory, Sandbox, SpawnOptions};
+
+pub struct Child {
+    child: Mutex<std::process::Child>,
+    pid: u32,
+}
+
+pub fn spawn(
+    exe: &Path,
+    args: &[String],
+    _opts: &SpawnOptions,
+) -> io::Result<(Child, ChildIo, Sandbox)> {
+    let mut child = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let to_child = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let from_child = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let pid = child.id();
+    Ok((
+        Child {
+            child: Mutex::new(child),
+            pid,
+        },
+        ChildIo {
+            to_child: Box::new(to_child),
+            from_child: Box::new(from_child),
+        },
+        Sandbox::default(),
+    ))
+}
+
+impl Child {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn kill(&self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+        }
+    }
+
+    pub fn exit_code(&self) -> Option<i64> {
+        let mut c = self.child.lock().ok()?;
+        match c.try_wait() {
+            Ok(Some(s)) => Some(s.code().unwrap_or(-1) as i64),
+            _ => None,
+        }
+    }
+
+    pub fn wait_timeout(&self, d: Duration) -> Option<i64> {
+        let end = Instant::now() + d;
+        loop {
+            if let Some(c) = self.exit_code() {
+                return Some(c);
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn memory(&self) -> Option<Memory> {
+        memory_of(&format!("/proc/{}/status", self.pid))
+    }
+}
+
+/// `VmRSS`/`VmHWM`/`RssAnon` do Linux (outros sistemas: sem medida).
+fn memory_of(path: &str) -> Option<Memory> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let kb = |key: &str| {
+        s.lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(0, |v| v * 1024)
+    };
+    Some(Memory {
+        working_set: kb("VmRSS:"),
+        peak_working_set: kb("VmHWM:"),
+        private: kb("RssAnon:"),
+    })
+}
+
+pub fn self_memory() -> Option<Memory> {
+    memory_of("/proc/self/status")
+}
+
+pub struct Shm;
+
+impl Shm {
+    pub fn create(_len: usize) -> io::Result<Shm> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn share_with(&self, _child: Option<&Child>) -> io::Result<u64> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// # Safety
+    /// Sem efeito aqui.
+    pub unsafe fn open(_handle: u64, _len: usize) -> io::Result<Shm> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn len(&self) -> usize {
+        0
+    }
+
+    pub fn ptr(&self) -> *mut u8 {
+        std::ptr::NonNull::<u32>::dangling().as_ptr().cast()
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        &mut []
+    }
+}
+
+pub fn renderer_stdio() -> io::Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
+    // Sem `dup2` (sem libc) a saída padrão continua sendo o cano: o motor não
+    // pode imprimir na saída padrão dentro do renderer.
+    let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    Ok((Box::new(input), Box::new(output)))
+}
+
+pub fn crash() -> ! {
+    std::process::abort()
+}
+
+pub fn trim_memory() {}
+
+pub fn clipboard_get() -> Option<String> {
+    None
+}
+
+pub fn clipboard_set(_text: &str) {}
+
+pub fn enable_high_res_timer() {}
+
+pub fn open_file_dialog(_accept: &str, _multiple: bool) -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+pub struct WaveOut;
+
+impl WaveOut {
+    pub fn open(sample_rate: u32, channels: u16) -> io::Result<WaveOut> {
+        if sample_rate == 0 || channels == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid audio format",
+            ));
+        }
+        Ok(WaveOut)
+    }
+
+    pub fn write_pcm_i16(&mut self, _samples: &[i16]) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn set_volume(&mut self, _volume: f32) {}
+
+    pub fn reset(&mut self) {}
+}

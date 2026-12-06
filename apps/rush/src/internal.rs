@@ -6,11 +6,27 @@ use rush_net::NetLoader;
 
 pub const HOME: &str = "about:home";
 
+const LOGO_SVG: &str = include_str!("../../../rush-logo.svg");
+
+fn home_html() -> &'static str {
+    static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HTML.get_or_init(|| {
+        let svg = LOGO_SVG.replacen(
+            r#"width="512" height="512""#,
+            r#"width="48" height="48""#,
+            1,
+        );
+        HOME_HTML.replacen("<!--LOGO-->", &svg, 1)
+    })
+}
+
 const HOME_HTML: &str = r#"<!doctype html>
 <title>Nova aba</title>
 <style>
 body { margin: 0; background: #f5f3fa; color: #2a2737; font-family: sans-serif; }
 .wrap { max-width: 640px; margin: 0 auto; padding: 96px 28px 40px; }
+.brand { display: flex; align-items: center; gap: 14px; }
+.brand svg { width: 48px; height: 48px; flex-shrink: 0; }
 h1 { font-size: 48px; margin: 0; letter-spacing: -1px; color: #2a2737; }
 .sub { color: #77738a; margin: 6px 0 34px; font-size: 15px; }
 .grid { display: flex; flex-wrap: wrap; gap: 12px; }
@@ -22,7 +38,7 @@ h1 { font-size: 48px; margin: 0; letter-spacing: -1px; color: #2a2737; }
 kbd { font-family: monospace; font-size: 12px; background: #ebe7f5; color: #4a4660; border-radius: 4px; margin-right: 4px; }
 </style>
 <div class="wrap">
-  <h1>rush</h1>
+  <div class="brand"><!--LOGO--><h1>rush</h1></div>
   <p class="sub">Navegador leve com motor próprio, escrito do zero em Rust.</p>
   <div class="grid">
     <a class="card" href="https://en.wikipedia.org/wiki/Web_browser"><b>Wikipedia</b><span>en.wikipedia.org</span></a>
@@ -134,7 +150,7 @@ impl ResourceLoader for AppLoader {
 
     fn fetch(&self, url: &str) -> Result<Resource, String> {
         let html = match url {
-            "about:home" | "about:newtab" => HOME_HTML,
+            "about:home" | "about:newtab" => home_html(),
             "about:blank" => "",
             u if u.starts_with("about:") => {
                 return Err(format!("página interna desconhecida: {u}"))
@@ -151,5 +167,31 @@ impl ResourceLoader for AppLoader {
 
     fn resolve(&self, base: &str, href: &str) -> Option<String> {
         self.net.resolve(base, href)
+    }
+
+    fn request_streaming(
+        &self,
+        req: &rush_engine::Request,
+        sink: &mut dyn rush_engine::BodySink,
+    ) -> Result<(), String> {
+        if req.url.starts_with("about:") {
+            let mut r = self
+                .fetch(&req.url)
+                .map(rush_engine::Response::from_resource)?;
+            let body = std::mem::take(&mut r.body);
+            if sink.head(&r) && !body.is_empty() {
+                sink.data(&body);
+            }
+            return Ok(());
+        }
+        self.net.request_streaming(req, sink)
+    }
+
+    fn open_socket(
+        &self,
+        req: &rush_engine::SocketRequest,
+        on_event: Box<dyn FnMut(rush_engine::SocketEvent) + Send>,
+    ) -> Result<std::sync::Arc<dyn rush_engine::SocketHandle>, String> {
+        self.net.open_socket(req, on_event)
     }
 }
