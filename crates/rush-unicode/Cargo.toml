@@ -4,6 +4,8 @@ description = "Texto internacional do Rush: bidi (UAX #9), quebra de linha (UAX 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

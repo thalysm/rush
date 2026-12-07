@@ -4,6 +4,8 @@ description = "Adaptador de fontes do Rush: descoberta de fontes do sistema, med
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

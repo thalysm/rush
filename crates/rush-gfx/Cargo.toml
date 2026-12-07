@@ -4,4 +4,6 @@ description = "Primitivas gráficas do motor Rush: cor, geometria, fontes e disp
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true

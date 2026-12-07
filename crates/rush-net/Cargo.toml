@@ -4,6 +4,8 @@ description = "Adaptador de rede do Rush: HTTP/1.1, HTTP/2 e WebSocket com o TLS
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

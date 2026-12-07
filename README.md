@@ -1,56 +1,74 @@
+<p align="center">
+  <img src="rush-logo.svg" alt="Rush" width="120">
+</p>
+
 # Rush
 
-Navegador desktop leve, com **motor de renderização próprio escrito do zero em Rust**.
-Multiplataforma (Windows, Linux e macOS; sem mobile por enquanto), compacto e
-pensado para gastar pouca memória e nenhuma CPU quando ocioso.
+Navegador desktop leve, com **motor de renderização e motor JavaScript
+próprios, escritos do zero em Rust**.
 
-A interface segue a filosofia do Zen: abas verticais numa barra lateral, quase
-nenhum ornamento, a página num cartão de cantos arredondados e um modo
-compacto que esconde a barra (ela reaparece ao encostar o mouse na borda esquerda).
+O objetivo é abrir a web moderna como o Chrome e o Firefox abrem, gastando
+menos memória e nenhuma CPU quando ocioso. O Rush não é um fork nem uma
+"casca" sobre o Chromium, o WebKit ou o Gecko: HTML, CSS, layout, pintura,
+fontes e JavaScript são implementados aqui.
 
-> Estado: **protótipo (fase 2 do plano)**. Renderiza HTML e CSS modernos
-> (Tailwind v4, flex, grid, posicionamento, gradientes, imagens e SVG) com o
-> motor próprio. O motor JavaScript próprio (`rush-js`) está em construção:
-> o parser já lê todo o JS dos sites de referência, mas ainda não executa
-> código. Veja [Limitações](#limitações) e o [ADR 0004](docs/adr/0004-javascript.md).
+> **In English:** Rush is a lightweight desktop web browser with its own
+> rendering engine and its own JavaScript engine, written from scratch in
+> Rust. It is not based on Chromium, WebKit or Gecko. The project is
+> experimental; docs and code comments are in Portuguese. Licensed under
+> the Mozilla Public License 2.0.
+
+## Estado
+
+**Experimental.** O Rush já abre sites reais com React, Next.js e Tailwind,
+mas ainda erra em muitas páginas e não está pronto para uso diário.
+
+- **Plataforma:** Windows 10/11 é a única testada continuamente. Parte do
+  código já tem caminhos para Linux e macOS, sem garantia de compilar.
+- **JavaScript:** o `rush-js` passa em cerca de 74% do
+  [test262](https://github.com/tc39/test262) oficial (36 253 de 48 815 casos).
+- **Identidade:** o Rush se apresenta como Rush (User-Agent e Client Hints).
+  Ele não finge ser o Chrome: quando um site quebra, a correção é implementar
+  o padrão web que falta, não imitar outro navegador.
 
 ## O que é próprio e o que não é
 
 | Camada | Implementação |
 |---|---|
-| Parser HTML (tokenizador + árvore) | **próprio** (`rush-html`) |
-| DOM em arena | **próprio** (`rush-dom`) |
-| Parser CSS, seletores, media queries, cores | **próprio** (`rush-css`) |
-| Cascata, herança, `var()`, `calc()`, `@layer`, aninhamento | **próprio** (`rush-style`) |
-| Layout (bloco, inline, listas, tabelas, flex, grid, `position`) | **próprio** (`rush-layout`) |
-| Rasterizador (cantos, gradientes, imagens, texto, recorte) | **próprio** (`rush-paint`) |
-| SVG (caminhos, formas, traços) | **próprio** (`rush-svg`) |
-| Fontes web: WOFF/WOFF2 (inflate e Brotli), fontes variáveis, kerning | **próprio** (`rush-font`) |
-| Sombras, `filter`, `backdrop-filter`, `transform` 2D | **próprio** (`rush-layout` + `rush-paint`) |
-| JavaScript (léxico e parser ES2024; VM em construção) | **próprio** (`rush-js`) |
-| Interface (abas, barra de endereço, ícones) | **própria**, desenhada pelo rasterizador do Rush |
-| Abas, histórico, barra de endereço | **próprio** (`rush-core`) |
-| Leitura/rasterização de glifos TrueType | `fontdue` (atrás da porta `GlyphSource`) |
-| HTTP | `ureq` (atrás da porta `ResourceLoader`) |
-| PNG, JPEG, GIF, WebP | `image` (atrás da porta `ImageDecoder`) |
-| TLS e certificados | TLS **do sistema operacional** (SChannel / Security.framework / OpenSSL) |
+| Parser HTML e DOM em arena | próprio (`rush-html`, `rush-dom`) |
+| Parser CSS, seletores, media e container queries | próprio (`rush-css`) |
+| Cascata, herança, `var()`, `calc()`, `@layer`, aninhamento, animações | próprio (`rush-style`) |
+| Layout: bloco, inline, tabelas, flexbox, grid (com áreas nomeadas), `position` | próprio (`rush-layout`) |
+| Rasterização por CPU: texto, gradientes, sombras, `filter`, máscaras, `transform` | próprio (`rush-paint`) |
+| SVG e Canvas 2D | próprio (`rush-svg`, `rush-canvas`) |
+| Fontes web (WOFF/WOFF2 com inflate e Brotli), fontes variáveis, moldagem de texto | próprio (`rush-font`) |
+| Unicode: bidi (UAX #9), quebra de linha (UAX #14), grafemas (UAX #29) | próprio (`rush-unicode`) |
+| JavaScript: parser, bytecode, VM, coletor de lixo, módulos ES, realms | próprio (`rush-js`) |
+| DOM e Web APIs: eventos, `fetch`, XHR, WebSocket, Workers, Web Crypto, MSE, XPath | próprio (`rush-webapi`) |
+| Rede: HTTP/1.1, HTTP/2 (HPACK), cookies, cache, CORS, HSTS, proxy | próprio (`rush-net`) |
+| Demux de MP4 e MP4 fragmentado | próprio (`rush-media`) |
+| Processos isolados com sandbox e protocolo próprio entre eles | próprio (`rush-ipc`, `rush-sys`) |
+| Interface (abas verticais, barra de endereço, ícones) | própria, desenhada pelo próprio motor |
+| TLS e certificados | TLS do sistema operacional (`native-tls`: SChannel no Windows) |
+| Vídeo H.264 | Media Foundation do Windows (`rush-codec`) |
+| Áudio | `symphonia` |
+| PNG, JPEG, GIF, WebP | `image` |
+| Rasterização de glifos TrueType | `fontdue` |
 | Janela e eventos | `winit` + `softbuffer` |
 
-Criptografia própria está fora de questão por segurança. Fontes, rede e janela
-ficam atrás de interfaces (portas) e podem ser trocadas sem mexer no motor.
-Detalhes em [docs/adr](docs/adr).
+Criptografia própria está fora de questão. As bibliotecas externas ficam
+atrás de interfaces (portas) e podem ser trocadas sem mexer no motor; veja o
+[ADR 0002](docs/adr/0002-dependencias-nas-bordas.md).
 
-## Requisitos
+## Compilar e rodar
+
+Requisitos:
 
 - Rust estável 1.80 ou mais novo.
-- **Windows**: toolchain MSVC (`x86_64-pc-windows-msvc`) com o Visual Studio
-  ou as Build Tools (carga "Desenvolvimento para desktop com C++"). O toolchain
-  GNU também compila, mas para gerar executáveis precisa do `dlltool` do
-  MinGW-w64 no PATH (o rustup não o inclui).
-- **Linux**: `libssl-dev` e `pkg-config` (TLS do sistema) e bibliotecas de X11/Wayland.
-- **macOS**: nada além do Xcode Command Line Tools.
+- No Windows, o toolchain MSVC (`x86_64-pc-windows-msvc`) com o Visual Studio
+  ou as Build Tools (carga "Desenvolvimento para desktop com C++").
 
-### Instalar o Rust no Windows
+Para instalar o Rust no Windows:
 
 ```powershell
 winget install Rustlang.Rustup
@@ -60,78 +78,126 @@ winget install Rustlang.Rustup
 rustup default stable-x86_64-pc-windows-msvc
 ```
 
-## Compilar, rodar e testar
+Para compilar e abrir um site:
 
 ```powershell
-cargo run -p rush                       # abre na página inicial
-cargo run -p rush -- example.com        # abre um endereço
-cargo run -p rush --release             # build otimizado (LTO, binário enxuto)
-cargo test --workspace                  # testes de todos os crates
-cargo fmt --all; cargo clippy --workspace
+cargo run --release -p rush -- https://example.com
 ```
 
-Para depurar o motor sem janela, há um modo que grava a página num PNG:
+O binário fica em `target/release/rush.exe`.
+
+### Sem janela
+
+O modo `--shot` grava a página num PNG; é o jeito mais rápido de depurar o
+motor:
 
 ```powershell
-cargo run -p rush --release -- --shot https://example.com pagina.png 1280 800
+cargo run --release -p rush -- --shot https://example.com pagina.png 1280 800 --js --js-ms 4000
 ```
 
-Com a variável `RUSH_NET_LOG=1`, cada requisição é listada com o tempo gasto.
+Variáveis de ambiente úteis:
 
-O binário de release fica em `target/release/rush(.exe)`.
+| Variável | Efeito |
+|---|---|
+| `RUSH_JS=0` | desliga o JavaScript |
+| `RUSH_PROFILE=` (vazio) | perfil limpo, sem cookies nem cache |
+| `RUSH_NET_LOG=1` | lista cada requisição com o tempo gasto |
+| `RUSH_SINGLE_PROCESS=1` | roda a página na mesma thread, sem isolamento |
+
+### Testes
+
+```powershell
+cargo test --workspace
+```
+
+```powershell
+cargo clippy --workspace --release
+```
+
+Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 
 ## Atalhos
 
 | Atalho | Ação |
 |---|---|
 | `Ctrl L` / `F6` | barra de endereço |
-| `Ctrl T` | nova aba |
+| `Ctrl T` / `Ctrl Shift T` | nova aba / reabrir a última fechada |
 | `Ctrl W` | fechar aba |
 | `Ctrl Tab` / `Ctrl Shift Tab` | próxima / anterior |
 | `Alt ←` / `Alt →` | voltar / avançar |
 | `F5` / `Ctrl R` | recarregar |
-| `Ctrl B` | modo compacto |
-| `Ctrl` + clique, clique do meio | abrir link em nova aba |
-| `Espaço`, `PgUp/PgDn`, setas, `Home/End` | rolagem |
+| `Ctrl F` / `F3` | procurar na página / próxima ocorrência |
+| `Ctrl +` / `Ctrl -` / `Ctrl 0` | zoom |
+| `Ctrl B` | modo compacto (esconde a barra lateral) |
+| `Esc` | parar o carregamento |
 
 ## Estrutura
 
 ```text
-apps/rush          aplicação desktop (janela, eventos, interface estilo Zen)
+apps/rush          aplicação desktop: janela, interface, processos
 crates/
-  rush-gfx         primitivas: cor, geometria, fonte, display list, portas de texto
-  rush-dom         DOM em arena (NodeId u32)
-  rush-html        tokenizador + construtor de árvore HTML
-  rush-css         tokenizador + parser CSS, seletores, media queries, cores
-  rush-style       cascata e estilos computados
-  rush-layout      layout → display list + áreas de link
-  rush-svg         rasterizador de SVG
-  rush-font        fontes web: WOFF/WOFF2, instâncias de fontes variáveis, kerning
-  rush-js          motor JavaScript (léxico, parser; VM em construção)
-  rush-paint       rasterizador por software
-  rush-engine      fachada do motor, portas ResourceLoader e ImageDecoder
-  rush-core        abas, histórico, interpretação da barra de endereço
-  rush-net         adaptador de rede (HTTP + TLS do sistema, file://)
-  rush-text        adaptador de fontes (sistema + web, escolha de face CSS, caches limitados)
-  rush-image       adaptador de imagens (PNG, JPEG, GIF, WebP)
-docs/              arquitetura, ADRs e design da interface
+  rush-gfx         primitivas: cor, geometria, fonte, display list
+  rush-html        tokenizador e construtor de árvore HTML
+  rush-dom         DOM em arena
+  rush-css         parser CSS, seletores, media queries, cores
+  rush-style       cascata, estilos computados, animações
+  rush-layout      layout → display list
+  rush-paint       rasterizador por CPU
+  rush-svg         SVG
+  rush-canvas      Canvas 2D
+  rush-font        fontes web, fontes variáveis, moldagem de texto
+  rush-unicode     bidi, quebra de linha, grafemas
+  rush-js          motor JavaScript
+  rush-webapi      DOM e Web APIs expostos ao rush-js
+  rush-engine      fachada do motor e portas (rede, imagens)
+  rush-core        abas, histórico, barra de endereço
+  rush-net         rede (HTTP/1.1, HTTP/2, TLS do sistema, cookies, cache)
+  rush-text        fontes do sistema e escolha de face
+  rush-image       imagens (PNG, JPEG, GIF, WebP)
+  rush-media       demux de MP4
+  rush-codec       decodificação de vídeo
+  rush-ipc         protocolo entre processos
+  rush-sys         processos, sandbox e memória compartilhada do sistema
+docs/              arquitetura, decisões (ADRs), design e roadmap
 ```
 
-## Limitações
+As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
+[docs/roadmap.md](docs/roadmap.md).
 
-- **Sem JavaScript.** Sites que dependem de JS aparecem incompletos: o Rush
-  mostra o HTML que o servidor manda (em Next.js e afins, a primeira tela).
-  Conteúdo que só o JS preenche (preços, listas carregadas depois) fica vazio.
-  Animações de entrada com `opacity: 0` inline são mostradas já no estado final.
-- Sem floats, sombras, `filter`/`backdrop-filter`, `transform` além de
-  `translate`, `clip-path`, máscaras, animações ou fontes web (usa as fontes
-  do sistema).
-- Imagens AVIF e ICO não são decodificadas.
-- Formulários são desenhados mas ainda não aceitam digitação nem envio.
-- Sem cookies, cache HTTP, downloads, favoritos ou histórico persistente.
-- Processo único com threads; ainda sem sandbox nem isolamento por site (ADR 0005).
-- Sem área de transferência na barra de endereço (colar URL ainda não funciona).
+## Limitações conhecidas
 
-## Próximos passos
+- Muitos sites ainda aparecem com diferenças em relação ao Chrome e ao Firefox.
+- Sem GPU: a pintura é por CPU, de propósito
+  ([ADR 0006](docs/adr/0006-renderizacao-por-cpu.md)).
+- `Intl` cobre só alguns idiomas (en-US e pt-BR); `Intl.Segmenter` ainda não existe.
+- Sem extensões, sem DRM (EME/Widevine) e sem sincronização de contas.
+- Sites com verificação anti-robô pesada podem recusar o Rush.
 
-Ver [docs/roadmap.md](docs/roadmap.md).
+## Contribuindo
+
+Relatos de sites que quebram são muito bem-vindos: abra uma issue com o
+endereço, o que aparece no Rush e o que aparece no Chrome ou no Firefox (um
+`--shot` de cada ajuda).
+
+Antes de mandar código, rode `cargo fmt --all`, o `clippy` e os testes.
+
+## Licença
+
+O Rush é licenciado sob a **[Mozilla Public License 2.0](LICENSE)**, a
+mesma do Firefox e do Servo.
+
+Na prática:
+
+- Você pode usar, estudar, alterar e distribuir o Rush, inclusive em
+  produtos comerciais e junto com código de outra licença, até fechado.
+- Se distribuir uma versão com **arquivos do Rush alterados**, o código-fonte
+  desses arquivos tem de ser publicado sob a MPL-2.0. É assim que as
+  melhorias no motor voltam para o projeto.
+- Arquivos novos seus, que só usam o Rush, podem ter a licença que você quiser.
+- A MPL-2.0 é compatível com a GPL e a LGPL.
+
+Toda contribuição enviada ao Rush é licenciada sob a MPL-2.0, como o resto
+do código.
+
+Dados e bibliotecas de terceiros e suas licenças estão em
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

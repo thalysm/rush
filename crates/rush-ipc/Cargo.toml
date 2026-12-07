@@ -4,4 +4,6 @@ description = "Protocolo binário entre o processo do navegador e os processos d
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true

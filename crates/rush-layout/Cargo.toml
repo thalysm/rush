@@ -4,6 +4,8 @@ description = "Layout do motor Rush: fluxo em bloco, texto, listas, tabelas e fl
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]
