@@ -858,10 +858,66 @@ fn target_blank_sets_link_area_new_tab() {
         },
     );
     let tree = crate::layout(&doc, &styles, 300.0, 100.0, &Fixed);
-    let blank = tree.links.iter().find(|l| &*l.href == "/a").expect("link /a");
-    let same = tree.links.iter().find(|l| &*l.href == "/b").expect("link /b");
+    let blank = tree
+        .links
+        .iter()
+        .find(|l| &*l.href == "/a")
+        .expect("link /a");
+    let same = tree
+        .links
+        .iter()
+        .find(|l| &*l.href == "/b")
+        .expect("link /b");
     assert!(blank.new_tab);
     assert!(!same.new_tab);
+}
+
+#[test]
+fn video_frame_image_is_painted_under_controls() {
+    let doc = rush_html::parse(r#"<body style="margin:0"><video controls></video></body>"#);
+    let styles = compute_styles(
+        &doc,
+        &[rush_css::parse_stylesheet("body { margin: 0 }")],
+        &StyleContext {
+            viewport_w: 800.0,
+            viewport_h: 400.0,
+            dark: false,
+        },
+    );
+    let node = doc
+        .descendants(NodeId::ROOT)
+        .find(|&n| doc.element(n).is_some_and(|e| &*e.tag == "video"))
+        .expect("vídeo");
+    let mut images = Images::new();
+    images.insert(
+        format!("__video:{}", node.0).into_boxed_str(),
+        Picture {
+            image: std::sync::Arc::new(rush_gfx::Image {
+                width: 4,
+                height: 2,
+                px: vec![0xffff0000; 8],
+            }),
+            width: 4.0,
+            height: 2.0,
+        },
+    );
+    let tree = crate::layout_with_frames(
+        &doc,
+        &styles,
+        800.0,
+        400.0,
+        &Fixed,
+        &images,
+        None,
+        [0.0, 0.0],
+        &std::collections::HashMap::new(),
+    );
+    assert!(
+        tree.items
+            .iter()
+            .any(|it| matches!(it, DisplayItem::Image { .. })),
+        "quadro do vídeo não entrou na display list"
+    );
 }
 
 #[test]
@@ -898,6 +954,94 @@ fn audio_and_video_controls_layout_and_paint() {
             _ => None,
         })
         .collect();
-    assert_eq!(time_texts.len(), 2, "expected mm:ss / mm:ss on both audio and video");
+    assert_eq!(
+        time_texts.len(),
+        2,
+        "expected mm:ss / mm:ss on both audio and video"
+    );
     assert_eq!(time_texts[0], "00:00 / --:--");
+}
+
+#[test]
+fn grid_template_areas_place_items_by_name() {
+    // Como a Wikipédia (Vector 2022): a ordem no HTML não é a da grade.
+    let t = lay(
+        "<div class=g><main>m</main><nav>n</nav><header>h</header><footer>f</footer></div>",
+        "body{margin:0} .g{display:grid; grid-template-areas:'head head' 'nav main' 'foot foot'; \
+         grid-template-columns:200px 1fr} \
+         header{grid-area:head; height:50px; background:red} \
+         nav{grid-area:nav; height:300px; background:green} \
+         main{grid-area:main; height:100px; background:blue} \
+         footer{grid-area:foot; height:30px; background:yellow}",
+        800.0,
+    );
+    let r = |c| fills(&t, c)[0];
+    let (h, n, m, f) = (
+        r(Color::rgb(255, 0, 0)),
+        r(Color::rgb(0, 128, 0)),
+        r(Color::rgb(0, 0, 255)),
+        r(Color::rgb(255, 255, 0)),
+    );
+    assert_eq!((h.x, h.y, h.w), (0.0, 0.0, 800.0), "{h:?}");
+    assert_eq!((n.x, n.y, n.w), (0.0, 50.0, 200.0), "{n:?}");
+    assert_eq!((m.x, m.y, m.w), (200.0, 50.0, 600.0), "{m:?}");
+    // A linha do meio tem a altura do nav (300px).
+    assert_eq!((f.x, f.y, f.w), (0.0, 350.0, 800.0), "{f:?}");
+}
+
+#[test]
+fn grid_area_spanning_rows_sizes_the_last_row() {
+    // `side` ocupa as duas linhas; o rodapé vem depois dela, sem buraco
+    // entre `a` e `b`.
+    let t = lay(
+        "<div class=g><i class=s></i><i class=a></i><i class=b></i><i class=f></i></div>",
+        "body{margin:0} i{display:block} .g{display:grid; grid-template-columns:1fr 100px; \
+         grid-template-areas:'a side' 'b side' 'f f'} \
+         .s{grid-area:side; height:200px; background:red} \
+         .a{grid-area:a; height:40px; background:green} \
+         .b{grid-area:b; height:40px; background:blue} \
+         .f{grid-area:f; height:10px; background:yellow}",
+        500.0,
+    );
+    let r = |c| fills(&t, c)[0];
+    assert_eq!(r(Color::rgb(0, 0, 255)).y, 40.0);
+    assert_eq!(r(Color::rgb(255, 0, 0)).x, 400.0);
+    assert_eq!(r(Color::rgb(255, 255, 0)).y, 200.0);
+}
+
+#[test]
+fn grid_template_rows_fixed_and_fr() {
+    let t = lay(
+        "<div class=g><i class=a></i><i class=b></i><i class=c></i></div>",
+        "body{margin:0} i{display:block} .g{display:grid; height:400px; \
+         grid-template:50px 1fr 30px / 1fr} \
+         .a{background:red} .b{background:green} .c{background:blue}",
+        300.0,
+    );
+    let r = |c| fills(&t, c)[0];
+    let (a, b, c) = (
+        r(Color::rgb(255, 0, 0)),
+        r(Color::rgb(0, 128, 0)),
+        r(Color::rgb(0, 0, 255)),
+    );
+    assert_eq!((a.y, a.h), (0.0, 50.0), "{a:?}");
+    assert_eq!((b.y, b.h), (50.0, 320.0), "{b:?}");
+    assert_eq!((c.y, c.h), (370.0, 30.0), "{c:?}");
+}
+
+#[test]
+fn grid_minmax_track_grows_up_to_its_limit() {
+    // Wikipédia: `minmax(0, 59.25rem) min-content` não pode empurrar a
+    // segunda coluna para fora do contêiner.
+    let t = lay(
+        "<div class=g><i class=a></i><i class=b></i></div>",
+        "body{margin:0} i{display:block; height:10px} \
+         .g{display:grid; grid-template-columns:minmax(0, 948px) min-content; width:600px} \
+         .a{background:red} .b{width:150px; background:blue}",
+        800.0,
+    );
+    let r = |c| fills(&t, c)[0];
+    let (a, b) = (r(Color::rgb(255, 0, 0)), r(Color::rgb(0, 0, 255)));
+    assert_eq!((a.x, a.w), (0.0, 450.0), "{a:?}");
+    assert_eq!((b.x, b.w), (450.0, 150.0), "{b:?}");
 }

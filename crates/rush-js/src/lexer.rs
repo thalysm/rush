@@ -345,7 +345,7 @@ impl<'s> Lexer<'s> {
                         self.pos += 2;
                         loop {
                             if self.pos >= self.b.len() {
-                                return Err(self.error_at(start, "comentário não fechado"));
+                                return Err(self.error_at(start, "Invalid or unexpected token"));
                             }
                             let c = self.b[self.pos];
                             if c == b'*' && self.byte_at(self.pos + 1) == b'/' {
@@ -415,7 +415,7 @@ impl<'s> Lexer<'s> {
                 self.pos += 1;
                 match self.ident()? {
                     Tok::Ident { name, .. } => Ok(Tok::Private(name)),
-                    _ => self.err("nome privado inválido"),
+                    _ => self.err("Invalid or unexpected token"),
                 }
             }
             b'{' => p(self, 1, LBrace),
@@ -514,10 +514,10 @@ impl<'s> Lexer<'s> {
                 if is_id_start(ch) {
                     self.ident()
                 } else {
-                    self.err(format!("caractere inesperado {ch:?}"))
+                    self.err("Invalid or unexpected token")
                 }
             }
-            _ => self.err(format!("caractere inesperado {:?}", c as char)),
+            _ => self.err("Invalid or unexpected token"),
         }
     }
 
@@ -536,7 +536,7 @@ impl<'s> Lexer<'s> {
         let c = self.peek_byte();
         if c != b'\\' && c < 0x80 {
             if self.pos == start {
-                return self.err("identificador esperado");
+                return self.err("Invalid or unexpected token");
             }
             let name = self.atoms.intern(&self.src[start..self.pos]);
             return Ok(Tok::Ident {
@@ -551,7 +551,7 @@ impl<'s> Lexer<'s> {
             match self.peek_byte() {
                 b'\\' => {
                     if self.byte_at(self.pos + 1) != b'u' {
-                        return self.err("escape inválido em identificador");
+                        return self.err("Invalid Unicode escape sequence");
                     }
                     self.pos += 2;
                     let cp = self.unicode_escape_body()?;
@@ -564,7 +564,7 @@ impl<'s> Lexer<'s> {
                             }
                         })
                         .ok_or_else(|| {
-                            self.error_at(self.pos, "escape inválido em identificador")
+                            self.error_at(self.pos, "Invalid Unicode escape sequence")
                         })?;
                     s.push(ch);
                     escaped = true;
@@ -585,7 +585,7 @@ impl<'s> Lexer<'s> {
             }
         }
         if s.is_empty() {
-            return self.err("identificador esperado");
+            return self.err("Invalid or unexpected token");
         }
         Ok(Tok::Ident {
             name: self.atoms.intern(&s),
@@ -605,7 +605,7 @@ impl<'s> Lexer<'s> {
                 n += 1;
             }
             if n == 0 || self.peek_byte() != b'}' || v > 0x10ffff {
-                return self.err("escape \\u{...} inválido");
+                return self.err("Invalid Unicode escape sequence");
             }
             self.pos += 1;
             Ok(v)
@@ -614,7 +614,7 @@ impl<'s> Lexer<'s> {
             for _ in 0..4 {
                 let d = (self.peek_byte() as char)
                     .to_digit(16)
-                    .ok_or_else(|| self.error_at(self.pos, "escape \\u inválido"))?;
+                    .ok_or_else(|| self.error_at(self.pos, "Invalid Unicode escape sequence"))?;
                 v = v * 16 + d;
                 self.pos += 1;
             }
@@ -637,7 +637,7 @@ impl<'s> Lexer<'s> {
             self.pos += 2;
             let digits = self.digits(radix)?;
             if digits.is_empty() {
-                return self.err("número inválido");
+                return self.err("Invalid or unexpected token");
             }
             if self.peek_byte() == b'n' {
                 self.pos += 1;
@@ -679,7 +679,7 @@ impl<'s> Lexer<'s> {
             let d = self.digits(10)?;
             if d.is_empty() {
                 self.pos = save;
-                return self.err("expoente inválido");
+                return self.err("Invalid or unexpected token");
             }
             exp.push_str(&d);
             text.push_str(&exp);
@@ -701,7 +701,7 @@ impl<'s> Lexer<'s> {
         let _ = start;
         text.parse::<f64>()
             .map(Tok::Num)
-            .or_else(|_| self.err("número inválido"))
+            .or_else(|_| self.err("Invalid or unexpected token"))
     }
 
     /// Dígitos na base, aceitando `_` entre eles.
@@ -712,7 +712,7 @@ impl<'s> Lexer<'s> {
             let c = self.peek_byte();
             if c == b'_' {
                 if s.is_empty() || last_sep {
-                    return self.err("separador numérico inválido");
+                    return self.err("Numeric separators are not allowed here");
                 }
                 last_sep = true;
                 self.pos += 1;
@@ -727,7 +727,7 @@ impl<'s> Lexer<'s> {
             }
         }
         if last_sep {
-            return self.err("separador numérico inválido");
+            return self.err("Numeric separators are not allowed here");
         }
         Ok(s)
     }
@@ -735,7 +735,7 @@ impl<'s> Lexer<'s> {
     fn check_after_number(&self) -> LResult<()> {
         let c = self.peek_char();
         if c.is_some_and(|c| is_id_start(c) || c.is_ascii_digit() || c == '\\') {
-            return self.err("identificador logo depois de número");
+            return self.err("Invalid or unexpected token");
         }
         Ok(())
     }
@@ -750,7 +750,7 @@ impl<'s> Lexer<'s> {
         let mut seg = self.pos;
         loop {
             let Some(&c) = self.b.get(self.pos) else {
-                return Err(self.error_at(start, "string não fechada"));
+                return Err(self.error_at(start, "Invalid or unexpected token"));
             };
             if c == quote {
                 out.extend(self.src[seg..self.pos].encode_utf16());
@@ -764,11 +764,11 @@ impl<'s> Lexer<'s> {
                     match self.escape(&mut out, false)? {
                         Esc::Ok => {}
                         Esc::LegacyOctal => legacy_octal = true,
-                        Esc::Invalid => return self.err("escape inválido"),
+                        Esc::Invalid => return self.err("Invalid or unexpected token"),
                     }
                     seg = self.pos;
                 }
-                b'\n' | b'\r' => return Err(self.error_at(start, "string não fechada")),
+                b'\n' | b'\r' => return Err(self.error_at(start, "Invalid or unexpected token")),
                 _ => self.pos += 1,
             }
         }
@@ -782,7 +782,7 @@ impl<'s> Lexer<'s> {
     /// viram `Invalid` (o cooked fica indefinido).
     fn escape(&mut self, out: &mut Vec<u16>, template: bool) -> LResult<Esc> {
         let Some(ch) = self.peek_char() else {
-            return self.err("escape no fim do arquivo");
+            return self.err("Invalid or unexpected token");
         };
         self.pos += ch.len_utf8();
         let unit = |out: &mut Vec<u16>, u: u16| {
@@ -812,7 +812,7 @@ impl<'s> Lexer<'s> {
                         unit(out, (h * 16 + l) as u16)
                     }
                     _ if template => Ok(Esc::Invalid),
-                    _ => self.err("escape \\x inválido"),
+                    _ => self.err("Invalid hexadecimal escape sequence"),
                 }
             }
             'u' => {
@@ -875,7 +875,7 @@ impl<'s> Lexer<'s> {
         let mut seg = self.pos;
         loop {
             let Some(&c) = self.b.get(self.pos) else {
-                return Err(self.error_at(start, "template não fechado"));
+                return Err(self.error_at(start, "Unterminated template literal"));
             };
             match c {
                 b'`' => {
@@ -939,16 +939,18 @@ impl<'s> Lexer<'s> {
         let mut in_class = false;
         loop {
             let Some(&c) = self.b.get(self.pos) else {
-                return Err(self.error_at(self.start, "regex não fechada"));
+                return Err(self.error_at(self.start, "Invalid regular expression: missing /"));
             };
             if self.at_line_term() {
-                return Err(self.error_at(self.start, "regex não fechada"));
+                return Err(self.error_at(self.start, "Invalid regular expression: missing /"));
             }
             match c {
                 b'\\' => {
                     self.pos += 1;
                     if self.at_line_term() || self.pos >= self.b.len() {
-                        return Err(self.error_at(self.start, "regex não fechada"));
+                        return Err(
+                            self.error_at(self.start, "Invalid regular expression: missing /")
+                        );
                     }
                     let ch = self.peek_char().unwrap_or('\0');
                     self.pos += ch.len_utf8();
@@ -981,7 +983,7 @@ impl<'s> Lexer<'s> {
         let flags = &self.src[fstart..self.pos];
         for (i, f) in flags.char_indices() {
             if !"dgimsuyv".contains(f) || flags[..i].contains(f) {
-                return Err(self.error_at(fstart + i, format!("flag de regex inválida {f:?}")));
+                return Err(self.error_at(fstart + i, "Invalid regular expression flags"));
             }
         }
         self.tok = Tok::Regex {

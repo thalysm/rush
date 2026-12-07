@@ -106,7 +106,11 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, Error> {
         // Coleção: a primeira face, como fonte avulsa.
         Format::Collection => {
             let s = Sfnt::parse_index(data, 0)?;
-            let tables = s.tables.iter().map(|&(t, o, l)| (t, data[o..o + l].to_vec())).collect();
+            let tables = s
+                .tables
+                .iter()
+                .map(|&(t, o, l)| (t, data[o..o + l].to_vec()))
+                .collect();
             Ok(sfnt::build(s.flavor, tables))
         }
         Format::Unknown => Err(Error::Invalid("formato de fonte desconhecido")),

@@ -54,11 +54,36 @@ fn load_cases(dir: &Path) -> Vec<Case> {
     out
 }
 
+/// `$262.createRealm()` (do host do test262): `[global, evalScript]`.
+fn create_realm(rt: &mut Runtime, _: Value, _: &[Value]) -> Result<Value, Value> {
+    let Some((id, g)) = rt.create_realm() else {
+        return Err(rt.range_error("realms demais"));
+    };
+    let eval = rt.new_function_with_data("evalScript", eval_in_realm, 1, Value::Number(id as f64));
+    Ok(rt.new_array(&[Value::Object(g), eval]))
+}
+
+fn eval_in_realm(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = match rt.callee_data() {
+        Value::Number(n) => n as rush_js::RealmId,
+        _ => return Err(rt.type_error("evalScript sem realm")),
+    };
+    let src = match args.first() {
+        Some(v) => rt.to_rust_string(*v).map_err(|e| e.value)?,
+        None => String::new(),
+    };
+    rt.with_realm(id, |rt| rt.eval_script(&src, "evalScript"))
+        .map_err(|e| e.value)
+}
+
 fn run_case(harness: &str, c: &Case, stress: bool) -> Result<(), String> {
     let mut rt = Runtime::new();
     rt.set_gc_stress(stress);
     rt.set_timezone_offset(0);
     rt.set_console(|_, _| {});
+    let g = rt.global();
+    let f = rt.new_function("__createRealm", create_realm, 0);
+    rt.set(g, "__createRealm", f).map_err(|e| e.message)?;
     rt.eval_script(harness, "harness.js")
         .map_err(|e| format!("harness: {}: {}", e.name, e.message))?;
     let r = rt.eval_script(&c.src, &format!("{}/{}", c.area, c.name));

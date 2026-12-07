@@ -75,6 +75,16 @@ impl ShotOptions {
     }
 }
 
+/// Depuração: `RUSH_JS_INIT=<código>` roda antes dos scripts da página
+/// (no `--shot` e no renderer), para instrumentar APIs que o site usa.
+fn run_init_hook(web: &mut WebRuntime, page: &mut Page) {
+    if let Ok(src) = std::env::var("RUSH_JS_INIT") {
+        if let Err(e) = web.eval(page, &src) {
+            eprintln!("[js] init falhou: {e}");
+        }
+    }
+}
+
 /// Roda o JS da página até sossegar (rede parada, sem tarefas, timers só
 /// além do tempo de espera) ou estourar o teto. Devolve o relatório.
 pub fn run_for_shot(
@@ -96,6 +106,7 @@ pub fn run_for_shot(
             ..Options::default()
         },
     );
+    run_init_hook(&mut web, page);
     let mut skipped = 0.0;
     let mut layouts = 0u32;
     let mut layout_ms = 0.0;
@@ -286,6 +297,7 @@ impl PageJs {
             },
         );
         web.set_waker(waker);
+        run_init_hook(&mut web, page);
         PageJs {
             web,
             title: page.title.clone(),
@@ -294,6 +306,12 @@ impl PageJs {
             layout_cost: Duration::ZERO,
             profile: std::env::var_os("RUSH_PROFILE_RENDERER").is_some(),
         }
+    }
+
+    /// Fecha os players de mídia antes de descartar a página.
+    pub fn dispose_media(&mut self) -> Vec<(u32, MediaCmd)> {
+        self.web.dispose_all_media();
+        self.web.take_media_commands()
     }
 
     /// Roda tarefas, timers e (se `frame`) o quadro de animação, até ~8 ms
@@ -405,12 +423,7 @@ impl PageJs {
     }
 
     /// Aplica os arquivos selecionados no seletor nativo para `<input type="file">`.
-    pub fn apply_picked_files(
-        &mut self,
-        page: &mut Page,
-        id: u32,
-        files: Vec<PickedFileData>,
-    ) {
+    pub fn apply_picked_files(&mut self, page: &mut Page, id: u32, files: Vec<PickedFileData>) {
         self.web.apply_picked_files(page, id, files);
     }
 
@@ -437,6 +450,11 @@ impl PageJs {
             ended,
             error,
         );
+    }
+
+    /// Dimensão dos quadros de um `<video>` (o primeiro quadro decodificado).
+    pub fn set_video_size(&mut self, id: u32, w: u32, h: u32) {
+        self.web.set_video_size(id, w, h);
     }
 
     /// Sem tarefas nem rede pendentes (para a captura sem janela).

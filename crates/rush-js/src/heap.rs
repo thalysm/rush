@@ -566,6 +566,8 @@ pub(crate) struct Closure {
     this_val: Packed,
     new_target: Packed,
     pub(crate) ctor: CtorKind,
+    /// Realm onde a função foi criada.
+    pub(crate) realm: u16,
 }
 
 impl Closure {
@@ -576,6 +578,7 @@ impl Closure {
         ctor: CtorKind,
         this_val: Value,
         new_target: Value,
+        realm: u16,
     ) -> Closure {
         Closure {
             info,
@@ -585,6 +588,7 @@ impl Closure {
             this_val: Packed::new(this_val),
             new_target: Packed::new(new_target),
             ctor,
+            realm,
         }
     }
 
@@ -604,6 +608,8 @@ pub(crate) struct Native {
     pub(crate) ctor: bool,
     /// Dado livre do embutidor (ex.: o nó do DOM ligado à função).
     pub(crate) data: Value,
+    /// Realm onde a função foi criada.
+    pub(crate) realm: u16,
 }
 
 pub(crate) struct Bound {
@@ -671,6 +677,8 @@ pub(crate) struct SavedFrame {
     pub(crate) regs: Vec<Value>,
     /// Handlers de exceção ativos: (pc, sp relativo à base, ambiente).
     pub(crate) handlers: Vec<(usize, usize, Option<EnvRef>)>,
+    /// Realm em que o frame rodava (volta a ele na retomada).
+    pub(crate) realm: u16,
 }
 
 /// Pedido pendente de um gerador assíncrono.
@@ -983,7 +991,13 @@ impl ElemVec {
     pub(crate) fn to_vec_filled(&self) -> Vec<Value> {
         self.0
             .iter()
-            .map(|p| if p.is_empty() { Value::Undefined } else { p.get() })
+            .map(|p| {
+                if p.is_empty() {
+                    Value::Undefined
+                } else {
+                    p.get()
+                }
+            })
             .collect()
     }
 
@@ -1226,7 +1240,8 @@ impl Object {
         if cap >= n {
             return;
         }
-        let new_cap = if cap == 0 { n.max(2) } else { (cap * 2).max(n) }.min(MAX_SHAPE_PROPS as usize);
+        let new_cap =
+            if cap == 0 { n.max(2) } else { (cap * 2).max(n) }.min(MAX_SHAPE_PROPS as usize);
         let new_cap = new_cap.max(n);
         let mut v = std::mem::take(&mut self.slots).into_vec();
         v.reserve_exact(new_cap - cap);
@@ -1471,7 +1486,10 @@ impl Heap {
     pub(crate) fn alloc_object(&mut self, o: Object) -> ObjRef {
         self.debt += std::mem::size_of::<Object>() + o.ext_bytes() + o.kind_bytes();
         let i = self.objects.alloc(o);
-        assert!(i as usize <= MAX_OBJECTS, "rush-js: limite de objetos do heap");
+        assert!(
+            i as usize <= MAX_OBJECTS,
+            "rush-js: limite de objetos do heap"
+        );
         self.young_objs.push(i);
         ObjRef(i)
     }
@@ -2286,7 +2304,8 @@ impl Heap {
         self.bigints.sweep(|_, _| {}, false);
         let intern = &mut self.intern;
         let more = &mut self.intern_more;
-        self.strings.sweep(|i, c| unintern(intern, more, i, c), false);
+        self.strings
+            .sweep(|i, c| unintern(intern, more, i, c), false);
         if intern.capacity() > 1024 && intern.capacity() / 2 > intern.len() {
             intern.shrink_to_fit();
         }
@@ -2394,7 +2413,8 @@ impl Heap {
         }
         let intern = &mut self.intern;
         let more = &mut self.intern_more;
-        self.strings.sweep_list(&young, |i, c| unintern(intern, more, i, c), false);
+        self.strings
+            .sweep_list(&young, |i, c| unintern(intern, more, i, c), false);
         self.young_strs = young;
         self.clear_young();
         self.gc_count += 1;

@@ -597,7 +597,10 @@ fn focus_tab_cycling_and_active_element() {
 
     for expected in ["a1", "b1", "i1", "d_pos", "ce", "a1"] {
         web.key(&mut page, "Tab", "Tab", true, mods);
-        assert_eq!(eval(&mut page, &mut web, "document.activeElement.id"), expected);
+        assert_eq!(
+            eval(&mut page, &mut web, "document.activeElement.id"),
+            expected
+        );
     }
     web.key(&mut page, "Tab", "Tab", true, shift);
     assert_eq!(eval(&mut page, &mut web, "document.activeElement.id"), "ce");
@@ -628,43 +631,83 @@ fn text_input_editing_caret_and_clipboard() {
     let mods = rush_webapi::Modifiers::default();
     let ctrl = rush_webapi::Modifiers { ctrl: true, ..mods };
 
-    eval(&mut page, &mut web, "document.getElementById('inp').focus()");
+    eval(
+        &mut page,
+        &mut web,
+        "document.getElementById('inp').focus()",
+    );
     assert!(web.has_text_focus(&page));
 
     // Digitar, Backspace, ArrowLeft, Home, Delete, Ctrl+A, Ctrl+C, Paste, Ctrl+X
     web.key_with_text(&mut page, "!", "Digit1", "!", true, false, mods);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('inp').value"), "hi!");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('inp').value"),
+        "hi!"
+    );
     web.key(&mut page, "ArrowLeft", "ArrowLeft", true, mods);
     web.key(&mut page, "Backspace", "Backspace", true, mods);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('inp').value"), "h!");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('inp').value"),
+        "h!"
+    );
     web.key(&mut page, "Home", "Home", true, mods);
     web.key(&mut page, "Delete", "Delete", true, mods);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('inp').value"), "!");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('inp').value"),
+        "!"
+    );
 
     web.key(&mut page, "a", "KeyA", true, ctrl);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('inp').selectionStart"), "0");
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('inp').selectionEnd"), "1");
+    assert_eq!(
+        eval(
+            &mut page,
+            &mut web,
+            "document.getElementById('inp').selectionStart"
+        ),
+        "0"
+    );
+    assert_eq!(
+        eval(
+            &mut page,
+            &mut web,
+            "document.getElementById('inp').selectionEnd"
+        ),
+        "1"
+    );
     web.key(&mut page, "c", "KeyC", true, ctrl);
     assert_eq!(web.take_clipboard().as_deref(), Some("!"));
     web.paste(&mut page, "ok");
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('inp').value"), "ok");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('inp').value"),
+        "ok"
+    );
 
     // Blur dispara change
     eval(&mut page, &mut web, "document.getElementById('inp').blur()");
     assert!(eval(&mut page, &mut web, "events.join('|')").contains("change:ok"));
 
     // Password não copia para área de transferência, mas mantém valor no DOM
-    eval(&mut page, &mut web, "document.getElementById('pwd').focus()");
+    eval(
+        &mut page,
+        &mut web,
+        "document.getElementById('pwd').focus()",
+    );
     web.key(&mut page, "a", "KeyA", true, ctrl);
     web.key(&mut page, "c", "KeyC", true, ctrl);
     assert_eq!(web.take_clipboard(), None);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('pwd').value"), "sec");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('pwd').value"),
+        "sec"
+    );
 
     // Textarea insere quebra de linha com Enter
     eval(&mut page, &mut web, "document.getElementById('ta').focus()");
     web.key(&mut page, "Enter", "Enter", true, mods);
     web.key_with_text(&mut page, "b", "KeyB", "b", true, false, mods);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('ta').value"), "a\nb");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('ta').value"),
+        "a\nb"
+    );
 }
 
 #[test]
@@ -689,27 +732,53 @@ fn form_controls_checkbox_radio_range_select_and_label() {
 
     // Clicar no <label for="cb"> foca e alterna o checkbox
     web.click(&mut page, 10.0, 10.0, rush_webapi::Button::Left, mods);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('cb').checked"), "true");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('cb').checked"),
+        "true"
+    );
     assert_eq!(eval(&mut page, &mut web, "document.activeElement.id"), "cb");
 
     // Radio group mutual exclusion via Space
     eval(&mut page, &mut web, "document.getElementById('r1').focus()");
     web.key(&mut page, " ", "Space", true, mods);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('r1').checked"), "true");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('r1').checked"),
+        "true"
+    );
     eval(&mut page, &mut web, "document.getElementById('r2').focus()");
     web.key(&mut page, " ", "Space", true, mods);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('r1').checked"), "false");
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('r2').checked"), "true");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('r1').checked"),
+        "false"
+    );
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('r2').checked"),
+        "true"
+    );
 
     // Range keyboard step
-    eval(&mut page, &mut web, "document.getElementById('rng').focus()");
+    eval(
+        &mut page,
+        &mut web,
+        "document.getElementById('rng').focus()",
+    );
     web.key(&mut page, "ArrowRight", "ArrowRight", true, mods);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('rng').value"), "6");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('rng').value"),
+        "6"
+    );
 
     // Select keyboard cycling
-    eval(&mut page, &mut web, "document.getElementById('sel').focus()");
+    eval(
+        &mut page,
+        &mut web,
+        "document.getElementById('sel').focus()",
+    );
     web.key(&mut page, "ArrowDown", "ArrowDown", true, mods);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('sel').value"), "b");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('sel').value"),
+        "b"
+    );
 }
 
 #[test]
@@ -751,7 +820,11 @@ fn form_submission_get_post_and_prevent_default() {
     );
 
     // requestSubmit() no POST envia NavRequest::Post
-    eval(&mut page, &mut web, "document.getElementById('f_post').requestSubmit()");
+    eval(
+        &mut page,
+        &mut web,
+        "document.getElementById('f_post').requestSubmit()",
+    );
     let navs = web.take_nav_requests();
     assert_eq!(
         navs,
@@ -763,7 +836,11 @@ fn form_submission_get_post_and_prevent_default() {
     );
 
     // preventDefault() no evento submit cancela a navegação
-    eval(&mut page, &mut web, "document.getElementById('c_in').focus()");
+    eval(
+        &mut page,
+        &mut web,
+        "document.getElementById('c_in').focus()",
+    );
     web.key(&mut page, "Enter", "Enter", true, mods);
     assert_eq!(eval(&mut page, &mut web, "window.canceled"), "true");
     assert!(web.take_nav_requests().is_empty());
@@ -796,17 +873,34 @@ fn waapi_animate_progress_and_cancel() {
     );
     web.advance_clock(50.0);
     web.run_animation_frame(&mut page);
-    let mid: f64 = eval(&mut page, &mut web, "parseFloat(document.getElementById('box').style.opacity)")
-        .parse()
-        .unwrap();
-    assert!(mid > 0.1 && mid < 0.9, "progresso intermediário esperado, veio {mid}");
+    let mid: f64 = eval(
+        &mut page,
+        &mut web,
+        "parseFloat(document.getElementById('box').style.opacity)",
+    )
+    .parse()
+    .unwrap();
+    assert!(
+        mid > 0.1 && mid < 0.9,
+        "progresso intermediário esperado, veio {mid}"
+    );
     assert_eq!(eval(&mut page, &mut web, "window.anim2State"), "idle");
 
     web.advance_clock(60.0);
     web.run_animation_frame(&mut page);
     web.run_tasks(&mut page, std::time::Duration::from_millis(50));
-    assert_eq!(eval(&mut page, &mut web, "window.anim.playState"), "finished");
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('box').style.opacity"), "1");
+    assert_eq!(
+        eval(&mut page, &mut web, "window.anim.playState"),
+        "finished"
+    );
+    assert_eq!(
+        eval(
+            &mut page,
+            &mut web,
+            "document.getElementById('box').style.opacity"
+        ),
+        "1"
+    );
     assert_eq!(eval(&mut page, &mut web, "window.done"), "true");
     assert_eq!(eval(&mut page, &mut web, "window.aborted"), "true");
 }
@@ -842,7 +936,11 @@ fn element_from_point_and_elements_from_point() {
         "inner"
     );
     assert_eq!(
-        eval(&mut page, &mut web, "document.elementFromPoint(150, 150)?.id"),
+        eval(
+            &mut page,
+            &mut web,
+            "document.elementFromPoint(150, 150)?.id"
+        ),
         "outer"
     );
     assert_eq!(
@@ -887,7 +985,10 @@ fn intersection_observer_fires_on_scroll() {
     web.scrolled(&mut page, 0.0, 500.0);
     web.advance_clock(50.0);
     web.run_animation_frame(&mut page);
-    assert_eq!(eval(&mut page, &mut web, "window.seen.join(',')"), "false,true");
+    assert_eq!(
+        eval(&mut page, &mut web, "window.seen.join(',')"),
+        "false,true"
+    );
 }
 
 #[test]
@@ -897,7 +998,9 @@ fn window_open_requests_new_tab() {
     eval(&mut page, &mut web, "window.open('/other', '_blank')");
     assert_eq!(
         web.take_nav_requests(),
-        vec![rush_webapi::NavRequest::NewTab("https://exemplo.test/other".into())]
+        vec![rush_webapi::NavRequest::NewTab(
+            "https://exemplo.test/other".into()
+        )]
     );
 }
 
@@ -906,7 +1009,11 @@ fn script_cache_is_dropped_after_execution_and_gc() {
     let body = "window.ran_big = 42; /* ".to_string() + &"x".repeat(4096) + " */";
     let (mut page, mut web) = page_with(
         "<script src='/big.js'></script>",
-        &[("https://exemplo.test/big.js", "application/javascript", &body)],
+        &[(
+            "https://exemplo.test/big.js",
+            "application/javascript",
+            &body,
+        )],
     );
     settle(&mut page, &mut web);
     assert_eq!(eval(&mut page, &mut web, "window.ran_big"), "42");
@@ -920,9 +1027,18 @@ fn window_get_selection_syncs_and_clears() {
     let (mut page, mut web) = page_with("<body><p>Hello world</p></body>", &[]);
     settle(&mut page, &mut web);
 
-    assert_eq!(eval(&mut page, &mut web, "window.getSelection().toString()"), "");
-    assert_eq!(eval(&mut page, &mut web, "window.getSelection().rangeCount"), "0");
-    assert_eq!(eval(&mut page, &mut web, "window.getSelection().isCollapsed"), "true");
+    assert_eq!(
+        eval(&mut page, &mut web, "window.getSelection().toString()"),
+        ""
+    );
+    assert_eq!(
+        eval(&mut page, &mut web, "window.getSelection().rangeCount"),
+        "0"
+    );
+    assert_eq!(
+        eval(&mut page, &mut web, "window.getSelection().isCollapsed"),
+        "true"
+    );
 
     web.set_selection_text("Hello world".to_string());
     assert_eq!(
@@ -933,39 +1049,71 @@ fn window_get_selection_syncs_and_clears() {
         eval(&mut page, &mut web, "document.getSelection().toString()"),
         "Hello world"
     );
-    assert_eq!(eval(&mut page, &mut web, "window.getSelection().rangeCount"), "1");
-    assert_eq!(eval(&mut page, &mut web, "window.getSelection().isCollapsed"), "false");
-    assert_eq!(eval(&mut page, &mut web, "window.getSelection().type"), "Range");
+    assert_eq!(
+        eval(&mut page, &mut web, "window.getSelection().rangeCount"),
+        "1"
+    );
+    assert_eq!(
+        eval(&mut page, &mut web, "window.getSelection().isCollapsed"),
+        "false"
+    );
+    assert_eq!(
+        eval(&mut page, &mut web, "window.getSelection().type"),
+        "Range"
+    );
 
-    eval(&mut page, &mut web, "window.getSelection().removeAllRanges()");
+    eval(
+        &mut page,
+        &mut web,
+        "window.getSelection().removeAllRanges()",
+    );
     assert!(web.take_selection_cleared());
-    assert_eq!(eval(&mut page, &mut web, "window.getSelection().toString()"), "");
-    assert_eq!(eval(&mut page, &mut web, "window.getSelection().rangeCount"), "0");
+    assert_eq!(
+        eval(&mut page, &mut web, "window.getSelection().toString()"),
+        ""
+    );
+    assert_eq!(
+        eval(&mut page, &mut web, "window.getSelection().rangeCount"),
+        "0"
+    );
 
     web.set_selection_text("world".to_string());
     eval(&mut page, &mut web, "document.getSelection().empty()");
     assert!(web.take_selection_cleared());
-    assert_eq!(eval(&mut page, &mut web, "window.getSelection().toString()"), "");
+    assert_eq!(
+        eval(&mut page, &mut web, "window.getSelection().toString()"),
+        ""
+    );
 }
 
 #[test]
 fn html_media_element_playback_and_events() {
-    let (mut page, mut web) = page_with(
-        r#"<body><audio id="a" controls></audio></body>"#,
-        &[],
-    );
+    let (mut page, mut web) = page_with(r#"<body><audio id="a" controls></audio></body>"#, &[]);
     settle(&mut page, &mut web);
 
     assert_eq!(
-        eval(&mut page, &mut web, "document.getElementById('a').canPlayType('audio/wav')"),
+        eval(
+            &mut page,
+            &mut web,
+            "document.getElementById('a').canPlayType('audio/wav')"
+        ),
+        // Como o Chrome: sem `codecs`, WAV é "maybe".
+        "maybe"
+    );
+    assert_eq!(
+        eval(
+            &mut page,
+            &mut web,
+            "document.getElementById('a').canPlayType('audio/mpeg')"
+        ),
         "probably"
     );
     assert_eq!(
-        eval(&mut page, &mut web, "document.getElementById('a').canPlayType('audio/mpeg')"),
-        "probably"
-    );
-    assert_eq!(
-        eval(&mut page, &mut web, "document.getElementById('a').canPlayType('text/plain')"),
+        eval(
+            &mut page,
+            &mut web,
+            "document.getElementById('a').canPlayType('text/plain')"
+        ),
         ""
     );
 
@@ -1032,27 +1180,69 @@ fn html_media_element_interactive_controls_click() {
     settle(&mut page, &mut web);
     let _ = web.layout(&mut page, 400.0, 200.0, &DummyMeasurer);
 
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('a').paused"), "true");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('a').paused"),
+        "true"
+    );
     // Click Play button (left side of 300x40 bar).
-    web.click(&mut page, 18.0, 20.0, rush_webapi::Button::Left, rush_webapi::Modifiers::default());
+    web.click(
+        &mut page,
+        18.0,
+        20.0,
+        rush_webapi::Button::Left,
+        rush_webapi::Modifiers::default(),
+    );
     settle(&mut page, &mut web);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('a').paused"), "false");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('a').paused"),
+        "false"
+    );
 
     // Click Pause button (same left-side button).
-    web.click(&mut page, 18.0, 20.0, rush_webapi::Button::Left, rush_webapi::Modifiers::default());
+    web.click(
+        &mut page,
+        18.0,
+        20.0,
+        rush_webapi::Button::Left,
+        rush_webapi::Modifiers::default(),
+    );
     settle(&mut page, &mut web);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('a').paused"), "true");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('a').paused"),
+        "true"
+    );
 
     // Click Mute button (right side of 300x40 bar).
-    web.click(&mut page, 282.0, 20.0, rush_webapi::Button::Left, rush_webapi::Modifiers::default());
+    web.click(
+        &mut page,
+        282.0,
+        20.0,
+        rush_webapi::Button::Left,
+        rush_webapi::Modifiers::default(),
+    );
     settle(&mut page, &mut web);
-    assert_eq!(eval(&mut page, &mut web, "document.getElementById('a').muted"), "true");
+    assert_eq!(
+        eval(&mut page, &mut web, "document.getElementById('a').muted"),
+        "true"
+    );
 
     // Click scrub bar at midpoint.
     let lay = rush_layout::media_controls_layout(rush_gfx::Rect::new(0.0, 0.0, 300.0, 40.0), false);
     let mid_x = lay.track.x + lay.track.w * 0.5;
-    web.click(&mut page, mid_x, 20.0, rush_webapi::Button::Left, rush_webapi::Modifiers::default());
+    web.click(
+        &mut page,
+        mid_x,
+        20.0,
+        rush_webapi::Button::Left,
+        rush_webapi::Modifiers::default(),
+    );
     settle(&mut page, &mut web);
-    let ct: f64 = eval(&mut page, &mut web, "document.getElementById('a').currentTime").parse().unwrap();
+    let ct: f64 = eval(
+        &mut page,
+        &mut web,
+        "document.getElementById('a').currentTime",
+    )
+    .parse()
+    .unwrap();
     assert!((ct - 5.0).abs() < 0.5, "expected seek near 5.0s, got {ct}");
 }

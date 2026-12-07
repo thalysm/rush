@@ -348,6 +348,46 @@ pub struct GridCols {
     pub auto_repeat: bool,
 }
 
+/// `grid-template-areas`: retângulos nomeados, com linhas e colunas
+/// 0-based (fim exclusivo).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridAreas {
+    pub rows: u16,
+    pub cols: u16,
+    pub areas: Vec<GridArea>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridArea {
+    pub name: Arc<str>,
+    pub rows: (u16, u16),
+    pub cols: (u16, u16),
+}
+
+impl GridAreas {
+    /// Linha de grade (0-based) de um nome: `area` vale a linha de início
+    /// ou de fim da área (conforme `end`); `area-start`/`area-end` também.
+    pub fn line(&self, name: &str, rows: bool, end: bool) -> Option<u16> {
+        let (base, end) = if let Some(b) = name.strip_suffix("-start") {
+            (b, false)
+        } else if let Some(b) = name.strip_suffix("-end") {
+            (b, true)
+        } else {
+            (name, end)
+        };
+        let a = self.areas.iter().find(|a| &*a.name == base)?;
+        let (s, e) = if rows { a.rows } else { a.cols };
+        Some(if end { e } else { s })
+    }
+}
+
+/// Nomes usados em `grid-area`/`grid-row`/`grid-column`: [início, fim].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridNames {
+    pub row: [Option<Arc<str>>; 2],
+    pub col: [Option<Arc<str>>; 2],
+}
+
 /// `grid-column`: início (1-based, negativo conta do fim, 0 = auto) e span.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GridPlace {
@@ -492,8 +532,13 @@ pub struct ComputedStyle {
     pub flex_basis: Len,
     pub order: i32,
     pub grid_cols: Option<Arc<GridCols>>,
+    /// `grid-template-rows` (mesmas trilhas que as colunas).
+    pub grid_rows: Option<Arc<GridCols>>,
+    pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_col: GridPlace,
     pub grid_row: GridPlace,
+    /// Nomes de área/linha no lugar dos números de `grid_col`/`grid_row`.
+    pub grid_names: Option<Arc<GridNames>>,
     /// `animation-*` com os `@keyframes` já resolvidos (ver `anim`).
     pub animation: Option<Arc<crate::anim::Animations>>,
     /// `transition-*` (ver `anim`).
@@ -615,6 +660,9 @@ impl ComputedStyle {
             flex_basis: Len::Auto,
             order: 0,
             grid_cols: None,
+            grid_rows: None,
+            grid_areas: None,
+            grid_names: None,
             grid_col: GridPlace::default(),
             grid_row: GridPlace::default(),
             animation: None,

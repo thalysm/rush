@@ -16,3 +16,4 @@ rush-layout.workspace = true
 rush-gfx.workspace = true
 rush-engine.workspace = true
 rush-canvas.workspace = true
+rush-media.workspace = true

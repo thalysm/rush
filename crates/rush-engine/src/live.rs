@@ -855,10 +855,10 @@ impl Live {
             if !sc.rect.contains(doc_x, doc_y) {
                 continue;
             }
-            let can_y = (dy > 0.0 && sc.scroll[1] < sc.max[1] - 0.5)
-                || (dy < 0.0 && sc.scroll[1] > 0.5);
-            let can_x = (dx > 0.0 && sc.scroll[0] < sc.max[0] - 0.5)
-                || (dx < 0.0 && sc.scroll[0] > 0.5);
+            let can_y =
+                (dy > 0.0 && sc.scroll[1] < sc.max[1] - 0.5) || (dy < 0.0 && sc.scroll[1] > 0.5);
+            let can_x =
+                (dx > 0.0 && sc.scroll[0] < sc.max[0] - 0.5) || (dx < 0.0 && sc.scroll[0] > 0.5);
             if can_x || can_y || sc.overscroll_contain[1] {
                 let nx = (sc.scroll[0] + dx).clamp(0.0, sc.max[0]);
                 let ny = (sc.scroll[1] + dy).clamp(0.0, sc.max[1]);
@@ -881,15 +881,24 @@ impl Live {
         let scrolls = self.tree.scrolls.clone();
         for sb in sticky {
             let (sx, sy) = rush_layout::sticky_offset(&sb, view, &scrolls);
-            let old = self.sticky_offsets.get(&sb.node).copied().unwrap_or((0.0, 0.0));
-            if (sx - old.0).abs() <= 0.25 && (sy - old.1).abs() <= 0.25 && !self.sticky_offsets.is_empty() {
+            let old = self
+                .sticky_offsets
+                .get(&sb.node)
+                .copied()
+                .unwrap_or((0.0, 0.0));
+            if (sx - old.0).abs() <= 0.25
+                && (sy - old.1).abs() <= 0.25
+                && !self.sticky_offsets.is_empty()
+            {
                 continue;
             }
             let owner = sb.node.0 + 1;
             let base_tf = self
                 .state
                 .get(&sb.node)
-                .and_then(|_| self.shown(sb.node, self.state.get(&sb.node).map_or(0.0, |s| s.patched)))
+                .and_then(|_| {
+                    self.shown(sb.node, self.state.get(&sb.node).map_or(0.0, |s| s.patched))
+                })
                 .filter(|s| s.has_transform())
                 .map(|s| {
                     let a = self.anchors.get(&sb.node).map_or(sb.rect, |a| a.rect);
@@ -1104,7 +1113,12 @@ impl Live {
                 || !vals.is_empty()
                 || color_trans
                 || containers.contains(&n);
-            if !needs_anchor && !wants_colors && !wants_shadow && vals.is_empty() && !self.track_boxes {
+            if !needs_anchor
+                && !wants_colors
+                && !wants_shadow
+                && vals.is_empty()
+                && !self.track_boxes
+            {
                 continue;
             }
             let Some(s) = ls.get_mut(n) else { continue };
@@ -2045,7 +2059,10 @@ mod tests {
         let up = l
             .hover_at(&p, Some((pt, pt)), &Mono, 10.0)
             .expect("hover atualiza");
-        assert!(!up.full, "box-shadow no hover deve remendar sem refazer layout");
+        assert!(
+            !up.full,
+            "box-shadow no hover deve remendar sem refazer layout"
+        );
         assert!(!up.page.is_empty(), "área da sombra entra no dano");
         assert_eq!(l.stats.layouts, 1, "apenas o layout inicial");
     }

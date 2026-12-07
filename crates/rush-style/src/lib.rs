@@ -18,11 +18,9 @@ use std::sync::{Arc, OnceLock};
 pub use apply::LenCtx;
 pub use computed::*;
 pub use ext::*;
-pub use rush_css::PseudoElement;
 pub use pseudo::{materialize_pseudos, PSEUDO_TAG};
-pub use units::{
-    font_units, has_missing_fonts, measure_missing_fonts, set_font_units, FontUnits,
-};
+pub use rush_css::PseudoElement;
+pub use units::{font_units, has_missing_fonts, measure_missing_fonts, set_font_units, FontUnits};
 
 use rush_css::{
     parse_declarations, parse_stylesheet, AttrOp, AttrSelector, Combinator, Compound, Declaration,
@@ -582,9 +580,7 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
         }
         Pseudo::Has(list) => list.iter().any(|(comb, s)| has_match(doc, *comb, s, id)),
         Pseudo::Focus => is_focused(id),
-        Pseudo::FocusVisible => {
-            is_focused(id) && (FOCUS.with(|f| f.get().1) || text_field(el))
-        }
+        Pseudo::FocusVisible => is_focused(id) && (FOCUS.with(|f| f.get().1) || text_field(el)),
         Pseudo::FocusWithin => focused().is_some_and(|f| {
             let mut cur = Some(f);
             while let Some(x) = cur {
@@ -600,9 +596,7 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
             "option" => el.attr("selected").is_some(),
             _ => false,
         },
-        Pseudo::Disabled(want) => {
-            form_control(&el.tag) && (el.attr("disabled").is_some() == *want)
-        }
+        Pseudo::Disabled(want) => form_control(&el.tag) && (el.attr("disabled").is_some() == *want),
         Pseudo::PlaceholderShown => {
             matches!(&*el.tag, "input" | "textarea")
                 && el.attr("placeholder").is_some()
@@ -614,7 +608,8 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
                 && (el.attr("required").is_some() == *want)
         }
         Pseudo::ReadOnly(want) => {
-            let editable = text_field(el) && el.attr("readonly").is_none() && el.attr("disabled").is_none();
+            let editable =
+                text_field(el) && el.attr("readonly").is_none() && el.attr("disabled").is_none();
             editable != *want
         }
         Pseudo::Always => true,
@@ -720,35 +715,67 @@ impl VarScope {
 
 /// Substitui `var(--x, fallback)` recursivamente. `None` = valor inválido.
 fn substitute(vals: &[Value], vars: &Vars, depth: u8) -> Option<Vec<Value>> {
-    if depth > 8 {
-        return None;
+    substitute_in(vals, vars, depth, &mut Vec::new()).ok()
+}
+
+/// Erro de substituição: `Err(None)` é valor inválido; `Err(Some(n))` é um
+/// ciclo que começa na variável `n` (sobe até o `var(n)` que o abriu).
+type SubstResult = Result<Vec<Value>, Option<Box<str>>>;
+
+fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>>) -> SubstResult {
+    if depth > 16 {
+        return Err(None);
     }
     let mut out = Vec::with_capacity(vals.len());
     for v in vals {
         match v {
             Value::Func(name, args) if &**name == "var" => {
                 let Some(Value::Ident(var)) = args.first() else {
-                    return None;
+                    return Err(None);
                 };
+                // Variável que depende de si mesma (`--x: var(--x, 1rem)`,
+                // como na Wikipédia): o ciclo a deixa inválida.
+                if open.iter().any(|n| **n == **var) {
+                    return Err(Some(var.clone()));
+                }
                 // `--x: initial` é o valor "garantidamente inválido": vale o
                 // fallback (o Tailwind v4 zera assim `--tw-blur` e afins).
                 let val = vars.get(var).filter(
                     |v| !matches!(&v[..], [Value::Ident(k)] if k.eq_ignore_ascii_case("initial")),
                 );
-                if let Some(val) = val {
-                    out.extend(substitute(val, vars, depth + 1)?);
-                } else {
-                    let comma = args.iter().position(|a| *a == Value::Comma)?;
-                    out.extend(substitute(&args[comma + 1..], vars, depth + 1)?);
+                let got = match val {
+                    Some(val) => {
+                        open.push(var.clone());
+                        let r = substitute_in(val, vars, depth + 1, open);
+                        open.pop();
+                        match r {
+                            Ok(x) => Some(x),
+                            // O ciclo começa aqui: esta variável é inválida
+                            // e vale o fallback deste `var()`.
+                            Err(Some(n)) if *n == **var => None,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    None => None,
+                };
+                match got {
+                    Some(x) => out.extend(x),
+                    None => {
+                        let comma = args.iter().position(|a| *a == Value::Comma).ok_or(None)?;
+                        out.extend(substitute_in(&args[comma + 1..], vars, depth + 1, open)?);
+                    }
                 }
             }
             Value::Func(name, args) if has_var(args) => {
-                out.push(Value::Func(name.clone(), substitute(args, vars, depth)?));
+                out.push(Value::Func(
+                    name.clone(),
+                    substitute_in(args, vars, depth, open)?,
+                ));
             }
             other => out.push(other.clone()),
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 fn has_var(vals: &[Value]) -> bool {
@@ -1025,7 +1052,8 @@ impl<'a> Cascade<'a> {
             .iter()
             .chain(&inline)
             .any(|d| d.name.starts_with("--"));
-        let same = !local_vars && !parent_vars.sticky && from.raw.is_some_and(|pr| **pr == raw_vars);
+        let same =
+            !local_vars && !parent_vars.sticky && from.raw.is_some_and(|pr| **pr == raw_vars);
         // Registradas sem herança que o pai mudou: voltam ao inicial aqui.
         let resets: Vec<Declaration> = if parent_vars.sticky && !same {
             self.non_inherited
@@ -1775,6 +1803,23 @@ mod tests {
     }
 
     #[test]
+    fn cyclic_custom_property_uses_fallback() {
+        // Wikipédia (Vector 2022): `.vector-icon` redefine a variável com
+        // ela mesma; o ciclo a invalida e `width` usa o fallback (1rem).
+        let (doc, st) = styles_for(
+            r#"<i id=a class=icon></i><i id=b class=two></i>"#,
+            ":root { --font-size-medium: 14px }
+             .icon { --font-size-medium: var(--font-size-medium, 1rem);
+                     width: calc(var(--font-size-medium, 1rem) + 4px) }
+             .two { --p: var(--q); --q: var(--p); width: var(--p, 7px); height: var(--q) }",
+        );
+        assert_eq!(st.get(by_id(&doc, "a")).unwrap().width, Len::Px(20.0));
+        let b = st.get(by_id(&doc, "b")).unwrap();
+        assert_eq!(b.width, Len::Px(7.0));
+        assert_eq!(b.height, Len::Auto);
+    }
+
+    #[test]
     fn media_queries_follow_viewport() {
         let (doc, st) = styles_for(
             r#"<p id=a>x</p>"#,
@@ -1878,7 +1923,11 @@ mod tests {
             i.pseudo(PseudoElement::Placeholder).unwrap().color,
             Color::rgb(0, 128, 0)
         );
-        assert_ne!(a.color, Color::rgb(255, 0, 0), "o ::before não vaza no dono");
+        assert_ne!(
+            a.color,
+            Color::rgb(255, 0, 0),
+            "o ::before não vaza no dono"
+        );
         let (gen, gst) = materialize_pseudos(&doc, &st).unwrap();
         let texts: Vec<String> = gen
             .descendants(NodeId::ROOT)
@@ -1978,7 +2027,11 @@ mod tests {
         // Fonte sem medida: valores de reserva, e ela fica anotada.
         assert_eq!(a.width, Len::Px(4.0 * 10.0 * fb.ch));
         assert_eq!(a.height, Len::Px(2.0 * 10.0 * fb.ex));
-        assert_eq!(a.margin[LEFT], Len::Px(30.0), "lh: altura de linha do elemento");
+        assert_eq!(
+            a.margin[LEFT],
+            Len::Px(30.0),
+            "lh: altura de linha do elemento"
+        );
         assert_eq!(a.margin[RIGHT], Len::Px(40.0), "rlh: da raiz");
         assert!(has_missing_fonts());
         // Com a fonte medida, a cascata seguinte usa as proporções reais.

@@ -65,6 +65,12 @@ impl Isolation {
 /// O que um renderer manda para quem o usa (janela ou modo sem janela).
 pub enum HostEvent {
     Msg(ToBrowser),
+    /// Quadro de vídeo decodificado neste processo (o navegador), para a
+    /// janela compor direto, sem passar pelo renderer.
+    VideoFrame {
+        media: u32,
+        image: Arc<rush_gfx::Image>,
+    },
     /// O processo acabou (queda, travamento, mensagem inválida).
     Gone(String),
 }
@@ -554,11 +560,7 @@ fn spawn_reader(
                         open_ws(&shared, &loader, id, url, protocols);
                     }
                     ToBrowser::WsSend { id, binary, data } => {
-                        let handle = shared
-                            .sockets
-                            .lock()
-                            .ok()
-                            .and_then(|s| s.get(&id).cloned());
+                        let handle = shared.sockets.lock().ok().and_then(|s| s.get(&id).cloned());
                         if let Some(h) = handle {
                             if binary {
                                 h.send_binary(&data);
@@ -568,11 +570,7 @@ fn spawn_reader(
                         }
                     }
                     ToBrowser::WsClose { id, code, reason } => {
-                        let handle = shared
-                            .sockets
-                            .lock()
-                            .ok()
-                            .and_then(|s| s.get(&id).cloned());
+                        let handle = shared.sockets.lock().ok().and_then(|s| s.get(&id).cloned());
                         if let Some(h) = handle {
                             h.close(code, &reason);
                         }
@@ -619,8 +617,14 @@ fn spawn_reader(
                         let sh = Arc::clone(&shared);
                         let l: Arc<dyn rush_engine::ResourceLoader> =
                             Arc::clone(&loader) as Arc<dyn rush_engine::ResourceLoader>;
-                        media.handle_command(id, cmd, &l, &move |msg| {
-                            sh.send(&msg);
+                        let fwd = Arc::new(Mutex::new(FrameForward::default()));
+                        media.handle_command(id, cmd, &l, &move |msg| match msg {
+                            ToRenderer::MediaFrame { id, w, h, rgba } => {
+                                forward_video_frame(&sh, &fwd, id, w, h, rgba);
+                            }
+                            m => {
+                                sh.send(&m);
+                            }
                         });
                     }
                     m => (shared.sink)(shared.id, HostEvent::Msg(m)),
@@ -1111,9 +1115,10 @@ pub fn parse_content_disposition_attachment(value: &str) -> Option<Option<String
 /// detectando respostas `Content-Disposition: attachment` para download.
 pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFetch, String> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        let mut res =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader.request(&Request::get(url))))
-                .unwrap_or_else(|_| Err("falha interna da rede".into()))?;
+        let mut res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loader.request(&Request::get(url))
+        }))
+        .unwrap_or_else(|_| Err("falha interna da rede".into()))?;
         let attachment = res
             .headers
             .iter()
@@ -1227,5 +1232,61 @@ mod tests {
         assert_eq!(site_of("http://127.0.0.1:8080/"), "http://127.0.0.1");
         assert_eq!(site_of("about:home"), "about:");
         assert_eq!(site_of("file:///C:/a.html"), "file:");
+    }
+}
+
+/// Quadros de vídeo que ainda vão ao renderer: o primeiro, os de tamanho
+/// novo e um a cada [`RENDERER_FRAME_EVERY`] (para `drawImage(video)` e
+/// capturas). A janela recebe todos.
+#[derive(Default)]
+struct FrameForward {
+    last: Option<(u32, u32, Instant)>,
+}
+
+const RENDERER_FRAME_EVERY: Duration = Duration::from_millis(500);
+
+fn forward_video_frame(
+    sh: &Shared,
+    fwd: &Mutex<FrameForward>,
+    id: u32,
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+) {
+    if rgba.len() < w as usize * h as usize * 4 {
+        return;
+    }
+    // Quadros de vídeo são opacos: empacota direto.
+    let px: Vec<u32> = rgba
+        .chunks_exact(4)
+        .map(|c| 0xff00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
+        .collect();
+    (sh.sink)(
+        sh.id,
+        HostEvent::VideoFrame {
+            media: id,
+            image: Arc::new(rush_gfx::Image {
+                width: w,
+                height: h,
+                px,
+            }),
+        },
+    );
+    let now = Instant::now();
+    let send = {
+        let mut f = fwd.lock().unwrap_or_else(|e| e.into_inner());
+        let due = match f.last {
+            None => true,
+            Some((lw, lh, t)) => {
+                (lw, lh) != (w, h) || now.duration_since(t) >= RENDERER_FRAME_EVERY
+            }
+        };
+        if due {
+            f.last = Some((w, h, now));
+        }
+        due
+    };
+    if send {
+        sh.send(&ToRenderer::MediaFrame { id, w, h, rgba });
     }
 }

@@ -106,11 +106,43 @@ fn custom_elements_and_rendered_shadow_dom_with_slot() {
 }
 
 #[test]
+fn isconnected_on_detached_wrapper_does_not_throw() {
+    let loader = Arc::new(FakeLoader {
+        pages: HashMap::new(),
+    });
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body><div id='a'></div></body>",
+        loader.as_ref(),
+    );
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    web.eval(
+        &mut page,
+        r#"
+        // React pergunta isConnected em cada inserção. Um wrapper sem host
+        // data (coletado ou de outro contexto) não pode lançar aqui.
+        const fake = Object.create(Node.prototype);
+        let threw = false, value;
+        try { value = fake.isConnected; } catch (e) { threw = true; }
+        window.result = [threw, value, document.getElementById('a').isConnected].join('|');
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        web.eval(&mut page, "window.result").unwrap(),
+        "false|false|true"
+    );
+}
+
+#[test]
 fn video_poster_and_iframe_srcdoc_and_src_render() {
     let mut pages: HashMap<String, (&'static str, &'static [u8])> = HashMap::new();
     pages.insert(
         "https://ex.test/sub.html".into(),
-        ("text/html", b"<body style='margin:0;background:#00ff00'><p>IFRAME_SRC</p></body>"),
+        (
+            "text/html",
+            b"<body style='margin:0;background:#00ff00'><p>IFRAME_SRC</p></body>",
+        ),
     );
     let loader = Arc::new(FakeLoader { pages });
     let mut page = Page::from_html(
@@ -131,7 +163,10 @@ fn video_poster_and_iframe_srcdoc_and_src_render() {
         },
     );
     let reqs = page.image_requests(loader.as_ref());
-    assert!(reqs.is_empty(), "poster já em cache não deve repedir: {reqs:?}");
+    assert!(
+        reqs.is_empty(),
+        "poster já em cache não deve repedir: {reqs:?}"
+    );
     page.fetch_images(loader.as_ref(), None);
 
     let tree = page.layout(400.0, 200.0, &DummyM);
@@ -158,10 +193,17 @@ fn web_worker_runs_blob_and_external_scripts() {
     let mut pages: HashMap<String, (&'static str, &'static [u8])> = HashMap::new();
     pages.insert(
         "https://ex.test/w.js".into(),
-        ("application/javascript", b"onmessage = function(e) { postMessage({ doubled: e.data * 2 }); };"),
+        (
+            "application/javascript",
+            b"onmessage = function(e) { postMessage({ doubled: e.data * 2 }); };",
+        ),
     );
     let loader = Arc::new(FakeLoader { pages });
-    let mut page = Page::from_html("https://ex.test/index.html", "<body></body>", loader.as_ref());
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body></body>",
+        loader.as_ref(),
+    );
     let mut web = WebRuntime::new(&mut page, loader, Options::default());
     web.eval(
         &mut page,
@@ -187,7 +229,9 @@ fn web_worker_runs_blob_and_external_scripts() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let out = web.eval(&mut page, "window.out.slice().sort().join('|')").unwrap();
+    let out = web
+        .eval(&mut page, "window.out.slice().sort().join('|')")
+        .unwrap();
     assert_eq!(out, "n:42|pong:ping");
 }
 
@@ -234,9 +278,15 @@ fn post_message_opener_and_iframe() {
     web.run_tasks(&mut page, Duration::from_millis(50));
 
     let log = web.eval(&mut page, "window.log.join('|')").unwrap();
-    assert!(log.contains("win:https://child.test:{\"reply\":42}"), "{log}");
+    assert!(
+        log.contains("win:https://child.test:{\"reply\":42}"),
+        "{log}"
+    );
     assert!(log.contains("iframe:frame"), "{log}");
-    assert!(log.contains("win:https://ex.test:{\"back\":\"parent\"}"), "{log}");
+    assert!(
+        log.contains("win:https://ex.test:{\"back\":\"parent\"}"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -309,4 +359,124 @@ fn input_file_picked_populates_files_fakepath_change_and_formdata() {
         }
         other => panic!("esperava NavRequest::Post, veio {other:?}"),
     }
+}
+
+fn page_runtime(html: &str) -> (Page, WebRuntime) {
+    let loader = Arc::new(FakeLoader {
+        pages: HashMap::new(),
+    });
+    let mut page = Page::from_html("https://ex.test/index.html", html, loader.as_ref());
+    let web = WebRuntime::new(&mut page, loader, Options::default());
+    (page, web)
+}
+
+/// Roda `checks` (expressões JS que devem dar `true`) e diz quais falharam.
+fn failing(web: &mut WebRuntime, page: &mut Page, checks: &[&str]) -> Vec<String> {
+    checks
+        .iter()
+        .filter_map(|c| {
+            let r = web.eval(page, &format!("String(!!({c}))"));
+            (r.as_deref() != Ok("true")).then(|| format!("{c} → {r:?}"))
+        })
+        .collect()
+}
+
+#[test]
+fn same_origin_iframe_has_its_own_realm() {
+    let (mut page, mut web) = page_runtime("<body><p>x</p></body>");
+    web.eval(
+        &mut page,
+        r#"
+        window.f = document.createElement('iframe');
+        window.detached = f.contentWindow;
+        document.body.appendChild(f);
+        window.w = f.contentWindow;
+        window.pageGlobal = 1;
+        "#,
+    )
+    .unwrap();
+    let bad = failing(
+        &mut web,
+        &mut page,
+        &[
+            "detached === null",
+            "typeof w.String === 'function'",
+            "w.Array !== Array && w.Object !== Object",
+            "f.contentWindow === w && w.window === w && w.self === w",
+            "w.parent === window && w.frameElement === f",
+            "w.document.defaultView === w",
+            "Array.isArray(w.eval('[1]')) && !(w.eval('[1]') instanceof Array)",
+            "w.eval('[1]') instanceof w.Array",
+            "w.Function('return this')() === w",
+            "!('pageGlobal' in w)",
+            "typeof w.setTimeout === 'function' && typeof w.HTMLElement === 'function'",
+            "Object.getPrototypeOf([]) === Array.prototype",
+        ],
+    );
+    assert!(bad.is_empty(), "falhas: {bad:#?}");
+}
+
+#[test]
+fn xpath_evaluate() {
+    let (mut page, mut web) = page_runtime(
+        "<body><div id='a'><p>um</p><p class='y'>dois <b>três</b></p><span title='t1'>s</span></div>\
+         <ul><li>1</li><li>2</li><li>3</li></ul></body>",
+    );
+    let bad = failing(
+        &mut web,
+        &mut page,
+        &[
+            "document.evaluate('count(//p)', document, null, 1, null).numberValue === 2",
+            "document.evaluate('string(//p[2])', document, null, 2, null).stringValue === 'dois três'",
+            "document.evaluate('//span/@title', document, null, 2, null).stringValue === 't1'",
+            "document.evaluate('//li[last()]', document, null, 9, null).singleNodeValue.textContent === '3'",
+            "document.evaluate('//li', document, null, 7, null).snapshotLength === 3",
+            "document.evaluate('//li[3]/preceding-sibling::li[1]', document, null, 9, null).singleNodeValue.textContent === '2'",
+            "document.evaluate('//li[3] | //li[1]', document, null, 7, null).snapshotItem(0).textContent === '1'",
+            "document.evaluate('count(//LI)', document, null, 1, null).numberValue === 3",
+            "document.evaluate('(1 + 2) * 3 div 2 mod 4', document, null, 1, null).numberValue === 0.5",
+            "document.evaluate('./p', document.getElementById('a'), null, 7, null).snapshotLength === 2",
+            "new XPathEvaluator().evaluate('count(//li)', document, null, 1, null).numberValue === 3",
+            "(function () { try { document.evaluate('//li[', document, null, 0, null); } catch (e) { return e.name === 'SyntaxError'; } })()",
+            "(function () { try { document.evaluate('1', document, null, 0, null).singleNodeValue; } catch (e) { return e instanceof TypeError; } })()",
+        ],
+    );
+    assert!(bad.is_empty(), "falhas: {bad:#?}");
+}
+
+#[test]
+fn navigator_and_window_interfaces() {
+    let (mut page, mut web) = page_runtime("<body></body>");
+    let bad = failing(
+        &mut web,
+        &mut page,
+        &[
+            "navigator instanceof Navigator",
+            "Object.getOwnPropertyNames(navigator).length === 0",
+            "Object.prototype.toString.call(navigator) === '[object Navigator]'",
+            "navigator.userAgent.indexOf('Rush/') > 0",
+            "(function () { try { Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get.call({}); } catch (e) { return e instanceof TypeError; } })()",
+            "navigator.plugins instanceof PluginArray && navigator.plugins.length === 0",
+            "navigator.mimeTypes instanceof MimeTypeArray && navigator.mimeTypes.length === 0",
+            "navigator.userActivation instanceof UserActivation && !navigator.userActivation.hasBeenActive",
+            "navigator.permissions instanceof Permissions",
+            "menubar instanceof BarProp && toolbar.visible === true",
+            "performance.timing instanceof PerformanceTiming && performance.timing.navigationStart > 0",
+            "performance.getEntriesByType('navigation')[0] instanceof PerformanceNavigationTiming",
+            "typeof performance.getEntriesByType('navigation')[0].responseStart === 'number'",
+            "performance.navigation.type === PerformanceNavigation.TYPE_NAVIGATE",
+            "WebKitCSSMatrix === DOMMatrix",
+        ],
+    );
+    assert!(bad.is_empty(), "falhas: {bad:#?}");
+    web.eval(
+        &mut page,
+        "window.perm = ''; navigator.permissions.query({ name: 'geolocation' }).then(function (s) { perm = s.state + ':' + s.name + ':' + (s instanceof PermissionStatus); }); \
+         navigator.permissions.query({ name: 'bogus' }).catch(function (e) { perm += ':' + e.name; });",
+    )
+    .unwrap();
+    assert_eq!(
+        web.eval(&mut page, "perm").unwrap(),
+        "prompt:geolocation:true:TypeError"
+    );
 }

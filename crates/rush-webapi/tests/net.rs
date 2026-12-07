@@ -311,3 +311,34 @@ fn document_cookie_uses_loader_jar() {
     assert_eq!(r, "a=1; b=2");
     assert_eq!(loader.jar.lock().unwrap().len(), 2);
 }
+
+/// O `fetch` usa os campos internos do `Request`, não as propriedades
+/// públicas: o YouTube sobrescreve `url`/`method`/`mode` com getters num
+/// `Request` de `data:` para testar se o `fetch` é nativo, e espera de volta
+/// o JSON da URL `data:` (sem nenhum pedido de rede).
+#[test]
+fn fetch_ignores_overridden_request_getters() {
+    let (mut page, mut web, l) = page();
+    eval(
+        &mut page,
+        &mut web,
+        r#"globalThis.out = 'pendente';
+        var w = new Request('data:application/json;base64,' + btoa('{"ok":42}'));
+        Object.defineProperty(w, 'url', { get() { return 'https://exemplo.test/echo'; } });
+        Object.defineProperty(w, 'method', { get() { return 'POST'; } });
+        Object.defineProperty(w, 'mode', { get() { return 'same-origin'; } });
+        Object.defineProperty(w, 'body', { get() { return new ReadableStream(); } });
+        fetch(w).then(r => r.json()).then(j => { out = 'ok=' + j.ok; }, e => { out = 'erro ' + e; });"#,
+    );
+    settle(&mut page, &mut web);
+    assert_eq!(eval(&mut page, &mut web, "out"), "ok=42");
+    assert!(seen(&l, "/echo").is_empty(), "não deve ir à rede");
+    assert_eq!(
+        eval(
+            &mut page,
+            &mut web,
+            "[Request, Response, Headers].map(c => Object.prototype.toString.call(c === Request ? new c('/x') : new c())).join()"
+        ),
+        "[object Request],[object Response],[object Headers]"
+    );
+}

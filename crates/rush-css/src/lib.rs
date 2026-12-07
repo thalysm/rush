@@ -1076,7 +1076,10 @@ fn property_rule(prelude: &[Token], body: &[Token]) -> Option<PropertyRule> {
 /// `(propriedade: valor)` e `selector()`. Respondemos como o Chrome, menos
 /// onde o motor não tem o recurso (assim a página usa o plano B dela).
 fn supports(prelude: &[Token]) -> bool {
-    let t: Vec<&Token> = prelude.iter().filter(|t| **t != Token::Whitespace).collect();
+    let t: Vec<&Token> = prelude
+        .iter()
+        .filter(|t| **t != Token::Whitespace)
+        .collect();
     let mut i = 0;
     supports_cond(&t, &mut i).unwrap_or(false)
 }

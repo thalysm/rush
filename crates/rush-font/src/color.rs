@@ -29,8 +29,7 @@ impl ColorFont {
             return None;
         }
         let start_idx = be16(&cpal, 12)? as usize;
-        if start_idx + n_entries > n_records || rec_off + (start_idx + n_entries) * 4 > cpal.len()
-        {
+        if start_idx + n_entries > n_records || rec_off + (start_idx + n_entries) * 4 > cpal.len() {
             return None;
         }
         let mut palette = Vec::with_capacity(n_entries);
@@ -61,7 +60,10 @@ impl ColorFont {
             let g = be16(&self.colr, at)?;
             match g.cmp(&glyph) {
                 std::cmp::Ordering::Equal => {
-                    found = Some((be16(&self.colr, at + 2)? as usize, be16(&self.colr, at + 4)? as usize));
+                    found = Some((
+                        be16(&self.colr, at + 2)? as usize,
+                        be16(&self.colr, at + 4)? as usize,
+                    ));
                     break;
                 }
                 std::cmp::Ordering::Less => lo = mid + 1,
@@ -69,7 +71,9 @@ impl ColorFont {
             }
         }
         let (first, count) = found?;
-        if count == 0 || first + count > n_layers || layer_off + (first + count) * 4 > self.colr.len()
+        if count == 0
+            || first + count > n_layers
+            || layer_off + (first + count) * 4 > self.colr.len()
         {
             return None;
         }
@@ -112,7 +116,7 @@ pub fn layer_subset(sfnt: &[u8], gids: &[u16]) -> Option<Vec<u8>> {
     cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID: Windows
     cmap.extend_from_slice(&10u16.to_be_bytes()); // encodingID: Unicode full
     cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
-    // format 12 subtable
+                                                  // format 12 subtable
     let sub_len = (16 + sorted.len() * 12) as u32;
     cmap.extend_from_slice(&12u16.to_be_bytes()); // format
     cmap.extend_from_slice(&0u16.to_be_bytes()); // reserved
@@ -128,7 +132,9 @@ pub fn layer_subset(sfnt: &[u8], gids: &[u16]) -> Option<Vec<u8>> {
     let mut tables: Vec<([u8; 4], Vec<u8>)> = s
         .tables
         .iter()
-        .filter(|&&(t, _, _)| &t != b"cmap" && &t != b"GSUB" && &t != b"GPOS" && &t != b"COLR" && &t != b"CPAL")
+        .filter(|&&(t, _, _)| {
+            &t != b"cmap" && &t != b"GSUB" && &t != b"GPOS" && &t != b"COLR" && &t != b"CPAL"
+        })
         .map(|&(t, o, l)| (t, sub[o..o + l].to_vec()))
         .collect();
     tables.push((*b"cmap", cmap));

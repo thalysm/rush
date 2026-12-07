@@ -181,10 +181,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             id: 9,
             data: b"data: oi\n\n".to_vec(),
         },
-        ToRenderer::StreamEnd {
-            id: 9,
-            error: None,
-        },
+        ToRenderer::StreamEnd { id: 9, error: None },
         ToRenderer::WsEvent {
             id: 10,
             event: WsEventMsg::Open {
@@ -221,7 +218,10 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
         },
         ToRenderer::StorageData {
             id: 7,
-            entries: vec![("theme".into(), "dark".into()), ("token".into(), "abc".into())],
+            entries: vec![
+                ("theme".into(), "dark".into()),
+                ("token".into(), "abc".into()),
+            ],
         },
         ToRenderer::PostMessage {
             data: "{\"ok\":true}".into(),
@@ -237,6 +237,23 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
                 bytes: b"hello world".to_vec(),
                 last_modified: 1_700_000_000_000,
             }],
+        },
+        ToRenderer::MediaState(MediaStateMsg {
+            id: 7,
+            ready_state: 4,
+            duration: 1.5,
+            current_time: 0.25,
+            paused: false,
+            ended: false,
+            error: false,
+        }),
+        ToRenderer::MediaFrame {
+            id: 7,
+            w: 2,
+            h: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
         },
     ]
 }
@@ -312,6 +329,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             page_height: 3000.0,
             scroll_y: 120.0,
             paint_us: 900,
+            videos: Vec::new(),
         }),
         ToBrowser::Frame(Frame {
             seq: 2,
@@ -328,6 +346,30 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             page_height: 800.0,
             scroll_y: 0.0,
             paint_us: 0,
+            videos: vec![
+                VideoLayer {
+                    id: 7,
+                    dest: [10.0, -20.0, 640.0, 360.0],
+                    clip: IRect {
+                        x: 10,
+                        y: 0,
+                        w: 2,
+                        h: 2,
+                    },
+                    overlay: Some(vec![0, 0x8000_0000, 0xFF11_2233, 0]),
+                },
+                VideoLayer {
+                    id: 8,
+                    dest: [0.0, 0.0, 1.0, 1.0],
+                    clip: IRect {
+                        x: 0,
+                        y: 0,
+                        w: 1,
+                        h: 1,
+                    },
+                    overlay: None,
+                },
+            ],
         }),
         ToBrowser::Cursor(Cursor::Pointer),
         ToBrowser::HoverLink(Some("https://a.com/b".into())),
@@ -478,6 +520,7 @@ fn hostile_fields_are_rejected() {
         page_height: 0.0,
         scroll_y: 0.0,
         paint_us: 0,
+        videos: Vec::new(),
     });
     assert!(ToBrowser::decode(body(&bad.encode())).is_err());
     // Retângulo vazio e soma de x+w que daria a volta em u32.
@@ -505,8 +548,36 @@ fn hostile_fields_are_rejected() {
             page_height: 0.0,
             scroll_y: 0.0,
             paint_us: 0,
+            videos: Vec::new(),
         });
         assert!(ToBrowser::decode(body(&bad.encode())).is_err(), "{r:?}");
+    }
+    // Vídeo fora do quadro e mais camadas de vídeo que o teto.
+    let layer = |x: u32| VideoLayer {
+        id: 1,
+        dest: [0.0, 0.0, 4.0, 4.0],
+        clip: IRect {
+            x,
+            y: 0,
+            w: 4,
+            h: 4,
+        },
+        overlay: None,
+    };
+    for videos in [vec![layer(7)], vec![layer(0); MAX_VIDEO_LAYERS + 1]] {
+        let bad = ToBrowser::Frame(Frame {
+            seq: 1,
+            input: 0,
+            width: 10,
+            height: 10,
+            rects: vec![],
+            pixels: None,
+            page_height: 0.0,
+            scroll_y: 0.0,
+            paint_us: 0,
+            videos,
+        });
+        assert!(ToBrowser::decode(body(&bad.encode())).is_err());
     }
     // Quadro maior que o teto.
     let bad = ToBrowser::Frame(Frame {
@@ -519,6 +590,7 @@ fn hostile_fields_are_rejected() {
         page_height: 0.0,
         scroll_y: 0.0,
         paint_us: 0,
+        videos: Vec::new(),
     });
     assert!(ToBrowser::decode(body(&bad.encode())).is_err());
     // Injeção de cabeçalho e método que não é token.

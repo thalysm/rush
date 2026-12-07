@@ -65,7 +65,11 @@ fn canvas_2d_draws_pixels_exports_png_and_renders_in_layout() {
     assert_eq!(web.eval(&mut page, "window.px").unwrap(), "255,0,0,255");
     let url = web.eval(&mut page, "window.url").unwrap();
     assert!(url.starts_with("data:image/png;base64,"), "{url}");
-    let bsize: usize = web.eval(&mut page, "String(window.blobSize)").unwrap().parse().unwrap();
+    let bsize: usize = web
+        .eval(&mut page, "String(window.blobSize)")
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(bsize > 20, "blobSize={bsize}");
 
     // Verifica que o canvas sincronizado para page.images é desenhado no layout.

@@ -77,7 +77,10 @@ struct Shared {
 
 impl Shared {
     fn is_aborted(&self, id: u32) -> bool {
-        self.aborted.lock().map(|a| a.contains(&id)).unwrap_or(false)
+        self.aborted
+            .lock()
+            .map(|a| a.contains(&id))
+            .unwrap_or(false)
     }
 }
 
@@ -231,12 +234,7 @@ impl Net {
     }
 
     /// Começa a buscar entregando o corpo em fluxo ([`Part`]).
-    pub fn start_stream(
-        &mut self,
-        req: Request,
-        prio: u8,
-        loader: Arc<dyn ResourceLoader>,
-    ) -> u32 {
+    pub fn start_stream(&mut self, req: Request, prio: u8, loader: Arc<dyn ResourceLoader>) -> u32 {
         self.enqueue(req, prio, loader, true)
     }
 

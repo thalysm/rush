@@ -161,9 +161,21 @@ fn hypot(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     if nums.iter().any(|x| x.is_nan()) {
         return Ok(Value::Number(f64::NAN));
     }
-    Ok(Value::Number(
-        nums.iter().map(|x| x * x).sum::<f64>().sqrt(),
-    ))
+    // Escala pelo maior módulo (como o V8) para não estourar nem zerar, com
+    // soma compensada (Kahan).
+    let max = nums.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    if max == 0.0 {
+        return Ok(Value::Number(0.0));
+    }
+    let (mut sum, mut comp) = (0.0f64, 0.0f64);
+    for x in &nums {
+        let r = x / max;
+        let y = r * r - comp;
+        let t = sum + y;
+        comp = (t - sum) - y;
+        sum = t;
+    }
+    Ok(Value::Number(sum.sqrt() * max))
 }
 
 fn max(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {

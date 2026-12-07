@@ -157,6 +157,12 @@ Este documento registra o plano de execução para tornar o navegador Rush funci
 - **Decodificação & saída nativa**: `symphonia v0.5.5` (MP3, AAC, Vorbis, FLAC, WAV, MP4/ISOMP4, MKV/WebM, PCM — 100% Rust) em `apps/rush/src/media.rs` + `WaveOut` via `winmm` em `crates/rush-sys` (com fallback silencioso em headless/sem dispositivo).
 - **DOM & controles nativos**: `HTMLMediaElement` (`play()`, `pause()`, `load()`, `currentTime`, `duration`, `volume`, `muted`, `paused`, `ended`, `readyState`, `canPlayType()`, eventos `loadedmetadata`/`canplay`/`play`/`pause`/`timeupdate`/`ended`/`volumechange`) + controles interativos nativos em `<audio controls>` e `<video controls>` (`rush-layout` / `rush-paint`).
 - **Verificação**: `clippy` **0 avisos**; `rush` (20 unit + 3 isolation), `rush-sys` (2), `rush-layout` (39) e `rush-webapi` (20 unit + 50 integração): **todos ok**.
+- **Ajustes posteriores**: faixa de áudio escolhida por codec suportado (em MP4/WebM com vídeo na primeira faixa, o áudio continua tocando), evento `error` propagado para a página, `autoplay`/`loop` respeitados com motor externo, `videoWidth`/`videoHeight` refletidos e `<video src>` do HTML inicial carregado.
+- **Quadros de vídeo**: adaptador de borda com `ffmpeg`/`ffprobe` (`apps/rush/src/video.rs`, variáveis `RUSH_FFMPEG`/`RUSH_FFPROBE`) decodifica MP4/WebM locais ou baixados pelo `ResourceLoader` para RGBA8; `ToRenderer::MediaFrame` entrega os quadros ao renderer, que os registra como `__video:<id>` em `page.images` e o `rush-layout` pinta sob os controles. Lado maior limitado a 640 px, taxa limitada a 30 fps. **Limitação restante**: o YouTube usa MSE/DASH, que o adaptador não implementa — a aba de vídeo ainda cai na tela "seu navegador está atualizado". Sem `ffmpeg` instalado, segue funcionando apenas o áudio via symphonia.
+
+### Correções de estabilidade (pós-plano)
+- `isConnected`: o polyfill de custom elements não lança mais `Illegal invocation` para wrappers sem nó (React/atlastreino.com caía no error boundary ao inserir filhos).
+- Rolagem: páginas com `sticky`/`fixed` passam a recompor o cartão inteiro em vez de confiar em deslocamento incremental da superfície; isso eliminou os "fantasmas" de cards no tikritica.com (`--bench-scroll` em `/autores`: ~80 quadros/s, p50 de custo ~5 ms).
 
 ## Verificação Final (Workspace Completo Pós-Expansão)
 

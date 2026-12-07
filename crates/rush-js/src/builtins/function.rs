@@ -114,9 +114,17 @@ fn bind(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let nb = bargs.len();
     let lk = rt.atoms.length;
     let nk = rt.atoms.name;
-    let len = match rt.get_prop(f, lk)? {
-        Value::Number(n) => (n - nb as f64).max(0.0),
-        _ => 0.0,
+    // BoundFunctionCreate: só um `length` próprio e numérico conta.
+    let own_len = rt.get_own_r(target, lk)?.is_some();
+    let len = if own_len {
+        match rt.get_prop(f, lk)? {
+            Value::Number(n) if n == f64::INFINITY => n,
+            Value::Number(n) if n.is_nan() || n == f64::NEG_INFINITY => 0.0,
+            Value::Number(n) => (n.trunc() - nb as f64).max(0.0),
+            _ => 0.0,
+        }
+    } else {
+        0.0
     };
     let name = match rt.get_prop(f, nk)? {
         Value::String(s) => rt.heap.str(s).to_rust(),
@@ -149,7 +157,10 @@ fn to_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
                 .map(|t| t.to_string())
                 .unwrap_or_else(|| "function () { [native code] }".to_string())
         }
-        ObjKind::Native(_) | ObjKind::Bound(_) => {
+        // Funções ligadas e Proxies chamáveis não têm nome no texto (V8).
+        ObjKind::Bound(_) => "function () { [native code] }".to_string(),
+        ObjKind::Proxy(p) if p.callable => "function () { [native code] }".to_string(),
+        ObjKind::Native(_) => {
             let nk = rt.atoms.name;
             let n = match crate::vm::props::get_data_quiet(rt, o, nk) {
                 Some(Value::String(s)) => rt.heap.str(s).to_rust(),

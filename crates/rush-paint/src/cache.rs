@@ -233,6 +233,10 @@ impl Fx {
                 Filter::Invert(v) => self.tag_f(8, v),
                 Filter::Sepia(v) => self.tag_f(9, v),
                 Filter::HueRotate(v) => self.tag_f(10, v),
+                Filter::Stroke { width, color } => {
+                    self.tag_f(11, width);
+                    color.hash(self);
+                }
             }
         }
     }

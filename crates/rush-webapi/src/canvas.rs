@@ -35,8 +35,7 @@ fn node_arg(rt: &mut Runtime, args: &[Value], i: usize) -> Result<NodeId, Value>
 }
 
 fn size_or_default(v: Option<&str>, def: u32) -> u32 {
-    v.and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(def)
+    v.and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(def)
 }
 
 fn ensure_ctx(s: &mut State, id: NodeId) -> &mut CanvasRec {
@@ -484,9 +483,7 @@ fn path_op(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
                         .get_mut(&target)
                         .map_or(Ok(()), |p| p.arc(x, y, r, a0, a1, ccw))
                 } else {
-                    ensure_ctx(s, NodeId(target))
-                        .ctx
-                        .arc(x, y, r, a0, a1, ccw)
+                    ensure_ctx(s, NodeId(target)).ctx.arc(x, y, r, a0, a1, ccw)
                 };
                 bad = res.is_err();
             });
@@ -505,9 +502,7 @@ fn path_op(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
                         .get_mut(&target)
                         .map_or(Ok(()), |p| p.arc_to(x1, y1, x2, y2, r))
                 } else {
-                    ensure_ctx(s, NodeId(target))
-                        .ctx
-                        .arc_to(x1, y1, x2, y2, r)
+                    ensure_ctx(s, NodeId(target)).ctx.arc_to(x1, y1, x2, y2, r)
                 };
                 bad = res.is_err();
             });

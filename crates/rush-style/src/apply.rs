@@ -1064,6 +1064,133 @@ fn grid_cols(vals: &[Value], c: &LenCtx) -> Option<Option<GridCols>> {
     }))
 }
 
+/// `grid-template-areas`: uma string por linha, nomes separados por
+/// espaço (`.` é célula vazia). Cada nome precisa formar um retângulo.
+fn grid_areas(vals: &[Value]) -> Option<Option<GridAreas>> {
+    if vals.first().is_some_and(|v| v.is_ident("none")) {
+        return Some(None);
+    }
+    let mut grid: Vec<Vec<Option<String>>> = Vec::new();
+    for v in vals {
+        let Value::Str(row) = v else { return None };
+        let mut cells = Vec::new();
+        let mut cur = String::new();
+        let flush = |cur: &mut String, cells: &mut Vec<Option<String>>| {
+            if !cur.is_empty() {
+                // Uma ou mais `.` seguidas são uma célula vazia.
+                if cur.chars().all(|c| c == '.') {
+                    cells.push(None);
+                } else {
+                    cells.push(Some(std::mem::take(cur)));
+                }
+                cur.clear();
+            }
+        };
+        for ch in row.chars() {
+            if ch.is_whitespace() {
+                flush(&mut cur, &mut cells);
+            } else if (ch == '.') != cur.starts_with('.') && !cur.is_empty() {
+                // `a.b` não é um nome só: troca entre nome e `.` fecha a célula.
+                flush(&mut cur, &mut cells);
+                cur.push(ch);
+            } else {
+                cur.push(ch);
+            }
+        }
+        flush(&mut cur, &mut cells);
+        if cells.is_empty() {
+            return None;
+        }
+        grid.push(cells);
+    }
+    let cols = grid.first()?.len();
+    if grid.iter().any(|r| r.len() != cols) || grid.len() > 1000 || cols > 1000 {
+        return None;
+    }
+    let mut areas: Vec<GridArea> = Vec::new();
+    for (r, row) in grid.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            let Some(name) = cell else { continue };
+            if let Some(a) = areas.iter_mut().find(|a| &*a.name == name.as_str()) {
+                a.rows.1 = a.rows.1.max(r as u16 + 1);
+                a.cols.0 = a.cols.0.min(c as u16);
+                a.cols.1 = a.cols.1.max(c as u16 + 1);
+            } else {
+                areas.push(GridArea {
+                    name: Arc::from(name.as_str()),
+                    rows: (r as u16, r as u16 + 1),
+                    cols: (c as u16, c as u16 + 1),
+                });
+            }
+        }
+    }
+    // Cada área tem de ser um retângulo cheio só dela.
+    for a in &areas {
+        for r in a.rows.0..a.rows.1 {
+            for c in a.cols.0..a.cols.1 {
+                if grid[r as usize][c as usize].as_deref() != Some(&*a.name) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(Some(GridAreas {
+        rows: grid.len() as u16,
+        cols: cols as u16,
+        areas,
+    }))
+}
+
+/// Uma ponta de `grid-row`/`grid-column`/`grid-area`: número, `span N` ou
+/// um nome (`Err`).
+fn grid_part(vals: &[Value]) -> Option<Result<(i16, u16), Arc<str>>> {
+    if let [Value::Ident(k)] = vals {
+        if !k.eq_ignore_ascii_case("auto") && !k.eq_ignore_ascii_case("span") {
+            return Some(Err(Arc::from(&**k)));
+        }
+    }
+    grid_line(vals).map(Ok)
+}
+
+/// Aplica as pontas de um eixo de `grid-row`/`grid-column`/`grid-area`.
+/// Uma ponta final omitida repete o nome da inicial (`grid-row: nav`).
+fn set_grid_axis(
+    s: &mut ComputedStyle,
+    rows: bool,
+    a: Result<(i16, u16), Arc<str>>,
+    b: Option<Result<(i16, u16), Arc<str>>>,
+) {
+    let b = match (&a, b) {
+        (Err(n), None) => Err(n.clone()),
+        (_, None) => Ok((0, 0)),
+        (_, Some(b)) => b,
+    };
+    let num = |p: &Result<(i16, u16), Arc<str>>| p.as_ref().map_or((0, 0), |x| *x);
+    let (na, nb) = (num(&a), num(&b));
+    let gp = GridPlace {
+        start: na.0,
+        end: nb.0,
+        span: na.1.max(nb.1),
+    };
+    let names = [a.err(), b.err()];
+    if rows {
+        s.grid_row = gp;
+    } else {
+        s.grid_col = gp;
+    }
+    let mut g = s.grid_names.as_deref().cloned().unwrap_or_default();
+    if rows {
+        g.row = names;
+    } else {
+        g.col = names;
+    }
+    s.grid_names = if g == GridNames::default() {
+        None
+    } else {
+        Some(Arc::new(g))
+    };
+}
+
 /// Uma ponta de `grid-column`: linha (`3`, `-1`) ou `span N`.
 fn grid_line(vals: &[Value]) -> Option<(i16, u16)> {
     let mut span = false;
@@ -1483,7 +1610,9 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 Some("auto" | "scroll" | "overlay") => Some((true, true)),
                 _ => None,
             };
-            let Some((c0, s0)) = mode(v0) else { return false };
+            let Some((c0, s0)) = mode(v0) else {
+                return false;
+            };
             match name {
                 "overflow-x" => {
                     s.overflow[0] = c0;
@@ -1948,7 +2077,10 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             }
             None => false,
         },
-        "align-self" => set!(s.align_self, last_kw(vals).as_deref().and_then(align_self_kw)),
+        "align-self" => set!(
+            s.align_self,
+            last_kw(vals).as_deref().and_then(align_self_kw)
+        ),
         "justify-self" => set!(
             s.justify_self,
             last_kw(vals).as_deref().and_then(align_self_kw)
@@ -2033,35 +2165,112 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             }
             None => false,
         },
-        "grid-column" | "grid-row" => {
+        "grid-template-rows" => match grid_cols(vals, c) {
+            Some(g) => {
+                s.grid_rows = g.map(|g| {
+                    Arc::new(GridCols {
+                        auto_repeat: false,
+                        ..g
+                    })
+                });
+                true
+            }
+            None => false,
+        },
+        "grid-template-areas" => match grid_areas(vals) {
+            Some(a) => {
+                s.grid_areas = a.map(Arc::new);
+                true
+            }
+            None => false,
+        },
+        // `grid-template: <linhas e áreas> / <colunas>` (ou `none`).
+        "grid-template" => {
+            if vals.len() == 1 && vals[0].is_ident("none") {
+                s.grid_cols = None;
+                s.grid_rows = None;
+                s.grid_areas = None;
+                return true;
+            }
             let mut parts = vals.split(|v| *v == Value::Slash);
-            let Some(a) = parts.next().and_then(grid_line) else {
+            let (Some(rows), cols) = (parts.next(), parts.next()) else {
                 return false;
-            };
-            let b = match parts.next() {
-                Some(v) => match grid_line(v) {
-                    Some(x) => x,
-                    None => return false,
-                },
-                None => (0, 0),
             };
             if parts.next().is_some() {
                 return false;
             }
-            let gp = GridPlace {
-                start: a.0,
-                end: b.0,
-                span: a.1.max(b.1),
-            };
-            if name == "grid-row" {
-                s.grid_row = gp;
+            let strs: Vec<Value> = rows
+                .iter()
+                .filter(|v| matches!(v, Value::Str(_)))
+                .cloned()
+                .collect();
+            let sizes: Vec<Value> = rows
+                .iter()
+                .filter(|v| !matches!(v, Value::Str(_)))
+                .cloned()
+                .collect();
+            let areas = if strs.is_empty() {
+                None
             } else {
-                s.grid_col = gp;
+                match grid_areas(&strs) {
+                    Some(a) => a,
+                    None => return false,
+                }
+            };
+            let row_tracks = if sizes.is_empty() {
+                None
+            } else {
+                match grid_cols(&sizes, c) {
+                    Some(g) => g,
+                    None => return false,
+                }
+            };
+            let col_tracks = match cols {
+                Some(cv) => match grid_cols(cv, c) {
+                    Some(g) => g,
+                    None => return false,
+                },
+                None => None,
+            };
+            s.grid_areas = areas.map(Arc::new);
+            s.grid_rows = row_tracks.map(Arc::new);
+            s.grid_cols = col_tracks.map(Arc::new);
+            true
+        }
+        "grid-column" | "grid-row" => {
+            let mut parts = vals.split(|v| *v == Value::Slash);
+            let Some(a) = parts.next().and_then(grid_part) else {
+                return false;
+            };
+            let b = match parts.next() {
+                Some(v) => match grid_part(v) {
+                    Some(x) => Some(x),
+                    None => return false,
+                },
+                None => None,
+            };
+            if parts.next().is_some() {
+                return false;
             }
+            set_grid_axis(s, name == "grid-row", a, b);
             true
         }
         "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
-            match grid_line(vals) {
+            let part = grid_part(vals);
+            if part.is_some() {
+                // O nome desta ponta (ou nenhum, se é número).
+                let rows = name.starts_with("grid-row");
+                let i = usize::from(name.ends_with("end"));
+                let mut g = s.grid_names.as_deref().cloned().unwrap_or_default();
+                let slot = if rows { &mut g.row[i] } else { &mut g.col[i] };
+                *slot = part.clone().and_then(|p| p.err());
+                s.grid_names = if g == GridNames::default() {
+                    None
+                } else {
+                    Some(Arc::new(g))
+                };
+            }
+            match part.map(|p| p.unwrap_or((0, 0))) {
                 Some((n, sp)) => {
                     let gp = if name.starts_with("grid-row") {
                         &mut s.grid_row
@@ -2082,36 +2291,28 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             }
         }
         "grid-area" => {
-            let mut parts = vals.split(|v| *v == Value::Slash);
-            let Some(p0) = parts.next().and_then(grid_line) else {
-                return false;
-            };
-            let opt = |p: Option<&[Value]>| -> Option<(i16, u16)> {
-                match p {
-                    Some(v) => grid_line(v),
-                    None => Some((0, 0)),
-                }
-            };
-            let (Some(p1), Some(p2), Some(p3)) = (
-                opt(parts.next()),
-                opt(parts.next()),
-                opt(parts.next()),
-            ) else {
-                return false;
-            };
-            if parts.next().is_some() {
+            let parts: Vec<&[Value]> = vals.split(|v| *v == Value::Slash).collect();
+            if parts.len() > 4 {
                 return false;
             }
-            s.grid_row = GridPlace {
-                start: p0.0,
-                end: p2.0,
-                span: p0.1.max(p2.1),
-            };
-            s.grid_col = GridPlace {
-                start: p1.0,
-                end: p3.0,
-                span: p1.1.max(p3.1),
-            };
+            let mut p = Vec::with_capacity(4);
+            for v in &parts {
+                match grid_part(v) {
+                    Some(x) => p.push(x),
+                    None => return false,
+                }
+            }
+            // Pontas omitidas: um nome se repete (coluna de início = linha
+            // de início; fins = inícios); número vira `auto`.
+            let rs = p[0].clone();
+            let cs = p.get(1).cloned().unwrap_or_else(|| match &rs {
+                Err(n) => Err(n.clone()),
+                Ok(_) => Ok((0, 0)),
+            });
+            let re = p.get(2).cloned();
+            let ce = p.get(3).cloned();
+            set_grid_axis(s, true, rs, re);
+            set_grid_axis(s, false, cs, ce);
             true
         }
         _ => {
@@ -2746,6 +2947,43 @@ mod tests {
         assert_eq!(s.grid_col.span, 2);
         assert!(apply_str(&mut s, "inset", "0"));
         assert_eq!(s.inset, [Len::Px(0.0); 4]);
+    }
+
+    #[test]
+    fn grid_template_areas() {
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(
+            &mut s,
+            "grid-template-areas",
+            "'head head' 'nav main' '. foot'"
+        ));
+        let a = s.grid_areas.clone().unwrap();
+        assert_eq!((a.rows, a.cols), (3, 2));
+        assert_eq!(a.line("head", true, false), Some(0));
+        assert_eq!(a.line("head", false, true), Some(2));
+        assert_eq!(a.line("main-start", false, false), Some(1));
+        assert_eq!(a.line("foot", true, true), Some(3));
+        // Área que não é retângulo invalida a declaração.
+        assert!(!apply_str(&mut s, "grid-template-areas", "'a b' 'b a'"));
+        assert!(apply_str(&mut s, "grid-area", "main"));
+        let n = s.grid_names.clone().unwrap();
+        assert_eq!(n.row[0].as_deref(), Some("main"));
+        assert_eq!(n.col[1].as_deref(), Some("main"));
+        assert!(apply_str(&mut s, "grid-area", "2 / 1"));
+        assert!(s.grid_names.is_none());
+        assert!(apply_str(&mut s, "grid-row", "nav"));
+        assert_eq!(
+            s.grid_names.as_ref().unwrap().row[1].as_deref(),
+            Some("nav")
+        );
+        assert!(apply_str(
+            &mut s,
+            "grid-template",
+            "'t t' auto 'a b' 1fr / 12rem minmax(0, 1fr)"
+        ));
+        assert_eq!(s.grid_areas.as_ref().unwrap().rows, 2);
+        assert_eq!(s.grid_rows.as_ref().unwrap().tracks.len(), 2);
+        assert_eq!(s.grid_cols.as_ref().unwrap().tracks.len(), 2);
         assert!(apply_str(
             &mut s,
             "transform",
@@ -2802,6 +3040,24 @@ mod tests {
         assert!(apply_str(&mut s, "text-shadow", "0 1px 2px rgba(0,0,0,.5)"));
         assert_eq!(s.text_shadow.as_ref().unwrap()[0].blur, 2.0);
         assert!(!apply_str(&mut s, "text-shadow", "inset 0 1px red"));
+    }
+
+    #[test]
+    fn webkit_text_stroke_and_fill_color() {
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(&mut s, "-webkit-text-stroke", "2px rgba(255,255,255,.5)"));
+        assert_eq!(s.inh().text_stroke_width, 2.0);
+        assert_eq!(s.inh().text_stroke_color.unwrap().a, 128);
+        assert!(apply_str(&mut s, "-webkit-text-stroke", "thin"));
+        assert_eq!((s.inh().text_stroke_width, s.inh().text_stroke_color), (1.0, None));
+        assert!(!apply_str(&mut s, "-webkit-text-stroke", "2px 3px"));
+        assert!(apply_str(&mut s, "-webkit-text-fill-color", "transparent"));
+        assert!(s.inh().text_fill_color.unwrap().is_transparent());
+        assert!(apply_str(&mut s, "-webkit-text-fill-color", "currentcolor"));
+        assert_eq!(s.inh().text_fill_color, None);
+        // Herdadas.
+        let c = ComputedStyle::inherit_from(&s);
+        assert_eq!(c.inh().text_stroke_width, 1.0);
     }
 
     #[test]
@@ -2919,12 +3175,24 @@ mod tests {
         assert_eq!(s.justify_self, None);
 
         assert!(apply_str(&mut s, "grid-area", "1/1"));
-        assert_eq!((s.grid_row.start, s.grid_row.end, s.grid_row.span), (1, 0, 0));
-        assert_eq!((s.grid_col.start, s.grid_col.end, s.grid_col.span), (1, 0, 0));
+        assert_eq!(
+            (s.grid_row.start, s.grid_row.end, s.grid_row.span),
+            (1, 0, 0)
+        );
+        assert_eq!(
+            (s.grid_col.start, s.grid_col.end, s.grid_col.span),
+            (1, 0, 0)
+        );
 
         assert!(apply_str(&mut s, "grid-area", "2 / 1 / 4 / span 2"));
-        assert_eq!((s.grid_row.start, s.grid_row.end, s.grid_row.span), (2, 4, 0));
-        assert_eq!((s.grid_col.start, s.grid_col.end, s.grid_col.span), (1, 0, 2));
+        assert_eq!(
+            (s.grid_row.start, s.grid_row.end, s.grid_row.span),
+            (2, 4, 0)
+        );
+        assert_eq!(
+            (s.grid_col.start, s.grid_col.end, s.grid_col.span),
+            (1, 0, 2)
+        );
 
         assert!(apply_str(&mut s, "grid-row", "3 / -1"));
         assert_eq!((s.grid_row.start, s.grid_row.end), (3, -1));

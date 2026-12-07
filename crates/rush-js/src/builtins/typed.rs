@@ -899,11 +899,7 @@ fn ta_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
 fn collect_source(rt: &mut Runtime, v: Value) -> Result<Vec<Value>, Value> {
     if let Value::Object(o) = v {
         if rt.is_plain_array(v) {
-            return Ok(rt
-                .heap
-                .obj(o)
-                .elements()
-                .to_vec_filled());
+            return Ok(rt.heap.obj(o).elements().to_vec_filled());
         }
     }
     let ik = Key::Sym(rt.syms.iterator);
@@ -1488,4 +1484,53 @@ fn dv_set(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         d.data[at..at + size].copy_from_slice(bytes);
     }
     Ok(Value::Undefined)
+}
+
+// ------------------------------------------------- acesso do embutidor
+
+/// Cópia dos bytes vistos por um `ArrayBuffer`, array tipado ou
+/// `DataView` (`None` para outros valores ou buffer desligado). Lê direto
+/// da memória do buffer: o embutidor usa isto para corpos grandes (MSE,
+/// `fetch`), em que ler índice a índice seria lento demais.
+pub(crate) fn view_bytes(rt: &Runtime, v: Value) -> Option<Vec<u8>> {
+    let o = v.as_object()?;
+    match &rt.heap.obj(o).kind {
+        ObjKind::ArrayBuffer(d) => (!d.detached).then(|| d.data.clone()),
+        ObjKind::TypedArray(_) | ObjKind::DataView(_) => {
+            let (b, k, off, len) = view_parts(rt, o)?;
+            let d = buf_data(rt, b);
+            if d.detached {
+                return None;
+            }
+            let bytes = match &rt.heap.obj(o).kind {
+                ObjKind::DataView(_) => len,
+                _ => len * k.size(),
+            };
+            d.data.get(off..off + bytes).map(<[u8]>::to_vec)
+        }
+        _ => None,
+    }
+}
+
+/// `Uint8Array` novo com uma cópia de `bytes`.
+pub(crate) fn new_uint8_array(rt: &mut Runtime, bytes: &[u8]) -> Result<Value, Value> {
+    let bp = rt.realm.array_buffer_proto;
+    let b = alloc_buffer(rt, bp, 0, None, false)?;
+    if bytes.len() > MAX_BUFFER {
+        return Err(rt.range_error("Array buffer allocation failed"));
+    }
+    if let ObjKind::ArrayBuffer(d) = &mut rt.heap.obj_mut(b).kind {
+        d.data = bytes.to_vec();
+    }
+    let i = NAMES.iter().position(|n| *n == "Uint8Array").unwrap_or(1);
+    let proto = rt.realm.typed_array_protos[i];
+    Ok(Value::Object(new_typed(
+        rt,
+        proto,
+        TaKind::Uint8,
+        b,
+        0,
+        bytes.len(),
+        false,
+    )))
 }

@@ -363,6 +363,12 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Canvas transparente e pré-multiplicado, para camadas compostas fora
+    /// daqui (o que a página pinta por cima de um vídeo).
+    pub fn new_transparent(px: &'a mut [u32], w: u32, h: u32) -> Self {
+        Self::layer(px, w as usize, h as usize)
+    }
+
     /// Canvas sobre um buffer de camada (transparente, pré-multiplicado).
     fn layer(px: &'a mut [u32], w: usize, h: usize) -> Self {
         let mut c = Canvas::new(px, w as u32, h as u32);
@@ -1114,11 +1120,7 @@ impl<'a> Canvas<'a> {
         STATS.with(|s| s.set((0, 0)));
         cache::expire();
         let base = self.clip;
-        if !self.premul
-            && self.w > 0
-            && items.len() >= 16
-            && !has_cross_stripe_effects(items)
-        {
+        if !self.premul && self.w > 0 && items.len() >= 16 && !has_cross_stripe_effects(items) {
             self.draw_list_parallel_clipped(items, ox, oy, scale, glyphs, base);
         } else {
             self.draw_list_inner(items, ox, oy, scale, glyphs);
@@ -2337,10 +2339,77 @@ fn apply_filters(buf: &mut [u32], w: usize, h: usize, filters: &[Filter], s: f32
         match f {
             Filter::Blur(sigma) => fx::blur_rgba(buf, w, h, sigma * s),
             Filter::DropShadow(sh) => drop_shadow(buf, w, h, &scale_shadow(sh, s)),
+            Filter::Stroke { width, color } => stroke_alpha(buf, w, h, width * s, *color),
             _ => {}
         }
     }
     flush(buf, &mut pending);
+}
+
+/// Contorno do alfa da camada: anel de `width` px (do dispositivo)
+/// centrado na borda, `dilata(α, r) − erode(α, r)` com `r = width / 2`,
+/// pintado em `color`. A cobertura parcial nas bordas vira antisserrilhado.
+fn stroke_alpha(buf: &mut [u32], w: usize, h: usize, width: f32, color: Color) {
+    if w == 0 || h == 0 || width <= 0.0 || color.a == 0 {
+        buf.fill(0);
+        return;
+    }
+    let a: Vec<u8> = buf.iter().map(|p| (p >> 24) as u8).collect();
+    let r = (width / 2.0).max(0.5);
+    let (dil, ero) = morph_disk(&a, w, h, r);
+    for (i, p) in buf.iter_mut().enumerate() {
+        let m = dil[i].saturating_sub(ero[i]) as u32;
+        if m == 0 {
+            *p = 0;
+            continue;
+        }
+        let k = (m * color.a as u32 + 127) / 255;
+        *p = (k << 24)
+            | (((color.r as u32 * k + 127) / 255) << 16)
+            | (((color.g as u32 * k + 127) / 255) << 8)
+            | ((color.b as u32 * k + 127) / 255);
+    }
+}
+
+/// Máximo e mínimo de `a` num disco de raio `r` px. Os vizinhos pesam
+/// `clamp(r − d + 1, 0, 1)` pela distância `d`: a borda do disco é suave,
+/// e raios de meio pixel (contorno de 1px) ainda alcançam os vizinhos.
+fn morph_disk(a: &[u8], w: usize, h: usize, r: f32) -> (Vec<u8>, Vec<u8>) {
+    let ri = (r + 1.0).ceil() as i32;
+    let mut offs: Vec<(i32, i32, f32)> = Vec::new();
+    for dy in -ri..=ri {
+        for dx in -ri..=ri {
+            let d = ((dx * dx + dy * dy) as f32).sqrt();
+            let wt = (r - d + 1.0).clamp(0.0, 1.0);
+            if wt > 0.0 {
+                offs.push((dx, dy, wt));
+            }
+        }
+    }
+    let mut dil = vec![0u8; w * h];
+    let mut ero = vec![0u8; w * h];
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let (mut hi, mut lo) = (0.0f32, 255.0f32);
+            for &(dx, dy, wt) in &offs {
+                let (sx, sy) = (x + dx, y + dy);
+                let v = if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                    0.0
+                } else {
+                    a[sy as usize * w + sx as usize] as f32
+                };
+                hi = hi.max(v * wt);
+                // Na erosão, o peso fracionário puxa o mínimo para perto do
+                // valor do centro.
+                let c = a[y as usize * w + x as usize] as f32;
+                lo = lo.min(c + (v - c) * wt);
+            }
+            let i = y as usize * w + x as usize;
+            dil[i] = hi.round() as u8;
+            ero[i] = lo.round() as u8;
+        }
+    }
+    (dil, ero)
 }
 
 /// `drop-shadow()`: o alfa da camada, desfocado, deslocado e colorido,
@@ -2950,6 +3019,9 @@ mod tests {
             c.clear(Color::WHITE);
             c.draw_list_inner(&items, 0.0, 0.0, 1.0, &NoGlyphs);
         }
-        assert_eq!(par, seq, "rasterização paralela por faixas deve ser idêntica à sequencial");
+        assert_eq!(
+            par, seq,
+            "rasterização paralela por faixas deve ser idêntica à sequencial"
+        );
     }
 }

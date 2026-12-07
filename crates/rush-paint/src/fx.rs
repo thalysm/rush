@@ -570,7 +570,7 @@ pub(crate) fn filter_matrix(f: &Filter) -> Option<ColorMatrix> {
                 ],
             ])
         }
-        Filter::Blur(_) | Filter::DropShadow(_) => return None,
+        Filter::Blur(_) | Filter::DropShadow(_) | Filter::Stroke { .. } => return None,
     })
 }
 

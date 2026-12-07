@@ -646,15 +646,30 @@ mod tests {
     #[test]
     fn pseudo_elements_and_new_pseudo_classes() {
         assert_eq!(sel("p:after").pseudo_element(), Some(PseudoElement::After));
-        assert_eq!(sel("::placeholder").pseudo_element(), Some(PseudoElement::Placeholder));
-        assert_eq!(sel("li::marker").pseudo_element(), Some(PseudoElement::Marker));
-        assert_eq!(sel("*::selection").pseudo_element(), Some(PseudoElement::Selection));
-        assert_eq!(sel("::-webkit-scrollbar").pseudo_element(), Some(PseudoElement::Other));
+        assert_eq!(
+            sel("::placeholder").pseudo_element(),
+            Some(PseudoElement::Placeholder)
+        );
+        assert_eq!(
+            sel("li::marker").pseudo_element(),
+            Some(PseudoElement::Marker)
+        );
+        assert_eq!(
+            sel("*::selection").pseudo_element(),
+            Some(PseudoElement::Selection)
+        );
+        assert_eq!(
+            sel("::-webkit-scrollbar").pseudo_element(),
+            Some(PseudoElement::Other)
+        );
         // Pseudo-elemento fora do sujeito: inválido.
         assert!(parse_selector(&tokenize("p::before span")).is_none());
         let s = sel("a::before:hover");
         assert_eq!(s.subject().pseudos, [Pseudo::Hover]);
-        assert_eq!(sel("input:focus-visible").subject().pseudos, [Pseudo::FocusVisible]);
+        assert_eq!(
+            sel("input:focus-visible").subject().pseudos,
+            [Pseudo::FocusVisible]
+        );
         let s = sel("div:has(> img, + p)");
         let Pseudo::Has(list) = &s.subject().pseudos[0] else {
             panic!("{s:?}");
@@ -666,7 +681,10 @@ mod tests {
         let Pseudo::Nth(n) = &s.subject().pseudos[0] else {
             panic!("{s:?}");
         };
-        assert_eq!((n.a, n.b, n.last, n.of_type, n.of.len()), (2, 1, false, false, 1));
+        assert_eq!(
+            (n.a, n.b, n.last, n.of_type, n.of.len()),
+            (2, 1, false, false, 1)
+        );
         let s = sel("p:nth-last-of-type(2)");
         let Pseudo::Nth(n) = &s.subject().pseudos[0] else {
             panic!("{s:?}");

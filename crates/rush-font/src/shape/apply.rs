@@ -128,7 +128,11 @@ impl Buf {
             return;
         }
         let info = &mut self.info;
-        let min = info[start..end].iter().map(|g| g.cluster).min().unwrap_or(0);
+        let min = info[start..end]
+            .iter()
+            .map(|g| g.cluster)
+            .min()
+            .unwrap_or(0);
         // Estende para os vizinhos que já estavam no mesmo aglomerado.
         if min != info[end - 1].cluster {
             while end < info.len() && info[end - 1].cluster == info[end].cluster {
@@ -524,8 +528,16 @@ impl<'a> Apply<'a> {
                     let mut ok = true;
                     for c in 1..comps {
                         let want = be16(t, lo + 4 + (c - 1) * 2)?;
-                        match self.seek(buf, lk, lk.flag, j, true, false, syl, Some(&|g| g.glyph == want))
-                        {
+                        match self.seek(
+                            buf,
+                            lk,
+                            lk.flag,
+                            j,
+                            true,
+                            false,
+                            syl,
+                            Some(&|g| g.glyph == want),
+                        ) {
                             Some(nj) => {
                                 pos.push(nj);
                                 j = nj;
@@ -562,7 +574,10 @@ impl<'a> Apply<'a> {
             }
         }
         let is_lig = !is_base_lig && !is_mark_lig;
-        let total: u32 = pos.iter().map(|&p| buf.info[p].lig_num_comps() as u32).sum();
+        let total: u32 = pos
+            .iter()
+            .map(|&p| buf.info[p].lig_num_comps() as u32)
+            .sum();
         let lig_id = if is_lig { buf.alloc_lig_id() } else { 0 };
         let last = *pos.last().unwrap();
         buf.merge_clusters(pos[0], last + 1);
@@ -635,16 +650,43 @@ impl<'a> Apply<'a> {
         pos.push(i);
         let mut j = i;
         for k in 1..n_in {
-            j = self.seek(buf, lk, lk.flag, j, true, false, syl, Some(&|g| f_in(k, g.glyph)))?;
+            j = self.seek(
+                buf,
+                lk,
+                lk.flag,
+                j,
+                true,
+                false,
+                syl,
+                Some(&|g| f_in(k, g.glyph)),
+            )?;
             pos.push(j);
         }
         let mut b = i;
         for k in 0..n_back {
-            b = self.seek(buf, lk, lk.flag, b, false, true, 0, Some(&|g| f_back(k, g.glyph)))?;
+            b = self.seek(
+                buf,
+                lk,
+                lk.flag,
+                b,
+                false,
+                true,
+                0,
+                Some(&|g| f_back(k, g.glyph)),
+            )?;
         }
         let mut a = j;
         for k in 0..n_ahead {
-            a = self.seek(buf, lk, lk.flag, a, true, true, 0, Some(&|g| f_ahead(k, g.glyph)))?;
+            a = self.seek(
+                buf,
+                lk,
+                lk.flag,
+                a,
+                true,
+                true,
+                0,
+                Some(&|g| f_ahead(k, g.glyph)),
+            )?;
         }
         Some(pos)
     }
@@ -775,8 +817,9 @@ impl<'a> Apply<'a> {
                 let fmt2 = fmt == 2;
                 let ci = coverage(t, off + be16(t, off + 2)? as usize, g)?;
                 let (cds, sets_at) = if fmt2 {
-                    let cd =
-                        |k: usize| -> Option<usize> { Some(off + be16(t, off + 4 + k * 2)? as usize) };
+                    let cd = |k: usize| -> Option<usize> {
+                        Some(off + be16(t, off + 4 + k * 2)? as usize)
+                    };
                     ([cd(0)?, cd(1)?, cd(2)?], off + 10)
                 } else {
                     ([0; 3], off + 4)
@@ -874,11 +917,29 @@ impl<'a> Apply<'a> {
         };
         let mut b = i;
         for k in 0..bc {
-            b = self.seek(buf, lk, lk.flag, b, false, true, 0, Some(&|x| cov(back, k, x.glyph)))?;
+            b = self.seek(
+                buf,
+                lk,
+                lk.flag,
+                b,
+                false,
+                true,
+                0,
+                Some(&|x| cov(back, k, x.glyph)),
+            )?;
         }
         let mut a = i;
         for k in 0..lc {
-            a = self.seek(buf, lk, lk.flag, a, true, true, 0, Some(&|x| cov(ahead, k, x.glyph)))?;
+            a = self.seek(
+                buf,
+                lk,
+                lk.flag,
+                a,
+                true,
+                true,
+                0,
+                Some(&|x| cov(ahead, k, x.glyph)),
+            )?;
         }
         let id = be16(t, subs + ci * 2)?;
         let mut gi = buf.info[i];
@@ -1221,7 +1282,9 @@ fn would_sub(t: &[u8], kind: u16, off: usize, glyphs: &[u16], zero_context: bool
     let fmt = be16(t, off)?;
     let n = glyphs.len();
     match (kind, fmt) {
-        (1..=3, _) => Some(n == 1 && coverage(t, off + be16(t, off + 2)? as usize, first).is_some()),
+        (1..=3, _) => {
+            Some(n == 1 && coverage(t, off + be16(t, off + 2)? as usize, first).is_some())
+        }
         (4, 1) => {
             let ci = coverage(t, off + be16(t, off + 2)? as usize, first)?;
             if ci >= be16(t, off + 4)? as usize {

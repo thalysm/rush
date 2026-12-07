@@ -684,8 +684,12 @@ pub fn compare(args: &[String]) -> Result<String, String> {
         .decode(&b_bytes)
         .ok_or_else(|| format!("{b_path}: imagem inválida"))?;
 
-    let (match_pct, rmse, regions) =
-        compare_regions((&a.px, a.width, a.height), (&b.px, b.width, b.height), cols, rows);
+    let (match_pct, rmse, regions) = compare_regions(
+        (&a.px, a.width, a.height),
+        (&b.px, b.width, b.height),
+        cols,
+        rows,
+    );
     let mut out = format!(
         "comparação {a_path} ({}x{}) vs {b_path} ({}x{}) · grade {cols}x{rows}\n  semelhança: {match_pct:.2}% · RMSE: {rmse:.2}\n",
         a.width, a.height, b.width, b.height

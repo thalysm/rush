@@ -1,0 +1,15 @@
+[package]
+name = "rush-codec"
+description = "Adaptador de codecs do Rush: H.264 via Media Foundation (Windows) e AAC via symphonia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Dependências externas só aqui (ADR 0002): decodificação de vídeo pelo
+# sistema (Media Foundation) e de áudio pelo symphonia.
+[dependencies]
+symphonia.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

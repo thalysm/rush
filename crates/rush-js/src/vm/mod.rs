@@ -15,6 +15,9 @@ pub(crate) mod module;
 pub(crate) mod ops;
 pub(crate) mod props;
 pub(crate) mod proxy;
+mod realm;
+
+pub use realm::MAX_REALMS;
 
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -47,6 +50,17 @@ pub(crate) struct Frame {
     pub(crate) derived: bool,
     /// Corrotina dona do frame (gerador, função async).
     pub(crate) co: Option<ObjRef>,
+    /// Realm ativo antes deste frame (restaurado quando ele sai).
+    pub(crate) saved_realm: RealmId,
+}
+
+/// Índice de um realm em `Runtime::realms` (0 = o principal).
+pub type RealmId = u16;
+
+/// Realm inativo guardado: intrínsecos e as declarações léxicas globais.
+pub(crate) struct RealmSlot {
+    pub(crate) realm: Realm,
+    pub(crate) global_lex: HashMap<Key, (Value, bool), FastBuild>,
 }
 
 pub(crate) struct Handler {
@@ -342,7 +356,12 @@ pub struct Runtime {
     pub(crate) handlers: Vec<Handler>,
     /// pc do frame do topo (os outros frames guardam o seu em `Frame::pc`).
     pub(crate) pc: usize,
+    /// Intrínsecos do realm atual (o da função em execução).
     pub(crate) realm: Realm,
+    /// Id do realm atual.
+    pub(crate) cur_realm: RealmId,
+    /// Os outros realms (o atual fica `None`, emprestado em `realm`).
+    pub(crate) realms: Vec<Option<Box<RealmSlot>>>,
     pub(crate) syms: Syms,
     pub(crate) atoms: Atoms,
     /// `let`/`const`/`class` do topo dos scripts (não viram propriedade do
@@ -470,6 +489,8 @@ impl Runtime {
             handlers: Vec::new(),
             pc: 0,
             realm: Realm::default(),
+            cur_realm: 0,
+            realms: vec![None],
             syms,
             atoms,
             global_lex: HashMap::default(),
@@ -532,7 +553,7 @@ impl Runtime {
         let prog = match crate::parser::parse_script(src) {
             Ok(p) => p,
             Err(e) => {
-                let msg = format!("{} ({}:{}:{})", e.msg, filename, e.line, e.col);
+                let msg = Self::syntax_msg(&e.msg, filename, e.line, e.col);
                 return Err(self.syntax_error(&msg));
             }
         };
@@ -541,9 +562,20 @@ impl Runtime {
             Ok(c) => Ok(c),
             Err(e) => {
                 let (l, c) = script.line_col(e.pos);
-                let msg = format!("{} ({}:{}:{})", e.msg, filename, l, c);
+                let msg = Self::syntax_msg(&e.msg, filename, l, c);
                 Err(self.syntax_error(&msg))
             }
+        }
+    }
+
+    /// Mensagem de SyntaxError: código que a página compila em tempo de
+    /// execução (`eval`, `new Function`) recebe só a mensagem, como no V8;
+    /// scripts nomeados levam a posição (útil no log do host).
+    pub(crate) fn syntax_msg(msg: &str, filename: &str, line: u32, col: u32) -> String {
+        if matches!(filename, "eval" | "anonymous") {
+            msg.to_string()
+        } else {
+            format!("{msg} ({filename}:{line}:{col})")
         }
     }
 
@@ -554,11 +586,22 @@ impl Runtime {
         scope: Option<Rc<StaticScope>>,
         var_global: bool,
     ) -> JsResult<Rc<Code>> {
+        // Depuração: `RUSH_JS_EVALS=1` imprime o código de cada `eval` direto.
+        if std::env::var_os("RUSH_JS_EVALS").is_some() {
+            let s: String = src.chars().take(400).collect();
+            eprintln!("[rush-js evals] {} chars: {s:?}", src.len());
+        }
         let prog = match crate::parser::parse_eval(src, strict) {
             Ok(p) => p,
             Err(e) => {
-                let msg = format!("{} (eval:{}:{})", e.msg, e.line, e.col);
-                return Err(self.syntax_error(&msg));
+                if std::env::var_os("RUSH_JS_THROWS").is_some() {
+                    let s: String = src.chars().take(160).collect();
+                    eprintln!(
+                        "[rush-js eval] {} (eval:{}:{}): {s:?}",
+                        e.msg, e.line, e.col
+                    );
+                }
+                return Err(self.syntax_error(&e.msg));
             }
         };
         let script = Rc::new(ScriptInfo::new("eval", Rc::from(src)));
@@ -570,11 +613,7 @@ impl Runtime {
             var_global,
         ) {
             Ok(c) => Ok(c),
-            Err(e) => {
-                let (l, c) = script.line_col(e.pos);
-                let msg = format!("{} (eval:{l}:{c})", e.msg);
-                Err(self.syntax_error(&msg))
-            }
+            Err(e) => Err(self.syntax_error(&e.msg)),
         }
     }
 
@@ -610,6 +649,7 @@ impl Runtime {
             construct: false,
             derived: false,
             co: None,
+            saved_realm: self.cur_realm,
         });
         self.pc = 0;
         let depth = self.frames.len() - 1;
@@ -646,6 +686,7 @@ impl Runtime {
             construct: false,
             derived: false,
             co: None,
+            saved_realm: self.cur_realm,
         });
         self.pc = 0;
         let depth = self.frames.len() - 1;
@@ -1072,6 +1113,17 @@ impl Runtime {
             }
         }
         roots.extend(self.realm.roots());
+        for slot in self.realms.iter().flatten() {
+            roots.extend(slot.realm.roots());
+            for (k, (v, _)) in &slot.global_lex {
+                roots.push(*v);
+                match k {
+                    Key::Str(s) => roots.push(Value::String(*s)),
+                    Key::Sym(s) => roots.push(Value::Symbol(*s)),
+                    Key::Index(_) => {}
+                }
+            }
+        }
         roots.extend(self.syms.all().iter().map(|s| Value::Symbol(*s)));
         for (s, _) in &self.symbol_registry {
             roots.push(Value::String(*s));
@@ -1106,6 +1158,17 @@ impl Runtime {
                 self.heap.last_mark_us,
                 self.heap.last_live_bytes / 1024
             );
+            if full {
+                let roots = self.roots.len() - self.free_roots.len();
+                let mut line = format!("[rush-js gc]   raízes {roots}");
+                for (k, v) in self.heap.breakdown() {
+                    if k.starts_with("(tamanho") {
+                        continue;
+                    }
+                    line.push_str(&format!(" | {k} {v}"));
+                }
+                eprintln!("{line}");
+            }
         }
     }
 
@@ -1119,6 +1182,20 @@ impl Runtime {
                 self.heap.wants_full()
             };
             self.collect_garbage(full, true);
+            // `RUSH_JS_GC_STACK`: a pilha JS de quem está alocando, para
+            // achar laços que não terminam.
+            // `RUSH_JS_GC_STACK=N` mostra N frames (1 = 8).
+            static GC_STACK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let depth = *GC_STACK.get_or_init(|| {
+                std::env::var("RUSH_JS_GC_STACK")
+                    .ok()
+                    .map_or(0, |v| v.parse::<usize>().unwrap_or(1).max(1))
+            });
+            if depth > 0 {
+                eprintln!("[rush-js gc-stack]");
+                let n = self.frames.len();
+                self.print_frames(n, if depth == 1 { 8 } else { depth });
+            }
         }
     }
 

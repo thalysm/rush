@@ -13,9 +13,9 @@ pub mod images;
 pub mod live;
 
 pub use fetch::{
-    forbidden_request_header, origin_of, same_origin, status_text, BodySink, CacheMode, Credentials,
-    Destination, RedirectMode, Request, RequestMode, Response, ResponseType, SocketEvent,
-    SocketHandle, SocketRequest,
+    forbidden_request_header, origin_of, same_origin, status_text, BodySink, CacheMode,
+    Credentials, Destination, RedirectMode, Request, RequestMode, Response, ResponseType,
+    SocketEvent, SocketHandle, SocketRequest,
 };
 pub use images::{FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUDGET};
 pub use live::{Anchor, Live, LiveStats, Update};
@@ -509,12 +509,7 @@ impl Page {
         Self::from_html_depth(url, html, loader, 0)
     }
 
-    fn from_html_depth(
-        url: &str,
-        html: &str,
-        loader: &dyn ResourceLoader,
-        depth: u8,
-    ) -> Page {
+    fn from_html_depth(url: &str, html: &str, loader: &dyn ResourceLoader, depth: u8) -> Page {
         let t0 = Instant::now();
         let doc = rush_html::parse(html);
         let parse_ms = t0.elapsed().as_millis() as u32;
@@ -822,6 +817,14 @@ impl Page {
                     }
                 }
             }
+            // `mask-image: url(...)` (ícones da Wikipédia, Codex, etc.).
+            if let Some(m) = &s.mask {
+                for l in m.images.iter().flatten() {
+                    if let BgImage::Url(u) = l {
+                        push(u);
+                    }
+                }
+            }
         }
         out
     }
@@ -960,6 +963,13 @@ impl Page {
                     }
                 }
             }
+            if let Some(m) = &s.mask {
+                for l in m.images.iter().flatten() {
+                    if let BgImage::Url(u) = l {
+                        want(u, target_px, false);
+                    }
+                }
+            }
         }
         out
     }
@@ -983,7 +993,10 @@ impl Page {
                 if self.frames.contains_key(&n) {
                     return None;
                 }
-                let src = e.attr("src").map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("about:blank"))?;
+                let src = e
+                    .attr("src")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("about:blank"))?;
                 let abs = loader.resolve(&self.base, src)?;
                 Some((n, abs))
             })

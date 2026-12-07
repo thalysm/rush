@@ -127,6 +127,16 @@ impl Runtime {
         self.define_data(o, key, Value::Object(acc), attrs | ACCESSOR);
     }
 
+    /// Troca valor e atributos de uma propriedade própria existente sem
+    /// mudar sua posição na ordem de enumeração (dado <-> acessor).
+    fn replace_prop(&mut self, o: ObjRef, key: Key, v: Value, attrs: u8) {
+        self.heap.set_attrs(o, key, attrs);
+        match self.heap.find_own(o, key) {
+            Some((loc, _)) => self.heap.write_loc(o, loc, v),
+            None => self.heap.add_prop(o, key, v, attrs),
+        }
+    }
+
     fn accessor_pair(&self, v: Value) -> (Value, Value) {
         if let Value::Object(a) = v {
             if let ObjKind::Accessor(p) = &self.heap.obj(a).kind {
@@ -832,7 +842,13 @@ impl Runtime {
                 s = x;
             }
             if let OwnProp::Data(..) = cur {
-                self.heap.remove_prop(o, key);
+                // Troca de tipo no lugar: a ordem das chaves não muda.
+                let acc = self.alloc_obj(Object::new(
+                    None,
+                    ObjKind::Accessor(Box::new(Accessor { get: g, set: s })),
+                ));
+                self.replace_prop(o, key, Value::Object(acc), (attrs & !WRITABLE) | ACCESSOR);
+                return Ok(true);
             }
             self.define_accessor(o, key, Some(g), Some(s), attrs & !WRITABLE);
             return Ok(true);
@@ -855,8 +871,7 @@ impl Runtime {
             v = nv;
         }
         if was_accessor {
-            self.heap.remove_prop(o, key);
-            self.heap.add_prop(o, key, v, attrs);
+            self.replace_prop(o, key, v, attrs);
         } else {
             self.define_data(o, key, v, attrs);
         }

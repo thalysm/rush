@@ -1456,7 +1456,10 @@ pub(crate) fn is_contenteditable(doc: &rush_dom::Document, id: NodeId) -> bool {
                 if v.eq_ignore_ascii_case("false") {
                     return false;
                 }
-                if v.is_empty() || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("plaintext-only") {
+                if v.is_empty()
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("plaintext-only")
+                {
                     return true;
                 }
             }
@@ -1469,7 +1472,16 @@ pub(crate) fn is_contenteditable(doc: &rush_dom::Document, id: NodeId) -> bool {
 pub(crate) fn is_text_input_type(ty: &str) -> bool {
     !matches!(
         ty.to_ascii_lowercase().as_str(),
-        "button" | "checkbox" | "color" | "file" | "hidden" | "image" | "radio" | "range" | "reset" | "submit"
+        "button"
+            | "checkbox"
+            | "color"
+            | "file"
+            | "hidden"
+            | "image"
+            | "radio"
+            | "range"
+            | "reset"
+            | "submit"
     )
 }
 
@@ -1480,8 +1492,7 @@ pub(crate) fn is_editable_or_select(doc: &rush_dom::Document, id: NodeId) -> boo
     match &*e.tag {
         "textarea" | "select" => e.attr("disabled").is_none(),
         "input" => {
-            e.attr("disabled").is_none()
-                && is_text_input_type(e.attr("type").unwrap_or("text"))
+            e.attr("disabled").is_none() && is_text_input_type(e.attr("type").unwrap_or("text"))
         }
         _ => is_contenteditable(doc, id),
     }
@@ -2440,6 +2451,14 @@ const REFLECT: &[(&str, &str, &str, Kind)] = &[
     ),
     ("HTMLImageElement", "useMap", "usemap", Kind::Str("")),
     ("HTMLImageElement", "isMap", "ismap", Kind::Bool),
+    // Atributos obsoletos que o HTML ainda define (§ obsolete features).
+    ("HTMLImageElement", "name", "name", Kind::Str("")),
+    ("HTMLImageElement", "lowsrc", "lowsrc", Kind::Url),
+    ("HTMLImageElement", "align", "align", Kind::Str("")),
+    ("HTMLImageElement", "hspace", "hspace", Kind::Long(0)),
+    ("HTMLImageElement", "vspace", "vspace", Kind::Long(0)),
+    ("HTMLImageElement", "longDesc", "longdesc", Kind::Url),
+    ("HTMLImageElement", "border", "border", Kind::Str("")),
     ("HTMLImageElement", "loading", "loading", Kind::Str("auto")),
     (
         "HTMLImageElement",
@@ -2972,7 +2991,11 @@ fn get_files(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     for f in files {
         let name = rt.new_string(&f.name);
         let mime = rt.new_string(&f.mime);
-        let byte_vals: Vec<Value> = f.bytes.into_iter().map(|b| Value::Number(b as f64)).collect();
+        let byte_vals: Vec<Value> = f
+            .bytes
+            .into_iter()
+            .map(|b| Value::Number(b as f64))
+            .collect();
         let bytes_arr = rt.new_array(&byte_vals);
         let lm = Value::Number(f.last_modified as f64);
         items.push(rt.new_array(&[name, mime, bytes_arr, lm]));
@@ -2980,7 +3003,9 @@ fn get_files(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let items_arr = rt.new_array(&items);
     let g = rt.global();
     if let Ok(Value::Object(maker)) = rt.get(g, "__rush_make_file_list") {
-        return rt.call(Value::Object(maker), g, &[items_arr]).map_err(|e| e.value);
+        return rt
+            .call(Value::Object(maker), g, &[items_arr])
+            .map_err(|e| e.value);
     }
     Ok(Value::Null)
 }
@@ -3267,7 +3292,10 @@ pub(crate) fn submit_form(
                     let opts = options_of(s, d);
                     if el.attr("multiple").is_some() {
                         for o in opts {
-                            if s.doc.element(o).is_some_and(|oe| oe.attr("selected").is_some()) {
+                            if s.doc
+                                .element(o)
+                                .is_some_and(|oe| oe.attr("selected").is_some())
+                            {
                                 pairs.push((name.to_string(), option_value(s, o)));
                             }
                         }
@@ -3340,9 +3368,7 @@ pub(crate) fn submit_form(
         } else {
             let encoded = pairs
                 .iter()
-                .map(|(k, v)| {
-                    format!("{}={}", form_encode_component(k), form_encode_component(v))
-                })
+                .map(|(k, v)| format!("{}={}", form_encode_component(k), form_encode_component(v)))
                 .collect::<Vec<_>>()
                 .join("&");
             let base = target_url.split('#').next().unwrap_or(&target_url);
@@ -3458,6 +3484,34 @@ fn img_natural(rt: &mut Runtime, this: Value, attr: &str) -> R {
             .unwrap_or(0.0)
     });
     Ok(Value::Number(n))
+}
+
+fn video_dimension(rt: &mut Runtime, this: Value, name: &str) -> R {
+    let id = this_node(rt, this)?;
+    let n = with(|s| {
+        // Dimensão real dos quadros (faixa de vídeo conhecida); sem ela,
+        // 0 — como no Chrome antes de `loadedmetadata`.
+        s.media
+            .get(&id)
+            .and_then(|st| st.video_size)
+            .map_or(0, |(w, h)| if name == "width" { w } else { h })
+    });
+    Ok(Value::Number(n as f64))
+}
+
+fn media_seeking(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    Ok(Value::Bool(with(|s| {
+        s.media.get(&id).is_some_and(|st| st.seeking)
+    })))
+}
+
+fn get_video_width(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    video_dimension(rt, this, "width")
+}
+
+fn get_video_height(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    video_dimension(rt, this, "height")
 }
 
 fn get_natural_width(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -3937,8 +3991,20 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
         method(rt, p, "select", select_all_fn, 0);
         method(rt, p, "setSelectionRange", set_selection_range_fn, 2);
         method(rt, p, "setRangeText", noop, 1);
-        acc(rt, p, "selectionStart", get_selection_start, Some(set_selection_start));
-        acc(rt, p, "selectionEnd", get_selection_end, Some(set_selection_end));
+        acc(
+            rt,
+            p,
+            "selectionStart",
+            get_selection_start,
+            Some(set_selection_start),
+        );
+        acc(
+            rt,
+            p,
+            "selectionEnd",
+            get_selection_end,
+            Some(set_selection_end),
+        );
         acc(rt, p, "selectionDirection", ret_null, Some(noop));
     }
     let input = by_name("HTMLInputElement");
@@ -4012,15 +4078,37 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     let media = protos[I_MEDIA];
     acc(rt, media, "paused", media_paused, None);
     acc(rt, media, "ended", media_ended, None);
-    acc(rt, media, "seeking", ret_false, None);
-    acc(rt, media, "currentTime", media_get_current_time, Some(media_set_current_time));
+    acc(rt, media, "seeking", media_seeking, None);
+    acc(
+        rt,
+        media,
+        "currentTime",
+        media_get_current_time,
+        Some(media_set_current_time),
+    );
     acc(rt, media, "duration", media_get_duration, None);
-    acc(rt, media, "volume", media_get_volume, Some(media_set_volume_prop));
+    acc(
+        rt,
+        media,
+        "volume",
+        media_get_volume,
+        Some(media_set_volume_prop),
+    );
     acc(rt, media, "readyState", media_get_ready_state, None);
-    acc(rt, media, "muted", media_get_muted, Some(media_set_muted_prop));
+    acc(
+        rt,
+        media,
+        "muted",
+        media_get_muted,
+        Some(media_set_muted_prop),
+    );
     method(rt, media, "pause", media_pause_fn, 0);
     method(rt, media, "load", media_load_fn, 0);
     method(rt, media, "canPlayType", media_can_play_type, 1);
+    //Sem decodificador de quadros, a dimensão disponível é a dos atributos.
+    let video = by_name("HTMLVideoElement");
+    acc(rt, video, "videoWidth", get_video_width, None);
+    acc(rt, video, "videoHeight", get_video_height, None);
 
     // CharacterData / Text.
     acc(rt, chardata, "data", get_data, Some(set_node_value));
@@ -4074,11 +4162,14 @@ const NODE_CONSTANTS: &[(&str, u32)] = &[
     ("ATTRIBUTE_NODE", 2),
     ("TEXT_NODE", 3),
     ("CDATA_SECTION_NODE", 4),
+    ("ENTITY_REFERENCE_NODE", 5),
+    ("ENTITY_NODE", 6),
     ("PROCESSING_INSTRUCTION_NODE", 7),
     ("COMMENT_NODE", 8),
     ("DOCUMENT_NODE", 9),
     ("DOCUMENT_TYPE_NODE", 10),
     ("DOCUMENT_FRAGMENT_NODE", 11),
+    ("NOTATION_NODE", 12),
     ("DOCUMENT_POSITION_DISCONNECTED", 1),
     ("DOCUMENT_POSITION_PRECEDING", 2),
     ("DOCUMENT_POSITION_FOLLOWING", 4),
@@ -4117,7 +4208,12 @@ fn resolve_media_src(s: &State, id: NodeId) -> String {
     let raw = s
         .doc
         .element(id)
-        .and_then(|e| e.attr("src").map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
+        .and_then(|e| {
+            e.attr("src")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        })
         .or_else(|| {
             s.doc.children(id).find_map(|c| {
                 if s.doc.is_tag(c, "source") {
@@ -4139,11 +4235,9 @@ fn resolve_media_src(s: &State, id: NodeId) -> String {
 }
 
 pub(crate) fn media_load(s: &mut State, id: NodeId) {
+    crate::mse::detach(s, id);
     let src = resolve_media_src(s, id);
-    let default_muted = s
-        .doc
-        .element(id)
-        .is_some_and(|e| e.attr("muted").is_some());
+    let default_muted = s.doc.element(id).is_some_and(|e| e.attr("muted").is_some());
     let has_external = {
         let st = s.media.entry(id).or_default();
         if st.src.is_empty() && default_muted {
@@ -4156,8 +4250,19 @@ pub(crate) fn media_load(s: &mut State, id: NodeId) {
         st.ready_state = 0;
         st.duration = f64::NAN;
         st.last_tick_ms = None;
+        st.error = false;
+        st.autoplay_started = false;
+        st.seeking = false;
+        st.reported_at = None;
         st.has_external_engine
     };
+    if crate::mse::attach_if_mse(s, id, &src) {
+        queue_media_event(s, id, "emptied");
+        queue_media_event(s, id, "loadstart");
+        sync_media_ui(s, id);
+        s.doc.touch();
+        return;
+    }
     if !src.is_empty() {
         s.media_cmds.push((id.0, crate::state::MediaCmd::Load(src)));
         if !has_external {
@@ -4176,10 +4281,7 @@ pub(crate) fn media_load(s: &mut State, id: NodeId) {
 }
 
 pub(crate) fn media_play_node(s: &mut State, id: NodeId) {
-    let needs_load = s
-        .media
-        .get(&id)
-        .map_or(true, |st| st.src.is_empty());
+    let needs_load = s.media.get(&id).map_or(true, |st| st.src.is_empty());
     if needs_load {
         let src = resolve_media_src(s, id);
         if !src.is_empty() {
@@ -4235,11 +4337,29 @@ pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
         }
         st.current_time = t;
         st.ended = false;
+        st.seeking = true;
+        st.reported_at = None;
         t
     };
     s.media_cmds
         .push((id.0, crate::state::MediaCmd::Seek(clamped)));
-    queue_media_event(s, id, "timeupdate");
+    queue_media_event(s, id, "seeking");
+    let mse = s.media.get(&id).is_some_and(|st| st.mse.is_some());
+    if mse {
+        // `seeked` quando houver dados no novo ponto (`update_ready`).
+        if let Some(st) = s.media.get_mut(&id) {
+            if st.ready_state > 1 {
+                st.ready_state = 1;
+            }
+        }
+        s.tasks.push_back(Task::MediaCheck(id));
+    } else {
+        if let Some(st) = s.media.get_mut(&id) {
+            st.seeking = false;
+        }
+        queue_media_event(s, id, "seeked");
+        queue_media_event(s, id, "timeupdate");
+    }
     sync_media_ui(s, id);
     s.doc.touch();
 }
@@ -4266,10 +4386,7 @@ pub(crate) fn media_tick(s: &mut State) {
         .map(|(&id, _)| id)
         .collect();
     for id in playing_ids {
-        let is_loop = s
-            .doc
-            .element(id)
-            .is_some_and(|e| e.attr("loop").is_some());
+        let is_loop = s.doc.element(id).is_some_and(|e| e.attr("loop").is_some());
         let mut events: Vec<&'static str> = Vec::new();
         if let Some(st) = s.media.get_mut(&id) {
             let prev = st.last_tick_ms.unwrap_or(now);
@@ -4338,7 +4455,23 @@ fn media_ended(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 fn media_get_current_time(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
     Ok(Value::Number(with(|s| {
-        s.media.get(&id).map_or(0.0, |st| st.current_time)
+        let now = s.now();
+        s.media.get(&id).map_or(0.0, |st| {
+            // O motor avisa algumas vezes por segundo; entre um aviso e
+            // outro o tempo anda com o relógio (as páginas leem
+            // `currentTime` a cada quadro).
+            match st.reported_at {
+                Some(at) if !st.paused && !st.seeking && st.ready_state >= 3 => {
+                    let t = st.current_time + ((now - at) / 1000.0).clamp(0.0, 0.5);
+                    if st.duration.is_finite() {
+                        t.min(st.duration)
+                    } else {
+                        t
+                    }
+                }
+                _ => st.current_time,
+            }
+        })
     })))
 }
 
@@ -4438,17 +4571,8 @@ fn media_set_muted_prop(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 }
 
 fn media_can_play_type(rt: &mut Runtime, _this: Value, args: &[Value]) -> R {
-    let ty = str_arg(rt, args, 0)?.trim().to_ascii_lowercase();
-    let mime = ty.split(';').next().unwrap_or("").trim();
-    let res = match mime {
-        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/mpeg" | "audio/mp3"
-        | "audio/mp4" | "audio/aac" | "audio/ogg" | "audio/flac" | "audio/webm"
-        | "video/mp4" | "video/webm" | "video/ogg" => "probably",
-        "application/ogg" => "maybe",
-        m if m.starts_with("audio/") || m.starts_with("video/") => "maybe",
-        _ => "",
-    };
-    Ok(rt.new_string(res))
+    let ty = str_arg(rt, args, 0)?;
+    Ok(rt.new_string(rush_media::codecs::can_play_type(&ty)))
 }
 
 /// Instala o protótipo do `CSSStyleDeclaration` e do `DOMTokenList`.

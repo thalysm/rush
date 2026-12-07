@@ -214,3 +214,14 @@ pub fn string_units(rt: &Runtime, v: Value) -> Option<Vec<u16>> {
 pub fn string_from_units(rt: &mut Runtime, u: Vec<u16>) -> Value {
     rt.units_value(u)
 }
+
+/// Bytes de um `ArrayBuffer`, array tipado ou `DataView` (cópia direta da
+/// memória do buffer; `None` para outros valores).
+pub fn buffer_bytes(rt: &Runtime, v: Value) -> Option<Vec<u8>> {
+    crate::builtins::typed::view_bytes(rt, v)
+}
+
+/// Cria um `Uint8Array` com uma cópia de `bytes`.
+pub fn new_uint8_array(rt: &mut Runtime, bytes: &[u8]) -> Result<Value, Value> {
+    crate::builtins::typed::new_uint8_array(rt, bytes)
+}

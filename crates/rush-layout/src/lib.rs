@@ -39,8 +39,8 @@ use rush_gfx::{
     Mask, MaskComposite, MaskImage, MaskLayer, Radii, Rect, Shadow, TextMeasurer,
 };
 use rush_style::{
-    Align, BgBox, BgImage, BgPos, BgSize, Clear, ComputedStyle, Display, Float, GradSpec, Justify, Len,
-    ListStyle, MaskSpec, ObjectFit, Position, RadialExtent, Styles, TextAlign, TextTransform,
+    Align, BgBox, BgImage, BgPos, BgSize, Clear, ComputedStyle, Display, Float, GradSpec, Justify,
+    Len, ListStyle, MaskSpec, ObjectFit, Position, RadialExtent, Styles, TextAlign, TextTransform,
     Track, TrackMax, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, RIGHT, TOP, UNDERLINE,
 };
 
@@ -150,9 +150,14 @@ enum CtlKind {
     Button,
     /// `select`: rótulo e seta.
     Select,
-    Check { radio: bool, checked: bool },
+    Check {
+        radio: bool,
+        checked: bool,
+    },
     /// `range`: trilho e polegar na fração do valor.
-    Range { frac: f32 },
+    Range {
+        frac: f32,
+    },
     /// `color`: amostra da cor.
     Swatch(Color),
     /// `appearance: none`: só a caixa do CSS.
@@ -198,10 +203,7 @@ impl LayoutTree {
     }
 
     pub fn link_area_at(&self, x: f32, y: f32) -> Option<&LinkArea> {
-        self.links
-            .iter()
-            .rev()
-            .find(|l| l.rect.contains(x, y))
+        self.links.iter().rev().find(|l| l.rect.contains(x, y))
     }
 }
 
@@ -1893,8 +1895,10 @@ impl<'a> Lay<'a> {
         let content_mark = self.mark();
         let sticky_pend_mark = self.sticky_pend.len();
         let is_canvas = matches!(self.doc.tag(node), Some("html") | Some("body"));
-        let is_scroller =
-            !is_canvas && !replaced && control.is_none() && (s.overflow_scroll[0] || s.overflow_scroll[1]);
+        let is_scroller = !is_canvas
+            && !replaced
+            && control.is_none()
+            && (s.overflow_scroll[0] || s.overflow_scroll[1]);
         if is_scroller {
             self.scroll_stack.push(node);
         }
@@ -2013,8 +2017,16 @@ impl<'a> Lay<'a> {
                 0.0
             };
             let [rx, ry] = self.box_scrolls.get(&node).copied().unwrap_or([0.0, 0.0]);
-            let sx = if max_x > 0.0 { rx.clamp(0.0, max_x) } else { 0.0 };
-            let sy = if max_y > 0.0 { ry.clamp(0.0, max_y) } else { 0.0 };
+            let sx = if max_x > 0.0 {
+                rx.clamp(0.0, max_x)
+            } else {
+                0.0
+            };
+            let sy = if max_y > 0.0 {
+                ry.clamp(0.0, max_y)
+            } else {
+                0.0
+            };
             if sx != 0.0 || sy != 0.0 {
                 self.shift(content_mark, None, -sx, -sy);
             }
@@ -2199,7 +2211,12 @@ impl<'a> Lay<'a> {
                 let th = (track_h * (pad.h / content_h)).clamp(16.0f32.min(track_h), track_h);
                 let ty = pad.y + (sy / max_y) * (track_h - th);
                 self.push(DisplayItem::RoundRect {
-                    rect: Rect::new(pad.right() - bar + 1.0, ty + 1.0, (bar - 2.0).max(1.0), (th - 2.0).max(1.0)),
+                    rect: Rect::new(
+                        pad.right() - bar + 1.0,
+                        ty + 1.0,
+                        (bar - 2.0).max(1.0),
+                        (th - 2.0).max(1.0),
+                    ),
                     radii: Radii::uniform(bar / 2.0),
                     color: thumb_col,
                 });
@@ -2215,7 +2232,12 @@ impl<'a> Lay<'a> {
                 let tw = (track_w * (pad.w / content_w)).clamp(16.0f32.min(track_w), track_w);
                 let tx = pad.x + (sx / max_x) * (track_w - tw);
                 self.push(DisplayItem::RoundRect {
-                    rect: Rect::new(tx + 1.0, pad.bottom() - bar + 1.0, (tw - 2.0).max(1.0), (bar - 2.0).max(1.0)),
+                    rect: Rect::new(
+                        tx + 1.0,
+                        pad.bottom() - bar + 1.0,
+                        (tw - 2.0).max(1.0),
+                        (bar - 2.0).max(1.0),
+                    ),
                     radii: Radii::uniform(bar / 2.0),
                     color: thumb_col,
                 });
@@ -2251,6 +2273,16 @@ impl<'a> Lay<'a> {
                 }
                 BgImage::Url(u) => {
                     let Some(pic) = self.images.get(&**u) else {
+                        // Imagem de máscara que não chegou (ainda, ou
+                        // falhou): é uma camada transparente, que esconde
+                        // tudo; não some, senão a caixa aparece inteira.
+                        layers.push(MaskLayer {
+                            image: MaskImage::Items(Vec::new()),
+                            tiles: Vec::new(),
+                            clip: rect,
+                            composite: nth(&m.composites, i, Default::default()),
+                            luminance: false,
+                        });
                         continue;
                     };
                     (
@@ -3212,7 +3244,10 @@ impl<'a> Lay<'a> {
                     self.text_shadow(fx, baseline, text, font, sh, fade);
                 }
             }
-            let fg_tag = tag_of(s, TagProp::Color);
+            // `-webkit-text-fill-color` troca a cor dos glifos e, como no
+            // Chrome, a dos traços de `text-decoration`.
+            let fill = s.inh().text_fill_color;
+            let fg_tag = tag_of(s, TagProp::Color).filter(|_| fill.is_none());
             if s.bg_clip_text() && s.display == Display::Inline {
                 // Fundo recortado pelos glifos deste pedaço.
                 let glyphs = DisplayItem::Text {
@@ -3233,20 +3268,21 @@ impl<'a> Lay<'a> {
                     baseline,
                     text: text.into(),
                     font,
-                    color: s.color.fade(fade),
+                    color: fill.unwrap_or(s.color).fade(fade),
                 },
                 fg_tag,
             );
             if let Some(t) = self.items.last_mut().and_then(|it| it.tag.as_mut()) {
                 t.2 *= fade.clamp(0.0, 1.0);
             }
+            self.text_stroke(fx, baseline, text, font, s, fade);
             let thick = (s.font_size / 14.0).max(1.0);
             if s.decoration & UNDERLINE != 0 {
                 let uy = baseline + (s.font_size * 0.12).max(1.0);
                 self.push_tagged(
                     DisplayItem::Rect {
                         rect: Rect::new(fx, uy, w, thick),
-                        color: s.color,
+                        color: fill.unwrap_or(s.color),
                     },
                     fg_tag,
                 );
@@ -3256,7 +3292,7 @@ impl<'a> Lay<'a> {
                 self.push_tagged(
                     DisplayItem::Rect {
                         rect: Rect::new(fx, ly, w, thick),
-                        color: s.color,
+                        color: fill.unwrap_or(s.color),
                     },
                     fg_tag,
                 );
@@ -3538,6 +3574,36 @@ impl<'a> Lay<'a> {
         }
     }
 
+    /// `-webkit-text-stroke`: o contorno dos glifos, por cima do
+    /// preenchimento, numa camada cujo filtro troca o alfa pelo anel.
+    fn text_stroke(
+        &mut self,
+        x: f32,
+        baseline: f32,
+        text: &str,
+        font: FontSpec,
+        s: &ComputedStyle,
+        fade: f32,
+    ) {
+        let width = s.inh().text_stroke_width;
+        let color = s.inh().text_stroke_color.unwrap_or(s.color).fade(fade);
+        if width <= 0.0 || color.is_transparent() || text.trim().is_empty() {
+            return;
+        }
+        let saved = self.layer;
+        let mut l = Layer::new(Rect::default());
+        l.filters.push(Filter::Stroke { width, color });
+        self.open_layer(l);
+        self.push(DisplayItem::Text {
+            x,
+            baseline,
+            text: text.into(),
+            font,
+            color: Color::BLACK,
+        });
+        self.layer = saved;
+    }
+
     /// Uma sombra de `text-shadow`: cópia deslocada do texto, desfocada numa
     /// camada própria quando há `blur`.
     fn text_shadow(
@@ -3651,6 +3717,23 @@ impl<'a> Lay<'a> {
                 }
             }
             "audio" => (Some(w.unwrap_or(300.0)), Some(h.unwrap_or(40.0)), None),
+            "video" => {
+                let key = format!("__video:{}", node.0);
+                if let Some(p) = self.images.get(key.as_str()) {
+                    let ratio = p.width / p.height.max(1e-3);
+                    return match (w, h) {
+                        (Some(w), Some(h)) => (Some(w), Some(h), Some(w / h)),
+                        (Some(w), None) => (Some(w), Some(w / ratio), Some(ratio)),
+                        (None, Some(h)) => (Some(h * ratio), Some(h), Some(ratio)),
+                        (None, None) => (Some(p.width), Some(p.height), Some(ratio)),
+                    };
+                }
+                (
+                    Some(w.unwrap_or(300.0)),
+                    Some(h.unwrap_or(150.0)),
+                    Some(w.unwrap_or(300.0) / h.unwrap_or(150.0)),
+                )
+            }
             _ => (
                 Some(w.unwrap_or(300.0)),
                 Some(h.unwrap_or(150.0)),
@@ -3763,9 +3846,14 @@ impl<'a> Lay<'a> {
                 if let Some(pic) = poster {
                     self.paint_fit_image(pic, s, content, radii);
                 }
+                let key = format!("__video:{}", node.0);
+                let frame = self.images.get(key.as_str());
+                if let Some(pic) = frame {
+                    self.paint_fit_image(pic, s, content, radii);
+                }
                 if e.attr("controls").is_some() {
                     self.paint_media_controls(node, content, true);
-                } else if poster.is_none() {
+                } else if poster.is_none() && frame.is_none() {
                     let d = content.w.min(content.h).clamp(16.0, 44.0);
                     let cx = content.x + content.w / 2.0;
                     let cy = content.y + content.h / 2.0;
@@ -3872,13 +3960,7 @@ impl<'a> Lay<'a> {
         }
     }
 
-    fn paint_fit_image(
-        &mut self,
-        pic: &Picture,
-        s: &ComputedStyle,
-        content: Rect,
-        radii: Radii,
-    ) {
+    fn paint_fit_image(&mut self, pic: &Picture, s: &ComputedStyle, content: Rect, radii: Radii) {
         let (iw, ih) = (pic.width.max(1e-3), pic.height.max(1e-3));
         let dest = match s.object_fit {
             ObjectFit::Fill => content,
@@ -4038,7 +4120,11 @@ impl<'a> Lay<'a> {
                     .fold(0.0f32, f32::max);
                 // Espaço da seta (como no Chrome: ~20px à direita).
                 c.content_w = widest + if native { 20.0 } else { 0.0 };
-                c.kind = if native { CtlKind::Select } else { CtlKind::Text };
+                c.kind = if native {
+                    CtlKind::Select
+                } else {
+                    CtlKind::Text
+                };
             }
         }
         Some(c)
@@ -4069,7 +4155,11 @@ impl<'a> Lay<'a> {
                     radii: Radii::uniform(radius),
                     color: edge,
                 });
-                let fill = if checked && !radio { accent } else { Color::WHITE };
+                let fill = if checked && !radio {
+                    accent
+                } else {
+                    Color::WHITE
+                };
                 self.push(DisplayItem::RoundRect {
                     rect: r.inset(1.0),
                     radii: Radii::uniform((radius - 1.0).max(0.0)),
@@ -5133,6 +5223,23 @@ impl<'a> Lay<'a> {
     // --------------------------------------------------------------- grid
 
     fn grid_tracks(&self, s: &ComputedStyle, w: f32) -> Vec<Track> {
+        let mut t = self.grid_tracks_explicit(s, w);
+        if let Some(a) = &s.grid_areas {
+            let auto = Track {
+                min: None,
+                max: TrackMax::Auto,
+            };
+            if s.grid_cols.is_none() {
+                t.clear();
+            }
+            while t.len() < a.cols as usize {
+                t.push(auto);
+            }
+        }
+        t
+    }
+
+    fn grid_tracks_explicit(&self, s: &ComputedStyle, w: f32) -> Vec<Track> {
         let fr = Track {
             min: None,
             max: TrackMax::Fr(1.0),
@@ -5178,14 +5285,14 @@ impl<'a> Lay<'a> {
     ) -> f32 {
         let start = self.mark();
         let (h, rows) = self.grid_pass(node, s, x, y, w, 0.0);
-        // `align-content: normal` estica as linhas `auto` até a altura do
-        // contêiner (definida, ou o mínimo): refaz com a sobra dividida.
+        // `align-content: normal` estica as linhas `auto` (ou as `fr`, se
+        // houver) até a altura do contêiner (definida, ou o mínimo): refaz
+        // com a sobra dividida.
         let target = hd.def.unwrap_or(hd.min);
         if rows > 0 && target > h + 0.5 {
             Stats::bump(&self.stats.grid_redo);
             self.rollback(start);
-            let extra = (target - h) / rows as f32;
-            return self.grid_pass(node, s, x, y, w, extra).0;
+            return self.grid_pass(node, s, x, y, w, target - h).0;
         }
         h
     }
@@ -5198,8 +5305,8 @@ impl<'a> Lay<'a> {
         self.layers.truncate(m.layers);
     }
 
-    /// Uma passada da grade; `extra` é somado à altura de cada linha.
-    /// Devolve (altura, número de linhas).
+    /// Uma passada da grade; `extra` é dividido entre as linhas elásticas.
+    /// Devolve (altura, número de linhas elásticas).
     fn grid_pass(
         &mut self,
         node: NodeId,
@@ -5238,20 +5345,33 @@ impl<'a> Lay<'a> {
             c_start: Option<usize>,
             c_span: usize,
         }
+        let areas = s.grid_areas.as_deref();
+        // Linha de um nome (`grid-area: main`): `None` se não há área assim.
+        let name_line = |name: &Option<Arc<str>>, rows: bool, end: bool| -> Option<usize> {
+            let a = areas?;
+            a.line(name.as_deref()?, rows, end).map(usize::from)
+        };
         let specs: Vec<PendingCell> = items
             .iter()
             .map(|it| {
                 let gcol = it.s.map(|cs| cs.grid_col).unwrap_or_default();
                 let grow = it.s.map(|cs| cs.grid_row).unwrap_or_default();
-                let c_start = line_col(gcol.start);
-                let c_end = line_col(gcol.end);
+                let names = it.s.and_then(|cs| cs.grid_names.as_deref());
+                let pick =
+                    |name: Option<&Option<Arc<str>>>, num: Option<usize>, rows, end| match name {
+                        Some(n @ Some(_)) => name_line(n, rows, end),
+                        _ => num,
+                    };
+                let c_start = pick(names.map(|g| &g.col[0]), line_col(gcol.start), false, false)
+                    .map(|v| v.min(n - 1));
+                let c_end = pick(names.map(|g| &g.col[1]), line_col(gcol.end), false, true);
                 let c_span = match (c_start, c_end) {
                     (Some(a), Some(b)) if b > a => b - a,
                     _ => gcol.span.max(1) as usize,
                 }
                 .clamp(1, n);
-                let r_start = line_row(grow.start);
-                let r_end = line_row(grow.end);
+                let r_start = pick(names.map(|g| &g.row[0]), line_row(grow.start), true, false);
+                let r_end = pick(names.map(|g| &g.row[1]), line_row(grow.end), true, true);
                 let r_span = match (r_start, r_end) {
                     (Some(a), Some(b)) if b > a => b - a,
                     _ => grow.span.max(1) as usize,
@@ -5304,6 +5424,7 @@ impl<'a> Lay<'a> {
             cells[idx] = (row, col, sp.c_span);
             mark_occ(&mut occupied, row, sp.r_span, col, sp.c_span);
         }
+        let r_spans: Vec<usize> = specs.iter().map(|sp| sp.r_span).collect();
 
         // Passada 2: itens com linha automática.
         let (mut r, mut c) = (0usize, 0usize);
@@ -5346,7 +5467,23 @@ impl<'a> Lay<'a> {
         let mut size = vec![0.0f32; n];
         let mut fr_total = 0.0;
         let mut autos = Vec::new();
+        // `minmax(a, b)` com `a` < `b`: começa em `a` e cresce até `b` com
+        // o espaço que sobrar (antes das `fr` e do estiramento de `auto`).
+        let mut growable: Vec<(usize, f32)> = Vec::new();
         for (k, t) in tracks.iter().enumerate() {
+            let limit = match t.max {
+                TrackMax::Px(p) => Some(p),
+                TrackMax::Pct(p) => Some(w * p / 100.0),
+                _ => None,
+            };
+            if let Some(lim) = limit {
+                let lo = t.min.unwrap_or(0.0);
+                if lo + 0.01 < lim && t.min != Some(lim) {
+                    size[k] = lo;
+                    growable.push((k, lim));
+                    continue;
+                }
+            }
             match t.max {
                 TrackMax::Px(p) => size[k] = p,
                 TrackMax::Pct(p) => size[k] = w * p / 100.0,
@@ -5373,7 +5510,22 @@ impl<'a> Lay<'a> {
             }
         }
         let gaps = cg * (n - 1) as f32;
-        let free = w - gaps - size.iter().sum::<f32>();
+        let mut free = w - gaps - size.iter().sum::<f32>();
+        // Cresce as trilhas `minmax` por igual até o limite de cada uma.
+        while free > 0.01 && !growable.is_empty() {
+            let each = free / growable.len() as f32;
+            let mut used = 0.0;
+            growable.retain(|&(k, lim)| {
+                let add = each.min(lim - size[k]);
+                size[k] += add;
+                used += add;
+                lim - size[k] > 0.01
+            });
+            free -= used;
+            if used <= 0.01 {
+                break;
+            }
+        }
         if fr_total > 0.0 {
             for (k, t) in tracks.iter().enumerate() {
                 if let TrackMax::Fr(f) = t.max {
@@ -5390,12 +5542,56 @@ impl<'a> Lay<'a> {
             .map(|k| size[..k].iter().sum::<f32>() + cg * k as f32)
             .collect();
 
-        // Linhas da grade.
+        // Linhas da grade: as que têm itens e as explícitas (áreas,
+        // `grid-template-rows`).
+        let mut rows = cells
+            .iter()
+            .zip(&r_spans)
+            .map(|(c, rs)| c.0 + rs)
+            .max()
+            .unwrap_or(0);
+        rows = rows.max(areas.map_or(0, |a| a.rows as usize));
+        let row_tracks: &[Track] = s.grid_rows.as_deref().map_or(&[], |g| &g.tracks);
+        rows = rows.max(row_tracks.len()).min(1024);
+        let row_track = |r: usize| row_tracks.get(r).copied();
+        // Quem recebe a sobra: as linhas `fr` (pelo peso); sem elas, as
+        // `auto` (incluídas as implícitas).
+        let fr_sum: f32 = (0..rows)
+            .filter_map(|r| match row_track(r)?.max {
+                TrackMax::Fr(f) => Some(f),
+                _ => None,
+            })
+            .sum();
+        let stretchy = |r: usize| -> f32 {
+            match row_track(r).map(|t| t.max) {
+                Some(TrackMax::Fr(f)) if fr_sum > 0.0 => f / fr_sum,
+                _ if fr_sum > 0.0 => 0.0,
+                Some(TrackMax::Px(_)) | Some(TrackMax::Pct(_)) => 0.0,
+                _ => 1.0,
+            }
+        };
+        let n_stretch: f32 = if fr_sum > 0.0 {
+            1.0
+        } else {
+            (0..rows).map(stretchy).sum()
+        };
+        let share = |r: usize| -> f32 {
+            if n_stretch > 0.0 {
+                extra * stretchy(r) / if fr_sum > 0.0 { 1.0 } else { n_stretch }
+            } else {
+                0.0
+            }
+        };
+        // Itens que cruzam linhas: (linha final, topo da linha inicial,
+        // altura com margens).
+        let mut spanning: Vec<(usize, f32, f32)> = Vec::new();
+        let mut row_top = Vec::with_capacity(rows);
         let mut cy = y;
-        let rows = cells.iter().map(|c| c.0 + 1).max().unwrap_or(0);
         for row in 0..rows {
+            row_top.push(cy);
             let mut placed = Vec::new();
             let mut aligns = Vec::new();
+            let mut spans = Vec::new();
             for (idx, it) in items.iter().enumerate() {
                 if cells[idx].0 != row {
                     continue;
@@ -5423,7 +5619,8 @@ impl<'a> Lay<'a> {
                             Len::Auto if justify == Align::Stretch && !al && !ar => room,
                             Len::Auto | Len::Fit => {
                                 let c = if self.is_replaced(it.node) {
-                                    self.replaced_size(it.node, cs, cw, None, Force::default()).0
+                                    self.replaced_size(it.node, cs, cw, None, Force::default())
+                                        .0
                                         + bp
                                 } else {
                                     self.max_content(it.node) - m[LEFT] - m[RIGHT]
@@ -5497,18 +5694,45 @@ impl<'a> Lay<'a> {
                     forced: false,
                 });
                 aligns.push((m, align, h_auto));
+                spans.push(r_spans[idx]);
             }
-            let row_h = placed
+            let mut row_h = placed
                 .iter()
                 .zip(&aligns)
-                .map(|(p, a)| p.h + a.0[TOP] + a.0[BOTTOM])
-                .fold(0.0, f32::max)
-                + extra;
+                .zip(&spans)
+                .filter(|(_, &rs)| rs == 1)
+                .map(|((p, a), _)| p.h + a.0[TOP] + a.0[BOTTOM])
+                .fold(0.0, f32::max);
+            for ((p, a), &rs) in placed.iter().zip(&aligns).zip(&spans) {
+                if rs > 1 {
+                    spanning.push((row + rs - 1, cy, p.h + a.0[TOP] + a.0[BOTTOM]));
+                }
+            }
+            // O que um item de várias linhas ainda precisa, na última delas.
+            for &(last, top, h) in &spanning {
+                if last == row {
+                    row_h = row_h.max(h - (cy - top));
+                }
+            }
+            match row_track(row) {
+                Some(Track {
+                    max: TrackMax::Px(px),
+                    ..
+                }) => row_h = px,
+                Some(t) => row_h = row_h.max(t.min.unwrap_or(0.0)),
+                None => {}
+            }
+            row_h += share(row);
             let acts: Vec<Act> = placed
                 .iter()
                 .zip(&aligns)
-                .map(|(p, (m, align, h_auto))| {
+                .zip(&spans)
+                .map(|((p, (m, align, h_auto)), &rs)| {
                     let free = row_h - p.h - m[TOP] - m[BOTTOM];
+                    if rs > 1 {
+                        // Ainda não se sabe a altura das linhas de baixo.
+                        return Act::Shift(0.0, 0.0);
+                    }
                     match align {
                         Align::Stretch
                             if *h_auto && !p.text && free > 0.5 && self.needs_relayout(p.node) =>
@@ -5530,7 +5754,8 @@ impl<'a> Lay<'a> {
                 cy += s.row_gap;
             }
         }
-        (cy - y, rows)
+        let elastic = (0..rows).filter(|&r| stretchy(r) > 0.0).count();
+        (cy - y, elastic)
     }
 
     // ------------------------------------------------------------- tables
@@ -6030,12 +6255,7 @@ impl<'a> Lay<'a> {
                 let frac = col as f32 / tw.max(1.0);
                 let half = (tw * 0.6 * (1.0 - frac)).max(1.0);
                 self.push(DisplayItem::Rect {
-                    rect: Rect::new(
-                        pcx - tw * 0.35 + col as f32,
-                        pcy - half,
-                        1.5,
-                        half * 2.0,
-                    ),
+                    rect: Rect::new(pcx - tw * 0.35 + col as f32, pcy - half, 1.5, half * 2.0),
                     color: Color::WHITE,
                 });
             }

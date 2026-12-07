@@ -73,7 +73,9 @@ const STREAM_CACHE_MAX: usize = 4 << 20;
 /// Corpo de redirecionamento lido para reaproveitar a conexão.
 const DRAIN_MAX: u64 = 64 * 1024;
 
-/// User-Agent compatível com desktop moderno (o mesmo exposto no JS em `navigator.userAgent`).
+/// User-Agent do Rush (o mesmo exposto no JS em `navigator.userAgent`).
+/// Rush se apresenta como Rush: só os tokens de compatibilidade históricos
+/// (`Mozilla/5.0`, `AppleWebKit ... like Gecko`), sem se passar por Chrome.
 pub fn user_agent() -> String {
     let platform = match std::env::consts::OS {
         "windows" => "Windows NT 10.0; Win64; x64",
@@ -81,7 +83,8 @@ pub fn user_agent() -> String {
         _ => "X11; Linux x86_64",
     };
     format!(
-        "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Rush/{}",
+        env!("CARGO_PKG_VERSION")
     )
 }
 
@@ -288,6 +291,31 @@ struct LogNote {
     t0: Instant,
     /// Com `{corpo}` no lugar dos bytes (ou do erro).
     line: String,
+    /// `RUSH_NET_LOG=2` e status de erro: imprime o começo do corpo.
+    dump: bool,
+}
+
+/// `RUSH_NET_LOG=2`: além da linha, mostra corpos de pedidos e de erros.
+fn verbose_log() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("RUSH_NET_LOG").is_some_and(|v| v == "2"))
+}
+
+/// Bytes em hexadecimal, para o log detalhado.
+fn hex(b: &[u8]) -> String {
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Começo legível de um corpo, para o log detalhado.
+fn preview(b: &[u8]) -> String {
+    let n = b.len().min(1500);
+    String::from_utf8_lossy(&b[..n])
+        .chars()
+        .map(|c| if c.is_control() { '·' } else { c })
+        .collect()
 }
 
 /// Corpo de uma resposta ainda por entregar.
@@ -330,6 +358,11 @@ impl Fetched {
                 log,
             } => {
                 let r = body.read_all();
+                if let (Some(n), Ok(b)) = (log.as_ref(), r.as_ref()) {
+                    if n.dump {
+                        eprintln!("[rede]   corpo da resposta: {}", preview(b));
+                    }
+                }
                 inner.log_body(log, &r.as_ref().map(Vec::len).map_err(String::clone));
                 resp.body = r?;
                 if let Some(mut e) = store {
@@ -362,10 +395,28 @@ impl Fetched {
                 }
                 let mut acc = Vec::new();
                 let mut buf = vec![0u8; 64 * 1024];
+                let mut dump = log.as_ref().is_some_and(|n| n.dump);
+                let mut first = log.is_some() && verbose_log();
+                let mut acc_seen = 0usize;
                 loop {
                     match body.read_chunk(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
+                            // Respostas binárias pequenas (protocolos como o
+                            // SABR do YouTube): em hexadecimal.
+                            if first && acc_seen + n < 512 && !dump {
+                                eprintln!(
+                                    "[rede]   corpo da resposta (+{n} B): {}",
+                                    hex(&buf[..n])
+                                );
+                            } else {
+                                first = false;
+                            }
+                            acc_seen += n;
+                            if dump {
+                                eprintln!("[rede]   corpo da resposta: {}", preview(&buf[..n]));
+                                dump = false;
+                            }
                             if store.is_some() {
                                 if acc.len() + n > STREAM_CACHE_MAX {
                                     store = None;
@@ -453,10 +504,9 @@ impl Inner {
         if self.cookie_file.is_none() || !self.jar().is_dirty() {
             return;
         }
-        let due = self
-            .last_save
-            .lock()
-            .map_or(true, |t| t.map_or(true, |prev| prev.elapsed() >= COOKIE_SAVE_EVERY));
+        let due = self.last_save.lock().map_or(true, |t| {
+            t.map_or(true, |prev| prev.elapsed() >= COOKIE_SAVE_EVERY)
+        });
         if due {
             self.save_cookies();
         }
@@ -1124,6 +1174,15 @@ impl Inner {
         } else {
             format!("{method} ")
         };
+        if self.log && verbose_log() && method != "GET" {
+            eprintln!("[rede] >> {method} {url}");
+            for (k, v) in headers {
+                eprintln!("[rede] >>   {k}: {v}");
+            }
+            if let Some(b) = body {
+                eprintln!("[rede] >>   corpo ({} B): {}", b.len(), preview(b));
+            }
+        }
         let raw = match self.transport.send(&hop) {
             Ok(raw) => raw,
             Err(e) => {
@@ -1173,6 +1232,7 @@ impl Inner {
             LogNote {
                 t0,
                 line: format!("{} {{corpo}}{wait}  {method_s}{url}{note}", raw.status),
+                dump: verbose_log() && raw.status >= 400,
             }
         });
         let resp = Response {

@@ -48,6 +48,49 @@ pub enum MediaCmd {
     Seek(f64),
     SetVolume(f32, bool),
     Dispose,
+    /// O elemento passou a tocar de um `MediaSource` (descarta o que havia).
+    MseOpen,
+    /// Segmento de inicialização: configuração das faixas.
+    MseTracks(Vec<MseTrack>),
+    /// Amostras codificadas (tempos já com o `timestampOffset`).
+    MseSamples(Vec<MseSample>),
+    /// `SourceBuffer.remove()`: tira as amostras de `[start, end)`.
+    MseRemove {
+        keys: Vec<u32>,
+        start: f64,
+        end: f64,
+    },
+    /// `MediaSource.duration`.
+    MseDuration(f64),
+    /// `endOfStream()` (`true`) ou reabertura (`false`).
+    MseEnd(bool),
+}
+
+/// Faixa de um `SourceBuffer` (do segmento de inicialização).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MseTrack {
+    /// Chave da faixa, única na página.
+    pub key: u32,
+    pub video: bool,
+    /// Codec RFC 6381 (`avc1.64001f`, `mp4a.40.2`).
+    pub codec: String,
+    /// `avcC` (vídeo) ou `AudioSpecificConfig` (áudio).
+    pub config: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Amostra codificada (um quadro de vídeo ou de áudio), em segundos.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MseSample {
+    pub key: u32,
+    pub pts: f64,
+    pub dts: f64,
+    pub duration: f64,
+    pub keyframe: bool,
+    pub data: Vec<u8>,
 }
 
 /// Estado de um `<audio>` ou `<video>` no `rush-webapi`.
@@ -63,6 +106,23 @@ pub struct MediaElementState {
     pub src: String,
     pub has_external_engine: bool,
     pub last_tick_ms: Option<f64>,
+    /// O motor externo já avisou que não consegue decodificar esta fonte.
+    pub error: bool,
+    /// `autoplay` só dispara uma vez por fonte carregada.
+    pub autoplay_started: bool,
+    /// Callback do `MediaSource` ligado (MSE).
+    pub mse: Option<Root>,
+    /// `SourceBuffer`s do `MediaSource` ligado.
+    pub mse_sbs: Vec<u32>,
+    /// `endOfStream()` foi chamado.
+    pub mse_ended: bool,
+    /// Busca em andamento (`seeking`).
+    pub seeking: bool,
+    /// Dimensão dos quadros (`videoWidth`/`videoHeight`).
+    pub video_size: Option<(u32, u32)>,
+    /// Relógio da página (ms) do último estado do motor: o `currentTime`
+    /// avança entre um aviso e outro.
+    pub reported_at: Option<f64>,
 }
 
 impl Default for MediaElementState {
@@ -78,6 +138,14 @@ impl Default for MediaElementState {
             src: String::new(),
             has_external_engine: false,
             last_tick_ms: None,
+            error: false,
+            autoplay_started: false,
+            mse: None,
+            mse_sbs: Vec::new(),
+            mse_ended: false,
+            seeking: false,
+            video_size: None,
+            reported_at: None,
         }
     }
 }
@@ -129,6 +197,12 @@ pub enum Target {
 pub(crate) enum Task {
     /// Chama `f(...args)` com `this = undefined`.
     Call(Root, Vec<Root>),
+    /// Chama `f(n)` sem soltar a raiz de `f` (callbacks de longa vida,
+    /// como o do `MediaSource`).
+    Notify(Root, f64),
+    /// Reavalia o `readyState` de um elemento MSE (depois de uma busca: o
+    /// `seeking` fica `true` até aqui, como no navegador).
+    MediaCheck(NodeId),
     /// Evento simples (sem dados extras).
     Event {
         target: Target,
@@ -261,8 +335,15 @@ pub(crate) struct ObserverReg {
 /// Navegação pedida pelo JS (`location.href = ...`), para o embutidor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavRequest {
-    Load { url: String, replace: bool },
-    Post { url: String, content_type: String, body: Vec<u8> },
+    Load {
+        url: String,
+        replace: bool,
+    },
+    Post {
+        url: String,
+        content_type: String,
+        body: Vec<u8>,
+    },
     NewTab(String),
     Reload,
 }
@@ -325,6 +406,9 @@ pub(crate) struct State {
     pub started_scripts: std::collections::HashSet<NodeId>,
     /// Nós removidos desde a última coleta de nós destacados.
     pub removed_since_gc: usize,
+    /// Quando a próxima coleta de nós destacados pode rodar sozinha (com a
+    /// página em uso): depois de uma, espera um múltiplo da pausa dela.
+    pub(crate) next_detached_gc: Instant,
     pub tasks: VecDeque<Task>,
     pub timers: Timers,
     pub raf: Vec<(u32, Root)>,
@@ -384,6 +468,8 @@ pub(crate) struct State {
     /// `<link>` inseridos por JS esperando a folha (nó, URL).
     pub pending_links: Vec<(NodeId, String)>,
 
+    /// `<script type="importmap">` do documento.
+    pub import_map: crate::importmap::ImportMap,
     /// Scripts por URL: `None` em busca; `Some(Ok(texto))` ou erro.
     pub script_cache: HashMap<String, Option<Result<String, String>>>,
     /// Módulos buscados de antemão (`modules::warm`).
@@ -403,6 +489,9 @@ pub(crate) struct State {
     pub id_index: Option<(u64, HashMap<String, NodeId>)>,
     /// Caixas do último layout (por nó) e a época do documento delas.
     pub boxes: Option<(u64, HashMap<NodeId, BoxRect>)>,
+    /// Caixas novas vindas do embutidor (`set_boxes`): os observadores de
+    /// geometria rodam na próxima vez que o runtime entrar.
+    pub(crate) after_layout_pending: bool,
     pub doc_height: f32,
     pub focused: Option<NodeId>,
     pub focus_visible: bool,
@@ -424,6 +513,14 @@ pub(crate) struct State {
     pub media: HashMap<NodeId, MediaElementState>,
     /// Comandos pendentes para o motor de mídia externo (`NodeId.0, MediaCmd`).
     pub media_cmds: Vec<(u32, MediaCmd)>,
+    /// URL de objeto → callback do `MediaSource` (MSE).
+    pub mse_urls: HashMap<String, Root>,
+    /// Callbacks de `MediaSource` com `Task::Notify` na fila (um por aviso):
+    /// a raiz só é solta depois que o aviso roda.
+    pub(crate) mse_pending: Vec<Root>,
+    pub(crate) source_buffers: HashMap<u32, crate::mse::SourceBufferState>,
+    pub next_sb: u32,
+    pub next_track_key: u32,
     /// Último clique esquerdo (para detectar `dblclick`).
     pub last_click: Option<(Instant, f32, f32, NodeId)>,
     pub rendered_epoch: u64,
@@ -496,6 +593,7 @@ impl State {
             dataset_objs: HashMap::new(),
             started_scripts: std::collections::HashSet::new(),
             removed_since_gc: 0,
+            next_detached_gc: Instant::now(),
             tasks: VecDeque::new(),
             timers: Timers::default(),
             raf: Vec::new(),
@@ -535,6 +633,7 @@ impl State {
             initial_links: Vec::new(),
             initial_styles: Vec::new(),
             pending_links: Vec::new(),
+            import_map: Default::default(),
             script_cache: HashMap::new(),
             warmed: 0,
             script_waiters: Vec::new(),
@@ -547,6 +646,7 @@ impl State {
             selector_cache: HashMap::new(),
             id_index: None,
             boxes: None,
+            after_layout_pending: false,
             doc_height: 0.0,
             focused: None,
             focus_visible: false,
@@ -559,6 +659,11 @@ impl State {
             active_media_scrub: None,
             media: HashMap::new(),
             media_cmds: Vec::new(),
+            mse_urls: HashMap::new(),
+            mse_pending: Vec::new(),
+            source_buffers: HashMap::new(),
+            next_sb: 0,
+            next_track_key: 0,
             last_click: None,
             rendered_epoch: u64::MAX,
             canvases: HashMap::new(),

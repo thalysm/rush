@@ -26,9 +26,8 @@ use std::time::{Duration, Instant};
 use rush_core::motion::{SCROLL_MS, SCROLL_PAGE_MS};
 use rush_core::{FrameClock, SmoothScroll};
 use rush_engine::{
-    BodySink, Destination, FetchedImage, ImageStore, Live, Page, Request, Resource,
-    ResourceLoader, Response, SocketEvent, SocketHandle, SocketRequest, TextPos, TextRun, Update,
-    WebFont,
+    BodySink, Destination, FetchedImage, ImageStore, Live, Page, Request, Resource, ResourceLoader,
+    Response, SocketEvent, SocketHandle, SocketRequest, TextPos, TextRun, Update, WebFont,
 };
 use rush_gfx::{Color, DisplayItem, Rect};
 use rush_ipc::{
@@ -529,6 +528,19 @@ struct Config {
     js: bool,
 }
 
+/// Contadores de `RUSH_VIDEO_STATS` (ver `vstats`).
+static VS_RX_GAP_MS: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_CONV_US: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_PAINT_US: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_OVERWRITTEN: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_ACK_MS: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_LAYOUT_US: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_RASTER_US: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_FULL: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_TICK_US: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_REBUILD: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
 struct Renderer {
     out: Arc<Out>,
     tx: Sender<Event>,
@@ -549,6 +561,14 @@ struct Renderer {
     shown_scroll: Option<i32>,
     shown_gen: u64,
     frame_seq: u64,
+    /// Vídeos que a janela compõe (id → recorte e destino do último quadro):
+    /// os quadros novos deles não repintam a página.
+    composited: HashMap<u32, (IRect, [f32; 4])>,
+    /// `RUSH_VIDEO_STATS`: último quadro de vídeo recebido, se ainda não
+    /// pintado, e quando o último quadro da página foi enviado.
+    vstat_rx: Option<Instant>,
+    vstat_pending: bool,
+    vstat_sent: Option<Instant>,
     awaiting_ack: bool,
     last_input: u64,
     mouse: Option<(f32, f32)>,
@@ -646,6 +666,10 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         shown_scroll: None,
         shown_gen: 0,
         frame_seq: 0,
+        composited: HashMap::new(),
+        vstat_rx: None,
+        vstat_pending: false,
+        vstat_sent: None,
         awaiting_ack: false,
         last_input: 0,
         mouse: None,
@@ -1061,7 +1085,12 @@ impl Renderer {
                 self.last_input = seq;
                 self.input(event);
             }
-            ToRenderer::FrameAck => self.awaiting_ack = false,
+            ToRenderer::FrameAck => {
+                self.awaiting_ack = false;
+                if let Some(t) = self.vstat_sent.take() {
+                    VS_ACK_MS.add(t.elapsed().as_millis() as u64);
+                }
+            }
             ToRenderer::Ping(n) => {
                 self.out.send(&ToBrowser::Pong(n));
             }
@@ -1145,6 +1174,91 @@ impl Renderer {
                     }
                 }
             }
+            ToRenderer::MediaFrame { id, w, h, rgba } => {
+                if crate::vstats::on() {
+                    let now_i = Instant::now();
+                    if let Some(t) = self.vstat_rx {
+                        VS_RX_GAP_MS.add(now_i.duration_since(t).as_millis() as u64);
+                    }
+                    self.vstat_rx = Some(now_i);
+                    if self.vstat_pending {
+                        VS_OVERWRITTEN.add(1);
+                    }
+                    self.vstat_pending = true;
+                }
+                let t_conv = Instant::now();
+                let Some(p) = self.page.as_mut() else { return };
+                // Quadros de vídeo são opacos: empacota direto (sem a
+                // pré-multiplicação de `from_rgba8`).
+                let px: Vec<u32> = rgba
+                    .chunks_exact(4)
+                    .map(|c| 0xff00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
+                    .collect();
+                let img = std::sync::Arc::new(rush_gfx::Image {
+                    width: w,
+                    height: h,
+                    px,
+                });
+                if crate::vstats::on() {
+                    VS_CONV_US.add(t_conv.elapsed().as_micros() as u64);
+                }
+                let key: Box<str> = format!("__video:{id}").into_boxed_str();
+                let old = p.page.images.get(&key).map(|pic| pic.image.clone());
+                if old.is_none() {
+                    if let Some(js) = p.js.as_mut() {
+                        js.set_video_size(id, w, h);
+                    }
+                }
+                p.page.images.insert(
+                    key,
+                    rush_engine::Picture {
+                        image: img.clone(),
+                        width: w as f32,
+                        height: h as f32,
+                    },
+                );
+                p.page.stats.images = p.page.images.len();
+                // Mesmo tamanho do quadro anterior: troca a imagem na display
+                // list e repinta só a caixa do vídeo (sem layout). O
+                // primeiro quadro (ou uma mudança de tamanho) refaz o layout,
+                // que lê esta chave em `paint_replaced`.
+                let composited = self.composited.contains_key(&id);
+                let swapped = match (old, p.live.as_mut()) {
+                    (Some(old), Some(l)) if (old.width, old.height) == (w, h) => {
+                        let mut hit = false;
+                        for item in l.tree.items.iter_mut() {
+                            if let rush_gfx::DisplayItem::Image { image, clip, .. } = item {
+                                if std::sync::Arc::ptr_eq(image, &old) {
+                                    *image = img.clone();
+                                    if !composited {
+                                        self.damage.push(*clip);
+                                    }
+                                    hit = true;
+                                }
+                            }
+                        }
+                        for item in l.tree.fixed.iter_mut() {
+                            if let rush_gfx::DisplayItem::Image { image, clip, .. } = item {
+                                if std::sync::Arc::ptr_eq(image, &old) {
+                                    *image = img.clone();
+                                    if !composited {
+                                        self.fixed_damage.push(*clip);
+                                    }
+                                    hit = true;
+                                }
+                            }
+                        }
+                        hit
+                    }
+                    _ => false,
+                };
+                if !swapped {
+                    if let Some(l) = p.live.as_mut() {
+                        l.invalidate();
+                    }
+                    self.full = true;
+                }
+            }
             ToRenderer::StorageData { id: 0, entries } => {
                 self.preloaded_storage = Some(entries);
             }
@@ -1179,6 +1293,13 @@ impl Renderer {
             return;
         }
         self.nav = c.nav;
+        let mut media_cmds = Vec::new();
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                media_cmds = js.dispose_media();
+            }
+        }
+        self.send_media_cmds(media_cmds);
         self.page = None;
         self.hover_link = None;
         self.full = true;
@@ -1535,16 +1656,64 @@ impl Renderer {
                 multiple,
             });
         }
-        for (id, cmd) in out.media_commands {
+        self.send_media_cmds(out.media_commands);
+    }
+
+    fn send_media_cmds(&self, cmds: Vec<(u32, MediaCmd)>) {
+        for (id, cmd) in cmds {
             let ipc_cmd = match cmd {
                 MediaCmd::Load(url) => MediaCommandKind::Load { url },
                 MediaCmd::Play => MediaCommandKind::Play,
                 MediaCmd::Pause => MediaCommandKind::Pause,
                 MediaCmd::Seek(time_secs) => MediaCommandKind::Seek { time_secs },
-                MediaCmd::SetVolume(volume, muted) => {
-                    MediaCommandKind::SetVolume { volume, muted }
-                }
+                MediaCmd::SetVolume(volume, muted) => MediaCommandKind::SetVolume { volume, muted },
                 MediaCmd::Dispose => MediaCommandKind::Dispose,
+                MediaCmd::MseOpen => MediaCommandKind::MseOpen,
+                MediaCmd::MseTracks(tracks) => MediaCommandKind::MseTracks(
+                    tracks
+                        .into_iter()
+                        .map(|t| rush_ipc::MseTrackMsg {
+                            key: t.key,
+                            video: t.video,
+                            codec: t.codec,
+                            config: t.config,
+                            width: t.width,
+                            height: t.height,
+                            sample_rate: t.sample_rate,
+                            channels: t.channels,
+                        })
+                        .collect(),
+                ),
+                MediaCmd::MseSamples(samples) => {
+                    // Mensagens de até ~16 MB (o teto do IPC é 64 MB).
+                    let mut batch = Vec::new();
+                    let mut size = 0usize;
+                    for s in samples {
+                        size += s.data.len() + 64;
+                        batch.push(rush_ipc::MseSampleMsg {
+                            key: s.key,
+                            pts: s.pts,
+                            dts: s.dts,
+                            duration: s.duration,
+                            keyframe: s.keyframe,
+                            data: s.data,
+                        });
+                        if size >= 16 << 20 || batch.len() >= rush_ipc::MAX_MSE_SAMPLES {
+                            let cmd = MediaCommandKind::MseSamples(std::mem::take(&mut batch));
+                            self.out.send(&ToBrowser::MediaCommand { id, cmd });
+                            size = 0;
+                        }
+                    }
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    MediaCommandKind::MseSamples(batch)
+                }
+                MediaCmd::MseRemove { keys, start, end } => {
+                    MediaCommandKind::MseRemove { keys, start, end }
+                }
+                MediaCmd::MseDuration(d) => MediaCommandKind::MseDuration(d),
+                MediaCmd::MseEnd(b) => MediaCommandKind::MseEnd(b),
             };
             self.out.send(&ToBrowser::MediaCommand { id, cmd: ipc_cmd });
         }
@@ -1593,11 +1762,7 @@ impl Renderer {
                 mods: m,
                 repeat,
             } => self.key_down(&key, &code, &text, m, repeat),
-            InputEvent::KeyUp {
-                key,
-                code,
-                mods: m,
-            } => self.key_up(&key, &code, m),
+            InputEvent::KeyUp { key, code, mods: m } => self.key_up(&key, &code, m),
             InputEvent::TextInput(s) => self.text_input(&s),
             InputEvent::Paste(s) => self.paste(&s),
         }
@@ -1686,7 +1851,8 @@ impl Renderer {
                         let h = (lm.ascent + lm.descent).max(font.size);
                         let mut i = 0;
                         while i + q_chars.len() <= t_chars.len() {
-                            let matched = (0..q_chars.len()).all(|j| t_chars[i + j].1 == q_chars[j]);
+                            let matched =
+                                (0..q_chars.len()).all(|j| t_chars[i + j].1 == q_chars[j]);
                             if matched {
                                 let start_b = t_chars[i].0;
                                 let end_b = if i + q_chars.len() < t_chars.len() {
@@ -1774,12 +1940,9 @@ impl Renderer {
                     ensure_text_runs(p, &self.fonts);
                     if let Some(anchor) = p.sel_anchor {
                         self.fonts.set_scope(Some(p.font_owner));
-                        if let Some(focus) = rush_engine::hit_test_text(
-                            &p.text_runs,
-                            x,
-                            y + p.scroll_y,
-                            &self.fonts,
-                        ) {
+                        if let Some(focus) =
+                            rush_engine::hit_test_text(&p.text_runs, x, y + p.scroll_y, &self.fonts)
+                        {
                             apply_page_selection(p, anchor, focus, &self.fonts);
                             updated_sel = true;
                         }
@@ -1853,7 +2016,8 @@ impl Renderer {
             p.sel_last_click = None;
             p.sel_dragging = false;
             p.sel_moved = true;
-            if let Some((a, b)) = rush_engine::word_range_at(&p.text_runs, doc_x, doc_y, &self.fonts)
+            if let Some((a, b)) =
+                rush_engine::word_range_at(&p.text_runs, doc_x, doc_y, &self.fonts)
             {
                 apply_page_selection(p, a, b, &self.fonts);
             } else {
@@ -2121,6 +2285,24 @@ impl Renderer {
     }
 
     fn maybe_frame(&mut self) {
+        if crate::vstats::on() {
+            crate::vstats::report(
+                "renderer",
+                &VS_LAST,
+                &[
+                    ("chegada intervalo ms", &VS_RX_GAP_MS),
+                    ("conversão µs", &VS_CONV_US),
+                    ("pintura µs", &VS_PAINT_US),
+                    ("sobrescritos", &VS_OVERWRITTEN),
+                    ("ack ms", &VS_ACK_MS),
+                    ("layout µs", &VS_LAYOUT_US),
+                    ("raster µs", &VS_RASTER_US),
+                    ("cheio", &VS_FULL),
+                    ("tick µs", &VS_TICK_US),
+                    ("reconstruções", &VS_REBUILD),
+                ],
+            );
+        }
         if !self.can_frame() {
             return;
         }
@@ -2193,6 +2375,9 @@ impl Renderer {
         let view = Rect::new(0.0, p.scroll_y, vw, vh);
         let t0 = Instant::now();
         let up = live.frame(&p.page, now, view, &self.fonts);
+        if crate::vstats::on() {
+            VS_REBUILD.add(up.full as u64);
+        }
         if up.full {
             let cost = t0.elapsed();
             p.last_rebuild = Instant::now();
@@ -2247,9 +2432,7 @@ impl Renderer {
                     let decoder = rush_image::Decoder;
                     let mut got = Vec::with_capacity(restore_tasks.len() + missing.len());
                     for task in restore_tasks {
-                        match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            task.decode(&decoder)
-                        })) {
+                        match std::panic::catch_unwind(AssertUnwindSafe(|| task.decode(&decoder))) {
                             Ok(Ok(fetched)) => got.push(fetched),
                             Ok(Err(req)) => missing.push(req),
                             Err(_) => {}
@@ -2276,8 +2459,28 @@ impl Renderer {
 
     fn render(&mut self, now: f64) {
         let t0 = Instant::now();
+        // Uma camada `sticky`/`fixed` (ou qualquer filtro/backdrop) é
+        // composta por cima do conteúdo que rola. O deslocamento em-lugar
+        // da superfície só é seguro quando o dano de todas essas camadas é
+        // perfeito; um único retângulo perdido deixa um "fantasma" do quadro
+        // anterior. Nesses casos repintamos o cartão inteiro: o buffer do
+        // raster continua incremental, só a cópia final passa a ser cheia.
+        let has_overlays = self
+            .page
+            .as_ref()
+            .and_then(|p| p.live.as_ref())
+            .is_some_and(|l| !l.tree.sticky.is_empty() || !l.tree.fixed.is_empty());
+        self.full |= has_overlays;
+        let t_lay = Instant::now();
         self.ensure_layout(now);
+        if crate::vstats::on() && self.vstat_pending {
+            VS_LAYOUT_US.add(t_lay.elapsed().as_micros() as u64);
+        }
+        let t_tick = Instant::now();
         self.tick(now);
+        if crate::vstats::on() && self.vstat_pending {
+            VS_TICK_US.add(t_tick.elapsed().as_micros() as u64);
+        }
         let should_sync_images = self.page.as_ref().is_some_and(|p| {
             p.force_image_sync
                 || p.last_image_sync_y
@@ -2296,6 +2499,7 @@ impl Renderer {
         let damage = std::mem::take(&mut self.damage);
         let fixed = std::mem::take(&mut self.fixed_damage);
         self.fonts.set_scope(Some(p.font_owner));
+        let t_ras = Instant::now();
         let (_, changed) = self.raster.update(
             &live.tree,
             p.generation,
@@ -2305,6 +2509,15 @@ impl Renderer {
             &damage,
             &self.fonts,
         );
+        if crate::vstats::on() && self.vstat_pending {
+            VS_RASTER_US.add(t_ras.elapsed().as_micros() as u64);
+            VS_FULL.add(self.full as u64);
+        }
+        // O que mudou por cima dos vídeos compostos pela janela.
+        let mut video_damage: Vec<Rect> = changed.into_iter().collect();
+        for f in &fixed {
+            video_damage.push(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s));
+        }
         let scroll_delta = (!self.full && self.shown_gen == p.generation)
             .then_some(self.shown_scroll)
             .flatten()
@@ -2344,13 +2557,8 @@ impl Renderer {
                     .intersect(&whole);
                 if fr.w > 0.0 && fr.h > 0.0 {
                     dirty_rects.push(fr);
-                    let fr_shifted = raster::snap(Rect::new(
-                        fr.x,
-                        fr.y - d as f32,
-                        fr.w,
-                        fr.h,
-                    ))
-                    .intersect(&whole);
+                    let fr_shifted = raster::snap(Rect::new(fr.x, fr.y - d as f32, fr.w, fr.h))
+                        .intersect(&whole);
                     if fr_shifted.w > 0.0 && fr_shifted.h > 0.0 {
                         dirty_rects.push(fr_shifted);
                     }
@@ -2460,7 +2668,23 @@ impl Renderer {
             page_height: live.tree.height.max(0.0),
             scroll_y: p.scroll_y.max(0.0),
             paint_us,
+            videos: video_layers(
+                &live.tree,
+                &p.page.images,
+                s,
+                scroll,
+                (pw, ph),
+                &video_damage,
+                &self.fonts,
+                &mut self.composited,
+            ),
         };
+        if crate::vstats::on() {
+            if std::mem::take(&mut self.vstat_pending) {
+                VS_PAINT_US.add(paint_us as u64);
+            }
+            self.vstat_sent = Some(Instant::now());
+        }
         if self.out.send(&ToBrowser::Frame(frame)) {
             self.awaiting_ack = true;
         }
@@ -2472,7 +2696,11 @@ impl Renderer {
     // ------------------------------------------------- captura sem janela
 
     fn maybe_capture(&mut self) {
-        if self.capture.is_none() || self.page.is_none() || self.loaded_nav != self.nav || self.nav == 0 {
+        if self.capture.is_none()
+            || self.page.is_none()
+            || self.loaded_nav != self.nav
+            || self.nav == 0
+        {
             return;
         }
         self.queue_dynamic_images();
@@ -2737,6 +2965,109 @@ fn apply_page_selection(p: &mut PageState, a: TextPos, b: TextPos, fonts: &Fonts
     }
 }
 
+/// Os `<video>` visíveis, para a janela compor por cima da página (os
+/// quadros vão direto do decodificador à janela, sem esperar o renderer).
+/// Cada um leva, quando muda (`damage` o toca ou a posição mudou), a camada
+/// do que a página pinta por cima dele: os itens seguintes da display list
+/// (com os recortes e camadas abertos antes) e os `fixed`.
+#[allow(clippy::too_many_arguments)]
+fn video_layers(
+    tree: &rush_engine::LayoutTree,
+    images: &rush_engine::Images,
+    s: f32,
+    scroll: i32,
+    (pw, ph): (u32, u32),
+    damage: &[Rect],
+    fonts: &Fonts,
+    prev: &mut HashMap<u32, (IRect, [f32; 4])>,
+) -> Vec<rush_ipc::VideoLayer> {
+    let vids: Vec<(u32, &Arc<rush_gfx::Image>)> = images
+        .iter()
+        .filter_map(|(k, pic)| {
+            let id = k.strip_prefix("__video:")?.parse().ok()?;
+            Some((id, &pic.image))
+        })
+        .collect();
+    let mut out: Vec<rush_ipc::VideoLayer> = Vec::new();
+    if vids.is_empty() {
+        prev.clear();
+        return out;
+    }
+    let whole = Rect::new(0.0, 0.0, pw as f32, ph as f32);
+    for (fixed, list) in [(false, &tree.items), (true, &tree.fixed)] {
+        for (i, item) in list.iter().enumerate() {
+            let DisplayItem::Image {
+                rect, clip, image, ..
+            } = item
+            else {
+                continue;
+            };
+            let Some(&(id, _)) = vids.iter().find(|(_, img)| Arc::ptr_eq(*img, image)) else {
+                continue;
+            };
+            if out.len() >= rush_ipc::MAX_VIDEO_LAYERS || out.iter().any(|l| l.id == id) {
+                continue;
+            }
+            let dy = if fixed { 0.0 } else { -(scroll as f32) };
+            let dest = Rect::new(rect.x * s, rect.y * s + dy, rect.w * s, rect.h * s);
+            let vis = raster::snap(
+                Rect::new(clip.x * s, clip.y * s + dy, clip.w * s, clip.h * s).intersect(&dest),
+            )
+            .intersect(&whole);
+            if vis.w < 1.0 || vis.h < 1.0 {
+                continue;
+            }
+            let ic = IRect {
+                x: vis.x as u32,
+                y: vis.y as u32,
+                w: vis.w as u32,
+                h: vis.h as u32,
+            };
+            let d = [dest.x, dest.y, dest.w, dest.h];
+            let moved = prev.get(&id) != Some(&(ic, d));
+            let touched = damage.iter().any(|r| {
+                let x = r.intersect(&vis);
+                x.w > 0.0 && x.h > 0.0
+            });
+            let overlay = (moved || touched).then(|| {
+                // Só o que vem depois do vídeo pinta por cima dele; antes,
+                // só recortes e camadas (para fechar os pares certos).
+                let above: Vec<DisplayItem> = list
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, it)| {
+                        *j > i
+                            || (*j < i
+                                && matches!(
+                                    it,
+                                    DisplayItem::Clip(_)
+                                        | DisplayItem::PushLayer(_)
+                                        | DisplayItem::PopLayer
+                                ))
+                    })
+                    .map(|(_, it)| it.clone())
+                    .collect();
+                let mut px = vec![0u32; ic.w as usize * ic.h as usize];
+                let mut c = Canvas::new_transparent(&mut px, ic.w, ic.h);
+                c.draw_list(&above, -vis.x, dy - vis.y, s, fonts);
+                if !fixed {
+                    c.draw_list(&tree.fixed, -vis.x, -vis.y, s, fonts);
+                }
+                px
+            });
+            prev.insert(id, (ic, d));
+            out.push(rush_ipc::VideoLayer {
+                id,
+                dest: d,
+                clip: ic,
+                overlay,
+            });
+        }
+    }
+    prev.retain(|id, _| out.iter().any(|l| l.id == *id));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2794,7 +3125,10 @@ mod tests {
             out[1],
             Event::Msg(ToRenderer::Input {
                 seq: 4,
-                event: InputEvent::Wheel { dy: 75.0, smooth: true }
+                event: InputEvent::Wheel {
+                    dy: 75.0,
+                    smooth: true
+                }
             })
         ));
         assert!(matches!(
@@ -2870,6 +3204,10 @@ mod tests {
             shown_scroll: None,
             shown_gen: 0,
             frame_seq: 0,
+            composited: HashMap::new(),
+            vstat_rx: None,
+            vstat_pending: false,
+            vstat_sent: None,
             awaiting_ack: false,
             last_input: 0,
             mouse: None,

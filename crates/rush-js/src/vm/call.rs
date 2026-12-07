@@ -113,6 +113,7 @@ impl Runtime {
                 let info = c.info.clone();
                 let env = c.env;
                 let ctor = c.ctor;
+                let realm = c.realm;
                 let (athis, ant) = (c.this_val(), c.new_target());
                 let flags = info.ast.flags;
                 match new_target {
@@ -136,7 +137,7 @@ impl Runtime {
                     if ctor == CtorKind::Derived {
                         Value::Empty
                     } else {
-                        let op = self.realm.object_proto;
+                        let op = self.realm_ref(realm).object_proto;
                         let proto = self.proto_from_ctor(nt, op)?;
                         Value::Object(self.alloc_obj(Object::new(proto, ObjKind::Ordinary)))
                     }
@@ -146,12 +147,19 @@ impl Runtime {
                         t
                     } else {
                         match t {
-                            Value::Undefined | Value::Null => Value::Object(self.global_obj()),
+                            Value::Undefined | Value::Null => match self.realm_ref(realm).global {
+                                Some(g) => Value::Object(g),
+                                None => Value::Object(self.global_obj()),
+                            },
                             Value::Object(_) => t,
                             _ => Value::Object(self.to_object(t)?),
                         }
                     }
                 };
+                // Daqui em diante (rest, arguments, corrotina, corpo) é o
+                // realm da função.
+                let saved_realm = self.cur_realm;
+                self.enter_realm(realm);
                 let nparams = code.n_params as usize;
                 let rest = match code.rest_reg {
                     Some(_) => {
@@ -181,6 +189,7 @@ impl Runtime {
                     self.stack[base + r as usize] = v;
                 }
                 if self.frames.len() >= MAX_FRAMES {
+                    self.enter_realm(saved_realm);
                     return Err(self.range_error("Maximum call stack size exceeded"));
                 }
                 // Função async: a corrotina (com a promise do resultado)
@@ -214,12 +223,14 @@ impl Runtime {
                     },
                     construct: new_target.is_some(),
                     derived: ctor == CtorKind::Derived,
+                    saved_realm,
                 });
                 self.pc = 0;
                 Ok(Setup::Frame)
             }
             ObjKind::Native(n) => {
                 let f = n.f;
+                let realm = n.realm;
                 if new_target.is_some() && !n.ctor {
                     let name = self.fn_display_name(fo);
                     return Err(self.type_error(&format!("{name} is not a constructor")));
@@ -232,7 +243,7 @@ impl Runtime {
                 } else {
                     self.stack[fidx + 1]
                 };
-                let r = self.call_native(f, fo, this, fidx + 2, argc, new_target);
+                let r = self.call_native(f, fo, realm, this, fidx + 2, argc, new_target);
                 Ok(Setup::Done(r?))
             }
             ObjKind::Bound(b) => {
@@ -284,10 +295,12 @@ impl Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call_native(
         &mut self,
         f: NativeFn,
         fo: ObjRef,
+        realm: super::RealmId,
         this: Value,
         args_at: usize,
         argc: usize,
@@ -299,6 +312,8 @@ impl Runtime {
         self.native_callee = Some(fo);
         let mark = self.temp_roots.len();
         let saved_in = std::mem::replace(&mut self.in_native, true);
+        let saved_realm = self.cur_realm;
+        self.enter_realm(realm);
         self.native_depth += 1;
         let r = if argc <= 8 {
             let mut buf = [Value::Undefined; 8];
@@ -309,6 +324,7 @@ impl Runtime {
             f(self, this, &v)
         };
         self.native_depth -= 1;
+        self.enter_realm(saved_realm);
         self.temp_roots.truncate(mark);
         self.native_new_target = saved_nt;
         self.native_callee = saved_callee;
@@ -362,7 +378,7 @@ impl Runtime {
             }
             Err(e) => {
                 let (l, c) = info.script.line_col(e.pos);
-                let msg = format!("{} ({}:{}:{})", e.msg, info.script.name, l, c);
+                let msg = Self::syntax_msg(&e.msg, &info.script.name, l, c);
                 Err(self.syntax_error(&msg))
             }
         }
@@ -449,7 +465,13 @@ impl Runtime {
             (Value::Undefined, Value::Undefined)
         };
         let kind = ObjKind::Function(Box::new(Closure::new(
-            info, env, home, ctor, this_val, new_target,
+            info,
+            env,
+            home,
+            ctor,
+            this_val,
+            new_target,
+            self.cur_realm,
         )));
         let fp = match (fl.is_async, fl.is_generator) {
             (true, true) => self.realm.async_generator_function_proto,
@@ -478,7 +500,12 @@ impl Runtime {
         let fp = self.realm.function_proto;
         let nv = Value::String(self.heap.intern_str(name));
         self.function_object(
-            ObjKind::Native(Box::new(Native { f, ctor, data })),
+            ObjKind::Native(Box::new(Native {
+                f,
+                ctor,
+                data,
+                realm: self.cur_realm,
+            })),
             fp,
             nv,
             length,
@@ -531,6 +558,7 @@ impl Runtime {
             ctor,
             Value::Undefined,
             Value::Undefined,
+            self.cur_realm,
         )));
         let nv = self.str_value(&name);
         let f = self.function_object(kind, ctor_parent, nv, length, false);
@@ -580,7 +608,7 @@ impl Runtime {
         kind: u8,
     ) -> JsResult<()> {
         let Value::Symbol(s) = sym else {
-            return Err(self.type_error("nome privado inválido"));
+            return Err(self.type_error("Invalid private name"));
         };
         let k = Key::Sym(s);
         let existing = self.heap.find_own(o, k).is_some();
@@ -801,6 +829,14 @@ impl Runtime {
                 Ok(Some(x)) => {
                     self.temp_roots.push(x);
                     out.push(x);
+                    if out.len() == 2_000_000 && std::env::var_os("RUSH_JS_GC_STACK").is_some() {
+                        let (a, b) = (self.debug_summary(v), self.debug_summary(it));
+                        let c = crate::builtins::console::inspect(self, next);
+                        let d = self.debug_summary(x);
+                        eprintln!(
+                            "[rush-js spread] 2M itens: fonte {a} iter {b} next {c} item {d}"
+                        );
+                    }
                 }
                 Ok(None) => break,
                 Err(e) => {

@@ -239,7 +239,7 @@ impl ImageStore {
         // fora do `ImageStore`.
         let extra: Vec<Box<str>> = images
             .keys()
-            .filter(|k| !k.starts_with("__canvas:"))
+            .filter(|k| !k.starts_with("__canvas:") && !k.starts_with("__video:"))
             .cloned()
             .collect();
         for k in extra {
@@ -400,8 +400,7 @@ mod tests {
         assert!(ImageStore::decoded_bytes(&images) <= 1000);
 
         // Re-decodifica "a" sob demanda: agora "b" (LRU) deve sair.
-        let (redecoded, missing) =
-            store.restore_keys(&["a".into()], &FakeDecoder, &mut images);
+        let (redecoded, missing) = store.restore_keys(&["a".into()], &FakeDecoder, &mut images);
         assert_eq!(redecoded, 1);
         assert!(missing.is_empty());
         assert!(images.contains_key("a"));
@@ -446,8 +445,7 @@ mod tests {
         assert!(images.contains_key("__canvas:1"));
 
         // Ao voltar para Visibility(true), re-decodifica "hero" do cache comprimido.
-        let (redecoded, missing) =
-            store.restore_keys(&["hero".into()], &FakeDecoder, &mut images);
+        let (redecoded, missing) = store.restore_keys(&["hero".into()], &FakeDecoder, &mut images);
         assert_eq!(redecoded, 1);
         assert!(missing.is_empty());
         assert!(images.contains_key("hero"));

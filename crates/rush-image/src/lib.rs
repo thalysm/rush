@@ -30,7 +30,12 @@ fn decode_rgba(bytes: &[u8]) -> Option<RgbaImage> {
 
 impl Decoder {
     /// Decodifica e reduz proporcionalmente para RGBA8 não pré-multiplicado.
-    pub fn decode_rgba_scaled(&self, bytes: &[u8], max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    pub fn decode_rgba_scaled(
+        &self,
+        bytes: &[u8],
+        max_w: u32,
+        max_h: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
         let rgba = decode_rgba(bytes)?;
         let (w, h) = rgba.dimensions();
         if w == 0 || h == 0 {

@@ -6,7 +6,9 @@
 //! nas posições certas depois das ligaduras).
 
 use super::apply::Apply;
-use super::{Buf, Builder, FontRef, GlyphInfo, Pause, Plan, F_GLOBAL, F_MANUAL_JOINERS, F_PER_SYLLABLE};
+use super::{
+    Buf, Builder, FontRef, GlyphInfo, Pause, Plan, F_GLOBAL, F_MANUAL_JOINERS, F_PER_SYLLABLE,
+};
 use crate::ot::Tag;
 use rush_unicode::{GeneralCategory, Script};
 
@@ -221,7 +223,9 @@ impl Machine<'_> {
 
     // n = (ZWNJ? RS)? (N N?)?
     fn n(&self, s: Set) -> Set {
-        let a = self.opt(s, &|s| self.lit(self.opt(s, &|s| self.lit(s, flag(ZWNJ))), flag(RS)));
+        let a = self.opt(s, &|s| {
+            self.lit(self.opt(s, &|s| self.lit(s, flag(ZWNJ))), flag(RS))
+        });
         self.opt(a, &|s| {
             let x = self.lit(s, flag(N));
             self.opt(x, &|s| self.lit(s, flag(N)))
@@ -240,7 +244,8 @@ impl Machine<'_> {
     // matra_group = z* (M | SM? MPst) N? H?
     fn matra_group(&self, s: Set) -> Set {
         let x = self.star(s, &|s| self.lit(s, JOINER));
-        let m = self.lit(x, flag(M)) | self.lit(self.opt(x, &|s| self.lit(s, flag(SM))), flag(MPST));
+        let m =
+            self.lit(x, flag(M)) | self.lit(self.opt(x, &|s| self.lit(s, flag(SM))), flag(MPST));
         let m = self.opt(m, &|s| self.lit(s, flag(N)));
         self.opt(m, &|s| self.lit(s, flag(H)))
     }
@@ -292,7 +297,13 @@ fn find_syllables(buf: &mut Buf) -> bool {
             base: i,
         };
         let s0: Set = 1;
-        let longest = |s: Set| if s == 0 { 0 } else { 127 - s.leading_zeros() as usize };
+        let longest = |s: Set| {
+            if s == 0 {
+                0
+            } else {
+                127 - s.leading_zeros() as usize
+            }
+        };
         let cs = {
             let a = m.opt(s0, &|s| m.lit(s, flag(REPHA) | flag(CS)));
             m.complex_tail(m.cn(a))
@@ -303,7 +314,10 @@ fn find_syllables(buf: &mut Buf) -> bool {
             m.lit(a, flag(ZWJ)) | m.complex_tail(a)
         };
         let sa = {
-            let a = m.lit(m.opt(s0, &|s| m.lit(s, flag(REPHA) | flag(CS))), flag(PLACEHOLDER));
+            let a = m.lit(
+                m.opt(s0, &|s| m.lit(s, flag(REPHA) | flag(CS))),
+                flag(PLACEHOLDER),
+            );
             let b = m.lit(m.opt(s0, &|s| m.reph(s)), flag(DOTTEDCIRCLE));
             m.complex_tail(m.n(a | b))
         };
@@ -488,7 +502,11 @@ fn initial_consonant_syllable(
         && ((ip.reph_mode == RephMode::Implicit && !info[start + 2].is_joiner())
             || (ip.reph_mode == RephMode::Explicit && info[start + 2].cat == ZWJ))
     {
-        let g = [info[start].glyph, info[start + 1].glyph, info[start + 2].glyph];
+        let g = [
+            info[start].glyph,
+            info[start + 1].glyph,
+            info[start + 2].glyph,
+        ];
         if would(ip, font, &ip.rphf, &g[..2])
             || (ip.reph_mode == RephMode::Explicit && would(ip, font, &ip.rphf, &g))
         {
@@ -913,7 +931,11 @@ fn final_syllable(plan: &Plan, ip: &IndicPlan, buf: &mut Buf, start: usize, end:
                             new_pos -= 1;
                         }
                     }
-                    if new_pos > start && info[new_pos - 1].is_halant() && new_pos < end && info[new_pos].is_joiner() {
+                    if new_pos > start
+                        && info[new_pos - 1].is_halant()
+                        && new_pos < end
+                        && info[new_pos].is_joiner()
+                    {
                         new_pos += 1;
                     }
                     buf.merge_clusters(new_pos, i + 1);
@@ -977,7 +999,10 @@ pub(super) fn vowel_constraints(script: Script, chars: &mut Vec<(char, u32)>) {
                 0x090F => matches!(b, 0x0945..=0x0947),
                 _ => false,
             },
-            b"Beng" => matches!((a, b), (0x0985, 0x09BE) | (0x098B, 0x09C3) | (0x098C, 0x09E2)),
+            b"Beng" => matches!(
+                (a, b),
+                (0x0985, 0x09BE) | (0x098B, 0x09C3) | (0x098C, 0x09E2)
+            ),
             b"Guru" => match a {
                 0x0A05 => matches!(b, 0x0A3E | 0x0A48 | 0x0A4C),
                 0x0A72 => matches!(b, 0x0A3F | 0x0A40 | 0x0A47),
@@ -985,7 +1010,10 @@ pub(super) fn vowel_constraints(script: Script, chars: &mut Vec<(char, u32)>) {
                 _ => false,
             },
             b"Gujr" => match a {
-                0x0A85 => matches!(b, 0x0ABE | 0x0AC5 | 0x0AC7 | 0x0AC8 | 0x0AC9 | 0x0ACB | 0x0ACC),
+                0x0A85 => matches!(
+                    b,
+                    0x0ABE | 0x0AC5 | 0x0AC7 | 0x0AC8 | 0x0AC9 | 0x0ACB | 0x0ACC
+                ),
                 0x0AC5 => b == 0x0ABE,
                 _ => false,
             },
@@ -1008,7 +1036,8 @@ pub(super) fn vowel_constraints(script: Script, chars: &mut Vec<(char, u32)>) {
     let mut i = 0;
     while i + 1 < chars.len() {
         let (a, b) = (chars[i].0 as u32, chars[i + 1].0 as u32);
-        if deva && a == 0x0930 && b == 0x094D && chars.get(i + 2).is_some_and(|c| c.0 == '\u{0907}') {
+        if deva && a == 0x0930 && b == 0x094D && chars.get(i + 2).is_some_and(|c| c.0 == '\u{0907}')
+        {
             let cl = chars[i + 2].1;
             chars.insert(i + 2, ('\u{25CC}', cl));
             i += 4;
@@ -1069,4 +1098,3 @@ mod tests {
         assert_eq!(syllables("a"), [(1, 5)]);
     }
 }
-

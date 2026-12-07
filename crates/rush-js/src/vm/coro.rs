@@ -71,6 +71,8 @@ impl Runtime {
         }
         handlers.reverse();
         let f = self.frames.pop().expect("frame");
+        let realm = self.cur_realm;
+        self.enter_realm(f.saved_realm);
         let regs = self.stack.split_off(base);
         self.stack.truncate(base - 2);
         Box::new(SavedFrame {
@@ -82,6 +84,7 @@ impl Runtime {
             new_target: f.new_target,
             regs,
             handlers,
+            realm,
         })
     }
 
@@ -110,6 +113,7 @@ impl Runtime {
             new_target,
             regs,
             handlers,
+            realm,
         } = *saved;
         self.stack
             .push(callee.map_or(Value::Undefined, Value::Object));
@@ -140,7 +144,9 @@ impl Runtime {
             construct: false,
             derived: false,
             co: Some(co),
+            saved_realm: self.cur_realm,
         });
+        self.enter_realm(realm);
         self.pc = pc;
         self.resume_mode = mode;
         let mut throw = None;
@@ -199,6 +205,9 @@ impl Runtime {
     /// função async no caminho rejeita a própria promise e devolve-a ao
     /// chamador; geradores no caminho terminam.
     pub(crate) fn unwind(&mut self, exc: Value, entry: usize) -> Unwound {
+        if let Some(filter) = throw_trace_filter() {
+            self.trace_throw(exc, filter);
+        }
         loop {
             let top = self.frames.len() - 1;
             if let Some(h) = self.handlers.last() {
@@ -225,7 +234,9 @@ impl Runtime {
                     if let Value::Object(po) = p {
                         self.reject_promise(po, exc);
                     }
-                    self.frames.pop();
+                    if let Some(f) = self.frames.pop() {
+                        self.enter_realm(f.saved_realm);
+                    }
                     self.stack.truncate(base - 2);
                     if top == entry {
                         if let Some(f) = self.frames.last() {
@@ -238,7 +249,9 @@ impl Runtime {
                     return Unwound::Continue;
                 }
             }
-            self.frames.pop();
+            if let Some(f) = self.frames.pop() {
+                self.enter_realm(f.saved_realm);
+            }
             self.stack.truncate(base - 2);
             if top == entry {
                 if let Some(f) = self.frames.last() {
@@ -467,5 +480,157 @@ impl Runtime {
             }
         }
         self.async_gen_resume_next(co);
+    }
+}
+
+/// Depuração: `RUSH_JS_THROWS=<trecho do nome do script>` registra no stderr
+/// toda exceção lançada (inclusive as capturadas) em scripts cujo nome
+/// contém o trecho; `*` pega todos. Só as primeiras ocorrências de cada
+/// ponto+mensagem, para não inundar.
+fn throw_trace_filter() -> Option<&'static str> {
+    static F: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        std::env::var("RUSH_JS_THROWS")
+            .ok()
+            .filter(|s| !s.is_empty())
+    })
+    .as_deref()
+}
+
+impl Runtime {
+    /// Resumo de um valor para depuração: construtor e algumas chaves.
+    pub(crate) fn debug_summary(&mut self, v: Value) -> String {
+        let Value::Object(o) = v else {
+            let s = crate::builtins::console::inspect(self, v);
+            return s.chars().take(40).collect();
+        };
+        if self.heap.obj(o).is_callable() {
+            return "fn".into();
+        }
+        let ctor = self.atoms.constructor;
+        let cname = match super::props::get_data_quiet(self, o, ctor) {
+            Some(Value::Object(c)) => {
+                let nm = self.atoms.name;
+                match super::props::get_data_quiet(self, c, nm) {
+                    Some(Value::String(s)) => self.heap.str(s).to_rust(),
+                    _ => "?".into(),
+                }
+            }
+            _ => "-".into(),
+        };
+        let keys: Vec<String> = self
+            .heap
+            .own_keys(o)
+            .into_iter()
+            .take(14)
+            .map(|(k, _)| self.key_display(k))
+            .collect();
+        format!("<{cname}> {{{}}}", keys.join(","))
+    }
+
+    fn trace_throw(&mut self, exc: Value, filter: &str) {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        static SEEN: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+        let Some(f) = self.frames.last() else { return };
+        let file = &f.code.script.name;
+        if filter != "*" && !file.contains(filter) {
+            return;
+        }
+        let pos = f.code.pos_at(self.pc.saturating_sub(1));
+        let (l, c) = f.code.script.line_col(pos);
+        let fname = f.code.name.to_string();
+        let file = file.to_string();
+        // Trecho da fonte em volta do ponto (para achar o identificador).
+        let src = &f.code.script.source;
+        let p = (pos as usize).min(src.len());
+        let mut a = p.saturating_sub(70);
+        while a > 0 && !src.is_char_boundary(a) {
+            a -= 1;
+        }
+        let mut b = (p + 50).min(src.len());
+        while b < src.len() && !src.is_char_boundary(b) {
+            b += 1;
+        }
+        let excerpt = format!("{}⟦{}", &src[a..p], &src[p..b]).replace('\n', " ");
+        let what = match exc {
+            Value::Object(o) => {
+                let sk = self.atoms.stack;
+                match super::props::get_data_quiet(self, o, sk) {
+                    Some(Value::String(s)) => self
+                        .heap
+                        .str(s)
+                        .to_rust()
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string(),
+                    _ => "(objeto)".to_string(),
+                }
+            }
+            Value::String(s) => format!("(string) {}", self.heap.str(s).to_rust()),
+            other => format!("(valor) {}", crate::builtins::console::inspect(self, other)),
+        };
+        let what: String = what.chars().take(200).collect();
+        let key = format!("{l}:{c} {what}");
+        let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let n = g.get_or_insert_with(HashMap::new).entry(key).or_insert(0);
+        *n += 1;
+        if *n <= 2 {
+            let short: String = file
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(40)
+                .collect();
+            eprintln!("[rush-js throw] {short}:{l}:{c} {fname}: {what}\n    em: {excerpt}");
+            // `RUSH_JS_THROWS_STACK=1`: os frames de baixo, com o trecho em cada um.
+            if std::env::var_os("RUSH_JS_THROWS_STACK").is_some() {
+                let n = self.frames.len();
+                self.print_frames(n.saturating_sub(1), 7);
+            }
+        }
+    }
+
+    /// Imprime até `max` frames JS, de `top` (exclusivo) para baixo, com o
+    /// trecho da fonte e os primeiros argumentos de cada um.
+    pub(crate) fn print_frames(&mut self, top: usize, max: usize) {
+        for i in (top.saturating_sub(max)..top).rev() {
+            let f = &self.frames[i];
+            let pc = if i + 1 < self.frames.len() {
+                f.pc
+            } else {
+                self.pc
+            }
+            .saturating_sub(1);
+            let pos = f.code.pos_at(pc);
+            let (l, c) = f.code.script.line_col(pos);
+            let src = &f.code.script.source;
+            let p = (pos as usize).min(src.len());
+            let mut a = p.saturating_sub(90);
+            while a > 0 && !src.is_char_boundary(a) {
+                a -= 1;
+            }
+            let mut b = (p + 40).min(src.len());
+            while b < src.len() && !src.is_char_boundary(b) {
+                b += 1;
+            }
+            let ex = format!("{}⟦{}", &src[a..p], &src[p..b]).replace('\n', " ");
+            eprintln!(
+                "    <- {} [{}:{l}:{c}]: {ex}",
+                f.code.name, f.code.script.name
+            );
+            let (base, mut np) = (f.base, f.code.n_params as usize);
+            if i + 1 == top {
+                // O frame de cima mostra também os registradores.
+                np = np.max(f.code.n_regs as usize).min(24);
+            }
+            let args: Vec<Value> = (0..np.min(24))
+                .filter_map(|k| self.stack.get(base + k).copied())
+                .collect();
+            let desc: Vec<String> = args.into_iter().map(|v| self.debug_summary(v)).collect();
+            eprintln!("       args: {}", desc.join(" | "));
+        }
     }
 }

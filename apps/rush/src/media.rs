@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use rush_engine::ResourceLoader;
 use rush_ipc::{MediaCommandKind, MediaStateMsg, ToRenderer};
 use rush_sys::WaveOut;
+
+use crate::video::{self, VideoDecoder, VideoFrame};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -73,11 +75,24 @@ impl MediaDecoder {
             .map_err(|e| format!("probe failed: {e}"))?;
 
         let format = probed.format;
-        let track = format
-            .tracks()
-            .iter()
-            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-            .ok_or_else(|| "no supported audio track".to_string())?;
+        // Um MP4/WebM de vídeo costuma anunciar a faixa de vídeo primeiro.
+        // Escolher a primeira faixa não-nula faria `codec init failed` e o
+        // `<video>` inteiro cairia no `error`. Probamos cada faixa com o
+        // registro de codecs e ficamos com a primeira que realmente decorna
+        // (hoje, apenas áudio; quadros de vídeo ainda não são pintados).
+        let mut chosen = None;
+        for track in format.tracks().iter().cloned() {
+            if track.codec_params.codec == CODEC_TYPE_NULL {
+                continue;
+            }
+            if let Ok(decoder) = symphonia::default::get_codecs()
+                .make(&track.codec_params, &DecoderOptions::default())
+            {
+                chosen = Some((track, decoder));
+                break;
+            }
+        }
+        let (track, decoder) = chosen.ok_or_else(|| "no supported audio track".to_string())?;
 
         let track_id = track.id;
         let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
@@ -94,10 +109,6 @@ impl MediaDecoder {
             (Some(frames), None) if sample_rate > 0 => frames as f64 / sample_rate as f64,
             _ => f64::NAN,
         };
-
-        let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(|e| format!("codec init failed: {e}"))?;
 
         Ok(MediaDecoder {
             format,
@@ -134,10 +145,9 @@ impl MediaDecoder {
                 Ok(decoded) => {
                     let spec = *decoded.spec();
                     let capacity = decoded.capacity() as u64;
-                    let recreate = self
-                        .sample_buf
-                        .as_ref()
-                        .map_or(true, |b| b.capacity() < decoded.frames() * spec.channels.count());
+                    let recreate = self.sample_buf.as_ref().map_or(true, |b| {
+                        b.capacity() < decoded.frames() * spec.channels.count()
+                    });
                     if recreate {
                         self.sample_buf = Some(SampleBuffer::<i16>::new(capacity, spec));
                     }
@@ -254,14 +264,85 @@ impl MediaManager {
     }
 }
 
+/// Abre um MP4 progressivo no player de amostras se ele tiver vídeo
+/// H.264 (o áudio sozinho continua no symphonia).
+fn progressive_mp4(
+    id: u32,
+    body: &[u8],
+    send: impl Fn(ToRenderer) + Send + 'static,
+) -> Option<crate::mse_player::MsePlayer> {
+    let (tracks, samples) = rush_media::demux_file(body).ok()?;
+    let usable = |t: &rush_media::TrackInfo| {
+        rush_media::codecs::mse_supported(&format!("video/mp4; codecs=\"{}\"", t.codec))
+    };
+    if !tracks
+        .iter()
+        .any(|t| t.kind == rush_media::TrackKind::Video && usable(t))
+    {
+        return None;
+    }
+    let duration = tracks
+        .iter()
+        .filter_map(|t| t.duration)
+        .fold(f64::NAN, f64::max);
+    let msgs = tracks
+        .iter()
+        .filter(|t| usable(t))
+        .map(|t| {
+            let video = t.kind == rush_media::TrackKind::Video;
+            rush_ipc::MseTrackMsg {
+                key: t.id,
+                video,
+                codec: t.codec.clone(),
+                config: if video { t.avcc.clone() } else { t.asc.clone() },
+                width: t.width,
+                height: t.height,
+                sample_rate: t.sample_rate,
+                channels: t.channels,
+            }
+        })
+        .collect();
+    let mut m = crate::mse_player::MsePlayer::new(id, send);
+    m.handle(MediaCommandKind::MseTracks(msgs));
+    m.handle(MediaCommandKind::MseSamples(
+        samples
+            .into_iter()
+            .map(|s| rush_ipc::MseSampleMsg {
+                key: s.track_id,
+                pts: s.pts,
+                dts: s.dts,
+                duration: s.duration,
+                keyframe: s.keyframe,
+                data: s.data,
+            })
+            .collect(),
+    ));
+    m.handle(MediaCommandKind::MseDuration(duration));
+    m.handle(MediaCommandKind::MseEnd(true));
+    Some(m)
+}
+
 fn run_player_thread(
     id: u32,
     rx: Receiver<MediaCommandKind>,
     loader: Arc<dyn ResourceLoader>,
-    send: impl Fn(ToRenderer),
+    send: impl Fn(ToRenderer) + Clone + Send + 'static,
 ) {
+    let send_frames = {
+        let send = send.clone();
+        move |f: VideoFrame| {
+            send(ToRenderer::MediaFrame {
+                id: f.id,
+                w: f.width,
+                h: f.height,
+                rgba: f.rgba,
+            })
+        }
+    };
     let mut decoder: Option<MediaDecoder> = None;
     let mut wave_out: Option<WaveOut> = None;
+    let mut video_player: Option<VideoDecoder> = None;
+    let mut video_path: Option<std::path::PathBuf> = None;
     let mut playing = false;
     let mut ended = false;
     let mut volume: f32 = 1.0;
@@ -271,6 +352,8 @@ fn run_player_thread(
     let mut ready_state: u8 = 0;
     let mut error = false;
     let mut last_emit = Instant::now();
+    // Elemento tocando de um `MediaSource` (MSE): outro player.
+    let mut mse: Option<crate::mse_player::MsePlayer> = None;
 
     let emit = |ready_state: u8,
                 duration: f64,
@@ -290,7 +373,14 @@ fn run_player_thread(
     };
 
     loop {
-        let cmd = if playing {
+        let cmd = if let Some(m) = mse.as_mut() {
+            let wait = m.step();
+            match rx.recv_timeout(wait) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if playing {
             match rx.try_recv() {
                 Ok(c) => Some(c),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -303,9 +393,47 @@ fn run_player_thread(
             }
         };
 
+        let cmd = match cmd {
+            Some(MediaCommandKind::MseOpen) => {
+                playing = false;
+                wave_out = None;
+                decoder = None;
+                if let Some(v) = video_player.as_mut() {
+                    v.dispose();
+                }
+                video_player = None;
+                if let Some(p) = video_path.take() {
+                    video::remove_temp_file(&p);
+                }
+                mse = Some(crate::mse_player::MsePlayer::new(id, send.clone()));
+                continue;
+            }
+            Some(MediaCommandKind::Load { url }) => {
+                mse = None;
+                Some(MediaCommandKind::Load { url })
+            }
+            Some(MediaCommandKind::Dispose) if mse.is_some() => break,
+            Some(c) => match mse.as_mut() {
+                Some(m) => {
+                    m.handle(c);
+                    continue;
+                }
+                None => Some(c),
+            },
+            None if mse.is_some() => continue,
+            None => None,
+        };
         if let Some(cmd) = cmd {
             match cmd {
-                MediaCommandKind::Dispose => break,
+                MediaCommandKind::Dispose => {
+                    if let Some(v) = video_player.as_mut() {
+                        v.dispose();
+                    }
+                    if let Some(p) = video_path.take() {
+                        video::remove_temp_file(&p);
+                    }
+                    break;
+                }
                 MediaCommandKind::Load { url } => {
                     playing = false;
                     ended = false;
@@ -315,12 +443,41 @@ fn run_player_thread(
                     error = false;
                     wave_out = None;
                     decoder = None;
+                    if let Some(v) = video_player.as_mut() {
+                        v.dispose();
+                    }
+                    video_player = None;
+                    if let Some(p) = video_path.take() {
+                        video::remove_temp_file(&p);
+                    }
                     if let Ok(res) = loader.fetch_subresource(&url) {
+                        // MP4 com H.264/AAC: nosso demuxer e o mesmo player
+                        // do MSE (sem processo externo).
+                        if let Some(mut m) = progressive_mp4(id, &res.body, send.clone()) {
+                            m.set_volume(volume, muted);
+                            mse = Some(m);
+                            continue;
+                        }
                         let hint = if !res.content_type.is_empty() {
                             res.content_type.as_str()
                         } else {
                             url.as_str()
                         };
+                        let frames = video::temp_media_file(id, &url, &res.content_type, &res.body)
+                            .and_then(|p| video::probe(&p).map(|info| (p, info)));
+                        if let Some((path, info)) = frames {
+                            if info.duration.is_finite() && info.duration > 0.0 {
+                                duration = duration.max(info.duration);
+                            }
+                            ready_state = 4;
+                            video_player = Some(VideoDecoder::start(
+                                id,
+                                path.clone(),
+                                info,
+                                send_frames.clone(),
+                            ));
+                            video_path = Some(path);
+                        }
                         match MediaDecoder::open(res.body, Some(hint)) {
                             Ok(dec) => {
                                 duration = dec.duration_secs;
@@ -332,7 +489,10 @@ fn run_player_thread(
                                 decoder = Some(dec);
                             }
                             Err(_) => {
-                                error = true;
+                                // Um arquivo só de vídeo não tem faixa de
+                                // áudio: isso não é erro se os quadros foram
+                                // iniciados.
+                                error = video_player.is_none();
                             }
                         }
                     } else {
@@ -342,7 +502,7 @@ fn run_player_thread(
                     last_emit = Instant::now();
                 }
                 MediaCommandKind::Play => {
-                    if decoder.is_some() {
+                    if decoder.is_some() || video_player.is_some() {
                         if ended {
                             if let Some(dec) = decoder.as_mut() {
                                 let _ = dec.seek(0.0);
@@ -351,6 +511,9 @@ fn run_player_thread(
                             ended = false;
                         }
                         playing = true;
+                        if let Some(v) = video_player.as_ref() {
+                            v.play(current_time);
+                        }
                     }
                     emit(ready_state, duration, current_time, playing, ended, error);
                     last_emit = Instant::now();
@@ -359,6 +522,9 @@ fn run_player_thread(
                     playing = false;
                     if let Some(w) = wave_out.as_mut() {
                         w.reset();
+                    }
+                    if let Some(v) = video_player.as_ref() {
+                        v.pause();
                     }
                     emit(ready_state, duration, current_time, playing, ended, error);
                     last_emit = Instant::now();
@@ -376,6 +542,9 @@ fn run_player_thread(
                             if let Some(w) = wave_out.as_mut() {
                                 w.reset();
                             }
+                            if let Some(v) = video_player.as_ref() {
+                                v.seek(target);
+                            }
                         }
                     }
                     emit(ready_state, duration, current_time, playing, ended, error);
@@ -391,44 +560,62 @@ fn run_player_thread(
                         w.set_volume(if muted { 0.0 } else { volume });
                     }
                 }
+                // Comandos de MSE sem `MseOpen` antes: ignorados.
+                _ => {}
             }
             continue;
         }
 
-        if playing {
-            let Some(dec) = decoder.as_mut() else {
+        if playing && decoder.is_none() {
+            // Arquivo só de vídeo: o áudio não avança o relógio.
+            if video_player.is_none() {
                 playing = false;
                 continue;
-            };
-            match dec.next_pcm_chunk() {
-                Ok(Some(samples)) => {
-                    let frames = samples.len() / dec.channels.max(1) as usize;
-                    let chunk_secs = frames as f64 / dec.sample_rate.max(1) as f64;
-                    if let Some(w) = wave_out.as_mut() {
-                        let _ = w.write_pcm_i16(&samples);
-                    } else if chunk_secs > 0.0 {
-                        thread::sleep(Duration::from_secs_f64(chunk_secs.min(0.1)));
+            }
+            thread::sleep(Duration::from_millis(50));
+            current_time += 0.05;
+            if duration.is_finite() && current_time >= duration {
+                playing = false;
+                ended = true;
+                current_time = duration;
+            }
+            if last_emit.elapsed() >= Duration::from_millis(200) {
+                emit(ready_state, duration, current_time, playing, ended, error);
+                last_emit = Instant::now();
+            }
+        }
+        if playing {
+            if let Some(dec) = decoder.as_mut() {
+                match dec.next_pcm_chunk() {
+                    Ok(Some(samples)) => {
+                        let frames = samples.len() / dec.channels.max(1) as usize;
+                        let chunk_secs = frames as f64 / dec.sample_rate.max(1) as f64;
+                        if let Some(w) = wave_out.as_mut() {
+                            let _ = w.write_pcm_i16(&samples);
+                        } else if chunk_secs > 0.0 {
+                            thread::sleep(Duration::from_secs_f64(chunk_secs.min(0.1)));
+                        }
+                        current_time += chunk_secs;
+                        if last_emit.elapsed() >= Duration::from_millis(200) {
+                            emit(ready_state, duration, current_time, playing, ended, error);
+                            last_emit = Instant::now();
+                        }
                     }
-                    current_time += chunk_secs;
-                    if last_emit.elapsed() >= Duration::from_millis(200) {
+                    Ok(None) => {
+                        playing = false;
+                        ended = true;
+                        if duration.is_finite() {
+                            current_time = duration;
+                        }
                         emit(ready_state, duration, current_time, playing, ended, error);
                         last_emit = Instant::now();
                     }
-                }
-                Ok(None) => {
-                    playing = false;
-                    ended = true;
-                    if duration.is_finite() {
-                        current_time = duration;
+                    Err(_) => {
+                        playing = false;
+                        error = true;
+                        emit(ready_state, duration, current_time, playing, ended, error);
+                        last_emit = Instant::now();
                     }
-                    emit(ready_state, duration, current_time, playing, ended, error);
-                    last_emit = Instant::now();
-                }
-                Err(_) => {
-                    playing = false;
-                    error = true;
-                    emit(ready_state, duration, current_time, playing, ended, error);
-                    last_emit = Instant::now();
                 }
             }
         }
@@ -492,7 +679,10 @@ mod tests {
         let mut dec = MediaDecoder::open(wav, Some("test.wav")).expect("open wav");
         assert!((dec.duration_secs - 1.0).abs() < 0.01);
         dec.seek(0.5).expect("seek to 0.5s");
-        let chunk = dec.next_pcm_chunk().expect("read chunk").expect("non-empty chunk");
+        let chunk = dec
+            .next_pcm_chunk()
+            .expect("read chunk")
+            .expect("non-empty chunk");
         assert!(!chunk.is_empty());
     }
 }

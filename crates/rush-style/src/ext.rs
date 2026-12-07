@@ -12,7 +12,7 @@ use rush_css::{parse_color, Value};
 use rush_gfx::Color;
 
 use crate::apply::{bg_position, bg_repeat, bg_size, length};
-use crate::{BgPos, BgSize, ComputedStyle, LenCtx, Len, ListStyle};
+use crate::{BgPos, BgSize, ComputedStyle, Len, LenCtx, ListStyle};
 
 /// Um pedaço de `content` (`::before`/`::after`).
 #[derive(Clone, Debug, PartialEq)]
@@ -191,6 +191,12 @@ pub struct Inh {
     pub word_break: u8,
     /// `line-break`: 0 normal/auto, 1 strict, 2 loose, 3 anywhere.
     pub line_break: u8,
+    /// `-webkit-text-stroke-width`, em px.
+    pub text_stroke_width: f32,
+    /// `-webkit-text-stroke-color` (`None` = `currentcolor`).
+    pub text_stroke_color: Option<Color>,
+    /// `-webkit-text-fill-color` (`None` = `currentcolor`).
+    pub text_fill_color: Option<Color>,
 }
 
 /// Estilos dos pseudo-elementos de um elemento (só os que alguma regra
@@ -502,6 +508,61 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             }
             true
         }
+        "-webkit-text-fill-color" | "-webkit-text-stroke-color" => {
+            let c = if kw == "currentcolor" {
+                None
+            } else {
+                parse_color(v0)
+            };
+            if c.is_none() && kw != "currentcolor" {
+                return Some(false);
+            }
+            if c.is_some() || s.inh.is_some() {
+                let i = s.inh_mut();
+                if name == "-webkit-text-fill-color" {
+                    i.text_fill_color = c;
+                } else {
+                    i.text_stroke_color = c;
+                }
+            }
+            true
+        }
+        "-webkit-text-stroke-width" => match outline_width(v0, c) {
+            Some(w) => {
+                if w > 0.0 || s.inh.is_some() {
+                    s.inh_mut().text_stroke_width = w;
+                }
+                true
+            }
+            None => false,
+        },
+        "-webkit-text-stroke" => {
+            // `<largura> || <cor>`; o que faltar volta ao inicial.
+            let (mut w, mut col, mut ok) = (None, None, vals.len() <= 2);
+            for v in vals {
+                if w.is_none() {
+                    if let Some(x) = outline_width(v, c) {
+                        w = Some(x);
+                        continue;
+                    }
+                }
+                if col.is_none() && (v.is_ident("currentcolor") || parse_color(v).is_some()) {
+                    col = Some(parse_color(v));
+                    continue;
+                }
+                ok = false;
+            }
+            if !ok {
+                return Some(false);
+            }
+            let (w, col) = (w.unwrap_or(0.0), col.flatten());
+            if w > 0.0 || col.is_some() || s.inh.is_some() {
+                let i = s.inh_mut();
+                i.text_stroke_width = w;
+                i.text_stroke_color = col;
+            }
+            true
+        }
         "list-style-image" => {
             let url = match v0 {
                 Value::Url(u) => Some(u.clone()),
@@ -688,10 +749,17 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
         "container-name" => {
             let names: Vec<Box<str>> = vals
                 .iter()
-                .filter_map(|v| v.ident().filter(|k| !k.eq_ignore_ascii_case("none")).map(Into::into))
+                .filter_map(|v| {
+                    v.ident()
+                        .filter(|k| !k.eq_ignore_ascii_case("none"))
+                        .map(Into::into)
+                })
                 .collect();
             if !names.is_empty() || s.ext.is_some() {
-                s.ext_mut().container.get_or_insert_with(Default::default).names = names;
+                s.ext_mut()
+                    .container
+                    .get_or_insert_with(Default::default)
+                    .names = names;
             }
             true
         }
@@ -702,7 +770,11 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
                 .next()
                 .unwrap_or(&[])
                 .iter()
-                .filter_map(|v| v.ident().filter(|k| !k.eq_ignore_ascii_case("none")).map(Into::into))
+                .filter_map(|v| {
+                    v.ident()
+                        .filter(|k| !k.eq_ignore_ascii_case("none"))
+                        .map(Into::into)
+                })
                 .collect();
             let kind = match parts.next().and_then(|p| p.first()).and_then(Value::ident) {
                 Some(k) if k.eq_ignore_ascii_case("inline-size") => 1,
@@ -731,7 +803,10 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             true
         }
         "scroll-snap-align" => {
-            let a: Option<Vec<Snap>> = vals.iter().map(|v| v.ident().and_then(|k| snap(&k.to_ascii_lowercase()))).collect();
+            let a: Option<Vec<Snap>> = vals
+                .iter()
+                .map(|v| v.ident().and_then(|k| snap(&k.to_ascii_lowercase())))
+                .collect();
             let Some(a) = a else { return Some(false) };
             let (y, x) = match a.as_slice() {
                 [one] => (*one, *one),
@@ -783,7 +858,9 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             true
         }
         "scroll-padding" | "scroll-padding-top" | "scroll-padding-block-start" => {
-            let Some(p) = px(v0, c) else { return Some(true) };
+            let Some(p) = px(v0, c) else {
+                return Some(true);
+            };
             if name == "scroll-padding" {
                 s.ext_mut().scroll.padding = [p; 4];
             } else if p != s.ext().scroll.padding[0] {
@@ -828,7 +905,12 @@ pub(crate) fn bg_lists(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &Le
                                 fixed = true;
                             } else if matches!(
                                 k.as_str(),
-                                "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
+                                "repeat"
+                                    | "no-repeat"
+                                    | "repeat-x"
+                                    | "repeat-y"
+                                    | "space"
+                                    | "round"
                             ) {
                                 rep.push(v.clone());
                             } else if after_slash
@@ -836,7 +918,10 @@ pub(crate) fn bg_lists(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &Le
                             {
                                 size.push(v.clone());
                             } else if !after_slash
-                                && matches!(k.as_str(), "left" | "right" | "top" | "bottom" | "center")
+                                && matches!(
+                                    k.as_str(),
+                                    "left" | "right" | "top" | "bottom" | "center"
+                                )
                             {
                                 pos.push(v.clone());
                             }
@@ -859,13 +944,11 @@ pub(crate) fn bg_lists(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &Le
                     [one] => (*one, *one),
                     [a, b, ..] => (*a, *b),
                 };
-                l.origins.push(if o == BgBox::Text { BgBox::Padding } else { o });
+                l.origins
+                    .push(if o == BgBox::Text { BgBox::Padding } else { o });
                 l.clips.push(cl);
                 l.fixed.push(fixed);
-                any |= layers.len() > 1
-                    || cl != BgBox::Border
-                    || o != BgBox::Padding
-                    || fixed;
+                any |= layers.len() > 1 || cl != BgBox::Border || o != BgBox::Padding || fixed;
             }
             if any {
                 s.ext_mut().bg = Some(Arc::new(l));

@@ -184,6 +184,67 @@ pub fn to_fixed(x: f64, digits: usize) -> String {
     s
 }
 
+/// `sig` dígitos significativos de `x` (finito, > 0) e o expoente decimal,
+/// arredondando pelo valor binário exato com empates para cima (o ECMAScript
+/// escolhe o maior `n`; o `{:e}` do Rust iria para o par).
+pub fn sig_digits(x: f64, sig: usize) -> (String, i32) {
+    // 1100 casas bastam para a expansão decimal exata de qualquer f64.
+    let full = format!("{:.1100e}", x);
+    let (mant, exp) = full.split_once('e').unwrap_or((&full, "0"));
+    let mut e: i32 = exp.parse().unwrap_or(0);
+    let all: Vec<u8> = mant.bytes().filter(u8::is_ascii_digit).collect();
+    let mut d: Vec<u8> = all[..sig.min(all.len())].to_vec();
+    while d.len() < sig {
+        d.push(b'0');
+    }
+    if all.get(sig).is_some_and(|&c| c >= b'5') {
+        let mut i = d.len();
+        loop {
+            if i == 0 {
+                d.insert(0, b'1');
+                d.pop();
+                e += 1;
+                break;
+            }
+            i -= 1;
+            if d[i] == b'9' {
+                d[i] = b'0';
+            } else {
+                d[i] += 1;
+                break;
+            }
+        }
+    }
+    (String::from_utf8(d).unwrap_or_default(), e)
+}
+
+/// `Number.prototype.toExponential(f)`; `f = None` usa o mínimo de dígitos.
+pub fn to_exponential(x: f64, f: Option<usize>) -> String {
+    if !x.is_finite() {
+        return number_to_string(x);
+    }
+    let neg = x < 0.0;
+    let x = x.abs();
+    let (digits, e) = if x == 0.0 {
+        ("0".repeat(f.unwrap_or(0) + 1), 0)
+    } else {
+        match f {
+            Some(f) => sig_digits(x, f + 1),
+            None => {
+                let (d, k) = shortest_digits(x);
+                (d, k - 1)
+            }
+        }
+    };
+    let mut m = digits[..1].to_string();
+    if digits.len() > 1 {
+        m.push('.');
+        m.push_str(&digits[1..]);
+    }
+    let sign = if neg { "-" } else { "" };
+    format!("{sign}{m}e{}{}", if e < 0 { '-' } else { '+' }, e.abs())
+}
+
 /// `Number.prototype.toPrecision(p)`.
 pub fn to_precision(x: f64, p: usize) -> String {
     if !x.is_finite() {
@@ -199,10 +260,7 @@ pub fn to_precision(x: f64, p: usize) -> String {
     }
     let neg = x < 0.0;
     let x = x.abs();
-    let s = format!("{:.*e}", p - 1, x);
-    let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
-    let e: i32 = exp.parse().unwrap_or(0);
-    let digits: String = mant.chars().filter(|c| c.is_ascii_digit()).collect();
+    let (digits, e) = sig_digits(x, p);
     let out = if e < -6 || e >= p as i32 {
         let mut m = digits[..1].to_string();
         if p > 1 {

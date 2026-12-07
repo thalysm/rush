@@ -1531,6 +1531,7 @@ fn filter_identity(f: &Filter) -> Filter {
         Filter::Invert(_) => Filter::Invert(0.0),
         Filter::Sepia(_) => Filter::Sepia(0.0),
         Filter::HueRotate(_) => Filter::HueRotate(0.0),
+        Filter::Stroke { .. } => *f,
     }
 }
 

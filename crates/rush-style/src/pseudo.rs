@@ -223,7 +223,10 @@ impl Gen<'_> {
 
     fn quote(&self, open: bool, depth: usize, host: &ComputedStyle) -> String {
         let pairs: Vec<(String, String)> = match host.inh().quotes.as_deref() {
-            Some(p) => p.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            Some(p) => p
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
             None => vec![("“".into(), "”".into()), ("‘".into(), "’".into())],
         };
         if pairs.is_empty() {
@@ -286,9 +289,7 @@ impl Gen<'_> {
                     text.push_str(&self.quote(false, self.quote_depth, ps));
                 }
                 ContentItem::NoOpenQuote => self.quote_depth += 1,
-                ContentItem::NoCloseQuote => {
-                    self.quote_depth = self.quote_depth.saturating_sub(1)
-                }
+                ContentItem::NoCloseQuote => self.quote_depth = self.quote_depth.saturating_sub(1),
                 // Imagens geradas ainda não entram (sem busca da imagem).
                 ContentItem::Url(_) => {}
             }

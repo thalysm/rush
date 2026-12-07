@@ -36,4 +36,7 @@ pub use lexer::SyntaxError;
 pub use parser::{parse_module, parse_script};
 pub use value::{ObjRef, Value};
 pub use vm::module::{resolve_specifier, ModuleLoader};
-pub use vm::{CompileStats, ConsoleLevel, HeapStats, JsError, NativeFn, Root, Runtime, VALUE_SIZE};
+pub use vm::{
+    CompileStats, ConsoleLevel, HeapStats, JsError, NativeFn, RealmId, Root, Runtime, MAX_REALMS,
+    VALUE_SIZE,
+};

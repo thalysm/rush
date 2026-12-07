@@ -218,7 +218,11 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
             self.rx.recv_timeout(timeout).ok()
         }
 
-        fn wait_for(&self, timeout: Duration, mut pred: impl FnMut(&ToBrowser) -> bool) -> ToBrowser {
+        fn wait_for(
+            &self,
+            timeout: Duration,
+            mut pred: impl FnMut(&ToBrowser) -> bool,
+        ) -> ToBrowser {
             let deadline = Instant::now() + timeout;
             while Instant::now() < deadline {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -251,9 +255,10 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         body: b"<!doctype html><html><head><link rel=\"stylesheet\" href=\"/slow.css\"><title>A</title></head><body>A</body></html>".to_vec(),
         error: None,
     }));
-    r1.wait_for(timeout, |m| {
-        matches!(m, ToBrowser::Fetch { req, .. } if req.url.ends_with("/slow.css"))
-    });
+    r1.wait_for(
+        timeout,
+        |m| matches!(m, ToBrowser::Fetch { req, .. } if req.url.ends_with("/slow.css")),
+    );
 
     // 2. Navegação rápida A -> B (mesmo site) sem responder ao /slow.css de A.
     r1.send(&ToRenderer::Commit(Commit {
@@ -261,10 +266,13 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         url: "http://site-a.test/b".into(),
         status: 200,
         content_type: "text/html; charset=utf-8".into(),
-        body: b"<!doctype html><html><head><title>Page B</title></head><body>B</body></html>".to_vec(),
+        body: b"<!doctype html><html><head><title>Page B</title></head><body>B</body></html>"
+            .to_vec(),
         error: None,
     }));
-    let committed_b = r1.wait_for(timeout, |m| matches!(m, ToBrowser::Committed { nav: 2, .. }));
+    let committed_b = r1.wait_for(timeout, |m| {
+        matches!(m, ToBrowser::Committed { nav: 2, .. })
+    });
     assert!(
         matches!(committed_b, ToBrowser::Committed { nav: 2, ref title, .. } if title == "Page B"),
         "{committed_b:?}"
@@ -278,10 +286,13 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         url: "http://site-c.test/c".into(),
         status: 200,
         content_type: "text/html; charset=utf-8".into(),
-        body: b"<!doctype html><html><head><title>Page C</title></head><body>C</body></html>".to_vec(),
+        body: b"<!doctype html><html><head><title>Page C</title></head><body>C</body></html>"
+            .to_vec(),
         error: None,
     }));
-    let committed_c = r2.wait_for(timeout, |m| matches!(m, ToBrowser::Committed { nav: 3, .. }));
+    let committed_c = r2.wait_for(timeout, |m| {
+        matches!(m, ToBrowser::Committed { nav: 3, .. })
+    });
     assert!(
         matches!(committed_c, ToBrowser::Committed { nav: 3, ref title, .. } if title == "Page C"),
         "{committed_c:?}"
@@ -295,10 +306,13 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         url: "http://site-a.test/b".into(),
         status: 200,
         content_type: "text/html; charset=utf-8".into(),
-        body: b"<!doctype html><html><head><title>Page B Back</title></head><body>B</body></html>".to_vec(),
+        body: b"<!doctype html><html><head><title>Page B Back</title></head><body>B</body></html>"
+            .to_vec(),
         error: None,
     }));
-    let committed_back = r1.wait_for(timeout, |m| matches!(m, ToBrowser::Committed { nav: 4, .. }));
+    let committed_back = r1.wait_for(timeout, |m| {
+        matches!(m, ToBrowser::Committed { nav: 4, .. })
+    });
     assert!(
         matches!(committed_back, ToBrowser::Committed { nav: 4, ref title, .. } if title == "Page B Back"),
         "{committed_back:?}"

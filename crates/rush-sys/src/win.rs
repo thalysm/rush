@@ -18,10 +18,10 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
-    AddAccessAllowedAce, AddMandatoryAce, CreateRestrictedToken, CreateWellKnownSid,
-    GetLengthSid, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
-    SetSecurityDescriptorDacl, SetSecurityDescriptorSacl, SetTokenInformation, TokenDefaultDacl,
-    TokenGroups, TokenIntegrityLevel, TokenUser, WinBuiltinAdministratorsSid, WinBuiltinUsersSid,
+    AddAccessAllowedAce, AddMandatoryAce, CreateRestrictedToken, CreateWellKnownSid, GetLengthSid,
+    GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, SetSecurityDescriptorDacl,
+    SetSecurityDescriptorSacl, SetTokenInformation, TokenDefaultDacl, TokenGroups,
+    TokenIntegrityLevel, TokenUser, WinBuiltinAdministratorsSid, WinBuiltinUsersSid,
     WinLocalSystemSid, WinLowLabelSid, WinRestrictedCodeSid, WinWorldSid, ACCESS_ALLOWED_ACE, ACL,
     ACL_REVISION, DISABLE_MAX_PRIVILEGE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SYSTEM_MANDATORY_LABEL_ACE,
@@ -61,7 +61,7 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::SystemServices::{
-    MAXIMUM_ALLOWED, SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID, SECURITY_DESCRIPTOR_REVISION,
+    MAXIMUM_ALLOWED, SECURITY_DESCRIPTOR_REVISION, SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID,
     SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
 };
 use windows_sys::Win32::System::Threading::{
@@ -417,8 +417,7 @@ fn create_sandbox_desktop() -> Option<SandboxDesktop> {
         aces.push(l);
     }
     let mut dacl = build_dacl(&aces).ok()?;
-    let sacl_size =
-        size_of::<ACL>() + size_of::<SYSTEM_MANDATORY_LABEL_ACE>() - 4 + low.len();
+    let sacl_size = size_of::<ACL>() + size_of::<SYSTEM_MANDATORY_LABEL_ACE>() - 4 + low.len();
     let mut sacl = vec![0u64; sacl_size.div_ceil(8)];
     let sacl_ptr = sacl.as_mut_ptr() as *mut ACL;
     // SAFETY: `dacl` e `sacl` estão alinhados e têm espaço suficiente.
@@ -468,14 +467,7 @@ fn create_sandbox_desktop() -> Option<SandboxDesktop> {
         let orig = unsafe { GetProcessWindowStation() };
         if unsafe { SetProcessWindowStation(ws) } != 0 {
             let dt = unsafe {
-                CreateDesktopW(
-                    desk_name.as_ptr(),
-                    null(),
-                    null(),
-                    0,
-                    MAXIMUM_ALLOWED,
-                    &sa,
-                )
+                CreateDesktopW(desk_name.as_ptr(), null(), null(), 0, MAXIMUM_ALLOWED, &sa)
             };
             unsafe { SetProcessWindowStation(orig) };
             let ws_name = user_obj_name(ws);
@@ -498,16 +490,7 @@ fn create_sandbox_desktop() -> Option<SandboxDesktop> {
     // SAFETY: criação de desktop com o mesmo descritor de baixa integridade.
     let cur_ws = unsafe { GetProcessWindowStation() };
     let ws_name = user_obj_name(cur_ws)?;
-    let dt = unsafe {
-        CreateDesktopW(
-            desk_name.as_ptr(),
-            null(),
-            null(),
-            0,
-            MAXIMUM_ALLOWED,
-            &sa,
-        )
-    };
+    let dt = unsafe { CreateDesktopW(desk_name.as_ptr(), null(), null(), 0, MAXIMUM_ALLOWED, &sa) };
     if dt.is_null() {
         return None;
     }
@@ -1162,29 +1145,28 @@ extern "system" {
         dwInstance: usize,
         fdwOpen: u32,
     ) -> u32;
-    fn waveOutPrepareHeader(
-        hwo: *mut core::ffi::c_void,
-        pwh: *mut WaveHdr,
-        cbwh: u32,
-    ) -> u32;
-    fn waveOutWrite(
-        hwo: *mut core::ffi::c_void,
-        pwh: *mut WaveHdr,
-        cbwh: u32,
-    ) -> u32;
-    fn waveOutUnprepareHeader(
-        hwo: *mut core::ffi::c_void,
-        pwh: *mut WaveHdr,
-        cbwh: u32,
-    ) -> u32;
+    fn waveOutPrepareHeader(hwo: *mut core::ffi::c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutWrite(hwo: *mut core::ffi::c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutUnprepareHeader(hwo: *mut core::ffi::c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
     fn waveOutReset(hwo: *mut core::ffi::c_void) -> u32;
     fn waveOutClose(hwo: *mut core::ffi::c_void) -> u32;
     fn waveOutSetVolume(hwo: *mut core::ffi::c_void, dwVolume: u32) -> u32;
+    fn waveOutGetPosition(hwo: *mut core::ffi::c_void, pmmt: *mut MmTime, cbmmt: u32) -> u32;
+    fn waveOutPause(hwo: *mut core::ffi::c_void) -> u32;
+    fn waveOutRestart(hwo: *mut core::ffi::c_void) -> u32;
 }
 
 const WAVE_MAPPER: u32 = u32::MAX;
 const WAVE_FORMAT_PCM: u16 = 1;
 const CALLBACK_NULL: u32 = 0;
+const TIME_SAMPLES: u32 = 0x0002;
+
+/// `MMTIME` (o `union` tem 8 bytes; só usamos o contador de amostras).
+#[repr(C)]
+struct MmTime {
+    w_type: u32,
+    u: [u32; 2],
+}
 const WHDR_DONE: u32 = 0x0000_0001;
 const WHDR_PREPARED: u32 = 0x0000_0002;
 const MMSYSERR_NOERROR: u32 = 0;
@@ -1212,6 +1194,9 @@ struct WaveHdr {
     reserved: usize,
 }
 
+/// Buffers na fila do `waveOut`.
+const WAVE_SLOTS: usize = 8;
+
 struct WaveSlot {
     hdr: Box<WaveHdr>,
     buf: Vec<u8>,
@@ -1220,6 +1205,10 @@ struct WaveSlot {
 pub struct WaveOut {
     handle: *mut core::ffi::c_void,
     slots: Vec<WaveSlot>,
+    /// Último contador de amostras lido (32 bits, dá a volta) e as voltas
+    /// acumuladas, para `played_frames` não regredir.
+    last_pos: u32,
+    wraps: u64,
 }
 
 // SAFETY: `WaveOut` serializes all `waveOut*` calls through `&mut self` and owns its `WaveHdr`/buffer allocations.
@@ -1246,21 +1235,12 @@ impl WaveOut {
         };
         let mut handle: *mut core::ffi::c_void = null_mut();
         // SAFETY: `wfx` is valid for the synchronous `waveOutOpen` call.
-        let res = unsafe {
-            waveOutOpen(
-                &mut handle,
-                WAVE_MAPPER,
-                &wfx,
-                0,
-                0,
-                CALLBACK_NULL,
-            )
-        };
+        let res = unsafe { waveOutOpen(&mut handle, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) };
         if res != MMSYSERR_NOERROR || handle.is_null() {
             return Err(io::Error::other(format!("waveOutOpen failed ({res})")));
         }
-        let mut slots = Vec::with_capacity(4);
-        for _ in 0..4 {
+        let mut slots = Vec::with_capacity(WAVE_SLOTS);
+        for _ in 0..WAVE_SLOTS {
             slots.push(WaveSlot {
                 hdr: Box::new(WaveHdr {
                     lp_data: null_mut(),
@@ -1275,7 +1255,56 @@ impl WaveOut {
                 buf: Vec::new(),
             });
         }
-        Ok(WaveOut { handle, slots })
+        Ok(WaveOut {
+            handle,
+            slots,
+            last_pos: 0,
+            wraps: 0,
+        })
+    }
+
+    /// Buffers livres na fila (escrever num deles não bloqueia).
+    pub fn free_slots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| (s.hdr.dw_flags & WHDR_PREPARED) == 0 || (s.hdr.dw_flags & WHDR_DONE) != 0)
+            .count()
+    }
+
+    /// Quadros de áudio já tocados desde a abertura ou o último `reset`.
+    pub fn played_frames(&mut self) -> u64 {
+        let mut t = MmTime {
+            w_type: TIME_SAMPLES,
+            u: [0; 2],
+        };
+        // SAFETY: `self.handle` é um `HWAVEOUT` aberto e `t` vive durante a
+        // chamada síncrona.
+        let r = unsafe { waveOutGetPosition(self.handle, &mut t, size_of::<MmTime>() as u32) };
+        if r != MMSYSERR_NOERROR || t.w_type != TIME_SAMPLES {
+            return self.wraps + self.last_pos as u64;
+        }
+        let pos = t.u[0];
+        if pos < self.last_pos {
+            self.wraps += 1 << 32;
+        }
+        self.last_pos = pos;
+        self.wraps + pos as u64
+    }
+
+    /// Pausa sem perder o que está na fila.
+    pub fn pause(&mut self) {
+        // SAFETY: `self.handle` é um `HWAVEOUT` aberto.
+        unsafe {
+            waveOutPause(self.handle);
+        }
+    }
+
+    /// Retoma depois de `pause`.
+    pub fn resume(&mut self) {
+        // SAFETY: `self.handle` é um `HWAVEOUT` aberto.
+        unsafe {
+            waveOutRestart(self.handle);
+        }
     }
 
     pub fn write_pcm_i16(&mut self, samples: &[i16]) -> io::Result<()> {
@@ -1285,8 +1314,7 @@ impl WaveOut {
         let mut chosen = None;
         for _ in 0..200 {
             for (idx, slot) in self.slots.iter().enumerate() {
-                if (slot.hdr.dw_flags & WHDR_PREPARED) == 0
-                    || (slot.hdr.dw_flags & WHDR_DONE) != 0
+                if (slot.hdr.dw_flags & WHDR_PREPARED) == 0 || (slot.hdr.dw_flags & WHDR_DONE) != 0
                 {
                     chosen = Some(idx);
                     break;
@@ -1297,18 +1325,13 @@ impl WaveOut {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        let idx = chosen.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::TimedOut, "waveOut queue full")
-        })?;
+        let idx =
+            chosen.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "waveOut queue full"))?;
         let slot = &mut self.slots[idx];
         if (slot.hdr.dw_flags & WHDR_PREPARED) != 0 {
             // SAFETY: header was prepared by `waveOutPrepareHeader` and is marked `WHDR_DONE`.
             unsafe {
-                waveOutUnprepareHeader(
-                    self.handle,
-                    &mut *slot.hdr,
-                    size_of::<WaveHdr>() as u32,
-                );
+                waveOutUnprepareHeader(self.handle, &mut *slot.hdr, size_of::<WaveHdr>() as u32);
             }
         }
         slot.buf.clear();
@@ -1322,11 +1345,7 @@ impl WaveOut {
         slot.hdr.dw_loops = 0;
         // SAFETY: `slot.hdr` and `slot.buf` stay pinned on heap until `WHDR_DONE` + unprepare/reset.
         let prep = unsafe {
-            waveOutPrepareHeader(
-                self.handle,
-                &mut *slot.hdr,
-                size_of::<WaveHdr>() as u32,
-            )
+            waveOutPrepareHeader(self.handle, &mut *slot.hdr, size_of::<WaveHdr>() as u32)
         };
         if prep != MMSYSERR_NOERROR {
             return Err(io::Error::other(format!(
@@ -1334,21 +1353,11 @@ impl WaveOut {
             )));
         }
         // SAFETY: header is prepared above.
-        let wr = unsafe {
-            waveOutWrite(
-                self.handle,
-                &mut *slot.hdr,
-                size_of::<WaveHdr>() as u32,
-            )
-        };
+        let wr = unsafe { waveOutWrite(self.handle, &mut *slot.hdr, size_of::<WaveHdr>() as u32) };
         if wr != MMSYSERR_NOERROR {
             // SAFETY: unprepare on write failure.
             unsafe {
-                waveOutUnprepareHeader(
-                    self.handle,
-                    &mut *slot.hdr,
-                    size_of::<WaveHdr>() as u32,
-                );
+                waveOutUnprepareHeader(self.handle, &mut *slot.hdr, size_of::<WaveHdr>() as u32);
             }
             return Err(io::Error::other(format!("waveOutWrite failed ({wr})")));
         }
@@ -1370,6 +1379,8 @@ impl WaveOut {
         unsafe {
             waveOutReset(self.handle);
         }
+        self.last_pos = 0;
+        self.wraps = 0;
         for slot in &mut self.slots {
             if (slot.hdr.dw_flags & WHDR_PREPARED) != 0 {
                 // SAFETY: `waveOutReset` returned all pending headers.
@@ -1454,9 +1465,11 @@ pub fn build_win32_filter(accept: &str) -> Vec<u16> {
             patterns.push(format!("*{tok}"));
         } else if tok == "image/*" {
             patterns.extend(
-                ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.bmp", "*.ico"]
-                    .into_iter()
-                    .map(str::to_string),
+                [
+                    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.bmp", "*.ico",
+                ]
+                .into_iter()
+                .map(str::to_string),
             );
         } else if tok == "audio/*" {
             patterns.extend(

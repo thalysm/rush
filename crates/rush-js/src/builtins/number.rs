@@ -181,24 +181,16 @@ fn to_precision(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 fn to_exponential(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let n = this_number(rt, this, "toExponential")?;
     let f = arg(args, 0);
+    // ToIntegerOrInfinity vem antes do teste de finitude (pode lançar).
+    let d = rt.to_integer(f)?;
     if !n.is_finite() {
         return Ok(Value::String(rt.number_to_str(n)));
     }
-    let s = if f.is_undefined() {
-        let s = format!("{:e}", n);
-        s
-    } else {
-        let d = rt.to_integer(f)?;
-        if !(0.0..=100.0).contains(&d) {
-            return Err(rt.range_error("toExponential() argument must be between 0 and 100"));
-        }
-        format!("{:.*e}", d as usize, n)
-    };
-    // Rust: "1.5e2" / "1.5e-7"; JS: "1.5e+2" / "1.5e-7".
-    let s = match s.split_once('e') {
-        Some((m, e)) if !e.starts_with('-') => format!("{m}e+{e}"),
-        _ => s,
-    };
+    if !(0.0..=100.0).contains(&d) {
+        return Err(rt.range_error("toExponential() argument must be between 0 and 100"));
+    }
+    let f = (!f.is_undefined()).then_some(d as usize);
+    let s = numconv::to_exponential(if n == 0.0 { 0.0 } else { n }, f);
     Ok(rt.str_value(&s))
 }
 

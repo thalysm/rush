@@ -41,7 +41,9 @@ impl Default for SpawnOptions {
     fn default() -> Self {
         SpawnOptions {
             sandbox: true,
-            memory_limit: 1 << 30,
+            // Na ordem do teto do Chrome por renderer: o YouTube passa de 1 GB
+            // em picos (o heap JS cresce dobrando vetores).
+            memory_limit: 4 << 30,
         }
     }
 }
@@ -299,6 +301,27 @@ impl WaveOut {
 
     pub fn reset(&mut self) {
         self.0.reset()
+    }
+
+    /// Buffers livres na fila (escrever num deles não bloqueia).
+    pub fn free_slots(&self) -> usize {
+        self.0.free_slots()
+    }
+
+    /// Quadros de áudio já tocados desde a abertura ou o último `reset`:
+    /// o relógio da reprodução.
+    pub fn played_frames(&mut self) -> u64 {
+        self.0.played_frames()
+    }
+
+    /// Pausa sem perder o que está na fila.
+    pub fn pause(&mut self) {
+        self.0.pause()
+    }
+
+    /// Retoma depois de `pause`.
+    pub fn resume(&mut self) {
+        self.0.resume()
     }
 }
 

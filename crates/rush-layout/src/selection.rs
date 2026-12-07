@@ -316,7 +316,12 @@ pub fn selection_rects(
     }
 
     let mut rects = Vec::new();
-    for (i, run) in runs.iter().enumerate().take(last_idx + 1).skip(start.run_idx) {
+    for (i, run) in runs
+        .iter()
+        .enumerate()
+        .take(last_idx + 1)
+        .skip(start.run_idx)
+    {
         let from = if i == start.run_idx {
             start.byte_idx.min(run.text.len())
         } else {
@@ -379,8 +384,20 @@ mod tests {
         // Click at x=26 (2 chars = "He", byte 2) and drag to x=74 (8 chars = "Hello wo", byte 8)
         let a = hit_test_text(&runs, 26.0, 15.0, &Fixed).unwrap();
         let b = hit_test_text(&runs, 74.0, 15.0, &Fixed).unwrap();
-        assert_eq!(a, TextPos { run_idx: 0, byte_idx: 2 });
-        assert_eq!(b, TextPos { run_idx: 0, byte_idx: 8 });
+        assert_eq!(
+            a,
+            TextPos {
+                run_idx: 0,
+                byte_idx: 2
+            }
+        );
+        assert_eq!(
+            b,
+            TextPos {
+                run_idx: 0,
+                byte_idx: 8
+            }
+        );
 
         assert_eq!(extract_selected_text(&runs, a, b), "llo wo");
         // Reverse order produces identical text and rects
@@ -404,8 +421,14 @@ mod tests {
         assert_eq!(runs.len(), 3);
 
         // From "st" in "First" (byte 3) to "Sec" in "Second line" (byte 3)
-        let a = TextPos { run_idx: 0, byte_idx: 3 };
-        let b = TextPos { run_idx: 2, byte_idx: 3 };
+        let a = TextPos {
+            run_idx: 0,
+            byte_idx: 3,
+        };
+        let b = TextPos {
+            run_idx: 2,
+            byte_idx: 3,
+        };
         assert_eq!(extract_selected_text(&runs, a, b), "st line\nSec");
 
         let rects = selection_rects(&runs, a, b, &Fixed);

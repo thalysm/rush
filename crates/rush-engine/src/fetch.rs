@@ -324,7 +324,11 @@ pub enum SocketEvent {
     /// Falha (antes ou depois de abrir); vem seguido de `Closed`.
     Error(String),
     /// Fechou: código, motivo e se o fechamento foi limpo.
-    Closed { code: u16, reason: String, clean: bool },
+    Closed {
+        code: u16,
+        reason: String,
+        clean: bool,
+    },
 }
 
 /// Um WebSocket aberto.

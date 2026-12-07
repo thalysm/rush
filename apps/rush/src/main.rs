@@ -9,10 +9,13 @@ mod internal;
 mod isolated;
 mod js;
 mod media;
+mod mse_player;
 mod raster;
 mod renderer;
 mod storage;
 mod ui;
+mod video;
+mod vstats;
 mod webfonts;
 
 use winit::event_loop::{ControlFlow, EventLoop};

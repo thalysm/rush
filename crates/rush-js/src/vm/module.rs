@@ -271,12 +271,24 @@ impl Runtime {
         self.modules.by_url.insert(key, id);
         let mut req = Vec::with_capacity(info.requests.len());
         for spec in info.requests.iter() {
-            let (rurl, rsrc) = self.call_loader(spec, url)?;
-            let rid = match self.modules.by_url.get(rurl.as_str()) {
-                Some(&r) => r,
-                None => self.load_module(&rurl, Some(&rsrc))?,
+            let loaded = match self.call_loader(spec, url) {
+                Ok((rurl, rsrc)) => match self.modules.by_url.get(rurl.as_str()) {
+                    Some(&r) => Ok(r),
+                    None => self.load_module(&rurl, Some(&rsrc)),
+                },
+                Err(e) => Err(e),
             };
-            req.push(rid);
+            match loaded {
+                Ok(rid) => req.push(rid),
+                Err(e) => {
+                    // O registro fica no mapa (outros módulos do grafo já
+                    // podem apontar para ele), mas com o erro: quem o
+                    // importar depois falha igual, em vez de ligar um
+                    // módulo sem os pedidos resolvidos.
+                    self.modules.list[id as usize].error = Some(e);
+                    return Err(e);
+                }
+            }
         }
         self.modules.list[id as usize].requested = req;
         Ok(id)
@@ -312,6 +324,13 @@ impl Runtime {
     }
 
     fn instantiate(&mut self, id: u32, fresh: &mut Vec<u32>) -> JsResult<()> {
+        let r = &self.modules.list[id as usize];
+        if r.status == Status::New {
+            if let Some(e) = r.error {
+                // Falhou ao carregar (um pedido não veio).
+                return Err(e);
+            }
+        }
         if self.modules.list[id as usize].status != Status::New {
             return Ok(());
         }
@@ -324,9 +343,7 @@ impl Runtime {
             let r = &self.modules.list[id as usize];
             (r.code.clone(), r.info.env_size)
         };
-        let env = self
-            .heap
-.alloc_env(None, size as usize);
+        let env = self.heap.alloc_env(None, size as usize);
         self.modules.list[id as usize].env = Some(env);
         // Prólogo: funções içadas e TDZ, até o `InitialYield(2)`.
         let co = self.run_module_code(code, env)?;
@@ -362,6 +379,7 @@ impl Runtime {
             construct: false,
             derived: false,
             co: None,
+            saved_realm: self.cur_realm,
         });
         self.pc = 0;
         let depth = self.frames.len() - 1;

@@ -348,7 +348,9 @@ mod tests {
             Value::Number(n) => assert!(n.is_nan()),
             v => panic!("{v:?}"),
         }
-        assert!(Packed::new(Value::Number(-0.0)).get().same_ref(Value::Number(-0.0)));
+        assert!(Packed::new(Value::Number(-0.0))
+            .get()
+            .same_ref(Value::Number(-0.0)));
         assert!(!Packed::new(Value::Number(1.0)).is_ref());
         assert!(Packed::new(Value::Object(ObjRef(1))).is_ref());
         assert!(!Packed::EMPTY.is_ref());

@@ -146,6 +146,19 @@ pub struct TabContent {
     favicon: Option<Image>,
     /// Aba que abriu esta aba via `window.open` / `target="_blank"`.
     opener: Option<TabId>,
+    /// Vídeos compostos pela janela (ver [`ShownVideo`]).
+    videos: Vec<ShownVideo>,
+}
+
+/// Um `<video>` que a janela compõe sobre a página: o quadro mais recente
+/// do decodificador (deste processo) em `dest`, recortado em `clip`, e por
+/// cima o que a página pinta sobre ele. Coordenadas da superfície da página.
+struct ShownVideo {
+    id: u32,
+    dest: Rect,
+    clip: Rect,
+    frame: Option<Arc<Image>>,
+    overlay: Option<Image>,
 }
 
 const DEFAULT_MAX_BG_TABS: usize = 3;
@@ -286,7 +299,13 @@ pub struct App {
     logo_img: std::cell::RefCell<(u32, Option<Image>)>,
     /// Relógio lógico para rastrear a aba usada mais recentemente (LRU).
     tab_clock: u64,
+    /// `RUSH_VIDEO_STATS`: chegada do último quadro de vídeo.
+    vstat_video_at: Option<Instant>,
 }
+
+static VS_WIN_GAP_MS: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_WIN_DRAW_US: crate::vstats::Stat = crate::vstats::Stat::new();
+static VS_WIN_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 impl App {
     pub fn new(
@@ -359,6 +378,7 @@ impl App {
             bg_gradient: std::cell::RefCell::new((0, [Color::TRANSPARENT; 2], Vec::new())),
             logo_img: std::cell::RefCell::new((0, None)),
             tab_clock: 0,
+            vstat_video_at: None,
         }
     }
 
@@ -596,6 +616,7 @@ impl App {
             zoom: 1.0,
             favicon: None,
             opener: None,
+            videos: Vec::new(),
         });
         c.discarded = false;
         c.last_active = clock;
@@ -902,6 +923,34 @@ impl App {
                 }
             }
             HostEvent::Msg(m) => self.on_message(id, active, m),
+            HostEvent::VideoFrame { media, image } => {
+                let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) else {
+                    return;
+                };
+                let Some(v) = c.videos.iter_mut().find(|v| v.id == media) else {
+                    return;
+                };
+                v.frame = Some(image);
+                if crate::vstats::on() {
+                    let now = Instant::now();
+                    if let Some(t) = self.vstat_video_at.replace(now) {
+                        VS_WIN_GAP_MS.add(now.duration_since(t).as_millis() as u64);
+                    }
+                    crate::vstats::report(
+                        "janela",
+                        &VS_WIN_LAST,
+                        &[
+                            ("quadros intervalo ms", &VS_WIN_GAP_MS),
+                            ("desenho µs", &VS_WIN_DRAW_US),
+                        ],
+                    );
+                }
+                if active && self.page_valid {
+                    let r = v.clip;
+                    self.page_damage = Some(self.page_damage.map_or(r, |d| d.union(&r)));
+                    self.request_frame();
+                }
+            }
         }
     }
 
@@ -921,6 +970,49 @@ impl App {
                 }
                 tab.scroll_y = f.scroll_y;
                 c.page_h = f.page_height;
+                // Vídeos compostos aqui: posição nova e, se mudou, a camada
+                // que fica por cima. A área deles entra no dano.
+                let mut videos = Vec::with_capacity(f.videos.len());
+                for l in f.videos {
+                    let clip = Rect::new(
+                        l.clip.x as f32,
+                        l.clip.y as f32,
+                        l.clip.w as f32,
+                        l.clip.h as f32,
+                    );
+                    let old = c
+                        .videos
+                        .iter()
+                        .position(|v| v.id == l.id)
+                        .map(|i| c.videos.swap_remove(i));
+                    let (frame, old_overlay, old_clip) = match old {
+                        Some(v) => (v.frame, v.overlay, Some(v.clip)),
+                        None => (None, None, None),
+                    };
+                    let overlay = match l.overlay {
+                        Some(px) => Some(Image {
+                            width: l.clip.w,
+                            height: l.clip.h,
+                            px,
+                        }),
+                        None => old_overlay.filter(|o| (o.width, o.height) == (l.clip.w, l.clip.h)),
+                    };
+                    for r in [Some(clip), old_clip].into_iter().flatten() {
+                        self.page_damage = Some(self.page_damage.map_or(r, |d| d.union(&r)));
+                    }
+                    videos.push(ShownVideo {
+                        id: l.id,
+                        dest: Rect::new(l.dest[0], l.dest[1], l.dest[2], l.dest[3]),
+                        clip,
+                        frame,
+                        overlay,
+                    });
+                }
+                for v in &c.videos {
+                    let r = v.clip;
+                    self.page_damage = Some(self.page_damage.map_or(r, |d| d.union(&r)));
+                }
+                c.videos = videos;
                 let first = !self.page_valid;
                 self.page_valid = true;
                 for r in &f.rects {
@@ -1018,7 +1110,8 @@ impl App {
                     Disposition::NewTab => {
                         self.new_tab(&url, true);
                         let child_id = self.tabs.active().id;
-                        if let Some(c) = self.tabs.get_mut(child_id).and_then(|t| t.content.as_mut())
+                        if let Some(c) =
+                            self.tabs.get_mut(child_id).and_then(|t| t.content.as_mut())
                         {
                             c.opener = Some(id);
                             if let Some(h) = &c.host {
@@ -1049,7 +1142,12 @@ impl App {
                     self.redraw();
                 }
             }
-            ToBrowser::ContextMenu { id: req_id, x, y, link } => {
+            ToBrowser::ContextMenu {
+                id: req_id,
+                x,
+                y,
+                link,
+            } => {
                 if active && req_id == self.ctx_seq {
                     let g = self.geom();
                     let zoom = self.active_zoom();
@@ -1153,7 +1251,8 @@ impl App {
                         if let Some(op_tab) = self.tabs.get_mut(op_id) {
                             let url = op_tab.url().to_string();
                             if matches_target(&url) {
-                                if let Some(h) = op_tab.content.as_ref().and_then(|c| c.host.as_ref())
+                                if let Some(h) =
+                                    op_tab.content.as_ref().and_then(|c| c.host.as_ref())
                                 {
                                     h.send(&ToRenderer::PostMessage {
                                         data,
@@ -1168,11 +1267,7 @@ impl App {
                     let children: Vec<TabId> = self
                         .tabs
                         .iter()
-                        .filter(|t| {
-                            t.content
-                                .as_ref()
-                                .is_some_and(|c| c.opener == Some(id))
-                        })
+                        .filter(|t| t.content.as_ref().is_some_and(|c| c.opener == Some(id)))
                         .map(|t| t.id)
                         .collect();
                     for cid in children {
@@ -1662,7 +1757,10 @@ impl App {
                 let items = self.context_menu_items();
                 let rel_y = y - (menu_r.y + 6.0);
                 let idx = (rel_y / 30.0).max(0.0) as usize;
-                let action = items.get(idx).filter(|it| it.enabled).map(|it| it.action.clone());
+                let action = items
+                    .get(idx)
+                    .filter(|it| it.enabled)
+                    .map(|it| it.action.clone());
                 self.ctx_menu = None;
                 if let Some(act) = action {
                     self.run_context_action(act);
@@ -2023,6 +2121,64 @@ impl App {
         out
     }
 
+    /// Depuração: `RUSH_WINDOW_SHOT=<arquivo.png>` grava o quadro da janela
+    /// (no máximo a cada 2 s), para conferir a composição sem captura de tela.
+    fn debug_window_shot(&self) {
+        static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let Some(path) = PATH.get_or_init(|| std::env::var("RUSH_WINDOW_SHOT").ok()) else {
+            return;
+        };
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        let (w, h) = self.frame_size;
+        let png = crate::headless::encode_png(&self.frame, w, h);
+        let _ = std::fs::write(path, png);
+    }
+
+    /// Vídeos da aba ativa sobre a página já copiada em `px`: o quadro do
+    /// decodificador e, por cima, o que a página pinta sobre ele.
+    fn compose_videos(&self, px: &mut [u32], clip: Rect, phys: Rect) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let Some(c) = self.tabs.active().content.as_ref() else {
+            return;
+        };
+        if c.videos.is_empty() {
+            return;
+        }
+        let (fw, fh) = self.frame_size;
+        let mut canvas = Canvas::new(px, fw, fh);
+        let none = Radii::default();
+        for v in &c.videos {
+            let Some(frame) = v.frame.as_ref() else {
+                continue;
+            };
+            let vclip = v
+                .clip
+                .translate(phys.x, phys.y)
+                .intersect(&clip)
+                .intersect(&phys);
+            if vclip.w <= 0.0 || vclip.h <= 0.0 {
+                continue;
+            }
+            canvas.set_clip(vclip);
+            let t = Instant::now();
+            canvas.draw_image(frame, v.dest.translate(phys.x, phys.y), vclip, &none, 1.0);
+            if crate::vstats::on() {
+                VS_WIN_DRAW_US.add(t.elapsed().as_micros() as u64);
+            }
+            if let Some(o) = v.overlay.as_ref() {
+                let at = v.clip.translate(phys.x, phys.y);
+                canvas.draw_image(o, at, vclip, &none, 1.0);
+            }
+        }
+    }
+
     /// Compõe o quadro da janela: tudo (`region = None`) ou só `region`
     /// (px físicos, dentro do cartão da página).
     fn compose(&self, px: &mut [u32], region: Option<Rect>) {
@@ -2089,6 +2245,7 @@ impl App {
                 phys.x as i32,
                 phys.y as i32,
             );
+            self.compose_videos(px, clip, phys);
         } else if region.is_some() {
             Canvas::new(px, fw, fh).fill_rect(clip.intersect(&phys), Color::WHITE);
         }
@@ -2364,8 +2521,8 @@ impl App {
                 x += 16.0;
             }
             let zoom = self.active_zoom();
-            let zoom_badge = ((zoom - 1.0).abs() > 0.01)
-                .then(|| format!("{}%", (zoom * 100.0).round() as u32));
+            let zoom_badge =
+                ((zoom - 1.0).abs() > 0.01).then(|| format!("{}%", (zoom * 100.0).round() as u32));
             let badge_w = zoom_badge
                 .as_ref()
                 .map_or(0.0, |b| p.measure(b, FontSpec::new(11.0)) + 16.0);
@@ -2725,6 +2882,7 @@ impl App {
             }
         }
         self.win = Some(win);
+        self.debug_window_shot();
         self.frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
         if let Some(at) = self.latency_from.take() {
             self.input_ms = at.elapsed().as_secs_f32() * 1000.0;
@@ -2882,7 +3040,10 @@ impl App {
                 return false;
             }
             Key::Named(NamedKey::Backspace) => {
-                if let Some((i, _)) = self.find_query[..self.find_cursor].char_indices().next_back() {
+                if let Some((i, _)) = self.find_query[..self.find_cursor]
+                    .char_indices()
+                    .next_back()
+                {
                     self.find_query.replace_range(i..self.find_cursor, "");
                     self.find_cursor = i;
                     changed = true;
@@ -2896,7 +3057,10 @@ impl App {
                 }
             }
             Key::Named(NamedKey::ArrowLeft) => {
-                if let Some((i, _)) = self.find_query[..self.find_cursor].char_indices().next_back() {
+                if let Some((i, _)) = self.find_query[..self.find_cursor]
+                    .char_indices()
+                    .next_back()
+                {
                     self.find_cursor = i;
                 }
             }
@@ -2987,7 +3151,12 @@ impl App {
             let tf = FontSpec::new(12.5);
             let uf = FontSpec::new(11.0);
             for (i, item) in self.ac_items.iter().enumerate() {
-                let row = Rect::new(ac_r.x + 4.0, ac_r.y + 4.0 + i as f32 * 38.0, ac_r.w - 8.0, 36.0);
+                let row = Rect::new(
+                    ac_r.x + 4.0,
+                    ac_r.y + 4.0 + i as f32 * 38.0,
+                    ac_r.w - 8.0,
+                    36.0,
+                );
                 if self.ac_sel == Some(i) {
                     p.rrect(row, 7.0, th.active);
                 }
@@ -3043,8 +3212,20 @@ impl App {
             let btn_prev = Rect::new(fb.right() - 78.0, fb.y + 6.0, 22.0, 26.0);
             let btn_next = Rect::new(fb.right() - 54.0, fb.y + 6.0, 22.0, 26.0);
             let btn_close = Rect::new(fb.right() - 28.0, fb.y + 6.0, 22.0, 26.0);
-            p.text_in(btn_prev, btn_prev.x + 6.0, "‹", FontSpec::new(14.0), th.text);
-            p.text_in(btn_next, btn_next.x + 6.0, "›", FontSpec::new(14.0), th.text);
+            p.text_in(
+                btn_prev,
+                btn_prev.x + 6.0,
+                "‹",
+                FontSpec::new(14.0),
+                th.text,
+            );
+            p.text_in(
+                btn_next,
+                btn_next.x + 6.0,
+                "›",
+                FontSpec::new(14.0),
+                th.text,
+            );
             ui::icon_close(p, btn_close, 3.8, th.dim);
         }
 
@@ -3055,7 +3236,12 @@ impl App {
                 let f = FontSpec::new(12.0);
                 let text = p.ellipsize(msg, f, (card.w * 0.5).max(160.0));
                 let tw = p.measure(&text, f);
-                let r = Rect::new(card.right() - tw - 32.0, card.bottom() - 34.0, tw + 20.0, 24.0);
+                let r = Rect::new(
+                    card.right() - tw - 32.0,
+                    card.bottom() - 34.0,
+                    tw + 20.0,
+                    24.0,
+                );
                 p.rrect(r, 8.0, Color::rgba(28, 26, 36, 235));
                 p.text_in(r, r.x + 10.0, &text, f, Color::rgb(0xee, 0xec, 0xf6));
             }
@@ -3066,7 +3252,12 @@ impl App {
             let items = self.context_menu_items();
             let hover = self.ctx_menu.as_ref().and_then(|m| m.hover);
             p.rrect(
-                Rect::new(menu_r.x - 1.0, menu_r.y - 1.0, menu_r.w + 2.0, menu_r.h + 2.0),
+                Rect::new(
+                    menu_r.x - 1.0,
+                    menu_r.y - 1.0,
+                    menu_r.w + 2.0,
+                    menu_r.h + 2.0,
+                ),
                 10.0,
                 th.outline,
             );
@@ -3336,10 +3527,7 @@ mod tests {
             logical_size_of(None, (1920, 1080), 1.5),
             (1920.0 / 1.5, 1080.0 / 1.5)
         );
-        assert_eq!(
-            logical_size_of(None, (1280, 820), 1.0),
-            (1280.0, 820.0)
-        );
+        assert_eq!(logical_size_of(None, (1280, 820), 1.0), (1280.0, 820.0));
         assert_eq!(logical_size_of(None, (0, 0), 1.0), (1280.0, 800.0));
     }
 
@@ -3388,6 +3576,7 @@ mod tests {
                 zoom: 1.0,
                 favicon: None,
                 opener: None,
+                videos: Vec::new(),
             });
         }
         let t = tabs.get_mut(id).unwrap();

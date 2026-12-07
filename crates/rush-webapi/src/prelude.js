@@ -769,16 +769,91 @@
   G.History = History;
 
   // ---------------------------------------------------------- navigator
-  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-  var brands = [{ brand: 'Chromium', version: '131' }, { brand: 'Not_A Brand', version: '24' }];
-  G.navigator = {
+  // O mesmo de `rush_net::user_agent()`: Rush se apresenta como Rush.
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Rush/0.1.0';
+  var brands = [{ brand: 'Rush', version: '0' }, { brand: 'Not_A Brand', version: '24' }];
+  // Estado interno das interfaces abaixo (fora do alcance dos scripts).
+  var priv = new WeakMap();
+  function privOf(o, what) {
+    var v = o !== null && (typeof o === 'object' || typeof o === 'function') ? priv.get(o) : undefined;
+    if (!v || v.kind !== what) throw new TypeError('Illegal invocation');
+    return v;
+  }
+  function iface(name, proto) {
+    var C = function () { illegal(); };
+    Object.defineProperty(C, 'name', { value: name });
+    C.prototype = proto || {};
+    def(C.prototype, 'constructor', C);
+    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    G[name] = C;
+    return C;
+  }
+
+  // Permissions API. Os recursos que pedem permissão ao usuário ficam em
+  // 'prompt' (o Rush ainda não concede nenhum sozinho).
+  var PermissionStatus = iface('PermissionStatus', Object.create(ETP));
+  getter(PermissionStatus.prototype, 'state', function () { return privOf(this, 'perm').state; });
+  getter(PermissionStatus.prototype, 'name', function () { return privOf(this, 'perm').name; });
+  var PERMISSION_NAMES = ['accelerometer', 'background-fetch', 'background-sync', 'camera', 'clipboard-read',
+    'clipboard-write', 'display-capture', 'geolocation', 'gyroscope', 'idle-detection', 'local-fonts',
+    'magnetometer', 'microphone', 'midi', 'notifications', 'payment-handler', 'persistent-storage', 'push',
+    'screen-wake-lock', 'storage-access', 'window-management'];
+  var Permissions = iface('Permissions');
+  methods(Permissions.prototype, {
+    query: function (desc) {
+      try { privOf(this, 'perms'); } catch (e) { return rejected(e); }
+      var pre = "Failed to execute 'query' on 'Permissions': ";
+      if (desc === null || typeof desc !== 'object') return rejected(new TypeError(pre + "parameter 1 is not of type 'object'."));
+      if (desc.name === undefined) return rejected(new TypeError(pre + "Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined."));
+      var name = String(desc.name);
+      if (PERMISSION_NAMES.indexOf(name) < 0) return rejected(new TypeError(pre + "Failed to read the 'name' property from 'PermissionDescriptor': The provided value '" + name + "' is not a valid enum value of type PermissionName."));
+      var st = Object.create(PermissionStatus.prototype);
+      priv.set(st, { kind: 'perm', name: name, state: 'prompt' });
+      st.onchange = null;
+      return resolved(st);
+    }
+  });
+  var permissionsObj = Object.create(Permissions.prototype);
+  priv.set(permissionsObj, { kind: 'perms' });
+
+  // navigator.plugins / mimeTypes: sem visualizador de PDF embutido
+  // (pdfViewerEnabled = false), as listas são vazias (HTML § 8.9.1.6).
+  function listIface(name, kind) {
+    var C = iface(name);
+    var P = C.prototype;
+    getter(P, 'length', function () { return privOf(this, kind).list.length; });
+    methods(P, {
+      item: function (i) { var l = privOf(this, kind).list; i = Number(i) >>> 0; return i < l.length ? l[i] : null; },
+      namedItem: function (n) { var l = privOf(this, kind).list; n = String(n); for (var i = 0; i < l.length; i++) if (l[i].name === n || l[i].type === n) return l[i]; return null; }
+    });
+    def(P, Symbol.iterator, function () { return privOf(this, kind).list.slice()[Symbol.iterator](); });
+    var o = Object.create(P);
+    priv.set(o, { kind: kind, list: [] });
+    return o;
+  }
+  var pluginArray = listIface('PluginArray', 'plugins');
+  def(G.PluginArray.prototype, 'refresh', function () { privOf(this, 'plugins'); });
+  var mimeTypeArray = listIface('MimeTypeArray', 'mimes');
+  iface('Plugin');
+  iface('MimeType');
+
+  // Ativação do usuário (HTML § 6.4.3): teclas, cliques e toques de verdade.
+  var lastActivation = -Infinity;
+  var ACTIVATES = { keydown: 1, mousedown: 1, pointerdown: 1, pointerup: 1, touchend: 1 };
+  var UserActivation = iface('UserActivation');
+  getter(UserActivation.prototype, 'hasBeenActive', function () { privOf(this, 'ua'); return lastActivation > -Infinity; });
+  getter(UserActivation.prototype, 'isActive', function () { privOf(this, 'ua'); return N.now() - lastActivation < 5000; });
+  var userActivationObj = Object.create(UserActivation.prototype);
+  priv.set(userActivationObj, { kind: 'ua' });
+
+  var navInit = {
     userAgent: UA,
     appVersion: UA.slice(8),
     appName: 'Netscape',
     appCodeName: 'Mozilla',
     product: 'Gecko',
     productSub: '20030107',
-    vendor: 'Google Inc.',
+    vendor: '',
     vendorSub: '',
     platform: 'Win32',
     language: 'pt-BR',
@@ -794,7 +869,7 @@
     connection: { effectiveType: '4g', rtt: 50, downlink: 10, saveData: false, addEventListener: function () {}, removeEventListener: function () {} },
     userAgentData: {
       brands: brands, mobile: false, platform: 'Windows',
-      getHighEntropyValues: function () { return resolved({ brands: brands, mobile: false, platform: 'Windows', platformVersion: '15.0.0', architecture: 'x86', bitness: '64', model: '', uaFullVersion: '131.0.0.0' }); },
+      getHighEntropyValues: function () { return resolved({ brands: brands, mobile: false, platform: 'Windows', platformVersion: '15.0.0', architecture: 'x86', bitness: '64', model: '', uaFullVersion: '0.1.0', fullVersionList: brands }); },
       toJSON: function () { return { brands: brands, mobile: false, platform: 'Windows' }; }
     },
     clipboard: {
@@ -803,7 +878,10 @@
       write: function () { return resolved(undefined); },
       read: function () { return resolved([]); }
     },
-    permissions: { query: function () { return resolved({ state: 'prompt', onchange: null, addEventListener: function () {} }); } },
+    permissions: permissionsObj,
+    plugins: pluginArray,
+    mimeTypes: mimeTypeArray,
+    userActivation: userActivationObj,
     storage: { estimate: function () { return resolved({ quota: 1 << 30, usage: 0 }); }, persist: function () { return resolved(false); }, persisted: function () { return resolved(false); } },
     // POST `keepalive` com credenciais; tipos fora da lista segura vão em
     // modo cors (com pré-voo), como no Chrome.
@@ -819,9 +897,46 @@
     vibrate: function () { return false; },
     registerProtocolHandler: function () {},
     getGamepads: function () { return []; },
-    mediaCapabilities: { decodingInfo: function () { return resolved({ supported: false, smooth: false, powerEfficient: false }); } }
+    mediaCapabilities: {
+      // O que o motor decodifica (H.264/AAC em MP4). `smooth` só até 1080p30
+      // ou 720p60: o YouTube escolhe a qualidade por aqui.
+      decodingInfo: function (c) {
+        c = c || {};
+        var v = c.video, a = c.audio;
+        var ok = !!(v || a) && (!v || N.mseSupported(String(v.contentType || ''))) && (!a || N.mseSupported(String(a.contentType || '')));
+        var smooth = ok && (!v || ((v.height || 0) <= 1080 && (v.framerate || 30) <= 30) || ((v.height || 0) <= 720 && (v.framerate || 30) <= 60));
+        return resolved({ supported: ok, smooth: smooth, powerEfficient: ok && smooth, keySystemAccess: null, configuration: c });
+      },
+      encodingInfo: function () { return resolved({ supported: false, smooth: false, powerEfficient: false }); }
+    }
   };
-  G.clientInformation = G.navigator;
+  // Navigator: os atributos ficam no protótipo (o objeto não tem
+  // propriedades próprias), como em todo navegador.
+  var Navigator = iface('Navigator');
+  var navObj = Object.create(Navigator.prototype);
+  priv.set(navObj, { kind: 'nav' });
+  Object.keys(navInit).forEach(function (k) {
+    var v = navInit[k];
+    if (typeof v === 'function') {
+      Object.defineProperty(Navigator.prototype, k, { value: v, writable: true, enumerable: true, configurable: true });
+    } else {
+      Object.defineProperty(Navigator.prototype, k, {
+        get: function () { privOf(this, 'nav'); return v; },
+        enumerable: true, configurable: true
+      });
+    }
+  });
+  G.navigator = navObj;
+  G.clientInformation = navObj;
+
+  // BarProp (HTML § 7.2.1.4): janela normal, com as barras visíveis.
+  var BarProp = iface('BarProp');
+  getter(BarProp.prototype, 'visible', function () { privOf(this, 'bar'); return true; });
+  ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar'].forEach(function (k) {
+    var b = Object.create(BarProp.prototype);
+    priv.set(b, { kind: 'bar' });
+    G[k] = b;
+  });
 
   // ------------------------------------------------------------ Storage
   function Storage(kind) { def(this, '_k', kind); }
@@ -976,6 +1091,73 @@
   };
 
   // ------------------------------------------------------ performance
+  // Navigation Timing (nível 2 e o legado `performance.timing`). Os marcos
+  // do documento são medidos aqui; a fase de rede da navegação ainda não
+  // chega à página, então fica igual a fetchStart (o que a spec usa quando
+  // não há essa informação).
+  var navMarks = { domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, domComplete: 0, loadEventStart: 0, loadEventEnd: 0 };
+  var NAV_ZERO = ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'workerStart', 'activationStart'];
+  var NAV_FETCH = ['fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd'];
+  var PerformanceEntry = iface('PerformanceEntry');
+  var PerformanceResourceTiming = iface('PerformanceResourceTiming', Object.create(PerformanceEntry.prototype));
+  var PerformanceNavigationTiming = iface('PerformanceNavigationTiming', Object.create(PerformanceResourceTiming.prototype));
+  function navField(k) {
+    if (k in navMarks) return navMarks[k];
+    return 0;
+  }
+  var NAV_FIELDS = NAV_ZERO.concat(NAV_FETCH, ['domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd']);
+  NAV_FIELDS.forEach(function (k) {
+    getter(PerformanceNavigationTiming.prototype, k, function () { privOf(this, 'navt'); return navField(k); });
+  });
+  var NAV_EXTRA = {
+    name: function () { return N.locHref(); }, entryType: function () { return 'navigation'; },
+    startTime: function () { return 0; }, duration: function () { return navMarks.loadEventEnd; },
+    initiatorType: function () { return 'navigation'; }, nextHopProtocol: function () { return ''; },
+    renderBlockingStatus: function () { return 'non-blocking'; }, deliveryType: function () { return ''; },
+    transferSize: function () { return 0; }, encodedBodySize: function () { return 0; }, decodedBodySize: function () { return 0; },
+    serverTiming: function () { return []; }, type: function () { return 'navigate'; }, redirectCount: function () { return 0; },
+    responseStatus: function () { return 200; }
+  };
+  Object.keys(NAV_EXTRA).forEach(function (k) {
+    getter(PerformanceNavigationTiming.prototype, k, function () { privOf(this, 'navt'); return NAV_EXTRA[k](); });
+  });
+  def(PerformanceNavigationTiming.prototype, 'toJSON', function () {
+    privOf(this, 'navt');
+    var o = {}, self = this;
+    Object.keys(NAV_EXTRA).concat(NAV_FIELDS).forEach(function (k) { o[k] = self[k]; });
+    return o;
+  });
+  var navEntry = Object.create(PerformanceNavigationTiming.prototype);
+  priv.set(navEntry, { kind: 'navt' });
+  var PerformanceTiming = iface('PerformanceTiming');
+  ['navigationStart'].concat(NAV_ZERO.slice(0, 4), NAV_FETCH, ['domLoading', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd']).forEach(function (k) {
+    getter(PerformanceTiming.prototype, k, function () {
+      privOf(this, 'timing');
+      if (k === 'navigationStart' || k === 'domLoading') return Math.round(N.timeOrigin);
+      if (NAV_ZERO.indexOf(k) >= 0) return 0;
+      var rel = navField(k);
+      if (NAV_FETCH.indexOf(k) >= 0) return Math.round(N.timeOrigin + rel);
+      return rel ? Math.round(N.timeOrigin + rel) : 0;
+    });
+  });
+  def(PerformanceTiming.prototype, 'toJSON', function () {
+    privOf(this, 'timing');
+    var o = {}, self = this;
+    for (var k in PerformanceTiming.prototype) if (typeof self[k] === 'number') o[k] = self[k];
+    return o;
+  });
+  var timingObj = Object.create(PerformanceTiming.prototype);
+  priv.set(timingObj, { kind: 'timing' });
+  var PerformanceNavigation = iface('PerformanceNavigation');
+  [['TYPE_NAVIGATE', 0], ['TYPE_RELOAD', 1], ['TYPE_BACK_FORWARD', 2], ['TYPE_RESERVED', 255]].forEach(function (c) {
+    Object.defineProperty(PerformanceNavigation, c[0], { value: c[1], enumerable: true });
+    Object.defineProperty(PerformanceNavigation.prototype, c[0], { value: c[1], enumerable: true });
+  });
+  getter(PerformanceNavigation.prototype, 'type', function () { privOf(this, 'pnav'); return 0; });
+  getter(PerformanceNavigation.prototype, 'redirectCount', function () { privOf(this, 'pnav'); return 0; });
+  var perfNavObj = Object.create(PerformanceNavigation.prototype);
+  priv.set(perfNavObj, { kind: 'pnav' });
+
   var marks = [];
   G.performance = {
     timeOrigin: N.timeOrigin,
@@ -995,20 +1177,23 @@
       if (marks.length > 500) marks.shift();
       return e;
     },
-    getEntries: function () { return marks.slice(); },
+    getEntries: function () { return [navEntry].concat(marks); },
     getEntriesByType: function (t) {
-      if (t === 'navigation') return [{ name: N.locHref(), entryType: 'navigation', startTime: 0, duration: 0, type: 'navigate', domContentLoadedEventEnd: 0, loadEventEnd: 0, transferSize: 0 }];
+      if (t === 'navigation') return [navEntry];
       return marks.filter(function (m) { return m.entryType === t; });
     },
-    getEntriesByName: function (n, t) { return marks.filter(function (m) { return m.name === n && (!t || m.entryType === t); }); },
+    getEntriesByName: function (n, t) {
+      var out = (!t || t === 'navigation') && String(n) === N.locHref() ? [navEntry] : [];
+      return out.concat(marks.filter(function (m) { return m.name === n && (!t || m.entryType === t); }));
+    },
     clearMarks: function (n) { marks = marks.filter(function (m) { return m.entryType !== 'mark' || (n !== undefined && m.name !== n); }); },
     clearMeasures: function (n) { marks = marks.filter(function (m) { return m.entryType !== 'measure' || (n !== undefined && m.name !== n); }); },
     clearResourceTimings: function () {},
     setResourceTimingBufferSize: function () {},
     addEventListener: function () {},
     removeEventListener: function () {},
-    timing: { navigationStart: N.timeOrigin, fetchStart: N.timeOrigin, responseStart: N.timeOrigin, domLoading: N.timeOrigin, domInteractive: 0, domContentLoadedEventEnd: 0, loadEventEnd: 0 },
-    navigation: { type: 0, redirectCount: 0 },
+    timing: timingObj,
+    navigation: perfNavObj,
     toJSON: function () { return { timeOrigin: N.timeOrigin }; }
   };
   function PerformanceObserver(cb) { this._cb = cb; }
@@ -1311,19 +1496,25 @@
 
   function Request(input, init) {
     init = init || {};
-    var base = input instanceof Request ? input : null;
-    var url = base ? base.url : String(input);
+    var base = input instanceof Request && input._i ? input : null;
+    // Os campos internos (`_i`) são os "slots" da especificação: o `fetch`
+    // e a cópia a partir de outro Request leem daqui, nunca das
+    // propriedades públicas — que a página pode sobrescrever com
+    // `Object.defineProperty` (o YouTube faz isso para testar se o `fetch`
+    // é nativo).
+    var bi = base ? base._i : null;
+    var url = bi ? bi.url : String(input);
     var p = N.urlParse(url, N.locHref());
     if (!p) throw new TypeError("Failed to construct 'Request': Invalid URL");
     this.url = p[0];
-    this.method = String(init.method || (base && base.method) || 'GET').toUpperCase();
-    this.headers = new Headers(init.headers || (base && base.headers));
-    this.signal = init.signal || (base && base.signal) || newSignal();
-    this.credentials = init.credentials || (base && base.credentials) || 'same-origin';
-    this.mode = init.mode || (base && base.mode) || 'cors';
+    this.method = String(init.method || (bi && bi.method) || 'GET').toUpperCase();
+    this.headers = new Headers(init.headers || (bi && bi.headers));
+    this.signal = init.signal || (bi && bi.signal) || newSignal();
+    this.credentials = init.credentials || (bi && bi.credentials) || 'same-origin';
+    this.mode = init.mode || (bi && bi.mode) || 'cors';
     if (this.mode === 'navigate') throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.");
-    this.cache = init.cache || (base && base.cache) || 'default';
-    this.redirect = init.redirect || (base && base.redirect) || 'follow';
+    this.cache = init.cache || (bi && bi.cache) || 'default';
+    this.redirect = init.redirect || (bi && bi.redirect) || 'follow';
     this.referrer = 'about:client';
     this.referrerPolicy = init.referrerPolicy || '';
     this.integrity = init.integrity || '';
@@ -1339,6 +1530,10 @@
     def(this, '_nobody', raw == null);
     if (b.stream) def(this, '_stream', b.stream);
     if (b.type && !this.headers.has('content-type')) this.headers.set('content-type', b.type);
+    def(this, '_i', {
+      url: this.url, method: this.method, headers: this.headers, signal: this.signal,
+      credentials: this.credentials, mode: this.mode, cache: this.cache, redirect: this.redirect
+    });
   }
   bodyMixin(Request.prototype);
   methods(Request.prototype, {
@@ -1355,6 +1550,9 @@
     }
   });
   G.Request = Request;
+  [[Request, 'Request'], [Headers, 'Headers']].forEach(function (c) {
+    Object.defineProperty(c[0].prototype, Symbol.toStringTag, { value: c[1], configurable: true });
+  });
 
   function Response(body, init) {
     init = init || {};
@@ -1401,6 +1599,7 @@
   Response.error = function () { var r = new Response(null, { status: 0 }); r.type = 'error'; return r; };
   Response.redirect = function (u, s) { return new Response(null, { status: s || 302, headers: { location: String(u) } }); };
   G.Response = Response;
+  Object.defineProperty(Response.prototype, Symbol.toStringTag, { value: "Response", configurable: true });
 
   // Cabeçalhos no formato de `getAllResponseHeaders` → Headers.
   function parseHeaders(text) {
@@ -1467,24 +1666,25 @@
       var id = 0;
       var settled = false;
       function onAbort() {
-        var e = req.signal.reason;
+        var e = req._i.signal.reason;
         if (id) N.fetchAbort(id);
         if (!settled) { settled = true; reject(e); }
         else if (body) body.end(e);
       }
-      function cleanup() { req.signal.removeEventListener('abort', onAbort); }
-      req.signal.addEventListener('abort', onAbort);
+      var ri = req._i;
+      function cleanup() { ri.signal.removeEventListener('abort', onAbort); }
+      ri.signal.addEventListener('abort', onAbort);
       try {
         id = rawStream({
-          url: req.url, method: req.method, headers: req.headers._h,
+          url: ri.url, method: ri.method, headers: ri.headers._h,
           body: req._nobody ? null : req._bt,
-          mode: req.mode, credentials: req.credentials, redirect: req.redirect, cache: req.cache
+          mode: ri.mode, credentials: ri.credentials, redirect: ri.redirect, cache: ri.cache
         }, function (kind, a, b, c, d, e, f) {
           if (kind === 'head') {
             if (settled) return;
             settled = true;
             res = new Response(null, { status: a, statusText: b, headers: parseHeaders(d) });
-            var nobody = req.method === 'HEAD' || NULL_BODY[a] === 1;
+            var nobody = ri.method === 'HEAD' || NULL_BODY[a] === 1;
             def(res, '_nobody', nobody);
             if (!nobody) { body = new NetBody(id); def(res, '_net', body); }
             res.url = c;
@@ -1516,7 +1716,7 @@
   G.fetch = function (input, init) {
     var req;
     try { req = new Request(input, init); } catch (e) { return rejected(e); }
-    if (req.signal.aborted) return rejected(req.signal.reason);
+    if (req._i.signal.aborted) return rejected(req._i.signal.reason);
     if (req._stream) {
       // Corpo do pedido em fluxo: lido inteiro antes do envio (sem upload
       // em fluxo).
@@ -1731,6 +1931,8 @@
   G.DOMRect = DOMRect;
   G.DOMPoint = function DOMPoint(x, y, z, w) { this.x = x || 0; this.y = y || 0; this.z = z || 0; this.w = w === undefined ? 1 : w; };
   G.DOMMatrix = function DOMMatrix() { this.a = 1; this.b = 0; this.c = 0; this.d = 1; this.e = 0; this.f = 0; this.is2D = true; this.isIdentity = true; };
+  // Geometry § 6: por legado, DOMMatrix também é exposto como WebKitCSSMatrix.
+  G.WebKitCSSMatrix = G.DOMMatrix;
 
   function parseMargin(m) {
     var p = String(m || '0px').trim().split(/\s+/).map(function (x) { return x; });
@@ -1771,17 +1973,24 @@
       var bottom = root[1] + root[3] + marginPx(m[2], root[3]), left = root[0] - marginPx(m[3], root[2]);
       var entries = [];
       var self = this;
+      var ls = N.layoutState();
       this._t.forEach(function (t) {
         var r = N.rect(t.el);
-        var known = !!r;
+        // Sem caixa num layout velho: o nó é novo; espera o próximo layout
+        // (o `afterLayout` chama de novo). Contar como visível aqui faz
+        // listas infinitas (YouTube) carregarem página atrás de página.
+        if (!r && ls === 1) return;
+        var rendered = !!r;
+        // Sem layout nenhum ainda: conta como visível, para que conteúdo
+        // preguiçoso apareça. Layout em dia e sem caixa: não renderizado
+        // (display: none), não intersecta, como no Chrome.
+        var known = rendered || ls === 2;
         if (!r) r = [0, 0, 0, 0];
         var ix = Math.max(left, r[0]), iy = Math.max(top, r[1]);
         var ax = Math.min(right, r[0] + r[2]), ay = Math.min(bottom, r[1] + r[3]);
         var iw = Math.max(0, ax - ix), ih = Math.max(0, ay - iy);
         var area = r[2] * r[3];
-        // Sem geometria (ainda sem layout para o nó): conta como visível,
-        // para que conteúdo preguiçoso apareça.
-        var inter = known ? (ix <= ax && iy <= ay && t.el.isConnected) : true;
+        var inter = known ? (rendered && ix <= ax && iy <= ay && t.el.isConnected) : true;
         var ratio = known ? (area > 0 ? (iw * ih) / area : (inter ? 1 : 0)) : 1;
         var crossed = 0;
         self.thresholds.forEach(function (th) { if (ratio >= th && (inter || th > 0)) crossed++; });
@@ -1938,10 +2147,19 @@
   if (origIsConn) {
     getter(G.Node.prototype, 'isConnected', function () {
       var cur = this;
-      while (cur) {
-        if (origIsConn.call(cur)) return true;
+      // Um wrapper pode ter sido solto pelo coletor (`unroot`) ou vir de
+      // outro contexto: o getter nativo lança `Illegal invocation` nesses
+      // casos. React pergunta `isConnected` a cada inserção; um lançamento
+      // aqui derruba a árvore inteira no error boundary. Nó inválido =>
+      // desconectado, e nunca volta a cair no mesmo host.
+      for (var guard = 0; cur && guard < 64; guard++) {
+        try {
+          if (origIsConn.call(cur)) return true;
+        } catch (e) {
+          return false;
+        }
         var r = cur.getRootNode();
-        if (!r || !r.host) return false;
+        if (!r || !r.host || r.host === cur) return false;
         cur = r.host;
       }
       return false;
@@ -2434,6 +2652,9 @@
     forEach: function () {}, values: function () { return [][G.Symbol.iterator](); },
     addEventListener: function () {}, removeEventListener: function () {}
   };
+  fonts.keys = fonts.values;
+  fonts.entries = function () { return [][G.Symbol.iterator](); };
+  fonts[G.Symbol.iterator] = fonts.values;
   fonts.ready = resolved(fonts);
   function FontFace(family, src, desc) {
     this.family = family; this.status = 'loaded'; this.style = desc && desc.style || 'normal'; this.weight = desc && desc.weight || 'normal'; this.display = 'auto';
@@ -2441,6 +2662,10 @@
   }
   FontFace.prototype.load = function () { return resolved(this); };
   G.FontFace = FontFace;
+  // Tipos de <script> que o Rush executa ou entende.
+  if (G.HTMLScriptElement) methods(G.HTMLScriptElement, {
+    supports: function (type) { var t = String(type); return t === 'classic' || t === 'module' || t === 'importmap'; }
+  });
   var DP = G.Document.prototype;
   methods(DP, {
     createEvent: function (t) {
@@ -2555,6 +2780,7 @@
   getter(DP, 'dir', function () { var h = this.documentElement; return h ? h.getAttribute('dir') || '' : ''; });
   getter(DP, 'embeds', function () { return []; });
   getter(DP, 'plugins', function () { return []; });
+  // @dom:xpath@ (xpath.js: document.evaluate, XPathEvaluator; ver lib.rs)
   getter(DP, 'all', function () { return D.getElementsByTagName('*'); });
 
   // Web Animations API (WAAPI) dirigida por requestAnimationFrame.
@@ -2914,6 +3140,355 @@
       return resolved(undefined);
     }
   });
+  // ------------------------------------------- Media Source Extensions
+  // As classes ficam aqui (eventos, `updating`, validações); o demuxer, as
+  // faixas armazenadas e o envio das amostras ao motor de mídia ficam no
+  // lado nativo (`mse.rs`).
+  function fireSimple(t, type) {
+    var e = new Event(type);
+    if (typeof t['on' + type] === 'function') callListener(t['on' + type], t, e);
+    dispatch(t, e);
+  }
+  function TimeRanges(flat) { def(this, '_r', flat || []); }
+  methods(TimeRanges.prototype, {
+    start: function (i) {
+      if (!(i >= 0 && i < this._r.length / 2)) throw new DOMException("Failed to execute 'start' on 'TimeRanges': The index provided (" + i + ") is greater than or equal to the maximum bound (" + this._r.length / 2 + ').', 'IndexSizeError');
+      return this._r[2 * i];
+    },
+    end: function (i) {
+      if (!(i >= 0 && i < this._r.length / 2)) throw new DOMException("Failed to execute 'end' on 'TimeRanges': The index provided (" + i + ") is greater than or equal to the maximum bound (" + this._r.length / 2 + ').', 'IndexSizeError');
+      return this._r[2 * i + 1];
+    }
+  });
+  getter(TimeRanges.prototype, 'length', function () { return this._r.length / 2; });
+  Object.defineProperty(TimeRanges.prototype, Symbol.toStringTag, { value: 'TimeRanges', configurable: true });
+  G.TimeRanges = TimeRanges;
+
+  function SourceBufferList() { def(this, '_a', []); }
+  SourceBufferList.prototype = Object.create(ETP);
+  getter(SourceBufferList.prototype, 'length', function () { return this._a.length; });
+  methods(SourceBufferList.prototype, {
+    constructor: SourceBufferList,
+    _sync: function () {
+      for (var i = 0; i < this._a.length + 8; i++) {
+        if (i < this._a.length) def(this, i, this._a[i]); else delete this[i];
+      }
+    },
+    _add: function (sb) { this._a.push(sb); this._sync(); fireSimple(this, 'addsourcebuffer'); },
+    _remove: function (sb) {
+      var i = this._a.indexOf(sb);
+      if (i < 0) return;
+      this._a.splice(i, 1);
+      this._sync();
+      fireSimple(this, 'removesourcebuffer');
+    }
+  });
+  SourceBufferList.prototype[Symbol.iterator] = function () { return this._a.slice()[Symbol.iterator](); };
+  G.SourceBufferList = SourceBufferList;
+
+  function SourceBuffer(ms, id, type) {
+    def(this, '_ms', ms);
+    def(this, '_id', id);
+    def(this, '_type', type);
+    def(this, '_removed', false);
+    def(this, '_ts', 0);
+    def(this, '_job', 0);
+    this.mode = 'segments';
+    this.updating = false;
+    this.appendWindowStart = 0;
+    this.appendWindowEnd = Infinity;
+    this.onupdatestart = null;
+    this.onupdate = null;
+    this.onupdateend = null;
+    this.onerror = null;
+    this.onabort = null;
+  }
+  SourceBuffer.prototype = Object.create(ETP);
+  getter(SourceBuffer.prototype, 'buffered', function () {
+    if (this._removed) throw new DOMException("Failed to read the 'buffered' property from 'SourceBuffer': This SourceBuffer has been removed from the parent media source.", 'InvalidStateError');
+    return new TimeRanges(N.sbBuffered(this._id));
+  });
+  getter(SourceBuffer.prototype, 'timestampOffset', function () { return this._ts; }, function (v) {
+    v = Number(v);
+    if (this._removed || this.updating) throw new DOMException("Failed to set the 'timestampOffset' property on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.", 'InvalidStateError');
+    this._ms._reopen();
+    def(this, '_ts', v);
+  });
+  function sbCheck(sb, what) {
+    if (sb._removed) throw new DOMException("Failed to execute '" + what + "' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.", 'InvalidStateError');
+    if (sb.updating) throw new DOMException("Failed to execute '" + what + "' on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.", 'InvalidStateError');
+  }
+  methods(SourceBuffer.prototype, {
+    constructor: SourceBuffer,
+    appendBuffer: function (data) {
+      sbCheck(this, 'appendBuffer');
+      if (!data || (data.byteLength === undefined)) throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
+      this._ms._reopen();
+      // Os bytes são copiados (e analisados) agora; os eventos vêm numa
+      // tarefa, como no navegador.
+      var r = N.sbAppend(this._id, data, this._ts, this.appendWindowStart, this.appendWindowEnd);
+      this.updating = true;
+      var self = this;
+      var job = this._job + 1;
+      def(this, '_job', job);
+      N.postTask(function () {
+        if (self._job !== job || !self.updating) return;
+        fireSimple(self, 'updatestart');
+        self.updating = false;
+        if (r[0] !== null) {
+          fireSimple(self, 'error');
+          fireSimple(self, 'updateend');
+          if (self._ms.readyState === 'open') self._ms.endOfStream('decode');
+          return;
+        }
+        fireSimple(self, 'update');
+        fireSimple(self, 'updateend');
+      });
+    },
+    remove: function (start, end) {
+      sbCheck(this, 'remove');
+      start = Number(start); end = Number(end);
+      var dur = this._ms.duration;
+      if (!(start >= 0) || (dur === dur && start > dur) || !(end > start)) throw new TypeError("Failed to execute 'remove' on 'SourceBuffer': The start provided (" + start + ') is outside the range (0, ' + dur + ').');
+      this._ms._reopen();
+      this.updating = true;
+      var self = this;
+      var job = this._job + 1;
+      def(this, '_job', job);
+      N.postTask(function () {
+        if (self._job !== job || !self.updating) return;
+        fireSimple(self, 'updatestart');
+        N.sbRemove(self._id, start, end);
+        self.updating = false;
+        fireSimple(self, 'update');
+        fireSimple(self, 'updateend');
+      });
+    },
+    abort: function () {
+      if (this._removed || this._ms.readyState !== 'open') throw new DOMException("Failed to execute 'abort' on 'SourceBuffer': The parent media source's readyState is not 'open'.", 'InvalidStateError');
+      var was = this.updating;
+      N.sbAbort(this._id);
+      def(this, '_job', this._job + 1);
+      this.updating = false;
+      this.appendWindowStart = 0;
+      this.appendWindowEnd = Infinity;
+      if (was) { fireSimple(this, 'abort'); fireSimple(this, 'updateend'); }
+    },
+    changeType: function (type) {
+      sbCheck(this, 'changeType');
+      type = String(type);
+      if (!type) throw new TypeError("Failed to execute 'changeType' on 'SourceBuffer': The type provided is empty.");
+      if (!N.mseSupported(type)) throw new DOMException("Failed to execute 'changeType' on 'SourceBuffer': The type provided ('" + type + "') is not supported.", 'NotSupportedError');
+      N.sbChangeType(this._id, type);
+      def(this, '_type', type);
+    }
+  });
+  Object.defineProperty(SourceBuffer.prototype, Symbol.toStringTag, { value: 'SourceBuffer', configurable: true });
+  G.SourceBuffer = SourceBuffer;
+
+  function MediaSource() {
+    def(this, '_el', -1);
+    def(this, '_st', 'closed');
+    def(this, '_dur', NaN);
+    def(this, '_url', null);
+    def(this, 'sourceBuffers', new SourceBufferList());
+    def(this, 'activeSourceBuffers', new SourceBufferList());
+    this.onsourceopen = null;
+    this.onsourceended = null;
+    this.onsourceclose = null;
+  }
+  MediaSource.prototype = Object.create(ETP);
+  getter(MediaSource.prototype, 'readyState', function () { return this._st; });
+  getter(MediaSource.prototype, 'duration', function () { return this._st === 'closed' ? NaN : this._dur; }, function (v) {
+    v = Number(v);
+    if (v !== v || v < 0) throw new TypeError("Failed to set the 'duration' property on 'MediaSource': The value provided (" + v + ') is negative or NaN.');
+    if (this._st !== 'open') throw new DOMException("Failed to set the 'duration' property on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
+    for (var i = 0; i < this.sourceBuffers._a.length; i++) {
+      if (this.sourceBuffers._a[i].updating) throw new DOMException("Failed to set the 'duration' property on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.", 'InvalidStateError');
+    }
+    def(this, '_dur', v);
+    N.mseDuration(this._el, v);
+  });
+  getter(MediaSource.prototype, 'handle', function () { return null; });
+  methods(MediaSource.prototype, {
+    constructor: MediaSource,
+    addSourceBuffer: function (type) {
+      type = String(type === undefined ? '' : type);
+      if (!type) throw new TypeError("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided is empty.");
+      if (!N.mseSupported(type)) throw new DOMException("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('" + type + "') is unsupported.", 'NotSupportedError');
+      if (this._st !== 'open') throw new DOMException("Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
+      var sb = new SourceBuffer(this, N.sbCreate(this._el, type), type);
+      this.sourceBuffers._add(sb);
+      this.activeSourceBuffers._add(sb);
+      return sb;
+    },
+    removeSourceBuffer: function (sb) {
+      if (!(sb instanceof SourceBuffer) || this.sourceBuffers._a.indexOf(sb) < 0) throw new DOMException("Failed to execute 'removeSourceBuffer' on 'MediaSource': The SourceBuffer provided is not contained in this MediaSource.", 'NotFoundError');
+      if (sb.updating) {
+        def(sb, '_job', sb._job + 1);
+        sb.updating = false;
+        fireSimple(sb, 'abort');
+        fireSimple(sb, 'updateend');
+      }
+      N.sbDelete(sb._id);
+      def(sb, '_removed', true);
+      this.activeSourceBuffers._remove(sb);
+      this.sourceBuffers._remove(sb);
+    },
+    endOfStream: function (error) {
+      if (this._st !== 'open') throw new DOMException("Failed to execute 'endOfStream' on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
+      for (var i = 0; i < this.sourceBuffers._a.length; i++) {
+        if (this.sourceBuffers._a[i].updating) throw new DOMException("Failed to execute 'endOfStream' on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.", 'InvalidStateError');
+      }
+      def(this, '_st', 'ended');
+      N.mseEnd(this._el, true);
+      var self = this;
+      N.postTask(function () { fireSimple(self, 'sourceended'); });
+    },
+    setLiveSeekableRange: function () {
+      if (this._st !== 'open') throw new DOMException("Failed to execute 'setLiveSeekableRange' on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
+    },
+    clearLiveSeekableRange: function () {},
+    // `appendBuffer`/`remove`/`timestampOffset` depois de `endOfStream()`
+    // reabrem a fonte.
+    _reopen: function () {
+      if (this._st !== 'ended') return;
+      def(this, '_st', 'open');
+      N.mseEnd(this._el, false);
+      var self = this;
+      N.postTask(function () { fireSimple(self, 'sourceopen'); });
+    },
+    // Chamado pelo nativo: `el` ≥ 0 ao ligar a um elemento, -1 ao soltar.
+    _attach: function (el) {
+      var self = this;
+      if (el >= 0) {
+        def(this, '_el', el);
+        def(this, '_st', 'open');
+        fireSimple(self, 'sourceopen');
+        return;
+      }
+      def(this, '_el', -1);
+      def(this, '_st', 'closed');
+      def(this, '_dur', NaN);
+      var all = this.sourceBuffers._a.slice();
+      for (var i = 0; i < all.length; i++) {
+        def(all[i], '_removed', true);
+        this.activeSourceBuffers._remove(all[i]);
+        this.sourceBuffers._remove(all[i]);
+      }
+      fireSimple(self, 'sourceclose');
+    }
+  });
+  MediaSource.isTypeSupported = function (type) { return N.mseSupported(String(type)); };
+  MediaSource.canConstructInDedicatedWorker = false;
+  Object.defineProperty(MediaSource.prototype, Symbol.toStringTag, { value: 'MediaSource', configurable: true });
+  G.MediaSource = MediaSource;
+  G.WebKitMediaSource = undefined;
+
+  var urlCreate = URL.createObjectURL;
+  var urlRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = function (b) {
+    if (b instanceof MediaSource) {
+      var id = 'blob:' + location.origin + '/' + G.crypto.randomUUID();
+      N.mseRegister(id, function (el) { b._attach(el); });
+      def(b, '_url', id);
+      return id;
+    }
+    return urlCreate(b);
+  };
+  URL.revokeObjectURL = function (u) {
+    N.mseRevoke(String(u));
+    return urlRevoke(u);
+  };
+
+  // HTMLMediaElement: o que o MSE e os players (YouTube) consultam.
+  var MP = G.HTMLMediaElement.prototype;
+  [['NETWORK_EMPTY', 0], ['NETWORK_IDLE', 1], ['NETWORK_LOADING', 2], ['NETWORK_NO_SOURCE', 3],
+    ['HAVE_NOTHING', 0], ['HAVE_METADATA', 1], ['HAVE_CURRENT_DATA', 2], ['HAVE_FUTURE_DATA', 3], ['HAVE_ENOUGH_DATA', 4]].forEach(function (c) {
+    Object.defineProperty(G.HTMLMediaElement, c[0], { value: c[1] });
+    Object.defineProperty(MP, c[0], { value: c[1] });
+  });
+  getter(MP, 'buffered', function () { return new TimeRanges(N.mediaBuffered(this)); });
+  getter(MP, 'seekable', function () {
+    var d = this.duration;
+    if (d === Infinity) { var b = this.buffered; return new TimeRanges(b.length ? [b.start(0), b.end(b.length - 1)] : []); }
+    return new TimeRanges(d === d && d > 0 ? [0, d] : []);
+  });
+  getter(MP, 'played', function () { return new TimeRanges(this.currentTime > 0 ? [0, this.currentTime] : []); });
+  getter(MP, 'networkState', function () { return this.currentSrc ? (this.readyState >= 4 ? 1 : 2) : 0; });
+  getter(MP, 'currentSrc', function () { var s = this.getAttribute('src'); return s ? this.src : ''; });
+  getter(MP, 'error', function () { return this.__err || null; });
+  getter(MP, 'playbackRate', function () { return this.__rate === undefined ? 1 : this.__rate; }, function (v) {
+    v = Number(v);
+    if (v === this.playbackRate) return;
+    this.__rate = v;
+    var self = this;
+    N.postTask(function () { self.dispatchEvent(new Event('ratechange')); });
+  });
+  getter(MP, 'defaultPlaybackRate', function () { return this.__drate === undefined ? 1 : this.__drate; }, function (v) { this.__drate = Number(v); });
+  getter(MP, 'preservesPitch', function () { return this.__pitch !== false; }, function (v) { this.__pitch = !!v; });
+  getter(MP, 'srcObject', function () { return this.__srcObj || null; }, function (v) {
+    this.__srcObj = v || null;
+    if (v instanceof MediaSource) { this.src = v._url || URL.createObjectURL(v); return; }
+    if (!v) { this.removeAttribute('src'); this.load(); }
+  });
+  getter(MP, 'mediaKeys', function () { return null; });
+  getter(MP, 'sinkId', function () { return ''; });
+  getter(MP, 'disableRemotePlayback', function () { return !!this.__drp; }, function (v) { this.__drp = !!v; });
+  getter(MP, 'remote', function () {
+    return this.__remote || (this.__remote = Object.assign(Object.create(ETP), {
+      state: 'disconnected',
+      watchAvailability: function () { return rejected(new DOMException('Not supported', 'NotSupportedError')); },
+      cancelWatchAvailability: function () { return resolved(undefined); },
+      prompt: function () { return rejected(new DOMException('Not supported', 'NotSupportedError')); }
+    }));
+  });
+  function trackList() {
+    var l = Object.create(ETP);
+    def(l, '_a', []);
+    getter(l, 'length', function () { return l._a.length; });
+    l.getTrackById = function (id) { for (var i = 0; i < l._a.length; i++) if (l._a[i].id === id) return l._a[i]; return null; };
+    l.onaddtrack = null; l.onremovetrack = null; l.onchange = null;
+    l[Symbol.iterator] = function () { return l._a.slice()[Symbol.iterator](); };
+    return l;
+  }
+  getter(MP, 'textTracks', function () { return this.__tt || (this.__tt = trackList()); });
+  methods(MP, {
+    addTextTrack: function (kind, label, language) {
+      var t = Object.create(ETP);
+      t.kind = String(kind || 'subtitles'); t.label = String(label || ''); t.language = String(language || '');
+      t.id = ''; t.mode = 'hidden'; t.inBandMetadataTrackDispatchType = '';
+      t.cues = []; t.activeCues = []; t.oncuechange = null;
+      t.addCue = function (c) { t.cues.push(c); };
+      t.removeCue = function (c) { var i = t.cues.indexOf(c); if (i >= 0) t.cues.splice(i, 1); };
+      var l = this.textTracks;
+      l._a.push(t); l[l._a.length - 1] = t;
+      return t;
+    },
+    setMediaKeys: function () { return resolved(undefined); },
+    setSinkId: function () { return resolved(undefined); },
+    fastSeek: function (t) { this.currentTime = t; },
+    captureStream: function () { return null; }
+  });
+  var VP = G.HTMLVideoElement.prototype;
+  methods(VP, {
+    getVideoPlaybackQuality: function () {
+      var n = Math.floor((this.currentTime || 0) * 30);
+      return { creationTime: performance.now(), totalVideoFrames: n, droppedVideoFrames: 0, corruptedVideoFrames: 0, totalFrameDelay: 0 };
+    },
+    requestVideoFrameCallback: function (cb) {
+      var v = this;
+      return requestAnimationFrame(function (now) {
+        cb(now, { presentationTime: now, expectedDisplayTime: now, width: v.videoWidth, height: v.videoHeight, mediaTime: v.currentTime, presentedFrames: Math.floor(v.currentTime * 30), processingDuration: 0 });
+      });
+    },
+    cancelVideoFrameCallback: function (id) { cancelAnimationFrame(id); },
+    requestPictureInPicture: function () { return rejected(new DOMException('Not supported', 'NotSupportedError')); }
+  });
+  getter(VP, 'webkitDecodedFrameCount', function () { return Math.floor((this.currentTime || 0) * 30); });
+  getter(VP, 'webkitDroppedFrameCount', function () { return 0; });
+  getter(VP, 'disablePictureInPicture', function () { return !!this.__dpip; }, function (v) { this.__dpip = !!v; });
+
   getter(G.HTMLIFrameElement.prototype, 'srcdoc', function () { return this.getAttribute('srcdoc') || ''; }, function (v) {
     var html = String(v);
     this.setAttribute('srcdoc', html);
@@ -2924,32 +3499,88 @@
     if (!this.__idoc) {
       var html = this.getAttribute('srcdoc') || '<!doctype html><html><head></head><body></body></html>';
       this.__idoc = new G.DOMParser().parseFromString(html, 'text/html');
+      var fr = this;
+      try { Object.defineProperty(this.__idoc, 'defaultView', { get: function () { return fr.contentWindow; }, configurable: true }); } catch (e) {}
     }
     return this.__idoc;
   });
-  getter(G.HTMLIFrameElement.prototype, 'contentWindow', function () {
-    var fr = this;
-    if (!this.__iwin) {
-      var w = Object.create(ETP);
-      w.onmessage = null;
+  // `window` de iframe. Mesma origem (about:blank, srcdoc, URL do próprio
+  // site): um realm novo, com `Object`, `Array`, `Function`... próprios
+  // (`iframe.contentWindow.Array !== Array`, como no Chrome e no Firefox), e
+  // as APIs da web emprestadas do `window` de cima. Outra origem: só a
+  // superfície que o navegador expõe entre origens (postMessage, parent...).
+  var WEB_GLOBALS = null; // nomes do window ao fim do prelúdio
+  var FRAME_OWN = { window: 1, self: 1, frames: 1, globalThis: 1, top: 1, parent: 1, opener: 1,
+    frameElement: 1, document: 1, location: 1, length: 1, name: 1, closed: 1, onmessage: 1,
+    postMessage: 1, addEventListener: 1, removeEventListener: 1, dispatchEvent: 1 };
+  function framePostMessage(w) {
+    return function (data, targetOrigin) {
+      var origin = location.origin || '';
+      if (targetOrigin && targetOrigin !== '*' && targetOrigin !== '/' && targetOrigin !== origin) return;
+      var cloned = clone(data, hasMap ? new Map() : null);
+      setTimeout(function () {
+        trustedFlag = true;
+        var e;
+        try { e = new G.MessageEvent('message', { data: cloned, origin: origin, source: G }); } finally { trustedFlag = false; }
+        if (typeof w.onmessage === 'function') callListener(w.onmessage, w, e);
+        dispatch(w, e);
+      }, 0);
+    };
+  }
+  function frameSameOrigin(fr) {
+    var src = fr.getAttribute('src');
+    if (src == null || src === '' || fr.hasAttribute('srcdoc')) return true;
+    src = String(src).trim();
+    if (/^(about:|javascript:)/i.test(src)) return true;
+    try { return new URL(src, location.href).origin === location.origin; } catch (e) { return true; }
+  }
+  function frameWindow(fr, same) {
+    var w = same ? N.newRealm() : null;
+    if (!w) {
+      // Outra origem (ou sem realm livre): objeto opaco.
+      w = Object.create(ETP);
+      if (same) getter(w, 'document', function () { return fr.contentDocument; });
+    } else {
+      // APIs da web: as do `window` de cima, exceto as que são do próprio
+      // frame e as que o realm novo já tem (os objetos da linguagem).
+      // Só o que o prelúdio instalou (não as globais dos scripts da página).
+      (WEB_GLOBALS || Object.getOwnPropertyNames(G)).forEach(function (k) {
+        if (FRAME_OWN[k] || k.slice(0, 7) === '__rush_' || Object.prototype.hasOwnProperty.call(w, k)) return;
+        var d = Object.getOwnPropertyDescriptor(G, k);
+        if (!d) return;
+        // Handlers de evento são do frame (não do window de cima).
+        if (k.slice(0, 2) === 'on' && (d.get || d.set)) { w[k] = null; return; }
+        d.configurable = true;
+        try { Object.defineProperty(w, k, d); } catch (e) {}
+      });
+      ['addEventListener', 'removeEventListener', 'dispatchEvent'].forEach(function (k) { def(w, k, ETP[k]); });
       getter(w, 'document', function () { return fr.contentDocument; });
-      getter(w, 'self', function () { return w; });
-      getter(w, 'window', function () { return w; });
-      w.parent = G;
-      w.top = G;
-      w.postMessage = function (data, targetOrigin) {
-        var origin = location.origin || '';
-        if (targetOrigin && targetOrigin !== '*' && targetOrigin !== origin) return;
-        var cloned = clone(data, hasMap ? new Map() : null);
-        setTimeout(function () {
-          trustedFlag = true;
-          var e;
-          try { e = new G.MessageEvent('message', { data: cloned, origin: origin, source: G }); } finally { trustedFlag = false; }
-          if (typeof w.onmessage === 'function') callListener(w.onmessage, w, e);
-          dispatch(w, e);
-        }, 0);
-      };
-      this.__iwin = w;
+      var loc = { href: 'about:blank', origin: location.origin, protocol: 'about:', host: '', hostname: '',
+        port: '', pathname: 'blank', search: '', hash: '',
+        assign: function () {}, replace: function () {}, reload: function () {},
+        toString: function () { return this.href; } };
+      getter(w, 'location', function () { return loc; });
+      def(w, 'name', fr.getAttribute('name') || '');
+      def(w, 'length', 0);
+      def(w, 'closed', false);
+      def(w, 'opener', null);
+    }
+    w.onmessage = null;
+    getter(w, 'self', function () { return w; });
+    getter(w, 'window', function () { return w; });
+    getter(w, 'frames', function () { return w; });
+    getter(w, 'frameElement', function () { return same ? fr : null; });
+    w.parent = G;
+    w.top = G.top || G;
+    w.postMessage = framePostMessage(w);
+    return w;
+  }
+  getter(G.HTMLIFrameElement.prototype, 'contentWindow', function () {
+    if (!this.isConnected) return null;
+    var same = frameSameOrigin(this);
+    if (!this.__iwin || this.__iwinSame !== same) {
+      def(this, '__iwin', frameWindow(this, same));
+      def(this, '__iwinSame', same);
     }
     return this.__iwin;
   });
@@ -3113,15 +3744,34 @@
     trustedFlag = true;
     try { return new C(type, init); } finally { trustedFlag = false; }
   }
+  WEB_GLOBALS = Object.getOwnPropertyNames(G);
   return {
     fire: function (target, type, bubbles, cancelable) {
       var C = G[CLASS_OF[type]] || Event;
-      return dispatch(target, trusted(C, type, { bubbles: bubbles, cancelable: cancelable }));
+      var isDoc = target === D, isWin = target === G;
+      if (isDoc && type === 'readystatechange') {
+        var rs = D.readyState;
+        if (rs === 'interactive' && !navMarks.domInteractive) navMarks.domInteractive = N.now();
+        if (rs === 'complete' && !navMarks.domComplete) navMarks.domComplete = N.now();
+      }
+      if (isDoc && type === 'DOMContentLoaded') navMarks.domContentLoadedEventStart = N.now();
+      if (isWin && type === 'load') navMarks.loadEventStart = N.now();
+      var r = dispatch(target, trusted(C, type, { bubbles: bubbles, cancelable: cancelable }));
+      if (isDoc && type === 'DOMContentLoaded') {
+        navMarks.domContentLoadedEventEnd = N.now();
+        if (!navMarks.domInteractive) navMarks.domInteractive = navMarks.domContentLoadedEventStart;
+      }
+      if (isWin && type === 'load') {
+        navMarks.loadEventEnd = N.now();
+        if (!navMarks.domComplete) navMarks.domComplete = navMarks.loadEventStart;
+      }
+      return r;
     },
     // Entrada real do usuário. `kind`: classe do evento; devolve `false` se
     // o padrão foi cancelado.
     input: function (kind, target, type, init) {
       init.view = G;
+      if (ACTIVATES[type] && !(type === 'keydown' && init.key === 'Escape')) lastActivation = N.now();
       var C = G[kind] || Event;
       return dispatch(target, trusted(C, type, init));
     },

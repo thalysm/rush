@@ -439,6 +439,13 @@ pub enum Filter {
     Sepia(f32),
     /// Graus.
     HueRotate(f32),
+    /// Contorno do alfa da camada (`-webkit-text-stroke`): um anel de
+    /// `width` px CSS centrado na borda, pintado em `color`. Interno; não
+    /// vem de `filter`.
+    Stroke {
+        width: f32,
+        color: Color,
+    },
 }
 
 impl Filter {
@@ -447,6 +454,7 @@ impl Filter {
         match self {
             Filter::Blur(s) => (s * 3.0).ceil(),
             Filter::DropShadow(s) => s.x.abs().max(s.y.abs()) + (s.blur * 1.5).ceil(),
+            Filter::Stroke { width, .. } => (width / 2.0).ceil() + 1.0,
             _ => 0.0,
         }
     }

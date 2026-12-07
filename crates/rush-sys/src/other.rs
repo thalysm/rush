@@ -178,4 +178,16 @@ impl WaveOut {
     pub fn set_volume(&mut self, _volume: f32) {}
 
     pub fn reset(&mut self) {}
+
+    pub fn free_slots(&self) -> usize {
+        8
+    }
+
+    pub fn played_frames(&mut self) -> u64 {
+        0
+    }
+
+    pub fn pause(&mut self) {}
+
+    pub fn resume(&mut self) {}
 }

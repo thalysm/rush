@@ -209,6 +209,22 @@ pub struct FetchResponse {
     pub from_cache: bool,
 }
 
+/// Um `<video>` composto pelo navegador: o quadro decodificado vai em
+/// `dest` (px da superfície; pode passar de `clip`), visível só em `clip`,
+/// e por cima o que a página pinta sobre o vídeo (controles, legendas).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoLayer {
+    pub id: u32,
+    pub dest: [f32; 4],
+    pub clip: IRect,
+    /// Pixels pré-multiplicados (0xAARRGGBB) do que fica por cima do vídeo,
+    /// `clip.w * clip.h`. `None`: igual ao do quadro anterior.
+    pub overlay: Option<Vec<u32>>,
+}
+
+/// Vídeos compostos por quadro, no máximo.
+pub const MAX_VIDEO_LAYERS: usize = 8;
+
 /// Retângulo inteiro (px físicos da superfície).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IRect {
@@ -236,6 +252,9 @@ pub struct Frame {
     pub scroll_y: f32,
     /// Custo do quadro no renderer (µs), para medir.
     pub paint_us: u32,
+    /// Vídeos que o navegador compõe direto na janela, sem esperar o
+    /// renderer (ver [`VideoLayer`]). Lista completa a cada quadro.
+    pub videos: Vec<VideoLayer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +371,13 @@ pub enum ToRenderer {
     },
     /// Estado atualizado de um `<audio>`/`<video>` no processo do navegador.
     MediaState(MediaStateMsg),
+    /// Quadro RGBA8 decodificado de um `<video>` (adaptador de borda).
+    MediaFrame {
+        id: u32,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+    },
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -369,12 +395,76 @@ pub struct MediaStateMsg {
 /// Comando de mídia do renderer para o processo do navegador.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MediaCommandKind {
-    Load { url: String },
+    Load {
+        url: String,
+    },
     Play,
     Pause,
-    Seek { time_secs: f64 },
-    SetVolume { volume: f32, muted: bool },
+    Seek {
+        time_secs: f64,
+    },
+    SetVolume {
+        volume: f32,
+        muted: bool,
+    },
     Dispose,
+    /// O elemento passou a tocar de um `MediaSource`.
+    MseOpen,
+    /// Configuração das faixas (segmento de inicialização).
+    MseTracks(Vec<MseTrackMsg>),
+    /// Amostras codificadas.
+    MseSamples(Vec<MseSampleMsg>),
+    /// `SourceBuffer.remove()`.
+    MseRemove {
+        keys: Vec<u32>,
+        start: f64,
+        end: f64,
+    },
+    MseDuration(f64),
+    /// `endOfStream()` (`true`) ou reabertura (`false`).
+    MseEnd(bool),
+}
+
+/// Faixa de um `SourceBuffer` (MSE).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MseTrackMsg {
+    pub key: u32,
+    pub video: bool,
+    pub codec: String,
+    /// `avcC` (vídeo) ou `AudioSpecificConfig` (áudio).
+    pub config: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Amostra codificada (MSE), tempos em segundos.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MseSampleMsg {
+    pub key: u32,
+    pub pts: f64,
+    pub dts: f64,
+    pub duration: f64,
+    pub keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+/// Faixas por segmento de inicialização.
+pub const MAX_MSE_TRACKS: usize = 16;
+/// Amostras por mensagem.
+pub const MAX_MSE_SAMPLES: usize = 1 << 16;
+/// Configuração de codec (`avcC`/ASC).
+pub const MAX_CODEC_CONFIG: usize = 64 << 10;
+/// Tempo de mídia aceito (s): fora disso o renderer está mentindo.
+const MAX_MEDIA_TIME: f64 = 1e9;
+
+fn media_time(d: &mut Dec, allow_inf: bool) -> Result<f64> {
+    let t = f64::from_bits(d.u64()?);
+    if t.is_nan() || t.abs() > MAX_MEDIA_TIME && !(allow_inf && t.is_infinite()) {
+        return Err(DecodeError("tempo de mídia inválido"));
+    }
+    Ok(t)
 }
 
 /// Evento de WebSocket no IPC (espelho de `rush_engine::SocketEvent`).
@@ -930,6 +1020,14 @@ impl ToRenderer {
                 e.bool(st.error);
                 e.finish()
             }
+            ToRenderer::MediaFrame { id, w, h, rgba } => {
+                let mut e = Enc::new(24);
+                e.u32(*id);
+                e.u32(*w);
+                e.u32(*h);
+                e.bytes(rgba);
+                e.finish()
+            }
         }
     }
 
@@ -1154,6 +1252,26 @@ impl ToRenderer {
                     error,
                 })
             }
+            24 => {
+                let id = d.u32()?;
+                let w = d.u32()?;
+                let h = d.u32()?;
+                if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+                    return Err(DecodeError("dimensões de quadro inválidas"));
+                }
+                let expected = (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or(DecodeError("quadro grande demais"))?;
+                if expected > MAX_BODY {
+                    return Err(DecodeError("quadro grande demais"));
+                }
+                let rgba = d.bytes(expected)?.to_vec();
+                if rgba.len() != expected {
+                    return Err(DecodeError("quadro incompleto"));
+                }
+                ToRenderer::MediaFrame { id, w, h, rgba }
+            }
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1239,6 +1357,24 @@ impl ToBrowser {
                 e.f32(f.page_height);
                 e.f32(f.scroll_y);
                 e.u32(f.paint_us);
+                e.len(f.videos.len());
+                for v in &f.videos {
+                    e.u32(v.id);
+                    for x in v.dest {
+                        e.f32(x);
+                    }
+                    e.u32(v.clip.x);
+                    e.u32(v.clip.y);
+                    e.u32(v.clip.w);
+                    e.u32(v.clip.h);
+                    match &v.overlay {
+                        Some(px) => {
+                            e.u8(1);
+                            e.pixels_raw(px);
+                        }
+                        None => e.u8(0),
+                    }
+                }
                 e.finish()
             }
             ToBrowser::Cursor(c) => {
@@ -1419,6 +1555,50 @@ impl ToBrowser {
                         e.bool(*muted);
                     }
                     MediaCommandKind::Dispose => e.u8(5),
+                    MediaCommandKind::MseOpen => e.u8(6),
+                    MediaCommandKind::MseTracks(tracks) => {
+                        e.u8(7);
+                        e.len(tracks.len());
+                        for t in tracks {
+                            e.u32(t.key);
+                            e.bool(t.video);
+                            e.str(&t.codec);
+                            e.bytes(&t.config);
+                            e.u32(t.width);
+                            e.u32(t.height);
+                            e.u32(t.sample_rate);
+                            e.u16(t.channels);
+                        }
+                    }
+                    MediaCommandKind::MseSamples(samples) => {
+                        e.u8(8);
+                        e.len(samples.len());
+                        for s in samples {
+                            e.u32(s.key);
+                            e.u64(s.pts.to_bits());
+                            e.u64(s.dts.to_bits());
+                            e.u64(s.duration.to_bits());
+                            e.bool(s.keyframe);
+                            e.bytes(&s.data);
+                        }
+                    }
+                    MediaCommandKind::MseRemove { keys, start, end } => {
+                        e.u8(9);
+                        e.len(keys.len());
+                        for k in keys {
+                            e.u32(*k);
+                        }
+                        e.u64(start.to_bits());
+                        e.u64(end.to_bits());
+                    }
+                    MediaCommandKind::MseDuration(d) => {
+                        e.u8(10);
+                        e.u64(d.to_bits());
+                    }
+                    MediaCommandKind::MseEnd(b) => {
+                        e.u8(11);
+                        e.bool(*b);
+                    }
                 }
                 e.finish()
             }
@@ -1503,6 +1683,44 @@ impl ToBrowser {
                     page_height: d.f32_in(0.0, 1.0e9)?,
                     scroll_y: d.f32_in(0.0, 1.0e9)?,
                     paint_us: d.u32()?,
+                    videos: {
+                        let n = d.count(MAX_VIDEO_LAYERS, 37)?;
+                        let mut v = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let id = d.u32()?;
+                            let mut dest = [0.0f32; 4];
+                            for x in dest.iter_mut() {
+                                *x = d.f32_in(-1.0e6, 1.0e6)?;
+                            }
+                            let clip = IRect {
+                                x: d.u32()?,
+                                y: d.u32()?,
+                                w: d.u32()?,
+                                h: d.u32()?,
+                            };
+                            let inside = clip.x as u64 + clip.w as u64 <= width as u64
+                                && clip.y as u64 + clip.h as u64 <= height as u64;
+                            if !inside {
+                                return Err(DecodeError("vídeo fora do quadro"));
+                            }
+                            let area = clip.w as u64 * clip.h as u64;
+                            let overlay = if d.bool()? {
+                                if area * 4 > d.remaining() as u64 {
+                                    return Err(DecodeError("pixels do vídeo faltando"));
+                                }
+                                Some(d.pixels_raw(area as usize)?)
+                            } else {
+                                None
+                            };
+                            v.push(VideoLayer {
+                                id,
+                                dest,
+                                clip,
+                                overlay,
+                            });
+                        }
+                        v
+                    },
                 })
             }
             10 => ToBrowser::Cursor(match d.u8()? {
@@ -1652,6 +1870,60 @@ impl ToBrowser {
                         muted: d.bool()?,
                     },
                     5 => MediaCommandKind::Dispose,
+                    6 => MediaCommandKind::MseOpen,
+                    7 => {
+                        let n = d.count(MAX_MSE_TRACKS, 4)?;
+                        let mut tracks = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            tracks.push(MseTrackMsg {
+                                key: d.u32()?,
+                                video: d.bool()?,
+                                codec: d.str(256)?,
+                                config: d.bytes(MAX_CODEC_CONFIG)?.to_vec(),
+                                width: d.u32()?.min(MAX_SIDE),
+                                height: d.u32()?.min(MAX_SIDE),
+                                sample_rate: d.u32()?.min(768_000),
+                                channels: d.u16()?.min(32),
+                            });
+                        }
+                        MediaCommandKind::MseTracks(tracks)
+                    }
+                    8 => {
+                        let n = d.count(MAX_MSE_SAMPLES, 29)?;
+                        let mut samples = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            samples.push(MseSampleMsg {
+                                key: d.u32()?,
+                                pts: media_time(&mut d, false)?,
+                                dts: media_time(&mut d, false)?,
+                                duration: media_time(&mut d, false)?.max(0.0),
+                                keyframe: d.bool()?,
+                                data: d.bytes(MAX_BODY)?.to_vec(),
+                            });
+                        }
+                        MediaCommandKind::MseSamples(samples)
+                    }
+                    9 => {
+                        let n = d.count(MAX_MSE_TRACKS * 4, 4)?;
+                        let mut keys = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            keys.push(d.u32()?);
+                        }
+                        MediaCommandKind::MseRemove {
+                            keys,
+                            start: media_time(&mut d, true)?,
+                            end: media_time(&mut d, true)?,
+                        }
+                    }
+                    10 => MediaCommandKind::MseDuration({
+                        let t = f64::from_bits(d.u64()?);
+                        if t.is_nan() || t < 0.0 {
+                            f64::NAN
+                        } else {
+                            t
+                        }
+                    }),
+                    11 => MediaCommandKind::MseEnd(d.bool()?),
                     _ => return Err(DecodeError("comando de mídia desconhecido")),
                 };
                 ToBrowser::MediaCommand { id, cmd }

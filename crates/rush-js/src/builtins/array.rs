@@ -21,6 +21,8 @@ pub(crate) fn init(rt: &mut Runtime) {
     rt.realm.array_proto = Some(ap);
     let c = constructor(rt, "Array", array_ctor, 1, ap);
     rt.realm.array_ctor = Some(c);
+    let sp = rt.syms.species;
+    super::getter_sym(rt, c, sp, "[Symbol.species]", species_getter);
     method(rt, c, "isArray", is_array, 1);
     method(rt, c, "of", of, 0);
     method(rt, c, "from", from, 1);
@@ -156,6 +158,68 @@ fn set_index(rt: &mut Runtime, o: ObjRef, i: usize, v: Value) -> Result<(), Valu
 fn set_len(rt: &mut Runtime, o: ObjRef, n: usize) -> Result<(), Value> {
     let lk = rt.atoms.length;
     rt.set_prop(Value::Object(o), lk, Value::Number(n as f64), true)
+}
+
+/// `get Array[Symbol.species]`: devolve o próprio `this`.
+fn species_getter(_: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    Ok(this)
+}
+
+/// ArraySpeciesCreate(o, n). `None`: o resultado é um Array comum deste
+/// realm, e os caminhos rápidos valem; `Some(a)`: objeto feito pelo
+/// `constructor[Symbol.species]` de `o`, que se preenche com `put`.
+fn species_create(rt: &mut Runtime, o: ObjRef, n: usize) -> Result<Option<Value>, Value> {
+    if !rt.is_array_r(Value::Object(o))? {
+        return Ok(None);
+    }
+    let ck = rt.atoms.constructor;
+    let mut c = rt.get_prop(Value::Object(o), ck)?;
+    if let Value::Object(co) = c {
+        // `Array` de outro realm (um iframe): o resultado é um Array deste,
+        // sem consultar `Symbol.species`.
+        if Some(co) != rt.realm.array_ctor {
+            if let ObjKind::Native(nf) = &rt.heap.obj(co).kind {
+                if nf.f as usize == array_ctor as crate::heap::NativeFn as usize {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    if c.is_object() {
+        let sk = Key::Sym(rt.syms.species);
+        c = rt.get_prop(c, sk)?;
+        if matches!(c, Value::Null) {
+            c = Value::Undefined;
+        }
+    }
+    if c.is_undefined() {
+        return Ok(None);
+    }
+    if let Value::Object(co) = c {
+        if Some(co) == rt.realm.array_ctor {
+            return Ok(None);
+        }
+    }
+    if !rt.is_constructor(c) {
+        return Err(rt.type_error("object.constructor[Symbol.species] is not a constructor"));
+    }
+    let a = rt.construct_with(c, &[Value::Number(n as f64)], c)?;
+    Ok(Some(rt.temp_root(a)))
+}
+
+/// CreateDataPropertyOrThrow(a, i, v).
+fn put(rt: &mut Runtime, a: Value, i: usize, v: Value) -> Result<(), Value> {
+    let Value::Object(ao) = a else {
+        return Err(rt.type_error("Cannot add property to a non-object"));
+    };
+    let k = index_key(rt, i);
+    rt.create_data_prop(ao, k, v)
+}
+
+/// Set(a, "length", n, true) num resultado de `species_create`.
+fn put_len(rt: &mut Runtime, a: Value, n: usize) -> Result<(), Value> {
+    let lk = rt.atoms.length;
+    rt.set_prop(a, lk, Value::Number(n as f64), true)
 }
 
 fn has_index(rt: &mut Runtime, o: ObjRef, i: usize) -> bool {
@@ -366,6 +430,18 @@ fn slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let n = length_of(rt, Value::Object(o))?;
     let start = relative_index(rt, arg(args, 0), n, 0)?;
     let end = relative_index(rt, arg(args, 1), n, n)?;
+    if let Some(a) = species_create(rt, o, end.saturating_sub(start))? {
+        let mut j = 0;
+        for i in start..end.max(start) {
+            if has_index(rt, o, i) {
+                let v = get_index(rt, Value::Object(o), i)?;
+                put(rt, a, j, v)?;
+            }
+            j += 1;
+        }
+        put_len(rt, a, j)?;
+        return Ok(a);
+    }
     if rt.heap.obj(o).is_array() {
         let els = rt.heap.obj(o).elements();
         let e = end.min(els.len());
@@ -406,7 +482,8 @@ fn splice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     };
     let items: &[Value] = if args.len() > 2 { &args[2..] } else { &[] };
     check_len(rt, n - del + items.len())?;
-    if fast_array(rt, o) && rt.heap.obj(o).elements().len() == n {
+    let species = species_create(rt, o, del)?;
+    if species.is_none() && fast_array(rt, o) && rt.heap.obj(o).elements().len() == n {
         let removed: Vec<Value> = rt
             .heap
             .obj_mut(o)
@@ -415,15 +492,17 @@ fn splice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         return Ok(Value::Object(new_array(rt, removed)));
     }
     // Genérico: lê tudo, edita e regrava.
-    let removed = new_array(rt, Vec::new());
+    let removed = match species {
+        Some(a) => a,
+        None => Value::Object(new_array(rt, Vec::new())),
+    };
     for i in 0..del {
         if has_index(rt, o, start + i) {
             let v = get_index(rt, Value::Object(o), start + i)?;
-            rt.heap.obj_mut(removed).elements_mut().resize(i, Value::Empty);
-            rt.heap.obj_mut(removed).elements_mut().push(v);
+            put(rt, removed, i, v)?;
         }
     }
-    rt.heap.obj_mut(removed).elements_mut().resize(del, Value::Empty);
+    put_len(rt, removed, del)?;
     let ic = items.len();
     if ic < del {
         for k in start..n - del {
@@ -451,7 +530,7 @@ fn splice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         set_index(rt, o, start + j, v)?;
     }
     set_len(rt, o, n - del + ic)?;
-    Ok(Value::Object(removed))
+    Ok(removed)
 }
 
 fn is_spreadable(rt: &mut Runtime, v: Value) -> Result<bool, Value> {
@@ -468,6 +547,30 @@ fn is_spreadable(rt: &mut Runtime, v: Value) -> Result<bool, Value> {
 
 fn concat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let o = this_obj(rt, this)?;
+    if let Some(a) = species_create(rt, o, 0)? {
+        let mut n = 0;
+        let first = [Value::Object(o)];
+        for &item in first.iter().chain(args.iter()) {
+            if is_spreadable(rt, item)? {
+                let Value::Object(io) = item else { continue };
+                let len = length_of(rt, item)?;
+                check_len(rt, n + len)?;
+                for i in 0..len {
+                    if has_index(rt, io, i) {
+                        let v = get_index(rt, item, i)?;
+                        put(rt, a, n, v)?;
+                    }
+                    n += 1;
+                }
+            } else {
+                check_len(rt, n + 1)?;
+                put(rt, a, n, item)?;
+                n += 1;
+            }
+        }
+        put_len(rt, a, n)?;
+        return Ok(a);
+    }
     let a = new_array(rt, Vec::new());
     let first = [Value::Object(o)];
     for &item in first.iter().chain(args.iter()) {
@@ -553,16 +656,29 @@ fn index_of(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let n = length_of(rt, Value::Object(o))?;
     let target = arg(args, 0);
     let start = relative_index(rt, arg(args, 1), n, 0)?;
+    let mut from = start;
     if rt.heap.obj(o).is_array() {
+        // Caminho rápido até o primeiro buraco: um buraco consulta o
+        // protótipo (que pode ter índices), então daí em diante vai pelo lento.
         let els = rt.heap.obj(o).elements();
+        let len = els.len();
+        let mut hole = None;
         for (i, v) in els.iter().enumerate().skip(start) {
-            if !v.is_empty() && rt.strict_equals(v, target) {
+            if v.is_empty() {
+                hole = Some(i);
+                break;
+            }
+            if rt.strict_equals(v, target) {
                 return Ok(Value::Number(i as f64));
             }
         }
-        return Ok(Value::Number(-1.0));
+        match hole {
+            Some(i) => from = i,
+            None if len >= n => return Ok(Value::Number(-1.0)),
+            None => from = len.max(start),
+        }
     }
-    for i in start..n {
+    for i in from..n {
         if has_index(rt, o, i) {
             let v = get_index(rt, Value::Object(o), i)?;
             if rt.strict_equals(v, target) {
@@ -658,6 +774,14 @@ fn for_each(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 fn map(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let o = this_obj(rt, this)?;
     let n = length_of(rt, Value::Object(o))?;
+    require_callable(rt, arg(args, 0))?;
+    if let Some(a) = species_create(rt, o, n)? {
+        each::<()>(rt, Value::Object(o), args, false, true, |rt, i, _, r| {
+            put(rt, a, i, r)?;
+            Ok(None)
+        })?;
+        return Ok(a);
+    }
     check_len(rt, n)?;
     let a = new_array(rt, vec![Value::Empty; n]);
     each::<()>(rt, Value::Object(o), args, false, true, |rt, i, _, r| {
@@ -671,6 +795,20 @@ fn map(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 }
 
 fn filter(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let o = this_obj(rt, this)?;
+    length_of(rt, Value::Object(o))?;
+    require_callable(rt, arg(args, 0))?;
+    if let Some(a) = species_create(rt, o, 0)? {
+        let mut to = 0;
+        each::<()>(rt, Value::Object(o), args, false, true, |rt, _, v, r| {
+            if rt.to_boolean(r) {
+                put(rt, a, to, v)?;
+                to += 1;
+            }
+            Ok(None)
+        })?;
+        return Ok(a);
+    }
     let a = new_array(rt, Vec::new());
     each::<()>(rt, this, args, false, true, |rt, _, v, r| {
         if rt.to_boolean(r) {
@@ -968,6 +1106,38 @@ fn flatten_into(
     Ok(())
 }
 
+/// FlattenIntoArray para um destino de `species_create`.
+fn flatten_species(
+    rt: &mut Runtime,
+    out: Value,
+    n: &mut usize,
+    src: Value,
+    depth: f64,
+    mapper: Option<(Value, Value)>,
+) -> Result<(), Value> {
+    let Value::Object(so) = src else {
+        return Ok(());
+    };
+    let len = length_of(rt, src)?;
+    for i in 0..len {
+        if !has_index(rt, so, i) {
+            continue;
+        }
+        let mut v = get_index(rt, src, i)?;
+        if let Some((f, t)) = mapper {
+            v = rt.call_function(f, t, &[v, Value::Number(i as f64), src])?;
+        }
+        if depth > 0.0 && rt.is_array_r(v)? {
+            flatten_species(rt, out, n, v, depth - 1.0, None)?;
+        } else {
+            check_len(rt, *n + 1)?;
+            put(rt, out, *n, v)?;
+            *n += 1;
+        }
+    }
+    Ok(())
+}
+
 fn flat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let o = this_obj(rt, this)?;
     let d = arg(args, 0);
@@ -976,6 +1146,10 @@ fn flat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     } else {
         rt.to_integer(d)?
     };
+    if let Some(a) = species_create(rt, o, 0)? {
+        flatten_species(rt, a, &mut 0, Value::Object(o), depth, None)?;
+        return Ok(a);
+    }
     let a = new_array(rt, Vec::new());
     flatten_into(rt, a, Value::Object(o), depth, None)?;
     Ok(Value::Object(a))
@@ -984,6 +1158,17 @@ fn flat(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 fn flat_map(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let o = this_obj(rt, this)?;
     let f = require_callable(rt, arg(args, 0))?;
+    if let Some(a) = species_create(rt, o, 0)? {
+        flatten_species(
+            rt,
+            a,
+            &mut 0,
+            Value::Object(o),
+            1.0,
+            Some((f, arg(args, 1))),
+        )?;
+        return Ok(a);
+    }
     let a = new_array(rt, Vec::new());
     flatten_into(rt, a, Value::Object(o), 1.0, Some((f, arg(args, 1))))?;
     Ok(Value::Object(a))

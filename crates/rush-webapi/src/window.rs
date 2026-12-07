@@ -253,6 +253,10 @@ pub(crate) fn bytes_of(rt: &mut Runtime, v: Value) -> Result<Vec<u8>, Value> {
     if !v.is_object() {
         return Ok(Vec::new());
     }
+    // ArrayBuffer / array tipado / DataView: cópia direta da memória.
+    if let Some(b) = E::buffer_bytes(rt, v) {
+        return Ok(b);
+    }
     // ArrayBuffer: lê por uma visão de bytes, se existir.
     let len = rt.get(v, "length").map_err(|e| e.value)?;
     let (src, len) = if len.is_undefined() {
@@ -769,16 +773,14 @@ fn fetch_wait(rt: &mut Runtime, id: u32, cb: rush_js::Root) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let result = loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let got = with(|s| {
-            match s.net.wait(left)? {
-                crate::net::Event::Done(d) if d.id == id => {
-                    s.requests.remove(&id);
-                    Some(Some(d.result))
-                }
-                ev => {
-                    crate::net::route(s, ev);
-                    Some(None)
-                }
+        let got = with(|s| match s.net.wait(left)? {
+            crate::net::Event::Done(d) if d.id == id => {
+                s.requests.remove(&id);
+                Some(Some(d.result))
+            }
+            ev => {
+                crate::net::route(s, ev);
+                Some(None)
             }
         });
         match got {
@@ -974,6 +976,17 @@ fn rect(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     })
 }
 
+/// `N.layoutState()`: 0 = ainda sem layout, 1 = layout de um documento que
+/// já mudou (nós novos ainda sem caixa), 2 = layout em dia.
+fn layout_state(_: &mut Runtime, _: Value, _: &[Value]) -> R {
+    let st = with(|s| match &s.boxes {
+        None => 0,
+        Some((e, _)) if *e != s.doc.epoch() => 1,
+        Some(_) => 2,
+    });
+    Ok(Value::Number(f64::from(st)))
+}
+
 /// `N.viewport()` → `[largura, altura, scrollX, scrollY, alturaDoDocumento]`.
 fn viewport(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     let v = with(|s| {
@@ -1006,7 +1019,10 @@ fn hits(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         s.geometry_used = true;
         crate::hit_tests_in(s, &s.doc, x, y)
     });
-    let vals: Vec<Value> = ids.into_iter().map(|id| crate::wrap::wrap(rt, id)).collect();
+    let vals: Vec<Value> = ids
+        .into_iter()
+        .map(|id| crate::wrap::wrap(rt, id))
+        .collect();
     Ok(rt.new_array(&vals))
 }
 
@@ -1154,6 +1170,15 @@ fn iframe_set_html(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
+/// Realm novo (outro `Object`, `Array`...) para o `window` de um iframe da
+/// mesma origem; devolve o objeto global dele (`null` se passou do teto).
+fn new_realm(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    Ok(match rt.create_realm() {
+        Some((_, g)) => Value::Object(g),
+        None => Value::Null,
+    })
+}
+
 fn post_message_opener(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let data = str_arg(rt, args, 0)?;
     let target_origin = if args.len() > 1 {
@@ -1249,6 +1274,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("subtlePbkdf2", subtle_pbkdf2, 5),
         ("subtleHkdf", subtle_hkdf, 5),
         ("rect", rect, 1),
+        ("layoutState", layout_state, 0),
         ("hit", hit, 2),
         ("hits", hits, 2),
         ("viewport", viewport, 0),
@@ -1267,6 +1293,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("moTake", crate::mo::take_records, 1),
         ("attachShadow", attach_shadow, 2),
         ("iframeSetHtml", iframe_set_html, 2),
+        ("newRealm", new_realm, 0),
         ("postMessageOpener", post_message_opener, 2),
         ("postMessageChild", post_message_child, 2),
         ("pickFile", crate::dom::pick_file, 1),
@@ -1277,6 +1304,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         rt.define_function(n, name, f, len);
     }
     crate::net::install(rt, n);
+    crate::mse::install(rt, n);
     crate::canvas::install(rt, n);
     crate::worker::install(rt, n);
     let origin = with(|s| s.time_origin_epoch_ms);

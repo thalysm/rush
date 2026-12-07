@@ -67,3 +67,11 @@ function $DONE(err) {
 function asyncTest(fn) {
   fn().then(function () { $DONE(); }, $DONE);
 }
+
+// Host do test262: `$262.createRealm()` → outro realm (global próprio).
+var $262 = {
+  createRealm: function () {
+    var r = __createRealm();
+    return { global: r[0], evalScript: r[1] };
+  }
+};

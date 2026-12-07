@@ -645,13 +645,8 @@ impl Registry {
                     }
                     if let Some(f) = opened.or_else(|| parse_font(&bytes)) {
                         let w = os2_weight(&bytes).unwrap_or(400);
-                        found = Some((
-                            f,
-                            w,
-                            kerning(&bytes),
-                            ot_layout(&bytes),
-                            color_font(&bytes),
-                        ));
+                        found =
+                            Some((f, w, kerning(&bytes), ot_layout(&bytes), color_font(&bytes)));
                         break;
                     }
                 }
@@ -986,7 +981,8 @@ impl Registry {
                         p.clone()
                     } else {
                         let list = feature_list(feat as u32, (feat >> 32) as u16);
-                        let p = Rc::new(shape::Plan::new(&layout, script, rtl, None, &list, &glyph));
+                        let p =
+                            Rc::new(shape::Plan::new(&layout, script, rtl, None, &list, &glyph));
                         if self.plans.len() >= 256 {
                             self.plans.clear();
                         }
@@ -1021,7 +1017,12 @@ impl Registry {
                     let orig = res.get(sg.cluster as usize).copied().flatten();
                     let adv = if sg.x_offset == 0 && sg.y_offset == 0 {
                         match orig {
-                            Some(o) if o.gid == sg.glyph && (sg.x_advance as f32 * scale - o.advance).abs() < 0.01 => o.advance,
+                            Some(o)
+                                if o.gid == sg.glyph
+                                    && (sg.x_advance as f32 * scale - o.advance).abs() < 0.01 =>
+                            {
+                                o.advance
+                            }
                             _ => sg.x_advance as f32 * scale,
                         }
                     } else {
@@ -1949,7 +1950,10 @@ mod tests {
                     got_color = true;
                 }
             });
-            assert!(got_color, "emoji colorido deve preencher rgba via COLR/CPAL");
+            assert!(
+                got_color,
+                "emoji colorido deve preencher rgba via COLR/CPAL"
+            );
         }
     }
 }

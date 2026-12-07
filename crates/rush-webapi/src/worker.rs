@@ -208,7 +208,9 @@ fn w_import_script(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let rel = str_arg(rt, args, 0)?;
     let (base, loader) = with_w(|s| (s.base_url.clone(), s.loader.clone()));
     let abs = loader.resolve(&base, &rel).unwrap_or(rel);
-    let res = loader.fetch_subresource(&abs).map_err(|e| rt.type_error(&e))?;
+    let res = loader
+        .fetch_subresource(&abs)
+        .map_err(|e| rt.type_error(&e))?;
     let code = String::from_utf8_lossy(&res.body).into_owned();
     rt.eval_script(&code, &abs).map_err(|e| e.value)
 }
@@ -341,7 +343,9 @@ fn run_worker(
         });
         match rx.recv_timeout(next_wait.min(Duration::from_millis(50))) {
             Ok(WorkerIn::Msg(json)) => {
-                let f = rt.get(rt.global(), "__dispatchMsg").unwrap_or(Value::Undefined);
+                let f = rt
+                    .get(rt.global(), "__dispatchMsg")
+                    .unwrap_or(Value::Undefined);
                 if E::is_callable(&rt, f) {
                     let arg = rt.new_string(&json);
                     if rt.call(f, Value::Undefined, &[arg]).is_err() {

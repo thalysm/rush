@@ -1,0 +1,686 @@
+//! Player de Media Source Extensions (processo do navegador).
+//!
+//! Recebe do renderer as faixas e as amostras codificadas que a página
+//! anexou (`SourceBuffer.appendBuffer`), guarda-as por faixa e toca: AAC
+//! pelo `rush-codec` (symphonia) no `waveOut`, H.264 pelo `rush-codec`
+//! (Media Foundation). O relógio é o áudio que já saiu na placa; sem
+//! áudio, o relógio de parede. Os quadros de vídeo vão ao renderer quando
+//! chega a hora deles.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use rush_codec::{AacDecoder, H264Decoder, VideoFrame};
+use rush_ipc::{MediaCommandKind, MediaStateMsg, MseSampleMsg, MseTrackMsg, ToRenderer};
+use rush_sys::WaveOut;
+
+use crate::vstats::{self, Stat};
+
+/// Contadores de `RUSH_VIDEO_STATS` (ver `vstats`).
+static DECODE_US: Stat = Stat::new();
+static SENT_GAP_MS: Stat = Stat::new();
+static LATE_DROP: Stat = Stat::new();
+static QUEUE: Stat = Stat::new();
+static STEP_GAP_MS: Stat = Stat::new();
+static STATS_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Maior quadro enviado ao renderer (o `<video>` escala para a caixa).
+const MAX_FRAME_W: u32 = 1280;
+const MAX_FRAME_H: u32 = 720;
+/// Quadros decodificados à frente do relógio.
+const VIDEO_AHEAD: usize = 4;
+/// Áudio por buffer do `waveOut` (s).
+const AUDIO_CHUNK: f64 = 0.04;
+/// Intervalo dos avisos de estado ao renderer.
+const EMIT_EVERY: Duration = Duration::from_millis(100);
+
+/// Amostra guardada (com o índice da configuração de codec em vigor
+/// quando foi anexada: o YouTube troca de qualidade com um novo `avcC`).
+struct Stored {
+    pts: f64,
+    dts: f64,
+    duration: f64,
+    keyframe: bool,
+    cfg: usize,
+    data: Vec<u8>,
+}
+
+struct Track {
+    key: u32,
+    configs: Vec<Vec<u8>>,
+    /// Ordenadas por `dts`.
+    samples: Vec<Stored>,
+    /// `dts` da próxima amostra a decodificar (`None`: do início).
+    next_dts: Option<f64>,
+}
+
+impl Track {
+    fn new(key: u32) -> Self {
+        Track {
+            key,
+            configs: Vec::new(),
+            samples: Vec::new(),
+            next_dts: None,
+        }
+    }
+
+    /// Índice da próxima amostra a decodificar.
+    fn next_index(&self) -> usize {
+        match self.next_dts {
+            None => 0,
+            Some(d) => self.samples.partition_point(|s| s.dts < d - 1e-6),
+        }
+    }
+
+    fn insert(&mut self, batch: Vec<Stored>) {
+        if batch.is_empty() {
+            return;
+        }
+        let lo = batch.iter().map(|s| s.dts).fold(f64::INFINITY, f64::min);
+        let hi = batch
+            .iter()
+            .map(|s| s.dts)
+            .fold(f64::NEG_INFINITY, f64::max);
+        // Amostras novas substituem as que já havia no mesmo intervalo
+        // (troca de qualidade, nova anexação depois de uma busca).
+        let a = self.samples.partition_point(|s| s.dts < lo - 1e-6);
+        let b = self.samples.partition_point(|s| s.dts <= hi + 1e-6);
+        let mut batch = batch;
+        batch.sort_by(|x, y| x.dts.total_cmp(&y.dts));
+        self.samples.splice(a..b, batch);
+    }
+
+    fn remove(&mut self, start: f64, end: f64) {
+        self.samples.retain(|s| s.pts < start || s.pts >= end);
+    }
+
+    /// Posiciona a decodificação em `t`: vídeo a partir do quadro-chave
+    /// anterior; áudio a partir do quadro que contém `t`.
+    fn seek(&mut self, t: f64, video: bool) {
+        let idx = if video {
+            let upto = self.samples.partition_point(|s| s.dts <= t + 1e-6);
+            self.samples[..upto]
+                .iter()
+                .rposition(|s| s.keyframe && s.pts <= t + 1e-6)
+                .unwrap_or(0)
+        } else {
+            self.samples
+                .partition_point(|s| s.pts + s.duration <= t + 1e-6)
+        };
+        self.next_dts = self.samples.get(idx).map(|s| s.dts).or(Some(t));
+    }
+
+    fn end_time(&self) -> f64 {
+        self.samples
+            .iter()
+            .rev()
+            .take(64)
+            .map(|s| s.pts + s.duration)
+            .fold(0.0, f64::max)
+    }
+}
+
+struct VideoState {
+    track: Track,
+    dec: Option<H264Decoder>,
+    dec_cfg: usize,
+    /// Decodificados, em ordem de apresentação.
+    frames: VecDeque<VideoFrame>,
+    /// Último quadro mostrado (pts), para não repetir.
+    shown: Option<f64>,
+    /// Depois de uma busca: descarta quadros antes deste tempo.
+    skip_before: f64,
+    failed: bool,
+    decoded: u64,
+    dropped: u64,
+    /// Quando o último quadro foi ao renderer (`RUSH_VIDEO_STATS`).
+    last_sent: Option<Instant>,
+}
+
+struct AudioState {
+    track: Track,
+    dec: Option<AacDecoder>,
+    dec_cfg: usize,
+    out: Option<WaveOut>,
+    rate: u32,
+    channels: u16,
+    /// PCM decodificado esperando completar um buffer.
+    pending: Vec<i16>,
+    /// Tempo de mídia do primeiro quadro escrito desde o último `reset`.
+    base: Option<f64>,
+    /// Quadros (amostras por canal) a descartar no começo (busca no meio
+    /// de um quadro AAC).
+    trim: usize,
+    failed: bool,
+}
+
+pub struct MsePlayer {
+    id: u32,
+    send: Box<dyn Fn(ToRenderer) + Send>,
+    video: Option<VideoState>,
+    audio: Option<AudioState>,
+    duration: f64,
+    stream_ended: bool,
+    playing: bool,
+    ended: bool,
+    volume: f32,
+    muted: bool,
+    /// Posição quando não há relógio de áudio (ou antes de o áudio sair).
+    pos: f64,
+    /// Relógio de parede: (instante, posição) do último ajuste.
+    wall: Option<(Instant, f64)>,
+    last_emit: Instant,
+    /// Último `step` (`RUSH_VIDEO_STATS`).
+    last_step: Option<Instant>,
+}
+
+impl MsePlayer {
+    pub fn new(id: u32, send: impl Fn(ToRenderer) + Send + 'static) -> Self {
+        MsePlayer {
+            id,
+            send: Box::new(send),
+            video: None,
+            audio: None,
+            duration: f64::NAN,
+            stream_ended: false,
+            playing: false,
+            ended: false,
+            volume: 1.0,
+            muted: false,
+            pos: 0.0,
+            wall: None,
+            last_emit: Instant::now(),
+            last_step: None,
+        }
+    }
+
+    pub fn set_volume(&mut self, volume: f32, muted: bool) {
+        self.volume = volume;
+        self.muted = muted;
+        if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
+            o.set_volume(if muted { 0.0 } else { volume });
+        }
+    }
+
+    /// Trata um comando; devolve `false` se não for de MSE.
+    pub fn handle(&mut self, cmd: MediaCommandKind) -> bool {
+        match cmd {
+            MediaCommandKind::MseTracks(tracks) => self.tracks(tracks),
+            MediaCommandKind::MseSamples(samples) => self.samples(samples),
+            MediaCommandKind::MseRemove { keys, start, end } => {
+                for t in self.tracks_mut() {
+                    if keys.contains(&t.key) {
+                        t.remove(start, end);
+                    }
+                }
+            }
+            MediaCommandKind::MseDuration(d) => self.duration = d,
+            MediaCommandKind::MseEnd(b) => {
+                self.stream_ended = b;
+                if !b {
+                    self.ended = false;
+                }
+            }
+            MediaCommandKind::Play => self.play(),
+            MediaCommandKind::Pause => self.pause(),
+            MediaCommandKind::Seek { time_secs } => self.seek(time_secs),
+            MediaCommandKind::SetVolume { volume, muted } => self.set_volume(volume, muted),
+            _ => return false,
+        }
+        self.emit();
+        true
+    }
+
+    fn tracks_mut(&mut self) -> impl Iterator<Item = &mut Track> {
+        self.video
+            .iter_mut()
+            .map(|v| &mut v.track)
+            .chain(self.audio.iter_mut().map(|a| &mut a.track))
+    }
+
+    fn tracks(&mut self, tracks: Vec<MseTrackMsg>) {
+        for t in tracks {
+            if t.video {
+                let v = self.video.get_or_insert_with(|| VideoState {
+                    track: Track::new(t.key),
+                    dec: None,
+                    dec_cfg: usize::MAX,
+                    frames: VecDeque::new(),
+                    shown: None,
+                    skip_before: 0.0,
+                    failed: false,
+                    decoded: 0,
+                    dropped: 0,
+                    last_sent: None,
+                });
+                if v.track.key != t.key {
+                    // Outro `SourceBuffer` de vídeo: o YouTube usa um só;
+                    // ficamos com o primeiro.
+                    continue;
+                }
+                if v.track.configs.last() != Some(&t.config) {
+                    v.track.configs.push(t.config);
+                }
+            } else {
+                let a = self.audio.get_or_insert_with(|| AudioState {
+                    track: Track::new(t.key),
+                    dec: None,
+                    dec_cfg: usize::MAX,
+                    out: None,
+                    rate: 0,
+                    channels: 0,
+                    pending: Vec::new(),
+                    base: None,
+                    trim: 0,
+                    failed: false,
+                });
+                if a.track.key != t.key {
+                    continue;
+                }
+                if a.track.configs.last() != Some(&t.config) {
+                    a.track.configs.push(t.config);
+                }
+                if a.rate == 0 {
+                    a.rate = t.sample_rate;
+                    a.channels = t.channels;
+                }
+            }
+        }
+    }
+
+    fn samples(&mut self, samples: Vec<MseSampleMsg>) {
+        let mut v_batch = Vec::new();
+        let mut a_batch = Vec::new();
+        let vkey = self
+            .video
+            .as_ref()
+            .map(|v| (v.track.key, v.track.configs.len().saturating_sub(1)));
+        let akey = self
+            .audio
+            .as_ref()
+            .map(|a| (a.track.key, a.track.configs.len().saturating_sub(1)));
+        for s in samples {
+            let st = |cfg| Stored {
+                pts: s.pts,
+                dts: s.dts,
+                duration: s.duration,
+                keyframe: s.keyframe,
+                cfg,
+                data: s.data,
+            };
+            match (vkey, akey) {
+                (Some((k, c)), _) if k == s.key => v_batch.push(st(c)),
+                (_, Some((k, c))) if k == s.key => a_batch.push(st(c)),
+                _ => {}
+            }
+        }
+        if let Some(v) = self.video.as_mut() {
+            v.track.insert(v_batch);
+        }
+        if let Some(a) = self.audio.as_mut() {
+            a.track.insert(a_batch);
+        }
+    }
+
+    // ------------------------------------------------------- relógio
+
+    /// Posição atual da reprodução (s).
+    fn clock(&mut self) -> f64 {
+        if let Some(a) = self.audio.as_mut() {
+            if let (Some(base), Some(out)) = (a.base, a.out.as_mut()) {
+                if a.rate > 0 {
+                    return base + out.played_frames() as f64 / a.rate as f64;
+                }
+            }
+        }
+        match self.wall {
+            Some((t0, p0)) if self.playing => p0 + t0.elapsed().as_secs_f64(),
+            _ => self.pos,
+        }
+    }
+
+    fn has_audio_clock(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|a| !a.failed && !a.track.samples.is_empty())
+    }
+
+    fn play(&mut self) {
+        if self.ended {
+            self.seek(0.0);
+            self.ended = false;
+        }
+        self.playing = true;
+        self.wall = Some((Instant::now(), self.pos));
+        if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
+            o.resume();
+        }
+    }
+
+    fn pause(&mut self) {
+        self.pos = self.clock();
+        self.playing = false;
+        self.wall = None;
+        if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
+            o.pause();
+        }
+    }
+
+    fn seek(&mut self, t: f64) {
+        self.pos = t.max(0.0);
+        self.ended = false;
+        self.wall = self.playing.then(|| (Instant::now(), self.pos));
+        if let Some(v) = self.video.as_mut() {
+            v.track.seek(t, true);
+            v.frames.clear();
+            v.shown = None;
+            v.skip_before = t - 1e-3;
+            if let Some(d) = v.dec.as_mut() {
+                d.reset();
+            }
+        }
+        if let Some(a) = self.audio.as_mut() {
+            a.track.seek(t, false);
+            a.pending.clear();
+            a.base = None;
+            a.trim = 0;
+            if let Some(o) = a.out.as_mut() {
+                o.reset();
+                if !self.playing {
+                    o.pause();
+                }
+            }
+            if let Some(d) = a.dec.as_mut() {
+                d.reset();
+            }
+        }
+    }
+
+    // ------------------------------------------------------- trabalho
+
+    /// Um passo da reprodução: alimenta o áudio, decodifica vídeo à frente
+    /// e mostra o quadro da vez. Devolve quanto esperar até o próximo passo.
+    pub fn step(&mut self) -> Duration {
+        if vstats::on() {
+            let now_i = Instant::now();
+            if let Some(t) = self.last_step {
+                STEP_GAP_MS.add(now_i.duration_since(t).as_millis() as u64);
+            }
+            self.last_step = Some(now_i);
+            vstats::report(
+                "player",
+                &STATS_LAST,
+                &[
+                    ("decod µs", &DECODE_US),
+                    ("enviados intervalo ms", &SENT_GAP_MS),
+                    ("atrasados", &LATE_DROP),
+                    ("fila", &QUEUE),
+                    ("passo ms", &STEP_GAP_MS),
+                ],
+            );
+        }
+        if self.playing {
+            self.feed_audio();
+        }
+        let now = self.clock();
+        // Sem relógio de áudio, o relógio de parede só anda com dados.
+        if self.playing && !self.has_audio_clock() {
+            let end = self.video.as_ref().map_or(0.0, |v| v.track.end_time());
+            if now > end + 0.05 && !self.stream_ended {
+                self.pos = end;
+                self.wall = Some((Instant::now(), end));
+            }
+        }
+        self.feed_video(now);
+        self.present(now);
+        if self.playing {
+            let end = self.duration_or_end();
+            if self.stream_ended && now >= end - 0.02 && self.queues_empty() {
+                self.pos = end;
+                self.playing = false;
+                self.ended = true;
+                self.emit();
+            }
+        }
+        if self.last_emit.elapsed() >= EMIT_EVERY {
+            self.emit();
+        }
+        if self.playing {
+            Duration::from_millis(4)
+        } else {
+            Duration::from_millis(50)
+        }
+    }
+
+    fn duration_or_end(&self) -> f64 {
+        if self.duration.is_finite() {
+            return self.duration;
+        }
+        let v = self.video.as_ref().map_or(0.0, |v| v.track.end_time());
+        let a = self.audio.as_ref().map_or(0.0, |a| a.track.end_time());
+        v.max(a)
+    }
+
+    fn queues_empty(&self) -> bool {
+        let v = self.video.as_ref().map_or(true, |v| {
+            v.frames.is_empty() && v.track.next_index() >= v.track.samples.len()
+        });
+        let a = self
+            .audio
+            .as_ref()
+            .map_or(true, |a| a.track.next_index() >= a.track.samples.len());
+        v && a
+    }
+
+    fn feed_audio(&mut self) {
+        let (volume, muted, playing, pos) = (self.volume, self.muted, self.playing, self.pos);
+        let Some(a) = self.audio.as_mut() else { return };
+        if a.failed {
+            return;
+        }
+        loop {
+            if a.out.as_ref().is_some_and(|o| o.free_slots() == 0) {
+                return;
+            }
+            let idx = a.track.next_index();
+            let Some(s) = a.track.samples.get(idx) else {
+                // Acabou o que foi anexado: escreve o resto do PCM.
+                if !a.pending.is_empty() {
+                    flush_pcm(a, volume, muted, playing);
+                }
+                return;
+            };
+            if a.dec.is_none() || a.dec_cfg != s.cfg {
+                let cfg = a.track.configs.get(s.cfg).cloned().unwrap_or_default();
+                match AacDecoder::new(&cfg, a.rate, a.channels) {
+                    Ok(d) => {
+                        let (rate, ch) = (d.sample_rate(), d.channels().clamp(1, 2));
+                        if a.out.is_none() || rate != a.rate || ch != a.channels.clamp(1, 2) {
+                            a.rate = rate;
+                            a.channels = d.channels();
+                            a.out = WaveOut::open(rate, ch).ok();
+                            a.base = None;
+                            if let Some(o) = a.out.as_mut() {
+                                o.set_volume(if muted { 0.0 } else { volume });
+                            }
+                        }
+                        a.dec = Some(d);
+                        a.dec_cfg = s.cfg;
+                    }
+                    Err(_) => {
+                        a.failed = true;
+                        return;
+                    }
+                }
+            }
+            let (pts, data) = (s.pts, s.data.clone());
+            let next = a.track.samples.get(idx + 1).map(|n| n.dts);
+            a.track.next_dts = Some(next.unwrap_or(s.dts + s.duration.max(1e-3)));
+            if a.base.is_none() {
+                // Primeiro quadro desde a busca: o relógio começa em `pos`
+                // e os quadros PCM antes dele são cortados.
+                let start = pos.max(pts);
+                a.base = Some(start);
+                a.trim = ((start - pts).max(0.0) * a.rate as f64) as usize;
+            }
+            let Some(dec) = a.dec.as_mut() else { return };
+            let pcm = match dec.decode(&data) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let ch_in = dec.channels().max(1) as usize;
+            for frame in pcm.chunks(ch_in) {
+                if a.trim > 0 {
+                    a.trim -= 1;
+                    continue;
+                }
+                let l = frame[0];
+                let r = *frame.get(1).unwrap_or(&l);
+                a.pending.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
+                if ch_in > 1 {
+                    a.pending.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
+                }
+            }
+            let ch_out = ch_in.min(2);
+            if a.pending.len() / ch_out >= (AUDIO_CHUNK * a.rate as f64) as usize {
+                flush_pcm(a, volume, muted, playing);
+            }
+        }
+    }
+
+    fn feed_video(&mut self, now: f64) {
+        let Some(v) = self.video.as_mut() else { return };
+        if v.failed {
+            return;
+        }
+        let mut budget = 3;
+        while v.frames.len() < VIDEO_AHEAD && budget > 0 {
+            budget -= 1;
+            let idx = v.track.next_index();
+            let Some(s) = v.track.samples.get(idx) else {
+                return;
+            };
+            if v.dec.is_none() || v.dec_cfg != s.cfg {
+                if !s.keyframe {
+                    // Configuração nova só começa num quadro-chave.
+                    v.track.next_dts = v.track.samples.get(idx + 1).map(|n| n.dts);
+                    continue;
+                }
+                let cfg = v.track.configs.get(s.cfg).cloned().unwrap_or_default();
+                match H264Decoder::new(&cfg) {
+                    Ok(mut d) => {
+                        d.set_max_output(MAX_FRAME_W, MAX_FRAME_H);
+                        v.dec = Some(d);
+                        v.dec_cfg = s.cfg;
+                    }
+                    Err(_) => {
+                        v.failed = true;
+                        return;
+                    }
+                }
+            }
+            let next = v.track.samples.get(idx + 1).map(|n| n.dts);
+            v.track.next_dts = Some(next.unwrap_or(s.dts + s.duration.max(1e-3)));
+            let (pts, key) = (s.pts, s.keyframe);
+            // Atrasado demais (busca, CPU lenta): pula até o próximo
+            // quadro-chave se ele já estiver no passado.
+            let Some(dec) = v.dec.as_mut() else { return };
+            let t_dec = Instant::now();
+            let res = dec.decode(&s.data, pts, key);
+            if vstats::on() {
+                DECODE_US.add(t_dec.elapsed().as_micros() as u64);
+            }
+            match res {
+                Ok(frames) => {
+                    for f in frames {
+                        v.decoded += 1;
+                        if f.pts < v.skip_before || f.pts < now - 0.25 {
+                            v.dropped += 1;
+                            LATE_DROP.add(1);
+                            continue;
+                        }
+                        let at = v.frames.partition_point(|x| x.pts <= f.pts);
+                        v.frames.insert(at, f);
+                    }
+                }
+                Err(_) => {
+                    v.dec = None;
+                }
+            }
+        }
+        // Fim do fluxo: tira o que o decodificador ainda segura.
+        if self.stream_ended && v.track.next_index() >= v.track.samples.len() {
+            if let Some(dec) = v.dec.as_mut() {
+                for f in dec.flush() {
+                    let at = v.frames.partition_point(|x| x.pts <= f.pts);
+                    v.frames.insert(at, f);
+                }
+            }
+        }
+    }
+
+    fn present(&mut self, now: f64) {
+        let Some(v) = self.video.as_mut() else { return };
+        // O quadro da vez é o último com `pts <= agora`; parado (ou antes
+        // de começar), o primeiro disponível.
+        let mut pick = None;
+        while v.frames.front().is_some_and(|f| f.pts <= now + 0.005) {
+            if pick.is_some() {
+                v.dropped += 1;
+                LATE_DROP.add(1);
+            }
+            pick = v.frames.pop_front();
+        }
+        if pick.is_none() && v.shown.is_none() {
+            pick = v.frames.pop_front();
+        }
+        let Some(f) = pick else { return };
+        if v.shown == Some(f.pts) {
+            return;
+        }
+        v.shown = Some(f.pts);
+        if vstats::on() {
+            QUEUE.add(v.frames.len() as u64);
+            let now_i = Instant::now();
+            if let Some(t) = v.last_sent {
+                SENT_GAP_MS.add(now_i.duration_since(t).as_millis() as u64);
+            }
+            v.last_sent = Some(now_i);
+        }
+        (self.send)(ToRenderer::MediaFrame {
+            id: self.id,
+            w: f.width,
+            h: f.height,
+            rgba: f.rgba,
+        });
+    }
+
+    fn emit(&mut self) {
+        self.last_emit = Instant::now();
+        let t = self.clock();
+        (self.send)(ToRenderer::MediaState(MediaStateMsg {
+            id: self.id,
+            ready_state: 4,
+            duration: self.duration,
+            current_time: t,
+            paused: !self.playing,
+            ended: self.ended,
+            error: false,
+        }));
+    }
+}
+
+/// Escreve o PCM pendente num buffer do `waveOut`.
+fn flush_pcm(a: &mut AudioState, volume: f32, muted: bool, playing: bool) {
+    let Some(o) = a.out.as_mut() else {
+        a.pending.clear();
+        return;
+    };
+    let _ = volume;
+    let _ = muted;
+    let _ = o.write_pcm_i16(&a.pending);
+    if !playing {
+        o.pause();
+    }
+    a.pending.clear();
+}

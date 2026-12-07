@@ -24,10 +24,12 @@ rush-engine = { path = "crates/rush-engine" }
 rush-core = { path = "crates/rush-core" }
 rush-webapi = { path = "crates/rush-webapi" }
 rush-canvas = { path = "crates/rush-canvas" }
+rush-media = { path = "crates/rush-media" }
 # Adaptadores de plataforma
 rush-net = { path = "crates/rush-net" }
 rush-text = { path = "crates/rush-text" }
 rush-image = { path = "crates/rush-image" }
+rush-codec = { path = "crates/rush-codec" }
 # Processos (ADR 0005): protocolo próprio e adaptador do sistema
 rush-ipc = { path = "crates/rush-ipc" }
 rush-sys = { path = "crates/rush-sys" }
@@ -42,6 +44,12 @@ url = "2.5.9"
 flate2 = "1.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 symphonia = { version = "0.5.4", default-features = false, features = ["mp3", "aac", "vorbis", "flac", "wav", "isomp4", "mkv", "pcm"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

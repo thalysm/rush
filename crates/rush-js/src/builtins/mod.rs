@@ -42,6 +42,7 @@ pub(crate) fn setup(rt: &mut Runtime) {
             f: function::noop,
             ctor: false,
             data: Value::Undefined,
+            realm: rt.cur_realm,
         })),
     ));
     rt.realm.function_proto = Some(fp);

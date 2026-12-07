@@ -79,7 +79,7 @@ pub(crate) fn warm(s: &mut State, url: &str, text: &str) {
     let mut specs = scan_imports(text);
     specs.extend(scan_dynamic(text));
     for spec in specs {
-        let Ok(dep) = resolve_spec(&spec, url) else {
+        let Ok(dep) = resolve_spec(s, &spec, url) else {
             continue;
         };
         if s.script_cache.contains_key(&dep) {
@@ -98,8 +98,80 @@ pub(crate) fn warm(s: &mut State, url: &str, text: &str) {
     }
 }
 
-/// Especificadores dos `import`/`export ... from` do começo do módulo.
+/// Especificadores dos `import`/`export ... from` do módulo: os do começo
+/// e os que vêm depois de código (o GitHub põe os seus no fim do bundle).
 pub(crate) fn scan_imports(src: &str) -> Vec<String> {
+    let mut out = scan_head_imports(src);
+    for spec in scan_late_imports(src) {
+        if !out.contains(&spec) {
+            out.push(spec);
+        }
+    }
+    out
+}
+
+/// Declarações `import`/`export ... from` em qualquer ponto, logo depois
+/// de um limite de instrução (`;`, `}` ou quebra de linha). É só para a
+/// pré-carga: um falso positivo (texto igual dentro de uma string) custa
+/// um pedido a mais; quem resolve de verdade é o motor.
+fn scan_late_imports(src: &str) -> Vec<String> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    for kw in ["import", "export"] {
+        let mut from = 0;
+        while let Some(p) = src[from..].find(kw) {
+            let at = from + p;
+            from = at + kw.len();
+            // Antes: começo, ou `;`/`}`/quebra de linha (pulando espaços).
+            let mut k = at;
+            while k > 0 && matches!(b[k - 1], b' ' | b'\t' | b'\r') {
+                k -= 1;
+            }
+            if k > 0 && !matches!(b[k - 1], b';' | b'}' | b'\n') {
+                continue;
+            }
+            let mut i = from;
+            while i < b.len() && (b[i] as char).is_whitespace() {
+                i += 1;
+            }
+            let Some(&c) = b.get(i) else { break };
+            let quote = c == b'"' || c == b'\'';
+            let ok = match kw {
+                "import" => quote || c == b'*' || c == b'{' || (ident(c) && !c.is_ascii_digit()),
+                _ => c == b'*' || c == b'{',
+            };
+            if !ok || b.get(at + kw.len()).copied().is_some_and(ident) {
+                continue;
+            }
+            let fine = |s: &str| !s.contains('\n') && s.len() <= 512;
+            if kw == "import" && quote {
+                let start = i + 1;
+                if let Some(e) = src[start..].find(c as char) {
+                    let spec = &src[start..start + e];
+                    if fine(spec) {
+                        out.push(spec.to_string());
+                    }
+                }
+                continue;
+            }
+            // Só olha uma janela curta: declarações reais são pequenas.
+            let end = (i + 4096).min(b.len());
+            let end = (end..=b.len())
+                .find(|&e| src.is_char_boundary(e))
+                .unwrap_or(b.len());
+            let mut j = 0;
+            let mut found = Vec::new();
+            if find_from(&src[i..end], &mut j, &mut found) {
+                out.extend(found.into_iter().filter(|s| fine(s)));
+            }
+        }
+    }
+    out
+}
+
+/// Especificadores dos `import`/`export ... from` do começo do módulo.
+fn scan_head_imports(src: &str) -> Vec<String> {
     let b = src.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -136,6 +208,7 @@ pub(crate) fn scan_imports(src: &str) -> Vec<String> {
         *i = (j + 1).min(b.len());
         src.get(start..j.min(b.len())).map(str::to_string)
     };
+    let mut skipped = 0;
     // Diretiva "use strict" e afins no topo.
     loop {
         skip_ws(&mut i);
@@ -180,6 +253,16 @@ pub(crate) fn scan_imports(src: &str) -> Vec<String> {
                     i += 1;
                     continue;
                 }
+                // Uma instrução curta antes dos imports, como o
+                // `performance.mark("...")` que o GitHub põe no topo (os
+                // `import` são içados, então os de depois contam).
+                if skipped < 4 {
+                    if let Some(end) = short_statement(b, i) {
+                        skipped += 1;
+                        i = end;
+                        continue;
+                    }
+                }
                 return out;
             }
         }
@@ -188,6 +271,35 @@ pub(crate) fn scan_imports(src: &str) -> Vec<String> {
             i += 1;
         }
     }
+}
+
+/// Fim (depois do `;`) de uma instrução curta sem blocos a partir de `i`:
+/// uma chamada ou atribuição simples, em até 400 bytes. `None` se não é.
+fn short_statement(b: &[u8], i: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut j = i;
+    while j < b.len() && j - i < 400 {
+        match b[j] {
+            b'"' | b'\'' | b'`' => {
+                let q = b[j];
+                j += 1;
+                while j < b.len() && b[j] != q {
+                    if b[j] == b'\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+            }
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'{' | b'}' => return None,
+            b';' if depth == 0 => return Some(j + 1),
+            b'\n' if depth == 0 => return Some(j + 1),
+            _ => {}
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Avança até `from "x"` (dentro de uma declaração de import/export) e
@@ -241,16 +353,10 @@ fn find_from(src: &str, i: &mut usize, out: &mut Vec<String>) -> bool {
     false
 }
 
-/// URL de um especificador. Especificadores "nus" (`react`) precisariam de
-/// um `importmap`, que não suportamos.
-pub(crate) fn resolve_spec(spec: &str, referrer: &str) -> Result<String, String> {
-    let rel = spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/');
-    if !rel && !spec.contains(':') {
-        return Err(format!(
-            "Failed to resolve module specifier \"{spec}\". Relative references must start with either \"/\", \"./\", or \"../\"."
-        ));
-    }
-    crate::url::resolve(referrer, spec).ok_or_else(|| format!("URL inválida: {spec}"))
+/// URL de um especificador, passando pelo `importmap` da página
+/// (especificadores "nus" como `react` só resolvem por ele).
+pub(crate) fn resolve_spec(s: &State, spec: &str, referrer: &str) -> Result<String, String> {
+    s.import_map.resolve(spec, referrer)
 }
 
 /// Varre as dependências de `text` e pede as que faltam. Devolve as que
@@ -260,7 +366,7 @@ fn expand(s: &mut State, job_seen: &mut HashSet<String>, url: &str, text: &str) 
     let mut stack: Vec<(String, String)> = vec![(url.to_string(), text.to_string())];
     while let Some((u, t)) = stack.pop() {
         for spec in scan_imports(&t) {
-            let Ok(dep) = resolve_spec(&spec, &u) else {
+            let Ok(dep) = resolve_spec(s, &spec, &u) else {
                 continue;
             };
             if !job_seen.insert(dep.clone()) {
@@ -328,6 +434,9 @@ pub(crate) fn on_fetched(s: &mut State, url: &str, ok: bool) {
 /// Tarefa: `url` chegou para o módulo `idx`; varre e talvez avalie.
 pub(crate) fn check(rt: &mut Runtime, idx: usize, url: &str) {
     let ready = with(|s| {
+        if !s.module_jobs.get(idx).is_some_and(|j| !j.done) {
+            return false;
+        }
         let text = match s.script_cache.get(url) {
             Some(Some(Ok(t))) => t.clone(),
             _ => String::new(),
@@ -347,7 +456,7 @@ pub(crate) fn check(rt: &mut Runtime, idx: usize, url: &str) {
 /// Avalia o módulo `idx` (grafo já no cache).
 pub(crate) fn evaluate(rt: &mut Runtime, idx: usize) {
     let job = with(|s| {
-        let j = &mut s.module_jobs[idx];
+        let j = s.module_jobs.get_mut(idx)?;
         if j.done {
             return None;
         }
@@ -371,9 +480,11 @@ pub(crate) fn evaluate(rt: &mut Runtime, idx: usize) {
         s.stats.script_ms += ms;
         let short = url.rsplit('/').next().unwrap_or(&url).to_string();
         s.log(&format!("[js] módulo {short}: {ms:.0} ms"));
-        // Libera o texto dos módulos já avaliados (o rush-js tem o código).
-        if s.module_jobs.iter().all(|j| j.done) {
-            s.module_jobs.clear();
+        // Libera o que o módulo avaliado guardava (o rush-js tem o código).
+        // A entrada fica: tarefas na fila ainda se referem a ela pelo índice.
+        if let Some(j) = s.module_jobs.get_mut(idx) {
+            j.seen = HashSet::new();
+            j.waiting = HashSet::new();
         }
     });
     match r {
@@ -394,7 +505,7 @@ pub(crate) fn evaluate(rt: &mut Runtime, idx: usize) {
 /// Instala o carregador síncrono no runtime.
 pub(crate) fn install_loader(rt: &mut Runtime) {
     rt.set_module_loader(|spec, referrer| {
-        let url = resolve_spec(spec, referrer)?;
+        let url = with(|s| resolve_spec(s, spec, referrer))?;
         loop {
             let state = with(|s| match s.script_cache.get(&url) {
                 Some(Some(Ok(t))) => Some(Ok(t.clone())),
@@ -432,4 +543,28 @@ pub(crate) fn install_loader(rt: &mut Runtime) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_imports;
+
+    #[test]
+    fn imports_after_a_short_leading_statement() {
+        // Topo dos módulos do github.com.
+        let src = "performance.mark(\"js-parse-end:a.js\");\nimport*as e from\"react-dom/client\";\
+                   import{x as i}from\"./wp-runtime.js\";export const a=1;import\"./late.js\"";
+        assert_eq!(
+            scan_imports(src),
+            ["react-dom/client", "./wp-runtime.js", "./late.js"]
+        );
+        // Imports depois do código (o fim dos bundles do GitHub).
+        let src = "if (a) { b() }\nconst x=import.meta.url;import{__webpack_require__ as i}from\"./wp.js\";\
+                   var a=1;import*as o from\"./app.js\";i.C(o);export{a}from\"./re.js\";export{a};";
+        assert_eq!(scan_imports(src), ["./wp.js", "./app.js", "./re.js"]);
+        // `import(` dinâmico, `import.meta` e nomes como `imports` não contam.
+        assert!(
+            scan_imports("x;import(\"a\");y;import.meta;var imports={};z;exports.a=1").is_empty()
+        );
+    }
 }

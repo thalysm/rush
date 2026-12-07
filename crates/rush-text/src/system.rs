@@ -424,7 +424,11 @@ pub(crate) static FAMILIES: &[KnownFamily] = &[
     },
     KnownFamily {
         names: &["Noto Sans JP", "Noto Sans CJK JP"],
-        faces: &[face!(400, false, ["NotoSansJP-Regular.ttf", "NotoSansCJK-Regular.ttc"])],
+        faces: &[face!(
+            400,
+            false,
+            ["NotoSansJP-Regular.ttf", "NotoSansCJK-Regular.ttc"]
+        )],
     },
     KnownFamily {
         names: &["Noto Sans SC", "Noto Sans CJK SC"],
@@ -519,8 +523,9 @@ pub(crate) fn script_fallbacks(script: rush_unicode::Script) -> &'static [&'stat
             "Noto Sans SC",
             "Noto Sans JP",
         ],
-        b"Deva" | b"Beng" | b"Guru" | b"Gujr" | b"Orya" | b"Taml" | b"Telu" | b"Knda"
-        | b"Mlym" => &["Nirmala UI", "Mangal", "Noto Sans Devanagari"],
+        b"Deva" | b"Beng" | b"Guru" | b"Gujr" | b"Orya" | b"Taml" | b"Telu" | b"Knda" | b"Mlym" => {
+            &["Nirmala UI", "Mangal", "Noto Sans Devanagari"]
+        }
         b"Arab" | b"Syrc" => &[
             "Tahoma",
             "Segoe UI",

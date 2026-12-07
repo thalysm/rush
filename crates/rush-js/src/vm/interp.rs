@@ -785,7 +785,9 @@ impl Runtime {
                         self.handlers.pop();
                     }
                     let b = self.frames[fi].base;
-                    self.frames.pop();
+                    if let Some(f) = self.frames.pop() {
+                        self.enter_realm(f.saved_realm);
+                    }
                     self.stack.truncate(b - 2);
                     if fi == entry {
                         if let Some(f) = self.frames.last() {
@@ -897,10 +899,9 @@ impl Runtime {
                         Value::Object(k) => self.heap.obj(k).elements().to_vec(),
                         _ => Vec::new(),
                     };
-                    let mut ex = Vec::with_capacity(excl.len());
-                    for k in excl {
-                        ex.push(tri!(self.to_property_key(k)));
-                    }
+                    let ex: Result<Vec<_>, _> =
+                        excl.into_iter().map(|k| self.to_property_key(k)).collect();
+                    let ex = tri!(ex);
                     let o = self.alloc_obj(Object::new(self.realm.object_proto, ObjKind::Ordinary));
                     self.stack.push(Value::Object(o));
                     tri!(self.copy_data_props(o, src, &ex));
@@ -1033,17 +1034,18 @@ impl Runtime {
                     self.stack.push(Value::Object(a));
                     if !matches!(self.stack[r + 2], Value::Bool(true)) {
                         let (it, next) = (self.stack[r], self.stack[r + 1]);
-                        loop {
+                        // `throw!` faz `continue`: não pode ficar dentro do laço.
+                        let err = loop {
                             match self.iter_step(it, next) {
                                 Ok(Some(v)) => self.heap.obj_mut(a).elements_mut().push(v),
-                                Ok(None) => break,
-                                Err(e) => {
-                                    self.stack[r + 2] = Value::Bool(true);
-                                    throw!(e);
-                                }
+                                Ok(None) => break None,
+                                Err(e) => break Some(e),
                             }
-                        }
+                        };
                         self.stack[r + 2] = Value::Bool(true);
+                        if let Some(e) = err {
+                            throw!(e);
+                        }
                     }
                 }
                 Op::IterClose(r) | Op::IterCloseQuiet(r) => {
@@ -1408,7 +1410,11 @@ impl Runtime {
     fn env_at(&self, fi: usize, hops: u16) -> crate::value::EnvRef {
         let mut e = self.frames[fi].env.expect("ambiente ausente");
         for _ in 0..hops {
-            e = self.heap.env(e).parent().expect("cadeia de ambientes curta");
+            e = self
+                .heap
+                .env(e)
+                .parent()
+                .expect("cadeia de ambientes curta");
         }
         e
     }
@@ -1577,7 +1583,54 @@ impl Runtime {
             );
         }
         let k = self.to_property_key(key)?;
-        self.get_prop(obj, k)
+        let v = self.get_prop(obj, k)?;
+        if matches!(v, Value::Undefined) {
+            if let Some(filter) = miss_trace_filter() {
+                self.trace_miss(obj, key, filter);
+            }
+        }
+        Ok(v)
+    }
+
+    /// Depuração (`RUSH_JS_MISS=<trecho do nome do script>`): acesso
+    /// dinâmico `o[k]` que deu `undefined` — acha APIs que faltam.
+    fn trace_miss(&mut self, obj: Value, key: Value, filter: &str) {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        static SEEN: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+        let Some(f) = self.frames.last() else { return };
+        if filter != "*" && !f.code.script.name.contains(filter) {
+            return;
+        }
+        let Value::String(_) = key else { return };
+        let k = crate::builtins::console::inspect(self, key);
+        let what = match obj {
+            Value::Object(o) if o == self.global_obj() => "window".to_string(),
+            Value::Object(o) => {
+                let ctor = self.atoms.constructor;
+                match super::props::get_data_quiet(self, o, ctor) {
+                    Some(Value::Object(c)) => {
+                        let nm = self.atoms.name;
+                        match super::props::get_data_quiet(self, c, nm) {
+                            Some(Value::String(s)) => format!("<{}>", self.heap.str(s).to_rust()),
+                            _ => "<?>".to_string(),
+                        }
+                    }
+                    _ => "<obj>".to_string(),
+                }
+            }
+            other => format!("<{}>", crate::builtins::console::inspect(self, other)),
+        };
+        let line = format!("{what}[{k}]");
+        let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let n = g
+            .get_or_insert_with(HashMap::new)
+            .entry(line.clone())
+            .or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            eprintln!("[rush-js miss] {line}");
+        }
     }
 
     pub(crate) fn set_elem(
@@ -1645,7 +1698,7 @@ impl Runtime {
     fn super_base(&mut self, home: Value) -> JsResult<Value> {
         match home {
             Value::Object(h) => Ok(self.heap.obj(h).proto().map_or(Value::Null, Value::Object)),
-            _ => Err(self.syntax_error("'super' fora de método")),
+            _ => Err(self.syntax_error("'super' keyword unexpected here")),
         }
     }
 
@@ -2048,4 +2101,10 @@ impl Runtime {
         self.temp_roots.truncate(mark);
         s
     }
+}
+
+fn miss_trace_filter() -> Option<&'static str> {
+    static F: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::env::var("RUSH_JS_MISS").ok().filter(|s| !s.is_empty()))
+        .as_deref()
 }

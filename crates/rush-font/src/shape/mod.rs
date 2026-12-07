@@ -469,12 +469,7 @@ impl Plan {
         }
         dedup(&mut gpos);
 
-        let mask_of = |t: &[u8; 4]| {
-            tag_masks
-                .iter()
-                .find(|m| &m.0 == t)
-                .map_or(0, |m| m.1)
-        };
+        let mask_of = |t: &[u8; 4]| tag_masks.iter().find(|m| &m.0 == t).map_or(0, |m| m.1);
         let mut masks = [0u32; 8];
         match shaper {
             Shaper::Arabic => {
@@ -673,7 +668,9 @@ fn modified_ccc(c: char) -> u8 {
     }
     let k = rush_unicode::combining_class(c);
     match k {
-        10..=26 => [22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26][k as usize - 10],
+        10..=26 => [
+            22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11, 26,
+        ][k as usize - 10],
         27..=33 => [28, 29, 30, 31, 32, 33, 27][k as usize - 27],
         84 | 91 => 0,
         103 => 3,
@@ -1046,7 +1043,9 @@ mod tests {
         normalize(Shaper::Default, false, &mut v, &|c| c == 'é' || c == 'e');
         assert_eq!(v, [('é', 0)]);
         let mut v = vec![('é', 0)];
-        normalize(Shaper::Default, false, &mut v, &|c| c == 'e' || c == '\u{301}');
+        normalize(Shaper::Default, false, &mut v, &|c| {
+            c == 'e' || c == '\u{301}'
+        });
         assert_eq!(v, [('e', 0), ('\u{301}', 0)]);
         // Marcas reordenadas pela classe combinante (230 depois de 220).
         let mut v = vec![('a', 0), ('\u{301}', 1), ('\u{323}', 2)];

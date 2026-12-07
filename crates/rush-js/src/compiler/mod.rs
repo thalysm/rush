@@ -1433,8 +1433,35 @@ impl<'h> Compiler<'h> {
         Ok(())
     }
 
+    /// Valor de conclusão (`eval`/script): `if`, laços, `switch`, `try` e
+    /// `with` produzem `undefined` quando o corpo termina vazio
+    /// (UpdateEmpty(C, undefined)), então zeram o registrador antes.
+    fn reset_completion(&mut self, s: &Stmt) {
+        let Some(c) = self.completion else { return };
+        let mut cur = s;
+        while let StmtKind::Labeled(_, b) = &cur.kind {
+            cur = b;
+        }
+        if matches!(
+            cur.kind,
+            StmtKind::If(..)
+                | StmtKind::For { .. }
+                | StmtKind::ForIn { .. }
+                | StmtKind::ForOf { .. }
+                | StmtKind::While(..)
+                | StmtKind::DoWhile(..)
+                | StmtKind::Try { .. }
+                | StmtKind::Switch(..)
+                | StmtKind::With(..)
+        ) {
+            self.emit(Op::Undef);
+            self.emit(Op::SetReg(c));
+        }
+    }
+
     fn stmt(&mut self, s: &Stmt) -> CResult<()> {
         self.at(s.pos);
+        self.reset_completion(s);
         match &s.kind {
             StmtKind::Expr(e) => match self.completion {
                 Some(c) => {
@@ -2065,7 +2092,21 @@ impl<'h> Compiler<'h> {
             for j in to_fin.into_iter().chain(entries) {
                 self.patch_here(j);
             }
+            // O valor do `finally` só vale se ele sair de forma abrupta;
+            // ao terminar normalmente, volta o valor do try/catch.
+            let saved_cptn = self.completion.map(|c| {
+                let r = self.alloc_reg();
+                self.emit(Op::GetReg(c));
+                self.emit(Op::SetReg(r));
+                self.emit(Op::Undef);
+                self.emit(Op::SetReg(c));
+                (c, r)
+            });
             self.block(kfin, fin)?;
+            if let Some((c, r)) = saved_cptn {
+                self.emit(Op::GetReg(r));
+                self.emit(Op::SetReg(c));
+            }
             // Despacho conforme o motivo de entrada no finally.
             self.emit(Op::GetReg(kind_reg));
             self.emit(Op::Int(FIN_THROW));
@@ -2092,7 +2133,7 @@ impl<'h> Compiler<'h> {
                 self.patch_here(j);
             }
         } else if handler.is_none() {
-            return err(self.cur_pos, "try sem catch nem finally");
+            return err(self.cur_pos, "Missing catch or finally after try");
         }
         for j in to_end {
             self.patch_here(j);
@@ -2209,7 +2250,7 @@ impl<'h> Compiler<'h> {
                 self.jump_out(t, is_cont);
                 Ok(())
             }
-            None => err(pos, "break/continue fora de laço"),
+            None => err(pos, "Illegal break statement"),
         }
     }
 
@@ -2540,7 +2581,7 @@ impl<'h> Compiler<'h> {
                             self.emit(Op::ToPropertyKey);
                             Ok(LRef::SuperElem)
                         }
-                        MemberProp::Private(_) => err(e.pos, "super.#x é inválido"),
+                        MemberProp::Private(_) => err(e.pos, "Unexpected private field"),
                     };
                 }
                 self.expr(obj)?;
@@ -2557,7 +2598,7 @@ impl<'h> Compiler<'h> {
                     }
                 }
             }
-            _ => err(e.pos, "alvo de atribuição inválido"),
+            _ => err(e.pos, "Invalid left-hand side in assignment"),
         }
     }
 
@@ -2679,6 +2720,41 @@ impl<'h> Compiler<'h> {
         }
     }
 
+    /// Corpo de `delete` dentro de uma cadeia opcional (`delete a?.b.c`):
+    /// deixa o booleano no topo; os `?.` saem por `chain_exits`.
+    fn delete_in_chain(&mut self, x: &Expr, pos: u32) -> CResult<()> {
+        match &x.unparen().kind {
+            ExprKind::Member {
+                obj,
+                prop,
+                optional,
+            } if !matches!(obj.kind, ExprKind::Super) => {
+                self.expr(obj)?;
+                if *optional {
+                    self.optional_check(1);
+                }
+                self.at(pos);
+                match prop {
+                    MemberProp::Name(n) => {
+                        let s = self.site(n);
+                        self.emit(Op::DeleteProp(s));
+                    }
+                    MemberProp::Computed(k) => {
+                        self.expr(k)?;
+                        self.emit(Op::DeleteElem);
+                    }
+                    MemberProp::Private(_) => return err(pos, "Private fields can not be deleted"),
+                }
+            }
+            _ => {
+                self.expr(x)?;
+                self.emit(Op::Pop);
+                self.emit(Op::True);
+            }
+        }
+        Ok(())
+    }
+
     /// Checagem de `?.`: `[...n valores]` com o objeto testado no topo; se
     /// for null/undefined, descarta `n` valores e sai da cadeia com
     /// `undefined`.
@@ -2743,7 +2819,7 @@ impl<'h> Compiler<'h> {
                             self.emit(Op::ToPropertyKey);
                             self.emit(Op::GetSuperElem);
                         }
-                        MemberProp::Private(_) => return err(c.pos, "super.#x inválido"),
+                        MemberProp::Private(_) => return err(c.pos, "Unexpected private field"),
                     }
                     self.emit(Op::This);
                     return Ok(());
@@ -2863,7 +2939,7 @@ impl<'h> Compiler<'h> {
             ExprKind::This => {
                 self.emit(Op::This);
             }
-            ExprKind::Super => return err(e.pos, "'super' inesperado"),
+            ExprKind::Super => return err(e.pos, "'super' keyword unexpected here"),
             ExprKind::Num(n) => self.push_num(*n),
             ExprKind::BigInt(b) => {
                 let i = self.str_const(b);
@@ -3053,7 +3129,7 @@ impl<'h> Compiler<'h> {
                             self.emit(Op::ToPropertyKey);
                             self.emit(Op::GetSuperElem);
                         }
-                        MemberProp::Private(_) => return err(e.pos, "super.#x inválido"),
+                        MemberProp::Private(_) => return err(e.pos, "Unexpected private field"),
                     }
                     return Ok(());
                 }
@@ -3136,7 +3212,9 @@ impl<'h> Compiler<'h> {
                 self.emit(Op::HasPrivate);
             }
             ExprKind::Paren(x) => self.expr(x)?,
-            ExprKind::ArrowParams(_) => return err(e.pos, "lista de parâmetros solta"),
+            ExprKind::ArrowParams(_) => {
+                return err(e.pos, "Malformed arrow function parameter list")
+            }
         }
         Ok(())
     }
@@ -3231,7 +3309,9 @@ impl<'h> Compiler<'h> {
                                 self.expr(k)?;
                                 self.emit(Op::DeleteElem);
                             }
-                            MemberProp::Private(_) => return err(pos, "delete de campo privado"),
+                            MemberProp::Private(_) => {
+                                return err(pos, "Private fields can not be deleted")
+                            }
                         }
                     }
                     ExprKind::Ident(n) => {
@@ -3249,10 +3329,20 @@ impl<'h> Compiler<'h> {
                         }
                     }
                     ExprKind::OptionalChain(inner) => {
-                        // `delete a?.b`: avalia a cadeia; não apaga (raro).
-                        self.expr(inner)?;
+                        // `delete a?.b`: apaga a última propriedade da
+                        // cadeia; se a cadeia parar num null/undefined, dá
+                        // `true` sem apagar nada.
+                        self.chain_exits.push(Vec::new());
+                        let r = self.delete_in_chain(inner, pos);
+                        let exits = self.chain_exits.pop().unwrap_or_default();
+                        r?;
+                        let end = self.emit(Op::Jump(0));
+                        for j in exits {
+                            self.patch_here(j);
+                        }
                         self.emit(Op::Pop);
                         self.emit(Op::True);
+                        self.patch_here(end);
                     }
                     _ => {
                         self.expr(x)?;
@@ -3335,7 +3425,7 @@ impl<'h> Compiler<'h> {
         match target {
             Pattern::Ident(n, _) => Ok(LRef::Name(n.clone())),
             Pattern::Expr(e) => self.lref(e),
-            _ => err(pos, "alvo de atribuição composta inválido"),
+            _ => err(pos, "Invalid left-hand side in assignment"),
         }
     }
 
@@ -3373,7 +3463,7 @@ impl<'h> Compiler<'h> {
                     self.emit(Op::DefineField(s));
                 }
                 ObjProp::CoverInit(_, _, pos) => {
-                    return err(*pos, "inicializador '=' fora de desestruturação")
+                    return err(*pos, "Invalid shorthand property initializer")
                 }
                 ObjProp::Method(k, kind, f) => {
                     let flags = METHOD_ENUMERABLE

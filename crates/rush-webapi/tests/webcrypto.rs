@@ -17,7 +17,11 @@ impl ResourceLoader for Stub {
 #[test]
 fn os_csprng_and_crypto_subtle_work() {
     let loader = Arc::new(Stub);
-    let mut page = Page::from_html("https://ex.test/index.html", "<body></body>", loader.as_ref());
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body></body>",
+        loader.as_ref(),
+    );
     let mut web = WebRuntime::new(&mut page, loader, Options::default());
     web.eval(
         &mut page,

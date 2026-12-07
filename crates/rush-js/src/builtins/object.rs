@@ -20,6 +20,8 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, op, "valueOf", value_of, 0);
     method(rt, op, "__defineGetter__", define_getter_legacy, 2);
     method(rt, op, "__defineSetter__", define_setter_legacy, 2);
+    method(rt, op, "__lookupGetter__", lookup_getter_legacy, 1);
+    method(rt, op, "__lookupSetter__", lookup_setter_legacy, 1);
     getter(rt, op, "__proto__", proto_get);
     let set = rt.make_native("set __proto__", proto_set, 1, false, Value::Undefined);
     let k = super::key(rt, "__proto__");
@@ -165,20 +167,64 @@ fn value_of(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     Ok(Value::Object(rt.to_object(this)?))
 }
 
-fn define_getter_legacy(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
-    let o = this_obj(rt, this)?;
+/// `__defineGetter__`/`__defineSetter__` (Annex B): DefinePropertyOrThrow.
+fn define_legacy(rt: &mut Runtime, this: Value, args: &[Value], getter: bool) -> NResult {
+    let o = rt.to_object(this)?;
     let f = super::require_callable(rt, arg(args, 1))?;
     let k = rt.to_property_key(arg(args, 0))?;
-    rt.define_accessor(o, k, Some(f), None, ENUMERABLE | CONFIGURABLE);
+    let d = PropDesc {
+        get: getter.then_some(f),
+        set: (!getter).then_some(f),
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..PropDesc::default()
+    };
+    if !rt.define_own(o, k, d)? {
+        let k = rt.key_display(k);
+        return Err(rt.type_error(&format!("Cannot redefine property: {k}")));
+    }
     Ok(Value::Undefined)
 }
 
+fn define_getter_legacy(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    define_legacy(rt, this, args, true)
+}
+
 fn define_setter_legacy(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
-    let o = this_obj(rt, this)?;
-    let f = super::require_callable(rt, arg(args, 1))?;
+    define_legacy(rt, this, args, false)
+}
+
+/// `__lookupGetter__`/`__lookupSetter__` (Annex B): sobe a cadeia de
+/// protótipos até achar a propriedade.
+fn lookup_legacy(rt: &mut Runtime, this: Value, args: &[Value], getter: bool) -> NResult {
+    let mut o = rt.to_object(this)?;
     let k = rt.to_property_key(arg(args, 0))?;
-    rt.define_accessor(o, k, None, Some(f), ENUMERABLE | CONFIGURABLE);
-    Ok(Value::Undefined)
+    loop {
+        if let Some(p) = rt.get_own_r(o, k)? {
+            return Ok(match p {
+                OwnProp::Accessor(g, s, _) => {
+                    if getter {
+                        g
+                    } else {
+                        s
+                    }
+                }
+                OwnProp::Data(..) => Value::Undefined,
+            });
+        }
+        match rt.get_proto_r(o)? {
+            Some(p) => o = p,
+            None => return Ok(Value::Undefined),
+        }
+    }
+}
+
+fn lookup_getter_legacy(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    lookup_legacy(rt, this, args, true)
+}
+
+fn lookup_setter_legacy(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    lookup_legacy(rt, this, args, false)
 }
 
 fn proto_get(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {

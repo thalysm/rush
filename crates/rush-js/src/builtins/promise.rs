@@ -409,7 +409,10 @@ fn comb_dec(rt: &mut Runtime, st: ObjRef) -> NResult {
         Value::Number(n) => n - 1.0,
         _ => 0.0,
     };
-    rt.heap.obj_mut(st).elements_mut().set(1, Value::Number(left));
+    rt.heap
+        .obj_mut(st)
+        .elements_mut()
+        .set(1, Value::Number(left));
     if left == 0.0 {
         let e = rt.heap.obj(st).elements().to_vec();
         let cap = Cap {
@@ -479,7 +482,10 @@ fn combinator_body(rt: &mut Runtime, c: Value, iterable: Value, kind: u8, cap: &
             let p = rt.call_function(pres, c, &[x])?;
             rt.temp_root(p);
             if let Value::Number(n) = rt.heap.obj(st).elements().at(1) {
-                rt.heap.obj_mut(st).elements_mut().set(1, Value::Number(n + 1.0));
+                rt.heap
+                    .obj_mut(st)
+                    .elements_mut()
+                    .set(1, Value::Number(n + 1.0));
             }
             let mk = |rt: &mut Runtime, rej: bool| -> Value {
                 let d = rt.alloc_array(vec![

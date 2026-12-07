@@ -102,17 +102,128 @@ const STRICT_RESERVED: &[&str] = &[
     "yield",
 ];
 
+/// Mensagem de token inesperado, na redação do V8.
 fn describe(t: &Tok) -> String {
     match t {
-        Tok::Eof => "fim do código".into(),
-        Tok::Ident { name, .. } => format!("'{name}'"),
-        Tok::Private(n) => format!("'#{n}'"),
-        Tok::Str { .. } => "string".into(),
-        Tok::Num(n) => format!("número {n}"),
-        Tok::BigInt(b) => format!("{b}n"),
-        Tok::Template(_) => "template".into(),
-        Tok::Regex { .. } => "regex".into(),
-        Tok::P(p) => format!("{p:?}"),
+        Tok::Eof => "Unexpected end of input".into(),
+        Tok::Ident { name, .. } => {
+            if is_reserved_word(name) {
+                format!("Unexpected token '{name}'")
+            } else {
+                format!("Unexpected identifier '{name}'")
+            }
+        }
+        Tok::Private(n) => format!("Unexpected identifier '#{n}'"),
+        Tok::Str { .. } => "Unexpected string".into(),
+        Tok::Num(_) | Tok::BigInt(_) => "Unexpected number".into(),
+        Tok::Template(_) => "Unexpected template string".into(),
+        Tok::Regex { .. } => "Unexpected regular expression".into(),
+        Tok::P(p) => format!("Unexpected token '{}'", punct_text(*p)),
+    }
+}
+
+fn is_reserved_word(n: &str) -> bool {
+    matches!(
+        n,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+    )
+}
+
+/// Texto-fonte de um pontuador.
+fn punct_text(p: P) -> &'static str {
+    match p {
+        P::LBrace => "{",
+        P::RBrace => "}",
+        P::LParen => "(",
+        P::RParen => ")",
+        P::LBracket => "[",
+        P::RBracket => "]",
+        P::Dot => ".",
+        P::Ellipsis => "...",
+        P::Semi => ";",
+        P::Comma => ",",
+        P::Lt => "<",
+        P::Gt => ">",
+        P::Le => "<=",
+        P::Ge => ">=",
+        P::Eq => "==",
+        P::Ne => "!=",
+        P::StrictEq => "===",
+        P::StrictNe => "!==",
+        P::Plus => "+",
+        P::Minus => "-",
+        P::Star => "*",
+        P::Slash => "/",
+        P::Percent => "%",
+        P::StarStar => "**",
+        P::PlusPlus => "++",
+        P::MinusMinus => "--",
+        P::Shl => "<<",
+        P::Shr => ">>",
+        P::UShr => ">>>",
+        P::Amp => "&",
+        P::Pipe => "|",
+        P::Caret => "^",
+        P::Bang => "!",
+        P::Tilde => "~",
+        P::AndAnd => "&&",
+        P::OrOr => "||",
+        P::Nullish => "??",
+        P::Question => "?",
+        P::QuestionDot => "?.",
+        P::Colon => ":",
+        P::Assign => "=",
+        P::PlusAssign => "+=",
+        P::MinusAssign => "-=",
+        P::StarAssign => "*=",
+        P::SlashAssign => "/=",
+        P::PercentAssign => "%=",
+        P::StarStarAssign => "**=",
+        P::ShlAssign => "<<=",
+        P::ShrAssign => ">>=",
+        P::UShrAssign => ">>>=",
+        P::AmpAssign => "&=",
+        P::PipeAssign => "|=",
+        P::CaretAssign => "^=",
+        P::AndAssign => "&&=",
+        P::OrAssign => "||=",
+        P::NullishAssign => "??=",
+        P::Arrow => "=>",
+        P::At => "@",
     }
 }
 
@@ -204,17 +315,12 @@ impl<'s> Parser<'s> {
     }
 
     fn unexpected(&self) -> SyntaxError {
-        self.lx.error_at(
-            self.lx.start,
-            format!("{} inesperado", describe(&self.lx.tok)),
-        )
+        self.lx.error_at(self.lx.start, describe(&self.lx.tok))
     }
 
-    fn unexpected_expecting(&self, what: &str) -> SyntaxError {
-        self.lx.error_at(
-            self.lx.start,
-            format!("{} inesperado (esperava {what})", describe(&self.lx.tok)),
-        )
+    /// Como o V8, a mensagem não diz o que era esperado.
+    fn unexpected_expecting(&self, _what: &str) -> SyntaxError {
+        self.unexpected()
     }
 
     fn err_at(&self, pos: u32, msg: &str) -> SyntaxError {
@@ -459,7 +565,7 @@ impl<'s> Parser<'s> {
                     }
                     "return" => {
                         if !self.ctx.in_function {
-                            return Err(self.err_at(pos, "'return' fora de função"));
+                            return Err(self.err_at(pos, "Illegal return statement"));
                         }
                         self.bump()?;
                         let arg = if self.is(P::Semi)
@@ -477,7 +583,7 @@ impl<'s> Parser<'s> {
                     "throw" => {
                         self.bump()?;
                         if self.lx.nl_before {
-                            return Err(self.err_at(pos, "quebra de linha depois de 'throw'"));
+                            return Err(self.err_at(pos, "Illegal newline after throw"));
                         }
                         let arg = self.parse_expression(false)?;
                         self.semicolon()?;
@@ -487,7 +593,8 @@ impl<'s> Parser<'s> {
                     "switch" => return self.parse_switch(pos),
                     "with" => {
                         if self.ctx.strict {
-                            return Err(self.err_at(pos, "'with' em modo estrito"));
+                            return Err(self
+                                .err_at(pos, "Strict mode code may not include a with statement"));
                         }
                         self.bump()?;
                         self.expect(P::LParen)?;
@@ -873,7 +980,7 @@ impl<'s> Parser<'s> {
             let st = self.parse_stmt_item()?;
             match st.kind {
                 StmtKind::Var(_) | StmtKind::Func(_) | StmtKind::Class(_) => {}
-                _ => return Err(self.err_at(st.pos, "declaração esperada depois de 'export'")),
+                _ => return Err(self.err_at(st.pos, "Unexpected token 'export'")),
             }
             ExportDecl::Decl(Box::new(st))
         };
@@ -907,7 +1014,7 @@ impl<'s> Parser<'s> {
         let lhs = self.parse_conditional(no_in)?;
         if self.is(P::Arrow) {
             if self.lx.nl_before {
-                return Err(self.err_at(self.pos(), "quebra de linha antes de '=>'"));
+                return Err(self.err_at(self.pos(), "Unexpected token '=>'"));
             }
             return self.arrow_from(lhs, start, no_in);
         }
@@ -1307,7 +1414,9 @@ impl<'s> Parser<'s> {
                 }
                 Tok::Template(_) => {
                     if chain {
-                        return Err(self.err_at(self.pos(), "template com tag em cadeia '?.'"));
+                        return Err(
+                            self.err_at(self.pos(), "Invalid tagged template on optional chain")
+                        );
                     }
                     let Tok::Template(chunk) = self.take_tok() else {
                         unreachable!()
@@ -1358,7 +1467,7 @@ impl<'s> Parser<'s> {
         let mut chunk = first;
         loop {
             if !tagged && chunk.cooked.is_none() {
-                return Err(self.err_at(self.pos(), "escape inválido em template"));
+                return Err(self.err_at(self.pos(), "Invalid escape sequence in template"));
             }
             let tail = chunk.tail;
             quasis.push((chunk.cooked, chunk.raw));
@@ -1463,7 +1572,10 @@ impl<'s> Parser<'s> {
                     unreachable!()
                 };
                 if legacy_octal && self.ctx.strict {
-                    return Err(self.err_at(pos, "escape octal em modo estrito"));
+                    return Err(self.err_at(
+                        pos,
+                        "Octal escape sequences are not allowed in strict mode.",
+                    ));
                 }
                 self.bump()?;
                 Ok(Expr::new(pos, ExprKind::Str(value)))
@@ -1642,7 +1754,7 @@ impl<'s> Parser<'s> {
         }
         if let (PropKey::Name(n), true) = (&key, key_is_ident) {
             if self.is_reserved(n) {
-                return Err(self.err_at(start, "palavra reservada como atalho de propriedade"));
+                return Err(self.err_at(start, "Unexpected reserved word"));
             }
             let n = n.clone();
             if self.eat(P::Assign)? {
@@ -1710,7 +1822,7 @@ impl<'s> Parser<'s> {
         let items: Vec<ArrayElem> = match lhs.kind {
             ExprKind::Ident(n) => {
                 if self.is_reserved(&n) {
-                    return Err(self.err_at(lhs.pos, "nome reservado como parâmetro"));
+                    return Err(self.err_at(lhs.pos, "Unexpected eval or arguments in strict mode"));
                 }
                 vec![ArrayElem::Expr(Expr::new(lhs.pos, ExprKind::Ident(n)))]
             }
@@ -1729,7 +1841,7 @@ impl<'s> Parser<'s> {
                 is_async = true;
                 args
             }
-            _ => return Err(self.err_at(lhs.pos, "parâmetros de arrow inválidos")),
+            _ => return Err(self.err_at(lhs.pos, "Malformed arrow function parameter list")),
         };
         let mut params = Vec::new();
         let mut rest = None;
@@ -1739,7 +1851,9 @@ impl<'s> Parser<'s> {
                 ArrayElem::Expr(e) => params.push(self.to_pattern(e, true)?),
                 ArrayElem::Spread(e) => {
                     if i + 1 != n {
-                        return Err(self.err_at(e.pos, "parâmetro rest precisa ser o último"));
+                        return Err(
+                            self.err_at(e.pos, "Rest parameter must be last formal parameter")
+                        );
                     }
                     rest = Some(self.to_pattern(e, true)?);
                 }
@@ -1816,7 +1930,7 @@ impl<'s> Parser<'s> {
         match e.kind {
             ExprKind::Ident(n) => {
                 if binding && self.is_reserved(&n) {
-                    return Err(self.err_at(pos, "nome reservado como alvo"));
+                    return Err(self.err_at(pos, "Unexpected eval or arguments in strict mode"));
                 }
                 Ok(Pattern::Ident(n, pos))
             }
@@ -1824,7 +1938,7 @@ impl<'s> Parser<'s> {
                 ExprKind::Ident(_) | ExprKind::Member { .. } | ExprKind::Paren(_) => {
                     self.to_pattern(*inner, false)
                 }
-                _ => Err(self.err_at(pos, "alvo de atribuição inválido")),
+                _ => Err(self.err_at(pos, "Invalid left-hand side in assignment")),
             },
             ExprKind::Member {
                 optional: false, ..
@@ -1839,7 +1953,7 @@ impl<'s> Parser<'s> {
                         Some(ArrayElem::Expr(e)) => out.push(Some(self.to_pattern(e, binding)?)),
                         Some(ArrayElem::Spread(e)) => {
                             if i + 1 != n {
-                                return Err(self.err_at(e.pos, "rest precisa ser o último"));
+                                return Err(self.err_at(e.pos, "Rest element must be last element"));
                             }
                             rest = Some(Box::new(self.to_pattern(e, binding)?));
                         }
@@ -1867,12 +1981,12 @@ impl<'s> Parser<'s> {
                         }),
                         ObjProp::Spread(e) => {
                             if i + 1 != n {
-                                return Err(self.err_at(e.pos, "rest precisa ser o último"));
+                                return Err(self.err_at(e.pos, "Rest element must be last element"));
                             }
                             rest = Some(Box::new(self.to_pattern(e, binding)?));
                         }
                         ObjProp::Method(..) => {
-                            return Err(self.err_at(pos, "método em padrão de desestruturação"))
+                            return Err(self.err_at(pos, "Invalid destructuring assignment target"))
                         }
                     }
                 }
@@ -1883,7 +1997,7 @@ impl<'s> Parser<'s> {
                 target,
                 value,
             } => Ok(Pattern::Default(target, value)),
-            _ => Err(self.err_at(pos, "alvo de atribuição inválido")),
+            _ => Err(self.err_at(pos, "Invalid left-hand side in assignment")),
         }
     }
 
@@ -1893,7 +2007,7 @@ impl<'s> Parser<'s> {
             | ExprKind::Member {
                 optional: false, ..
             } => Ok(()),
-            _ => Err(self.err_at(e.pos, "alvo de atribuição inválido")),
+            _ => Err(self.err_at(e.pos, "Invalid left-hand side in assignment")),
         }
     }
 
@@ -1959,7 +2073,9 @@ impl<'s> Parser<'s> {
                             return Err(self.unexpected_expecting("':'"));
                         };
                         if !key_is_ident || self.is_reserved(n) {
-                            return Err(self.err_at(kpos, "nome reservado como alvo"));
+                            return Err(
+                                self.err_at(kpos, "Unexpected eval or arguments in strict mode")
+                            );
                         }
                         let target = Pattern::Ident(n.clone(), kpos);
                         if self.eat(P::Assign)? {
@@ -2112,7 +2228,7 @@ impl<'s> Parser<'s> {
             if self.eat(P::Semi)? {
                 continue;
             }
-            let mstart = self.pos();
+            let mut mstart = self.pos();
             let mut is_static = false;
             if self.is_modifier("static", true) || (self.is_kw("static") && self.peek_is(P::LBrace))
             {
@@ -2127,6 +2243,8 @@ impl<'s> Parser<'s> {
                     });
                     continue;
                 }
+                // O texto do método (toString) começa depois de `static`.
+                mstart = self.pos();
             }
             let mut is_async = false;
             let mut is_gen = false;

@@ -155,6 +155,31 @@ pub(crate) fn on_response(s: &mut State, url: &str, result: Result<rush_engine::
     s.script_cache.insert(url.to_string(), Some(entry));
 }
 
+/// `<script type="importmap">`: junta o mapa ao da página. Devolve se o
+/// script era um import map (que nunca executa).
+fn import_map(s: &mut State, id: NodeId) -> bool {
+    let Some(e) = s.doc.element(id) else {
+        return false;
+    };
+    if !e
+        .attr("type")
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("importmap"))
+    {
+        return false;
+    }
+    // Import maps externos (`src`) não existem no HTML.
+    if e.attr("src").is_some() {
+        s.log("[js] importmap com src é ignorado");
+        return true;
+    }
+    let text = s.doc.text_content(id);
+    let base = s.base_url();
+    if let Err(m) = s.import_map.add(&text, &base) {
+        s.log(&format!("[js] {m}"));
+    }
+    true
+}
+
 /// Acha os scripts do documento carregado (chamado uma vez, no início).
 pub(crate) fn discover(s: &mut State) {
     let ids: Vec<NodeId> = s
@@ -165,6 +190,9 @@ pub(crate) fn discover(s: &mut State) {
     let base = s.base_url();
     for id in ids {
         s.started_scripts.insert(id);
+        if import_map(s, id) {
+            continue;
+        }
         let Some(module) = script_kind(s, id) else {
             continue;
         };
@@ -223,6 +251,13 @@ pub(crate) fn discover(s: &mut State) {
 pub(crate) fn on_connected(rt: &mut Runtime, id: NodeId) {
     let idx = with(|s| {
         if s.started_scripts.contains(&id) || !s.doc.is_connected(id) {
+            return None;
+        }
+        if s.doc.element(id)?.attr("src").is_none()
+            && !s.doc.text_content(id).is_empty()
+            && import_map(s, id)
+        {
+            s.started_scripts.insert(id);
             return None;
         }
         let module = script_kind(s, id)?;
@@ -311,7 +346,9 @@ pub(crate) fn run(rt: &mut Runtime, idx: usize) {
                         && s.module_jobs.iter().all(|j| j.done)
                         && !s.script_waiters.iter().any(|(w, _)| w == u)
                         && !s.scripts.iter().enumerate().any(|(i, r)| {
-                            i != idx && r.status != ScriptStatus::Done && r.url.as_deref() == Some(u.as_str())
+                            i != idx
+                                && r.status != ScriptStatus::Done
+                                && r.url.as_deref() == Some(u.as_str())
                         })
                 })
             }) {

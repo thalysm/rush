@@ -232,10 +232,7 @@ mod tests {
                     ("theme".into(), "dark".into()),
                 ],
             );
-            store.save_origin(
-                "https://beta.test",
-                vec![("lang".into(), "pt-BR".into())],
-            );
+            store.save_origin("https://beta.test", vec![("lang".into(), "pt-BR".into())]);
         }
         // Nova instância simulando reinício do navegador.
         let store2 = LocalStorageStore::new(Some(dir.clone()));
