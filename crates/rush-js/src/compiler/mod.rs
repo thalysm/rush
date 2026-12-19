@@ -218,8 +218,13 @@ pub(crate) fn compile_eval(
 
 /// Compila o corpo de uma função (na primeira chamada).
 pub(crate) fn compile_function(heap: &mut Heap, info: &FuncInfo) -> CResult<Rc<Code>> {
-    let f = &info.ast;
-    let analysis = analyze_function(f);
+    let f = info
+        .ast
+        .borrow()
+        .as_ref()
+        .expect("AST já liberada sem bytecode")
+        .clone();
+    let analysis = analyze_function(&f);
     let mut c = Compiler::new(
         heap,
         info.script.clone(),
@@ -229,7 +234,7 @@ pub(crate) fn compile_function(heap: &mut Heap, info: &FuncInfo) -> CResult<Rc<C
         Mode::Function,
     );
     c.flags = f.flags;
-    let (rest, args) = c.function(f)?;
+    let (rest, args) = c.function(&f)?;
     let n_params = f.params.len() as u32;
     Ok(c.finish(info.name.clone(), n_params, rest, args))
 }
@@ -242,13 +247,15 @@ pub(crate) fn make_func_info(
     name: Atom,
     src_range: (u32, u32),
 ) -> Rc<FuncInfo> {
+    let flags = f.flags;
     let length = f
         .params
         .iter()
         .take_while(|p| !matches!(p, Pattern::Default(..)))
         .count() as u32;
     Rc::new(FuncInfo {
-        ast: f,
+        ast: RefCell::new(Some(f)),
+        flags,
         script,
         scope,
         name,

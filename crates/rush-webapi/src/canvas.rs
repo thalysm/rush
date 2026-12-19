@@ -853,6 +853,7 @@ pub(crate) fn sync_to_page(s: &mut State, images: &mut rush_layout::Images) {
         images.insert(
             key,
             rush_layout::Picture {
+                svg_meet: false,
                 width: img.width as f32,
                 height: img.height as f32,
                 image: Arc::new(img),

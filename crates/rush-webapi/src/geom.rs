@@ -25,7 +25,7 @@ pub(crate) fn rect_of(_rt: &Runtime, id: NodeId) -> Option<BoxRect> {
 /// Caixa em coordenadas da janela (`getBoundingClientRect`).
 fn client_rect(s: &mut State, id: NodeId) -> Option<BoxRect> {
     s.geometry_used = true;
-    let mut b = rect_in(s, id)?;
+    let mut b = rect_in_sync(s, id)?;
     if !b.fixed {
         b.x -= s.scroll.0;
         b.y -= s.scroll.1;
@@ -44,6 +44,144 @@ pub(crate) fn rect_in(s: &State, id: NodeId) -> Option<BoxRect> {
         });
     }
     s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied())
+}
+
+struct FallbackMeasurer;
+
+impl rush_gfx::TextMeasurer for FallbackMeasurer {
+    fn advance(&self, text: &str, font: &rush_gfx::FontSpec) -> f32 {
+        text.chars().count() as f32 * font.size * 0.55
+    }
+    fn line_metrics(&self, font: &rush_gfx::FontSpec) -> rush_gfx::LineMetrics {
+        rush_gfx::LineMetrics {
+            ascent: font.size * 0.85,
+            descent: font.size * 0.2,
+            line_gap: (font.size * 0.15).max(0.0),
+        }
+    }
+}
+
+fn is_connected_in_doc(doc: &rush_dom::Document, id: NodeId) -> bool {
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if n == NodeId::ROOT {
+            return true;
+        }
+        cur = doc.parent(n);
+    }
+    false
+}
+
+fn is_fixed_in_doc(doc: &rush_dom::Document, styles: &rush_style::Styles, mut id: NodeId) -> bool {
+    loop {
+        if styles
+            .get(id)
+            .is_some_and(|st| st.position == rush_style::Position::Fixed)
+        {
+            return true;
+        }
+        match doc.parent(id) {
+            Some(p) if p != NodeId::ROOT => id = p,
+            _ => return false,
+        }
+    }
+}
+
+fn needs_sync_layout(s: &State, id: NodeId) -> bool {
+    if s.doc.body().is_none() || !is_connected_in_doc(&s.doc, id) {
+        return false;
+    }
+    if s.boxes.is_some() {
+        if let Some(last) = s.last_sync_layout {
+            if last.elapsed().as_millis() < 120 {
+                return false;
+            }
+        }
+    }
+    if s.sheets_dirty || s.sync_layout_sheets_gen != s.sheets_gen {
+        return true;
+    }
+    match &s.boxes {
+        None => true,
+        Some((epoch, _)) => *epoch != s.doc.epoch(),
+    }
+}
+
+fn flush_sync_layout(s: &mut State) {
+    crate::sheets::ensure(s);
+    let (width, height) = s.viewport;
+    let ctx = rush_style::StyleContext {
+        viewport_w: width,
+        viewport_h: height,
+        dark: s.dark,
+    };
+    let mut styles = rush_style::compute_styles(&s.doc, &s.sheets, &ctx);
+    let elements: Vec<NodeId> = s
+        .doc
+        .descendants(NodeId::ROOT)
+        .filter(|&n| matches!(s.doc.data(n), NodeData::Element(_)))
+        .collect();
+    for &n in &elements {
+        let visible = styles
+            .get(n)
+            .is_some_and(|st| st.display != rush_style::Display::None);
+        if visible {
+            if let Some(st) = styles.get_mut(n) {
+                st.anchor = true;
+            }
+        }
+    }
+    let empty_images = std::collections::HashMap::new();
+    let empty_scroll = std::collections::HashMap::new();
+    let mut tree = rush_layout::layout_with_frames(
+        &s.doc,
+        &styles,
+        width,
+        height,
+        &FallbackMeasurer,
+        &empty_images,
+        None,
+        [0.0, 0.0],
+        &empty_scroll,
+    );
+    let mut boxes = std::collections::HashMap::new();
+    for l in std::mem::take(&mut tree.links) {
+        if let Some(n) = rush_style::anchor_node(&l.href) {
+            let fixed = is_fixed_in_doc(&s.doc, &styles, n);
+            boxes.insert(
+                n,
+                BoxRect {
+                    x: l.rect.x,
+                    y: l.rect.y,
+                    w: l.rect.w,
+                    h: l.rect.h,
+                    fixed,
+                },
+            );
+        }
+    }
+    let epoch = s.doc.epoch();
+    s.boxes = Some((epoch, boxes));
+    s.sync_layout_sheets_gen = s.sheets_gen;
+    s.last_sync_layout = Some(std::time::Instant::now());
+    s.doc_height = tree.height;
+}
+
+/// Como `rect_in`, mas força um layout síncrono leve quando o elemento está
+/// conectado ao documento e ainda não tem caixa atualizada (ex.: componente
+/// recém-inserido lendo `clientWidth`).
+pub(crate) fn rect_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
+    if Some(id) == s.doc.document_element() {
+        return rect_in(s, id);
+    }
+    if let Some(b) = s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied()) {
+        return Some(b);
+    }
+    if needs_sync_layout(s, id) {
+        flush_sync_layout(s);
+        return s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied());
+    }
+    None
 }
 
 fn make_rect(rt: &mut Runtime, x: f32, y: f32, w: f32, h: f32) -> Value {
@@ -98,7 +236,7 @@ macro_rules! dim {
             let $id = this_node(rt, this)?;
             let v = with(|$s| {
                 $s.geometry_used = true;
-                let $b = rect_in($s, $id).unwrap_or_default();
+                let $b = rect_in_sync($s, $id).unwrap_or_default();
                 $e
             });
             Ok(Value::Number((v as f64).round()))

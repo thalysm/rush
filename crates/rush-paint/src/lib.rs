@@ -24,8 +24,8 @@ use std::hash::Hasher;
 use cache::{Entry, Fx};
 
 use rush_gfx::{
-    Affine, Blend, Color, DisplayItem, Filter, FontSpec, GlyphBitmap, GlyphSource, Gradient,
-    GradientKind, Image, Layer, Mask, MaskComposite, MaskImage, Radii, Rect, Shadow,
+    Affine, Blend, ClipShape, Color, DisplayItem, Filter, FontSpec, GlyphBitmap, GlyphSource,
+    Gradient, GradientKind, Image, Layer, Mask, MaskComposite, MaskImage, Radii, Rect, Shadow,
 };
 
 /// Teto de pixels de um buffer de camada (≈ 16 MiB). Camadas maiores são
@@ -915,7 +915,7 @@ impl<'a> Canvas<'a> {
                 let len = (r.w * dx).abs() + (r.h * dy).abs();
                 ((dx, dy), len.max(1e-3))
             }
-            GradientKind::Radial { .. } => ((0.0, 0.0), 1.0),
+            GradientKind::Radial { .. } | GradientKind::Conic { .. } => ((0.0, 0.0), 1.0),
         };
         let (mx, my) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         let x0 = b.x0 as f32 + 0.5;
@@ -963,6 +963,32 @@ impl<'a> Canvas<'a> {
                     for x in xa..xb {
                         let t = (u * u + v2).sqrt() * top;
                         u += du;
+                        let src = lut[(t.min(top) + 0.5) as usize];
+                        if src == 0 {
+                            continue;
+                        }
+                        let k = if corner_row {
+                            (corners.cov(x as f32 + 0.5, py) * ka as f32) as u32
+                        } else {
+                            ka
+                        };
+                        self.put_pm(row + x as usize, src, k);
+                    }
+                }
+                GradientKind::Conic { cx, cy, from_deg } => {
+                    let dy = py - r.y - cy;
+                    let from_rad = from_deg.to_radians();
+                    let inv_tau = 1.0 / std::f32::consts::TAU;
+                    for x in b.x0..b.x1 {
+                        let dx = x as f32 + 0.5 - r.x - cx;
+                        // CSS conic-gradient: 0deg no topo (0, -1), sentido horário.
+                        let mut ang = dx.atan2(-dy) - from_rad;
+                        if ang < 0.0 {
+                            ang = ang.rem_euclid(std::f32::consts::TAU);
+                        } else if ang >= std::f32::consts::TAU {
+                            ang %= std::f32::consts::TAU;
+                        }
+                        let t = (ang * inv_tau).clamp(0.0, 1.0) * top;
                         let src = lut[(t.min(top) + 0.5) as usize];
                         if src == 0 {
                             continue;
@@ -1253,6 +1279,16 @@ impl<'a> Canvas<'a> {
                                 cy: cy * scale,
                                 rx: rx * scale,
                                 ry: ry * scale,
+                            },
+                            stops: gradient.stops.clone(),
+                        };
+                        self.fill_gradient_in(map(rect), clip, &radii, &g, *alpha);
+                    } else if let GradientKind::Conic { cx, cy, from_deg } = gradient.kind {
+                        let g = Gradient {
+                            kind: GradientKind::Conic {
+                                cx: cx * scale,
+                                cy: cy * scale,
+                                from_deg,
                             },
                             stops: gradient.stops.clone(),
                         };
@@ -1749,6 +1785,9 @@ impl<'a> Canvas<'a> {
         if let Some(mask) = &l.mask {
             apply_mask(&mut buf, lw, lh, mask, u, s, glyphs);
         }
+        if let Some(cp) = &l.clip_path {
+            apply_clip_path(&mut buf, lw, lh, cp, u, s);
+        }
         let w = self.w as usize;
         let out = match &round {
             Some((r, _)) => out.intersect(&irect_out(r)),
@@ -1839,6 +1878,9 @@ impl<'a> Canvas<'a> {
             apply_filters(&mut e.px, lw, lh, &l.filters, s);
             if let Some(mask) = &l.mask {
                 apply_mask(&mut e.px, lw, lh, mask, (-x0 as f32, -y0 as f32), s, glyphs);
+            }
+            if let Some(cp) = &l.clip_path {
+                apply_clip_path(&mut e.px, lw, lh, cp, (-x0 as f32, -y0 as f32), s);
             }
         }
         let mut out = cc;
@@ -2234,6 +2276,152 @@ fn sample_bilinear(buf: &[u32], w: usize, h: usize, fx: f32, fy: f32) -> u32 {
 
 /// Aplica a lista de filtros a um buffer de camada (`s` = px de camada por
 /// px CSS). Filtros de cor consecutivos viram uma matriz só.
+/// `clip-path`: recorta o buffer pré-multiplicado da camada segundo a forma geométrica.
+fn apply_clip_path(buf: &mut [u32], w: usize, h: usize, shape: &ClipShape, u: (f32, f32), s: f32) {
+    let inv_s = 1.0 / s.max(1e-4);
+    let mul_px = |p: u32, cov: f32| -> u32 {
+        if cov <= 0.0 {
+            return 0;
+        }
+        if cov >= 1.0 {
+            return p;
+        }
+        let k = (cov * 255.0).round() as u32;
+        let a = ((p >> 24) & 0xff) * k / 255;
+        let r = ((p >> 16) & 0xff) * k / 255;
+        let g = ((p >> 8) & 0xff) * k / 255;
+        let b = (p & 0xff) * k / 255;
+        (a << 24) | (r << 16) | (g << 8) | b
+    };
+    for py in 0..h {
+        let row = py * w;
+        let cy = (py as f32 + 0.5 - u.1) * inv_s;
+        for px in 0..w {
+            let p = buf[row + px];
+            if p == 0 {
+                continue;
+            }
+            let cx = (px as f32 + 0.5 - u.0) * inv_s;
+            let cov = match shape {
+                ClipShape::Inset(rect, radii) => {
+                    if cx < rect.x || cx > rect.x + rect.w || cy < rect.y || cy > rect.y + rect.h {
+                        0.0
+                    } else if radii.is_zero() {
+                        1.0
+                    } else {
+                        clip_rrect_cov(cx, cy, rect, radii, inv_s)
+                    }
+                }
+                ClipShape::Circle { cx: ox, cy: oy, r } => {
+                    if *r <= 0.0 {
+                        0.0
+                    } else {
+                        let d = ((cx - ox).hypot(cy - oy) - r) * s;
+                        (0.5 - d).clamp(0.0, 1.0)
+                    }
+                }
+                ClipShape::Ellipse {
+                    cx: ox,
+                    cy: oy,
+                    rx,
+                    ry,
+                } => {
+                    if *rx <= 0.0 || *ry <= 0.0 {
+                        0.0
+                    } else {
+                        let dx = (cx - ox) / rx;
+                        let dy = (cy - oy) / ry;
+                        let norm = dx.hypot(dy);
+                        if norm <= 1e-6 {
+                            1.0
+                        } else {
+                            let gx = dx / rx;
+                            let gy = dy / ry;
+                            let dist = (norm - 1.0) / gx.hypot(gy).max(1e-6);
+                            (0.5 - dist * s).clamp(0.0, 1.0)
+                        }
+                    }
+                }
+                ClipShape::Polygon(pts) => {
+                    // 2x2 supersampling para bordas diagonais suaves.
+                    let q = 0.25 * inv_s;
+                    let mut hits = 0u32;
+                    for &(ox, oy) in &[(-q, -q), (q, -q), (-q, q), (q, q)] {
+                        if point_in_polygon(cx + ox, cy + oy, pts) {
+                            hits += 1;
+                        }
+                    }
+                    hits as f32 * 0.25
+                }
+            };
+            buf[row + px] = mul_px(p, cov);
+        }
+    }
+}
+
+fn clip_rrect_cov(x: f32, y: f32, r: &Rect, rad: &Radii, inv_s: f32) -> f32 {
+    let corners = [
+        (
+            r.x + rad.x[0],
+            r.y + rad.y[0],
+            rad.x[0],
+            rad.y[0],
+            x < r.x + rad.x[0] && y < r.y + rad.y[0],
+        ),
+        (
+            r.x + r.w - rad.x[1],
+            r.y + rad.y[1],
+            rad.x[1],
+            rad.y[1],
+            x > r.x + r.w - rad.x[1] && y < r.y + rad.y[1],
+        ),
+        (
+            r.x + r.w - rad.x[2],
+            r.y + r.h - rad.y[2],
+            rad.x[2],
+            rad.y[2],
+            x > r.x + r.w - rad.x[2] && y > r.y + r.h - rad.y[2],
+        ),
+        (
+            r.x + rad.x[3],
+            r.y + r.h - rad.y[3],
+            rad.x[3],
+            rad.y[3],
+            x < r.x + rad.x[3] && y > r.y + r.h - rad.y[3],
+        ),
+    ];
+    for &(cx, cy, rx, ry, in_corner) in &corners {
+        if in_corner && rx > 0.0 && ry > 0.0 {
+            let dx = (x - cx) / rx;
+            let dy = (y - cy) / ry;
+            let norm = dx.hypot(dy);
+            let gx = dx / rx;
+            let gy = dy / ry;
+            let dist = (norm - 1.0) / gx.hypot(gy).max(1e-6);
+            return (0.5 - dist / inv_s).clamp(0.0, 1.0);
+        }
+    }
+    1.0
+}
+
+fn point_in_polygon(x: f32, y: f32, pts: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let n = pts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = pts[i];
+        let (xj, yj) = pts[j];
+        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
 /// `mask-image`: multiplica o buffer da camada (pré-multiplicado, espaço
 /// L = s·p + u) pela cobertura das camadas da máscara. Cada camada é pintada
 /// com o próprio rasterizador (degradês e imagens nos ladrilhos, recortados

@@ -520,7 +520,9 @@ pub(crate) struct StaticScope {
 
 /// Função ainda não necessariamente compilada.
 pub(crate) struct FuncInfo {
-    pub(crate) ast: Rc<ast::Function>,
+    /// AST da função; liberada (`None`) assim que compilada para bytecode.
+    pub(crate) ast: RefCell<Option<Rc<ast::Function>>>,
+    pub(crate) flags: ast::FnFlags,
     pub(crate) script: Rc<ScriptInfo>,
     pub(crate) scope: Option<Rc<StaticScope>>,
     pub(crate) name: Atom,

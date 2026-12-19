@@ -376,6 +376,7 @@ mod tests {
         let mut images = Images::new();
         for k in ["a", "b", "c"] {
             let pic = Picture {
+                svg_meet: false,
                 image: Arc::new(Image::from_rgba8(10, 10, &vec![1u8; 400])),
                 width: 10.0,
                 height: 10.0,
@@ -413,6 +414,7 @@ mod tests {
         let mut store = ImageStore::new(IMAGE_LRU_BUDGET);
         let mut images = Images::new();
         let pic = Picture {
+            svg_meet: false,
             image: Arc::new(Image::from_rgba8(8, 8, &vec![2u8; 256])),
             width: 8.0,
             height: 8.0,
@@ -433,6 +435,7 @@ mod tests {
         images.insert(
             "__canvas:1".into(),
             Picture {
+                svg_meet: false,
                 image: Arc::new(Image::from_rgba8(2, 2, &[3u8; 16])),
                 width: 2.0,
                 height: 2.0,

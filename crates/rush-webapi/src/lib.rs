@@ -564,6 +564,7 @@ impl WebRuntime {
         let epoch = page.doc.epoch();
         let s = self.st_mut();
         s.boxes = Some((epoch, boxes));
+        s.sync_layout_sheets_gen = s.sheets_gen;
         s.after_layout_pending = true;
         s.doc_height = doc_height;
         s.canvas_dirty = false;
@@ -578,6 +579,16 @@ impl WebRuntime {
             .boxes
             .as_ref()
             .is_some_and(|(e, _)| *e == page.doc.epoch())
+    }
+
+    /// O embutidor aplicou as mudanças do documento sem mexer no layout
+    /// (só opacidade, transformação, cores): as caixas que ele deu por
+    /// [`WebRuntime::set_boxes`] seguem valendo para o documento atual.
+    pub fn boxes_unchanged(&mut self, page: &Page) {
+        let epoch = page.doc.epoch();
+        if let Some((e, _)) = self.st_mut().boxes.as_mut() {
+            *e = epoch;
+        }
     }
 
     /// Algum script usou geometria (`getBoundingClientRect`, observadores):
@@ -660,6 +671,7 @@ impl WebRuntime {
         {
             let s = self.st_mut();
             s.boxes = Some((epoch, boxes));
+            s.sync_layout_sheets_gen = s.sheets_gen;
             s.doc_height = tree.height;
             s.canvas_dirty = false;
             s.rendered_epoch = epoch;
@@ -1327,6 +1339,18 @@ impl WebRuntime {
         std::mem::take(&mut self.st_mut().media_cmds)
     }
 
+    /// Pedido pendente de tela cheia (`requestFullscreen` / `exitFullscreen`).
+    pub fn take_fullscreen_request(&mut self) -> Option<bool> {
+        self.st_mut().fullscreen_req.take()
+    }
+
+    /// Tenta navegar no histórico SPA (`history.go(delta)` -> `popstate`).
+    /// Devolve `true` se a entrada existia na sessão SPA da página.
+    pub fn history_go(&mut self, page: &mut Page, delta: i32) -> bool {
+        let code = format!("typeof __rushHistoryGo==='function'&&__rushHistoryGo({delta})");
+        self.eval(page, &code).ok().is_some_and(|v| v == "true")
+    }
+
     /// Encerra os players externos antes de trocar de pÃ¡gina: sem isto as
     /// threads de Ã¡udio/vÃ­deo sobrevivem Ã  navegaÃ§Ã£o.
     pub fn dispose_all_media(&mut self) {
@@ -1813,6 +1837,8 @@ fn run_task(rt: &mut Runtime, task: Task) {
         }
         Task::ModuleCheck(i, url) => modules::check(rt, i, &url),
         Task::Module(i) => modules::evaluate(rt, i),
+        Task::DynImportCheck(i, url) => modules::check_dynamic(rt, i, &url),
+        Task::DynImport(i) => modules::evaluate_dynamic(rt, i),
     }
 }
 
@@ -1966,10 +1992,17 @@ fn depth_of_doc(doc: &rush_dom::Document, n: NodeId) -> usize {
 
 pub(crate) fn hit_test_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -> Option<NodeId> {
     let (_, boxes) = s.boxes.as_ref()?;
+    let styles = s.computed.as_ref().map(|(_, st)| st);
     let (sx, sy) = s.scroll;
     let mut best: Option<(NodeId, usize, bool)> = None;
     for (&n, b) in boxes {
         if n.index() >= doc.len() || !doc.is_connected(n) {
+            continue;
+        }
+        if styles
+            .and_then(|st| st.get(n))
+            .is_some_and(|cs| cs.inh().pointer_events_none)
+        {
             continue;
         }
         let (px, py) = if b.fixed { (x, y) } else { (x + sx, y + sy) };
@@ -1979,7 +2012,9 @@ pub(crate) fn hit_test_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -
         let depth = depth_of_doc(doc, n);
         let better = match best {
             None => true,
-            Some((_, d, f)) => (b.fixed && !f) || (b.fixed == f && depth > d),
+            Some((bn, d, f)) => {
+                (b.fixed && !f) || (b.fixed == f && (depth > d || (depth == d && n.0 > bn.0)))
+            }
         };
         if better {
             best = Some((n, depth, b.fixed));
@@ -1992,10 +2027,17 @@ pub(crate) fn hit_tests_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) 
     let Some((_, boxes)) = s.boxes.as_ref() else {
         return Vec::new();
     };
+    let styles = s.computed.as_ref().map(|(_, st)| st);
     let (sx, sy) = s.scroll;
     let mut hits: Vec<(NodeId, usize, bool)> = Vec::new();
     for (&n, b) in boxes {
         if n.index() >= doc.len() || !doc.is_connected(n) {
+            continue;
+        }
+        if styles
+            .and_then(|st| st.get(n))
+            .is_some_and(|cs| cs.inh().pointer_events_none)
+        {
             continue;
         }
         let (px, py) = if b.fixed { (x, y) } else { (x + sx, y + sy) };
@@ -2004,7 +2046,11 @@ pub(crate) fn hit_tests_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) 
         }
         hits.push((n, depth_of_doc(doc, n), b.fixed));
     }
-    hits.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+    hits.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.0 .0.cmp(&a.0 .0))
+    });
     hits.into_iter().map(|(n, _, _)| n).collect()
 }
 

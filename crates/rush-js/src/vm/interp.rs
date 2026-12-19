@@ -933,7 +933,7 @@ impl Runtime {
                     let info = code.funcs[i as usize].clone();
                     let f = &self.frames[fi];
                     let (env, this, nt) = (f.env, f.this, f.new_target);
-                    let home = if info.ast.flags.is_arrow {
+                    let home = if info.flags.is_arrow {
                         f.callee.and_then(|c| match &self.heap.obj(c).kind {
                             ObjKind::Function(cl) => cl.home,
                             _ => None,

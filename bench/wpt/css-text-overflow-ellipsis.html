@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: Arial, sans-serif; padding: 32px; background: #fff; color: #111; }
+  .box {
+    width: 240px;
+    padding: 10px 12px;
+    margin-bottom: 16px;
+    border: 2px solid #334155;
+    white-space: nowrap;
+    overflow: hidden;
+    font-size: 18px;
+  }
+  .ellipsis { text-overflow: ellipsis; }
+  .clip { text-overflow: clip; }
+  .narrow { width: 110px; text-overflow: ellipsis; background: #e2e8f0; }
+</style>
+</head>
+<body>
+  <div class="box ellipsis">This is a very long heading that must end with an ellipsis</div>
+  <div class="box clip">This is a very long heading that must be clipped cleanly</div>
+  <div class="box narrow">Supercalifragilisticexpialidocious</div>
+  <div class="box ellipsis">Short text</div>
+</body>
+</html>

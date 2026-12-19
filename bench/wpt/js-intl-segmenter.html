@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: monospace; font-size: 20px; padding: 32px; background: #fff; color: #111; }
+  div { margin-bottom: 10px; }
+</style>
+</head>
+<body>
+  <div id="g">g:pending</div>
+  <div id="w">w:pending</div>
+  <div id="s">s:pending</div>
+  <script>
+    try {
+      const g = new Intl.Segmenter('en', { granularity: 'grapheme' });
+      const w = new Intl.Segmenter('en', { granularity: 'word' });
+      const s = new Intl.Segmenter('en', { granularity: 'sentence' });
+      document.getElementById('g').textContent = 'g:' + Array.from(g.segment('café')).map(x => x.segment).join('|');
+      document.getElementById('w').textContent = 'w:' + Array.from(w.segment('hello world!')).filter(x => x.isWordLike).map(x => x.segment).join('|');
+      document.getElementById('s').textContent = 's:' + Array.from(s.segment('Hi. Bye!')).map(x => x.segment.trim()).join('|');
+    } catch (e) {
+      document.getElementById('g').textContent = 'ERR:' + e.message;
+    }
+  </script>
+</body>
+</html>

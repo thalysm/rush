@@ -25,8 +25,8 @@ static STEP_GAP_MS: Stat = Stat::new();
 static STATS_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// Maior quadro enviado ao renderer (o `<video>` escala para a caixa).
-const MAX_FRAME_W: u32 = 1280;
-const MAX_FRAME_H: u32 = 720;
+const MAX_FRAME_W: u32 = 1920;
+const MAX_FRAME_H: u32 = 1080;
 /// Quadros decodificados à frente do relógio.
 const VIDEO_AHEAD: usize = 4;
 /// Áudio por buffer do `waveOut` (s).
@@ -165,6 +165,7 @@ pub struct MsePlayer {
     ended: bool,
     volume: f32,
     muted: bool,
+    playback_rate: f64,
     /// Posição quando não há relógio de áudio (ou antes de o áudio sair).
     pos: f64,
     /// Relógio de parede: (instante, posição) do último ajuste.
@@ -187,6 +188,7 @@ impl MsePlayer {
             ended: false,
             volume: 1.0,
             muted: false,
+            playback_rate: 1.0,
             pos: 0.0,
             wall: None,
             last_emit: Instant::now(),
@@ -205,6 +207,15 @@ impl MsePlayer {
     /// Trata um comando; devolve `false` se não for de MSE.
     pub fn handle(&mut self, cmd: MediaCommandKind) -> bool {
         match cmd {
+            MediaCommandKind::MseOpen => {
+                self.video = None;
+                self.audio = None;
+                self.duration = f64::NAN;
+                self.stream_ended = false;
+                self.ended = false;
+                self.pos = 0.0;
+                self.wall = self.playing.then(|| (Instant::now(), 0.0));
+            }
             MediaCommandKind::MseTracks(tracks) => self.tracks(tracks),
             MediaCommandKind::MseSamples(samples) => self.samples(samples),
             MediaCommandKind::MseRemove { keys, start, end } => {
@@ -225,6 +236,24 @@ impl MsePlayer {
             MediaCommandKind::Pause => self.pause(),
             MediaCommandKind::Seek { time_secs } => self.seek(time_secs),
             MediaCommandKind::SetVolume { volume, muted } => self.set_volume(volume, muted),
+            MediaCommandKind::SetPlaybackRate(rate) => {
+                let now_pos = self.clock();
+                self.pos = now_pos;
+                self.playback_rate = rate.clamp(0.0625, 16.0);
+                self.wall = self.playing.then(|| (Instant::now(), now_pos));
+                if (self.playback_rate - 1.0).abs() > 1e-3 {
+                    if let Some(a) = self.audio.as_mut() {
+                        if let Some(o) = a.out.as_mut() {
+                            o.pause();
+                        }
+                        a.base = None;
+                    }
+                } else if self.playing {
+                    if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
+                        o.resume();
+                    }
+                }
+            }
             _ => return false,
         }
         self.emit();
@@ -326,15 +355,17 @@ impl MsePlayer {
 
     /// Posição atual da reprodução (s).
     fn clock(&mut self) -> f64 {
-        if let Some(a) = self.audio.as_mut() {
-            if let (Some(base), Some(out)) = (a.base, a.out.as_mut()) {
-                if a.rate > 0 {
-                    return base + out.played_frames() as f64 / a.rate as f64;
+        if (self.playback_rate - 1.0).abs() <= 1e-3 {
+            if let Some(a) = self.audio.as_mut() {
+                if let (Some(base), Some(out)) = (a.base, a.out.as_mut()) {
+                    if a.rate > 0 {
+                        return base + out.played_frames() as f64 / a.rate as f64;
+                    }
                 }
             }
         }
         match self.wall {
-            Some((t0, p0)) if self.playing => p0 + t0.elapsed().as_secs_f64(),
+            Some((t0, p0)) if self.playing => p0 + t0.elapsed().as_secs_f64() * self.playback_rate,
             _ => self.pos,
         }
     }

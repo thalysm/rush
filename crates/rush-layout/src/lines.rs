@@ -120,14 +120,24 @@ impl<'a> Lines<'a> {
             sp = 0.0;
         }
         let lw = self.width();
-        if wraps && self.cur.is_empty() && ww > lw && lw > 0.0 && word.chars().nth(1).is_some() {
-            // Palavra maior que a linha (URLs longas): quebra por caractere.
+        let inh = s.inh();
+        let may_split = inh.overflow_wrap != 0 || inh.word_break == 1;
+        if wraps
+            && may_split
+            && self.cur.is_empty()
+            && ww > lw + 0.01
+            && lw > 0.0
+            && word.chars().nth(1).is_some()
+        {
+            // Palavra maior que a linha com `overflow-wrap: break-word`/
+            // `anywhere` (URLs longas): quebra por caractere. Sem ele, a
+            // palavra transborda, como nos outros navegadores.
             let mut chunk = String::new();
             let mut cw = 0.0;
             let mut buf = [0u8; 4];
             for ch in word.chars() {
                 let w1 = self.m.advance(ch.encode_utf8(&mut buf), font);
-                if cw + w1 > self.width() && !chunk.is_empty() {
+                if cw + w1 > self.width() + 0.01 && !chunk.is_empty() {
                     self.place(&chunk, cw, 0.0, s, link, bg);
                     self.newline();
                     chunk.clear();

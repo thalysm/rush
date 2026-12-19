@@ -210,6 +210,7 @@ enum Hit {
     Forward,
     Reload,
     Compact,
+    Bookmark,
     Url,
     Tab(usize),
     TabClose(usize),
@@ -248,6 +249,11 @@ pub struct App {
     /// Histórico persistido (`history.jsonl`) e sugestões de autocomplete.
     history_path: Option<PathBuf>,
     history: Vec<HistoryEntry>,
+    /// Favoritos persistidos (`bookmarks.jsonl`, `Ctrl+D`).
+    bookmarks_path: Option<PathBuf>,
+    bookmarks: Vec<HistoryEntry>,
+    /// Micro-animações dos ícones da barra lateral (custo zero quando paradas).
+    ui_anim: ui::UiAnim,
     ac_items: Vec<HistoryEntry>,
     ac_sel: Option<usize>,
     /// Pilha limitada de abas fechadas (`Ctrl+Shift+T`).
@@ -346,6 +352,11 @@ impl App {
             history: crate::internal::profile_dir()
                 .map(|d| load_history(&d.join("history.jsonl")))
                 .unwrap_or_default(),
+            bookmarks_path: crate::internal::profile_dir().map(|d| d.join("bookmarks.jsonl")),
+            bookmarks: crate::internal::profile_dir()
+                .map(|d| load_history(&d.join("bookmarks.jsonl")))
+                .unwrap_or_default(),
+            ui_anim: ui::UiAnim::default(),
             ac_items: Vec::new(),
             ac_sel: None,
             closed_tabs: VecDeque::new(),
@@ -844,7 +855,16 @@ impl App {
             return;
         }
         let tab = self.tabs.active_mut();
+        let cur = tab.url().to_string();
         if let Some(u) = tab.history.back().map(str::to_owned) {
+            if rush_engine::same_origin(&u, &cur) {
+                if let Some(h) = tab.content.as_ref().and_then(|c| c.host.as_ref()) {
+                    h.send(&ToRenderer::HistoryGo(-1));
+                    self.sync_url_text();
+                    self.redraw();
+                    return;
+                }
+            }
             let id = tab.id;
             self.navigate_tab(id, u, false);
         }
@@ -855,7 +875,16 @@ impl App {
             return;
         }
         let tab = self.tabs.active_mut();
+        let cur = tab.url().to_string();
         if let Some(u) = tab.history.forward().map(str::to_owned) {
+            if rush_engine::same_origin(&u, &cur) {
+                if let Some(h) = tab.content.as_ref().and_then(|c| c.host.as_ref()) {
+                    h.send(&ToRenderer::HistoryGo(1));
+                    self.sync_url_text();
+                    self.redraw();
+                    return;
+                }
+            }
             let id = tab.id;
             self.navigate_tab(id, u, false);
         }
@@ -1302,6 +1331,15 @@ impl App {
             | ToBrowser::Pong(_)
             | ToBrowser::Captured { .. }
             | ToBrowser::MediaCommand { .. } => {}
+            ToBrowser::Fullscreen(on) => {
+                if active {
+                    if let Some(w) = &self.win {
+                        w.window.set_fullscreen(
+                            on.then_some(winit::window::Fullscreen::Borderless(None)),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1386,8 +1424,62 @@ impl App {
             self.ac_sel = None;
             return;
         }
-        self.ac_items = autocomplete_matches(&self.history, &self.url_text, 6);
+        let mut pool = self.history.clone();
+        for b in &self.bookmarks {
+            if !pool.iter().any(|e| e.url == b.url) {
+                pool.push(b.clone());
+            }
+        }
+        self.ac_items = autocomplete_matches(&pool, &self.url_text, 6);
         self.ac_sel = None;
+    }
+
+    fn is_bookmarked(&self, url: &str) -> bool {
+        !url.is_empty() && !url.starts_with("about:") && self.bookmarks.iter().any(|b| b.url == url)
+    }
+
+    fn toggle_bookmark(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let url = self.tabs.active().url().to_string();
+        let title = self.tabs.active().title.clone();
+        if url.is_empty() || url.starts_with("about:") {
+            return;
+        }
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
+            self.bookmarks.remove(pos);
+        } else {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            self.bookmarks.push(HistoryEntry { url, title, ts });
+        }
+        self.ui_anim.trigger_star_pop();
+        if let Some(path) = &self.bookmarks_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut body = String::new();
+            for b in &self.bookmarks {
+                body.push_str(&encode_history_line(b));
+                body.push('\n');
+            }
+            let _ = std::fs::write(path, body);
+        }
+        self.redraw();
+    }
+
+    fn icon_hover(&self) -> ui::IconHover {
+        match self.hover {
+            Hit::Back => ui::IconHover::Back,
+            Hit::Forward => ui::IconHover::Forward,
+            Hit::Reload => ui::IconHover::Reload,
+            Hit::Compact => ui::IconHover::Compact,
+            Hit::NewTab => ui::IconHover::NewTab,
+            Hit::Bookmark => ui::IconHover::Bookmark,
+            _ => ui::IconHover::None,
+        }
     }
 
     fn record_history(&mut self, url: &str, title: &str) {
@@ -1589,6 +1681,13 @@ impl App {
         let g = self.geom();
         if let Some(panel) = g.panel {
             if panel.contains(x, y) {
+                if !self.url_focus
+                    && !self.tabs.is_empty()
+                    && !self.tabs.active().url().starts_with("about:")
+                    && g.bookmark.contains(x, y)
+                {
+                    return Hit::Bookmark;
+                }
                 for (r, h) in [
                     (g.back, Hit::Back),
                     (g.forward, Hit::Forward),
@@ -1885,9 +1984,11 @@ impl App {
                 if !self.tabs.is_empty() && self.tabs.active().loading {
                     self.stop_loading();
                 } else {
+                    self.ui_anim.trigger_reload_spin();
                     self.reload();
                 }
             }
+            Hit::Bookmark => self.toggle_bookmark(),
             Hit::CrashReload => self.reload(),
             Hit::Compact => {
                 self.compact = !self.compact;
@@ -2004,7 +2105,11 @@ impl App {
                         let i = self.tabs.active_index();
                         return self.close_tab(i);
                     }
-                    "r" => return self.reload(),
+                    "r" => {
+                        self.ui_anim.trigger_reload_spin();
+                        return self.reload();
+                    }
+                    "d" => return self.toggle_bookmark(),
                     "b" => {
                         self.compact = !self.compact;
                         self.peek = false;
@@ -2098,10 +2203,22 @@ impl App {
         let card = card_px(g.card, s);
         let size = (card.w.max(1.0) as u32, card.h.max(1.0) as u32);
         if size != self.page_size {
-            // Cartão mudou de tamanho: o renderer manda um quadro novo.
-            self.page_px = vec![0; size.0 as usize * size.1 as usize];
+            // Cartão mudou de tamanho: preserva o conteúdo anterior no canto
+            // superior esquerdo enquanto o renderer rasteriza o quadro novo
+            // (evita piscar tela branca ao redimensionar a janela).
+            let (ow, oh) = self.page_size;
+            let mut next = vec![0xffff_ffffu32; size.0 as usize * size.1 as usize];
+            if self.page_valid && ow > 0 && oh > 0 {
+                let cw = ow.min(size.0) as usize;
+                let ch = oh.min(size.1) as usize;
+                for y in 0..ch {
+                    let src = y * ow as usize;
+                    let dst = y * size.0 as usize;
+                    next[dst..dst + cw].copy_from_slice(&self.page_px[src..src + cw]);
+                }
+            }
+            self.page_px = next;
             self.page_size = size;
-            self.page_valid = false;
             self.full = true;
         }
         self.sync_visibility();
@@ -2430,18 +2547,38 @@ impl App {
                 p.c.draw_image(logo, dst, dst, &Radii::default(), 1.0);
             }
         }
-        hover_bg(p, g.back, self.hover == Hit::Back && can_back);
-        ui::icon_back(p, g.back, if can_back { th.text } else { off });
-        hover_bg(p, g.forward, self.hover == Hit::Forward && can_fwd);
-        ui::icon_forward(p, g.forward, if can_fwd { th.text } else { off });
-        hover_bg(p, g.reload, self.hover == Hit::Reload);
+        ui::anim_hover_bg(p, g.back, if can_back { self.ui_anim.back } else { 0.0 });
+        ui::icon_back(
+            p,
+            g.back,
+            if can_back { th.text } else { off },
+            if can_back { self.ui_anim.back } else { 0.0 },
+        );
+        ui::anim_hover_bg(
+            p,
+            g.forward,
+            if can_fwd { self.ui_anim.forward } else { 0.0 },
+        );
+        ui::icon_forward(
+            p,
+            g.forward,
+            if can_fwd { th.text } else { off },
+            if can_fwd { self.ui_anim.forward } else { 0.0 },
+        );
+        ui::anim_hover_bg(p, g.reload, self.ui_anim.reload);
         if loading {
-            ui::icon_stop(p, g.reload, th.text);
+            ui::icon_stop(p, g.reload, th.text, self.ui_anim.load_phase);
         } else {
-            ui::icon_reload(p, g.reload, th.text);
+            ui::icon_reload(
+                p,
+                g.reload,
+                th.text,
+                self.ui_anim.reload_spin,
+                self.ui_anim.reload,
+            );
         }
-        hover_bg(p, g.compact, self.hover == Hit::Compact);
-        ui::icon_sidebar(p, g.compact, th.dim);
+        ui::anim_hover_bg(p, g.compact, self.ui_anim.compact);
+        ui::icon_sidebar(p, g.compact, th.dim, self.compact, self.ui_anim.compact);
 
         // Campo de endereço.
         let url = g.url;
@@ -2504,43 +2641,47 @@ impl App {
             let color = if t.url() == HOME { th.dim } else { th.text };
             let mut x = url.x + pad;
             if t.url().starts_with("https://") {
-                // Cadeado discreto para conexões HTTPS.
-                let (lx, ly) = (x + 1.0, url.y + url.h / 2.0);
-                p.rrect(Rect::new(lx, ly - 1.0, 8.0, 6.5), 1.5, th.dim);
-                p.polyline(
-                    &[
-                        (lx + 1.8, ly - 1.0),
-                        (lx + 1.8, ly - 3.5),
-                        (lx + 4.0, ly - 5.2),
-                        (lx + 6.2, ly - 3.5),
-                        (lx + 6.2, ly - 1.0),
-                    ],
-                    1.2,
-                    th.dim,
+                ui::icon_lock(
+                    p,
+                    x + 1.0,
+                    url.y + url.h / 2.0,
+                    Color::hex(0x6dd5a0).with_alpha(195),
                 );
                 x += 16.0;
             }
+            let show_star = !t.url().starts_with("about:");
+            let star_w = if show_star { 26.0 } else { 0.0 };
             let zoom = self.active_zoom();
             let zoom_badge =
                 ((zoom - 1.0).abs() > 0.01).then(|| format!("{}%", (zoom * 100.0).round() as u32));
             let badge_w = zoom_badge
                 .as_ref()
                 .map_or(0.0, |b| p.measure(b, FontSpec::new(11.0)) + 16.0);
-            let text = p.ellipsize(&shown, f, (url.right() - pad - x - badge_w).max(20.0));
+            let text = p.ellipsize(
+                &shown,
+                f,
+                (url.right() - pad - x - badge_w - star_w).max(20.0),
+            );
             p.text_in(url, x, &text, f, color);
             if let Some(zb) = zoom_badge {
                 let zf = FontSpec::new(11.0);
                 let bw = p.measure(&zb, zf) + 10.0;
-                let br = Rect::new(url.right() - pad - bw + 4.0, url.y + 9.0, bw, 20.0);
+                let br = Rect::new(url.right() - pad - bw - star_w + 4.0, url.y + 9.0, bw, 20.0);
                 p.rrect(br, 6.0, th.active);
                 p.text_in(br, br.x + 5.0, &zb, zf, th.text);
             }
-            if loading {
-                p.rrect(
-                    Rect::new(url.x + 10.0, url.bottom() - 3.0, url.w * 0.35, 2.0),
-                    1.0,
-                    th.accent,
+            if show_star {
+                ui::anim_hover_bg(p, g.bookmark, self.ui_anim.bookmark);
+                ui::icon_star(
+                    p,
+                    g.bookmark,
+                    self.is_bookmarked(t.url()),
+                    self.ui_anim.bookmark,
+                    self.ui_anim.star_pop,
                 );
+            }
+            if loading {
+                ui::draw_loading_bar(p, url, self.ui_anim.load_phase, th.accent);
             }
         }
 
@@ -2587,16 +2728,27 @@ impl App {
                 ui::icon_close(p, cr, 3.8, th.dim);
             }
         }
-        if self.hover == Hit::NewTab {
-            p.rrect(g.new_tab, 9.0, th.hover);
+        if self.ui_anim.new_tab > 0.01 {
+            p.rrect(
+                g.new_tab,
+                9.0,
+                Color::rgba(255, 255, 255, (self.ui_anim.new_tab * 16.0).round() as u8),
+            );
         }
         ui::icon_plus(
             p,
             g.new_tab.x + 18.0,
             g.new_tab.y + g.new_tab.h / 2.0,
             th.dim,
+            self.ui_anim.new_tab,
         );
-        p.text_in(g.new_tab, g.new_tab.x + 34.0, "Nova aba", tf, th.dim);
+        p.text_in(
+            g.new_tab,
+            g.new_tab.x + 34.0,
+            "Nova aba",
+            tf,
+            ui::lerp_color(th.dim, th.text, self.ui_anim.new_tab * 0.7),
+        );
 
         // Rodapé com diagnóstico (medir é parte do projeto).
         if let Some(c) = tab.and_then(|t| t.content.as_ref()) {
@@ -2657,12 +2809,6 @@ fn crash_button(card: Rect) -> Rect {
         120.0,
         34.0,
     )
-}
-
-fn hover_bg(p: &mut Painter, r: Rect, on: bool) {
-    if on {
-        p.rrect(r, 8.0, THEME.hover);
-    }
 }
 
 /// `KeyboardEvent.key` de uma tecla do winit.
@@ -2752,8 +2898,21 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        // Tudo que anima roda nos renderers: a janela só acorda com eventos.
-        el.set_control_flow(ControlFlow::Wait);
+        let hover = self.icon_hover();
+        let loading = !self.tabs.is_empty() && self.tabs.active().loading;
+        if self.ui_anim.needs_frame(hover, loading) {
+            if self.ui_anim.tick(hover, loading) {
+                self.full = true;
+                if let Some(w) = &self.win {
+                    w.window.request_redraw();
+                }
+            }
+            el.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(16),
+            ));
+        } else {
+            el.set_control_flow(ControlFlow::Wait);
+        }
     }
 
     fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {

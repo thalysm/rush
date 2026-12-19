@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: monospace; font-size: 20px; padding: 32px; background: #fff; color: #111; }
+</style>
+</head>
+<body>
+  <div id="out">pending</div>
+  <script>
+    const log = [];
+    const p = import('data:text/javascript,export const answer = 42;');
+    log.push('after-call');
+    p.then(m => {
+      log.push('resolved:' + m.answer);
+      document.getElementById('out').textContent = log.join(' -> ');
+    }).catch(e => {
+      document.getElementById('out').textContent = 'ERR:' + e;
+    });
+  </script>
+</body>
+</html>

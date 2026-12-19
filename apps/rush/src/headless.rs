@@ -157,7 +157,9 @@ pub fn split_flag(args: &[String], name: &str) -> (Vec<String>, Option<String>) 
 }
 
 pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Result<String, String> {
-    let (mut args, at_ms) = split_flag(args, "--at-ms");
+    let (args, at_ms) = split_flag(args, "--at-ms");
+    let viewport_only = args.iter().any(|a| a == "--viewport");
+    let mut args: Vec<String> = args.into_iter().filter(|a| a != "--viewport").collect();
     let js = crate::js::ShotOptions::take(&mut args);
     let at_ms: Option<f64> = match at_ms {
         Some(v) => Some(v.parse().map_err(|_| format!("--at-ms inválido: {v}"))?),
@@ -196,7 +198,11 @@ pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resu
     };
     let layout_ms = t1.elapsed().as_millis();
 
-    let h = (tree.height.ceil() as u32).clamp(vh, MAX_H);
+    let h = if viewport_only {
+        vh
+    } else {
+        (tree.height.ceil() as u32).clamp(vh, MAX_H)
+    };
     let mut px = vec![0u32; (w * h) as usize];
     {
         let mut c = Canvas::new(&mut px, w, h);

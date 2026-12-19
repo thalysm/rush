@@ -892,6 +892,7 @@ fn video_frame_image_is_painted_under_controls() {
     images.insert(
         format!("__video:{}", node.0).into_boxed_str(),
         Picture {
+            svg_meet: false,
             image: std::sync::Arc::new(rush_gfx::Image {
                 width: 4,
                 height: 2,
@@ -1044,4 +1045,61 @@ fn grid_minmax_track_grows_up_to_its_limit() {
     let (a, b) = (r(Color::rgb(255, 0, 0)), r(Color::rgb(0, 0, 255)));
     assert_eq!((a.x, a.w), (0.0, 450.0), "{a:?}");
     assert_eq!((b.x, b.w), (450.0, 150.0), "{b:?}");
+}
+
+#[test]
+fn incremental_layout_cache_reuses_unchanged_subtrees() {
+    let html = "<div id=a style='height:40px;background:red'>one</div>\
+                <div id=b style='height:60px;background:blue'>two</div>";
+    let doc = rush_html::parse(html);
+    let ctx = StyleContext {
+        viewport_w: 400.0,
+        viewport_h: 300.0,
+        dark: false,
+    };
+    let styles = compute_styles(&doc, &[], &ctx);
+    let images = Images::new();
+    let scrolls = HashMap::new();
+    let mut cache = LayoutCache::new();
+
+    let t1 = layout_with_cache(
+        &doc,
+        &styles,
+        400.0,
+        300.0,
+        &Fixed,
+        &images,
+        None,
+        [0.0, 0.0],
+        &scrolls,
+        Some(&mut cache),
+    );
+    assert!(cache.cached_blocks() >= 2, "expected cached blocks");
+
+    // Invalida apenas #a e verifica que #b permanece no cache e o resultado bate.
+    let find_id = |id: &str| {
+        doc.descendants(NodeId::ROOT)
+            .find(|&n| doc.element(n).and_then(|e| e.attr("id")) == Some(id))
+            .unwrap()
+    };
+    let node_a = find_id("a");
+    let node_b = find_id("b");
+    cache.invalidate_node(&doc, node_a);
+    assert!(cache.blocks.contains_key(&node_b));
+    assert!(!cache.blocks.contains_key(&node_a));
+
+    let t2 = layout_with_cache(
+        &doc,
+        &styles,
+        400.0,
+        300.0,
+        &Fixed,
+        &images,
+        None,
+        [0.0, 0.0],
+        &scrolls,
+        Some(&mut cache),
+    );
+    assert_eq!(t1.height, t2.height);
+    assert_eq!(t1.items.len(), t2.items.len());
 }

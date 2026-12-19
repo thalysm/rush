@@ -172,6 +172,18 @@ fn rebuild(s: &mut State) {
     let base = s.base_url();
     for n in s.doc.descendants(NodeId::ROOT) {
         let Some(e) = s.doc.element(n) else { continue };
+        let mut in_noscript = false;
+        let mut cur = s.doc.parent(n);
+        while let Some(p) = cur {
+            if s.doc.is_tag(p, "noscript") {
+                in_noscript = true;
+                break;
+            }
+            cur = s.doc.parent(p);
+        }
+        if in_noscript {
+            continue;
+        }
         match &*e.tag {
             "style" => {
                 if !media_ok(e.attr("media")) {

@@ -115,7 +115,7 @@ impl Runtime {
                 let ctor = c.ctor;
                 let realm = c.realm;
                 let (athis, ant) = (c.this_val(), c.new_target());
-                let flags = info.ast.flags;
+                let flags = info.flags;
                 match new_target {
                     Some(_) if ctor == CtorKind::None => {
                         let n = self.fn_display_name(fo);
@@ -374,6 +374,8 @@ impl Runtime {
         match crate::compiler::compile_function(&mut self.heap, info) {
             Ok(c) => {
                 *info.code.borrow_mut() = Some(c.clone());
+                // Libera a AST da função assim que o bytecode está pronto.
+                *info.ast.borrow_mut() = None;
                 Ok(c)
             }
             Err(e) => {
@@ -437,7 +439,7 @@ impl Runtime {
         new_target: Value,
         home: Option<ObjRef>,
     ) -> ObjRef {
-        let fl = info.ast.flags;
+        let fl = info.flags;
         let ctor = if fl.is_arrow
             || fl.is_method
             || fl.is_getter

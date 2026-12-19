@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; padding: 32px; font-family: Arial, sans-serif; background: #fff; }
+  .stage { position: relative; width: 320px; height: 180px; }
+  #under { position: absolute; inset: 0; background: #22c55e; color: #fff; padding: 16px; font-size: 20px; }
+  #overlay { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.15); pointer-events: none; }
+  #status { margin-top: 16px; font-size: 18px; font-weight: bold; }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div id="under">Underneath target</div>
+    <div id="overlay"></div>
+  </div>
+  <div id="status">pending</div>
+  <script>
+    const el = document.elementFromPoint ? document.elementFromPoint(80, 80) : null;
+    document.getElementById('status').textContent = el ? ('hit:' + el.id) : 'no-api';
+  </script>
+</body>
+</html>

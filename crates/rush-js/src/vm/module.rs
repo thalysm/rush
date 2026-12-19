@@ -22,6 +22,13 @@ use super::{Frame, JsError, JsResult, Runtime, MAX_FRAMES};
 /// `(url final, fonte)`. A url final identifica o módulo (sem repetição).
 pub type ModuleLoader = Box<dyn FnMut(&str, &str) -> Result<(String, String), String>>;
 
+/// Carregador assíncrono para `import()` dinâmico: `(spec, referrer, promise)` →
+/// `Ok(Some((url, src)))` se já disponível, `Ok(None)` se a busca segue em
+/// segundo plano (o embutidor chamará [`Runtime::finish_dynamic_import`]),
+/// ou `Err(msg)`.
+pub type AsyncModuleLoader =
+    Box<dyn FnMut(&str, &str, super::Root) -> Result<Option<(String, String)>, String>>;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Status {
     New,
@@ -60,6 +67,7 @@ pub(crate) struct Modules {
     list: Vec<Record>,
     by_url: HashMap<Rc<str>, u32>,
     loader: Option<ModuleLoader>,
+    async_loader: Option<AsyncModuleLoader>,
 }
 
 impl Modules {
@@ -131,6 +139,32 @@ fn import_fulfilled(rt: &mut Runtime, _: Value, _: &[Value]) -> Result<Value, Va
     Ok(rt.module_namespace(id))
 }
 
+/// Callback de `finish_dynamic_import`: resolve a promise `cap` com o namespace do módulo.
+/// Dados: array `[cap, id]`.
+fn import_pipe_ok(rt: &mut Runtime, _: Value, _: &[Value]) -> Result<Value, Value> {
+    let Value::Object(d) = rt.callee_data() else {
+        return Ok(Value::Undefined);
+    };
+    let el = rt.heap.obj(d).elements();
+    let (Some(Value::Object(cap)), Some(Value::Number(id))) = (el.get(0), el.get(1)) else {
+        return Ok(Value::Undefined);
+    };
+    let ns = rt.module_namespace(id as u32);
+    rt.resolve_promise(cap, ns);
+    Ok(Value::Undefined)
+}
+
+/// Callback de `finish_dynamic_import`: rejeita a promise `cap` com o erro da avaliação.
+/// Dados: `cap`.
+fn import_pipe_err(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let Value::Object(cap) = rt.callee_data() else {
+        return Ok(Value::Undefined);
+    };
+    let e = args.first().copied().unwrap_or(Value::Undefined);
+    rt.reject_promise(cap, e);
+    Ok(Value::Undefined)
+}
+
 /// Continuação da avaliação depois do `await` de topo de um módulo.
 /// Dados: array `[cap, i, ids...]`.
 fn eval_continue(rt: &mut Runtime, _: Value, _: &[Value]) -> Result<Value, Value> {
@@ -178,6 +212,67 @@ impl Runtime {
         f: impl FnMut(&str, &str) -> Result<(String, String), String> + 'static,
     ) {
         self.modules.loader = Some(Box::new(f));
+    }
+
+    /// Define o carregador assíncrono de `import()` (ver [`AsyncModuleLoader`]).
+    pub fn set_async_module_loader(
+        &mut self,
+        f: impl FnMut(&str, &str, super::Root) -> Result<Option<(String, String)>, String> + 'static,
+    ) {
+        self.modules.async_loader = Some(Box::new(f));
+    }
+
+    /// Conclui um `import()` pendente iniciado por [`Self::set_async_module_loader`].
+    pub fn finish_dynamic_import(
+        &mut self,
+        promise: super::Root,
+        result: Result<(String, String), String>,
+    ) {
+        let cap_val = self.rooted(promise);
+        self.unroot(promise);
+        let Value::Object(cap) = cap_val else {
+            return;
+        };
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(Value::Object(cap));
+        self.complete_dynamic_import_into(cap, result);
+        self.temp_roots.truncate(mark);
+        let _ = self.finish_outer(Ok(Value::Undefined));
+    }
+
+    fn complete_dynamic_import_into(
+        &mut self,
+        cap: ObjRef,
+        result: Result<(String, String), String>,
+    ) {
+        let r: JsResult<u32> = (|| {
+            let (url, src) =
+                result.map_err(|m| self.type_error(&format!("Failed to load module: {m}")))?;
+            let id = match self.modules.by_url.get(url.as_str()) {
+                Some(&id) => id,
+                None => self.load_module(&url, Some(&src))?,
+            };
+            self.link_module(id)?;
+            Ok(id)
+        })();
+        match r {
+            Ok(id) => {
+                let p = self.evaluate_module(id);
+                let mark = self.temp_roots.len();
+                self.temp_roots.push(Value::Object(p));
+                let data = self.alloc_array(vec![Value::Object(cap), Value::Number(id as f64)]);
+                self.temp_roots.push(Value::Object(data));
+                let ok_fn = self.make_native("", import_pipe_ok, 1, false, Value::Object(data));
+                self.temp_roots.push(Value::Object(ok_fn));
+                let err_fn = self.make_native("", import_pipe_err, 1, false, Value::Object(cap));
+                self.temp_roots.push(Value::Object(err_fn));
+                self.then_internal(p, Value::Object(ok_fn), Value::Object(err_fn));
+                self.temp_roots.truncate(mark);
+            }
+            Err(e) => {
+                self.reject_promise(cap, e);
+            }
+        }
     }
 
     /// Carrega, liga e avalia um módulo (e as dependências, pelo
@@ -646,17 +741,62 @@ impl Runtime {
         let cap = self.new_promise();
         let mark = self.temp_roots.len();
         self.temp_roots.push(Value::Object(cap));
-        let r = (|| {
-            let s = self.to_rust(spec)?;
-            let id = match self.modules.by_url.get(s.as_str()) {
-                Some(&id) => id,
-                None => {
-                    let (url, src) = self.call_loader(&s, &referrer)?;
-                    match self.modules.by_url.get(url.as_str()) {
-                        Some(&id) => id,
-                        None => self.load_module(&url, Some(&src))?,
-                    }
+        let s = match self.to_rust(spec) {
+            Ok(s) => s,
+            Err(e) => {
+                self.reject_promise(cap, e);
+                self.temp_roots.truncate(mark);
+                return Value::Object(cap);
+            }
+        };
+        if let Some(&id) = self.modules.by_url.get(s.as_str()) {
+            let out = match self.link_module(id) {
+                Ok(()) => {
+                    let p = self.evaluate_module(id);
+                    self.temp_roots.push(Value::Object(p));
+                    let f =
+                        self.make_native("", import_fulfilled, 1, false, Value::Number(id as f64));
+                    self.temp_roots.push(Value::Object(f));
+                    Value::Object(self.then_internal(p, Value::Object(f), Value::Undefined))
                 }
+                Err(e) => {
+                    self.reject_promise(cap, e);
+                    Value::Object(cap)
+                }
+            };
+            self.temp_roots.truncate(mark);
+            return out;
+        }
+        if let Some(mut async_loader) = self.modules.async_loader.take() {
+            let root = self.root(Value::Object(cap));
+            let res = async_loader(&s, &referrer, root);
+            self.modules.async_loader = Some(async_loader);
+            match res {
+                Ok(None) => {
+                    // Em andamento assíncrono: devolve a Promise pendente sem bloquear!
+                    self.temp_roots.truncate(mark);
+                    return Value::Object(cap);
+                }
+                Ok(Some((url, src))) => {
+                    self.unroot(root);
+                    self.complete_dynamic_import_into(cap, Ok((url, src)));
+                    self.temp_roots.truncate(mark);
+                    return Value::Object(cap);
+                }
+                Err(msg) => {
+                    self.unroot(root);
+                    let err = self.type_error(&format!("Failed to load module '{s}': {msg}"));
+                    self.reject_promise(cap, err);
+                    self.temp_roots.truncate(mark);
+                    return Value::Object(cap);
+                }
+            }
+        }
+        let r = (|| {
+            let (url, src) = self.call_loader(&s, &referrer)?;
+            let id = match self.modules.by_url.get(url.as_str()) {
+                Some(&id) => id,
+                None => self.load_module(&url, Some(&src))?,
             };
             self.link_module(id)?;
             Ok(id)
@@ -719,5 +859,37 @@ mod tests {
         assert_eq!(resolve_specifier("react", "https://x.com/a.js"), "react");
         assert_eq!(resolve_specifier("./b.js", "dir/a.js"), "dir/b.js");
         assert_eq!(resolve_specifier("../b.js", "/r/dir/a.js"), "/r/b.js");
+    }
+
+    #[test]
+    fn async_dynamic_import_does_not_block() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut rt = super::Runtime::new();
+        let pending: Rc<RefCell<Option<(String, super::super::Root)>>> =
+            Rc::new(RefCell::new(None));
+        let p2 = pending.clone();
+        rt.set_async_module_loader(move |spec, _referrer, promise| {
+            *p2.borrow_mut() = Some((spec.to_string(), promise));
+            Ok(None)
+        });
+        rt.eval_script(
+            "var log = []; \
+             import('./lazy.js').then(m => { log.push('got:' + m.val); }); \
+             log.push('sync');",
+            "test.js",
+        )
+        .unwrap();
+        // Código síncrono já rodou sem esperar o módulo chegar.
+        let before = rt.eval_script("log.join(',')", "test.js").unwrap();
+        assert_eq!(rt.to_rust(before).unwrap(), "sync");
+
+        // Agora o módulo chega e resolve a Promise pendente.
+        let (url, promise) = pending.borrow_mut().take().expect("pending import");
+        rt.finish_dynamic_import(promise, Ok((url, "export const val = 99;".into())));
+
+        let after = rt.eval_script("log.join(',')", "test.js").unwrap();
+        assert_eq!(rt.to_rust(after).unwrap(), "sync,got:99");
     }
 }

@@ -64,6 +64,8 @@ pub enum MediaCmd {
     MseDuration(f64),
     /// `endOfStream()` (`true`) ou reabertura (`false`).
     MseEnd(bool),
+    /// Velocidade de reprodução (`playbackRate`).
+    SetPlaybackRate(f64),
 }
 
 /// Faixa de um `SourceBuffer` (do segmento de inicialização).
@@ -220,6 +222,10 @@ pub(crate) enum Task {
     ModuleCheck(usize, String),
     /// O módulo `usize` pode ser avaliado (ou falhou).
     Module(usize),
+    /// Chegou uma dependência (URL) de um `import()` dinâmico.
+    DynImportCheck(usize, String),
+    /// Um `import()` dinâmico pode ser resolvido/rejeitado.
+    DynImport(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,6 +488,7 @@ pub(crate) struct State {
     /// Quantos scripts vieram do parser (os primeiros de `scripts`).
     pub parser_script_count: usize,
     pub module_jobs: Vec<crate::modules::ModuleJob>,
+    pub dyn_imports: Vec<crate::modules::DynamicImportJob>,
     pub modules_pending: usize,
     pub module_defer_block: bool,
 
@@ -489,6 +496,10 @@ pub(crate) struct State {
     pub id_index: Option<(u64, HashMap<String, NodeId>)>,
     /// Caixas do último layout (por nó) e a época do documento delas.
     pub boxes: Option<(u64, HashMap<NodeId, BoxRect>)>,
+    /// Geração das folhas usada na última atualização de `boxes`.
+    pub(crate) sync_layout_sheets_gen: u64,
+    /// Instante do último layout síncrono disparado por leitura de geometria.
+    pub(crate) last_sync_layout: Option<Instant>,
     /// Caixas novas vindas do embutidor (`set_boxes`): os observadores de
     /// geometria rodam na próxima vez que o runtime entrar.
     pub(crate) after_layout_pending: bool,
@@ -513,6 +524,7 @@ pub(crate) struct State {
     pub media: HashMap<NodeId, MediaElementState>,
     /// Comandos pendentes para o motor de mídia externo (`NodeId.0, MediaCmd`).
     pub media_cmds: Vec<(u32, MediaCmd)>,
+    pub fullscreen_req: Option<bool>,
     /// URL de objeto → callback do `MediaSource` (MSE).
     pub mse_urls: HashMap<String, Root>,
     /// Callbacks de `MediaSource` com `Task::Notify` na fila (um por aviso):
@@ -641,11 +653,14 @@ impl State {
             async_counted: std::collections::HashSet::new(),
             parser_script_count: 0,
             module_jobs: Vec::new(),
+            dyn_imports: Vec::new(),
             modules_pending: 0,
             module_defer_block: true,
             selector_cache: HashMap::new(),
             id_index: None,
             boxes: None,
+            sync_layout_sheets_gen: u64::MAX,
+            last_sync_layout: None,
             after_layout_pending: false,
             doc_height: 0.0,
             focused: None,
@@ -659,6 +674,7 @@ impl State {
             active_media_scrub: None,
             media: HashMap::new(),
             media_cmds: Vec::new(),
+            fullscreen_req: None,
             mse_urls: HashMap::new(),
             mse_pending: Vec::new(),
             source_buffers: HashMap::new(),

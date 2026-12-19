@@ -1007,6 +1007,9 @@ fn hit(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let y = num_arg(rt, args, 1)? as f32;
     let id = with(|s| {
         s.geometry_used = true;
+        if s.computed.is_none() {
+            crate::computed::ensure_styles(s);
+        }
         crate::hit_test_in(s, &s.doc, x, y)
     });
     Ok(crate::wrap::wrap_opt(rt, id))
@@ -1017,6 +1020,9 @@ fn hits(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let y = num_arg(rt, args, 1)? as f32;
     let ids = with(|s| {
         s.geometry_used = true;
+        if s.computed.is_none() {
+            crate::computed::ensure_styles(s);
+        }
         crate::hit_tests_in(s, &s.doc, x, y)
     });
     let vals: Vec<Value> = ids
@@ -1211,6 +1217,14 @@ fn get_selection_text(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(rt.new_string(&text))
 }
 
+fn set_fullscreen_js(_rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let on = matches!(args.first().copied(), Some(Value::Bool(true)));
+    with(|s| {
+        s.fullscreen_req = Some(on);
+    });
+    Ok(Value::Undefined)
+}
+
 fn clear_selection(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     with(|s| {
         if !s.selection_text.is_empty() {
@@ -1298,6 +1312,8 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("postMessageChild", post_message_child, 2),
         ("pickFile", crate::dom::pick_file, 1),
         ("mediaPlay", crate::dom::media_play_js, 1),
+        ("mediaSetRate", crate::dom::media_set_rate_js, 2),
+        ("setFullscreen", set_fullscreen_js, 1),
         ("getSelectionText", get_selection_text, 0),
         ("clearSelection", clear_selection, 0),
     ] {

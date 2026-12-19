@@ -79,6 +79,8 @@ pub enum Pseudo {
     Required(bool),
     /// `:read-only` / `:read-write` (o booleano é "só leitura").
     ReadOnly(bool),
+    /// `:popover-open`: popover aberto por `showPopover()`.
+    PopoverOpen,
     /// Sempre casa (`:defined`, `:scope` fora de `:has`).
     Always,
     /// Estados dinâmicos ainda não suportados: nunca casa.
@@ -432,6 +434,7 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "optional" => Pseudo::Required(false),
         "read-only" => Pseudo::ReadOnly(true),
         "read-write" => Pseudo::ReadOnly(false),
+        "popover-open" => Pseudo::PopoverOpen,
         "defined" | "scope" => Pseudo::Always,
         "only-of-type" => Pseudo::Nth(Box::new(Nth {
             a: 0,

@@ -1180,6 +1180,7 @@ pub(crate) fn picture_from_bytes_scaled(
         return None;
     }
     Some(Picture {
+        svg_meet: false,
         image: Arc::new(img.downscale(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)),
         width: w,
         height: h,
@@ -1223,7 +1224,13 @@ fn svg_picture(text: &str) -> Option<Picture> {
         (h * k).ceil().max(1.0) as u32,
         Color::BLACK,
     );
+    let meet = vb.len() == 4
+        && !e
+            .attr("preserveAspectRatio")
+            .or_else(|| e.attr("preserveaspectratio"))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
     Some(Picture {
+        svg_meet: meet,
         image: Arc::new(img),
         width: w,
         height: h,
@@ -1393,6 +1400,19 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
     let mut sources = Vec::new();
     for n in doc.descendants(NodeId::ROOT) {
         let Some(e) = doc.element(n) else { continue };
+        // Folhas dentro de `<noscript>` só valem sem JS (evita `body{opacity:0}` em accounts.google.com).
+        let mut in_noscript = false;
+        let mut cur = doc.parent(n);
+        while let Some(p) = cur {
+            if doc.is_tag(p, "noscript") {
+                in_noscript = true;
+                break;
+            }
+            cur = doc.parent(p);
+        }
+        if in_noscript {
+            continue;
+        }
         let media_ok = e.attr("media").map_or(true, |m| {
             let m = m.to_ascii_lowercase();
             !(m.contains("print") || m.contains("speech"))

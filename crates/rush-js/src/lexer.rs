@@ -6,7 +6,7 @@
 //! a continuação de um template (`}` dentro de `${...}`) e o `>` não precisa
 //! de tratamento (não há genéricos em JS).
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 /// Nome interno compartilhado (identificadores e chaves de propriedade).
@@ -164,22 +164,35 @@ impl std::hash::Hasher for FastHasher {
 
 pub type FastBuild = std::hash::BuildHasherDefault<FastHasher>;
 
-/// Tabela de nomes: cada identificador distinto é alocado uma vez.
+/// Tabela de nomes: cada identificador distinto é alocado uma única vez.
 #[derive(Default)]
 pub struct Interner {
-    map: HashMap<Box<str>, Atom, FastBuild>,
+    set: HashSet<Atom, FastBuild>,
 }
 
 impl Interner {
+    #[inline]
     pub fn intern(&mut self, s: &str) -> Atom {
-        if let Some(a) = self.map.get(s) {
+        if let Some(a) = self.set.get(s) {
             return a.clone();
         }
         let a: Atom = Rc::from(s);
-        self.map.insert(s.into(), a.clone());
+        self.set.insert(a.clone());
         a
     }
 }
+
+/// Tabela ASCII para continuação de identificador (`[A-Za-z0-9$_]`).
+const ID_PART_ASCII: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        let c = i as u8;
+        t[i] = c.is_ascii_alphanumeric() || c == b'$' || c == b'_';
+        i += 1;
+    }
+    t
+};
 
 pub struct Lexer<'s> {
     src: &'s str,
@@ -525,14 +538,13 @@ impl<'s> Lexer<'s> {
 
     fn ident(&mut self) -> LResult<Tok> {
         let start = self.pos;
-        // Caminho rápido: só ASCII, sem escapes.
-        while let Some(&c) = self.b.get(self.pos) {
-            if c.is_ascii_alphanumeric() || c == b'$' || c == b'_' {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        let b = self.b;
+        let mut pos = start;
+        // Caminho rápido: tabela 256 bytes para ASCII sem escapes.
+        while pos < b.len() && ID_PART_ASCII[b[pos] as usize] {
+            pos += 1;
         }
+        self.pos = pos;
         let c = self.peek_byte();
         if c != b'\\' && c < 0x80 {
             if self.pos == start {
@@ -745,7 +757,28 @@ impl<'s> Lexer<'s> {
     fn string(&mut self, quote: u8) -> LResult<Tok> {
         let start = self.pos;
         self.pos += 1;
-        let mut out: Vec<u16> = Vec::new();
+        let seg_start = self.pos;
+        // Caminho rápido: string pura ASCII sem escapes (caso mais comum em JS).
+        let b = self.b;
+        let mut p = seg_start;
+        while p < b.len() {
+            let c = b[p];
+            if c == quote {
+                self.pos = p + 1;
+                let value: JsStr = b[seg_start..p].iter().map(|&x| x as u16).collect();
+                return Ok(Tok::Str {
+                    value,
+                    legacy_octal: false,
+                });
+            }
+            if c == b'\\' || c == b'\n' || c == b'\r' || c >= 0x80 {
+                break;
+            }
+            p += 1;
+        }
+        let mut out: Vec<u16> = Vec::with_capacity((p - seg_start).saturating_add(16));
+        out.extend(b[seg_start..p].iter().map(|&x| x as u16));
+        self.pos = p;
         let mut legacy_octal = false;
         let mut seg = self.pos;
         loop {

@@ -550,6 +550,9 @@ impl Runtime {
     }
 
     pub(crate) fn compile_script(&mut self, src: &str, filename: &str) -> JsResult<Rc<Code>> {
+        if let Some(cached) = crate::code_cache::load(&mut self.heap, src, filename) {
+            return Ok(cached);
+        }
         let prog = match crate::parser::parse_script(src) {
             Ok(p) => p,
             Err(e) => {
@@ -559,7 +562,10 @@ impl Runtime {
         };
         let script = Rc::new(ScriptInfo::new(filename, Rc::from(src)));
         match crate::compiler::compile_program(&mut self.heap, &prog, script.clone()) {
-            Ok(c) => Ok(c),
+            Ok(c) => {
+                crate::code_cache::save(&mut self.heap, src, &c);
+                Ok(c)
+            }
             Err(e) => {
                 let (l, c) = script.line_col(e.pos);
                 let msg = Self::syntax_msg(&e.msg, filename, l, c);

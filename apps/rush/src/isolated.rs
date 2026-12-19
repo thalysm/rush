@@ -196,6 +196,10 @@ pub fn shot(args: &[String]) -> Result<String, String> {
     s.host.hide();
     let _ = s.wait(Duration::from_millis(1500), |_, _| None::<()>);
     let hidden = memory_line(&s);
+    // De volta à frente antes da captura: em segundo plano as imagens
+    // decodificadas foram soltas; o renderer as decodifica de novo.
+    s.resize(w, vh, 1.0);
+    let _ = s.wait(Duration::from_millis(1500), |_, _| None::<()>);
     let js_wait = if explicit_ms { js.budget_ms } else { 0 };
     s.host.send(&ToRenderer::Capture {
         max_height: 6000,

@@ -100,68 +100,225 @@ impl Styles {
     }
 }
 
+#[inline]
+fn bloom_bit(kind: u8, s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ (kind as u64);
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    1u64 << ((h ^ (h >> 32)) & 63)
+}
+
+#[inline]
+fn element_bloom(el: &ElementData) -> u64 {
+    let mut m = bloom_bit(1, &el.tag);
+    if let Some(id) = el.id() {
+        m |= bloom_bit(2, id);
+    }
+    for c in el.classes() {
+        m |= bloom_bit(3, c);
+    }
+    m
+}
+
+fn selector_ancestor_mask(sel: &Selector) -> u64 {
+    let n = sel.compounds.len();
+    if n <= 1 {
+        return 0;
+    }
+    let mut mask = 0u64;
+    for i in (0..n - 1).rev() {
+        match sel.combinators[i] {
+            Combinator::Descendant | Combinator::Child => {
+                let c = &sel.compounds[i];
+                if let Some(t) = &c.tag {
+                    mask |= bloom_bit(1, t);
+                }
+                if let Some(id) = &c.id {
+                    mask |= bloom_bit(2, id);
+                }
+                for cl in &c.classes {
+                    mask |= bloom_bit(3, cl);
+                }
+            }
+            Combinator::NextSibling | Combinator::SubsequentSibling => {}
+        }
+    }
+    mask
+}
+
 #[derive(Clone, Copy)]
 struct RuleRef<'a> {
     origin: u8,
     order: u32,
+    anc_mask: u64,
     rule: &'a StyleRule,
     sel: &'a Selector,
 }
 
-#[derive(Default)]
-struct RuleIndex<'a> {
-    by_id: HashMap<&'a str, Vec<RuleRef<'a>>>,
-    by_class: HashMap<&'a str, Vec<RuleRef<'a>>>,
-    by_tag: HashMap<&'a str, Vec<RuleRef<'a>>>,
-    universal: Vec<RuleRef<'a>>,
+/// Folha de uma [`IdxRef`]: o UA e o modo de compatibilidade ficam fora
+/// das folhas do autor.
+const UA_SHEET: u32 = u32::MAX;
+const QUIRKS_SHEET: u32 = u32::MAX - 1;
+
+/// Uma regra do índice, pela posição (folha, regra, seletor): o índice não
+/// prende as folhas e pode ser guardado entre cálculos ([`StyleMemo`]).
+#[derive(Clone, Copy)]
+struct IdxRef {
+    sheet: u32,
+    rule: u32,
+    sel: u32,
+    origin: u8,
+    order: u32,
+    anc_mask: u64,
 }
 
-impl<'a> RuleIndex<'a> {
-    fn add_sheet(&mut self, sheet: &'a Stylesheet, origin: u8, env: &MediaEnv, order: &mut u32) {
-        for rule in &sheet.rules {
+/// O que o índice supõe das folhas: endereço e tamanho das listas de
+/// regras de cada folha, a janela das media queries e o modo do documento.
+#[derive(Clone, Default, PartialEq)]
+struct IndexKey {
+    sheets: Vec<(usize, usize)>,
+    env: (u32, u32, bool),
+    quirks: bool,
+}
+
+impl IndexKey {
+    fn of(doc: &Document, author: &[Stylesheet], env: &MediaEnv) -> IndexKey {
+        IndexKey {
+            sheets: author
+                .iter()
+                .map(|s| (s.rules.as_ptr() as usize, s.rules.len()))
+                .collect(),
+            env: (env.width.to_bits(), env.height.to_bits(), env.dark),
+            quirks: doc.quirks,
+        }
+    }
+}
+
+/// Regras indexadas pelo sujeito do seletor (id, primeira classe, tag,
+/// primeiro atributo ou nenhum).
+#[derive(Default)]
+struct OwnedIndex {
+    key: IndexKey,
+    by_id: HashMap<Box<str>, Vec<IdxRef>>,
+    by_class: HashMap<Box<str>, Vec<IdxRef>>,
+    by_tag: HashMap<Box<str>, Vec<IdxRef>>,
+    by_attr: HashMap<Box<str>, Vec<IdxRef>>,
+    universal: Vec<IdxRef>,
+}
+
+impl OwnedIndex {
+    fn build(doc: &Document, author: &[Stylesheet], env: &MediaEnv) -> OwnedIndex {
+        let mut ix = OwnedIndex {
+            key: IndexKey::of(doc, author, env),
+            ..OwnedIndex::default()
+        };
+        let mut order = 0;
+        ix.add_sheet(ua_sheet(), UA_SHEET, 0, env, &mut order);
+        if doc.quirks {
+            ix.add_sheet(quirks_sheet(), QUIRKS_SHEET, 0, env, &mut order);
+        }
+        for (i, s) in author.iter().enumerate() {
+            ix.add_sheet(s, i as u32, 1, env, &mut order);
+        }
+        ix
+    }
+
+    fn add_sheet(
+        &mut self,
+        sheet: &Stylesheet,
+        sheet_id: u32,
+        origin: u8,
+        env: &MediaEnv,
+        order: &mut u32,
+    ) {
+        for (ri, rule) in sheet.rules.iter().enumerate() {
             if let Some(m) = &rule.media {
                 if !m.matches(env) {
                     continue;
                 }
             }
-            for sel in &rule.selectors {
+            for (si, sel) in rule.selectors.iter().enumerate() {
                 *order += 1;
-                let r = RuleRef {
+                let r = IdxRef {
+                    sheet: sheet_id,
+                    rule: ri as u32,
+                    sel: si as u32,
                     origin,
                     order: *order,
-                    rule,
-                    sel,
+                    anc_mask: selector_ancestor_mask(sel),
                 };
                 let subj = sel.subject();
-                if let Some(id) = &subj.id {
-                    self.by_id.entry(&**id).or_default().push(r);
+                let list = if let Some(id) = &subj.id {
+                    self.by_id.entry(id.clone()).or_default()
                 } else if let Some(c) = subj.classes.first() {
-                    self.by_class.entry(&**c).or_default().push(r);
+                    self.by_class.entry(c.clone()).or_default()
                 } else if let Some(t) = &subj.tag {
-                    self.by_tag.entry(&**t).or_default().push(r);
+                    self.by_tag.entry(t.clone()).or_default()
+                } else if let Some(a) = subj.attrs.first() {
+                    self.by_attr.entry(a.name.clone()).or_default()
                 } else {
-                    self.universal.push(r);
-                }
+                    &mut self.universal
+                };
+                list.push(r);
             }
         }
+    }
+}
+
+/// O índice sobre as folhas de um cálculo.
+struct RuleIndex<'a> {
+    owned: Arc<OwnedIndex>,
+    author: &'a [Stylesheet],
+}
+
+impl<'a> RuleIndex<'a> {
+    fn resolve(&self, r: &IdxRef) -> Option<RuleRef<'a>> {
+        let sheet: &'a Stylesheet = match r.sheet {
+            UA_SHEET => ua_sheet(),
+            QUIRKS_SHEET => quirks_sheet(),
+            i => self.author.get(i as usize)?,
+        };
+        let rule = sheet.rules.get(r.rule as usize)?;
+        let sel = rule.selectors.get(r.sel as usize)?;
+        Some(RuleRef {
+            origin: r.origin,
+            order: r.order,
+            anc_mask: r.anc_mask,
+            rule,
+            sel,
+        })
+    }
+
+    fn extend(&self, list: &[IdxRef], out: &mut Vec<RuleRef<'a>>) {
+        out.extend(list.iter().filter_map(|r| self.resolve(r)));
     }
 
     fn candidates(&self, el: &ElementData, out: &mut Vec<RuleRef<'a>>) {
         out.clear();
+        let ix = &*self.owned;
         if let Some(id) = el.id() {
-            if let Some(v) = self.by_id.get(id) {
-                out.extend_from_slice(v);
+            if let Some(v) = ix.by_id.get(id) {
+                self.extend(v, out);
             }
         }
         for c in el.classes() {
-            if let Some(v) = self.by_class.get(c) {
-                out.extend_from_slice(v);
+            if let Some(v) = ix.by_class.get(c) {
+                self.extend(v, out);
             }
         }
-        if let Some(v) = self.by_tag.get(&*el.tag) {
-            out.extend_from_slice(v);
+        if let Some(v) = ix.by_tag.get(&*el.tag) {
+            self.extend(v, out);
         }
-        out.extend_from_slice(&self.universal);
+        if !ix.by_attr.is_empty() {
+            for a in &el.attrs {
+                if let Some(v) = ix.by_attr.get(&*a.name) {
+                    self.extend(v, out);
+                }
+            }
+        }
+        self.extend(&ix.universal, out);
     }
 }
 
@@ -460,16 +617,32 @@ fn match_attr(el: &ElementData, a: &AttrSelector) -> bool {
     let Some(v) = el.attr(&a.name) else {
         return false;
     };
-    let (v, want) = if a.case_insensitive {
-        (v.to_ascii_lowercase(), a.value.to_ascii_lowercase())
-    } else {
-        (v.to_owned(), a.value.to_string())
-    };
+    if a.op == AttrOp::Exists {
+        return true;
+    }
+    if !a.case_insensitive {
+        let want: &str = &a.value;
+        return match a.op {
+            AttrOp::Exists => true,
+            AttrOp::Equals => v == want,
+            AttrOp::Includes => v.split_ascii_whitespace().any(|w| w == want),
+            AttrOp::DashMatch => {
+                v == want || (v.starts_with(want) && v.as_bytes().get(want.len()) == Some(&b'-'))
+            }
+            AttrOp::Prefix => !want.is_empty() && v.starts_with(want),
+            AttrOp::Suffix => !want.is_empty() && v.ends_with(want),
+            AttrOp::Substring => !want.is_empty() && v.contains(want),
+        };
+    }
+    let v = v.to_ascii_lowercase();
+    let want = a.value.to_ascii_lowercase();
     match a.op {
         AttrOp::Exists => true,
         AttrOp::Equals => v == want,
         AttrOp::Includes => v.split_ascii_whitespace().any(|w| w == want),
-        AttrOp::DashMatch => v == want || v.starts_with(&format!("{want}-")),
+        AttrOp::DashMatch => {
+            v == want || (v.starts_with(&want) && v.as_bytes().get(want.len()) == Some(&b'-'))
+        }
         AttrOp::Prefix => !want.is_empty() && v.starts_with(&want),
         AttrOp::Suffix => !want.is_empty() && v.ends_with(&want),
         AttrOp::Substring => !want.is_empty() && v.contains(&want),
@@ -612,6 +785,7 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
                 text_field(el) && el.attr("readonly").is_none() && el.attr("disabled").is_none();
             editable != *want
         }
+        Pseudo::PopoverOpen => el.attr("data-rush-popover-open").is_some(),
         Pseudo::Always => true,
         Pseudo::Never => false,
     })
@@ -900,6 +1074,10 @@ pub struct StyleMemo {
     raw: HashMap<NodeId, RawVars>,
     /// Entradas da tabela no último cálculo completo (para compactar).
     base_len: usize,
+    /// Índice de regras do último cálculo: [`restyle`] o reaproveita
+    /// enquanto as folhas e a janela forem as mesmas (montar o índice de
+    /// um Tailwind inteiro custa milissegundos a cada quadro animado).
+    index: Option<Arc<OwnedIndex>>,
 }
 
 /// Regras e contexto de um cálculo de estilos.
@@ -941,17 +1119,25 @@ impl<'a> Cascade<'a> {
             height: ctx.viewport_h,
             dark: ctx.dark,
         };
+        let owned = Arc::new(OwnedIndex::build(doc, author, &env));
+        Self::with_index(doc, author, ctx, owned)
+    }
+
+    /// Como [`Cascade::new`], com o índice de regras já montado.
+    fn with_index(
+        doc: &'a Document,
+        author: &'a [Stylesheet],
+        ctx: &StyleContext,
+        owned: Arc<OwnedIndex>,
+    ) -> Self {
+        let env = MediaEnv {
+            width: ctx.viewport_w,
+            height: ctx.viewport_h,
+            dark: ctx.dark,
+        };
         let keyframes = anim::KeyframeIndex::new(author, &env);
         VIEWPORT.with(|v| v.set((ctx.viewport_w, ctx.viewport_h)));
-        let mut index = RuleIndex::default();
-        let mut order = 0;
-        index.add_sheet(ua_sheet(), 0, &env, &mut order);
-        if doc.quirks {
-            index.add_sheet(quirks_sheet(), 0, &env, &mut order);
-        }
-        for s in author {
-            index.add_sheet(s, 1, &env, &mut order);
-        }
+        let index = RuleIndex { owned, author };
         // `@property`: os valores iniciais ficam no escopo-base (valem onde
         // a variável não foi declarada); as não herdadas voltam ao inicial
         // nos filhos (ver `Cascade::one`).
@@ -991,6 +1177,7 @@ impl<'a> Cascade<'a> {
         id: NodeId,
         el: &ElementData,
         from: Inherit,
+        anc_bloom: u64,
         cands: &mut Vec<RuleRef<'a>>,
     ) -> One {
         let doc = self.doc;
@@ -1002,6 +1189,9 @@ impl<'a> Cascade<'a> {
         // Declarações dos pseudo-elementos do elemento.
         let mut pseudo: Vec<(PseudoElement, Decl<'a>)> = Vec::new();
         for r in cands.iter() {
+            if r.anc_mask != 0 && (anc_bloom & r.anc_mask) != r.anc_mask {
+                continue;
+            }
             if let Some(cq) = &r.rule.container {
                 if !container_matches(doc, id, cq) {
                     continue;
@@ -1336,31 +1526,35 @@ pub fn compute_styles_memo(
         map: vec![u32::MAX; doc.len()],
         table: Vec::new(),
     };
-    let mut memo = StyleMemo::default();
+    let mut memo = StyleMemo {
+        index: Some(cascade.index.owned.clone()),
+        ..StyleMemo::default()
+    };
     let mut root_font = 16.0f32;
     let mut cands = Vec::new();
+    let mut bloom = vec![0u64; doc.len()];
 
     for id in doc.descendants(NodeId::ROOT) {
         let Some(el) = doc.element(id) else { continue };
         let parent = parent_element(doc, id);
-        let parent_style = parent.and_then(|p| styles.get(p)).cloned();
+        let parent_style = parent.and_then(|p| styles.get(p));
 
         // Elementos dentro de `display: none` não precisam de estilo.
-        if parent_style
-            .as_ref()
-            .is_some_and(|p| p.display == Display::None)
-        {
+        if parent_style.is_some_and(|p| p.display == Display::None) {
             styles.map[id.index()] = styles.map[parent.unwrap().index()];
             continue;
         }
 
+        let anc_bloom = parent.map_or(0, |p| bloom[p.index()]);
+        bloom[id.index()] = anc_bloom | element_bloom(el);
+
         let from = Inherit {
-            style: parent_style.as_ref(),
+            style: parent_style,
             vars: parent.and_then(|p| memo.vars.get(&p)),
             raw: parent.and_then(|p| memo.raw.get(&p)),
             root_font,
         };
-        let one = cascade.one(id, el, from, &mut cands);
+        let one = cascade.one(id, el, from, anc_bloom, &mut cands);
         if parent.is_none() {
             root_font = one.style.font_size;
         }
@@ -1435,7 +1629,7 @@ pub fn compute_styles_memo(
                         raw: parent.and_then(|p| memo.raw.get(&p)),
                         root_font,
                     };
-                    let one = scascade.one(id, el, from, &mut scands);
+                    let one = scascade.one(id, el, from, u64::MAX, &mut scands);
                     if !one.vars.is_empty() {
                         memo.vars.insert(id, one.vars);
                     }
@@ -1487,7 +1681,21 @@ pub fn restyle(
     // Mudou estilo, variáveis ou declarações de variáveis: os filhos são
     // recalculados.
     let mut dirty = vec![false; n];
-    let cascade = Cascade::new(doc, author, ctx);
+    let env = MediaEnv {
+        width: ctx.viewport_w,
+        height: ctx.viewport_h,
+        dark: ctx.dark,
+    };
+    let key = IndexKey::of(doc, author, &env);
+    let owned = match memo.index.as_ref().filter(|ix| ix.key == key) {
+        Some(ix) => ix.clone(),
+        None => {
+            let ix = Arc::new(OwnedIndex::build(doc, author, &env));
+            memo.index = Some(ix.clone());
+            ix
+        }
+    };
+    let cascade = Cascade::with_index(doc, author, ctx, owned);
     let root = doc
         .children(NodeId::ROOT)
         .find(|&c| doc.element(c).is_some());
@@ -1531,7 +1739,7 @@ pub fn restyle(
             raw: parent.and_then(|p| memo.raw.get(&p)),
             root_font,
         };
-        let one = cascade.one(id, el, from, &mut cands);
+        let one = cascade.one(id, el, from, u64::MAX, &mut cands);
         if parent.is_none()
             && old
                 .as_ref()

@@ -17,6 +17,7 @@ pub mod ast;
 mod bigint;
 mod builtins;
 mod bytecode;
+mod code_cache;
 mod compiler;
 pub mod embed;
 mod heap;

@@ -31,6 +31,15 @@ pub(crate) struct ModuleJob {
     pub done: bool,
 }
 
+/// Um `import()` dinâmico esperando o módulo principal e suas dependências estáticas.
+pub(crate) struct DynamicImportJob {
+    pub url: String,
+    pub promise: Option<rush_js::Root>,
+    pub waiting: HashSet<String>,
+    pub seen: HashSet<String>,
+    pub done: bool,
+}
+
 /// Especificadores literais de `import("...")` dinâmicos em qualquer
 /// ponto do código (rotas preguiçosas do Vite, chunks do webpack).
 pub(crate) fn scan_dynamic(src: &str) -> Vec<String> {
@@ -429,6 +438,72 @@ pub(crate) fn on_fetched(s: &mut State, url: &str, ok: bool) {
             s.tasks.push_back(Task::Module(i));
         }
     }
+    for i in 0..s.dyn_imports.len() {
+        if s.dyn_imports[i].done || !s.dyn_imports[i].waiting.remove(url) {
+            continue;
+        }
+        if ok {
+            s.tasks.push_back(Task::DynImportCheck(i, url.to_string()));
+        } else if s.dyn_imports[i].waiting.is_empty() {
+            s.tasks.push_back(Task::DynImport(i));
+        }
+    }
+}
+
+/// Tarefa: `url` chegou para o `import()` dinâmico `idx`; varre e talvez resolve.
+pub(crate) fn check_dynamic(rt: &mut Runtime, idx: usize, url: &str) {
+    let ready = with(|s| {
+        if !s.dyn_imports.get(idx).is_some_and(|j| !j.done) {
+            return false;
+        }
+        let text = match s.script_cache.get(url) {
+            Some(Some(Ok(t))) => t.clone(),
+            _ => String::new(),
+        };
+        let mut seen = std::mem::take(&mut s.dyn_imports[idx].seen);
+        let more = expand(s, &mut seen, url, &text);
+        let job = &mut s.dyn_imports[idx];
+        job.seen = seen;
+        job.waiting.extend(more);
+        job.waiting.is_empty() && !job.done
+    });
+    if ready {
+        evaluate_dynamic(rt, idx);
+    }
+}
+
+/// Conclui o `import()` dinâmico `idx` (grafo já no cache ou erro de rede).
+pub(crate) fn evaluate_dynamic(rt: &mut Runtime, idx: usize) {
+    let job = with(|s| {
+        let j = s.dyn_imports.get_mut(idx)?;
+        if j.done {
+            return None;
+        }
+        j.done = true;
+        j.seen = HashSet::new();
+        j.waiting = HashSet::new();
+        let promise = j.promise.take()?;
+        let url = j.url.clone();
+        let res = match s.script_cache.get(&url) {
+            Some(Some(Ok(t))) => Ok((url.clone(), t.clone())),
+            Some(Some(Err(e))) => Err(e.clone()),
+            _ => Err(format!("módulo indisponível: {url}")),
+        };
+        s.modules_pending = s.modules_pending.saturating_sub(1);
+        Some((promise, url, res))
+    });
+    let Some((promise, url, res)) = job else {
+        return;
+    };
+    let t0 = std::time::Instant::now();
+    rt.finish_dynamic_import(promise, res);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    with(|s| {
+        s.stats.scripts_run += 1;
+        s.stats.script_ms += ms;
+        let short = url.rsplit('/').next().unwrap_or(&url).to_string();
+        s.log(&format!("[js] import() assíncrono {short}: {ms:.0} ms"));
+    });
 }
 
 /// Tarefa: `url` chegou para o módulo `idx`; varre e talvez avalie.
@@ -502,8 +577,66 @@ pub(crate) fn evaluate(rt: &mut Runtime, idx: usize) {
     }
 }
 
-/// Instala o carregador síncrono no runtime.
+/// Instala os carregadores de módulos (assíncrono para `import()` e síncrono
+/// como reserva para dependências estáticas já pré-carregadas).
 pub(crate) fn install_loader(rt: &mut Runtime) {
+    rt.set_async_module_loader(|spec, referrer, promise| {
+        let url = with(|s| resolve_spec(s, spec, referrer))?;
+        with(|s| match s.script_cache.get(&url).cloned() {
+            Some(Some(Ok(text))) => {
+                let mut seen = HashSet::new();
+                seen.insert(url.clone());
+                let waiting = expand(s, &mut seen, &url, &text);
+                if waiting.is_empty() {
+                    Ok(Some((url, text)))
+                } else {
+                    s.modules_pending += 1;
+                    s.dyn_imports.push(DynamicImportJob {
+                        url,
+                        promise: Some(promise),
+                        waiting,
+                        seen,
+                        done: false,
+                    });
+                    Ok(None)
+                }
+            }
+            Some(Some(Err(e))) => Err(e),
+            Some(None) => {
+                s.net.promote(&url);
+                let mut waiting = HashSet::new();
+                waiting.insert(url.clone());
+                let mut seen = HashSet::new();
+                seen.insert(url.clone());
+                s.modules_pending += 1;
+                s.dyn_imports.push(DynamicImportJob {
+                    url,
+                    promise: Some(promise),
+                    waiting,
+                    seen,
+                    done: false,
+                });
+                Ok(None)
+            }
+            None => {
+                s.script_cache.insert(url.clone(), None);
+                s.request(&url, Purpose::Prefetch(url.clone()));
+                let mut waiting = HashSet::new();
+                waiting.insert(url.clone());
+                let mut seen = HashSet::new();
+                seen.insert(url.clone());
+                s.modules_pending += 1;
+                s.dyn_imports.push(DynamicImportJob {
+                    url,
+                    promise: Some(promise),
+                    waiting,
+                    seen,
+                    done: false,
+                });
+                Ok(None)
+            }
+        })
+    });
     rt.set_module_loader(|spec, referrer| {
         let url = with(|s| resolve_spec(s, spec, referrer))?;
         loop {

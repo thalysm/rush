@@ -160,9 +160,7 @@ impl Runtime {
     /// Cria o objeto `prototype` de uma função na primeira leitura.
     fn materialize_prototype(&mut self, f: ObjRef, loc: PropLoc) -> Value {
         let gen = match &self.heap.obj(f).kind {
-            ObjKind::Function(c) if c.info.ast.flags.is_generator => {
-                Some(c.info.ast.flags.is_async)
-            }
+            ObjKind::Function(c) if c.info.flags.is_generator => Some(c.info.flags.is_async),
             _ => None,
         };
         if let Some(is_async) = gen {

@@ -463,6 +463,37 @@ impl Filter {
 /// Grupo de itens desenhado num buffer à parte e depois composto no destino
 /// com opacidade, filtros e transformação (`opacity` de grupo, `filter`,
 /// `backdrop-filter`, `transform`). Coordenadas em px CSS.
+/// Forma geométrica de `clip-path` já resolvida em coordenadas CSS da página.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipShape {
+    /// `inset(t r b l round radii)`: retângulo interno com cantos arredondados.
+    Inset(Rect, Radii),
+    /// `circle(r at cx cy)`.
+    Circle { cx: f32, cy: f32, r: f32 },
+    /// `ellipse(rx ry at cx cy)`.
+    Ellipse { cx: f32, cy: f32, rx: f32, ry: f32 },
+    /// `polygon(x1 y1, x2 y2, ...)` em px CSS.
+    Polygon(Vec<(f32, f32)>),
+}
+
+impl ClipShape {
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        match self {
+            ClipShape::Inset(r, _) => *r = r.translate(dx, dy),
+            ClipShape::Circle { cx, cy, .. } | ClipShape::Ellipse { cx, cy, .. } => {
+                *cx += dx;
+                *cy += dy;
+            }
+            ClipShape::Polygon(pts) => {
+                for (x, y) in pts {
+                    *x += dx;
+                    *y += dy;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     /// Área ocupada pelo conteúdo, no espaço local (antes da transformação).
@@ -485,6 +516,8 @@ pub struct Layer {
     pub blend: Blend,
     /// `mask-image`: o alfa do conteúdo é multiplicado pela máscara.
     pub mask: Option<Box<Mask>>,
+    /// `clip-path`: recorte geométrico no espaço local da camada.
+    pub clip_path: Option<Box<ClipShape>>,
     /// Elemento dono (`NodeId` + 1; 0 = camada anônima). Camadas com dono
     /// são abertas para o motor animar opacidade, transformação e filtros
     /// sem layout: nunca são desfeitas nem dobradas no layout, e o motor as
@@ -510,6 +543,7 @@ impl Layer {
             round_clip: None,
             blend: Blend::Normal,
             mask: None,
+            clip_path: None,
             owner: 0,
             live: false,
         }
@@ -525,6 +559,7 @@ impl Layer {
             && self.round_clip.is_none()
             && self.blend == Blend::Normal
             && self.mask.is_none()
+            && self.clip_path.is_none()
             && self.owner == 0
     }
 
@@ -572,6 +607,9 @@ impl Layer {
         }
         if let Some(m) = &mut self.mask {
             m.translate(dx, dy);
+        }
+        if let Some(cp) = &mut self.clip_path {
+            cp.translate(dx, dy);
         }
     }
 }
@@ -998,6 +1036,8 @@ pub enum GradientKind {
     Linear { angle: f32 },
     /// Centro e raios em px, relativos ao canto do retângulo pintado.
     Radial { cx: f32, cy: f32, rx: f32, ry: f32 },
+    /// Degradê cônico: centro em px e ângulo inicial em graus (0 = topo, sentido horário).
+    Conic { cx: f32, cy: f32, from_deg: f32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]

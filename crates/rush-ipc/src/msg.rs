@@ -378,6 +378,8 @@ pub enum ToRenderer {
         h: u32,
         rgba: Vec<u8>,
     },
+    /// Navegação SPA no histórico (`history.go(delta)` disparando `popstate`).
+    HistoryGo(i32),
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -423,6 +425,8 @@ pub enum MediaCommandKind {
     MseDuration(f64),
     /// `endOfStream()` (`true`) ou reabertura (`false`).
     MseEnd(bool),
+    /// Velocidade de reprodução (`playbackRate`, ex. 0.5, 1.0, 1.5, 2.0).
+    SetPlaybackRate(f64),
 }
 
 /// Faixa de um `SourceBuffer` (MSE).
@@ -598,6 +602,8 @@ pub enum ToBrowser {
         id: u32,
         cmd: MediaCommandKind,
     },
+    /// Pedido de tela cheia (`requestFullscreen` / `exitFullscreen`).
+    Fullscreen(bool),
 }
 
 // --------------------------------------------------------------- validação
@@ -1028,6 +1034,11 @@ impl ToRenderer {
                 e.bytes(rgba);
                 e.finish()
             }
+            ToRenderer::HistoryGo(delta) => {
+                let mut e = Enc::new(25);
+                e.u32(*delta as u32);
+                e.finish()
+            }
         }
     }
 
@@ -1272,6 +1283,7 @@ impl ToRenderer {
                 }
                 ToRenderer::MediaFrame { id, w, h, rgba }
             }
+            25 => ToRenderer::HistoryGo(d.u32()? as i32),
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1599,7 +1611,16 @@ impl ToBrowser {
                         e.u8(11);
                         e.bool(*b);
                     }
+                    MediaCommandKind::SetPlaybackRate(rate) => {
+                        e.u8(12);
+                        e.u64(rate.to_bits());
+                    }
                 }
+                e.finish()
+            }
+            ToBrowser::Fullscreen(on) => {
+                let mut e = Enc::new(33);
+                e.bool(*on);
                 e.finish()
             }
         }
@@ -1924,10 +1945,20 @@ impl ToBrowser {
                         }
                     }),
                     11 => MediaCommandKind::MseEnd(d.bool()?),
+                    12 => {
+                        let r = f64::from_bits(d.u64()?);
+                        let rate = if r.is_finite() {
+                            r.clamp(0.0625, 16.0)
+                        } else {
+                            1.0
+                        };
+                        MediaCommandKind::SetPlaybackRate(rate)
+                    }
                     _ => return Err(DecodeError("comando de mídia desconhecido")),
                 };
                 ToBrowser::MediaCommand { id, cmd }
             }
+            33 => ToBrowser::Fullscreen(d.bool()?),
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;

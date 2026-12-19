@@ -189,6 +189,12 @@ impl Fx {
                     self.f(v);
                 }
             }
+            GradientKind::Conic { cx, cy, from_deg } => {
+                self.add(3);
+                for v in [cx, cy, from_deg] {
+                    self.f(v);
+                }
+            }
         }
         for (c, p) in &g.stops {
             c.hash(self);

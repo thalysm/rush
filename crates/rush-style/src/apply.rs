@@ -542,16 +542,18 @@ fn position_frac(vals: &[&Value]) -> (f32, f32) {
     (x.unwrap_or(0.5), y.unwrap_or(0.5))
 }
 
-/// `linear-gradient(...)` / `radial-gradient(...)`.
+/// `linear-gradient(...)` / `radial-gradient(...)` / `conic-gradient(...)`.
 fn gradient(name: &str, args: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option<GradSpec> {
     let name = name.trim_start_matches("-webkit-");
     let radial = name.contains("radial");
-    if !radial && !name.contains("linear") {
+    let conic = name.contains("conic");
+    if !radial && !conic && !name.contains("linear") {
         return None;
     }
     let mut spec = GradSpec {
         radial,
-        angle: 180.0,
+        conic,
+        angle: if conic { 0.0 } else { 180.0 },
         corner: None,
         circle: false,
         extent: RadialExtent::FarthestCorner,
@@ -578,6 +580,7 @@ fn gradient(name: &str, args: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option
             let mut positions = part[1..].iter().filter_map(|v| match v {
                 Value::Percent(p) => Some(Some(Len::Pct(*p))),
                 Value::Number(n) if *n == 0.0 => Some(Some(Len::Px(0.0))),
+                Value::Dim(..) if conic => angle_deg(v).map(|deg| Some(Len::Pct(deg / 3.6))),
                 Value::Dim(..) | Value::Func(..) => Some(length(v, c)),
                 _ => None,
             });
@@ -591,7 +594,20 @@ fn gradient(name: &str, args: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option
             // Dica de cor (`, 30%,`) ou valor desconhecido: ignora.
             continue;
         }
-        if radial {
+        if conic {
+            let at = part.iter().position(|v| v.is_ident("at"));
+            if let Some(k) = at {
+                spec.at = position_frac(&part[k + 1..]);
+            }
+            let head = &part[..at.unwrap_or(part.len())];
+            for (j, v) in head.iter().enumerate() {
+                if v.is_ident("from") {
+                    if let Some(ang) = head.get(j + 1).and_then(|x| angle_deg(x)) {
+                        spec.angle = ang;
+                    }
+                }
+            }
+        } else if radial {
             spec.circle = part.iter().any(|v| v.is_ident("circle"));
             let at = part.iter().position(|v| v.is_ident("at"));
             if let Some(k) = at {
@@ -1529,10 +1545,12 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 match kw {
                     "none" => Some(Display::None),
                     "inline" => Some(Display::Inline),
-                    "block" | "run-in" | "flow-root" => Some(Display::Block),
+                    "block" | "run-in" | "flow-root" | "-webkit-box" => Some(Display::Block),
                     "grid" => Some(Display::Grid),
                     "inline-grid" => Some(Display::InlineGrid),
-                    "inline-block" | "inline-table" => Some(Display::InlineBlock),
+                    "inline-block" | "inline-table" | "-webkit-inline-box" => {
+                        Some(Display::InlineBlock)
+                    }
                     "list-item" => Some(Display::ListItem),
                     "table" => Some(Display::Table),
                     "table-row-group" | "table-header-group" | "table-footer-group" =>
@@ -3045,11 +3063,18 @@ mod tests {
     #[test]
     fn webkit_text_stroke_and_fill_color() {
         let mut s = ComputedStyle::initial();
-        assert!(apply_str(&mut s, "-webkit-text-stroke", "2px rgba(255,255,255,.5)"));
+        assert!(apply_str(
+            &mut s,
+            "-webkit-text-stroke",
+            "2px rgba(255,255,255,.5)"
+        ));
         assert_eq!(s.inh().text_stroke_width, 2.0);
         assert_eq!(s.inh().text_stroke_color.unwrap().a, 128);
         assert!(apply_str(&mut s, "-webkit-text-stroke", "thin"));
-        assert_eq!((s.inh().text_stroke_width, s.inh().text_stroke_color), (1.0, None));
+        assert_eq!(
+            (s.inh().text_stroke_width, s.inh().text_stroke_color),
+            (1.0, None)
+        );
         assert!(!apply_str(&mut s, "-webkit-text-stroke", "2px 3px"));
         assert!(apply_str(&mut s, "-webkit-text-fill-color", "transparent"));
         assert!(s.inh().text_fill_color.unwrap().is_transparent());

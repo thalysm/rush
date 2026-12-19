@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: Arial, sans-serif; padding: 32px; background: #fff; color: #111; }
+  p.indented {
+    width: 340px;
+    text-indent: 40px;
+    border: 1px solid #94a3b8;
+    padding: 12px;
+    margin-bottom: 24px;
+    user-select: none;
+  }
+  table.fixed {
+    table-layout: fixed;
+    width: 480px;
+    border-collapse: collapse;
+  }
+  table.fixed td, table.fixed th {
+    border: 1px solid #334155;
+    padding: 8px;
+    overflow: hidden;
+  }
+</style>
+</head>
+<body>
+  <p class="indented">First line must be indented by 40 pixels while subsequent lines wrap back to the left edge of the paragraph box.</p>
+  <table class="fixed">
+    <tr>
+      <th style="width: 100px">Narrow</th>
+      <th style="width: 260px">Medium</th>
+      <th>Rest</th>
+    </tr>
+    <tr>
+      <td>LongUnbrokenTokenInsideFixedCell</td>
+      <td>Standard content</td>
+      <td>Right</td>
+    </tr>
+  </table>
+</body>
+</html>

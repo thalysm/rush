@@ -42,7 +42,7 @@ fn this_computed(rt: &mut Runtime, this: Value) -> Result<NodeId, Value> {
 }
 
 /// Garante os estilos calculados do documento atual no cache.
-fn ensure_styles(s: &mut State) {
+pub(crate) fn ensure_styles(s: &mut State) {
     crate::sheets::ensure(s);
     let key = [
         s.doc.epoch(),

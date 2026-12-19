@@ -295,7 +295,8 @@ impl MaskSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GradSpec {
     pub radial: bool,
-    /// Graus (linear). `to right` = 90.
+    pub conic: bool,
+    /// Graus (linear ou `from <angle>` do cônico). `to right` = 90.
     pub angle: f32,
     /// Para `to <canto>`: (dx, dy) em -1/1; o ângulo depende da caixa.
     pub corner: Option<(f32, f32)>,

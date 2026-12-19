@@ -597,6 +597,12 @@ struct Profile {
     frame: Duration,
     turns: u32,
     frames: u64,
+    /// Dentro de `render`: estilo/remendos (`tick`), raster e composição.
+    tick: Duration,
+    raster: Duration,
+    compose: Duration,
+    /// Área danificada somada (milhares de px CSS).
+    damage_kpx: f64,
 }
 
 impl Profile {
@@ -607,8 +613,18 @@ impl Profile {
             frame: Duration::ZERO,
             turns: 0,
             frames,
+            tick: Duration::ZERO,
+            raster: Duration::ZERO,
+            compose: Duration::ZERO,
+            damage_kpx: 0.0,
         }
     }
+}
+
+/// `RUSH_PROFILE_DAMAGE=1`: ticks lentos e áreas repintadas por quadro.
+fn profile_damage() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSH_PROFILE_DAMAGE").is_some())
 }
 
 /// `rush --renderer`: processo de página.
@@ -805,6 +821,22 @@ fn coalesce_events(events: Vec<Event>) -> Vec<Event> {
                 *prev_seq = *seq;
                 *prev_dy += *dy;
             }
+            (
+                Some(Event::Msg(ToRenderer::Resize {
+                    view: prev_view,
+                    surface: prev_surface,
+                })),
+                Event::Msg(ToRenderer::Resize { view, surface }),
+            ) => {
+                // Fecha o handle de Shm descartado para não vazar na fila de resize.
+                if let Some(old) = prev_surface.take() {
+                    if old.handle != 0 {
+                        let _ = unsafe { rush_sys::Shm::open(old.handle, old.bytes as usize) };
+                    }
+                }
+                *prev_view = *view;
+                *prev_surface = *surface;
+            }
             _ => out.push(ev),
         }
     }
@@ -902,11 +934,15 @@ impl Renderer {
                 pr.turns += 1;
                 if pr.since.elapsed() >= Duration::from_secs(1) {
                     eprintln!(
-                        "rush --renderer: 1 s: {} voltas · JS {:.0} ms · quadros {:.0} ms ({} enviados)",
+                        "rush --renderer: 1 s: {} voltas · JS {:.0} ms · quadros {:.0} ms ({} enviados; tick {:.0} · raster {:.0} · composição {:.0}; dano {:.0} kpx)",
                         pr.turns,
                         pr.js.as_secs_f64() * 1000.0,
                         pr.frame.as_secs_f64() * 1000.0,
                         self.frame_seq - pr.frames,
+                        pr.tick.as_secs_f64() * 1000.0,
+                        pr.raster.as_secs_f64() * 1000.0,
+                        pr.compose.as_secs_f64() * 1000.0,
+                        pr.damage_kpx,
                     );
                     *pr = Profile::new(self.frame_seq);
                 }
@@ -1133,7 +1169,6 @@ impl Renderer {
                 if let Some(p) = self.page.as_mut() {
                     if let Some(js) = p.js.as_mut() {
                         js.dispatch_post_message(&mut p.page, &data, &origin, source_is_opener);
-                        p.dom_dirty = true;
                         let _ = self.tx.send(Event::Js);
                     }
                 }
@@ -1169,7 +1204,9 @@ impl Renderer {
                             st.ended,
                             st.error,
                         );
-                        p.dom_dirty = true;
+                        // Não marca `dom_dirty` sem mutações: `MediaState` chega a cada 100ms
+                        // durante o vídeo e `Event::Js` já dispara `js.pump()`, que só invalida
+                        // o DOM de forma granular se algum listener realmente alterou o documento.
                         let _ = self.tx.send(Event::Js);
                     }
                 }
@@ -1212,6 +1249,7 @@ impl Renderer {
                 p.page.images.insert(
                     key,
                     rush_engine::Picture {
+                        svg_meet: false,
                         image: img.clone(),
                         width: w as f32,
                         height: h as f32,
@@ -1261,6 +1299,14 @@ impl Renderer {
             }
             ToRenderer::StorageData { id: 0, entries } => {
                 self.preloaded_storage = Some(entries);
+            }
+            ToRenderer::HistoryGo(delta) => {
+                if let Some(p) = self.page.as_mut() {
+                    if let Some(js) = p.js.as_mut() {
+                        js.history_go(&mut p.page, delta);
+                        let _ = self.tx.send(Event::Js);
+                    }
+                }
             }
             // Respondidos na thread leitora.
             ToRenderer::FetchDone { .. }
@@ -1590,14 +1636,22 @@ impl Renderer {
         let Some(p) = self.page.as_mut() else { return };
         let Some(js) = p.js.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
-        let out = js.pump(&mut p.page, view, p.scroll_y, visible, &self.fonts);
+        let live_boxes = p.live.is_some();
+        let out = js.pump(
+            &mut p.page,
+            view,
+            p.scroll_y,
+            visible,
+            live_boxes,
+            &self.fonts,
+        );
         if out.dirty {
             // Documento mudou: estilos e layout incrementais/do zero, quando couber
             // (`apply_dom_changes`).
             p.dom_dirty = true;
             p.images_dirty = true;
             if !out.mutations.is_empty() {
-                if p.dom_mutations.len() + out.mutations.len() > 64 {
+                if p.dom_mutations.len() + out.mutations.len() > 512 {
                     p.dom_mutations.clear();
                     p.dom_mutations.push(DomMutation::Full);
                 } else {
@@ -1659,7 +1713,7 @@ impl Renderer {
         self.send_media_cmds(out.media_commands);
     }
 
-    fn send_media_cmds(&self, cmds: Vec<(u32, MediaCmd)>) {
+    fn send_media_cmds(&mut self, cmds: Vec<(u32, MediaCmd)>) {
         for (id, cmd) in cmds {
             let ipc_cmd = match cmd {
                 MediaCmd::Load(url) => MediaCommandKind::Load { url },
@@ -1714,8 +1768,17 @@ impl Renderer {
                 }
                 MediaCmd::MseDuration(d) => MediaCommandKind::MseDuration(d),
                 MediaCmd::MseEnd(b) => MediaCommandKind::MseEnd(b),
+                MediaCmd::SetPlaybackRate(r) => MediaCommandKind::SetPlaybackRate(r),
             };
             self.out.send(&ToBrowser::MediaCommand { id, cmd: ipc_cmd });
+        }
+        if let Some(on) = self
+            .page
+            .as_mut()
+            .and_then(|p| p.js.as_mut())
+            .and_then(|js| js.take_fullscreen_request())
+        {
+            self.out.send(&ToBrowser::Fullscreen(on));
         }
     }
 
@@ -2378,6 +2441,16 @@ impl Renderer {
         if crate::vstats::on() {
             VS_REBUILD.add(up.full as u64);
         }
+        if profile_damage() && t0.elapsed().as_millis() >= 8 {
+            eprintln!(
+                "rush --renderer: tick lento {:.1} ms · cheio {} · layouts {} · estilo {:.1} ms · layout {:.1} ms",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                up.full,
+                live.stats.layouts,
+                live.stats.style_ms,
+                live.stats.layout_ms
+            );
+        }
         if up.full {
             let cost = t0.elapsed();
             p.last_rebuild = Instant::now();
@@ -2387,6 +2460,11 @@ impl Renderer {
             p.scroll_y = p.scroll.pos();
             if let Some(js) = p.js.as_mut() {
                 js.sync_boxes(&p.page, live);
+            }
+        } else if !p.dom_dirty && !live.needs_layout() {
+            // Mudanças do JS só remendadas: o layout (e as caixas) seguem.
+            if let Some(js) = p.js.as_mut() {
+                js.boxes_unchanged(&p.page);
             }
         }
         if was_scrolling && !p.scroll.animating() {
@@ -2481,6 +2559,9 @@ impl Renderer {
         if crate::vstats::on() && self.vstat_pending {
             VS_TICK_US.add(t_tick.elapsed().as_micros() as u64);
         }
+        if let Some(pr) = self.profile.as_mut() {
+            pr.tick += t_tick.elapsed();
+        }
         let should_sync_images = self.page.as_ref().is_some_and(|p| {
             p.force_image_sync
                 || p.last_image_sync_y
@@ -2512,6 +2593,21 @@ impl Renderer {
         if crate::vstats::on() && self.vstat_pending {
             VS_RASTER_US.add(t_ras.elapsed().as_micros() as u64);
             VS_FULL.add(self.full as u64);
+        }
+        let t_comp = Instant::now();
+        if let Some(pr) = self.profile.as_mut() {
+            pr.raster += t_ras.elapsed();
+            pr.damage_kpx += damage.iter().map(|r| (r.w * r.h) as f64).sum::<f64>() / 1000.0;
+            if profile_damage() {
+                eprintln!(
+                    "rush --renderer: raster {:.1} ms dano {:?}",
+                    t_ras.elapsed().as_secs_f64() * 1000.0,
+                    damage
+                        .iter()
+                        .map(|r| (r.x as i32, r.y as i32, r.w as i32, r.h as i32))
+                        .collect::<Vec<_>>()
+                );
+            }
         }
         // O que mudou por cima dos vídeos compostos pela janela.
         let mut video_damage: Vec<Rect> = changed.into_iter().collect();
@@ -2684,6 +2780,9 @@ impl Renderer {
                 VS_PAINT_US.add(paint_us as u64);
             }
             self.vstat_sent = Some(Instant::now());
+        }
+        if let Some(pr) = self.profile.as_mut() {
+            pr.compose += t_comp.elapsed();
         }
         if self.out.send(&ToBrowser::Frame(frame)) {
             self.awaiting_ack = true;
@@ -3235,7 +3334,7 @@ mod tests {
                 Vec::new(),
                 Arc::new(|| {}),
             );
-            let _ = pj.pump(&mut page, (800.0, 600.0), 0.0, false, &r.fonts);
+            let _ = pj.pump(&mut page, (800.0, 600.0), 0.0, false, false, &r.fonts);
             Some(pj)
         } else {
             None

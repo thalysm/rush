@@ -763,6 +763,12 @@
     back: function () { this.go(-1); },
     forward: function () { this.go(1); }
   };
+  def(G, '__rushHistoryGo', function (delta) {
+    var to = hist.index + Number(delta);
+    if (to < 0 || to >= hist.entries.length) return false;
+    history.go(delta);
+    return true;
+  });
   G.history = history;
   function History() { illegal(); }
   History.prototype = Object.getPrototypeOf(history);
@@ -770,7 +776,7 @@
 
   // ---------------------------------------------------------- navigator
   // O mesmo de `rush_net::user_agent()`: Rush se apresenta como Rush.
-  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Rush/0.1.0';
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Rush/0.1.0';
   var brands = [{ brand: 'Rush', version: '0' }, { brand: 'Not_A Brand', version: '24' }];
   // Estado interno das interfaces abaixo (fora do alcance dos scripts).
   var priv = new WeakMap();
@@ -2238,9 +2244,82 @@
   if (ihDesc && ihDesc.set) {
     getter(G.Element.prototype, 'innerHTML', ihDesc.get, function (v) {
       ihDesc.set.call(this, v);
-      if (this.isConnected) { for (var c = this.firstChild; c; c = c.nextSibling) ceWalk(c, 'up'); }
+      if (this.isConnected) {
+        for (var c = this.firstChild; c; c = c.nextSibling) {
+          ceWalk(c, 'up');
+          ceWalk(c, 'conn');
+        }
+      }
     });
   }
+  // Envolve métodos modernos de inserção DOM (`append`, `prepend`, `replaceChildren`,
+  // `insertAdjacentElement`, `insertAdjacentHTML`, `before`, `after`, `replaceWith`)
+  // para garantir upgrade e `connectedCallback` de Custom Elements (Polymer/YouTube).
+  (function () {
+    var EP = G.Element.prototype;
+    ['append', 'prepend', 'replaceChildren'].forEach(function (name) {
+      var orig = EP[name];
+      if (!orig) return;
+      def(EP, name, function () {
+        var conn = this && this.isConnected;
+        var res = orig.apply(this, arguments);
+        if (conn) {
+          for (var i = 0; i < arguments.length; i++) {
+            var a = arguments[i];
+            if (a && typeof a === 'object' && a.nodeType) {
+              ceWalk(a, 'up');
+              ceWalk(a, 'conn');
+            }
+          }
+        }
+        return res;
+      });
+    });
+    ['before', 'after', 'replaceWith'].forEach(function (name) {
+      var orig = EP[name];
+      if (!orig) return;
+      def(EP, name, function () {
+        var p = this && this.parentNode;
+        var conn = !!(p && p.isConnected);
+        var res = orig.apply(this, arguments);
+        if (conn) {
+          for (var i = 0; i < arguments.length; i++) {
+            var a = arguments[i];
+            if (a && typeof a === 'object' && a.nodeType) {
+              ceWalk(a, 'up');
+              ceWalk(a, 'conn');
+            }
+          }
+        }
+        return res;
+      });
+    });
+    var origIAE = EP.insertAdjacentElement;
+    if (origIAE) {
+      def(EP, 'insertAdjacentElement', function (pos, el) {
+        var res = origIAE.apply(this, arguments);
+        if (res && res.isConnected) {
+          ceWalk(res, 'up');
+          ceWalk(res, 'conn');
+        }
+        return res;
+      });
+    }
+    var origIAH = EP.insertAdjacentHTML;
+    if (origIAH) {
+      def(EP, 'insertAdjacentHTML', function (pos, html) {
+        var res = origIAH.apply(this, arguments);
+        var root = (pos === 'beforebegin' || pos === 'afterend') ? this.parentNode : this;
+        if (root && root.isConnected) {
+          for (var c = root.firstChild; c; c = c.nextSibling) {
+            ceWalk(c, 'up');
+            ceWalk(c, 'conn');
+          }
+        }
+        return res;
+      });
+    }
+  })();
   G.customElements = {
     define: function (name, ctor) {
       name = String(name);
@@ -2700,6 +2779,12 @@
     createProcessingInstruction: function () { return D.createComment(''); },
     createCDATASection: function (t) { return D.createTextNode(t); }
   });
+  function subDocTagList(root, tag) {
+    var list = Array.prototype.slice.call(root.getElementsByTagName(tag));
+    var t = String(tag || '').toLowerCase();
+    if (t === '*' || t === root.localName) list.unshift(root);
+    return list;
+  }
   function makeSubDocument(title, htmlSrc) {
     var doc = Object.create(D);
     var root = D.createElement('html');
@@ -2726,26 +2811,129 @@
           .replace(/<head[^>]*>[\s\S]*?<\/head>/i, '');
       }
     }
+    def(doc, '__subRoot', root);
     getter(doc, 'nodeType', function () { return 9; });
     getter(doc, 'documentElement', function () { return root; });
-    getter(doc, 'head', function () { return head; });
-    getter(doc, 'body', function () { return body; });
+    getter(doc, 'head', function () { return root.querySelector('head') || head; });
+    getter(doc, 'body', function () { return root.querySelector('body') || body; });
     getter(doc, 'title', function () {
-      var el = head.querySelector('title');
+      var h = root.querySelector('head') || head;
+      var el = h.querySelector('title');
       return el ? el.textContent : '';
     }, function (v) {
-      var el = head.querySelector('title');
-      if (!el) { el = D.createElement('title'); head.appendChild(el); }
+      var h = root.querySelector('head') || head;
+      var el = h.querySelector('title');
+      if (!el) { el = D.createElement('title'); h.appendChild(el); }
       el.textContent = String(v);
     });
     def(doc, 'querySelector', function (sel) { return root.querySelector(sel); });
     def(doc, 'querySelectorAll', function (sel) { return root.querySelectorAll(sel); });
-    def(doc, 'getElementsByTagName', function (t) { return root.getElementsByTagName(t); });
+    def(doc, 'getElementsByTagName', function (t) { return subDocTagList(root, t); });
     def(doc, 'getElementsByClassName', function (c) { return root.getElementsByClassName(c); });
     def(doc, 'getElementById', function (id) {
       return root.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
     });
     return doc;
+  }
+  // Permite `Document.prototype.<metodo>.call(subDoc, ...)` (DOMPurify, iframes, DOMParser)
+  // sem lançar `Illegal invocation` nos métodos nativos.
+  (function () {
+    var origByTag = DP.getElementsByTagName;
+    if (origByTag) def(DP, 'getElementsByTagName', function (t) {
+      if (this && this.__subRoot) return subDocTagList(this.__subRoot, t);
+      return origByTag.apply(this, arguments);
+    });
+    var origByClass = DP.getElementsByClassName;
+    if (origByClass) def(DP, 'getElementsByClassName', function (c) {
+      if (this && this.__subRoot) return this.__subRoot.getElementsByClassName(c);
+      return origByClass.apply(this, arguments);
+    });
+    var origQS = DP.querySelector;
+    if (origQS) def(DP, 'querySelector', function (s) {
+      if (this && this.__subRoot) return this.__subRoot.querySelector(s);
+      return origQS.apply(this, arguments);
+    });
+    var origQSA = DP.querySelectorAll;
+    if (origQSA) def(DP, 'querySelectorAll', function (s) {
+      if (this && this.__subRoot) return this.__subRoot.querySelectorAll(s);
+      return origQSA.apply(this, arguments);
+    });
+    var origById = DP.getElementById;
+    if (origById) def(DP, 'getElementById', function (id) {
+      if (this && this.__subRoot) return this.__subRoot.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
+      return origById.apply(this, arguments);
+    });
+    ['createElement', 'createElementNS', 'createTextNode', 'createComment', 'createDocumentFragment', 'importNode', 'adoptNode'].forEach(function (name) {
+      var orig = DP[name];
+      if (!orig) return;
+      def(DP, name, function () {
+        var target = (this && this.__subRoot) ? D : this;
+        return orig.apply(target, arguments);
+      });
+    });
+  })();
+  // Propriedades de tabela (HTMLTableElement / Section / Row) usadas por jQuery e Wikipédia.
+  if (G.HTMLTableElement) {
+    var TP = G.HTMLTableElement.prototype;
+    function directChildrenByTag(el, tags) {
+      var out = [];
+      for (var c = el.firstElementChild; c; c = c.nextElementSibling) {
+        if (tags.indexOf(c.localName) !== -1) out.push(c);
+      }
+      return out;
+    }
+    getter(TP, 'caption', function () { return directChildrenByTag(this, ['caption'])[0] || null; });
+    getter(TP, 'tHead', function () { return directChildrenByTag(this, ['thead'])[0] || null; });
+    getter(TP, 'tFoot', function () { return directChildrenByTag(this, ['tfoot'])[0] || null; });
+    getter(TP, 'tBodies', function () { return directChildrenByTag(this, ['tbody']); });
+    getter(TP, 'rows', function () {
+      var out = [];
+      var thead = directChildrenByTag(this, ['thead']);
+      var bodies = directChildrenByTag(this, ['tbody', 'tr']);
+      var tfoot = directChildrenByTag(this, ['tfoot']);
+      thead.forEach(function (s) { out = out.concat(directChildrenByTag(s, ['tr'])); });
+      bodies.forEach(function (s) {
+        if (s.localName === 'tr') out.push(s);
+        else out = out.concat(directChildrenByTag(s, ['tr']));
+      });
+      tfoot.forEach(function (s) { out = out.concat(directChildrenByTag(s, ['tr'])); });
+      return out;
+    });
+  }
+  if (G.HTMLTableSectionElement) {
+    getter(G.HTMLTableSectionElement.prototype, 'rows', function () {
+      var out = [];
+      for (var c = this.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.localName === 'tr') out.push(c);
+      }
+      return out;
+    });
+  }
+  if (G.HTMLTableRowElement) {
+    var TRP = G.HTMLTableRowElement.prototype;
+    getter(TRP, 'cells', function () {
+      var out = [];
+      for (var c = this.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.localName === 'td' || c.localName === 'th') out.push(c);
+      }
+      return out;
+    });
+    getter(TRP, 'sectionRowIndex', function () {
+      var p = this.parentElement;
+      if (!p) return -1;
+      var i = 0;
+      for (var c = p.firstElementChild; c; c = c.nextElementSibling) {
+        if (c === this) return i;
+        if (c.localName === 'tr') i++;
+      }
+      return -1;
+    });
+    getter(TRP, 'rowIndex', function () {
+      var t = this.parentElement;
+      if (t && t.localName !== 'table') t = t.parentElement;
+      if (!t || t.localName !== 'table') return -1;
+      return t.rows.indexOf(this);
+    });
   }
   function DOMParser() {}
   methods(DOMParser.prototype, {
@@ -2754,10 +2942,28 @@
     }
   });
   G.DOMParser = DOMParser;
+  var fullscreenEl = null;
+  function setFullscreenEl(el) {
+    fullscreenEl = el || null;
+    N.setFullscreen(!!fullscreenEl);
+    var ev = new Event('fullscreenchange', { bubbles: true });
+    if (el) dispatch(el, ev);
+    dispatch(D, new Event('fullscreenchange', { bubbles: false }));
+    dispatch(D, new Event('webkitfullscreenchange', { bubbles: false }));
+  }
+  getter(DP, 'fullscreenElement', function () { return fullscreenEl; });
+  getter(DP, 'webkitFullscreenElement', function () { return fullscreenEl; });
+  getter(DP, 'fullscreenEnabled', function () { return true; });
+  getter(DP, 'webkitFullscreenEnabled', function () { return true; });
+  def(DP, 'exitFullscreen', function () {
+    if (fullscreenEl) setFullscreenEl(null);
+    return resolved(undefined);
+  });
+  def(DP, 'webkitExitFullscreen', function () { return D.exitFullscreen(); });
   var docProps = {
     defaultView: G, referrer: '', characterSet: 'UTF-8', charset: 'UTF-8', inputEncoding: 'UTF-8',
     contentType: 'text/html', designMode: 'off', hidden: false, visibilityState: 'visible',
-    fullscreenElement: null, fullscreenEnabled: false, pointerLockElement: null, pictureInPictureElement: null,
+    pointerLockElement: null, pictureInPictureElement: null,
     fonts: fonts, timeline: { currentTime: 0 }, wasDiscarded: false, prerendering: false, xmlVersion: null,
     implementation: {
       hasFeature: function () { return true; },
@@ -3084,7 +3290,12 @@
       return waapiAnims.filter(function (a) { return a._el === el; });
     },
     attachInternals: function () { return { setFormValue: function () {}, setValidity: function () {}, states: { add: function () {}, delete: function () {}, has: function () { return false; } } }; },
-    requestFullscreen: function () { return rejected(new TypeError('fullscreen não suportado')); },
+    requestFullscreen: function () { setFullscreenEl(this); return resolved(undefined); },
+    webkitRequestFullscreen: function () { return this.requestFullscreen(); },
+    webkitRequestFullScreen: function () { return this.requestFullscreen(); },
+    setPointerCapture: function (id) { (this.__pc || (this.__pc = {}))[id] = true; },
+    releasePointerCapture: function (id) { if (this.__pc) delete this.__pc[id]; },
+    hasPointerCapture: function (id) { return !!(this.__pc && this.__pc[id]); },
     requestPointerLock: function () {},
     checkVisibility: function () { return !!N.rect(this); },
     computedStyleMap: function () { return { get: function () { return null; } }; }
@@ -3420,8 +3631,10 @@
   getter(MP, 'error', function () { return this.__err || null; });
   getter(MP, 'playbackRate', function () { return this.__rate === undefined ? 1 : this.__rate; }, function (v) {
     v = Number(v);
+    if (!isFinite(v) || v <= 0) return;
     if (v === this.playbackRate) return;
     this.__rate = v;
+    try { N.mediaSetRate(this, v); } catch (e) {}
     var self = this;
     N.postTask(function () { self.dispatchEvent(new Event('ratechange')); });
   });
@@ -3452,13 +3665,40 @@
     l[Symbol.iterator] = function () { return l._a.slice()[Symbol.iterator](); };
     return l;
   }
+  function VTTCue(startTime, endTime, text) {
+    this.id = '';
+    this.startTime = Number(startTime) || 0;
+    this.endTime = Number(endTime) || 0;
+    this.text = String(text === undefined ? '' : text);
+    this.pauseOnExit = false;
+    this.vertical = '';
+    this.snapToLines = true;
+    this.line = 'auto';
+    this.lineAlign = 'start';
+    this.position = 'auto';
+    this.positionAlign = 'auto';
+    this.size = 100;
+    this.align = 'center';
+  }
+  VTTCue.prototype.getCueAsHTML = function () {
+    var f = D.createDocumentFragment();
+    f.appendChild(D.createTextNode(this.text));
+    return f;
+  };
+  G.VTTCue = VTTCue;
   getter(MP, 'textTracks', function () { return this.__tt || (this.__tt = trackList()); });
   methods(MP, {
     addTextTrack: function (kind, label, language) {
+      var mediaEl = this;
       var t = Object.create(ETP);
       t.kind = String(kind || 'subtitles'); t.label = String(label || ''); t.language = String(language || '');
       t.id = ''; t.mode = 'hidden'; t.inBandMetadataTrackDispatchType = '';
-      t.cues = []; t.activeCues = []; t.oncuechange = null;
+      t.cues = []; t.oncuechange = null;
+      getter(t, 'activeCues', function () {
+        if (t.mode === 'disabled') return [];
+        var now = Number(mediaEl.currentTime) || 0;
+        return t.cues.filter(function (c) { return c && c.startTime <= now && now <= c.endTime; });
+      });
       t.addCue = function (c) { t.cues.push(c); };
       t.removeCue = function (c) { var i = t.cues.indexOf(c); if (i >= 0) t.cues.splice(i, 1); };
       var l = this.textTracks;
@@ -3651,16 +3891,322 @@
     close: function (v) { this.removeAttribute('open'); if (v !== undefined) this.returnValue = v; dispatch(this, new Event('close')); }
   });
   getter(G.HTMLDialogElement.prototype, 'open', function () { return this.hasAttribute('open'); }, function (v) { if (v) this.setAttribute('open', ''); else this.removeAttribute('open'); });
+  function templateContent(tpl) {
+    if (!tpl.__content) {
+      var f = D.createDocumentFragment();
+      while (tpl.firstChild) f.appendChild(tpl.firstChild);
+      def(tpl, '__content', f);
+    } else if (tpl.firstChild) {
+      while (tpl.firstChild) tpl.__content.appendChild(tpl.firstChild);
+    }
+    return tpl.__content;
+  }
   getter(G.HTMLTemplateElement.prototype, 'content', function () {
-    if (this.__content) return this.__content;
-    var f = D.createDocumentFragment();
-    while (this.firstChild) f.appendChild(this.firstChild);
-    def(this, '__content', f);
-    return f;
+    return templateContent(this);
   });
+  if (ihDesc && ihDesc.set) {
+    getter(G.HTMLTemplateElement.prototype, 'innerHTML', function () {
+      var d = D.createElement('div');
+      d.appendChild(templateContent(this).cloneNode(true));
+      return d.innerHTML;
+    }, function (v) {
+      var f = templateContent(this);
+      while (f.firstChild) f.removeChild(f.firstChild);
+      ihDesc.set.call(this, v);
+      while (this.firstChild) f.appendChild(this.firstChild);
+    });
+  }
+  function copyTemplateContents(src, dst) {
+    if (!src || !dst) return;
+    if (src.nodeType === 1 && src.localName === 'template' && src.__content) {
+      var f = D.createDocumentFragment();
+      for (var tc = src.__content.firstChild; tc; tc = tc.nextSibling) {
+        f.appendChild(tc.cloneNode(true));
+      }
+      def(dst, '__content', f);
+    }
+    var sc = src.firstChild, dc = dst.firstChild;
+    while (sc && dc) {
+      copyTemplateContents(sc, dc);
+      sc = sc.nextSibling;
+      dc = dc.nextSibling;
+    }
+  }
+  var origCloneNode = G.Node.prototype.cloneNode;
+  if (origCloneNode) {
+    def(G.Node.prototype, 'cloneNode', function (deep) {
+      var out = origCloneNode.apply(this, arguments);
+      if (deep) copyTemplateContents(this, out);
+      return out;
+    });
+  }
+  var origImportNodeTpl = DP.importNode;
+  if (origImportNodeTpl) {
+    def(DP, 'importNode', function (node, deep) {
+      var out = origImportNodeTpl.apply(this, arguments);
+      if (deep && node) copyTemplateContents(node, out);
+      return out;
+    });
+  }
   methods(G.HTMLElement.prototype, {
-    showPopover: function () {}, hidePopover: function () {}, togglePopover: function () { return false; }
+    showPopover: function () {
+      if (!this.hasAttribute('popover') || this.hasAttribute('data-rush-popover-open')) return;
+      this.setAttribute('data-rush-popover-open', '');
+      dispatch(this, new Event('toggle'));
+    },
+    hidePopover: function () {
+      if (!this.hasAttribute('data-rush-popover-open')) return;
+      this.removeAttribute('data-rush-popover-open');
+      dispatch(this, new Event('toggle'));
+    },
+    togglePopover: function (force) {
+      var open = this.hasAttribute('data-rush-popover-open');
+      var want = force === undefined ? !open : !!force;
+      if (want && !open) { this.showPopover(); return true; }
+      if (!want && open) { this.hidePopover(); return false; }
+      return open;
+    }
   });
+
+  // ---------------------------------------------------- IndexedDB (em memória)
+  (function () {
+    var dbs = Object.create(null);
+    function idbReq(source, tx) {
+      var r = Object.create(IDBRequest.prototype);
+      r.result = undefined; r.error = null; r.source = source || null;
+      r.transaction = tx || null; r.readyState = 'pending';
+      r.onsuccess = null; r.onerror = null;
+      return r;
+    }
+    function IDBRequest() { illegal(); }
+    IDBRequest.prototype = Object.create(EventTarget.prototype);
+    function IDBOpenDBRequest() { illegal(); }
+    IDBOpenDBRequest.prototype = Object.create(IDBRequest.prototype);
+    function IDBVersionChangeEvent(type, init) {
+      init = init || {};
+      var e = new Event(type, init);
+      e.oldVersion = init.oldVersion || 0;
+      e.newVersion = init.newVersion === undefined ? null : init.newVersion;
+      return e;
+    }
+    function IDBKeyRange(lower, upper, lo, uo) {
+      this.lower = lower; this.upper = upper;
+      this.lowerOpen = !!lo; this.upperOpen = !!uo;
+    }
+    IDBKeyRange.only = function (v) { return new IDBKeyRange(v, v, false, false); };
+    IDBKeyRange.lowerBound = function (v, o) { return new IDBKeyRange(v, undefined, o, false); };
+    IDBKeyRange.upperBound = function (v, o) { return new IDBKeyRange(undefined, v, false, o); };
+    IDBKeyRange.bound = function (l, u, lo, uo) { return new IDBKeyRange(l, u, lo, uo); };
+    IDBKeyRange.prototype.includes = function (k) {
+      if (this.lower !== undefined && (this.lowerOpen ? k <= this.lower : k < this.lower)) return false;
+      if (this.upper !== undefined && (this.upperOpen ? k >= this.upper : k > this.upper)) return false;
+      return true;
+    };
+    function fireReq(req, ok, val, evName) {
+      queueMicrotask(function () {
+        req.readyState = 'done';
+        if (ok) { req.result = val; } else { req.error = val; }
+        var nm = evName || (ok ? 'success' : 'error');
+        var ev = new Event(nm, { bubbles: !ok });
+        def(ev, 'target', req);
+        var h = req['on' + nm];
+        if (typeof h === 'function') callListener(function () { return h.call(req, ev); }, req);
+        dispatch(req, ev);
+      });
+    }
+    function makeStore(meta, tx) {
+      var st = Object.create(IDBObjectStore.prototype);
+      st.name = meta.name; st.keyPath = meta.keyPath; st.autoIncrement = meta.autoIncrement;
+      st.transaction = tx; st.indexNames = Object.keys(meta.indexes);
+      st._meta = meta;
+      return st;
+    }
+    function keyOf(meta, val, key) {
+      if (key !== undefined) return key;
+      if (meta.keyPath && val && typeof val === 'object') return val[meta.keyPath];
+      if (meta.autoIncrement) return ++meta.seq;
+      return ++meta.seq;
+    }
+    function IDBObjectStore() { illegal(); }
+    methods(IDBObjectStore.prototype, {
+      put: function (val, key) {
+        var k = keyOf(this._meta, val, key);
+        this._meta.data.set(k, val);
+        var r = idbReq(this, this.transaction);
+        fireReq(r, true, k);
+        return r;
+      },
+      add: function (val, key) { return this.put(val, key); },
+      get: function (key) {
+        var r = idbReq(this, this.transaction);
+        var v = key instanceof IDBKeyRange ? undefined : this._meta.data.get(key);
+        fireReq(r, true, v);
+        return r;
+      },
+      getAll: function (query, count) {
+        var r = idbReq(this, this.transaction);
+        var out = [];
+        this._meta.data.forEach(function (v, k) {
+          if (query instanceof IDBKeyRange ? query.includes(k) : (query === undefined || query === null || k === query)) out.push(v);
+        });
+        if (count > 0) out = out.slice(0, count);
+        fireReq(r, true, out);
+        return r;
+      },
+      getAllKeys: function (query, count) {
+        var r = idbReq(this, this.transaction);
+        var out = [];
+        this._meta.data.forEach(function (_, k) {
+          if (query instanceof IDBKeyRange ? query.includes(k) : (query === undefined || query === null || k === query)) out.push(k);
+        });
+        if (count > 0) out = out.slice(0, count);
+        fireReq(r, true, out);
+        return r;
+      },
+      delete: function (key) {
+        this._meta.data.delete(key);
+        var r = idbReq(this, this.transaction);
+        fireReq(r, true, undefined);
+        return r;
+      },
+      clear: function () {
+        this._meta.data.clear();
+        var r = idbReq(this, this.transaction);
+        fireReq(r, true, undefined);
+        return r;
+      },
+      count: function () {
+        var r = idbReq(this, this.transaction);
+        fireReq(r, true, this._meta.data.size);
+        return r;
+      },
+      createIndex: function (name, keyPath, opts) {
+        var idx = { name: name, keyPath: keyPath, unique: !!(opts && opts.unique), multiEntry: !!(opts && opts.multiEntry), objectStore: this };
+        this._meta.indexes[name] = idx;
+        this.indexNames = Object.keys(this._meta.indexes);
+        return idx;
+      },
+      index: function (name) {
+        var store = this;
+        return {
+          name: name, objectStore: store,
+          get: function (k) { return store.get(k); },
+          getAll: function (q, c) { return store.getAll(q, c); },
+          getAllKeys: function (q, c) { return store.getAllKeys(q, c); },
+          count: function () { return store.count(); }
+        };
+      },
+      openCursor: function (query) {
+        var r = idbReq(this, this.transaction);
+        var entries = [];
+        this._meta.data.forEach(function (v, k) {
+          if (query instanceof IDBKeyRange ? query.includes(k) : (query === undefined || query === null || k === query)) entries.push([k, v]);
+        });
+        var pos = 0;
+        function step() {
+          if (pos >= entries.length) { fireReq(r, true, null); return; }
+          var pair = entries[pos];
+          var cur = {
+            key: pair[0], primaryKey: pair[0], value: pair[1], source: r.source,
+            continue: function () { pos++; step(); },
+            advance: function (n) { pos += (n || 1); step(); }
+          };
+          fireReq(r, true, cur);
+        }
+        step();
+        return r;
+      }
+    });
+    function IDBTransaction() { illegal(); }
+    IDBTransaction.prototype = Object.create(EventTarget.prototype);
+    methods(IDBTransaction.prototype, {
+      objectStore: function (name) {
+        var meta = this._db._meta.stores[name];
+        if (!meta) throw new DOMException("No objectStore named '" + name + "'", 'NotFoundError');
+        return makeStore(meta, this);
+      },
+      abort: function () {
+        var ev = new Event('abort');
+        if (typeof this.onabort === 'function') this.onabort(ev);
+        dispatch(this, ev);
+      },
+      commit: function () {}
+    });
+    function IDBDatabase() { illegal(); }
+    IDBDatabase.prototype = Object.create(EventTarget.prototype);
+    methods(IDBDatabase.prototype, {
+      createObjectStore: function (name, opts) {
+        opts = opts || {};
+        var meta = { name: name, keyPath: opts.keyPath || null, autoIncrement: !!opts.autoIncrement, seq: 0, data: new Map(), indexes: Object.create(null) };
+        this._meta.stores[name] = meta;
+        this.objectStoreNames = Object.keys(this._meta.stores);
+        return makeStore(meta, null);
+      },
+      deleteObjectStore: function (name) {
+        delete this._meta.stores[name];
+        this.objectStoreNames = Object.keys(this._meta.stores);
+      },
+      transaction: function (names, mode) {
+        var tx = Object.create(IDBTransaction.prototype);
+        tx.db = this; tx._db = this; tx.mode = mode || 'readonly';
+        tx.objectStoreNames = Array.isArray(names) ? names.slice() : [names];
+        tx.oncomplete = null; tx.onerror = null; tx.onabort = null;
+        queueMicrotask(function () {
+          queueMicrotask(function () {
+            var ev = new Event('complete');
+            if (typeof tx.oncomplete === 'function') callListener(function () { return tx.oncomplete.call(tx, ev); }, tx);
+            dispatch(tx, ev);
+          });
+        });
+        return tx;
+      },
+      close: function () {}
+    });
+    function IDBFactory() {}
+    methods(IDBFactory.prototype, {
+      open: function (name, version) {
+        var req = Object.create(IDBOpenDBRequest.prototype);
+        req.result = undefined; req.error = null; req.readyState = 'pending';
+        req.onsuccess = null; req.onerror = null; req.onupgradeneeded = null; req.onblocked = null;
+        var key = String(name);
+        var meta = dbs[key];
+        var oldVer = meta ? meta.version : 0;
+        var newVer = version !== undefined ? Number(version) : (meta ? meta.version : 1);
+        if (!meta) { meta = dbs[key] = { name: key, version: newVer, stores: Object.create(null) }; }
+        var db = Object.create(IDBDatabase.prototype);
+        db.name = key; db.version = newVer; db._meta = meta;
+        db.objectStoreNames = Object.keys(meta.stores);
+        queueMicrotask(function () {
+          req.result = db;
+          if (newVer > oldVer) {
+            meta.version = newVer;
+            var up = new IDBVersionChangeEvent('upgradeneeded', { oldVersion: oldVer, newVersion: newVer });
+            def(up, 'target', req);
+            if (typeof req.onupgradeneeded === 'function') callListener(function () { return req.onupgradeneeded.call(req, up); }, req);
+            dispatch(req, up);
+          }
+          fireReq(req, true, db, 'success');
+        });
+        return req;
+      },
+      deleteDatabase: function (name) {
+        delete dbs[String(name)];
+        var req = Object.create(IDBOpenDBRequest.prototype);
+        req.readyState = 'pending';
+        fireReq(req, true, undefined, 'success');
+        return req;
+      },
+      databases: function () {
+        return Promise.resolve(Object.keys(dbs).map(function (k) { return { name: k, version: dbs[k].version }; }));
+      },
+      cmp: function (a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+    });
+    G.IDBRequest = IDBRequest; G.IDBOpenDBRequest = IDBOpenDBRequest;
+    G.IDBDatabase = IDBDatabase; G.IDBTransaction = IDBTransaction;
+    G.IDBObjectStore = IDBObjectStore; G.IDBKeyRange = IDBKeyRange;
+    G.IDBFactory = IDBFactory; G.IDBVersionChangeEvent = IDBVersionChangeEvent;
+    G.indexedDB = new IDBFactory();
+  })();
 
   // ---------------------------------------------------- Intl (mínimo)
   if (typeof G.Intl !== 'object') {
@@ -3820,6 +4366,18 @@
   }
   function keyDefault(init) {
     var el = D.activeElement;
+    if (el && el.isContentEditable && el.localName !== 'input' && el.localName !== 'textarea') {
+      var k = init.key;
+      var txt = el.textContent || '';
+      if (k === 'Backspace') {
+        if (txt.length) { el.textContent = txt.slice(0, -1); inputEvent(el, null, 'deleteContentBackward'); }
+      } else if (k === 'Enter') {
+        el.textContent = txt + '\n'; inputEvent(el, '\n', 'insertParagraph');
+      } else if (!init.ctrlKey && !init.metaKey && !init.altKey && k && k.length === 1) {
+        el.textContent = txt + k; inputEvent(el, k, 'insertText');
+      }
+      return;
+    }
     if (!el || (el.localName !== 'input' && el.localName !== 'textarea')) {
       if (init.key === 'Enter' && el && el.localName === 'a') el.click();
       return;

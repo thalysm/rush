@@ -314,14 +314,25 @@ impl PageJs {
         self.web.take_media_commands()
     }
 
+    pub fn take_fullscreen_request(&mut self) -> Option<bool> {
+        self.web.take_fullscreen_request()
+    }
+
+    pub fn history_go(&mut self, page: &mut Page, delta: i32) -> bool {
+        self.web.history_go(page, delta)
+    }
+
     /// Roda tarefas, timers e (se `frame`) o quadro de animação, até ~8 ms
-    /// de tarefas para a página seguir respondendo.
+    /// de tarefas para a página seguir respondendo. Com `live_boxes`, o
+    /// embutidor (`Live`) entrega as caixas depois de cada layout dele
+    /// ([`PageJs::sync_boxes`]): o JS não refaz o layout do zero sozinho.
     pub fn pump(
         &mut self,
         page: &mut Page,
         viewport: (f32, f32),
         scroll_y: f32,
         frame: bool,
+        live_boxes: bool,
         m: &dyn TextMeasurer,
     ) -> Pumped {
         let mut out = Pumped::default();
@@ -369,7 +380,7 @@ impl PageJs {
             // numa página grande.
             let gap = (self.layout_cost * 4).max(Duration::from_millis(100));
             let due = self.last_layout.map_or(true, |l| l.elapsed() > gap);
-            if web.geometry_used() && !web.boxes_current(page) && due {
+            if !live_boxes && web.geometry_used() && !web.boxes_current(page) && due {
                 let t0 = Instant::now();
                 let _ = web.layout(page, viewport.0, viewport.1, m);
                 self.layout_cost = t0.elapsed();
@@ -543,6 +554,12 @@ impl PageJs {
 
     pub fn take_selection_cleared(&mut self) -> bool {
         self.web.take_selection_cleared()
+    }
+
+    /// `Live` aplicou as mudanças do DOM só remendando (sem layout): as
+    /// caixas dadas por [`PageJs::sync_boxes`] continuam valendo.
+    pub fn boxes_unchanged(&mut self, page: &Page) {
+        self.web.boxes_unchanged(page);
     }
 
     /// Compartilha as caixas de `Live` com o runtime JS para evitar layouts duplicados.

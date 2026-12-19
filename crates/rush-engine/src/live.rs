@@ -167,6 +167,15 @@ pub struct Live {
     /// layout. O layout seguinte (quando a imagem chega) prepara de novo.
     blank_layers: HashSet<NodeId>,
     color_nodes: HashSet<(NodeId, Prop)>,
+    /// Elementos cujo estilo o JS muda só no que dá para remendar
+    /// (framer-motion, GSAP, WAAPI por JS reescrevendo o `style` a cada
+    /// quadro): ganham camada/cores preparadas no próximo layout, e os
+    /// quadros seguintes só remendam, como a promoção de camadas do Chrome.
+    /// Bits: [`HOT_LAYER`], [`HOT_COLOR`], [`HOT_SHADOW`].
+    hot: HashMap<NodeId, u8>,
+    /// Alguma mudança do DOM além do atributo `style` desde o último
+    /// cálculo de [`Live::sensitive`] (classes, filhos, outros atributos).
+    sensitive_stale: bool,
     box_scrolls: HashMap<NodeId, [f32; 2]>,
     sticky_offsets: HashMap<NodeId, (f32, f32)>,
     last_view: Rect,
@@ -175,6 +184,8 @@ pub struct Live {
     track_boxes: bool,
     /// Quando o próximo layout do caminho lento pode acontecer.
     slow_at: f64,
+    /// Cache incremental de larguras intrínsecas e subárvores limpas.
+    layout_cache: rush_layout::LayoutCache,
     pub stats: LiveStats,
 }
 
@@ -253,12 +264,15 @@ impl Live {
             layer_nodes: HashSet::new(),
             blank_layers: HashSet::new(),
             color_nodes: HashSet::new(),
+            hot: HashMap::new(),
+            sensitive_stale: false,
             box_scrolls: HashMap::new(),
             sticky_offsets: HashMap::new(),
             last_view: Rect::new(0.0, 0.0, width, height),
             stale: true,
             track_boxes,
             slow_at: 0.0,
+            layout_cache: rush_layout::LayoutCache::new(),
             stats: LiveStats {
                 style_ms,
                 ..Default::default()
@@ -274,6 +288,7 @@ impl Live {
     pub fn resize(&mut self, page: &Page, width: f32, height: f32, m: &dyn TextMeasurer, now: f64) {
         self.width = width;
         self.height = height;
+        self.layout_cache.clear();
         let c = ctx(width, height);
         self.sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
         self.restyle(page, m, now, Restyle::Full, true);
@@ -281,6 +296,10 @@ impl Live {
 
     /// Imagens ou fontes chegaram: o próximo quadro refaz o layout.
     pub fn invalidate(&mut self) {
+        if damage_debug() {
+            eprintln!("[live] invalidate (imagens/fontes)");
+        }
+        self.layout_cache.clear();
         self.stale = true;
     }
 
@@ -294,14 +313,17 @@ impl Live {
     /// descendentes e de irmãos seguintes.
     pub fn invalidate_attr(&mut self, page: &Page, node: NodeId, name: &str) {
         let doc = &page.doc;
+        self.layout_cache.invalidate_node(doc, node);
         if name.eq_ignore_ascii_case("style") {
             self.pending.push(node);
             return;
         }
+        self.sensitive_stale = true;
         self.pending.push(node);
         self.pending.extend(doc.descendants(node));
         let mut sib = doc.next_element_sibling(node);
         while let Some(s) = sib {
+            self.layout_cache.invalidate_node(doc, s);
             self.pending.push(s);
             self.pending.extend(doc.descendants(s));
             sib = doc.next_element_sibling(s);
@@ -311,6 +333,20 @@ impl Live {
     /// A subárvore de `node` mudou (filhos inseridos ou removidos, texto):
     /// o próximo quadro recalcula o estilo dela e o layout.
     pub fn invalidate_subtree(&mut self, page: &Page, node: NodeId) {
+        if damage_debug() {
+            let class = page
+                .doc
+                .element(node)
+                .and_then(|e| e.attr("class"))
+                .unwrap_or("");
+            eprintln!(
+                "[live] subárvore <{} class=\"{}\">",
+                page.doc.tag(node).unwrap_or("#text"),
+                &class[..class.len().min(80)]
+            );
+        }
+        self.sensitive_stale = true;
+        self.layout_cache.invalidate_node(&page.doc, node);
         self.pending.push(node);
         self.pending.extend(page.doc.descendants(node));
         self.stale = true;
@@ -318,12 +354,17 @@ impl Live {
 
     /// As folhas de estilo mudaram: o próximo quadro refaz a cascata.
     pub fn invalidate_style_sheets(&mut self) {
+        self.layout_cache.clear();
         self.sheets_changed = true;
     }
 
     /// O documento mudou pelo JS: refaz cascata e layout preservando
     /// animações, transições e `:hover`.
     pub fn invalidate_dom(&mut self) {
+        if damage_debug() {
+            eprintln!("[live] invalidate_dom");
+        }
+        self.layout_cache.clear();
         self.sheets_changed = true;
         self.stale = true;
     }
@@ -336,7 +377,10 @@ impl Live {
     /// Recalcula o que [`Live::invalidate_attr`] e afins pediram.
     fn flush_dom(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) -> Update {
         let c = ctx(self.width, self.height);
-        self.sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
+        // Só `style` mudou (animação por JS): quem tem `:hover` é o mesmo.
+        if std::mem::take(&mut self.sensitive_stale) || self.sheets_changed {
+            self.sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
+        }
         if std::mem::take(&mut self.sheets_changed) {
             self.pending.clear();
             self.hover_index = anim::HoverIndex::new(&page.sheets);
@@ -345,7 +389,18 @@ impl Live {
         let mut forced = std::mem::take(&mut self.pending);
         forced.sort_unstable();
         forced.dedup();
-        self.restyle(page, m, now, Restyle::Only(forced), false)
+        let t = std::time::Instant::now();
+        let count = forced.len();
+        let up = self.restyle(page, m, now, Restyle::Only(forced), false);
+        if damage_debug() {
+            eprintln!(
+                "[live] flush: {count} nós, estilo {:.1} ms, total {:.1} ms, layout {}",
+                self.stats.style_ms,
+                t.elapsed().as_secs_f64() * 1000.0,
+                up.full
+            );
+        }
+        up
     }
 
     /// Elementos cujo `:hover` pode mudar algum estilo (ferramentas e testes).
@@ -457,6 +512,7 @@ impl Live {
                 continue;
             };
             dirty.push(n);
+            self.layout_cache.invalidate_node(doc, n);
             if old.transition.is_some() || cur.transition.is_some() {
                 let bx = self.box_size(n);
                 let st = self.state.entry(n).or_default();
@@ -466,6 +522,7 @@ impl Live {
                 };
                 anim::update_transitions(&mut st.trans, old, cur, now, &current, bx);
             }
+            mark_hot(&mut self.hot, page, n, old, cur);
             if !relayout && !self.can_patch(page, n, old, cur) {
                 relayout = true;
                 if debug_enabled() {
@@ -613,7 +670,14 @@ impl Live {
     /// Devolve os elementos com animações novas.
     fn sync_animations(&mut self, page: &Page, now: f64) -> Vec<NodeId> {
         let mut started = Vec::new();
+        // Nós ainda no documento: o estado de quem saiu (esqueleto de
+        // carregamento trocado pelo conteúdo...) é descartado, senão a
+        // animação dele seguiria pedindo quadros (e layouts) para sempre.
+        let mut connected = vec![false; page.doc.len()];
         for n in page.doc.descendants(NodeId::ROOT) {
+            if let Some(c) = connected.get_mut(n.index()) {
+                *c = true;
+            }
             let specs = self
                 .base
                 .get(n)
@@ -662,8 +726,10 @@ impl Live {
             }
             st.anims = next;
         }
+        let alive = |n: &NodeId| connected.get(n.index()).copied().unwrap_or(false);
         self.state
-            .retain(|_, s| !s.anims.is_empty() || !s.trans.is_empty());
+            .retain(|n, s| alive(n) && (!s.anims.is_empty() || !s.trans.is_empty()));
+        self.hot.retain(|n, _| alive(n));
         started.dedup();
         started
     }
@@ -799,6 +865,9 @@ impl Live {
         };
         let t0 = std::time::Instant::now();
         if self.stale {
+            if damage_debug() {
+                eprintln!("[live] layout: documento marcado (stale)");
+            }
             self.layout(page, m, now);
             let mut up = Update {
                 full: true,
@@ -818,6 +887,24 @@ impl Live {
                 })
         });
         if slow && now >= self.slow_at {
+            if damage_debug() {
+                for &n in nodes
+                    .iter()
+                    .filter(|&&n| self.slow(n) && self.visible(n, view))
+                {
+                    let class = page
+                        .doc
+                        .element(n)
+                        .and_then(|e| e.attr("class"))
+                        .unwrap_or("");
+                    let props: Vec<Prop> = self.sampled(n, now).iter().map(|v| v.0).collect();
+                    eprintln!(
+                        "[live] layout: animação lenta em <{} class=\"{}\"> {props:?}",
+                        page.doc.tag(n).unwrap_or("?"),
+                        &class[..class.len().min(80)]
+                    );
+                }
+            }
             self.layout(page, m, now);
             self.drop_finished(now);
             let mut up = Update {
@@ -829,6 +916,8 @@ impl Live {
             return up;
         }
         let mut up = dom;
+        let t_anim = std::time::Instant::now();
+        let mut patched = 0;
         for n in nodes {
             let Some((a, b)) = self.change_window(n) else {
                 continue;
@@ -837,11 +926,23 @@ impl Live {
             if a > now || b <= last || self.slow(n) || !self.visible(n, view) {
                 continue;
             }
+            patched += 1;
             up.merge(self.patch_node(&page.doc, n, now));
         }
+        let t_sticky = std::time::Instant::now();
         if view != self.last_view || !self.tree.sticky.is_empty() {
             self.last_view = view;
             self.sync_sticky(view, &mut up);
+        }
+        if damage_debug() {
+            eprintln!(
+                "[live] quadro: antes {:.1} ms · animações {:.1} ms ({patched} de {}) · sticky {:.1} ms ({})",
+                (t_anim - t0).as_secs_f64() * 1000.0,
+                (t_sticky - t_anim).as_secs_f64() * 1000.0,
+                self.state.len(),
+                t_sticky.elapsed().as_secs_f64() * 1000.0,
+                self.tree.sticky.len()
+            );
         }
         let _ = t0;
         self.drop_finished(now);
@@ -993,6 +1094,7 @@ impl Live {
         // `ch`/`ex`/`cap`/`ic` com fonte ainda sem medida usaram valores de
         // reserva: mede e refaz a cascata (só na primeira vez de cada fonte).
         if rush_style::measure_missing_fonts(m) {
+            self.layout_cache.clear();
             let c = ctx(self.width, self.height);
             let (base, memo) =
                 anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover);
@@ -1006,6 +1108,7 @@ impl Live {
             let found = self.measure_containers(page);
             if found != rush_style::containers() {
                 rush_style::set_containers(found);
+                self.layout_cache.clear();
                 let c = ctx(self.width, self.height);
                 let (base, memo) =
                     anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover);
@@ -1039,6 +1142,7 @@ impl Live {
         let t0 = std::time::Instant::now();
         let doc = &page.doc;
         let mut ls = self.base.clone();
+        self.hot.retain(|n, _| self.base.get(*n).is_some());
         self.layer_nodes.clear();
         self.blank_layers.clear();
         self.color_nodes.clear();
@@ -1087,8 +1191,10 @@ impl Live {
                     props.extend(set.props.iter().map(|p| p.prop));
                 }
             }
+            let hot = self.hot.get(&n).copied().unwrap_or(0);
             let wants_layer = !canvas
                 && ((live && props.iter().any(|p| p.is_layer()))
+                    || hot & HOT_LAYER != 0
                     || (hover_layers.contains(&n) && !inside_svg(page, n)));
             // Cores: quem anima cor, quem tem `:hover` e quem transiciona cor.
             let color_trans = base
@@ -1097,17 +1203,22 @@ impl Live {
                 .is_some_and(|t| t.any_for(Prop::is_color));
             let wants_colors = !canvas
                 && ((live && props.iter().any(|p| p.is_color()))
+                    || hot & HOT_COLOR != 0
                     || sensitive.contains(&n)
                     || hover_colors.contains(&n)
                     || color_trans);
             let wants_shadow = !canvas
                 && ((live && props.contains(&Prop::BoxShadow))
+                    || hot & HOT_SHADOW != 0
                     || hover_colors.contains(&n)
                     || base
                         .transition
                         .as_ref()
                         .is_some_and(|t| t.any_for(|p| p == Prop::BoxShadow)));
+            // Imagens e vídeos: a caixa diz quais estão perto da tela (para
+            // decodificar de novo as soltas em segundo plano, mesmo sem JS).
             let needs_anchor = sensitive.contains(&n)
+                || matches!(tag, "img" | "video")
                 || wants_layer
                 || wants_shadow
                 || !vals.is_empty()
@@ -1124,10 +1235,15 @@ impl Live {
             let Some(s) = ls.get_mut(n) else { continue };
             // Valores que só o layout aplica (ou animações já paradas):
             // entram direto no estilo.
+            let mut wrote_layout_prop = false;
             for (p, v) in &vals {
                 if !live || !p.is_patchable() {
                     anim::write(*p, s, v);
+                    wrote_layout_prop = true;
                 }
+            }
+            if wrote_layout_prop {
+                self.layout_cache.invalidate_node(doc, n);
             }
             if needs_anchor || (self.track_boxes && s.display != rush_style::Display::None) {
                 s.anchor = true;
@@ -1212,7 +1328,7 @@ impl Live {
         }
         let t_style = t0.elapsed().as_secs_f32() * 1000.0;
 
-        let mut tree = rush_layout::layout_with_frames(
+        let mut tree = rush_layout::layout_with_cache(
             doc,
             &ls,
             self.width,
@@ -1222,6 +1338,7 @@ impl Live {
             Some(&page.frames),
             [0.0, 0.0],
             &self.box_scrolls,
+            Some(&mut self.layout_cache),
         );
         self.sticky_offsets.clear();
         // Caixas pedidas (anchors) saem da lista de links.
@@ -1377,7 +1494,10 @@ impl Live {
         self.stats.patches += 1;
         let anchor = self.anchors.get(&n).copied();
         // Ainda vai mudar: a pintura pode guardar o conteúdo da camada.
-        let moving = self.change_window(n).is_some_and(|(_, b)| b > now);
+        // Camadas que o JS anima (framer-motion...) também: o próximo
+        // quadro do script não tem hora marcada, mas costuma vir.
+        let moving = self.change_window(n).is_some_and(|(_, b)| b > now)
+            || self.hot.get(&n).is_some_and(|h| h & HOT_LAYER != 0);
         // Camadas.
         for si in 0..self.layers.len() {
             if self.layers[si].node != n {
@@ -1390,6 +1510,7 @@ impl Live {
                 &mut self.tree.items
             };
             let before = outer_in_list(list, slot.index, &slot.chain);
+            let content_alpha = content_max_alpha(list, slot.index);
             if let Some(DisplayItem::PushLayer(l)) = list.get_mut(slot.index) {
                 // Parou de mudar: a pintura volta ao caminho exato (sem o
                 // bitmap guardado), então repinta mesmo sem movimento.
@@ -1425,11 +1546,16 @@ impl Live {
                 // Mudança invisível (menos de meio nível de alfa e de um
                 // terço de px nos cantos): não repinta. Animações lentas
                 // (ex. Ken Burns de 14 s) pintam só quando algo se move.
+                let still =
+                    l.filters == filters && moved(&l.transform, &transform, &l.bounds) < 0.33;
+                let d_alpha = (l.opacity - opacity).abs() * 255.0;
+                // Só a opacidade mudou: o que importa é o quanto os pixels
+                // mudam, e um brilho de alfa 0,16 "respirando" muda 6×
+                // menos que a própria opacidade.
                 let unseen = slot.applied
                     && !settled
-                    && (l.opacity - opacity).abs() * 255.0 < 0.5
-                    && l.filters == filters
-                    && moved(&l.transform, &transform, &l.bounds) < 0.33;
+                    && still
+                    && (d_alpha < 0.5 || d_alpha * content_alpha < 0.5);
                 if unseen {
                     continue;
                 }
@@ -1446,6 +1572,16 @@ impl Live {
             } else {
                 &mut up.page
             };
+            if damage_debug() {
+                let class = doc.element(n).and_then(|e| e.attr("class")).unwrap_or("");
+                eprintln!(
+                    "[live] remendo <{} class=\"{}\"> filtros {} {:?}",
+                    doc.tag(n).unwrap_or("?"),
+                    &class[..class.len().min(80)],
+                    slot_filters_len(list_of(&self.tree, slot.fixed), slot.index),
+                    before.union(&after)
+                );
+            }
             out.push(before.union(&after));
         }
         // Cores: itens do próprio elemento e dos que herdam dele.
@@ -1591,6 +1727,74 @@ impl Live {
 
 /// Valor exibido de `p` segundo as faixas de um elemento (`None` = base).
 /// `RUSH_LIVE_DEBUG=1`: explica no stderr por que um restilo refez o layout.
+/// Maior alfa que o conteúdo da camada aberta em `list[start]` pode ter
+/// (0..1), para saber se uma mudança de opacidade aparece. Na dúvida
+/// (imagens, filtros, máscaras, listas grandes), 1.
+fn content_max_alpha(list: &[DisplayItem], start: usize) -> f32 {
+    let mut depth = 0usize;
+    let mut best = 0.0f32;
+    for it in list.iter().skip(start + 1).take(4096) {
+        let a = match it {
+            DisplayItem::Rect { color, .. }
+            | DisplayItem::RoundRect { color, .. }
+            | DisplayItem::RoundBorder { color, .. }
+            | DisplayItem::Text { color, .. } => color.a as f32 / 255.0,
+            DisplayItem::Border { colors, .. } => {
+                colors.iter().map(|c| c.a).max().unwrap_or(0) as f32 / 255.0
+            }
+            DisplayItem::Gradient {
+                gradient, alpha, ..
+            } => {
+                let m = gradient.stops.iter().map(|s| s.0.a).max().unwrap_or(0);
+                m as f32 / 255.0 * alpha
+            }
+            DisplayItem::Image { .. } => return 1.0,
+            DisplayItem::BoxShadow { shadow, .. } => shadow.color.a as f32 / 255.0,
+            DisplayItem::Clip(_) => 0.0,
+            DisplayItem::PushLayer(l) => {
+                if !l.filters.is_empty() || l.mask.is_some() || !l.backdrop.is_empty() {
+                    return 1.0;
+                }
+                depth += 1;
+                0.0
+            }
+            DisplayItem::PopLayer => {
+                if depth == 0 {
+                    return best;
+                }
+                depth -= 1;
+                0.0
+            }
+        };
+        best = best.max(a);
+        if best >= 1.0 {
+            return 1.0;
+        }
+    }
+    1.0
+}
+
+/// `RUSH_PROFILE_DAMAGE`: cada remendo de camada (elemento e área) no stderr.
+fn damage_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSH_PROFILE_DAMAGE").is_some())
+}
+
+fn list_of(tree: &LayoutTree, fixed: bool) -> &[DisplayItem] {
+    if fixed {
+        &tree.fixed
+    } else {
+        &tree.items
+    }
+}
+
+fn slot_filters_len(list: &[DisplayItem], i: usize) -> usize {
+    match list.get(i) {
+        Some(DisplayItem::PushLayer(l)) => l.filters.len() + l.backdrop.len(),
+        _ => 0,
+    }
+}
+
 fn debug_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSH_LIVE_DEBUG").is_some_and(|v| v != "0"))
@@ -1692,6 +1896,67 @@ fn moved(a: &Option<Affine>, b: &Option<Affine>, r: &Rect) -> f32 {
 /// O elemento está dentro de um `<svg>` (pintado como imagem)?
 /// Zera o que o remendo aplica sem layout (camada, cores, posição do
 /// fundo, animações), para comparar o resto de dois estilos.
+/// Bits de [`Live::hot`].
+const HOT_LAYER: u8 = 1;
+const HOT_COLOR: u8 = 2;
+const HOT_SHADOW: u8 = 4;
+/// Teto de elementos promovidos pelo JS (cada um custa uma camada).
+const MAX_HOT: usize = 512;
+
+/// O JS mudou em `n` só propriedades remendáveis (opacidade,
+/// transformação, filtro, cores, sombra): marca em `hot` para o próximo
+/// layout preparar camada/cores, e os quadros seguintes não pedirem layout.
+fn mark_hot(
+    hot: &mut HashMap<NodeId, u8>,
+    page: &Page,
+    n: NodeId,
+    old: &ComputedStyle,
+    cur: &ComputedStyle,
+) {
+    let mut bits = paint_only_change(old, cur);
+    if bits == 0 || matches!(page.doc.tag(n), Some("html" | "body")) {
+        return;
+    }
+    if inside_svg(page, n) {
+        bits &= !HOT_LAYER;
+    }
+    if bits == 0 || (!hot.contains_key(&n) && hot.len() >= MAX_HOT) {
+        return;
+    }
+    *hot.entry(n).or_insert(0) |= bits;
+}
+
+/// O que mudou entre `old` e `cur`, se só mudou o que dá para remendar
+/// (bits `HOT_*`); `0` se mudou outra coisa (ou nada).
+fn paint_only_change(old: &ComputedStyle, cur: &ComputedStyle) -> u8 {
+    let (mut a, mut b) = (old.clone(), cur.clone());
+    normalize_patchable(&mut a);
+    normalize_patchable(&mut b);
+    if a != b {
+        return 0;
+    }
+    let mut bits = 0;
+    if old.opacity != cur.opacity
+        || old.transform != cur.transform
+        || old.translate != cur.translate
+        || old.scale != cur.scale
+        || old.rotate != cur.rotate
+        || old.filter != cur.filter
+    {
+        bits |= HOT_LAYER;
+    }
+    if old.color != cur.color
+        || old.background != cur.background
+        || old.border_color != cur.border_color
+    {
+        bits |= HOT_COLOR;
+    }
+    if old.box_shadow != cur.box_shadow {
+        bits |= HOT_SHADOW;
+    }
+    bits
+}
+
 fn normalize_patchable(s: &mut ComputedStyle) {
     s.opacity = 1.0;
     s.transform = None;
@@ -2065,5 +2330,74 @@ mod tests {
         );
         assert!(!up.page.is_empty(), "área da sombra entra no dano");
         assert_eq!(l.stats.layouts, 1, "apenas o layout inicial");
+    }
+
+    #[test]
+    fn js_style_animation_gets_a_layer_after_first_change() {
+        // framer-motion e afins reescrevem `style` a cada quadro.
+        let mut p =
+            page("<div id=a style='width:100px;height:50px;background:red'></div><p>texto</p>");
+        let a = el(&p, "a");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let set = |p: &mut Page, l: &mut Live, o: f32| {
+            p.doc.set_attr(
+                a,
+                "style",
+                &format!("width:100px;height:50px;background:red;opacity:{o}"),
+            );
+            l.invalidate_attr(p, a, "style");
+        };
+        // Primeira mudança: sem camada ainda, um layout que já a prepara.
+        set(&mut p, &mut l, 0.9);
+        assert!(l.frame(&p, 16.0, view, &Mono).full);
+        let layouts = l.stats.layouts;
+        assert!((find_layer(&l, a).expect("camada promovida").opacity - 0.9).abs() < 1e-4);
+        // Seguintes: só remendo.
+        for (i, o) in [0.7f32, 0.5, 0.3].into_iter().enumerate() {
+            set(&mut p, &mut l, o);
+            let up = l.frame(&p, 32.0 + 16.0 * i as f64, view, &Mono);
+            assert!(!up.full, "quadro {i} sem layout");
+            assert!((find_layer(&l, a).unwrap().opacity - o).abs() < 1e-4);
+        }
+        assert_eq!(l.stats.layouts, layouts);
+    }
+
+    #[test]
+    fn removed_animated_node_stops_requesting_frames() {
+        // Esqueleto de carregamento com animação, trocado pelo conteúdo.
+        let mut p = page(
+            "<style>@keyframes w { from { width: 10px } to { width: 110px } }\
+             #s { height: 10px; background: blue; animation: w 1s linear infinite }</style>\
+             <div id=box><div id=s></div></div>",
+        );
+        let (bx, sk) = (el(&p, "box"), el(&p, "s"));
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        assert!(l.next_frame(100.0, view).is_some());
+        p.doc.detach(sk);
+        l.invalidate_subtree(&p, bx);
+        l.frame(&p, 200.0, view, &Mono);
+        assert_eq!(l.next_frame(300.0, view), None, "nada mais anima");
+    }
+
+    #[test]
+    fn faint_layer_skips_invisible_opacity_steps() {
+        // Brilho de alfa 0,16 "respirando": passos de opacidade que mudam
+        // menos de meio nível nos pixels não repintam.
+        let p = page(
+            "<style>@keyframes b { from { opacity: 1 } to { opacity: 0.7 } }\
+             #g { width: 300px; height: 200px; background: rgba(249, 115, 22, 0.16);\
+             animation: b 10s linear infinite }</style><div id=g></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        l.frame(&p, 0.0, view, &Mono);
+        // 16 ms = 0,00048 de opacidade: 0,02 nível de alfa nos pixels.
+        let up = l.frame(&p, 16.0, view, &Mono);
+        assert!(up.page.is_empty(), "{up:?}");
+        // 1 s depois: 0,03 de opacidade, 1,2 nível — repinta.
+        let up = l.frame(&p, 1016.0, view, &Mono);
+        assert!(!up.page.is_empty());
     }
 }

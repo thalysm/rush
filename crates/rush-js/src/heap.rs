@@ -1733,6 +1733,12 @@ impl Heap {
         r
     }
 
+    pub(crate) fn intern_js_pinned(&mut self, s: JsString) -> StrRef {
+        let r = self.intern_js(s);
+        self.strings.get_mut(r.0).pinned = true;
+        r
+    }
+
     /// Versão internada de uma string existente.
     pub(crate) fn intern_ref(&mut self, s: StrRef) -> StrRef {
         let c = self.strings.get(s.0);

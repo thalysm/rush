@@ -22,6 +22,7 @@ const COLL: usize = 2;
 const PR: usize = 3;
 const RTF: usize = 4;
 const LF: usize = 5;
+const SEG: usize = 6;
 
 /// Componentes exigidos por `toLocale*` (ToDateTimeOptions).
 pub(crate) const REQ_ANY: u8 = 0;
@@ -49,7 +50,7 @@ pub(crate) fn init(rt: &mut Runtime) {
     let g = rt.global_obj();
     super::hidden(rt, g, "Intl", Value::Object(intl));
 
-    let classes: [(usize, &str, crate::heap::NativeFn, &str); 6] = [
+    let classes: [(usize, &str, crate::heap::NativeFn, &str); 7] = [
         (NF, "NumberFormat", nf_ctor, "Intl.NumberFormat"),
         (DTF, "DateTimeFormat", dtf_ctor, "Intl.DateTimeFormat"),
         (COLL, "Collator", coll_ctor, "Intl.Collator"),
@@ -61,6 +62,7 @@ pub(crate) fn init(rt: &mut Runtime) {
             "Intl.RelativeTimeFormat",
         ),
         (LF, "ListFormat", lf_ctor, "Intl.ListFormat"),
+        (SEG, "Segmenter", seg_ctor, "Intl.Segmenter"),
     ];
     for (i, name, f, tag) in classes {
         let p = new_plain(rt, op);
@@ -92,6 +94,8 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, rp, "formatToParts", rtf_format_to_parts, 2);
     let lp = rt.realm.intl_protos[LF].expect("proto");
     method(rt, lp, "format", lf_format, 1);
+    let sp = rt.realm.intl_protos[SEG].expect("proto");
+    method(rt, sp, "segment", seg_segment, 1);
 }
 
 // ------------------------------------------------------------- locales
@@ -2122,4 +2126,274 @@ fn lf_format(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         }
     };
     Ok(rt.str_value(&s))
+}
+
+// ------------------------------------------------------------- Segmenter
+
+fn seg_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    if rt.native_new_target.is_undefined() {
+        return Err(rt.type_error("Constructor Intl.Segmenter requires 'new'"));
+    }
+    let (o, cfg) = new_intl_object(rt, SEG)?;
+    let (_, tag) = resolve_locale(rt, arg(args, 0))?;
+    put_str(rt, cfg, "locale", &tag);
+    let opts = arg(args, 1);
+    let opts = if opts.is_undefined() {
+        Value::Undefined
+    } else {
+        Value::Object(rt.to_object(opts)?)
+    };
+    let gran = opt_str(rt, opts, "granularity", &["grapheme", "word", "sentence"])?
+        .unwrap_or_else(|| "grapheme".into());
+    put_str(rt, cfg, "granularity", &gran);
+    Ok(Value::Object(o))
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    let c = ch as u32;
+    matches!(
+        c,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xE0100..=0xE01EF
+            | 0x1F3FB..=0x1F3FF
+    )
+}
+
+fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch as u32, 0x1F1E6..=0x1F1FF)
+}
+
+/// Segmenta `text` retornando `(segmento, indice_utf16, is_word_like)`.
+fn compute_segments(text: &str, granularity: &str) -> Vec<(String, usize, Option<bool>)> {
+    let mut out = Vec::new();
+    if text.is_empty() {
+        return out;
+    }
+    match granularity {
+        "word" => {
+            let chars: Vec<char> = text.chars().collect();
+            let mut i = 0;
+            let mut utf16 = 0usize;
+            while i < chars.len() {
+                let start_u16 = utf16;
+                let mut seg = String::new();
+                if chars[i].is_alphanumeric() || chars[i] == '_' {
+                    while i < chars.len()
+                        && (chars[i].is_alphanumeric()
+                            || chars[i] == '_'
+                            || is_combining_mark(chars[i]))
+                    {
+                        seg.push(chars[i]);
+                        utf16 += chars[i].len_utf16();
+                        i += 1;
+                    }
+                    out.push((seg, start_u16, Some(true)));
+                } else if chars[i].is_whitespace() {
+                    while i < chars.len() && chars[i].is_whitespace() {
+                        seg.push(chars[i]);
+                        utf16 += chars[i].len_utf16();
+                        i += 1;
+                    }
+                    out.push((seg, start_u16, Some(false)));
+                } else {
+                    seg.push(chars[i]);
+                    utf16 += chars[i].len_utf16();
+                    i += 1;
+                    out.push((seg, start_u16, Some(false)));
+                }
+            }
+        }
+        "sentence" => {
+            let chars: Vec<char> = text.chars().collect();
+            let mut i = 0;
+            let mut utf16 = 0usize;
+            while i < chars.len() {
+                let start_u16 = utf16;
+                let mut seg = String::new();
+                while i < chars.len() {
+                    let ch = chars[i];
+                    seg.push(ch);
+                    utf16 += ch.len_utf16();
+                    i += 1;
+                    if matches!(ch, '.' | '!' | '?' | '\u{3002}' | '\u{FF01}' | '\u{FF1F}') {
+                        while i < chars.len() && matches!(chars[i], '"' | '\'' | ')' | ']' | ' ') {
+                            seg.push(chars[i]);
+                            utf16 += chars[i].len_utf16();
+                            i += 1;
+                            if chars[i - 1] == ' ' {
+                                while i < chars.len() && chars[i] == ' ' {
+                                    seg.push(chars[i]);
+                                    utf16 += chars[i].len_utf16();
+                                    i += 1;
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                out.push((seg, start_u16, None));
+            }
+        }
+        _ => {
+            // grapheme
+            let chars: Vec<char> = text.chars().collect();
+            let mut i = 0;
+            let mut utf16 = 0usize;
+            while i < chars.len() {
+                let start_u16 = utf16;
+                let mut seg = String::new();
+                let ch = chars[i];
+                seg.push(ch);
+                utf16 += ch.len_utf16();
+                i += 1;
+                if ch == '\r' && i < chars.len() && chars[i] == '\n' {
+                    seg.push('\n');
+                    utf16 += 1;
+                    i += 1;
+                } else if is_regional_indicator(ch)
+                    && i < chars.len()
+                    && is_regional_indicator(chars[i])
+                {
+                    seg.push(chars[i]);
+                    utf16 += chars[i].len_utf16();
+                    i += 1;
+                } else {
+                    while i < chars.len() {
+                        if is_combining_mark(chars[i]) {
+                            seg.push(chars[i]);
+                            utf16 += chars[i].len_utf16();
+                            i += 1;
+                        } else if chars[i] == '\u{200D}' && i + 1 < chars.len() {
+                            seg.push(chars[i]);
+                            utf16 += 1;
+                            i += 1;
+                            seg.push(chars[i]);
+                            utf16 += chars[i].len_utf16();
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out.push((seg, start_u16, None));
+            }
+        }
+    }
+    out
+}
+
+fn make_segment_data(
+    rt: &mut Runtime,
+    seg: &str,
+    index: usize,
+    input: Value,
+    word_like: Option<bool>,
+) -> Value {
+    let op = rt.realm.object_proto;
+    let o = new_plain(rt, op);
+    let mark = rt.temp_roots.len();
+    rt.temp_roots.push(Value::Object(o));
+    let k_seg = rt.heap.key_from_rust("segment");
+    let v_seg = rt.str_value(seg);
+    rt.define_data(o, k_seg, v_seg, DEFAULT_ATTRS);
+    let k_idx = rt.heap.key_from_rust("index");
+    rt.define_data(o, k_idx, Value::Number(index as f64), DEFAULT_ATTRS);
+    let k_in = rt.heap.key_from_rust("input");
+    rt.define_data(o, k_in, input, DEFAULT_ATTRS);
+    if let Some(wl) = word_like {
+        let k_wl = rt.heap.key_from_rust("isWordLike");
+        rt.define_data(o, k_wl, Value::Bool(wl), DEFAULT_ATTRS);
+    }
+    rt.temp_roots.truncate(mark);
+    Value::Object(o)
+}
+
+fn seg_segment(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    let cfg = cfg_of(rt, this, SEG, "Intl.Segmenter.prototype.segment")?;
+    let gran = cfg_string(rt, cfg, "granularity").unwrap_or_else(|| "grapheme".into());
+    let input_str = rt.to_rust(arg(args, 0))?;
+    let input_val = rt.str_value(&input_str);
+    let mark = rt.temp_roots.len();
+    rt.temp_roots.push(input_val);
+
+    let segs = compute_segments(&input_str, &gran);
+    let mut vals = Vec::with_capacity(segs.len());
+    for (seg, idx, wl) in &segs {
+        let obj = make_segment_data(rt, seg, *idx, input_val, *wl);
+        rt.temp_roots.push(obj);
+        vals.push(obj);
+    }
+    let arr = rt.alloc_array(vals);
+    rt.temp_roots.push(Value::Object(arr));
+
+    let op = rt.realm.object_proto;
+    let segments_obj = new_plain(rt, op);
+    rt.temp_roots.push(Value::Object(segments_obj));
+
+    let containing_fn = rt.make_native("containing", seg_containing, 1, false, Value::Object(arr));
+    let k_cont = rt.heap.key_from_rust("containing");
+    rt.define_data(
+        segments_obj,
+        k_cont,
+        Value::Object(containing_fn),
+        crate::heap::HIDDEN,
+    );
+
+    let iter_fn = rt.make_native("[Symbol.iterator]", seg_iter, 0, false, Value::Object(arr));
+    let k_iter = Key::Sym(rt.syms.iterator);
+    rt.define_data(
+        segments_obj,
+        k_iter,
+        Value::Object(iter_fn),
+        crate::heap::HIDDEN,
+    );
+
+    rt.temp_roots.truncate(mark);
+    Ok(Value::Object(segments_obj))
+}
+
+fn seg_containing(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    let Value::Object(arr) = rt.callee_data() else {
+        return Ok(Value::Undefined);
+    };
+    let idx = rt.to_number(arg(args, 0))?;
+    if !idx.is_finite() || idx < 0.0 {
+        return Ok(Value::Undefined);
+    }
+    let target = idx.trunc() as usize;
+    let len = rt.heap.obj(arr).elements().len();
+    for i in 0..len {
+        let Some(v @ Value::Object(o)) = rt.heap.obj(arr).elements().get(i) else {
+            continue;
+        };
+        let k_idx = rt.heap.key_from_rust("index");
+        let k_seg = rt.heap.key_from_rust("segment");
+        let start = match rt.get_prop(Value::Object(o), k_idx)? {
+            Value::Number(n) => n as usize,
+            _ => continue,
+        };
+        let seg_len = match rt.get_prop(Value::Object(o), k_seg)? {
+            Value::String(s) => rt.heap.str(s).len(),
+            _ => 0,
+        };
+        if target >= start && target < start + seg_len {
+            return Ok(v);
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn seg_iter(rt: &mut Runtime, _: Value, _: &[Value]) -> NResult {
+    let Value::Object(arr) = rt.callee_data() else {
+        return Err(rt.type_error("Invalid Segments iterator"));
+    };
+    let k_iter = Key::Sym(rt.syms.iterator);
+    let f = rt.get_prop(Value::Object(arr), k_iter)?;
+    rt.call(f, Value::Object(arr), &[]).map_err(|e| e.value)
 }

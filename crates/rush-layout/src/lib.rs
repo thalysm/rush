@@ -35,13 +35,13 @@ use std::sync::Arc;
 use lines::{Atomic, Frag, FragKind, Lines};
 use rush_dom::{Document, ElementData, NodeData, NodeId};
 use rush_gfx::{
-    Affine, Blend, Color, DisplayItem, Filter, FontSpec, Gradient, GradientKind, Image, Layer,
-    Mask, MaskComposite, MaskImage, MaskLayer, Radii, Rect, Shadow, TextMeasurer,
+    Affine, Blend, ClipShape, Color, DisplayItem, Filter, FontSpec, Gradient, GradientKind, Image,
+    Layer, Mask, MaskComposite, MaskImage, MaskLayer, Radii, Rect, Shadow, TextMeasurer,
 };
 use rush_style::{
-    Align, BgBox, BgImage, BgPos, BgSize, Clear, ComputedStyle, Display, Float, GradSpec, Justify,
-    Len, ListStyle, MaskSpec, ObjectFit, Position, RadialExtent, Styles, TextAlign, TextTransform,
-    Track, TrackMax, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, RIGHT, TOP, UNDERLINE,
+    Align, BgBox, BgImage, BgPos, BgSize, Clear, ClipPath, ComputedStyle, Display, Float, GradSpec,
+    Justify, Len, ListStyle, MaskSpec, ObjectFit, Position, RadialExtent, Styles, TextAlign,
+    TextTransform, Track, TrackMax, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, RIGHT, TOP, UNDERLINE,
 };
 
 /// Imagem decodificada e seu tamanho intrínseco em px CSS.
@@ -50,6 +50,10 @@ pub struct Picture {
     pub image: Arc<Image>,
     pub width: f32,
     pub height: f32,
+    /// SVG com `viewBox` e `preserveAspectRatio` diferente de `none`: numa
+    /// caixa de outra proporção, o desenho se encaixa centralizado (como
+    /// `object-fit: contain`) em vez de esticar.
+    pub svg_meet: bool,
 }
 
 /// Imagens já baixadas, pela URL como aparece no `src` do documento ou, para
@@ -129,6 +133,98 @@ pub struct LayoutTree {
     pub tags: Vec<PaintTag>,
     pub sticky: Vec<StickyBox>,
     pub scrolls: Vec<ScrollBox>,
+}
+
+/// Chave de reutilização de uma subárvore de bloco.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockKey {
+    cb_w: u32,
+    cb_h: Option<u32>,
+    force_w: Option<u32>,
+    force_h: Option<u32>,
+    alpha: u32,
+    fixed_mode: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedBlock {
+    key: BlockKey,
+    x: f32,
+    y: f32,
+    height: f32,
+    items: Vec<It>,
+    links: Vec<LinkArea>,
+}
+
+/// Cache persistente entre layouts incrementais: guarda larguras intrínsecas
+/// (min/max-content) e subárvores de bloco limpas.
+#[derive(Debug, Default)]
+pub struct LayoutCache {
+    max_content: HashMap<NodeId, f32>,
+    min_content: HashMap<NodeId, f32>,
+    blocks: HashMap<NodeId, CachedBlock>,
+}
+
+impl LayoutCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.max_content.clear();
+        self.min_content.clear();
+        self.blocks.clear();
+    }
+
+    /// Invalida `node`, todos os seus descendentes e todos os seus ancestrais.
+    pub fn invalidate_node(&mut self, doc: &Document, node: NodeId) {
+        self.remove_entry(node);
+        for d in doc.descendants(node) {
+            self.remove_entry(d);
+        }
+        let mut cur = doc.parent(node);
+        while let Some(p) = cur {
+            self.remove_entry(p);
+            cur = doc.parent(p);
+        }
+    }
+
+    /// Invalida um conjunto de nós (mais seus descendentes e ancestrais).
+    pub fn invalidate_nodes(&mut self, doc: &Document, nodes: &[NodeId]) {
+        if self.max_content.is_empty() && self.min_content.is_empty() && self.blocks.is_empty() {
+            return;
+        }
+        for &n in nodes {
+            self.remove_entry(n);
+            for d in doc.descendants(n) {
+                self.remove_entry(d);
+            }
+            let mut cur = doc.parent(n);
+            while let Some(p) = cur {
+                if !self.remove_entry(p) {
+                    // Ancestral já estava limpo? Ainda pode ter outro campo no cache,
+                    // então continuamos só se precisarmos — remove_entry checa os 3.
+                }
+                cur = doc.parent(p);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_entry(&mut self, n: NodeId) -> bool {
+        let a = self.max_content.remove(&n).is_some();
+        let b = self.min_content.remove(&n).is_some();
+        let c = self.blocks.remove(&n).is_some();
+        a || b || c
+    }
+
+    pub fn cached_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn cached_intrinsics(&self) -> usize {
+        self.max_content.len() + self.min_content.len()
+    }
 }
 
 /// O que um controle de formulário mostra (ver `Lay::control_info`).
@@ -273,14 +369,50 @@ pub fn layout_with_frames(
     view_scroll: [f32; 2],
     box_scrolls: &HashMap<NodeId, [f32; 2]>,
 ) -> LayoutTree {
+    layout_with_cache(
+        doc,
+        styles,
+        viewport_w,
+        viewport_h,
+        m,
+        images,
+        frames,
+        view_scroll,
+        box_scrolls,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layout_with_cache(
+    doc: &Document,
+    styles: &Styles,
+    viewport_w: f32,
+    viewport_h: f32,
+    m: &dyn TextMeasurer,
+    images: &Images,
+    frames: Option<&Frames>,
+    view_scroll: [f32; 2],
+    box_scrolls: &HashMap<NodeId, [f32; 2]>,
+    mut cache: Option<&mut LayoutCache>,
+) -> LayoutTree {
     // Fontes pedidas por `ch`/`ex`/`cap`/`ic` nesta cascata: medidas agora
     // valem na próxima (o `Live` refaz a cascata na hora).
     rush_style::measure_missing_fonts(m);
+    let orig_nodes = doc.len();
     // `::before`/`::after` viram elementos numa cópia do documento.
     let generated = rush_style::materialize_pseudos(doc, styles);
     let (doc, styles) = match &generated {
         Some((d, s)) => (d, s),
         None => (doc, styles),
+    };
+    let (init_max, init_min, init_blocks) = match cache.as_deref_mut() {
+        Some(c) => (
+            std::mem::take(&mut c.max_content),
+            std::mem::take(&mut c.min_content),
+            std::mem::take(&mut c.blocks),
+        ),
+        None => (HashMap::new(), HashMap::new(), HashMap::new()),
     };
     let mut l = Lay {
         doc,
@@ -302,8 +434,11 @@ pub fn layout_with_frames(
         cb_h: Some(viewport_h),
         static_pos: (0.0, 0.0),
         viewport: Rect::new(0.0, 0.0, viewport_w, viewport_h),
-        max_cache: RefCell::new(HashMap::new()),
-        min_cache: RefCell::new(HashMap::new()),
+        max_cache: RefCell::new(init_max),
+        min_cache: RefCell::new(init_min),
+        block_cache: init_blocks,
+        use_block_cache: cache.is_some(),
+        orig_nodes,
         stats: Stats::default(),
         floats: Vec::new(),
         order: tree_order(doc),
@@ -355,15 +490,29 @@ pub fn layout_with_frames(
     if std::env::var_os("RUSH_LAYOUT_STATS").is_some_and(|v| v != "0") {
         let s = &l.stats;
         eprintln!(
-            "layout: {:.1} ms · blocos: {} · re-layouts: {} · grades refeitas: {} · tamanhos intrínsecos: {} · quebras de linha: {} · svg: {:.1} ms",
+            "layout: {:.1} ms · blocos: {} (cache: {}) · re-layouts: {} · grades refeitas: {} · tamanhos intrínsecos: {} · quebras de linha: {} · svg: {:.1} ms",
             t0.elapsed().as_secs_f64() * 1000.0,
             s.blocks.get(),
+            s.cache_hits.get(),
             s.relayouts.get(),
             s.grid_redo.get(),
             s.intrinsic.get(),
             s.lines.get(),
             s.svg_us.get() as f64 / 1000.0,
         );
+    }
+    if let Some(c) = cache {
+        let mut max_c = std::mem::take(&mut *l.max_cache.borrow_mut());
+        let mut min_c = std::mem::take(&mut *l.min_cache.borrow_mut());
+        let mut blocks_c = std::mem::take(&mut l.block_cache);
+        if generated.is_some() {
+            max_c.retain(|n, _| (n.0 as usize) < orig_nodes);
+            min_c.retain(|n, _| (n.0 as usize) < orig_nodes);
+            blocks_c.retain(|n, _| (n.0 as usize) < orig_nodes);
+        }
+        c.max_content = max_c;
+        c.min_content = min_c;
+        c.blocks = blocks_c;
     }
     let links = std::mem::take(&mut l.links);
     let sticky = std::mem::take(&mut l.sticky_out);
@@ -822,6 +971,9 @@ struct Lay<'a> {
     viewport: Rect,
     max_cache: RefCell<HashMap<NodeId, f32>>,
     min_cache: RefCell<HashMap<NodeId, f32>>,
+    block_cache: HashMap<NodeId, CachedBlock>,
+    use_block_cache: bool,
+    orig_nodes: usize,
     stats: Stats,
     /// Flutuantes do contexto de formatação de bloco atual (coordenadas da
     /// página); cada raiz de BFC começa uma lista nova.
@@ -855,6 +1007,7 @@ struct FloatBox {
 #[derive(Default)]
 struct Stats {
     blocks: std::cell::Cell<u32>,
+    cache_hits: std::cell::Cell<u32>,
     relayouts: std::cell::Cell<u32>,
     grid_redo: std::cell::Cell<u32>,
     intrinsic: std::cell::Cell<u32>,
@@ -865,6 +1018,81 @@ struct Stats {
 impl Stats {
     fn bump(c: &std::cell::Cell<u32>) {
         c.set(c.get() + 1);
+    }
+}
+
+fn resolve_clip_path(cp: &ClipPath, rect: Rect) -> ClipShape {
+    match cp {
+        ClipPath::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            radii,
+        } => {
+            let t = top.or_zero(rect.h);
+            let r = right.or_zero(rect.w);
+            let b = bottom.or_zero(rect.h);
+            let l = left.or_zero(rect.w);
+            let ir = Rect::new(
+                rect.x + l,
+                rect.y + t,
+                (rect.w - l - r).max(0.0),
+                (rect.h - t - b).max(0.0),
+            );
+            let rad = Radii {
+                x: [
+                    radii[0].0.or_zero(ir.w).max(0.0),
+                    radii[1].0.or_zero(ir.w).max(0.0),
+                    radii[2].0.or_zero(ir.w).max(0.0),
+                    radii[3].0.or_zero(ir.w).max(0.0),
+                ],
+                y: [
+                    radii[0].1.or_zero(ir.h).max(0.0),
+                    radii[1].1.or_zero(ir.h).max(0.0),
+                    radii[2].1.or_zero(ir.h).max(0.0),
+                    radii[3].1.or_zero(ir.h).max(0.0),
+                ],
+            };
+            ClipShape::Inset(ir, rad)
+        }
+        ClipPath::Circle { r, cx, cy } => {
+            let ox = rect.x + cx.offset(rect.w, 0.0);
+            let oy = rect.y + cy.offset(rect.h, 0.0);
+            let ref_diag = (rect.w * rect.w + rect.h * rect.h).sqrt() / std::f32::consts::SQRT_2;
+            let rad = match r {
+                Some(len) => len.or_zero(ref_diag).max(0.0),
+                None => {
+                    let dx = (ox - rect.x).abs().min((rect.x + rect.w - ox).abs());
+                    let dy = (oy - rect.y).abs().min((rect.y + rect.h - oy).abs());
+                    dx.min(dy).max(0.0)
+                }
+            };
+            ClipShape::Circle {
+                cx: ox,
+                cy: oy,
+                r: rad,
+            }
+        }
+        ClipPath::Ellipse { rx, ry, cx, cy } => {
+            let ox = rect.x + cx.offset(rect.w, 0.0);
+            let oy = rect.y + cy.offset(rect.h, 0.0);
+            let dx = (ox - rect.x).abs().min((rect.x + rect.w - ox).abs());
+            let dy = (oy - rect.y).abs().min((rect.y + rect.h - oy).abs());
+            let erx = rx.map_or(dx, |l| l.or_zero(rect.w)).max(0.0);
+            let ery = ry.map_or(dy, |l| l.or_zero(rect.h)).max(0.0);
+            ClipShape::Ellipse {
+                cx: ox,
+                cy: oy,
+                rx: erx,
+                ry: ery,
+            }
+        }
+        ClipPath::Polygon(pts) => ClipShape::Polygon(
+            pts.iter()
+                .map(|(lx, ly)| (rect.x + lx.or_zero(rect.w), rect.y + ly.or_zero(rect.h)))
+                .collect(),
+        ),
     }
 }
 
@@ -945,7 +1173,13 @@ fn resolve_gradient(g: &GradSpec, r: Rect) -> Option<Gradient> {
     if n == 0 || r.w <= 0.0 || r.h <= 0.0 {
         return None;
     }
-    let kind = if g.radial {
+    let kind = if g.conic {
+        GradientKind::Conic {
+            cx: g.at.0 * r.w,
+            cy: g.at.1 * r.h,
+            from_deg: g.angle,
+        }
+    } else if g.radial {
         let (cx, cy) = (g.at.0 * r.w, g.at.1 * r.h);
         let (fx, fy) = (cx.max(r.w - cx), cy.max(r.h - cy));
         let (nx, ny) = (cx.min(r.w - cx).max(0.0), cy.min(r.h - cy).max(0.0));
@@ -1000,6 +1234,7 @@ fn resolve_gradient(g: &GradSpec, r: Rect) -> Option<Gradient> {
             (r.w * a.sin()).abs() + (r.h * a.cos()).abs()
         }
         GradientKind::Radial { rx, .. } => rx,
+        GradientKind::Conic { .. } => 100.0,
     }
     .max(1e-3);
     let mut pos: Vec<Option<f32>> = g
@@ -1465,7 +1700,9 @@ impl<'a> Lay<'a> {
         // `will-change`).
         let blend = s.blend != Blend::Normal;
         let masked = s.mask.as_ref().is_some_and(|m| m.is_active());
-        let effects = s.has_transform() || s.has_filter() || blend || s.will_animate || masked;
+        let clipped = s.ext.as_ref().is_some_and(|e| e.clip_path.is_some());
+        let effects =
+            s.has_transform() || s.has_filter() || blend || s.will_animate || masked || clipped;
         let lift = positioned || s.opacity < 1.0 || s.isolate || effects;
         let ctx = z.is_some()
             || s.opacity < 1.0
@@ -1508,6 +1745,7 @@ impl<'a> Lay<'a> {
             || s.isolate
             || s.will_animate
             || masked
+            || clipped
             || sticky
         {
             let mut l = Layer::new(Rect::default());
@@ -1602,6 +1840,7 @@ impl<'a> Lay<'a> {
                 && l.round_clip.is_none()
                 && l.blend == Blend::Normal
                 && l.mask.is_none()
+                && l.clip_path.is_none()
                 && l.owner == 0;
             if dead[id] || kids[id] > 0 || direct[id] > 1 || !simple {
                 continue;
@@ -1768,10 +2007,64 @@ impl<'a> Lay<'a> {
         let Some(s) = self.style(node) else {
             return 0.0;
         };
+        let cacheable = self.use_block_cache
+            && (node.0 as usize) < self.orig_nodes
+            && s.position == Position::Static
+            && self.floats.is_empty()
+            && self.table_cols.is_empty()
+            && self.hrefs.is_empty()
+            && !s.has_transform()
+            && !s.will_animate
+            && s.paint_tag == 0
+            && !matches!(
+                s.display,
+                Display::Table | Display::TableRow | Display::TableCell
+            );
+        let bkey = BlockKey {
+            cb_w: cb_w.to_bits(),
+            cb_h: self.cb_h.map(f32::to_bits),
+            force_w: force.w.map(f32::to_bits),
+            force_h: force.h.map(f32::to_bits),
+            alpha: self.alpha.to_bits(),
+            fixed_mode: self.fixed_mode,
+        };
+        if cacheable {
+            if let Some(cb) = self.block_cache.get(&node) {
+                if cb.key == bkey {
+                    Stats::bump(&self.stats.cache_hits);
+                    let dx = x - cb.x;
+                    let dy = y - cb.y;
+                    let moved = dx != 0.0 || dy != 0.0;
+                    let cur_key = self.key;
+                    let cur_layer = self.layer;
+                    self.items.reserve(cb.items.len());
+                    for it in &cb.items {
+                        let mut c = it.clone();
+                        if moved {
+                            c.translate(dx, dy);
+                        }
+                        c.key = cur_key;
+                        c.layer = cur_layer;
+                        self.items.push(c);
+                    }
+                    self.links.reserve(cb.links.len());
+                    for l in &cb.links {
+                        let mut c = l.clone();
+                        if moved {
+                            c.rect = c.rect.translate(dx, dy);
+                        }
+                        self.links.push(c);
+                    }
+                    return cb.height;
+                }
+            }
+        }
         Stats::bump(&self.stats.blocks);
         // Marca antes de `enter`: a camada do próprio elemento acompanha os
         // deslocamentos da caixa.
         let start = self.mark();
+        let entry_key = self.key;
+        let entry_layer = self.layer;
         let (saved, box_key) = self.enter(node, s);
         let parent_cb_h = self.cb_h;
         let replaced = self.is_replaced(node);
@@ -2097,16 +2390,18 @@ impl<'a> Lay<'a> {
             }
         }
         // `<a>` como bloco (cartões, menus): a caixa inteira é clicável.
-        if let Some(e) = self.doc.element(node).filter(|e| &*e.tag == "a") {
-            if let Some(href) = e.attr("href").map(str::trim).filter(|h| !h.is_empty()) {
-                let new_tab = e
-                    .attr("target")
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
-                self.links.push(LinkArea {
-                    rect,
-                    href: href.into(),
-                    new_tab,
-                });
+        if !s.inh().pointer_events_none {
+            if let Some(e) = self.doc.element(node).filter(|e| &*e.tag == "a") {
+                if let Some(href) = e.attr("href").map(str::trim).filter(|h| !h.is_empty()) {
+                    let new_tab = e
+                        .attr("target")
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
+                    self.links.push(LinkArea {
+                        rect,
+                        href: href.into(),
+                        new_tab,
+                    });
+                }
             }
         }
         // Caixa pedida pelo motor (hover, animações; ver `ComputedStyle::anchor`).
@@ -2161,6 +2456,10 @@ impl<'a> Lay<'a> {
                 let mask = self.resolve_mask(m, rect).map(Box::new);
                 self.layers[saved.own as usize - 1].l.mask = mask;
             }
+            if let Some(cp) = s.ext.as_deref().and_then(|e| e.clip_path.as_deref()) {
+                let shape = resolve_clip_path(cp, rect);
+                self.layers[saved.own as usize - 1].l.clip_path = Some(Box::new(shape));
+            }
         }
         self.shift(start, None, dx, dy);
         if s.position == Position::Sticky {
@@ -2178,6 +2477,30 @@ impl<'a> Lay<'a> {
             });
         }
         self.leave(saved);
+        let item_count = self.items.len() - start.items;
+        if cacheable
+            && item_count <= 96
+            && self.floats.is_empty()
+            && self.pend.len() == start.pend
+            && self.layers.len() == start.layers
+            && self.sticky_pend.len() == start.sticky
+            && self.scrolls_out.len() == start.scrolls
+            && self.items[start.items..]
+                .iter()
+                .all(|it| it.key == entry_key && it.layer == entry_layer && it.tag.is_none())
+        {
+            self.block_cache.insert(
+                node,
+                CachedBlock {
+                    key: bkey,
+                    x,
+                    y,
+                    height: bh,
+                    items: self.items[start.items..].to_vec(),
+                    links: self.links[start.links..].to_vec(),
+                },
+            );
+        }
         bh
     }
 
@@ -2957,7 +3280,15 @@ impl<'a> Lay<'a> {
         // Linhas ao lado de flutuantes ficam mais curtas (estimadas com a
         // altura de linha do bloco).
         let lh = self.line_h(cs);
-        let widths = self.line_widths(x, y, w, lh);
+        let mut widths = self.line_widths(x, y, w, lh);
+        let indent = cs.inh().text_indent.map_or(0.0, |l| l.or_zero(w));
+        if indent != 0.0 {
+            if widths.is_empty() {
+                widths.push((w - indent).max(0.0));
+            } else {
+                widths[0] = (widths[0] - indent).max(0.0);
+            }
+        }
         Stats::bump(&self.stats.lines);
         let mut done = break_lines(self.m, &pieces, w, &widths, cs, &mut atomics);
         // `text-wrap: balance`: a menor largura que mantém o número de
@@ -2987,16 +3318,42 @@ impl<'a> Lay<'a> {
                 done = break_lines(self.m, &pieces, hi, &[], cs, &mut atomics);
             }
         }
+        // `-webkit-line-clamp`: corta no número máximo de linhas e marca a última para reticências.
+        let mut clamped = false;
+        if let Some(max_lines) = cs.ext().line_clamp {
+            let max_lines = max_lines as usize;
+            if max_lines > 0 && done.len() > max_lines {
+                done.truncate(max_lines);
+                clamped = true;
+            }
+        }
+        let ellipsis_overflow = cs.overflow[0] && cs.ext().text_overflow_ellipsis;
+        let last_idx = done.len().saturating_sub(1);
         let mut cy = y;
         for (i, line) in done.iter().enumerate() {
-            let (lx, lw) = match widths.get(i) {
-                Some(&lw) => {
-                    let (l, r) = self.float_band(cy, lh, x, x + w);
-                    (l, lw.min(r - l).max(0.0))
+            let (mut lx, mut lw) = if i == 0 && indent != 0.0 && widths.len() == 1 {
+                (x + indent, (w - indent).max(0.0))
+            } else {
+                match widths.get(i) {
+                    Some(&lw) => {
+                        let (l, r) = self.float_band(cy, lh, x, x + w);
+                        if i == 0 && indent != 0.0 {
+                            (l + indent, lw.min((r - l - indent).max(0.0)).max(0.0))
+                        } else {
+                            (l, lw.min(r - l).max(0.0))
+                        }
+                    }
+                    None => (x, w),
                 }
-                None => (x, w),
             };
-            cy += self.emit_line(line, &atomics, cs, lx, cy, lw);
+            let force_ell = clamped && i == last_idx;
+            let line_w = line.last().map_or(0.0, |f| f.x + f.w);
+            if force_ell || (ellipsis_overflow && line_w > lw + 0.5) {
+                cy += self.emit_line_ellipsis(line, &atomics, cs, lx, cy, lw, force_ell);
+            } else {
+                cy += self.emit_line(line, &atomics, cs, lx, cy, lw);
+            }
+            let _ = (&mut lx, &mut lw);
         }
         cy - y
     }
@@ -3204,6 +3561,104 @@ impl<'a> Lay<'a> {
                     self.emit_atomic_frag(fx, baseline, atomics[*idx], *link);
                 }
             }
+        }
+        line_h
+    }
+
+    /// Emite uma linha truncada com reticências (`text-overflow: ellipsis` ou
+    /// `-webkit-line-clamp`) quando o conteúdo excede `w` (ou `force` = true).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_line_ellipsis(
+        &mut self,
+        frags: &[Frag<'a>],
+        atomics: &[Atomic],
+        cs: &'a ComputedStyle,
+        x: f32,
+        y: f32,
+        w: f32,
+        force: bool,
+    ) -> f32 {
+        let (strut_above, strut_h) = self.line_box(cs);
+        let mut above = strut_above;
+        let mut below = strut_h - strut_above;
+        for f in frags {
+            match &f.kind {
+                FragKind::Text { s, .. } => {
+                    let (a, h) = self.line_box(s);
+                    above = above.max(a);
+                    below = below.max(h - a);
+                }
+                FragKind::Atomic { idx, .. } => above = above.max(atomics[*idx].h),
+            }
+        }
+        let baseline = y + above;
+        let line_h = above + below;
+        let ell = "\u{2026}";
+        let ell_font = cs.font();
+        let ell_w = self.m.advance(ell, &ell_font);
+        let budget = (w - ell_w).max(0.0);
+        let mut ell_x = x;
+        let mut ell_style = cs;
+        let mut ell_link = None;
+        let mut emitted_ell = false;
+
+        for f in frags {
+            if f.x >= budget {
+                break;
+            }
+            let fx = x + f.x;
+            match &f.kind {
+                FragKind::Text { text, s, link, bg } => {
+                    ell_style = s;
+                    ell_link = *link;
+                    if f.x + f.w <= budget {
+                        self.emit_text_frag(fx, y, f.w, baseline, line_h, text, s, *link, *bg);
+                        ell_x = fx + f.w;
+                    } else {
+                        let rem = (budget - f.x).max(0.0);
+                        let font = s.font();
+                        let mut end = 0usize;
+                        let mut cur_w = 0.0f32;
+                        for (idx, ch) in text.char_indices() {
+                            let next_end = idx + ch.len_utf8();
+                            let nw = self.m.advance(&text[..next_end], &font);
+                            if nw > rem {
+                                break;
+                            }
+                            end = next_end;
+                            cur_w = nw;
+                        }
+                        let prefix = text[..end].trim_end();
+                        let pw = if prefix.len() == end {
+                            cur_w
+                        } else {
+                            self.m.advance(prefix, &font)
+                        };
+                        if !prefix.is_empty() {
+                            self.emit_text_frag(fx, y, pw, baseline, line_h, prefix, s, *link, *bg);
+                        }
+                        ell_x = fx + pw;
+                        self.emit_text_frag(
+                            ell_x, y, ell_w, baseline, line_h, ell, s, *link, false,
+                        );
+                        emitted_ell = true;
+                        break;
+                    }
+                }
+                FragKind::Atomic { idx, link } => {
+                    if f.x + f.w <= budget {
+                        self.emit_atomic_frag(fx, baseline, atomics[*idx], *link);
+                        ell_x = fx + f.w;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if !emitted_ell && (force || frags.last().is_some_and(|f| f.x + f.w > w + 0.5)) {
+            self.emit_text_frag(
+                ell_x, y, ell_w, baseline, line_h, ell, ell_style, ell_link, false,
+            );
         }
         line_h
     }
@@ -3962,7 +4417,16 @@ impl<'a> Lay<'a> {
 
     fn paint_fit_image(&mut self, pic: &Picture, s: &ComputedStyle, content: Rect, radii: Radii) {
         let (iw, ih) = (pic.width.max(1e-3), pic.height.max(1e-3));
-        let dest = match s.object_fit {
+        let pos = s
+            .ext()
+            .object_position
+            .unwrap_or([BgPos::CENTER, BgPos::CENTER]);
+        // O SVG se ajusta ao próprio `viewBox` dentro da caixa (`fill`).
+        let fit = match s.object_fit {
+            ObjectFit::Fill if pic.svg_meet => ObjectFit::Contain,
+            f => f,
+        };
+        let dest = match fit {
             ObjectFit::Fill => content,
             fit => {
                 let k = match fit {
@@ -3972,8 +4436,8 @@ impl<'a> Lay<'a> {
                 };
                 let (w, h) = (iw * k, ih * k);
                 Rect::new(
-                    content.x + (content.w - w) / 2.0,
-                    content.y + (content.h - h) / 2.0,
+                    content.x + pos[0].offset(content.w, w),
+                    content.y + pos[1].offset(content.h, h),
                     w,
                     h,
                 )
@@ -4433,16 +4897,35 @@ impl<'a> Lay<'a> {
                         .map(|l| self.m.advance(l, &font))
                         .fold(0.0, f32::max)
                 } else {
-                    let collapsed: String =
-                        text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-                    let lead = if text.starts_with(|c: char| c.is_ascii_whitespace())
-                        && !collapsed.is_empty()
-                    {
-                        1.0
-                    } else {
+                    let mut out = String::new();
+                    let mut in_ws = false;
+                    let mut lead = false;
+                    for ch in text.chars() {
+                        if ch.is_ascii_whitespace() {
+                            if out.is_empty() {
+                                lead = true;
+                            } else {
+                                in_ws = true;
+                            }
+                        } else {
+                            if in_ws {
+                                out.push(' ');
+                                in_ws = false;
+                            }
+                            out.push(ch);
+                        }
+                    }
+                    
+                    if out.is_empty() {
                         0.0
-                    };
-                    self.m.advance(&collapsed, &font) + lead * self.m.advance(" ", &font)
+                    } else {
+                        self.m.advance(&out, &font)
+                            + if lead {
+                                self.m.advance(" ", &font)
+                            } else {
+                                0.0
+                            }
+                    }
                 }
             }
             NodeData::Element(e) => {
@@ -5796,6 +6279,35 @@ impl<'a> Lay<'a> {
     }
 
     fn table_columns(&self, table: NodeId, w: f32, fill: bool) -> Vec<f32> {
+        let fixed = self
+            .style(table)
+            .is_some_and(|s| s.ext().table_layout_fixed);
+        if fixed && fill && w > 0.0 {
+            if let Some(first_row) = self.rows_of(table).into_iter().next() {
+                let mut spec: Vec<Option<f32>> = Vec::new();
+                for (cell, span) in self.cells_of(first_row) {
+                    let cw = self.style(cell).and_then(|s| s.width.resolve(w));
+                    let each = cw.map(|v| v / span.max(1) as f32);
+                    for _ in 0..span.max(1) {
+                        spec.push(each);
+                    }
+                }
+                if !spec.is_empty() {
+                    let known: f32 = spec.iter().flatten().sum();
+                    let autos = spec.iter().filter(|x| x.is_none()).count();
+                    let rem = (w - known).max(0.0);
+                    let auto_w = if autos > 0 { rem / autos as f32 } else { 0.0 };
+                    let mut cols: Vec<f32> =
+                        spec.into_iter().map(|x| x.unwrap_or(auto_w)).collect();
+                    let sum: f32 = cols.iter().sum();
+                    if sum > 0.0 && (sum > w || (autos == 0 && sum < w)) {
+                        let k = w / sum;
+                        cols.iter_mut().for_each(|c| *c *= k);
+                    }
+                    return cols;
+                }
+            }
+        }
         let mut cols: Vec<f32> = Vec::new();
         for row in self.rows_of(table) {
             let mut j = 0;

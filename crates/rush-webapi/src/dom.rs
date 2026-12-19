@@ -4426,6 +4426,21 @@ pub(crate) fn media_play_js(rt: &mut Runtime, _this: Value, args: &[Value]) -> R
     Ok(Value::Undefined)
 }
 
+pub(crate) fn media_set_rate_js(rt: &mut Runtime, _this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    let rate = num_arg(rt, args, 1)?;
+    let rate = if rate.is_finite() {
+        rate.clamp(0.0625, 16.0)
+    } else {
+        1.0
+    };
+    with(|s| {
+        s.media_cmds
+            .push((id.0, crate::MediaCmd::SetPlaybackRate(rate)));
+    });
+    Ok(Value::Undefined)
+}
+
 fn media_pause_fn(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
     with(|s| media_pause_node(s, id));

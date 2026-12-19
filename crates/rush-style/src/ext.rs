@@ -155,6 +155,31 @@ pub struct ContainerSpec {
     pub names: Vec<Box<str>>,
 }
 
+/// Forma CSS de `clip-path` (resolvida no layout usando a border box).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipPath {
+    Inset {
+        top: Len,
+        right: Len,
+        bottom: Len,
+        left: Len,
+        radii: [(Len, Len); 4],
+    },
+    Circle {
+        /// `None` = `closest-side`.
+        r: Option<Len>,
+        cx: BgPos,
+        cy: BgPos,
+    },
+    Ellipse {
+        rx: Option<Len>,
+        ry: Option<Len>,
+        cx: BgPos,
+        cy: BgPos,
+    },
+    Polygon(Vec<(Len, Len)>),
+}
+
 /// Propriedades raras não herdadas.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ext {
@@ -169,6 +194,18 @@ pub struct Ext {
     pub appearance_none: bool,
     pub container: Option<ContainerSpec>,
     pub scroll: ScrollProps,
+    /// `text-overflow: ellipsis`.
+    pub text_overflow_ellipsis: bool,
+    /// `-webkit-line-clamp` / `line-clamp` (número máximo de linhas).
+    pub line_clamp: Option<u32>,
+    /// `clip-path: inset(...) / circle(...) / ellipse(...) / polygon(...)`.
+    pub clip_path: Option<Arc<ClipPath>>,
+    /// `object-position` (`None` = `50% 50%`).
+    pub object_position: Option<[BgPos; 2]>,
+    /// `table-layout: fixed`.
+    pub table_layout_fixed: bool,
+    /// `content-visibility`: `0` = visible, `1` = auto, `2` = hidden.
+    pub content_visibility: u8,
 }
 
 /// Par de strings para aspas tipográficas (`quotes`).
@@ -189,6 +226,9 @@ pub struct Inh {
     pub rtl: bool,
     /// `word-break`: 0 normal, 1 break-all, 2 keep-all.
     pub word_break: u8,
+    /// `overflow-wrap` (`word-wrap`): 0 normal, 1 break-word, 2 anywhere.
+    /// Sem ele, uma palavra maior que a linha transborda em vez de partir.
+    pub overflow_wrap: u8,
     /// `line-break`: 0 normal/auto, 1 strict, 2 loose, 3 anywhere.
     pub line_break: u8,
     /// `-webkit-text-stroke-width`, em px.
@@ -197,6 +237,12 @@ pub struct Inh {
     pub text_stroke_color: Option<Color>,
     /// `-webkit-text-fill-color` (`None` = `currentcolor`).
     pub text_fill_color: Option<Color>,
+    /// `pointer-events: none`.
+    pub pointer_events_none: bool,
+    /// `text-indent` (`None` = `0px`).
+    pub text_indent: Option<Len>,
+    /// `user-select: none`.
+    pub user_select_none: bool,
 }
 
 /// Estilos dos pseudo-elementos de um elemento (só os que alguma regra
@@ -606,6 +652,22 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             if wb != 0 || s.inh.is_some() {
                 s.inh_mut().word_break = wb;
             }
+            // `word-break: break-word` (legado) = `overflow-wrap: anywhere`.
+            if kw == "break-word" {
+                s.inh_mut().overflow_wrap = 2;
+            }
+            true
+        }
+        "overflow-wrap" | "word-wrap" => {
+            let ow = match kw.as_str() {
+                "normal" => 0,
+                "break-word" => 1,
+                "anywhere" => 2,
+                _ => return Some(false),
+            };
+            if ow != 0 || s.inh.is_some() {
+                s.inh_mut().overflow_wrap = ow;
+            }
             true
         }
         "line-break" => {
@@ -868,9 +930,207 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             }
             true
         }
+        "text-overflow" => {
+            let ell = match kw.as_str() {
+                "ellipsis" => true,
+                "clip" => false,
+                _ => return Some(false),
+            };
+            if ell || s.ext.is_some() {
+                s.ext_mut().text_overflow_ellipsis = ell;
+            }
+            true
+        }
+        "pointer-events" => {
+            let none = match kw.as_str() {
+                "none" => true,
+                "auto" | "all" | "visible" | "visiblepainted" | "visiblefill" | "visiblestroke"
+                | "painted" | "fill" | "stroke" | "bounding-box" => false,
+                _ => return Some(false),
+            };
+            if none || s.inh.is_some() {
+                s.inh_mut().pointer_events_none = none;
+            }
+            true
+        }
+        "-webkit-line-clamp" | "line-clamp" => {
+            let clamp = if kw == "none" {
+                None
+            } else if let Value::Number(n) = v0 {
+                let n = *n as i32;
+                if n > 0 {
+                    Some(n as u32)
+                } else {
+                    return Some(false);
+                }
+            } else {
+                return Some(false);
+            };
+            if clamp.is_some() || s.ext.is_some() {
+                s.ext_mut().line_clamp = clamp;
+            }
+            true
+        }
+        "-webkit-box-orient" => true,
+        "clip-path" | "-webkit-clip-path" => {
+            if kw == "none" {
+                if s.ext.is_some() {
+                    s.ext_mut().clip_path = None;
+                }
+                return Some(true);
+            }
+            let Some(cp) = parse_clip_path(v0, c) else {
+                return Some(false);
+            };
+            s.ext_mut().clip_path = Some(Arc::new(cp));
+            true
+        }
+        "object-position" => {
+            let Some(pos) = bg_position(vals, c) else {
+                return Some(false);
+            };
+            s.ext_mut().object_position = Some(pos);
+            true
+        }
+        "text-indent" => {
+            let Some(len) = length(v0, c) else {
+                return Some(false);
+            };
+            if len != Len::Px(0.0) || s.inh.is_some() {
+                s.inh_mut().text_indent = Some(len);
+            }
+            true
+        }
+        "user-select" | "-webkit-user-select" | "-moz-user-select" => {
+            let none = match kw.as_str() {
+                "none" => true,
+                "auto" | "text" | "all" | "contain" => false,
+                _ => return Some(false),
+            };
+            if none || s.inh.is_some() {
+                s.inh_mut().user_select_none = none;
+            }
+            true
+        }
+        "table-layout" => {
+            let fixed = match kw.as_str() {
+                "fixed" => true,
+                "auto" => false,
+                _ => return Some(false),
+            };
+            if fixed || s.ext.is_some() {
+                s.ext_mut().table_layout_fixed = fixed;
+            }
+            true
+        }
+        "content-visibility" => {
+            let cv = match kw.as_str() {
+                "visible" => 0,
+                "auto" => 1,
+                "hidden" => 2,
+                _ => return Some(false),
+            };
+            if cv != 0 || s.ext.is_some() {
+                s.ext_mut().content_visibility = cv;
+            }
+            true
+        }
         _ => return None,
     };
     Some(ok)
+}
+
+fn parse_clip_path(v: &Value, c: &LenCtx) -> Option<ClipPath> {
+    let Value::Func(name, args) = v else {
+        return None;
+    };
+    let name = name.to_ascii_lowercase();
+    match name.as_str() {
+        "inset" => {
+            let round_pos = args.iter().position(|a| a.is_ident("round"));
+            let (ins_args, rad_args) = match round_pos {
+                Some(i) => (&args[..i], Some(&args[i + 1..])),
+                None => (args.as_slice(), None),
+            };
+            let lens: Vec<Len> = ins_args.iter().filter_map(|a| length(a, c)).collect();
+            let (top, right, bottom, left) = match lens.as_slice() {
+                [a] => (*a, *a, *a, *a),
+                [v, h] => (*v, *h, *v, *h),
+                [t, h, b] => (*t, *h, *b, *h),
+                [t, r, b, l] => (*t, *r, *b, *l),
+                _ => return None,
+            };
+            let mut radii = [(Len::Px(0.0), Len::Px(0.0)); 4];
+            if let Some(ra) = rad_args {
+                let rl: Vec<Len> = ra.iter().filter_map(|a| length(a, c)).collect();
+                let r4 = match rl.as_slice() {
+                    [a] => [*a, *a, *a, *a],
+                    [a, b] => [*a, *b, *a, *b],
+                    [a, b, d] => [*a, *b, *d, *b],
+                    [a, b, d, e] => [*a, *b, *d, *e],
+                    _ => [Len::Px(0.0); 4],
+                };
+                for i in 0..4 {
+                    radii[i] = (r4[i], r4[i]);
+                }
+            }
+            Some(ClipPath::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                radii,
+            })
+        }
+        "circle" => {
+            let at_pos = args.iter().position(|a| a.is_ident("at"));
+            let (r_args, pos_args) = match at_pos {
+                Some(i) => (&args[..i], Some(&args[i + 1..])),
+                None => (args.as_slice(), None),
+            };
+            let r = r_args.first().and_then(|a| length(a, c));
+            let pos = pos_args
+                .and_then(|p| bg_position(p, c))
+                .unwrap_or([BgPos::CENTER, BgPos::CENTER]);
+            Some(ClipPath::Circle {
+                r,
+                cx: pos[0],
+                cy: pos[1],
+            })
+        }
+        "ellipse" => {
+            let at_pos = args.iter().position(|a| a.is_ident("at"));
+            let (r_args, pos_args) = match at_pos {
+                Some(i) => (&args[..i], Some(&args[i + 1..])),
+                None => (args.as_slice(), None),
+            };
+            let rx = r_args.first().and_then(|a| length(a, c));
+            let ry = r_args.get(1).and_then(|a| length(a, c));
+            let pos = pos_args
+                .and_then(|p| bg_position(p, c))
+                .unwrap_or([BgPos::CENTER, BgPos::CENTER]);
+            Some(ClipPath::Ellipse {
+                rx,
+                ry,
+                cx: pos[0],
+                cy: pos[1],
+            })
+        }
+        "polygon" => {
+            let mut pts = Vec::new();
+            for group in args.split(|a| *a == Value::Comma) {
+                let lens: Vec<Len> = group.iter().filter_map(|a| length(a, c)).collect();
+                if lens.len() >= 2 {
+                    pts.push((lens[0], lens[1]));
+                }
+            }
+            if pts.len() < 3 {
+                return None;
+            }
+            Some(ClipPath::Polygon(pts))
+        }
+        _ => None,
+    }
 }
 
 fn bg_lists_mut(s: &mut ComputedStyle) -> &mut BgLists {
