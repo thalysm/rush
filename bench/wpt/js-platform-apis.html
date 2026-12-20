@@ -1,0 +1,143 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>APIs de plataforma</title>
+<style>
+  body { font-family: monospace; font-size: 16px; padding: 24px; background: #fff; color: #111; }
+  .ok { color: #070; } .fail { color: #b00; }
+</style>
+</head>
+<body>
+  <h1>APIs de plataforma</h1>
+  <ul id="out"><li>pendente</li></ul>
+  <script>
+    // Página de verificação: IndexedDB (persistido entre execuções), Cache
+    // API, BroadcastChannel, Permissions, Notification, Clipboard,
+    // StorageManager, Page Visibility e Fullscreen. Rode duas vezes: na
+    // segunda, "visitas" mostra o valor salvo na primeira.
+    const out = document.getElementById('out');
+    const rows = [];
+    function row(name, ok, info) {
+      rows.push([name, ok, info]);
+      console.log('[plataforma] ' + (ok ? 'OK  ' : 'FALHA ') + name + (info ? ' — ' + info : ''));
+      out.innerHTML = rows.map(([n, o, i]) =>
+        '<li class="' + (o ? 'ok' : 'fail') + '">' + (o ? '✔ ' : '✘ ') + n + (i ? ' — ' + i : '') + '</li>').join('');
+    }
+    function step(name, fn) {
+      return Promise.resolve().then(fn).then(
+        info => row(name, true, info == null ? '' : String(info)),
+        e => row(name, false, (e && e.name ? e.name + ': ' : '') + (e && e.message || e)));
+    }
+    const reqP = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+
+    (async () => {
+      await step('presença das APIs', () => {
+        const apis = ['indexedDB', 'caches', 'BroadcastChannel', 'Notification', 'navigator.permissions',
+          'navigator.clipboard', 'navigator.storage', 'navigator.serviceWorker', 'navigator.wakeLock',
+          'navigator.mediaSession'];
+        const has = apis.filter(a => a.split('.').reduce((o, k) => o && o[k], window));
+        return has.length + '/' + apis.length + ' (' + apis.filter(a => !has.includes(a)).join(', ') + ' ausentes)';
+      });
+
+      await step('IndexedDB: abrir, upgrade, índices', async () => {
+        const open = indexedDB.open('verificacao', 2);
+        open.onupgradeneeded = e => {
+          const db = open.result;
+          if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+          if (!db.objectStoreNames.contains('pessoas')) {
+            const s = db.createObjectStore('pessoas', { keyPath: 'id', autoIncrement: true });
+            s.createIndex('porTag', 'tags', { multiEntry: true });
+            s.createIndex('porEmail', 'email', { unique: true });
+          }
+        };
+        const db = await reqP(open);
+        const tx = db.transaction(['kv', 'pessoas'], 'readwrite');
+        const kv = tx.objectStore('kv');
+        const visitas = (await reqP(kv.get('visitas'))) || 0;
+        kv.put(visitas + 1, 'visitas');
+        kv.put({ d: new Date(0), m: new Map([[1, 'a']]), s: new Set([1, 2]), b: new Uint8Array([1, 2, 3]) }, 'clone');
+        const p = tx.objectStore('pessoas');
+        await reqP(p.clear());
+        p.add({ nome: 'Ana', email: 'ana@x', tags: ['a', 'b'] });
+        p.add({ nome: 'Bia', email: 'bia@x', tags: ['b'] });
+        await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = () => rej(tx.error); });
+        const rtx = db.transaction(['kv', 'pessoas']);
+        const clone = await reqP(rtx.objectStore('kv').get('clone'));
+        const comB = await reqP(rtx.objectStore('pessoas').index('porTag').getAll('b'));
+        let cur = 0;
+        await new Promise(res => {
+          const c = rtx.objectStore('pessoas').openCursor(IDBKeyRange.lowerBound(0), 'prev');
+          c.onsuccess = () => { if (c.result) { cur++; c.result.continue(); } else res(); };
+        });
+        const okClone = clone.d instanceof Date && clone.m.get(1) === 'a' && clone.s.has(2) && clone.b[2] === 3;
+        db.close();
+        if (!okClone || comB.length !== 2 || cur !== 2) throw new Error('resultado errado');
+        return 'visitas=' + (visitas + 1) + ', clone ok, multiEntry ok, cursor ok';
+      });
+
+      await step('IndexedDB: unique viola → ConstraintError', async () => {
+        const db = await reqP(indexedDB.open('verificacao'));
+        const tx = db.transaction('pessoas', 'readwrite');
+        const r = tx.objectStore('pessoas').add({ nome: 'X', email: 'ana@x', tags: [] });
+        const err = await new Promise(res => { r.onerror = e => { e.preventDefault(); res(r.error.name); }; r.onsuccess = () => res('sucesso?'); });
+        db.close();
+        if (err !== 'ConstraintError') throw new Error(err);
+        return err;
+      });
+
+      await step('Cache API', async () => {
+        const c = await caches.open('v1');
+        await c.put('/verificacao-cache', new Response('olá cache', { headers: { 'content-type': 'text/plain' } }));
+        const r = await c.match('/verificacao-cache');
+        const t = r && await r.text();
+        const keys = await c.keys();
+        if (t !== 'olá cache') throw new Error('texto: ' + t);
+        return 'match ok, ' + keys.length + ' entrada(s), has(v1)=' + await caches.has('v1');
+      });
+
+      await step('BroadcastChannel', () => new Promise((res, rej) => {
+        const a = new BroadcastChannel('canal'), b = new BroadcastChannel('canal');
+        b.onmessage = e => { a.close(); b.close(); res('recebido ' + JSON.stringify(e.data)); };
+        a.postMessage({ x: 1 });
+        setTimeout(() => rej(new Error('sem mensagem')), 2000);
+      }));
+
+      await step('Permissions.query', async () => {
+        const names = ['notifications', 'clipboard-write', 'clipboard-read', 'persistent-storage', 'screen-wake-lock'];
+        const st = await Promise.all(names.map(n => navigator.permissions.query({ name: n }).then(s => n + '=' + s.state)));
+        return st.join(' ');
+      });
+
+      await step('Notification sem gesto fica negada', async () => {
+        const p = await Notification.requestPermission();
+        if (p === 'granted') throw new Error('concedida sem gesto');
+        return 'permission=' + Notification.permission + ', pedido → ' + p;
+      });
+
+      await step('clipboard.writeText', async () => {
+        // Como no Chrome: com a página em foco, escrever não pede gesto. Na
+        // captura sem janela não há área de transferência (NotSupportedError).
+        try { await navigator.clipboard.writeText('x'); return 'escreveu'; }
+        catch (e) { if (e.name !== 'NotAllowedError' && e.name !== 'NotSupportedError') throw e; return e.name; }
+      });
+
+      await step('navigator.storage.estimate', async () => {
+        const e = await navigator.storage.estimate();
+        if (!(e.quota > 0) || !(e.usage >= 0)) throw new Error(JSON.stringify(e));
+        return 'uso=' + e.usage + ' cota=' + e.quota + ' persistido=' + await navigator.storage.persisted();
+      });
+
+      await step('Page Visibility', () => document.visibilityState + ' hidden=' + document.hidden);
+
+      await step('Fullscreen sem gesto é recusado', async () => {
+        try { await document.documentElement.requestFullscreen(); return 'entrou?!'; }
+        catch (e) { return e.name + ', fullscreenEnabled=' + document.fullscreenEnabled; }
+      });
+
+      document.title = 'plataforma: ' + rows.filter(r => r[1]).length + '/' + rows.length;
+      console.log('[plataforma] ' + document.title);
+    })();
+  </script>
+</body>
+</html>

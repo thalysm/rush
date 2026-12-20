@@ -81,6 +81,8 @@ pub enum Pseudo {
     ReadOnly(bool),
     /// `:popover-open`: popover aberto por `showPopover()`.
     PopoverOpen,
+    /// `:fullscreen`: elemento em tela cheia (`requestFullscreen()`).
+    Fullscreen,
     /// Sempre casa (`:defined`, `:scope` fora de `:has`).
     Always,
     /// Estados dinâmicos ainda não suportados: nunca casa.
@@ -435,6 +437,7 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "read-only" => Pseudo::ReadOnly(true),
         "read-write" => Pseudo::ReadOnly(false),
         "popover-open" => Pseudo::PopoverOpen,
+        "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
         "defined" | "scope" => Pseudo::Always,
         "only-of-type" => Pseudo::Nth(Box::new(Nth {
             a: 0,

@@ -6,6 +6,7 @@
 //! números e enumerações; o navegador trata o renderer como hostil e encerra
 //! o processo na primeira mensagem inválida.
 
+use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
@@ -380,6 +381,31 @@ pub enum ToRenderer {
     },
     /// Navegação SPA no histórico (`history.go(delta)` disparando `popstate`).
     HistoryGo(i32),
+    /// Resposta a um `ToBrowser::Platform` (mesmo `id`).
+    PlatformReply {
+        id: u32,
+        result: std::result::Result<PVal, String>,
+    },
+    /// Evento de plataforma sem pedido (`versionchange` do IndexedDB,
+    /// `BroadcastChannel`, teclas de mídia, mensagens do Service Worker...).
+    PlatformEvent {
+        name: String,
+        data: PVal,
+    },
+    /// A janela entrou ou saiu da tela cheia por fora da página (`Esc`,
+    /// `F11`): o documento atualiza `fullscreenElement`.
+    FullscreenChanged(bool),
+    /// Resposta a um `ToBrowser::RequestPermission`.
+    PermissionResult {
+        id: u32,
+        state: PermissionState,
+    },
+    /// Este processo passa a rodar um Service Worker: `url` é o script
+    /// (e a origem travada), `script` o código já buscado pelo navegador.
+    StartServiceWorker {
+        url: String,
+        script: Vec<u8>,
+    },
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -604,6 +630,23 @@ pub enum ToBrowser {
     },
     /// Pedido de tela cheia (`requestFullscreen` / `exitFullscreen`).
     Fullscreen(bool),
+    /// Chamada a um serviço de plataforma (ver [`crate::platform`]); a
+    /// resposta volta em `ToRenderer::PlatformReply` com o mesmo `id`.
+    /// A origem é a do processo (trava do navegador), nunca a que a página diz.
+    Platform {
+        id: u32,
+        method: String,
+        args: PVal,
+    },
+    /// Ponto único de permissão: a página quer saber (`prompt: false`) ou
+    /// pedir (`prompt: true`) acesso a `kind`. `gesture`: houve ativação do
+    /// usuário recente. A resposta é `ToRenderer::PermissionResult`.
+    RequestPermission {
+        id: u32,
+        kind: PermissionKind,
+        prompt: bool,
+        gesture: bool,
+    },
 }
 
 // --------------------------------------------------------------- validação
@@ -1039,6 +1082,44 @@ impl ToRenderer {
                 e.u32(*delta as u32);
                 e.finish()
             }
+            ToRenderer::PlatformReply { id, result } => {
+                let mut e = Enc::new(26);
+                e.u32(*id);
+                match result {
+                    Ok(v) => {
+                        e.bool(true);
+                        v.put(&mut e);
+                    }
+                    Err(msg) => {
+                        e.bool(false);
+                        e.str(msg);
+                    }
+                }
+                e.finish()
+            }
+            ToRenderer::PlatformEvent { name, data } => {
+                let mut e = Enc::new(27);
+                e.str(name);
+                data.put(&mut e);
+                e.finish()
+            }
+            ToRenderer::FullscreenChanged(on) => {
+                let mut e = Enc::new(28);
+                e.bool(*on);
+                e.finish()
+            }
+            ToRenderer::PermissionResult { id, state } => {
+                let mut e = Enc::new(29);
+                e.u32(*id);
+                state.put(&mut e);
+                e.finish()
+            }
+            ToRenderer::StartServiceWorker { url, script } => {
+                let mut e = Enc::new(30);
+                e.str(url);
+                e.bytes(script);
+                e.finish()
+            }
         }
     }
 
@@ -1284,6 +1365,34 @@ impl ToRenderer {
                 ToRenderer::MediaFrame { id, w, h, rgba }
             }
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
+            26 => {
+                let id = d.u32()?;
+                let result = if d.bool()? {
+                    Ok(PVal::get(&mut d, 0)?)
+                } else {
+                    Err(d.str(MAX_TEXT)?)
+                };
+                ToRenderer::PlatformReply { id, result }
+            }
+            27 => {
+                let name = d.str(crate::platform::MAX_METHOD)?;
+                if !method_ok(&name) {
+                    return Err(DecodeError("nome de evento inválido"));
+                }
+                ToRenderer::PlatformEvent {
+                    name,
+                    data: PVal::get(&mut d, 0)?,
+                }
+            }
+            28 => ToRenderer::FullscreenChanged(d.bool()?),
+            29 => ToRenderer::PermissionResult {
+                id: d.u32()?,
+                state: PermissionState::get(&mut d)?,
+            },
+            30 => ToRenderer::StartServiceWorker {
+                url: d.str(MAX_URL)?,
+                script: d.bytes(MAX_BODY)?.to_vec(),
+            },
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1623,6 +1732,26 @@ impl ToBrowser {
                 e.bool(*on);
                 e.finish()
             }
+            ToBrowser::Platform { id, method, args } => {
+                let mut e = Enc::new(34);
+                e.u32(*id);
+                e.str(method);
+                args.put(&mut e);
+                e.finish()
+            }
+            ToBrowser::RequestPermission {
+                id,
+                kind,
+                prompt,
+                gesture,
+            } => {
+                let mut e = Enc::new(35);
+                e.u32(*id);
+                kind.put(&mut e);
+                e.bool(*prompt);
+                e.bool(*gesture);
+                e.finish()
+            }
         }
     }
 
@@ -1959,6 +2088,24 @@ impl ToBrowser {
                 ToBrowser::MediaCommand { id, cmd }
             }
             33 => ToBrowser::Fullscreen(d.bool()?),
+            34 => {
+                let id = d.u32()?;
+                let method = d.str(crate::platform::MAX_METHOD)?;
+                if !method_ok(&method) {
+                    return Err(DecodeError("nome de método inválido"));
+                }
+                ToBrowser::Platform {
+                    id,
+                    method,
+                    args: PVal::get(&mut d, 0)?,
+                }
+            }
+            35 => ToBrowser::RequestPermission {
+                id: d.u32()?,
+                kind: PermissionKind::get(&mut d)?,
+                prompt: d.bool()?,
+                gesture: d.bool()?,
+            },
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;

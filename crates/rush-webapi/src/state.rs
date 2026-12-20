@@ -545,6 +545,8 @@ pub(crate) struct State {
     pub canvas_dirty: bool,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
     pub next_worker: u32,
+    /// Porta de plataforma e respostas pendentes (`platform.rs`).
+    pub platform: crate::platform::PlatformState,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// HTML editado em `<iframe>` (`srcdoc` / `contentDocument`) a sincronizar em `Page::frames`.
     pub iframe_pending: HashMap<NodeId, String>,
@@ -690,6 +692,7 @@ impl State {
             canvas_dirty: false,
             workers: HashMap::new(),
             next_worker: 0,
+            platform: Default::default(),
             waker: None,
             iframe_pending: HashMap::new(),
             iframe_srcdoc_cache: HashMap::new(),

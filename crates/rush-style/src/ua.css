@@ -14,6 +14,12 @@ td, th { display: table-cell; }
 img, svg, input, select, textarea, video, audio[controls], canvas, iframe, meter, progress { display: inline-block; }
 button { display: inline-flex; align-items: center; justify-content: center; text-align: center; box-sizing: border-box; }
 video { object-fit: contain; }
+/* Tela cheia (Fullscreen API § 4): o elemento ocupa o viewport por cima de tudo. */
+:not(:root):fullscreen { object-fit: contain; position: fixed !important; inset: 0 !important;
+  margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important;
+  min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important;
+  transform: none !important; z-index: 2147483647 !important; }
+video:fullscreen, iframe:fullscreen { background: black; }
 
 head, script, style, title, meta, link, base, template, datalist, area, map, param,
 source, track, math, object, embed, audio:not([controls]), noembed, noframes, noscript, rp, dialog:not([open]),

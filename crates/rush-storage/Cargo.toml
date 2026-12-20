@@ -1,0 +1,12 @@
+[package]
+name = "rush-storage"
+description = "Armazenamento das páginas do Rush: IndexedDB, Cache API e cota por origem, persistidos no perfil (sem dependências externas)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rush-ipc.workspace = true

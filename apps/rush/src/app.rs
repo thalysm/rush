@@ -62,6 +62,27 @@ pub enum UserEvent {
         id: u32,
         files: Vec<rush_ipc::PickedFile>,
     },
+    /// Clique numa notificação: traz a aba do host (renderer) para a frente.
+    FocusHost(u64),
+}
+
+/// Tela cheia da janela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullscreenMode {
+    /// Pedida pela página (`requestFullscreen`) do host: sai com `Esc`,
+    /// troca de aba ou navegação.
+    Page(u64),
+    /// `F11`: a interface some, a página continua igual.
+    Browser,
+}
+
+/// HWND da janela (controles de mídia do sistema).
+fn window_hwnd(w: &Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
 }
 
 const MAX_CLOSED_TABS: usize = 16;
@@ -228,6 +249,10 @@ struct Win {
 pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     sink: host::Sink,
+    /// Notificações, área de transferência, Wake Lock, Media Session.
+    platform_ui: crate::platform_ui::PlatformUi,
+    /// Janela em tela cheia (página ou `F11`).
+    fullscreen: Option<FullscreenMode>,
     loader: Arc<AppLoader>,
     iso: Isolation,
     js: bool,
@@ -327,10 +352,24 @@ impl App {
                 let _ = p.send_event(UserEvent::Host { id, ev });
             }
         });
+        let loader = Arc::new(loader);
+        // Identidade do app no Windows (toasts com nome e ícone do Rush).
+        if let Err(e) = rush_sys::register_app_identity() {
+            eprintln!("rush: identidade do app para notificações: {e}");
+        }
+        crate::sw::init(loader.clone(), iso);
+        let fp = Mutex::new(proxy.clone());
+        let focus: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |host| {
+            if let Ok(p) = fp.lock() {
+                let _ = p.send_event(UserEvent::FocusHost(host));
+            }
+        });
         Self {
             proxy,
             sink,
-            loader: Arc::new(loader),
+            platform_ui: crate::platform_ui::PlatformUi::new(loader.clone(), focus),
+            fullscreen: None,
+            loader,
             js: crate::js::enabled(iso.isolated()),
             iso,
             fonts,
@@ -405,7 +444,49 @@ impl App {
 
     fn geom(&self) -> Geom {
         let (w, h) = self.logical_size();
-        Geom::new(w, h, self.tabs.len(), self.compact, self.peek)
+        self.geom_for(w, h)
+    }
+
+    /// Em tela cheia a barra lateral e as bordas somem: o cartão da página
+    /// ocupa a janela inteira.
+    fn geom_for(&self, w: f32, h: f32) -> Geom {
+        let mut g = Geom::new(w, h, self.tabs.len(), self.compact, self.peek);
+        if self.fullscreen.is_some() {
+            g.panel = None;
+            g.card = Rect::new(0.0, 0.0, w.max(1.0), h.max(1.0));
+        }
+        g
+    }
+
+    /// Entra ou sai da tela cheia da janela.
+    fn set_fullscreen(&mut self, mode: Option<FullscreenMode>) {
+        let was = self.fullscreen;
+        if was == mode {
+            return;
+        }
+        self.fullscreen = mode;
+        if let Some(w) = &self.win {
+            w.window
+                .set_fullscreen(mode.map(|_| winit::window::Fullscreen::Borderless(None)));
+        }
+        // A página saiu da tela cheia por fora (Esc, F11, troca de aba).
+        if let Some(FullscreenMode::Page(hid)) = was {
+            if mode != was {
+                if let Some(h) = self.tab_of_host(hid).and_then(|t| self.host_of_tab(t)) {
+                    h.send(&ToRenderer::FullscreenChanged(false));
+                }
+            }
+        }
+        self.page_valid = false;
+        self.redraw();
+    }
+
+    fn host_of_tab(&self, id: TabId) -> Option<&Host> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.content.as_ref())
+            .and_then(|c| c.host.as_ref())
     }
 
     /// A interface mudou: recompõe a janela inteira no próximo quadro.
@@ -506,6 +587,7 @@ impl App {
                 h.resize(view, size);
             } else if c.shown {
                 h.hide();
+                self.platform_ui.host_hidden(h.id);
                 c.shown = false;
             }
         }
@@ -819,6 +901,16 @@ impl App {
     }
 
     fn after_switch(&mut self) {
+        // A tela cheia da página fica com a aba que pediu.
+        if let Some(FullscreenMode::Page(hid)) = self.fullscreen {
+            let still = !self.tabs.is_empty()
+                && self
+                    .host_of_tab(self.tabs.active().id)
+                    .is_some_and(|h| h.id == hid);
+            if !still {
+                self.set_fullscreen(None);
+            }
+        }
         // Os pixels guardados eram da aba anterior.
         self.page_valid = false;
         self.hover_link = None;
@@ -937,6 +1029,10 @@ impl App {
         match ev {
             HostEvent::Gone(reason) => {
                 eprintln!("rush: {reason}");
+                self.platform_ui.host_gone(hid);
+                if self.fullscreen == Some(FullscreenMode::Page(hid)) {
+                    self.set_fullscreen(None);
+                }
                 if let Some(tab) = self.tabs.get_mut(id) {
                     tab.loading = false;
                     if let Some(c) = tab.content.as_mut() {
@@ -1060,6 +1156,11 @@ impl App {
                 self.request_frame();
             }
             ToBrowser::Committed { nav, url, title } => {
+                if let Some(FullscreenMode::Page(hid)) = self.fullscreen {
+                    if self.host_of_tab(id).is_some_and(|h| h.id == hid) {
+                        self.set_fullscreen(None);
+                    }
+                }
                 let resolved_title = {
                     let Some(tab) = self.tabs.get_mut(id) else {
                         return;
@@ -1097,6 +1198,9 @@ impl App {
                 self.redraw();
             }
             ToBrowser::Url(u) => {
+                if let Some(h) = self.host_of_tab(id) {
+                    crate::platform::set_url(h.id, &u);
+                }
                 if let Some(tab) = self.tabs.get_mut(id) {
                     if rush_engine::same_origin(&u, tab.url()) {
                         tab.history.replace(&u);
@@ -1108,6 +1212,9 @@ impl App {
                 }
             }
             ToBrowser::HistoryPush(u) => {
+                if let Some(h) = self.host_of_tab(id) {
+                    crate::platform::set_url(h.id, &u);
+                }
                 if let Some(tab) = self.tabs.get_mut(id) {
                     if rush_engine::same_origin(&u, tab.url()) {
                         tab.history.push(&u);
@@ -1332,12 +1439,50 @@ impl App {
             | ToBrowser::Captured { .. }
             | ToBrowser::MediaCommand { .. } => {}
             ToBrowser::Fullscreen(on) => {
-                if active {
-                    if let Some(w) = &self.win {
-                        w.window.set_fullscreen(
-                            on.then_some(winit::window::Fullscreen::Borderless(None)),
-                        );
+                let hid = self.host_of_tab(id).map(|h| h.id);
+                if let (true, Some(hid)) = (active, hid) {
+                    let page_fs = matches!(self.fullscreen, Some(FullscreenMode::Page(_)));
+                    if on {
+                        self.set_fullscreen(Some(FullscreenMode::Page(hid)));
+                    } else if page_fs {
+                        self.set_fullscreen(None);
                     }
+                } else if let Some(h) = self.host_of_tab(id) {
+                    // Aba em segundo plano não vai para tela cheia.
+                    h.send(&ToRenderer::FullscreenChanged(false));
+                }
+            }
+            ToBrowser::Platform {
+                id: rid,
+                method,
+                args,
+            } => {
+                let hwnd = self.win.as_ref().and_then(|w| window_hwnd(&w.window));
+                let visible = active && !self.hidden;
+                if let Some(h) = self.host_of_tab(id) {
+                    let caller = crate::platform_ui::Caller {
+                        host: h.id,
+                        visible,
+                        send: h.sender(),
+                    };
+                    self.platform_ui.call(&caller, hwnd, rid, &method, args);
+                }
+            }
+            ToBrowser::RequestPermission {
+                id: rid,
+                kind,
+                prompt,
+                gesture,
+            } => {
+                let visible = active && !self.hidden;
+                if let Some(h) = self.host_of_tab(id) {
+                    let caller = crate::platform_ui::Caller {
+                        host: h.id,
+                        visible,
+                        send: h.sender(),
+                    };
+                    self.platform_ui
+                        .permission(&caller, rid, kind, prompt, gesture);
                 }
             }
         }
@@ -2066,6 +2211,18 @@ impl App {
 
         // Atalhos globais.
         match &ev.logical_key {
+            Key::Named(NamedKey::F11) => {
+                let next = match self.fullscreen {
+                    None => Some(FullscreenMode::Browser),
+                    Some(_) => None,
+                };
+                return self.set_fullscreen(next);
+            }
+            Key::Named(NamedKey::Escape)
+                if matches!(self.fullscreen, Some(FullscreenMode::Page(_))) =>
+            {
+                return self.set_fullscreen(None);
+            }
             Key::Named(NamedKey::F5) => return self.reload(),
             Key::Named(NamedKey::F6) => return self.focus_url(),
             Key::Named(NamedKey::F3) if self.find_open => {
@@ -2193,13 +2350,7 @@ impl App {
             self.full = true;
         }
         let s = self.scale;
-        let g = Geom::new(
-            fw as f32 / s,
-            fh as f32 / s,
-            self.tabs.len(),
-            self.compact,
-            self.peek,
-        );
+        let g = self.geom_for(fw as f32 / s, fh as f32 / s);
         let card = card_px(g.card, s);
         let size = (card.w.max(1.0) as u32, card.h.max(1.0) as u32);
         if size != self.page_size {
@@ -2301,13 +2452,7 @@ impl App {
     fn compose(&self, px: &mut [u32], region: Option<Rect>) {
         let (fw, fh) = self.frame_size;
         let s = self.scale;
-        let g = Geom::new(
-            fw as f32 / s,
-            fh as f32 / s,
-            self.tabs.len(),
-            self.compact,
-            self.peek,
-        );
+        let g = self.geom_for(fw as f32 / s, fh as f32 / s);
         let phys = card_px(g.card, s);
         let th = THEME;
         let ph = fh as f32;
@@ -2932,6 +3077,19 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             UserEvent::Host { id, ev } => self.on_host(id, ev),
+            UserEvent::FocusHost(host) => {
+                if let Some(tab) = self.tab_of_host(host) {
+                    let pos = self.tabs.iter().position(|t| t.id == tab);
+                    if let Some(i) = pos {
+                        self.tabs.activate(i);
+                        self.after_switch();
+                    }
+                }
+                if let Some(w) = &self.win {
+                    w.window.set_minimized(false);
+                    w.window.focus_window();
+                }
+            }
             UserEvent::FilePicked { tab, id, files } => {
                 if let Some(h) = self
                     .tabs

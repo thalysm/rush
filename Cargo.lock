@@ -1601,6 +1601,7 @@ dependencies = [
  "rush-media",
  "rush-net",
  "rush-paint",
+ "rush-storage",
  "rush-svg",
  "rush-sys",
  "rush-text",
@@ -1726,6 +1727,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rush-storage"
+version = "0.1.0"
+dependencies = [
+ "rush-ipc",
+]
+
+[[package]]
 name = "rush-style"
 version = "0.1.0"
 dependencies = [
@@ -1749,6 +1757,7 @@ dependencies = [
 name = "rush-sys"
 version = "0.1.0"
 dependencies = [
+ "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -1776,9 +1785,11 @@ dependencies = [
  "rush-engine",
  "rush-gfx",
  "rush-html",
+ "rush-ipc",
  "rush-js",
  "rush-layout",
  "rush-media",
+ "rush-storage",
  "rush-style",
 ]
 

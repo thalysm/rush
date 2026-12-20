@@ -13,6 +13,7 @@
 //! adaptador `rush-sys`.
 
 pub mod msg;
+pub mod platform;
 pub mod wire;
 
 use std::collections::VecDeque;
@@ -20,6 +21,7 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub use msg::*;
+pub use platform::{PVal, PermissionKind, PermissionState};
 pub use wire::DecodeError;
 
 /// Escreve uma mensagem já codificada (`encode()`, com o prefixo) e esvazia

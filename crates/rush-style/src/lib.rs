@@ -786,6 +786,7 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
             editable != *want
         }
         Pseudo::PopoverOpen => el.attr("data-rush-popover-open").is_some(),
+        Pseudo::Fullscreen => el.attr("data-rush-fullscreen").is_some(),
         Pseudo::Always => true,
         Pseudo::Never => false,
     })
