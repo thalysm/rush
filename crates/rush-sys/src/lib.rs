@@ -28,6 +28,9 @@ mod other;
 #[cfg(not(windows))]
 use other as imp;
 
+pub mod shell;
+pub use shell::{mark_of_the_web, open_path, reveal_path, save_file_dialog, utc_offset_minutes};
+
 /// Como criar o processo de página.
 #[derive(Clone, Debug)]
 pub struct SpawnOptions {

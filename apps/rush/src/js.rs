@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use rush_engine::{Live, Page, ResourceLoader, TextMeasurer};
 use rush_webapi::{
-    BoxRect, Button, DomMutation, MediaCmd, Modifiers, NavRequest, Options, PickedFileData,
-    WebRuntime,
+    BoxRect, BrowserCall, Button, DomMutation, MediaCmd, Modifiers, NavRequest, Options,
+    PickedFileData, WebRuntime,
 };
 
 /// Escolha explícita por ambiente: `RUSH_JS=1`/`true` liga, `RUSH_JS=0`/
@@ -263,6 +263,8 @@ pub struct Pumped {
     pub file_picks: Vec<(u32, String, bool)>,
     /// Comandos de mídia para o processo do navegador.
     pub media_commands: Vec<(u32, MediaCmd)>,
+    /// Pedidos ao navegador (permissões, notificações, funções internas).
+    pub browser_calls: Vec<BrowserCall>,
 }
 
 /// O `WebRuntime` da página do renderer.
@@ -367,6 +369,7 @@ impl PageJs {
         out.post_messages = web.take_post_messages();
         out.file_picks = web.take_file_picks();
         out.media_commands = web.take_media_commands();
+        out.browser_calls = web.take_browser_calls();
         out.url = web.take_url_change();
         if let Some((_, y)) = web.take_scroll_request() {
             self.scroll_y = y;
@@ -431,6 +434,16 @@ impl PageJs {
     ) {
         self.web
             .dispatch_post_message(page, data, origin, source_is_opener);
+    }
+
+    /// Resposta do navegador a um pedido da página.
+    pub fn browser_reply(&mut self, page: &mut Page, id: u32, ok: bool, json: &str) {
+        self.web.browser_reply(page, id, ok, json);
+    }
+
+    /// Estado de uma permissão pedida pela página.
+    pub fn permission_reply(&mut self, page: &mut Page, id: u32, state: &str) {
+        self.web.permission_reply(page, id, state);
     }
 
     /// Aplica os arquivos selecionados no seletor nativo para `<input type="file">`.

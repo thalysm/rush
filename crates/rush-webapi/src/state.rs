@@ -30,6 +30,21 @@ pub struct FilePickerRequest {
     pub multiple: bool,
 }
 
+/// Pedido da página ao navegador (fora da rede).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserCall {
+    /// Função interna do navegador (só páginas `about:`).
+    Internal {
+        id: u32,
+        method: String,
+        args: String,
+    },
+    /// Pedido (`prompt`) ou consulta de permissão.
+    Permission { id: u32, name: String, prompt: bool },
+    /// `new Notification(...)` com permissão concedida.
+    Notify { title: String, body: String },
+}
+
 /// Arquivo selecionado em `<input type="file">`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickedFileData {
@@ -525,6 +540,8 @@ pub(crate) struct State {
     /// Comandos pendentes para o motor de mídia externo (`NodeId.0, MediaCmd`).
     pub media_cmds: Vec<(u32, MediaCmd)>,
     pub fullscreen_req: Option<bool>,
+    /// Pedidos ao navegador (permissões, notificações, funções internas).
+    pub browser_calls: Vec<BrowserCall>,
     /// URL de objeto → callback do `MediaSource` (MSE).
     pub mse_urls: HashMap<String, Root>,
     /// Callbacks de `MediaSource` com `Task::Notify` na fila (um por aviso):
@@ -675,6 +692,7 @@ impl State {
             media: HashMap::new(),
             media_cmds: Vec::new(),
             fullscreen_req: None,
+            browser_calls: Vec::new(),
             mse_urls: HashMap::new(),
             mse_pending: Vec::new(),
             source_buffers: HashMap::new(),

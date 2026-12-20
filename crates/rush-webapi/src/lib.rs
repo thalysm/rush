@@ -51,7 +51,8 @@ use rush_js::{ConsoleLevel, JsError, Runtime, Value};
 use rush_style::{Position, StyleContext};
 
 pub use state::{
-    BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats,
+    BoxRect, BrowserCall, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest,
+    PickedFileData, Stats,
 };
 
 use state::{with, Purpose, State, Target, Task};
@@ -1340,6 +1341,37 @@ impl WebRuntime {
     }
 
     /// Pedido pendente de tela cheia (`requestFullscreen` / `exitFullscreen`).
+    /// Pedidos da página ao navegador desde a última vez.
+    pub fn take_browser_calls(&mut self) -> Vec<BrowserCall> {
+        std::mem::take(&mut self.st_mut().browser_calls)
+    }
+
+    /// Resposta do navegador a um pedido (`InternalCall`, ou o texto da
+    /// área de transferência): resolve (`ok`) ou rejeita a promessa.
+    pub fn browser_reply(&mut self, page: &mut Page, id: u32, ok: bool, json: &str) {
+        self.inside(page, |rt| {
+            let j = rt.new_string(json);
+            dom::call_hook(
+                rt,
+                "browserReply",
+                &[Value::Number(id as f64), Value::Bool(ok), j],
+            );
+            checkpoint(rt);
+            scripts::pump(rt);
+        });
+    }
+
+    /// Estado de uma permissão pedida pela página (`granted`, `denied`,
+    /// `prompt`).
+    pub fn permission_reply(&mut self, page: &mut Page, id: u32, state: &str) {
+        self.inside(page, |rt| {
+            let st = rt.new_string(state);
+            dom::call_hook(rt, "permissionReply", &[Value::Number(id as f64), st]);
+            checkpoint(rt);
+            scripts::pump(rt);
+        });
+    }
+
     pub fn take_fullscreen_request(&mut self) -> Option<bool> {
         self.st_mut().fullscreen_req.take()
     }

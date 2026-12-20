@@ -128,6 +128,22 @@ impl CookieJar {
         self.dirty
     }
 
+    /// Todos os cookies guardados.
+    pub fn list(&self) -> &[Cookie] {
+        &self.cookies
+    }
+
+    /// Apaga os cookies que satisfazem `pred`. Devolve quantos saíram.
+    pub fn remove_where(&mut self, pred: impl Fn(&Cookie) -> bool) -> usize {
+        let before = self.cookies.len();
+        self.cookies.retain(|c| !pred(c));
+        let n = before - self.cookies.len();
+        if n > 0 {
+            self.dirty = true;
+        }
+        n
+    }
+
     /// Guarda o cookie de um `Set-Cookie` (ou `document.cookie = ...`)
     /// recebido de `url`. `now` em segundos Unix. `true` se mudou o pote.
     pub fn set(&mut self, url: &Url, header: &str, ctx: Context, now: i64) -> bool {

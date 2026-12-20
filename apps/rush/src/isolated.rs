@@ -86,7 +86,7 @@ impl Session {
             let m = match ev {
                 HostEvent::Gone(reason) => return Err(reason),
                 HostEvent::Msg(m) => m,
-                HostEvent::VideoFrame { .. } => continue,
+                HostEvent::VideoFrame { .. } | HostEvent::Audio(_) => continue,
             };
             if let ToBrowser::Frame(fr) = &m {
                 let (w, h) = self.size;

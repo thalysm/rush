@@ -2,17 +2,27 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod bookmarks;
 mod convert;
+mod downloads;
 mod headless;
+mod history;
 mod host;
 mod internal;
+mod internal_api;
+mod internal_pages;
 mod isolated;
 mod js;
+mod json;
 mod media;
 mod mse_player;
+mod notify;
+mod permissions;
 mod raster;
 mod renderer;
+mod session;
 mod storage;
+mod tab_audio;
 mod ui;
 mod video;
 mod vstats;

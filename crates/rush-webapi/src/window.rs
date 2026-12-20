@@ -1217,6 +1217,38 @@ fn get_selection_text(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(rt.new_string(&text))
 }
 
+fn internal_call(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = crate::dom::num_arg(rt, args, 0)? as u32;
+    let method = str_arg(rt, args, 1)?;
+    let args = str_arg(rt, args, 2)?;
+    with(|s| {
+        s.browser_calls
+            .push(crate::state::BrowserCall::Internal { id, method, args })
+    });
+    Ok(Value::Undefined)
+}
+
+fn permission_request(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = crate::dom::num_arg(rt, args, 0)? as u32;
+    let name = str_arg(rt, args, 1)?;
+    let prompt = matches!(args.get(2).copied(), Some(Value::Bool(true)));
+    with(|s| {
+        s.browser_calls
+            .push(crate::state::BrowserCall::Permission { id, name, prompt })
+    });
+    Ok(Value::Undefined)
+}
+
+fn web_notify(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let title = str_arg(rt, args, 0)?;
+    let body = str_arg(rt, args, 1)?;
+    with(|s| {
+        s.browser_calls
+            .push(crate::state::BrowserCall::Notify { title, body })
+    });
+    Ok(Value::Undefined)
+}
+
 fn set_fullscreen_js(_rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let on = matches!(args.first().copied(), Some(Value::Bool(true)));
     with(|s| {
@@ -1314,6 +1346,9 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("mediaPlay", crate::dom::media_play_js, 1),
         ("mediaSetRate", crate::dom::media_set_rate_js, 2),
         ("setFullscreen", set_fullscreen_js, 1),
+        ("internalCall", internal_call, 3),
+        ("permissionRequest", permission_request, 3),
+        ("webNotify", web_notify, 2),
         ("getSelectionText", get_selection_text, 0),
         ("clearSelection", clear_selection, 0),
     ] {

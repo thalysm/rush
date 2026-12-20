@@ -813,14 +813,161 @@
       if (desc.name === undefined) return rejected(new TypeError(pre + "Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined."));
       var name = String(desc.name);
       if (PERMISSION_NAMES.indexOf(name) < 0) return rejected(new TypeError(pre + "Failed to read the 'name' property from 'PermissionDescriptor': The provided value '" + name + "' is not a valid enum value of type PermissionName."));
-      var st = Object.create(PermissionStatus.prototype);
-      priv.set(st, { kind: 'perm', name: name, state: 'prompt' });
-      st.onchange = null;
-      return resolved(st);
+      function status(state) {
+        var st = Object.create(PermissionStatus.prototype);
+        priv.set(st, { kind: 'perm', name: name, state: state });
+        st.onchange = null;
+        return st;
+      }
+      if (name === 'clipboard-write') return resolved(status('granted'));
+      if (!ASKABLE[name]) return resolved(status('prompt'));
+      return askPermission(name, false).then(function (state) {
+        if (name === 'notifications') notifPermission = notifState(state);
+        return status(state);
+      });
     }
   });
   var permissionsObj = Object.create(Permissions.prototype);
   priv.set(permissionsObj, { kind: 'perms' });
+
+  // Ponte com o navegador. Permissões (notificações, localização, câmera,
+  // microfone, leitura da área de transferência) são decididas pela pessoa
+  // num cartão do navegador; as respostas chegam por `permissionReply` e
+  // `browserReply`. Só páginas internas (`about:`) ganham `rushInternal`,
+  // e o navegador confere a origem de novo em cada chamada.
+  var bridgePending = new Map();
+  var bridgeNext = 1;
+  function bridgeWait(resolve, reject) {
+    var id = bridgeNext++;
+    bridgePending.set(id, { resolve: resolve, reject: reject });
+    return id;
+  }
+  function bridgeSettle(id, ok, value) {
+    var p = bridgePending.get(id);
+    if (!p) return;
+    bridgePending.delete(id);
+    if (ok) p.resolve(value); else p.reject(value);
+  }
+  var ASKABLE = { notifications: 1, geolocation: 1, camera: 1, microphone: 1, 'clipboard-read': 1 };
+  function askPermission(name, prompt) {
+    return new Promise(function (resolve, reject) {
+      N.permissionRequest(bridgeWait(resolve, reject), name, !!prompt);
+    });
+  }
+  if (/^about:/.test(N.locHref())) {
+    def(G, 'rushInternal', Object.freeze({
+      call: function (method, args) {
+        return new Promise(function (resolve, reject) {
+          var id = bridgeWait(function (json) { resolve(json ? JSON.parse(json) : null); }, function (msg) { reject(new Error(msg)); });
+          N.internalCall(id, String(method), JSON.stringify(args === undefined ? {} : args));
+        });
+      }
+    }));
+  }
+
+  // Notificações (Notifications API): com permissão, viram um aviso do
+  // próprio navegador.
+  var notifPermission = 'default';
+  var notifAsked = false;
+  function notifState(s) { return s === 'granted' ? 'granted' : s === 'denied' ? 'denied' : 'default'; }
+  function Notification(title, options) {
+    if (!new.target) throw new TypeError("Failed to construct 'Notification': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+    if (arguments.length < 1) throw new TypeError("Failed to construct 'Notification': 1 argument required, but only 0 present.");
+    options = options || {};
+    var self = this;
+    var data = { kind: 'notif', title: String(title), body: options.body == null ? '' : String(options.body), tag: options.tag == null ? '' : String(options.tag), icon: options.icon == null ? '' : String(options.icon), data: options.data === undefined ? null : options.data };
+    priv.set(this, data);
+    this.onclick = null; this.onshow = null; this.onerror = null; this.onclose = null;
+    setTimeout(function () {
+      if (notifPermission === 'granted') {
+        N.webNotify(data.title, data.body);
+        fireSimple(self, 'show');
+      } else {
+        fireSimple(self, 'error');
+      }
+    }, 0);
+  }
+  Notification.prototype = Object.create(ETP);
+  def(Notification.prototype, 'constructor', Notification);
+  Object.defineProperty(Notification.prototype, Symbol.toStringTag, { value: 'Notification', configurable: true });
+  ['title', 'body', 'tag', 'icon', 'data'].forEach(function (k) {
+    getter(Notification.prototype, k, function () { return privOf(this, 'notif')[k]; });
+  });
+  methods(Notification.prototype, { close: function () { var self = this; privOf(this, 'notif'); setTimeout(function () { fireSimple(self, 'close'); }, 0); } });
+  Object.defineProperty(Notification, 'permission', {
+    get: function () {
+      if (!notifAsked) {
+        notifAsked = true;
+        askPermission('notifications', false).then(function (s) { notifPermission = notifState(s); }, function () {});
+      }
+      return notifPermission;
+    },
+    enumerable: true, configurable: true
+  });
+  def(Notification, 'maxActions', 0);
+  def(Notification, 'requestPermission', function (cb) {
+    notifAsked = true;
+    return askPermission('notifications', true).then(function (s) {
+      notifPermission = notifState(s);
+      if (typeof cb === 'function') { try { cb(notifPermission); } catch (e) { reportException(e); } }
+      return notifPermission;
+    });
+  });
+  G.Notification = Notification;
+
+  // Geolocalização: o Rush ainda não tem fonte de posição. Com permissão,
+  // a resposta honesta é POSITION_UNAVAILABLE; sem, PERMISSION_DENIED.
+  var GeolocationPositionError = iface('GeolocationPositionError');
+  [['PERMISSION_DENIED', 1], ['POSITION_UNAVAILABLE', 2], ['TIMEOUT', 3]].forEach(function (c) {
+    def(GeolocationPositionError, c[0], c[1]);
+    def(GeolocationPositionError.prototype, c[0], c[1]);
+  });
+  function geoError(code, message) {
+    var e = Object.create(GeolocationPositionError.prototype);
+    def(e, 'code', code);
+    def(e, 'message', message);
+    return e;
+  }
+  var Geolocation = iface('Geolocation');
+  var geoWatch = 1;
+  function geoAsk(ok, fail) {
+    if (typeof ok !== 'function') throw new TypeError("Failed to execute 'getCurrentPosition' on 'Geolocation': parameter 1 is not of type 'Function'.");
+    askPermission('geolocation', true).then(function (s) {
+      if (typeof fail !== 'function') return;
+      if (s === 'granted') fail(geoError(2, 'Localização indisponível neste dispositivo.'));
+      else fail(geoError(1, 'User denied Geolocation'));
+    }, function () {});
+  }
+  methods(Geolocation.prototype, {
+    getCurrentPosition: function (ok, fail) { privOf(this, 'geo'); geoAsk(ok, fail); },
+    watchPosition: function (ok, fail) { privOf(this, 'geo'); geoAsk(ok, fail); return geoWatch++; },
+    clearWatch: function () { privOf(this, 'geo'); }
+  });
+  var geolocationObj = Object.create(Geolocation.prototype);
+  priv.set(geolocationObj, { kind: 'geo' });
+
+  // Câmera e microfone: a permissão é pedida de verdade; sem dispositivo de
+  // captura no Rush ainda, a concessão termina em NotFoundError.
+  var MediaDevices = iface('MediaDevices', Object.create(ETP));
+  methods(MediaDevices.prototype, {
+    getUserMedia: function (c) {
+      privOf(this, 'mdev');
+      c = c || {};
+      var kinds = [];
+      if (c.video) kinds.push('camera');
+      if (c.audio) kinds.push('microphone');
+      if (!kinds.length) return rejected(new TypeError("Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested"));
+      return Promise.all(kinds.map(function (k) { return askPermission(k, true); })).then(function (states) {
+        if (states.some(function (s) { return s !== 'granted'; })) throw new DOMException('Permission denied', 'NotAllowedError');
+        throw new DOMException('Requested device not found', 'NotFoundError');
+      });
+    },
+    enumerateDevices: function () { privOf(this, 'mdev'); return resolved([]); },
+    getSupportedConstraints: function () { return {}; }
+  });
+  var mediaDevicesObj = Object.create(MediaDevices.prototype);
+  priv.set(mediaDevicesObj, { kind: 'mdev' });
+  mediaDevicesObj.ondevicechange = null;
 
   // navigator.plugins / mimeTypes: sem visualizador de PDF embutido
   // (pdfViewerEnabled = false), as listas são vazias (HTML § 8.9.1.6).
@@ -880,11 +1027,20 @@
     },
     clipboard: {
       writeText: function () { return resolved(undefined); },
-      readText: function () { return resolved(''); },
+      // Ler a área de transferência pede permissão; concedida, o
+      // navegador manda o texto.
+      readText: function () {
+        return new Promise(function (resolve, reject) {
+          var id = bridgeWait(function (json) { resolve(json ? JSON.parse(json) : ''); }, function () { reject(new DOMException('Read permission denied.', 'NotAllowedError')); });
+          N.permissionRequest(id, 'clipboard-read', true);
+        });
+      },
       write: function () { return resolved(undefined); },
       read: function () { return resolved([]); }
     },
     permissions: permissionsObj,
+    geolocation: geolocationObj,
+    mediaDevices: mediaDevicesObj,
     plugins: pluginArray,
     mimeTypes: mimeTypeArray,
     userActivation: userActivationObj,
@@ -4352,7 +4508,9 @@
     },
     exception: reportException,
     errorEvent: errorEvent,
-    storage: function (key, oldV, newV) { dispatch(G, trusted(G.StorageEvent, 'storage', { key: key, oldValue: oldV, newValue: newV, url: N.locHref(), storageArea: G.localStorage })); }
+    storage: function (key, oldV, newV) { dispatch(G, trusted(G.StorageEvent, 'storage', { key: key, oldValue: oldV, newValue: newV, url: N.locHref(), storageArea: G.localStorage })); },
+    browserReply: function (id, ok, json) { bridgeSettle(id, ok, json); },
+    permissionReply: function (id, state) { bridgeSettle(id, true, state); }
   };
 
   function closestFocusable(el) {

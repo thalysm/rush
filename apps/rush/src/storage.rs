@@ -59,6 +59,16 @@ impl LocalStorageStore {
         let _ = write_atomic(&path, &json);
     }
 
+    /// Apaga o `localStorage` da origem (painel do site, "limpar dados").
+    pub fn remove_origin(&self, origin: &str) {
+        if let Ok(mut c) = self.cache.lock() {
+            c.remove(origin);
+        }
+        if let Some(path) = self.file_for(origin) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     fn file_for(&self, origin: &str) -> Option<PathBuf> {
         self.dir
             .as_ref()

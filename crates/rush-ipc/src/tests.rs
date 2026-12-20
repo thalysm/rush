@@ -382,6 +382,24 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             url: "https://d.com/".into(),
             disposition: Disposition::NewTab,
         },
+        ToBrowser::Open {
+            url: "https://popup.com/".into(),
+            disposition: Disposition::Popup,
+        },
+        ToBrowser::InternalCall {
+            id: 9,
+            method: "history.query".into(),
+            args: "{\"q\":\"ação\"}".into(),
+        },
+        ToBrowser::PermissionRequest {
+            id: 3,
+            kind: "notifications".into(),
+            prompt: true,
+        },
+        ToBrowser::WebNotification {
+            title: "Oi".into(),
+            body: "Nova mensagem".into(),
+        },
         ToBrowser::Reload,
         ToBrowser::Pong(77),
         ToBrowser::Stats(PageStats {
@@ -777,4 +795,34 @@ fn favicon_rejects_invalid_dimensions_or_length() {
     }
     .encode();
     assert!(ToBrowser::decode(body(&mismatch)).is_err());
+}
+
+#[test]
+fn internal_bridge_messages_roundtrip_and_validate() {
+    for m in [
+        ToRenderer::InternalReply {
+            id: 1,
+            ok: true,
+            json: "[1,2,3]".into(),
+        },
+        ToRenderer::PermissionResult {
+            id: 2,
+            state: PermissionState::Denied,
+        },
+        ToRenderer::PermissionResult {
+            id: 3,
+            state: PermissionState::Prompt,
+        },
+    ] {
+        let b = m.encode();
+        assert_eq!(ToRenderer::decode(&b[4..]).unwrap(), m);
+    }
+    // Nome de método com caracteres estranhos é recusado.
+    let bad = ToBrowser::InternalCall {
+        id: 1,
+        method: "a b".into(),
+        args: "{}".into(),
+    }
+    .encode();
+    assert!(ToBrowser::decode(&bad[4..]).is_err());
 }

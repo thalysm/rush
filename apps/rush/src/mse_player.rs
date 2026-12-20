@@ -165,6 +165,8 @@ pub struct MsePlayer {
     ended: bool,
     volume: f32,
     muted: bool,
+    /// Aba silenciada pela pessoa (soma com o `muted` do elemento).
+    tab_muted: bool,
     playback_rate: f64,
     /// Posição quando não há relógio de áudio (ou antes de o áudio sair).
     pos: f64,
@@ -188,6 +190,7 @@ impl MsePlayer {
             ended: false,
             volume: 1.0,
             muted: false,
+            tab_muted: false,
             playback_rate: 1.0,
             pos: 0.0,
             wall: None,
@@ -199,8 +202,17 @@ impl MsePlayer {
     pub fn set_volume(&mut self, volume: f32, muted: bool) {
         self.volume = volume;
         self.muted = muted;
+        let silent = muted || self.tab_muted;
         if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
-            o.set_volume(if muted { 0.0 } else { volume });
+            o.set_volume(if silent { 0.0 } else { volume });
+        }
+    }
+
+    /// Silencia (ou não) pela aba, sem mexer no volume do elemento.
+    pub fn set_tab_muted(&mut self, on: bool) {
+        if self.tab_muted != on {
+            self.tab_muted = on;
+            self.set_volume(self.volume, self.muted);
         }
     }
 
@@ -504,7 +516,12 @@ impl MsePlayer {
     }
 
     fn feed_audio(&mut self) {
-        let (volume, muted, playing, pos) = (self.volume, self.muted, self.playing, self.pos);
+        let (volume, muted, playing, pos) = (
+            self.volume,
+            self.muted || self.tab_muted,
+            self.playing,
+            self.pos,
+        );
         let Some(a) = self.audio.as_mut() else { return };
         if a.failed {
             return;

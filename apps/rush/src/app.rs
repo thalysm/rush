@@ -12,15 +12,13 @@
 //! próprio ritmo (até ~60/s); a janela só recompõe o que mudou.
 
 use std::collections::VecDeque;
-use std::io::Write as _;
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rush_core::{display_host, resolve_input, TabId, Tabs};
-use rush_engine::{Request, ResourceLoader};
 use rush_gfx::{Color, FontSpec, Image, Radii, Rect, TextMeasurer};
 use rush_ipc::{
     Button, Cursor, Disposition, InputEvent, Mods, PageStats, ToBrowser, ToRenderer, Viewport,
@@ -36,6 +34,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
+mod panels;
+mod sidebar;
+
 use crate::host::{self, Host, HostEvent, Isolation};
 use crate::internal::{AppLoader, HOME};
 use crate::raster;
@@ -49,11 +50,8 @@ pub enum UserEvent {
         url: String,
         result: Result<host::NavFetch, String>,
     },
-    /// Download concluído (sucesso ou erro).
-    DownloadFinished {
-        filename: String,
-        error: Option<String>,
-    },
+    /// Aviso do histórico, favoritos, downloads ou permissões.
+    Notice(crate::notify::Notice),
     /// Mensagem (ou fim) de um renderer.
     Host { id: u64, ev: HostEvent },
     /// Resultado do seletor nativo de arquivos para `<input type="file">`.
@@ -65,7 +63,6 @@ pub enum UserEvent {
 }
 
 const MAX_CLOSED_TABS: usize = 16;
-const MAX_HISTORY_ENTRIES: usize = 2000;
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 2.5;
 const ZOOM_STEP: f32 = 0.1;
@@ -217,6 +214,8 @@ enum Hit {
     NewTab,
     Page,
     CrashReload,
+    /// Barra lateral e painéis do dia a dia (ver `sidebar`).
+    Extra(sidebar::XHit),
 }
 
 struct Win {
@@ -247,11 +246,7 @@ pub struct App {
     url_anchor: usize,
     url_drag: bool,
     /// Histórico persistido (`history.jsonl`) e sugestões de autocomplete.
-    history_path: Option<PathBuf>,
-    history: Vec<HistoryEntry>,
     /// Favoritos persistidos (`bookmarks.jsonl`, `Ctrl+D`).
-    bookmarks_path: Option<PathBuf>,
-    bookmarks: Vec<HistoryEntry>,
     /// Micro-animações dos ícones da barra lateral (custo zero quando paradas).
     ui_anim: ui::UiAnim,
     ac_items: Vec<HistoryEntry>,
@@ -268,7 +263,8 @@ pub struct App {
     ctx_menu: Option<ContextMenuState>,
     ctx_seq: u32,
     /// Aviso breve de download concluído/falho.
-    download_notice: Option<(String, Instant)>,
+    /// Favoritos, downloads, permissões, espaços e painéis.
+    x: panels::Extras,
     compact: bool,
     peek: bool,
     scale: f32,
@@ -327,10 +323,12 @@ impl App {
                 let _ = p.send_event(UserEvent::Host { id, ev });
             }
         });
+        let loader = Arc::new(loader);
+        Self::install_notices(&proxy, loader.clone());
         Self {
             proxy,
             sink,
-            loader: Arc::new(loader),
+            loader,
             js: crate::js::enabled(iso.isolated()),
             iso,
             fonts,
@@ -348,14 +346,6 @@ impl App {
             url_cursor: 0,
             url_anchor: 0,
             url_drag: false,
-            history_path: crate::internal::profile_dir().map(|d| d.join("history.jsonl")),
-            history: crate::internal::profile_dir()
-                .map(|d| load_history(&d.join("history.jsonl")))
-                .unwrap_or_default(),
-            bookmarks_path: crate::internal::profile_dir().map(|d| d.join("bookmarks.jsonl")),
-            bookmarks: crate::internal::profile_dir()
-                .map(|d| load_history(&d.join("bookmarks.jsonl")))
-                .unwrap_or_default(),
             ui_anim: ui::UiAnim::default(),
             ac_items: Vec::new(),
             ac_sel: None,
@@ -367,7 +357,7 @@ impl App {
             find_total: 0,
             ctx_menu: None,
             ctx_seq: 0,
-            download_notice: None,
+            x: panels::Extras::new(),
             compact: false,
             peek: false,
             scale: 1.0,
@@ -405,7 +395,9 @@ impl App {
 
     fn geom(&self) -> Geom {
         let (w, h) = self.logical_size();
-        Geom::new(w, h, self.tabs.len(), self.compact, self.peek)
+        let mut g = Geom::new(w, h, self.tabs.len(), self.compact, self.peek);
+        self.layout_tabs(&mut g);
+        g
     }
 
     /// A interface mudou: recompõe a janela inteira no próximo quadro.
@@ -577,6 +569,12 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
+        if matches!(
+            event,
+            InputEvent::MouseDown { .. } | InputEvent::Key { .. } | InputEvent::KeyDown { .. }
+        ) {
+            self.note_page_gesture();
+        }
         self.input_seq += 1;
         let seq = self.input_seq;
         let sent = self
@@ -658,6 +656,7 @@ impl App {
                     result,
                 });
             });
+        self.sync_tab_audio(id);
         self.sync_visibility();
         self.enforce_tab_budget();
         self.sync_url_text();
@@ -684,8 +683,9 @@ impl App {
                             }
                         }
                     }
-                    let final_url = nav.resource.url;
-                    self.start_download(final_url, att_name, Some(nav.resource.body));
+                    // O download já segue no gerenciador, pela mesma conexão.
+                    let _ = att_name;
+                    self.x.dl_pulse = Some(Instant::now());
                     if self.is_active(id) {
                         self.sync_url_text();
                     }
@@ -696,6 +696,9 @@ impl App {
             }
             Err(e) => Err(e),
         };
+        if self.tabs.get(id).is_some_and(|t| t.nav_seq == seq) {
+            self.note_fetch_result(id, &url, &result);
+        }
         let site = host::site_of(result.as_ref().map_or(&url, |r| &r.url));
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
@@ -750,6 +753,7 @@ impl App {
         if !swap {
             self.sync_visibility();
         }
+        self.sync_tab_audio(id);
         self.enforce_tab_budget();
         if self.is_active(id) {
             self.sync_url_text();
@@ -797,7 +801,11 @@ impl App {
         if !closed.url.is_empty() && closed.url != HOME {
             push_closed_tab(&mut self.closed_tabs, closed);
         }
-        if self.tabs.len() == 1 {
+        self.x.session_dirty = true;
+        self.x.popups.remove(&id);
+        self.x.cert_errors.remove(&id);
+        crate::permissions::lock().dismiss_tab(id, None);
+        if self.tabs.visible_indices() == [index] {
             // Como no Zen: fechar a última aba não fecha o navegador,
             // abre uma aba nova no lugar.
             self.tabs.activate(index);
@@ -952,6 +960,7 @@ impl App {
                 }
             }
             HostEvent::Msg(m) => self.on_message(id, active, m),
+            HostEvent::Audio(on) => self.on_tab_audio(id, on),
             HostEvent::VideoFrame { media, image } => {
                 let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) else {
                     return;
@@ -1073,6 +1082,7 @@ impl App {
                     tab.title.clone()
                 };
                 self.record_history(&url, &resolved_title);
+                self.on_committed_extra(id, &url);
                 if active {
                     self.update_title();
                     self.sync_url_text();
@@ -1130,31 +1140,7 @@ impl App {
                     self.redraw();
                 }
             }
-            ToBrowser::Open { url, disposition } => {
-                if !navigable(&url) {
-                    return;
-                }
-                match disposition {
-                    Disposition::Background => self.new_background_tab(url),
-                    Disposition::NewTab => {
-                        self.new_tab(&url, true);
-                        let child_id = self.tabs.active().id;
-                        if let Some(c) =
-                            self.tabs.get_mut(child_id).and_then(|t| t.content.as_mut())
-                        {
-                            c.opener = Some(id);
-                            if let Some(h) = &c.host {
-                                h.send(&ToRenderer::SetOpener(true));
-                            }
-                        }
-                    }
-                    Disposition::Current => {
-                        if self.tabs.get_mut(id).is_some() {
-                            self.navigate_tab(id, url, true);
-                        }
-                    }
-                }
-            }
+            ToBrowser::Open { url, disposition } => self.on_open(id, url, disposition),
             ToBrowser::Reload => self.reload_tab(id),
             ToBrowser::Stats(s) => {
                 if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
@@ -1204,7 +1190,7 @@ impl App {
                 }
             }
             ToBrowser::Download { url, filename } => {
-                self.start_download(url, filename, None);
+                self.start_download_from_page(id, url, filename);
             }
             ToBrowser::PickFile {
                 id: pick_id,
@@ -1330,9 +1316,18 @@ impl App {
             | ToBrowser::SetStorage { .. }
             | ToBrowser::Pong(_)
             | ToBrowser::Captured { .. }
-            | ToBrowser::MediaCommand { .. } => {}
+            | ToBrowser::MediaCommand { .. }
+            | ToBrowser::InternalCall { .. } => {}
+            ToBrowser::PermissionRequest {
+                id: req,
+                kind,
+                prompt,
+            } => {
+                self.on_permission_request(id, req, &kind, prompt);
+            }
+            ToBrowser::WebNotification { title, body } => self.on_web_notification(id, title, body),
             ToBrowser::Fullscreen(on) => {
-                if active {
+                if active && (!on || self.fullscreen_allowed(id)) {
                     if let Some(w) = &self.win {
                         w.window.set_fullscreen(
                             on.then_some(winit::window::Fullscreen::Borderless(None)),
@@ -1424,50 +1419,32 @@ impl App {
             self.ac_sel = None;
             return;
         }
-        let mut pool = self.history.clone();
-        for b in &self.bookmarks {
-            if !pool.iter().any(|e| e.url == b.url) {
-                pool.push(b.clone());
+        let q = self.url_text.trim();
+        let mut items: Vec<HistoryEntry> = Vec::new();
+        if !q.is_empty() {
+            // Favoritos primeiro, depois o histórico (frequência e recência).
+            for b in crate::bookmarks::lock().search(q).into_iter().take(3) {
+                items.push(HistoryEntry {
+                    url: b.url,
+                    title: b.title,
+                    ts: 0,
+                });
+            }
+            for v in crate::history::lock().suggest(q, 8) {
+                if items.len() >= 6 {
+                    break;
+                }
+                if !items.iter().any(|e| e.url == v.url) {
+                    items.push(HistoryEntry {
+                        url: v.url,
+                        title: v.title,
+                        ts: v.ts,
+                    });
+                }
             }
         }
-        self.ac_items = autocomplete_matches(&pool, &self.url_text, 6);
+        self.ac_items = items;
         self.ac_sel = None;
-    }
-
-    fn is_bookmarked(&self, url: &str) -> bool {
-        !url.is_empty() && !url.starts_with("about:") && self.bookmarks.iter().any(|b| b.url == url)
-    }
-
-    fn toggle_bookmark(&mut self) {
-        if self.tabs.is_empty() {
-            return;
-        }
-        let url = self.tabs.active().url().to_string();
-        let title = self.tabs.active().title.clone();
-        if url.is_empty() || url.starts_with("about:") {
-            return;
-        }
-        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
-            self.bookmarks.remove(pos);
-        } else {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            self.bookmarks.push(HistoryEntry { url, title, ts });
-        }
-        self.ui_anim.trigger_star_pop();
-        if let Some(path) = &self.bookmarks_path {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let mut body = String::new();
-            for b in &self.bookmarks {
-                body.push_str(&encode_history_line(b));
-                body.push('\n');
-            }
-            let _ = std::fs::write(path, body);
-        }
-        self.redraw();
     }
 
     fn icon_hover(&self) -> ui::IconHover {
@@ -1486,34 +1463,7 @@ impl App {
         if url.is_empty() || url.starts_with("about:") {
             return;
         }
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        if let Some(pos) = self.history.iter().position(|e| e.url == url) {
-            self.history.remove(pos);
-        }
-        let entry = HistoryEntry {
-            url: url.to_string(),
-            title: title.to_string(),
-            ts,
-        };
-        self.history.push(entry.clone());
-        if self.history.len() > MAX_HISTORY_ENTRIES {
-            let extra = self.history.len() - MAX_HISTORY_ENTRIES;
-            self.history.drain(..extra);
-        }
-        if let Some(path) = &self.history_path {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let _ = writeln!(f, "{}", encode_history_line(&entry));
-            }
-        }
+        crate::history::lock().record(url, title);
     }
 
     fn url_key(&mut self, ev: &KeyEvent) -> bool {
@@ -1688,6 +1638,9 @@ impl App {
                 {
                     return Hit::Bookmark;
                 }
+                if let Some(h) = self.side_hit(&g, x, y) {
+                    return Hit::Extra(h);
+                }
                 for (r, h) in [
                     (g.back, Hit::Back),
                     (g.forward, Hit::Forward),
@@ -1700,17 +1653,7 @@ impl App {
                         return h;
                     }
                 }
-                for (i, r) in g.tabs.iter().enumerate() {
-                    if r.contains(x, y) {
-                        let close = Rect::new(r.right() - 28.0, r.y + 5.0, 24.0, 24.0);
-                        return if close.contains(x, y) {
-                            Hit::TabClose(i)
-                        } else {
-                            Hit::Tab(i)
-                        };
-                    }
-                }
-                return Hit::None;
+                return self.tab_hit(&g, x, y).unwrap_or(Hit::None);
             }
         }
         if g.card.contains(x, y) {
@@ -1744,6 +1687,9 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if self.x_mouse_move(x, y) {
+            return;
+        }
         if self.url_drag && self.url_focus {
             self.url_cursor = self.url_index_at_x(x);
             self.redraw();
@@ -1851,6 +1797,9 @@ impl App {
 
     fn on_click(&mut self, button: MouseButton) {
         let (x, y) = self.mouse;
+        if self.ctx_menu.is_none() && self.x_click(button) {
+            return;
+        }
         if let Some(menu_r) = self.context_menu_rect() {
             if button == MouseButton::Left && menu_r.contains(x, y) {
                 let items = self.context_menu_items();
@@ -2013,7 +1962,7 @@ impl App {
             Hit::TabClose(i) => self.close_tab(i),
             Hit::NewTab => self.new_tab(HOME, true),
             Hit::Page => page_click(self, Button::Left),
-            Hit::None => {}
+            Hit::Extra(_) | Hit::None => {}
         }
     }
 
@@ -2021,6 +1970,9 @@ impl App {
         let b = match button {
             MouseButton::Left => {
                 self.url_drag = false;
+                if self.drag_release() {
+                    return;
+                }
                 if self.scroll_drag.take().is_some() {
                     return;
                 }
@@ -2058,6 +2010,9 @@ impl App {
                     self.send_input(InputEvent::KeyUp { key, code, mods }, true);
                 }
             }
+            return;
+        }
+        if self.x_key(&ev) {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -2130,8 +2085,9 @@ impl App {
                     "0" => return self.set_zoom(1.0),
                     s if s.len() == 1 && matches!(s.as_bytes()[0], b'1'..=b'9') => {
                         let digit = s.as_bytes()[0] - b'0';
-                        if let Some(idx) = tab_index_for_shortcut(digit, self.tabs.len()) {
-                            self.tabs.activate(idx);
+                        let vis = self.tabs.visible_indices();
+                        if let Some(idx) = tab_index_for_shortcut(digit, vis.len()) {
+                            self.tabs.activate(vis[idx]);
                             self.after_switch();
                         }
                         return;
@@ -2193,13 +2149,14 @@ impl App {
             self.full = true;
         }
         let s = self.scale;
-        let g = Geom::new(
+        let mut g = Geom::new(
             fw as f32 / s,
             fh as f32 / s,
             self.tabs.len(),
             self.compact,
             self.peek,
         );
+        self.layout_tabs(&mut g);
         let card = card_px(g.card, s);
         let size = (card.w.max(1.0) as u32, card.h.max(1.0) as u32);
         if size != self.page_size {
@@ -2223,6 +2180,10 @@ impl App {
         }
         self.sync_visibility();
         let damage = self.page_damage.take();
+        // Painéis por cima do cartão: o quadro da página não pode apagá-los.
+        if damage.is_some() && self.overlay_over_card() {
+            self.full = true;
+        }
         let mut px = std::mem::take(&mut self.frame);
         let out = if self.full {
             self.full = false;
@@ -2301,13 +2262,14 @@ impl App {
     fn compose(&self, px: &mut [u32], region: Option<Rect>) {
         let (fw, fh) = self.frame_size;
         let s = self.scale;
-        let g = Geom::new(
+        let mut g = Geom::new(
             fw as f32 / s,
             fh as f32 / s,
             self.tabs.len(),
             self.compact,
             self.peek,
         );
+        self.layout_tabs(&mut g);
         let phys = card_px(g.card, s);
         let th = THEME;
         let ph = fh as f32;
@@ -2648,6 +2610,14 @@ impl App {
                     Color::hex(0x6dd5a0).with_alpha(195),
                 );
                 x += 16.0;
+            } else if t.url().starts_with("http://") {
+                // Conexão não segura: "i" âmbar (abre o painel do site).
+                let (cx, cy) = (x + 4.5, url.y + url.h / 2.0);
+                let c = Color::hex(0xffc46b).with_alpha(200);
+                p.circle(cx, cy, 5.5, c);
+                p.rect(Rect::new(cx - 0.8, cy - 1.0, 1.6, 4.0), th.field);
+                p.circle(cx, cy - 2.8, 0.9, th.field);
+                x += 16.0;
             }
             let show_star = !t.url().starts_with("about:");
             let star_w = if show_star { 26.0 } else { 0.0 };
@@ -2685,70 +2655,9 @@ impl App {
             }
         }
 
-        // Abas verticais.
-        let tf = FontSpec::new(13.0);
-        let active = self.tabs.active_index();
-        for (i, (t, r)) in self.tabs.iter().zip(g.tabs.iter()).enumerate() {
-            let hovered = matches!(self.hover, Hit::Tab(j) | Hit::TabClose(j) if j == i);
-            if i == active {
-                p.rrect(*r, 9.0, th.active);
-            } else if hovered {
-                p.rrect(*r, 9.0, th.hover);
-            }
-            let host = display_host(t.url());
-            if let Some(icon) = t.content.as_ref().and_then(|c| c.favicon.as_ref()) {
-                let dst = Rect::new(
-                    (r.x + 10.0) * p.s,
-                    (r.y + (r.h - 16.0) / 2.0) * p.s,
-                    16.0 * p.s,
-                    16.0 * p.s,
-                );
-                p.c.draw_image(icon, dst, dst, &Radii::default(), 1.0);
-            } else {
-                ui::site_badge(
-                    p,
-                    r.x + 10.0,
-                    r.y + r.h / 2.0,
-                    if t.url() == HOME { "rush" } else { host },
-                );
-            }
-            let show_close = i == active || hovered;
-            let max_w = r.w - 44.0 - if show_close { 24.0 } else { 0.0 };
-            let title = p.ellipsize(&t.title, tf, max_w);
-            let color = if i == active { th.text } else { th.dim };
-            p.text_in(*r, r.x + 34.0, &title, tf, color);
-            if t.loading {
-                p.c.fill_circle((r.x + 25.0) * p.s, (r.y + 9.0) * p.s, 2.5 * p.s, th.accent);
-            }
-            if show_close {
-                let cr = Rect::new(r.right() - 28.0, r.y + 5.0, 24.0, 24.0);
-                if self.hover == Hit::TabClose(i) {
-                    p.rrect(cr, 6.0, th.hover);
-                }
-                ui::icon_close(p, cr, 3.8, th.dim);
-            }
-        }
-        if self.ui_anim.new_tab > 0.01 {
-            p.rrect(
-                g.new_tab,
-                9.0,
-                Color::rgba(255, 255, 255, (self.ui_anim.new_tab * 16.0).round() as u8),
-            );
-        }
-        ui::icon_plus(
-            p,
-            g.new_tab.x + 18.0,
-            g.new_tab.y + g.new_tab.h / 2.0,
-            th.dim,
-            self.ui_anim.new_tab,
-        );
-        p.text_in(
-            g.new_tab,
-            g.new_tab.x + 34.0,
-            "Nova aba",
-            tf,
-            ui::lerp_color(th.dim, th.text, self.ui_anim.new_tab * 0.7),
-        );
+        // Abas verticais, favoritos, espaços e atalhos.
+        self.paint_tabs(p, g);
+        self.paint_side(p, g);
 
         // Rodapé com diagnóstico (medir é parte do projeto).
         if let Some(c) = tab.and_then(|t| t.content.as_ref()) {
@@ -2887,19 +2796,29 @@ impl ApplicationHandler<UserEvent> for App {
         });
         if self.tabs.is_empty() {
             let url = self.start_url.clone();
-            self.new_tab(&url, url == HOME);
+            // Abas guardadas (fixadas e dos espaços) voltam dormindo.
+            let restored = self.restore_session();
+            if !restored || url != HOME {
+                self.new_tab(&url, url == HOME);
+            } else {
+                self.after_switch();
+            }
         }
     }
 
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.request_frame();
+            if self.overlay_over_card() || self.x.dl_pulse.is_some() {
+                self.full = true;
+            }
         }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let hover = self.icon_hover();
         let loading = !self.tabs.is_empty() && self.tabs.active().loading;
+        let extra = self.extras_deadline();
         if self.ui_anim.needs_frame(hover, loading) {
             if self.ui_anim.tick(hover, loading) {
                 self.full = true;
@@ -2910,6 +2829,8 @@ impl ApplicationHandler<UserEvent> for App {
             el.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(16),
             ));
+        } else if let Some(at) = extra {
+            el.set_control_flow(ControlFlow::WaitUntil(at));
         } else {
             el.set_control_flow(ControlFlow::Wait);
         }
@@ -2923,14 +2844,7 @@ impl ApplicationHandler<UserEvent> for App {
                 url,
                 result,
             } => self.on_fetched(tab, seq, url, result),
-            UserEvent::DownloadFinished { filename, error } => {
-                let msg = match error {
-                    None => format!("Baixado: {filename}"),
-                    Some(e) => format!("Falha no download ({filename}): {e}"),
-                };
-                self.download_notice = Some((msg, Instant::now()));
-                self.redraw();
-            }
+            UserEvent::Notice(n) => self.on_notice(n),
             UserEvent::Host { id, ev } => self.on_host(id, ev),
             UserEvent::FilePicked { tab, id, files } => {
                 if let Some(h) = self
@@ -2947,7 +2861,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => {
+                self.save_session();
+                el.exit();
+            }
             WindowEvent::Resized(_) => self.redraw(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale = scale_factor as f32;
@@ -3257,46 +3174,6 @@ impl App {
         true
     }
 
-    fn start_download(
-        &mut self,
-        url: String,
-        filename: Option<String>,
-        pre_fetched: Option<Vec<u8>>,
-    ) {
-        let loader = self.loader.clone();
-        let proxy = self.proxy.clone();
-        let name = filename.unwrap_or_else(|| filename_from_url(&url));
-        let _ = std::thread::Builder::new()
-            .name("rush-dl".into())
-            .spawn(move || {
-                let bytes = match pre_fetched {
-                    Some(b) => Ok(b),
-                    None => loader.request(&Request::get(&url)).map(|r| r.body),
-                };
-                let dir = downloads_dir();
-                let res = bytes.and_then(|data| {
-                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                    let path = unique_download_path(&dir, &name);
-                    std::fs::write(&path, &data).map_err(|e| e.to_string())?;
-                    Ok(path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or(name.clone()))
-                });
-                let ev = match res {
-                    Ok(saved) => UserEvent::DownloadFinished {
-                        filename: saved,
-                        error: None,
-                    },
-                    Err(e) => UserEvent::DownloadFinished {
-                        filename: name,
-                        error: Some(e),
-                    },
-                };
-                let _ = proxy.send_event(ev);
-            });
-    }
-
     fn paint_overlays(&self, p: &mut Painter, _g: &Geom) {
         let th = THEME;
         // 1. Autocomplete dropdown da barra de endereço.
@@ -3388,24 +3265,6 @@ impl App {
             ui::icon_close(p, btn_close, 3.8, th.dim);
         }
 
-        // 3. Aviso breve de download (até 5 segundos).
-        if let Some((msg, at)) = &self.download_notice {
-            if at.elapsed() < Duration::from_secs(5) {
-                let card = self.geom().card;
-                let f = FontSpec::new(12.0);
-                let text = p.ellipsize(msg, f, (card.w * 0.5).max(160.0));
-                let tw = p.measure(&text, f);
-                let r = Rect::new(
-                    card.right() - tw - 32.0,
-                    card.bottom() - 34.0,
-                    tw + 20.0,
-                    24.0,
-                );
-                p.rrect(r, 8.0, Color::rgba(28, 26, 36, 235));
-                p.text_in(r, r.x + 10.0, &text, f, Color::rgb(0xee, 0xec, 0xf6));
-            }
-        }
-
         // 4. Menu de contexto (botão direito).
         if let Some(menu_r) = self.context_menu_rect() {
             let items = self.context_menu_items();
@@ -3440,6 +3299,9 @@ impl App {
                 p.text_in(row, row.x + 10.0, item.label, f, col);
             }
         }
+
+        // 5. Cartão de permissão, pop-ups, editor de favorito, painéis.
+        self.paint_extras(p);
     }
 }
 
@@ -3463,151 +3325,6 @@ fn push_closed_tab(stack: &mut VecDeque<ClosedTab>, tab: ClosedTab) {
         stack.pop_front();
     }
     stack.push_back(tab);
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn encode_history_line(e: &HistoryEntry) -> String {
-    format!(
-        "{{\"url\":\"{}\",\"title\":\"{}\",\"ts\":{}}}",
-        json_escape(&e.url),
-        json_escape(&e.title),
-        e.ts
-    )
-}
-
-fn extract_json_str(line: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":\"");
-    let start = line.find(&pat)? + pat.len();
-    let mut out = String::new();
-    let mut chars = line[start..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '\\' => out.push('\\'),
-                '"' => out.push('"'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            other => out.push(other),
-        }
-    }
-    None
-}
-
-fn decode_history_line(line: &str) -> Option<HistoryEntry> {
-    let url = extract_json_str(line, "url")?;
-    let title = extract_json_str(line, "title").unwrap_or_default();
-    let ts = line
-        .find("\"ts\":")
-        .and_then(|i| {
-            let rest = line[i + 5..].trim_start();
-            let end = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            rest[..end].parse::<u64>().ok()
-        })
-        .unwrap_or(0);
-    Some(HistoryEntry { url, title, ts })
-}
-
-fn load_history(path: &Path) -> Vec<HistoryEntry> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut out: Vec<HistoryEntry> = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(entry) = decode_history_line(trimmed) {
-            if let Some(pos) = out.iter().position(|e| e.url == entry.url) {
-                out.remove(pos);
-            }
-            out.push(entry);
-        }
-    }
-    if out.len() > MAX_HISTORY_ENTRIES {
-        let extra = out.len() - MAX_HISTORY_ENTRIES;
-        out.drain(..extra);
-    }
-    out
-}
-
-fn autocomplete_matches(history: &[HistoryEntry], query: &str, limit: usize) -> Vec<HistoryEntry> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() || limit == 0 {
-        return Vec::new();
-    }
-    let mut prefix = Vec::new();
-    let mut substr = Vec::new();
-    for e in history.iter().rev() {
-        let u = e.url.to_ascii_lowercase();
-        let t = e.title.to_ascii_lowercase();
-        let host = display_host(&e.url).to_ascii_lowercase();
-        if u.starts_with(&q) || host.starts_with(&q) || t.starts_with(&q) {
-            prefix.push(e.clone());
-        } else if u.contains(&q) || t.contains(&q) {
-            substr.push(e.clone());
-        }
-        if prefix.len() >= limit {
-            break;
-        }
-    }
-    prefix.extend(substr);
-    prefix.truncate(limit);
-    prefix
-}
-
-fn downloads_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("USERPROFILE") {
-        return PathBuf::from(p).join("Downloads");
-    }
-    if let Some(p) = std::env::var_os("XDG_DOWNLOAD_DIR") {
-        return PathBuf::from(p);
-    }
-    if let Some(p) = std::env::var_os("HOME") {
-        return PathBuf::from(p).join("Downloads");
-    }
-    std::env::temp_dir()
-}
-
-fn sanitize_filename(raw: &str) -> String {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let clean: String = base
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-        .collect();
-    let trimmed = clean.trim_matches(|c: char| c == ' ' || c == '.');
-    if trimmed.is_empty() {
-        "download".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn filename_from_url(url: &str) -> String {
-    let no_frag = url.split(['?', '#']).next().unwrap_or(url);
-    let seg = no_frag.rsplit('/').next().unwrap_or("download");
-    sanitize_filename(seg)
 }
 
 fn guess_picked_mime(path: &Path) -> &'static str {
@@ -3637,27 +3354,6 @@ fn guess_picked_mime(path: &Path) -> &'static str {
     }
 }
 
-fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
-    let clean = sanitize_filename(filename);
-    let first = dir.join(&clean);
-    if !first.exists() {
-        return first;
-    }
-    let (stem, ext) = match clean.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, format!(".{e}")),
-        _ => (clean.as_str(), String::new()),
-    };
-    for i in 1u32.. {
-        let candidate = dir.join(format!("{stem} ({i}){ext}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    first
-}
-
-/// Tamanho lógico a partir da janela (ou de `frame_size` enquanto `render`
-/// retira `self.win` temporariamente).
 fn logical_size_of(win_size: Option<(u32, u32)>, frame_size: (u32, u32), scale: f32) -> (f32, f32) {
     let (w, h) = match win_size {
         Some(s) => s,
@@ -3746,46 +3442,6 @@ mod tests {
     }
 
     #[test]
-    fn history_jsonl_roundtrip_and_autocomplete_matching() {
-        let dir = std::env::temp_dir().join(format!("rush-hist-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("history.jsonl");
-        let e1 = HistoryEntry {
-            url: "https://doc.rust-lang.org/book/".into(),
-            title: "The \"Rust\" Book".into(),
-            ts: 100,
-        };
-        let e2 = HistoryEntry {
-            url: "https://news.ycombinator.com/".into(),
-            title: "Hacker News".into(),
-            ts: 200,
-        };
-        std::fs::write(
-            &path,
-            format!(
-                "{}\n{}\n",
-                encode_history_line(&e1),
-                encode_history_line(&e2)
-            ),
-        )
-        .unwrap();
-        let loaded = load_history(&path);
-        assert_eq!(loaded, vec![e1.clone(), e2.clone()]);
-
-        let m_rust = autocomplete_matches(&loaded, "rust", 5);
-        assert_eq!(m_rust.len(), 1);
-        assert_eq!(m_rust[0].url, "https://doc.rust-lang.org/book/");
-
-        let m_news = autocomplete_matches(&loaded, "hacker", 5);
-        assert_eq!(m_news.len(), 1);
-        assert_eq!(m_news[0].url, "https://news.ycombinator.com/");
-
-        assert!(autocomplete_matches(&loaded, "", 5).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn closed_tabs_stack_is_bounded_and_lifo() {
         let mut stack = VecDeque::new();
         for i in 0..(MAX_CLOSED_TABS + 4) {
@@ -3814,31 +3470,5 @@ mod tests {
         assert_eq!(tab_index_for_shortcut(9, 4), Some(3));
         assert_eq!(tab_index_for_shortcut(9, 12), Some(11));
         assert_eq!(tab_index_for_shortcut(0, 4), None);
-    }
-
-    #[test]
-    fn download_filename_deduplication() {
-        let dir = std::env::temp_dir().join(format!("rush-dl-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let p0 = unique_download_path(&dir, "report.pdf");
-        assert_eq!(p0.file_name().unwrap(), "report.pdf");
-        std::fs::write(&p0, b"a").unwrap();
-
-        let p1 = unique_download_path(&dir, "report.pdf");
-        assert_eq!(p1.file_name().unwrap(), "report (1).pdf");
-        std::fs::write(&p1, b"b").unwrap();
-
-        let p2 = unique_download_path(&dir, "report.pdf");
-        assert_eq!(p2.file_name().unwrap(), "report (2).pdf");
-
-        let no_ext = unique_download_path(&dir, "README");
-        assert_eq!(no_ext.file_name().unwrap(), "README");
-        std::fs::write(&no_ext, b"c").unwrap();
-        let no_ext_1 = unique_download_path(&dir, "README");
-        assert_eq!(no_ext_1.file_name().unwrap(), "README (1)");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

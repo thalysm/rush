@@ -520,6 +520,68 @@ impl HttpCache {
         }
     }
 
+    /// Apaga as entradas cujo endereço satisfaz `pred` e que foram gravadas
+    /// ou usadas desde `since_ms` (todas, se `None`). Devolve quantas saíram.
+    pub fn clear_where(&self, since_ms: Option<i64>, pred: &dyn Fn(&str) -> bool) -> usize {
+        let since = since_ms.unwrap_or(i64::MIN);
+        let mut removed = 0;
+        let disk_candidates: Vec<String> = {
+            let mut g = self.lock();
+            let victims: Vec<String> = g
+                .mem
+                .iter()
+                .filter(|(_, (e, _))| e.response_time >= since && pred(&e.url))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in victims {
+                if let Some((old, _)) = g.mem.remove(&k) {
+                    g.mem_bytes -= old.size();
+                    removed += 1;
+                }
+            }
+            g.disk
+                .iter()
+                .filter(|(_, d)| d.used >= since)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let Some(dir) = &self.dir else {
+            return removed;
+        };
+        for name in disk_candidates {
+            let path = dir.join(&name);
+            // Só o cabeçalho do arquivo: `MAGIC`, chave e endereço.
+            let url = std::fs::File::open(&path).ok().and_then(|f| {
+                use std::io::Read;
+                let mut head = vec![0u8; 8192];
+                let n = f.take(8192).read(&mut head).ok()?;
+                let text = String::from_utf8_lossy(&head[..n]).into_owned();
+                let mut lines = text.lines();
+                (lines.next()? == MAGIC).then_some(())?;
+                lines.next()?;
+                lines.next().map(str::to_string)
+            });
+            // Entrada ilegível: sai junto quando a limpeza é de tudo.
+            let hit = match &url {
+                Some(u) => pred(u),
+                None => since_ms.is_none(),
+            };
+            if !hit {
+                continue;
+            }
+            let size = {
+                let mut g = self.lock();
+                g.disk.remove(&name).map(|d| d.size)
+            };
+            if let Some(sz) = size {
+                self.lock().disk_bytes -= sz;
+                let _ = std::fs::remove_file(path);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// Disco acima do teto: apaga os menos usados até 90% dele.
     fn trim_disk(&self) {
         let Some(dir) = &self.dir else { return };

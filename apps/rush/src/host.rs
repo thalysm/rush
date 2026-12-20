@@ -73,6 +73,8 @@ pub enum HostEvent {
     },
     /// O processo acabou (queda, travamento, mensagem inválida).
     Gone(String),
+    /// A página começou (`true`) ou parou de tocar som (ícone na aba).
+    Audio(bool),
 }
 
 pub type Sink = Arc<dyn Fn(u64, HostEvent) + Send + Sync>;
@@ -96,6 +98,24 @@ struct Shared {
     sockets: Mutex<HashMap<u32, Arc<dyn SocketHandle>>>,
     sink: Sink,
     gone_sent: AtomicBool,
+    /// Som da aba (silenciar, quem toca, regra de reprodução automática).
+    audio: Arc<crate::tab_audio::TabAudio>,
+}
+
+/// Canal de resposta para um renderer, que pode sair da thread da janela
+/// (respostas de permissão chegam depois, de outra thread).
+#[derive(Clone)]
+pub struct Replier(Arc<Shared>);
+
+impl Replier {
+    pub fn send(&self, m: &ToRenderer) -> bool {
+        self.0.send(m)
+    }
+
+    /// URL do documento entregue ao renderer agora.
+    pub fn document_url(&self) -> Option<String> {
+        self.0.lock.lock().ok().and_then(|l| l.clone())
+    }
 }
 
 impl Shared {
@@ -239,6 +259,7 @@ impl Host {
             sockets: Mutex::new(HashMap::new()),
             sink,
             gone_sent: AtomicBool::new(false),
+            audio: Arc::default(),
         });
         spawn_reader(shared.clone(), from_child, loader.clone())?;
         watchdog()
@@ -273,6 +294,15 @@ impl Host {
 
     pub fn alive(&self) -> bool {
         !self.shared.dead.load(Ordering::Relaxed)
+    }
+
+    /// Som da aba (silenciar, tocando agora, reprodução automática).
+    pub fn audio(&self) -> &crate::tab_audio::TabAudio {
+        &self.shared.audio
+    }
+
+    pub fn replier(&self) -> Replier {
+        Replier(Arc::clone(&self.shared))
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -512,7 +542,7 @@ fn spawn_reader(
     std::thread::Builder::new()
         .name(format!("rush-host-{}", shared.id))
         .spawn(move || {
-            let media = crate::media::MediaManager::new();
+            let media = crate::media::MediaManager::with_audio(Arc::clone(&shared.audio));
             loop {
                 let bytes = match read_message(&mut input) {
                     Ok(Some(b)) => b,
@@ -618,14 +648,58 @@ fn spawn_reader(
                         let l: Arc<dyn rush_engine::ResourceLoader> =
                             Arc::clone(&loader) as Arc<dyn rush_engine::ResourceLoader>;
                         let fwd = Arc::new(Mutex::new(FrameForward::default()));
-                        media.handle_command(id, cmd, &l, &move |msg| match msg {
+                        let dispose = matches!(cmd, rush_ipc::MediaCommandKind::Dispose);
+                        // Reprodução automática bloqueada para o site: sem
+                        // gesto recente da pessoa, o `play()` volta a pausar.
+                        let refuse = matches!(cmd, rush_ipc::MediaCommandKind::Play)
+                            && !shared.audio.may_start();
+                        let send = move |msg| match msg {
                             ToRenderer::MediaFrame { id, w, h, rgba } => {
                                 forward_video_frame(&sh, &fwd, id, w, h, rgba);
                             }
                             m => {
+                                if let ToRenderer::MediaState(st) = &m {
+                                    let on = !st.paused && !st.ended && !st.error;
+                                    if let Some(a) = sh.audio.update(st.id, on) {
+                                        (sh.sink)(sh.id, HostEvent::Audio(a));
+                                    }
+                                }
                                 sh.send(&m);
                             }
-                        });
+                        };
+                        media.handle_command(id, cmd, &l, &send);
+                        if refuse {
+                            media.handle_command(id, rush_ipc::MediaCommandKind::Pause, &l, &send);
+                        }
+                        if dispose {
+                            if let Some(a) = shared.audio.update(id, false) {
+                                (shared.sink)(shared.id, HostEvent::Audio(a));
+                            }
+                        }
+                    }
+                    ToBrowser::InternalCall { id, method, args } => {
+                        // Só páginas internas falam com o navegador assim.
+                        let lock = shared.lock.lock().ok().and_then(|l| l.clone());
+                        if !lock
+                            .as_deref()
+                            .is_some_and(crate::internal_api::is_internal)
+                        {
+                            shared.hostile("chamada interna fora de página about:");
+                            break;
+                        }
+                        let sh = Arc::clone(&shared);
+                        let l = Arc::clone(&loader);
+                        let page = lock.unwrap_or_default();
+                        let _ = std::thread::Builder::new()
+                            .name("rush-internal".into())
+                            .spawn(move || {
+                                let (ok, json) =
+                                    match crate::internal_api::call(&l, &page, &method, &args) {
+                                        Ok(v) => (true, v),
+                                        Err(e) => (false, e),
+                                    };
+                                sh.send(&ToRenderer::InternalReply { id, ok, json });
+                            });
                     }
                     m => (shared.sink)(shared.id, HostEvent::Msg(m)),
                 }
@@ -1081,6 +1155,9 @@ fn watch() {
 /// Resultado de uma busca de navegação: documento ou anexo para download.
 pub struct NavFetch {
     pub resource: Resource,
+    /// A resposta virou download (`Content-Disposition: attachment` ou um
+    /// tipo que o navegador não mostra): `Some(nome sugerido)`. O download
+    /// já segue no gerenciador, pela mesma conexão.
     pub attachment: Option<Option<String>>,
 }
 
@@ -1115,38 +1192,86 @@ pub fn parse_content_disposition_attachment(value: &str) -> Option<Option<String
 /// detectando respostas `Content-Disposition: attachment` para download.
 pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFetch, String> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        let mut res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            loader.request(&Request::get(url))
+        let mut sink = NavSink::default();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loader.request_streaming(&Request::get(url), &mut sink)
         }))
-        .unwrap_or_else(|_| Err("falha interna da rede".into()))?;
-        let attachment = res
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
-            .and_then(|(_, v)| parse_content_disposition_attachment(v));
-        let content_type = res
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
-        if attachment.is_none() {
-            res.body.truncate(rush_ipc::MAX_BODY);
+        .unwrap_or_else(|_| Err("falha interna da rede".into()));
+        if let Some(dl) = sink.download.take() {
+            // O corpo foi para o arquivo; o fim (ou a falha) fecha o download.
+            dl.complete(r);
+            let head = sink.head.unwrap_or_default();
+            return Ok(NavFetch {
+                resource: Resource {
+                    url: head.url,
+                    status: head.status,
+                    content_type: String::new(),
+                    body: Vec::new(),
+                },
+                attachment: Some(sink.name),
+            });
         }
+        r?;
+        let head = sink.head.ok_or("resposta sem cabeçalho")?;
+        let content_type = head.header("content-type").unwrap_or_default();
         return Ok(NavFetch {
             resource: Resource {
-                url: res.url,
-                status: res.status,
+                url: head.url,
+                status: head.status,
                 content_type,
-                body: res.body,
+                body: sink.body,
             },
-            attachment,
+            attachment: None,
         });
     }
     fetch_document(loader, url).map(|resource| NavFetch {
         resource,
         attachment: None,
     })
+}
+
+/// Recebe a resposta de uma navegação: o documento vai para a memória
+/// (até `MAX_BODY`); um anexo, ou um tipo que o navegador não mostra, vira
+/// download no meio do caminho, sem pedir de novo.
+#[derive(Default)]
+struct NavSink {
+    head: Option<Response>,
+    body: Vec<u8>,
+    download: Option<crate::downloads::DownloadSink>,
+    name: Option<String>,
+}
+
+impl BodySink for NavSink {
+    fn head(&mut self, resp: &Response) -> bool {
+        let mut head = resp.clone();
+        head.body = Vec::new();
+        let attachment = resp
+            .header("content-disposition")
+            .and_then(|v| parse_content_disposition_attachment(&v));
+        let ok = (200..300).contains(&resp.status);
+        let renderable =
+            crate::downloads::renderable_mime(&resp.header("content-type").unwrap_or_default());
+        if ok && (attachment.is_some() || !renderable) {
+            let name = attachment.flatten();
+            self.download = Some(crate::downloads::begin_from_response(
+                resp,
+                name.as_deref(),
+                None,
+            ));
+            self.name = name;
+        }
+        self.head = Some(head);
+        true
+    }
+
+    fn data(&mut self, chunk: &[u8]) -> bool {
+        if let Some(d) = self.download.as_mut() {
+            return d.data(chunk);
+        }
+        let room = rush_ipc::MAX_BODY.saturating_sub(self.body.len());
+        self.body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        true
+    }
 }
 
 /// Busca o documento de uma navegação (no navegador, nunca no renderer).

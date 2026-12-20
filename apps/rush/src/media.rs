@@ -217,12 +217,15 @@ impl MediaDecoder {
 /// Gerencia players de mídia no processo do navegador (um por `<audio>`/`<video>`).
 pub struct MediaManager {
     players: Mutex<HashMap<u32, Sender<MediaCommandKind>>>,
+    /// Som da aba (silenciar, quem está tocando).
+    audio: Arc<crate::tab_audio::TabAudio>,
 }
 
 impl MediaManager {
-    pub fn new() -> Arc<Self> {
+    pub fn with_audio(audio: Arc<crate::tab_audio::TabAudio>) -> Arc<Self> {
         Arc::new(Self {
             players: Mutex::new(HashMap::new()),
+            audio,
         })
     }
 
@@ -253,9 +256,10 @@ impl MediaManager {
                 map.insert(id, tx.clone());
                 let loader = Arc::clone(loader);
                 let send = send_state.clone();
+                let audio = Arc::clone(&self.audio);
                 thread::Builder::new()
                     .name(format!("rush-media-{id}"))
-                    .spawn(move || run_player_thread(id, rx, loader, send))
+                    .spawn(move || run_player_thread(id, rx, loader, send, audio))
                     .ok();
                 tx
             }
@@ -327,6 +331,7 @@ fn run_player_thread(
     rx: Receiver<MediaCommandKind>,
     loader: Arc<dyn ResourceLoader>,
     send: impl Fn(ToRenderer) + Clone + Send + 'static,
+    audio: Arc<crate::tab_audio::TabAudio>,
 ) {
     let send_frames = {
         let send = send.clone();
@@ -347,6 +352,9 @@ fn run_player_thread(
     let mut ended = false;
     let mut volume: f32 = 1.0;
     let mut muted = false;
+    // Silenciar pela aba: conferido a cada volta (o laço gira rápido
+    // enquanto toca; parado, nada sai mesmo).
+    let mut tab_muted = audio.muted();
     let mut current_time: f64 = 0.0;
     let mut duration: f64 = f64::NAN;
     let mut ready_state: u8 = 0;
@@ -373,6 +381,16 @@ fn run_player_thread(
     };
 
     loop {
+        let tm = audio.muted();
+        if tm != tab_muted {
+            tab_muted = tm;
+            if let Some(w) = wave_out.as_mut() {
+                w.set_volume(if muted || tab_muted { 0.0 } else { volume });
+            }
+            if let Some(m) = mse.as_mut() {
+                m.set_tab_muted(tab_muted);
+            }
+        }
         let cmd = if let Some(m) = mse.as_mut() {
             let wait = m.step();
             match rx.recv_timeout(wait) {
@@ -405,7 +423,9 @@ fn run_player_thread(
                 if let Some(p) = video_path.take() {
                     video::remove_temp_file(&p);
                 }
-                mse = Some(crate::mse_player::MsePlayer::new(id, send.clone()));
+                let mut m = crate::mse_player::MsePlayer::new(id, send.clone());
+                m.set_tab_muted(tab_muted);
+                mse = Some(m);
                 continue;
             }
             Some(MediaCommandKind::Load { url }) => {
@@ -454,6 +474,7 @@ fn run_player_thread(
                         // MP4 com H.264/AAC: nosso demuxer e o mesmo player
                         // do MSE (sem processo externo).
                         if let Some(mut m) = progressive_mp4(id, &res.body, send.clone()) {
+                            m.set_tab_muted(tab_muted);
                             m.set_volume(volume, muted);
                             mse = Some(m);
                             continue;
@@ -484,7 +505,7 @@ fn run_player_thread(
                                 ready_state = 4;
                                 wave_out = WaveOut::open(dec.sample_rate, dec.channels).ok();
                                 if let Some(w) = wave_out.as_mut() {
-                                    w.set_volume(if muted { 0.0 } else { volume });
+                                    w.set_volume(if muted || tab_muted { 0.0 } else { volume });
                                 }
                                 decoder = Some(dec);
                             }
@@ -557,7 +578,7 @@ fn run_player_thread(
                     volume = v.clamp(0.0, 1.0);
                     muted = m;
                     if let Some(w) = wave_out.as_mut() {
-                        w.set_volume(if muted { 0.0 } else { volume });
+                        w.set_volume(if muted || tab_muted { 0.0 } else { volume });
                     }
                 }
                 // Comandos de MSE sem `MseOpen` antes: ignorados.

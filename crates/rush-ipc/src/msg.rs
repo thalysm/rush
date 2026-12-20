@@ -21,6 +21,9 @@ pub const MAX_BODY: usize = MAX_MESSAGE - (1 << 20);
 pub const MAX_URL: usize = 2 << 20;
 /// Teto de textos curtos (título, mensagem de erro, cookie, relatório).
 pub const MAX_TEXT: usize = 64 << 10;
+/// Argumentos e respostas das chamadas de páginas internas (listas de
+/// histórico e favoritos, arquivo de favoritos importado).
+pub const MAX_INTERNAL: usize = 16 << 20;
 /// Cabeçalhos por pedido ou resposta.
 pub const MAX_HEADERS: usize = 256;
 /// Retângulos de dano por quadro.
@@ -272,6 +275,17 @@ pub enum Disposition {
     Background,
     /// Nova aba em primeiro plano (`target="_blank"`, `window.open`).
     NewTab,
+    /// `window.open` sem gesto recente da pessoa: o navegador bloqueia
+    /// (com aviso) a não ser que o site tenha permissão de pop-ups.
+    Popup,
+}
+
+/// Estado de uma permissão para a página (`PermissionState` da Web).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionState {
+    Granted,
+    Denied,
+    Prompt,
 }
 
 /// Diagnóstico do motor para o rodapé.
@@ -380,6 +394,18 @@ pub enum ToRenderer {
     },
     /// Navegação SPA no histórico (`history.go(delta)` disparando `popstate`).
     HistoryGo(i32),
+    /// Resposta a um `InternalCall` (`json` é o resultado ou a mensagem de
+    /// erro).
+    InternalReply {
+        id: u32,
+        ok: bool,
+        json: String,
+    },
+    /// Resposta a um `PermissionRequest`.
+    PermissionResult {
+        id: u32,
+        state: PermissionState,
+    },
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -604,6 +630,28 @@ pub enum ToBrowser {
     },
     /// Pedido de tela cheia (`requestFullscreen` / `exitFullscreen`).
     Fullscreen(bool),
+    /// Chamada de uma página interna (`about:`) às funções do navegador
+    /// (histórico, favoritos, downloads...). O navegador recusa e trata
+    /// como hostil se o documento não for `about:`.
+    InternalCall {
+        id: u32,
+        method: String,
+        /// Argumentos em JSON.
+        args: String,
+    },
+    /// Pedido (ou consulta, com `prompt` falso) de uma permissão para a
+    /// origem do documento. `kind` é o nome da Permissions API
+    /// (`notifications`, `geolocation`, `camera`...).
+    PermissionRequest {
+        id: u32,
+        kind: String,
+        prompt: bool,
+    },
+    /// `new Notification(title, {body})` com permissão concedida.
+    WebNotification {
+        title: String,
+        body: String,
+    },
 }
 
 // --------------------------------------------------------------- validação
@@ -1039,6 +1087,19 @@ impl ToRenderer {
                 e.u32(*delta as u32);
                 e.finish()
             }
+            ToRenderer::InternalReply { id, ok, json } => {
+                let mut e = Enc::new(70);
+                e.u32(*id);
+                e.bool(*ok);
+                e.bytes(json.as_bytes());
+                e.finish()
+            }
+            ToRenderer::PermissionResult { id, state } => {
+                let mut e = Enc::new(71);
+                e.u32(*id);
+                e.u8(*state as u8);
+                e.finish()
+            }
         }
     }
 
@@ -1284,6 +1345,21 @@ impl ToRenderer {
                 ToRenderer::MediaFrame { id, w, h, rgba }
             }
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
+            70 => ToRenderer::InternalReply {
+                id: d.u32()?,
+                ok: d.bool()?,
+                json: String::from_utf8(d.bytes(MAX_INTERNAL)?.to_vec())
+                    .map_err(|_| DecodeError("texto inválido"))?,
+            },
+            71 => ToRenderer::PermissionResult {
+                id: d.u32()?,
+                state: match d.u8()? {
+                    0 => PermissionState::Granted,
+                    1 => PermissionState::Denied,
+                    2 => PermissionState::Prompt,
+                    _ => return Err(DecodeError("estado de permissão inválido")),
+                },
+            },
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1623,6 +1699,26 @@ impl ToBrowser {
                 e.bool(*on);
                 e.finish()
             }
+            ToBrowser::InternalCall { id, method, args } => {
+                let mut e = Enc::new(70);
+                e.u32(*id);
+                e.str(method);
+                e.bytes(args.as_bytes());
+                e.finish()
+            }
+            ToBrowser::PermissionRequest { id, kind, prompt } => {
+                let mut e = Enc::new(71);
+                e.u32(*id);
+                e.str(kind);
+                e.bool(*prompt);
+                e.finish()
+            }
+            ToBrowser::WebNotification { title, body } => {
+                let mut e = Enc::new(72);
+                e.str(title);
+                e.str(body);
+                e.finish()
+            }
         }
     }
 
@@ -1757,6 +1853,7 @@ impl ToBrowser {
                     0 => Disposition::Current,
                     1 => Disposition::Background,
                     2 => Disposition::NewTab,
+                    3 => Disposition::Popup,
                     _ => return Err(DecodeError("destino inválido")),
                 },
             },
@@ -1959,6 +2056,28 @@ impl ToBrowser {
                 ToBrowser::MediaCommand { id, cmd }
             }
             33 => ToBrowser::Fullscreen(d.bool()?),
+            70 => {
+                let id = d.u32()?;
+                let method = d.str(128)?;
+                if !method
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+                {
+                    return Err(DecodeError("método inválido"));
+                }
+                let args = String::from_utf8(d.bytes(MAX_INTERNAL)?.to_vec())
+                    .map_err(|_| DecodeError("texto inválido"))?;
+                ToBrowser::InternalCall { id, method, args }
+            }
+            71 => ToBrowser::PermissionRequest {
+                id: d.u32()?,
+                kind: d.str(64)?,
+                prompt: d.bool()?,
+            },
+            72 => ToBrowser::WebNotification {
+                title: d.str(1024)?,
+                body: d.str(MAX_TEXT)?,
+            },
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;

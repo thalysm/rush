@@ -3,10 +3,13 @@
 //! até uma vencer), túnel por proxy HTTP (`CONNECT`) e o TLS do sistema
 //! (`native-tls`: SChannel no Windows) com ALPN `h2`/`http/1.1`.
 //!
-//! O certificado do servidor é validado pelo sistema; daqui só se lê a
-//! lista de nomes (`subjectAltName`) para decidir se uma conexão HTTP/2
-//! pode ser reaproveitada por outro host (*coalescing*).
+//! O certificado do servidor é validado pelo sistema; daqui se lê a lista
+//! de nomes (`subjectAltName`) para decidir se uma conexão HTTP/2 pode ser
+//! reaproveitada por outro host (*coalescing*) e o resumo que o painel do
+//! site mostra (`certs`). Um certificado recusado vira um erro reconhecível
+//! para a página de aviso.
 
+use crate::certs::{der, CertInfo};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -190,7 +193,7 @@ impl Dns {
                 let _ = tx.send(r);
             })?;
         let ips = match rx.recv_timeout(left(deadline)?) {
-            Ok(r) => r?,
+            Ok(r) => r.map_err(|e| io::Error::new(e.kind(), format!("DNS: {key}: {e}")))?,
             Err(_) => return Err(timed_out("DNS")),
         };
         if ips.is_empty() {
@@ -304,10 +307,19 @@ pub fn connect_tcp(ips: &[IpAddr], port: u16, deadline: Instant) -> io::Result<T
     }
 }
 
-fn connector(offer_h2: bool) -> io::Result<native_tls::TlsConnector> {
+/// Conector TLS. `insecure`: aceita certificado inválido (só para hosts
+/// com exceção aberta pela pessoa, ou para ler o certificado recusado).
+fn connector_with(offer_h2: bool, insecure: bool) -> io::Result<native_tls::TlsConnector> {
     static H2: OnceLock<Option<native_tls::TlsConnector>> = OnceLock::new();
     static H1: OnceLock<Option<native_tls::TlsConnector>> = OnceLock::new();
-    let cell = if offer_h2 { &H2 } else { &H1 };
+    static H2_INSECURE: OnceLock<Option<native_tls::TlsConnector>> = OnceLock::new();
+    static H1_INSECURE: OnceLock<Option<native_tls::TlsConnector>> = OnceLock::new();
+    let cell = match (offer_h2, insecure) {
+        (true, false) => &H2,
+        (false, false) => &H1,
+        (true, true) => &H2_INSECURE,
+        (false, true) => &H1_INSECURE,
+    };
     cell.get_or_init(|| {
         let mut b = native_tls::TlsConnector::builder();
         if offer_h2 {
@@ -315,10 +327,37 @@ fn connector(offer_h2: bool) -> io::Result<native_tls::TlsConnector> {
         } else {
             b.request_alpns(&["http/1.1"]);
         }
+        if insecure {
+            b.danger_accept_invalid_certs(true);
+            b.danger_accept_invalid_hostnames(true);
+        }
         b.build().ok()
     })
     .clone()
     .ok_or_else(|| io::Error::other("TLS indisponível"))
+}
+
+/// O certificado foi recusado? Abre outra conexão aceitando qualquer
+/// certificado só para lê-lo (nada é enviado por ela): se o aperto de mão
+/// passar assim, o problema era o certificado.
+fn probe_rejected_cert(d: &Dial, dns: &Dns, sni: &str, why: &str) -> Option<CertInfo> {
+    let (host, port) = match d.proxy {
+        Some(p) => (p.host.as_str(), p.port),
+        None => (d.host, d.port),
+    };
+    let ips = dns.lookup(host, d.deadline).ok()?;
+    let mut tcp = connect_tcp(&ips, port, d.deadline).ok()?;
+    tcp.set_read_timeout(Some(left(d.deadline).ok()?)).ok()?;
+    tcp.set_write_timeout(Some(left(d.deadline).ok()?)).ok()?;
+    if d.proxy.is_some() {
+        tunnel(&mut tcp, d.host, d.port).ok()?;
+    }
+    let tls = connector_with(false, true).ok()?.connect(sni, tcp).ok()?;
+    let der = tls.peer_certificate().ok().flatten()?.to_der().ok()?;
+    let mut info = crate::certs::parse(&der).unwrap_or_default();
+    info.trusted = false;
+    info.error = Some(why.to_string());
+    Some(info)
 }
 
 /// `CONNECT host:porta` pelo proxy (só a resposta do proxy é lida, byte a
@@ -381,21 +420,42 @@ pub fn dial(d: &Dial, dns: &Dns) -> io::Result<Conn> {
     tcp.set_read_timeout(Some(left(d.deadline)?))?;
     tcp.set_write_timeout(Some(left(d.deadline)?))?;
     let sni = d.host.trim_start_matches('[').trim_end_matches(']');
-    let tls = match connector(d.offer_h2)?.connect(sni, tcp) {
+    let insecure = crate::certs::is_allowed_invalid(sni);
+    let tls = match connector_with(d.offer_h2, insecure)?.connect(sni, tcp) {
         Ok(s) => s,
         Err(native_tls::HandshakeError::Failure(e)) => {
-            return Err(io::Error::other(format!("TLS: {e}")))
+            let why = e.to_string();
+            let probed = probe_rejected_cert(d, dns, sni, &why);
+            // Sem a segunda conexão (rede instável), o código do erro do
+            // sistema ainda diz se foi o certificado.
+            if probed.is_some() || crate::certs::is_system_cert_error(&why) {
+                if let Some(info) = probed {
+                    crate::certs::record(sni, info);
+                }
+                return Err(io::Error::other(format!(
+                    "TLS: {}: {why}",
+                    crate::certs::CERT_ERROR_PREFIX
+                )));
+            }
+            return Err(io::Error::other(format!("TLS: {e}")));
         }
         Err(native_tls::HandshakeError::WouldBlock(_)) => return Err(timed_out("TLS")),
     };
     let h2 = matches!(tls.negotiated_alpn(), Ok(Some(p)) if p == b"h2");
-    let names = tls
+    let cert = tls
         .peer_certificate()
         .ok()
         .flatten()
-        .and_then(|c| c.to_der().ok())
-        .map(|der| cert_dns_names(&der))
-        .unwrap_or_default();
+        .and_then(|c| c.to_der().ok());
+    let names = cert.as_deref().map(cert_dns_names).unwrap_or_default();
+    if let Some(mut info) = cert.as_deref().and_then(crate::certs::parse) {
+        info.h2 = h2;
+        if insecure {
+            info.trusted = false;
+            info.error = Some("exceção aberta pela pessoa nesta sessão".into());
+        }
+        crate::certs::record(sni, info);
+    }
     tls.get_ref().set_read_timeout(None)?;
     tls.get_ref().set_write_timeout(None)?;
     Ok(Conn {
@@ -409,29 +469,6 @@ pub fn dial(d: &Dial, dns: &Dns) -> io::Result<Conn> {
 }
 
 // ------------------------------------------------------------- X.509
-
-/// Um TLV DER: (etiqueta, conteúdo, resto).
-fn der(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let tag = *b.first()?;
-    let first = *b.get(1)?;
-    let mut i = 2;
-    let len = if first < 0x80 {
-        first as usize
-    } else {
-        let n = (first & 0x7f) as usize;
-        if n == 0 || n > 4 {
-            return None;
-        }
-        let mut l = 0usize;
-        for _ in 0..n {
-            l = (l << 8) | *b.get(i)? as usize;
-            i += 1;
-        }
-        l
-    };
-    let end = i.checked_add(len)?;
-    (end <= b.len()).then(|| (tag, &b[i..end], &b[end..]))
-}
 
 /// Nomes DNS do `subjectAltName` (OID 2.5.29.17) de um certificado DER.
 pub fn cert_dns_names(cert: &[u8]) -> Vec<String> {

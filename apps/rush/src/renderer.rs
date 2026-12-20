@@ -589,6 +589,8 @@ struct Renderer {
     profile: Option<Profile>,
     has_opener: bool,
     preloaded_storage: Option<Vec<(String, String)>>,
+    /// Último clique ou tecla da pessoa (ativação para `window.open`).
+    last_gesture: Option<Instant>,
 }
 
 struct Profile {
@@ -703,6 +705,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         profile: std::env::var_os("RUSH_PROFILE_RENDERER").map(|_| Profile::new(0)),
         has_opener: false,
         preloaded_storage: None,
+        last_gesture: None,
     };
     r.main_loop(rx);
 }
@@ -1119,7 +1122,38 @@ impl Renderer {
             }
             ToRenderer::Input { seq, event } => {
                 self.last_input = seq;
+                if matches!(
+                    event,
+                    InputEvent::Click { .. }
+                        | InputEvent::MouseDown { .. }
+                        | InputEvent::MouseUp { .. }
+                        | InputEvent::Key { .. }
+                        | InputEvent::KeyDown { .. }
+                ) {
+                    self.last_gesture = Some(Instant::now());
+                }
                 self.input(event);
+            }
+            ToRenderer::InternalReply { id, ok, json } => {
+                if let Some(p) = self.page.as_mut() {
+                    if let Some(js) = p.js.as_mut() {
+                        js.browser_reply(&mut p.page, id, ok, &json);
+                        let _ = self.tx.send(Event::Js);
+                    }
+                }
+            }
+            ToRenderer::PermissionResult { id, state } => {
+                if let Some(p) = self.page.as_mut() {
+                    if let Some(js) = p.js.as_mut() {
+                        let s = match state {
+                            rush_ipc::PermissionState::Granted => "granted",
+                            rush_ipc::PermissionState::Denied => "denied",
+                            rush_ipc::PermissionState::Prompt => "prompt",
+                        };
+                        js.permission_reply(&mut p.page, id, s);
+                        let _ = self.tx.send(Event::Js);
+                    }
+                }
             }
             ToRenderer::FrameAck => {
                 self.awaiting_ack = false;
@@ -1401,7 +1435,11 @@ impl Renderer {
         page.stats.fonts = webfonts::register(&self.fonts, font_owner, fonts);
         page.stats.font_ms += t0.elapsed().as_millis() as u32;
         self.fonts.retain_owners(|o| o == font_owner);
-        let js = (self.cfg.js && !error && !page.url.starts_with("about:")).then(|| {
+        // Páginas internas com ponte (histórico, favoritos, downloads) e as
+        // páginas de erro do próprio navegador rodam JS; as outras `about:`
+        // não.
+        let ours = error || crate::internal_api::is_internal(&page.url);
+        let js = (self.cfg.js && (ours || !page.url.starts_with("about:"))).then(|| {
             let local_storage = self.preloaded_storage.take().unwrap_or_default();
             let tx = Mutex::new(self.tx.clone());
             let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -1659,10 +1697,41 @@ impl Renderer {
                 }
             }
         }
+        // `window.open` sem um clique ou tecla recente (ativação
+        // transitória, 5 s como no HTML) é pop-up: o navegador decide.
+        let activated = self
+            .last_gesture
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
         for u in out.new_tabs {
             self.out.send(&ToBrowser::Open {
                 url: u,
-                disposition: Disposition::NewTab,
+                disposition: if activated {
+                    Disposition::NewTab
+                } else {
+                    Disposition::Popup
+                },
+            });
+        }
+        for call in out.browser_calls {
+            self.out.send(&match call {
+                rush_webapi::BrowserCall::Internal { id, method, args } => {
+                    ToBrowser::InternalCall { id, method, args }
+                }
+                rush_webapi::BrowserCall::Permission { id, name, prompt } => {
+                    // Notificações só pedem com cartão depois de um gesto
+                    // da pessoa (sem gesto, vira consulta), contra sites
+                    // que pedem ao abrir.
+                    let prompt = prompt && (activated || name != "notifications");
+                    ToBrowser::PermissionRequest {
+                        id,
+                        kind: name,
+                        prompt,
+                    }
+                }
+                rush_webapi::BrowserCall::Notify { title, body } => ToBrowser::WebNotification {
+                    title: clip(&title, 1024),
+                    body: clip(&body, 4096),
+                },
             });
         }
         if let Some(y) = out.scroll_y {
@@ -3324,6 +3393,7 @@ mod tests {
             profile: None,
             has_opener: false,
             preloaded_storage: None,
+            last_gesture: None,
         };
         let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
         let js = if with_js {
