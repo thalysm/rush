@@ -329,6 +329,58 @@ impl Idb {
     }
 
     /// Bytes usados pelos bancos da origem.
+    /// Bancos, versões, lojas e as primeiras chaves (JSON).
+    pub fn inspect(&mut self, origin: &str) -> String {
+        self.ensure_loaded(origin);
+        let Some(o) = self.origins.get(origin) else {
+            return "[]".into();
+        };
+        let mut names: Vec<&String> = o.dbs.keys().collect();
+        names.sort();
+        let mut out = String::from("[");
+        for (i, name) in names.into_iter().enumerate() {
+            let db = &o.dbs[name];
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":{},\"version\":{},\"stores\":[",
+                crate::json_str(&db.name),
+                db.version
+            ));
+            for (j, st) in db.stores.values().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!(
+                    "{{\"name\":{},\"keyPath\":{},\"count\":{},\"indexes\":[{}],\"records\":[",
+                    crate::json_str(&st.name),
+                    crate::json_str(&format!("{:?}", st.key_path)),
+                    st.records.len(),
+                    st.indexes
+                        .values()
+                        .map(|x| crate::json_str(&x.name))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+                for (k, (key, rec)) in st.records.iter().take(100).enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!(
+                        "[{},{}]",
+                        crate::json_str(&crate::key::describe(key)),
+                        rec.value.len()
+                    ));
+                }
+                out.push_str("]}");
+            }
+            out.push_str("]}");
+        }
+        out.push(']');
+        out
+    }
+
     pub fn usage(&mut self, origin: &str) -> u64 {
         self.ensure_loaded(origin);
         self.origins

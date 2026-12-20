@@ -384,7 +384,7 @@
   defineHandler(G.Document.prototype, 'DOMContentLoaded');
 
   function reportException(err) {
-    if (errorEvent(err)) N.error('Uncaught ' + errText(err));
+    if (errorEvent(err)) N.error('Uncaught ' + errText(err), err);
   }
   // Dispara `error` na janela; `true` se ninguém cancelou.
   function errorEvent(err) {
@@ -4093,7 +4093,7 @@
     scrolled: function () { dispatch(D, trusted(Event, 'scroll', { bubbles: true })); onScrollGeo(); },
     rejection: function (promise, reason) {
       var e = trusted(G.PromiseRejectionEvent, 'unhandledrejection', { cancelable: true, promise: promise, reason: reason });
-      if (dispatch(G, e)) N.error('Uncaught (in promise) ' + errText(reason));
+      if (dispatch(G, e)) N.error('Uncaught (in promise) ' + errText(reason), reason);
     },
     exception: reportException,
     errorEvent: errorEvent,

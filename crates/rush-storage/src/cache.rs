@@ -189,6 +189,40 @@ impl Caches {
         o
     }
 
+    /// Caches e entradas (JSON), para as ferramentas de desenvolvedor.
+    pub fn inspect(&mut self, origin: &str) -> String {
+        let o = self.load(origin);
+        let mut out = String::from("[");
+        for (i, (name, entries)) in o.caches.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("{{\"name\":{},\"entries\":[", crate::json_str(name)));
+            for (j, e) in entries.iter().take(500).enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let ct = e
+                    .resp_headers
+                    .iter()
+                    .find(|(k, _)| k == "content-type")
+                    .map_or("", |(_, v)| v.as_str());
+                out.push_str(&format!(
+                    "{{\"url\":{},\"method\":{},\"status\":{},\"type\":{},\"mime\":{},\"size\":{}}}",
+                    crate::json_str(&e.url),
+                    crate::json_str(&e.method),
+                    e.status,
+                    crate::json_str(&e.rtype),
+                    crate::json_str(ct),
+                    e.size
+                ));
+            }
+            out.push_str("]}");
+        }
+        out.push(']');
+        out
+    }
+
     pub fn usage(&mut self, origin: &str) -> u64 {
         self.load(origin)
             .caches

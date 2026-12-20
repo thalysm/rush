@@ -19,16 +19,17 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, c, "warn", warn, 0);
     method(rt, c, "error", error, 0);
     method(rt, c, "debug", debug, 0);
-    method(rt, c, "trace", debug, 0);
-    method(rt, c, "dir", log, 0);
-    method(rt, c, "table", log, 0);
-    method(rt, c, "group", log, 0);
-    method(rt, c, "groupCollapsed", log, 0);
-    method(rt, c, "groupEnd", noop, 0);
+    method(rt, c, "trace", trace, 0);
+    method(rt, c, "dir", dir, 0);
+    method(rt, c, "table", table, 0);
+    method(rt, c, "group", group, 0);
+    method(rt, c, "groupCollapsed", group, 0);
+    method(rt, c, "groupEnd", group_end, 0);
     method(rt, c, "time", noop, 0);
     method(rt, c, "timeEnd", noop, 0);
     method(rt, c, "timeLog", noop, 0);
     method(rt, c, "count", noop, 0);
+    method(rt, c, "clear", clear, 0);
     method(rt, c, "assert", assert, 0);
     let g = rt.global_obj();
     super::hidden(rt, g, "console", Value::Object(c));
@@ -38,26 +39,47 @@ fn noop(_: &mut Runtime, _: Value, _: &[Value]) -> NResult {
     Ok(Value::Undefined)
 }
 
-fn emit(rt: &mut Runtime, level: ConsoleLevel, args: &[Value]) -> NResult {
+fn emit(rt: &mut Runtime, level: ConsoleLevel, kind: &'static str, args: &[Value]) -> NResult {
     let msg = format_args(rt, args)?;
     rt.console_out(level, &msg);
+    rt.console_values(kind, &msg, args);
     Ok(Value::Undefined)
 }
 
 fn log(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    emit(rt, ConsoleLevel::Log, args)
+    emit(rt, ConsoleLevel::Log, "log", args)
 }
 fn info(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    emit(rt, ConsoleLevel::Info, args)
+    emit(rt, ConsoleLevel::Info, "info", args)
 }
 fn warn(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    emit(rt, ConsoleLevel::Warn, args)
+    emit(rt, ConsoleLevel::Warn, "warn", args)
 }
 fn error(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    emit(rt, ConsoleLevel::Error, args)
+    emit(rt, ConsoleLevel::Error, "error", args)
 }
 fn debug(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    emit(rt, ConsoleLevel::Debug, args)
+    emit(rt, ConsoleLevel::Debug, "debug", args)
+}
+fn trace(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    emit(rt, ConsoleLevel::Debug, "trace", args)
+}
+fn dir(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    emit(rt, ConsoleLevel::Log, "dir", args)
+}
+fn table(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    emit(rt, ConsoleLevel::Log, "table", args)
+}
+fn group(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    emit(rt, ConsoleLevel::Log, "group", args)
+}
+fn group_end(rt: &mut Runtime, _: Value, _: &[Value]) -> NResult {
+    rt.console_values("groupEnd", "", &[]);
+    Ok(Value::Undefined)
+}
+fn clear(rt: &mut Runtime, _: Value, _: &[Value]) -> NResult {
+    rt.console_values("clear", "", &[]);
+    Ok(Value::Undefined)
 }
 
 fn assert(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
@@ -70,6 +92,8 @@ fn assert(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         msg.push_str(&format_args(rt, &args[1..])?);
     }
     rt.console_out(ConsoleLevel::Error, &msg);
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    rt.console_values("assert", &msg, rest);
     Ok(Value::Undefined)
 }
 

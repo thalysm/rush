@@ -87,6 +87,11 @@ impl NavPerf {
         }
     }
 
+    /// Totais da navegação: JS (ms), raster (ms) e quadros.
+    pub fn totals(&self) -> (f64, f64, u64) {
+        (self.js_ms, self.raster_ms, self.frames)
+    }
+
     pub fn js(&mut self, d: Duration) {
         self.js_ms += ms(d);
     }

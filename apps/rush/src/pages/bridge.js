@@ -1,7 +1,7 @@
 // Canal das páginas internas com o navegador (`window.rushSettings`).
 // Instalado pelo renderer só no documento principal de about:settings,
-// about:welcome, about:https-only, about:history, about:bookmarks e
-// about:downloads. Recebe `send` (texto para o navegador)
+// about:welcome, about:https-only, about:history, about:bookmarks,
+// about:downloads e about:devtools. Recebe `send` (texto para o navegador)
 // por parâmetro e devolve a função que recebe as respostas.
 (function (send) {
   'use strict';
@@ -12,6 +12,9 @@
   var waiting = [];
   var pending = {};
   var seq = 0;
+  // Ferramentas de desenvolvedor (só no painel encaixado).
+  var dtPending = {};
+  var dtSubs = [];
 
   function post(op, args) {
     var m = args || {};
@@ -49,9 +52,27 @@
       each(ready, function (f) { f(api); });
       each(subs.slice(), function (f) { f(state, theme, meta); });
     } else if (m.type === 'reply') {
+      var d = dtPending[m.id];
+      if (d) {
+        delete dtPending[m.id];
+        d[1](new Error(m.error || 'erro'));
+        return;
+      }
       var r = pending[m.id];
       delete pending[m.id];
       if (r) r(m);
+    } else if (m.type === 'devtools' && m.msg) {
+      var x = m.msg;
+      if (typeof x.event === 'string') {
+        each(dtSubs.slice(), function (f) { f(x.event, x.data); });
+      } else if (x.id != null) {
+        var p = dtPending[x.id];
+        delete dtPending[x.id];
+        if (p) {
+          if (x.error !== undefined) p[1](new Error(String(x.error)));
+          else p[0](x.result);
+        }
+      }
     }
   }
 
@@ -111,7 +132,20 @@
     setPermission: function (origin, kind, state) {
       return post('setPermission', { origin: origin, kind: kind, state: state == null ? null : state });
     },
-    clearPermissions: function (origin) { return post('clearPermissions', { origin: origin }); }
+    clearPermissions: function (origin) { return post('clearPermissions', { origin: origin }); },
+    // Ferramentas de desenvolvedor: promessa com o resultado do método
+    // (do navegador ou do agente da página inspecionada).
+    devtools: function (method, params) {
+      var m = { op: 'devtools', method: String(method), params: params || {}, id: ++seq };
+      return new Promise(function (resolve, reject) {
+        dtPending[m.id] = [resolve, reject];
+        send(JSON.stringify(m));
+      });
+    },
+    // `cb(evento, dados)` a cada evento das ferramentas.
+    onDevtools: function (cb) {
+      dtSubs.push(cb);
+    }
   };
   if (Object.freeze) Object.freeze(api);
   Object.defineProperty(window, 'rushSettings', {

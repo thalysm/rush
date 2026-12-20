@@ -265,3 +265,103 @@ mod tests {
         assert!(KeyRange::only(encode_number(1.0)).contains(&encode_number(1.0)));
     }
 }
+
+/// Texto legível de uma chave codificada (ferramentas de desenvolvedor):
+/// `42`, `"texto"`, `Date(…)`, `[1, "a"]`, `<binário: n bytes>`.
+pub fn describe(k: &[u8]) -> String {
+    fn num_at(k: &[u8], i: usize) -> Option<f64> {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(k.get(i..i + 8)?);
+        let t = u64::from_be_bytes(b);
+        let bits = if t >> 63 == 1 { t & !(1 << 63) } else { !t };
+        Some(f64::from_bits(bits))
+    }
+    /// Bytes escapados até o terminador; devolve-os e a posição seguinte.
+    fn escaped(k: &[u8], mut i: usize) -> (Vec<u8>, usize) {
+        let mut out = Vec::new();
+        while i < k.len() {
+            if k[i] == 0 {
+                if k.get(i + 1) == Some(&0xFF) {
+                    out.push(0);
+                    i += 2;
+                    continue;
+                }
+                return (out, i + 1);
+            }
+            out.push(k[i]);
+            i += 1;
+        }
+        (out, i)
+    }
+    fn one(k: &[u8], i: usize, depth: usize, out: &mut String) -> usize {
+        if depth > 16 {
+            out.push('…');
+            return k.len();
+        }
+        match k.get(i) {
+            Some(&TAG_NUMBER) => {
+                let n = num_at(k, i + 1).unwrap_or(f64::NAN);
+                out.push_str(&format!("{n}"));
+                i + 9
+            }
+            Some(&TAG_DATE) => {
+                let n = num_at(k, i + 1).unwrap_or(f64::NAN);
+                out.push_str(&format!("Date({n})"));
+                i + 9
+            }
+            Some(&TAG_STRING) => {
+                let (b, next) = escaped(k, i + 1);
+                let units: Vec<u16> = b
+                    .chunks(2)
+                    .map(|c| (c[0] as u16) << 8 | *c.get(1).unwrap_or(&0) as u16)
+                    .collect();
+                out.push('"');
+                out.push_str(&String::from_utf16_lossy(&units));
+                out.push('"');
+                next
+            }
+            Some(&TAG_BINARY) => {
+                let (b, next) = escaped(k, i + 1);
+                out.push_str(&format!("<binário: {} bytes>", b.len()));
+                next
+            }
+            Some(&TAG_ARRAY) => {
+                out.push('[');
+                let mut j = i + 1;
+                let mut first = true;
+                while j < k.len() && k[j] != 0 {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    j = one(k, j, depth + 1, out);
+                }
+                out.push(']');
+                j + 1
+            }
+            _ => {
+                out.push('?');
+                k.len()
+            }
+        }
+    }
+    let mut out = String::new();
+    one(k, 0, 0, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_readable() {
+        assert_eq!(describe(&encode_number(42.0)), "42");
+        let mut s = vec![TAG_STRING, 0, 0xFF, b'o', 0, 0xFF, b'i', 0];
+        assert_eq!(describe(&s), "\"oi\"");
+        s.insert(0, TAG_ARRAY);
+        s.extend(encode_number(1.5));
+        s.push(0);
+        assert_eq!(describe(&s), "[\"oi\", 1.5]");
+    }
+}

@@ -102,15 +102,26 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
 
 - Mensagem: `u32` de tamanho (little-endian) + tag + campos. Teto de 64 MiB
   por mensagem; tamanho 0 ou acima do teto é erro de enquadramento.
-- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 4`); versão diferente
+- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 5`); versão diferente
   encerra o processo.
 - Tags reservadas por frente (cada mensagem nova pega a próxima livre e sobe
   `VERSION`): `ToRenderer` 26 `Cdm` (EME), 27 `PlatformReply`, 28
   `PlatformEvent`, 29 `FullscreenChanged`, 30 `PermissionResult`, 31
   `StartServiceWorker` (APIs de plataforma), 64 `Privileged` e 65 `Prefs`
   (configurações); `ToBrowser` 33 `Fullscreen`, 34 `Cdm`, 35 `Platform`, 36
-  `RequestPermission`, 64 `Privileged`. Dentro de `MediaCommand`, 14–21 são
+  `RequestPermission`, 64 `Privileged`; 80 `Devtools` nos dois sentidos
+  (ferramentas de desenvolvedor). Dentro de `MediaCommand`, 14–21 são
   o MSE do caminho protegido (`ProtectedOpen` … `ProtectedAppendWindow`).
+- Ferramentas de desenvolvedor: o painel é a página interna privilegiada
+  `about:devtools`, num segundo renderer encaixado no cartão da aba. Ela fala
+  com o navegador por `Privileged` (`op: "devtools"`); o navegador atende o
+  que é dele (`Network.*`, `Pane.*`, `Storage.*` lido do perfil) e repassa o
+  resto ao renderer inspecionado como `ToRenderer::Devtools` (JSON
+  `{id, method, params}`). O agente responde com `ToBrowser::Devtools`
+  (`{id, result|error}` ou `{event, data}`), que o navegador reanalisa e
+  embrulha antes de entregar só ao renderer do painel. Nada disso passa pelo
+  JS da página inspecionada; o console é guardado desde o começo da carga
+  (até 1000 entradas por aba) e só sai do processo com o painel ligado.
 - Tudo tem teto: URL 2 MiB, texto 64 KiB, 256 cabeçalhos, corpo
   64 MiB − 1 MiB, 256 retângulos, lado da superfície 16384 px, nome de tecla
   64 bytes. Contagens são conferidas contra o que ainda resta na mensagem

@@ -346,6 +346,10 @@ pub struct HeapStats {
 }
 
 type ConsoleFn = Box<dyn FnMut(ConsoleLevel, &str)>;
+/// Gancho do embutidor com os valores de cada chamada do `console`
+/// (ferramentas de desenvolvedor): tipo (`"log"`, `"warn"`, `"table"`,
+/// `"clear"`...), texto já formatado e os argumentos.
+pub type ConsoleHook = fn(&mut Runtime, &'static str, &str, &[Value]);
 type RejectionFn = Box<dyn FnMut(&mut Runtime, Value, Value)>;
 type ExceptionFn = Box<dyn FnMut(&mut Runtime, &JsError)>;
 
@@ -382,6 +386,7 @@ pub struct Runtime {
     /// `exec` sobre o mesmo texto). Limpo a cada coleta.
     pub(crate) units_cache: Option<(StrRef, Rc<[u16]>)>,
     console: Option<ConsoleFn>,
+    console_hook: Option<ConsoleHook>,
     gc_stress: bool,
     /// Diagnóstico (`RUSH_JS_DIAG`): cada coleta e o detalhamento do heap
     /// vão para o stderr.
@@ -503,6 +508,7 @@ impl Runtime {
             native_callee: None,
             units_cache: None,
             console: None,
+            console_hook: None,
             gc_stress: false,
             diag: std::env::var_os("RUSH_JS_DIAG").is_some(),
             symbol_registry: Vec::new(),
@@ -1279,6 +1285,17 @@ impl Runtime {
         self.console = Some(Box::new(f));
     }
 
+    /// Instala o gancho com os valores das chamadas do `console`.
+    pub fn set_console_hook(&mut self, f: ConsoleHook) {
+        self.console_hook = Some(f);
+    }
+
+    pub(crate) fn console_values(&mut self, kind: &'static str, msg: &str, args: &[Value]) {
+        if let Some(f) = self.console_hook {
+            f(self, kind, msg, args);
+        }
+    }
+
     pub(crate) fn console_out(&mut self, level: ConsoleLevel, msg: &str) {
         match &mut self.console {
             Some(f) => f(level, msg),
@@ -1371,6 +1388,19 @@ impl Runtime {
             Ok(s) => self.heap.str(s).to_rust(),
             Err(_) => crate::builtins::console::inspect(self, v),
         }
+    }
+
+    /// Pilha de chamadas atual (formato do V8), para o embutidor.
+    pub fn current_stack(&self) -> String {
+        self.stack_trace()
+    }
+
+    /// Arquivo, linha e coluna do código JS em execução (quadro do topo).
+    pub fn caller_location(&self) -> Option<(String, u32, u32)> {
+        let f = self.frames.last()?;
+        let pos = f.code.pos_at(self.pc.saturating_sub(1));
+        let (l, c) = f.code.script.line_col(pos);
+        Some((f.code.script.name.to_string(), l, c))
     }
 
     /// Pilha de chamadas atual no formato do V8.

@@ -1498,11 +1498,15 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
             (SheetSource::Link(_), None) => continue,
         };
         let mut sheet = parse_stylesheet(&css);
+        if matches!(src, SheetSource::Link(_)) {
+            sheet.href = Some(sheet_base.as_str().into());
+        }
         // Um nível de @import é suficiente para a grande maioria dos sites.
         for imp in &sheet.imports {
             if let Some(url) = loader.resolve(&sheet_base, imp) {
                 if let Some(css) = fetch_css(&url) {
                     let mut s = parse_stylesheet(&css);
+                    s.href = Some(url.as_str().into());
                     absolutize_urls(&mut s, &url, loader);
                     sheets.push(s);
                 }

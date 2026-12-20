@@ -1097,6 +1097,26 @@ fn log(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 /// `N.error(texto)`: erro não capturado (já formatado com a pilha).
 fn error(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let m = str_arg(rt, args, 0)?;
+    // Com o valor (erro de callback ou rejeição sem tratador): vai também
+    // para o console das ferramentas de desenvolvedor.
+    if args.len() > 1 {
+        let v = args[1];
+        let kind = if m.starts_with("Uncaught (in promise)") {
+            "rejection"
+        } else {
+            "exception"
+        };
+        let stack = match v {
+            Value::Object(_) => rt
+                .get(v, "stack")
+                .ok()
+                .filter(|s| matches!(s, Value::String(_)))
+                .map(|s| rt.display(s))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        crate::devtools::record_error(rt, kind, &m, v, &stack);
+    }
     with(|s| {
         s.log(&format!("[js] {m}"));
         if s.stats.errors.len() < 200 {
