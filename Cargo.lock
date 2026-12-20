@@ -1599,6 +1599,7 @@ dependencies = [
  "rush-image",
  "rush-ipc",
  "rush-media",
+ "rush-mfplayer",
  "rush-net",
  "rush-paint",
  "rush-svg",
@@ -1706,6 +1707,17 @@ dependencies = [
 [[package]]
 name = "rush-media"
 version = "0.1.0"
+
+[[package]]
+name = "rush-mfplayer"
+version = "0.1.0"
+dependencies = [
+ "rush-engine",
+ "rush-net",
+ "windows",
+ "windows-core",
+ "winit",
+]
 
 [[package]]
 name = "rush-net"

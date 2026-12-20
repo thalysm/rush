@@ -163,7 +163,14 @@ struct ShownVideo {
     clip: Rect,
     frame: Option<Arc<Image>>,
     overlay: Option<Image>,
+    /// Muda quando `overlay` muda (a sobreposição de vídeo protegido só
+    /// reenvia a camada nesse caso).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    overlay_gen: u64,
 }
+
+/// Contador das camadas sobre vídeos recebidas.
+static OVERLAY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 const DEFAULT_MAX_BG_TABS: usize = 3;
 const DEFAULT_MAX_MB: usize = 512;
@@ -311,6 +318,9 @@ pub struct App {
     tab_clock: u64,
     /// `RUSH_VIDEO_STATS`: chegada do último quadro de vídeo.
     vstat_video_at: Option<Instant>,
+    /// Vídeos protegidos (DRM) por cima da janela, via DirectComposition.
+    #[cfg(windows)]
+    protected: crate::overlay::ProtectedOverlays,
 }
 
 static VS_WIN_GAP_MS: crate::vstats::Stat = crate::vstats::Stat::new();
@@ -394,6 +404,8 @@ impl App {
             logo_img: std::cell::RefCell::new((0, None)),
             tab_clock: 0,
             vstat_video_at: None,
+            #[cfg(windows)]
+            protected: crate::overlay::ProtectedOverlays::new(),
         }
     }
 
@@ -941,6 +953,8 @@ impl App {
         match ev {
             HostEvent::Gone(reason) => {
                 eprintln!("rush: {reason}");
+                #[cfg(windows)]
+                crate::overlay::unregister_host(hid);
                 if let Some(tab) = self.tabs.get_mut(id) {
                     tab.loading = false;
                     if let Some(c) = tab.content.as_mut() {
@@ -1018,16 +1032,21 @@ impl App {
                         .iter()
                         .position(|v| v.id == l.id)
                         .map(|i| c.videos.swap_remove(i));
-                    let (frame, old_overlay, old_clip) = match old {
-                        Some(v) => (v.frame, v.overlay, Some(v.clip)),
-                        None => (None, None, None),
+                    let (frame, old_overlay, old_clip, old_gen) = match old {
+                        Some(v) => (v.frame, v.overlay, Some(v.clip), v.overlay_gen),
+                        None => (None, None, None, 0),
                     };
+                    let mut overlay_gen = old_gen;
                     let overlay = match l.overlay {
-                        Some(px) => Some(Image {
-                            width: l.clip.w,
-                            height: l.clip.h,
-                            px,
-                        }),
+                        Some(px) => {
+                            overlay_gen = OVERLAY_GEN
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            Some(Image {
+                                width: l.clip.w,
+                                height: l.clip.h,
+                                px,
+                            })
+                        }
                         None => old_overlay.filter(|o| (o.width, o.height) == (l.clip.w, l.clip.h)),
                     };
                     for r in [Some(clip), old_clip].into_iter().flatten() {
@@ -1039,6 +1058,7 @@ impl App {
                         clip,
                         frame,
                         overlay,
+                        overlay_gen,
                     });
                 }
                 for v in &c.videos {
@@ -2276,7 +2296,14 @@ impl App {
         let (fw, fh) = self.frame_size;
         let mut canvas = Canvas::new(px, fw, fh);
         let none = Radii::default();
+        #[cfg(windows)]
+        let host = c.host.as_ref().map(|h| h.id);
         for v in &c.videos {
+            // Vídeo protegido: a imagem fica na sobreposição do sistema.
+            #[cfg(windows)]
+            if host.is_some_and(|h| crate::overlay::is_protected(h, v.id)) {
+                continue;
+            }
             let Some(frame) = v.frame.as_ref() else {
                 continue;
             };
@@ -2945,6 +2972,8 @@ impl App {
             }
         }
         self.win = Some(win);
+        #[cfg(windows)]
+        self.sync_protected();
         self.debug_window_shot();
         self.frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
         if let Some(at) = self.latency_from.take() {
@@ -2963,6 +2992,66 @@ fn context_icon(a: &ContextAction) -> Option<Icon> {
         ContextAction::Forward => Some(Icon::Forward),
         ContextAction::Reload => Some(Icon::Reload),
         _ => None,
+    }
+}
+
+#[cfg(windows)]
+impl App {
+    /// Põe os vídeos protegidos da aba ativa sobre a janela, no lugar do
+    /// `<video>` deste quadro (sem nenhum registrado, não faz nada).
+    fn sync_protected(&mut self) {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Some(win) = self.win.as_ref() else {
+            return;
+        };
+        let hwnd = match win.window.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+            _ => return,
+        };
+        let s = self.scale;
+        let (fw, fh) = self.frame_size;
+        let mut g = Geom::new(fw as f32 / s, fh as f32 / s, self.tabs.len(), self.compact, self.peek);
+        // Mesmo deslocamento do cartão que `compose` usa no modo compacto.
+        g.card = g.card.translate(self.ui_anim.card_shift(g.card.x), 0.0);
+        let phys = card_px(g.card, s);
+        let content = (!self.tabs.is_empty())
+            .then(|| self.tabs.active().content.as_ref())
+            .flatten();
+        let active = content.and_then(|c| c.host.as_ref()).map(|h| h.id);
+        let mut boxes = Vec::new();
+        if let Some(c) = content {
+            for v in &c.videos {
+                let dest = v.dest.translate(phys.x, phys.y);
+                let clip = v.clip.translate(phys.x, phys.y).intersect(&phys);
+                if clip.w <= 0.0 || clip.h <= 0.0 {
+                    continue;
+                }
+                boxes.push(crate::overlay::VideoBox {
+                    media: v.id,
+                    dest: [dest.x, dest.y, dest.w, dest.h],
+                    clip: [clip.x, clip.y, clip.w, clip.h],
+                    cover: v.overlay.as_ref().map(|o| (o.px.as_slice(), o.width, o.height)),
+                    cover_gen: v.overlay_gen,
+                });
+            }
+        }
+        // Interface do navegador desenhada sobre o cartão.
+        let occluders: Vec<[f32; 4]> = [
+            self.find_bar_rect(),
+            self.autocomplete_rect(),
+            self.context_menu_rect(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|r| [r.x * s, r.y * s, r.w * s, r.h * s])
+        .collect();
+        let window = crate::overlay::WindowPixels {
+            px: &self.frame,
+            width: fw,
+            height: fh,
+            occluders: &occluders,
+        };
+        self.protected.sync(hwnd, active, !self.hidden, &boxes, &window);
     }
 }
 
