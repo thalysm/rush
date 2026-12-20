@@ -363,6 +363,27 @@ pub fn set_containers(list: Vec<ContainerBox>) {
     CONTAINERS.with(|c| *c.borrow_mut() = list);
 }
 
+/// Tamanho mínimo de fonte (px) do navegador, como o "tamanho mínimo"
+/// das configurações de fontes do Chrome: tamanhos computados menores
+/// sobem para ele (0 fica 0). Bits de um `f32`; 0 = sem mínimo.
+static MIN_FONT_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Define o tamanho mínimo de fonte (px; `0` desliga). Vale para os
+/// próximos cálculos de estilo do processo.
+pub fn set_minimum_font_size(px: f32) {
+    let v = if px.is_finite() {
+        px.clamp(0.0, 72.0)
+    } else {
+        0.0
+    };
+    MIN_FONT_SIZE.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// O mínimo em uso (ver [`set_minimum_font_size`]).
+pub fn minimum_font_size() -> f32 {
+    f32::from_bits(MIN_FONT_SIZE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Os contêineres informados por [`set_containers`].
 pub fn containers() -> Vec<ContainerBox> {
     CONTAINERS.with(|c| c.borrow().clone())
@@ -1389,6 +1410,10 @@ impl<'a> Cascade<'a> {
                 }
             }
             if pass < 2 {
+                let min = minimum_font_size();
+                if min > 0.0 && s.font_size > 0.0 && s.font_size < min {
+                    s.font_size = min;
+                }
                 c.font_size = s.font_size;
                 c.font = Some(s.font());
                 c.lh = s.line_height_px();
@@ -2273,6 +2298,20 @@ mod tests {
         set_containers(Vec::new());
         assert_eq!(st.get(b).unwrap().width, Len::Px(150.0));
         assert_eq!(st.get(b).unwrap().height, Len::Px(5.0));
+    }
+
+    #[test]
+    fn minimum_font_size_lifts_tiny_text() {
+        // Mínimo baixo (3 px) para não mexer nos outros testes em paralelo.
+        let css = "#a { font-size: 2px } #b { font-size: 0 } #c { font-size: 20px }";
+        set_minimum_font_size(3.0);
+        let (doc, st) = styles_for(r#"<p id=a>x</p><p id=b>y</p><p id=c>z</p>"#, css);
+        set_minimum_font_size(0.0);
+        assert_eq!(st.get(by_id(&doc, "a")).unwrap().font_size, 3.0);
+        assert_eq!(st.get(by_id(&doc, "b")).unwrap().font_size, 0.0);
+        assert_eq!(st.get(by_id(&doc, "c")).unwrap().font_size, 20.0);
+        let (doc, st) = styles_for(r#"<p id=a>x</p>"#, css);
+        assert_eq!(st.get(by_id(&doc, "a")).unwrap().font_size, 2.0);
     }
 
     #[test]

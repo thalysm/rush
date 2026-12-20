@@ -282,6 +282,27 @@ pub struct PageStats {
     pub layout_ms: f32,
 }
 
+/// Preferências do usuário que o renderer aplica (configurações do
+/// navegador): valem a partir da próxima página carregada, e as de quadro
+/// na hora.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RendererPrefs {
+    pub js: bool,
+    pub reduced_motion: bool,
+    /// Quadros por segundo: 60, 120 ou 0 (sem limite).
+    pub frame_rate: u32,
+    pub font_serif: String,
+    pub font_sans: String,
+    pub font_mono: String,
+    /// Tamanho mínimo de fonte (px; 0 = sem mínimo).
+    pub min_font_size: f32,
+}
+
+/// Teto de uma mensagem do canal privilegiado (páginas `about:`).
+pub const MAX_PRIVILEGED: usize = 1 << 20;
+/// Teto de um nome de fonte nas preferências.
+pub const MAX_FONT_NAME: usize = 128;
+
 /// Navegador → renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToRenderer {
@@ -380,6 +401,11 @@ pub enum ToRenderer {
     },
     /// Navegação SPA no histórico (`history.go(delta)` disparando `popstate`).
     HistoryGo(i32),
+    /// Resposta ou aviso do navegador para a página interna (JSON). Só
+    /// processos travados num documento `about:` privilegiado recebem.
+    Privileged(String),
+    /// Preferências do usuário (configurações do navegador).
+    Prefs(RendererPrefs),
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -604,6 +630,10 @@ pub enum ToBrowser {
     },
     /// Pedido de tela cheia (`requestFullscreen` / `exitFullscreen`).
     Fullscreen(bool),
+    /// Mensagem de uma página interna privilegiada (`about:settings`) ao
+    /// navegador (JSON). O navegador confere o documento travado no
+    /// processo; de qualquer outro, é violação de protocolo.
+    Privileged(String),
 }
 
 // --------------------------------------------------------------- validação
@@ -1039,6 +1069,22 @@ impl ToRenderer {
                 e.u32(*delta as u32);
                 e.finish()
             }
+            ToRenderer::Privileged(m) => {
+                let mut e = Enc::new(64);
+                e.str(m);
+                e.finish()
+            }
+            ToRenderer::Prefs(p) => {
+                let mut e = Enc::new(65);
+                e.bool(p.js);
+                e.bool(p.reduced_motion);
+                e.u32(p.frame_rate);
+                e.str(&p.font_serif);
+                e.str(&p.font_sans);
+                e.str(&p.font_mono);
+                e.f32(p.min_font_size);
+                e.finish()
+            }
         }
     }
 
@@ -1284,6 +1330,24 @@ impl ToRenderer {
                 ToRenderer::MediaFrame { id, w, h, rgba }
             }
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
+            64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
+            65 => {
+                let js = d.bool()?;
+                let reduced_motion = d.bool()?;
+                let frame_rate = d.u32()?;
+                if !matches!(frame_rate, 0 | 60 | 120) {
+                    return Err(DecodeError("taxa de quadros inválida"));
+                }
+                ToRenderer::Prefs(RendererPrefs {
+                    js,
+                    reduced_motion,
+                    frame_rate,
+                    font_serif: d.str(MAX_FONT_NAME)?,
+                    font_sans: d.str(MAX_FONT_NAME)?,
+                    font_mono: d.str(MAX_FONT_NAME)?,
+                    min_font_size: d.f32_in(0.0, 72.0)?,
+                })
+            }
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1623,6 +1687,11 @@ impl ToBrowser {
                 e.bool(*on);
                 e.finish()
             }
+            ToBrowser::Privileged(m) => {
+                let mut e = Enc::new(64);
+                e.str(m);
+                e.finish()
+            }
         }
     }
 
@@ -1959,6 +2028,7 @@ impl ToBrowser {
                 ToBrowser::MediaCommand { id, cmd }
             }
             33 => ToBrowser::Fullscreen(d.bool()?),
+            64 => ToBrowser::Privileged(d.str(MAX_PRIVILEGED)?),
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;

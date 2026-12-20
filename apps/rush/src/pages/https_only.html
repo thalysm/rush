@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<title>Conexão não segura</title>
+<style>
+/*COMMON_CSS*/
+.box { max-width: 600px; margin: 0 auto; padding: 110px 30px 40px; }
+.icon { width: 64px; height: 64px; border-radius: 18px; background: rgba(242, 193, 78, 0.16);
+  display: flex; align-items: center; justify-content: center; margin-bottom: 22px; }
+h1 { font-size: 26px; margin-bottom: 10px; }
+p { color: var(--dim); margin: 0 0 12px; }
+.url { color: var(--text); font-family: Consolas, monospace; font-size: 13px; word-break: break-all;
+  background: var(--soft); border: 1px solid var(--card-line); padding: 10px 12px; border-radius: 9px; margin: 16px 0 26px; }
+.actions { display: flex; gap: 10px; }
+.fine { font-size: 12px; margin-top: 28px; }
+</style>
+<body>
+<div class="box">
+  <div class="icon">
+    <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#f2c14e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/><path d="M12 15v2"/>
+    </svg>
+  </div>
+  <h1>Este site não oferece conexão segura</h1>
+  <p>O modo só HTTPS está ligado e o Rush não conseguiu abrir a versão segura (HTTPS) deste endereço.</p>
+  <p>Sem HTTPS, quem estiver na mesma rede pode ver ou alterar o que você vê e envia, inclusive senhas.</p>
+  <div class="url" id="url"><!--URL--></div>
+  <div class="actions">
+    <div class="btn primary" id="back">Voltar</div>
+    <div class="btn" id="go">Continuar para o site (HTTP)</div>
+  </div>
+  <p class="fine">A liberação vale para este site até você fechar o Rush. O modo pode ser desligado em Configurações › Privacidade e segurança.</p>
+</div>
+<script>
+(function () {
+  'use strict';
+  var R = window.rushSettings;
+  var target = '/*URL_JS*/';
+  R.subscribe(function (s, t) {
+    var st = document.documentElement.style;
+    st.setProperty('--top', t.top); st.setProperty('--bottom', t.bottom);
+    st.setProperty('--text', t.text); st.setProperty('--dim', t.dim);
+    st.setProperty('--active', t.active); st.setProperty('--accent', t.accent);
+    st.setProperty('--on-accent', t.onAccent);
+    st.setProperty('--card-line', t.dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)');
+    st.setProperty('--soft', t.dark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.05)');
+  });
+  document.getElementById('back').addEventListener('click', function () { R.back(); });
+  document.getElementById('go').addEventListener('click', function () { if (target) R.allowHttp(target); });
+})();
+</script>
+</body>
+</html>

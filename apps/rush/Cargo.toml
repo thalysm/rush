@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 rush-gfx.workspace = true
+rush-style.workspace = true
 rush-core.workspace = true
 rush-engine.workspace = true
 rush-net.workspace = true
@@ -30,3 +31,6 @@ rush-media.workspace = true
 symphonia.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
+
+[dev-dependencies]
+rush-dom.workspace = true

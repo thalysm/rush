@@ -1,0 +1,152 @@
+/* Base das páginas internas. As cores vêm do tema do navegador (variáveis
+   definidas pelo script da página a cada mudança das configurações). */
+:root {
+  --top: #201d2b; --bottom: #141319; --text: #f1eff8; --dim: #a7a3b8;
+  --hover: #2a2736; --active: #34304a; --accent: #a58cf6; --on-accent: #16131f;
+  --field: #24212f; --field-focus: #2c2839; --outline: #3a364a; --popup: #23202e;
+  --card: rgba(255, 255, 255, 0.035); --card-line: rgba(255, 255, 255, 0.07);
+  --soft: rgba(255, 255, 255, 0.06); --radius: 12px;
+  --ui: "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bottom);
+  background-image: linear-gradient(180deg, var(--top) 0%, var(--bottom) 100%);
+  background-attachment: fixed;
+  color: var(--text); font-family: var(--ui); font-size: 14px; line-height: 1.45;
+  min-height: 100vh;
+}
+a { color: var(--accent); text-decoration: none; }
+h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: -0.2px; }
+.dim { color: var(--dim); }
+kbd {
+  display: inline-block; font-family: var(--ui); font-size: 12px; font-weight: 600;
+  padding: 2px 7px; border-radius: 6px; background: var(--soft); color: var(--text);
+  border: 1px solid var(--card-line); line-height: 18px;
+}
+
+/* Botões. */
+.btn {
+  display: inline-block; padding: 8px 16px; border-radius: 9px; cursor: pointer;
+  background: var(--soft); color: var(--text); font-weight: 600; font-size: 13px;
+  border: 1px solid var(--card-line); user-select: none; white-space: nowrap;
+  transition: background-color 0.15s ease, transform 0.15s ease;
+}
+.btn:hover { background: var(--active); }
+.btn.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+.btn.primary:hover { background: var(--accent); transform: translateY(-1px); }
+.btn.danger { color: #ff9b9b; }
+.btn.small { padding: 5px 11px; font-size: 12px; border-radius: 8px; }
+
+/* Interruptor. */
+.sw {
+  position: relative; width: 40px; height: 22px; border-radius: 11px; flex-shrink: 0;
+  background: var(--outline); cursor: pointer; transition: background-color 0.18s ease;
+}
+.sw i {
+  position: absolute; left: 3px; top: 3px; width: 16px; height: 16px; border-radius: 8px;
+  background: #ffffff; transition: transform 0.18s ease;
+}
+.sw.on { background: var(--accent); }
+.sw.on i { transform: translateX(18px); }
+
+/* Botões segmentados. */
+.seg {
+  display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px;
+  background: var(--field); border: 1px solid var(--card-line);
+}
+.seg div {
+  padding: 5px 13px; border-radius: 7px; cursor: pointer; font-size: 13px; color: var(--dim);
+  user-select: none; white-space: nowrap; transition: background-color 0.15s ease, color 0.15s ease;
+}
+.seg div:hover { color: var(--text); }
+.seg div.on { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+
+/* Deslizante. */
+.slider { display: flex; align-items: center; gap: 12px; flex: none; }
+.track {
+  position: relative; width: 180px; height: 22px; cursor: pointer;
+}
+.track .rail {
+  position: absolute; left: 0; right: 0; top: 9px; height: 4px; border-radius: 2px;
+  background: var(--outline);
+}
+.track .fill {
+  position: absolute; left: 0; top: 9px; height: 4px; border-radius: 2px; background: var(--accent);
+}
+.track .knob {
+  position: absolute; top: 3px; width: 16px; height: 16px; margin-left: -8px; border-radius: 8px;
+  background: #ffffff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+.slider .val { width: 54px; flex: none; text-align: right; font-variant-numeric: tabular-nums; color: var(--dim); font-size: 13px; }
+
+/* Campos de texto. */
+/* Marca do Rush (anel e ponto na cor de destaque). */
+.mark {
+  position: relative; flex: none; width: 26px; height: 26px; border-radius: 50%;
+  border: 2px solid var(--accent); box-sizing: border-box;
+}
+.mark::after {
+  content: ''; position: absolute; left: 50%; top: 50%; width: 8px; height: 8px;
+  margin: -4px 0 0 -4px; border-radius: 50%; background: var(--accent);
+}
+.mark.big { width: 40px; height: 40px; border-width: 3px; }
+.mark.big::after { width: 12px; height: 12px; margin: -6px 0 0 -6px; }
+
+input.text {
+  background: var(--field); color: var(--text); border: 1px solid var(--card-line);
+  border-radius: 9px; padding: 7px 11px; font-family: var(--ui); font-size: 13px; width: 260px;
+  outline: none;
+}
+input.text:focus { border-color: var(--accent); background: var(--field-focus); }
+input.text.bad { border-color: #ef6b6b; }
+
+/* Amostras de cor. */
+.swatches { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.swatch {
+  width: 26px; height: 26px; border-radius: 13px; cursor: pointer; position: relative;
+  border: 2px solid transparent; transition: transform 0.15s ease;
+}
+.swatch:hover { transform: scale(1.12); }
+.swatch.on { border-color: var(--text); }
+
+/* Lista de fichas (endereços, idiomas, atalhos). */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 6px 3px 10px; border-radius: 8px;
+  background: var(--soft); border: 1px solid var(--card-line); font-size: 12px;
+}
+.chip .x {
+  width: 18px; height: 18px; border-radius: 5px; text-align: center; line-height: 17px;
+  cursor: pointer; color: var(--dim); font-size: 13px;
+}
+.chip .x:hover { background: var(--active); color: var(--text); }
+
+.toast {
+  position: fixed; left: 50%; bottom: 24px; width: 360px; margin-left: -180px; text-align: center;
+  padding: 10px 14px; border-radius: 10px; background: var(--popup); color: var(--text);
+  border: 1px solid var(--card-line); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  font-size: 13px; opacity: 0; transform: translateY(12px);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+.toast.show { opacity: 1; transform: translateY(0); }
+.toast.err { color: #ffb4b4; }
+
+/* Prévia do navegador (tema ao vivo). */
+.mock {
+  position: relative; height: 170px; border-radius: 12px; overflow: hidden;
+  border: 1px solid var(--card-line);
+}
+.mock .bar { position: absolute; top: 0; bottom: 0; padding: 10px 8px; }
+.mock .dots { display: flex; gap: 5px; margin: 2px 2px 10px; }
+.mock .dots b { width: 7px; height: 7px; border-radius: 4px; }
+.mock .url { height: 18px; border-radius: 6px; margin-bottom: 10px; }
+.mock .tab { height: 16px; border-radius: 5px; margin-bottom: 4px; display: flex; align-items: center; padding-left: 6px; }
+.mock .tab b { width: 6px; height: 6px; border-radius: 3px; margin-right: 6px; }
+.mock .tab s { display: block; height: 4px; border-radius: 2px; width: 60%; text-decoration: none; }
+.mock .page {
+  position: absolute; top: 8px; bottom: 8px; background: #ffffff;
+}
+.mock .page .h { height: 10px; width: 46%; border-radius: 3px; margin: 16px 16px 10px; }
+.mock .page .l { height: 6px; border-radius: 3px; margin: 7px 16px; background: #e6e3ee; }

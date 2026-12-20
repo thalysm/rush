@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rush_core::{display_host, resolve_input, TabId, Tabs};
+use rush_core::{display_host, TabId, Tabs};
 use rush_engine::{Request, ResourceLoader};
 use rush_gfx::{Color, FontSpec, Image, Radii, Rect, TextMeasurer};
 use rush_ipc::{
@@ -39,7 +39,10 @@ use winit::window::{CursorIcon, Window, WindowId};
 use crate::host::{self, Host, HostEvent, Isolation};
 use crate::internal::{AppLoader, HOME};
 use crate::raster;
-use crate::ui::{self, Geom, Painter, CARD_RADIUS, SIDEBAR_W, THEME};
+use crate::ui::{self, Geom, Painter};
+
+#[path = "app_settings.rs"]
+mod app_settings;
 
 pub enum UserEvent {
     /// Documento de uma navegação buscado pelo navegador.
@@ -62,6 +65,8 @@ pub enum UserEvent {
         id: u32,
         files: Vec<rush_ipc::PickedFile>,
     },
+    /// Resposta atrasada (diálogo do sistema) para uma página interna.
+    PrivilegedReply { tab: TabId, text: String },
 }
 
 const MAX_CLOSED_TABS: usize = 16;
@@ -150,6 +155,25 @@ pub struct TabContent {
     videos: Vec<ShownVideo>,
 }
 
+impl TabContent {
+    /// Aba ainda sem processo.
+    fn fresh(last_active: u64, zoom: f32) -> TabContent {
+        TabContent {
+            host: None,
+            shown: false,
+            page_h: 0.0,
+            stats: PageStats::default(),
+            crashed: None,
+            discarded: false,
+            last_active,
+            zoom,
+            favicon: None,
+            opener: None,
+            videos: Vec::new(),
+        }
+    }
+}
+
 /// Um `<video>` que a janela compõe sobre a página: o quadro mais recente
 /// do decodificador (deste processo) em `dest`, recortado em `clip`, e por
 /// cima o que a página pinta sobre ele. Coordenadas da superfície da página.
@@ -164,18 +188,28 @@ struct ShownVideo {
 const DEFAULT_MAX_BG_TABS: usize = 3;
 const DEFAULT_MAX_MB: usize = 512;
 
-fn max_bg_tabs() -> usize {
+/// Abas vivas em segundo plano: `RUSH_MAX_BG_TABS`, senão as configurações.
+fn max_bg_tabs(configured: usize) -> usize {
     std::env::var("RUSH_MAX_BG_TABS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_MAX_BG_TABS)
+        .unwrap_or(if configured == 0 {
+            DEFAULT_MAX_BG_TABS
+        } else {
+            configured
+        })
 }
 
-fn max_total_mb() -> usize {
+/// Teto de memória (MiB): `RUSH_MAX_MB`, senão as configurações.
+fn max_total_mb(configured: usize) -> usize {
     std::env::var("RUSH_MAX_MB")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_MAX_MB)
+        .unwrap_or(if configured == 0 {
+            DEFAULT_MAX_MB
+        } else {
+            configured
+        })
 }
 
 /// Escolhe o índice da aba em segundo plano a descartar (LRU) quando há mais
@@ -217,6 +251,9 @@ enum Hit {
     NewTab,
     Page,
     CrashReload,
+    Home,
+    Settings,
+    Downloads,
 }
 
 struct Win {
@@ -299,8 +336,8 @@ pub struct App {
     /// Arrasto da barra de rolagem: deslocamento Y dentro do polegar.
     scroll_drag: Option<f32>,
     page_mouse_down: bool,
-    /// Cache do degradê de fundo da barra lateral (`(altura, cores_tema, linhas)`).
-    bg_gradient: std::cell::RefCell<(u32, [Color; 2], Vec<u32>)>,
+    /// Configurações aplicadas: tema, medidas, atalhos, fundo, sessão.
+    cfg: app_settings::Prefs,
     /// Cache do logotipo rasterizado da barra lateral (`(tamanho_px, imagem)`).
     logo_img: std::cell::RefCell<(u32, Option<Image>)>,
     /// Relógio lógico para rastrear a aba usada mais recentemente (LRU).
@@ -327,7 +364,9 @@ impl App {
                 let _ = p.send_event(UserEvent::Host { id, ev });
             }
         });
+        let cfg = app_settings::Prefs::load(&fonts);
         Self {
+            cfg,
             proxy,
             sink,
             loader: Arc::new(loader),
@@ -386,7 +425,6 @@ impl App {
             latency_from: None,
             scroll_drag: None,
             page_mouse_down: false,
-            bg_gradient: std::cell::RefCell::new((0, [Color::TRANSPARENT; 2], Vec::new())),
             logo_img: std::cell::RefCell::new((0, None)),
             tab_clock: 0,
             vstat_video_at: None,
@@ -405,7 +443,14 @@ impl App {
 
     fn geom(&self) -> Geom {
         let (w, h) = self.logical_size();
-        Geom::new(w, h, self.tabs.len(), self.compact, self.peek)
+        Geom::new(
+            w,
+            h,
+            self.tabs.len(),
+            self.compact,
+            self.peek,
+            &self.cfg.metrics,
+        )
     }
 
     /// A interface mudou: recompõe a janela inteira no próximo quadro.
@@ -515,8 +560,8 @@ impl App {
     /// de renderers em segundo plano excede `RUSH_MAX_BG_TABS` (padrão 3) ou o
     /// uso total de memória excede `RUSH_MAX_MB` (padrão 512 MiB).
     fn enforce_tab_budget(&mut self) {
-        let max_bg = max_bg_tabs();
-        let max_mb = max_total_mb();
+        let max_bg = max_bg_tabs(self.cfg.s.performance.max_bg_tabs as usize);
+        let max_mb = max_total_mb(self.cfg.s.performance.max_memory_mb as usize);
         let active = if self.tabs.is_empty() {
             usize::MAX
         } else {
@@ -552,8 +597,10 @@ impl App {
     }
 
     fn spawn_host(&self) -> Result<Host, String> {
-        Host::spawn(self.iso, self.loader.clone(), self.sink.clone(), self.js)
-            .map_err(|e| format!("não foi possível criar o processo da página: {e}"))
+        let h = Host::spawn(self.iso, self.loader.clone(), self.sink.clone(), self.js)
+            .map_err(|e| format!("não foi possível criar o processo da página: {e}"))?;
+        h.send(&ToRenderer::Prefs(self.cfg.renderer_prefs()));
+        Ok(h)
     }
 
     fn tab_of_host(&self, id: u64) -> Option<TabId> {
@@ -605,6 +652,7 @@ impl App {
         let fresh = missing.then(|| self.spawn_host());
         self.tab_clock = self.tab_clock.wrapping_add(1);
         let clock = self.tab_clock;
+        let zoom = self.cfg.default_zoom();
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
         };
@@ -616,19 +664,9 @@ impl App {
         if tab.content.is_none() {
             tab.title = display_host(&url).to_string();
         }
-        let c = tab.content.get_or_insert_with(|| TabContent {
-            host: None,
-            shown: false,
-            page_h: 0.0,
-            stats: PageStats::default(),
-            crashed: None,
-            discarded: false,
-            last_active: clock,
-            zoom: 1.0,
-            favicon: None,
-            opener: None,
-            videos: Vec::new(),
-        });
+        let c = tab
+            .content
+            .get_or_insert_with(|| TabContent::fresh(clock, zoom));
         c.discarded = false;
         c.last_active = clock;
         c.favicon = None;
@@ -647,6 +685,9 @@ impl App {
         let seq = tab.nav_seq;
         let loader = self.loader.clone();
         let proxy = self.proxy.clone();
+        // Modo só HTTPS: busca a versão segura (o histórico fica com o
+        // endereço final que chegar).
+        let url = self.upgrade_url(url);
         let _ = std::thread::Builder::new()
             .name("rush-nav".into())
             .spawn(move || {
@@ -694,7 +735,11 @@ impl App {
                 }
                 Ok(nav.resource)
             }
-            Err(e) => Err(e),
+            Err(e) => match self.https_fallback(&url) {
+                // A versão segura falhou: o aviso do modo só HTTPS.
+                Some(warn) => self.loader.fetch(&warn).map_err(|_| e),
+                None => Err(e),
+            },
         };
         let site = host::site_of(result.as_ref().map_or(&url, |r| &r.url));
         let Some(tab) = self.tabs.get_mut(id) else {
@@ -801,7 +846,8 @@ impl App {
             // Como no Zen: fechar a última aba não fecha o navegador,
             // abre uma aba nova no lugar.
             self.tabs.activate(index);
-            self.new_tab(HOME, true);
+            let u = self.cfg.new_tab_url();
+            self.new_tab(&u, true);
         }
         // Fechar a aba encerra o processo dela (`Drop` do `Host`).
         self.tabs.close(id);
@@ -847,6 +893,7 @@ impl App {
         self.enforce_tab_budget();
         self.sync_url_text();
         self.update_title();
+        self.cfg.mark_session();
         self.redraw();
     }
 
@@ -1073,6 +1120,7 @@ impl App {
                     tab.title.clone()
                 };
                 self.record_history(&url, &resolved_title);
+                self.cfg.mark_session();
                 if active {
                     self.update_title();
                     self.sync_url_text();
@@ -1102,6 +1150,7 @@ impl App {
                         tab.history.replace(&u);
                     }
                 }
+                self.cfg.mark_session();
                 if active {
                     self.sync_url_text();
                     self.redraw();
@@ -1113,6 +1162,7 @@ impl App {
                         tab.history.push(&u);
                     }
                 }
+                self.cfg.mark_session();
                 if active {
                     self.sync_url_text();
                     self.redraw();
@@ -1132,6 +1182,15 @@ impl App {
             }
             ToBrowser::Open { url, disposition } => {
                 if !navigable(&url) {
+                    return;
+                }
+                // Abas novas sem gesto do usuário: pop-up bloqueado.
+                if disposition != Disposition::Current && !self.popup_allowed(id) {
+                    self.download_notice = Some((
+                        format!("Pop-up bloqueado: {}", display_host(&url)),
+                        Instant::now(),
+                    ));
+                    self.redraw();
                     return;
                 }
                 match disposition {
@@ -1331,6 +1390,7 @@ impl App {
             | ToBrowser::Pong(_)
             | ToBrowser::Captured { .. }
             | ToBrowser::MediaCommand { .. } => {}
+            ToBrowser::Privileged(text) => self.on_privileged(id, text),
             ToBrowser::Fullscreen(on) => {
                 if active {
                     if let Some(w) = &self.win {
@@ -1394,7 +1454,7 @@ impl App {
 
     fn url_index_at_x(&self, x: f32) -> usize {
         let g = self.geom();
-        let f = FontSpec::new(13.0);
+        let f = g.m.font(13.0);
         let pad = 12.0;
         let inner = g.url.w - 2.0 * pad;
         let before = self.fonts.advance(&self.url_text[..self.url_cursor], &f);
@@ -1526,9 +1586,9 @@ impl App {
                     self.ac_items
                         .get(idx)
                         .map(|e| e.url.clone())
-                        .unwrap_or_else(|| resolve_input(&self.url_text))
+                        .unwrap_or_else(|| self.resolve_typed(&self.url_text))
                 } else {
-                    resolve_input(&self.url_text)
+                    self.resolve_typed(&self.url_text)
                 };
                 self.url_focus = false;
                 self.url_drag = false;
@@ -1682,6 +1742,7 @@ impl App {
         if let Some(panel) = g.panel {
             if panel.contains(x, y) {
                 if !self.url_focus
+                    && g.m.show_bookmark
                     && !self.tabs.is_empty()
                     && !self.tabs.active().url().starts_with("about:")
                     && g.bookmark.contains(x, y)
@@ -1689,14 +1750,17 @@ impl App {
                     return Hit::Bookmark;
                 }
                 for (r, h) in [
-                    (g.back, Hit::Back),
-                    (g.forward, Hit::Forward),
-                    (g.reload, Hit::Reload),
-                    (g.compact, Hit::Compact),
-                    (g.url, Hit::Url),
-                    (g.new_tab, Hit::NewTab),
+                    (Some(g.back), Hit::Back),
+                    (Some(g.forward), Hit::Forward),
+                    (Some(g.reload), Hit::Reload),
+                    (g.home, Hit::Home),
+                    (Some(g.compact), Hit::Compact),
+                    (Some(g.url), Hit::Url),
+                    (Some(g.new_tab), Hit::NewTab),
+                    (Some(g.settings), Hit::Settings),
+                    (g.downloads, Hit::Downloads),
                 ] {
-                    if r.contains(x, y) {
+                    if r.is_some_and(|r| r.contains(x, y)) {
                         return h;
                     }
                 }
@@ -1802,11 +1866,8 @@ impl App {
         }
         let mut changed = false;
         if self.compact {
-            let peek = if self.peek {
-                x < SIDEBAR_W + 12.0
-            } else {
-                x < 8.0
-            };
+            let w = self.logical_size().0;
+            let peek = self.cfg.metrics.peek_zone(x, w, self.peek);
             if peek != self.peek {
                 self.peek = peek;
                 changed = true;
@@ -1909,6 +1970,7 @@ impl App {
         let page_click = |s: &mut Self, b: Button| {
             let mods = s.page_mods();
             s.page_mouse_down = true;
+            s.note_activation();
             s.send_input(
                 InputEvent::MouseDown {
                     x: (x - card.x) / zoom,
@@ -2011,7 +2073,13 @@ impl App {
                 self.after_switch();
             }
             Hit::TabClose(i) => self.close_tab(i),
-            Hit::NewTab => self.new_tab(HOME, true),
+            Hit::NewTab => {
+                let u = self.cfg.new_tab_url();
+                self.new_tab(&u, true);
+            }
+            Hit::Home => self.go_home(),
+            Hit::Settings => self.open_settings(),
+            Hit::Downloads => self.new_tab("about:downloads", false),
             Hit::Page => page_click(self, Button::Left),
             Hit::None => {}
         }
@@ -2064,10 +2132,13 @@ impl App {
         let alt = self.mods.alt_key();
         let shift = self.mods.shift_key();
 
-        // Atalhos globais.
+        // Atalhos do navegador (tabela das configurações, remapeável) e
+        // gravação de atalho pedida por about:settings.
+        if self.shortcut_key(&ev) {
+            return;
+        }
+        // Atalhos fixos.
         match &ev.logical_key {
-            Key::Named(NamedKey::F5) => return self.reload(),
-            Key::Named(NamedKey::F6) => return self.focus_url(),
             Key::Named(NamedKey::F3) if self.find_open => {
                 self.send_find(!shift, true);
                 return;
@@ -2088,46 +2159,10 @@ impl App {
             }
             Key::Named(NamedKey::BrowserBack) => return self.back(),
             Key::Named(NamedKey::BrowserForward) => return self.forward(),
-            Key::Named(NamedKey::ArrowLeft) if alt => return self.back(),
-            Key::Named(NamedKey::ArrowRight) if alt => return self.forward(),
             Key::Named(NamedKey::Backspace) if alt && !self.url_focus => return self.back(),
-            Key::Named(NamedKey::Tab) if ctrl => {
-                self.tabs.activate_next(if shift { -1 } else { 1 });
-                return self.after_switch();
-            }
-            Key::Character(c) if ctrl && !alt => {
+            Key::Character(c) if ctrl && !alt && !shift => {
                 let low = c.to_ascii_lowercase();
                 match low.as_str() {
-                    "l" => return self.focus_url(),
-                    "t" if shift => return self.reopen_closed_tab(),
-                    "t" => return self.new_tab(HOME, true),
-                    "w" => {
-                        let i = self.tabs.active_index();
-                        return self.close_tab(i);
-                    }
-                    "r" => {
-                        self.ui_anim.trigger_reload_spin();
-                        return self.reload();
-                    }
-                    "d" => return self.toggle_bookmark(),
-                    "b" => {
-                        self.compact = !self.compact;
-                        self.peek = false;
-                        return self.redraw();
-                    }
-                    "f" => {
-                        self.find_open = true;
-                        self.ctx_menu = None;
-                        self.blur_url();
-                        self.find_cursor = self.find_query.len();
-                        if !self.find_query.is_empty() {
-                            self.send_find(true, false);
-                        }
-                        return self.redraw();
-                    }
-                    "+" | "=" => return self.set_zoom(self.active_zoom() + ZOOM_STEP),
-                    "-" | "_" => return self.set_zoom(self.active_zoom() - ZOOM_STEP),
-                    "0" => return self.set_zoom(1.0),
                     s if s.len() == 1 && matches!(s.as_bytes()[0], b'1'..=b'9') => {
                         let digit = s.as_bytes()[0] - b'0';
                         if let Some(idx) = tab_index_for_shortcut(digit, self.tabs.len()) {
@@ -2165,6 +2200,7 @@ impl App {
             }
         }
         // A página decide: eventos do DOM e, sem cancelamento, a rolagem.
+        self.note_activation();
         if let Some(key) = key_name(&ev.logical_key) {
             let mods = self.page_mods();
             let code = format!("{:?}", ev.physical_key);
@@ -2199,6 +2235,7 @@ impl App {
             self.tabs.len(),
             self.compact,
             self.peek,
+            &self.cfg.metrics,
         );
         let card = card_px(g.card, s);
         let size = (card.w.max(1.0) as u32, card.h.max(1.0) as u32);
@@ -2239,7 +2276,7 @@ impl App {
     }
 
     /// Depuração: `RUSH_WINDOW_SHOT=<arquivo.png>` grava o quadro da janela
-    /// (no máximo a cada 2 s), para conferir a composição sem captura de tela.
+    /// (no máximo a cada 0,5 s), para conferir a composição sem captura de tela.
     fn debug_window_shot(&self) {
         static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -2247,7 +2284,7 @@ impl App {
             return;
         };
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
             return;
         }
         *last = Some(Instant::now());
@@ -2307,35 +2344,20 @@ impl App {
             self.tabs.len(),
             self.compact,
             self.peek,
+            &self.cfg.metrics,
         );
         let phys = card_px(g.card, s);
-        let th = THEME;
+        let th = self.cfg.theme;
         let ph = fh as f32;
+        let radius = g.m.card_radius;
         let clip = region.unwrap_or(Rect::new(0.0, 0.0, fw as f32, fh as f32));
 
         if region.is_none() {
-            // Fundo da janela em degradê suave (cacheado por altura e tema).
-            {
-                let theme_key = [th.frame_at(0.0, 1.0), th.frame_at(1.0, 1.0)];
-                let mut cache = self.bg_gradient.borrow_mut();
-                if cache.0 != fh || cache.1 != theme_key || cache.2.len() != fh as usize {
-                    cache.0 = fh;
-                    cache.1 = theme_key;
-                    cache.2.resize(fh as usize, 0);
-                    for (y, slot) in cache.2.iter_mut().enumerate() {
-                        let c = th.frame_at(y as f32, ph);
-                        *slot = ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32;
-                    }
-                }
-                let row_w = fw as usize;
-                for (y, &col) in cache.2.iter().enumerate() {
-                    let start = y * row_w;
-                    let end = start + row_w;
-                    if end <= px.len() {
-                        px[start..end].fill(col);
-                    }
-                }
-            }
+            // Fundo da janela: degradê, cor ou papel de parede (com cache).
+            self.cfg
+                .backdrop
+                .borrow_mut()
+                .fill(px, fw, fh, &th, &self.cfg.s);
             let mut canvas = Canvas::new(px, fw, fh);
             let mut p = Painter {
                 c: &mut canvas,
@@ -2345,10 +2367,10 @@ impl App {
             let card = g.card;
             p.rrect(
                 Rect::new(card.x - 1.0, card.y - 1.0, card.w + 2.0, card.h + 2.0),
-                CARD_RADIUS + 1.0,
+                radius + 1.0,
                 th.outline,
             );
-            p.rrect(card, CARD_RADIUS, Color::WHITE);
+            p.rrect(card, radius, Color::WHITE);
         }
         // A página: vem pronta do renderer.
         if self.page_valid && self.crashed().is_none() {
@@ -2386,7 +2408,12 @@ impl App {
                         12.0,
                         th.outline,
                     );
-                    p.rrect(panel, 12.0, th.frame_at(panel.y * s, ph));
+                    let bg = if self.cfg.backdrop.borrow().is_image() {
+                        th.popup
+                    } else {
+                        th.frame_at(panel.y * s, ph)
+                    };
+                    p.rrect(panel, 12.0, bg);
                 }
                 self.paint_sidebar(&mut p, &g);
             }
@@ -2434,8 +2461,8 @@ impl App {
             );
         }
 
-        let ph = p.c.height() as f32;
-        let cr = (CARD_RADIUS * p.s).ceil();
+        let radius = g.m.card_radius;
+        let cr = (radius * p.s).ceil();
         let touches_corner = full
             || [
                 Rect::new(phys.x, phys.y, cr, cr),
@@ -2448,8 +2475,29 @@ impl App {
                 let hit = c.intersect(&clip);
                 hit.w > 0.0 && hit.h > 0.0
             });
-        if touches_corner {
-            p.c.mask_round_corners(phys, CARD_RADIUS * p.s, &|y| THEME.frame_at(y as f32, ph));
+        if touches_corner && cr > 0.0 {
+            // Os cantos levam a cor do fundo atrás deles (no papel de
+            // parede, ela muda com x: cada lado com a sua).
+            let fw = p.c.width();
+            let backdrop = self.cfg.backdrop.borrow();
+            let fallback = self.cfg.theme.bottom;
+            let halves = [
+                (
+                    Rect::new(phys.x, phys.y, phys.w / 2.0, phys.h),
+                    phys.x as i32,
+                ),
+                (
+                    Rect::new(phys.x + phys.w / 2.0, phys.y, phys.w - phys.w / 2.0, phys.h),
+                    phys.right() as i32 - 1,
+                ),
+            ];
+            for (half, x) in halves {
+                p.c.set_clip(half.intersect(&clip));
+                p.c.mask_round_corners(phys, radius * p.s, &|y| {
+                    backdrop.at(x, y, fw as u32).unwrap_or(fallback)
+                });
+            }
+            p.c.set_clip(clip);
         }
 
         // Pílula de status com o destino do link sob o mouse.
@@ -2465,7 +2513,11 @@ impl App {
 
     /// Aviso de processo perdido (desenhado pelo navegador, ADR 0003).
     fn paint_crash(&self, p: &mut Painter, card: Rect, reason: &str) {
-        p.rrect(card, CARD_RADIUS, Color::rgb(0xf5, 0xf3, 0xfa));
+        p.rrect(
+            card,
+            self.cfg.metrics.card_radius,
+            Color::rgb(0xf5, 0xf3, 0xfa),
+        );
         let cx = card.x + card.w / 2.0;
         let cy = card.y + card.h / 2.0;
         // Ícone: círculo com um traço (página parada).
@@ -2523,7 +2575,8 @@ impl App {
     }
 
     fn paint_sidebar(&self, p: &mut Painter, g: &Geom) {
-        let th = THEME;
+        let th = self.cfg.theme;
+        let m = g.m;
         let tab = (!self.tabs.is_empty()).then(|| self.tabs.active());
         let can_back = tab.is_some_and(|t| t.history.can_back());
         let can_fwd = tab.is_some_and(|t| t.history.can_forward());
@@ -2577,8 +2630,31 @@ impl App {
                 self.ui_anim.reload,
             );
         }
+        if let Some(r) = g.home {
+            if self.hover == Hit::Home {
+                p.rrect(r, 8.0, th.hover);
+            }
+            crate::icons_basic::home(p, r, th.text);
+        }
         ui::anim_hover_bg(p, g.compact, self.ui_anim.compact);
         ui::icon_sidebar(p, g.compact, th.dim, self.compact, self.ui_anim.compact);
+
+        // Rodapé: configurações e downloads.
+        for (r, hit, draw) in [
+            (
+                Some(g.settings),
+                Hit::Settings,
+                crate::icons_basic::gear as fn(&mut Painter, Rect, Color),
+            ),
+            (g.downloads, Hit::Downloads, crate::icons_basic::download),
+        ] {
+            let Some(r) = r else { continue };
+            let hover = self.hover == hit;
+            if hover {
+                p.rrect(r, 8.0, th.hover);
+            }
+            draw(p, r, if hover { th.text } else { th.dim });
+        }
 
         // Campo de endereço.
         let url = g.url;
@@ -2590,7 +2666,7 @@ impl App {
             th.field
         };
         p.rrect(url, 10.0, field);
-        let f = FontSpec::new(13.0);
+        let f = m.font(13.0);
         let pad = 12.0;
         let inner = url.w - 2.0 * pad;
         if self.url_focus {
@@ -2641,15 +2717,10 @@ impl App {
             let color = if t.url() == HOME { th.dim } else { th.text };
             let mut x = url.x + pad;
             if t.url().starts_with("https://") {
-                ui::icon_lock(
-                    p,
-                    x + 1.0,
-                    url.y + url.h / 2.0,
-                    Color::hex(0x6dd5a0).with_alpha(195),
-                );
+                ui::icon_lock(p, x + 1.0, url.y + url.h / 2.0, th.secure);
                 x += 16.0;
             }
-            let show_star = !t.url().starts_with("about:");
+            let show_star = m.show_bookmark && !t.url().starts_with("about:");
             let star_w = if show_star { 26.0 } else { 0.0 };
             let zoom = self.active_zoom();
             let zoom_badge =
@@ -2686,7 +2757,7 @@ impl App {
         }
 
         // Abas verticais.
-        let tf = FontSpec::new(13.0);
+        let tf = m.font(13.0);
         let active = self.tabs.active_index();
         for (i, (t, r)) in self.tabs.iter().zip(g.tabs.iter()).enumerate() {
             let hovered = matches!(self.hover, Hit::Tab(j) | Hit::TabClose(j) if j == i);
@@ -2802,6 +2873,12 @@ fn navigable(url: &str) -> bool {
         || l == "about:blank"
 }
 
+/// [`navigable`] para os testes de outros módulos.
+#[cfg(test)]
+pub fn navigable_for_test(url: &str) -> bool {
+    navigable(url)
+}
+
 fn crash_button(card: Rect) -> Rect {
     Rect::new(
         card.x + card.w / 2.0 - 60.0,
@@ -2850,7 +2927,7 @@ impl ApplicationHandler<UserEvent> for App {
             .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
             .with_min_inner_size(LogicalSize::new(520.0, 360.0))
-            .with_theme(Some(winit::window::Theme::Dark));
+            .with_theme(self.cfg.window_theme());
         let window = match el.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -2885,9 +2962,9 @@ impl ApplicationHandler<UserEvent> for App {
             surface,
             _context: context,
         });
+        self.apply_runtime_prefs();
         if self.tabs.is_empty() {
-            let url = self.start_url.clone();
-            self.new_tab(&url, url == HOME);
+            self.open_startup_tabs();
         }
     }
 
@@ -2898,6 +2975,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.poll_settings();
         let hover = self.icon_hover();
         let loading = !self.tabs.is_empty() && self.tabs.active().loading;
         if self.ui_anim.needs_frame(hover, loading) {
@@ -2942,13 +3020,19 @@ impl ApplicationHandler<UserEvent> for App {
                     h.send(&ToRenderer::FilePicked { id, files });
                 }
             }
+            UserEvent::PrivilegedReply { tab, text } => self.send_privileged(tab, text),
         }
+    }
+
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        self.on_exit();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(_) => self.redraw(),
+            WindowEvent::ThemeChanged(_) => self.on_system_theme(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale = scale_factor as f32;
                 self.redraw();
@@ -3269,14 +3353,29 @@ impl App {
         let _ = std::thread::Builder::new()
             .name("rush-dl".into())
             .spawn(move || {
+                let dir = downloads_dir();
+                // "Perguntar onde salvar": o diálogo vem antes da busca.
+                let chosen = if crate::settings::get().downloads.ask {
+                    match rush_sys::save_file_dialog(&name, Some(&dir)) {
+                        Some(p) => Some(p),
+                        None => {
+                            let _ = proxy.send_event(UserEvent::DownloadFinished {
+                                filename: name,
+                                error: Some("cancelado".into()),
+                            });
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let bytes = match pre_fetched {
                     Some(b) => Ok(b),
                     None => loader.request(&Request::get(&url)).map(|r| r.body),
                 };
-                let dir = downloads_dir();
                 let res = bytes.and_then(|data| {
                     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                    let path = unique_download_path(&dir, &name);
+                    let path = chosen.unwrap_or_else(|| unique_download_path(&dir, &name));
                     std::fs::write(&path, &data).map_err(|e| e.to_string())?;
                     Ok(path
                         .file_name()
@@ -3298,7 +3397,7 @@ impl App {
     }
 
     fn paint_overlays(&self, p: &mut Painter, _g: &Geom) {
-        let th = THEME;
+        let th = self.cfg.theme;
         // 1. Autocomplete dropdown da barra de endereço.
         if let Some(ac_r) = self.autocomplete_rect() {
             p.rrect(
@@ -3306,7 +3405,7 @@ impl App {
                 11.0,
                 th.outline,
             );
-            p.rrect(ac_r, 10.0, Color::rgb(0x23, 0x20, 0x30));
+            p.rrect(ac_r, 10.0, th.popup);
             let tf = FontSpec::new(12.5);
             let uf = FontSpec::new(11.0);
             for (i, item) in self.ac_items.iter().enumerate() {
@@ -3338,7 +3437,7 @@ impl App {
                 11.0,
                 th.outline,
             );
-            p.rrect(fb, 10.0, Color::rgb(0x23, 0x20, 0x30));
+            p.rrect(fb, 10.0, th.popup);
             let f = FontSpec::new(12.5);
             let count = if self.find_query.is_empty() {
                 String::new()
@@ -3420,7 +3519,7 @@ impl App {
                 10.0,
                 th.outline,
             );
-            p.rrect(menu_r, 9.0, Color::rgb(0x23, 0x20, 0x30));
+            p.rrect(menu_r, 9.0, th.popup);
             let f = FontSpec::new(12.5);
             for (i, item) in items.iter().enumerate() {
                 let row = Rect::new(
@@ -3577,17 +3676,9 @@ fn autocomplete_matches(history: &[HistoryEntry], query: &str, limit: usize) -> 
     prefix
 }
 
+/// Pasta de downloads (das configurações).
 fn downloads_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("USERPROFILE") {
-        return PathBuf::from(p).join("Downloads");
-    }
-    if let Some(p) = std::env::var_os("XDG_DOWNLOAD_DIR") {
-        return PathBuf::from(p);
-    }
-    if let Some(p) = std::env::var_os("HOME") {
-        return PathBuf::from(p).join("Downloads");
-    }
-    std::env::temp_dir()
+    crate::settings::get().downloads_dir()
 }
 
 fn sanitize_filename(raw: &str) -> String {

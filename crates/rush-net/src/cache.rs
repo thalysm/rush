@@ -497,6 +497,22 @@ impl HttpCache {
         e
     }
 
+    /// Esvazia o cache: memória e os arquivos da pasta em disco.
+    pub fn clear(&self) {
+        let names: Vec<String> = {
+            let mut g = self.lock();
+            g.mem.clear();
+            g.mem_bytes = 0;
+            g.disk_bytes = 0;
+            g.disk.drain().map(|(k, _)| k).collect()
+        };
+        if let Some(dir) = &self.dir {
+            for n in names {
+                let _ = std::fs::remove_file(dir.join(n));
+            }
+        }
+    }
+
     /// Tira a entrada (métodos que mudam o recurso a invalidam).
     pub fn remove(&self, key: &str) {
         let name = file_name(key);

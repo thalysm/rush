@@ -1593,6 +1593,7 @@ version = "0.1.0"
 dependencies = [
  "rush-codec",
  "rush-core",
+ "rush-dom",
  "rush-engine",
  "rush-gfx",
  "rush-html",
@@ -1601,6 +1602,7 @@ dependencies = [
  "rush-media",
  "rush-net",
  "rush-paint",
+ "rush-style",
  "rush-svg",
  "rush-sys",
  "rush-text",

@@ -481,3 +481,39 @@ fn navigator_and_window_interfaces() {
         "prompt:geolocation:true:TypeError"
     );
 }
+
+#[test]
+fn embedder_channel_only_exists_when_installed() {
+    let loader = Arc::new(FakeLoader {
+        pages: HashMap::new(),
+    });
+    let mut page = Page::from_html("https://ex.test/", "<p>x</p>", loader.as_ref());
+    let mut web = WebRuntime::new(&mut page, loader.clone(), Options::default());
+    // Sem instalar: nada de canal nem da função oculta.
+    assert_eq!(
+        web.eval(&mut page, "typeof __rush_embedder_recv + typeof rushTest")
+            .unwrap(),
+        "undefinedundefined"
+    );
+    web.install_embedder_channel(
+        &mut page,
+        "(function (send) {
+            var got = [];
+            window.rushTest = { ping: function (v) { send(JSON.stringify({ v: v })); },
+                                got: got };
+            return function (m) { got.push(JSON.parse(m).r); };
+        })",
+    )
+    .unwrap();
+    web.eval(&mut page, "rushTest.ping(41); rushTest.ping('b')")
+        .unwrap();
+    assert_eq!(
+        web.take_embedder_messages(),
+        vec![r#"{"v":41}"#.to_string(), r#"{"v":"b"}"#.to_string()]
+    );
+    assert!(web.take_embedder_messages().is_empty());
+    web.dispatch_embedder_message(&mut page, r#"{"r":42}"#);
+    assert_eq!(web.eval(&mut page, "rushTest.got.join()").unwrap(), "42");
+    // A nativa `send` não fica exposta com nome nenhum.
+    assert_eq!(web.eval(&mut page, "typeof send").unwrap(), "undefined");
+}

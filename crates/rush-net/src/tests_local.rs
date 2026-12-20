@@ -950,3 +950,66 @@ fn websocket_handshake_failure_reports_error_and_close() {
         "{c:?}"
     );
 }
+
+#[test]
+fn privacy_prefs_set_headers_and_block_third_party_cookies() {
+    let srv = H1Server::start(move |s, _, _| {
+        if s.path == "/set" {
+            Act::Reply(reply(
+                200,
+                &[
+                    ("set-cookie", "id=1; Max-Age=600; SameSite=None; Secure"),
+                    ("cache-control", "no-store"),
+                ],
+                b"ok",
+            ))
+        } else {
+            Act::Reply(reply(200, &[("cache-control", "no-store")], b"ok"))
+        }
+    });
+    let net = loader(false);
+    let last = |srv: &H1Server| srv.seen.lock().unwrap().last().cloned().unwrap();
+    // Padrão: sem sinais e com o idioma padrão.
+    net.request(&Request::get(&srv.url("/a"))).unwrap();
+    let s = last(&srv);
+    assert!(s.get("sec-gpc").is_none() && s.get("dnt").is_none());
+    assert!(s.get("accept-language").unwrap().starts_with("pt-BR"));
+    net.set_prefs(crate::NetPrefs {
+        accept_language: "en-US,en;q=0.9".into(),
+        gpc: true,
+        dnt: true,
+        block_third_party_cookies: true,
+    });
+    // Primeiro plano: o cookie é guardado e mandado de volta.
+    net.request(&Request::get(&srv.url("/set"))).unwrap();
+    assert_eq!(net.cookie_count(), 1);
+    net.request(&Request::get(&srv.url("/b"))).unwrap();
+    let s = last(&srv);
+    assert_eq!(s.get("sec-gpc"), Some("1"));
+    assert_eq!(s.get("dnt"), Some("1"));
+    assert_eq!(s.get("accept-language"), Some("en-US,en;q=0.9"));
+    assert_eq!(s.get("cookie"), Some("id=1"));
+    // Terceiros (outro site pedindo): nem manda nem guarda.
+    let third = |path: &str| {
+        let mut r = Request::subresource(
+            &srv.url(path),
+            Destination::Image,
+            Some("https://outro.test/"),
+        );
+        r.origin = Some("https://outro.test".into());
+        r.credentials = rush_engine::Credentials::Include;
+        r
+    };
+    net.request(&third("/c")).unwrap();
+    assert!(last(&srv).get("cookie").is_none());
+    net.clear_cookies();
+    assert_eq!(net.cookie_count(), 0);
+    net.request(&third("/set")).unwrap();
+    assert_eq!(net.cookie_count(), 0, "cookie de terceiros recusado");
+    // Desligado o bloqueio, o cookie `SameSite=None` vai e volta.
+    net.set_prefs(crate::NetPrefs::default());
+    net.request(&third("/set")).unwrap();
+    assert_eq!(net.cookie_count(), 1);
+    net.request(&third("/c")).unwrap();
+    assert_eq!(last(&srv).get("cookie"), Some("id=1"));
+}
