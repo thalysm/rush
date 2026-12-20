@@ -37,9 +37,13 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::host::{self, Host, HostEvent, Isolation};
+use crate::hud::{self, Target};
+use crate::icons::{self, Icon};
 use crate::internal::{AppLoader, HOME};
 use crate::raster;
 use crate::ui::{self, Geom, Painter, CARD_RADIUS, SIDEBAR_W, THEME};
+
+mod hud_glue;
 
 pub enum UserEvent {
     /// Documento de uma navegação buscado pelo navegador.
@@ -252,8 +256,8 @@ pub struct App {
     /// Favoritos persistidos (`bookmarks.jsonl`, `Ctrl+D`).
     bookmarks_path: Option<PathBuf>,
     bookmarks: Vec<HistoryEntry>,
-    /// Micro-animações dos ícones da barra lateral (custo zero quando paradas).
-    ui_anim: ui::UiAnim,
+    /// HUD animada: ícones, abas e modo compacto (custo zero quando parada).
+    ui_anim: hud::Hud,
     ac_items: Vec<HistoryEntry>,
     ac_sel: Option<usize>,
     /// Pilha limitada de abas fechadas (`Ctrl+Shift+T`).
@@ -356,7 +360,7 @@ impl App {
             bookmarks: crate::internal::profile_dir()
                 .map(|d| load_history(&d.join("bookmarks.jsonl")))
                 .unwrap_or_default(),
-            ui_anim: ui::UiAnim::default(),
+            ui_anim: hud::Hud::new(),
             ac_items: Vec::new(),
             ac_sel: None,
             closed_tabs: VecDeque::new(),
@@ -1470,18 +1474,6 @@ impl App {
         self.redraw();
     }
 
-    fn icon_hover(&self) -> ui::IconHover {
-        match self.hover {
-            Hit::Back => ui::IconHover::Back,
-            Hit::Forward => ui::IconHover::Forward,
-            Hit::Reload => ui::IconHover::Reload,
-            Hit::Compact => ui::IconHover::Compact,
-            Hit::NewTab => ui::IconHover::NewTab,
-            Hit::Bookmark => ui::IconHover::Bookmark,
-            _ => ui::IconHover::None,
-        }
-    }
-
     fn record_history(&mut self, url: &str, title: &str) {
         if url.is_empty() || url.starts_with("about:") {
             return;
@@ -1851,6 +1843,10 @@ impl App {
 
     fn on_click(&mut self, button: MouseButton) {
         let (x, y) = self.mouse;
+        if button == MouseButton::Left {
+            let t = self.hud_target();
+            self.ui_anim.press(t, Instant::now());
+        }
         if let Some(menu_r) = self.context_menu_rect() {
             if button == MouseButton::Left && menu_r.contains(x, y) {
                 let items = self.context_menu_items();
@@ -2018,6 +2014,10 @@ impl App {
     }
 
     fn on_mouse_release(&mut self, button: MouseButton) {
+        if button == MouseButton::Left {
+            self.ui_anim.release_all(Instant::now());
+            self.request_frame();
+        }
         let b = match button {
             MouseButton::Left => {
                 self.url_drag = false;
@@ -2065,6 +2065,7 @@ impl App {
         let shift = self.mods.shift_key();
 
         // Atalhos globais.
+        self.tap_for_shortcut(&ev.logical_key, ctrl, alt);
         match &ev.logical_key {
             Key::Named(NamedKey::F5) => return self.reload(),
             Key::Named(NamedKey::F6) => return self.focus_url(),
@@ -2222,6 +2223,10 @@ impl App {
             self.full = true;
         }
         self.sync_visibility();
+        if self.ui_anim.is_sliding() {
+            // O cartão está deslizando: a posição muda a cada quadro.
+            self.full = true;
+        }
         let damage = self.page_damage.take();
         let mut px = std::mem::take(&mut self.frame);
         let out = if self.full {
@@ -2301,13 +2306,11 @@ impl App {
     fn compose(&self, px: &mut [u32], region: Option<Rect>) {
         let (fw, fh) = self.frame_size;
         let s = self.scale;
-        let g = Geom::new(
-            fw as f32 / s,
-            fh as f32 / s,
-            self.tabs.len(),
-            self.compact,
-            self.peek,
-        );
+        let (lw, lh) = (fw as f32 / s, fh as f32 / s);
+        let final_g = Geom::new(lw, lh, self.tabs.len(), self.compact, self.peek);
+        // Transição do modo compacto: o cartão desliza até a posição final.
+        let mut g = Geom::new(lw, lh, self.tabs.len(), self.compact, self.peek);
+        g.card = g.card.translate(self.ui_anim.card_shift(g.card.x), 0.0);
         let phys = card_px(g.card, s);
         let th = THEME;
         let ph = fh as f32;
@@ -2374,12 +2377,13 @@ impl App {
             fonts: &self.fonts,
         };
         self.paint_card(&mut p, &g, phys, clip, region.is_none());
-        if let Some(panel) = g.panel {
+        let side = self.ui_anim.sidebar_geom(&final_g, lw, lh, self.compact);
+        if let Some((panel, (sg, floating))) = side.and_then(|(sg, f)| Some((sg.panel?, (sg, f)))) {
             // Fora do modo compacto a barra lateral não encosta no cartão.
             let panel_phys = Rect::new(panel.x * s, panel.y * s, panel.w * s, panel.h * s);
             let panel_hit = panel_phys.intersect(&clip);
-            if region.is_none() || (self.compact && panel_hit.w > 0.0 && panel_hit.h > 0.0) {
-                if self.compact {
+            if region.is_none() || (floating && panel_hit.w > 0.0 && panel_hit.h > 0.0) {
+                if floating {
                     // Barra flutuante sobre a página (modo compacto).
                     p.rrect(
                         Rect::new(panel.x - 1.0, panel.y - 1.0, panel.w + 2.0, panel.h + 2.0),
@@ -2388,7 +2392,7 @@ impl App {
                     );
                     p.rrect(panel, 12.0, th.frame_at(panel.y * s, ph));
                 }
-                self.paint_sidebar(&mut p, &g);
+                self.paint_sidebar(&mut p, &sg);
             }
         }
         if region.is_none() {
@@ -2524,11 +2528,9 @@ impl App {
 
     fn paint_sidebar(&self, p: &mut Painter, g: &Geom) {
         let th = THEME;
+        let now = Instant::now();
         let tab = (!self.tabs.is_empty()).then(|| self.tabs.active());
-        let can_back = tab.is_some_and(|t| t.history.can_back());
-        let can_fwd = tab.is_some_and(|t| t.history.can_forward());
         let loading = tab.is_some_and(|t| t.loading);
-        let off = Color::rgba(th.dim.r, th.dim.g, th.dim.b, 90);
 
         let logo_px = (g.logo.w * p.s).round().max(1.0) as u32;
         {
@@ -2547,38 +2549,7 @@ impl App {
                 p.c.draw_image(logo, dst, dst, &Radii::default(), 1.0);
             }
         }
-        ui::anim_hover_bg(p, g.back, if can_back { self.ui_anim.back } else { 0.0 });
-        ui::icon_back(
-            p,
-            g.back,
-            if can_back { th.text } else { off },
-            if can_back { self.ui_anim.back } else { 0.0 },
-        );
-        ui::anim_hover_bg(
-            p,
-            g.forward,
-            if can_fwd { self.ui_anim.forward } else { 0.0 },
-        );
-        ui::icon_forward(
-            p,
-            g.forward,
-            if can_fwd { th.text } else { off },
-            if can_fwd { self.ui_anim.forward } else { 0.0 },
-        );
-        ui::anim_hover_bg(p, g.reload, self.ui_anim.reload);
-        if loading {
-            ui::icon_stop(p, g.reload, th.text, self.ui_anim.load_phase);
-        } else {
-            ui::icon_reload(
-                p,
-                g.reload,
-                th.text,
-                self.ui_anim.reload_spin,
-                self.ui_anim.reload,
-            );
-        }
-        ui::anim_hover_bg(p, g.compact, self.ui_anim.compact);
-        ui::icon_sidebar(p, g.compact, th.dim, self.compact, self.ui_anim.compact);
+        self.paint_nav_buttons(p, g, now);
 
         // Campo de endereço.
         let url = g.url;
@@ -2641,13 +2612,7 @@ impl App {
             let color = if t.url() == HOME { th.dim } else { th.text };
             let mut x = url.x + pad;
             if t.url().starts_with("https://") {
-                ui::icon_lock(
-                    p,
-                    x + 1.0,
-                    url.y + url.h / 2.0,
-                    Color::hex(0x6dd5a0).with_alpha(195),
-                );
-                x += 16.0;
+                x += self.paint_lock(p, x, url.y + url.h / 2.0, now);
             }
             let show_star = !t.url().starts_with("about:");
             let star_w = if show_star { 26.0 } else { 0.0 };
@@ -2671,84 +2636,16 @@ impl App {
                 p.text_in(br, br.x + 5.0, &zb, zf, th.text);
             }
             if show_star {
-                ui::anim_hover_bg(p, g.bookmark, self.ui_anim.bookmark);
-                ui::icon_star(
-                    p,
-                    g.bookmark,
-                    self.is_bookmarked(t.url()),
-                    self.ui_anim.bookmark,
-                    self.ui_anim.star_pop,
-                );
+                self.paint_bookmark_star(p, g, now);
             }
             if loading {
-                ui::draw_loading_bar(p, url, self.ui_anim.load_phase, th.accent);
+                let phase = (icons::clock(now) * 0.85).fract();
+                ui::draw_loading_bar(p, url, phase, th.accent);
             }
         }
 
-        // Abas verticais.
-        let tf = FontSpec::new(13.0);
-        let active = self.tabs.active_index();
-        for (i, (t, r)) in self.tabs.iter().zip(g.tabs.iter()).enumerate() {
-            let hovered = matches!(self.hover, Hit::Tab(j) | Hit::TabClose(j) if j == i);
-            if i == active {
-                p.rrect(*r, 9.0, th.active);
-            } else if hovered {
-                p.rrect(*r, 9.0, th.hover);
-            }
-            let host = display_host(t.url());
-            if let Some(icon) = t.content.as_ref().and_then(|c| c.favicon.as_ref()) {
-                let dst = Rect::new(
-                    (r.x + 10.0) * p.s,
-                    (r.y + (r.h - 16.0) / 2.0) * p.s,
-                    16.0 * p.s,
-                    16.0 * p.s,
-                );
-                p.c.draw_image(icon, dst, dst, &Radii::default(), 1.0);
-            } else {
-                ui::site_badge(
-                    p,
-                    r.x + 10.0,
-                    r.y + r.h / 2.0,
-                    if t.url() == HOME { "rush" } else { host },
-                );
-            }
-            let show_close = i == active || hovered;
-            let max_w = r.w - 44.0 - if show_close { 24.0 } else { 0.0 };
-            let title = p.ellipsize(&t.title, tf, max_w);
-            let color = if i == active { th.text } else { th.dim };
-            p.text_in(*r, r.x + 34.0, &title, tf, color);
-            if t.loading {
-                p.c.fill_circle((r.x + 25.0) * p.s, (r.y + 9.0) * p.s, 2.5 * p.s, th.accent);
-            }
-            if show_close {
-                let cr = Rect::new(r.right() - 28.0, r.y + 5.0, 24.0, 24.0);
-                if self.hover == Hit::TabClose(i) {
-                    p.rrect(cr, 6.0, th.hover);
-                }
-                ui::icon_close(p, cr, 3.8, th.dim);
-            }
-        }
-        if self.ui_anim.new_tab > 0.01 {
-            p.rrect(
-                g.new_tab,
-                9.0,
-                Color::rgba(255, 255, 255, (self.ui_anim.new_tab * 16.0).round() as u8),
-            );
-        }
-        ui::icon_plus(
-            p,
-            g.new_tab.x + 18.0,
-            g.new_tab.y + g.new_tab.h / 2.0,
-            th.dim,
-            self.ui_anim.new_tab,
-        );
-        p.text_in(
-            g.new_tab,
-            g.new_tab.x + 34.0,
-            "Nova aba",
-            tf,
-            ui::lerp_color(th.dim, th.text, self.ui_anim.new_tab * 0.7),
-        );
+        // Abas verticais (animadas pela HUD).
+        self.paint_tab_list(p, g, now);
 
         // Rodapé com diagnóstico (medir é parte do projeto).
         if let Some(c) = tab.and_then(|t| t.content.as_ref()) {
@@ -2893,25 +2790,27 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            if self.ui_anim.needs_frame(Instant::now()) {
+                self.full = true;
+            }
             self.request_frame();
         }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        let hover = self.icon_hover();
-        let loading = !self.tabs.is_empty() && self.tabs.active().loading;
-        if self.ui_anim.needs_frame(hover, loading) {
-            if self.ui_anim.tick(hover, loading) {
+        // A HUD só pede quadros enquanto algo se move (custo zero parada),
+        // espaçados pelo ritmo de quadros desde o último pintado.
+        let now = Instant::now();
+        match self.ui_anim.frame_deadline(now) {
+            Some(at) if at <= now => {
                 self.full = true;
                 if let Some(w) = &self.win {
                     w.window.request_redraw();
                 }
+                el.set_control_flow(ControlFlow::Wait);
             }
-            el.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(16),
-            ));
-        } else {
-            el.set_control_flow(ControlFlow::Wait);
+            Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => el.set_control_flow(ControlFlow::Wait),
         }
     }
 
@@ -2967,6 +2866,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let s = self.scale;
                 self.on_mouse_move(position.x as f32 / s, position.y as f32 / s);
+                self.update_hud_hover();
             }
             WindowEvent::CursorLeft { .. } => {
                 if self.mouse_in_page {
@@ -2975,6 +2875,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if self.hover_link.take().is_some() || self.hover != Hit::None {
                     self.hover = Hit::None;
+                    self.redraw();
+                }
+                if self.ui_anim.set_hover(Target::None, Instant::now()) {
                     self.redraw();
                 }
             }
@@ -3013,6 +2916,7 @@ impl ApplicationHandler<UserEvent> for App {
 impl App {
     fn render(&mut self) {
         let t0 = Instant::now();
+        self.sync_hud(t0);
         let Some(mut win) = self.win.take() else {
             return;
         };
@@ -3046,6 +2950,19 @@ impl App {
         if let Some(at) = self.latency_from.take() {
             self.input_ms = at.elapsed().as_secs_f32() * 1000.0;
         }
+    }
+}
+
+/// Ícone de um item do menu de contexto.
+#[allow(unreachable_patterns)]
+fn context_icon(a: &ContextAction) -> Option<Icon> {
+    match a {
+        ContextAction::OpenLinkNewTab(_) => Some(Icon::NewWindow),
+        ContextAction::CopyLink(_) => Some(Icon::Link),
+        ContextAction::Back => Some(Icon::Back),
+        ContextAction::Forward => Some(Icon::Forward),
+        ContextAction::Reload => Some(Icon::Reload),
+        _ => None,
     }
 }
 
@@ -3299,6 +3216,7 @@ impl App {
 
     fn paint_overlays(&self, p: &mut Painter, _g: &Geom) {
         let th = THEME;
+        let now = Instant::now();
         // 1. Autocomplete dropdown da barra de endereço.
         if let Some(ac_r) = self.autocomplete_rect() {
             p.rrect(
@@ -3351,8 +3269,8 @@ impl App {
             } else {
                 p.measure(&count, cf) + 8.0
             };
-            let text_w = (fb.w - 92.0 - cw).max(40.0);
-            let tx = fb.x + 10.0;
+            let text_w = (fb.w - 112.0 - cw).max(40.0);
+            let tx = fb.x + 30.0;
             let phys = Rect::new(tx * p.s, fb.y * p.s, text_w * p.s, fb.h * p.s);
             p.c.set_clip(phys);
             let before = p.measure(&self.find_query[..self.find_cursor], f);
@@ -3368,24 +3286,7 @@ impl App {
             if !count.is_empty() {
                 p.text_in(fb, fb.right() - 82.0 - cw, &count, cf, th.dim);
             }
-            let btn_prev = Rect::new(fb.right() - 78.0, fb.y + 6.0, 22.0, 26.0);
-            let btn_next = Rect::new(fb.right() - 54.0, fb.y + 6.0, 22.0, 26.0);
-            let btn_close = Rect::new(fb.right() - 28.0, fb.y + 6.0, 22.0, 26.0);
-            p.text_in(
-                btn_prev,
-                btn_prev.x + 6.0,
-                "‹",
-                FontSpec::new(14.0),
-                th.text,
-            );
-            p.text_in(
-                btn_next,
-                btn_next.x + 6.0,
-                "›",
-                FontSpec::new(14.0),
-                th.text,
-            );
-            ui::icon_close(p, btn_close, 3.8, th.dim);
+            self.paint_find_icons(p, fb, now);
         }
 
         // 3. Aviso breve de download (até 5 segundos).
@@ -3437,7 +3338,13 @@ impl App {
                 } else {
                     Color::rgba(th.dim.r, th.dim.g, th.dim.b, 95)
                 };
-                p.text_in(row, row.x + 10.0, item.label, f, col);
+                let icon = context_icon(&item.action);
+                if let Some(icon) = icon {
+                    let ic = if item.enabled { th.dim } else { col };
+                    let ic = if hover == Some(i) { th.text } else { ic };
+                    self.paint_menu_icon(p, row, i, icon, ic, now);
+                }
+                p.text_in(row, row.x + 34.0, item.label, f, col);
             }
         }
     }
