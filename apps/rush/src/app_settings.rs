@@ -215,17 +215,23 @@ impl App {
 
     /// Pedido de uma página interna (o `Host` já conferiu a trava do processo).
     pub(super) fn on_privileged(&mut self, tab: TabId, text: String) {
-        let ok_tab = self
+        let Some(url) = self
             .tabs
             .iter()
             .find(|t| t.id == tab)
-            .is_some_and(|t| privileged::is_privileged(t.url()));
-        if !ok_tab {
+            .map(|t| t.url().to_string())
+            .filter(|u| privileged::is_privileged(u))
+        else {
             return;
-        }
+        };
         let Some(req) = Request::parse(&text) else {
             return;
         };
+        // Permissões dos sites (lista, revogar): decisões no perfil.
+        if let Some(r) = privileged::handle_permissions_op(Some(&url), &req) {
+            self.send_privileged(tab, r);
+            return;
+        }
         let store = settings::store();
         if let Some(out) = privileged::handle_settings_op(store, &req, |s| self.state_for(s)) {
             for m in out {

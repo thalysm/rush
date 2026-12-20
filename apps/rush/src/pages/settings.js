@@ -509,6 +509,9 @@
        { key: 'privacy.clear_history_on_exit', type: 'switch', label: 'Apagar o histórico ao fechar' },
        { type: 'clearnow', label: 'Apagar agora', desc: 'Não dá para desfazer.' }]
     ] },
+    { id: 'permissoes', key: null, ico: 'S', title: 'Permissões dos sites', lead: 'O que você permitiu ou bloqueou em cada site. Revogar faz o site perguntar de novo.', groups: [
+      [{ type: 'permissions', label: 'Permissões dos sites', desc: 'notificações localização câmera microfone área de transferência armazenamento revogar' }]
+    ] },
     { id: 'downloads', key: 'downloads', ico: 'D', title: 'Downloads', lead: 'Onde os arquivos baixados vão parar.', groups: [
       [{ key: 'downloads.dir', type: 'folder', label: 'Pasta de downloads' },
        { key: 'downloads.ask', type: 'switch', label: 'Perguntar onde salvar cada arquivo' }]
@@ -602,6 +605,64 @@
     return { el: el, update: function () { ver.textContent = 'Rush ' + M.version; prof.textContent = M.profile; prof.title = M.profile; } };
   }
 
+  // Lista das decisões gravadas no perfil (permissions.json): uma linha por
+  // site, cada permissão com Permitir/Bloquear e o × que revoga.
+  function sitePermissions() {
+    var el = h('div', {});
+    var sites = [];
+    function draw() {
+      el.textContent = '';
+      if (!sites.length) {
+        el.appendChild(h('div', { class: 'row' }, [h('div', { class: 'label' }, [
+          h('b', { text: 'Nenhuma permissão gravada' }),
+          h('span', { text: 'Quando um site pedir notificações, localização ou outra permissão, a sua escolha aparece aqui.' })])]));
+        return;
+      }
+      sites.forEach(function (site) {
+        var chips = h('div', { class: 'chips perms' });
+        site.permissions.forEach(function (p) {
+          var allow = h('div', { class: p.state === 'granted' ? 'on' : '', text: 'Permitir' });
+          var block = h('div', { class: p.state === 'denied' ? 'on' : '', text: 'Bloquear' });
+          allow.addEventListener('click', function () { change(R.setPermission(site.origin, p.kind, 'granted')); });
+          block.addEventListener('click', function () { change(R.setPermission(site.origin, p.kind, 'denied')); });
+          var x = h('span', { class: 'x', text: '×', title: 'Revogar (perguntar de novo)' });
+          x.addEventListener('click', function () {
+            change(R.setPermission(site.origin, p.kind, null), p.label + ': revogada.');
+          });
+          chips.appendChild(h('span', { class: 'chip perm' }, [h('b', { text: p.label }), h('span', { class: 'seg mini' }, [allow, block]), x]));
+        });
+        var all = h('div', { class: 'btn small danger', text: 'Revogar tudo' });
+        all.addEventListener('click', function () {
+          change(R.clearPermissions(site.origin), 'Permissões de ' + site.origin + ' revogadas.');
+        });
+        el.appendChild(h('div', { class: 'row col site' }, [
+          h('div', { class: 'label' }, [h('b', { class: 'origin', text: site.origin }),
+            h('span', { text: site.permissions.length === 1 ? '1 permissão' : site.permissions.length + ' permissões' })]),
+          h('div', { class: 'inline' }, [chips, all])]));
+      });
+    }
+    function got(r) {
+      if (r && r.ok && r.value) {
+        sites = r.value;
+        draw();
+      }
+      return r;
+    }
+    function change(p, done) {
+      p.then(function (r) {
+        got(r);
+        if (!r.ok) toast(r.error, true);
+        else if (done) toast(done);
+      });
+    }
+    function refresh() { R.permissions().then(got); }
+    draw();
+    refresh();
+    // Decisões novas (a barra de permissão de outra aba) ao voltar para cá.
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) refresh(); });
+    return { el: el, update: function () {} };
+  }
+
   function build() {
     var main = document.getElementById('main');
     var nav = document.getElementById('navitems');
@@ -636,6 +697,9 @@
             });
           } else if (item.type === 'about') {
             ctl = about();
+            row = ctl.el;
+          } else if (item.type === 'permissions') {
+            ctl = sitePermissions();
             row = ctl.el;
           } else {
             ctl = control(item);

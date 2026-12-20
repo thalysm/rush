@@ -204,7 +204,7 @@ pub(crate) fn method_ok(s: &str) -> bool {
 }
 
 /// Recursos sujeitos a permissão (nomes da Permissions API).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PermissionKind {
     Notifications,
     Geolocation,

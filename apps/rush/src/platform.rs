@@ -13,14 +13,18 @@
 //!   thread da janela (`app.rs` → [`crate::platform_ui`]).
 //!
 //! Permissões passam por um ponto só, [`decide`], com política padrão
-//! segura; a interface instala o pedido visual com [`set_prompt_hook`].
+//! segura; a interface instala o pedido visual com [`set_prompt_hook`]. As
+//! decisões do usuário ficam no perfil (`permissions.json`, gravação
+//! atômica) e aparecem em `about:settings` ("Permissões dos sites").
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rush_ipc::{PVal, PermissionKind, PermissionState, ToRenderer};
 use rush_storage::StorageService;
+
+use crate::json::Json;
 
 /// Quem recebe mensagens para um documento (o renderer dele).
 pub type Sender = Arc<dyn Fn(&ToRenderer) -> bool + Send + Sync>;
@@ -239,25 +243,144 @@ pub struct PermissionRequest {
 pub type PromptHook =
     Box<dyn Fn(PermissionRequest, Box<dyn FnOnce(PermissionState) + Send>) + Send + Sync>;
 
+/// Decisões do usuário: origem → permissão → estado (só `Granted` ou
+/// `Denied`; "perguntar" é a ausência). Ordenado para a lista das
+/// configurações e para o arquivo sair estável.
+pub type Decisions = BTreeMap<String, BTreeMap<PermissionKind, PermissionState>>;
+
 struct Perms {
-    /// Decisões do usuário (origem, permissão).
-    decided: HashMap<(String, PermissionKind), PermissionState>,
+    decided: Decisions,
     hook: Option<Arc<PromptHook>>,
+    /// `<perfil>/permissions.json`; `None`: só memória (sem perfil, testes).
+    path: Option<PathBuf>,
+}
+
+impl Perms {
+    fn get(&self, origin: &str, kind: PermissionKind) -> Option<PermissionState> {
+        self.decided.get(origin)?.get(&kind).copied()
+    }
+
+    /// Grava (ou apaga, com `None`) e salva o arquivo se algo mudou.
+    fn put(&mut self, origin: &str, kind: PermissionKind, state: Option<PermissionState>) {
+        let changed = match state.filter(|s| *s != PermissionState::Prompt) {
+            Some(s) => {
+                let site = self.decided.entry(origin.to_string()).or_default();
+                site.insert(kind, s) != Some(s)
+            }
+            None => {
+                let gone = self
+                    .decided
+                    .get_mut(origin)
+                    .and_then(|site| site.remove(&kind))
+                    .is_some();
+                if self.decided.get(origin).is_some_and(BTreeMap::is_empty) {
+                    self.decided.remove(origin);
+                }
+                gone
+            }
+        };
+        if changed {
+            if let Some(p) = &self.path {
+                if let Err(e) = save_decisions(p, &self.decided) {
+                    eprintln!("rush: permissões dos sites: {e}");
+                }
+            }
+        }
+    }
 }
 
 fn perms() -> &'static Mutex<Perms> {
     static P: OnceLock<Mutex<Perms>> = OnceLock::new();
     P.get_or_init(|| {
+        // Os testes nunca leem nem gravam o perfil de verdade.
+        let path = if cfg!(test) {
+            None
+        } else {
+            crate::internal::profile_dir().map(|d| d.join("permissions.json"))
+        };
         Mutex::new(Perms {
-            decided: HashMap::new(),
+            decided: path.as_deref().map(load_decisions).unwrap_or_default(),
             hook: None,
+            path,
         })
     })
 }
 
+/// Origem aceitável no arquivo e nas configurações: `http(s)://host[:porta]`
+/// já serializada, sem caminho nem caracteres de controle.
+pub fn origin_ok(origin: &str) -> bool {
+    origin.len() <= 2048
+        && (origin.starts_with("https://") || origin.starts_with("http://"))
+        && !origin.chars().any(|c| c.is_control() || c.is_whitespace())
+        && rush_engine::origin_of(origin).as_deref() == Some(origin)
+}
+
+/// Lê `permissions.json`. Arquivo ausente ou estragado: nenhuma decisão
+/// (o estragado fica guardado como `.bad`); entradas inválidas são puladas.
+pub fn load_decisions(path: &Path) -> Decisions {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Decisions::new();
+    };
+    let Ok(j) = Json::parse(&text) else {
+        let _ = std::fs::copy(path, path.with_extension("json.bad"));
+        return Decisions::new();
+    };
+    let mut out = Decisions::new();
+    if let Some(Json::Obj(sites)) = j.get("sites") {
+        for (origin, kinds) in sites {
+            let Json::Obj(kinds) = kinds else { continue };
+            if !origin_ok(origin) {
+                continue;
+            }
+            for (k, v) in kinds {
+                let kind = PermissionKind::from_name(k);
+                let state = v.as_str().and_then(PermissionState::from_name);
+                if let (Some(kind), Some(st)) = (kind, state) {
+                    if st != PermissionState::Prompt {
+                        out.entry(origin.clone()).or_default().insert(kind, st);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Grava `permissions.json` de forma atômica (temporário + `rename`).
+pub fn save_decisions(path: &Path, d: &Decisions) -> std::io::Result<()> {
+    let mut sites = Json::obj();
+    for (origin, kinds) in d {
+        let mut o = Json::obj();
+        for (k, st) in kinds {
+            o.set(k.name(), Json::str(st.name()));
+        }
+        sites.set(origin, o);
+    }
+    let mut root = Json::obj();
+    root.set("version", Json::Num(1.0));
+    root.set("sites", sites);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, root.to_pretty())?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Todas as decisões gravadas (lista das configurações).
+pub fn decisions() -> Decisions {
+    perms()
+        .lock()
+        .map(|p| p.decided.clone())
+        .unwrap_or_default()
+}
+
 /// Liga o pedido visual de permissão (o modelo de permissões da interface).
-/// **Ponto de integração**: sem ele, todo pedido que precisaria perguntar
-/// ao usuário é negado.
+/// **Ponto de integração** da barra de permissão: o gancho recebe o pedido
+/// (com o `client` para achar a aba) e chama a resposta com a escolha do
+/// usuário; `Granted`/`Denied` ficam gravados para a origem no perfil,
+/// `Prompt` ("agora não") não grava nada. Sem gancho, todo pedido que
+/// precisaria perguntar ao usuário é negado.
 #[allow(dead_code)]
 pub fn set_prompt_hook(hook: PromptHook) {
     if let Ok(mut p) = perms().lock() {
@@ -265,15 +388,11 @@ pub fn set_prompt_hook(hook: PromptHook) {
     }
 }
 
-/// Grava a decisão do usuário para uma origem (por exemplo, das
-/// configurações do site) e avisa os documentos dela.
-#[allow(dead_code)]
+/// Grava a decisão do usuário para uma origem (`None` ou `Prompt`: volta a
+/// perguntar) e avisa os documentos dela. Usado por `about:settings`.
 pub fn set_decision(origin: &str, kind: PermissionKind, state: Option<PermissionState>) {
     if let Ok(mut p) = perms().lock() {
-        match state {
-            Some(s) => p.decided.insert((origin.to_string(), kind), s),
-            None => p.decided.remove(&(origin.to_string(), kind)),
-        };
+        p.put(origin, kind, state);
     }
     let now = query_state(origin, kind, true);
     for (id, _) in clients_of(origin) {
@@ -297,11 +416,7 @@ fn env_granted(kind: PermissionKind) -> bool {
 
 /// Estado atual sem perguntar nada (o que `permissions.query` mostra).
 pub fn query_state(origin: &str, kind: PermissionKind, visible: bool) -> PermissionState {
-    if let Some(s) = perms()
-        .lock()
-        .ok()
-        .and_then(|p| p.decided.get(&(origin.to_string(), kind)).copied())
-    {
+    if let Some(s) = perms().lock().ok().and_then(|p| p.get(origin, kind)) {
         return s;
     }
     if env_granted(kind) {
@@ -352,7 +467,7 @@ pub fn decide(req: PermissionRequest, reply: Box<dyn FnOnce(PermissionState) + S
                 Box::new(move |st| {
                     if st != PermissionState::Prompt {
                         if let Ok(mut p) = perms().lock() {
-                            p.decided.insert((origin, kind), st);
+                            p.put(&origin, kind, Some(st));
                         }
                     }
                     reply(st);
@@ -384,6 +499,57 @@ mod tests {
         decide(r, Box::new(move |s| *o.lock().unwrap() = Some(s)));
         let v = *out.lock().unwrap();
         v.expect("resposta imediata")
+    }
+
+    #[test]
+    fn decisions_persist_atomically_and_skip_garbage() {
+        let dir = std::env::temp_dir().join(format!("rush-perms-{}", std::process::id()));
+        let path = dir.join("permissions.json");
+        let mut d = Decisions::new();
+        d.entry("https://a.test".into())
+            .or_default()
+            .insert(PermissionKind::Notifications, PermissionState::Granted);
+        d.entry("http://b.test:8080".into())
+            .or_default()
+            .insert(PermissionKind::Geolocation, PermissionState::Denied);
+        save_decisions(&path, &d).unwrap();
+        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(load_decisions(&path), d);
+        // Entradas inválidas são puladas; o resto fica.
+        std::fs::write(
+            &path,
+            r#"{"version":1,"sites":{
+                "https://a.test":{"notifications":"granted","nada":"granted","camera":"prompt"},
+                "https://a.test/caminho":{"camera":"granted"},
+                "javascript:alert(1)":{"camera":"granted"},
+                "https://c.test":{"camera":"talvez"}}}"#,
+        )
+        .unwrap();
+        let got = load_decisions(&path);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got["https://a.test"].len(), 1);
+        // Estragado: nada, e a cópia `.bad` fica para conferir.
+        std::fs::write(&path, "{nao e json").unwrap();
+        assert!(load_decisions(&path).is_empty());
+        assert!(path.with_extension("json.bad").exists());
+        assert!(load_decisions(&dir.join("nao-existe.json")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_decision_overrides_policy_and_revoke_returns_to_prompt() {
+        let o = "https://decide.test";
+        set_decision(o, PermissionKind::Geolocation, Some(PermissionState::Granted));
+        let mut r = req(PermissionKind::Geolocation, true, false);
+        r.origin = o.into();
+        assert_eq!(ask(r.clone()), PermissionState::Granted);
+        set_decision(o, PermissionKind::Geolocation, None);
+        assert_eq!(ask(r), PermissionState::Denied);
+        assert!(!decisions().contains_key(o));
+        assert!(origin_ok("https://a.test") && origin_ok("http://a.test:81"));
+        for bad in ["https://a.test/", "about:settings", "null", "", "https://a b.test"] {
+            assert!(!origin_ok(bad), "{bad}");
+        }
     }
 
     #[test]

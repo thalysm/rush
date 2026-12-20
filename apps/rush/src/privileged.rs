@@ -11,6 +11,8 @@
 //!
 //! [`ToBrowser::Privileged`]: rush_ipc::ToBrowser::Privileged
 
+use rush_ipc::{PermissionKind, PermissionState};
+
 use crate::json::Json;
 use crate::settings::{self, Settings};
 use crate::theme::Theme;
@@ -290,6 +292,113 @@ pub fn handle_settings_op(
     Some(out)
 }
 
+// ------------------------------------------------ permissões dos sites
+
+/// Nome de uma permissão na interface.
+pub fn permission_label(k: PermissionKind) -> &'static str {
+    match k {
+        PermissionKind::Notifications => "Notificações",
+        PermissionKind::Geolocation => "Localização",
+        PermissionKind::Camera => "Câmera",
+        PermissionKind::Microphone => "Microfone",
+        PermissionKind::ClipboardRead => "Ler a área de transferência",
+        PermissionKind::ClipboardWrite => "Escrever na área de transferência",
+        PermissionKind::PersistentStorage => "Armazenamento persistente",
+        PermissionKind::ScreenWakeLock => "Manter a tela ligada",
+        PermissionKind::Midi => "Dispositivos MIDI",
+        PermissionKind::StorageAccess => "Acesso a cookies de terceiros",
+        PermissionKind::LocalFonts => "Fontes instaladas",
+        PermissionKind::WindowManagement => "Gerenciar janelas",
+        PermissionKind::IdleDetection => "Detectar inatividade",
+        PermissionKind::DisplayCapture => "Captura de tela",
+    }
+}
+
+/// As decisões gravadas, para a seção "Permissões dos sites":
+/// `[{origin, permissions: [{kind, label, state}]}]`.
+pub fn permissions_json(d: &crate::platform::Decisions) -> Json {
+    let sites = d
+        .iter()
+        .map(|(origin, kinds)| {
+            let list = kinds
+                .iter()
+                .map(|(k, st)| {
+                    let mut e = Json::obj();
+                    e.set("kind", Json::str(k.name()));
+                    e.set("label", Json::str(permission_label(*k)));
+                    e.set("state", Json::str(st.name()));
+                    e
+                })
+                .collect();
+            let mut o = Json::obj();
+            o.set("origin", Json::str(origin.as_str()));
+            o.set("permissions", Json::Arr(list));
+            o
+        })
+        .collect();
+    Json::Arr(sites)
+}
+
+/// Pedidos da seção "Permissões dos sites". `lock` é o documento travado
+/// no processo que mandou: além da conferência do `Host`, nada aqui
+/// atende quem não é página privilegiada. `None` se o pedido é de outro
+/// tipo.
+///
+/// - `permissions`: a lista;
+/// - `setPermission {origin, kind, state}`: `"granted"`, `"denied"` ou
+///   `null` (revogar: volta a perguntar);
+/// - `clearPermissions {origin}`: revoga tudo da origem.
+pub fn handle_permissions_op(lock: Option<&str>, req: &Request) -> Option<String> {
+    use crate::platform;
+    if !matches!(
+        req.op.as_str(),
+        "permissions" | "setPermission" | "clearPermissions"
+    ) {
+        return None;
+    }
+    if !allowed(lock) {
+        return Some(reply(req.id, Err("não permitido".into())));
+    }
+    let origin = req.str("origin").unwrap_or("");
+    let res = match req.op.as_str() {
+        "permissions" => Ok(()),
+        _ if !platform::origin_ok(origin) => Err("origem inválida".to_string()),
+        "setPermission" => {
+            let kind = req.str("kind").and_then(PermissionKind::from_name);
+            let state = match req.body.get("state") {
+                None | Some(Json::Null) => Ok(None),
+                Some(v) => match v.as_str().and_then(PermissionState::from_name) {
+                    Some(PermissionState::Prompt) => Ok(None),
+                    Some(s) => Ok(Some(s)),
+                    None => Err("estado inválido".to_string()),
+                },
+            };
+            match (kind, state) {
+                (Some(k), Ok(st)) => {
+                    platform::set_decision(origin, k, st);
+                    Ok(())
+                }
+                (None, _) => Err("permissão desconhecida".to_string()),
+                (_, Err(e)) => Err(e),
+            }
+        }
+        _ => {
+            let kinds: Vec<PermissionKind> = platform::decisions()
+                .get(origin)
+                .map(|k| k.keys().copied().collect())
+                .unwrap_or_default();
+            for k in kinds {
+                platform::set_decision(origin, k, None);
+            }
+            Ok(())
+        }
+    };
+    Some(reply(
+        req.id,
+        res.map(|()| permissions_json(&platform::decisions())),
+    ))
+}
+
 // ------------------------------------------------------------- --shot
 
 /// `--shot --js` de uma página privilegiada: instala o canal com um
@@ -357,6 +466,10 @@ impl ShotBridge {
                     },
                 )
             };
+            if let Some(r) = handle_permissions_op(Some(page.url.as_str()), &req) {
+                web.dispatch_embedder_message(page, &r);
+                continue;
+            }
             let out = handle_settings_op(&self.store, &req, state).unwrap_or_else(|| {
                 vec![reply(
                     req.id,
@@ -462,6 +575,78 @@ mod tests {
         let other = Request::parse(r#"{"op":"pickFolder","id":6}"#).unwrap();
         assert!(handle_settings_op(&store, &other, st).is_none());
         assert!(Request::parse("nada").is_none());
+    }
+
+    #[test]
+    fn permission_ops_only_for_privileged_pages() {
+        let list = Request::parse(r#"{"op":"permissions","id":1}"#).unwrap();
+        let set = Request::parse(
+            r#"{"op":"setPermission","id":2,"origin":"https://iso.test","kind":"geolocation","state":"granted"}"#,
+        )
+        .unwrap();
+        // De qualquer outro documento: recusado, e nada muda.
+        for lock in [
+            None,
+            Some("https://iso.test/"),
+            Some("https://evil.test/about:settings"),
+            Some("about:home"),
+        ] {
+            for r in [&list, &set] {
+                let out = handle_permissions_op(lock, r).unwrap();
+                assert!(out.contains(r#""ok":false"#), "{lock:?}: {out}");
+            }
+        }
+        assert!(!crate::platform::decisions().contains_key("https://iso.test"));
+        // Outro tipo de pedido não é desta seção.
+        let other = Request::parse(r#"{"op":"set","id":3}"#).unwrap();
+        assert!(handle_permissions_op(Some(SETTINGS), &other).is_none());
+    }
+
+    #[test]
+    fn permission_ops_list_set_and_revoke() {
+        let o = "https://perm-ops.test";
+        let run = |text: &str| {
+            let r = Request::parse(text).unwrap();
+            Json::parse(&handle_permissions_op(Some(SETTINGS), &r).unwrap()).unwrap()
+        };
+        let j = run(&format!(
+            r#"{{"op":"setPermission","id":1,"origin":"{o}","kind":"notifications","state":"denied"}}"#
+        ));
+        assert_eq!(j.path("ok").and_then(Json::as_bool), Some(true), "{j:?}");
+        let site = j
+            .path("value")
+            .and_then(Json::as_array)
+            .and_then(|a| a.iter().find(|s| s.path("origin").and_then(Json::as_str) == Some(o)))
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            site.path("permissions")
+                .and_then(Json::as_array)
+                .and_then(|p| p.first())
+                .and_then(|p| p.path("label"))
+                .and_then(Json::as_str),
+            Some("Notificações")
+        );
+        assert_eq!(
+            crate::platform::query_state(o, PermissionKind::Notifications, true),
+            PermissionState::Denied
+        );
+        // Origem, permissão e estado inválidos.
+        for bad in [
+            r#"{"op":"setPermission","id":2,"origin":"https://a.test/caminho","kind":"camera","state":"granted"}"#,
+            r#"{"op":"setPermission","id":2,"origin":"javascript:alert(1)","kind":"camera","state":"granted"}"#,
+            r#"{"op":"setPermission","id":2,"origin":"https://a.test","kind":"nada","state":"granted"}"#,
+            r#"{"op":"setPermission","id":2,"origin":"https://a.test","kind":"camera","state":"sim"}"#,
+        ] {
+            assert_eq!(run(bad).path("ok").and_then(Json::as_bool), Some(false), "{bad}");
+        }
+        // Revogar volta a perguntar.
+        run(&format!(r#"{{"op":"clearPermissions","id":3,"origin":"{o}"}}"#));
+        assert!(!crate::platform::decisions().contains_key(o));
+        assert_eq!(
+            crate::platform::query_state(o, PermissionKind::Notifications, true),
+            PermissionState::Prompt
+        );
     }
 
     #[test]

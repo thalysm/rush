@@ -3735,13 +3735,58 @@ mod tests {
             by_id("ver")
         );
         let nav = by_id("navitems");
-        for sec in ["Aparência", "Busca", "Privacidade", "Atalhos de teclado"] {
+        for sec in [
+            "Aparência",
+            "Busca",
+            "Privacidade",
+            "Permissões dos sites",
+            "Atalhos de teclado",
+        ] {
             assert!(nav.contains(sec), "{sec} ausente em {nav:?}");
         }
-        // A página pediu o estado (hello) e nada além do canal saiu.
+        // A página pediu o estado (hello) e a lista de permissões, e nada
+        // além do canal saiu.
         let msgs = decode_sent(&sent.lock().unwrap());
         assert!(msgs
             .iter()
             .any(|m| matches!(m, ToBrowser::Privileged(t) if t.contains("\"hello\""))));
+        let perm_id = msgs
+            .iter()
+            .find_map(|m| match m {
+                ToBrowser::Privileged(t) => {
+                    let j = crate::json::Json::parse(t).ok()?;
+                    (j.path("op").and_then(crate::json::Json::as_str) == Some("permissions"))
+                        .then(|| j.path("id").and_then(crate::json::Json::as_f64))
+                        .flatten()
+                }
+                _ => None,
+            })
+            .expect("pedido da lista de permissões");
+        // A resposta do navegador vira a lista na seção.
+        let mut d = crate::platform::Decisions::new();
+        d.entry("https://site.test".into()).or_default().insert(
+            rush_ipc::PermissionKind::Notifications,
+            rush_ipc::PermissionState::Granted,
+        );
+        let list = crate::privileged::permissions_json(&d);
+        r.message(ToRenderer::Privileged(crate::privileged::reply(
+            perm_id,
+            Ok(list),
+        )));
+        for _ in 0..4 {
+            r.last_js_pump = Instant::now() - Duration::from_secs(5);
+            r.pump_js();
+        }
+        let p = r.page.as_ref().unwrap();
+        let doc = &p.page.doc;
+        let sec = doc
+            .descendants(rush_dom::NodeId::ROOT)
+            .find(|&n| doc.element(n).is_some_and(|e| e.attr("id") == Some("permissoes")))
+            .map(|n| doc.text_content(n))
+            .unwrap_or_default();
+        assert!(
+            sec.contains("https://site.test") && sec.contains("Notificações"),
+            "seção de permissões: {sec:?}"
+        );
     }
 }
