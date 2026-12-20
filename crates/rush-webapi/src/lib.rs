@@ -37,6 +37,7 @@ mod scripts;
 mod sheets;
 mod state;
 mod style_decl;
+mod wasm;
 pub mod subtle;
 pub mod url;
 mod window;
@@ -1752,6 +1753,8 @@ fn setup(rt: &mut Runtime) {
     let n = rt.new_object();
     window::install(rt, n);
     modules::install_loader(rt);
+    let wasm_ctx = wasm::install(rt);
+    with(|s| s.wasm = wasm_ctx);
 
     match rt.eval_script(BUILTINS, "rush:builtins.js") {
         Ok(f) => {
