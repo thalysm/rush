@@ -15,8 +15,10 @@
 
 mod cache;
 mod fx;
+mod path;
 
 pub use cache::{cache_bytes, release_cache};
+pub use path::Path;
 
 use std::cell::Cell;
 use std::hash::Hasher;

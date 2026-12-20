@@ -5,6 +5,9 @@ mod app;
 mod convert;
 mod headless;
 mod host;
+mod hud;
+mod icon_sheet;
+mod icons;
 mod internal;
 mod isolated;
 mod js;
@@ -157,6 +160,9 @@ fn main() {
             }
         }
         return;
+    }
+    if args.get(1).map(String::as_str) == Some("--icon-sheet") {
+        run_cli("--icon-sheet", icon_sheet::run(&args[2..], &fonts));
     }
     if args.get(1).map(String::as_str) == Some("--compare") {
         match headless::compare(&args[2..]) {
