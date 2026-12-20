@@ -626,6 +626,25 @@ fn every_message_round_trips() {
     }
 }
 
+/// Cada tag é de uma variante só (frentes diferentes já escolheram a mesma
+/// tag; o fio decodificaria a mensagem errada sem acusar).
+#[test]
+fn tags_are_unique_per_variant() {
+    use std::collections::HashMap;
+    let mut seen: HashMap<u8, std::mem::Discriminant<ToRenderer>> = HashMap::new();
+    for m in to_renderer_samples() {
+        let tag = body(&m.encode())[0];
+        let d = std::mem::discriminant(&m);
+        assert_eq!(*seen.entry(tag).or_insert(d), d, "ToRenderer: tag {tag} repetida ({m:?})");
+    }
+    let mut seen: HashMap<u8, std::mem::Discriminant<ToBrowser>> = HashMap::new();
+    for m in to_browser_samples() {
+        let tag = body(&m.encode())[0];
+        let d = std::mem::discriminant(&m);
+        assert_eq!(*seen.entry(tag).or_insert(d), d, "ToBrowser: tag {tag} repetida ({m:?})");
+    }
+}
+
 #[test]
 fn truncated_and_extended_messages_are_rejected() {
     for m in to_browser_samples() {
