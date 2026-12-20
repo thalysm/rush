@@ -522,6 +522,9 @@ pub(crate) struct State {
     pub(crate) sync_layout_sheets_gen: u64,
     /// Instante do último layout síncrono disparado por leitura de geometria.
     pub(crate) last_sync_layout: Option<Instant>,
+    /// Estilos do último layout síncrono: o próximo recalcula só os nós
+    /// que o diário do documento diz que mudaram.
+    pub(crate) sync_styles: Option<Box<crate::geom::SyncStyles>>,
     /// Caixas novas vindas do embutidor (`set_boxes`): os observadores de
     /// geometria rodam na próxima vez que o runtime entrar.
     pub(crate) after_layout_pending: bool,
@@ -694,6 +697,7 @@ impl State {
             boxes: None,
             sync_layout_sheets_gen: u64::MAX,
             last_sync_layout: None,
+            sync_styles: None,
             after_layout_pending: false,
             doc_height: 0.0,
             focused: None,

@@ -1246,3 +1246,62 @@ fn html_media_element_interactive_controls_click() {
     .unwrap();
     assert!((ct - 5.0).abs() < 0.5, "expected seek near 5.0s, got {ct}");
 }
+
+#[test]
+fn sync_layout_restyles_only_what_changed() {
+    // Leituras de geometria seguidas reaproveitam os estilos da anterior
+    // (só os nós que o diário do documento aponta são recalculados): o
+    // resultado tem de ser o mesmo de uma cascata inteira.
+    let (mut page, mut web) = page_with(
+        "<style>.w{width:100px} .big .w{width:300px} .x + .w{width:50px}</style>\
+         <body><div id=o><div id=a class=w>a</div></div></body>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let gap = || std::thread::sleep(Duration::from_millis(150));
+    let w = |page: &mut Page, web: &mut WebRuntime, js: &str| eval(page, web, js);
+    assert_eq!(
+        w(
+            &mut page,
+            &mut web,
+            "document.getElementById('a').getBoundingClientRect().width"
+        ),
+        "100"
+    );
+    gap();
+    let r = w(
+        &mut page,
+        &mut web,
+        "var o = document.getElementById('o'); o.className = 'big';
+         var d = document.createElement('div'); d.className = 'w'; o.appendChild(d);
+         d.getBoundingClientRect().width",
+    );
+    assert_eq!(r, "300", "classe nova no ancestral");
+    gap();
+    let r = w(
+        &mut page,
+        &mut web,
+        "o.className = '';
+         var e = document.createElement('div'); e.className = 'w'; o.appendChild(e);
+         e.getBoundingClientRect().width",
+    );
+    assert_eq!(r, "100", "classe removida do ancestral");
+    gap();
+    let r = w(
+        &mut page,
+        &mut web,
+        "d.className = 'x';
+         var f = document.createElement('div'); f.className = 'w'; o.insertBefore(f, e);
+         f.getBoundingClientRect().width + ':' + (function () {
+           var g = document.createElement('div'); g.className = 'w'; g.style.width = '70px';
+           o.appendChild(g); return 0; })()",
+    );
+    assert_eq!(r, "50:0", "irmão anterior com classe nova");
+    gap();
+    let r = w(
+        &mut page,
+        &mut web,
+        "o.lastChild.getBoundingClientRect().width",
+    );
+    assert_eq!(r, "70", "estilo inline");
+}

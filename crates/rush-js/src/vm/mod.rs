@@ -550,10 +550,21 @@ impl Runtime {
     }
 
     pub(crate) fn compile_script(&mut self, src: &str, filename: &str) -> JsResult<Rc<Code>> {
+        let t0 = std::time::Instant::now();
         if let Some(cached) = crate::code_cache::load(&mut self.heap, src, filename) {
+            crate::perf::update(|p| {
+                p.cache_hits += 1;
+                p.cache_load_us += crate::perf::us(t0);
+            });
             return Ok(cached);
         }
-        let prog = match crate::parser::parse_script(src) {
+        let t0 = std::time::Instant::now();
+        let prog = crate::parser::parse_script(src);
+        crate::perf::update(|p| {
+            p.parse_us += crate::perf::us(t0);
+            p.parse_bytes += src.len() as u64;
+        });
+        let prog = match prog {
             Ok(p) => p,
             Err(e) => {
                 let msg = Self::syntax_msg(&e.msg, filename, e.line, e.col);
@@ -561,7 +572,10 @@ impl Runtime {
             }
         };
         let script = Rc::new(ScriptInfo::new(filename, Rc::from(src)));
-        match crate::compiler::compile_program(&mut self.heap, &prog, script.clone()) {
+        let t0 = std::time::Instant::now();
+        let compiled = crate::compiler::compile_program(&mut self.heap, &prog, script.clone());
+        crate::perf::update(|p| p.compile_us += crate::perf::us(t0));
+        match compiled {
             Ok(c) => {
                 crate::code_cache::save(&mut self.heap, src, &c);
                 Ok(c)
@@ -597,7 +611,13 @@ impl Runtime {
             let s: String = src.chars().take(400).collect();
             eprintln!("[rush-js evals] {} chars: {s:?}", src.len());
         }
-        let prog = match crate::parser::parse_eval(src, strict) {
+        let t0 = std::time::Instant::now();
+        let prog = crate::parser::parse_eval(src, strict);
+        crate::perf::update(|p| {
+            p.parse_us += crate::perf::us(t0);
+            p.parse_bytes += src.len() as u64;
+        });
+        let prog = match prog {
             Ok(p) => p,
             Err(e) => {
                 if std::env::var_os("RUSH_JS_THROWS").is_some() {
@@ -611,13 +631,11 @@ impl Runtime {
             }
         };
         let script = Rc::new(ScriptInfo::new("eval", Rc::from(src)));
-        match crate::compiler::compile_eval(
-            &mut self.heap,
-            &prog,
-            script.clone(),
-            scope,
-            var_global,
-        ) {
+        let t0 = std::time::Instant::now();
+        let compiled =
+            crate::compiler::compile_eval(&mut self.heap, &prog, script.clone(), scope, var_global);
+        crate::perf::update(|p| p.compile_us += crate::perf::us(t0));
+        match compiled {
             Ok(c) => Ok(c),
             Err(e) => Err(self.syntax_error(&e.msg)),
         }
@@ -1156,6 +1174,11 @@ impl Runtime {
         let us = t0.elapsed().as_micros() as u64;
         self.heap.max_pause_us = self.heap.max_pause_us.max(us);
         self.heap.total_pause_us += us;
+        crate::perf::update(|p| {
+            p.gc_us += us;
+            p.gc_max_us = p.gc_max_us.max(us);
+            p.gc_count += 1;
+        });
         if self.diag {
             eprintln!(
                 "[rush-js gc] {} {} µs (marcação {} µs), vivos {} KiB",

@@ -49,6 +49,11 @@ impl Child {
         self.pid
     }
 
+    /// Tempo de CPU do processo (sem medida fora do Windows).
+    pub fn cpu_time(&self) -> Option<Duration> {
+        None
+    }
+
     pub fn kill(&self) {
         if let Ok(mut c) = self.child.lock() {
             let _ = c.kill();

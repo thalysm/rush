@@ -13,7 +13,6 @@
 //! [`compute_styles_hover`]).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use rush_css::{Keyframes, MediaEnv, Pseudo, Selector, Stylesheet, Value};
@@ -1716,12 +1715,12 @@ impl KeyframeSet {
 
 /// `@keyframes` disponíveis num cálculo de estilos, por nome.
 pub(crate) struct KeyframeIndex<'a> {
-    map: HashMap<&'a str, &'a Keyframes>,
+    map: crate::fx::FxMap<&'a str, &'a Keyframes>,
 }
 
 impl<'a> KeyframeIndex<'a> {
     pub(crate) fn new(author: &'a [Stylesheet], env: &MediaEnv) -> Self {
-        let mut map: HashMap<&str, &Keyframes> = HashMap::new();
+        let mut map: crate::fx::FxMap<&str, &Keyframes> = Default::default();
         for sheet in author {
             for k in &sheet.keyframes {
                 if k.media.as_ref().is_some_and(|m| !m.matches(env)) {

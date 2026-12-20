@@ -55,6 +55,8 @@ use rush_style::{Position, StyleContext};
 
 pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{PVal, PermissionKind, PermissionState};
+/// Contadores de desempenho do motor JS (parser, compilador, coletor).
+pub use rush_js::perf as js_perf;
 pub use state::{
     BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats,
 };
@@ -1630,6 +1632,8 @@ impl WebRuntime {
     pub fn collect_garbage(&mut self, page: &mut Page) {
         self.inside(page, collect_detached);
         let s = self.st_mut();
+        // Estilos do layout síncrono (refeitos do zero na próxima leitura).
+        s.sync_styles = None;
         if s.script_waiters.is_empty() && s.modules_pending == 0 {
             s.script_cache.retain(|_, v| v.is_none());
         }

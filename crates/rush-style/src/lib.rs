@@ -9,10 +9,11 @@ pub mod anim;
 mod apply;
 mod computed;
 mod ext;
+mod fx;
 mod pseudo;
 mod units;
 
-use std::collections::HashMap;
+use fx::FxMap;
 use std::sync::{Arc, OnceLock};
 
 pub use apply::LenCtx;
@@ -201,10 +202,10 @@ impl IndexKey {
 #[derive(Default)]
 struct OwnedIndex {
     key: IndexKey,
-    by_id: HashMap<Box<str>, Vec<IdxRef>>,
-    by_class: HashMap<Box<str>, Vec<IdxRef>>,
-    by_tag: HashMap<Box<str>, Vec<IdxRef>>,
-    by_attr: HashMap<Box<str>, Vec<IdxRef>>,
+    by_id: FxMap<Box<str>, Vec<IdxRef>>,
+    by_class: FxMap<Box<str>, Vec<IdxRef>>,
+    by_tag: FxMap<Box<str>, Vec<IdxRef>>,
+    by_attr: FxMap<Box<str>, Vec<IdxRef>>,
     universal: Vec<IdxRef>,
 }
 
@@ -241,6 +242,9 @@ impl OwnedIndex {
             }
             for (si, sel) in rule.selectors.iter().enumerate() {
                 *order += 1;
+                if never_applies(sel) {
+                    continue;
+                }
                 let r = IdxRef {
                     sheet: sheet_id,
                     rule: ri as u32,
@@ -265,6 +269,28 @@ impl OwnedIndex {
             }
         }
     }
+}
+
+/// O seletor nunca contribui para a cascata: tem pseudo-classe desconhecida
+/// (`Pseudo::Never`, que nunca casa) ou estiliza um pseudo-elemento que
+/// [`Cascade::one`] não gera (`::-webkit-scrollbar`, `::backdrop`,
+/// `::file-selector-button`...). Esses seletores não têm classe nem tag no
+/// sujeito e caíam na lista universal, testada em todo elemento: no Tailwind
+/// eram mais da metade dela.
+fn never_applies(sel: &Selector) -> bool {
+    sel.compounds
+        .iter()
+        .any(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Never)))
+        || !matches!(
+            sel.pseudo_element(),
+            None | Some(
+                PseudoElement::Before
+                    | PseudoElement::After
+                    | PseudoElement::Marker
+                    | PseudoElement::Placeholder
+                    | PseudoElement::Selection
+            )
+        )
 }
 
 /// O índice sobre as folhas de um cálculo.
@@ -848,7 +874,7 @@ pub(crate) fn static_match(doc: &Document, c: &Compound, id: NodeId) -> bool {
 /// cadeia é achatada de tempos em tempos para a busca continuar curta.
 #[derive(Default)]
 struct VarScope {
-    own: HashMap<Box<str>, Vec<Value>>,
+    own: FxMap<Box<str>, Vec<Value>>,
     parent: Option<Vars>,
     depth: u8,
     /// Alguma propriedade registrada com `inherits: false` tem aqui valor
@@ -878,7 +904,7 @@ impl VarScope {
 
     /// Escopo filho com as declarações `own` (a última de cada nome vence).
     fn child(parent: &Vars, own: &[&Declaration]) -> Vars {
-        let mut map: HashMap<Box<str>, Vec<Value>> = own
+        let mut map: FxMap<Box<str>, Vec<Value>> = own
             .iter()
             .map(|d| (d.name.clone(), d.value.clone()))
             .collect();
@@ -1092,8 +1118,8 @@ type RawVars = Arc<Vec<(u32, usize)>>;
 /// ([`restyle`]): o escopo de variáveis de cada elemento.
 #[derive(Clone, Default)]
 pub struct StyleMemo {
-    vars: HashMap<NodeId, Vars>,
-    raw: HashMap<NodeId, RawVars>,
+    vars: FxMap<NodeId, Vars>,
+    raw: FxMap<NodeId, RawVars>,
     /// Entradas da tabela no último cálculo completo (para compactar).
     base_len: usize,
     /// Índice de regras do último cálculo: [`restyle`] o reaproveita
@@ -1163,7 +1189,7 @@ impl<'a> Cascade<'a> {
         // `@property`: os valores iniciais ficam no escopo-base (valem onde
         // a variável não foi declarada); as não herdadas voltam ao inicial
         // nos filhos (ver `Cascade::one`).
-        let mut base: HashMap<Box<str>, Vec<Value>> = HashMap::new();
+        let mut base: FxMap<Box<str>, Vec<Value>> = FxMap::default();
         let mut non_inherited = Vec::new();
         for p in author.iter().flat_map(|s| &s.properties) {
             if let Some(v) = &p.initial {
@@ -1286,7 +1312,7 @@ impl<'a> Cascade<'a> {
             // Só as que mudam entram no escopo do elemento; sem nenhuma, o
             // escopo do pai é reaproveitado.
             let mut own: Vec<&Declaration> = Vec::new();
-            let mut seen: HashMap<&str, ()> = HashMap::new();
+            let mut seen: FxMap<&str, ()> = FxMap::default();
             for (_, _, _, _, d) in matched.iter().rev() {
                 if d.name.starts_with("--") && seen.insert(&d.name, ()).is_none() {
                     own.push(d);
@@ -1732,12 +1758,19 @@ pub fn restyle(
         cascade.root_lh.set(rs.line_height_px());
     }
     let mut cands = Vec::new();
+    // Filtro de Bloom dos ancestrais (como no cálculo completo): sem ele cada
+    // seletor com ancestral (`.dark .x`, `.group:hover .y`) subia a árvore
+    // inteira em todo elemento recalculado. Só é montado para os ancestrais
+    // de quem é recalculado.
+    let mut bloom: Vec<Option<u64>> = vec![None; n];
     for id in doc.descendants(NodeId::ROOT) {
         let Some(el) = doc.element(id) else { continue };
         let parent = parent_element(doc, id);
         if !force[id.index()] && !parent.is_some_and(|p| dirty[p.index()]) {
             continue;
         }
+        let anc_bloom = parent.map_or(0, |p| ancestor_bloom(doc, p, &mut bloom));
+        bloom[id.index()] = Some(anc_bloom | element_bloom(el));
         let old_idx = styles.map[id.index()];
         let old = (old_idx != u32::MAX).then(|| styles.table[old_idx as usize].clone());
         let parent_style = parent.and_then(|p| styles.get(p)).cloned();
@@ -1765,7 +1798,7 @@ pub fn restyle(
             raw: parent.and_then(|p| memo.raw.get(&p)),
             root_font,
         };
-        let one = cascade.one(id, el, from, u64::MAX, &mut cands);
+        let one = cascade.one(id, el, from, anc_bloom, &mut cands);
         if parent.is_none()
             && old
                 .as_ref()
@@ -1811,6 +1844,32 @@ pub fn restyle(
         memo.base_len = styles.table.len();
     }
     changed
+}
+
+/// Máscara de Bloom de `id` e dos ancestrais dele (o que um filho de `id`
+/// recebe como `anc_bloom`), guardada em `memo` à medida que é calculada.
+fn ancestor_bloom(doc: &Document, id: NodeId, memo: &mut [Option<u64>]) -> u64 {
+    // Sobe até um ancestral já conhecido (sem recursão: árvores fundas).
+    let mut chain = Vec::new();
+    let mut cur = Some(id);
+    let mut m = 0;
+    while let Some(c) = cur {
+        if let Some(k) = memo.get(c.index()).copied().flatten() {
+            m = k;
+            break;
+        }
+        chain.push(c);
+        cur = parent_element(doc, c);
+    }
+    for c in chain.into_iter().rev() {
+        if let Some(el) = doc.element(c) {
+            m |= element_bloom(el);
+        }
+        if let Some(x) = memo.get_mut(c.index()) {
+            *x = Some(m);
+        }
+    }
+    m
 }
 
 /// Recalcula tudo e devolve quem mudou (com o estilo antigo).

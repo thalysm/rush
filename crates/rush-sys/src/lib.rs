@@ -162,6 +162,11 @@ impl Child {
         self.inner.memory()
     }
 
+    /// Tempo de CPU (usuário + núcleo) gasto pelo processo até agora.
+    pub fn cpu_time(&self) -> Option<Duration> {
+        self.inner.cpu_time()
+    }
+
     /// Duplica a seção para dentro deste processo; devolve o handle que o
     /// filho deve usar.
     pub fn share(&self, shm: &Shm) -> io::Result<u64> {
