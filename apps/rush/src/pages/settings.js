@@ -800,7 +800,11 @@
       mark(sections[0].sec.id);
       var hash = '';
       try { hash = (location.hash || '').slice(1); } catch (e) {}
-      if (hash) jump(hash);
+      if (hash) {
+        jump(hash);
+        // A janela posiciona a página no primeiro quadro: repete depois dele.
+        setTimeout(function () { jump(hash); }, 60);
+      }
     }
   }
 
