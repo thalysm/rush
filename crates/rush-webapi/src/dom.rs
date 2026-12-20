@@ -355,6 +355,7 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
             "link" => crate::sheets::on_link_connected(rt, id),
             "style" => with(|s| {
                 s.sheets_dirty = true;
+                debug_sheets("<style> conectado");
                 s.record_mutation(DomMutation::StyleSheets);
             }),
             "img" => with(|s| queue_img_load(s, id)),
@@ -381,7 +382,16 @@ fn on_disconnected(s: &mut State, node: NodeId) {
         .any(|n| matches!(s.doc.tag(n), Some("style" | "link")));
     if touches_sheets {
         s.sheets_dirty = true;
+        debug_sheets("<style>/<link> desconectado");
         s.record_mutation(DomMutation::StyleSheets);
+    }
+}
+
+/// `RUSH_DEBUG_GEOMETRY=1`: por que as folhas de estilo mudaram.
+fn debug_sheets(why: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("RUSH_DEBUG_GEOMETRY").is_some()) {
+        eprintln!("[dom] folhas de estilo mudaram: {why}");
     }
 }
 
@@ -480,11 +490,13 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
             crate::sheets::on_link_connected(rt, id);
             with(|s| {
                 s.sheets_dirty = true;
+                debug_sheets("atributo de <link>");
                 s.record_mutation(DomMutation::StyleSheets);
             });
         }
         ("style", "media") => with(|s| {
             s.sheets_dirty = true;
+            debug_sheets("media de <style>");
             s.record_mutation(DomMutation::StyleSheets);
         }),
         ("img", "src" | "srcset") => with(|s| queue_img_load(s, id)),
@@ -508,6 +520,7 @@ fn set_data(s: &mut State, id: NodeId, text: &str) {
     let parent_style = s.doc.parent(id).is_some_and(|p| s.doc.is_tag(p, "style"));
     if parent_style {
         s.sheets_dirty = true;
+        debug_sheets("texto de <style>");
         s.record_mutation(DomMutation::StyleSheets);
     } else if s.doc.is_connected(id) {
         let target = s.doc.parent(id).unwrap_or(id);
@@ -627,7 +640,7 @@ fn with_scope<T>(s: &mut State, src: &str, scope: NodeId, f: impl FnOnce(&State)
     };
     let mark = src.contains(":scope") && el.is_some();
     if let (true, Some(e)) = (mark, el) {
-        if let Some(d) = s.doc.element_mut(e) {
+        if let Some(d) = s.doc.element_mut_untracked(e) {
             d.attrs.push(rush_dom::Attr {
                 name: "rush-scope".into(),
                 value: "".into(),
@@ -636,7 +649,7 @@ fn with_scope<T>(s: &mut State, src: &str, scope: NodeId, f: impl FnOnce(&State)
     }
     let r = f(s);
     if let (true, Some(e)) = (mark, el) {
-        if let Some(d) = s.doc.element_mut(e) {
+        if let Some(d) = s.doc.element_mut_untracked(e) {
             d.attrs.pop();
         }
     }

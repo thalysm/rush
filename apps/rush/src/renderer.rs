@@ -616,6 +616,9 @@ struct Profile {
     compose: Duration,
     /// Área danificada somada (milhares de px CSS).
     damage_kpx: f64,
+    /// Contadores do JS no começo do segundo (tarefas, timers, quadros de
+    /// animação, layouts síncronos e o tempo deles).
+    js_stats: (u64, u64, u64, u64, f64),
 }
 
 impl Profile {
@@ -630,6 +633,7 @@ impl Profile {
             raster: Duration::ZERO,
             compose: Duration::ZERO,
             damage_kpx: 0.0,
+            js_stats: (0, 0, 0, 0, 0.0),
         }
     }
 }
@@ -879,13 +883,12 @@ impl Renderer {
                 }
             } else {
                 let deadline = Instant::now() + wait;
-                if wait >= Duration::from_millis(2) {
-                    let sleep_for = if wait < Duration::from_millis(20) {
-                        wait - Duration::from_millis(2)
-                    } else {
-                        wait
-                    };
-                    match rx.recv_timeout(sleep_for) {
+                // Dorme o intervalo inteiro: com o timer do sistema em 1 ms
+                // (`enable_high_res_timer`) o quadro sai no máximo ~1 ms
+                // depois. Antes os últimos 2 ms eram girados com
+                // `yield_now`, ~25% de um núcleo a 120 quadros/s.
+                if wait >= Duration::from_millis(1) {
+                    match rx.recv_timeout(wait) {
                         Ok(ev) => batch.push(ev),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -949,10 +952,31 @@ impl Renderer {
                 pr.frame += t1.elapsed();
                 pr.turns += 1;
                 if pr.since.elapsed() >= Duration::from_secs(1) {
+                    let js = self
+                        .page
+                        .as_ref()
+                        .and_then(|p| p.js.as_ref())
+                        .map(|j| {
+                            let s = j.stats();
+                            (
+                                s.tasks,
+                                s.timers_fired,
+                                s.frames,
+                                s.sync_layouts,
+                                s.sync_layout_ms,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let o = pr.js_stats;
                     eprintln!(
-                        "rush --renderer: 1 s: {} voltas · JS {:.0} ms · quadros {:.0} ms ({} enviados; tick {:.0} · raster {:.0} · composição {:.0}; dano {:.0} kpx)",
+                        "rush --renderer: 1 s: {} voltas · JS {:.0} ms (tarefas {} · timers {} · rAF {} · layouts síncronos {} em {:.0} ms) · quadros {:.0} ms ({} enviados; tick {:.0} · raster {:.0} · composição {:.0}; dano {:.0} kpx)",
                         pr.turns,
                         pr.js.as_secs_f64() * 1000.0,
+                        js.0.saturating_sub(o.0),
+                        js.1.saturating_sub(o.1),
+                        js.2.saturating_sub(o.2),
+                        js.3.saturating_sub(o.3),
+                        (js.4 - o.4).max(0.0),
                         pr.frame.as_secs_f64() * 1000.0,
                         self.frame_seq - pr.frames,
                         pr.tick.as_secs_f64() * 1000.0,
@@ -961,6 +985,7 @@ impl Renderer {
                         pr.damage_kpx,
                     );
                     *pr = Profile::new(self.frame_seq);
+                    pr.js_stats = js;
                 }
             }
             if std::mem::take(&mut self.rehover) {
@@ -1654,11 +1679,11 @@ impl Renderer {
                     Some(ch) if !ch.is_empty() || !mutations.is_empty() => {
                         for c in ch {
                             match c {
-                                Change::Attr { node, style } => {
-                                    let name = if style { "style" } else { "class" };
-                                    l.invalidate_attr(&p.page, node, name);
+                                Change::Attr { node, detail, .. } => {
+                                    l.invalidate_change(&p.page, node, detail.as_deref());
                                 }
                                 Change::Subtree(node) => l.invalidate_subtree(&p.page, node),
+                                Change::Children(node) => l.invalidate_children(&p.page, node),
                                 Change::Full => {}
                             }
                         }
@@ -1755,6 +1780,7 @@ impl Renderer {
         let Some(js) = p.js.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
         let live_boxes = p.live.is_some();
+        js.set_frame_interval(self.clock.interval);
         let out = js.pump(
             &mut p.page,
             view,
@@ -1767,7 +1793,21 @@ impl Renderer {
             // Documento mudou: estilos e layout incrementais/do zero, quando couber
             // (`apply_dom_changes`).
             p.dom_dirty = true;
-            p.images_dirty = true;
+            // Imagens novas só podem vir de algo além de um `style` sem
+            // `url(`: uma animação feita em JS (opacidade, transformação a
+            // cada quadro) não refaz a varredura do documento atrás delas.
+            let doc = &p.page.doc;
+            let style_only = !out.mutations.is_empty()
+                && out.mutations.iter().all(|m| match m {
+                    DomMutation::Attr { node, name } if name == "style" => !doc
+                        .element(*node)
+                        .and_then(|e| e.attr("style"))
+                        .is_some_and(|v| v.contains("url(")),
+                    _ => false,
+                });
+            if !style_only {
+                p.images_dirty = true;
+            }
             if !out.mutations.is_empty() {
                 if p.dom_mutations.len() + out.mutations.len() > 512 {
                     p.dom_mutations.clear();
@@ -2675,14 +2715,16 @@ impl Renderer {
         // composta por cima do conteúdo que rola. O deslocamento em-lugar
         // da superfície só é seguro quando o dano de todas essas camadas é
         // perfeito; um único retângulo perdido deixa um "fantasma" do quadro
-        // anterior. Nesses casos repintamos o cartão inteiro: o buffer do
-        // raster continua incremental, só a cópia final passa a ser cheia.
+        // anterior. Nesses casos, quando a página rolou, repintamos o cartão
+        // inteiro: o buffer do raster continua incremental, só a cópia final
+        // passa a ser cheia. Sem rolagem, só o dano é copiado (com as fixas
+        // por cima dele): antes o cartão inteiro era recomposto a cada
+        // quadro de qualquer animação (~2 ms de cópia mais as fixas).
         let has_overlays = self
             .page
             .as_ref()
             .and_then(|p| p.live.as_ref())
             .is_some_and(|l| !l.tree.sticky.is_empty() || !l.tree.fixed.is_empty());
-        self.full |= has_overlays;
         let t_lay = Instant::now();
         self.ensure_layout(now);
         if crate::vstats::on() && self.vstat_pending {
@@ -2749,7 +2791,7 @@ impl Renderer {
         for f in &fixed {
             video_damage.push(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s));
         }
-        let scroll_delta = (!self.full && self.shown_gen == p.generation)
+        let scroll_delta = (!self.full && !has_overlays && self.shown_gen == p.generation)
             .then_some(self.shown_scroll)
             .flatten()
             .map(|old| scroll - old)

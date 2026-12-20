@@ -138,19 +138,67 @@ pub struct Document {
 }
 
 /// Uma mudança do diário do documento.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     /// Atributo de um elemento; `style` = só o atributo `style` (não muda
-    /// quais seletores casam).
-    Attr { node: NodeId, style: bool },
-    /// Filhos ou texto de `node` mudaram.
+    /// quais seletores casam). `detail` diz qual atributo e, em `class` e
+    /// `id`, os valores que entraram ou saíram (`None`: não se sabe, ex.
+    /// [`Document::element_mut`]).
+    Attr {
+        node: NodeId,
+        style: bool,
+        detail: Option<Box<AttrChange>>,
+    },
+    /// A subárvore de `node` é nova ou mudou por inteiro (elemento inserido,
+    /// shadow root anexado): estilo e layout dela do zero.
     Subtree(NodeId),
+    /// A lista de filhos ou o texto de `node` mudou (filho inserido ou
+    /// removido, texto trocado). Os filhos inseridos vêm também como
+    /// [`Change::Subtree`]; os que ficaram só mudam de posição entre os
+    /// irmãos (`:first-child`, `+`, `~`).
+    Children(NodeId),
     /// Mudança sem nó conhecido ([`Document::touch`]): tudo pode ter mudado.
     Full,
 }
 
+/// Qual atributo mudou (para invalidar só quem depende dele).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttrChange {
+    /// Nome do atributo (minúsculas em HTML).
+    pub name: Box<str>,
+    /// `class`: as classes que entraram ou saíram; `id`: o valor antigo e o
+    /// novo. Vazio nos outros atributos.
+    pub tokens: Vec<Box<str>>,
+}
+
+impl AttrChange {
+    /// Detalhe da troca de `name` de `old` para `new`.
+    pub fn new(name: &str, old: Option<&str>, new: Option<&str>) -> AttrChange {
+        let mut tokens: Vec<Box<str>> = Vec::new();
+        if name.eq_ignore_ascii_case("class") {
+            let a: Vec<&str> = old.unwrap_or("").split_ascii_whitespace().collect();
+            let b: Vec<&str> = new.unwrap_or("").split_ascii_whitespace().collect();
+            for t in a.iter().filter(|t| !b.contains(t)) {
+                tokens.push((*t).into());
+            }
+            for t in b.iter().filter(|t| !a.contains(t)) {
+                tokens.push((*t).into());
+            }
+            tokens.sort_unstable();
+            tokens.dedup();
+        } else if name.eq_ignore_ascii_case("id") {
+            tokens.extend(old.filter(|v| !v.is_empty()).map(Into::into));
+            tokens.extend(new.filter(|v| !v.is_empty()).map(Into::into));
+        }
+        AttrChange {
+            name: name.into(),
+            tokens,
+        }
+    }
+}
+
 /// Entradas guardadas no diário; as mais velhas são descartadas em blocos.
-const JOURNAL_MAX: usize = 4096;
+const JOURNAL_MAX: usize = 16384;
 
 impl Node {
     fn new(data: NodeData) -> Node {
@@ -240,6 +288,19 @@ impl Document {
     }
 
     fn log(&mut self, c: Change) {
+        // Mudanças fora do documento não importam a quem lê o diário (estilo
+        // e layout só existem no documento): a subárvore entra inteira
+        // quando for ligada. Um React montando uma página destacada enchia
+        // o diário (e quem lê recalculava tudo).
+        let node = match &c {
+            Change::Attr { node, .. } | Change::Subtree(node) | Change::Children(node) => {
+                Some(*node)
+            }
+            Change::Full => None,
+        };
+        if node.is_some_and(|n| !self.rendered_tree(n)) {
+            return;
+        }
         if self.journal.last() == Some(&c) {
             return;
         }
@@ -290,12 +351,23 @@ impl Document {
         }
     }
 
+    /// Acesso mutável a um elemento sem contar como mutação (marcas
+    /// temporárias desfeitas antes de qualquer leitura de estilo, ex.
+    /// `:scope` do `querySelector`).
+    pub fn element_mut_untracked(&mut self, id: NodeId) -> Option<&mut ElementData> {
+        match &mut self.nodes[id.index()].data {
+            NodeData::Element(e) => Some(e),
+            _ => None,
+        }
+    }
+
     /// Acesso mutável a um elemento (conta como mutação).
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut ElementData> {
         self.epoch += 1;
         self.log(Change::Attr {
             node: id,
             style: false,
+            detail: None,
         });
         match &mut self.nodes[id.index()].data {
             NodeData::Element(e) => Some(e),
@@ -335,7 +407,6 @@ impl Document {
     /// Liga `child` (sem pai) a `parent`, antes de `before` (ou no fim).
     fn link(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
         self.epoch += 1;
-        self.log(Change::Subtree(parent));
         let prev = match before {
             Some(b) => self.nodes[b.index()].prev_sibling,
             None => self.nodes[parent.index()].last_child,
@@ -354,6 +425,10 @@ impl Document {
             Some(b) => self.nodes[b.index()].prev_sibling = Some(child),
             None => self.nodes[parent.index()].last_child = Some(child),
         }
+        self.log(Change::Children(parent));
+        if matches!(self.nodes[child.index()].data, NodeData::Element(_)) {
+            self.log(Change::Subtree(child));
+        }
     }
 
     /// Anexa texto, fundindo com um nó de texto anterior adjacente.
@@ -365,7 +440,7 @@ impl Document {
             if let NodeData::Text(t) = &mut self.nodes[last.index()].data {
                 t.push_str(text);
                 self.epoch += 1;
-                self.log(Change::Subtree(parent));
+                self.log(Change::Children(parent));
                 return;
             }
         }
@@ -392,7 +467,7 @@ impl Document {
             return;
         };
         self.epoch += 1;
-        self.log(Change::Subtree(parent));
+        self.log(Change::Children(parent));
         let (prev, next) = {
             let n = &self.nodes[id.index()];
             (n.prev_sibling, n.next_sibling)
@@ -511,6 +586,22 @@ impl Document {
         cur
     }
 
+    /// Está no documento ou numa shadow root de um host que está (a árvore
+    /// que estilo e layout enxergam).
+    fn rendered_tree(&self, id: NodeId) -> bool {
+        let mut root = self.root_of(id);
+        for _ in 0..32 {
+            if root == NodeId::ROOT {
+                return true;
+            }
+            match self.shadows.iter().find(|(_, &f)| f == root) {
+                Some((&host, _)) => root = self.root_of(host),
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// Está ligado ao documento (`Node.isConnected`).
     pub fn is_connected(&self, id: NodeId) -> bool {
         self.root_of(id) == NodeId::ROOT
@@ -522,22 +613,26 @@ impl Document {
         let NodeData::Element(e) = &mut self.nodes[id.index()].data else {
             return;
         };
-        match e.attrs.iter_mut().find(|a| &*a.name == name) {
+        let old = match e.attrs.iter_mut().find(|a| &*a.name == name) {
             Some(a) => {
                 if &*a.value == value {
                     return;
                 }
-                a.value = value.into();
+                Some(std::mem::replace(&mut a.value, value.into()))
             }
-            None => e.attrs.push(Attr {
-                name: name.into(),
-                value: value.into(),
-            }),
-        }
+            None => {
+                e.attrs.push(Attr {
+                    name: name.into(),
+                    value: value.into(),
+                });
+                None
+            }
+        };
         self.epoch += 1;
         self.log(Change::Attr {
             node: id,
             style: name.eq_ignore_ascii_case("style"),
+            detail: Some(Box::new(AttrChange::new(name, old.as_deref(), Some(value)))),
         });
     }
 
@@ -549,11 +644,12 @@ impl Document {
         let Some(i) = e.attrs.iter().position(|a| &*a.name == name) else {
             return false;
         };
-        e.attrs.remove(i);
+        let old = e.attrs.remove(i).value;
         self.epoch += 1;
         self.log(Change::Attr {
             node: id,
             style: name.eq_ignore_ascii_case("style"),
+            detail: Some(Box::new(AttrChange::new(name, Some(&old), None))),
         });
         true
     }
@@ -567,7 +663,7 @@ impl Document {
                     t.push_str(text);
                     self.epoch += 1;
                     if let Some(p) = self.nodes[id.index()].parent {
-                        self.log(Change::Subtree(p));
+                        self.log(Change::Children(p));
                     }
                 }
             }
@@ -755,18 +851,35 @@ mod tests {
         assert_eq!(
             d.changes_since(pos).unwrap(),
             &[
-                Change::Subtree(body),
-                Change::Attr {
-                    node: p,
-                    style: false
-                },
-                Change::Attr {
-                    node: p,
-                    style: true
-                },
+                Change::Children(body),
                 Change::Subtree(p),
+                Change::Attr {
+                    node: p,
+                    style: false,
+                    detail: Some(Box::new(AttrChange {
+                        name: "class".into(),
+                        tokens: vec!["x".into()],
+                    })),
+                },
+                Change::Attr {
+                    node: p,
+                    style: true,
+                    detail: Some(Box::new(AttrChange {
+                        name: "style".into(),
+                        tokens: Vec::new(),
+                    })),
+                },
+                Change::Children(p),
             ]
         );
+        // Troca de classes: só as que entraram ou saíram.
+        let c = AttrChange::new("class", Some("a b c"), Some("b d"));
+        assert_eq!(
+            c.tokens,
+            vec!["a".into(), "c".into(), "d".into()] as Vec<Box<str>>
+        );
+        let c = AttrChange::new("id", Some("x"), None);
+        assert_eq!(c.tokens, vec!["x".into()] as Vec<Box<str>>);
         // Repetições seguidas viram uma entrada; alternando, o diário enche.
         for i in 0..JOURNAL_MAX {
             let n = if i % 2 == 0 { p } else { body };

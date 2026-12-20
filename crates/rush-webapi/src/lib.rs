@@ -24,8 +24,8 @@
 mod canvas;
 mod computed;
 mod dom;
-mod eme;
 mod embedder;
+mod eme;
 mod geom;
 mod idna;
 mod importmap;
@@ -457,7 +457,7 @@ impl WebRuntime {
             return;
         }
         let now = s.now();
-        if now - s.last_frame < FRAME_MS {
+        if now - s.last_frame < s.frame_ms - 0.5 {
             return;
         }
         self.st_mut().last_frame = now;
@@ -490,7 +490,14 @@ impl WebRuntime {
         });
     }
 
-    /// HÃ¡ `requestAnimationFrame` esperando quadro (ver
+    /// Intervalo mínimo entre quadros de animação (ms): o da taxa de quadros
+    /// escolhida nas configurações (60, 120 ou sem limite). O
+    /// `requestAnimationFrame` não roda mais vezes do que a tela é pintada.
+    pub fn set_frame_interval(&mut self, ms: f64) {
+        self.st_mut().frame_ms = ms.clamp(1.0, 1000.0);
+    }
+
+    /// Há `requestAnimationFrame` esperando quadro (ver
     /// [`WebRuntime::next_wake_time`] para quando).
     pub fn wants_frame(&self) -> bool {
         !self.st().raf.is_empty() || !self.st().idle.is_empty()
@@ -512,7 +519,7 @@ impl WebRuntime {
             .map(|k| k.0 .0 as f64 / 1000.0)
             .reduce(f64::min);
         if !s.raf.is_empty() || !s.idle.is_empty() {
-            let frame = now.max(s.last_frame + FRAME_MS);
+            let frame = now.max(s.last_frame + s.frame_ms - 0.5);
             t = Some(t.map_or(frame, |x| x.min(frame)));
         }
         if s.media

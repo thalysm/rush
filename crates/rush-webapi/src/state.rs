@@ -395,6 +395,9 @@ pub struct Stats {
     pub timers_fired: u64,
     pub frames: u64,
     pub fetches: u32,
+    /// Layouts síncronos pedidos por leituras de geometria (e o tempo deles).
+    pub sync_layouts: u64,
+    pub sync_layout_ms: f64,
 }
 
 /// Caixa de um nó no último layout (px CSS, coordenadas do documento).
@@ -483,6 +486,9 @@ pub(crate) struct State {
     pub skew_ms: f64,
     /// Relógio do último quadro de animação (ms; quadros a ~60 Hz).
     pub last_frame: f64,
+    /// Intervalo mínimo entre quadros de animação (ver
+    /// `WebRuntime::set_frame_interval`).
+    pub frame_ms: f64,
 
     /// Folhas inseridas por JS (por elemento), anexadas às do carregamento.
     pub base_sheets: usize,
@@ -672,6 +678,7 @@ impl State {
             time_origin: Instant::now(),
             skew_ms: 0.0,
             last_frame: f64::NEG_INFINITY,
+            frame_ms: crate::FRAME_MS,
             base_sheets: 0,
             sheet_cache: HashMap::new(),
             sheets_dirty: false,

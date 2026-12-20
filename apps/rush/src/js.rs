@@ -334,6 +334,12 @@ impl PageJs {
         self.web.install_embedder_channel(page, bootstrap)
     }
 
+    /// Intervalo mínimo entre quadros de `requestAnimationFrame` (ms): o
+    /// mesmo do relógio de quadros da janela.
+    pub fn set_frame_interval(&mut self, ms: f64) {
+        self.web.set_frame_interval(ms);
+    }
+
     pub fn take_embedder(&mut self) -> Vec<String> {
         self.web.take_embedder_messages()
     }
@@ -503,6 +509,11 @@ impl PageJs {
     /// Dimensão dos quadros de um `<video>` (o primeiro quadro decodificado).
     pub fn set_video_size(&mut self, id: u32, w: u32, h: u32) {
         self.web.set_video_size(id, w, h);
+    }
+
+    /// Contadores do runtime (tarefas, timers, quadros, layouts síncronos).
+    pub fn stats(&self) -> &rush_webapi::Stats {
+        self.web.stats()
     }
 
     /// Sem tarefas nem rede pendentes (para a captura sem janela).
