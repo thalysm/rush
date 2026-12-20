@@ -40,6 +40,7 @@ impl Session {
                 let _ = t.send((id, ev));
             }
         });
+        crate::sw::init(loader.clone(), iso);
         let host = Host::spawn(iso, loader, sink, js)
             .map_err(|e| format!("não foi possível criar o renderer: {e}"))?;
         Ok(Session {
@@ -64,7 +65,8 @@ impl Session {
 
     /// Busca o documento no navegador e entrega ao renderer.
     fn navigate(&mut self, loader: &AppLoader, nav: u64, url: &str) {
-        let res = host::fetch_document(loader, url);
+        // O mesmo caminho da janela (inclui o Service Worker da navegação).
+        let res = host::fetch_document_or_download(loader, url).map(|n| n.resource);
         self.host.commit(nav, url, res);
     }
 
@@ -88,6 +90,40 @@ impl Session {
                 HostEvent::Msg(m) => m,
                 HostEvent::VideoFrame { .. } | HostEvent::Audio(_) => continue,
             };
+            // Sem janela: serviços da janela respondem com erro honesto; as
+            // permissões seguem a política padrão (sem pedido visual).
+            match &m {
+                ToBrowser::Platform { id, .. } => {
+                    self.host.send(&ToRenderer::PlatformReply {
+                        id: *id,
+                        result: Err("NotSupportedError: indisponível sem janela".into()),
+                    });
+                }
+                ToBrowser::RequestPermission {
+                    id,
+                    kind,
+                    prompt,
+                    gesture,
+                } => {
+                    let (id, send) = (*id, self.host.sender());
+                    let origin = crate::platform::client(self.host.id)
+                        .map_or_else(|| "null".into(), |c| c.origin);
+                    crate::platform::decide(
+                        crate::platform::PermissionRequest {
+                            client: self.host.id,
+                            origin,
+                            kind: *kind,
+                            prompt: *prompt,
+                            gesture: *gesture,
+                            visible: true,
+                        },
+                        Box::new(move |state| {
+                            send(&ToRenderer::PermissionResult { id, state });
+                        }),
+                    );
+                }
+                _ => {}
+            }
             if let ToBrowser::Frame(fr) = &m {
                 let (w, h) = self.size;
                 if self.host.take_frame(fr, &mut self.px, w, h) {

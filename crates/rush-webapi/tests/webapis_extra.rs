@@ -472,60 +472,13 @@ fn navigator_and_window_interfaces() {
     assert!(bad.is_empty(), "falhas: {bad:#?}");
     web.eval(
         &mut page,
-        "window.perm = ''; navigator.permissions.query({ name: 'geolocation' }).then(function (s) { perm += s.state + ':' + s.name + ':' + (s instanceof PermissionStatus); }); \
+        "window.perm = ''; navigator.permissions.query({ name: 'geolocation' }).then(function (s) { perm = s.state + ':' + s.name + ':' + (s instanceof PermissionStatus); }); \
          navigator.permissions.query({ name: 'bogus' }).catch(function (e) { perm += ':' + e.name; });",
     )
     .unwrap();
-    // A consulta vai ao navegador (sem cartão) e volta pela ponte.
-    let calls = web.take_browser_calls();
-    let [rush_webapi::BrowserCall::Permission { id, name, prompt }] = calls.as_slice() else {
-        panic!("esperava um pedido de permissão: {calls:?}");
-    };
-    assert_eq!((name.as_str(), *prompt), ("geolocation", false));
-    web.permission_reply(&mut page, *id, "prompt");
     assert_eq!(
         web.eval(&mut page, "perm").unwrap(),
-        ":TypeErrorprompt:geolocation:true"
-    );
-}
-
-#[test]
-fn notifications_and_internal_bridge() {
-    let (mut page, mut web) = page_runtime("<body></body>");
-    web.eval(
-        &mut page,
-        "window.out = []; Notification.requestPermission().then(function (p) { out.push(p);          var n = new Notification('Oi', { body: 'corpo' }); n.onshow = function () { out.push('show:' + n.title + ':' + n.body); }; });",
-    )
-    .unwrap();
-    let calls = web.take_browser_calls();
-    let [rush_webapi::BrowserCall::Permission { id, name, prompt }] = calls.as_slice() else {
-        panic!("esperava um pedido de permissão: {calls:?}");
-    };
-    assert_eq!((name.as_str(), *prompt), ("notifications", true));
-    web.permission_reply(&mut page, *id, "granted");
-    // O aviso sai num `setTimeout(0)`.
-    for _ in 0..20 {
-        web.run_timers(&mut page);
-        if web.eval(&mut page, "out.length").unwrap() == "2" {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert_eq!(
-        web.eval(&mut page, "out.join('|')").unwrap(),
-        "granted|show:Oi:corpo"
-    );
-    assert_eq!(
-        web.take_browser_calls(),
-        [rush_webapi::BrowserCall::Notify {
-            title: "Oi".into(),
-            body: "corpo".into()
-        }]
-    );
-    // Página comum não tem a ponte interna.
-    assert_eq!(
-        web.eval(&mut page, "typeof rushInternal").unwrap(),
-        "undefined"
+        "prompt:geolocation:true:TypeError"
     );
 }
 

@@ -13,6 +13,10 @@
 //! - [`renderer_stdio`]: no filho, toma stdin/stdout para o IPC e manda a
 //!   saída padrão para o stderr (um `println!` perdido não corrompe o canal).
 //! - [`Memory`]: memória de um processo, para medir.
+//! - [`keep_display_on`], [`toast_show`] e [`MediaControls`]: integração com
+//!   o sistema (Screen Wake Lock, notificações nativas e teclas/sobreposição
+//!   de mídia). No Windows: `SetThreadExecutionState`, toasts e o
+//!   SystemMediaTransportControls; fora dele, indisponíveis.
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -337,10 +341,159 @@ impl WaveOut {
     }
 }
 
+/// Impede a tela de apagar e o sistema de dormir (Screen Wake Lock) enquanto
+/// `on`. No Windows: `SetThreadExecutionState(ES_CONTINUOUS |
+/// ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)` e, ao desligar,
+/// `SetThreadExecutionState(ES_CONTINUOUS)`. Vale para a thread chamadora
+/// (chamar sempre da mesma, a da interface). Devolve `false` se o sistema
+/// recusou (ou fora do Windows).
+pub fn keep_display_on(on: bool) -> bool {
+    imp::keep_display_on(on)
+}
+
+/// Registra a identidade do app para o shell: no Windows, o AppUserModelID
+/// `Rush.Browser` em `HKCU\Software\Classes\AppUserModelId` (nome exibido
+/// "Rush", sem privilégio) e no processo. [`toast_show`] chama sozinha; chamar
+/// cedo, antes de criar a primeira janela, deixa o agrupamento da barra de
+/// tarefas coerente desde o início. Idempotente.
+pub fn register_app_identity() -> Result<(), String> {
+    imp::register_app_identity()
+}
+
+/// Notificação nativa (toast do Windows).
+#[derive(Clone, Debug, Default)]
+pub struct ToastSpec {
+    pub title: String,
+    pub body: String,
+    /// Texto pequeno de atribuição (a origem do site, ex. "exemplo.com").
+    pub attribution: String,
+    /// Ícone em PNG (bytes), opcional: vai para um arquivo temporário e entra
+    /// como `appLogoOverride` (`file:///...`). Sem ícone, sem imagem.
+    pub icon_png: Option<Vec<u8>>,
+    /// Etiqueta (tag) para substituir uma notificação anterior com a mesma
+    /// tag. Vazia: uma por notificação.
+    pub tag: String,
+    /// Sem som.
+    pub silent: bool,
+    /// Fica na tela até o usuário agir (`scenario="reminder"` com o botão de
+    /// fechar do sistema).
+    pub require_interaction: bool,
+}
+
+/// O que aconteceu com um toast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastEvent {
+    Shown,
+    Clicked,
+    /// Fechado pelo usuário, vencido por tempo ou escondido pelo app.
+    Dismissed,
+    Failed,
+}
+
+/// Mostra um toast. `on_event` pode ser chamado de qualquer thread (e já de
+/// dentro desta chamada, com [`ToastEvent::Shown`]). Devolve um id (para
+/// [`toast_close`]) ou o erro, por exemplo notificações desativadas para o
+/// app nas configurações do sistema.
+pub fn toast_show(
+    spec: &ToastSpec,
+    on_event: Box<dyn Fn(ToastEvent) + Send + Sync>,
+) -> Result<u64, String> {
+    imp::toast_show(spec, on_event)
+}
+
+/// Retira o toast da tela e da central de ações. Id desconhecido: nada.
+pub fn toast_close(id: u64) {
+    imp::toast_close(id)
+}
+
+/// Botão dos controles de mídia do sistema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaButton {
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+    FastForward,
+    Rewind,
+}
+
+/// Estado da reprodução mostrado pelo sistema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaPlayback {
+    None,
+    Playing,
+    Paused,
+    Stopped,
+}
+
+/// O que tocar mostra na sobreposição de mídia do sistema.
+#[derive(Clone, Debug, Default)]
+pub struct MediaMetadata {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// Arte (PNG ou JPEG, bytes).
+    pub artwork: Option<Vec<u8>>,
+}
+
+/// Controles de mídia do sistema (SystemMediaTransportControls no Windows):
+/// teclas de mídia e a sobreposição de volume com título, artista e arte.
+/// `Send`: pode ficar na struct da janela. Soltar só desliga o tratador dos
+/// botões; para esconder a sobreposição, [`MediaControls::clear`].
+pub struct MediaControls(imp::MediaControls);
+
+impl MediaControls {
+    /// Liga ao SMTC da janela `hwnd` (de nível superior, deste processo).
+    /// `on_button` é chamado (de qualquer thread) quando o usuário aperta uma
+    /// tecla ou botão de mídia.
+    pub fn for_window(
+        hwnd: isize,
+        on_button: Box<dyn Fn(MediaButton) + Send + Sync>,
+    ) -> Result<MediaControls, String> {
+        imp::MediaControls::for_window(hwnd, on_button).map(MediaControls)
+    }
+
+    /// Quais botões ficam habilitados (`seek`: avançar e voltar). Também
+    /// liga os controles.
+    pub fn set_actions(
+        &self,
+        play: bool,
+        pause: bool,
+        stop: bool,
+        next: bool,
+        previous: bool,
+        seek: bool,
+    ) {
+        self.0.set_actions(play, pause, stop, next, previous, seek)
+    }
+
+    pub fn set_playback(&self, state: MediaPlayback) {
+        self.0.set_playback(state)
+    }
+
+    pub fn set_metadata(&self, meta: &MediaMetadata) {
+        self.0.set_metadata(meta)
+    }
+
+    /// Linha do tempo (segundos), opcional. Duração não finita (ao vivo) ou
+    /// zero: ignorada.
+    pub fn set_timeline(&self, position_s: f64, duration_s: f64) {
+        self.0.set_timeline(position_s, duration_s)
+    }
+
+    /// Esconde e limpa (desabilita os controles e apaga os metadados).
+    pub fn clear(&self) {
+        self.0.clear()
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
+    use super::win::shell::{file_uri, toast_tag, toast_xml, xml_escape};
     use super::win::{build_win32_filter, parse_ofn_buffer};
-    use std::path::PathBuf;
+    use super::*;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn win32_filter_maps_accept_tokens() {
@@ -367,5 +520,179 @@ mod tests {
                 PathBuf::from("C:\\docs\\b.png")
             ]
         );
+    }
+
+    #[test]
+    fn keep_display_on_liga_e_desliga() {
+        assert!(keep_display_on(true));
+        assert!(keep_display_on(false));
+    }
+
+    #[test]
+    fn xml_escapa_texto_do_site() {
+        assert_eq!(
+            xml_escape(r#"a&b <i>"x"</i> 'y'"#),
+            "a&amp;b &lt;i&gt;&quot;x&quot;&lt;/i&gt; &apos;y&apos;"
+        );
+        // Controles inválidos em XML 1.0 viram espaço; quebras de linha ficam.
+        assert_eq!(xml_escape("a\u{1}b\nc"), "a b\nc");
+    }
+
+    #[test]
+    fn toast_xml_monta_o_documento() {
+        let spec = ToastSpec {
+            title: "Oi <script>".into(),
+            body: "A & B".into(),
+            attribution: "exemplo.com".into(),
+            silent: true,
+            ..Default::default()
+        };
+        let x = toast_xml(&spec, Some("file:///C:/t/a%20b.png"));
+        assert!(x.starts_with("<toast><visual><binding template=\"ToastGeneric\">"));
+        assert!(x.contains("<text>Oi &lt;script&gt;</text><text>A &amp; B</text>"));
+        assert!(x.contains("<text placement=\"attribution\">exemplo.com</text>"));
+        assert!(x.contains("placement=\"appLogoOverride\" src=\"file:///C:/t/a%20b.png\""));
+        assert!(x.contains("<audio silent=\"true\"/>"));
+        assert!(!x.contains("scenario"));
+        assert!(x.ends_with("</toast>"));
+
+        let x = toast_xml(
+            &ToastSpec {
+                title: "t".into(),
+                require_interaction: true,
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(x.starts_with("<toast scenario=\"reminder\">"));
+        assert!(x.contains("activationType=\"system\" arguments=\"dismiss\""));
+        assert!(!x.contains("<image"));
+        assert!(!x.contains("<audio"));
+        assert!(!x.contains("attribution"));
+    }
+
+    #[test]
+    fn toast_xml_e_aceito_pelo_windows() {
+        let spec = ToastSpec {
+            title: "Título & <coisas>".into(),
+            body: "corpo \"aspas\" 'simples'".into(),
+            attribution: "exemplo.com".into(),
+            require_interaction: true,
+            silent: true,
+            ..Default::default()
+        };
+        let xml = toast_xml(
+            &spec,
+            Some(&file_uri(Path::new(r"C:\pasta com espaço\í.png"))),
+        );
+        let doc = windows::Data::Xml::Dom::XmlDocument::new().unwrap();
+        doc.LoadXml(&windows::core::HSTRING::from(xml.as_str()))
+            .unwrap();
+    }
+
+    #[test]
+    fn uri_de_arquivo_e_etiquetas() {
+        assert_eq!(
+            file_uri(Path::new(r"C:\Users\a b\x#.png")),
+            "file:///C:/Users/a%20b/x%23.png"
+        );
+        assert_eq!(toast_tag("", 7), "rush-7");
+        assert_eq!(toast_tag("chat", 7), "chat");
+        let long = "x".repeat(100);
+        let t = toast_tag(&long, 1);
+        assert!(t.len() <= 64);
+        assert_eq!(t, toast_tag(&long, 2));
+    }
+
+    /// Janela oculta de teste (classe "STATIC", sem `WS_VISIBLE`).
+    fn hidden_window() -> isize {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_OVERLAPPEDWINDOW};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "rush-sys teste\0".encode_utf16().collect();
+        // SAFETY: classe do sistema e textos terminados em nulo; sem pai, menu
+        // nem parâmetro.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "CreateWindowExW falhou");
+        hwnd as isize
+    }
+
+    #[test]
+    fn media_controls_em_janela_oculta() {
+        fn assert_send<T: Send>() {}
+        assert_send::<MediaControls>();
+
+        let hwnd = hidden_window();
+        let mc = MediaControls::for_window(hwnd, Box::new(|_| {})).expect("SMTC");
+        mc.set_actions(true, true, true, false, false, true);
+        mc.set_metadata(&MediaMetadata {
+            title: "Faixa".into(),
+            artist: "Artista".into(),
+            album: "Álbum".into(),
+            // Arte que não é imagem: tem de ser ignorada sem pânico.
+            artwork: Some(vec![1, 2, 3]),
+        });
+        mc.set_playback(MediaPlayback::Playing);
+        mc.set_timeline(12.5, 200.0);
+        mc.set_timeline(1.0, f64::INFINITY);
+        mc.set_playback(MediaPlayback::Paused);
+        mc.clear();
+        drop(mc);
+        // SAFETY: a janela foi criada por esta thread e não é mais usada.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd as _) };
+    }
+
+    #[test]
+    fn media_controls_recusa_janela_nula() {
+        assert!(MediaControls::for_window(0, Box::new(|_| {})).is_err());
+    }
+
+    /// Mostra um toast de verdade: rodar à mão com
+    /// `cargo test -p rush-sys toast_manual -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "mostra uma notificação real na tela"]
+    fn toast_manual() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let id = toast_show(
+            &ToastSpec {
+                title: "Rush".into(),
+                body: "Notificação de teste do rush-sys".into(),
+                attribution: "rush-sys".into(),
+                tag: "teste".into(),
+                ..Default::default()
+            },
+            Box::new(move |e| {
+                eprintln!("evento: {e:?}");
+                let _ = tx.lock().unwrap().send(e);
+            }),
+        )
+        .expect("toast_show");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(ToastEvent::Shown)
+        );
+        // Dá tempo de ver (e clicar) antes de tirar.
+        let fim = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while let Ok(e) = rx.recv_timeout(fim.saturating_duration_since(std::time::Instant::now()))
+        {
+            assert_ne!(e, ToastEvent::Failed);
+        }
+        toast_close(id);
     }
 }

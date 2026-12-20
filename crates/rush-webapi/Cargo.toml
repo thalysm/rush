@@ -24,4 +24,5 @@ rush-wasm.workspace = true
 
 [dev-dependencies]
 rush-cdm.workspace = true
+rush-storage.workspace = true
 rush-wat = { path = "../rush-wat" }

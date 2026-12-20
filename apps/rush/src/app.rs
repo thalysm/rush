@@ -70,6 +70,27 @@ pub enum UserEvent {
     },
     /// Resposta atrasada (diálogo do sistema) para uma página interna.
     PrivilegedReply { tab: TabId, text: String },
+    /// Clique numa notificação: traz a aba do host (renderer) para a frente.
+    FocusHost(u64),
+}
+
+/// Tela cheia da janela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullscreenMode {
+    /// Pedida pela página (`requestFullscreen`) do host: sai com `Esc`,
+    /// troca de aba ou navegação.
+    Page(u64),
+    /// `F11`: a interface some, a página continua igual.
+    Browser,
+}
+
+/// HWND da janela (controles de mídia do sistema).
+fn window_hwnd(w: &Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
 }
 
 const MAX_CLOSED_TABS: usize = 16;
@@ -276,6 +297,10 @@ struct Win {
 pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     sink: host::Sink,
+    /// Notificações, área de transferência, Wake Lock, Media Session.
+    platform_ui: crate::platform_ui::PlatformUi,
+    /// Janela em tela cheia (página ou `F11`).
+    fullscreen: Option<FullscreenMode>,
     loader: Arc<AppLoader>,
     iso: Isolation,
     js: bool,
@@ -375,10 +400,25 @@ impl App {
         let loader = Arc::new(loader);
         Self::install_notices(&proxy, loader.clone());
         let cfg = app_settings::Prefs::load(&fonts);
+        // O cartão de permissão responde aos pedidos da plataforma.
+        crate::permissions::install_prompt_hook();
+        // Identidade do app no Windows (toasts com nome e ícone do Rush).
+        if let Err(e) = rush_sys::register_app_identity() {
+            eprintln!("rush: identidade do app para notificações: {e}");
+        }
+        crate::sw::init(loader.clone(), iso);
+        let fp = Mutex::new(proxy.clone());
+        let focus: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |host| {
+            if let Ok(p) = fp.lock() {
+                let _ = p.send_event(UserEvent::FocusHost(host));
+            }
+        });
         Self {
             cfg,
             proxy,
             sink,
+            platform_ui: crate::platform_ui::PlatformUi::new(loader.clone(), focus),
+            fullscreen: None,
             loader,
             js: crate::js::enabled(iso.isolated()),
             iso,
@@ -447,16 +487,75 @@ impl App {
 
     fn geom(&self) -> Geom {
         let (w, h) = self.logical_size();
+        self.geom_for(w, h)
+    }
+
+    /// Em tela cheia a barra lateral, as bordas e os cantos arredondados
+    /// somem: o cartão da página ocupa a janela inteira (com a barra à
+    /// direita ou à esquerda, e qualquer métrica das configurações).
+    fn geom_for(&self, w: f32, h: f32) -> Geom {
         let mut g = Geom::new(
             w,
             h,
             self.tabs.len(),
             self.compact,
-            self.peek,
+            self.peek && self.fullscreen.is_none(),
             &self.cfg.metrics,
         );
         self.layout_tabs(&mut g);
+        if self.fullscreen.is_some() {
+            g.panel = None;
+            g.card = Rect::new(0.0, 0.0, w.max(1.0), h.max(1.0));
+            g.m.card_radius = 0.0;
+        }
         g
+    }
+
+    /// Entra ou sai da tela cheia da janela.
+    fn set_fullscreen(&mut self, mode: Option<FullscreenMode>) {
+        let was = self.fullscreen;
+        if was == mode {
+            return;
+        }
+        self.fullscreen = mode;
+        self.peek = false;
+        self.ctx_menu = None;
+        // O cartão não desliza para a tela cheia (nem volta deslizando): a
+        // janela muda de tamanho de uma vez.
+        let g = self.geom();
+        self.ui_anim.snap_slide(&g);
+        if let Some(w) = &self.win {
+            w.window
+                .set_fullscreen(mode.map(|_| winit::window::Fullscreen::Borderless(None)));
+        }
+        // A página saiu da tela cheia por fora (Esc, F11, troca de aba).
+        if let Some(FullscreenMode::Page(hid)) = was {
+            if mode != was {
+                if let Some(h) = self.tab_of_host(hid).and_then(|t| self.host_of_tab(t)) {
+                    h.send(&ToRenderer::FullscreenChanged(false));
+                }
+            }
+        }
+        self.page_valid = false;
+        self.redraw();
+    }
+
+    /// Ação "Tela cheia" (`F11` por padrão): liga a do navegador ou sai de
+    /// qualquer uma (inclusive a pedida pela página).
+    fn toggle_fullscreen(&mut self) {
+        let next = match self.fullscreen {
+            None => Some(FullscreenMode::Browser),
+            Some(_) => None,
+        };
+        self.set_fullscreen(next);
+    }
+
+    fn host_of_tab(&self, id: TabId) -> Option<&Host> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.content.as_ref())
+            .and_then(|c| c.host.as_ref())
     }
 
     /// A interface mudou: recompõe a janela inteira no próximo quadro.
@@ -557,6 +656,7 @@ impl App {
                 h.resize(view, size);
             } else if c.shown {
                 h.hide();
+                self.platform_ui.host_hidden(h.id);
                 c.shown = false;
             }
         }
@@ -863,7 +963,9 @@ impl App {
         self.cfg.mark_session();
         self.x.popups.remove(&id);
         self.x.cert_errors.remove(&id);
-        crate::permissions::lock().dismiss_tab(id, None);
+        if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+            crate::permissions::lock().dismiss_host(hid, None);
+        }
         if self.tabs.visible_indices() == [index] {
             // Como no Zen: fechar a última aba não fecha o navegador,
             // abre uma aba nova no lugar.
@@ -887,6 +989,16 @@ impl App {
     }
 
     fn after_switch(&mut self) {
+        // A tela cheia da página fica com a aba que pediu.
+        if let Some(FullscreenMode::Page(hid)) = self.fullscreen {
+            let still = !self.tabs.is_empty()
+                && self
+                    .host_of_tab(self.tabs.active().id)
+                    .is_some_and(|h| h.id == hid);
+            if !still {
+                self.set_fullscreen(None);
+            }
+        }
         // Os pixels guardados eram da aba anterior.
         self.page_valid = false;
         self.hover_link = None;
@@ -1008,6 +1120,10 @@ impl App {
                 eprintln!("rush: {reason}");
                 #[cfg(windows)]
                 crate::overlay::unregister_host(hid);
+                self.platform_ui.host_gone(hid);
+                if self.fullscreen == Some(FullscreenMode::Page(hid)) {
+                    self.set_fullscreen(None);
+                }
                 if let Some(tab) = self.tabs.get_mut(id) {
                     tab.loading = false;
                     if let Some(c) = tab.content.as_mut() {
@@ -1138,6 +1254,11 @@ impl App {
                 self.request_frame();
             }
             ToBrowser::Committed { nav, url, title } => {
+                if let Some(FullscreenMode::Page(hid)) = self.fullscreen {
+                    if self.host_of_tab(id).is_some_and(|h| h.id == hid) {
+                        self.set_fullscreen(None);
+                    }
+                }
                 let resolved_title = {
                     let Some(tab) = self.tabs.get_mut(id) else {
                         return;
@@ -1177,6 +1298,9 @@ impl App {
                 self.redraw();
             }
             ToBrowser::Url(u) => {
+                if let Some(h) = self.host_of_tab(id) {
+                    crate::platform::set_url(h.id, &u);
+                }
                 if let Some(tab) = self.tabs.get_mut(id) {
                     if rush_engine::same_origin(&u, tab.url()) {
                         tab.history.replace(&u);
@@ -1189,6 +1313,9 @@ impl App {
                 }
             }
             ToBrowser::HistoryPush(u) => {
+                if let Some(h) = self.host_of_tab(id) {
+                    crate::platform::set_url(h.id, &u);
+                }
                 if let Some(tab) = self.tabs.get_mut(id) {
                     if rush_engine::same_origin(&u, tab.url()) {
                         tab.history.push(&u);
@@ -1391,21 +1518,53 @@ impl App {
             | ToBrowser::MediaCommand { .. }
             | ToBrowser::Cdm(_) => {}
             ToBrowser::Privileged(text) => self.on_privileged(id, text),
-            ToBrowser::PermissionRequest {
-                id: req,
+            ToBrowser::Fullscreen(on) => {
+                let hid = self.host_of_tab(id).map(|h| h.id);
+                // Tela cheia bloqueada para o site (painel do cadeado).
+                let allowed = !on || self.fullscreen_allowed(id);
+                if let (true, true, Some(hid)) = (active, allowed, hid) {
+                    let page_fs = matches!(self.fullscreen, Some(FullscreenMode::Page(_)));
+                    if on {
+                        self.set_fullscreen(Some(FullscreenMode::Page(hid)));
+                    } else if page_fs {
+                        self.set_fullscreen(None);
+                    }
+                } else if let Some(h) = self.host_of_tab(id) {
+                    // Aba em segundo plano não vai para tela cheia.
+                    h.send(&ToRenderer::FullscreenChanged(false));
+                }
+            }
+            ToBrowser::Platform {
+                id: rid,
+                method,
+                args,
+            } => {
+                let hwnd = self.win.as_ref().and_then(|w| window_hwnd(&w.window));
+                let visible = active && !self.hidden;
+                if let Some(h) = self.host_of_tab(id) {
+                    let caller = crate::platform_ui::Caller {
+                        host: h.id,
+                        visible,
+                        send: h.sender(),
+                    };
+                    self.platform_ui.call(&caller, hwnd, rid, &method, args);
+                }
+            }
+            ToBrowser::RequestPermission {
+                id: rid,
                 kind,
                 prompt,
+                gesture,
             } => {
-                self.on_permission_request(id, req, &kind, prompt);
-            }
-            ToBrowser::WebNotification { title, body } => self.on_web_notification(id, title, body),
-            ToBrowser::Fullscreen(on) => {
-                if active && (!on || self.fullscreen_allowed(id)) {
-                    if let Some(w) = &self.win {
-                        w.window.set_fullscreen(
-                            on.then_some(winit::window::Fullscreen::Borderless(None)),
-                        );
-                    }
+                let visible = active && !self.hidden;
+                if let Some(h) = self.host_of_tab(id) {
+                    let caller = crate::platform_ui::Caller {
+                        host: h.id,
+                        visible,
+                        send: h.sender(),
+                    };
+                    self.platform_ui
+                        .permission(&caller, rid, kind, prompt, gesture);
                 }
             }
         }
@@ -1812,7 +1971,7 @@ impl App {
             }
         }
         let mut changed = false;
-        if self.compact {
+        if self.compact && self.fullscreen.is_none() {
             let w = self.logical_size().0;
             let peek = self.cfg.metrics.peek_zone(x, w, self.peek);
             if peek != self.peek {
@@ -2104,6 +2263,11 @@ impl App {
         }
         // Atalhos fixos.
         match &ev.logical_key {
+            // Esc sai da tela cheia (da página ou do F11) antes de fechar
+            // menu, busca ou parar o carregamento; a página não o recebe.
+            Key::Named(NamedKey::Escape) if self.fullscreen.is_some() => {
+                return self.set_fullscreen(None);
+            }
             Key::Named(NamedKey::F3) if self.find_open => {
                 self.send_find(!shift, true);
                 return;
@@ -2201,15 +2365,7 @@ impl App {
             self.full = true;
         }
         let s = self.scale;
-        let mut g = Geom::new(
-            fw as f32 / s,
-            fh as f32 / s,
-            self.tabs.len(),
-            self.compact,
-            self.peek,
-            &self.cfg.metrics,
-        );
-        self.layout_tabs(&mut g);
+        let g = self.geom_for(fw as f32 / s, fh as f32 / s);
         let card = card_px(g.card, s);
         let size = (card.w.max(1.0) as u32, card.h.max(1.0) as u32);
         if size != self.page_size {
@@ -2327,15 +2483,7 @@ impl App {
         let (fw, fh) = self.frame_size;
         let s = self.scale;
         let (lw, lh) = (fw as f32 / s, fh as f32 / s);
-        let mut final_g = Geom::new(
-            lw,
-            lh,
-            self.tabs.len(),
-            self.compact,
-            self.peek,
-            &self.cfg.metrics,
-        );
-        self.layout_tabs(&mut final_g);
+        let final_g = self.geom_for(lw, lh);
         // Transição do modo compacto: o cartão desliza até a posição final.
         let mut g = final_g.clone();
         g.card = g
@@ -2392,8 +2540,10 @@ impl App {
         };
         self.paint_card(&mut p, &g, phys, clip, region.is_none());
         let side = self
-            .ui_anim
-            .sidebar_geom(&final_g, lw, lh, self.compact)
+            .fullscreen
+            .is_none()
+            .then(|| self.ui_anim.sidebar_geom(&final_g, lw, lh, self.compact))
+            .flatten()
             .map(|(mut sg, floating)| {
                 self.layout_tabs(&mut sg);
                 (sg, floating)
@@ -2908,6 +3058,19 @@ impl ApplicationHandler<UserEvent> for App {
             } => self.on_fetched(tab, seq, url, result),
             UserEvent::Notice(n) => self.on_notice(n),
             UserEvent::Host { id, ev } => self.on_host(id, ev),
+            UserEvent::FocusHost(host) => {
+                if let Some(tab) = self.tab_of_host(host) {
+                    let pos = self.tabs.iter().position(|t| t.id == tab);
+                    if let Some(i) = pos {
+                        self.tabs.activate(i);
+                        self.after_switch();
+                    }
+                }
+                if let Some(w) = &self.win {
+                    w.window.set_minimized(false);
+                    w.window.focus_window();
+                }
+            }
             UserEvent::FilePicked { tab, id, files } => {
                 if let Some(h) = self
                     .tabs
@@ -3066,14 +3229,9 @@ impl App {
         };
         let s = self.scale;
         let (fw, fh) = self.frame_size;
-        let mut g = Geom::new(
-            fw as f32 / s,
-            fh as f32 / s,
-            self.tabs.len(),
-            self.compact,
-            self.peek,
-            &self.cfg.metrics,
-        );
+        // Mesma geometria de `compose`: em tela cheia o vídeo protegido
+        // acompanha o cartão, que ocupa a janela inteira.
+        let mut g = self.geom_for(fw as f32 / s, fh as f32 / s);
         // Mesmo deslocamento do cartão que `compose` usa no modo compacto.
         g.card = g
             .card
@@ -3117,6 +3275,10 @@ impl App {
             occluders: &occluders,
         };
         self.protected.sync(hwnd, active, !self.hidden, &boxes, &window);
+        // Vídeo protegido tocando na aba da frente mantém a tela acesa,
+        // como o Wake Lock (o caminho comum passa pela página).
+        let playing = active.filter(|&h| !self.hidden && crate::overlay::is_playing(h));
+        self.platform_ui.set_video_wake(playing);
     }
 }
 

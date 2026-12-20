@@ -12,9 +12,57 @@ use std::time::{Duration, Instant};
 
 use rush_engine::{Live, Page, ResourceLoader, TextMeasurer};
 use rush_webapi::{
-    BoxRect, BrowserCall, Button, DomMutation, MediaCmd, Modifiers, NavRequest, Options,
-    PickedFileData, WebRuntime,
+    BoxRect, Button, DomMutation, MediaCmd, Modifiers, NavRequest, Options, PickedFileData,
+    WebRuntime,
 };
+
+/// Documento da captura sem janela, para o serviço de plataforma.
+const SHOT_CLIENT: u64 = u64::MAX - 1;
+
+/// Porta de plataforma da captura sem janela (`--shot --js`): o
+/// armazenamento do perfil e a política de permissões, direto. Sem janela
+/// não há área de transferência, notificações nem Service Worker.
+struct ShotPort {
+    client: u64,
+}
+
+impl rush_webapi::PlatformPort for ShotPort {
+    fn call(&self, method: &str, args: rush_ipc::PVal, reply: rush_webapi::PlatformReply) {
+        use crate::platform::Route;
+        match crate::platform::route_of(method) {
+            Route::Storage => crate::platform::service().call(self.client, method, args, reply),
+            _ if method == "storage.persist" => reply(Ok(false.into())),
+            _ if method == "wakelock.set" || method == "media.session" => {
+                reply(Ok(rush_ipc::PVal::Null))
+            }
+            _ => reply(Err(
+                "NotSupportedError: indisponível na captura sem janela".into()
+            )),
+        }
+    }
+
+    fn permission(
+        &self,
+        kind: rush_ipc::PermissionKind,
+        prompt: bool,
+        gesture: bool,
+        reply: Box<dyn FnOnce(rush_ipc::PermissionState) + Send>,
+    ) {
+        let origin =
+            crate::platform::client(self.client).map_or_else(|| "null".into(), |c| c.origin);
+        crate::platform::decide(
+            crate::platform::PermissionRequest {
+                client: self.client,
+                origin,
+                kind,
+                prompt,
+                gesture,
+                visible: true,
+            },
+            reply,
+        );
+    }
+}
 
 /// Escolha explícita por ambiente: `RUSH_JS=1`/`true` liga, `RUSH_JS=0`/
 /// `false` desliga, ausente fica com o padrão do modo.
@@ -97,14 +145,32 @@ pub fn run_for_shot(
 ) -> String {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(opts.budget_ms);
+    let port = Arc::new(ShotPort {
+        client: SHOT_CLIENT,
+    });
     let mut web = WebRuntime::new(
         page,
         loader,
         Options {
             viewport: (w, h),
             log: Some(Box::new(|m| eprintln!("{m}"))),
+            platform: Some(port as Arc<dyn rush_webapi::PlatformPort>),
             ..Options::default()
         },
+    );
+    // Armazenamento e permissões do perfil, direto (sem renderer).
+    let inbox = web.platform_inbox();
+    crate::platform::attach(
+        SHOT_CLIENT,
+        &page.url,
+        Arc::new(move |m: &rush_ipc::ToRenderer| {
+            if let rush_ipc::ToRenderer::PlatformEvent { name, data } = m {
+                inbox.push_event(name, data.clone());
+            }
+            true
+        }),
+        None,
+        false,
     );
     run_init_hook(&mut web, page);
     let mut bridge = crate::privileged::ShotBridge::install(&mut web, page);
@@ -267,8 +333,6 @@ pub struct Pumped {
     pub file_picks: Vec<(u32, String, bool)>,
     /// Comandos de mídia para o processo do navegador.
     pub media_commands: Vec<(u32, MediaCmd)>,
-    /// Pedidos ao navegador (permissões, notificações).
-    pub browser_calls: Vec<BrowserCall>,
     /// Mensagens das páginas internas ao navegador (`rushSettings`).
     pub embedder: Vec<String>,
 }
@@ -293,6 +357,7 @@ impl PageJs {
         viewport: (f32, f32),
         local_storage: Vec<(String, String)>,
         waker: Arc<dyn Fn() + Send + Sync>,
+        platform: Option<Arc<dyn rush_webapi::PlatformPort>>,
     ) -> PageJs {
         let mut web = WebRuntime::new(
             page,
@@ -301,6 +366,7 @@ impl PageJs {
                 viewport,
                 local_storage,
                 log: Some(Box::new(|m| eprintln!("{m}"))),
+                platform,
                 ..Options::default()
             },
         );
@@ -320,6 +386,21 @@ impl PageJs {
     pub fn dispose_media(&mut self) -> Vec<(u32, MediaCmd)> {
         self.web.dispose_all_media();
         self.web.take_media_commands()
+    }
+
+    /// Caixa de entrada da porta de plataforma deste documento.
+    pub fn platform_inbox(&self) -> Arc<rush_webapi::Inbox> {
+        self.web.platform_inbox()
+    }
+
+    /// A aba foi para o segundo plano ou voltou (Page Visibility).
+    pub fn set_visible(&mut self, page: &mut Page, visible: bool) {
+        self.web.set_visible(page, visible);
+    }
+
+    /// A janela saiu da tela cheia por fora da página (`Esc`, `F11`).
+    pub fn fullscreen_changed(&mut self, page: &mut Page, on: bool) {
+        self.web.fullscreen_changed(page, on);
     }
 
     pub fn take_fullscreen_request(&mut self) -> Option<bool> {
@@ -390,7 +471,6 @@ impl PageJs {
         out.post_messages = web.take_post_messages();
         out.file_picks = web.take_file_picks();
         out.media_commands = web.take_media_commands();
-        out.browser_calls = web.take_browser_calls();
         out.embedder = web.take_embedder_messages();
         out.url = web.take_url_change();
         if let Some((_, y)) = web.take_scroll_request() {
@@ -456,16 +536,6 @@ impl PageJs {
     ) {
         self.web
             .dispatch_post_message(page, data, origin, source_is_opener);
-    }
-
-    /// Resposta do navegador a um pedido da página.
-    pub fn browser_reply(&mut self, page: &mut Page, id: u32, ok: bool, json: &str) {
-        self.web.browser_reply(page, id, ok, json);
-    }
-
-    /// Estado de uma permissão pedida pela página.
-    pub fn permission_reply(&mut self, page: &mut Page, id: u32, state: &str) {
-        self.web.permission_reply(page, id, state);
     }
 
     /// Aplica os arquivos selecionados no seletor nativo para `<input type="file">`.

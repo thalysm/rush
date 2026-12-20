@@ -296,6 +296,33 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
                 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
             ],
         },
+        ToRenderer::PlatformReply {
+            id: 3,
+            result: Ok(PVal::list([
+                PVal::Null,
+                true.into(),
+                2.5.into(),
+                "db".into(),
+                vec![1u8, 2, 3].into(),
+            ])),
+        },
+        ToRenderer::PlatformReply {
+            id: 4,
+            result: Err("QuotaExceededError".into()),
+        },
+        ToRenderer::PlatformEvent {
+            name: "idb.versionchange".into(),
+            data: PVal::list([1.0.into(), PVal::Null]),
+        },
+        ToRenderer::FullscreenChanged(false),
+        ToRenderer::PermissionResult {
+            id: 9,
+            state: PermissionState::Denied,
+        },
+        ToRenderer::StartServiceWorker {
+            url: "https://a.test/sw.js".into(),
+            script: b"self.onfetch = null;".to_vec(),
+        },
     ]
 }
 
@@ -545,15 +572,6 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             url: "https://popup.com/".into(),
             disposition: Disposition::Popup,
         },
-        ToBrowser::PermissionRequest {
-            id: 3,
-            kind: "notifications".into(),
-            prompt: true,
-        },
-        ToBrowser::WebNotification {
-            title: "Oi".into(),
-            body: "Nova mensagem".into(),
-        },
         ToBrowser::Reload,
         ToBrowser::Pong(77),
         ToBrowser::Stats(PageStats {
@@ -635,6 +653,17 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             accept: ".png,image/*".into(),
             multiple: true,
         },
+        ToBrowser::Platform {
+            id: 5,
+            method: "idb.open".into(),
+            args: PVal::list(["db".into(), 2.0.into()]),
+        },
+        ToBrowser::RequestPermission {
+            id: 6,
+            kind: PermissionKind::Notifications,
+            prompt: true,
+            gesture: false,
+        },
     ]
 }
 
@@ -647,6 +676,25 @@ fn every_message_round_trips() {
     for m in to_browser_samples() {
         let f = m.encode();
         assert_eq!(ToBrowser::decode(body(&f)).as_ref(), Ok(&m), "{m:?}");
+    }
+}
+
+/// Cada tag é de uma variante só (frentes diferentes já escolheram a mesma
+/// tag; o fio decodificaria a mensagem errada sem acusar).
+#[test]
+fn tags_are_unique_per_variant() {
+    use std::collections::HashMap;
+    let mut seen: HashMap<u8, std::mem::Discriminant<ToRenderer>> = HashMap::new();
+    for m in to_renderer_samples() {
+        let tag = body(&m.encode())[0];
+        let d = std::mem::discriminant(&m);
+        assert_eq!(*seen.entry(tag).or_insert(d), d, "ToRenderer: tag {tag} repetida ({m:?})");
+    }
+    let mut seen: HashMap<u8, std::mem::Discriminant<ToBrowser>> = HashMap::new();
+    for m in to_browser_samples() {
+        let tag = body(&m.encode())[0];
+        let d = std::mem::discriminant(&m);
+        assert_eq!(*seen.entry(tag).or_insert(d), d, "ToBrowser: tag {tag} repetida ({m:?})");
     }
 }
 
@@ -1004,33 +1052,6 @@ fn favicon_rejects_invalid_dimensions_or_length() {
     }
     .encode();
     assert!(ToBrowser::decode(body(&mismatch)).is_err());
-}
-
-#[test]
-fn browser_reply_and_permission_messages_roundtrip() {
-    for m in [
-        ToRenderer::BrowserReply {
-            id: 1,
-            ok: true,
-            json: "[1,2,3]".into(),
-        },
-        ToRenderer::PermissionResult {
-            id: 2,
-            state: PermissionState::Denied,
-        },
-        ToRenderer::PermissionResult {
-            id: 3,
-            state: PermissionState::Prompt,
-        },
-    ] {
-        assert_eq!(ToRenderer::decode(body(&m.encode())).unwrap(), m);
-    }
-    let req = ToBrowser::PermissionRequest {
-        id: 4,
-        kind: "notifications".into(),
-        prompt: true,
-    };
-    assert_eq!(ToBrowser::decode(body(&req.encode())).unwrap(), req);
 }
 
 #[test]

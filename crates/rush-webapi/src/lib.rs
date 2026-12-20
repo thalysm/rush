@@ -33,6 +33,7 @@ mod mo;
 mod modules;
 mod mse;
 mod net;
+mod platform;
 mod scripts;
 mod sheets;
 mod state;
@@ -53,11 +54,12 @@ use rush_js::embed as E;
 use rush_js::{ConsoleLevel, JsError, Runtime, Value};
 use rush_style::{Position, StyleContext};
 
+pub use platform::{Inbox, PlatformPort, PlatformReply};
+pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
 pub use rush_js::perf as js_perf;
 pub use state::{
-    BoxRect, BrowserCall, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest,
-    PickedFileData, Stats,
+    BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats,
 };
 
 use state::{with, Purpose, State, Target, Task};
@@ -72,6 +74,12 @@ const SOCKETS: &str = include_str!("sockets.js");
 const CANVAS: &str = include_str!("canvas.js");
 const XPATH: &str = include_str!("xpath.js");
 const EME: &str = include_str!("eme.js");
+/// Serviços de plataforma (platform.js) e as partes dele: IndexedDB, Cache
+/// API e Service Worker (colados nas marcas `@plataforma:...@`).
+const PLATFORM: &str = include_str!("platform.js");
+const IDB: &str = include_str!("idb.js");
+const CACHES: &str = include_str!("caches.js");
+const SW: &str = include_str!("sw.js");
 
 /// O prelÃºdio completo (com Streams/Blob e EventSource/WebSocket colados
 /// nas marcas `@rede:...@`), montado uma vez.
@@ -79,7 +87,16 @@ fn prelude_source() -> &'static str {
     static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SRC.get_or_init(|| {
         let mut out = String::with_capacity(
-            PRELUDE.len() + STREAMS.len() + SOCKETS.len() + CANVAS.len() + XPATH.len() + EME.len(),
+            PRELUDE.len()
+                + STREAMS.len()
+                + SOCKETS.len()
+                + CANVAS.len()
+                + XPATH.len()
+                + EME.len()
+                + PLATFORM.len()
+                + IDB.len()
+                + CACHES.len()
+                + SW.len(),
         );
         for line in PRELUDE.split_inclusive('\n') {
             if line.trim_start().starts_with("// @rede:fluxos@") {
@@ -92,6 +109,15 @@ fn prelude_source() -> &'static str {
                 out.push_str(XPATH);
             } else if line.trim_start().starts_with("// @midia:eme@") {
                 out.push_str(EME);
+            } else if line.trim_start().starts_with("// @plataforma@") {
+                for l in PLATFORM.split_inclusive('\n') {
+                    match l.trim() {
+                        "// @plataforma:idb@" => out.push_str(IDB),
+                        "// @plataforma:caches@" => out.push_str(CACHES),
+                        "// @plataforma:sw@" => out.push_str(SW),
+                        _ => out.push_str(l),
+                    }
+                }
             } else {
                 out.push_str(line);
             }
@@ -114,6 +140,11 @@ pub struct Options {
     pub cookies: Vec<(String, String)>,
     /// Destino do log (console, erros). Sem isto, vai para o stderr.
     pub log: Option<LogFn>,
+    /// Serviços de plataforma (IndexedDB, Cache API, permissões...). Sem
+    /// porta, essas APIs não existem na página.
+    pub platform: Option<Arc<dyn PlatformPort>>,
+    /// O documento é o escopo global de um Service Worker (sw.js).
+    pub service_worker: bool,
 }
 
 impl Default for Options {
@@ -124,6 +155,8 @@ impl Default for Options {
             local_storage: Vec::new(),
             cookies: Vec::new(),
             log: None,
+            platform: None,
+            service_worker: false,
         }
     }
 }
@@ -179,6 +212,8 @@ impl WebRuntime {
         s.local_storage = opts.local_storage;
         s.cookies = opts.cookies;
         s.log = opts.log;
+        s.platform.port = opts.platform;
+        s.platform.service_worker = opts.service_worker;
         let mut rt = Runtime::new();
         rt.set_auto_microtasks(false);
         rt.set_console(|level, msg| {
@@ -355,6 +390,7 @@ impl WebRuntime {
         let t0 = std::time::Instant::now();
         self.inside(page, |rt| {
             crate::worker::poll(rt);
+            crate::platform::poll(rt);
             let mut n = 0;
             if with(|s| std::mem::take(&mut s.after_layout_pending)) {
                 dom::call_hook(rt, "afterLayout", &[]);
@@ -503,7 +539,7 @@ impl WebRuntime {
     pub fn next_wake_time(&self) -> Option<f64> {
         let s = self.st();
         let now = s.now();
-        if !s.tasks.is_empty() {
+        if !s.tasks.is_empty() || s.platform.has_work() {
             return Some(now);
         }
         let mut t: Option<f64> = s
@@ -531,7 +567,10 @@ impl WebRuntime {
     /// animaÃ§Ã£o futuros podem existir: ver [`WebRuntime::next_wake_time`]).
     pub fn is_quiet(&self) -> bool {
         let s = self.st();
-        s.tasks.is_empty() && s.net.in_flight == 0
+        s.tasks.is_empty()
+            && s.net.in_flight == 0
+            && s.platform.pending() == 0
+            && !s.platform.has_work()
     }
 
     /// Timers ainda agendados.
@@ -1346,37 +1385,6 @@ impl WebRuntime {
     /// Comandos pendentes para o motor de mÃ­dia externo (`(node_id, MediaCmd)`).
     pub fn take_media_commands(&mut self) -> Vec<(u32, MediaCmd)> {
         std::mem::take(&mut self.st_mut().media_cmds)
-    }
-
-    /// Pedidos da página ao navegador desde a última vez.
-    pub fn take_browser_calls(&mut self) -> Vec<BrowserCall> {
-        std::mem::take(&mut self.st_mut().browser_calls)
-    }
-
-    /// Resposta do navegador a um pedido com dados (o texto da área de
-    /// transferência): resolve (`ok`) ou rejeita a promessa.
-    pub fn browser_reply(&mut self, page: &mut Page, id: u32, ok: bool, json: &str) {
-        self.inside(page, |rt| {
-            let j = rt.new_string(json);
-            dom::call_hook(
-                rt,
-                "browserReply",
-                &[Value::Number(id as f64), Value::Bool(ok), j],
-            );
-            checkpoint(rt);
-            scripts::pump(rt);
-        });
-    }
-
-    /// Estado de uma permissão pedida pela página (`granted`, `denied`,
-    /// `prompt`).
-    pub fn permission_reply(&mut self, page: &mut Page, id: u32, state: &str) {
-        self.inside(page, |rt| {
-            let st = rt.new_string(state);
-            dom::call_hook(rt, "permissionReply", &[Value::Number(id as f64), st]);
-            checkpoint(rt);
-            scripts::pump(rt);
-        });
     }
 
     /// Pedido pendente de tela cheia (`requestFullscreen` / `exitFullscreen`).

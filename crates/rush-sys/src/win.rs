@@ -75,6 +75,10 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::{ChildIo, Memory, Sandbox, SpawnOptions};
 
+/// Tela acesa, toasts e controles de mídia do sistema (WinRT).
+pub(crate) mod shell;
+pub use shell::{keep_display_on, register_app_identity, toast_close, toast_show, MediaControls};
+
 /// EXCEPTION_NONCONTINUABLE.
 const EXCEPTION_NONCONTINUABLE: u32 = 1;
 

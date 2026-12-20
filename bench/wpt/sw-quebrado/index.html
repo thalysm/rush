@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>SW quebrado</title></head>
+<body>
+  <p id="out">pendente</p>
+  <script>
+    // Service Worker que nunca responde (navegação e subrecursos) e lança no
+    // fetch: a página tem de carregar e os fetches caem na rede depois do
+    // tempo limite. Rode duas vezes; a segunda carga é a controlada.
+    const out = document.getElementById('out');
+    const log = m => { console.log('[sw-quebrado] ' + m); out.textContent = m; };
+    const t0 = performance.now();
+    (async () => {
+      const controlled = !!navigator.serviceWorker.controller;
+      await navigator.serviceWorker.register('worker.js');
+      await navigator.serviceWorker.ready;
+      if (!controlled) { log('registrado (recarregue para testar a carga controlada)'); document.title = 'sw-quebrado: registrado'; return; }
+      const r = await fetch('index.html?x=1');
+      log('carga controlada ok; fetch caiu na rede: status ' + r.status + ' em ' + Math.round(performance.now() - t0) + ' ms');
+      document.title = 'sw-quebrado: ok';
+    })().catch(e => { log('erro ' + e); document.title = 'sw-quebrado: erro'; });
+  </script>
+</body>
+</html>

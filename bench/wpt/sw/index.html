@@ -1,0 +1,72 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Service Worker</title>
+<style>body { font-family: monospace; font-size: 16px; padding: 24px; }</style>
+</head>
+<body>
+  <h1>Service Worker</h1>
+  <ul id="out"><li>pendente</li></ul>
+  <script>
+    // Verificação do Service Worker: registro, ciclo de vida, clients.claim,
+    // interceptação de fetch (resposta sintética e do Cache API), mensagens
+    // e controle da navegação na segunda carga.
+    const out = document.getElementById('out');
+    const rows = [];
+    function row(name, ok, info) {
+      rows.push([name, ok, info]);
+      console.log('[sw] ' + (ok ? 'OK  ' : 'FALHA ') + name + (info ? ' — ' + info : ''));
+      out.innerHTML = rows.map(([n, o, i]) => '<li>' + (o ? '✔ ' : '✘ ') + n + (i ? ' — ' + i : '') + '</li>').join('');
+    }
+    async function step(name, fn) {
+      try { const r = await fn(); row(name, true, r == null ? '' : String(r)); }
+      catch (e) { row(name, false, (e && e.name ? e.name + ': ' : '') + (e && e.message || e)); }
+    }
+    const timeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('tempo: ' + what)), ms))]);
+    function ask(msg) {
+      return timeout(new Promise(res => {
+        const ch = new MessageChannel();
+        navigator.serviceWorker.addEventListener('message', function h(e) {
+          if (e.data && e.data.re === msg) { navigator.serviceWorker.removeEventListener('message', h); res(e.data.v); }
+        });
+        navigator.serviceWorker.controller.postMessage(msg);
+      }), 5000, msg);
+    }
+    (async () => {
+      const controlledAtLoad = !!navigator.serviceWorker.controller;
+      await step('carga controlada', () => controlledAtLoad ? 'sim (segunda visita)' : 'não (primeira visita)');
+      await step('register + ready', async () => {
+        const reg = await navigator.serviceWorker.register('worker.js', { scope: './' });
+        const ready = await timeout(navigator.serviceWorker.ready, 15000, 'ready');
+        return 'escopo=' + new URL(ready.scope).pathname + ' ativo=' + !!ready.active + ' estado=' + (ready.active && ready.active.state);
+      });
+      await step('controller (clients.claim)', async () => {
+        if (!navigator.serviceWorker.controller) {
+          await timeout(new Promise(r => navigator.serviceWorker.addEventListener('controllerchange', r, { once: true })), 10000, 'controllerchange');
+        }
+        return navigator.serviceWorker.controller.scriptURL.split('/').pop();
+      });
+      await step('fetch interceptado (sintético)', async () => {
+        const t = await (await fetch('virtual.txt')).text();
+        if (t !== 'resposta do service worker') throw new Error(t);
+        return t;
+      });
+      await step('fetch interceptado (Cache API do install)', async () => {
+        const r = await fetch('precache.txt');
+        const t = await r.text();
+        if (t !== 'guardado no install') throw new Error(t);
+        return t + ' (' + r.headers.get('x-from') + ')';
+      });
+      await step('fetch passa pela rede', async () => {
+        const r = await fetch('worker.js');
+        if (!r.ok) throw new Error('status ' + r.status);
+        return 'status ' + r.status;
+      });
+      await step('postMessage ida e volta', async () => 'navegações vistas pelo SW: ' + await ask('navs'));
+      document.title = 'sw: ' + rows.filter(r => r[1]).length + '/' + rows.length;
+      console.log('[sw] ' + document.title);
+    })();
+  </script>
+</body>
+</html>

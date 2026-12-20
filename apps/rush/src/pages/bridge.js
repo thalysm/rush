@@ -103,7 +103,15 @@
           if (!m.ok) throw new Error(m.error || 'erro');
           return m.value;
         });
-    }
+    },
+    // Permissões dos sites: `value` é `[{ origin, permissions: [{ kind,
+    // label, state }] }]` (também na resposta de mudar e revogar).
+    permissions: function () { return post('permissions'); },
+    // `state`: 'granted', 'denied' ou null (revogar: volta a perguntar).
+    setPermission: function (origin, kind, state) {
+      return post('setPermission', { origin: origin, kind: kind, state: state == null ? null : state });
+    },
+    clearPermissions: function (origin) { return post('clearPermissions', { origin: origin }); }
   };
   if (Object.freeze) Object.freeze(api);
   Object.defineProperty(window, 'rushSettings', {

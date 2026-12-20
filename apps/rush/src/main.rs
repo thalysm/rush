@@ -30,6 +30,9 @@ mod permissions;
 mod playready;
 mod policy;
 mod privileged;
+mod platform;
+mod platform_ipc;
+mod platform_ui;
 #[cfg(windows)]
 mod protected_media;
 mod raster;
@@ -40,6 +43,7 @@ mod shortcuts;
 mod storage;
 mod tab_audio;
 mod theme;
+mod sw;
 mod ui;
 mod video;
 mod vstats;

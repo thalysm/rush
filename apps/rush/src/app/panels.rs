@@ -17,7 +17,7 @@ use crate::icons::IconState;
 use crate::internal_api;
 use crate::internal_pages;
 use crate::notify::Notice;
-use crate::permissions::{self, Decision, Kind, Setting};
+use crate::permissions::{self, Kind, Setting};
 use crate::workspaces::Workspaces;
 /// Começo da lista de permissões no painel do site.
 const SITE_PERMS_Y: f32 = 194.0;
@@ -252,8 +252,6 @@ pub(super) struct Extras {
     /// Endereço do aviso de certificado que a aba mostra.
     pub cert_errors: HashMap<TabId, String>,
     pub toasts: Vec<Toast>,
-    /// "Lembrar esta decisão" no cartão de permissão.
-    pub remember: bool,
     /// Item sob o mouse num painel (`id` do botão).
     pub hover: Option<u32>,
 }
@@ -271,7 +269,6 @@ impl Extras {
             popups: HashMap::new(),
             cert_errors: HashMap::new(),
             toasts: Vec::new(),
-            remember: true,
             hover: None,
         }
     }
@@ -281,7 +278,6 @@ impl Extras {
 mod btn {
     pub const PERM_ALLOW: u32 = 1;
     pub const PERM_BLOCK: u32 = 2;
-    pub const PERM_REMEMBER: u32 = 3;
     pub const PERM_CLOSE: u32 = 4;
     pub const POP_OPEN: u32 = 10;
     pub const POP_ALWAYS: u32 = 11;
@@ -479,7 +475,9 @@ impl App {
     /// O documento da aba mudou.
     pub(super) fn on_committed_extra(&mut self, id: TabId, url: &str) {
         let origin = permissions::origin_of(url);
-        permissions::lock().dismiss_tab(id, Some(&origin));
+        if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+            permissions::lock().dismiss_host(hid, Some(&origin));
+        }
         if self.x.popups.contains_key(&id) {
             self.x.popups.remove(&id);
         }
@@ -555,97 +553,6 @@ impl App {
         {
             h.audio().note_input();
         }
-    }
-
-    // ================================================================ permissões
-
-    pub(super) fn on_permission_request(&mut self, id: TabId, req: u32, kind: &str, prompt: bool) {
-        let Some(t) = self.tabs.get(id) else { return };
-        let Some(h) = t.content.as_ref().and_then(|c| c.host.as_ref()) else {
-            return;
-        };
-        let replier = h.replier();
-        let origin = permissions::origin_of(t.url());
-        let Some(kind) = Kind::from_key(kind).filter(|k| {
-            matches!(
-                k,
-                Kind::Notifications
-                    | Kind::Geolocation
-                    | Kind::Camera
-                    | Kind::Microphone
-                    | Kind::ClipboardRead
-            )
-        }) else {
-            replier.send(&ToRenderer::PermissionResult {
-                id: req,
-                state: rush_ipc::PermissionState::Prompt,
-            });
-            return;
-        };
-        let want = origin.clone();
-        let reply = move |d: Decision| {
-            // A página mudou de origem enquanto esperava: nada a responder.
-            let same = replier
-                .document_url()
-                .is_some_and(|u| permissions::origin_of(&u) == want);
-            if !same {
-                return;
-            }
-            if kind == Kind::ClipboardRead {
-                let (ok, json) = if d.granted() {
-                    (
-                        true,
-                        crate::json::Json::from(rush_sys::clipboard_get().unwrap_or_default())
-                            .to_compact(),
-                    )
-                } else {
-                    (false, "permissão negada".to_string())
-                };
-                replier.send(&ToRenderer::BrowserReply { id: req, ok, json });
-                return;
-            }
-            let state = match d {
-                Decision::Granted => rush_ipc::PermissionState::Granted,
-                Decision::Denied => rush_ipc::PermissionState::Denied,
-                Decision::Dismissed => rush_ipc::PermissionState::Prompt,
-            };
-            replier.send(&ToRenderer::PermissionResult { id: req, state });
-        };
-        if !prompt {
-            let s = permissions::lock().setting(&origin, kind);
-            let d = match s {
-                Setting::Allow => Decision::Granted,
-                Setting::Block => Decision::Denied,
-                Setting::Ask => Decision::Dismissed,
-            };
-            // Consulta da área de transferência sem permissão: sem texto.
-            if kind == Kind::ClipboardRead && d != Decision::Granted {
-                reply(Decision::Denied);
-            } else {
-                reply(d);
-            }
-            return;
-        }
-        let origin_for_req = origin.clone();
-        if permissions::request(id, &origin_for_req, kind, reply).is_some() {
-            self.x.remember = true;
-            self.redraw();
-        }
-    }
-
-    pub(super) fn on_web_notification(&mut self, id: TabId, title: String, body: String) {
-        let Some(t) = self.tabs.get(id) else { return };
-        let origin = permissions::origin_of(t.url());
-        if permissions::lock().setting(&origin, Kind::Notifications) != Setting::Allow {
-            return;
-        }
-        let host = display_host(t.url()).to_string();
-        let body = if body.is_empty() {
-            host
-        } else {
-            format!("{body}\n{host}")
-        };
-        self.push_toast(title, body, Some(id), false);
     }
 
     // ================================================================ favoritos
@@ -822,12 +729,18 @@ impl App {
         self.x.ws_rename = None;
     }
 
+    /// O pedido de permissão que a aba mostra agora (do documento dela).
+    pub(super) fn prompt_id(&self, id: TabId) -> Option<u64> {
+        let hid = self.host_of_tab(id)?.id;
+        permissions::lock().prompt_for(hid).map(|p| p.id)
+    }
+
     /// Algo da frente está por cima do cartão da página (a janela recompõe
     /// tudo a cada quadro enquanto estiver).
     pub(super) fn overlay_over_card(&self) -> bool {
         let tab_prompt = !self.tabs.is_empty() && {
             let id = self.tabs.active().id;
-            permissions::lock().prompt_for(id).is_some() || self.x.popups.contains_key(&id)
+            self.prompt_id(id).is_some() || self.x.popups.contains_key(&id)
         };
         tab_prompt
             || !self.x.toasts.is_empty()
@@ -908,18 +821,17 @@ impl App {
         // ---------------------------------------------- cartão de permissão
         let mut top = card.y + 12.0;
         if let Some(t) = active {
+            let hid = self.host_of_tab(t.id).map(|h| h.id);
             let perms = permissions::lock();
-            if let Some(pr) = perms.prompt_for(t.id) {
+            if let Some(pr) = hid.and_then(|h| perms.prompt_for(h)) {
                 let w = 390.0f32.min(card.w - 24.0).max(240.0);
                 let r = Rect::new(card.x + 12.0, top, w, 108.0);
                 areas.push(r);
                 let allow = Rect::new(r.right() - 104.0, r.bottom() - 42.0, 92.0, 30.0);
                 let block = Rect::new(allow.x - 100.0, allow.y, 92.0, 30.0);
-                let remember = Rect::new(r.x + 14.0, allow.y + 3.0, 150.0, 24.0);
                 let close = Rect::new(r.right() - 32.0, r.y + 8.0, 24.0, 24.0);
                 buttons.push(button(allow, btn::PERM_ALLOW, "Permitir", true));
                 buttons.push(button(block, btn::PERM_BLOCK, "Bloquear", false));
-                buttons.push(button(remember, btn::PERM_REMEMBER, "", false));
                 buttons.push(button(close, btn::PERM_CLOSE, "", false));
                 if let Some(p) = p.as_deref_mut() {
                     panel_bg(p, r, 14.0);
@@ -944,13 +856,9 @@ impl App {
                         &hover_st(btn::PERM_CLOSE),
                         now,
                     );
-                    checkbox(
-                        p,
-                        remember,
-                        self.x.remember,
-                        "Lembrar decisão",
-                        self.x.hover == Some(btn::PERM_REMEMBER),
-                    );
+                    // A escolha vale para o site até mudar no cadeado.
+                    let note = p.ellipsize("Fica salvo para o site", small, block.x - r.x - 20.0);
+                    p.text(r.x + 16.0, allow.y + 19.0, &note, small, th.dim);
                 }
                 top = r.bottom() + 8.0;
             }
@@ -1419,20 +1327,17 @@ impl App {
         match id {
             btn::PERM_ALLOW | btn::PERM_BLOCK => {
                 if let Some(t) = active {
-                    let pid = permissions::lock().prompt_for(t).map(|p| p.id);
-                    if let Some(pid) = pid {
-                        permissions::lock().answer(pid, id == btn::PERM_ALLOW, self.x.remember);
+                    if let Some(pid) = self.prompt_id(t) {
+                        permissions::lock().answer(pid, id == btn::PERM_ALLOW);
                     }
                     if self.x.site.is_some() {
                         self.refresh_site_panel();
                     }
                 }
             }
-            btn::PERM_REMEMBER => self.x.remember = !self.x.remember,
             btn::PERM_CLOSE => {
                 if let Some(t) = active {
-                    let pid = permissions::lock().prompt_for(t).map(|p| p.id);
-                    if let Some(pid) = pid {
+                    if let Some(pid) = self.prompt_id(t) {
                         permissions::lock().dismiss(pid);
                     }
                 }
@@ -1452,7 +1357,7 @@ impl App {
                         .get(t)
                         .map(|x| permissions::origin_of(x.url()))
                         .unwrap_or_default();
-                    permissions::lock().set(&origin, Kind::Popups, Setting::Allow, true);
+                    permissions::lock().set(&origin, Kind::Popups, Setting::Allow);
                     let list = self.x.popups.remove(&t).unwrap_or_default();
                     for u in list {
                         self.open_child_tab(t, &u);
@@ -1502,7 +1407,7 @@ impl App {
                             Setting::Ask => Setting::Allow,
                         };
                         let origin = s.origin.clone();
-                        permissions::lock().set(&origin, kind, next, true);
+                        permissions::lock().set(&origin, kind, next);
                         if kind == Kind::Autoplay {
                             if let Some(t) = active {
                                 self.sync_tab_audio(t);
@@ -1681,40 +1586,11 @@ pub(super) fn panel_bg(p: &mut Painter, r: Rect, radius: f32) {
     p.rrect(r, radius, th.popup);
 }
 
-fn checkbox(p: &mut Painter, r: Rect, on: bool, label: &str, hover: bool) {
-    let th = crate::theme::current();
-    let b = Rect::new(r.x, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0);
-    if on {
-        p.rrect(b, 4.0, th.accent);
-        p.polyline(
-            &[
-                (b.x + 3.5, b.y + 8.5),
-                (b.x + 6.8, b.y + 11.6),
-                (b.x + 12.5, b.y + 4.8),
-            ],
-            1.8,
-            th.on_accent,
-        );
-    } else {
-        p.stroke_rrect(b, 4.0, 1.4, if hover { th.text } else { th.dim });
-    }
-    p.text_in(r, r.x + 24.0, label, FontSpec::new(12.0), th.dim);
-}
-
 /// Ícone do tipo de permissão, num quadrado da cor de destaque.
 fn perm_icon(p: &mut Painter, r: Rect, kind: Kind, now: Instant) {
     let th = crate::theme::current();
     p.rrect(r, 9.0, th.accent.fade(0.2));
-    let icon = match kind {
-        Kind::Notifications => Icon::Bell,
-        Kind::Geolocation => Icon::Location,
-        Kind::Camera => Icon::Camera,
-        Kind::Microphone => Icon::Microphone,
-        Kind::ClipboardRead => Icon::Copy,
-        Kind::Popups => Icon::NewWindow,
-        Kind::Autoplay => Icon::Speaker,
-        Kind::Fullscreen => Icon::Fullscreen,
-    };
+    let icon = kind.icon();
     let ir = Rect::new(r.x + r.w / 2.0 - 9.0, r.y + r.h / 2.0 - 9.0, 18.0, 18.0);
     icons::draw(p, icon, ir, th.accent, &IconState::IDLE, now);
 }

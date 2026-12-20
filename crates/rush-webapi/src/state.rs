@@ -30,15 +30,6 @@ pub struct FilePickerRequest {
     pub multiple: bool,
 }
 
-/// Pedido da página ao navegador (fora da rede).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BrowserCall {
-    /// Pedido (`prompt`) ou consulta de permissão.
-    Permission { id: u32, name: String, prompt: bool },
-    /// `new Notification(...)` com permissão concedida.
-    Notify { title: String, body: String },
-}
-
 /// Arquivo selecionado em `<input type="file">`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickedFileData {
@@ -647,8 +638,6 @@ pub(crate) struct State {
     /// Comandos pendentes para o motor de mídia externo (`NodeId.0, MediaCmd`).
     pub media_cmds: Vec<(u32, MediaCmd)>,
     pub fullscreen_req: Option<bool>,
-    /// Pedidos ao navegador (permissões, notificações, funções internas).
-    pub browser_calls: Vec<BrowserCall>,
     /// URL de objeto → callback do `MediaSource` (MSE).
     pub mse_urls: HashMap<String, Root>,
     /// Callbacks de `MediaSource` com `Task::Notify` na fila (um por aviso):
@@ -678,6 +667,8 @@ pub(crate) struct State {
     pub canvas_dirty: bool,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
     pub next_worker: u32,
+    /// Porta de plataforma e respostas pendentes (`platform.rs`).
+    pub platform: crate::platform::PlatformState,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// HTML editado em `<iframe>` (`srcdoc` / `contentDocument`) a sincronizar em `Page::frames`.
     pub iframe_pending: HashMap<NodeId, String>,
@@ -810,7 +801,6 @@ impl State {
             media: HashMap::new(),
             media_cmds: Vec::new(),
             fullscreen_req: None,
-            browser_calls: Vec::new(),
             mse_urls: HashMap::new(),
             mse_pending: Vec::new(),
             source_buffers: HashMap::new(),
@@ -831,6 +821,7 @@ impl State {
             canvas_dirty: false,
             workers: HashMap::new(),
             next_worker: 0,
+            platform: Default::default(),
             waker: None,
             iframe_pending: HashMap::new(),
             iframe_srcdoc_cache: HashMap::new(),

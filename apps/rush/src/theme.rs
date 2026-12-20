@@ -274,6 +274,22 @@ pub fn current() -> Theme {
 /// Troca o tema em uso (o `App` chama ao aplicar as configurações).
 pub fn set_current(t: Theme) {
     CURRENT.with(|c| c.set(Some(t)));
+    if let Ok(mut s) = SHARED.lock() {
+        *s = Some(t);
+    }
+}
+
+/// Cópia do tema da janela para outras threads (páginas internas montadas
+/// fora da thread da interface).
+static SHARED: std::sync::Mutex<Option<Theme>> = std::sync::Mutex::new(None);
+
+/// O tema em uso visto de qualquer thread (escuro antes da janela aplicar).
+pub fn shared() -> Theme {
+    SHARED
+        .lock()
+        .ok()
+        .and_then(|s| *s)
+        .unwrap_or_else(Theme::default_dark)
 }
 
 // ------------------------------------------------------------ fundo

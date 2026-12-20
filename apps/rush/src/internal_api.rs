@@ -13,7 +13,7 @@ use crate::history;
 use crate::internal::AppLoader;
 use crate::json::{self, Json};
 use crate::notify::{self, Notice};
-use crate::permissions::{self, Kind, Setting};
+use crate::permissions;
 
 /// Páginas internas que falam com o navegador.
 pub const PAGES: [&str; 3] = ["about:history", "about:bookmarks", "about:downloads"];
@@ -304,20 +304,6 @@ pub fn call(loader: &AppLoader, method: &str, a: &Json) -> Result<Json, String> 
             rush_sys::open_path(&dir).map_err(|e| e.to_string())?;
             done(true)
         }
-        // ---------------------------------------------------- permissões
-        "permissions.list" => permissions::lock().all_json(),
-        "permissions.set" => {
-            let kind = Kind::from_key(need_str(a, "kind")?).ok_or("permissão desconhecida")?;
-            let setting = Setting::from_key(need_str(a, "setting")?).ok_or("valor inválido")?;
-            permissions::lock().set(need_str(a, "origin")?, kind, setting, true);
-            notify::send(Notice::Permissions);
-            done(true)
-        }
-        "permissions.reset" => {
-            permissions::lock().reset_origin(need_str(a, "origin")?);
-            notify::send(Notice::Permissions);
-            done(true)
-        }
         "site.clear" => {
             let (cookies, cache) = clear_site(loader, need_str(a, "host")?);
             Json::obj().with("cookies", cookies).with("cache", cache)
@@ -344,12 +330,14 @@ pub fn initial_data(url: &str) -> Json {
     let base = url.split(['?', '#']).next().unwrap_or(url);
     let loader = crate::internal::AppLoader::shared();
     let get = |m: &str, a: Json| call(&loader, m, &a).unwrap_or(Json::Null);
-    match base {
+    let theme = crate::privileged::theme_json(&crate::theme::shared());
+    let data = match base {
         "about:history" => Json::obj().with("history", get("history.query", Json::obj())),
         "about:bookmarks" => Json::obj().with("bookmarks", get("bookmarks.tree", Json::obj())),
         "about:downloads" => Json::obj().with("downloads", get("downloads.list", Json::obj())),
-        _ => Json::Null,
-    }
+        _ => return Json::Null,
+    };
+    data.with("theme", theme)
 }
 
 #[cfg(test)]

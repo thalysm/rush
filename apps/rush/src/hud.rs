@@ -564,6 +564,13 @@ impl Hud {
         Some(self.last.map_or(next, |l| next.max(l + FRAME)))
     }
 
+    /// Põe o cartão e a barra flutuante direto na posição de `g`, sem
+    /// deslizar (entrar e sair da tela cheia).
+    pub fn snap_slide(&mut self, g: &Geom) {
+        self.card_x.snap(card_edge(g));
+        self.peek.snap(0.0);
+    }
+
     /// O cartão ou a barra estão deslizando (a janela deve recompor tudo).
     pub fn is_sliding(&self) -> bool {
         !self.card_x.is_settled() || !self.peek.is_settled()

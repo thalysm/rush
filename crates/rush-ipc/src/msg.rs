@@ -7,10 +7,11 @@
 //! o processo na primeira mensagem inválida.
 
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
+use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -22,9 +23,6 @@ pub const MAX_BODY: usize = MAX_MESSAGE - (1 << 20);
 pub const MAX_URL: usize = 2 << 20;
 /// Teto de textos curtos (título, mensagem de erro, cookie, relatório).
 pub const MAX_TEXT: usize = 64 << 10;
-/// Argumentos e respostas das chamadas de páginas internas (listas de
-/// histórico e favoritos, arquivo de favoritos importado).
-pub const MAX_INTERNAL: usize = 16 << 20;
 /// Cabeçalhos por pedido ou resposta.
 pub const MAX_HEADERS: usize = 256;
 /// Retângulos de dano por quadro.
@@ -281,14 +279,6 @@ pub enum Disposition {
     Popup,
 }
 
-/// Estado de uma permissão para a página (`PermissionState` da Web).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PermissionState {
-    Granted,
-    Denied,
-    Prompt,
-}
-
 /// Diagnóstico do motor para o rodapé.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PageStats {
@@ -416,18 +406,6 @@ pub enum ToRenderer {
     },
     /// Navegação SPA no histórico (`history.go(delta)` disparando `popstate`).
     HistoryGo(i32),
-    /// Resposta do navegador a um pedido da página que traz dados (o texto
-    /// lido da área de transferência): `json` é o resultado ou o erro.
-    BrowserReply {
-        id: u32,
-        ok: bool,
-        json: String,
-    },
-    /// Resposta a um `PermissionRequest`.
-    PermissionResult {
-        id: u32,
-        state: PermissionState,
-    },
     /// Resposta ou evento do CDM (EME).
     Cdm(CdmReply),
     /// Resposta ou aviso do navegador para a página interna (JSON). Só
@@ -435,6 +413,31 @@ pub enum ToRenderer {
     Privileged(String),
     /// Preferências do usuário (configurações do navegador).
     Prefs(RendererPrefs),
+    /// Resposta a um `ToBrowser::Platform` (mesmo `id`).
+    PlatformReply {
+        id: u32,
+        result: std::result::Result<PVal, String>,
+    },
+    /// Evento de plataforma sem pedido (`versionchange` do IndexedDB,
+    /// `BroadcastChannel`, teclas de mídia, mensagens do Service Worker...).
+    PlatformEvent {
+        name: String,
+        data: PVal,
+    },
+    /// A janela entrou ou saiu da tela cheia por fora da página (`Esc`,
+    /// `F11`): o documento atualiza `fullscreenElement`.
+    FullscreenChanged(bool),
+    /// Resposta a um `ToBrowser::RequestPermission`.
+    PermissionResult {
+        id: u32,
+        state: PermissionState,
+    },
+    /// Este processo passa a rodar um Service Worker: `url` é o script
+    /// (e a origem travada), `script` o código já buscado pelo navegador.
+    StartServiceWorker {
+        url: String,
+        script: Vec<u8>,
+    },
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -715,25 +718,29 @@ pub enum ToBrowser {
     },
     /// Pedido de tela cheia (`requestFullscreen` / `exitFullscreen`).
     Fullscreen(bool),
-    /// Pedido (ou consulta, com `prompt` falso) de uma permissão para a
-    /// origem do documento. `kind` é o nome da Permissions API
-    /// (`notifications`, `geolocation`, `camera`...).
-    PermissionRequest {
-        id: u32,
-        kind: String,
-        prompt: bool,
-    },
-    /// `new Notification(title, {body})` com permissão concedida.
-    WebNotification {
-        title: String,
-        body: String,
-    },
     /// Pedido ao CDM (EME).
     Cdm(CdmRequest),
     /// Mensagem de uma página interna privilegiada (`about:settings`) ao
     /// navegador (JSON). O navegador confere o documento travado no
     /// processo; de qualquer outro, é violação de protocolo.
     Privileged(String),
+    /// Chamada a um serviço de plataforma (ver [`crate::platform`]); a
+    /// resposta volta em `ToRenderer::PlatformReply` com o mesmo `id`.
+    /// A origem é a do processo (trava do navegador), nunca a que a página diz.
+    Platform {
+        id: u32,
+        method: String,
+        args: PVal,
+    },
+    /// Ponto único de permissão: a página quer saber (`prompt: false`) ou
+    /// pedir (`prompt: true`) acesso a `kind`. `gesture`: houve ativação do
+    /// usuário recente. A resposta é `ToRenderer::PermissionResult`.
+    RequestPermission {
+        id: u32,
+        kind: PermissionKind,
+        prompt: bool,
+        gesture: bool,
+    },
 }
 
 // --------------------------------------------------------------- validação
@@ -1170,19 +1177,6 @@ impl ToRenderer {
                 e.u32(*delta as u32);
                 e.finish()
             }
-            ToRenderer::BrowserReply { id, ok, json } => {
-                let mut e = Enc::new(70);
-                e.u32(*id);
-                e.bool(*ok);
-                e.bytes(json.as_bytes());
-                e.finish()
-            }
-            ToRenderer::PermissionResult { id, state } => {
-                let mut e = Enc::new(71);
-                e.u32(*id);
-                e.u8(*state as u8);
-                e.finish()
-            }
             ToRenderer::Cdm(r) => {
                 let mut e = Enc::new(26);
                 crate::eme::put_reply(&mut e, r);
@@ -1202,6 +1196,44 @@ impl ToRenderer {
                 e.str(&p.font_sans);
                 e.str(&p.font_mono);
                 e.f32(p.min_font_size);
+                e.finish()
+            }
+            ToRenderer::PlatformReply { id, result } => {
+                let mut e = Enc::new(27);
+                e.u32(*id);
+                match result {
+                    Ok(v) => {
+                        e.bool(true);
+                        v.put(&mut e);
+                    }
+                    Err(msg) => {
+                        e.bool(false);
+                        e.str(msg);
+                    }
+                }
+                e.finish()
+            }
+            ToRenderer::PlatformEvent { name, data } => {
+                let mut e = Enc::new(28);
+                e.str(name);
+                data.put(&mut e);
+                e.finish()
+            }
+            ToRenderer::FullscreenChanged(on) => {
+                let mut e = Enc::new(29);
+                e.bool(*on);
+                e.finish()
+            }
+            ToRenderer::PermissionResult { id, state } => {
+                let mut e = Enc::new(30);
+                e.u32(*id);
+                state.put(&mut e);
+                e.finish()
+            }
+            ToRenderer::StartServiceWorker { url, script } => {
+                let mut e = Enc::new(31);
+                e.str(url);
+                e.bytes(script);
                 e.finish()
             }
         }
@@ -1451,21 +1483,6 @@ impl ToRenderer {
                 ToRenderer::MediaFrame { id, w, h, rgba }
             }
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
-            70 => ToRenderer::BrowserReply {
-                id: d.u32()?,
-                ok: d.bool()?,
-                json: String::from_utf8(d.bytes(MAX_INTERNAL)?.to_vec())
-                    .map_err(|_| DecodeError("texto inválido"))?,
-            },
-            71 => ToRenderer::PermissionResult {
-                id: d.u32()?,
-                state: match d.u8()? {
-                    0 => PermissionState::Granted,
-                    1 => PermissionState::Denied,
-                    2 => PermissionState::Prompt,
-                    _ => return Err(DecodeError("estado de permissão inválido")),
-                },
-            },
             26 => ToRenderer::Cdm(crate::eme::get_reply(&mut d)?),
             64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
             65 => {
@@ -1485,6 +1502,34 @@ impl ToRenderer {
                     min_font_size: d.f32_in(0.0, 72.0)?,
                 })
             }
+            27 => {
+                let id = d.u32()?;
+                let result = if d.bool()? {
+                    Ok(PVal::get(&mut d, 0)?)
+                } else {
+                    Err(d.str(MAX_TEXT)?)
+                };
+                ToRenderer::PlatformReply { id, result }
+            }
+            28 => {
+                let name = d.str(crate::platform::MAX_METHOD)?;
+                if !method_ok(&name) {
+                    return Err(DecodeError("nome de evento inválido"));
+                }
+                ToRenderer::PlatformEvent {
+                    name,
+                    data: PVal::get(&mut d, 0)?,
+                }
+            }
+            29 => ToRenderer::FullscreenChanged(d.bool()?),
+            30 => ToRenderer::PermissionResult {
+                id: d.u32()?,
+                state: PermissionState::get(&mut d)?,
+            },
+            31 => ToRenderer::StartServiceWorker {
+                url: d.str(MAX_URL)?,
+                script: d.bytes(MAX_BODY)?.to_vec(),
+            },
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1868,19 +1913,6 @@ impl ToBrowser {
                 e.bool(*on);
                 e.finish()
             }
-            ToBrowser::PermissionRequest { id, kind, prompt } => {
-                let mut e = Enc::new(71);
-                e.u32(*id);
-                e.str(kind);
-                e.bool(*prompt);
-                e.finish()
-            }
-            ToBrowser::WebNotification { title, body } => {
-                let mut e = Enc::new(72);
-                e.str(title);
-                e.str(body);
-                e.finish()
-            }
             ToBrowser::Cdm(r) => {
                 let mut e = Enc::new(34);
                 crate::eme::put_request(&mut e, r);
@@ -1889,6 +1921,26 @@ impl ToBrowser {
             ToBrowser::Privileged(m) => {
                 let mut e = Enc::new(64);
                 e.str(m);
+                e.finish()
+            }
+            ToBrowser::Platform { id, method, args } => {
+                let mut e = Enc::new(35);
+                e.u32(*id);
+                e.str(method);
+                args.put(&mut e);
+                e.finish()
+            }
+            ToBrowser::RequestPermission {
+                id,
+                kind,
+                prompt,
+                gesture,
+            } => {
+                let mut e = Enc::new(36);
+                e.u32(*id);
+                kind.put(&mut e);
+                e.bool(*prompt);
+                e.bool(*gesture);
                 e.finish()
             }
         }
@@ -2275,17 +2327,26 @@ impl ToBrowser {
                 ToBrowser::MediaCommand { id, cmd }
             }
             33 => ToBrowser::Fullscreen(d.bool()?),
-            71 => ToBrowser::PermissionRequest {
-                id: d.u32()?,
-                kind: d.str(64)?,
-                prompt: d.bool()?,
-            },
-            72 => ToBrowser::WebNotification {
-                title: d.str(1024)?,
-                body: d.str(MAX_TEXT)?,
-            },
             34 => ToBrowser::Cdm(crate::eme::get_request(&mut d)?),
             64 => ToBrowser::Privileged(d.str(MAX_PRIVILEGED)?),
+            35 => {
+                let id = d.u32()?;
+                let method = d.str(crate::platform::MAX_METHOD)?;
+                if !method_ok(&method) {
+                    return Err(DecodeError("nome de método inválido"));
+                }
+                ToBrowser::Platform {
+                    id,
+                    method,
+                    args: PVal::get(&mut d, 0)?,
+                }
+            }
+            36 => ToBrowser::RequestPermission {
+                id: d.u32()?,
+                kind: PermissionKind::get(&mut d)?,
+                prompt: d.bool()?,
+                gesture: d.bool()?,
+            },
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;

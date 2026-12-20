@@ -33,6 +33,7 @@ use rush_ipc::{
 
 use crate::convert;
 use crate::internal::AppLoader;
+use crate::platform::{self, Route};
 
 /// Como isolar as páginas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,22 +101,6 @@ struct Shared {
     gone_sent: AtomicBool,
     /// Som da aba (silenciar, quem toca, regra de reprodução automática).
     audio: Arc<crate::tab_audio::TabAudio>,
-}
-
-/// Canal de resposta para um renderer, que pode sair da thread da janela
-/// (respostas de permissão chegam depois, de outra thread).
-#[derive(Clone)]
-pub struct Replier(Arc<Shared>);
-
-impl Replier {
-    pub fn send(&self, m: &ToRenderer) -> bool {
-        self.0.send(m)
-    }
-
-    /// URL do documento entregue ao renderer agora.
-    pub fn document_url(&self) -> Option<String> {
-        self.0.lock.lock().ok().and_then(|l| l.clone())
-    }
 }
 
 impl Shared {
@@ -301,10 +286,6 @@ impl Host {
         &self.shared.audio
     }
 
-    pub fn replier(&self) -> Replier {
-        Replier(Arc::clone(&self.shared))
-    }
-
     pub fn pid(&self) -> Option<u32> {
         self.shared.child.as_ref().map(rush_sys::Child::pid)
     }
@@ -363,6 +344,14 @@ impl Host {
         let storage_entries = origin_of(&final_url)
             .map(|orig| crate::storage::shared_storage().load_origin(&orig))
             .unwrap_or_default();
+        // Serviços de plataforma: o documento novo, a origem travada e o
+        // Service Worker que o controla (lido de forma síncrona pela página).
+        let controller = crate::sw::controller_for(&final_url);
+        platform::attach(self.id, &final_url, self.sender(), controller, false);
+        self.send(&ToRenderer::PlatformEvent {
+            name: "sw.init".into(),
+            data: controller.map_or(rush_ipc::PVal::Null, crate::sw::controller_info),
+        });
         if let Ok(mut l) = self.shared.lock.lock() {
             *l = Some(final_url);
         }
@@ -373,6 +362,30 @@ impl Host {
             entries: storage_entries,
         });
         self.send(&ToRenderer::Commit(commit));
+    }
+
+    /// Como mandar mensagens a este renderer de outra thread (eventos de
+    /// plataforma, respostas atrasadas).
+    pub fn sender(&self) -> platform::Sender {
+        let w = Arc::downgrade(&self.shared);
+        Arc::new(move |m: &ToRenderer| w.upgrade().is_some_and(|s| s.send(m)))
+    }
+
+    /// Este renderer passa a rodar o Service Worker de `url` (a origem fica
+    /// travada no script). `init`: registração e versão (`sw.init`).
+    pub fn start_service_worker(&mut self, url: &str, script: &[u8], init: rush_ipc::PVal) {
+        self.site = site_of(url);
+        if let Ok(mut l) = self.shared.lock.lock() {
+            *l = Some(url.to_string());
+        }
+        self.send(&ToRenderer::PlatformEvent {
+            name: "sw.init".into(),
+            data: init,
+        });
+        self.send(&ToRenderer::StartServiceWorker {
+            url: url.to_string(),
+            script: script.to_vec(),
+        });
     }
 
     /// Viewport (px CSS) e superfície de `w`×`h` px físicos. A seção só é
@@ -443,6 +456,7 @@ impl Host {
     /// Aba em segundo plano: o renderer solta layout e raster, e a seção
     /// some dos dois lados.
     pub fn hide(&mut self) {
+        platform::set_visible(self.id, false);
         self.send(&ToRenderer::Visibility(false));
         self.send(&ToRenderer::Resize {
             view: self.view,
@@ -454,6 +468,7 @@ impl Host {
 
     pub fn show(&mut self, view: Viewport, size: (u32, u32)) {
         self.resize(view, size);
+        platform::set_visible(self.id, true);
         self.send(&ToRenderer::Visibility(true));
     }
 
@@ -499,6 +514,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        platform::detach(self.id);
         self.loader.net.flush();
         self.shared.send(&ToRenderer::Shutdown);
         // Fechar o cano encerra a thread (`--single-process`); o processo
@@ -665,6 +681,26 @@ fn spawn_reader(
                         // EME: o CDM fica aqui, ao lado dos players.
                         for r in media.handle_cdm(req) {
                             shared.send(&ToRenderer::Cdm(r));
+                        }
+                    }
+                    ToBrowser::Platform { id, method, args } => {
+                        if platform::route_of(&method) == Route::Window {
+                            (shared.sink)(
+                                shared.id,
+                                HostEvent::Msg(ToBrowser::Platform { id, method, args }),
+                            );
+                        } else {
+                            let w = Arc::downgrade(&shared);
+                            platform::call(
+                                shared.id,
+                                &method,
+                                args,
+                                Box::new(move |result| {
+                                    if let Some(s) = w.upgrade() {
+                                        s.send(&ToRenderer::PlatformReply { id, result });
+                                    }
+                                }),
+                            );
                         }
                     }
                     ToBrowser::MediaCommand { id, cmd } => {
@@ -1071,6 +1107,22 @@ fn net_worker() {
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
         let req = police(lock.as_deref(), convert::request_from_ipc(job.req))
             .and_then(crate::policy::content_filter);
+        // Documento controlado por Service Worker: o worker responde primeiro.
+        if let Ok(r) = &req {
+            let controller = platform::client(shared.id).and_then(|c| c.controller);
+            if let Some(reg) = controller {
+                let out = match crate::sw::intercept(reg, Some(shared.id), r) {
+                    crate::sw::Intercept::Response(resp) => Some(Ok(orb_filter(r, resp))),
+                    crate::sw::Intercept::Error(e) => Some(Err(e)),
+                    crate::sw::Intercept::Network => None,
+                };
+                if let Some(out) = out {
+                    deliver(&shared, job.id, job.nav_gen, job.streaming, r, out);
+                    shared.in_flight.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        }
         if job.streaming {
             let cancel = Arc::new(AtomicBool::new(false));
             if let Ok(mut st) = shared.streams.lock() {
@@ -1118,6 +1170,48 @@ fn net_worker() {
         });
         shared.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Entrega uma resposta pronta (do Service Worker) pelo caminho do pedido.
+fn deliver(
+    shared: &Arc<Shared>,
+    id: u32,
+    nav_gen: u64,
+    streaming: bool,
+    req: &Request,
+    out: Result<Response, String>,
+) {
+    if !streaming {
+        let result = out.map(|mut res| {
+            res.body.truncate(rush_ipc::MAX_BODY);
+            convert::response_to_ipc(res)
+        });
+        shared.send(&ToRenderer::FetchDone { id, result });
+        return;
+    }
+    let error = match out {
+        Ok(res) => {
+            let mut sink = IpcStreamSink {
+                shared,
+                id,
+                nav_gen,
+                req,
+                cancel: Arc::new(AtomicBool::new(false)),
+                orb_blocked: false,
+                sent_bytes: 0,
+            };
+            if sink.head(&res) && !res.body.is_empty() {
+                for chunk in res.body.chunks(256 << 10) {
+                    if !sink.data(chunk) {
+                        break;
+                    }
+                }
+            }
+            None
+        }
+        Err(e) => Some(e),
+    };
+    shared.send(&ToRenderer::StreamEnd { id, error });
 }
 
 // ------------------------------------------------------------------ vigia
@@ -1227,10 +1321,21 @@ pub fn parse_content_disposition_attachment(value: &str) -> Option<Option<String
 pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFetch, String> {
     if url.starts_with("http://") || url.starts_with("https://") {
         let mut sink = NavSink::default();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            loader.request_streaming(&Request::get(url), &mut sink)
-        }))
-        .unwrap_or_else(|_| Err("falha interna da rede".into()));
+        // Service Worker ativo para a URL responde primeiro (quebrado ou
+        // lento, a navegação segue pela rede); a resposta passa pelo mesmo
+        // sink, então anexos viram download nos dois caminhos.
+        let r = match crate::sw::intercept_navigation(url) {
+            Some(res) => {
+                if sink.head(&res) {
+                    sink.data(&res.body);
+                }
+                Ok(())
+            }
+            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loader.request_streaming(&Request::get(url), &mut sink)
+            }))
+            .unwrap_or_else(|_| Err("falha interna da rede".into())),
+        };
         if sink.canceled {
             // Como um download, mas sem arquivo: a aba fica onde estava.
             let head = sink.head.unwrap_or_default();
