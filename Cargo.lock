@@ -1591,6 +1591,7 @@ dependencies = [
 name = "rush"
 version = "0.1.0"
 dependencies = [
+ "rush-cdm",
  "rush-codec",
  "rush-core",
  "rush-engine",
@@ -1617,6 +1618,15 @@ version = "0.1.0"
 dependencies = [
  "rush-css",
  "rush-gfx",
+]
+
+[[package]]
+name = "rush-cdm"
+version = "0.1.0"
+dependencies = [
+ "rush-ipc",
+ "rush-media",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1783,11 +1793,13 @@ name = "rush-webapi"
 version = "0.1.0"
 dependencies = [
  "rush-canvas",
+ "rush-cdm",
  "rush-css",
  "rush-dom",
  "rush-engine",
  "rush-gfx",
  "rush-html",
+ "rush-ipc",
  "rush-js",
  "rush-layout",
  "rush-media",

@@ -19,3 +19,7 @@ rush-gfx.workspace = true
 rush-engine.workspace = true
 rush-canvas.workspace = true
 rush-media.workspace = true
+rush-ipc.workspace = true
+
+[dev-dependencies]
+rush-cdm.workspace = true

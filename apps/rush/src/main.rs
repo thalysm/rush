@@ -3,6 +3,8 @@
 
 mod app;
 mod convert;
+#[cfg(test)]
+mod eme_e2e;
 mod headless;
 mod host;
 mod hud;

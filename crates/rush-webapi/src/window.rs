@@ -1321,6 +1321,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
     }
     crate::net::install(rt, n);
     crate::mse::install(rt, n);
+    crate::eme::install(rt, n);
     crate::canvas::install(rt, n);
     crate::worker::install(rt, n);
     let origin = with(|s| s.time_origin_epoch_ms);

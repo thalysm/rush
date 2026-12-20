@@ -214,6 +214,7 @@ fn append(
     let mut cmds = Vec::new();
     let mut size = None;
     let mut new_init = false;
+    let mut protection = Vec::new();
     for ev in events {
         match ev {
             Event::Init(tracks) => {
@@ -271,17 +272,23 @@ fn append(
                         duration: smp.duration,
                         keyframe: smp.keyframe,
                         data: smp.data,
+                        enc: smp.encryption,
                     });
                 }
                 if !out.is_empty() {
                     cmds.push(MediaCmd::MseSamples(out));
                 }
             }
+            // Conteúdo cifrado: `encrypted` no elemento (EME).
+            Event::Protection(d) => protection.push(d),
         }
     }
     let buffered = sb.buffered();
     for c in cmds {
         s.media_cmds.push((el.0, c));
+    }
+    for d in protection {
+        crate::eme::protection(s, el, d);
     }
     let mut events: Vec<&'static str> = Vec::new();
     if let Some(st) = s.media.get_mut(&el) {

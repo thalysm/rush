@@ -66,6 +66,9 @@ pub enum MediaCmd {
     MseEnd(bool),
     /// Velocidade de reprodução (`playbackRate`).
     SetPlaybackRate(f64),
+    /// `HTMLMediaElement.setMediaKeys`: o `MediaKeys` (EME) do elemento, ou
+    /// `None` para soltar.
+    SetMediaKeys(Option<u32>),
 }
 
 /// Faixa de um `SourceBuffer` (do segmento de inicialização).
@@ -93,6 +96,8 @@ pub struct MseSample {
     pub duration: f64,
     pub keyframe: bool,
     pub data: Vec<u8>,
+    /// Cifragem da amostra (Common Encryption): o CDM do navegador decifra.
+    pub enc: Option<rush_media::cenc::SampleEncryption>,
 }
 
 /// Estado de um `<audio>` ou `<video>` no `rush-webapi`.
@@ -122,6 +127,17 @@ pub struct MediaElementState {
     pub seeking: bool,
     /// Dimensão dos quadros (`videoWidth`/`videoHeight`).
     pub video_size: Option<(u32, u32)>,
+    /// `MediaKeys` ligado (EME).
+    pub media_keys: Option<u32>,
+    /// O `MediaKeys` é de caminho protegido (PlayReady pela Media
+    /// Foundation): o pipeline do sistema demuxa, decifra e decodifica, e o
+    /// MSE deste elemento deve repassar os segmentos inteiros ao navegador
+    /// em vez de demuxar aqui (encaixe do `rush-mfplayer`).
+    pub media_keys_protected: bool,
+    /// O player está parado esperando uma chave (EME).
+    pub waiting_for_key: bool,
+    /// Dados de inicialização que já dispararam `encrypted`.
+    pub eme_seen: Vec<(&'static str, Vec<u8>)>,
     /// Relógio da página (ms) do último estado do motor: o `currentTime`
     /// avança entre um aviso e outro.
     pub reported_at: Option<f64>,
@@ -147,6 +163,10 @@ impl Default for MediaElementState {
             mse_ended: false,
             seeking: false,
             video_size: None,
+            media_keys: None,
+            media_keys_protected: false,
+            waiting_for_key: false,
+            eme_seen: Vec::new(),
             reported_at: None,
         }
     }
@@ -202,6 +222,8 @@ pub(crate) enum Task {
     /// Chama `f(n)` sem soltar a raiz de `f` (callbacks de longa vida,
     /// como o do `MediaSource`).
     Notify(Root, f64),
+    /// Esvazia a caixa de entrada da EME no gancho JS (`eme.rs`).
+    Eme,
     /// Reavalia o `readyState` de um elemento MSE (depois de uma busca: o
     /// `seeking` fica `true` até aqui, como no navegador).
     MediaCheck(NodeId),
@@ -533,6 +555,15 @@ pub(crate) struct State {
     pub(crate) source_buffers: HashMap<u32, crate::mse::SourceBufferState>,
     pub next_sb: u32,
     pub next_track_key: u32,
+    /// Pedidos de EME para o CDM do navegador.
+    pub cdm_requests: Vec<rush_ipc::eme::CdmRequest>,
+    /// Respostas do CDM e `encrypted` do MSE esperando o gancho JS.
+    pub(crate) eme_inbox: VecDeque<crate::eme::Inbox>,
+    pub(crate) eme_hook: Option<Root>,
+    /// Já há um [`Task::Eme`] na fila.
+    pub(crate) eme_task: bool,
+    /// `MediaKeys` criados pela página (soltos com a página).
+    pub(crate) eme_keys: Vec<u32>,
     /// Último clique esquerdo (para detectar `dblclick`).
     pub last_click: Option<(Instant, f32, f32, NodeId)>,
     pub rendered_epoch: u64,
@@ -680,6 +711,11 @@ impl State {
             source_buffers: HashMap::new(),
             next_sb: 0,
             next_track_key: 0,
+            cdm_requests: Vec::new(),
+            eme_inbox: VecDeque::new(),
+            eme_hook: None,
+            eme_task: false,
+            eme_keys: Vec::new(),
             last_click: None,
             rendered_epoch: u64::MAX,
             canvases: HashMap::new(),

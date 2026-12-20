@@ -45,6 +45,7 @@ fn push_chunks(bytes: &[u8], sizes: &[usize]) -> (Vec<TrackInfo>, Vec<Sample>) {
             match e {
                 Event::Init(t) => tracks = t,
                 Event::Samples(s) => samples.extend(s),
+                Event::Protection(_) => {}
             }
         }
         off += n;

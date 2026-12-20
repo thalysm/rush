@@ -1354,7 +1354,8 @@ impl App {
             | ToBrowser::SetStorage { .. }
             | ToBrowser::Pong(_)
             | ToBrowser::Captured { .. }
-            | ToBrowser::MediaCommand { .. } => {}
+            | ToBrowser::MediaCommand { .. }
+            | ToBrowser::Cdm(_) => {}
             ToBrowser::Fullscreen(on) => {
                 if active {
                     if let Some(w) = &self.win {

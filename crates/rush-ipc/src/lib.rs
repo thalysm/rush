@@ -12,6 +12,7 @@
 //! operacional (criar processos, memória compartilhada, sandbox) fica no
 //! adaptador `rush-sys`.
 
+pub mod eme;
 pub mod msg;
 pub mod wire;
 
