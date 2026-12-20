@@ -42,7 +42,7 @@ fn encode(v: &Visit) -> String {
         .with("url", v.url.as_str())
         .with("title", v.title.as_str())
         .with("ts", v.ts)
-        .dump()
+        .to_compact()
 }
 
 impl History {
@@ -67,11 +67,13 @@ impl History {
                 continue;
             }
             lines += 1;
-            let Some(v) = Json::parse(line) else { continue };
-            let Some(url) = v.str("url") else { continue };
+            let Ok(v) = Json::parse(line) else { continue };
+            let Some(url) = v.get_str("url") else {
+                continue;
+            };
             let visit = Visit {
                 url: url.to_string(),
-                title: v.str("title").unwrap_or("").to_string(),
+                title: v.get_str("title").unwrap_or("").to_string(),
                 ts: v.u64("ts").unwrap_or(0),
             };
             h.push_visit(visit);

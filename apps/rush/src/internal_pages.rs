@@ -5,7 +5,7 @@
 //! As páginas são HTML/CSS/JS comuns, desenhadas pelo próprio motor, no
 //! tema escuro da janela. Os dados iniciais vão embutidos (a página aparece
 //! pronta, inclusive no modo `--shot`); mudanças passam por
-//! `rushInternal.call` (ver `internal_api.rs`).
+//! `rushSettings.call` (canal de `privileged.rs`, ver `internal_api.rs`).
 
 use crate::internal_api;
 use crate::json::Json;
@@ -74,8 +74,8 @@ function badge(host, title) {
   return '<div class="badge" style="background:' + COLORS[h % COLORS.length] + '">' + esc(t.charAt(0).toUpperCase()) + '</div>';
 }
 function api(m, a) {
-  if (!window.rushInternal) return Promise.reject(new Error('ponte indisponível'));
-  return rushInternal.call(m, a || {});
+  if (!window.rushSettings) return Promise.reject(new Error('ponte indisponível'));
+  return rushSettings.call(m, a || {});
 }
 var toastTimer = 0;
 function toast(msg) {
@@ -107,7 +107,7 @@ fn shell(
          <div class=\"wrap\"><div class=\"head\"><div class=\"icon\">{icon}</div><h1>{heading}</h1><div class=\"grow\"></div></div>\
          {body}</div>\
          <script>var DATA = {};{LETTER_JS}{script}</script></body></html>",
-        data.dump()
+        data.to_compact()
     )
 }
 

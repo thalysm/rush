@@ -95,6 +95,10 @@ motor:
 cargo run --release -p rush -- --shot https://example.com pagina.png 1280 800 --js --js-ms 4000
 ```
 
+`--icon-sheet <prefixo>` rasteriza os ícones da interface (1×, 1,25×, 1,5× e 2×,
+estados e quadros das animações) e uma barra lateral de exemplo em PNGs, para
+conferir o desenho sem abrir a janela.
+
 Variáveis de ambiente úteis:
 
 | Variável | Efeito |

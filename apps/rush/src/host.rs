@@ -358,6 +358,8 @@ impl Host {
         if let Ok(mut l) = self.shared.lock.lock() {
             *l = Some(final_url);
         }
+        // Documento novo: a ativação do usuário recomeça.
+        crate::policy::clear_activation(self.id);
         self.send(&ToRenderer::StorageData {
             id: 0,
             entries: storage_entries,
@@ -543,6 +545,13 @@ fn spawn_reader(
         .name(format!("rush-host-{}", shared.id))
         .spawn(move || {
             let media = crate::media::MediaManager::with_audio(Arc::clone(&shared.audio));
+            {
+                let sh = Arc::clone(&shared);
+                media.set_cdm_notify(move |m| {
+                    sh.send(&m);
+                });
+            }
+            let mut autoplay = crate::policy::AutoplayGate::default();
             loop {
                 let bytes = match read_message(&mut input) {
                     Ok(Some(b)) => b,
@@ -643,7 +652,14 @@ fn spawn_reader(
                             }
                         }
                     }
+                    ToBrowser::Cdm(req) => {
+                        // EME: o CDM fica aqui, ao lado dos players.
+                        for r in media.handle_cdm(req) {
+                            shared.send(&ToRenderer::Cdm(r));
+                        }
+                    }
                     ToBrowser::MediaCommand { id, cmd } => {
+                        let cmd = autoplay.filter(shared.id, id, cmd);
                         let sh = Arc::clone(&shared);
                         let l: Arc<dyn rush_engine::ResourceLoader> =
                             Arc::clone(&loader) as Arc<dyn rush_engine::ResourceLoader>;
@@ -677,28 +693,28 @@ fn spawn_reader(
                             }
                         }
                     }
-                    ToBrowser::InternalCall { id, method, args } => {
-                        // Só páginas internas falam com o navegador assim.
-                        let lock = shared.lock.lock().ok().and_then(|l| l.clone());
-                        if !lock
-                            .as_deref()
-                            .is_some_and(crate::internal_api::is_internal)
-                        {
-                            shared.hostile("chamada interna fora de página about:");
-                            break;
-                        }
+                    // Canal das páginas internas: só de um processo travado
+                    // numa delas (about:settings e afins).
+                    ToBrowser::Privileged(_)
+                        if !crate::privileged::allowed(
+                            shared.lock.lock().ok().and_then(|l| l.clone()).as_deref(),
+                        ) =>
+                    {
+                        shared.hostile("canal das páginas internas fora delas");
+                        break;
+                    }
+                    // Histórico, favoritos e downloads: as chamadas aos dados
+                    // rodam fora da janela (listas grandes, arquivos) e a
+                    // resposta volta direto pelo canal.
+                    ToBrowser::Privileged(text) if is_data_call(&shared, &text) => {
                         let sh = Arc::clone(&shared);
                         let l = Arc::clone(&loader);
-                        let page = lock.unwrap_or_default();
                         let _ = std::thread::Builder::new()
                             .name("rush-internal".into())
                             .spawn(move || {
-                                let (ok, json) =
-                                    match crate::internal_api::call(&l, &page, &method, &args) {
-                                        Ok(v) => (true, v),
-                                        Err(e) => (false, e),
-                                    };
-                                sh.send(&ToRenderer::InternalReply { id, ok, json });
+                                if let Some(reply) = crate::internal_api::handle_call(&l, &text) {
+                                    sh.send(&ToRenderer::Privileged(reply));
+                                }
                             });
                     }
                     m => (shared.sink)(shared.id, HostEvent::Msg(m)),
@@ -719,6 +735,14 @@ fn spawn_reader(
             shared.gone(reason);
         })
         .map(|_| ())
+}
+
+/// Pedido `call` do canal vindo de `about:history`, `about:bookmarks` ou
+/// `about:downloads` (o processo já passou pela trava de origem).
+fn is_data_call(shared: &Shared, text: &str) -> bool {
+    let lock = shared.lock.lock().ok().and_then(|l| l.clone());
+    lock.as_deref().is_some_and(crate::internal_api::is_internal)
+        && crate::internal_api::is_call(text)
 }
 
 fn cookie_allowed(shared: &Shared, url: &str) -> bool {
@@ -1036,7 +1060,8 @@ fn net_worker() {
             continue;
         }
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
-        let req = police(lock.as_deref(), convert::request_from_ipc(job.req));
+        let req = police(lock.as_deref(), convert::request_from_ipc(job.req))
+            .and_then(crate::policy::content_filter);
         if job.streaming {
             let cancel = Arc::new(AtomicBool::new(false));
             if let Ok(mut st) = shared.streams.lock() {
@@ -1197,6 +1222,19 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
             loader.request_streaming(&Request::get(url), &mut sink)
         }))
         .unwrap_or_else(|_| Err("falha interna da rede".into()));
+        if sink.canceled {
+            // Como um download, mas sem arquivo: a aba fica onde estava.
+            let head = sink.head.unwrap_or_default();
+            return Ok(NavFetch {
+                resource: Resource {
+                    url: head.url,
+                    status: head.status,
+                    content_type: String::new(),
+                    body: Vec::new(),
+                },
+                attachment: Some(sink.name),
+            });
+        }
         if let Some(dl) = sink.download.take() {
             // O corpo foi para o arquivo; o fim (ou a falha) fecha o download.
             dl.complete(r);
@@ -1239,6 +1277,8 @@ struct NavSink {
     body: Vec<u8>,
     download: Option<crate::downloads::DownloadSink>,
     name: Option<String>,
+    /// O usuário desistiu no "salvar como": nada a mostrar nem baixar.
+    canceled: bool,
 }
 
 impl BodySink for NavSink {
@@ -1253,12 +1293,13 @@ impl BodySink for NavSink {
             crate::downloads::renderable_mime(&resp.header("content-type").unwrap_or_default());
         if ok && (attachment.is_some() || !renderable) {
             let name = attachment.flatten();
-            self.download = Some(crate::downloads::begin_from_response(
-                resp,
-                name.as_deref(),
-                None,
-            ));
+            self.download = crate::downloads::begin_from_response(resp, name.as_deref(), None);
+            self.canceled = self.download.is_none();
             self.name = name;
+            if self.canceled {
+                self.head = Some(head);
+                return false;
+            }
         }
         self.head = Some(head);
         true
@@ -1313,6 +1354,15 @@ mod tests {
         assert!(police(Some("file:///C:/a.html"), f).is_ok());
         let x = Request::subresource("https://a.com/x", Destination::Image, None);
         assert!(police(None, x).is_err());
+        // Páginas internas não são subrecursos de ninguém (nem delas mesmas).
+        for lock in [Some("https://a.com/p"), Some("about:settings")] {
+            for u in ["about:settings", "about:welcome", "about:https-only?u=x"] {
+                for d in [Destination::Fetch, Destination::Other, Destination::Script] {
+                    let r = Request::subresource(u, d, None);
+                    assert!(police(lock, r).is_err(), "{u} de {lock:?}");
+                }
+            }
+        }
     }
 
     #[test]

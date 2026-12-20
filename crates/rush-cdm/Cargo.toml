@@ -1,0 +1,17 @@
+[package]
+name = "rush-cdm"
+description = "CDMs do Rush para a EME: Clear Key completo e o contrato para CDMs de caminho protegido (PlayReady)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rush-media.workspace = true
+rush-ipc.workspace = true
+
+# AES-128 pela CNG do Windows (BCrypt): nada de criptografia própria (ADR 0002).
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

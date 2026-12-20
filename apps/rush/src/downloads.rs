@@ -127,12 +127,12 @@ impl Item {
             .with("etag", self.etag.as_deref())
             .with("last_modified", self.last_modified.as_deref());
         if runtime {
-            o.set("name", self.name());
-            o.set("host", rush_core::display_host(&self.url));
-            o.set("speed", self.speed.round());
-            o.set("eta", self.eta());
-            o.set("fraction", self.fraction());
-            o.set(
+            o.put("name", self.name());
+            o.put("host", rush_core::display_host(&self.url));
+            o.put("speed", self.speed.round());
+            o.put("eta", self.eta());
+            o.put("fraction", self.fraction());
+            o.put(
                 "exists",
                 self.state == State::Completed && self.path.exists(),
             );
@@ -141,27 +141,27 @@ impl Item {
     }
 
     fn from_json(v: &Json) -> Option<Item> {
-        let path = PathBuf::from(v.str("path")?);
-        let state = State::from_key(v.str("state").unwrap_or(""));
-        let error = match (v.str("error"), v.str("state")) {
+        let path = PathBuf::from(v.get_str("path")?);
+        let state = State::from_key(v.get_str("state").unwrap_or(""));
+        let error = match (v.get_str("error"), v.get_str("state")) {
             (Some(e), _) => Some(e.to_string()),
             (None, Some("progress")) => Some("o navegador fechou durante o download".into()),
             _ => None,
         };
         Some(Item {
             id: v.u64("id")?,
-            url: v.str("url")?.to_string(),
-            referrer: v.str("referrer").map(str::to_string),
+            url: v.get_str("url")?.to_string(),
+            referrer: v.get_str("referrer").map(str::to_string),
             path,
-            mime: v.str("mime").unwrap_or("").to_string(),
+            mime: v.get_str("mime").unwrap_or("").to_string(),
             received: v.u64("received").unwrap_or(0),
             total: v.u64("total"),
             state,
             error,
             started: v.u64("started").unwrap_or(0),
             finished: v.u64("finished"),
-            etag: v.str("etag").map(str::to_string),
-            last_modified: v.str("last_modified").map(str::to_string),
+            etag: v.get_str("etag").map(str::to_string),
+            last_modified: v.get_str("last_modified").map(str::to_string),
             speed: 0.0,
             control: Arc::new(AtomicU8::new(RUN)),
         })
@@ -178,13 +178,14 @@ pub struct Manager {
     items: Vec<Item>,
     next_id: u64,
     path: Option<PathBuf>,
-    dir: PathBuf,
+    /// Pasta fixa (testes); `None` segue a configuração do usuário.
+    dir: Option<PathBuf>,
     loader: Option<Arc<dyn ResourceLoader + Send + Sync>>,
     pub version: u64,
 }
 
 impl Manager {
-    pub fn new(list: Option<PathBuf>, dir: PathBuf) -> Manager {
+    pub fn new(list: Option<PathBuf>, dir: Option<PathBuf>) -> Manager {
         let mut m = Manager {
             items: Vec::new(),
             next_id: 1,
@@ -210,13 +211,15 @@ impl Manager {
         self.loader = Some(l);
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    /// Pasta onde os downloads caem agora (a da configuração, que o
+    /// usuário pode trocar a qualquer momento).
+    pub fn dir(&self) -> PathBuf {
+        self.dir.clone().unwrap_or_else(downloads_dir)
     }
 
     #[cfg(test)]
     pub fn set_dir(&mut self, dir: PathBuf) {
-        self.dir = dir;
+        self.dir = Some(dir);
     }
 
     fn save(&self) {
@@ -225,7 +228,7 @@ impl Manager {
             "items",
             Json::Arr(self.items.iter().map(|i| i.to_json(false)).collect()),
         );
-        if let Err(e) = json::write_atomic(path, &v.dump_pretty()) {
+        if let Err(e) = json::write_atomic(path, &v.to_pretty()) {
             eprintln!("rush: não foi possível gravar a lista de downloads: {e}");
         }
     }
@@ -282,7 +285,7 @@ impl Manager {
 
     /// Escolhe um nome livre na pasta (nem o arquivo nem o `.part` existem,
     /// e nenhum download desta lista usa).
-    fn reserve_path(&self, name: &str) -> PathBuf {
+    fn reserve_path(&self, dir: &Path, name: &str) -> PathBuf {
         let taken = |p: &Path| {
             p.exists()
                 || part_of(p).exists()
@@ -291,13 +294,27 @@ impl Manager {
                     .iter()
                     .any(|i| i.path == p && !matches!(i.state, State::Completed | State::Canceled))
         };
-        unique_path(&self.dir, name, taken)
+        unique_path(dir, name, taken)
     }
 
-    /// Cria o item (sem começar). `name` já sanitizado ou não.
-    fn create(&mut self, url: &str, name: &str, referrer: Option<String>, mime: &str) -> u64 {
-        let _ = std::fs::create_dir_all(&self.dir);
-        let path = self.reserve_path(name);
+    /// Cria o item (sem começar). `name` já sanitizado ou não; `chosen` é o
+    /// caminho escolhido no diálogo "salvar como" (se houve um).
+    fn create(
+        &mut self,
+        url: &str,
+        name: &str,
+        referrer: Option<String>,
+        mime: &str,
+        chosen: Option<PathBuf>,
+    ) -> u64 {
+        let path = match chosen {
+            Some(p) => p,
+            None => {
+                let dir = self.dir();
+                let _ = std::fs::create_dir_all(&dir);
+                self.reserve_path(&dir, name)
+            }
+        };
         // Reserva o nome já no disco.
         let _ = File::create(part_of(&path));
         let id = self.next_id;
@@ -710,23 +727,37 @@ fn spawn(id: u64) {
 
 // ------------------------------------------------------------ API pública
 
-/// Começa um download novo.
-pub fn start(url: &str, suggested: Option<&str>, referrer: Option<String>) -> u64 {
+/// "Perguntar onde salvar" (configurações): abre o diálogo na pasta de
+/// downloads. `Some(None)` = salvar na pasta padrão; `None` = o usuário
+/// desistiu.
+fn ask_where(name: &str) -> Option<Option<PathBuf>> {
+    if !crate::settings::get().downloads.ask {
+        return Some(None);
+    }
+    let dir = lock().dir();
+    let _ = std::fs::create_dir_all(&dir);
+    rush_sys::save_file_dialog(name, Some(&dir)).map(Some)
+}
+
+/// Começa um download novo. `None` se o usuário cancelou o "salvar como".
+pub fn start(url: &str, suggested: Option<&str>, referrer: Option<String>) -> Option<u64> {
     let name = suggested
         .map(sanitize_filename)
         .unwrap_or_else(|| filename_from_url(url));
-    let id = lock().create(url, &name, referrer, "");
+    let chosen = ask_where(&name)?;
+    let id = lock().create(url, &name, referrer, "", chosen);
     spawn(id);
-    id
+    Some(id)
 }
 
 /// Uma navegação virou download: o item é criado já com a resposta e o
-/// corpo continua chegando pela mesma conexão, no sink devolvido.
+/// corpo continua chegando pela mesma conexão, no sink devolvido. `None` se
+/// o usuário cancelou o "salvar como".
 pub fn begin_from_response(
     resp: &Response,
     suggested: Option<&str>,
     referrer: Option<String>,
-) -> DownloadSink {
+) -> Option<DownloadSink> {
     let mime = resp
         .header("content-type")
         .unwrap_or_default()
@@ -743,9 +774,10 @@ pub fn begin_from_response(
             name = format!("{name}.{ext}");
         }
     }
+    let chosen = ask_where(&name)?;
     let (id, control) = {
         let mut m = lock();
-        let id = m.create(&resp.url, &name, referrer, &mime);
+        let id = m.create(&resp.url, &name, referrer, &mime, chosen);
         let c = m.get(id).map(|i| i.control.clone()).unwrap_or_default();
         (id, c)
     };
@@ -753,7 +785,7 @@ pub fn begin_from_response(
     // recusado (erro, disco), o sink recusa o corpo e o fim marca a falha.
     let mut s = DownloadSink::new(id, control, 0);
     s.head(resp);
-    s
+    Some(s)
 }
 
 impl DownloadSink {
@@ -807,8 +839,7 @@ pub fn retry(id: u64) -> bool {
             m.items.remove(i);
         }
     }
-    start(&url, Some(&name), referrer);
-    true
+    start(&url, Some(&name), referrer).is_some()
 }
 
 pub fn cancel(id: u64) -> bool {
@@ -819,7 +850,7 @@ pub fn store() -> &'static Mutex<Manager> {
     static STORE: OnceLock<Mutex<Manager>> = OnceLock::new();
     STORE.get_or_init(|| {
         let list = crate::internal::profile_dir().map(|d| d.join("downloads.json"));
-        Mutex::new(Manager::new(list, downloads_dir()))
+        Mutex::new(Manager::new(list, None))
     })
 }
 
@@ -834,21 +865,13 @@ pub fn init(loader: Arc<dyn ResourceLoader + Send + Sync>) {
 
 // ------------------------------------------------------------ nomes
 
-/// Pasta de downloads do usuário.
+/// Pasta de downloads efetiva: `RUSH_DOWNLOADS` (testes, scripts) ou a das
+/// configurações (que cai na pasta Downloads do usuário).
 pub fn downloads_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("RUSH_DOWNLOADS") {
         return PathBuf::from(p);
     }
-    if let Some(p) = std::env::var_os("USERPROFILE") {
-        return PathBuf::from(p).join("Downloads");
-    }
-    if let Some(p) = std::env::var_os("XDG_DOWNLOAD_DIR") {
-        return PathBuf::from(p);
-    }
-    if let Some(p) = std::env::var_os("HOME") {
-        return PathBuf::from(p).join("Downloads");
-    }
-    std::env::temp_dir()
+    crate::settings::get().downloads_dir()
 }
 
 /// Nome de arquivo seguro para o Windows: sem pastas, caracteres proibidos,
@@ -1058,17 +1081,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let list = dir.join("downloads.json");
         {
-            let mut m = Manager::new(Some(list.clone()), dir.clone());
-            let a = m.create("https://x.test/a.bin", "a.bin", None, "");
+            let mut m = Manager::new(Some(list.clone()), Some(dir.clone()));
+            let a = m.create("https://x.test/a.bin", "a.bin", None, "", None);
             std::fs::write(m.get(a).unwrap().part_path(), b"12345").unwrap();
-            let b = m.create("https://x.test/b.bin", "b.bin", None, "");
+            let b = m.create("https://x.test/b.bin", "b.bin", None, "", None);
             m.cancel(b);
             assert!(
                 !m.get(b).unwrap().part_path().exists()
                     || m.get(b).unwrap().state == State::Canceled
             );
         }
-        let m = Manager::new(Some(list), dir.clone());
+        let m = Manager::new(Some(list), Some(dir.clone()));
         let a = m.items().find(|i| i.url.ends_with("a.bin")).unwrap();
         assert_eq!(a.state, State::Failed);
         assert_eq!(a.received, 5);
@@ -1146,7 +1169,7 @@ mod tests {
             m.path = None;
             m.set_loader(loader);
         }
-        let id = lock().create(&url, "file.bin", None, "");
+        let id = lock().create(&url, "file.bin", None, "", None);
         run(id);
         {
             let m = lock();

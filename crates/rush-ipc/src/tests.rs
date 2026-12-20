@@ -1,4 +1,5 @@
 use super::*;
+use crate::eme::*;
 
 fn body(frame: &[u8]) -> &[u8] {
     let n = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
@@ -18,6 +19,16 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             js: true,
             reduced_motion: false,
         },
+        ToRenderer::Privileged(r#"{"type":"settings","data":{}}"#.into()),
+        ToRenderer::Prefs(RendererPrefs {
+            js: false,
+            reduced_motion: true,
+            frame_rate: 60,
+            font_serif: "Georgia".into(),
+            font_sans: "Segoe UI".into(),
+            font_mono: "Consolas".into(),
+            min_font_size: 12.0,
+        }),
         ToRenderer::Commit(Commit {
             nav: 3,
             url: "https://exemplo.com/ã".into(),
@@ -246,6 +257,36 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             paused: false,
             ended: false,
             error: false,
+            waiting_for_key: true,
+        }),
+        ToRenderer::Cdm(CdmReply::Done {
+            req: 1,
+            value: CdmValue::Text("{\"label\":\"\"}".into()),
+        }),
+        ToRenderer::Cdm(CdmReply::Done {
+            req: 2,
+            value: CdmValue::Status(KeyStatus::OutputRestricted),
+        }),
+        ToRenderer::Cdm(CdmReply::Failed {
+            req: 3,
+            error: CdmError::new(ErrorKind::NotSupported, "sem suporte"),
+        }),
+        ToRenderer::Cdm(CdmReply::Message {
+            session: 4,
+            message_type: MessageType::LicenseRequest,
+            data: b"{\"kids\":[]}".to_vec(),
+        }),
+        ToRenderer::Cdm(CdmReply::KeyStatuses {
+            session: 4,
+            statuses: vec![
+                (vec![1; 16], KeyStatus::Usable),
+                (vec![2; 16], KeyStatus::Released),
+            ],
+            expiration: 1_700_000_000_000.0,
+        }),
+        ToRenderer::Cdm(CdmReply::Closed {
+            session: 4,
+            reason: CloseReason::ClosedByApplication,
         }),
         ToRenderer::MediaFrame {
             id: 7,
@@ -260,10 +301,79 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
 
 fn to_browser_samples() -> Vec<ToBrowser> {
     vec![
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::SetMediaKeys(Some(9)),
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::MseSamples(vec![MseSampleMsg {
+                key: 1,
+                pts: 0.5,
+                dts: 0.4,
+                duration: 0.1,
+                keyframe: true,
+                data: vec![1, 2, 3],
+                enc: Some(MseEncryptionMsg {
+                    scheme: *b"cbcs",
+                    kid: [7; 16],
+                    iv: vec![1; 16],
+                    subsamples: vec![(5, 32), (0, 16)],
+                    crypt: 1,
+                    skip: 9,
+                }),
+            }]),
+        },
+        ToBrowser::Cdm(CdmRequest::Access {
+            req: 1,
+            key_system: "org.w3.clearkey".into(),
+            configs: "[]".into(),
+        }),
+        ToBrowser::Cdm(CdmRequest::CreateKeys {
+            req: 2,
+            keys: 1,
+            key_system: "org.w3.clearkey".into(),
+            config: "{}".into(),
+        }),
+        ToBrowser::Cdm(CdmRequest::SetServerCertificate {
+            req: 3,
+            keys: 1,
+            cert: vec![1, 2],
+        }),
+        ToBrowser::Cdm(CdmRequest::GetStatusForPolicy {
+            req: 4,
+            keys: 1,
+            min_hdcp_version: Some("1.4".into()),
+        }),
+        ToBrowser::Cdm(CdmRequest::CreateSession {
+            keys: 1,
+            session: 2,
+            session_type: SessionType::PersistentLicense,
+        }),
+        ToBrowser::Cdm(CdmRequest::GenerateRequest {
+            req: 5,
+            session: 2,
+            init_data_type: "cenc".into(),
+            init_data: vec![0; 32],
+        }),
+        ToBrowser::Cdm(CdmRequest::Load {
+            req: 6,
+            session: 2,
+            session_id: "abc".into(),
+        }),
+        ToBrowser::Cdm(CdmRequest::Update {
+            req: 7,
+            session: 2,
+            response: b"{}".to_vec(),
+        }),
+        ToBrowser::Cdm(CdmRequest::Close { req: 8, session: 2 }),
+        ToBrowser::Cdm(CdmRequest::Remove { req: 9, session: 2 }),
+        ToBrowser::Cdm(CdmRequest::DestroyKeys { keys: 1 }),
         ToBrowser::Hello {
             version: VERSION,
             pid: 4242,
         },
+        ToBrowser::Privileged(r#"{"op":"set","key":"appearance.theme","value":"light"}"#.into()),
         ToBrowser::Fetch {
             id: 1,
             req: FetchRequest {
@@ -385,11 +495,6 @@ fn to_browser_samples() -> Vec<ToBrowser> {
         ToBrowser::Open {
             url: "https://popup.com/".into(),
             disposition: Disposition::Popup,
-        },
-        ToBrowser::InternalCall {
-            id: 9,
-            method: "history.query".into(),
-            args: "{\"q\":\"ação\"}".into(),
         },
         ToBrowser::PermissionRequest {
             id: 3,
@@ -798,9 +903,9 @@ fn favicon_rejects_invalid_dimensions_or_length() {
 }
 
 #[test]
-fn internal_bridge_messages_roundtrip_and_validate() {
+fn browser_reply_and_permission_messages_roundtrip() {
     for m in [
-        ToRenderer::InternalReply {
+        ToRenderer::BrowserReply {
             id: 1,
             ok: true,
             json: "[1,2,3]".into(),
@@ -814,15 +919,33 @@ fn internal_bridge_messages_roundtrip_and_validate() {
             state: PermissionState::Prompt,
         },
     ] {
-        let b = m.encode();
-        assert_eq!(ToRenderer::decode(&b[4..]).unwrap(), m);
+        assert_eq!(ToRenderer::decode(body(&m.encode())).unwrap(), m);
     }
-    // Nome de método com caracteres estranhos é recusado.
-    let bad = ToBrowser::InternalCall {
-        id: 1,
-        method: "a b".into(),
-        args: "{}".into(),
-    }
-    .encode();
-    assert!(ToBrowser::decode(&bad[4..]).is_err());
+    let req = ToBrowser::PermissionRequest {
+        id: 4,
+        kind: "notifications".into(),
+        prompt: true,
+    };
+    assert_eq!(ToBrowser::decode(body(&req.encode())).unwrap(), req);
+}
+
+#[test]
+fn prefs_reject_invalid_frame_rate_and_font_size() {
+    let good = ToRenderer::Prefs(RendererPrefs {
+        js: true,
+        frame_rate: 120,
+        ..RendererPrefs::default()
+    });
+    let frame = good.encode();
+    assert_eq!(ToRenderer::decode(body(&frame)).unwrap(), good);
+    let bad = ToRenderer::Prefs(RendererPrefs {
+        frame_rate: 75,
+        ..RendererPrefs::default()
+    });
+    assert!(ToRenderer::decode(body(&bad.encode())).is_err());
+    let bad = ToRenderer::Prefs(RendererPrefs {
+        min_font_size: 500.0,
+        ..RendererPrefs::default()
+    });
+    assert!(ToRenderer::decode(body(&bad.encode())).is_err());
 }

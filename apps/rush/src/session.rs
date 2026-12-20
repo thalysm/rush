@@ -1,207 +1,234 @@
-//! Espaços de trabalho e abas guardadas (`tabs.json` no perfil).
-//!
-//! Um espaço de trabalho é um grupo de abas com nome e cor; a barra lateral
-//! mostra só as abas do espaço atual (mais as fixadas, que valem para
-//! todos). Ao fechar, o navegador guarda os espaços, as abas fixadas e as
-//! abas de cada espaço; ao abrir, elas voltam "dormindo" (carregam só
-//! quando ativadas).
+//! Sessão salva (`<perfil>/session.json`) para "continuar de onde parei":
+//! as abas, a ordem, a ativa e o histórico de cada uma. O navegador manda
+//! um retrato a cada mudança; uma thread grava (no máximo uma vez por
+//! segundo, de forma atômica) e a saída grava o último na hora. Vão junto
+//! as abas fixadas, silenciadas e o espaço de trabalho de cada aba.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
 
-use crate::json::{self, Json};
+use crate::json::Json;
+use crate::workspaces::Workspaces;
 
-/// Cores dos espaços (as mesmas do tema).
-pub const COLORS: [u32; 8] = [
-    0xa58cf6, 0x5fa8f5, 0x48c3a4, 0xf0a35e, 0xe9739a, 0xd9c45a, 0x8fe3e0, 0x9aa4b8,
-];
+const VERSION: f64 = 1.0;
+/// Entradas de histórico guardadas por aba (em volta da atual).
+const MAX_HISTORY: usize = 50;
+const MAX_TABS: usize = 200;
+const SAVE_DELAY: Duration = Duration::from_millis(1000);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Workspace {
-    pub id: u64,
-    pub name: String,
-    pub color: u32,
-}
-
-/// Uma aba guardada.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SavedTab {
-    pub url: String,
     pub title: String,
+    pub history: Vec<String>,
+    /// Posição atual em `history`.
+    pub index: usize,
     pub pinned: bool,
-    pub group: u64,
     pub muted: bool,
+    /// Espaço de trabalho (ver `workspaces.rs`).
+    pub group: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
-    pub workspaces: Vec<Workspace>,
-    pub active: u64,
     pub tabs: Vec<SavedTab>,
-    path: Option<PathBuf>,
+    pub active: usize,
+    pub workspaces: Workspaces,
+}
+
+fn url_ok(u: &str) -> bool {
+    !u.is_empty() && u.len() <= 8192 && !u.chars().any(char::is_control)
+}
+
+impl SavedTab {
+    /// Aba com o histórico cortado em volta da posição atual.
+    pub fn new(title: &str, entries: &[String], index: usize) -> SavedTab {
+        let index = index.min(entries.len().saturating_sub(1));
+        let start = index.saturating_sub(MAX_HISTORY - 1);
+        let end = (start + MAX_HISTORY).min(entries.len());
+        SavedTab {
+            title: title.chars().take(300).collect(),
+            history: entries[start..end].to_vec(),
+            index: index - start,
+            ..SavedTab::default()
+        }
+    }
+
+    pub fn url(&self) -> Option<&str> {
+        self.history.get(self.index).map(String::as_str)
+    }
 }
 
 impl Session {
-    pub fn new(path: Option<PathBuf>) -> Session {
-        Session {
-            workspaces: vec![Workspace {
-                id: 0,
-                name: "Pessoal".into(),
-                color: COLORS[0],
-            }],
-            active: 0,
-            tabs: Vec::new(),
-            path,
-        }
-    }
-
-    /// Lê `tabs.json` do perfil.
-    pub fn load(profile: Option<&Path>) -> Session {
-        let mut s = Session::new(profile.map(|p| p.join("tabs.json")));
-        let Some(v) = s.path.as_deref().and_then(json::read_file) else {
-            return s;
-        };
-        let ws: Vec<Workspace> = v
-            .arr("workspaces")
-            .iter()
-            .filter_map(|w| {
-                Some(Workspace {
-                    id: w.u64("id")?,
-                    name: w.str("name").unwrap_or("Espaço").to_string(),
-                    color: w.u64("color").map_or(COLORS[0], |c| c as u32),
-                })
-            })
-            .collect();
-        if !ws.is_empty() {
-            s.workspaces = ws;
-        }
-        s.active = v.u64("active").unwrap_or(0);
-        if !s.workspaces.iter().any(|w| w.id == s.active) {
-            s.active = s.workspaces[0].id;
-        }
-        let ids: Vec<u64> = s.workspaces.iter().map(|w| w.id).collect();
-        s.tabs = v
-            .arr("tabs")
-            .iter()
-            .filter_map(|t| {
-                let url = t.str("url")?.to_string();
-                let group = t.u64("group").unwrap_or(0);
-                Some(SavedTab {
-                    url,
-                    title: t.str("title").unwrap_or("").to_string(),
-                    pinned: t.bool("pinned").unwrap_or(false),
-                    group: if ids.contains(&group) { group } else { ids[0] },
-                    muted: t.bool("muted").unwrap_or(false),
-                })
-            })
-            .filter(|t| !t.url.is_empty())
-            .collect();
-        s
-    }
-
     pub fn to_json(&self) -> Json {
-        Json::obj()
-            .with("version", 1u64)
-            .with("active", self.active)
-            .with(
-                "workspaces",
-                Json::Arr(
-                    self.workspaces
-                        .iter()
-                        .map(|w| {
-                            Json::obj()
-                                .with("id", w.id)
-                                .with("name", w.name.as_str())
-                                .with("color", w.color as u64)
-                        })
-                        .collect(),
-                ),
-            )
-            .with(
-                "tabs",
-                Json::Arr(
-                    self.tabs
-                        .iter()
-                        .map(|t| {
-                            Json::obj()
-                                .with("url", t.url.as_str())
-                                .with("title", t.title.as_str())
-                                .with("pinned", t.pinned)
-                                .with("group", t.group)
-                                .with("muted", t.muted)
-                        })
-                        .collect(),
-                ),
-            )
-    }
-
-    pub fn save(&self) {
-        let Some(path) = &self.path else { return };
-        if let Err(e) = json::write_atomic(path, &self.to_json().dump_pretty()) {
-            eprintln!("rush: não foi possível gravar as abas: {e}");
-        }
-    }
-
-    pub fn get(&self, id: u64) -> Option<&Workspace> {
-        self.workspaces.iter().find(|w| w.id == id)
-    }
-
-    /// Cria um espaço com a próxima cor livre.
-    pub fn add(&mut self, name: &str) -> u64 {
-        let id = self.workspaces.iter().map(|w| w.id).max().unwrap_or(0) + 1;
-        let used: Vec<u32> = self.workspaces.iter().map(|w| w.color).collect();
-        let color = COLORS
+        let mut o = Json::obj();
+        o.set("version", Json::Num(VERSION));
+        o.set("active", Json::Num(self.active as f64));
+        let tabs = self
+            .tabs
             .iter()
-            .copied()
-            .find(|c| !used.contains(c))
-            .unwrap_or(COLORS[id as usize % COLORS.len()]);
-        let name = if name.trim().is_empty() {
-            format!("Espaço {}", self.workspaces.len() + 1)
-        } else {
-            name.trim().to_string()
-        };
-        self.workspaces.push(Workspace { id, name, color });
-        id
+            .map(|t| {
+                let mut j = Json::obj();
+                j.set("title", Json::str(t.title.as_str()));
+                j.set("index", Json::Num(t.index as f64));
+                j.set(
+                    "history",
+                    Json::Arr(t.history.iter().map(|u| Json::str(u.as_str())).collect()),
+                );
+                if t.pinned {
+                    j.set("pinned", Json::Bool(true));
+                }
+                if t.muted {
+                    j.set("muted", Json::Bool(true));
+                }
+                j.set("group", Json::Num(t.group as f64));
+                j
+            })
+            .collect();
+        o.set("tabs", Json::Arr(tabs));
+        o.set("workspaces", self.workspaces.to_json());
+        o
     }
 
-    pub fn rename(&mut self, id: u64, name: &str) {
-        if let Some(w) = self.workspaces.iter_mut().find(|w| w.id == id) {
-            let n: String = name.trim().chars().take(40).collect();
-            if !n.is_empty() {
-                w.name = n;
+    /// Lê com tolerância: abas sem endereço válido somem.
+    pub fn from_json(j: &Json) -> Session {
+        let mut tabs = Vec::new();
+        for t in j.get("tabs").and_then(Json::as_array).unwrap_or(&[]) {
+            let history: Vec<String> = t
+                .get("history")
+                .and_then(Json::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(Json::as_str)
+                .filter(|u| url_ok(u))
+                .map(str::to_string)
+                .collect();
+            if history.is_empty() {
+                continue;
+            }
+            let index = t
+                .get("index")
+                .and_then(Json::as_f64)
+                .unwrap_or(0.0)
+                .max(0.0) as usize;
+            let title = t.get("title").and_then(Json::as_str).unwrap_or("");
+            let mut saved = SavedTab::new(title, &history, index);
+            saved.pinned = t.bool("pinned").unwrap_or(false);
+            saved.muted = t.bool("muted").unwrap_or(false);
+            saved.group = t.u64("group").unwrap_or(0);
+            tabs.push(saved);
+            if tabs.len() >= MAX_TABS {
+                break;
+            }
+        }
+        let active = j
+            .get("active")
+            .and_then(Json::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as usize;
+        let workspaces = j
+            .get("workspaces")
+            .map(Workspaces::from_json)
+            .unwrap_or_default();
+        for t in &mut tabs {
+            t.group = workspaces.fix(t.group);
+        }
+        Session {
+            active: active.min(tabs.len().saturating_sub(1)),
+            tabs,
+            workspaces,
+        }
+    }
+}
+
+pub fn path() -> Option<PathBuf> {
+    crate::internal::profile_dir().map(|d| d.join("session.json"))
+}
+
+pub fn load(path: &Path) -> Option<Session> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let s = Session::from_json(&Json::parse(&text).ok()?);
+    (!s.tabs.is_empty()).then_some(s)
+}
+
+pub fn save(path: &Path, s: &Session) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, s.to_json().to_compact())?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Gravação em segundo plano: o navegador manda retratos, a thread grava o
+/// último depois de `SAVE_DELAY` sem mudanças novas.
+pub struct Writer {
+    tx: Option<Sender<Session>>,
+    path: Option<PathBuf>,
+    last: Option<Session>,
+}
+
+impl Writer {
+    pub fn new(path: Option<PathBuf>) -> Writer {
+        Writer {
+            tx: path.clone().and_then(spawn_writer),
+            path,
+            last: None,
+        }
+    }
+
+    pub fn update(&mut self, s: Session) {
+        if self.last.as_ref() == Some(&s) {
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(s.clone());
+        }
+        self.last = Some(s);
+    }
+
+    /// Grava já (saída do navegador).
+    pub fn flush(&mut self) {
+        if let (Some(p), Some(s)) = (&self.path, &self.last) {
+            if let Err(e) = save(p, s) {
+                eprintln!("rush: não foi possível gravar a sessão: {e}");
             }
         }
     }
 
-    /// Passa para a próxima cor da paleta.
-    pub fn cycle_color(&mut self, id: u64) {
-        if let Some(w) = self.workspaces.iter_mut().find(|w| w.id == id) {
-            let i = COLORS.iter().position(|c| *c == w.color).unwrap_or(0);
-            w.color = COLORS[(i + 1) % COLORS.len()];
+    /// Apaga a sessão gravada (por exemplo, ao limpar o histórico).
+    pub fn forget(&mut self) {
+        self.last = None;
+        // A thread antiga larga o retrato pendente ao ver o canal fechado.
+        self.tx = None;
+        if let Some(p) = &self.path {
+            let _ = std::fs::remove_file(p);
         }
+        self.tx = self.path.clone().and_then(spawn_writer);
     }
+}
 
-    /// Apaga um espaço (nunca o último). Devolve o espaço que herda as abas.
-    pub fn remove(&mut self, id: u64) -> Option<u64> {
-        if self.workspaces.len() <= 1 {
-            return None;
-        }
-        let i = self.workspaces.iter().position(|w| w.id == id)?;
-        self.workspaces.remove(i);
-        let heir = self.workspaces[i.saturating_sub(1).min(self.workspaces.len() - 1)].id;
-        if self.active == id {
-            self.active = heir;
-        }
-        for t in &mut self.tabs {
-            if t.group == id {
-                t.group = heir;
+fn spawn_writer(p: PathBuf) -> Option<Sender<Session>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Session>();
+    std::thread::Builder::new()
+        .name("rush-session".into())
+        .spawn(move || writer_loop(&p, &rx))
+        .ok()
+        .map(|_| tx)
+}
+
+fn writer_loop(path: &Path, rx: &Receiver<Session>) {
+    while let Ok(mut s) = rx.recv() {
+        loop {
+            match rx.recv_timeout(SAVE_DELAY) {
+                Ok(next) => s = next,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
         }
-        Some(heir)
-    }
-
-    /// Índice do espaço na lista (para atalhos e a barra de pontos).
-    pub fn index_of(&self, id: u64) -> Option<usize> {
-        self.workspaces.iter().position(|w| w.id == id)
+        if let Err(e) = save(path, &s) {
+            eprintln!("rush: não foi possível gravar a sessão: {e}");
+        }
     }
 }
 
@@ -210,56 +237,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspaces_add_rename_remove() {
-        let mut s = Session::new(None);
-        let a = s.add("");
-        assert_eq!(s.get(a).unwrap().name, "Espaço 2");
-        assert_ne!(s.get(a).unwrap().color, s.get(0).unwrap().color);
-        s.rename(a, "  Trabalho ");
-        assert_eq!(s.get(a).unwrap().name, "Trabalho");
-        s.active = a;
-        s.tabs.push(SavedTab {
-            url: "https://a.test/".into(),
-            title: "A".into(),
-            pinned: false,
-            group: a,
-            muted: false,
-        });
-        assert_eq!(s.remove(a), Some(0));
-        assert_eq!(s.active, 0);
-        assert_eq!(s.tabs[0].group, 0, "abas vão para o vizinho");
-        assert_eq!(s.remove(0), None, "o último espaço fica");
+    fn session_roundtrip_trims_history_and_drops_bad_tabs() {
+        let long: Vec<String> = (0..80).map(|i| format!("https://a.test/{i}")).collect();
+        let s = Session {
+            tabs: vec![
+                SavedTab::new("Longa", &long, 70),
+                SavedTab::new("Curta", &["about:home".to_string()], 5),
+            ],
+            active: 1,
+            ..Session::default()
+        };
+        assert_eq!(s.tabs[0].history.len(), MAX_HISTORY);
+        assert_eq!(s.tabs[0].url(), Some("https://a.test/70"));
+        assert_eq!(s.tabs[1].index, 0);
+        let back = Session::from_json(&Json::parse(&s.to_json().to_compact()).unwrap());
+        assert_eq!(back, s);
+        let j = Json::parse(
+            r#"{"active":9,"tabs":[{"history":[]},{"title":"x","index":3,"history":["https://b.test/"]}]}"#,
+        )
+        .unwrap();
+        let s = Session::from_json(&j);
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!((s.active, s.tabs[0].index), (0, 0));
     }
 
     #[test]
-    fn persists_tabs_and_workspaces() {
-        let dir = std::env::temp_dir().join(format!("rush-session-test-{}", std::process::id()));
+    fn writer_saves_and_flushes_atomically() {
+        let dir = std::env::temp_dir().join(format!("rush-sessao-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut s = Session::load(Some(&dir));
-        let w = s.add("Estudos");
-        s.cycle_color(w);
-        s.active = w;
-        s.tabs = vec![
-            SavedTab {
-                url: "https://fixa.test/".into(),
-                title: "Fixa".into(),
-                pinned: true,
-                group: 0,
-                muted: true,
-            },
-            SavedTab {
-                url: "https://b.test/".into(),
-                title: "B".into(),
-                pinned: false,
-                group: w,
-                muted: false,
-            },
-        ];
-        s.save();
-        let r = Session::load(Some(&dir));
-        assert_eq!(r.workspaces, s.workspaces);
-        assert_eq!(r.active, w);
-        assert_eq!(r.tabs, s.tabs);
+        let p = dir.join("session.json");
+        let mut w = Writer::new(Some(p.clone()));
+        let s = Session {
+            tabs: vec![SavedTab::new("t", &["https://c.test/".to_string()], 0)],
+            active: 0,
+            ..Session::default()
+        };
+        w.update(s.clone());
+        w.flush();
+        assert_eq!(load(&p), Some(s));
+        assert!(!dir.join("session.json.tmp").exists());
+        w.forget();
+        assert!(load(&p).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_muted_and_workspaces_survive() {
+        let mut s = Session::default();
+        let w = s.workspaces.add("Trabalho");
+        s.workspaces.active = w;
+        let mut a = SavedTab::new("Fixa", &["https://fixa.test/".to_string()], 0);
+        a.pinned = true;
+        a.muted = true;
+        let mut b = SavedTab::new("B", &["https://b.test/".to_string()], 0);
+        b.group = w;
+        s.tabs = vec![a, b];
+        let back = Session::from_json(&Json::parse(&s.to_json().to_compact()).unwrap());
+        assert_eq!(back, s);
+        // Espaço que sumiu: a aba volta para o primeiro.
+        let j = Json::parse(r#"{"tabs":[{"group":7,"history":["https://c.test/"]}]}"#).unwrap();
+        assert_eq!(Session::from_json(&j).tabs[0].group, 0);
     }
 }

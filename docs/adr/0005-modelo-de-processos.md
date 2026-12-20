@@ -102,7 +102,7 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
 
 - Mensagem: `u32` de tamanho (little-endian) + tag + campos. Teto de 64 MiB
   por mensagem; tamanho 0 ou acima do teto é erro de enquadramento.
-- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 1`); versão diferente
+- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 3`); versão diferente
   encerra o processo.
 - Tudo tem teto: URL 2 MiB, texto 64 KiB, 256 cabeçalhos, corpo
   64 MiB − 1 MiB, 256 retângulos, lado da superfície 16384 px, nome de tecla

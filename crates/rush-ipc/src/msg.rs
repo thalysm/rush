@@ -6,10 +6,11 @@
 //! números e enumerações; o navegador trata o renderer como hostil e encerra
 //! o processo na primeira mensagem inválida.
 
+pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 3;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -296,6 +297,27 @@ pub struct PageStats {
     pub layout_ms: f32,
 }
 
+/// Preferências do usuário que o renderer aplica (configurações do
+/// navegador): valem a partir da próxima página carregada, e as de quadro
+/// na hora.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RendererPrefs {
+    pub js: bool,
+    pub reduced_motion: bool,
+    /// Quadros por segundo: 60, 120 ou 0 (sem limite).
+    pub frame_rate: u32,
+    pub font_serif: String,
+    pub font_sans: String,
+    pub font_mono: String,
+    /// Tamanho mínimo de fonte (px; 0 = sem mínimo).
+    pub min_font_size: f32,
+}
+
+/// Teto de uma mensagem do canal privilegiado (páginas `about:`).
+pub const MAX_PRIVILEGED: usize = 16 << 20;
+/// Teto de um nome de fonte nas preferências.
+pub const MAX_FONT_NAME: usize = 128;
+
 /// Navegador → renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToRenderer {
@@ -394,9 +416,9 @@ pub enum ToRenderer {
     },
     /// Navegação SPA no histórico (`history.go(delta)` disparando `popstate`).
     HistoryGo(i32),
-    /// Resposta a um `InternalCall` (`json` é o resultado ou a mensagem de
-    /// erro).
-    InternalReply {
+    /// Resposta do navegador a um pedido da página que traz dados (o texto
+    /// lido da área de transferência): `json` é o resultado ou o erro.
+    BrowserReply {
         id: u32,
         ok: bool,
         json: String,
@@ -406,6 +428,13 @@ pub enum ToRenderer {
         id: u32,
         state: PermissionState,
     },
+    /// Resposta ou evento do CDM (EME).
+    Cdm(CdmReply),
+    /// Resposta ou aviso do navegador para a página interna (JSON). Só
+    /// processos travados num documento `about:` privilegiado recebem.
+    Privileged(String),
+    /// Preferências do usuário (configurações do navegador).
+    Prefs(RendererPrefs),
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -418,6 +447,8 @@ pub struct MediaStateMsg {
     pub paused: bool,
     pub ended: bool,
     pub error: bool,
+    /// Amostras cifradas esperando chave (evento `waitingforkey`).
+    pub waiting_for_key: bool,
 }
 
 /// Comando de mídia do renderer para o processo do navegador.
@@ -453,6 +484,9 @@ pub enum MediaCommandKind {
     MseEnd(bool),
     /// Velocidade de reprodução (`playbackRate`, ex. 0.5, 1.0, 1.5, 2.0).
     SetPlaybackRate(f64),
+    /// `HTMLMediaElement.setMediaKeys`: o `MediaKeys` (número da página)
+    /// que decifra as amostras deste elemento, ou nenhum.
+    SetMediaKeys(Option<u32>),
 }
 
 /// Faixa de um `SourceBuffer` (MSE).
@@ -478,6 +512,8 @@ pub struct MseSampleMsg {
     pub duration: f64,
     pub keyframe: bool,
     pub data: Vec<u8>,
+    /// Amostra cifrada: como decifrá-la.
+    pub enc: Option<MseEncryptionMsg>,
 }
 
 /// Faixas por segmento de inicialização.
@@ -630,15 +666,6 @@ pub enum ToBrowser {
     },
     /// Pedido de tela cheia (`requestFullscreen` / `exitFullscreen`).
     Fullscreen(bool),
-    /// Chamada de uma página interna (`about:`) às funções do navegador
-    /// (histórico, favoritos, downloads...). O navegador recusa e trata
-    /// como hostil se o documento não for `about:`.
-    InternalCall {
-        id: u32,
-        method: String,
-        /// Argumentos em JSON.
-        args: String,
-    },
     /// Pedido (ou consulta, com `prompt` falso) de uma permissão para a
     /// origem do documento. `kind` é o nome da Permissions API
     /// (`notifications`, `geolocation`, `camera`...).
@@ -652,6 +679,12 @@ pub enum ToBrowser {
         title: String,
         body: String,
     },
+    /// Pedido ao CDM (EME).
+    Cdm(CdmRequest),
+    /// Mensagem de uma página interna privilegiada (`about:settings`) ao
+    /// navegador (JSON). O navegador confere o documento travado no
+    /// processo; de qualquer outro, é violação de protocolo.
+    Privileged(String),
 }
 
 // --------------------------------------------------------------- validação
@@ -1072,6 +1105,7 @@ impl ToRenderer {
                 e.bool(st.paused);
                 e.bool(st.ended);
                 e.bool(st.error);
+                e.bool(st.waiting_for_key);
                 e.finish()
             }
             ToRenderer::MediaFrame { id, w, h, rgba } => {
@@ -1087,7 +1121,7 @@ impl ToRenderer {
                 e.u32(*delta as u32);
                 e.finish()
             }
-            ToRenderer::InternalReply { id, ok, json } => {
+            ToRenderer::BrowserReply { id, ok, json } => {
                 let mut e = Enc::new(70);
                 e.u32(*id);
                 e.bool(*ok);
@@ -1098,6 +1132,27 @@ impl ToRenderer {
                 let mut e = Enc::new(71);
                 e.u32(*id);
                 e.u8(*state as u8);
+                e.finish()
+            }
+            ToRenderer::Cdm(r) => {
+                let mut e = Enc::new(26);
+                crate::eme::put_reply(&mut e, r);
+                e.finish()
+            }
+            ToRenderer::Privileged(m) => {
+                let mut e = Enc::new(64);
+                e.str(m);
+                e.finish()
+            }
+            ToRenderer::Prefs(p) => {
+                let mut e = Enc::new(65);
+                e.bool(p.js);
+                e.bool(p.reduced_motion);
+                e.u32(p.frame_rate);
+                e.str(&p.font_serif);
+                e.str(&p.font_sans);
+                e.str(&p.font_mono);
+                e.f32(p.min_font_size);
                 e.finish()
             }
         }
@@ -1314,6 +1369,7 @@ impl ToRenderer {
                 let paused = d.bool()?;
                 let ended = d.bool()?;
                 let error = d.bool()?;
+                let waiting_for_key = d.bool()?;
                 ToRenderer::MediaState(MediaStateMsg {
                     id,
                     ready_state,
@@ -1322,6 +1378,7 @@ impl ToRenderer {
                     paused,
                     ended,
                     error,
+                    waiting_for_key,
                 })
             }
             24 => {
@@ -1345,7 +1402,7 @@ impl ToRenderer {
                 ToRenderer::MediaFrame { id, w, h, rgba }
             }
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
-            70 => ToRenderer::InternalReply {
+            70 => ToRenderer::BrowserReply {
                 id: d.u32()?,
                 ok: d.bool()?,
                 json: String::from_utf8(d.bytes(MAX_INTERNAL)?.to_vec())
@@ -1360,6 +1417,25 @@ impl ToRenderer {
                     _ => return Err(DecodeError("estado de permissão inválido")),
                 },
             },
+            26 => ToRenderer::Cdm(crate::eme::get_reply(&mut d)?),
+            64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
+            65 => {
+                let js = d.bool()?;
+                let reduced_motion = d.bool()?;
+                let frame_rate = d.u32()?;
+                if !matches!(frame_rate, 0 | 60 | 120) {
+                    return Err(DecodeError("taxa de quadros inválida"));
+                }
+                ToRenderer::Prefs(RendererPrefs {
+                    js,
+                    reduced_motion,
+                    frame_rate,
+                    font_serif: d.str(MAX_FONT_NAME)?,
+                    font_sans: d.str(MAX_FONT_NAME)?,
+                    font_mono: d.str(MAX_FONT_NAME)?,
+                    min_font_size: d.f32_in(0.0, 72.0)?,
+                })
+            }
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1668,6 +1744,7 @@ impl ToBrowser {
                             e.u64(s.duration.to_bits());
                             e.bool(s.keyframe);
                             e.bytes(&s.data);
+                            crate::eme::put_encryption(&mut e, s.enc.as_ref());
                         }
                     }
                     MediaCommandKind::MseRemove { keys, start, end } => {
@@ -1691,19 +1768,19 @@ impl ToBrowser {
                         e.u8(12);
                         e.u64(rate.to_bits());
                     }
+                    MediaCommandKind::SetMediaKeys(keys) => {
+                        e.u8(13);
+                        e.bool(keys.is_some());
+                        if let Some(k) = keys {
+                            e.u32(*k);
+                        }
+                    }
                 }
                 e.finish()
             }
             ToBrowser::Fullscreen(on) => {
                 let mut e = Enc::new(33);
                 e.bool(*on);
-                e.finish()
-            }
-            ToBrowser::InternalCall { id, method, args } => {
-                let mut e = Enc::new(70);
-                e.u32(*id);
-                e.str(method);
-                e.bytes(args.as_bytes());
                 e.finish()
             }
             ToBrowser::PermissionRequest { id, kind, prompt } => {
@@ -1717,6 +1794,16 @@ impl ToBrowser {
                 let mut e = Enc::new(72);
                 e.str(title);
                 e.str(body);
+                e.finish()
+            }
+            ToBrowser::Cdm(r) => {
+                let mut e = Enc::new(34);
+                crate::eme::put_request(&mut e, r);
+                e.finish()
+            }
+            ToBrowser::Privileged(m) => {
+                let mut e = Enc::new(64);
+                e.str(m);
                 e.finish()
             }
         }
@@ -2017,6 +2104,7 @@ impl ToBrowser {
                                 duration: media_time(&mut d, false)?.max(0.0),
                                 keyframe: d.bool()?,
                                 data: d.bytes(MAX_BODY)?.to_vec(),
+                                enc: crate::eme::get_encryption(&mut d)?,
                             });
                         }
                         MediaCommandKind::MseSamples(samples)
@@ -2051,24 +2139,16 @@ impl ToBrowser {
                         };
                         MediaCommandKind::SetPlaybackRate(rate)
                     }
+                    13 => MediaCommandKind::SetMediaKeys(if d.bool()? {
+                        Some(d.u32()?)
+                    } else {
+                        None
+                    }),
                     _ => return Err(DecodeError("comando de mídia desconhecido")),
                 };
                 ToBrowser::MediaCommand { id, cmd }
             }
             33 => ToBrowser::Fullscreen(d.bool()?),
-            70 => {
-                let id = d.u32()?;
-                let method = d.str(128)?;
-                if !method
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
-                {
-                    return Err(DecodeError("método inválido"));
-                }
-                let args = String::from_utf8(d.bytes(MAX_INTERNAL)?.to_vec())
-                    .map_err(|_| DecodeError("texto inválido"))?;
-                ToBrowser::InternalCall { id, method, args }
-            }
             71 => ToBrowser::PermissionRequest {
                 id: d.u32()?,
                 kind: d.str(64)?,
@@ -2078,6 +2158,8 @@ impl ToBrowser {
                 title: d.str(1024)?,
                 body: d.str(MAX_TEXT)?,
             },
+            34 => ToBrowser::Cdm(crate::eme::get_request(&mut d)?),
+            64 => ToBrowser::Privileged(d.str(MAX_PRIVILEGED)?),
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;

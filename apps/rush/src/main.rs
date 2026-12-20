@@ -5,9 +5,14 @@ mod app;
 mod bookmarks;
 mod convert;
 mod downloads;
+#[cfg(test)]
+mod eme_e2e;
 mod headless;
 mod history;
 mod host;
+mod hud;
+mod icon_sheet;
+mod icons;
 mod internal;
 mod internal_api;
 mod internal_pages;
@@ -17,16 +22,24 @@ mod json;
 mod media;
 mod mse_player;
 mod notify;
+#[cfg(windows)]
+mod overlay;
 mod permissions;
+mod policy;
+mod privileged;
 mod raster;
 mod renderer;
 mod session;
+mod settings;
+mod shortcuts;
 mod storage;
 mod tab_audio;
+mod theme;
 mod ui;
 mod video;
 mod vstats;
 mod webfonts;
+mod workspaces;
 
 use winit::event_loop::{ControlFlow, EventLoop};
 
@@ -167,6 +180,9 @@ fn main() {
             }
         }
         return;
+    }
+    if args.get(1).map(String::as_str) == Some("--icon-sheet") {
+        run_cli("--icon-sheet", icon_sheet::run(&args[2..], &fonts));
     }
     if args.get(1).map(String::as_str) == Some("--compare") {
         match headless::compare(&args[2..]) {

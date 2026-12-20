@@ -223,11 +223,11 @@ impl Permissions {
         for o in origins {
             let mut perms = Json::obj();
             for (k, s) in &self.saved[o] {
-                perms.set(k.key(), s.key());
+                perms.put(k.key(), s.key());
             }
             root.set(o, perms);
         }
-        if let Err(e) = json::write_atomic(path, &root.dump_pretty()) {
+        if let Err(e) = json::write_atomic(path, &root.to_pretty()) {
             eprintln!("rush: não foi possível gravar as permissões: {e}");
         }
     }

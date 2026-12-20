@@ -1,0 +1,117 @@
+// Canal das páginas internas com o navegador (`window.rushSettings`).
+// Instalado pelo renderer só no documento principal de about:settings,
+// about:welcome, about:https-only, about:history, about:bookmarks e
+// about:downloads. Recebe `send` (texto para o navegador)
+// por parâmetro e devolve a função que recebe as respostas.
+(function (send) {
+  'use strict';
+  var state = null;
+  var meta = null;
+  var theme = null;
+  var subs = [];
+  var waiting = [];
+  var pending = {};
+  var seq = 0;
+
+  function post(op, args) {
+    var m = args || {};
+    m.op = op;
+    m.id = ++seq;
+    return new Promise(function (resolve) {
+      pending[m.id] = resolve;
+      send(JSON.stringify(m));
+    });
+  }
+
+  function each(list, fn) {
+    for (var i = 0; i < list.length; i++) {
+      try {
+        fn(list[i]);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+  }
+
+  function recv(text) {
+    var m;
+    try {
+      m = JSON.parse(text);
+    } catch (e) {
+      return;
+    }
+    if (m.type === 'state') {
+      state = m.settings;
+      meta = m.meta || meta;
+      theme = m.theme || theme;
+      var ready = waiting;
+      waiting = [];
+      each(ready, function (f) { f(api); });
+      each(subs.slice(), function (f) { f(state, theme, meta); });
+    } else if (m.type === 'reply') {
+      var r = pending[m.id];
+      delete pending[m.id];
+      if (r) r(m);
+    }
+  }
+
+  function get(key) {
+    if (!state || !key) return state;
+    var parts = String(key).split('.');
+    var v = state;
+    for (var i = 0; i < parts.length && v != null; i++) v = v[parts[i]];
+    return v;
+  }
+
+  var api = {
+    // Valor atual (`"appearance.theme"`), ou tudo sem chave.
+    get: get,
+    meta: function () { return meta; },
+    theme: function () { return theme; },
+    // Promessa com `{ ok, error }`.
+    set: function (key, value) { return post('set', { key: key, value: value }); },
+    reset: function (key) { return post('reset', { key: key || null }); },
+    // `cb(settings, theme, meta)` agora (se já chegou) e a cada mudança.
+    subscribe: function (cb) {
+      subs.push(cb);
+      if (state) cb(state, theme, meta);
+      return function () {
+        var i = subs.indexOf(cb);
+        if (i >= 0) subs.splice(i, 1);
+      };
+    },
+    ready: function (cb) {
+      if (state) cb(api);
+      else waiting.push(cb);
+    },
+    // O navegador grava a próxima combinação de teclas (Esc cancela).
+    recordShortcut: function (action) { return post('recordShortcut', { action: action }); },
+    cancelRecording: function () { return post('cancelRecording'); },
+    pickFolder: function () { return post('pickFolder'); },
+    pickWallpaper: function () { return post('pickWallpaper'); },
+    // `['cookies', 'cache', 'history']`.
+    clearNow: function (what) { return post('clearNow', { what: what }); },
+    finishWelcome: function () { return post('finishWelcome'); },
+    allowHttp: function (url) { return post('allowHttp', { url: url }); },
+    back: function () { return post('back'); },
+    open: function (url) { return post('open', { url: url }); },
+    // Funções de dados de about:history, about:bookmarks e about:downloads:
+    // promessa com o resultado (ou rejeitada com o erro).
+    call: function (method, args) {
+      return post('call', { method: String(method), args: args === undefined ? {} : args })
+        .then(function (m) {
+          if (!m.ok) throw new Error(m.error || 'erro');
+          return m.value;
+        });
+    }
+  };
+  if (Object.freeze) Object.freeze(api);
+  Object.defineProperty(window, 'rushSettings', {
+    value: api,
+    enumerable: false,
+    configurable: false,
+    writable: false
+  });
+  send(JSON.stringify({ op: 'hello', id: 0 }));
+  return recv;
+})

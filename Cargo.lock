@@ -1591,16 +1591,20 @@ dependencies = [
 name = "rush"
 version = "0.1.0"
 dependencies = [
+ "rush-cdm",
  "rush-codec",
  "rush-core",
+ "rush-dom",
  "rush-engine",
  "rush-gfx",
  "rush-html",
  "rush-image",
  "rush-ipc",
  "rush-media",
+ "rush-mfplayer",
  "rush-net",
  "rush-paint",
+ "rush-style",
  "rush-svg",
  "rush-sys",
  "rush-text",
@@ -1616,6 +1620,15 @@ version = "0.1.0"
 dependencies = [
  "rush-css",
  "rush-gfx",
+]
+
+[[package]]
+name = "rush-cdm"
+version = "0.1.0"
+dependencies = [
+ "rush-ipc",
+ "rush-media",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1708,6 +1721,17 @@ name = "rush-media"
 version = "0.1.0"
 
 [[package]]
+name = "rush-mfplayer"
+version = "0.1.0"
+dependencies = [
+ "rush-engine",
+ "rush-net",
+ "windows",
+ "windows-core",
+ "winit",
+]
+
+[[package]]
 name = "rush-net"
 version = "0.1.0"
 dependencies = [
@@ -1771,11 +1795,13 @@ name = "rush-webapi"
 version = "0.1.0"
 dependencies = [
  "rush-canvas",
+ "rush-cdm",
  "rush-css",
  "rush-dom",
  "rush-engine",
  "rush-gfx",
  "rush-html",
+ "rush-ipc",
  "rush-js",
  "rush-layout",
  "rush-media",

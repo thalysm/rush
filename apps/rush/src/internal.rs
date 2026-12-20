@@ -126,12 +126,14 @@ impl ResourceLoader for AppLoader {
     }
 
     fn fetch(&self, url: &str) -> Result<Resource, String> {
-        // Histórico, favoritos e downloads (com os dados embutidos).
-        if let Some(html) = crate::internal_pages::page(url) {
+        // Configurações, boas-vindas e aviso do modo só HTTPS; histórico,
+        // favoritos e downloads (com os dados embutidos).
+        let page = crate::privileged::page_html(url).or_else(|| crate::internal_pages::page(url));
+        if let Some(html) = page {
             return Ok(Resource {
                 url: url.into(),
                 status: 200,
-                content_type: "text/html".into(),
+                content_type: "text/html; charset=utf-8".into(),
                 body: html.into_bytes(),
             });
         }

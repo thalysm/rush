@@ -5,7 +5,8 @@
 //! (`ftyp`, `styp`, `sidx`, `emsg`, `free`, `skip`, `prft`, `mfra`...) são
 //! descartadas à medida que chegam, sem ocupar memória.
 
-use crate::bits::{boxes, child, head, Head, Rd};
+use crate::bits::{boxes, child, head, raw_children, Head, Rd};
+use crate::cenc::{self, InitData, KeyInfo, MoofCtx, SampleEncryption, TrackProtection};
 use crate::mp4::{parse_moov, Trex};
 use crate::{fail, Event, MediaError, Res, Sample, TrackInfo, TrackKind};
 
@@ -24,6 +25,9 @@ struct FragTrack {
     /// Segundos somados pelo edit list do segmento de inicialização (como
     /// no Chrome: o vídeo com quadros B começa em 0, não em um quadro).
     shift: f64,
+    /// Faixa cifrada: proteção do `tenc` e grupos `seig` do `stbl`.
+    prot: Option<TrackProtection>,
+    seig: Vec<KeyInfo>,
 }
 
 /// Amostra descrita por um `moof` cujos bytes ainda não chegaram.
@@ -36,6 +40,7 @@ struct Pending {
     pts: f64,
     duration: f64,
     key: bool,
+    enc: Option<SampleEncryption>,
 }
 
 /// Demuxer de MP4 fragmentado em fluxo. Os tempos saem em segundos, como
@@ -156,10 +161,16 @@ impl FragmentedParser {
             let body = &rest[hdr..size as usize];
             match &kind {
                 b"moov" => {
-                    self.init(body)?;
+                    let prot = self.init(body)?;
                     ev.push(Event::Init(self.infos.clone()));
+                    ev.extend(prot.map(Event::Protection));
                 }
-                b"moof" => self.moof(body, start)?,
+                b"moof" => {
+                    let pssh = self.moof(body, start, start + hdr as u64)?;
+                    if !pssh.is_empty() {
+                        ev.push(Event::Protection(InitData::Pssh(pssh)));
+                    }
+                }
                 _ => {
                     let s = self.mdat(body, start + hdr as u64);
                     if !s.is_empty() {
@@ -171,7 +182,8 @@ impl FragmentedParser {
         }
     }
 
-    fn init(&mut self, moov: &[u8]) -> Res<()> {
+    /// Lê o `moov`; devolve os dados de inicialização se houver faixa cifrada.
+    fn init(&mut self, moov: &[u8]) -> Res<Option<InitData>> {
         let tracks = parse_moov(moov, 0)?;
         self.pending.clear();
         let old = std::mem::take(&mut self.tracks);
@@ -187,13 +199,26 @@ impl FragmentedParser {
                     .find(|o| o.id == t.info.id)
                     .map_or(0, |o| o.next_dts),
                 shift: t.shift,
+                prot: t.info.protection.clone(),
+                seig: t.seig.clone(),
             })
             .collect();
         self.infos = tracks.into_iter().map(|t| t.info).collect();
-        Ok(())
+        let pssh = raw_children(moov, b"pssh")?.concat();
+        if !pssh.is_empty() {
+            return Ok(Some(InitData::Pssh(pssh)));
+        }
+        let mut kids: Vec<[u8; 16]> = Vec::new();
+        for p in self.infos.iter().filter_map(|t| t.protection.as_ref()) {
+            if p.default.protected && !kids.contains(&p.default.kid) {
+                kids.push(p.default.kid);
+            }
+        }
+        Ok((!kids.is_empty()).then_some(InitData::KeyIds(kids)))
     }
 
-    fn moof(&mut self, moof: &[u8], moof_start: u64) -> Res<()> {
+    /// Lê um `moof`; devolve as caixas `pssh` dele, concatenadas.
+    fn moof(&mut self, moof: &[u8], moof_start: u64, body_start: u64) -> Res<Vec<u8>> {
         if self.tracks.is_empty() {
             return fail("moof antes do segmento de inicialização");
         }
@@ -203,14 +228,21 @@ impl FragmentedParser {
         for c in boxes(moof) {
             let (k, traf) = c?;
             if &k == b"traf" {
-                prev_end = self.traf(traf, moof_start, prev_end)?;
+                prev_end = self.traf(traf, moof_start, prev_end, moof, body_start)?;
             }
         }
-        Ok(())
+        Ok(raw_children(moof, b"pssh")?.concat())
     }
 
     /// Lê um `traf`; devolve o fim dos dados dele (base implícita do próximo).
-    fn traf(&mut self, traf: &[u8], moof_start: u64, prev_end: u64) -> Res<u64> {
+    fn traf(
+        &mut self,
+        traf: &[u8],
+        moof_start: u64,
+        prev_end: u64,
+        moof_body: &[u8],
+        body_start: u64,
+    ) -> Res<u64> {
         let Some(tfhd) = child(traf, b"tfhd")? else {
             return fail("traf sem tfhd");
         };
@@ -249,6 +281,7 @@ impl FragmentedParser {
             (t.timescale, t.audio, t.shift)
         });
 
+        let first = self.pending.len();
         let mut data = base;
         for c in boxes(traf) {
             let (k, trun) = c?;
@@ -301,6 +334,7 @@ impl FragmentedParser {
                         pts: (d + f64::from(cto)) / ts + shift,
                         duration: f64::from(dur) / ts,
                         key: audio || depends_on == 2 || !non_sync,
+                        enc: None,
                     });
                 }
                 data = data.saturating_add(u64::from(size));
@@ -309,6 +343,18 @@ impl FragmentedParser {
         }
         if let Some(i) = ti {
             self.tracks[i].next_dts = dts;
+            if let Some(prot) = self.tracks[i].prot.as_ref() {
+                let count = self.pending.len() - first;
+                let ctx = MoofCtx {
+                    body: moof_body,
+                    body_start,
+                    base,
+                };
+                let encs = cenc::traf_encryption(traf, prot, &self.tracks[i].seig, count, &ctx)?;
+                for (p, e) in self.pending[first..].iter_mut().zip(encs) {
+                    p.enc = e;
+                }
+            }
         }
         Ok(data)
     }
@@ -318,7 +364,7 @@ impl FragmentedParser {
         let end = start + body.len() as u64;
         let tracks = &self.tracks;
         let mut out = Vec::new();
-        self.pending.retain(|p| {
+        self.pending.retain_mut(|p| {
             let p_end = p.offset.saturating_add(u64::from(p.size));
             if p.offset < start || p_end > end {
                 return true;
@@ -331,6 +377,7 @@ impl FragmentedParser {
                 duration: p.duration,
                 keyframe: p.key,
                 data: body[a..a + p.size as usize].to_vec(),
+                encryption: p.enc.take(),
             });
             false
         });

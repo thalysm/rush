@@ -102,10 +102,10 @@ impl Node {
             .with("added", self.added);
         match &self.kind {
             Kind::Url(u) => {
-                o.set("url", u.as_str());
+                o.put("url", u.as_str());
             }
             Kind::Folder(c) => {
-                o.set("children", Json::Arr(c.iter().map(Node::to_json).collect()));
+                o.put("children", Json::Arr(c.iter().map(Node::to_json).collect()));
             }
         }
         o
@@ -113,9 +113,9 @@ impl Node {
 
     fn from_json(v: &Json) -> Option<Node> {
         let id = v.u64("id")?;
-        let title = v.str("title").unwrap_or("").to_string();
+        let title = v.get_str("title").unwrap_or("").to_string();
         let added = v.u64("added").unwrap_or(0);
-        let kind = match v.str("url") {
+        let kind = match v.get_str("url") {
             Some(u) => Kind::Url(u.to_string()),
             None => Kind::Folder(
                 v.arr("children")
@@ -200,9 +200,9 @@ impl Bookmarks {
         if let Some(old) = profile.map(|p| p.join("bookmarks.jsonl")) {
             if let Ok(text) = std::fs::read_to_string(&old) {
                 for line in text.lines() {
-                    if let Some(v) = Json::parse(line.trim()) {
-                        if let Some(url) = v.str("url") {
-                            let title = v.str("title").unwrap_or("").to_string();
+                    if let Ok(v) = Json::parse(line.trim()) {
+                        if let Some(url) = v.get_str("url") {
+                            let title = v.get_str("title").unwrap_or("").to_string();
                             let id = b.add(BAR, &title, url, None);
                             if let (Some(id), Some(ts)) = (id, v.u64("ts")) {
                                 if let Some(n) = b.root.find_mut(id) {
@@ -224,7 +224,7 @@ impl Bookmarks {
             .with("version", 1u64)
             .with("next_id", self.next_id)
             .with("root", self.root.to_json());
-        if let Err(e) = json::write_atomic(path, &v.dump_pretty()) {
+        if let Err(e) = json::write_atomic(path, &v.to_pretty()) {
             eprintln!("rush: não foi possível gravar os favoritos: {e}");
         }
     }
@@ -879,8 +879,8 @@ mod tests {
             fn go(n: &Node) -> Json {
                 let mut o = Json::obj().with("title", n.title.as_str());
                 match &n.kind {
-                    Kind::Url(u) => o.set("url", u.as_str()),
-                    Kind::Folder(k) => o.set("children", Json::Arr(k.iter().map(go).collect())),
+                    Kind::Url(u) => o.put("url", u.as_str()),
+                    Kind::Folder(k) => o.put("children", Json::Arr(k.iter().map(go).collect())),
                 };
                 o
             }

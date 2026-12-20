@@ -1064,6 +1064,18 @@ impl Renderer {
                 self.cfg.js = js;
                 rush_engine::set_prefers_reduced_motion(reduced_motion);
             }
+            ToRenderer::Prefs(p) => self.apply_prefs(&p),
+            ToRenderer::Privileged(msg) => {
+                // Só a página interna com o canal instalado recebe.
+                if let Some(p) = self.page.as_mut() {
+                    if crate::privileged::is_privileged(&p.page.url) {
+                        if let Some(js) = p.js.as_mut() {
+                            js.dispatch_embedder(&mut p.page, &msg);
+                            let _ = self.tx.send(Event::Js);
+                        }
+                    }
+                }
+            }
             ToRenderer::Commit(c) => self.commit(c),
             ToRenderer::Resize { view, surface } => {
                 self.view = view;
@@ -1134,7 +1146,7 @@ impl Renderer {
                 }
                 self.input(event);
             }
-            ToRenderer::InternalReply { id, ok, json } => {
+            ToRenderer::BrowserReply { id, ok, json } => {
                 if let Some(p) = self.page.as_mut() {
                     if let Some(js) = p.js.as_mut() {
                         js.browser_reply(&mut p.page, id, ok, &json);
@@ -1238,11 +1250,18 @@ impl Renderer {
                             st.ended,
                             st.error,
                         );
+                        js.apply_waiting_for_key(st.id, st.waiting_for_key);
                         // Não marca `dom_dirty` sem mutações: `MediaState` chega a cada 100ms
                         // durante o vídeo e `Event::Js` já dispara `js.pump()`, que só invalida
                         // o DOM de forma granular se algum listener realmente alterou o documento.
                         let _ = self.tx.send(Event::Js);
                     }
+                }
+            }
+            ToRenderer::Cdm(reply) => {
+                if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
+                    js.apply_cdm_reply(reply);
+                    let _ = self.tx.send(Event::Js);
                 }
             }
             ToRenderer::MediaFrame { id, w, h, rgba } => {
@@ -1409,6 +1428,35 @@ impl Renderer {
         }
     }
 
+    /// Preferências do usuário: JS e movimento valem na próxima página; as
+    /// fontes e o tamanho mínimo, nos próximos estilos; os quadros, já.
+    fn apply_prefs(&mut self, p: &rush_ipc::RendererPrefs) {
+        self.cfg.js = p.js;
+        rush_engine::set_prefers_reduced_motion(p.reduced_motion);
+        let hz = if p.frame_rate == 0 {
+            240.0
+        } else {
+            p.frame_rate as f64
+        };
+        self.clock.interval = 1000.0 / hz;
+        use rush_gfx::family;
+        let mut changed = false;
+        for (id, name) in [
+            (family::SERIF, &p.font_serif),
+            (family::SANS_SERIF, &p.font_sans),
+            (family::MONOSPACE, &p.font_mono),
+        ] {
+            changed |= self.fonts.set_generic_family(id, Some(name));
+        }
+        if (rush_style::minimum_font_size() - p.min_font_size).abs() > f32::EPSILON {
+            rush_style::set_minimum_font_size(p.min_font_size);
+            changed = true;
+        }
+        if changed {
+            self.full = true;
+        }
+    }
+
     fn on_loaded(
         &mut self,
         nav: u64,
@@ -1435,30 +1483,42 @@ impl Renderer {
         page.stats.fonts = webfonts::register(&self.fonts, font_owner, fonts);
         page.stats.font_ms += t0.elapsed().as_millis() as u32;
         self.fonts.retain_owners(|o| o == font_owner);
-        // Páginas internas com ponte (histórico, favoritos, downloads) e as
-        // páginas de erro do próprio navegador rodam JS; as outras `about:`
-        // não.
-        let ours = error || crate::internal_api::is_internal(&page.url);
-        let js = (self.cfg.js && (ours || !page.url.starts_with("about:"))).then(|| {
-            let local_storage = self.preloaded_storage.take().unwrap_or_default();
-            let tx = Mutex::new(self.tx.clone());
-            let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                if let Ok(t) = tx.lock() {
-                    let _ = t.send(Event::Js);
-                }
+        // Páginas internas não rodam JS, exceto as privilegiadas
+        // (configurações, histórico, favoritos, downloads), que sempre rodam
+        // e recebem o canal. As páginas de erro do navegador seguem a
+        // preferência de JS (o script delas é nosso: "Avançado").
+        let privileged = !error && crate::privileged::is_privileged(&page.url);
+        let js = ((self.cfg.js && (error || !page.url.starts_with("about:"))) || privileged)
+            .then(|| {
+                let local_storage = self.preloaded_storage.take().unwrap_or_default();
+                let tx = Mutex::new(self.tx.clone());
+                let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    if let Ok(t) = tx.lock() {
+                        let _ = t.send(Event::Js);
+                    }
+                });
+                let loader: Arc<dyn ResourceLoader> = self.loader.clone();
+                PageJs::attach(
+                    &mut page,
+                    loader,
+                    (self.view.width, self.view.height),
+                    local_storage,
+                    waker,
+                )
             });
-            let loader: Arc<dyn ResourceLoader> = self.loader.clone();
-            PageJs::attach(
-                &mut page,
-                loader,
-                (self.view.width, self.view.height),
-                local_storage,
-                waker,
-            )
-        });
         let js = js.map(|mut j| {
             if self.has_opener {
                 j.set_has_opener(&mut page, true);
+            }
+            if privileged {
+                match j.install_embedder(&mut page, crate::privileged::bootstrap()) {
+                    Ok(()) => {
+                        for m in j.take_embedder() {
+                            self.out.send(&ToBrowser::Privileged(m));
+                        }
+                    }
+                    Err(e) => eprintln!("rush --renderer: canal interno: {e}"),
+                }
             }
             j
         });
@@ -1714,9 +1774,6 @@ impl Renderer {
         }
         for call in out.browser_calls {
             self.out.send(&match call {
-                rush_webapi::BrowserCall::Internal { id, method, args } => {
-                    ToBrowser::InternalCall { id, method, args }
-                }
                 rush_webapi::BrowserCall::Permission { id, name, prompt } => {
                     // Notificações só pedem com cartão depois de um gesto
                     // da pessoa (sem gesto, vira consulta), contra sites
@@ -1763,6 +1820,9 @@ impl Renderer {
                 url: p.page.url.clone(),
                 entries,
             });
+        }
+        for m in out.embedder {
+            self.out.send(&ToBrowser::Privileged(m));
         }
         for (target_origin, data, to_opener) in out.post_messages {
             self.out.send(&ToBrowser::PostMessage {
@@ -1820,6 +1880,7 @@ impl Renderer {
                             duration: s.duration,
                             keyframe: s.keyframe,
                             data: s.data,
+                            enc: s.enc.as_ref().map(rush_cdm::encryption_to_msg),
                         });
                         if size >= 16 << 20 || batch.len() >= rush_ipc::MAX_MSE_SAMPLES {
                             let cmd = MediaCommandKind::MseSamples(std::mem::take(&mut batch));
@@ -1838,8 +1899,19 @@ impl Renderer {
                 MediaCmd::MseDuration(d) => MediaCommandKind::MseDuration(d),
                 MediaCmd::MseEnd(b) => MediaCommandKind::MseEnd(b),
                 MediaCmd::SetPlaybackRate(r) => MediaCommandKind::SetPlaybackRate(r),
+                MediaCmd::SetMediaKeys(k) => MediaCommandKind::SetMediaKeys(k),
             };
             self.out.send(&ToBrowser::MediaCommand { id, cmd: ipc_cmd });
+        }
+        // EME: pedidos ao CDM (que mora no processo do navegador).
+        let cdm = self
+            .page
+            .as_mut()
+            .and_then(|p| p.js.as_mut())
+            .map(|js| js.take_cdm_requests())
+            .unwrap_or_default();
+        for req in cdm {
+            self.out.send(&ToBrowser::Cdm(req));
         }
         if let Some(on) = self
             .page
@@ -3495,5 +3567,138 @@ mod tests {
         // Ctrl+A selects all document text
         r.key_down("a", "KeyA", "", ctrl, false);
         assert_eq!(r.page.as_ref().unwrap().sel_text, "Hello world");
+    }
+
+    /// Carrega `html` em `url` pelo caminho normal (`on_loaded`), roda o JS
+    /// e devolve o título e as mensagens mandadas ao navegador.
+    fn load_and_probe(url: &str, html: &str, js: bool) -> (String, Vec<ToBrowser>) {
+        let (mut r, sent) = test_renderer("", false);
+        r.cfg.js = js;
+        sent.lock().unwrap().clear();
+        let page = Page::from_html(url, html, r.loader.as_ref());
+        r.on_loaded(
+            1,
+            url.into(),
+            false,
+            Ok(Box::new(page)),
+            Vec::new(),
+            HashSet::new(),
+        );
+        for _ in 0..4 {
+            r.last_js_pump = Instant::now() - Duration::from_secs(5);
+            r.pump_js();
+        }
+        let title = r
+            .page
+            .as_ref()
+            .and_then(|p| p.page.doc.title())
+            .unwrap_or_default();
+        let msgs = decode_sent(&sent.lock().unwrap());
+        (title, msgs)
+    }
+
+    const PROBE: &str = "<title>x</title><script>document.title = typeof rushSettings + ',' + \
+        typeof __rush_embedder_recv + ',' + typeof send;</script>";
+
+    #[test]
+    fn web_pages_never_get_the_settings_bridge() {
+        for url in [
+            "https://exemplo.test/",
+            "https://exemplo.test/about:settings",
+            "http://about:settings@exemplo.test/",
+            "file:///C:/about/settings.html",
+        ] {
+            let (title, msgs) = load_and_probe(url, PROBE, true);
+            assert_eq!(title, "undefined,undefined,undefined", "{url}");
+            assert!(
+                !msgs.iter().any(|m| matches!(m, ToBrowser::Privileged(_))),
+                "{url} mandou mensagem privilegiada"
+            );
+        }
+        // Outra página interna (sem canal) nem roda JS.
+        let (title, _) = load_and_probe("about:home", PROBE, true);
+        assert_eq!(title, "x");
+    }
+
+    #[test]
+    fn settings_page_gets_bridge_even_with_js_off() {
+        let (title, msgs) = load_and_probe("about:settings", PROBE, false);
+        // O canal existe; a nativa `send` não tem nome global.
+        assert_eq!(title, "object,function,undefined");
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, ToBrowser::Privileged(t) if t.contains("\"hello\""))));
+    }
+
+    #[test]
+    fn iframes_and_opened_windows_of_web_pages_have_no_bridge() {
+        // `window.open` de uma página comum vira pedido ao navegador (que
+        // recusa about:settings, ver `navigable`); o iframe interno não
+        // recebe o canal nem enxerga o do topo.
+        let html = "<title>x</title><iframe srcdoc=\"<script>parent.document.title = \
+            typeof rushSettings + ',' + typeof parent.rushSettings</script>\"></iframe>\
+            <script>window.open('about:settings');</script>";
+        let (title, msgs) = load_and_probe("https://exemplo.test/", html, true);
+        assert!(title == "x" || title == "undefined,undefined", "{title}");
+        assert!(!msgs.iter().any(|m| matches!(m, ToBrowser::Privileged(_))));
+        assert!(!crate::app::navigable_for_test("about:settings"));
+        assert!(!crate::app::navigable_for_test("about:welcome"));
+        assert!(!crate::app::navigable_for_test(
+            "about:https-only?u=http%3A%2F%2Fa"
+        ));
+        assert!(crate::app::navigable_for_test("https://exemplo.test/"));
+    }
+
+    #[test]
+    fn settings_page_builds_from_browser_state() {
+        // Caminho inteiro do lado da página: HTML servido, canal instalado,
+        // estado vindo do navegador por `ToRenderer::Privileged`.
+        let url = crate::privileged::SETTINGS;
+        let html = crate::privileged::page_html(url).expect("página interna");
+        let (mut r, sent) = test_renderer("", false);
+        let page = Page::from_html(url, &html, r.loader.as_ref());
+        r.on_loaded(
+            1,
+            url.into(),
+            false,
+            Ok(Box::new(page)),
+            Vec::new(),
+            HashSet::new(),
+        );
+        let s = crate::settings::Settings::default();
+        let theme = crate::theme::Theme::from_settings(&s, true);
+        let meta = crate::privileged::Meta {
+            fonts: &[],
+            first_run: false,
+            profile: None,
+        };
+        let state = crate::privileged::state_message(&s, &theme, &meta);
+        r.message(ToRenderer::Privileged(state));
+        for _ in 0..4 {
+            r.last_js_pump = Instant::now() - Duration::from_secs(5);
+            r.pump_js();
+        }
+        let p = r.page.as_ref().unwrap();
+        let doc = &p.page.doc;
+        let by_id = |id: &str| {
+            doc.descendants(rush_dom::NodeId::ROOT)
+                .find(|&n| doc.element(n).is_some_and(|e| e.attr("id") == Some(id)))
+                .map(|n| doc.text_content(n))
+                .unwrap_or_default()
+        };
+        assert!(
+            by_id("ver").starts_with("Rush "),
+            "versão: {:?}",
+            by_id("ver")
+        );
+        let nav = by_id("navitems");
+        for sec in ["Aparência", "Busca", "Privacidade", "Atalhos de teclado"] {
+            assert!(nav.contains(sec), "{sec} ausente em {nav:?}");
+        }
+        // A página pediu o estado (hello) e nada além do canal saiu.
+        let msgs = decode_sent(&sent.lock().unwrap());
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, ToBrowser::Privileged(t) if t.contains("\"hello\""))));
     }
 }

@@ -1,17 +1,17 @@
 //! Barra lateral do dia a dia: abas fixadas (só o ícone, no topo), abas do
-//! espaço de trabalho atual com ícone de som, arrastar e soltar (fixa e
-//! solta pelo arrasto), menu de contexto da aba, seção de favoritos, troca
-//! de espaço de trabalho e os atalhos de histórico, favoritos e downloads
-//! (com anel de progresso).
+//! espaço de trabalho atual, arrastar e soltar (fixa e solta pelo
+//! arrasto), menu de contexto da aba, seção de favoritos, troca de espaço
+//! de trabalho e os botões de histórico e favoritos no rodapé (ao lado das
+//! configurações e dos downloads da HUD).
+//!
+//! As abas são pintadas e animadas pela HUD (`hud.rs`); aqui só a posição de
+//! cada uma ([`App::layout_tabs`]), os alvos e o arrasto.
 
 use super::panels::{folder_icon, Field, MenuAction, MenuItem, TabDrag};
 use super::*;
 use crate::bookmarks;
-use crate::downloads;
-use crate::session::SavedTab;
+use crate::icons::IconState;
 
-const TAB_H: f32 = 34.0;
-const TAB_GAP: f32 = 2.0;
 const PIN_H: f32 = 36.0;
 const PIN_GAP: f32 = 6.0;
 const PIN_COLS: usize = 5;
@@ -30,7 +30,7 @@ pub(super) enum XHit {
     Bookmark(u64),
     Workspace(u64),
     WorkspaceAdd,
-    /// 0 histórico, 1 favoritos, 2 downloads.
+    /// Rodapé: 0 histórico, 1 favoritos.
     Shortcut(u8),
 }
 
@@ -51,7 +51,8 @@ pub(super) struct Side {
     pub ws: Vec<(Rect, u64)>,
     pub ws_add: Rect,
     pub ws_label: Rect,
-    pub shortcuts: [Rect; 3],
+    /// Histórico e favoritos, no rodapé.
+    pub shortcuts: [Rect; 2],
 }
 
 impl App {
@@ -62,11 +63,11 @@ impl App {
         let left = g.url.x;
         let iw = g.url.w;
         let top = g.url.bottom() + 16.0;
+        let (tab_h, gap) = (g.m.tab_h, g.m.tab_gap);
         let n = self.tabs.len();
-        let mut rects = vec![Rect::new(0.0, 0.0, 0.0, 0.0); n];
+        let mut rects = vec![Rect::new(left, top, 0.0, 0.0); n];
         let pw = (iw - PIN_GAP * (PIN_COLS - 1) as f32) / PIN_COLS as f32;
         let mut k = 0usize;
-        let mut y = top;
         for (i, t) in self.tabs.iter().enumerate() {
             if t.pinned {
                 let (row, col) = (k / PIN_COLS, k % PIN_COLS);
@@ -79,18 +80,16 @@ impl App {
                 k += 1;
             }
         }
-        if k > 0 {
-            y = top + k.div_ceil(PIN_COLS) as f32 * (PIN_H + PIN_GAP) + 4.0;
-        }
+        let mut y = self.unpinned_top(g);
         let group = self.tabs.group();
         for (i, t) in self.tabs.iter().enumerate() {
             if !t.pinned && t.group == group {
-                rects[i] = Rect::new(left, y, iw, TAB_H);
-                y += TAB_H + TAB_GAP;
+                rects[i] = Rect::new(left, y, iw, tab_h);
+                y += tab_h + gap;
             }
         }
         g.tabs = rects;
-        g.new_tab = Rect::new(left, y, iw, TAB_H);
+        g.new_tab = Rect::new(left, y, iw, tab_h);
     }
 
     /// Topo das abas comuns (a divisa com as fixadas).
@@ -107,13 +106,15 @@ impl App {
     pub(super) fn side(&self, g: &Geom) -> Side {
         let left = g.url.x;
         let iw = g.url.w;
-        let sc_y = g.footer_y - 46.0;
-        let shortcuts = [0, 1, 2].map(|i| Rect::new(left + i as f32 * 36.0, sc_y, 32.0, 30.0));
-        let ws_y = sc_y - 34.0;
+        // Rodapé: depois das configurações e dos downloads da HUD.
+        let after = g.downloads.unwrap_or(g.settings);
+        let shortcuts =
+            [0, 1].map(|i| Rect::new(after.right() + 2.0 + i as f32 * 30.0, after.y, 28.0, 28.0));
+        let ws_y = g.settings.y - 36.0;
         let ws_add = Rect::new(left + iw - 28.0, ws_y, 28.0, 28.0);
         let mut ws = Vec::new();
         let max_dots = ((iw - 120.0) / 22.0).max(1.0) as usize;
-        for (k, w) in self.x.session.workspaces.iter().take(max_dots).enumerate() {
+        for (k, w) in self.x.ws.list.iter().take(max_dots).enumerate() {
             ws.push((Rect::new(left + k as f32 * 22.0, ws_y, 22.0, 28.0), w.id));
         }
         let label_x = left + ws.len() as f32 * 22.0 + 6.0;
@@ -148,26 +149,21 @@ impl App {
     /// Alvo nas abas: `Hit::Tab`, `Hit::TabClose` ou o ícone de som.
     pub(super) fn tab_hit(&self, g: &Geom, x: f32, y: f32) -> Option<Hit> {
         for (i, (t, r)) in self.tabs.iter().zip(g.tabs.iter()).enumerate() {
-            if !r.contains(x, y) {
+            if r.h <= 0.0 || !r.contains(x, y) {
                 continue;
             }
             if t.pinned {
                 return Some(Hit::Tab(i));
             }
-            let close = Rect::new(r.right() - 28.0, r.y + 5.0, 24.0, 24.0);
-            if close.contains(x, y) {
+            if hud::Hud::tab_close_rect(*r).contains(x, y) {
                 return Some(Hit::TabClose(i));
             }
-            if (t.audible || t.muted) && self.audio_rect(*r).contains(x, y) {
+            if (t.audible || t.muted) && hud::Hud::tab_audio_rect(*r).contains(x, y) {
                 return Some(Hit::Extra(XHit::TabAudio(i)));
             }
             return Some(Hit::Tab(i));
         }
         None
-    }
-
-    fn audio_rect(&self, r: Rect) -> Rect {
-        Rect::new(r.right() - 52.0, r.y + 7.0, 20.0, 20.0)
     }
 
     /// Alvos da barra lateral fora das abas.
@@ -289,12 +285,12 @@ impl App {
             }
             XHit::Workspace(id) => self.switch_workspace(id),
             XHit::WorkspaceAdd => {
-                let id = self.x.session.add("");
-                self.x.session_dirty = true;
+                let id = self.x.ws.add("");
+                self.cfg.mark_session();
                 self.switch_workspace(id);
                 let name = self
                     .x
-                    .session
+                    .ws
                     .get(id)
                     .map(|w| w.name.clone())
                     .unwrap_or_default();
@@ -302,12 +298,7 @@ impl App {
                 self.x.ws_rename = Some((id, Field::new(&name)));
             }
             XHit::Shortcut(0) => self.open_internal("about:history"),
-            XHit::Shortcut(1) => self.open_internal("about:bookmarks"),
-            XHit::Shortcut(_) => {
-                let open = !self.x.dl_panel;
-                self.close_panels();
-                self.x.dl_panel = open;
-            }
+            XHit::Shortcut(_) => self.open_internal("about:bookmarks"),
         }
         self.redraw();
     }
@@ -362,7 +353,7 @@ impl App {
             ),
             sep(),
         ];
-        for w in &self.x.session.workspaces {
+        for w in &self.x.ws.list {
             if w.id != group || pinned {
                 items.push(item(
                     &format!("Mover para {}", w.name),
@@ -454,7 +445,7 @@ impl App {
             item("Trocar cor", MenuAction::ColorWorkspace(id)),
             item("Novo espaço", MenuAction::NewWorkspace),
         ];
-        if self.x.session.workspaces.len() > 1 {
+        if self.x.ws.list.len() > 1 {
             items.push(sep());
             items.push(item("Apagar espaço", MenuAction::DeleteWorkspace(id)));
         }
@@ -476,12 +467,12 @@ impl App {
             }
             MenuAction::Pin(id, on) => {
                 self.tabs.set_pinned(id, on);
-                self.x.session_dirty = true;
+                self.cfg.mark_session();
             }
             MenuAction::Mute(id) => self.toggle_mute(id),
             MenuAction::MoveTo(id, g) => self.move_tab_to_group(id, g),
             MenuAction::MoveToNew(id) => {
-                let g = self.x.session.add("");
+                let g = self.x.ws.add("");
                 self.move_tab_to_group(id, g);
                 self.switch_workspace(g);
                 if let Some(i) = self.tabs.index_of(id) {
@@ -526,15 +517,15 @@ impl App {
             MenuAction::RenameWorkspace(id) => {
                 let name = self
                     .x
-                    .session
+                    .ws
                     .get(id)
                     .map(|w| w.name.clone())
                     .unwrap_or_default();
                 self.x.ws_rename = Some((id, Field::new(&name)));
             }
             MenuAction::ColorWorkspace(id) => {
-                self.x.session.cycle_color(id);
-                self.x.session_dirty = true;
+                self.x.ws.cycle_color(id);
+                self.cfg.mark_session();
             }
             MenuAction::DeleteWorkspace(id) => self.delete_workspace(id),
             MenuAction::RemoveBookmark(id) => {
@@ -574,11 +565,11 @@ impl App {
     // ============================================================ espaços
 
     pub(super) fn switch_workspace(&mut self, g: u64) {
-        if self.x.session.get(g).is_none() {
+        if self.x.ws.get(g).is_none() {
             return;
         }
-        self.x.session.active = g;
-        self.x.session_dirty = true;
+        self.x.ws.active = g;
+        self.cfg.mark_session();
         if !self.tabs.switch_group(g) {
             self.new_tab(HOME, true);
             return;
@@ -587,19 +578,19 @@ impl App {
     }
 
     pub(super) fn cycle_workspace(&mut self, step: isize) {
-        let ws = &self.x.session.workspaces;
+        let ws = &self.x.ws.list;
         let n = ws.len() as isize;
         if n < 2 {
             return;
         }
-        let cur = self.x.session.index_of(self.tabs.group()).unwrap_or(0) as isize;
+        let cur = self.x.ws.index_of(self.tabs.group()).unwrap_or(0) as isize;
         let next = ws[(cur + step).rem_euclid(n) as usize].id;
         self.switch_workspace(next);
     }
 
     fn move_tab_to_group(&mut self, id: TabId, g: u64) {
         self.tabs.set_group(id, g);
-        self.x.session_dirty = true;
+        self.cfg.mark_session();
         if self.tabs.visible_indices().is_empty() {
             self.new_tab(HOME, true);
         } else {
@@ -608,7 +599,7 @@ impl App {
     }
 
     fn delete_workspace(&mut self, id: u64) {
-        let Some(heir) = self.x.session.remove(id) else {
+        let Some(heir) = self.x.ws.remove(id) else {
             return;
         };
         let moving: Vec<TabId> = self
@@ -620,7 +611,7 @@ impl App {
         for t in moving {
             self.tabs.set_group(t, heir);
         }
-        self.x.session_dirty = true;
+        self.cfg.mark_session();
         if self.tabs.group() == id {
             self.switch_workspace(heir);
         }
@@ -628,72 +619,10 @@ impl App {
 
     pub(super) fn commit_ws_rename(&mut self) {
         if let Some((id, f)) = self.x.ws_rename.take() {
-            self.x.session.rename(id, &f.text);
-            self.x.session_dirty = true;
+            self.x.ws.rename(id, &f.text);
+            self.cfg.mark_session();
         }
         self.redraw();
-    }
-
-    // ============================================================ sessão
-
-    /// Abas guardadas voltam "dormindo" (carregam ao serem ativadas).
-    /// Devolve `true` se alguma voltou no espaço atual.
-    pub(super) fn restore_session(&mut self) -> bool {
-        let saved: Vec<SavedTab> = self.x.session.tabs.clone();
-        for s in &saved {
-            let id = self.tabs.open();
-            if let Some(t) = self.tabs.get_mut(id) {
-                t.history.push(&s.url);
-                t.title = if s.title.is_empty() {
-                    display_host(&s.url).to_string()
-                } else {
-                    s.title.clone()
-                };
-                t.pinned = s.pinned;
-                t.muted = s.muted;
-                t.group = s.group;
-                t.content = Some(TabContent {
-                    host: None,
-                    shown: false,
-                    page_h: 0.0,
-                    stats: PageStats::default(),
-                    crashed: None,
-                    discarded: true,
-                    last_active: 0,
-                    zoom: 1.0,
-                    favicon: None,
-                    opener: None,
-                    videos: Vec::new(),
-                });
-            }
-        }
-        let active = self.x.session.active;
-        if saved.is_empty() {
-            return false;
-        }
-        self.tabs.switch_group(active)
-    }
-
-    pub(super) fn save_session(&mut self) {
-        self.x.session.active = self.tabs.group();
-        self.x.session.tabs = self
-            .tabs
-            .iter()
-            .filter(|t| {
-                let u = t.url();
-                !u.is_empty() && u != HOME && !u.starts_with("about:rush-")
-            })
-            .map(|t| SavedTab {
-                url: t.url().to_string(),
-                title: t.title.clone(),
-                pinned: t.pinned,
-                group: t.group,
-                muted: t.muted,
-            })
-            .collect();
-        self.x.session.save();
-        self.x.session_dirty = false;
-        self.x.session_saved = Instant::now();
     }
 
     // ============================================================ arrasto
@@ -744,7 +673,7 @@ impl App {
                 None => self.tabs.len(),
             };
             self.tabs.move_tab(d.id, to);
-            self.x.session_dirty = true;
+            self.cfg.mark_session();
         }
         self.redraw();
         true
@@ -819,150 +748,29 @@ impl App {
 
     // ============================================================ desenho
 
-    /// Abas: fixadas em grade, depois as do espaço atual, e "Nova aba".
-    pub(super) fn paint_tabs(&self, p: &mut Painter, g: &Geom) {
-        let th = THEME;
-        let tf = FontSpec::new(13.0);
-        let active = self.tabs.active_index();
-        let dragging = self.x.drag.as_ref().filter(|d| d.active).map(|d| d.id);
-        let now = self.anim_clock();
-        for (i, (t, r)) in self.tabs.iter().zip(g.tabs.iter()).enumerate() {
-            if r.w <= 0.0 {
-                continue;
-            }
-            let r = *r;
-            let hovered = matches!(self.hover, Hit::Tab(j) | Hit::TabClose(j) if j == i)
-                || self.hover == Hit::Extra(XHit::TabAudio(i));
-            let ghost = dragging == Some(t.id);
-            if t.pinned {
-                let bg = if i == active {
-                    th.active
-                } else if hovered {
-                    th.hover
-                } else {
-                    Color::rgba(255, 255, 255, 9)
-                };
-                p.rrect(r, 10.0, if ghost { bg.with_alpha(bg.a / 2) } else { bg });
-                if i == active {
-                    p.rrect(
-                        Rect::new(r.x + r.w / 2.0 - 7.0, r.bottom() - 3.0, 14.0, 2.0),
-                        1.0,
-                        th.accent,
-                    );
-                }
-                let cx = r.x + r.w / 2.0;
-                let cy = r.y + r.h / 2.0;
-                self.paint_favicon(p, t, cx - 8.0, cy);
-                if t.audible || t.muted {
-                    p.circle(
-                        r.right() - 7.0,
-                        r.y + 7.0,
-                        6.0,
-                        Color::rgb(0x2a, 0x26, 0x36),
-                    );
-                    speaker(
-                        p,
-                        r.right() - 11.5,
-                        r.y + 7.0,
-                        0.75,
-                        t.muted,
-                        t.audible,
-                        now,
-                        th.text,
-                    );
-                }
-                if t.loading {
-                    p.c.fill_circle((r.x + 6.0) * p.s, (r.y + 6.0) * p.s, 2.5 * p.s, th.accent);
-                }
-                continue;
-            }
-            if i == active {
-                p.rrect(r, 9.0, th.active);
-            } else if hovered {
-                p.rrect(r, 9.0, th.hover);
-            }
-            if ghost {
-                p.rrect(r, 9.0, th.accent.with_alpha(30));
-            }
-            self.paint_favicon(p, t, r.x + 10.0, r.y + r.h / 2.0);
-            let show_close = i == active || hovered;
-            let sound = t.audible || t.muted;
-            let max_w =
-                r.w - 44.0 - if show_close { 24.0 } else { 0.0 } - if sound { 22.0 } else { 0.0 };
-            let title = p.ellipsize(&t.title, tf, max_w);
-            let color = if i == active { th.text } else { th.dim };
-            p.text_in(r, r.x + 34.0, &title, tf, color);
-            if t.loading {
-                p.c.fill_circle((r.x + 25.0) * p.s, (r.y + 9.0) * p.s, 2.5 * p.s, th.accent);
-            }
-            if sound {
-                let ar = if show_close {
-                    self.audio_rect(r)
-                } else {
-                    Rect::new(r.right() - 28.0, r.y + 7.0, 20.0, 20.0)
-                };
-                if self.hover == Hit::Extra(XHit::TabAudio(i)) {
-                    p.rrect(ar, 6.0, th.hover);
-                }
-                let c = if t.muted { th.dim } else { th.text };
-                speaker(
-                    p,
-                    ar.x + 4.0,
-                    ar.y + ar.h / 2.0,
-                    1.0,
-                    t.muted,
-                    t.audible,
-                    now,
-                    c,
-                );
-            }
-            if show_close {
-                let cr = Rect::new(r.right() - 28.0, r.y + 5.0, 24.0, 24.0);
-                if self.hover == Hit::TabClose(i) {
-                    p.rrect(cr, 6.0, th.hover);
-                }
-                ui::icon_close(p, cr, 3.8, th.dim);
-            }
-        }
+    /// Arrasto de aba: marca de inserção e a aba "na mão" (as abas em si
+    /// são da HUD).
+    pub(super) fn paint_tab_drag(&self, p: &mut Painter, g: &Geom) {
+        let th = self.cfg.theme;
         // Divisa entre fixadas e comuns.
         if self.tabs.pinned_count() > 0 {
             let y = self.unpinned_top(g) - 3.0;
             p.rect(Rect::new(g.url.x + 8.0, y, g.url.w - 16.0, 1.0), th.outline);
         }
-        if self.ui_anim.new_tab > 0.01 {
-            p.rrect(
-                g.new_tab,
-                9.0,
-                Color::rgba(255, 255, 255, (self.ui_anim.new_tab * 16.0).round() as u8),
-            );
+        let Some(d) = self.x.drag.as_ref().filter(|d| d.active) else {
+            return;
+        };
+        if let Some(t) = d.target {
+            p.rrect(t.mark, 1.0, th.accent);
         }
-        ui::icon_plus(
-            p,
-            g.new_tab.x + 18.0,
-            g.new_tab.y + g.new_tab.h / 2.0,
-            th.dim,
-            self.ui_anim.new_tab,
-        );
-        p.text_in(
-            g.new_tab,
-            g.new_tab.x + 34.0,
-            "Nova aba",
-            tf,
-            ui::lerp_color(th.dim, th.text, self.ui_anim.new_tab * 0.7),
-        );
-        // Arrasto: marca de inserção e a aba "na mão".
-        if let Some(d) = self.x.drag.as_ref().filter(|d| d.active) {
-            if let Some(t) = d.target {
-                p.rrect(t.mark, 1.0, th.accent);
-            }
-            if let Some(tab) = self.tabs.get(d.id) {
-                let (mx, my) = self.mouse;
-                let r = Rect::new(mx - 60.0, my - 15.0, 170.0, 30.0);
-                super::panels::panel_bg(p, r, 9.0);
-                self.paint_favicon(p, tab, r.x + 9.0, r.y + 15.0);
-                let title = p.ellipsize(&tab.title, FontSpec::new(12.5), r.w - 40.0);
-                p.text_in(r, r.x + 32.0, &title, FontSpec::new(12.5), th.text);
-            }
+        if let Some(tab) = self.tabs.get(d.id) {
+            let (mx, my) = self.mouse;
+            let r = Rect::new(mx - 60.0, my - 15.0, 170.0, 30.0);
+            super::panels::panel_bg(p, r, 9.0);
+            self.paint_favicon(p, tab, r.x + 9.0, r.y + 15.0);
+            let f = g.m.font(12.5);
+            let title = p.ellipsize(&tab.title, f, r.w - 40.0);
+            p.text_in(r, r.x + 32.0, &title, f, th.text);
         }
     }
 
@@ -985,22 +793,18 @@ impl App {
         }
     }
 
-    /// Relógio das animações da barra (segundos).
-    fn anim_clock(&self) -> f32 {
-        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        START.get_or_init(Instant::now).elapsed().as_secs_f32()
-    }
-
-    /// Favoritos, espaços de trabalho e atalhos (parte de baixo da barra).
-    pub(super) fn paint_side(&self, p: &mut Painter, g: &Geom) {
-        let th = THEME;
+    /// Favoritos, espaços de trabalho e os botões de histórico e favoritos
+    /// do rodapé.
+    pub(super) fn paint_side(&self, p: &mut Painter, g: &Geom, now: Instant) {
+        let th = self.cfg.theme;
         let side = self.side(g);
-        let small = FontSpec::new(11.0);
-        let f = FontSpec::new(12.5);
+        let small = g.m.font(11.0);
+        let f = g.m.font(12.5);
         let xh = match self.hover {
             Hit::Extra(h) => Some(h),
             _ => None,
         };
+        let idle = IconState::IDLE;
         // Favoritos.
         if let Some(h) = side.bm_header {
             let hov = xh == Some(XHit::BookmarksHeader);
@@ -1008,8 +812,8 @@ impl App {
                 h.x + 6.0,
                 h.y + 15.0,
                 "FAVORITOS",
-                FontSpec::new(10.5).bold(),
-                if hov { th.text } else { th.dim.with_alpha(170) },
+                g.m.font(10.5).bold(),
+                if hov { th.text } else { th.dim },
             );
             let b = bookmarks::lock();
             if b.bar().is_empty() {
@@ -1018,7 +822,7 @@ impl App {
                     h.bottom() + 16.0,
                     "Marque páginas com a estrela",
                     small,
-                    th.dim.with_alpha(150),
+                    th.dim,
                 );
             }
             for (r, id) in &side.bm_items {
@@ -1041,19 +845,15 @@ impl App {
                 let t = p.ellipsize(&title, f, r.w - 40.0);
                 p.text_in(*r, r.x + 32.0, &t, f, th.dim);
                 if n.is_folder() {
-                    let cx = r.right() - 14.0;
-                    p.polyline(
-                        &[(cx - 3.0, cy - 2.0), (cx, cy + 1.5), (cx + 3.0, cy - 2.0)],
-                        1.3,
-                        th.dim,
-                    );
+                    let ir = Rect::new(r.right() - 22.0, cy - 7.0, 14.0, 14.0);
+                    icons::draw(p, Icon::ChevronDown, ir, th.dim, &idle, now);
                 }
             }
         }
         // Espaços de trabalho.
         let cur = self.tabs.group();
         for (r, id) in &side.ws {
-            let Some(w) = self.x.session.get(*id) else {
+            let Some(w) = self.x.ws.get(*id) else {
                 continue;
             };
             let c = Color::hex(w.color);
@@ -1071,104 +871,35 @@ impl App {
                 );
             }
         }
-        if let Some(w) = self.x.session.get(cur) {
+        if let Some(w) = self.x.ws.get(cur) {
             let t = p.ellipsize(&w.name, f, side.ws_label.w);
-            p.text_in(
-                side.ws_label,
-                side.ws_label.x,
-                &t,
-                f,
-                th.text.with_alpha(210),
-            );
+            p.text_in(side.ws_label, side.ws_label.x, &t, f, th.text);
         }
-        let hov = xh == Some(XHit::WorkspaceAdd);
-        if hov {
-            p.rrect(side.ws_add, 7.0, th.hover);
-        }
-        ui::icon_plus(
+        let hov = |h: XHit| xh == Some(h);
+        let state = |on: bool| IconState {
+            hover: if on { 1.0 } else { 0.0 },
+            ..IconState::IDLE
+        };
+        let add = hov(XHit::WorkspaceAdd);
+        icons::draw_button(
             p,
-            side.ws_add.x + 14.0,
-            side.ws_add.y + 14.0,
-            th.dim,
-            if hov { 1.0 } else { 0.0 },
+            Icon::Plus,
+            side.ws_add,
+            16.0,
+            if add { th.text } else { th.dim },
+            &state(add),
+            now,
         );
-        // Atalhos.
-        for (i, r) in side.shortcuts.iter().enumerate() {
-            let hov = xh == Some(XHit::Shortcut(i as u8)) || (i == 2 && self.x.dl_panel);
-            if hov {
-                p.rrect(*r, 8.0, th.hover);
-            }
-            let c = if hov { th.text } else { th.dim };
-            let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-            match i {
-                0 => clock_icon(p, cx, cy, c),
-                1 => ui::icon_star(p, *r, false, if hov { 1.0 } else { 0.0 }, 0.0),
-                _ => self.paint_downloads_button(p, *r, c),
-            }
-        }
-    }
-
-    fn paint_downloads_button(&self, p: &mut Painter, r: Rect, c: Color) {
-        let th = THEME;
-        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        let progress = downloads::lock().active_progress();
-        // Pulso ao começar ou terminar um download.
-        let pulse = self
-            .x
-            .dl_pulse
-            .map(|t| t.elapsed().as_secs_f32() / 0.7)
-            .filter(|k| *k < 1.0);
-        if let Some(k) = pulse {
-            let a = ((1.0 - k) * 120.0) as u8;
-            p.circle(cx, cy, 8.0 + k * 10.0, th.accent.with_alpha(a / 3));
-        }
-        let bob = pulse.map_or(0.0, |k| (k * std::f32::consts::PI * 2.0).sin() * 2.0);
-        let ac = if progress.is_some() { th.accent } else { c };
-        // Seta para baixo sobre a bandeja.
-        p.line((cx, cy - 6.0 + bob), (cx, cy + 2.0 + bob), 1.6, ac);
-        p.polyline(
-            &[
-                (cx - 3.5, cy - 1.5 + bob),
-                (cx, cy + 2.5 + bob),
-                (cx + 3.5, cy - 1.5 + bob),
-            ],
-            1.6,
-            ac,
-        );
-        p.polyline(
-            &[
-                (cx - 6.0, cy + 2.0),
-                (cx - 6.0, cy + 6.0),
-                (cx + 6.0, cy + 6.0),
-                (cx + 6.0, cy + 2.0),
-            ],
-            1.4,
-            c,
-        );
-        if let Some((frac, n)) = progress {
-            let rad = 13.0;
-            ring(p, cx, cy, rad, 0.0, 1.0, 2.0, th.outline);
-            match frac {
-                Some(f) => ring(p, cx, cy, rad, 0.0, f.clamp(0.02, 1.0), 2.0, th.accent),
-                None => {
-                    // Tamanho desconhecido: arco girando.
-                    let t = self.anim_clock() * 0.8;
-                    ring(p, cx, cy, rad, t.fract(), 0.25, 2.0, th.accent);
-                }
-            }
-            if n > 1 {
-                let b = Rect::new(r.right() - 9.0, r.y - 3.0, 13.0, 13.0);
-                p.rrect(b, 6.5, th.accent);
-                let s = n.min(9).to_string();
-                let w = p.measure(&s, FontSpec::new(9.0).bold());
-                p.text(
-                    b.x + (13.0 - w) / 2.0,
-                    b.y + 10.0,
-                    &s,
-                    FontSpec::new(9.0).bold(),
-                    Color::hex(0x16141d),
-                );
-            }
+        // Rodapé: histórico e favoritos.
+        for (i, (r, icon)) in side
+            .shortcuts
+            .iter()
+            .zip([Icon::History, Icon::Star])
+            .enumerate()
+        {
+            let on = hov(XHit::Shortcut(i as u8));
+            let c = ui::lerp_color(th.dim, th.text, if on { 1.0 } else { 0.0 });
+            icons::draw_button(p, icon, *r, 18.0, c, &state(on), now);
         }
     }
 }
@@ -1182,63 +913,4 @@ fn sep() -> MenuItem {
 
 fn internal_api_page(url: &str) -> bool {
     crate::internal_api::is_internal(url.split('#').next().unwrap_or(url))
-}
-
-/// Arco de `start` (fração da volta, 0 = topo) com `len` voltas.
-#[allow(clippy::too_many_arguments)]
-fn ring(p: &mut Painter, cx: f32, cy: f32, r: f32, start: f32, len: f32, w: f32, c: Color) {
-    let steps = ((len * 48.0).ceil() as usize).max(2);
-    let pts: Vec<(f32, f32)> = (0..=steps)
-        .map(|i| {
-            let a = (start + len * i as f32 / steps as f32) * std::f32::consts::TAU
-                - std::f32::consts::FRAC_PI_2;
-            (cx + r * a.cos(), cy + r * a.sin())
-        })
-        .collect();
-    p.polyline(&pts, w, c);
-}
-
-fn clock_icon(p: &mut Painter, cx: f32, cy: f32, c: Color) {
-    ring(p, cx, cy, 6.5, 0.0, 1.0, 1.4, c);
-    p.line((cx, cy), (cx, cy - 3.8), 1.4, c);
-    p.line((cx, cy), (cx + 2.8, cy + 1.6), 1.4, c);
-}
-
-/// Alto-falante: com ondas animadas tocando, riscado silenciado.
-#[allow(clippy::too_many_arguments)]
-fn speaker(p: &mut Painter, x: f32, cy: f32, k: f32, muted: bool, playing: bool, t: f32, c: Color) {
-    p.polyline(
-        &[
-            (x, cy - 2.2 * k),
-            (x + 2.6 * k, cy - 2.2 * k),
-            (x + 6.0 * k, cy - 5.2 * k),
-            (x + 6.0 * k, cy + 5.2 * k),
-            (x + 2.6 * k, cy + 2.2 * k),
-            (x, cy + 2.2 * k),
-            (x, cy - 2.2 * k),
-        ],
-        1.3,
-        c,
-    );
-    if muted {
-        let x0 = x + 8.5 * k;
-        p.line((x0, cy - 2.8 * k), (x0 + 5.0 * k, cy + 2.8 * k), 1.3, c);
-        p.line((x0, cy + 2.8 * k), (x0 + 5.0 * k, cy - 2.8 * k), 1.3, c);
-        return;
-    }
-    for (n, rad) in [(0.0f32, 3.0f32), (1.0, 6.0)] {
-        // Ondas "respiram" enquanto toca.
-        let a = if playing {
-            0.45 + 0.55 * ((t * 5.0 - n * 1.2).sin() * 0.5 + 0.5)
-        } else {
-            0.5
-        };
-        let pts: Vec<(f32, f32)> = (0..=6)
-            .map(|i| {
-                let ang = (-50.0 + i as f32 * (100.0 / 6.0)).to_radians();
-                (x + 6.5 * k + rad * k * ang.cos(), cy + rad * k * ang.sin())
-            })
-            .collect();
-        p.polyline(&pts, 1.2, c.with_alpha((c.a as f32 * a) as u8));
-    }
 }

@@ -24,6 +24,8 @@
 mod canvas;
 mod computed;
 mod dom;
+mod eme;
+mod embedder;
 mod geom;
 mod idna;
 mod importmap;
@@ -66,6 +68,7 @@ const STREAMS: &str = include_str!("streams.js");
 const SOCKETS: &str = include_str!("sockets.js");
 const CANVAS: &str = include_str!("canvas.js");
 const XPATH: &str = include_str!("xpath.js");
+const EME: &str = include_str!("eme.js");
 
 /// O prelÃºdio completo (com Streams/Blob e EventSource/WebSocket colados
 /// nas marcas `@rede:...@`), montado uma vez.
@@ -73,7 +76,7 @@ fn prelude_source() -> &'static str {
     static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SRC.get_or_init(|| {
         let mut out = String::with_capacity(
-            PRELUDE.len() + STREAMS.len() + SOCKETS.len() + CANVAS.len() + XPATH.len(),
+            PRELUDE.len() + STREAMS.len() + SOCKETS.len() + CANVAS.len() + XPATH.len() + EME.len(),
         );
         for line in PRELUDE.split_inclusive('\n') {
             if line.trim_start().starts_with("// @rede:fluxos@") {
@@ -84,6 +87,8 @@ fn prelude_source() -> &'static str {
                 out.push_str(CANVAS);
             } else if line.trim_start().starts_with("// @dom:xpath@") {
                 out.push_str(XPATH);
+            } else if line.trim_start().starts_with("// @midia:eme@") {
+                out.push_str(EME);
             } else {
                 out.push_str(line);
             }
@@ -1340,14 +1345,13 @@ impl WebRuntime {
         std::mem::take(&mut self.st_mut().media_cmds)
     }
 
-    /// Pedido pendente de tela cheia (`requestFullscreen` / `exitFullscreen`).
     /// Pedidos da página ao navegador desde a última vez.
     pub fn take_browser_calls(&mut self) -> Vec<BrowserCall> {
         std::mem::take(&mut self.st_mut().browser_calls)
     }
 
-    /// Resposta do navegador a um pedido (`InternalCall`, ou o texto da
-    /// área de transferência): resolve (`ok`) ou rejeita a promessa.
+    /// Resposta do navegador a um pedido com dados (o texto da área de
+    /// transferência): resolve (`ok`) ou rejeita a promessa.
     pub fn browser_reply(&mut self, page: &mut Page, id: u32, ok: bool, json: &str) {
         self.inside(page, |rt| {
             let j = rt.new_string(json);
@@ -1372,6 +1376,7 @@ impl WebRuntime {
         });
     }
 
+    /// Pedido pendente de tela cheia (`requestFullscreen` / `exitFullscreen`).
     pub fn take_fullscreen_request(&mut self) -> Option<bool> {
         self.st_mut().fullscreen_req.take()
     }
@@ -1390,6 +1395,44 @@ impl WebRuntime {
         let ids: Vec<u32> = s.media.keys().map(|n| n.0).collect();
         for id in ids {
             s.media_cmds.push((id, MediaCmd::Dispose));
+        }
+        // Os `MediaKeys` da página morrem com ela (o CDM do navegador solta
+        // as chaves e as sessões).
+        for keys in std::mem::take(&mut s.eme_keys) {
+            s.cdm_requests
+                .push(rush_ipc::eme::CdmRequest::DestroyKeys { keys });
+        }
+    }
+
+    /// Pedidos de EME pendentes para o CDM do processo do navegador.
+    pub fn take_cdm_requests(&mut self) -> Vec<rush_ipc::eme::CdmRequest> {
+        std::mem::take(&mut self.st_mut().cdm_requests)
+    }
+
+    /// Resposta ou evento do CDM do navegador (resolve a promessa do pedido,
+    /// dispara `message`/`keystatuseschange`/fecha a sessão).
+    pub fn apply_cdm_reply(&mut self, reply: rush_ipc::eme::CdmReply) {
+        eme::post(self.st_mut(), eme::Inbox::Reply(reply));
+    }
+
+    /// O player do elemento parou (ou voltou a andar) esperando uma chave da
+    /// EME: ao parar, dispara `waitingforkey` (e `waiting` se tocava).
+    pub fn apply_waiting_for_key(&mut self, id: u32, waiting: bool) {
+        let s = self.st_mut();
+        let node = NodeId(id);
+        let Some(st) = s.media.get_mut(&node) else {
+            return;
+        };
+        if st.waiting_for_key == waiting {
+            return;
+        }
+        st.waiting_for_key = waiting;
+        if waiting {
+            s.tasks.push_back(Task::Event {
+                target: Target::Node(node),
+                kind: "waitingforkey",
+                bubbles: false,
+            });
         }
     }
 
@@ -1808,6 +1851,7 @@ pub(crate) fn route_done(s: &mut State, d: net::Done) {
 fn run_task(rt: &mut Runtime, task: Task) {
     match task {
         Task::MediaCheck(id) => with(|s| mse::update_ready(s, id)),
+        Task::Eme => eme::run_hook(rt),
         Task::Notify(f, n) => {
             let fv = rt.rooted(f);
             let fv = rt.temp_root(fv);

@@ -144,6 +144,12 @@ impl CookieJar {
         n
     }
 
+    /// Apaga todos os cookies (marca para gravar o pote vazio).
+    pub fn clear(&mut self) {
+        self.cookies.clear();
+        self.dirty = true;
+    }
+
     /// Guarda o cookie de um `Set-Cookie` (ou `document.cookie = ...`)
     /// recebido de `url`. `now` em segundos Unix. `true` se mudou o pote.
     pub fn set(&mut self, url: &Url, header: &str, ctx: Context, now: i64) -> bool {

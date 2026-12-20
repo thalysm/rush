@@ -4,25 +4,21 @@
 //! menus próprios (aba, espaço de trabalho) e o roteamento de cliques,
 //! teclas e avisos (`notify`) para eles.
 //!
-//! Tudo desenhado pelo `Painter`, no tema da barra lateral.
+//! Tudo desenhado pelo `Painter`, no tema atual (claro ou escuro) e com os
+//! ícones animados de `icons.rs`.
 
 use std::collections::HashMap;
 
-use super::sidebar::{Side, XHit};
+use super::sidebar::XHit;
 use super::*;
 use crate::bookmarks;
 use crate::downloads;
+use crate::icons::IconState;
 use crate::internal_api;
 use crate::internal_pages;
 use crate::notify::Notice;
 use crate::permissions::{self, Decision, Kind, Setting};
-use crate::session::Session;
-
-/// Fundo dos painéis flutuantes.
-pub(super) const PANEL_BG: Color = Color::rgb(0x23, 0x20, 0x30);
-const GREEN: Color = Color::rgb(0x6d, 0xd5, 0xa0);
-const AMBER: Color = Color::rgb(0xff, 0xc4, 0x6b);
-const RED: Color = Color::rgb(0xff, 0x8f, 0xa3);
+use crate::workspaces::Workspaces;
 /// Começo da lista de permissões no painel do site.
 const SITE_PERMS_Y: f32 = 194.0;
 /// Fonte dos botões pequenos (linhas de download, permissões do site).
@@ -120,7 +116,7 @@ impl Field {
 
     /// Desenha o campo (com cursor) em `r`.
     pub fn paint(&self, p: &mut Painter, r: Rect, focus: bool, placeholder: &str) {
-        let th = THEME;
+        let th = crate::theme::current();
         p.rrect(r, 8.0, if focus { th.field_focus } else { th.field });
         if focus {
             p.stroke_rrect(r, 8.0, 1.2, th.accent.with_alpha(150));
@@ -189,6 +185,30 @@ pub(super) enum MenuAction {
     Open(String, bool),
 }
 
+impl MenuAction {
+    /// Ícone do item no menu.
+    fn icon(&self) -> Icon {
+        match self {
+            MenuAction::Reload(_) => Icon::Reload,
+            MenuAction::Duplicate(_) => Icon::Copy,
+            MenuAction::Pin(..) => Icon::Pin,
+            MenuAction::Mute(_) => Icon::Speaker,
+            MenuAction::MoveTo(..) | MenuAction::MoveToNew(_) => Icon::Workspaces,
+            MenuAction::CloseOthers(_) | MenuAction::CloseBelow(_) | MenuAction::Close(_) => {
+                Icon::Close
+            }
+            MenuAction::NewWorkspace => Icon::Plus,
+            MenuAction::RenameWorkspace(_) => Icon::Reader,
+            MenuAction::ColorWorkspace(_) => Icon::Workspaces,
+            MenuAction::DeleteWorkspace(_) | MenuAction::RemoveBookmark(_) => Icon::Close,
+            MenuAction::Open(u, _) if u.starts_with("#folder") => Icon::Folder,
+            MenuAction::Open(u, _) if u.starts_with("about:") => Icon::Star,
+            MenuAction::Open(_, true) => Icon::NewWindow,
+            MenuAction::Open(..) => Icon::Globe,
+        }
+    }
+}
+
 pub(super) struct MenuItem {
     pub label: String,
     pub action: Option<MenuAction>,
@@ -219,9 +239,8 @@ pub(super) struct TabDrag {
 
 /// Estado da frente (um campo só no `App`).
 pub(super) struct Extras {
-    pub session: Session,
-    pub session_dirty: bool,
-    pub session_saved: Instant,
+    /// Espaços de trabalho (vão com a sessão).
+    pub ws: Workspaces,
     pub bm_editor: Option<BookmarkEditor>,
     pub site: Option<SitePanel>,
     pub dl_panel: bool,
@@ -235,8 +254,6 @@ pub(super) struct Extras {
     pub toasts: Vec<Toast>,
     /// "Lembrar esta decisão" no cartão de permissão.
     pub remember: bool,
-    /// Pulso do botão de downloads (download novo ou concluído).
-    pub dl_pulse: Option<Instant>,
     /// Item sob o mouse num painel (`id` do botão).
     pub hover: Option<u32>,
 }
@@ -244,9 +261,7 @@ pub(super) struct Extras {
 impl Extras {
     pub fn new() -> Extras {
         Extras {
-            session: Session::load(crate::internal::profile_dir().as_deref()),
-            session_dirty: false,
-            session_saved: Instant::now(),
+            ws: Workspaces::default(),
             bm_editor: None,
             site: None,
             dl_panel: false,
@@ -257,7 +272,6 @@ impl Extras {
             cert_errors: HashMap::new(),
             toasts: Vec::new(),
             remember: true,
-            dl_pulse: None,
             hover: None,
         }
     }
@@ -326,7 +340,6 @@ impl App {
             }
             Notice::History => {}
             Notice::DownloadDone(name, err) => {
-                self.x.dl_pulse = Some(Instant::now());
                 let (title, body, error) = match err {
                     None => ("Download concluído".to_string(), name, false),
                     Some(e) => (format!("Falha no download: {name}"), e, true),
@@ -401,24 +414,29 @@ impl App {
         if !allowed {
             return;
         }
+        // Abas novas sem gesto recente da pessoa são pop-ups: o renderer já
+        // marca `window.open` sem ativação (`Popup`) e o navegador confere a
+        // ativação que ele mesmo viu (`popup_allowed`). Bloqueados vão para o
+        // aviso "Pop-up bloqueado", que deixa abrir ou liberar o site.
+        if disposition != Disposition::Current {
+            let origin = permissions::origin_of(&src);
+            let site_allows = permissions::lock().setting(&origin, Kind::Popups) == Setting::Allow;
+            let gesture = disposition != Disposition::Popup && self.popup_allowed(id);
+            if self.cfg.s.content.block_popups && !site_allows && !gesture {
+                let list = self.x.popups.entry(id).or_default();
+                if !list.contains(&url) {
+                    list.push(url);
+                }
+                if list.len() > 10 {
+                    list.remove(0);
+                }
+                self.redraw();
+                return;
+            }
+        }
         match disposition {
             Disposition::Background => self.new_background_tab(url),
-            Disposition::NewTab => self.open_child_tab(id, &url),
-            Disposition::Popup => {
-                let origin = permissions::origin_of(&src);
-                if permissions::lock().setting(&origin, Kind::Popups) == Setting::Allow {
-                    self.open_child_tab(id, &url);
-                } else {
-                    let list = self.x.popups.entry(id).or_default();
-                    if !list.contains(&url) {
-                        list.push(url);
-                    }
-                    if list.len() > 10 {
-                        list.remove(0);
-                    }
-                    self.redraw();
-                }
-            }
+            Disposition::NewTab | Disposition::Popup => self.open_child_tab(id, &url),
             Disposition::Current => {
                 if self.tabs.get_mut(id).is_some() {
                     self.navigate_tab(id, url, true);
@@ -469,7 +487,7 @@ impl App {
         if self.x.site.as_ref().is_some_and(|s| s.url != url) && self.is_active(id) {
             self.x.site = None;
         }
-        self.x.session_dirty = true;
+        self.cfg.mark_session();
     }
 
     /// Silenciar e reprodução automática valem para o processo atual.
@@ -481,12 +499,24 @@ impl App {
             h.audio().set_muted(t.muted);
             h.audio().set_autoplay_blocked(block);
         }
+        let (audible, muted) = (t.audible, t.muted);
+        self.ui_anim.set_tab_audio(id, audible, muted);
+    }
+
+    /// Som de todas as abas (depois de restaurar a sessão).
+    pub(super) fn sync_all_tab_audio(&mut self) {
+        let ids: Vec<TabId> = self.tabs.iter().map(|t| t.id).collect();
+        for id in ids {
+            self.sync_tab_audio(id);
+        }
     }
 
     pub(super) fn on_tab_audio(&mut self, id: TabId, on: bool) {
         if let Some(t) = self.tabs.get_mut(id) {
             if t.audible != on {
                 t.audible = on;
+                let muted = t.muted;
+                self.ui_anim.set_tab_audio(id, on, muted);
                 self.redraw();
             }
         }
@@ -497,7 +527,7 @@ impl App {
             return;
         };
         t.muted = !t.muted;
-        self.x.session_dirty = true;
+        self.cfg.mark_session();
         self.sync_tab_audio(id);
         self.redraw();
     }
@@ -566,12 +596,12 @@ impl App {
                     (
                         true,
                         crate::json::Json::from(rush_sys::clipboard_get().unwrap_or_default())
-                            .dump(),
+                            .to_compact(),
                     )
                 } else {
                     (false, "permissão negada".to_string())
                 };
-                replier.send(&ToRenderer::InternalReply { id: req, ok, json });
+                replier.send(&ToRenderer::BrowserReply { id: req, ok, json });
                 return;
             }
             let state = match d {
@@ -748,20 +778,36 @@ impl App {
             .get(id)
             .map(|t| t.url().to_string())
             .filter(|u| u.starts_with("http"));
-        downloads::start(&url, filename.as_deref(), referrer);
-        self.x.dl_pulse = Some(Instant::now());
+        // Numa thread: o "salvar como" (se ligado) é modal.
+        let _ = std::thread::Builder::new()
+            .name("rush-download-start".into())
+            .spawn(move || downloads::start(&url, filename.as_deref(), referrer));
         self.redraw();
     }
 
-    fn downloads_panel_rect(&self, side: &Side) -> Option<Rect> {
+    fn downloads_panel_rect(&self, g: &Geom) -> Option<Rect> {
         if !self.x.dl_panel {
             return None;
         }
         let n = downloads::lock().items().take(5).count().max(1) as f32;
         let h = 52.0 + n * 58.0;
-        let b = side.shortcuts[2];
-        let x = side.shortcuts[0].x;
-        Some(Rect::new(x, (b.y - h - 8.0).max(8.0), 330.0, h))
+        let b = g.downloads.unwrap_or(g.settings);
+        Some(self.fit_panel(Rect::new(g.url.x, (b.y - h - 8.0).max(8.0), 330.0, h)))
+    }
+
+    /// Botão de downloads do rodapé: abre e fecha o painel.
+    pub(super) fn toggle_downloads_panel(&mut self) {
+        let open = !self.x.dl_panel;
+        self.close_panels();
+        self.x.dl_panel = open;
+        self.redraw();
+    }
+
+    /// Painel dentro da janela (com a barra à direita, ele abre para a
+    /// esquerda).
+    pub(super) fn fit_panel(&self, r: Rect) -> Rect {
+        let (w, _) = self.logical_size();
+        Rect::new(r.x.min(w - r.w - 8.0).max(8.0), r.y, r.w, r.h)
     }
 
     // ================================================================ geral
@@ -814,28 +860,17 @@ impl App {
             .iter()
             .map(|t| t.at + Duration::from_secs_f32(TOAST_SECS))
             .min();
-        // Entrada e saída animadas das notificações e o pulso: 60 Hz.
+        // Entrada e saída animadas das notificações: 60 Hz.
         let animating = self.x.toasts.iter().any(|t| {
             let e = t.at.elapsed().as_secs_f32();
             e < 0.25 || e > TOAST_SECS - 0.3
-        }) || self
-            .x
-            .dl_pulse
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(700));
+        });
         if animating {
             self.full = true;
             if let Some(w) = &self.win {
                 w.window.request_redraw();
             }
             next = Some(now + Duration::from_millis(16));
-        }
-        if self.x.session_dirty {
-            let due = self.x.session_saved + Duration::from_millis(1500);
-            if now >= due {
-                self.save_session();
-            } else {
-                next = Some(next.map_or(due, |n| n.min(due)));
-            }
         }
         next
     }
@@ -849,10 +884,16 @@ impl App {
         let mut areas = Vec::new();
         let mut buttons = Vec::new();
         let mut p = p;
-        let th = THEME;
-        let f = FontSpec::new(12.5);
-        let bold = FontSpec::new(13.5).bold();
-        let small = FontSpec::new(11.5);
+        let th = self.cfg.theme;
+        let f = g.m.font(12.5);
+        let bold = g.m.font(13.5).bold();
+        let small = g.m.font(11.5);
+        let now = Instant::now();
+        // Botão de ícone (fechar) com o realce do hover.
+        let hover_st = |id: u32| IconState {
+            hover: if self.x.hover == Some(id) { 1.0 } else { 0.0 },
+            ..IconState::IDLE
+        };
         let card = g.card;
         let active = (!self.tabs.is_empty()).then(|| self.tabs.active());
 
@@ -883,13 +924,26 @@ impl App {
                 if let Some(p) = p.as_deref_mut() {
                     panel_bg(p, r, 14.0);
                     let host = display_host(&pr.origin).to_string();
-                    perm_icon(p, Rect::new(r.x + 14.0, r.y + 16.0, 30.0, 30.0), pr.kind);
+                    perm_icon(
+                        p,
+                        Rect::new(r.x + 14.0, r.y + 16.0, 30.0, 30.0),
+                        pr.kind,
+                        now,
+                    );
                     let line1 = p.ellipsize(&host, bold, w - 100.0);
                     p.text(r.x + 54.0, r.y + 28.0, &line1, bold, th.text);
                     let line2 = format!("quer {}", pr.kind.ask());
                     let line2 = p.ellipsize(&line2, f, w - 70.0);
                     p.text(r.x + 54.0, r.y + 47.0, &line2, f, th.dim);
-                    ui::icon_close(p, close, 3.6, th.dim);
+                    icons::draw_button(
+                        p,
+                        Icon::Close,
+                        close,
+                        14.0,
+                        th.dim,
+                        &hover_st(btn::PERM_CLOSE),
+                        now,
+                    );
                     checkbox(
                         p,
                         remember,
@@ -931,7 +985,14 @@ impl App {
             buttons.push(button(open, btn::POP_OPEN, "Abrir", true));
             if let Some(p) = p.as_deref_mut() {
                 panel_bg(p, r, 12.0);
-                popup_icon(p, r.x + 14.0, r.y + 14.0);
+                icons::draw(
+                    p,
+                    Icon::Shield,
+                    Rect::new(r.x + 12.0, r.y + 11.0, 20.0, 20.0),
+                    th.warning(),
+                    &IconState::with_active(true),
+                    now,
+                );
                 let title = if list.len() == 1 {
                     "Pop-up bloqueado".to_string()
                 } else {
@@ -941,7 +1002,15 @@ impl App {
                 let u = list.last().map(String::as_str).unwrap_or("");
                 let u = p.ellipsize(u, small, open.x - r.x - 24.0);
                 p.text(r.x + 14.0, r.bottom() - 19.0, &u, small, th.dim);
-                ui::icon_close(p, close, 3.6, th.dim);
+                icons::draw_button(
+                    p,
+                    Icon::Close,
+                    close,
+                    14.0,
+                    th.dim,
+                    &hover_st(btn::POP_CLOSE),
+                    now,
+                );
             }
         }
 
@@ -976,12 +1045,13 @@ impl App {
                 } else {
                     "Editar favorito"
                 };
-                ui::icon_star(
+                icons::draw(
                     p,
-                    Rect::new(r.x + 10.0, r.y + 10.0, 26.0, 26.0),
-                    true,
-                    0.0,
-                    0.0,
+                    Icon::Star,
+                    Rect::new(r.x + 14.0, r.y + 13.0, 20.0, 20.0),
+                    th.warning(),
+                    &IconState::with_active(true),
+                    now,
                 );
                 p.text(r.x + 42.0, r.y + 28.0, title, bold, th.text);
                 p.text(r.x + 14.0, r.y + 52.0, "Nome", small, th.dim);
@@ -1032,12 +1102,21 @@ impl App {
                 false,
             ));
             if let Some(p) = p.as_deref_mut() {
-                paint_site_panel(p, r, s, close);
+                paint_site_panel(p, r, s);
+                icons::draw_button(
+                    p,
+                    Icon::Close,
+                    close,
+                    14.0,
+                    th.dim,
+                    &hover_st(btn::SITE_CLOSE),
+                    now,
+                );
             }
         }
 
         // ---------------------------------------------- painel de downloads
-        if let Some(r) = self.downloads_panel_rect(&side) {
+        if let Some(r) = self.downloads_panel_rect(&g) {
             areas.push(r);
             let m = downloads::lock();
             let items: Vec<&downloads::Item> = m.items().take(5).collect();
@@ -1082,7 +1161,6 @@ impl App {
 
         // ---------------------------------------------- notificações
         let mut ty = card.bottom() - 12.0;
-        let now = Instant::now();
         for (k, t) in self.x.toasts.iter().enumerate().rev() {
             let e = now.duration_since(t.at).as_secs_f32();
             let appear = (e / 0.22).clamp(0.0, 1.0);
@@ -1103,9 +1181,20 @@ impl App {
                     13.0,
                     th.outline.with_alpha((a as u32 * 20 / 255) as u8),
                 );
-                p.rrect(r, 12.0, PANEL_BG.with_alpha(a.max(1)));
-                let dot = if t.error { RED } else { th.accent };
-                p.circle(r.x + 16.0, r.y + 20.0, 4.0, dot.with_alpha(a));
+                p.rrect(r, 12.0, th.popup.with_alpha(a.max(1)));
+                let (icon, col) = if t.error {
+                    (Icon::Warning, th.danger())
+                } else {
+                    (Icon::Bell, th.accent)
+                };
+                icons::draw(
+                    p,
+                    icon,
+                    Rect::new(r.x + 9.0, r.y + 13.0, 14.0, 14.0),
+                    col.fade(k_anim),
+                    &IconState::IDLE,
+                    now,
+                );
                 let title = p.ellipsize(&t.title, bold, r.w - 40.0);
                 p.text(r.x + 28.0, r.y + 25.0, &title, bold, th.text.with_alpha(a));
                 for (i, line) in t.body.lines().take(3).enumerate() {
@@ -1166,10 +1255,18 @@ impl App {
                     let col = if it.action.is_some() {
                         th.text
                     } else {
-                        th.dim.with_alpha(110)
+                        th.dim.fade(0.6)
                     };
-                    let label = p.ellipsize(&it.label, f, row.w - 20.0);
-                    p.text_in(row, row.x + 10.0, &label, f, col);
+                    if let Some(icon) = it.action.as_ref().map(MenuAction::icon) {
+                        let st = IconState {
+                            hover: if m.hover == Some(i) { 1.0 } else { 0.0 },
+                            ..IconState::IDLE
+                        };
+                        let ir = Rect::new(row.x + 9.0, row.y + row.h / 2.0 - 8.0, 16.0, 16.0);
+                        icons::draw(p, icon, ir, th.dim, &st, now);
+                    }
+                    let label = p.ellipsize(&it.label, f, row.w - 44.0);
+                    p.text_in(row, row.x + 34.0, &label, f, col);
                 }
             }
         }
@@ -1198,11 +1295,11 @@ impl App {
                 let (bg, fg) = if b.primary {
                     (
                         if hover {
-                            Color::hex(0xb7a2ff)
+                            ui::lerp_color(th.accent, th.tint, 0.18)
                         } else {
                             th.accent
                         },
-                        Color::hex(0x16141d),
+                        th.on_accent,
                     )
                 } else {
                     (if hover { th.active } else { th.field }, th.text)
@@ -1237,7 +1334,7 @@ impl App {
         let mut changed = hover != self.x.hover;
         self.x.hover = hover;
         if let Some(m) = &mut self.x.menu {
-            let g = Geom::new(1.0, 1.0, 0, false, false);
+            let g = Geom::new(1.0, 1.0, 0, false, false, &self.cfg.metrics);
             let r = menu_rect(m, &g);
             let idx = (r.contains(x, y))
                 .then(|| ((y - r.y - 6.0) / 30.0).max(0.0) as usize)
@@ -1304,10 +1401,9 @@ impl App {
             || self.x.dl_panel
             || self.x.ws_rename.is_some();
         if had {
-            let g = self.geom();
             let keep_star = self.hit(x, y) == Hit::Bookmark && self.x.bm_editor.is_some();
             let keep_site = self.hit(x, y) == Hit::Extra(XHit::SiteInfo) && self.x.site.is_some();
-            let keep_dl = self.x.dl_panel && self.side(&g).shortcuts[2].contains(x, y);
+            let keep_dl = self.x.dl_panel && self.hit(x, y) == Hit::Downloads;
             if keep_star || keep_site || keep_dl {
                 // O próprio botão fecha (toggle) adiante.
             } else {
@@ -1475,11 +1571,9 @@ impl App {
 
     // ================================================================ teclas
 
-    /// Teclas: campos dos painéis, `Esc` e atalhos da frente.
+    /// Teclas: campos dos painéis e `Esc` (os atalhos ficam em `shortcuts.rs`).
     pub(super) fn x_key(&mut self, ev: &KeyEvent) -> bool {
         let ctrl = self.mods.control_key() || self.mods.super_key();
-        let shift = self.mods.shift_key();
-        let alt = self.mods.alt_key();
         if let Some(ed) = self.x.bm_editor.as_mut() {
             match ed.name.key(ev, ctrl) {
                 FieldKey::Enter | FieldKey::Escape => self.close_bookmark_editor(),
@@ -1525,48 +1619,7 @@ impl App {
                 return true;
             }
         }
-        match &ev.logical_key {
-            Key::Named(NamedKey::Delete) if ctrl && shift => {
-                self.new_tab("about:history#limpar", false);
-                self.blur_url();
-                true
-            }
-            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) if ctrl && alt => {
-                let step = if matches!(ev.logical_key, Key::Named(NamedKey::ArrowRight)) {
-                    1
-                } else {
-                    -1
-                };
-                self.cycle_workspace(step);
-                true
-            }
-            Key::Character(c) if ctrl && !alt => match c.to_ascii_lowercase().as_str() {
-                "h" if !shift => {
-                    self.new_tab("about:history", false);
-                    self.blur_url();
-                    true
-                }
-                "j" if !shift => {
-                    self.new_tab("about:downloads", false);
-                    self.blur_url();
-                    true
-                }
-                "o" if shift => {
-                    self.new_tab("about:bookmarks", false);
-                    self.blur_url();
-                    true
-                }
-                "m" if shift => {
-                    if !self.tabs.is_empty() {
-                        let id = self.tabs.active().id;
-                        self.toggle_mute(id);
-                    }
-                    true
-                }
-                _ => false,
-            },
-            _ => false,
-        }
+        false
     }
 
     pub(super) fn open_menu(&mut self, x: f32, y: f32, items: Vec<MenuItem>) {
@@ -1606,6 +1659,7 @@ fn menu_rect(m: &Menu, _g: &Geom) -> Rect {
 }
 
 pub(super) fn panel_bg(p: &mut Painter, r: Rect, radius: f32) {
+    let th = crate::theme::current();
     // Sombra suave em camadas e contorno.
     for (grow, a) in [(10.0, 10u8), (6.0, 18), (3.0, 26)] {
         p.rrect(
@@ -1616,19 +1670,19 @@ pub(super) fn panel_bg(p: &mut Painter, r: Rect, radius: f32) {
                 r.h + 2.0 * grow,
             ),
             radius + grow,
-            Color::rgba(0, 0, 0, a),
+            Color::rgba(0, 0, 0, if th.dark { a } else { a / 2 }),
         );
     }
     p.rrect(
         Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0),
         radius + 1.0,
-        THEME.outline,
+        th.outline,
     );
-    p.rrect(r, radius, PANEL_BG);
+    p.rrect(r, radius, th.popup);
 }
 
 fn checkbox(p: &mut Painter, r: Rect, on: bool, label: &str, hover: bool) {
-    let th = THEME;
+    let th = crate::theme::current();
     let b = Rect::new(r.x, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0);
     if on {
         p.rrect(b, 4.0, th.accent);
@@ -1639,7 +1693,7 @@ fn checkbox(p: &mut Painter, r: Rect, on: bool, label: &str, hover: bool) {
                 (b.x + 12.5, b.y + 4.8),
             ],
             1.8,
-            Color::hex(0x16141d),
+            th.on_accent,
         );
     } else {
         p.stroke_rrect(b, 4.0, 1.4, if hover { th.text } else { th.dim });
@@ -1647,73 +1701,22 @@ fn checkbox(p: &mut Painter, r: Rect, on: bool, label: &str, hover: bool) {
     p.text_in(r, r.x + 24.0, label, FontSpec::new(12.0), th.dim);
 }
 
-/// Ícone do tipo de permissão, num quadrado colorido.
-fn perm_icon(p: &mut Painter, r: Rect, kind: Kind) {
-    let th = THEME;
-    p.rrect(r, 9.0, th.accent.with_alpha(50));
-    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-    let c = th.accent;
-    match kind {
-        Kind::Notifications => {
-            // Sino.
-            let pts: Vec<(f32, f32)> = (0..=10)
-                .map(|i| {
-                    let a = std::f32::consts::PI * (1.0 + i as f32 / 10.0);
-                    (cx + 6.0 * a.cos(), cy - 1.0 + 6.0 * a.sin())
-                })
-                .collect();
-            p.polyline(&pts, 1.6, c);
-            p.line((cx - 6.0, cy - 1.0), (cx - 7.5, cy + 5.0), 1.6, c);
-            p.line((cx + 6.0, cy - 1.0), (cx + 7.5, cy + 5.0), 1.6, c);
-            p.line((cx - 8.0, cy + 5.0), (cx + 8.0, cy + 5.0), 1.6, c);
-            p.circle(cx, cy + 8.0, 1.6, c);
-        }
-        Kind::Geolocation => {
-            p.circle(cx, cy - 2.0, 6.0, c);
-            p.circle(cx, cy - 2.0, 2.4, PANEL_BG);
-            p.polyline(
-                &[(cx - 5.0, cy + 1.5), (cx, cy + 8.0), (cx + 5.0, cy + 1.5)],
-                2.2,
-                c,
-            );
-        }
-        Kind::Camera => {
-            p.rrect(Rect::new(cx - 8.0, cy - 5.0, 11.0, 10.0), 2.5, c);
-            p.polyline(
-                &[
-                    (cx + 4.0, cy - 1.0),
-                    (cx + 8.5, cy - 4.0),
-                    (cx + 8.5, cy + 4.0),
-                    (cx + 4.0, cy + 1.0),
-                ],
-                1.6,
-                c,
-            );
-        }
-        Kind::Microphone => {
-            p.rrect(Rect::new(cx - 3.0, cy - 8.0, 6.0, 11.0), 3.0, c);
-            let arc: Vec<(f32, f32)> = (0..=8)
-                .map(|i| {
-                    let a = std::f32::consts::PI * (i as f32 / 8.0);
-                    (cx + 6.0 * a.cos(), cy + 6.0 * a.sin() - 2.0)
-                })
-                .collect();
-            p.polyline(&arc, 1.5, c);
-            p.line((cx, cy + 4.0), (cx, cy + 8.0), 1.5, c);
-        }
-        _ => {
-            p.stroke_rrect(Rect::new(cx - 6.0, cy - 7.0, 12.0, 15.0), 2.5, 1.6, c);
-            p.line((cx - 3.0, cy - 2.0), (cx + 3.0, cy - 2.0), 1.4, c);
-            p.line((cx - 3.0, cy + 2.0), (cx + 3.0, cy + 2.0), 1.4, c);
-        }
-    }
-}
-
-fn popup_icon(p: &mut Painter, x: f32, y: f32) {
-    let c = AMBER;
-    p.stroke_rrect(Rect::new(x, y, 20.0, 16.0), 3.0, 1.5, c);
-    p.line((x, y + 5.0), (x + 20.0, y + 5.0), 1.5, c);
-    p.line((x + 6.0, y + 13.0), (x + 14.0, y + 8.0), 1.6, c);
+/// Ícone do tipo de permissão, num quadrado da cor de destaque.
+fn perm_icon(p: &mut Painter, r: Rect, kind: Kind, now: Instant) {
+    let th = crate::theme::current();
+    p.rrect(r, 9.0, th.accent.fade(0.2));
+    let icon = match kind {
+        Kind::Notifications => Icon::Bell,
+        Kind::Geolocation => Icon::Location,
+        Kind::Camera => Icon::Camera,
+        Kind::Microphone => Icon::Microphone,
+        Kind::ClipboardRead => Icon::Copy,
+        Kind::Popups => Icon::NewWindow,
+        Kind::Autoplay => Icon::Speaker,
+        Kind::Fullscreen => Icon::Fullscreen,
+    };
+    let ir = Rect::new(r.x + r.w / 2.0 - 9.0, r.y + r.h / 2.0 - 9.0, 18.0, 18.0);
+    icons::draw(p, icon, ir, th.accent, &IconState::IDLE, now);
 }
 
 pub(super) fn folder_icon(p: &mut Painter, x: f32, cy: f32, c: Color) {
@@ -1747,7 +1750,7 @@ fn dl_actions(it: &downloads::Item) -> Vec<(u8, &'static str)> {
 }
 
 fn paint_download_row(p: &mut Painter, r: Rect, it: &downloads::Item, text_w: f32) {
-    let th = THEME;
+    let th = crate::theme::current();
     let f = FontSpec::new(12.5);
     let small = FontSpec::new(11.0);
     let ext = it
@@ -1757,14 +1760,14 @@ fn paint_download_row(p: &mut Painter, r: Rect, it: &downloads::Item, text_w: f3
         .filter(|e| e.len() <= 4)
         .unwrap_or_else(|| "ARQ".into());
     let icon = Rect::new(r.x, r.y + 4.0, 30.0, 36.0);
-    p.rrect(icon, 6.0, Color::rgb(0x2a, 0x25, 0x40));
+    p.rrect(icon, 6.0, th.accent.fade(0.16));
     let ew = p.measure(&ext, FontSpec::new(8.5).bold());
     p.text(
         icon.x + (30.0 - ew) / 2.0,
         icon.bottom() - 7.0,
         &ext,
         FontSpec::new(8.5).bold(),
-        Color::hex(0xc3b2ff),
+        th.accent,
     );
     let name = p.ellipsize(&it.name(), f, text_w.max(40.0));
     p.text(r.x + 40.0, r.y + 16.0, &name, f, th.text);
@@ -1797,8 +1800,8 @@ fn paint_download_row(p: &mut Painter, r: Rect, it: &downloads::Item, text_w: f3
         Completed => "Arquivo apagado ou movido".into(),
     };
     let col = match it.state {
-        Failed => RED,
-        Completed => GREEN,
+        Failed => th.danger(),
+        Completed => th.secure,
         _ => th.dim,
     };
     let status = p.ellipsize(&status, small, text_w.max(40.0));
@@ -1829,13 +1832,13 @@ fn eta_text(s: u64) -> String {
     }
 }
 
-fn paint_site_panel(p: &mut Painter, r: Rect, s: &SitePanel, close: Rect) {
-    let th = THEME;
+fn paint_site_panel(p: &mut Painter, r: Rect, s: &SitePanel) {
+    let th = crate::theme::current();
+    let now = Instant::now();
     let bold = FontSpec::new(14.0).bold();
     let f = FontSpec::new(12.5);
     let small = FontSpec::new(11.5);
     panel_bg(p, r, 14.0);
-    ui::icon_close(p, close, 3.6, th.dim);
     let host = p.ellipsize(&s.host, bold, r.w - 60.0);
     p.text(r.x + 16.0, r.y + 28.0, &host, bold, th.text);
     // Segurança.
@@ -1843,32 +1846,34 @@ fn paint_site_panel(p: &mut Painter, r: Rect, s: &SitePanel, close: Rect) {
     let trusted = s.cert.as_ref().map_or(true, |c| c.trusted);
     let (color, title, detail) = if !secure {
         (
-            AMBER,
+            th.warning(),
             "Conexão não segura",
             "Não envie senhas ou cartões: o que você digita pode ser lido no caminho.",
         )
     } else if !trusted {
         (
-            RED,
+            th.danger(),
             "Certificado não confiável",
             "Você abriu uma exceção para este site nesta sessão.",
         )
     } else {
         (
-            GREEN,
+            th.secure,
             "Conexão segura",
             "As informações enviadas são criptografadas.",
         )
     };
     let row = Rect::new(r.x + 12.0, r.y + 42.0, r.w - 24.0, 54.0);
-    p.rrect(row, 10.0, color.with_alpha(28));
-    if secure {
-        ui::icon_lock(p, row.x + 12.0, row.y + 20.0, color);
+    p.rrect(row, 10.0, color.fade(0.12));
+    let icon = if !secure {
+        Icon::LockOpen
+    } else if trusted {
+        Icon::Lock
     } else {
-        p.circle(row.x + 16.0, row.y + 18.0, 5.5, color);
-        p.rect(Rect::new(row.x + 15.2, row.y + 14.5, 1.6, 4.4), PANEL_BG);
-        p.circle(row.x + 16.0, row.y + 20.6, 0.9, PANEL_BG);
-    }
+        Icon::Warning
+    };
+    let ir = Rect::new(row.x + 8.0, row.y + 10.0, 16.0, 16.0);
+    icons::draw(p, icon, ir, color, &IconState::IDLE, now);
     p.text(
         row.x + 30.0,
         row.y + 22.0,

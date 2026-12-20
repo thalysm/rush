@@ -1,10 +1,11 @@
 //! Funções do navegador para as páginas internas (`about:history`,
 //! `about:bookmarks`, `about:downloads`).
 //!
-//! A página chama `rushInternal.call(método, args)`; o renderer manda um
-//! `InternalCall`, o `Host` confere que o documento travado é uma página
-//! interna (senão o renderer é encerrado como hostil) e chama [`call`] numa
-//! thread própria. Argumentos e respostas são JSON.
+//! As páginas usam o mesmo canal das configurações (`window.rushSettings`,
+//! ver `privileged.rs`): `rushSettings.call(método, args)` vira uma mensagem
+//! `{op: "call", method, args}`. O `Host` confere a trava de origem do
+//! processo (de outro documento, o renderer é encerrado como hostil) e chama
+//! [`handle_call`] numa thread própria; a resposta volta pelo canal.
 
 use crate::bookmarks;
 use crate::downloads;
@@ -62,10 +63,10 @@ pub fn clear_data(
         notify::send(Notice::History);
     }
     if cookies {
-        c.cookies = loader.net.clear_cookies(since_ms, None);
+        c.cookies = loader.net.clear_cookies_where(since_ms, None);
     }
     if cache {
-        c.cache = loader.net.clear_cache(since_ms, None);
+        c.cache = loader.net.clear_cache_where(since_ms, None);
     }
     if downloads_too {
         c.downloads = downloads::lock().clear_range(from.unwrap_or(0), u64::MAX);
@@ -76,8 +77,8 @@ pub fn clear_data(
 
 /// Apaga tudo de um site: cookies, cache, `localStorage` e permissões.
 pub fn clear_site(loader: &AppLoader, host: &str) -> (usize, usize) {
-    let cookies = loader.net.clear_cookies(None, Some(host));
-    let cache = loader.net.clear_cache(None, Some(host));
+    let cookies = loader.net.clear_cookies_where(None, Some(host));
+    let cache = loader.net.clear_cache_where(None, Some(host));
     let mut p = permissions::lock();
     for scheme in ["https", "http"] {
         let origin = format!("{scheme}://{host}");
@@ -95,7 +96,8 @@ fn need_u64(a: &Json, k: &str) -> Result<u64, String> {
 }
 
 fn need_str<'a>(a: &'a Json, k: &str) -> Result<&'a str, String> {
-    a.str(k).ok_or_else(|| format!("argumento `{k}` ausente"))
+    a.get_str(k)
+        .ok_or_else(|| format!("argumento `{k}` ausente"))
 }
 
 /// Endereço que pode virar favorito (nada de `javascript:` e afins).
@@ -109,18 +111,37 @@ fn done(changed: bool) -> Json {
     Json::Bool(changed)
 }
 
-/// Executa um método. `page` é o documento que chamou (já conferido).
-pub fn call(loader: &AppLoader, page: &str, method: &str, args: &str) -> Result<String, String> {
-    let a = Json::parse(args).unwrap_or_else(Json::obj);
-    let r = dispatch(loader, page, method, &a)?;
-    Ok(r.dump())
+/// A mensagem do canal é uma chamada às funções de dados?
+pub fn is_call(text: &str) -> bool {
+    crate::privileged::Request::parse(text).is_some_and(|r| r.op == "call")
 }
 
-fn dispatch(loader: &AppLoader, _page: &str, method: &str, a: &Json) -> Result<Json, String> {
+/// Atende uma mensagem `call` do canal; devolve a resposta para a página.
+pub fn handle_call(loader: &AppLoader, text: &str) -> Option<String> {
+    let req = crate::privileged::Request::parse(text)?;
+    let method = req.str("method").unwrap_or("");
+    let result = if valid_method(method) {
+        let args = req.body.get("args").cloned().unwrap_or_else(Json::obj);
+        call(loader, method, &args)
+    } else {
+        Err("método inválido".into())
+    };
+    Some(crate::privileged::reply(req.id, result))
+}
+
+fn valid_method(m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= 64
+        && m.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+}
+
+/// Executa um método (o documento que chamou já foi conferido).
+pub fn call(loader: &AppLoader, method: &str, a: &Json) -> Result<Json, String> {
     Ok(match method {
         // ---------------------------------------------------- histórico
         "history.query" => {
-            let q = a.str("q").unwrap_or("");
+            let q = a.get_str("q").unwrap_or("");
             let limit = a.u64("limit").unwrap_or(150).clamp(1, 1000) as usize;
             history::lock().days_json(q, a.u64("before"), limit)
         }
@@ -128,7 +149,7 @@ fn dispatch(loader: &AppLoader, _page: &str, method: &str, a: &Json) -> Result<J
             let mut h = history::lock();
             let mut n = 0;
             for it in a.arr("items") {
-                if let (Some(u), Some(ts)) = (it.str("url"), it.u64("ts")) {
+                if let (Some(u), Some(ts)) = (it.get_str("url"), it.u64("ts")) {
                     n += usize::from(h.remove_visit(u, ts));
                 }
             }
@@ -149,7 +170,7 @@ fn dispatch(loader: &AppLoader, _page: &str, method: &str, a: &Json) -> Result<J
         "data.clear" => {
             let c = clear_data(
                 loader,
-                a.str("range").unwrap_or("all"),
+                a.get_str("range").unwrap_or("all"),
                 a.bool("history").unwrap_or(false),
                 a.bool("cookies").unwrap_or(false),
                 a.bool("cache").unwrap_or(false),
@@ -181,7 +202,7 @@ fn dispatch(loader: &AppLoader, _page: &str, method: &str, a: &Json) -> Result<J
         }
         "bookmarks.search" => Json::Arr(
             bookmarks::lock()
-                .search(a.str("q").unwrap_or(""))
+                .search(a.get_str("q").unwrap_or(""))
                 .into_iter()
                 .map(|f| {
                     Json::obj()
@@ -198,23 +219,23 @@ fn dispatch(loader: &AppLoader, _page: &str, method: &str, a: &Json) -> Result<J
                 return Err("endereço inválido para favorito".into());
             }
             let parent = a.u64("parent").unwrap_or(bookmarks::BAR);
-            let id = bookmarks::lock().add(parent, a.str("title").unwrap_or(""), url, None);
+            let id = bookmarks::lock().add(parent, a.get_str("title").unwrap_or(""), url, None);
             notify::send(Notice::Bookmarks);
             Json::from(id.ok_or("pasta inexistente")?)
         }
         "bookmarks.addFolder" => {
             let parent = a.u64("parent").unwrap_or(bookmarks::OTHER);
-            let title = a.str("title").unwrap_or("Nova pasta");
+            let title = a.get_str("title").unwrap_or("Nova pasta");
             let id = bookmarks::lock().add_folder(parent, title, None);
             notify::send(Notice::Bookmarks);
             Json::from(id.ok_or("pasta inexistente")?)
         }
         "bookmarks.update" => {
-            let url = a.str("url").map(str::trim);
+            let url = a.get_str("url").map(str::trim);
             if url.is_some_and(|u| !bookmarkable(u)) {
                 return Err("endereço inválido para favorito".into());
             }
-            let ok = bookmarks::lock().update(need_u64(a, "id")?, a.str("title"), url);
+            let ok = bookmarks::lock().update(need_u64(a, "id")?, a.get_str("title"), url);
             notify::send(Notice::Bookmarks);
             done(ok)
         }
@@ -232,7 +253,7 @@ fn dispatch(loader: &AppLoader, _page: &str, method: &str, a: &Json) -> Result<J
         "bookmarks.export" => {
             let html = bookmarks::lock().export_netscape();
             let filter = [("Favoritos em HTML (*.html)", "*.html;*.htm")];
-            match rush_sys::save_file_dialog("favoritos.html", &filter) {
+            match rush_sys::save_file_dialog_filtered("favoritos.html", &filter) {
                 Some(path) => {
                     std::fs::write(&path, html)
                         .map_err(|e| format!("não foi possível gravar: {e}"))?;
@@ -278,7 +299,7 @@ fn dispatch(loader: &AppLoader, _page: &str, method: &str, a: &Json) -> Result<J
             done(true)
         }
         "downloads.openFolder" => {
-            let dir = downloads::lock().dir().to_path_buf();
+            let dir = downloads::lock().dir();
             let _ = std::fs::create_dir_all(&dir);
             rush_sys::open_path(&dir).map_err(|e| e.to_string())?;
             done(true)
@@ -322,7 +343,7 @@ fn dispatch(loader: &AppLoader, _page: &str, method: &str, a: &Json) -> Result<J
 pub fn initial_data(url: &str) -> Json {
     let base = url.split(['?', '#']).next().unwrap_or(url);
     let loader = crate::internal::AppLoader::shared();
-    let get = |m: &str, a: Json| dispatch(&loader, url, m, &a).unwrap_or(Json::Null);
+    let get = |m: &str, a: Json| call(&loader, m, &a).unwrap_or(Json::Null);
     match base {
         "about:history" => Json::obj().with("history", get("history.query", Json::obj())),
         "about:bookmarks" => Json::obj().with("bookmarks", get("bookmarks.tree", Json::obj())),
@@ -357,14 +378,17 @@ mod tests {
         let l = AppLoader {
             net: rush_net::NetLoader::new(),
         };
-        assert!(call(&l, "about:history", "nada", "{}").is_err());
+        let args = |t: &str| Json::parse(t).unwrap();
+        assert!(call(&l, "nada", &args("{}")).is_err());
         assert!(call(
             &l,
-            "about:bookmarks",
             "bookmarks.add",
-            r#"{"url":"javascript:alert(1)"}"#
+            &args(r#"{"url":"javascript:alert(1)"}"#)
         )
         .is_err());
-        assert!(call(&l, "about:history", "open", r#"{"url":"data:text/html,x"}"#).is_err());
+        assert!(call(&l, "open", &args(r#"{"url":"data:text/html,x"}"#)).is_err());
+        // Pela ponte: método fora da lista volta como erro, com o mesmo id.
+        let r = handle_call(&l, r#"{"id":7,"op":"call","method":"nada","args":{}}"#);
+        assert!(r.is_some_and(|r| r.contains("\"id\":7") && r.contains("\"ok\":false")));
     }
 }

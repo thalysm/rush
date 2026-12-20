@@ -138,6 +138,22 @@ pub fn mse_supported(mime: &str) -> bool {
     mp4_answer(&m, video_ok).unwrap_or(true)
 }
 
+/// EME (`audioCapabilities`/`videoCapabilities` de
+/// `requestMediaKeySystemAccess`): o tipo precisa do parâmetro `codecs` (o
+/// MP4 não implica codec nenhum), todos suportados e todos do tipo da
+/// capacidade. Vídeo só em `video/mp4`; áudio em `audio/mp4` ou `video/mp4`.
+pub fn eme_supported(mime: &str, video: bool) -> bool {
+    let Some(m) = parse(mime) else { return false };
+    match (m.essence.as_str(), video) {
+        ("video/mp4", _) | ("audio/mp4", false) => {}
+        _ => return false,
+    }
+    let want = if video { Kind::Video } else { Kind::Audio };
+    m.codecs
+        .as_ref()
+        .is_some_and(|l| !l.is_empty() && l.iter().all(|c| mp4_codec(c) == Some(want)))
+}
+
 /// `HTMLMediaElement.canPlayType(mime)`: `"probably"`, `"maybe"` ou `""`.
 pub fn can_play_type(mime: &str) -> &'static str {
     let Some(m) = parse(mime) else { return "" };

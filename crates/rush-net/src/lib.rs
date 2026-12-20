@@ -39,6 +39,7 @@ mod h2;
 mod hpack;
 mod hsts;
 mod http;
+mod prefs;
 mod proxy;
 mod psl;
 mod ws;
@@ -60,6 +61,7 @@ use url::Url;
 
 pub use cache::CacheStats;
 pub use certs::CertInfo;
+pub use prefs::NetPrefs;
 pub use psl::registrable_domain;
 
 /// Redirecionamentos seguidos antes de desistir (o do Fetch).
@@ -198,6 +200,8 @@ struct Inner {
     /// A si mesmo, para as threads de revalidação.
     me: OnceLock<Weak<Inner>>,
     log: bool,
+    /// Idiomas, sinais de privacidade e cookies de terceiros.
+    prefs: std::sync::RwLock<NetPrefs>,
 }
 
 /// Carregador de rede. Clonar é barato e compartilha conexões, cookies e
@@ -256,6 +260,7 @@ impl NetLoader {
             revalidating: Mutex::new(HashSet::new()),
             me: OnceLock::new(),
             log,
+            prefs: std::sync::RwLock::new(NetPrefs::default()),
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
         NetLoader { inner }
@@ -307,7 +312,7 @@ impl NetLoader {
 
     /// Apaga cookies criados desde `since_ms` (ms Unix; todos se `None`),
     /// só do site de `host` se houver. Devolve quantos saíram.
-    pub fn clear_cookies(&self, since_ms: Option<i64>, host: Option<&str>) -> usize {
+    pub fn clear_cookies_where(&self, since_ms: Option<i64>, host: Option<&str>) -> usize {
         let site = host.map(site_of_host);
         let n = self.inner.jar().remove_where(|c| {
             since_ms.map_or(true, |t| c.creation >= t)
@@ -321,7 +326,7 @@ impl NetLoader {
 
     /// Apaga o cache HTTP gravado ou usado desde `since_ms` (todo se
     /// `None`), só do site de `host` se houver.
-    pub fn clear_cache(&self, since_ms: Option<i64>, host: Option<&str>) -> usize {
+    pub fn clear_cache_where(&self, since_ms: Option<i64>, host: Option<&str>) -> usize {
         let site = host.map(site_of_host);
         self.inner
             .cache
@@ -332,6 +337,26 @@ impl NetLoader {
                     .and_then(|u| u.host_str().map(|h| in_site(h, s)))
                     .unwrap_or(false),
             })
+    }
+
+    /// Troca as preferências de privacidade (valem para os próximos pedidos).
+    pub fn set_prefs(&self, p: NetPrefs) {
+        *self.inner.prefs.write().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+
+    pub fn prefs(&self) -> NetPrefs {
+        self.inner.prefs()
+    }
+
+    /// Apaga todos os cookies (e o arquivo do perfil, na próxima gravação).
+    pub fn clear_cookies(&self) {
+        self.inner.jar().clear();
+        self.inner.save_cookies();
+    }
+
+    /// Esvazia o cache HTTP (memória e disco).
+    pub fn clear_cache(&self) {
+        self.inner.cache.clear();
     }
 }
 
@@ -576,6 +601,24 @@ impl Inner {
         self.jar.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn prefs(&self) -> NetPrefs {
+        self.prefs
+            .read()
+            .map_or_else(|e| e.into_inner().clone(), |p| p.clone())
+    }
+
+    /// O pedido é de terceiros (outro site pedindo `req.url`) e as
+    /// preferências bloqueiam cookies nesse caso.
+    fn third_party_blocked(&self, req: &Request) -> bool {
+        if !self.prefs.read().is_ok_and(|p| p.block_third_party_cookies) {
+            return false;
+        }
+        match req.origin.as_deref() {
+            None => false,
+            Some(o) => site_of(o).is_none() || site_of(o) != site_of(&req.url),
+        }
+    }
+
     fn save_cookies(&self) {
         let Some(file) = &self.cookie_file else {
             return;
@@ -643,7 +686,10 @@ impl Inner {
     }
 
     /// O pedido leva (e aceita) cookies?
-    fn uses_cookies(req: &Request) -> bool {
+    fn uses_cookies(&self, req: &Request) -> bool {
+        if self.third_party_blocked(req) {
+            return false;
+        }
         match req.credentials {
             Credentials::Omit => false,
             Credentials::SameOrigin => req
@@ -704,8 +750,20 @@ impl Inner {
         if !has(&h, "accept") {
             h.push(("accept".into(), accept_for(cur.destination).into()));
         }
+        let prefs = self.prefs();
         if !has(&h, "accept-language") {
-            h.push(("accept-language".into(), ACCEPT_LANGUAGE.into()));
+            let lang = if prefs::header_safe(&prefs.accept_language) {
+                prefs.accept_language.as_str()
+            } else {
+                ACCEPT_LANGUAGE
+            };
+            h.push(("accept-language".into(), lang.into()));
+        }
+        if prefs.gpc {
+            h.push(("sec-gpc".into(), "1".into()));
+        }
+        if prefs.dnt {
+            h.push(("dnt".into(), "1".into()));
         }
         // Intervalos de bytes valem sobre o corpo sem compressão (como o
         // Chrome faz com mídia).
@@ -736,7 +794,7 @@ impl Inner {
         if cur.destination == Destination::Document && cur.mode == RequestMode::Navigate {
             h.push(("upgrade-insecure-requests".into(), "1".into()));
         }
-        if Self::uses_cookies(cur) {
+        if self.uses_cookies(cur) {
             let ctx = self.cookie_context(cur);
             if let Some(c) = self.jar().get(url, ctx, date::now_secs()) {
                 h.push(("cookie".into(), c));
@@ -1289,7 +1347,7 @@ impl Inner {
                 return Err(e);
             }
         };
-        if method != "OPTIONS" && Self::uses_cookies(cur) {
+        if method != "OPTIONS" && self.uses_cookies(cur) {
             self.take_cookies(cur, url, &raw.headers);
         }
         if let Some((_, v)) = raw
@@ -1384,15 +1442,25 @@ impl Inner {
             credentials: Credentials::Include,
             ..Request::get(http_url.as_str())
         };
+        let prefs = self.prefs();
+        let lang = if prefs::header_safe(&prefs.accept_language) {
+            prefs.accept_language.clone()
+        } else {
+            ACCEPT_LANGUAGE.to_string()
+        };
         let mut headers = vec![
             ("User-Agent".to_string(), user_agent()),
-            ("Accept-Language".to_string(), ACCEPT_LANGUAGE.to_string()),
+            ("Accept-Language".to_string(), lang),
         ];
         if let Some(o) = &req.origin {
             headers.push(("Origin".into(), o.clone()));
         }
         let ctx = self.cookie_context(&as_req);
-        if let Some(c) = self.jar().get(&http_url, ctx, date::now_secs()) {
+        let blocked = self.third_party_blocked(&as_req);
+        if let Some(c) = (!blocked)
+            .then(|| self.jar().get(&http_url, ctx, date::now_secs()))
+            .flatten()
+        {
             headers.push(("Cookie".into(), c));
         }
         match ws::handshake(
@@ -1660,8 +1728,8 @@ mod tests {
         assert_eq!(n.cookies_for_site("www.a.test").len(), 2);
         assert_eq!(n.cookies_for_site("b.test")[0].name, "z");
         // Nada criado no futuro.
-        assert_eq!(n.clear_cookies(Some(i64::MAX), None), 0);
-        assert_eq!(n.clear_cookies(None, Some("a.test")), 2);
+        assert_eq!(n.clear_cookies_where(Some(i64::MAX), None), 0);
+        assert_eq!(n.clear_cookies_where(None, Some("a.test")), 2);
         assert_eq!(n.cookie_count(), 1);
         let now = date::now_ms();
         for (key, url) in [("k1", "https://a.test/x"), ("k2", "https://b.test/y")] {
@@ -1674,11 +1742,11 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert_eq!(n.clear_cache(None, Some("www.a.test")), 1);
+        assert_eq!(n.clear_cache_where(None, Some("www.a.test")), 1);
         assert!(n.inner.cache.lookup("k1").is_none());
         assert!(n.inner.cache.lookup("k2").is_some());
-        assert_eq!(n.clear_cache(Some(now + 10_000), None), 0);
-        assert_eq!(n.clear_cache(None, None), 1);
+        assert_eq!(n.clear_cache_where(Some(now + 10_000), None), 0);
+        assert_eq!(n.clear_cache_where(None, None), 1);
     }
 
     #[test]
