@@ -2762,12 +2762,16 @@ impl App {
                 "{} nós · layout {:.0} ms · quadro {:.1} ms · entrada {:.0} ms{mem}",
                 st.nodes, st.layout_ms, self.frame_ms, self.input_ms
             );
-            let x = g.panel.map_or(10.0, |r| r.x + 14.0);
+            // Cabe na barra (com ela à direita, não sai da janela; à
+            // esquerda, não invade o cartão).
+            let (x, max_w) = g.panel.map_or((10.0, 220.0), |r| (r.x + 14.0, r.w - 24.0));
+            let f = FontSpec::new(11.0);
+            let info = p.ellipsize(&info, f, max_w.max(20.0));
             p.text(
                 x,
                 g.footer_y,
                 &info,
-                FontSpec::new(11.0),
+                f,
                 Color::rgba(th.dim.r, th.dim.g, th.dim.b, 150),
             );
         }

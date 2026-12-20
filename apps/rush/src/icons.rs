@@ -53,6 +53,8 @@ use crate::ui::{lerp_color, Painter};
 
 /// Dourado da estrela de favorito.
 pub const GOLD: Color = Color::hex(0xf5c451);
+/// Contorno da estrela no tema claro (contraste sobre fundo claro).
+const GOLD_ON_LIGHT: Color = Color::hex(0xb7800a);
 
 /// Escala do glifo totalmente pressionado.
 pub const PRESS_SCALE: f32 = 0.92;
@@ -1590,7 +1592,13 @@ fn paint_star(pen: &mut Pen, st: &IconState, accent: Color) {
     let k = 1.0 + 0.05 * st.hover + amp * pop;
     let spin = a.map_or(0.0, |a| ease::wobble(a, 0.5, 6.0)) * if st.on { 16.0 } else { 0.0 };
     let gold = GOLD.with_alpha(col.a);
-    let line_col = lerp_color(col, gold, (st.active + 0.35 * st.hover).min(1.0));
+    // Em fundo claro (tinta preta) o dourado some: o contorno escurece.
+    let edge = if crate::theme::current().tint.r < 128 {
+        GOLD_ON_LIGHT.with_alpha(col.a)
+    } else {
+        gold
+    };
+    let line_col = lerp_color(col, edge, (st.active + 0.35 * st.hover).min(1.0));
     let shape = round_poly(&star_points(cx, cy, 8.8, 4.0), 1.1);
     pen.with(rot(spin, cx, cy).then(&scale_at(k, cx, cy)), |pen| {
         if st.active > 0.01 {
