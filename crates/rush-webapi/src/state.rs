@@ -387,6 +387,8 @@ pub struct BoxRect {
 }
 
 pub(crate) struct State {
+    /// Contexto do WebAssembly da página (a loja some com a página).
+    pub wasm: Option<crate::wasm::CtxGuard>,
     pub doc: Document,
     pub sheets: Vec<Stylesheet>,
     pub url: Url,
@@ -588,6 +590,7 @@ pub(crate) struct State {
 impl State {
     pub fn new(url: Url, loader: Arc<dyn ResourceLoader>) -> State {
         State {
+            wasm: None,
             doc: Document::new(),
             sheets: Vec::new(),
             url,

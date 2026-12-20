@@ -1767,6 +1767,17 @@ name = "rush-unicode"
 version = "0.1.0"
 
 [[package]]
+name = "rush-wasm"
+version = "0.1.0"
+dependencies = [
+ "rush-wat",
+]
+
+[[package]]
+name = "rush-wat"
+version = "0.1.0"
+
+[[package]]
 name = "rush-webapi"
 version = "0.1.0"
 dependencies = [
@@ -1780,6 +1791,8 @@ dependencies = [
  "rush-layout",
  "rush-media",
  "rush-style",
+ "rush-wasm",
+ "rush-wat",
 ]
 
 [[package]]

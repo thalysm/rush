@@ -19,3 +19,7 @@ rush-gfx.workspace = true
 rush-engine.workspace = true
 rush-canvas.workspace = true
 rush-media.workspace = true
+rush-wasm.workspace = true
+
+[dev-dependencies]
+rush-wat = { path = "../rush-wat" }

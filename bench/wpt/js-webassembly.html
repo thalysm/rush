@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>WebAssembly no Rush</title>
+<style>
+  body { font: 18px/1.5 system-ui, sans-serif; margin: 40px; background: #0f172a; color: #e2e8f0; }
+  h1 { font-size: 28px; margin: 0 0 16px; }
+  .row { padding: 10px 14px; margin: 8px 0; border-radius: 8px; background: #1e293b; }
+  .ok { border-left: 6px solid #22c55e; }
+  .fail { border-left: 6px solid #ef4444; }
+  code { color: #fbbf24; }
+</style>
+</head>
+<body>
+<h1>WebAssembly no Rush</h1>
+<div id="out"><div class="row fail">esperando o WebAssembly...</div></div>
+<script>
+// Módulo gerado de WAT (fib, fatorial em i64, import JS e memória).
+var bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,19,4,96,2,127,127,0,96,1,127,1,127,96,1,126,1,126,96,0,0,2,12,1,3,101,110,118,4,110,111,116,101,0,0,3,4,3,1,2,3,5,3,1,0,1,7,28,4,3,109,101,109,2,0,3,102,105,98,0,1,4,102,97,99,116,0,2,5,104,101,108,108,111,0,3,12,1,1,10,63,3,28,0,32,0,65,2,73,4,127,32,0,5,32,0,65,1,107,16,1,32,0,65,2,107,16,1,106,11,11,23,0,32,0,66,1,88,4,126,66,1,5,32,0,32,0,66,1,125,16,2,126,11,11,8,0,65,16,65,18,16,0,11,11,24,1,0,65,16,11,18,111,108,97,32,100,111,32,87,101,98,65,115,115,101,109,98,108,121,0,19,4,110,97,109,101,1,12,2,0,4,110,111,116,101,1,3,102,105,98]);
+var out = document.getElementById('out');
+var rows = [];
+function row(ok, text) {
+  rows.push('<div class="row ' + (ok ? 'ok' : 'fail') + '">' + text + '</div>');
+  out.innerHTML = rows.join('');
+}
+var noted = '';
+var t0 = performance.now();
+WebAssembly.instantiate(bytes, {
+  env: {
+    note: function (ptr, len) {
+      noted = new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len));
+    }
+  }
+}).then(function (r) {
+  var e = r.instance.exports;
+  memory = e.mem;
+  row(WebAssembly.validate(bytes), 'WebAssembly.validate: <code>' + WebAssembly.validate(bytes) + '</code>');
+  var f = e.fib(25);
+  row(f === 75025, 'fib(25) = <code>' + f + '</code>');
+  var x = e.fact(20n);
+  row(x === 2432902008176640000n, 'fact(20n) = <code>' + x + 'n</code> (i64 como BigInt)');
+  e.hello();
+  row(noted === 'ola do WebAssembly', 'import JS leu a memória: <code>' + noted + '</code>');
+  var exps = WebAssembly.Module.exports(r.module).map(function (x) { return x.name + ':' + x.kind; }).join(', ');
+  row(true, 'exports: <code>' + exps + '</code>');
+  row(true, 'tempo: <code>' + (performance.now() - t0).toFixed(1) + ' ms</code>');
+}, function (err) {
+  row(false, 'falhou: ' + err);
+});
+var memory;
+</script>
+</body>
+</html>
