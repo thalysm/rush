@@ -425,6 +425,7 @@ impl App {
             }
             Action::Bookmark => self.toggle_bookmark(),
             Action::Settings => self.open_settings(),
+            Action::Fullscreen => self.toggle_fullscreen(),
         }
     }
 

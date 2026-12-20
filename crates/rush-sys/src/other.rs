@@ -191,3 +191,55 @@ impl WaveOut {
 
     pub fn resume(&mut self) {}
 }
+
+// Integração com o sistema: sem Screen Wake Lock, notificações nativas nem
+// controles de mídia por enquanto (D-Bus/MPRIS e afins ficam para depois).
+
+const UNAVAILABLE: &str = "indisponível nesta plataforma";
+
+pub fn keep_display_on(_on: bool) -> bool {
+    false
+}
+
+pub fn register_app_identity() -> Result<(), String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub fn toast_show(
+    _spec: &crate::ToastSpec,
+    _on_event: Box<dyn Fn(crate::ToastEvent) + Send + Sync>,
+) -> Result<u64, String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub fn toast_close(_id: u64) {}
+
+pub struct MediaControls;
+
+impl MediaControls {
+    pub fn for_window(
+        _hwnd: isize,
+        _on_button: Box<dyn Fn(crate::MediaButton) + Send + Sync>,
+    ) -> Result<MediaControls, String> {
+        Err(UNAVAILABLE.into())
+    }
+
+    pub fn set_actions(
+        &self,
+        _play: bool,
+        _pause: bool,
+        _stop: bool,
+        _next: bool,
+        _previous: bool,
+        _seek: bool,
+    ) {
+    }
+
+    pub fn set_playback(&self, _state: crate::MediaPlayback) {}
+
+    pub fn set_metadata(&self, _meta: &crate::MediaMetadata) {}
+
+    pub fn set_timeline(&self, _position_s: f64, _duration_s: f64) {}
+
+    pub fn clear(&self) {}
+}

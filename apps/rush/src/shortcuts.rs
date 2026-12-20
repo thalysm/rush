@@ -28,6 +28,7 @@ pub enum Action {
     ToggleCompact,
     Bookmark,
     Settings,
+    Fullscreen,
 }
 
 /// Ação, chave no `settings.json`, nome na interface e atalhos padrão.
@@ -79,6 +80,7 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
         &["Ctrl+D"],
     ),
     (Action::Settings, "settings", "Configurações", &["Ctrl+,"]),
+    (Action::Fullscreen, "fullscreen", "Tela cheia", &["F11"]),
 ];
 
 impl Action {
@@ -427,6 +429,7 @@ mod tests {
         assert_eq!(km.lookup(&c("Ctrl+Shift+T")), Some(Action::ReopenTab));
         assert_eq!(km.lookup(&c("Ctrl+,")), Some(Action::Settings));
         assert_eq!(km.lookup(&c("F5")), Some(Action::Reload));
+        assert_eq!(km.lookup(&c("F11")), Some(Action::Fullscreen));
         assert_eq!(km.lookup(&c("Ctrl+K")), None);
         for (a, ..) in ACTIONS {
             assert!(!chords(&km, *a).is_empty(), "{a:?} sem atalho");

@@ -102,8 +102,14 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
 
 - Mensagem: `u32` de tamanho (little-endian) + tag + campos. Teto de 64 MiB
   por mensagem; tamanho 0 ou acima do teto é erro de enquadramento.
-- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 3`); versão diferente
+- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 4`); versão diferente
   encerra o processo.
+- Tags reservadas por frente (cada mensagem nova pega a próxima livre e sobe
+  `VERSION`): `ToRenderer` 26 `Cdm` (EME), 27 `PlatformReply`, 28
+  `PlatformEvent`, 29 `FullscreenChanged`, 30 `PermissionResult`, 31
+  `StartServiceWorker` (APIs de plataforma), 64 `Privileged` e 65 `Prefs`
+  (configurações); `ToBrowser` 33 `Fullscreen`, 34 `Cdm`, 35 `Platform`, 36
+  `RequestPermission`, 64 `Privileged`.
 - Tudo tem teto: URL 2 MiB, texto 64 KiB, 256 cabeçalhos, corpo
   64 MiB − 1 MiB, 256 retângulos, lado da superfície 16384 px, nome de tecla
   64 bytes. Contagens são conferidas contra o que ainda resta na mensagem

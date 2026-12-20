@@ -40,6 +40,7 @@ use rush_webapi::{DomMutation, MediaCmd, Modifiers, PickedFileData};
 
 use crate::convert;
 use crate::js::PageJs;
+use crate::platform_ipc::IpcPlatform;
 use crate::raster::{self, PageRaster};
 use crate::webfonts::{self, Fetch};
 
@@ -589,6 +590,11 @@ struct Renderer {
     profile: Option<Profile>,
     has_opener: bool,
     preloaded_storage: Option<Vec<(String, String)>>,
+    /// Porta de plataforma (IndexedDB, Cache API, permissões...).
+    platform: Arc<IpcPlatform>,
+    /// `StartServiceWorker` recebido: o laço da página termina e o processo
+    /// vira Service Worker.
+    service_worker: Option<(String, Vec<u8>)>,
 }
 
 struct Profile {
@@ -649,7 +655,14 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
     });
     let (tx, rx) = mpsc::channel::<Event>();
     let loader = IpcLoader::new(out.clone());
-    spawn_reader(input, tx.clone(), loader.clone(), thread_mode);
+    let platform = IpcPlatform::new(out.clone());
+    spawn_reader(
+        input,
+        tx.clone(),
+        loader.clone(),
+        platform.clone(),
+        thread_mode,
+    );
 
     let fonts = match Fonts::system() {
         Ok(f) => f,
@@ -703,14 +716,77 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         profile: std::env::var_os("RUSH_PROFILE_RENDERER").map(|_| Profile::new(0)),
         has_opener: false,
         preloaded_storage: None,
+        platform,
+        service_worker: None,
     };
-    r.main_loop(rx);
+    r.main_loop(&rx);
+    if let Some((url, script)) = r.service_worker.take() {
+        run_service_worker(&r, &rx, url, script);
+    }
+}
+
+/// Este processo roda um Service Worker (`StartServiceWorker`): um escopo
+/// global sem documento visível, só tarefas, timers e eventos da porta.
+fn run_service_worker(r: &Renderer, rx: &Receiver<Event>, url: String, script: Vec<u8>) {
+    use rush_webapi::{Options, PVal, PlatformPort, WebRuntime};
+    let loader: Arc<dyn ResourceLoader> = r.loader.clone();
+    let mut page = Page::from_html(
+        &url,
+        "<!doctype html><html><head></head><body></body></html>",
+        loader.as_ref(),
+    );
+    let tx = Mutex::new(r.tx.clone());
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Ok(t) = tx.lock() {
+            let _ = t.send(Event::Js);
+        }
+    });
+    let mut web = WebRuntime::new(
+        &mut page,
+        loader,
+        Options {
+            platform: Some(r.platform.clone() as Arc<dyn PlatformPort>),
+            service_worker: true,
+            log: Some(Box::new(|m| eprintln!("[service worker] {m}"))),
+            ..Options::default()
+        },
+    );
+    web.set_waker(wake.clone());
+    r.platform.bind(web.platform_inbox(), wake);
+    let src = String::from_utf8_lossy(&script).into_owned();
+    let res = web.run_worker_script(&mut page, &src, &url);
+    let (ok, msg) = match res {
+        Ok(()) => (true, String::new()),
+        Err(e) => (false, e),
+    };
+    r.platform.call(
+        "sw.ready",
+        PVal::list([ok.into(), msg.into()]),
+        Box::new(|_| {}),
+    );
+    loop {
+        web.run_tasks(&mut page, Duration::from_millis(50));
+        web.run_timers(&mut page);
+        let wait = match web.next_wake_time() {
+            Some(t) => Duration::from_secs_f64(((t - web.now()) / 1000.0).clamp(0.0, 1.0)),
+            None => Duration::from_secs(1),
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Event::Msg(ToRenderer::Shutdown)) | Ok(Event::Quit) => break,
+            Ok(Event::Msg(ToRenderer::Ping(n))) => {
+                r.out.send(&ToBrowser::Pong(n));
+            }
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
 }
 
 fn spawn_reader(
     mut input: Box<dyn Read + Send>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
+    platform: Arc<IpcPlatform>,
     thread_mode: bool,
 ) {
     let _ = std::thread::Builder::new()
@@ -743,6 +819,11 @@ fn spawn_reader(
                         loader.stream_event(id, StreamEv::End(error))
                     }
                     Ok(ToRenderer::WsEvent { id, event }) => loader.ws_event(id, event),
+                    Ok(ToRenderer::PlatformReply { id, result }) => platform.reply(id, result),
+                    Ok(ToRenderer::PermissionResult { id, state }) => {
+                        platform.permission_result(id, state)
+                    }
+                    Ok(ToRenderer::PlatformEvent { name, data }) => platform.event(name, data),
                     Ok(m) => {
                         if tx.send(Event::Msg(m)).is_err() {
                             break;
@@ -853,7 +934,7 @@ impl Renderer {
         self.next_gen
     }
 
-    fn main_loop(&mut self, rx: Receiver<Event>) {
+    fn main_loop(&mut self, rx: &Receiver<Event>) {
         let mut batch = Vec::new();
         loop {
             let wait = self.wait_time();
@@ -902,11 +983,11 @@ impl Renderer {
             }
             for ev in coalesce_events(std::mem::take(&mut batch)) {
                 self.handle(ev);
-                if self.quit {
+                if self.quit || self.service_worker.is_some() {
                     break;
                 }
             }
-            if self.quit {
+            if self.quit || self.service_worker.is_some() {
                 break;
             }
             let t0 = Instant::now();
@@ -1107,6 +1188,11 @@ impl Renderer {
             }
             ToRenderer::Visibility(v) => {
                 self.visible = v;
+                if let Some(p) = self.page.as_mut() {
+                    if let Some(js) = p.js.as_mut() {
+                        js.set_visible(&mut p.page, v);
+                    }
+                }
                 if !v {
                     // Segundo plano: solta layout, raster, bitmaps decodificados e
                     // roda GC no runtime JS para devolver memória ao SO.
@@ -1152,6 +1238,17 @@ impl Renderer {
                 });
             }
             ToRenderer::Shutdown => self.quit = true,
+            ToRenderer::StartServiceWorker { url, script } => {
+                self.service_worker = Some((url, script));
+            }
+            ToRenderer::FullscreenChanged(on) => {
+                if let Some(p) = self.page.as_mut() {
+                    if let Some(js) = p.js.as_mut() {
+                        js.fullscreen_changed(&mut p.page, on);
+                        let _ = self.tx.send(Event::Js);
+                    }
+                }
+            }
             ToRenderer::Stop => {
                 self.nav = self.nav.saturating_add(1);
                 self.loader.set_nav(self.nav);
@@ -1319,6 +1416,10 @@ impl Renderer {
             ToRenderer::StorageData { id: 0, entries } => {
                 self.preloaded_storage = Some(entries);
             }
+            // Tratadas na thread do leitor (platform_ipc).
+            ToRenderer::PlatformReply { .. }
+            | ToRenderer::PlatformEvent { .. }
+            | ToRenderer::PermissionResult { .. } => {}
             ToRenderer::HistoryGo(delta) => {
                 if let Some(p) = self.page.as_mut() {
                     if let Some(js) = p.js.as_mut() {
@@ -1462,13 +1563,16 @@ impl Renderer {
                     }
                 });
                 let loader: Arc<dyn ResourceLoader> = self.loader.clone();
-                PageJs::attach(
+                let pj = PageJs::attach(
                     &mut page,
                     loader,
                     (self.view.width, self.view.height),
                     local_storage,
-                    waker,
-                )
+                    waker.clone(),
+                    Some(self.platform.clone() as Arc<dyn rush_webapi::PlatformPort>),
+                );
+                self.platform.bind(pj.platform_inbox(), waker);
+                pj
             });
         let js = js.map(|mut j| {
             if self.has_opener {
@@ -3350,6 +3454,7 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let out = Out::new(Box::new(SharedWriter(sent.clone())));
         let loader = IpcLoader::new(out.clone());
+        let platform = IpcPlatform::new(out.clone());
         let (tx, _rx) = mpsc::channel();
         let fonts = Fonts::system().expect("system fonts");
         let mut r = Renderer {
@@ -3401,6 +3506,8 @@ mod tests {
             profile: None,
             has_opener: false,
             preloaded_storage: None,
+            platform,
+            service_worker: None,
         };
         let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
         let js = if with_js {
@@ -3410,6 +3517,7 @@ mod tests {
                 (800.0, 600.0),
                 Vec::new(),
                 Arc::new(|| {}),
+                None,
             );
             let _ = pj.pump(&mut page, (800.0, 600.0), 0.0, false, false, &r.fonts);
             Some(pj)
