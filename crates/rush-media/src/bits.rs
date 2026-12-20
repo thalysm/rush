@@ -190,3 +190,26 @@ impl<'a> BitRd<'a> {
         Some(v)
     }
 }
+
+/// Caixas filhas do tipo pedido, inteiras (com o cabeçalho): o `pssh` vai
+/// assim, sem mudanças, para o evento `encrypted`.
+pub(crate) fn raw_children(b: &[u8], kind: &[u8; 4]) -> Res<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p < b.len() {
+        let rest = &b[p..];
+        let Head::Box { kind: k, hdr, size } = head(rest)? else {
+            break;
+        };
+        let total = size.unwrap_or(rest.len() as u64);
+        if total > rest.len() as u64 || (total as usize) < hdr {
+            return fail("caixa maior que a caixa-mãe");
+        }
+        let t = total as usize;
+        if &k == kind {
+            out.push(rest[..t].to_vec());
+        }
+        p += t;
+    }
+    Ok(out)
+}

@@ -2,7 +2,7 @@
 
 use crate::bits::{boxes, child, head, Head, Rd};
 use crate::{
-    aac, avc, fail, Event, FragmentedParser, MediaError, Res, Sample, TrackInfo, TrackKind,
+    aac, avc, cenc, fail, Event, FragmentedParser, MediaError, Res, Sample, TrackInfo, TrackKind,
 };
 
 /// Padrões do `trex` (mvex) para os fragmentos de uma faixa.
@@ -29,6 +29,8 @@ pub(crate) struct Track {
     refs: Vec<SampleRef>,
     /// Segundos somados a dts/pts pelo edit list.
     pub(crate) shift: f64,
+    /// Grupos `seig` do `stbl` (rotação de chaves).
+    pub(crate) seig: Vec<cenc::KeyInfo>,
 }
 
 /// Duração em segundos, se conhecida (0 e "tudo 1" significam desconhecida).
@@ -150,6 +152,7 @@ fn parse_trak(trak: &[u8], movie_ts: u32, max_samples: usize) -> Res<Option<Trac
         sample_rate: 0,
         channels: 0,
         asc: Vec::new(),
+        protection: None,
     };
     sample_entry(&mut info, ekind, entry)?;
     if kind == TrackKind::Video && (info.width == 0 || info.height == 0) {
@@ -162,11 +165,24 @@ fn parse_trak(trak: &[u8], movie_ts: u32, max_samples: usize) -> Res<Option<Trac
         Vec::new()
     };
     let shift = edit_shift(trak, movie_ts, timescale).unwrap_or(0.0);
+    let mut seig = Vec::new();
+    if info.protection.is_some() {
+        for c in boxes(stbl) {
+            let (k, p) = c?;
+            if &k == b"sgpd" {
+                let g = cenc::parse_seig_sgpd(p)?;
+                if !g.is_empty() {
+                    seig = g;
+                }
+            }
+        }
+    }
     Ok(Some(Track {
         info,
         trex: Trex::default(),
         refs,
         shift,
+        seig,
     }))
 }
 
@@ -203,9 +219,6 @@ fn fourcc_codec(k: [u8; 4]) -> String {
 
 /// Preenche codec e parâmetros a partir da entrada de amostra do `stsd`.
 fn sample_entry(info: &mut TrackInfo, kind: [u8; 4], p: &[u8]) -> Res<()> {
-    if &kind == b"encv" || &kind == b"enca" {
-        return fail("conteúdo criptografado (encv/enca) não suportado");
-    }
     let mut r = Rd::new(p);
     r.skip(8)?; // reservado + data_reference_index
     match info.kind {
@@ -215,6 +228,7 @@ fn sample_entry(info: &mut TrackInfo, kind: [u8; 4], p: &[u8]) -> Res<()> {
             info.height = u32::from(r.u16()?);
             r.skip(50)?; // resto dos 78 bytes da VisualSampleEntry
             let kids = r.rest();
+            let kind = unprotect(info, kind, kids)?;
             if &kind == b"avc1" || &kind == b"avc3" {
                 let avcc = need(kids, b"avcC", "avcC")?;
                 let Some(c) = avc::parse_avcc(avcc) else {
@@ -244,6 +258,7 @@ fn sample_entry(info: &mut TrackInfo, kind: [u8; 4], p: &[u8]) -> Res<()> {
                 _ => {}
             }
             let kids = r.rest();
+            let kind = unprotect(info, kind, kids)?;
             if &kind != b"mp4a" {
                 info.codec = fourcc_codec(kind);
                 return Ok(());
@@ -278,6 +293,18 @@ fn sample_entry(info: &mut TrackInfo, kind: [u8; 4], p: &[u8]) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// `encv`/`enca`: guarda a proteção da faixa e devolve o formato original
+/// (`frma`); as outras entradas passam como estão.
+fn unprotect(info: &mut TrackInfo, kind: [u8; 4], kids: &[u8]) -> Res<[u8; 4]> {
+    if &kind != b"encv" && &kind != b"enca" {
+        return Ok(kind);
+    }
+    let p = cenc::parse_sinf(kids)?;
+    let original = p.original_format;
+    info.protection = Some(p);
+    Ok(original)
 }
 
 /// Descritor MPEG-4: tag + tamanho em até 4 bytes de 7 bits. Tamanho além
@@ -526,6 +553,7 @@ fn track_samples(t: &Track, bytes: &[u8]) -> Vec<Sample> {
             duration: f64::from(s.duration) / ts,
             keyframe: audio || s.key,
             data: data.to_vec(),
+            encryption: None,
         });
     }
     v
@@ -605,6 +633,11 @@ pub fn demux_file(bytes: &[u8]) -> Result<(Vec<TrackInfo>, Vec<Sample>), MediaEr
     let tracks = parse_moov(moov, bytes.len())?;
     if tracks.is_empty() {
         return fail("nenhuma faixa de áudio ou vídeo");
+    }
+    if tracks.iter().any(|t| t.info.protection.is_some()) {
+        // As informações de cifra de um MP4 progressivo ficam no `stbl`
+        // (`saiz`/`saio`); só o fragmentado é lido hoje.
+        return fail("MP4 progressivo cifrado não suportado");
     }
     let per = tracks.iter().map(|t| track_samples(t, bytes)).collect();
     Ok((tracks.into_iter().map(|t| t.info).collect(), merge(per)))

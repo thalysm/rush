@@ -513,6 +513,12 @@ fn spawn_reader(
         .name(format!("rush-host-{}", shared.id))
         .spawn(move || {
             let media = crate::media::MediaManager::new();
+            {
+                let sh = Arc::clone(&shared);
+                media.set_cdm_notify(move |m| {
+                    sh.send(&m);
+                });
+            }
             loop {
                 let bytes = match read_message(&mut input) {
                     Ok(Some(b)) => b,
@@ -611,6 +617,12 @@ fn spawn_reader(
                             if p.is_some_and(|(s, _)| s == n) {
                                 *p = None;
                             }
+                        }
+                    }
+                    ToBrowser::Cdm(req) => {
+                        // EME: o CDM fica aqui, ao lado dos players.
+                        for r in media.handle_cdm(req) {
+                            shared.send(&ToRenderer::Cdm(r));
                         }
                     }
                     ToBrowser::MediaCommand { id, cmd } => {

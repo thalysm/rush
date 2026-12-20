@@ -32,6 +32,7 @@ rush-net = { path = "crates/rush-net" }
 rush-text = { path = "crates/rush-text" }
 rush-image = { path = "crates/rush-image" }
 rush-codec = { path = "crates/rush-codec" }
+rush-cdm = { path = "crates/rush-cdm" }
 # Processos (ADR 0005): protocolo próprio e adaptador do sistema
 rush-ipc = { path = "crates/rush-ipc" }
 rush-sys = { path = "crates/rush-sys" }
@@ -56,6 +57,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_JobObjects",

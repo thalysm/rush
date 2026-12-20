@@ -1204,11 +1204,18 @@ impl Renderer {
                             st.ended,
                             st.error,
                         );
+                        js.apply_waiting_for_key(st.id, st.waiting_for_key);
                         // Não marca `dom_dirty` sem mutações: `MediaState` chega a cada 100ms
                         // durante o vídeo e `Event::Js` já dispara `js.pump()`, que só invalida
                         // o DOM de forma granular se algum listener realmente alterou o documento.
                         let _ = self.tx.send(Event::Js);
                     }
+                }
+            }
+            ToRenderer::Cdm(reply) => {
+                if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
+                    js.apply_cdm_reply(reply);
+                    let _ = self.tx.send(Event::Js);
                 }
             }
             ToRenderer::MediaFrame { id, w, h, rgba } => {
@@ -1751,6 +1758,7 @@ impl Renderer {
                             duration: s.duration,
                             keyframe: s.keyframe,
                             data: s.data,
+                            enc: s.enc.as_ref().map(rush_cdm::encryption_to_msg),
                         });
                         if size >= 16 << 20 || batch.len() >= rush_ipc::MAX_MSE_SAMPLES {
                             let cmd = MediaCommandKind::MseSamples(std::mem::take(&mut batch));
@@ -1769,8 +1777,19 @@ impl Renderer {
                 MediaCmd::MseDuration(d) => MediaCommandKind::MseDuration(d),
                 MediaCmd::MseEnd(b) => MediaCommandKind::MseEnd(b),
                 MediaCmd::SetPlaybackRate(r) => MediaCommandKind::SetPlaybackRate(r),
+                MediaCmd::SetMediaKeys(k) => MediaCommandKind::SetMediaKeys(k),
             };
             self.out.send(&ToBrowser::MediaCommand { id, cmd: ipc_cmd });
+        }
+        // EME: pedidos ao CDM (que mora no processo do navegador).
+        let cdm = self
+            .page
+            .as_mut()
+            .and_then(|p| p.js.as_mut())
+            .map(|js| js.take_cdm_requests())
+            .unwrap_or_default();
+        for req in cdm {
+            self.out.send(&ToBrowser::Cdm(req));
         }
         if let Some(on) = self
             .page

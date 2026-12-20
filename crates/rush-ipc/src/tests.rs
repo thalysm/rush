@@ -1,4 +1,5 @@
 use super::*;
+use crate::eme::*;
 
 fn body(frame: &[u8]) -> &[u8] {
     let n = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
@@ -246,6 +247,36 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             paused: false,
             ended: false,
             error: false,
+            waiting_for_key: true,
+        }),
+        ToRenderer::Cdm(CdmReply::Done {
+            req: 1,
+            value: CdmValue::Text("{\"label\":\"\"}".into()),
+        }),
+        ToRenderer::Cdm(CdmReply::Done {
+            req: 2,
+            value: CdmValue::Status(KeyStatus::OutputRestricted),
+        }),
+        ToRenderer::Cdm(CdmReply::Failed {
+            req: 3,
+            error: CdmError::new(ErrorKind::NotSupported, "sem suporte"),
+        }),
+        ToRenderer::Cdm(CdmReply::Message {
+            session: 4,
+            message_type: MessageType::LicenseRequest,
+            data: b"{\"kids\":[]}".to_vec(),
+        }),
+        ToRenderer::Cdm(CdmReply::KeyStatuses {
+            session: 4,
+            statuses: vec![
+                (vec![1; 16], KeyStatus::Usable),
+                (vec![2; 16], KeyStatus::Released),
+            ],
+            expiration: 1_700_000_000_000.0,
+        }),
+        ToRenderer::Cdm(CdmReply::Closed {
+            session: 4,
+            reason: CloseReason::ClosedByApplication,
         }),
         ToRenderer::MediaFrame {
             id: 7,
@@ -260,6 +291,74 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
 
 fn to_browser_samples() -> Vec<ToBrowser> {
     vec![
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::SetMediaKeys(Some(9)),
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::MseSamples(vec![MseSampleMsg {
+                key: 1,
+                pts: 0.5,
+                dts: 0.4,
+                duration: 0.1,
+                keyframe: true,
+                data: vec![1, 2, 3],
+                enc: Some(MseEncryptionMsg {
+                    scheme: *b"cbcs",
+                    kid: [7; 16],
+                    iv: vec![1; 16],
+                    subsamples: vec![(5, 32), (0, 16)],
+                    crypt: 1,
+                    skip: 9,
+                }),
+            }]),
+        },
+        ToBrowser::Cdm(CdmRequest::Access {
+            req: 1,
+            key_system: "org.w3.clearkey".into(),
+            configs: "[]".into(),
+        }),
+        ToBrowser::Cdm(CdmRequest::CreateKeys {
+            req: 2,
+            keys: 1,
+            key_system: "org.w3.clearkey".into(),
+            config: "{}".into(),
+        }),
+        ToBrowser::Cdm(CdmRequest::SetServerCertificate {
+            req: 3,
+            keys: 1,
+            cert: vec![1, 2],
+        }),
+        ToBrowser::Cdm(CdmRequest::GetStatusForPolicy {
+            req: 4,
+            keys: 1,
+            min_hdcp_version: Some("1.4".into()),
+        }),
+        ToBrowser::Cdm(CdmRequest::CreateSession {
+            keys: 1,
+            session: 2,
+            session_type: SessionType::PersistentLicense,
+        }),
+        ToBrowser::Cdm(CdmRequest::GenerateRequest {
+            req: 5,
+            session: 2,
+            init_data_type: "cenc".into(),
+            init_data: vec![0; 32],
+        }),
+        ToBrowser::Cdm(CdmRequest::Load {
+            req: 6,
+            session: 2,
+            session_id: "abc".into(),
+        }),
+        ToBrowser::Cdm(CdmRequest::Update {
+            req: 7,
+            session: 2,
+            response: b"{}".to_vec(),
+        }),
+        ToBrowser::Cdm(CdmRequest::Close { req: 8, session: 2 }),
+        ToBrowser::Cdm(CdmRequest::Remove { req: 9, session: 2 }),
+        ToBrowser::Cdm(CdmRequest::DestroyKeys { keys: 1 }),
         ToBrowser::Hello {
             version: VERSION,
             pid: 4242,

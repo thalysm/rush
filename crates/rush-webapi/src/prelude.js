@@ -351,14 +351,14 @@
   // Propriedades `on*`.
   var HANDLERS = ('abort animationcancel animationend animationiteration animationstart auxclick beforeinput ' +
     'beforetoggle blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag ' +
-    'dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus focusin ' +
+    'dragend dragenter dragleave dragover dragstart drop durationchange emptied encrypted ended error focus focusin ' +
     'focusout formdata input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart ' +
     'mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing ' +
     'pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup ' +
     'progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select ' +
     'selectionchange selectstart slotchange stalled submit suspend timeupdate toggle touchcancel touchend ' +
     'touchmove touchstart transitioncancel transitionend transitionrun transitionstart volumechange ' +
-    'waiting wheel').split(' ');
+    'waiting waitingforkey wheel').split(' ');
   var WIN_HANDLERS = 'afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload'.split(' ');
   function defineHandler(o, type) {
     Object.defineProperty(o, 'on' + type, {
@@ -3645,7 +3645,6 @@
     if (v instanceof MediaSource) { this.src = v._url || URL.createObjectURL(v); return; }
     if (!v) { this.removeAttribute('src'); this.load(); }
   });
-  getter(MP, 'mediaKeys', function () { return null; });
   getter(MP, 'sinkId', function () { return ''; });
   getter(MP, 'disableRemotePlayback', function () { return !!this.__drp; }, function (v) { this.__drp = !!v; });
   getter(MP, 'remote', function () {
@@ -3705,11 +3704,11 @@
       l._a.push(t); l[l._a.length - 1] = t;
       return t;
     },
-    setMediaKeys: function () { return resolved(undefined); },
     setSinkId: function () { return resolved(undefined); },
     fastSeek: function (t) { this.currentTime = t; },
     captureStream: function () { return null; }
   });
+  // @midia:eme@
   var VP = G.HTMLVideoElement.prototype;
   methods(VP, {
     getVideoPlaybackQuality: function () {

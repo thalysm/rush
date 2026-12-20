@@ -463,6 +463,21 @@ impl PageJs {
         );
     }
 
+    /// O player parou (ou voltou) esperando chave da EME.
+    pub fn apply_waiting_for_key(&mut self, id: u32, waiting: bool) {
+        self.web.apply_waiting_for_key(id, waiting);
+    }
+
+    /// Resposta ou evento do CDM (EME) do processo do navegador.
+    pub fn apply_cdm_reply(&mut self, reply: rush_ipc::CdmReply) {
+        self.web.apply_cdm_reply(reply);
+    }
+
+    /// Pedidos de EME para o CDM do processo do navegador.
+    pub fn take_cdm_requests(&mut self) -> Vec<rush_ipc::CdmRequest> {
+        self.web.take_cdm_requests()
+    }
+
     /// Dimensão dos quadros de um `<video>` (o primeiro quadro decodificado).
     pub fn set_video_size(&mut self, id: u32, w: u32, h: u32) {
         self.web.set_video_size(id, w, h);

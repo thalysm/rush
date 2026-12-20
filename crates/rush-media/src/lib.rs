@@ -11,6 +11,9 @@
 //!   `<video src=arquivo.mp4>`.
 //! - [`TimeRanges`]: faixas de tempo armazenadas (`buffered`).
 //! - [`codecs`]: respostas de `isTypeSupported` e `canPlayType`.
+//! - [`cenc`]: Common Encryption (`encv`/`enca`, `pssh`, `senc`...): o
+//!   demuxer devolve, por amostra, KID, IV, subamostras e padrão; quem
+//!   decifra é o CDM (`rush-cdm`).
 //!
 //! Os tempos devolvidos são os do arquivo. O `timestampOffset` do
 //! `SourceBuffer` não é aplicado aqui: quem chama soma.
@@ -22,6 +25,7 @@ mod ranges;
 
 pub mod aac;
 pub mod avc;
+pub mod cenc;
 pub mod codecs;
 
 pub use frag::FragmentedParser;
@@ -60,6 +64,9 @@ pub struct TrackInfo {
     pub channels: u16,
     /// Áudio AAC: AudioSpecificConfig (DecoderSpecificInfo do `esds`).
     pub asc: Vec<u8>,
+    /// Faixa cifrada (`encv`/`enca`): esquema e padrões do `tenc`. O
+    /// `codec` acima já é o do formato original.
+    pub protection: Option<cenc::TrackProtection>,
 }
 
 /// Uma amostra codificada. Tempos em segundos, sem `timestampOffset`.
@@ -76,6 +83,8 @@ pub struct Sample {
     /// Bytes como estão no arquivo: NALs com prefixo de tamanho (AVCC) no
     /// H.264, quadro AAC cru no áudio.
     pub data: Vec<u8>,
+    /// Amostra cifrada: como decifrá-la (os bytes acima estão cifrados).
+    pub encryption: Option<cenc::SampleEncryption>,
 }
 
 /// O que o [`FragmentedParser`] produz a cada `push`.
@@ -85,6 +94,10 @@ pub enum Event {
     Init(Vec<TrackInfo>),
     /// Amostras de um fragmento (`moof` + `mdat`), em ordem de decodificação.
     Samples(Vec<Sample>),
+    /// Dados de inicialização de conteúdo cifrado (`pssh` do `moov` ou de
+    /// um `moof`): disparam o evento `encrypted` da EME. Vem logo depois
+    /// do `Init` (ou do fragmento) que os trouxe.
+    Protection(cenc::InitData),
 }
 
 /// Erro de mídia (arquivo malformado, truncado ou não suportado).

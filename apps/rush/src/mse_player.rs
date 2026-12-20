@@ -6,10 +6,18 @@
 //! (Media Foundation). O relógio é o áudio que já saiu na placa; sem
 //! áudio, o relógio de parede. Os quadros de vídeo vão ao renderer quando
 //! chega a hora deles.
+//!
+//! Conteúdo cifrado (EME): as amostras chegam com a cifragem (Common
+//! Encryption) e ficam guardadas cifradas até o CDM do `MediaKeys` ligado ao
+//! elemento ter a chave; aí são decifradas no lugar e seguem para os mesmos
+//! decodificadores. Sem a chave, a reprodução para (`waiting_for_key`, que
+//! vira `waitingforkey` na página) e volta sozinha quando a licença chega.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use rush_cdm::host::{lock, SharedCdm};
+use rush_cdm::{DecryptError, MediaPath, SampleEncryption};
 use rush_codec::{AacDecoder, H264Decoder, VideoFrame};
 use rush_ipc::{MediaCommandKind, MediaStateMsg, MseSampleMsg, MseTrackMsg, ToRenderer};
 use rush_sys::WaveOut;
@@ -33,6 +41,8 @@ const VIDEO_AHEAD: usize = 4;
 const AUDIO_CHUNK: f64 = 0.04;
 /// Intervalo dos avisos de estado ao renderer.
 const EMIT_EVERY: Duration = Duration::from_millis(100);
+/// Intervalo entre as tentativas de decifrar o que espera chave.
+const UNLOCK_EVERY: Duration = Duration::from_millis(20);
 
 /// Amostra guardada (com o índice da configuração de codec em vigor
 /// quando foi anexada: o YouTube troca de qualidade com um novo `avcC`).
@@ -43,6 +53,8 @@ struct Stored {
     keyframe: bool,
     cfg: usize,
     data: Vec<u8>,
+    /// Ainda cifrada (EME): espera a chave do CDM.
+    enc: Option<SampleEncryption>,
 }
 
 struct Track {
@@ -173,6 +185,14 @@ pub struct MsePlayer {
     last_emit: Instant,
     /// Último `step` (`RUSH_VIDEO_STATS`).
     last_step: Option<Instant>,
+    /// CDM do `MediaKeys` ligado ao elemento (EME).
+    cdm: Option<SharedCdm>,
+    /// Pode haver amostra guardada ainda cifrada.
+    locked: bool,
+    /// Última tentativa de decifrar (`None`: tentar já).
+    last_unlock: Option<Instant>,
+    /// Parado esperando chave.
+    waiting_for_key: bool,
 }
 
 impl MsePlayer {
@@ -193,7 +213,99 @@ impl MsePlayer {
             wall: None,
             last_emit: Instant::now(),
             last_step: None,
+            cdm: None,
+            locked: false,
+            last_unlock: None,
+            waiting_for_key: false,
         }
+    }
+
+    /// `setMediaKeys`: o CDM que decifra as amostras deste elemento.
+    ///
+    /// Um CDM de caminho protegido ([`MediaPath::Protected`], o PlayReady
+    /// pela Media Foundation) não entrega chaves ao Rush: com ele o pipeline
+    /// de mídia inteiro é do sistema e este player não toca as amostras (o
+    /// elemento continua esperando chave até o caminho protegido assumir).
+    pub fn set_cdm(&mut self, cdm: Option<SharedCdm>) {
+        if let Some(c) = &cdm {
+            if lock(c).path() == MediaPath::Protected {
+                eprintln!("[eme] CDM de caminho protegido: o player do Rush não decifra");
+            }
+        }
+        self.cdm = cdm;
+        self.last_unlock = None;
+        self.step_keys();
+        self.emit();
+    }
+
+    /// Decifra o que já tem chave e recalcula `waiting_for_key`. Devolve
+    /// `true` se o estado de espera mudou.
+    fn step_keys(&mut self) -> bool {
+        let due = match self.last_unlock {
+            None => true,
+            Some(t) => t.elapsed() >= UNLOCK_EVERY,
+        };
+        if self.locked && due {
+            self.last_unlock = Some(Instant::now());
+            let mut still = false;
+            if let Some(cdm) = self.cdm.clone() {
+                let cdm = lock(&cdm);
+                for t in self.tracks_mut() {
+                    for s in &mut t.samples {
+                        let Some(e) = &s.enc else { continue };
+                        if !cdm.has_key(&e.kid) {
+                            still = true;
+                            continue;
+                        }
+                        match cdm.decrypt(e, &mut s.data) {
+                            Ok(()) => {}
+                            // Malformada ou esquema sem suporte: vai vazia
+                            // ao decodificador, que a pula.
+                            Err(DecryptError::NoKey | DecryptError::ProtectedPath) => {
+                                still = true;
+                                continue;
+                            }
+                            Err(_) => s.data.clear(),
+                        }
+                        s.enc = None;
+                    }
+                }
+            } else {
+                still = true;
+            }
+            self.locked = still;
+        }
+        let waiting = self.locked && self.next_locked();
+        if waiting == self.waiting_for_key {
+            return false;
+        }
+        self.waiting_for_key = waiting;
+        let now_pos = self.clock();
+        self.pos = now_pos;
+        if waiting {
+            // Para o relógio: o áudio pausa e o relógio de parede congela.
+            self.wall = None;
+            if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
+                o.pause();
+            }
+        } else if self.playing {
+            self.wall = Some((Instant::now(), now_pos));
+            if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
+                o.resume();
+            }
+        }
+        true
+    }
+
+    /// A próxima amostra a decodificar de alguma faixa ainda está cifrada.
+    fn next_locked(&self) -> bool {
+        let v = self.video.as_ref().map(|v| &v.track);
+        let a = self.audio.as_ref().map(|a| &a.track);
+        v.into_iter().chain(a).any(|t| {
+            t.samples
+                .get(t.next_index())
+                .is_some_and(|s| s.enc.is_some())
+        })
     }
 
     pub fn set_volume(&mut self, volume: f32, muted: bool) {
@@ -215,6 +327,8 @@ impl MsePlayer {
                 self.ended = false;
                 self.pos = 0.0;
                 self.wall = self.playing.then(|| (Instant::now(), 0.0));
+                self.locked = false;
+                self.waiting_for_key = false;
             }
             MediaCommandKind::MseTracks(tracks) => self.tracks(tracks),
             MediaCommandKind::MseSamples(samples) => self.samples(samples),
@@ -329,6 +443,18 @@ impl MsePlayer {
             .as_ref()
             .map(|a| (a.track.key, a.track.configs.len().saturating_sub(1)));
         for s in samples {
+            let enc = match &s.enc {
+                None => None,
+                Some(m) => match rush_cdm::encryption_from_msg(m) {
+                    Some(e) => Some(e),
+                    // Esquema desconhecido: não há como tocar.
+                    None => continue,
+                },
+            };
+            if enc.is_some() {
+                self.locked = true;
+                self.last_unlock = None;
+            }
             let st = |cfg| Stored {
                 pts: s.pts,
                 dts: s.dts,
@@ -336,6 +462,7 @@ impl MsePlayer {
                 keyframe: s.keyframe,
                 cfg,
                 data: s.data,
+                enc,
             };
             match (vkey, akey) {
                 (Some((k, c)), _) if k == s.key => v_batch.push(st(c)),
@@ -382,6 +509,9 @@ impl MsePlayer {
             self.ended = false;
         }
         self.playing = true;
+        if self.waiting_for_key {
+            return;
+        }
         self.wall = Some((Instant::now(), self.pos));
         if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
             o.resume();
@@ -400,7 +530,7 @@ impl MsePlayer {
     fn seek(&mut self, t: f64) {
         self.pos = t.max(0.0);
         self.ended = false;
-        self.wall = self.playing.then(|| (Instant::now(), self.pos));
+        self.wall = (self.playing && !self.waiting_for_key).then(|| (Instant::now(), self.pos));
         if let Some(v) = self.video.as_mut() {
             v.track.seek(t, true);
             v.frames.clear();
@@ -450,12 +580,15 @@ impl MsePlayer {
                 ],
             );
         }
-        if self.playing {
+        if self.step_keys() {
+            self.emit();
+        }
+        if self.playing && !self.waiting_for_key {
             self.feed_audio();
         }
         let now = self.clock();
         // Sem relógio de áudio, o relógio de parede só anda com dados.
-        if self.playing && !self.has_audio_clock() {
+        if self.playing && !self.waiting_for_key && !self.has_audio_clock() {
             let end = self.video.as_ref().map_or(0.0, |v| v.track.end_time());
             if now > end + 0.05 && !self.stream_ended {
                 self.pos = end;
@@ -521,6 +654,10 @@ impl MsePlayer {
                 }
                 return;
             };
+            if s.enc.is_some() {
+                // Sem a chave ainda.
+                return;
+            }
             if a.dec.is_none() || a.dec_cfg != s.cfg {
                 let cfg = a.track.configs.get(s.cfg).cloned().unwrap_or_default();
                 match AacDecoder::new(&cfg, a.rate, a.channels) {
@@ -589,8 +726,14 @@ impl MsePlayer {
             budget -= 1;
             let idx = v.track.next_index();
             let Some(s) = v.track.samples.get(idx) else {
-                return;
+                // Acabou o que foi anexado: no fim do fluxo, o
+                // decodificador ainda segura quadros (abaixo).
+                break;
             };
+            if s.enc.is_some() {
+                // Sem a chave ainda.
+                return;
+            }
             if v.dec.is_none() || v.dec_cfg != s.cfg {
                 if !s.keyframe {
                     // Configuração nova só começa num quadro-chave.
@@ -697,6 +840,7 @@ impl MsePlayer {
             paused: !self.playing,
             ended: self.ended,
             error: false,
+            waiting_for_key: self.waiting_for_key,
         }));
     }
 }

@@ -6,10 +6,11 @@
 //! números e enumerações; o navegador trata o renderer como hostil e encerra
 //! o processo na primeira mensagem inválida.
 
+pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -380,6 +381,8 @@ pub enum ToRenderer {
     },
     /// Navegação SPA no histórico (`history.go(delta)` disparando `popstate`).
     HistoryGo(i32),
+    /// Resposta ou evento do CDM (EME).
+    Cdm(CdmReply),
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -392,6 +395,8 @@ pub struct MediaStateMsg {
     pub paused: bool,
     pub ended: bool,
     pub error: bool,
+    /// Amostras cifradas esperando chave (evento `waitingforkey`).
+    pub waiting_for_key: bool,
 }
 
 /// Comando de mídia do renderer para o processo do navegador.
@@ -427,6 +432,9 @@ pub enum MediaCommandKind {
     MseEnd(bool),
     /// Velocidade de reprodução (`playbackRate`, ex. 0.5, 1.0, 1.5, 2.0).
     SetPlaybackRate(f64),
+    /// `HTMLMediaElement.setMediaKeys`: o `MediaKeys` (número da página)
+    /// que decifra as amostras deste elemento, ou nenhum.
+    SetMediaKeys(Option<u32>),
 }
 
 /// Faixa de um `SourceBuffer` (MSE).
@@ -452,6 +460,8 @@ pub struct MseSampleMsg {
     pub duration: f64,
     pub keyframe: bool,
     pub data: Vec<u8>,
+    /// Amostra cifrada: como decifrá-la.
+    pub enc: Option<MseEncryptionMsg>,
 }
 
 /// Faixas por segmento de inicialização.
@@ -604,6 +614,8 @@ pub enum ToBrowser {
     },
     /// Pedido de tela cheia (`requestFullscreen` / `exitFullscreen`).
     Fullscreen(bool),
+    /// Pedido ao CDM (EME).
+    Cdm(CdmRequest),
 }
 
 // --------------------------------------------------------------- validação
@@ -1024,6 +1036,7 @@ impl ToRenderer {
                 e.bool(st.paused);
                 e.bool(st.ended);
                 e.bool(st.error);
+                e.bool(st.waiting_for_key);
                 e.finish()
             }
             ToRenderer::MediaFrame { id, w, h, rgba } => {
@@ -1037,6 +1050,11 @@ impl ToRenderer {
             ToRenderer::HistoryGo(delta) => {
                 let mut e = Enc::new(25);
                 e.u32(*delta as u32);
+                e.finish()
+            }
+            ToRenderer::Cdm(r) => {
+                let mut e = Enc::new(26);
+                crate::eme::put_reply(&mut e, r);
                 e.finish()
             }
         }
@@ -1253,6 +1271,7 @@ impl ToRenderer {
                 let paused = d.bool()?;
                 let ended = d.bool()?;
                 let error = d.bool()?;
+                let waiting_for_key = d.bool()?;
                 ToRenderer::MediaState(MediaStateMsg {
                     id,
                     ready_state,
@@ -1261,6 +1280,7 @@ impl ToRenderer {
                     paused,
                     ended,
                     error,
+                    waiting_for_key,
                 })
             }
             24 => {
@@ -1284,6 +1304,7 @@ impl ToRenderer {
                 ToRenderer::MediaFrame { id, w, h, rgba }
             }
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
+            26 => ToRenderer::Cdm(crate::eme::get_reply(&mut d)?),
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1592,6 +1613,7 @@ impl ToBrowser {
                             e.u64(s.duration.to_bits());
                             e.bool(s.keyframe);
                             e.bytes(&s.data);
+                            crate::eme::put_encryption(&mut e, s.enc.as_ref());
                         }
                     }
                     MediaCommandKind::MseRemove { keys, start, end } => {
@@ -1615,12 +1637,24 @@ impl ToBrowser {
                         e.u8(12);
                         e.u64(rate.to_bits());
                     }
+                    MediaCommandKind::SetMediaKeys(keys) => {
+                        e.u8(13);
+                        e.bool(keys.is_some());
+                        if let Some(k) = keys {
+                            e.u32(*k);
+                        }
+                    }
                 }
                 e.finish()
             }
             ToBrowser::Fullscreen(on) => {
                 let mut e = Enc::new(33);
                 e.bool(*on);
+                e.finish()
+            }
+            ToBrowser::Cdm(r) => {
+                let mut e = Enc::new(34);
+                crate::eme::put_request(&mut e, r);
                 e.finish()
             }
         }
@@ -1920,6 +1954,7 @@ impl ToBrowser {
                                 duration: media_time(&mut d, false)?.max(0.0),
                                 keyframe: d.bool()?,
                                 data: d.bytes(MAX_BODY)?.to_vec(),
+                                enc: crate::eme::get_encryption(&mut d)?,
                             });
                         }
                         MediaCommandKind::MseSamples(samples)
@@ -1954,11 +1989,17 @@ impl ToBrowser {
                         };
                         MediaCommandKind::SetPlaybackRate(rate)
                     }
+                    13 => MediaCommandKind::SetMediaKeys(if d.bool()? {
+                        Some(d.u32()?)
+                    } else {
+                        None
+                    }),
                     _ => return Err(DecodeError("comando de mídia desconhecido")),
                 };
                 ToBrowser::MediaCommand { id, cmd }
             }
             33 => ToBrowser::Fullscreen(d.bool()?),
+            34 => ToBrowser::Cdm(crate::eme::get_request(&mut d)?),
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;

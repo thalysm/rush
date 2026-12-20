@@ -217,13 +217,54 @@ impl MediaDecoder {
 /// Gerencia players de mídia no processo do navegador (um por `<audio>`/`<video>`).
 pub struct MediaManager {
     players: Mutex<HashMap<u32, Sender<MediaCommandKind>>>,
+    /// Os CDMs da EME das páginas deste renderer (`MediaKeys`): atendem os
+    /// pedidos da página e decifram para os players.
+    cdm: Arc<Mutex<rush_cdm::host::CdmHost>>,
 }
 
 impl MediaManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             players: Mutex::new(HashMap::new()),
+            cdm: Arc::new(Mutex::new(rush_cdm::host::CdmHost::new(
+                rush_cdm::Registry::with_platform(),
+            ))),
         })
+    }
+
+    /// Para CDMs que respondem depois (eventos de threads do sistema, como
+    /// o PlayReady): quando um avisa, as respostas pendentes saem por
+    /// `send` (numa thread curta, para não segurar travas do CDM).
+    pub fn set_cdm_notify(self: &Arc<Self>, send: impl Fn(ToRenderer) + Send + Sync + 'static) {
+        let me = Arc::downgrade(self);
+        let send = Arc::new(send);
+        let notify: rush_cdm::Notify = Arc::new(move || {
+            let me = me.clone();
+            let send = Arc::clone(&send);
+            let _ = thread::Builder::new()
+                .name("rush-cdm-aviso".into())
+                .spawn(move || {
+                    let Some(m) = me.upgrade() else { return };
+                    let replies = match m.cdm.lock() {
+                        Ok(mut h) => h.poll(),
+                        Err(_) => return,
+                    };
+                    for r in replies {
+                        send(ToRenderer::Cdm(r));
+                    }
+                });
+        });
+        if let Ok(mut h) = self.cdm.lock() {
+            h.set_notify(notify);
+        }
+    }
+
+    /// Um pedido de EME da página; devolve as respostas e os eventos.
+    pub fn handle_cdm(&self, req: rush_ipc::CdmRequest) -> Vec<rush_ipc::CdmReply> {
+        match self.cdm.lock() {
+            Ok(mut h) => h.handle(req),
+            Err(_) => Vec::new(),
+        }
     }
 
     pub fn handle_command(
@@ -253,9 +294,10 @@ impl MediaManager {
                 map.insert(id, tx.clone());
                 let loader = Arc::clone(loader);
                 let send = send_state.clone();
+                let cdm = Arc::clone(&self.cdm);
                 thread::Builder::new()
                     .name(format!("rush-media-{id}"))
-                    .spawn(move || run_player_thread(id, rx, loader, send))
+                    .spawn(move || run_player_thread(id, rx, loader, cdm, send))
                     .ok();
                 tx
             }
@@ -314,6 +356,7 @@ fn progressive_mp4(
                 duration: s.duration,
                 keyframe: s.keyframe,
                 data: s.data,
+                enc: None,
             })
             .collect(),
     ));
@@ -326,6 +369,7 @@ fn run_player_thread(
     id: u32,
     rx: Receiver<MediaCommandKind>,
     loader: Arc<dyn ResourceLoader>,
+    cdm_host: Arc<Mutex<rush_cdm::host::CdmHost>>,
     send: impl Fn(ToRenderer) + Clone + Send + 'static,
 ) {
     let send_frames = {
@@ -354,6 +398,9 @@ fn run_player_thread(
     let mut last_emit = Instant::now();
     // Elemento tocando de um `MediaSource` (MSE): outro player.
     let mut mse: Option<crate::mse_player::MsePlayer> = None;
+    // CDM do `MediaKeys` do elemento (EME), que vale também para um
+    // `MediaSource` ligado depois.
+    let mut cdm: Option<rush_cdm::host::SharedCdm> = None;
 
     let emit = |ready_state: u8,
                 duration: f64,
@@ -369,6 +416,7 @@ fn run_player_thread(
             paused: !playing,
             ended,
             error,
+            waiting_for_key: false,
         }));
     };
 
@@ -405,7 +453,18 @@ fn run_player_thread(
                 if let Some(p) = video_path.take() {
                     video::remove_temp_file(&p);
                 }
-                mse = Some(crate::mse_player::MsePlayer::new(id, send.clone()));
+                let mut m = crate::mse_player::MsePlayer::new(id, send.clone());
+                if cdm.is_some() {
+                    m.set_cdm(cdm.clone());
+                }
+                mse = Some(m);
+                continue;
+            }
+            Some(MediaCommandKind::SetMediaKeys(keys)) => {
+                cdm = keys.and_then(|k| cdm_host.lock().ok().and_then(|h| h.instance(k)));
+                if let Some(m) = mse.as_mut() {
+                    m.set_cdm(cdm.clone());
+                }
                 continue;
             }
             Some(MediaCommandKind::Load { url }) => {
