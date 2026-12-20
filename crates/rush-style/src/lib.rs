@@ -182,6 +182,8 @@ struct IndexKey {
     sheets: Vec<(usize, usize)>,
     env: (u32, u32, bool),
     quirks: bool,
+    /// Cascata da impressão (`rush_css::print_media`).
+    print: bool,
 }
 
 impl IndexKey {
@@ -193,6 +195,7 @@ impl IndexKey {
                 .collect(),
             env: (env.width.to_bits(), env.height.to_bits(), env.dark),
             quirks: doc.quirks,
+            print: rush_css::print_media(),
         }
     }
 }
@@ -988,6 +991,20 @@ fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>
                     }
                 }
             }
+            // `env()` (Environment Variables 1): numa janela de desktop as
+            // áreas seguras são zero; as outras variáveis não existem e valem
+            // o fallback.
+            Value::Func(name, args) if &**name == "env" => {
+                let Some(Value::Ident(var)) = args.first() else {
+                    return Err(None);
+                };
+                if var.starts_with("safe-area-inset-") || var.starts_with("safe-area-max-inset-") {
+                    out.push(Value::Dim(0.0, "px".into()));
+                } else {
+                    let comma = args.iter().position(|a| *a == Value::Comma).ok_or(None)?;
+                    out.extend(substitute_in(&args[comma + 1..], vars, depth + 1, open)?);
+                }
+            }
             Value::Func(name, args) if has_var(args) => {
                 out.push(Value::Func(
                     name.clone(),
@@ -1002,7 +1019,7 @@ fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>
 
 fn has_var(vals: &[Value]) -> bool {
     vals.iter().any(|v| match v {
-        Value::Func(n, a) => &**n == "var" || has_var(a),
+        Value::Func(n, a) => &**n == "var" || &**n == "env" || has_var(a),
         _ => false,
     })
 }
@@ -2066,6 +2083,19 @@ mod tests {
             Color::rgb(255, 0, 0)
         );
         assert_eq!(st.get(by_id(&doc, "one")).unwrap().font_weight, 700);
+    }
+
+    #[test]
+    fn env_safe_area_is_zero() {
+        let (doc, st) = styles_for(
+            r#"<p id=a>t</p><p id=b>u</p>"#,
+            "#a { margin-bottom: max(12px, env(safe-area-inset-bottom)); padding-top: env(safe-area-inset-top) } #b { margin-top: env(titlebar-area-height, 7px) }",
+        );
+        let a = st.get(by_id(&doc, "a")).unwrap();
+        assert_ne!(a.margin[BOTTOM], Len::Px(0.0));
+        assert_eq!(a.padding[TOP], Len::Px(0.0));
+        let b = st.get(by_id(&doc, "b")).unwrap();
+        assert_eq!(b.margin[TOP], Len::Px(7.0));
     }
 
     #[test]

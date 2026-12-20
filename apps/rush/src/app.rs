@@ -1209,8 +1209,8 @@ impl App {
                     let mut overlay_gen = old_gen;
                     let overlay = match l.overlay {
                         Some(px) => {
-                            overlay_gen = OVERLAY_GEN
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            overlay_gen =
+                                OVERLAY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             Some(Image {
                                 width: l.clip.w,
                                 height: l.clip.h,
@@ -3253,7 +3253,10 @@ impl App {
                     media: v.id,
                     dest: [dest.x, dest.y, dest.w, dest.h],
                     clip: [clip.x, clip.y, clip.w, clip.h],
-                    cover: v.overlay.as_ref().map(|o| (o.px.as_slice(), o.width, o.height)),
+                    cover: v
+                        .overlay
+                        .as_ref()
+                        .map(|o| (o.px.as_slice(), o.width, o.height)),
                     cover_gen: v.overlay_gen,
                 });
             }
@@ -3274,7 +3277,8 @@ impl App {
             height: fh,
             occluders: &occluders,
         };
-        self.protected.sync(hwnd, active, !self.hidden, &boxes, &window);
+        self.protected
+            .sync(hwnd, active, !self.hidden, &boxes, &window);
         // Vídeo protegido tocando na aba da frente mantém a tela acesa,
         // como o Wake Lock (o caminho comum passa pela página).
         let playing = active.filter(|&h| !self.hidden && crate::overlay::is_playing(h));

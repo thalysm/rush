@@ -19,6 +19,7 @@ rush-core.workspace = true
 rush-engine.workspace = true
 rush-net.workspace = true
 rush-paint.workspace = true
+rush-pdf.workspace = true
 rush-html.workspace = true
 rush-svg.workspace = true
 rush-text.workspace = true

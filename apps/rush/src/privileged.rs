@@ -624,7 +624,10 @@ mod tests {
         let site = j
             .path("value")
             .and_then(Json::as_array)
-            .and_then(|a| a.iter().find(|s| s.path("origin").and_then(Json::as_str) == Some(o)))
+            .and_then(|a| {
+                a.iter()
+                    .find(|s| s.path("origin").and_then(Json::as_str) == Some(o))
+            })
             .cloned()
             .unwrap();
         assert_eq!(
@@ -646,10 +649,16 @@ mod tests {
             r#"{"op":"setPermission","id":2,"origin":"https://a.test","kind":"nada","state":"granted"}"#,
             r#"{"op":"setPermission","id":2,"origin":"https://a.test","kind":"camera","state":"sim"}"#,
         ] {
-            assert_eq!(run(bad).path("ok").and_then(Json::as_bool), Some(false), "{bad}");
+            assert_eq!(
+                run(bad).path("ok").and_then(Json::as_bool),
+                Some(false),
+                "{bad}"
+            );
         }
         // Revogar volta a perguntar.
-        run(&format!(r#"{{"op":"clearPermissions","id":3,"origin":"{o}"}}"#));
+        run(&format!(
+            r#"{{"op":"clearPermissions","id":3,"origin":"{o}"}}"#
+        ));
         assert!(!crate::platform::decisions().contains_key(o));
         assert_eq!(
             crate::platform::query_state(o, PermissionKind::Notifications, true),

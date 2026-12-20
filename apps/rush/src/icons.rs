@@ -878,7 +878,11 @@ pub fn draw_hover_bg(p: &mut Painter, r: Rect, radius: f32, st: &IconState) {
     let tint = crate::theme::current().tint;
     // No claro o preto pesa mais que o branco no escuro: um pouco menos.
     let k = if tint.r < 128 { k * 0.7 } else { k };
-    p.rrect(rr, radius * sc, Color::rgba(tint.r, tint.g, tint.b, k.round() as u8));
+    p.rrect(
+        rr,
+        radius * sc,
+        Color::rgba(tint.r, tint.g, tint.b, k.round() as u8),
+    );
 }
 
 /// Botão completo: pílula de hover em `button` e o glifo (`glyph` px)

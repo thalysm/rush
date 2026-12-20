@@ -1608,8 +1608,8 @@ impl Renderer {
         // e recebem o canal. As páginas de erro do navegador seguem a
         // preferência de JS (o script delas é nosso: "Avançado").
         let privileged = !error && crate::privileged::is_privileged(&page.url);
-        let js = ((self.cfg.js && (error || !page.url.starts_with("about:"))) || privileged)
-            .then(|| {
+        let js = ((self.cfg.js && (error || !page.url.starts_with("about:"))) || privileged).then(
+            || {
                 let local_storage = self.preloaded_storage.take().unwrap_or_default();
                 let tx = Mutex::new(self.tx.clone());
                 let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -1628,7 +1628,8 @@ impl Renderer {
                 );
                 self.platform.bind(pj.platform_inbox(), waker);
                 pj
-            });
+            },
+        );
         let js = js.map(|mut j| {
             if self.has_opener {
                 j.set_has_opener(&mut page, true);
@@ -3888,7 +3889,10 @@ mod tests {
         let doc = &p.page.doc;
         let sec = doc
             .descendants(rush_dom::NodeId::ROOT)
-            .find(|&n| doc.element(n).is_some_and(|e| e.attr("id") == Some("permissoes")))
+            .find(|&n| {
+                doc.element(n)
+                    .is_some_and(|e| e.attr("id") == Some("permissoes"))
+            })
             .map(|n| doc.text_content(n))
             .unwrap_or_default();
         assert!(

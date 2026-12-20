@@ -11,6 +11,7 @@ use std::time::Instant;
 pub mod fetch;
 pub mod images;
 pub mod live;
+pub mod print;
 
 pub use fetch::{
     forbidden_request_header, origin_of, same_origin, status_text, BodySink, CacheMode,
@@ -1048,6 +1049,60 @@ impl Page {
     pub fn resolve(&self, href: &str, loader: &dyn ResourceLoader) -> Option<String> {
         loader.resolve(&self.base, href)
     }
+
+    /// Diagrama e pagina a página para impressão (`@media print`, `@page`,
+    /// quebras), com os links já absolutos.
+    pub fn print(
+        &self,
+        m: &dyn TextMeasurer,
+        o: &print::PrintOptions,
+        loader: &dyn ResourceLoader,
+    ) -> print::PrintDoc {
+        print::paginate(
+            &self.doc,
+            &self.sheets,
+            &self.images,
+            Some(&self.frames),
+            m,
+            o,
+            &|h| self.resolve(h, loader),
+        )
+    }
+
+    /// Bytes JPEG originais das imagens da página (para o PDF levar o JPEG
+    /// como está, sem recomprimir): busca de novo pela porta de E/S (em
+    /// geral do cache) só as imagens opacas e não minúsculas.
+    pub fn jpeg_source<'a>(
+        &'a self,
+        loader: &'a dyn ResourceLoader,
+    ) -> impl Fn(&Arc<rush_gfx::Image>) -> Option<Arc<[u8]>> + 'a {
+        let memo: std::cell::RefCell<std::collections::HashMap<usize, Option<Arc<[u8]>>>> =
+            Default::default();
+        move |img: &Arc<rush_gfx::Image>| {
+            let key = Arc::as_ptr(img) as usize;
+            if let Some(v) = memo.borrow().get(&key) {
+                return v.clone();
+            }
+            let got = (|| {
+                if img.width < 32 || img.height < 32 || img.px.iter().any(|&p| p >> 24 != 255) {
+                    return None;
+                }
+                let (src, _) = self
+                    .images
+                    .iter()
+                    .find(|(_, p)| Arc::ptr_eq(&p.image, img))?;
+                let url = if src.starts_with("data:") {
+                    src.to_string()
+                } else {
+                    self.resolve(src, loader)?
+                };
+                let r = loader.fetch_subresource(&url).ok()?;
+                r.body.starts_with(&[0xFF, 0xD8]).then(|| Arc::from(r.body))
+            })();
+            memo.borrow_mut().insert(key, got.clone());
+            got
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1398,6 +1453,8 @@ enum SheetSource {
 /// Folhas externas (e seus `@import`) são baixadas em paralelo.
 fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) -> Vec<Stylesheet> {
     let mut sources = Vec::new();
+    // Condição de mídia de cada origem só de impressão (alinhado a `sources`).
+    let mut print_media: Vec<Option<rush_css::Media>> = Vec::new();
     for n in doc.descendants(NodeId::ROOT) {
         let Some(e) = doc.element(n) else { continue };
         // Folhas dentro de `<noscript>` só valem sem JS (evita `body{opacity:0}` em accounts.google.com).
@@ -1419,9 +1476,17 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
                 || m.contains("screen")
                 || m.contains("all")
         });
-        if !media_ok {
-            continue;
-        }
+        // Folhas só de impressão (`media="print"`) entram com a condição
+        // de mídia nas regras: valem na cascata da impressão e nunca na tela.
+        let print_only = if media_ok {
+            None
+        } else {
+            match e.attr("media").and_then(rush_css::parse_media_attr) {
+                Some(m) if e.attr("media").is_some_and(|v| v.contains("print")) => Some(m),
+                _ => continue,
+            }
+        };
+        let before = sources.len();
         match &*e.tag {
             "style" => sources.push(SheetSource::Inline(doc.text_content(n))),
             "link" => {
@@ -1435,6 +1500,9 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
                 }
             }
             _ => {}
+        }
+        if sources.len() > before {
+            print_media.push(print_only);
         }
     }
 
@@ -1491,7 +1559,8 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
     }
 
     let mut sheets = Vec::new();
-    for (src, fetched) in sources.iter().zip(fetched) {
+    for ((src, fetched), only) in sources.iter().zip(fetched).zip(print_media) {
+        let first = sheets.len();
         let (sheet_base, css) = match (src, fetched) {
             (SheetSource::Inline(css), _) => (base.to_string(), css.clone()),
             (SheetSource::Link(_), Some((url, css))) => (url, css),
@@ -1510,8 +1579,32 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
         }
         absolutize_urls(&mut sheet, &sheet_base, loader);
         sheets.push(sheet);
+        if let Some(m) = only {
+            for s in &mut sheets[first..] {
+                restrict_media(s, &m);
+            }
+        }
     }
     sheets
+}
+
+/// Junta a condição `m` (do atributo `media` da origem) à de cada regra da
+/// folha: todas as listas de [`rush_css::Media`] precisam casar.
+pub fn restrict_media(sheet: &mut Stylesheet, m: &rush_css::Media) {
+    let wrap = |cur: &Option<std::sync::Arc<rush_css::Media>>| {
+        let mut out = cur.as_deref().cloned().unwrap_or_default();
+        out.lists.extend(m.lists.iter().cloned());
+        Some(std::sync::Arc::new(out))
+    };
+    for r in &mut sheet.rules {
+        r.media = wrap(&r.media);
+    }
+    for k in &mut sheet.keyframes {
+        k.media = wrap(&k.media);
+    }
+    for p in &mut sheet.pages {
+        p.media = wrap(&p.media);
+    }
 }
 
 #[cfg(test)]

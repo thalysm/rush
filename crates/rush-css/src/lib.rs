@@ -113,10 +113,13 @@ fn px_of(v: &Value) -> Option<f32> {
 
 impl MediaQuery {
     pub fn matches(&self, env: &MediaEnv) -> bool {
-        let type_ok = matches!(
-            self.media_type.as_deref(),
-            None | Some("all") | Some("screen")
-        );
+        let print = print_media();
+        let type_ok = match self.media_type.as_deref() {
+            None | Some("all") => true,
+            Some("screen") => !print,
+            Some("print") => print,
+            _ => false,
+        };
         let r = type_ok && self.features.iter().all(|f| f.matches(env));
         r != self.not
     }
@@ -226,6 +229,8 @@ pub struct Stylesheet {
     pub keyframes: Vec<Keyframes>,
     /// Propriedades personalizadas registradas (`@property`).
     pub properties: Vec<PropertyRule>,
+    /// Regras `@page`, na ordem da folha.
+    pub pages: Vec<PageRule>,
 }
 
 /// Um bloco de `@keyframes`: as posições (`0%, 82%`, `from`, `to`) já como
@@ -259,6 +264,62 @@ pub fn set_prefers_reduced_motion(on: bool) {
 
 pub fn prefers_reduced_motion() -> bool {
     REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    /// Mídia `print` em vigor nesta thread (cascata da impressão).
+    static PRINT_MEDIA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A thread está calculando estilos para a impressão (`@media print`)?
+pub fn print_media() -> bool {
+    PRINT_MEDIA.with(|p| p.get())
+}
+
+/// Enquanto o valor devolvido viver, as media queries desta thread avaliam
+/// o tipo de mídia `print` (e não `screen`): a cascata e o layout da
+/// impressão rodam dentro dele, sem mexer nas assinaturas de quem avalia
+/// media queries.
+pub fn print_media_scope() -> PrintMediaScope {
+    let prev = PRINT_MEDIA.with(|p| p.replace(true));
+    PrintMediaScope { prev }
+}
+
+/// Guarda de [`print_media_scope`]: volta ao tipo anterior ao sair.
+pub struct PrintMediaScope {
+    prev: bool,
+}
+
+impl Drop for PrintMediaScope {
+    fn drop(&mut self) {
+        PRINT_MEDIA.with(|p| p.set(self.prev));
+    }
+}
+
+/// Lê o atributo `media` de `<link>`/`<style>` (lista de media queries).
+/// Vazio ou só espaços: `None` (vale para tudo).
+pub fn parse_media_attr(src: &str) -> Option<Media> {
+    if src.trim().is_empty() {
+        return None;
+    }
+    let tokens = tokenize(src);
+    Some(Media {
+        lists: vec![parse_media_list(&tokens)],
+    })
+}
+
+/// Uma regra `@page` (CSS Paged Media 3): seletor (`:first`, `:left`,
+/// `:right`, `:blank` ou nome) e declarações (`size`, `margin*`). As caixas
+/// de margem (`@top-center`...) não são lidas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageRule {
+    /// Pseudo-classe da página, em minúsculas e sem `:` (`first`...), ou
+    /// `None` para todas as páginas.
+    pub pseudo: Option<Box<str>>,
+    /// Nome da página (`@page capa { }`), se houver.
+    pub name: Option<Box<str>>,
+    pub declarations: Vec<Declaration>,
+    pub media: Option<Arc<Media>>,
 }
 
 /// Uma origem de `src` em `@font-face`.
@@ -738,6 +799,10 @@ impl<'a> Parser<'a> {
                             "document" | "scope" | "-moz-document" => {
                                 self.rules(sheet, ctx, true);
                             }
+                            "page" => {
+                                let body = self.block();
+                                sheet.pages.push(page_rule(&prelude, body, ctx));
+                            }
                             "font-face" => {
                                 let body = self.block();
                                 if let Some(f) = font_face(body, ctx.media.clone()) {
@@ -848,6 +913,40 @@ impl<'a> Parser<'a> {
                 .collect();
             self.style_body(sheet, &combined, body, ctx);
         }
+    }
+}
+
+/// Interpreta uma regra `@page`: seletor e declarações (os blocos das
+/// caixas de margem, como `@top-center { }`, ficam de fora).
+fn page_rule(prelude: &[Token], body: &[Token], ctx: &Ctx) -> PageRule {
+    let mut pseudo = None;
+    let mut name = None;
+    let mut i = 0;
+    while i < prelude.len() {
+        match &prelude[i] {
+            Token::Colon => {
+                if let Some(Token::Ident(p)) = prelude.get(i + 1) {
+                    pseudo = Some(p.to_ascii_lowercase().into());
+                    i += 1;
+                }
+            }
+            Token::Ident(n) if name.is_none() => name = Some(n.clone()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let declarations = items(body)
+        .iter()
+        .filter_map(|it| match it {
+            Item::Decl(d) => declaration(d),
+            Item::Block { .. } => None,
+        })
+        .collect();
+    PageRule {
+        pseudo,
+        name,
+        declarations,
+        media: ctx.media.clone(),
     }
 }
 
