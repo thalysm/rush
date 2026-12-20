@@ -1829,7 +1829,12 @@ dependencies = [
  "rush-style",
  "rush-wasm",
  "rush-wat",
+ "rush-webgl",
 ]
+
+[[package]]
+name = "rush-webgl"
+version = "0.1.0"
 
 [[package]]
 name = "rustc_version"

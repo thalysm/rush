@@ -1,0 +1,99 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebGL 2: cubo texturizado girando</title>
+<style>body{margin:0;background:#101820;color:#ddd;font:14px sans-serif} canvas{display:block;margin:10px auto}</style>
+<canvas id="c" width="640" height="480"></canvas>
+<p id="info" style="text-align:center"></p>
+<script>
+const c = document.getElementById('c');
+const gl = c.getContext('webgl2');
+function sh(t, src) {
+  const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const p = gl.createProgram();
+gl.attachShader(p, sh(gl.VERTEX_SHADER, `#version 300 es
+in vec3 pos; in vec2 uv; in vec3 nrm;
+uniform mat4 mvp; uniform mat3 nm;
+out vec2 vuv; out float light;
+void main() {
+  vuv = uv;
+  light = 0.35 + 0.65 * max(dot(normalize(nm * nrm), normalize(vec3(0.4, 0.7, 1.0))), 0.0);
+  gl_Position = mvp * vec4(pos, 1.0);
+}`));
+gl.attachShader(p, sh(gl.FRAGMENT_SHADER, `#version 300 es
+precision highp float;
+uniform sampler2D tex; uniform sampler2D tex2;
+in vec2 vuv; in float light; out vec4 o;
+void main() {
+  vec4 a = texture(tex, vuv), b = texture(tex2, vuv * 2.0);
+  o = vec4(mix(a.rgb, b.rgb, 0.35) * light, 1.0);
+}`));
+gl.linkProgram(p);
+if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+gl.useProgram(p);
+// Cubo: 6 faces × 4 vértices (pos, uv, normal).
+const F = [[0,0,1],[0,0,-1],[1,0,0],[-1,0,0],[0,1,0],[0,-1,0]];
+const data = [], idx = [];
+F.forEach((n, f) => {
+  const uu = n[1] ? [1,0,0] : (n[2] ? [n[2],0,0] : [0,0,-n[0]]);
+  const v = [n[1]*uu[2]-n[2]*uu[1], n[2]*uu[0]-n[0]*uu[2], n[0]*uu[1]-n[1]*uu[0]];
+  [[-1,-1],[1,-1],[1,1],[-1,1]].forEach(([a, b]) => {
+    data.push(n[0]+a*uu[0]+b*v[0], n[1]+a*uu[1]+b*v[1], n[2]+a*uu[2]+b*v[2], (a+1)/2, (b+1)/2, n[0], n[1], n[2]);
+  });
+  const o = f * 4; idx.push(o, o+1, o+2, o, o+2, o+3);
+});
+const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+[['pos', 3, 0], ['uv', 2, 12], ['nrm', 3, 20]].forEach(([n, s, o]) => {
+  const l = gl.getAttribLocation(p, n); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, s, gl.FLOAT, false, 32, o);
+});
+// Textura 1: imagem PNG (decodificada pelo navegador); textura 2: canvas 2D.
+function texFrom(src, unit) {
+  const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  return t;
+}
+const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+const g = cv.getContext('2d');
+g.fillStyle = '#fff'; g.fillRect(0, 0, 64, 64);
+g.strokeStyle = '#e33'; g.lineWidth = 6; g.beginPath(); g.arc(32, 32, 20, 0, Math.PI * 2); g.stroke();
+texFrom(cv, 1);
+gl.uniform1i(gl.getUniformLocation(p, 'tex'), 0);
+gl.uniform1i(gl.getUniformLocation(p, 'tex2'), 1);
+const img = new Image();
+let ready = false;
+img.onload = () => { texFrom(img, 0); ready = true; };
+img.src = 'tex.png';
+gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE);
+const lm = gl.getUniformLocation(p, 'mvp'), ln = gl.getUniformLocation(p, 'nm');
+function mul(a, b) { const r = new Float32Array(16); for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { let s = 0; for (let k = 0; k < 4; k++) s += a[k*4+j] * b[i*4+k]; r[i*4+j] = s; } return r; }
+const t0 = performance.now(); let frames = 0, ms = 0;
+function frame() {
+  const t = (performance.now() - t0) / 1000 + 0.6;
+  const cy = Math.cos(t), sy = Math.sin(t), cx = Math.cos(t * 0.7), sx = Math.sin(t * 0.7);
+  const ry = [cy,0,-sy,0, 0,1,0,0, sy,0,cy,0, 0,0,0,1];
+  const rx = [1,0,0,0, 0,cx,sx,0, 0,-sx,cx,0, 0,0,0,1];
+  const model = mul(ry, rx);
+  const tr = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,-5,1];
+  const f = 1 / Math.tan(0.45), a = c.width / c.height, n = 0.1, fa = 100;
+  const proj = [f/a,0,0,0, 0,f,0,0, 0,0,(fa+n)/(n-fa),-1, 0,0,2*fa*n/(n-fa),0];
+  gl.uniformMatrix4fv(lm, false, mul(proj, mul(tr, model)));
+  gl.uniformMatrix3fv(ln, false, [model[0],model[1],model[2], model[4],model[5],model[6], model[8],model[9],model[10]]);
+  const s = performance.now();
+  gl.clearColor(0.06, 0.09, 0.13, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.drawElements(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0);
+  ms += performance.now() - s; frames++;
+  document.getElementById('info').textContent = (ready ? 'PNG ok' : 'carregando PNG') +
+    ' | quadros ' + frames + ' | ' + (ms / frames).toFixed(2) + ' ms/quadro | erro ' + gl.getError();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>

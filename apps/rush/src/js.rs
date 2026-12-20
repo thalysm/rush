@@ -172,6 +172,7 @@ pub fn run_for_shot(
         None,
         false,
     );
+    web.set_image_decoder(Arc::new(rush_image::Decoder));
     run_init_hook(&mut web, page);
     let mut bridge = crate::privileged::ShotBridge::install(&mut web, page);
     let mut skipped = 0.0;
@@ -371,6 +372,7 @@ impl PageJs {
             },
         );
         web.set_waker(waker);
+        web.set_image_decoder(Arc::new(rush_image::Decoder));
         run_init_hook(&mut web, page);
         PageJs {
             web,
