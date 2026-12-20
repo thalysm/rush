@@ -1108,6 +1108,26 @@ fn get_by_tag(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     Ok(node_list(rt, &r))
 }
 
+/// `getElementsByTagNameNS(ns, localName)`: o documento não guarda
+/// namespaces (o XML passa pelo parser de HTML), então casa pelo nome local
+/// — a parte depois do prefixo, como em `soap:Envelope` — e qualquer `ns`
+/// vale como `*`.
+fn get_by_tag_ns(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let local = str_arg(rt, args, 1)?.to_ascii_lowercase();
+    let r: Vec<NodeId> = with(|s| {
+        s.doc
+            .descendants(id)
+            .filter(|&d| {
+                s.doc.tag(d).is_some_and(|t| {
+                    local == "*" || t.rsplit(':').next().is_some_and(|l| l == local)
+                })
+            })
+            .collect()
+    });
+    Ok(node_list(rt, &r))
+}
+
 fn get_by_class(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let names = str_arg(rt, args, 0)?;
@@ -3839,7 +3859,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     }
     for p in [element, document] {
         method(rt, p, "getElementsByTagName", get_by_tag, 1);
-        method(rt, p, "getElementsByTagNameNS", get_by_tag, 2);
+        method(rt, p, "getElementsByTagNameNS", get_by_tag_ns, 2);
         method(rt, p, "getElementsByClassName", get_by_class, 1);
     }
     method(rt, fragment, "getElementById", get_element_by_id, 1);

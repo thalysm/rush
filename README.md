@@ -174,7 +174,11 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 - Sem GPU: a pintura é por CPU, de propósito
   ([ADR 0006](docs/adr/0006-renderizacao-por-cpu.md)).
 - `Intl` cobre só alguns idiomas (en-US e pt-BR); `Intl.Segmenter` ainda não existe.
-- Sem extensões, sem DRM (EME/Widevine) e sem sincronização de contas.
+- Sem extensões e sem sincronização de contas.
+- DRM: EME com Clear Key e, no Windows, PlayReady (SL2000/SL3000) pelo
+  Media Foundation do sistema — o vídeo protegido não aparece em capturas
+  de tela, por desenho. Sem Widevine (não há CDM licenciável para isso).
+  Teste local em [bench/drm](bench/drm).
 - Sites com verificação anti-robô pesada podem recusar o Rush.
 
 ## Contribuindo

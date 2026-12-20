@@ -307,6 +307,55 @@ fn to_browser_samples() -> Vec<ToBrowser> {
         },
         ToBrowser::MediaCommand {
             id: 3,
+            cmd: MediaCommandKind::ProtectedOpen,
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedAddBuffer {
+                sb: 2,
+                mime: "video/mp4; codecs=\"avc1.640028\"".into(),
+            },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedAppend {
+                sb: 2,
+                data: vec![0, 0, 0, 8, b'f', b't', b'y', b'p'],
+            },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedRemove {
+                sb: 2,
+                start: 0.0,
+                end: f64::INFINITY,
+            },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedAbort { sb: 2 },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedTimestampOffset {
+                sb: 2,
+                offset: -1.5,
+            },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedAppendWindow {
+                sb: 2,
+                start: 1.0,
+                end: f64::INFINITY,
+            },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedRemoveBuffer { sb: 2 },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
             cmd: MediaCommandKind::MseSamples(vec![MseSampleMsg {
                 key: 1,
                 pts: 0.5,
@@ -774,6 +823,61 @@ fn hostile_fields_are_rejected() {
         surface: None,
     };
     assert!(ToRenderer::decode(body(&m.encode())).is_err());
+}
+
+#[test]
+fn hostile_protected_media_commands_are_rejected() {
+    let cmd = |cmd| ToBrowser::MediaCommand { id: 1, cmd };
+    for bad in [
+        // Segmento vazio e acima do teto.
+        cmd(MediaCommandKind::ProtectedAppend {
+            sb: 1,
+            data: Vec::new(),
+        }),
+        cmd(MediaCommandKind::ProtectedAppend {
+            sb: 1,
+            data: vec![0; MAX_PROTECTED_SEGMENT + 1],
+        }),
+        // Tipo vazio, com controle ou grande demais.
+        cmd(MediaCommandKind::ProtectedAddBuffer {
+            sb: 1,
+            mime: String::new(),
+        }),
+        cmd(MediaCommandKind::ProtectedAddBuffer {
+            sb: 1,
+            mime: "video/mp4\r\nx".into(),
+        }),
+        cmd(MediaCommandKind::ProtectedAddBuffer {
+            sb: 1,
+            mime: "a".repeat(MAX_MIME + 1),
+        }),
+        // Tempos impossíveis.
+        cmd(MediaCommandKind::ProtectedRemove {
+            sb: 1,
+            start: 5.0,
+            end: 1.0,
+        }),
+        cmd(MediaCommandKind::ProtectedRemove {
+            sb: 1,
+            start: f64::NAN,
+            end: 1.0,
+        }),
+        cmd(MediaCommandKind::ProtectedTimestampOffset {
+            sb: 1,
+            offset: f64::INFINITY,
+        }),
+        cmd(MediaCommandKind::ProtectedAppendWindow {
+            sb: 1,
+            start: -1.0,
+            end: 2.0,
+        }),
+    ] {
+        assert!(
+            ToBrowser::decode(body(&bad.encode())).is_err(),
+            "{}",
+            format!("{bad:?}").chars().take(120).collect::<String>()
+        );
+    }
 }
 
 /// Gerador pseudoaleatório pequeno (xorshift), para não depender de crates.

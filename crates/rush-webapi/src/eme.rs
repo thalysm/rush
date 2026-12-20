@@ -211,6 +211,9 @@ fn eme_set_keys(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         st.media_keys = keys;
         st.media_keys_protected = protected;
         s.media_cmds.push((id.0, MediaCmd::SetMediaKeys(keys)));
+        // Com um `MediaSource` já ligado, ele passa agora ao pipeline do
+        // sistema (com o que já foi anexado).
+        crate::mse::ensure_protected(s, id);
     });
     Ok(Value::Undefined)
 }

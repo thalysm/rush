@@ -19,8 +19,12 @@ mod mse_player;
 #[cfg(windows)]
 mod overlay;
 mod perf;
+#[cfg(windows)]
+mod playready;
 mod policy;
 mod privileged;
+#[cfg(windows)]
+mod protected_media;
 mod raster;
 mod renderer;
 mod session;
