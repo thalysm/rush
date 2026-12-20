@@ -10,6 +10,8 @@ mod isolated;
 mod js;
 mod media;
 mod mse_player;
+#[cfg(windows)]
+mod overlay;
 mod raster;
 mod renderer;
 mod storage;
