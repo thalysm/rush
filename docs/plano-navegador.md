@@ -170,3 +170,72 @@ Este documento registra o plano de execução para tornar o navegador Rush funci
 - `cargo test --workspace --target-dir target\test-final2`: **todos os testes unitários e de integração passaram** (código `0`)
 - `cargo build --release -p rush`: **sucesso** (`target\release\rush.exe`, código `0`)
 - `.\target\release\rush.exe --bench-scroll https://tikritica.com 1280 800 1 --isolated` (JS ligado, altura `6735px`): entrada→quadro **p50 `3.31 ms`** (média `15.59 ms`), intervalo entre quadros **p50 `10.79 ms`**, `150` quadros em `3.5 s` (`42.9 quadros/s` média com carregamento dinâmico até `5935px`).
+
+## Desempenho — Linha de Base, Perfil e Otimizações `[x] Concluída`
+
+Meta: igualar Chrome/Firefox em atlastreino.com e tikritica.com com menos memória e CPU zero parada. Esta rodada mediu antes de mexer, achou onde o tempo vai e atacou os maiores gargalos sem trocar os motores próprios.
+
+### Ferramentas novas
+- **`tools/perf_baseline.py`**: roda `--shot ... --isolated --js --idle-ms N` (com `RUSH_PERF=1 RUSH_NET_LOG=1`) e `--bench-scroll` em tikritica.com, tikritica.com/autores, atlastreino.com e wikipedia.org; imprime a mediana de N execuções em tabela e guarda `bench/results/perf-<rótulo>.json` (com `--compare` mostra "antes → depois").
+- **Linha `desempenho:` no relatório do `--shot`** (`apps/rush/src/perf.rs`): primeiro quadro, carregada e ociosa (rede e JS assentados por 500 ms) desde o commit; JS total com parser (ms e MB), compilação (topo + sob demanda), cache de bytecode e coletor (total, pausas, maior); estilo, layout e raster acumulados. Contadores do motor JS em `rush_js::perf` (por thread, sem custo fora das medidas); estilo/layout em `LiveStats::{style_total_ms, layout_total_ms}`.
+- **`--idle-ms N`** no `--shot --isolated`: CPU do renderer parado (via `GetProcessTimes`) em primeiro e em segundo plano, e quantos quadros ele mandou.
+- **Amostrador sem privilégio de administrador** (`crates/rush-sys/examples/sampler.rs`): suspende as threads de toda a árvore de processos, percorre a pilha (`StackWalk64` + `dbghelp`) e pesa cada amostra pelos ciclos da thread. Sem ETW/WPR (que pedem elevação). Uso: `cargo build --release -p rush-sys --example sampler` e `sampler --top 60 --after 5000 --until 9500 [--collapsed pilhas.txt] -- rush.exe --shot URL out.png 1280 800 --isolated --js --idle-ms 6000`. Precisa do `.pdb` (`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=false`).
+
+### O que o perfil mostrou e o que mudou
+- **Aba em segundo plano recalculava a cascata inteira** a cada rodada do JS (`queue_dynamic_images` → `image_requests_unseen` → `default_styles`, ~45% da CPU da aba escondida no tikritica): sem `live` e sem captura, as imagens novas esperam a aba voltar. **CPU em segundo plano no tikritica: 18,4% → 7,8%.**
+- **`Live` refazia a cascata inteira a cada troca de slide de um carrossel React**: a lista de mutações do `rush-webapi` desiste em 64 e vira `Full`. O `rush_dom::Document` agora tem um **diário de mudanças** (`changes_since`, até 4096 entradas, inclui mudanças feitas fora do JS); o renderer invalida o `live` por ele e só cai na cascata inteira se o diário foi descartado ou se houve `touch()`.
+- **Layout síncrono do JS** (`getBoundingClientRect`/`clientWidth` sem caixa): guarda estilos e memória da cascata entre leituras e recalcula só os nós que o diário aponta (mesmas regras do `Live`: atributo → nó, descendentes e irmãos seguintes; `style` → só o nó; filhos → subárvore). Na carga do tikritica o 2º layout síncrono caiu de ~170–260 ms (cascata inteira) para ~100–140 ms (≈2000 nós), os pequenos de ~7 ms para <1 ms.
+- **Cascata**: ~150 dos ~165 candidatos por elemento vinham da lista universal; seletores que nunca contribuem (pseudo-classe desconhecida, `::-webkit-scrollbar`, `::backdrop`, `::file-selector-button`) saem do índice (`never_applies`). Mapas quentes (índice por classe/id/tag, escopos de variáveis, memória por nó) usam FxHash no lugar do SipHash (~7–9% do recálculo). O recálculo parcial (`restyle`) passou a usar o filtro de Bloom dos ancestrais, que só o cálculo completo usava. `ElementData::has_class` virou um laço direto sobre os bytes.
+- **Pintura**: a tabela de cores (1024 entradas) de cada degradê era refeita a cada ladrilho; um fundo `background-size: 64px` com dois degradês e `mask-image` (herói do atlastreino) refazia ~400 tabelas por repintura. Agora há um cache por thread (32 tabelas, chave = paradas).
+
+### Antes → depois (mediana de 5 execuções, `1280×800`, `--isolated --js`, build release sem LTO)
+
+| métrica | tikritica | tikritica/autores | atlastreino | wikipedia |
+|---|---|---|---|---|
+| primeiro quadro (navegador, ms) | 414 → 407 | 425 → 382 | 576 → 538 | 598 → 683¹ |
+| ociosa: rede e JS assentados (ms) | 6852 → 5332 | 1902 → 1563 | 2887 → 3203¹ | 864 → 818 |
+| JS até ociosa (ms) | 4045 → 3891 | 903 → 687 | 1029 → 1087 | 26 → 29 |
+| parser JS (ms) | 106 → 104 | 122 → 98 | 105 → 124 | 17 → 21 |
+| compilação JS, topo + sob demanda (ms) | 126 → 114 | 139 → 102 | 34 → 40 | 4,9 → 5,5 |
+| coletor JS (ms) | 195 → 213 | 20 → 16 | 13 → 11 | 0 → 0 |
+| estilo até ociosa (ms) | — ² | 77 → 50 | 498 → 595 ³ | 24 → 23 |
+| layout até ociosa (ms) | — ² | 95 → 82 | 148 → 186 ³ | 176 → 207¹ |
+| raster até ociosa (ms) | 1430 → 1218 | 400 → 284 | 738 → 736 | 121 → 134 |
+| heap JS (MB) | 45,1 → 45,2 | 9,8 → 9,9 | 10,2 → 9,8 | 1,9 → 1,9 |
+| memória privada do renderer, assentada (MB) | 167,1 → 167,2 | 100,0 → 99,4 | 122,9 → 126,6 | 85,8 → 87,6 |
+| memória privada em segundo plano (MB) | 178,6 → 180,0 | 89,8 → 89,9 | 103,6 → 99,5 | 73,1 → 74,1 |
+| CPU parada, primeiro plano (%) | 93,7 → 93,7 ⁴ | 0 → 0 | 83,2 → 76,5 ⁴ | 0 → 0 |
+| CPU parada, segundo plano (%) | **18,4 → 7,8** | 0 → 0 | 3,1 → 1,9 | 0 → 0 |
+| rolagem: custo do quadro p50 (ms) | 2,6 → 1,9 | 12 → 13 | 1,9 → 2,0 | 0,7 → 0,8 |
+| rolagem: custo do quadro p95 (ms) | 34 → 30 | 39 → 44 | 2,9 → 2,9 | 1,0 → 1,2 |
+| rolagem: quadros/s | 86 → 94 | 55 → 60 | 126 → 125 | 102 → 102 |
+
+¹ Dominado pela rede (wikipedia.org e o atlastreino buscados ao vivo); em 3 execuções alternadas na mesma hora o primeiro quadro da wikipedia desde o commit ficou igual (234–265 ms antes, 227–274 ms depois). ² O tikritica raramente assenta em 10 s (timers de 7 s e 25 s). ³ Acumulados até a página assentar: com quadros mais baratos o atlastreino desenha mais quadros das animações contínuas no mesmo tempo. ⁴ As duas páginas animam sem parar (carrossel React a cada 7 s, `requestAnimationFrame` e animações CSS infinitas): a CPU parada mede o custo por quadro, não ociosidade. **CPU por quadro na janela parada**: tikritica **17 → 13 ms** (mediana de 3, `idle_cpu_per_frame_ms`); atlastreino **~9,8 → ~8,2 ms** (`RUSH_PROFILE_RENDERER=1`, 6 segundos de cada lado), dominado pelo raster de áreas grandes (~7 Mpx/s de dano).
+
+### Ociosidade
+- Páginas paradas (tikritica/autores, wikipedia): **0% de CPU** em primeiro e em segundo plano, 0 quadros.
+- Aba em segundo plano: timers e `requestAnimationFrame` ficam a no máximo 1 Hz (`pump_js` só bombeia tarefas de rede entre as rodadas de 1 s; `wait_time` não acorda antes) e o renderer solta layout, raster e bitmaps. Com a correção acima, o tikritica escondido caiu para 7,8% (o restante é o próprio React rodando 1×/s nos timers) e o atlastreino para 1,9%.
+
+### Medido e não atacado (próximos passos)
+- **Raster de áreas grandes em animações** (atlastreino: o brilho radial de 1300×900 com opacidade animada repinta o herói inteiro, ~35–60 ms por repintura, e a camada com `mask-image` é remascarada a cada vez): pede camadas compostas para animações de opacidade/transformação com conteúdo por baixo (ou um cache por camada com máscara).
+- **`Cascade::one` ainda custa ~40–65 µs por elemento** com Tailwind (`cascade_decls`, `apply`, substituição de `var()`, alocações); falta um cache de estilos entre irmãos (*style sharing*) e menos `Vec` por elemento.
+- **JS do tikritica parado**: ~60% da CPU em primeiro plano é o React (tarefas, microtarefas, `Set.forEach`); `Runtime::run`, `setup_call`, `get_prop_ic`, `Heap::find_own`/`add_prop` são os pontos quentes. `HoverIndex::paint_subjects` (~9%) refaz `static_match` em todo layout.
+- **Cache de bytecode para módulos**: 0 acertos nos dois sites (os módulos ES não passam por `code_cache`); o parser custa ~100 ms por carga.
+- **Memória**: o tikritica assenta em ~167 MB privados no renderer, dos quais ~45 MB são heap JS e ~15 MB o cache de camadas.
+
+### Verificação
+- **test262** (tc39/test262 `2d7b22ad`, `crates/rush-js/tools/t262.py --jobs 4`): **36313/49069 (74,0%) → 36316/49069 (74,0%)**; as mudanças no `rush-js` são só contadores (`perf.rs` e medições em `vm/mod.rs`, `vm/module.rs`, `vm/call.rs`).
+- `cargo test` em `rush-dom`, `rush-style`, `rush-paint`, `rush-engine`, `rush-layout`, `rush-webapi`, `rush-js`, `rush-sys` e `rush`: todos ok (novos: `journal_records_where`, `has_class_matches_whole_tokens`, `sync_layout_restyles_only_what_changed`); `cargo clippy --all-targets -- -D warnings` nesses crates: 0 avisos.
+
+### Como reproduzir
+```bash
+# build de medida (sem LTO gordo; com símbolos para o amostrador)
+CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=false \
+  cargo build --release -p rush -j 4
+python -I tools/perf_baseline.py --runs 5 --label depois --compare bench/results/perf-base.json
+# uma página só, com a linha de desempenho na saída de erro
+RUSH_PERF=1 target/release/rush.exe --shot https://atlastreino.com at.png 1280 800 --isolated --js --idle-ms 4000
+# perfil por segundo do renderer (JS, tick, raster, composição, dano)
+RUSH_PROFILE_RENDERER=1 target/release/rush.exe --shot https://atlastreino.com at.png 1280 800 --isolated --js --idle-ms 4000
+```

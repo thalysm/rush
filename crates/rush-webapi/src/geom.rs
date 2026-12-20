@@ -107,6 +107,109 @@ fn needs_sync_layout(s: &State, id: NodeId) -> bool {
     }
 }
 
+/// Estilos guardados entre layouts síncronos (ver [`sync_styles`]).
+pub(crate) struct SyncStyles {
+    styles: rush_style::Styles,
+    memo: rush_style::StyleMemo,
+    /// Documento e posição do diário dele quando os estilos foram feitos.
+    doc: (u64, u64),
+    /// Janela, tema e geração das folhas.
+    key: (u32, u32, bool, u64),
+}
+
+/// Nós a recalcular pelas mudanças do diário, com as mesmas regras do
+/// motor (`Live::invalidate_attr`/`invalidate_subtree`): atributo → o nó,
+/// os descendentes e os irmãos seguintes (seletores `+`/`~`); `style` → só
+/// o nó; filhos → a subárvore. `None` = recalcular tudo.
+fn forced_nodes(doc: &rush_dom::Document, changes: &[rush_dom::Change]) -> Option<Vec<NodeId>> {
+    use rush_dom::Change;
+    let n = doc.len();
+    // `whole[i]`: a subárvore de `i` inteira já entrou (não percorre de novo).
+    let mut whole = vec![false; n];
+    let mut mark = vec![false; n];
+    let covered = |whole: &[bool], x: NodeId| {
+        let mut cur = Some(x);
+        while let Some(c) = cur {
+            if whole.get(c.index()).copied().unwrap_or(false) {
+                return true;
+            }
+            cur = doc.parent(c);
+        }
+        false
+    };
+    let subtree = |whole: &mut Vec<bool>, mark: &mut Vec<bool>, x: NodeId| {
+        if x.index() >= n || covered(whole, x) {
+            return;
+        }
+        whole[x.index()] = true;
+        mark[x.index()] = true;
+        for d in doc.descendants(x) {
+            if let Some(m) = mark.get_mut(d.index()) {
+                *m = true;
+            }
+        }
+    };
+    for c in changes {
+        match *c {
+            Change::Full => return None,
+            Change::Attr { node, style: true } => {
+                if let Some(m) = mark.get_mut(node.index()) {
+                    *m = true;
+                }
+            }
+            Change::Attr { node, style: false } => {
+                subtree(&mut whole, &mut mark, node);
+                let mut sib = doc.next_element_sibling(node);
+                while let Some(x) = sib {
+                    subtree(&mut whole, &mut mark, x);
+                    sib = doc.next_element_sibling(x);
+                }
+            }
+            Change::Subtree(node) => subtree(&mut whole, &mut mark, node),
+        }
+    }
+    let out: Vec<NodeId> = (0..n)
+        .filter(|&i| mark[i])
+        .map(|i| NodeId(i as u32))
+        .collect();
+    // Metade do documento ou mais: a cascata inteira sai mais barata.
+    (out.len() <= n / 2).then_some(out)
+}
+
+/// Estilos para o layout síncrono. Leituras de geometria em sequência (um
+/// carrossel medindo os cartões a cada troca) refaziam a cascata inteira;
+/// agora só o que mudou desde a última é recalculado.
+fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) -> rush_style::Styles {
+    let key = (
+        ctx.viewport_w.to_bits(),
+        ctx.viewport_h.to_bits(),
+        ctx.dark,
+        s.sheets_gen,
+    );
+    let doc = &s.doc;
+    if let Some(mut c) = s.sync_styles.take() {
+        let forced = (c.key == key && c.doc.0 == doc.serial())
+            .then(|| doc.changes_since(c.doc.1))
+            .flatten()
+            .and_then(|ch| forced_nodes(doc, ch));
+        if let Some(forced) = forced {
+            rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced);
+            c.doc.1 = doc.journal_pos();
+            let out = c.styles.clone();
+            s.sync_styles = Some(c);
+            return out;
+        }
+    }
+    let (styles, memo) = rush_style::compute_styles_memo(doc, &s.sheets, ctx);
+    s.sync_styles = Some(Box::new(SyncStyles {
+        styles: styles.clone(),
+        memo,
+        doc: (doc.serial(), doc.journal_pos()),
+        key,
+    }));
+    styles
+}
+
 fn flush_sync_layout(s: &mut State) {
     crate::sheets::ensure(s);
     let (width, height) = s.viewport;
@@ -115,7 +218,7 @@ fn flush_sync_layout(s: &mut State) {
         viewport_h: height,
         dark: s.dark,
     };
-    let mut styles = rush_style::compute_styles(&s.doc, &s.sheets, &ctx);
+    let mut styles = sync_styles(s, &ctx);
     let elements: Vec<NodeId> = s
         .doc
         .descendants(NodeId::ROOT)

@@ -24,6 +24,7 @@ mod heap;
 pub mod lexer;
 mod numconv;
 pub mod parser;
+pub mod perf;
 mod regexp;
 mod string;
 mod unicode;

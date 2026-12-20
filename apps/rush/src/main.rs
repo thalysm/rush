@@ -18,6 +18,7 @@ mod media;
 mod mse_player;
 #[cfg(windows)]
 mod overlay;
+mod perf;
 mod policy;
 mod privileged;
 mod raster;
