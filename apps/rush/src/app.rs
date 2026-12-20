@@ -3323,6 +3323,10 @@ impl App {
             occluders: &occluders,
         };
         self.protected.sync(hwnd, active, !self.hidden, &boxes, &window);
+        // Vídeo protegido tocando na aba da frente mantém a tela acesa,
+        // como o Wake Lock (o caminho comum passa pela página).
+        let playing = active.filter(|&h| !self.hidden && crate::overlay::is_playing(h));
+        self.platform_ui.set_video_wake(playing);
     }
 }
 

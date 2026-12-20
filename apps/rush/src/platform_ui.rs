@@ -39,6 +39,8 @@ pub struct PlatformUi {
     toasts: Arc<Mutex<HashMap<(u64, u32), u64>>>,
     /// Hosts segurando o Wake Lock de tela.
     wake: HashSet<u64>,
+    /// Host com vídeo protegido (PlayReady) tocando na frente.
+    video_wake: Option<u64>,
     media: Option<Media>,
     /// Traz a aba do host para a frente (clique numa notificação).
     focus: Arc<dyn Fn(u64) + Send + Sync>,
@@ -58,6 +60,7 @@ impl PlatformUi {
             loader,
             toasts: Arc::new(Mutex::new(HashMap::new())),
             wake: HashSet::new(),
+            video_wake: None,
             media: None,
             focus,
         }
@@ -241,16 +244,32 @@ impl PlatformUi {
 
     // ---------------------------------------------------------- Wake Lock
 
+    fn held(&self) -> bool {
+        !self.wake.is_empty() || self.video_wake.is_some()
+    }
+
     fn set_wake(&mut self, host: u64, on: bool) {
-        let before = !self.wake.is_empty();
+        let before = self.held();
         if on {
             self.wake.insert(host);
         } else {
             self.wake.remove(&host);
         }
-        let now = !self.wake.is_empty();
-        if before != now {
-            rush_sys::keep_display_on(now);
+        if before != self.held() {
+            rush_sys::keep_display_on(!before);
+        }
+    }
+
+    /// O vídeo protegido da aba da frente (`None`: nenhum tocando). Chamado
+    /// a cada quadro da janela: só fala com o sistema quando muda.
+    pub fn set_video_wake(&mut self, host: Option<u64>) {
+        if self.video_wake == host {
+            return;
+        }
+        let before = self.held();
+        self.video_wake = host;
+        if before != self.held() {
+            rush_sys::keep_display_on(!before);
         }
     }
 
@@ -261,6 +280,9 @@ impl PlatformUi {
 
     pub fn host_gone(&mut self, host: u64) {
         self.set_wake(host, false);
+        if self.video_wake == Some(host) {
+            self.set_video_wake(None);
+        }
         if let Some(m) = &self.media {
             let mine = m.owner.lock().ok().is_some_and(|o| *o == Some(host));
             if mine {

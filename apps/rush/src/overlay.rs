@@ -79,6 +79,22 @@ pub fn is_protected(host: u64, media: u32) -> bool {
             .unwrap_or(false)
 }
 
+/// Algum vídeo protegido do host está tocando (nem pausado nem no fim)?
+pub fn is_playing(host: u64) -> bool {
+    COUNT.load(Ordering::Relaxed) > 0
+        && PLAYERS
+            .lock()
+            .map(|v| {
+                v.iter().any(|(k, c)| {
+                    k.0 == host && {
+                        let st = c.state();
+                        !st.paused && !st.ended
+                    }
+                })
+            })
+            .unwrap_or(false)
+}
+
 /// Um `<video>` da aba ativa, em px físicos da janela.
 pub struct VideoBox<'a> {
     pub media: u32,
