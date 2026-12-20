@@ -14,15 +14,20 @@
 //!    (custo zero parado).
 //!
 //! `reduced_motion` (campo público) desliga os movimentos decorativos; a
-//! frente de configurações liga por aqui.
+//! janela liga pelas configurações (`appearance.reduced_motion`), também ao
+//! vivo.
+//!
+//! Cores vêm do tema em uso (`crate::theme::current()`) e medidas da
+//! geometria (`Geom::m`): a barra pode ficar à esquerda ou à direita, e as
+//! transições do modo compacto seguem o lado escolhido.
 
 use std::time::{Duration, Instant};
 
 use rush_core::TabId;
-use rush_gfx::{FontSpec, Image, Radii, Rect};
+use rush_gfx::{Image, Radii, Rect};
 
 use crate::icons::{self, Icon, IconAnimator, Spring};
-use crate::ui::{self, Geom, Painter, SIDEBAR_W, THEME};
+use crate::ui::{self, Geom, Painter};
 
 /// O que está sob o ponteiro (ou recebe o clique) na HUD.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +39,9 @@ pub enum Target {
     Compact,
     Bookmark,
     NewTab,
+    Home,
+    Settings,
+    Downloads,
     Tab(TabId),
     TabClose(TabId),
     /// Indicador de áudio da aba (gancho para silenciar; a janela ainda não
@@ -70,6 +78,8 @@ pub struct HudInput<'a> {
     pub peek: bool,
     /// Geometria final (sem animação).
     pub geom: &'a Geom,
+    /// Downloads em andamento: fração concluída do lote (`None`: nenhum).
+    pub downloads: Option<f32>,
 }
 
 /// O que a HUD desenha numa aba (além do que já guarda).
@@ -141,10 +151,19 @@ pub struct TabLayout {
     pub new_tab: Rect,
 }
 
-const TAB_STEP_GAP: f32 = 2.0;
-
 /// Intervalo mínimo entre quadros da HUD (~60 Hz, como o resto da janela).
 pub const FRAME: Duration = Duration::from_millis(16);
+
+/// Borda do cartão da página que encosta na barra lateral (x lógico): a
+/// esquerda com a barra à esquerda, a direita com a barra à direita. É ela
+/// que desliza quando o modo compacto liga ou desliga.
+pub fn card_edge(g: &Geom) -> f32 {
+    if g.m.right {
+        g.card.right()
+    } else {
+        g.card.x
+    }
+}
 
 /// Estado animado de toda a HUD.
 pub struct Hud {
@@ -156,6 +175,9 @@ pub struct Hud {
     pub compact: IconAnimator,
     pub bookmark: IconAnimator,
     pub new_tab: IconAnimator,
+    pub home: IconAnimator,
+    pub settings: IconAnimator,
+    pub downloads: IconAnimator,
     pub lock: IconAnimator,
     pub find_search: IconAnimator,
     pub find_prev: IconAnimator,
@@ -167,7 +189,8 @@ pub struct Hud {
     ghosts: Vec<Ghost>,
     /// Destaque da aba ativa (y lógico), deslizando entre as abas.
     highlight: Spring,
-    /// x do cartão da página (transição do modo compacto).
+    /// Borda do cartão do lado da barra (x lógico; ver [`card_edge`]),
+    /// para a transição do modo compacto.
     card_x: Spring,
     /// Barra flutuante do modo compacto (0 escondida, 1 visível).
     peek: Spring,
@@ -177,6 +200,8 @@ pub struct Hud {
     active: usize,
     synced: bool,
     last: Option<Instant>,
+    /// Havia download em andamento no último `sync`.
+    downloading: bool,
 }
 
 impl Default for Hud {
@@ -195,6 +220,9 @@ impl Hud {
             compact: IconAnimator::new(Icon::Sidebar),
             bookmark: IconAnimator::new(Icon::Star),
             new_tab: IconAnimator::new(Icon::Plus),
+            home: IconAnimator::new(Icon::Home),
+            settings: IconAnimator::new(Icon::Settings),
+            downloads: IconAnimator::new(Icon::Download),
             lock: IconAnimator::new(Icon::Lock),
             find_search: IconAnimator::new(Icon::Search),
             find_prev: IconAnimator::new(Icon::ChevronUp),
@@ -211,6 +239,7 @@ impl Hud {
             active: 0,
             synced: false,
             last: None,
+            downloading: false,
         }
     }
 
@@ -222,6 +251,9 @@ impl Hud {
             &mut self.compact,
             &mut self.bookmark,
             &mut self.new_tab,
+            &mut self.home,
+            &mut self.settings,
+            &mut self.downloads,
             &mut self.lock,
             &mut self.find_search,
             &mut self.find_prev,
@@ -245,6 +277,9 @@ impl Hud {
             &self.compact,
             &self.bookmark,
             &self.new_tab,
+            &self.home,
+            &self.settings,
+            &self.downloads,
             &self.lock,
             &self.find_search,
             &self.find_prev,
@@ -273,6 +308,9 @@ impl Hud {
             Target::Compact => &mut self.compact,
             Target::Bookmark => &mut self.bookmark,
             Target::NewTab => &mut self.new_tab,
+            Target::Home => &mut self.home,
+            Target::Settings => &mut self.settings,
+            Target::Downloads => &mut self.downloads,
             Target::FindPrev => &mut self.find_prev,
             Target::FindNext => &mut self.find_next,
             Target::FindClose => &mut self.find_close,
@@ -358,12 +396,12 @@ impl Hud {
     /// silenciar, quando existir).
     #[allow(dead_code)]
     pub fn tab_audio_rect(row: Rect) -> Rect {
-        Rect::new(row.right() - 52.0, row.y + 5.0, 24.0, 24.0)
+        Rect::new(row.right() - 52.0, row.y + (row.h - 24.0) / 2.0, 24.0, 24.0)
     }
 
     /// Caixa do botão de fechar dentro da linha da aba.
     pub fn tab_close_rect(row: Rect) -> Rect {
-        Rect::new(row.right() - 28.0, row.y + 5.0, 24.0, 24.0)
+        Rect::new(row.right() - 28.0, row.y + (row.h - 24.0) / 2.0, 24.0, 24.0)
     }
 
     /// Lê o estado do navegador e avança as animações até `now`.
@@ -430,9 +468,15 @@ impl Hud {
             self.bookmark.snap_active(input.bookmarked);
             self.compact.snap_active(input.sidebar_open);
         }
+        // Download começando: a seta cai; o anel mostra o lote.
+        if input.downloads.is_some() && !self.downloading {
+            self.downloads.burst(now);
+        }
+        self.downloading = input.downloads.is_some();
+        self.downloads.set_progress(input.downloads);
 
         // Cartão e barra flutuante.
-        let card_x = input.geom.card.x;
+        let card_x = card_edge(input.geom);
         let peek = if input.peek { 1.0 } else { 0.0 };
         if animate {
             self.card_x.set(card_x);
@@ -520,7 +564,8 @@ impl Hud {
         !self.card_x.is_settled() || !self.peek.is_settled()
     }
 
-    /// Deslocamento x (lógico) do cartão em relação à posição final.
+    /// Deslocamento x (lógico) do cartão em relação à posição final;
+    /// `final_x` é a borda do cartão do lado da barra ([`card_edge`]).
     pub fn card_shift(&self, final_x: f32) -> f32 {
         if self.card_x.is_settled() {
             0.0
@@ -543,22 +588,30 @@ impl Hud {
         h: f32,
         compact: bool,
     ) -> Option<(Geom, bool)> {
-        let shift = self.card_shift(final_g.card.x);
+        let m = &final_g.m;
+        let n = final_g.tabs.len();
+        let edge = card_edge(final_g);
+        let shift = self.card_shift(edge);
+        // Para que lado a barra sai da tela.
+        let out = if m.right { 1.0 } else { -1.0 };
         if !compact {
-            let mut g = Geom::new(w, h, final_g.tabs.len(), false, false);
+            let mut g = Geom::new(w, h, n, false, false, m);
             g.shift_sidebar(shift);
             return Some((g, false));
         }
         let peek = self.peek_amount();
         if peek > 0.01 {
-            let mut g = Geom::new(w, h, final_g.tabs.len(), true, true);
-            g.shift_sidebar(-(1.0 - peek) * (SIDEBAR_W + 8.0));
+            let mut g = Geom::new(w, h, n, true, true, m);
+            g.shift_sidebar(out * (1.0 - peek) * (m.sidebar_w + 8.0));
             return Some((g, true));
         }
         if shift.abs() > 0.5 {
-            // Entrando no modo compacto: a barra fixa sai junto com o cartão.
-            let mut g = Geom::new(w, h, final_g.tabs.len(), false, false);
-            g.shift_sidebar(final_g.card.x + shift - SIDEBAR_W);
+            // Entrando no modo compacto: a barra fixa sai junto com o
+            // cartão (a borda dela que encosta no cartão acompanha a dele).
+            let mut g = Geom::new(w, h, n, false, false, m);
+            let panel = g.panel.unwrap_or(g.card);
+            let touching = if m.right { panel.x } else { panel.right() };
+            g.shift_sidebar(edge + shift - touching);
             return Some((g, false));
         }
         None
@@ -567,7 +620,8 @@ impl Hud {
     /// Linhas da lista de abas na posição animada (abas surgindo e
     /// fantasmas encolhendo empurram as de baixo).
     pub fn tab_layout(&self, g: &Geom) -> TabLayout {
-        let step_of = |r: &Rect| r.h + TAB_STEP_GAP;
+        let gap = g.m.tab_gap;
+        let step_of = |r: &Rect| r.h + gap;
         let mut rows = Vec::with_capacity(self.tabs.len() + self.ghosts.len());
         let mut d = 0.0f32;
         let template = g.tabs.first().copied().unwrap_or(g.new_tab);
@@ -625,7 +679,7 @@ impl Hud {
         active: usize,
         now: Instant,
     ) {
-        let th = THEME;
+        let th = crate::theme::current();
         let layout = self.tab_layout(g);
         if let Some(r) = layout.rows.iter().find(|r| r.tab == Some(active)) {
             let y = if self.highlight.is_settled() {
@@ -635,7 +689,7 @@ impl Hud {
             };
             p.rrect(Rect::new(r.rect.x, y, r.rect.w, r.rect.h), 9.0, th.active);
         }
-        let tf = FontSpec::new(13.0);
+        let tf = g.m.font(13.0);
         for row in &layout.rows {
             if row.alpha <= 0.01 || row.visible.h < 0.5 {
                 continue;
@@ -756,6 +810,7 @@ impl Hud {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::Metrics;
 
     fn info(id: u64) -> TabInfo<'static> {
         TabInfo {
@@ -767,7 +822,7 @@ mod tests {
     }
 
     fn run(h: &mut Hud, tabs: &[TabInfo], active: usize, t0: Instant, ms: u64) -> Instant {
-        let g = Geom::new(1200.0, 800.0, tabs.len(), false, false);
+        let g = Geom::new(1200.0, 800.0, tabs.len(), false, false, &Metrics::default());
         let input = HudInput {
             tabs,
             active,
@@ -778,6 +833,7 @@ mod tests {
             sidebar_open: true,
             peek: false,
             geom: &g,
+            downloads: None,
         };
         let mut t = t0;
         let end = t0 + Duration::from_millis(ms);
@@ -807,7 +863,7 @@ mod tests {
         let tabs = [info(1), info(2)];
         let t = run(&mut h, &tabs, 1, t, 16);
         assert!(h.needs_frame(t));
-        let g = Geom::new(1200.0, 800.0, 2, false, false);
+        let g = Geom::new(1200.0, 800.0, 2, false, false, &Metrics::default());
         let l = h.tab_layout(&g);
         let row = l.rows.iter().find(|r| r.tab == Some(1)).unwrap();
         assert!(row.alpha < 1.0, "aba nova ainda crescendo");
@@ -829,7 +885,7 @@ mod tests {
         let t = run(&mut h, &three, 0, Instant::now(), 0);
         let two = [info(1), info(3)];
         let t = run(&mut h, &two, 0, t, 16);
-        let g = Geom::new(1200.0, 800.0, 2, false, false);
+        let g = Geom::new(1200.0, 800.0, 2, false, false, &Metrics::default());
         let l = h.tab_layout(&g);
         assert_eq!(l.rows.len(), 3, "fantasma no meio");
         assert_eq!(l.rows[1].tab, None);
@@ -847,7 +903,7 @@ mod tests {
         let t = run(&mut h, &[info(1), info(2)], 1, t, 0);
         assert!(h.ghosts.is_empty());
         assert!(h.next_frame(t).is_none());
-        let g = Geom::new(1200.0, 800.0, 2, false, false);
+        let g = Geom::new(1200.0, 800.0, 2, false, false, &Metrics::default());
         assert_eq!(h.highlight.value, g.tabs[1].y);
     }
 
@@ -856,7 +912,7 @@ mod tests {
         let mut h = Hud::new();
         h.reduced_motion = false;
         let tabs = [info(1)];
-        let g = Geom::new(1200.0, 800.0, 1, false, false);
+        let g = Geom::new(1200.0, 800.0, 1, false, false, &Metrics::default());
         let mut input = HudInput {
             tabs: &tabs,
             active: 0,
@@ -867,6 +923,7 @@ mod tests {
             sidebar_open: true,
             peek: false,
             geom: &g,
+            downloads: None,
         };
         let mut t = Instant::now();
         for _ in 0..30 {
@@ -894,8 +951,8 @@ mod tests {
         h.reduced_motion = false;
         let tabs = [info(1)];
         let (w, ht) = (1200.0, 800.0);
-        let open = Geom::new(w, ht, 1, false, false);
-        let compact = Geom::new(w, ht, 1, true, false);
+        let open = Geom::new(w, ht, 1, false, false, &Metrics::default());
+        let compact = Geom::new(w, ht, 1, true, false, &Metrics::default());
         let input = |g, sidebar_open| HudInput {
             tabs: &tabs,
             active: 0,
@@ -906,6 +963,7 @@ mod tests {
             sidebar_open,
             peek: false,
             geom: g,
+            downloads: None,
         };
         let mut t = Instant::now();
         h.sync(&input(&open, true), t);
@@ -916,7 +974,7 @@ mod tests {
         assert!(shift > 100.0, "cartão começa onde estava: {shift}");
         let (sg, floating) = h.sidebar_geom(&compact, w, ht, true).expect("barra saindo");
         assert!(!floating);
-        assert!(sg.panel.unwrap().x < 0.0 && sg.panel.unwrap().x > -SIDEBAR_W);
+        assert!(sg.panel.unwrap().x < 0.0 && sg.panel.unwrap().x > -Metrics::default().sidebar_w);
         for _ in 0..80 {
             t += FRAME;
             h.sync(&input(&compact, false), t);
@@ -924,6 +982,93 @@ mod tests {
         assert_eq!(h.card_shift(compact.card.x), 0.0);
         assert!(h.sidebar_geom(&compact, w, ht, true).is_none());
         assert!(!h.is_sliding());
+    }
+
+    #[test]
+    fn compact_toggle_with_sidebar_on_the_right() {
+        let mut h = Hud::new();
+        h.reduced_motion = false;
+        let tabs = [info(1)];
+        let (w, ht) = (1200.0, 800.0);
+        let m = Metrics {
+            right: true,
+            sidebar_w: 260.0,
+            ..Metrics::default()
+        };
+        let open = Geom::new(w, ht, 1, false, false, &m);
+        let compact = Geom::new(w, ht, 1, true, false, &m);
+        assert_eq!(open.card.x, compact.card.x, "a borda que se move é a direita");
+        let input = |g, sidebar_open| HudInput {
+            tabs: &tabs,
+            active: 0,
+            can_back: false,
+            can_forward: false,
+            loading: false,
+            bookmarked: false,
+            sidebar_open,
+            peek: false,
+            geom: g,
+            downloads: None,
+        };
+        let mut t = Instant::now();
+        h.sync(&input(&open, true), t);
+        t += FRAME;
+        h.sync(&input(&compact, false), t);
+        let shift = h.card_shift(card_edge(&compact));
+        assert!(shift < -100.0, "cartão começa recolhido à esquerda: {shift}");
+        let (sg, floating) = h.sidebar_geom(&compact, w, ht, true).expect("barra saindo");
+        assert!(!floating);
+        let p = sg.panel.unwrap();
+        // A barra sai pela direita, encostada na borda direita do cartão.
+        assert!(p.x > w - m.sidebar_w && p.x < w, "{p:?}");
+        assert!((p.x - (card_edge(&compact) + shift)).abs() < 0.01);
+        for _ in 0..80 {
+            t += FRAME;
+            h.sync(&input(&compact, false), t);
+        }
+        assert_eq!(h.card_shift(card_edge(&compact)), 0.0);
+        assert!(h.sidebar_geom(&compact, w, ht, true).is_none());
+        // Barra flutuante entrando pela direita.
+        let peek = Geom::new(w, ht, 1, true, true, &m);
+        let mut inp = input(&peek, false);
+        inp.peek = true;
+        t += FRAME;
+        h.sync(&inp, t);
+        let (sg, floating) = h.sidebar_geom(&peek, w, ht, true).expect("barra entrando");
+        assert!(floating);
+        assert!(sg.panel.unwrap().x > peek.panel.unwrap().x, "vem da direita");
+    }
+
+    #[test]
+    fn download_progress_drives_the_ring() {
+        let mut h = Hud::new();
+        h.reduced_motion = false;
+        let tabs = [info(1)];
+        let g = Geom::new(1200.0, 800.0, 1, false, false, &Metrics::default());
+        let mut input = HudInput {
+            tabs: &tabs,
+            active: 0,
+            can_back: false,
+            can_forward: false,
+            loading: false,
+            bookmarked: false,
+            sidebar_open: true,
+            peek: false,
+            geom: &g,
+            downloads: Some(0.0),
+        };
+        let mut t = Instant::now();
+        h.sync(&input, t);
+        assert!(h.downloads.state(t).progress.is_some());
+        input.downloads = Some(0.5);
+        for _ in 0..60 {
+            t += FRAME;
+            h.sync(&input, t);
+        }
+        assert!((h.downloads.state(t).progress.unwrap() - 0.5).abs() < 0.01);
+        input.downloads = None;
+        h.sync(&input, t + FRAME);
+        assert!(h.downloads.state(t).progress.is_none());
     }
 
     #[test]

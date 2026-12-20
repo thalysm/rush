@@ -4,7 +4,9 @@
 //!
 //! Gera `<prefixo>-1x.png`, `-1.25x`, `-1.5x`, `-2x` (todos os ícones, parados
 //! e com hover), `<prefixo>-states.png` (estados e quadros das animações, 2×)
-//! e `<prefixo>-sidebar-1x.png` / `-2x` (barra lateral com abas).
+//! e `<prefixo>-sidebar-1x.png` / `-2x` (barra lateral com abas), no tema
+//! escuro padrão; e `<prefixo>-light-1x.png`, `-light-2x.png` e
+//! `-light-sidebar-2x.png` no tema claro (contraste dos ícones).
 
 use std::time::{Duration, Instant};
 
@@ -15,7 +17,8 @@ use rush_text::Fonts;
 
 use crate::hud::{Hud, HudInput, TabInfo, TabView, Target};
 use crate::icons::{self, Icon, IconState};
-use crate::ui::{Geom, Painter, THEME};
+use crate::theme::{self, Theme};
+use crate::ui::{Geom, Metrics, Painter};
 
 const CELL: f32 = 34.0;
 const GLYPH: f32 = 18.0;
@@ -24,7 +27,7 @@ fn canvas_png(w: f32, h: f32, s: f32, fonts: &Fonts, f: impl FnOnce(&mut Painter
     let (pw, ph) = ((w * s).ceil() as u32, (h * s).ceil() as u32);
     let mut px = vec![0u32; (pw * ph) as usize];
     for y in 0..ph {
-        let c = THEME.frame_at(y as f32, ph as f32);
+        let c = theme::current().frame_at(y as f32, ph as f32);
         let v = ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32;
         px[(y * pw) as usize..((y + 1) * pw) as usize].fill(v);
     }
@@ -41,7 +44,7 @@ fn canvas_png(w: f32, h: f32, s: f32, fonts: &Fonts, f: impl FnOnce(&mut Painter
 }
 
 fn label(p: &mut Painter, x: f32, y: f32, t: &str) {
-    p.text(x, y, t, FontSpec::new(11.0), THEME.dim);
+    p.text(x, y, t, FontSpec::new(11.0), theme::current().dim);
 }
 
 /// Todos os ícones numa escala: linha parada, linha com hover e linha
@@ -78,9 +81,9 @@ fn sheet(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
                 let (cx, cy) = ((i % cols) as f32, (i / cols) as f32);
                 let r = Rect::new(8.0 + cx * CELL + 3.0, top + 18.0 + cy * CELL, 28.0, 28.0);
                 let color = if icon == Icon::Spinner {
-                    THEME.accent
+                    theme::current().accent
                 } else {
-                    THEME.text
+                    theme::current().text
                 };
                 icons::draw_button(p, icon, r, GLYPH, color, st, now);
             }
@@ -197,9 +200,9 @@ fn states_sheet(fonts: &Fonts, now: Instant) -> Vec<u8> {
             for (i, (icon, st, _)) in frames.iter().enumerate() {
                 let r = Rect::new(10.0 + i as f32 * 44.0, top + 16.0, 32.0, 32.0);
                 let color = if *icon == Icon::Spinner {
-                    THEME.accent
+                    theme::current().accent
                 } else {
-                    THEME.text
+                    theme::current().text
                 };
                 icons::draw_button(p, *icon, r, 22.0, color, st, now);
             }
@@ -210,7 +213,7 @@ fn states_sheet(fonts: &Fonts, now: Instant) -> Vec<u8> {
 /// Barra lateral de exemplo (como a janela desenha), com abas em vários
 /// estados: ativa, sob o mouse, carregando, tocando áudio.
 fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
-    let (w, h) = (252.0, 400.0);
+    let (w, h) = (252.0, 440.0);
     let titles = [
         ("Rush — novo início", "rush", false),
         (
@@ -231,7 +234,11 @@ fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
             loading: *loading,
         })
         .collect();
-    let g = Geom::new(w, h, infos.len(), false, false);
+    let m = Metrics {
+        show_home: true,
+        ..Metrics::default()
+    };
+    let g = Geom::new(w, h, infos.len(), false, false, &m);
     let mut hud = Hud::new();
     hud.reduced_motion = false;
     let input = HudInput {
@@ -244,6 +251,7 @@ fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
         sidebar_open: true,
         peek: false,
         geom: &g,
+        downloads: Some(0.6),
     };
     let mut t = now;
     hud.sync(&input, t);
@@ -254,7 +262,7 @@ fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
         hud.sync(&input, t);
     }
     canvas_png(w, h, s, fonts, |p| {
-        let th = THEME;
+        let th = theme::current();
         icons::draw_button(p, Icon::Back, g.back, 18.0, th.text, &hud.back.state(t), t);
         let off = Color::rgba(th.dim.r, th.dim.g, th.dim.b, 90);
         icons::draw_button(
@@ -275,6 +283,9 @@ fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
             &hud.reload.state(t),
             t,
         );
+        if let Some(r) = g.home {
+            icons::draw_button(p, Icon::Home, r, 18.0, th.text, &hud.home.state(t), t);
+        }
         icons::draw_button(
             p,
             Icon::Sidebar,
@@ -290,7 +301,7 @@ fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
             p,
             Icon::Lock,
             Rect::new(x - 1.0, g.url.y + g.url.h / 2.0 - 7.5, 15.0, 15.0),
-            Color::hex(0x6dd5a0).with_alpha(215),
+            th.secure,
             &IconState::IDLE,
             t,
         );
@@ -320,6 +331,26 @@ fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
             })
             .collect();
         hud.paint_tabs(p, &g, &views, 1, t);
+        icons::draw_button(
+            p,
+            Icon::Settings,
+            g.settings,
+            18.0,
+            th.dim,
+            &hud.settings.state(t),
+            t,
+        );
+        if let Some(r) = g.downloads {
+            icons::draw_button(
+                p,
+                Icon::Download,
+                r,
+                18.0,
+                th.dim,
+                &hud.downloads.state(t),
+                t,
+            );
+        }
     })
 }
 
@@ -340,5 +371,17 @@ pub fn run(args: &[String], fonts: &Fonts) -> Result<String, String> {
     write(format!("{prefix}-states.png"), states_sheet(fonts, now))?;
     write(format!("{prefix}-sidebar-1x.png"), sidebar(1.0, fonts, now))?;
     write(format!("{prefix}-sidebar-2x.png"), sidebar(2.0, fonts, now))?;
+    // Tema claro, com a cor de destaque padrão.
+    let mut light = crate::settings::Settings::default();
+    light.appearance.theme = crate::settings::ThemeMode::Light;
+    let dark = theme::current();
+    theme::set_current(Theme::from_settings(&light, false));
+    write(format!("{prefix}-light-1x.png"), sheet(1.0, fonts, now))?;
+    write(format!("{prefix}-light-2x.png"), sheet(2.0, fonts, now))?;
+    write(
+        format!("{prefix}-light-sidebar-2x.png"),
+        sidebar(2.0, fonts, now),
+    )?;
+    theme::set_current(dark);
     Ok(out.join("\n"))
 }

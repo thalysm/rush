@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<title>Boas-vindas ao Rush</title>
+<style>
+/*COMMON_CSS*/
+.wrap { max-width: 1060px; margin: 0 auto; padding: 46px 40px 40px; display: flex; gap: 40px; }
+.left { flex: 1; min-width: 0; }
+.right { width: 380px; flex-shrink: 0; padding-top: 74px; }
+.steps { display: flex; gap: 8px; margin-bottom: 26px; }
+.steps b { width: 28px; height: 5px; border-radius: 3px; background: var(--outline); transition: background-color 0.2s ease, width 0.2s ease; }
+.steps b.on { background: var(--accent); width: 44px; }
+.hello { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
+.hello h1 { font-size: 34px; letter-spacing: -0.8px; }
+.sub { color: var(--dim); font-size: 15px; margin: 0 0 26px; }
+.step { display: none; }
+.step.on { display: block; }
+.step h2 { font-size: 20px; margin-bottom: 4px; }
+.step p { color: var(--dim); margin: 0 0 18px; font-size: 13.5px; }
+.cards { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 22px; }
+.card {
+  width: 172px; padding: 12px; border-radius: 13px; cursor: pointer; background: var(--card);
+  border: 2px solid var(--card-line); transition: border-color 0.15s ease, transform 0.15s ease;
+}
+.card:hover { transform: translateY(-2px); }
+.card.on { border-color: var(--accent); }
+.card .thumb { height: 72px; border-radius: 8px; margin-bottom: 9px; position: relative; overflow: hidden; }
+.card .thumb i { position: absolute; left: 10px; top: 10px; bottom: 10px; width: 34%; border-radius: 5px; opacity: .9; }
+.card .thumb u { position: absolute; right: 10px; top: 10px; bottom: 10px; left: 48%; border-radius: 5px; background: #fff; }
+.card b { display: block; font-size: 14px; }
+.card span { display: block; font-size: 12px; color: var(--dim); margin-top: 2px; }
+.label { font-weight: 600; margin: 4px 0 10px; }
+.nav { display: flex; justify-content: space-between; align-items: center; margin-top: 30px; }
+.opts .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px;
+  background: var(--card); border: 1px solid var(--card-line); border-radius: 12px; margin-bottom: 10px; }
+.opts .row b { display: block; }
+.opts .row span { color: var(--dim); font-size: 12.5px; }
+.mock { height: 250px; }
+.note { color: var(--dim); font-size: 12px; margin-top: 12px; text-align: center; }
+</style>
+<body>
+<div class="wrap">
+  <div class="left">
+    <div class="steps" id="dots"><b class="on"></b><b></b><b></b><b></b></div>
+    <div class="hello">
+      <div class="mark big"></div>
+      <h1>Boas-vindas ao Rush</h1>
+    </div>
+    <p class="sub">Quatro escolhas rápidas para deixar o navegador com a sua cara. Dá para mudar tudo depois em Configurações (Ctrl+,).</p>
+
+    <div class="step on" id="s0">
+      <h2>Claro ou escuro?</h2>
+      <p>O tema vale para a barra lateral, os menus e as páginas internas.</p>
+      <div class="cards" id="themes"></div>
+    </div>
+
+    <div class="step" id="s1">
+      <h2>Cor e fundo</h2>
+      <p>A cor de destaque aparece em botões, seleção e na barra de carregamento.</p>
+      <div class="label">Cor de destaque</div>
+      <div class="swatches" id="accents" style="margin-bottom:22px"></div>
+      <div class="label">Fundo da janela</div>
+      <div class="cards" id="presets"></div>
+    </div>
+
+    <div class="step" id="s2">
+      <h2>Buscador</h2>
+      <p>O que você digita na barra de endereço e não é um endereço vira uma busca aqui.</p>
+      <div class="cards" id="engines"></div>
+    </div>
+
+    <div class="step" id="s3">
+      <h2>Últimos detalhes</h2>
+      <p>Onde fica a barra de abas e o que abrir quando o Rush começar.</p>
+      <div class="opts">
+        <div class="row"><div><b>Barra lateral</b><span>As abas ficam na vertical, do lado que você preferir.</span></div><div id="side"></div></div>
+        <div class="row"><div><b>Continuar de onde parei</b><span>Ao abrir, volta com as abas e o histórico de cada uma.</span></div><div id="restore"></div></div>
+        <div class="row"><div><b>Modo só HTTPS</b><span>Sempre a conexão segura; avisa antes de abrir sites sem ela.</span></div><div id="https"></div></div>
+      </div>
+    </div>
+
+    <div class="nav">
+      <div class="btn" id="back" style="visibility:hidden">Voltar</div>
+      <div class="btn primary" id="next">Continuar</div>
+    </div>
+  </div>
+  <div class="right">
+    <div class="mock" id="mock"></div>
+    <div class="note">Prévia ao vivo</div>
+  </div>
+</div>
+<script>
+(function () {
+  'use strict';
+  var R = window.rushSettings;
+  var S, T, M, step = 0, built = false;
+  var LAST = 3;
+
+  function h(tag, cls, text) {
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text) el.textContent = text;
+    return el;
+  }
+
+  function card(title, sub, paint, onClick) {
+    var c = h('div', 'card');
+    var thumb = h('div', 'thumb');
+    thumb.appendChild(h('i'));
+    thumb.appendChild(h('u'));
+    c.appendChild(thumb);
+    c.appendChild(h('b', null, title));
+    if (sub) c.appendChild(h('span', null, sub));
+    c.addEventListener('click', onClick);
+    c.paint = function () { paint(thumb); };
+    return c;
+  }
+
+  var themeCards = [], presetCards = [], engineCards = [], accentDots = [];
+  var toggles = {};
+
+  function toggle(id, key, on, off) {
+    var el = h('div', 'sw');
+    el.appendChild(h('i'));
+    el.addEventListener('click', function () {
+      var cur = typeof on === 'undefined' ? !get(key) : (get(key) === on ? off : on);
+      R.set(key, cur);
+    });
+    document.getElementById(id).appendChild(el);
+    toggles[id] = function () {
+      var v = typeof on === 'undefined' ? get(key) : get(key) === on;
+      el.className = 'sw' + (v ? ' on' : '');
+    };
+  }
+
+  function get(key) {
+    var v = S;
+    key.split('.').forEach(function (p) { v = v == null ? v : v[p]; });
+    return v;
+  }
+
+  function build() {
+    var themes = [
+      ['dark', 'Escuro', 'Confortável à noite', ['#201d2b', '#141319', '#3a3550']],
+      ['light', 'Claro', 'Limpo e luminoso', ['#f1eef8', '#e2deed', '#cfc8e3']],
+      ['system', 'Do sistema', 'Segue o Windows', null]
+    ];
+    var box = document.getElementById('themes');
+    themes.forEach(function (t) {
+      var c = card(t[1], t[2], function (th) {
+        var dark = t[3] || (M.systemLight ? themes[1][3] : themes[0][3]);
+        th.style.background = 'linear-gradient(160deg,' + dark[0] + ',' + dark[1] + ')';
+        th.firstChild.style.background = dark[2];
+      }, function () { R.set('appearance.theme', t[0]); });
+      c.key = t[0];
+      themeCards.push(c);
+      box.appendChild(c);
+    });
+    var acc = document.getElementById('accents');
+    M.accents.forEach(function (a) {
+      var d = h('div', 'swatch');
+      d.style.background = a.color;
+      d.title = a.name;
+      d.color = a.color;
+      d.addEventListener('click', function () { R.set('appearance.accent', a.color); });
+      accentDots.push(d);
+      acc.appendChild(d);
+    });
+    var pr = document.getElementById('presets');
+    M.presets.forEach(function (p) {
+      var c = card(p.name, null, function (th) {
+        var pair = T.dark ? p.dark : p.light;
+        th.style.background = 'linear-gradient(160deg,' + pair[0] + ',' + pair[1] + ')';
+        th.firstChild.style.background = T.active;
+      }, function () {
+        R.set('appearance.background', 'preset');
+        R.set('appearance.background_preset', p.key);
+      });
+      c.key = p.key;
+      c.style.width = '128px';
+      presetCards.push(c);
+      pr.appendChild(c);
+    });
+    var en = document.getElementById('engines');
+    M.engines.forEach(function (e) {
+      var c = h('div', 'card');
+      c.appendChild(h('b', null, e.name));
+      c.appendChild(h('span', null, e.url.replace('https://', '').split('/')[0]));
+      c.key = e.key;
+      c.paint = function () {};
+      c.addEventListener('click', function () { R.set('search.engine', e.key); });
+      engineCards.push(c);
+      en.appendChild(c);
+    });
+    var side = document.getElementById('side');
+    var seg = h('div', 'seg');
+    [['left', 'Esquerda'], ['right', 'Direita']].forEach(function (o) {
+      var d = h('div', null, o[1]);
+      d.addEventListener('click', function () { R.set('appearance.sidebar_side', o[0]); });
+      d.val = o[0];
+      seg.appendChild(d);
+    });
+    side.appendChild(seg);
+    toggles.side = function () {
+      for (var i = 0; i < seg.childNodes.length; i++) {
+        var d = seg.childNodes[i];
+        d.className = d.val === S.appearance.sidebar_side ? 'on' : '';
+      }
+    };
+    toggle('restore', 'startup.mode', 'restore', 'home');
+    toggle('https', 'privacy.https_only');
+    document.getElementById('next').addEventListener('click', function () {
+      if (step < LAST) go(step + 1);
+      else R.finishWelcome();
+    });
+    document.getElementById('back').addEventListener('click', function () { if (step > 0) go(step - 1); });
+  }
+
+  function go(n) {
+    step = n;
+    for (var i = 0; i <= LAST; i++) {
+      document.getElementById('s' + i).className = 'step' + (i === n ? ' on' : '');
+      document.getElementById('dots').childNodes[i].className = i <= n ? 'on' : '';
+    }
+    document.getElementById('back').style.visibility = n ? 'visible' : 'hidden';
+    document.getElementById('next').textContent = n === LAST ? 'Começar a navegar' : 'Continuar';
+  }
+
+  function mock() {
+    var m = document.getElementById('mock');
+    m.textContent = '';
+    m.style.background = 'linear-gradient(180deg,' + T.top + ',' + T.bottom + ')';
+    var right = S.appearance.sidebar_side === 'right';
+    var w = 132;
+    var bar = h('div', 'bar');
+    bar.style.width = w + 'px';
+    bar.style[right ? 'right' : 'left'] = '0';
+    var dots = h('div', 'dots');
+    [T.accent, T.dim, T.dim].forEach(function (c) { var b = h('b'); b.style.background = c; dots.appendChild(b); });
+    bar.appendChild(dots);
+    var url = h('div', 'url');
+    url.style.background = T.field;
+    bar.appendChild(url);
+    for (var i = 0; i < 6; i++) {
+      var tab = h('div', 'tab');
+      if (i === 0) tab.style.background = T.active;
+      var b = h('b');
+      b.style.background = i === 0 ? T.accent : T.dim;
+      var s = h('s');
+      s.style.background = i === 0 ? T.text : T.dim;
+      s.style.opacity = i === 0 ? '1' : '0.6';
+      tab.appendChild(b);
+      tab.appendChild(s);
+      bar.appendChild(tab);
+    }
+    m.appendChild(bar);
+    var page = h('div', 'page');
+    page.style.left = right ? '8px' : w + 'px';
+    page.style.right = right ? w + 'px' : '8px';
+    page.style.borderRadius = '7px';
+    var hd = h('div', 'h');
+    hd.style.background = T.accent;
+    page.appendChild(hd);
+    [80, 66, 72, 58, 75].forEach(function (p) { var l = h('div', 'l'); l.style.width = p + '%'; page.appendChild(l); });
+    m.appendChild(page);
+  }
+
+  function render(s, t, meta) {
+    S = s; T = t; M = meta;
+    if (!built) { built = true; build(); }
+    var st = document.documentElement.style;
+    st.setProperty('--top', T.top); st.setProperty('--bottom', T.bottom);
+    st.setProperty('--text', T.text); st.setProperty('--dim', T.dim);
+    st.setProperty('--hover', T.hover); st.setProperty('--active', T.active);
+    st.setProperty('--accent', T.accent); st.setProperty('--on-accent', T.onAccent);
+    st.setProperty('--field', T.field); st.setProperty('--outline', T.outline);
+    st.setProperty('--card', T.dark ? 'rgba(255,255,255,0.035)' : 'rgba(255,255,255,0.6)');
+    st.setProperty('--card-line', T.dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)');
+    st.setProperty('--soft', T.dark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.05)');
+    themeCards.forEach(function (c) { c.paint(); c.className = 'card' + (c.key === S.appearance.theme ? ' on' : ''); });
+    presetCards.forEach(function (c) {
+      c.paint();
+      c.className = 'card' + (S.appearance.background === 'preset' && c.key === S.appearance.background_preset ? ' on' : '');
+    });
+    engineCards.forEach(function (c) { c.className = 'card' + (c.key === S.search.engine ? ' on' : ''); });
+    accentDots.forEach(function (d) { d.className = 'swatch' + (d.color === S.appearance.accent ? ' on' : ''); });
+    for (var k in toggles) toggles[k]();
+    mock();
+  }
+
+  R.subscribe(render);
+})();
+</script>
+</body>
+</html>

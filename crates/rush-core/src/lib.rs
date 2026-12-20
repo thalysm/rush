@@ -71,6 +71,18 @@ impl History {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Entradas e posição atual (para gravar a sessão).
+    pub fn entries(&self) -> (&[String], usize) {
+        (&self.entries, self.index)
+    }
+
+    /// Histórico restaurado (sessão anterior). Posição fora da lista vai
+    /// para a última entrada.
+    pub fn from_entries(entries: Vec<String>, index: usize) -> History {
+        let index = index.min(entries.len().saturating_sub(1));
+        History { entries, index }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -206,7 +218,8 @@ impl<C> Tabs<C> {
 
 const SCHEMES: &[&str] = &["http://", "https://", "file://", "about:", "data:"];
 
-fn percent_encode(s: &str) -> String {
+/// Codifica para a parte de busca de uma URL (`application/x-www-form-urlencoded`).
+pub fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
         match b {
@@ -220,6 +233,32 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+/// Desfaz [`percent_encode`] (`+` vira espaço; UTF-8 inválido é trocado).
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(v) => {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// URL de busca padrão (versão HTML do DuckDuckGo, que funciona sem JavaScript).
 pub fn search_url(query: &str) -> String {
     format!(
@@ -228,8 +267,19 @@ pub fn search_url(query: &str) -> String {
     )
 }
 
+/// URL de busca de um modelo com `%s` no lugar dos termos.
+pub fn search_url_with(template: &str, query: &str) -> String {
+    template.replacen("%s", &percent_encode(query), 1)
+}
+
 /// Interpreta o que foi digitado na barra de endereço.
 pub fn resolve_input(input: &str) -> String {
+    resolve_input_with(input, search_url)
+}
+
+/// Como [`resolve_input`], com o buscador escolhido (`search` recebe os
+/// termos e devolve a URL).
+pub fn resolve_input_with(input: &str, search: impl Fn(&str) -> String) -> String {
     let s = input.trim();
     if s.is_empty() {
         return "about:home".into();
@@ -268,7 +318,7 @@ pub fn resolve_input(input: &str) -> String {
             };
         return format!("{scheme}://{s}");
     }
-    search_url(s)
+    search(s)
 }
 
 /// Texto curto para exibir uma URL (domínio, sem `www.`).
@@ -286,6 +336,26 @@ pub fn display_host(url: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_templates_and_percent_coding() {
+        assert_eq!(
+            search_url_with("https://www.google.com/search?q=%s", "rust & c++"),
+            "https://www.google.com/search?q=rust+%26+c%2B%2B"
+        );
+        assert_eq!(percent_decode("rust+%26+c%2B%2B"), "rust & c++");
+        assert_eq!(percent_decode(&percent_encode("ação/ü?")), "ação/ü?");
+        assert_eq!(percent_decode("100%"), "100%");
+        let go = |q: &str| format!("https://busca.test/?q={q}");
+        assert_eq!(
+            resolve_input_with("gatos fofos", go),
+            "https://busca.test/?q=gatos fofos"
+        );
+        assert_eq!(resolve_input_with("exemplo.com", go), "https://exemplo.com");
+        let mut h = History::from_entries(vec!["a".into(), "b".into()], 9);
+        assert_eq!(h.entries(), (&["a".to_string(), "b".to_string()][..], 1));
+        assert_eq!(h.back(), Some("a"));
+    }
 
     #[test]
     fn history_back_forward() {

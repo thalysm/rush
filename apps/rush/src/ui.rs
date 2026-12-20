@@ -9,45 +9,86 @@ use rush_gfx::{Color, FontSpec, GlyphSource, Rect, TextMeasurer};
 use rush_paint::Canvas;
 use rush_text::Fonts;
 
+/// Valores padrão (as configurações podem mudar todos; ver [`Metrics`]).
 pub const SIDEBAR_W: f32 = 244.0;
 pub const GAP: f32 = 8.0;
 pub const CARD_RADIUS: f32 = 10.0;
-const TAB_H: f32 = 34.0;
-const TAB_GAP: f32 = 2.0;
-const TABS_TOP: f32 = 100.0;
 
-#[derive(Clone, Copy)]
-pub struct Theme {
-    pub top: Color,
-    pub bottom: Color,
-    pub text: Color,
-    pub dim: Color,
-    pub hover: Color,
-    pub active: Color,
-    pub accent: Color,
-    pub field: Color,
-    pub field_focus: Color,
-    pub outline: Color,
+/// Medidas da interface derivadas das configurações (largura e lado da
+/// barra, densidade, raio do cartão, fonte, botões visíveis).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub sidebar_w: f32,
+    pub right: bool,
+    pub gap: f32,
+    pub card_radius: f32,
+    pub tab_h: f32,
+    pub tab_gap: f32,
+    pub url_h: f32,
+    /// Tamanho base da fonte da interface (13 é o normal).
+    pub font: f32,
+    pub show_home: bool,
+    pub show_bookmark: bool,
+    pub show_downloads: bool,
 }
 
-pub const THEME: Theme = Theme {
-    top: Color::hex(0x201d2b),
-    bottom: Color::hex(0x141319),
-    text: Color::hex(0xebe8f4),
-    dim: Color::hex(0x9d99ae),
-    hover: Color::rgba(255, 255, 255, 14),
-    active: Color::rgba(255, 255, 255, 28),
-    accent: Color::hex(0xa58cf6),
-    field: Color::rgba(255, 255, 255, 15),
-    field_focus: Color::rgba(255, 255, 255, 26),
-    outline: Color::rgba(255, 255, 255, 20),
-};
+impl Default for Metrics {
+    fn default() -> Self {
+        Metrics {
+            sidebar_w: SIDEBAR_W,
+            right: false,
+            gap: GAP,
+            card_radius: CARD_RADIUS,
+            tab_h: 34.0,
+            tab_gap: 2.0,
+            url_h: 38.0,
+            font: 13.0,
+            show_home: false,
+            show_bookmark: true,
+            show_downloads: true,
+        }
+    }
+}
 
-impl Theme {
-    /// Cor do fundo da janela (degradê vertical) na linha `y` de `h`.
-    pub fn frame_at(&self, y: f32, h: f32) -> Color {
-        let t = (y / h.max(1.0)).clamp(0.0, 1.0);
-        lerp_color(self.top, self.bottom, t)
+impl Metrics {
+    pub fn from_settings(s: &crate::settings::Settings) -> Metrics {
+        use crate::settings::{Density, SidebarSide};
+        let a = &s.appearance;
+        let (tab_h, tab_gap, url_h) = match a.density {
+            Density::Compact => (28.0, 1.0, 32.0),
+            Density::Normal => (34.0, 2.0, 38.0),
+            Density::Spacious => (40.0, 4.0, 42.0),
+        };
+        Metrics {
+            sidebar_w: a.sidebar_width as f32,
+            right: a.sidebar_side == SidebarSide::Right,
+            gap: GAP,
+            card_radius: a.card_radius as f32,
+            tab_h,
+            tab_gap,
+            url_h,
+            font: a.ui_font_size as f32,
+            show_home: a.show_home_button,
+            show_bookmark: a.show_bookmark_button,
+            show_downloads: a.show_downloads_button,
+        }
+    }
+
+    /// Fonte da interface em escala com o tamanho escolhido (`base` é o
+    /// tamanho pensado para 13 px).
+    pub fn font(&self, base: f32) -> FontSpec {
+        FontSpec::new((base * self.font / 13.0 * 2.0).round() / 2.0)
+    }
+
+    /// O mouse em `x` abre (ou mantém aberta) a barra flutuante do modo
+    /// compacto.
+    pub fn peek_zone(&self, x: f32, w: f32, peeking: bool) -> bool {
+        let reach = if peeking { self.sidebar_w + 12.0 } else { 8.0 };
+        if self.right {
+            x > w - reach
+        } else {
+            x < reach
+        }
     }
 }
 
@@ -59,57 +100,95 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
 }
 
 /// Posições de todos os elementos da interface, em px lógicos.
+#[derive(Clone, Debug)]
 pub struct Geom {
     pub panel: Option<Rect>,
     pub logo: Rect,
     pub back: Rect,
     pub forward: Rect,
     pub reload: Rect,
+    /// Botão "página inicial" (se ligado nas configurações).
+    pub home: Option<Rect>,
     pub compact: Rect,
     pub url: Rect,
     pub bookmark: Rect,
     pub tabs: Vec<Rect>,
     pub new_tab: Rect,
+    /// Botões do rodapé da barra: configurações e downloads.
+    pub settings: Rect,
+    pub downloads: Option<Rect>,
     pub card: Rect,
     pub footer_y: f32,
+    pub m: Metrics,
 }
 
 impl Geom {
-    pub fn new(w: f32, h: f32, tab_count: usize, compact: bool, peek: bool) -> Geom {
+    pub fn new(w: f32, h: f32, tab_count: usize, compact: bool, peek: bool, m: &Metrics) -> Geom {
+        let sw = m.sidebar_w;
+        let gap = m.gap;
         let ox = if compact { 6.0 } else { 0.0 };
-        let left = ox + 10.0;
-        let right = ox + SIDEBAR_W - 8.0;
+        // Faixa da barra (mesmo escondida no modo compacto: a geometria
+        // vale para quando ela aparecer).
+        let bar = if m.right {
+            if compact {
+                Rect::new(w - ox - (sw - 4.0), gap, sw - 4.0, h - 2.0 * gap)
+            } else {
+                Rect::new(w - sw, 0.0, sw, h)
+            }
+        } else if compact {
+            Rect::new(ox, gap, sw - 4.0, h - 2.0 * gap)
+        } else {
+            Rect::new(0.0, 0.0, sw, h)
+        };
+        let (left, right) = if m.right {
+            (bar.x + 8.0, bar.right() - if compact { 6.0 } else { 10.0 })
+        } else {
+            (bar.x + 10.0, bar.right() - if compact { 4.0 } else { 8.0 })
+        };
         let iw = right - left;
         let btn = |i: f32| Rect::new(left + 28.0 + i * 30.0, 10.0, 28.0, 28.0);
-        let url = Rect::new(left, 46.0, iw, 38.0);
-        let bookmark = Rect::new(url.right() - 30.0, url.y + 6.0, 26.0, 26.0);
+        let url = Rect::new(left, 46.0, iw, m.url_h);
+        let bookmark = Rect::new(
+            url.right() - 30.0,
+            url.y + (m.url_h - 26.0) / 2.0,
+            26.0,
+            26.0,
+        );
+        let tabs_top = url.bottom() + 16.0;
+        let step = m.tab_h + m.tab_gap;
         let tabs: Vec<Rect> = (0..tab_count)
-            .map(|i| Rect::new(left, TABS_TOP + i as f32 * (TAB_H + TAB_GAP), iw, TAB_H))
+            .map(|i| Rect::new(left, tabs_top + i as f32 * step, iw, m.tab_h))
             .collect();
-        let new_tab_y = TABS_TOP + tab_count as f32 * (TAB_H + TAB_GAP);
-        let card = if compact {
-            Rect::new(GAP, GAP, w - 2.0 * GAP, h - 2.0 * GAP)
-        } else {
-            Rect::new(SIDEBAR_W, GAP, w - SIDEBAR_W - GAP, h - 2.0 * GAP)
+        let new_tab_y = tabs_top + tab_count as f32 * step;
+        let card = match (compact, m.right) {
+            (true, _) => Rect::new(gap, gap, w - 2.0 * gap, h - 2.0 * gap),
+            (false, false) => Rect::new(sw, gap, w - sw - gap, h - 2.0 * gap),
+            (false, true) => Rect::new(gap, gap, w - sw - gap, h - 2.0 * gap),
         };
         let panel = match (compact, peek) {
-            (false, _) => Some(Rect::new(0.0, 0.0, SIDEBAR_W, h)),
-            (true, true) => Some(Rect::new(ox, GAP, SIDEBAR_W - 4.0, h - 2.0 * GAP)),
+            (false, _) | (true, true) => Some(bar),
             (true, false) => None,
         };
+        let foot = h - if compact { 66.0 } else { 58.0 };
         Geom {
             panel,
             logo: Rect::new(left + 2.0, 13.0, 22.0, 22.0),
             back: btn(0.0),
             forward: btn(1.0),
             reload: btn(2.0),
+            home: m.show_home.then(|| btn(3.0)),
             compact: Rect::new(right - 28.0, 10.0, 28.0, 28.0),
             url,
             bookmark,
             tabs,
-            new_tab: Rect::new(left, new_tab_y, iw, TAB_H),
+            new_tab: Rect::new(left, new_tab_y, iw, m.tab_h),
+            settings: Rect::new(left, foot, 28.0, 28.0),
+            downloads: m
+                .show_downloads
+                .then(|| Rect::new(left + 30.0, foot, 28.0, 28.0)),
             card: Rect::new(card.x, card.y, card.w.max(1.0), card.h.max(1.0)),
-            footer_y: h - 16.0,
+            footer_y: h - if compact { 24.0 } else { 16.0 },
+            m: *m,
         }
     }
 }
@@ -135,7 +214,14 @@ impl Geom {
             &mut self.url,
             &mut self.bookmark,
             &mut self.new_tab,
+            &mut self.settings,
         ] {
+            m(r);
+        }
+        for r in [self.home.as_mut(), self.downloads.as_mut()]
+            .into_iter()
+            .flatten()
+        {
             m(r);
         }
         for r in &mut self.tabs {

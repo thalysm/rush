@@ -299,6 +299,9 @@ struct Registry {
     custom: Option<PathBuf>,
     /// Caractere que fez abrir uma fonte do sistema (entra no subconjunto).
     hint: Option<char>,
+    /// Família escolhida pelo usuário para uma genérica (`serif`,
+    /// `sans-serif`, `monospace`): índice em `FAMILIES`.
+    generic_override: FxMap<u32, usize>,
 }
 
 pub struct Fonts {
@@ -499,6 +502,12 @@ impl Registry {
     /// Fontes do sistema para um id de família (genérica ou com nome).
     fn system_sources(&mut self, id: u32) -> Vec<u32> {
         if id < 16 {
+            if let Some(&k) = self.generic_override.get(&id) {
+                let v = self.known_sources(k);
+                if !v.is_empty() {
+                    return v;
+                }
+            }
             for k in Self::known_index(system::generic_candidates(id)) {
                 let v = self.known_sources(k);
                 if !v.is_empty() {
@@ -1286,6 +1295,40 @@ impl Registry {
 
 impl Fonts {
     /// Prepara o registro e lê a fonte padrão (as demais sob demanda).
+    /// Troca a família real de uma genérica (`family::SERIF`,
+    /// `SANS_SERIF`, `MONOSPACE`), como nas configurações de fontes do
+    /// navegador. `None` (ou um nome que não é de uma família conhecida e
+    /// instalada) volta ao padrão. Devolve se a troca valeu.
+    pub fn set_generic_family(&self, generic: u32, name: Option<&str>) -> bool {
+        if generic == 0 || generic >= 16 {
+            return false;
+        }
+        let mut reg = self.reg.borrow_mut();
+        let idx = name.and_then(|n| Registry::known_index(&[n]).first().copied());
+        let installed = idx.filter(|&k| !reg.known_sources(k).is_empty());
+        let changed = match installed {
+            Some(k) => reg.generic_override.insert(generic, k) != Some(k),
+            None => reg.generic_override.remove(&generic).is_some(),
+        };
+        if changed {
+            reg.invalidate();
+        }
+        installed.is_some()
+    }
+
+    /// Nomes das famílias conhecidas que estão instaladas (para a escolha
+    /// de fontes nas configurações), em ordem alfabética.
+    pub fn installed_families(&self) -> Vec<String> {
+        let mut reg = self.reg.borrow_mut();
+        let mut out: Vec<String> = (0..system::FAMILIES.len())
+            .filter(|&k| !reg.known_sources(k).is_empty())
+            .map(|k| system::FAMILIES[k].names[0].to_string())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     pub fn system() -> Result<Self, NoFontError> {
         let reg = Registry {
             dirs: system::font_dirs(),
@@ -1800,6 +1843,26 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(ui, Some(family::id("Segoe UI")));
         }
+    }
+
+    #[test]
+    fn generic_family_override_from_settings() {
+        let fonts = Fonts::system().unwrap();
+        let families = fonts.installed_families();
+        if !families.iter().any(|f| f == "Arial") {
+            return;
+        }
+        let first = |fonts: &Fonts, id| {
+            let mut r = fonts.reg.borrow_mut();
+            let v = r.system_sources(id);
+            v.first().map(|&i| r.sources[i as usize].desc.family)
+        };
+        assert!(fonts.set_generic_family(family::SERIF, Some("arial")));
+        assert_eq!(first(&fonts, family::SERIF), Some(family::id("Arial")));
+        // Família desconhecida: volta ao padrão.
+        assert!(!fonts.set_generic_family(family::SERIF, Some("Fonte Que Não Existe")));
+        assert_ne!(first(&fonts, family::SERIF), Some(family::id("Arial")));
+        assert!(!fonts.set_generic_family(family::id("Arial"), Some("Arial")));
     }
 
     #[test]

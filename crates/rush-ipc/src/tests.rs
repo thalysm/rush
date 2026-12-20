@@ -19,6 +19,16 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             js: true,
             reduced_motion: false,
         },
+        ToRenderer::Privileged(r#"{"type":"settings","data":{}}"#.into()),
+        ToRenderer::Prefs(RendererPrefs {
+            js: false,
+            reduced_motion: true,
+            frame_rate: 60,
+            font_serif: "Georgia".into(),
+            font_sans: "Segoe UI".into(),
+            font_mono: "Consolas".into(),
+            min_font_size: 12.0,
+        }),
         ToRenderer::Commit(Commit {
             nav: 3,
             url: "https://exemplo.com/ã".into(),
@@ -363,6 +373,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             version: VERSION,
             pid: 4242,
         },
+        ToBrowser::Privileged(r#"{"op":"set","key":"appearance.theme","value":"light"}"#.into()),
         ToBrowser::Fetch {
             id: 1,
             req: FetchRequest {
@@ -876,4 +887,25 @@ fn favicon_rejects_invalid_dimensions_or_length() {
     }
     .encode();
     assert!(ToBrowser::decode(body(&mismatch)).is_err());
+}
+
+#[test]
+fn prefs_reject_invalid_frame_rate_and_font_size() {
+    let good = ToRenderer::Prefs(RendererPrefs {
+        js: true,
+        frame_rate: 120,
+        ..RendererPrefs::default()
+    });
+    let frame = good.encode();
+    assert_eq!(ToRenderer::decode(body(&frame)).unwrap(), good);
+    let bad = ToRenderer::Prefs(RendererPrefs {
+        frame_rate: 75,
+        ..RendererPrefs::default()
+    });
+    assert!(ToRenderer::decode(body(&bad.encode())).is_err());
+    let bad = ToRenderer::Prefs(RendererPrefs {
+        min_font_size: 500.0,
+        ..RendererPrefs::default()
+    });
+    assert!(ToRenderer::decode(body(&bad.encode())).is_err());
 }

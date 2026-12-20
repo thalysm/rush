@@ -328,6 +328,8 @@ impl Host {
         if let Ok(mut l) = self.shared.lock.lock() {
             *l = Some(final_url);
         }
+        // Documento novo: a ativação do usuário recomeça.
+        crate::policy::clear_activation(self.id);
         self.send(&ToRenderer::StorageData {
             id: 0,
             entries: storage_entries,
@@ -519,6 +521,7 @@ fn spawn_reader(
                     sh.send(&m);
                 });
             }
+            let mut autoplay = crate::policy::AutoplayGate::default();
             loop {
                 let bytes = match read_message(&mut input) {
                     Ok(Some(b)) => b,
@@ -626,6 +629,7 @@ fn spawn_reader(
                         }
                     }
                     ToBrowser::MediaCommand { id, cmd } => {
+                        let cmd = autoplay.filter(shared.id, id, cmd);
                         let sh = Arc::clone(&shared);
                         let l: Arc<dyn rush_engine::ResourceLoader> =
                             Arc::clone(&loader) as Arc<dyn rush_engine::ResourceLoader>;
@@ -638,6 +642,16 @@ fn spawn_reader(
                                 sh.send(&m);
                             }
                         });
+                    }
+                    // Canal das páginas internas: só de um processo travado
+                    // numa delas (about:settings e afins).
+                    ToBrowser::Privileged(_)
+                        if !crate::privileged::allowed(
+                            shared.lock.lock().ok().and_then(|l| l.clone()).as_deref(),
+                        ) =>
+                    {
+                        shared.hostile("canal das páginas internas fora delas");
+                        break;
                     }
                     m => (shared.sink)(shared.id, HostEvent::Msg(m)),
                 }
@@ -974,7 +988,8 @@ fn net_worker() {
             continue;
         }
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
-        let req = police(lock.as_deref(), convert::request_from_ipc(job.req));
+        let req = police(lock.as_deref(), convert::request_from_ipc(job.req))
+            .and_then(crate::policy::content_filter);
         if job.streaming {
             let cancel = Arc::new(AtomicBool::new(false));
             if let Ok(mut st) = shared.streams.lock() {
@@ -1200,6 +1215,15 @@ mod tests {
         assert!(police(Some("file:///C:/a.html"), f).is_ok());
         let x = Request::subresource("https://a.com/x", Destination::Image, None);
         assert!(police(None, x).is_err());
+        // Páginas internas não são subrecursos de ninguém (nem delas mesmas).
+        for lock in [Some("https://a.com/p"), Some("about:settings")] {
+            for u in ["about:settings", "about:welcome", "about:https-only?u=x"] {
+                for d in [Destination::Fetch, Destination::Other, Destination::Script] {
+                    let r = Request::subresource(u, d, None);
+                    assert!(police(lock, r).is_err(), "{u} de {lock:?}");
+                }
+            }
+        }
     }
 
     #[test]

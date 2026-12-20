@@ -25,6 +25,7 @@ mod canvas;
 mod computed;
 mod dom;
 mod eme;
+mod embedder;
 mod geom;
 mod idna;
 mod importmap;

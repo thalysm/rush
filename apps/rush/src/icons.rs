@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 use rush_gfx::{Affine, Color, Rect};
 use rush_paint::{Canvas, Path};
 
-use crate::ui::{lerp_color, Painter, THEME};
+use crate::ui::{lerp_color, Painter};
 
 /// Dourado da estrela de favorito.
 pub const GOLD: Color = Color::hex(0xf5c451);
@@ -61,7 +61,6 @@ static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
 
 /// Liga ou desliga o movimento reduzido em todos os animadores (os que não
 /// passam pela `Hud`, que tem o próprio campo).
-#[allow(dead_code)]
 pub fn set_reduced_motion(on: bool) {
     REDUCED_MOTION.store(on, Ordering::Relaxed);
 }
@@ -865,6 +864,7 @@ fn polar(cx: f32, cy: f32, r: f32, deg: f32) -> (f32, f32) {
 }
 
 /// Pílula de fundo do botão: aparece com o hover e afunda junto ao apertar.
+/// A cor é a tinta do tema (branco no escuro, preto no claro).
 pub fn draw_hover_bg(p: &mut Painter, r: Rect, radius: f32, st: &IconState) {
     let k = (st.hover * 22.0 + st.press.max(0.0) * 16.0).min(40.0);
     if k < 0.5 {
@@ -873,7 +873,10 @@ pub fn draw_hover_bg(p: &mut Painter, r: Rect, radius: f32, st: &IconState) {
     let sc = 1.0 - (1.0 - PRESS_SCALE) * 0.5 * st.press;
     let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
     let rr = Rect::new(cx - r.w * sc / 2.0, cy - r.h * sc / 2.0, r.w * sc, r.h * sc);
-    p.rrect(rr, radius * sc, Color::rgba(255, 255, 255, k.round() as u8));
+    let tint = crate::theme::current().tint;
+    // No claro o preto pesa mais que o branco no escuro: um pouco menos.
+    let k = if tint.r < 128 { k * 0.7 } else { k };
+    p.rrect(rr, radius * sc, Color::rgba(tint.r, tint.g, tint.b, k.round() as u8));
 }
 
 /// Botão completo: pílula de hover em `button` e o glifo (`glyph` px)
@@ -950,7 +953,7 @@ pub fn draw_on(
 
 fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
     let col = pen.color;
-    let accent = THEME.accent.with_alpha(col.a);
+    let accent = crate::theme::current().accent.with_alpha(col.a);
     let burst = st.burst_age;
     let hover_age = st.hover_age;
     match icon {

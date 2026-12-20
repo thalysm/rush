@@ -6,11 +6,13 @@ com identidade própria. Não copia arte, ícones nem marca.
 ## Princípios
 
 1. **O conteúdo é o protagonista.** A página fica num cartão de cantos arredondados
-   (10 px), com 8 px de respiro, sobre um fundo escuro em degradê suave.
-2. **Uma só barra.** Navegação, endereço e abas ficam na barra lateral esquerda
-   (244 px). Não há barra de ferramentas no topo.
+   (10 px por padrão), com 8 px de respiro, sobre um fundo em degradê suave.
+2. **Uma só barra.** Navegação, endereço e abas ficam na barra lateral (244 px e à
+   esquerda por padrão; largura e lado nas configurações). Não há barra de
+   ferramentas no topo. O rodapé da barra tem configurações e downloads.
 3. **Modo compacto** (`Ctrl B` ou o ícone da barra): a barra some e a página ocupa a
-   janela. Ao encostar o mouse na borda esquerda, a barra aparece flutuando sobre a página.
+   janela. Ao encostar o mouse na borda do lado da barra, ela aparece flutuando sobre
+   a página.
 4. **Pouco ruído.** Ícones são traços finos. O botão de fechar a aba só aparece na aba
    ativa ou sob o mouse. O campo de endereço mostra só o domínio até receber foco.
 5. **Status discreto.** O destino de um link aparece numa pílula no canto do cartão. A barra
@@ -27,10 +29,14 @@ com identidade própria. Não copia arte, ícones nem marca.
   download deixa a seta cair e mostra o anel de progresso.
 - Abas entram crescendo e saem encolhendo; o destaque da aba ativa desliza; no modo
   compacto o cartão e a barra deslizam juntos (`apps/rush/src/hud.rs`).
-- Parado, nada pede quadro. Movimento reduzido (`RUSH_REDUCED_MOTION=1`, ou o campo
-  `Hud::reduced_motion`) tira os enfeites; o anel de carregamento continua.
+- Atalhos de teclado (remapeáveis em `about:settings`) afundam o botão equivalente.
+- Parado, nada pede quadro. Movimento reduzido (configurações → Aparência, ou
+  `RUSH_REDUCED_MOTION=1`; vale na hora) tira os enfeites; o anel de carregamento
+  continua.
+- Cores do tema em uso (`apps/rush/src/theme.rs`): a pílula de hover usa a tinta do
+  tema (branco no escuro, preto no claro), então os ícones funcionam nos dois.
 
-## Paleta (tema escuro)
+## Paleta (tema escuro padrão)
 
 | Uso | Cor |
 |---|---|
@@ -42,6 +48,5 @@ com identidade própria. Não copia arte, ícones nem marca.
 
 ## Próximos passos de design
 
-- Tema claro seguindo o sistema.
 - Espaços de trabalho (grupos de abas com cor própria) e abas fixadas no topo.
 - Favicons reais (depende de decodificar imagens).

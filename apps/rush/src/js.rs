@@ -107,6 +107,7 @@ pub fn run_for_shot(
         },
     );
     run_init_hook(&mut web, page);
+    let mut bridge = crate::privileged::ShotBridge::install(&mut web, page);
     let mut skipped = 0.0;
     let mut layouts = 0u32;
     let mut layout_ms = 0.0;
@@ -117,6 +118,9 @@ pub fn run_for_shot(
     let mut navs: Vec<String> = Vec::new();
     loop {
         web.run_tasks(page, Duration::from_millis(250));
+        if let Some(b) = bridge.as_mut() {
+            b.pump(&mut web, page);
+        }
         web.run_timers(page);
         web.run_animation_frame(page);
         for n in web.take_nav_requests() {
@@ -263,6 +267,8 @@ pub struct Pumped {
     pub file_picks: Vec<(u32, String, bool)>,
     /// Comandos de mídia para o processo do navegador.
     pub media_commands: Vec<(u32, MediaCmd)>,
+    /// Mensagens das páginas internas ao navegador (`rushSettings`).
+    pub embedder: Vec<String>,
 }
 
 /// O `WebRuntime` da página do renderer.
@@ -322,6 +328,21 @@ impl PageJs {
         self.web.history_go(page, delta)
     }
 
+    /// Canal das páginas internas (só `about:settings` e afins; ver
+    /// `privileged.rs`). Antes dos scripts da página.
+    pub fn install_embedder(&mut self, page: &mut Page, bootstrap: &str) -> Result<(), String> {
+        self.web.install_embedder_channel(page, bootstrap)
+    }
+
+    pub fn take_embedder(&mut self) -> Vec<String> {
+        self.web.take_embedder_messages()
+    }
+
+    /// Resposta do navegador para a página interna.
+    pub fn dispatch_embedder(&mut self, page: &mut Page, msg: &str) {
+        self.web.dispatch_embedder_message(page, msg);
+    }
+
     /// Roda tarefas, timers e (se `frame`) o quadro de animação, até ~8 ms
     /// de tarefas para a página seguir respondendo. Com `live_boxes`, o
     /// embutidor (`Live`) entrega as caixas depois de cada layout dele
@@ -367,6 +388,7 @@ impl PageJs {
         out.post_messages = web.take_post_messages();
         out.file_picks = web.take_file_picks();
         out.media_commands = web.take_media_commands();
+        out.embedder = web.take_embedder_messages();
         out.url = web.take_url_change();
         if let Some((_, y)) = web.take_scroll_request() {
             self.scroll_y = y;

@@ -149,6 +149,15 @@ impl ResourceLoader for AppLoader {
     }
 
     fn fetch(&self, url: &str) -> Result<Resource, String> {
+        // Configurações, boas-vindas e aviso do modo só HTTPS.
+        if let Some(html) = crate::privileged::page_html(url) {
+            return Ok(Resource {
+                url: url.into(),
+                status: 200,
+                content_type: "text/html; charset=utf-8".into(),
+                body: html.into_bytes(),
+            });
+        }
         let html = match url {
             "about:home" | "about:newtab" => home_html(),
             "about:blank" => "",

@@ -6,12 +6,12 @@ use std::time::Instant;
 
 use rush_core::display_host;
 use rush_gfx::{Color, Rect};
-use winit::keyboard::{Key, NamedKey};
 
 use super::{App, Hit, HOME};
 use crate::hud::{HudInput, TabInfo, TabView, Target};
 use crate::icons::{self, Icon};
-use crate::ui::{Geom, Painter, THEME};
+use crate::shortcuts::Action;
+use crate::ui::{Geom, Painter};
 
 /// Botões da barra de busca: anterior, próximo e fechar.
 pub(super) fn find_bar_buttons(fb: Rect) -> [Rect; 3] {
@@ -52,6 +52,9 @@ impl App {
             Hit::Compact => Target::Compact,
             Hit::Bookmark => Target::Bookmark,
             Hit::NewTab => Target::NewTab,
+            Hit::Home => Target::Home,
+            Hit::Settings => Target::Settings,
+            Hit::Downloads => Target::Downloads,
             Hit::Tab(i) => id(i).map_or(Target::None, Target::Tab),
             Hit::TabClose(i) => id(i).map_or(Target::None, Target::TabClose),
             _ => Target::None,
@@ -94,13 +97,15 @@ impl App {
             sidebar_open: !self.compact,
             peek: self.compact && self.peek,
             geom: &g,
+            downloads: self.download_progress(),
         };
         self.ui_anim.sync(&input, now);
     }
 
-    /// Voltar, avançar, recarregar/parar e o botão da barra lateral.
+    /// Voltar, avançar, recarregar/parar, página inicial (se ligada) e o
+    /// botão da barra lateral.
     pub(super) fn paint_nav_buttons(&self, p: &mut Painter, g: &Geom, now: Instant) {
-        let th = THEME;
+        let th = self.cfg.theme;
         let tab = (!self.tabs.is_empty()).then(|| self.tabs.active());
         let can_back = tab.is_some_and(|t| t.history.can_back());
         let can_fwd = tab.is_some_and(|t| t.history.can_forward());
@@ -133,9 +138,32 @@ impl App {
             &h.reload.state(now),
             now,
         );
+        if let Some(r) = g.home {
+            icons::draw_button(p, Icon::Home, r, 18.0, th.text, &h.home.state(now), now);
+        }
         let st = h.compact.state(now);
         let col = crate::ui::lerp_color(th.dim, th.text, st.hover * 0.7);
         icons::draw_button(p, Icon::Sidebar, g.compact, 18.0, col, &st, now);
+    }
+
+    /// Rodapé da barra: configurações (a engrenagem gira no hover) e
+    /// downloads (a seta cai ao começar e o anel mostra o lote em
+    /// andamento).
+    pub(super) fn paint_footer_buttons(&self, p: &mut Painter, g: &Geom, now: Instant) {
+        let th = self.cfg.theme;
+        let h = &self.ui_anim;
+        let ink = |st: &icons::IconState| crate::ui::lerp_color(th.dim, th.text, st.hover);
+        let st = h.settings.state(now);
+        icons::draw_button(p, Icon::Settings, g.settings, 18.0, ink(&st), &st, now);
+        if let Some(r) = g.downloads {
+            let st = h.downloads.state(now);
+            let col = if st.progress.is_some() {
+                th.text
+            } else {
+                ink(&st)
+            };
+            icons::draw_button(p, Icon::Download, r, 18.0, col, &st, now);
+        }
     }
 
     /// Cadeado (HTTPS) no campo de endereço, em `x`; devolve a largura usada.
@@ -145,7 +173,7 @@ impl App {
             p,
             Icon::Lock,
             Rect::new(x - 1.0, cy - 7.5, 15.0, 15.0),
-            Color::hex(0x6dd5a0).with_alpha(215),
+            self.cfg.theme.secure.with_alpha(215),
             &st,
             now,
         );
@@ -155,7 +183,7 @@ impl App {
     /// Estrela de favorito no campo de endereço.
     pub(super) fn paint_bookmark_star(&self, p: &mut Painter, g: &Geom, now: Instant) {
         let st = self.ui_anim.bookmark.state(now);
-        icons::draw_button(p, Icon::Star, g.bookmark, 17.0, THEME.dim, &st, now);
+        icons::draw_button(p, Icon::Star, g.bookmark, 17.0, self.cfg.theme.dim, &st, now);
     }
 
     /// Lista de abas animada e o botão "Nova aba".
@@ -180,7 +208,7 @@ impl App {
 
     /// Ícones da barra de busca (lupa, anterior, próximo, fechar).
     pub(super) fn paint_find_icons(&self, p: &mut Painter, fb: Rect, now: Instant) {
-        let th = THEME;
+        let th = self.cfg.theme;
         let h = &self.ui_anim;
         icons::draw(
             p,
@@ -248,29 +276,36 @@ impl App {
 }
 
 impl App {
-    /// Atalho de teclado que equivale a um botão da HUD: o botão "afunda"
-    /// rapidamente, como se fosse clicado.
-    pub(super) fn tap_for_shortcut(&mut self, key: &Key, ctrl: bool, alt: bool) {
-        let t = match key {
-            Key::Named(NamedKey::F5) => Target::Reload,
-            Key::Named(NamedKey::BrowserBack) => Target::Back,
-            Key::Named(NamedKey::BrowserForward) => Target::Forward,
-            Key::Named(NamedKey::ArrowLeft) if alt => Target::Back,
-            Key::Named(NamedKey::ArrowRight) if alt => Target::Forward,
-            Key::Character(c) if ctrl && !alt => match c.to_ascii_lowercase().as_str() {
-                "r" => Target::Reload,
-                "d" => Target::Bookmark,
-                "b" => Target::Compact,
-                "t" => Target::NewTab,
-                _ => return,
-            },
+    /// Ação de atalho (tabela remapeável das configurações) que equivale a
+    /// um botão da HUD: o botão "afunda" rapidamente, como se fosse
+    /// clicado. O recarregar ainda dá uma volta.
+    pub(super) fn tap_for_action(&mut self, a: Action) {
+        let t = match a {
+            Action::Back => Target::Back,
+            Action::Forward => Target::Forward,
+            Action::Reload => Target::Reload,
+            Action::Bookmark => Target::Bookmark,
+            Action::ToggleCompact => Target::Compact,
+            Action::NewTab => Target::NewTab,
+            Action::Home => Target::Home,
+            Action::Settings => Target::Settings,
             _ => return,
         };
-        let now = Instant::now();
-        self.ui_anim.tap(t, now);
-        if matches!(key, Key::Named(NamedKey::F5)) {
+        self.tap_target(t);
+        if a == Action::Reload {
             self.ui_anim.trigger_reload_spin();
         }
+    }
+
+    /// Aperto curto num botão da HUD (atalhos e teclas de mídia).
+    pub(super) fn tap_target(&mut self, t: Target) {
+        self.ui_anim.tap(t, Instant::now());
         self.request_frame();
+    }
+
+    /// Lote de downloads em andamento: fração concluída (`None`: nenhum).
+    pub(super) fn download_progress(&self) -> Option<f32> {
+        let (done, total) = self.downloads_batch;
+        (done < total).then(|| done as f32 / total.max(1) as f32)
     }
 }
