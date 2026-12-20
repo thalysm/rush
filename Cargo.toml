@@ -28,6 +28,7 @@ rush-webapi = { path = "crates/rush-webapi" }
 rush-canvas = { path = "crates/rush-canvas" }
 rush-media = { path = "crates/rush-media" }
 rush-wasm = { path = "crates/rush-wasm" }
+rush-webgl = { path = "crates/rush-webgl" }
 # Adaptadores de plataforma
 rush-net = { path = "crates/rush-net" }
 rush-text = { path = "crates/rush-text" }
@@ -118,6 +119,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.rush-svg]
+opt-level = 3
+
+[profile.dev.package.rush-webgl]
 opt-level = 3
 
 [profile.release]

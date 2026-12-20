@@ -21,6 +21,7 @@ rush-canvas.workspace = true
 rush-media.workspace = true
 rush-ipc.workspace = true
 rush-wasm.workspace = true
+rush-webgl.workspace = true
 
 [dev-dependencies]
 rush-cdm.workspace = true

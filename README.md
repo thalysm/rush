@@ -41,6 +41,7 @@ mas ainda erra em muitas páginas e não está pronto para uso diário.
 | Layout: bloco, inline, tabelas, flexbox, grid (com áreas nomeadas), `position` | próprio (`rush-layout`) |
 | Rasterização por CPU: texto, gradientes, sombras, `filter`, máscaras, `transform` | próprio (`rush-paint`) |
 | SVG e Canvas 2D | próprio (`rush-svg`, `rush-canvas`) |
+| WebGL 1 e 2 | próprio, por CPU (`rush-webgl`, [ADR 0013](docs/adr/0013-webgl.md)) |
 | Fontes web (WOFF/WOFF2 com inflate e Brotli), fontes variáveis, moldagem de texto | próprio (`rush-font`) |
 | Unicode: bidi (UAX #9), quebra de linha (UAX #14), grafemas (UAX #29) | próprio (`rush-unicode`) |
 | JavaScript: parser, bytecode, VM, coletor de lixo, módulos ES, realms | próprio (`rush-js`) |
@@ -149,6 +150,7 @@ crates/
   rush-paint       rasterizador por CPU
   rush-svg         SVG
   rush-canvas      Canvas 2D
+  rush-webgl       WebGL 1 e 2 (compilador GLSL ES e rasterizador por CPU)
   rush-font        fontes web, fontes variáveis, moldagem de texto
   rush-unicode     bidi, quebra de linha, grafemas
   rush-js          motor JavaScript
@@ -173,6 +175,8 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 - Muitos sites ainda aparecem com diferenças em relação ao Chrome e ao Firefox.
 - Sem GPU: a pintura é por CPU, de propósito
   ([ADR 0006](docs/adr/0006-renderizacao-por-cpu.md)).
+- WebGL roda na CPU: cenas leves vão bem, PBR e jogos em tela cheia ficam
+  abaixo de 60 fps; sem MSAA nem texturas comprimidas por enquanto.
 - `Intl` cobre só alguns idiomas (en-US e pt-BR); `Intl.Segmenter` ainda não existe.
 - Sem extensões e sem sincronização de contas.
 - DRM: EME com Clear Key e, no Windows, PlayReady (SL2000/SL3000) pelo

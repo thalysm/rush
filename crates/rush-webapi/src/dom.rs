@@ -392,7 +392,11 @@ fn queue_img_load(s: &mut State, id: NodeId) {
     let has_src = s.doc.element(id).is_some_and(|e| {
         e.attr("src").is_some_and(|v| !v.is_empty()) || e.attr("srcset").is_some()
     });
-    if has_src {
+    // Já há um `load` pendente (ex.: `src` posto antes de inserir): um só.
+    let pending = s.tasks.iter().any(
+        |t| matches!(t, Task::Event { target: Target::Node(n), kind: "load", .. } if *n == id),
+    );
+    if has_src && !pending {
         s.tasks.push_back(Task::Event {
             target: Target::Node(id),
             kind: "load",
@@ -473,6 +477,10 @@ pub(crate) fn remove_attr(rt: &mut Runtime, id: NodeId, name: &str) {
 
 fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: bool) {
     if !connected {
+        // Imagens carregam mesmo fora do documento (`new Image()`).
+        if tag == "img" && matches!(name, "src" | "srcset") {
+            with(|s| queue_img_load(s, id));
+        }
         return;
     }
     match (tag, name) {
@@ -3497,6 +3505,12 @@ fn get_complete(_: &mut Runtime, _: Value, _: &[Value]) -> R {
 fn img_natural(rt: &mut Runtime, this: Value, attr: &str) -> R {
     let id = this_node(rt, this)?;
     let n = with(|s| {
+        let has_attr = s.doc.element(id).is_some_and(|e| e.attr(attr).is_some());
+        if !has_attr {
+            if let Some((w, h)) = crate::webgl::natural_size(s, id) {
+                return if attr == "width" { w as f64 } else { h as f64 };
+            }
+        }
         s.doc
             .element(id)
             .and_then(|e| e.attr(attr))
