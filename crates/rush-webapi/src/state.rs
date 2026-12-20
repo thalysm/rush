@@ -543,6 +543,8 @@ pub(crate) struct State {
     pub canvas_patterns: HashMap<u32, rush_canvas::Pattern>,
     pub next_canvas_obj: u32,
     pub canvas_dirty: bool,
+    /// Contextos WebGL (vazio até a página pedir um).
+    pub(crate) webgl: crate::webgl::GlState,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
     pub next_worker: u32,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -683,6 +685,7 @@ impl State {
             last_click: None,
             rendered_epoch: u64::MAX,
             canvases: HashMap::new(),
+            webgl: Default::default(),
             canvas_paths: HashMap::new(),
             canvas_gradients: HashMap::new(),
             canvas_patterns: HashMap::new(),

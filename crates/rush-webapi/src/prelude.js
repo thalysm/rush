@@ -3301,6 +3301,7 @@
     computedStyleMap: function () { return { get: function () { return null; } }; }
   });
   // @dom:canvas@
+  // @dom:webgl@
   function canvasDim(el, attr, defVal) {
     var v = el.getAttribute(attr);
     if (v === null) return defVal;
@@ -3324,8 +3325,10 @@
     N.canvasResize(N.nodeId(this), canvasDim(this, 'width', 300), h);
   });
   methods(G.HTMLCanvasElement.prototype, {
-    getContext: function (kind) {
-      if (String(kind || '').toLowerCase() !== '2d') return null;
+    getContext: function (kind, attrs) {
+      var k = String(kind);
+      if (k === 'webgl' || k === 'experimental-webgl' || k === 'webgl2') return this.__ctx2d ? null : webglContext(this, k, attrs);
+      if (String(kind || '').toLowerCase() !== '2d' || this.__ctxgl) return null;
       if (!this.__ctx2d) {
         N.canvasInit(N.nodeId(this));
         def(this, '__ctx2d', new CanvasRenderingContext2D(this));

@@ -106,6 +106,7 @@ pub fn run_for_shot(
             ..Options::default()
         },
     );
+    web.set_image_decoder(Arc::new(rush_image::Decoder));
     run_init_hook(&mut web, page);
     let mut skipped = 0.0;
     let mut layouts = 0u32;
@@ -297,6 +298,7 @@ impl PageJs {
             },
         );
         web.set_waker(waker);
+        web.set_image_decoder(Arc::new(rush_image::Decoder));
         run_init_hook(&mut web, page);
         PageJs {
             web,

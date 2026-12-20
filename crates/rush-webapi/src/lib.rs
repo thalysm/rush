@@ -37,6 +37,7 @@ mod state;
 mod style_decl;
 pub mod subtle;
 pub mod url;
+mod webgl;
 mod window;
 mod worker;
 mod wrap;
@@ -65,6 +66,7 @@ const STREAMS: &str = include_str!("streams.js");
 const SOCKETS: &str = include_str!("sockets.js");
 const CANVAS: &str = include_str!("canvas.js");
 const XPATH: &str = include_str!("xpath.js");
+const WEBGL: &str = include_str!("webgl.js");
 
 /// O prelÃºdio completo (com Streams/Blob e EventSource/WebSocket colados
 /// nas marcas `@rede:...@`), montado uma vez.
@@ -72,7 +74,12 @@ fn prelude_source() -> &'static str {
     static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SRC.get_or_init(|| {
         let mut out = String::with_capacity(
-            PRELUDE.len() + STREAMS.len() + SOCKETS.len() + CANVAS.len() + XPATH.len(),
+            PRELUDE.len()
+                + STREAMS.len()
+                + SOCKETS.len()
+                + CANVAS.len()
+                + XPATH.len()
+                + WEBGL.len(),
         );
         for line in PRELUDE.split_inclusive('\n') {
             if line.trim_start().starts_with("// @rede:fluxos@") {
@@ -81,6 +88,8 @@ fn prelude_source() -> &'static str {
                 out.push_str(SOCKETS);
             } else if line.trim_start().starts_with("// @dom:canvas@") {
                 out.push_str(CANVAS);
+            } else if line.trim_start().starts_with("// @dom:webgl@") {
+                out.push_str(WEBGL);
             } else if line.trim_start().starts_with("// @dom:xpath@") {
                 out.push_str(XPATH);
             } else {
@@ -228,6 +237,7 @@ impl WebRuntime {
             .expect("WebRuntime: estado ausente (entrada aninhada?)");
         std::mem::swap(&mut s.doc, &mut page.doc);
         std::mem::swap(&mut s.sheets, &mut page.sheets);
+        webgl::enter(&mut s, &page.images);
         state::install(s);
     }
 
@@ -235,6 +245,7 @@ impl WebRuntime {
         let mut s = state::uninstall();
         sheets::ensure(&mut s);
         crate::canvas::sync_to_page(&mut s, &mut page.images);
+        webgl::sync_to_page(&mut s, &mut page.images);
         // Sincroniza `<iframe srcdoc>` novos/editados para `page.frames`.
         let mut iframes: Vec<(NodeId, String)> = s.iframe_pending.drain().collect();
         for n in s.doc.descendants(NodeId::ROOT) {
@@ -286,6 +297,12 @@ impl WebRuntime {
 
     fn st_mut(&mut self) -> &mut State {
         self.state.as_mut().expect("WebRuntime: estado ausente")
+    }
+
+    /// Decodificador de imagens para as texturas WebGL (`texImage2D` com
+    /// `<img>`): o núcleo não decodifica (ADR 0002), o embutidor fornece.
+    pub fn set_image_decoder(&mut self, d: Arc<dyn rush_engine::ImageDecoder>) {
+        self.st_mut().webgl.decoder = Some(d);
     }
 
     /// FunÃ§Ã£o chamada (de qualquer thread) quando chega resposta da rede.
@@ -2184,6 +2201,7 @@ fn collect_detached(rt: &mut Runtime) {
                 s.cssom_text.remove(id);
                 s.started_scripts.remove(id);
                 s.canvases.remove(id);
+                webgl::forget(s, *id);
             }
             s.initial_styles.retain(|n| !ids.contains(n));
             freed += ids.len();
