@@ -844,6 +844,88 @@ pub(crate) struct BufData {
     pub(crate) detached: bool,
     pub(crate) shared: bool,
     pub(crate) max_len: Option<usize>,
+    /// Memória de fora do heap (a memória linear do WebAssembly): os bytes
+    /// moram em `ext` e `data` fica vazio.
+    pub(crate) ext: Option<Box<ExtBuf>>,
+}
+
+/// Bytes externos de um `ArrayBuffer`, com o tamanho visto na criação. Se
+/// o dono mudar o tamanho (`memory.grow`), o buffer passa a se comportar
+/// como desligado, como manda a API JS do WebAssembly.
+pub(crate) struct ExtBuf {
+    pub(crate) mem: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    pub(crate) len: usize,
+}
+
+impl BufData {
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached
+            || self
+                .ext
+                .as_ref()
+                .is_some_and(|e| e.mem.try_borrow().is_ok_and(|m| m.len() != e.len))
+    }
+
+    /// Tamanho em bytes (0 se desligado).
+    pub(crate) fn byte_len(&self) -> usize {
+        if self.is_detached() {
+            0
+        } else if let Some(e) = &self.ext {
+            e.len
+        } else {
+            self.data.len()
+        }
+    }
+
+    /// Copia `out.len()` bytes a partir de `at` (falso fora dos limites).
+    pub(crate) fn read(&self, at: usize, out: &mut [u8]) -> bool {
+        let end = at + out.len();
+        if end > self.byte_len() {
+            return false;
+        }
+        match &self.ext {
+            Some(e) => match e.mem.try_borrow() {
+                Ok(m) => {
+                    out.copy_from_slice(&m[at..end]);
+                    true
+                }
+                Err(_) => false,
+            },
+            None => {
+                out.copy_from_slice(&self.data[at..end]);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn write(&mut self, at: usize, src: &[u8]) -> bool {
+        let end = at + src.len();
+        if end > self.byte_len() {
+            return false;
+        }
+        match &self.ext {
+            Some(e) => match e.mem.try_borrow_mut() {
+                Ok(mut m) => {
+                    m[at..end].copy_from_slice(src);
+                    true
+                }
+                Err(_) => false,
+            },
+            None => {
+                self.data[at..end].copy_from_slice(src);
+                true
+            }
+        }
+    }
+
+    /// Cópia de `[a, b)`.
+    pub(crate) fn copy_range(&self, a: usize, b: usize) -> Option<Vec<u8>> {
+        if a > b {
+            return None;
+        }
+        let mut v = vec![0u8; b - a];
+        self.read(a, &mut v).then_some(v)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

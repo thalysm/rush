@@ -326,7 +326,13 @@ impl Runtime {
             Some(s) => s.to_string(),
             None => return Err(self.type_error(&format!("Module '{url}' not loaded"))),
         };
-        let prog = match crate::parser::parse_module(&src) {
+        let t0 = std::time::Instant::now();
+        let prog = crate::parser::parse_module(&src);
+        crate::perf::update(|p| {
+            p.parse_us += crate::perf::us(t0);
+            p.parse_bytes += src.len() as u64;
+        });
+        let prog = match prog {
             Ok(p) => p,
             Err(e) => {
                 let msg = format!("{} ({}:{}:{})", e.msg, url, e.line, e.col);
@@ -339,7 +345,10 @@ impl Runtime {
         ));
         let id = self.modules.list.len() as u32;
         script.module_id.set(id);
-        let code = match crate::compiler::compile_program(&mut self.heap, &prog, script.clone()) {
+        let t0 = std::time::Instant::now();
+        let compiled = crate::compiler::compile_program(&mut self.heap, &prog, script.clone());
+        crate::perf::update(|p| p.compile_us += crate::perf::us(t0));
+        let code = match compiled {
             Ok(c) => c,
             Err(e) => {
                 let (l, c) = script.line_col(e.pos);

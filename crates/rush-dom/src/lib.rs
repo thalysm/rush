@@ -8,7 +8,9 @@
 //!
 //! O DOM é mutável (scripts): inserir antes, destacar, trocar, atributos e
 //! texto. Cada mutação avança a [`Document::epoch`], que o motor compara para
-//! saber se precisa recalcular estilo e layout.
+//! saber se precisa recalcular estilo e layout, e entra num diário curto
+//! ([`Document::changes_since`]) que diz *onde* foi: quem guarda estilos
+//! recalcula só os nós tocados.
 //!
 //! Nós removidos continuam na arena (destacados), porque o JS pode guardar
 //! referências e reinseri-los. Quem embute o documento chama
@@ -67,8 +69,32 @@ impl ElementData {
         self.attr("class").unwrap_or("").split_ascii_whitespace()
     }
 
+    /// Mesmo resultado que procurar `class` em [`ElementData::classes`], num
+    /// laço direto sobre os bytes que compara o tamanho antes do texto: com
+    /// as listas longas do Tailwind (dezenas de classes) e milhares de
+    /// seletores, o iterador de `split` pesava no recálculo de estilo.
     pub fn has_class(&self, class: &str) -> bool {
-        self.classes().any(|c| c == class)
+        let Some(list) = self.attr("class") else {
+            return false;
+        };
+        let (b, want) = (list.as_bytes(), class.as_bytes());
+        if want.is_empty() {
+            return false;
+        }
+        let mut i = 0;
+        while i < b.len() {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let s = i;
+            while i < b.len() && !b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i - s == want.len() && b[s] == want[0] && &b[s..i] == want {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -103,7 +129,28 @@ pub struct Document {
     epoch: u64,
     /// Shadow roots anexados por host (`Element -> DocumentFragment`).
     shadows: std::collections::HashMap<NodeId, NodeId>,
+    /// Diário das últimas mudanças (ver [`Document::changes_since`]).
+    journal: Vec<Change>,
+    /// Entradas do diário já descartadas (posição da primeira guardada).
+    journal_base: u64,
+    /// Identidade do documento (as posições do diário só valem nele).
+    serial: u64,
 }
+
+/// Uma mudança do diário do documento.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Atributo de um elemento; `style` = só o atributo `style` (não muda
+    /// quais seletores casam).
+    Attr { node: NodeId, style: bool },
+    /// Filhos ou texto de `node` mudaram.
+    Subtree(NodeId),
+    /// Mudança sem nó conhecido ([`Document::touch`]): tudo pode ter mudado.
+    Full,
+}
+
+/// Entradas guardadas no diário; as mais velhas são descartadas em blocos.
+const JOURNAL_MAX: usize = 4096;
 
 impl Node {
     fn new(data: NodeData) -> Node {
@@ -132,6 +179,12 @@ impl Document {
             free: Vec::new(),
             epoch: 0,
             shadows: std::collections::HashMap::new(),
+            journal: Vec::new(),
+            journal_base: 0,
+            serial: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         }
     }
 
@@ -166,6 +219,36 @@ impl Document {
     #[inline]
     pub fn touch(&mut self) {
         self.epoch += 1;
+        self.log(Change::Full);
+    }
+
+    /// Identidade deste documento: posições do diário de outro não valem.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// Posição atual do diário (para [`Document::changes_since`]).
+    pub fn journal_pos(&self) -> u64 {
+        self.journal_base + self.journal.len() as u64
+    }
+
+    /// Mudanças desde a posição `pos` do diário; `None` se algumas já foram
+    /// descartadas (quem pergunta recalcula tudo).
+    pub fn changes_since(&self, pos: u64) -> Option<&[Change]> {
+        let i = pos.checked_sub(self.journal_base)? as usize;
+        self.journal.get(i..)
+    }
+
+    fn log(&mut self, c: Change) {
+        if self.journal.last() == Some(&c) {
+            return;
+        }
+        if self.journal.len() >= JOURNAL_MAX {
+            let drop = JOURNAL_MAX / 2;
+            self.journal.drain(..drop);
+            self.journal_base += drop as u64;
+        }
+        self.journal.push(c);
     }
 
     /// Memória aproximada da arena, em bytes.
@@ -210,6 +293,10 @@ impl Document {
     /// Acesso mutável a um elemento (conta como mutação).
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut ElementData> {
         self.epoch += 1;
+        self.log(Change::Attr {
+            node: id,
+            style: false,
+        });
         match &mut self.nodes[id.index()].data {
             NodeData::Element(e) => Some(e),
             _ => None,
@@ -248,6 +335,7 @@ impl Document {
     /// Liga `child` (sem pai) a `parent`, antes de `before` (ou no fim).
     fn link(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
         self.epoch += 1;
+        self.log(Change::Subtree(parent));
         let prev = match before {
             Some(b) => self.nodes[b.index()].prev_sibling,
             None => self.nodes[parent.index()].last_child,
@@ -277,6 +365,7 @@ impl Document {
             if let NodeData::Text(t) = &mut self.nodes[last.index()].data {
                 t.push_str(text);
                 self.epoch += 1;
+                self.log(Change::Subtree(parent));
                 return;
             }
         }
@@ -303,6 +392,7 @@ impl Document {
             return;
         };
         self.epoch += 1;
+        self.log(Change::Subtree(parent));
         let (prev, next) = {
             let n = &self.nodes[id.index()];
             (n.prev_sibling, n.next_sibling)
@@ -369,6 +459,7 @@ impl Document {
     pub fn set_shadow_root(&mut self, host: NodeId, root: NodeId) {
         self.shadows.insert(host, root);
         self.epoch += 1;
+        self.log(Change::Subtree(host));
     }
 
     pub fn has_shadows(&self) -> bool {
@@ -444,6 +535,10 @@ impl Document {
             }),
         }
         self.epoch += 1;
+        self.log(Change::Attr {
+            node: id,
+            style: name.eq_ignore_ascii_case("style"),
+        });
     }
 
     /// Remove um atributo; devolve se existia.
@@ -456,6 +551,10 @@ impl Document {
         };
         e.attrs.remove(i);
         self.epoch += 1;
+        self.log(Change::Attr {
+            node: id,
+            style: name.eq_ignore_ascii_case("style"),
+        });
         true
     }
 
@@ -467,6 +566,9 @@ impl Document {
                     t.clear();
                     t.push_str(text);
                     self.epoch += 1;
+                    if let Some(p) = self.nodes[id.index()].parent {
+                        self.log(Change::Subtree(p));
+                    }
                 }
             }
             NodeData::Comment(c) => *c = text.into(),
@@ -638,6 +740,58 @@ impl Iterator for Descendants<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_records_where() {
+        let mut d = Document::new();
+        let body = d.create_element("body");
+        d.append(NodeId::ROOT, body);
+        let pos = d.journal_pos();
+        let p = d.create_element("p");
+        d.append(body, p);
+        d.set_attr(p, "class", "x");
+        d.set_attr(p, "style", "color: red");
+        d.append_text(p, "oi");
+        assert_eq!(
+            d.changes_since(pos).unwrap(),
+            &[
+                Change::Subtree(body),
+                Change::Attr {
+                    node: p,
+                    style: false
+                },
+                Change::Attr {
+                    node: p,
+                    style: true
+                },
+                Change::Subtree(p),
+            ]
+        );
+        // Repetições seguidas viram uma entrada; alternando, o diário enche.
+        for i in 0..JOURNAL_MAX {
+            let n = if i % 2 == 0 { p } else { body };
+            d.set_attr(n, "data-i", &i.to_string());
+        }
+        assert!(d.changes_since(pos).is_none(), "descartado: tudo");
+        assert_eq!(d.changes_since(d.journal_pos()).unwrap(), &[]);
+    }
+
+    #[test]
+    fn has_class_matches_whole_tokens() {
+        let mut el = ElementData::new("div");
+        el.attrs.push(Attr {
+            name: "class".into(),
+            value: "flex  md:flex-col\tgap-2 hover:bg-x é-ç".into(),
+        });
+        for c in ["flex", "md:flex-col", "gap-2", "hover:bg-x", "é-ç"] {
+            assert!(el.has_class(c), "{c}");
+            assert_eq!(el.has_class(c), el.classes().any(|x| x == c));
+        }
+        for c in ["fle", "flex-col", "gap", "bg-x", "", "flex gap-2", "ç"] {
+            assert!(!el.has_class(c), "{c}");
+        }
+        assert!(!ElementData::new("p").has_class("flex"));
+    }
 
     #[test]
     fn build_and_traverse() {

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use rush_core::motion::{SCROLL_MS, SCROLL_PAGE_MS};
 use rush_core::{FrameClock, SmoothScroll};
+use rush_engine::Change;
 use rush_engine::{
     BodySink, Destination, FetchedImage, ImageStore, Live, Page, Request, Resource, ResourceLoader,
     Response, SocketEvent, SocketHandle, SocketRequest, TextPos, TextRun, Update, WebFont,
@@ -483,6 +484,9 @@ struct PageState {
     dom_dirty: bool,
     /// Mutações granulares acumuladas para invalidação incremental.
     dom_mutations: Vec<DomMutation>,
+    /// Posição do diário do documento já passada ao `live` (ver
+    /// `apply_dom_changes`).
+    journal_pos: u64,
     /// O JS pode ter inserido novas imagens.
     images_dirty: bool,
     /// Chaves de imagem já pedidas ao carregador (iniciais e dinâmicas).
@@ -515,6 +519,13 @@ struct PageState {
     sel_drag_origin: (f32, f32),
     sel_moved: bool,
     sel_last_click: Option<(Instant, f32, f32)>,
+}
+
+/// Mudanças do documento ainda não passadas ao `live`; `None` se o diário
+/// já as descartou ou se alguma não diz onde foi (`Document::touch`).
+fn journal_changes(p: &PageState) -> Option<&[Change]> {
+    let ch = p.page.doc.changes_since(p.journal_pos)?;
+    (!ch.iter().any(|c| matches!(c, Change::Full))).then_some(ch)
 }
 
 struct CaptureReq {
@@ -591,6 +602,8 @@ struct Renderer {
     preloaded_storage: Option<Vec<(String, String)>>,
     /// Último clique ou tecla da pessoa (ativação para `window.open`).
     last_gesture: Option<Instant>,
+    /// Linha do tempo e custos da navegação atual (`perf.rs`).
+    perf: crate::perf::NavPerf,
 }
 
 struct Profile {
@@ -706,6 +719,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         has_opener: false,
         preloaded_storage: None,
         last_gesture: None,
+        perf: Default::default(),
     };
     r.main_loop(rx);
 }
@@ -916,8 +930,10 @@ impl Renderer {
             if self.scrolling() {
                 self.maybe_frame();
             }
+            let t_js = Instant::now();
             self.pump_js();
             let t1 = Instant::now();
+            self.perf.js(t1 - t_js);
             if !self.scrolling() {
                 if let Some(p) = self.page.as_mut() {
                     if std::mem::take(&mut p.pending_image_invalidate) {
@@ -957,7 +973,26 @@ impl Renderer {
                 }
             }
             self.maybe_capture();
+            self.observe_idle();
         }
+    }
+
+    /// Marca quando a página fica ociosa (`perf.rs`).
+    fn observe_idle(&mut self) {
+        let quiet = self.loaded_nav == self.nav
+            && self.page.as_ref().is_some_and(|p| {
+                p.pending_images == 0
+                    && !p.dom_dirty
+                    && p.js.as_ref().map_or(true, PageJs::quiet)
+                    && p.live.is_some()
+            })
+            && !(self.visible && self.dirty());
+        let live = self
+            .page
+            .as_ref()
+            .and_then(|p| p.live.as_ref())
+            .map(|l| l.stats);
+        self.perf.observe(quiet, live.as_ref());
     }
 
     /// Quanto dormir até o próximo trabalho com hora marcada.
@@ -994,6 +1029,9 @@ impl Renderer {
         }
         if let Some(c) = &self.capture {
             sooner(c.deadline.min(now_i + Duration::from_millis(50)));
+        }
+        if let Some(t) = self.perf.wake() {
+            sooner(t);
         }
         until.saturating_duration_since(now_i)
     }
@@ -1050,6 +1088,7 @@ impl Renderer {
             Event::LoadDone { nav } => {
                 if nav == self.nav {
                     self.loaded_nav = nav;
+                    self.perf.loaded();
                     self.out.send(&ToBrowser::Loaded { nav });
                 }
             }
@@ -1392,6 +1431,7 @@ impl Renderer {
             return;
         }
         self.nav = c.nav;
+        self.perf.reset();
         let mut media_cmds = Vec::new();
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
@@ -1565,6 +1605,7 @@ impl Renderer {
             font_owner,
             dom_dirty: false,
             dom_mutations: Vec::new(),
+            journal_pos: 0,
             images_dirty: has_js,
             requested_images,
             pending_images: 0,
@@ -1608,11 +1649,11 @@ impl Renderer {
         if !p.dom_dirty || p.live.is_none() || !self.visible {
             return None;
         }
-        let granular = !p.dom_mutations.is_empty()
+        let granular = journal_changes(p).is_some_and(|c| !c.is_empty())
             && !p
                 .dom_mutations
                 .iter()
-                .any(|m| matches!(m, DomMutation::Full | DomMutation::StyleSheets));
+                .any(|m| matches!(m, DomMutation::StyleSheets));
         let mut gap = if granular {
             Duration::from_millis(16)
         } else {
@@ -1638,26 +1679,33 @@ impl Renderer {
         }
         if p.live.is_none() || due.is_some_and(|t| Instant::now() >= t) {
             let mutations = std::mem::take(&mut p.dom_mutations);
+            // O diário do documento diz onde ele mudou (até 4096 mudanças,
+            // inclusive as feitas fora do JS); a lista do runtime desiste
+            // em 64 e virava uma cascata inteira a cada troca de slide de
+            // um carrossel React. Dela só vale a troca de folhas de estilo.
+            let changes = journal_changes(p).map(<[Change]>::to_vec);
+            p.journal_pos = p.page.doc.journal_pos();
             if let Some(l) = p.live.as_mut() {
-                if mutations.is_empty() {
-                    l.invalidate_dom();
-                } else {
-                    for m in mutations {
-                        match m {
-                            DomMutation::Attr { node, name } => {
-                                l.invalidate_attr(&p.page, node, &name);
-                            }
-                            DomMutation::Subtree(node) => {
-                                l.invalidate_subtree(&p.page, node);
-                            }
-                            DomMutation::StyleSheets => {
-                                l.invalidate_style_sheets();
-                            }
-                            DomMutation::Full => {
-                                l.invalidate_dom();
+                match changes {
+                    Some(ch) if !ch.is_empty() || !mutations.is_empty() => {
+                        for c in ch {
+                            match c {
+                                Change::Attr { node, style } => {
+                                    let name = if style { "style" } else { "class" };
+                                    l.invalidate_attr(&p.page, node, name);
+                                }
+                                Change::Subtree(node) => l.invalidate_subtree(&p.page, node),
+                                Change::Full => {}
                             }
                         }
+                        if mutations
+                            .iter()
+                            .any(|m| matches!(m, DomMutation::StyleSheets))
+                        {
+                            l.invalidate_style_sheets();
+                        }
                     }
+                    _ => l.invalidate_dom(),
                 }
             }
             p.dom_dirty = false;
@@ -1673,8 +1721,16 @@ impl Renderer {
             return;
         }
         // Espera o próximo layout para reaproveitar os estilos de `live`, a menos
-        // que não haja quadro ativo (captura ou aba em segundo plano).
+        // que não haja quadro ativo (captura).
         if p.dom_dirty && can_frame && !capturing {
+            return;
+        }
+        // Sem `live` (aba em segundo plano, que solta o layout, ou antes do
+        // primeiro quadro), os estilos sairiam de uma cascata inteira só
+        // para achar imagens novas: centenas de ms numa página grande a
+        // cada rodada do JS. As imagens esperam a aba voltar à frente (lá
+        // elas seriam soltas de qualquer jeito); `images_dirty` fica.
+        if p.live.is_none() && !capturing {
             return;
         }
         p.images_dirty = false;
@@ -1900,6 +1956,12 @@ impl Renderer {
                 MediaCmd::MseEnd(b) => MediaCommandKind::MseEnd(b),
                 MediaCmd::SetPlaybackRate(r) => MediaCommandKind::SetPlaybackRate(r),
                 MediaCmd::SetMediaKeys(k) => MediaCommandKind::SetMediaKeys(k),
+                // Caminho protegido: conferido contra os tetos do IPC (fora
+                // deles, não vai).
+                other => match other.into_protected_ipc() {
+                    Some(c) => c,
+                    None => continue,
+                },
             };
             self.out.send(&ToBrowser::MediaCommand { id, cmd: ipc_cmd });
         }
@@ -2535,6 +2597,7 @@ impl Renderer {
                 fresh = true;
             }
             None => {
+                p.journal_pos = p.page.doc.journal_pos();
                 p.live = Some(Live::new_with_boxes(
                     &p.page,
                     vw,
@@ -2731,6 +2794,7 @@ impl Renderer {
             &damage,
             &self.fonts,
         );
+        self.perf.frame(t_ras.elapsed());
         if crate::vstats::on() && self.vstat_pending {
             VS_RASTER_US.add(t_ras.elapsed().as_micros() as u64);
             VS_FULL.add(self.full as u64);
@@ -2981,6 +3045,12 @@ impl Renderer {
             tree.items.len(),
             tree.height
         );
+        // Custos até ficar ociosa (ou até o prazo) e até agora.
+        let now_report = self.perf.report(p.live.as_ref().map(|l| &l.stats));
+        report.push('\n');
+        report.push_str(self.perf.snapshot().unwrap_or(&now_report));
+        report.push_str("\n  até a captura:");
+        report.push_str(now_report.trim_start().trim_start_matches("desempenho:"));
         if let Some(js) = p.js.as_mut() {
             report.push('\n');
             report.push_str(&js.report(&mut p.page));
@@ -3466,6 +3536,7 @@ mod tests {
             has_opener: false,
             preloaded_storage: None,
             last_gesture: None,
+            perf: Default::default(),
         };
         let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
         let js = if with_js {
@@ -3494,6 +3565,7 @@ mod tests {
             font_owner: 0,
             dom_dirty: false,
             dom_mutations: Vec::new(),
+            journal_pos: 0,
             images_dirty: false,
             requested_images: HashSet::new(),
             pending_images: 0,

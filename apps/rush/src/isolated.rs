@@ -149,6 +149,10 @@ pub fn shot(args: &[String]) -> Result<String, String> {
     let explicit_ms = args.iter().any(|a| a == "--js-ms");
     let js = crate::js::ShotOptions::take(&mut args);
     let (args, _) = split_flag(&args, "--at-ms");
+    // `--idle-ms N`: mede a CPU do renderer parado por N ms (em primeiro e
+    // em segundo plano) depois que a página assenta.
+    let (args, idle_ms) = split_flag(&args, "--idle-ms");
+    let idle_ms: u64 = idle_ms.and_then(|v| v.parse().ok()).unwrap_or(0);
     let url = args
         .first()
         .ok_or("uso: rush --shot <url> <saida.png> [largura] [altura] --isolated [--js]")?;
@@ -192,10 +196,18 @@ pub fn shot(args: &[String]) -> Result<String, String> {
     let settle = if js_on { 3000 } else { 500 };
     let _ = s.wait(Duration::from_millis(settle), |_, _| None::<()>);
     let settled = memory_line(&s);
+    let idle_fg = (idle_ms > 0).then(|| idle_cpu(&mut s, idle_ms));
     // Aba em segundo plano: o renderer solta layout, raster e camadas.
     s.host.hide();
     let _ = s.wait(Duration::from_millis(1500), |_, _| None::<()>);
     let hidden = memory_line(&s);
+    let idle_bg = (idle_ms > 0).then(|| idle_cpu(&mut s, idle_ms));
+    let idle = match (idle_fg, idle_bg) {
+        (Some(f), Some(b)) => {
+            format!("\n  CPU parada: em primeiro plano {f} · em segundo plano {b}")
+        }
+        _ => String::new(),
+    };
     // De volta à frente antes da captura: em segundo plano as imagens
     // decodificadas foram soltas; o renderer as decodifica de novo.
     s.resize(w, vh, 1.0);
@@ -229,7 +241,7 @@ pub fn shot(args: &[String]) -> Result<String, String> {
     Ok(format!(
         "{url} (isolado)\n  renderer: {} · criar: {spawn_ms:.1} ms · documento (navegador): {doc_ms:.0} ms · \
          Committed: {} · primeiro quadro: {} · captura: {total_ms:.0} ms · JS: {}\n{report}\n  \
-         assentada ({settle} ms depois da carga):{}\n  em segundo plano:{}\n  depois da captura:{}\n  → {out} ({cw}×{ch})",
+         assentada ({settle} ms depois da carga):{}\n  em segundo plano:{}\n  depois da captura:{}{idle}\n  → {out} ({cw}×{ch})",
         s.host.sandbox,
         ms(committed),
         ms(first_frame),
@@ -238,6 +250,27 @@ pub fn shot(args: &[String]) -> Result<String, String> {
         hidden.trim_start_matches("\n  memória:"),
         memory_line(&s).trim_start_matches("\n  memória:"),
     ))
+}
+
+/// CPU gasta pelo renderer em `ms` ms sem entrada nenhuma, e quantos
+/// quadros ele mandou nesse tempo.
+fn idle_cpu(s: &mut Session, ms: u64) -> String {
+    let cpu0 = s.host.cpu_time();
+    let frames0 = s.frames;
+    let t = Instant::now();
+    let _ = s.wait(Duration::from_millis(ms), |_, _| None::<()>);
+    let wall = t.elapsed().as_secs_f64() * 1000.0;
+    match (cpu0, s.host.cpu_time()) {
+        (Some(a), Some(b)) => {
+            let used = (b - a).as_secs_f64() * 1000.0;
+            format!(
+                "{used:.0} ms de CPU em {wall:.0} ms ({:.2}%) · {} quadros",
+                100.0 * used / wall,
+                s.frames - frames0
+            )
+        }
+        _ => "sem medida".into(),
+    }
 }
 
 /// `--bench-scroll ... --isolated`: rolagem pelo caminho da janela. Um

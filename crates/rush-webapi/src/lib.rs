@@ -37,6 +37,7 @@ mod scripts;
 mod sheets;
 mod state;
 mod style_decl;
+mod wasm;
 pub mod subtle;
 pub mod url;
 mod window;
@@ -52,6 +53,8 @@ use rush_js::embed as E;
 use rush_js::{ConsoleLevel, JsError, Runtime, Value};
 use rush_style::{Position, StyleContext};
 
+/// Contadores de desempenho do motor JS (parser, compilador, coletor).
+pub use rush_js::perf as js_perf;
 pub use state::{
     BoxRect, BrowserCall, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest,
     PickedFileData, Stats,
@@ -1622,6 +1625,8 @@ impl WebRuntime {
     pub fn collect_garbage(&mut self, page: &mut Page) {
         self.inside(page, collect_detached);
         let s = self.st_mut();
+        // Estilos do layout síncrono (refeitos do zero na próxima leitura).
+        s.sync_styles = None;
         if s.script_waiters.is_empty() && s.modules_pending == 0 {
             s.script_cache.retain(|_, v| v.is_none());
         }
@@ -1780,6 +1785,8 @@ fn setup(rt: &mut Runtime) {
     let n = rt.new_object();
     window::install(rt, n);
     modules::install_loader(rt);
+    let wasm_ctx = wasm::install(rt);
+    with(|s| s.wasm = wasm_ctx);
 
     match rt.eval_script(BUILTINS, "rush:builtins.js") {
         Ok(f) => {

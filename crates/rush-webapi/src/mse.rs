@@ -7,6 +7,16 @@
 //! codificadas seguem para o motor de mídia do navegador como
 //! [`MediaCmd::MseSamples`]; quem decodifica e toca é o processo do
 //! navegador.
+//!
+//! **Caminho protegido** (EME com CDM do sistema, como o PlayReady): o
+//! pipeline do sistema demuxa, decifra e decodifica sozinho. Os segmentos
+//! seguem inteiros ([`MediaCmd::ProtectedAppend`]) e o demuxer daqui só
+//! mantém a contabilidade da página (`buffered`, `readyState`, o evento
+//! `encrypted`). O `setMediaKeys` pode vir antes ou depois do
+//! `addSourceBuffer`, como a especificação permite: enquanto o elemento não
+//! tem `MediaKeys` e o conteúdo é cifrado, os `appendBuffer`s ficam
+//! guardados ([`Replay`]) para serem repassados ao pipeline do sistema se o
+//! `MediaKeys` que chegar for de caminho protegido.
 
 use std::collections::HashMap;
 
@@ -24,9 +34,41 @@ pub(crate) fn log_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSH_MSE_LOG").is_some_and(|v| v != "0"))
 }
 
+/// Teto do que um `SourceBuffer` guarda para repassar ao pipeline
+/// protegido (ver [`Replay`]). Passou disso, fica só o segmento de
+/// inicialização: a página volta a pedir o que faltar quando o player
+/// esperar dados.
+const MAX_REPLAY_BYTES: usize = 64 << 20;
+
+/// Uma operação guardada de um `SourceBuffer` com conteúdo cifrado ainda
+/// sem `MediaKeys`.
+enum Replay {
+    Append {
+        data: Vec<u8>,
+        offset: f64,
+        window: (f64, f64),
+        /// O segmento trazia um segmento de inicialização.
+        init: bool,
+    },
+    Remove(f64, f64),
+}
+
 /// Estado nativo de um `SourceBuffer`.
 pub(crate) struct SourceBufferState {
     pub element: NodeId,
+    /// Tipo pedido no `addSourceBuffer` (para o pipeline protegido).
+    mime: String,
+    /// Já viu conteúdo cifrado (`pssh`/`tenc` ou amostras cifradas).
+    encrypted: bool,
+    /// Último `appendBuffer` com segmento de inicialização, com o
+    /// `timestampOffset` e a janela da época.
+    last_init: Option<(Vec<u8>, f64, (f64, f64))>,
+    /// O que repassar se o `MediaKeys` vier depois (caminho protegido).
+    replay: Vec<Replay>,
+    replay_bytes: usize,
+    /// `timestampOffset` e janela já enviados ao pipeline protegido.
+    sent_offset: f64,
+    sent_window: (f64, f64),
     parser: FragmentedParser,
     /// Id da faixa no contêiner → chave da faixa (única na página).
     keys: HashMap<u32, u32>,
@@ -127,13 +169,27 @@ fn sb_create(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
             id,
             SourceBufferState {
                 element: el,
+                mime: ty.clone(),
+                encrypted: false,
+                last_init: None,
+                replay: Vec::new(),
+                replay_bytes: 0,
+                sent_offset: 0.0,
+                sent_window: (0.0, f64::INFINITY),
                 parser: FragmentedParser::new(),
                 keys: HashMap::new(),
                 ranges: Vec::new(),
                 init: false,
             },
         );
-        s.media.entry(el).or_default().mse_sbs.push(id);
+        let st = s.media.entry(el).or_default();
+        st.mse_sbs.push(id);
+        if st.protected_open {
+            s.media_cmds
+                .push((el.0, MediaCmd::ProtectedAddBuffer { sb: id, mime: ty }));
+        } else if st.media_keys_protected {
+            ensure_protected(s, el);
+        }
         id
     });
     Ok(Value::Number(id as f64))
@@ -147,7 +203,10 @@ fn sb_delete(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
             return;
         };
         let keys: Vec<u32> = sb.ranges.iter().map(|(k, _)| *k).collect();
-        if !keys.is_empty() {
+        if is_protected(s, sb.element) {
+            s.media_cmds
+                .push((sb.element.0, MediaCmd::ProtectedRemoveBuffer { sb: id }));
+        } else if !keys.is_empty() {
             s.media_cmds.push((
                 sb.element.0,
                 MediaCmd::MseRemove {
@@ -206,14 +265,34 @@ fn append(
     win_start: f64,
     win_end: f64,
 ) -> Result<TimeRanges, String> {
+    let Some(el) = s.source_buffers.get(&id).map(|sb| sb.element) else {
+        return Err("SourceBuffer removido".into());
+    };
+    let protected = is_protected(s, el);
+    if protected && data.len() > rush_ipc::MAX_PROTECTED_SEGMENT {
+        return Err("segmento grande demais para o pipeline protegido".into());
+    }
+    let keyless = s.media.get(&el).map_or(true, |st| st.media_keys.is_none());
     let Some(sb) = s.source_buffers.get_mut(&id) else {
         return Err("SourceBuffer removido".into());
     };
-    let el = sb.element;
-    let events = sb.parser.push(data).map_err(|e| e.to_string())?;
+    let events = match sb.parser.push(data) {
+        Ok(ev) => ev,
+        // No caminho protegido quem decide é o pipeline do sistema (pode
+        // aceitar o que o demuxer daqui não conhece): o segmento segue.
+        Err(e) if protected => {
+            if log_on() {
+                eprintln!("[mse] sb{id} demux local falhou ({e}); segue para o pipeline protegido");
+            }
+            sb.parser.reset();
+            Vec::new()
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let mut cmds = Vec::new();
     let mut size = None;
     let mut new_init = false;
+    let mut had_init = false;
     let mut protection = Vec::new();
     for ev in events {
         match ev {
@@ -247,7 +326,10 @@ fn append(
                 }
                 new_init = !sb.init;
                 sb.init = true;
-                cmds.push(MediaCmd::MseTracks(out));
+                had_init = true;
+                if !protected {
+                    cmds.push(MediaCmd::MseTracks(out));
+                }
             }
             Event::Samples(list) => {
                 let mut out = Vec::with_capacity(list.len());
@@ -265,6 +347,12 @@ fn append(
                     if let Some((_, r)) = sb.ranges.iter_mut().find(|(k, _)| *k == key) {
                         r.add(pts, end.max(pts + 1e-3));
                     }
+                    if smp.encryption.is_some() {
+                        sb.encrypted = true;
+                    }
+                    if protected {
+                        continue;
+                    }
                     out.push(MseSample {
                         key,
                         pts,
@@ -280,8 +368,32 @@ fn append(
                 }
             }
             // Conteúdo cifrado: `encrypted` no elemento (EME).
-            Event::Protection(d) => protection.push(d),
+            Event::Protection(d) => {
+                sb.encrypted = true;
+                protection.push(d);
+            }
         }
+    }
+    let window = (win_start, win_end);
+    if had_init {
+        sb.last_init = Some((data.to_vec(), offset, window));
+    }
+    if protected {
+        push_protected_append(sb, id, data.to_vec(), offset, window, &mut cmds);
+    } else if keyless && sb.encrypted {
+        // Cifrado e ainda sem `MediaKeys`: guarda para o caso de o
+        // `MediaKeys` ser de caminho protegido.
+        if sb.replay_bytes + data.len() > MAX_REPLAY_BYTES {
+            sb.replay.clear();
+            sb.replay_bytes = 0;
+        }
+        sb.replay_bytes += data.len();
+        sb.replay.push(Replay::Append {
+            data: data.to_vec(),
+            offset,
+            window,
+            init: had_init,
+        });
     }
     let buffered = sb.buffered();
     for c in cmds {
@@ -344,8 +456,15 @@ fn sb_remove(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         let keys: Vec<u32> = sb.ranges.iter().map(|(k, _)| *k).collect();
         let el = sb.element;
         let b = sb.buffered();
-        s.media_cmds
-            .push((el.0, MediaCmd::MseRemove { keys, start, end }));
+        if !sb.replay.is_empty() {
+            sb.replay.push(Replay::Remove(start, end));
+        }
+        let cmd = if is_protected(s, el) {
+            MediaCmd::ProtectedRemove { sb: id, start, end }
+        } else {
+            MediaCmd::MseRemove { keys, start, end }
+        };
+        s.media_cmds.push((el.0, cmd));
         update_ready(s, el);
         Some(b)
     })
@@ -359,6 +478,11 @@ fn sb_abort(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     with(|s| {
         if let Some(sb) = s.source_buffers.get_mut(&id) {
             sb.parser.reset();
+            let el = sb.element;
+            if is_protected(s, el) {
+                s.media_cmds
+                    .push((el.0, MediaCmd::ProtectedAbort { sb: id }));
+            }
         }
     });
     Ok(Value::Undefined)
@@ -573,10 +697,115 @@ pub(crate) fn attach_if_mse(s: &mut State, id: NodeId, src: &str) -> bool {
     let st = s.media.entry(id).or_default();
     st.mse = Some(cb);
     st.has_external_engine = true;
+    st.protected_open = false;
     s.media_cmds.push((id.0, MediaCmd::MseOpen));
+    // `setMediaKeys` (de caminho protegido) antes de ligar a fonte.
+    ensure_protected(s, id);
     s.mse_pending.push(cb);
     s.tasks.push_back(Task::Notify(cb, id.0 as f64));
     true
+}
+
+/// O `MediaSource` ligado a `el` já toca no pipeline protegido.
+fn is_protected(s: &State, el: NodeId) -> bool {
+    s.media.get(&el).is_some_and(|st| st.protected_open)
+}
+
+/// Manda um segmento ao pipeline protegido, com o `timestampOffset` e a
+/// janela de anexação antes, se mudaram.
+fn push_protected_append(
+    sb: &mut SourceBufferState,
+    id: u32,
+    data: Vec<u8>,
+    offset: f64,
+    window: (f64, f64),
+    out: &mut Vec<MediaCmd>,
+) {
+    if sb.sent_offset != offset {
+        sb.sent_offset = offset;
+        out.push(MediaCmd::ProtectedTimestampOffset { sb: id, offset });
+    }
+    if sb.sent_window != window && window.0 >= 0.0 && window.1 > window.0 {
+        sb.sent_window = window;
+        out.push(MediaCmd::ProtectedAppendWindow {
+            sb: id,
+            start: window.0,
+            end: window.1,
+        });
+    }
+    out.push(MediaCmd::ProtectedAppend { sb: id, data });
+}
+
+/// Passa o `MediaSource` de `el` ao pipeline protegido, se o elemento tem
+/// um `MediaKeys` de caminho protegido e uma fonte ligada: cria lá os
+/// `SourceBuffer`s que já existem e repassa o que eles guardaram (o
+/// `setMediaKeys` veio depois do `addSourceBuffer`/`appendBuffer`).
+pub(crate) fn ensure_protected(s: &mut State, el: NodeId) {
+    let Some(st) = s.media.get_mut(&el) else {
+        return;
+    };
+    if st.mse.is_none() || !st.media_keys_protected || st.protected_open {
+        return;
+    }
+    st.protected_open = true;
+    let sbs = st.mse_sbs.clone();
+    // O estado que a página já deu ao elemento vale para o player novo.
+    let duration = st.duration;
+    let ended = st.mse_ended;
+    let (time, paused) = (st.current_time, st.paused);
+    if log_on() {
+        eprintln!(
+            "[mse] el={} passa ao pipeline protegido ({} SourceBuffers)",
+            el.0,
+            sbs.len()
+        );
+    }
+    let mut cmds = vec![MediaCmd::ProtectedOpen];
+    if !duration.is_nan() {
+        cmds.push(MediaCmd::MseDuration(duration));
+    }
+    for id in sbs {
+        let Some(sb) = s.source_buffers.get_mut(&id) else {
+            continue;
+        };
+        cmds.push(MediaCmd::ProtectedAddBuffer {
+            sb: id,
+            mime: sb.mime.clone(),
+        });
+        let replay = std::mem::take(&mut sb.replay);
+        sb.replay_bytes = 0;
+        // Sem segmento de inicialização no começo do que foi guardado (o
+        // conteúdo só se mostrou cifrado depois): o último vai antes.
+        let starts_with_init = matches!(replay.first(), Some(Replay::Append { init: true, .. }));
+        if !starts_with_init {
+            if let Some((data, offset, window)) = sb.last_init.clone() {
+                push_protected_append(sb, id, data, offset, window, &mut cmds);
+            }
+        }
+        for op in replay {
+            match op {
+                Replay::Append {
+                    data,
+                    offset,
+                    window,
+                    ..
+                } => push_protected_append(sb, id, data, offset, window, &mut cmds),
+                Replay::Remove(start, end) => {
+                    cmds.push(MediaCmd::ProtectedRemove { sb: id, start, end })
+                }
+            }
+        }
+    }
+    if ended {
+        cmds.push(MediaCmd::MseEnd(true));
+    }
+    if time > 0.0 {
+        cmds.push(MediaCmd::Seek(time));
+    }
+    if !paused {
+        cmds.push(MediaCmd::Play);
+    }
+    s.media_cmds.extend(cmds.into_iter().map(|c| (el.0, c)));
 }
 
 /// Solta o `MediaSource` ligado ao elemento (nova fonte, `load()` ou
@@ -588,6 +817,7 @@ pub(crate) fn detach(s: &mut State, id: NodeId) {
     let Some(cb) = st.mse.take() else { return };
     let sbs = std::mem::take(&mut st.mse_sbs);
     st.mse_ended = false;
+    st.protected_open = false;
     st.video_size = None;
     for i in sbs {
         s.source_buffers.remove(&i);

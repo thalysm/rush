@@ -20,6 +20,8 @@ rush-engine.workspace = true
 rush-canvas.workspace = true
 rush-media.workspace = true
 rush-ipc.workspace = true
+rush-wasm.workspace = true
 
 [dev-dependencies]
 rush-cdm.workspace = true
+rush-wat = { path = "../rush-wat" }

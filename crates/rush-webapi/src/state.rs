@@ -78,6 +78,88 @@ pub enum MediaCmd {
     /// `HTMLMediaElement.setMediaKeys`: o `MediaKeys` (EME) do elemento, ou
     /// `None` para soltar.
     SetMediaKeys(Option<u32>),
+    /// O `MediaSource` do elemento passa ao pipeline do sistema (CDM de
+    /// caminho protegido): daqui em diante os segmentos vão inteiros.
+    ProtectedOpen,
+    /// `addSourceBuffer(mime)` no pipeline do sistema (`sb`: número do
+    /// `SourceBuffer` na página).
+    ProtectedAddBuffer {
+        sb: u32,
+        mime: String,
+    },
+    /// `removeSourceBuffer`.
+    ProtectedRemoveBuffer {
+        sb: u32,
+    },
+    /// Um `appendBuffer` inteiro, sem demux.
+    ProtectedAppend {
+        sb: u32,
+        data: Vec<u8>,
+    },
+    /// `SourceBuffer.remove(start, end)`.
+    ProtectedRemove {
+        sb: u32,
+        start: f64,
+        end: f64,
+    },
+    /// `SourceBuffer.abort()`.
+    ProtectedAbort {
+        sb: u32,
+    },
+    /// `SourceBuffer.timestampOffset`.
+    ProtectedTimestampOffset {
+        sb: u32,
+        offset: f64,
+    },
+    /// `appendWindowStart`/`appendWindowEnd`.
+    ProtectedAppendWindow {
+        sb: u32,
+        start: f64,
+        end: f64,
+    },
+}
+
+impl MediaCmd {
+    /// Um comando do caminho protegido no formato do IPC, já conferido
+    /// contra os tetos que o navegador impõe (um comando fora deles faria o
+    /// navegador tratar o renderer como hostil): `None` para os outros
+    /// comandos e para os que não passariam.
+    pub fn into_protected_ipc(self) -> Option<rush_ipc::MediaCommandKind> {
+        use rush_ipc::MediaCommandKind as K;
+        let time_ok = |t: f64| t.is_finite() && t.abs() <= 1e9;
+        let range_ok =
+            |a: f64, z: f64| time_ok(a) && a >= 0.0 && z > a && (time_ok(z) || z == f64::INFINITY);
+        Some(match self {
+            MediaCmd::ProtectedOpen => K::ProtectedOpen,
+            MediaCmd::ProtectedAddBuffer { sb, mime } => {
+                if mime.is_empty()
+                    || mime.len() > rush_ipc::MAX_MIME
+                    || mime.chars().any(char::is_control)
+                {
+                    return None;
+                }
+                K::ProtectedAddBuffer { sb, mime }
+            }
+            MediaCmd::ProtectedRemoveBuffer { sb } => K::ProtectedRemoveBuffer { sb },
+            MediaCmd::ProtectedAppend { sb, data } => {
+                if data.is_empty() || data.len() > rush_ipc::MAX_PROTECTED_SEGMENT {
+                    return None;
+                }
+                K::ProtectedAppend { sb, data }
+            }
+            MediaCmd::ProtectedRemove { sb, start, end } if range_ok(start, end) => {
+                K::ProtectedRemove { sb, start, end }
+            }
+            MediaCmd::ProtectedAbort { sb } => K::ProtectedAbort { sb },
+            MediaCmd::ProtectedTimestampOffset { sb, offset } if time_ok(offset) => {
+                K::ProtectedTimestampOffset { sb, offset }
+            }
+            MediaCmd::ProtectedAppendWindow { sb, start, end } if range_ok(start, end) => {
+                K::ProtectedAppendWindow { sb, start, end }
+            }
+            _ => return None,
+        })
+    }
 }
 
 /// Faixa de um `SourceBuffer` (do segmento de inicialização).
@@ -143,6 +225,9 @@ pub struct MediaElementState {
     /// MSE deste elemento deve repassar os segmentos inteiros ao navegador
     /// em vez de demuxar aqui (encaixe do `rush-mfplayer`).
     pub media_keys_protected: bool,
+    /// O `MediaSource` ligado já foi passado ao pipeline do sistema
+    /// ([`MediaCmd::ProtectedOpen`]).
+    pub protected_open: bool,
     /// O player está parado esperando uma chave (EME).
     pub waiting_for_key: bool,
     /// Dados de inicialização que já dispararam `encrypted`.
@@ -174,6 +259,7 @@ impl Default for MediaElementState {
             video_size: None,
             media_keys: None,
             media_keys_protected: false,
+            protected_open: false,
             waiting_for_key: false,
             eme_seen: Vec::new(),
             reported_at: None,
@@ -418,6 +504,8 @@ pub struct BoxRect {
 }
 
 pub(crate) struct State {
+    /// Contexto do WebAssembly da página (a loja some com a página).
+    pub wasm: Option<crate::wasm::CtxGuard>,
     pub doc: Document,
     pub sheets: Vec<Stylesheet>,
     pub url: Url,
@@ -531,6 +619,9 @@ pub(crate) struct State {
     pub(crate) sync_layout_sheets_gen: u64,
     /// Instante do último layout síncrono disparado por leitura de geometria.
     pub(crate) last_sync_layout: Option<Instant>,
+    /// Estilos do último layout síncrono: o próximo recalcula só os nós
+    /// que o diário do documento diz que mudaram.
+    pub(crate) sync_styles: Option<Box<crate::geom::SyncStyles>>,
     /// Caixas novas vindas do embutidor (`set_boxes`): os observadores de
     /// geometria rodam na próxima vez que o runtime entrar.
     pub(crate) after_layout_pending: bool,
@@ -630,6 +721,7 @@ pub(crate) struct State {
 impl State {
     pub fn new(url: Url, loader: Arc<dyn ResourceLoader>) -> State {
         State {
+            wasm: None,
             doc: Document::new(),
             sheets: Vec::new(),
             url,
@@ -703,6 +795,7 @@ impl State {
             boxes: None,
             sync_layout_sheets_gen: u64::MAX,
             last_sync_layout: None,
+            sync_styles: None,
             after_layout_pending: false,
             doc_height: 0.0,
             focused: None,
