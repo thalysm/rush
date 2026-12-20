@@ -435,7 +435,56 @@ pub enum MediaCommandKind {
     /// `HTMLMediaElement.setMediaKeys`: o `MediaKeys` (número da página)
     /// que decifra as amostras deste elemento, ou nenhum.
     SetMediaKeys(Option<u32>),
+    /// Caminho protegido (EME com CDM do sistema, como o PlayReady): o
+    /// `MediaSource` do elemento passa a tocar no pipeline do sistema. Os
+    /// segmentos vão inteiros (sem demux no renderer) pelos comandos
+    /// `Protected*`; duração, fim do fluxo, play/pause/busca/volume/
+    /// velocidade seguem pelos comandos de sempre.
+    ProtectedOpen,
+    /// `MediaSource.addSourceBuffer(mime)` no pipeline do sistema. `sb` é o
+    /// número do `SourceBuffer` na página.
+    ProtectedAddBuffer {
+        sb: u32,
+        mime: String,
+    },
+    /// `MediaSource.removeSourceBuffer`.
+    ProtectedRemoveBuffer {
+        sb: u32,
+    },
+    /// `SourceBuffer.appendBuffer(data)`: o segmento inteiro, como veio.
+    ProtectedAppend {
+        sb: u32,
+        data: Vec<u8>,
+    },
+    /// `SourceBuffer.remove(start, end)`.
+    ProtectedRemove {
+        sb: u32,
+        start: f64,
+        end: f64,
+    },
+    /// `SourceBuffer.abort()`.
+    ProtectedAbort {
+        sb: u32,
+    },
+    /// `SourceBuffer.timestampOffset`.
+    ProtectedTimestampOffset {
+        sb: u32,
+        offset: f64,
+    },
+    /// `SourceBuffer.appendWindowStart`/`appendWindowEnd`.
+    ProtectedAppendWindow {
+        sb: u32,
+        start: f64,
+        end: f64,
+    },
 }
+
+/// Teto de um segmento do caminho protegido (um `appendBuffer`).
+pub const MAX_PROTECTED_SEGMENT: usize = 48 << 20;
+/// Teto de `SourceBuffer`s de um elemento no caminho protegido.
+pub const MAX_PROTECTED_BUFFERS: usize = 8;
+/// Teto do tipo MIME de um `SourceBuffer`.
+pub const MAX_MIME: usize = 1024;
 
 /// Faixa de um `SourceBuffer` (MSE).
 #[derive(Clone, Debug, PartialEq)]
@@ -1644,6 +1693,42 @@ impl ToBrowser {
                             e.u32(*k);
                         }
                     }
+                    MediaCommandKind::ProtectedOpen => e.u8(14),
+                    MediaCommandKind::ProtectedAddBuffer { sb, mime } => {
+                        e.u8(15);
+                        e.u32(*sb);
+                        e.str(mime);
+                    }
+                    MediaCommandKind::ProtectedRemoveBuffer { sb } => {
+                        e.u8(16);
+                        e.u32(*sb);
+                    }
+                    MediaCommandKind::ProtectedAppend { sb, data } => {
+                        e.u8(17);
+                        e.u32(*sb);
+                        e.bytes(data);
+                    }
+                    MediaCommandKind::ProtectedRemove { sb, start, end } => {
+                        e.u8(18);
+                        e.u32(*sb);
+                        e.u64(start.to_bits());
+                        e.u64(end.to_bits());
+                    }
+                    MediaCommandKind::ProtectedAbort { sb } => {
+                        e.u8(19);
+                        e.u32(*sb);
+                    }
+                    MediaCommandKind::ProtectedTimestampOffset { sb, offset } => {
+                        e.u8(20);
+                        e.u32(*sb);
+                        e.u64(offset.to_bits());
+                    }
+                    MediaCommandKind::ProtectedAppendWindow { sb, start, end } => {
+                        e.u8(21);
+                        e.u32(*sb);
+                        e.u64(start.to_bits());
+                        e.u64(end.to_bits());
+                    }
                 }
                 e.finish()
             }
@@ -1994,6 +2079,47 @@ impl ToBrowser {
                     } else {
                         None
                     }),
+                    14 => MediaCommandKind::ProtectedOpen,
+                    15 => {
+                        let sb = d.u32()?;
+                        let mime = d.str(MAX_MIME)?;
+                        if mime.is_empty() || mime.chars().any(char::is_control) {
+                            return Err(DecodeError("tipo de SourceBuffer inválido"));
+                        }
+                        MediaCommandKind::ProtectedAddBuffer { sb, mime }
+                    }
+                    16 => MediaCommandKind::ProtectedRemoveBuffer { sb: d.u32()? },
+                    17 => {
+                        let sb = d.u32()?;
+                        let data = d.bytes(MAX_PROTECTED_SEGMENT)?.to_vec();
+                        if data.is_empty() {
+                            return Err(DecodeError("segmento vazio"));
+                        }
+                        MediaCommandKind::ProtectedAppend { sb, data }
+                    }
+                    18 => {
+                        let sb = d.u32()?;
+                        let start = media_time(&mut d, false)?;
+                        let end = media_time(&mut d, true)?;
+                        if start < 0.0 || end <= start {
+                            return Err(DecodeError("intervalo de remoção inválido"));
+                        }
+                        MediaCommandKind::ProtectedRemove { sb, start, end }
+                    }
+                    19 => MediaCommandKind::ProtectedAbort { sb: d.u32()? },
+                    20 => MediaCommandKind::ProtectedTimestampOffset {
+                        sb: d.u32()?,
+                        offset: media_time(&mut d, false)?,
+                    },
+                    21 => {
+                        let sb = d.u32()?;
+                        let start = media_time(&mut d, false)?;
+                        let end = media_time(&mut d, true)?;
+                        if start < 0.0 || end <= start {
+                            return Err(DecodeError("janela de anexação inválida"));
+                        }
+                        MediaCommandKind::ProtectedAppendWindow { sb, start, end }
+                    }
                     _ => return Err(DecodeError("comando de mídia desconhecido")),
                 };
                 ToBrowser::MediaCommand { id, cmd }

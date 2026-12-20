@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Rush: PlayReady com o Shaka Player</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; background: #111; color: #eee; }
+  video { width: 640px; height: 286px; background: #000; display: block; }
+  pre { font-size: 12px; white-space: pre-wrap; background: #1b1b1b; padding: 8px; }
+</style>
+<!-- O Shaka Player oficial (npm), sem nenhuma adaptação para o Rush. -->
+<script src="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.js"></script>
+</head>
+<body>
+<!--
+  O mesmo Tears of Steel PlayReady de playready.html, agora tocado pelo
+  Shaka Player (que faz por conta própria EME, MSE, ABR e o POST da
+  licença). Parâmetros: mpd=..., license=..., ks=... (como em playready.html).
+-->
+<video id="v" muted autoplay></video>
+<pre id="log"></pre>
+<script>
+(function () {
+  var q = {};
+  location.search.slice(1).split('&').forEach(function (p) {
+    var i = p.indexOf('=');
+    if (i > 0) q[decodeURIComponent(p.slice(0, i))] = decodeURIComponent(p.slice(i + 1));
+  });
+  var MPD = q.mpd || 'https://test.playready.microsoft.com/media/profficialsite/tearsofsteel_4k.ism/manifest.mpd';
+  var LICENSE = q.license || 'https://test.playready.microsoft.com/service/rightsmanager.asmx?cfg=(persist:false,sl:150)';
+  var KS = q.ks || 'com.microsoft.playready.recommendation';
+  var v = document.getElementById('v'), out = document.getElementById('log'), t0 = Date.now();
+  function log(s) {
+    s = '[' + ((Date.now() - t0) / 1000).toFixed(2) + 's] ' + s;
+    console.log('[shaka-test] ' + s);
+    out.textContent += s + '\n';
+  }
+  shaka.polyfill.installAll();
+  if (!shaka.Player.isBrowserSupported()) { log('Shaka diz que o navegador não tem suporte'); return; }
+  var player = new shaka.Player();
+  // O Shaka escolhe sozinho entre as variantes do PlayReady (prefere a
+  // .3000, se o sistema aceitar): o servidor vale para todas. Sem isso ele
+  // cai no LA_URL do cabeçalho PRO, que neste conteúdo é um host morto.
+  var servers = {};
+  servers[KS] = LICENSE;
+  servers[KS + '.3000'] = LICENSE;
+  servers['com.microsoft.playready'] = LICENSE;
+  player.configure({ drm: { servers: servers } });
+  player.addEventListener('error', function (e) { log('erro do Shaka: ' + e.detail.code + ' ' + JSON.stringify(e.detail.data).slice(0, 300)); });
+  v.addEventListener('encrypted', function (e) { log('encrypted: ' + e.initDataType); });
+  v.addEventListener('playing', function () { log('playing'); });
+  player.attach(v).then(function () {
+    log('Shaka ' + shaka.Player.version + ': load ' + MPD);
+    return player.load(MPD);
+  }).then(function () {
+    log('carregado; key system ' + player.keySystem() + ', ' + JSON.stringify(player.getVariantTracks().filter(function (t) { return t.active; }).map(function (t) { return t.width + 'x' + t.height; })));
+  }).catch(function (e) { log('load falhou: ' + (e.code || e) + ' ' + JSON.stringify(e.data || '').slice(0, 300)); });
+  setInterval(function () {
+    var s = player.getStats();
+    log('t=' + v.currentTime.toFixed(2) + ' readyState=' + v.readyState + ' decodificados=' + s.decodedFrames + ' licença=' + (s.licenseTime >= 0 ? s.licenseTime.toFixed(2) + 's' : 'não') + ' chaves=' + JSON.stringify(player.getKeyStatuses()));
+  }, 3000);
+})();
+</script>
+</body>
+</html>

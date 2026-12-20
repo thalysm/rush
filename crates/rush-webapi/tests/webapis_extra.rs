@@ -481,3 +481,36 @@ fn navigator_and_window_interfaces() {
         "prompt:geolocation:true:TypeError"
     );
 }
+
+#[test]
+fn get_elements_by_tag_name_ns_matches_local_name() {
+    // O dash.js lê a resposta SOAP do servidor de licenças PlayReady com
+    // `DOMParser` + `getElementsByTagNameNS(soap, 'Envelope')`.
+    let loader = Arc::new(FakeLoader {
+        pages: HashMap::new(),
+    });
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body><svg id='s'><circle/></svg></body>",
+        loader.as_ref(),
+    );
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    let got = web
+        .eval(
+            &mut page,
+            r#"
+            var NS = 'http://schemas.xmlsoap.org/soap/envelope/';
+            var d = new DOMParser().parseFromString('<?xml version="1.0"?><soap:Envelope xmlns:soap="' + NS + '"><soap:Body><soap:Fault><faultstring>x</faultstring></soap:Fault></soap:Body></soap:Envelope>', 'text/xml');
+            var env = d.getElementsByTagNameNS(NS, 'Envelope')[0];
+            var body = env.getElementsByTagNameNS(NS, 'Body')[0];
+            [
+              d.getElementsByTagNameNS(NS, 'Envelope').length,
+              body.getElementsByTagNameNS(NS, 'Fault').length,
+              d.getElementsByTagNameNS('*', '*').length > 3,
+              document.getElementsByTagNameNS('http://www.w3.org/2000/svg', 'circle').length
+            ].join('|')
+            "#,
+        )
+        .unwrap();
+    assert_eq!(got, "1|1|true|1");
+}

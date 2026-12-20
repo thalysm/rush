@@ -214,22 +214,40 @@ impl MediaDecoder {
     }
 }
 
+/// Quem manda mensagens ao renderer de fora da thread que lê o IPC.
+type SendFn = Arc<dyn Fn(ToRenderer) + Send + Sync>;
+
 /// Gerencia players de mídia no processo do navegador (um por `<audio>`/`<video>`).
 pub struct MediaManager {
     players: Mutex<HashMap<u32, Sender<MediaCommandKind>>>,
     /// Os CDMs da EME das páginas deste renderer (`MediaKeys`): atendem os
     /// pedidos da página e decifram para os players.
     cdm: Arc<Mutex<rush_cdm::host::CdmHost>>,
+    /// O `Host::id` da aba (a sobreposição dos vídeos protegidos é por aba).
+    host: std::sync::atomic::AtomicU64,
+    /// Para respostas da EME que saem de outra thread (ver
+    /// [`MediaManager::set_cdm_notify`]).
+    cdm_send: Mutex<Option<SendFn>>,
 }
 
 impl MediaManager {
     pub fn new() -> Arc<Self> {
+        #[allow(unused_mut)]
+        let mut registry = rush_cdm::Registry::with_platform();
+        // PlayReady pelo Media Foundation (caminho protegido).
+        #[cfg(windows)]
+        crate::playready::register(&mut registry);
         Arc::new(Self {
             players: Mutex::new(HashMap::new()),
-            cdm: Arc::new(Mutex::new(rush_cdm::host::CdmHost::new(
-                rush_cdm::Registry::with_platform(),
-            ))),
+            cdm: Arc::new(Mutex::new(rush_cdm::host::CdmHost::new(registry))),
+            host: std::sync::atomic::AtomicU64::new(0),
+            cdm_send: Mutex::new(None),
         })
+    }
+
+    /// O `Host::id` da aba servida (para a sobreposição do vídeo protegido).
+    pub fn set_host(&self, id: u64) {
+        self.host.store(id, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Para CDMs que respondem depois (eventos de threads do sistema, como
@@ -237,7 +255,10 @@ impl MediaManager {
     /// `send` (numa thread curta, para não segurar travas do CDM).
     pub fn set_cdm_notify(self: &Arc<Self>, send: impl Fn(ToRenderer) + Send + Sync + 'static) {
         let me = Arc::downgrade(self);
-        let send = Arc::new(send);
+        let send: SendFn = Arc::new(send);
+        if let Ok(mut s) = self.cdm_send.lock() {
+            *s = Some(Arc::clone(&send));
+        }
         let notify: rush_cdm::Notify = Arc::new(move || {
             let me = me.clone();
             let send = Arc::clone(&send);
@@ -261,6 +282,24 @@ impl MediaManager {
 
     /// Um pedido de EME da página; devolve as respostas e os eventos.
     pub fn handle_cdm(&self, req: rush_ipc::CdmRequest) -> Vec<rush_ipc::CdmReply> {
+        // O PlayReady pergunta ao Media Foundation, que bloqueia (muito, na
+        // primeira individualização): numa thread, com a resposta saindo
+        // por `cdm_send`, para não parar a leitura do IPC (rede, quadros).
+        #[cfg(windows)]
+        if crate::playready::is_slow(&req) {
+            let send = self.cdm_send.lock().ok().and_then(|s| s.clone());
+            if let Some(send) = send {
+                let host = Arc::clone(&self.cdm);
+                let _ = thread::Builder::new()
+                    .name("rush-cdm-acesso".into())
+                    .spawn(move || {
+                        for r in slow_cdm_request(&host, req) {
+                            send(ToRenderer::Cdm(r));
+                        }
+                    });
+                return Vec::new();
+            }
+        }
         match self.cdm.lock() {
             Ok(mut h) => h.handle(req),
             Err(_) => Vec::new(),
@@ -295,14 +334,50 @@ impl MediaManager {
                 let loader = Arc::clone(loader);
                 let send = send_state.clone();
                 let cdm = Arc::clone(&self.cdm);
+                let host = self.host.load(std::sync::atomic::Ordering::Relaxed);
                 thread::Builder::new()
                     .name(format!("rush-media-{id}"))
-                    .spawn(move || run_player_thread(id, rx, loader, cdm, send))
+                    .spawn(move || run_player_thread(id, host, rx, loader, cdm, send))
                     .ok();
                 tx
             }
         };
         let _ = tx.send(cmd);
+    }
+}
+
+/// Atende numa thread um pedido que pode bloquear (acesso ou criação de
+/// `MediaKeys` do PlayReady). O acesso não segura a trava do host (outros
+/// pedidos da página seguem enquanto o sistema responde).
+#[cfg(windows)]
+fn slow_cdm_request(
+    host: &Mutex<rush_cdm::host::CdmHost>,
+    req: rush_ipc::CdmRequest,
+) -> Vec<rush_ipc::CdmReply> {
+    use rush_ipc::{CdmReply, CdmRequest};
+    match req {
+        CdmRequest::Access {
+            req,
+            key_system,
+            configs,
+        } => {
+            let Some(registry) = host.lock().ok().map(|h| h.registry().clone()) else {
+                return Vec::new();
+            };
+            let r = rush_cdm::Configuration::parse_list(&configs)
+                .and_then(|c| registry.request_access(&key_system, &c));
+            vec![match r {
+                Ok(c) => CdmReply::Done {
+                    req,
+                    value: rush_ipc::eme::CdmValue::Text(c.to_json()),
+                },
+                Err(error) => CdmReply::Failed { req, error },
+            }]
+        }
+        other => match host.lock() {
+            Ok(mut h) => h.handle(other),
+            Err(_) => Vec::new(),
+        },
     }
 }
 
@@ -367,6 +442,7 @@ fn progressive_mp4(
 
 fn run_player_thread(
     id: u32,
+    #[cfg_attr(not(windows), allow(unused_variables))] host: u64,
     rx: Receiver<MediaCommandKind>,
     loader: Arc<dyn ResourceLoader>,
     cdm_host: Arc<Mutex<rush_cdm::host::CdmHost>>,
@@ -401,6 +477,15 @@ fn run_player_thread(
     // CDM do `MediaKeys` do elemento (EME), que vale também para um
     // `MediaSource` ligado depois.
     let mut cdm: Option<rush_cdm::host::SharedCdm> = None;
+    // Caminho protegido (PlayReady): o `MediaSource` toca no Media Engine do
+    // sistema; os comandos vão para ele.
+    #[cfg(windows)]
+    let mut protected: Option<crate::protected_media::ProtectedSession> = None;
+    #[cfg(windows)]
+    let system_cdm = |c: &Option<rush_cdm::host::SharedCdm>| {
+        c.as_ref()
+            .and_then(|c| crate::playready::system_cdm(&mut **rush_cdm::host::lock(c)))
+    };
 
     let emit = |ready_state: u8,
                 duration: f64,
@@ -441,6 +526,70 @@ fn run_player_thread(
             }
         };
 
+        #[cfg(windows)]
+        let cmd = match cmd {
+            Some(MediaCommandKind::ProtectedOpen) => {
+                // O que tocava antes sai; o sistema assume o `MediaSource`.
+                mse = None;
+                playing = false;
+                wave_out = None;
+                decoder = None;
+                if let Some(v) = video_player.as_mut() {
+                    v.dispose();
+                }
+                video_player = None;
+                if let Some(p) = video_path.take() {
+                    video::remove_temp_file(&p);
+                }
+                // O anterior sai antes (ele tira o registro da sobreposição,
+                // que é por elemento, ao terminar).
+                drop(protected.take());
+                protected = Some(crate::protected_media::ProtectedSession::start(
+                    id,
+                    host,
+                    system_cdm(&cdm),
+                    volume,
+                    muted,
+                    send.clone(),
+                ));
+                continue;
+            }
+            Some(c) if protected.is_some() => match c {
+                // Outra fonte, ou o fim do elemento: o caminho protegido
+                // acaba e o comando segue como sempre.
+                MediaCommandKind::Load { .. }
+                | MediaCommandKind::MseOpen
+                | MediaCommandKind::Dispose => {
+                    protected = None;
+                    Some(c)
+                }
+                MediaCommandKind::SetMediaKeys(keys) => {
+                    cdm = keys.and_then(|k| cdm_host.lock().ok().and_then(|h| h.instance(k)));
+                    if let Some(p) = protected.as_ref() {
+                        p.set_media_keys(system_cdm(&cdm));
+                    }
+                    continue;
+                }
+                MediaCommandKind::SetVolume {
+                    volume: v,
+                    muted: m,
+                } => {
+                    volume = v.clamp(0.0, 1.0);
+                    muted = m;
+                    if let Some(p) = protected.as_ref() {
+                        p.command(MediaCommandKind::SetVolume { volume, muted });
+                    }
+                    continue;
+                }
+                c => {
+                    if let Some(p) = protected.as_ref() {
+                        p.command(c);
+                    }
+                    continue;
+                }
+            },
+            c => c,
+        };
         let cmd = match cmd {
             Some(MediaCommandKind::MseOpen) => {
                 playing = false;
