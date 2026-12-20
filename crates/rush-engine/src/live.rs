@@ -130,6 +130,10 @@ pub struct LiveStats {
     pub patches: u64,
     pub style_ms: f32,
     pub layout_ms: f32,
+    /// Tempo somado de cascata e de layout desde a criação (ms), para os
+    /// relatórios de desempenho.
+    pub style_total_ms: f64,
+    pub layout_total_ms: f64,
     pub layers: usize,
     pub colors: usize,
 }
@@ -275,6 +279,7 @@ impl Live {
             layout_cache: rush_layout::LayoutCache::new(),
             stats: LiveStats {
                 style_ms,
+                style_total_ms: style_ms as f64,
                 ..Default::default()
             },
         };
@@ -503,6 +508,7 @@ impl Live {
             ),
         };
         self.stats.style_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.stats.style_total_ms += self.stats.style_ms as f64;
         self.stats.restyles += 1;
         let mut relayout = force_layout || self.stale;
         let mut dirty: Vec<NodeId> = Vec::new();
@@ -1094,12 +1100,14 @@ impl Live {
         // `ch`/`ex`/`cap`/`ic` com fonte ainda sem medida usaram valores de
         // reserva: mede e refaz a cascata (só na primeira vez de cada fonte).
         if rush_style::measure_missing_fonts(m) {
+            let t0 = std::time::Instant::now();
             self.layout_cache.clear();
             let c = ctx(self.width, self.height);
             let (base, memo) =
                 anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover);
             self.base = base;
             self.memo = memo;
+            self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
         self.layout_once(page, m, now);
         // `@container`: com os contêineres medidos, a cascata pode mudar;
@@ -1108,12 +1116,14 @@ impl Live {
             let found = self.measure_containers(page);
             if found != rush_style::containers() {
                 rush_style::set_containers(found);
+                let t0 = std::time::Instant::now();
                 self.layout_cache.clear();
                 let c = ctx(self.width, self.height);
                 let (base, memo) =
                     anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover);
                 self.base = base;
                 self.memo = memo;
+                self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 self.layout_once(page, m, now);
             }
         }
@@ -1472,6 +1482,8 @@ impl Live {
         let cost = t0.elapsed().as_secs_f32() * 1000.0;
         self.stats.layouts += 1;
         self.stats.layout_ms = cost - t_style;
+        self.stats.style_total_ms += t_style as f64;
+        self.stats.layout_total_ms += (cost - t_style) as f64;
         self.stats.layers = self.layers.len();
         self.stats.colors = self.colors.len();
         // Caminho lento: no máximo um layout a cada 2× o custo dele.

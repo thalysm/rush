@@ -21,7 +21,7 @@ pub use images::{FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUD
 pub use live::{Anchor, Live, LiveStats, Update};
 
 pub use rush_css::{prefers_reduced_motion, set_prefers_reduced_motion, FontDisplay};
-pub use rush_dom::Document;
+pub use rush_dom::{Change, Document};
 pub use rush_font::FaceDescriptor;
 pub use rush_gfx::{Color, DisplayItem, Image, TextMeasurer};
 pub use rush_layout::{

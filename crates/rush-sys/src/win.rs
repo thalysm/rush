@@ -66,11 +66,11 @@ use windows_sys::Win32::System::SystemServices::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
-    GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken, ResumeThread,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED,
-    EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    GetExitCodeProcess, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcessToken,
+    ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 use crate::{ChildIo, Memory, Sandbox, SpawnOptions};
@@ -865,9 +865,29 @@ fn memory_of(h: HANDLE) -> Option<Memory> {
     }
 }
 
+/// Tempo de CPU (usuário + núcleo) gasto pelo processo até agora.
+fn cpu_time_of(h: HANDLE) -> Option<Duration> {
+    // SAFETY: FILETIMEs zerados são válidos; o handle tem acesso de consulta.
+    unsafe {
+        let (mut c, mut e, mut k, mut u) = (zeroed(), zeroed(), zeroed(), zeroed());
+        if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) == 0 {
+            return None;
+        }
+        let t = |f: windows_sys::Win32::Foundation::FILETIME| {
+            ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
+        };
+        // Unidades de 100 ns.
+        Some(Duration::from_nanos((t(k) + t(u)) * 100))
+    }
+}
+
 impl Child {
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub fn cpu_time(&self) -> Option<Duration> {
+        cpu_time_of(raw(&self.process))
     }
 
     pub fn kill(&self) {

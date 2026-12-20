@@ -10,6 +10,7 @@ mod isolated;
 mod js;
 mod media;
 mod mse_player;
+mod perf;
 mod raster;
 mod renderer;
 mod storage;

@@ -283,6 +283,14 @@ impl Host {
         self.shared.child.as_ref().and_then(rush_sys::Child::memory)
     }
 
+    /// CPU gasta pelo renderer até agora (`None` na mesma thread).
+    pub fn cpu_time(&self) -> Option<Duration> {
+        self.shared
+            .child
+            .as_ref()
+            .and_then(rush_sys::Child::cpu_time)
+    }
+
     /// Entrega o documento buscado pelo navegador (ou o erro da busca) e
     /// trava o processo na origem dele.
     pub fn commit(&mut self, nav: u64, url: &str, res: Result<Resource, String>) {

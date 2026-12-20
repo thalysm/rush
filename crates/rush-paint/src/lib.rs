@@ -156,8 +156,41 @@ fn blend_pm_layer(dst: u32, src: u32, k: u32) -> u32 {
 /// Entradas da tabela de cores dos degradês.
 const GRAD_LUT: usize = 1024;
 
+/// Tabelas recentes por thread (as paradas são a chave).
+const GRAD_LUT_CACHE: usize = 32;
+
+/// Paradas de um degradê e a tabela de cores delas.
+type LutEntry = (Vec<(Color, f32)>, std::rc::Rc<[u32]>);
+
+thread_local! {
+    /// Tabelas de degradê já calculadas, a mais recente no fim. Um padrão
+    /// ladrilhado (`background-size: 64px`) pinta o mesmo degradê centenas
+    /// de vezes por quadro: refazer as 1024 cores em cada ladrilho custava
+    /// mais que pintar os pixels.
+    static GRAD_LUTS: std::cell::RefCell<Vec<LutEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`build_gradient_lut`] com cache por thread.
+fn gradient_lut(g: &Gradient) -> std::rc::Rc<[u32]> {
+    GRAD_LUTS.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(i) = c.iter().rposition(|(stops, _)| *stops == g.stops) {
+            let e = c.remove(i);
+            let lut = e.1.clone();
+            c.push(e);
+            return lut;
+        }
+        let lut: std::rc::Rc<[u32]> = build_gradient_lut(g).into();
+        if c.len() >= GRAD_LUT_CACHE {
+            c.remove(0);
+        }
+        c.push((g.stops.clone(), lut.clone()));
+        lut
+    })
+}
+
 /// Tabela pré-multiplicada (0xAARRGGBB) das cores de `g` em `t` = 0..1.
-fn gradient_lut(g: &Gradient) -> Vec<u32> {
+fn build_gradient_lut(g: &Gradient) -> Vec<u32> {
     (0..GRAD_LUT)
         .map(|i| {
             let c = g.at(i as f32 / (GRAD_LUT - 1) as f32);

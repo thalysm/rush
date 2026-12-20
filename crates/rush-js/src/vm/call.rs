@@ -371,7 +371,13 @@ impl Runtime {
         if let Some(c) = info.code.borrow().as_ref() {
             return Ok(c.clone());
         }
-        match crate::compiler::compile_function(&mut self.heap, info) {
+        let t0 = std::time::Instant::now();
+        let compiled = crate::compiler::compile_function(&mut self.heap, info);
+        crate::perf::update(|p| {
+            p.lazy_compile_us += crate::perf::us(t0);
+            p.lazy_compiles += 1;
+        });
+        match compiled {
             Ok(c) => {
                 *info.code.borrow_mut() = Some(c.clone());
                 // Libera a AST da função assim que o bytecode está pronto.
