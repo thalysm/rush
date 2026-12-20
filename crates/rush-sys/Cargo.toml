@@ -10,9 +10,11 @@ publish.workspace = true
 
 # Dependência externa só aqui (ADR 0002): chamadas cruas da API do Windows
 # para token restrito, Job Object, lista de handles herdados e seções de
-# memória compartilhada.
+# memória compartilhada; o crate `windows` dá as projeções WinRT das
+# notificações (toasts) e dos controles de mídia do sistema (SMTC).
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+windows.workspace = true
 
 # Só para o exemplo `sampler` (perfilador por amostragem das ferramentas de
 # desempenho): tabelas de processos/threads e ciclos por thread.

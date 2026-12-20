@@ -228,6 +228,29 @@ impl Theme {
         }
     }
 
+    /// A tinta do texto é escura (a interface está sobre fundo claro)?
+    pub fn light_ui(&self) -> bool {
+        luminance(self.text) < 0.3
+    }
+
+    /// Aviso (conexão não segura, pop-up bloqueado): âmbar legível no fundo.
+    pub fn warning(&self) -> Color {
+        if self.light_ui() {
+            Color::hex(0x9a5200)
+        } else {
+            Color::hex(0xffc46b)
+        }
+    }
+
+    /// Erro e ações destrutivas (download que falhou, bloquear).
+    pub fn danger(&self) -> Color {
+        if self.light_ui() {
+            Color::hex(0xb3261e)
+        } else {
+            Color::hex(0xff8f8f)
+        }
+    }
+
     /// Cor do fundo da janela (degradê vertical) na linha `y` de `h`.
     pub fn frame_at(&self, y: f32, h: f32) -> Color {
         let t = (y / h.max(1.0)).clamp(0.0, 1.0);
@@ -251,6 +274,22 @@ pub fn current() -> Theme {
 /// Troca o tema em uso (o `App` chama ao aplicar as configurações).
 pub fn set_current(t: Theme) {
     CURRENT.with(|c| c.set(Some(t)));
+    if let Ok(mut s) = SHARED.lock() {
+        *s = Some(t);
+    }
+}
+
+/// Cópia do tema da janela para outras threads (páginas internas montadas
+/// fora da thread da interface).
+static SHARED: std::sync::Mutex<Option<Theme>> = std::sync::Mutex::new(None);
+
+/// O tema em uso visto de qualquer thread (escuro antes da janela aplicar).
+pub fn shared() -> Theme {
+    SHARED
+        .lock()
+        .ok()
+        .and_then(|s| *s)
+        .unwrap_or_else(Theme::default_dark)
 }
 
 // ------------------------------------------------------------ fundo

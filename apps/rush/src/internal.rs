@@ -56,33 +56,10 @@ kbd { font-family: monospace; font-size: 12px; background: #ebe7f5; color: #4a46
 </div>
 "#;
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
+/// Página de erro de uma navegação (rede, DNS, certificado): ver
+/// `internal_pages::error_page`.
 pub fn error_page(url: &str, message: &str) -> String {
-    format!(
-        r#"<!doctype html><title>Erro ao carregar</title>
-<style>
-body {{ margin: 0; background: #f5f3fa; color: #2a2737; font-family: sans-serif; }}
-.box {{ max-width: 560px; margin: 0 auto; padding: 110px 28px; }}
-h1 {{ font-size: 26px; margin: 0 0 10px; }}
-.url {{ color: #6d5bd0; word-break: break-all; }}
-pre {{ background: #ebe7f5; color: #4a4660; padding: 12px 14px; border-radius: 8px; white-space: pre-wrap; }}
-p {{ color: #5d596f; }}
-</style>
-<div class="box">
-<h1>Não foi possível abrir a página</h1>
-<p class="url">{}</p>
-<pre>{}</pre>
-<p>Verifique o endereço e a conexão. Pressione F5 para tentar de novo.</p>
-</div>"#,
-        escape(url),
-        escape(message)
-    )
+    crate::internal_pages::error_page(url, message)
 }
 
 /// Pasta do perfil (cookies, cache HTTP): `RUSH_PROFILE`, senão
@@ -149,8 +126,10 @@ impl ResourceLoader for AppLoader {
     }
 
     fn fetch(&self, url: &str) -> Result<Resource, String> {
-        // Configurações, boas-vindas e aviso do modo só HTTPS.
-        if let Some(html) = crate::privileged::page_html(url) {
+        // Configurações, boas-vindas e aviso do modo só HTTPS; histórico,
+        // favoritos e downloads (com os dados embutidos).
+        let page = crate::privileged::page_html(url).or_else(|| crate::internal_pages::page(url));
+        if let Some(html) = page {
             return Ok(Resource {
                 url: url.into(),
                 status: 200,

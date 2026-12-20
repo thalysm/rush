@@ -232,6 +232,7 @@ fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
             title: t,
             host,
             loading: *loading,
+            pinned: false,
         })
         .collect();
     let m = Metrics {
@@ -328,6 +329,7 @@ fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
                 host: i.host,
                 favicon: None,
                 loading: i.loading,
+                pinned: false,
             })
             .collect();
         hud.paint_tabs(p, &g, &views, 1, t);

@@ -57,6 +57,9 @@ impl App {
             Hit::Downloads => Target::Downloads,
             Hit::Tab(i) => id(i).map_or(Target::None, Target::Tab),
             Hit::TabClose(i) => id(i).map_or(Target::None, Target::TabClose),
+            Hit::Extra(super::sidebar::XHit::TabAudio(i)) => {
+                id(i).map_or(Target::None, Target::TabAudio)
+            }
             _ => Target::None,
         }
     }
@@ -84,6 +87,7 @@ impl App {
                     display_host(t.url())
                 },
                 loading: t.loading,
+                pinned: t.pinned,
             })
             .collect();
         let tab = (!self.tabs.is_empty()).then(|| self.tabs.active());
@@ -100,6 +104,10 @@ impl App {
             downloads: self.download_progress(),
         };
         self.ui_anim.sync(&input, now);
+        // Som das abas (a HUD cria o estado das abas novas sem ele).
+        for t in self.tabs.iter() {
+            self.ui_anim.set_tab_audio(t.id, t.audible, t.muted);
+        }
     }
 
     /// Voltar, avançar, recarregar/parar, página inicial (se ligada) e o
@@ -200,6 +208,7 @@ impl App {
                 },
                 favicon: t.content.as_ref().and_then(|c| c.favicon.as_ref()),
                 loading: t.loading,
+                pinned: t.pinned,
             })
             .collect();
         self.ui_anim
@@ -303,9 +312,11 @@ impl App {
         self.request_frame();
     }
 
-    /// Lote de downloads em andamento: fração concluída (`None`: nenhum).
+    /// Downloads em andamento: fração dos bytes já recebidos (`None`:
+    /// nenhum; tamanho desconhecido conta só o que já chegou).
     pub(super) fn download_progress(&self) -> Option<f32> {
-        let (done, total) = self.downloads_batch;
-        (done < total).then(|| done as f32 / total.max(1) as f32)
+        crate::downloads::lock()
+            .active_progress()
+            .map(|(frac, _)| frac.unwrap_or(0.05))
     }
 }

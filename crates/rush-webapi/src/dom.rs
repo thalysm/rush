@@ -402,7 +402,11 @@ fn queue_img_load(s: &mut State, id: NodeId) {
     let has_src = s.doc.element(id).is_some_and(|e| {
         e.attr("src").is_some_and(|v| !v.is_empty()) || e.attr("srcset").is_some()
     });
-    if has_src {
+    // Já há um `load` pendente (ex.: `src` posto antes de inserir): um só.
+    let pending = s.tasks.iter().any(
+        |t| matches!(t, Task::Event { target: Target::Node(n), kind: "load", .. } if *n == id),
+    );
+    if has_src && !pending {
         s.tasks.push_back(Task::Event {
             target: Target::Node(id),
             kind: "load",
@@ -483,6 +487,10 @@ pub(crate) fn remove_attr(rt: &mut Runtime, id: NodeId, name: &str) {
 
 fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: bool) {
     if !connected {
+        // Imagens carregam mesmo fora do documento (`new Image()`).
+        if tag == "img" && matches!(name, "src" | "srcset") {
+            with(|s| queue_img_load(s, id));
+        }
         return;
     }
     match (tag, name) {
@@ -1116,6 +1124,26 @@ fn get_by_tag(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         s.doc
             .descendants(id)
             .filter(|&d| s.doc.tag(d).is_some_and(|t| tag == "*" || t == tag))
+            .collect()
+    });
+    Ok(node_list(rt, &r))
+}
+
+/// `getElementsByTagNameNS(ns, localName)`: o documento não guarda
+/// namespaces (o XML passa pelo parser de HTML), então casa pelo nome local
+/// — a parte depois do prefixo, como em `soap:Envelope` — e qualquer `ns`
+/// vale como `*`.
+fn get_by_tag_ns(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let local = str_arg(rt, args, 1)?.to_ascii_lowercase();
+    let r: Vec<NodeId> = with(|s| {
+        s.doc
+            .descendants(id)
+            .filter(|&d| {
+                s.doc.tag(d).is_some_and(|t| {
+                    local == "*" || t.rsplit(':').next().is_some_and(|l| l == local)
+                })
+            })
             .collect()
     });
     Ok(node_list(rt, &r))
@@ -3490,6 +3518,12 @@ fn get_complete(_: &mut Runtime, _: Value, _: &[Value]) -> R {
 fn img_natural(rt: &mut Runtime, this: Value, attr: &str) -> R {
     let id = this_node(rt, this)?;
     let n = with(|s| {
+        let has_attr = s.doc.element(id).is_some_and(|e| e.attr(attr).is_some());
+        if !has_attr {
+            if let Some((w, h)) = crate::webgl::natural_size(s, id) {
+                return if attr == "width" { w as f64 } else { h as f64 };
+            }
+        }
         s.doc
             .element(id)
             .and_then(|e| e.attr(attr))
@@ -3852,7 +3886,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     }
     for p in [element, document] {
         method(rt, p, "getElementsByTagName", get_by_tag, 1);
-        method(rt, p, "getElementsByTagNameNS", get_by_tag, 2);
+        method(rt, p, "getElementsByTagNameNS", get_by_tag_ns, 2);
         method(rt, p, "getElementsByClassName", get_by_class, 1);
     }
     method(rt, fragment, "getElementById", get_element_by_id, 1);

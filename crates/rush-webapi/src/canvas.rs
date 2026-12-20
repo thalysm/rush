@@ -58,6 +58,14 @@ fn ensure_ctx(s: &mut State, id: NodeId) -> &mut CanvasRec {
     s.canvases.get_mut(&id).unwrap()
 }
 
+/// Imagem de um canvas usado como fonte (2D ou WebGL).
+fn source_image(s: &mut State, id: NodeId) -> Image {
+    if let Some(img) = crate::webgl::canvas_image(s, id) {
+        return img;
+    }
+    ensure_ctx(s, id).ctx.image().clone()
+}
+
 fn affine_from_args(rt: &mut Runtime, args: &[Value], start: usize) -> Result<Affine, Value> {
     Ok(Affine::new(
         num_arg(rt, args, start)? as f32,
@@ -98,6 +106,9 @@ fn resize(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let w = num_arg(rt, args, 1)?.clamp(0.0, 32768.0) as u32;
     let h = num_arg(rt, args, 2)?.clamp(0.0, 32768.0) as u32;
     with(|s| {
+        if crate::webgl::resize(s, id, w, h) {
+            return;
+        }
         let rec = ensure_ctx(s, id);
         rec.ctx.resize(w, h);
     });
@@ -107,6 +118,9 @@ fn resize(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 fn to_data_url(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = node_arg(rt, args, 0)?;
     let url = with(|s| {
+        if let Some(u) = crate::webgl::data_url(s, id) {
+            return u;
+        }
         let rec = ensure_ctx(s, id);
         if rec.ctx.width() == 0 || rec.ctx.height() == 0 {
             "data:,".to_string()
@@ -724,7 +738,7 @@ fn new_pattern(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         return Ok(Value::Null);
     };
     let id = with(|s| {
-        let img = ensure_ctx(s, src).ctx.image().clone();
+        let img = source_image(s, src);
         let id = s.next_canvas_obj;
         s.next_canvas_obj += 1;
         s.canvas_patterns.insert(
@@ -763,7 +777,7 @@ fn draw_image(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let dw = num_arg(rt, args, 8)? as f32;
     let dh = num_arg(rt, args, 9)? as f32;
     with(|s| {
-        let img = ensure_ctx(s, src).ctx.image().clone();
+        let img = source_image(s, src);
         ensure_ctx(s, id)
             .ctx
             .draw_image(&img, sx, sy, sw, sh, dx, dy, dw, dh);
@@ -842,7 +856,11 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
 
 /// Sincroniza `<canvas>` alterados para `page.images` com a chave `__canvas:<id>`.
 pub(crate) fn sync_to_page(s: &mut State, images: &mut rush_layout::Images) {
+    let gl = &s.webgl.ctxs;
     for (&node, rec) in &mut s.canvases {
+        if gl.contains_key(&node) {
+            continue;
+        }
         let g = rec.ctx.generation();
         if rec.synced_gen == g {
             continue;

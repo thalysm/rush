@@ -128,6 +128,22 @@ impl CookieJar {
         self.dirty
     }
 
+    /// Todos os cookies guardados.
+    pub fn list(&self) -> &[Cookie] {
+        &self.cookies
+    }
+
+    /// Apaga os cookies que satisfazem `pred`. Devolve quantos saíram.
+    pub fn remove_where(&mut self, pred: impl Fn(&Cookie) -> bool) -> usize {
+        let before = self.cookies.len();
+        self.cookies.retain(|c| !pred(c));
+        let n = before - self.cookies.len();
+        if n > 0 {
+            self.dirty = true;
+        }
+        n
+    }
+
     /// Apaga todos os cookies (marca para gravar o pote vazio).
     pub fn clear(&mut self) {
         self.cookies.clear();

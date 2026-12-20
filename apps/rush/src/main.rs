@@ -2,36 +2,53 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod bookmarks;
 mod convert;
+mod downloads;
 #[cfg(test)]
 mod eme_e2e;
 mod headless;
+mod history;
 mod host;
 mod hud;
 mod icon_sheet;
 mod icons;
 mod internal;
+mod internal_api;
+mod internal_pages;
 mod isolated;
 mod js;
 mod json;
 mod media;
 mod mse_player;
+mod notify;
 #[cfg(windows)]
 mod overlay;
 mod perf;
+mod permissions;
+#[cfg(windows)]
+mod playready;
 mod policy;
 mod privileged;
+mod platform;
+mod platform_ipc;
+mod platform_ui;
+#[cfg(windows)]
+mod protected_media;
 mod raster;
 mod renderer;
 mod session;
 mod settings;
 mod shortcuts;
 mod storage;
+mod tab_audio;
 mod theme;
+mod sw;
 mod ui;
 mod video;
 mod vstats;
 mod webfonts;
+mod workspaces;
 
 use winit::event_loop::{ControlFlow, EventLoop};
 

@@ -33,12 +33,15 @@ mod mo;
 mod modules;
 mod mse;
 mod net;
+mod platform;
 mod scripts;
 mod sheets;
 mod state;
 mod style_decl;
+mod wasm;
 pub mod subtle;
 pub mod url;
+mod webgl;
 mod window;
 mod worker;
 mod wrap;
@@ -52,6 +55,8 @@ use rush_js::embed as E;
 use rush_js::{ConsoleLevel, JsError, Runtime, Value};
 use rush_style::{Position, StyleContext};
 
+pub use platform::{Inbox, PlatformPort, PlatformReply};
+pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
 pub use rush_js::perf as js_perf;
 pub use state::{
@@ -70,6 +75,13 @@ const SOCKETS: &str = include_str!("sockets.js");
 const CANVAS: &str = include_str!("canvas.js");
 const XPATH: &str = include_str!("xpath.js");
 const EME: &str = include_str!("eme.js");
+/// Serviços de plataforma (platform.js) e as partes dele: IndexedDB, Cache
+/// API e Service Worker (colados nas marcas `@plataforma:...@`).
+const PLATFORM: &str = include_str!("platform.js");
+const IDB: &str = include_str!("idb.js");
+const CACHES: &str = include_str!("caches.js");
+const SW: &str = include_str!("sw.js");
+const WEBGL: &str = include_str!("webgl.js");
 
 /// O prelÃºdio completo (com Streams/Blob e EventSource/WebSocket colados
 /// nas marcas `@rede:...@`), montado uma vez.
@@ -77,7 +89,17 @@ fn prelude_source() -> &'static str {
     static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SRC.get_or_init(|| {
         let mut out = String::with_capacity(
-            PRELUDE.len() + STREAMS.len() + SOCKETS.len() + CANVAS.len() + XPATH.len() + EME.len(),
+            PRELUDE.len()
+                + STREAMS.len()
+                + SOCKETS.len()
+                + CANVAS.len()
+                + XPATH.len()
+                + EME.len()
+                + PLATFORM.len()
+                + IDB.len()
+                + CACHES.len()
+                + SW.len()
+                + WEBGL.len(),
         );
         for line in PRELUDE.split_inclusive('\n') {
             if line.trim_start().starts_with("// @rede:fluxos@") {
@@ -86,10 +108,21 @@ fn prelude_source() -> &'static str {
                 out.push_str(SOCKETS);
             } else if line.trim_start().starts_with("// @dom:canvas@") {
                 out.push_str(CANVAS);
+            } else if line.trim_start().starts_with("// @dom:webgl@") {
+                out.push_str(WEBGL);
             } else if line.trim_start().starts_with("// @dom:xpath@") {
                 out.push_str(XPATH);
             } else if line.trim_start().starts_with("// @midia:eme@") {
                 out.push_str(EME);
+            } else if line.trim_start().starts_with("// @plataforma@") {
+                for l in PLATFORM.split_inclusive('\n') {
+                    match l.trim() {
+                        "// @plataforma:idb@" => out.push_str(IDB),
+                        "// @plataforma:caches@" => out.push_str(CACHES),
+                        "// @plataforma:sw@" => out.push_str(SW),
+                        _ => out.push_str(l),
+                    }
+                }
             } else {
                 out.push_str(line);
             }
@@ -112,6 +145,11 @@ pub struct Options {
     pub cookies: Vec<(String, String)>,
     /// Destino do log (console, erros). Sem isto, vai para o stderr.
     pub log: Option<LogFn>,
+    /// Serviços de plataforma (IndexedDB, Cache API, permissões...). Sem
+    /// porta, essas APIs não existem na página.
+    pub platform: Option<Arc<dyn PlatformPort>>,
+    /// O documento é o escopo global de um Service Worker (sw.js).
+    pub service_worker: bool,
 }
 
 impl Default for Options {
@@ -122,6 +160,8 @@ impl Default for Options {
             local_storage: Vec::new(),
             cookies: Vec::new(),
             log: None,
+            platform: None,
+            service_worker: false,
         }
     }
 }
@@ -177,6 +217,8 @@ impl WebRuntime {
         s.local_storage = opts.local_storage;
         s.cookies = opts.cookies;
         s.log = opts.log;
+        s.platform.port = opts.platform;
+        s.platform.service_worker = opts.service_worker;
         let mut rt = Runtime::new();
         rt.set_auto_microtasks(false);
         rt.set_console(|level, msg| {
@@ -235,6 +277,7 @@ impl WebRuntime {
             .expect("WebRuntime: estado ausente (entrada aninhada?)");
         std::mem::swap(&mut s.doc, &mut page.doc);
         std::mem::swap(&mut s.sheets, &mut page.sheets);
+        webgl::enter(&mut s, &page.images);
         state::install(s);
     }
 
@@ -242,6 +285,7 @@ impl WebRuntime {
         let mut s = state::uninstall();
         sheets::ensure(&mut s);
         crate::canvas::sync_to_page(&mut s, &mut page.images);
+        webgl::sync_to_page(&mut s, &mut page.images);
         // Sincroniza `<iframe srcdoc>` novos/editados para `page.frames`.
         let mut iframes: Vec<(NodeId, String)> = s.iframe_pending.drain().collect();
         for n in s.doc.descendants(NodeId::ROOT) {
@@ -293,6 +337,12 @@ impl WebRuntime {
 
     fn st_mut(&mut self) -> &mut State {
         self.state.as_mut().expect("WebRuntime: estado ausente")
+    }
+
+    /// Decodificador de imagens para as texturas WebGL (`texImage2D` com
+    /// `<img>`): o núcleo não decodifica (ADR 0002), o embutidor fornece.
+    pub fn set_image_decoder(&mut self, d: Arc<dyn rush_engine::ImageDecoder>) {
+        self.st_mut().webgl.decoder = Some(d);
     }
 
     /// FunÃ§Ã£o chamada (de qualquer thread) quando chega resposta da rede.
@@ -353,6 +403,7 @@ impl WebRuntime {
         let t0 = std::time::Instant::now();
         self.inside(page, |rt| {
             crate::worker::poll(rt);
+            crate::platform::poll(rt);
             let mut n = 0;
             if with(|s| std::mem::take(&mut s.after_layout_pending)) {
                 dom::call_hook(rt, "afterLayout", &[]);
@@ -508,7 +559,7 @@ impl WebRuntime {
     pub fn next_wake_time(&self) -> Option<f64> {
         let s = self.st();
         let now = s.now();
-        if !s.tasks.is_empty() {
+        if !s.tasks.is_empty() || s.platform.has_work() {
             return Some(now);
         }
         let mut t: Option<f64> = s
@@ -536,7 +587,10 @@ impl WebRuntime {
     /// animaÃ§Ã£o futuros podem existir: ver [`WebRuntime::next_wake_time`]).
     pub fn is_quiet(&self) -> bool {
         let s = self.st();
-        s.tasks.is_empty() && s.net.in_flight == 0
+        s.tasks.is_empty()
+            && s.net.in_flight == 0
+            && s.platform.pending() == 0
+            && !s.platform.has_work()
     }
 
     /// Timers ainda agendados.
@@ -1759,6 +1813,8 @@ fn setup(rt: &mut Runtime) {
     let n = rt.new_object();
     window::install(rt, n);
     modules::install_loader(rt);
+    let wasm_ctx = wasm::install(rt);
+    with(|s| s.wasm = wasm_ctx);
 
     match rt.eval_script(BUILTINS, "rush:builtins.js") {
         Ok(f) => {
@@ -2239,6 +2295,7 @@ fn collect_detached(rt: &mut Runtime) {
                 s.cssom_text.remove(id);
                 s.started_scripts.remove(id);
                 s.canvases.remove(id);
+                webgl::forget(s, *id);
             }
             s.initial_styles.retain(|n| !ids.contains(n));
             freed += ids.len();

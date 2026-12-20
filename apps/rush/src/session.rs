@@ -1,13 +1,15 @@
 //! Sessão salva (`<perfil>/session.json`) para "continuar de onde parei":
 //! as abas, a ordem, a ativa e o histórico de cada uma. O navegador manda
 //! um retrato a cada mudança; uma thread grava (no máximo uma vez por
-//! segundo, de forma atômica) e a saída grava o último na hora.
+//! segundo, de forma atômica) e a saída grava o último na hora. Vão junto
+//! as abas fixadas, silenciadas e o espaço de trabalho de cada aba.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
 use crate::json::Json;
+use crate::workspaces::Workspaces;
 
 const VERSION: f64 = 1.0;
 /// Entradas de histórico guardadas por aba (em volta da atual).
@@ -21,12 +23,17 @@ pub struct SavedTab {
     pub history: Vec<String>,
     /// Posição atual em `history`.
     pub index: usize,
+    pub pinned: bool,
+    pub muted: bool,
+    /// Espaço de trabalho (ver `workspaces.rs`).
+    pub group: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
     pub tabs: Vec<SavedTab>,
     pub active: usize,
+    pub workspaces: Workspaces,
 }
 
 fn url_ok(u: &str) -> bool {
@@ -43,6 +50,7 @@ impl SavedTab {
             title: title.chars().take(300).collect(),
             history: entries[start..end].to_vec(),
             index: index - start,
+            ..SavedTab::default()
         }
     }
 
@@ -67,10 +75,18 @@ impl Session {
                     "history",
                     Json::Arr(t.history.iter().map(|u| Json::str(u.as_str())).collect()),
                 );
+                if t.pinned {
+                    j.set("pinned", Json::Bool(true));
+                }
+                if t.muted {
+                    j.set("muted", Json::Bool(true));
+                }
+                j.set("group", Json::Num(t.group as f64));
                 j
             })
             .collect();
         o.set("tabs", Json::Arr(tabs));
+        o.set("workspaces", self.workspaces.to_json());
         o
     }
 
@@ -96,7 +112,11 @@ impl Session {
                 .unwrap_or(0.0)
                 .max(0.0) as usize;
             let title = t.get("title").and_then(Json::as_str).unwrap_or("");
-            tabs.push(SavedTab::new(title, &history, index));
+            let mut saved = SavedTab::new(title, &history, index);
+            saved.pinned = t.bool("pinned").unwrap_or(false);
+            saved.muted = t.bool("muted").unwrap_or(false);
+            saved.group = t.u64("group").unwrap_or(0);
+            tabs.push(saved);
             if tabs.len() >= MAX_TABS {
                 break;
             }
@@ -106,9 +126,17 @@ impl Session {
             .and_then(Json::as_f64)
             .unwrap_or(0.0)
             .max(0.0) as usize;
+        let workspaces = j
+            .get("workspaces")
+            .map(Workspaces::from_json)
+            .unwrap_or_default();
+        for t in &mut tabs {
+            t.group = workspaces.fix(t.group);
+        }
         Session {
             active: active.min(tabs.len().saturating_sub(1)),
             tabs,
+            workspaces,
         }
     }
 }
@@ -217,6 +245,7 @@ mod tests {
                 SavedTab::new("Curta", &["about:home".to_string()], 5),
             ],
             active: 1,
+            ..Session::default()
         };
         assert_eq!(s.tabs[0].history.len(), MAX_HISTORY);
         assert_eq!(s.tabs[0].url(), Some("https://a.test/70"));
@@ -241,6 +270,7 @@ mod tests {
         let s = Session {
             tabs: vec![SavedTab::new("t", &["https://c.test/".to_string()], 0)],
             active: 0,
+            ..Session::default()
         };
         w.update(s.clone());
         w.flush();
@@ -249,5 +279,23 @@ mod tests {
         w.forget();
         assert!(load(&p).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_muted_and_workspaces_survive() {
+        let mut s = Session::default();
+        let w = s.workspaces.add("Trabalho");
+        s.workspaces.active = w;
+        let mut a = SavedTab::new("Fixa", &["https://fixa.test/".to_string()], 0);
+        a.pinned = true;
+        a.muted = true;
+        let mut b = SavedTab::new("B", &["https://b.test/".to_string()], 0);
+        b.group = w;
+        s.tabs = vec![a, b];
+        let back = Session::from_json(&Json::parse(&s.to_json().to_compact()).unwrap());
+        assert_eq!(back, s);
+        // Espaço que sumiu: a aba volta para o primeiro.
+        let j = Json::parse(r#"{"tabs":[{"group":7,"history":["https://c.test/"]}]}"#).unwrap();
+        assert_eq!(Session::from_json(&j).tabs[0].group, 0);
     }
 }

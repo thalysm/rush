@@ -316,7 +316,7 @@ fn decode(rt: &mut Runtime, kind: TaKind, b: &[u8]) -> Value {
 
 fn buf_len(rt: &Runtime, b: ObjRef) -> Option<usize> {
     match &rt.heap.obj(b).kind {
-        ObjKind::ArrayBuffer(d) if !d.detached => Some(d.data.len()),
+        ObjKind::ArrayBuffer(d) if !d.is_detached() => Some(d.byte_len()),
         _ => None,
     }
 }
@@ -360,7 +360,7 @@ fn ta_get_index(rt: &mut Runtime, o: ObjRef, i: usize) -> Value {
     let mut tmp = [0u8; 8];
     if let ObjKind::ArrayBuffer(d) = &rt.heap.obj(b).kind {
         let at = off + i * size;
-        tmp[..size].copy_from_slice(&d.data[at..at + size]);
+        d.read(at, &mut tmp[..size]);
     }
     decode(rt, k, &tmp[..size])
 }
@@ -377,7 +377,7 @@ fn ta_put(rt: &mut Runtime, o: ObjRef, i: usize, e: &Elem) {
     encode(k, e, &mut tmp);
     if let ObjKind::ArrayBuffer(d) = &mut rt.heap.obj_mut(b).kind {
         let at = off + i * size;
-        d.data[at..at + size].copy_from_slice(&tmp[..size]);
+        d.write(at, &tmp[..size]);
     }
 }
 
@@ -513,6 +513,7 @@ fn alloc_buffer(
             detached: false,
             shared,
             max_len: max,
+            ext: None,
         })),
     )))
 }
@@ -594,10 +595,10 @@ fn ab_byte_length(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
 fn ab_max_byte_length(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let o = this_buffer(rt, this, "maxByteLength")?;
     let d = buf_data(rt, o);
-    let n = if d.detached {
+    let n = if d.is_detached() {
         0
     } else {
-        d.max_len.unwrap_or(d.data.len())
+        d.max_len.unwrap_or(d.byte_len())
     };
     Ok(Value::Number(n as f64))
 }
@@ -609,7 +610,7 @@ fn ab_resizable(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
 
 fn ab_detached(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let o = this_buffer(rt, this, "detached")?;
-    Ok(Value::Bool(buf_data(rt, o).detached))
+    Ok(Value::Bool(buf_data(rt, o).is_detached()))
 }
 
 fn ab_slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
@@ -628,7 +629,7 @@ fn ab_slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     };
     let nb = alloc_buffer(rt, proto, n, None, shared)?;
     if n > 0 {
-        let bytes = buf_data(rt, o).data[a..a + n].to_vec();
+        let bytes = buf_data(rt, o).copy_range(a, a + n).unwrap_or_default();
         if let ObjKind::ArrayBuffer(d) = &mut rt.heap.obj_mut(nb).kind {
             d.data.copy_from_slice(&bytes);
         }
@@ -645,7 +646,7 @@ fn ab_resize(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
             rt.type_error("Method ArrayBuffer.prototype.resize called on incompatible receiver")
         );
     };
-    if d.detached {
+    if d.is_detached() {
         return Err(rt.type_error("Cannot resize a detached ArrayBuffer"));
     }
     if n > max {
@@ -670,6 +671,9 @@ fn transfer(rt: &mut Runtime, this: Value, args: &[Value], keep_resizable: bool)
     } else {
         to_index(rt, arg(args, 0), "length")?
     };
+    if buf_data(rt, o).ext.is_some() {
+        return Err(rt.type_error("Cannot transfer a WebAssembly.Memory buffer"));
+    }
     let max = if keep_resizable {
         buf_data(rt, o).max_len
     } else {
@@ -703,10 +707,11 @@ fn ab_transfer_fixed(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 pub(crate) fn clone_buffer(rt: &mut Runtime, o: ObjRef) -> Result<ObjRef, Value> {
     let (data, max, shared) = {
         let d = buf_data(rt, o);
-        if d.detached {
+        if d.is_detached() {
             return Err(rt.type_error("Cannot clone a detached ArrayBuffer"));
         }
-        (d.data.clone(), d.max_len, d.shared)
+        let n = d.byte_len();
+        (d.copy_range(0, n).unwrap_or_default(), d.max_len, d.shared)
     };
     let proto = if shared {
         rt.realm.shared_array_buffer_proto
@@ -1455,7 +1460,9 @@ fn dv_get(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     let size = kind.size();
     let (b, at) = dv_pos(rt, o, arg(args, 0), size)?;
     let little = rt.to_boolean(arg(args, 1));
-    let mut tmp = buf_data(rt, b).data[at..at + size].to_vec();
+    let mut tmp = buf_data(rt, b)
+        .copy_range(at, at + size)
+        .unwrap_or_else(|| vec![0; size]);
     if !little {
         tmp.reverse();
     }
@@ -1481,7 +1488,7 @@ fn dv_set(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         bytes.reverse();
     }
     if let ObjKind::ArrayBuffer(d) = &mut rt.heap.obj_mut(b).kind {
-        d.data[at..at + size].copy_from_slice(bytes);
+        d.write(at, bytes);
     }
     Ok(Value::Undefined)
 }
@@ -1495,18 +1502,18 @@ fn dv_set(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 pub(crate) fn view_bytes(rt: &Runtime, v: Value) -> Option<Vec<u8>> {
     let o = v.as_object()?;
     match &rt.heap.obj(o).kind {
-        ObjKind::ArrayBuffer(d) => (!d.detached).then(|| d.data.clone()),
+        ObjKind::ArrayBuffer(d) => (!d.is_detached()).then(|| d.copy_range(0, d.byte_len()))?,
         ObjKind::TypedArray(_) | ObjKind::DataView(_) => {
             let (b, k, off, len) = view_parts(rt, o)?;
             let d = buf_data(rt, b);
-            if d.detached {
+            if d.is_detached() {
                 return None;
             }
             let bytes = match &rt.heap.obj(o).kind {
                 ObjKind::DataView(_) => len,
                 _ => len * k.size(),
             };
-            d.data.get(off..off + bytes).map(<[u8]>::to_vec)
+            d.copy_range(off, off + bytes)
         }
         _ => None,
     }

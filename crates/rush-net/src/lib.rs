@@ -28,6 +28,7 @@
 //! cookies nunca vão para o log. `RUSH_HTTP2=0` desliga o HTTP/2.
 
 mod cache;
+pub mod certs;
 mod conn;
 mod cookies;
 mod cors;
@@ -59,6 +60,7 @@ use rush_engine::{
 use url::Url;
 
 pub use cache::CacheStats;
+pub use certs::CertInfo;
 pub use prefs::NetPrefs;
 pub use psl::registrable_domain;
 
@@ -278,6 +280,65 @@ impl NetLoader {
         self.inner.jar().len()
     }
 
+    /// Certificado da última conexão TLS com `host` (painel do site).
+    pub fn cert_info(&self, host: &str) -> Option<CertInfo> {
+        certs::info_for(host)
+    }
+
+    /// "Continuar mesmo assim" na página de erro de certificado: aceita o
+    /// certificado inválido de `host` até o navegador fechar.
+    pub fn allow_invalid_cert(&self, host: &str) {
+        certs::allow_invalid(host);
+    }
+
+    /// Cookies do site de `host` (o domínio registrável e os subdomínios).
+    pub fn cookies_for_site(&self, host: &str) -> Vec<CookieInfo> {
+        let site = site_of_host(host);
+        self.inner
+            .jar()
+            .list()
+            .iter()
+            .filter(|c| in_site(&c.domain, &site))
+            .map(|c| CookieInfo {
+                name: c.name.clone(),
+                domain: c.domain.clone(),
+                path: c.path.clone(),
+                expires: c.expires,
+                secure: c.secure,
+                http_only: c.http_only,
+            })
+            .collect()
+    }
+
+    /// Apaga cookies criados desde `since_ms` (ms Unix; todos se `None`),
+    /// só do site de `host` se houver. Devolve quantos saíram.
+    pub fn clear_cookies_where(&self, since_ms: Option<i64>, host: Option<&str>) -> usize {
+        let site = host.map(site_of_host);
+        let n = self.inner.jar().remove_where(|c| {
+            since_ms.map_or(true, |t| c.creation >= t)
+                && site.as_deref().map_or(true, |s| in_site(&c.domain, s))
+        });
+        if n > 0 {
+            self.inner.save_cookies();
+        }
+        n
+    }
+
+    /// Apaga o cache HTTP gravado ou usado desde `since_ms` (todo se
+    /// `None`), só do site de `host` se houver.
+    pub fn clear_cache_where(&self, since_ms: Option<i64>, host: Option<&str>) -> usize {
+        let site = host.map(site_of_host);
+        self.inner
+            .cache
+            .clear_where(since_ms, &|url: &str| match &site {
+                None => true,
+                Some(s) => Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| in_site(h, s)))
+                    .unwrap_or(false),
+            })
+    }
+
     /// Troca as preferências de privacidade (valem para os próximos pedidos).
     pub fn set_prefs(&self, p: NetPrefs) {
         *self.inner.prefs.write().unwrap_or_else(|e| e.into_inner()) = p;
@@ -297,6 +358,38 @@ impl NetLoader {
     pub fn clear_cache(&self) {
         self.inner.cache.clear();
     }
+}
+
+/// Resumo de um cookie para a interface (sem o valor).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CookieInfo {
+    pub name: String,
+    pub domain: String,
+    pub path: String,
+    /// Segundos Unix; `None` para cookie de sessão.
+    pub expires: Option<i64>,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+/// Site (domínio registrável) de um host; IPs e `localhost` ficam iguais.
+fn site_of_host(host: &str) -> String {
+    let h = host.trim().trim_start_matches('.').to_ascii_lowercase();
+    if psl::is_ip(&h) || !h.contains('.') {
+        return h;
+    }
+    let r = psl::registrable_domain(&h);
+    if r.is_empty() {
+        h
+    } else {
+        r
+    }
+}
+
+/// `domain` é o próprio site ou um subdomínio dele.
+fn in_site(domain: &str, site: &str) -> bool {
+    let d = domain.trim_start_matches('.').to_ascii_lowercase();
+    d == site || d.ends_with(&format!(".{site}"))
 }
 
 impl Drop for Inner {
@@ -1624,6 +1717,36 @@ mod tests {
             Some("https://b.com/p")
         );
         assert_eq!(n.resolve("https://a.com/", "javascript:void(0)"), None);
+    }
+
+    #[test]
+    fn clears_cookies_and_cache_by_site_and_time() {
+        let n = NetLoader::new();
+        assert!(n.set_document_cookie("https://www.a.test/", "x=1; Max-Age=3600"));
+        n.set_document_cookie("https://sub.a.test/", "y=2");
+        n.set_document_cookie("https://b.test/", "z=3; Max-Age=3600");
+        assert_eq!(n.cookies_for_site("www.a.test").len(), 2);
+        assert_eq!(n.cookies_for_site("b.test")[0].name, "z");
+        // Nada criado no futuro.
+        assert_eq!(n.clear_cookies_where(Some(i64::MAX), None), 0);
+        assert_eq!(n.clear_cookies_where(None, Some("a.test")), 2);
+        assert_eq!(n.cookie_count(), 1);
+        let now = date::now_ms();
+        for (key, url) in [("k1", "https://a.test/x"), ("k2", "https://b.test/y")] {
+            n.inner.cache.store(cache::Entry {
+                key: key.into(),
+                url: url.into(),
+                status: 200,
+                response_time: now,
+                request_time: now,
+                ..Default::default()
+            });
+        }
+        assert_eq!(n.clear_cache_where(None, Some("www.a.test")), 1);
+        assert!(n.inner.cache.lookup("k1").is_none());
+        assert!(n.inner.cache.lookup("k2").is_some());
+        assert_eq!(n.clear_cache_where(Some(now + 10_000), None), 0);
+        assert_eq!(n.clear_cache_where(None, None), 1);
     }
 
     #[test]

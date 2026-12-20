@@ -33,6 +33,7 @@ use rush_ipc::{
 
 use crate::convert;
 use crate::internal::AppLoader;
+use crate::platform::{self, Route};
 
 /// Como isolar as páginas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +74,8 @@ pub enum HostEvent {
     },
     /// O processo acabou (queda, travamento, mensagem inválida).
     Gone(String),
+    /// A página começou (`true`) ou parou de tocar som (ícone na aba).
+    Audio(bool),
 }
 
 pub type Sink = Arc<dyn Fn(u64, HostEvent) + Send + Sync>;
@@ -96,6 +99,8 @@ struct Shared {
     sockets: Mutex<HashMap<u32, Arc<dyn SocketHandle>>>,
     sink: Sink,
     gone_sent: AtomicBool,
+    /// Som da aba (silenciar, quem toca, regra de reprodução automática).
+    audio: Arc<crate::tab_audio::TabAudio>,
 }
 
 impl Shared {
@@ -239,6 +244,7 @@ impl Host {
             sockets: Mutex::new(HashMap::new()),
             sink,
             gone_sent: AtomicBool::new(false),
+            audio: Arc::default(),
         });
         spawn_reader(shared.clone(), from_child, loader.clone())?;
         watchdog()
@@ -273,6 +279,11 @@ impl Host {
 
     pub fn alive(&self) -> bool {
         !self.shared.dead.load(Ordering::Relaxed)
+    }
+
+    /// Som da aba (silenciar, tocando agora, reprodução automática).
+    pub fn audio(&self) -> &crate::tab_audio::TabAudio {
+        &self.shared.audio
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -333,6 +344,14 @@ impl Host {
         let storage_entries = origin_of(&final_url)
             .map(|orig| crate::storage::shared_storage().load_origin(&orig))
             .unwrap_or_default();
+        // Serviços de plataforma: o documento novo, a origem travada e o
+        // Service Worker que o controla (lido de forma síncrona pela página).
+        let controller = crate::sw::controller_for(&final_url);
+        platform::attach(self.id, &final_url, self.sender(), controller, false);
+        self.send(&ToRenderer::PlatformEvent {
+            name: "sw.init".into(),
+            data: controller.map_or(rush_ipc::PVal::Null, crate::sw::controller_info),
+        });
         if let Ok(mut l) = self.shared.lock.lock() {
             *l = Some(final_url);
         }
@@ -343,6 +362,30 @@ impl Host {
             entries: storage_entries,
         });
         self.send(&ToRenderer::Commit(commit));
+    }
+
+    /// Como mandar mensagens a este renderer de outra thread (eventos de
+    /// plataforma, respostas atrasadas).
+    pub fn sender(&self) -> platform::Sender {
+        let w = Arc::downgrade(&self.shared);
+        Arc::new(move |m: &ToRenderer| w.upgrade().is_some_and(|s| s.send(m)))
+    }
+
+    /// Este renderer passa a rodar o Service Worker de `url` (a origem fica
+    /// travada no script). `init`: registração e versão (`sw.init`).
+    pub fn start_service_worker(&mut self, url: &str, script: &[u8], init: rush_ipc::PVal) {
+        self.site = site_of(url);
+        if let Ok(mut l) = self.shared.lock.lock() {
+            *l = Some(url.to_string());
+        }
+        self.send(&ToRenderer::PlatformEvent {
+            name: "sw.init".into(),
+            data: init,
+        });
+        self.send(&ToRenderer::StartServiceWorker {
+            url: url.to_string(),
+            script: script.to_vec(),
+        });
     }
 
     /// Viewport (px CSS) e superfície de `w`×`h` px físicos. A seção só é
@@ -413,6 +456,7 @@ impl Host {
     /// Aba em segundo plano: o renderer solta layout e raster, e a seção
     /// some dos dois lados.
     pub fn hide(&mut self) {
+        platform::set_visible(self.id, false);
         self.send(&ToRenderer::Visibility(false));
         self.send(&ToRenderer::Resize {
             view: self.view,
@@ -424,6 +468,7 @@ impl Host {
 
     pub fn show(&mut self, view: Viewport, size: (u32, u32)) {
         self.resize(view, size);
+        platform::set_visible(self.id, true);
         self.send(&ToRenderer::Visibility(true));
     }
 
@@ -469,6 +514,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        platform::detach(self.id);
         self.loader.net.flush();
         self.shared.send(&ToRenderer::Shutdown);
         // Fechar o cano encerra a thread (`--single-process`); o processo
@@ -522,7 +568,8 @@ fn spawn_reader(
     std::thread::Builder::new()
         .name(format!("rush-host-{}", shared.id))
         .spawn(move || {
-            let media = crate::media::MediaManager::new();
+            let media = crate::media::MediaManager::with_audio(Arc::clone(&shared.audio));
+            media.set_host(shared.id);
             {
                 let sh = Arc::clone(&shared);
                 media.set_cdm_notify(move |m| {
@@ -636,20 +683,60 @@ fn spawn_reader(
                             shared.send(&ToRenderer::Cdm(r));
                         }
                     }
+                    ToBrowser::Platform { id, method, args } => {
+                        if platform::route_of(&method) == Route::Window {
+                            (shared.sink)(
+                                shared.id,
+                                HostEvent::Msg(ToBrowser::Platform { id, method, args }),
+                            );
+                        } else {
+                            let w = Arc::downgrade(&shared);
+                            platform::call(
+                                shared.id,
+                                &method,
+                                args,
+                                Box::new(move |result| {
+                                    if let Some(s) = w.upgrade() {
+                                        s.send(&ToRenderer::PlatformReply { id, result });
+                                    }
+                                }),
+                            );
+                        }
+                    }
                     ToBrowser::MediaCommand { id, cmd } => {
                         let cmd = autoplay.filter(shared.id, id, cmd);
                         let sh = Arc::clone(&shared);
                         let l: Arc<dyn rush_engine::ResourceLoader> =
                             Arc::clone(&loader) as Arc<dyn rush_engine::ResourceLoader>;
                         let fwd = Arc::new(Mutex::new(FrameForward::default()));
-                        media.handle_command(id, cmd, &l, &move |msg| match msg {
+                        let dispose = matches!(cmd, rush_ipc::MediaCommandKind::Dispose);
+                        // Reprodução automática bloqueada para o site: sem
+                        // gesto recente da pessoa, o `play()` volta a pausar.
+                        let refuse = matches!(cmd, rush_ipc::MediaCommandKind::Play)
+                            && !shared.audio.may_start();
+                        let send = move |msg| match msg {
                             ToRenderer::MediaFrame { id, w, h, rgba } => {
                                 forward_video_frame(&sh, &fwd, id, w, h, rgba);
                             }
                             m => {
+                                if let ToRenderer::MediaState(st) = &m {
+                                    let on = !st.paused && !st.ended && !st.error;
+                                    if let Some(a) = sh.audio.update(st.id, on) {
+                                        (sh.sink)(sh.id, HostEvent::Audio(a));
+                                    }
+                                }
                                 sh.send(&m);
                             }
-                        });
+                        };
+                        media.handle_command(id, cmd, &l, &send);
+                        if refuse {
+                            media.handle_command(id, rush_ipc::MediaCommandKind::Pause, &l, &send);
+                        }
+                        if dispose {
+                            if let Some(a) = shared.audio.update(id, false) {
+                                (shared.sink)(shared.id, HostEvent::Audio(a));
+                            }
+                        }
                     }
                     // Canal das páginas internas: só de um processo travado
                     // numa delas (about:settings e afins).
@@ -660,6 +747,20 @@ fn spawn_reader(
                     {
                         shared.hostile("canal das páginas internas fora delas");
                         break;
+                    }
+                    // Histórico, favoritos e downloads: as chamadas aos dados
+                    // rodam fora da janela (listas grandes, arquivos) e a
+                    // resposta volta direto pelo canal.
+                    ToBrowser::Privileged(text) if is_data_call(&shared, &text) => {
+                        let sh = Arc::clone(&shared);
+                        let l = Arc::clone(&loader);
+                        let _ = std::thread::Builder::new()
+                            .name("rush-internal".into())
+                            .spawn(move || {
+                                if let Some(reply) = crate::internal_api::handle_call(&l, &text) {
+                                    sh.send(&ToRenderer::Privileged(reply));
+                                }
+                            });
                     }
                     m => (shared.sink)(shared.id, HostEvent::Msg(m)),
                 }
@@ -679,6 +780,14 @@ fn spawn_reader(
             shared.gone(reason);
         })
         .map(|_| ())
+}
+
+/// Pedido `call` do canal vindo de `about:history`, `about:bookmarks` ou
+/// `about:downloads` (o processo já passou pela trava de origem).
+fn is_data_call(shared: &Shared, text: &str) -> bool {
+    let lock = shared.lock.lock().ok().and_then(|l| l.clone());
+    lock.as_deref().is_some_and(crate::internal_api::is_internal)
+        && crate::internal_api::is_call(text)
 }
 
 fn cookie_allowed(shared: &Shared, url: &str) -> bool {
@@ -998,6 +1107,22 @@ fn net_worker() {
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
         let req = police(lock.as_deref(), convert::request_from_ipc(job.req))
             .and_then(crate::policy::content_filter);
+        // Documento controlado por Service Worker: o worker responde primeiro.
+        if let Ok(r) = &req {
+            let controller = platform::client(shared.id).and_then(|c| c.controller);
+            if let Some(reg) = controller {
+                let out = match crate::sw::intercept(reg, Some(shared.id), r) {
+                    crate::sw::Intercept::Response(resp) => Some(Ok(orb_filter(r, resp))),
+                    crate::sw::Intercept::Error(e) => Some(Err(e)),
+                    crate::sw::Intercept::Network => None,
+                };
+                if let Some(out) = out {
+                    deliver(&shared, job.id, job.nav_gen, job.streaming, r, out);
+                    shared.in_flight.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        }
         if job.streaming {
             let cancel = Arc::new(AtomicBool::new(false));
             if let Ok(mut st) = shared.streams.lock() {
@@ -1045,6 +1170,48 @@ fn net_worker() {
         });
         shared.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Entrega uma resposta pronta (do Service Worker) pelo caminho do pedido.
+fn deliver(
+    shared: &Arc<Shared>,
+    id: u32,
+    nav_gen: u64,
+    streaming: bool,
+    req: &Request,
+    out: Result<Response, String>,
+) {
+    if !streaming {
+        let result = out.map(|mut res| {
+            res.body.truncate(rush_ipc::MAX_BODY);
+            convert::response_to_ipc(res)
+        });
+        shared.send(&ToRenderer::FetchDone { id, result });
+        return;
+    }
+    let error = match out {
+        Ok(res) => {
+            let mut sink = IpcStreamSink {
+                shared,
+                id,
+                nav_gen,
+                req,
+                cancel: Arc::new(AtomicBool::new(false)),
+                orb_blocked: false,
+                sent_bytes: 0,
+            };
+            if sink.head(&res) && !res.body.is_empty() {
+                for chunk in res.body.chunks(256 << 10) {
+                    if !sink.data(chunk) {
+                        break;
+                    }
+                }
+            }
+            None
+        }
+        Err(e) => Some(e),
+    };
+    shared.send(&ToRenderer::StreamEnd { id, error });
 }
 
 // ------------------------------------------------------------------ vigia
@@ -1116,6 +1283,9 @@ fn watch() {
 /// Resultado de uma busca de navegação: documento ou anexo para download.
 pub struct NavFetch {
     pub resource: Resource,
+    /// A resposta virou download (`Content-Disposition: attachment` ou um
+    /// tipo que o navegador não mostra): `Some(nome sugerido)`. O download
+    /// já segue no gerenciador, pela mesma conexão.
     pub attachment: Option<Option<String>>,
 }
 
@@ -1150,38 +1320,113 @@ pub fn parse_content_disposition_attachment(value: &str) -> Option<Option<String
 /// detectando respostas `Content-Disposition: attachment` para download.
 pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFetch, String> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        let mut res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            loader.request(&Request::get(url))
-        }))
-        .unwrap_or_else(|_| Err("falha interna da rede".into()))?;
-        let attachment = res
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
-            .and_then(|(_, v)| parse_content_disposition_attachment(v));
-        let content_type = res
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
-        if attachment.is_none() {
-            res.body.truncate(rush_ipc::MAX_BODY);
+        let mut sink = NavSink::default();
+        // Service Worker ativo para a URL responde primeiro (quebrado ou
+        // lento, a navegação segue pela rede); a resposta passa pelo mesmo
+        // sink, então anexos viram download nos dois caminhos.
+        let r = match crate::sw::intercept_navigation(url) {
+            Some(res) => {
+                if sink.head(&res) {
+                    sink.data(&res.body);
+                }
+                Ok(())
+            }
+            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loader.request_streaming(&Request::get(url), &mut sink)
+            }))
+            .unwrap_or_else(|_| Err("falha interna da rede".into())),
+        };
+        if sink.canceled {
+            // Como um download, mas sem arquivo: a aba fica onde estava.
+            let head = sink.head.unwrap_or_default();
+            return Ok(NavFetch {
+                resource: Resource {
+                    url: head.url,
+                    status: head.status,
+                    content_type: String::new(),
+                    body: Vec::new(),
+                },
+                attachment: Some(sink.name),
+            });
         }
+        if let Some(dl) = sink.download.take() {
+            // O corpo foi para o arquivo; o fim (ou a falha) fecha o download.
+            dl.complete(r);
+            let head = sink.head.unwrap_or_default();
+            return Ok(NavFetch {
+                resource: Resource {
+                    url: head.url,
+                    status: head.status,
+                    content_type: String::new(),
+                    body: Vec::new(),
+                },
+                attachment: Some(sink.name),
+            });
+        }
+        r?;
+        let head = sink.head.ok_or("resposta sem cabeçalho")?;
+        let content_type = head.header("content-type").unwrap_or_default();
         return Ok(NavFetch {
             resource: Resource {
-                url: res.url,
-                status: res.status,
+                url: head.url,
+                status: head.status,
                 content_type,
-                body: res.body,
+                body: sink.body,
             },
-            attachment,
+            attachment: None,
         });
     }
     fetch_document(loader, url).map(|resource| NavFetch {
         resource,
         attachment: None,
     })
+}
+
+/// Recebe a resposta de uma navegação: o documento vai para a memória
+/// (até `MAX_BODY`); um anexo, ou um tipo que o navegador não mostra, vira
+/// download no meio do caminho, sem pedir de novo.
+#[derive(Default)]
+struct NavSink {
+    head: Option<Response>,
+    body: Vec<u8>,
+    download: Option<crate::downloads::DownloadSink>,
+    name: Option<String>,
+    /// O usuário desistiu no "salvar como": nada a mostrar nem baixar.
+    canceled: bool,
+}
+
+impl BodySink for NavSink {
+    fn head(&mut self, resp: &Response) -> bool {
+        let mut head = resp.clone();
+        head.body = Vec::new();
+        let attachment = resp
+            .header("content-disposition")
+            .and_then(|v| parse_content_disposition_attachment(&v));
+        let ok = (200..300).contains(&resp.status);
+        let renderable =
+            crate::downloads::renderable_mime(&resp.header("content-type").unwrap_or_default());
+        if ok && (attachment.is_some() || !renderable) {
+            let name = attachment.flatten();
+            self.download = crate::downloads::begin_from_response(resp, name.as_deref(), None);
+            self.canceled = self.download.is_none();
+            self.name = name;
+            if self.canceled {
+                self.head = Some(head);
+                return false;
+            }
+        }
+        self.head = Some(head);
+        true
+    }
+
+    fn data(&mut self, chunk: &[u8]) -> bool {
+        if let Some(d) = self.download.as_mut() {
+            return d.data(chunk);
+        }
+        let room = rush_ipc::MAX_BODY.saturating_sub(self.body.len());
+        self.body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        true
+    }
 }
 
 /// Busca o documento de uma navegação (no navegador, nunca no renderer).

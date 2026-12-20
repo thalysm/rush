@@ -27,6 +27,8 @@ rush-core = { path = "crates/rush-core" }
 rush-webapi = { path = "crates/rush-webapi" }
 rush-canvas = { path = "crates/rush-canvas" }
 rush-media = { path = "crates/rush-media" }
+rush-wasm = { path = "crates/rush-wasm" }
+rush-webgl = { path = "crates/rush-webgl" }
 # Adaptadores de plataforma
 rush-net = { path = "crates/rush-net" }
 rush-text = { path = "crates/rush-text" }
@@ -37,6 +39,8 @@ rush-cdm = { path = "crates/rush-cdm" }
 # Processos (ADR 0005): protocolo próprio e adaptador do sistema
 rush-ipc = { path = "crates/rush-ipc" }
 rush-sys = { path = "crates/rush-sys" }
+# Armazenamento das páginas (IndexedDB, Cache API, cota)
+rush-storage = { path = "crates/rush-storage" }
 
 # Dependências externas: só nas bordas (ver docs/adr/0002)
 winit = "0.30.13"
@@ -60,6 +64,13 @@ windows = { version = "0.62", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Foundation",
+    "Media",
+    "Storage_Streams",
+    "UI_Notifications",
+    "Data_Xml_Dom",
 ] }
 # Necessário ao `#[implement]` do `windows` (objetos COM de retorno).
 windows-core = "0.62"
@@ -73,11 +84,14 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Pipes",
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.dev]
@@ -101,7 +115,13 @@ opt-level = 3
 [profile.dev.package.rush-js]
 opt-level = 3
 
+[profile.dev.package.rush-wasm]
+opt-level = 3
+
 [profile.dev.package.rush-svg]
+opt-level = 3
+
+[profile.dev.package.rush-webgl]
 opt-level = 3
 
 [profile.release]

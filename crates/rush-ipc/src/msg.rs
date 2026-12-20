@@ -7,10 +7,11 @@
 //! o processo na primeira mensagem inválida.
 
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
+use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -273,6 +274,9 @@ pub enum Disposition {
     Background,
     /// Nova aba em primeiro plano (`target="_blank"`, `window.open`).
     NewTab,
+    /// `window.open` sem gesto recente da pessoa: o navegador bloqueia
+    /// (com aviso) a não ser que o site tenha permissão de pop-ups.
+    Popup,
 }
 
 /// Diagnóstico do motor para o rodapé.
@@ -300,7 +304,7 @@ pub struct RendererPrefs {
 }
 
 /// Teto de uma mensagem do canal privilegiado (páginas `about:`).
-pub const MAX_PRIVILEGED: usize = 1 << 20;
+pub const MAX_PRIVILEGED: usize = 16 << 20;
 /// Teto de um nome de fonte nas preferências.
 pub const MAX_FONT_NAME: usize = 128;
 
@@ -409,6 +413,31 @@ pub enum ToRenderer {
     Privileged(String),
     /// Preferências do usuário (configurações do navegador).
     Prefs(RendererPrefs),
+    /// Resposta a um `ToBrowser::Platform` (mesmo `id`).
+    PlatformReply {
+        id: u32,
+        result: std::result::Result<PVal, String>,
+    },
+    /// Evento de plataforma sem pedido (`versionchange` do IndexedDB,
+    /// `BroadcastChannel`, teclas de mídia, mensagens do Service Worker...).
+    PlatformEvent {
+        name: String,
+        data: PVal,
+    },
+    /// A janela entrou ou saiu da tela cheia por fora da página (`Esc`,
+    /// `F11`): o documento atualiza `fullscreenElement`.
+    FullscreenChanged(bool),
+    /// Resposta a um `ToBrowser::RequestPermission`.
+    PermissionResult {
+        id: u32,
+        state: PermissionState,
+    },
+    /// Este processo passa a rodar um Service Worker: `url` é o script
+    /// (e a origem travada), `script` o código já buscado pelo navegador.
+    StartServiceWorker {
+        url: String,
+        script: Vec<u8>,
+    },
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -461,7 +490,56 @@ pub enum MediaCommandKind {
     /// `HTMLMediaElement.setMediaKeys`: o `MediaKeys` (número da página)
     /// que decifra as amostras deste elemento, ou nenhum.
     SetMediaKeys(Option<u32>),
+    /// Caminho protegido (EME com CDM do sistema, como o PlayReady): o
+    /// `MediaSource` do elemento passa a tocar no pipeline do sistema. Os
+    /// segmentos vão inteiros (sem demux no renderer) pelos comandos
+    /// `Protected*`; duração, fim do fluxo, play/pause/busca/volume/
+    /// velocidade seguem pelos comandos de sempre.
+    ProtectedOpen,
+    /// `MediaSource.addSourceBuffer(mime)` no pipeline do sistema. `sb` é o
+    /// número do `SourceBuffer` na página.
+    ProtectedAddBuffer {
+        sb: u32,
+        mime: String,
+    },
+    /// `MediaSource.removeSourceBuffer`.
+    ProtectedRemoveBuffer {
+        sb: u32,
+    },
+    /// `SourceBuffer.appendBuffer(data)`: o segmento inteiro, como veio.
+    ProtectedAppend {
+        sb: u32,
+        data: Vec<u8>,
+    },
+    /// `SourceBuffer.remove(start, end)`.
+    ProtectedRemove {
+        sb: u32,
+        start: f64,
+        end: f64,
+    },
+    /// `SourceBuffer.abort()`.
+    ProtectedAbort {
+        sb: u32,
+    },
+    /// `SourceBuffer.timestampOffset`.
+    ProtectedTimestampOffset {
+        sb: u32,
+        offset: f64,
+    },
+    /// `SourceBuffer.appendWindowStart`/`appendWindowEnd`.
+    ProtectedAppendWindow {
+        sb: u32,
+        start: f64,
+        end: f64,
+    },
 }
+
+/// Teto de um segmento do caminho protegido (um `appendBuffer`).
+pub const MAX_PROTECTED_SEGMENT: usize = 48 << 20;
+/// Teto de `SourceBuffer`s de um elemento no caminho protegido.
+pub const MAX_PROTECTED_BUFFERS: usize = 8;
+/// Teto do tipo MIME de um `SourceBuffer`.
+pub const MAX_MIME: usize = 1024;
 
 /// Faixa de um `SourceBuffer` (MSE).
 #[derive(Clone, Debug, PartialEq)]
@@ -646,6 +724,23 @@ pub enum ToBrowser {
     /// navegador (JSON). O navegador confere o documento travado no
     /// processo; de qualquer outro, é violação de protocolo.
     Privileged(String),
+    /// Chamada a um serviço de plataforma (ver [`crate::platform`]); a
+    /// resposta volta em `ToRenderer::PlatformReply` com o mesmo `id`.
+    /// A origem é a do processo (trava do navegador), nunca a que a página diz.
+    Platform {
+        id: u32,
+        method: String,
+        args: PVal,
+    },
+    /// Ponto único de permissão: a página quer saber (`prompt: false`) ou
+    /// pedir (`prompt: true`) acesso a `kind`. `gesture`: houve ativação do
+    /// usuário recente. A resposta é `ToRenderer::PermissionResult`.
+    RequestPermission {
+        id: u32,
+        kind: PermissionKind,
+        prompt: bool,
+        gesture: bool,
+    },
 }
 
 // --------------------------------------------------------------- validação
@@ -1103,6 +1198,44 @@ impl ToRenderer {
                 e.f32(p.min_font_size);
                 e.finish()
             }
+            ToRenderer::PlatformReply { id, result } => {
+                let mut e = Enc::new(27);
+                e.u32(*id);
+                match result {
+                    Ok(v) => {
+                        e.bool(true);
+                        v.put(&mut e);
+                    }
+                    Err(msg) => {
+                        e.bool(false);
+                        e.str(msg);
+                    }
+                }
+                e.finish()
+            }
+            ToRenderer::PlatformEvent { name, data } => {
+                let mut e = Enc::new(28);
+                e.str(name);
+                data.put(&mut e);
+                e.finish()
+            }
+            ToRenderer::FullscreenChanged(on) => {
+                let mut e = Enc::new(29);
+                e.bool(*on);
+                e.finish()
+            }
+            ToRenderer::PermissionResult { id, state } => {
+                let mut e = Enc::new(30);
+                e.u32(*id);
+                state.put(&mut e);
+                e.finish()
+            }
+            ToRenderer::StartServiceWorker { url, script } => {
+                let mut e = Enc::new(31);
+                e.str(url);
+                e.bytes(script);
+                e.finish()
+            }
         }
     }
 
@@ -1369,6 +1502,34 @@ impl ToRenderer {
                     min_font_size: d.f32_in(0.0, 72.0)?,
                 })
             }
+            27 => {
+                let id = d.u32()?;
+                let result = if d.bool()? {
+                    Ok(PVal::get(&mut d, 0)?)
+                } else {
+                    Err(d.str(MAX_TEXT)?)
+                };
+                ToRenderer::PlatformReply { id, result }
+            }
+            28 => {
+                let name = d.str(crate::platform::MAX_METHOD)?;
+                if !method_ok(&name) {
+                    return Err(DecodeError("nome de evento inválido"));
+                }
+                ToRenderer::PlatformEvent {
+                    name,
+                    data: PVal::get(&mut d, 0)?,
+                }
+            }
+            29 => ToRenderer::FullscreenChanged(d.bool()?),
+            30 => ToRenderer::PermissionResult {
+                id: d.u32()?,
+                state: PermissionState::get(&mut d)?,
+            },
+            31 => ToRenderer::StartServiceWorker {
+                url: d.str(MAX_URL)?,
+                script: d.bytes(MAX_BODY)?.to_vec(),
+            },
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1708,6 +1869,42 @@ impl ToBrowser {
                             e.u32(*k);
                         }
                     }
+                    MediaCommandKind::ProtectedOpen => e.u8(14),
+                    MediaCommandKind::ProtectedAddBuffer { sb, mime } => {
+                        e.u8(15);
+                        e.u32(*sb);
+                        e.str(mime);
+                    }
+                    MediaCommandKind::ProtectedRemoveBuffer { sb } => {
+                        e.u8(16);
+                        e.u32(*sb);
+                    }
+                    MediaCommandKind::ProtectedAppend { sb, data } => {
+                        e.u8(17);
+                        e.u32(*sb);
+                        e.bytes(data);
+                    }
+                    MediaCommandKind::ProtectedRemove { sb, start, end } => {
+                        e.u8(18);
+                        e.u32(*sb);
+                        e.u64(start.to_bits());
+                        e.u64(end.to_bits());
+                    }
+                    MediaCommandKind::ProtectedAbort { sb } => {
+                        e.u8(19);
+                        e.u32(*sb);
+                    }
+                    MediaCommandKind::ProtectedTimestampOffset { sb, offset } => {
+                        e.u8(20);
+                        e.u32(*sb);
+                        e.u64(offset.to_bits());
+                    }
+                    MediaCommandKind::ProtectedAppendWindow { sb, start, end } => {
+                        e.u8(21);
+                        e.u32(*sb);
+                        e.u64(start.to_bits());
+                        e.u64(end.to_bits());
+                    }
                 }
                 e.finish()
             }
@@ -1724,6 +1921,26 @@ impl ToBrowser {
             ToBrowser::Privileged(m) => {
                 let mut e = Enc::new(64);
                 e.str(m);
+                e.finish()
+            }
+            ToBrowser::Platform { id, method, args } => {
+                let mut e = Enc::new(35);
+                e.u32(*id);
+                e.str(method);
+                args.put(&mut e);
+                e.finish()
+            }
+            ToBrowser::RequestPermission {
+                id,
+                kind,
+                prompt,
+                gesture,
+            } => {
+                let mut e = Enc::new(36);
+                e.u32(*id);
+                kind.put(&mut e);
+                e.bool(*prompt);
+                e.bool(*gesture);
                 e.finish()
             }
         }
@@ -1860,6 +2077,7 @@ impl ToBrowser {
                     0 => Disposition::Current,
                     1 => Disposition::Background,
                     2 => Disposition::NewTab,
+                    3 => Disposition::Popup,
                     _ => return Err(DecodeError("destino inválido")),
                 },
             },
@@ -2063,6 +2281,47 @@ impl ToBrowser {
                     } else {
                         None
                     }),
+                    14 => MediaCommandKind::ProtectedOpen,
+                    15 => {
+                        let sb = d.u32()?;
+                        let mime = d.str(MAX_MIME)?;
+                        if mime.is_empty() || mime.chars().any(char::is_control) {
+                            return Err(DecodeError("tipo de SourceBuffer inválido"));
+                        }
+                        MediaCommandKind::ProtectedAddBuffer { sb, mime }
+                    }
+                    16 => MediaCommandKind::ProtectedRemoveBuffer { sb: d.u32()? },
+                    17 => {
+                        let sb = d.u32()?;
+                        let data = d.bytes(MAX_PROTECTED_SEGMENT)?.to_vec();
+                        if data.is_empty() {
+                            return Err(DecodeError("segmento vazio"));
+                        }
+                        MediaCommandKind::ProtectedAppend { sb, data }
+                    }
+                    18 => {
+                        let sb = d.u32()?;
+                        let start = media_time(&mut d, false)?;
+                        let end = media_time(&mut d, true)?;
+                        if start < 0.0 || end <= start {
+                            return Err(DecodeError("intervalo de remoção inválido"));
+                        }
+                        MediaCommandKind::ProtectedRemove { sb, start, end }
+                    }
+                    19 => MediaCommandKind::ProtectedAbort { sb: d.u32()? },
+                    20 => MediaCommandKind::ProtectedTimestampOffset {
+                        sb: d.u32()?,
+                        offset: media_time(&mut d, false)?,
+                    },
+                    21 => {
+                        let sb = d.u32()?;
+                        let start = media_time(&mut d, false)?;
+                        let end = media_time(&mut d, true)?;
+                        if start < 0.0 || end <= start {
+                            return Err(DecodeError("janela de anexação inválida"));
+                        }
+                        MediaCommandKind::ProtectedAppendWindow { sb, start, end }
+                    }
                     _ => return Err(DecodeError("comando de mídia desconhecido")),
                 };
                 ToBrowser::MediaCommand { id, cmd }
@@ -2070,6 +2329,24 @@ impl ToBrowser {
             33 => ToBrowser::Fullscreen(d.bool()?),
             34 => ToBrowser::Cdm(crate::eme::get_request(&mut d)?),
             64 => ToBrowser::Privileged(d.str(MAX_PRIVILEGED)?),
+            35 => {
+                let id = d.u32()?;
+                let method = d.str(crate::platform::MAX_METHOD)?;
+                if !method_ok(&method) {
+                    return Err(DecodeError("nome de método inválido"));
+                }
+                ToBrowser::Platform {
+                    id,
+                    method,
+                    args: PVal::get(&mut d, 0)?,
+                }
+            }
+            36 => ToBrowser::RequestPermission {
+                id: d.u32()?,
+                kind: PermissionKind::get(&mut d)?,
+                prompt: d.bool()?,
+                gesture: d.bool()?,
+            },
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;

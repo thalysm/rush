@@ -98,6 +98,14 @@ pub struct Tab<C> {
     pub nav_seq: u64,
     pub scroll_y: f32,
     pub content: Option<C>,
+    /// Aba fixada: só o ícone, no topo, em todos os espaços de trabalho.
+    pub pinned: bool,
+    /// Som silenciado pela pessoa.
+    pub muted: bool,
+    /// A página está tocando som agora (ícone de alto-falante).
+    pub audible: bool,
+    /// Espaço de trabalho (grupo de abas) a que pertence.
+    pub group: u64,
 }
 
 impl<C> Tab<C> {
@@ -111,6 +119,10 @@ pub struct Tabs<C> {
     tabs: Vec<Tab<C>>,
     active: usize,
     next_id: u64,
+    /// Espaço de trabalho visível: só as abas dele (e as fixadas) aparecem.
+    group: u64,
+    /// Última aba ativa de cada espaço, para voltar a ela ao trocar.
+    last_active: Vec<(u64, TabId)>,
 }
 
 impl<C> Default for Tabs<C> {
@@ -119,6 +131,8 @@ impl<C> Default for Tabs<C> {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
+            group: 0,
+            last_active: Vec::new(),
         }
     }
 }
@@ -140,15 +154,138 @@ impl<C> Tabs<C> {
             nav_seq: 0,
             scroll_y: 0.0,
             content: None,
+            pinned: false,
+            muted: false,
+            audible: false,
+            group: self.group,
         };
+        // Abas novas nunca entram no meio das fixadas.
         let at = if self.tabs.is_empty() {
             0
         } else {
-            self.active + 1
+            (self.active + 1).max(self.pinned_count())
         };
         self.tabs.insert(at, tab);
         self.active = at;
         id
+    }
+
+    /// Quantas abas fixadas há (elas ficam sempre no começo da lista).
+    pub fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pinned).count()
+    }
+
+    /// A aba aparece no espaço de trabalho atual?
+    pub fn is_visible(&self, tab: &Tab<C>) -> bool {
+        tab.pinned || tab.group == self.group
+    }
+
+    /// Índices das abas visíveis, na ordem da lista.
+    pub fn visible_indices(&self) -> Vec<usize> {
+        (0..self.tabs.len())
+            .filter(|&i| self.is_visible(&self.tabs[i]))
+            .collect()
+    }
+
+    /// Move a aba `id` para a posição `to` (na lista inteira). Fixadas ficam
+    /// entre as fixadas e as outras depois delas. A aba ativa continua ativa.
+    pub fn move_tab(&mut self, id: TabId, to: usize) -> bool {
+        let Some(from) = self.index_of(id) else {
+            return false;
+        };
+        let active = self.tabs[self.active].id;
+        let tab = self.tabs.remove(from);
+        let pins = self.pinned_count();
+        let to = if tab.pinned {
+            to.min(pins)
+        } else {
+            to.clamp(pins, self.tabs.len())
+        };
+        self.tabs.insert(to, tab);
+        self.active = self.index_of(active).unwrap_or(0);
+        from != to
+    }
+
+    /// Fixa ou solta uma aba. Fixar leva para o fim das fixadas; soltar,
+    /// para logo depois delas.
+    pub fn set_pinned(&mut self, id: TabId, pinned: bool) {
+        let Some(i) = self.index_of(id) else { return };
+        if self.tabs[i].pinned == pinned {
+            return;
+        }
+        let pins = self.pinned_count();
+        self.tabs[i].pinned = pinned;
+        // A aba solta continua no espaço que está à vista.
+        if !pinned {
+            self.tabs[i].group = self.group;
+        }
+        let to = if pinned { pins } else { pins - 1 };
+        self.move_tab(id, to);
+    }
+
+    /// Espaço de trabalho atual.
+    pub fn group(&self) -> u64 {
+        self.group
+    }
+
+    /// Mostra outro espaço de trabalho e volta à última aba ativa dele.
+    /// Devolve `false` se o espaço não tem abas (quem chama abre uma).
+    pub fn switch_group(&mut self, group: u64) -> bool {
+        if !self.tabs.is_empty() {
+            let cur = self.tabs[self.active].id;
+            self.remember_active(cur);
+        }
+        self.group = group;
+        let remembered = self
+            .last_active
+            .iter()
+            .find(|(g, _)| *g == group)
+            .and_then(|(_, id)| self.index_of(*id))
+            .filter(|&i| self.tabs[i].group == group || self.tabs[i].pinned);
+        let first =
+            (0..self.tabs.len()).find(|&i| self.tabs[i].group == group && !self.tabs[i].pinned);
+        match remembered.or(first) {
+            Some(i) => {
+                self.active = i;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn remember_active(&mut self, id: TabId) {
+        let g = self.group;
+        self.last_active.retain(|(x, _)| *x != g);
+        self.last_active.push((g, id));
+    }
+
+    /// Passa a aba para outro espaço de trabalho (solta se fixada).
+    pub fn set_group(&mut self, id: TabId, group: u64) {
+        if let Some(t) = self.get_mut(id) {
+            t.group = group;
+        }
+        if self.tabs.iter().any(|t| t.id == id && t.pinned) {
+            self.set_pinned(id, false);
+            if let Some(t) = self.get_mut(id) {
+                t.group = group;
+            }
+        }
+        self.fix_active();
+    }
+
+    /// Ativa uma aba visível perto da ativa, se a ativa saiu de vista.
+    fn fix_active(&mut self) {
+        if self.tabs.is_empty() || self.is_visible(&self.tabs[self.active]) {
+            return;
+        }
+        let vis = self.visible_indices();
+        if let Some(&i) = vis
+            .iter()
+            .find(|&&i| i > self.active)
+            .or_else(|| vis.iter().rev().find(|&&i| i < self.active))
+        {
+            self.active = i;
+        }
     }
 
     /// Fecha a aba. Retorna `false` se era a última (quem chama decide o que fazer).
@@ -163,7 +300,17 @@ impl<C> Tabs<C> {
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
+        self.fix_active();
         true
+    }
+
+    pub fn get(&self, id: TabId) -> Option<&Tab<C>> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// A aba na posição `i` da lista inteira.
+    pub fn at(&self, i: usize) -> Option<&Tab<C>> {
+        self.tabs.get(i)
     }
 
     pub fn index_of(&self, id: TabId) -> Option<usize> {
@@ -176,11 +323,15 @@ impl<C> Tabs<C> {
         }
     }
 
+    /// Próxima (ou anterior) aba visível, dando a volta.
     pub fn activate_next(&mut self, step: isize) {
-        let n = self.tabs.len() as isize;
-        if n > 0 {
-            self.active = (self.active as isize + step).rem_euclid(n) as usize;
+        let vis = self.visible_indices();
+        let n = vis.len() as isize;
+        if n == 0 {
+            return;
         }
+        let pos = vis.iter().position(|&i| i == self.active).unwrap_or(0) as isize;
+        self.active = vis[(pos + step).rem_euclid(n) as usize];
     }
 
     pub fn active_index(&self) -> usize {
@@ -395,6 +546,66 @@ mod tests {
         assert!(!t.close(c), "a última aba não é fechada aqui");
         t.activate_next(1);
         assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn pinned_tabs_stay_first_and_moves_keep_active() {
+        let mut t: Tabs<()> = Tabs::new();
+        let a = t.open();
+        let b = t.open();
+        let c = t.open();
+        let d = t.open();
+        t.set_pinned(c, true);
+        let order = |t: &Tabs<()>| t.iter().map(|x| x.id).collect::<Vec<_>>();
+        assert_eq!(order(&t), [c, a, b, d]);
+        assert_eq!(t.active().id, d);
+        t.set_pinned(d, true);
+        assert_eq!(order(&t), [c, d, a, b]);
+        assert_eq!(t.pinned_count(), 2);
+        // Aba comum não entra entre as fixadas, nem fixada sai delas.
+        t.move_tab(b, 0);
+        assert_eq!(order(&t), [c, d, b, a]);
+        t.move_tab(c, 9);
+        assert_eq!(order(&t), [d, c, b, a]);
+        assert_eq!(t.active().id, d, "a ativa continua ativa");
+        t.move_tab(b, 9);
+        assert_eq!(order(&t), [d, c, a, b]);
+        // Nova aba depois das fixadas, mesmo com uma fixada ativa.
+        t.activate(0);
+        let e = t.open();
+        assert_eq!(order(&t), [d, c, e, a, b]);
+        t.set_pinned(d, false);
+        assert_eq!(order(&t), [c, d, e, a, b]);
+        assert!(!t.get(d).unwrap().pinned);
+    }
+
+    #[test]
+    fn workspaces_hide_other_groups() {
+        let mut t: Tabs<()> = Tabs::new();
+        let a = t.open();
+        let p = t.open();
+        t.set_pinned(p, true);
+        assert!(!t.switch_group(7), "espaço vazio");
+        let b = t.open();
+        assert_eq!(t.get(b).unwrap().group, 7);
+        let vis: Vec<_> = t
+            .visible_indices()
+            .iter()
+            .map(|&i| t.at(i).unwrap().id)
+            .collect();
+        assert_eq!(vis, [p, b], "fixadas aparecem em todos os espaços");
+        t.activate_next(1);
+        assert_eq!(t.active().id, p);
+        t.activate_next(1);
+        assert_eq!(t.active().id, b);
+        assert!(t.switch_group(0));
+        assert_eq!(t.active().id, p, "a fixada era a ativa ao sair do espaço 0");
+        t.activate(t.index_of(a).unwrap());
+        assert!(t.switch_group(7));
+        assert_eq!(t.active().id, b, "volta à última ativa do espaço");
+        t.set_group(b, 0);
+        assert_ne!(t.active().id, b, "a aba saiu de vista");
+        assert_eq!(t.active().id, p);
     }
 
     #[test]

@@ -44,9 +44,7 @@ pub enum Target {
     Downloads,
     Tab(TabId),
     TabClose(TabId),
-    /// Indicador de áudio da aba (gancho para silenciar; a janela ainda não
-    /// testa o clique nele).
-    #[allow(dead_code)]
+    /// Indicador de áudio da aba (o clique silencia).
     TabAudio(TabId),
     FindPrev,
     FindNext,
@@ -61,6 +59,8 @@ pub struct TabInfo<'a> {
     pub title: &'a str,
     pub host: &'a str,
     pub loading: bool,
+    /// Fixada (só o ícone, na grade do topo): ao fechar, não vira fantasma.
+    pub pinned: bool,
 }
 
 /// Estado do navegador lido a cada quadro por [`Hud::sync`].
@@ -88,6 +88,8 @@ pub struct TabView<'a> {
     pub host: &'a str,
     pub favicon: Option<&'a Image>,
     pub loading: bool,
+    /// Fixada: só o ícone, centrado na célula da grade.
+    pub pinned: bool,
 }
 
 struct TabAnim {
@@ -101,6 +103,7 @@ struct TabAnim {
     spinner: IconAnimator,
     audible: bool,
     muted: bool,
+    pinned: bool,
 }
 
 impl TabAnim {
@@ -118,6 +121,7 @@ impl TabAnim {
             spinner: IconAnimator::new(Icon::Spinner),
             audible: false,
             muted: false,
+            pinned: info.pinned,
         }
     }
 }
@@ -427,6 +431,7 @@ impl Hud {
             if t.host != info.host {
                 t.host = info.host.to_string();
             }
+            t.pinned = info.pinned;
             t.spinner.set_playing(info.loading);
             let hovered = matches!(self.hover,
                 Target::Tab(id) | Target::TabClose(id) | Target::TabAudio(id) if id == info.id);
@@ -435,7 +440,7 @@ impl Hud {
         }
         // O que sobrou foi fechado: vira fantasma no lugar antigo.
         if animate {
-            for t in old {
+            for t in old.into_iter().filter(|t| !t.pinned) {
                 let slot = self
                     .last_index(t.id)
                     .map_or(next.len(), |i| i.min(next.len()));
@@ -559,6 +564,13 @@ impl Hud {
         Some(self.last.map_or(next, |l| next.max(l + FRAME)))
     }
 
+    /// Põe o cartão e a barra flutuante direto na posição de `g`, sem
+    /// deslizar (entrar e sair da tela cheia).
+    pub fn snap_slide(&mut self, g: &Geom) {
+        self.card_x.snap(card_edge(g));
+        self.peek.snap(0.0);
+    }
+
     /// O cartão ou a barra estão deslizando (a janela deve recompor tudo).
     pub fn is_sliding(&self) -> bool {
         !self.card_x.is_settled() || !self.peek.is_settled()
@@ -624,7 +636,19 @@ impl Hud {
         let step_of = |r: &Rect| r.h + gap;
         let mut rows = Vec::with_capacity(self.tabs.len() + self.ghosts.len());
         let mut d = 0.0f32;
-        let template = g.tabs.first().copied().unwrap_or(g.new_tab);
+        // Linha cheia (as fixadas são células menores; as de outros espaços
+        // de trabalho, vazias).
+        let template = g.new_tab;
+        // y de cada posição: o da própria aba ou, se ela está escondida, o da
+        // próxima visível (os fantasmas aparecem ali).
+        let mut ys = vec![g.new_tab.y; g.tabs.len() + 1];
+        for i in (0..g.tabs.len()).rev() {
+            ys[i] = if g.tabs[i].h > 0.0 {
+                g.tabs[i].y
+            } else {
+                ys[i + 1]
+            };
+        }
         let push_ghosts = |rows: &mut Vec<Row>, d: &mut f32, slot: usize, y: f32| {
             for (gi, gh) in self
                 .ghosts
@@ -646,7 +670,18 @@ impl Hud {
             }
         };
         for (i, r) in g.tabs.iter().enumerate() {
-            push_ghosts(&mut rows, &mut d, i, r.y);
+            push_ghosts(&mut rows, &mut d, i, ys[i]);
+            if r.h <= 0.0 {
+                // Aba de outro espaço: fora da lista.
+                rows.push(Row {
+                    tab: Some(i),
+                    ghost: 0,
+                    rect: *r,
+                    visible: *r,
+                    alpha: 0.0,
+                });
+                continue;
+            }
             let f = self
                 .tabs
                 .get(i)
@@ -659,7 +694,9 @@ impl Hud {
                 visible: Rect::new(rect.x, rect.y, rect.w, rect.h * f),
                 alpha: f,
             });
-            d -= step_of(r) * (1.0 - f);
+            if !self.tabs.get(i).is_some_and(|t| t.pinned) {
+                d -= step_of(r) * (1.0 - f);
+            }
         }
         let end_y = g.new_tab.y;
         push_ghosts(&mut rows, &mut d, g.tabs.len(), end_y);
@@ -729,6 +766,11 @@ impl Hud {
                     let hover = t.hover.value.clamp(0.0, 1.0);
                     if !is_active && hover > 0.01 {
                         p.rrect(r, 9.0, th.hover.fade(hover * a));
+                    }
+                    if v.pinned {
+                        paint_pinned(p, r, t, v, a, now);
+                        p.c.set_clip(cur);
+                        continue;
                     }
                     let cy = r.y + r.h / 2.0;
                     if v.loading {
@@ -807,6 +849,29 @@ impl Hud {
     }
 }
 
+/// Aba fixada: célula com o ícone (ou o carregando) no meio e o som no
+/// canto.
+fn paint_pinned(p: &mut Painter, r: Rect, t: &TabAnim, v: &TabView, a: f32, now: Instant) {
+    let th = crate::theme::current();
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    if v.loading {
+        let st = t.spinner.state(now);
+        let ir = Rect::new(cx - 8.0, cy - 8.0, 16.0, 16.0);
+        icons::draw(p, Icon::Spinner, ir, th.accent.fade(a), &st, now);
+    } else if let Some(img) = v.favicon {
+        let dst = Rect::new((cx - 8.0) * p.s, (cy - 8.0) * p.s, 16.0 * p.s, 16.0 * p.s);
+        p.c.draw_image(img, dst, dst, &Radii::default(), a);
+    } else {
+        ui::site_badge_alpha(p, cx - 8.0, cy, v.host, a);
+    }
+    if t.audible || t.muted {
+        let b = Rect::new(r.right() - 15.0, r.y + 1.0, 14.0, 14.0);
+        p.circle(b.x + 7.0, b.y + 7.0, 7.5, th.popup.fade(a));
+        let st = t.audio.state(now);
+        icons::draw(p, Icon::Speaker, b.inset(1.5), th.text.fade(a), &st, now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,6 +883,7 @@ mod tests {
             title: "t",
             host: "h",
             loading: false,
+            pinned: false,
         }
     }
 

@@ -28,6 +28,14 @@ pub enum Action {
     ToggleCompact,
     Bookmark,
     Settings,
+    History,
+    Downloads,
+    Bookmarks,
+    MuteTab,
+    ClearData,
+    NextWorkspace,
+    PrevWorkspace,
+    Fullscreen,
 }
 
 /// Ação, chave no `settings.json`, nome na interface e atalhos padrão.
@@ -79,6 +87,39 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
         &["Ctrl+D"],
     ),
     (Action::Settings, "settings", "Configurações", &["Ctrl+,"]),
+    (Action::History, "history", "Histórico", &["Ctrl+H"]),
+    (Action::Downloads, "downloads", "Downloads", &["Ctrl+J"]),
+    (
+        Action::Bookmarks,
+        "bookmarks",
+        "Gerenciador de favoritos",
+        &["Ctrl+Shift+O"],
+    ),
+    (
+        Action::MuteTab,
+        "mute_tab",
+        "Silenciar a aba",
+        &["Ctrl+Shift+M"],
+    ),
+    (
+        Action::ClearData,
+        "clear_data",
+        "Limpar dados de navegação",
+        &["Ctrl+Shift+Delete"],
+    ),
+    (
+        Action::NextWorkspace,
+        "next_workspace",
+        "Próximo espaço",
+        &["Ctrl+Alt+Right"],
+    ),
+    (
+        Action::PrevWorkspace,
+        "prev_workspace",
+        "Espaço anterior",
+        &["Ctrl+Alt+Left"],
+    ),
+    (Action::Fullscreen, "fullscreen", "Tela cheia", &["F11"]),
 ];
 
 impl Action {
@@ -427,6 +468,7 @@ mod tests {
         assert_eq!(km.lookup(&c("Ctrl+Shift+T")), Some(Action::ReopenTab));
         assert_eq!(km.lookup(&c("Ctrl+,")), Some(Action::Settings));
         assert_eq!(km.lookup(&c("F5")), Some(Action::Reload));
+        assert_eq!(km.lookup(&c("F11")), Some(Action::Fullscreen));
         assert_eq!(km.lookup(&c("Ctrl+K")), None);
         for (a, ..) in ACTIONS {
             assert!(!chords(&km, *a).is_empty(), "{a:?} sem atalho");

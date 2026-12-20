@@ -1,6 +1,7 @@
 // Canal das páginas internas com o navegador (`window.rushSettings`).
 // Instalado pelo renderer só no documento principal de about:settings,
-// about:welcome e about:https-only. Recebe `send` (texto para o navegador)
+// about:welcome, about:https-only, about:history, about:bookmarks e
+// about:downloads. Recebe `send` (texto para o navegador)
 // por parâmetro e devolve a função que recebe as respostas.
 (function (send) {
   'use strict';
@@ -93,7 +94,24 @@
     finishWelcome: function () { return post('finishWelcome'); },
     allowHttp: function (url) { return post('allowHttp', { url: url }); },
     back: function () { return post('back'); },
-    open: function (url) { return post('open', { url: url }); }
+    open: function (url) { return post('open', { url: url }); },
+    // Funções de dados de about:history, about:bookmarks e about:downloads:
+    // promessa com o resultado (ou rejeitada com o erro).
+    call: function (method, args) {
+      return post('call', { method: String(method), args: args === undefined ? {} : args })
+        .then(function (m) {
+          if (!m.ok) throw new Error(m.error || 'erro');
+          return m.value;
+        });
+    },
+    // Permissões dos sites: `value` é `[{ origin, permissions: [{ kind,
+    // label, state }] }]` (também na resposta de mudar e revogar).
+    permissions: function () { return post('permissions'); },
+    // `state`: 'granted', 'denied' ou null (revogar: volta a perguntar).
+    setPermission: function (origin, kind, state) {
+      return post('setPermission', { origin: origin, kind: kind, state: state == null ? null : state });
+    },
+    clearPermissions: function (origin) { return post('clearPermissions', { origin: origin }); }
   };
   if (Object.freeze) Object.freeze(api);
   Object.defineProperty(window, 'rushSettings', {

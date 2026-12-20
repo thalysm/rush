@@ -296,6 +296,33 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
                 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
             ],
         },
+        ToRenderer::PlatformReply {
+            id: 3,
+            result: Ok(PVal::list([
+                PVal::Null,
+                true.into(),
+                2.5.into(),
+                "db".into(),
+                vec![1u8, 2, 3].into(),
+            ])),
+        },
+        ToRenderer::PlatformReply {
+            id: 4,
+            result: Err("QuotaExceededError".into()),
+        },
+        ToRenderer::PlatformEvent {
+            name: "idb.versionchange".into(),
+            data: PVal::list([1.0.into(), PVal::Null]),
+        },
+        ToRenderer::FullscreenChanged(false),
+        ToRenderer::PermissionResult {
+            id: 9,
+            state: PermissionState::Denied,
+        },
+        ToRenderer::StartServiceWorker {
+            url: "https://a.test/sw.js".into(),
+            script: b"self.onfetch = null;".to_vec(),
+        },
     ]
 }
 
@@ -304,6 +331,55 @@ fn to_browser_samples() -> Vec<ToBrowser> {
         ToBrowser::MediaCommand {
             id: 3,
             cmd: MediaCommandKind::SetMediaKeys(Some(9)),
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedOpen,
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedAddBuffer {
+                sb: 2,
+                mime: "video/mp4; codecs=\"avc1.640028\"".into(),
+            },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedAppend {
+                sb: 2,
+                data: vec![0, 0, 0, 8, b'f', b't', b'y', b'p'],
+            },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedRemove {
+                sb: 2,
+                start: 0.0,
+                end: f64::INFINITY,
+            },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedAbort { sb: 2 },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedTimestampOffset {
+                sb: 2,
+                offset: -1.5,
+            },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedAppendWindow {
+                sb: 2,
+                start: 1.0,
+                end: f64::INFINITY,
+            },
+        },
+        ToBrowser::MediaCommand {
+            id: 3,
+            cmd: MediaCommandKind::ProtectedRemoveBuffer { sb: 2 },
         },
         ToBrowser::MediaCommand {
             id: 3,
@@ -492,6 +568,10 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             url: "https://d.com/".into(),
             disposition: Disposition::NewTab,
         },
+        ToBrowser::Open {
+            url: "https://popup.com/".into(),
+            disposition: Disposition::Popup,
+        },
         ToBrowser::Reload,
         ToBrowser::Pong(77),
         ToBrowser::Stats(PageStats {
@@ -573,6 +653,17 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             accept: ".png,image/*".into(),
             multiple: true,
         },
+        ToBrowser::Platform {
+            id: 5,
+            method: "idb.open".into(),
+            args: PVal::list(["db".into(), 2.0.into()]),
+        },
+        ToBrowser::RequestPermission {
+            id: 6,
+            kind: PermissionKind::Notifications,
+            prompt: true,
+            gesture: false,
+        },
     ]
 }
 
@@ -585,6 +676,25 @@ fn every_message_round_trips() {
     for m in to_browser_samples() {
         let f = m.encode();
         assert_eq!(ToBrowser::decode(body(&f)).as_ref(), Ok(&m), "{m:?}");
+    }
+}
+
+/// Cada tag é de uma variante só (frentes diferentes já escolheram a mesma
+/// tag; o fio decodificaria a mensagem errada sem acusar).
+#[test]
+fn tags_are_unique_per_variant() {
+    use std::collections::HashMap;
+    let mut seen: HashMap<u8, std::mem::Discriminant<ToRenderer>> = HashMap::new();
+    for m in to_renderer_samples() {
+        let tag = body(&m.encode())[0];
+        let d = std::mem::discriminant(&m);
+        assert_eq!(*seen.entry(tag).or_insert(d), d, "ToRenderer: tag {tag} repetida ({m:?})");
+    }
+    let mut seen: HashMap<u8, std::mem::Discriminant<ToBrowser>> = HashMap::new();
+    for m in to_browser_samples() {
+        let tag = body(&m.encode())[0];
+        let d = std::mem::discriminant(&m);
+        assert_eq!(*seen.entry(tag).or_insert(d), d, "ToBrowser: tag {tag} repetida ({m:?})");
     }
 }
 
@@ -774,6 +884,61 @@ fn hostile_fields_are_rejected() {
         surface: None,
     };
     assert!(ToRenderer::decode(body(&m.encode())).is_err());
+}
+
+#[test]
+fn hostile_protected_media_commands_are_rejected() {
+    let cmd = |cmd| ToBrowser::MediaCommand { id: 1, cmd };
+    for bad in [
+        // Segmento vazio e acima do teto.
+        cmd(MediaCommandKind::ProtectedAppend {
+            sb: 1,
+            data: Vec::new(),
+        }),
+        cmd(MediaCommandKind::ProtectedAppend {
+            sb: 1,
+            data: vec![0; MAX_PROTECTED_SEGMENT + 1],
+        }),
+        // Tipo vazio, com controle ou grande demais.
+        cmd(MediaCommandKind::ProtectedAddBuffer {
+            sb: 1,
+            mime: String::new(),
+        }),
+        cmd(MediaCommandKind::ProtectedAddBuffer {
+            sb: 1,
+            mime: "video/mp4\r\nx".into(),
+        }),
+        cmd(MediaCommandKind::ProtectedAddBuffer {
+            sb: 1,
+            mime: "a".repeat(MAX_MIME + 1),
+        }),
+        // Tempos impossíveis.
+        cmd(MediaCommandKind::ProtectedRemove {
+            sb: 1,
+            start: 5.0,
+            end: 1.0,
+        }),
+        cmd(MediaCommandKind::ProtectedRemove {
+            sb: 1,
+            start: f64::NAN,
+            end: 1.0,
+        }),
+        cmd(MediaCommandKind::ProtectedTimestampOffset {
+            sb: 1,
+            offset: f64::INFINITY,
+        }),
+        cmd(MediaCommandKind::ProtectedAppendWindow {
+            sb: 1,
+            start: -1.0,
+            end: 2.0,
+        }),
+    ] {
+        assert!(
+            ToBrowser::decode(body(&bad.encode())).is_err(),
+            "{}",
+            format!("{bad:?}").chars().take(120).collect::<String>()
+        );
+    }
 }
 
 /// Gerador pseudoaleatório pequeno (xorshift), para não depender de crates.

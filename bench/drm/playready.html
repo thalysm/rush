@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Rush: PlayReady de ponta a ponta</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; background: #111; color: #eee; }
+  video { width: 640px; height: 286px; background: #000; display: block; }
+  #st { font-size: 18px; margin: 8px 0; }
+  pre { font-size: 12px; white-space: pre-wrap; max-height: 420px; overflow: auto; background: #1b1b1b; padding: 8px; }
+  .ok { color: #7f7; } .bad { color: #f77; }
+</style>
+</head>
+<body>
+<!--
+  Teste de ponta a ponta do caminho protegido do Rush: o fluxo EME padrão
+  (requestMediaKeySystemAccess → createMediaKeys → setMediaKeys →
+  generateRequest → message → POST da licença → update) com MSE, tocando o
+  Tears of Steel PlayReady de teste da Microsoft. Nada aqui é específico do
+  Rush: é o que dash.js/Shaka fazem.
+
+  Parâmetros (query string):
+    order=late   (padrão) setMediaKeys depois do segmento de inicialização
+                 (dispara no `encrypted`, como o dash.js);
+    order=early  setMediaKeys antes de ligar o MediaSource (como o Shaka);
+    ks=...       key system (padrão com.microsoft.playready.recommendation);
+    rep=...      representação de vídeo (padrão 1_V_video_10, 1280x572);
+    start=s      começa em s segundos;
+    license=URL  servidor de licenças;
+    leave=s      navega para fora depois de s segundos (confere que o
+                 player protegido é encerrado e sai da sobreposição).
+  O servidor de teste (serve.py) também responde POST /echo, usado aqui para
+  conferir que corpo binário e cabeçalhos chegam intactos pela rede do Rush.
+-->
+<div id="st">iniciando…</div>
+<video id="v" muted></video>
+<pre id="log"></pre>
+<script>
+(function () {
+  var q = {};
+  location.search.slice(1).split('&').forEach(function (p) {
+    var i = p.indexOf('=');
+    if (i > 0) q[decodeURIComponent(p.slice(0, i))] = decodeURIComponent(p.slice(i + 1));
+  });
+  var MPD = q.mpd || 'https://test.playready.microsoft.com/media/profficialsite/tearsofsteel_4k.ism/manifest.mpd';
+  var LICENSE = q.license || 'https://test.playready.microsoft.com/service/rightsmanager.asmx?cfg=(persist:false,sl:150)';
+  var KS = q.ks || 'com.microsoft.playready.recommendation';
+  var REP = q.rep || '1_V_video_10';
+  var ORDER = q.order || 'late';
+  var START = +(q.start || 0);
+  var AHEAD = 16;
+
+  var v = document.getElementById('v');
+  var logEl = document.getElementById('log');
+  var stEl = document.getElementById('st');
+  var t0 = Date.now();
+  var facts = { license: false, usable: false, maxTime: 0, echo: null };
+  function log(s, cls) {
+    var line = '[' + ((Date.now() - t0) / 1000).toFixed(2) + 's] ' + s;
+    console.log('[drm-test] ' + line);
+    var d = document.createElement('div');
+    if (cls) d.className = cls;
+    d.textContent = line;
+    logEl.appendChild(d);
+  }
+  function status() {
+    stEl.textContent = 'licença: ' + (facts.license ? 'sim' : 'não') +
+      ' · chave usable: ' + (facts.usable ? 'sim' : 'não') +
+      ' · currentTime: ' + v.currentTime.toFixed(2) +
+      ' · readyState: ' + v.readyState +
+      ' · eco binário: ' + (facts.echo === null ? '…' : facts.echo ? 'intacto' : 'DIFERENTE');
+  }
+  setInterval(status, 250);
+  window.onerror = function (m) { log('erro: ' + m, 'bad'); };
+
+  // 1. Corpo binário e cabeçalhos pela rede do Rush (eco do servidor local).
+  (function echo() {
+    if (location.protocol.indexOf('http') !== 0) return;
+    var body = new Uint8Array(4096);
+    for (var i = 0; i < body.length; i++) body[i] = (i * 131 + 7) & 255;
+    fetch('/echo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/xml; charset=utf-8', 'SOAPAction': '"http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense"' },
+      body: body
+    }).then(function (r) {
+      var soap = r.headers.get('x-echo-soapaction'), ct = r.headers.get('x-echo-content-type');
+      return r.arrayBuffer().then(function (b) {
+        var got = new Uint8Array(b), same = got.length === body.length;
+        for (var i = 0; same && i < got.length; i++) same = got[i] === body[i];
+        facts.echo = same && soap === '"http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense"' && ct === 'text/xml; charset=utf-8';
+        log('eco: ' + got.length + ' bytes ' + (same ? 'iguais' : 'DIFERENTES') + '; SOAPAction=' + soap + '; Content-Type=' + ct, facts.echo ? 'ok' : 'bad');
+      });
+    }).catch(function (e) { log('eco falhou: ' + e, 'bad'); facts.echo = false; });
+  })();
+
+  // 2. MPD (o mínimo para este manifesto: SegmentTemplate + SegmentTimeline).
+  function attr(tag, name) {
+    var m = new RegExp('\\s' + name + '="([^"]*)"').exec(tag);
+    return m ? m[1] : null;
+  }
+  function parseMpd(xml) {
+    var base = MPD.slice(0, MPD.lastIndexOf('/') + 1);
+    var sets = xml.split('<AdaptationSet').slice(1);
+    return sets.map(function (set) {
+      var head = set.slice(0, set.indexOf('>') + 1);
+      var tmpl = /<SegmentTemplate[^>]*>/.exec(set)[0];
+      var reps = set.match(/<Representation[^>]*>/g) || [];
+      var rep = reps.filter(function (r) { return attr(r, 'id') === REP; })[0] || reps[reps.length - 1];
+      var bw = attr(rep, 'bandwidth');
+      var codecs = attr(rep, 'codecs') || attr(head, 'codecs');
+      var fill = function (t, time) {
+        return base + t.replace('$Bandwidth$', bw).replace('$RepresentationID$', attr(rep, 'id')).replace('$Time$', time);
+      };
+      var scale = +attr(tmpl, 'timescale');
+      var segs = [], t = 0;
+      (set.match(/<S [^>]*>/g) || []).forEach(function (s) {
+        if (attr(s, 't') !== null) t = +attr(s, 't');
+        var d = +attr(s, 'd'), r = +(attr(s, 'r') || 0);
+        for (var i = 0; i <= r; i++) { segs.push({ start: t / scale, dur: d / scale, url: fill(attr(tmpl, 'media'), t) }); t += d; }
+      });
+      return {
+        video: attr(head, 'contentType') === 'video',
+        type: attr(head, 'mimeType') + '; codecs="' + codecs + '"',
+        init: fill(attr(tmpl, 'initialization'), 0),
+        segs: segs,
+        next: 0
+      };
+    });
+  }
+  function get(url) {
+    return fetch(url).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status + ' em ' + url);
+      return r.arrayBuffer();
+    });
+  }
+
+  // 3. EME.
+  var keysReady = null;
+  function setupKeys(types) {
+    if (keysReady) return keysReady;
+    var video = types.filter(function (t) { return t.video; })[0];
+    var audio = types.filter(function (t) { return !t.video; })[0];
+    var cfg = [{
+      initDataTypes: ['cenc'],
+      videoCapabilities: [
+        { contentType: video.type, robustness: '3000' },
+        { contentType: video.type, robustness: '2000' }
+      ],
+      audioCapabilities: audio ? [{ contentType: audio.type, robustness: '2000' }] : []
+    }];
+    log('requestMediaKeySystemAccess(' + KS + ')');
+    keysReady = navigator.requestMediaKeySystemAccess(KS, cfg).then(function (a) {
+      var c = a.getConfiguration();
+      log('acesso: ' + a.keySystem + ' vídeo=' + JSON.stringify(c.videoCapabilities) + ' áudio=' + JSON.stringify(c.audioCapabilities), 'ok');
+      return a.createMediaKeys();
+    }).then(function (mk) {
+      log('MediaKeys criadas');
+      return v.setMediaKeys(mk).then(function () { log('setMediaKeys feito (' + ORDER + ')'); return mk; });
+    });
+    return keysReady;
+  }
+  function decodeKeyMessage(buf) {
+    var u16 = new Uint16Array(buf), xml = '';
+    for (var i = 0; i < u16.length; i++) xml += String.fromCharCode(u16[i]);
+    return xml;
+  }
+  function license(session, message) {
+    var xml = decodeKeyMessage(message);
+    var wrapped = xml.indexOf('<PlayReadyKeyMessage') >= 0;
+    log('message: ' + message.byteLength + ' bytes, PlayReadyKeyMessage UTF-16: ' + (wrapped ? 'sim' : 'NÃO'), wrapped ? 'ok' : 'bad');
+    var headers = {}, re = /<name>([^<]*)<\/name>\s*<value>([^<]*)<\/value>/g, m;
+    while ((m = re.exec(xml))) headers[m[1]] = m[2];
+    var ch = /<Challenge[^>]*>([^<]*)<\/Challenge>/.exec(xml);
+    var bin = atob(ch ? ch[1].replace(/\s+/g, '') : ''), body = new Uint8Array(bin.length);
+    for (var j = 0; j < bin.length; j++) body[j] = bin.charCodeAt(j);
+    log('POST licença: ' + body.length + ' bytes, cabeçalhos ' + JSON.stringify(headers));
+    return fetch(LICENSE, { method: 'POST', headers: headers, body: body }).then(function (r) {
+      log('licença: HTTP ' + r.status + ' ' + (r.headers.get('content-type') || ''));
+      return r.arrayBuffer();
+    }).then(function (lic) {
+      facts.license = true;
+      log('licença obtida: ' + lic.byteLength + ' bytes; update()', 'ok');
+      return session.update(lic);
+    }).then(function () { log('update resolvido', 'ok'); });
+  }
+  var generated = false;
+  function onEncrypted(e, types) {
+    log('encrypted: ' + e.initDataType + ', ' + e.initData.byteLength + ' bytes');
+    if (generated) return;
+    generated = true;
+    setupKeys(types).then(function (mk) {
+      var s = mk.createSession('temporary');
+      s.addEventListener('message', function (m) {
+        log('evento message (' + m.messageType + ')');
+        license(s, m.message).catch(function (err) { log('licença falhou: ' + err, 'bad'); });
+      });
+      s.addEventListener('keystatuseschange', function () {
+        s.keyStatuses.forEach(function (st, kid) {
+          var hex = Array.prototype.map.call(new Uint8Array(kid), function (b) { return (b < 16 ? '0' : '') + b.toString(16); }).join('');
+          log('keystatus ' + hex + ': ' + st, st === 'usable' ? 'ok' : 'bad');
+          if (st === 'usable') facts.usable = true;
+        });
+      });
+      return s.generateRequest(e.initDataType, e.initData).then(function () { log('generateRequest resolvido, sessionId=' + s.sessionId); });
+    }).catch(function (err) { log('EME falhou: ' + (err && err.name) + ': ' + (err && err.message), 'bad'); });
+  }
+
+  // 4. MSE.
+  function play(types) {
+    var ms = new MediaSource();
+    v.addEventListener('encrypted', function (e) { onEncrypted(e, types); });
+    v.addEventListener('waitingforkey', function () { log('waitingforkey'); });
+    ['loadedmetadata', 'canplay', 'playing', 'waiting', 'seeked', 'ended', 'error'].forEach(function (n) {
+      v.addEventListener(n, function () { log('<video> ' + n + ' (t=' + v.currentTime.toFixed(2) + ', readyState=' + v.readyState + ')', n === 'error' ? 'bad' : ''); });
+    });
+    var lastT = -1;
+    v.addEventListener('timeupdate', function () {
+      facts.maxTime = Math.max(facts.maxTime, v.currentTime);
+      if (Math.floor(v.currentTime / 2) !== Math.floor(lastT / 2)) log('timeupdate t=' + v.currentTime.toFixed(2) + ' videoWidth=' + v.videoWidth + 'x' + v.videoHeight);
+      lastT = v.currentTime;
+    });
+    v.src = URL.createObjectURL(ms);
+    ms.addEventListener('sourceopen', function () {
+      log('sourceopen');
+      var last = types[0].segs[types[0].segs.length - 1];
+      ms.duration = last.start + last.dur;
+      types.forEach(function (t) {
+        t.sb = ms.addSourceBuffer(t.type);
+        t.busy = false;
+        t.next = 0;
+        while (t.next < t.segs.length && t.segs[t.next].start + t.segs[t.next].dur <= START) t.next++;
+        t.sb.addEventListener('updateend', function () { t.busy = false; pump(); });
+        t.sb.addEventListener('error', function () { log('SourceBuffer error', 'bad'); });
+      });
+      // Inicialização primeiro (dispara `encrypted` no demux).
+      Promise.all(types.map(function (t) { return get(t.init).then(function (b) { t.initBuf = b; }); })).then(function () {
+        types.forEach(function (t) { t.busy = true; t.sb.appendBuffer(t.initBuf); log('init ' + t.type + ': ' + t.initBuf.byteLength + ' bytes'); });
+        if (START > 0) v.currentTime = START;
+        v.play().then(function () { log('play() resolvido'); }, function (e) { log('play() rejeitado: ' + e, 'bad'); });
+      });
+    });
+    function pump() {
+      types.forEach(function (t) {
+        if (t.busy || t.fetching || t.next >= t.segs.length) return;
+        var s = t.segs[t.next];
+        if (s.start > v.currentTime + AHEAD) return;
+        t.fetching = true;
+        get(s.url).then(function (b) {
+          t.fetching = false;
+          t.busy = true;
+          t.next++;
+          t.sb.appendBuffer(b);
+        }, function (e) { t.fetching = false; log('segmento falhou: ' + e, 'bad'); });
+      });
+    }
+    setInterval(pump, 250);
+  }
+
+  log('MPD: ' + MPD);
+  get(MPD).then(function (b) {
+    var types = parseMpd(new TextDecoder().decode(b));
+    types.forEach(function (t) { log((t.video ? 'vídeo ' : 'áudio ') + t.type + ': ' + t.segs.length + ' segmentos'); });
+    if (ORDER === 'early') return setupKeys(types).then(function () { play(types); });
+    play(types);
+  }).catch(function (e) { log('falhou: ' + e, 'bad'); });
+
+  if (q.leave) setTimeout(function () { log('saindo da página'); location.href = '/'; }, +q.leave * 1000);
+
+  // Resumo periódico no console (evidência).
+  setInterval(function () {
+    console.log('[drm-test] resumo: licença=' + facts.license + ' usable=' + facts.usable + ' currentTime=' + v.currentTime.toFixed(2) + ' max=' + facts.maxTime.toFixed(2) + ' readyState=' + v.readyState + ' eco=' + facts.echo);
+  }, 3000);
+})();
+</script>
+</body>
+</html>

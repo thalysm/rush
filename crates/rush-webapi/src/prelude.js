@@ -313,6 +313,7 @@
       if (typeof cb === 'function') return cb.call(t, e);
       if (cb && typeof cb.handleEvent === 'function') return cb.handleEvent(e);
     } catch (err) {
+      listenerErrors++;
       reportException(err);
     }
   }
@@ -795,8 +796,8 @@
     return C;
   }
 
-  // Permissions API. Os recursos que pedem permissão ao usuário ficam em
-  // 'prompt' (o Rush ainda não concede nenhum sozinho).
+  // Permissions API. Sem porta de plataforma tudo fica em 'prompt'; com
+  // ela, `query` reflete o estado de verdade (platform.js).
   var PermissionStatus = iface('PermissionStatus', Object.create(ETP));
   getter(PermissionStatus.prototype, 'state', function () { return privOf(this, 'perm').state; });
   getter(PermissionStatus.prototype, 'name', function () { return privOf(this, 'perm').name; });
@@ -878,17 +879,10 @@
       getHighEntropyValues: function () { return resolved({ brands: brands, mobile: false, platform: 'Windows', platformVersion: '15.0.0', architecture: 'x86', bitness: '64', model: '', uaFullVersion: '0.1.0', fullVersionList: brands }); },
       toJSON: function () { return { brands: brands, mobile: false, platform: 'Windows' }; }
     },
-    clipboard: {
-      writeText: function () { return resolved(undefined); },
-      readText: function () { return resolved(''); },
-      write: function () { return resolved(undefined); },
-      read: function () { return resolved([]); }
-    },
     permissions: permissionsObj,
     plugins: pluginArray,
     mimeTypes: mimeTypeArray,
     userActivation: userActivationObj,
-    storage: { estimate: function () { return resolved({ quota: 1 << 30, usage: 0 }); }, persist: function () { return resolved(false); }, persisted: function () { return resolved(false); } },
     // POST `keepalive` com credenciais; tipos fora da lista segura vão em
     // modo cors (com pré-voo), como no Chrome.
     sendBeacon: function (url, data) {
@@ -1328,10 +1322,6 @@
   }
   G.MessagePort = MessagePort;
   G.MessageChannel = MessageChannel;
-  function BroadcastChannel(name) { this.name = String(name); this.onmessage = null; }
-  BroadcastChannel.prototype = Object.create(ETP);
-  methods(BroadcastChannel.prototype, { postMessage: function () {}, close: function () {} });
-  G.BroadcastChannel = BroadcastChannel;
 
   // @rede:fluxos@ (streams.js: Blob/File/FileReader e Streams; ver lib.rs)
 
@@ -2843,6 +2833,16 @@
       if (this && this.__subRoot) return subDocTagList(this.__subRoot, t);
       return origByTag.apply(this, arguments);
     });
+    var origByTagNS = DP.getElementsByTagNameNS;
+    if (origByTagNS) def(DP, 'getElementsByTagNameNS', function (ns, t) {
+      if (this && this.__subRoot) {
+        var l = String(t).toLowerCase(), r = this.__subRoot;
+        var list = Array.prototype.slice.call(r.getElementsByTagNameNS(ns, t));
+        if (l === '*' || r.localName.split(':').pop() === l) list.unshift(r);
+        return list;
+      }
+      return origByTagNS.apply(this, arguments);
+    });
     var origByClass = DP.getElementsByClassName;
     if (origByClass) def(DP, 'getElementsByClassName', function (c) {
       if (this && this.__subRoot) return this.__subRoot.getElementsByClassName(c);
@@ -2942,27 +2942,10 @@
     }
   });
   G.DOMParser = DOMParser;
-  var fullscreenEl = null;
-  function setFullscreenEl(el) {
-    fullscreenEl = el || null;
-    N.setFullscreen(!!fullscreenEl);
-    var ev = new Event('fullscreenchange', { bubbles: true });
-    if (el) dispatch(el, ev);
-    dispatch(D, new Event('fullscreenchange', { bubbles: false }));
-    dispatch(D, new Event('webkitfullscreenchange', { bubbles: false }));
-  }
-  getter(DP, 'fullscreenElement', function () { return fullscreenEl; });
-  getter(DP, 'webkitFullscreenElement', function () { return fullscreenEl; });
-  getter(DP, 'fullscreenEnabled', function () { return true; });
-  getter(DP, 'webkitFullscreenEnabled', function () { return true; });
-  def(DP, 'exitFullscreen', function () {
-    if (fullscreenEl) setFullscreenEl(null);
-    return resolved(undefined);
-  });
-  def(DP, 'webkitExitFullscreen', function () { return D.exitFullscreen(); });
+  // Fullscreen API: platform.js (@plataforma@).
   var docProps = {
     defaultView: G, referrer: '', characterSet: 'UTF-8', charset: 'UTF-8', inputEncoding: 'UTF-8',
-    contentType: 'text/html', designMode: 'off', hidden: false, visibilityState: 'visible',
+    contentType: 'text/html', designMode: 'off',
     pointerLockElement: null, pictureInPictureElement: null,
     fonts: fonts, timeline: { currentTime: 0 }, wasDiscarded: false, prerendering: false, xmlVersion: null,
     implementation: {
@@ -3290,9 +3273,6 @@
       return waapiAnims.filter(function (a) { return a._el === el; });
     },
     attachInternals: function () { return { setFormValue: function () {}, setValidity: function () {}, states: { add: function () {}, delete: function () {}, has: function () { return false; } } }; },
-    requestFullscreen: function () { setFullscreenEl(this); return resolved(undefined); },
-    webkitRequestFullscreen: function () { return this.requestFullscreen(); },
-    webkitRequestFullScreen: function () { return this.requestFullscreen(); },
     setPointerCapture: function (id) { (this.__pc || (this.__pc = {}))[id] = true; },
     releasePointerCapture: function (id) { if (this.__pc) delete this.__pc[id]; },
     hasPointerCapture: function (id) { return !!(this.__pc && this.__pc[id]); },
@@ -3301,6 +3281,7 @@
     computedStyleMap: function () { return { get: function () { return null; } }; }
   });
   // @dom:canvas@
+  // @dom:webgl@
   function canvasDim(el, attr, defVal) {
     var v = el.getAttribute(attr);
     if (v === null) return defVal;
@@ -3324,8 +3305,10 @@
     N.canvasResize(N.nodeId(this), canvasDim(this, 'width', 300), h);
   });
   methods(G.HTMLCanvasElement.prototype, {
-    getContext: function (kind) {
-      if (String(kind || '').toLowerCase() !== '2d') return null;
+    getContext: function (kind, attrs) {
+      var k = String(kind);
+      if (k === 'webgl' || k === 'experimental-webgl' || k === 'webgl2') return this.__ctx2d ? null : webglContext(this, k, attrs);
+      if (String(kind || '').toLowerCase() !== '2d' || this.__ctxgl) return null;
       if (!this.__ctx2d) {
         N.canvasInit(N.nodeId(this));
         def(this, '__ctx2d', new CanvasRenderingContext2D(this));
@@ -3967,245 +3950,8 @@
     }
   });
 
-  // ---------------------------------------------------- IndexedDB (em memória)
-  (function () {
-    var dbs = Object.create(null);
-    function idbReq(source, tx) {
-      var r = Object.create(IDBRequest.prototype);
-      r.result = undefined; r.error = null; r.source = source || null;
-      r.transaction = tx || null; r.readyState = 'pending';
-      r.onsuccess = null; r.onerror = null;
-      return r;
-    }
-    function IDBRequest() { illegal(); }
-    IDBRequest.prototype = Object.create(EventTarget.prototype);
-    function IDBOpenDBRequest() { illegal(); }
-    IDBOpenDBRequest.prototype = Object.create(IDBRequest.prototype);
-    function IDBVersionChangeEvent(type, init) {
-      init = init || {};
-      var e = new Event(type, init);
-      e.oldVersion = init.oldVersion || 0;
-      e.newVersion = init.newVersion === undefined ? null : init.newVersion;
-      return e;
-    }
-    function IDBKeyRange(lower, upper, lo, uo) {
-      this.lower = lower; this.upper = upper;
-      this.lowerOpen = !!lo; this.upperOpen = !!uo;
-    }
-    IDBKeyRange.only = function (v) { return new IDBKeyRange(v, v, false, false); };
-    IDBKeyRange.lowerBound = function (v, o) { return new IDBKeyRange(v, undefined, o, false); };
-    IDBKeyRange.upperBound = function (v, o) { return new IDBKeyRange(undefined, v, false, o); };
-    IDBKeyRange.bound = function (l, u, lo, uo) { return new IDBKeyRange(l, u, lo, uo); };
-    IDBKeyRange.prototype.includes = function (k) {
-      if (this.lower !== undefined && (this.lowerOpen ? k <= this.lower : k < this.lower)) return false;
-      if (this.upper !== undefined && (this.upperOpen ? k >= this.upper : k > this.upper)) return false;
-      return true;
-    };
-    function fireReq(req, ok, val, evName) {
-      queueMicrotask(function () {
-        req.readyState = 'done';
-        if (ok) { req.result = val; } else { req.error = val; }
-        var nm = evName || (ok ? 'success' : 'error');
-        var ev = new Event(nm, { bubbles: !ok });
-        def(ev, 'target', req);
-        var h = req['on' + nm];
-        if (typeof h === 'function') callListener(function () { return h.call(req, ev); }, req);
-        dispatch(req, ev);
-      });
-    }
-    function makeStore(meta, tx) {
-      var st = Object.create(IDBObjectStore.prototype);
-      st.name = meta.name; st.keyPath = meta.keyPath; st.autoIncrement = meta.autoIncrement;
-      st.transaction = tx; st.indexNames = Object.keys(meta.indexes);
-      st._meta = meta;
-      return st;
-    }
-    function keyOf(meta, val, key) {
-      if (key !== undefined) return key;
-      if (meta.keyPath && val && typeof val === 'object') return val[meta.keyPath];
-      if (meta.autoIncrement) return ++meta.seq;
-      return ++meta.seq;
-    }
-    function IDBObjectStore() { illegal(); }
-    methods(IDBObjectStore.prototype, {
-      put: function (val, key) {
-        var k = keyOf(this._meta, val, key);
-        this._meta.data.set(k, val);
-        var r = idbReq(this, this.transaction);
-        fireReq(r, true, k);
-        return r;
-      },
-      add: function (val, key) { return this.put(val, key); },
-      get: function (key) {
-        var r = idbReq(this, this.transaction);
-        var v = key instanceof IDBKeyRange ? undefined : this._meta.data.get(key);
-        fireReq(r, true, v);
-        return r;
-      },
-      getAll: function (query, count) {
-        var r = idbReq(this, this.transaction);
-        var out = [];
-        this._meta.data.forEach(function (v, k) {
-          if (query instanceof IDBKeyRange ? query.includes(k) : (query === undefined || query === null || k === query)) out.push(v);
-        });
-        if (count > 0) out = out.slice(0, count);
-        fireReq(r, true, out);
-        return r;
-      },
-      getAllKeys: function (query, count) {
-        var r = idbReq(this, this.transaction);
-        var out = [];
-        this._meta.data.forEach(function (_, k) {
-          if (query instanceof IDBKeyRange ? query.includes(k) : (query === undefined || query === null || k === query)) out.push(k);
-        });
-        if (count > 0) out = out.slice(0, count);
-        fireReq(r, true, out);
-        return r;
-      },
-      delete: function (key) {
-        this._meta.data.delete(key);
-        var r = idbReq(this, this.transaction);
-        fireReq(r, true, undefined);
-        return r;
-      },
-      clear: function () {
-        this._meta.data.clear();
-        var r = idbReq(this, this.transaction);
-        fireReq(r, true, undefined);
-        return r;
-      },
-      count: function () {
-        var r = idbReq(this, this.transaction);
-        fireReq(r, true, this._meta.data.size);
-        return r;
-      },
-      createIndex: function (name, keyPath, opts) {
-        var idx = { name: name, keyPath: keyPath, unique: !!(opts && opts.unique), multiEntry: !!(opts && opts.multiEntry), objectStore: this };
-        this._meta.indexes[name] = idx;
-        this.indexNames = Object.keys(this._meta.indexes);
-        return idx;
-      },
-      index: function (name) {
-        var store = this;
-        return {
-          name: name, objectStore: store,
-          get: function (k) { return store.get(k); },
-          getAll: function (q, c) { return store.getAll(q, c); },
-          getAllKeys: function (q, c) { return store.getAllKeys(q, c); },
-          count: function () { return store.count(); }
-        };
-      },
-      openCursor: function (query) {
-        var r = idbReq(this, this.transaction);
-        var entries = [];
-        this._meta.data.forEach(function (v, k) {
-          if (query instanceof IDBKeyRange ? query.includes(k) : (query === undefined || query === null || k === query)) entries.push([k, v]);
-        });
-        var pos = 0;
-        function step() {
-          if (pos >= entries.length) { fireReq(r, true, null); return; }
-          var pair = entries[pos];
-          var cur = {
-            key: pair[0], primaryKey: pair[0], value: pair[1], source: r.source,
-            continue: function () { pos++; step(); },
-            advance: function (n) { pos += (n || 1); step(); }
-          };
-          fireReq(r, true, cur);
-        }
-        step();
-        return r;
-      }
-    });
-    function IDBTransaction() { illegal(); }
-    IDBTransaction.prototype = Object.create(EventTarget.prototype);
-    methods(IDBTransaction.prototype, {
-      objectStore: function (name) {
-        var meta = this._db._meta.stores[name];
-        if (!meta) throw new DOMException("No objectStore named '" + name + "'", 'NotFoundError');
-        return makeStore(meta, this);
-      },
-      abort: function () {
-        var ev = new Event('abort');
-        if (typeof this.onabort === 'function') this.onabort(ev);
-        dispatch(this, ev);
-      },
-      commit: function () {}
-    });
-    function IDBDatabase() { illegal(); }
-    IDBDatabase.prototype = Object.create(EventTarget.prototype);
-    methods(IDBDatabase.prototype, {
-      createObjectStore: function (name, opts) {
-        opts = opts || {};
-        var meta = { name: name, keyPath: opts.keyPath || null, autoIncrement: !!opts.autoIncrement, seq: 0, data: new Map(), indexes: Object.create(null) };
-        this._meta.stores[name] = meta;
-        this.objectStoreNames = Object.keys(this._meta.stores);
-        return makeStore(meta, null);
-      },
-      deleteObjectStore: function (name) {
-        delete this._meta.stores[name];
-        this.objectStoreNames = Object.keys(this._meta.stores);
-      },
-      transaction: function (names, mode) {
-        var tx = Object.create(IDBTransaction.prototype);
-        tx.db = this; tx._db = this; tx.mode = mode || 'readonly';
-        tx.objectStoreNames = Array.isArray(names) ? names.slice() : [names];
-        tx.oncomplete = null; tx.onerror = null; tx.onabort = null;
-        queueMicrotask(function () {
-          queueMicrotask(function () {
-            var ev = new Event('complete');
-            if (typeof tx.oncomplete === 'function') callListener(function () { return tx.oncomplete.call(tx, ev); }, tx);
-            dispatch(tx, ev);
-          });
-        });
-        return tx;
-      },
-      close: function () {}
-    });
-    function IDBFactory() {}
-    methods(IDBFactory.prototype, {
-      open: function (name, version) {
-        var req = Object.create(IDBOpenDBRequest.prototype);
-        req.result = undefined; req.error = null; req.readyState = 'pending';
-        req.onsuccess = null; req.onerror = null; req.onupgradeneeded = null; req.onblocked = null;
-        var key = String(name);
-        var meta = dbs[key];
-        var oldVer = meta ? meta.version : 0;
-        var newVer = version !== undefined ? Number(version) : (meta ? meta.version : 1);
-        if (!meta) { meta = dbs[key] = { name: key, version: newVer, stores: Object.create(null) }; }
-        var db = Object.create(IDBDatabase.prototype);
-        db.name = key; db.version = newVer; db._meta = meta;
-        db.objectStoreNames = Object.keys(meta.stores);
-        queueMicrotask(function () {
-          req.result = db;
-          if (newVer > oldVer) {
-            meta.version = newVer;
-            var up = new IDBVersionChangeEvent('upgradeneeded', { oldVersion: oldVer, newVersion: newVer });
-            def(up, 'target', req);
-            if (typeof req.onupgradeneeded === 'function') callListener(function () { return req.onupgradeneeded.call(req, up); }, req);
-            dispatch(req, up);
-          }
-          fireReq(req, true, db, 'success');
-        });
-        return req;
-      },
-      deleteDatabase: function (name) {
-        delete dbs[String(name)];
-        var req = Object.create(IDBOpenDBRequest.prototype);
-        req.readyState = 'pending';
-        fireReq(req, true, undefined, 'success');
-        return req;
-      },
-      databases: function () {
-        return Promise.resolve(Object.keys(dbs).map(function (k) { return { name: k, version: dbs[k].version }; }));
-      },
-      cmp: function (a, b) { return a < b ? -1 : a > b ? 1 : 0; }
-    });
-    G.IDBRequest = IDBRequest; G.IDBOpenDBRequest = IDBOpenDBRequest;
-    G.IDBDatabase = IDBDatabase; G.IDBTransaction = IDBTransaction;
-    G.IDBObjectStore = IDBObjectStore; G.IDBKeyRange = IDBKeyRange;
-    G.IDBFactory = IDBFactory; G.IDBVersionChangeEvent = IDBVersionChangeEvent;
-    G.indexedDB = new IDBFactory();
-  })();
+  // @plataforma@ (platform.js: armazenamento, permissões, notificações,
+  // área de transferência, tela cheia, Media Session...; ver lib.rs)
 
   // ---------------------------------------------------- Intl (mínimo)
   if (typeof G.Intl !== 'object') {
@@ -4351,6 +4097,7 @@
     },
     exception: reportException,
     errorEvent: errorEvent,
+    platform: function (name, data) { platformDispatch(name, data); },
     storage: function (key, oldV, newV) { dispatch(G, trusted(G.StorageEvent, 'storage', { key: key, oldValue: oldV, newValue: newV, url: N.locHref(), storageArea: G.localStorage })); }
   };
 

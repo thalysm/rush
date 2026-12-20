@@ -215,17 +215,23 @@ impl App {
 
     /// Pedido de uma página interna (o `Host` já conferiu a trava do processo).
     pub(super) fn on_privileged(&mut self, tab: TabId, text: String) {
-        let ok_tab = self
+        let Some(url) = self
             .tabs
             .iter()
             .find(|t| t.id == tab)
-            .is_some_and(|t| privileged::is_privileged(t.url()));
-        if !ok_tab {
+            .map(|t| t.url().to_string())
+            .filter(|u| privileged::is_privileged(u))
+        else {
             return;
-        }
+        };
         let Some(req) = Request::parse(&text) else {
             return;
         };
+        // Permissões dos sites (lista, revogar): decisões no perfil.
+        if let Some(r) = privileged::handle_permissions_op(Some(&url), &req) {
+            self.send_privileged(tab, r);
+            return;
+        }
         let store = settings::store();
         if let Some(out) = privileged::handle_settings_op(store, &req, |s| self.state_for(s)) {
             for m in out {
@@ -333,12 +339,10 @@ impl App {
             "cookies" => self.loader.net.clear_cookies(),
             "cache" => self.loader.net.clear_cache(),
             "history" => {
-                self.history.clear();
+                crate::history::lock().remove_range(0, u64::MAX);
+                crate::notify::send(crate::notify::Notice::History);
                 self.ac_items.clear();
                 self.closed_tabs.clear();
-                if let Some(p) = &self.history_path {
-                    let _ = std::fs::remove_file(p);
-                }
             }
             _ => {}
         }
@@ -425,6 +429,19 @@ impl App {
             }
             Action::Bookmark => self.toggle_bookmark(),
             Action::Settings => self.open_settings(),
+            Action::History => self.open_internal("about:history"),
+            Action::Downloads => self.open_internal("about:downloads"),
+            Action::Bookmarks => self.open_internal("about:bookmarks"),
+            Action::ClearData => self.open_internal("about:history#limpar"),
+            Action::MuteTab => {
+                if !self.tabs.is_empty() {
+                    let id = self.tabs.active().id;
+                    self.toggle_mute(id);
+                }
+            }
+            Action::NextWorkspace => self.cycle_workspace(1),
+            Action::PrevWorkspace => self.cycle_workspace(-1),
+            Action::Fullscreen => self.toggle_fullscreen(),
         }
     }
 
@@ -534,9 +551,19 @@ impl App {
             if i == self.tabs.active_index() {
                 active = tabs.len();
             }
-            tabs.push(SavedTab::new(&t.title, entries, index));
+            let mut saved = SavedTab::new(&t.title, entries, index);
+            saved.pinned = t.pinned;
+            saved.muted = t.muted;
+            saved.group = t.group;
+            tabs.push(saved);
         }
-        Session { tabs, active }
+        let mut workspaces = self.x.ws.clone();
+        workspaces.active = self.tabs.group();
+        Session {
+            tabs,
+            active,
+            workspaces,
+        }
     }
 
     /// Abre as abas do início: assistente na primeira vez, endereço da
@@ -548,19 +575,23 @@ impl App {
             self.new_tab(privileged::WELCOME, false);
             return;
         }
+        let s = self.cfg.s.clone();
+        if !explicit && matches!(s.startup.mode, StartupMode::Restore) && self.restore_session() {
+            return;
+        }
+        // As abas fixadas e os espaços voltam sempre.
+        self.restore_pinned();
         if explicit {
             let url = self.start_url.clone();
             self.new_tab(&url, false);
             return;
         }
-        let s = self.cfg.s.clone();
         match s.startup.mode {
-            StartupMode::Restore if self.restore_session() => {}
             StartupMode::Urls if !s.startup.urls.is_empty() => {
                 for u in &s.startup.urls {
                     self.new_tab(u, false);
                 }
-                self.tabs.activate(0);
+                self.tabs.activate(self.tabs.pinned_count());
                 self.after_switch();
             }
             _ => {
@@ -583,6 +614,9 @@ impl App {
             let clock = self.tab_clock;
             if let Some(tab) = self.tabs.get_mut(id) {
                 tab.history = rush_core::History::from_entries(t.history.clone(), t.index);
+                tab.pinned = t.pinned;
+                tab.muted = t.muted;
+                tab.group = t.group;
                 tab.title = if t.title.is_empty() {
                     rush_core::display_host(t.url().unwrap_or("")).to_string()
                 } else {
@@ -593,10 +627,48 @@ impl App {
                 tab.content = Some(c);
             }
         }
-        self.tabs
-            .activate(saved.active.min(self.tabs.len().saturating_sub(1)));
+        // Espaços de trabalho: só as abas do espaço salvo (e as fixadas)
+        // aparecem.
+        self.x.ws = saved.workspaces.clone();
+        self.tabs.switch_group(self.x.ws.active);
+        let want = saved.active.min(self.tabs.len().saturating_sub(1));
+        if self.tabs.at(want).is_some_and(|t| self.tabs.is_visible(t)) {
+            self.tabs.activate(want);
+        }
+        if self.tabs.visible_indices().is_empty() {
+            let home = self.cfg.s.startup.home_page.clone();
+            self.new_tab(&home, home == super::HOME);
+            return true;
+        }
+        self.sync_all_tab_audio();
         self.after_switch();
         true
+    }
+
+    /// Fora do "continuar de onde parei": só as abas fixadas e os espaços
+    /// voltam (como nos outros navegadores).
+    fn restore_pinned(&mut self) {
+        let Some(saved) = session::path().and_then(|p| session::load(&p)) else {
+            return;
+        };
+        self.x.ws = saved.workspaces.clone();
+        let zoom = self.cfg.default_zoom();
+        for t in saved.tabs.iter().filter(|t| t.pinned) {
+            let id = self.tabs.open();
+            self.tab_clock = self.tab_clock.wrapping_add(1);
+            let clock = self.tab_clock;
+            if let Some(tab) = self.tabs.get_mut(id) {
+                tab.history = rush_core::History::from_entries(t.history.clone(), t.index);
+                tab.title = t.title.clone();
+                tab.pinned = true;
+                tab.muted = t.muted;
+                let mut c = TabContent::fresh(clock, zoom);
+                c.discarded = true;
+                tab.content = Some(c);
+            }
+        }
+        self.tabs.switch_group(self.x.ws.active);
+        self.sync_all_tab_audio();
     }
 
     // -------------------------------------------------------------- saída

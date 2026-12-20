@@ -16,6 +16,54 @@ use rush_webapi::{
     WebRuntime,
 };
 
+/// Documento da captura sem janela, para o serviço de plataforma.
+const SHOT_CLIENT: u64 = u64::MAX - 1;
+
+/// Porta de plataforma da captura sem janela (`--shot --js`): o
+/// armazenamento do perfil e a política de permissões, direto. Sem janela
+/// não há área de transferência, notificações nem Service Worker.
+struct ShotPort {
+    client: u64,
+}
+
+impl rush_webapi::PlatformPort for ShotPort {
+    fn call(&self, method: &str, args: rush_ipc::PVal, reply: rush_webapi::PlatformReply) {
+        use crate::platform::Route;
+        match crate::platform::route_of(method) {
+            Route::Storage => crate::platform::service().call(self.client, method, args, reply),
+            _ if method == "storage.persist" => reply(Ok(false.into())),
+            _ if method == "wakelock.set" || method == "media.session" => {
+                reply(Ok(rush_ipc::PVal::Null))
+            }
+            _ => reply(Err(
+                "NotSupportedError: indisponível na captura sem janela".into()
+            )),
+        }
+    }
+
+    fn permission(
+        &self,
+        kind: rush_ipc::PermissionKind,
+        prompt: bool,
+        gesture: bool,
+        reply: Box<dyn FnOnce(rush_ipc::PermissionState) + Send>,
+    ) {
+        let origin =
+            crate::platform::client(self.client).map_or_else(|| "null".into(), |c| c.origin);
+        crate::platform::decide(
+            crate::platform::PermissionRequest {
+                client: self.client,
+                origin,
+                kind,
+                prompt,
+                gesture,
+                visible: true,
+            },
+            reply,
+        );
+    }
+}
+
 /// Escolha explícita por ambiente: `RUSH_JS=1`/`true` liga, `RUSH_JS=0`/
 /// `false` desliga, ausente fica com o padrão do modo.
 pub fn env_choice() -> Option<bool> {
@@ -97,15 +145,34 @@ pub fn run_for_shot(
 ) -> String {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(opts.budget_ms);
+    let port = Arc::new(ShotPort {
+        client: SHOT_CLIENT,
+    });
     let mut web = WebRuntime::new(
         page,
         loader,
         Options {
             viewport: (w, h),
             log: Some(Box::new(|m| eprintln!("{m}"))),
+            platform: Some(port as Arc<dyn rush_webapi::PlatformPort>),
             ..Options::default()
         },
     );
+    // Armazenamento e permissões do perfil, direto (sem renderer).
+    let inbox = web.platform_inbox();
+    crate::platform::attach(
+        SHOT_CLIENT,
+        &page.url,
+        Arc::new(move |m: &rush_ipc::ToRenderer| {
+            if let rush_ipc::ToRenderer::PlatformEvent { name, data } = m {
+                inbox.push_event(name, data.clone());
+            }
+            true
+        }),
+        None,
+        false,
+    );
+    web.set_image_decoder(Arc::new(rush_image::Decoder));
     run_init_hook(&mut web, page);
     let mut bridge = crate::privileged::ShotBridge::install(&mut web, page);
     let mut skipped = 0.0;
@@ -291,6 +358,7 @@ impl PageJs {
         viewport: (f32, f32),
         local_storage: Vec<(String, String)>,
         waker: Arc<dyn Fn() + Send + Sync>,
+        platform: Option<Arc<dyn rush_webapi::PlatformPort>>,
     ) -> PageJs {
         let mut web = WebRuntime::new(
             page,
@@ -299,10 +367,12 @@ impl PageJs {
                 viewport,
                 local_storage,
                 log: Some(Box::new(|m| eprintln!("{m}"))),
+                platform,
                 ..Options::default()
             },
         );
         web.set_waker(waker);
+        web.set_image_decoder(Arc::new(rush_image::Decoder));
         run_init_hook(&mut web, page);
         PageJs {
             web,
@@ -318,6 +388,21 @@ impl PageJs {
     pub fn dispose_media(&mut self) -> Vec<(u32, MediaCmd)> {
         self.web.dispose_all_media();
         self.web.take_media_commands()
+    }
+
+    /// Caixa de entrada da porta de plataforma deste documento.
+    pub fn platform_inbox(&self) -> Arc<rush_webapi::Inbox> {
+        self.web.platform_inbox()
+    }
+
+    /// A aba foi para o segundo plano ou voltou (Page Visibility).
+    pub fn set_visible(&mut self, page: &mut Page, visible: bool) {
+        self.web.set_visible(page, visible);
+    }
+
+    /// A janela saiu da tela cheia por fora da página (`Esc`, `F11`).
+    pub fn fullscreen_changed(&mut self, page: &mut Page, on: bool) {
+        self.web.fullscreen_changed(page, on);
     }
 
     pub fn take_fullscreen_request(&mut self) -> Option<bool> {
