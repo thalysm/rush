@@ -1996,6 +1996,12 @@ impl Renderer {
                 MediaCmd::MseEnd(b) => MediaCommandKind::MseEnd(b),
                 MediaCmd::SetPlaybackRate(r) => MediaCommandKind::SetPlaybackRate(r),
                 MediaCmd::SetMediaKeys(k) => MediaCommandKind::SetMediaKeys(k),
+                // Caminho protegido: conferido contra os tetos do IPC (fora
+                // deles, não vai).
+                other => match other.into_protected_ipc() {
+                    Some(c) => c,
+                    None => continue,
+                },
             };
             self.out.send(&ToBrowser::MediaCommand { id, cmd: ipc_cmd });
         }

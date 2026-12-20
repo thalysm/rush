@@ -301,6 +301,8 @@ fn run_worker(
         alive.store(false, Ordering::Release);
         return;
     }
+    // A loja de wasm vive enquanto a thread do worker.
+    let _wasm = crate::wasm::install(&mut rt);
 
     let source = if let Some(s) = inline_src {
         Ok(s)

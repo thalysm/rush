@@ -225,3 +225,79 @@ pub fn buffer_bytes(rt: &Runtime, v: Value) -> Option<Vec<u8>> {
 pub fn new_uint8_array(rt: &mut Runtime, bytes: &[u8]) -> Result<Value, Value> {
     crate::builtins::typed::new_uint8_array(rt, bytes)
 }
+
+// ------------------------------------------------- WebAssembly
+
+/// `ArrayBuffer` sobre memória de fora do heap (a memória linear do
+/// WebAssembly). O tamanho é o de agora; se o dono mudar o tamanho do
+/// vetor, o buffer passa a se comportar como desligado.
+pub fn new_external_array_buffer(
+    rt: &mut Runtime,
+    mem: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+) -> Value {
+    let len = mem.borrow().len();
+    let proto = rt.realm.array_buffer_proto;
+    let data = crate::heap::BufData {
+        data: Vec::new(),
+        detached: false,
+        shared: false,
+        max_len: None,
+        ext: Some(Box::new(crate::heap::ExtBuf { mem, len })),
+    };
+    Value::Object(rt.alloc_obj(Object::new(proto, ObjKind::ArrayBuffer(Box::new(data)))))
+}
+
+/// Desliga um `ArrayBuffer` (o `Memory.prototype.grow` faz isso com o
+/// buffer antigo). Devolve falso se não for um `ArrayBuffer`.
+pub fn detach_array_buffer(rt: &mut Runtime, v: Value) -> bool {
+    let Value::Object(o) = v else { return false };
+    match &mut rt.heap.obj_mut(o).kind {
+        ObjKind::ArrayBuffer(d) => {
+            d.detached = true;
+            d.data = Vec::new();
+            d.ext = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// O valor é um `ArrayBuffer` sobre esta memória externa e ainda vale
+/// (não foi desligado nem ficou com o tamanho velho).
+pub fn external_buffer_is(
+    rt: &Runtime,
+    v: Value,
+    mem: &std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+) -> bool {
+    let Value::Object(o) = v else { return false };
+    match &rt.heap.obj(o).kind {
+        ObjKind::ArrayBuffer(d) => {
+            !d.is_detached()
+                && d.ext
+                    .as_ref()
+                    .is_some_and(|e| std::rc::Rc::ptr_eq(&e.mem, mem))
+        }
+        _ => false,
+    }
+}
+
+/// `BigInt` a partir de um `i64`.
+pub fn bigint_from_i64(rt: &mut Runtime, n: i64) -> Value {
+    rt.new_bigint(crate::bigint::BigInt::from_i64(n))
+}
+
+/// `ToBigInt64` (ToBigInt seguido de módulo 2^64, com sinal).
+pub fn to_big_int64(rt: &mut Runtime, v: Value) -> Result<i64, Value> {
+    let b = rt.to_bigint(v)?;
+    Ok(b.as_int_n(64).to_i64().unwrap_or(0))
+}
+
+/// `ToNumber`.
+pub fn to_number(rt: &mut Runtime, v: Value) -> Result<f64, Value> {
+    rt.to_number(v)
+}
+
+/// `ToInt32`.
+pub fn to_int32(rt: &mut Runtime, v: Value) -> Result<i32, Value> {
+    rt.to_int32(v)
+}

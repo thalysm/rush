@@ -2833,6 +2833,16 @@
       if (this && this.__subRoot) return subDocTagList(this.__subRoot, t);
       return origByTag.apply(this, arguments);
     });
+    var origByTagNS = DP.getElementsByTagNameNS;
+    if (origByTagNS) def(DP, 'getElementsByTagNameNS', function (ns, t) {
+      if (this && this.__subRoot) {
+        var l = String(t).toLowerCase(), r = this.__subRoot;
+        var list = Array.prototype.slice.call(r.getElementsByTagNameNS(ns, t));
+        if (l === '*' || r.localName.split(':').pop() === l) list.unshift(r);
+        return list;
+      }
+      return origByTagNS.apply(this, arguments);
+    });
     var origByClass = DP.getElementsByClassName;
     if (origByClass) def(DP, 'getElementsByClassName', function (c) {
       if (this && this.__subRoot) return this.__subRoot.getElementsByClassName(c);

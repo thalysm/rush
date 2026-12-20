@@ -621,12 +621,12 @@ fn fmt_special(
             *prefix = "ArrayBuffer".into();
             let (bytes, len) = match &rt.heap.obj(o).kind {
                 ObjKind::ArrayBuffer(b) => (
-                    b.data
+                    b.copy_range(0, b.byte_len().min(50))
+                        .unwrap_or_default()
                         .iter()
-                        .take(50)
                         .map(|x| format!("{x:02x}"))
                         .collect::<Vec<_>>(),
-                    b.data.len(),
+                    b.byte_len(),
                 ),
                 _ => return None,
             };

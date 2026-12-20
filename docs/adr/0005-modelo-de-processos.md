@@ -109,7 +109,8 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
   `PlatformEvent`, 29 `FullscreenChanged`, 30 `PermissionResult`, 31
   `StartServiceWorker` (APIs de plataforma), 64 `Privileged` e 65 `Prefs`
   (configurações); `ToBrowser` 33 `Fullscreen`, 34 `Cdm`, 35 `Platform`, 36
-  `RequestPermission`, 64 `Privileged`.
+  `RequestPermission`, 64 `Privileged`. Dentro de `MediaCommand`, 14–21 são
+  o MSE do caminho protegido (`ProtectedOpen` … `ProtectedAppendWindow`).
 - Tudo tem teto: URL 2 MiB, texto 64 KiB, 256 cabeçalhos, corpo
   64 MiB − 1 MiB, 256 retângulos, lado da superfície 16384 px, nome de tecla
   64 bytes. Contagens são conferidas contra o que ainda resta na mensagem

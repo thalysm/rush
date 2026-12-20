@@ -559,6 +559,7 @@ fn spawn_reader(
         .name(format!("rush-host-{}", shared.id))
         .spawn(move || {
             let media = crate::media::MediaManager::new();
+            media.set_host(shared.id);
             {
                 let sh = Arc::clone(&shared);
                 media.set_cdm_notify(move |m| {

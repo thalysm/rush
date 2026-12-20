@@ -27,6 +27,7 @@ rush-core = { path = "crates/rush-core" }
 rush-webapi = { path = "crates/rush-webapi" }
 rush-canvas = { path = "crates/rush-canvas" }
 rush-media = { path = "crates/rush-media" }
+rush-wasm = { path = "crates/rush-wasm" }
 # Adaptadores de plataforma
 rush-net = { path = "crates/rush-net" }
 rush-text = { path = "crates/rush-text" }
@@ -111,6 +112,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.rush-js]
+opt-level = 3
+
+[profile.dev.package.rush-wasm]
 opt-level = 3
 
 [profile.dev.package.rush-svg]

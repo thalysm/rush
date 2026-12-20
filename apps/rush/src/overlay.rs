@@ -28,7 +28,7 @@
 //! nada do DirectComposition é criado.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use rush_mfplayer::{OverlayHost, Placement, PlayerControl};
@@ -37,13 +37,21 @@ use rush_mfplayer::{OverlayHost, Placement, PlayerControl};
 static PLAYERS: Mutex<Vec<((u64, u32), PlayerControl)>> = Mutex::new(Vec::new());
 /// Quantos há (para o caminho rápido sem trava).
 static COUNT: AtomicUsize = AtomicUsize::new(0);
+/// A janela do navegador (`HWND`), para a proteção da saída (HDCP/OPM)
+/// que o player protegido pede ao sistema. Zero: ainda sem janela.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// A janela do navegador, se já existe.
+pub fn window() -> Option<isize> {
+    match WINDOW.load(Ordering::Relaxed) {
+        0 => None,
+        h => Some(h),
+    }
+}
 
 /// Publica o player protegido do `<video>` `media` da aba servida por
 /// `host` (o `Host::id`). Chame quando o player for criado (antes do
 /// primeiro quadro, para a janela já reservar o lugar).
-// Ponto de entrada do lado da mídia (EME/MSE do caminho protegido), que
-// ainda não está ligado.
-#[allow(dead_code)]
 pub fn register(host: u64, media: u32, control: PlayerControl) {
     if let Ok(mut v) = PLAYERS.lock() {
         v.retain(|(k, _)| *k != (host, media));
@@ -53,7 +61,6 @@ pub fn register(host: u64, media: u32, control: PlayerControl) {
 }
 
 /// Retira o player (encerrado, navegação, aba fechada).
-#[allow(dead_code)]
 pub fn unregister(host: u64, media: u32) {
     if let Ok(mut v) = PLAYERS.lock() {
         v.retain(|(k, _)| *k != (host, media));
@@ -150,6 +157,7 @@ impl ProtectedOverlays {
         videos: &[VideoBox<'_>],
         window: &WindowPixels<'_>,
     ) {
+        WINDOW.store(hwnd, Ordering::Relaxed);
         if COUNT.load(Ordering::Relaxed) == 0 && self.host.is_none() {
             return;
         }
