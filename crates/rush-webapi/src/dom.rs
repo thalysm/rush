@@ -9,7 +9,7 @@
 use std::rc::Rc;
 
 use rush_css::Selector;
-use rush_dom::{Document, NodeData, NodeId, Ns, Special};
+use rush_dom::{NodeData, NodeId, Ns, Special};
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
 
@@ -1195,72 +1195,6 @@ fn get_root_node(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         }
     });
     Ok(wrap(rt, r))
-}
-
-/// Opção booleana do primeiro argumento (`{ composed: true }`).
-fn option_flag(rt: &mut Runtime, args: &[Value], name: &str) -> bool {
-    let o = arg(args, 0);
-    matches!(o, Value::Object(_)) && matches!(rt.get(o, name), Ok(Value::Bool(true)))
-}
-
-fn host_of(doc: &Document, root: NodeId) -> Option<NodeId> {
-    doc.shadows().iter().find(|s| *s.1 == root).map(|s| *s.0)
-}
-
-/// `assignedNodes({flatten})`: sem nada atribuído, `flatten` devolve o
-/// conteúdo alternativo; `<slot>` dentro de `<slot>` é aberto.
-fn assigned_ids(rt: &mut Runtime, this: Value, args: &[Value]) -> Result<Vec<NodeId>, Value> {
-    fn flat(doc: &Document, slot: NodeId, out: &mut Vec<NodeId>, depth: u32) {
-        let mut ids = doc.assigned(slot);
-        if ids.is_empty() {
-            ids = doc.children(slot).collect();
-        }
-        for n in ids {
-            if depth < 32 && doc.is_tag(n, "slot") && host_of(doc, doc.root_of(n)).is_some() {
-                flat(doc, n, out, depth + 1);
-            } else {
-                out.push(n);
-            }
-        }
-    }
-    let id = this_node(rt, this)?;
-    let flatten = option_flag(rt, args, "flatten");
-    Ok(with(|s| {
-        if !flatten {
-            return s.doc.assigned(id);
-        }
-        let mut out = Vec::new();
-        if host_of(&s.doc, s.doc.root_of(id)).is_some() {
-            flat(&s.doc, id, &mut out, 0);
-        }
-        out
-    }))
-}
-
-fn assigned_nodes(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    let ids = assigned_ids(rt, this, args)?;
-    let vals: Vec<Value> = ids.iter().map(|n| wrap(rt, *n)).collect();
-    Ok(rt.new_array(&vals))
-}
-
-fn assigned_elements(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    let mut ids = assigned_ids(rt, this, args)?;
-    with(|s| ids.retain(|n| s.doc.element(*n).is_some()));
-    let vals: Vec<Value> = ids.iter().map(|n| wrap(rt, *n)).collect();
-    Ok(rt.new_array(&vals))
-}
-
-fn get_assigned_slot(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let slot = with(|s| {
-        let root = s.doc.shadow_root(s.doc.parent(id)?)?;
-        let slot = s.doc.descendants(root).find(|n| s.doc.assigned(*n).contains(&id));
-        slot
-    });
-    Ok(match slot {
-        Some(n) => wrap(rt, n),
-        None => Value::Null,
-    })
 }
 
 fn is_same_node(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
@@ -4438,11 +4372,6 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
             Some(set_selection_end),
         );
     }
-    let slot = by_name("HTMLSlotElement");
-    method(rt, slot, "assignedNodes", assigned_nodes, 0);
-    method(rt, slot, "assignedElements", assigned_elements, 0);
-    acc(rt, element, "assignedSlot", get_assigned_slot, None);
-    acc(rt, by_name("Text"), "assignedSlot", get_assigned_slot, None);
     let input = by_name("HTMLInputElement");
     acc(rt, input, "checked", get_checked, Some(set_checked));
     let select = by_name("HTMLSelectElement");

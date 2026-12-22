@@ -767,7 +767,16 @@ fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
     if let Some(c) = s.box_scrolls.get(&id) {
         return [c.size[0] + c.max[0], c.size[1] + c.max[1]];
     }
-    let (mut right, mut bottom) = (b.x + b.w, b.y + b.h);
+    // Sem as bordas; num elemento de linha é zero, como `clientWidth`.
+    let inner = inner_size(s, id, b);
+    if inner == [0.0; 2] {
+        return inner;
+    }
+    let (left, top) = s
+        .styles()
+        .and_then(|x| x.get(id))
+        .map_or((b.x, b.y), |st| (b.x + border(st, 3), b.y + border(st, 0)));
+    let (mut right, mut bottom) = (left + inner[0], top + inner[1]);
     if let Some((_, boxes)) = s.boxes.as_ref() {
         let mut stack: Vec<NodeId> = s.doc.children(id).collect();
         while let Some(n) = stack.pop() {
@@ -783,7 +792,7 @@ fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
             }
         }
     }
-    [right - b.x, bottom - b.y]
+    [right - left, bottom - top]
 }
 
 dim!(scroll_width, |s, id, b| if is_root_scroller(s, id) {

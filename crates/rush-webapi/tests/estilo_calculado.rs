@@ -157,6 +157,7 @@ fn medidas_dos_elementos() {
             ("Math.round(e.getBoundingClientRect().width)", "108"),
             ("e.offsetParent.id + [e.offsetLeft, e.offsetTop].join()", "r10,0"),
             ("r.offsetParent.tagName + [r.offsetLeft, r.offsetTop].join()", "BODY20,20"),
+            ("[r.scrollWidth, r.scrollHeight].join()", "200,80"),
             ("s.clientWidth + '|' + (s.offsetWidth > 0)", "0|true"),
             ("f.offsetParent + '|' + p.offsetParent.tagName + '|' + b.offsetParent.tagName", "null|BODY|TD"),
         ],

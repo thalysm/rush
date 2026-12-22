@@ -1553,7 +1553,11 @@ fn element_scrolling_moves_geometry_and_fires_scroll() {
     );
     settle(&mut page, &mut web);
     let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
-    eval(&mut page, &mut web, "window.box1 = document.getElementById('box')");
+    eval(
+        &mut page,
+        &mut web,
+        "window.box1 = document.getElementById('box')",
+    );
     let mut check = |js: &str, want: &str| {
         assert_eq!(eval(&mut page, &mut web, js), want, "{js}");
     };
@@ -1574,7 +1578,10 @@ fn element_scrolling_moves_geometry_and_fires_scroll() {
         "300",
     );
     check("box1.scrollTo({top: 20}); box1.scrollTop", "20");
-    check("document.getElementById('p').scrollTop = 10; document.getElementById('p').scrollTop", "0");
+    check(
+        "document.getElementById('p').scrollTop = 10; document.getElementById('p').scrollTop",
+        "0",
+    );
     let tree = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
     assert_eq!(tree.scrolls[0].scroll, [0.0, 20.0]);
     assert_eq!(eval(&mut page, &mut web, "seen.join()"), "20:false");
