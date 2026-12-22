@@ -181,6 +181,15 @@ pub struct Downloads {
     pub ask: bool,
 }
 
+/// Ferramentas de desenvolvedor: onde o painel encaixa e o tamanho dele.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Devtools {
+    /// `"right"` ou `"bottom"`.
+    pub dock: String,
+    /// Largura (à direita) ou altura (embaixo), em px lógicos.
+    pub size: u32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Performance {
     /// Quadros por segundo das páginas: 60, 120 ou 0 (sem limite).
@@ -200,6 +209,7 @@ pub struct Settings {
     pub privacy: Privacy,
     pub downloads: Downloads,
     pub performance: Performance,
+    pub devtools: Devtools,
     /// Ação → atalhos (ver `shortcuts.rs`).
     pub shortcuts: Vec<(String, Vec<String>)>,
 }
@@ -267,6 +277,10 @@ impl Default for Settings {
                 frame_rate: 120,
                 max_bg_tabs: 3,
                 max_memory_mb: 512,
+            },
+            devtools: Devtools {
+                dock: "right".into(),
+                size: 460,
             },
             shortcuts: crate::shortcuts::default_map(),
         }
@@ -523,6 +537,10 @@ impl Settings {
                 max_bg_tabs: rd_u32(j, "performance", "max_bg_tabs", 3, 1, 50),
                 max_memory_mb: rd_u32(j, "performance", "max_memory_mb", 512, 128, 16384),
             },
+            devtools: Devtools {
+                dock: rd_str(j, "devtools", "dock", "right", |s| matches!(s, "right" | "bottom")),
+                size: rd_u32(j, "devtools", "size", 460, 160, 4000),
+            },
             shortcuts,
         }
     }
@@ -605,6 +623,11 @@ impl Settings {
         pe.set("max_bg_tabs", Json::Num(pf.max_bg_tabs as f64));
         pe.set("max_memory_mb", Json::Num(pf.max_memory_mb as f64));
         root.set("performance", pe);
+
+        let mut dt = Json::obj();
+        dt.set("dock", Json::str(&self.devtools.dock));
+        dt.set("size", Json::Num(self.devtools.size as f64));
+        root.set("devtools", dt);
 
         let mut sc = Json::obj();
         for (k, v) in &self.shortcuts {

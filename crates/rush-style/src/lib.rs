@@ -10,6 +10,7 @@ mod apply;
 mod computed;
 mod ext;
 mod fx;
+pub mod inspect;
 mod invalidation;
 mod pseudo;
 mod units;

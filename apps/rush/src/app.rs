@@ -35,6 +35,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
+mod devtools;
 mod panels;
 mod sidebar;
 
@@ -149,6 +150,8 @@ pub struct HistoryEntry {
 struct ContextMenuState {
     x: f32,
     y: f32,
+    /// Ponto do clique na página (px CSS), para "Inspecionar".
+    page: (f32, f32),
     link: Option<String>,
     hover: Option<usize>,
 }
@@ -176,6 +179,8 @@ pub struct TabContent {
     opener: Option<TabId>,
     /// Vídeos compostos pela janela (ver [`ShownVideo`]).
     videos: Vec<ShownVideo>,
+    /// Ferramentas de desenvolvedor abertas nesta aba.
+    devtools: Option<Box<devtools::Pane>>,
 }
 
 impl TabContent {
@@ -193,6 +198,7 @@ impl TabContent {
             favicon: None,
             opener: None,
             videos: Vec::new(),
+            devtools: None,
         }
     }
 }
@@ -508,6 +514,7 @@ impl App {
             g.card = Rect::new(0.0, 0.0, w.max(1.0), h.max(1.0));
             g.m.card_radius = 0.0;
         }
+        self.devtools_split(&mut g);
         g
     }
 
@@ -660,6 +667,7 @@ impl App {
                 c.shown = false;
             }
         }
+        self.devtools_sync();
     }
 
     /// Descarta abas em segundo plano menos recentemente usadas quando o número
@@ -875,6 +883,9 @@ impl App {
             .map_or(true, |h| {
                 !h.alive() || (!h.site.is_empty() && h.site != site)
             });
+        if swap {
+            self.devtools_before_swap(id);
+        }
         let fresh = swap.then(|| self.spawn_host());
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
@@ -901,6 +912,13 @@ impl App {
             }
             self.sync_visibility();
         }
+        // Para a aba "Rede" das ferramentas de desenvolvedor.
+        let doc = result
+            .as_ref()
+            .map(|r| (r.status, r.content_type.clone(), r.body.len()))
+            .ok();
+        let doc_err = result.as_ref().err().cloned();
+        let doc_url = result.as_ref().map_or_else(|_| url.clone(), |r| r.url.clone());
         if let Some(h) = self
             .tabs
             .get_mut(id)
@@ -909,6 +927,13 @@ impl App {
         {
             h.commit(seq, &url, result);
         }
+        self.devtools_document(
+            id,
+            &doc_url,
+            doc,
+            doc_err.as_deref(),
+            0.0,
+        );
         if !swap {
             self.sync_visibility();
         }
@@ -1111,6 +1136,10 @@ impl App {
     // ------------------------------------------------- mensagens das páginas
 
     fn on_host(&mut self, hid: u64, ev: HostEvent) {
+        // Processo de um painel das ferramentas de desenvolvedor.
+        let Some(ev) = self.devtools_on_host(hid, ev) else {
+            return;
+        };
         let Some(id) = self.tab_of_host(hid) else {
             return; // processo de uma navegação já trocada
         };
@@ -1349,6 +1378,7 @@ impl App {
             ToBrowser::Copy(text) => {
                 rush_sys::clipboard_set(&text);
             }
+            ToBrowser::Devtools(text) => self.devtools_from_agent(id, &text),
             ToBrowser::FindResult { current, total } => {
                 if active {
                     self.find_current = current;
@@ -1371,6 +1401,7 @@ impl App {
                     self.ctx_menu = Some(ContextMenuState {
                         x: sx,
                         y: sy,
+                        page: (x, y),
                         link,
                         hover: None,
                     });
@@ -1914,6 +1945,9 @@ impl App {
         if self.x_mouse_move(x, y) {
             return;
         }
+        if self.ctx_menu.is_none() && self.devtools_mouse_move(x, y) {
+            return;
+        }
         if self.url_drag && self.url_focus {
             self.url_cursor = self.url_index_at_x(x);
             self.redraw();
@@ -2023,6 +2057,9 @@ impl App {
             self.ui_anim.press(t, Instant::now());
         }
         if self.ctx_menu.is_none() && self.x_click(button) {
+            return;
+        }
+        if self.ctx_menu.is_none() && self.devtools_click(button) {
             return;
         }
         if let Some(menu_r) = self.context_menu_rect() {
@@ -2203,6 +2240,9 @@ impl App {
             self.ui_anim.release_all(Instant::now());
             self.request_frame();
         }
+        if self.devtools_release(button) {
+            return;
+        }
         let b = match button {
             MouseButton::Left => {
                 self.url_drag = false;
@@ -2238,6 +2278,9 @@ impl App {
     }
 
     fn on_key(&mut self, ev: KeyEvent) {
+        if ev.state == ElementState::Released && self.devtools_key(&ev) {
+            return;
+        }
         if ev.state == ElementState::Released {
             if !self.url_focus && !self.find_open {
                 if let Some(key) = key_name(&ev.logical_key) {
@@ -2259,6 +2302,10 @@ impl App {
         // gravação de atalho pedida por about:settings. O botão da HUD que
         // equivale ao atalho "afunda" (`run_action`).
         if self.shortcut_key(&ev) {
+            return;
+        }
+        // Painel das ferramentas de desenvolvedor em foco: o teclado é dele.
+        if self.devtools_key(&ev) {
             return;
         }
         // Atalhos fixos.
@@ -2486,9 +2533,9 @@ impl App {
         let final_g = self.geom_for(lw, lh);
         // Transição do modo compacto: o cartão desliza até a posição final.
         let mut g = final_g.clone();
-        g.card = g
-            .card
-            .translate(self.ui_anim.card_shift(hud::card_edge(&g)), 0.0);
+        let shift = self.ui_anim.card_shift(hud::card_edge(&g));
+        g.card = g.card.translate(shift, 0.0);
+        g.devtools = g.devtools.map(|d| d.translate(shift, 0.0));
         let phys = card_px(g.card, s);
         let th = self.cfg.theme;
         let ph = fh as f32;
@@ -2531,6 +2578,7 @@ impl App {
         } else if region.is_some() {
             Canvas::new(px, fw, fh).fill_rect(clip.intersect(&phys), Color::WHITE);
         }
+        self.devtools_compose(px, &g, clip, region.is_none());
         let mut canvas = Canvas::new(px, fw, fh);
         canvas.set_clip(clip);
         let mut p = Painter {
@@ -3144,7 +3192,9 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => (-y * WHEEL_STEP, true),
                     MouseScrollDelta::PixelDelta(p) => (-(p.y as f32) / self.scale, false),
                 };
-                if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
+                if self.devtools_wheel(dy, smooth) {
+                    // Rolou o painel das ferramentas de desenvolvedor.
+                } else if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
                     self.send_input(InputEvent::Wheel { dy, smooth }, true);
                 }
             }
@@ -3289,6 +3339,7 @@ enum ContextAction {
     Back,
     Forward,
     Reload,
+    Inspect(f32, f32),
 }
 
 struct ContextItem {
@@ -3352,6 +3403,11 @@ impl App {
             enabled: true,
             action: ContextAction::Reload,
         });
+        items.push(ContextItem {
+            label: "Inspecionar",
+            enabled: true,
+            action: ContextAction::Inspect(menu.page.0, menu.page.1),
+        });
         items
     }
 
@@ -3373,6 +3429,7 @@ impl App {
             ContextAction::Back => self.back(),
             ContextAction::Forward => self.forward(),
             ContextAction::Reload => self.reload(),
+            ContextAction::Inspect(x, y) => self.devtools_inspect_at(x, y),
         }
     }
 
@@ -3738,6 +3795,7 @@ mod tests {
                 favicon: None,
                 opener: None,
                 videos: Vec::new(),
+                devtools: None,
             });
         }
         let t = tabs.get_mut(id).unwrap();

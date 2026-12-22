@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<title>Ferramentas de desenvolvedor</title>
+<style>
+/*COMMON_CSS*/
+html { height: 100%; overflow: hidden; }
+body { height: 100vh; overflow: hidden; }
+body {
+  background: var(--popup); background-image: none; font-size: 12px; line-height: 1.4;
+  min-height: 0; display: flex; flex-direction: column;
+}
+.mono, code, .tree, .con, .val { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; }
+svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+
+/* Barra de cima: inspecionar, abas e ações. */
+.top {
+  display: flex; align-items: center; height: 36px; padding: 0 4px; gap: 1px; flex-shrink: 0;
+  border-bottom: 1px solid var(--card-line); background: var(--field);
+}
+.ib {
+  display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex-shrink: 0;
+  border-radius: 7px; color: var(--dim); cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+.ib:hover { background: var(--hover); color: var(--text); }
+.ib:active { transform: scale(0.92); }
+.ib.on { background: var(--accent); color: var(--on-accent); }
+.sep { width: 1px; height: 18px; background: var(--card-line); margin: 0 3px; flex-shrink: 0; }
+.tab {
+  display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 7px; border-radius: 7px;
+  color: var(--dim); cursor: pointer; white-space: nowrap; font-size: 12px; flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.tab:hover { background: var(--hover); color: var(--text); }
+.tab.on { background: var(--active); color: var(--text); font-weight: 600; }
+.tab.on svg.i { color: var(--accent); }
+.tab .badge { min-width: 16px; padding: 0 5px; border-radius: 8px; font-size: 10px; line-height: 16px;
+  text-align: center; background: #e5534b; color: #fff; font-weight: 700; }
+.tab .badge.warn { background: #c69026; }
+.grow { flex: 1; }
+.tabs { flex: 1; min-width: 0; display: flex; align-items: center; gap: 1px; overflow: hidden; }
+.tabs .tab svg.i { display: none; }
+@media (min-width: 640px) { .tabs .tab svg.i { display: block; } .tab { padding: 0 10px; } }
+
+.panel { flex: 1; min-height: 0; display: none; position: relative; }
+.panel.on { display: flex; }
+
+/* Barras de ferramentas internas. */
+.bar {
+  display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 8px; flex-shrink: 0;
+  border-bottom: 1px solid var(--card-line);
+}
+.field {
+  height: 24px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--card-line);
+  background: var(--field); color: var(--text); font-family: var(--ui); font-size: 12px; outline: none;
+}
+.field:focus { border-color: var(--accent); }
+.chip {
+  height: 22px; line-height: 20px; padding: 0 8px; border-radius: 11px; cursor: pointer; color: var(--dim);
+  border: 1px solid transparent; font-size: 11px; white-space: nowrap;
+}
+.chip:hover { background: var(--hover); color: var(--text); }
+.chip.on { background: var(--soft); color: var(--text); border-color: var(--card-line); font-weight: 600; }
+.check { display: flex; align-items: center; gap: 5px; color: var(--dim); cursor: pointer; white-space: nowrap; }
+.check i { width: 13px; height: 13px; border-radius: 4px; border: 1px solid var(--outline); background: var(--field); }
+.check.on i { background: var(--accent); border-color: var(--accent); }
+.check.on { color: var(--text); }
+.empty { padding: 24px; color: var(--dim); text-align: center; }
+.scroll { overflow: auto; min-height: 0; }
+/* Área que ocupa o que sobra: o conteúdo rola por dentro e não empurra o resto. */
+.fill { flex: 1 1 0px; position: relative; min-height: 0; min-width: 0; }
+.fill > .scroll { position: absolute; left: 0; top: 0; right: 0; bottom: 0; }
+
+/* Elementos. */
+#p-el { flex-direction: column; }
+body.side #p-el { flex-direction: row; }
+.tree-wrap { flex: 11 1 0px; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.side-wrap { flex: 9 1 0px; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden;
+  border-top: 1px solid var(--card-line); }
+body.side .side-wrap { border-top: none; border-left: 1px solid var(--card-line); }
+.tree { padding: 4px 0 24px; }
+.row { display: flex; align-items: flex-start; padding: 1px 8px 1px 0; white-space: nowrap; cursor: default;
+  border-radius: 0; line-height: 18px; }
+.row:hover { background: var(--hover); }
+.row.sel { background: var(--active); }
+.row.sel .tw { color: var(--text); }
+.tw { width: 14px; flex-shrink: 0; text-align: center; color: var(--dim); cursor: pointer; font-size: 9px; }
+.tg { color: #c586c0; }
+.an { color: #9cdcfe; }
+.av { color: #ce9178; }
+.tx { color: var(--text); }
+.cm { color: #6a9955; }
+.dt { color: var(--dim); }
+body.light .tg { color: #881280; }
+body.light .an { color: #994500; }
+body.light .av { color: #1a1aa6; }
+body.light .cm { color: #236e25; }
+.crumbs { display: flex; gap: 2px; padding: 0 8px; height: 24px; align-items: center; flex-shrink: 0;
+  border-top: 1px solid var(--card-line); overflow: hidden; white-space: nowrap; color: var(--dim); }
+.crumbs span { padding: 1px 5px; border-radius: 5px; cursor: pointer; }
+.crumbs span:hover { background: var(--hover); color: var(--text); }
+.crumbs span.on { color: var(--text); background: var(--soft); }
+.edit { height: 18px; padding: 0 4px; border-radius: 4px; border: 1px solid var(--accent);
+  background: var(--field); color: var(--text); outline: none; font-family: Consolas, monospace; font-size: 12px; }
+
+/* Estilos. */
+.rule { border-bottom: 1px solid var(--card-line); padding: 6px 10px 8px; }
+.rule .head { display: flex; gap: 8px; align-items: baseline; }
+.rule .sel { color: var(--text); font-weight: 600; word-break: break-all; }
+.rule .src { color: var(--dim); font-size: 11px; white-space: nowrap; margin-left: auto; }
+.rule .ua { color: var(--dim); font-style: italic; }
+.prop { position: relative; padding-left: 22px; line-height: 19px; word-break: break-all; }
+.prop .cb { position: absolute; left: 4px; top: 3px; width: 12px; height: 12px; border-radius: 3px;
+  border: 1px solid var(--outline); cursor: pointer; background: var(--field); visibility: hidden; }
+.prop:hover .cb, .prop.off .cb { visibility: visible; }
+.prop .cb.on { background: var(--accent); border-color: var(--accent); }
+.prop .pn { color: #9cdcfe; }
+body.light .prop .pn { color: #c80000; }
+.prop .pv { color: var(--text); cursor: text; }
+.prop.over .pn, .prop.over .pv { text-decoration: line-through; opacity: 0.6; }
+.prop.off .pn, .prop.off .pv { opacity: 0.45; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px;
+  border: 1px solid var(--card-line); vertical-align: -1px; }
+.add { color: var(--dim); cursor: pointer; padding-left: 22px; font-size: 11px; }
+.add:hover { color: var(--accent); }
+.comp { display: flex; gap: 8px; padding: 1px 10px; line-height: 19px; }
+.comp .pn { color: #9cdcfe; min-width: 46%; }
+body.light .comp .pn { color: #c80000; }
+.comp:hover { background: var(--hover); }
+
+/* Modelo de caixa. */
+.box { margin: 14px auto; text-align: center; font-size: 11px; position: relative; }
+.bm { border: 1px dashed var(--outline); padding: 4px 14px 6px; border-radius: 3px; display: inline-block;
+  min-width: 80px; }
+.bm > .lb { text-align: left; color: var(--dim); font-size: 10px; height: 14px; }
+.bm .row2 { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.b-m { background: rgba(246, 178, 107, 0.28); }
+.b-b { background: rgba(255, 229, 153, 0.30); border-style: solid; border-color: #222; }
+.b-p { background: rgba(147, 196, 125, 0.32); }
+.b-c { background: rgba(111, 168, 220, 0.38); padding: 6px 10px; border-style: solid; }
+body.light .b-b { border-color: #555; }
+
+/* Console. */
+#p-con { flex-direction: column; }
+.con { padding-bottom: 4px; }
+.msg { display: flex; gap: 6px; padding: 3px 10px 3px 6px; border-bottom: 1px solid var(--card-line);
+  line-height: 17px; align-items: flex-start; }
+.msg .lv { width: 14px; flex-shrink: 0; margin-top: 1px; }
+.msg .body { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; }
+.msg .loc { color: var(--dim); font-size: 11px; white-space: nowrap; margin-left: 8px; cursor: default; }
+.msg.error { background: rgba(229, 83, 75, 0.10); color: #ff8c84; border-color: rgba(229, 83, 75, 0.22); }
+.msg.warn { background: rgba(198, 144, 38, 0.12); color: #e9c46a; border-color: rgba(198, 144, 38, 0.25); }
+body.light .msg.error { color: #c0221a; }
+body.light .msg.warn { color: #7a5a00; }
+.msg.input .body { color: var(--dim); }
+.msg.result .body { color: var(--text); }
+.msg .count { min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--soft); text-align: center;
+  font-size: 10px; color: var(--dim); }
+.v-num, .v-bool { color: #b5cea8; }
+body.light .v-num, body.light .v-bool { color: #1c00cf; }
+.v-str { color: #ce9178; }
+body.light .v-str { color: #c41a16; }
+.v-null { color: var(--dim); }
+.v-fn { color: #dcdcaa; font-style: italic; }
+body.light .v-fn { color: #795e26; }
+.v-node { color: #c586c0; cursor: pointer; border-radius: 3px; }
+.v-node:hover { background: var(--hover); }
+body.light .v-node { color: #881280; }
+.obj { display: inline; }
+.obj > .sum { cursor: pointer; }
+.obj > .sum:hover { text-decoration: underline; }
+.kids { display: block; padding-left: 16px; }
+.kid { display: block; white-space: nowrap; }
+.kid .k { color: #9cdcfe; }
+body.light .kid .k { color: #881280; }
+.kid .k.dim { opacity: 0.6; }
+.stack { display: block; color: var(--dim); padding-left: 2px; }
+.prompt { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-top: 1px solid var(--card-line);
+  flex-shrink: 0; position: relative; }
+.prompt .gt { color: var(--accent); font-weight: 700; }
+.prompt input { flex: 1; height: 24px; border: none; background: transparent; color: var(--text); outline: none;
+  font-family: Consolas, monospace; font-size: 12px; }
+.ac { position: absolute; left: 22px; bottom: 34px; min-width: 200px; max-height: 180px; overflow: auto;
+  background: var(--popup); border: 1px solid var(--outline); border-radius: 8px; padding: 3px; display: none;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3); }
+.ac div { padding: 2px 8px; border-radius: 5px; font-family: Consolas, monospace; cursor: pointer; }
+.ac div.on { background: var(--accent); color: var(--on-accent); }
+.table { display: block; padding: 2px 0; }
+.table table { border-collapse: collapse; margin: 4px 0; }
+.table td, .table th { border: 1px solid var(--card-line); padding: 1px 6px; text-align: left; font-weight: normal; }
+.table th { background: var(--soft); }
+
+/* Rede. */
+#p-net { flex-direction: column; }
+.net-main > .net-list { position: absolute; left: 0; top: 0; bottom: 0; right: 0; }
+.net-main.with-det > .net-list { right: 52%; }
+.net-list { flex: 1; min-width: 0; }
+.grid { min-width: 100%; }
+.gh, .gr { display: flex; align-items: center; }
+.gh { position: sticky; top: 0; z-index: 1; background: var(--field); color: var(--dim); font-weight: 600;
+  border-bottom: 1px solid var(--card-line); }
+.gh > div, .gr > div { flex-basis: 0px; min-width: 0; padding: 3px 8px; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.gh > div { padding: 5px 8px; }
+.gr { border-bottom: 1px solid var(--card-line); cursor: default; }
+.gr:hover { background: var(--hover); }
+.gr.sel { background: var(--active); }
+.gr.bad { color: #ff8c84; }
+body.light .gr.bad { color: #c0221a; }
+.gr.old { opacity: 0.55; }
+.gr .dim { color: var(--dim); }
+.wf { position: relative; height: 10px; }
+.wf i { position: absolute; top: 2px; height: 6px; border-radius: 3px; background: var(--accent); min-width: 2px; }
+.wf b { position: absolute; top: 2px; height: 6px; border-radius: 3px; background: var(--outline); min-width: 2px; }
+.det { position: absolute; top: 0; right: 0; bottom: 0; width: 52%; border-left: 1px solid var(--card-line); display: none;
+  flex-direction: column; background: var(--popup); }
+.det.on { display: flex; }
+.det .bar .tab { height: 22px; }
+.kv { display: flex; gap: 10px; padding: 1px 12px; line-height: 18px; }
+.kv .k { color: var(--dim); min-width: 120px; flex-shrink: 0; }
+.kv .v { word-break: break-all; }
+.sec { padding: 8px 12px 2px; font-weight: 600; color: var(--text); }
+pre.body { margin: 0; padding: 8px 12px; white-space: pre-wrap; word-break: break-all; font-family: Consolas, monospace;
+  font-size: 12px; }
+.foot { display: flex; gap: 14px; padding: 0 10px; height: 24px; align-items: center; color: var(--dim);
+  border-top: 1px solid var(--card-line); flex-shrink: 0; }
+
+/* Aplicação. */
+#p-app { flex-direction: row; }
+.nav2 { width: 148px; flex-shrink: 0; border-right: 1px solid var(--card-line); padding: 6px; }
+.nav2 .it { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 7px; color: var(--dim);
+  cursor: pointer; }
+.nav2 .it:hover { background: var(--hover); color: var(--text); }
+.nav2 .it.on { background: var(--active); color: var(--text); font-weight: 600; }
+.nav2 .it.on svg.i { color: var(--accent); }
+.app-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#app-body .grid { min-width: 520px; }
+@media (max-width: 620px) {
+  #p-app { flex-direction: column; }
+  .nav2 { width: auto; display: flex; flex-wrap: wrap; gap: 2px; border-right: none;
+    border-bottom: 1px solid var(--card-line); padding: 4px 6px; }
+  .nav2 .it { padding: 3px 8px; gap: 6px; }
+}
+.card2 { margin: 10px; padding: 10px 12px; border-radius: 10px; background: var(--card);
+  border: 1px solid var(--card-line); }
+.card2 h3 { font-size: 13px; margin-bottom: 4px; }
+
+/* Desempenho. */
+#p-perf { flex-direction: column; }
+.stats { display: flex; flex-wrap: wrap; gap: 10px; padding: 12px; }
+.stat { flex: 1 1 140px; padding: 10px 12px; border-radius: 10px; background: var(--card);
+  border: 1px solid var(--card-line); }
+.stat .lbl { color: var(--dim); font-size: 11px; display: flex; align-items: center; gap: 6px; }
+.stat .num { font-size: 20px; font-weight: 600; margin-top: 2px; font-family: var(--ui); }
+.stat .num small { font-size: 11px; color: var(--dim); font-weight: normal; margin-left: 3px; }
+.spark { display: flex; align-items: flex-end; gap: 1px; height: 30px; margin-top: 6px; }
+.spark i { flex: 1; background: var(--accent); border-radius: 1px; min-height: 1px; opacity: 0.85; }
+.dot { width: 8px; height: 8px; border-radius: 4px; display: inline-block; }
+.chart { margin: 0 12px 12px; padding: 10px 12px; border-radius: 10px; background: var(--card);
+  border: 1px solid var(--card-line); }
+.chart .bars { display: flex; align-items: flex-end; gap: 2px; height: 120px; }
+.chart .col { flex: 1; display: flex; flex-direction: column-reverse; }
+.chart .col i { display: block; }
+.legend { display: flex; gap: 14px; margin-top: 8px; color: var(--dim); font-size: 11px; }
+.legend span { display: flex; align-items: center; gap: 5px; }
+</style>
+<body>
+<div class="top" id="top">
+  <div class="ib" id="pick" title="Selecionar um elemento da página (Ctrl+Shift+C)">
+    <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M4 4h7M4 4v7M20 11V6a2 2 0 0 0-2-2h-3M4 15v3a2 2 0 0 0 2 2h4"/><path fill="none" d="M13 13l7 2.5-3 1.2-1.3 3.3z"/></svg>
+  </div>
+  <div class="sep"></div>
+  <div class="tabs">
+  <div class="tab on" data-p="el"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M8 7l-5 5 5 5M16 7l5 5-5 5"/></svg>Elementos</div>
+  <div class="tab" data-p="con"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect fill="none" x="3" y="4" width="18" height="16" rx="2.5"/><path fill="none" d="M7 9l3 3-3 3M12.5 15H17"/></svg>Console<span class="badge" id="errs" style="display:none"></span><span class="badge warn" id="warns" style="display:none"></span></div>
+  <div class="tab" data-p="net"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M7 4v13M3.5 13.5 7 17l3.5-3.5M17 20V7M13.5 10.5 17 7l3.5 3.5"/></svg>Rede</div>
+  <div class="tab" data-p="app"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse fill="none" cx="12" cy="6" rx="7" ry="2.8"/><path fill="none" d="M5 6v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6M5 12v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-6"/></svg>Aplicação</div>
+  <div class="tab" data-p="perf"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg>Desempenho</div>
+  </div>
+  <div class="ib" id="dock" title="Encaixar embaixo">
+    <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" id="dock-ico"><rect fill="none" x="3" y="4" width="18" height="16" rx="2.5"/><path fill="none" d="M3 14h18"/></svg>
+  </div>
+  <div class="ib" id="close" title="Fechar (F12)">
+    <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M6 6l12 12M18 6 6 18"/></svg>
+  </div>
+</div>
+
+<div class="panel on" id="p-el">
+  <div class="tree-wrap">
+    <div class="fill"><div class="scroll tree" id="tree" tabindex="0"></div></div>
+    <div class="crumbs mono" id="crumbs"></div>
+  </div>
+  <div class="side-wrap">
+    <div class="bar">
+      <div class="chip on" data-s="styles">Estilos</div>
+      <div class="chip" data-s="computed">Calculado</div>
+      <div class="chip" data-s="box">Caixa</div>
+      <div class="grow"></div>
+      <input class="field" id="cfilter" placeholder="Filtrar" style="width: 120px">
+    </div>
+    <div class="fill"><div class="scroll mono" id="side"></div></div>
+  </div>
+</div>
+
+<div class="panel" id="p-con">
+  <div class="bar">
+    <div class="ib" id="con-clear" title="Limpar o console (Ctrl+L)">
+      <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle fill="none" cx="12" cy="12" r="8"/><path fill="none" d="M6.5 17.5l11-11"/></svg>
+    </div>
+    <input class="field" id="con-filter" placeholder="Filtrar" style="width: 96px">
+    <div class="chip on" data-l="all">Todos</div>
+    <div class="chip" data-l="error">Erros</div>
+    <div class="chip" data-l="warn">Avisos</div>
+    <div class="chip" data-l="info">Info</div>
+    <div class="chip" data-l="log">Logs</div>
+    <div class="chip" data-l="debug">Depuração</div>
+  </div>
+  <div class="fill"><div class="scroll con" id="con"></div></div>
+  <div class="prompt">
+    <span class="gt">›</span>
+    <input id="con-in" spellcheck="false" placeholder="Expressão JavaScript (↑ ↓ histórico, Tab completa)">
+    <div class="ac" id="ac"></div>
+  </div>
+</div>
+
+<div class="panel" id="p-net">
+  <div class="bar">
+    <div class="ib" id="net-clear" title="Limpar a lista">
+      <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle fill="none" cx="12" cy="12" r="8"/><path fill="none" d="M6.5 17.5l11-11"/></svg>
+    </div>
+    <input class="field" id="net-filter" placeholder="Filtrar URL" style="width: 120px">
+    <div class="check" id="net-preserve"><i></i>Preservar log</div>
+    <div class="check" id="net-cache"><i></i>Desativar cache</div>
+  </div>
+  <div class="bar" id="net-types" style="gap: 2px">
+    <div class="chip on" data-t="all">Tudo</div>
+    <div class="chip" data-t="fetch">Fetch/XHR</div>
+    <div class="chip" data-t="doc">Doc</div>
+    <div class="chip" data-t="css">CSS</div>
+    <div class="chip" data-t="js">JS</div>
+    <div class="chip" data-t="font">Fonte</div>
+    <div class="chip" data-t="img">Img</div>
+    <div class="chip" data-t="media">Mídia</div>
+    <div class="chip" data-t="other">Outros</div>
+  </div>
+  <div class="fill net-main" id="net-main">
+    <div class="scroll net-list" id="net-list"></div>
+    <div class="det" id="det">
+      <div class="bar">
+        <div class="ib" id="det-close" title="Fechar detalhes"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M6 6l12 12M18 6 6 18"/></svg></div>
+        <div class="tab on" data-d="h">Cabeçalhos</div>
+        <div class="tab" data-d="r">Resposta</div>
+        <div class="tab" data-d="t">Tempos</div>
+      </div>
+      <div class="fill"><div class="scroll" id="det-body"></div></div>
+    </div>
+  </div>
+  <div class="foot" id="net-foot"></div>
+</div>
+
+<div class="panel" id="p-app">
+  <div class="nav2" id="app-nav">
+    <div class="it on" data-a="cookies"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M20 12.5A8 8 0 1 1 11.5 4a3 3 0 0 0 4 3.5 3 3 0 0 0 4.5 5z"/><circle fill="none" cx="9" cy="11" r="0.8"/><circle fill="none" cx="13" cy="15" r="0.8"/><circle fill="none" cx="8.5" cy="15.5" r="0.8"/></svg>Cookies</div>
+    <div class="it" data-a="local"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect fill="none" x="4" y="4" width="16" height="16" rx="2.5"/><path fill="none" d="M4 10h16M10 10v10"/></svg>Local Storage</div>
+    <div class="it" data-a="session"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect fill="none" x="4" y="4" width="16" height="16" rx="2.5"/><path fill="none" d="M4 10h16M10 10v10"/></svg>Session Storage</div>
+    <div class="it" data-a="idb"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse fill="none" cx="12" cy="6" rx="7" ry="2.8"/><path fill="none" d="M5 6v12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6"/></svg>IndexedDB</div>
+    <div class="it" data-a="cache"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M4 8l8-4 8 4-8 4z"/><path fill="none" d="M4 12l8 4 8-4M4 16l8 4 8-4"/></svg>Cache Storage</div>
+    <div class="it" data-a="sw"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6z"/><path fill="none" d="M9 12l2 2 4-4"/></svg>Service Workers</div>
+  </div>
+  <div class="app-main">
+    <div class="bar">
+      <div class="ib" id="app-refresh" title="Atualizar">
+        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg>
+      </div>
+      <span class="dim" id="app-origin"></span>
+    </div>
+    <div class="fill"><div class="scroll" id="app-body"></div></div>
+  </div>
+</div>
+
+<div class="panel" id="p-perf">
+  <div class="fill"><div class="scroll">
+    <div class="stats" id="stats"></div>
+    <div class="chart">
+      <div style="font-weight: 600; margin-bottom: 8px">Tempo por segundo (ms)</div>
+      <div class="bars" id="bars"></div>
+      <div class="legend">
+        <span><i class="dot" style="background: #e9c46a"></i>JavaScript</span>
+        <span><i class="dot" style="background: #a58cf6"></i>Estilo</span>
+        <span><i class="dot" style="background: #6fa8dc"></i>Layout</span>
+        <span><i class="dot" style="background: #93c47d"></i>Pintura</span>
+      </div>
+    </div>
+  </div></div>
+</div>
+<script>
+/*DEVTOOLS_JS*/
+</script>
+</body>
+</html>

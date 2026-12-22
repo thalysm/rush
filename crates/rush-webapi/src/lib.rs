@@ -23,6 +23,7 @@
 
 mod canvas;
 mod computed;
+mod devtools;
 mod dom;
 mod embedder;
 mod eme;
@@ -235,6 +236,7 @@ impl WebRuntime {
                 s.log(&line);
             });
         });
+        rt.set_console_hook(devtools::on_console);
         rt.set_exception_handler(report_error);
         rt.set_rejection_handler(|rt, p, reason| {
             dom::call_hook(rt, "rejection", &[p, reason]);
@@ -247,6 +249,8 @@ impl WebRuntime {
         w.enter(page);
         with(|s| sheets::init(s, base));
         setup(&mut w.rt);
+        // Antes de qualquer script da página (ver devtools.rs).
+        devtools::install(&mut w.rt);
         with(|s| {
             scripts::discover(s);
             s.parser_script_count = s.scripts.len();
@@ -1998,6 +2002,7 @@ pub(crate) fn net_args(
 /// Erro nÃ£o capturado: vai para o relatÃ³rio (com a pilha) e dispara
 /// `error` na janela.
 pub(crate) fn report_error(rt: &mut Runtime, e: &JsError) {
+    devtools::record_exception(rt, e);
     let mut msg = format!("Uncaught {e}");
     if !e.stack.is_empty() && !msg.contains(&e.stack) {
         msg.push('\n');

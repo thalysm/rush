@@ -21,6 +21,7 @@ mod js;
 mod json;
 mod media;
 mod mse_player;
+mod netlog;
 mod notify;
 #[cfg(windows)]
 mod overlay;

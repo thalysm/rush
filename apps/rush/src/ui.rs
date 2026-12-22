@@ -118,6 +118,8 @@ pub struct Geom {
     pub settings: Rect,
     pub downloads: Option<Rect>,
     pub card: Rect,
+    /// Painel das ferramentas de desenvolvedor encaixado no cartão.
+    pub devtools: Option<Rect>,
     pub footer_y: f32,
     pub m: Metrics,
 }
@@ -187,6 +189,7 @@ impl Geom {
                 .show_downloads
                 .then(|| Rect::new(left + 30.0, foot, 28.0, 28.0)),
             card: Rect::new(card.x, card.y, card.w.max(1.0), card.h.max(1.0)),
+            devtools: None,
             footer_y: h - if compact { 24.0 } else { 16.0 },
             m: *m,
         }

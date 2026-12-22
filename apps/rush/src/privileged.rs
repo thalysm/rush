@@ -30,6 +30,7 @@ const PAGES: &[&str] = &[
     "about:history",
     "about:bookmarks",
     "about:downloads",
+    DEVTOOLS,
 ];
 
 const BRIDGE_JS: &str = include_str!("pages/bridge.js");
@@ -38,6 +39,10 @@ const SETTINGS_HTML: &str = include_str!("pages/settings.html");
 const SETTINGS_JS: &str = include_str!("pages/settings.js");
 const WELCOME_HTML: &str = include_str!("pages/welcome.html");
 const HTTPS_ONLY_HTML: &str = include_str!("pages/https_only.html");
+const DEVTOOLS_HTML: &str = include_str!("pages/devtools.html");
+const DEVTOOLS_JS: &str = include_str!("pages/devtools.js");
+/// Ferramentas de desenvolvedor (o painel encaixado; ver `app/devtools.rs`).
+pub const DEVTOOLS: &str = "about:devtools";
 
 /// A URL (do documento travado no processo) é de uma página privilegiada?
 pub fn is_privileged(url: &str) -> bool {
@@ -61,6 +66,7 @@ pub fn page_html(url: &str) -> Option<String> {
     let html = match base {
         SETTINGS => SETTINGS_HTML.replacen("/*SETTINGS_JS*/", SETTINGS_JS, 1),
         WELCOME => WELCOME_HTML.to_string(),
+        DEVTOOLS => DEVTOOLS_HTML.replacen("/*DEVTOOLS_JS*/", DEVTOOLS_JS, 1),
         HTTPS_ONLY => {
             let target = https_target(url).unwrap_or_default();
             HTTPS_ONLY_HTML
@@ -541,6 +547,9 @@ mod tests {
         assert!(html.contains("rushSettings") && !html.contains("/*SETTINGS_JS*/"));
         assert!(!html.contains("/*COMMON_CSS*/"));
         assert!(page_html("about:welcome?x").is_some());
+        let dt = page_html("about:devtools#con").unwrap();
+        assert!(dt.contains("rushSettings") && !dt.contains("/*DEVTOOLS_JS*/"));
+        assert!(is_privileged("about:devtools"));
         assert!(page_html("about:home").is_none());
     }
 

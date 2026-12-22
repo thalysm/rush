@@ -11,7 +11,7 @@ use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -307,6 +307,9 @@ pub struct RendererPrefs {
 pub const MAX_PRIVILEGED: usize = 16 << 20;
 /// Teto de um nome de fonte nas preferências.
 pub const MAX_FONT_NAME: usize = 128;
+/// Teto de uma mensagem do protocolo das ferramentas de desenvolvedor
+/// (resposta com a árvore do DOM, corpo de resposta de rede...).
+pub const MAX_DEVTOOLS: usize = 16 << 20;
 
 /// Navegador → renderer.
 #[derive(Clone, Debug, PartialEq)]
@@ -438,6 +441,10 @@ pub enum ToRenderer {
         url: String,
         script: Vec<u8>,
     },
+    /// Comando das ferramentas de desenvolvedor para o agente da página
+    /// inspecionada (JSON `{id, method, params}`; `about:devtools` manda, o
+    /// navegador repassa). O JS da página nunca vê estas mensagens.
+    Devtools(String),
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -741,6 +748,10 @@ pub enum ToBrowser {
         prompt: bool,
         gesture: bool,
     },
+    /// Resposta (`{id, result}`/`{id, error}`) ou evento (`{event, data}`)
+    /// do agente das ferramentas de desenvolvedor. O navegador só repassa a
+    /// um `about:devtools` ligado a esta aba; sem ninguém olhando, descarta.
+    Devtools(String),
 }
 
 // --------------------------------------------------------------- validação
@@ -1187,6 +1198,11 @@ impl ToRenderer {
                 e.str(m);
                 e.finish()
             }
+            ToRenderer::Devtools(m) => {
+                let mut e = Enc::new(80);
+                e.str(m);
+                e.finish()
+            }
             ToRenderer::Prefs(p) => {
                 let mut e = Enc::new(65);
                 e.bool(p.js);
@@ -1485,6 +1501,7 @@ impl ToRenderer {
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
             26 => ToRenderer::Cdm(crate::eme::get_reply(&mut d)?),
             64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
+            80 => ToRenderer::Devtools(d.str(MAX_DEVTOOLS)?),
             65 => {
                 let js = d.bool()?;
                 let reduced_motion = d.bool()?;
@@ -1923,6 +1940,11 @@ impl ToBrowser {
                 e.str(m);
                 e.finish()
             }
+            ToBrowser::Devtools(m) => {
+                let mut e = Enc::new(80);
+                e.str(m);
+                e.finish()
+            }
             ToBrowser::Platform { id, method, args } => {
                 let mut e = Enc::new(35);
                 e.u32(*id);
@@ -2329,6 +2351,7 @@ impl ToBrowser {
             33 => ToBrowser::Fullscreen(d.bool()?),
             34 => ToBrowser::Cdm(crate::eme::get_request(&mut d)?),
             64 => ToBrowser::Privileged(d.str(MAX_PRIVILEGED)?),
+            80 => ToBrowser::Devtools(d.str(MAX_DEVTOOLS)?),
             35 => {
                 let id = d.u32()?;
                 let method = d.str(crate::platform::MAX_METHOD)?;
