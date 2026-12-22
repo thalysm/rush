@@ -2726,7 +2726,9 @@ fn apply_font(s: &mut ComputedStyle, vals: &[Value], c: &LenCtx) -> bool {
             Some(k) if font_size_kw(v, c.font_size).is_some() || k.starts_with("ultra") => break,
             Some(_) => return false,
             None => match v {
-                Value::Number(n) if (*n as u16) % 100 == 0 => weight = *n as u16,
+                // Qualquer peso de 1 a 1000 (fontes variáveis); 0 é o
+                // tamanho de `font: 0/0 a`.
+                Value::Number(n) if (1.0..=1000.0).contains(n) => weight = *n as u16,
                 _ => break,
             },
         }

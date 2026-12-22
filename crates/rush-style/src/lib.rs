@@ -3076,6 +3076,20 @@ mod tests {
     }
 
     #[test]
+    fn font_shorthand_takes_any_weight_and_zero_size() {
+        let doc = rush_html::parse("<!DOCTYPE html><p>x</p><i>y</i>");
+        let css = parse_stylesheet("p{font:420 14px/20px a} i{font:0/0 a}");
+        let st = compute_styles(&doc, &[css], &CTX);
+        let get = |t: &str| {
+            let n = doc.descendants(NodeId::ROOT).find(|&n| doc.is_tag(n, t));
+            let s = st.get(n.unwrap()).unwrap();
+            (s.font_weight, s.font_size)
+        };
+        assert_eq!(get("p"), (420, 14.0));
+        assert_eq!(get("i"), (400, 0.0));
+    }
+
+    #[test]
     fn webkit_scrollbar_can_be_hidden() {
         let bar = |css: &str| {
             let doc = rush_html::parse("<div id=a>x</div>");
