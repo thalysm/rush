@@ -214,6 +214,10 @@ pub fn set_process_app_id() {}
 
 pub fn post_key(_hwnd: isize, _vk: u16) {}
 
+pub fn process_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
 pub fn window_from_point(_x: i32, _y: i32) -> Option<isize> {
     None
 }

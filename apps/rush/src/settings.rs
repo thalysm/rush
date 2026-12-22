@@ -874,6 +874,30 @@ impl Store {
         store
     }
 
+    /// Cópia só de leitura de `path` para uma sessão privada: mudanças
+    /// valem até o fim dela e nada é gravado.
+    pub fn open_private(path: Option<PathBuf>) -> Store {
+        let mut s = path
+            .filter(|p| p.is_file())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| Json::parse(t.trim_start_matches('\u{feff}')).ok())
+            .filter(|j| matches!(j, Json::Obj(_)))
+            .map(|j| Settings::from_json(&migrate(j)))
+            .unwrap_or_default();
+        // Visual próprio: sempre escuro e violeta, para não haver dúvida de
+        // em qual janela se está.
+        let a = &mut s.appearance;
+        a.theme = ThemeMode::Dark;
+        a.background = BackgroundKind::Duo;
+        a.background_from = "#3a1a63".into();
+        a.background_to = "#160b29".into();
+        a.accent = "#c9a2ff".into();
+        s.startup.new_tab_page = "about:home".into();
+        let store = Store::open(None);
+        store.replace(s);
+        store
+    }
+
     /// Não havia `settings.json`: o assistente de boas-vindas é mostrado.
     pub fn first_run(&self) -> bool {
         self.first_run
@@ -1034,6 +1058,9 @@ impl Drop for Store {
 pub fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
     STORE.get_or_init(|| {
+        if crate::profile::is_private() {
+            return Store::open_private(crate::profile::real_dir().map(|d| d.join("settings.json")));
+        }
         Store::open(crate::internal::profile_dir().map(|d| d.join("settings.json")))
     })
 }

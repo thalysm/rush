@@ -150,9 +150,11 @@ fn main() {
     ]
     .contains(&cmd.as_str());
     let start = launch::Launch::from_args(&args[1..]);
+    // Vale até o fim do `main`: apaga os temporários da sessão privada.
+    let mut _private = None;
     if !headless {
         if start.private {
-            profile::set_private();
+            _private = Some(profile::set_private());
         }
         // Já aberto neste perfil: ele abre o que foi pedido.
         match launch::claim_or_forward(&start) {

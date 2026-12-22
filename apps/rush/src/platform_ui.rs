@@ -363,7 +363,17 @@ impl PlatformUi {
         }
         let Some(m) = self.media.as_mut() else { return };
         let state = a.at(4).as_str().unwrap_or("none");
-        let title = a.at(0).as_str().unwrap_or("").to_string();
+        let mut title = a.at(0).as_str().unwrap_or("").to_string();
+        // Os controles do sistema aparecem na tela de bloqueio: numa sessão
+        // privada não dizem o que toca.
+        let private = crate::profile::is_private();
+        if private && !title.is_empty() {
+            title = "Uma página está tocando mídia".into();
+        }
+        let detail = |i: usize| match a.at(i).as_str() {
+            Some(s) if !private => s.to_string(),
+            _ => String::new(),
+        };
         let owner = m.owner.lock().ok().and_then(|o| *o);
         if state == "none" && title.is_empty() {
             if owner == Some(c.host) {
@@ -393,11 +403,11 @@ impl PlatformUi {
         let has = |n: &str| actions.is_empty() || actions.contains(&n);
         let meta = rush_sys::MediaMetadata {
             title,
-            artist: a.at(1).as_str().unwrap_or("").to_string(),
-            album: a.at(2).as_str().unwrap_or("").to_string(),
+            artist: detail(1),
+            album: detail(2),
             artwork: None,
         };
-        let art_url = a.at(3).as_str().unwrap_or("").to_string();
+        let art_url = detail(3);
         let same_art = art_url == m.artwork_url;
         let mut meta_now = meta.clone();
         if same_art {

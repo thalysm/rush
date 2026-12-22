@@ -356,7 +356,10 @@ impl Browser {
                 el.exit();
                 return;
             };
-            let urls = std::mem::take(&mut self.start.urls);
+            let mut urls = std::mem::take(&mut self.start.urls);
+            if urls.is_empty() && crate::profile::is_private() {
+                urls.push(super::HOME.to_string());
+            }
             self.wins[i].open_startup_tabs(&urls, saved.as_ref());
         }
     }
@@ -708,7 +711,17 @@ impl Browser {
 
     fn serve_one(&mut self, el: &ActiveEventLoop, r: Request) {
         match r {
-            Request::NewWindow(urls) => self.new_window(el, &urls),
+            Request::NewWindow(urls) => {
+                if crate::profile::is_private() && urls.is_empty() {
+                    // `Ctrl+N` é sempre uma janela comum.
+                    launch::open_normal(Launch {
+                        new_window: true,
+                        ..Launch::default()
+                    });
+                } else {
+                    self.new_window(el, &urls);
+                }
+            }
             Request::Private(urls) => {
                 if crate::profile::is_private() {
                     self.new_window(el, &urls);

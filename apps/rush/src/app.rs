@@ -2749,6 +2749,18 @@ impl App {
             }
         }
         self.paint_nav_buttons(p, g, now);
+        if crate::profile::is_private() {
+            // Etiqueta entre os botões e o do modo compacto.
+            let left = g.home.map_or(g.reload.right(), |h| h.right()) + 6.0;
+            let f = m.font(10.5).bold();
+            let label = "PRIVADO";
+            let w = p.measure(label, f) + 16.0;
+            if left + w < g.compact.x - 2.0 {
+                let r = Rect::new(left, g.reload.y + g.reload.h / 2.0 - 9.0, w, 18.0);
+                p.rrect(r, 9.0, th.accent);
+                p.text_in(r, r.x + 8.0, label, f, th.on_accent);
+            }
+        }
         // Rodapé: configurações e downloads.
         self.paint_footer_buttons(p, g, now);
 

@@ -623,6 +623,16 @@ impl App {
         if url.is_empty() || url.starts_with("about:") {
             return;
         }
+        if crate::profile::is_private() {
+            self.push_toast(
+                "Janela privada".into(),
+                "Favoritos só são gravados nas janelas normais.".into(),
+                None,
+                false,
+            );
+            self.redraw();
+            return;
+        }
         if self.x.bm_editor.is_some() {
             self.close_bookmark_editor();
             return;

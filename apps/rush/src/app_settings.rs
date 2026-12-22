@@ -485,6 +485,9 @@ impl App {
 
     /// Abre (ou volta para) a aba de configurações.
     pub(super) fn open_settings(&mut self) {
+        if self.goes_to_normal(privileged::SETTINGS) {
+            return;
+        }
         let open = self
             .tabs
             .iter()

@@ -305,6 +305,9 @@ impl App {
 
     /// Abre uma página interna: reaproveita a aba que já a mostra.
     pub(super) fn open_internal(&mut self, url: &str) {
+        if self.goes_to_normal(url) {
+            return;
+        }
         let base = url.split('#').next().unwrap_or(url);
         let found = self.tabs.visible_indices().into_iter().find(|&i| {
             self.tabs
@@ -322,6 +325,21 @@ impl App {
             None => self.new_tab(url, false),
         }
         self.blur_url();
+    }
+
+    /// Configurações e favoritos são do perfil: pedidos numa janela
+    /// privada, abrem numa normal.
+    pub(super) fn goes_to_normal(&self, url: &str) -> bool {
+        let page = url.split(['#', '?']).next().unwrap_or(url);
+        let theirs = matches!(page, "about:settings" | "about:bookmarks" | "about:welcome");
+        if !theirs || !crate::profile::is_private() {
+            return false;
+        }
+        self.shared.ask(windows::Request::Normal(crate::launch::Launch {
+            urls: vec![url.to_string()],
+            ..Default::default()
+        }));
+        true
     }
 
     // ============================================================ menus

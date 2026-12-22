@@ -373,6 +373,11 @@ pub fn post_key(hwnd: isize, vk: u16) {
     imp::post_key(hwnd, vk)
 }
 
+/// O processo `pid` (do mesmo usuário) está vivo?
+pub fn process_alive(pid: u32) -> bool {
+    imp::process_alive(pid)
+}
+
 /// Janela de topo (HWND) no ponto da tela (px físicos), se houver.
 pub fn window_from_point(x: i32, y: i32) -> Option<isize> {
     imp::window_from_point(x, y)

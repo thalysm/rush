@@ -9,6 +9,9 @@ pub const HOME: &str = "about:home";
 const LOGO_SVG: &str = include_str!("../../../rush-logo.svg");
 
 fn home_html() -> &'static str {
+    if crate::profile::is_private() {
+        return PRIVATE_HTML;
+    }
     static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HTML.get_or_init(|| {
         let svg = LOGO_SVG.replacen(
@@ -55,6 +58,31 @@ kbd { font-family: monospace; font-size: 12px; background: #ebe7f5; color: #4a46
   </div>
 </div>
 "#;
+
+/// Nova aba da janela privada: o que ela faz e o que não faz.
+const PRIVATE_HTML: &str = r##"<!doctype html>
+<title>Janela privada</title>
+<style>
+body { margin: 0; background: #1b0f31; color: #ece4fb; font-family: sans-serif; }
+.wrap { max-width: 640px; margin: 0 auto; padding: 84px 28px 40px; }
+svg { width: 56px; height: 56px; }
+h1 { font-size: 32px; margin: 18px 0 8px; letter-spacing: -0.5px; }
+.sub { color: #b9a9d9; margin: 0 0 30px; font-size: 15px; line-height: 1.6; }
+.cols { display: flex; flex-wrap: wrap; gap: 14px; }
+.card { flex: 1 1 260px; background: #281845; border: 1px solid #3d2a63; border-radius: 14px; padding: 16px 20px; }
+.card b { font-size: 14px; }
+ul { margin: 10px 0 4px; padding-left: 18px; color: #cfc2e8; font-size: 14px; line-height: 1.8; }
+</style>
+<div class="wrap">
+  <svg viewBox="0 0 56 56"><circle cx="28" cy="28" r="28" fill="#3d2568"/><path d="M12 25c8-5 24-5 32 0 0 9-3 15-9 15-4 0-5-4-7-4s-3 4-7 4c-6 0-9-6-9-15z" fill="#c9a2ff"/><ellipse cx="20.500" cy="29" rx="4" ry="2.800" fill="#3d2568"/><ellipse cx="35.500" cy="29" rx="4" ry="2.800" fill="#3d2568"/></svg>
+  <h1>Janela privada</h1>
+  <p class="sub">O que você faz aqui fica só na memória e some ao fechar a última janela privada.</p>
+  <div class="cols">
+    <div class="card"><b>O Rush não guarda</b><ul><li>histórico e abas abertas</li><li>cookies, contas e dados de sites</li><li>cache, permissões e a lista de downloads</li></ul></div>
+    <div class="card"><b>Continua existindo</b><ul><li>arquivos baixados, no seu disco</li><li>o que os sites e sua conta neles registram</li><li>o que sua rede ou provedor consegue ver</li></ul></div>
+  </div>
+</div>
+"##;
 
 /// Página de erro de uma navegação (rede, DNS, certificado): ver
 /// `internal_pages::error_page`.
