@@ -900,7 +900,8 @@ fn spawn_reader(
                         if let rush_ipc::MediaCommandKind::Load { url } = &mut cmd {
                             let lock = shared.lock.lock().ok().and_then(|l| l.clone());
                             let media = rush_filter::Kind::Media;
-                            if crate::adblock::check(shared.id, lock.as_deref(), url, media).is_err()
+                            if crate::adblock::check(shared.id, lock.as_deref(), url, media)
+                                .is_err()
                             {
                                 // Endereço que não abre: o elemento recebe o
                                 // erro de sempre.
@@ -972,8 +973,8 @@ fn spawn_reader(
                     ToBrowser::Privileged(_)
                         if shared.in_frame()
                             || !crate::privileged::allowed(
-                            shared.lock.lock().ok().and_then(|l| l.clone()).as_deref(),
-                        ) =>
+                                shared.lock.lock().ok().and_then(|l| l.clone()).as_deref(),
+                            ) =>
                     {
                         shared.hostile("canal das páginas internas fora delas");
                         break;
@@ -1472,9 +1473,7 @@ fn net_worker() {
                         count_redirect(&shared, &req.url, e);
                     }
                     let big = sink.too_big.then(|| "resposta grande demais".to_string());
-                    res.err()
-                        .map(|e| e.chars().take(4000).collect())
-                        .or(big)
+                    res.err().map(|e| e.chars().take(4000).collect()).or(big)
                 }
                 Err(e) => Some(e.chars().take(4000).collect()),
             };
@@ -1853,7 +1852,9 @@ impl BodySink for NavSink {
             if let Some(h) = pdf {
                 self.download = crate::downloads::begin_from_response(h, None, None);
                 self.canceled = self.download.is_none();
-                let Some(d) = self.download.as_mut() else { return false };
+                let Some(d) = self.download.as_mut() else {
+                    return false;
+                };
                 return d.data(&std::mem::take(&mut self.body)) && d.data(chunk);
             }
         }
@@ -2011,7 +2012,12 @@ mod tests {
 
     #[test]
     fn pages_without_an_origin_have_no_fill() {
-        for lock in ["about:passwords", "about:blank", "file:///C:/a.html", "data:text/html,x"] {
+        for lock in [
+            "about:passwords",
+            "about:blank",
+            "file:///C:/a.html",
+            "data:text/html,x",
+        ] {
             let mut r = Hostile::at(lock, 1);
             r.say(&submitted(1, "x"));
             r.say(&ToBrowser::Reload);
@@ -2096,9 +2102,8 @@ mod tests {
 
     #[test]
     fn only_the_passwords_page_reaches_the_vault() {
-        let call = |m: &str| {
-            format!("{{\"op\":\"call\",\"id\":1,\"method\":\"{m}\",\"args\":{{}}}}")
-        };
+        let call =
+            |m: &str| format!("{{\"op\":\"call\",\"id\":1,\"method\":\"{m}\",\"args\":{{}}}}");
         let ask = |m: &str| ToBrowser::Privileged(call(m));
         // Um site: falar no canal interno já o derruba.
         let mut r = Hostile::at("https://golpe.test/", 1);

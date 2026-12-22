@@ -169,7 +169,9 @@ impl Space {
                 }
                 let func = Func::new(f, a.get(3)?)?;
                 let ramp = if n == 1 {
-                    (0..256).map(|i| alt.rgb(&func.eval(&[i as f32 / 255.0]))).collect()
+                    (0..256)
+                        .map(|i| alt.rgb(&func.eval(&[i as f32 / 255.0])))
+                        .collect()
                 } else {
                     Vec::new()
                 };

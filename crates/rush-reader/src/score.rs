@@ -8,22 +8,95 @@ pub const MAX_DEPTH: usize = 400;
 /// Palavras de classe/id que denunciam o que não é artigo. Comparadas por
 /// palavra inteira (`share-bar` tem `share`; `shareholder` não).
 const JUNK: &[&str] = &[
-    "ad", "ads", "advert", "advertisement", "advertising", "adslot", "breadcrumb", "breadcrumbs",
-    "comment", "comments", "comentarios", "consent", "cookie", "cookies", "disqus", "feedback", "gdpr",
-    "navbox", "newsletter", "noprint", "outbrain", "paginacao", "pagination", "paywall", "popup",
-    "publicidade", "recirc", "recirculation", "recommend", "recommendation", "recommendations",
-    "recommended", "related", "relacionadas", "relacionados", "relacionado", "saibamais", "share",
-    "shareline", "sharing", "shoutbox", "social", "sponsor", "sponsored", "taboola", "toc",
-    "tooltip", "visuallyhidden", "screenreader", "editsection",
+    "ad",
+    "ads",
+    "advert",
+    "advertisement",
+    "advertising",
+    "adslot",
+    "breadcrumb",
+    "breadcrumbs",
+    "comment",
+    "comments",
+    "comentarios",
+    "consent",
+    "cookie",
+    "cookies",
+    "disqus",
+    "feedback",
+    "gdpr",
+    "navbox",
+    "newsletter",
+    "noprint",
+    "outbrain",
+    "paginacao",
+    "pagination",
+    "paywall",
+    "popup",
+    "publicidade",
+    "recirc",
+    "recirculation",
+    "recommend",
+    "recommendation",
+    "recommendations",
+    "recommended",
+    "related",
+    "relacionadas",
+    "relacionados",
+    "relacionado",
+    "saibamais",
+    "share",
+    "shareline",
+    "sharing",
+    "shoutbox",
+    "social",
+    "sponsor",
+    "sponsored",
+    "taboola",
+    "toc",
+    "tooltip",
+    "visuallyhidden",
+    "screenreader",
+    "editsection",
 ];
 
 /// As que podem estar num bloco que é, ele mesmo, o conteúdo
 /// (`content with-sidebar`): valem só sem uma palavra de [`GOOD`].
 const MAYBE: &[&str] = &[
-    "banner", "byline", "carousel", "combx", "community", "extra", "footer", "infobox",
-    "masthead", "menu", "metadata", "modal", "nav", "navbar", "navigation", "overlay", "pager",
-    "print", "promo", "promoted", "remark", "replies", "rss", "sidebar", "skip", "skyscraper",
-    "sr", "subscribe", "subscription", "supplemental", "tags", "toolbar", "trending", "widget",
+    "banner",
+    "byline",
+    "carousel",
+    "combx",
+    "community",
+    "extra",
+    "footer",
+    "infobox",
+    "masthead",
+    "menu",
+    "metadata",
+    "modal",
+    "nav",
+    "navbar",
+    "navigation",
+    "overlay",
+    "pager",
+    "print",
+    "promo",
+    "promoted",
+    "remark",
+    "replies",
+    "rss",
+    "sidebar",
+    "skip",
+    "skyscraper",
+    "sr",
+    "subscribe",
+    "subscription",
+    "supplemental",
+    "tags",
+    "toolbar",
+    "trending",
+    "widget",
 ];
 
 const GOOD: &[&str] = &[
@@ -35,21 +108,80 @@ const GOOD: &[&str] = &[
 fn dead_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "script" | "style" | "noscript" | "template" | "head" | "nav" | "form" | "button"
-            | "input" | "select" | "textarea" | "dialog" | "menu" | "link" | "meta" | "object"
-            | "embed" | "applet" | "iframe" | "canvas" | "progress" | "meter" | "datalist"
-            | "fieldset" | "svg" | "audio" | "video"
+        "script"
+            | "style"
+            | "noscript"
+            | "template"
+            | "head"
+            | "nav"
+            | "form"
+            | "button"
+            | "input"
+            | "select"
+            | "textarea"
+            | "dialog"
+            | "menu"
+            | "link"
+            | "meta"
+            | "object"
+            | "embed"
+            | "applet"
+            | "iframe"
+            | "canvas"
+            | "progress"
+            | "meter"
+            | "datalist"
+            | "fieldset"
+            | "svg"
+            | "audio"
+            | "video"
     )
 }
 
 pub fn is_block(tag: &str) -> bool {
     matches!(
         tag,
-        "address" | "article" | "aside" | "blockquote" | "body" | "center" | "dd" | "details"
-            | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure" | "footer" | "form"
-            | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "html" | "li" | "main"
-            | "nav" | "ol" | "p" | "pre" | "section" | "summary" | "table" | "tbody" | "td"
-            | "tfoot" | "th" | "thead" | "tr" | "ul"
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "body"
+            | "center"
+            | "dd"
+            | "details"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "html"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
     ) || tag.contains('-')
 }
 
@@ -73,19 +205,26 @@ fn words(s: &str, mut f: impl FnMut(&str) -> bool) -> bool {
 }
 
 fn has_word(e: &ElementData, list: &[&str]) -> bool {
-    [e.attr("class"), e.attr("id"), e.attr("data-component"), e.attr("data-testid")]
-        .into_iter()
-        .flatten()
-        .any(|v| {
-            v.split_ascii_whitespace()
-                .any(|t| list.contains(&t) || words(t, |w| list.contains(&w)))
-        })
+    [
+        e.attr("class"),
+        e.attr("id"),
+        e.attr("data-component"),
+        e.attr("data-testid"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| {
+        v.split_ascii_whitespace()
+            .any(|t| list.contains(&t) || words(t, |w| list.contains(&w)))
+    })
 }
 
 /// Escondido pelo próprio documento.
 fn hidden(e: &ElementData) -> bool {
     e.attr("hidden").is_some()
-        || (e.attr("aria-hidden") == Some("true") && &*e.tag != "img" && !e.has_class("mwe-math-element"))
+        || (e.attr("aria-hidden") == Some("true")
+            && &*e.tag != "img"
+            && !e.has_class("mwe-math-element"))
         || e.attr("style").is_some_and(|s| {
             let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
             s.contains("display:none") || s.contains("visibility:hidden")
@@ -104,9 +243,21 @@ fn junk(e: &ElementData, names: bool) -> bool {
     if let Some(r) = e.attr("role") {
         if matches!(
             r,
-            "navigation" | "banner" | "complementary" | "contentinfo" | "search" | "menu"
-                | "menubar" | "dialog" | "alertdialog" | "alert" | "toolbar" | "tablist" | "button"
-                | "note" | "form"
+            "navigation"
+                | "banner"
+                | "complementary"
+                | "contentinfo"
+                | "search"
+                | "menu"
+                | "menubar"
+                | "dialog"
+                | "alertdialog"
+                | "alert"
+                | "toolbar"
+                | "tablist"
+                | "button"
+                | "note"
+                | "form"
         ) {
             return true;
         }
@@ -116,7 +267,10 @@ fn junk(e: &ElementData, names: bool) -> bool {
         return e.has_class("mw-editsection") || e.has_class("sr-only");
     }
     // `article-footer`: o rodapé do artigo, não um artigo.
-    if names && e.classes().any(|c| c.ends_with("-footer") || c.ends_with("__footer")) {
+    if names
+        && e.classes()
+            .any(|c| c.ends_with("-footer") || c.ends_with("__footer"))
+    {
         return true;
     }
     if !names || e.attr("itemprop") == Some("articleBody") {
@@ -344,7 +498,12 @@ pub fn is_cjk(c: char) -> bool {
 
 fn punctuation(s: &str) -> u32 {
     s.chars()
-        .filter(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '،' | '。' | '、' | '，'))
+        .filter(|c| {
+            matches!(
+                c,
+                ',' | '.' | ';' | ':' | '!' | '?' | '،' | '。' | '、' | '，'
+            )
+        })
         .count() as u32
 }
 

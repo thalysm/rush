@@ -79,8 +79,9 @@ mod imp {
         TOKEN_USER,
     };
     use windows_sys::Win32::System::Pipes::{
-        DisconnectNamedPipe, GetNamedPipeServerProcessId, PeekNamedPipe, SetNamedPipeHandleState, WaitNamedPipeW, PIPE_READMODE_MESSAGE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+        DisconnectNamedPipe, GetNamedPipeServerProcessId, PeekNamedPipe, SetNamedPipeHandleState,
+        WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+        PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -243,7 +244,11 @@ mod imp {
             lpSecurityDescriptor: sec.0,
             bInheritHandle: 0,
         };
-        let first = if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+        let first = if first {
+            FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            0
+        };
         // SAFETY: nome terminado em zero e atributos vivos na chamada.
         let h = unsafe {
             CreateNamedPipeW(
@@ -270,9 +275,8 @@ mod imp {
         loop {
             let mut got = 0u32;
             // SAFETY: buffer do tamanho informado; leitura síncrona.
-            let ok = unsafe {
-                ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut got, null_mut())
-            };
+            let ok =
+                unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut got, null_mut()) };
             // SAFETY: lê o erro da chamada anterior nesta thread.
             let more = ok == 0 && unsafe { GetLastError() } == ERROR_MORE_DATA;
             if ok == 0 && !more {

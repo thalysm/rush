@@ -502,11 +502,11 @@ impl Surface {
 mod autofill;
 mod debug;
 mod devtools;
-mod frames;
 mod filter;
+mod frames;
+mod inspect;
 mod pdf;
 mod reading;
-mod inspect;
 mod shot;
 
 struct PageState {
@@ -1839,29 +1839,27 @@ impl Renderer {
         // preferência de JS (o script delas é nosso: "Avançado").
         let privileged = !error && crate::privileged::is_privileged(&page.url);
         let own = privileged || pdf.is_some();
-        let js = ((self.cfg.js && (error || !page.url.starts_with("about:"))) || own).then(
-            || {
-                let local_storage = self.preloaded_storage.take().unwrap_or_default();
-                let tx = Mutex::new(self.tx.clone());
-                let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    if let Ok(t) = tx.lock() {
-                        let _ = t.send(Event::Js);
-                    }
-                });
-                let loader: Arc<dyn ResourceLoader> = self.loader.clone();
-                let pj = PageJs::attach(
-                    &mut page,
-                    loader,
-                    (self.view.width, self.view.height),
-                    local_storage,
-                    waker.clone(),
-                    Some(self.platform.clone() as Arc<dyn rush_webapi::PlatformPort>),
-                    (!privileged).then(|| self.frames.itself()),
-                );
-                self.platform.bind(pj.platform_inbox(), waker);
-                pj
-            },
-        );
+        let js = ((self.cfg.js && (error || !page.url.starts_with("about:"))) || own).then(|| {
+            let local_storage = self.preloaded_storage.take().unwrap_or_default();
+            let tx = Mutex::new(self.tx.clone());
+            let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Ok(t) = tx.lock() {
+                    let _ = t.send(Event::Js);
+                }
+            });
+            let loader: Arc<dyn ResourceLoader> = self.loader.clone();
+            let pj = PageJs::attach(
+                &mut page,
+                loader,
+                (self.view.width, self.view.height),
+                local_storage,
+                waker.clone(),
+                Some(self.platform.clone() as Arc<dyn rush_webapi::PlatformPort>),
+                (!privileged).then(|| self.frames.itself()),
+            );
+            self.platform.bind(pj.platform_inbox(), waker);
+            pj
+        });
         let js = js.map(|mut j| {
             if !privileged {
                 self.debug_new_page(&mut j);
@@ -1887,7 +1885,9 @@ impl Renderer {
             j
         });
         let has_js = js.is_some();
-        let favicon_url = (!error && !self.frames.inner()).then(|| page.favicon_url(&*self.loader)).flatten();
+        let favicon_url = (!error && !self.frames.inner())
+            .then(|| page.favicon_url(&*self.loader))
+            .flatten();
         self.out.send(&ToBrowser::Committed {
             nav,
             url: page.url.clone(),
@@ -2020,11 +2020,15 @@ impl Renderer {
             p.journal_pos = p.page.doc.journal_pos();
             if let Some(c) = p.cosmetics.as_mut() {
                 let all = [Change::Subtree(rush_dom::NodeId::ROOT)];
-                let nodes = changes.as_deref().unwrap_or(&all).iter().filter_map(|c| match c {
-                    Change::Attr { node, style, .. } => (!style).then_some((*node, false)),
-                    Change::Subtree(node) | Change::Children(node) => Some((*node, true)),
-                    Change::Full => None,
-                });
+                let nodes = changes
+                    .as_deref()
+                    .unwrap_or(&all)
+                    .iter()
+                    .filter_map(|c| match c {
+                        Change::Attr { node, style, .. } => (!style).then_some((*node, false)),
+                        Change::Subtree(node) | Change::Children(node) => Some((*node, true)),
+                        Change::Full => None,
+                    });
                 c.changed(&p.page.doc, nodes, self.nav, &self.platform, &self.tx);
             }
             if let Some(l) = p.live.as_mut() {
@@ -2150,7 +2154,10 @@ impl Renderer {
                 return;
             }
             self.last_hidden_pump = Instant::now();
-        } else if self.scrolling() && self.pdf.is_none() && self.last_js_pump.elapsed() < SCROLL_JS_GAP {
+        } else if self.scrolling()
+            && self.pdf.is_none()
+            && self.last_js_pump.elapsed() < SCROLL_JS_GAP
+        {
             // Rolando: os quadros primeiro. Tarefas, timers e
             // `requestAnimationFrame` da página (que em sites reais forçam
             // layouts de centenas de ms) rodam no máximo uma vez por
@@ -4004,7 +4011,10 @@ fn load(
         if let Ok(mut d) = loader.doc.lock() {
             if let Some(d) = d.as_mut().filter(|d| pdf::is_pdf(&d.content_type)) {
                 d.content_type = "text/html; charset=utf-8".into();
-                pdf = Some(std::mem::replace(&mut d.body, pdf::viewer_html().into_bytes()));
+                pdf = Some(std::mem::replace(
+                    &mut d.body,
+                    pdf::viewer_html().into_bytes(),
+                ));
             }
         }
     }
@@ -4437,7 +4447,7 @@ mod tests {
             cursor: Cursor::Default,
             rehover: false,
             shot: shot::Shot::default(),
-        frames: frames::Side::default(),
+            frames: frames::Side::default(),
             fill: autofill::Autofill::default(),
             epoch: Instant::now(),
             clock: FrameClock::new(60.0),

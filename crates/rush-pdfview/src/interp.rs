@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use rush_canvas::{Composite, Context2D, FillRule, LineCap, LineJoin, Paint, Path, Pattern, Repeat};
+use rush_canvas::{
+    Composite, Context2D, FillRule, LineCap, LineJoin, Paint, Path, Pattern, Repeat,
+};
 use rush_gfx::{Affine, Color as Rgba, Image};
 
 use crate::color::Space;
@@ -449,7 +451,11 @@ impl<'a> Run<'a> {
             }
             "sc" | "scn" | "SC" | "SCN" => {
                 let stroke = w.starts_with('S');
-                let cur = if stroke { &self.gs.stroke } else { &self.gs.fill };
+                let cur = if stroke {
+                    &self.gs.stroke
+                } else {
+                    &self.gs.fill
+                };
                 let comps: Vec<f32> = a.iter().filter_map(Obj::f32).collect();
                 let mut c = Color {
                     space: Rc::clone(&cur.space),
@@ -585,7 +591,11 @@ impl<'a> Run<'a> {
             .take(64)
             .map(|o| self.s.file.resolve(o).f32().unwrap_or(0.0).max(0.0))
             .collect();
-        let v = if v.iter().sum::<f32>() > 0.0 { v } else { Vec::new() };
+        let v = if v.iter().sum::<f32>() > 0.0 {
+            v
+        } else {
+            Vec::new()
+        };
         self.gs.dash = (v, phase);
     }
 
@@ -820,7 +830,12 @@ impl<'a> Run<'a> {
 
     /// Desenha com o alfa de `t` como recorte.
     fn masked(&mut self, t: &Context2D, f: impl FnOnce(&mut Self)) {
-        let a: Vec<f32> = t.image().px.iter().map(|p| (p >> 24) as f32 / 255.0).collect();
+        let a: Vec<f32> = t
+            .image()
+            .px
+            .iter()
+            .map(|p| (p >> 24) as f32 / 255.0)
+            .collect();
         self.cv.save();
         self.cv.clip_mask(&a);
         f(self);
@@ -894,9 +909,17 @@ impl<'a> Run<'a> {
         if x1 <= x0 || y1 <= y0 || !(sx > 0.0 && sy > 0.0) {
             return;
         }
-        let area = inv.map_rect(&rush_gfx::Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32));
+        let area = inv.map_rect(&rush_gfx::Rect::new(
+            x0 as f32,
+            y0 as f32,
+            (x1 - x0) as f32,
+            (y1 - y0) as f32,
+        ));
         let span = |lo: f32, hi: f32, a: f32, b: f32, step: f32| {
-            (((lo - b) / step).floor() as i64, ((hi - a) / step).ceil() as i64)
+            (
+                ((lo - b) / step).floor() as i64,
+                ((hi - a) / step).ceil() as i64,
+            )
         };
         let (i0, i1) = span(area.x, area.x + area.w, bbox[0], bbox[2], sx);
         let (j0, j1) = span(area.y, area.y + area.h, bbox[1], bbox[3], sy);
@@ -908,7 +931,10 @@ impl<'a> Run<'a> {
         };
         let uncolored = f.get(d, "PaintType").int() == Some(2);
         let color = if uncolored {
-            Color::new(Rc::new(Space::Rgb), c.rgb.iter().map(|v| *v as f32 / 255.0).collect())
+            Color::new(
+                Rc::new(Space::Rgb),
+                c.rgb.iter().map(|v| *v as f32 / 255.0).collect(),
+            )
         } else {
             Color::black()
         };
@@ -933,21 +959,38 @@ impl<'a> Run<'a> {
                     if self.stopped {
                         return;
                     }
-                    cell(self, m.then(&Affine::translate(i as f32 * sx, j as f32 * sy)), alpha);
+                    cell(
+                        self,
+                        m.then(&Affine::translate(i as f32 * sx, j as f32 * sy)),
+                        alpha,
+                    );
                 }
             }
             return;
         }
         // Muitos: uma célula vira imagem que se repete.
-        let (kx, ky) = ((m.a * m.a + m.b * m.b).sqrt(), (m.c * m.c + m.d * m.d).sqrt());
+        let (kx, ky) = (
+            (m.a * m.a + m.b * m.b).sqrt(),
+            (m.c * m.c + m.d * m.d).sqrt(),
+        );
         let w = (sx * kx).round().clamp(1.0, 2048.0);
         let h = (sy * ky).round().clamp(1.0, 2048.0);
         if !self.budget(w as u32, h as u32) {
             return;
         }
-        let to_px = Affine::new(w / sx, 0.0, 0.0, h / sy, -bbox[0] * w / sx, -bbox[1] * h / sy);
+        let to_px = Affine::new(
+            w / sx,
+            0.0,
+            0.0,
+            h / sy,
+            -bbox[0] * w / sx,
+            -bbox[1] * h / sy,
+        );
         let outer = std::mem::replace(&mut self.cv, Context2D::new(w as u32, h as u32));
-        let saved = (self.gs.smask.take(), std::mem::replace(&mut self.gs.blend, Composite::SourceOver));
+        let saved = (
+            self.gs.smask.take(),
+            std::mem::replace(&mut self.gs.blend, Composite::SourceOver),
+        );
         // O que passa da célula invade as vizinhas.
         let (ex, ey) = (
             ((bbox[2] - bbox[0]) / sx).ceil().clamp(1.0, 4.0) as i32,
@@ -955,7 +998,11 @@ impl<'a> Run<'a> {
         );
         for j in (1 - ey)..1 {
             for i in (1 - ex)..1 {
-                cell(self, to_px.then(&Affine::translate(i as f32 * sx, j as f32 * sy)), 1.0);
+                cell(
+                    self,
+                    to_px.then(&Affine::translate(i as f32 * sx, j as f32 * sy)),
+                    1.0,
+                );
             }
         }
         (self.gs.smask, self.gs.blend) = saved;
@@ -1026,11 +1073,16 @@ impl<'a> Run<'a> {
         let mut gs = self.gs.clone();
         gs.ctm = gs.ctm.then(&m);
         let group = f.get(d, "Group");
-        let group = group.dict().filter(|g| f.get(g, "S").name() == Some("Transparency"));
-        let plain = self.gs.fill_alpha >= 1.0 && self.gs.blend == Composite::SourceOver && self.gs.smask.is_none();
+        let group = group
+            .dict()
+            .filter(|g| f.get(g, "S").name() == Some("Transparency"));
+        let plain = self.gs.fill_alpha >= 1.0
+            && self.gs.blend == Composite::SourceOver
+            && self.gs.smask.is_none();
         let layer = self.paint
             && group.is_some_and(|g| {
-                let isolated = f.get(g, "I").bool() == Some(true) || f.get(g, "K").bool() == Some(true);
+                let isolated =
+                    f.get(g, "I").bool() == Some(true) || f.get(g, "K").bool() == Some(true);
                 !plain || isolated && res.as_ref().is_some_and(|r| self.blends(r))
             });
         if !layer {
@@ -1038,11 +1090,19 @@ impl<'a> Run<'a> {
             return;
         }
         // Grupo de transparência: desenha à parte e compõe de uma vez.
-        let r = gs.ctm.map_rect(&rush_gfx::Rect::new(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]));
+        let r = gs.ctm.map_rect(&rush_gfx::Rect::new(
+            bbox[0],
+            bbox[1],
+            bbox[2] - bbox[0],
+            bbox[3] - bbox[1],
+        ));
         let c = self.cv.clip_bounds();
         let clip = |v: f32, lo: i32, hi: i32| (v.clamp(-1e6, 1e6) as i32).clamp(lo, hi);
         let (x0, y0) = (clip(r.x.floor(), c.0, c.2), clip(r.y.floor(), c.1, c.3));
-        let (x1, y1) = (clip((r.x + r.w).ceil(), c.0, c.2), clip((r.y + r.h).ceil(), c.1, c.3));
+        let (x1, y1) = (
+            clip((r.x + r.w).ceil(), c.0, c.2),
+            clip((r.y + r.h).ceil(), c.1, c.3),
+        );
         if x1 <= x0 || y1 <= y0 || !self.budget((x1 - x0) as u32, (y1 - y0) as u32) {
             return;
         }
@@ -1116,7 +1176,9 @@ impl<'a> Run<'a> {
         let lut: Vec<f32> = (0..256)
             .map(|i| {
                 let v = i as f32 / 255.0;
-                tr.as_ref().map_or(v, |t| t.eval(&[v]).first().copied().unwrap_or(v).clamp(0.0, 1.0))
+                tr.as_ref().map_or(v, |t| {
+                    t.eval(&[v]).first().copied().unwrap_or(v).clamp(0.0, 1.0)
+                })
             })
             .collect();
         let v: Vec<f32> = img
@@ -1145,7 +1207,10 @@ impl<'a> Run<'a> {
         }
         let f = self.s.file;
         let m = self.gs.ctm;
-        let (tw, th) = ((m.a * m.a + m.b * m.b).sqrt(), (m.c * m.c + m.d * m.d).sqrt());
+        let (tw, th) = (
+            (m.a * m.a + m.b * m.b).sqrt(),
+            (m.c * m.c + m.d * m.d).sqrt(),
+        );
         let (x0, y0, x1, y1) = self.cv.clip_bounds();
         let r = m.map_rect(&rush_gfx::Rect::new(0.0, 0.0, 1.0, 1.0));
         if r.x > x1 as f32 || r.y > y1 as f32 || r.x + r.w < x0 as f32 || r.y + r.h < y0 as f32 {
@@ -1156,7 +1221,9 @@ impl<'a> Run<'a> {
             // Em pé, o recorte vai exato para os pixels: é como chegam os
             // glifos em bitmap e as páginas digitalizadas.
             let (rw, rh) = if straight { (1e9, 1e9) } else { (tw, th) };
-            let Some(mut p) = image::stencil(f, s, rw, rh) else { return };
+            let Some(mut p) = image::stencil(f, s, rw, rh) else {
+                return;
+            };
             let mut at = None;
             if straight {
                 let mut r = [m.e, m.f + m.d, m.e + m.a, m.f];
@@ -1167,7 +1234,9 @@ impl<'a> Run<'a> {
                         return;
                     }
                 }
-                let Some((q, x, y)) = p.fit(r, (x0, y0, x1, y1)) else { return };
+                let Some((q, x, y)) = p.fit(r, (x0, y0, x1, y1)) else {
+                    return;
+                };
                 p = q;
                 at = Some((x as f32, y as f32));
             }
@@ -1236,11 +1305,17 @@ impl<'a> Run<'a> {
         let from = lx.at + 1;
         let f = self.s.file;
         let raw = if d.get("F").is_none() && d.get("Filter").is_none() {
-            let int = |a: &str, b: &str| f.get2(&d, a, b).int().unwrap_or(0).clamp(0, 1 << 16) as usize;
+            let int =
+                |a: &str, b: &str| f.get2(&d, a, b).int().unwrap_or(0).clamp(0, 1 << 16) as usize;
             let mask = f.get2(&d, "ImageMask", "IM").bool() == Some(true);
-            let bits = if mask { 1 } else { int("BitsPerComponent", "BPC").max(1) };
+            let bits = if mask {
+                1
+            } else {
+                int("BitsPerComponent", "BPC").max(1)
+            };
             let spaces = self.spaces();
-            let n = Space::new(f, &f.get2(&d, "ColorSpace", "CS"), spaces.as_deref()).map_or(1, |s| s.comps());
+            let n = Space::new(f, &f.get2(&d, "ColorSpace", "CS"), spaces.as_deref())
+                .map_or(1, |s| s.comps());
             Some((int("Width", "W") * bits * n).div_ceil(8) * int("Height", "H"))
         } else {
             None
@@ -1248,7 +1323,10 @@ impl<'a> Run<'a> {
         let end = |p: usize| {
             lx.d.get(p..p + 2) == Some(b"EI")
                 && lx.d.get(p + 2).copied().map_or(true, crate::obj::is_space)
-                && lx.d[(p + 2).min(lx.d.len())..].iter().take(12).all(|b| (9..127).contains(b))
+                && lx.d[(p + 2).min(lx.d.len())..]
+                    .iter()
+                    .take(12)
+                    .all(|b| (9..127).contains(b))
         };
         let start = raw.map_or(from, |n| from.saturating_add(n));
         let mut p = start.min(lx.d.len());
@@ -1273,7 +1351,9 @@ impl<'a> Run<'a> {
     }
 
     fn show(&mut self, s: &[u8]) {
-        let Some(font) = self.gs.font.clone() else { return };
+        let Some(font) = self.gs.font.clone() else {
+            return;
+        };
         let (size, hs) = (self.gs.size, self.gs.scale);
         for ch in font.decode(s) {
             let local = Affine::new(size * hs, 0.0, 0.0, size, 0.0, self.gs.rise);
@@ -1334,8 +1414,12 @@ impl<'a> Run<'a> {
             if mode == 3 {
                 return;
             }
-            let Some(s) = t.procs.get(font.name(ch.code)) else { return };
-            let Some(data) = self.s.file.decode(s) else { return };
+            let Some(s) = t.procs.get(font.name(ch.code)) else {
+                return;
+            };
+            let Some(data) = self.s.file.decode(s) else {
+                return;
+            };
             let mut gs = self.gs.clone();
             gs.ctm = gs.ctm.then(m).then(&t.matrix);
             gs.stroke = gs.fill.clone();
@@ -1354,7 +1438,11 @@ impl<'a> Run<'a> {
             return;
         }
         let p = font.outline(ch);
-        let (fill, stroke, clip) = (matches!(mode, 0 | 2 | 4 | 6), matches!(mode, 1 | 2 | 5 | 6), mode >= 4);
+        let (fill, stroke, clip) = (
+            matches!(mode, 0 | 2 | 4 | 6),
+            matches!(mode, 1 | 2 | 5 | 6),
+            mode >= 4,
+        );
         if fill {
             let m = self.gs.ctm.then(m);
             self.fill_path(&p, &m, FillRule::NonZero);
@@ -1365,7 +1453,9 @@ impl<'a> Run<'a> {
         }
         if clip {
             let m = self.gs.ctm.then(m);
-            self.text_clip.get_or_insert_with(Path::new).add_path(&p, Some(m));
+            self.text_clip
+                .get_or_insert_with(Path::new)
+                .add_path(&p, Some(m));
         }
     }
 
@@ -1392,7 +1482,12 @@ impl<'a> Run<'a> {
 }
 
 pub fn norm(b: [f32; 4]) -> [f32; 4] {
-    [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]
+    [
+        b[0].min(b[2]),
+        b[1].min(b[3]),
+        b[0].max(b[2]),
+        b[1].max(b[3]),
+    ]
 }
 
 /// Desenha a imagem no quadrado unitário transformado por `m`.
@@ -1405,7 +1500,10 @@ fn place(cv: &mut Context2D, img: &Image, m: &Affine) {
         let (xa, xb) = (m.e.min(m.e + m.a), m.e.max(m.e + m.a));
         let (ya, yb) = (m.f.min(m.f + m.d), m.f.max(m.f + m.d));
         let (xa, ya) = ((xa + 0.01).floor(), (ya + 0.01).floor());
-        let (xb, yb) = ((xb - 0.01).ceil().max(xa + 1.0), (yb - 0.01).ceil().max(ya + 1.0));
+        let (xb, yb) = (
+            (xb - 0.01).ceil().max(xa + 1.0),
+            (yb - 0.01).ceil().max(ya + 1.0),
+        );
         // A imagem cresce para baixo; o espaço do PDF, para cima.
         let (fx, fy) = (m.a < 0.0, m.d > 0.0);
         cv.set_transform(Affine::new(

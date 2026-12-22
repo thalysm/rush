@@ -177,7 +177,9 @@ mod tests {
         for ok in ["rush.exe", "licenses/MIT.txt"] {
             assert!(safe_name(ok), "{ok}");
         }
-        for bad in ["", "../a", "a/../b", "/a", "C:/a", "a\\b", "a:b", "./a", "a\n"] {
+        for bad in [
+            "", "../a", "a/../b", "/a", "C:/a", "a\\b", "a:b", "./a", "a\n",
+        ] {
             assert!(!safe_name(bad), "{bad:?}");
         }
     }

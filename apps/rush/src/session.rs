@@ -239,7 +239,11 @@ impl State {
     /// Há alguma aba além das em branco?
     pub fn worth_restoring(&self) -> bool {
         let mut tabs = self.windows.iter().flat_map(|w| &w.tabs);
-        tabs.any(|t| t.history.get(t.index).is_some_and(|u| u != crate::internal::HOME))
+        tabs.any(|t| {
+            t.history
+                .get(t.index)
+                .is_some_and(|u| u != crate::internal::HOME)
+        })
     }
 }
 
@@ -462,7 +466,10 @@ mod tests {
             maximized: true,
         };
         let s = State {
-            windows: vec![win("https://a.test/", Some(b)), win("https://b.test/", None)],
+            windows: vec![
+                win("https://a.test/", Some(b)),
+                win("https://b.test/", None),
+            ],
             focused: 1,
         };
         let back = State::from_json(&Json::parse(&s.to_json().to_compact()).unwrap());

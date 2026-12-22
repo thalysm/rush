@@ -22,7 +22,10 @@ pub struct Sfnt {
 }
 
 fn u16at(d: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([*d.get(at)?, *d.get(at.checked_add(1)?)?]))
+    Some(u16::from_be_bytes([
+        *d.get(at)?,
+        *d.get(at.checked_add(1)?)?,
+    ]))
 }
 
 fn i16at(d: &[u8], at: usize) -> Option<i16> {
@@ -46,10 +49,15 @@ impl Sfnt {
         let n = u16at(d, base.checked_add(4)?)? as usize;
         let mut tables = HashMap::new();
         for i in 0..n.min(256) {
-            let Some(e) = d.get(base + 12 + i * 16..base + 28 + i * 16) else { break };
+            let Some(e) = d.get(base + 12 + i * 16..base + 28 + i * 16) else {
+                break;
+            };
             let (at, len) = (u32at(e, 8)?, u32at(e, 12)?);
             let from = at.min(d.len());
-            tables.insert([e[0], e[1], e[2], e[3]], from..from.saturating_add(len).min(d.len()));
+            tables.insert(
+                [e[0], e[1], e[2], e[3]],
+                from..from.saturating_add(len).min(d.len()),
+            );
         }
         let mut f = Sfnt {
             tables,
@@ -76,7 +84,13 @@ impl Sfnt {
         let cmaps = |c: &[u8]| -> Option<Vec<(u16, u16, usize)>> {
             let n = u16at(c, 2)?;
             (0..n.min(64) as usize)
-                .map(|i| Some((u16at(c, 4 + i * 8)?, u16at(c, 6 + i * 8)?, u32at(c, 8 + i * 8)?)))
+                .map(|i| {
+                    Some((
+                        u16at(c, 4 + i * 8)?,
+                        u16at(c, 6 + i * 8)?,
+                        u32at(c, 8 + i * 8)?,
+                    ))
+                })
                 .collect()
         };
         f.cmaps = f.table(b"cmap").and_then(cmaps).unwrap_or_default();
@@ -109,9 +123,18 @@ impl Sfnt {
     /// Glifo de um caractere Unicode.
     pub fn unicode(&self, c: char) -> Option<u16> {
         let c = c as u32;
-        [(3, 10), (0, 6), (0, 4), (3, 1), (0, 3), (0, 2), (0, 1), (0, 0)]
-            .iter()
-            .find_map(|(p, e)| self.lookup(*p, *e, c))
+        [
+            (3, 10),
+            (0, 6),
+            (0, 4),
+            (3, 1),
+            (0, 3),
+            (0, 2),
+            (0, 1),
+            (0, 0),
+        ]
+        .iter()
+        .find_map(|(p, e)| self.lookup(*p, *e, c))
     }
 
     /// Glifo de um código, por qualquer tabela (fontes simbólicas).
@@ -136,7 +159,13 @@ impl Sfnt {
     pub fn outline(&self, g: u16) -> Path {
         let mut out = Path::new();
         let mut left = 64;
-        self.glyph(g, Affine::scale(1.0 / self.units, 1.0 / self.units), &mut out, 0, &mut left);
+        self.glyph(
+            g,
+            Affine::scale(1.0 / self.units, 1.0 / self.units),
+            &mut out,
+            0,
+            &mut left,
+        );
         out
     }
 
@@ -150,7 +179,10 @@ impl Sfnt {
         let (a, b) = if self.long_loca {
             (u32at(loca, i * 4)?, u32at(loca, i * 4 + 4)?)
         } else {
-            (u16at(loca, i * 2)? as usize * 2, u16at(loca, i * 2 + 2)? as usize * 2)
+            (
+                u16at(loca, i * 2)? as usize * 2,
+                u16at(loca, i * 2 + 2)? as usize * 2,
+            )
         };
         if b <= a {
             return None;
@@ -207,7 +239,9 @@ fn simple(d: &[u8], n: usize, m: &Affine, out: &mut Path) -> Option<()> {
     if n == 0 {
         return Some(());
     }
-    let ends: Vec<usize> = (0..n).map(|i| u16at(d, 10 + i * 2).map(usize::from)).collect::<Option<_>>()?;
+    let ends: Vec<usize> = (0..n)
+        .map(|i| u16at(d, 10 + i * 2).map(usize::from))
+        .collect::<Option<_>>()?;
     let count = ends.last()? + 1;
     let mut p = 10 + n * 2;
     p += 2 + u16at(d, p)? as usize;
@@ -292,7 +326,9 @@ fn simple(d: &[u8], n: usize, m: &Affine, out: &mut Path) -> Option<()> {
 
 fn cmap(d: &[u8], c: u32) -> Option<u16> {
     match u16at(d, 0)? {
-        0 => d.get(6 + usize::try_from(c).ok().filter(|c| *c < 256)?).map(|g| *g as u16),
+        0 => d
+            .get(6 + usize::try_from(c).ok().filter(|c| *c < 256)?)
+            .map(|g| *g as u16),
         4 => {
             let c = u16::try_from(c).ok()?;
             let n = u16at(d, 6)? as usize / 2;
@@ -323,7 +359,9 @@ fn cmap(d: &[u8], c: u32) -> Option<u16> {
         }
         6 => {
             let first = u16at(d, 6)? as u32;
-            let i = c.checked_sub(first).filter(|i| *i < u16at(d, 8).unwrap_or(0) as u32)?;
+            let i = c
+                .checked_sub(first)
+                .filter(|i| *i < u16at(d, 8).unwrap_or(0) as u32)?;
             u16at(d, 10 + i as usize * 2)
         }
         12 => {
@@ -338,7 +376,8 @@ fn cmap(d: &[u8], c: u32) -> Option<u16> {
                 }
             }
             let s = u32at(d, 16 + lo * 12)? as u32;
-            (lo < n && c >= s).then(|| u32at(d, 24 + lo * 12).map(|g| (g as u32 + (c - s)) as u16))?
+            (lo < n && c >= s)
+                .then(|| u32at(d, 24 + lo * 12).map(|g| (g as u32 + (c - s)) as u16))?
         }
         _ => None,
     }
@@ -349,7 +388,12 @@ fn post(d: &[u8]) -> Option<HashMap<String, u16>> {
     let mac = encoding::mac_glyphs();
     let v = u32at(d, 0)?;
     if v == 0x10000 {
-        return Some(mac.iter().enumerate().map(|(i, n)| (n.to_string(), i as u16)).collect());
+        return Some(
+            mac.iter()
+                .enumerate()
+                .map(|(i, n)| (n.to_string(), i as u16))
+                .collect(),
+        );
     }
     if v != 0x20000 {
         return None;
@@ -358,7 +402,9 @@ fn post(d: &[u8]) -> Option<HashMap<String, u16>> {
     let mut names = Vec::new();
     let mut p = 34 + n * 2;
     while let Some(l) = d.get(p) {
-        let Some(s) = d.get(p + 1..p + 1 + *l as usize) else { break };
+        let Some(s) = d.get(p + 1..p + 1 + *l as usize) else {
+            break;
+        };
         names.push(String::from_utf8_lossy(s).into_owned());
         p += 1 + *l as usize;
     }

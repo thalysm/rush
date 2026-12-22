@@ -614,7 +614,12 @@ mod tests {
         assert_eq!(get(&mut j, blocked), "x=1");
         assert!(!j.set(&ad, "y=1; SameSite=None; Partitioned", blocked, NOW));
         // Origem opaca não tem onde guardar.
-        assert!(!j.set(&ad, "z=1; Secure; SameSite=None", on("", Plain::Isolate), NOW));
+        assert!(!j.set(
+            &ad,
+            "z=1; Secure; SameSite=None",
+            on("", Plain::Isolate),
+            NOW
+        ));
         // A partição vai ao disco e volta; o formato antigo ainda abre.
         let text = j.serialize(NOW);
         let mut k = CookieJar::load(&text, NOW);
@@ -622,7 +627,10 @@ mod tests {
         assert_eq!(get(&mut k, on(b, Plain::Isolate)), "id=2");
         let old = "a.test\t1\t/\t0\t0\tu\t1900000000\t1\t1\tn\tv\n";
         let mut k = CookieJar::load(old, NOW);
-        assert_eq!(k.get(&u("https://a.test/"), http(true), NOW).as_deref(), Some("n=v"));
+        assert_eq!(
+            k.get(&u("https://a.test/"), http(true), NOW).as_deref(),
+            Some("n=v")
+        );
     }
 
     #[test]

@@ -53,7 +53,11 @@ impl App {
         }
         let t = self.tabs.active();
         let star = g.m.show_bookmark && !t.url().starts_with("about:");
-        let mut right = if star { g.bookmark.x } else { g.url.right() - 4.0 };
+        let mut right = if star {
+            g.bookmark.x
+        } else {
+            g.url.right() - 4.0
+        };
         if t.url().starts_with("http") && adblock::enabled() {
             let label = count_label(self.tab_blocked(t.id));
             let w = 22.0
@@ -63,11 +67,17 @@ impl App {
                     self.fonts.advance(&label, &COUNT) + 4.0
                 };
             right -= w;
-            out.push((Badge::Shield, Rect::new(right, g.bookmark.y, w, g.bookmark.h)));
+            out.push((
+                Badge::Shield,
+                Rect::new(right, g.bookmark.y, w, g.bookmark.h),
+            ));
         }
         if self.reader_shown() {
             right -= 24.0;
-            out.push((Badge::Reader, Rect::new(right, g.bookmark.y, 24.0, g.bookmark.h)));
+            out.push((
+                Badge::Reader,
+                Rect::new(right, g.bookmark.y, 24.0, g.bookmark.h),
+            ));
         }
         out
     }

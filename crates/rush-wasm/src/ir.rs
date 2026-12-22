@@ -620,9 +620,7 @@ pub(crate) fn unop(code: u16) -> Option<(crate::ValType, crate::ValType, MkUn)> 
 }
 
 /// Binários numéricos: (tipo dos operandos, tipo do resultado, construtor).
-pub(crate) fn binop(
-    code: u16,
-) -> Option<(crate::ValType, crate::ValType, MkBin)> {
+pub(crate) fn binop(code: u16) -> Option<(crate::ValType, crate::ValType, MkBin)> {
     use crate::ValType::*;
     use Instr as I;
     let r: (crate::ValType, crate::ValType, MkBin) = match code {

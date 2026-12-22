@@ -60,7 +60,10 @@ const PER_SITE: &[(&str, &[&str])] = &[
     ("youtu.be", &["si"]),
     ("spotify.com", &["si"]),
     ("instagram.com", &["ig_rid", "ig_mid"]),
-    ("facebook.com", &["mibextid", "rdid", "__tn__", "__cft__[0]"]),
+    (
+        "facebook.com",
+        &["mibextid", "rdid", "__tn__", "__cft__[0]"],
+    ),
     ("twitter.com", &["ref_src", "ref_url"]),
     ("x.com", &["ref_src", "ref_url"]),
 ];
@@ -136,7 +139,10 @@ mod tests {
             "https://a.com/p?id=7#t"
         );
         assert_eq!(s("https://a.com/?gclid=1"), "https://a.com/");
-        assert_eq!(s("https://a.com/?UTM_Medium=1&q=a+b%20c&q=2"), "https://a.com/?q=a+b%20c&q=2");
+        assert_eq!(
+            s("https://a.com/?UTM_Medium=1&q=a+b%20c&q=2"),
+            "https://a.com/?q=a+b%20c&q=2"
+        );
         assert_eq!(s("https://a.com/?utm%5Fid=1&x"), "https://a.com/?x");
         // Nada a tirar: o endereço nem é refeito.
         for u in [

@@ -42,7 +42,10 @@ pub fn read(doc: &Document, root: NodeId) -> Article {
             }
             "h1" if doc.is_connected(id) => h1.push(squeeze(&doc.text_content(id))),
             "time" if time.is_none() => {
-                time = e.attr("datetime").map(str::to_string).filter(|t| t.len() >= 8);
+                time = e
+                    .attr("datetime")
+                    .map(str::to_string)
+                    .filter(|t| t.len() >= 8);
             }
             _ => {}
         }
@@ -50,7 +53,8 @@ pub fn read(doc: &Document, root: NodeId) -> Article {
             && doc.is_connected(id)
             && (e.attr("rel") == Some("author") || e.attr("itemprop") == Some("author"))
         {
-            author = Some(squeeze(&doc.text_content(id))).filter(|a| !a.is_empty() && a.len() < 120);
+            author =
+                Some(squeeze(&doc.text_content(id))).filter(|a| !a.is_empty() && a.len() < 120);
         }
     }
     h1.retain(|h| !h.is_empty() && h.len() < 400);
@@ -61,9 +65,10 @@ pub fn read(doc: &Document, root: NodeId) -> Article {
         .or_else(|| ld_str(&ld, "headline"))
         .unwrap_or_else(|| raw.clone());
     // O `<h1>` que é parte do título é o título sem o nome do site.
-    if let Some(h) = h1.iter().find(|h| {
-        h.chars().count() >= 8 && title.len() > h.len() && title.starts_with(h.as_str())
-    }) {
+    if let Some(h) = h1
+        .iter()
+        .find(|h| h.chars().count() >= 8 && title.len() > h.len() && title.starts_with(h.as_str()))
+    {
         title = h.clone();
     } else if h1.len() == 1 && title.is_empty() {
         title = h1[0].clone();
@@ -80,11 +85,14 @@ pub fn read(doc: &Document, root: NodeId) -> Article {
             .to_string();
         (!s.is_empty() && s.len() < 160 && !s.contains("://")).then_some(s)
     };
-    let byline = meta(&metas, &["author", "article:author", "dc.creator", "parsely-author"])
-        .and_then(person)
-        .or_else(|| ld_author(&ld).and_then(person))
-        .or_else(|| author.and_then(person))
-        .unwrap_or_default();
+    let byline = meta(
+        &metas,
+        &["author", "article:author", "dc.creator", "parsely-author"],
+    )
+    .and_then(person)
+    .or_else(|| ld_author(&ld).and_then(person))
+    .or_else(|| author.and_then(person))
+    .unwrap_or_default();
     let published = meta(
         &metas,
         &[
@@ -125,9 +133,12 @@ pub fn read(doc: &Document, root: NodeId) -> Article {
         published,
         lang,
         rtl,
-        excerpt: meta(&metas, &["og:description", "description", "twitter:description"])
-            .filter(|d| d.len() < 600)
-            .unwrap_or_default(),
+        excerpt: meta(
+            &metas,
+            &["og:description", "description", "twitter:description"],
+        )
+        .filter(|d| d.len() < 600)
+        .unwrap_or_default(),
         ..Article::default()
     }
 }

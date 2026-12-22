@@ -23,7 +23,11 @@ struct Bm {
 impl Bm {
     fn new(w: usize, h: usize, v: u8) -> Option<Bm> {
         let n = w.checked_mul(h).filter(|n| *n <= MAX_PIXELS)?;
-        Some(Bm { w, h, d: vec![v; n] })
+        Some(Bm {
+            w,
+            h,
+            d: vec![v; n],
+        })
     }
 
     fn at(&self, x: i32, y: i32) -> u32 {
@@ -73,7 +77,9 @@ impl Bm {
         let stride = w.div_ceil(8);
         for y in 0..h {
             for x in 0..w {
-                b.d[y * w + x] = d.get(y * stride + x / 8).map_or(0, |v| v >> (7 - x % 8) & 1);
+                b.d[y * w + x] = d
+                    .get(y * stride + x / 8)
+                    .map_or(0, |v| v >> (7 - x % 8) & 1);
             }
         }
         Some(b)
@@ -171,7 +177,16 @@ impl Ints {
 
 /// Região genérica com codificação aritmética.
 #[allow(clippy::too_many_arguments)]
-fn generic(m: &mut Mq, cx: &mut [Cx], w: usize, h: usize, t: u8, tpgd: bool, at: &[(i32, i32)], skip: Option<&Bm>) -> Option<Bm> {
+fn generic(
+    m: &mut Mq,
+    cx: &mut [Cx],
+    w: usize,
+    h: usize,
+    t: u8,
+    tpgd: bool,
+    at: &[(i32, i32)],
+    skip: Option<&Bm>,
+) -> Option<Bm> {
     // Janelas por linha (bits, até que x à direita) e onde ficam os pixels
     // adaptáveis, na ordem de leitura das figuras 3 a 6 da norma.
     struct T {
@@ -213,13 +228,12 @@ fn generic(m: &mut Mq, cx: &mut [Cx], w: usize, h: usize, t: u8, tpgd: bool, at:
     };
     let mut b = Bm::new(w, h, 0)?;
     // Pixels adaptáveis fora do lugar padrão.
-    let moved: Vec<(u32, i32, i32)> = t
-        .at
-        .iter()
-        .zip(at)
-        .filter(|(n, a)| (n.1, n.2) != **a)
-        .map(|(n, a)| (n.0, a.0, a.1))
-        .collect();
+    let moved: Vec<(u32, i32, i32)> =
+        t.at.iter()
+            .zip(at)
+            .filter(|(n, a)| (n.1, n.2) != **a)
+            .map(|(n, a)| (n.0, a.0, a.1))
+            .collect();
     let clear = !moved.iter().fold(0u32, |v, m| v | 1 << m.0);
     let mut ltp = 0;
     for y in 0..h as i32 {
@@ -278,7 +292,16 @@ struct Refine<'a> {
 
 /// Refina `r` (deslocado por `dx`, `dy`).
 #[allow(clippy::too_many_arguments)]
-fn refine(m: &mut Mq, cx: &mut [Cx], w: usize, h: usize, r: &Bm, dx: i32, dy: i32, p: &Refine) -> Option<Bm> {
+fn refine(
+    m: &mut Mq,
+    cx: &mut [Cx],
+    w: usize,
+    h: usize,
+    r: &Bm,
+    dx: i32,
+    dy: i32,
+    p: &Refine,
+) -> Option<Bm> {
     let mut b = Bm::new(w, h, 0)?;
     let at = |i: usize| p.at.get(i).copied().unwrap_or((-1, -1));
     let (a0, a1) = (at(0), at(1));
@@ -358,7 +381,11 @@ fn text(m: &mut Mq, ints: &mut Ints, gr: &mut [Cx], syms: &[Rc<Bm>], p: &Text) -
         first = first.wrapping_add(ints.int(m, "FS")?);
         let mut s = first;
         loop {
-            let ct = if p.log_strips == 0 { 0 } else { ints.int(m, "IT")? };
+            let ct = if p.log_strips == 0 {
+                0
+            } else {
+                ints.int(m, "IT")?
+            };
             let y = t.wrapping_add(ct);
             let id = ints.id(m, p.id_bits);
             let ri = p.refines && ints.int(m, "RI")? != 0;
@@ -377,7 +404,11 @@ fn text(m: &mut Mq, ints: &mut Ints, gr: &mut [Cx], syms: &[Rc<Bm>], p: &Text) -
             // Cantos: 0 inferior esquerdo, 1 superior esquerdo, 2 inferior
             // direito, 3 superior direito.
             let (right, bottom) = (p.corner >= 2, p.corner == 0 || p.corner == 2);
-            let (len, before) = if p.transposed { (h, bottom) } else { (w, right) };
+            let (len, before) = if p.transposed {
+                (h, bottom)
+            } else {
+                (w, right)
+            };
             if before {
                 s = s.wrapping_add(len - 1);
             }
@@ -418,7 +449,11 @@ fn symbols(d: &[u8], input: Vec<Rc<Bm>>) -> Option<Vec<Rc<Bm>>> {
     let agg = flags & 2 != 0;
     let (t, rt) = ((flags >> 10 & 3) as u8, (flags >> 12 & 1) as u8);
     let at = r.pairs(if t == 0 { 4 } else { 1 })?;
-    let rat = if agg && rt == 0 { r.pairs(2)? } else { Vec::new() };
+    let rat = if agg && rt == 0 {
+        r.pairs(2)?
+    } else {
+        Vec::new()
+    };
     let (nex, nnew) = (r.size()?, r.size()?);
     if nnew > MAX_SYMBOLS || nex > MAX_SYMBOLS {
         return None;
@@ -506,7 +541,16 @@ fn patterns(d: &[u8]) -> Option<Vec<Rc<Bm>>> {
         Bm::from_bits(&ccitt::mmr(r.rest(), w, ph).0, w, ph)?
     } else {
         let at = [(-(pw as i32), 0), (-3, -1), (2, -2), (-2, -2)];
-        generic(&mut Mq::new(r.rest()), &mut contexts(t), w, ph, t, false, &at, None)?
+        generic(
+            &mut Mq::new(r.rest()),
+            &mut contexts(t),
+            w,
+            ph,
+            t,
+            false,
+            &at,
+            None,
+        )?
     };
     (0..n)
         .map(|i| {
@@ -526,8 +570,14 @@ fn halftone(r: &mut Reader, w: usize, h: usize, pats: &[Rc<Bm>]) -> Option<Bm> {
     let t = (flags >> 1 & 3) as u8;
     let mut b = Bm::new(w, h, (flags >> 7 & 1) as u8)?;
     let place = |m: i32, n: i32| {
-        let x = gx.wrapping_add(m.wrapping_mul(ry)).wrapping_add(n.wrapping_mul(rx)) >> 8;
-        let y = gy.wrapping_add(m.wrapping_mul(rx)).wrapping_sub(n.wrapping_mul(ry)) >> 8;
+        let x = gx
+            .wrapping_add(m.wrapping_mul(ry))
+            .wrapping_add(n.wrapping_mul(rx))
+            >> 8;
+        let y = gy
+            .wrapping_add(m.wrapping_mul(rx))
+            .wrapping_sub(n.wrapping_mul(ry))
+            >> 8;
         (x, y)
     };
     let mut gray = vec![0usize; Bm::new(gw, gh, 0)?.d.len()];
@@ -546,7 +596,12 @@ fn halftone(r: &mut Reader, w: usize, h: usize, pats: &[Rc<Bm>]) -> Option<Bm> {
         Some(s)
     });
     let skip = skip.flatten();
-    let at = [(if t <= 1 { 3 } else { 2 }, -1), (-3, -1), (2, -2), (-2, -2)];
+    let at = [
+        (if t <= 1 { 3 } else { 2 }, -1),
+        (-3, -1),
+        (2, -2),
+        (-2, -2),
+    ];
     let mut data = r.rest();
     let mut mq = Mq::new(data);
     let mut cx = contexts(t);
@@ -700,7 +755,11 @@ impl Page {
                 }
                 let refines = f & 2 != 0;
                 let rt = (f >> 15 & 1) as u8;
-                let rat = if refines && rt == 0 { r.pairs(2)? } else { Vec::new() };
+                let rat = if refines && rt == 0 {
+                    r.pairs(2)?
+                } else {
+                    Vec::new()
+                };
                 let count = r.size()?.min(1 << 24);
                 let syms = syms();
                 let id_bits = bits_for(syms.len());
@@ -724,7 +783,13 @@ impl Page {
                     },
                 };
                 let mut gr = vec![Cx::default(); 1 << 13];
-                text(&mut Mq::new(r.rest()), &mut Ints::new(id_bits), &mut gr, &syms, &p)?
+                text(
+                    &mut Mq::new(r.rest()),
+                    &mut Ints::new(id_bits),
+                    &mut gr,
+                    &syms,
+                    &p,
+                )?
             }
             20 | 22 | 23 => {
                 let Some(Kept::Patterns(p)) = refs.first().and_then(|i| self.kept.get(i)) else {
@@ -739,7 +804,16 @@ impl Page {
                 } else {
                     let t = (f >> 1 & 3) as u8;
                     let at = r.pairs(if t == 0 { 4 } else { 1 })?;
-                    generic(&mut Mq::new(r.rest()), &mut contexts(t), w, h, t, f & 8 != 0, &at, None)?
+                    generic(
+                        &mut Mq::new(r.rest()),
+                        &mut contexts(t),
+                        w,
+                        h,
+                        t,
+                        f & 8 != 0,
+                        &at,
+                        None,
+                    )?
                 }
             }
             _ => {
@@ -780,17 +854,20 @@ mod tests {
     #[test]
     fn mq_test_sequence() {
         let enc = [
-            0x84, 0xc7, 0x3b, 0xfc, 0xe1, 0xa1, 0x43, 0x04, 0x02, 0x20, 0x00, 0x00, 0x41, 0x0d, 0xbb,
-            0x86, 0xf4, 0x31, 0x7f, 0xff, 0x88, 0xff, 0x37, 0x47, 0x1a, 0xdb, 0x6a, 0xdf, 0xff, 0xac,
+            0x84, 0xc7, 0x3b, 0xfc, 0xe1, 0xa1, 0x43, 0x04, 0x02, 0x20, 0x00, 0x00, 0x41, 0x0d,
+            0xbb, 0x86, 0xf4, 0x31, 0x7f, 0xff, 0x88, 0xff, 0x37, 0x47, 0x1a, 0xdb, 0x6a, 0xdf,
+            0xff, 0xac,
         ];
         let want = [
-            0x00u8, 0x02, 0x00, 0x51, 0x00, 0x00, 0x00, 0xc0, 0x03, 0x52, 0x87, 0x2a, 0xaa, 0xaa, 0xaa,
-            0xaa, 0x82, 0xc0, 0x20, 0x00, 0xfc, 0xd7, 0x9e, 0xf6, 0xbf, 0x7f, 0xed, 0x90, 0x4f, 0x46,
-            0xa3, 0xbf,
+            0x00u8, 0x02, 0x00, 0x51, 0x00, 0x00, 0x00, 0xc0, 0x03, 0x52, 0x87, 0x2a, 0xaa, 0xaa,
+            0xaa, 0xaa, 0x82, 0xc0, 0x20, 0x00, 0xfc, 0xd7, 0x9e, 0xf6, 0xbf, 0x7f, 0xed, 0x90,
+            0x4f, 0x46, 0xa3, 0xbf,
         ];
         let mut m = Mq::new(&enc);
         let mut cx = Cx::default();
-        let got: Vec<u8> = (0..32).map(|_| (0..8).fold(0, |v, _| v << 1 | m.bit(&mut cx) as u8)).collect();
+        let got: Vec<u8> = (0..32)
+            .map(|_| (0..8).fold(0, |v, _| v << 1 | m.bit(&mut cx) as u8))
+            .collect();
         assert_eq!(got, want);
     }
 

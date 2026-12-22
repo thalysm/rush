@@ -202,7 +202,10 @@ pub fn is_space(b: u8) -> bool {
 }
 
 pub fn is_delim(b: u8) -> bool {
-    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
 }
 
 fn regular(b: u8) -> bool {
@@ -561,7 +564,13 @@ pub fn text(s: &[u8]) -> String {
     let utf16 = |s: &[u8], be: bool| -> String {
         let u: Vec<u16> = s
             .chunks_exact(2)
-            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+            .map(|c| {
+                if be {
+                    u16::from_be_bytes([c[0], c[1]])
+                } else {
+                    u16::from_le_bytes([c[0], c[1]])
+                }
+            })
             .collect();
         String::from_utf16_lossy(&u)
     };
@@ -571,7 +580,9 @@ pub fn text(s: &[u8]) -> String {
         [0xef, 0xbb, 0xbf, r @ ..] => String::from_utf8_lossy(r).into_owned(),
         _ => s.iter().map(|b| pdf_doc(*b)).collect(),
     };
-    t.chars().filter(|c| !c.is_control() || *c == '\n').collect()
+    t.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect()
 }
 
 fn pdf_doc(b: u8) -> char {

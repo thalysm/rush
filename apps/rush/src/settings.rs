@@ -224,9 +224,7 @@ impl Privacy {
     /// Tirar parâmetros de rastreamento? (Sempre na janela privada e no
     /// nível rigoroso do bloqueador.)
     pub fn strips_tracking(&self) -> bool {
-        self.strip_tracking
-            || self.adblock == AdblockLevel::Strict
-            || crate::profile::is_private()
+        self.strip_tracking || self.adblock == AdblockLevel::Strict || crate::profile::is_private()
     }
 
     /// Servidor de DNS sobre HTTPS escolhido (sem endereço próprio, nenhum).
@@ -458,7 +456,9 @@ fn site_ok(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
         && s.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')
         })
 }
 
@@ -688,7 +688,13 @@ impl Settings {
                 clear_cache_on_exit: rd_bool(j, "privacy", "clear_cache_on_exit", false),
                 clear_history_on_exit: rd_bool(j, "privacy", "clear_history_on_exit", false),
                 languages: rd_list(j, "privacy", "languages", &d.privacy.languages, language_ok),
-                adblock: rd_enum(j, "privacy", "adblock", d.privacy.adblock, AdblockLevel::parse),
+                adblock: rd_enum(
+                    j,
+                    "privacy",
+                    "adblock",
+                    d.privacy.adblock,
+                    AdblockLevel::parse,
+                ),
                 adblock_lists: rd_list(j, "privacy", "adblock_lists", &[], list_url_ok),
                 adblock_off_sites: rd_list_max(
                     j,
@@ -718,7 +724,9 @@ impl Settings {
                 max_memory_mb: rd_u32(j, "performance", "max_memory_mb", 512, 128, 16384),
             },
             devtools: Devtools {
-                dock: rd_str(j, "devtools", "dock", "right", |s| matches!(s, "right" | "bottom")),
+                dock: rd_str(j, "devtools", "dock", "right", |s| {
+                    matches!(s, "right" | "bottom")
+                }),
                 size: rd_u32(j, "devtools", "size", 460, 160, 4000),
             },
             reader: Reader {
@@ -1294,7 +1302,9 @@ pub fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
     STORE.get_or_init(|| {
         if crate::profile::is_private() {
-            return Store::open_private(crate::profile::real_dir().map(|d| d.join("settings.json")));
+            return Store::open_private(
+                crate::profile::real_dir().map(|d| d.join("settings.json")),
+            );
         }
         Store::open(crate::internal::profile_dir().map(|d| d.join("settings.json")))
     })
@@ -1402,9 +1412,16 @@ mod tests {
         assert!(p.doh().unwrap().strict);
         p.adblock = AdblockLevel::Strict;
         assert!(p.strips_tracking());
-        for (url, ok) in [("https://dns.exemplo/q", true), ("http://dns.exemplo/q", false)] {
+        for (url, ok) in [
+            ("https://dns.exemplo/q", true),
+            ("http://dns.exemplo/q", false),
+        ] {
             let j = Json::parse(&format!(r#"{{"privacy":{{"doh_url":"{url}"}}}}"#)).unwrap();
-            assert_eq!(!Settings::from_json(&j).privacy.doh_url.is_empty(), ok, "{url}");
+            assert_eq!(
+                !Settings::from_json(&j).privacy.doh_url.is_empty(),
+                ok,
+                "{url}"
+            );
         }
     }
 

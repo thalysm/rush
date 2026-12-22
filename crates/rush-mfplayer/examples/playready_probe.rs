@@ -6,13 +6,19 @@
 fn main() {
     let t = std::time::Instant::now();
     let r = rush_mfplayer::probe();
-    println!("Rush — sondagem do PlayReady ({} ms)", t.elapsed().as_millis());
+    println!(
+        "Rush — sondagem do PlayReady ({} ms)",
+        t.elapsed().as_millis()
+    );
     println!(
         "fábrica de CDM (IMFMediaEngineClassFactory4): {}",
         if r.cdm_factory { "sim" } else { "não" }
     );
     println!();
-    println!("{:<6} {:<40} {:>7} {:>7} {:>5}", "codec", "tipo", "SL2000", "SL3000", "MSE");
+    println!(
+        "{:<6} {:<40} {:>7} {:>7} {:>5}",
+        "codec", "tipo", "SL2000", "SL3000", "MSE"
+    );
     for c in &r.codecs {
         let yn = |b: bool| if b { "sim" } else { "não" };
         println!(
@@ -30,8 +36,15 @@ fn main() {
         (rush_mfplayer::PLAYREADY_HARDWARE, "3000"),
     ] {
         println!("{ks} (robustez {rb}): {}", {
-            let ok = r.codecs.iter().any(|c| if rb == "3000" { c.sl3000 } else { c.sl2000 });
-            if ok { "disponível" } else { "indisponível" }
+            let ok = r
+                .codecs
+                .iter()
+                .any(|c| if rb == "3000" { c.sl3000 } else { c.sl2000 });
+            if ok {
+                "disponível"
+            } else {
+                "indisponível"
+            }
         });
     }
     match r.best_avc() {

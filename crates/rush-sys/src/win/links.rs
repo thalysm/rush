@@ -29,9 +29,7 @@ const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
 };
 
 /// Roda `f` numa thread STA e devolve o resultado.
-fn in_sta<T: Send>(
-    f: impl FnOnce() -> windows::core::Result<T> + Send,
-) -> Result<T, String> {
+fn in_sta<T: Send>(f: impl FnOnce() -> windows::core::Result<T> + Send) -> Result<T, String> {
     std::thread::scope(|s| {
         s.spawn(|| {
             // SAFETY: thread nova; o par CoUninitialize fica logo abaixo.
@@ -175,7 +173,10 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(raw.windows(name.len()).any(|w| w == name));
-        assert_eq!((args.as_str(), tip.as_str()), ("--private", "Dica com acentuação"));
+        assert_eq!(
+            (args.as_str(), tip.as_str()),
+            ("--private", "Dica com acentuação")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -186,7 +187,10 @@ mod tests {
         let id = format!("Rush.Teste.{}", std::process::id());
         let r = set_jump_list(
             &id,
-            &[sample("Nova janela", "--new-window"), sample("Privada", "--private")],
+            &[
+                sample("Nova janela", "--new-window"),
+                sample("Privada", "--private"),
+            ],
         );
         let c = clear_jump_list(&id);
         r.unwrap();

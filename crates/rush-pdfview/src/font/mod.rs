@@ -112,7 +112,10 @@ impl Font {
         let subtype = f.get(d, "Subtype");
         let composite = subtype.name() == Some("Type0");
         let desc = f.get(d, "DescendantFonts");
-        let desc = desc.array().and_then(|a| a.first()).map_or(Obj::Null, |o| f.resolve(o));
+        let desc = desc
+            .array()
+            .and_then(|a| a.first())
+            .map_or(Obj::Null, |o| f.resolve(o));
         let cid_dict = desc.dict().filter(|_| composite);
         let main = cid_dict.unwrap_or(d);
         let info = f.get(main, "FontDescriptor");
@@ -122,7 +125,10 @@ impl Font {
         let base = f.get(main, "BaseFont");
         let base = base.name().or(d.name("BaseFont")).unwrap_or("").to_owned();
         let to_unicode = match f.get(d, "ToUnicode") {
-            Obj::Stream(s) => f.decode(&s).map(|d| CMap::to_unicode(&d)).unwrap_or_default(),
+            Obj::Stream(s) => f
+                .decode(&s)
+                .map(|d| CMap::to_unicode(&d))
+                .unwrap_or_default(),
             _ => CMap::default(),
         };
         let mut font = Font {
@@ -147,7 +153,9 @@ impl Font {
             ascent: f.get(info, "Ascent").f32().unwrap_or(0.0) / 1000.0,
             descent: f.get(info, "Descent").f32().unwrap_or(0.0) / 1000.0,
         };
-        let clean = base.split_once('+').map_or(&base[..], |(p, r)| if p.len() == 6 { r } else { &base });
+        let clean = base
+            .split_once('+')
+            .map_or(&base[..], |(p, r)| if p.len() == 6 { r } else { &base });
         if clean.starts_with("Symbol") {
             font.pi = Some("Symbol");
         } else if clean.starts_with("ZapfDingbats") || clean.starts_with("Dingbats") {
@@ -155,7 +163,9 @@ impl Font {
         }
         if composite {
             font.load_composite(f, d, main);
-            if font.cmap.codepage != 0 && (matches!(font.program, Program::None) || !font.to_unicode.has_texts()) {
+            if font.cmap.codepage != 0
+                && (matches!(font.program, Program::None) || !font.to_unicode.has_texts())
+            {
                 font.cmap.load_codepage(&|cp, b| sys.legacy(cp, b));
             }
         } else {
@@ -208,9 +218,11 @@ impl Font {
                 }
                 match &self.program {
                     Program::Type1(t) => t.code_name(c as u8).unwrap_or("").into(),
-                    Program::Cff(t) | Program::OpenType(_, t) => {
-                        t.by_code(c as u8).and_then(|g| t.name(g)).unwrap_or_default().into()
-                    }
+                    Program::Cff(t) | Program::OpenType(_, t) => t
+                        .by_code(c as u8)
+                        .and_then(|g| t.name(g))
+                        .unwrap_or_default()
+                        .into(),
                     _ => "".into(),
                 }
             })
@@ -284,11 +296,16 @@ impl Font {
             let mut i = 0;
             let mut left = 1 << 18;
             while i + 1 < w.len() && left > 0 {
-                let Some(c) = f.resolve(&w[i]).int() else { break };
+                let Some(c) = f.resolve(&w[i]).int() else {
+                    break;
+                };
                 let c = c.clamp(0, 0xffff) as u32;
                 match f.resolve(&w[i + 1]) {
                     Obj::Array(l) => {
-                        let v: Vec<f32> = l.iter().map(|o| f.resolve(o).f32().unwrap_or(0.0)).collect();
+                        let v: Vec<f32> = l
+                            .iter()
+                            .map(|o| f.resolve(o).f32().unwrap_or(0.0))
+                            .collect();
                         for (k, v) in v.chunks_exact(n).enumerate() {
                             put(c + k as u32, v);
                             left -= 1;
@@ -342,11 +359,15 @@ impl Font {
             .collect();
         let has = |l: &[&str]| l.iter().any(|w| low.contains(w));
         let weight = info.int("FontWeight").unwrap_or(400);
-        let bold = has(&["bold", "black", "heavy", "demi"]) || weight >= 600 || flags & (1 << 18) != 0;
+        let bold =
+            has(&["bold", "black", "heavy", "demi"]) || weight >= 600 || flags & (1 << 18) != 0;
         let italic = has(&["italic", "oblique"]) || flags & 64 != 0;
         // `Família,Estilo` ou `Família-Estilo`; "Família" em CamelCase.
         let family = name.split([',', '-']).next().unwrap_or("");
-        let family = family.strip_suffix("PSMT").or(family.strip_suffix("MT")).unwrap_or(family);
+        let family = family
+            .strip_suffix("PSMT")
+            .or(family.strip_suffix("MT"))
+            .unwrap_or(family);
         let family = family.strip_suffix("PS").unwrap_or(family);
         let mut spaced = String::new();
         for c in family.chars() {
@@ -357,8 +378,10 @@ impl Font {
         }
         let generic = if has(&["courier", "mono", "consol", "typewriter"]) || flags & 1 != 0 {
             "Courier New"
-        } else if has(&["times", "serif", "roman", "georgia", "garamond", "palatino", "bookman", "century", "minion", "cambria"])
-            && !has(&["sans"])
+        } else if has(&[
+            "times", "serif", "roman", "georgia", "garamond", "palatino", "bookman", "century",
+            "minion", "cambria",
+        ]) && !has(&["sans"])
             || flags & 2 != 0 && !has(&["arial", "helvetica"])
         {
             "Times New Roman"
@@ -391,7 +414,9 @@ impl Font {
     fn lacks(&self) -> bool {
         let has = |t: &str| {
             t.chars().next().map_or(true, |c| {
-                c.is_whitespace() || c.is_control() || self.subs.iter().any(|s| s.unicode(c).is_some())
+                c.is_whitespace()
+                    || c.is_control()
+                    || self.subs.iter().any(|s| s.unicode(c).is_some())
             })
         };
         if self.composite {
@@ -427,7 +452,10 @@ impl Font {
             let (advance, origin) = if self.vertical {
                 match self.vertical_widths.get(&cid) {
                     Some([w1, vx, vy]) => (*w1, (*vx, *vy)),
-                    None => (self.vertical_default[1], (w / 2.0, self.vertical_default[0])),
+                    None => (
+                        self.vertical_default[1],
+                        (w / 2.0, self.vertical_default[0]),
+                    ),
                 }
             } else {
                 (w, (0.0, 0.0))
@@ -456,9 +484,10 @@ impl Font {
             }
         }
         match &self.program {
-            Program::TrueType(t) | Program::OpenType(t, _) => {
-                self.simple_gid(t, code).and_then(|g| t.advance(g)).unwrap_or(self.default_width)
-            }
+            Program::TrueType(t) | Program::OpenType(t, _) => self
+                .simple_gid(t, code)
+                .and_then(|g| t.advance(g))
+                .unwrap_or(self.default_width),
             Program::None => self
                 .substitute_for(code)
                 .and_then(|(f, g)| f.advance(g))
@@ -545,7 +574,9 @@ impl Font {
                 }
                 Program::TrueType(t) => {
                     let g = if self.cmap.unknown {
-                        char::from_u32(code).filter(|_| self.cmap.unicode).and_then(|c| t.unicode(c))
+                        char::from_u32(code)
+                            .filter(|_| self.cmap.unicode)
+                            .and_then(|c| t.unicode(c))
                     } else {
                         self.mapped(cid)
                     };
@@ -565,19 +596,25 @@ impl Font {
                     .filter(|n| t.has(n) && name.is_empty())
                     .map_or_else(Path::new, |n| t.outline(n))
             }
-            Program::Cff(c) => self.cff_gid(c, code).map_or_else(Path::new, |g| c.outline(g)),
+            Program::Cff(c) => self
+                .cff_gid(c, code)
+                .map_or_else(Path::new, |g| c.outline(g)),
             Program::OpenType(t, c) => self
                 .cff_gid(c, code)
                 .or_else(|| self.simple_gid(t, code))
                 .map_or_else(Path::new, |g| c.outline(g)),
-            Program::TrueType(t) => self.simple_gid(t, code).map_or_else(Path::new, |g| t.outline(g)),
+            Program::TrueType(t) => self
+                .simple_gid(t, code)
+                .map_or_else(Path::new, |g| t.outline(g)),
             Program::None => Path::new(),
         }
     }
 
     /// CID → glifo pelo `CIDToGIDMap`.
     fn mapped(&self, cid: u16) -> Option<u16> {
-        let Some(m) = &self.cid_to_gid else { return Some(cid) };
+        let Some(m) = &self.cid_to_gid else {
+            return Some(cid);
+        };
         let i = cid as usize * 2;
         Some(u16::from_be_bytes([*m.get(i)?, *m.get(i + 1)?]))
     }
@@ -587,7 +624,13 @@ impl Font {
             return Some(code as u16).filter(|g| (*g as usize) < c.glyphs());
         }
         let name = self.name(code);
-        c.by_name(name).or_else(|| if name.is_empty() { c.by_code(code as u8) } else { None })
+        c.by_name(name).or_else(|| {
+            if name.is_empty() {
+                c.by_code(code as u8)
+            } else {
+                None
+            }
+        })
     }
 
     /// Glifo de um código numa TrueType simples.
@@ -628,15 +671,18 @@ impl Font {
         }
         let t = self.text(code);
         let c = t.chars().next()?;
-        self.subs.iter().find_map(|f| Some((f, f.unicode(c)?))).or_else(|| {
-            // Traço suave, espaço duro.
-            let c = match c {
-                '\u{a0}' => ' ',
-                '\u{ad}' | '\u{2010}' | '\u{2011}' => '-',
-                _ => return None,
-            };
-            self.subs.iter().find_map(|f| Some((f, f.unicode(c)?)))
-        })
+        self.subs
+            .iter()
+            .find_map(|f| Some((f, f.unicode(c)?)))
+            .or_else(|| {
+                // Traço suave, espaço duro.
+                let c = match c {
+                    '\u{a0}' => ' ',
+                    '\u{ad}' | '\u{2010}' | '\u{2011}' => '-',
+                    _ => return None,
+                };
+                self.subs.iter().find_map(|f| Some((f, f.unicode(c)?)))
+            })
     }
 }
 
@@ -672,11 +718,17 @@ fn face_outline(f: &Sfnt, g: u16) -> Path {
 /// Programa embutido, reconhecido pelo conteúdo (a chave às vezes mente).
 fn program(f: &File, info: &Dict) -> Program {
     for k in ["FontFile", "FontFile2", "FontFile3"] {
-        let Obj::Stream(s) = f.get(info, k) else { continue };
+        let Obj::Stream(s) = f.get(info, k) else {
+            continue;
+        };
         let Some(d) = f.decode(&s) else { continue };
-        let sfnt = [&b"\0\x01\0\0"[..], b"true", b"OTTO", b"ttcf"].iter().any(|m| d.starts_with(m));
+        let sfnt = [&b"\0\x01\0\0"[..], b"true", b"OTTO", b"ttcf"]
+            .iter()
+            .any(|m| d.starts_with(m));
         if sfnt {
-            let Some(t) = Sfnt::new(Rc::new(d), 0) else { continue };
+            let Some(t) = Sfnt::new(Rc::new(d), 0) else {
+                continue;
+            };
             if t.has_glyf() {
                 return Program::TrueType(t);
             }

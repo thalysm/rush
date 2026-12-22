@@ -848,9 +848,7 @@ impl Frames {
             false => asker.url.clone(),
         };
         let (known, tab) = (adblock::ready(), root.id);
-        let ad = move |url: &str| {
-            adblock::check(tab, Some(&first), url, rush_filter::Kind::Frame)
-        };
+        let ad = move |url: &str| adblock::check(tab, Some(&first), url, rush_filter::Kind::Frame);
         if known && is_http(&url) && ad(&url).is_err() {
             self.vacate(root, id, &url, out);
             return;
@@ -1026,7 +1024,12 @@ impl Frames {
             return out;
         }
         // Um redirecionamento levou a um endereço bloqueado.
-        if let Some(rule) = f.result.as_ref().err().and_then(|e| e.strip_prefix(adblock::BLOCKED)) {
+        if let Some(rule) = f
+            .result
+            .as_ref()
+            .err()
+            .and_then(|e| e.strip_prefix(adblock::BLOCKED))
+        {
             if !rule.is_empty() {
                 adblock::count(root.id, &f.url, rule);
             }

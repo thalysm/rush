@@ -150,7 +150,8 @@ pub fn may_call(url: &str, text: &str) -> bool {
     (is_internal(url) || settings)
         && crate::privileged::Request::parse(text).is_some_and(|r| {
             let method = r.str("method").unwrap_or("");
-            r.op == "call" && (!settings || method.starts_with("adblock.") || method.starts_with("import."))
+            r.op == "call"
+                && (!settings || method.starts_with("adblock.") || method.starts_with("import."))
         })
 }
 
@@ -409,14 +410,21 @@ mod tests {
     #[test]
     fn settings_pages_only_reach_the_blocker() {
         let m = |x: &str| format!(r#"{{"id":1,"op":"call","method":"{x}","args":{{}}}}"#);
-        for page in ["about:settings", "about:settings#bloqueador", "about:welcome"] {
+        for page in [
+            "about:settings",
+            "about:settings#bloqueador",
+            "about:welcome",
+        ] {
             assert!(may_call(page, &m("adblock.status")), "{page}");
             assert!(may_call(page, &m("import.sources")), "{page}");
             assert!(!may_call(page, &m("history.list")), "{page}");
             assert!(!may_call(page, &m("vault.list")), "{page}");
         }
         assert!(!may_call("https://a.com/", &m("adblock.status")));
-        assert!(!may_call("about:settings", r#"{"id":1,"op":"set","key":"x"}"#));
+        assert!(!may_call(
+            "about:settings",
+            r#"{"id":1,"op":"set","key":"x"}"#
+        ));
     }
 
     #[test]

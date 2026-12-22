@@ -25,7 +25,11 @@ fn main() {
     let ready = rush_reader::readable(&doc, &url);
     let t1 = t.elapsed();
     let art = rush_reader::extract(&doc, &resolve);
-    println!("nós: {} · parece artigo: {ready} em {t1:?} · extrair: {:?}", doc.len(), t.elapsed() - t1);
+    println!(
+        "nós: {} · parece artigo: {ready} em {t1:?} · extrair: {:?}",
+        doc.len(),
+        t.elapsed() - t1
+    );
     match art {
         Some(a) => println!(
             "título: {}\nautor: {} · site: {} · data: {} · idioma: {}\nresumo: {}\n{} palavras, {} min\n\n{}",

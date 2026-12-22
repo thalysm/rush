@@ -26,9 +26,13 @@ use std::collections::HashMap;
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{HANDLE, HWND, POINT};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
+};
 use windows::Win32::Graphics::DirectComposition::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
 use crate::com::{ensure_com, hr};
@@ -79,8 +83,8 @@ impl OverlayHost {
         let d3d = crate::d3d::create_device()?;
         let dxgi: IDXGIDevice = d3d.cast().map_err(|e| hr("IDXGIDevice", e))?;
         // SAFETY: criação do dispositivo de composição sobre o D3D vivo.
-        let device: IDCompositionDevice =
-            unsafe { DCompositionCreateDevice(&dxgi) }.map_err(|e| hr("DCompositionCreateDevice", e))?;
+        let device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi) }
+            .map_err(|e| hr("DCompositionCreateDevice", e))?;
         // SAFETY: o HWND é da janela do chamador, viva enquanto o host
         // existir (o host morre com a janela).
         let target = unsafe { device.CreateTargetForHwnd(HWND(hwnd as *mut _), true) }
@@ -93,7 +97,8 @@ impl OverlayHost {
             root
         };
         // SAFETY: consulta sobre o dispositivo vivo.
-        let context = unsafe { d3d.GetImmediateContext() }.map_err(|e| hr("GetImmediateContext", e))?;
+        let context =
+            unsafe { d3d.GetImmediateContext() }.map_err(|e| hr("GetImmediateContext", e))?;
         Ok(OverlayHost {
             device,
             _target: target,
@@ -109,9 +114,18 @@ impl OverlayHost {
         if !self.items.contains_key(&id) {
             // SAFETY: criação de visuais sobre o dispositivo vivo.
             let item = unsafe {
-                let clip_visual = self.device.CreateVisual().map_err(|e| hr("CreateVisual", e))?;
-                let video = self.device.CreateVisual().map_err(|e| hr("CreateVisual", e))?;
-                let cover_visual = self.device.CreateVisual().map_err(|e| hr("CreateVisual", e))?;
+                let clip_visual = self
+                    .device
+                    .CreateVisual()
+                    .map_err(|e| hr("CreateVisual", e))?;
+                let video = self
+                    .device
+                    .CreateVisual()
+                    .map_err(|e| hr("CreateVisual", e))?;
+                let cover_visual = self
+                    .device
+                    .CreateVisual()
+                    .map_err(|e| hr("CreateVisual", e))?;
                 let clip = self
                     .device
                     .CreateRectangleClip()
@@ -207,11 +221,16 @@ impl OverlayHost {
     /// O que a página pinta por cima do vídeo: `w * h` pixels
     /// pré-multiplicados `0xAARRGGBB`, do tamanho do recorte. `None`: sem
     /// cobertura.
-    pub fn set_cover(&mut self, id: OverlayId, cover: Option<(&[u32], u32, u32)>) -> Result<(), String> {
+    pub fn set_cover(
+        &mut self,
+        id: OverlayId,
+        cover: Option<(&[u32], u32, u32)>,
+    ) -> Result<(), String> {
         let device = self.device.clone();
         let context = self.context.clone();
         let item = self.item(id)?;
-        let Some((px, w, h)) = cover.filter(|(px, w, h)| *w > 0 && *h > 0 && px.len() >= (*w * *h) as usize)
+        let Some((px, w, h)) =
+            cover.filter(|(px, w, h)| *w > 0 && *h > 0 && px.len() >= (*w * *h) as usize)
         else {
             if item.cover.take().is_some() {
                 // SAFETY: tira o conteúdo de um visual vivo.
@@ -220,10 +239,19 @@ impl OverlayHost {
             }
             return Ok(());
         };
-        if !item.cover.as_ref().is_some_and(|(_, cw, ch)| (*cw, *ch) == (w, h)) {
+        if !item
+            .cover
+            .as_ref()
+            .is_some_and(|(_, cw, ch)| (*cw, *ch) == (w, h))
+        {
             // SAFETY: superfície nova no dispositivo vivo.
             let s = unsafe {
-                device.CreateSurface(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)
+                device.CreateSurface(
+                    w,
+                    h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )
             }
             .map_err(|e| hr("CreateSurface", e))?;
             // SAFETY: troca do conteúdo de um visual vivo.
@@ -258,7 +286,13 @@ impl OverlayHost {
     pub fn hide(&mut self, id: OverlayId) -> Result<(), String> {
         if let Some(p) = self.items.get(&id).and_then(|i| i.placement) {
             if p.visible {
-                return self.place(id, Placement { visible: false, ..p });
+                return self.place(
+                    id,
+                    Placement {
+                        visible: false,
+                        ..p
+                    },
+                );
             }
         }
         Ok(())

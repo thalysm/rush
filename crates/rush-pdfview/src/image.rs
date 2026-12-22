@@ -55,7 +55,12 @@ impl Samples {
 
 fn samples(f: &File, s: &Stream, bits: u32, comps: usize) -> Option<Samples> {
     let d = &s.dict;
-    let dim = |a, b| f.get2(d, a, b).int().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
+    let dim = |a, b| {
+        f.get2(d, a, b)
+            .int()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0)
+    };
     let (mut w, mut h) = (dim("Width", "W"), dim("Height", "H"));
     let (data, rest) = f.decode_until_image(s);
     let Some((name, p)) = rest else {
@@ -87,7 +92,11 @@ fn samples(f: &File, s: &Stream, bits: u32, comps: usize) -> Option<Samples> {
         }
         "CCITTFaxDecode" | "CCF" => {
             let int = |k: &str, or: i64| p.and_then(|p| p.int(k)).unwrap_or(or);
-            let flag = |k: &str| p.and_then(|p| p.get(k)).and_then(Obj::bool).unwrap_or(false);
+            let flag = |k: &str| {
+                p.and_then(|p| p.get(k))
+                    .and_then(Obj::bool)
+                    .unwrap_or(false)
+            };
             let columns = int("Columns", 1728).clamp(1, MAX_SIDE as i64) as usize;
             let rows = int("Rows", 0).clamp(0, MAX_SIDE as i64) as usize;
             let rows = if rows == 0 { h.min(MAX_SIDE) } else { rows };
@@ -160,7 +169,10 @@ fn factor(n: usize, target: f32) -> usize {
 }
 
 fn decode_array(f: &File, d: &Dict) -> Vec<[f32; 2]> {
-    f.nums(&f.get2(d, "Decode", "D")).chunks_exact(2).map(|c| [c[0], c[1]]).collect()
+    f.nums(&f.get2(d, "Decode", "D"))
+        .chunks_exact(2)
+        .map(|c| [c[0], c[1]])
+        .collect()
 }
 
 /// Plano de 8 bits.
@@ -200,7 +212,10 @@ impl Plane {
     /// com a origem.
     pub fn fit(&self, r: [f32; 4], clip: (i32, i32, i32, i32)) -> Option<(Plane, i32, i32)> {
         let lim = |a: f32, b: f32, lo: i32, hi: i32| {
-            let (a, b) = (a.min(b).floor().max(lo as f32), a.max(b).ceil().min(hi as f32));
+            let (a, b) = (
+                a.min(b).floor().max(lo as f32),
+                a.max(b).ceil().min(hi as f32),
+            );
             (a as i32, b as i32)
         };
         let (x0, x1) = lim(r[0], r[2], clip.0, clip.2);
@@ -208,8 +223,12 @@ impl Plane {
         if x1 <= x0 || y1 <= y0 || self.a.len() < self.w * self.h {
             return None;
         }
-        let xs = weights(x0, x1, self.w, |p| (p - r[0]) / (r[2] - r[0]) * self.w as f32);
-        let ys = weights(y0, y1, self.h, |p| (p - r[1]) / (r[3] - r[1]) * self.h as f32);
+        let xs = weights(x0, x1, self.w, |p| {
+            (p - r[0]) / (r[2] - r[0]) * self.w as f32
+        });
+        let ys = weights(y0, y1, self.h, |p| {
+            (p - r[1]) / (r[3] - r[1]) * self.h as f32
+        });
         let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
         let mut a = Vec::with_capacity(w * h);
         let mut line = vec![0.0f32; w];
@@ -218,7 +237,11 @@ impl Plane {
             for (j, ky) in wy.iter().enumerate() {
                 let row = &self.a[(j0 + j) * self.w..][..self.w];
                 for (o, (i0, wx)) in line.iter_mut().zip(&xs) {
-                    let s: f32 = row[(*i0).min(self.w)..].iter().zip(wx).map(|(v, k)| *v as f32 * k).sum();
+                    let s: f32 = row[(*i0).min(self.w)..]
+                        .iter()
+                        .zip(wx)
+                        .map(|(v, k)| *v as f32 * k)
+                        .sum();
                     *o += s * ky;
                 }
             }
@@ -230,7 +253,9 @@ impl Plane {
 
 /// Máscara de recorte (`ImageMask`): 255 onde pinta.
 pub fn stencil(f: &File, s: &Stream, tw: f32, th: f32) -> Option<Plane> {
-    let invert = decode_array(f, &s.dict).first().is_some_and(|d| d[0] > d[1]);
+    let invert = decode_array(f, &s.dict)
+        .first()
+        .is_some_and(|d| d[0] > d[1]);
     gray(f, s, tw, th, true, invert)
 }
 
@@ -272,7 +297,11 @@ fn gray(f: &File, s: &Stream, tw: f32, th: f32, mask: bool, invert: bool) -> Opt
         sm.row(y, &mut row);
         for x in 0..sm.w {
             let v = row[x * sm.comps];
-            sum[x / kx] += if lut.is_empty() { v >> 8 } else { lut[v as usize] };
+            sum[x / kx] += if lut.is_empty() {
+                v >> 8
+            } else {
+                lut[v as usize]
+            };
         }
         if y % ky == ky - 1 || y + 1 == sm.h {
             let rows = (y % ky + 1) as u32;
@@ -297,7 +326,11 @@ fn bits(f: &File, d: &Dict) -> u32 {
 pub fn color(f: &File, s: &Stream, spaces: Option<&Dict>, tw: f32, th: f32) -> Option<Image> {
     let d = &s.dict;
     let cs = f.get2(d, "ColorSpace", "CS");
-    let mut space = if cs.is_null() { None } else { Space::new(f, &cs, spaces) };
+    let mut space = if cs.is_null() {
+        None
+    } else {
+        Space::new(f, &cs, spaces)
+    };
     let mut bits = bits(f, d);
     let comps = space.as_ref().map_or(1, |s| s.comps());
     let sm = samples(f, s, bits, comps)?;
@@ -329,7 +362,10 @@ pub fn color(f: &File, s: &Stream, spaces: Option<&Dict>, tw: f32, th: f32) -> O
     let key: Vec<[u32; 2]> = mask
         .array()
         .map(|a| {
-            let v: Vec<u32> = a.iter().map(|o| f.resolve(o).int().unwrap_or(0).max(0) as u32).collect();
+            let v: Vec<u32> = a
+                .iter()
+                .map(|o| f.resolve(o).int().unwrap_or(0).max(0) as u32)
+                .collect();
             v.chunks_exact(2).map(|c| [c[0], c[1]]).collect()
         })
         .unwrap_or_default();
@@ -337,7 +373,9 @@ pub fn color(f: &File, s: &Stream, spaces: Option<&Dict>, tw: f32, th: f32) -> O
     let value = |i: usize, v: u32| dec[i][0] + v as f32 / max * (dec[i][1] - dec[i][0]);
     // Um canal de até 8 bits: tabela pronta.
     let lut: Vec<[u8; 3]> = if n == 1 && bits <= 8 {
-        (0..1u32 << bits).map(|v| space.rgb(&[value(0, v)])).collect()
+        (0..1u32 << bits)
+            .map(|v| space.rgb(&[value(0, v)]))
+            .collect()
     } else {
         Vec::new()
     };
@@ -361,10 +399,16 @@ pub fn color(f: &File, s: &Stream, spaces: Option<&Dict>, tw: f32, th: f32) -> O
             } else if !lut.is_empty() {
                 lut[p[0] as usize]
             } else {
-                let k = p[..n].iter().fold(0u64, |h, v| h.wrapping_mul(0x1_0001) ^ *v as u64);
+                let k = p[..n]
+                    .iter()
+                    .fold(0u64, |h, v| h.wrapping_mul(0x1_0001) ^ *v as u64);
                 // Até 4 canais de 16 bits a chave é única; além disso não usa.
                 let exact = n <= 4 && bits <= 16;
-                let k = if exact { p[..n].iter().fold(0u64, |h, v| h << 16 | *v as u64) } else { k };
+                let k = if exact {
+                    p[..n].iter().fold(0u64, |h, v| h << 16 | *v as u64)
+                } else {
+                    k
+                };
                 let slot = (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize;
                 if exact && memo[slot].0 == k && k != u64::MAX {
                     memo[slot].1
@@ -408,7 +452,9 @@ pub fn color(f: &File, s: &Stream, spaces: Option<&Dict>, tw: f32, th: f32) -> O
         gray(f, m, tw, th, false, false)
     } else if let Some(m) = mask.stream() {
         // Máscara explícita: 1 esconde.
-        let inv = decode_array(f, &m.dict).first().is_some_and(|d| d[0] > d[1]);
+        let inv = decode_array(f, &m.dict)
+            .first()
+            .is_some_and(|d| d[0] > d[1]);
         gray(f, m, tw, th, true, inv)
     } else {
         None

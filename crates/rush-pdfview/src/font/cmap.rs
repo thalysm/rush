@@ -75,8 +75,14 @@ impl CMap {
         let spaces = if unicode {
             vec![(2, 0, 0xffff)]
         } else if n.contains("RKSJ") {
-            vec![(1, 0, 0x80), (1, 0xa0, 0xdf), (2, 0x8140, 0x9ffc), (2, 0xe040, 0xfcfc)]
-        } else if n.contains("EUC") || n.starts_with("GBK") || n.contains("B5") || n.contains("KSC") {
+            vec![
+                (1, 0, 0x80),
+                (1, 0xa0, 0xdf),
+                (2, 0x8140, 0x9ffc),
+                (2, 0xe040, 0xfcfc),
+            ]
+        } else if n.contains("EUC") || n.starts_with("GBK") || n.contains("B5") || n.contains("KSC")
+        {
             vec![(1, 0, 0x80), (2, 0x8140, 0xfefe)]
         } else {
             vec![(2, 0, 0xffff)]
@@ -117,13 +123,15 @@ impl CMap {
         while let Some(t) = lx.token() {
             match t {
                 Token::Word(w) => match &*w {
-                    "begincodespacerange" => self.each(&mut lx, "endcodespacerange", 2, &mut budget, |m, v| {
-                        if let (Some(a), Some(b)) = (v[0].str(), v[1].str()) {
-                            if !a.is_empty() && a.len() <= 4 {
-                                m.spaces.push((a.len() as u8, code(a), code(b)));
+                    "begincodespacerange" => {
+                        self.each(&mut lx, "endcodespacerange", 2, &mut budget, |m, v| {
+                            if let (Some(a), Some(b)) = (v[0].str(), v[1].str()) {
+                                if !a.is_empty() && a.len() <= 4 {
+                                    m.spaces.push((a.len() as u8, code(a), code(b)));
+                                }
                             }
-                        }
-                    }),
+                        })
+                    }
                     "begincidrange" => self.each(&mut lx, "endcidrange", 3, &mut budget, |m, v| {
                         if let (Some(a), Some(b), Some(c)) = (v[0].str(), v[1].str(), v[2].int()) {
                             m.cids.push((code(a), code(b), c.clamp(0, 0xffff) as u32));
@@ -140,7 +148,9 @@ impl CMap {
                         }
                     }),
                     "beginbfrange" => self.each(&mut lx, "endbfrange", 3, &mut budget, |m, v| {
-                        let (Some(a), Some(b)) = (v[0].str(), v[1].str()) else { return };
+                        let (Some(a), Some(b)) = (v[0].str(), v[1].str()) else {
+                            return;
+                        };
                         let (a, b) = (code(a), code(b));
                         if b < a || b - a > 0xffff || m.texts.len() > MAX_ENTRIES {
                             return;
@@ -262,13 +272,18 @@ fn utf16(s: &[u8], add: u32) -> String {
     let mut u: Vec<u16> = if s.len() == 1 {
         vec![s[0] as u16]
     } else {
-        s.chunks_exact(2).take(64).map(|c| u16::from_be_bytes([c[0], c[1]])).collect()
+        s.chunks_exact(2)
+            .take(64)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect()
     };
     if let Some(l) = u.last_mut() {
         *l = l.wrapping_add(add as u16);
     }
     let t = String::from_utf16_lossy(&u);
-    t.chars().filter(|c| *c != '\0' && *c != '\u{fffd}').collect()
+    t.chars()
+        .filter(|c| *c != '\0' && *c != '\u{fffd}')
+        .collect()
 }
 
 #[cfg(test)]

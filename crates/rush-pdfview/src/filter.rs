@@ -48,11 +48,13 @@ pub fn decode(name: &str, data: &[u8], p: &Params, max: usize) -> Option<Vec<u8>
 pub fn flate(data: &[u8], max: usize) -> Vec<u8> {
     let mut out = Vec::new();
     // Espaço a mais antes do cabeçalho aparece em arquivos de geradores ruins.
-    let skip = data.iter().take_while(|b| matches!(b, b'\r' | b'\n')).count();
+    let skip = data
+        .iter()
+        .take_while(|b| matches!(b, b'\r' | b'\n'))
+        .count();
     let d = &data[skip..];
-    let zlib = d.len() >= 2
-        && d[0] & 0x0f == 8
-        && (u16::from(d[0]) << 8 | u16::from(d[1])) % 31 == 0;
+    let zlib =
+        d.len() >= 2 && d[0] & 0x0f == 8 && (u16::from(d[0]) << 8 | u16::from(d[1])) % 31 == 0;
     let r = rush_font::inflate(if zlib { &d[2..] } else { d }, &mut out, max);
     if r.is_err() && out.is_empty() && !zlib && d.len() > 2 {
         // Cabeçalho estragado: tenta depois dele.
@@ -169,7 +171,9 @@ pub fn ascii_hex(data: &[u8], max: usize) -> Vec<u8> {
         if b == b'>' || out.len() > max {
             break;
         }
-        let Some(v) = (b as char).to_digit(16) else { continue };
+        let Some(v) = (b as char).to_digit(16) else {
+            continue;
+        };
         half = match half {
             None => Some(v),
             Some(h) => {
@@ -301,7 +305,10 @@ mod tests {
         assert_eq!(d("ASCIIHexDecode", b"48 65 6C6c 6F7>"), b"Hellop");
         assert_eq!(d("ASCII85Decode", b"<~87cURD]i,\"Ebo7~>"), b"Hello World");
         assert_eq!(d("A85", b"z~>"), [0, 0, 0, 0]);
-        assert_eq!(d("RunLengthDecode", &[2, b'a', b'b', b'c', 254, b'x', 128, 9]), b"abcxxx");
+        assert_eq!(
+            d("RunLengthDecode", &[2, b'a', b'b', b'c', 254, b'x', 128, 9]),
+            b"abcxxx"
+        );
         assert!(decode("DCTDecode", b"", &plain(), 9).is_none());
     }
 
@@ -309,7 +316,10 @@ mod tests {
     fn lzw_from_the_spec() {
         // Exemplo da especificação: 45 45 45 45 45 65 45 45 45 66.
         let enc = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01];
-        assert_eq!(lzw(&enc, true, 99), [45, 45, 45, 45, 45, 65, 45, 45, 45, 66]);
+        assert_eq!(
+            lzw(&enc, true, 99),
+            [45, 45, 45, 45, 45, 65, 45, 45, 45, 66]
+        );
     }
 
     #[test]
@@ -323,8 +333,14 @@ mod tests {
         };
         let png = vec![1, 1, 1, 1, 2, 1, 1, 1, 4, 0, 0, 0];
         assert_eq!(predict(png, &p(15, 1, 8, 3)), [1, 2, 3, 2, 3, 4, 2, 3, 4]);
-        assert_eq!(predict(vec![1, 1, 1, 5, 1, 1], &p(2, 1, 8, 3)), [1, 2, 3, 5, 6, 7]);
-        assert_eq!(predict(vec![0b01_01_01_01], &p(2, 1, 2, 4)), [0b01_10_11_00]);
+        assert_eq!(
+            predict(vec![1, 1, 1, 5, 1, 1], &p(2, 1, 8, 3)),
+            [1, 2, 3, 5, 6, 7]
+        );
+        assert_eq!(
+            predict(vec![0b01_01_01_01], &p(2, 1, 2, 4)),
+            [0b01_10_11_00]
+        );
     }
 
     #[test]

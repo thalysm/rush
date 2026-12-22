@@ -180,7 +180,10 @@ pub fn call(c: &Ctx, method: &str, a: &Json) -> Result<Json, String> {
         }
         "csv.export" => {
             // São todas, e em texto claro: não vale a confirmação de há pouco.
-            c.gate.lock().unwrap_or_else(|e| e.into_inner()).close(c.who);
+            c.gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .close(c.who);
             confirm(c.sys, c.gate, c.who, "exportar todas as senhas")?;
             let Some(path) = c.sys.save_csv() else {
                 return Ok(Json::Null);

@@ -303,10 +303,11 @@ pub fn host_name(host: &str, visited: &[String]) -> HostName {
         let k = k.strip_prefix("www.").unwrap_or(k);
         return plain(Some(Suspect::Like(k.to_string())));
     }
-    let tld_script = uni
-        .rsplit('.')
-        .next()
-        .and_then(|t| t.chars().map(rush_unicode::script).find(|s| !s.is_neutral()));
+    let tld_script = uni.rsplit('.').next().and_then(|t| {
+        t.chars()
+            .map(rush_unicode::script)
+            .find(|s| !s.is_neutral())
+    });
     if uni.split('.').any(|l| !label_ok(l, tld_script)) {
         return plain(Some(Suspect::Mixed));
     }
@@ -329,7 +330,11 @@ pub fn ascii_host(url: &str) -> Option<String> {
         return None;
     }
     let ascii = rush_webapi::idna::domain_to_ascii(host, false)?;
-    Some(format!("{}{ascii}{}", &url[..start], &url[start + host.len()..]))
+    Some(format!(
+        "{}{ascii}{}",
+        &url[..start],
+        &url[start + host.len()..]
+    ))
 }
 
 /// Um rótulo pode ser mostrado como está? Um alfabeto só (ou as misturas
@@ -440,7 +445,9 @@ mod tests {
     use super::*;
 
     fn pairs(v: &[&str]) -> Vec<(String, String)> {
-        v.iter().map(|u| ((*u).to_string(), String::new())).collect()
+        v.iter()
+            .map(|u| ((*u).to_string(), String::new()))
+            .collect()
     }
 
     #[test]
@@ -457,7 +464,15 @@ mod tests {
             "https://exemplo.test/?q=github",
             "https://github.com/rush",
         ]);
-        let s = suggest("github", "busca:github", true, "DuckDuckGo", &tabs, &marks, &past);
+        let s = suggest(
+            "github",
+            "busca:github",
+            true,
+            "DuckDuckGo",
+            &tabs,
+            &marks,
+            &past,
+        );
         let kinds: Vec<_> = s.iter().map(|x| (x.source, x.url.as_str())).collect();
         assert_eq!(
             kinds,
@@ -472,7 +487,15 @@ mod tests {
         );
         assert!(s[0].title.contains("DuckDuckGo"));
         // Endereço digitado: não se repete no histórico.
-        let s = suggest("github.com", "https://github.com", false, "", &[], &marks, &past);
+        let s = suggest(
+            "github.com",
+            "https://github.com",
+            false,
+            "",
+            &[],
+            &marks,
+            &past,
+        );
         assert_eq!(s[0].source, Source::Typed);
         assert!(!s[1..].iter().any(|x| same_key(&x.url) == "github.com"));
         assert!(suggest("  ", "x", true, "", &tabs, &marks, &past).is_empty());
@@ -515,15 +538,27 @@ mod tests {
         );
         assert_eq!(ascii_host("https://a.test/é"), None);
         // Cirílico e latino misturados, antes mesmo de carregar.
-        assert_eq!(host_name("\u{440}\u{430}ypal.test", &[]).suspect, Some(Suspect::Mixed));
+        assert_eq!(
+            host_name("\u{440}\u{430}ypal.test", &[]).suspect,
+            Some(Suspect::Mixed)
+        );
     }
 
     #[test]
     fn highlights_the_real_site() {
         let d = |u: &str| domain_range(u).map(|r| u[r].to_string());
-        assert_eq!(d("https://a.b.exemplo.com.br/x").as_deref(), Some("exemplo.com.br"));
-        assert_eq!(d("https://banco.com@golpe.test:80/").as_deref(), Some("golpe.test"));
-        assert_eq!(d("https://banco.com.golpe.test").as_deref(), Some("golpe.test"));
+        assert_eq!(
+            d("https://a.b.exemplo.com.br/x").as_deref(),
+            Some("exemplo.com.br")
+        );
+        assert_eq!(
+            d("https://banco.com@golpe.test:80/").as_deref(),
+            Some("golpe.test")
+        );
+        assert_eq!(
+            d("https://banco.com.golpe.test").as_deref(),
+            Some("golpe.test")
+        );
         assert_eq!(d("http://127.0.0.1:8080/").as_deref(), Some("127.0.0.1"));
         assert_eq!(d("http://[::1]:80/").as_deref(), Some("[::1]"));
         assert_eq!(d("about:home"), None);
@@ -535,7 +570,14 @@ mod tests {
         let enc = |s: &str| rush_webapi::idna::domain_to_ascii(s, false).unwrap();
         let none: [String; 0] = [];
         // Nomes honestos aparecem escritos.
-        for ok in ["ação.com.br", "münchen.de", "例え.jp", "почта.рф", "россия.com", "ひらカタ漢字.jp"] {
+        for ok in [
+            "ação.com.br",
+            "münchen.de",
+            "例え.jp",
+            "почта.рф",
+            "россия.com",
+            "ひらカタ漢字.jp",
+        ] {
             let h = host_name(&enc(ok), &none);
             assert_eq!((h.shown.as_str(), h.suspect), (ok, None));
         }

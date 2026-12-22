@@ -44,14 +44,16 @@ impl Registry for User {
         }
         let n = wide(name);
         let (kind, bytes): (u32, Vec<u8>) = match value {
-            Value::Text(t) => (REG_SZ, wide(t).iter().flat_map(|u| u.to_le_bytes()).collect()),
+            Value::Text(t) => (
+                REG_SZ,
+                wide(t).iter().flat_map(|u| u.to_le_bytes()).collect(),
+            ),
             Value::Number(d) => (REG_DWORD, d.to_le_bytes().to_vec()),
         };
         // SAFETY: `h` é válido; `bytes` vive durante a chamada, com o
         // tamanho dado (o texto leva o nulo).
-        let r = unsafe {
-            RegSetValueExW(h, n.as_ptr(), 0, kind, bytes.as_ptr(), bytes.len() as u32)
-        };
+        let r =
+            unsafe { RegSetValueExW(h, n.as_ptr(), 0, kind, bytes.as_ptr(), bytes.len() as u32) };
         // SAFETY: aberto acima, não é usado depois.
         unsafe { RegCloseKey(h) };
         if r != 0 {
@@ -105,7 +107,9 @@ impl Registry for User {
         if r == 0 || MISSING.contains(&r) {
             Ok(())
         } else {
-            Err(format!("não foi possível apagar um valor de {key} (erro {r})"))
+            Err(format!(
+                "não foi possível apagar um valor de {key} (erro {r})"
+            ))
         }
     }
 }

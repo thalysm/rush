@@ -38,7 +38,11 @@ fn finds_the_article_and_drops_the_rest() {
     assert_eq!(a.lang, "pt-BR");
     assert_eq!(a.html.matches("<p>").count(), 4, "{}", a.html);
     assert!(!a.html.contains("Leia também") && !a.html.contains("Início"));
-    assert!(!a.html.contains("<h2"), "o título não se repete: {}", a.html);
+    assert!(
+        !a.html.contains("<h2"),
+        "o título não se repete: {}",
+        a.html
+    );
     assert!(a.words > 100 && a.minutes == 1, "{} {}", a.words, a.minutes);
 }
 
@@ -48,7 +52,8 @@ fn readable_only_for_articles() {
     let d = page(&long);
     assert!(readable(&d, "https://a.test/2026/materia"));
     assert!(!readable(&d, "https://a.test/"), "capa");
-    let links = "<div><a href=/a>Uma chamada de capa bem comprida, com vírgula e tudo o mais</a></div>";
+    let links =
+        "<div><a href=/a>Uma chamada de capa bem comprida, com vírgula e tudo o mais</a></div>";
     assert!(!readable(&page(&links.repeat(60)), "https://a.test/x"));
     assert!(!readable(&page("<p>curto</p>"), "https://a.test/x"));
 }
@@ -64,13 +69,28 @@ fn output_is_a_closed_list() {
          <object data=x></object><svg><a href=x>oi</a></svg>",
     );
     let h = &a.html;
-    for bad in ["javascript:", "onclick", "onmouseover", "onerror=", "<script", "<style", "<form",
-        "<input", "<svg", "<object", "style=", "<span"] {
+    for bad in [
+        "javascript:",
+        "onclick",
+        "onmouseover",
+        "onerror=",
+        "<script",
+        "<style",
+        "<form",
+        "<input",
+        "<svg",
+        "<object",
+        "style=",
+        "<span",
+    ] {
         assert!(!h.contains(bad), "{bad}: {h}");
     }
     assert!(h.contains(r#"<a href="https://a.test/ok">bom</a>"#), "{h}");
     assert!(h.contains("perigoso"), "o texto do link fica");
-    assert!(h.contains(r#"alt="&quot;&gt;&lt;script&gt;x&lt;/script&gt;""#), "{h}");
+    assert!(
+        h.contains(r#"alt="&quot;&gt;&lt;script&gt;x&lt;/script&gt;""#),
+        "{h}"
+    );
 }
 
 #[test]
@@ -85,12 +105,30 @@ fn keeps_code_lists_tables_and_figures() {
          <h2>Seção vazia</h2><div class=share><a href=/z>Compartilhar</a></div>",
     );
     let h = &a.html;
-    assert!(h.contains("<pre><code>fn x() {\n    1\n}</code></pre>"), "{h}");
-    assert!(h.contains("<ul><li>primeiro item</li>\n<li>segundo <em>item</em></li>"), "{h}");
-    assert!(h.contains("<tr><th>A</th><th>B</th></tr><tr><td>1</td><td colspan=\"2\">2</td></tr>"), "{h}");
-    assert!(h.contains(r#"<img src="https://a.test/foto.jpg" width="800" height="600">"#), "{h}");
-    assert!(h.contains("<figcaption>Legenda <strong>boa</strong></figcaption>"), "{h}");
-    assert!(h.contains(r##"<h2 id="r-cod">"##) && h.contains(r##"<a href="#r-cod">"##), "{h}");
+    assert!(
+        h.contains("<pre><code>fn x() {\n    1\n}</code></pre>"),
+        "{h}"
+    );
+    assert!(
+        h.contains("<ul><li>primeiro item</li>\n<li>segundo <em>item</em></li>"),
+        "{h}"
+    );
+    assert!(
+        h.contains("<tr><th>A</th><th>B</th></tr><tr><td>1</td><td colspan=\"2\">2</td></tr>"),
+        "{h}"
+    );
+    assert!(
+        h.contains(r#"<img src="https://a.test/foto.jpg" width="800" height="600">"#),
+        "{h}"
+    );
+    assert!(
+        h.contains("<figcaption>Legenda <strong>boa</strong></figcaption>"),
+        "{h}"
+    );
+    assert!(
+        h.contains(r##"<h2 id="r-cod">"##) && h.contains(r##"<a href="#r-cod">"##),
+        "{h}"
+    );
     assert!(!h.contains("Seção vazia"), "título sem conteúdo sai: {h}");
 }
 
@@ -104,14 +142,20 @@ fn old_pages_with_line_breaks() {
 
 #[test]
 fn class_names_do_not_hide_the_whole_page() {
-    let body = format!("<div class='comments widget'>{}</div>", format!("<p>{P}</p>").repeat(5));
+    let body = format!(
+        "<div class='comments widget'>{}</div>",
+        format!("<p>{P}</p>").repeat(5)
+    );
     assert!(extract(&page(&body), &abs).is_some());
 }
 
 #[test]
 fn metadata_from_json_ld() {
     let ld = r#"{"@type":"NewsArticle","headline":"T\u00edtulo do JSON","author":[{"@type":"Person","name":"Ana \"Lu\" Dias","url":"x"}],"datePublished": "2026-12-01T10:00:00-03:00"}"#;
-    assert_eq!(meta::ld_str(ld, "headline").as_deref(), Some("Título do JSON"));
+    assert_eq!(
+        meta::ld_str(ld, "headline").as_deref(),
+        Some("Título do JSON")
+    );
     let html = format!(
         "<html><head><script type='application/ld+json'>{ld}</script></head><body><article>{}</article>",
         format!("<p>{P}</p>").repeat(4)
@@ -125,9 +169,15 @@ fn metadata_from_json_ld() {
 #[test]
 fn srcset_picks_the_largest_reasonable() {
     let s = |v| clean::srcset(v);
-    assert_eq!(s("a.jpg 400w, b.jpg 1200w, c.jpg 4000w").as_deref(), Some("b.jpg"));
+    assert_eq!(
+        s("a.jpg 400w, b.jpg 1200w, c.jpg 4000w").as_deref(),
+        Some("b.jpg")
+    );
     assert_eq!(s("a.jpg, b.jpg 2x").as_deref(), Some("b.jpg"));
-    assert_eq!(s("https://x/a,b/c.jpg 2x").as_deref(), Some("https://x/a,b/c.jpg"));
+    assert_eq!(
+        s("https://x/a,b/c.jpg 2x").as_deref(),
+        Some("https://x/a,b/c.jpg")
+    );
     assert_eq!(s(""), None);
 }
 
@@ -170,10 +220,16 @@ fn text_inside_shadow_trees() {
         (0..d.len() as u32).map(NodeId).find(|i| f(*i)).unwrap()
     };
     let host = find(&doc, &|i| doc.is_tag(i, "x-code"));
-    let root = find(&doc, &|i| doc.element(i).is_some_and(|e| e.attr("id") == Some("s")));
+    let root = find(&doc, &|i| {
+        doc.element(i).is_some_and(|e| e.attr("id") == Some("s"))
+    });
     doc.detach(root);
     doc.set_shadow_root(host, root);
     let a = extract(&doc, &abs).unwrap();
-    assert!(a.html.contains("<pre><code>let x = 1;</code></pre>"), "{}", a.html);
+    assert!(
+        a.html.contains("<pre><code>let x = 1;</code></pre>"),
+        "{}",
+        a.html
+    );
     assert!(a.html.contains("de fora"));
 }

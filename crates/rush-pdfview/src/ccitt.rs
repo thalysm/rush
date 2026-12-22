@@ -152,7 +152,10 @@ impl<'a> Decoder<'a> {
             while i > 0 && prev.get(i - 1).is_some_and(|p| *p > a0) {
                 i -= 1;
             }
-            while prev.get(i).is_some_and(|p| (*p <= a0 && !(first && *p == 0)) || (i & 1 == 1) != black) {
+            while prev
+                .get(i)
+                .is_some_and(|p| (*p <= a0 && !(first && *p == 0)) || (i & 1 == 1) != black)
+            {
                 i += 1;
             }
             let b1 = prev.get(i).copied().unwrap_or(w);
@@ -189,7 +192,9 @@ impl<'a> Decoder<'a> {
         cur.clear();
         let (mut at, mut black) = (0, false);
         while at < self.w {
-            let Some(r) = self.run(black) else { return false };
+            let Some(r) = self.run(black) else {
+                return false;
+            };
             at = (at + r).min(self.w);
             cur.push(at);
             black = !black;
@@ -267,7 +272,11 @@ pub fn mmr(d: &[u8], w: usize, h: usize) -> (Vec<u8>, usize) {
 pub fn decode(d: &[u8], p: &Params) -> Vec<u8> {
     let w = p.columns.clamp(1, 1 << 16);
     let stride = w.div_ceil(8);
-    let max = if p.rows > 0 { p.rows.min(MAX_ROWS) } else { MAX_ROWS };
+    let max = if p.rows > 0 {
+        p.rows.min(MAX_ROWS)
+    } else {
+        MAX_ROWS
+    };
     let mut out: Vec<u8> = Vec::new();
     let mut dec = Decoder::new(d, w);
     let (mut prev, mut cur) = (Vec::new(), Vec::new());
@@ -349,7 +358,11 @@ mod tests {
         let s: String = s.chars().filter(|c| *c == '0' || *c == '1').collect();
         s.as_bytes()
             .chunks(8)
-            .map(|c| c.iter().enumerate().fold(0, |v, (i, b)| v | (b - b'0') << (7 - i)))
+            .map(|c| {
+                c.iter()
+                    .enumerate()
+                    .fold(0, |v, (i, b)| v | (b - b'0') << (7 - i))
+            })
             .collect()
     }
 
@@ -374,7 +387,9 @@ mod tests {
         // Lixo não trava nem estoura.
         for k in [-1, 0, 1] {
             p.k = k;
-            let junk: Vec<u8> = (0..4000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+            let junk: Vec<u8> = (0..4000u32)
+                .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+                .collect();
             decode(&junk, &p);
         }
     }

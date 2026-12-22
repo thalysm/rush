@@ -60,7 +60,9 @@ pub fn readable(doc: &Document, url: &str) -> bool {
         return false;
     }
     let hint = dated(path) || declared(doc);
-    score::Scores::new(doc).article(hint).is_some_and(|a| a.confident)
+    score::Scores::new(doc)
+        .article(hint)
+        .is_some_and(|a| a.confident)
 }
 
 /// Data no caminho (`/2024/11/28/`, `/2026/12/`), como nos blogs e jornais.

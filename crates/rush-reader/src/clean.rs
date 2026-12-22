@@ -225,7 +225,8 @@ impl<'a> Writer<'a> {
         // `<br><br>` separa parágrafos em páginas antigas.
         let mut parts: Vec<&[NodeId]> = Vec::new();
         let is_br = |i: NodeId| self.doc.is_tag(i, "br");
-        let blank = |i: NodeId| matches!(self.doc.data(i), NodeData::Text(t) if t.trim().is_empty());
+        let blank =
+            |i: NodeId| matches!(self.doc.data(i), NodeData::Text(t) if t.trim().is_empty());
         let (mut from, mut k) = (0, 0);
         while tag == "p" && k < ids.len() {
             if is_br(ids[k]) {
@@ -360,7 +361,9 @@ impl<'a> Writer<'a> {
 
     fn list(&mut self, id: NodeId, tag: &str, e: &ElementData, depth: usize) {
         let w = self.scores.of(id);
-        let refs = e.classes().any(|c| c.contains("reference") || c.contains("footnote"));
+        let refs = e
+            .classes()
+            .any(|c| c.contains("reference") || c.contains("footnote"));
         let items = self
             .doc
             .element_children(id)
@@ -382,9 +385,11 @@ impl<'a> Writer<'a> {
             match self.doc.tag(c).unwrap_or("") {
                 "tr" => rows.push(c),
                 "caption" => caption = Some(c),
-                "thead" | "tbody" | "tfoot" => {
-                    rows.extend(self.doc.element_children(c).filter(|r| self.doc.is_tag(*r, "tr")))
-                }
+                "thead" | "tbody" | "tfoot" => rows.extend(
+                    self.doc
+                        .element_children(c)
+                        .filter(|r| self.doc.is_tag(*r, "tr")),
+                ),
                 _ => {}
             }
         }
@@ -468,7 +473,9 @@ impl<'a> Writer<'a> {
         if let Some((_, tail)) = self.o.html.rsplit_once("<p>") {
             let word = tail.strip_suffix("</p>\n").unwrap_or("");
             if (1..=12).contains(&word.len())
-                && word.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'#'))
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'#'))
             {
                 let keep = self.o.html.len() - tail.len() - 3;
                 self.o.html.truncate(keep);
@@ -490,7 +497,10 @@ impl<'a> Writer<'a> {
                 NodeData::Text(t) => s.push_str(t),
                 NodeData::Element(e) => {
                     let gutter = e.classes().any(|k| {
-                        matches!(k, "line-numbers-rows" | "lineno" | "linenos" | "gutter" | "line-number")
+                        matches!(
+                            k,
+                            "line-numbers-rows" | "lineno" | "linenos" | "gutter" | "line-number"
+                        )
                     });
                     if gutter || matches!(&*e.tag, "button" | "script" | "style" | "svg") {
                         continue;
@@ -560,12 +570,17 @@ impl<'a> Writer<'a> {
         if self.doc.is_tag(id, "img") {
             return Some(id);
         }
-        self.doc.descendants(id).find(|d| self.doc.is_tag(*d, "img"))
+        self.doc
+            .descendants(id)
+            .find(|d| self.doc.is_tag(*d, "img"))
     }
 
     fn figure_block(&mut self, id: NodeId, depth: usize) {
         let rich = self.doc.descendants(id).any(|d| {
-            matches!(self.doc.tag(d), Some("pre" | "table" | "blockquote" | "iframe"))
+            matches!(
+                self.doc.tag(d),
+                Some("pre" | "table" | "blockquote" | "iframe")
+            )
         });
         if rich {
             self.blocks(id, depth);
@@ -673,7 +688,10 @@ impl<'a> Writer<'a> {
             sets.extend(e.attr(a));
         }
         // `<picture>`: os `<source>` do mesmo grupo, se o Rush os decodifica.
-        let pic = self.doc.parent(id).filter(|p| self.doc.is_tag(*p, "picture"));
+        let pic = self
+            .doc
+            .parent(id)
+            .filter(|p| self.doc.is_tag(*p, "picture"));
         let mut from_pic: Vec<&str> = Vec::new();
         for s in pic.into_iter().flat_map(|p| self.doc.element_children(p)) {
             if let Some(s) = self.el(s).filter(|s| &*s.tag == "source") {
@@ -693,14 +711,29 @@ impl<'a> Writer<'a> {
         if let Some(u) = best(&sets) {
             return Some(u);
         }
-        for a in ["data-src", "data-original", "data-lazy-src", "data-url", "src"] {
-            let Some(v) = e.attr(a).map(str::trim) else { continue };
+        for a in [
+            "data-src",
+            "data-original",
+            "data-lazy-src",
+            "data-url",
+            "src",
+        ] {
+            let Some(v) = e.attr(a).map(str::trim) else {
+                continue;
+            };
             let l = v.to_ascii_lowercase();
             let fake = v.is_empty()
                 || l.starts_with("data:")
-                || ["placeholder", "spacer.", "blank.", "/pixel", "1x1", "transparent."]
-                    .iter()
-                    .any(|p| l.contains(p));
+                || [
+                    "placeholder",
+                    "spacer.",
+                    "blank.",
+                    "/pixel",
+                    "1x1",
+                    "transparent.",
+                ]
+                .iter()
+                .any(|p| l.contains(p));
             if !fake {
                 if let Some(u) = self.http(v) {
                     return Some(u);
@@ -731,9 +764,15 @@ impl<'a> Writer<'a> {
             .map(|p| p.1.split(['?', '&', '/', '#']).next().unwrap_or(""))
             .filter(|i| !i.is_empty() && *i != "videoseries")
         {
-            (format!("https://www.youtube.com/watch?v={id}"), "Vídeo no YouTube")
+            (
+                format!("https://www.youtube.com/watch?v={id}"),
+                "Vídeo no YouTube",
+            )
         } else if src.contains("player.vimeo.com/video/") {
-            (src.replacen("player.vimeo.com/video/", "vimeo.com/", 1), "Vídeo no Vimeo")
+            (
+                src.replacen("player.vimeo.com/video/", "vimeo.com/", 1),
+                "Vídeo no Vimeo",
+            )
         } else {
             return;
         };
@@ -848,7 +887,10 @@ impl<'a> Writer<'a> {
 fn dim(e: &ElementData, name: &str) -> Option<u32> {
     let v = e.attr(name)?.trim();
     let v = v.strip_suffix("px").unwrap_or(v);
-    v.parse::<f32>().ok().filter(|n| *n > 0.0 && *n < 20000.0).map(|n| n as u32)
+    v.parse::<f32>()
+        .ok()
+        .filter(|n| *n > 0.0 && *n < 20000.0)
+        .map(|n| n as u32)
 }
 
 /// O maior candidato até 1600 px de um `srcset` (ou o de maior densidade).
@@ -872,7 +914,11 @@ fn from_srcset(s: &str) -> Option<String> {
             .trim()
             .parse()
             .unwrap_or(1.0);
-        let score = if desc.ends_with('w') && n > 1600.0 { 1600.0 / n } else { n };
+        let score = if desc.ends_with('w') && n > 1600.0 {
+            1600.0 / n
+        } else {
+            n
+        };
         if !url.is_empty() && !url.starts_with("data:") && best.map_or(true, |b| score > b.0) {
             best = Some((score, url));
         }

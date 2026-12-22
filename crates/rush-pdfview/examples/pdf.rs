@@ -40,7 +40,11 @@ impl Fonts for Dir {
             "Cambria Math" => "cambria.ttc",
             _ => return None,
         };
-        let name = if f.contains('.') { f.into() } else { format!("{f}.ttf") };
+        let name = if f.contains('.') {
+            f.into()
+        } else {
+            format!("{f}.ttf")
+        };
         let d = std::fs::read(format!("C:/Windows/Fonts/{name}")).ok()?;
         Some((Rc::new(d), if f == "cambria.ttc" { 1 } else { 0 }))
     }
@@ -50,16 +54,30 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let data = std::fs::read(&a[0]).expect("arquivo");
     let t = Instant::now();
-    let d = match Document::open(std::sync::Arc::new(data), "", Rc::new(NoCrypto), Box::new(Dir)) {
+    let d = match Document::open(
+        std::sync::Arc::new(data),
+        "",
+        Rc::new(NoCrypto),
+        Box::new(Dir),
+    ) {
         Ok(d) => d,
         Err(e) => {
             println!("erro: {e:?}");
             return;
         }
     };
-    println!("{} páginas, aberto em {:?}: {:?}", d.pages(), t.elapsed(), d.info());
+    println!(
+        "{} páginas, aberto em {:?}: {:?}",
+        d.pages(),
+        t.elapsed(),
+        d.info()
+    );
     let scale: f32 = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(1.333);
-    let Some(n) = a.get(1).and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0) else {
+    let Some(n) = a
+        .get(1)
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+    else {
         let (mut total, mut worst) = (0.0, (0.0, 0));
         for i in 0..d.pages().min(400) {
             let t = Instant::now();
@@ -74,12 +92,23 @@ fn main() {
             }
         }
         let n = d.pages().min(400);
-        println!("  média {:.1} ms, pior {:.1} ms (página {})", total / n as f64, worst.0, worst.1);
+        println!(
+            "  média {:.1} ms, pior {:.1} ms (página {})",
+            total / n as f64,
+            worst.0,
+            worst.1
+        );
         return;
     };
     let t = Instant::now();
     let r = d.render(n - 1, scale, 0, None).expect("página");
-    println!("desenho {:?} {}x{} parcial={}", t.elapsed(), r.image.width, r.image.height, r.partial);
+    println!(
+        "desenho {:?} {}x{} parcial={}",
+        t.elapsed(),
+        r.image.width,
+        r.image.height,
+        r.partial
+    );
     let t = Instant::now();
     let text = d.text(n - 1, 0);
     println!("texto {:?}, {} trechos", t.elapsed(), text.len());
@@ -94,11 +123,28 @@ fn main() {
         std::fs::write(out, png).expect("gravar");
     } else {
         for r in text.iter() {
-            print!("{}{}", r.text, if r.sep == rush_pdfview::Sep::Line { "\n" } else { " " });
+            print!(
+                "{}{}",
+                r.text,
+                if r.sep == rush_pdfview::Sep::Line {
+                    "\n"
+                } else {
+                    " "
+                }
+            );
         }
         for o in d.outline().iter().take(20) {
-            println!("{}- {} {:?}", "  ".repeat(o.level as usize), o.title, o.dest);
+            println!(
+                "{}- {} {:?}",
+                "  ".repeat(o.level as usize),
+                o.title,
+                o.dest
+            );
         }
-        println!("{} links; rótulos {:?}", d.links(n - 1, 0).len(), d.labels().map(|l| l.len()));
+        println!(
+            "{} links; rótulos {:?}",
+            d.links(n - 1, 0).len(),
+            d.labels().map(|l| l.len())
+        );
     }
 }

@@ -142,10 +142,12 @@ fn format(id: u16) -> FORMATETC {
 }
 
 fn offers(d: &IDataObject) -> bool {
-    [url_format(), CF_HDROP.0, CF_UNICODETEXT.0].iter().any(|f| {
-        // SAFETY: `d` é um objeto vivo e o formato, uma estrutura local.
-        unsafe { d.QueryGetData(&format(*f)) == HRESULT(S_OK.0) }
-    })
+    [url_format(), CF_HDROP.0, CF_UNICODETEXT.0]
+        .iter()
+        .any(|f| {
+            // SAFETY: `d` é um objeto vivo e o formato, uma estrutura local.
+            unsafe { d.QueryGetData(&format(*f)) == HRESULT(S_OK.0) }
+        })
 }
 
 /// Cópia dos bytes de um formato.
@@ -206,9 +208,7 @@ fn files(b: &[u8]) -> Vec<PathBuf> {
 
 /// Atalho da internet (`.url`): o endereço que ele guarda.
 fn internet_shortcut(p: &Path) -> Option<String> {
-    let is = p
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("url"));
+    let is = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("url"));
     if !is || std::fs::metadata(p).ok()?.len() > 64 * 1024 {
         return None;
     }
@@ -243,7 +243,7 @@ fn read(d: &IDataObject) -> Option<Dropped> {
 mod tests {
     use super::*;
     use std::rc::Rc;
-    use windows::Win32::System::Com::{STGMEDIUM_0, STGMEDIUM};
+    use windows::Win32::System::Com::{STGMEDIUM, STGMEDIUM_0};
     use windows::Win32::UI::Shell::SHCreateDataObject;
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GMEM_MOVEABLE};
 
@@ -266,7 +266,10 @@ mod tests {
     }
 
     fn wide(s: &str) -> Vec<u8> {
-        s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+        s.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
     }
 
     fn drag(fill: impl Fn(&IDataObject)) -> (Vec<DropEvent>, DROPEFFECT) {
@@ -284,7 +287,8 @@ mod tests {
             .into();
             let keys = MODIFIERKEYS_FLAGS(0);
             let mut e = DROPEFFECT_COPY | DROPEFFECT_LINK;
-            t.DragEnter(&d, keys, POINTL { x: 1, y: 2 }, &mut e).unwrap();
+            t.DragEnter(&d, keys, POINTL { x: 1, y: 2 }, &mut e)
+                .unwrap();
             t.Drop(&d, keys, POINTL { x: 3, y: 4 }, &mut e).unwrap();
             e
         };

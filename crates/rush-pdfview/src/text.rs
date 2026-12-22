@@ -40,8 +40,18 @@ impl Run {
             return None;
         }
         // Os quatro cantos: ao longo da linha e acima/abaixo dela.
-        let p = |t: f32, n: f32| (self.x + self.ux * t + self.uy * n, self.y + self.uy * t - self.ux * n);
-        let c = [p(a, self.ascent), p(b, self.ascent), p(a, self.descent), p(b, self.descent)];
+        let p = |t: f32, n: f32| {
+            (
+                self.x + self.ux * t + self.uy * n,
+                self.y + self.uy * t - self.ux * n,
+            )
+        };
+        let c = [
+            p(a, self.ascent),
+            p(b, self.ascent),
+            p(a, self.descent),
+            p(b, self.descent),
+        ];
         let min = |f: fn(&(f32, f32)) -> f32| c.iter().map(f).fold(f32::MAX, f32::min);
         let max = |f: fn(&(f32, f32)) -> f32| c.iter().map(f).fold(f32::MIN, f32::max);
         let (x, y) = (min(|c| c.0), min(|c| c.1));
@@ -191,7 +201,9 @@ pub fn search(runs: &[Run], query: &str) -> Vec<(At, At)> {
             }
             u += n;
         }
-        let hyphen = text.len() > 1 && text[text.len() - 1].0 == '-' && text[text.len() - 2].0.is_alphabetic();
+        let hyphen = text.len() > 1
+            && text[text.len() - 1].0 == '-'
+            && text[text.len() - 2].0.is_alphabetic();
         match r.sep {
             Sep::Line if hyphen => {
                 text.pop();

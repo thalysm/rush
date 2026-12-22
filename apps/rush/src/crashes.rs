@@ -169,7 +169,10 @@ mod tests {
         assert!(left.contains(&"nota.md".to_string()));
         let new = &left[KEEP - 1];
         let text = std::fs::read_to_string(d.join(new)).unwrap();
-        assert!(text.starts_with("Rush ") && text.ends_with("motivo\n"), "{text}");
+        assert!(
+            text.starts_with("Rush ") && text.ends_with("motivo\n"),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

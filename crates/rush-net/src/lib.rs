@@ -1640,8 +1640,7 @@ impl Inner {
         }
         let top = Self::top_site(&as_req);
         let ctx = self.cookie_context(&as_req, &top);
-        if let Some(c) = self.jar().get(&http_url, ctx, date::now_secs())
-        {
+        if let Some(c) = self.jar().get(&http_url, ctx, date::now_secs()) {
             headers.push(("Cookie".into(), c));
         }
         match ws::handshake(

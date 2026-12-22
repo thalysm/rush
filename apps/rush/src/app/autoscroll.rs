@@ -30,7 +30,9 @@ pub(super) struct AutoScroll {
 /// Velocidade (px/s, com sinal) para o ponteiro a `dy` da marca.
 fn speed(dy: f32) -> f32 {
     let far = (dy.abs() - DEAD).max(0.0);
-    (far * SPEED * (1.0 + far / 120.0)).min(MAX_SPEED).copysign(dy)
+    (far * SPEED * (1.0 + far / 120.0))
+        .min(MAX_SPEED)
+        .copysign(dy)
 }
 
 impl App {

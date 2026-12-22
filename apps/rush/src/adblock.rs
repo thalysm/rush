@@ -160,11 +160,9 @@ impl Config {
 
 /// Nome do arquivo de uma lista por endereço.
 fn custom_key(url: &str) -> String {
-    let h = url
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-        });
+    let h = url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
     format!("url-{h:016x}")
 }
 
@@ -380,9 +378,15 @@ fn maintain(loader: &AppLoader) {
             build(&keys, dir.as_deref(), &texts);
         }
         // Dorme até as configurações mudarem ou passar o prazo.
-        let nap = if failed { RETRY } else { Duration::from_secs(3600) };
+        let nap = if failed {
+            RETRY
+        } else {
+            Duration::from_secs(3600)
+        };
         let until = Instant::now() + nap;
-        let Ok(mut s) = st().status.lock() else { return };
+        let Ok(mut s) = st().status.lock() else {
+            return;
+        };
         while Instant::now() < until
             && config().wanted() == wanted
             && !st().refresh.load(Ordering::Acquire)
@@ -862,7 +866,14 @@ pub fn status_json() -> Json {
             let def = LISTS.iter().find(|l| l.key == key);
             let m = s.lists.get(&key).cloned().unwrap_or_default();
             let mut l = Json::obj()
-                .with("name", if def.is_some() || m.title.is_empty() { name } else { m.title })
+                .with(
+                    "name",
+                    if def.is_some() || m.title.is_empty() {
+                        name
+                    } else {
+                        m.title
+                    },
+                )
                 .with("what", def.map_or("Lista adicionada por você", |d| d.what))
                 .with("url", url)
                 .with("updated", m.fetched);
@@ -904,7 +915,10 @@ mod tests {
 
     #[test]
     fn hosts_and_sites() {
-        assert_eq!(host_of("https://u:p@Ads.Exemplo.com.br:8443/x?y"), "ads.exemplo.com.br");
+        assert_eq!(
+            host_of("https://u:p@Ads.Exemplo.com.br:8443/x?y"),
+            "ads.exemplo.com.br"
+        );
         assert_eq!(host_of("https://[::1]:80/"), "[::1]");
         assert_eq!(host_of("wss://a.b/c"), "a.b");
         assert_eq!(host_of("about:home"), "");
@@ -927,12 +941,18 @@ mod tests {
         c.level = Some(AdblockLevel::Strict);
         assert!(c.wanted().len() > std);
         // Chave de arquivo sem nada do endereço (nem barras).
-        assert!(custom_key("../../x").bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        assert!(custom_key("../../x")
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-'));
     }
 
     #[test]
     fn staleness_follows_expires() {
-        let m = |fetched, expires_h| Meta { fetched, expires_h, ..Meta::default() };
+        let m = |fetched, expires_h| Meta {
+            fetched,
+            expires_h,
+            ..Meta::default()
+        };
         assert!(stale(&m(0, 96), 1_000_000));
         assert!(!stale(&m(1_000_000, 96), 1_000_000 + 95 * 3600));
         assert!(stale(&m(1_000_000, 96), 1_000_000 + 97 * 3600));
@@ -950,11 +970,19 @@ mod tests {
         let mut m = HashMap::new();
         m.insert(
             "x".to_string(),
-            Meta { fetched: 7, expires_h: 24, title: "T \"q\"".into(), error: None },
+            Meta {
+                fetched: 7,
+                expires_h: 24,
+                title: "T \"q\"".into(),
+                error: None,
+            },
         );
         write_index(&d, &m);
         assert_eq!(read_index(&d), m);
-        assert_eq!(std::fs::read_to_string(d.join("x.txt")).unwrap(), "||a.com^");
+        assert_eq!(
+            std::fs::read_to_string(d.join("x.txt")).unwrap(),
+            "||a.com^"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -986,7 +1014,13 @@ mod tests {
         assert!(go("https://ok.test/").is_ok(), "exceção de documento");
         assert!(go("https://www.livre.test/").is_ok(), "site liberado");
         assert!(go("about:home").is_ok());
-        assert!(check(id, Some("https://site.test/"), "https://bom.test/a.js", Kind::Script).is_ok());
+        assert!(check(
+            id,
+            Some("https://site.test/"),
+            "https://bom.test/a.js",
+            Kind::Script
+        )
+        .is_ok());
         page_started(id);
         assert_eq!(blocked(id), 0);
 
@@ -1001,23 +1035,34 @@ mod tests {
         assert!(inner("https://ok.test/").is_ok(), "exceção da página");
         assert!(inner("https://livre.test/").is_ok(), "página liberada");
         assert!(!applies(frame, "https://quadro.test/"));
-        assert!(inner("file:///c:/a.html").is_err(), "página local: vale o quadro");
+        assert!(
+            inner("file:///c:/a.html").is_err(),
+            "página local: vale o quadro"
+        );
         let doc = |k| check(id, Some("https://site.test/"), "https://wid.test/", k);
         assert!(doc(Kind::Frame).is_err() && doc(Kind::Script).is_ok());
         page_gone(frame);
         page_started(id);
 
         let keys = |k: &[u32]| {
-            PVal::list([PVal::Bytes(k.iter().flat_map(|k| k.to_le_bytes()).collect())])
+            PVal::list([PVal::Bytes(
+                k.iter().flat_map(|k| k.to_le_bytes()).collect(),
+            )])
         };
         let b = rush_filter::class_key("banner");
         let css = |url: &str, m: &str, k: &[u32]| {
             cosmetics(url, m, &keys(k)).as_str().map(str::to_string)
         };
         let page = css("https://site.test/", "filter.page", &[]).unwrap();
-        assert!(page.contains(".promo") && !page.contains(".banner"), "{page}");
+        assert!(
+            page.contains(".promo") && !page.contains(".banner"),
+            "{page}"
+        );
         let more = css("https://site.test/", "filter.more", &[b]).unwrap();
-        assert!(more.contains(".banner") && !more.contains(".promo"), "{more}");
+        assert!(
+            more.contains(".banner") && !more.contains(".promo"),
+            "{more}"
+        );
         assert_eq!(css("https://livre.test/", "filter.page", &[b]), None);
         assert_eq!(css("https://semcss.test/", "filter.page", &[b]), None);
         *st().cfg.write().unwrap() = Config::default();

@@ -2,7 +2,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod adblock;
-mod reader;
 mod app;
 mod autofill;
 mod bookmarks;
@@ -10,9 +9,9 @@ mod convert;
 mod crashes;
 mod default_browser;
 mod downloads;
-mod frames;
 #[cfg(test)]
 mod eme_e2e;
+mod frames;
 mod headless;
 mod history;
 mod host;
@@ -31,13 +30,12 @@ mod media;
 mod mse_player;
 mod netlog;
 mod notify;
+mod omnibox;
 #[cfg(windows)]
 mod overlay;
-mod omnibox;
 mod passwords;
 mod perf;
 mod permissions;
-mod profile;
 mod platform;
 mod platform_ipc;
 mod platform_ui;
@@ -46,9 +44,11 @@ mod playready;
 mod policy;
 mod printing;
 mod privileged;
+mod profile;
 #[cfg(windows)]
 mod protected_media;
 mod raster;
+mod reader;
 mod renderer;
 mod session;
 mod settings;

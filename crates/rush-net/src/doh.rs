@@ -117,10 +117,9 @@ impl Client {
                 self.failures.store(0, Ordering::Relaxed);
                 Ok(Some(a))
             }
-            Err(e) if self.conf.strict => Err(io::Error::new(
-                e.kind(),
-                format!("DNS seguro: {host}: {e}"),
-            )),
+            Err(e) if self.conf.strict => {
+                Err(io::Error::new(e.kind(), format!("DNS seguro: {host}: {e}")))
+            }
             // O servidor respondeu que o nome não existe: pode ser um nome
             // que só a rede daqui conhece.
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -210,7 +209,10 @@ fn query(t: &Transport, url: &Url, host: &str, ty: u16, deadline: Instant) -> io
         })
         .map_err(io::Error::other)?;
     if raw.status != 200 {
-        return Err(io::Error::other(format!("o servidor respondeu {}", raw.status)));
+        return Err(io::Error::other(format!(
+            "o servidor respondeu {}",
+            raw.status
+        )));
     }
     let mut body = Vec::new();
     let mut buf = [0u8; 4096];
@@ -432,10 +434,21 @@ mod tests {
     fn urls_and_local_names() {
         assert!(parse_url("https://dns.exemplo/dns-query{?dns}").is_some());
         assert!(parse_url("http://127.0.0.1:80/q").is_some());
-        for u in ["http://dns.exemplo/q", "https://u:p@dns.exemplo/", "dns.exemplo", ""] {
+        for u in [
+            "http://dns.exemplo/q",
+            "https://u:p@dns.exemplo/",
+            "dns.exemplo",
+            "",
+        ] {
             assert!(parse_url(u).is_none(), "{u}");
         }
-        for h in ["localhost", "nas", "impressora.local", "roteador.lan", "a.home.arpa"] {
+        for h in [
+            "localhost",
+            "nas",
+            "impressora.local",
+            "roteador.lan",
+            "a.home.arpa",
+        ] {
             assert!(is_local_name(h), "{h}");
         }
         assert!(!is_local_name("exemplo.com") && !is_local_name("local.com"));
@@ -464,7 +477,10 @@ mod tests {
                 println!("{url} {h}: {ips:?} {ttl:?} em {:?}", t.elapsed());
                 assert!(!ips.is_empty());
             }
-            let e = c.lookup("nao-existe-mesmo.example.com", Instant::now() + STRICT_LIMIT);
+            let e = c.lookup(
+                "nao-existe-mesmo.example.com",
+                Instant::now() + STRICT_LIMIT,
+            );
             assert_eq!(e.unwrap_err().kind(), io::ErrorKind::NotFound);
         }
     }

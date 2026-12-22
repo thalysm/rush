@@ -150,7 +150,15 @@ impl Shading {
 
     /// Imagem `w`×`h` cujo pixel (0, 0) é o (x0, y0) do dispositivo; `m`
     /// leva do espaço do sombreado ao dispositivo.
-    pub fn render(&self, m: &Affine, x0: i32, y0: i32, w: usize, h: usize, background: bool) -> Option<Image> {
+    pub fn render(
+        &self,
+        m: &Affine,
+        x0: i32,
+        y0: i32,
+        w: usize,
+        h: usize,
+        background: bool,
+    ) -> Option<Image> {
         let bg = match self.background.filter(|_| background) {
             Some(c) => pack(c),
             None => 0,
@@ -161,9 +169,14 @@ impl Shading {
             let Some(inv) = &inv else { return };
             for y in 0..h {
                 for x in 0..w {
-                    let (u, v) = inv.apply((x0 + x as i32) as f32 + 0.5, (y0 + y as i32) as f32 + 0.5);
+                    let (u, v) =
+                        inv.apply((x0 + x as i32) as f32 + 0.5, (y0 + y as i32) as f32 + 0.5);
                     if let Some(b) = self.bbox {
-                        if u < b[0].min(b[2]) || u > b[0].max(b[2]) || v < b[1].min(b[3]) || v > b[1].max(b[3]) {
+                        if u < b[0].min(b[2])
+                            || u > b[0].max(b[2])
+                            || v < b[1].min(b[3])
+                            || v > b[1].max(b[3])
+                        {
                             continue;
                         }
                     }
@@ -173,11 +186,17 @@ impl Shading {
                 }
             }
         };
-        let at = |ramp: &[[u8; 3]], t: f32| ramp[(t.clamp(0.0, 1.0) * (RAMP - 1) as f32 + 0.5) as usize];
+        let at =
+            |ramp: &[[u8; 3]], t: f32| ramp[(t.clamp(0.0, 1.0) * (RAMP - 1) as f32 + 0.5) as usize];
         match &self.kind {
-            Kind::Function { domain: d, inv, func } => each(&mut px, &mut |x, y| {
+            Kind::Function {
+                domain: d,
+                inv,
+                func,
+            } => each(&mut px, &mut |x, y| {
                 let (u, v) = inv.apply(x, y);
-                ((d[0]..=d[1]).contains(&u) && (d[2]..=d[3]).contains(&v)).then(|| self.space.rgb(&func.eval(&[u, v])))
+                ((d[0]..=d[1]).contains(&u) && (d[2]..=d[3]).contains(&v))
+                    .then(|| self.space.rgb(&func.eval(&[u, v])))
             }),
             Kind::Axial { c, extend, ramp } => {
                 let (dx, dy) = (c[2] - c[0], c[3] - c[1]);
@@ -199,7 +218,8 @@ impl Shading {
                     let b = px * dx + py * dy + r0 * dr;
                     let q = px * px + py * py - r0 * r0;
                     let ok = |t: f32| {
-                        (r0 + t * dr >= 0.0 && (t >= 0.0 || extend[0]) && (t <= 1.0 || extend[1])).then_some(t)
+                        (r0 + t * dr >= 0.0 && (t >= 0.0 || extend[0]) && (t <= 1.0 || extend[1]))
+                            .then_some(t)
                     };
                     let t = if a.abs() < 1e-6 {
                         if b == 0.0 {
@@ -248,7 +268,10 @@ fn triangle(p: &[(f32, f32); 3], c: &[[f32; 3]; 3], px: &mut [u32], w: usize, h:
         return;
     }
     let ys = p.map(|p| p.1);
-    let (lo, hi) = (ys.iter().fold(f32::MAX, |a, b| a.min(*b)), ys.iter().fold(f32::MIN, |a, b| a.max(*b)));
+    let (lo, hi) = (
+        ys.iter().fold(f32::MAX, |a, b| a.min(*b)),
+        ys.iter().fold(f32::MIN, |a, b| a.max(*b)),
+    );
     let from = (lo - 0.5).ceil().max(0.0) as usize;
     let to = ((hi + 0.5).ceil().max(0.0) as usize).min(h);
     for y in from..to {
@@ -274,7 +297,9 @@ fn triangle(p: &[(f32, f32); 3], c: &[[f32; 3]; 3], px: &mut [u32], w: usize, h:
             let l1 = ((p[2].1 - p[0].1) * (cx - p[2].0) + (p[0].0 - p[2].0) * (cy - p[2].1)) / det;
             let (l0, l1) = (l0.clamp(0.0, 1.0), l1.clamp(0.0, 1.0));
             let l2 = (1.0 - l0 - l1).max(0.0);
-            px[y * w + x] = pack(std::array::from_fn(|k| (l0 * c[0][k] + l1 * c[1][k] + l2 * c[2][k] + 0.5).min(255.0) as u8));
+            px[y * w + x] = pack(std::array::from_fn(|k| {
+                (l0 * c[0][k] + l1 * c[1][k] + l2 * c[2][k] + 0.5).min(255.0) as u8
+            }));
         }
     }
 }
@@ -316,7 +341,9 @@ impl Reader<'_> {
     }
 
     fn color(&mut self, f: Color) -> Option<[f32; 3]> {
-        let c: Vec<f32> = (0..self.n).map(|i| self.scaled(self.comp, 2 + i)).collect::<Option<_>>()?;
+        let c: Vec<f32> = (0..self.n)
+            .map(|i| self.scaled(self.comp, 2 + i))
+            .collect::<Option<_>>()?;
         Some(f(&c))
     }
 
@@ -337,7 +364,9 @@ fn free(r: &mut Reader, f: Color, out: &mut Vec<Tri>) {
     let mut need = 0;
     while out.len() < MAX_TRIS {
         let Some(flag) = r.bits(r.flag) else { break };
-        let (Some(p), Some(c)) = (r.point(), r.color(f)) else { break };
+        let (Some(p), Some(c)) = (r.point(), r.color(f)) else {
+            break;
+        };
         r.align();
         if need == 0 {
             match flag & 3 {
@@ -366,7 +395,9 @@ fn lattice(r: &mut Reader, row: usize, f: Color, out: &mut Vec<Tri>) {
     while out.len() < MAX_TRIS {
         let mut cur = Vec::with_capacity(row);
         for _ in 0..row {
-            let (Some(p), Some(c)) = (r.point(), r.color(f)) else { return };
+            let (Some(p), Some(c)) = (r.point(), r.color(f)) else {
+                return;
+            };
             r.align();
             cur.push((p, c));
         }
@@ -412,7 +443,18 @@ fn patches(r: &mut Reader, tensor: bool, f: Color, out: &mut Vec<Tri>) {
         // Matriz 4×4 [coluna][linha]: a borda sobe pela esquerda.
         let mut g = [[(0.0f32, 0.0f32); 4]; 4];
         for (i, (u, v)) in [
-            (0, 0), (0, 1), (0, 2), (0, 3), (1, 3), (2, 3), (3, 3), (3, 2), (3, 1), (3, 0), (2, 0), (1, 0),
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+            (3, 2),
+            (3, 1),
+            (3, 0),
+            (2, 0),
+            (1, 0),
         ]
         .into_iter()
         .enumerate()
@@ -424,7 +466,9 @@ fn patches(r: &mut Reader, tensor: bool, f: Color, out: &mut Vec<Tri>) {
         } else {
             // Coons vira tensorial com estes pontos internos.
             let mix = |w: [((usize, usize), f32); 8]| {
-                w.iter().fold((0.0, 0.0), |a, ((u, v), k)| (a.0 + g[*u][*v].0 * k / 9.0, a.1 + g[*u][*v].1 * k / 9.0))
+                w.iter().fold((0.0, 0.0), |a, ((u, v), k)| {
+                    (a.0 + g[*u][*v].0 * k / 9.0, a.1 + g[*u][*v].1 * k / 9.0)
+                })
             };
             let inner = |u: usize, v: usize| {
                 let (cu, cv) = (if u == 1 { 0 } else { 3 }, if v == 1 { 0 } else { 3 });
@@ -462,7 +506,8 @@ fn patches(r: &mut Reader, tensor: bool, f: Color, out: &mut Vec<Tri>) {
                 }
                 // Cores nos cantos: 0 (0,0), 1 (0,1), 2 (1,1), 3 (1,0).
                 let k = std::array::from_fn(|k| {
-                    (1.0 - u) * ((1.0 - v) * c[0][k] + v * c[1][k]) + u * ((1.0 - v) * c[3][k] + v * c[2][k])
+                    (1.0 - u) * ((1.0 - v) * c[0][k] + v * c[1][k])
+                        + u * ((1.0 - v) * c[3][k] + v * c[2][k])
                 });
                 (p, k)
             })

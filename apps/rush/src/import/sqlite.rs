@@ -623,7 +623,10 @@ mod tests {
         assert_eq!(id, Some(0));
         assert!(columns_of("CREATE TABLE t(a TEXT PRIMARY KEY) WITHOUT ROWID").is_err());
         assert!(columns_of("nada").is_err());
-        assert_eq!(columns_of("CREATE TABLE t(a INT PRIMARY KEY)").unwrap().1, None);
+        assert_eq!(
+            columns_of("CREATE TABLE t(a INT PRIMARY KEY)").unwrap().1,
+            None
+        );
     }
 
     #[test]

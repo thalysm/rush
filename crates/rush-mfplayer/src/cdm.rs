@@ -188,8 +188,14 @@ impl CdmConfig {
     /// Robustez mais alta pedida nas capacidades de vídeo (ou de áudio, sem
     /// vídeo). `None`: nenhuma pedida (o PlayReady usa SL2000).
     pub fn robustness(&self) -> Option<Robustness> {
-        let caps = if self.video.is_empty() { &self.audio } else { &self.video };
-        caps.iter().filter_map(|c| Robustness::parse(&c.robustness)).max()
+        let caps = if self.video.is_empty() {
+            &self.audio
+        } else {
+            &self.video
+        };
+        caps.iter()
+            .filter_map(|c| Robustness::parse(&c.robustness))
+            .max()
     }
 }
 
@@ -328,11 +334,14 @@ pub fn request_access(key_system: &str, configs: &[CdmConfig]) -> Result<Access,
         match create_access(key_system, config) {
             Ok(access) => {
                 let accepted = read_back(&access, config);
-                let robustness = accepted.robustness().unwrap_or(if key_system == PLAYREADY_HARDWARE {
-                    Robustness::Hardware3000
-                } else {
-                    Robustness::Software2000
-                });
+                let robustness =
+                    accepted
+                        .robustness()
+                        .unwrap_or(if key_system == PLAYREADY_HARDWARE {
+                            Robustness::Hardware3000
+                        } else {
+                            Robustness::Software2000
+                        });
                 return Ok(Access {
                     key_system: key_system.to_string(),
                     config: accepted,
@@ -572,12 +581,18 @@ impl IMFMediaKeySessionNotify_Impl for SessionNotify_Impl {
         let body = unsafe { copy_bytes(message, cb) };
         let _ = self.tx.send(Cmd::Notify(
             self.session,
-            Notify::Message(MessageType::LicenseRequest, body, destinationurl.to_string()),
+            Notify::Message(
+                MessageType::LicenseRequest,
+                body,
+                destinationurl.to_string(),
+            ),
         ));
     }
 
     fn KeyAdded(&self) {
-        let _ = self.tx.send(Cmd::Notify(self.session, Notify::StatusChange));
+        let _ = self
+            .tx
+            .send(Cmd::Notify(self.session, Notify::StatusChange));
     }
 
     fn KeyError(&self, code: u16, systemcode: u32) {
@@ -599,12 +614,18 @@ impl IMFMediaKeySessionNotify2_Impl for SessionNotify_Impl {
         let body = unsafe { copy_bytes(pbmessage, cbmessage) };
         let _ = self.tx.send(Cmd::Notify(
             self.session,
-            Notify::Message(MessageType::from_mf(emessagetype), body, destinationurl.to_string()),
+            Notify::Message(
+                MessageType::from_mf(emessagetype),
+                body,
+                destinationurl.to_string(),
+            ),
         ));
     }
 
     fn KeyStatusChange(&self) {
-        let _ = self.tx.send(Cmd::Notify(self.session, Notify::StatusChange));
+        let _ = self
+            .tx
+            .send(Cmd::Notify(self.session, Notify::StatusChange));
     }
 }
 
@@ -773,7 +794,11 @@ impl Cdm {
     }
 }
 
-fn create_keys(key_system: &str, config: &CdmConfig, store: &Path) -> Result<IMFMediaKeys2, CdmError> {
+fn create_keys(
+    key_system: &str,
+    config: &CdmConfig,
+    store: &Path,
+) -> Result<IMFMediaKeys2, CdmError> {
     let access = create_access(key_system, config)?;
     std::fs::create_dir_all(store)
         .map_err(|e| CdmError::new(DomError::InvalidState, format!("pasta do CDM: {e}")))?;
@@ -937,11 +962,7 @@ impl Worker {
         Ok(())
     }
 
-    fn settle(
-        &mut self,
-        promise: PromiseId,
-        r: Result<(Option<String>, Option<bool>), CdmError>,
-    ) {
+    fn settle(&mut self, promise: PromiseId, r: Result<(Option<String>, Option<bool>), CdmError>) {
         let ev = match r {
             Ok((session_id, loaded)) => CdmEvent::Resolved {
                 promise,
@@ -999,7 +1020,9 @@ impl Worker {
 
 fn session_id(s: &IMFMediaKeySession2) -> String {
     // SAFETY: consulta sobre uma sessão viva.
-    unsafe { s.SessionId() }.map(|b| b.to_string()).unwrap_or_default()
+    unsafe { s.SessionId() }
+        .map(|b| b.to_string())
+        .unwrap_or_default()
 }
 
 /// `keyStatuses` da sessão, com os KIDs na ordem do EME.
@@ -1137,8 +1160,8 @@ mod tests {
         assert_eq!(
             guid_bytes_to_uuid(&le),
             vec![
-                0x6F, 0x65, 0x1A, 0xE1, 0xDB, 0xE4, 0x44, 0x34, 0xBC, 0xB4, 0x69, 0x0D, 0x15,
-                0x64, 0xC4, 0x1C
+                0x6F, 0x65, 0x1A, 0xE1, 0xDB, 0xE4, 0x44, 0x34, 0xBC, 0xB4, 0x69, 0x0D, 0x15, 0x64,
+                0xC4, 0x1C
             ]
         );
     }
@@ -1163,8 +1186,17 @@ mod tests {
 
     #[test]
     fn dom_error_names() {
-        assert_eq!(DomError::from_hresult(HRESULT(0x80700009u32 as i32)), DomError::NotSupported);
-        assert_eq!(DomError::from_hresult(HRESULT(0x80704005u32 as i32)), DomError::Type);
-        assert_eq!(DomError::from_hresult(HRESULT(0x80004005u32 as i32)), DomError::Unknown);
+        assert_eq!(
+            DomError::from_hresult(HRESULT(0x80700009u32 as i32)),
+            DomError::NotSupported
+        );
+        assert_eq!(
+            DomError::from_hresult(HRESULT(0x80704005u32 as i32)),
+            DomError::Type
+        );
+        assert_eq!(
+            DomError::from_hresult(HRESULT(0x80004005u32 as i32)),
+            DomError::Unknown
+        );
     }
 }

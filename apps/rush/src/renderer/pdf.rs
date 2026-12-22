@@ -263,7 +263,9 @@ fn worker(data: Arc<Vec<u8>>, sh: &Shared, send: &dyn Fn(Out)) {
             }),
             Job::Render(want) => {
                 let mut done = None;
-                guard(&mut || done = doc.render(want.page, want.scale, want.rotate, Some(&sh.cancel)));
+                guard(&mut || {
+                    done = doc.render(want.page, want.scale, want.rotate, Some(&sh.cancel))
+                });
                 sh.lock().current = None;
                 if let Some(r) = done.filter(|_| !sh.cancel.load(Ordering::Acquire)) {
                     send(Out::Page {
@@ -330,7 +332,11 @@ fn describe(doc: &Document, sizes: &[(f32, f32)]) -> Json {
         .with("type", "open")
         .with("pages", sizes.iter().map(pair).collect::<Vec<_>>())
         .with("outline", outline)
-        .with("labels", doc.labels().map(|l| l.into_iter().map(Json::from).collect::<Vec<_>>()))
+        .with(
+            "labels",
+            doc.labels()
+                .map(|l| l.into_iter().map(Json::from).collect::<Vec<_>>()),
+        )
         .with("info", info)
 }
 
@@ -395,7 +401,13 @@ fn canvas_key(p: &PageState, page: usize, thumb: bool) -> Option<Box<str>> {
         .map(|n| format!("__canvas:{}", n.0).into())
 }
 
-fn text_json(page: usize, rotate: i32, runs: &[rush_pdfview::Run], links: &[rush_pdfview::Link], fonts: &Fonts) -> Json {
+fn text_json(
+    page: usize,
+    rotate: i32,
+    runs: &[rush_pdfview::Run],
+    links: &[rush_pdfview::Link],
+    fonts: &Fonts,
+) -> Json {
     // A camada de texto é invisível: a letra é a Arial, esticada pelo
     // espaço entre letras até a largura do original.
     let mut spec = FontSpec::new(64.0);
@@ -456,7 +468,11 @@ impl Renderer {
     /// A página do leitor carregou: abre o arquivo.
     pub(super) fn pdf_start(&mut self, data: Vec<u8>) {
         self.pdf = Some(Viewer::new(data, self.nav, self.tx.clone()));
-        let name = self.page.as_ref().map(|p| file_name(&p.page.url)).unwrap_or_default();
+        let name = self
+            .page
+            .as_ref()
+            .map(|p| file_name(&p.page.url))
+            .unwrap_or_default();
         self.pdf_send(&Json::obj().with("type", "name").with("name", name));
     }
 
@@ -528,11 +544,20 @@ impl Renderer {
                 v.rotate = rotate(&m);
             }
             "password" => {
-                let p = m.get_str("value").unwrap_or("").chars().take(1024).collect();
+                let p = m
+                    .get_str("value")
+                    .unwrap_or("")
+                    .chars()
+                    .take(1024)
+                    .collect();
                 v.shared.change(|s| s.password = Some(p));
             }
             "download" => {
-                let filename = self.page.as_ref().map(|p| file_name(&p.page.url)).unwrap_or_default();
+                let filename = self
+                    .page
+                    .as_ref()
+                    .map(|p| file_name(&p.page.url))
+                    .unwrap_or_default();
                 self.out.send(&ToBrowser::SavePdf {
                     filename,
                     data: v.data.to_vec(),
@@ -550,12 +575,20 @@ impl Renderer {
                 v.sizes = sizes;
                 self.pdf_send(&m);
             }
-            Out::Password(wrong) => self.pdf_send(&Json::obj().with("type", "password").with("wrong", wrong)),
+            Out::Password(wrong) => {
+                self.pdf_send(&Json::obj().with("type", "password").with("wrong", wrong))
+            }
             Out::Failed(e) => self.pdf_send(&Json::obj().with("type", "failed").with("error", e)),
-            Out::Page { want, image, partial } => {
+            Out::Page {
+                want,
+                image,
+                partial,
+            } => {
                 let Some(p) = self.page.as_mut() else { return };
                 // A página pode ter saído da tela no meio tempo.
-                let Some(key) = canvas_key(p, want.page, want.thumb) else { return };
+                let Some(key) = canvas_key(p, want.page, want.thumb) else {
+                    return;
+                };
                 let pic = rush_engine::Picture {
                     width: image.width as f32,
                     height: image.height as f32,
@@ -597,7 +630,8 @@ impl Renderer {
                 if first {
                     s.current = Some(from);
                 }
-                let rect = |r: &[f32; 4]| Json::from(r.iter().map(|v| Json::from(*v)).collect::<Vec<_>>());
+                let rect =
+                    |r: &[f32; 4]| Json::from(r.iter().map(|v| Json::from(*v)).collect::<Vec<_>>());
                 let hits: Vec<Json> = hits
                     .iter()
                     .map(|h| Json::from(h.iter().map(rect).collect::<Vec<_>>()))
@@ -641,7 +675,11 @@ impl Renderer {
             let n = s.found.len();
             if n > 0 {
                 let c = s.current.unwrap_or(0);
-                s.current = Some(if forward { (c + 1) % n } else { (c + n - 1) % n });
+                s.current = Some(if forward {
+                    (c + 1) % n
+                } else {
+                    (c + n - 1) % n
+                });
             }
             self.pdf_found(true);
             return;
@@ -862,19 +900,31 @@ mod tests {
         });
         let p = o.r.page.as_mut().unwrap();
         super::super::ensure_text_runs(p, &o.r.fonts);
-        let run = p.text_runs.iter().find(|t| t.text.contains("Folha")).unwrap().clone();
+        let run = p
+            .text_runs
+            .iter()
+            .find(|t| t.text.contains("Folha"))
+            .unwrap()
+            .clone();
         // Largura do original: "Folha numero 1" em Helvetica 20 tem 131,2 pt.
         let k = run.width / 131.2;
         assert!((0.9..1.8).contains(&k), "largura {}", run.width);
         let y = run.top + run.height / 2.0;
         o.r.mouse_down(run.x + 1.0, y, rush_ipc::Button::Left, Mods::default());
         o.r.mouse_move(run.x + run.width + 2.0, y);
-        o.r.mouse_up(run.x + run.width + 2.0, y, rush_ipc::Button::Left, Mods::default());
+        o.r.mouse_up(
+            run.x + run.width + 2.0,
+            y,
+            rush_ipc::Button::Left,
+            Mods::default(),
+        );
         assert_eq!(o.r.page.as_ref().unwrap().sel_text.trim(), "Folha numero 1");
 
         o.sent.lock().unwrap().clear();
         o.r.pdf_find("numero", true, false);
-        o.until("a busca", |r| r.pdf.as_ref().unwrap().search.found.len() == 3);
+        o.until("a busca", |r| {
+            r.pdf.as_ref().unwrap().search.found.len() == 3
+        });
         o.r.pdf_find("numero", true, true);
         let count = decode_sent(&o.sent.lock().unwrap())
             .into_iter()
@@ -890,7 +940,9 @@ mod tests {
     fn password_download_and_print() {
         let data = sample(Some("segredo"));
         let mut o = show(data.clone());
-        o.until("o pedido de senha", |r| text_of(r, "box").contains("protegido"));
+        o.until("o pedido de senha", |r| {
+            text_of(r, "box").contains("protegido")
+        });
         o.r.pdf_message(r#"{"op":"password","value":"errada"}"#);
         o.until("a recusa", |r| text_of(r, "box").contains("incorreta"));
         o.r.pdf_message(r#"{"op":"password","value":"segredo"}"#);
@@ -906,9 +958,14 @@ mod tests {
         let layout = o.r.pdf_print(PrintJob::Layout).unwrap();
         assert_eq!(layout.pages, 3);
         assert!((layout.page_mm.0 - 105.8).abs() < 0.1);
-        let page = o.r.pdf_print(PrintJob::Raster { page: 1, dpi: 72 }).unwrap();
+        let page =
+            o.r.pdf_print(PrintJob::Raster { page: 1, dpi: 72 })
+                .unwrap();
         assert_eq!((page.width, page.height), (300, 400));
-        assert!(o.r.pdf_print(PrintJob::Raster { page: 9, dpi: 72 }).is_err());
+        assert!(o
+            .r
+            .pdf_print(PrintJob::Raster { page: 9, dpi: 72 })
+            .is_err());
     }
 
     #[test]
@@ -916,7 +973,12 @@ mod tests {
         let mut o = show(b"%PDF-1.4\nnada aqui".to_vec());
         o.until("o aviso", |r| text_of(r, "box").contains("danificado"));
         // Mensagens fora do combinado não derrubam nada.
-        for m in ["", "[]", r#"{"op":"want","list":[{"p":-1,"s":1e99}]}"#, r#"{"op":"text"}"#] {
+        for m in [
+            "",
+            "[]",
+            r#"{"op":"want","list":[{"p":-1,"s":1e99}]}"#,
+            r#"{"op":"text"}"#,
+        ] {
             o.r.pdf_message(m);
         }
     }

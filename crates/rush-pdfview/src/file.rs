@@ -54,7 +54,11 @@ pub struct File {
 }
 
 impl File {
-    pub fn open(data: Arc<Vec<u8>>, password: &[u8], crypto: Rc<dyn Crypto>) -> Result<File, OpenError> {
+    pub fn open(
+        data: Arc<Vec<u8>>,
+        password: &[u8],
+        crypto: Rc<dyn Crypto>,
+    ) -> Result<File, OpenError> {
         let head = &data[..data.len().min(4096)];
         let base = find(head, b"%PDF-", 0).ok_or(OpenError::NotPdf)?;
         let mut f = File {
@@ -94,12 +98,13 @@ impl File {
         let root = self.get(&self.trailer, "Root");
         let Some(cat) = root.dict() else { return false };
         let pages = self.get(cat, "Pages");
-        let Some(pages) = pages.dict() else { return false };
+        let Some(pages) = pages.dict() else {
+            return false;
+        };
         match pages.get("Kids") {
-            Some(k) => self
-                .resolve(k)
-                .array()
-                .is_some_and(|k| k.is_empty() || k.iter().any(|k| self.resolve(k).dict().is_some())),
+            Some(k) => self.resolve(k).array().is_some_and(|k| {
+                k.is_empty() || k.iter().any(|k| self.resolve(k).dict().is_some())
+            }),
             None => pages.name("Type") == Some("Page"),
         }
     }
@@ -154,7 +159,9 @@ impl File {
             return o;
         }
         match &o {
-            Obj::Array(a) => Obj::Array(Rc::new(a.iter().map(|v| self.deep(v, depth - 1)).collect())),
+            Obj::Array(a) => {
+                Obj::Array(Rc::new(a.iter().map(|v| self.deep(v, depth - 1)).collect()))
+            }
             Obj::Dict(d) => Obj::Dict(Rc::new(Dict(
                 d.0.iter()
                     .map(|(k, v)| (Rc::clone(k), self.deep(v, depth - 1)))
@@ -248,8 +255,11 @@ impl File {
                     let n = u32::try_from(n).ok().filter(|n| *n <= MAX_OBJECTS)?;
                     for i in 0..n {
                         let back = lx.at;
-                        let (Some(Token::Obj(Obj::Int(off))), Some(Token::Obj(Obj::Int(gen))), Some(Token::Word(k))) =
-                            (lx.token(), lx.token(), lx.token())
+                        let (
+                            Some(Token::Obj(Obj::Int(off))),
+                            Some(Token::Obj(Obj::Int(gen))),
+                            Some(Token::Word(k)),
+                        ) = (lx.token(), lx.token(), lx.token())
                         else {
                             // Menos entradas do que o cabeçalho diz.
                             lx.at = back;
@@ -299,7 +309,9 @@ impl File {
         let be = |d: &[u8]| d.iter().fold(0u64, |v, b| v << 8 | *b as u64);
         let mut rows = data.chunks_exact(row);
         for p in index.chunks_exact(2) {
-            let Ok(start) = u32::try_from(p[0]) else { continue };
+            let Ok(start) = u32::try_from(p[0]) else {
+                continue;
+            };
             for i in 0..p[1].clamp(0, MAX_OBJECTS as i64) as u32 {
                 let Some(r) = rows.next() else { break };
                 let kind = if a == 0 { 1 } else { be(&r[..a]) };
@@ -353,7 +365,9 @@ impl File {
             while let Some(p) = find(&data, b"/XRef", at) {
                 at = p + 5;
                 let from = p.saturating_sub(2048);
-                let Some(o) = rfind(&data[from..p], b"obj") else { continue };
+                let Some(o) = rfind(&data[from..p], b"obj") else {
+                    continue;
+                };
                 if let Some(d) = Lexer::new(&data, from + o + 3).object() {
                     for (k, v) in d.dict().map(|d| d.0.as_slice()).unwrap_or(&[]) {
                         if matches!(&**k, "Root" | "Encrypt" | "ID" | "Info") {
@@ -363,7 +377,9 @@ impl File {
                 }
             }
         }
-        trailer.0.retain(|(k, _)| !matches!(&**k, "Prev" | "XRefStm"));
+        trailer
+            .0
+            .retain(|(k, _)| !matches!(&**k, "Prev" | "XRefStm"));
         self.trailer = trailer;
     }
 
@@ -372,7 +388,9 @@ impl File {
         let nums: Vec<u32> = self.xref.borrow().keys().copied().collect();
         for n in nums {
             let o = self.load(n);
-            let is = o.stream().is_some_and(|s| s.dict.name("Type") == Some("ObjStm"));
+            let is = o
+                .stream()
+                .is_some_and(|s| s.dict.name("Type") == Some("ObjStm"));
             // A varredura toca tudo: não guarda o que não é preciso.
             self.cache.borrow_mut().remove(&n);
             if !is {
@@ -390,7 +408,11 @@ impl File {
     pub fn loose_pages(&self) -> Vec<u32> {
         let mut nums: Vec<u32> = self.xref.borrow().keys().copied().collect();
         nums.sort_unstable();
-        nums.retain(|n| self.load(*n).dict().is_some_and(|d| d.name("Type") == Some("Page")));
+        nums.retain(|n| {
+            self.load(*n)
+                .dict()
+                .is_some_and(|d| d.name("Type") == Some("Page"))
+        });
         nums
     }
 
@@ -492,7 +514,8 @@ impl File {
             let mut lx = Lexer::new(&data, 0);
             let mut index = Vec::new();
             for _ in 0..n {
-                let (Some(Token::Obj(Obj::Int(a))), Some(Token::Obj(Obj::Int(b)))) = (lx.token(), lx.token())
+                let (Some(Token::Obj(Obj::Int(a))), Some(Token::Obj(Obj::Int(b)))) =
+                    (lx.token(), lx.token())
                 else {
                     break;
                 };
@@ -541,17 +564,27 @@ impl File {
         }
         let mut from = lx.at + 6;
         match data.get(from) {
-            Some(b'\r') => from += if data.get(from + 1) == Some(&b'\n') { 2 } else { 1 },
+            Some(b'\r') => {
+                from += if data.get(from + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                }
+            }
             Some(b'\n') => from += 1,
             _ => {}
         }
-        let len = self.get(d, "Length").int().and_then(|n| usize::try_from(n).ok());
+        let len = self
+            .get(d, "Length")
+            .int()
+            .and_then(|n| usize::try_from(n).ok());
         let ends = |to: usize| {
             let mut p = to;
             while data.get(p).copied().is_some_and(is_space) {
                 p += 1;
             }
-            data.get(p..).is_some_and(|r| r.starts_with(b"endstream") || r.starts_with(b"endobj"))
+            data.get(p..)
+                .is_some_and(|r| r.starts_with(b"endstream") || r.starts_with(b"endobj"))
         };
         let to = match len.and_then(|n| from.checked_add(n)) {
             Some(to) if to <= data.len() && ends(to) => to,
@@ -594,10 +627,14 @@ impl File {
     fn identity_filter(&self, d: &Dict) -> bool {
         let f = self.get(d, "Filter");
         let crypt = f.name() == Some("Crypt")
-            || f.array().is_some_and(|a| a.first().and_then(Obj::name) == Some("Crypt"));
+            || f.array()
+                .is_some_and(|a| a.first().and_then(Obj::name) == Some("Crypt"));
         crypt && {
             let p = self.get(d, "DecodeParms");
-            let p = p.array().and_then(|a| a.first()).map_or(p.clone(), |o| self.resolve(o));
+            let p = p
+                .array()
+                .and_then(|a| a.first())
+                .map_or(p.clone(), |o| self.resolve(o));
             p.dict().and_then(|p| p.name("Name")).unwrap_or("Identity") == "Identity"
         }
     }
@@ -610,7 +647,9 @@ impl File {
         match o {
             Obj::Str(s) => Obj::Str(c.string(&*self.crypto, id, &s).into()),
             Obj::Array(a) => Obj::Array(Rc::new(
-                a.iter().map(|v| self.decrypt(v.clone(), id, depth + 1)).collect(),
+                a.iter()
+                    .map(|v| self.decrypt(v.clone(), id, depth + 1))
+                    .collect(),
             )),
             Obj::Dict(d) => Obj::Dict(Rc::new(Dict(
                 d.0.iter()
@@ -641,7 +680,9 @@ impl File {
                 .take(16)
                 .enumerate()
                 .filter_map(|(i, n)| {
-                    let Obj::Name(n) = self.resolve(n) else { return None };
+                    let Obj::Name(n) = self.resolve(n) else {
+                        return None;
+                    };
                     let p = match &p {
                         Obj::Array(ps) => ps.get(i).and_then(dict),
                         o => dict(o),
@@ -714,5 +755,7 @@ pub fn find(d: &[u8], pat: &[u8], from: usize) -> Option<usize> {
 }
 
 fn rfind(d: &[u8], pat: &[u8]) -> Option<usize> {
-    (0..=d.len().checked_sub(pat.len())?).rev().find(|i| d[*i..].starts_with(pat))
+    (0..=d.len().checked_sub(pat.len())?)
+        .rev()
+        .find(|i| d[*i..].starts_with(pat))
 }

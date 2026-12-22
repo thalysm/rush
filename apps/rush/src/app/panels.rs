@@ -184,7 +184,12 @@ pub(super) struct Shield {
 impl SitePanel {
     /// Onde começa a lista de permissões.
     fn perms_y(&self) -> f32 {
-        SITE_PERMS_Y + if self.shield.is_some() { SITE_SHIELD_H } else { 0.0 }
+        SITE_PERMS_Y
+            + if self.shield.is_some() {
+                SITE_SHIELD_H
+            } else {
+                0.0
+            }
     }
 }
 
@@ -1200,12 +1205,7 @@ impl App {
             if let Some(sh) = &s.shield {
                 let label = if sh.on { "Desligar aqui" } else { "Ligar aqui" };
                 let bw = measure(label, small) + 22.0;
-                let b = Rect::new(
-                    r.right() - bw - 14.0,
-                    r.y + SITE_PERMS_Y - 14.0,
-                    bw,
-                    24.0,
-                );
+                let b = Rect::new(r.right() - bw - 14.0, r.y + SITE_PERMS_Y - 14.0, bw, 24.0);
                 buttons.push(button(b, btn::SITE_SHIELD, label, false));
             }
             let mut y = r.y + s.perms_y();
@@ -2149,7 +2149,13 @@ fn paint_site_panel(p: &mut Painter, r: Rect, s: &SitePanel) {
             .hosts
             .iter()
             .take(6)
-            .map(|(h, n)| if *n > 1 { format!("{h} ({n})") } else { h.clone() })
+            .map(|(h, n)| {
+                if *n > 1 {
+                    format!("{h} ({n})")
+                } else {
+                    h.clone()
+                }
+            })
             .collect();
         let line = match (sh.on, hosts.is_empty()) {
             (false, _) => "Anúncios e rastreadores deste site carregam.".to_string(),

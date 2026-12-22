@@ -96,7 +96,9 @@ impl Document {
     ) -> Result<Document, OpenError> {
         let file = match File::open(Arc::clone(&data), password.as_bytes(), Rc::clone(&crypto)) {
             // Senhas antigas são em PDFDocEncoding (Latin-1, na prática).
-            Err(OpenError::Password(true)) if password.chars().any(|c| !c.is_ascii() && (c as u32) < 256) => {
+            Err(OpenError::Password(true))
+                if password.chars().any(|c| !c.is_ascii() && (c as u32) < 256) =>
+            {
                 let latin: Vec<u8> = password.chars().map(|c| c as u32 as u8).collect();
                 File::open(data, &latin, crypto)?
             }
@@ -146,7 +148,9 @@ impl Document {
                 }
                 _ => None,
             };
-            let Obj::Dict(d) = self.file.resolve(&o) else { continue };
+            let Obj::Dict(d) = self.file.resolve(&o) else {
+                continue;
+            };
             let mut mine = inherited;
             for k in ["Resources", "MediaBox", "CropBox", "Rotate"] {
                 if let Some(v) = d.get(k) {
@@ -163,7 +167,9 @@ impl Document {
         }
         if self.pages.is_empty() {
             for n in self.file.loose_pages() {
-                let o = self.file.resolve(&Obj::Ref(crate::obj::Id { num: n, gen: 0 }));
+                let o = self
+                    .file
+                    .resolve(&Obj::Ref(crate::obj::Id { num: n, gen: 0 }));
                 if let Obj::Dict(d) = o {
                     self.add_page(Rc::clone(&d), Some(n), &d);
                 }
@@ -175,11 +181,17 @@ impl Document {
         let f = &self.file;
         let area = |k: &str| -> Option<[f32; 4]> {
             let b = norm(f.nums(&f.get(props, k)).try_into().ok()?);
-            (b[2] - b[0] >= 1.0 && b[3] - b[1] >= 1.0 && b.iter().all(|v| v.abs() < 1e6)).then_some(b)
+            (b[2] - b[0] >= 1.0 && b[3] - b[1] >= 1.0 && b.iter().all(|v| v.abs() < 1e6))
+                .then_some(b)
         };
         let media = area("MediaBox").unwrap_or([0.0, 0.0, 612.0, 792.0]);
         let mut b = area("CropBox").map_or(media, |c| {
-            [c[0].max(media[0]), c[1].max(media[1]), c[2].min(media[2]), c[3].min(media[3])]
+            [
+                c[0].max(media[0]),
+                c[1].max(media[1]),
+                c[2].min(media[2]),
+                c[3].min(media[3]),
+            ]
         });
         if b[2] - b[0] < 1.0 || b[3] - b[1] < 1.0 {
             b = media;
@@ -195,7 +207,11 @@ impl Document {
             num,
             area: b,
             rotate,
-            unit: if (0.1..=1000.0).contains(&unit) { unit } else { 1.0 },
+            unit: if (0.1..=1000.0).contains(&unit) {
+                unit
+            } else {
+                1.0
+            },
             resources,
         });
     }
@@ -235,8 +251,13 @@ impl Document {
 
     /// Largura e altura em pontos, com `extra` graus de rotação a mais.
     pub fn size(&self, i: usize, extra: i32) -> (f32, f32) {
-        let Some(p) = self.pages.get(i) else { return (0.0, 0.0) };
-        let (w, h) = ((p.area[2] - p.area[0]) * p.unit, (p.area[3] - p.area[1]) * p.unit);
+        let Some(p) = self.pages.get(i) else {
+            return (0.0, 0.0);
+        };
+        let (w, h) = (
+            (p.area[2] - p.area[0]) * p.unit,
+            (p.area[3] - p.area[1]) * p.unit,
+        );
         if (p.rotate + extra).rem_euclid(180) == 90 {
             (h, w)
         } else {
@@ -280,7 +301,13 @@ impl Document {
     }
 
     /// Desenha a página a `scale` px por ponto.
-    pub fn render(&self, i: usize, scale: f32, extra: i32, cancel: Option<&AtomicBool>) -> Option<Rendered> {
+    pub fn render(
+        &self,
+        i: usize,
+        scale: f32,
+        extra: i32,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Rendered> {
         let page = self.pages.get(i)?;
         let (w, h) = self.size(i, extra);
         // Páginas enormes: reduz a escala em vez de recusar.
@@ -288,7 +315,10 @@ impl Document {
             .min(MAX_SIDE / w.max(h))
             .min((MAX_AREA / (w * h)).sqrt())
             .max(0.001);
-        let (pw, ph) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
+        let (pw, ph) = (
+            (w * scale).round().max(1.0) as u32,
+            (h * scale).round().max(1.0) as u32,
+        );
         let mut cv = Context2D::new(pw, ph);
         cv.set_fill_style(Paint::Color(Color::WHITE));
         cv.fill_rect(0.0, 0.0, pw as f32, ph as f32);
@@ -314,7 +344,11 @@ impl Document {
             let ap = f.get(a, "AP");
             let n = ap.dict().map(|d| f.get(d, "N")).unwrap_or_default();
             let n = match &n {
-                Obj::Dict(states) => f.get(a, "AS").name().map(|s| f.get(states, s)).unwrap_or_default(),
+                Obj::Dict(states) => f
+                    .get(a, "AS")
+                    .name()
+                    .map(|s| f.get(states, s))
+                    .unwrap_or_default(),
                 o => o.clone(),
             };
             if let (Some(s), Ok(r)) = (n.stream(), f.nums(&f.get(a, "Rect")).try_into()) {
@@ -344,7 +378,9 @@ impl Document {
         if let Some(t) = self.texts.borrow().get(&key) {
             return Rc::clone(t);
         }
-        let Some(page) = self.pages.get(i) else { return Rc::default() };
+        let Some(page) = self.pages.get(i) else {
+            return Rc::default();
+        };
         let shared = Shared {
             file: &self.file,
             fonts: &*self.fonts,
@@ -353,7 +389,12 @@ impl Document {
             cancel: None,
             deadline: Some(Instant::now() + PAGE_TIME),
         };
-        let mut run = Interp::new(&shared, Context2D::new(1, 1), self.matrix(i, 1.0, extra), false);
+        let mut run = Interp::new(
+            &shared,
+            Context2D::new(1, 1),
+            self.matrix(i, 1.0, extra),
+            false,
+        );
         run.content(&self.contents(i), page.resources.clone());
         let t = Rc::new(lines::runs(&run.finish().1.unwrap_or_default()));
         let mut cache = self.texts.borrow_mut();
@@ -393,7 +434,9 @@ impl Document {
             if f.get(a, "Subtype").name() != Some("Link") {
                 return;
             }
-            let Ok(r) = <[f32; 4]>::try_from(f.nums(&f.get(a, "Rect"))) else { return };
+            let Ok(r) = <[f32; 4]>::try_from(f.nums(&f.get(a, "Rect"))) else {
+                return;
+            };
             let r = norm(r);
             let r = m.map_rect(&rush_gfx::Rect::new(r[0], r[1], r[2] - r[0], r[3] - r[1]));
             if let Some(dest) = self.action(a) {
@@ -435,7 +478,9 @@ impl Document {
             Obj::Array(a) => {
                 let page = match a.first()? {
                     Obj::Ref(i) => self.pages.iter().position(|p| p.num == Some(i.num))?,
-                    o => usize::try_from(o.int()?).ok().filter(|i| *i < self.pages.len())?,
+                    o => usize::try_from(o.int()?)
+                        .ok()
+                        .filter(|i| *i < self.pages.len())?,
                 };
                 let num = |i: usize| a.get(i).and_then(|o| f.resolve(o).f32());
                 let at = match a.get(1).map(|o| f.resolve(o)).as_ref().and_then(Obj::name) {
@@ -489,7 +534,14 @@ impl Document {
                     return Some(p[1].clone());
                 }
             }
-            todo.extend(f.get(d, "Kids").array().unwrap_or(&[]).iter().rev().cloned());
+            todo.extend(
+                f.get(d, "Kids")
+                    .array()
+                    .unwrap_or(&[])
+                    .iter()
+                    .rev()
+                    .cloned(),
+            );
         }
         None
     }
@@ -549,7 +601,14 @@ impl Document {
                     ranges.push((n.max(0) as usize, l));
                 }
             }
-            todo.extend(f.get(d, "Kids").array().unwrap_or(&[]).iter().rev().cloned());
+            todo.extend(
+                f.get(d, "Kids")
+                    .array()
+                    .unwrap_or(&[])
+                    .iter()
+                    .rev()
+                    .cloned(),
+            );
         }
         ranges.sort_by_key(|r| r.0);
         if ranges.is_empty() {
@@ -604,8 +663,19 @@ fn roman(mut n: usize) -> String {
         return n.to_string();
     }
     for (v, t) in [
-        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
-        (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
     ] {
         while n >= v {
             s.push_str(t);
@@ -617,5 +687,7 @@ fn roman(mut n: usize) -> String {
 
 fn letters(n: usize) -> String {
     let c = (b'a' + ((n - 1) % 26) as u8) as char;
-    std::iter::repeat(c).take(((n - 1) / 26 + 1).min(64)).collect()
+    std::iter::repeat(c)
+        .take(((n - 1) / 26 + 1).min(64))
+        .collect()
 }

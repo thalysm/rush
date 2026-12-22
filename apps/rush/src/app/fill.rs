@@ -468,10 +468,15 @@ impl App {
             return;
         };
         // O gesto foi num `<iframe>`, mesmo que por cima do campo.
-        let frame = self.tabs.active().content.as_ref().is_some_and(|c| match point {
-            Some(_) => c.frames.hovered(),
-            None => c.frames.focused(),
-        });
+        let frame = self
+            .tabs
+            .active()
+            .content
+            .as_ref()
+            .is_some_and(|c| match point {
+                Some(_) => c.frames.hovered(),
+                None => c.frames.focused(),
+            });
         if frame {
             self.x.fill.asked = None;
             return;

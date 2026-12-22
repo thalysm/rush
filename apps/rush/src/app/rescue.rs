@@ -58,7 +58,10 @@ impl App {
             (
                 Icon::History,
                 "O Rush fechou sem avisar",
-                vec![what, "O registro da falha fica só no seu computador.".into()],
+                vec![
+                    what,
+                    "O registro da falha fica só no seu computador.".into(),
+                ],
                 ("Restaurar", Act::Restore),
                 ("Agora não", Act::Dismiss),
             )
@@ -74,7 +77,14 @@ impl App {
         } else {
             Rect::new(c.right() - w - 16.0, c.y + 16.0, w, h)
         };
-        let b = |i: f32| Rect::new(r.right() - 16.0 - 104.0 - i * 112.0, r.bottom() - 46.0, 104.0, 32.0);
+        let b = |i: f32| {
+            Rect::new(
+                r.right() - 16.0 - 104.0 - i * 112.0,
+                r.bottom() - 46.0,
+                104.0,
+                32.0,
+            )
+        };
         Some(Card {
             r,
             icon,

@@ -306,7 +306,10 @@ pub fn decode(d: &[u8], transform: Option<bool>) -> Option<Jpeg> {
                 let mut which = Vec::new();
                 for i in 0..n {
                     let s = seg.get(1 + i * 2..3 + i * 2)?;
-                    let k = comps.iter().position(|c| c.id == s[0]).or((i < comps.len()).then_some(i))?;
+                    let k = comps
+                        .iter()
+                        .position(|c| c.id == s[0])
+                        .or((i < comps.len()).then_some(i))?;
                     comps[k].dc = (s[1] >> 4 & 3) as usize;
                     comps[k].ac = (s[1] & 3) as usize;
                     if !which.contains(&k) {
@@ -316,7 +319,11 @@ pub fn decode(d: &[u8], transform: Option<bool>) -> Option<Jpeg> {
                 let t = seg.get(1 + n * 2..4 + n * 2)?;
                 let sc = Scan {
                     ss: (t[0] as usize).min(63),
-                    se: if progressive { (t[1] as usize).min(63) } else { 63 },
+                    se: if progressive {
+                        (t[1] as usize).min(63)
+                    } else {
+                        63
+                    },
                     ah: (t[2] >> 4) as u32,
                     al: (t[2] & 15).min(13) as u32,
                     progressive,
@@ -324,7 +331,17 @@ pub fn decode(d: &[u8], transform: Option<bool>) -> Option<Jpeg> {
                 if which.is_empty() {
                     return None;
                 }
-                at = scan(d, next, &mut comps, &which, &sc, &dc, &ac, restart, (w, h, hmax, vmax));
+                at = scan(
+                    d,
+                    next,
+                    &mut comps,
+                    &which,
+                    &sc,
+                    &dc,
+                    &ac,
+                    restart,
+                    (w, h, hmax, vmax),
+                );
                 scanned = true;
                 continue;
             }
@@ -433,8 +450,18 @@ fn scan(
                 for u in 0..nh {
                     let i = ((y * nv + v) * c.bw + x * nh + u) * 64;
                     let (pred, cdc, cac) = (&mut c.pred, c.dc, c.ac);
-                    let Some(blk) = c.coef.get_mut(i..i + 64) else { continue };
-                    block(&mut b, blk, pred, sc, dc[cdc].as_ref(), ac[cac].as_ref(), &mut eobrun);
+                    let Some(blk) = c.coef.get_mut(i..i + 64) else {
+                        continue;
+                    };
+                    block(
+                        &mut b,
+                        blk,
+                        pred,
+                        sc,
+                        dc[cdc].as_ref(),
+                        ac[cac].as_ref(),
+                        &mut eobrun,
+                    );
                 }
             }
         }
@@ -657,7 +684,13 @@ fn upsample(
     let (cw, ch) = ((w * c.h).div_ceil(hmax), (h * c.v).div_ceil(vmax));
     let (halfx, halfy) = (c.h * 2 == hmax, c.v * 2 == vmax);
     // Vizinho de amostra `k` do lado da metade em que o pixel cai.
-    let near = |v: usize, odd: bool, n: usize| if odd { (v + 1).min(n - 1) } else { v.saturating_sub(1) };
+    let near = |v: usize, odd: bool, n: usize| {
+        if odd {
+            (v + 1).min(n - 1)
+        } else {
+            v.saturating_sub(1)
+        }
+    };
     for y in 0..h {
         let sy = (y * c.v / vmax).min(ch - 1);
         let ny = if halfy { near(sy, y & 1 == 1, ch) } else { sy };

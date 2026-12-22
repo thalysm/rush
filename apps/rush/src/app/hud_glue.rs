@@ -114,8 +114,8 @@ impl App {
             geom: &g,
             downloads: self.download_progress(),
         };
-        let maximized = self.fullscreen.is_some()
-            || self.win.as_ref().is_some_and(|w| w.window.is_maximized());
+        let maximized =
+            self.fullscreen.is_some() || self.win.as_ref().is_some_and(|w| w.window.is_maximized());
         self.ui_anim.set_window(self.top.open, maximized);
         self.ui_anim.sync(&input, now);
         // Som das abas (a HUD cria o estado das abas novas sem ele).

@@ -144,7 +144,9 @@ fn boxes<'a>(d: &'a [u8], b: &mut Boxes, depth: u32) -> Option<&'a [u8]> {
             }
             b"pclr" => {
                 let (ne, nc) = (r.n(2)?.min(1024), r.n(1)?);
-                let bits: Vec<usize> = (0..nc).map(|_| r.n(1).map(|b| (b & 127) + 1)).collect::<Option<_>>()?;
+                let bits: Vec<usize> = (0..nc)
+                    .map(|_| r.n(1).map(|b| (b & 127) + 1))
+                    .collect::<Option<_>>()?;
                 for _ in 0..ne {
                     let e: Option<Vec<u8>> = bits
                         .iter()
@@ -256,7 +258,10 @@ fn codestream(d: &[u8]) -> Option<Jpx> {
         let n = comps.len();
         // Parâmetros gerais ou os do ladrilho atual.
         let p = match cur {
-            Some((i, _)) => tiles.get_mut(i).and_then(|t| t.as_mut()).map(|t| &mut t.p)?,
+            Some((i, _)) => tiles
+                .get_mut(i)
+                .and_then(|t| t.as_mut())
+                .map(|t| &mut t.p)?,
             None => &mut main,
         };
         match m {
@@ -297,7 +302,9 @@ fn codestream(d: &[u8]) -> Option<Jpx> {
                     }
                     comps.push(c);
                 }
-                let nt = (s.x1 - s.tx).div_ceil(s.tw).checked_mul((s.y1 - s.ty).div_ceil(s.th))?;
+                let nt = (s.x1 - s.tx)
+                    .div_ceil(s.tw)
+                    .checked_mul((s.y1 - s.ty).div_ceil(s.th))?;
                 if nt > 65535 {
                     return None;
                 }
@@ -375,12 +382,23 @@ struct PlaneF {
     d: Vec<f32>,
 }
 
-fn store(planes: &[PlaneF], comps: &[CompInfo], a: [usize; 4], s: &Size, (w, n): (usize, usize), px: &mut [u8]) {
+fn store(
+    planes: &[PlaneF],
+    comps: &[CompInfo],
+    a: [usize; 4],
+    s: &Size,
+    (w, n): (usize, usize),
+    px: &mut [u8],
+) {
     for (c, (p, info)) in planes.iter().zip(comps).enumerate() {
         if p.w == 0 || p.h == 0 {
             continue;
         }
-        let off = if info.signed { 0.0 } else { (1u32 << (info.depth - 1)) as f32 };
+        let off = if info.signed {
+            0.0
+        } else {
+            (1u32 << (info.depth - 1)) as f32
+        };
         let k = 255.0 / ((1u64 << info.depth) - 1) as f32;
         let bias = if info.signed { 128.0 } else { 0.0 };
         for y in a[1]..a[3] {
@@ -558,7 +576,13 @@ fn tile(t: &Tile, comps: &[CompInfo], a: [usize; 4]) -> Option<Vec<PlaneF>> {
     Some(planes)
 }
 
-fn resolutions(cod: &Cod, q: &Qcd, c: &CompInfo, a: [usize; 4], budget: &mut usize) -> Option<Vec<Res>> {
+fn resolutions(
+    cod: &Cod,
+    q: &Qcd,
+    c: &CompInfo,
+    a: [usize; 4],
+    budget: &mut usize,
+) -> Option<Vec<Res>> {
     let tc = [
         a[0].div_ceil(c.dx),
         a[1].div_ceil(c.dy),
@@ -569,13 +593,25 @@ fn resolutions(cod: &Cod, q: &Qcd, c: &CompInfo, a: [usize; 4], budget: &mut usi
     let mut out = Vec::new();
     for r in 0..=nl {
         let sh = nl - r;
-        let up = |v: usize, s: usize| if s >= 63 { usize::from(v > 0) } else { v.div_ceil(1 << s) };
+        let up = |v: usize, s: usize| {
+            if s >= 63 {
+                usize::from(v > 0)
+            } else {
+                v.div_ceil(1 << s)
+            }
+        };
         let (x0, y0, x1, y1) = (up(tc[0], sh), up(tc[1], sh), up(tc[2], sh), up(tc[3], sh));
         let (ppx, ppy) = cod.precincts[r];
         if r > 0 && (ppx == 0 || ppy == 0) {
             return None;
         }
-        let count = |a: usize, b: usize, p: u32| if b > a { b.div_ceil(1 << p) - (a >> p) } else { 0 };
+        let count = |a: usize, b: usize, p: u32| {
+            if b > a {
+                b.div_ceil(1 << p) - (a >> p)
+            } else {
+                0
+            }
+        };
         let (pw, ph) = (count(x0, x1, ppx), count(y0, y1, ppy));
         let kinds: &[u8] = if r == 0 { &[0] } else { &[1, 2, 3] };
         // Na resolução r > 0 as sub-bandas têm metade do tamanho.
@@ -592,7 +628,12 @@ fn resolutions(cod: &Cod, q: &Qcd, c: &CompInfo, a: [usize; 4], budget: &mut usi
                 }
                 (v.saturating_sub(o << (nb - 1))).div_ceil(1 << nb)
             };
-            let (bx0, by0, bx1, by1) = (sub(tc[0], xo), sub(tc[1], yo), sub(tc[2], xo), sub(tc[3], yo));
+            let (bx0, by0, bx1, by1) = (
+                sub(tc[0], xo),
+                sub(tc[1], yo),
+                sub(tc[2], xo),
+                sub(tc[3], yo),
+            );
             let idx = if r == 0 { 0 } else { 3 * (r - 1) + k as usize };
             let (e, mant) = match q.style {
                 1 => {
@@ -626,7 +667,8 @@ fn resolutions(cod: &Cod, q: &Qcd, c: &CompInfo, a: [usize; 4], budget: &mut usi
                         *budget = budget.checked_sub(cw * ch)?;
                         for v in 0..ch {
                             for u in 0..cw {
-                                let (cx, cy) = (((ax0 >> cbw) + u) << cbw, ((ay0 >> cbh) + v) << cbh);
+                                let (cx, cy) =
+                                    (((ax0 >> cbw) + u) << cbw, ((ay0 >> cbh) + v) << cbh);
                                 blocks.push(Block {
                                     x0: cx.max(ax0),
                                     y0: cy.max(ay0),
@@ -685,7 +727,11 @@ fn packets(t: &Tile, comps: &[CompInfo], res: &mut [Vec<Res>], a: [usize; 4]) {
     let count = |res: &[Vec<Res>], c: usize, r: usize| res[c].get(r).map_or(0, |r| r.pw * r.ph);
     match p.progression {
         0 | 1 => {
-            let (x, y) = if p.progression == 0 { (p.layers, maxr) } else { (maxr, p.layers) };
+            let (x, y) = if p.progression == 0 {
+                (p.layers, maxr)
+            } else {
+                (maxr, p.layers)
+            };
             for i in 0..x {
                 for j in 0..y {
                     let (l, r) = if p.progression == 0 { (i, j) } else { (j, i) };
@@ -709,7 +755,10 @@ fn packets(t: &Tile, comps: &[CompInfo], res: &mut [Vec<Res>], a: [usize; 4]) {
                     for k in 0..q.pw * q.ph {
                         let px = ((q.x0 >> q.ppx) + k % q.pw) << q.ppx;
                         let py = ((q.y0 >> q.ppy) + k / q.pw) << q.ppy;
-                        let up = |v: usize, d: usize| v.checked_shl(sh as u32).map_or(usize::MAX, |v| v.saturating_mul(d));
+                        let up = |v: usize, d: usize| {
+                            v.checked_shl(sh as u32)
+                                .map_or(usize::MAX, |v| v.saturating_mul(d))
+                        };
                         let x = if k % q.pw == 0 { a[0] } else { up(px, comp.dx) };
                         let y = if k / q.pw == 0 { a[1] } else { up(py, comp.dy) };
                         order.push(match p.progression {
@@ -732,7 +781,14 @@ fn packets(t: &Tile, comps: &[CompInfo], res: &mut [Vec<Res>], a: [usize; 4]) {
     }
 }
 
-fn packet(t: &Tile, res: &mut Res, k: usize, layer: usize, cod: &Cod, at: &mut usize) -> Option<()> {
+fn packet(
+    t: &Tile,
+    res: &mut Res,
+    k: usize,
+    layer: usize,
+    cod: &Cod,
+    at: &mut usize,
+) -> Option<()> {
     let d = &t.data[..];
     if *at >= d.len() {
         return None;
@@ -885,7 +941,14 @@ fn synth(res: &[Res], cod: &Cod, data: &[u8]) -> Option<PlaneF> {
     Some(cur)
 }
 
-fn block_band(b: &Band, cod: &Cod, data: &[u8], out: &mut [f32], w: usize, place: impl Fn(usize, usize) -> (usize, usize)) {
+fn block_band(
+    b: &Band,
+    cod: &Cod,
+    data: &[u8],
+    out: &mut [f32],
+    w: usize,
+    place: impl Fn(usize, usize) -> (usize, usize),
+) {
     for p in &b.precincts {
         for k in &p.blocks {
             if k.parts.is_empty() || k.zero >= b.mb.max(1) {
@@ -916,7 +979,15 @@ fn block_band(b: &Band, cod: &Cod, data: &[u8], out: &mut [f32], w: usize, place
 }
 
 /// Decodifica um bloco: valor com sinal e metade do passo que faltou.
-fn tier1(k: &Block, w: usize, h: usize, kind: u8, planes: u32, cod: &Cod, data: &[u8]) -> Vec<(i32, f32)> {
+fn tier1(
+    k: &Block,
+    w: usize,
+    h: usize,
+    kind: u8,
+    planes: u32,
+    cod: &Cod,
+    data: &[u8],
+) -> Vec<(i32, f32)> {
     let mut d: Vec<u8> = Vec::new();
     // Com um só segmento os pedaços das camadas formam um fluxo contínuo;
     // com vários, cada um reinicia o decodificador.
@@ -1012,8 +1083,16 @@ fn tier1(k: &Block, w: usize, h: usize, kind: u8, planes: u32, cod: &Cod, data: 
     }
     // Planos que não chegaram: reconstrói no meio do intervalo.
     let last = if kind_pass == 0 { bp + 1 } else { bp };
-    let half = if last > 0 { (1u32 << (last - 1)) as f32 } else { 0.0 };
-    let half = if cod.reversible && last <= 0 { 0.0 } else { half.max(if cod.reversible { 0.0 } else { 0.5 }) };
+    let half = if last > 0 {
+        (1u32 << (last - 1)) as f32
+    } else {
+        0.0
+    };
+    let half = if cod.reversible && last <= 0 {
+        0.0
+    } else {
+        half.max(if cod.reversible { 0.0 } else { 0.5 })
+    };
     (0..w * h)
         .map(|i| {
             let f = s.flags[(i / w + 1) * s.stride + i % w + 1];
@@ -1118,7 +1197,11 @@ impl Coder {
             }
         };
         let s = self.stride;
-        let below = if self.causal && y % 4 == 3 { 0 } else { c(i + s) };
+        let below = if self.causal && y % 4 == 3 {
+            0
+        } else {
+            c(i + s)
+        };
         let h = (c(i - 1) + c(i + 1)).clamp(-1, 1);
         let v = (c(i - s) + below).clamp(-1, 1);
         let (cx, x) = match (h, v) {
@@ -1141,7 +1224,9 @@ impl Coder {
 
     fn stripes(&self) -> impl Iterator<Item = (usize, usize)> {
         let (w, h) = (self.w, self.h);
-        (0..h).step_by(4).flat_map(move |y0| (0..w).map(move |x| (x, y0)))
+        (0..h)
+            .step_by(4)
+            .flat_map(move |y0| (0..w).map(move |x| (x, y0)))
     }
 
     fn significance(&mut self, src: &mut Src, bp: u32) {
@@ -1192,7 +1277,8 @@ impl Coder {
             let mut y = y0;
             let idx = |y: usize| (y + 1) * self.stride + x + 1;
             let whole = y0 + 4 <= self.h
-                && (y0..y0 + 4).all(|y| self.flags[idx(y)] & (SIG | VISIT) == 0 && self.label(idx(y), y) == 0);
+                && (y0..y0 + 4)
+                    .all(|y| self.flags[idx(y)] & (SIG | VISIT) == 0 && self.label(idx(y), y) == 0);
             let mut hit = false;
             if whole {
                 if src.bit(&mut self.cx[17]) == 0 {
@@ -1291,7 +1377,11 @@ fn lift(l: &mut [f32], n: usize, p: usize, reversible: bool) {
     };
     if reversible {
         // Pares de 5-1 a 5+n; ímpares de 5 a 5+n-1.
-        step(even - 2 + 2 * usize::from(p == 1 && even - 2 < 1), 5 + n + 1, &|v, a, b| v - ((a + b + 2.0) / 4.0).floor());
+        step(
+            even - 2 + 2 * usize::from(p == 1 && even - 2 < 1),
+            5 + n + 1,
+            &|v, a, b| v - ((a + b + 2.0) / 4.0).floor(),
+        );
         step(even - 1, 5 + n, &|v, a, b| v + ((a + b) / 2.0).floor());
         return;
     }

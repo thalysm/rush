@@ -93,7 +93,11 @@ impl Func {
             });
         }
         if let Some(a) = o.array() {
-            let v: Option<Vec<Func>> = a.iter().take(32).map(|o| Func::at(f, o, depth + 1)).collect();
+            let v: Option<Vec<Func>> = a
+                .iter()
+                .take(32)
+                .map(|o| Func::at(f, o, depth + 1))
+                .collect();
             return Some(Func {
                 domain: Vec::new(),
                 range: Vec::new(),
@@ -107,13 +111,19 @@ impl Func {
         let kind = match f.get(d, "FunctionType").int()? {
             0 => {
                 let s = o.stream()?;
-                let size: Vec<usize> = nums("Size").iter().map(|v| (*v as usize).clamp(1, 1 << 16)).collect();
+                let size: Vec<usize> = nums("Size")
+                    .iter()
+                    .map(|v| (*v as usize).clamp(1, 1 << 16))
+                    .collect();
                 let (m, n) = (domain.len(), range.len());
                 if m == 0 || n == 0 || size.len() != m || m > 8 || n > 32 {
                     return None;
                 }
                 let bits = f.get(d, "BitsPerSample").int()?.clamp(1, 32) as usize;
-                let total = size.iter().try_fold(n, |a, b| a.checked_mul(*b)).filter(|t| *t <= 1 << 24)?;
+                let total = size
+                    .iter()
+                    .try_fold(n, |a, b| a.checked_mul(*b))
+                    .filter(|t| *t <= 1 << 24)?;
                 let data = f.decode(s)?;
                 let max = ((1u64 << bits) - 1) as f32;
                 let samples = (0..total)
@@ -153,8 +163,12 @@ impl Func {
             }
             3 => {
                 let fs = f.get(d, "Functions");
-                let funcs: Option<Vec<Func>> =
-                    fs.array()?.iter().take(1024).map(|o| Func::at(f, o, depth + 1)).collect();
+                let funcs: Option<Vec<Func>> = fs
+                    .array()?
+                    .iter()
+                    .take(1024)
+                    .map(|o| Func::at(f, o, depth + 1))
+                    .collect();
                 let funcs = funcs?;
                 let bounds = nums("Bounds");
                 let mut encode = pairs(&nums("Encode"));
@@ -179,7 +193,11 @@ impl Func {
             }
             _ => return None,
         };
-        Some(Func { domain, range, kind })
+        Some(Func {
+            domain,
+            range,
+            kind,
+        })
     }
 
     pub fn eval(&self, x: &[f32]) -> Vec<f32> {
@@ -190,7 +208,10 @@ impl Func {
             .collect();
         let mut out = match &self.kind {
             Kind::Identity => x,
-            Kind::Many(fs) => fs.iter().map(|f| f.eval(&x).first().copied().unwrap_or(0.0)).collect(),
+            Kind::Many(fs) => fs
+                .iter()
+                .map(|f| f.eval(&x).first().copied().unwrap_or(0.0))
+                .collect(),
             Kind::Exp { c0, c1, n } => {
                 let t = x.first().copied().unwrap_or(0.0);
                 let k = if *n == 1.0 { t } else { t.max(0.0).powf(*n) };
@@ -208,9 +229,21 @@ impl Func {
                 encode,
             } => {
                 let t = x.first().copied().unwrap_or(0.0);
-                let i = bounds.iter().take(funcs.len() - 1).take_while(|b| t >= **b).count();
-                let lo = if i == 0 { self.domain[0][0] } else { bounds[i - 1] };
-                let hi = if i + 1 == funcs.len() { self.domain[0][1] } else { bounds[i] };
+                let i = bounds
+                    .iter()
+                    .take(funcs.len() - 1)
+                    .take_while(|b| t >= **b)
+                    .count();
+                let lo = if i == 0 {
+                    self.domain[0][0]
+                } else {
+                    bounds[i - 1]
+                };
+                let hi = if i + 1 == funcs.len() {
+                    self.domain[0][1]
+                } else {
+                    bounds[i]
+                };
                 funcs[i].eval(&[lerp(t, [lo, hi], encode[i])])
             }
             Kind::Sampled {
@@ -225,7 +258,10 @@ impl Func {
                 let mut fr = [0f32; 8];
                 for i in 0..m {
                     let v = x.get(i).copied().unwrap_or(0.0);
-                    let e = clamp(lerp(v, self.domain[i], encode[i]), [0.0, (size[i] - 1) as f32]);
+                    let e = clamp(
+                        lerp(v, self.domain[i], encode[i]),
+                        [0.0, (size[i] - 1) as f32],
+                    );
                     lo[i] = (e as usize).min(size[i].saturating_sub(2));
                     fr[i] = e - lo[i] as f32;
                 }
@@ -405,7 +441,11 @@ fn word(w: &str, s: &mut Vec<f32>) -> Option<()> {
                 "xor" => (a as i32 ^ b as i32) as f32,
                 "bitshift" => {
                     let (a, b) = (a as i32, (b as i32).clamp(-31, 31));
-                    (if b >= 0 { a.wrapping_shl(b as u32) } else { a >> -b }) as f32
+                    (if b >= 0 {
+                        a.wrapping_shl(b as u32)
+                    } else {
+                        a >> -b
+                    }) as f32
                 }
                 _ => return None,
             }
@@ -431,7 +471,10 @@ mod tests {
     #[test]
     fn postscript_calculator() {
         assert_eq!(calc("{ 2 copy add 3 1 roll sub }", &[5.0, 3.0]), [8.0, 2.0]);
-        assert_eq!(calc("{ dup 0.5 gt { pop 1 } { 2 mul } ifelse }", &[0.25]), [0.5]);
+        assert_eq!(
+            calc("{ dup 0.5 gt { pop 1 } { 2 mul } ifelse }", &[0.25]),
+            [0.5]
+        );
         assert_eq!(calc("{ dup 0.5 gt { pop 1 } if }", &[0.75]), [1.0]);
         assert_eq!(calc("{ 1 index exch }", &[1.0, 2.0]), [1.0, 1.0, 2.0]);
         assert_eq!(calc("{ pop pop pop }", &[1.0]), Vec::<f32>::new());

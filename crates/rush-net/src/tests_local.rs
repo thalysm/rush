@@ -1051,7 +1051,10 @@ fn isolated_third_parties_and_clean_redirects() {
             b"ok",
         )),
         "/click" => {
-            let port = s.get("host").and_then(|h| h.rsplit(':').next()).unwrap_or("");
+            let port = s
+                .get("host")
+                .and_then(|h| h.rsplit(':').next())
+                .unwrap_or("");
             let to = format!("http://localhost:{port}/page?id=7&utm_source=x&fbclid=y");
             Act::Reply(reply(302, &[("location", &to)], b""))
         }
@@ -1193,9 +1196,19 @@ fn names_resolve_over_https_and_fall_back() {
         if ty == 1 {
             r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
         }
-        Act::Reply(reply(200, &[("content-type", "application/dns-message")], &r))
+        Act::Reply(reply(
+            200,
+            &[("content-type", "application/dns-message")],
+            &r,
+        ))
     });
-    let port = srv.url("/").trim_end_matches('/').rsplit(':').next().unwrap().to_string();
+    let port = srv
+        .url("/")
+        .trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .to_string();
     let net = loader(false);
     let doh = |strict| crate::NetPrefs {
         doh: Some(crate::Doh {

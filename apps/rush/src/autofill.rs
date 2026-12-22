@@ -97,9 +97,10 @@ pub fn address_values(a: &Address, group: &[FieldKind]) -> Vec<(FieldKind, Strin
             FieldKind::Email => one(a.email.clone()),
             FieldKind::Name => one(a.name.clone()),
             FieldKind::GivenName => one(words.first().copied().unwrap_or("").into()),
-            FieldKind::AdditionalName => {
-                one(words.get(1..words.len().max(2) - 1).unwrap_or(&[]).join(" "))
-            }
+            FieldKind::AdditionalName => one(words
+                .get(1..words.len().max(2) - 1)
+                .unwrap_or(&[])
+                .join(" ")),
             FieldKind::FamilyName => {
                 let from = if has(FieldKind::AdditionalName) {
                     words.len().max(2) - 1
@@ -154,9 +155,7 @@ pub fn address_values(a: &Address, group: &[FieldKind]) -> Vec<(FieldKind, Strin
                     Some((c, p, e)) => vec![p.to_string(), e.to_string(), c.to_string()],
                 }
             }
-            FieldKind::Username | FieldKind::CurrentPassword | FieldKind::NewPassword => {
-                Vec::new()
-            }
+            FieldKind::Username | FieldKind::CurrentPassword | FieldKind::NewPassword => Vec::new(),
         };
         let mut seen: Vec<String> = Vec::new();
         for v in values {
@@ -178,10 +177,9 @@ fn label(k: FieldKind) -> &'static str {
         | FieldKind::AdditionalName
         | FieldKind::FamilyName => "nome",
         FieldKind::Organization => "empresa",
-        FieldKind::Tel
-        | FieldKind::TelNational
-        | FieldKind::TelAreaCode
-        | FieldKind::TelLocal => "telefone",
+        FieldKind::Tel | FieldKind::TelNational | FieldKind::TelAreaCode | FieldKind::TelLocal => {
+            "telefone"
+        }
         FieldKind::StreetAddress
         | FieldKind::Line1
         | FieldKind::Line2
@@ -247,7 +245,10 @@ mod tests {
     #[test]
     fn each_field_gets_its_part() {
         assert_eq!(get(&[GivenName, FamilyName], GivenName), ["Ana"]);
-        assert_eq!(get(&[GivenName, FamilyName], FamilyName), ["Maria de Souza"]);
+        assert_eq!(
+            get(&[GivenName, FamilyName], FamilyName),
+            ["Maria de Souza"]
+        );
         let three = [GivenName, AdditionalName, FamilyName];
         assert_eq!(get(&three, AdditionalName), ["Maria de"]);
         assert_eq!(get(&three, FamilyName), ["Souza"]);

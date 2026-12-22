@@ -15,7 +15,12 @@ fn tables() -> &'static HashMap<&'static str, Vec<&'static str>> {
             .lines()
             .filter_map(|l| {
                 let (k, r) = l.split_once(' ')?;
-                Some((k, r.split(' ').map(|n| if n == "-" { "" } else { n }).collect()))
+                Some((
+                    k,
+                    r.split(' ')
+                        .map(|n| if n == "-" { "" } else { n })
+                        .collect(),
+                ))
             })
             .collect()
     })
@@ -73,7 +78,11 @@ pub fn by_name(n: &str) -> Option<&'static Names> {
 /// Larguras de Symbol e ZapfDingbats (as outras 12 fontes padrão têm
 /// substitutas com as mesmas medidas).
 pub fn width(font: &str, glyph: &str) -> Option<f32> {
-    let k = if font == "Symbol" { "w_symbol" } else { "w_zapf" };
+    let k = if font == "Symbol" {
+        "w_symbol"
+    } else {
+        "w_zapf"
+    };
     table(k)
         .iter()
         .find_map(|e| e.strip_prefix(glyph)?.strip_prefix('=')?.parse().ok())
@@ -122,7 +131,10 @@ pub fn unicode(name: &str) -> Option<String> {
             }
         }
     }
-    base.strip_prefix('u').filter(|h| h.len() <= 6).and_then(hex).map(String::from)
+    base.strip_prefix('u')
+        .filter(|h| h.len() <= 6)
+        .and_then(hex)
+        .map(String::from)
 }
 
 #[cfg(test)]

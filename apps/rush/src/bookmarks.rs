@@ -655,9 +655,7 @@ fn merge_node(
                 } else {
                     title
                 };
-                let old = kids
-                    .iter()
-                    .position(|k| k.is_folder() && k.title == title);
+                let old = kids.iter().position(|k| k.is_folder() && k.title == title);
                 let i = match old {
                     Some(i) => i,
                     None if !worth(&children, seen) => {
@@ -960,7 +958,9 @@ pub fn store() -> &'static Mutex<Bookmarks> {
         if crate::profile::is_private() {
             // Os do perfil, só para ler: sem caminho, nada é gravado.
             let dir = crate::profile::real_dir();
-            let has = dir.as_ref().is_some_and(|d| d.join("bookmarks.json").is_file());
+            let has = dir
+                .as_ref()
+                .is_some_and(|d| d.join("bookmarks.json").is_file());
             let mut b = Bookmarks::load(dir.as_deref().filter(|_| has));
             b.path = None;
             return Mutex::new(b);

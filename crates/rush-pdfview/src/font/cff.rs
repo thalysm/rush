@@ -126,7 +126,9 @@ fn dict(d: &[u8]) -> Top {
 
 fn matrix(t: &Top) -> Option<Affine> {
     let m: Vec<f32> = t.get(&1207)?.iter().map(|v| *v as f32).collect();
-    let [a, b, c, d, e, f] = m[..] else { return None };
+    let [a, b, c, d, e, f] = m[..] else {
+        return None;
+    };
     (a * d - b * c != 0.0).then(|| Affine::new(a, b, c, d, e, f))
 }
 
@@ -141,7 +143,11 @@ impl Cff {
         let (strings, at) = index(d, at)?;
         let (global, _) = index(d, at)?;
         let top = dict(&d[tops.first()?.clone()]);
-        let int = |t: &Top, k: u16, i: usize| t.get(&k).and_then(|v| v.get(i)).map(|v| v.max(0.0) as usize);
+        let int = |t: &Top, k: u16, i: usize| {
+            t.get(&k)
+                .and_then(|v| v.get(i))
+                .map(|v| v.max(0.0) as usize)
+        };
         let (glyphs, _) = index(d, int(&top, 17, 0)?)?;
         let n = glyphs.len();
         if n == 0 {
@@ -194,7 +200,13 @@ impl Cff {
             data: Vec::new(),
         };
         if cid {
-            f.cids = f.charset.iter().enumerate().rev().map(|(g, c)| (*c, g as u16)).collect();
+            f.cids = f
+                .charset
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(g, c)| (*c, g as u16))
+                .collect();
         } else {
             let at = int(&top, 16, 0).unwrap_or(0);
             if at > 1 {
@@ -203,7 +215,10 @@ impl Cff {
                 f.std_encoding = true;
             }
             f.data = data;
-            f.names = (0..n).rev().filter_map(|g| Some((f.name(g as u16)?, g as u16))).collect();
+            f.names = (0..n)
+                .rev()
+                .filter_map(|g| Some((f.name(g as u16)?, g as u16)))
+                .collect();
             return Some(f);
         }
         f.data = data;

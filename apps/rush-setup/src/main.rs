@@ -135,11 +135,11 @@ fn setup(a: &Args, files: Vec<payload::File>, stub: Vec<u8>) -> Result<(), Strin
             .join("Rush"),
     };
     let (start_menu, desktop) = match &a.shortcuts {
-        Some(d) => (Some(d.join("Menu Iniciar")), Some(d.join("Área de trabalho"))),
-        None => (
-            known_folder(&START_MENU_PROGRAMS),
-            known_folder(&DESKTOP),
+        Some(d) => (
+            Some(d.join("Menu Iniciar")),
+            Some(d.join("Área de trabalho")),
         ),
+        None => (known_folder(&START_MENU_PROGRAMS), known_folder(&DESKTOP)),
     };
     let mut to = Places {
         dir,
@@ -170,7 +170,11 @@ fn screens(
         to.dir.display()
     );
     let page = Page {
-        title: if update { "Atualizar o Rush" } else { "Instalar o Rush" },
+        title: if update {
+            "Atualizar o Rush"
+        } else {
+            "Instalar o Rush"
+        },
         text: &place,
         buttons: &[if update {
             "Atualizar"

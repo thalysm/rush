@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::core::{implement, IUnknown, Interface, Ref, BSTR, BOOL, HRESULT};
+use windows::core::{implement, IUnknown, Interface, Ref, BOOL, BSTR, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, CompareObjectHandles, HANDLE, RECT};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::*;
@@ -94,7 +94,8 @@ impl SurfaceHandle {
     fn same_object(&self, other: &SurfaceHandle) -> bool {
         // SAFETY: os dois handles são nossos e estão abertos.
         unsafe {
-            CompareObjectHandles(HANDLE(self.raw() as *mut _), HANDLE(other.raw() as *mut _)).as_bool()
+            CompareObjectHandles(HANDLE(self.raw() as *mut _), HANDLE(other.raw() as *mut _))
+                .as_bool()
         }
     }
 
@@ -122,7 +123,10 @@ pub enum PlayerEvent {
     /// `"waiting"`, `"seeked"`, `"ended"`, `"loadedmetadata"`...).
     Media(&'static str),
     /// `error` do elemento: código do `MediaError` (1..4) e o `HRESULT`.
-    Error { code: u16, hresult: u32 },
+    Error {
+        code: u16,
+        hresult: u32,
+    },
     /// `encrypted`: dado de inicialização achado no conteúdo.
     Encrypted {
         init_data_type: String,
@@ -131,7 +135,10 @@ pub enum PlayerEvent {
     /// `waitingforkey`.
     WaitingForKey,
     /// Tamanho natural do vídeo mudou (`resize`).
-    VideoSize { width: u32, height: u32 },
+    VideoSize {
+        width: u32,
+        height: u32,
+    },
     /// Nova superfície do swap chain para a sobreposição.
     Surface(SurfaceHandle),
 }
@@ -914,8 +921,12 @@ impl Worker {
         }
         .into();
         // SAFETY: o buffer guarda a sua referência do notificador.
-        let sb = unsafe { self.engine.mse.AddSourceBuffer(&mime_b, &notify) }
-            .map_err(|e| format!("InvalidStateError: AddSourceBuffer: 0x{:08X}", e.code().0 as u32))?;
+        let sb = unsafe { self.engine.mse.AddSourceBuffer(&mime_b, &notify) }.map_err(|e| {
+            format!(
+                "InvalidStateError: AddSourceBuffer: 0x{:08X}",
+                e.code().0 as u32
+            )
+        })?;
         self.buffers.push(Buffer {
             id,
             sb,
@@ -1064,12 +1075,19 @@ impl Worker {
         if !has_video || w == 0 || h == 0 {
             return;
         }
-        let changed = self.state.lock().map(|s| s.video_size != (w, h)).unwrap_or(false);
+        let changed = self
+            .state
+            .lock()
+            .map(|s| s.video_size != (w, h))
+            .unwrap_or(false);
         if changed {
             if let Ok(mut s) = self.state.lock() {
                 s.video_size = (w, h);
             }
-            self.emit(PlayerEvent::VideoSize { width: w, height: h });
+            self.emit(PlayerEvent::VideoSize {
+                width: w,
+                height: h,
+            });
             self.emit(PlayerEvent::Media("resize"));
         }
         self.apply_output_size();
@@ -1095,7 +1113,13 @@ impl Worker {
             rgbAlpha: 255,
         };
         // SAFETY: retângulos locais válidos durante a chamada.
-        if unsafe { self.engine.ex.UpdateVideoStream(None, Some(&dst), Some(&black)) }.is_ok() {
+        if unsafe {
+            self.engine
+                .ex
+                .UpdateVideoStream(None, Some(&dst), Some(&black))
+        }
+        .is_ok()
+        {
             if let Ok(mut s) = self.state.lock() {
                 s.output_size = (w, h);
             }
@@ -1114,7 +1138,11 @@ impl Worker {
             return;
         }
         let fresh = SurfaceHandle::adopt(h);
-        if self.surface.as_ref().is_some_and(|cur| cur.same_object(&fresh)) {
+        if self
+            .surface
+            .as_ref()
+            .is_some_and(|cur| cur.same_object(&fresh))
+        {
             return;
         }
         self.surface = Some(fresh.clone());
@@ -1211,7 +1239,11 @@ fn stats(ex: &IMFMediaEngineEx) -> (u64, u64) {
         // SAFETY: consulta sobre o motor vivo; o PROPVARIANT é solto no Drop.
         unsafe { ex.GetStatistics(id) }
             .ok()
-            .and_then(|v| u64::try_from(&v).ok().or_else(|| u32::try_from(&v).ok().map(u64::from)))
+            .and_then(|v| {
+                u64::try_from(&v)
+                    .ok()
+                    .or_else(|| u32::try_from(&v).ok().map(u64::from))
+            })
             .unwrap_or(0)
     };
     (

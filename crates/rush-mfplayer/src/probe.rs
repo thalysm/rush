@@ -19,7 +19,9 @@
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Media::MediaFoundation::*;
 
-use crate::cdm::{request_access, CdmConfig, MediaCapability, Robustness, PLAYREADY, PLAYREADY_HARDWARE};
+use crate::cdm::{
+    request_access, CdmConfig, MediaCapability, Robustness, PLAYREADY, PLAYREADY_HARDWARE,
+};
 use crate::com::ensure_com;
 
 /// Codecs sondados: (nome curto, tipo com codecs, é vídeo).
@@ -69,7 +71,10 @@ pub struct ProbeReport {
 impl ProbeReport {
     /// A melhor robustez para H.264 (a que importa na maioria dos serviços).
     pub fn best_avc(&self) -> Option<Robustness> {
-        self.codecs.iter().find(|c| c.codec == "avc1").and_then(|c| c.best())
+        self.codecs
+            .iter()
+            .find(|c| c.codec == "avc1")
+            .and_then(|c| c.best())
     }
 
     /// Algum codec com PlayReady.
@@ -132,7 +137,12 @@ pub fn probe() -> ProbeReport {
             codec,
             content_type,
             video,
-            sl3000: accepts(PLAYREADY_HARDWARE, content_type, video, Robustness::Hardware3000),
+            sl3000: accepts(
+                PLAYREADY_HARDWARE,
+                content_type,
+                video,
+                Robustness::Hardware3000,
+            ),
             sl2000: accepts(PLAYREADY, content_type, video, Robustness::Software2000),
             mse: crate::player::mse_type_supported(content_type),
         })

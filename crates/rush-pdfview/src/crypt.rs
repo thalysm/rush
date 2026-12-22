@@ -56,12 +56,7 @@ struct Params<'a> {
 impl Crypt {
     /// Lê `/Encrypt` (com as referências já resolvidas) e confere a senha
     /// (vazia primeiro).
-    pub fn open(
-        c: &dyn Crypto,
-        enc: &Dict,
-        id: &[u8],
-        password: &[u8],
-    ) -> Result<Crypt, Failure> {
+    pub fn open(c: &dyn Crypto, enc: &Dict, id: &[u8], password: &[u8]) -> Result<Crypt, Failure> {
         if enc.name("Filter").is_some_and(|f| f != "Standard") {
             return Err(Failure::Unsupported);
         }
@@ -75,7 +70,10 @@ impl Crypt {
             // Alguns arquivos gravam /P sem sinal.
             p: enc.int("P").unwrap_or(0) as i32,
             id,
-            metadata: enc.get("EncryptMetadata").and_then(Obj::bool).unwrap_or(true),
+            metadata: enc
+                .get("EncryptMetadata")
+                .and_then(Obj::bool)
+                .unwrap_or(true),
         };
         let (mut strings, mut streams) = (Method::Rc4, Method::Rc4);
         match v {
@@ -240,12 +238,7 @@ fn key_old(c: &dyn Crypto, p: &Params, password: &[u8]) -> Result<Vec<u8>, Failu
 }
 
 /// Revisões 5 e 6 (AES-256).
-fn key_r6(
-    c: &dyn Crypto,
-    p: &Params,
-    enc: &Dict,
-    password: &[u8],
-) -> Result<Vec<u8>, Failure> {
+fn key_r6(c: &dyn Crypto, p: &Params, enc: &Dict, password: &[u8]) -> Result<Vec<u8>, Failure> {
     use Failure::Unsupported;
     let get = |k: &str| enc.get(k).and_then(Obj::str).unwrap_or(&[]);
     let (oe, ue) = (get("OE"), get("UE"));

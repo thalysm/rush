@@ -43,7 +43,9 @@ fn keys_of(doc: &Document, n: NodeId, out: &mut impl FnMut(u32)) {
 }
 
 fn args(keys: &[u32]) -> PVal {
-    PVal::list([PVal::Bytes(keys.iter().flat_map(|k| k.to_le_bytes()).collect())])
+    PVal::list([PVal::Bytes(
+        keys.iter().flat_map(|k| k.to_le_bytes()).collect(),
+    )])
 }
 
 fn parse(css: &str) -> Stylesheet {

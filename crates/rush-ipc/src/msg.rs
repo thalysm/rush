@@ -7,8 +7,8 @@
 //! o processo na primeira mensagem inválida.
 
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
-use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::fill::{FillCmd, FillEvent};
+use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 

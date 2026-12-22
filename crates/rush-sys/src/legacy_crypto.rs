@@ -73,7 +73,17 @@ mod imp {
         let mut out = vec![0u8; len];
         // SAFETY: `alg` é uma pseudo-alça da CNG; entrada e saída são buffers
         // vivos com os tamanhos informados; sem segredo (HMAC).
-        let st = unsafe { BCryptHash(alg, null(), 0, data.as_ptr(), n, out.as_mut_ptr(), len as u32) };
+        let st = unsafe {
+            BCryptHash(
+                alg,
+                null(),
+                0,
+                data.as_ptr(),
+                n,
+                out.as_mut_ptr(),
+                len as u32,
+            )
+        };
         (st >= 0).then_some(out)
     }
 
@@ -96,19 +106,44 @@ mod imp {
         // SAFETY: pseudo-alça da CNG; a chave vive durante a chamada; `h`
         // recebe a alça nova.
         let st = unsafe {
-            BCryptGenerateSymmetricKey(alg, &mut h, null_mut(), 0, key.as_ptr(), key.len() as u32, 0)
+            BCryptGenerateSymmetricKey(
+                alg,
+                &mut h,
+                null_mut(),
+                0,
+                key.as_ptr(),
+                key.len() as u32,
+                0,
+            )
         };
         if st < 0 || h.is_null() {
             return None;
         }
         let mut out = vec![0u8; data.len()];
         let mut done = 0u32;
-        let (ivp, ivn) = iv.as_mut().map_or((null_mut(), 0), |v| (v.as_mut_ptr(), 16));
-        let f = if encrypt { BCryptEncrypt } else { BCryptDecrypt };
+        let (ivp, ivn) = iv
+            .as_mut()
+            .map_or((null_mut(), 0), |v| (v.as_mut_ptr(), 16));
+        let f = if encrypt {
+            BCryptEncrypt
+        } else {
+            BCryptDecrypt
+        };
         // SAFETY: buffers distintos de `n` bytes e IV de 16 bytes (ou nenhum),
         // vivos durante a chamada; sem enchimento. A alça é solta uma vez.
         let st = unsafe {
-            let st = f(h, data.as_ptr(), n, null(), ivp, ivn, out.as_mut_ptr(), n, &mut done, 0);
+            let st = f(
+                h,
+                data.as_ptr(),
+                n,
+                null(),
+                ivp,
+                ivn,
+                out.as_mut_ptr(),
+                n,
+                &mut done,
+                0,
+            );
             BCryptDestroyKey(h);
             st
         };
@@ -171,12 +206,18 @@ mod tests {
 
     #[test]
     fn known_vectors() {
-        assert_eq!(hex(&md5(b"abc").unwrap()), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            hex(&md5(b"abc").unwrap()),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
         assert!(hex(&sha2(256, b"abc").unwrap()).starts_with("ba7816bf8f01cfea"));
         assert_eq!(sha2(384, b"").unwrap().len(), 48);
         assert_eq!(sha2(512, b"").unwrap().len(), 64);
         assert_eq!(sha2(1, b""), None);
-        assert_eq!(hex(&rc4(b"Key", b"Plaintext").unwrap()), "bbf316e8d940af0ad3");
+        assert_eq!(
+            hex(&rc4(b"Key", b"Plaintext").unwrap()),
+            "bbf316e8d940af0ad3"
+        );
         // Chave de 40 bits, a dos arquivos mais antigos.
         assert!(rc4(&[1, 2, 3, 4, 5], b"x").is_some());
         for n in [16, 32] {

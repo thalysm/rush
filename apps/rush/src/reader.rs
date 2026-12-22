@@ -77,7 +77,9 @@ pub fn store(url: &str, a: &Json) -> Option<String> {
         Some(n) if !n.eq_ignore_ascii_case(host) => format!("{n} · {host}"),
         _ => host.to_string(),
     };
-    let title = Some(s("title")).filter(|t| !t.is_empty()).unwrap_or_else(|| host.to_string());
+    let title = Some(s("title"))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| host.to_string());
     let minutes = a.u64("minutes").unwrap_or(1).clamp(1, 6000);
     let mut meta = Vec::new();
     if !s("byline").is_empty() {
@@ -103,7 +105,14 @@ pub fn store(url: &str, a: &Json) -> Option<String> {
     let (top, bottom) = HTML.split_once("<!--BODY-->")?;
     let top = top
         .replace("<!--LANG-->", if lang.is_empty() { "pt-BR" } else { &lang })
-        .replace("<!--DIR-->", if a.bool("rtl") == Some(true) { "rtl" } else { "ltr" })
+        .replace(
+            "<!--DIR-->",
+            if a.bool("rtl") == Some(true) {
+                "rtl"
+            } else {
+                "ltr"
+            },
+        )
         .replace("<!--URL-->", &escape_html(url))
         .replace("<!--DATE-->", &escape_html(&s("published")))
         .replacen("<!--LEAD-->", &lead, 1)
@@ -163,7 +172,10 @@ pub fn may_send(req: &Request) -> bool {
 /// Estado que `about:reader` recebe: só as opções dele e o tema.
 pub fn state_message(s: &crate::settings::Settings, theme: &crate::theme::Theme) -> String {
     let mut only = Json::obj();
-    only.set("reader", s.to_json().get("reader").cloned().unwrap_or_else(Json::obj));
+    only.set(
+        "reader",
+        s.to_json().get("reader").cloned().unwrap_or_else(Json::obj),
+    );
     Json::obj()
         .with("type", "state")
         .with("settings", only)
@@ -178,7 +190,12 @@ pub fn call(method: &str, a: &Json) -> Result<Json, String> {
         use rush_codec::speech;
         match method {
             "reader.say" => {
-                let text: String = a.get_str("text").unwrap_or("").chars().take(20_000).collect();
+                let text: String = a
+                    .get_str("text")
+                    .unwrap_or("")
+                    .chars()
+                    .take(20_000)
+                    .collect();
                 let lang = a.get_str("lang").unwrap_or("");
                 let rate = a.num("rate").unwrap_or(0.0).clamp(-10.0, 10.0) as i32;
                 speech::say(&text, lang, rate).map(|()| Json::Bool(true))

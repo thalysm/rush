@@ -45,8 +45,7 @@ impl Launch {
         // Chamado pelo Windows: o que vier depois do endereço não é nosso
         // (um link com aspas poderia tentar acrescentar opções).
         if args.first().map(String::as_str) == Some("--open-url") {
-            l.urls
-                .extend(args.get(1).and_then(|a| external_url(a)));
+            l.urls.extend(args.get(1).and_then(|a| external_url(a)));
             return l;
         }
         for a in args {
@@ -77,18 +76,13 @@ impl Launch {
         }
         args.iter()
             .map(String::as_str)
-            .find(|a| {
-                matches!(*a, "-h" | "-?" | "-V") || a.starts_with("--") && !KNOWN.contains(a)
-            })
+            .find(|a| matches!(*a, "-h" | "-?" | "-V") || a.starts_with("--") && !KNOWN.contains(a))
     }
 
     fn to_json(&self) -> String {
         Json::obj()
             .with("v", 1.0)
-            .with(
-                "urls",
-                Json::Arr(self.urls.iter().map(Json::str).collect()),
-            )
+            .with("urls", Json::Arr(self.urls.iter().map(Json::str).collect()))
             .with("new_window", self.new_window)
             .to_compact()
     }

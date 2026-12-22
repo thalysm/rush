@@ -13,7 +13,9 @@ use std::sync::OnceLock;
 use windows::core::{IUnknown, Interface, BSTR, GUID};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_FULL, MF_VERSION};
-use windows::Win32::System::Com::StructuredStorage::{InitPropVariantFromUInt32Vector, PROPVARIANT};
+use windows::Win32::System::Com::StructuredStorage::{
+    InitPropVariantFromUInt32Vector, PROPVARIANT,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemAlloc, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::{VT_BSTR, VT_UNKNOWN, VT_VARIANT, VT_VECTOR};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PSCreateMemoryPropertyStore};
@@ -64,9 +66,12 @@ const fn pkey(guid: u128, pid: u32) -> PROPERTYKEY {
 
 // Chaves de configuração do EME (`mfmediaengine.h`); o crate `windows` não
 // as traz.
-pub(crate) const MF_EME_INITDATATYPES: PROPERTYKEY = pkey(0x497d231b_4eb9_4df0_b474_b9afeb0adf38, 1);
-pub(crate) const MF_EME_DISTINCTIVEID: PROPERTYKEY = pkey(0x7dc9c4a5_12be_497e_8bff_9b60b2dc5845, 2);
-pub(crate) const MF_EME_PERSISTEDSTATE: PROPERTYKEY = pkey(0x5d4df6ae_9af1_4e3d_955b_0e4bd22fedf0, 3);
+pub(crate) const MF_EME_INITDATATYPES: PROPERTYKEY =
+    pkey(0x497d231b_4eb9_4df0_b474_b9afeb0adf38, 1);
+pub(crate) const MF_EME_DISTINCTIVEID: PROPERTYKEY =
+    pkey(0x7dc9c4a5_12be_497e_8bff_9b60b2dc5845, 2);
+pub(crate) const MF_EME_PERSISTEDSTATE: PROPERTYKEY =
+    pkey(0x5d4df6ae_9af1_4e3d_955b_0e4bd22fedf0, 3);
 pub(crate) const MF_EME_AUDIOCAPABILITIES: PROPERTYKEY =
     pkey(0x980fbb84_297d_4ea7_895f_bcf28a462881, 4);
 pub(crate) const MF_EME_VIDEOCAPABILITIES: PROPERTYKEY =
@@ -74,7 +79,8 @@ pub(crate) const MF_EME_VIDEOCAPABILITIES: PROPERTYKEY =
 pub(crate) const MF_EME_SESSIONTYPES: PROPERTYKEY = pkey(0x7623384f_00f5_4376_8698_3458db030ed5, 7);
 pub(crate) const MF_EME_ROBUSTNESS: PROPERTYKEY = pkey(0x9d3d2b9e_7023_4944_a8f5_ecca52a46990, 1);
 pub(crate) const MF_EME_CONTENTTYPE: PROPERTYKEY = pkey(0x289fb1fc_d9c4_4cc7_b2be_972b0e9b283a, 2);
-pub(crate) const MF_EME_CDM_STOREPATH: PROPERTYKEY = pkey(0xf795841e_99f9_44d7_afc0_d309c04c94ab, 2);
+pub(crate) const MF_EME_CDM_STOREPATH: PROPERTYKEY =
+    pkey(0xf795841e_99f9_44d7_afc0_d309c04c94ab, 2);
 
 /// Um `IPropertyStore` em memória (do `propsys.dll`), preenchido aos poucos.
 pub(crate) struct Props {
@@ -124,7 +130,8 @@ impl Props {
             std::ptr::null_mut()
         } else {
             // SAFETY: alocação simples, conferida abaixo.
-            let p = unsafe { CoTaskMemAlloc(std::mem::size_of::<BSTR>() * values.len()) } as *mut BSTR;
+            let p =
+                unsafe { CoTaskMemAlloc(std::mem::size_of::<BSTR>() * values.len()) } as *mut BSTR;
             if p.is_null() {
                 return Err("CoTaskMemAlloc".to_string());
             }

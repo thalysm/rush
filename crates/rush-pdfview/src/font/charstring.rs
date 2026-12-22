@@ -129,16 +129,19 @@ impl<'a> Type2<'a> {
             i += 1;
             match b {
                 28 => {
-                    self.stack.push(i16::from_be_bytes([*c.get(i)?, *c.get(i + 1)?]) as f32);
+                    self.stack
+                        .push(i16::from_be_bytes([*c.get(i)?, *c.get(i + 1)?]) as f32);
                     i += 2;
                 }
                 32..=246 => self.stack.push(b as f32 - 139.0),
                 247..=250 => {
-                    self.stack.push((b as f32 - 247.0) * 256.0 + *c.get(i)? as f32 + 108.0);
+                    self.stack
+                        .push((b as f32 - 247.0) * 256.0 + *c.get(i)? as f32 + 108.0);
                     i += 1;
                 }
                 251..=254 => {
-                    self.stack.push(-(b as f32 - 251.0) * 256.0 - *c.get(i)? as f32 - 108.0);
+                    self.stack
+                        .push(-(b as f32 - 251.0) * 256.0 - *c.get(i)? as f32 - 108.0);
                     i += 1;
                 }
                 255 => {
@@ -200,7 +203,12 @@ impl<'a> Type2<'a> {
                 let n = self.stack.len();
                 self.take_width(n == 1 || n == 5);
                 if self.stack.len() >= 4 {
-                    self.seac = Some((self.arg(0), self.arg(1), self.arg(2) as u8, self.arg(3) as u8));
+                    self.seac = Some((
+                        self.arg(0),
+                        self.arg(1),
+                        self.arg(2) as u8,
+                        self.arg(3) as u8,
+                    ));
                 }
                 self.done = true;
             }
@@ -236,14 +244,22 @@ impl<'a> Type2<'a> {
                 }
             }
             26 => {
-                let (mut dx, r) = if s.len() % 4 == 1 { (s[0], &s[1..]) } else { (0.0, &s[..]) };
+                let (mut dx, r) = if s.len() % 4 == 1 {
+                    (s[0], &s[1..])
+                } else {
+                    (0.0, &s[..])
+                };
                 for c in r.chunks_exact(4) {
                     p.curve([dx, c[0], c[1], c[2], 0.0, c[3]]);
                     dx = 0.0;
                 }
             }
             27 => {
-                let (mut dy, r) = if s.len() % 4 == 1 { (s[0], &s[1..]) } else { (0.0, &s[..]) };
+                let (mut dy, r) = if s.len() % 4 == 1 {
+                    (s[0], &s[1..])
+                } else {
+                    (0.0, &s[..])
+                };
                 for c in r.chunks_exact(4) {
                     p.curve([c[0], dy, c[1], c[2], c[3], 0.0]);
                     dy = 0.0;
@@ -253,7 +269,11 @@ impl<'a> Type2<'a> {
                 let mut horiz = op == 31;
                 let n = s.len() / 4;
                 for (i, c) in s.chunks_exact(4).enumerate() {
-                    let last = if i + 1 == n && s.len() % 4 == 1 { s[s.len() - 1] } else { 0.0 };
+                    let last = if i + 1 == n && s.len() % 4 == 1 {
+                        s[s.len() - 1]
+                    } else {
+                        0.0
+                    };
                     if horiz {
                         p.curve([c[0], 0.0, c[1], c[2], last, c[3]]);
                     } else {
@@ -288,8 +308,15 @@ impl<'a> Type2<'a> {
                     _ => {
                         let dx: f32 = (0..5).map(|i| a(i * 2)).sum();
                         let dy: f32 = (0..5).map(|i| a(i * 2 + 1)).sum();
-                        let (x, y) = if dx.abs() > dy.abs() { (a(10), -dy) } else { (-dx, a(10)) };
-                        ([a(0), a(1), a(2), a(3), a(4), a(5)], [a(6), a(7), a(8), a(9), x, y])
+                        let (x, y) = if dx.abs() > dy.abs() {
+                            (a(10), -dy)
+                        } else {
+                            (-dx, a(10))
+                        };
+                        (
+                            [a(0), a(1), a(2), a(3), a(4), a(5)],
+                            [a(6), a(7), a(8), a(9), x, y],
+                        )
                     }
                 };
                 self.pen.curve(c1);
@@ -428,15 +455,18 @@ impl<'a> Type1<'a> {
             match b {
                 32..=246 => self.stack.push(b as f32 - 139.0),
                 247..=250 => {
-                    self.stack.push((b as f32 - 247.0) * 256.0 + *c.get(i)? as f32 + 108.0);
+                    self.stack
+                        .push((b as f32 - 247.0) * 256.0 + *c.get(i)? as f32 + 108.0);
                     i += 1;
                 }
                 251..=254 => {
-                    self.stack.push(-(b as f32 - 251.0) * 256.0 - *c.get(i)? as f32 - 108.0);
+                    self.stack
+                        .push(-(b as f32 - 251.0) * 256.0 - *c.get(i)? as f32 - 108.0);
                     i += 1;
                 }
                 255 => {
-                    self.stack.push(i32::from_be_bytes(c.get(i..i + 4)?.try_into().ok()?) as f32);
+                    self.stack
+                        .push(i32::from_be_bytes(c.get(i..i + 4)?.try_into().ok()?) as f32);
                     i += 4;
                 }
                 10 => {
@@ -495,8 +525,22 @@ impl<'a> Type1<'a> {
                         8 => self.pen.curve(std::array::from_fn(|k| a(self, k))),
                         9 => self.pen.close(),
                         14 => self.done = true,
-                        30 => self.pen.curve([0.0, a(self, 0), a(self, 1), a(self, 2), a(self, 3), 0.0]),
-                        31 => self.pen.curve([a(self, 0), 0.0, a(self, 1), a(self, 2), 0.0, a(self, 3)]),
+                        30 => self.pen.curve([
+                            0.0,
+                            a(self, 0),
+                            a(self, 1),
+                            a(self, 2),
+                            a(self, 3),
+                            0.0,
+                        ]),
+                        31 => self.pen.curve([
+                            a(self, 0),
+                            0.0,
+                            a(self, 1),
+                            a(self, 2),
+                            0.0,
+                            a(self, 3),
+                        ]),
                         _ => {}
                     }
                     self.stack.clear();
@@ -520,8 +564,10 @@ impl<'a> Type1<'a> {
                 if f.len() >= 7 {
                     // O 1º ponto é o de referência.
                     let p = &mut self.pen;
-                    p.path.bezier_to(f[1].0, f[1].1, f[2].0, f[2].1, f[3].0, f[3].1);
-                    p.path.bezier_to(f[4].0, f[4].1, f[5].0, f[5].1, f[6].0, f[6].1);
+                    p.path
+                        .bezier_to(f[1].0, f[1].1, f[2].0, f[2].1, f[3].0, f[3].1);
+                    p.path
+                        .bezier_to(f[4].0, f[4].1, f[5].0, f[5].1, f[6].0, f[6].1);
                     (p.x, p.y) = f[6];
                     p.open = true;
                 }

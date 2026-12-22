@@ -84,7 +84,11 @@ pub fn entries(app: &App) -> Vec<Entry> {
     let mut v = vec![
         text(&*client, "", CLIENT),
         text(format!(r"{client}\DefaultIcon"), "", &*icon),
-        text(format!(r"{client}\shell\open\command"), "", format!("\"{exe}\"")),
+        text(
+            format!(r"{client}\shell\open\command"),
+            "",
+            format!("\"{exe}\""),
+        ),
         text(&*caps, "ApplicationName", CLIENT),
         text(&*caps, "ApplicationDescription", DESCRIPTION),
         text(&*caps, "ApplicationIcon", &*icon),
@@ -147,7 +151,11 @@ pub fn uninstall_entries(app: &App, i: &Installed) -> Vec<Entry> {
         text(UNINSTALL, "Publisher", "Projeto Rush"),
         text(UNINSTALL, "DisplayIcon", format!("{},0", app.exe.display())),
         text(UNINSTALL, "InstallLocation", i.dir.display().to_string()),
-        text(UNINSTALL, "UninstallString", format!("\"{un}\" --uninstall")),
+        text(
+            UNINSTALL,
+            "UninstallString",
+            format!("\"{un}\" --uninstall"),
+        ),
         text(
             UNINSTALL,
             "QuietUninstallString",
@@ -190,7 +198,10 @@ pub fn unregister(reg: &mut dyn Registry) -> Result<(), String> {
     check(reg.delete_tree(APP_PATHS));
     check(reg.delete_tree(UNINSTALL));
     // O nome das notificações ([`crate::register_app_identity`]).
-    check(reg.delete_tree(&format!(r"Software\Classes\AppUserModelId\{}", crate::APP_ID)));
+    check(reg.delete_tree(&format!(
+        r"Software\Classes\AppUserModelId\{}",
+        crate::APP_ID
+    )));
     errs.into_iter().next().map_or(Ok(()), Err)
 }
 
@@ -349,8 +360,7 @@ impl Registry for Simulated {
 
     fn delete_tree(&mut self, key: &str) -> Result<(), String> {
         let inside = format!("{key}\\");
-        self.keys
-            .retain(|k, _| k != key && !k.starts_with(&inside));
+        self.keys.retain(|k, _| k != key && !k.starts_with(&inside));
         self.save()
     }
 
@@ -429,7 +439,11 @@ mod tests {
                 t(&format!(r"{caps}\FileAssociations"), e).as_deref(),
                 Some("RushHTML")
             );
-            assert!(t(&format!(r"Software\Classes\{e}\OpenWithProgids"), "RushHTML").is_some());
+            assert!(t(
+                &format!(r"Software\Classes\{e}\OpenWithProgids"),
+                "RushHTML"
+            )
+            .is_some());
             // O dono atual da extensão não muda.
             assert!(t(&format!(r"Software\Classes\{e}"), "").is_none());
         }

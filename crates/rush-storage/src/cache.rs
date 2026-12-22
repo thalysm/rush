@@ -197,7 +197,10 @@ impl Caches {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&format!("{{\"name\":{},\"entries\":[", crate::json_str(name)));
+            out.push_str(&format!(
+                "{{\"name\":{},\"entries\":[",
+                crate::json_str(name)
+            ));
             for (j, e) in entries.iter().take(500).enumerate() {
                 if j > 0 {
                     out.push(',');

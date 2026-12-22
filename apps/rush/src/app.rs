@@ -795,10 +795,7 @@ impl App {
         let sent = self.tabs.active_mut().content.as_mut().is_some_and(|c| {
             let event = c.frames.route(seq, event);
             let input = event.map(|event| ToRenderer::Input { seq, event });
-            c.host
-                .as_ref()
-                .zip(input)
-                .is_some_and(|(h, m)| h.send(&m))
+            c.host.as_ref().zip(input).is_some_and(|(h, m)| h.send(&m))
         });
         if sent && measure {
             self.inputs.push_back((seq, Instant::now()));
@@ -2224,12 +2221,7 @@ impl App {
                 let id = self.ctx_seq;
                 let px = (x - card.x) / zoom;
                 let py = (y - card.y) / zoom;
-                if let Some(c) = self
-                    .tabs
-                    .active_mut()
-                    .content
-                    .as_mut()
-                {
+                if let Some(c) = self.tabs.active_mut().content.as_mut() {
                     // Sobre um quadro, quem sabe do link e da seleção é ele.
                     if let Some((h, x, y)) = c.frames.context_target(px, py) {
                         h.send(&ToRenderer::ContextQuery { id, x, y });
@@ -3053,7 +3045,10 @@ impl App {
                 .and_then(Host::memory)
                 .map_or(String::new(), |m| {
                     let frames = c.frames.memory().1;
-                    format!(" · página {:.0} MB", (m.private + frames) as f64 / 1048576.0)
+                    format!(
+                        " · página {:.0} MB",
+                        (m.private + frames) as f64 / 1048576.0
+                    )
                 });
             let info = format!(
                 "{} nós · layout {:.0} ms · quadro {:.1} ms · entrada {:.0} ms{mem}",
@@ -3184,10 +3179,14 @@ impl App {
         }
         self.poll_settings();
         // Notificações, pulso dos downloads e painéis: o próprio prazo.
-        let extra = [self.extras_deadline(), self.shot_deadline(), self.fill_deadline()]
-            .into_iter()
-            .flatten()
-            .min();
+        let extra = [
+            self.extras_deadline(),
+            self.shot_deadline(),
+            self.fill_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let scroll = self.tick_autoscroll(Instant::now());
         // A HUD só pede quadros enquanto algo se move (custo zero parada),
         // espaçados pelo ritmo de quadros desde o último pintado.

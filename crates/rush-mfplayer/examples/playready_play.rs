@@ -160,23 +160,41 @@ mod win {
             let Some((_, tpl)) = tags(body, "SegmentTemplate").into_iter().next() else {
                 continue;
             };
-            let timescale: f64 = attr(tpl, "timescale").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            let timescale: f64 = attr(tpl, "timescale")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1.0);
             let media = attr(tpl, "media").unwrap_or_default();
             let init = attr(tpl, "initialization").unwrap_or_default();
-            let start_number: u64 = attr(tpl, "startNumber").and_then(|v| v.parse().ok()).unwrap_or(1);
+            let start_number: u64 = attr(tpl, "startNumber")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
             let Some(rep) = tags(body, "Representation")
                 .into_iter()
                 .map(|(_, r)| r)
-                .min_by_key(|r| attr(r, "bandwidth").and_then(|b| b.parse::<u64>().ok()).unwrap_or(u64::MAX))
+                .min_by_key(|r| {
+                    attr(r, "bandwidth")
+                        .and_then(|b| b.parse::<u64>().ok())
+                        .unwrap_or(u64::MAX)
+                })
             else {
                 continue;
             };
-            let bw: u64 = attr(rep, "bandwidth").and_then(|b| b.parse().ok()).unwrap_or(0);
+            let bw: u64 = attr(rep, "bandwidth")
+                .and_then(|b| b.parse().ok())
+                .unwrap_or(0);
             let rep_id = attr(rep, "id").unwrap_or_default();
             let mime = attr(rep, "mimeType")
                 .or_else(|| attr(set_tag, "mimeType"))
-                .unwrap_or_else(|| if video { "video/mp4".into() } else { "audio/mp4".into() });
-            let codecs = attr(rep, "codecs").or_else(|| attr(set_tag, "codecs")).unwrap_or_default();
+                .unwrap_or_else(|| {
+                    if video {
+                        "video/mp4".into()
+                    } else {
+                        "audio/mp4".into()
+                    }
+                });
+            let codecs = attr(rep, "codecs")
+                .or_else(|| attr(set_tag, "codecs"))
+                .unwrap_or_default();
             let mut segments = Vec::new();
             let timeline = tags(body, "S");
             if !timeline.is_empty() {
@@ -196,9 +214,12 @@ mod win {
                     }
                 }
             } else if let Some(d) = attr(tpl, "duration").and_then(|v| v.parse::<u64>().ok()) {
-                let total = attr(xml.split('>').next().unwrap_or(""), "mediaPresentationDuration")
-                    .and_then(|p| iso_duration(&p))
-                    .unwrap_or(600.0);
+                let total = attr(
+                    xml.split('>').next().unwrap_or(""),
+                    "mediaPresentationDuration",
+                )
+                .and_then(|p| iso_duration(&p))
+                .unwrap_or(600.0);
                 let seg = d as f64 / timescale;
                 let count = (total / seg).ceil() as u64;
                 for i in 0..count {
@@ -356,7 +377,9 @@ mod win {
         };
         if t.a.window {
             let el = EventLoop::new().expect("laço de eventos");
-            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
+            el.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(16),
+            ));
             let _ = el.run_app(&mut t);
         } else {
             if let Err(e) = t.setup(None) {
@@ -516,7 +539,12 @@ mod win {
                             Err(e) => self.fail(format!("addSourceBuffer({ty}): {e}")),
                         }
                     }
-                    let d = self.tracks[0].1.segments.last().map(|s| s.0 + s.1).unwrap_or(0.0);
+                    let d = self.tracks[0]
+                        .1
+                        .segments
+                        .last()
+                        .map(|s| s.0 + s.1)
+                        .unwrap_or(0.0);
                     player.set_duration(d);
                     if self.a.start > 0.0 {
                         player.seek(self.a.start);
@@ -548,7 +576,9 @@ mod win {
                 }
                 Ev::Player(PlayerEvent::WaitingForKey) => self.log("waitingforkey"),
                 Ev::Player(PlayerEvent::Error { code, hresult }) => {
-                    self.fail(format!("erro do elemento: MediaError {code}, 0x{hresult:08X}"));
+                    self.fail(format!(
+                        "erro do elemento: MediaError {code}, 0x{hresult:08X}"
+                    ));
                 }
                 Ev::Player(PlayerEvent::VideoSize { width, height }) => {
                     self.log(&format!("tamanho do vídeo: {width}x{height}"));
@@ -605,7 +635,9 @@ mod win {
                     session_id,
                     ..
                 }) => {
-                    self.log(&format!("promessa {promise} cumprida (sessionId {session_id:?})"));
+                    self.log(&format!(
+                        "promessa {promise} cumprida (sessionId {session_id:?})"
+                    ));
                 }
                 Ev::Cdm(CdmEvent::Rejected { promise, error }) => {
                     self.fail(format!("promessa {promise} rejeitada: {error}"));
@@ -676,7 +708,11 @@ mod win {
                     if let Some(b) = f.ready.remove(&f.next_append) {
                         f.busy = true;
                         player.append(f.id, b);
-                        f.next_append = if f.next_append == INIT { f.first } else { f.next_append + 1 };
+                        f.next_append = if f.next_append == INIT {
+                            f.first
+                        } else {
+                            f.next_append + 1
+                        };
                     }
                 }
                 if f.inflight {
@@ -822,7 +858,10 @@ mod win {
                 Err(e) => println!("sobreposição: {e}"),
             }
             if let (Ok(p), s) = (w.outer_position(), w.outer_size()) {
-                self.log(&format!("janela em {},{} {}x{}", p.x, p.y, s.width, s.height));
+                self.log(&format!(
+                    "janela em {},{} {}x{}",
+                    p.x, p.y, s.width, s.height
+                ));
             }
             self.window = Some(w);
             if let Err(e) = self.setup(Some(hwnd)) {
@@ -847,7 +886,9 @@ mod win {
             if self.done {
                 el.exit();
             }
-            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
+            el.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(16),
+            ));
         }
     }
 }

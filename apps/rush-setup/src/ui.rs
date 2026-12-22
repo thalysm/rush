@@ -18,12 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadImageW, SendMessageW, SetForegroundWindow, IDCANCEL, IDOK, IMAGE_ICON, LR_DEFAULTCOLOR,
 };
 
-type TaskDialogIndirect = unsafe extern "system" fn(
-    *const TASKDIALOGCONFIG,
-    *mut i32,
-    *mut i32,
-    *mut i32,
-) -> HRESULT;
+type TaskDialogIndirect =
+    unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> HRESULT;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

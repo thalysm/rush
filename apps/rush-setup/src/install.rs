@@ -171,10 +171,7 @@ pub fn install(
         }
     }
     m.save(&to.dir)?;
-    let app = App {
-        exe,
-        pdf: true,
-    };
+    let app = App { exe, pdf: true };
     let bytes: usize = all.iter().map(|(_, d)| d.len()).sum();
     register::write(reg, &register::entries(&app))?;
     register::write(
@@ -262,9 +259,14 @@ pub fn profile_dir() -> Option<PathBuf> {
 
 fn is_profile(dir: &Path) -> bool {
     let real = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
-    real && ["settings.json", "history.jsonl", "Cookies.txt", "session.json"]
-        .iter()
-        .any(|f| dir.join(f).is_file())
+    real && [
+        "settings.json",
+        "history.jsonl",
+        "Cookies.txt",
+        "session.json",
+    ]
+    .iter()
+    .any(|f| dir.join(f).is_file())
 }
 
 #[cfg(test)]
@@ -300,7 +302,10 @@ mod tests {
         assert!(base.join("Menu/Rush.lnk").is_file());
         assert!(base.join("Área de trabalho/Rush.lnk").is_file());
         assert!(register::is_installed(&reg));
-        assert_eq!(register::registered_exe(&reg), Some(to.dir.join("rush.exe")));
+        assert_eq!(
+            register::registered_exe(&reg),
+            Some(to.dir.join("rush.exe"))
+        );
         assert!(!reg.to_reg().contains(".novo"));
 
         // Atualização, agora sem pedir o atalho da área de trabalho: ele

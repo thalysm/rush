@@ -24,7 +24,10 @@ fn decrypt(d: &[u8], mut r: u16, skip: usize) -> Vec<u8> {
         .iter()
         .map(|&c| {
             let p = c ^ (r >> 8) as u8;
-            r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
+            r = (c as u16)
+                .wrapping_add(r)
+                .wrapping_mul(52845)
+                .wrapping_add(22719);
             p
         })
         .collect();
@@ -68,7 +71,11 @@ impl Type1 {
         let body = &d[p..];
         let hex = body.len() >= 4 && body[..4].iter().all(u8::is_ascii_hexdigit);
         let private = if hex {
-            decrypt(&crate::filter::ascii_hex(body, crate::filter::MAX_OUT), 55665, 4)
+            decrypt(
+                &crate::filter::ascii_hex(body, crate::filter::MAX_OUT),
+                55665,
+                4,
+            )
         } else {
             decrypt(body, 55665, 4)
         };
@@ -87,7 +94,12 @@ impl Type1 {
         if let Some(p) = find(d, b"/FontMatrix", 0) {
             let mut lx = Lexer::new(d, p + 11);
             if let Some(o) = lx.object() {
-                let v: Vec<f32> = o.array().unwrap_or(&[]).iter().filter_map(Obj::f32).collect();
+                let v: Vec<f32> = o
+                    .array()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(Obj::f32)
+                    .collect();
                 if let [a, b, c, d, e, f] = v[..] {
                     if a * d - b * c != 0.0 {
                         self.m = Affine::new(a, b, c, d, e, f);
@@ -95,7 +107,9 @@ impl Type1 {
                 }
             }
         }
-        let Some(p) = find(d, b"/Encoding", 0) else { return };
+        let Some(p) = find(d, b"/Encoding", 0) else {
+            return;
+        };
         let mut lx = Lexer::new(d, p + 9);
         if matches!(lx.token(), Some(Token::Word(w)) if &*w == "StandardEncoding") {
             return;
@@ -153,7 +167,8 @@ impl Type1 {
                 if !matches!(t, Token::Word(w) if &*w == "dup") {
                     continue;
                 }
-                let (Some(Token::Obj(Obj::Int(i))), Some(Token::Obj(Obj::Int(n)))) = (lx.token(), lx.token())
+                let (Some(Token::Obj(Obj::Int(i))), Some(Token::Obj(Obj::Int(n)))) =
+                    (lx.token(), lx.token())
                 else {
                     continue;
                 };
@@ -170,7 +185,9 @@ impl Type1 {
         while let Some(t) = lx.token() {
             match t {
                 Token::Obj(Obj::Name(name)) => {
-                    let Some(Token::Obj(Obj::Int(n))) = lx.token() else { continue };
+                    let Some(Token::Obj(Obj::Int(n))) = lx.token() else {
+                        continue;
+                    };
                     let Some(s) = binary(&mut lx, n) else { break };
                     self.glyphs.entry(name.to_string()).or_insert(s);
                 }
@@ -187,7 +204,10 @@ impl Type1 {
     pub fn code_name(&self, c: u8) -> Option<&str> {
         match &self.codes {
             Some(m) => m.get(&c).map(String::as_str),
-            None => encoding::standard().get(c as usize).copied().filter(|n| !n.is_empty()),
+            None => encoding::standard()
+                .get(c as usize)
+                .copied()
+                .filter(|n| !n.is_empty()),
         }
     }
 
@@ -209,7 +229,10 @@ impl Type1 {
             let m = &self.m;
             let (ox, oy) = (m.a * dx + m.c * dy, m.b * dx + m.d * dy);
             // O deslocamento é o da origem do acento, que já vem no contorno.
-            out.add_path(&self.outline_at(std[a as usize], 1).0, Some(Affine::translate(ox, oy)));
+            out.add_path(
+                &self.outline_at(std[a as usize], 1).0,
+                Some(Affine::translate(ox, oy)),
+            );
         }
         (out, t.width * self.m.a)
     }

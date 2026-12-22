@@ -28,9 +28,16 @@ pub fn available(url: &str) -> bool {
 /// A página que mostra o código de `r`.
 pub fn page(r: &Resource) -> Resource {
     let mime = r.content_type.to_ascii_lowercase();
-    let binary = ["image/", "audio/", "video/", "font/", "application/pdf", "application/zip"]
-        .iter()
-        .any(|m| mime.starts_with(m) && !mime.contains("svg"));
+    let binary = [
+        "image/",
+        "audio/",
+        "video/",
+        "font/",
+        "application/pdf",
+        "application/zip",
+    ]
+    .iter()
+    .any(|m| mime.starts_with(m) && !mime.contains("svg"));
     let body = if binary {
         "<p class=\"aviso\">Este endereço não é um texto.</p>".to_string()
     } else {
@@ -111,7 +118,10 @@ fn lines(html: &str) -> String {
     let mut out = String::with_capacity(html.len() + html.len() / 2);
     let mut open: Vec<&str> = Vec::new();
     for (i, line) in html.split('\n').enumerate() {
-        out.push_str(&format!("<div class=\"l\"><span class=\"n\">{}</span><span class=\"c\">", i + 1));
+        out.push_str(&format!(
+            "<div class=\"l\"><span class=\"n\">{}</span><span class=\"c\">",
+            i + 1
+        ));
         for t in &open {
             out.push_str(t);
         }
@@ -128,7 +138,11 @@ fn lines(html: &str) -> String {
             rest = &rest[end..];
         }
         for t in open.iter().rev() {
-            out.push_str(if t.starts_with("<a") { "</a>" } else { "</span>" });
+            out.push_str(if t.starts_with("<a") {
+                "</a>"
+            } else {
+                "</span>"
+            });
         }
         out.push_str("</span></div>");
     }
@@ -299,7 +313,10 @@ mod tests {
 
     #[test]
     fn only_shows_real_addresses() {
-        assert_eq!(target("view-source:https://a.test/x"), Some("https://a.test/x"));
+        assert_eq!(
+            target("view-source:https://a.test/x"),
+            Some("https://a.test/x")
+        );
         assert_eq!(target("VIEW-SOURCE: http://a.test"), Some("http://a.test"));
         for no in [
             "view-source:javascript:alert(1)",
@@ -310,7 +327,9 @@ mod tests {
         ] {
             assert_eq!(target(no), None, "{no}");
         }
-        assert!(!super::super::app::navigable_for_test("view-source:https://a.test/"));
+        assert!(!super::super::app::navigable_for_test(
+            "view-source:https://a.test/"
+        ));
     }
 
     fn page_of(src: &str) -> String {
@@ -347,7 +366,11 @@ mod tests {
         let text: Vec<String> = doc
             .doc
             .descendants(rush_dom::NodeId::ROOT)
-            .filter(|n| doc.doc.element(*n).is_some_and(|e| e.attr("class") == Some("c")))
+            .filter(|n| {
+                doc.doc
+                    .element(*n)
+                    .is_some_and(|e| e.attr("class") == Some("c"))
+            })
             .map(|n| doc.doc.text_content(n))
             .collect();
         assert_eq!(text.join("\n"), evil);
@@ -357,7 +380,9 @@ mod tests {
     fn colors_and_links() {
         let p = page_of("<p class=x>\n<a href='../y?a=1&b=2'>é</a>");
         assert!(p.contains("<span class=\"t\">&lt;p</span> <span class=\"a\">class</span>=<span class=\"v\">x</span>"));
-        assert!(p.contains("<a class=\"v\" href=\"https://a.test/y?a=1&amp;b=2\">../y?a=1&amp;b=2</a>"));
+        assert!(
+            p.contains("<a class=\"v\" href=\"https://a.test/y?a=1&amp;b=2\">../y?a=1&amp;b=2</a>")
+        );
         assert!(p.contains("<span class=\"n\">2</span>"));
     }
 }
