@@ -28,19 +28,17 @@
     def(this, '_last', '');
     def(this, '_retry', 3000);
     def(this, '_timer', 0);
-    this.onopen = this.onmessage = this.onerror = null;
     var self = this;
     setTimeout(function () { esConnect(self); }, 0);
   }
   EventSource.prototype = Object.create(ETP);
   def(EventSource.prototype, 'constructor', EventSource);
+  ['open', 'message', 'error'].forEach(function (t) { defineHandler(EventSource.prototype, t); });
   ['CONNECTING', 'OPEN', 'CLOSED'].forEach(function (n, i) { EventSource[n] = i; def(EventSource.prototype, n, i); });
   getter(EventSource.prototype, 'url', function () { return this._url; });
   getter(EventSource.prototype, 'withCredentials', function () { return this._cred; });
   getter(EventSource.prototype, 'readyState', function () { return this._rs; });
   function esFire(es, e) {
-    var h = es['on' + e.type];
-    if (typeof h === 'function') callListener(h, es, e);
     dispatch(es, e);
   }
   function esFail(es) {
@@ -178,6 +176,7 @@
   }
   WebSocket.prototype = Object.create(ETP);
   def(WebSocket.prototype, 'constructor', WebSocket);
+  ['open', 'message', 'error', 'close'].forEach(function (t) { defineHandler(WebSocket.prototype, t); });
   ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (n, i) { WebSocket[n] = i; def(WebSocket.prototype, n, i); });
   getter(WebSocket.prototype, 'url', function () { return this._url; });
   getter(WebSocket.prototype, 'readyState', function () { return this._rs; });
@@ -189,8 +188,6 @@
     if (v === 'blob' || v === 'arraybuffer') def(this, '_bt', v);
   });
   function wsFire(ws, e) {
-    var h = ws['on' + e.type];
-    if (typeof h === 'function') callListener(h, ws, e);
     dispatch(ws, e);
   }
   function wsEvent(ws, kind, a, b, c) {

@@ -296,7 +296,7 @@ fn run_worker(
         });
     });
 
-    if rt.eval_script(WORKER_PRELUDE, "<worker-prelude>").is_err() {
+    if rt.install_extras().is_err() || rt.eval_script(WORKER_PRELUDE, "rush:worker.js").is_err() {
         let _ = tx.send(WorkerOut::Closed);
         alive.store(false, Ordering::Release);
         return;

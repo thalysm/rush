@@ -300,6 +300,10 @@ impl ResourceLoader for IpcLoader {
     }
 
     fn request(&self, req: &Request) -> Result<Response, String> {
+        // `blob:` vive aqui mesmo, no processo da página.
+        if let Some(r) = rush_engine::blob::response(&req.url) {
+            return r;
+        }
         let ipc = convert::request_to_ipc(req);
         match self.call(|id| ToBrowser::Fetch { id, req: ipc }) {
             Some(Reply::Fetch(r)) => r.map(convert::response_from_ipc),

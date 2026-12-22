@@ -378,6 +378,54 @@ fn new_path(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Number(id as f64))
 }
 
+/// `Path2D(texto)`: o caminho escrito como um `d` do SVG.
+fn svg_path(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let d = str_arg(rt, args, 0)?;
+    Ok(Value::Number(with(|s| {
+        let id = s.next_canvas_obj;
+        s.next_canvas_obj += 1;
+        s.canvas_paths.insert(id, Path::from_svg(&d));
+        id
+    }) as f64))
+}
+
+/// Medidas das formas do SVG a partir do `d` equivalente.
+fn path_box(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let d = str_arg(rt, args, 0)?;
+    Ok(match Path::from_svg(&d).bounds() {
+        Some(b) => num_array(rt, &b),
+        None => Value::Null,
+    })
+}
+
+fn path_length(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let d = str_arg(rt, args, 0)?;
+    Ok(Value::Number(Path::from_svg(&d).length() as f64))
+}
+
+fn path_point(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let d = str_arg(rt, args, 0)?;
+    let at = num_arg(rt, args, 1)? as f32;
+    let p = Path::from_svg(&d).point_at(at);
+    Ok(num_array(rt, &[p.0, p.1]))
+}
+
+fn path_hit(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let d = str_arg(rt, args, 0)?;
+    let (x, y) = (num_arg(rt, args, 1)? as f32, num_arg(rt, args, 2)? as f32);
+    let rule = if rt_bool(rt, arg(args, 3)) {
+        FillRule::EvenOdd
+    } else {
+        FillRule::NonZero
+    };
+    Ok(Value::Bool(Path::from_svg(&d).hits(x, y, rule)))
+}
+
+fn num_array(rt: &mut Runtime, v: &[f32]) -> Value {
+    let v: Vec<Value> = v.iter().map(|x| Value::Number(*x as f64)).collect();
+    rt.new_array(&v)
+}
+
 fn path_add(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let dst = num_arg(rt, args, 0)? as u32;
     let src = num_arg(rt, args, 1)? as u32;
@@ -731,20 +779,43 @@ fn grad_stop(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Bool(true))
 }
 
+type Drawable = (Arc<Image>, f32, f32);
+
+fn image_arg(rt: &mut Runtime, v: Value) -> Result<Option<Drawable>, Value> {
+    match crate::wrap::node_of(rt, v) {
+        Some(src) => Ok(Some(with(|s| {
+            let i = source_image(s, src);
+            let (w, h) = (i.width as f32, i.height as f32);
+            (Arc::new(i), w, h)
+        }))),
+        None => crate::webgl::drawable(rt, v),
+    }
+}
+
+/// `imageSize(fonte)`: `[largura, altura]` naturais, ou `null`.
+fn image_size(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    Ok(match image_arg(rt, arg(args, 0))? {
+        Some((_, w, h)) => rt.new_array(&[Value::Number(w as f64), Value::Number(h as f64)]),
+        None => Value::Null,
+    })
+}
+
 fn new_pattern(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let src = node_arg(rt, args, 0)?;
+    let src = image_arg(rt, arg(args, 0))?;
     let rep_s = str_arg(rt, args, 1)?;
     let Some(repeat) = Repeat::from_name(&rep_s) else {
         return Ok(Value::Null);
     };
+    let Some((image, ..)) = src else {
+        return Ok(Value::Null);
+    };
     let id = with(|s| {
-        let img = source_image(s, src);
         let id = s.next_canvas_obj;
         s.next_canvas_obj += 1;
         s.canvas_patterns.insert(
             id,
             Pattern {
-                image: Arc::new(img),
+                image,
                 repeat,
                 transform: Affine::IDENTITY,
             },
@@ -765,9 +836,11 @@ fn pat_transform(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
+/// `canvasDrawImage(nó, fonte, sx, sy, sw, sh, dx, dy, dw, dh)`: a fonte é
+/// outro `<canvas>` ou a descrição de uma imagem (`['img', id]`...).
 fn draw_image(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = node_arg(rt, args, 0)?;
-    let src = node_arg(rt, args, 1)?;
+    let src = image_arg(rt, arg(args, 1))?;
     let sx = num_arg(rt, args, 2)? as f32;
     let sy = num_arg(rt, args, 3)? as f32;
     let sw = num_arg(rt, args, 4)? as f32;
@@ -776,11 +849,17 @@ fn draw_image(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let dy = num_arg(rt, args, 7)? as f32;
     let dw = num_arg(rt, args, 8)? as f32;
     let dh = num_arg(rt, args, 9)? as f32;
+    let Some((img, w, h)) = src else {
+        return Ok(Value::Undefined);
+    };
+    let (kx, ky) = (
+        img.width as f32 / w.max(1.0),
+        img.height as f32 / h.max(1.0),
+    );
     with(|s| {
-        let img = source_image(s, src);
         ensure_ctx(s, id)
             .ctx
-            .draw_image(&img, sx, sy, sw, sh, dx, dy, dw, dh);
+            .draw_image(&img, sx * kx, sy * ky, sw * kx, sh * ky, dx, dy, dw, dh);
     });
     Ok(Value::Undefined)
 }
@@ -835,6 +914,11 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("canvasSetDash", set_dash, 2),
         ("canvasGetDash", get_dash, 1),
         ("canvasNewPath", new_path, 1),
+        ("canvasSvgPath", svg_path, 1),
+        ("pathBox", path_box, 1),
+        ("pathLength", path_length, 1),
+        ("pathPoint", path_point, 2),
+        ("pathHit", path_hit, 4),
         ("canvasPathAdd", path_add, 9),
         ("canvasPathOp", path_op, 11),
         ("canvasDrawRect", draw_rect, 6),
@@ -847,6 +931,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("canvasNewPat", new_pattern, 2),
         ("canvasPatTransform", pat_transform, 7),
         ("canvasDrawImage", draw_image, 10),
+        ("imageSize", image_size, 1),
         ("canvasGetImageData", get_image_data, 5),
         ("canvasPutImageData", put_image_data, 11),
     ] {

@@ -129,6 +129,84 @@ fn align(a: Align) -> &'static str {
 
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 
+/// Bordas e espaçamento que o `width`/`height` usado não conta.
+fn edge_sum(st: &ComputedStyle, a: usize, b: usize, base: f32) -> f32 {
+    if st.border_box {
+        return 0.0;
+    }
+    let one = |i: usize| {
+        let border = if st.border_style[i] {
+            st.border_width[i]
+        } else {
+            0.0
+        };
+        border
+            + match st.padding[i] {
+                Len::Px(v) => v,
+                Len::Pct(p) => base * p / 100.0,
+                Len::Calc(v, p) => v + base * p / 100.0,
+                _ => 0.0,
+            }
+    };
+    one(a) + one(b)
+}
+
+/// Valor usado de `top`/`right`/`bottom`/`left` automáticos numa caixa
+/// posicionada (CSSOM § 9).
+fn used_inset(s: &State, id: NodeId, st: &ComputedStyle, i: usize) -> Option<String> {
+    if !matches!(st.inset[i], Len::Auto) || st.display == Display::None {
+        return None;
+    }
+    match st.position {
+        Position::Static | Position::Sticky => None,
+        Position::Relative => Some(match st.inset[(i + 2) % 4] {
+            Len::Px(v) => px(-v),
+            Len::Auto => "0px".into(),
+            _ => return None,
+        }),
+        Position::Absolute | Position::Fixed => {
+            let b = crate::geom::rect_in(s, id)?;
+            let styles = &s.computed.as_ref()?.1;
+            let holder = std::iter::successors(s.doc.parent(id), |&p| s.doc.parent(p))
+                .filter(|_| st.position == Position::Absolute)
+                .find_map(|a| {
+                    let p = styles.get(a)?;
+                    (p.position != Position::Static).then(|| (a, p))
+                });
+            // Borda interna do bloco que contém: `[topo, direita, base, esquerda]`.
+            let edges = match holder {
+                Some((a, p)) => {
+                    let r = crate::geom::rect_in(s, a)?;
+                    let bw = |k: usize| {
+                        if p.border_style[k] {
+                            p.border_width[k]
+                        } else {
+                            0.0
+                        }
+                    };
+                    [
+                        r.y + bw(0),
+                        r.x + r.w - bw(1),
+                        r.y + r.h - bw(2),
+                        r.x + bw(3),
+                    ]
+                }
+                None => [0.0, s.viewport.0, s.viewport.1, 0.0],
+            };
+            let margin = match st.margin[i] {
+                Len::Px(v) => v,
+                _ => 0.0,
+            };
+            Some(px(match i {
+                0 => b.y - edges[0],
+                1 => edges[1] - (b.x + b.w),
+                2 => edges[2] - (b.y + b.h),
+                _ => b.x - edges[3],
+            } - margin))
+        }
+    }
+}
+
 /// Valor de uma propriedade que o `ComputedStyle` modela.
 fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<String> {
     let bx = crate::geom::rect_in(s, id);
@@ -210,11 +288,11 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
         }
         .into(),
         "width" => match bx {
-            Some(b) if st.display != Display::Inline => px(b.w),
+            Some(b) if st.display != Display::Inline => px(b.w - edge_sum(st, 1, 3, parent_w)),
             _ => len(st.width, parent_w),
         },
         "height" => match bx {
-            Some(b) if st.display != Display::Inline => px(b.h),
+            Some(b) if st.display != Display::Inline => px(b.h - edge_sum(st, 0, 2, parent_w)),
             _ => len(st.height, 0.0),
         },
         "min-width" => len(st.min_width, parent_w),
@@ -288,7 +366,7 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
         },
         "top" | "right" | "bottom" | "left" => {
             let i = SIDES.iter().position(|x| *x == name).unwrap_or(0);
-            len(st.inset[i], parent_w)
+            used_inset(s, id, st, i).unwrap_or_else(|| len(st.inset[i], parent_w))
         }
         _ => {
             if let Some(i) = side("margin-", "") {
@@ -526,6 +604,47 @@ fn read_only(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
 }
 
 /// Protótipo dos objetos de `getComputedStyle`.
+/// `contentBox(elemento)`: `[padding esquerdo, padding de cima, largura,
+/// altura]` da caixa de conteúdo, ou `null` sem caixa.
+pub(crate) fn content_box(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let Some(id) = node_of(rt, arg(args, 0)) else {
+        return Ok(Value::Null);
+    };
+    let v = with(|s| {
+        let b = crate::geom::rect_in(s, id)?;
+        ensure_styles(s);
+        let base = s
+            .doc
+            .parent(id)
+            .and_then(|p| crate::geom::rect_in(s, p))
+            .map_or(b.w, |p| p.w);
+        let st = s.computed.as_ref()?.1.get(id)?;
+        let pad = |i: usize| match st.padding[i] {
+            Len::Px(v) => v,
+            Len::Pct(p) => base * p / 100.0,
+            Len::Calc(v, p) => v + base * p / 100.0,
+            _ => 0.0,
+        };
+        let border = |i: usize| {
+            if st.border_style[i] {
+                st.border_width[i]
+            } else {
+                0.0
+            }
+        };
+        let w = b.w - pad(1) - pad(3) - border(1) - border(3);
+        let h = b.h - pad(0) - pad(2) - border(0) - border(2);
+        Some([pad(3), pad(0), w.max(0.0), h.max(0.0)])
+    });
+    Ok(match v {
+        Some(v) => {
+            let v = v.map(|x| Value::Number(x as f64));
+            rt.new_array(&v)
+        }
+        None => Value::Null,
+    })
+}
+
 pub(crate) fn install(rt: &mut Runtime, proto: Value) {
     for (i, name) in PROPERTIES.iter().enumerate() {
         let data = Value::Number(i as f64);

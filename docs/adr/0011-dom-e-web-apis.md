@@ -40,14 +40,11 @@ O `rush-js` ganhou só `src/embed.rs` (acessores, construtores, protótipos,
 `object_alive` para referências fracas, `js_running` para o ponto de
 verificação de microtarefas) — a API de embutidor que faltava.
 
-`builtins.js` roda antes do prelúdio e instala só o que o motor ainda não
-tem: `Date` (algoritmos da especificação, fuso UTC), `Map`/`Set` (ordem de
-inserção, índice por tipo e id escondido nos objetos), `WeakMap`/`WeakSet`
-(valor numa propriedade escondida da chave), `WeakRef`/`FinalizationRegistry`
-(fortes/sem efeito), `Reflect`, `AggregateError`, `Promise.any`/`withResolvers`
-e um `Proxy` parcial (acessores para as chaves que o alvo tinha, ligados a
-`get`/`set` — o bastante para o react-query). Quando o motor ganhar as versões
-nativas, elas valem e o arquivo não faz nada.
+O antigo `builtins.js` (polyfills de `Date`, `Map`, `Proxy`...) saiu: o motor
+tem todos nativos. O que resta de biblioteca padrão escrito em JavaScript mora
+no próprio motor (`crates/rush-js/src/builtins/extras.js`, instalado por
+`Runtime::install_extras`): auxiliares de iterador, `DisposableStack`,
+`Atomics`, base64 de `Uint8Array`, `Intl.Locale`, `Intl.DisplayNames`.
 
 ### Threads: a página com JS mora numa thread só
 

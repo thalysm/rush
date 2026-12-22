@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub mod blob;
 pub mod fetch;
 pub mod images;
 pub mod live;

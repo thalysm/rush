@@ -322,9 +322,9 @@
           method: d[2], headers: d[3], body: d[4] == null ? null : d[4],
           mode: mode === 'navigate' ? 'same-origin' : mode, credentials: d[6], redirect: d[8]
         });
-        req.mode = mode;
+        req._v.mode = mode;
         req._i.mode = mode;
-        req.destination = String(d[7]);
+        req._v.destination = String(d[7]);
       } catch (x) { answer(null); return; }
       var e = trusted(FetchEvent, 'fetch', {
         cancelable: true, request: req, clientId: d[9] || '', resultingClientId: d[10] || '',

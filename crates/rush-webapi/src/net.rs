@@ -248,8 +248,12 @@ impl Net {
         let id = self.new_id();
         self.in_flight += 1;
         self.urls.insert(id, req.url.clone());
-        if let Some(rest) = req.url.strip_prefix("data:") {
-            let result = data_url(&req.url, rest);
+        // `data:` e `blob:` se respondem daqui mesmo.
+        let local = match req.url.strip_prefix("data:") {
+            Some(rest) => Some(data_url(&req.url, rest)),
+            None => rush_engine::blob::response(&req.url),
+        };
+        if let Some(result) = local {
             let tx = &self.done_tx;
             if stream {
                 self.streaming.insert(id);

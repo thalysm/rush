@@ -1,20 +1,23 @@
 //! Folhas de estilo que mudam com o JS.
 //!
-//! As folhas do carregamento (`Page::sheets`) ficam como base, na ordem do
-//! documento. Depois delas entram as folhas dinâmicas, recalculadas quando
-//! algo muda (`sheets_dirty`): `<style>` inseridos ou alterados por JS (e o
-//! texto de `insertRule`) e `<link rel=stylesheet>` inseridos ou ativados
-//! por JS (o truque `media=print` + `onload="this.media='all'"`). As folhas
-//! analisadas ficam em cache pelo texto ou pela URL.
+//! As folhas do carregamento (`Page::sheets`) e as criadas pelo JS ficam
+//! numa lista só, na ordem do documento, refeita quando algo muda
+//! (`sheets_dirty`): `<style>` e `<link>` inseridos, movidos ou removidos,
+//! o CSSOM (`insertRule`, `disabled`, `adoptedStyleSheets`) e o truque
+//! `media=print` + `onload="this.media='all'"`.
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rush_css::{FontSrc, Stylesheet, Value as Css};
 use rush_dom::{Document, NodeId};
 use rush_engine::ResourceLoader;
-use rush_js::Runtime;
+use rush_js::embed as E;
+use rush_js::{Runtime, Value};
 
-use crate::state::{with, Purpose, State, Target, Task};
+use crate::dom::{arg, js_str, opt_str, rt_bool, str_arg, R};
+use crate::state::{with, DomMutation, Purpose, State, Target, Task};
+use crate::wrap::{node_of, this_node};
 
 /// `media` de `<link>`/`<style>` que vale para a tela (o mesmo critério
 /// do motor no carregamento).
@@ -33,31 +36,110 @@ fn is_stylesheet_link(doc: &Document, id: NodeId) -> bool {
     })
 }
 
+/// De onde vem cada folha de `State::sheets` (as duas listas andam juntas).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SheetKey {
+    /// Folha do carregamento, pela posição original.
+    Base(u32),
+    Text(Rc<str>),
+    Url(Rc<str>),
+}
+
+/// CSSOM de uma página: o que o JS mudou por cima dos elementos.
+#[derive(Default)]
+pub(crate) struct Cssom {
+    /// Regras (texto) das folhas que o JS leu ou mudou. Vale no lugar do
+    /// texto do `<style>` ou do arquivo do `<link>` se `edited`.
+    pub rules: HashMap<NodeId, Vec<Rc<str>>>,
+    pub edited: HashSet<NodeId>,
+    pub disabled: HashSet<NodeId>,
+    /// `adoptedStyleSheets` por documento/shadow root: os `<style>`
+    /// (destacados) que representam cada folha construída.
+    pub adopted: HashMap<NodeId, Vec<NodeId>>,
+    /// Elementos que fazem o papel de `rule.style` (ver `cssom.js`).
+    pub rule_nodes: HashSet<NodeId>,
+    /// Quantas vezes o texto de cada `<style>` mudou.
+    pub revs: HashMap<NodeId, u32>,
+}
+
+impl Cssom {
+    pub fn forget(&mut self, id: NodeId) {
+        self.rules.remove(&id);
+        self.edited.remove(&id);
+        self.disabled.remove(&id);
+        self.adopted.remove(&id);
+        self.rule_nodes.remove(&id);
+        self.revs.remove(&id);
+    }
+}
+
 /// Anota o que já está nas folhas base (chamado ao criar o runtime).
 pub(crate) fn init(s: &mut State, base_count: usize) {
-    s.base_sheets = base_count;
+    s.sheet_keys = (0..base_count as u32).map(SheetKey::Base).collect();
+    let hrefs: Vec<Option<String>> = s
+        .sheets
+        .iter()
+        .map(|x| x.href.as_deref().map(str::to_string))
+        .collect();
+    // Cada elemento é dono das folhas até a dele (os `@import` vêm antes).
+    let mut at = 0;
+    let mut own = |want: Option<&str>| -> (u32, u32) {
+        let hit = (at..hrefs.len()).find(|&i| hrefs[i].as_deref() == want);
+        match hit {
+            Some(i) => {
+                let r = (at as u32, i as u32 + 1);
+                at = i + 1;
+                r
+            }
+            None => (0, 0),
+        }
+    };
     let mut links = Vec::new();
-    let mut styles = Vec::new();
+    let mut base = HashMap::new();
     for n in s.doc.descendants(NodeId::ROOT) {
         let Some(e) = s.doc.element(n) else { continue };
-        if !media_ok(e.attr("media")) {
+        if in_noscript(&s.doc, n) || !media_ok(e.attr("media")) {
             continue;
         }
         match &*e.tag {
-            "style" => styles.push(n),
+            "style" => {
+                base.insert(n, own(None));
+            }
             "link" if is_stylesheet_link(&s.doc, n) => {
                 if let Some(u) = e
                     .attr("href")
                     .and_then(|h| crate::url::resolve(&s.base_url(), h))
                 {
+                    base.insert(n, own(Some(&u)));
                     links.push((n, u));
                 }
             }
             _ => {}
         }
     }
-    s.initial_styles = styles;
+    s.base_nodes = base;
     s.initial_links = links;
+}
+
+fn in_noscript(doc: &Document, n: NodeId) -> bool {
+    let mut cur = doc.parent(n);
+    while let Some(p) = cur {
+        if doc.is_tag(p, "noscript") {
+            return true;
+        }
+        cur = doc.parent(p);
+    }
+    false
+}
+
+/// O texto de um `<style>` mudou: vale o texto novo, sem as regras do CSSOM.
+pub(crate) fn text_changed(s: &mut State, style: NodeId) {
+    s.base_nodes.remove(&style);
+    s.cssom.rules.remove(&style);
+    s.cssom.edited.remove(&style);
+    *s.cssom.revs.entry(style).or_default() += 1;
+    s.sheets_dirty = true;
+    s.record_mutation(DomMutation::StyleSheets);
 }
 
 /// Um `<link>` entrou no documento ou mudou (`href`, `rel`, `media`).
@@ -168,75 +250,434 @@ pub(crate) fn ensure(s: &mut State) {
 fn rebuild(s: &mut State) {
     s.sheets_dirty = false;
     s.sheets_gen += 1;
-    s.sheets.truncate(s.base_sheets);
-    let mut add: Vec<Rc<Stylesheet>> = Vec::new();
+    let mut want: Vec<SheetKey> = Vec::new();
     let base = s.base_url();
-    for n in s.doc.descendants(NodeId::ROOT) {
-        let Some(e) = s.doc.element(n) else { continue };
-        let mut in_noscript = false;
-        let mut cur = s.doc.parent(n);
-        while let Some(p) = cur {
-            if s.doc.is_tag(p, "noscript") {
-                in_noscript = true;
-                break;
-            }
-            cur = s.doc.parent(p);
-        }
-        if in_noscript {
+    let nodes: Vec<NodeId> = s
+        .doc
+        .descendants(NodeId::ROOT)
+        .filter(|&n| matches!(s.doc.tag(n), Some("style" | "link")))
+        .collect();
+    for n in nodes {
+        if in_noscript(&s.doc, n) || s.cssom.disabled.contains(&n) {
             continue;
         }
-        match &*e.tag {
-            "style" => {
-                if !media_ok(e.attr("media")) {
-                    continue;
-                }
-                let text = match s.cssom_text.get(&n) {
-                    Some(t) => t.clone(),
-                    None if s.initial_styles.contains(&n) => continue,
-                    None => s.doc.text_content(n),
-                };
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let key = format!("text:{text}");
-                let sheet = match s.sheet_cache.get(&key) {
-                    Some(sh) => sh.clone(),
-                    None => {
-                        let mut sh = rush_css::parse_stylesheet(&text);
-                        let loader = s.loader.clone();
-                        absolutize_urls(&mut sh, &base, loader.as_ref());
-                        let sh = Rc::new(sh);
-                        s.sheet_cache.insert(key, sh.clone());
-                        sh
-                    }
-                };
-                add.push(sheet);
+        let Some(e) = s.doc.element(n) else { continue };
+        if !media_ok(e.attr("media")) {
+            continue;
+        }
+        let is_style = &*e.tag == "style";
+        let url = if is_style {
+            None
+        } else {
+            if !is_stylesheet_link(&s.doc, n) || e.attr("disabled").is_some() {
+                continue;
             }
-            "link" if is_stylesheet_link(&s.doc, n) => {
-                if !media_ok(e.attr("media")) || e.attr("disabled").is_some() {
-                    continue;
+            match e.attr("href").and_then(|h| crate::url::resolve(&base, h)) {
+                Some(u) => Some(u),
+                None => continue,
+            }
+        };
+        if s.cssom.edited.contains(&n) {
+            want.push(SheetKey::Text(rules_text(s, n)));
+            continue;
+        }
+        if let Some(&(a, b)) = s.base_nodes.get(&n) {
+            let same = url.is_none()
+                || s.initial_links
+                    .iter()
+                    .any(|(i, u)| *i == n && Some(u) == url.as_ref());
+            if same {
+                want.extend((a..b).map(SheetKey::Base));
+                continue;
+            }
+        }
+        match url {
+            None => {
+                let text = s.doc.text_content(n);
+                if !text.trim().is_empty() {
+                    want.push(SheetKey::Text(text.into()));
                 }
-                let Some(url) = e.attr("href").and_then(|h| crate::url::resolve(&base, h)) else {
-                    continue;
-                };
-                if s.initial_links.iter().any(|(i, u)| *i == n && *u == url) {
-                    continue;
+            }
+            Some(u) => {
+                if s.sheet_cache.contains_key(&format!("url:{u}")) {
+                    want.push(SheetKey::Url(u.into()));
                 }
-                if let Some(sh) = s.sheet_cache.get(&format!("url:{url}")) {
-                    add.push(sh.clone());
+            }
+        }
+    }
+    for n in s
+        .cssom
+        .adopted
+        .get(&NodeId::ROOT)
+        .cloned()
+        .unwrap_or_default()
+    {
+        if !s.cssom.disabled.contains(&n) {
+            want.push(SheetKey::Text(rules_text(s, n)));
+        }
+    }
+    // As folhas que continuam só mudam de lugar; copiar folhas grandes a
+    // cada `<style>` novo custaria caro.
+    let mut have: HashMap<SheetKey, Vec<Stylesheet>> = HashMap::new();
+    let keys = std::mem::take(&mut s.sheet_keys);
+    for (k, sh) in keys.into_iter().zip(std::mem::take(&mut s.sheets)) {
+        have.entry(k).or_default().push(sh);
+    }
+    for (k, sh) in s.sheet_store.drain() {
+        have.entry(k).or_default().push(sh);
+    }
+    for k in &want {
+        let old = have.get_mut(k).and_then(Vec::pop);
+        let sh = match old {
+            Some(sh) => sh,
+            None => match k {
+                SheetKey::Text(t) => {
+                    let mut sh = rush_css::parse_stylesheet(t);
+                    let loader = s.loader.clone();
+                    absolutize_urls(&mut sh, &base, loader.as_ref());
+                    sh
                 }
+                SheetKey::Url(u) => match s.sheet_cache.get(&format!("url:{u}")) {
+                    Some(sh) => (**sh).clone(),
+                    None => Stylesheet::default(),
+                },
+                SheetKey::Base(_) => Stylesheet::default(),
+            },
+        };
+        s.sheets.push(sh);
+    }
+    s.sheet_keys = want;
+    // Folhas do carregamento fora de uso (elemento removido ou desativado)
+    // ficam guardadas: podem voltar.
+    for (k, mut v) in have {
+        if matches!(k, SheetKey::Base(_)) {
+            if let Some(sh) = v.pop() {
+                s.sheet_store.insert(k, sh);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- CSSOM
+
+/// Separa um texto CSS em regras de primeiro nível, sem os comentários.
+pub(crate) fn split_rules(css: &str) -> Vec<String> {
+    let b = css.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut i, mut start, mut depth) = (0, 0, 0i32);
+    let mut push = |cur: &mut String| {
+        let t = cur.trim();
+        if !t.is_empty() && t != ";" {
+            out.push(t.to_string());
+        }
+        cur.clear();
+    };
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                cur.push_str(&css[start..i]);
+                i = css[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+                start = i;
+                continue;
+            }
+            b'<' if depth == 0 && css[i..].starts_with("<!--") => {
+                cur.push_str(&css[start..i]);
+                i += 4;
+                start = i;
+                continue;
+            }
+            b'-' if depth == 0 && css[i..].starts_with("-->") => {
+                cur.push_str(&css[start..i]);
+                i += 3;
+                start = i;
+                continue;
+            }
+            b'\\' => i += 1,
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q && b[i] != b'\n' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' => depth = (depth - 1).max(0),
+            b'}' => {
+                depth -= 1;
+                if depth <= 0 {
+                    depth = 0;
+                    cur.push_str(&css[start..=i]);
+                    start = i + 1;
+                    push(&mut cur);
+                }
+            }
+            b';' if depth == 0 => {
+                // `@import ...;`; um `;` solto entre regras é ignorado.
+                cur.push_str(&css[start..=i]);
+                start = i + 1;
+                push(&mut cur);
             }
             _ => {}
         }
+        i += 1;
     }
-    // O cache não cresce sem limite: guarda só o que está em uso.
-    if s.sheet_cache.len() > 64 + add.len() {
-        let used: Vec<*const Stylesheet> = add.iter().map(Rc::as_ptr).collect();
-        s.sheet_cache
-            .retain(|k, v| k.starts_with("url:") || used.contains(&Rc::as_ptr(v)));
+    if start < b.len() {
+        cur.push_str(&css[start..]);
     }
-    for sh in add {
-        s.sheets.push((*sh).clone());
+    // Bloco aberto até o fim do texto: fecha como o parser fecharia.
+    if depth > 0 {
+        for _ in 0..depth {
+            cur.push('}');
+        }
+        push(&mut cur);
+    } else if cur.trim_start().starts_with('@') {
+        push(&mut cur);
+    }
+    out
+}
+
+fn rules_text(s: &State, id: NodeId) -> Rc<str> {
+    let Some(v) = s.cssom.rules.get(&id) else {
+        return s.doc.text_content(id).into();
+    };
+    let mut t = String::with_capacity(v.iter().map(|r| r.len() + 1).sum());
+    for r in v {
+        t.push_str(r);
+        t.push('\n');
+    }
+    t.into()
+}
+
+/// As regras de uma folha mudaram.
+fn rules_changed(s: &mut State, id: NodeId) {
+    s.cssom.edited.insert(id);
+    let connected = s.doc.root_of(id) == NodeId::ROOT;
+    let mut roots: Vec<NodeId> = s
+        .cssom
+        .adopted
+        .iter()
+        .filter(|(_, v)| v.contains(&id))
+        .map(|(r, _)| *r)
+        .collect();
+    if s.doc.in_shadow_tree(id) {
+        roots.push(s.doc.root_of(id));
+    }
+    if connected || roots.contains(&NodeId::ROOT) {
+        s.sheets_dirty = true;
+        s.record_mutation(DomMutation::StyleSheets);
+    }
+    for r in roots {
+        if r != NodeId::ROOT {
+            sync_shadow(s, r);
+        }
+    }
+}
+
+/// Entrega ao estilo as folhas de um shadow root que não estão no texto dos
+/// `<style>` dele (`Document::adopted_css`).
+pub(crate) fn sync_shadow(s: &mut State, root: NodeId) {
+    let mut css = String::new();
+    let edited: Vec<NodeId> = s
+        .doc
+        .descendants(root)
+        .filter(|n| s.cssom.edited.contains(n))
+        .collect();
+    let adopted = s.cssom.adopted.get(&root).cloned().unwrap_or_default();
+    for n in edited.into_iter().chain(adopted) {
+        if !s.cssom.disabled.contains(&n) {
+            css.push_str(&rules_text(s, n));
+            css.push('\n');
+        }
+    }
+    let css = (!css.is_empty()).then(|| std::sync::Arc::<str>::from(css));
+    if s.doc.adopted_css(root) != css.as_ref() {
+        s.doc.set_adopted_css(root, css);
+        if s.doc.is_connected(root) {
+            s.record_mutation(DomMutation::StyleSheets);
+        }
+    }
+}
+
+/// Texto da folha de um `<style>`/`<link>` como carregada.
+fn source_text(id: NodeId) -> Option<String> {
+    let (url, loader, base) = with(|s| {
+        if !s.doc.is_tag(id, "link") {
+            return (None, s.loader.clone(), String::new());
+        }
+        let base = s.base_url();
+        let u = s
+            .doc
+            .element(id)
+            .and_then(|e| e.attr("href"))
+            .and_then(|h| crate::url::resolve(&base, h));
+        (u, s.loader.clone(), base)
+    });
+    match url {
+        // A folha já veio uma vez: sai do cache HTTP.
+        Some(u) => {
+            let req =
+                rush_engine::Request::subresource(&u, rush_engine::Destination::Style, Some(&base));
+            let res = loader.request(&req).ok()?;
+            res.ok()
+                .then(|| rush_engine::decode_text(&res.body, &res.content_type()))
+        }
+        None => Some(with(|s| s.doc.text_content(id))),
+    }
+}
+
+fn load_rules(id: NodeId) {
+    if with(|s| s.cssom.rules.contains_key(&id)) {
+        return;
+    }
+    let text = source_text(id).unwrap_or_default();
+    let rules: Vec<Rc<str>> = split_rules(&text).into_iter().map(Rc::from).collect();
+    with(|s| s.cssom.rules.insert(id, rules));
+}
+
+/// `N.sheetRules(el)`: textos das regras.
+fn sheet_rules(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    load_rules(id);
+    let v = with(|s| s.cssom.rules.get(&id).cloned().unwrap_or_default());
+    let vals: Vec<Value> = v.iter().map(|t| js_str(rt, t)).collect();
+    Ok(rt.new_array(&vals))
+}
+
+/// `N.sheetEdit(el, índice, quantas saem, texto|null)`; índice -1 troca
+/// a folha inteira pelo texto.
+fn sheet_edit(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    let at = crate::dom::num_arg(rt, args, 1)?;
+    let out = crate::dom::num_arg(rt, args, 2)? as usize;
+    let text = opt_str(rt, arg(args, 3))?;
+    if at < 0.0 {
+        let rules: Vec<Rc<str>> = split_rules(&text.unwrap_or_default())
+            .into_iter()
+            .filter(|r| !r.starts_with("@import"))
+            .map(Rc::from)
+            .collect();
+        with(|s| s.cssom.rules.insert(id, rules));
+    } else {
+        load_rules(id);
+        with(|s| {
+            let v = s.cssom.rules.entry(id).or_default();
+            let at = (at as usize).min(v.len());
+            let end = (at + out).min(v.len());
+            v.splice(at..end, text.map(Rc::from));
+        });
+    }
+    with(|s| rules_changed(s, id));
+    Ok(Value::Undefined)
+}
+
+fn split_js(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let t = str_arg(rt, args, 0)?;
+    let vals: Vec<Value> = split_rules(&t).iter().map(|t| js_str(rt, t)).collect();
+    Ok(rt.new_array(&vals))
+}
+
+/// `N.sheetState(el)`: 0 sem folha, 1 pronta, 2 de outra origem (mais 4
+/// vezes o número da versão do texto).
+fn sheet_state(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    let v = with(|s| {
+        let root = s.doc.shadow_including_root(id);
+        if !crate::nodes::is_document(s, root) {
+            return 0;
+        }
+        let Some(e) = s.doc.element(id) else { return 0 };
+        if &*e.tag == "style" {
+            let t = e.attr("type").unwrap_or("").trim();
+            let ok = t.is_empty() || t.eq_ignore_ascii_case("text/css");
+            let rev = s.cssom.revs.get(&id).copied().unwrap_or(0);
+            return if ok { 1 + 4 * rev } else { 0 };
+        }
+        if !is_stylesheet_link(&s.doc, id) || e.attr("disabled").is_some() {
+            return 0;
+        }
+        let Some(u) = e
+            .attr("href")
+            .and_then(|h| crate::url::resolve(&s.base_url(), h))
+        else {
+            return 0;
+        };
+        let base = s.initial_links.iter().any(|(n, x)| *n == id && *x == u)
+            && s.base_nodes.get(&id).map_or(true, |r| r.1 > r.0);
+        if !base && !s.sheet_cache.contains_key(&format!("url:{u}")) {
+            return 0;
+        }
+        let same = rush_engine::same_origin(&u, &s.url.href());
+        let cors = e.attr("crossorigin").is_some();
+        if same || cors {
+            1
+        } else {
+            2
+        }
+    });
+    Ok(Value::Number(v as f64))
+}
+
+fn sheet_disable(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    let on = rt_bool(rt, arg(args, 1));
+    with(|s| {
+        let changed = if on {
+            s.cssom.disabled.insert(id)
+        } else {
+            s.cssom.disabled.remove(&id)
+        };
+        if changed {
+            let was = s.cssom.edited.contains(&id);
+            rules_changed(s, id);
+            if !was {
+                s.cssom.edited.remove(&id);
+            }
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+/// `N.adoptSheets(raiz, [style...])`.
+fn adopt_sheets(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let root = this_node(rt, arg(args, 0))?;
+    let nodes: Vec<NodeId> = E::array_values(rt, arg(args, 1))
+        .into_iter()
+        .filter_map(|v| node_of(rt, v))
+        .collect();
+    with(|s| {
+        s.cssom.adopted.insert(root, nodes);
+        if root == NodeId::ROOT {
+            s.sheets_dirty = true;
+            s.record_mutation(DomMutation::StyleSheets);
+        } else {
+            sync_shadow(s, root);
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+/// `N.watchStyle(el)`: mudanças no `style` de `el` chamam o gancho
+/// `ruleStyle` (o `style` de uma regra é o de um elemento destacado).
+fn watch_style(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    with(|s| s.cssom.rule_nodes.insert(id));
+    Ok(Value::Undefined)
+}
+
+pub(crate) fn install(rt: &mut Runtime, n: Value) {
+    for (name, f, len) in [
+        ("sheetRules", sheet_rules as rush_js::NativeFn, 1),
+        ("sheetEdit", sheet_edit, 4),
+        ("cssSplit", split_js, 1),
+        ("sheetState", sheet_state, 1),
+        ("sheetDisable", sheet_disable, 2),
+        ("adoptSheets", adopt_sheets, 2),
+        ("watchStyle", watch_style, 1),
+    ] {
+        rt.define_function(n, name, f, len);
     }
 }
 

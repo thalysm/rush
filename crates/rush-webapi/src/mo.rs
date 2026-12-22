@@ -54,6 +54,7 @@ fn deliver(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
         let list = records_value(rt, &recs);
         call_hook(rt, "moDeliver", &[Value::Number(id as f64), list]);
     }
+    crate::nodes::signal_slots(rt);
     Ok(Value::Undefined)
 }
 

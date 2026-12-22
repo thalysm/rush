@@ -512,7 +512,11 @@ pub(crate) struct State {
     pub style_proto: Option<Root>,
     pub computed_proto: Option<Root>,
     pub token_list_proto: Option<Root>,
-    pub nodelist_proto: Option<Root>,
+    /// Documentos secundários, coleções vivas, componentes e slots.
+    pub nodes: crate::nodes::Nodes,
+    pub(crate) ranges: crate::ranges::Ranges,
+    /// Mutações em andamento que registram um só `MutationRecord` no fim.
+    pub mute_records: bool,
     /// `el.style`, `el.classList`, `el.dataset` (um por nó, criados sob demanda).
     pub style_objs: HashMap<NodeId, Root>,
     pub classlist_objs: HashMap<NodeId, Root>,
@@ -572,15 +576,19 @@ pub(crate) struct State {
     /// Relógio do último quadro de animação (ms; quadros a ~60 Hz).
     pub last_frame: f64,
 
-    /// Folhas inseridas por JS (por elemento), anexadas às do carregamento.
-    pub base_sheets: usize,
+    /// Origem de cada folha de `sheets` (ver `sheets.rs`).
+    pub(crate) sheet_keys: Vec<crate::sheets::SheetKey>,
+    /// Folhas do carregamento fora de uso (elemento removido).
+    pub(crate) sheet_store: HashMap<crate::sheets::SheetKey, Stylesheet>,
+    pub(crate) cssom: crate::sheets::Cssom,
+    /// Elementos do HTML → intervalo das folhas deles em `Base(n)`.
+    pub base_nodes: HashMap<NodeId, (u32, u32)>,
     pub sheet_cache: HashMap<String, Rc<Stylesheet>>,
     pub sheets_dirty: bool,
     /// Muda a cada recálculo das folhas (chave de caches).
     pub sheets_gen: u64,
     /// `<link>` cujas folhas já estão na base (nó, URL).
     pub initial_links: Vec<(NodeId, String)>,
-    pub initial_styles: Vec<NodeId>,
     /// `<link>` inseridos por JS esperando a folha (nó, URL).
     pub pending_links: Vec<(NodeId, String)>,
 
@@ -603,7 +611,6 @@ pub(crate) struct State {
     pub module_defer_block: bool,
 
     pub selector_cache: HashMap<String, Rc<Vec<Selector>>>,
-    pub id_index: Option<(u64, HashMap<String, NodeId>)>,
     /// Caixas do último layout (por nó) e a época do documento delas.
     pub boxes: Option<(u64, HashMap<NodeId, BoxRect>)>,
     /// Geração das folhas usada na última atualização de `boxes`.
@@ -627,6 +634,8 @@ pub(crate) struct State {
     pub clipboard_out: Option<String>,
     /// Texto atualmente selecionado na página (para `window.getSelection()`).
     pub selection_text: String,
+    /// Conta as seleções feitas pela pessoa (o JS descarta a dele).
+    pub selection_seq: u32,
     /// `true` quando o JS chamou `getSelection().removeAllRanges()` / `empty()`.
     pub selection_cleared: bool,
     /// Controle `<input type="range">` sendo arrastado.
@@ -684,6 +693,12 @@ pub(crate) struct State {
     pub post_messages: Vec<(String, String, bool)>,
     /// Arquivos selecionados por nó `<input type="file">`.
     pub input_files: HashMap<NodeId, Vec<PickedFileData>>,
+    /// Muda a cada troca de arquivos (o JS guarda a `FileList` pronta).
+    pub files_seq: u32,
+    /// URLs `blob:` criadas pela página.
+    pub blobs: rush_engine::blob::Owned,
+    /// Imagens da página, emprestadas enquanto o JS roda.
+    pub images: rush_layout::Images,
     /// Pedidos pendentes de seletor nativo de arquivos.
     pub pending_file_picks: Vec<FilePickerRequest>,
     pub next_file_pick_id: u32,
@@ -691,8 +706,6 @@ pub(crate) struct State {
     pub file_pick_nodes: HashMap<u32, NodeId>,
     /// Corpos de respostas de `fetch` ainda não lidos: (id, tipo, bytes).
     pub bodies: VecDeque<(u32, String, Vec<u8>)>,
-    /// Texto das folhas de `<style>` mexidas por CSSOM (`insertRule`).
-    pub cssom_text: HashMap<NodeId, String>,
     /// `performance.timeOrigin` (ms desde a época Unix).
     pub time_origin_epoch_ms: f64,
     /// Estilos calculados para `getComputedStyle` (época do documento).
@@ -728,7 +741,9 @@ impl State {
             style_proto: None,
             computed_proto: None,
             token_list_proto: None,
-            nodelist_proto: None,
+            nodes: crate::nodes::Nodes::default(),
+            ranges: Default::default(),
+            mute_records: false,
             style_objs: HashMap::new(),
             classlist_objs: HashMap::new(),
             dataset_objs: HashMap::new(),
@@ -767,12 +782,14 @@ impl State {
             time_origin: Instant::now(),
             skew_ms: 0.0,
             last_frame: f64::NEG_INFINITY,
-            base_sheets: 0,
+            sheet_keys: Vec::new(),
+            sheet_store: HashMap::new(),
+            cssom: Default::default(),
+            base_nodes: HashMap::new(),
             sheet_cache: HashMap::new(),
             sheets_dirty: false,
             sheets_gen: 0,
             initial_links: Vec::new(),
-            initial_styles: Vec::new(),
             pending_links: Vec::new(),
             import_map: Default::default(),
             script_cache: HashMap::new(),
@@ -786,7 +803,6 @@ impl State {
             modules_pending: 0,
             module_defer_block: true,
             selector_cache: HashMap::new(),
-            id_index: None,
             boxes: None,
             sync_layout_sheets_gen: u64::MAX,
             last_sync_layout: None,
@@ -799,6 +815,7 @@ impl State {
             dirty_value: None,
             clipboard_out: None,
             selection_text: String::new(),
+            selection_seq: 0,
             selection_cleared: false,
             active_range: None,
             active_media_scrub: None,
@@ -834,11 +851,13 @@ impl State {
             has_opener: false,
             post_messages: Vec::new(),
             input_files: HashMap::new(),
+            files_seq: 0,
+            blobs: Default::default(),
+            images: Default::default(),
             pending_file_picks: Vec::new(),
             next_file_pick_id: 1,
             file_pick_nodes: HashMap::new(),
             bodies: VecDeque::new(),
-            cssom_text: HashMap::new(),
             time_origin_epoch_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64() * 1000.0),

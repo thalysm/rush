@@ -290,6 +290,21 @@ pub(crate) fn bytes_value(rt: &mut Runtime, b: &[u8]) -> Value {
     rt.new_array(&vals)
 }
 
+/// `blobPut(url, bytes, tipo)`.
+fn blob_put(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let url = str_arg(rt, args, 0)?;
+    let bytes = bytes_of(rt, arg(args, 1))?;
+    let ty = str_arg(rt, args, 2)?;
+    with(|s| s.blobs.put(&url, bytes, &ty));
+    Ok(Value::Undefined)
+}
+
+fn blob_drop(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let url = str_arg(rt, args, 0)?;
+    with(|s| s.blobs.remove(&url));
+    Ok(Value::Undefined)
+}
+
 fn text_encode(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let v = arg(args, 0);
     let s = if v.is_undefined() {
@@ -1070,22 +1085,6 @@ fn scroll_by(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-// -------------------------------------------------------------- folhas CSSOM
-
-/// `N.setSheetText(styleEl, css)`: texto da folha de um `<style>` mudado
-/// por `insertRule`/`deleteRule` (CSS-in-JS em modo rápido).
-fn set_sheet_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let Some(id) = node_of(rt, arg(args, 0)) else {
-        return Ok(Value::Undefined);
-    };
-    let css = str_arg(rt, args, 1)?;
-    with(|s| {
-        s.cssom_text.insert(id, css);
-        s.sheets_dirty = true;
-    });
-    Ok(Value::Undefined)
-}
-
 // ------------------------------------------------------------------ outros
 
 fn log(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
@@ -1174,17 +1173,6 @@ fn cookie_enabled(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(Value::Bool(true))
 }
 
-fn attach_shadow(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let Some(host) = node_of(rt, arg(args, 0)) else {
-        return Ok(Value::Undefined);
-    };
-    let Some(root) = node_of(rt, arg(args, 1)) else {
-        return Ok(Value::Undefined);
-    };
-    with(|s| s.doc.set_shadow_root(host, root));
-    Ok(Value::Undefined)
-}
-
 fn iframe_set_html(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let Some(node) = node_of(rt, arg(args, 0)) else {
         return Ok(Value::Undefined);
@@ -1233,8 +1221,9 @@ fn post_message_child(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 
 /// Instala as nativas no objeto `N` (para o prelúdio) e as globais diretas.
 fn get_selection_text(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let text = with(|s| s.selection_text.clone());
-    Ok(rt.new_string(&text))
+    let (text, seq) = with(|s| (s.selection_text.clone(), s.selection_seq));
+    let text = rt.new_string(&text);
+    Ok(rt.new_array(&[Value::Number(seq as f64), text]))
 }
 
 fn set_fullscreen_js(_rt: &mut Runtime, _: Value, args: &[Value]) -> R {
@@ -1312,7 +1301,6 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("hit", hit, 2),
         ("hits", hits, 2),
         ("viewport", viewport, 0),
-        ("setSheetText", set_sheet_text, 2),
         ("log", log, 1),
         ("error", error, 1),
         ("isDark", is_dark, 0),
@@ -1325,12 +1313,18 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("moObserve", crate::mo::observe, 3),
         ("moDisconnect", crate::mo::disconnect, 1),
         ("moTake", crate::mo::take_records, 1),
-        ("attachShadow", attach_shadow, 2),
         ("iframeSetHtml", iframe_set_html, 2),
         ("newRealm", new_realm, 0),
         ("postMessageOpener", post_message_opener, 2),
         ("postMessageChild", post_message_child, 2),
         ("pickFile", crate::dom::pick_file, 1),
+        ("inputFiles", crate::dom::input_files, 1),
+        ("inputFilesSeq", crate::dom::input_files_seq, 1),
+        ("setInputFiles", crate::dom::set_input_files, 2),
+        ("formSubmit", crate::dom::form_submit_native, 2),
+        ("blobPut", blob_put, 3),
+        ("blobDrop", blob_drop, 1),
+        ("contentBox", crate::computed::content_box, 1),
         ("mediaPlay", crate::dom::media_play_js, 1),
         ("mediaSetRate", crate::dom::media_set_rate_js, 2),
         ("setFullscreen", set_fullscreen_js, 1),

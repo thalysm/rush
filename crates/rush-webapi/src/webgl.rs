@@ -29,6 +29,8 @@ pub(crate) struct GlState {
     pub decoder: Option<Arc<dyn ImageDecoder>>,
     /// Imagens decodificadas para texturas, por URL.
     pub images: HashMap<String, Option<Arc<DomImage>>>,
+    /// As mesmas, prontas para desenhar num canvas 2D.
+    pub bitmaps: HashMap<String, Arc<rush_gfx::Image>>,
     /// Quadros de vídeo atuais (copiados da página a cada entrada).
     pub videos: HashMap<u32, Arc<rush_gfx::Image>>,
 }
@@ -114,22 +116,75 @@ pub(crate) fn data_url(s: &State, id: NodeId) -> Option<String> {
     )))
 }
 
-/// Tamanho natural de um `<img>` (só quando há WebGL na página: decodifica).
+/// Tamanho natural de um `<img>`: o da imagem que a página já tem ou, para
+/// uma que não está na árvore (`new Image()`), o da imagem decodificada.
 pub(crate) fn natural_size(s: &mut State, id: NodeId) -> Option<(u32, u32)> {
-    if s.webgl.ctxs.is_empty() {
+    let known = s
+        .doc
+        .element(id)
+        .and_then(rush_layout::img_key)
+        .and_then(|k| s.images.get(k))
+        .map(|p| (p.width.round() as u32, p.height.round() as u32));
+    if known.is_some() {
+        return known;
+    }
+    if s.doc.is_connected(id) && s.webgl.ctxs.is_empty() {
         return None;
     }
     let url = img_url(s, id)?;
     load_url(s, &url).map(|d| (d.w, d.h))
 }
 
+/// Fonte de `drawImage`/`createPattern` com o tamanho natural dela (o da
+/// imagem guardada pode ser menor: a página decodifica no tamanho da tela).
+pub(crate) fn drawable(
+    rt: &mut Runtime,
+    v: Value,
+) -> Result<Option<(Arc<rush_gfx::Image>, f32, f32)>, Value> {
+    let parts = E::array_values(rt, v);
+    let kind = match parts.first() {
+        Some(k) => rt.to_rust_string(*k).map_err(|e| e.value)?,
+        None => return Ok(None),
+    };
+    if kind == "img" || kind == "video" {
+        let id = parts.get(1).copied().unwrap_or_default();
+        let id = NodeId(rt.to_f64(id).map_err(|e| e.value)? as u32);
+        return Ok(with(|s| {
+            if kind == "video" {
+                let v = s.images.get(format!("__video:{}", id.0).as_str())?;
+                return Some((v.image.clone(), v.width, v.height));
+            }
+            let key = s.doc.element(id).and_then(rush_layout::img_key);
+            if let Some(p) = key.and_then(|k| s.images.get(k)) {
+                return Some((p.image.clone(), p.width, p.height));
+            }
+            let url = img_url(s, id)?;
+            if let Some(i) = s.webgl.bitmaps.get(&url) {
+                return Some((i.clone(), i.width as f32, i.height as f32));
+            }
+            let i = Arc::new(dom_to_image(&*load_url(s, &url)?));
+            if s.webgl.bitmaps.len() >= MAX_CACHED_IMAGES {
+                s.webgl.bitmaps.clear();
+            }
+            s.webgl.bitmaps.insert(url, i.clone());
+            Some((i.clone(), i.width as f32, i.height as f32))
+        }));
+    }
+    let d = dom_source(rt, v)?;
+    Ok(d.map(|d| {
+        let i = dom_to_image(&d);
+        let (w, h) = (i.width as f32, i.height as f32);
+        (Arc::new(i), w, h)
+    }))
+}
+
 /// Na entrada: quadros de vídeo atuais (só com contexto WebGL vivo).
-pub(crate) fn enter(s: &mut State, images: &rush_layout::Images) {
+pub(crate) fn enter(s: &mut State) {
     if s.webgl.ctxs.is_empty() {
         return;
     }
     s.webgl.videos.clear();
-    for (k, pic) in images {
+    for (k, pic) in &s.images {
         if let Some(id) = k
             .strip_prefix("__video:")
             .and_then(|x| x.parse::<u32>().ok())
@@ -245,8 +300,8 @@ fn load_url(s: &mut State, url: &str) -> Option<Arc<DomImage>> {
     let bytes = if url.starts_with("data:") {
         data_bytes(url)
     } else {
-        s.loader
-            .fetch(url)
+        rush_engine::blob::resource(url)
+            .unwrap_or_else(|| s.loader.fetch_subresource(url))
             .ok()
             .filter(|r| (200..300).contains(&r.status) || r.status == 0)
             .map(|r| r.body)
