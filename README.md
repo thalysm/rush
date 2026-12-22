@@ -26,10 +26,43 @@ mas ainda erra em muitas páginas e não está pronto para uso diário.
 - **Plataforma:** Windows 10/11 é a única testada continuamente. Parte do
   código já tem caminhos para Linux e macOS, sem garantia de compilar.
 - **JavaScript:** o `rush-js` passa em cerca de 74% do
-  [test262](https://github.com/tc39/test262) oficial (36 253 de 48 815 casos).
+  [test262](https://github.com/tc39/test262) oficial (36 313 de 49 069 casos).
 - **Identidade:** o Rush se apresenta como Rush (User-Agent e Client Hints).
   Ele não finge ser o Chrome: quando um site quebra, a correção é implementar
   o padrão web que falta, não imitar outro navegador.
+
+Situação em 21 de dezembro de 2026.
+
+**Já funciona**
+
+- Abas verticais, fixadas e arrastáveis, espaços de trabalho, favoritos,
+  histórico, downloads, permissões por site e atalhos configuráveis.
+- Foco na página: a janela não tem barra de título. Uma faixa com endereço e
+  botões da janela desce quando o mouse encosta no topo; `Ctrl B` esconde
+  também a barra lateral.
+- Personalização: tema claro ou escuro, cor de destaque, densidade, lado da
+  barra e papel de parede, com ícones próprios animados.
+- Imprimir e salvar como PDF, com pré-visualização e texto pesquisável.
+- Ferramentas de desenvolvedor (`F12`).
+- WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker e MSE.
+- Vídeo protegido: Clear Key e o PlayReady do Windows (veja a Netflix em
+  [Limitações](#limitações-conhecidas)).
+
+**Em andamento**
+
+- Captura de tela (área, elemento, página inteira) e inspetor mais completo.
+- Várias janelas, janela privada, instalador e registro como navegador no Windows.
+- Bloqueador de anúncios, modo leitura e leitor de PDF.
+- Correções de JavaScript, layout e SVG a partir de um teste em 53 sites.
+
+**Na fila**
+
+- Senhas e preenchimento automático, importação de outros navegadores,
+  acessibilidade, corretor e tradução.
+- WebRTC, Web Audio, composição por GPU, HTTP/3, extensões e atualização
+  automática.
+
+O detalhe de cada frente está em [docs/plano-completo.md](docs/plano-completo.md).
 
 ## O que é próprio e o que não é
 
@@ -140,9 +173,16 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `F5` / `Ctrl R` | recarregar |
 | `Ctrl F` / `F3` | procurar na página / próxima ocorrência |
 | `Ctrl +` / `Ctrl -` / `Ctrl 0` | zoom |
+| `Ctrl D` | favoritar a página |
+| `Ctrl H` / `Ctrl J` | histórico / downloads |
+| `Ctrl ,` | configurações |
 | `Ctrl B` | modo compacto (esconde a barra lateral) |
+| `F11` | tela cheia |
+| `F12` / `Ctrl Shift I` | ferramentas de desenvolvedor |
 | `Ctrl P` | imprimir ou salvar como PDF (pré-visualização) |
 | `Esc` | parar o carregamento |
+
+A maioria pode ser trocada em Configurações → Atalhos de teclado.
 
 ## Estrutura
 
@@ -162,14 +202,19 @@ crates/
   rush-font        fontes web, fontes variáveis, moldagem de texto
   rush-unicode     bidi, quebra de linha, grafemas
   rush-js          motor JavaScript
+  rush-wasm        WebAssembly
+  rush-wat         texto do WebAssembly (WAT) para os testes
   rush-webapi      DOM e Web APIs expostos ao rush-js
   rush-engine      fachada do motor e portas (rede, imagens)
   rush-core        abas, histórico, barra de endereço
   rush-net         rede (HTTP/1.1, HTTP/2, TLS do sistema, cookies, cache)
+  rush-storage     armazenamento persistente (IndexedDB, Cache API)
   rush-text        fontes do sistema e escolha de face
   rush-image       imagens (PNG, JPEG, GIF, WebP)
   rush-media       demux de MP4
   rush-codec       decodificação de vídeo
+  rush-cdm         EME: Clear Key e ponto de encaixe de CDMs
+  rush-mfplayer    PlayReady e vídeo protegido pelo Media Foundation
   rush-ipc         protocolo entre processos
   rush-pdf         escritor de PDF próprio (e verificador estrutural)
   rush-sys         processos, sandbox, memória compartilhada e impressoras do sistema
@@ -182,6 +227,10 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 ## Limitações conhecidas
 
 - Muitos sites ainda aparecem com diferenças em relação ao Chrome e ao Firefox.
+- Páginas com animação contínua ainda gastam bem mais CPU do que deveriam:
+  35 a 56% de um núcleo nos dois sites de referência com a página parada
+  (antes da última rodada, cerca de 70%). Medida feita com a máquina ocupada.
+- SVG: degradês saem com uma cor só (correção em andamento).
 - Sem GPU: a pintura é por CPU, de propósito
   ([ADR 0006](docs/adr/0006-renderizacao-por-cpu.md)).
 - WebGL roda na CPU: cenas leves vão bem, PBR e jogos em tela cheia ficam
@@ -190,8 +239,11 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 - Sem extensões e sem sincronização de contas.
 - DRM: EME com Clear Key e, no Windows, PlayReady (SL2000/SL3000) pelo
   Media Foundation do sistema — o vídeo protegido não aparece em capturas
-  de tela, por desenho. Sem Widevine (não há CDM licenciável para isso).
-  Teste local em [bench/drm](bench/drm).
+  de tela, por desenho. Teste local em [bench/drm](bench/drm).
+- **A Netflix ainda não toca.** Sem login, ela só pede Widevine ao Rush, e o
+  Widevine exige licença do Google, que o projeto não tem. O PlayReady está
+  pronto do nosso lado, mas quem escolhe o sistema é o serviço. Nenhum serviço
+  comercial foi testado com conta.
 - Sites com verificação anti-robô pesada podem recusar o Rush.
 
 ## Contribuindo
