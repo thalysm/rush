@@ -1772,6 +1772,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rush-pdfview"
+version = "0.1.0"
+dependencies = [
+ "rush-canvas",
+ "rush-font",
+ "rush-gfx",
+]
+
+[[package]]
 name = "rush-reader"
 version = "0.1.0"
 dependencies = [

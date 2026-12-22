@@ -45,6 +45,7 @@ rush-sys = { path = "crates/rush-sys" }
 rush-storage = { path = "crates/rush-storage" }
 # Impressão: escritor de PDF próprio
 rush-pdf = { path = "crates/rush-pdf" }
+rush-pdfview = { path = "crates/rush-pdfview" }
 
 # Dependências externas: só nas bordas (ver docs/adr/0002)
 winit = "0.30.13"
