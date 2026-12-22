@@ -769,6 +769,13 @@ impl<'a> Lay<'a> {
         };
         let row_y = track_offsets(&row_h, s.row_gap, s.align_content, Some(inner));
 
+        let tracks =
+            |at: &[f32], size: &[f32]| at.iter().copied().zip(size.iter().copied()).collect();
+        crate::probe::record(node, || crate::probe::GridLines {
+            cols: tracks(&col_x, &col_w),
+            rows: tracks(&row_y, &row_h),
+        });
+
         let mut acts = Vec::with_capacity(placed.len());
         for (((p, (m, al)), c), it) in placed.iter().zip(&meta).zip(&cells).zip(&items) {
             let last = c.row.0 + c.row.1 - 1;

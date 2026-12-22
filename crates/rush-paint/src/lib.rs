@@ -2874,12 +2874,27 @@ impl TextSnapshot {
         glyphs: &dyn GlyphSource,
     ) -> Self {
         let mut entries = std::collections::HashMap::new();
+        // Camadas abertas, e quantas delas movem o conteúdo: dentro dessas a
+        // posição do item não diz se ele aparece (um cabeçalho `sticky` preso
+        // no topo tem o texto lá atrás, no começo do documento).
+        let mut layers: Vec<bool> = Vec::new();
+        let mut moved = 0usize;
         for it in items {
-            let DisplayItem::Text { text, font, .. } = it else {
-                continue;
+            let (text, font) = match it {
+                DisplayItem::PushLayer(l) => {
+                    layers.push(l.transform.is_some());
+                    moved += l.transform.is_some() as usize;
+                    continue;
+                }
+                DisplayItem::PopLayer => {
+                    moved -= layers.pop().unwrap_or(false) as usize;
+                    continue;
+                }
+                DisplayItem::Text { text, font, .. } => (text, font),
+                _ => continue,
             };
             let (top, bottom) = it.y_range();
-            if bottom < vis_top || top > vis_bottom {
+            if moved == 0 && (bottom < vis_top || top > vis_bottom) {
                 continue;
             }
             let sf = font.scaled(scale);
@@ -3537,6 +3552,28 @@ mod tests {
             Canvas::text_gamma(Color::rgba(255, 255, 255, 90)),
             white
         ));
+    }
+
+    #[test]
+    fn text_in_a_moved_layer_keeps_its_glyphs() {
+        let text = |t: &str| DisplayItem::Text {
+            x: 0.0,
+            baseline: 20.0,
+            text: t.into(),
+            font: FontSpec::new(12.0),
+            color: Color::BLACK,
+        };
+        let mut l = rush_gfx::Layer::new(Rect::new(0.0, 0.0, 100.0, 30.0));
+        l.transform = Some(rush_gfx::Affine::translate(0.0, 500.0));
+        let items = [
+            text("fora"),
+            DisplayItem::PushLayer(Box::new(l)),
+            text("preso"),
+            DisplayItem::PopLayer,
+        ];
+        let snap = TextSnapshot::build(&items, 1.0, 500.0, 900.0, &NoGlyphs);
+        assert_eq!(snap.entries.len(), 1);
+        assert!(snap.entries.keys().all(|k| k.0 == "preso"));
     }
 
     #[test]

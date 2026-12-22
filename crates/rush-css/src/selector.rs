@@ -49,6 +49,9 @@ pub enum Pseudo {
     /// `:hover`: o elemento ou um descendente está sob o ponteiro. Quem
     /// calcula os estilos informa o estado (ver `rush-style`).
     Hover,
+    /// `:active`: o botão do mouse está apertado no elemento ou num
+    /// descendente (estado informado por quem calcula os estilos).
+    Active,
     /// `:is()` / `:matches()` com seletores complexos (`:is(.group:hover *)`,
     /// a forma do `group-hover:` do Tailwind v4).
     Matches(Vec<Selector>),
@@ -301,6 +304,7 @@ impl Compound {
                     format!(":is({})", inner.join(", "))
                 }
                 Pseudo::Hover => ":hover".into(),
+                Pseudo::Active => ":active".into(),
                 Pseudo::Matches(l) => format!(":is({})", list_css(l)),
                 Pseudo::Where(l) => format!(":where({})", list_css(l)),
                 Pseudo::NotMatches(l) => format!(":not({})", list_css(l)),
@@ -559,9 +563,10 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
                         } else if c.pseudo_element.is_some() {
                             // Depois do pseudo-elemento só estados (`::before:hover`).
                             match simple_pseudo(n) {
-                                p @ (Pseudo::Hover | Pseudo::Focus | Pseudo::FocusVisible) => {
-                                    c.pseudos.push(p)
-                                }
+                                p @ (Pseudo::Hover
+                                | Pseudo::Active
+                                | Pseudo::Focus
+                                | Pseudo::FocusVisible) => c.pseudos.push(p),
                                 _ => c.pseudos.push(Pseudo::Never),
                             }
                         } else {
@@ -617,6 +622,7 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "root" => Pseudo::Root,
         "empty" => Pseudo::Empty,
         "hover" => Pseudo::Hover,
+        "active" => Pseudo::Active,
         "focus" => Pseudo::Focus,
         "focus-visible" => Pseudo::FocusVisible,
         "focus-within" => Pseudo::FocusWithin,

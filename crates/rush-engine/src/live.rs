@@ -684,6 +684,19 @@ impl Live {
         Some(self.restyle(page, m, now, Restyle::Only(forced), false))
     }
 
+    /// Um estado que não vem do documento (`:active`, os forçados pelas
+    /// ferramentas) mudou em `nodes`: recalcula quem pode depender deles.
+    pub fn states_changed(
+        &mut self,
+        page: &Page,
+        nodes: &[NodeId],
+        m: &dyn TextMeasurer,
+        now: f64,
+    ) -> Option<Update> {
+        let forced = rush_style::states_affected(&page.doc, nodes);
+        (!forced.is_empty()).then(|| self.restyle(page, m, now, Restyle::Only(forced), false))
+    }
+
     /// Recalcula a cascata (hover, DOM ou janela mudaram), inicia transições
     /// e decide entre remendar a display list e refazer o layout.
     fn restyle(
@@ -1104,8 +1117,11 @@ impl Live {
     /// (px CSS); elementos fora dela não são atualizados.
     pub fn frame(&mut self, page: &Page, now: f64, view: Rect, m: &dyn TextMeasurer) -> Update {
         let dom = if !self.pending.is_empty() || self.sheets_changed {
-            let up = self.flush_dom(page, m, now);
+            let mut up = self.flush_dom(page, m, now);
             if up.full {
+                // O layout novo nasce sem os deslocamentos dos `sticky`.
+                self.last_view = view;
+                let _ = self.sync_sticky(view, &mut up);
                 return up;
             }
             up
@@ -1241,6 +1257,15 @@ impl Live {
         self.snap = None;
         if let Some(to) = self.snap_target(doc, w) {
             self.box_scrolls.insert(w.node, to);
+            self.stale = true;
+        }
+    }
+
+    /// Rola a caixa de `node` até `to` (o layout limita ao conteúdo).
+    pub fn set_box_scroll(&mut self, node: NodeId, to: [f32; 2]) {
+        let now = self.box_scrolls.get(&node).copied().unwrap_or([0.0; 2]);
+        if now != to {
+            self.box_scrolls.insert(node, to);
             self.stale = true;
         }
     }
@@ -1685,6 +1710,13 @@ impl Live {
             &self.box_scrolls,
             Some(&mut self.layout_cache),
         );
+        // Fica o que coube: um pedido além do fim não segue o conteúdo que
+        // crescer depois.
+        for sc in &tree.scrolls {
+            if let Some(p) = self.box_scrolls.get_mut(&sc.node) {
+                *p = sc.scroll;
+            }
+        }
         self.sticky_offsets.clear();
         // Caixas pedidas (anchors) saem da lista de links.
         self.anchors.clear();
@@ -2654,6 +2686,32 @@ mod tests {
 
     /// Classe trocada pelo DOM: só o que depende dela é recalculado, e uma
     /// mudança de cor não pede layout.
+    #[test]
+    fn sticky_stays_put_after_a_dom_change() {
+        let mut p = page(
+            "<style>body{margin:0}</style><div style='height:50px'></div>\
+             <div id=s style='position:sticky;top:0;height:20px'>a</div>\
+             <div style='height:3000px'></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 200.0, 400.0, 300.0);
+        let y = |l: &Live, n: NodeId| {
+            l.tree.items.iter().find_map(|it| match it {
+                DisplayItem::PushLayer(k) if k.owner == n.0 + 1 => {
+                    Some(k.transform.map_or(0.0, |t| t.f))
+                }
+                _ => None,
+            })
+        };
+        let s = el(&p, "s");
+        l.frame(&p, 10.0, view, &Mono);
+        assert_eq!(y(&l, s), Some(150.0));
+        p.doc.append_text(s, " outra linha");
+        l.invalidate_children(&p, s);
+        assert!(l.frame(&p, 20.0, view, &Mono).full);
+        assert_eq!(y(&l, s), Some(150.0));
+    }
+
     #[test]
     fn attribute_change_restyles_incrementally() {
         let mut p = page(

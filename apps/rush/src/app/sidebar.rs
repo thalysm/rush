@@ -30,7 +30,7 @@ pub(super) enum XHit {
     Bookmark(u64),
     Workspace(u64),
     WorkspaceAdd,
-    /// Rodapé: 0 histórico, 1 favoritos.
+    /// Rodapé: 0 histórico, 1 favoritos, 2 captura de tela.
     Shortcut(u8),
     /// Os três pontos, no canto do rodapé.
     MainMenu,
@@ -53,8 +53,8 @@ pub(super) struct Side {
     pub ws: Vec<(Rect, u64)>,
     pub ws_add: Rect,
     pub ws_label: Rect,
-    /// Histórico e favoritos, no rodapé.
-    pub shortcuts: [Rect; 2],
+    /// Histórico, favoritos e captura de tela, no rodapé.
+    pub shortcuts: [Rect; 3],
     pub menu: Rect,
 }
 
@@ -111,8 +111,8 @@ impl App {
         let iw = g.url.w;
         // Rodapé: depois das configurações e dos downloads da HUD.
         let after = g.downloads.unwrap_or(g.settings);
-        let shortcuts =
-            [0, 1].map(|i| Rect::new(after.right() + 2.0 + i as f32 * 30.0, after.y, 28.0, 28.0));
+        let shortcuts = [0, 1, 2]
+            .map(|i| Rect::new(after.right() + 2.0 + i as f32 * 30.0, after.y, 28.0, 28.0));
         let ws_y = g.settings.y - 36.0;
         let ws_add = Rect::new(left + iw - 28.0, ws_y, 28.0, 28.0);
         let mut ws = Vec::new();
@@ -309,7 +309,8 @@ impl App {
                 self.open_main_menu(Some((r.x, r.y)));
             }
             XHit::Shortcut(0) => self.open_internal("about:history"),
-            XHit::Shortcut(_) => self.open_internal("about:bookmarks"),
+            XHit::Shortcut(1) => self.open_internal("about:bookmarks"),
+            XHit::Shortcut(_) => self.toggle_shot(),
         }
         self.redraw();
     }
@@ -346,10 +347,11 @@ impl App {
         if !theirs || !crate::profile::is_private() {
             return false;
         }
-        self.shared.ask(windows::Request::Normal(crate::launch::Launch {
-            urls: vec![url.to_string()],
-            ..Default::default()
-        }));
+        self.shared
+            .ask(windows::Request::Normal(crate::launch::Launch {
+                urls: vec![url.to_string()],
+                ..Default::default()
+            }));
         true
     }
 
@@ -964,11 +966,11 @@ impl App {
             &state(add),
             now,
         );
-        // Rodapé: histórico e favoritos.
+        // Rodapé: histórico, favoritos e captura de tela.
         for (i, (r, icon)) in side
             .shortcuts
             .iter()
-            .zip([Icon::History, Icon::Star])
+            .zip([Icon::History, Icon::Star, Icon::Screenshot])
             .enumerate()
         {
             let on = hov(XHit::Shortcut(i as u8));

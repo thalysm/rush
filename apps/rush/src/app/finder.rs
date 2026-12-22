@@ -66,6 +66,9 @@ impl App {
             items.push(act(A::ZoomReset, &format!("Zoom normal ({zoom}%)")));
         }
         items.push(act(A::Fullscreen, "Tela cheia"));
+        if self.can_shot() {
+            items.push(act(A::Screenshot, "Capturar tela"));
+        }
         items.push(sep());
         if url.is_some_and(|u| crate::view_source::available(&u)) {
             items.push(act(A::ViewSource, "Ver código-fonte"));
@@ -295,7 +298,11 @@ impl App {
                 p.rrect(row, 8.0, th.active);
             }
             let internal = t.url.starts_with("about:");
-            let host = if internal { "rush" } else { display_host(&t.url) };
+            let host = if internal {
+                "rush"
+            } else {
+                display_host(&t.url)
+            };
             ui::site_badge(p, row.x + 10.0, row.y + row.h / 2.0, host);
             let x = row.x + 38.0;
             let mut right = row.right() - 12.0;

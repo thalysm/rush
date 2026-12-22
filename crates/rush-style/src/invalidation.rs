@@ -106,6 +106,7 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         | Pseudo::Not(_)
         | Pseudo::Is(_)
         | Pseudo::Hover
+        | Pseudo::Active
         | Pseudo::Matches(_)
         | Pseudo::Where(_)
         | Pseudo::NotMatches(_)

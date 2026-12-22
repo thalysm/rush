@@ -896,6 +896,13 @@ mod tests {
         }
         assert!(d.changes_since(pos).is_none(), "descartado: tudo");
         assert_eq!(d.changes_since(d.journal_pos()).unwrap(), &[]);
+        // Igual à última, mas depois de lida: entra de novo (o segundo
+        // `textContent` seguido no mesmo elemento não era repintado).
+        d.append_text(p, "x");
+        let pos = d.journal_pos();
+        d.append_text(p, "x");
+        d.append_text(p, "x");
+        assert_eq!(d.changes_since(pos).unwrap().len(), 1);
         // O mesmo nó mudando de novo depois de lido é uma mudança nova.
         let text = d.first_child(p).unwrap();
         for i in 0..3 {

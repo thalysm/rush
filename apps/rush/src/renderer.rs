@@ -482,7 +482,10 @@ impl Surface {
     }
 }
 
+mod debug;
 mod devtools;
+mod inspect;
+mod shot;
 
 struct PageState {
     page: Page,
@@ -565,9 +568,27 @@ static VS_TICK_US: crate::vstats::Stat = crate::vstats::Stat::new();
 static VS_REBUILD: crate::vstats::Stat = crate::vstats::Stat::new();
 static VS_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
+/// Gesto de toque em curso (o botão esquerdo do mouse no modo responsivo).
+struct Finger {
+    start: (f32, f32),
+    last: (f32, f32),
+    at: Instant,
+    /// Velocidade vertical (px por ms), para o deslize ao soltar.
+    speed: f32,
+    /// A página cancelou o começo do gesto: a rolagem é dela.
+    claimed: bool,
+    moved: bool,
+    scrolling: bool,
+}
+
+/// Quanto o dedo pode tremer e ainda ser um toque (px CSS).
+const TOUCH_SLOP: f32 = 10.0;
+
 struct Renderer {
     /// Agente das ferramentas de desenvolvedor (`renderer/devtools.rs`).
     devtools: devtools::Agent,
+    /// Captura de tela (`renderer/shot.rs`).
+    shot: shot::Shot,
     out: Arc<Out>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
@@ -598,6 +619,10 @@ struct Renderer {
     awaiting_ack: bool,
     last_input: u64,
     mouse: Option<(f32, f32)>,
+    /// Depurador da página.
+    debug: debug::Debug,
+    /// Dedo na tela (modo responsivo com toque).
+    finger: Option<Finger>,
     hover_link: Option<String>,
     cursor: Cursor,
     rehover: bool,
@@ -765,9 +790,12 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         awaiting_ack: false,
         last_input: 0,
         mouse: None,
+        finger: None,
+        debug: Default::default(),
         hover_link: None,
         cursor: Cursor::Default,
         rehover: false,
+        shot: shot::Shot::default(),
         epoch: Instant::now(),
         clock: FrameClock::new(120.0),
         capture: None,
@@ -785,6 +813,8 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         print: None,
         perf: Default::default(),
     };
+    let rx = std::rc::Rc::new(rx);
+    r.debug.rx = Some(rx.clone());
     r.main_loop(&rx);
     if let Some((url, script)) = r.service_worker.take() {
         run_service_worker(&r, &rx, url, script);
@@ -992,7 +1022,8 @@ fn coalesce_events(events: Vec<Event>) -> Vec<Event> {
 
 impl Renderer {
     fn now(&self) -> f64 {
-        self.epoch.elapsed().as_secs_f64() * 1000.0
+        let t = self.shot.frozen_at().unwrap_or_else(Instant::now);
+        t.saturating_duration_since(self.epoch).as_secs_f64() * 1000.0
     }
 
     fn gen(&mut self) -> u64 {
@@ -1003,7 +1034,12 @@ impl Renderer {
     fn main_loop(&mut self, rx: &Receiver<Event>) {
         let mut batch = Vec::new();
         loop {
-            let wait = self.wait_time();
+            let wait = if self.debug.has_deferred() {
+                batch = self.debug.take_deferred();
+                Duration::ZERO
+            } else {
+                self.wait_time()
+            };
             if wait.is_zero() {
                 match rx.try_recv() {
                     Ok(ev) => batch.push(ev),
@@ -1124,6 +1160,7 @@ impl Renderer {
                 }
             }
             self.maybe_capture();
+            self.shot_step();
             self.observe_idle();
             self.devtools_tick();
         }
@@ -1156,7 +1193,15 @@ impl Renderer {
                 until = t;
             }
         };
-        if let Some(js) = self.page.as_ref().and_then(|p| p.js.as_ref()) {
+        if let Some(t) = self.shot.wake() {
+            sooner(t);
+        }
+        let running = self
+            .page
+            .as_ref()
+            .filter(|_| !self.shot.frozen())
+            .and_then(|p| p.js.as_ref());
+        if let Some(js) = running {
             if let Some(w) = js.next_wake() {
                 // Em segundo plano, timers no máximo uma vez por segundo.
                 let w = if self.visible {
@@ -1475,6 +1520,9 @@ impl Renderer {
                     let _ = self.tx.send(Event::Js);
                 }
             }
+            ToRenderer::MediaFrame { id, w, h, rgba } if self.shot.frozen() => {
+                self.shot.hold_frame(id, w, h, rgba);
+            }
             ToRenderer::MediaFrame { id, w, h, rgba } => {
                 if crate::vstats::on() {
                     let now_i = Instant::now();
@@ -1577,6 +1625,8 @@ impl Renderer {
                     }
                 }
             }
+            ToRenderer::Shot(c) => self.shot_command(c),
+            ToRenderer::Device(d) => self.set_device(d),
             // Respondidos na thread leitora.
             ToRenderer::FetchDone { .. }
             | ToRenderer::CookieValue { .. }
@@ -1608,6 +1658,7 @@ impl Renderer {
             return;
         }
         self.nav = c.nav;
+        self.shot_release();
         self.perf.reset();
         let mut media_cmds = Vec::new();
         if let Some(p) = self.page.as_mut() {
@@ -1728,6 +1779,9 @@ impl Renderer {
             pj
         });
         let js = js.map(|mut j| {
+            if !privileged {
+                self.debug_new_page(&mut j);
+            }
             if self.has_opener {
                 j.set_has_opener(&mut page, true);
             }
@@ -1980,6 +2034,9 @@ impl Renderer {
     }
 
     fn pump_js(&mut self) {
+        if self.shot.frozen() {
+            return;
+        }
         let visible = self.visible;
         if !visible {
             if self.last_hidden_pump.elapsed() < Duration::from_secs(1) {
@@ -2068,6 +2125,11 @@ impl Renderer {
         if let Some(y) = out.scroll_y {
             p.scroll.jump(y);
             p.scroll_y = y;
+        }
+        if let Some(live) = p.live.as_mut() {
+            for (n, to) in out.box_scrolls {
+                live.set_box_scroll(n, to);
+            }
         }
         if let Some(t) = out.title {
             self.out.send(&ToBrowser::Title(clip(&t, 2048)));
@@ -2206,6 +2268,10 @@ impl Renderer {
     // ---------------------------------------------------------- entrada
 
     fn input(&mut self, ev: InputEvent) {
+        // Congelada para a captura de tela: só rola.
+        if self.shot.frozen() && !matches!(ev, InputEvent::Wheel { .. } | InputEvent::ScrollTo(_)) {
+            return;
+        }
         // Modo "selecionar elemento" das ferramentas de desenvolvedor: o
         // ponteiro é delas até o botão soltar.
         if self.devtools.inspecting || self.devtools.swallow {
@@ -2228,7 +2294,21 @@ impl Renderer {
                 _ => {}
             }
         }
+        let touch = rush_css::device().is_some_and(|d| d.touch);
         match ev {
+            InputEvent::MouseMove { x, y } if touch => self.finger_move(x, y),
+            InputEvent::MouseDown {
+                x,
+                y,
+                button: Button::Left,
+                mods: m,
+            } if touch => self.finger_down(x, y, m),
+            InputEvent::MouseUp {
+                x,
+                y,
+                button: Button::Left,
+                mods: m,
+            } if touch => self.finger_up(x, y, m),
             InputEvent::MouseMove { x, y } => {
                 self.mouse = Some((x, y));
                 self.mouse_move(x, y);
@@ -2301,6 +2381,34 @@ impl Renderer {
             }
             self.absorb(up);
         }
+    }
+
+    /// Um estado de fora do documento (`:active`, forçado pelas ferramentas)
+    /// mudou em `nodes`.
+    fn states_changed(&mut self, nodes: &[rush_dom::NodeId]) {
+        if nodes.is_empty() {
+            return;
+        }
+        let now = self.now();
+        let Some(p) = self.page.as_mut() else { return };
+        let Some(live) = p.live.as_mut() else { return };
+        self.fonts.set_scope(Some(p.font_owner));
+        if let Some(up) = live.states_changed(&p.page, nodes, &self.fonts, now) {
+            if up.full {
+                if let Some(js) = p.js.as_mut() {
+                    js.sync_boxes(&p.page, live);
+                }
+            }
+            self.absorb(up);
+        }
+    }
+
+    /// Botão esquerdo apertado no ponto (`None`: soltou): `:active`.
+    fn press(&mut self, point: Option<(f32, f32)>) {
+        let Some(p) = self.page.as_ref() else { return };
+        let node = point.and_then(|(x, y)| devtools::element_at(p, x, y));
+        let changed = rush_style::state::set_pressed(&p.page.doc, &p.page.sheets, node);
+        self.states_changed(&changed);
     }
 
     fn link_at_raw(&self, x: f32, y: f32) -> Option<((String, String), bool)> {
@@ -2553,6 +2661,17 @@ impl Renderer {
         }
     }
 
+    /// Diz ao JS quem está pintado sob o ponteiro.
+    fn aim(&mut self, x: f32, y: f32) {
+        let Some(p) = self.page.as_mut().filter(|p| p.js.is_some()) else {
+            return;
+        };
+        let target = devtools::element_at(p, x, y);
+        if let Some(js) = p.js.as_mut() {
+            js.aim(target);
+        }
+    }
+
     fn mouse_move(&mut self, x: f32, y: f32) {
         let mut updated_sel = false;
         if let Some(p) = self.page.as_mut() {
@@ -2578,6 +2697,7 @@ impl Renderer {
             self.full = true;
         }
         self.hover(Some((x, y)));
+        self.aim(x, y);
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
                 js.mouse_move(&mut p.page, x, y);
@@ -2596,6 +2716,10 @@ impl Renderer {
         };
         let mut text_focus = false;
         let mut js_cleared_sel = false;
+        if button == Button::Left {
+            self.press(Some((x, y)));
+        }
+        self.aim(x, y);
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
                 self.fonts.set_scope(Some(p.font_owner));
@@ -2669,8 +2793,10 @@ impl Renderer {
             Button::Middle => rush_webapi::Button::Middle,
             Button::Right => rush_webapi::Button::Right,
         };
+        self.aim(x, y);
         let mut was_dragged = false;
         if button == Button::Left {
+            self.press(None);
             if let Some(p) = self.page.as_mut() {
                 was_dragged = p.sel_moved;
                 p.sel_dragging = false;
@@ -2732,6 +2858,146 @@ impl Renderer {
             url: resolved,
             disposition,
         });
+    }
+
+    // -------------------------------------------- modo de tela responsiva
+
+    fn set_device(&mut self, d: Option<(f32, bool)>) {
+        let new = d.map(|(dpr, touch)| rush_css::Device {
+            dpr: dpr.clamp(0.25, 8.0),
+            touch,
+        });
+        if rush_css::device() == new {
+            return;
+        }
+        rush_css::set_device(new);
+        self.finger = None;
+        self.full = true;
+        if let Some(p) = self.page.as_mut() {
+            // As media queries mudaram: estilos e layout do zero.
+            p.live = None;
+            p.force_image_sync = true;
+            if let Some(js) = p.js.as_mut() {
+                js.device_changed(&mut p.page);
+            }
+        }
+        if new.is_some_and(|d| d.touch) {
+            self.mouse = None;
+            self.hover(None);
+            self.set_link(None);
+        }
+        let _ = self.tx.send(Event::Js);
+    }
+
+    fn touch_event(&mut self, phase: rush_webapi::TouchPhase, x: f32, y: f32, m: Mods) -> bool {
+        let view = (self.view.width, self.view.height);
+        let scrolling = self.finger.as_ref().is_some_and(|f| f.scrolling);
+        let Some(p) = self.page.as_mut() else {
+            return true;
+        };
+        let Some(js) = p.js.as_mut() else { return true };
+        self.fonts.set_scope(Some(p.font_owner));
+        js.touch(
+            &mut p.page,
+            phase,
+            x,
+            y,
+            mods(m),
+            scrolling,
+            view,
+            &self.fonts,
+        )
+    }
+
+    /// O botão do mouse faz as vezes do dedo.
+    fn finger_down(&mut self, x: f32, y: f32, m: Mods) {
+        self.finger = None;
+        self.aim(x, y);
+        let ok = self.touch_event(rush_webapi::TouchPhase::Start, x, y, m);
+        self.finger = Some(Finger {
+            start: (x, y),
+            last: (x, y),
+            at: Instant::now(),
+            speed: 0.0,
+            claimed: !ok,
+            moved: false,
+            scrolling: false,
+        });
+    }
+
+    fn finger_move(&mut self, x: f32, y: f32) {
+        use rush_webapi::TouchPhase;
+        let Some(f) = self.finger.as_mut() else {
+            return;
+        };
+        let (dx, dy) = (x - f.last.0, y - f.last.1);
+        let ms = f.at.elapsed().as_secs_f32() * 1000.0;
+        f.speed = f.speed * 0.4 + dy / ms.max(1.0) * 0.6;
+        f.last = (x, y);
+        f.at = Instant::now();
+        let first = !f.moved;
+        f.moved |= (x - f.start.0).hypot(y - f.start.1) > TOUCH_SLOP;
+        if !f.moved {
+            return;
+        }
+        let ok = self.touch_event(TouchPhase::Move, x, y, Mods::default());
+        let Some(f) = self.finger.as_mut() else {
+            return;
+        };
+        if first && !ok {
+            f.claimed = true;
+        }
+        if f.claimed || !ok {
+            return;
+        }
+        let start = f.start;
+        if !f.scrolling {
+            f.scrolling = true;
+            self.touch_event(TouchPhase::Take, x, y, Mods::default());
+        }
+        // O conteúdo acompanha o dedo; a caixa que rola é a de onde ele
+        // desceu.
+        let here = self.mouse.replace(start);
+        if dx != 0.0 {
+            if let Some(p) = self.page.as_mut() {
+                if let Some(live) = p.live.as_mut() {
+                    live.scroll_box_at(start.0, start.1 + p.scroll_y, -dx, 0.0);
+                }
+            }
+        }
+        if dy != 0.0 {
+            self.scroll_by(-dy, 0.0);
+        }
+        self.mouse = here;
+    }
+
+    fn finger_up(&mut self, x: f32, y: f32, m: Mods) {
+        let ok = self.touch_event(rush_webapi::TouchPhase::End, x, y, m);
+        let Some(f) = self.finger.take() else { return };
+        if f.moved {
+            // Solto em movimento, o conteúdo desliza mais um pouco.
+            if f.scrolling && f.speed.abs() > 0.2 && f.at.elapsed() < Duration::from_millis(80) {
+                let here = self.mouse.replace(f.start);
+                self.scroll_by(-f.speed * 260.0, 600.0);
+                self.mouse = here;
+            }
+            return;
+        }
+        if !ok || f.claimed {
+            return;
+        }
+        // Toque parado: os eventos de mouse vêm depois, como em um celular.
+        self.set_tapping(true);
+        self.mouse_move(x, y);
+        self.mouse_down(x, y, Button::Left, m);
+        self.mouse_up(x, y, Button::Left, m);
+        self.set_tapping(false);
+    }
+
+    fn set_tapping(&mut self, on: bool) {
+        if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
+            js.set_tapping(on);
+        }
     }
 
     fn click(&mut self, x: f32, y: f32, button: Button, m: Mods) {
@@ -2832,11 +3098,10 @@ impl Renderer {
     /// Rola `dy` px CSS. `dur` > 0 anima (desligada com
     /// `prefers-reduced-motion`); 0 vai direto (trackpad).
     fn scroll_by(&mut self, dy: f32, dur: f64) {
-        self.last_scroll_input = Instant::now();
         let now = self.now();
         let vh = self.view.height;
         let mouse = self.mouse;
-        let dur = if rush_engine::prefers_reduced_motion() {
+        let dur = if rush_engine::prefers_reduced_motion() || self.shot.frozen() {
             0.0
         } else {
             dur
@@ -2844,10 +3109,13 @@ impl Renderer {
         let Some(p) = self.page.as_mut() else { return };
         if let (Some((mx, my)), Some(live)) = (mouse, p.live.as_mut()) {
             if live.scroll_box_at(mx, my + p.scroll_y, 0.0, dy) {
+                // A página acompanha a rolagem de uma caixa dela a cada
+                // quadro (listas virtuais): não entra em `scrolling`.
                 self.rehover = true;
                 return;
             }
         }
+        self.last_scroll_input = Instant::now();
         let max = p
             .live
             .as_ref()
@@ -2885,7 +3153,11 @@ impl Renderer {
     }
 
     fn can_frame(&self) -> bool {
-        self.visible && !self.awaiting_ack && self.surface.is_some() && self.page.is_some()
+        self.visible
+            && !self.awaiting_ack
+            && self.surface.is_some()
+            && self.page.is_some()
+            && !self.shot.painting()
     }
 
     /// Há mudança à espera de um quadro.
@@ -2904,6 +3176,10 @@ impl Renderer {
 
     /// Quando a página quer o próximo quadro (rolagem suave, animações).
     fn wanted_frame(&self, now: f64) -> Option<f64> {
+        // Congelada, nada anda sozinho (e `now` não passa).
+        if self.shot.frozen() {
+            return None;
+        }
         let p = self.page.as_ref()?;
         let scroll = p.scroll.animating().then_some(now);
         let view = Rect::new(0.0, p.scroll_y, self.view.width, self.view.height);
@@ -2954,6 +3230,7 @@ impl Renderer {
         self.fonts.set_scope(Some(p.font_owner));
         let t0 = Instant::now();
         let mut fresh = false;
+        let remade = p.live.is_none();
         match p.live.as_mut() {
             Some(l) if (l.width - vw).abs() <= 0.5 && (l.height - vh).abs() <= 0.5 => {}
             Some(l) => {
@@ -2979,8 +3256,11 @@ impl Renderer {
             p.layout_ms = t0.elapsed().as_millis() as u32;
             p.generation = g;
             self.next_gen = g;
-            if let Some(l) = &p.live {
+            if let Some(l) = p.live.as_mut() {
                 if let Some(js) = p.js.as_mut() {
+                    if remade {
+                        js.restore_box_scrolls(l);
+                    }
                     js.sync_boxes(&p.page, l);
                 }
                 p.scroll.clamp((l.tree.height - vh).max(0.0));
@@ -3043,12 +3323,22 @@ impl Renderer {
 
     fn sync_viewport_images(&mut self) {
         let Some(p) = self.page.as_mut() else { return };
-        let Some(live) = p.live.as_mut() else { return };
+        if p.live.is_none() {
+            return;
+        }
         p.last_image_sync_y = Some(p.scroll_y);
         p.last_image_sync_at = Instant::now();
         p.force_image_sync = false;
         let y_min = (p.scroll_y - self.view.height).max(0.0);
         let y_max = p.scroll_y + self.view.height * 2.0;
+        self.sync_images_in(y_min, y_max);
+    }
+
+    /// Busca ou redecodifica as imagens da faixa `[y_min, y_max]` do
+    /// documento que não estão na memória.
+    fn sync_images_in(&mut self, y_min: f32, y_max: f32) {
+        let Some(p) = self.page.as_mut() else { return };
+        let Some(live) = p.live.as_mut() else { return };
         let keys = p
             .page
             .viewport_image_keys(live.styles(), live.anchors(), y_min, y_max);
@@ -3912,9 +4202,12 @@ mod tests {
             awaiting_ack: false,
             last_input: 0,
             mouse: None,
+            finger: None,
+            debug: Default::default(),
             hover_link: None,
             cursor: Cursor::Default,
             rehover: false,
+            shot: shot::Shot::default(),
             epoch: Instant::now(),
             clock: FrameClock::new(60.0),
             capture: None,
@@ -4060,7 +4353,11 @@ mod tests {
                 }
             }
             let shown = r.surface.as_mut().unwrap().pixels();
-            let wrong = window.iter().zip(shown.iter()).filter(|(a, b)| a != b).count();
+            let wrong = window
+                .iter()
+                .zip(shown.iter())
+                .filter(|(a, b)| a != b)
+                .count();
             assert_eq!(wrong, 0, "rolagem {y}");
         }
     }

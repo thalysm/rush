@@ -25,6 +25,7 @@ mod grid;
 mod inline;
 mod intrinsic;
 mod multicol;
+pub mod probe;
 pub mod selection;
 mod table;
 

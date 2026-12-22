@@ -24,6 +24,7 @@
 mod canvas;
 mod compose;
 mod computed;
+pub mod debugger;
 mod devtools;
 mod dom;
 mod embedder;
@@ -61,8 +62,14 @@ pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
 pub use rush_js::perf as js_perf;
+
+/// Nomes das propriedades CSS conhecidas (autocompletar das ferramentas).
+pub fn css_properties() -> &'static [&'static str] {
+    style_decl::PROPERTIES
+}
 pub use state::{
-    BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats, WindowOp,
+    BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats,
+    WindowOp,
 };
 
 use state::{with, Purpose, State, Target, Task};
@@ -134,6 +141,17 @@ fn prelude_source() -> &'static str {
 }
 /// Embutidos da linguagem que o `rush-js` ainda nÃ£o tem (sÃ³ os que faltam).
 const BUILTINS: &str = include_str!("builtins.js");
+
+/// Momento de um gesto de toque ([`WebRuntime::touch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+    Start,
+    Move,
+    /// O navegador assumiu o gesto para rolar a página (`pointercancel`).
+    Take,
+    End,
+    Cancel,
+}
 
 /// ConfiguraÃ§Ã£o de uma pÃ¡gina com JS.
 pub struct Options {
@@ -287,6 +305,7 @@ impl WebRuntime {
     }
 
     fn exit(&mut self, page: &mut Page) {
+        self.rt.debug_end_turn();
         let mut s = state::uninstall();
         sheets::ensure(&mut s);
         crate::canvas::sync_to_page(&mut s, &mut page.images);
@@ -574,7 +593,7 @@ impl WebRuntime {
     pub fn next_wake_time(&self) -> Option<f64> {
         let s = self.st();
         let now = s.now();
-        if !s.tasks.is_empty() || s.platform.has_work() {
+        if !s.tasks.is_empty() || !s.box_scrolled.is_empty() || s.platform.has_work() {
             return Some(now);
         }
         let mut t: Option<f64> = s
@@ -643,10 +662,12 @@ impl WebRuntime {
         page: &Page,
         doc_height: f32,
         boxes: std::collections::HashMap<NodeId, BoxRect>,
+        scrolls: &[rush_layout::ScrollBox],
     ) {
         let epoch = page.doc.epoch();
         let s = self.st_mut();
         s.boxes = Some((epoch, boxes));
+        geom::set_box_scrolls(s, scrolls);
         s.sync_layout_sheets_gen = s.sheets_gen;
         s.after_layout_pending = true;
         s.doc_height = doc_height;
@@ -718,6 +739,11 @@ impl WebRuntime {
                 }
             }
         }
+        let positions = {
+            let s = self.st_mut();
+            s.box_scroll_requests.clear();
+            geom::box_positions(s)
+        };
         let mut tree = rush_layout::layout_with_frames(
             &page.doc,
             &styles,
@@ -727,7 +753,7 @@ impl WebRuntime {
             &page.images,
             Some(&page.frames),
             [0.0, 0.0],
-            &std::collections::HashMap::new(),
+            &positions,
         );
         let mut boxes = std::collections::HashMap::new();
         let mut links = Vec::with_capacity(tree.links.len());
@@ -754,6 +780,7 @@ impl WebRuntime {
         {
             let s = self.st_mut();
             s.boxes = Some((epoch, boxes));
+            geom::set_box_scrolls(s, &tree.scrolls);
             s.sync_layout_sheets_gen = s.sheets_gen;
             s.doc_height = tree.height;
             s.canvas_dirty = false;
@@ -768,6 +795,7 @@ impl WebRuntime {
             }
             checkpoint(rt);
         });
+        self.fire_box_scrolls(page);
         tree
     }
 
@@ -783,6 +811,70 @@ impl WebRuntime {
         });
     }
 
+    /// O modo responsivo trocou a tela imitada ([`rush_css::set_device`]).
+    pub fn device_changed(&mut self, page: &mut Page) {
+        self.st_mut().computed = None;
+        self.inside(page, |rt| {
+            dom::call_hook(rt, "deviceChanged", &[]);
+            checkpoint(rt);
+        });
+    }
+
+    /// Dedo na tela: eventos de ponteiro e de toque, sempre no elemento onde
+    /// ele desceu. Devolve `false` se a página cancelou o evento de toque.
+    pub fn touch(
+        &mut self,
+        page: &mut Page,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        mods: Modifiers,
+        scrolling: bool,
+    ) -> bool {
+        if phase == TouchPhase::Start {
+            let t = self.hit_test(page, x, y);
+            self.st_mut().touch_target = t;
+        }
+        let Some(target) = self.st().touch_target else {
+            return true;
+        };
+        if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+            self.st_mut().touch_target = None;
+        }
+        let name = match phase {
+            TouchPhase::Start => "start",
+            TouchPhase::Move => "move",
+            TouchPhase::Take => "take",
+            TouchPhase::End => "end",
+            TouchPhase::Cancel => "cancel",
+        };
+        let bits = mods.ctrl as u8
+            | (mods.shift as u8) << 1
+            | (mods.alt as u8) << 2
+            | (mods.meta as u8) << 3;
+        self.inside(page, |rt| {
+            let t = wrap::wrap(rt, target);
+            let name = rt.new_string(name);
+            let args = [
+                name,
+                t,
+                Value::Number(x as f64),
+                Value::Number(y as f64),
+                Value::Number(bits as f64),
+                Value::Bool(scrolling),
+            ];
+            let r = dom::call_hook(rt, "touch", &args);
+            checkpoint(rt);
+            scripts::pump(rt);
+            !matches!(r, Value::Bool(false))
+        })
+    }
+
+    /// Enquanto ligado, os eventos de mouse são os que seguem um toque.
+    pub fn set_tapping(&mut self, on: bool) {
+        self.st_mut().tapping = on;
+    }
+
     /// A pÃ¡gina rolou (pelo usuÃ¡rio): atualiza `scrollY` e dispara `scroll`.
     pub fn scrolled(&mut self, page: &mut Page, x: f32, y: f32) {
         if self.st().scroll == (x, y) {
@@ -795,14 +887,65 @@ impl WebRuntime {
         });
     }
 
+    /// Dispara `scroll` nas caixas que mudaram de posição no último layout.
+    pub fn fire_box_scrolls(&mut self, page: &mut Page) {
+        let nodes = std::mem::take(&mut self.st_mut().box_scrolled);
+        if nodes.is_empty() {
+            return;
+        }
+        self.inside(page, |rt| {
+            for n in nodes {
+                let t = wrap::wrap(rt, n);
+                dom::call_hook(rt, "boxScrolled", &[t]);
+            }
+            checkpoint(rt);
+        });
+    }
+
+    /// Rolagens de caixas pedidas pelo JS (`scrollTop = ...`) desde a última
+    /// chamada, para o motor aplicar.
+    pub fn take_box_scroll_requests(&mut self) -> Vec<(NodeId, [f32; 2])> {
+        std::mem::take(&mut self.st_mut().box_scroll_requests)
+            .into_iter()
+            .collect()
+    }
+
+    pub fn has_box_scroll_requests(&self) -> bool {
+        !self.st().box_scroll_requests.is_empty()
+    }
+
+    /// O motor soltou o layout e fez outro: as posições das caixas voltam a
+    /// ser pedidas (e são devolvidas, para o primeiro quadro já sair certo).
+    pub fn restore_box_scrolls(&mut self) -> Vec<(NodeId, [f32; 2])> {
+        let s = self.st_mut();
+        let all = geom::box_positions(s);
+        s.box_scroll_requests
+            .extend(all.iter().map(|(&n, &p)| (n, p)));
+        all.into_iter().collect()
+    }
+
     /// Elemento mais profundo sob o ponto (coordenadas da janela).
     pub fn hit_test(&self, page: &Page, x: f32, y: f32) -> Option<NodeId> {
-        hit_test_in(self.st(), &page.doc, x, y)
+        let s = self.st();
+        let aimed = s.pointer_target.filter(|&n| {
+            n.index() < page.doc.len() && page.doc.element(n).is_some() && page.doc.is_connected(n)
+        });
+        // Fora de qualquer caixa (abaixo do `<body>`), o alvo é a raiz.
+        aimed
+            .or_else(|| self.hit_tests(page, x, y).into_iter().next())
+            .or_else(|| page.doc.document_element())
+    }
+
+    /// O embutidor diz qual elemento está pintado sob o ponteiro (ele tem os
+    /// estilos e o layout que estão na tela); vale até a próxima chamada.
+    pub fn aim(&mut self, target: Option<NodeId>) {
+        self.st_mut().pointer_target = target;
     }
 
     /// Todos os elementos sob o ponto (coordenadas da janela), do mais alto ao mais baixo.
     pub fn hit_tests(&self, page: &Page, x: f32, y: f32) -> Vec<NodeId> {
-        hit_tests_in(self.st(), &page.doc, x, y)
+        let s = self.st();
+        hit_tests_in(s, s.computed.as_ref().map(|(_, st)| st), &page.doc, x, y)
     }
 
     /// Movimento do ponteiro: `pointermove`/`mousemove` e, se o elemento sob
@@ -2069,6 +2212,9 @@ fn mouse_event(
     bubbles: bool,
     cancelable: bool,
 ) -> bool {
+    if class == "PointerEvent" && with(|s| s.tapping) {
+        return true;
+    }
     let t = wrap::wrap(rt, target);
     let init = rt.new_object();
     let _ = rt.set(init, "bubbles", Value::Bool(bubbles));
@@ -2118,78 +2264,30 @@ fn leave_chain(from: NodeId, to: NodeId) -> Vec<NodeId> {
     })
 }
 
-fn depth_of_doc(doc: &rush_dom::Document, n: NodeId) -> usize {
-    let mut d = 0;
-    let mut cur = doc.parent(n);
-    while let Some(c) = cur {
-        d += 1;
-        cur = doc.parent(c);
-    }
-    d
-}
-
-pub(crate) fn hit_test_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -> Option<NodeId> {
-    let (_, boxes) = s.boxes.as_ref()?;
-    let styles = s.computed.as_ref().map(|(_, st)| st);
-    let (sx, sy) = s.scroll;
-    let mut best: Option<(NodeId, usize, bool)> = None;
-    for (&n, b) in boxes {
-        if n.index() >= doc.len() || !doc.is_connected(n) {
-            continue;
-        }
-        if styles
-            .and_then(|st| st.get(n))
-            .is_some_and(|cs| cs.inh().pointer_events_none)
-        {
-            continue;
-        }
-        let (px, py) = if b.fixed { (x, y) } else { (x + sx, y + sy) };
-        if px < b.x || py < b.y || px >= b.x + b.w || py >= b.y + b.h {
-            continue;
-        }
-        let depth = depth_of_doc(doc, n);
-        let better = match best {
-            None => true,
-            Some((bn, d, f)) => {
-                (b.fixed && !f) || (b.fixed == f && (depth > d || (depth == d && n.0 > bn.0)))
-            }
-        };
-        if better {
-            best = Some((n, depth, b.fixed));
-        }
-    }
-    best.map(|b| b.0)
-}
-
-pub(crate) fn hit_tests_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -> Vec<NodeId> {
+/// Elementos sob o ponto, do que está por cima ao de baixo, na ordem de
+/// pintura (`rush_style::hit`).
+pub(crate) fn hit_tests_in(
+    s: &State,
+    styles: Option<&rush_style::Styles>,
+    doc: &rush_dom::Document,
+    x: f32,
+    y: f32,
+) -> Vec<NodeId> {
     let Some((_, boxes)) = s.boxes.as_ref() else {
         return Vec::new();
     };
-    let styles = s.computed.as_ref().map(|(_, st)| st);
-    let (sx, sy) = s.scroll;
-    let mut hits: Vec<(NodeId, usize, bool)> = Vec::new();
-    for (&n, b) in boxes {
-        if n.index() >= doc.len() || !doc.is_connected(n) {
-            continue;
-        }
-        if styles
-            .and_then(|st| st.get(n))
-            .is_some_and(|cs| cs.inh().pointer_events_none)
-        {
-            continue;
-        }
-        let (px, py) = if b.fixed { (x, y) } else { (x + sx, y + sy) };
-        if px < b.x || py < b.y || px >= b.x + b.w || py >= b.y + b.h {
-            continue;
-        }
-        hits.push((n, depth_of_doc(doc, n), b.fixed));
-    }
-    hits.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| b.0 .0.cmp(&a.0 .0))
-    });
-    hits.into_iter().map(|(n, _, _)| n).collect()
+    let to_hit = |b: &BoxRect| rush_style::hit::HitBox {
+        rect: rush_gfx::Rect::new(b.x, b.y, b.w, b.h),
+        fixed: b.fixed,
+    };
+    rush_style::hit::hits_at(
+        doc,
+        styles,
+        &mut boxes.iter().map(|(&n, b)| (n, to_hit(b))),
+        &|n| boxes.get(&n).map(to_hit),
+        (x, y),
+        s.scroll,
+    )
 }
 
 fn is_fixed(page: &Page, styles: &rush_style::Styles, n: NodeId) -> bool {
@@ -2218,6 +2316,15 @@ fn key_code(key: &str) -> u32 {
         "ArrowRight" => 39,
         "ArrowDown" => 40,
         "Delete" => 46,
+        "Insert" => 45,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ContextMenu" => 93,
+        k if k.len() > 1 && k.starts_with('F') && k[1..].parse::<u32>().is_ok() => {
+            111 + k[1..].parse::<u32>().unwrap_or(0).min(24)
+        }
         "Shift" => 16,
         "Control" => 17,
         "Alt" => 18,

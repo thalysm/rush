@@ -36,11 +36,14 @@ pub(crate) struct Analysis {
     pub(crate) captured: HashSet<(usize, Atom)>,
     /// A função usa o objeto `arguments` (direto ou por arrows internas).
     pub(crate) uses_arguments: bool,
+    /// Depurador ligado: toda variável vai para um ambiente, onde o painel a
+    /// acha pelo nome.
+    pub(crate) all: bool,
 }
 
 impl Analysis {
     pub(crate) fn is_captured(&self, key: usize, name: &Atom) -> bool {
-        self.captured.contains(&(key, name.clone()))
+        self.all || self.captured.contains(&(key, name.clone()))
     }
 }
 
