@@ -2114,13 +2114,18 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         ),
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => match kw {
             "nowrap" if name != "text-wrap-style" => {
-                s.white_space = WhiteSpace::NoWrap;
+                s.white_space = match s.white_space {
+                    WhiteSpace::Pre | WhiteSpace::PreWrap => WhiteSpace::Pre,
+                    _ => WhiteSpace::NoWrap,
+                };
                 true
             }
             "wrap" if name != "text-wrap-style" => {
-                if s.white_space == WhiteSpace::NoWrap {
-                    s.white_space = WhiteSpace::Normal;
-                }
+                s.white_space = match s.white_space {
+                    WhiteSpace::NoWrap => WhiteSpace::Normal,
+                    WhiteSpace::Pre => WhiteSpace::PreWrap,
+                    w => w,
+                };
                 if name == "text-wrap" {
                     s.text_balance = false;
                 }
@@ -2136,6 +2141,20 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             }
             _ => false,
         },
+        "white-space-collapse" => {
+            let nowrap = matches!(s.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre);
+            set!(
+                s.white_space,
+                match kw {
+                    "collapse" if nowrap => Some(WhiteSpace::NoWrap),
+                    "collapse" => Some(WhiteSpace::Normal),
+                    "preserve" if nowrap => Some(WhiteSpace::Pre),
+                    "preserve" | "break-spaces" => Some(WhiteSpace::PreWrap),
+                    "preserve-breaks" => Some(WhiteSpace::PreLine),
+                    _ => None,
+                }
+            )
+        }
         "letter-spacing" => set!(
             s.letter_spacing,
             if kw == "normal" { Some(0.0) } else { px(v0, c) }

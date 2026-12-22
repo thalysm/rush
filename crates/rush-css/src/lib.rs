@@ -1605,6 +1605,14 @@ fn supports_decl(name: &str, value: &[Token]) -> bool {
         "-webkit-touch-callout",
         "-webkit-overflow-scrolling",
         "hanging-punctuation",
+        "offset-path",
+        "view-transition-name",
+        "text-emphasis",
+        "text-combine-upright",
+        "initial-letter",
+        "object-view-box",
+        "font-palette",
+        "-webkit-box-reflect",
     ];
     if UNSUPPORTED.contains(&name) {
         return false;

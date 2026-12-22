@@ -18,6 +18,7 @@
 //! kill N               derruba o processo do quadro N
 //! url ENDEREÇO         navega a aba
 //! title                título da página
+//! js EXPRESSÃO         avalia na página, como o console do inspetor
 //! shot ARQUIVO         grava a página composta
 //! ```
 
@@ -167,6 +168,18 @@ impl Drive {
                 self.s.navigate(loader, self.nav, rest);
             }
             "title" => self.out.push_str(&format!("título: {}\n", self.title)),
+            "js" => {
+                let cmd = crate::json::Json::obj()
+                    .with("id", 1u64)
+                    .with("method", "Runtime.evaluate")
+                    .with("params", crate::json::Json::obj().with("expr", rest));
+                self.s.host.send(&ToRenderer::Devtools(cmd.to_compact()));
+                let r = self.s.wait(Duration::from_secs(30), |_, m| match m {
+                    ToBrowser::Devtools(t) if t.contains("\"id\":1") => Some(t.clone()),
+                    _ => None,
+                })?;
+                self.out.push_str(&format!("js: {r}\n"));
+            }
             "shot" => {
                 let px = self.composed();
                 let (w, h) = self.s.size;

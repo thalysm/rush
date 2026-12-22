@@ -215,7 +215,7 @@ impl IndexKey {
     }
 }
 
-/// Regras indexadas pelo sujeito do seletor (id, primeira classe, tag,
+/// Regras indexadas pelo sujeito do seletor (id, a classe mais rara, tag,
 /// primeiro atributo ou nenhum).
 #[derive(Default)]
 struct OwnedIndex {
@@ -237,22 +237,38 @@ impl OwnedIndex {
             key: IndexKey::of(doc, author, env),
             ..OwnedIndex::default()
         };
+        // Quantas regras citam cada classe no sujeito. No airbnb todas são
+        // `.dir.nome`: pela primeira classe, cada elemento testava 7 mil.
+        let mut uses: FxMap<&str, u32> = FxMap::default();
+        for sel in author
+            .iter()
+            .flat_map(|s| &s.rules)
+            .flat_map(|r| &r.selectors)
+        {
+            let classes = &sel.subject().classes;
+            if classes.len() > 1 {
+                for k in classes {
+                    *uses.entry(k).or_default() += 1;
+                }
+            }
+        }
         let mut order = 0;
-        ix.add_sheet(ua_sheet(), UA_SHEET, 0, env, &[], &mut order);
+        ix.add_sheet(ua_sheet(), UA_SHEET, 0, env, &[], &uses, &mut order);
         if doc.quirks {
-            ix.add_sheet(quirks_sheet(), QUIRKS_SHEET, 0, env, &[], &mut order);
+            ix.add_sheet(quirks_sheet(), QUIRKS_SHEET, 0, env, &[], &uses, &mut order);
         }
         let layers = rush_css::layer_ranks(author);
         // As do usuário entram na origem do navegador, depois dela.
         for (i, s) in author.iter().enumerate().filter(|(_, s)| s.user) {
-            ix.add_sheet(s, i as u32, 0, env, &layers[i], &mut order);
+            ix.add_sheet(s, i as u32, 0, env, &layers[i], &uses, &mut order);
         }
         for (i, s) in author.iter().enumerate().filter(|(_, s)| !s.user) {
-            ix.add_sheet(s, i as u32, AUTHOR, env, &layers[i], &mut order);
+            ix.add_sheet(s, i as u32, AUTHOR, env, &layers[i], &uses, &mut order);
         }
         ix
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_sheet(
         &mut self,
         sheet: &Stylesheet,
@@ -260,6 +276,7 @@ impl OwnedIndex {
         origin: u8,
         env: &MediaEnv,
         layers: &[u32],
+        uses: &FxMap<&str, u32>,
         order: &mut u32,
     ) {
         for (ri, rule) in sheet.rules.iter().enumerate() {
@@ -289,7 +306,11 @@ impl OwnedIndex {
                     &mut self.host
                 } else if let Some(id) = &subj.id {
                     self.by_id.entry(id.clone()).or_default()
-                } else if let Some(c) = subj.classes.first() {
+                } else if let Some(c) = subj
+                    .classes
+                    .iter()
+                    .min_by_key(|k| uses.get(&***k).copied().unwrap_or(0))
+                {
                     self.by_class.entry(c.clone()).or_default()
                 } else if let Some(t) = &subj.tag {
                     self.by_tag.entry(t.clone()).or_default()
@@ -704,27 +725,97 @@ fn text_field(el: &ElementData) -> bool {
     }
 }
 
+/// Respostas de `:has()` durante uma cascata, pelo endereço do argumento e o
+/// elemento: nem o documento nem as folhas mudam enquanto ela roda. Sem isto,
+/// `:has()` com muitos candidatos (airbnb, Notion) varria as mesmas subárvores
+/// a cada pergunta, e uma cascata levava segundos.
+struct HasMemo {
+    /// Cascata de dentro (um `<svg>` ou documento à parte): quem abriu fecha.
+    outer: bool,
+}
+
+thread_local! {
+    static HAS: std::cell::RefCell<Option<FxMap<(usize, u32), bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl HasMemo {
+    fn open() -> HasMemo {
+        HAS.with(|h| {
+            let mut h = h.borrow_mut();
+            let outer = h.is_none();
+            *h = Some(FxMap::default());
+            HasMemo { outer }
+        })
+    }
+}
+
+impl Drop for HasMemo {
+    fn drop(&mut self) {
+        // A de fora recomeça vazia: os endereços valem para outro documento.
+        HAS.with(|h| *h.borrow_mut() = (!self.outer).then(FxMap::default));
+    }
+}
+
 /// `:has()`: algum elemento na relação `comb` com `id` casa `sel`.
 fn has_match(doc: &Document, comb: Combinator, sel: &Selector, id: NodeId) -> bool {
+    let key = sel as *const Selector as usize;
+    let known = HAS.with(|h| h.borrow().as_ref().map(|m| m.get(&(key, id.0)).copied()));
+    let Some(known) = known else {
+        return has_scan(doc, comb, sel, id).is_some();
+    };
+    if let Some(k) = known {
+        return k;
+    }
+    let found = has_scan(doc, comb, sel, id);
+    HAS.with(|h| {
+        let mut h = h.borrow_mut();
+        let Some(m) = h.as_mut() else { return };
+        m.insert((key, id.0), found.is_some());
+        if comb != Combinator::Descendant {
+            return;
+        }
+        match found {
+            // Quem está entre os dois também tem o achado abaixo.
+            Some(d) => {
+                let mut cur = doc.parent(d);
+                while let Some(p) = cur.filter(|p| *p != id) {
+                    m.insert((key, p.0), true);
+                    cur = doc.parent(p);
+                }
+            }
+            // Nada aqui embaixo: nada abaixo de ninguém daqui.
+            None => m.extend(
+                doc.descendants(id)
+                    .filter(|&d| doc.element(d).is_some())
+                    .map(|d| ((key, d.0), false)),
+            ),
+        }
+    });
+    found.is_some()
+}
+
+/// O elemento que faz `:has()` valer em `id`.
+fn has_scan(doc: &Document, comb: Combinator, sel: &Selector, id: NodeId) -> Option<NodeId> {
     match comb {
         Combinator::Descendant => doc
             .descendants(id)
-            .any(|d| doc.element(d).is_some() && matches_selector(doc, sel, d)),
+            .find(|&d| doc.element(d).is_some() && matches_selector(doc, sel, d)),
         Combinator::Child => doc
             .children(id)
-            .any(|d| doc.element(d).is_some() && matches_selector(doc, sel, d)),
+            .find(|&d| doc.element(d).is_some() && matches_selector(doc, sel, d)),
         Combinator::NextSibling => doc
             .next_element_sibling(id)
-            .is_some_and(|s| matches_selector(doc, sel, s)),
+            .filter(|&s| matches_selector(doc, sel, s)),
         Combinator::SubsequentSibling => {
             let mut cur = doc.next_element_sibling(id);
             while let Some(s) = cur {
                 if matches_selector(doc, sel, s) {
-                    return true;
+                    return Some(s);
                 }
                 cur = doc.next_element_sibling(s);
             }
-            false
+            None
         }
     }
 }
@@ -1991,6 +2082,7 @@ pub fn compute_styles_memo(
     author: &[Stylesheet],
     ctx: &StyleContext,
 ) -> (Styles, StyleMemo) {
+    let _has = HasMemo::open();
     let cascade = Cascade::new(doc, author, ctx);
     let mut styles = Styles {
         map: vec![u32::MAX; doc.len()],
@@ -2235,6 +2327,7 @@ pub fn restyle(
     if forced.is_empty() {
         return changed;
     }
+    let _has = HasMemo::open();
     let t0 = std::time::Instant::now();
     let mut computed = 0usize;
     let n = doc.len();
@@ -2578,6 +2671,7 @@ fn is_inherited(name: &str) -> bool {
             | "text-wrap-mode"
             | "text-wrap-style"
             | "white-space"
+            | "white-space-collapse"
             | "letter-spacing"
             | "visibility"
             | "list-style"
@@ -3188,6 +3282,76 @@ mod tests {
             Display::Inline,
             "as regras não saem do host delas"
         );
+    }
+
+    #[test]
+    fn rules_are_indexed_by_their_rarest_class() {
+        let mut css = String::new();
+        for i in 0..50 {
+            css.push_str(&format!(".dir.k{i} {{ width: {i}px }} "));
+        }
+        let css = [parse_stylesheet(&css)];
+        let doc = rush_html::parse(r#"<p id=a class="dir k7">x</p><p id=b class=k7>y</p>"#);
+        let env = MediaEnv {
+            width: 800.0,
+            height: 600.0,
+            dark: false,
+        };
+        let ix = OwnedIndex::build(&doc, &css, &env);
+        assert!(!ix.by_class.contains_key("dir"));
+        let st = compute_styles(&doc, &css, &CTX);
+        assert_eq!(st.get(by_id(&doc, "a")).unwrap().width, Len::Px(7.0));
+        assert_eq!(st.get(by_id(&doc, "b")).unwrap().width, Len::Auto);
+    }
+
+    #[test]
+    fn white_space_longhands_combine() {
+        let css = "#a { white-space: pre; text-wrap-mode: wrap }
+             #b { white-space-collapse: preserve; text-wrap-mode: nowrap }
+             #c { white-space: nowrap; white-space-collapse: collapse }
+             #d { white-space-collapse: preserve-breaks }
+             #e { white-space: pre; white-space-collapse: collapse; text-wrap: wrap }";
+        let (doc, st) = styles_for("<p id=a><p id=b><p id=c><p id=d><p id=e>", css);
+        let ws = |id| st.get(by_id(&doc, id)).unwrap().white_space;
+        assert_eq!(ws("a"), WhiteSpace::PreWrap);
+        assert_eq!(ws("b"), WhiteSpace::Pre);
+        assert_eq!(ws("c"), WhiteSpace::NoWrap);
+        assert_eq!(ws("d"), WhiteSpace::PreLine);
+        assert_eq!(ws("e"), WhiteSpace::Normal);
+    }
+
+    #[test]
+    fn has_answers_are_shared_within_a_cascade_only() {
+        let mut html = String::from("<div id=r>");
+        for i in 0..40 {
+            html.push_str(&format!("<div id=a{i}><p><i></i></p><p>"));
+            if i % 3 == 0 {
+                html.push_str("<b class=x></b>");
+            }
+            html.push_str("</p></div>");
+        }
+        let mut doc = rush_html::parse(&(html + "</div>"));
+        let css = [parse_stylesheet(
+            "div:has(.x) { min-width: 3px } p:has(i) { width: 5px } p:has(> .x) { width: 6px }",
+        )];
+        let has = |st: &Styles, n| st.get(n).unwrap().min_width == Len::Px(3.0);
+        let (mut st, mut memo) = compute_styles_memo(&doc, &css, &CTX);
+        for i in 0..40 {
+            let a = by_id(&doc, &format!("a{i}"));
+            assert_eq!(has(&st, a), i % 3 == 0, "a{i}");
+            let ps: Vec<_> = doc.element_children(a).collect();
+            assert_eq!(st.get(ps[0]).unwrap().width, Len::Px(5.0));
+            assert_eq!(st.get(ps[1]).unwrap().width == Len::Px(6.0), i % 3 == 0);
+        }
+        // Outra cascata não usa as respostas desta.
+        let a1 = by_id(&doc, "a1");
+        doc.set_attr(a1, "class", "y");
+        let i = doc.descendants(a1).find(|n| doc.is_tag(*n, "i")).unwrap();
+        doc.set_attr(i, "class", "x");
+        let all: Vec<NodeId> = doc.descendants(NodeId::ROOT).collect();
+        restyle(&doc, &css, &CTX, &mut st, &mut memo, &all);
+        assert!(has(&st, a1));
+        assert!(HAS.with(|h| h.borrow().is_none()));
     }
 
     #[test]
