@@ -393,7 +393,7 @@ fn slow_cdm_request(
 
 /// Abre um MP4 progressivo no player de amostras se ele tiver vídeo
 /// H.264 (o áudio sozinho continua no symphonia).
-fn progressive_mp4(
+pub(crate) fn progressive_mp4(
     id: u32,
     body: &[u8],
     send: impl Fn(ToRenderer) + Send + 'static,
