@@ -36,17 +36,19 @@
 .opts .row b { display: block; }
 .opts .row span { color: var(--dim); font-size: 12.5px; }
 .mock { height: 250px; }
+.imp { background: var(--card); border: 1px solid var(--card-line); border-radius: 12px; }
+.imp-said { min-height: 20px; margin-top: 10px; color: var(--dim); font-size: 13px; }
 .note { color: var(--dim); font-size: 12px; margin-top: 12px; text-align: center; }
 </style>
 <body>
 <div class="wrap">
   <div class="left">
-    <div class="steps" id="dots"><b class="on"></b><b></b><b></b><b></b></div>
+    <div class="steps" id="dots"><b class="on"></b><b></b><b></b><b></b><b></b></div>
     <div class="hello">
       <div class="mark big"><!--LOGO-GRANDE--></div>
       <h1>Boas-vindas ao Rush</h1>
     </div>
-    <p class="sub">Quatro escolhas rápidas para deixar o navegador com a sua cara. Dá para mudar tudo depois em Configurações (Ctrl+,).</p>
+    <p class="sub">Algumas escolhas rápidas para deixar o navegador com a sua cara. Dá para mudar tudo depois em Configurações (Ctrl+,).</p>
 
     <div class="step on" id="s0">
       <h2>Claro ou escuro?</h2>
@@ -79,6 +81,13 @@
       </div>
     </div>
 
+    <div class="step" id="s4">
+      <h2>Trazer do navegador de antes</h2>
+      <p>Favoritos e histórico, se você quiser. Também dá para fazer depois, em Configurações.</p>
+      <div class="imp" id="import"></div>
+      <div class="imp-said" id="said"></div>
+    </div>
+
     <div class="nav">
       <div class="btn" id="back" style="visibility:hidden">Voltar</div>
       <div class="btn primary" id="next">Continuar</div>
@@ -90,11 +99,12 @@
   </div>
 </div>
 <script>
+/*IMPORT_JS*/
 (function () {
   'use strict';
   var R = window.rushSettings;
   var S, T, M, step = 0, built = false;
-  var LAST = 3;
+  var LAST = 4;
 
   function h(tag, cls, text) {
     var el = document.createElement(tag);
@@ -209,6 +219,7 @@
     };
     toggle('restore', 'startup.mode', 'restore', 'home');
     toggle('https', 'privacy.https_only');
+    rushImport(document.getElementById('import'), function (t) { document.getElementById('said').textContent = t; });
     document.getElementById('next').addEventListener('click', function () {
       if (step < LAST) go(step + 1);
       else R.finishWelcome();

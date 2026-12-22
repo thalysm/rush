@@ -33,6 +33,7 @@ pub enum Action {
     Bookmarks,
     MuteTab,
     ClearData,
+    Passwords,
     NextWorkspace,
     PrevWorkspace,
     Fullscreen,
@@ -115,6 +116,12 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
         "clear_data",
         "Limpar dados de navegação",
         &["Ctrl+Shift+Delete"],
+    ),
+    (
+        Action::Passwords,
+        "passwords",
+        "Senhas e endereços",
+        &["Ctrl+Shift+L"],
     ),
     (
         Action::NextWorkspace,

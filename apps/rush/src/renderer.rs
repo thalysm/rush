@@ -480,6 +480,7 @@ impl Surface {
     }
 }
 
+mod autofill;
 mod debug;
 mod devtools;
 mod inspect;
@@ -587,6 +588,7 @@ struct Renderer {
     devtools: devtools::Agent,
     /// Captura de tela (`renderer/shot.rs`).
     shot: shot::Shot,
+    fill: autofill::Autofill,
     out: Arc<Out>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
@@ -794,6 +796,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         cursor: Cursor::Default,
         rehover: false,
         shot: shot::Shot::default(),
+        fill: autofill::Autofill::default(),
         epoch: Instant::now(),
         clock: FrameClock::new(120.0),
         capture: None,
@@ -1109,6 +1112,7 @@ impl Renderer {
             }
             self.apply_dom_changes();
             self.maybe_frame();
+            self.fill_tick();
             self.queue_dynamic_images();
             if let Some(pr) = self.profile.as_mut() {
                 pr.js += t1 - t0;
@@ -1314,6 +1318,7 @@ impl Renderer {
                 }
             }
             ToRenderer::Devtools(msg) => self.devtools_message(&msg),
+            ToRenderer::Fill(c) => self.fill_command(&c),
             ToRenderer::Commit(c) => self.commit(c),
             ToRenderer::Resize { view, surface } => {
                 self.view = view;
@@ -1727,6 +1732,7 @@ impl Renderer {
         if nav != self.nav {
             return;
         }
+        self.fill = autofill::Autofill::start(nav);
         let mut error = error;
         let mut page = match result {
             Ok(p) => *p,
@@ -2099,10 +2105,14 @@ impl Renderer {
         if let Some(u) = out.url {
             self.out.send(&ToBrowser::HistoryPush(u));
         }
+        self.fill.leaving |= out.navigate.is_some();
         if let Some(u) = out.navigate {
-            self.out.send(&ToBrowser::Open {
-                url: u,
-                disposition: Disposition::Current,
+            self.out.send(&match out.post {
+                Some(post) => ToBrowser::NavigatePost { url: u, post },
+                None => ToBrowser::Open {
+                    url: u,
+                    disposition: Disposition::Current,
+                },
             });
         } else if out.reload {
             self.out.send(&ToBrowser::Reload);
@@ -2233,6 +2243,15 @@ impl Renderer {
         // Congelada para a captura de tela: só rola.
         if self.shot.frozen() && !matches!(ev, InputEvent::Wheel { .. } | InputEvent::ScrollTo(_)) {
             return;
+        }
+        if matches!(
+            ev,
+            InputEvent::Click { .. }
+                | InputEvent::MouseDown { .. }
+                | InputEvent::KeyDown { .. }
+                | InputEvent::Compose { .. }
+        ) {
+            self.fill.urgent = true;
         }
         // Modo "selecionar elemento" das ferramentas de desenvolvedor: o
         // ponteiro é delas até o botão soltar.
@@ -4165,6 +4184,7 @@ mod tests {
             cursor: Cursor::Default,
             rehover: false,
             shot: shot::Shot::default(),
+            fill: autofill::Autofill::default(),
             epoch: Instant::now(),
             clock: FrameClock::new(60.0),
             capture: None,

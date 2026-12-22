@@ -456,6 +456,7 @@ impl App {
             Action::History => self.open_internal("about:history"),
             Action::Downloads => self.open_internal("about:downloads"),
             Action::Bookmarks => self.open_internal("about:bookmarks"),
+            Action::Passwords => self.open_internal(crate::passwords::page::PAGE),
             Action::ClearData => self.open_internal("about:history#limpar"),
             Action::MuteTab => {
                 if !self.tabs.is_empty() {

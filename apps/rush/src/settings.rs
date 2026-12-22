@@ -180,6 +180,14 @@ pub struct Privacy {
     pub languages: Vec<String>,
 }
 
+/// Senhas e preenchimento (os dados ficam no cofre, não aqui).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Autofill {
+    pub offer_save: bool,
+    pub passwords: bool,
+    pub addresses: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Downloads {
     /// Pasta padrão (vazio = a pasta Downloads do usuário).
@@ -213,6 +221,7 @@ pub struct Settings {
     pub search: Search,
     pub content: Content,
     pub privacy: Privacy,
+    pub autofill: Autofill,
     pub downloads: Downloads,
     pub performance: Performance,
     pub devtools: Devtools,
@@ -275,6 +284,11 @@ impl Default for Settings {
                 clear_cache_on_exit: false,
                 clear_history_on_exit: false,
                 languages: vec!["pt-BR".into(), "pt".into(), "en-US".into(), "en".into()],
+            },
+            autofill: Autofill {
+                offer_save: true,
+                passwords: true,
+                addresses: true,
             },
             downloads: Downloads {
                 dir: String::new(),
@@ -532,6 +546,11 @@ impl Settings {
                 clear_history_on_exit: rd_bool(j, "privacy", "clear_history_on_exit", false),
                 languages: rd_list(j, "privacy", "languages", &d.privacy.languages, language_ok),
             },
+            autofill: Autofill {
+                offer_save: rd_bool(j, "autofill", "offer_save", d.autofill.offer_save),
+                passwords: rd_bool(j, "autofill", "passwords", d.autofill.passwords),
+                addresses: rd_bool(j, "autofill", "addresses", d.autofill.addresses),
+            },
             downloads: Downloads {
                 dir: rd_str(j, "downloads", "dir", "", |s| s.len() <= 1024),
                 ask: rd_bool(j, "downloads", "ask", false),
@@ -620,6 +639,13 @@ impl Settings {
         pr.set("clear_history_on_exit", Json::Bool(p.clear_history_on_exit));
         pr.set("languages", strs(&p.languages));
         root.set("privacy", pr);
+
+        let a = &self.autofill;
+        let mut af = Json::obj();
+        af.set("offer_save", Json::Bool(a.offer_save));
+        af.set("passwords", Json::Bool(a.passwords));
+        af.set("addresses", Json::Bool(a.addresses));
+        root.set("autofill", af);
 
         let mut dl = Json::obj();
         dl.set("dir", Json::str(&self.downloads.dir));

@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod autofill;
 mod bookmarks;
 mod convert;
 mod crashes;
@@ -15,6 +16,7 @@ mod host;
 mod hud;
 mod icon_sheet;
 mod icons;
+mod import;
 mod internal;
 mod internal_api;
 mod internal_pages;
@@ -29,6 +31,7 @@ mod notify;
 #[cfg(windows)]
 mod overlay;
 mod omnibox;
+mod passwords;
 mod perf;
 mod permissions;
 mod profile;

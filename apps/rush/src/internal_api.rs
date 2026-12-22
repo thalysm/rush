@@ -24,6 +24,26 @@ pub fn is_internal(url: &str) -> bool {
     PAGES.contains(&base)
 }
 
+/// Esta página faz chamadas de dados? As do cofre e as da importação têm
+/// métodos próprios, que as outras páginas não alcançam.
+pub fn has_calls(url: &str) -> bool {
+    let base = url.split(['?', '#']).next().unwrap_or(url);
+    is_internal(url) || base == crate::passwords::page::PAGE || crate::import::PAGES.contains(&base)
+}
+
+/// Leva a chamada a quem atende a página `at` (a da trava do processo
+/// `who`).
+pub fn route(loader: &AppLoader, who: u64, at: &str, text: &str) -> Option<String> {
+    let base = at.split(['?', '#']).next().unwrap_or(at);
+    if base == crate::passwords::page::PAGE {
+        crate::passwords::page::handle_call(who, text)
+    } else if crate::import::PAGES.contains(&base) {
+        crate::import::handle_call(text)
+    } else {
+        handle_call(loader, text)
+    }
+}
+
 /// Início do período de "limpar dados" (segundos Unix); `None` é tudo.
 pub fn range_start(range: &str, now: u64) -> Option<u64> {
     let span = match range {
