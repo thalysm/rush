@@ -708,6 +708,11 @@ impl<'a> Canvas<'a> {
     /// Bordas: larguras e cores na ordem topo, direita, base, esquerda.
     pub fn draw_border(&mut self, r: Rect, w: [f32; 4], c: [Color; 4]) {
         let [t, rt, b, l] = w;
+        // Lados vizinhos de cores diferentes se encontram na diagonal.
+        let split = |i: usize| w[i] > 0.0 && w[(i + 1) % 4] > 0.0 && c[i] != c[(i + 1) % 4];
+        if (0..4).any(split) {
+            return self.draw_mitered_border(r, w, c);
+        }
         if t > 0.0 {
             self.fill_rect(Rect::new(r.x, r.y, r.w, t), c[0]);
         }
@@ -720,6 +725,44 @@ impl<'a> Canvas<'a> {
         }
         if rt > 0.0 {
             self.fill_rect(Rect::new(r.right() - rt, r.y + t, rt, inner_h), c[1]);
+        }
+    }
+
+    /// Borda quadrada com cantos em diagonal (triângulos de CSS, relevo).
+    fn draw_mitered_border(&mut self, r: Rect, w: [f32; 4], c: [Color; 4]) {
+        let (x0, y0) = (r.x.round(), r.y.round());
+        let r = Rect::new(x0, y0, r.right().round() - x0, r.bottom().round() - y0);
+        let [t, rt, b, l] = w;
+        let (iw, ih) = ((r.w - l - rt).max(0.0), (r.h - t - b).max(0.0));
+        self.fill_rect(Rect::new(x0 + l, y0, iw, t), c[0]);
+        self.fill_rect(Rect::new(r.right() - rt, y0 + t, rt, ih), c[1]);
+        self.fill_rect(Rect::new(x0 + l, r.bottom() - b, iw, b), c[2]);
+        self.fill_rect(Rect::new(x0, y0 + t, l, ih), c[3]);
+        let corners = [
+            Rect::new(x0, y0, l, t),
+            Rect::new(r.right() - rt, y0, rt, t),
+            Rect::new(r.right() - rt, r.bottom() - b, rt, b),
+            Rect::new(x0, r.bottom() - b, l, b),
+        ];
+        const SUB: usize = 4;
+        for k in corners.iter().filter(|k| !k.is_empty()) {
+            let a = self.bounds(*k);
+            for y in a.y0..a.y1 {
+                for x in a.x0..a.x1 {
+                    let mut hits = [0u32; 4];
+                    for i in 0..SUB * SUB {
+                        let at = |v: usize| (v as f32 + 0.5) / SUB as f32;
+                        let (px, py) = (x as f32 + at(i % SUB), y as f32 + at(i / SUB));
+                        hits[border_side(px, py, &r, w)] += 1;
+                    }
+                    for (n, c) in hits.iter().zip(c) {
+                        if *n > 0 && c.a > 0 {
+                            let i = y as usize * self.w as usize + x as usize;
+                            self.put(i, c, c.a as u32 * n / (SUB * SUB) as u32);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2976,6 +3019,27 @@ mod tests {
         assert_eq!(px[1], 0xff0000);
         assert_eq!(px[2], 0xffffff, "fora do clip");
         assert_eq!(px[4], 0xffffff);
+    }
+
+    /// O triângulo clássico de CSS: borda de cima cheia, laterais
+    /// transparentes, caixa sem conteúdo.
+    #[test]
+    fn borders_of_different_colors_meet_diagonally() {
+        let (red, none) = (Color::rgb(255, 0, 0), Color::TRANSPARENT);
+        let px = canvas_px(8, 4, |c| {
+            c.clear(Color::WHITE);
+            c.draw_border(
+                Rect::new(0.0, 0.0, 8.0, 4.0),
+                [4.0, 4.0, 0.0, 4.0],
+                [red, none, red, none],
+            );
+        });
+        assert_eq!(px[4], 0xff0000);
+        assert_eq!(px[3 * 8], 0xffffff, "canto de baixo vazio");
+        assert_eq!(px[3 * 8 + 7], 0xffffff);
+        assert_ne!(px[3 * 8 + 3], 0xffffff, "ponta");
+        assert_ne!(px[0], 0xff0000, "diagonal suavizada");
+        assert_ne!(px[0], 0xffffff);
     }
 
     #[test]
