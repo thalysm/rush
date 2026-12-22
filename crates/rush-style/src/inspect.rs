@@ -6,7 +6,7 @@
 use rush_css::{MediaEnv, Selector, StyleRule, Stylesheet};
 use rush_dom::{Document, NodeId};
 
-use crate::{container_matches, matches_selector, quirks_sheet, ua_sheet, StyleContext};
+use crate::{container_matches, quirks_sheet, rule_matches, ua_sheet, StyleContext};
 
 /// De onde veio uma regra casada.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +85,7 @@ pub fn matched_rules<'a>(
             let mut best: Option<(&'a Selector, u32)> = None;
             for sel in &rule.selectors {
                 order += 1;
-                if matches_selector(doc, sel, el)
+                if rule_matches(doc, rule, sel, el)
                     && best.map_or(true, |(b, _)| sel.specificity > b.specificity)
                 {
                     best = Some((sel, order));

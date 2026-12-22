@@ -242,9 +242,20 @@ pub struct StyleRule {
     pub layer: u32,
     /// Condições de `@container` em volta da regra (todas valem).
     pub container: Option<Arc<Vec<ContainerQuery>>>,
+    /// `@scope` em volta da regra, de fora para dentro.
+    pub scope: Option<Arc<Vec<ScopeRule>>>,
     /// Linha (contada de 1) da regra na folha, para as ferramentas de
     /// desenvolvedor; 0 quando desconhecida.
     pub line: u32,
+}
+
+/// `@scope (início) to (fim)`: a regra só vale para descendentes de um
+/// elemento que casa `start` (ele incluso; a raiz do documento, se vazio),
+/// menos o que está sob um descendente dele que casa `end`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopeRule {
+    pub start: Vec<Selector>,
+    pub end: Vec<Selector>,
 }
 
 /// Uma condição `@container [nome] (largura...)`: avaliada contra o
@@ -507,6 +518,7 @@ pub fn parse_stylesheet(src: &str) -> Stylesheet {
         layer: UNLAYERED,
         layer_name: String::new(),
         container: None,
+        scope: None,
     };
     p.rules(&mut sheet, &ctx, false);
     sheet
@@ -519,6 +531,7 @@ struct Ctx {
     layer: u32,
     layer_name: String,
     container: Option<Arc<Vec<ContainerQuery>>>,
+    scope: Option<Arc<Vec<ScopeRule>>>,
 }
 
 struct Parser<'a> {
@@ -619,6 +632,18 @@ fn split_commas(t: &[Token]) -> Vec<Vec<Token>> {
     out.push(trim_ws(&cur).to_vec());
     out.retain(|s| !s.is_empty());
     out
+}
+
+/// Dentro de `@scope`, `&` e o combinador inicial (`> p`) partem da raiz do
+/// escopo.
+fn scope_relative(sel: &mut Vec<Token>) {
+    let scope = [Token::Colon, Token::Ident("scope".into())];
+    if matches!(sel.first(), Some(Token::Delim('>' | '+' | '~'))) {
+        sel.splice(0..0, scope.clone());
+    }
+    while let Some(i) = sel.iter().position(|t| *t == Token::Delim('&')) {
+        sel.splice(i..=i, scope.clone());
+    }
 }
 
 /// Seletor aninhado relativo ao pai (CSS Nesting): `&` vira o seletor do pai;
@@ -763,6 +788,41 @@ impl<'a> Parser<'a> {
             layer: self.layer_rank(&full),
             layer_name: full,
             container: ctx.container.clone(),
+            scope: ctx.scope.clone(),
+        }
+    }
+
+    /// Contexto com mais um `@scope (início) to (fim)`.
+    fn with_scope(ctx: &Ctx, prelude: &[Token]) -> Ctx {
+        let mut lists: [Vec<Selector>; 2] = Default::default();
+        let mut which = 0;
+        let mut i = 0;
+        while i < prelude.len() {
+            match &prelude[i] {
+                Token::Ident(k) if k.eq_ignore_ascii_case("to") => which = 1,
+                Token::LParen => {
+                    let mut depth = 1;
+                    let from = i + 1;
+                    while i + 1 < prelude.len() && depth > 0 {
+                        i += 1;
+                        match prelude[i] {
+                            Token::LParen | Token::Function(_) => depth += 1,
+                            Token::RParen => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    lists[which] = parse_selector_list(&prelude[from..i]);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let [start, end] = lists;
+        let mut list = ctx.scope.as_deref().cloned().unwrap_or_default();
+        list.push(ScopeRule { start, end });
+        Ctx {
+            scope: Some(Arc::new(list)),
+            ..ctx.clone()
         }
     }
 
@@ -869,7 +929,11 @@ impl<'a> Parser<'a> {
                                     sheet.properties.push(p);
                                 }
                             }
-                            "document" | "scope" | "-moz-document" => {
+                            "scope" => {
+                                let c = Self::with_scope(ctx, &prelude);
+                                self.rules(sheet, &c, true);
+                            }
+                            "document" | "-moz-document" => {
                                 self.rules(sheet, ctx, true);
                             }
                             "page" => {
@@ -900,7 +964,10 @@ impl<'a> Parser<'a> {
                     let (prelude, end) = self.prelude();
                     match end {
                         Some(Token::LBrace) => {
-                            let parents = split_commas(prelude);
+                            let mut parents = split_commas(prelude);
+                            if ctx.scope.is_some() {
+                                parents.iter_mut().for_each(scope_relative);
+                            }
                             let body = self.block();
                             self.style_body(sheet, &parents, body, ctx);
                         }
@@ -960,6 +1027,7 @@ impl<'a> Parser<'a> {
                     media: ctx.media.clone(),
                     layer: ctx.layer,
                     container: ctx.container.clone(),
+                    scope: ctx.scope.clone(),
                     line,
                 });
             }
@@ -989,7 +1057,10 @@ impl<'a> Parser<'a> {
                         let c = Self::with_container(ctx, rest);
                         self.style_body(sheet, parents, body, &c);
                     }
-                    "scope" => self.style_body(sheet, parents, body, ctx),
+                    "scope" => {
+                        let c = Self::with_scope(ctx, rest);
+                        self.style_body(sheet, parents, body, &c);
+                    }
                     _ => {}
                 }
                 continue;
@@ -1361,6 +1432,11 @@ fn supports_in_parens(t: &[&Token], i: &mut usize) -> Option<bool> {
                         })
                 }
                 "font-format" | "font-tech" => true,
+                "at-rule" => matches!(args.first(), Some(Token::AtKeyword(k)) if matches!(
+                    &*k.to_ascii_lowercase(),
+                    "scope" | "container" | "layer" | "media" | "supports" | "property"
+                        | "font-face" | "keyframes" | "page" | "import"
+                )),
                 _ => false,
             })
         }

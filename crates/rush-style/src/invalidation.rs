@@ -114,6 +114,7 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         | Pseudo::Focus
         | Pseudo::FocusVisible
         | Pseudo::FocusWithin
+        | Pseudo::Scope
         | Pseudo::Always
         | Pseudo::Never => &[],
     }
@@ -152,6 +153,12 @@ impl Invalidation {
         let ua = [crate::ua_sheet(), crate::quirks_sheet()];
         for sheet in ua.into_iter().chain(author.iter()) {
             for rule in &sheet.rules {
+                // As raízes e os limites de `@scope` decidem pelos descendentes.
+                for sc in rule.scope.iter().flat_map(|l| l.iter()) {
+                    for sel in sc.start.iter().chain(&sc.end) {
+                        out.add_selector(sel, Pos::Desc);
+                    }
+                }
                 for sel in &rule.selectors {
                     let before = out.children_reach_subtrees();
                     out.add_selector(sel, Pos::Subject);

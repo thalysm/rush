@@ -373,6 +373,77 @@ pub(crate) fn matches_host(doc: &Document, sel: &Selector, el: NodeId) -> bool {
 }
 
 thread_local! {
+    /// Raiz do `@scope` da regra em teste (`:scope`).
+    static SCOPE_ROOT: std::cell::Cell<Option<NodeId>> = const { std::cell::Cell::new(None) };
+}
+
+/// `sel`, um dos seletores de `rule`, casa `el`? Como [`matches_selector`],
+/// respeitando os `@scope` em volta da regra.
+pub fn rule_matches(
+    doc: &Document,
+    rule: &rush_css::StyleRule,
+    sel: &Selector,
+    el: NodeId,
+) -> bool {
+    in_scope(doc, rule, el, || matches_selector(doc, sel, el))
+}
+
+fn in_scope(
+    doc: &Document,
+    rule: &rush_css::StyleRule,
+    el: NodeId,
+    test: impl Fn() -> bool,
+) -> bool {
+    let Some(scopes) = &rule.scope else {
+        return test();
+    };
+    let hit = scope_step(doc, scopes, None, el, &test);
+    SCOPE_ROOT.with(|s| s.set(None));
+    hit
+}
+
+/// Experimenta as raízes possíveis do primeiro `@scope` de `list` (dentro de
+/// `outer`, a raiz do anterior) e segue para os de dentro.
+fn scope_step(
+    doc: &Document,
+    list: &[rush_css::ScopeRule],
+    outer: Option<NodeId>,
+    el: NodeId,
+    test: &dyn Fn() -> bool,
+) -> bool {
+    let set = |r| SCOPE_ROOT.with(|s| s.set(r));
+    let Some((sc, rest)) = list.split_first() else {
+        set(outer);
+        return test();
+    };
+    let mut path = Vec::new();
+    let mut cur = Some(el);
+    while let Some(root) = cur.filter(|&n| doc.element(n).is_some()) {
+        set(outer);
+        let is_root = if sc.start.is_empty() {
+            doc.parent(root) == Some(NodeId::ROOT)
+        } else {
+            sc.start.iter().any(|s| matches_selector(doc, s, root))
+        };
+        if is_root {
+            set(Some(root));
+            let cut = path
+                .iter()
+                .any(|&n| sc.end.iter().any(|s| matches_selector(doc, s, n)));
+            if !cut && scope_step(doc, rest, Some(root), el, test) {
+                return true;
+            }
+        }
+        if Some(root) == outer {
+            break;
+        }
+        path.push(root);
+        cur = doc.parent(root);
+    }
+    false
+}
+
+thread_local! {
     /// Tamanhos dos contêineres de consulta (`container-type`) medidos no
     /// último layout: elemento, largura, altura e nomes.
     static CONTAINERS: std::cell::RefCell<Vec<ContainerBox>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -840,6 +911,7 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
         }
         Pseudo::PopoverOpen => el.attr("data-rush-popover-open").is_some(),
         Pseudo::Fullscreen => el.attr("data-rush-fullscreen").is_some(),
+        Pseudo::Scope => SCOPE_ROOT.with(|s| s.get()).map_or(true, |r| r == id),
         Pseudo::Always => true,
         Pseudo::Never => false,
     })
@@ -1028,6 +1100,24 @@ fn has_var(vals: &[Value]) -> bool {
 }
 
 /// Dicas de apresentação vindas de atributos HTML legados (`bgcolor`, `align`...).
+/// `color: currentcolor` é a cor herdada.
+fn is_current_color(v: &[Value]) -> bool {
+    matches!(v, [v] if v.is_ident("currentcolor"))
+}
+
+/// Atributos de apresentação do SVG com `var()`: só a cascata sabe o valor (os
+/// demais o rasterizador lê direto do elemento).
+const SVG_VAR_ATTRS: &[&str] = &[
+    "fill",
+    "stroke",
+    "color",
+    "opacity",
+    "stop-color",
+    "stroke-width",
+    "fill-opacity",
+    "stroke-opacity",
+];
+
 fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Declaration> {
     let mut css = String::new();
     let tag = &*el.tag;
@@ -1144,6 +1234,11 @@ fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Dec
             if b > 0.0 {
                 css.push_str(&format!("border: {b}px solid gray;"));
             }
+        }
+    }
+    for a in &el.attrs {
+        if a.value.contains("var(") && SVG_VAR_ATTRS.contains(&&*a.name) {
+            css.push_str(&format!("{}: {};", a.name, a.value));
         }
     }
     if css.is_empty() {
@@ -1335,7 +1430,7 @@ impl<'a> Cascade<'a> {
                         | PseudoElement::Marker
                         | PseudoElement::Placeholder
                         | PseudoElement::Selection
-                ) && matches_host(doc, r.sel, id)
+                ) && in_scope(doc, r.rule, id, || matches_host(doc, r.sel, id))
                 {
                     for d in &r.rule.declarations {
                         pseudo.push((pe, (r.origin, r.rule.layer, r.sel.specificity, r.order, d)));
@@ -1343,7 +1438,7 @@ impl<'a> Cascade<'a> {
                 }
                 continue;
             }
-            if matches_selector(doc, r.sel, id) {
+            if rule_matches(doc, r.rule, r.sel, id) {
                 for d in &r.rule.declarations {
                     matched.push((r.origin, r.rule.layer, r.sel.specificity, r.order, d));
                     if d.name.starts_with("--") {
@@ -1498,7 +1593,8 @@ impl<'a> Cascade<'a> {
             for (_, _, _, _, d) in matched {
                 let group = match &*d.name {
                     "font-size" | "font" => 0,
-                    "font-family" | "font-weight" | "font-style" | "line-height" => 1,
+                    // A cor vem antes de quem usa `currentcolor`.
+                    "font-family" | "font-weight" | "font-style" | "line-height" | "color" => 1,
                     _ => 2,
                 };
                 if pass != group || d.name.starts_with("--") {
@@ -1511,8 +1607,16 @@ impl<'a> Cascade<'a> {
                             resolved = v;
                             &resolved
                         }
-                        None => continue,
+                        // Inválida no cálculo: não volta à declaração
+                        // anterior, vale `unset`.
+                        None => {
+                            resolved = vec![Value::Ident("unset".into())];
+                            &resolved
+                        }
                     }
+                } else if &*d.name == "color" && is_current_color(&d.value) {
+                    resolved = vec![Value::Ident("inherit".into())];
+                    &resolved
                 } else {
                     &d.value
                 };
@@ -2837,6 +2941,61 @@ mod tests {
         assert_eq!(st.get(by_id(&doc, "c")).unwrap().font_size, 20.0);
         let (doc, st) = styles_for(r#"<p id=a>x</p>"#, css);
         assert_eq!(st.get(by_id(&doc, "a")).unwrap().font_size, 2.0);
+    }
+
+    fn color_of(html: &str, css: &str, id: &str) -> Color {
+        let doc = rush_html::parse(html);
+        let st = compute_styles(&doc, &[parse_stylesheet(css)], &CTX);
+        st.get(by_id(&doc, id)).unwrap().color
+    }
+
+    #[test]
+    fn scope_rule_limits_where_it_applies() {
+        let html = "<div class=card id=c><p id=a>x</p><div class=slot id=s><p id=b>y</p></div></div><p id=o>z</p>";
+        let css =
+            "p,div{color:#000} @scope (.card) to (.slot){ p{color:#f00} :scope{color:#00f} } \
+                   @scope (.card){ > .slot{color:#0f0} }";
+        assert_eq!(color_of(html, css, "a"), Color::rgb(255, 0, 0));
+        assert_eq!(
+            color_of(html, css, "b"),
+            Color::rgb(0, 0, 0),
+            "além do limite"
+        );
+        assert_eq!(color_of(html, css, "o"), Color::rgb(0, 0, 0), "fora");
+        assert_eq!(color_of(html, css, "c"), Color::rgb(0, 0, 255));
+        assert_eq!(color_of(html, css, "s"), Color::rgb(0, 255, 0));
+        // Raiz que também casa o limite, e escopos aninhados.
+        let css =
+            "p{color:#000} @scope ([m=dark]) to ([m]){@scope ([k=hi]) to ([k]){p{color:#f00}}}";
+        let html = "<div m=dark><div k=hi><p id=a>x</p><div m=light><p id=b>y</p></div></div><p id=o>z</p></div>";
+        assert_eq!(color_of(html, css, "a"), Color::rgb(255, 0, 0));
+        assert_eq!(color_of(html, css, "b"), Color::rgb(0, 0, 0));
+        assert_eq!(color_of(html, css, "o"), Color::rgb(0, 0, 0));
+        let css =
+            "@supports not at-rule(@scope){p{color:#f00}} @supports at-rule(@scope){p{color:#0f0}}";
+        assert_eq!(color_of("<p id=a>", css, "a"), Color::rgb(0, 255, 0));
+    }
+
+    #[test]
+    fn current_color_invalid_vars_and_svg_vars() {
+        // `color: currentcolor` é a herdada, não a da folha do navegador.
+        let html = "<div style='color:#fff'><a href=x id=a>x</a></div>";
+        assert_eq!(color_of(html, "a{color:currentColor}", "a"), Color::WHITE);
+        // Variável inexistente: `unset`, não a declaração anterior.
+        let css = "div{color:#0f0} p{color:#f00} p{color:var(--nada)}";
+        assert_eq!(
+            color_of("<div><p id=a>x</p></div>", css, "a"),
+            Color::rgb(0, 255, 0)
+        );
+        let doc = rush_html::parse("<svg id=s fill='var(--f)' style='--f:#0f0'></svg>");
+        let st = compute_styles(&doc, &[], &CTX);
+        let s = st.get(by_id(&doc, "s")).unwrap();
+        assert_eq!(&*s.ext().svg[0].0, "fill");
+        // `currentcolor` vê a cor declarada depois.
+        let doc = rush_html::parse("<p id=s style='background-color:currentcolor;color:#0f0'></p>");
+        let st = compute_styles(&doc, &[], &CTX);
+        let s = st.get(by_id(&doc, "s")).unwrap();
+        assert_eq!(s.background, Color::rgb(0, 255, 0));
     }
 
     #[test]

@@ -52,7 +52,9 @@ pub enum Pseudo {
     /// `:is()` / `:matches()` com seletores complexos (`:is(.group:hover *)`,
     /// a forma do `group-hover:` do Tailwind v4).
     Matches(Vec<Selector>),
-    /// `:where()` com seletores complexos: como `Matches`, sem especificidade.
+    /// `:scope`: a raiz do `@scope` em volta (fora dele, qualquer elemento).
+    Scope,
+    /// `:where()`: como `Matches`, sem especificidade.
     Where(Vec<Selector>),
     /// `:not()` com seletores complexos.
     NotMatches(Vec<Selector>),
@@ -342,6 +344,7 @@ impl Compound {
                 Pseudo::PopoverOpen => ":popover-open".into(),
                 Pseudo::Fullscreen => ":fullscreen".into(),
                 Pseudo::Always => String::new(),
+                Pseudo::Scope => ":scope".into(),
                 Pseudo::Never => ":not-supported".into(),
             };
             out.push_str(&s);
@@ -623,7 +626,8 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "read-write" => Pseudo::ReadOnly(false),
         "popover-open" => Pseudo::PopoverOpen,
         "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
-        "defined" | "scope" => Pseudo::Always,
+        "defined" => Pseudo::Always,
+        "scope" => Pseudo::Scope,
         "only-of-type" => Pseudo::Nth(Box::new(Nth {
             a: 0,
             b: 0,
@@ -641,7 +645,7 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
         for part in split_commas(args) {
             let part = trim_ws(part);
             let (c, used) = parse_compound(part)?;
-            if used != part.len() || used == 0 {
+            if used != part.len() || used == 0 || c.pseudo_element.is_some() {
                 return None;
             }
             out.push(c);
@@ -649,23 +653,25 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
         Some(out)
     };
     // Seletores complexos (com combinadores) só quando a forma simples falha.
+    // Pseudo-elementos não valem dentro de pseudo-classes.
+    let plain = |p: &[Token]| parse_selector(p).filter(|s| s.pseudo_element().is_none());
     let complex = |args: &[Token]| -> Option<Vec<Selector>> {
         let parts: Vec<&[Token]> = split_commas(args).collect();
-        let list: Vec<Selector> = parts.iter().filter_map(|p| parse_selector(p)).collect();
+        let list: Vec<Selector> = parts.iter().filter_map(|p| plain(p)).collect();
         (!list.is_empty() && list.len() == parts.len()).then_some(list)
     };
+    // `:is()` e `:where()` ignoram só os seletores inválidos da lista.
+    let forgiving =
+        |args: &[Token]| -> Vec<Selector> { split_commas(args).filter_map(plain).collect() };
     Some(match name {
         "not" => match compounds(args) {
             Some(c) => Pseudo::Not(c),
             None => Pseudo::NotMatches(complex(args)?),
         },
-        "where" => match compounds(args) {
-            Some(c) => Pseudo::Is(c),
-            None => Pseudo::Where(complex(args)?),
-        },
+        "where" => Pseudo::Where(forgiving(args)),
         "is" | "matches" => match compounds(args) {
             Some(c) => Pseudo::Is(c),
-            None => Pseudo::Matches(complex(args)?),
+            None => Pseudo::Matches(forgiving(args)),
         },
         "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
             let args = trim_ws(args);
@@ -911,12 +917,22 @@ mod tests {
         assert_eq!(list[0].compounds[0].pseudos[1], Pseudo::Hover);
         assert_eq!(
             s.specificity,
-            3 << 10,
-            "classe + o mais específico da lista"
+            2 << 10,
+            "classe + `:hover`; `:where()` não conta"
         );
         let s = sel("p:not(.a .b)");
         assert!(matches!(s.subject().pseudos[0], Pseudo::NotMatches(_)));
         assert_eq!(s.specificity, (2 << 10) | 1);
+    }
+
+    #[test]
+    fn where_has_no_specificity_and_lists_are_forgiving() {
+        assert_eq!(sel(":where([type=button])").specificity, 0);
+        assert_eq!(sel(":where(.a, #b) p").specificity, 1);
+        let s = sel(":where(a::before, .x)");
+        assert!(matches!(&s.subject().pseudos[0], Pseudo::Where(l) if l.len() == 1));
+        let s = sel(":is(a::before, .x .y)");
+        assert!(matches!(&s.subject().pseudos[0], Pseudo::Matches(l) if l.len() == 1));
     }
 
     #[test]
