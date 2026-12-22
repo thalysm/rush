@@ -26,8 +26,8 @@ RAIZ = Path(__file__).resolve().parent.parent
 
 SITES = {
     # busca e portais
-    "google": "https://www.google.com/",
-    "google-busca": "https://www.google.com/search?q=rust+linguagem",
+    # O Google fica de fora: buscas em série marcam a rede de quem roda a
+    # varredura como robô e a verificação passa a aparecer para a pessoa.
     "duckduckgo": "https://duckduckgo.com/?q=rust+linguagem",
     "bing": "https://www.bing.com/search?q=rust+linguagem",
     "uol": "https://www.uol.com.br/",

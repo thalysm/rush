@@ -166,6 +166,8 @@ pub struct Live {
     /// As folhas de estilo mudaram: cascata inteira no próximo quadro.
     sheets_changed: bool,
     sensitive: Vec<NodeId>,
+    /// Os de `sensitive` que vieram das folhas dos shadow roots.
+    shadow_sensitive: Vec<NodeId>,
     hover: Vec<NodeId>,
     state: HashMap<NodeId, NodeState>,
     anchors: HashMap<NodeId, Anchor>,
@@ -295,6 +297,7 @@ impl Live {
             pending: Vec::new(),
             sheets_changed: false,
             sensitive,
+            shadow_sensitive: Vec::new(),
             hover: Vec::new(),
             state: HashMap::new(),
             anchors: HashMap::new(),
@@ -327,9 +330,28 @@ impl Live {
                 ..Default::default()
             },
         };
+        live.sync_shadow_hover(page);
         live.sync_animations(page, now);
         live.layout(page, m, now);
         live
+    }
+
+    /// Refaz a parte de `sensitive` que vem dos shadow roots: as folhas deles
+    /// só são conhecidas depois da cascata.
+    fn sync_shadow_hover(&mut self, page: &Page) {
+        let doc = &page.doc;
+        if !doc.has_shadows() && self.shadow_sensitive.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.shadow_sensitive);
+        self.sensitive.retain(|n| old.binary_search(n).is_err());
+        // Um elemento pode estar nas duas listas: só o que falta entra.
+        let mut add = anim::shadow_hover_sensitive(doc, &self.memo);
+        let have: HashSet<NodeId> = self.sensitive.iter().copied().collect();
+        add.retain(|n| !have.contains(n));
+        self.sensitive.extend(&add);
+        self.sensitive.sort_unstable();
+        self.shadow_sensitive = add;
     }
 
     /// Nova área de janela: as media queries podem mudar, então refaz a
@@ -690,7 +712,8 @@ impl Live {
             .copied()
             .collect();
         self.hover = set;
-        let forced = self.hover_index.affected(&page.doc, &flipped);
+        let mut forced = self.hover_index.affected(&page.doc, &flipped);
+        forced.extend(anim::shadow_hover_affected(&page.doc, &flipped));
         Some(self.restyle(page, m, now, Restyle::Only(forced), false))
     }
 
@@ -753,6 +776,7 @@ impl Live {
                 &forced,
             ),
         };
+        self.sync_shadow_hover(page);
         self.stats.style_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.stats.style_total_ms += self.stats.style_ms as f64;
         self.stats.restyles += 1;

@@ -61,6 +61,113 @@ pub fn hover_sensitive(doc: &Document, author: &[Stylesheet], ctx: &StyleContext
     hover_sensitive_in(doc, author, ctx, doc.descendants(NodeId::ROOT))
 }
 
+/// Compostos de `sel` que levam `:hover`.
+fn hover_walk<'a>(sel: &'a Selector, out: &mut Vec<&'a rush_css::Compound>) {
+    for c in &sel.compounds {
+        hover_compound(c, out);
+    }
+}
+
+fn hover_compound<'a>(c: &'a rush_css::Compound, out: &mut Vec<&'a rush_css::Compound>) {
+    let mut has = false;
+    for p in &c.pseudos {
+        match p {
+            Pseudo::Hover => has = true,
+            Pseudo::Matches(l) | Pseudo::Where(l) | Pseudo::NotMatches(l) => {
+                l.iter().for_each(|s| hover_walk(s, out))
+            }
+            Pseudo::Is(l) | Pseudo::Not(l) => l.iter().for_each(|c| hover_compound(c, out)),
+            // `:host(:hover)`: quem muda é o host.
+            Pseudo::Host(Some(l)) | Pseudo::HostContext(l) => {
+                let mut inner = Vec::new();
+                l.iter().for_each(|c| hover_compound(c, &mut inner));
+                has |= !inner.is_empty();
+            }
+            _ => {}
+        }
+    }
+    if has {
+        out.push(c);
+    }
+}
+
+/// Os compostos com `:hover` das folhas de um shadow root e, à parte, os dos
+/// argumentos de `::slotted()`.
+pub(crate) fn shadow_hover_compounds(
+    sheets: &[Stylesheet],
+) -> (Vec<rush_css::Compound>, Vec<rush_css::Compound>) {
+    let (mut own, mut slotted) = (Vec::new(), Vec::new());
+    for sel in sheets
+        .iter()
+        .flat_map(|s| &s.rules)
+        .flat_map(|r| &r.selectors)
+    {
+        hover_walk(sel, &mut own);
+        for c in &sel.subject().slotted {
+            hover_compound(c, &mut slotted);
+        }
+    }
+    let uniq = |list: Vec<&rush_css::Compound>| {
+        let mut out: Vec<rush_css::Compound> = Vec::new();
+        for c in list {
+            if !out.contains(c) {
+                out.push(c.clone());
+            }
+        }
+        out
+    };
+    (uniq(own), uniq(slotted))
+}
+
+/// Elementos cujo `:hover` muda algo pelas folhas dos shadow roots: os de
+/// dentro, os hosts e o que os slots receberam. `memo` é a do último cálculo.
+pub fn shadow_hover_sensitive(doc: &Document, memo: &crate::StyleMemo) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    HOVER_ALL.with(|a| a.set(true));
+    for (&host, root) in doc.shadows() {
+        let Some(sh) = memo.roots.get(root) else {
+            continue;
+        };
+        let hit = |list: &[rush_css::Compound], n: NodeId| {
+            doc.element(n).is_some() && list.iter().any(|c| crate::match_compound(doc, c, n))
+        };
+        if !sh.hover.is_empty() {
+            crate::with_host(host, || {
+                out.extend(doc.descendants(*root).filter(|&n| hit(&sh.hover, n)));
+                let host_rule =
+                    |c: &rush_css::Compound| c.wants_host() && crate::match_compound(doc, c, host);
+                if sh.hover.iter().any(host_rule) {
+                    out.push(host);
+                }
+            });
+        }
+        if !sh.slotted_hover.is_empty() {
+            out.extend(doc.children(host).filter(|&n| hit(&sh.slotted_hover, n)));
+        }
+    }
+    HOVER_ALL.with(|a| a.set(false));
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Entre os que entraram ou saíram do hover, os que os shadow roots podem
+/// ver: recalcular um deles recalcula o componente.
+pub fn shadow_hover_affected(doc: &Document, flipped: &[NodeId]) -> Vec<NodeId> {
+    if !doc.has_shadows() {
+        return Vec::new();
+    }
+    flipped
+        .iter()
+        .copied()
+        .filter(|&n| {
+            doc.shadow_root(n).is_some()
+                || doc.in_shadow_tree(n)
+                || doc.parent(n).is_some_and(|p| doc.shadow_root(p).is_some())
+        })
+        .collect()
+}
+
 /// Como [`hover_sensitive`], só entre `nodes` (os que mudaram desde o
 /// último cálculo: o resto do conjunto continua valendo).
 pub fn hover_sensitive_in(
@@ -75,34 +182,13 @@ pub fn hover_sensitive_in(
         dark: ctx.dark,
     };
     let mut compounds: Vec<&rush_css::Compound> = Vec::new();
-    fn walk<'a>(sel: &'a Selector, out: &mut Vec<&'a rush_css::Compound>) {
-        for c in &sel.compounds {
-            walk_compound(c, out);
-        }
-    }
-    fn walk_compound<'a>(c: &'a rush_css::Compound, out: &mut Vec<&'a rush_css::Compound>) {
-        let mut has = false;
-        for p in &c.pseudos {
-            match p {
-                Pseudo::Hover => has = true,
-                Pseudo::Matches(l) | Pseudo::Where(l) | Pseudo::NotMatches(l) => {
-                    l.iter().for_each(|s| walk(s, out))
-                }
-                Pseudo::Is(l) | Pseudo::Not(l) => l.iter().for_each(|c| walk_compound(c, out)),
-                _ => {}
-            }
-        }
-        if has {
-            out.push(c);
-        }
-    }
     for sheet in author {
         for rule in &sheet.rules {
             if rule.media.as_ref().is_some_and(|m| !m.matches(&env)) {
                 continue;
             }
             for sel in &rule.selectors {
-                walk(sel, &mut compounds);
+                hover_walk(sel, &mut compounds);
             }
         }
     }

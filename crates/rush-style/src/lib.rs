@@ -409,6 +409,14 @@ thread_local! {
     static HOST: std::cell::Cell<Option<NodeId>> = const { std::cell::Cell::new(None) };
 }
 
+/// Roda `f` com `:host` valendo para `host`.
+pub(crate) fn with_host<T>(host: NodeId, f: impl FnOnce() -> T) -> T {
+    let old = HOST.with(|h| h.replace(Some(host)));
+    let out = f();
+    HOST.with(|h| h.set(old));
+    out
+}
+
 /// Pai de `el` para o composto `next`: do topo de um shadow root só se chega
 /// ao host com um composto que fale dele (`:host(.x) .y`).
 fn climb(doc: &Document, el: NodeId, next: &Compound) -> Option<NodeId> {
@@ -1398,12 +1406,17 @@ pub struct StyleMemo {
     /// Folhas dos shadow roots, pelo texto: cem instâncias de um componente
     /// trazem a mesma.
     shadows: std::collections::HashMap<String, Arc<ShadowSheets>>,
+    /// As folhas de cada shadow root; sai quando algo muda dentro dele.
+    roots: FxMap<NodeId, Arc<ShadowSheets>>,
 }
 
 /// As folhas de um shadow root e o índice das regras delas.
 struct ShadowSheets {
     sheets: Vec<Stylesheet>,
     owned: Arc<OwnedIndex>,
+    /// Compostos com `:hover` (e os argumentos de `::slotted()` com ele).
+    hover: Vec<Compound>,
+    slotted_hover: Vec<Compound>,
 }
 
 /// Uma folha de shadow root que alcança um elemento de fora dele: o host ou,
@@ -1992,7 +2005,6 @@ pub fn compute_styles_memo(
         ctx,
         styles: &mut styles,
         memo: &mut memo,
-        roots: &mut FxMap::default(),
         root_font: 16.0,
         root_lh: 16.0 * 1.2,
     }
@@ -2001,19 +2013,15 @@ pub fn compute_styles_memo(
     (styles, memo)
 }
 
-/// Shadow roots já lidos num cálculo.
-type Roots = FxMap<NodeId, Arc<ShadowSheets>>;
-
 /// As folhas do shadow root de `host`: os `<style>` e depois as adotadas.
 fn shadow_sheets(
     doc: &Document,
     ctx: &StyleContext,
     memo: &mut StyleMemo,
-    roots: &mut Roots,
     host: NodeId,
 ) -> Option<Arc<ShadowSheets>> {
     let frag = doc.shadow_root(host)?;
-    if let Some(s) = roots.get(&frag) {
+    if let Some(s) = memo.roots.get(&frag) {
         return Some(s.clone());
     }
     let mut css = String::new();
@@ -2040,12 +2048,18 @@ fn shadow_sheets(
                 dark: ctx.dark,
             };
             let owned = Arc::new(OwnedIndex::build(doc, &sheets, &env));
-            let s = Arc::new(ShadowSheets { sheets, owned });
+            let (hover, slotted_hover) = anim::shadow_hover_compounds(&sheets);
+            let s = Arc::new(ShadowSheets {
+                sheets,
+                owned,
+                hover,
+                slotted_hover,
+            });
             memo.shadows.insert(css, s.clone());
             s
         }
     };
-    roots.insert(frag, out.clone());
+    memo.roots.insert(frag, out.clone());
     Some(out)
 }
 
@@ -2056,14 +2070,13 @@ fn outside_of(
     doc: &Document,
     ctx: &StyleContext,
     memo: &mut StyleMemo,
-    roots: &mut Roots,
     id: NodeId,
 ) -> Vec<Outside> {
     let mut out = Vec::new();
     if !doc.has_shadows() {
         return out;
     }
-    if let Some(sheets) = shadow_sheets(doc, ctx, memo, roots, id) {
+    if let Some(sheets) = shadow_sheets(doc, ctx, memo, id) {
         out.push(Outside {
             sheets,
             host: id,
@@ -2077,7 +2090,7 @@ fn outside_of(
             break;
         };
         let host = doc.parent(cur).unwrap_or(cur);
-        if let Some(sheets) = shadow_sheets(doc, ctx, memo, roots, host) {
+        if let Some(sheets) = shadow_sheets(doc, ctx, memo, host) {
             out.push(Outside {
                 sheets,
                 host,
@@ -2108,7 +2121,6 @@ struct Tree<'s> {
     ctx: &'s StyleContext,
     styles: &'s mut Styles,
     memo: &'s mut StyleMemo,
-    roots: &'s mut Roots,
     root_font: f32,
     root_lh: f32,
 }
@@ -2140,7 +2152,7 @@ impl Tree<'_> {
                 continue;
             }
 
-            let outside = outside_of(doc, self.ctx, self.memo, self.roots, id);
+            let outside = outside_of(doc, self.ctx, self.memo, id);
             let from = Inherit {
                 style: from_id.and_then(|p| self.styles.get(p)),
                 vars: from_id.and_then(|p| self.memo.vars.get(&p)),
@@ -2193,7 +2205,7 @@ impl Tree<'_> {
         {
             return;
         }
-        let Some(sh) = shadow_sheets(doc, self.ctx, self.memo, self.roots, host) else {
+        let Some(sh) = shadow_sheets(doc, self.ctx, self.memo, host) else {
             return;
         };
         let mut cascade = Cascade::with_index(doc, &sh.sheets, self.ctx, sh.owned.clone());
@@ -2266,12 +2278,15 @@ pub fn restyle(
         cascade.root_lh.set(rs.line_height_px());
     }
     let root_lh = cascade.root_lh.get();
-    let mut roots = Roots::default();
     // Hosts com alguma mudança dentro do shadow root (em qualquer nível).
     let mut inner: FxMap<NodeId, ()> = FxMap::default();
     if doc.has_shadows() {
         for &f in forced {
+            if let Some(r) = doc.shadow_root(f) {
+                memo.roots.remove(&r);
+            }
             let mut r = doc.root_of(f);
+            memo.roots.remove(&r);
             while let Some(h) = doc.shadow_host(r) {
                 if inner.insert(h, ()).is_some() {
                     break;
@@ -2296,7 +2311,6 @@ pub fn restyle(
                     ctx,
                     styles,
                     memo,
-                    &mut roots,
                     id,
                     root_font,
                     root_lh,
@@ -2330,7 +2344,7 @@ pub fn restyle(
             }
             continue;
         }
-        let outside = outside_of(doc, ctx, memo, &mut roots, id);
+        let outside = outside_of(doc, ctx, memo, id);
         let from = Inherit {
             style: parent_style.as_ref(),
             vars: from_id.and_then(|p| memo.vars.get(&p)),
@@ -2386,7 +2400,6 @@ pub fn restyle(
                 ctx,
                 styles,
                 memo,
-                &mut roots,
                 id,
                 root_font,
                 root_lh,
@@ -2427,7 +2440,6 @@ fn restyle_shadow(
     ctx: &StyleContext,
     styles: &mut Styles,
     memo: &mut StyleMemo,
-    roots: &mut Roots,
     host: NodeId,
     root_font: f32,
     root_lh: f32,
@@ -2447,7 +2459,6 @@ fn restyle_shadow(
         ctx,
         styles,
         memo,
-        roots,
         root_font,
         root_lh,
     }
@@ -3177,6 +3188,29 @@ mod tests {
             Display::Inline,
             "as regras não saem do host delas"
         );
+    }
+
+    #[test]
+    fn hover_inside_a_component() {
+        let doc = with_shadow(
+            "<x-a id=h><i id=t>t</i></x-a><i id=o>o</i>",
+            "<b id=b><u id=u>u</u></b><slot></slot>",
+            "b:hover u { color: red } :host(:hover) { width: 5px }
+             ::slotted(i:hover) { height: 5px }",
+        );
+        let (_, memo) = compute_styles_memo(&doc, &[], &CTX);
+        let mut want = [deep_id(&doc, "b"), by_id(&doc, "h"), by_id(&doc, "t")];
+        want.sort_unstable();
+        assert_eq!(anim::shadow_hover_sensitive(&doc, &memo), want);
+        let (mut st, mut memo) = anim::compute_styles_hover_memo(&doc, &[], &CTX, &[]);
+        let forced = anim::shadow_hover_affected(&doc, &want);
+        assert_eq!(forced, want);
+        anim::restyle_hover(&doc, &[], &CTX, &mut st, &mut memo, &want, &forced);
+        let u = st.get(deep_id(&doc, "u")).unwrap();
+        assert_eq!(u.color, Color::rgb(255, 0, 0));
+        assert_eq!(st.get(by_id(&doc, "h")).unwrap().width, Len::Px(5.0));
+        assert_eq!(st.get(by_id(&doc, "t")).unwrap().height, Len::Px(5.0));
+        assert_ne!(st.get(by_id(&doc, "o")).unwrap().height, Len::Px(5.0));
     }
 
     #[test]

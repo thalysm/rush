@@ -66,12 +66,15 @@ Situação em 21 de dezembro de 2026.
 - WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker e MSE.
 - `<iframe>` vivos, cada um no seu processo isolado e travado na origem dele
   ([ADR 0005](docs/adr/0005-modelo-de-processos.md)).
+- Componentes web: shadow DOM com slots, `:host`, `::slotted()` e folhas
+  adotadas.
 - Vídeo protegido: Clear Key e o PlayReady do Windows (veja a Netflix em
   [Limitações](#limitações-conhecidas)).
 
 **Em andamento**
 
-- Correções de JavaScript, layout e SVG a partir de um teste em 53 sites.
+- Correções de JavaScript, layout e SVG a partir de uma varredura de 51 sites
+  comparados com o Edge (`python tools/varredura.py SAIDA`).
 
 **Na fila**
 
@@ -88,7 +91,7 @@ O detalhe de cada frente está em [docs/plano-completo.md](docs/plano-completo.m
 | Parser HTML e DOM em arena | próprio (`rush-html`, `rush-dom`) |
 | Parser CSS, seletores, media e container queries | próprio (`rush-css`) |
 | Cascata, herança, `var()`, `calc()`, `@layer`, aninhamento, animações | próprio (`rush-style`) |
-| Layout: bloco, inline, tabelas, flexbox, grid (com áreas nomeadas), `position` | próprio (`rush-layout`) |
+| Layout: bloco, inline, tabelas, flexbox, grid (com áreas nomeadas), colunas, `position`, scroll-snap | próprio (`rush-layout`) |
 | Rasterização por CPU: texto, gradientes, sombras, `filter`, máscaras, `transform` | próprio (`rush-paint`) |
 | SVG e Canvas 2D | próprio (`rush-svg`, `rush-canvas`) |
 | WebGL 1 e 2 | próprio, por CPU (`rush-webgl`, [ADR 0013](docs/adr/0013-webgl.md)) |
