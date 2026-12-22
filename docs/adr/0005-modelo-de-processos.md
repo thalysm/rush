@@ -209,8 +209,15 @@ renderer**, com a mesma sandbox e travado na origem dele. `srcdoc` e
   `sandbox` vale por inteiro (scripts, origem, formulários, janelas, topo).
   Um quadro só leva a página embora com gesto recente da pessoa nele.
 - **Dados.** Cookies `SameSite` são retidos quando o quadro é de outro site, e
-  armazenamento fica separado por site do topo. Câmera, microfone e afins são
-  negados em outra origem, a menos que `allow` os conceda.
+  armazenamento fica separado por site do topo. A partição dos cookies de
+  terceiros também é a da página de cima, no documento do quadro e nos pedidos
+  de dentro dele. Câmera, microfone e afins são negados em outra origem, a
+  menos que `allow` os conceda.
+- **Bloqueador** ([ADR 0014](0014-bloqueador.md)). O documento do quadro e os
+  pedidos dele são julgados com a página de cima como primeira parte, e o que
+  for barrado conta na aba. Quadro barrado fica vazio, sem processo. As regras
+  cosméticas são as do domínio do quadro.
+- **PDF** num quadro abre no leitor, dentro do processo do quadro.
 - **Limites:** 24 quadros por aba e 6 níveis. Fora da tela o quadro solta a
   superfície. Um processo que cai mostra a área de erro no lugar dele, e a
   página continua. Fechar a aba encerra todos.
