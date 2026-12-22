@@ -350,7 +350,10 @@ fn encrypted_plays(scheme: Scheme, pssh: bool, first: &[u8]) {
     );
     // Com a licença, toca.
     rig.eval("license()");
+    // Com a máquina cheia, o player pula quadros atrasados e o clipe (curto)
+    // acaba antes de mostrar os cinco: toca de novo.
     rig.run_until("os quadros decifrados", |r| {
+        r.eval("var v = document.getElementById('v'); if (v.ended) { v.currentTime = 0; v.play(); }");
         r.seen.frames.len() >= 5 && r.seen.waiting.last() == Some(&false)
     });
     let log = rig.log();
