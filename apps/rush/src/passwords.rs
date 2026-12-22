@@ -183,6 +183,11 @@ impl Gate {
         self.until.retain(|_, t| *t > now);
         self.until.contains_key(&who)
     }
+
+    /// O próximo pedido de `who` pergunta de novo.
+    fn close(&mut self, who: u64) {
+        self.until.remove(&who);
+    }
 }
 
 pub fn gate() -> &'static Mutex<Gate> {

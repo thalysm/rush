@@ -179,6 +179,8 @@ pub fn call(c: &Ctx, method: &str, a: &Json) -> Result<Json, String> {
             Json::Bool(true)
         }
         "csv.export" => {
+            // São todas, e em texto claro: não vale a confirmação de há pouco.
+            c.gate.lock().unwrap_or_else(|e| e.into_inner()).close(c.who);
             confirm(c.sys, c.gate, c.who, "exportar todas as senhas")?;
             let Some(path) = c.sys.save_csv() else {
                 return Ok(Json::Null);
@@ -386,6 +388,10 @@ mod tests {
         }
         b.call(1, "logins.reveal", a).unwrap();
         assert_eq!(b.asked(), 3);
+        // Exportar tudo não aproveita a confirmação de ver uma.
+        b.call(1, "csv.export", Json::obj()).unwrap();
+        let _ = std::fs::remove_file(&b.sys.csv);
+        assert_eq!(b.asked(), 4);
     }
 
     #[test]
