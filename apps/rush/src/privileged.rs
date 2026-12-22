@@ -32,6 +32,7 @@ const PAGES: &[&str] = &[
     "about:downloads",
     "about:print",
     DEVTOOLS,
+    crate::reader::URL,
 ];
 
 const BRIDGE_JS: &str = include_str!("pages/bridge.js");
@@ -96,6 +97,8 @@ pub fn page_html(url: &str) -> Option<String> {
                 .replacen("<!--URL-->", &escape_html(&target), 1)
                 .replacen("/*URL_JS*/", &escape_js(&target), 1)
         }
+        // Conteúdo já montado: sem outras trocas no texto do artigo.
+        crate::reader::URL => crate::reader::page_html(url)?,
         _ => return None,
     };
     Some(
@@ -117,7 +120,7 @@ pub fn https_target(url: &str) -> Option<String> {
     (v.starts_with("http://") && v.len() <= 8192 && !v.chars().any(char::is_control)).then_some(v)
 }
 
-fn escape_html(s: &str) -> String {
+pub fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

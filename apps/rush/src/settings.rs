@@ -73,6 +73,32 @@ str_enum!(
     Autoplay { Allow = "allow", Block = "block" }
 );
 
+str_enum!(
+    /// Bloqueador de anúncios e rastreadores.
+    AdblockLevel { Off = "off", Standard = "standard", Strict = "strict" }
+);
+
+str_enum!(
+    /// DNS sobre HTTPS: o do sistema, o seguro com o do sistema de reserva,
+    /// ou só o seguro.
+    DohMode { Off = "off", Auto = "auto", Strict = "strict" }
+);
+str_enum!(
+    /// Servidor de DNS sobre HTTPS.
+    DohServer { Cloudflare = "cloudflare", Quad9 = "quad9", Google = "google", Custom = "custom" }
+);
+
+impl DohServer {
+    fn url(self) -> Option<&'static str> {
+        match self {
+            DohServer::Cloudflare => Some("https://cloudflare-dns.com/dns-query"),
+            DohServer::Quad9 => Some("https://dns.quad9.net/dns-query"),
+            DohServer::Google => Some("https://dns.google/dns-query"),
+            DohServer::Custom => None,
+        }
+    }
+}
+
 /// Buscadores conhecidos: chave, nome e modelo (`%s` = termos).
 pub const SEARCH_ENGINES: &[(&str, &str, &str)] = &[
     ("duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q=%s"),
@@ -170,6 +196,14 @@ pub struct Content {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Privacy {
     pub block_third_party_cookies: bool,
+    /// Cookies de terceiros num pote por site visitado.
+    pub isolate_third_party_cookies: bool,
+    /// Tira `utm_*`, `fbclid`, `gclid`... dos endereços abertos.
+    pub strip_tracking: bool,
+    pub doh: DohMode,
+    pub doh_server: DohServer,
+    /// Endereço do servidor próprio (`DohServer::Custom`).
+    pub doh_url: String,
     pub send_gpc: bool,
     pub send_dnt: bool,
     pub https_only: bool,
@@ -178,7 +212,36 @@ pub struct Privacy {
     pub clear_history_on_exit: bool,
     /// Idiomas preferidos, na ordem (`Accept-Language`).
     pub languages: Vec<String>,
+    /// Bloqueador: desligado até a pessoa escolher.
+    pub adblock: AdblockLevel,
+    /// Listas de filtros a mais, por endereço.
+    pub adblock_lists: Vec<String>,
+    /// Sites (domínio registrável) onde o bloqueador não age.
+    pub adblock_off_sites: Vec<String>,
 }
+
+impl Privacy {
+    /// Tirar parâmetros de rastreamento? (Sempre na janela privada e no
+    /// nível rigoroso do bloqueador.)
+    pub fn strips_tracking(&self) -> bool {
+        self.strip_tracking
+            || self.adblock == AdblockLevel::Strict
+            || crate::profile::is_private()
+    }
+
+    /// Servidor de DNS sobre HTTPS escolhido (sem endereço próprio, nenhum).
+    pub fn doh(&self) -> Option<rush_net::Doh> {
+        let url = match self.doh_server.url() {
+            Some(u) => u.to_string(),
+            None => self.doh_url.clone(),
+        };
+        (self.doh != DohMode::Off && !url.is_empty()).then(|| rush_net::Doh {
+            url,
+            strict: self.doh == DohMode::Strict,
+        })
+    }
+}
+
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Downloads {
@@ -194,6 +257,23 @@ pub struct Devtools {
     pub dock: String,
     /// Largura (à direita) ou altura (embaixo), em px lógicos.
     pub size: u32,
+}
+
+/// Modo leitura (`about:reader`; as opções mudam na própria página).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reader {
+    /// `"auto"` (o tema do navegador), `"light"`, `"sepia"` ou `"dark"`.
+    pub theme: String,
+    /// `"serif"`, `"sans"` ou `"mono"`.
+    pub font: String,
+    /// Tamanho do texto (px).
+    pub size: u32,
+    /// Largura da coluna (px).
+    pub width: u32,
+    /// Entrelinha (%).
+    pub line: u32,
+    /// Velocidade da voz, de -6 a 8 (0 é a normal).
+    pub rate: i32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,6 +296,7 @@ pub struct Settings {
     pub downloads: Downloads,
     pub performance: Performance,
     pub devtools: Devtools,
+    pub reader: Reader,
     /// Ação → atalhos (ver `shortcuts.rs`).
     pub shortcuts: Vec<(String, Vec<String>)>,
 }
@@ -268,6 +349,11 @@ impl Default for Settings {
             },
             privacy: Privacy {
                 block_third_party_cookies: false,
+                isolate_third_party_cookies: false,
+                strip_tracking: false,
+                doh: DohMode::Off,
+                doh_server: DohServer::Cloudflare,
+                doh_url: String::new(),
                 send_gpc: false,
                 send_dnt: false,
                 https_only: false,
@@ -275,6 +361,9 @@ impl Default for Settings {
                 clear_cache_on_exit: false,
                 clear_history_on_exit: false,
                 languages: vec!["pt-BR".into(), "pt".into(), "en-US".into(), "en".into()],
+                adblock: AdblockLevel::Off,
+                adblock_lists: Vec::new(),
+                adblock_off_sites: Vec::new(),
             },
             downloads: Downloads {
                 dir: String::new(),
@@ -288,6 +377,14 @@ impl Default for Settings {
             devtools: Devtools {
                 dock: "right".into(),
                 size: 460,
+            },
+            reader: Reader {
+                theme: "auto".into(),
+                font: "serif".into(),
+                size: 19,
+                width: 680,
+                line: 165,
+                rate: 0,
             },
             shortcuts: crate::shortcuts::default_map(),
         }
@@ -332,6 +429,24 @@ fn page_url_ok(s: &str) -> bool {
 pub fn search_template_ok(s: &str) -> bool {
     let l = s.trim().to_ascii_lowercase();
     (l.starts_with("https://") || l.starts_with("http://")) && s.contains("%s") && s.len() <= 2048
+}
+
+/// Endereço de uma lista de filtros: só HTTPS (quem trocar a lista no
+/// caminho decide o que as páginas mostram).
+fn list_url_ok(s: &str) -> bool {
+    s.len() <= 2048
+        && s.starts_with("https://")
+        && s.len() > 8
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Domínio de um site, em minúsculas e sem esquema.
+fn site_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')
+        })
 }
 
 /// Etiqueta de idioma BCP 47 simples (`pt-BR`, `en`, `zh-Hant-TW`).
@@ -381,11 +496,22 @@ fn rd_enum<T: Copy>(j: &Json, sec: &str, key: &str, d: T, parse: fn(&str) -> Opt
 }
 
 fn rd_list(j: &Json, sec: &str, key: &str, d: &[String], ok: impl Fn(&str) -> bool) -> Vec<String> {
+    rd_list_max(j, sec, key, d, ok, 32)
+}
+
+fn rd_list_max(
+    j: &Json,
+    sec: &str,
+    key: &str,
+    d: &[String],
+    ok: impl Fn(&str) -> bool,
+    max: usize,
+) -> Vec<String> {
     match rd(j, sec, key).and_then(Json::as_array) {
         Some(v) => {
             let mut out: Vec<String> = Vec::new();
             for s in v.iter().filter_map(Json::as_str).map(str::trim) {
-                if ok(s) && !out.iter().any(|o| o.eq_ignore_ascii_case(s)) && out.len() < 32 {
+                if ok(s) && !out.iter().any(|o| o.eq_ignore_ascii_case(s)) && out.len() < max {
                     out.push(s.to_string());
                 }
             }
@@ -524,6 +650,24 @@ impl Settings {
                     "block_third_party_cookies",
                     d.privacy.block_third_party_cookies,
                 ),
+                isolate_third_party_cookies: rd_bool(
+                    j,
+                    "privacy",
+                    "isolate_third_party_cookies",
+                    d.privacy.isolate_third_party_cookies,
+                ),
+                strip_tracking: rd_bool(j, "privacy", "strip_tracking", d.privacy.strip_tracking),
+                doh: rd_enum(j, "privacy", "doh", d.privacy.doh, DohMode::parse),
+                doh_server: rd_enum(
+                    j,
+                    "privacy",
+                    "doh_server",
+                    d.privacy.doh_server,
+                    DohServer::parse,
+                ),
+                doh_url: rd_str(j, "privacy", "doh_url", "", |s| {
+                    s.is_empty() || (s.len() <= 2048 && rush_net::parse_doh_url(s).is_some())
+                }),
                 send_gpc: rd_bool(j, "privacy", "send_gpc", d.privacy.send_gpc),
                 send_dnt: rd_bool(j, "privacy", "send_dnt", d.privacy.send_dnt),
                 https_only: rd_bool(j, "privacy", "https_only", d.privacy.https_only),
@@ -531,6 +675,16 @@ impl Settings {
                 clear_cache_on_exit: rd_bool(j, "privacy", "clear_cache_on_exit", false),
                 clear_history_on_exit: rd_bool(j, "privacy", "clear_history_on_exit", false),
                 languages: rd_list(j, "privacy", "languages", &d.privacy.languages, language_ok),
+                adblock: rd_enum(j, "privacy", "adblock", d.privacy.adblock, AdblockLevel::parse),
+                adblock_lists: rd_list(j, "privacy", "adblock_lists", &[], list_url_ok),
+                adblock_off_sites: rd_list_max(
+                    j,
+                    "privacy",
+                    "adblock_off_sites",
+                    &[],
+                    site_ok,
+                    1000,
+                ),
             },
             downloads: Downloads {
                 dir: rd_str(j, "downloads", "dir", "", |s| s.len() <= 1024),
@@ -548,6 +702,20 @@ impl Settings {
             devtools: Devtools {
                 dock: rd_str(j, "devtools", "dock", "right", |s| matches!(s, "right" | "bottom")),
                 size: rd_u32(j, "devtools", "size", 460, 160, 4000),
+            },
+            reader: Reader {
+                theme: rd_str(j, "reader", "theme", "auto", |s| {
+                    matches!(s, "auto" | "light" | "sepia" | "dark")
+                }),
+                font: rd_str(j, "reader", "font", "serif", |s| {
+                    matches!(s, "serif" | "sans" | "mono")
+                }),
+                size: rd_u32(j, "reader", "size", 19, 14, 34),
+                width: rd_u32(j, "reader", "width", 680, 480, 1100),
+                line: rd_u32(j, "reader", "line", 165, 130, 220),
+                rate: rd(j, "reader", "rate")
+                    .and_then(Json::as_f64)
+                    .map_or(0, |n| n.clamp(-6.0, 8.0) as i32),
             },
             shortcuts,
         }
@@ -612,6 +780,14 @@ impl Settings {
             "block_third_party_cookies",
             Json::Bool(p.block_third_party_cookies),
         );
+        pr.set(
+            "isolate_third_party_cookies",
+            Json::Bool(p.isolate_third_party_cookies),
+        );
+        pr.set("strip_tracking", Json::Bool(p.strip_tracking));
+        pr.set("doh", Json::str(p.doh.as_str()));
+        pr.set("doh_server", Json::str(p.doh_server.as_str()));
+        pr.set("doh_url", Json::str(&p.doh_url));
         pr.set("send_gpc", Json::Bool(p.send_gpc));
         pr.set("send_dnt", Json::Bool(p.send_dnt));
         pr.set("https_only", Json::Bool(p.https_only));
@@ -619,6 +795,9 @@ impl Settings {
         pr.set("clear_cache_on_exit", Json::Bool(p.clear_cache_on_exit));
         pr.set("clear_history_on_exit", Json::Bool(p.clear_history_on_exit));
         pr.set("languages", strs(&p.languages));
+        pr.set("adblock", Json::str(p.adblock.as_str()));
+        pr.set("adblock_lists", strs(&p.adblock_lists));
+        pr.set("adblock_off_sites", strs(&p.adblock_off_sites));
         root.set("privacy", pr);
 
         let mut dl = Json::obj();
@@ -637,6 +816,16 @@ impl Settings {
         dt.set("dock", Json::str(&self.devtools.dock));
         dt.set("size", Json::Num(self.devtools.size as f64));
         root.set("devtools", dt);
+
+        let r = &self.reader;
+        let mut rd = Json::obj();
+        rd.set("theme", Json::str(&r.theme));
+        rd.set("font", Json::str(&r.font));
+        rd.set("size", Json::Num(r.size as f64));
+        rd.set("width", Json::Num(r.width as f64));
+        rd.set("line", Json::Num(r.line as f64));
+        rd.set("rate", Json::Num(r.rate as f64));
+        root.set("reader", rd);
 
         let mut sc = Json::obj();
         for (k, v) in &self.shortcuts {
@@ -1170,6 +1359,28 @@ mod tests {
             vec!["Ctrl+K".to_string()]
         );
         assert_eq!(s.accept_language(), "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7");
+    }
+
+    #[test]
+    fn secure_dns_and_link_cleaning() {
+        let mut p = Settings::default().privacy;
+        assert!(p.doh().is_none() && !p.strips_tracking());
+        p.doh = DohMode::Auto;
+        p.doh_server = DohServer::Quad9;
+        let d = p.doh().unwrap();
+        assert!(d.url.contains("quad9") && !d.strict);
+        // Servidor próprio ainda sem endereço.
+        p.doh = DohMode::Strict;
+        p.doh_server = DohServer::Custom;
+        assert!(p.doh().is_none());
+        p.doh_url = "https://dns.exemplo/q".into();
+        assert!(p.doh().unwrap().strict);
+        p.adblock = AdblockLevel::Strict;
+        assert!(p.strips_tracking());
+        for (url, ok) in [("https://dns.exemplo/q", true), ("http://dns.exemplo/q", false)] {
+            let j = Json::parse(&format!(r#"{{"privacy":{{"doh_url":"{url}"}}}}"#)).unwrap();
+            assert_eq!(!Settings::from_json(&j).privacy.doh_url.is_empty(), ok, "{url}");
+        }
     }
 
     #[test]

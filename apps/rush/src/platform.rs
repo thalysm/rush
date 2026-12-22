@@ -8,6 +8,7 @@
 //!   `storage.persisted`): o [`StorageService`] único do perfil, atendido
 //!   direto na thread do leitor do host;
 //! - Service Worker (`sw.*`): [`crate::sw`];
+//! - folha do bloqueador de anúncios (`filter.*`): [`crate::adblock`];
 //! - o que mexe com a janela ou o sistema (notificações, área de
 //!   transferência, Wake Lock, Media Session, `storage.persist`): vai para a
 //!   thread da janela (`app.rs` → [`crate::platform_ui`]).
@@ -47,6 +48,8 @@ fn storage_root() -> Option<PathBuf> {
 pub enum Route {
     Storage,
     ServiceWorker,
+    /// Folha de usuário do bloqueador (`adblock.rs`).
+    Filter,
     /// Thread da janela.
     Window,
     Unknown,
@@ -62,6 +65,8 @@ pub fn route_of(method: &str) -> Route {
         Route::Storage
     } else if method.starts_with("sw.") {
         Route::ServiceWorker
+    } else if matches!(method, "filter.page" | "filter.more") {
+        Route::Filter
     } else if method.starts_with("notify.")
         || method.starts_with("clipboard.")
         || method.starts_with("media.")
@@ -241,6 +246,19 @@ pub fn call(
         }
         Route::ServiceWorker => {
             crate::sw::call(id, method, args, reply);
+            true
+        }
+        Route::Filter => {
+            // Fora do leitor: a primeira consulta pode esperar as listas.
+            let url = client(id).map(|c| c.url).unwrap_or_default();
+            if !crate::adblock::applies(id, &url) {
+                reply(Ok(PVal::Null));
+                return true;
+            }
+            let method = method.to_string();
+            let _ = std::thread::Builder::new()
+                .name("rush-cosmeticas".into())
+                .spawn(move || reply(Ok(crate::adblock::cosmetics(&url, &method, &args))));
             true
         }
         Route::Window => false,

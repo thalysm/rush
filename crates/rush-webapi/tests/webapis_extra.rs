@@ -715,3 +715,33 @@ fn get_elements_by_tag_name_ns_matches_local_name() {
         .unwrap();
     assert_eq!(got, "1|1|true|1");
 }
+
+#[test]
+fn slots_tell_what_was_assigned() {
+    let loader = Arc::new(FakeLoader {
+        pages: HashMap::new(),
+    });
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body><x-a id=h>texto<b>um</b><i slot=t>dois</i></x-a></body>",
+        loader.as_ref(),
+    );
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    let out = web
+        .eval(
+            &mut page,
+            r#"
+        const h = document.getElementById('h');
+        const r = h.attachShadow({ mode: 'open' });
+        r.innerHTML = '<slot></slot><slot name=t></slot><slot name=z><u>alt</u></slot>';
+        const [a, t, z] = r.querySelectorAll('slot');
+        [a.assignedNodes().length, a.assignedElements()[0].tagName, t.name,
+         t.assignedElements()[0].textContent, z.assignedNodes().length,
+         z.assignedElements({ flatten: true })[0].tagName,
+         h.querySelector('i').assignedSlot === t,
+         a.getRootNode() === r, a.getRootNode({ composed: true }) === document].join()
+        "#,
+        )
+        .unwrap();
+    assert_eq!(out, "2,B,t,dois,0,U,true,true,true");
+}

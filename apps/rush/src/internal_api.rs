@@ -111,9 +111,24 @@ fn done(changed: bool) -> Json {
     Json::Bool(changed)
 }
 
-/// A mensagem do canal é uma chamada às funções de dados?
-pub fn is_call(text: &str) -> bool {
-    crate::privileged::Request::parse(text).is_some_and(|r| r.op == "call")
+/// A mensagem do canal é uma chamada às funções de dados que a página `url`
+/// pode fazer? As configurações só falam com o bloqueador.
+pub fn may_call(url: &str, text: &str) -> bool {
+    let base = url.split(['?', '#']).next().unwrap_or(url);
+    if crate::reader::is_reader(url) {
+        // `reader.exit` navega: quem trata é a janela.
+        return crate::privileged::Request::parse(text).is_some_and(|r| {
+            r.op == "call"
+                && r.str("method")
+                    .is_some_and(|m| m.starts_with("reader.") && m != "reader.exit")
+        });
+    }
+    let settings = base == crate::privileged::SETTINGS || base == crate::privileged::WELCOME;
+    (is_internal(url) || settings)
+        && crate::privileged::Request::parse(text).is_some_and(|r| {
+            let method = r.str("method").unwrap_or("");
+            r.op == "call" && (!settings || method.starts_with("adblock."))
+        })
 }
 
 /// Atende uma mensagem `call` do canal; devolve a resposta para a página.
@@ -139,6 +154,13 @@ fn valid_method(m: &str) -> bool {
 /// Executa um método (o documento que chamou já foi conferido).
 pub fn call(loader: &AppLoader, method: &str, a: &Json) -> Result<Json, String> {
     Ok(match method {
+        m if m.starts_with("reader.") => crate::reader::call(m, a)?,
+        // --------------------------------------------------- bloqueador
+        "adblock.status" => crate::adblock::status_json(),
+        "adblock.refresh" => {
+            crate::adblock::refresh_now();
+            Json::Bool(true)
+        }
         // ---------------------------------------------------- histórico
         "history.query" => {
             let q = a.get_str("q").unwrap_or("");
@@ -359,6 +381,17 @@ mod tests {
         assert_eq!(range_start("hour", 10_000), Some(6_400));
         assert_eq!(range_start("all", 10_000), None);
         assert_eq!(range_start("day", 10), Some(0));
+    }
+
+    #[test]
+    fn settings_pages_only_reach_the_blocker() {
+        let m = |x: &str| format!(r#"{{"id":1,"op":"call","method":"{x}","args":{{}}}}"#);
+        for page in ["about:settings", "about:settings#bloqueador", "about:welcome"] {
+            assert!(may_call(page, &m("adblock.status")), "{page}");
+            assert!(!may_call(page, &m("history.list")), "{page}");
+        }
+        assert!(!may_call("https://a.com/", &m("adblock.status")));
+        assert!(!may_call("about:settings", r#"{"id":1,"op":"set","key":"x"}"#));
     }
 
     #[test]

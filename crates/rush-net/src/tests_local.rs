@@ -622,6 +622,29 @@ fn dead_pooled_connection_is_retried() {
 }
 
 #[test]
+fn redirect_check_stops_before_the_next_hop() {
+    let srv = H1Server::start(|s, _, _| {
+        Act::Reply(match s.path.as_str() {
+            "/a" => reply(302, &[("location", "/rastreio")], b""),
+            "/ok" => reply(302, &[("location", "/fim")], b""),
+            _ => reply(200, &[], b"fim"),
+        })
+    });
+    let net = loader(false);
+    net.set_redirect_check(|r| {
+        if r.url.ends_with("/rastreio") {
+            return Err("bloqueado".into());
+        }
+        Ok(())
+    });
+    let e = net.request(&Request::get(&srv.url("/a"))).unwrap_err();
+    assert!(e.to_string().contains("bloqueado"), "{e}");
+    assert_eq!(srv.count("/rastreio"), 0, "o pedido nem saiu");
+    let r = net.request(&Request::get(&srv.url("/ok"))).unwrap();
+    assert_eq!(r.body, b"fim");
+}
+
+#[test]
 fn stalled_request_is_retried_before_total_timeout() {
     let srv = H1Server::start(|s, ci, ri| {
         if ci == 0 && ri == 1 {
@@ -980,6 +1003,7 @@ fn privacy_prefs_set_headers_and_block_third_party_cookies() {
         gpc: true,
         dnt: true,
         block_third_party_cookies: true,
+        ..crate::NetPrefs::default()
     });
     // Primeiro plano: o cookie é guardado e mandado de volta.
     net.request(&Request::get(&srv.url("/set"))).unwrap();
@@ -1013,4 +1037,138 @@ fn privacy_prefs_set_headers_and_block_third_party_cookies() {
     assert_eq!(net.cookie_count(), 1);
     net.request(&third("/c")).unwrap();
     assert_eq!(last(&srv).get("cookie"), Some("id=1"));
+}
+
+#[test]
+fn isolated_third_parties_and_clean_redirects() {
+    let srv = H1Server::start(move |s, _, _| match s.path.as_str() {
+        "/set" => Act::Reply(reply(
+            200,
+            &[
+                ("set-cookie", "id=1; Max-Age=600; SameSite=None; Secure"),
+                ("cache-control", "no-store"),
+            ],
+            b"ok",
+        )),
+        "/click" => {
+            let port = s.get("host").and_then(|h| h.rsplit(':').next()).unwrap_or("");
+            let to = format!("http://localhost:{port}/page?id=7&utm_source=x&fbclid=y");
+            Act::Reply(reply(302, &[("location", &to)], b""))
+        }
+        _ => Act::Reply(reply(200, &[("cache-control", "no-store")], b"ok")),
+    });
+    let net = loader(false);
+    let last = || srv.seen.lock().unwrap().last().cloned().unwrap();
+    let from = |site: &str, path: &str| {
+        let mut r = Request::subresource(&srv.url(path), Destination::Image, Some(site));
+        r.credentials = rush_engine::Credentials::Include;
+        net.request(&r).unwrap();
+        last().get("cookie").map(str::to_string)
+    };
+    net.set_prefs(crate::NetPrefs {
+        isolate_third_party_cookies: true,
+        ..crate::NetPrefs::default()
+    });
+    from("https://um.test/", "/set");
+    assert_eq!(from("https://um.test/", "/a").as_deref(), Some("id=1"));
+    assert_eq!(from("https://dois.test/", "/a"), None);
+    net.request(&Request::get(&srv.url("/a"))).unwrap();
+    assert!(last().get("cookie").is_none(), "o site em si não vê");
+    // Limpar o site visitado leva os cookies que terceiros guardaram nele.
+    assert!(net.cookies_for_site("127.0.0.1").is_empty());
+    assert_eq!(net.clear_cookies_where(None, Some("um.test")), 1);
+
+    // 127.0.0.1 e localhost são sites diferentes.
+    let mut nav = Request::get(&srv.url("/click"));
+    nav.mode = rush_engine::RequestMode::Navigate;
+    net.request(&nav).unwrap();
+    assert_eq!(last().path, "/page?id=7&utm_source=x&fbclid=y");
+    net.set_prefs(crate::NetPrefs {
+        strip_tracking: true,
+        ..crate::NetPrefs::default()
+    });
+    let r = net.request(&nav).unwrap();
+    assert_eq!(last().path, "/page?id=7");
+    assert_eq!(last().get("upgrade-insecure-requests"), Some("1"));
+    assert!(r.url.ends_with("/page?id=7"));
+}
+
+/// Servidor de DNS sobre HTTPS que diz que todo nome é 127.0.0.1.
+#[test]
+fn names_resolve_over_https_and_fall_back() {
+    let mode = Arc::new(AtomicUsize::new(0));
+    let m = mode.clone();
+    let srv = H1Server::start(move |s, _, _| {
+        if !s.path.starts_with("/dns-query?dns=") {
+            return Act::Reply(reply(200, &[("cache-control", "no-store")], b"site"));
+        }
+        if m.load(Ordering::SeqCst) == 1 {
+            return Act::Reply(reply(500, &[], b""));
+        }
+        // Pergunta em base64url: o tipo vem logo depois do nome.
+        let q = unbase64url(&s.path["/dns-query?dns=".len()..]);
+        let end = 12 + q[12..].iter().position(|&b| b == 0).unwrap() + 5;
+        let ty = q[end - 3];
+        let mut r = vec![0, 0, 0x81, 0x80, 0, 1, 0, u8::from(ty == 1), 0, 0, 0, 0];
+        r.extend_from_slice(&q[12..end]);
+        if ty == 1 {
+            r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+        }
+        Act::Reply(reply(200, &[("content-type", "application/dns-message")], &r))
+    });
+    let port = srv.url("/").trim_end_matches('/').rsplit(':').next().unwrap().to_string();
+    let net = loader(false);
+    let doh = |strict| crate::NetPrefs {
+        doh: Some(crate::Doh {
+            url: srv.url("/dns-query"),
+            strict,
+        }),
+        ..crate::NetPrefs::default()
+    };
+    net.set_prefs(doh(true));
+    // `.invalid` nunca existe no DNS do sistema (RFC 6761).
+    let page = |n: &str| Request::get(&format!("http://{n}.invalid:{port}/"));
+    assert_eq!(net.request(&page("um")).unwrap().body, b"site");
+    let asked = |srv: &H1Server| {
+        let s = srv.seen.lock().unwrap();
+        s.iter().filter(|s| s.path.starts_with("/dns")).count()
+    };
+    let n = asked(&srv);
+    assert!(n >= 1);
+    // Do cache: sem outra consulta.
+    net.request(&page("um")).unwrap();
+    assert_eq!(asked(&srv), n);
+    // Servidor com defeito: no modo estrito a página não abre.
+    mode.store(1, Ordering::SeqCst);
+    let e = net.request(&page("dois")).unwrap_err();
+    assert!(e.contains("DNS seguro"), "{e}");
+    // No outro, vale o DNS do sistema (que também não conhece o nome, mas
+    // conhece `localhost`, que nem é perguntado).
+    net.set_prefs(doh(false));
+    let e = net.request(&page("tres")).unwrap_err();
+    assert!(!e.contains("DNS seguro"), "{e}");
+    let n = asked(&srv);
+    let local = Request::get(&format!("http://localhost:{port}/"));
+    assert_eq!(net.request(&local).unwrap().body, b"site");
+    assert_eq!(asked(&srv), n);
+}
+
+fn unbase64url(s: &str) -> Vec<u8> {
+    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            _ => 63,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
 }

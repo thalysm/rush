@@ -798,8 +798,20 @@ pub const GENERATED: &str = "about:screenshot";
 /// download comum: pasta, "perguntar onde salvar", lista e aviso.
 /// `Ok(false)` se a pessoa cancelou o "salvar como".
 pub fn save_generated(name: &str, mime: &str, page: &str, bytes: &[u8]) -> Result<bool, String> {
+    save_bytes(GENERATED, name, mime, Some(page), bytes)
+}
+
+/// Salva um arquivo que já está inteiro na memória (o PDF aberto, que veio
+/// de `url`), do mesmo jeito.
+pub fn save_bytes(
+    url: &str,
+    name: &str,
+    mime: &str,
+    page: Option<&str>,
+    bytes: &[u8],
+) -> Result<bool, String> {
     let resp = Response {
-        url: GENERATED.into(),
+        url: url.into(),
         status: 200,
         headers: vec![
             ("content-type".into(), mime.into()),
@@ -807,7 +819,7 @@ pub fn save_generated(name: &str, mime: &str, page: &str, bytes: &[u8]) -> Resul
         ],
         ..Response::default()
     };
-    let Some(mut sink) = begin_from_response(&resp, Some(name), Some(page.to_string())) else {
+    let Some(mut sink) = begin_from_response(&resp, Some(name), page.map(str::to_string)) else {
         return Ok(false);
     };
     let ok = sink.data(bytes);
@@ -1013,6 +1025,8 @@ pub fn renderable_mime(content_type: &str) -> bool {
                 | "application/javascript"
                 | "application/ecmascript"
                 | "application/x-javascript"
+                | "application/pdf"
+                | "application/x-pdf"
         )
 }
 
@@ -1075,7 +1089,7 @@ mod tests {
         assert!(renderable_mime("text/html; charset=utf-8"));
         assert!(renderable_mime("image/svg+xml"));
         assert!(!renderable_mime("application/octet-stream"));
-        assert!(!renderable_mime("application/pdf"));
+        assert!(renderable_mime("application/pdf"));
         assert_eq!(human_size(1536), "1,5 KB");
         assert_eq!(human_size(50 * 1024 * 1024), "50 MB");
         assert_eq!(

@@ -20,8 +20,10 @@ use crate::notify::Notice;
 use crate::permissions::{self, Kind, Setting};
 use crate::shortcuts::Action;
 use crate::workspaces::Workspaces;
-/// Começo da lista de permissões no painel do site.
+/// Começo da lista de permissões no painel do site (sem o bloqueador).
 const SITE_PERMS_Y: f32 = 194.0;
+/// Altura da parte do bloqueador no painel do site.
+const SITE_SHIELD_H: f32 = 62.0;
 /// Fonte dos botões pequenos (linhas de download, permissões do site).
 const SMALL_BTN: FontSpec = FontSpec::new(11.5);
 /// Tempo de vida das notificações na tela.
@@ -167,6 +169,23 @@ pub(super) struct SitePanel {
     pub cleared: bool,
     /// O nome do site imita outro.
     pub suspect: Option<crate::omnibox::Suspect>,
+    /// O bloqueador, se está ligado nas configurações.
+    pub shield: Option<Shield>,
+}
+
+pub(super) struct Shield {
+    /// Age neste site.
+    pub on: bool,
+    pub count: u32,
+    /// Servidores bloqueados, do mais repetido.
+    pub hosts: Vec<(String, u32)>,
+}
+
+impl SitePanel {
+    /// Onde começa a lista de permissões.
+    fn perms_y(&self) -> f32 {
+        SITE_PERMS_Y + if self.shield.is_some() { SITE_SHIELD_H } else { 0.0 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -329,6 +348,7 @@ mod btn {
     pub const BM_FOLDER: u32 = 100; // + índice
     pub const SITE_CLEAR: u32 = 30;
     pub const SITE_CLOSE: u32 = 31;
+    pub const SITE_SHIELD: u32 = 32;
     pub const SITE_PERM: u32 = 200; // + índice
     pub const DL_ALL: u32 = 300;
     pub const WS_OK: u32 = 50;
@@ -370,6 +390,13 @@ impl App {
                         self.x.bm_editor = None;
                     }
                 }
+                if self.x.site.is_some() {
+                    self.refresh_site_panel();
+                }
+                self.redraw();
+            }
+            Notice::Adblock => {
+                crate::adblock::notice_seen();
                 if self.x.site.is_some() {
                     self.refresh_site_panel();
                 }
@@ -464,6 +491,12 @@ impl App {
         // ativação que ele mesmo viu (`popup_allowed`). Bloqueados vão para o
         // aviso "Pop-up bloqueado", que deixa abrir ou liberar o site.
         if disposition != Disposition::Current
+            && disposition != Disposition::Background
+            && self.popup_is_ad(id, &src, &url)
+        {
+            return;
+        }
+        if disposition != Disposition::Current
             && !self.popup_passes(id, &src, &url, disposition != Disposition::Popup)
         {
             return;
@@ -479,6 +512,18 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Pop-up que as listas do bloqueador barram: há regras só para eles,
+    /// que costumam pegar carona num clique de verdade.
+    fn popup_is_ad(&mut self, id: TabId, src: &str, url: &str) -> bool {
+        let ad = self.host_of_tab(id).map(|h| h.id).is_some_and(|h| {
+            crate::adblock::check(h, Some(src), url, rush_filter::Kind::Popup).is_err()
+        });
+        if ad {
+            self.redraw();
+        }
+        ad
     }
 
     /// Aba nova aberta pela página (`target=_blank`, `window.open`).
@@ -514,7 +559,10 @@ impl App {
         let Some(src) = self.tabs.get(id).map(|t| t.url().to_string()) else {
             return;
         };
-        if !navigable(&url) || !self.popup_passes(id, &src, &url, gesture) {
+        if !navigable(&url)
+            || self.popup_is_ad(id, &src, &url)
+            || !self.popup_passes(id, &src, &url, gesture)
+        {
             // A página não fica esperando uma janela que não existe.
             if let Some(h) = self.host_of_tab(id) {
                 h.send(&ToRenderer::WindowClosed(child));
@@ -759,15 +807,24 @@ impl App {
             cookies: 0,
             perms: Vec::new(),
             cleared: false,
+            shield: None,
         });
         self.refresh_site_panel();
         self.redraw();
     }
 
     fn refresh_site_panel(&mut self) {
+        let host = (!self.tabs.is_empty())
+            .then(|| self.host_of_tab(self.tabs.active().id).map(|h| h.id))
+            .flatten();
         let Some(s) = self.x.site.as_mut() else {
             return;
         };
+        s.shield = crate::adblock::enabled().then(|| Shield {
+            on: crate::adblock::active_on(&s.url),
+            count: host.map_or(0, crate::adblock::blocked),
+            hosts: host.map(crate::adblock::blocked_hosts).unwrap_or_default(),
+        });
         let bare = bare_host(&s.url);
         s.cert = self.loader.net.cert_info(&bare);
         s.cookies = self.loader.net.cookies_for_site(&bare).len();
@@ -781,7 +838,7 @@ impl App {
             g.url.x,
             g.url.bottom() + 6.0,
             330.0,
-            252.0 + rows * 30.0,
+            s.perms_y() + 58.0 + rows * 30.0,
         ))
     }
 
@@ -802,6 +859,29 @@ impl App {
         let _ = std::thread::Builder::new()
             .name("rush-download-start".into())
             .spawn(move || downloads::start(&url, filename.as_deref(), referrer));
+        self.redraw();
+    }
+
+    /// O leitor de PDF salva o arquivo aberto. O renderer não é confiável:
+    /// só entra o que parece um PDF, e sempre com esse nome.
+    pub(super) fn save_open_pdf(&mut self, id: TabId, filename: &str, data: Vec<u8>) {
+        let Some(url) = self.tabs.get(id).map(|t| t.url().to_string()) else {
+            return;
+        };
+        let head = &data[..data.len().min(4096)];
+        if !head.windows(5).any(|w| w == b"%PDF-") {
+            return;
+        }
+        let mut name = downloads::sanitize_filename(filename);
+        if !name.to_ascii_lowercase().ends_with(".pdf") {
+            name.push_str(".pdf");
+        }
+        let _ = std::thread::Builder::new()
+            .name("rush-download-start".into())
+            .spawn(move || {
+                // Uma falha ao gravar aparece na lista de downloads.
+                let _ = downloads::save_bytes(&url, &name, "application/pdf", None, &data);
+            });
         self.redraw();
     }
 
@@ -1103,7 +1183,18 @@ impl App {
             areas.push(r);
             let close = Rect::new(r.right() - 32.0, r.y + 8.0, 24.0, 24.0);
             buttons.push(button(close, btn::SITE_CLOSE, "", false));
-            let mut y = r.y + SITE_PERMS_Y;
+            if let Some(sh) = &s.shield {
+                let label = if sh.on { "Desligar aqui" } else { "Ligar aqui" };
+                let bw = measure(label, small) + 22.0;
+                let b = Rect::new(
+                    r.right() - bw - 14.0,
+                    r.y + SITE_PERMS_Y - 14.0,
+                    bw,
+                    24.0,
+                );
+                buttons.push(button(b, btn::SITE_SHIELD, label, false));
+            }
+            let mut y = r.y + s.perms_y();
             for (k, (kind, setting)) in s.perms.iter().enumerate() {
                 let label = match setting {
                     Setting::Allow => "Permitido",
@@ -1451,7 +1542,10 @@ impl App {
             || self.x.ws_rename.is_some();
         if had {
             let keep_star = self.hit(x, y) == Hit::Bookmark && self.x.bm_editor.is_some();
-            let keep_site = self.hit(x, y) == Hit::Extra(XHit::SiteInfo) && self.x.site.is_some();
+            let keep_site = matches!(
+                self.hit(x, y),
+                Hit::Extra(XHit::SiteInfo) | Hit::Badge(super::badges::Badge::Shield)
+            ) && self.x.site.is_some();
             let keep_dl = self.x.dl_panel && self.hit(x, y) == Hit::Downloads;
             if keep_star || keep_site || keep_dl {
                 // O próprio botão fecha (toggle) adiante.
@@ -1526,6 +1620,14 @@ impl App {
                 }
             }
             btn::SITE_CLOSE => self.x.site = None,
+            btn::SITE_SHIELD => {
+                if let Some(url) = self.x.site.as_ref().map(|s| s.url.clone()) {
+                    crate::adblock::toggle_site(&url);
+                    self.poll_settings();
+                    self.refresh_site_panel();
+                    self.reload();
+                }
+            }
             btn::SITE_CLEAR => {
                 if let Some(s) = self.x.site.as_mut() {
                     internal_api::clear_site(&self.loader, &bare_host(&s.url));
@@ -2002,15 +2104,52 @@ fn paint_site_panel(p: &mut Painter, r: Rect, s: &SitePanel) {
         n => format!("{n} cookies deste site"),
     };
     p.text(r.x + 16.0, y, &cookies, f, th.text);
+    // Bloqueador de anúncios.
+    if let Some(sh) = &s.shield {
+        let y = r.y + SITE_PERMS_Y - 14.0;
+        let st = IconState {
+            active: if sh.on { 1.0 } else { 0.0 },
+            ..IconState::IDLE
+        };
+        let col = if sh.on { th.accent } else { th.dim };
+        icons::draw(
+            p,
+            Icon::Shield,
+            Rect::new(r.x + 15.0, y + 3.0, 17.0, 17.0),
+            col,
+            &st,
+            now,
+        );
+        let title = match (sh.on, sh.count) {
+            (false, _) => "Bloqueador desligado".to_string(),
+            (true, 0) => "Nada bloqueado".to_string(),
+            (true, 1) => "1 pedido bloqueado".to_string(),
+            (true, n) => format!("{n} pedidos bloqueados"),
+        };
+        p.text(r.x + 38.0, y + 16.0, &title, f, th.text);
+        let hosts: Vec<String> = sh
+            .hosts
+            .iter()
+            .take(6)
+            .map(|(h, n)| if *n > 1 { format!("{h} ({n})") } else { h.clone() })
+            .collect();
+        let line = match (sh.on, hosts.is_empty()) {
+            (false, _) => "Anúncios e rastreadores deste site carregam.".to_string(),
+            (true, true) => "Nenhum anúncio ou rastreador nesta página.".to_string(),
+            _ => hosts.join(", "),
+        };
+        let line = p.ellipsize(&line, small, r.w - 54.0);
+        p.text(r.x + 38.0, y + 34.0, &line, small, th.dim);
+    }
     // Permissões.
     p.text(
         r.x + 16.0,
-        r.y + SITE_PERMS_Y - 8.0,
+        r.y + s.perms_y() - 8.0,
         "Permissões",
         small,
         th.dim,
     );
-    let mut y = r.y + SITE_PERMS_Y;
+    let mut y = r.y + s.perms_y();
     if s.perms.is_empty() {
         p.text_in(
             Rect::new(r.x, y, r.w, 26.0),

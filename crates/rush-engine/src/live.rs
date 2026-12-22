@@ -1229,22 +1229,55 @@ impl Live {
         up
     }
 
-    /// Rola a caixa interna com `overflow: auto/scroll` sob `(doc_x, doc_y)`, se houver.
-    /// Retorna `true` se o evento foi consumido pela caixa (sem vazar para a página).
-    pub fn scroll_box_at(&mut self, doc_x: f32, doc_y: f32, dx: f32, dy: f32) -> bool {
-        for sc in self.tree.scrolls.iter().rev() {
-            if !sc.rect.contains(doc_x, doc_y) {
-                continue;
+    /// Rola a caixa interna com `overflow: auto/scroll` sob `(x, y)` (px da
+    /// janela, com a página rolada `scroll_y`), se houver: a mais de dentro
+    /// que ainda tenha para onde ir. `true`: o evento foi consumido e não
+    /// vai para a página (rolou, ou `overscroll-behavior: contain`).
+    pub fn scroll_box_at(
+        &mut self,
+        doc: &rush_dom::Document,
+        (x, y): (f32, f32),
+        scroll_y: f32,
+        (dx, dy): (f32, f32),
+    ) -> bool {
+        let under: Vec<&rush_layout::ScrollBox> = self
+            .tree
+            .scrolls
+            .iter()
+            .filter(|b| b.rect.contains(x, if b.fixed { y } else { y + scroll_y }))
+            .collect();
+        let inside = |n: NodeId, outer: NodeId| {
+            let mut cur = Some(n);
+            while let Some(c) = cur {
+                if c == outer {
+                    return true;
+                }
+                cur = doc.parent(c);
             }
-            let can_y =
-                (dy > 0.0 && sc.scroll[1] < sc.max[1] - 0.5) || (dy < 0.0 && sc.scroll[1] > 0.5);
-            let can_x =
-                (dx > 0.0 && sc.scroll[0] < sc.max[0] - 0.5) || (dx < 0.0 && sc.scroll[0] > 0.5);
-            if can_x || can_y || sc.overscroll_contain[1] {
-                let nx = (sc.scroll[0] + dx).clamp(0.0, sc.max[0]);
-                let ny = (sc.scroll[1] + dy).clamp(0.0, sc.max[1]);
-                self.box_scrolls.insert(sc.node, [nx, ny]);
-                self.stale = true;
+            false
+        };
+        // A caixa de cima (as presas à janela primeiro) e as de dentro dela;
+        // o layout emite as internas antes das externas.
+        let Some(top) = under
+            .iter()
+            .rev()
+            .find(|b| b.fixed)
+            .or_else(|| under.last())
+            .map(|b| b.node)
+        else {
+            return false;
+        };
+        for sc in under.iter().filter(|b| inside(b.node, top)) {
+            let to = [
+                (sc.scroll[0] + dx).clamp(0.0, sc.max[0]),
+                (sc.scroll[1] + dy).clamp(0.0, sc.max[1]),
+            ];
+            if (to[0] - sc.scroll[0]).abs() > 0.01 || (to[1] - sc.scroll[1]).abs() > 0.01 {
+                let node = sc.node;
+                self.set_box_scroll(node, to);
+                return true;
+            }
+            if sc.overscroll_contain[1] {
                 return true;
             }
         }
@@ -1256,6 +1289,10 @@ impl Live {
         let now = self.box_scrolls.get(&node).copied().unwrap_or([0.0; 2]);
         if now != to {
             self.box_scrolls.insert(node, to);
+            // Outro evento antes do próximo layout parte daqui.
+            for b in self.tree.scrolls.iter_mut().filter(|b| b.node == node) {
+                b.scroll = [to[0].min(b.max[0]), to[1].min(b.max[1])];
+            }
             self.stale = true;
         }
     }
@@ -1636,10 +1673,16 @@ impl Live {
             Some(&mut self.layout_cache),
         );
         // Fica o que coube: um pedido além do fim não segue o conteúdo que
-        // crescer depois.
-        for sc in &tree.scrolls {
-            if let Some(p) = self.box_scrolls.get_mut(&sc.node) {
-                *p = sc.scroll;
+        // crescer depois. A caixa escondida (`display: none`) guarda o lugar.
+        let base = &self.base;
+        self.box_scrolls.retain(|n, _| {
+            base.get(*n)
+                .map_or(true, |s| s.display == rush_style::Display::None)
+        });
+        for b in &mut tree.scrolls {
+            b.fixed = is_fixed(page, &self.base, b.node);
+            if b.scroll != [0.0, 0.0] {
+                self.box_scrolls.insert(b.node, b.scroll);
             }
         }
         self.sticky_offsets.clear();

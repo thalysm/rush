@@ -157,8 +157,15 @@ impl App {
             accept_language: s.accept_language(),
             gpc: s.privacy.send_gpc,
             dnt: s.privacy.send_dnt,
-            block_third_party_cookies: s.privacy.block_third_party_cookies,
+            // O nível rigoroso do bloqueador inclui os cookies de terceiros.
+            block_third_party_cookies: s.privacy.block_third_party_cookies
+                || s.privacy.adblock == settings::AdblockLevel::Strict,
+            isolate_third_party_cookies: s.privacy.isolate_third_party_cookies
+                || crate::profile::is_private(),
+            strip_tracking: s.privacy.strips_tracking(),
+            doh: s.privacy.doh(),
         });
+        crate::adblock::apply(s, &self.loader);
         crate::policy::set_images(s.content.images);
         crate::policy::set_autoplay_blocked(s.content.autoplay == Autoplay::Block);
         let reduced = s.appearance.reduced_motion || env_reduced_motion();
@@ -198,6 +205,11 @@ impl App {
                 continue;
             }
             if let Some(h) = t.content.as_ref().and_then(|c| c.host.as_ref()) {
+                if crate::reader::is_reader(t.url()) {
+                    let m = crate::reader::state_message(&self.cfg.s, &self.cfg.theme);
+                    h.send(&ToRenderer::Privileged(m));
+                    continue;
+                }
                 let m = msg.get_or_insert_with(|| self.state_for(&self.cfg.s));
                 h.send(&ToRenderer::Privileged(m.clone()));
             }
@@ -234,6 +246,12 @@ impl App {
         let Some(req) = Request::parse(&text) else {
             return;
         };
+        // O modo leitura mostra texto de sites: só mexe no que é dele.
+        if crate::reader::is_reader(&url) && !crate::reader::may_send(&req) {
+            let r = privileged::reply(req.id, Err("não permitido".into()));
+            self.send_privileged(tab, r);
+            return;
+        }
         // Permissões dos sites (lista, revogar): decisões no perfil.
         if let Some(r) = privileged::handle_permissions_op(Some(&url), &req) {
             self.send_privileged(tab, r);
@@ -244,7 +262,12 @@ impl App {
             for m in out {
                 // `set`/`reset`: o estado novo vai para todas as abas
                 // internas quando as configurações são aplicadas.
-                if req.op == "hello" || m.starts_with(r#"{"type":"reply""#) {
+                if req.op == "hello" && crate::reader::is_reader(&url) {
+                    self.send_privileged(
+                        tab,
+                        crate::reader::state_message(&self.cfg.s, &self.cfg.theme),
+                    );
+                } else if req.op == "hello" || m.starts_with(r#"{"type":"reply""#) {
                     self.send_privileged(tab, m);
                 }
             }
@@ -336,6 +359,11 @@ impl App {
                 }
                 crate::policy::allow_http(&url);
                 self.navigate_tab(tab, url, false);
+            }
+            "call" if req.str("method") == Some("reader.exit") => {
+                if self.is_active(tab) {
+                    self.toggle_reader();
+                }
             }
             "back" => {
                 if self.is_active(tab) {
@@ -471,6 +499,7 @@ impl App {
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Print => self.open_print(),
             Action::Devtools => self.toggle_devtools(),
+            Action::Reader => self.toggle_reader(),
             Action::Screenshot => self.toggle_shot(),
             Action::NewWindow => self
                 .shared
@@ -572,6 +601,25 @@ impl App {
             .and_then(|t| t.content.as_ref())
             .and_then(|c| c.host.as_ref())
             .is_some_and(|h| crate::policy::activated(h.id, Some(crate::policy::TRANSIENT)))
+    }
+
+    // ----------------------------------------- parâmetros de rastreamento
+
+    /// Endereço a abrir na aba `id` sem `utm_*`, `fbclid`, `gclid`... se a
+    /// pessoa pediu. Dentro do mesmo site eles são do próprio site e ficam.
+    pub(super) fn clean_url(&self, id: TabId, url: String) -> String {
+        if !self.cfg.s.privacy.strips_tracking() {
+            return url;
+        }
+        let Some(clean) = rush_net::tracking::strip(&url) else {
+            return url;
+        };
+        let here = self.tabs.get(id).map(|t| t.url()).unwrap_or_default();
+        let site = |u: &str| rush_net::registrable_domain(&super::panels::bare_host(u));
+        if here.starts_with("http") && site(here) == site(&url) {
+            return url;
+        }
+        clean
     }
 
     // ------------------------------------------------------ modo só HTTPS

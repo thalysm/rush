@@ -137,6 +137,9 @@ pub struct ScrollBox {
     /// Rolagem aplicada `(sx, sy)`.
     pub scroll: [f32; 2],
     pub overscroll_contain: [bool; 2],
+    /// `rect` em coordenadas da janela (dentro de um `position: fixed`);
+    /// quem preenche é o dono do layout, que conhece os estilos.
+    pub fixed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2377,6 +2380,7 @@ impl<'a> Lay<'a> {
                     max: [max_x, max_y],
                     scroll: [sx, sy],
                     overscroll_contain: s.ext().scroll.overscroll_contain,
+                    fixed: false,
                 });
                 self.paint_scrollbar(s, pad, content_w, content_h, sx, sy, max_x, max_y);
             }

@@ -30,6 +30,7 @@ use rush_ipc::frames::{
 };
 use rush_ipc::{Disposition, IRect, InputEvent, PermissionKind, ToBrowser, ToRenderer, Viewport};
 
+use crate::adblock;
 use crate::host::{self, site_of, FrameLock, Host, HostEvent, NavFetch, Sink};
 use crate::internal::AppLoader;
 use crate::policy;
@@ -815,6 +816,23 @@ impl Frames {
             self.commit(env, root, id, nav, &url, Err(why), out);
             return;
         }
+        // Anúncio: o lugar fica vazio, sem processo nenhum. Com as listas
+        // ainda a caminho, quem espera é a thread da busca, não a janela.
+        let asked_by = match self.nodes.get(&from).and_then(|n| n.host.as_ref()) {
+            Some(h) => h.id,
+            None => root.id,
+        };
+        let known = adblock::ready();
+        let ad = move |doc: &str, url: &str| {
+            adblock::check(asked_by, Some(doc), url, rush_filter::Kind::Frame)
+        };
+        if known && is_http(&url) && ad(&asker.url, &url).is_err() {
+            self.vacate(root, id, &url, out);
+            return;
+        }
+        let Some(n) = self.nodes.get_mut(&id) else {
+            return;
+        };
         let inline = match source {
             FrameSource::Inline {
                 url,
@@ -869,7 +887,12 @@ impl Frames {
             .name("rush-frame-nav".into())
             .spawn(move || {
                 let result = if is_http(&url) {
-                    host::fetch_navigation(&loader, &req, false, downloads)
+                    match known {
+                        true => Ok(()),
+                        // Já contou: segue sem a regra.
+                        false => ad(&asker.url, &url).map_err(|_| adblock::BLOCKED.to_string()),
+                    }
+                    .and_then(|()| host::fetch_navigation(&loader, &req, false, downloads))
                 } else {
                     host::fetch_document(&loader, &url).map(|resource| NavFetch {
                         resource,
@@ -887,6 +910,36 @@ impl Frames {
                     })),
                 );
             });
+    }
+
+    /// O bloqueador recusou o documento do quadro: ele fica vazio e
+    /// transparente, e para a página ele carregou.
+    fn vacate(&mut self, root: &Host, id: u32, url: &str, out: &mut Vec<Effect>) {
+        for c in self.children(id) {
+            self.remove(c, out);
+        }
+        let Some(n) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if let Some(h) = n.host.take() {
+            out.push(Effect::HostGone(h.id));
+        }
+        n.doc = Doc {
+            num: n.doc.num + 1,
+            url: url.to_string(),
+            ..Doc::default()
+        };
+        (n.loading, n.failed, n.painted, n.opaque) = (false, false, false, false);
+        n.px = Vec::new();
+        n.size = (0, 0);
+        n.videos.clear();
+        n.slots.clear();
+        n.pending.clear();
+        let (parent, node, gen) = (n.parent, n.elem, n.gen);
+        let opaque = false;
+        self.send(root, parent, FrameIn::Opaque { node, opaque });
+        self.send(root, parent, FrameIn::Loaded { node, gen });
+        self.send_tree(root);
     }
 
     /// Regras de fora, antes de buscar: esquema, `frame-src` e conteúdo
@@ -945,6 +998,14 @@ impl Frames {
             n.loading = false;
             let (parent, node, gen) = (n.parent, n.elem, n.gen);
             self.send(root, parent, FrameIn::Loaded { node, gen });
+            return out;
+        }
+        // Um redirecionamento levou a um endereço bloqueado.
+        if let Some(rule) = f.result.as_ref().err().and_then(|e| e.strip_prefix(adblock::BLOCKED)) {
+            if !rule.is_empty() {
+                adblock::count(root.id, &f.url, rule);
+            }
+            self.vacate(root, f.frame, &f.url, &mut out);
             return out;
         }
         let checked = f.result.and_then(|r| {
@@ -1060,6 +1121,7 @@ impl Frames {
             self.send(root, parent, FrameIn::Loaded { node, gen });
             return;
         };
+        adblock::frame_of(h.id, root.id, &self.root.url);
         h.set_frame(FrameLock {
             origin: origin.clone(),
             context,

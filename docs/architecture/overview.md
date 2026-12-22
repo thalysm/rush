@@ -74,7 +74,7 @@ URL ─► ResourceLoader.fetch ─► decode_text (BOM / charset)
 | Abas | abas em segundo plano descartam o layout (guardam só o DOM e o CSS) |
 | Fontes | só a face regular é carregada na inicialização; caches de glifos e avanços com limite |
 | Pintura | desenha direto no buffer da janela, sem framebuffer intermediário; itens fora da tela são descartados |
-| Rede | corpo limitado a 32 MB; TLS do sistema (sem uma segunda pilha TLS no binário) |
+| Rede | corpo na memória limitado a 32 MB (download não tem teto); TLS do sistema (sem uma segunda pilha TLS no binário) |
 | Binário | release com LTO, `codegen-units = 1`, `strip` |
 
 ## Desempenho de seletores
