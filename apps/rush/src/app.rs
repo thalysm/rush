@@ -116,6 +116,9 @@ enum FullscreenMode {
     Browser,
 }
 
+/// Corpo de um formulário, e o endereço e a origem de quem o enviou.
+type Form = (rush_ipc::PostBody, (String, Option<String>));
+
 /// HWND da janela (controles de mídia do sistema).
 fn window_hwnd(w: &Window) -> Option<isize> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -828,7 +831,7 @@ impl App {
 
     /// `post`: corpo de um formulário, com o endereço e a origem de quem o
     /// enviou.
-    fn navigate_with(&mut self, id: TabId, url: String, push: bool, post: Option<frames::Form>) {
+    fn navigate_with(&mut self, id: TabId, url: String, push: bool, post: Option<Form>) {
         if self.is_active(id) {
             self.close_shot();
         }

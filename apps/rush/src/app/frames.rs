@@ -1,13 +1,10 @@
 //! Os `<iframe>` da aba na janela: leva as mensagens à árvore de quadros
 //! (`crate::frames`), aplica o que ela decide e compõe os pixels.
 
-use rush_ipc::frames::{FrameOut, PostBody};
+use rush_ipc::frames::FrameOut;
 
 use super::*;
 use crate::frames::{Effect, Env, Fetched, Frames};
-
-/// Corpo de um formulário, e o endereço e a origem de quem o enviou.
-pub(super) type Form = (PostBody, (String, Option<String>));
 
 impl App {
     /// Roda `f` com os quadros da aba e o processo da página, e aplica os
@@ -74,6 +71,11 @@ impl App {
                 self.navigate_with(id, url, !replace, post.map(|p| (p, from)));
             }
             Effect::Routed(seq) => self.inputs.retain(|(s, _)| *s != seq),
+            Effect::Entered => {
+                if active {
+                    self.fill_click_was_elsewhere();
+                }
+            }
             Effect::Tab(m) => self.on_message(id, active, m),
             Effect::Ask(hid, m) => self.on_frame_ask(id, active, hid, m),
             Effect::Audio => self.on_frame_audio(id),

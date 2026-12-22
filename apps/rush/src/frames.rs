@@ -75,6 +75,8 @@ pub enum Effect {
     },
     /// A entrada `seq` foi para um quadro (não é mais da página de cima).
     Routed(u64),
+    /// O clique que a aba acabou de mandar à página caiu num quadro.
+    Entered,
     /// Mensagem de um quadro que vale para a aba (cursor, link sob o mouse,
     /// área de texto, área de transferência…), já em coordenadas da página.
     Tab(ToBrowser),
@@ -1936,11 +1938,24 @@ impl Frames {
             None => event.clone(),
         };
         match event {
-            InputEvent::MouseDown { .. } => self.capture = Some(to),
+            InputEvent::MouseDown { .. } => {
+                self.capture = Some(to);
+                out.push(Effect::Entered);
+            }
             InputEvent::MouseUp { .. } => self.capture = None,
             _ => {}
         }
         self.input(to, local);
+    }
+
+    /// O ponteiro está sobre um quadro?
+    pub fn hovered(&self) -> bool {
+        self.nodes.contains_key(&self.hover)
+    }
+
+    /// O teclado é de um quadro?
+    pub fn focused(&self) -> bool {
+        self.nodes.contains_key(&self.focus)
     }
 
     /// Menu de contexto no ponto (px CSS da página de cima): o processo do

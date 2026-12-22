@@ -319,9 +319,6 @@ impl Renderer {
         };
         for o in js.web().take_frame_out() {
             self.frames.any |= matches!(o, FrameOut::Open { .. });
-            // O envio de um login também sai por aqui.
-            let root = FrameRef::Id(ROOT_FRAME);
-            self.fill.leaving |= matches!(&o, FrameOut::Navigate { to, .. } if *to == root);
             self.out.send(&ToBrowser::Frames(o));
         }
         self.frames_loaded();

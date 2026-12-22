@@ -165,6 +165,11 @@ impl Shared {
         self.frame.lock().ok()?.clone()
     }
 
+    /// O processo mostra um `<iframe>`? (Na dúvida, sim: ele pode menos.)
+    fn in_frame(&self) -> bool {
+        self.frame.lock().map_or(true, |f| f.is_some())
+    }
+
     /// Chave de armazenamento do documento `url` (`None`: sem acesso).
     fn storage_key(&self, url: &str) -> Option<String> {
         if !cookie_allowed(self, url) {
@@ -944,9 +949,8 @@ fn spawn_reader(
                     ToBrowser::NavigatePost { url, post } => {
                         // Um quadro navega por `FrameOut`, que confere o que
                         // ele pode.
-                        let own = shared.frame.lock().is_ok_and(|f| f.is_none());
                         let at = shared.lock.lock().ok().and_then(|l| l.clone());
-                        if let Some(at) = at.filter(|_| own) {
+                        if let Some(at) = at.filter(|_| !shared.in_frame()) {
                             let origin = origin_of(&at);
                             (shared.sink)(
                                 shared.id,
@@ -966,7 +970,8 @@ fn spawn_reader(
                     // Canal das páginas internas: só de um processo travado
                     // numa delas (about:settings e afins).
                     ToBrowser::Privileged(_)
-                        if !crate::privileged::allowed(
+                        if shared.in_frame()
+                            || !crate::privileged::allowed(
                             shared.lock.lock().ok().and_then(|l| l.clone()).as_deref(),
                         ) =>
                     {
@@ -1037,7 +1042,7 @@ fn cookie_allowed(shared: &Shared, url: &str) -> bool {
 /// Um `<iframe>` não participa: a pessoa vê o endereço da página de fora, não
 /// o do quadro, e não teria como saber a quem entrega a senha.
 fn fill_origin(shared: &Shared, nav: u64) -> Option<String> {
-    if shared.frame.lock().map_or(true, |f| f.is_some()) {
+    if shared.in_frame() {
         return None;
     }
     let lock = shared.lock.lock().ok()?;
@@ -2049,6 +2054,18 @@ mod tests {
             gesture: false,
         }));
         assert!(matches!(r.next(), HostEvent::Gone(_)));
+    }
+
+    #[test]
+    fn a_frame_never_reaches_the_privileged_channel() {
+        let ask = "{\"op\":\"call\",\"id\":1,\"method\":\"history.list\",\"args\":{}}";
+        // Nem que o documento do quadro fosse uma página interna.
+        for lock in ["https://golpe.test/", "about:history", "about:passwords"] {
+            let mut r = Hostile::at(lock, 1);
+            *r.shared.frame.lock().unwrap() = Some(FrameLock::default());
+            r.say(&ToBrowser::Privileged(ask.into()));
+            assert!(matches!(r.next(), HostEvent::Gone(_)), "{lock}");
+        }
     }
 
     #[test]

@@ -384,34 +384,36 @@ pub(crate) fn sync(s: &mut State, page: &mut Page) {
 
 // ---------------------------------------------------------- navegação
 
+fn navigate_here(s: &mut State, url: &str, post: Option<PostBody>) {
+    s.nav_requests.push(match post {
+        Some(p) => NavRequest::Post {
+            url: url.into(),
+            content_type: p.content_type,
+            body: p.body,
+        },
+        None => NavRequest::Load {
+            url: url.into(),
+            replace: false,
+        },
+    });
+}
+
 /// Leva `target` a `url` (link, formulário ou `window.open`). `false`: é
 /// para uma aba nova, e quem chamou cuida.
 pub(crate) fn navigate(s: &mut State, target: &str, url: &str, post: Option<PostBody>) -> bool {
     let Some(me) = &s.frames.me else {
         // Sem quadros: só há esta página (e abas novas).
         if matches!(target, "" | "_self" | "_top" | "_parent") {
-            s.nav_requests.push(match post {
-                Some(p) => NavRequest::Post {
-                    url: url.into(),
-                    content_type: p.content_type,
-                    body: p.body,
-                },
-                None => NavRequest::Load {
-                    url: url.into(),
-                    replace: false,
-                },
-            });
+            navigate_here(s, url, post);
             return true;
         }
         return false;
     };
     let to = match dest_of(target, me) {
         Dest::Tab => return false,
-        Dest::Here if post.is_none() => {
-            s.nav_requests.push(NavRequest::Load {
-                url: url.into(),
-                replace: false,
-            });
+        // Num quadro, o corpo vai pelo caminho que confere o `sandbox`.
+        Dest::Here if post.is_none() || me.ctx.id == ROOT_FRAME => {
+            navigate_here(s, url, post);
             return true;
         }
         Dest::Here => FrameRef::Id(me.ctx.id),

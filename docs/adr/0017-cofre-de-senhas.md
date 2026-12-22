@@ -64,7 +64,8 @@ fica só na memória até a resposta.
 
 Tem métodos próprios, que nenhuma outra página alcança, nem as internas. A lista vai
 sem senhas. Ver, copiar e exportar pedem o Windows Hello (`UserConsentVerifier`) ou, sem
-ele, a credencial do Windows. A confirmação vale 60 s e só para a aba que pediu.
+ele, a credencial do Windows. A confirmação vale 60 s e só para a aba que pediu; exportar
+  pergunta sempre.
 A senha copiada vai marcada para ficar fora do histórico e da nuvem da área de
 transferência, e sai de lá em 45 s ou ao fechar o Rush, se ainda for ela.
 
