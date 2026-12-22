@@ -1744,3 +1744,20 @@ fn video_without_a_frame_is_transparent() {
     let t = lay("<video controls></video>", "", 800.0);
     assert!(!t.items.is_empty());
 }
+
+#[test]
+fn page_scrolls_past_a_fixed_height_root() {
+    let html = "<div id=a><p></p></div>";
+    let h = |css: &str| {
+        let base = "body{margin:0} p{margin:0;height:3000px;background:red}";
+        lay(html, &format!("{base} {css}"), 300.0).height
+    };
+    assert_eq!(h("html{height:100%} body{min-height:100%}"), 3000.0);
+    assert_eq!(h("html,body{height:100%}"), 3000.0);
+    assert_eq!(h("html,body,#a{height:100%}"), 3000.0);
+    assert_eq!(h("html,body{height:100%} html{overflow-y:auto} body{overflow:hidden}"), 3000.0);
+    // Quem corta ou tranca a rolagem continua do tamanho da janela.
+    let view = h("html,body,#a{height:100%} #a{overflow:hidden}");
+    assert!(view < 3000.0);
+    assert_eq!(h("html,body{height:100%} body{overflow:hidden}"), view);
+}

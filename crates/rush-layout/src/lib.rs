@@ -463,6 +463,7 @@ pub fn layout_with_cache(
         base_acc: None,
         out: BoxOut::default(),
         volatile: 0,
+        root_content: 0.0,
         subgrids: HashMap::new(),
         break_log: None,
     };
@@ -482,6 +483,7 @@ pub fn layout_with_cache(
             }
             if s.display != Display::None {
                 height = l.block(html, 0.0, 0.0, viewport_w);
+                l.root_content = l.root_content.max(l.out.content_h);
                 // Absolutos sem ancestral posicionado e fixos: bloco contêiner inicial.
                 for _ in 0..8 {
                     if l.pend.is_empty() {
@@ -491,6 +493,21 @@ pub fn layout_with_cache(
                     l.place_pending(0, vp, true);
                 }
             }
+        }
+    }
+    // Rola tudo o que passa da raiz (`html { height: 100% }` com conteúdo
+    // maior), a não ser que a página tranque a rolagem (`overflow: hidden`).
+    let locked = doc
+        .document_element()
+        .into_iter()
+        .chain(doc.body())
+        .filter_map(|n| l.style(n))
+        .find(|s| s.overflow[0] || s.overflow[1])
+        .is_some_and(|s| s.overflow[1] && !s.overflow_scroll[1]);
+    if !locked {
+        let extent = l.items_bottom().max(l.root_content);
+        if extent > height.max(viewport_h) + 1.0 {
+            height = extent.ceil();
         }
     }
     let page_h = height.max(viewport_h);
@@ -1083,6 +1100,8 @@ struct Lay<'a> {
     /// Quantos elementos com desenho que muda sem layout (canvas, vídeo,
     /// quadros) já foram pintados: blocos com eles não vão para o cache.
     volatile: u32,
+    /// Fundo do conteúdo do `<body>`, mesmo com altura fixa menor.
+    root_content: f32,
     /// Trilhas do grid pai para os itens com `subgrid`: (larguras, espaço).
     subgrids: HashMap<NodeId, (Vec<f32>, f32)>,
     /// Trechos indivisíveis do fluxo em colunas em construção.
@@ -1879,6 +1898,43 @@ impl<'a> Lay<'a> {
 
     /// Ordena por camada de empilhamento, agrupa os itens de cada camada de
     /// efeitos entre `PushLayer`/`PopLayer` e insere as trocas de recorte.
+    /// Fundo do que foi pintado no fluxo da página (sombras, filtros e o que
+    /// os recortes escondem não contam).
+    fn items_bottom(&self) -> f32 {
+        let mut max = 0.0f32;
+        for it in self.items.iter().filter(|it| !it.fixed) {
+            let mut b = match &it.d {
+                DisplayItem::Text { x, baseline, .. } => Rect::new(*x, *baseline - 1.0, 1.0, 1.0),
+                DisplayItem::BoxShadow { .. } => continue,
+                d => d.bounds(),
+            };
+            if b.bottom() <= max && it.layer == 0 {
+                continue;
+            }
+            if let Some(c) = it.clip {
+                b = b.intersect(&c);
+            }
+            let mut l = it.layer;
+            while l != 0 && b.h > 0.0 {
+                let n = &self.layers[l as usize - 1];
+                if let Some(m) = &n.l.transform {
+                    b = m.map_rect(&b);
+                }
+                if let Some(c) = &n.l.clip {
+                    b = b.intersect(c);
+                }
+                if let Some((c, _)) = &n.l.round_clip {
+                    b = b.intersect(c);
+                }
+                l = n.parent;
+            }
+            if b.h > 0.0 && b.w > 0.0 && b.bottom().is_finite() {
+                max = max.max(b.bottom());
+            }
+        }
+        max
+    }
+
     fn finish(self) -> (Vec<DisplayItem>, Vec<DisplayItem>, Vec<PaintTag>) {
         let mut items = self.items;
         let mut nodes = self.layers;
@@ -2633,6 +2689,9 @@ impl<'a> Lay<'a> {
             content_h: raw_ch + vbp,
             rect: rect.translate(dx, dy),
         };
+        if is_canvas && self.doc.is_tag(node, "body") {
+            self.root_content = y + self.out.content_h + s.margin[BOTTOM].or_zero(cb_w);
+        }
         if self.break_log.is_some() {
             let whole = s.ext().break_inside_avoid
                 || is_scroller
