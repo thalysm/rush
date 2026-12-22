@@ -1752,6 +1752,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rush-setup"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rush-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rush-storage"
 version = "0.1.0"
 dependencies = [

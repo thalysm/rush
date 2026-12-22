@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "apps/rush"]
+members = ["crates/*", "apps/rush", "apps/rush-setup"]
 
 [workspace.package]
 version = "0.1.0"
