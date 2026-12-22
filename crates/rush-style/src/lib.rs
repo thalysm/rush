@@ -2115,8 +2115,16 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "background-repeat" => s.bg_repeat = src.bg_repeat,
         n if n.trim_start_matches("-webkit-").starts_with("mask") => s.mask = src.mask.clone(),
         "opacity" => s.opacity = src.opacity,
-        "transform" => s.transform = src.transform.clone(),
-        "transform-origin" => s.transform_origin = src.transform_origin,
+        "transform" => {
+            s.transform = src.transform.clone();
+            ext::set_hints(s, 0b1000, src.ext().hints & 0b1000);
+        }
+        "transform-origin" => {
+            s.transform_origin = src.transform_origin;
+            if s.ext().origin_z != src.ext().origin_z {
+                s.ext_mut().origin_z = src.ext().origin_z;
+            }
+        }
         "scale" => s.scale = src.scale,
         "rotate" => s.rotate = src.rotate,
         "box-shadow" => s.box_shadow = src.box_shadow.clone(),

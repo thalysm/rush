@@ -1495,3 +1495,77 @@ fn page_css_paints_inline_svg() {
     let at = |x: u32| img.px[(10 * img.width + x) as usize] & 0xff_ffff;
     assert_eq!((at(4), at(15)), (0x00ff00, 0x0000ff));
 }
+
+/// Matriz da primeira camada com transformação.
+fn matrices(t: &LayoutTree) -> Vec<rush_gfx::Affine> {
+    t.items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::PushLayer(l) => l.transform,
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn perspective_scales_children_by_depth() {
+    let t = std_lay(
+        "<div class=p><div class=c></div></div>",
+        ".p{perspective:100px; width:100px; height:100px} \
+         .c{width:100px; height:100px; background:#f00; transform:translateZ(50px)}",
+        400.0,
+    );
+    let m = matrices(&t);
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert!((m[0].a - 2.0).abs() < 1e-3, "o dobro do tamanho: {m:?}");
+    assert!(
+        (m[0].apply(50.0, 50.0).0 - 50.0).abs() < 1e-2,
+        "no mesmo centro"
+    );
+}
+
+#[test]
+fn preserve_3d_orders_by_depth_and_hides_back_faces() {
+    let css = "div{width:50px; height:50px} .s{transform-style:preserve-3d} \
+         .a{background:#f00; transform:translateZ(10px)} \
+         .b{background:#0f0; transform:translateZ(-10px); margin-top:-50px} \
+         .c{background:#00f; transform:rotateY(180deg); backface-visibility:hidden}";
+    let t = std_lay(
+        "<div class=s><div class=a></div><div class=b></div><div class=c></div></div>",
+        css,
+        400.0,
+    );
+    let colors: Vec<u8> = t
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Rect { color, .. } => Some(color.g),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        colors,
+        [255, 0],
+        "o mais distante primeiro, o de costas some"
+    );
+}
+
+#[test]
+fn neutral_transform_and_will_change_contain_absolutes() {
+    for decl in [
+        "transform:translateZ(0)",
+        "will-change:transform",
+        "contain:layout",
+    ] {
+        let t = std_lay(
+            "<div class=p><i></i></div>",
+            &format!(
+                ".p{{margin-left:30px; height:40px; width:50px; {decl}}} \
+                 i{{position:absolute; right:0; bottom:0; width:10px; height:10px; background:#f00}}"
+            ),
+            400.0,
+        );
+        let r = fill(&t, 0xff0000);
+        assert_eq!((r.x, r.y), (70.0, 30.0), "{decl}");
+    }
+}

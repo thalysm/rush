@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use rush_css::{Keyframes, MediaEnv, Pseudo, Selector, Stylesheet, Value};
 use rush_dom::{Document, NodeId};
-use rush_gfx::{Affine, Color, Filter, Shadow};
+use rush_gfx::{Affine, Color, Filter, Mat4, Shadow};
 
 use crate::{BgPos, ComputedStyle, Len, LenCtx, StyleContext, Styles, TransformFn};
 
@@ -1356,6 +1356,8 @@ fn identity_of(f: &TransformFn) -> TransformFn {
         TransformFn::Rotate(_) => TransformFn::Rotate(0.0),
         TransformFn::Skew(..) => TransformFn::Skew(0.0, 0.0),
         TransformFn::Matrix(_) => TransformFn::Matrix(Affine::IDENTITY),
+        TransformFn::Space(_) => TransformFn::Space(Mat4::IDENTITY),
+        TransformFn::Turn(axis, _) => TransformFn::Turn(*axis, 0.0),
     }
 }
 
@@ -1464,6 +1466,12 @@ fn fns_affine(l: &[TransformFn], w: f32, h: f32) -> Affine {
         .fold(Affine::IDENTITY, |m, f| m.then(&f.to_affine(w, h)))
 }
 
+/// Interpola matrizes 4×4 termo a termo (basta para translações e escalas em
+/// z e para `perspective`; rotações de eixo igual têm caminho próprio).
+fn lerp_mat4(a: &Mat4, b: &Mat4, t: f32) -> Mat4 {
+    Mat4(std::array::from_fn(|i| lerp(a.0[i], b.0[i], t)))
+}
+
 /// Interpola listas de `transform`: função a função quando os tipos
 /// casam; senão pela matriz (as porcentagens usam a caixa `w` × `h`).
 pub fn lerp_transform(
@@ -1502,9 +1510,24 @@ pub fn lerp_transform(
                 (TransformFn::Matrix(x), TransformFn::Matrix(y)) => {
                     TransformFn::Matrix(lerp_matrix(x, y, t))
                 }
+                (TransformFn::Space(x), TransformFn::Space(y)) => {
+                    TransformFn::Space(lerp_mat4(x, y, t))
+                }
+                (TransformFn::Turn(p, x), TransformFn::Turn(q, y)) if p == q => {
+                    TransformFn::Turn(*p, lerp(*x, *y, t))
+                }
+                (TransformFn::Turn(..), TransformFn::Turn(..)) => {
+                    TransformFn::Space(lerp_mat4(&x.to_mat4(w, h), &y.to_mat4(w, h), t))
+                }
                 _ => *x,
             })
             .collect()
+    } else if la.iter().chain(&lb).any(TransformFn::is_3d) {
+        let all = |l: &[TransformFn]| {
+            l.iter()
+                .fold(Mat4::IDENTITY, |m, f| m.then(&f.to_mat4(w, h)))
+        };
+        vec![TransformFn::Space(lerp_mat4(&all(&la), &all(&lb), t))]
     } else {
         let (ma, mb) = (fns_affine(&la, w, h), fns_affine(&lb, w, h));
         vec![TransformFn::Matrix(lerp_matrix(&ma, &mb, t))]

@@ -905,7 +905,7 @@ impl<'a> Lay<'a> {
             || s.opacity < 1.0
             || s.has_filter()
             || s.blend != Blend::Normal
-            || s.isolate
+            || s.stacks()
             || s.will_animate;
         let saved = lift.then(|| self.enter(node, s));
         let mut b = self.inline_box(node, s, ib, avail);

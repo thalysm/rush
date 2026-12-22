@@ -204,6 +204,53 @@ pub struct GridAuto {
     pub dense: bool,
 }
 
+/// Espaço 3D que um elemento estabelece para os filhos.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Space {
+    /// `perspective` em px.
+    pub perspective: Option<f32>,
+    pub origin: [Len; 2],
+    /// `transform-style: preserve-3d`.
+    pub preserve: bool,
+}
+
+impl Default for Space {
+    fn default() -> Self {
+        Space {
+            perspective: None,
+            origin: [Len::Pct(50.0); 2],
+            preserve: false,
+        }
+    }
+}
+
+impl Ext {
+    /// Estabelece um espaço 3D para os filhos?
+    pub fn is_space(&self) -> bool {
+        self.space
+            .as_deref()
+            .is_some_and(|s| s.preserve || s.perspective.is_some())
+    }
+}
+
+/// Muda o [`Space`] do elemento; volta a `None` quando nada sobra.
+fn set_space(s: &mut ComputedStyle, f: impl FnOnce(&mut Space)) {
+    let mut sp = s.ext().space.as_deref().copied().unwrap_or_default();
+    let had = s.ext().space.is_some();
+    f(&mut sp);
+    if had || sp != Space::default() {
+        s.ext_mut().space = Some(Box::new(sp));
+    }
+}
+
+/// Liga ou desliga bits de `hints`.
+pub(crate) fn set_hints(s: &mut ComputedStyle, mask: u8, on: u8) {
+    let v = s.ext().hints & !mask | on;
+    if v != s.ext().hints {
+        s.ext_mut().hints = v;
+    }
+}
+
 /// Declarações de propriedades do SVG (`fill`, `stroke-width`...), cruas:
 /// quem entende os valores é o rasterizador.
 pub type SvgProps = Vec<(Box<str>, Box<[Value]>)>;
@@ -271,6 +318,14 @@ pub struct Ext {
     /// `break-inside: avoid`/`avoid-column`.
     pub break_inside_avoid: bool,
     pub svg: SvgProps,
+    /// Quem pede contexto de empilhamento ou bloco contêiner sem mudar a
+    /// pintura: bit 0 e 1 `will-change`, 2 `contain`, 3 `transform` neutro.
+    pub hints: u8,
+    /// `perspective`, `transform-style` e `backface-visibility`.
+    pub space: Option<Box<Space>>,
+    /// Terceiro valor de `transform-origin`.
+    pub origin_z: f32,
+    pub backface_hidden: bool,
     /// `clip-path: url(#id)` (só entre elementos SVG).
     pub clip_path_url: Option<Box<str>>,
 }
@@ -610,6 +665,10 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
             ext!(scroll.snap_mandatory);
         }
         "scroll-snap-align" => ext!(scroll.snap_align),
+        "perspective" | "perspective-origin" | "transform-style" => ext!(space),
+        "backface-visibility" => ext!(backface_hidden),
+        "will-change" => set_hints(s, 0b11, src.ext().hints & 0b11),
+        "contain" => set_hints(s, 0b100, src.ext().hints & 0b100),
         "overscroll-behavior" => ext!(scroll.overscroll_contain),
         "scrollbar-width" => ext!(scroll.scrollbar_width),
         "scrollbar-color" => ext!(scroll.scrollbar_color),
@@ -1013,6 +1072,71 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             if kind != 0 || !names.is_empty() || s.ext.is_some() {
                 s.ext_mut().container = Some(ContainerSpec { kind, names });
             }
+            true
+        }
+        "perspective" | "-webkit-perspective" => {
+            let v = match kw.as_str() {
+                "none" => None,
+                _ => match length(v0, c) {
+                    Some(Len::Px(d)) if d >= 0.0 => Some(d),
+                    _ => return Some(false),
+                },
+            };
+            set_space(s, |sp| sp.perspective = v);
+            true
+        }
+        "perspective-origin" | "-webkit-perspective-origin" => {
+            let Some(o) = crate::apply::transform_origin(vals, c) else {
+                return Some(false);
+            };
+            set_space(s, |sp| sp.origin = o);
+            true
+        }
+        "transform-style" | "-webkit-transform-style" => {
+            let on = match kw.as_str() {
+                "preserve-3d" => true,
+                "flat" => false,
+                _ => return Some(false),
+            };
+            set_space(s, |sp| sp.preserve = on);
+            true
+        }
+        "backface-visibility" | "-webkit-backface-visibility" => {
+            let on = match kw.as_str() {
+                "hidden" => true,
+                "visible" => false,
+                _ => return Some(false),
+            };
+            if on || s.ext.is_some() {
+                s.ext_mut().backface_hidden = on;
+            }
+            true
+        }
+        "will-change" => {
+            let mut on = 0;
+            for v in vals {
+                on |= match v.ident().map(str::to_ascii_lowercase).as_deref() {
+                    Some(
+                        "transform" | "translate" | "scale" | "rotate" | "filter"
+                        | "backdrop-filter" | "perspective",
+                    ) => 0b11,
+                    Some(
+                        "opacity" | "z-index" | "position" | "isolation" | "mix-blend-mode"
+                        | "mask" | "clip-path",
+                    ) => 0b01,
+                    _ => 0,
+                };
+            }
+            set_hints(s, 0b11, on);
+            true
+        }
+        "contain" => {
+            let on = vals.iter().any(|v| {
+                ["paint", "layout", "strict", "content"]
+                    .iter()
+                    .any(|k| v.is_ident(k))
+            });
+            set_hints(s, 0b100, if on { 0b100 } else { 0 });
             true
         }
         "scroll-snap-type" => {

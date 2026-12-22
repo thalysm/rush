@@ -41,7 +41,7 @@ use multicol::{column_gap, columns_of};
 use rush_dom::{Document, ElementData, NodeData, NodeId};
 use rush_gfx::{
     Affine, Blend, ClipShape, Color, DisplayItem, Filter, FontSpec, Gradient, GradientKind, Image,
-    Layer, Mask, MaskComposite, MaskImage, MaskLayer, Radii, Rect, Shadow, TextMeasurer,
+    Layer, Mask, MaskComposite, MaskImage, MaskLayer, Mat4, Radii, Rect, Shadow, TextMeasurer,
 };
 use rush_style::{
     Align, BgBox, BgImage, BgPos, BgSize, Clear, ClipPath, ComputedStyle, Display, Float, GradSpec,
@@ -705,6 +705,96 @@ impl It {
 struct LNode {
     parent: u32,
     l: Layer,
+    /// Elemento que participa de um espaço 3D (como pai ou como filho).
+    space: Option<Box<SpaceNode>>,
+}
+
+/// Transformação 3D de um elemento, resolvida em [`resolve_space`] quando as
+/// caixas de todos os envolvidos já têm lugar.
+#[derive(Clone, Debug)]
+struct SpaceNode {
+    node: NodeId,
+    parent: Option<NodeId>,
+    /// Posição na ordem do documento: acha o contexto em `Lay::stack`.
+    seq: u32,
+    rect: Rect,
+    /// Matriz do elemento relativa ao canto de `rect`.
+    m: Mat4,
+    own: rush_style::Space,
+    backface_hidden: bool,
+}
+
+/// Junta perspectiva e `preserve-3d` dos ancestrais às matrizes dos filhos,
+/// some com quem está de costas ou atrás de quem olha e ordena os filhos de
+/// um espaço preservado pela profundidade.
+fn resolve_space(nodes: &mut [LNode], stack: &mut [SNode]) {
+    /// O que um espaço passa aos filhos: a matriz acumulada (com a
+    /// perspectiva) e a parte dela que a camada do próprio pai já aplica.
+    struct Outer {
+        m: Mat4,
+        applied: Affine,
+        preserve: bool,
+    }
+    let around = |x: f32, y: f32, m: &Mat4| {
+        Mat4::translate(x, y, 0.0)
+            .then(m)
+            .then(&Mat4::translate(-x, -y, 0.0))
+    };
+    let mut spaces: HashMap<NodeId, Outer> = HashMap::new();
+    for n in nodes.iter_mut() {
+        let Some(sp) = n.space.as_deref() else {
+            continue;
+        };
+        let r = sp.rect;
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let mut m = around(r.x, r.y, &sp.m);
+        let mut applied = Affine::IDENTITY;
+        if let Some(o) = sp.parent.and_then(|p| spaces.get(&p)) {
+            m = o.m.then(&m);
+            applied = o.applied;
+            if o.preserve {
+                let z = (m.depth(cx, cy) * 16.0).round() as i32;
+                if let Some(s) = stack.iter_mut().skip(1).find(|s| s.seq == sp.seq) {
+                    if z != 0 {
+                        s.z = z;
+                    }
+                }
+            }
+        }
+        let flat = m.flatten(cx, cy);
+        if n.l.owner == 0 {
+            match (flat, applied.invert()) {
+                (Some(f), Some(inv)) if !(sp.backface_hidden && m.backfacing()) => {
+                    let local = inv.then(&f);
+                    n.l.transform = (local != Affine::IDENTITY).then_some(local);
+                }
+                _ => n.l.opacity = 0.0,
+            }
+        }
+        if sp.own.preserve || sp.own.perspective.is_some() {
+            let (base, applied) = if sp.own.preserve {
+                (m, flat.unwrap_or_default())
+            } else {
+                (Mat4::IDENTITY, Affine::IDENTITY)
+            };
+            let m = match sp.own.perspective {
+                Some(d) => {
+                    let x = r.x + sp.own.origin[0].or_zero(r.w);
+                    let y = r.y + sp.own.origin[1].or_zero(r.h);
+                    base.then(&around(x, y, &Mat4::perspective(d)))
+                }
+                None => base,
+            };
+            spaces.insert(
+                sp.node,
+                Outer {
+                    m,
+                    applied,
+                    preserve: sp.own.preserve,
+                },
+            );
+        }
+    }
 }
 
 /// Desfaz camadas que não mudam a pintura: recorte arredondado que nenhum
@@ -1560,6 +1650,7 @@ impl<'a> Lay<'a> {
         self.layers.push(LNode {
             parent: self.layer,
             l,
+            space: None,
         });
         self.layer = self.layers.len() as u32;
         self.layer
@@ -1598,6 +1689,9 @@ impl<'a> Lay<'a> {
         let end = to.layers.min(self.layers.len());
         for n in &mut self.layers[from.layers.min(end)..end] {
             n.l.translate(dx, dy);
+            if let Some(s) = &mut n.space {
+                s.rect = s.rect.translate(dx, dy);
+            }
         }
     }
 
@@ -1622,10 +1716,11 @@ impl<'a> Lay<'a> {
         let clipped = s.ext.as_ref().is_some_and(|e| e.clip_path.is_some());
         let effects =
             s.has_transform() || s.has_filter() || blend || s.will_animate || masked || clipped;
-        let lift = positioned || z.is_some() || s.opacity < 1.0 || s.isolate || effects;
+        let stacks = s.stacks();
+        let lift = positioned || z.is_some() || s.opacity < 1.0 || stacks || effects;
         let ctx = z.is_some()
             || s.opacity < 1.0
-            || s.isolate
+            || stacks
             || effects
             || matches!(s.position, Position::Fixed | Position::Sticky);
         if lift {
@@ -1645,7 +1740,9 @@ impl<'a> Lay<'a> {
         // A parte linear da matriz não depende do tamanho da caixa: dá para
         // saber já se a transformação é só translação (caminho rápido, sem
         // camada) ou se precisa de camada.
-        let tf_layer = s.has_transform() && !s.transform_matrix(0.0, 0.0).is_translation();
+        let tf_layer = (s.has_transform()
+            && (s.is_3d() || !s.transform_matrix(0.0, 0.0).is_translation()))
+            || s.ext.as_deref().is_some_and(|e| e.is_space());
         // `isolation: isolate` vira um grupo próprio: os modos de mistura de
         // dentro só enxergam o que está nele (`finish` desfaz o grupo se
         // ninguém mistura).
@@ -1676,6 +1773,12 @@ impl<'a> Lay<'a> {
             saved.own = self.open_layer(l);
         }
         (saved, box_key)
+    }
+
+    /// O pai de `node`, se ele estabelece um espaço 3D.
+    fn space_parent(&self, node: NodeId) -> Option<NodeId> {
+        let p = self.doc.parent(node)?;
+        self.style(p)?.ext().is_space().then_some(p)
     }
 
     /// Filho direto (sem contar `display: contents`) de um flex ou grid?
@@ -1739,7 +1842,11 @@ impl<'a> Lay<'a> {
     fn finish(self) -> (Vec<DisplayItem>, Vec<DisplayItem>, Vec<PaintTag>) {
         let mut items = self.items;
         let mut nodes = self.layers;
-        let rank = paint_ranks(&self.stack);
+        let mut stack = self.stack;
+        if nodes.iter().any(|n| n.space.is_some()) {
+            resolve_space(&mut nodes, &mut stack);
+        }
+        let rank = paint_ranks(&stack);
         items.sort_by_key(|it| rank[it.key as usize]);
         let n = nodes.len();
         let parent = |nodes: &[LNode], id: u32| nodes[id as usize - 1].parent;
@@ -2397,9 +2504,29 @@ impl<'a> Lay<'a> {
         if s.position == Position::Relative {
             (dx, dy) = self.relative_offset(s, cb_w, parent_cb_h);
         }
+        if saved.own != 0 {
+            let parent = self.space_parent(node);
+            let own = s.ext().space.as_deref().copied().unwrap_or_default();
+            if parent.is_some() || s.ext().is_space() || s.is_3d() || s.ext().backface_hidden {
+                // Quem recorta ou agrupa achata os filhos.
+                let flat = s.clips() || s.opacity < 1.0 || s.has_filter();
+                self.layers[saved.own as usize - 1].space = Some(Box::new(SpaceNode {
+                    node,
+                    parent,
+                    seq: self.order.get(node.0 as usize).copied().unwrap_or(node.0),
+                    rect,
+                    m: s.transform_mat4(bw, bh),
+                    own: rush_style::Space {
+                        preserve: own.preserve && !flat,
+                        ..own
+                    },
+                    backface_hidden: s.ext().backface_hidden,
+                }));
+            }
+        }
         if s.has_transform() {
             let m = s.transform_matrix(bw, bh);
-            if m.is_translation() {
+            if m.is_translation() && !s.is_3d() {
                 // Caminho rápido: só desloca os itens, sem camada.
                 dx += m.e;
                 dy += m.f;

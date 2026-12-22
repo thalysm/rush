@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rush_gfx::{feature, Color, FontFeatures, FontSpec};
-pub use rush_gfx::{Affine, Blend, Filter, Radii, Shadow};
+pub use rush_gfx::{Affine, Blend, Filter, Mat4, Radii, Shadow};
 
 /// Propriedades de recursos de fonte (todas herdadas). Cada propriedade
 /// guarda só a sua parte; [`FontVariants::features`] as combina na ordem do
@@ -536,6 +536,10 @@ pub enum TransformFn {
     /// Graus (x, y).
     Skew(f32, f32),
     Matrix(Affine),
+    /// Funções fora do plano (`translateZ`, `rotateX`, `perspective`...).
+    Space(Mat4),
+    /// Eixo e graus de `rotateX`, `rotateY` e `rotate3d`.
+    Turn([f32; 3], f32),
 }
 
 impl TransformFn {
@@ -546,9 +550,29 @@ impl TransformFn {
             TransformFn::Rotate(a) => Affine::rotate(a),
             TransformFn::Skew(x, y) => Affine::skew(x, y),
             TransformFn::Matrix(m) => m,
+            TransformFn::Space(_) | TransformFn::Turn(..) => {
+                self.to_mat4(w, h).flatten(0.0, 0.0).unwrap_or_default()
+            }
         }
     }
+
+    pub fn to_mat4(self, w: f32, h: f32) -> Mat4 {
+        match self {
+            TransformFn::Space(m) => m,
+            TransformFn::Turn([x, y, z], a) => Mat4::rotate(x, y, z, a),
+            _ => self.to_affine(w, h).into(),
+        }
+    }
+
+    pub fn is_3d(&self) -> bool {
+        matches!(self, TransformFn::Space(_) | TransformFn::Turn(..))
+    }
 }
+
+/// Bits de [`crate::Ext::hints`]: contexto de empilhamento.
+pub const HINT_STACK: u8 = 1;
+/// Contexto de empilhamento e bloco contêiner até de `fixed`.
+pub const HINT_CONTAIN: u8 = 0b1110;
 
 pub const UNDERLINE: u8 = 1;
 pub const LINE_THROUGH: u8 = 2;
@@ -940,7 +964,15 @@ impl ComputedStyle {
 
     /// Matriz completa para uma border box `w` × `h`, relativa ao canto da
     /// caixa: `T(origem) · translate · rotate · scale · transform · T(-origem)`.
+    ///
+    /// Com funções 3D, o plano já achatado (atrás de quem olha: some).
     pub fn transform_matrix(&self, w: f32, h: f32) -> Affine {
+        if self.is_3d() {
+            return self
+                .transform_mat4(w, h)
+                .flatten(w / 2.0, h / 2.0)
+                .unwrap_or(Affine::scale(0.0, 0.0));
+        }
         let (ox, oy) = (
             self.transform_origin[0].or_zero(w),
             self.transform_origin[1].or_zero(h),
@@ -961,6 +993,43 @@ impl ComputedStyle {
         m.then(&Affine::translate(-ox, -oy))
     }
 
+    /// `transform` usa alguma função 3D?
+    pub fn is_3d(&self) -> bool {
+        self.transform
+            .as_ref()
+            .is_some_and(|t| t.iter().any(TransformFn::is_3d))
+    }
+
+    /// [`Self::transform_matrix`] sem achatar.
+    pub fn transform_mat4(&self, w: f32, h: f32) -> Mat4 {
+        let (ox, oy) = (
+            self.transform_origin[0].or_zero(w),
+            self.transform_origin[1].or_zero(h),
+        );
+        let oz = self.ext().origin_z;
+        let mut m = Mat4::translate(
+            ox + self.translate[0].or_zero(w),
+            oy + self.translate[1].or_zero(h),
+            oz,
+        );
+        m = m.then(&Affine::rotate(self.rotate).into());
+        m = m.then(&Mat4::scale(self.scale[0], self.scale[1], 1.0));
+        for f in self.transform.iter().flat_map(|t| t.iter()) {
+            m = m.then(&f.to_mat4(w, h));
+        }
+        m.then(&Mat4::translate(-ox, -oy, -oz))
+    }
+
+    /// Cria contexto de empilhamento sem pintar nada diferente
+    /// (`will-change`, `contain`, `perspective`, transformação neutra).
+    pub fn stacks(&self) -> bool {
+        self.isolate
+            || self
+                .ext
+                .as_deref()
+                .is_some_and(|e| e.hints & (HINT_STACK | HINT_CONTAIN) != 0 || e.is_space())
+    }
+
     /// `filter` ou `backdrop-filter` ativos.
     pub fn has_filter(&self) -> bool {
         self.filter.is_some() || self.backdrop_filter.is_some()
@@ -972,6 +1041,10 @@ impl ComputedStyle {
             || self.filter.is_some()
             || self.backdrop_filter.is_some()
             || self.will_animate
+            || self
+                .ext
+                .as_deref()
+                .is_some_and(|e| e.hints & HINT_CONTAIN != 0 || e.is_space())
     }
 
     pub fn clips(&self) -> bool {

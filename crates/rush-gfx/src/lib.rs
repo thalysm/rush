@@ -5,6 +5,10 @@
 //! display list e as *portas* de texto (`TextMeasurer`, `GlyphSource`) que
 //! os adaptadores de fonte implementam.
 
+mod mat4;
+
+pub use mat4::Mat4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct Color {
     pub r: u8,

@@ -1503,9 +1503,8 @@ fn filter_list(vals: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option<Option<A
     Some((!out.is_empty()).then(|| Arc::from(out)))
 }
 
-/// `transform`. Funções 3D são achatadas (a parte x/y fica, `perspective`
-/// e rotações fora do plano são ignoradas) para não invalidar a declaração.
-/// Funções neutras são descartadas. `Some(None)` = identidade.
+/// `transform`. Funções fora do plano ficam em matrizes 4×4, achatadas só na
+/// hora de pintar (o layout junta a perspectiva do pai). Funções neutras são descartadas. `Some(None)` = identidade.
 fn transform_list(vals: &[Value], c: &LenCtx) -> Option<Option<Arc<[TransformFn]>>> {
     if vals.len() == 1 && vals[0].is_ident("none") {
         return Some(None);
@@ -1526,25 +1525,50 @@ fn transform_list(vals: &[Value], c: &LenCtx) -> Option<Option<Arc<[TransformFn]
         let num = |i: usize| a.get(i).and_then(|v| factor(v, c));
         let ang = |i: usize| a.get(i).map_or(Some(0.0), |v| angle(v));
         let t = match f.to_ascii_lowercase().as_str() {
-            "translate" | "translate3d" => TransformFn::Translate(len(0)?, len(1)?),
+            "translate" => TransformFn::Translate(len(0)?, len(1)?),
+            "translate3d" => {
+                if let Some(Len::Px(z)) = len(2).filter(|z| *z != zero) {
+                    out.push(TransformFn::Space(Mat4::translate(0.0, 0.0, z)));
+                }
+                TransformFn::Translate(len(0)?, len(1)?)
+            }
             "translatex" => TransformFn::Translate(len(0)?, zero),
             "translatey" => TransformFn::Translate(zero, len(0)?),
-            "translatez" | "perspective" | "rotatex" | "rotatey" => continue,
-            "scale" | "scale3d" => {
+            "translatez" => match len(0)? {
+                Len::Px(z) => TransformFn::Space(Mat4::translate(0.0, 0.0, z)),
+                _ => return None,
+            },
+            "perspective" => match a.first() {
+                Some(v) if v.is_ident("none") => continue,
+                _ => match len(0)? {
+                    Len::Px(d) if d >= 0.0 => TransformFn::Space(Mat4::perspective(d)),
+                    _ => return None,
+                },
+            },
+            "rotatex" => TransformFn::Turn([1.0, 0.0, 0.0], ang(0)?),
+            "rotatey" => TransformFn::Turn([0.0, 1.0, 0.0], ang(0)?),
+            "scale3d" => {
+                let z = num(2)?;
+                if z != 1.0 {
+                    out.push(TransformFn::Space(Mat4::scale(1.0, 1.0, z)));
+                }
+                TransformFn::Scale(num(0)?, num(1)?)
+            }
+            "scale" => {
                 let x = num(0)?;
                 TransformFn::Scale(x, if a.len() > 1 { num(1)? } else { x })
             }
             "scalex" => TransformFn::Scale(num(0)?, 1.0),
             "scaley" => TransformFn::Scale(1.0, num(0)?),
-            "scalez" => continue,
+            "scalez" => TransformFn::Space(Mat4::scale(1.0, 1.0, num(0)?)),
             "rotate" | "rotatez" => TransformFn::Rotate(ang(0)?),
             "rotate3d" => {
-                // Só a rotação em torno de z (0, 0, 1) é plana.
                 let (x, y, z) = (num(0)?, num(1)?, num(2)?);
-                if x != 0.0 || y != 0.0 || z == 0.0 {
-                    continue;
+                if x != 0.0 || y != 0.0 {
+                    TransformFn::Turn([x, y, z], ang(3)?)
+                } else {
+                    TransformFn::Rotate(ang(3)? * if z == 0.0 { 0.0 } else { z.signum() })
                 }
-                TransformFn::Rotate(ang(3)? * z.signum())
             }
             "skew" => TransformFn::Skew(ang(0)?, ang(1)?),
             "skewx" => TransformFn::Skew(ang(0)?, 0.0),
@@ -1555,7 +1579,13 @@ fn transform_list(vals: &[Value], c: &LenCtx) -> Option<Option<Arc<[TransformFn]
             }
             "matrix3d" if a.len() == 16 => {
                 let m: Vec<f32> = (0..16).map(num).collect::<Option<_>>()?;
-                TransformFn::Matrix(Affine::new(m[0], m[1], m[4], m[5], m[12], m[13]))
+                let full = Mat4(m.as_slice().try_into().ok()?);
+                let flat = Affine::new(m[0], m[1], m[4], m[5], m[12], m[13]);
+                if full == Mat4::from(flat) {
+                    TransformFn::Matrix(flat)
+                } else {
+                    TransformFn::Space(full)
+                }
             }
             _ => return None,
         };
@@ -1565,6 +1595,8 @@ fn transform_list(vals: &[Value], c: &LenCtx) -> Option<Option<Arc<[TransformFn]
             TransformFn::Rotate(r) => r == 0.0,
             TransformFn::Skew(x, y) => x == 0.0 && y == 0.0,
             TransformFn::Matrix(m) => m == Affine::IDENTITY,
+            TransformFn::Space(m) => m == Mat4::IDENTITY,
+            TransformFn::Turn(_, a) => a == 0.0,
         };
         if !neutral {
             out.push(t);
@@ -1574,7 +1606,7 @@ fn transform_list(vals: &[Value], c: &LenCtx) -> Option<Option<Arc<[TransformFn]
 }
 
 /// `transform-origin: right top`, `50% 100%`, `10px 0 0`.
-fn transform_origin(vals: &[Value], c: &LenCtx) -> Option<[Len; 2]> {
+pub(crate) fn transform_origin(vals: &[Value], c: &LenCtx) -> Option<[Len; 2]> {
     let mut x = None;
     let mut y = None;
     let mut centers = 0;
@@ -1824,8 +1856,25 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 _ => false,
             }
         }
-        "transform" | "-webkit-transform" => set!(s.transform, transform_list(vals, c)),
+        "transform" | "-webkit-transform" => {
+            let Some(t) = transform_list(vals, c) else {
+                return false;
+            };
+            // `translateZ(0)` não muda a pintura, mas cria contexto.
+            let neutral = t.is_none() && kw != "none";
+            crate::ext::set_hints(s, 0b1000, if neutral { 0b1000 } else { 0 });
+            s.transform = t;
+            true
+        }
         "transform-origin" | "-webkit-transform-origin" => {
+            let z = match vals.get(2).map(|v| length(v, c)) {
+                None => 0.0,
+                Some(Some(Len::Px(z))) => z,
+                Some(_) => return false,
+            };
+            if z != s.ext().origin_z {
+                s.ext_mut().origin_z = z;
+            }
             set!(s.transform_origin, transform_origin(vals, c))
         }
         "scale" => {
@@ -3389,7 +3438,7 @@ mod tests {
         assert!(apply_str(
             &mut s,
             "transform",
-            "translate3d(10px, 50%, 5px) rotate(calc(45deg * -1)) perspective(500px) rotateX(10deg) skewX(0) scale(1)"
+            "translate3d(10px, 50%, 0) rotate(calc(45deg * -1)) rotateX(0) skewX(0) scale(1)"
         ));
         assert_eq!(
             s.transform.as_deref(),
@@ -3400,6 +3449,11 @@ mod tests {
                 ][..]
             )
         );
+        assert!(!s.is_3d());
+        // Fora do plano: `rotateX(60deg)` achatado encolhe à metade.
+        assert!(apply_str(&mut s, "transform", "rotateX(60deg)"));
+        assert!(s.is_3d());
+        assert!((s.transform_matrix(100.0, 100.0).d - 0.5).abs() < 1e-3);
         // Tailwind v3: tudo neutro vira identidade.
         assert!(apply_str(
             &mut s,
