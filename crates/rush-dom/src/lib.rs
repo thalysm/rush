@@ -133,6 +133,8 @@ pub struct Document {
     journal: Vec<Change>,
     /// Entradas do diário já descartadas (posição da primeira guardada).
     journal_base: u64,
+    /// Até onde alguém já leu o diário ([`Document::journal_pos`]).
+    journal_read: std::cell::Cell<u64>,
     /// Identidade do documento (as posições do diário só valem nele).
     serial: u64,
 }
@@ -229,6 +231,7 @@ impl Document {
             shadows: std::collections::HashMap::new(),
             journal: Vec::new(),
             journal_base: 0,
+            journal_read: std::cell::Cell::new(0),
             serial: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -277,7 +280,9 @@ impl Document {
 
     /// Posição atual do diário (para [`Document::changes_since`]).
     pub fn journal_pos(&self) -> u64 {
-        self.journal_base + self.journal.len() as u64
+        let pos = self.journal_base + self.journal.len() as u64;
+        self.journal_read.set(pos);
+        pos
     }
 
     /// Mudanças desde a posição `pos` do diário; `None` se algumas já foram
@@ -301,7 +306,12 @@ impl Document {
         if node.is_some_and(|n| !self.rendered_tree(n)) {
             return;
         }
-        if self.journal.last() == Some(&c) {
+        // Repetição da última mudança, se ninguém a leu ainda. Depois de
+        // lida ela conta de novo: tirar a classe que se acabou de pôr
+        // registra a mesma mudança, e juntá-las perdia a segunda (o
+        // destaque ficava na tela).
+        let end = self.journal_base + self.journal.len() as u64;
+        if self.journal_read.get() < end && self.journal.last() == Some(&c) {
             return;
         }
         if self.journal.len() >= JOURNAL_MAX {
@@ -836,6 +846,22 @@ impl Iterator for Descendants<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_change_after_reading_is_kept() {
+        let mut d = Document::new();
+        let body = d.create_element("body");
+        d.append(NodeId::ROOT, body);
+        d.set_attr(body, "class", "x");
+        let pos = d.journal_pos();
+        d.set_attr(body, "class", "");
+        assert_eq!(d.changes_since(pos).unwrap().len(), 1);
+        d.set_attr(body, "class", "x");
+        assert_eq!(d.changes_since(pos).unwrap().len(), 1, "ainda não lida");
+        let pos = d.journal_pos();
+        d.set_attr(body, "class", "");
+        assert_eq!(d.changes_since(pos).unwrap().len(), 1);
+    }
 
     #[test]
     fn journal_records_where() {
