@@ -94,7 +94,7 @@ pub(crate) fn save(heap: &mut Heap, src: &str, code: &Code) {
 }
 
 fn can_cache_and_compile(heap: &mut Heap, code: &Code, count: &mut usize) -> bool {
-    if !code.evals.is_empty() || code.module.is_some() {
+    if !code.evals.is_empty() || !code.debug.is_empty() || code.module.is_some() {
         return false;
     }
     for fi in &code.funcs {
@@ -583,6 +583,7 @@ fn decode_code(r: &mut Reader<'_>, heap: &mut Heap, script: Rc<ScriptInfo>) -> O
         module: None,
         withs,
         evals: Vec::new(),
+        debug: Vec::new(),
     }))
 }
 
@@ -960,6 +961,8 @@ fn encode_op(w: &mut Writer, op: Op) {
             w.u16(a);
             w.u16(b);
         }
+        // Código do depurador não vai para o cache (`can_cache_and_compile`).
+        Debug(_) => w.u8(255),
     }
 }
 

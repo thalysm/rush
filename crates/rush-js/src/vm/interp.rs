@@ -1355,6 +1355,7 @@ impl Runtime {
                         }
                     }
                 }
+                Op::Debug(i) => self.debug_stop(&code, i),
                 Op::DirectEval(i) => {
                     let argc = code.evals[i as usize].argc as usize;
                     let fidx = self.stack.len() - argc - 2;

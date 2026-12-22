@@ -345,6 +345,7 @@ impl Runtime {
         ));
         let id = self.modules.list.len() as u32;
         script.module_id.set(id);
+        self.debug_new_script(&script);
         let t0 = std::time::Instant::now();
         let compiled = crate::compiler::compile_program(&mut self.heap, &prog, script.clone());
         crate::perf::update(|p| p.compile_us += crate::perf::us(t0));

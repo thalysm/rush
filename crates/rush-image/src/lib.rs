@@ -62,6 +62,24 @@ impl Decoder {
     }
 }
 
+/// Codifica em PNG comprimido (RGB, sem alfa) pixels `0x..RRGGBB` opacos.
+pub fn encode_png(px: &[u32], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+    use image::ImageEncoder;
+    if px.len() != w as usize * h as usize {
+        return Err("tamanho da imagem não confere".into());
+    }
+    let mut rgb = Vec::with_capacity(px.len() * 3);
+    for p in px {
+        rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+    }
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilter::Adaptive)
+        .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 impl rush_engine::ImageDecoder for Decoder {
     fn decode(&self, bytes: &[u8]) -> Option<Image> {
         let rgba = decode_rgba(bytes)?;
@@ -98,6 +116,19 @@ mod tests {
         assert_eq!((out.width, out.height), (2, 1));
         assert_eq!(out.px[0], 0xffff0000);
         assert_eq!(out.px[1], 0x80000080);
+    }
+
+    #[test]
+    fn encoded_png_decodes_to_the_same_pixels() {
+        let px: Vec<u32> = (0..64 * 48)
+            .map(|i| 0xff00_0000 | (i * 7919) & 0xff_ffff)
+            .collect();
+        let png = encode_png(&px, 64, 48).unwrap();
+        assert_eq!(Decoder.decode(&png).unwrap().px, px);
+        // Áreas lisas comprimem de verdade.
+        let flat = encode_png(&vec![0xffff_ffff; 400 * 400], 400, 400).unwrap();
+        assert!(flat.len() < 20_000, "{}", flat.len());
+        assert!(encode_png(&px, 64, 47).is_err());
     }
 
     #[test]

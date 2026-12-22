@@ -38,6 +38,7 @@ pub enum Action {
     Fullscreen,
     Print,
     Devtools,
+    Screenshot,
     NewWindow,
     NewPrivateWindow,
     CloseWindow,
@@ -134,6 +135,12 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
         "devtools",
         "Ferramentas de desenvolvedor",
         &["F12", "Ctrl+Shift+I"],
+    ),
+    (
+        Action::Screenshot,
+        "screenshot",
+        "Capturar tela",
+        &["Ctrl+Shift+S"],
     ),
     (Action::NewWindow, "new_window", "Nova janela", &["Ctrl+N"]),
     (

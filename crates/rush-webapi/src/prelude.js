@@ -237,6 +237,13 @@
   def(G.InputEvent.prototype, 'getTargetRanges', function () { return []; });
   eventClass('CompositionEvent', UIEvent, { data: '' });
   eventClass('TouchEvent', UIEvent, withMods({ touches: [], targetTouches: [], changedTouches: [] }));
+  G.Touch = function Touch(init) {
+    if (!new.target) throw new TypeError("Failed to construct 'Touch': Please use the 'new' operator.");
+    var self = this;
+    ['identifier', 'target', 'clientX', 'clientY', 'screenX', 'screenY', 'pageX', 'pageY', 'radiusX', 'radiusY', 'rotationAngle', 'force'].forEach(function (k) {
+      self[k] = init && init[k] !== undefined ? init[k] : k === 'target' ? null : 0;
+    });
+  };
   eventClass('ErrorEvent', Event, { message: '', filename: '', lineno: 0, colno: 0, error: null });
   eventClass('PromiseRejectionEvent', Event, { promise: null, reason: undefined });
   eventClass('PopStateEvent', Event, { state: null, hasUAVisualTransition: false });
@@ -417,7 +424,8 @@
     'mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing ' +
     'pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup ' +
     'progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select ' +
-    'selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange ' +
+    'selectionchange selectstart slotchange stalled submit suspend timeupdate toggle ' +
+    'transitioncancel transitionend transitionrun transitionstart volumechange ' +
     'waiting waitingforkey wheel').split(' ');
   var WIN_HANDLERS = 'afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload'.split(' ');
   function defineHandler(o, type) {
@@ -431,13 +439,22 @@
       }
     });
   }
+  var HANDLER_OWNERS = [G.HTMLElement.prototype, G.SVGElement.prototype, G.Document.prototype, G];
   HANDLERS.forEach(function (t) {
-    defineHandler(G.HTMLElement.prototype, t);
-    defineHandler(G.SVGElement.prototype, t);
-    defineHandler(G.Document.prototype, t);
-    defineHandler(G, t);
+    HANDLER_OWNERS.forEach(function (o) { defineHandler(o, t); });
   });
+  // `ontouchstart in window` é o teste usual de tela de toque: os atributos
+  // de toque só existem quando há uma (no modo responsivo).
+  var TOUCH_HANDLERS = ['touchstart', 'touchmove', 'touchend', 'touchcancel'];
+  function touchHandlers(on) {
+    TOUCH_HANDLERS.forEach(function (t) {
+      HANDLER_OWNERS.forEach(function (o) {
+        if (on) defineHandler(o, t); else delete o['on' + t];
+      });
+    });
+  }
   WIN_HANDLERS.forEach(function (t) { defineHandler(G, t); });
+  if (N.device()[2]) touchHandlers(true);
   defineHandler(G.Document.prototype, 'readystatechange');
   defineHandler(G.Document.prototype, 'visibilitychange');
   defineHandler(G.Document.prototype, 'DOMContentLoaded');
@@ -487,7 +504,9 @@
   G.isSecureContext = true;
   G.crossOriginIsolated = false;
   G.document = D;
-  G.devicePixelRatio = 1;
+  // Tela imitada pelo modo responsivo: [ligado, px físicos por px, toque].
+  var device = N.device();
+  G.devicePixelRatio = device[1];
   var vp = function (i) { return function () { return N.viewport()[i]; }; };
   getter(G, 'innerWidth', vp(0));
   getter(G, 'innerHeight', vp(1));
@@ -499,9 +518,13 @@
   getter(G, 'pageYOffset', vp(3));
   G.screenX = 0; G.screenY = 0; G.screenLeft = 0; G.screenTop = 0;
   G.screen = {
-    width: 1920, height: 1080, availWidth: 1920, availHeight: 1032, availLeft: 0, availTop: 0,
+    get width() { return device[0] ? N.viewport()[0] : 1920; },
+    get height() { return device[0] ? N.viewport()[1] : 1080; },
+    get availWidth() { return device[0] ? N.viewport()[0] : 1920; },
+    get availHeight() { return device[0] ? N.viewport()[1] : 1032; },
+    availLeft: 0, availTop: 0,
     colorDepth: 24, pixelDepth: 24, isExtended: false,
-    orientation: { type: 'landscape-primary', angle: 0, onchange: null, addEventListener: function () {}, removeEventListener: function () {} }
+    orientation: { get type() { var v = N.viewport(); return device[0] && v[1] > v[0] ? 'portrait-primary' : 'landscape-primary'; }, angle: 0, onchange: null, addEventListener: function () {}, removeEventListener: function () {} }
   };
   G.visualViewport = {
     get width() { return N.viewport()[0]; }, get height() { return N.viewport()[1]; },
@@ -899,7 +922,6 @@
     cookieEnabled: true,
     hardwareConcurrency: 4,
     deviceMemory: 8,
-    maxTouchPoints: 0,
     doNotTrack: null,
     webdriver: false,
     pdfViewerEnabled: false,
@@ -944,6 +966,7 @@
   // propriedades próprias), como em todo navegador.
   var Navigator = iface('Navigator');
   var navObj = Object.create(Navigator.prototype);
+  getter(Navigator.prototype, 'maxTouchPoints', function () { privOf(this, 'nav'); return device[2] ? 5 : 0; });
   priv.set(navObj, { kind: 'nav' });
   Object.keys(navInit).forEach(function (k) {
     var v = navInit[k];
@@ -3308,6 +3331,41 @@
     },
     ce: ceReact,
     attrNode: attrNode,
+    // O modo responsivo mudou a tela imitada.
+    deviceChanged: function () {
+      device = N.device();
+      G.devicePixelRatio = device[1];
+      touchHandlers(device[2]);
+      mediaChanged();
+    },
+    // Um dedo na tela (modo responsivo). `phase`: start, move, end, cancel
+    // ou take (a rolagem assumiu o gesto). Devolve `false` se a página
+    // cancelou o evento de toque.
+    touch: function (phase, target, x, y, mods, free) {
+      var at = { bubbles: true, cancelable: true, composed: true, view: G, clientX: x, clientY: y, screenX: x, screenY: y,
+        ctrlKey: !!(mods & 1), shiftKey: !!(mods & 2), altKey: !!(mods & 4), metaKey: !!(mods & 8) };
+      function pointer(type, bubbles) {
+        var i = Object.assign({}, at, { bubbles: bubbles, cancelable: bubbles && type !== 'pointercancel', pointerId: 2, pointerType: 'touch', isPrimary: true,
+          width: 23, height: 23, pressure: phase === 'end' || phase === 'cancel' ? 0 : 0.5,
+          button: type === 'pointermove' ? -1 : 0, buttons: phase === 'start' || phase === 'move' ? 1 : 0 });
+        if (type === 'pointerdown' || type === 'pointerup') lastActivation = N.now();
+        dispatch(target, trusted(G.PointerEvent, type, i));
+      }
+      if (phase === 'take') { pointer('pointercancel', true); pointer('pointerout', true); pointer('pointerleave', false); return true; }
+      if (phase === 'start') { pointer('pointerover', true); pointer('pointerenter', false); pointer('pointerdown', true); }
+      else if (!free) {
+        pointer(phase === 'move' ? 'pointermove' : phase === 'end' ? 'pointerup' : 'pointercancel', true);
+        if (phase !== 'move') { pointer('pointerout', true); pointer('pointerleave', false); }
+      }
+      var s = N.viewport();
+      var t = new G.Touch({ identifier: 0, target: target, clientX: x, clientY: y, screenX: x, screenY: y, pageX: x + s[2], pageY: y + s[3], radiusX: 11.5, radiusY: 11.5, force: 1 });
+      function list(a) { def(a, 'item', function (i) { return this[i] || null; }); return a; }
+      var down = phase === 'start' || phase === 'move';
+      if (phase === 'end') lastActivation = N.now();
+      return dispatch(target, trusted(G.TouchEvent, 'touch' + phase, Object.assign({}, at, {
+        cancelable: phase !== 'cancel' && !free, touches: list(down ? [t] : []), targetTouches: list(down ? [t] : []), changedTouches: list([t])
+      })));
+    },
     moDeliver: function (id, list) {
       var o = observers[id];
       if (!o) return;
@@ -3330,6 +3388,8 @@
     },
     resized: function () { mediaChanged(); dispatch(G, trusted(UIEvent, 'resize', {})); dispatch(G.visualViewport, trusted(Event, 'resize', {})); runGeo(); },
     scrolled: function () { dispatch(D, trusted(Event, 'scroll', { bubbles: true })); onScrollGeo(); },
+    // Uma caixa com rolagem própria: o evento não sobe.
+    boxScrolled: function (el) { dispatch(el, trusted(Event, 'scroll', {})); onScrollGeo(); },
     rejection: function (promise, reason) {
       var e = trusted(G.PromiseRejectionEvent, 'unhandledrejection', { cancelable: true, promise: promise, reason: reason });
       if (dispatch(G, e)) N.error('Uncaught (in promise) ' + errText(reason), reason);

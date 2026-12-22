@@ -33,15 +33,17 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window};
 
-mod devtools;
-mod panels;
-mod sidebar;
 mod autoscroll;
+mod device;
+mod devtools;
 mod dropin;
 mod finder;
 mod ime;
+mod panels;
 mod rescue;
 mod script;
+mod shot;
+mod sidebar;
 mod urlbar;
 mod windows;
 
@@ -86,6 +88,8 @@ pub enum UserEvent {
     PrivilegedReply { tab: TabId, text: String },
     /// Clique numa notificação: traz a aba do host (renderer) para a frente.
     FocusHost(u64),
+    /// Resultado de uma thread da captura de tela.
+    Shot(winit::window::WindowId, shot::ShotDone),
     /// Outro processo do Rush (ou a barra de tarefas) pediu algo a este.
     Remote(crate::launch::Launch, crate::launch::Ack),
     /// Arrastaram algo de outro programa sobre a janela.
@@ -382,6 +386,8 @@ pub struct App {
     ctx_seq: u32,
     /// Favoritos, downloads, permissões, espaços e painéis.
     x: panels::Extras,
+    /// Captura de tela aberta sobre a página.
+    shot: Option<Box<shot::Shot>>,
     compact: bool,
     peek: bool,
     /// Faixa flutuante do topo (botões da janela e endereço).
@@ -477,6 +483,7 @@ impl App {
             ctx_menu: None,
             ctx_seq: 0,
             x: panels::Extras::new(),
+            shot: None,
             compact: false,
             peek: false,
             top: topbar::TopState::default(),
@@ -538,6 +545,10 @@ impl App {
             g.m.card_radius = 0.0;
         }
         self.devtools_split(&mut g);
+        g.stage = g.card;
+        if g.devtools.is_some() {
+            self.device_place(&mut g);
+        }
         g
     }
 
@@ -631,6 +642,9 @@ impl App {
     }
 
     fn active_zoom(&self) -> f32 {
+        if let Some((_, _, fit)) = self.device_view() {
+            return fit;
+        }
         if self.tabs.is_empty() {
             1.0
         } else {
@@ -644,7 +658,8 @@ impl App {
     }
 
     fn set_zoom(&mut self, new_zoom: f32) {
-        if self.tabs.is_empty() {
+        // A tela imitada tem o próprio ajuste.
+        if self.tabs.is_empty() || self.device_view().is_some() {
             return;
         }
         let z = ((new_zoom * 10.0).round() / 10.0).clamp(ZOOM_MIN, ZOOM_MAX);
@@ -663,10 +678,14 @@ impl App {
         let zoom = self.active_zoom();
         let card = self.geom().card;
         let phys = card_px(card, self.scale);
+        let (w, h) = match self.device_view() {
+            Some((w, h, _)) => (w, h),
+            None => (card.w / zoom, card.h / zoom),
+        };
         (
             Viewport {
-                width: (card.w / zoom).max(1.0),
-                height: (card.h / zoom).max(1.0),
+                width: w.max(1.0),
+                height: h.max(1.0),
                 scale: self.scale * zoom,
             },
             (phys.w.max(1.0) as u32, phys.h.max(1.0) as u32),
@@ -771,6 +790,9 @@ impl App {
     // --------------------------------------------------------- navigation
 
     fn navigate_tab(&mut self, id: TabId, url: String, push: bool) {
+        if self.is_active(id) {
+            self.close_shot();
+        }
         let missing = self
             .tabs
             .get_mut(id)
@@ -798,6 +820,7 @@ impl App {
         c.favicon = None;
         match fresh {
             Some(Ok(h)) => {
+                devtools::greet(&h, c.devtools.as_deref());
                 c.host = Some(h);
                 c.shown = false;
                 c.crashed = None;
@@ -903,6 +926,7 @@ impl App {
         match fresh {
             // Outro site: processo novo (o antigo morre com o `Host`).
             Some(Ok(h)) => {
+                devtools::greet(&h, c.devtools.as_deref());
                 c.host = Some(h);
                 c.shown = false;
                 c.hung = false;
@@ -926,7 +950,9 @@ impl App {
             .map(|r| (r.status, r.content_type.clone(), r.body.len()))
             .ok();
         let doc_err = result.as_ref().err().cloned();
-        let doc_url = result.as_ref().map_or_else(|_| url.clone(), |r| r.url.clone());
+        let doc_url = result
+            .as_ref()
+            .map_or_else(|_| url.clone(), |r| r.url.clone());
         if let Some(h) = self
             .tabs
             .get_mut(id)
@@ -935,13 +961,7 @@ impl App {
         {
             h.commit(seq, &url, result);
         }
-        self.devtools_document(
-            id,
-            &doc_url,
-            doc,
-            doc_err.as_deref(),
-            0.0,
-        );
+        self.devtools_document(id, &doc_url, doc, doc_err.as_deref(), 0.0);
         if !swap {
             self.sync_visibility();
         }
@@ -1008,7 +1028,8 @@ impl App {
             self.request_close_window();
             return;
         }
-        self.shared.tab_gone(self.tabs.get(id).and_then(|t| t.content.as_ref()));
+        self.shared
+            .tab_gone(self.tabs.get(id).and_then(|t| t.content.as_ref()));
         if self.tabs.visible_indices() == [index] {
             // Como no Zen: fechar a última aba não fecha o navegador,
             // abre uma aba nova no lugar.
@@ -1049,6 +1070,7 @@ impl App {
                 self.set_fullscreen(None);
             }
         }
+        self.close_shot();
         // Os pixels guardados eram da aba anterior.
         self.page_valid = false;
         self.hover_link = None;
@@ -1180,6 +1202,9 @@ impl App {
         match ev {
             HostEvent::Gone(reason) => {
                 eprintln!("rush: {reason}");
+                if active {
+                    self.close_shot();
+                }
                 self.record_page_crash(id, &reason);
                 #[cfg(windows)]
                 crate::overlay::unregister_host(hid);
@@ -1206,6 +1231,9 @@ impl App {
             HostEvent::Audio(on) => self.on_tab_audio(id, on),
             HostEvent::Hung(on) => self.on_hung(id, on),
             HostEvent::VideoFrame { media, image } => {
+                if self.shot_hold_frame(hid, media, &image) {
+                    return;
+                }
                 let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) else {
                     return;
                 };
@@ -1317,7 +1345,9 @@ impl App {
                     self.full = true;
                 }
                 self.request_frame();
+                self.shot_after_frame();
             }
+            ToBrowser::Shot(ev) => self.on_shot_event(id, ev),
             ToBrowser::Committed { nav, url, title } => {
                 // Outro documento na aba: a pré-visualização perde o sentido.
                 if self.print.as_ref().is_some_and(|p| p.src == id) {
@@ -1431,9 +1461,11 @@ impl App {
                 features,
                 gesture,
             } => self.on_open_window(id, child, url, features, gesture),
-            ToBrowser::WindowOp { id: child, op } => {
-                self.shared.ask(windows::Request::WindowOp { from: id, child, op })
-            }
+            ToBrowser::WindowOp { id: child, op } => self.shared.ask(windows::Request::WindowOp {
+                from: id,
+                child,
+                op,
+            }),
             ToBrowser::Reload => self.reload_tab(id),
             ToBrowser::Stats(s) => {
                 if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
@@ -1462,7 +1494,8 @@ impl App {
                     let zoom = self.active_zoom();
                     let (lw, lh) = self.logical_size();
                     let sx = (g.card.x + x * zoom).clamp(8.0, (lw - 230.0).max(8.0));
-                    let sy = (g.card.y + y * zoom).clamp(8.0, (lh - 180.0).max(8.0));
+                    let rows = if link.is_some() { 7.0 } else { 5.0 };
+                    let sy = (g.card.y + y * zoom).clamp(8.0, (lh - rows * 30.0 - 20.0).max(8.0));
                     self.ctx_menu = Some(ContextMenuState {
                         x: sx,
                         y: sy,
@@ -1920,6 +1953,10 @@ impl App {
 
     fn update_cursor(&self) {
         if let Some(w) = &self.win {
+            if let Some(icon) = self.shot_cursor() {
+                w.window.set_cursor(icon);
+                return;
+            }
             let icon = match self.hover {
                 Hit::Url => CursorIcon::Text,
                 Hit::Page => match self.page_cursor {
@@ -1940,6 +1977,9 @@ impl App {
             return;
         }
         if self.x_mouse_move(x, y) {
+            return;
+        }
+        if self.shot_mouse_move(x, y) {
             return;
         }
         if self.ctx_menu.is_none() && self.devtools_mouse_move(x, y) {
@@ -2058,7 +2098,7 @@ impl App {
         if self.top_click(button) {
             return;
         }
-        if self.ctx_menu.is_none() && self.x_click(button) {
+        if self.ctx_menu.is_none() && (self.x_click(button) || self.shot_click(button)) {
             return;
         }
         if self.ctx_menu.is_none() && self.devtools_click(button) {
@@ -2250,7 +2290,7 @@ impl App {
             self.ui_anim.release_all(Instant::now());
             self.request_frame();
         }
-        if self.top_release(button) {
+        if self.shot_release(button) || self.top_release(button) {
             return;
         }
         if button == MouseButton::Middle {
@@ -2275,8 +2315,9 @@ impl App {
             _ => return,
         };
         let (x, y) = self.mouse;
-        let hit = self.hit(x, y);
-        if hit == Hit::Page || self.page_mouse_down {
+        // Só solta na página o que foi apertado nela: escolher um item do
+        // menu de contexto não clica no botão que estava embaixo.
+        if self.page_mouse_down {
             self.page_mouse_down = false;
             let card = self.geom().card;
             let zoom = self.active_zoom();
@@ -2307,7 +2348,7 @@ impl App {
             }
             return;
         }
-        if self.stop_autoscroll() || self.x_key(&ev) {
+        if self.stop_autoscroll() || self.x_key(&ev) || self.shot_key(&ev.logical_key) {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -2610,6 +2651,8 @@ impl App {
             s,
             fonts: &self.fonts,
         };
+        // Antes dos cantos: o escuro da captura também é aparado.
+        self.shot_paint_dim(&mut p, g.card);
         self.paint_card(&mut p, &g, phys, clip, region.is_none());
         let side = self
             .fullscreen
@@ -2643,6 +2686,7 @@ impl App {
             }
         }
         if region.is_none() {
+            self.shot_paint(&mut p, g.card);
             self.paint_overlays(&mut p, &g);
             self.paint_autoscroll(&mut p);
             self.paint_drop_hint(&mut p);
@@ -2675,6 +2719,7 @@ impl App {
                 );
                 p.c.set_clip(clip);
             }
+            self.devtools_paint_paused(p, card);
         } else if tab.is_some_and(|t| t.loading) {
             let f = FontSpec::new(13.0);
             let msg = "Carregando…";
@@ -3052,6 +3097,20 @@ pub fn key_name(k: &Key) -> Option<String> {
             NamedKey::End => "End",
             NamedKey::PageUp => "PageUp",
             NamedKey::PageDown => "PageDown",
+            NamedKey::Insert => "Insert",
+            NamedKey::ContextMenu => "ContextMenu",
+            NamedKey::F1 => "F1",
+            NamedKey::F2 => "F2",
+            NamedKey::F3 => "F3",
+            NamedKey::F4 => "F4",
+            NamedKey::F5 => "F5",
+            NamedKey::F6 => "F6",
+            NamedKey::F7 => "F7",
+            NamedKey::F8 => "F8",
+            NamedKey::F9 => "F9",
+            NamedKey::F10 => "F10",
+            NamedKey::F11 => "F11",
+            NamedKey::F12 => "F12",
             _ => return None,
         }
         .to_string(),
@@ -3081,7 +3140,10 @@ impl App {
         }
         self.poll_settings();
         // Notificações, pulso dos downloads e painéis: o próprio prazo.
-        let extra = self.extras_deadline();
+        let extra = [self.extras_deadline(), self.shot_deadline()]
+            .into_iter()
+            .flatten()
+            .min();
         let scroll = self.tick_autoscroll(Instant::now());
         // A HUD só pede quadros enquanto algo se move (custo zero parada),
         // espaçados pelo ritmo de quadros desde o último pintado.
@@ -3132,6 +3194,7 @@ impl App {
                 }
             }
             UserEvent::PrivilegedReply { tab, text } => self.send_privileged(tab, text),
+            UserEvent::Shot(_, d) => self.on_shot_done(d),
             // Do conjunto das janelas, não de uma.
             UserEvent::Remote(..) | UserEvent::Script(_) => {}
         }
@@ -3203,11 +3266,7 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => (-y * WHEEL_STEP, true),
                     MouseScrollDelta::PixelDelta(p) => (-(p.y as f32) / self.scale, false),
                 };
-                if self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
-                    // Rolou o painel das ferramentas de desenvolvedor.
-                } else if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
-                    self.send_input(InputEvent::Wheel { dy, smooth }, true);
-                }
+                self.on_wheel(dy, smooth);
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -3221,6 +3280,16 @@ impl App {
 }
 
 impl App {
+    /// Roda do mouse: captura de tela, painel ou página, nessa ordem.
+    fn on_wheel(&mut self, dy: f32, smooth: bool) {
+        if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
+            return;
+        }
+        if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
+            self.send_input(InputEvent::Wheel { dy, smooth }, true);
+        }
+    }
+
     fn render(&mut self) {
         let t0 = Instant::now();
         self.sync_hud(t0);
@@ -3272,6 +3341,7 @@ fn context_icon(a: &ContextAction) -> Option<Icon> {
         ContextAction::Back => Some(Icon::Back),
         ContextAction::Forward => Some(Icon::Forward),
         ContextAction::Reload => Some(Icon::Reload),
+        ContextAction::Screenshot => Some(Icon::Screenshot),
         _ => None,
     }
 }
@@ -3328,6 +3398,8 @@ impl App {
             self.find_bar_rect(),
             self.autocomplete_rect(),
             self.context_menu_rect(),
+            // Na captura o vídeo protegido aparece como vai sair: preto.
+            self.shot.as_ref().map(|_| g.card),
             self.autoscroll_rect(),
         ]
         .into_iter()
@@ -3361,6 +3433,7 @@ enum ContextAction {
     Back,
     Forward,
     Reload,
+    Screenshot,
     ViewSource,
     Inspect(f32, f32),
 }
@@ -3427,6 +3500,11 @@ impl App {
             action: ContextAction::Reload,
         });
         items.push(ContextItem {
+            label: "Capturar tela",
+            enabled: self.page_valid && self.crashed().is_none(),
+            action: ContextAction::Screenshot,
+        });
+        items.push(ContextItem {
             label: "Ver código-fonte",
             enabled: tab.is_some_and(|t| crate::view_source::available(t.url())),
             action: ContextAction::ViewSource,
@@ -3467,6 +3545,7 @@ impl App {
             ContextAction::Back => self.back(),
             ContextAction::Forward => self.forward(),
             ContextAction::Reload => self.reload(),
+            ContextAction::Screenshot => self.toggle_shot(),
             ContextAction::ViewSource => self.open_view_source(),
             ContextAction::Inspect(x, y) => self.devtools_inspect_at(x, y),
         }

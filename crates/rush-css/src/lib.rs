@@ -60,7 +60,8 @@ pub fn values_to_css(vals: &[Value]) -> String {
         let sep = i > 0
             && !matches!(v, Value::Comma)
             && !(i == 1 && matches!(vals[0], Value::Delim('-') | Value::Delim('+')))
-            && !(matches!(v, Value::Delim(_)) && !matches!(v, Value::Delim('-') | Value::Delim('+')));
+            && !(matches!(v, Value::Delim(_))
+                && !matches!(v, Value::Delim('-') | Value::Delim('+')));
         if sep {
             out.push(' ');
         }
@@ -215,8 +216,21 @@ impl MediaFeature {
                 }
             }
             "prefers-contrast" => kw("no-preference"),
-            "hover" | "any-hover" => self.value.is_none() || kw("hover"),
-            "pointer" | "any-pointer" => self.value.is_none() || kw("fine"),
+            "hover" | "any-hover" => {
+                if device().is_some_and(|d| d.touch) {
+                    kw("none")
+                } else {
+                    self.value.is_none() || kw("hover")
+                }
+            }
+            "pointer" | "any-pointer" => {
+                self.value.is_none()
+                    || kw(if device().is_some_and(|d| d.touch) {
+                        "coarse"
+                    } else {
+                        "fine"
+                    })
+            }
             "color" => true,
             "monochrome" | "grid" | "scripting" => {
                 kw("none")
@@ -225,7 +239,29 @@ impl MediaFeature {
                         .as_ref()
                         .is_some_and(|v| *v == Value::Number(0.0))
             }
-            "resolution" | "min-resolution" | "max-resolution" => true,
+            // `devicePixelRatio` é 1 fora do modo responsivo, e as consultas
+            // dizem o mesmo.
+            "resolution" | "-webkit-device-pixel-ratio" => {
+                let dpr = device().map_or(1.0, |d| d.dpr);
+                let Some(v) = self.value.as_ref() else {
+                    return true;
+                };
+                let v = match v {
+                    Value::Number(n) => *n,
+                    Value::Dim(n, u) => match &**u {
+                        "dppx" | "x" => *n,
+                        "dpi" => n / 96.0,
+                        "dpcm" => n * 2.54 / 96.0,
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                match self.cmp {
+                    MediaCmp::Min => dpr >= v - 0.005,
+                    MediaCmp::Max => dpr <= v + 0.005,
+                    MediaCmp::Eq => (dpr - v).abs() < 0.005,
+                }
+            }
             _ => false,
         }
     }
@@ -330,6 +366,29 @@ pub fn set_prefers_reduced_motion(on: bool) {
 
 pub fn prefers_reduced_motion() -> bool {
     REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tela que o modo responsivo das ferramentas de desenvolvedor imita.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Device {
+    /// Px físicos por px CSS (`resolution`, `devicePixelRatio`).
+    pub dpr: f32,
+    /// Tela de toque: `pointer: coarse`, `hover: none` e eventos de toque.
+    pub touch: bool,
+}
+
+thread_local! {
+    static DEVICE: std::cell::Cell<Option<Device>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tela imitada pela página desta thread (`None`: a tela de verdade).
+pub fn device() -> Option<Device> {
+    DEVICE.with(|d| d.get())
+}
+
+/// Troca a tela imitada; as media queries passam a valer para ela.
+pub fn set_device(d: Option<Device>) {
+    DEVICE.with(|c| c.set(d));
 }
 
 thread_local! {
@@ -923,9 +982,7 @@ impl<'a> Parser<'a> {
             return 0;
         }
         let idx = (at - base) / size;
-        self.lines
-            .get(idx.saturating_sub(1))
-            .map_or(0, |l| l + 1)
+        self.lines.get(idx.saturating_sub(1)).map_or(0, |l| l + 1)
     }
 
     /// Corpo de uma regra de estilo: declarações próprias primeiro, depois as
@@ -1540,6 +1597,10 @@ fn parse_feature(t: &[Token]) -> Option<MediaFeature> {
                 (MediaCmp::Min, b.to_owned())
             } else if let Some(b) = name.strip_prefix("max-") {
                 (MediaCmp::Max, b.to_owned())
+            } else if name == "-webkit-min-device-pixel-ratio" {
+                (MediaCmp::Min, "-webkit-device-pixel-ratio".to_owned())
+            } else if name == "-webkit-max-device-pixel-ratio" {
+                (MediaCmp::Max, "-webkit-device-pixel-ratio".to_owned())
             } else {
                 (MediaCmp::Eq, name)
             };
@@ -1555,6 +1616,32 @@ fn parse_feature(t: &[Token]) -> Option<MediaFeature> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_drives_resolution_and_pointer() {
+        let env = MediaEnv {
+            width: 400.0,
+            height: 800.0,
+            dark: false,
+        };
+        let is = |q: &str| parse_media_attr(q).expect(q).matches(&env);
+        assert!(!is("(min-resolution: 2dppx)"));
+        assert!(!is("(-webkit-min-device-pixel-ratio: 1.5)"));
+        assert!(is("(max-resolution: 96dpi)"));
+        assert!(is("(hover: hover) and (pointer: fine)"));
+        set_device(Some(Device {
+            dpr: 2.625,
+            touch: true,
+        }));
+        assert!(is("(min-resolution: 2dppx)"));
+        assert!(is("(min-resolution: 192dpi)"));
+        assert!(is("(-webkit-min-device-pixel-ratio: 1.5)"));
+        assert!(!is("(min-resolution: 3x)"));
+        assert!(is("(hover: none) and (pointer: coarse)"));
+        assert!(!is("(hover)"));
+        set_device(None);
+        assert!(is("(hover)"));
+    }
 
     #[test]
     fn stylesheet_basic() {

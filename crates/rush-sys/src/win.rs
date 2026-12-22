@@ -88,8 +88,8 @@ pub use links::{clear_jump_list, create_shortcut, set_jump_list};
 pub use registry::{associations_changed, open_default_apps, user_registry};
 pub use session_end::on_session_end;
 pub use shell::{
-    keep_display_on, message_box, post_key, process_alive, register_app_identity, set_process_app_id, toast_close,
-    toast_show, window_from_point, MediaControls,
+    keep_display_on, message_box, post_key, process_alive, register_app_identity,
+    set_process_app_id, toast_close, toast_show, window_from_point, MediaControls,
 };
 
 /// EXCEPTION_NONCONTINUABLE.
@@ -1110,6 +1110,7 @@ extern "system" {
     fn EmptyClipboard() -> i32;
     fn GetClipboardData(format: u32) -> HANDLE;
     fn SetClipboardData(format: u32, mem: HANDLE) -> HANDLE;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -1118,6 +1119,77 @@ extern "system" {
     fn GlobalLock(mem: HANDLE) -> *mut core::ffi::c_void;
     fn GlobalUnlock(mem: HANDLE) -> i32;
     fn GlobalFree(mem: HANDLE) -> HANDLE;
+}
+
+const CF_DIBV5: u32 = 17;
+
+fn png_format() -> u32 {
+    let name: Vec<u16> = "PNG".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: nome terminado em zero, vivo durante a chamada.
+    unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+}
+
+/// Abre a área de transferência; outro programa pode estar com ela aberta
+/// por alguns milissegundos (gerenciadores de histórico).
+fn open_clipboard() -> bool {
+    for i in 0..20 {
+        // SAFETY: sem janela dona; quem chama fecha com `CloseClipboard`.
+        if unsafe { OpenClipboard(null_mut()) } != 0 {
+            return true;
+        }
+        if i < 19 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    false
+}
+
+/// Entrega `data` à área de transferência já aberta.
+///
+/// # Safety
+/// A thread precisa ter a área de transferência aberta.
+unsafe fn put_clipboard(format: u32, data: &[u8]) -> io::Result<()> {
+    let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
+    if h.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let ptr = GlobalLock(h) as *mut u8;
+    if ptr.is_null() {
+        let e = io::Error::last_os_error();
+        GlobalFree(h);
+        return Err(e);
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+    GlobalUnlock(h);
+    // Aceito, o bloco passa a ser do sistema.
+    if SetClipboardData(format, h).is_null() {
+        let e = io::Error::last_os_error();
+        GlobalFree(h);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn clipboard_set_image(png: &[u8], dib: &[u8]) -> io::Result<()> {
+    let fmt = png_format();
+    if !open_clipboard() {
+        return Err(io::Error::other(
+            "outro programa está usando a área de transferência",
+        ));
+    }
+    // SAFETY: aberta logo acima e fechada antes de sair.
+    unsafe {
+        EmptyClipboard();
+        // O PNG primeiro: quem escolhe pela ordem pega o sem perdas.
+        let r = if fmt != 0 {
+            put_clipboard(fmt, png)
+        } else {
+            Ok(())
+        };
+        let r = r.and_then(|()| put_clipboard(CF_DIBV5, dib));
+        CloseClipboard();
+        r
+    }
 }
 
 pub fn clipboard_get() -> Option<String> {

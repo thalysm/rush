@@ -292,7 +292,54 @@
     return { cols: cols, rows: rows };
   }
 
+  var docAll = typeof Document === 'function' && Document.prototype.querySelectorAll;
+  var docEval = typeof Document === 'function' && Document.prototype.evaluate;
+  var StorageC = typeof Storage === 'function' ? Storage : null;
+  var sGet = StorageC && StorageC.prototype.getItem;
+  var sSet = StorageC && StorageC.prototype.setItem;
+  var sDel = StorageC && StorageC.prototype.removeItem;
+  var sClear = StorageC && StorageC.prototype.clear;
+  var sKey = StorageC && StorageC.prototype.key;
+  var sLen = StorageC && desc(StorageC.prototype, 'length');
+
+  // Números dos nós achados por seletor CSS ou XPath (vazio se o texto não
+  // é um dos dois).
+  function find(q) {
+    var out = [];
+    function push(n) { var i = nid(n); if (i >= 0) out.push(i); }
+    if (docAll) {
+      safe(function () {
+        var l = call.call(docAll, document, q);
+        for (var i = 0; i < l.length && i < 2000; i++) push(l[i]);
+      });
+    }
+    if (docEval && /^[(.]*\//.test(q)) {
+      safe(function () {
+        var r = call.call(docEval, document, q, document, null, 7, null);
+        for (var i = 0; i < r.snapshotLength && i < 2000; i++) push(r.snapshotItem(i));
+      });
+    }
+    return out;
+  }
+
+  // `area`: 'local' ou 'session'; `op`: 'list', 'set', 'remove', 'clear'.
+  function storage(area, op, k, v) {
+    var s = area === 'session' ? window.sessionStorage : window.localStorage;
+    if (op === 'set') call.call(sSet, s, k, v);
+    else if (op === 'remove') call.call(sDel, s, k);
+    else if (op === 'clear') call.call(sClear, s);
+    var out = [];
+    var n = call.call(sLen.get, s);
+    for (var i = 0; i < n; i++) {
+      var key = call.call(sKey, s, i);
+      out.push([key, call.call(sGet, s, key)]);
+    }
+    return stringify(out);
+  }
+
   return {
+    find: function (q) { return stringify(find(q)); },
+    storage: storage,
     // `args` é um array de valores: devolve o JSON da lista de descrições.
     args: function (list, kind) {
       var out = [];

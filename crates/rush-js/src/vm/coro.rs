@@ -208,6 +208,9 @@ impl Runtime {
         if let Some(filter) = throw_trace_filter() {
             self.trace_throw(exc, filter);
         }
+        if self.debugger.is_some() {
+            self.debug_throw(exc);
+        }
         loop {
             let top = self.frames.len() - 1;
             if let Some(h) = self.handlers.last() {

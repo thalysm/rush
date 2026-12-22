@@ -15,17 +15,53 @@
 //! N vk CÓDIGO          tecla por código virtual do Windows (13: Enter)
 //! N over X Y           algo arrastado de fora passa por ali
 //! N drop X Y ENDEREÇO  solta um link, ou um arquivo (`arq:C:\\x.html`)
+//! N down X Y           aperta o botão esquerdo e segura;  N up X Y: solta
+//! N key COMBINAÇÃO     tecla ou atalho (`Ctrl+Shift+S`; `Insert` vale Esc)
+//! N type TEXTO         digita tecla por tecla na página ou no painel F12
+//! N size L A           tamanho da janela (px lógicos)
 //! N text TEXTO         digita no campo em foco (barra ou página)
 //! N shot ARQUIVO       grava o quadro da janela
 //! dump                 janelas e abas, no stderr
+//! quit                 fecha o Rush
 //! ```
 
-use winit::dpi::PhysicalPosition;
-use winit::event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{
+    DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+};
 use winit::event_loop::EventLoopProxy;
-use winit::keyboard::ModifiersState;
+use winit::keyboard::{Key, ModifiersState, NamedKey, SmolStr};
 
-use super::{window_hwnd, App, UserEvent};
+use rush_ipc::InputEvent;
+
+use super::{key_name, window_hwnd, App, UserEvent};
+use crate::shortcuts::Chord;
+
+/// Tecla do winit de uma combinação (`Enter`, setas, letras).
+fn key_of(c: &Chord) -> Key {
+    Key::Named(match c.key.as_str() {
+        "Left" => NamedKey::ArrowLeft,
+        "Right" => NamedKey::ArrowRight,
+        "Up" => NamedKey::ArrowUp,
+        "Down" => NamedKey::ArrowDown,
+        "Enter" => NamedKey::Enter,
+        "Tab" => NamedKey::Tab,
+        "Backspace" => NamedKey::Backspace,
+        "Delete" => NamedKey::Delete,
+        "Home" => NamedKey::Home,
+        "End" => NamedKey::End,
+        "PageUp" => NamedKey::PageUp,
+        "PageDown" => NamedKey::PageDown,
+        "F2" => NamedKey::F2,
+        "F8" => NamedKey::F8,
+        "F10" => NamedKey::F10,
+        "F11" => NamedKey::F11,
+        "F12" => NamedKey::F12,
+        // `Chord` não tem `Escape` (nunca é atalho): o roteiro usa `Insert`.
+        "Insert" => NamedKey::Escape,
+        k => return Key::Character(SmolStr::new(k.to_lowercase())),
+    })
+}
 
 /// Há um roteiro? Com ele a janela desenha mesmo coberta por outras.
 pub(super) fn on() -> bool {
@@ -52,7 +88,10 @@ pub(super) fn start(proxy: EventLoopProxy<UserEvent>) {
                 std::thread::sleep(std::time::Duration::from_millis(ms));
                 continue;
             }
-            if proxy.send_event(UserEvent::Script(line.to_string())).is_err() {
+            if proxy
+                .send_event(UserEvent::Script(line.to_string()))
+                .is_err()
+            {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(30));
@@ -88,7 +127,12 @@ impl App {
     /// Uma ação do roteiro nesta janela.
     pub(super) fn script(&mut self, op: &str, rest: &str) {
         let words: Vec<&str> = rest.split_whitespace().collect();
-        let n = |i: usize| words.get(i).and_then(|w| w.parse::<f32>().ok()).unwrap_or(0.0);
+        let n = |i: usize| {
+            words
+                .get(i)
+                .and_then(|w| w.parse::<f32>().ok())
+                .unwrap_or(0.0)
+        };
         match op {
             "move" => self.script_move(n(0), n(1)),
             "click" | "rclick" | "mclick" => {
@@ -111,6 +155,25 @@ impl App {
                 self.script_button(b, true);
                 self.script_button(b, false);
                 self.mods = old;
+            }
+            "down" | "up" => {
+                self.script_move(n(0), n(1));
+                self.script_button(MouseButton::Left, op == "down");
+            }
+            "key" => match Chord::parse(rest.trim()) {
+                Some(c) => self.script_key(&c),
+                None => eprintln!("roteiro: tecla desconhecida: {rest}"),
+            },
+            "type" => {
+                for ch in rest.chars() {
+                    self.script_input(&ch.to_string(), &ch.to_string());
+                }
+            }
+            "size" => {
+                if let Some(w) = &self.win {
+                    w.window.set_maximized(false);
+                    let _ = w.window.request_inner_size(LogicalSize::new(n(0), n(1)));
+                }
             }
             "drag" => {
                 let (a, b) = ((n(0), n(1)), (n(2), n(3)));
@@ -140,7 +203,11 @@ impl App {
             }
             "text" => self.script_text(rest),
             "over" | "drop" => {
-                let Some(o) = self.win.as_ref().and_then(|w| w.window.inner_position().ok()) else {
+                let Some(o) = self
+                    .win
+                    .as_ref()
+                    .and_then(|w| w.window.inner_position().ok())
+                else {
                     return;
                 };
                 let (x, y) = (
@@ -170,13 +237,53 @@ impl App {
         }
     }
 
+    fn script_key(&mut self, c: &Chord) {
+        let mut m = ModifiersState::empty();
+        m.set(ModifiersState::CONTROL, c.ctrl);
+        m.set(ModifiersState::SHIFT, c.shift);
+        m.set(ModifiersState::ALT, c.alt);
+        let old = std::mem::replace(&mut self.mods, m);
+        let key = key_of(c);
+        if !self.shot_key(&key) {
+            if let Some(a) = self.cfg.keymap.lookup(c) {
+                self.run_action(a);
+            } else if let Some(k) = key_name(&key) {
+                let text = if k.chars().count() == 1 && !c.ctrl {
+                    k.clone()
+                } else {
+                    String::new()
+                };
+                self.script_input(&k, &text);
+            }
+        }
+        self.mods = old;
+    }
+
+    /// Tecla para o painel das ferramentas (se em foco) ou para a página.
+    fn script_input(&mut self, key: &str, text: &str) {
+        let ev = InputEvent::KeyDown {
+            key: key.to_string(),
+            code: String::new(),
+            text: text.to_string(),
+            mods: self.page_mods(),
+            repeat: false,
+        };
+        if !self.devtools_type(ev.clone()) {
+            self.send_input(ev, true);
+        }
+    }
+
     pub(super) fn script_dump(&self, i: usize) {
         eprintln!(
             "janela {i}: popup={} compacta={} {:?}",
             self.popup, self.compact, self.bounds
         );
         for (k, t) in self.tabs.iter().enumerate() {
-            let mark = if k == self.tabs.active_index() { '*' } else { ' ' };
+            let mark = if k == self.tabs.active_index() {
+                '*'
+            } else {
+                ' '
+            };
             let c = t.content.as_ref();
             eprintln!(
                 "  {mark} aba {} fixada={} processo={:?} {} «{}»",

@@ -142,3 +142,23 @@ fn listas_de_tokens_sao_a_mesma_interface() {
         ],
     );
 }
+
+#[test]
+fn medidas_dos_elementos() {
+    check(
+        "<style>body { margin: 0 } #r { position: relative; margin: 20px; border: 5px solid; width: 200px; height: 80px }
+         #e { width: 50px; height: 20px; border: 2px solid; margin-left: 10px; transform: scale(2) } #f { position: fixed }</style>
+         <div id=r><div id=m><div id=e></div></div><span id=s>x</span></div><div id=f></div><p id=p></p>
+         <table><tr><td><b id=b>1</b></table>",
+        "",
+        &[
+            // `scale(2)` muda o retângulo na tela, não as medidas do layout.
+            ("[e.offsetWidth, e.offsetHeight, e.clientWidth, e.clientHeight].join()", "54,24,50,20"),
+            ("Math.round(e.getBoundingClientRect().width)", "108"),
+            ("e.offsetParent.id + [e.offsetLeft, e.offsetTop].join()", "r10,0"),
+            ("r.offsetParent.tagName + [r.offsetLeft, r.offsetTop].join()", "BODY20,20"),
+            ("s.clientWidth + '|' + (s.offsetWidth > 0)", "0|true"),
+            ("f.offsetParent + '|' + p.offsetParent.tagName + '|' + b.offsetParent.tagName", "null|BODY|TD"),
+        ],
+    );
+}
