@@ -53,7 +53,11 @@
       if (scrim.parentNode) scrim.parentNode.removeChild(scrim);
       if (back && back.isConnected) back.focus();
     };
-    scrim.addEventListener('mousedown', function (e) { if (e.target === scrim) closeDialog(); });
+    // Fecha no clique inteiro: fechar já ao apertar entregaria o clique ao
+    // que está por baixo.
+    var out = false;
+    scrim.addEventListener('mousedown', function (e) { out = e.target === scrim; });
+    scrim.addEventListener('click', function (e) { if (out && e.target === scrim && closeDialog) closeDialog(); });
     document.body.appendChild(scrim);
     var first = box.querySelector('input:not([disabled])') || box.querySelector('button');
     if (first) first.focus();
@@ -62,6 +66,11 @@
   document.addEventListener('keydown', function (e) {
     if (!closeDialog) return;
     if (e.key === 'Escape') { e.preventDefault(); closeDialog(); return; }
+    if (e.key === 'Enter' && e.target.localName === 'input') {
+      var ok = document.querySelector('.dialog .primary');
+      if (ok) { e.preventDefault(); ok.click(); }
+      return;
+    }
     if (e.key === 'Tab') {
       // O foco não sai da janelinha.
       var all = [].slice.call(document.querySelectorAll('.dialog input:not([disabled]), .dialog button'));
