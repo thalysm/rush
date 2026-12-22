@@ -427,6 +427,7 @@ pub(crate) fn pump(rt: &mut Runtime) {
                 && s.async_pending == 0
                 && s.pending_sheets == 0
                 && s.modules_pending == 0
+                && !s.frames.blocking()
             {
                 return Next::Load;
             }

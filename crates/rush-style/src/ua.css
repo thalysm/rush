@@ -12,6 +12,7 @@ table { display: table; }
 thead, tbody, tfoot { display: table-row-group; }
 tr { display: table-row; }
 td, th { display: table-cell; }
+iframe { border: 2px inset #767676; }
 img, svg, input, select, textarea, video, audio[controls], canvas, iframe, meter, progress { display: inline-block; }
 button { display: inline-flex; align-items: center; justify-content: center; text-align: center; box-sizing: border-box; }
 video { object-fit: contain; }

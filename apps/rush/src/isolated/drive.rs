@@ -1,0 +1,211 @@
+//! `rush --drive <url> <roteiro> [largura] [altura] --isolated [--js]`:
+//! conduz uma página sem janela, pelo mesmo caminho da aba (processo da
+//! página, quadros vivos em processos próprios, entrada roteada e pixels
+//! compostos). É como os testes dos `<iframe>` exercitam o conjunto.
+//!
+//! Uma ação por linha:
+//!
+//! ```text
+//! wait MS              deixa correr
+//! until TEXTO          espera o título da página conter TEXTO (até 15 s)
+//! move X Y             ponteiro (px CSS da página)
+//! click X Y            clique com o botão esquerdo
+//! wheel DY             roda
+//! type TEXTO           digita tecla por tecla
+//! key TECLA            uma tecla (`Tab`, `Shift+Tab`)
+//! pixel X Y            cor composta no ponto
+//! frames               os quadros da aba (sem medidas)
+//! kill N               derruba o processo do quadro N
+//! url ENDEREÇO         navega a aba
+//! title                título da página
+//! shot ARQUIVO         grava a página composta
+//! ```
+
+use super::*;
+use rush_ipc::{Button, Mods};
+
+struct Drive {
+    s: Session,
+    title: String,
+    seq: u64,
+    nav: u64,
+    out: String,
+}
+
+impl Drive {
+    fn run(&mut self, ms: u64) -> Result<(), String> {
+        self.until(Duration::from_millis(ms), |_| false)
+    }
+
+    /// Processa mensagens até `done(título)` ou o prazo.
+    fn until(&mut self, limit: Duration, done: impl Fn(&str) -> bool) -> Result<(), String> {
+        let end = Instant::now() + limit;
+        loop {
+            if done(&self.title) {
+                return Ok(());
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            let r = self.s.wait(left, |_, m| match m {
+                ToBrowser::Title(t) | ToBrowser::Committed { title: t, .. } => Some(t.clone()),
+                _ => None,
+            });
+            for t in std::mem::take(&mut self.s.top) {
+                self.out.push_str(&format!("topo: {t}\n"));
+            }
+            match r {
+                Ok(t) => self.title = t,
+                Err(e) if e == "tempo esgotado" => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn input(&mut self, event: InputEvent) {
+        self.seq += 1;
+        let seq = self.seq;
+        if matches!(
+            event,
+            InputEvent::MouseDown { .. } | InputEvent::KeyDown { .. }
+        ) {
+            crate::policy::note_activation(self.s.host.id);
+        }
+        if let Some(event) = self.s.tree.route(seq, event) {
+            self.s.host.send(&ToRenderer::Input { seq, event });
+        }
+    }
+
+    fn key(&mut self, name: &str, text: &str) {
+        let (shift, key) = match name.strip_prefix("Shift+") {
+            Some(k) => (true, k),
+            None => (false, name),
+        };
+        let mods = Mods {
+            shift,
+            ..Mods::default()
+        };
+        self.input(InputEvent::KeyDown {
+            key: key.into(),
+            code: String::new(),
+            text: text.into(),
+            mods,
+            repeat: false,
+        });
+        self.input(InputEvent::KeyUp {
+            key: key.into(),
+            code: String::new(),
+            mods,
+        });
+    }
+
+    /// A página com os quadros, como a janela mostra.
+    fn composed(&mut self) -> Vec<u32> {
+        let (w, h) = self.s.size;
+        self.s.tree.prepare();
+        let mut px = self.s.px.clone();
+        let all = rush_gfx::Rect::new(0.0, 0.0, w as f32, h as f32);
+        self.s
+            .tree
+            .compose(&mut px, w as usize, (0, 0), &self.s.px, w as usize, all);
+        px
+    }
+
+    fn step(&mut self, line: &str, loader: &AppLoader) -> Result<(), String> {
+        let (op, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let n = |i: usize| -> f32 {
+            rest.split_whitespace()
+                .nth(i)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0)
+        };
+        match op {
+            "wait" => self.run(n(0) as u64)?,
+            "until" => {
+                self.until(Duration::from_secs(15), |t| t.contains(rest))?;
+                if !self.title.contains(rest) {
+                    return Err(format!("não veio «{rest}»: título «{}»", self.title));
+                }
+            }
+            "move" => self.input(InputEvent::MouseMove { x: n(0), y: n(1) }),
+            "click" => {
+                let (x, y, button) = (n(0), n(1), Button::Left);
+                let mods = Mods::default();
+                self.input(InputEvent::MouseMove { x, y });
+                self.input(InputEvent::MouseDown { x, y, button, mods });
+                self.run(60)?;
+                self.input(InputEvent::MouseUp { x, y, button, mods });
+            }
+            "wheel" => self.input(InputEvent::Wheel {
+                dy: n(0),
+                smooth: false,
+            }),
+            "type" => {
+                for c in rest.chars() {
+                    let c = c.to_string();
+                    self.key(&c, &c);
+                }
+            }
+            "key" => self.key(rest, ""),
+            "pixel" => {
+                let px = self.composed();
+                let at = n(1) as usize * self.s.size.0 as usize + n(0) as usize;
+                let v = px.get(at).copied().unwrap_or(0) & 0xff_ffff;
+                self.out.push_str(&format!("pixel {rest}: #{v:06x}\n"));
+            }
+            "frames" => self.out.push_str(&self.s.tree.outline()),
+            "kill" => {
+                let pid = self.s.tree.pid(n(0) as u32).ok_or("quadro sem processo")?;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/PID", &pid.to_string()])
+                    .output();
+            }
+            "url" => {
+                self.nav += 1;
+                self.title.clear();
+                self.s.navigate(loader, self.nav, rest);
+            }
+            "title" => self.out.push_str(&format!("título: {}\n", self.title)),
+            "shot" => {
+                let px = self.composed();
+                let (w, h) = self.s.size;
+                std::fs::write(rest, encode_png(&px, w, h)).map_err(|e| format!("{rest}: {e}"))?;
+            }
+            _ => return Err(format!("ação desconhecida: {op}")),
+        }
+        Ok(())
+    }
+}
+
+pub fn drive(args: &[String]) -> Result<String, String> {
+    let mut args = args.to_vec();
+    let iso = args_iso(&mut args);
+    let js = crate::js::ShotOptions::take(&mut args).on;
+    let usage = "uso: rush --drive <url> <roteiro> [largura] [altura] --isolated [--js]";
+    let url = args.first().ok_or(usage)?.clone();
+    let path = args.get(1).ok_or(usage)?;
+    let script = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let w = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(800);
+    let h = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(600);
+    let loader = Arc::new(AppLoader::shared());
+    let mut s = Session::open(iso, loader.clone(), js)?;
+    s.resize(w, h, 1.0);
+    s.navigate(&loader, 1, &url);
+    let mut d = Drive {
+        s,
+        title: String::new(),
+        seq: 0,
+        nav: 1,
+        out: String::new(),
+    };
+    for line in script.lines().map(str::trim_end) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Err(e) = d.step(line, &loader) {
+            return Err(format!("{line}: {e}\n{}", d.out));
+        }
+    }
+    Ok(d.out)
+}

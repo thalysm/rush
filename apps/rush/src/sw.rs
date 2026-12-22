@@ -416,7 +416,7 @@ fn ensure_running(reg: u64, vid: u64) -> Result<u64, String> {
             let mut host = Host::spawn(ctx.iso, ctx.loader.clone(), sink, true)
                 .map_err(|e| format!("não foi possível criar o processo do worker: {e}"))?;
             let hid = host.id;
-            platform::attach(hid, &v.url, host.sender(), None, true);
+            platform::attach(hid, &v.url, host.sender(), None, true, None);
             host.start_service_worker(&v.url, &v.script, init);
             g.running.insert(
                 hid,
@@ -1131,6 +1131,7 @@ fn mode_name(m: RequestMode) -> &'static str {
 fn dest_name(d: Destination) -> &'static str {
     match d {
         Destination::Document => "document",
+        Destination::Iframe => "iframe",
         Destination::Style => "style",
         Destination::Script => "script",
         Destination::Font => "font",

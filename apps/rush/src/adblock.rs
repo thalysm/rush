@@ -196,6 +196,8 @@ struct State {
     /// Pedido de atualização de todas as listas agora.
     refresh: AtomicBool,
     pages: Mutex<HashMap<u64, Tab>>,
+    /// Processos de quadro (`<iframe>`): o da aba e o endereço da página.
+    frames: Mutex<HashMap<u64, (u64, String)>>,
     started: OnceLock<()>,
 }
 
@@ -222,6 +224,7 @@ fn st() -> &'static State {
         cv: Condvar::new(),
         refresh: AtomicBool::new(false),
         pages: Mutex::default(),
+        frames: Mutex::default(),
         started: OnceLock::new(),
     })
 }
@@ -282,8 +285,10 @@ fn start(loader: AppLoader) {
     st().started.get_or_init(|| {
         // Redirecionamentos passam pelas mesmas regras que o pedido.
         loader.net.set_redirect_check(|req| {
-            let doc = req.referrer.as_deref().or(req.origin.as_deref());
-            match doc {
+            let page = req.referrer.as_deref().or(req.origin.as_deref());
+            // Num quadro, a primeira parte é a página de cima.
+            let top = req.top_site.as_deref().filter(|t| t.starts_with("http"));
+            match top.or(page) {
                 Some(d) if req.destination != Destination::Document => {
                     match verdict(d, &req.url, kind_of(req.destination)) {
                         Some(rule) => Err(format!("{BLOCKED}{rule}")),
@@ -561,6 +566,11 @@ fn engine() -> Option<Arc<Engine>> {
     st().engine.read().ok()?.clone()
 }
 
+/// Uma decisão agora não espera pelas listas?
+pub fn ready() -> bool {
+    !enabled() || st().status.lock().is_ok_and(|s| s.ready)
+}
+
 /// Ligado (sem esperar nada)?
 pub fn enabled() -> bool {
     config().on()
@@ -593,6 +603,7 @@ pub fn active_on(url: &str) -> bool {
 fn kind_of(d: Destination) -> Kind {
     match d {
         Destination::Document => Kind::Document,
+        Destination::Iframe => Kind::Frame,
         Destination::Style => Kind::Style,
         Destination::Script => Kind::Script,
         Destination::Font => Kind::Font,
@@ -634,6 +645,36 @@ fn decide(
     }
 }
 
+/// O processo `id` mostra um quadro da página `top`, da aba do processo
+/// `tab`: a primeira parte dos pedidos é a página (com o que se decidiu para
+/// ela: site liberado, exceções), e o que for bloqueado conta nela.
+pub fn frame_of(id: u64, tab: u64, top: &str) {
+    if let Ok(mut f) = st().frames.lock() {
+        f.insert(id, (tab, top.to_string()));
+    }
+}
+
+fn outer(id: u64) -> Option<(u64, String)> {
+    st().frames.lock().ok()?.get(&id).cloned()
+}
+
+/// O bloqueador age no documento `url` do processo `id`?
+pub fn applies(id: u64, url: &str) -> bool {
+    active_on(url) && outer(id).map_or(true, |(_, top)| page_allows(&top))
+}
+
+/// Nem o usuário nem uma exceção de documento liberou a página `top`. (Uma
+/// página local, como `file:`, não libera os quadros dela.)
+fn page_allows(top: &str) -> bool {
+    if !top.starts_with("http") {
+        return true;
+    }
+    let host = host_of(top);
+    let site = rush_net::registrable_domain(&host);
+    !config().off.contains(&site)
+        && !engine().is_some_and(|e| e.page_flags(top, &host, &site).allow_all)
+}
+
 /// A regra que bloqueia `url` pedida por `document`, sem contar.
 fn verdict(document: &str, url: &str, kind: Kind) -> Option<String> {
     if !enabled() || !document.starts_with("http") {
@@ -649,7 +690,9 @@ fn verdict(document: &str, url: &str, kind: Kind) -> Option<String> {
 /// Decide um pedido do processo `id` (documento em `lock`): `Err` com a
 /// regra se ele não deve sair para a rede. Conta na aba.
 pub fn check(id: u64, lock: Option<&str>, url: &str, kind: Kind) -> Result<(), String> {
-    let Some(doc) = lock.filter(|d| d.starts_with("http")) else {
+    let top = outer(id).map(|(_, top)| top);
+    let web = |d: &&str| d.starts_with("http");
+    let Some(doc) = top.as_deref().filter(web).or(lock.filter(web)) else {
         return Ok(());
     };
     if !enabled() || !(url.starts_with("http") || url.starts_with("ws")) {
@@ -703,6 +746,7 @@ pub fn check_request(
 /// Mais um bloqueado na aba (também para os redirecionamentos, que a rede
 /// recusa por conta própria).
 pub fn count(id: u64, url: &str, rule: &str) {
+    let id = outer(id).map_or(id, |(tab, _)| tab);
     if let Ok(mut p) = st().pages.lock() {
         let t = p.entry(id).or_default();
         t.count = t.count.saturating_add(1);
@@ -723,6 +767,9 @@ pub fn page_started(id: u64) {
 /// O processo acabou.
 pub fn page_gone(id: u64) {
     page_started(id);
+    if let Ok(mut f) = st().frames.lock() {
+        f.remove(&id);
+    }
 }
 
 /// Pedidos bloqueados no documento do processo `id`.
@@ -916,7 +963,7 @@ mod tests {
     fn requests_exceptions_and_cosmetics() {
         let mut b = Builder::new();
         b.add_list(
-            "||ads.test^\n@@||ok.test^$document\n##.banner\nsite.test##.promo\n@@||semcss.test^$elemhide\n",
+            "||ads.test^\n@@||ok.test^$document\n##.banner\nsite.test##.promo\n@@||semcss.test^$elemhide\n||wid.test^$subdocument\n",
         );
         {
             *st().cfg.write().unwrap() = Config {
@@ -942,6 +989,23 @@ mod tests {
         assert!(check(id, Some("https://site.test/"), "https://bom.test/a.js", Kind::Script).is_ok());
         page_started(id);
         assert_eq!(blocked(id), 0);
+
+        // Um quadro: a primeira parte é a página de cima, e a conta é dela.
+        let frame = 0xAE;
+        let inner = |top: &str| {
+            frame_of(frame, id, top);
+            check(frame, Some("https://quadro.test/"), ad, Kind::Script)
+        };
+        assert!(inner("https://site.test/").is_err());
+        assert_eq!((blocked(frame), blocked(id)), (0, 1));
+        assert!(inner("https://ok.test/").is_ok(), "exceção da página");
+        assert!(inner("https://livre.test/").is_ok(), "página liberada");
+        assert!(!applies(frame, "https://quadro.test/"));
+        assert!(inner("file:///c:/a.html").is_err(), "página local: vale o quadro");
+        let doc = |k| check(id, Some("https://site.test/"), "https://wid.test/", k);
+        assert!(doc(Kind::Frame).is_err() && doc(Kind::Script).is_ok());
+        page_gone(frame);
+        page_started(id);
 
         let keys = |k: &[u32]| {
             PVal::list([PVal::Bytes(k.iter().flat_map(|k| k.to_le_bytes()).collect())])

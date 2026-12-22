@@ -27,6 +27,9 @@ const UA: u32 = u32::MAX;
 pub(crate) struct DeclIndex {
     gen: u64,
     by_name: HashMap<Box<str>, Vec<(u32, u32)>>,
+    /// Precedência das `@layer` do conjunto de folhas (ver
+    /// [`rush_css::layer_ranks`]).
+    layers: Vec<Vec<u32>>,
 }
 
 fn rule_at(sheets: &[Stylesheet], (sheet, rule): (u32, u32)) -> Option<&StyleRule> {
@@ -62,6 +65,7 @@ fn ensure_index(s: &mut State) {
     s.decl_index = Some(DeclIndex {
         gen: s.sheets_gen,
         by_name,
+        layers: rush_css::layer_ranks(&s.sheets),
     });
 }
 
@@ -161,11 +165,9 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
         if origin == 0 && hidden_ua_rule(&el.tag, names[0]) {
             continue;
         }
-        let layer = if d.important {
-            -i64::from(r.layer)
-        } else {
-            i64::from(r.layer)
-        };
+        let ranks = index.layers.get(at.0 as usize).map_or(&[][..], |v| v);
+        let layer = i64::from(rush_css::global_layer(ranks, r.layer));
+        let layer = if d.important { -layer } else { layer };
         let order = if at.0 == UA {
             u64::from(at.1)
         } else {

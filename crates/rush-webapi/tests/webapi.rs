@@ -420,6 +420,22 @@ fn storage_match_media_and_misc() {
 }
 
 #[test]
+fn computed_style_orders_layers_across_sheets() {
+    // A primeira folha declara a ordem; a segunda só preenche as camadas.
+    let (mut page, mut web) = page_with(
+        "<style>@layer base, topo;</style>\
+         <style>@layer topo { p { color: red } } @layer base { p { color: blue } }</style><p>x</p>",
+        &[],
+    );
+    let r = eval(
+        &mut page,
+        &mut web,
+        "getComputedStyle(document.querySelector('p')).color",
+    );
+    assert_eq!(r, "rgb(255, 0, 0)");
+}
+
+#[test]
 fn history_push_state() {
     let (mut page, mut web) = page_with("<body></body>", &[]);
     eval(

@@ -371,6 +371,32 @@ impl Renderer {
             }
             c.reset_clip();
         }
+        let (size, at) = ((b.width, rows), (b.top + y) as i32);
+        let slots = frames::slots(&p.page, None, &live.tree, s, at, size);
+        if !slots.is_empty() {
+            let band = Rect::new(0.0, 0.0, b.width as f32, rows as f32);
+            frames::planes(
+                &mut px,
+                b.width,
+                &[band],
+                &slots,
+                &live.tree,
+                s,
+                at,
+                &self.fonts,
+                false,
+            );
+            if y == 0 {
+                let whole = (b.width, b.height);
+                let slots = frames::slots(&p.page, None, &live.tree, s, at, whole);
+                self.out
+                    .send(&ToBrowser::Frames(rush_ipc::frames::FrameOut::Layout {
+                        opaque: true,
+                        capture: true,
+                        slots,
+                    }));
+            }
+        }
         b.next += rows;
         let done = b.next >= b.height;
         let width = b.width;

@@ -337,6 +337,8 @@ pub(crate) enum Task {
     DynImportCheck(usize, String),
     /// Um `import()` dinâmico pode ser resolvido/rejeitado.
     DynImport(usize),
+    /// Um `<iframe loading=lazy>` chegou perto da janela.
+    Frame(NodeId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -741,6 +743,8 @@ pub(crate) struct State {
     /// Contextos WebGL (vazio até a página pedir um).
     pub(crate) webgl: crate::webgl::GlState,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
+    /// `<iframe>` em outros processos (`frames.rs`).
+    pub(crate) frames: crate::frames::FrameState,
     pub next_worker: u32,
     /// Este runtime é o de um Web Worker.
     pub(crate) worker_side: Option<crate::worker::Side>,
@@ -926,6 +930,7 @@ impl State {
             workers: HashMap::new(),
             next_worker: 0,
             worker_side: None,
+            frames: Default::default(),
             platform: Default::default(),
             waker: None,
             iframe_pending: HashMap::new(),

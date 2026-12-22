@@ -502,6 +502,7 @@ impl Surface {
 mod autofill;
 mod debug;
 mod devtools;
+mod frames;
 mod filter;
 mod pdf;
 mod reading;
@@ -618,6 +619,8 @@ struct Renderer {
     pdf: Option<pdf::Viewer>,
     /// Captura de tela (`renderer/shot.rs`).
     shot: shot::Shot,
+    /// `<iframe>` em outros processos (`renderer/frames.rs`).
+    frames: frames::Side,
     fill: autofill::Autofill,
     out: Arc<Out>,
     tx: Sender<Event>,
@@ -828,6 +831,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         cursor: Cursor::Default,
         rehover: false,
         shot: shot::Shot::default(),
+        frames: frames::Side::default(),
         fill: autofill::Autofill::default(),
         epoch: Instant::now(),
         clock: FrameClock::new(120.0),
@@ -1363,6 +1367,7 @@ impl Renderer {
                     self.loaded_nav = nav;
                     self.perf.loaded();
                     self.out.send(&ToBrowser::Loaded { nav });
+                    self.frames_loaded();
                 }
             }
             Event::Js => {}
@@ -1389,6 +1394,7 @@ impl Renderer {
                 }
             }
             ToRenderer::Devtools(msg) => self.devtools_message(&msg),
+            ToRenderer::Frames(m) => self.frames_message(m),
             ToRenderer::Fill(c) => self.fill_command(&c),
             ToRenderer::Reader(msg) => self.reader_message(&msg),
             ToRenderer::Commit(c) => self.commit(c),
@@ -1465,7 +1471,9 @@ impl Renderer {
                 ) {
                     self.last_gesture = Some(Instant::now());
                 }
-                self.input(event);
+                if !self.frame_input(seq, &event) {
+                    self.input(event);
+                }
             }
             ToRenderer::FrameAck => {
                 self.awaiting_ack = false;
@@ -1736,6 +1744,7 @@ impl Renderer {
         }
         self.send_media_cmds(media_cmds);
         self.page = None;
+        self.frames.reset();
         self.pdf = None;
         self.hover_link = None;
         self.full = true;
@@ -1830,28 +1839,29 @@ impl Renderer {
         // preferência de JS (o script delas é nosso: "Avançado").
         let privileged = !error && crate::privileged::is_privileged(&page.url);
         let own = privileged || pdf.is_some();
-        let js_on = (self.cfg.js && (error || !page.url.starts_with("about:"))) || own;
-        rush_style::set_scripting(js_on);
-        let js = js_on.then(|| {
-            let local_storage = self.preloaded_storage.take().unwrap_or_default();
-            let tx = Mutex::new(self.tx.clone());
-            let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                if let Ok(t) = tx.lock() {
-                    let _ = t.send(Event::Js);
-                }
-            });
-            let loader: Arc<dyn ResourceLoader> = self.loader.clone();
-            let pj = PageJs::attach(
-                &mut page,
-                loader,
-                (self.view.width, self.view.height),
-                local_storage,
-                waker.clone(),
-                Some(self.platform.clone() as Arc<dyn rush_webapi::PlatformPort>),
-            );
-            self.platform.bind(pj.platform_inbox(), waker);
-            pj
-        });
+        let js = ((self.cfg.js && (error || !page.url.starts_with("about:"))) || own).then(
+            || {
+                let local_storage = self.preloaded_storage.take().unwrap_or_default();
+                let tx = Mutex::new(self.tx.clone());
+                let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    if let Ok(t) = tx.lock() {
+                        let _ = t.send(Event::Js);
+                    }
+                });
+                let loader: Arc<dyn ResourceLoader> = self.loader.clone();
+                let pj = PageJs::attach(
+                    &mut page,
+                    loader,
+                    (self.view.width, self.view.height),
+                    local_storage,
+                    waker.clone(),
+                    Some(self.platform.clone() as Arc<dyn rush_webapi::PlatformPort>),
+                    (!privileged).then(|| self.frames.itself()),
+                );
+                self.platform.bind(pj.platform_inbox(), waker);
+                pj
+            },
+        );
         let js = js.map(|mut j| {
             if !privileged {
                 self.debug_new_page(&mut j);
@@ -1877,7 +1887,7 @@ impl Renderer {
             j
         });
         let has_js = js.is_some();
-        let favicon_url = (!error).then(|| page.favicon_url(&*self.loader)).flatten();
+        let favicon_url = (!error && !self.frames.inner()).then(|| page.favicon_url(&*self.loader)).flatten();
         self.out.send(&ToBrowser::Committed {
             nav,
             url: page.url.clone(),
@@ -1954,6 +1964,7 @@ impl Renderer {
             self.pdf_start(data);
         }
         self.devtools_page_loaded();
+        self.frames_ready();
     }
 
     // ------------------------------------------------------------- JS
@@ -2240,15 +2251,7 @@ impl Renderer {
             self.out.send(&ToBrowser::HistoryPush(u));
         }
         self.fill.leaving |= out.navigate.is_some();
-        if let Some(u) = out.navigate {
-            self.out.send(&match out.post {
-                Some(post) => ToBrowser::NavigatePost { url: u, post },
-                None => ToBrowser::Open {
-                    url: u,
-                    disposition: Disposition::Current,
-                },
-            });
-        } else if out.reload {
+        if out.navigate.is_none() && out.reload {
             self.out.send(&ToBrowser::Reload);
         }
         if let Some(clip) = out.clipboard {
@@ -2287,6 +2290,15 @@ impl Renderer {
             });
         }
         self.send_media_cmds(out.media_commands);
+        if let Some((url, replace)) = out.navigate {
+            match out.post {
+                Some(post) => {
+                    self.out.send(&ToBrowser::NavigatePost { url, post });
+                }
+                None => self.go(url, replace),
+            }
+        }
+        self.frames_flush();
         for m in pdf_messages {
             self.pdf_message(&m);
         }
@@ -2968,7 +2980,6 @@ impl Renderer {
                 return;
             }
         }
-        let current = self.page.as_ref().map_or("", |p| p.page.url.as_str());
         let disposition = if middle || m.ctrl || m.meta {
             if m.shift {
                 Disposition::Foreground
@@ -2977,12 +2988,9 @@ impl Renderer {
             }
         } else if m.shift {
             Disposition::NewWindow
-        } else if new_tab {
-            Disposition::NewTab
-        } else if same_document(&resolved, current) {
-            return;
         } else {
-            Disposition::Current
+            self.follow(resolved, x, y, new_tab);
+            return;
         };
         self.out.send(&ToBrowser::Open {
             url: resolved,
@@ -3247,6 +3255,7 @@ impl Renderer {
             }
         }
         self.last_scroll_input = Instant::now();
+        let from = p.scroll.target();
         let max = p
             .live
             .as_ref()
@@ -3259,8 +3268,12 @@ impl Renderer {
         }
         let before = p.scroll_y;
         p.scroll_y = p.scroll.tick(now);
+        let unused = p.scroll.target() == from;
         if !p.scroll.animating() && p.scroll_y != before {
             self.rehover = true;
+        }
+        if unused {
+            self.wheel_unused(dy, dur > 0.0);
         }
     }
 
@@ -3570,10 +3583,25 @@ impl Renderer {
                 || p.last_image_sync_at.elapsed() >= Duration::from_millis(120)
         });
         let s = self.view.scale;
+        let Some(size) = self.surface.as_ref().map(Surface::size) else {
+            return;
+        };
+        // As caixas dos quadros vão antes do quadro pintado com elas.
+        let (slots, redo) = self.frames_layout(size);
+        self.full |= redo;
+        // Documento de um quadro sem fundo próprio: o que ele não pinta
+        // deixa ver a página de fora.
+        let clear = self.frames.inner()
+            && self
+                .page
+                .as_ref()
+                .and_then(|p| p.live.as_ref())
+                .is_some_and(|l| !frames::opaque(&l.tree));
+        self.full |= self.raster.set_clear(clear);
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        let (pw, ph) = surface.size();
+        let (pw, ph) = size;
         let Some(p) = self.page.as_ref() else { return };
         let Some(live) = p.live.as_ref() else { return };
         let whole = Rect::new(0.0, 0.0, pw as f32, ph as f32);
@@ -3706,7 +3734,7 @@ impl Renderer {
         }
         for &r in &rects_to_paint {
             raster::blit(self.raster.pixels(), pw, r, px, pw, ph, 0, 0);
-            let mut c = Canvas::new(px, pw, ph);
+            let mut c = raster::canvas(px, pw, ph, clear);
             c.set_clip(r);
             for m in &p.sel_rects {
                 let sr = Rect::new(m.x * s, m.y * s - scroll as f32, m.w * s, m.h * s);
@@ -3737,6 +3765,17 @@ impl Renderer {
                 scroll as f32,
             );
         }
+        frames::planes(
+            px,
+            pw,
+            &rects_to_paint,
+            &slots,
+            &live.tree,
+            s,
+            scroll,
+            &self.fonts,
+            clear,
+        );
         // A rolagem mexeu na superfície inteira (o deslocamento acima), não só
         // nas faixas repintadas: a janela tem de copiar tudo.
         let sent: &[Rect] = if scroll_delta.is_some() {
@@ -3841,11 +3880,37 @@ impl Renderer {
         let pw = w.round().max(1.0) as u32;
         let h = (tree.height.ceil() as u32).clamp(vh.round().max(1.0) as u32, max_h);
         let mut px = vec![0u32; pw as usize * h as usize];
+        let clear = self.frames.inner() && !frames::opaque(&tree);
         {
-            let mut c = Canvas::new(&mut px, pw, h);
-            c.clear(tree.background);
+            let mut c = raster::canvas(&mut px, pw, h, clear);
+            if clear {
+                c.fill_rect(Rect::new(0.0, 0.0, pw as f32, h as f32), tree.canvas);
+            } else {
+                c.clear(tree.background);
+            }
             c.draw_list(&tree.items, 0.0, 0.0, 1.0, &self.fonts);
             c.draw_list(&tree.fixed, 0.0, 0.0, 1.0, &self.fonts);
+        }
+        let slots = frames::slots(&p.page, None, &tree, 1.0, 0, (pw, h));
+        if !slots.is_empty() || self.frames.inner() {
+            let whole = Rect::new(0.0, 0.0, pw as f32, h as f32);
+            frames::planes(
+                &mut px,
+                pw,
+                &[whole],
+                &slots,
+                &tree,
+                1.0,
+                0,
+                &self.fonts,
+                clear,
+            );
+            self.out
+                .send(&ToBrowser::Frames(rush_ipc::frames::FrameOut::Layout {
+                    opaque: !clear,
+                    capture: true,
+                    slots,
+                }));
         }
         let st = &p.page.stats;
         let mut report = format!(
@@ -4372,6 +4437,7 @@ mod tests {
             cursor: Cursor::Default,
             rehover: false,
             shot: shot::Shot::default(),
+        frames: frames::Side::default(),
             fill: autofill::Autofill::default(),
             epoch: Instant::now(),
             clock: FrameClock::new(60.0),
@@ -4401,6 +4467,7 @@ mod tests {
                 (800.0, 600.0),
                 Vec::new(),
                 Arc::new(|| {}),
+                None,
                 None,
             );
             let _ = pj.pump(&mut page, (800.0, 600.0), 0.0, false, false, &r.fonts);

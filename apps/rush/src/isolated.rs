@@ -6,6 +6,7 @@
 //! rush --shot <url> <saida.png> [largura] [altura] --isolated [--js] [--js-ms N]
 //! rush --bench-scroll <url> [largura] [altura] [escala] --isolated
 //! rush --selftest-crash <url>
+//! rush --drive <url> <roteiro> [largura] [altura] --isolated [--js]
 //! ```
 //!
 //! `--single-process` (ou `RUSH_SINGLE_PROCESS=1`) roda o mesmo renderer
@@ -17,9 +18,13 @@ use std::time::{Duration, Instant};
 
 use rush_ipc::{InputEvent, ToBrowser, ToRenderer, Viewport};
 
+use crate::frames::{Effect, Env, Frames};
 use crate::headless::{encode_png, split_flag, summary};
 use crate::host::{self, Host, HostEvent, Isolation};
 use crate::internal::AppLoader;
+
+mod drive;
+pub use drive::drive;
 
 /// Um renderer dirigido sem janela.
 struct Session {
@@ -29,6 +34,16 @@ struct Session {
     px: Vec<u32>,
     size: (u32, u32),
     frames: u64,
+    /// Os `<iframe>` da página, como na aba.
+    tree: Frames,
+    iso: Isolation,
+    loader: Arc<AppLoader>,
+    sink: host::Sink,
+    js: bool,
+    /// Última captura de um quadro: processo, tamanho, pixels e relatório.
+    captured: Option<(u64, u32, u32, Vec<u32>, String)>,
+    /// Navegações da aba pedidas por um quadro (ou por formulário).
+    top: Vec<String>,
 }
 
 impl Session {
@@ -41,7 +56,7 @@ impl Session {
             }
         });
         crate::sw::init(loader.clone(), iso);
-        let host = Host::spawn(iso, loader, sink, js)
+        let host = Host::spawn(iso, loader.clone(), sink.clone(), js)
             .map_err(|e| format!("não foi possível criar o renderer: {e}"))?;
         Ok(Session {
             host,
@@ -49,7 +64,77 @@ impl Session {
             px: Vec::new(),
             size: (0, 0),
             frames: 0,
+            tree: Frames::default(),
+            iso,
+            loader,
+            sink,
+            js,
+            captured: None,
+            top: Vec::new(),
         })
+    }
+
+    /// Leva uma mensagem de quadros à árvore e aplica o que dá sem janela.
+    fn with_frames(&mut self, f: impl FnOnce(&mut Frames, &Env, &Host) -> Vec<Effect>) {
+        let (iso, loader, js) = (self.iso, self.loader.clone(), self.js);
+        let spawn = move |sink: host::Sink, scripts: bool| {
+            Host::spawn(iso, loader.clone(), sink, js && scripts).map_err(|e| e.to_string())
+        };
+        let env = Env {
+            loader: &self.loader,
+            sink: &self.sink,
+            spawn: &spawn,
+        };
+        for e in f(&mut self.tree, &env, &self.host) {
+            match e {
+                Effect::Ask(hid, m) => {
+                    if let Some(h) = self.tree.host(hid) {
+                        answer(h, &m);
+                    }
+                }
+                Effect::NavigateTop { url, post, .. } => {
+                    let body = post.map(|p| String::from_utf8_lossy(&p.body).into_owned());
+                    self.top.push(match body {
+                        Some(b) => format!("{url} [{b}]"),
+                        None => url,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Espera os quadros da página carregarem (até `limit`).
+    fn settle_frames(&mut self, limit: Duration) {
+        let end = Instant::now() + limit;
+        while self.tree.busy() && Instant::now() < end {
+            let _ = self.wait(Duration::from_millis(50), |_, _| None::<()>);
+        }
+    }
+
+    /// Captura os quadros do documento `of` e os põe na imagem dele.
+    fn capture_frames(&mut self, of: u32, px: &mut [u32], size: (u32, u32), report: &mut String) {
+        for (id, hid, height) in self.tree.capture_plan(of) {
+            let Some(h) = self.tree.host(hid) else {
+                continue;
+            };
+            h.send(&ToRenderer::Capture {
+                max_height: height,
+                js_wait_ms: 0,
+            });
+            let end = Instant::now() + Duration::from_secs(20);
+            self.captured = None;
+            while self.captured.as_ref().map_or(true, |c| c.0 != hid) && Instant::now() < end {
+                let _ = self.wait(Duration::from_millis(20), |_, _| None::<()>);
+            }
+            let Some((_, w, h, mut inner, text)) = self.captured.take() else {
+                report.push_str(&format!("\n  quadro {id}: sem captura"));
+                continue;
+            };
+            self.capture_frames(id, &mut inner, (w, h), report);
+            self.tree.capture_blend(of, id, px, size, &inner, (w, h));
+            report.push_str(&format!("\n— quadro {id} —\n{text}"));
+        }
     }
 
     fn resize(&mut self, w: u32, h: u32, scale: f32) {
@@ -61,12 +146,24 @@ impl Session {
         self.px = vec![0; w as usize * h as usize];
         self.size = (w, h);
         self.host.show(view, (w, h));
+        self.tree.set_scale(scale);
+        self.tree.set_visible(true);
+    }
+
+    fn hide(&mut self) {
+        self.host.hide();
+        self.tree.set_visible(false);
     }
 
     /// Busca o documento no navegador e entrega ao renderer.
     fn navigate(&mut self, loader: &AppLoader, nav: u64, url: &str) {
         // O mesmo caminho da janela (inclui o Service Worker da navegação).
-        let res = host::fetch_document_or_download(loader, url).map(|n| n.resource);
+        let (headers, res) = match host::fetch_document_or_download(loader, url) {
+            Ok(n) => (n.headers, Ok(n.resource)),
+            Err(e) => (Vec::new(), Err(e)),
+        };
+        let at = res.as_ref().map_or(url, |r| r.url.as_str()).to_string();
+        self.tree.reset(&at, &headers);
         self.host.commit(nav, url, res);
     }
 
@@ -89,44 +186,40 @@ impl Session {
                 HostEvent::Gone(reason) => return Err(reason),
                 HostEvent::Msg(m) => m,
                 HostEvent::VideoFrame { .. }
-                | HostEvent::Audio(_)
+                | HostEvent::Audio
                 | HostEvent::Hung(_)
                 | HostEvent::Form { .. }
-                | HostEvent::Fill { .. } => {
-                    continue
-                },
+                | HostEvent::Fill { .. } => continue,
+                HostEvent::Frame(hid, ev) => {
+                    if let HostEvent::Msg(ToBrowser::Captured {
+                        width,
+                        height,
+                        pixels,
+                        report,
+                    }) = *ev
+                    {
+                        self.captured = Some((hid, width, height, pixels, report));
+                    } else {
+                        self.with_frames(|f, env, root| f.on_frame(env, root, hid, *ev));
+                    }
+                    continue;
+                }
+                HostEvent::FrameDoc(d) => {
+                    self.with_frames(|f, env, root| f.on_fetched(env, root, *d));
+                    continue;
+                }
             };
             // Sem janela: serviços da janela respondem com erro honesto; as
             // permissões seguem a política padrão (sem pedido visual).
+            answer(&self.host, &m);
             match &m {
-                ToBrowser::Platform { id, .. } => {
-                    self.host.send(&ToRenderer::PlatformReply {
-                        id: *id,
-                        result: Err("NotSupportedError: indisponível sem janela".into()),
-                    });
+                ToBrowser::Committed { .. } => self.tree.root_committed(),
+                ToBrowser::Url(u) | ToBrowser::HistoryPush(u) => {
+                    self.tree.root_url(&self.host, u);
                 }
-                ToBrowser::RequestPermission {
-                    id,
-                    kind,
-                    prompt,
-                    gesture,
-                } => {
-                    let (id, send) = (*id, self.host.sender());
-                    let origin = crate::platform::client(self.host.id)
-                        .map_or_else(|| "null".into(), |c| c.origin);
-                    crate::platform::decide(
-                        crate::platform::PermissionRequest {
-                            client: self.host.id,
-                            origin,
-                            kind: *kind,
-                            prompt: *prompt,
-                            gesture: *gesture,
-                            visible: true,
-                        },
-                        Box::new(move |state| {
-                            send(&ToRenderer::PermissionResult { id, state });
-                        }),
-                    );
+                ToBrowser::Frames(m) => {
+                    let m = m.clone();
+                    self.with_frames(|f, env, root| f.on_root(env, root, m));
                 }
                 _ => {}
             }
@@ -140,6 +233,42 @@ impl Session {
                 return Ok(v);
             }
         }
+    }
+}
+
+/// Serviços da janela, sem janela: erro honesto; as permissões seguem a
+/// política padrão.
+fn answer(h: &Host, m: &ToBrowser) {
+    match m {
+        ToBrowser::Platform { id, .. } => {
+            h.send(&ToRenderer::PlatformReply {
+                id: *id,
+                result: Err("NotSupportedError: indisponível sem janela".into()),
+            });
+        }
+        ToBrowser::RequestPermission {
+            id,
+            kind,
+            prompt,
+            gesture,
+        } => {
+            let (id, send) = (*id, h.sender());
+            let origin = crate::platform::client(h.id).map_or_else(|| "null".into(), |c| c.origin);
+            crate::platform::decide(
+                crate::platform::PermissionRequest {
+                    client: h.id,
+                    origin,
+                    kind: *kind,
+                    prompt: *prompt,
+                    gesture: *gesture,
+                    visible: true,
+                },
+                Box::new(move |state| {
+                    send(&ToRenderer::PermissionResult { id, state });
+                }),
+            );
+        }
+        _ => {}
     }
 }
 
@@ -169,6 +298,7 @@ fn memory_line(s: &Session) -> String {
         )),
         None => out.push_str(" · renderer na mesma thread/processo"),
     }
+    out.push_str(&s.tree.report());
     out
 }
 
@@ -238,10 +368,11 @@ pub fn shot(args: &[String]) -> Result<String, String> {
     // quietas: sem `--js-ms`, o JS tem 3 s.
     let settle = if js_on { 3000 } else { 500 };
     let _ = s.wait(Duration::from_millis(settle), |_, _| None::<()>);
+    s.settle_frames(Duration::from_secs(15));
     let settled = memory_line(&s);
     let idle_fg = (idle_ms > 0).then(|| idle_cpu(&mut s, idle_ms));
     // Aba em segundo plano: o renderer solta layout, raster e camadas.
-    s.host.hide();
+    s.hide();
     let _ = s.wait(Duration::from_millis(1500), |_, _| None::<()>);
     let hidden = memory_line(&s);
     let idle_bg = (idle_ms > 0).then(|| idle_cpu(&mut s, idle_ms));
@@ -255,6 +386,7 @@ pub fn shot(args: &[String]) -> Result<String, String> {
     // decodificadas foram soltas; o renderer as decodifica de novo.
     s.resize(w, vh, 1.0);
     let _ = s.wait(Duration::from_millis(1500), |_, _| None::<()>);
+    s.settle_frames(Duration::from_secs(10));
     let js_wait = if explicit_ms { js.budget_ms } else { 0 };
     s.host.send(&ToRenderer::Capture {
         max_height: 6000,
@@ -264,7 +396,7 @@ pub fn shot(args: &[String]) -> Result<String, String> {
             0
         },
     });
-    let (cw, ch, px, report): (u32, u32, Vec<u32>, String) =
+    let (cw, ch, mut px, mut report): (u32, u32, Vec<u32>, String) =
         s.wait(Duration::from_secs(120), |_, m| match m {
             ToBrowser::Captured {
                 width,
@@ -274,6 +406,7 @@ pub fn shot(args: &[String]) -> Result<String, String> {
             } => Some((*width, *height, pixels.clone(), report.clone())),
             _ => None,
         })?;
+    s.capture_frames(rush_ipc::frames::ROOT_FRAME, &mut px, (cw, ch), &mut report);
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     std::fs::write(out, encode_png(&px, cw, ch)).map_err(|e| format!("{out}: {e}"))?;
     let ms = |d: Option<Duration>| {

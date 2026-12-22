@@ -70,11 +70,30 @@ pub struct Picture {
 pub type Images = HashMap<Box<str>, Picture>;
 
 /// Subdocumento de um `<iframe>`, diagramado no tamanho da caixa do quadro.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FrameDoc {
     pub doc: Document,
     pub sheets: Vec<rush_css::Stylesheet>,
     pub images: Images,
+    /// Documento vivo em outro processo: aqui só sai o buraco
+    /// ([`DisplayItem::Frame`]), sem layout nenhum.
+    pub live: Option<LiveFrame>,
+}
+
+/// O que o layout precisa saber de um `<iframe>` vivo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveFrame {
+    /// O documento de dentro tem fundo opaco.
+    pub opaque: bool,
+}
+
+impl FrameDoc {
+    pub fn live(opaque: bool) -> FrameDoc {
+        FrameDoc {
+            live: Some(LiveFrame { opaque }),
+            ..Default::default()
+        }
+    }
 }
 
 /// Mapa de `<iframe>` prontos por `NodeId`.
@@ -141,6 +160,9 @@ pub struct LayoutTree {
     pub width: f32,
     pub height: f32,
     pub background: Color,
+    /// O fundo que o documento pediu, antes de cair no branco: translúcido
+    /// (ou transparente) num `<iframe>`, deixa ver a página de fora.
+    pub canvas: Color,
     /// Itens cuja cor o motor troca sem layout (`ComputedStyle::paint_tag`).
     pub tags: Vec<PaintTag>,
     pub sticky: Vec<StickyBox>,
@@ -474,6 +496,7 @@ pub fn layout_with_cache(
     };
     let t0 = std::time::Instant::now();
     let mut background = Color::WHITE;
+    let mut canvas = Color::TRANSPARENT;
     let mut height = 0.0;
     if let Some(html) = doc.document_element() {
         if let Some(s) = l.style(html) {
@@ -482,6 +505,9 @@ pub fn layout_with_cache(
                 background = s.background;
             } else if let Some(bg) = body_bg.filter(|c| !c.is_transparent()) {
                 background = bg;
+            }
+            if !s.background.is_transparent() || body_bg.is_some_and(|c| !c.is_transparent()) {
+                canvas = background;
             }
             if background.a < 255 {
                 background = Color::WHITE;
@@ -561,6 +587,7 @@ pub fn layout_with_cache(
         width: viewport_w,
         height: page_h,
         background,
+        canvas,
         tags,
         sticky,
         scrolls,
@@ -3723,6 +3750,9 @@ impl<'a> Lay<'a> {
                     Some(w.unwrap_or(300.0) / h.unwrap_or(150.0)),
                 )
             }
+            // Sem proporção própria: `width: 100%` sozinho deixa 150 px de
+            // altura, como nos outros navegadores.
+            "iframe" => (Some(w.unwrap_or(300.0)), Some(h.unwrap_or(150.0)), None),
             _ => (
                 Some(w.unwrap_or(300.0)),
                 Some(h.unwrap_or(150.0)),
@@ -3893,7 +3923,17 @@ impl<'a> Lay<'a> {
                 }
             }
             "iframe" => {
-                if let Some(sub) = self.frames.and_then(|f| f.get(&node)) {
+                if let Some(live) = self.frames.and_then(|f| f.get(&node)?.live) {
+                    if content.w >= 1.0 && content.h >= 1.0 {
+                        self.push(DisplayItem::Frame {
+                            rect: content,
+                            radii,
+                            id: node.0,
+                            opaque: live.opaque,
+                            alpha: 1.0,
+                        });
+                    }
+                } else if let Some(sub) = self.frames.and_then(|f| f.get(&node)) {
                     let mark = self.mark();
                     let ctx = rush_style::StyleContext {
                         viewport_w: content.w,

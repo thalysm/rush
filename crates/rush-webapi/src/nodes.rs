@@ -911,6 +911,18 @@ fn options_of(id: u64) -> u64 {
     with(|s| list_id(s, NodeId(id as u32), List::Options, ""))
 }
 
+/// `window[i]`: a janela do quadro de número `i`, na ordem do documento.
+fn window_frame(rt: &mut Runtime, i: usize) -> Option<Value> {
+    let n = with(|s| {
+        let doc = &s.doc;
+        doc.descendants(NodeId::ROOT)
+            .filter(|n| doc.is_tag(*n, "iframe"))
+            .nth(i)
+    })?;
+    let v = wrap(rt, n);
+    rt.get(v, "contentWindow").ok().filter(|w| w.is_object())
+}
+
 /// Elemento de nome `name` visível na janela (HTML § 7.2.2.3) ou no
 /// documento (§ 3.1.7).
 fn named_item(rt: &mut Runtime, name: &str, window: bool) -> Option<Value> {
@@ -923,14 +935,16 @@ fn named_item(rt: &mut Runtime, name: &str, window: bool) -> Option<Value> {
                 .filter(|&n| tags.is_empty() || html_tag(s, n).is_some_and(|t| tags.contains(&t)))
         };
         let key = format!("{NAME_KEY}{name}");
-        let n = hit(s, &key, &[]).or_else(|| {
-            if window {
-                hit(s, name, &[])
-            } else {
-                hit(s, name, &["object", "img", "embed"])
-            }
-        })?;
-        Some((n, html_tag(s, n) == Some("iframe")))
+        // Pelo `name`, um `<iframe>` é a janela dele; pelo `id`, o elemento.
+        if let Some(n) = hit(s, &key, &[]) {
+            return Some((n, html_tag(s, n) == Some("iframe")));
+        }
+        let n = if window {
+            hit(s, name, &[])
+        } else {
+            hit(s, name, &["object", "img", "embed"])
+        };
+        n.map(|n| (n, false))
     })?;
     let v = wrap(rt, n);
     if frame {
@@ -1759,24 +1773,24 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
             names: None,
         },
     );
-    for (tag, named) in [
-        (
-            TAG_WINDOW_NAMES,
-            (|rt: &mut Runtime, _: u64, name: &str| named_item(rt, name, true))
-                as fn(&mut Runtime, u64, &str) -> Option<Value>,
-        ),
-        (TAG_DOC_NAMES, |rt, _, name| named_item(rt, name, false)),
-    ] {
-        rt.set_exotic_ops(
-            tag,
-            E::ExoticOps {
-                len: |_, _| 0,
-                index: |_, _, _| None,
-                named: Some(named),
-                names: None,
-            },
-        );
-    }
+    rt.set_exotic_ops(
+        TAG_WINDOW_NAMES,
+        E::ExoticOps {
+            len: |_, _| 0,
+            index: |rt, _, i| window_frame(rt, i as usize),
+            named: Some(|rt, _, name| named_item(rt, name, true)),
+            names: None,
+        },
+    );
+    rt.set_exotic_ops(
+        TAG_DOC_NAMES,
+        E::ExoticOps {
+            len: |_, _| 0,
+            index: |_, _, _| None,
+            named: Some(|rt, _, name| named_item(rt, name, false)),
+            names: None,
+        },
+    );
     rt.set_exotic_ops(
         TAG_ATTRS,
         E::ExoticOps {

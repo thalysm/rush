@@ -40,6 +40,7 @@ mod devtools;
 mod dropin;
 mod fill;
 mod finder;
+mod frames;
 mod ime;
 mod panels;
 mod reading;
@@ -84,6 +85,8 @@ pub enum UserEvent {
     /// Resultado do seletor nativo de arquivos para `<input type="file">`.
     FilePicked {
         tab: TabId,
+        /// Processo do quadro que pediu (`None`: o da página).
+        host: Option<u64>,
         id: u32,
         files: Vec<rush_ipc::PickedFile>,
     },
@@ -211,6 +214,8 @@ pub struct TabContent {
     child_no: u32,
     /// Vídeos compostos pela janela (ver [`ShownVideo`]).
     videos: Vec<ShownVideo>,
+    /// Os `<iframe>` da página, cada um no processo dele.
+    frames: crate::frames::Frames,
     /// Ferramentas de desenvolvedor abertas nesta aba.
     devtools: Option<Box<devtools::Pane>>,
     /// A página é um artigo: o ícone do modo leitura aparece.
@@ -234,6 +239,7 @@ impl TabContent {
             opener: None,
             child_no: 0,
             videos: Vec::new(),
+            frames: Default::default(),
             devtools: None,
             article: false,
         }
@@ -721,6 +727,8 @@ impl App {
             }
             let Some(h) = c.host.as_mut() else { continue };
             let want = i == active && !hidden;
+            c.frames.set_scale(view.scale);
+            c.frames.set_visible(want);
             if want && !c.shown {
                 h.show(view, size);
                 c.shown = true;
@@ -783,13 +791,15 @@ impl App {
         }
         self.input_seq += 1;
         let seq = self.input_seq;
-        let sent = self
-            .tabs
-            .active()
-            .content
-            .as_ref()
-            .and_then(|c| c.host.as_ref())
-            .is_some_and(|h| h.send(&ToRenderer::Input { seq, event }));
+        // Com quadros, o teclado pode ser de um deles.
+        let sent = self.tabs.active_mut().content.as_mut().is_some_and(|c| {
+            let event = c.frames.route(seq, event);
+            let input = event.map(|event| ToRenderer::Input { seq, event });
+            c.host
+                .as_ref()
+                .zip(input)
+                .is_some_and(|(h, m)| h.send(&m))
+        });
         if sent && measure {
             self.inputs.push_back((seq, Instant::now()));
             if self.inputs.len() > 64 {
@@ -819,9 +829,9 @@ impl App {
         }
     }
 
-    /// `form`: corpo de um formulário, e o endereço e a origem de quem o
+    /// `post`: corpo de um formulário, com o endereço e a origem de quem o
     /// enviou.
-    fn navigate_with(&mut self, id: TabId, url: String, push: bool, form: Option<Form>) {
+    fn navigate_with(&mut self, id: TabId, url: String, push: bool, post: Option<Form>) {
         if self.is_active(id) {
             self.close_shot();
         }
@@ -875,8 +885,8 @@ impl App {
         let _ = std::thread::Builder::new()
             .name("rush-nav".into())
             .spawn(move || {
-                let result = match form {
-                    Some((post, from)) => host::fetch_form(&loader, &url, post, from),
+                let result = match post {
+                    Some((body, from)) => host::fetch_form(&loader, &url, body, from),
                     None => host::fetch_document_or_download(&loader, &url),
                 };
                 let _ = proxy.send_event(UserEvent::Fetched {
@@ -902,8 +912,10 @@ impl App {
         url: String,
         result: Result<host::NavFetch, String>,
     ) {
+        let mut headers = Vec::new();
         let result = match result {
             Ok(nav) => {
+                headers = nav.headers;
                 if let Some(att_name) = nav.attachment {
                     if let Some(tab) = self.tabs.get_mut(id) {
                         if tab.nav_seq == seq {
@@ -986,6 +998,7 @@ impl App {
             .as_ref()
             .map(|r| (r.status, r.content_type.clone(), r.body.len()))
             .ok();
+        self.reset_frames(id, result.as_ref().map_or(&url, |r| &r.url), &headers);
         let doc_err = result.as_ref().err().cloned();
         let doc_url = result
             .as_ref()
@@ -1245,6 +1258,7 @@ impl App {
                     self.close_shot();
                 }
                 self.record_page_crash(id, &reason);
+                self.reset_frames(id, "", &[]);
                 #[cfg(windows)]
                 crate::overlay::unregister_host(hid);
                 self.shared.platform_ui.borrow_mut().host_gone(hid);
@@ -1269,7 +1283,9 @@ impl App {
             HostEvent::Msg(m) => self.on_message(id, active, m),
             HostEvent::Form { url, post, from } => self.on_form(id, url, post, from),
             HostEvent::Fill { origin, event } => self.on_fill(id, hid, origin, event),
-            HostEvent::Audio(on) => self.on_tab_audio(id, on),
+            HostEvent::Audio => self.on_frame_audio(id),
+            HostEvent::Frame(from, ev) => self.on_frame_event(id, active, from, *ev),
+            HostEvent::FrameDoc(d) => self.on_frame_doc(id, active, *d),
             HostEvent::Hung(on) => self.on_hung(id, on),
             HostEvent::VideoFrame { media, image } => {
                 if self.shot_hold_frame(hid, media, &image) {
@@ -1411,6 +1427,9 @@ impl App {
                     tab.title = tab_title(&title, tab.url());
                     tab.title.clone()
                 };
+                if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
+                    c.frames.root_committed();
+                }
                 self.record_history(&url, &resolved_title);
                 self.on_committed_extra(id, &url);
                 self.cfg.mark_session();
@@ -1448,7 +1467,9 @@ impl App {
                 self.update_title();
                 self.redraw();
             }
+            ToBrowser::Frames(m) => self.on_frames(id, active, m),
             ToBrowser::Url(u) => {
+                self.frames_root_url(id, &u);
                 if let Some(h) = self.host_of_tab(id) {
                     crate::platform::set_url(h.id, &u);
                 }
@@ -1464,6 +1485,7 @@ impl App {
                 }
             }
             ToBrowser::HistoryPush(u) => {
+                self.frames_root_url(id, &u);
                 if let Some(h) = self.host_of_tab(id) {
                     crate::platform::set_url(h.id, &u);
                 }
@@ -1572,50 +1594,7 @@ impl App {
                 id: pick_id,
                 accept,
                 multiple,
-            } => {
-                let proxy = self.proxy.clone();
-                let _ = std::thread::Builder::new()
-                    .name("rush-file-picker".into())
-                    .spawn(move || {
-                        let paths = rush_sys::open_file_dialog(&accept, multiple);
-                        let mut files = Vec::new();
-                        for path in paths.into_iter().take(rush_ipc::MAX_PICKED_FILES) {
-                            let Ok(meta) = std::fs::metadata(&path) else {
-                                continue;
-                            };
-                            if meta.len() as usize > rush_ipc::MAX_PICKED_FILE_BYTES {
-                                continue;
-                            }
-                            let Ok(bytes) = std::fs::read(&path) else {
-                                continue;
-                            };
-                            if bytes.len() > rush_ipc::MAX_PICKED_FILE_BYTES {
-                                continue;
-                            }
-                            let name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "file".into());
-                            let mime = guess_picked_mime(&path).to_string();
-                            let last_modified = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map_or(0, |d| d.as_millis() as u64);
-                            files.push(rush_ipc::PickedFile {
-                                name,
-                                mime,
-                                bytes,
-                                last_modified,
-                            });
-                        }
-                        let _ = proxy.send_event(UserEvent::FilePicked {
-                            tab: id,
-                            id: pick_id,
-                            files,
-                        });
-                    });
-            }
+            } => self.pick_files(id, None, pick_id, accept, multiple),
             ToBrowser::PostMessage {
                 target_origin,
                 data,
@@ -2245,14 +2224,18 @@ impl App {
                 let id = self.ctx_seq;
                 let px = (x - card.x) / zoom;
                 let py = (y - card.y) / zoom;
-                if let Some(h) = self
+                if let Some(c) = self
                     .tabs
                     .active_mut()
                     .content
                     .as_mut()
-                    .and_then(|c| c.host.as_mut())
                 {
-                    h.send(&ToRenderer::ContextQuery { id, x: px, y: py });
+                    // Sobre um quadro, quem sabe do link e da seleção é ele.
+                    if let Some((h, x, y)) = c.frames.context_target(px, py) {
+                        h.send(&ToRenderer::ContextQuery { id, x, y });
+                    } else if let Some(h) = &c.host {
+                        h.send(&ToRenderer::ContextQuery { id, x: px, y: py });
+                    }
                 }
             }
             return;
@@ -2559,6 +2542,7 @@ impl App {
         if damage.is_some() && self.overlay_over_card() {
             self.full = true;
         }
+        self.prepare_frames();
         let mut px = std::mem::take(&mut self.frame);
         let out = if self.full {
             self.full = false;
@@ -2693,6 +2677,7 @@ impl App {
                 phys.x as i32,
                 phys.y as i32,
             );
+            self.compose_frames(px, clip, phys);
             self.compose_videos(px, clip, phys);
         } else if region.is_some() {
             Canvas::new(px, fw, fh).fill_rect(clip.intersect(&phys), Color::WHITE);
@@ -3067,7 +3052,8 @@ impl App {
                 .as_ref()
                 .and_then(Host::memory)
                 .map_or(String::new(), |m| {
-                    format!(" · página {:.0} MB", m.private as f64 / 1048576.0)
+                    let frames = c.frames.memory().1;
+                    format!(" · página {:.0} MB", (m.private + frames) as f64 / 1048576.0)
                 });
             let info = format!(
                 "{} nós · layout {:.0} ms · quadro {:.1} ms · entrada {:.0} ms{mem}",
@@ -3241,13 +3227,17 @@ impl App {
                 }
                 self.bring_to_front();
             }
-            UserEvent::FilePicked { tab, id, files } => {
-                if let Some(h) = self
-                    .tabs
-                    .get_mut(tab)
-                    .and_then(|t| t.content.as_ref())
-                    .and_then(|c| c.host.as_ref())
-                {
+            UserEvent::FilePicked {
+                tab,
+                host,
+                id,
+                files,
+            } => {
+                let content = self.tabs.get(tab).and_then(|t| t.content.as_ref());
+                if let Some(h) = content.and_then(|c| match host {
+                    Some(hid) => c.frames.host(hid),
+                    None => c.host.as_ref(),
+                }) {
                     h.send(&ToRenderer::FilePicked { id, files });
                 }
             }
@@ -3956,6 +3946,7 @@ mod tests {
                 child_no: 0,
                 videos: Vec::new(),
                 devtools: None,
+                frames: Default::default(),
             });
         }
         let t = tabs.get_mut(id).unwrap();

@@ -77,8 +77,14 @@ pub enum HostEvent {
     /// Parou de responder (`true`), ou voltou. Só para quem pediu com
     /// [`Host::ask_when_hung`]; os outros são encerrados sozinhos.
     Hung(bool),
-    /// A página começou (`true`) ou parou de tocar som (ícone na aba).
-    Audio(bool),
+    /// A página começou ou parou de tocar som (ícone na aba): ver
+    /// [`Host::audio`].
+    Audio,
+    /// De um quadro da página (`<iframe>`), que tem processo próprio: o id
+    /// do processo dele. Chega em nome do processo da aba.
+    Frame(u64, Box<HostEvent>),
+    /// Terminou a busca do documento de um quadro da página.
+    FrameDoc(Box<crate::frames::Fetched>),
     /// Formulário enviado por `POST`: endereço, corpo e de onde veio
     /// (endereço e origem da trava, nunca da mensagem).
     Form {
@@ -93,6 +99,32 @@ pub enum HostEvent {
     },
 }
 
+/// O que o navegador impõe a um processo que mostra um `<iframe>`.
+#[derive(Clone, Debug, Default)]
+pub struct FrameLock {
+    /// Origem do documento; `None`: opaca (`sandbox` sem
+    /// `allow-same-origin`, `data:`), sem cookies nem armazenamento.
+    pub origin: Option<String>,
+    /// O documento de fora que decide o contexto (endereço dele): o topo da
+    /// página ou, se o topo é do mesmo site do quadro, o ancestral de outro
+    /// site que houver no caminho.
+    pub context: String,
+}
+
+impl FrameLock {
+    /// Chave do armazenamento: num contexto de terceiros, separada por site
+    /// de fora (o mesmo anúncio em dois sites não se reconhece).
+    pub fn storage_key(&self) -> Option<String> {
+        let origin = self.origin.as_ref()?;
+        let outer = site_of(&self.context);
+        Some(if site_of(origin) == outer {
+            origin.clone()
+        } else {
+            format!("{origin}^{outer}")
+        })
+    }
+}
+
 pub type Sink = Arc<dyn Fn(u64, HostEvent) + Send + Sync>;
 
 struct Shared {
@@ -100,6 +132,8 @@ struct Shared {
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     /// URL do documento entregue ao renderer (trava de origem).
     lock: Mutex<Option<String>>,
+    /// Regras de quadro, se o processo mostra um `<iframe>`.
+    frame: Mutex<Option<FrameLock>>,
     hello: AtomicBool,
     /// Batimento pendente: número e hora do envio.
     ping: Mutex<Option<(u64, Instant)>>,
@@ -127,6 +161,26 @@ struct Shared {
 }
 
 impl Shared {
+    fn frame(&self) -> Option<FrameLock> {
+        self.frame.lock().ok()?.clone()
+    }
+
+    /// O processo mostra um `<iframe>`? (Na dúvida, sim: ele pode menos.)
+    fn in_frame(&self) -> bool {
+        self.frame.lock().map_or(true, |f| f.is_some())
+    }
+
+    /// Chave de armazenamento do documento `url` (`None`: sem acesso).
+    fn storage_key(&self, url: &str) -> Option<String> {
+        if !cookie_allowed(self, url) {
+            return None;
+        }
+        match self.frame() {
+            Some(f) => f.storage_key(),
+            None => origin_of(url),
+        }
+    }
+
     fn send(&self, m: &ToRenderer) -> bool {
         if self.dead.load(Ordering::Relaxed) {
             return false;
@@ -268,6 +322,7 @@ impl Host {
             id,
             writer: Mutex::new(Some(to_child)),
             lock: Mutex::new(None),
+            frame: Mutex::new(None),
             hello: AtomicBool::new(false),
             ping: Mutex::new(None),
             last_ping: Mutex::new(Instant::now()),
@@ -412,13 +467,24 @@ impl Host {
             }
         }
         self.site = site_of(&final_url);
-        let storage_entries = origin_of(&final_url)
-            .map(|orig| crate::storage::shared_storage().load_origin(&orig))
+        let frame = self.shared.frame();
+        let key = match &frame {
+            Some(f) => f.storage_key(),
+            None => origin_of(&final_url),
+        };
+        let storage_entries = key
+            .as_deref()
+            .map(|k| crate::storage::shared_storage().load_origin(k))
             .unwrap_or_default();
         // Serviços de plataforma: o documento novo, a origem travada e o
         // Service Worker que o controla (lido de forma síncrona pela página).
-        let controller = crate::sw::controller_for(&final_url);
-        platform::attach(self.id, &final_url, self.sender(), controller, false);
+        // Quadros não são controlados por Service Worker.
+        let controller = match &frame {
+            Some(_) => None,
+            None => crate::sw::controller_for(&final_url),
+        };
+        let place = frame.map(|f| (f.origin.unwrap_or_else(|| "null".into()), key));
+        platform::attach(self.id, &final_url, self.sender(), controller, false, place);
         self.send(&ToRenderer::PlatformEvent {
             name: "sw.init".into(),
             data: controller.map_or(rush_ipc::PVal::Null, crate::sw::controller_info),
@@ -436,6 +502,13 @@ impl Host {
             entries: storage_entries,
         });
         self.send(&ToRenderer::Commit(commit));
+    }
+
+    /// Este processo passa a mostrar um `<iframe>` (antes do `commit`).
+    pub fn set_frame(&self, lock: FrameLock) {
+        if let Ok(mut f) = self.shared.frame.lock() {
+            *f = Some(lock);
+        }
     }
 
     /// Origem do documento, se ele ainda é o da navegação `nav`.
@@ -545,8 +618,28 @@ impl Host {
         self.size = (0, 0);
     }
 
+    /// Visível mas sem nada a desenhar (um quadro fora da tela ou sem
+    /// caixa): roda com o tamanho `view`, sem superfície.
+    pub fn park(&mut self, view: Viewport) {
+        if self.surface.is_none() && self.size == (0, 0) && self.view == view {
+            return;
+        }
+        self.view = view;
+        self.size = (0, 0);
+        self.surface = None;
+        self.send(&ToRenderer::Resize {
+            view,
+            surface: None,
+        });
+    }
+
     pub fn show(&mut self, view: Viewport, size: (u32, u32)) {
         self.resize(view, size);
+        self.appear();
+    }
+
+    /// À vista, com ou sem superfície.
+    pub fn appear(&self) {
         platform::set_visible(self.id, true);
         self.send(&ToRenderer::Visibility(true));
     }
@@ -725,30 +818,36 @@ fn spawn_reader(
                         }
                     }
                     ToBrowser::GetCookie { id, url } => {
-                        let value = cookie_allowed(&shared, &url)
-                            .then(|| loader.document_cookie(&url))
-                            .flatten();
+                        let value = if !cookie_allowed(&shared, &url) {
+                            None
+                        } else if let Some(f) = shared.frame() {
+                            Some(loader.net.script_cookies(&url, Some(&f.context)))
+                        } else {
+                            loader.document_cookie(&url)
+                        };
                         shared.send(&ToRenderer::CookieValue { id, value });
                     }
                     ToBrowser::SetCookie { url, cookie } => {
-                        if cookie_allowed(&shared, &url) {
+                        if !cookie_allowed(&shared, &url) {
+                            // Origem de outro documento.
+                        } else if let Some(f) = shared.frame() {
+                            loader
+                                .net
+                                .set_script_cookie(&url, Some(&f.context), &cookie);
+                        } else {
                             loader.set_document_cookie(&url, &cookie);
                         }
                     }
                     ToBrowser::GetStorage { id, url } => {
-                        let entries = if cookie_allowed(&shared, &url) {
-                            let origin = origin_of(&url).unwrap_or_default();
-                            crate::storage::shared_storage().load_origin(&origin)
-                        } else {
-                            Vec::new()
-                        };
+                        let entries = shared
+                            .storage_key(&url)
+                            .map(|k| crate::storage::shared_storage().load_origin(&k))
+                            .unwrap_or_default();
                         shared.send(&ToRenderer::StorageData { id, entries });
                     }
                     ToBrowser::SetStorage { url, entries } => {
-                        if cookie_allowed(&shared, &url) {
-                            if let Some(origin) = origin_of(&url) {
-                                crate::storage::shared_storage().save_origin(&origin, entries);
-                            }
+                        if let Some(k) = shared.storage_key(&url) {
+                            crate::storage::shared_storage().save_origin(&k, entries);
                         }
                     }
                     ToBrowser::Committed { .. } => {
@@ -824,8 +923,8 @@ fn spawn_reader(
                             m => {
                                 if let ToRenderer::MediaState(st) = &m {
                                     let on = !st.paused && !st.ended && !st.error;
-                                    if let Some(a) = sh.audio.update(st.id, on) {
-                                        (sh.sink)(sh.id, HostEvent::Audio(a));
+                                    if sh.audio.update(st.id, on).is_some() {
+                                        (sh.sink)(sh.id, HostEvent::Audio);
                                     }
                                 }
                                 sh.send(&m);
@@ -835,19 +934,23 @@ fn spawn_reader(
                         if refuse {
                             media.handle_command(id, rush_ipc::MediaCommandKind::Pause, &l, &send);
                         }
-                        if dispose {
-                            if let Some(a) = shared.audio.update(id, false) {
-                                (shared.sink)(shared.id, HostEvent::Audio(a));
-                            }
+                        if dispose && shared.audio.update(id, false).is_some() {
+                            (shared.sink)(shared.id, HostEvent::Audio);
                         }
                     }
-                    ToBrowser::NavigatePost { post, .. } if !form_type(&post.content_type) => {
+                    ToBrowser::NavigatePost { post, .. }
+                    | ToBrowser::Frames(rush_ipc::frames::FrameOut::Navigate {
+                        post: Some(post),
+                        ..
+                    }) if !form_type(&post.content_type) => {
                         shared.hostile("formulário com tipo que formulário não manda");
                         break;
                     }
                     ToBrowser::NavigatePost { url, post } => {
+                        // Um quadro navega por `FrameOut`, que confere o que
+                        // ele pode.
                         let at = shared.lock.lock().ok().and_then(|l| l.clone());
-                        if let Some(at) = at {
+                        if let Some(at) = at.filter(|_| !shared.in_frame()) {
                             let origin = origin_of(&at);
                             (shared.sink)(
                                 shared.id,
@@ -867,7 +970,8 @@ fn spawn_reader(
                     // Canal das páginas internas: só de um processo travado
                     // numa delas (about:settings e afins).
                     ToBrowser::Privileged(_)
-                        if !crate::privileged::allowed(
+                        if shared.in_frame()
+                            || !crate::privileged::allowed(
                             shared.lock.lock().ok().and_then(|l| l.clone()).as_deref(),
                         ) =>
                     {
@@ -921,6 +1025,9 @@ fn is_data_call(shared: &Shared, text: &str) -> bool {
 }
 
 fn cookie_allowed(shared: &Shared, url: &str) -> bool {
+    if shared.frame().is_some_and(|f| f.origin.is_none()) {
+        return false;
+    }
     let lock = shared.lock.lock().ok().and_then(|l| l.clone());
     match (lock.as_deref().and_then(origin_of), origin_of(url)) {
         (Some(a), Some(b)) => a == b,
@@ -931,7 +1038,13 @@ fn cookie_allowed(shared: &Shared, url: &str) -> bool {
 /// A origem que vale para um aviso de preenchimento: a da trava, e só se
 /// quem fala é o documento atual. O aviso de um documento que já saiu não
 /// vai parar na conta do seguinte.
+///
+/// Um `<iframe>` não participa: a pessoa vê o endereço da página de fora, não
+/// o do quadro, e não teria como saber a quem entrega a senha.
 fn fill_origin(shared: &Shared, nav: u64) -> Option<String> {
+    if shared.in_frame() {
+        return None;
+    }
     let lock = shared.lock.lock().ok()?;
     if shared.nav.load(Ordering::SeqCst) != nav {
         return None;
@@ -968,6 +1081,22 @@ pub fn police(lock: Option<&str>, mut req: Request) -> Result<Request, String> {
         req.referrer = Some(lock.to_string());
     }
     req.origin = origin;
+    Ok(req)
+}
+
+/// [`police`] num processo de `<iframe>`: a origem é a que o navegador deu
+/// (talvez opaca) e o pedido leva o contexto de fora.
+fn police_frame(lock: Option<&str>, frame: &FrameLock, req: Request) -> Result<Request, String> {
+    let lock = lock.ok_or("nenhum documento neste processo")?;
+    if !req.url.starts_with("http:") && !req.url.starts_with("https:") {
+        return Err("esquema recusado para um quadro".into());
+    }
+    let mut req = police(Some(lock), req)?;
+    req.origin = Some(frame.origin.clone().unwrap_or_else(|| "null".into()));
+    if !lock.starts_with("http") {
+        req.referrer = None;
+    }
+    req.top_site = Some(frame.context.clone());
     Ok(req)
 }
 
@@ -1156,6 +1285,7 @@ fn open_ws(
         });
         return;
     }
+    let frame = shared.frame();
     if let Err(e) =
         crate::adblock::check(shared.id, Some(&lock), &url, rush_filter::Kind::Websocket)
     {
@@ -1168,7 +1298,11 @@ fn open_ws(
     let req = SocketRequest {
         url,
         protocols,
-        origin: origin_of(&lock),
+        origin: match &frame {
+            Some(f) => Some(f.origin.clone().unwrap_or_else(|| "null".into())),
+            None => origin_of(&lock),
+        },
+        top_site: frame.map(|f| f.context),
     };
     let s = shared.clone();
     let cb = Box::new(move |ev: SocketEvent| {
@@ -1263,23 +1397,27 @@ fn net_worker() {
             continue;
         }
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
-        let req = police(lock.as_deref(), convert::request_from_ipc(job.req))
-            .and_then(crate::policy::content_filter)
-            .and_then(|r| {
-                crate::adblock::check_request(shared.id, lock.as_deref(), r).map_err(|(r, e)| {
-                    // Aparece na aba Rede das ferramentas, como bloqueado.
-                    let id = shared.netlog.begin(&r, lock.as_deref());
-                    shared.netlog.finish(id, Some(&e));
-                    e
-                })
+        let req = convert::request_from_ipc(job.req);
+        let req = match shared.frame() {
+            Some(f) => police_frame(lock.as_deref(), &f, req),
+            None => police(lock.as_deref(), req),
+        }
+        .and_then(crate::policy::content_filter)
+        .and_then(|r| {
+            crate::adblock::check_request(shared.id, lock.as_deref(), r).map_err(|(r, e)| {
+                // Aparece na aba Rede das ferramentas, como bloqueado.
+                let id = shared.netlog.begin(&r, lock.as_deref());
+                shared.netlog.finish(id, Some(&e));
+                e
             })
-            .map(|mut r| {
-                // "Desativar cache" das ferramentas de desenvolvedor.
-                if shared.netlog.no_cache.load(Ordering::Relaxed) {
-                    r.cache = rush_engine::CacheMode::NoStore;
-                }
-                r
-            });
+        })
+        .map(|mut r| {
+            // "Desativar cache" das ferramentas de desenvolvedor.
+            if shared.netlog.no_cache.load(Ordering::Relaxed) {
+                r.cache = rush_engine::CacheMode::NoStore;
+            }
+            r
+        });
         let log = match &req {
             Ok(r) => shared.netlog.begin(r, lock.as_deref()),
             Err(_) => 0,
@@ -1364,7 +1502,9 @@ fn net_worker() {
             Ok(convert::response_to_ipc(res))
         });
         if log != 0 {
-            shared.netlog.finish(log, result.as_ref().err().map(String::as_str));
+            shared
+                .netlog
+                .finish(log, result.as_ref().err().map(String::as_str));
         }
         shared.send(&ToRenderer::FetchDone {
             id: job.id,
@@ -1496,6 +1636,8 @@ pub struct NavFetch {
     /// tipo que o navegador não mostra): `Some(nome sugerido)`. O download
     /// já segue no gerenciador, pela mesma conexão.
     pub attachment: Option<Option<String>>,
+    /// Cabeçalhos da resposta (nomes em minúsculas).
+    pub headers: Vec<(String, String)>,
 }
 
 /// Extrai `Some(Some(nome))` ou `Some(None)` quando `Content-Disposition` é `attachment`.
@@ -1532,6 +1674,7 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
         return fetch_document(loader, target).map(|r| NavFetch {
             resource: crate::view_source::page(&r),
             attachment: None,
+            headers: Vec::new(),
         });
     }
     if url.starts_with("http://") || url.starts_with("https://") {
@@ -1539,29 +1682,31 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
             mode: RequestMode::Navigate,
             ..Request::get(url)
         };
-        return fetch_navigation(loader, &req);
+        return fetch_navigation(loader, &req, true, true);
     }
     fetch_document(loader, url).map(|resource| NavFetch {
         resource,
         attachment: None,
+        headers: Vec::new(),
     })
 }
 
 /// Um formulário enviado por `POST` pela aba. `from`: endereço e origem de
-/// quem enviou, pela trava do navegador.
+/// quem enviou.
 pub fn fetch_form(
     loader: &AppLoader,
     url: &str,
     post: rush_ipc::PostBody,
     from: (String, Option<String>),
 ) -> Result<NavFetch, String> {
-    let mut req = Request::new("POST", url);
+    let mut req = Request::get(url);
+    req.method = "POST".into();
     req.mode = RequestMode::Navigate;
     req.headers.push(("content-type".into(), post.content_type));
     req.body = Some(post.body);
     req.origin = Some(from.1.unwrap_or_else(|| "null".into()));
     req.referrer = from.0.starts_with("http").then_some(from.0);
-    fetch_navigation(loader, &req)
+    fetch_navigation(loader, &req, false, true)
 }
 
 /// Os tipos que um formulário manda. Outro qualquer (JSON, por exemplo)
@@ -1574,13 +1719,26 @@ fn form_type(t: &str) -> bool {
             || t.starts_with("multipart/form-data; boundary="))
 }
 
-/// O pedido de uma navegação `http(s)`.
-fn fetch_navigation(loader: &AppLoader, req: &Request) -> Result<NavFetch, String> {
-    let mut sink = NavSink::default();
+/// O pedido de uma navegação `http(s)`: o endereço de uma aba, um formulário
+/// enviado por `POST` ou o documento de um `<iframe>`. `workers`: um Service
+/// Worker do site pode responder.
+///
+/// `downloads`: um anexo pode virar download (`sandbox` sem
+/// `allow-downloads` não deixa).
+pub fn fetch_navigation(
+    loader: &AppLoader,
+    req: &Request,
+    workers: bool,
+    downloads: bool,
+) -> Result<NavFetch, String> {
+    let mut sink = NavSink {
+        no_downloads: !downloads,
+        ..NavSink::default()
+    };
     // Service Worker ativo para a URL responde primeiro (quebrado ou
     // lento, a navegação segue pela rede); a resposta passa pelo mesmo
     // sink, então anexos viram download nos dois caminhos.
-    let hit = (req.method == "GET")
+    let hit = (workers && req.method == "GET")
         .then(|| crate::sw::intercept_navigation(&req.url))
         .flatten();
     let r = match hit {
@@ -1606,6 +1764,7 @@ fn fetch_navigation(loader: &AppLoader, req: &Request) -> Result<NavFetch, Strin
                 body: Vec::new(),
             },
             attachment: Some(sink.name),
+            headers: Vec::new(),
         });
     }
     if let Some(dl) = sink.download.take() {
@@ -1620,6 +1779,7 @@ fn fetch_navigation(loader: &AppLoader, req: &Request) -> Result<NavFetch, Strin
                 body: Vec::new(),
             },
             attachment: Some(sink.name),
+            headers: Vec::new(),
         });
     }
     r?;
@@ -1633,6 +1793,7 @@ fn fetch_navigation(loader: &AppLoader, req: &Request) -> Result<NavFetch, Strin
             body: sink.body,
         },
         attachment: None,
+        headers: head.headers,
     })
 }
 
@@ -1647,6 +1808,7 @@ struct NavSink {
     name: Option<String>,
     /// O usuário desistiu no "salvar como": nada a mostrar nem baixar.
     canceled: bool,
+    no_downloads: bool,
 }
 
 impl BodySink for NavSink {
@@ -1660,6 +1822,11 @@ impl BodySink for NavSink {
         let renderable =
             crate::downloads::renderable_mime(&resp.header("content-type").unwrap_or_default());
         if ok && (attachment.is_some() || !renderable) {
+            if self.no_downloads {
+                self.canceled = true;
+                self.head = Some(head);
+                return false;
+            }
             let name = attachment.flatten();
             self.download = crate::downloads::begin_from_response(resp, name.as_deref(), None);
             self.canceled = self.download.is_none();
@@ -1778,6 +1945,7 @@ mod tests {
                 child: None,
                 nav_gen: AtomicU64::new(0),
                 nav: AtomicU64::new(nav),
+                frame: Mutex::new(None),
                 in_flight: AtomicUsize::new(0),
                 streams: Mutex::new(HashMap::new()),
                 sockets: Mutex::new(HashMap::new()),
@@ -1851,6 +2019,52 @@ mod tests {
                 matches!(r.next(), HostEvent::Msg(ToBrowser::Reload)),
                 "{lock}"
             );
+        }
+    }
+
+    /// O processo de um `<iframe>` não alcança o cofre nem finge ser a
+    /// página de cima ao enviar um formulário.
+    #[test]
+    fn a_frame_has_no_fill_and_no_top_form() {
+        let mut r = Hostile::at("https://banco.test/entrar", 3);
+        *r.shared.frame.lock().unwrap() = Some(FrameLock {
+            origin: Some("https://banco.test".into()),
+            context: "https://golpe.test/".into(),
+        });
+        r.say(&submitted(3, "ana"));
+        r.say(&ToBrowser::NavigatePost {
+            url: "https://banco.test/".into(),
+            post: rush_ipc::PostBody {
+                content_type: "text/plain".into(),
+                body: Vec::new(),
+            },
+        });
+        r.say(&ToBrowser::Reload);
+        assert!(matches!(r.next(), HostEvent::Msg(ToBrowser::Reload)));
+        assert_eq!(fill_origin(&r.shared, 3), None);
+        // Um corpo que formulário não manda (passaria por cima do CORS).
+        r.say(&ToBrowser::Frames(rush_ipc::frames::FrameOut::Navigate {
+            to: rush_ipc::frames::FrameRef::Id(1),
+            url: "https://api.test/".into(),
+            replace: false,
+            post: Some(rush_ipc::PostBody {
+                content_type: "application/json".into(),
+                body: b"{}".to_vec(),
+            }),
+            gesture: false,
+        }));
+        assert!(matches!(r.next(), HostEvent::Gone(_)));
+    }
+
+    #[test]
+    fn a_frame_never_reaches_the_privileged_channel() {
+        let ask = "{\"op\":\"call\",\"id\":1,\"method\":\"history.list\",\"args\":{}}";
+        // Nem que o documento do quadro fosse uma página interna.
+        for lock in ["https://golpe.test/", "about:history", "about:passwords"] {
+            let mut r = Hostile::at(lock, 1);
+            *r.shared.frame.lock().unwrap() = Some(FrameLock::default());
+            r.say(&ToBrowser::Privileged(ask.into()));
+            assert!(matches!(r.next(), HostEvent::Gone(_)), "{lock}");
         }
     }
 

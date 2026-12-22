@@ -20,6 +20,8 @@ pub enum Destination {
     /// `fetch()`/XHR (destino vazio no padrão).
     Fetch,
     Other,
+    /// Documento de um `<iframe>` (navegação aninhada).
+    Iframe,
 }
 
 impl Destination {
@@ -29,7 +31,7 @@ impl Destination {
     pub fn priority(self) -> u8 {
         match self {
             Destination::Document => 5,
-            Destination::Style | Destination::Script => 4,
+            Destination::Style | Destination::Script | Destination::Iframe => 4,
             Destination::Font => 3,
             Destination::Fetch => 2,
             Destination::Other => 1,
@@ -41,6 +43,7 @@ impl Destination {
     pub fn as_str(self) -> &'static str {
         match self {
             Destination::Document => "document",
+            Destination::Iframe => "iframe",
             Destination::Style => "style",
             Destination::Script => "script",
             Destination::Font => "font",
@@ -137,6 +140,10 @@ pub struct Request {
     /// (CORS, credenciais), o contexto `SameSite` dos cookies e a partição do
     /// cache. `None`: pedido do próprio navegador.
     pub origin: Option<String>,
+    /// Documento de nível superior (a URL ou a origem dele) quando quem pede
+    /// é um `<iframe>`: um pedido só é "do mesmo site" se o topo também for,
+    /// e o cache é repartido por ele. `None`: quem pede é o próprio topo.
+    pub top_site: Option<String>,
     pub destination: Destination,
 }
 
@@ -309,6 +316,8 @@ pub struct SocketRequest {
     pub protocols: Vec<String>,
     /// Origem do documento (`Origin`); também decide os cookies.
     pub origin: Option<String>,
+    /// Topo da página, quando quem pede é um quadro ([`Request::top_site`]).
+    pub top_site: Option<String>,
 }
 
 /// Evento de um WebSocket (entregue de outra thread).

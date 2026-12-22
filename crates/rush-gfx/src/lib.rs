@@ -1192,6 +1192,18 @@ pub enum DisplayItem {
         radii: Radii,
         shadow: Shadow,
     },
+    /// Caixa de um `<iframe>` vivo (outro processo): a página pinta um
+    /// buraco e quem compõe a janela põe ali o quadro `id` (o nó do
+    /// elemento). `opaque`: o documento de dentro tem fundo opaco, então o
+    /// que está atrás dele não aparece; senão a página segue pintada ali e o
+    /// quadro vai por cima.
+    Frame {
+        rect: Rect,
+        radii: Radii,
+        id: u32,
+        opaque: bool,
+        alpha: f32,
+    },
     /// Abre um grupo: os itens até o `PopLayer` correspondente são
     /// desenhados à parte e compostos conforme a [`Layer`]. Dentro do grupo
     /// o recorte começa vazio.
@@ -1206,6 +1218,7 @@ impl DisplayItem {
             | DisplayItem::RoundRect { rect, .. }
             | DisplayItem::RoundBorder { rect, .. }
             | DisplayItem::BoxShadow { rect, .. }
+            | DisplayItem::Frame { rect, .. }
             | DisplayItem::Border { rect, .. } => *rect = rect.translate(dx, dy),
             DisplayItem::PushLayer(l) => l.translate(dx, dy),
             DisplayItem::PopLayer => {}
@@ -1233,7 +1246,9 @@ impl DisplayItem {
             | DisplayItem::RoundBorder { color, .. }
             | DisplayItem::Text { color, .. } => *color = color.fade(k),
             DisplayItem::Border { colors, .. } => *colors = colors.map(|c| c.fade(k)),
-            DisplayItem::Gradient { alpha, .. } | DisplayItem::Image { alpha, .. } => *alpha *= k,
+            DisplayItem::Gradient { alpha, .. }
+            | DisplayItem::Image { alpha, .. }
+            | DisplayItem::Frame { alpha, .. } => *alpha *= k,
             DisplayItem::BoxShadow { shadow, .. } => shadow.color = shadow.color.fade(k),
             DisplayItem::PushLayer(l) => l.opacity *= k,
             DisplayItem::Clip(_) | DisplayItem::PopLayer => {}
@@ -1247,6 +1262,7 @@ impl DisplayItem {
             DisplayItem::Rect { rect, .. }
             | DisplayItem::RoundRect { rect, .. }
             | DisplayItem::RoundBorder { rect, .. }
+            | DisplayItem::Frame { rect, .. }
             | DisplayItem::Border { rect, .. } => *rect,
             DisplayItem::Image { rect, clip, .. } | DisplayItem::Gradient { rect, clip, .. } => {
                 rect.intersect(clip)

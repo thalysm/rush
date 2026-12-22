@@ -1943,3 +1943,39 @@ fn stretching_only_the_box_matches_a_full_relayout() {
     // Um filho com altura em `%` também força.
     assert_eq!(grown(""), grown(" section b{min-height:0%}"));
 }
+
+/// Células de uma linha têm a mesma altura, e o conteúdo fica no lugar do
+/// `vertical-align`; células sem linha formam uma anônima.
+#[test]
+fn table_cells_share_the_row_height_and_align_vertically() {
+    let texts = |html: &str| {
+        let css = ".t{display:table;height:100%} table{border-spacing:0} td{padding:0}\
+            .c{display:table-cell;vertical-align:middle}";
+        let t = lay(html, css, 600.0);
+        t.items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Text { x, baseline, .. } => Some((*x, *baseline)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let base = texts("<body style='margin:0'><div>a</div>")[0].1;
+    // Uma linha só numa tabela de altura definida (a caixa do reCAPTCHA).
+    let got = texts(
+        "<body style='margin:0'><div style='height:80px'><div class=t><div class=c>a</div> <div class=c>b</div></div></div>",
+    );
+    let lh = texts("<body style='margin:0'><div>a</div><div>b</div>");
+    let lh = lh[1].1 - lh[0].1;
+    assert_eq!(got[0].1, base + (80.0 - lh) / 2.0);
+    assert_eq!(got[1].1, got[0].1);
+    assert!(got[1].0 > got[0].0);
+    // `td` fica no meio; `valign` da linha ou da célula muda.
+    let got = texts(
+        "<body style='margin:0'><table>\
+         <tr><td><div style='height:100px'></div><td>m<td valign=top>t<td valign=bottom>b\
+         <tr valign=top><td><div style='height:50px'></div><td>x</table>",
+    );
+    let at: Vec<f32> = got.iter().map(|g| g.1 - base).collect();
+    assert_eq!(at, [(100.0 - lh) / 2.0, 0.0, 100.0 - lh, 100.0]);
+}
