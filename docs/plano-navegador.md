@@ -239,3 +239,48 @@ RUSH_PERF=1 target/release/rush.exe --shot https://atlastreino.com at.png 1280 8
 # perfil por segundo do renderer (JS, tick, raster, composição, dano)
 RUSH_PROFILE_RENDERER=1 target/release/rush.exe --shot https://atlastreino.com at.png 1280 800 --isolated --js --idle-ms 4000
 ```
+
+## Desempenho, rodada 2 — CPU com a página parada `[~] Em andamento`
+
+Meta: aba parada em primeiro plano perto do Chrome no tikritica.com (carrossel React a cada 7 s, `requestAnimationFrame`, animações CSS infinitas, Ken Burns) e no atlastreino.com (brilho radial de 1300×900 com opacidade animada sobre uma grade com `mask-image`, framer-motion).
+
+### O que o perfil mostrou e o que mudou
+- **Recálculos do documento inteiro por mudanças pequenas.** (1) `same_scope` comparava a base das variáveis pelo ponteiro, e a base é recriada a cada `Cascade`: todo recálculo parcial que passava pela raiz virava "mudou" e descia o documento inteiro (17 pedidos → 3714 nós, ~160 ms no tikritica). Agora a base é comparada pelo conteúdo. (2) **Conjuntos de invalidação** (`rush_style::Invalidation`, à moda do `RuleFeatureSet` do Blink): classe/id/atributo que só aparecem no sujeito recalculam só o nó; à esquerda de um combinador, a subárvore ou os irmãos seguintes; `:has()` fora do sujeito só refaz tudo quando os filhos de quem casa o composto mudam (antes, qualquer mudança de filhos). (3) O diário do `rush_dom::Document` não registra mudanças em subárvores destacadas (o React monta o slide seguinte fora do documento) e guarda os tokens de classe que mudaram.
+- **Layout síncrono de elemento em `display: none`**: `getBoundingClientRect` num slide escondido fazia um layout da página inteira (~200 ms). Agora devolve a caixa vazia sem layout; os outros reaproveitam estilos e o `LayoutCache`.
+- **Laço do renderer girando sem dormir**: quando o tick não mudava nada visível, `render` voltava antes de marcar o quadro no `FrameClock` e o relógio pedia o mesmo quadro de novo na hora (~9000 voltas/s no tikritica parado). O quadro passa a contar logo depois do tick. Também saiu o `yield_now` dos últimos 2 ms antes de cada quadro (o timer de 1 ms já está ligado).
+- **Recomposição do cartão inteiro com `fixed`/`sticky`**: só quando rolou.
+- **Pintura**: cache de bitmaps de 16 → 64 MiB (a troca de slide, com duas camadas de ~4,5 MiB num degrau acima da tela, expulsava tudo a cada quadro); camada viva com `blur()` animado guarda o conteúdo sem filtro e só refaz o filtro; camada parada com máscara/filtro (a grade do atlastreino) guarda o bitmap final.
+- **Elemento animado pelo JS** (framer-motion mudando `opacity`/`transform` no `style` a cada quadro) ganha camada viva na segunda mudança (um layout por elemento, no máximo 512); a varredura de imagens novas não roda por mudança de `style` sem `url(`.
+- **Saída do JS** não percorre mais o documento atrás de `<iframe srcdoc>` se nada mudou.
+- **Aba escondida**: sem `Live`, cada rodada de 1 s refazia cascata e layout do zero para dar geometria aos scripts; documento escondido não atualiza a renderização (como nos outros navegadores).
+- **`requestAnimationFrame` segue a taxa de quadros das configurações** (`desempenho`: 60/120/sem limite), não mais 60 Hz fixo.
+- Depuração nova: `RUSH_DEBUG_STYLE` (recálculos parciais grandes), `RUSH_DEBUG_GEOMETRY` (layouts síncronos), `RUSH_PAINT_TREE` (árvore das pinturas lentas).
+
+### Antes → depois
+Medidas com build release sem LTO, `1280×800`, `--isolated --js`. **Atenção**: na parte final da rodada a máquina ficou o tempo todo a 100% de CPU com outros agentes compilando (o `perf_baseline` de 5 execuções depois do merge deu primeiro quadro 3–5× maior que o normal e foi descartado). Os números abaixo vêm de execuções com a máquina livre, exceto onde marcado.
+
+| métrica | tikritica | atlastreino |
+|---|---|---|
+| CPU parada, 1º plano (mediana de 5, `perf_baseline`, antes) | 70,3% | 72,6% |
+| CPU parada, 1º plano, depois (execuções avulsas) | **35–48%** | 56%¹ (antes do merge: 56–89%, a página varia muito por execução) |
+| CPU parada, 1º plano, A/B intercalado com a máquina a 100% (base → novo) | inconclusivo² | **76,8 → 53,9%, 80,3 → 46,3%** |
+| CPU parada, 2º plano | 5,5% → **0,5%** | 1,2% → **0,8%** |
+| quadros por segundo parada (1º plano) | ~22 | ~20–50 |
+| tempo até assentar (ms, mediana de 5, antes da correção do laço) | 4904 → 4517 | 2609 → 2602 |
+| memória privada do renderer assentada (MB, mediana de 5) | 227 → 289 | 125 → 178 |
+| memória privada em 2º plano (MB) | 175 → 181 | 104 → 104 |
+
+¹ Sob carga. ² Com a máquina saturada a carga do tikritica (React) invade a janela parada e as execuções variam de 13% a 88% nos dois binários.
+
+### O que NÃO melhorou (próximos passos)
+- **Memória assentada subiu ~50–60 MB** com o cache de 64 MiB (cai em 3 s parado e na aba escondida). Trocar por um orçamento por área visível ou guardar as camadas grandes num degrau menor.
+- **Custo por quadro ainda alto**: no atlastreino ~5 ms de tick (`Live::frame`) e ~9 ms de raster/composição por quadro (dano de ~140 kpx por quadro); no tikritica o Ken Burns compõe ~750 kpx por quadro com bilinear na CPU. O Chrome faz isso na GPU; aqui falta composição em GPU ou SIMD na composição.
+- **`Cascade::one` ~330 µs por elemento** em mudanças só de `style` inline: falta reaproveitar as declarações casadas (só reaplicar o inline) e *style sharing* entre irmãos.
+- **JS do React no tikritica**: ~400–500 ms por segundo durante as trocas de slide (tarefas, MutationObserver do gravador de sessão do atlastreino com `JSON.stringify`).
+- **Cache de bytecode para módulos ES**, GC ao esconder a aba (~1 s uma vez) e tempo até assentar: sem mudança.
+- Comparação direta com o Edge/Chrome na mesma máquina não foi feita nesta rodada (máquina saturada).
+
+### Verificação
+- `cargo test` em `rush-dom`, `rush-style`, `rush-paint`, `rush-engine`, `rush-webapi` e `rush`: ok (novos: `deep_has_flips_only_near_its_compound`, `hidden_element_geometry_skips_layout`, `live_layer_with_animated_blur_matches_cold_paint`, `still_filtered_layer_reuses_bitmap`); `cargo clippy --all-targets -- -D warnings`: 0 avisos.
+- Capturas: tikritica.com idêntica pixel a pixel; atlastreino.com igual exceto os cartões animados do herói (fase da animação do framer-motion no instante da captura).
+- `rush-js` não mudou nesta rodada (igual à `main`). test262 (`--jobs 4`, máquina a 100%): 36313/49069 (74,0%) contra 36316 da rodada anterior; os 27 que estouraram o tempo de 10 s são os testes pesados de sempre (`decodeURIComponent`, comprimentos gigantes) e variam com a carga (um deles passou ao rodar de novo).

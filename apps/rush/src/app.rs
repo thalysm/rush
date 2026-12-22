@@ -40,6 +40,7 @@ mod reading;
 mod devtools;
 mod panels;
 mod sidebar;
+mod topbar;
 
 use crate::host::{self, Host, HostEvent, Isolation};
 use crate::hud::{self, Target};
@@ -304,6 +305,8 @@ enum Hit {
     Downloads,
     /// Barra lateral e painéis do dia a dia (ver `sidebar`).
     Extra(sidebar::XHit),
+    /// Faixa flutuante do topo (ver `topbar`).
+    Top(topbar::TopHit),
 }
 
 struct Win {
@@ -356,6 +359,8 @@ pub struct App {
     x: panels::Extras,
     compact: bool,
     peek: bool,
+    /// Faixa flutuante do topo (botões da janela e endereço).
+    top: topbar::TopState,
     scale: f32,
     /// Janela minimizada ou coberta: nada de quadros.
     hidden: bool,
@@ -471,6 +476,7 @@ impl App {
             x: panels::Extras::new(),
             compact: false,
             peek: false,
+            top: topbar::TopState::default(),
             scale: 1.0,
             hidden: false,
             frame: Vec::new(),
@@ -520,7 +526,7 @@ impl App {
             h,
             self.tabs.len(),
             self.compact,
-            self.peek && self.fullscreen.is_none(),
+            self.peeking() && self.fullscreen.is_none(),
             &self.cfg.metrics,
         );
         self.layout_tabs(&mut g);
@@ -531,6 +537,12 @@ impl App {
         }
         self.devtools_split(&mut g);
         g
+    }
+
+    /// A barra lateral flutuante está à mostra: pelo mouse na borda ou
+    /// porque o campo de endereço (que mora nela) está em uso.
+    fn peeking(&self) -> bool {
+        self.compact && (self.peek || self.url_focus)
     }
 
     /// Entra ou sai da tela cheia da janela.
@@ -1997,7 +2009,7 @@ impl App {
                     Cursor::Text => CursorIcon::Text,
                     Cursor::Default => CursorIcon::Default,
                 },
-                Hit::None => CursorIcon::Default,
+                Hit::None | Hit::Top(topbar::TopHit::Drag) => CursorIcon::Default,
                 _ => CursorIcon::Pointer,
             };
             w.window.set_cursor(icon);
@@ -2006,6 +2018,9 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if self.top_mouse_move(x, y) {
+            return;
+        }
         if self.x_mouse_move(x, y) {
             return;
         }
@@ -2119,6 +2134,9 @@ impl App {
         if button == MouseButton::Left {
             let t = self.hud_target();
             self.ui_anim.press(t, Instant::now());
+        }
+        if self.top_click(button) {
+            return;
         }
         if self.ctx_menu.is_none() && self.x_click(button) {
             return;
@@ -2301,7 +2319,10 @@ impl App {
             Hit::Settings => self.open_settings(),
             Hit::Downloads => self.toggle_downloads_panel(),
             Hit::Page => page_click(self, Button::Left),
-            Hit::Extra(_) | Hit::None => {}
+            // Vazio da barra lateral e respiro em volta do cartão: movem a
+            // janela, que não tem barra de título.
+            Hit::None if !card.contains(x, y) => self.drag_window(),
+            Hit::Extra(_) | Hit::Top(_) | Hit::None => {}
         }
     }
 
@@ -2309,6 +2330,9 @@ impl App {
         if button == MouseButton::Left {
             self.ui_anim.release_all(Instant::now());
             self.request_frame();
+        }
+        if self.top_release(button) {
+            return;
         }
         if self.devtools_release(button) {
             return;
@@ -2694,6 +2718,7 @@ impl App {
         }
         if region.is_none() {
             self.paint_overlays(&mut p, &g);
+            self.paint_top_bar(&mut p, Instant::now());
         }
     }
 
@@ -3099,6 +3124,7 @@ impl ApplicationHandler<UserEvent> for App {
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
             .with_min_inner_size(LogicalSize::new(520.0, 360.0))
             .with_theme(self.cfg.window_theme());
+        let attrs = topbar::attributes(attrs, &self.cfg.s);
         let window = match el.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -3134,6 +3160,7 @@ impl ApplicationHandler<UserEvent> for App {
             _context: context,
         });
         self.apply_runtime_prefs();
+        self.sync_frame();
         if self.tabs.is_empty() {
             self.open_startup_tabs();
         }
@@ -3152,6 +3179,10 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.top.close {
+            el.exit();
+            return;
+        }
         self.poll_settings();
         // Notificações, pulso dos downloads e painéis: o próprio prazo.
         let extra = self.extras_deadline();
@@ -3241,6 +3272,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.update_hud_hover();
             }
             WindowEvent::CursorLeft { .. } => {
+                self.top_mouse_left();
                 if self.mouse_in_page {
                     self.mouse_in_page = false;
                     self.send_input(InputEvent::MouseLeave, false);
@@ -3291,6 +3323,7 @@ impl App {
     fn render(&mut self) {
         let t0 = Instant::now();
         self.sync_hud(t0);
+        self.sync_frame();
         let Some(mut win) = self.win.take() else {
             return;
         };

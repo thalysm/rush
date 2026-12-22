@@ -11,6 +11,7 @@ mod computed;
 mod ext;
 mod fx;
 pub mod inspect;
+mod invalidation;
 mod pseudo;
 mod units;
 
@@ -20,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 pub use apply::LenCtx;
 pub use computed::*;
 pub use ext::*;
+pub use invalidation::{Invalidation, Scope};
 pub use pseudo::{materialize_pseudos, PSEUDO_TAG};
 pub use rush_css::PseudoElement;
 pub use units::{font_units, has_missing_fonts, measure_missing_fonts, set_font_units, FontUnits};
@@ -1576,7 +1578,17 @@ fn same_scope(a: &Vars, b: &Vars) -> bool {
     Arc::ptr_eq(a, b)
         || (a.depth == b.depth
             && match (&a.parent, &b.parent) {
-                (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                // A base (valores iniciais das `@property`) é criada a cada
+                // cascata: comparada pelo conteúdo, senão a raiz nunca tinha
+                // "as mesmas variáveis" e um recálculo parcial que passasse
+                // por ela refazia o documento inteiro.
+                (Some(x), Some(y)) => {
+                    Arc::ptr_eq(x, y)
+                        || (x.parent.is_none()
+                            && y.parent.is_none()
+                            && x.sticky == y.sticky
+                            && x.own == y.own)
+                }
                 (None, None) => true,
                 _ => false,
             }
@@ -1742,6 +1754,8 @@ pub fn restyle(
     if forced.is_empty() {
         return changed;
     }
+    let t0 = std::time::Instant::now();
+    let mut computed = 0usize;
     let n = doc.len();
     if styles.map.len() < n {
         styles.map.resize(n, u32::MAX);
@@ -1764,6 +1778,9 @@ pub fn restyle(
     let owned = match memo.index.as_ref().filter(|ix| ix.key == key) {
         Some(ix) => ix.clone(),
         None => {
+            if debug_style() {
+                eprintln!("[estilo] índice de regras refeito no recálculo parcial");
+            }
             let ix = Arc::new(OwnedIndex::build(doc, author, &env));
             memo.index = Some(ix.clone());
             ix
@@ -1820,6 +1837,7 @@ pub fn restyle(
             raw: parent.and_then(|p| memo.raw.get(&p)),
             root_font,
         };
+        computed += 1;
         let one = cascade.one(id, el, from, anc_bloom, &mut cands);
         if parent.is_none()
             && old
@@ -1827,6 +1845,9 @@ pub fn restyle(
                 .is_some_and(|o| o.font_size != one.style.font_size)
         {
             // `rem` mudou: tudo depende da raiz.
+            if debug_style() {
+                eprintln!("[estilo] fonte da raiz mudou: cascata inteira");
+            }
             return restyle_all(doc, author, ctx, styles, memo);
         }
         // Variáveis iguais às de antes: o escopo antigo fica (os filhos não
@@ -1865,7 +1886,21 @@ pub fn restyle(
         styles.compact();
         memo.base_len = styles.table.len();
     }
+    if debug_style() && t0.elapsed().as_millis() >= 20 {
+        eprintln!(
+            "[estilo] recálculo parcial: {} pedidos, {computed} calculados, {} mudaram, {:.1} ms",
+            forced.len(),
+            changed.len(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     changed
+}
+
+/// `RUSH_DEBUG_STYLE=1`: por que um recálculo parcial ficou caro.
+fn debug_style() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSH_DEBUG_STYLE").is_some())
 }
 
 /// Máscara de Bloom de `id` e dos ancestrais dele (o que um filho de `id`

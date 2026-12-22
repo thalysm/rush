@@ -57,6 +57,11 @@ str_enum!(
     Density { Compact = "compact", Normal = "normal", Spacious = "spacious" }
 );
 str_enum!(
+    /// Barra superior: escondida até o mouse encostar no topo, ou a barra de
+    /// título do sistema.
+    TopBar { Auto = "auto", System = "system" }
+);
+str_enum!(
     SidebarSide { Left = "left", Right = "right" }
 );
 str_enum!(
@@ -124,6 +129,7 @@ pub struct Appearance {
     pub card_radius: u32,
     pub density: Density,
     pub sidebar_side: SidebarSide,
+    pub top_bar: TopBar,
     pub sidebar_width: u32,
     pub start_compact: bool,
     /// Tamanho da fonte da interface (px; 13 é o normal).
@@ -258,6 +264,7 @@ impl Default for Settings {
                 wallpaper_dim: 35,
                 card_radius: 10,
                 density: Density::Normal,
+                top_bar: TopBar::Auto,
                 sidebar_side: SidebarSide::Left,
                 sidebar_width: 244,
                 start_compact: false,
@@ -518,6 +525,7 @@ impl Settings {
                 wallpaper_dim: rd_u32(j, "appearance", "wallpaper_dim", a.wallpaper_dim, 0, 90),
                 card_radius: rd_u32(j, "appearance", "card_radius", a.card_radius, 0, 24),
                 density: rd_enum(j, "appearance", "density", a.density, Density::parse),
+                top_bar: rd_enum(j, "appearance", "top_bar", a.top_bar, TopBar::parse),
                 sidebar_side: rd_enum(
                     j,
                     "appearance",
@@ -654,6 +662,7 @@ impl Settings {
         ap.set("wallpaper_dim", Json::Num(a.wallpaper_dim as f64));
         ap.set("card_radius", Json::Num(a.card_radius as f64));
         ap.set("density", Json::str(a.density.as_str()));
+        ap.set("top_bar", Json::str(a.top_bar.as_str()));
         ap.set("sidebar_side", Json::str(a.sidebar_side.as_str()));
         ap.set("sidebar_width", Json::Num(a.sidebar_width as f64));
         ap.set("start_compact", Json::Bool(a.start_compact));

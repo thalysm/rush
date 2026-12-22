@@ -463,6 +463,8 @@
       [{ key: 'appearance.card_radius', type: 'slider', min: 0, max: 24, step: 1, unit: ' px', label: 'Cantos da página', desc: 'Arredondamento do cartão da página.', live: 'radius' },
        { key: 'appearance.density', type: 'seg', label: 'Densidade', desc: 'Altura das abas e da barra de endereço.',
          options: [['compact', 'Compacta'], ['normal', 'Normal'], ['spacious', 'Espaçosa']] },
+       { key: 'appearance.top_bar', type: 'seg', label: 'Barra superior', desc: 'Escondida, ela aparece ao encostar o mouse no topo da janela e deixa o espaço todo para a página.',
+         options: [['auto', 'Ao passar o mouse'], ['system', 'Sempre (do Windows)']] },
        { key: 'appearance.sidebar_side', type: 'seg', label: 'Lado da barra lateral', options: [['left', 'Esquerda'], ['right', 'Direita']] },
        { key: 'appearance.sidebar_width', type: 'slider', min: 200, max: 420, step: 4, unit: ' px', label: 'Largura da barra lateral', live: 'width' },
        { key: 'appearance.ui_font_size', type: 'slider', min: 11, max: 17, step: 1, unit: ' px', label: 'Tamanho do texto da interface' },

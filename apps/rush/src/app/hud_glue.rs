@@ -61,6 +61,15 @@ impl App {
             Hit::Extra(super::sidebar::XHit::TabAudio(i)) => {
                 id(i).map_or(Target::None, Target::TabAudio)
             }
+            Hit::Top(super::topbar::TopHit::Back) if !tab.is_some_and(|t| t.history.can_back()) => {
+                Target::None
+            }
+            Hit::Top(super::topbar::TopHit::Forward)
+                if !tab.is_some_and(|t| t.history.can_forward()) =>
+            {
+                Target::None
+            }
+            Hit::Top(h) => super::topbar::target(h),
             _ => Target::None,
         }
     }
@@ -101,10 +110,13 @@ impl App {
             bookmarked: tab.is_some_and(|t| self.is_bookmarked(t.url())),
             shielded: tab.is_some_and(|t| crate::adblock::active_on(t.url())),
             sidebar_open: !self.compact,
-            peek: self.compact && self.peek,
+            peek: self.peeking(),
             geom: &g,
             downloads: self.download_progress(),
         };
+        let maximized = self.fullscreen.is_some()
+            || self.win.as_ref().is_some_and(|w| w.window.is_maximized());
+        self.ui_anim.set_window(self.top.open, maximized);
         self.ui_anim.sync(&input, now);
         // Som das abas (a HUD cria o estado das abas novas sem ele).
         for t in self.tabs.iter() {

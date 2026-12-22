@@ -127,6 +127,28 @@ pub struct ChildIo {
     pub from_child: Box<dyn Read + Send>,
 }
 
+/// Moldura própria de uma janela sem barra de título (ver [`set_frame`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameState {
+    /// Largura da borda que redimensiona (px físicos; 0: nenhuma, como em
+    /// tela cheia).
+    pub edge: i32,
+    /// Botão maximizar visível: x, y, largura e altura (px físicos do
+    /// cliente). O Windows 11 mostra ali o menu de layouts.
+    pub max_button: Option<[i32; 4]>,
+}
+
+/// Instala ou atualiza a moldura própria na janela `hwnd` (na thread dela).
+/// Devolve `false` se não deu (ou fora do Windows).
+pub fn set_frame(hwnd: isize, state: FrameState) -> bool {
+    imp::set_frame(hwnd, state)
+}
+
+/// Devolve a janela à moldura do sistema.
+pub fn clear_frame(hwnd: isize) {
+    imp::clear_frame(hwnd)
+}
+
 /// Processo de página.
 pub struct Child {
     inner: imp::Child,

@@ -52,6 +52,10 @@ pub enum Target {
     FindPrev,
     FindNext,
     FindClose,
+    /// Botões da janela na faixa do topo.
+    WinMinimize,
+    WinMaximize,
+    WinClose,
     /// Item do menu de contexto.
     Menu(usize),
 }
@@ -194,6 +198,9 @@ pub struct Hud {
     pub find_prev: IconAnimator,
     pub find_next: IconAnimator,
     pub find_close: IconAnimator,
+    pub win_min: IconAnimator,
+    pub win_max: IconAnimator,
+    pub win_close: IconAnimator,
     /// Um por item do menu de contexto (criados sob demanda).
     pub menu: Vec<IconAnimator>,
     tabs: Vec<TabAnim>,
@@ -205,6 +212,8 @@ pub struct Hud {
     card_x: Spring,
     /// Barra flutuante do modo compacto (0 escondida, 1 visível).
     peek: Spring,
+    /// Faixa flutuante do topo (0 escondida, 1 visível).
+    top: Spring,
     hover: Target,
     /// Ordem das abas no último `sync` (para pôr o fantasma no lugar).
     order: Vec<TabId>,
@@ -241,12 +250,16 @@ impl Hud {
             find_prev: IconAnimator::new(Icon::ChevronUp),
             find_next: IconAnimator::new(Icon::ChevronDown),
             find_close: IconAnimator::new(Icon::Close),
+            win_min: IconAnimator::new(Icon::Minimize),
+            win_max: IconAnimator::new(Icon::Maximize),
+            win_close: IconAnimator::new(Icon::Close),
             menu: Vec::new(),
             tabs: Vec::new(),
             ghosts: Vec::new(),
             highlight: Spring::new(0.0, 380.0, 0.86),
             card_x: Spring::new(0.0, 300.0, 1.0),
             peek: Spring::new(0.0, 420.0, 1.0),
+            top: Spring::new(0.0, 460.0, 1.0),
             hover: Target::None,
             order: Vec::new(),
             active: 0,
@@ -274,6 +287,9 @@ impl Hud {
             &mut self.find_prev,
             &mut self.find_next,
             &mut self.find_close,
+            &mut self.win_min,
+            &mut self.win_max,
+            &mut self.win_close,
         ]
         .into_iter()
         .chain(self.menu.iter_mut())
@@ -302,6 +318,9 @@ impl Hud {
             &self.find_prev,
             &self.find_next,
             &self.find_close,
+            &self.win_min,
+            &self.win_max,
+            &self.win_close,
         ]
         .into_iter()
         .chain(self.menu.iter())
@@ -333,6 +352,9 @@ impl Hud {
             Target::FindPrev => &mut self.find_prev,
             Target::FindNext => &mut self.find_next,
             Target::FindClose => &mut self.find_close,
+            Target::WinMinimize => &mut self.win_min,
+            Target::WinMaximize => &mut self.win_max,
+            Target::WinClose => &mut self.win_close,
             Target::Menu(i) => {
                 if self.menu.len() <= i {
                     self.menu
@@ -531,6 +553,7 @@ impl Hud {
         self.ghosts.retain(|g| !g.size.is_settled());
         step(&mut self.card_x);
         step(&mut self.peek);
+        step(&mut self.top);
         for a in self.buttons_mut() {
             a.tick(now);
         }
@@ -562,7 +585,8 @@ impl Hud {
             || !self.ghosts.is_empty()
             || !self.highlight.is_settled()
             || !self.card_x.is_settled()
-            || !self.peek.is_settled();
+            || !self.peek.is_settled()
+            || !self.top.is_settled();
         if springs_moving {
             return Some(now);
         }
@@ -590,7 +614,7 @@ impl Hud {
 
     /// O cartão ou a barra estão deslizando (a janela deve recompor tudo).
     pub fn is_sliding(&self) -> bool {
-        !self.card_x.is_settled() || !self.peek.is_settled()
+        !self.card_x.is_settled() || !self.peek.is_settled() || !self.top.is_settled()
     }
 
     /// Deslocamento x (lógico) do cartão em relação à posição final;
@@ -601,6 +625,18 @@ impl Hud {
         } else {
             self.card_x.value - final_x
         }
+    }
+
+    /// Faixa do topo aberta ou não, e janela maximizada (o ícone vira
+    /// "restaurar"). Vale no próximo `sync`.
+    pub fn set_window(&mut self, top_open: bool, maximized: bool) {
+        self.top.set(if top_open { 1.0 } else { 0.0 });
+        self.win_max.set_active(maximized);
+    }
+
+    /// Quanto a faixa do topo está visível (0..1).
+    pub fn top_amount(&self) -> f32 {
+        self.top.value.clamp(0.0, 1.0)
     }
 
     /// Quanto a barra flutuante do modo compacto está visível (0..1).
