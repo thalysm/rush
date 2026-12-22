@@ -266,7 +266,7 @@ impl Renderer {
             } else {
                 Rect::new(0.0, p.scroll_y, vw, vh)
             };
-            let up = live.frame(&p.page, now, view, &self.fonts);
+            let up = live.frame(&p.page, now, view, &*self.fonts);
             if up.is_empty() {
                 break;
             }
@@ -356,7 +356,7 @@ impl Renderer {
             &live.tree,
             s,
             (b.top + y) as i32,
-            &self.fonts,
+            &*self.fonts,
         );
         if !b.fixed.is_empty() {
             let mut c = Canvas::new(&mut px, b.width, rows);
@@ -367,7 +367,7 @@ impl Renderer {
                     continue;
                 }
                 c.set_clip(clip);
-                c.draw_list(&live.tree.fixed, 0.0, part.dy - y as f32, s, &self.fonts);
+                c.draw_list(&live.tree.fixed, 0.0, part.dy - y as f32, s, &*self.fonts);
             }
             c.reset_clip();
         }
@@ -383,7 +383,7 @@ impl Renderer {
                 &live.tree,
                 s,
                 at,
-                &self.fonts,
+                &*self.fonts,
                 false,
             );
             if y == 0 {

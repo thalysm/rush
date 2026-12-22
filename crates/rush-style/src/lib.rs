@@ -9,6 +9,7 @@ pub mod anim;
 mod apply;
 mod computed;
 mod ext;
+pub mod fields;
 mod fx;
 pub mod hit;
 pub mod inspect;
@@ -344,6 +345,8 @@ fn never_applies(sel: &Selector) -> bool {
                     | PseudoElement::Placeholder
                     | PseudoElement::Selection
                     | PseudoElement::Scrollbar
+                    | PseudoElement::SpinButton
+                    | PseudoElement::PickerIndicator
                     | PseudoElement::Slotted
             )
         )
@@ -627,8 +630,6 @@ thread_local! {
 thread_local! {
     /// Elemento com o foco e se o foco é "visível" (teclado, campo de texto).
     static FOCUS: std::cell::Cell<(Option<NodeId>, bool)> = const { std::cell::Cell::new((None, false)) };
-    /// Posição do cursor de texto (`(nó, índice de char)`).
-    static CARET: std::cell::Cell<Option<(NodeId, usize)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Informa o elemento com o foco (`:focus`, `:focus-within`) e se o anel de
@@ -642,16 +643,6 @@ pub fn set_focus(node: Option<NodeId>, visible: bool) {
 /// O elemento com o foco agora (ver [`set_focus`]).
 pub fn focused() -> Option<NodeId> {
     FOCUS.with(|f| f.get().0)
-}
-
-/// Define o nó e o deslocamento de `char` do cursor de texto (para pintura).
-pub fn set_caret(caret: Option<(NodeId, usize)>) {
-    CARET.with(|c| c.set(caret));
-}
-
-/// O cursor de texto atual (ver [`set_caret`]).
-pub fn caret() -> Option<(NodeId, usize)> {
-    CARET.with(|c| c.get())
 }
 
 /// Elementos cujo estilo pode mudar quando o foco sai de `old` e vai para
@@ -1065,6 +1056,12 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
             let editable =
                 text_field(el) && el.attr("readonly").is_none() && el.attr("disabled").is_none();
             editable != *want
+        }
+        Pseudo::InRange(want) => {
+            &*el.tag == "input"
+                && el.attr("readonly").is_none()
+                && el.attr("disabled").is_none()
+                && fields::in_range(el) == Some(*want)
         }
         Pseudo::PopoverOpen => el.attr("data-rush-popover-open").is_some(),
         Pseudo::Fullscreen => el.attr("data-rush-fullscreen").is_some(),
@@ -1699,6 +1696,8 @@ impl<'a> Cascade<'a> {
                         | PseudoElement::Placeholder
                         | PseudoElement::Selection
                         | PseudoElement::Scrollbar
+                        | PseudoElement::SpinButton
+                        | PseudoElement::PickerIndicator
                 ) && in_scope(doc, r.rule, id, || matches_host(doc, r.sel, id))
                 {
                     for d in &r.rule.declarations {
@@ -2022,6 +2021,8 @@ impl<'a> Cascade<'a> {
             PseudoElement::Marker,
             PseudoElement::Placeholder,
             PseudoElement::Selection,
+            PseudoElement::SpinButton,
+            PseudoElement::PickerIndicator,
         ] {
             let mut list: Vec<Decl> = decls
                 .iter()
@@ -2037,6 +2038,7 @@ impl<'a> Cascade<'a> {
                 }
                 PseudoElement::Marker => host.display == Display::ListItem,
                 PseudoElement::Placeholder => matches!(&*el.tag, "input" | "textarea"),
+                PseudoElement::SpinButton | PseudoElement::PickerIndicator => &*el.tag == "input",
                 _ => true,
             };
             if !wanted {
@@ -2073,6 +2075,8 @@ impl<'a> Cascade<'a> {
                 PseudoElement::After => &mut out.after,
                 PseudoElement::Marker => &mut out.marker,
                 PseudoElement::Placeholder => &mut out.placeholder,
+                PseudoElement::SpinButton => &mut out.spin_button,
+                PseudoElement::PickerIndicator => &mut out.picker_indicator,
                 _ => &mut out.selection,
             };
             *slot = Some(ps);

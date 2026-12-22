@@ -681,6 +681,23 @@ pub(crate) struct State {
     pub focus_visible: bool,
     /// Posição do cursor / seleção por nó de texto: `(âncora, cursor)` em índices de `char`.
     pub carets: HashMap<NodeId, (usize, usize)>,
+    /// Rolagem horizontal dos campos de uma linha (o cursor sempre à vista).
+    pub(crate) field_scroll: HashMap<NodeId, [f32; 2]>,
+    /// Coluna de partida das setas para cima e para baixo.
+    pub(crate) goal_x: Option<f32>,
+    /// Campo em que a pessoa arrasta uma seleção.
+    pub(crate) drag_field: Option<NodeId>,
+    /// Datas digitadas pela metade.
+    pub(crate) drafts: Rc<rush_style::fields::Drafts>,
+    /// Parte em foco do campo de data em foco.
+    pub(crate) date_part: usize,
+    /// O atributo `value` guarda o valor atual; aqui fica o de fábrica dos
+    /// campos já mudados (`None`: não havia atributo).
+    pub(crate) defaults: HashMap<NodeId, Option<String>>,
+    /// Seletor pedido à janela.
+    pub(crate) picker_ask: Option<crate::fields::PickerAsk>,
+    /// Quem mede o texto como na tela.
+    pub(crate) measurer: Option<Rc<dyn rush_gfx::TextMeasurer>>,
     /// Campos de login e de endereço.
     pub(crate) autofill: crate::autofill::Track,
     /// Texto provisório do IME.
@@ -892,6 +909,14 @@ impl State {
             focused: None,
             focus_visible: false,
             carets: HashMap::new(),
+            field_scroll: HashMap::new(),
+            goal_x: None,
+            drag_field: None,
+            drafts: Default::default(),
+            date_part: 0,
+            defaults: HashMap::new(),
+            picker_ask: None,
+            measurer: None,
             composing: None,
             dirty_value: None,
             autofill: Default::default(),

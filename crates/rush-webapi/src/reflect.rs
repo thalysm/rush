@@ -134,7 +134,6 @@ const REFLECT: &[(&str, &[Entry])] = &[
             ("alt", "alt", Text),
             ("autocomplete", "autocomplete", Text),
             ("defaultChecked", "checked", Bool),
-            ("defaultValue", "value", Text),
             ("disabled", "disabled", Bool),
             ("max", "max", Text),
             ("maxLength", "maxlength", Natural(-1)),

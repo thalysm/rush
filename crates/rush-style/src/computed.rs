@@ -654,6 +654,9 @@ pub struct ComputedStyle {
     pub border_width: [f32; 4],
     pub border_style: [bool; 4],
     pub border_color: [Option<Color>; 4],
+    /// Borda de controle da folha do navegador, que a página não mudou: vale
+    /// 2px na conta e é desenhada como uma linha de 1px.
+    pub native_border: bool,
     /// `border-*-radius`: (horizontal, vertical) de cada canto, na ordem
     /// topo-esquerdo, topo-direito, base-direito, base-esquerdo.
     pub radius: [(Len, Len); 4],
@@ -798,6 +801,7 @@ impl ComputedStyle {
             padding: [Len::Px(0.0); 4],
             border_width: [3.0; 4],
             border_style: [false; 4],
+            native_border: false,
             border_color: [None; 4],
             radius: [(Len::Px(0.0), Len::Px(0.0)); 4],
             float: Float::None,

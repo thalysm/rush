@@ -220,7 +220,7 @@ fn unicode_break(a: char, b: char, opts: &rush_unicode::linebreak::Options) -> b
         .is_some_and(|b| *b != rush_unicode::linebreak::Break::None)
 }
 
-fn break_options(s: &ComputedStyle) -> rush_unicode::linebreak::Options {
+pub(crate) fn break_options(s: &ComputedStyle) -> rush_unicode::linebreak::Options {
     use rush_unicode::linebreak::{Options, Strictness, WordBreak};
     let inh = s.inh();
     Options {
@@ -869,7 +869,7 @@ impl<'a> Lay<'a> {
     }
 
     fn inline_box(&self, node: NodeId, s: &'a ComputedStyle, parent: u32, avail: f32) -> IBox<'a> {
-        let lm = self.m.line_metrics(&s.font());
+        let [asc, desc, _] = control::line_metrics(self.m, &s.font());
         let (above, lh) = self.line_box(s);
         let side = |i: usize| s.border_width[i] + s.padding[i].or_zero(avail);
         IBox {
@@ -891,8 +891,8 @@ impl<'a> Lay<'a> {
                 s.padding[TOP].or_zero(avail),
                 s.padding[BOTTOM].or_zero(avail),
             ],
-            asc: lm.ascent,
-            desc: lm.descent,
+            asc,
+            desc,
             above,
             below: lh - above,
             off: 0.0,
@@ -959,7 +959,7 @@ impl<'a> Lay<'a> {
         }
         let control = matches!(&*e.tag, "input" | "textarea" | "select");
         if control || self.is_replaced(node) || s.display != Display::Inline {
-            if &*e.tag == "input" && self.control_info(node, e, s).is_none() {
+            if &*e.tag == "input" && control::control_info(self.doc, self.m, node, e, s).is_none() {
                 return;
             }
             let a = self.atomic_block(node, s, avail);
@@ -1822,7 +1822,7 @@ impl<'a> Lay<'a> {
         }
         let control = matches!(&*e.tag, "input" | "textarea" | "select");
         if control || replaced || s.display != Display::Inline {
-            if &*e.tag == "input" && self.control_info(node, e, s).is_none() {
+            if &*e.tag == "input" && control::control_info(self.doc, self.m, node, e, s).is_none() {
                 return;
             }
             let outer = run.boxes[ib as usize].s;

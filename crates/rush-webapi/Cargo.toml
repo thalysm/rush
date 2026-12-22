@@ -20,6 +20,8 @@ rush-engine.workspace = true
 rush-canvas.workspace = true
 rush-media.workspace = true
 rush-ipc.workspace = true
+rush-forms.workspace = true
+rush-unicode.workspace = true
 rush-wasm.workspace = true
 rush-webgl.workspace = true
 

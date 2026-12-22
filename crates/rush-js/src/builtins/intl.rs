@@ -1629,8 +1629,7 @@ pub(crate) fn format_date_with(
     Ok(join_parts(&dtf_parts(&o, t)))
 }
 
-/// Hora local atual (para quem precisar).
-#[allow(dead_code)]
+/// Hora local atual, em ms contados como se fosse UTC.
 pub(crate) fn local_now(rt: &mut Runtime) -> f64 {
     let t = super::date::now_ms();
     local_time(rt, t)

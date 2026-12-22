@@ -1190,14 +1190,14 @@ fn vertical_align_positions_atomics_and_text() {
         let r = fill(&t, 0xff0000);
         (r.y, texts(&t)[0].1)
     };
-    // Base do texto: 14,8 (entrelinha de 20px). Caixa sem linhas: base embaixo.
+    // Base do texto: 15 (entrelinha de 20px, métricas arredondadas). Caixa sem linhas: base embaixo.
     assert_eq!(y("baseline"), (0.0, 40.0));
-    assert_eq!(y("top"), (0.0, 14.8));
+    assert_eq!(y("top"), (0.0, 15.0));
     let (b, tx) = y("middle");
     assert!((b + 20.0 - (tx - 4.0)).abs() < 0.01, "{b} {tx}");
     let (b, tx) = y("bottom");
     assert_eq!(b, 0.0);
-    assert!((tx - 34.8).abs() < 0.01, "{tx}");
+    assert!((tx - 35.0).abs() < 0.01, "{tx}");
     // Índices sobem e descem.
     let t = std_lay("<p>a<sup>b</sup><sub>c</sub></p>", "p{margin:0}", 400.0);
     let tx = texts(&t);
@@ -1402,7 +1402,7 @@ fn table_rowspan_valign_and_spacing() {
     assert_eq!((c.x, c.y), (106.0, 48.0));
     // `vertical-align: middle` é o padrão das células.
     let tx = texts(&t);
-    assert!((tx[0].1 - (4.0 + 22.0 + 14.8)).abs() < 0.01, "{tx:?}");
+    assert!((tx[0].1 - (4.0 + 22.0 + 15.0)).abs() < 0.01, "{tx:?}");
 }
 
 #[test]
@@ -2059,4 +2059,140 @@ fn floated_table_reserves_its_real_width() {
         400.0,
     );
     assert_eq!(at(&t, "abc"), 100.0);
+}
+
+// ------------------------------------------------- controles de formulário
+
+/// As medidas da Arial: com elas, os tamanhos têm de ser os do Edge.
+struct Arial;
+
+impl TextMeasurer for Arial {
+    fn advance(&self, text: &str, font: &FontSpec) -> f32 {
+        let em = |c| if matches!(c, 'c' | 'x') { 0.5 } else { 0.55615 };
+        text.chars().map(em).sum::<f32>() * font.size
+    }
+
+    fn line_metrics(&self, font: &FontSpec) -> LineMetrics {
+        LineMetrics {
+            ascent: font.size * 0.90527,
+            descent: font.size * 0.21191,
+            line_gap: font.size * 0.03271,
+        }
+    }
+
+    fn char_widths(&self, font: &FontSpec) -> (f32, f32) {
+        (font.size * 0.5, (font.size * 2.6646).round())
+    }
+}
+
+/// Caixas dos controles de `html`, na ordem, e o desenho.
+fn controls(html: &str) -> (Vec<Rect>, LayoutTree) {
+    let doc = rush_html::parse(html);
+    let ctx = StyleContext {
+        viewport_w: 800.0,
+        viewport_h: 600.0,
+        dark: false,
+    };
+    let mut st = compute_styles(&doc, &[parse_stylesheet("p,body{margin:0}")], &ctx);
+    let tags = ["input", "select", "textarea", "button"];
+    let nodes: Vec<NodeId> = doc
+        .descendants(NodeId::ROOT)
+        .filter(|&n| doc.tag(n).is_some_and(|t| tags.contains(&t)))
+        .collect();
+    for &n in &nodes {
+        st.get_mut(n).unwrap().anchor = true;
+    }
+    let t = layout(&doc, &st, 800.0, 600.0, &Arial);
+    let rect = |n: &NodeId| {
+        let mut l = t.links.iter();
+        let l = l.find(|l| rush_style::anchor_node(&l.href) == Some(*n));
+        l.expect("controle sem caixa").rect
+    };
+    (nodes.iter().map(rect).collect(), t)
+}
+
+#[test]
+fn controls_have_the_sizes_of_edge() {
+    let cases = [
+        ("<input>", 177.0, 21.0),
+        ("<input size=10>", 107.0, 21.0),
+        ("<input style='font:16px Arial'>", 203.0, 24.0),
+        ("<input type=number size=4>", 177.0, 21.0),
+        ("<input type=color>", 50.0, 27.0),
+        ("<input type=checkbox>", 13.0, 13.0),
+        ("<select><option>abc</select>", 44.0, 19.0),
+        ("<button>abc</button>", 37.5, 21.0),
+        ("<input type=button value=abc>", 37.5, 21.0),
+        (
+            "<textarea rows=3 cols=30 style='font-family:Arial'></textarea>",
+            231.0,
+            51.0,
+        ),
+    ];
+    for (html, w, h) in cases {
+        let r = controls(html).0[0];
+        assert!(
+            (r.w - w).abs() < 0.2 && (r.h - h).abs() < 0.2,
+            "{html}: {}x{}",
+            r.w,
+            r.h
+        );
+    }
+}
+
+#[test]
+fn controls_sit_on_the_line_of_the_text() {
+    let (r, t) = controls("<p>ab <input value=cd><input type=color><input type=checkbox></p>");
+    let base = |s: &str| texts(&t).iter().find(|t| t.2 == s).unwrap().1;
+    assert_eq!(base("ab"), base("cd"));
+    assert_eq!(r[0].bottom() - base("ab"), 6.0);
+    assert_eq!(r[1].bottom() - base("ab"), 6.0, "o pé da amostra");
+    assert_eq!(r[2].bottom(), base("ab"));
+}
+
+#[test]
+fn a_button_flows_its_content_like_text() {
+    let (r, t) = controls("<button>um <b>dois</b><br>x</button>");
+    assert_eq!(r[0].h, 36.0);
+    let tx = texts(&t);
+    assert!(tx[2].1 > tx[0].1, "{tx:?}");
+    let space = tx[1].0 - tx[0].0 - 2.0 * 0.55615 * 13.3333;
+    assert!(space > 5.0, "o espaço sumiu: {space}");
+}
+
+#[test]
+fn a_textarea_shows_every_line() {
+    // 20 colunas de 7px.
+    let (r, t) = controls(
+        "<textarea rows=6 style='font-family:Arial'>um\ndois xxxx xxxx xxxx xxxx xxxx\n\nfim</textarea>",
+    );
+    let tx = texts(&t);
+    let lines: Vec<&str> = tx.iter().map(|t| t.2.trim_end()).collect();
+    assert_eq!(lines, ["um", "dois xxxx xxxx xxxx", "xxxx xxxx", "fim"]);
+    assert_eq!(tx[3].1 - tx[0].1, 60.0, "a linha vazia ocupa o lugar dela");
+    assert!(tx.iter().all(|t| r[0].contains(t.0, t.1)));
+}
+
+#[test]
+fn a_date_is_drawn_part_by_part() {
+    let all =
+        |html: &str| -> String { texts(&controls(html).1).into_iter().map(|t| t.2).collect() };
+    let cases = [
+        ("<input type=date>", "dd/mm/aaaa"),
+        ("<input type=date value=2026-12-22>", "22/12/2026"),
+        ("<input type=date value=2026-13-22>", "dd/mm/aaaa"),
+        ("<input type=time value=14:30>", "14:30"),
+        (
+            "<input type=datetime-local value=2026-12-22T14:30>",
+            "22/12/2026 14:30",
+        ),
+        ("<input type=month value=2026-12>", "dezembro de 2026"),
+        ("<input type=week value=2026-W52>", "Semana 52, 2026"),
+    ];
+    for (html, want) in cases {
+        assert_eq!(all(html), want, "{html}");
+    }
+    // O valor não muda o tamanho do campo.
+    let (r, _) = controls("<input type=date><input type=date value=2026-12-22>");
+    assert_eq!(r[0].w, r[1].w);
 }

@@ -88,6 +88,8 @@ pub enum Pseudo {
     Required(bool),
     /// `:read-only` / `:read-write` (o booleano é "só leitura").
     ReadOnly(bool),
+    /// `:in-range` / `:out-of-range` (o booleano é "dentro dos limites").
+    InRange(bool),
     /// `:popover-open`: popover aberto por `showPopover()`.
     PopoverOpen,
     /// `:fullscreen`: elemento em tela cheia (`requestFullscreen()`).
@@ -137,6 +139,10 @@ pub enum PseudoElement {
     FileSelectorButton,
     /// `::-webkit-scrollbar`: só decide se a barra aparece.
     Scrollbar,
+    /// `::-webkit-inner-spin-button`: as setas de `<input type="number">`.
+    SpinButton,
+    /// `::-webkit-calendar-picker-indicator`: o ícone dos campos de data.
+    PickerIndicator,
     /// `::slotted(x)`: os nós que o `<slot>` recebeu e casam
     /// [`Compound::slotted`].
     Slotted,
@@ -161,6 +167,8 @@ impl PseudoElement {
                 PseudoElement::FileSelectorButton
             }
             "-webkit-scrollbar" => PseudoElement::Scrollbar,
+            "-webkit-inner-spin-button" => PseudoElement::SpinButton,
+            "-webkit-calendar-picker-indicator" => PseudoElement::PickerIndicator,
             _ => PseudoElement::Other,
         }
     }
@@ -382,6 +390,8 @@ impl Compound {
                 Pseudo::Required(false) => ":optional".into(),
                 Pseudo::ReadOnly(true) => ":read-only".into(),
                 Pseudo::ReadOnly(false) => ":read-write".into(),
+                Pseudo::InRange(true) => ":in-range".into(),
+                Pseudo::InRange(false) => ":out-of-range".into(),
                 Pseudo::PopoverOpen => ":popover-open".into(),
                 Pseudo::Fullscreen => ":fullscreen".into(),
                 Pseudo::Always => String::new(),
@@ -405,6 +415,8 @@ impl Compound {
                 PseudoElement::Backdrop => "::backdrop",
                 PseudoElement::FileSelectorButton => "::file-selector-button",
                 PseudoElement::Scrollbar => "::-webkit-scrollbar",
+                PseudoElement::SpinButton => "::-webkit-inner-spin-button",
+                PseudoElement::PickerIndicator => "::-webkit-calendar-picker-indicator",
                 PseudoElement::Slotted => "::slotted",
                 PseudoElement::Other => "::-pseudo",
             });
@@ -689,6 +701,8 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "optional" => Pseudo::Required(false),
         "read-only" => Pseudo::ReadOnly(true),
         "read-write" => Pseudo::ReadOnly(false),
+        "in-range" => Pseudo::InRange(true),
+        "out-of-range" => Pseudo::InRange(false),
         "popover-open" => Pseudo::PopoverOpen,
         "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
         "defined" => Pseudo::Always,

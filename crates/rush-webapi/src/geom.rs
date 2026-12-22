@@ -109,6 +109,14 @@ impl rush_gfx::TextMeasurer for FallbackMeasurer {
     }
 }
 
+/// As fontes de verdade, se o embutidor as deu.
+pub(crate) fn measurer(s: &State) -> std::rc::Rc<dyn rush_gfx::TextMeasurer> {
+    match &s.measurer {
+        Some(m) => m.clone(),
+        None => std::rc::Rc::new(FallbackMeasurer),
+    }
+}
+
 fn is_connected_in_doc(doc: &rush_dom::Document, id: NodeId) -> bool {
     let mut cur = Some(id);
     while let Some(n) = cur {
@@ -439,13 +447,14 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         }
     }
     let empty_images = std::collections::HashMap::new();
+    let measurer = measurer(s);
     let positions = box_positions(s);
     let mut tree = rush_layout::layout_with_cache(
         &s.doc,
         &styles,
         width,
         height,
-        &FallbackMeasurer,
+        &*measurer,
         &empty_images,
         None,
         [0.0, 0.0],
@@ -471,7 +480,7 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     s.sync_styles = Some(c);
     let epoch = s.doc.epoch();
     s.boxes = Some((epoch, boxes));
-    // As medidas de texto daqui são aproximadas: valem os limites, mas quem
+    // As medidas de texto daqui podem ser aproximadas: valem os limites, mas quem
     // diz a posição (e se houve rolagem) é o layout do motor.
     for sc in &tree.scrolls {
         let b = s.box_scrolls.entry(sc.node).or_insert(BoxScroll {
@@ -611,6 +620,7 @@ pub(crate) fn box_positions(s: &State) -> std::collections::HashMap<NodeId, [f32
         .iter()
         .filter(|(_, b)| b.pos != [0.0; 2])
         .map(|(&n, b)| (n, b.pos))
+        .chain(s.field_scroll.iter().map(|(&n, &p)| (n, p)))
         .collect()
 }
 

@@ -14,7 +14,9 @@ tr { display: table-row; }
 td, th { display: table-cell; }
 iframe { border: 2px inset #767676; }
 img, svg, input, select, textarea, video, audio[controls], canvas, iframe, meter, progress { display: inline-block; }
-button { display: inline-flex; align-items: center; justify-content: center; text-align: center; box-sizing: border-box; }
+/* O conteúdo do botão flui como texto; quem o centra na altura é o layout. */
+button { display: inline-block; text-align: center; box-sizing: border-box; }
+meter, progress { vertical-align: -0.2em; }
 video { object-fit: contain; }
 /* Tela cheia (Fullscreen API § 4): o elemento ocupa o viewport por cima de tudo. */
 :not(:root):fullscreen { object-fit: contain; position: fixed !important; inset: 0 !important;
@@ -76,24 +78,44 @@ abbr[title] { text-decoration: underline; }
 
 hr { border: 1px solid #c4c4c4; margin: 0.5em auto; color: gray; }
 
-/* Controles com as medidas do Chrome (o tema nativo pinta a borda de 2px
-   como 1px arredondado; aqui 1px + 1px a mais de padding dá a mesma caixa). */
+/* Controles com as medidas do Chrome. A borda conta 2px e o desenho nativo é
+   uma linha de 1px (`-rush-native-border`) até a página mudar borda ou fundo. */
 input, button, select, textarea {
-  font-size: 13.333px; font-family: Arial, sans-serif; letter-spacing: normal;
+  font-size: 13.3333px; font-family: Arial, sans-serif; letter-spacing: normal;
   color: black; background-color: #ffffff; font-weight: normal; font-style: normal;
   line-height: normal; text-transform: none; text-indent: 0; text-align: start; text-shadow: none;
 }
-input { border: 1px solid #767676; border-radius: 2px; padding: 2px 3px; }
-textarea { border: 1px solid #767676; border-radius: 2px; padding: 3px; font-family: monospace; }
-select { border: 1px solid #767676; border-radius: 3px; padding: 1px 0 1px 4px; }
-button, input[type=submit], input[type=button], input[type=reset] {
-  text-align: center;
-  border: 1px solid #767676; border-radius: 3px; padding: 2px 7px; background-color: #efefef;
+input { border: 2px solid #767676; border-radius: 2px; padding: 1px 2px; -rush-native-border: 1; }
+input[type=search] { box-sizing: border-box; }
+input[type=date], input[type=time], input[type=datetime-local], input[type=month], input[type=week] {
+  padding: 0 0 0 1px; font-family: monospace;
 }
-input[type=checkbox] { margin: 3px 3px 3px 4px; padding: 0; border: 0; background: none; }
-input[type=radio] { margin: 3px 3px 0 5px; padding: 0; border: 0; background: none; }
+textarea {
+  border: 1px solid #767676; border-radius: 2px; padding: 2px; font-family: monospace;
+  white-space: pre-wrap; overflow: auto;
+}
+select { border: 1px solid #767676; border-radius: 3px; padding: 0; box-sizing: border-box; }
+button, input[type=submit], input[type=button], input[type=reset] {
+  text-align: center; box-sizing: border-box;
+  border: 2px solid #767676; border-radius: 3px; padding: 1px 6px; background-color: #efefef;
+  -rush-native-border: 1;
+}
+input:disabled, textarea:disabled {
+  color: #545454; background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3);
+  -rush-native-border: 1;
+}
+button:disabled, input[type=submit]:disabled, input[type=button]:disabled, input[type=reset]:disabled {
+  color: rgba(16, 16, 16, 0.3); background-color: rgba(239, 239, 239, 0.3);
+  border-color: rgba(118, 118, 118, 0.3); -rush-native-border: 1;
+}
+select:disabled { opacity: 0.7; border-color: rgba(118, 118, 118, 0.3); }
+input[type=checkbox] { margin: 3px 3px 3px 4px; padding: 0; border: 0; background: none; box-sizing: border-box; }
+input[type=radio] { margin: 3px 3px 0 5px; padding: 0; border: 0; background: none; box-sizing: border-box; }
 input[type=range] { margin: 2px; padding: 0; border: 0; background: none; }
-input[type=color] { width: 50px; height: 27px; padding: 1px 2px; background-color: #efefef; border-radius: 3px; }
+input[type=color] {
+  width: 50px; height: 27px; padding: 1px 2px; box-sizing: border-box;
+  border: 1px solid #767676; background-color: #efefef; border-radius: 3px;
+}
 :focus-visible { outline: auto 1px -webkit-focus-ring-color; }
 q::before { content: open-quote; }
 q::after { content: close-quote; }

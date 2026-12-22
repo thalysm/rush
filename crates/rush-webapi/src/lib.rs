@@ -31,6 +31,7 @@ mod dom;
 mod embedder;
 mod eme;
 mod encoding;
+mod fields;
 pub mod frames;
 mod geom;
 pub mod idna;
@@ -65,6 +66,7 @@ use rush_js::{ConsoleLevel, JsError, Runtime, Value};
 use rush_style::{Position, StyleContext};
 
 pub use autofill::{Polled, Visible};
+pub use fields::PickerAsk;
 pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
@@ -1022,6 +1024,14 @@ impl WebRuntime {
     /// Movimento do ponteiro: `pointermove`/`mousemove` e, se o elemento sob
     /// o ponteiro mudou, `mouseout`/`mouseover` (e os `*leave`/`*enter`).
     pub fn mouse_move(&mut self, page: &mut Page, x: f32, y: f32) {
+        if self.st().drag_field.is_some() {
+            self.inside(page, |_| {
+                with(|s| {
+                    fields::drag(s, (x, y));
+                    dom::sync_caret(s);
+                });
+            });
+        }
         if let Some(range_id) = self.st().active_range {
             self.inside(page, |rt| {
                 update_range_from_x(rt, range_id, x, false);
@@ -1252,13 +1262,21 @@ impl WebRuntime {
                         with(|s| s.active_media_scrub = Some(target));
                         scrub_media_from_x(target, x);
                     } else if with(|s| dom::is_editable_or_select(&s.doc, ft)) {
-                        position_caret_from_x(ft, x);
+                        let double = with(|s| {
+                            s.last_click.as_ref().is_some_and(|(t, lx, ly, ln)| {
+                                *ln == target
+                                    && t.elapsed() <= Duration::from_millis(500)
+                                    && (*lx - x).abs() <= 4.0
+                                    && (*ly - y).abs() <= 4.0
+                            })
+                        });
+                        fields::press(rt, ft, (x, y), mods, double);
                     }
                 }
             }
             checkpoint(rt);
             scripts::pump(rt);
-            with(|s| dom::sync_caret(s));
+            with(dom::sync_caret);
             ok
         })
     }
@@ -1272,6 +1290,7 @@ impl WebRuntime {
         button: Button,
         mods: Modifiers,
     ) -> bool {
+        self.st_mut().drag_field = None;
         let was_range = self.st_mut().active_range.take();
         if let Some(range_id) = was_range {
             self.inside(page, |rt| {
@@ -1342,6 +1361,7 @@ impl WebRuntime {
                 if let Some(sel) = clicked_select(target) {
                     cycle_select(rt, sel, 1);
                 }
+                fields::clicked(target, (x, y));
             }
             if b == 0 {
                 let now = std::time::Instant::now();
@@ -1376,7 +1396,7 @@ impl WebRuntime {
             }
             checkpoint(rt);
             scripts::pump(rt);
-            with(|s| dom::sync_caret(s));
+            with(dom::sync_caret);
             ok
         })
     }
@@ -1454,7 +1474,7 @@ impl WebRuntime {
             }
             checkpoint(rt);
             scripts::pump(rt);
-            with(|s| dom::sync_caret(s));
+            with(dom::sync_caret);
             ok
         })
     }
@@ -1470,6 +1490,7 @@ impl WebRuntime {
             }
             checkpoint(rt);
             scripts::pump(rt);
+            with(dom::sync_caret);
         });
     }
 
@@ -1490,6 +1511,7 @@ impl WebRuntime {
             }
             checkpoint(rt);
             scripts::pump(rt);
+            with(dom::sync_caret);
         });
     }
 
@@ -2536,6 +2558,9 @@ fn collect_detached(rt: &mut Runtime) {
                 s.started_scripts.remove(id);
                 s.canvases.remove(id);
                 s.img_blobs.remove(id);
+                s.carets.remove(id);
+                s.field_scroll.remove(id);
+                s.defaults.remove(id);
                 webgl::forget(s, *id);
             }
             freed += ids.len();
@@ -2614,25 +2639,6 @@ fn find_focus_target(mut cur: NodeId) -> Option<NodeId> {
         }
         cur = s.doc.parent(cur)?;
     })
-}
-
-fn position_caret_from_x(id: NodeId, x: f32) {
-    with(|s| {
-        let len = dom::editable_text(s, id).chars().count();
-        let pos = if let Some((_, boxes)) = &s.boxes {
-            if let Some(b) = boxes.get(&id) {
-                let rel = (x + s.scroll.0 - b.x - 4.0).max(0.0);
-                let approx = (rel / 8.0).round() as usize;
-                approx.min(len)
-            } else {
-                len
-            }
-        } else {
-            len
-        };
-        s.carets.insert(id, (pos, pos));
-        s.doc.touch();
-    });
 }
 
 fn media_controls_for_node(
@@ -2766,7 +2772,7 @@ fn update_range_from_x(rt: &mut Runtime, id: NodeId, x: f32, fire_change: bool) 
     });
     if let Some((val, diff)) = changed {
         if diff {
-            dom::set_attr(rt, id, "value", &val);
+            dom::set_editable_text(rt, id, &val);
             dom::fire(rt, Target::Node(id), "input", true);
         }
         if fire_change {
@@ -2886,6 +2892,19 @@ pub(crate) fn cycle_tab_focus_from(rt: &mut Runtime, reverse: bool, from: TabFro
     if let Some(n) = next {
         with(|s| frames::entering(s, reverse));
         dom::set_focus_node(rt, Some(n), true);
+        // Chegando pelo teclado, o texto vem selecionado (digitar troca
+        // tudo) e a data começa na ponta por onde se entrou.
+        with(|s| {
+            if s.focused != Some(n) {
+                return;
+            }
+            fields::focused(s, n, reverse);
+            if s.doc.is_tag(n, "input") {
+                let len = dom::editable_text(s, n).chars().count();
+                s.carets.insert(n, (0, len));
+            }
+            dom::sync_caret(s);
+        });
     }
 }
 
@@ -2896,6 +2915,12 @@ fn handle_default_key(
     text: &str,
     mods: Modifiers,
 ) -> bool {
+    let date = fields::date_kind(target);
+    if let Some(kind) = date.filter(|_| key != "Escape") {
+        if fields::date_key(rt, target, kind, key, text, mods) {
+            return true;
+        }
+    }
     if key == "Tab" && !mods.ctrl && !mods.alt && !mods.meta {
         cycle_tab_focus(rt, mods.shift);
         return true;
@@ -2977,7 +3002,7 @@ fn handle_default_key(
                 })
             });
             if let Some(v) = next_val {
-                dom::set_attr(rt, target, "value", &v);
+                dom::set_editable_text(rt, target, &v);
                 dom::fire(rt, Target::Node(target), "input", true);
                 dom::fire(rt, Target::Node(target), "change", true);
             }
@@ -3004,7 +3029,7 @@ fn handle_default_key(
         || (tag == "input"
             && matches!(
                 ty.as_str(),
-                "submit" | "button" | "reset" | "image" | "file"
+                "submit" | "button" | "reset" | "image" | "file" | "color"
             ))
     {
         if key == "Enter" || key == " " {
@@ -3021,12 +3046,53 @@ fn handle_default_key(
     }
 
     let ctrl = mods.ctrl || mods.meta;
+    if date.is_some() {
+        if ctrl && key.eq_ignore_ascii_case("c") {
+            with(|s| {
+                let v = fields::value_of(s, target);
+                if !v.is_empty() {
+                    s.clipboard_out = Some(v);
+                }
+            });
+            return true;
+        }
+        if key != "Enter" {
+            return false;
+        }
+    }
+    if fields::move_key(target, key, mods) {
+        return true;
+    }
+    if tag == "input" && ty == "number" && !ctrl && matches!(key, "ArrowUp" | "ArrowDown") {
+        fields::step_number(rt, target, if key == "ArrowUp" { 1 } else { -1 });
+        return true;
+    }
+    if matches!(key, "Backspace" | "Delete") {
+        if !readonly {
+            let next = with(|s| {
+                let (lo, hi) = fields::erase_range(s, target, key, ctrl)?;
+                let val = dom::editable_text(s, target);
+                let mut out = String::new();
+                out.extend(val.chars().take(lo));
+                out.extend(val.chars().skip(hi));
+                s.carets.insert(target, (lo, lo));
+                s.dirty_value = Some(target);
+                Some(out)
+            });
+            if let Some(v) = next {
+                dom::set_editable_text(rt, target, &v);
+                with(|s| fields::reveal(s, target));
+                dom::fire(rt, Target::Node(target), "input", true);
+            }
+        }
+        return true;
+    }
     if ctrl {
         if key.eq_ignore_ascii_case("a") {
             with(|s| {
                 let len = dom::editable_text(s, target).chars().count();
                 s.carets.insert(target, (0, len));
-                s.doc.touch();
+                s.doc.touch_node(target);
             });
             return true;
         }
@@ -3065,112 +3131,6 @@ fn handle_default_key(
     }
 
     match key {
-        "ArrowLeft" => {
-            with(|s| {
-                let len = dom::editable_text(s, target).chars().count();
-                let (a, c) = s.carets.get(&target).copied().unwrap_or((len, len));
-                let nc = if !mods.shift && a != c {
-                    a.min(c)
-                } else {
-                    c.saturating_sub(1)
-                };
-                let na = if mods.shift { a } else { nc };
-                s.carets.insert(target, (na, nc));
-                s.doc.touch();
-            });
-            true
-        }
-        "ArrowRight" => {
-            with(|s| {
-                let len = dom::editable_text(s, target).chars().count();
-                let (a, c) = s.carets.get(&target).copied().unwrap_or((len, len));
-                let nc = if !mods.shift && a != c {
-                    a.max(c).min(len)
-                } else {
-                    (c + 1).min(len)
-                };
-                let na = if mods.shift { a } else { nc };
-                s.carets.insert(target, (na, nc));
-                s.doc.touch();
-            });
-            true
-        }
-        "Home" => {
-            with(|s| {
-                let len = dom::editable_text(s, target).chars().count();
-                let (a, _) = s.carets.get(&target).copied().unwrap_or((len, len));
-                let na = if mods.shift { a } else { 0 };
-                s.carets.insert(target, (na, 0));
-                s.doc.touch();
-            });
-            true
-        }
-        "End" => {
-            with(|s| {
-                let len = dom::editable_text(s, target).chars().count();
-                let (a, _) = s.carets.get(&target).copied().unwrap_or((len, len));
-                let na = if mods.shift { a } else { len };
-                s.carets.insert(target, (na, len));
-                s.doc.touch();
-            });
-            true
-        }
-        "Backspace" => {
-            if !readonly {
-                let next = with(|s| {
-                    let val = dom::editable_text(s, target);
-                    let len = val.chars().count();
-                    let (a, c) = s.carets.get(&target).copied().unwrap_or((len, len));
-                    let (lo, hi) = (a.min(c).min(len), a.max(c).min(len));
-                    let (del_lo, del_hi) = if lo != hi {
-                        (lo, hi)
-                    } else if lo > 0 {
-                        (lo - 1, lo)
-                    } else {
-                        return None;
-                    };
-                    let mut out = String::new();
-                    out.extend(val.chars().take(del_lo));
-                    out.extend(val.chars().skip(del_hi));
-                    s.carets.insert(target, (del_lo, del_lo));
-                    s.dirty_value = Some(target);
-                    Some(out)
-                });
-                if let Some(v) = next {
-                    dom::set_editable_text(rt, target, &v);
-                    dom::fire(rt, Target::Node(target), "input", true);
-                }
-            }
-            true
-        }
-        "Delete" => {
-            if !readonly {
-                let next = with(|s| {
-                    let val = dom::editable_text(s, target);
-                    let len = val.chars().count();
-                    let (a, c) = s.carets.get(&target).copied().unwrap_or((len, len));
-                    let (lo, hi) = (a.min(c).min(len), a.max(c).min(len));
-                    let (del_lo, del_hi) = if lo != hi {
-                        (lo, hi)
-                    } else if hi < len {
-                        (hi, hi + 1)
-                    } else {
-                        return None;
-                    };
-                    let mut out = String::new();
-                    out.extend(val.chars().take(del_lo));
-                    out.extend(val.chars().skip(del_hi));
-                    s.carets.insert(target, (del_lo, del_lo));
-                    s.dirty_value = Some(target);
-                    Some(out)
-                });
-                if let Some(v) = next {
-                    dom::set_editable_text(rt, target, &v);
-                    dom::fire(rt, Target::Node(target), "input", true);
-                }
-            }
-            true
-        }
         "Enter" => {
             if tag == "textarea" || contenteditable {
                 if !readonly {
@@ -3212,6 +3172,10 @@ fn handle_default_key(
 }
 
 fn insert_text_into(rt: &mut Runtime, target: NodeId, text: &str) {
+    if let Some(kind) = fields::date_kind(target) {
+        fields::date_text(rt, target, kind, text);
+        return;
+    }
     let next = with(|s| {
         let e = s.doc.element(target)?;
         if e.attr("disabled").is_some() || e.attr("readonly").is_some() {
@@ -3220,13 +3184,34 @@ fn insert_text_into(rt: &mut Runtime, target: NodeId, text: &str) {
         if !dom::is_editable_or_select(&s.doc, target) || s.doc.is_tag(target, "select") {
             return None;
         }
+        let max = match &*e.tag {
+            "input" | "textarea" => e.attr("maxlength").and_then(|v| v.trim().parse().ok()),
+            _ => None,
+        };
         let val = dom::editable_text(s, target);
+        let mut text = fields::filter_typed(s, target, text);
         let len = val.chars().count();
         let (a, c) = s.carets.get(&target).copied().unwrap_or((len, len));
         let (lo, hi) = (a.min(c).min(len), a.max(c).min(len));
+        if let Some(max) = max {
+            // `maxlength` conta em unidades UTF-16, como o `length` do JS.
+            let kept = val.chars().take(lo).chain(val.chars().skip(hi));
+            let mut room = usize::saturating_sub(max, kept.map(char::len_utf16).sum());
+            text = text
+                .chars()
+                .take_while(|c| {
+                    let fits = c.len_utf16() <= room;
+                    room -= if fits { c.len_utf16() } else { 0 };
+                    fits
+                })
+                .collect();
+        }
+        if text.is_empty() {
+            return None;
+        }
         let mut out = String::new();
         out.extend(val.chars().take(lo));
-        out.push_str(text);
+        out.push_str(&text);
         out.extend(val.chars().skip(hi));
         let new_pos = lo + text.chars().count();
         s.carets.insert(target, (new_pos, new_pos));
@@ -3235,6 +3220,7 @@ fn insert_text_into(rt: &mut Runtime, target: NodeId, text: &str) {
     });
     if let Some(v) = next {
         dom::set_editable_text(rt, target, &v);
+        with(|s| fields::reveal(s, target));
         dom::fire(rt, Target::Node(target), "input", true);
     }
 }

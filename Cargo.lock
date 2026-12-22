@@ -1691,6 +1691,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rush-forms"
+version = "0.1.0"
+
+[[package]]
 name = "rush-gfx"
 version = "0.1.0"
 
@@ -1724,6 +1728,7 @@ version = "0.1.0"
 dependencies = [
  "rush-css",
  "rush-dom",
+ "rush-forms",
  "rush-gfx",
  "rush-html",
  "rush-style",
@@ -1814,6 +1819,7 @@ version = "0.1.0"
 dependencies = [
  "rush-css",
  "rush-dom",
+ "rush-forms",
  "rush-gfx",
  "rush-html",
  "rush-unicode",
@@ -1879,6 +1885,7 @@ dependencies = [
  "rush-css",
  "rush-dom",
  "rush-engine",
+ "rush-forms",
  "rush-gfx",
  "rush-html",
  "rush-image",
@@ -1888,6 +1895,7 @@ dependencies = [
  "rush-media",
  "rush-storage",
  "rush-style",
+ "rush-unicode",
  "rush-wasm",
  "rush-wat",
  "rush-webgl",

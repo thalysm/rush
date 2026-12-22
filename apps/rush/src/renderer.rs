@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -36,7 +37,7 @@ use rush_ipc::{
     InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport, WsEventMsg,
 };
 use rush_paint::Canvas;
-use rush_text::Fonts;
+use rush_text::{DocFonts, Fonts};
 use rush_webapi::{DomMutation, MediaCmd, Modifiers, PickedFileData};
 
 use crate::convert;
@@ -625,7 +626,8 @@ struct Renderer {
     out: Arc<Out>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
-    fonts: Fonts,
+    /// Também medem o texto para o JS (`rush_text::DocFonts`).
+    fonts: Rc<Fonts>,
     cfg: Config,
     thread_mode: bool,
     nav: u64,
@@ -785,7 +787,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
     );
 
     let fonts = match Fonts::system() {
-        Ok(f) => f,
+        Ok(f) => Rc::new(f),
         Err(e) => {
             eprintln!("rush --renderer: {e}");
             return;
@@ -1353,7 +1355,7 @@ impl Renderer {
                     if dynamic {
                         p.pending_images = p.pending_images.saturating_sub(1);
                     }
-                    let n = webfonts::register(&self.fonts, p.font_owner, fonts);
+                    let n = webfonts::register(&*self.fonts, p.font_owner, fonts);
                     if n > 0 {
                         p.page.stats.fonts += n;
                         if let Some(l) = p.live.as_mut() {
@@ -1830,7 +1832,7 @@ impl Renderer {
         requested_images.extend(page.images.keys().map(|k| k.to_string()));
         let font_owner = webfonts::owner(0, nav);
         let t0 = Instant::now();
-        page.stats.fonts = webfonts::register(&self.fonts, font_owner, fonts);
+        page.stats.fonts = webfonts::register(&*self.fonts, font_owner, fonts);
         page.stats.font_ms += t0.elapsed().as_millis() as u32;
         self.fonts.retain_owners(|o| o == font_owner);
         // Páginas internas não rodam JS, exceto as privilegiadas
@@ -1860,7 +1862,12 @@ impl Renderer {
             self.platform.bind(pj.platform_inbox(), waker);
             pj
         });
+        // O foco e o que estava sendo digitado eram do documento anterior.
+        rush_style::set_focus(None, false);
+        rush_style::fields::reset();
         let js = js.map(|mut j| {
+            let fonts = DocFonts::new(self.fonts.clone(), font_owner);
+            j.web().set_text_measurer(Rc::new(fonts));
             if !privileged {
                 self.debug_new_page(&mut j);
             }
@@ -2178,7 +2185,7 @@ impl Renderer {
             p.want_scroll.unwrap_or(p.scroll_y),
             visible,
             live_boxes,
-            &self.fonts,
+            &*self.fonts,
         );
         if out.dirty {
             // Documento mudou: estilos e layout incrementais/do zero, quando couber
@@ -2458,6 +2465,7 @@ impl Renderer {
             InputEvent::MouseLeave => {
                 self.mouse = None;
                 self.hover(None);
+                self.spin_hover(None);
                 self.set_link(None);
             }
             InputEvent::Click {
@@ -2514,7 +2522,7 @@ impl Renderer {
         let point = point.map(|(x, y)| ((x, y + p.scroll_y), (x, y)));
         self.fonts.set_scope(Some(p.font_owner));
         let t0 = Instant::now();
-        if let Some(up) = live.hover_at(&p.page, point, &self.fonts, now) {
+        if let Some(up) = live.hover_at(&p.page, point, &*self.fonts, now) {
             if up.full {
                 p.layout_ms = t0.elapsed().as_millis() as u32;
                 if let Some(js) = p.js.as_mut() {
@@ -2535,7 +2543,7 @@ impl Renderer {
         let Some(p) = self.page.as_mut() else { return };
         let Some(live) = p.live.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
-        if let Some(up) = live.states_changed(&p.page, nodes, &self.fonts, now) {
+        if let Some(up) = live.states_changed(&p.page, nodes, &*self.fonts, now) {
             if up.full {
                 if let Some(js) = p.js.as_mut() {
                     js.sync_boxes(&p.page, live);
@@ -2607,7 +2615,7 @@ impl Renderer {
                 crate::json::now_secs(),
             );
             self.fonts.set_scope(Some(p.font_owner));
-            session.doc = Some(p.page.print(&self.fonts, &o, &*self.loader));
+            session.doc = Some(p.page.print(&*self.fonts, &o, &*self.loader));
             session.options = options.to_string();
         }
         let Some(doc) = session.doc.as_ref() else {
@@ -2622,7 +2630,7 @@ impl Renderer {
             data: Vec::new(),
         };
         let raster = |page: &print::PrintPage, scale: f32, out: &mut rush_ipc::PrintOut| {
-            let (w, h, px) = print::rasterize_page(page, scale, &self.fonts);
+            let (w, h, px) = print::rasterize_page(page, scale, &*self.fonts);
             out.width = w;
             out.height = h;
             out.data = px.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -2648,8 +2656,8 @@ impl Renderer {
                 out.data = print::write_pdf(
                     doc,
                     &which,
-                    &self.fonts,
-                    &self.fonts,
+                    &*self.fonts,
+                    &*self.fonts,
                     &jpeg,
                     Some(crate::json::now_secs() as i64),
                 );
@@ -2709,7 +2717,7 @@ impl Renderer {
                 let q_chars: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
                 if !q_chars.is_empty() {
                     self.fonts.set_scope(Some(p.font_owner));
-                    let fonts: &dyn rush_gfx::TextMeasurer = &self.fonts;
+                    let fonts: &dyn rush_gfx::TextMeasurer = &*self.fonts;
                     for item in &live.tree.items {
                         let DisplayItem::Text {
                             x,
@@ -2819,6 +2827,29 @@ impl Renderer {
         if let Some(js) = p.js.as_mut() {
             js.aim(target);
         }
+        self.spin_hover(target);
+    }
+
+    /// As setas de um número aparecem com o ponteiro em cima dele.
+    fn spin_hover(&mut self, target: Option<rush_dom::NodeId>) {
+        let Some(p) = self.page.as_mut() else { return };
+        let doc = &mut p.page.doc;
+        let number = target.filter(|n| {
+            doc.element(*n).is_some_and(|e| {
+                &*e.tag == "input"
+                    && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("number"))
+            })
+        });
+        let old = rush_style::fields::spin_hover();
+        if number == old {
+            return;
+        }
+        rush_style::fields::set_spin_hover(number);
+        let known = old.filter(|n| n.index() < doc.len());
+        for n in known.into_iter().chain(number) {
+            doc.touch_node(n);
+        }
+        p.dom_dirty = true;
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) {
@@ -2829,13 +2860,13 @@ impl Renderer {
                 let dy = y - p.sel_drag_origin.1;
                 if p.sel_moved || (dx * dx + dy * dy).sqrt() > 3.0 {
                     p.sel_moved = true;
-                    ensure_text_runs(p, &self.fonts);
+                    ensure_text_runs(p, &*self.fonts);
                     if let Some(anchor) = p.sel_anchor {
                         self.fonts.set_scope(Some(p.font_owner));
                         if let Some(focus) =
-                            rush_engine::hit_test_text(&p.text_runs, x, y + p.scroll_y, &self.fonts)
+                            rush_engine::hit_test_text(&p.text_runs, x, y + p.scroll_y, &*self.fonts)
                         {
-                            apply_page_selection(p, anchor, focus, &self.fonts);
+                            apply_page_selection(p, anchor, focus, &*self.fonts);
                             updated_sel = true;
                         }
                     }
@@ -2872,7 +2903,7 @@ impl Renderer {
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
                 self.fonts.set_scope(Some(p.font_owner));
-                let _ = js.mouse_down(&mut p.page, x, y, b, mods(m), view, &self.fonts);
+                let _ = js.mouse_down(&mut p.page, x, y, b, mods(m), view, &*self.fonts);
                 text_focus = js.has_text_focus(&p.page);
                 js_cleared_sel = js.take_selection_cleared();
             }
@@ -2907,16 +2938,16 @@ impl Renderer {
                 && (*lx - x).abs() <= 4.0
                 && (*ly - y).abs() <= 4.0
         });
-        ensure_text_runs(p, &self.fonts);
+        ensure_text_runs(p, &*self.fonts);
         self.fonts.set_scope(Some(p.font_owner));
         if is_dbl {
             p.sel_last_click = None;
             p.sel_dragging = false;
             p.sel_moved = true;
             if let Some((a, b)) =
-                rush_engine::word_range_at(&p.text_runs, doc_x, doc_y, &self.fonts)
+                rush_engine::word_range_at(&p.text_runs, doc_x, doc_y, &*self.fonts)
             {
-                apply_page_selection(p, a, b, &self.fonts);
+                apply_page_selection(p, a, b, &*self.fonts);
             } else {
                 clear_page_selection(p);
             }
@@ -2930,7 +2961,7 @@ impl Renderer {
         if clear_page_selection(p) {
             self.full = true;
         }
-        p.sel_anchor = rush_engine::hit_test_text(&p.text_runs, doc_x, doc_y, &self.fonts);
+        p.sel_anchor = rush_engine::hit_test_text(&p.text_runs, doc_x, doc_y, &*self.fonts);
         p.sel_focus = p.sel_anchor;
     }
 
@@ -2958,7 +2989,7 @@ impl Renderer {
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
                 self.fonts.set_scope(Some(p.font_owner));
-                let ok = js.mouse_up(&mut p.page, x, y, b, mods(m), view, &self.fonts);
+                let ok = js.mouse_up(&mut p.page, x, y, b, mods(m), view, &*self.fonts);
                 if js.take_selection_cleared() && clear_page_selection(p) {
                     self.full = true;
                 }
@@ -3050,7 +3081,7 @@ impl Renderer {
             mods(m),
             scrolling,
             view,
-            &self.fonts,
+            &*self.fonts,
         )
     }
 
@@ -3182,9 +3213,9 @@ impl Renderer {
                 }
             } else if key.eq_ignore_ascii_case("a") || code == "KeyA" {
                 if let Some(p) = self.page.as_mut() {
-                    ensure_text_runs(p, &self.fonts);
+                    ensure_text_runs(p, &*self.fonts);
                     if let Some((a, b)) = rush_engine::select_all_range(&p.text_runs) {
-                        apply_page_selection(p, a, b, &self.fonts);
+                        apply_page_selection(p, a, b, &*self.fonts);
                         self.full = true;
                     }
                     return;
@@ -3385,7 +3416,7 @@ impl Renderer {
         match p.live.as_mut() {
             Some(l) if (l.width - vw).abs() <= 0.5 && (l.height - vh).abs() <= 0.5 => {}
             Some(l) => {
-                l.resize(&p.page, vw, vh, &self.fonts, now);
+                l.resize(&p.page, vw, vh, &*self.fonts, now);
                 fresh = true;
             }
             None => {
@@ -3394,7 +3425,7 @@ impl Renderer {
                     &p.page,
                     vw,
                     vh,
-                    &self.fonts,
+                    &*self.fonts,
                     now,
                     p.js.is_some(),
                 ));
@@ -3439,7 +3470,7 @@ impl Renderer {
         self.fonts.set_scope(Some(p.font_owner));
         let view = Rect::new(0.0, p.scroll_y, vw, vh);
         let t0 = Instant::now();
-        let up = live.frame(&p.page, now, view, &self.fonts);
+        let up = live.frame(&p.page, now, view, &*self.fonts);
         if crate::vstats::on() {
             VS_REBUILD.add(up.full as u64);
         }
@@ -3624,7 +3655,7 @@ impl Renderer {
             s,
             scroll,
             &damage,
-            &self.fonts,
+            &*self.fonts,
         );
         self.perf.frame(t_ras.elapsed());
         if crate::vstats::on() && self.vstat_pending {
@@ -3762,11 +3793,11 @@ impl Renderer {
                     c.fill_rect(sr, col);
                 }
             }
-            c.draw_list(&live.tree.fixed, 0.0, 0.0, s, &self.fonts);
+            c.draw_list(&live.tree.fixed, 0.0, 0.0, s, &*self.fonts);
             devtools::paint(
                 &self.devtools,
                 p,
-                &self.fonts,
+                &*self.fonts,
                 (s, self.view.width, self.view.height),
                 &mut c,
                 scroll as f32,
@@ -3780,7 +3811,7 @@ impl Renderer {
             &live.tree,
             s,
             scroll,
-            &self.fonts,
+            &*self.fonts,
             clear,
         );
         // A rolagem mexeu na superfície inteira (o deslocamento acima), não só
@@ -3834,7 +3865,7 @@ impl Renderer {
                 scroll,
                 (pw, ph),
                 &video_damage,
-                &self.fonts,
+                &*self.fonts,
                 &mut self.composited,
             ),
         };
@@ -3882,7 +3913,7 @@ impl Renderer {
         let Some(p) = self.page.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
         let t0 = Instant::now();
-        let tree = p.page.layout(w, vh, &self.fonts);
+        let tree = p.page.layout(w, vh, &*self.fonts);
         let layout_ms = t0.elapsed().as_millis();
         let pw = w.round().max(1.0) as u32;
         let h = (tree.height.ceil() as u32).clamp(vh.round().max(1.0) as u32, max_h);
@@ -3895,8 +3926,8 @@ impl Renderer {
             } else {
                 c.clear(tree.background);
             }
-            c.draw_list(&tree.items, 0.0, 0.0, 1.0, &self.fonts);
-            c.draw_list(&tree.fixed, 0.0, 0.0, 1.0, &self.fonts);
+            c.draw_list(&tree.items, 0.0, 0.0, 1.0, &*self.fonts);
+            c.draw_list(&tree.fixed, 0.0, 0.0, 1.0, &*self.fonts);
         }
         let slots = frames::slots(&p.page, None, &tree, 1.0, 0, (pw, h));
         if !slots.is_empty() || self.frames.inner() {
@@ -3909,7 +3940,7 @@ impl Renderer {
                 &tree,
                 1.0,
                 0,
-                &self.fonts,
+                &*self.fonts,
                 clear,
             );
             self.out
@@ -4405,7 +4436,7 @@ mod tests {
         let loader = IpcLoader::new(out.clone());
         let platform = IpcPlatform::new(out.clone());
         let (tx, _rx) = mpsc::channel();
-        let fonts = Fonts::system().expect("system fonts");
+        let fonts = Rc::new(Fonts::system().expect("system fonts"));
         let mut r = Renderer {
             out,
             tx,

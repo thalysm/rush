@@ -426,6 +426,20 @@ impl Document {
         self.log(Change::Full);
     }
 
+    /// O que um campo mostra mudou sem o documento mudar (cursor, seleção, a
+    /// parte ativa de uma data): refaz só ele, como na troca do `value`.
+    pub fn touch_node(&mut self, id: NodeId) {
+        self.epoch += 1;
+        self.log(Change::Attr {
+            node: id,
+            style: false,
+            detail: Some(Box::new(AttrChange {
+                name: "value".into(),
+                tokens: Vec::new(),
+            })),
+        });
+    }
+
     /// Identidade deste documento: posições do diário de outro não valem.
     pub fn serial(&self) -> u64 {
         self.serial

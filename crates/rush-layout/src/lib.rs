@@ -20,6 +20,7 @@
 //! Flex, grid, tabelas, colunas de texto e o contexto inline moram em módulos
 //! próprios.
 
+mod control;
 mod flex;
 mod grid;
 mod inline;
@@ -29,6 +30,7 @@ pub mod probe;
 pub mod selection;
 mod table;
 
+pub use control::{field_geom, FieldDate, FieldGeom, FieldRow, FieldText};
 pub use selection::{
     collect_text_runs, extract_selected_text, hit_test_text, hit_test_text_strict,
     select_all_range, selection_rects, word_range_at, TextPos, TextRun,
@@ -283,39 +285,6 @@ impl LayoutCache {
     pub fn cached_intrinsics(&self) -> usize {
         self.widths.len()
     }
-}
-
-/// O que um controle de formulário mostra (ver `Lay::control_info`).
-struct Control {
-    node: NodeId,
-    label: String,
-    content_w: f32,
-    rows: f32,
-    placeholder: bool,
-    kind: CtlKind,
-}
-
-/// Desenho nativo de um controle.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum CtlKind {
-    /// Campo de texto (valor ou placeholder).
-    Text,
-    /// Botão: rótulo centralizado.
-    Button,
-    /// `select`: rótulo e seta.
-    Select,
-    Check {
-        radio: bool,
-        checked: bool,
-    },
-    /// `range`: trilho e polegar na fração do valor.
-    Range {
-        frac: f32,
-    },
-    /// `color`: amostra da cor.
-    Swatch(Color),
-    /// `appearance: none`: só a caixa do CSS.
-    Plain,
 }
 
 /// Marca de cor de um item (dono e propriedade).
@@ -1566,6 +1535,16 @@ fn border_item(rect: Rect, radii: Radii, widths: [f32; 4], colors: [Color; 4]) -
     }
 }
 
+/// Larguras da borda no desenho: a nativa dos controles conta 2px e é uma
+/// linha de 1px, como no Chrome.
+fn native_edge(s: &ComputedStyle) -> [f32; 4] {
+    if s.native_border && s.border_width == [2.0; 4] && !s.ext().appearance_none {
+        [1.0; 4]
+    } else {
+        s.border_width
+    }
+}
+
 /// Ordem da árvore (pré-ordem) de cada nó, indexada pelo id; nós fora da
 /// árvore ficam com `u32::MAX`.
 fn tree_order(doc: &Document) -> Vec<u32> {
@@ -2121,13 +2100,7 @@ impl<'a> Lay<'a> {
     }
 
     fn line_box(&self, s: &ComputedStyle) -> (f32, f32) {
-        let lm = self.m.line_metrics(&s.font());
-        let lh = match s.line_height {
-            rush_style::LineHeight::Normal => lm.ascent + lm.descent + lm.line_gap,
-            _ => s.line_height_px(),
-        };
-        let half = (lh - (lm.ascent + lm.descent)) / 2.0;
-        (half + lm.ascent, lh)
+        control::line_box(self.m, s)
     }
 
     /// Altura de linha em px, com `normal` vindo das métricas da fonte.
@@ -2277,7 +2250,7 @@ impl<'a> Lay<'a> {
         // altura intrínsecas como no inline, e o desenho nativo dentro.
         let control = match self.doc.element(node) {
             Some(e) if matches!(&*e.tag, "input" | "textarea" | "select") => {
-                self.control_info(node, e, s)
+                control::control_info(self.doc, self.m, node, e, s)
             }
             _ => None,
         };
@@ -2431,19 +2404,12 @@ impl<'a> Lay<'a> {
         };
         let mut out_margin = 0.0f32;
         let mut ch = if let Some(c) = &control {
-            let lh = self.line_h(s);
-            let h = hd.def.unwrap_or(match c.kind {
-                CtlKind::Check { .. } => 13.0,
-                CtlKind::Range { .. } => 16.0,
-                CtlKind::Plain => 0.0,
-                _ => lh * c.rows,
-            });
+            let h = hd.def.unwrap_or(c.content_h.min(hd.max).max(hd.min));
             if s.visible {
-                self.control_paint(c, s, Rect::new(cx, cy, hz.w, h), true);
+                self.control_paint(c, s, Rect::new(cx, cy, hz.w, h));
             }
-            if !matches!(c.kind, CtlKind::Check { .. }) {
-                let line = if c.rows > 1.0 { h } else { lh };
-                self.note_base(cy + (h - line) / 2.0 + self.line_box(s).0);
+            if let Some(base) = self.control_base(c, s, h) {
+                self.note_base(cy + base);
             }
             h
         } else if replaced {
@@ -3155,7 +3121,7 @@ impl<'a> Lay<'a> {
             }
         } else if s.has_border() {
             add_tagged(
-                border_item(rect, radii, s.border_width, s.border_colors()),
+                border_item(rect, radii, native_edge(s), s.border_colors()),
                 tag_of(s, TagProp::Border),
             );
         }
@@ -4107,326 +4073,6 @@ impl<'a> Lay<'a> {
             image: pic.image.clone(),
             alpha: 1.0,
         });
-    }
-
-    /// O que um controle de formulário mostra (texto, largura intrínseca do
-    /// conteúdo, linhas e o desenho nativo). `None`: não aparece.
-    fn control_info(&self, node: NodeId, e: &ElementData, s: &ComputedStyle) -> Option<Control> {
-        let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
-        let font = s.font();
-        let char_w = self.m.advance("0", &font);
-        let native = !s.ext().appearance_none;
-        let mut c = Control {
-            node,
-            label: String::new(),
-            content_w: 0.0,
-            rows: 1.0,
-            placeholder: false,
-            kind: CtlKind::Text,
-        };
-        match &*e.tag {
-            "input" => match ty.as_str() {
-                "hidden" | "image" | "file" => return None,
-                "checkbox" | "radio" => {
-                    let checked = e.attr("checked").is_some();
-                    c.kind = if native {
-                        CtlKind::Check {
-                            radio: ty == "radio",
-                            checked,
-                        }
-                    } else {
-                        CtlKind::Plain
-                    };
-                    c.content_w = if native { 13.0 } else { 0.0 };
-                }
-                "range" => {
-                    let num = |n: &str, d: f32| {
-                        e.attr(n)
-                            .and_then(|v| v.trim().parse::<f32>().ok())
-                            .unwrap_or(d)
-                    };
-                    let (lo, hi) = (num("min", 0.0), num("max", 100.0));
-                    let v = num("value", (lo + hi) / 2.0);
-                    let frac = if hi > lo {
-                        ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    c.kind = if native {
-                        CtlKind::Range { frac }
-                    } else {
-                        CtlKind::Plain
-                    };
-                    c.content_w = 129.0;
-                }
-                "color" => {
-                    c.kind = CtlKind::Swatch(
-                        e.attr("value")
-                            .and_then(|v| {
-                                let h = v.trim().strip_prefix('#')?;
-                                let n = u32::from_str_radix(h, 16).ok().filter(|_| h.len() == 6)?;
-                                Some(Color::rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
-                            })
-                            .unwrap_or(Color::BLACK),
-                    );
-                    c.content_w = 44.0;
-                }
-                "submit" | "button" | "reset" => {
-                    let default = match ty.as_str() {
-                        "submit" => "Enviar",
-                        "reset" => "Redefinir",
-                        _ => "",
-                    };
-                    c.label = e.attr("value").unwrap_or(default).to_string();
-                    c.content_w = self.m.advance(&c.label, &font);
-                    c.kind = CtlKind::Button;
-                }
-                _ => {
-                    c.label = match e.attr("value").filter(|v| !v.is_empty()) {
-                        Some(v) if ty == "password" => "•".repeat(v.chars().count()),
-                        Some(v) => v.to_string(),
-                        None => {
-                            c.placeholder = true;
-                            e.attr("placeholder").unwrap_or("").to_string()
-                        }
-                    };
-                    let size = e
-                        .attr("size")
-                        .and_then(|v| v.parse::<f32>().ok())
-                        .unwrap_or(20.0);
-                    c.content_w = size * char_w;
-                }
-            },
-            "textarea" => {
-                let cols = e
-                    .attr("cols")
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .unwrap_or(20.0);
-                c.rows = e
-                    .attr("rows")
-                    .and_then(|v| v.parse::<f32>().ok())
-                    .unwrap_or(2.0);
-                let text = e
-                    .attr("value")
-                    .map(str::to_string)
-                    .unwrap_or_else(|| self.doc.text_content(node));
-                c.label = text.lines().next().unwrap_or("").to_string();
-                if c.label.is_empty() {
-                    c.placeholder = true;
-                    c.label = e.attr("placeholder").unwrap_or("").to_string();
-                }
-                c.content_w = cols * char_w;
-            }
-            _ => {
-                // select: opção marcada ou a primeira.
-                let doc = self.doc;
-                let opts: Vec<NodeId> = doc
-                    .descendants(node)
-                    .filter(|&n| doc.is_tag(n, "option"))
-                    .collect();
-                let chosen = opts
-                    .iter()
-                    .copied()
-                    .find(|&o| {
-                        doc.element(o)
-                            .is_some_and(|el| el.attr("selected").is_some())
-                    })
-                    .or(opts.first().copied());
-                c.label = chosen
-                    .map(|o| doc.text_content(o).trim().to_string())
-                    .unwrap_or_default();
-                let widest = opts
-                    .iter()
-                    .map(|&o| self.m.advance(doc.text_content(o).trim(), &font))
-                    .fold(0.0f32, f32::max);
-                // Espaço da seta (como no Chrome: ~20px à direita).
-                c.content_w = widest + if native { 20.0 } else { 0.0 };
-                c.kind = if native {
-                    CtlKind::Select
-                } else {
-                    CtlKind::Text
-                };
-            }
-        }
-        Some(c)
-    }
-
-    /// Desenha o conteúdo de um controle (texto, marca, trilho...) na
-    /// content box `content`.
-    fn control_paint(&mut self, c: &Control, s: &ComputedStyle, content: Rect, centered: bool) {
-        let accent = s.inh().accent_color.unwrap_or(Color::rgb(0x00, 0x75, 0xff));
-        let font = s.font();
-        match c.kind {
-            CtlKind::Check { radio, checked } => {
-                let size = content.w.min(content.h).max(0.0);
-                let r = Rect::new(
-                    content.x + (content.w - size) / 2.0,
-                    content.y + (content.h - size) / 2.0,
-                    size,
-                    size,
-                );
-                let radius = if radio { size / 2.0 } else { 2.0 };
-                let edge = if checked {
-                    accent
-                } else {
-                    Color::rgb(0x76, 0x76, 0x76)
-                };
-                self.push(DisplayItem::RoundRect {
-                    rect: r,
-                    radii: Radii::uniform(radius),
-                    color: edge,
-                });
-                let fill = if checked && !radio {
-                    accent
-                } else {
-                    Color::WHITE
-                };
-                self.push(DisplayItem::RoundRect {
-                    rect: r.inset(1.0),
-                    radii: Radii::uniform((radius - 1.0).max(0.0)),
-                    color: fill,
-                });
-                if checked && radio {
-                    let k = size * 0.27;
-                    self.push(DisplayItem::RoundRect {
-                        rect: r.inset(size / 2.0 - k),
-                        radii: Radii::uniform(k),
-                        color: accent,
-                    });
-                } else if checked {
-                    // Marca de seleção: dois traços brancos.
-                    let u = size / 13.0;
-                    let pts = [(3.0, 6.5), (5.5, 9.0), (10.0, 4.0)];
-                    for w in pts.windows(2) {
-                        let (a, b) = (w[0], w[1]);
-                        let steps = 8;
-                        for i in 0..=steps {
-                            let t = i as f32 / steps as f32;
-                            let (px, py) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-                            self.push(DisplayItem::RoundRect {
-                                rect: Rect::new(
-                                    r.x + (px - 0.9) * u,
-                                    r.y + (py - 0.9) * u,
-                                    1.8 * u,
-                                    1.8 * u,
-                                ),
-                                radii: Radii::uniform(0.9 * u),
-                                color: Color::WHITE,
-                            });
-                        }
-                    }
-                }
-            }
-            CtlKind::Range { frac } => {
-                let th = 16.0f32.min(content.h);
-                let cy = content.y + content.h / 2.0;
-                let track = Rect::new(content.x, cy - 2.0, content.w, 4.0);
-                self.push(DisplayItem::RoundRect {
-                    rect: track,
-                    radii: Radii::uniform(2.0),
-                    color: Color::rgb(0xb2, 0xb2, 0xb2),
-                });
-                self.push(DisplayItem::RoundRect {
-                    rect: track.inset(1.0),
-                    radii: Radii::uniform(1.0),
-                    color: Color::rgb(0xef, 0xef, 0xef),
-                });
-                let tx = content.x + (content.w - th) * frac;
-                self.push(DisplayItem::RoundRect {
-                    rect: Rect::new(content.x, cy - 2.0, tx - content.x + th / 2.0, 4.0),
-                    radii: Radii::uniform(2.0),
-                    color: accent,
-                });
-                self.push(DisplayItem::RoundRect {
-                    rect: Rect::new(tx, cy - th / 2.0, th, th),
-                    radii: Radii::uniform(th / 2.0),
-                    color: accent,
-                });
-            }
-            CtlKind::Swatch(col) => {
-                let r = content.inset(2.0);
-                self.push(DisplayItem::Rect {
-                    rect: r,
-                    color: Color::rgb(0x76, 0x76, 0x76),
-                });
-                self.push(DisplayItem::Rect {
-                    rect: r.inset(1.0),
-                    color: col,
-                });
-            }
-            CtlKind::Plain => {}
-            CtlKind::Text | CtlKind::Button | CtlKind::Select => {
-                if c.kind == CtlKind::Select {
-                    // Seta do Chrome: um "v" fino à direita.
-                    let col = s.color;
-                    let (ax, ay) = (content.right() - 11.0, content.y + content.h / 2.0 - 2.0);
-                    for i in 0..=8 {
-                        let f = i as f32;
-                        self.push(DisplayItem::Rect {
-                            rect: Rect::new(ax + f, ay + f.min(8.0 - f) * 0.6, 1.3, 1.3),
-                            color: col,
-                        });
-                    }
-                }
-                let (base, lh) = self.line_box(s);
-                let has_caret = if c.kind == CtlKind::Text {
-                    rush_style::caret().filter(|(n, _)| *n == c.node)
-                } else {
-                    None
-                };
-                let ty = if centered && c.rows <= 1.0 {
-                    content.y + (content.h - lh) / 2.0
-                } else {
-                    content.y
-                };
-                let tw = if c.label.is_empty() {
-                    0.0
-                } else {
-                    self.m.advance(&c.label, &font)
-                };
-                let tx = match (c.kind, s.text_align) {
-                    (CtlKind::Button, _) | (_, TextAlign::Center) => {
-                        content.x + (content.w - tw) / 2.0
-                    }
-                    (_, TextAlign::Right) => content.right() - tw,
-                    (_, TextAlign::Start) if s.inh().rtl => content.right() - tw,
-                    (_, TextAlign::End) if !s.inh().rtl => content.right() - tw,
-                    _ => content.x,
-                };
-                if !c.label.is_empty() {
-                    let color = if c.placeholder {
-                        s.pseudo(rush_style::PseudoElement::Placeholder)
-                            .map_or(Color::rgb(0x75, 0x75, 0x75), |p| p.color)
-                    } else {
-                        s.color
-                    };
-                    self.push_tagged(
-                        DisplayItem::Text {
-                            x: tx,
-                            baseline: ty + base,
-                            text: c.label.clone().into(),
-                            font,
-                            color,
-                        },
-                        tag_of(s, TagProp::Color).filter(|_| !c.placeholder),
-                    );
-                }
-                if let Some((_, pos)) = has_caret {
-                    let prefix_w = if c.placeholder || pos == 0 {
-                        0.0
-                    } else {
-                        let prefix: String = c.label.chars().take(pos).collect();
-                        self.m.advance(&prefix, &font)
-                    };
-                    let caret_x = (tx + prefix_w).clamp(content.x, content.right().max(content.x));
-                    let caret_color = s.inh().caret_color.unwrap_or(s.color);
-                    self.push(DisplayItem::Rect {
-                        rect: Rect::new(caret_x, ty + 1.0, 1.5, (lh - 2.0).max(10.0)),
-                        color: caret_color,
-                    });
-                }
-            }
-        }
     }
 
     // --------------------------------------------------------------- flex
