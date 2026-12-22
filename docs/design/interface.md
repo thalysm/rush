@@ -73,6 +73,21 @@ qualquer tema.
 - Vídeo protegido por DRM sai preto: o sistema não entrega esses pixels.
 - Durante a captura a faixa do topo não desce.
 
+## Senhas e endereços
+
+Código: `apps/rush/src/app/fill.rs`, `pages/passwords.*` e `pages/import.js`.
+
+- O menu do campo fica colado nele, com a largura dele (mínimo e máximo próprios). Cada
+  linha diz o que vai entrar ("Preenche usuário e senha"). Setas e `Enter` escolhem,
+  `Esc` fecha, digitar fecha. A primeira linha não vem marcada: `Enter` continua sendo
+  da página.
+- A oferta de salvar é um cartão no alto à direita, por cima da página, que não rouba o
+  foco. `F6` leva o teclado até ela.
+- Gerenciar é uma página (`about:passwords`), não um painel: lista, busca e janelinhas
+  de edição.
+- O assistente de importação é o mesmo em Configurações e nas boas-vindas: escolher,
+  ver o que entra, confirmar, desfazer.
+
 ## Ferramentas de desenvolvedor
 
 `F12`, encaixadas à direita ou embaixo. Código: `apps/rush/src/app/devtools.rs`,
