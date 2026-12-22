@@ -2088,6 +2088,11 @@ impl Renderer {
             p.scroll.jump(y);
             p.scroll_y = y;
         }
+        if let Some(live) = p.live.as_mut() {
+            for (n, to) in out.box_scrolls {
+                live.set_box_scroll(n, to);
+            }
+        }
         if let Some(t) = out.title {
             self.out.send(&ToBrowser::Title(clip(&t, 2048)));
         }
@@ -3055,7 +3060,6 @@ impl Renderer {
     /// Rola `dy` px CSS. `dur` > 0 anima (desligada com
     /// `prefers-reduced-motion`); 0 vai direto (trackpad).
     fn scroll_by(&mut self, dy: f32, dur: f64) {
-        self.last_scroll_input = Instant::now();
         let now = self.now();
         let vh = self.view.height;
         let mouse = self.mouse;
@@ -3067,10 +3071,13 @@ impl Renderer {
         let Some(p) = self.page.as_mut() else { return };
         if let (Some((mx, my)), Some(live)) = (mouse, p.live.as_mut()) {
             if live.scroll_box_at(mx, my + p.scroll_y, 0.0, dy) {
+                // A página acompanha a rolagem de uma caixa dela a cada
+                // quadro (listas virtuais): não entra em `scrolling`.
                 self.rehover = true;
                 return;
             }
         }
+        self.last_scroll_input = Instant::now();
         let max = p
             .live
             .as_ref()
@@ -3185,6 +3192,7 @@ impl Renderer {
         self.fonts.set_scope(Some(p.font_owner));
         let t0 = Instant::now();
         let mut fresh = false;
+        let remade = p.live.is_none();
         match p.live.as_mut() {
             Some(l) if (l.width - vw).abs() <= 0.5 && (l.height - vh).abs() <= 0.5 => {}
             Some(l) => {
@@ -3210,8 +3218,11 @@ impl Renderer {
             p.layout_ms = t0.elapsed().as_millis() as u32;
             p.generation = g;
             self.next_gen = g;
-            if let Some(l) = &p.live {
+            if let Some(l) = p.live.as_mut() {
                 if let Some(js) = p.js.as_mut() {
+                    if remade {
+                        js.restore_box_scrolls(l);
+                    }
                     js.sync_boxes(&p.page, l);
                 }
                 p.scroll.clamp((l.tree.height - vh).max(0.0));

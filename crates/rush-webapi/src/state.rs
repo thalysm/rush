@@ -514,6 +514,21 @@ pub struct BoxRect {
     pub fixed: bool,
 }
 
+/// Rolagem própria de uma caixa (`overflow: auto/scroll`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BoxScroll {
+    /// Posição que o JS enxerga (já conta o pedido ainda não aplicado).
+    pub pos: [f32; 2],
+    /// Posição do último layout: se ela muda, a página recebe `scroll`.
+    pub laid: [f32; 2],
+    /// Posição com que as caixas de `State::boxes` foram medidas.
+    pub boxed: [f32; 2],
+    /// Limite da rolagem.
+    pub max: [f32; 2],
+    /// Área visível (sem a borda).
+    pub size: [f32; 2],
+}
+
 pub(crate) struct State {
     /// Contexto do WebAssembly da página (a loja some com a página).
     pub wasm: Option<crate::wasm::CtxGuard>,
@@ -585,6 +600,12 @@ pub(crate) struct State {
     pub viewport: (f32, f32),
     pub scroll: (f32, f32),
     pub scroll_request: Option<(f32, f32)>,
+    /// Caixas com rolagem própria (`overflow: auto/scroll`), do último layout.
+    pub box_scrolls: HashMap<NodeId, BoxScroll>,
+    /// Rolagens de caixas pedidas pelo JS que o motor ainda não aplicou.
+    pub box_scroll_requests: HashMap<NodeId, [f32; 2]>,
+    /// Caixas que rolaram e ainda não receberam o evento `scroll`.
+    pub box_scrolled: Vec<NodeId>,
     pub dark: bool,
     pub time_origin: Instant,
     /// Adiantamento do relógio virtual (o modo sem janela pula esperas).
@@ -800,6 +821,9 @@ impl State {
             viewport: (1280.0, 800.0),
             scroll: (0.0, 0.0),
             scroll_request: None,
+            box_scrolls: HashMap::new(),
+            box_scroll_requests: HashMap::new(),
+            box_scrolled: Vec::new(),
             dark: false,
             time_origin: Instant::now(),
             skew_ms: 0.0,

@@ -4184,6 +4184,8 @@
     },
     resized: function () { mediaChanged(); dispatch(G, trusted(UIEvent, 'resize', {})); runGeo(); },
     scrolled: function () { dispatch(D, trusted(Event, 'scroll', { bubbles: true })); onScrollGeo(); },
+    // Uma caixa com rolagem própria: o evento não sobe.
+    boxScrolled: function (el) { dispatch(el, trusted(Event, 'scroll', {})); onScrollGeo(); },
     rejection: function (promise, reason) {
       var e = trusted(G.PromiseRejectionEvent, 'unhandledrejection', { cancelable: true, promise: promise, reason: reason });
       if (dispatch(G, e)) N.error('Uncaught (in promise) ' + errText(reason), reason);

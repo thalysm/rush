@@ -593,7 +593,7 @@ impl WebRuntime {
     pub fn next_wake_time(&self) -> Option<f64> {
         let s = self.st();
         let now = s.now();
-        if !s.tasks.is_empty() || s.platform.has_work() {
+        if !s.tasks.is_empty() || !s.box_scrolled.is_empty() || s.platform.has_work() {
             return Some(now);
         }
         let mut t: Option<f64> = s
@@ -662,10 +662,12 @@ impl WebRuntime {
         page: &Page,
         doc_height: f32,
         boxes: std::collections::HashMap<NodeId, BoxRect>,
+        scrolls: &[rush_layout::ScrollBox],
     ) {
         let epoch = page.doc.epoch();
         let s = self.st_mut();
         s.boxes = Some((epoch, boxes));
+        geom::set_box_scrolls(s, scrolls);
         s.sync_layout_sheets_gen = s.sheets_gen;
         s.after_layout_pending = true;
         s.doc_height = doc_height;
@@ -737,6 +739,11 @@ impl WebRuntime {
                 }
             }
         }
+        let positions = {
+            let s = self.st_mut();
+            s.box_scroll_requests.clear();
+            geom::box_positions(s)
+        };
         let mut tree = rush_layout::layout_with_frames(
             &page.doc,
             &styles,
@@ -746,7 +753,7 @@ impl WebRuntime {
             &page.images,
             Some(&page.frames),
             [0.0, 0.0],
-            &std::collections::HashMap::new(),
+            &positions,
         );
         let mut boxes = std::collections::HashMap::new();
         let mut links = Vec::with_capacity(tree.links.len());
@@ -773,6 +780,7 @@ impl WebRuntime {
         {
             let s = self.st_mut();
             s.boxes = Some((epoch, boxes));
+            geom::set_box_scrolls(s, &tree.scrolls);
             s.sync_layout_sheets_gen = s.sheets_gen;
             s.doc_height = tree.height;
             s.canvas_dirty = false;
@@ -787,6 +795,7 @@ impl WebRuntime {
             }
             checkpoint(rt);
         });
+        self.fire_box_scrolls(page);
         tree
     }
 
@@ -876,6 +885,43 @@ impl WebRuntime {
             dom::call_hook(rt, "scrolled", &[]);
             checkpoint(rt);
         });
+    }
+
+    /// Dispara `scroll` nas caixas que mudaram de posição no último layout.
+    pub fn fire_box_scrolls(&mut self, page: &mut Page) {
+        let nodes = std::mem::take(&mut self.st_mut().box_scrolled);
+        if nodes.is_empty() {
+            return;
+        }
+        self.inside(page, |rt| {
+            for n in nodes {
+                let t = wrap::wrap(rt, n);
+                dom::call_hook(rt, "boxScrolled", &[t]);
+            }
+            checkpoint(rt);
+        });
+    }
+
+    /// Rolagens de caixas pedidas pelo JS (`scrollTop = ...`) desde a última
+    /// chamada, para o motor aplicar.
+    pub fn take_box_scroll_requests(&mut self) -> Vec<(NodeId, [f32; 2])> {
+        std::mem::take(&mut self.st_mut().box_scroll_requests)
+            .into_iter()
+            .collect()
+    }
+
+    pub fn has_box_scroll_requests(&self) -> bool {
+        !self.st().box_scroll_requests.is_empty()
+    }
+
+    /// O motor soltou o layout e fez outro: as posições das caixas voltam a
+    /// ser pedidas (e são devolvidas, para o primeiro quadro já sair certo).
+    pub fn restore_box_scrolls(&mut self) -> Vec<(NodeId, [f32; 2])> {
+        let s = self.st_mut();
+        let all = geom::box_positions(s);
+        s.box_scroll_requests
+            .extend(all.iter().map(|(&n, &p)| (n, p)));
+        all.into_iter().collect()
     }
 
     /// Elemento mais profundo sob o ponto (coordenadas da janela).

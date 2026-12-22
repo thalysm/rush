@@ -321,6 +321,8 @@ pub struct Pumped {
     pub url: Option<String>,
     /// Rolagem pedida (`scrollTo`), px CSS do documento.
     pub scroll_y: Option<f32>,
+    /// Caixas com rolagem própria que o JS rolou.
+    pub box_scrolls: Vec<(rush_dom::NodeId, [f32; 2])>,
     /// `document.title` mudou.
     pub title: Option<String>,
     /// Texto copiado/recortado para a área de transferência do navegador.
@@ -351,6 +353,8 @@ pub struct PageJs {
     unseen: bool,
     /// O alvo do ponteiro veio de quem embute ([`PageJs::aim`]).
     aimed: bool,
+    /// O último `pump` encontrou o layout do motor pronto.
+    live_boxes: bool,
     layout_cost: Duration,
     /// `RUSH_PROFILE_RENDERER`: pumps lentos no stderr.
     profile: bool,
@@ -388,6 +392,7 @@ impl PageJs {
             last_layout: None,
             unseen: false,
             aimed: false,
+            live_boxes: false,
             layout_cost: Duration::ZERO,
             profile: std::env::var_os("RUSH_PROFILE_RENDERER").is_some(),
         }
@@ -474,6 +479,7 @@ impl PageJs {
             self.scroll_y = scroll_y;
             web.scrolled(page, 0.0, scroll_y);
         }
+        web.fire_box_scrolls(page);
         let t1 = Instant::now();
         web.run_tasks(page, Duration::from_millis(8));
         let t2 = Instant::now();
@@ -506,6 +512,11 @@ impl PageJs {
             self.scroll_y = y;
             out.scroll_y = Some(y);
         }
+        // Sem layout do motor, o pedido espera por ele.
+        if live_boxes {
+            out.box_scrolls = web.take_box_scroll_requests();
+        }
+        self.live_boxes = live_boxes;
         if web.is_dirty(page) || std::mem::take(&mut self.unseen) {
             out.dirty = true;
             // Geometria para os scripts (e observadores de interseção), no
@@ -548,6 +559,9 @@ impl PageJs {
 
     /// Quando a página precisa rodar de novo (timers, quadro de animação).
     pub fn next_wake(&self) -> Option<Instant> {
+        if self.live_boxes && self.web.has_box_scroll_requests() {
+            return Some(Instant::now());
+        }
         let at = self.web.next_wake_time()?;
         let wait = (at - self.web.now()).max(0.0);
         Some(Instant::now() + Duration::from_secs_f64(wait / 1000.0))
@@ -788,7 +802,15 @@ impl PageJs {
                 )
             })
             .collect();
-        self.web.set_boxes(page, live.tree.height, boxes);
+        self.web
+            .set_boxes(page, live.tree.height, boxes, &live.tree.scrolls);
+    }
+
+    /// O motor refez o layout do zero: as caixas voltam para onde estavam.
+    pub fn restore_box_scrolls(&mut self, live: &mut Live) {
+        for (n, to) in self.web.restore_box_scrolls() {
+            live.set_box_scroll(n, to);
+        }
     }
 
     /// Roda o coletor do JS e limpa fontes de scripts em cache (chamado ao

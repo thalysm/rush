@@ -1497,3 +1497,56 @@ fn inline_controls_have_boxes_and_take_the_focus() {
     );
     assert_eq!(eval(&mut page, &mut web, "document.activeElement.id"), "a");
 }
+
+#[test]
+fn inner_boxes_scroll_from_js_and_fire_scroll() {
+    let (mut page, mut web) = page_with(
+        "<style>body{margin:0} #c{width:200px;height:100px;overflow:auto}
+         #c div{height:50px} #n{height:60px;overflow:hidden}</style>
+         <div id=c></div><div id=n><p>x</p></div>
+         <script>
+           var c = document.getElementById('c'), n = document.getElementById('n'), log = [], bubbled = 0;
+           for (var i = 0; i < 20; i++) c.appendChild(document.createElement('div')).id = 'l' + i;
+           c.addEventListener('scroll', function (e) { log.push(c.scrollTop + '/' + e.isTrusted) });
+           document.body.addEventListener('scroll', function () { bubbled++ });
+         </script>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    let dims = "[c.scrollTop, c.scrollHeight, c.clientHeight].join()";
+    assert_eq!(eval(&mut page, &mut web, dims), "0,1000,100");
+    assert_eq!(eval(&mut page, &mut web, "log.length"), "0");
+    // Rola, limita ao conteúdo e avisa uma vez só, sem subir na árvore.
+    eval(&mut page, &mut web, "c.scrollTop = 250; c.scrollBy(0, 50)");
+    assert_eq!(eval(&mut page, &mut web, "c.scrollTop"), "300");
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    assert_eq!(
+        eval(&mut page, &mut web, "log + ' ' + bubbled"),
+        "300/true 0"
+    );
+    let top = "document.getElementById('l6').getBoundingClientRect().top";
+    assert_eq!(eval(&mut page, &mut web, top), "0");
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    assert_eq!(eval(&mut page, &mut web, "log.length"), "1");
+    eval(&mut page, &mut web, "c.scrollTop = 1e9");
+    assert_eq!(eval(&mut page, &mut web, "c.scrollTop"), "900");
+    // `scrollIntoView` rola a caixa, não a janela.
+    let into = "document.getElementById('l3').scrollIntoView(OPT); c.scrollTop + ' ' + scrollY";
+    assert_eq!(eval(&mut page, &mut web, &into.replace("OPT", "")), "150 0");
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    let near = into
+        .replace("l3", "l5")
+        .replace("OPT", "{block: 'nearest'}");
+    assert_eq!(eval(&mut page, &mut web, &near), "200 0");
+    // Vai para o fim do conteúdo que acabou de entrar.
+    let more = "for (i = 0; i < 80; i++) c.appendChild(document.createElement('div')); c.scrollTop = c.scrollHeight";
+    eval(&mut page, &mut web, more);
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    assert_eq!(eval(&mut page, &mut web, dims), "4900,5000,100");
+    // Conteúdo que cabe não rola.
+    assert_eq!(
+        eval(&mut page, &mut web, "n.scrollTop = 30; n.scrollTop"),
+        "0"
+    );
+}

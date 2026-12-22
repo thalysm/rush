@@ -1220,6 +1220,15 @@ impl Live {
         false
     }
 
+    /// Rola a caixa de `node` até `to` (o layout limita ao conteúdo).
+    pub fn set_box_scroll(&mut self, node: NodeId, to: [f32; 2]) {
+        let now = self.box_scrolls.get(&node).copied().unwrap_or([0.0; 2]);
+        if now != to {
+            self.box_scrolls.insert(node, to);
+            self.stale = true;
+        }
+    }
+
     /// Atualiza os deslocamentos de elementos `position: sticky` conforme `view`.
     fn sync_sticky(&mut self, view: Rect, up: &mut Update) -> bool {
         if self.tree.sticky.is_empty() {
@@ -1595,6 +1604,13 @@ impl Live {
             &self.box_scrolls,
             Some(&mut self.layout_cache),
         );
+        // Fica o que coube: um pedido além do fim não segue o conteúdo que
+        // crescer depois.
+        for sc in &tree.scrolls {
+            if let Some(p) = self.box_scrolls.get_mut(&sc.node) {
+                *p = sc.scroll;
+            }
+        }
         self.sticky_offsets.clear();
         // Caixas pedidas (anchors) saem da lista de links.
         self.anchors.clear();
