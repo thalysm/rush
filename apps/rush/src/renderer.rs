@@ -75,6 +75,10 @@ impl Out {
             return false;
         }
         let frame = m.encode();
+        if let Err(e) = m.accepted(&frame) {
+            eprintln!("rush: mensagem da página descartada: {}", e.0);
+            return false;
+        }
         let ok = match self.w.lock() {
             Ok(mut w) => write_message(&mut **w, &frame).is_ok(),
             Err(_) => false,
@@ -3827,8 +3831,8 @@ impl Renderer {
             height: ph,
             rects,
             pixels,
-            page_height: live.tree.height.max(0.0),
-            scroll_y: p.scroll_y.max(0.0),
+            page_height: live.tree.height.clamp(0.0, MAX_PAGE),
+            scroll_y: p.scroll_y.clamp(0.0, MAX_PAGE),
             paint_us,
             videos: video_layers(
                 &live.tree,
@@ -3979,6 +3983,10 @@ impl Renderer {
 }
 
 /// Texto cortado em `max` bytes (na fronteira de um caractere).
+/// A maior altura de página que vai para a janela (a do Chrome); o CSS aceita
+/// qualquer número.
+const MAX_PAGE: f32 = 33_554_428.0;
+
 fn clip(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -4312,7 +4320,7 @@ fn video_layers(
             prev.insert(id, (ic, d));
             out.push(rush_ipc::VideoLayer {
                 id,
-                dest: d,
+                dest: d.map(|v| v.clamp(-1.0e6, 1.0e6)),
                 clip: ic,
                 overlay,
             });

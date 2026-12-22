@@ -3057,16 +3057,19 @@
     this.__idoc = null;
     N.iframeSetHtml(this, html);
   });
-  getter(G.HTMLIFrameElement.prototype, 'contentDocument', function () {
-    if (!this.__idoc) {
-      var html = this.getAttribute('srcdoc') || '<!doctype html><html><head></head><body></body></html>';
-      this.__idoc = new G.DOMParser().parseFromString(html, 'text/html');
-      def(this.__idoc, '__frame', this);
-      var fr = this;
-      try { Object.defineProperty(this.__idoc, 'defaultView', { get: function () { return fr.contentWindow; }, configurable: true }); } catch (e) {}
+  // As ligações internas chamam estas funções, não `contentDocument` e
+  // `contentWindow`: filtros de anúncio trocam as propriedades por versões que
+  // leem `contentWindow.document`, e as duas se chamariam sem fim.
+  function frameDocument(fr) {
+    if (!fr.__idoc) {
+      var html = fr.getAttribute('srcdoc') || '<!doctype html><html><head></head><body></body></html>';
+      fr.__idoc = new G.DOMParser().parseFromString(html, 'text/html');
+      def(fr.__idoc, '__frame', fr);
+      try { Object.defineProperty(fr.__idoc, 'defaultView', { get: function () { return frameWindowOf(fr); }, configurable: true }); } catch (e) {}
     }
-    return this.__idoc;
-  });
+    return fr.__idoc;
+  }
+  getter(G.HTMLIFrameElement.prototype, 'contentDocument', function () { return frameDocument(this); });
   // `window` de iframe. Mesma origem (about:blank, srcdoc, URL do próprio
   // site): um realm novo, com `Object`, `Array`, `Function`... próprios
   // (`iframe.contentWindow.Array !== Array`, como no Chrome e no Firefox), e
@@ -3101,7 +3104,7 @@
     if (!w) {
       // Outra origem (ou sem realm livre): objeto opaco.
       w = Object.create(ETP);
-      if (same) getter(w, 'document', function () { return fr.contentDocument; });
+      if (same) getter(w, 'document', function () { return frameDocument(fr); });
     } else {
       // APIs da web: as do `window` de cima, exceto as que são do próprio
       // frame e as que o realm novo já tem (os objetos da linguagem).
@@ -3116,7 +3119,7 @@
         try { Object.defineProperty(w, k, d); } catch (e) {}
       });
       ['addEventListener', 'removeEventListener', 'dispatchEvent'].forEach(function (k) { def(w, k, ETP[k]); });
-      getter(w, 'document', function () { return fr.contentDocument; });
+      getter(w, 'document', function () { return frameDocument(fr); });
       var loc = { href: 'about:blank', origin: location.origin, protocol: 'about:', host: '', hostname: '',
         port: '', pathname: 'blank', search: '', hash: '',
         assign: function () {}, replace: function () {}, reload: function () {},
@@ -3137,15 +3140,16 @@
     w.postMessage = framePostMessage(w);
     return w;
   }
-  getter(G.HTMLIFrameElement.prototype, 'contentWindow', function () {
-    if (!this.isConnected) return null;
-    var same = frameSameOrigin(this);
-    if (!this.__iwin || this.__iwinSame !== same) {
-      def(this, '__iwin', frameWindow(this, same));
-      def(this, '__iwinSame', same);
+  function frameWindowOf(fr) {
+    if (!fr.isConnected) return null;
+    var same = frameSameOrigin(fr);
+    if (!fr.__iwin || fr.__iwinSame !== same) {
+      def(fr, '__iwin', frameWindow(fr, same));
+      def(fr, '__iwinSame', same);
     }
-    return this.__iwin;
-  });
+    return fr.__iwin;
+  }
+  getter(G.HTMLIFrameElement.prototype, 'contentWindow', function () { return frameWindowOf(this); });
 
   // @dom:quadros@ (frames.js: janelas de quadros noutro processo; ver
   // lib.rs)

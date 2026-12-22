@@ -1365,3 +1365,21 @@ fn printed_pixels_must_match_dimensions() {
     };
     assert!(ToBrowser::decode(body(&m.encode())).is_err());
 }
+
+/// O que passa do limite é barrado antes de sair: o navegador encerraria o
+/// processo da página. O `name` de um quadro carrega anúncios inteiros.
+#[test]
+fn oversized_messages_are_refused_before_sending() {
+    let ok = |m: ToBrowser| m.accepted(&m.encode()).is_ok();
+    let renamed = |n: usize| {
+        ToBrowser::Frames(FrameOut::Renamed {
+            node: 1,
+            name: "a".repeat(n),
+        })
+    };
+    assert!(ok(renamed(300 << 10)));
+    assert!(!ok(renamed(1 << 20)));
+    assert!(ok(ToBrowser::Copy("a".repeat(5 << 20))));
+    assert!(!ok(ToBrowser::HistoryPush("a".repeat(3 << 20))));
+    assert!(!ok(ToBrowser::Copy("a".repeat(70 << 20))));
+}

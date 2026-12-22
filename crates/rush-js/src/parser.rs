@@ -34,6 +34,9 @@ pub struct Parser<'s> {
     /// Posição da última chamada `async(...)` sem quebra de linha, candidata
     /// a virar `async (...) => ...`.
     async_call_pos: Option<u32>,
+    /// Pilha no começo da análise e quanto ela pode gastar.
+    stack_base: usize,
+    stack_max: usize,
 }
 
 /// Analisa um script clássico.
@@ -250,6 +253,8 @@ impl<'s> Parser<'s> {
                 in_derived: false,
             },
             async_call_pos: None,
+            stack_base: crate::vm::stack_here(),
+            stack_max: crate::vm::stack_budget() / 4,
         }
     }
 
@@ -500,7 +505,17 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// Código aninhado além do que a pilha da thread aguenta. Sobra o resto
+    /// do orçamento para o compilador, que desce a mesma árvore.
+    fn check_nesting(&self) -> PResult<()> {
+        if self.stack_base.abs_diff(crate::vm::stack_here()) > self.stack_max {
+            return Err(self.err_at(self.pos(), "Maximum call stack size exceeded"));
+        }
+        Ok(())
+    }
+
     fn parse_statement(&mut self) -> PResult<Stmt> {
+        self.check_nesting()?;
         let pos = self.pos();
         match &self.lx.tok {
             Tok::P(P::LBrace) => {
@@ -1009,6 +1024,7 @@ impl<'s> Parser<'s> {
     }
 
     fn parse_assign(&mut self, no_in: bool) -> PResult<Expr> {
+        self.check_nesting()?;
         if self.ctx.yield_kw && self.is_kw("yield") {
             if self.ctx.in_params {
                 let pos = self.pos();
@@ -1193,6 +1209,7 @@ impl<'s> Parser<'s> {
     }
 
     fn parse_unary(&mut self) -> PResult<Expr> {
+        self.check_nesting()?;
         let pos = self.pos();
         let op = match &self.lx.tok {
             Tok::P(P::Bang) => Some(UnaryOp::Not),
@@ -2031,6 +2048,7 @@ impl<'s> Parser<'s> {
     }
 
     fn parse_binding_target(&mut self) -> PResult<Pattern> {
+        self.check_nesting()?;
         let pos = self.pos();
         match self.lx.tok {
             Tok::P(P::LBracket) => {

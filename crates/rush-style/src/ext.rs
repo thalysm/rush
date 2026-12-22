@@ -452,6 +452,9 @@ pub struct Ext {
     pub line_clamp: Option<u32>,
     /// `clip-path: inset(...) / circle(...) / ellipse(...) / polygon(...)`.
     pub clip_path: Option<Arc<ClipPath>>,
+    /// `clip: rect(topo, direita, base, esquerda)` a partir do canto
+    /// superior esquerdo; só vale para absolutos e `fixed`.
+    pub clip: Option<Box<[Len; 4]>>,
     /// `border-image` (só com imagem de origem).
     pub border_image: Option<Arc<BorderImage>>,
     /// `object-position` (`None` = `50% 50%`).
@@ -844,6 +847,7 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "scrollbar-width" => ext!(scroll.scrollbar_width),
         "scrollbar-color" => ext!(scroll.scrollbar_color),
         "text-overflow" => ext!(text_overflow_ellipsis),
+        "clip" => ext!(clip),
         "-webkit-line-clamp" | "line-clamp" => ext!(line_clamp),
         "clip-path" | "-webkit-clip-path" => {
             ext!(clip_path);
@@ -1599,6 +1603,31 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             if b != s.ext().border_image.as_deref().cloned() {
                 s.ext_mut().border_image = b.map(Arc::new);
             }
+            true
+        }
+        "clip" => {
+            if kw == "auto" {
+                if s.ext.is_some() {
+                    s.ext_mut().clip = None;
+                }
+                return Some(true);
+            }
+            let Value::Func(f, args) = v0 else {
+                return Some(false);
+            };
+            // Vírgulas ou espaços; só comprimentos absolutos e `auto`.
+            let sides: Vec<Len> = args
+                .iter()
+                .filter_map(|a| length(a, c))
+                .filter(|l| matches!(l, Len::Auto | Len::Px(_)))
+                .collect();
+            let Ok(sides) = <[Len; 4]>::try_from(sides) else {
+                return Some(false);
+            };
+            if !f.eq_ignore_ascii_case("rect") {
+                return Some(false);
+            }
+            s.ext_mut().clip = Some(Box::new(sides));
             true
         }
         "clip-path" | "-webkit-clip-path" => {

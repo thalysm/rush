@@ -13,7 +13,7 @@ use rush_dom::{Document, NodeId};
 use rush_engine::Page;
 use rush_ipc::frames::{
     Allowed, FocusMove, FrameContext, FrameInfo, FrameMessage, FrameOut, FrameRef, FrameSource,
-    PostBody, ROOT_FRAME,
+    PostBody, MAX_ATTR, MAX_NAME, ROOT_FRAME,
 };
 use rush_js::{Runtime, Value};
 
@@ -145,6 +145,18 @@ fn source_of(doc: &Document, n: NodeId, base: &str) -> Option<FrameSource> {
     }
 }
 
+/// `s` até `max` bytes, sem partir um caractere.
+fn clipped(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
 fn open_of(doc: &Document, n: NodeId, base: &str, gen: u32) -> Option<FrameOut> {
     let source = source_of(doc, n, base)?;
     let e = doc.element(n)?;
@@ -157,10 +169,11 @@ fn open_of(doc: &Document, n: NodeId, base: &str, gen: u32) -> Option<FrameOut> 
     Some(FrameOut::Open {
         node: n.0,
         gen,
-        name: text("name"),
+        name: clipped(text("name"), MAX_NAME),
         source,
-        sandbox: e.attr("sandbox").map(str::to_string),
-        allow,
+        // Os dois só liberam: cortados, restringem mais.
+        sandbox: e.attr("sandbox").map(|s| clipped(s.to_string(), MAX_ATTR)),
+        allow: clipped(allow, MAX_ATTR),
         no_referrer: policy == "no-referrer",
     })
 }
@@ -345,6 +358,7 @@ pub(crate) fn attr(s: &mut State, n: NodeId, name: &str) {
                 .and_then(|e| e.attr("name"))
                 .unwrap_or("")
                 .to_string();
+            let name = clipped(name, MAX_NAME);
             s.frames.out.push(FrameOut::Renamed { node: n.0, name });
         }
         _ => {}

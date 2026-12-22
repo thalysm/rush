@@ -1669,6 +1669,31 @@ fn ratio_only_image_as_background_fits_the_box() {
     assert_eq!(img(false), (400.0, 100.0));
 }
 
+/// `clip: rect()` recorta a caixa toda, e só em absolutos e `fixed`.
+#[test]
+fn legacy_clip_cuts_positioned_boxes() {
+    let seen = |css: &str| -> Vec<Rect> {
+        let css = format!("body{{margin:0}} b{{background:red;width:50px;height:40px;{css}}}");
+        lay("<b>oi</b>", &css, 300.0)
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Clip(Some(r)) => Some(*r),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        seen("position:absolute;top:10px;left:20px;clip:rect(1px, 11px, 21px, 1px)"),
+        [Rect::new(21.0, 11.0, 10.0, 20.0)]
+    );
+    assert_eq!(
+        seen("position:absolute;clip:rect(auto auto 5px auto)"),
+        [Rect::new(0.0, 0.0, 50.0, 5.0)]
+    );
+    assert_eq!(seen("display:block;clip:rect(0 0 0 0)"), []);
+}
+
 #[test]
 fn absolute_child_of_flex_or_grid_follows_alignment() {
     for css in [

@@ -74,6 +74,16 @@ fn clipped_out(
     (x, y): (f32, f32),
     scroll: (f32, f32),
 ) -> bool {
+    // `clip: rect(...)` recorta também a própria caixa.
+    let cut = |n: NodeId, s: &ComputedStyle| {
+        lookup(n).is_some_and(|b| {
+            s.clip_rect(b.rect)
+                .is_some_and(|rect| !contains(&HitBox { rect, ..b }, x, y, scroll, [true; 2]))
+        })
+    };
+    if styles.get(n).is_some_and(|s| cut(n, s)) {
+        return true;
+    }
     let mut pos = styles.get(n).map_or(Position::Static, |s| s.position);
     let mut cur = doc.parent(n);
     while let Some(p) = cur {
@@ -92,6 +102,9 @@ fn clipped_out(
             continue;
         }
         pos = s.position;
+        if cut(p, s) {
+            return true;
+        }
         if s.clips() && !root_like {
             if let Some(b) = lookup(p) {
                 if !contains(&b, x, y, scroll, s.overflow) {

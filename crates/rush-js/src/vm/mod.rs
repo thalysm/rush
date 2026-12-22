@@ -37,8 +37,31 @@ pub(crate) type JsResult<T> = Result<T, Value>;
 
 /// Limite de frames de JS (a pilha deles fica no heap do Rust).
 const MAX_FRAMES: usize = 10_000;
-/// Limite de reentrada nativo → JS (cada uma usa a pilha do Rust).
-const MAX_NATIVE_DEPTH: u32 = 200;
+/// Pilha do Rust que a reentrada nativo → JS (getters, `call`, `apply`)
+/// pode gastar quando a thread não diz quanto tem. Threads comuns têm 2 MB.
+const DEFAULT_STACK_BUDGET: usize = 1 << 20;
+
+thread_local! {
+    static STACK_BUDGET: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(DEFAULT_STACK_BUDGET) };
+}
+
+/// Quanto da pilha desta thread o JavaScript pode usar, para os [`Runtime`]
+/// criados nela daqui em diante. Passar disso é `RangeError`, como nos
+/// outros motores; deixe folga para o que o nativo gasta além.
+pub fn set_stack_budget(bytes: usize) {
+    STACK_BUDGET.with(|b| b.set(bytes));
+}
+
+pub(crate) fn stack_budget() -> usize {
+    STACK_BUDGET.with(std::cell::Cell::get)
+}
+
+/// Posição atual na pilha.
+pub(crate) fn stack_here() -> usize {
+    let mark = 0u8;
+    std::ptr::from_ref(&mark) as usize
+}
 
 pub(crate) struct Frame {
     pub(crate) code: Rc<Code>,
@@ -383,6 +406,9 @@ pub struct Runtime {
     /// Valores temporários de funções nativas (descartados na saída delas).
     pub(crate) temp_roots: Vec<Value>,
     pub(crate) native_depth: u32,
+    /// Pilha no nível zero de `native_depth` e quanto dá para gastar dali.
+    stack_base: usize,
+    stack_budget: usize,
     /// `true` enquanto o código em execução é nativo (alocações vão para
     /// `temp_roots`); volta a `false` quando o nativo chama JS.
     pub(crate) in_native: bool,
@@ -519,6 +545,8 @@ impl Runtime {
             free_roots: Vec::new(),
             temp_roots: Vec::new(),
             native_depth: 0,
+            stack_base: 0,
+            stack_budget: stack_budget(),
             in_native: false,
             native_new_target: Value::Undefined,
             exotics: Vec::new(),
@@ -683,6 +711,16 @@ impl Runtime {
         }
     }
 
+    /// A reentrada nativo → JS já gastou a pilha que podia?
+    pub(crate) fn stack_spent(&mut self) -> bool {
+        let here = stack_here();
+        if self.native_depth == 0 {
+            self.stack_base = here;
+            return false;
+        }
+        self.stack_base.abs_diff(here) > self.stack_budget
+    }
+
     /// Executa um `Code` de `eval` direto no frame/escopo do chamador.
     pub(crate) fn run_eval_code(
         &mut self,
@@ -692,7 +730,7 @@ impl Runtime {
         callee: Option<ObjRef>,
         new_target: Value,
     ) -> JsResult<Value> {
-        if self.native_depth >= MAX_NATIVE_DEPTH || self.frames.len() >= MAX_FRAMES {
+        if self.stack_spent() || self.frames.len() >= MAX_FRAMES {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         self.stack

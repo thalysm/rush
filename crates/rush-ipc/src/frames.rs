@@ -19,8 +19,12 @@ pub const MAX_TREE: usize = 64;
 pub const MAX_SLOTS: usize = 64;
 /// Teto de uma mensagem entre quadros (texto do clone estruturado).
 pub const MAX_POST: usize = 48 << 20;
-/// Teto de `name`, `sandbox` e `allow` de um elemento.
-const MAX_ATTR: usize = 16 << 10;
+/// Teto de `sandbox` e `allow` de um elemento.
+pub const MAX_ATTR: usize = 16 << 10;
+/// Teto do nome de um quadro. É bem mais que um nome: os anúncios do Google
+/// mandam o conteúdo inteiro por `<iframe name>`. A árvore toda, com
+/// [`MAX_TREE`] nomes destes, ainda cabe numa mensagem.
+pub const MAX_NAME: usize = 512 << 10;
 
 /// Restrições do `sandbox` (HTML § 7.1.5): cada bit é algo **permitido**.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,7 +369,7 @@ impl FrameIn {
         Ok(match d.u8()? {
             1 => FrameIn::Context(FrameContext {
                 id: d.u32()?,
-                name: d.str(MAX_ATTR)?,
+                name: d.str(MAX_NAME)?,
                 allowed: Allowed(d.u16()?),
                 opaque_origin: d.bool()?,
                 ancestors: {
@@ -387,7 +391,7 @@ impl FrameIn {
                         parent: d.u32()?,
                         node: d.u32()?,
                         doc: d.u32()?,
-                        name: d.str(MAX_ATTR)?,
+                        name: d.str(MAX_NAME)?,
                         url: d.opt_str(MAX_URL)?,
                     });
                 }
@@ -565,7 +569,7 @@ impl FrameOut {
             1 => FrameOut::Open {
                 node: d.u32()?,
                 gen: d.u32()?,
-                name: d.str(MAX_ATTR)?,
+                name: d.str(MAX_NAME)?,
                 source: if d.bool()? {
                     FrameSource::Inline {
                         url: d.str(MAX_URL)?,
@@ -581,7 +585,7 @@ impl FrameOut {
             },
             2 => FrameOut::Renamed {
                 node: d.u32()?,
-                name: d.str(MAX_ATTR)?,
+                name: d.str(MAX_NAME)?,
             },
             3 => FrameOut::Close(d.u32()?),
             4 => {

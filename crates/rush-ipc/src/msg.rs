@@ -1552,7 +1552,7 @@ impl ToRenderer {
                         mods: get_mods(&mut d)?,
                     },
                     9 => InputEvent::TextInput(d.str(MAX_TEXT)?),
-                    10 => InputEvent::Paste(d.str(MAX_TEXT)?),
+                    10 => InputEvent::Paste(d.str(MAX_BODY)?),
                     11 => InputEvent::ScrollTo(d.f32_in(0.0, 1.0e9)?),
                     12 => InputEvent::Compose {
                         text: d.str(MAX_TEXT)?,
@@ -2290,6 +2290,21 @@ impl ToBrowser {
         }
     }
 
+    /// O navegador aceitaria `frame`, esta mensagem codificada? Ele encerra o
+    /// processo que passa dos limites, e o que uma página põe num atributo ou
+    /// num endereço não tem tamanho certo: melhor perder a mensagem do que a
+    /// aba. As de pixels ficam de fora (grandes, e quem monta é o motor).
+    pub fn accepted(&self, frame: &[u8]) -> Result<()> {
+        let body = frame.get(4..).unwrap_or(&[]);
+        if body.len() > MAX_MESSAGE {
+            return Err(DecodeError("mensagem grande demais"));
+        }
+        match self {
+            ToBrowser::Frame(_) | ToBrowser::Captured { .. } | ToBrowser::Shot(_) => Ok(()),
+            _ => ToBrowser::decode(body).map(|_| ()),
+        }
+    }
+
     pub fn decode(b: &[u8]) -> Result<ToBrowser> {
         let mut d = Dec::new(b);
         let m = match d.u8()? {
@@ -2499,7 +2514,7 @@ impl ToBrowser {
                 reason: d.str(MAX_TEXT)?,
             },
             22 => ToBrowser::HistoryPush(d.str(MAX_URL)?),
-            23 => ToBrowser::Copy(d.str(MAX_TEXT)?),
+            23 => ToBrowser::Copy(d.str(MAX_BODY)?),
             24 => ToBrowser::FindResult {
                 current: d.u32()?,
                 total: d.u32()?,

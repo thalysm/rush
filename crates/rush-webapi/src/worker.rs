@@ -189,6 +189,7 @@ fn spawn(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
             .name("rush-worker".into())
             .stack_size(16 << 20)
             .spawn(move || {
+                rush_js::set_stack_budget(12 << 20);
                 run(url, module, side, in_rx, wake, loader, hold);
                 end.send(WorkerOut::Closed);
             });

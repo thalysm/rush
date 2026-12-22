@@ -1081,6 +1081,23 @@ impl ComputedStyle {
         self.overflow[0] || self.overflow[1]
     }
 
+    /// O que `clip: rect(...)` deixa ver da border box `b`.
+    pub fn clip_rect(&self, b: rush_gfx::Rect) -> Option<rush_gfx::Rect> {
+        if !matches!(self.position, Position::Absolute | Position::Fixed) {
+            return None;
+        }
+        let [t, r, bt, l] = **self.ext.as_ref()?.clip.as_ref()?;
+        let px = |v: Len, auto: f32| if let Len::Px(v) = v { v } else { auto };
+        let (t, l) = (px(t, 0.0), px(l, 0.0));
+        let (r, bt) = (px(r, b.w), px(bt, b.h));
+        Some(rush_gfx::Rect::new(
+            b.x + l,
+            b.y + t,
+            (r - l).max(0.0),
+            (bt - t).max(0.0),
+        ))
+    }
+
     /// Ajustes finais após aplicar todas as declarações.
     pub(crate) fn finalize(&mut self) {
         for i in 0..4 {

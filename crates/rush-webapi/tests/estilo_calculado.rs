@@ -260,3 +260,22 @@ fn estilo_calculado_durante_a_animacao() {
     w.set_animated(Default::default());
     assert_eq!(eval(&mut w, &mut p, js), "1");
 }
+
+/// Filtros de anúncio trocam `contentWindow`/`contentDocument` por versões
+/// que leem uma pela outra: as ligações internas não passam por elas.
+#[test]
+fn propriedades_do_iframe_trocadas_pela_pagina() {
+    check(
+        "<iframe id=f></iframe>",
+        "var P = HTMLIFrameElement.prototype;
+         for (const k of ['contentWindow', 'contentDocument']) {
+           const get = Object.getOwnPropertyDescriptor(P, k).get;
+           Object.defineProperty(P, k, { get() { const v = get.call(this); void (v.document || v.defaultView.document); return v } });
+         }
+         var f = document.getElementById('f')",
+        &[
+            ("f.contentWindow.document === f.contentDocument", "true"),
+            ("f.contentDocument.defaultView === f.contentWindow", "true"),
+        ],
+    );
+}

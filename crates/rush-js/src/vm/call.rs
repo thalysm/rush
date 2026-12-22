@@ -13,7 +13,7 @@ use crate::heap::{
 };
 use crate::value::{Key, ObjRef, Value};
 
-use super::{Frame, JsResult, Runtime, MAX_FRAMES, MAX_NATIVE_DEPTH};
+use super::{Frame, JsResult, Runtime, MAX_FRAMES};
 
 pub(crate) enum Setup {
     /// Frame de JS empilhado: o interpretador continua nele.
@@ -30,15 +30,16 @@ impl Runtime {
         this: Value,
         args: &[Value],
     ) -> JsResult<Value> {
+        if self.stack_spent() {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        self.native_depth += 1;
         let fidx = self.stack.len();
         self.stack.push(f);
         self.stack.push(this);
         self.stack.extend_from_slice(args);
-        match self.setup_call(fidx, args.len(), None) {
-            Ok(Setup::Frame) => {
-                let d = self.frames.len() - 1;
-                self.run_from_native(d)
-            }
+        let r = match self.setup_call(fidx, args.len(), None) {
+            Ok(Setup::Frame) => self.run_from_native(self.frames.len() - 1),
             Ok(Setup::Done(v)) => {
                 self.stack.truncate(fidx);
                 Ok(v)
@@ -47,7 +48,9 @@ impl Runtime {
                 self.stack.truncate(fidx);
                 Err(e)
             }
-        }
+        };
+        self.native_depth -= 1;
+        r
     }
 
     /// `new f(...args)` com `new.target` explícito.
@@ -61,17 +64,18 @@ impl Runtime {
             let d = crate::builtins::console::inspect(self, f);
             return Err(self.type_error(&format!("{d} is not a constructor")));
         }
+        if self.stack_spent() {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        self.native_depth += 1;
         let fidx = self.stack.len();
         self.stack.push(f);
         self.stack.push(Value::Undefined);
         self.stack.extend_from_slice(args);
         self.stack.push(nt);
         self.stack.pop();
-        match self.setup_call(fidx, args.len(), Some(nt)) {
-            Ok(Setup::Frame) => {
-                let d = self.frames.len() - 1;
-                self.run_from_native(d)
-            }
+        let r = match self.setup_call(fidx, args.len(), Some(nt)) {
+            Ok(Setup::Frame) => self.run_from_native(self.frames.len() - 1),
             Ok(Setup::Done(v)) => {
                 self.stack.truncate(fidx);
                 Ok(v)
@@ -80,7 +84,9 @@ impl Runtime {
                 self.stack.truncate(fidx);
                 Err(e)
             }
-        }
+        };
+        self.native_depth -= 1;
+        r
     }
 
     fn fn_display_name(&self, o: ObjRef) -> String {
@@ -235,7 +241,7 @@ impl Runtime {
                     let name = self.fn_display_name(fo);
                     return Err(self.type_error(&format!("{name} is not a constructor")));
                 }
-                if self.native_depth >= MAX_NATIVE_DEPTH {
+                if self.stack_spent() {
                     return Err(self.range_error("Maximum call stack size exceeded"));
                 }
                 let this = if new_target.is_some() {
@@ -270,7 +276,7 @@ impl Runtime {
             ObjKind::Proxy(p) if p.callable => {
                 let this = self.stack[fidx + 1];
                 let args = self.stack[fidx + 2..fidx + 2 + argc].to_vec();
-                if self.native_depth >= MAX_NATIVE_DEPTH {
+                if self.stack_spent() {
                     return Err(self.range_error("Maximum call stack size exceeded"));
                 }
                 self.native_depth += 1;

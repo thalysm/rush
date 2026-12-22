@@ -100,6 +100,8 @@ fn run_cli(name: &str, r: Result<String, String>) -> ! {
 
 fn main() {
     rush_sys::enable_high_res_timer();
+    // A thread principal roda o JavaScript das páginas (reserva no `build.rs`).
+    rush_webapi::set_stack_budget(48 << 20);
     let mut args: Vec<String> = std::env::args().collect();
     // Processo de página (ADR 0005): antes de tudo, sem perfil nem rede.
     if args.get(1).map(String::as_str) == Some("--renderer") {

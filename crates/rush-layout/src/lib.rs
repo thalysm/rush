@@ -2742,6 +2742,9 @@ impl<'a> Lay<'a> {
                 self.layers[saved.own as usize - 1].l.clip_path = Some(Box::new(shape));
             }
         }
+        if let Some(c) = s.clip_rect(rect) {
+            self.clip_since(start, c);
+        }
         self.shift(start, None, dx, dy);
         if s.position == Position::Sticky {
             let inset = [

@@ -69,6 +69,7 @@ pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
 pub use rush_js::perf as js_perf;
+pub use rush_js::set_stack_budget;
 
 /// Nomes das propriedades CSS conhecidas (autocompletar das ferramentas).
 pub fn css_properties() -> &'static [&'static str] {
