@@ -623,7 +623,7 @@ impl Page {
 
     /// Se existe `<a download ...>` para `href`, devolve `Some(nome_sugerido)`.
     pub fn link_download(&self, href: &str) -> Option<Option<String>> {
-        for n in self.doc.descendants(NodeId::ROOT) {
+        for n in self.doc.deep_nodes() {
             let Some(el) = self.doc.element(n) else {
                 continue;
             };
@@ -834,7 +834,7 @@ impl Page {
                 out.push(k.to_string());
             }
         };
-        for n in self.doc.descendants(NodeId::ROOT) {
+        for n in self.doc.deep_nodes() {
             let Some(a) = anchors.get(&n) else { continue };
             if !a.fixed && (a.rect.y + a.rect.h < y_min || a.rect.y > y_max) {
                 continue;
@@ -873,7 +873,7 @@ impl Page {
     ) -> Vec<ImageRequest> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for n in self.doc.descendants(NodeId::ROOT) {
+        for n in self.doc.deep_nodes() {
             let Some(a) = anchors.get(&n) else { continue };
             if !a.fixed && (a.rect.y + a.rect.h < y_min || a.rect.y > y_max) {
                 continue;

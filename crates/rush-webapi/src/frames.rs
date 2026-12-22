@@ -358,7 +358,8 @@ pub(crate) fn discover(s: &mut State) {
     }
     let nodes: Vec<NodeId> = s
         .doc
-        .descendants(NodeId::ROOT)
+        .deep_nodes()
+        .into_iter()
         .filter(|&n| is_iframe(&s.doc, n))
         .collect();
     for n in nodes {

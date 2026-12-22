@@ -333,7 +333,8 @@ impl WebRuntime {
             //chega ao motor de mídia.
             let media: Vec<_> = s
                 .doc
-                .descendants(NodeId::ROOT)
+                .deep_nodes()
+                .into_iter()
                 .filter(|&n| {
                     s.doc.element(n).is_some_and(|e| {
                         matches!(&*e.tag, "audio" | "video") && e.attr("src").is_some()
@@ -375,7 +376,7 @@ impl WebRuntime {
         // timers, tarefas ou rAF).
         let mark = (s.doc.serial(), s.doc.epoch());
         let all: Vec<NodeId> = if s.iframe_scanned != mark {
-            s.doc.descendants(NodeId::ROOT).collect()
+            s.doc.deep_nodes()
         } else {
             Vec::new()
         };
@@ -795,7 +796,8 @@ impl WebRuntime {
         let mut styles = rush_style::compute_styles(&page.doc, &page.sheets, &ctx);
         let elements: Vec<NodeId> = page
             .doc
-            .descendants(NodeId::ROOT)
+            .deep_nodes()
+            .into_iter()
             .filter(|&n| matches!(page.doc.data(n), NodeData::Element(_)))
             .collect();
         for &n in &elements {
@@ -2839,7 +2841,7 @@ pub(crate) fn cycle_tab_focus_from(rt: &mut Runtime, reverse: bool, from: TabFro
     let mut ends = false;
     let next = with(|s| {
         let mut list: Vec<(i32, usize, NodeId)> = Vec::new();
-        for (order, d) in s.doc.descendants(NodeId::ROOT).enumerate() {
+        for (order, d) in s.doc.deep_nodes().into_iter().enumerate() {
             let frame = s.frames.holds(d).then_some(0);
             if let Some(ti) = dom::is_tabbable(&s.doc, d).or(frame) {
                 list.push((ti, order, d));

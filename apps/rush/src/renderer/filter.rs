@@ -68,7 +68,7 @@ pub fn first(page: &mut Page, platform: &Arc<IpcPlatform>) -> Option<Cosmetics> 
             keys.push(k);
         }
     };
-    for n in page.doc.descendants(NodeId::ROOT) {
+    for n in page.doc.deep_nodes() {
         keys_of(&page.doc, n, &mut add);
     }
     let (tx, rx) = channel();

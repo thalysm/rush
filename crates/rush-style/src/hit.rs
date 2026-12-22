@@ -205,7 +205,8 @@ fn compare(
 }
 
 fn preorder(doc: &Document) -> HashMap<NodeId, u32> {
-    doc.descendants(NodeId::ROOT)
+    doc.deep_nodes()
+        .into_iter()
         .filter(|&n| doc.element(n).is_some())
         .zip(0u32..)
         .collect()

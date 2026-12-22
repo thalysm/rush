@@ -421,7 +421,8 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     };
     let elements: Vec<NodeId> = s
         .doc
-        .descendants(NodeId::ROOT)
+        .deep_nodes()
+        .into_iter()
         .filter(|&n| matches!(s.doc.data(n), NodeData::Element(_)))
         .collect();
     // As caixas saem como âncoras numa cópia: os estilos guardados ficam

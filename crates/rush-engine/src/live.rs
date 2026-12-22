@@ -748,7 +748,8 @@ impl Live {
             Restyle::Full => {
                 let (new, memo) = anim::compute_styles_hover_memo(doc, sheets, &c, &self.hover);
                 let changed = doc
-                    .descendants(NodeId::ROOT)
+                    .deep_nodes()
+                    .into_iter()
                     .filter(|&n| doc.element(n).is_some())
                     .filter_map(|n| match (self.base.get(n), new.get(n)) {
                         (Some(a), Some(b)) if a != b => Some((n, a.clone())),
@@ -977,7 +978,7 @@ impl Live {
         // carregamento trocado pelo conteúdo...) é descartado, senão a
         // animação dele seguiria pedindo quadros (e layouts) para sempre.
         let mut connected = vec![false; page.doc.len()];
-        for n in page.doc.descendants(NodeId::ROOT) {
+        for n in page.doc.deep_nodes() {
             if let Some(c) = connected.get_mut(n.index()) {
                 *c = true;
             }
@@ -1596,7 +1597,8 @@ impl Live {
         self.color_nodes.clear();
 
         let nodes: Vec<NodeId> = doc
-            .descendants(NodeId::ROOT)
+            .deep_nodes()
+            .into_iter()
             .filter(|&n| doc.element(n).is_some())
             .collect();
         let sensitive: HashSet<NodeId> = self.sensitive.iter().copied().collect();
@@ -2913,6 +2915,28 @@ mod tests {
         // Quadros seguintes respeitam o intervalo do caminho lento.
         let next = l.next_frame(500.0, view).unwrap();
         assert!(next >= 500.0 + 16.0 - 1e-6);
+    }
+
+    #[test]
+    fn hover_and_animations_inside_a_component() {
+        let mut p =
+            page("<style>body{margin:0}</style><x-a style='display:block;height:20px'></x-a>");
+        let host = p.doc.find_element("x-a").unwrap();
+        let root = p.doc.create(rush_dom::NodeData::Document);
+        let b = p.doc.create_element("b");
+        p.doc.append(root, b);
+        p.doc.set_shadow_root(host, root);
+        let css = "b { display: block; height: 20px; animation: g 1s } b:hover { color: #0a0 }
+                   @keyframes g { from { opacity: 0 } to { opacity: 1 } }";
+        p.doc.set_adopted_css(root, Some(css.into()));
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        assert!(l.anchor(b).is_some(), "a caixa de dentro é conhecida");
+        assert!(l.state.get(&b).is_some_and(|s| !s.anims.is_empty()));
+        let at = Some(((5.0, 5.0), (5.0, 5.0)));
+        l.hover_at(&p, at, &Mono, 10.0).expect("hover");
+        assert_eq!(l.styles().get(b).unwrap().color, Color::rgb(0, 0xaa, 0));
+        l.hover_at(&p, None, &Mono, 20.0).expect("saiu");
+        assert_eq!(l.styles().get(b).unwrap().color, Color::rgb(0, 0, 0));
     }
 
     #[test]

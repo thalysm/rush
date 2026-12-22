@@ -1139,6 +1139,25 @@ impl Document {
         }
     }
 
+    /// O documento inteiro com os shadow roots, em ordem: o host, o que está
+    /// no shadow root dele e então os filhos.
+    pub fn deep_nodes(&self) -> Vec<NodeId> {
+        fn add(doc: &Document, root: NodeId, out: &mut Vec<NodeId>) {
+            for n in doc.descendants(root) {
+                out.push(n);
+                if let Some(r) = doc.shadow_root(n) {
+                    add(doc, r, out);
+                }
+            }
+        }
+        if self.shadows.is_empty() {
+            return self.descendants(NodeId::ROOT).collect();
+        }
+        let mut out = Vec::new();
+        add(self, NodeId::ROOT, &mut out);
+        out
+    }
+
     pub fn text_content(&self, id: NodeId) -> String {
         let mut out = String::new();
         if let NodeData::Text(t) = self.data(id) {
