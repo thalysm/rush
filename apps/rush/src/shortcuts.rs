@@ -38,6 +38,7 @@ pub enum Action {
     Fullscreen,
     Print,
     Devtools,
+    Reader,
 }
 
 /// Ação, chave no `settings.json`, nome na interface e atalhos padrão.
@@ -129,6 +130,7 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
         "Ferramentas de desenvolvedor",
         &["F12", "Ctrl+Shift+I"],
     ),
+    (Action::Reader, "reader", "Modo leitura", &["F9"]),
 ];
 
 impl Action {

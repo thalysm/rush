@@ -385,7 +385,7 @@ impl App {
         }
     }
 
-    fn push_toast(&mut self, title: String, body: String, tab: Option<TabId>, error: bool) {
+    pub(super) fn push_toast(&mut self, title: String, body: String, tab: Option<TabId>, error: bool) {
         self.x.toasts.push(Toast {
             title,
             body,

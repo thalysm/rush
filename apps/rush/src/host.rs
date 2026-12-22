@@ -542,6 +542,11 @@ impl Drop for Host {
 /// Site de uma URL: esquema + domínio registrável (`https://exemplo.com.br`).
 /// Documentos do mesmo site dividem o processo; outro site, processo novo.
 pub fn site_of(url: &str) -> String {
+    // O modo leitura mostra texto de sites: não divide o processo com as
+    // outras páginas internas.
+    if crate::reader::is_reader(url) {
+        return crate::reader::URL.to_string();
+    }
     match origin_of(url) {
         Some(o) => {
             let (scheme, rest) = o.split_once("://").unwrap_or(("", &o));

@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="<!--LANG-->" dir="<!--DIR-->">
+<head>
+<meta charset="utf-8">
+<title><!--TITLE--></title>
+<style>
+:root { --bg: #ffffff; --fg: #1d1c22; --soft: #6b6976; --line: #e4e2ea; --link: #5a3fc0; --code: #f5f4f8; --ui: "Segoe UI", system-ui, sans-serif; }
+html.sepia { --bg: #f6eedd; --fg: #3f3222; --soft: #857258; --line: #e2d5ba; --link: #8a4b16; --code: #ede2cb; }
+html.dark { --bg: #17161c; --fg: #dcdae3; --soft: #96939f; --line: #312f3a; --link: #b7a2fb; --code: #211f29; }
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body { margin: 0; background: var(--bg); color: var(--fg); }
+main { margin: 0 auto; padding: 56px 24px 120px; overflow-wrap: break-word; }
+header { font-family: var(--ui); border-bottom: 1px solid var(--line); padding-bottom: 20px; margin-bottom: 28px; }
+header .site { font-size: 13px; font-weight: 600; letter-spacing: 0.2px; }
+header h1 { font-size: 1.85em; line-height: 1.22; margin: 12px 0 0; letter-spacing: -0.4px; font-weight: 700; }
+header .lead { font-size: 1.05em; line-height: 1.45; color: var(--soft); margin: 12px 0 0; }
+header .meta { font-size: 13px; color: var(--soft); margin-top: 16px; line-height: 1.5; }
+a { color: var(--link); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
+.site a { text-decoration: none; }
+article h2, article h3, article h4, article h5, article h6 { font-family: var(--ui); line-height: 1.3; margin: 1.7em 0 0.5em; letter-spacing: -0.2px; }
+article h2 { font-size: 1.36em; } article h3 { font-size: 1.16em; }
+article h4, article h5, article h6 { font-size: 1em; }
+article p { margin: 0 0 1.1em; }
+article ul, article ol { margin: 0 0 1.1em; padding-left: 1.5em; }
+article li { margin: 0.35em 0; } article li p { margin: 0 0 0.4em; }
+article dt { font-weight: 700; } article dd { margin: 0 0 0.8em 1.4em; }
+article figure { margin: 1.7em 0; }
+article figure img, article p > img { display: block; max-width: 100%; height: auto; margin: 0 auto; border-radius: 6px; }
+article img { max-width: 100%; height: auto; }
+article img.ri { display: inline; margin: 0; border-radius: 0; vertical-align: middle; }
+html.dark img.ri { filter: invert(0.86); }
+article figcaption { font-family: var(--ui); font-size: 13px; line-height: 1.45; color: var(--soft); margin-top: 9px; }
+article blockquote { margin: 1.4em 0; padding: 0.1em 0 0.1em 1.1em; border-left: 3px solid var(--link); color: var(--soft); }
+article pre { background: var(--code); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; overflow-x: auto; margin: 0 0 1.2em; line-height: 1.5; }
+article code, article kbd, article samp { font-family: Consolas, "Cascadia Mono", monospace; font-size: 0.86em; line-height: 1.35; }
+article :not(pre) > code, article kbd { background: var(--code); border-radius: 4px; padding: 0.1em 0.35em; }
+article pre code { white-space: pre; line-height: 1.5; }
+.rt { overflow-x: auto; margin: 0 0 1.3em; }
+article table { border-collapse: collapse; font-family: var(--ui); font-size: 0.82em; line-height: 1.45; }
+article th, article td { border: 1px solid var(--line); padding: 7px 10px; text-align: left; vertical-align: top; }
+article th { background: var(--code); }
+article caption { color: var(--soft); padding: 0 0 8px; text-align: left; }
+article hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0; }
+article sup, article sub { font-size: 0.72em; line-height: 0; }
+.rv a { display: inline-block; font-family: var(--ui); font-size: 14px; font-weight: 600; text-decoration: none; background: var(--code); border: 1px solid var(--line); border-radius: 8px; padding: 9px 15px; }
+.said { background: var(--code); outline: 6px solid var(--code); border-radius: 2px; }
+#bar { position: fixed; left: 18px; top: 18px; font-family: var(--ui); display: flex; flex-direction: column; gap: 6px; }
+.b { width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); display: flex; align-items: center; justify-content: center; cursor: pointer; user-select: none; font-size: 15px; font-weight: 600; }
+.b:hover, .b.on { background: var(--code); }
+.b svg { width: 18px; height: 18px; }
+#pop { position: fixed; left: 68px; top: 18px; width: 344px; display: none; font-family: var(--ui); font-size: 13px; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 14px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18); }
+#pop.open { display: block; }
+.line { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; }
+.line:first-child { margin-top: 0; }
+.pick { display: flex; gap: 6px; }
+.pick div { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); cursor: pointer; user-select: none; }
+.pick div.on { border-color: var(--link); color: var(--link); font-weight: 600; }
+.step { display: flex; align-items: center; gap: 8px; }
+.step span { width: 56px; text-align: center; color: var(--soft); }
+.step div { width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; cursor: pointer; user-select: none; font-size: 16px; }
+.step div:hover, .pick div:hover { background: var(--code); }
+</style>
+</head>
+<body>
+<div id="bar">
+  <div class="b" id="exit" title="Sair do modo leitura (F9)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6L18 18M18 6L6 18"/></svg></div>
+  <div class="b" id="aa" title="Texto e cores">Aa</div>
+  <div class="b" id="say" title="Ouvir"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path id="sayi" d="M4 9.5v5h3.5L12 18.5v-13L7.500 9.500zM15.500 9a4.200 4.200 0 0 1 0 6M18 6.500a7.800 7.800 0 0 1 0 11"/></svg></div>
+</div>
+<div id="pop">
+  <div class="line"><span>Cores</span><div class="pick" data-k="theme"><div data-v="auto">Auto</div><div data-v="light">Claro</div><div data-v="sepia">Sépia</div><div data-v="dark">Escuro</div></div></div>
+  <div class="line"><span>Fonte</span><div class="pick" data-k="font"><div data-v="serif">Serifa</div><div data-v="sans">Sem serifa</div><div data-v="mono">Mono</div></div></div>
+  <div class="line"><span>Tamanho</span><div class="step" data-k="size" data-s="1"><div>−</div><span></span><div>+</div></div></div>
+  <div class="line"><span>Largura</span><div class="step" data-k="width" data-s="60"><div>−</div><span></span><div>+</div></div></div>
+  <div class="line"><span>Entrelinha</span><div class="step" data-k="line" data-s="10"><div>−</div><span></span><div>+</div></div></div>
+  <div class="line"><span>Velocidade da voz</span><div class="step" data-k="rate" data-s="1"><div>−</div><span></span><div>+</div></div></div>
+</div>
+<main>
+<header>
+  <div class="site"><a href="<!--URL-->"><!--SITE--></a></div>
+  <h1><!--TITLE--></h1>
+  <!--LEAD-->
+  <div class="meta" id="meta" data-date="<!--DATE-->"><!--META--></div>
+</header>
+<article id="art">
+<!--BODY-->
+</article>
+</main>
+<script>
+(function () {
+  'use strict';
+  var R = window.rushSettings;
+  var $ = function (id) { return document.getElementById(id); };
+  var LIM = { size: [14, 34], width: [480, 1100], line: [130, 220], rate: [-6, 8] };
+  var UNIT = { size: ' px', width: ' px', line: '%', rate: '' };
+  var FONT = {
+    serif: 'Georgia, "Times New Roman", serif',
+    sans: '"Segoe UI", system-ui, sans-serif',
+    mono: 'Consolas, "Cascadia Mono", monospace'
+  };
+  var S = null, dark = false;
+
+  // Data por extenso, no formato da pessoa.
+  var m = $('meta'), d = m.getAttribute('data-date');
+  if (d) {
+    var t = new Date(d);
+    if (!isNaN(t.getTime())) {
+      var s = document.createElement('span');
+      s.textContent = (m.textContent ? ' · ' : '') + t.toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
+      m.appendChild(s);
+    }
+  }
+
+  function apply() {
+    var th = S.theme === 'auto' ? (dark ? 'dark' : 'light') : S.theme;
+    document.documentElement.className = th;
+    var main = document.querySelector('main');
+    main.style.fontFamily = FONT[S.font];
+    main.style.fontSize = S.size + 'px';
+    main.style.lineHeight = S.line / 100;
+    main.style.maxWidth = (S.width + 48) + 'px';
+    fit();
+    document.querySelectorAll('.pick').forEach(function (p) {
+      p.querySelectorAll('div').forEach(function (o) {
+        o.className = o.getAttribute('data-v') === S[p.getAttribute('data-k')] ? 'on' : '';
+      });
+    });
+    document.querySelectorAll('.step').forEach(function (p) {
+      var k = p.getAttribute('data-k');
+      p.querySelector('span').textContent = (k === 'rate' && S[k] > 0 ? '+' : '') + S[k] + UNIT[k];
+    });
+  }
+  // Coluna larga: abre espaço para os botões não cobrirem o texto.
+  function fit() {
+    var room = window.innerWidth - S.width - 48;
+    document.querySelector('main').style.paddingLeft = room < 150 ? '78px' : '';
+  }
+  window.addEventListener('resize', function () { if (S) fit(); });
+  function set(k, v) {
+    S[k] = v;
+    apply();
+    R.set('reader.' + k, v);
+  }
+  document.querySelectorAll('.pick').forEach(function (p) {
+    p.addEventListener('click', function (e) {
+      var v = e.target.getAttribute('data-v');
+      if (v) set(p.getAttribute('data-k'), v);
+    });
+  });
+  document.querySelectorAll('.step').forEach(function (p) {
+    var k = p.getAttribute('data-k'), by = +p.getAttribute('data-s'), b = p.querySelectorAll('div');
+    function go(n) { set(k, Math.min(LIM[k][1], Math.max(LIM[k][0], S[k] + n))); }
+    b[0].addEventListener('click', function () { go(-by); });
+    b[1].addEventListener('click', function () { go(by); });
+  });
+  $('aa').addEventListener('click', function (e) {
+    $('pop').classList.toggle('open');
+    $('aa').classList.toggle('on');
+    e.stopPropagation();
+  });
+  document.addEventListener('click', function (e) {
+    if (!$('pop').contains(e.target)) {
+      $('pop').classList.remove('open');
+      $('aa').classList.remove('on');
+    }
+  });
+  $('exit').addEventListener('click', function () { R.call('reader.exit'); });
+
+  // Leitura em voz alta: um parágrafo por vez na voz do sistema. O
+  // navegador para sozinho se a página deixar de perguntar.
+  var parts = [], at = -1, timer = 0;
+  var PLAY = $('sayi').getAttribute('d'), STOP = 'M7 7h10v10H7z';
+  function mark(on) {
+    if (parts[at]) parts[at].classList.toggle('said', on);
+  }
+  function stop() {
+    clearTimeout(timer);
+    mark(false);
+    at = -1;
+    $('say').classList.remove('on');
+    $('sayi').setAttribute('d', PLAY);
+    R.call('reader.stop').catch(function () {});
+  }
+  function next() {
+    mark(false);
+    at++;
+    while (parts[at] && !parts[at].textContent.trim()) at++;
+    if (!parts[at]) return stop();
+    mark(true);
+    var r = parts[at].getBoundingClientRect();
+    if (r.top < 60 || r.bottom > innerHeight - 40) window.scrollBy({ top: r.top - 120, behavior: 'smooth' });
+    R.call('reader.say', { text: parts[at].textContent, lang: document.documentElement.lang, rate: S.rate })
+      .then(poll, stop);
+  }
+  function poll() {
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      if (at < 0) return;
+      R.call('reader.speaking').then(function (on) {
+        if (at < 0) return;
+        if (on) poll(); else next();
+      }, stop);
+    }, 250);
+  }
+  $('say').addEventListener('click', function () {
+    if (at >= 0) return stop();
+    parts = [document.querySelector('h1')].concat([].slice.call(
+      $('art').querySelectorAll('p, li, h2, h3, h4, h5, h6, figcaption, dt, dd')))
+      .filter(function (e) { return !e.querySelector('p, li, dd'); });
+    // Começa pelo que está à vista.
+    at = 0;
+    while (parts[at + 1] && parts[at].getBoundingClientRect().bottom < 0) at++;
+    at--;
+    $('say').classList.add('on');
+    $('sayi').setAttribute('d', STOP);
+    next();
+  });
+
+  R.subscribe(function (st, th) {
+    S = Object.assign({}, st.reader);
+    dark = !!(th && th.dark);
+    apply();
+  });
+})();
+</script>
+</body>
+</html>

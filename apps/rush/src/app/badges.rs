@@ -16,12 +16,14 @@ use crate::ui::{Geom, Painter};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Badge {
     Shield,
+    Reader,
 }
 
 impl Badge {
     pub fn target(self) -> Target {
         match self {
             Badge::Shield => Target::Shield,
+            Badge::Reader => Target::Reader,
         }
     }
 }
@@ -63,6 +65,10 @@ impl App {
             right -= w;
             out.push((Badge::Shield, Rect::new(right, g.bookmark.y, w, g.bookmark.h)));
         }
+        if self.reader_shown() {
+            right -= 24.0;
+            out.push((Badge::Reader, Rect::new(right, g.bookmark.y, 24.0, g.bookmark.h)));
+        }
         out
     }
 
@@ -76,6 +82,7 @@ impl App {
     pub(super) fn on_badge(&mut self, b: Badge) {
         match b {
             Badge::Shield => self.toggle_site_panel(),
+            Badge::Reader => self.toggle_reader(),
         }
     }
 
@@ -84,6 +91,12 @@ impl App {
         for (b, r) in self.badges(g) {
             let icon = Rect::new(r.x, r.y, 22.0, r.h);
             match b {
+                Badge::Reader => {
+                    let st = self.ui_anim.reader.state(now);
+                    let on = crate::reader::is_reader(self.tabs.active().url());
+                    let color = if on { th.accent } else { th.dim };
+                    icons::draw_button(p, Icon::Reader, r, 15.0, color, &st, now);
+                }
                 Badge::Shield => {
                     let st = self.ui_anim.shield.state(now);
                     let on = self.tabs.active();

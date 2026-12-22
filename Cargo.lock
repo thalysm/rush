@@ -1607,6 +1607,7 @@ dependencies = [
  "rush-net",
  "rush-paint",
  "rush-pdf",
+ "rush-reader",
  "rush-storage",
  "rush-style",
  "rush-svg",
@@ -1768,6 +1769,14 @@ dependencies = [
  "rush-gfx",
  "rush-paint",
  "rush-text",
+]
+
+[[package]]
+name = "rush-reader"
+version = "0.1.0"
+dependencies = [
+ "rush-dom",
+ "rush-html",
 ]
 
 [[package]]

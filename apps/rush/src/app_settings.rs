@@ -197,6 +197,11 @@ impl App {
                 continue;
             }
             if let Some(h) = t.content.as_ref().and_then(|c| c.host.as_ref()) {
+                if crate::reader::is_reader(t.url()) {
+                    let m = crate::reader::state_message(&self.cfg.s, &self.cfg.theme);
+                    h.send(&ToRenderer::Privileged(m));
+                    continue;
+                }
                 let m = msg.get_or_insert_with(|| self.state_for(&self.cfg.s));
                 h.send(&ToRenderer::Privileged(m.clone()));
             }
@@ -233,6 +238,12 @@ impl App {
         let Some(req) = Request::parse(&text) else {
             return;
         };
+        // O modo leitura mostra texto de sites: só mexe no que é dele.
+        if crate::reader::is_reader(&url) && !crate::reader::may_send(&req) {
+            let r = privileged::reply(req.id, Err("não permitido".into()));
+            self.send_privileged(tab, r);
+            return;
+        }
         // Permissões dos sites (lista, revogar): decisões no perfil.
         if let Some(r) = privileged::handle_permissions_op(Some(&url), &req) {
             self.send_privileged(tab, r);
@@ -243,7 +254,12 @@ impl App {
             for m in out {
                 // `set`/`reset`: o estado novo vai para todas as abas
                 // internas quando as configurações são aplicadas.
-                if req.op == "hello" || m.starts_with(r#"{"type":"reply""#) {
+                if req.op == "hello" && crate::reader::is_reader(&url) {
+                    self.send_privileged(
+                        tab,
+                        crate::reader::state_message(&self.cfg.s, &self.cfg.theme),
+                    );
+                } else if req.op == "hello" || m.starts_with(r#"{"type":"reply""#) {
                     self.send_privileged(tab, m);
                 }
             }
@@ -326,6 +342,11 @@ impl App {
                 }
                 crate::policy::allow_http(&url);
                 self.navigate_tab(tab, url, false);
+            }
+            "call" if req.str("method") == Some("reader.exit") => {
+                if self.is_active(tab) {
+                    self.toggle_reader();
+                }
             }
             "back" => {
                 if self.is_active(tab) {
@@ -458,6 +479,7 @@ impl App {
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Print => self.open_print(),
             Action::Devtools => self.toggle_devtools(),
+            Action::Reader => self.toggle_reader(),
         }
     }
 

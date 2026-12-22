@@ -20,6 +20,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             reduced_motion: false,
         },
         ToRenderer::Privileged(r#"{"type":"settings","data":{}}"#.into()),
+        ToRenderer::Reader("extract".into()),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
         ToRenderer::Prefs(RendererPrefs {
             js: false,
@@ -477,6 +478,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             pid: 4242,
         },
         ToBrowser::Privileged(r#"{"op":"set","key":"appearance.theme","value":"light"}"#.into()),
+        ToBrowser::Reader(r#"{"ready":true}"#.into()),
         ToBrowser::Devtools(r#"{"event":"Runtime.consoleAPICalled","data":{}}"#.into()),
         ToBrowser::Fetch {
             id: 1,

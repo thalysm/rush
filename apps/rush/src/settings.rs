@@ -201,6 +201,23 @@ pub struct Devtools {
     pub size: u32,
 }
 
+/// Modo leitura (`about:reader`; as opções mudam na própria página).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reader {
+    /// `"auto"` (o tema do navegador), `"light"`, `"sepia"` ou `"dark"`.
+    pub theme: String,
+    /// `"serif"`, `"sans"` ou `"mono"`.
+    pub font: String,
+    /// Tamanho do texto (px).
+    pub size: u32,
+    /// Largura da coluna (px).
+    pub width: u32,
+    /// Entrelinha (%).
+    pub line: u32,
+    /// Velocidade da voz, de -6 a 8 (0 é a normal).
+    pub rate: i32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Performance {
     /// Quadros por segundo das páginas: 60, 120 ou 0 (sem limite).
@@ -221,6 +238,7 @@ pub struct Settings {
     pub downloads: Downloads,
     pub performance: Performance,
     pub devtools: Devtools,
+    pub reader: Reader,
     /// Ação → atalhos (ver `shortcuts.rs`).
     pub shortcuts: Vec<(String, Vec<String>)>,
 }
@@ -295,6 +313,14 @@ impl Default for Settings {
             devtools: Devtools {
                 dock: "right".into(),
                 size: 460,
+            },
+            reader: Reader {
+                theme: "auto".into(),
+                font: "serif".into(),
+                size: 19,
+                width: 680,
+                line: 165,
+                rate: 0,
             },
             shortcuts: crate::shortcuts::default_map(),
         }
@@ -594,6 +620,20 @@ impl Settings {
                 dock: rd_str(j, "devtools", "dock", "right", |s| matches!(s, "right" | "bottom")),
                 size: rd_u32(j, "devtools", "size", 460, 160, 4000),
             },
+            reader: Reader {
+                theme: rd_str(j, "reader", "theme", "auto", |s| {
+                    matches!(s, "auto" | "light" | "sepia" | "dark")
+                }),
+                font: rd_str(j, "reader", "font", "serif", |s| {
+                    matches!(s, "serif" | "sans" | "mono")
+                }),
+                size: rd_u32(j, "reader", "size", 19, 14, 34),
+                width: rd_u32(j, "reader", "width", 680, 480, 1100),
+                line: rd_u32(j, "reader", "line", 165, 130, 220),
+                rate: rd(j, "reader", "rate")
+                    .and_then(Json::as_f64)
+                    .map_or(0, |n| n.clamp(-6.0, 8.0) as i32),
+            },
             shortcuts,
         }
     }
@@ -684,6 +724,16 @@ impl Settings {
         dt.set("dock", Json::str(&self.devtools.dock));
         dt.set("size", Json::Num(self.devtools.size as f64));
         root.set("devtools", dt);
+
+        let r = &self.reader;
+        let mut rd = Json::obj();
+        rd.set("theme", Json::str(&r.theme));
+        rd.set("font", Json::str(&r.font));
+        rd.set("size", Json::Num(r.size as f64));
+        rd.set("width", Json::Num(r.width as f64));
+        rd.set("line", Json::Num(r.line as f64));
+        rd.set("rate", Json::Num(r.rate as f64));
+        root.set("reader", rd);
 
         let mut sc = Json::obj();
         for (k, v) in &self.shortcuts {

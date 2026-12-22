@@ -36,6 +36,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 mod badges;
+mod reading;
 mod devtools;
 mod panels;
 mod sidebar;
@@ -187,6 +188,8 @@ pub struct TabContent {
     videos: Vec<ShownVideo>,
     /// Ferramentas de desenvolvedor abertas nesta aba.
     devtools: Option<Box<devtools::Pane>>,
+    /// A página é um artigo: o ícone do modo leitura aparece.
+    article: bool,
 }
 
 impl TabContent {
@@ -205,6 +208,7 @@ impl TabContent {
             opener: None,
             videos: Vec::new(),
             devtools: None,
+            article: false,
         }
     }
 }
@@ -806,6 +810,7 @@ impl App {
         c.discarded = false;
         c.last_active = clock;
         c.favicon = None;
+        c.article = false;
         match fresh {
             Some(Ok(h)) => {
                 c.host = Some(h);
@@ -1419,6 +1424,7 @@ impl App {
                 rush_sys::clipboard_set(&text);
             }
             ToBrowser::Devtools(text) => self.devtools_from_agent(id, &text),
+            ToBrowser::Reader(text) => self.on_reader(id, &text),
             ToBrowser::FindResult { current, total } => {
                 if active {
                     self.find_current = current;
@@ -2926,7 +2932,8 @@ impl App {
             let shown = if t.url() == HOME {
                 "Pesquise ou digite um endereço".to_string()
             } else {
-                display_host(t.url()).to_string()
+                let page = crate::reader::original(t.url());
+                display_host(page.as_deref().unwrap_or(t.url())).to_string()
             };
             let color = if t.url() == HOME { th.dim } else { th.text };
             let mut x = url.x + pad;
@@ -3859,6 +3866,7 @@ mod tests {
             t.scroll_y = 240.0;
             t.title = "Página B".into();
             t.content = Some(TabContent {
+                article: false,
                 host: None,
                 shown: false,
                 page_h: 1200.0,

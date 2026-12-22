@@ -480,6 +480,7 @@ impl Surface {
 
 mod devtools;
 mod filter;
+mod reading;
 
 struct PageState {
     page: Page,
@@ -567,6 +568,8 @@ static VS_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 struct Renderer {
     /// Agente das ferramentas de desenvolvedor (`renderer/devtools.rs`).
     devtools: devtools::Agent,
+    /// Modo leitura: quando conferir de novo se a página é um artigo.
+    reading: reading::Watch,
     out: Arc<Out>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
@@ -711,6 +714,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
     };
     let mut r = Renderer {
         devtools: Default::default(),
+        reading: Default::default(),
         out,
         tx,
         loader,
@@ -1081,6 +1085,7 @@ impl Renderer {
             self.maybe_capture();
             self.observe_idle();
             self.devtools_tick();
+            self.reader_tick();
         }
     }
 
@@ -1126,6 +1131,9 @@ impl Renderer {
             sooner(t);
         }
         if let Some(t) = self.devtools_wake() {
+            sooner(t);
+        }
+        if let Some(t) = self.reading.wake() {
             sooner(t);
         }
         if self.can_frame() {
@@ -1248,6 +1256,7 @@ impl Renderer {
                 }
             }
             ToRenderer::Devtools(msg) => self.devtools_message(&msg),
+            ToRenderer::Reader(msg) => self.reader_message(&msg),
             ToRenderer::Commit(c) => self.commit(c),
             ToRenderer::Resize { view, surface } => {
                 self.view = view;
@@ -1735,6 +1744,7 @@ impl Renderer {
                     }
                 });
         }
+        self.reading = reading::Watch::new(&page.url, error);
         let generation = self.gen();
         self.page = Some(PageState {
             page,
@@ -3820,6 +3830,7 @@ mod tests {
             last_js_pump: Instant::now(),
             last_scroll_input: Instant::now(),
             devtools: Default::default(),
+            reading: Default::default(),
             quit: false,
             profile: None,
             has_opener: false,

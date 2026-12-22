@@ -48,6 +48,7 @@ mas ainda erra em muitas páginas e não está pronto para uso diário.
 | DOM e Web APIs: eventos, `fetch`, XHR, WebSocket, Workers, Web Crypto, MSE, XPath | próprio (`rush-webapi`) |
 | Rede: HTTP/1.1, HTTP/2 (HPACK), cookies, cache, CORS, HSTS, proxy | próprio (`rush-net`) |
 | Bloqueador de anúncios e rastreadores (sintaxe Adblock Plus/uBlock) | próprio (`rush-filter`, [ADR 0014](docs/adr/0014-bloqueador.md)); as listas são baixadas quando você liga |
+| Modo leitura (`F9`; o ícone só aparece em artigos) | próprio (`rush-reader`: extração, HTML limpo, tempo de leitura; `about:reader`) |
 | Demux de MP4 e MP4 fragmentado | próprio (`rush-media`) |
 | Processos isolados com sandbox e protocolo próprio entre eles | próprio (`rush-ipc`, `rush-sys`) |
 | Impressão: `@media print`, `@page`, paginação, escritor de PDF vetorial (texto pesquisável) | próprio (`rush-engine::print`, `rush-pdf`); impressoras pelo GDI do Windows |
@@ -168,6 +169,7 @@ crates/
   rush-core        abas, histórico, barra de endereço
   rush-net         rede (HTTP/1.1, HTTP/2, TLS do sistema, cookies, cache)
   rush-filter      bloqueador: listas de filtros e índice de regras
+  rush-reader      modo leitura: acha o artigo e o reescreve em HTML limpo
   rush-text        fontes do sistema e escolha de face
   rush-image       imagens (PNG, JPEG, GIF, WebP)
   rush-media       demux de MP4

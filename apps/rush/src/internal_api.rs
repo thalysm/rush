@@ -115,6 +115,14 @@ fn done(changed: bool) -> Json {
 /// pode fazer? As configurações só falam com o bloqueador.
 pub fn may_call(url: &str, text: &str) -> bool {
     let base = url.split(['?', '#']).next().unwrap_or(url);
+    if crate::reader::is_reader(url) {
+        // `reader.exit` navega: quem trata é a janela.
+        return crate::privileged::Request::parse(text).is_some_and(|r| {
+            r.op == "call"
+                && r.str("method")
+                    .is_some_and(|m| m.starts_with("reader.") && m != "reader.exit")
+        });
+    }
     let settings = base == crate::privileged::SETTINGS || base == crate::privileged::WELCOME;
     (is_internal(url) || settings)
         && crate::privileged::Request::parse(text).is_some_and(|r| {
@@ -146,6 +154,7 @@ fn valid_method(m: &str) -> bool {
 /// Executa um método (o documento que chamou já foi conferido).
 pub fn call(loader: &AppLoader, method: &str, a: &Json) -> Result<Json, String> {
     Ok(match method {
+        m if m.starts_with("reader.") => crate::reader::call(m, a)?,
         // --------------------------------------------------- bloqueador
         "adblock.status" => crate::adblock::status_json(),
         "adblock.refresh" => {
