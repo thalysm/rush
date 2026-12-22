@@ -2429,10 +2429,20 @@ impl<'a> Lay<'a> {
         let content_w = if is_scroller && s.overflow_scroll[0] {
             let mut max_r = cx + hz.w + hz.pr;
             for it in &self.items[content_mark.items..] {
-                let b = it.d.bounds();
-                if b.w > 0.0 && b.right().is_finite() {
-                    max_r = max_r.max(b.right());
+                let b = it
+                    .clip
+                    .map_or(it.d.bounds(), |c| it.d.bounds().intersect(&c));
+                if b.w <= 0.0 || !b.right().is_finite() || b.right() <= max_r {
+                    continue;
                 }
+                // `bounds()` é folgado de propósito (descarte na pintura);
+                // a rolagem precisa da largura de verdade, sem sombras.
+                let right = match &it.d {
+                    DisplayItem::Text { x, text, font, .. } => x + self.m.advance(text, font),
+                    DisplayItem::BoxShadow { rect, .. } => rect.right(),
+                    _ => b.right(),
+                };
+                max_r = max_r.max(right.min(b.right()));
             }
             (max_r - (bx + hz.bl)).max(hz.w + hz.pl + hz.pr)
         } else {

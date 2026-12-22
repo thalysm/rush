@@ -1852,3 +1852,20 @@ fn absolute_auto_margins_center_intrinsic_sizes() {
     let t = lay("<div><p><i></i></p></div>", &css, 300.0);
     assert_eq!(first_rect(&t).x, 250.0);
 }
+
+/// Texto que cabe exato e sombra não criam rolagem horizontal; texto largo
+/// demais cria, com a largura medida.
+#[test]
+fn horizontal_scroll_uses_the_real_text_width() {
+    let width = |css: &str| {
+        let css = format!(
+            "body{{margin:0;font:10px a}} i{{display:block;box-shadow:0 0 9px red}}
+             div{{overflow-x:auto;white-space:nowrap;{css}}}"
+        );
+        let t = lay("<!DOCTYPE html><div><i>abcdefghij</i></div>", &css, 400.0);
+        t.scrolls.iter().map(|s| s.max[0]).fold(0.0, f32::max)
+    };
+    assert_eq!(width("width:50px"), 0.0);
+    assert_eq!(width("width:max-content"), 0.0);
+    assert_eq!(width("width:30px"), 20.0);
+}
