@@ -391,9 +391,23 @@ impl Browser {
             if let (Some(l), Some(p)) = (&lost, session::recover_path()) {
                 let _ = session::save(&p, l);
             }
+            // A sessão de antes não volta sozinha, mas `Ctrl+Shift+T` a traz.
+            let previous = (lost.is_none() && !crate::profile::is_private())
+                .then(|| session::keep_previous(saved.as_ref()))
+                .flatten();
             self.wins[i].x.offer_restore = lost.is_some();
             *self.ctx.shared.recover.borrow_mut() = lost;
             self.wins[i].open_startup_tabs(&urls, saved.as_ref());
+            if let Some(mut p) = previous {
+                self.drop_open_pinned(&mut p);
+                // A que estava na frente é a primeira a voltar.
+                if p.focused < p.windows.len() {
+                    p.windows[p.focused..].rotate_left(1);
+                }
+                for w in p.windows {
+                    self.ctx.shared.remember_closed(Closed::Window(w));
+                }
+            }
         }
     }
 
@@ -404,20 +418,7 @@ impl Browser {
             return;
         };
         session::forget_recover();
-        // As fixadas já voltaram na partida.
-        let pinned: Vec<String> = self
-            .wins
-            .iter()
-            .flat_map(|w| w.tabs.iter())
-            .filter(|t| t.pinned)
-            .map(|t| t.url().to_string())
-            .collect();
-        for w in &mut saved.windows {
-            w.tabs
-                .retain(|t| !t.pinned || !t.url().is_some_and(|u| pinned.iter().any(|p| p == u)));
-            w.active = w.active.min(w.tabs.len().saturating_sub(1));
-        }
-        saved.windows.retain(|w| !w.tabs.is_empty());
+        self.drop_open_pinned(&mut saved);
         let asked = self
             .front_index()
             .map(|i| &self.wins[i])
@@ -437,6 +438,23 @@ impl Browser {
             self.close(el, i);
         }
         self.save_session();
+    }
+
+    /// Tira de `saved` as abas fixadas que já voltaram na partida.
+    fn drop_open_pinned(&self, saved: &mut session::State) {
+        let pinned: Vec<String> = self
+            .wins
+            .iter()
+            .flat_map(|w| w.tabs.iter())
+            .filter(|t| t.pinned)
+            .map(|t| t.url().to_string())
+            .collect();
+        for w in &mut saved.windows {
+            w.tabs
+                .retain(|t| !t.pinned || !t.url().is_some_and(|u| pinned.iter().any(|p| p == u)));
+            w.active = w.active.min(w.tabs.len().saturating_sub(1));
+        }
+        saved.windows.retain(|w| !w.tabs.is_empty());
     }
 
     /// Tira a janela da tela. A última encerra o navegador (com ela ainda
