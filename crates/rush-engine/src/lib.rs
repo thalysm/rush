@@ -187,10 +187,25 @@ pub fn fetch_images_store(
     loader: &dyn ResourceLoader,
     decoder: Option<&dyn ImageDecoder>,
 ) -> Vec<FetchedImage> {
+    let mut out = Vec::new();
+    fetch_images_in_parts(reqs, loader, decoder, &mut |part| out.extend(part));
+    out
+}
+
+/// Como [`fetch_images_store`], entregando as imagens conforme chegam: uma
+/// lenta não segura as outras. Cada entrega custa um layout, então o
+/// intervalo entre elas dobra.
+pub fn fetch_images_in_parts(
+    reqs: &[ImageRequest],
+    loader: &dyn ResourceLoader,
+    decoder: Option<&dyn ImageDecoder>,
+    emit: &mut dyn FnMut(Vec<FetchedImage>),
+) {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::time::{Duration, Instant};
     if reqs.is_empty() {
-        return Vec::new();
+        return;
     }
     let permits = Permits::new(IMAGE_DECODERS);
     let fetch_one = |r: &ImageRequest| -> Option<FetchedImage> {
@@ -222,24 +237,40 @@ pub fn fetch_images_store(
         })
     };
     let next = AtomicUsize::new(0);
-    let pics: Mutex<Vec<Option<FetchedImage>>> = Mutex::new(vec![None; reqs.len()]);
     std::thread::scope(|scope| {
+        let (tx, rx) = channel::<FetchedImage>();
         for _ in 0..reqs.len().min(IMAGE_FETCHERS) {
-            scope.spawn(|| loop {
+            let tx = tx.clone();
+            let (next, fetch_one) = (&next, &fetch_one);
+            scope.spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(r) = reqs.get(i) else { break };
-                let pic = fetch_one(r);
-                if let Ok(mut v) = pics.lock() {
-                    v[i] = pic;
+                if let Some(pic) = fetch_one(r) {
+                    let _ = tx.send(pic);
                 }
             });
         }
+        drop(tx);
+        let mut ready = Vec::new();
+        let mut gap = Duration::from_millis(100);
+        let mut due = Instant::now() + gap;
+        loop {
+            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(pic) => ready.push(pic),
+                Err(RecvTimeoutError::Timeout) => {
+                    if !ready.is_empty() {
+                        emit(std::mem::take(&mut ready));
+                        gap = (gap * 2).min(Duration::from_secs(2));
+                    }
+                    due = Instant::now() + gap;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if !ready.is_empty() {
+            emit(ready);
+        }
     });
-    pics.into_inner()
-        .unwrap_or_default()
-        .into_iter()
-        .flatten()
-        .collect()
 }
 
 /// Porta de decodificação de imagens raster (PNG, JPEG, WebP...),
@@ -1248,7 +1279,7 @@ pub(crate) fn picture_from_bytes_scaled(
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
     let is_svg = content_type.contains("svg") || head.contains("<svg");
     if is_svg {
-        return svg_picture(&String::from_utf8_lossy(bytes));
+        return svg_picture(&String::from_utf8_lossy(bytes), target_px);
     }
     let dec = decoder?;
     let (mw, mh) = target_px.unwrap_or(DEFAULT_VIEWPORT_CAP);
@@ -1301,7 +1332,7 @@ fn each_style_image(s: &ComputedStyle, f: &mut dyn FnMut(&str, &ComputedStyle)) 
 }
 
 /// Rasteriza um documento SVG no dobro do tamanho intrínseco.
-fn svg_picture(text: &str) -> Option<Picture> {
+fn svg_picture(text: &str, target: Option<(u32, u32)>) -> Option<Picture> {
     let doc = rush_html::parse(text);
     let root = doc.find_element("svg")?;
     let e = doc.element(root)?;
@@ -1326,13 +1357,22 @@ fn svg_picture(text: &str) -> Option<Picture> {
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some(r)) => (w, w / r),
         (None, Some(h), Some(r)) => (h * r, h),
-        (None, None, Some(_)) => (vb[2], vb[3]),
-        _ => (300.0, 150.0),
+        // Só proporção: o que cabe em 300 × 150.
+        (None, None, Some(r)) if r > 2.0 => (300.0, 300.0 / r),
+        (None, None, Some(r)) => (150.0 * r, 150.0),
+        (w, h, None) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
     };
-    let k = 2.0f32.min(2048.0 / w.max(h).max(1.0));
+    let ratio_only = ratio.is_some() && num("width").is_none() && num("height").is_none();
+    // Desenha no dobro do tamanho em que vai aparecer, se já se sabe.
+    let (mut dw, mut dh) = if ratio_only { (vb[2], vb[3]) } else { (w, h) };
+    if let Some((tw, th)) = target {
+        let grow = (tw as f32 / dw).min(th as f32 / dh).max(1.0);
+        (dw, dh) = (dw * grow, dh * grow);
+    }
+    let k = 2.0f32.min(2048.0 / dw.max(dh).max(1.0));
     let (pw, ph) = (
-        (w * k).ceil().max(1.0) as u32,
-        (h * k).ceil().max(1.0) as u32,
+        (dw * k).ceil().max(1.0) as u32,
+        (dh * k).ceil().max(1.0) as u32,
     );
     // Só faz a cascata se o desenho traz a própria folha de estilos.
     let sheets: Vec<_> = doc
@@ -1358,7 +1398,7 @@ fn svg_picture(text: &str) -> Option<Picture> {
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
     Some(Picture {
         svg_meet: meet,
-        ratio_only: ratio.is_some() && num("width").is_none() && num("height").is_none(),
+        ratio_only,
         image: Arc::new(img),
         width: w,
         height: h,
@@ -1765,9 +1805,12 @@ mod tests {
         assert_eq!(String::from_utf8(b).unwrap(), "Olá");
         let (b, _) = decode_data_uri("data:image/svg+xml,%3Csvg%3E").unwrap();
         assert_eq!(b, b"<svg>");
-        let pic =
-            svg_picture("<svg viewBox='0 0 20 10'><rect width='20' height='10'/></svg>").unwrap();
-        assert_eq!((pic.width, pic.height), (20.0, 10.0));
+        let pic = svg_picture(
+            "<svg viewBox='0 0 20 10'><rect width='20' height='10'/></svg>",
+            None,
+        )
+        .unwrap();
+        assert_eq!((pic.width, pic.height), (300.0, 150.0));
         assert_eq!((pic.image.width, pic.image.height), (40, 20));
     }
 
@@ -1854,11 +1897,12 @@ mod tests {
     #[test]
     fn svg_natural_size_comes_from_attributes_or_ratio() {
         let size = |attrs: &str| {
-            let p = svg_picture(&format!("<svg viewBox='0 0 40 10' {attrs}></svg>")).unwrap();
+            let svg = format!("<svg viewBox='0 0 40 10' {attrs}></svg>");
+            let p = svg_picture(&svg, None).unwrap();
             (p.width, p.height, p.ratio_only)
         };
-        assert_eq!(size(""), (40.0, 10.0, true));
-        assert_eq!(size("width='100%'"), (40.0, 10.0, true));
+        assert_eq!(size(""), (300.0, 75.0, true));
+        assert_eq!(size("width='100%'"), (300.0, 75.0, true));
         assert_eq!(size("width='20' height='30'"), (20.0, 30.0, false));
         assert_eq!(size("width='20'"), (20.0, 5.0, false));
         assert_eq!(size("height='5'"), (20.0, 5.0, false));
@@ -1953,6 +1997,44 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(matches!(&got[0].data, FontData::Sfnt(b) if *b == sfnt));
         assert!(matches!(&got[1].data, FontData::Local(n) if n == &["Arial"]));
+    }
+
+    /// Uma imagem lenta não segura as que já chegaram.
+    #[test]
+    fn slow_image_does_not_hold_the_others() {
+        struct L;
+        impl ResourceLoader for L {
+            fn fetch(&self, url: &str) -> Result<Resource, String> {
+                if url.contains("lenta") {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                }
+                Ok(Resource {
+                    url: url.into(),
+                    status: 200,
+                    content_type: "image/svg+xml".into(),
+                    body: b"<svg width=4 height=4></svg>".to_vec(),
+                })
+            }
+            fn resolve(&self, _: &str, h: &str) -> Option<String> {
+                Some(h.into())
+            }
+        }
+        let reqs = ["http://x/lenta", "http://x/a", "http://x/b"].map(|u| ImageRequest {
+            key: u.into(),
+            url: u.into(),
+            referrer: None,
+            target_px: None,
+            lazy: false,
+        });
+        let mut parts: Vec<Vec<String>> = Vec::new();
+        fetch_images_in_parts(&reqs, &L, None, &mut |p| {
+            parts.push(p.into_iter().map(|i| i.key).collect())
+        });
+        parts.iter_mut().for_each(|p| p.sort());
+        assert_eq!(
+            parts,
+            [vec!["http://x/a", "http://x/b"], vec!["http://x/lenta"]]
+        );
     }
 
     #[test]

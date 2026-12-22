@@ -8,7 +8,7 @@ use std::rc::Rc;
 use rush_dom::NodeId;
 use rush_engine::Page;
 use rush_forms::{color, number, Clock, Draft, Kind};
-use rush_gfx::{Rect, TextMeasurer};
+use rush_gfx::Rect;
 use rush_js::{Runtime, Value};
 use rush_layout::{FieldDate, FieldGeom, FieldText};
 use rush_style::fields as shown;
@@ -32,13 +32,6 @@ pub struct PickerAsk {
 }
 
 impl WebRuntime {
-    /// Quem mede o texto de verdade (as fontes do embutidor), para o cursor
-    /// cair onde a pessoa clicou e o layout pedido pelo JS sair igual ao da
-    /// tela. Sem isto, as medidas são aproximadas.
-    pub fn set_text_measurer(&mut self, m: Rc<dyn TextMeasurer>) {
-        self.st_mut().measurer = Some(m);
-    }
-
     /// O seletor que a página pediu desde a última chamada.
     pub fn take_picker(&mut self) -> Option<PickerAsk> {
         self.st_mut().picker_ask.take()

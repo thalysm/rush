@@ -172,7 +172,7 @@ fn main() {
     }
 
     let fonts = match rush_text::Fonts::system() {
-        Ok(f) => f,
+        Ok(f) => std::rc::Rc::new(f),
         Err(e) => {
             fatal(&format!("rush: {e}"));
             std::process::exit(1);
@@ -249,6 +249,7 @@ fn main() {
     // Sem eventos, sem trabalho: a aplicação dorme até algo acontecer.
     event_loop.set_control_flow(ControlFlow::Wait);
     let iso = host::Isolation::from_env(single);
+    let fonts = std::rc::Rc::into_inner(fonts).expect("as capturas já saíram");
     let mut app = app::Browser::new(event_loop.create_proxy(), fonts, loader, start, iso);
     if let Err(e) = event_loop.run_app(&mut app) {
         fatal(&format!("rush: {e}"));

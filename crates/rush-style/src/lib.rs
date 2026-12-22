@@ -24,7 +24,7 @@ use std::sync::{Arc, OnceLock};
 pub use apply::LenCtx;
 pub use computed::*;
 pub use ext::*;
-pub use invalidation::{Invalidation, Scope};
+pub use invalidation::{Invalidation, Scope, Touch};
 pub use pseudo::{materialize_pseudos, PSEUDO_TAG};
 pub use rush_css::PseudoElement;
 pub use units::{font_units, has_missing_fonts, measure_missing_fonts, set_font_units, FontUnits};
@@ -2762,6 +2762,7 @@ fn copy_all(s: &mut ComputedStyle, k: &str, parent: Option<&ComputedStyle>) {
             // Marcas do motor não são propriedades.
             anchor: false,
             will_animate: false,
+            anim_contains: false,
             paint_tag: 0,
             tag_node: 0,
             pseudo: None,

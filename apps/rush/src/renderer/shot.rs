@@ -383,7 +383,7 @@ impl Renderer {
                 &live.tree,
                 s,
                 at,
-                &*self.fonts,
+                &self.fonts,
                 false,
             );
             if y == 0 {

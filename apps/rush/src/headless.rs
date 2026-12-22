@@ -30,6 +30,7 @@ use rush_engine::{Live, Page, ResourceLoader};
 use rush_gfx::Rect;
 use rush_paint::Canvas;
 use rush_text::Fonts;
+use std::rc::Rc;
 
 use crate::raster::{self, PageRaster};
 
@@ -41,7 +42,7 @@ struct Loaded {
     report: String,
 }
 
-fn load(url: &str, fonts: &Fonts, loader: &dyn ResourceLoader) -> Result<Loaded, String> {
+fn load(url: &str, fonts: &Rc<Fonts>, loader: &dyn ResourceLoader) -> Result<Loaded, String> {
     load_js(url, fonts, loader, None)
 }
 
@@ -49,7 +50,7 @@ fn load(url: &str, fonts: &Fonts, loader: &dyn ResourceLoader) -> Result<Loaded,
 /// fontes e imagens buscadas são as do documento depois do JS.
 fn load_js(
     url: &str,
-    fonts: &Fonts,
+    fonts: &Rc<Fonts>,
     loader: &dyn ResourceLoader,
     js: Option<(&crate::js::ShotOptions, f32, f32)>,
 ) -> Result<Loaded, String> {
@@ -66,7 +67,7 @@ fn load_js(
                 std::sync::Arc::new(crate::internal::AppLoader::shared());
             format!(
                 "\n{}",
-                crate::js::run_for_shot(&mut page, loader, w, h, fonts, o)
+                crate::js::run_for_shot(&mut page, loader, w, h, fonts.clone(), o)
             )
         }
         None => String::new(),
@@ -159,7 +160,12 @@ pub fn split_flag(args: &[String], name: &str) -> (Vec<String>, Option<String>) 
     (rest, value)
 }
 
-pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Result<String, String> {
+pub fn shot(
+    args: &[String],
+    shared: &Rc<Fonts>,
+    loader: &dyn ResourceLoader,
+) -> Result<String, String> {
+    let fonts: &Fonts = shared;
     let (args, at_ms) = split_flag(args, "--at-ms");
     let viewport_only = args.iter().any(|a| a == "--viewport");
     let mut args: Vec<String> = args.into_iter().filter(|a| a != "--viewport").collect();
@@ -176,7 +182,7 @@ pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resu
     let vh: u32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(800);
 
     let js_opts = js.on.then_some((&js, w as f32, vh as f32));
-    let Loaded { page, report } = load_js(url, fonts, loader, js_opts)?;
+    let Loaded { page, report } = load_js(url, shared, loader, js_opts)?;
     fonts.set_scope(Some(crate::webfonts::owner(0, 0)));
     let t1 = Instant::now();
     let (tree, anim) = match at_ms {
@@ -224,7 +230,12 @@ pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resu
 /// `--pdf`: carrega a página (com JS se `--js`), pagina para impressão e
 /// grava o PDF; com `--png prefixo`, grava também cada página rasterizada
 /// (`prefixo-1.png`...) a 96 dpi, para conferir a paginação a olho.
-pub fn pdf(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Result<String, String> {
+pub fn pdf(
+    args: &[String],
+    shared: &Rc<Fonts>,
+    loader: &dyn ResourceLoader,
+) -> Result<String, String> {
+    let fonts: &Fonts = shared;
     let (args, png) = split_flag(args, "--png");
     let (args, paper) = split_flag(&args, "--paper");
     let (args, margins) = split_flag(&args, "--margins");
@@ -248,7 +259,7 @@ pub fn pdf(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resul
         .ok_or("uso: rush --pdf <url> <saida.pdf> [--png prefixo]")?;
     let out = args.get(1).ok_or("falta o arquivo de saída")?;
     let js_opts = js.on.then_some((&js, 1280.0, 800.0));
-    let Loaded { page, report } = load_js(url, fonts, loader, js_opts)?;
+    let Loaded { page, report } = load_js(url, shared, loader, js_opts)?;
     fonts.set_scope(Some(crate::webfonts::owner(0, 0)));
 
     let mut choice = crate::json::Json::obj()
@@ -373,9 +384,10 @@ fn compose(
 
 pub fn bench_scroll(
     args: &[String],
-    fonts: &Fonts,
+    shared: &Rc<Fonts>,
     loader: &dyn ResourceLoader,
 ) -> Result<String, String> {
+    let fonts: &Fonts = shared;
     let url = args
         .first()
         .ok_or("uso: rush --bench-scroll <url> [largura] [altura] [escala]")?;
@@ -383,7 +395,7 @@ pub fn bench_scroll(
     let vh: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(900.0);
     let s: f32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(1.0);
 
-    let Loaded { page, report } = load(url, fonts, loader)?;
+    let Loaded { page, report } = load(url, shared, loader)?;
     fonts.set_scope(Some(crate::webfonts::owner(0, 0)));
     let t = Instant::now();
     let mut live = Live::new(&page, w, vh, fonts, 0.0);
@@ -619,9 +631,10 @@ fn adler32(data: &[u8]) -> u32 {
 
 pub fn bench_anim(
     args: &[String],
-    fonts: &Fonts,
+    shared: &Rc<Fonts>,
     loader: &dyn ResourceLoader,
 ) -> Result<String, String> {
+    let fonts: &Fonts = shared;
     let url = args
         .first()
         .ok_or("uso: rush --bench-anim <url> [ms] [largura] [altura]")?;
@@ -629,7 +642,7 @@ pub fn bench_anim(
     let w: f32 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1280.0);
     let vh: f32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(900.0);
 
-    let Loaded { page, report } = load(url, fonts, loader)?;
+    let Loaded { page, report } = load(url, shared, loader)?;
     fonts.set_scope(Some(crate::webfonts::owner(0, 0)));
     let mut live = Live::new(&page, w, vh, fonts, 0.0);
     let (cw, ch) = (w as u32, vh as u32);

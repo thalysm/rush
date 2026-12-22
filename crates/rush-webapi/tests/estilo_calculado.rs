@@ -19,6 +19,22 @@ impl ResourceLoader for NoNet {
     }
 }
 
+struct Mono;
+
+impl rush_gfx::TextMeasurer for Mono {
+    fn advance(&self, text: &str, font: &rush_gfx::FontSpec) -> f32 {
+        text.chars().count() as f32 * font.size * 0.5
+    }
+
+    fn line_metrics(&self, font: &rush_gfx::FontSpec) -> rush_gfx::LineMetrics {
+        rush_gfx::LineMetrics {
+            ascent: font.size * 0.8,
+            descent: font.size * 0.2,
+            line_gap: 0.0,
+        }
+    }
+}
+
 fn page(html: &str) -> (Page, WebRuntime) {
     let mut page = Page::from_html(URL, html, &NoNet);
     let opts = Options {
@@ -162,4 +178,85 @@ fn medidas_dos_elementos() {
             ("f.offsetParent + '|' + p.offsetParent.tagName + '|' + b.offsetParent.tagName", "null|BODY|TD"),
         ],
     );
+}
+
+/// As palavras-chave de tamanho medem como no Edge.
+#[test]
+fn tamanhos_pelo_conteudo() {
+    let html = "<style>body{margin:0;font:16px serif} .w{width:100px} i{display:inline-block;width:60px;height:10px}</style>
+        <div id=ref><i></i><i></i></div>
+        <div class=w><div id=a style='width:max-content'><i></i><i></i></div></div>
+        <div class=w><div id=b style='width:min-content'><i></i> <i></i></div></div>
+        <div class=w><div id=c style='width:fit-content'><i></i> <i></i></div></div>
+        <div class=w><div id=d style='min-width:max-content'><i></i><i></i></div></div>
+        <div class=w><div id=e style='max-width:min-content'><i></i></div></div>
+        <div class=w style='display:flex'><div id=f style='width:stretch;margin:0 5px'><i></i></div></div>
+        <div class=w style='position:relative;height:60px'><div id=g style='position:absolute;inset:0;margin:auto;width:fit-content;height:fit-content'><i style='display:block'></i></div></div>
+        <div class=w style='height:60px'><div id=h style='height:-webkit-fill-available'></div></div>";
+    check(
+        html,
+        "function q(id) { const r = document.getElementById(id).getBoundingClientRect(); return Math.round(r.width) }
+         function v(id) { const e = document.getElementById(id), r = e.getBoundingClientRect(), p = e.parentNode.getBoundingClientRect(); return [r.left, r.top - p.top, r.width, r.height].map(Math.round).join() }",
+        &[
+            ("q('a')", "120"),
+            ("q('b')", "60"),
+            ("q('c')", "100"),
+            ("q('d')", "120"),
+            ("q('e')", "60"),
+            ("q('f')", "90"),
+            ("v('g')", "20,25,60,10"),
+            ("v('h')", "0,0,100,60"),
+        ],
+    );
+}
+
+/// Ler medidas logo depois de mudar a página devolve o valor novo, mesmo
+/// várias vezes seguidas.
+#[test]
+fn medidas_seguem_cada_mudanca() {
+    check(
+        "<style>body{margin:0} #a{height:10px} .g{height:40px!important} .t{color:red}</style>
+         <div id=a></div><div id=b>b</div>",
+        "var a = document.getElementById('a'), b = document.getElementById('b'), onde = () => b.getBoundingClientRect().top",
+        &[
+            ("onde()", "10"),
+            ("a.style.height = '20px'; onde()", "20"),
+            ("a.style.height = '30px'; b.offsetTop", "30"),
+            ("a.className = 'g'; onde()", "40"),
+            ("a.className = 't'; onde()", "30"),
+            ("b.before(Object.assign(document.createElement('p'), { style: 'margin:0;height:5px' })); onde()", "35"),
+            ("a.remove(); onde()", "5"),
+        ],
+    );
+}
+
+/// Sem caixa, `img.width` segue o atributo; `naturalWidth` é o da imagem.
+#[test]
+fn tamanho_natural_ignora_o_atributo() {
+    check(
+        "<img id=i width=12 height=7>",
+        "var i = document.getElementById('i'), s = Object.assign(new Image(), { width: 30 })",
+        &[
+            ("i.width + ',' + i.naturalWidth", "12,0"),
+            ("i.height + ',' + i.naturalHeight", "7,0"),
+            ("s.width + ',' + s.naturalWidth", "30,0"),
+        ],
+    );
+}
+
+/// O estilo calculado mostra o valor do momento da animação.
+#[test]
+fn estilo_calculado_durante_a_animacao() {
+    let (mut p, mut w) = page(
+        "<style>@keyframes s { from { opacity: 0 } to { opacity: 1 } }
+         #a { animation: s 1s linear }</style><div id=a>x</div>",
+    );
+    let js = "getComputedStyle(document.getElementById('a')).opacity";
+    let mut l = rush_engine::live::Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+    let view = rush_gfx::Rect::new(0.0, 0.0, 400.0, 300.0);
+    l.frame(&p, 250.0, view, &Mono);
+    w.set_animated(l.animated(250.0));
+    assert_eq!(eval(&mut w, &mut p, js), "0.25");
+    w.set_animated(Default::default());
+    assert_eq!(eval(&mut w, &mut p, js), "1");
 }

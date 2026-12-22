@@ -57,8 +57,11 @@ impl T {
         let net = Arc::new(NoNet);
         let html = format!("<!doctype html><style>body{{margin:0}}</style>{html}");
         let mut page = Page::from_html("https://site.test/", &html, net.as_ref());
-        let mut web = WebRuntime::new(&mut page, net, Options::default());
-        web.set_text_measurer(Rc::new(Tens));
+        let opts = Options {
+            measurer: Some(Rc::new(Tens)),
+            ..Options::default()
+        };
+        let web = WebRuntime::new(&mut page, net, opts);
         let mut t = T { page, web };
         t.js("window.a = document.getElementById('a'); window.log = [];\
               ['input','change'].forEach(k => a.addEventListener(k, e => log.push(k + ':' + a.value)))");

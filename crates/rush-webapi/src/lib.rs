@@ -213,6 +213,9 @@ pub struct Options {
     /// quadros vivos: os `<iframe>` de outros endereços saem em
     /// [`WebRuntime::take_frame_out`]. `None`: eles ficam vazios.
     pub frame: Option<frames::FrameSelf>,
+    /// Medidas de texto do motor: as leituras de geometria (`offsetWidth`,
+    /// `getBoundingClientRect`) saem iguais ao que vai para a tela.
+    pub measurer: Option<std::rc::Rc<dyn TextMeasurer>>,
 }
 
 impl Default for Options {
@@ -226,6 +229,7 @@ impl Default for Options {
             platform: None,
             service_worker: false,
             frame: None,
+            measurer: None,
         }
     }
 }
@@ -292,6 +296,7 @@ impl WebRuntime {
         s.local_storage = opts.local_storage;
         s.cookies = opts.cookies;
         s.log = opts.log;
+        s.measurer = opts.measurer;
         s.platform.port = opts.platform;
         s.platform.service_worker = opts.service_worker;
         s.worker_side = side;
@@ -746,6 +751,19 @@ impl WebRuntime {
         s.canvas_dirty = false;
         s.rendered_epoch = epoch;
         s.rendered_sheets_gen = s.sheets_gen;
+    }
+
+    /// Chegaram fontes ou imagens: o layout síncrono guardado não vale mais.
+    pub fn layout_inputs_changed(&mut self) {
+        geom::forget_layout(self.st_mut());
+    }
+
+    /// Valores animados neste quadro, para o `getComputedStyle`.
+    pub fn set_animated(
+        &mut self,
+        animated: std::collections::HashMap<NodeId, rush_style::anim::Shown>,
+    ) {
+        self.st_mut().animated = animated;
     }
 
     /// As caixas do último [`WebRuntime::layout`] valem para o documento

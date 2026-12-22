@@ -51,6 +51,7 @@ enum Msg {
     Font(WebFont),
     FontsDone,
     Images(Vec<FetchedImage>),
+    ImagesDone,
 }
 
 /// Busca fontes e imagens em paralelo. Espera as fontes até `budget` e
@@ -95,11 +96,17 @@ pub fn fetch_all<L, D>(
         let spawned = std::thread::Builder::new()
             .name("rush-images".into())
             .spawn(move || {
-                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    rush_engine::fetch_images_store(&images, &*loader, Some(&decoder))
-                }))
-                .unwrap_or_default();
-                let _ = tx.send(Msg::Images(got));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rush_engine::fetch_images_in_parts(
+                        &images,
+                        &*loader,
+                        Some(&decoder),
+                        &mut |got| {
+                            let _ = tx.send(Msg::Images(got));
+                        },
+                    )
+                }));
+                let _ = tx.send(Msg::ImagesDone);
             });
         if spawned.is_ok() {
             pending += 1;
@@ -109,7 +116,7 @@ pub fn fetch_all<L, D>(
 
     // Fase 1: só as fontes, até o prazo.
     let mut early = Vec::new();
-    let mut held_images = None;
+    let mut held_images = Vec::new();
     while !fonts_done {
         let now = Instant::now();
         if now >= deadline {
@@ -121,16 +128,14 @@ pub fn fetch_all<L, D>(
                 fonts_done = true;
                 pending -= 1;
             }
-            Ok(Msg::Images(i)) => {
-                held_images = Some(i);
-                pending -= 1;
-            }
+            Ok(Msg::Images(i)) => held_images.extend(i),
+            Ok(Msg::ImagesDone) => pending -= 1,
             Err(_) => break,
         }
     }
     emit(Fetch::Early(early));
-    if let Some(i) = held_images.filter(|i| !i.is_empty()) {
-        emit(Fetch::Images(i));
+    if !held_images.is_empty() {
+        emit(Fetch::Images(held_images));
     }
     // Fase 2: o resto, conforme chega.
     while pending > 0 {
@@ -141,12 +146,8 @@ pub fn fetch_all<L, D>(
                 }
             }
             Ok(Msg::FontsDone) => pending -= 1,
-            Ok(Msg::Images(i)) => {
-                pending -= 1;
-                if !i.is_empty() {
-                    emit(Fetch::Images(i));
-                }
-            }
+            Ok(Msg::Images(i)) => emit(Fetch::Images(i)),
+            Ok(Msg::ImagesDone) => pending -= 1,
             Err(_) => break,
         }
     }

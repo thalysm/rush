@@ -312,12 +312,12 @@ pub fn length(v: &Value, c: &LenCtx) -> Option<Len> {
     if let Some(k) = v.ident() {
         match k.to_ascii_lowercase().as_str() {
             "auto" => return Some(Len::Auto),
-            "fit-content"
-            | "max-content"
-            | "min-content"
-            | "-webkit-fit-content"
-            | "-moz-fit-content"
-            | "-webkit-max-content" => return Some(Len::Fit),
+            "fit-content" | "-webkit-fit-content" | "-moz-fit-content" => {
+                return Some(Len::Fit(Fit::Content))
+            }
+            "max-content" | "-webkit-max-content" => return Some(Len::Fit(Fit::Max)),
+            "min-content" | "-webkit-min-content" => return Some(Len::Fit(Fit::Min)),
+            "stretch" | "-webkit-fill-available" => return Some(Len::Fit(Fit::Stretch)),
             _ => {}
         }
     }
@@ -709,7 +709,8 @@ fn gradient(name: &str, args: &[Value], s: &ComputedStyle, c: &LenCtx) -> Option
                     Some("farthest-corner") => spec.extent = RadialExtent::FarthestCorner,
                     Some(_) => {}
                     None => {
-                        if let Some(l) = length(v, c).filter(|l| !matches!(l, Len::Auto | Len::Fit))
+                        if let Some(l) =
+                            length(v, c).filter(|l| !matches!(l, Len::Auto | Len::Fit(_)))
                         {
                             sizes.push(l);
                         }
@@ -1084,7 +1085,7 @@ fn track_size(v: &Value, c: &LenCtx) -> Option<TrackSize> {
             _ => return None,
         },
         other => match length(other, c)? {
-            Len::Auto | Len::Fit => TrackSize::Auto,
+            Len::Auto | Len::Fit(_) => TrackSize::Auto,
             l => TrackSize::Len(l),
         },
     })
@@ -1518,7 +1519,7 @@ fn transform_list(vals: &[Value], c: &LenCtx) -> Option<Option<Arc<[TransformFn]
         let len = |i: usize| -> Option<Len> {
             match a.get(i) {
                 None => Some(zero),
-                Some(v) => length(v, c).filter(|l| !matches!(l, Len::Auto | Len::Fit)),
+                Some(v) => length(v, c).filter(|l| !matches!(l, Len::Auto | Len::Fit(_))),
             }
         };
         let num = |i: usize| a.get(i).and_then(|v| factor(v, c));
@@ -1645,7 +1646,10 @@ fn border_radius(vals: &[Value], c: &LenCtx) -> Option<[(Len, Len); 4]> {
     let side = |vs: &[Value]| -> Option<[Len; 4]> {
         let lens: Option<Vec<Len>> = vs.iter().map(|v| length(v, c)).collect();
         let lens = lens?;
-        if lens.is_empty() || lens.len() > 4 || lens.iter().any(|l| l.is_auto() || *l == Len::Fit) {
+        if lens.is_empty()
+            || lens.len() > 4
+            || lens.iter().any(|l| l.is_auto() || matches!(l, Len::Fit(_)))
+        {
             return None;
         }
         four(&lens)
@@ -2129,7 +2133,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 "top" => VAlign::Top,
                 "bottom" => VAlign::Bottom,
                 _ => match length(v0, c) {
-                    Some(Len::Auto | Len::Fit) | None => return false,
+                    Some(Len::Auto | Len::Fit(_)) | None => return false,
                     Some(l) => VAlign::Len(l),
                 },
             })

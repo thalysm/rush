@@ -1335,6 +1335,9 @@ impl Renderer {
                             p.image_store.insert_fetched(item, &mut p.page.images);
                         }
                         p.page.stats.images = p.page.images.len();
+                        if let Some(js) = p.js.as_mut() {
+                            js.web().layout_inputs_changed();
+                        }
                         if scrolling {
                             p.pending_image_invalidate = true;
                         } else {
@@ -1355,9 +1358,12 @@ impl Renderer {
                     if dynamic {
                         p.pending_images = p.pending_images.saturating_sub(1);
                     }
-                    let n = webfonts::register(&*self.fonts, p.font_owner, fonts);
+                    let n = webfonts::register(&self.fonts, p.font_owner, fonts);
                     if n > 0 {
                         p.page.stats.fonts += n;
+                        if let Some(js) = p.js.as_mut() {
+                            js.web().layout_inputs_changed();
+                        }
                         if let Some(l) = p.live.as_mut() {
                             l.invalidate();
                         }
@@ -1833,7 +1839,7 @@ impl Renderer {
         requested_images.extend(page.images.keys().map(|k| k.to_string()));
         let font_owner = webfonts::owner(0, nav);
         let t0 = Instant::now();
-        page.stats.fonts = webfonts::register(&*self.fonts, font_owner, fonts);
+        page.stats.fonts = webfonts::register(&self.fonts, font_owner, fonts);
         page.stats.font_ms += t0.elapsed().as_millis() as u32;
         self.fonts.retain_owners(|o| o == font_owner);
         // Páginas internas não rodam JS, exceto as privilegiadas
@@ -1859,6 +1865,7 @@ impl Renderer {
                 waker.clone(),
                 Some(self.platform.clone() as Arc<dyn rush_webapi::PlatformPort>),
                 (!privileged).then(|| self.frames.itself()),
+                Rc::new(DocFonts::new(self.fonts.clone(), font_owner)),
             );
             self.platform.bind(pj.platform_inbox(), waker);
             pj
@@ -1867,8 +1874,6 @@ impl Renderer {
         rush_style::set_focus(None, false);
         rush_style::fields::reset();
         let js = js.map(|mut j| {
-            let fonts = DocFonts::new(self.fonts.clone(), font_owner);
-            j.web().set_text_measurer(Rc::new(fonts));
             if !privileged {
                 self.debug_new_page(&mut j);
             }
@@ -2136,15 +2141,7 @@ impl Renderer {
             .name("rush-dyn-images".into())
             .spawn(move || {
                 let decoder = rush_image::Decoder;
-                let got = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    rush_engine::fetch_images_store(&reqs, &*loader, Some(&decoder))
-                }))
-                .unwrap_or_default();
-                let _ = tx.send(Event::Images {
-                    nav,
-                    images: got,
-                    dynamic: true,
-                });
+                fetch_images_to(&tx, nav, &reqs, &*loader, &decoder);
             });
         if spawned.is_err() {
             p.pending_images = p.pending_images.saturating_sub(1);
@@ -2175,10 +2172,14 @@ impl Renderer {
         }
         self.last_js_pump = Instant::now();
         let view = (self.view.width, self.view.height);
+        let now = self.now();
         let Some(p) = self.page.as_mut() else { return };
         let Some(js) = p.js.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
         let live_boxes = p.live.is_some();
+        if let Some(live) = &p.live {
+            js.sync_animated(live, now);
+        }
         js.set_frame_interval(self.clock.interval);
         let out = js.pump(
             &mut p.page,
@@ -2894,7 +2895,7 @@ impl Renderer {
                 let dy = y - p.sel_drag_origin.1;
                 if p.sel_moved || (dx * dx + dy * dy).sqrt() > 3.0 {
                     p.sel_moved = true;
-                    ensure_text_runs(p, &*self.fonts);
+                    ensure_text_runs(p, &self.fonts);
                     if let Some(anchor) = p.sel_anchor {
                         self.fonts.set_scope(Some(p.font_owner));
                         if let Some(focus) = rush_engine::hit_test_text(
@@ -2903,7 +2904,7 @@ impl Renderer {
                             y + p.scroll_y,
                             &*self.fonts,
                         ) {
-                            apply_page_selection(p, anchor, focus, &*self.fonts);
+                            apply_page_selection(p, anchor, focus, &self.fonts);
                             updated_sel = true;
                         }
                     }
@@ -2975,7 +2976,7 @@ impl Renderer {
                 && (*lx - x).abs() <= 4.0
                 && (*ly - y).abs() <= 4.0
         });
-        ensure_text_runs(p, &*self.fonts);
+        ensure_text_runs(p, &self.fonts);
         self.fonts.set_scope(Some(p.font_owner));
         if is_dbl {
             p.sel_last_click = None;
@@ -2984,7 +2985,7 @@ impl Renderer {
             if let Some((a, b)) =
                 rush_engine::word_range_at(&p.text_runs, doc_x, doc_y, &*self.fonts)
             {
-                apply_page_selection(p, a, b, &*self.fonts);
+                apply_page_selection(p, a, b, &self.fonts);
             } else {
                 clear_page_selection(p);
             }
@@ -3250,9 +3251,9 @@ impl Renderer {
                 }
             } else if key.eq_ignore_ascii_case("a") || code == "KeyA" {
                 if let Some(p) = self.page.as_mut() {
-                    ensure_text_runs(p, &*self.fonts);
+                    ensure_text_runs(p, &self.fonts);
                     if let Some((a, b)) = rush_engine::select_all_range(&p.text_runs) {
-                        apply_page_selection(p, a, b, &*self.fonts);
+                        apply_page_selection(p, a, b, &self.fonts);
                         self.full = true;
                     }
                     return;
@@ -3599,18 +3600,14 @@ impl Renderer {
                             Err(_) => {}
                         }
                     }
-                    if !missing.is_empty() {
-                        let fetched = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            rush_engine::fetch_images_store(&missing, &*loader, Some(&decoder))
-                        }))
-                        .unwrap_or_default();
-                        got.extend(fetched);
+                    if !got.is_empty() {
+                        let _ = tx.send(Event::Images {
+                            nav,
+                            images: got,
+                            dynamic: false,
+                        });
                     }
-                    let _ = tx.send(Event::Images {
-                        nav,
-                        images: got,
-                        dynamic: true,
-                    });
+                    fetch_images_to(&tx, nav, &missing, &*loader, &decoder);
                 });
             if spawned.is_err() {
                 p.pending_images = p.pending_images.saturating_sub(1);
@@ -3834,7 +3831,7 @@ impl Renderer {
             devtools::paint(
                 &self.devtools,
                 p,
-                &*self.fonts,
+                &self.fonts,
                 (s, self.view.width, self.view.height),
                 &mut c,
                 scroll as f32,
@@ -3848,7 +3845,7 @@ impl Renderer {
             &live.tree,
             s,
             scroll,
-            &*self.fonts,
+            &self.fonts,
             clear,
         );
         // A rolagem mexeu na superfície inteira (o deslocamento acima), não só
@@ -3902,7 +3899,7 @@ impl Renderer {
                 scroll,
                 (pw, ph),
                 &video_damage,
-                &*self.fonts,
+                &self.fonts,
                 &mut self.composited,
             ),
         };
@@ -3977,7 +3974,7 @@ impl Renderer {
                 &tree,
                 1.0,
                 0,
-                &*self.fonts,
+                &self.fonts,
                 clear,
             );
             self.out
@@ -4168,6 +4165,28 @@ fn load(
         },
     );
     let _ = tx.send(Event::LoadDone { nav });
+}
+
+/// Busca `reqs` e manda as imagens conforme chegam; a última mensagem é a
+/// única `dynamic`: encerra o pedido contado em `pending_images`.
+fn fetch_images_to(
+    tx: &Sender<Event>,
+    nav: u64,
+    reqs: &[rush_engine::ImageRequest],
+    loader: &dyn ResourceLoader,
+    decoder: &rush_image::Decoder,
+) {
+    let send = |images, dynamic| {
+        let _ = tx.send(Event::Images {
+            nav,
+            images,
+            dynamic,
+        });
+    };
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        rush_engine::fetch_images_in_parts(reqs, loader, Some(decoder), &mut |got| send(got, false))
+    }));
+    send(Vec::new(), true);
 }
 
 /// Testa o que a sandbox bloqueia (`RUSH_SANDBOX_PROBE=1`, só na captura).
@@ -4547,13 +4566,14 @@ mod tests {
                 Arc::new(|| {}),
                 None,
                 None,
+                r.fonts.clone(),
             );
-            let _ = pj.pump(&mut page, (800.0, 600.0), 0.0, false, false, &r.fonts);
+            let _ = pj.pump(&mut page, (800.0, 600.0), 0.0, false, false, &*r.fonts);
             Some(pj)
         } else {
             None
         };
-        let live = Live::new(&page, 800.0, 600.0, &r.fonts, 0.0);
+        let live = Live::new(&page, 800.0, 600.0, &*r.fonts, 0.0);
         let generation = r.gen();
         r.page = Some(PageState {
             cosmetics: None,

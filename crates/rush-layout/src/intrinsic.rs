@@ -5,6 +5,21 @@
 
 use super::*;
 
+fn px_len(l: Len) -> f32 {
+    match l {
+        Len::Px(v) => v,
+        _ => 0.0,
+    }
+}
+
+/// Bordas e padding dos lados; `%` conta como zero.
+fn px_edges(s: &ComputedStyle) -> f32 {
+    s.border_width[LEFT]
+        + s.border_width[RIGHT]
+        + px_len(s.padding[LEFT])
+        + px_len(s.padding[RIGHT])
+}
+
 impl<'a> Lay<'a> {
     /// Largura max-content da caixa de margem (sem quebras opcionais).
     pub(crate) fn max_content(&self, node: NodeId) -> f32 {
@@ -45,29 +60,39 @@ impl<'a> Lay<'a> {
             return (0.0, 0.0);
         }
         // Porcentagens de margem e padding contam como zero.
-        let px = |l: Len| match l {
-            Len::Px(v) => v,
-            _ => 0.0,
-        };
-        let margins = px(s.margin[LEFT]) + px(s.margin[RIGHT]);
-        let bp = s.border_width[LEFT]
-            + s.border_width[RIGHT]
-            + px(s.padding[LEFT])
-            + px(s.padding[RIGHT]);
+        let margins = px_len(s.margin[LEFT]) + px_len(s.margin[RIGHT]);
+        let bp = px_edges(s);
         let to_b = |v: f32| if s.border_box { v.max(bp) } else { v + bp };
+        let own = std::cell::OnceCell::new();
+        let own = || *own.get_or_init(|| self.own_widths(node, e, s));
+        // `fit-content` e `stretch` dependem do espaço: aqui não limitam.
+        let fixed = |l: Len| match l {
+            Len::Px(v) => Some(to_b(v)),
+            Len::Fit(Fit::Min) => Some(own().0),
+            Len::Fit(Fit::Max) => Some(own().1),
+            _ => None,
+        };
         let clamp = |mut w: f32| {
-            if let Len::Px(mx) = s.max_width {
-                w = w.min(to_b(mx));
+            if let Some(mx) = fixed(s.max_width) {
+                w = w.min(mx);
             }
-            if let Len::Px(mn) = s.min_width {
-                w = w.max(to_b(mn));
+            if let Some(mn) = fixed(s.min_width) {
+                w = w.max(mn);
             }
             margins + w
         };
-        if let Len::Px(w) = s.width {
-            let w = clamp(to_b(w));
+        if let Some(w) = fixed(s.width) {
+            let w = clamp(w);
             return (w, w);
         }
+        let (min, max) = own();
+        (clamp(min), clamp(max))
+    }
+
+    /// (min-content, max-content) da border box pelo que há dentro dela, sem
+    /// olhar `width`, `min-width` e `max-width`.
+    fn own_widths(&self, node: NodeId, e: &ElementData, s: &'a ComputedStyle) -> (f32, f32) {
+        let bp = px_edges(s);
         let (min, max) = if self.is_replaced(node) {
             let w = self
                 .replaced_size(node, s, f32::INFINITY, None, Force::default())
@@ -86,7 +111,44 @@ impl<'a> Lay<'a> {
         } else {
             self.content_widths(node, s)
         };
-        (clamp(min + bp), clamp(max + bp))
+        (min + bp, max + bp)
+    }
+
+    /// Largura (border box) que `l` pede num contêiner de `cb_w`; `None` em
+    /// `auto`. `room` é o espaço livre para a border box.
+    pub(crate) fn width_of(
+        &self,
+        node: NodeId,
+        s: &'a ComputedStyle,
+        l: Len,
+        cb_w: f32,
+        room: f32,
+    ) -> Option<f32> {
+        let bp = s.border_width[LEFT]
+            + s.border_width[RIGHT]
+            + s.padding[LEFT].or_zero(cb_w)
+            + s.padding[RIGHT].or_zero(cb_w);
+        let Len::Fit(k) = l else {
+            let v = l.resolve(cb_w)?;
+            return Some(if s.border_box {
+                v.max(bp)
+            } else {
+                v.max(0.0) + bp
+            });
+        };
+        if k == Fit::Stretch {
+            return room.is_finite().then(|| room.max(bp));
+        }
+        if self.is_replaced(node) {
+            return None;
+        }
+        let (min, max) = self.own_widths(node, self.doc.element(node)?, s);
+        let w = match k {
+            Fit::Min => min,
+            Fit::Max => max,
+            _ => max.min(room.max(min)),
+        };
+        Some((w - px_edges(s) + bp).max(bp))
     }
 
     /// Larguras do conteúdo, conforme o tipo de contêiner.

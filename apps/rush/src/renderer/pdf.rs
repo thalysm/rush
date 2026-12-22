@@ -616,7 +616,7 @@ impl Renderer {
                 runs,
                 links,
             } => {
-                let m = text_json(page, rotate, &runs, &links, &*self.fonts);
+                let m = text_json(page, rotate, &runs, &links, &self.fonts);
                 self.pdf_send(&m);
             }
             Out::Found { seq, page, hits } => {
@@ -899,7 +899,7 @@ mod tests {
             })
         });
         let p = o.r.page.as_mut().unwrap();
-        super::super::ensure_text_runs(p, &*o.r.fonts);
+        super::super::ensure_text_runs(p, &o.r.fonts);
         let run = p
             .text_runs
             .iter()

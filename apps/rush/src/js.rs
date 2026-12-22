@@ -140,7 +140,7 @@ pub fn run_for_shot(
     loader: Arc<dyn ResourceLoader>,
     w: f32,
     h: f32,
-    m: &dyn TextMeasurer,
+    m: std::rc::Rc<dyn TextMeasurer>,
     opts: &ShotOptions,
 ) -> String {
     let t0 = Instant::now();
@@ -155,6 +155,7 @@ pub fn run_for_shot(
             viewport: (w, h),
             log: Some(Box::new(|m| eprintln!("{m}"))),
             platform: Some(port as Arc<dyn rush_webapi::PlatformPort>),
+            measurer: Some(m.clone()),
             ..Options::default()
         },
     );
@@ -220,7 +221,7 @@ pub fn run_for_shot(
         let due = web.now() - last_layout >= 250.0;
         if web.is_dirty(page) && (due || (quiet && !web.wants_frame())) {
             let t = Instant::now();
-            let _ = web.layout(page, w, h, m);
+            let _ = web.layout(page, w, h, &*m);
             phase("layout");
             layout_ms += t.elapsed().as_secs_f64() * 1000.0;
             layouts += 1;
@@ -383,6 +384,7 @@ pub struct PageJs {
 impl PageJs {
     /// Começa a rodar os scripts da página. `waker` é chamado (de outra
     /// thread) quando chega trabalho da rede.
+    #[allow(clippy::too_many_arguments)]
     pub fn attach(
         page: &mut Page,
         loader: Arc<dyn ResourceLoader>,
@@ -391,6 +393,7 @@ impl PageJs {
         waker: Arc<dyn Fn() + Send + Sync>,
         platform: Option<Arc<dyn rush_webapi::PlatformPort>>,
         frame: Option<rush_webapi::frames::FrameSelf>,
+        measurer: std::rc::Rc<dyn TextMeasurer>,
     ) -> PageJs {
         let mut web = WebRuntime::new(
             page,
@@ -401,6 +404,7 @@ impl PageJs {
                 log: Some(Box::new(|m| eprintln!("{m}"))),
                 platform,
                 frame,
+                measurer: Some(measurer),
                 ..Options::default()
             },
         );
@@ -814,6 +818,11 @@ impl PageJs {
     /// caixas dadas por [`PageJs::sync_boxes`] continuam valendo.
     pub fn boxes_unchanged(&mut self, page: &Page) {
         self.web.boxes_unchanged(page);
+    }
+
+    /// Valores que as animações mostram em `now`, para o `getComputedStyle`.
+    pub fn sync_animated(&mut self, live: &Live, now: f64) {
+        self.web.set_animated(live.animated(now));
     }
 
     /// Compartilha as caixas de `Live` com o runtime JS para evitar layouts duplicados.
