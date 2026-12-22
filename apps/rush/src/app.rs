@@ -104,10 +104,9 @@ const MAX_CLOSED_TABS: usize = 16;
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 2.5;
 const ZOOM_STEP: f32 = 0.1;
-const LOGO_SVG: &str = include_str!("../../../rush-logo.svg");
 
 fn rasterize_logo(size: u32) -> Option<Image> {
-    let doc = rush_html::parse(LOGO_SVG);
+    let doc = rush_html::parse(crate::internal::logo_source(size));
     let root = doc.find_element("svg")?;
     let img = rush_svg::rasterize(&doc, root, size, size, Color::BLACK);
     (!img.px.is_empty()).then_some(img)

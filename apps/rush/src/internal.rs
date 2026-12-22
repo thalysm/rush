@@ -6,18 +6,32 @@ use rush_net::NetLoader;
 
 pub const HOME: &str = "about:home";
 
+/// O logo completo e a versão para tamanhos pequenos (uma onda só, vãos
+/// maiores). Os dois saem de `tools/logo.py`.
 const LOGO_SVG: &str = include_str!("../../../rush-logo.svg");
+const LOGO_SMALL_SVG: &str = include_str!("../../../rush-logo-pequeno.svg");
+
+/// O desenho do logo certo para `px` pixels de lado.
+pub fn logo_source(px: u32) -> &'static str {
+    if px <= 32 {
+        LOGO_SMALL_SVG
+    } else {
+        LOGO_SVG
+    }
+}
+
+/// O logo como `<svg>` embutido numa página interna.
+pub fn logo_svg(px: u32) -> String {
+    logo_source(px).replacen(
+        r#"width="512" height="512""#,
+        &format!(r#"width="{px}" height="{px}""#),
+        1,
+    )
+}
 
 fn home_html() -> &'static str {
     static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HTML.get_or_init(|| {
-        let svg = LOGO_SVG.replacen(
-            r#"width="512" height="512""#,
-            r#"width="48" height="48""#,
-            1,
-        );
-        HOME_HTML.replacen("<!--LOGO-->", &svg, 1)
-    })
+    HTML.get_or_init(|| HOME_HTML.replacen("<!--LOGO-->", &logo_svg(48), 1))
 }
 
 const HOME_HTML: &str = r#"<!doctype html>
