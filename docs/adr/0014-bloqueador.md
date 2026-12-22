@@ -16,7 +16,7 @@ repositório MPL.
 ### Motor (`rush-filter`, sem dependências)
 
 - Lê a sintaxe do Adblock Plus com as extensões mais usadas do uBlock Origin:
-  regras de rede (`||`, `|`, `^`, `*`, `/regex/`, `domain`/`from`, `to`,
+  regras de rede (`||`, `|`, `^`, `*`, `/regex/`, `domain`/`from`,
   `third-party`, tipos, `important`, `badfilter`, `match-case`, `popup`,
   `generichide` e afins, `@@`) e cosméticas `##` e `#@#`. O que não entende
   (scriptlets, cosméticas procedurais, `redirect`, `csp`) é contado como pulado,
