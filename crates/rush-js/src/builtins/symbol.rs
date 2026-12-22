@@ -28,6 +28,8 @@ pub(crate) fn init(rt: &mut Runtime) {
         ("replace", s.replace),
         ("search", s.search),
         ("split", s.split),
+        ("dispose", s.dispose),
+        ("asyncDispose", s.async_dispose),
     ];
     for (n, s) in wk {
         constant(rt, c, n, Value::Symbol(s));

@@ -226,10 +226,12 @@ pub(crate) struct Syms {
     pub(crate) replace: SymRef,
     pub(crate) search: SymRef,
     pub(crate) split: SymRef,
+    pub(crate) dispose: SymRef,
+    pub(crate) async_dispose: SymRef,
 }
 
 impl Syms {
-    fn all(&self) -> [SymRef; 13] {
+    fn all(&self) -> [SymRef; 15] {
         [
             self.iterator,
             self.async_iterator,
@@ -244,6 +246,8 @@ impl Syms {
             self.replace,
             self.search,
             self.split,
+            self.dispose,
+            self.async_dispose,
         ]
     }
 }
@@ -449,6 +453,8 @@ impl Runtime {
             replace: mk_sym(&mut heap, "Symbol.replace"),
             search: mk_sym(&mut heap, "Symbol.search"),
             split: mk_sym(&mut heap, "Symbol.split"),
+            dispose: mk_sym(&mut heap, "Symbol.dispose"),
+            async_dispose: mk_sym(&mut heap, "Symbol.asyncDispose"),
         };
         let mut k = |s: &str| Key::Str(heap.intern_pinned(s));
         let atoms = Atoms {

@@ -454,6 +454,9 @@ fn slice(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
             return Ok(Value::Object(new_array(rt, items)));
         }
     }
+    if end.saturating_sub(start) > u32::MAX as usize {
+        return Err(rt.range_error("Invalid array length"));
+    }
     let a = new_array(rt, Vec::new());
     let mut j = 0;
     for i in start..end.max(start) {

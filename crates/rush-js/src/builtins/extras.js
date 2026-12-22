@@ -45,11 +45,6 @@
     try { return typeof v === 'string' ? JSON.stringify(v) : String(v); } catch { return typeof v; }
   }
 
-  // ---------------------------------------------- símbolos de descarte
-  for (const k of ['dispose', 'asyncDispose']) {
-    if (!(k in Symbol)) defineProperty(Symbol, k, { value: Symbol('Symbol.' + k) });
-  }
-
   // ----------------------------------------------------------- Iterator
   const IteratorPrototype = getPrototypeOf(getPrototypeOf([][Symbol.iterator]()));
   if (typeof G.Iterator !== 'function') {
@@ -612,7 +607,7 @@
         const old = has.call(this, key);
         callable(callback);
         if (old) return get.call(this, key);
-        if (C === WeakMap && !isObject(key) && typeof key !== 'symbol') throw new TypeError('Invalid value used as weak map key');
+        if (C === WeakMap && !isObject(key) && (typeof key !== 'symbol' || Symbol.keyFor(key) !== undefined)) throw new TypeError('Invalid value used as weak map key');
         if (key === 0) key = 0;
         const value = callback(key);
         set.call(this, key, value);
