@@ -134,3 +134,28 @@ quadros da janela e confere o raster incremental contra uma pintura nova.
   invalida ancestrais e irmãos anteriores, e fora do sujeito só refaz tudo quando a
   lista de filhos de quem casa o composto muda. O diário do `rush_dom::Document`
   registra, por atributo, os tokens de classe que mudaram.
+
+## Adendo (dezembro de 2026): rolar com um script no meio
+
+O JS, o layout e a pintura dividem uma thread. Numa página como a galeria da Netflix
+(6.491 nós, ~680 capas) um script de 4 s segurava a rolagem por 4 s. Três mudanças:
+
+- **Respiro** (`rush_js::breathe`, `renderer/breathe.rs`): quando chega uma rolagem, a
+  thread que lê o canal pede a vez, e o interpretador, no próximo ponto seguro (os mesmos
+  do coletor), chama o renderer, que rola e pinta com o layout que já existe. Enquanto o
+  script roda, a página (`Page` e `PageJs`) fica fora do `Renderer`. Cliques, teclas e
+  ponteiro esperam, na ordem. Não vale com vídeo na página, quadro à vista, ferramentas
+  de desenvolvedor abertas ou caixa com rolagem própria sob o mouse; funções nativas
+  longas (um layout síncrono, um `JSON.parse` grande) também não param no meio.
+- **Repintura do que mudou** (`rush_engine::repaint`): depois de um layout, a lista de
+  desenho antiga e a nova são comparadas camada por camada, e só a diferença é pintada.
+  Uma fonte nova repinta tudo: o item é o mesmo e o glifo, não.
+  `RUSH_CHECK_REPAINT=1` confere cada quadro parcial com uma pintura do zero.
+- **Imagens perto da tela não saem do cache** (`ImageStore::plan_restore`): com mais
+  imagens do que cabem em 48 MiB, as visíveis eram trocadas pelas de longe e pedidas de
+  novo, sem fim, com um layout por volta. Agora as mais perto da vista têm lugar
+  garantido, e as que não cabem ficam só comprimidas.
+
+Quadros por segundo rolando a galeria (1280×820, a mesma máquina, uma medição de cada):
+antes 10 a 87; depois 17 a 240. Os valores baixos, de 17 a 19, são os segundos em que
+chegam levas de capas: ali a rolagem ainda engasga.

@@ -510,6 +510,7 @@ impl Surface {
 
 mod anim;
 mod autofill;
+mod breathe;
 mod debug;
 mod devtools;
 mod filter;
@@ -556,7 +557,6 @@ struct PageState {
     last_image_sync_y: Option<f32>,
     last_image_sync_at: Instant,
     force_image_sync: bool,
-    pending_image_invalidate: bool,
     pending_image_keys: HashSet<String>,
     restoring_images: HashSet<String>,
     /// Último layout do zero e quanto custou (para espaçar os próximos).
@@ -577,6 +577,12 @@ struct PageState {
     sel_drag_origin: (f32, f32),
     sel_moved: bool,
     sel_last_click: Option<(Instant, f32, f32)>,
+}
+
+/// Espaço entre layouts durante a rolagem: cada um atrasa um quadro, e o
+/// conteúdo novo tem de aparecer enquanto se rola.
+fn scroll_layout_gap(p: &PageState) -> Duration {
+    (p.rebuild_cost * 8).clamp(SCROLL_JS_GAP, Duration::from_secs(1))
 }
 
 /// Mudanças do documento ainda não passadas ao `live`; `None` se o diário
@@ -717,6 +723,13 @@ struct Renderer {
     service_worker: Option<(String, Vec<u8>)>,
     /// Linha do tempo e custos da navegação atual (`perf.rs`).
     perf: crate::perf::NavPerf,
+    /// Um script está rodando com a página (`renderer/breathe.rs`).
+    in_js: bool,
+    /// Ocupa o lugar da página enquanto ela está com o script.
+    blank: Option<Page>,
+    /// Chegou um clique ou tecla: nada mais rola até o script acabar.
+    breath_over: bool,
+    last_breath: Instant,
     /// Impressão em andamento: escolhas e páginas já paginadas.
     print: Option<PrintSession>,
 }
@@ -889,6 +902,10 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         service_worker: None,
         print: None,
         perf: Default::default(),
+        in_js: false,
+        blank: None,
+        breath_over: false,
+        last_breath: Instant::now(),
     };
     let rx = std::rc::Rc::new(rx);
     r.debug.rx = Some(rx.clone());
@@ -998,8 +1015,12 @@ fn spawn_reader(
                     }
                     Ok(ToRenderer::PlatformEvent { name, data }) => platform.event(name, data),
                     Ok(m) => {
+                        let urgent = breathe::urgent(&m);
                         if tx.send(Event::Msg(m)).is_err() {
                             break;
+                        }
+                        if urgent {
+                            rush_webapi::breathe::ask();
                         }
                     }
                     Err(e) => {
@@ -1021,7 +1042,7 @@ fn spawn_reader(
 
 /// Durante a rolagem, intervalo mínimo entre rodadas do JS e entre
 /// refações do layout pedidas pelo JS.
-const SCROLL_JS_GAP: Duration = Duration::from_millis(1000);
+const SCROLL_JS_GAP: Duration = Duration::from_millis(150);
 
 /// Mesma URL a menos do fragmento (`#...`): não recarrega a página.
 fn same_document(a: &str, b: &str) -> bool {
@@ -1156,6 +1177,7 @@ impl Renderer {
                     }
                 }
             }
+            rush_webapi::breathe::clear();
             while let Ok(ev) = rx.try_recv() {
                 batch.push(ev);
             }
@@ -1177,19 +1199,11 @@ impl Renderer {
             self.pump_js();
             let t1 = Instant::now();
             self.perf.js(t1 - t_js);
-            if !self.scrolling() {
+            if self.scroll_layout_due() {
                 if let Some(p) = self.page.as_mut() {
                     let keys = std::mem::take(&mut p.pending_image_keys);
-                    if std::mem::take(&mut p.pending_image_invalidate) {
-                        if let Some(l) = p.live.as_mut() {
-                            l.invalidate();
-                        }
-                        self.full = true;
-                    } else if !keys.is_empty() {
-                        if let Some(l) = p.live.as_mut() {
-                            l.images_arrived(&p.page, &keys);
-                        }
-                        self.full = true;
+                    if let (false, Some(l)) = (keys.is_empty(), p.live.as_mut()) {
+                        l.images_arrived(&p.page, &keys);
                     }
                 }
             }
@@ -1295,11 +1309,22 @@ impl Renderer {
                 } else {
                     w.max(self.last_hidden_pump + Duration::from_secs(1))
                 };
+                let w = if self.scrolling() && self.pdf.is_none() {
+                    // O mesmo intervalo de `pump_js`.
+                    w.max(self.last_js_pump + SCROLL_JS_GAP)
+                } else {
+                    w
+                };
                 sooner(w);
             }
         }
         if let Some(t) = self.rebuild_due() {
             sooner(t);
+        }
+        if let Some(p) = self.page.as_ref() {
+            if !p.pending_image_keys.is_empty() {
+                sooner(p.last_rebuild + scroll_layout_gap(p));
+            }
         }
         if let Some(t) = self.devtools_wake() {
             sooner(t);
@@ -1388,12 +1413,9 @@ impl Renderer {
                         p.pending_images = p.pending_images.saturating_sub(1);
                     }
                     if !images.is_empty() {
-                        let keys: HashSet<String> = images.iter().map(|i| i.key.clone()).collect();
-                        let had = p.page.images.len();
-                        let new = keys
-                            .iter()
-                            .filter(|k| !p.page.images.contains_key(k.as_str()))
-                            .count();
+                        let mut keys: HashSet<String> =
+                            images.iter().map(|i| i.key.clone()).collect();
+                        let had: Vec<Box<str>> = p.page.images.keys().cloned().collect();
                         for mut item in images {
                             p.restoring_images.remove(&item.key);
                             if let Some(bytes) = item.animated.take() {
@@ -1406,26 +1428,19 @@ impl Renderer {
                         p.page.stats.images = p.page.images.len();
                         // Alguma saiu para dar lugar a estas: quem a usava
                         // também muda.
-                        let evicted = p.page.images.len() < had + new;
+                        // E as que não couberam não mudam nada.
+                        keys.retain(|k| p.page.images.contains_key(k.as_str()));
+                        let gone = had.into_iter().map(String::from);
+                        keys.extend(gone.filter(|k| !p.page.images.contains_key(k.as_str())));
                         if let Some(js) = p.js.as_mut() {
-                            if evicted {
-                                js.web().layout_inputs_changed();
-                            } else {
-                                js.web().images_arrived(&p.page, &keys);
-                            }
+                            js.web().images_arrived(&p.page, &keys);
                         }
-                        if scrolling {
-                            p.pending_image_invalidate |= evicted;
-                            p.pending_image_keys.extend(keys);
-                        } else {
-                            if let Some(l) = p.live.as_mut() {
-                                if evicted {
-                                    l.invalidate();
-                                } else {
-                                    l.images_arrived(&p.page, &keys);
-                                }
-                            }
-                            self.full = true;
+                        // Fora da vista ninguém tem pressa: vão juntas.
+                        let wait = scrolling || !p.image_store.needs_any(&keys);
+                        p.pending_image_keys.extend(keys);
+                        if let (false, Some(l)) = (wait, p.live.as_mut()) {
+                            let keys = std::mem::take(&mut p.pending_image_keys);
+                            l.images_arrived(&p.page, &keys);
                         }
                     }
                 }
@@ -2135,7 +2150,6 @@ impl Renderer {
             last_image_sync_y: None,
             last_image_sync_at: Instant::now(),
             force_image_sync: true,
-            pending_image_invalidate: false,
             pending_image_keys: HashSet::new(),
             restoring_images: HashSet::new(),
             last_rebuild: Instant::now(),
@@ -2183,7 +2197,8 @@ impl Renderer {
     /// carrosséis por timer), refazer a cada quadro derrubaria a rolagem.
     /// Então as mudanças se juntam: no máximo uma refação a cada
     /// max(100 ms, 4 × o custo da última) (≤ 20% de CPU), e durante a
-    /// rolagem a página rola com o layout que tem por até 750 ms.
+    /// rolagem a página rola com o layout que tem por mais tempo
+    /// ([`scroll_layout_gap`]).
     fn rebuild_due(&self) -> Option<Instant> {
         let p = self.page.as_ref()?;
         if !p.dom_dirty || p.live.is_none() || !self.visible {
@@ -2201,9 +2216,16 @@ impl Renderer {
         };
         // As páginas de um PDF entram enquanto ele rola.
         if self.scrolling() && self.pdf.is_none() {
-            gap = gap.max(SCROLL_JS_GAP);
+            gap = gap.max(scroll_layout_gap(p));
         }
         Some(p.last_rebuild + gap)
+    }
+
+    /// Já dá para refazer o layout com as imagens que esperam?
+    fn scroll_layout_due(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|p| p.last_rebuild.elapsed() >= scroll_layout_gap(p))
     }
 
     /// O usuário está rolando (animação de rolagem ou roda há pouco).
@@ -2375,8 +2397,8 @@ impl Renderer {
         {
             // Rolando: os quadros primeiro. Tarefas, timers e
             // `requestAnimationFrame` da página (que em sites reais forçam
-            // layouts de centenas de ms) rodam no máximo uma vez por
-            // segundo até a rolagem parar, como a rolagem assíncrona dos
+            // layouts de centenas de ms) rodam só a cada
+            // `SCROLL_JS_GAP` até a rolagem parar, como a rolagem assíncrona dos
             // outros navegadores: a página vê a rolagem com atraso.
             return;
         }
@@ -2391,14 +2413,11 @@ impl Renderer {
             js.sync_animated(live, now);
         }
         js.set_frame_interval(self.clock.interval);
-        let out = js.pump(
-            &mut p.page,
-            view,
-            p.want_scroll.unwrap_or(p.scroll_y),
-            visible,
-            live_boxes,
-            &*self.fonts,
-        );
+        let (at, fonts) = (p.want_scroll.unwrap_or(p.scroll_y), self.fonts.clone());
+        let out = self.run_js(|js, page| js.pump(page, view, at, visible, live_boxes, &*fonts));
+        let (Some(out), Some(p)) = (out, self.page.as_mut()) else {
+            return;
+        };
         if out.dirty {
             // Documento mudou: estilos e layout incrementais/do zero, quando couber
             // (`apply_dom_changes`).
@@ -3187,13 +3206,10 @@ impl Renderer {
         }
         self.hover(Some((x, y)));
         self.aim(x, y);
-        if let Some(p) = self.page.as_mut() {
-            if let Some(js) = p.js.as_mut() {
-                js.mouse_move(&mut p.page, x, y);
-            }
-        }
-        let link = self.link_at(x, y);
-        self.set_link(link);
+        // O cursor não espera os ouvintes da página.
+        self.set_link(self.link_at(x, y));
+        self.run_js(|js, page| js.mouse_move(page, x, y));
+        self.set_link(self.link_at(x, y));
     }
 
     fn mouse_down(&mut self, x: f32, y: f32, button: Button, m: Mods) {
@@ -3212,15 +3228,14 @@ impl Renderer {
         self.catch_up(x, y);
         self.link_down = self.link_node_at(x, y);
         self.aim(x, y);
-        if let Some(p) = self.page.as_mut() {
-            if let Some(js) = p.js.as_mut() {
-                self.fonts.set_scope(Some(p.font_owner));
-                let ok = js.mouse_down(&mut p.page, x, y, b, mods(m), view, &*self.fonts);
-                keeps_sel = !ok || js.click_keeps_selection();
-                text_focus = js.has_text_focus(&p.page);
-                js_cleared_sel = js.take_selection_cleared();
-            }
-        }
+        let fonts = self.fonts.clone();
+        fonts.set_scope(self.page.as_ref().map(|p| p.font_owner));
+        self.run_js(|js, page| {
+            let ok = js.mouse_down(page, x, y, b, mods(m), view, &*fonts);
+            keeps_sel = !ok || js.click_keeps_selection();
+            text_focus = js.has_text_focus(page);
+            js_cleared_sel = js.take_selection_cleared();
+        });
         if button != Button::Left {
             if js_cleared_sel {
                 if let Some(p) = self.page.as_mut() {
@@ -3320,16 +3335,18 @@ impl Renderer {
                 }
             }
         }
-        if let Some(p) = self.page.as_mut() {
-            if let Some(js) = p.js.as_mut() {
-                self.fonts.set_scope(Some(p.font_owner));
-                let ok = js.mouse_up(&mut p.page, x, y, b, mods(m), view, &*self.fonts);
-                if js.take_selection_cleared() && forget_page_selection(p) {
-                    self.full = true;
-                }
-                if !ok {
-                    return;
-                }
+        let fonts = self.fonts.clone();
+        fonts.set_scope(self.page.as_ref().map(|p| p.font_owner));
+        let done = self.run_js(|js, page| {
+            let ok = js.mouse_up(page, x, y, b, mods(m), view, &*fonts);
+            (ok, js.take_selection_cleared())
+        });
+        if let Some((ok, cleared)) = done {
+            if cleared && self.page.as_mut().is_some_and(forget_page_selection) {
+                self.full = true;
+            }
+            if !ok {
+                return;
             }
         }
         // Apertar e soltar no mesmo link é clicar nele, mesmo que a mão tenha
@@ -3618,8 +3635,6 @@ impl Renderer {
     /// Rola `dy` px CSS. `dur` > 0 anima (desligada com
     /// `prefers-reduced-motion`); 0 vai direto (trackpad).
     fn scroll_by(&mut self, dy: f32, dur: f64) {
-        let now = self.now();
-        let vh = self.view.height;
         let mouse = self.mouse;
         let dur = if rush_engine::prefers_reduced_motion() || self.shot.frozen() {
             0.0
@@ -3637,6 +3652,15 @@ impl Renderer {
                 return;
             }
         }
+        self.scroll_page(dy, dur);
+    }
+
+    /// Rola a página, sem olhar para o documento.
+    fn scroll_page(&mut self, dy: f32, dur: f64) {
+        let (now, vh) = (self.now(), self.view.height);
+        let Some(p) = self.page.as_mut() else { return };
+        p.want_scroll = None;
+        p.aim = None;
         self.last_scroll_input = Instant::now();
         let from = p.scroll.target();
         let max = p
@@ -3668,11 +3692,22 @@ impl Renderer {
         }
         if up.full {
             let g = self.gen();
-            if let Some(p) = self.page.as_mut() {
-                p.generation = g;
+            let Some(p) = self.page.as_mut() else { return };
+            let old = std::mem::replace(&mut p.generation, g);
+            let changes = p.live.as_mut().and_then(Live::take_changes);
+            match changes {
+                Some((page, fixed)) if self.raster.rekey(old, g) => {
+                    if self.shown_gen == old {
+                        self.shown_gen = g;
+                    }
+                    self.damage.extend(page);
+                    self.fixed_damage.extend(fixed);
+                }
+                _ => {
+                    self.damage.clear();
+                    self.fixed_damage.clear();
+                }
             }
-            self.damage.clear();
-            self.fixed_damage.clear();
         } else {
             self.damage.extend(up.page);
             self.fixed_damage.extend(up.fixed);
@@ -3687,6 +3722,13 @@ impl Renderer {
             && !self.shot.painting()
     }
 
+    /// A rolagem andou desde o último quadro.
+    fn scrolled(&self) -> bool {
+        self.page.as_ref().is_some_and(|p| {
+            self.shown_scroll != Some((p.scroll_y * self.view.scale).round() as i32)
+        })
+    }
+
     /// Há mudança à espera de um quadro.
     fn dirty(&self) -> bool {
         let Some(p) = self.page.as_ref() else {
@@ -3698,7 +3740,7 @@ impl Renderer {
             || !self.damage.is_empty()
             || !self.fixed_damage.is_empty()
             || p.live.as_ref().is_some_and(|l| l.needs_layout())
-            || self.shown_scroll != Some((p.scroll_y * self.view.scale).round() as i32)
+            || self.scrolled()
     }
 
     /// Quando a página quer o próximo quadro (rolagem suave, animações).
@@ -3818,6 +3860,10 @@ impl Renderer {
         let was_scrolling = p.scroll.animating();
         p.scroll.clamp((live.tree.height - vh).max(0.0));
         p.scroll_y = p.scroll.tick(now);
+        if self.in_js {
+            // O documento está com o script: só a rolagem anda.
+            return;
+        }
         self.fonts.set_scope(Some(p.font_owner));
         let view = Rect::new(0.0, p.scroll_y, vw, vh);
         let t0 = Instant::now();
@@ -3879,9 +3925,14 @@ impl Renderer {
     fn sync_images_in(&mut self, y_min: f32, y_max: f32) {
         let Some(p) = self.page.as_mut() else { return };
         let Some(live) = p.live.as_mut() else { return };
-        let keys = p
-            .page
-            .viewport_image_keys(live.styles(), live.anchors(), y_min, y_max);
+        let view = Rect::new(0.0, p.scroll_y, self.view.width, self.view.height);
+        let keys = p.page.viewport_image_keys(
+            live.styles(),
+            live.anchors(),
+            &live.placer(&p.page.doc),
+            view,
+            (y_min, y_max),
+        );
         let (mut restore_tasks, mut missing) = p.image_store.plan_restore(&keys, &p.page.images);
         restore_tasks.retain(|t| p.restoring_images.insert(t.key.clone()));
         let lazy_reqs = p.page.viewport_image_requests(
@@ -3946,7 +3997,9 @@ impl Renderer {
             .and_then(|p| p.live.as_ref())
             .is_some_and(|l| !l.tree.sticky.is_empty() || !l.tree.fixed.is_empty());
         let t_lay = Instant::now();
-        self.ensure_layout(now);
+        if !self.in_js {
+            self.ensure_layout(now);
+        }
         if self.perf.first_frame.is_none() {
             let st = self.page.as_ref().and_then(|p| p.live.as_ref());
             let st = st.map(|l| {
@@ -3968,6 +4021,14 @@ impl Renderer {
         // trecho constante, dano fora da tela): sem isso o relógio pede o
         // mesmo quadro de novo na hora e o laço gira sem dormir.
         self.clock.frame(now);
+        // Um layout que ninguém contou à pintura.
+        let replaced = |p: &PageState| p.live.as_ref().is_some_and(Live::replaced);
+        if !self.in_js && self.page.as_ref().is_some_and(replaced) {
+            self.absorb(Update {
+                full: true,
+                ..Default::default()
+            });
+        }
         if crate::vstats::on() && self.vstat_pending {
             VS_TICK_US.add(t_tick.elapsed().as_micros() as u64);
         }
@@ -4153,7 +4214,11 @@ impl Renderer {
                     c.fill_rect(sr, col);
                 }
             }
-            c.draw_list(&live.tree.fixed, 0.0, 0.0, s, &*self.fonts);
+            if r.w * r.h > 256.0 * 256.0 {
+                c.draw_list_parallel(&live.tree.fixed, 0.0, 0.0, s, &*self.fonts);
+            } else {
+                c.draw_list(&live.tree.fixed, 0.0, 0.0, s, &*self.fonts);
+            }
             devtools::paint(
                 &self.devtools,
                 p,
@@ -4241,7 +4306,7 @@ impl Renderer {
         if self.out.send(&ToBrowser::Frame(frame)) {
             self.awaiting_ack = true;
         }
-        if should_sync_images {
+        if should_sync_images && !self.in_js {
             self.sync_viewport_images();
         }
     }
@@ -4929,6 +4994,10 @@ mod tests {
             platform,
             service_worker: None,
             perf: Default::default(),
+            in_js: false,
+            blank: None,
+            breath_over: false,
+            last_breath: Instant::now(),
             print: None,
         };
         let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
@@ -4973,7 +5042,6 @@ mod tests {
             last_image_sync_y: None,
             last_image_sync_at: Instant::now(),
             force_image_sync: false,
-            pending_image_invalidate: false,
             pending_image_keys: HashSet::new(),
             restoring_images: HashSet::new(),
             last_rebuild: Instant::now(),

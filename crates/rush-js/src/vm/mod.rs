@@ -1358,6 +1358,9 @@ impl Runtime {
 
     #[inline]
     pub(crate) fn maybe_gc(&mut self) {
+        if crate::breathe::asked() {
+            crate::breathe::run();
+        }
         if self.heap.debt > self.heap.threshold || self.gc_stress {
             if self.gc_stress && self.heap.debt <= self.heap.threshold && self.gc_every.1 > 0 {
                 self.gc_every.1 -= 1;

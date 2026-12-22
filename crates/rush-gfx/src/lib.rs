@@ -1069,11 +1069,19 @@ pub trait GlyphRuns {
 }
 
 /// Imagem decodificada: pixels 0xAARRGGBB com alfa pré-multiplicado.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
     pub px: Vec<u32>,
+}
+
+impl PartialEq for Image {
+    fn eq(&self, o: &Image) -> bool {
+        // Quase sempre é a mesma imagem atrás de um `Arc`: não vale comparar
+        // milhões de pixels com eles mesmos.
+        std::ptr::eq(self, o) || (self.width, self.height) == (o.width, o.height) && self.px == o.px
+    }
 }
 
 impl Image {

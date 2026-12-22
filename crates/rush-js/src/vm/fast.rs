@@ -113,7 +113,9 @@ impl Runtime {
         let ops = &code.ops[..];
         let mut ip = ip;
         // Volta de laço com coleta pendente é do laço completo.
-        let gc_due = |rt: &Runtime| rt.heap.debt > rt.heap.threshold || rt.gc_stress;
+        let gc_due = |rt: &Runtime| {
+            rt.heap.debt > rt.heap.threshold || rt.gc_stress || crate::breathe::asked()
+        };
 
         /// Operação entre os dois números do topo.
         macro_rules! num2 {

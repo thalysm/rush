@@ -123,6 +123,40 @@ fn blend_pm(dst: u32, src: u32, k: u32) -> u32 {
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
+/// Compõe `src` (pré-multiplicado, linhas de `sw`) sobre `dst` (linhas de
+/// `dw`), `n` pixels por linha. Uma área do tamanho da tela vai em faixas,
+/// uma por thread.
+fn over(dst: &mut [u32], dw: usize, src: &[u32], sw: usize, n: usize, k: u32, premul: bool) {
+    let rows = dst.len().div_ceil(dw);
+    let line = |dst: &mut [u32], src: &[u32]| {
+        for (d, &p) in dst.iter_mut().zip(src) {
+            if p != 0 {
+                *d = if premul {
+                    blend_pm_layer(*d, p, k)
+                } else {
+                    blend_pm(*d, p, k)
+                };
+            }
+        }
+    };
+    let part = |dst: &mut [u32], src: &[u32]| {
+        for (d, s) in dst.chunks_mut(dw).zip(src.chunks(sw)) {
+            let n = n.min(d.len());
+            line(&mut d[..n], &s[..n]);
+        }
+    };
+    if rows * n < 512 * 512 {
+        return part(dst, src);
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let each = rows.div_ceil(cpus.clamp(1, 6));
+    std::thread::scope(|scope| {
+        for (d, s) in dst.chunks_mut(each * dw).zip(src.chunks(each * sw)) {
+            scope.spawn(move || part(d, s));
+        }
+    });
+}
+
 /// Como [`blend`], mas num destino pré-multiplicado com alfa (camada).
 #[inline]
 fn blend_layer(dst: u32, c: Color, alpha: u32) -> u32 {
@@ -1934,6 +1968,24 @@ impl<'a> Canvas<'a> {
         {
             return;
         }
+        // O véu de uma janela modal: um item só, com opacidade. Pintar com a
+        // cor atenuada dá o mesmo, sem um bitmap do tamanho da tela.
+        if let [it @ (DisplayItem::Rect { .. } | DisplayItem::RoundRect { .. })] = inner {
+            let direct = translation
+                && round.is_none()
+                && l.filters.is_empty()
+                && l.mask.is_none()
+                && l.clip_path.is_none()
+                && l.blend == Blend::Normal;
+            if direct {
+                let mut it = it.clone();
+                it.fade(l.opacity.clamp(0.0, 1.0));
+                let saved = std::mem::replace(&mut self.clip, cc);
+                self.draw_list_inner(&[it], dev.e, dev.f, scale, glyphs);
+                self.clip = saved;
+                return;
+            }
+        }
         // Parte do conteúdo que pode aparecer: a área visível trazida para o
         // espaço local, com a margem que o desfoque lê de fora.
         let vis = inv.map_rect(&cc.to_rect()).outset(margin);
@@ -1993,7 +2045,11 @@ impl<'a> Canvas<'a> {
             let slot = {
                 let mut f = Fx::new(self.seed(0x6e73));
                 f.u64(l.owner as u64);
-                f.u64(inner.as_ptr() as usize as u64);
+                // A caixa, e não o endereço da lista: um layout novo refaz
+                // a lista, e a camada segue a mesma.
+                for v in [l.bounds.x, l.bounds.y, l.bounds.w, l.bounds.h] {
+                    f.f(v);
+                }
                 f.u64(inner.len() as u64);
                 f.finish()
             };
@@ -2041,6 +2097,19 @@ impl<'a> Canvas<'a> {
         if translation {
             let ys = out.y0.max(y0)..out.y1.min(y0 + lh as i32);
             let xs = out.x0.max(x0)..out.x1.min(x0 + lw as i32);
+            let ys = if round.is_none() && mode == Blend::Normal && !ys.is_empty() && !xs.is_empty()
+            {
+                // O caso comum, uma linha inteira por vez.
+                let n = (xs.end - xs.start) as usize;
+                let from = (ys.start - y0) as usize * lw + (xs.start - x0) as usize;
+                let to = ys.start as usize * w + xs.start as usize;
+                let rows = (ys.end - ys.start) as usize;
+                let dst = &mut self.px[to..to + (rows - 1) * w + n];
+                over(dst, w, &buf[from..], lw, n, k256, self.premul);
+                0..0
+            } else {
+                ys
+            };
             for y in ys {
                 let src = (y - y0) as usize * lw;
                 let row = y as usize * w;
@@ -3142,6 +3211,51 @@ pub fn describe_tree(items: &[DisplayItem], area: Rect) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bands_and_the_veil_give_the_same_pixels() {
+        let (w, h) = (640usize, 600usize);
+        let src: Vec<u32> = (0..w * h)
+            .map(|i| {
+                let a = (i * 7 % 256) as u32;
+                a << 24 | (a / 2) << 16 | (a / 3) << 8 | a
+            })
+            .collect();
+        for premul in [false, true] {
+            let start: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | i as u32).collect();
+            let (mut a, mut b) = (start.clone(), start);
+            over(&mut a, w, &src, w, w - 3, 90, premul);
+            for y in 0..h {
+                let r = y * w..y * w + w - 3;
+                over(&mut b[r.clone()], w, &src[r], w, w - 3, 90, premul);
+            }
+            assert!(a == b);
+        }
+        // Um item só com opacidade: o mesmo que pela camada (com dois itens).
+        let paint = |extra: bool| {
+            let mut px = vec![0x0033_6699u32; 64 * 64];
+            let mut c = Canvas::new(&mut px, 64, 64);
+            let mut l = Layer::new(Rect::new(4.0, 4.0, 40.0, 40.0));
+            l.opacity = 0.5;
+            let item = |r| DisplayItem::Rect {
+                rect: r,
+                color: Color::rgba(200, 100, 0, 255),
+            };
+            let mut v = vec![
+                DisplayItem::PushLayer(Box::new(l)),
+                item(Rect::new(4.0, 4.0, 40.0, 40.0)),
+            ];
+            if extra {
+                v.push(item(Rect::new(0.0, 0.0, 0.0, 0.0)));
+            }
+            v.push(DisplayItem::PopLayer);
+            c.draw_list(&v, 0.0, 0.0, 1.0, &NoGlyphs);
+            px
+        };
+        for (a, b) in paint(false).iter().zip(paint(true)) {
+            assert!((0..3).all(|i| (a >> (8 * i) & 255).abs_diff(b >> (8 * i) & 255) <= 2));
+        }
+    }
 
     fn canvas_px(w: u32, h: u32, f: impl FnOnce(&mut Canvas)) -> Vec<u32> {
         let mut buf = vec![0u32; (w * h) as usize];

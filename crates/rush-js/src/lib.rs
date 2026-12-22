@@ -15,6 +15,7 @@
 
 pub mod ast;
 mod bigint;
+pub mod breathe;
 mod builtins;
 mod bytecode;
 mod code_cache;

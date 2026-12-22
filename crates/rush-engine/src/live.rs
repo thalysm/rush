@@ -154,6 +154,11 @@ pub struct LiveStats {
 /// Documento com estado dinâmico e o layout corrente.
 pub struct Live {
     pub tree: LayoutTree,
+    /// A árvore que os layouts desde o último [`Live::take_changes`]
+    /// substituíram.
+    replaced: Option<LayoutTree>,
+    /// Itens iguais podem ter outro desenho ([`Live::invalidate`]).
+    repaint_all: bool,
     pub width: f32,
     pub height: f32,
     base: Styles,
@@ -510,6 +515,8 @@ impl Live {
             ..
         } = p;
         Live {
+            replaced: None,
+            repaint_all: false,
             tree: LayoutTree {
                 width,
                 height,
@@ -595,8 +602,11 @@ impl Live {
         self.restyle(page, m, now, Restyle::Full, true);
     }
 
-    /// Imagens ou fontes chegaram: o próximo quadro refaz o layout.
+    /// Fontes chegaram (ou algo que o documento não diz mudou): o próximo
+    /// quadro refaz o layout e pinta tudo. O mesmo texto, no mesmo lugar,
+    /// tem outro desenho com a fonte nova.
     pub fn invalidate(&mut self) {
+        self.repaint_all = true;
         if damage_debug() {
             eprintln!("[live] invalidate (imagens/fontes)");
         }
@@ -615,6 +625,21 @@ impl Live {
             self.layout_cache.invalidate_nodes(&page.doc, &users);
             self.stale = true;
         }
+    }
+
+    /// O que os layouts desde a última chamada mudaram no desenho: áreas da
+    /// página e dos `fixed`. `None`: tudo.
+    pub fn take_changes(&mut self) -> Option<(Vec<Rect>, Vec<Rect>)> {
+        let old = self.replaced.take()?;
+        if std::mem::take(&mut self.repaint_all) {
+            return None;
+        }
+        crate::repaint::changes(&old, &self.tree)
+    }
+
+    /// Houve layout depois do último [`Live::take_changes`].
+    pub fn replaced(&self) -> bool {
+        self.replaced.is_some()
     }
 
     pub fn needs_layout(&self) -> bool {
@@ -1030,6 +1055,28 @@ impl Live {
                 Some(Anchor { rect, ..a })
             }
             None => Some(a),
+        }
+    }
+
+    /// As transformações em vigor, para saber onde uma caixa aparece.
+    pub fn placer<'a>(&'a self, doc: &'a Document) -> impl Fn(NodeId, Rect) -> Rect + 'a {
+        let moved: rush_dom::NodeMap<Affine> = self
+            .layers
+            .iter()
+            .filter_map(|s| match list_of(&self.tree, s.fixed).get(s.index) {
+                Some(DisplayItem::PushLayer(l)) => Some((s.node, l.transform?)),
+                _ => None,
+            })
+            .collect();
+        move |n, mut r| {
+            let mut up = (!moved.is_empty()).then_some(n);
+            while let Some(n) = up {
+                if let Some(t) = moved.get(&n) {
+                    r = t.map_rect(&r);
+                }
+                up = doc.flat_parent(n);
+            }
+            r
         }
     }
 
@@ -2387,7 +2434,8 @@ impl Live {
             }
         }
         self.layer_nodes.retain(|n| found.contains(n));
-        self.tree = tree;
+        let old = std::mem::replace(&mut self.tree, tree);
+        self.replaced.get_or_insert(old);
         self.stale = false;
 
         // Valores de agora em todos os elementos preparados.

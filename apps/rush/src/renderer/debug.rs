@@ -114,6 +114,15 @@ impl Debug {
         std::mem::take(&mut *self.deferred.borrow_mut())
     }
 
+    /// Deixa `ev` para o laço principal, na ordem.
+    pub fn defer(&self, ev: Event) {
+        self.deferred.borrow_mut().push(ev);
+    }
+
+    pub fn on(&self) -> bool {
+        self.config.borrow().on
+    }
+
     pub fn has_deferred(&self) -> bool {
         !self.deferred.borrow().is_empty()
     }

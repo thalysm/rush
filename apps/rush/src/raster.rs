@@ -74,6 +74,16 @@ impl PageRaster {
         changed
     }
 
+    /// O layout `old` virou o `new`, e quem chama diz no dano o que mudou.
+    /// `false`: o que está pintado não é o `old`.
+    pub fn rekey(&mut self, old: u64, new: u64) -> bool {
+        let known = self.key == old && self.scroll.is_some();
+        if known {
+            self.key = new;
+        }
+        known
+    }
+
     /// Esquece o conteúdo (a próxima atualização pinta tudo).
     pub fn invalidate(&mut self) {
         self.scroll = None;
@@ -168,7 +178,31 @@ impl PageRaster {
             work.painted += self.paint(tree, scale, scroll, m, glyphs);
             changed = Some(changed.map_or(m, |c| c.union(&m)));
         }
+        if check_repaint() {
+            self.check(tree, scale, scroll, glyphs);
+        }
         (work, changed)
+    }
+
+    /// Compara o que os remendos deixaram com uma pintura do zero.
+    fn check(&mut self, tree: &LayoutTree, scale: f32, scroll: i32, glyphs: &dyn GlyphSource) {
+        let whole = Rect::new(0.0, 0.0, self.w as f32, self.h as f32);
+        let had = self.px.clone();
+        self.paint(tree, scale, scroll, whole, glyphs);
+        let far =
+            |a: u32, b: u32| (0..4).any(|i| (a >> (8 * i) & 255).abs_diff(b >> (8 * i) & 255) > 24);
+        let w = self.w as usize;
+        let (mut n, mut b) = (0, (w, usize::MAX, 0, 0));
+        for (i, (x, y)) in had.iter().zip(&self.px).enumerate() {
+            if far(*x, *y) {
+                let (cx, cy) = (i % w, i / w);
+                b = (b.0.min(cx), b.1.min(cy), b.2.max(cx), b.3.max(cy));
+                n += 1;
+            }
+        }
+        if n > 0 {
+            eprintln!("[repintura] {n} pixels ficaram do quadro anterior, em {b:?}");
+        }
     }
 
     /// Desloca o conteúdo `d` linhas para cima (`d > 0`) ou para baixo.
@@ -319,6 +353,12 @@ pub fn blit(src: &[u32], sw: u32, r: Rect, dst: &mut [u32], dw: u32, dh: u32, dx
         let d = (y + dy) as usize * dw as usize + (x0 + dx) as usize;
         dst[d..d + n].copy_from_slice(&src[s..s + n]);
     }
+}
+
+/// `RUSH_CHECK_REPAINT=1`: confere cada quadro parcial (bem mais lento).
+fn check_repaint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSH_CHECK_REPAINT").is_some())
 }
 
 /// Junta áreas que se tocam quando a união não pinta muito mais que as

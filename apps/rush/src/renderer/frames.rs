@@ -36,6 +36,17 @@ pub(super) struct Side {
 }
 
 impl Side {
+    /// O documento já pediu algum quadro.
+    pub fn any(&self) -> bool {
+        self.any
+    }
+
+    /// Há um quadro à vista: o lugar dele sai do documento.
+    pub fn showing(&self) -> bool {
+        let sent = self.sent.as_ref();
+        sent.is_some_and(|(_, s)| s.iter().any(|o| o.clip.w > 0 && o.clip.h > 0))
+    }
+
     pub fn inner(&self) -> bool {
         self.me.is_some()
     }
@@ -471,6 +482,11 @@ impl Renderer {
     /// mudaram. Devolve as caixas, e se o que está pintado tem de ser refeito
     /// por inteiro (mudou mais que a rolagem).
     pub(super) fn frames_layout(&mut self, size: (u32, u32)) -> (Vec<FrameSlot>, bool) {
+        if self.in_js {
+            // Só há quadros fora da tela (`Side::showing`).
+            let sent = self.frames.sent.as_ref();
+            return (sent.map(|s| s.1.clone()).unwrap_or_default(), false);
+        }
         let Some(p) = self.page.as_ref() else {
             return Default::default();
         };

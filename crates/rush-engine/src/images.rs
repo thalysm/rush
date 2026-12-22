@@ -1,7 +1,7 @@
 //! Armazenamento LRU de imagens decodificadas (`48 MiB`), eviction em
 //! segundo plano e re-decodificação sob demanda para o viewport.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rush_layout::{Images, Picture};
@@ -27,6 +27,8 @@ pub struct ImageMeta {
     pub target_px: Option<(u32, u32)>,
     pub last_used: u64,
     pub decoded_bytes: usize,
+    /// Quanto o bitmap ocupa quando está na memória.
+    pub full_bytes: usize,
 }
 
 /// Imagem buscada e decodificada pronta para entrar no [`ImageStore`].
@@ -90,6 +92,9 @@ pub struct ImageStore {
     clock: u64,
     raw_bytes: usize,
     entries: HashMap<String, ImageMeta>,
+    /// Imagens na tela ou perto dela ([`ImageStore::plan_restore`]): não
+    /// saem para dar lugar a outras.
+    needed: HashSet<String>,
 }
 
 impl Default for ImageStore {
@@ -105,6 +110,7 @@ impl ImageStore {
             clock: 0,
             raw_bytes: 0,
             entries: HashMap::new(),
+            needed: HashSet::new(),
         }
     }
 
@@ -169,8 +175,21 @@ impl ImageStore {
                 target_px: item.target_px,
                 last_used: tick,
                 decoded_bytes,
+                full_bytes: decoded_bytes,
             },
         );
+        // Longe da tela e sem lugar: fica só o arquivo. Entrar expulsaria
+        // outra, que voltaria a ser pedida, e assim sem fim.
+        let far = !self.needed.is_empty() && !self.needed.contains(&item.key);
+        if far
+            && !images.contains_key(item.key.as_str())
+            && Self::decoded_bytes(images) + decoded_bytes > self.budget
+        {
+            if let Some(m) = self.entries.get_mut(&item.key) {
+                m.decoded_bytes = 0;
+            }
+            return;
+        }
         images.insert(item.key.into_boxed_str(), item.picture);
         self.evict_to_budget(images);
     }
@@ -209,6 +228,7 @@ impl ImageStore {
 
     /// Descarta os bitmaps decodificados menos recentemente usados até caber
     /// no orçamento (`48 MiB`), preservando os metadados e bytes comprimidos.
+    /// As que estão perto da tela ficam.
     /// Retorna quantas imagens foram descartadas.
     pub fn evict_to_budget(&mut self, images: &mut Images) -> usize {
         let mut total = Self::decoded_bytes(images);
@@ -217,7 +237,7 @@ impl ImageStore {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(k, _)| images.contains_key(k.as_str()))
+                .filter(|(k, _)| images.contains_key(k.as_str()) && !self.needed.contains(*k))
                 .min_by_key(|(_, m)| m.last_used)
                 .map(|(k, _)| k.clone());
             let Some(key) = victim else {
@@ -308,8 +328,15 @@ impl ImageStore {
         (redecoded, missing)
     }
 
+    /// Alguma das `keys` está na tela ou perto dela?
+    pub fn needs_any(&self, keys: &HashSet<String>) -> bool {
+        self.needed.is_empty() || keys.iter().any(|k| self.needed.contains(k))
+    }
+
     /// Planeja a restauração sem decodificar na thread principal: devolve
     /// `(tarefas_para_decodificar_em_thread, faltantes_para_buscar)`.
+    /// `keys` vem da mais para a menos importante: as que couberem no
+    /// orçamento ficam na memória até a próxima chamada, e as outras esperam.
     pub fn plan_restore(
         &mut self,
         keys: &[String],
@@ -317,7 +344,18 @@ impl ImageStore {
     ) -> (Vec<RestoreTask>, Vec<ImageRequest>) {
         let mut tasks = Vec::new();
         let mut missing = Vec::new();
+        let mut used = 0;
+        self.needed.clear();
         for key in keys {
+            let size = match images.get(key.as_str()) {
+                Some(p) => p.image.bytes(),
+                None => self.entries.get(key).map_or(0, |m| m.full_bytes),
+            };
+            if used > 0 && used + size > self.budget {
+                continue;
+            }
+            used += size;
+            self.needed.insert(key.clone());
             if images.contains_key(key.as_str()) {
                 self.touch(key);
                 continue;
@@ -419,6 +457,49 @@ mod tests {
         assert!(images.contains_key("a"));
         assert!(!images.contains_key("b"));
         assert!(images.contains_key("c"));
+    }
+
+    #[test]
+    fn what_is_near_the_screen_is_not_traded_for_what_is_far() {
+        // Cabem duas de 400 bytes; a página tem quatro, "a" e "b" na tela.
+        let mut store = ImageStore::new(1000);
+        let mut images = Images::new();
+        let item = |k: &str| FetchedImage {
+            key: k.into(),
+            url: k.into(),
+            referrer: None,
+            content_type: "image/png".into(),
+            raw: Some(fake_raw(10, 10)),
+            target_px: None,
+            picture: Picture {
+                svg_meet: false,
+                ratio_only: false,
+                image: Arc::new(Image::from_rgba8(10, 10, &vec![1u8; 400])),
+                width: 10.0,
+                height: 10.0,
+            },
+            animated: None,
+        };
+        let order: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
+        store.plan_restore(&order, &images);
+        for k in ["c", "d", "a", "b"] {
+            store.insert_fetched(item(k), &mut images);
+        }
+        // Com os tamanhos conhecidos, só as duas primeiras são guardadas, e
+        // pedir de novo não muda mais nada.
+        for _ in 0..3 {
+            let (tasks, missing) = store.plan_restore(&order, &images);
+            assert!(missing.is_empty());
+            for t in tasks {
+                let got = t.decode(&FakeDecoder).unwrap();
+                store.insert_fetched(got, &mut images);
+            }
+        }
+        store.insert_fetched(item("e"), &mut images);
+        assert!(images.contains_key("a") && images.contains_key("b"));
+        assert!(!images.contains_key("e"));
+        assert!(store.plan_restore(&order, &images).0.is_empty());
+        assert!(!store.needs_any(&["e".to_string()].into()));
     }
 
     #[test]

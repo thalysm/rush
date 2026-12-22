@@ -14,6 +14,7 @@ pub mod fetch;
 pub mod images;
 pub mod live;
 pub mod print;
+pub mod repaint;
 pub mod sheets;
 
 pub use fetch::{
@@ -586,6 +587,23 @@ impl Page {
         &self.base
     }
 
+    /// Página sem nada: fica no lugar da de verdade enquanto ela está
+    /// emprestada.
+    pub fn blank() -> Page {
+        Page {
+            url: String::new(),
+            title: String::new(),
+            status: 200,
+            doc: Document::new(),
+            sheets: Vec::new(),
+            stats: LoadStats::default(),
+            images: Images::new(),
+            frames: Default::default(),
+            doc_image: None,
+            base: String::new(),
+        }
+    }
+
     /// Monta uma página a partir de HTML já em memória.
     pub fn from_html(url: &str, html: &str, loader: &dyn ResourceLoader) -> Page {
         Self::from_html_depth(url, html, loader, 0)
@@ -906,26 +924,22 @@ impl Page {
     }
 
     /// Chaves de imagens cujos nós estão próximos da faixa vertical
-    /// `[y_min, y_max]` do documento (para LRU e re-decodificação).
+    /// `[y_min, y_max]` do documento (para LRU e re-decodificação), das mais
+    /// perto de `view` para as mais longe. `place` diz onde cada caixa
+    /// aparece (um carrossel anda por transformação).
     pub fn viewport_image_keys(
         &self,
         styles: &Styles,
         anchors: &rush_dom::NodeMap<Anchor>,
-        y_min: f32,
-        y_max: f32,
+        place: &dyn Fn(NodeId, rush_gfx::Rect) -> rush_gfx::Rect,
+        view: rush_gfx::Rect,
+        (y_min, y_max): (f32, f32),
     ) -> Vec<String> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        let mut push = |k: &str| {
-            if seen.insert(k.to_string()) {
-                out.push(k.to_string());
-            }
-        };
+        // Distância até a vista e ordem no documento. Uma imagem usada em
+        // vários lugares vale pelo mais perto.
+        let mut near: std::collections::HashMap<String, (f32, usize)> = Default::default();
         for n in self.doc.deep_nodes() {
             let Some(a) = anchors.get(&n) else { continue };
-            if !a.fixed && (a.rect.y + a.rect.h < y_min || a.rect.y > y_max) {
-                continue;
-            }
             let Some(e) = self.doc.element(n) else {
                 continue;
             };
@@ -933,6 +947,23 @@ impl Page {
             if s.display == Display::None {
                 continue;
             }
+            let mut far = 0.0;
+            if !a.fixed {
+                if a.rect.y + a.rect.h < y_min || a.rect.y > y_max {
+                    continue;
+                }
+                let r = place(n, a.rect);
+                let gap = |a: f32, b: f32, lo: f32, hi: f32| (lo - b).max(a - hi).max(0.0);
+                far = gap(r.x, r.x + r.w, view.x, view.x + view.w)
+                    + gap(r.y, r.y + r.h, view.y, view.y + view.h);
+            }
+            let mut push = |k: &str| match near.get_mut(k) {
+                Some(v) => v.0 = v.0.min(far),
+                None => {
+                    let i = near.len();
+                    near.insert(k.to_string(), (far, i));
+                }
+            };
             if matches!(&*e.tag, "img" | "object" | "embed") {
                 if let Some(k) = img_key(e) {
                     push(k);
@@ -944,7 +975,9 @@ impl Page {
             }
             each_style_image(s, &mut |u, _| push(u));
         }
-        out
+        let mut out: Vec<(String, (f32, usize))> = near.into_iter().collect();
+        out.sort_by(|a, b| a.1 .0.total_cmp(&b.1 .0).then(a.1 .1.cmp(&b.1 .1)));
+        out.into_iter().map(|v| v.0).collect()
     }
 
     /// Pedidos de imagens (`loading="lazy"` ou ainda não pedidas) que
