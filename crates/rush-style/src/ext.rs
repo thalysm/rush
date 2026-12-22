@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use rush_css::{parse_color, Value};
-use rush_gfx::Color;
+use rush_gfx::{Color, Line};
 
 use crate::apply::{auto_tracks, bg_image, bg_position, bg_repeat, bg_size, length};
 use crate::{BgImage, BgPos, BgSize, ComputedStyle, Len, LenCtx, ListStyle, Track};
@@ -92,7 +92,7 @@ pub struct Outline {
     pub visible: bool,
     /// `outline-style: auto`: o anel de foco do navegador.
     pub auto: bool,
-    pub dashed: bool,
+    pub line: Line,
     /// `None` = `currentColor` (ou a cor do anel de foco, com `auto`).
     pub color: Option<Color>,
     pub offset: f32,
@@ -104,7 +104,7 @@ impl Default for Outline {
             width: 3.0,
             visible: false,
             auto: false,
-            dashed: false,
+            line: Line::Solid,
             color: None,
             offset: 0.0,
         }
@@ -557,6 +557,11 @@ pub struct Pseudos {
     pub selection: Option<ComputedStyle>,
     pub spin_button: Option<ComputedStyle>,
     pub picker_indicator: Option<ComputedStyle>,
+    /// `::file-selector-button`.
+    pub file_button: Option<ComputedStyle>,
+    /// O trilho e a parte cheia de um `<progress>` ou `<meter>`.
+    pub gauge_bar: Option<ComputedStyle>,
+    pub gauge_value: Option<ComputedStyle>,
 }
 
 impl ComputedStyle {
@@ -607,6 +612,9 @@ impl ComputedStyle {
             P::Selection => p.selection.as_ref(),
             P::SpinButton => p.spin_button.as_ref(),
             P::PickerIndicator => p.picker_indicator.as_ref(),
+            P::FileSelectorButton => p.file_button.as_ref(),
+            P::ProgressBar | P::MeterBar => p.gauge_bar.as_ref(),
+            P::ProgressValue | P::MeterValue => p.gauge_value.as_ref(),
             _ => None,
         }
     }
@@ -743,28 +751,13 @@ fn outline_width(v: &Value, c: &LenCtx) -> Option<f32> {
 }
 
 fn outline_style(o: &mut Outline, k: &str) -> bool {
-    let k = k.to_ascii_lowercase();
-    match k.as_str() {
-        "none" | "hidden" => {
-            o.visible = false;
-            o.auto = false;
-        }
-        "auto" => {
-            o.visible = true;
-            o.auto = true;
-            o.dashed = false;
-        }
-        "solid" | "double" | "groove" | "ridge" | "inset" | "outset" => {
-            o.visible = true;
-            o.auto = false;
-            o.dashed = false;
-        }
-        "dashed" | "dotted" => {
-            o.visible = true;
-            o.auto = false;
-            o.dashed = true;
-        }
-        _ => return false,
+    o.auto = k.eq_ignore_ascii_case("auto");
+    let Some(line) = Line::parse(k).or(o.auto.then_some(Line::Solid)) else {
+        return false;
+    };
+    o.visible = line.on();
+    if o.visible {
+        o.line = line;
     }
     true
 }
@@ -832,7 +825,7 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "outline-style" => {
             ext!(outline.visible);
             ext!(outline.auto);
-            ext!(outline.dashed);
+            ext!(outline.line);
         }
         "outline-color" => ext!(outline.color),
         "outline-offset" => ext!(outline.offset),

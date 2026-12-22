@@ -292,6 +292,11 @@ impl Invalidation {
         }
         for p in &c.pseudos {
             match p {
+                // `disabled` num `<fieldset>` ou `<optgroup>` vale para quem
+                // está dentro.
+                Pseudo::Disabled(_) => {
+                    self.desc.attrs.insert("disabled".into());
+                }
                 Pseudo::Not(list) | Pseudo::Is(list) => {
                     for x in list {
                         self.add_compound(x, pos);
@@ -612,6 +617,13 @@ mod tests {
             Scope::Node
         );
         assert_eq!(i.scope(Some(&class("a", "a group"))), Scope::Subtree);
+    }
+
+    #[test]
+    fn disabled_reaches_what_is_inside_the_fieldset() {
+        let i = inv("input:disabled{color:red} b{color:blue}");
+        let c = AttrChange::new("disabled", None, Some(""));
+        assert_eq!(i.scope(Some(&c)), Scope::Subtree);
     }
 
     #[test]

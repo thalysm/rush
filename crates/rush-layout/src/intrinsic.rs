@@ -100,7 +100,7 @@ impl<'a> Lay<'a> {
             // Elementos substituídos com largura em `%` podem encolher a zero.
             let shrinks = s.width.is_relative() || s.max_width.is_relative();
             (if shrinks { 0.0 } else { w }, w)
-        } else if matches!(&*e.tag, "input" | "textarea" | "select") {
+        } else if crate::control::is_control(e) {
             let w = crate::control::control_info(self.doc, self.m, node, e, s)
                 .map_or(0.0, |c| c.content_w);
             (if s.width.is_relative() { 0.0 } else { w }, w)
@@ -109,7 +109,17 @@ impl<'a> Lay<'a> {
         } else if size_contained(s, 1) {
             (0.0, 0.0)
         } else {
-            self.content_widths(node, s)
+            let (mut min, mut max) = self.content_widths(node, s);
+            if let Some(l) = self.legend_of(node) {
+                let (a, b) = self.widths(l);
+                (min, max) = (min.max(a), max.max(b));
+            }
+            let bar = if rush_style::fields::is_list_box(e) {
+                crate::control::LIST_BAR
+            } else {
+                0.0
+            };
+            (min + bar, max + bar)
         };
         (min + bp, max + bp)
     }

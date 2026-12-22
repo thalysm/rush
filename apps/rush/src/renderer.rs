@@ -2327,6 +2327,7 @@ impl Renderer {
                 min: short(a.min),
                 max: short(a.max),
                 step: short(a.step),
+                options: a.options,
             }));
         }
         self.send_media_cmds(out.media_commands);

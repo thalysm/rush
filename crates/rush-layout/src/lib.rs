@@ -44,7 +44,8 @@ use multicol::{column_gap, columns_of};
 use rush_dom::{Document, ElementData, NodeData, NodeId};
 use rush_gfx::{
     Affine, Blend, ClipShape, Color, DisplayItem, Filter, FontSpec, Gradient, GradientKind, Image,
-    Layer, Mask, MaskComposite, MaskImage, MaskLayer, Mat4, Radii, Rect, Shadow, TextMeasurer,
+    Layer, Line, Mask, MaskComposite, MaskImage, MaskLayer, Mat4, Radii, Rect, Shadow,
+    TextMeasurer,
 };
 use rush_style::{
     Align, BgBox, BgImage, BgPos, BgSize, Clear, ClipPath, ComputedStyle, Display, Fit, Float,
@@ -1512,13 +1513,21 @@ fn outline_item(s: &ComputedStyle, rect: Rect, radii: Radii) -> Option<DisplayIt
     } else {
         radii.shrink([-grow; 4])
     };
-    Some(border_item(outer, r, [w; 4], [color; 4]))
+    Some(border_item(outer, r, [w; 4], [color; 4], [o.line; 4]))
 }
 
 /// Borda de uma caixa: arredondada uniforme (caso comum, caminho rápido) ou
 /// com lados de larguras/cores próprias (com ou sem cantos).
-fn border_item(rect: Rect, radii: Radii, widths: [f32; 4], colors: [Color; 4]) -> DisplayItem {
-    let same = widths.iter().all(|&v| v == widths[0]) && colors.iter().all(|&c| c == colors[0]);
+fn border_item(
+    rect: Rect,
+    radii: Radii,
+    widths: [f32; 4],
+    colors: [Color; 4],
+    lines: [Line; 4],
+) -> DisplayItem {
+    let same = lines == [Line::Solid; 4]
+        && widths.iter().all(|&v| v == widths[0])
+        && colors.iter().all(|&c| c == colors[0]);
     if same && !radii.is_zero() {
         DisplayItem::RoundBorder {
             rect,
@@ -1532,6 +1541,14 @@ fn border_item(rect: Rect, radii: Radii, widths: [f32; 4], colors: [Color; 4]) -
             widths,
             colors,
             radii,
+            // Lado sem borda não muda o caminho da linha cheia.
+            lines: std::array::from_fn(|i| {
+                if widths[i] > 0.0 {
+                    lines[i]
+                } else {
+                    Line::Solid
+                }
+            }),
         }
     }
 }
@@ -2083,7 +2100,68 @@ impl<'a> Lay<'a> {
     fn kids(&self, node: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         self.push_kids(node, &mut out);
+        if let Some(l) = self.legend_of(node) {
+            out.retain(|&c| c != l);
+        }
         out
+    }
+
+    /// A `<legend>` que vai em cima da borda do `<fieldset>` `node`: a
+    /// primeira que não flutua nem sai do fluxo.
+    fn legend_of(&self, node: NodeId) -> Option<NodeId> {
+        if !self.doc.is_tag(node, "fieldset") {
+            return None;
+        }
+        self.doc.children(node).find(|&c| {
+            self.doc.is_tag(c, "legend")
+                && self.style(c).is_some_and(|s| {
+                    !matches!(s.display, Display::None | Display::Contents)
+                        && s.float == Float::None
+                        && !s.is_out_of_flow()
+                })
+        })
+    }
+
+    /// Diagrama a legenda com a border box em `y`, na largura do conteúdo.
+    /// Devolve a caixa dela e a altura com as margens.
+    fn legend(&mut self, l: NodeId, x: f32, y: f32, cb_w: f32) -> (Rect, f32) {
+        let Some(s) = self.style(l) else {
+            return (Rect::default(), 0.0);
+        };
+        let [mt, mr, mb, ml] = s.margin.map(|m| m.or_zero(cb_w));
+        let room = cb_w - ml - mr;
+        let width = |v: Len| self.width_of(l, s, v, cb_w, room);
+        let fit = Len::Fit(Fit::Content);
+        let mut w = width(if s.width.is_auto() { fit } else { s.width }).unwrap_or(0.0);
+        w = w.min(width(s.max_width).unwrap_or(f32::INFINITY));
+        w = w.max(width(s.min_width).unwrap_or(0.0));
+        // Margens automáticas, `align` e `justify-self` escolhem o lado.
+        let align = self.doc.element(l).and_then(|e| e.attr("align"));
+        let rtl = self.in_rtl(l);
+        let side = match (s.margin[LEFT].is_auto(), s.margin[RIGHT].is_auto()) {
+            (true, true) => 0.5,
+            (true, false) => 1.0,
+            (false, true) => 0.0,
+            _ => match (
+                align.map(str::to_ascii_lowercase).as_deref(),
+                s.justify_self,
+            ) {
+                (_, Some(Align::Center)) => 0.5,
+                (_, Some(Align::End)) => 1.0 - rtl as u8 as f32,
+                (Some("center"), None) => 0.5,
+                (Some("right"), None) => 1.0,
+                (Some("left"), None) => 0.0,
+                _ => rtl as u8 as f32,
+            },
+        };
+        let lx = x + ml + side * (room - w).max(0.0);
+        let force = Force {
+            w: Some(w),
+            rtl,
+            ..Force::default()
+        };
+        let h = self.block_ex(l, lx, y + mt, w, force);
+        (Rect::new(lx, y + mt, w, h), mt + h + mb)
     }
 
     fn push_kids(&self, node: NodeId, out: &mut Vec<NodeId>) {
@@ -2247,7 +2325,7 @@ impl<'a> Lay<'a> {
         // Controles de formulário em bloco (ou itens flex/grid): largura e
         // altura intrínsecas como no inline, e o desenho nativo dentro.
         let control = match self.doc.element(node) {
-            Some(e) if matches!(&*e.tag, "input" | "textarea" | "select") => {
+            Some(e) if control::is_control(e) => {
                 control::control_info(self.doc, self.m, node, e, s)
             }
             _ => None,
@@ -2318,22 +2396,27 @@ impl<'a> Lay<'a> {
             table_cols = cols;
         }
 
-        let bt = s.border_width[TOP];
-        let bb = s.border_width[BOTTOM];
-        let pt = s.padding[TOP].or_zero(cb_w);
-        let pb = s.padding[BOTTOM].or_zero(cb_w);
-        let vbp = bt + pt + pb + bb;
         // Medidas que sobram ou faltam: em `rtl` quem cede é a margem esquerda.
         let bx = if force.rtl && (hz.ml_auto || !hz.mr_auto) {
             x + cb_w - hz.mr - hz.bp() - hz.w
         } else {
             x + hz.ml
         };
+        let cx = bx + hz.bl + hz.pl;
+        let legend = self.legend_of(node).map(|l| self.legend(l, cx, y, hz.w));
+        // A legenda ocupa o lugar da borda de cima; `extra` é o que passa.
+        let line = s.border_width[TOP];
+        let bt = legend.map_or(line, |(_, h)| line.max(h));
+        let extra = bt - line;
+        let bb = s.border_width[BOTTOM];
+        let pt = s.padding[TOP].or_zero(cb_w);
+        let pb = s.padding[BOTTOM].or_zero(cb_w);
+        let vbp = bt + pt + pb + bb;
         let to_content_h = |h: f32| {
             if s.border_box {
                 (h - vbp).max(0.0)
             } else {
-                h.max(0.0)
+                (h - extra).max(0.0)
             }
         };
         let height = |l: Len| match l {
@@ -2363,7 +2446,6 @@ impl<'a> Lay<'a> {
         };
         self.cb_h = hd.def;
 
-        let cx = bx + hz.bl + hz.pl;
         let cy = y + bt + pt;
         if s.display == Display::ListItem {
             self.marker(node, s, cx, cy, hz.w);
@@ -2416,7 +2498,7 @@ impl<'a> Lay<'a> {
         } else {
             // Raiz de BFC: flutuantes de fora não entram, os de dentro não
             // saem e a altura automática os contém.
-            let bfc = s.is_bfc_root()
+            let bfc = self.is_bfc(node, s)
                 || table
                 || force.w.is_some()
                 || columns_of(s).is_some()
@@ -2478,6 +2560,15 @@ impl<'a> Lay<'a> {
         let content_h = raw_ch + pt + pb;
         if s.ext.is_some() && intrinsic::size_contained(s, 2) {
             ch = 0.0;
+        }
+        if hd.def.is_none() {
+            let list = self
+                .doc
+                .element(node)
+                .filter(|e| rush_style::fields::is_list_box(e));
+            if let Some(e) = list {
+                ch = control::list_height(self.doc, self.st, self.m, node, e, s);
+            }
         }
         ch = hd.clamp(hd.def.unwrap_or(ch));
         if s.display.is_flex() || s.display.is_grid() {
@@ -2595,7 +2686,10 @@ impl<'a> Lay<'a> {
             }
         }
         if !is_canvas {
-            let mut bg = self.box_items(s, rect, box_key);
+            let mut bg = match legend {
+                Some((l, _)) => self.fieldset_items(s, rect, l, box_key),
+                None => self.box_items(s, rect, box_key),
+            };
             if s.bg_clip_text() && s.visible {
                 // Glifos do conteúdo (na camada do elemento) como máscara.
                 let own = self.layer;
@@ -3116,12 +3210,53 @@ impl<'a> Lay<'a> {
             }
         } else if s.has_border() {
             add_tagged(
-                border_item(rect, radii, native_edge(s), s.border_colors()),
+                border_item(
+                    rect,
+                    radii,
+                    native_edge(s),
+                    s.border_colors(),
+                    s.border_style,
+                ),
                 tag_of(s, TagProp::Border),
             );
         }
         if let Some(d) = outline_item(s, rect, radii) {
             add_tagged(d, None);
+        }
+        out
+    }
+
+    /// Fundo e borda de um `<fieldset>` com a legenda em `l`: começam no meio
+    /// dela, e a borda abre espaço para ela.
+    fn fieldset_items(&self, s: &ComputedStyle, rect: Rect, l: Rect, key: Key) -> Vec<It> {
+        let line = s.border_width[TOP];
+        let drop = (l.y - rect.y + (l.h - line) / 2.0).max(0.0).min(rect.h);
+        let rect = Rect::new(rect.x, rect.y + drop, rect.w, rect.h - drop);
+        let mut out = Vec::new();
+        for it in self.box_items(s, rect, key) {
+            if !matches!(
+                it.d,
+                DisplayItem::Border { .. } | DisplayItem::RoundBorder { .. }
+            ) {
+                out.push(it);
+                continue;
+            }
+            // Tudo menos o retângulo da legenda.
+            let far = 1e7;
+            let bands = [
+                Rect::new(-far, -far, l.x + far, 2.0 * far),
+                Rect::new(l.right(), -far, far, 2.0 * far),
+                Rect::new(l.x, -far, l.w, l.y + far),
+                Rect::new(l.x, l.bottom(), l.w, far),
+            ];
+            for b in bands {
+                if !b.intersect(&it.d.bounds()).is_empty() {
+                    out.push(It {
+                        clip: Some(b),
+                        ..it.clone()
+                    });
+                }
+            }
         }
         out
     }
@@ -3495,17 +3630,22 @@ impl<'a> Lay<'a> {
         }
     }
 
+    /// Raiz de contexto de formatação: pelo estilo ou por ser `<fieldset>`.
+    fn is_bfc(&self, node: NodeId, s: &ComputedStyle) -> bool {
+        s.is_bfc_root() || self.doc.is_tag(node, "fieldset")
+    }
+
     /// A margem de cima do primeiro filho atravessa a borda de `node`?
     fn collapses_top(&self, node: NodeId, s: &ComputedStyle) -> bool {
         matches!(s.display, Display::Block | Display::ListItem)
             && s.border_width[TOP] == 0.0
             && s.padding[TOP].or_zero(1.0) == 0.0
-            && !s.is_bfc_root()
+            && !self.is_bfc(node, s)
             && columns_of(s).is_none()
             && !self.is_replaced(node)
             && !matches!(
                 self.doc.tag(node),
-                Some("html" | "input" | "textarea" | "select")
+                Some("html" | "input" | "textarea" | "select" | "progress" | "meter")
             )
     }
 
@@ -3621,7 +3761,8 @@ impl<'a> Lay<'a> {
         if let Some(c) = self.clearance(cs.clear) {
             top = top.max(c);
         }
-        let h = if (cs.is_bfc_root() || self.is_replaced(child)) && !self.floats.is_empty() {
+        let own = self.is_bfc(child, cs);
+        let h = if (own || self.is_replaced(child)) && !self.floats.is_empty() {
             // Raiz de BFC não se sobrepõe a flutuantes: fica ao lado.
             let (t, bx, bw) = self.beside_floats(child, cs, top, x, w);
             top = t;
@@ -3630,7 +3771,7 @@ impl<'a> Lay<'a> {
             self.block(child, x, top, w)
         };
         let out = self.out;
-        if h == 0.0 && out.base.is_none() && !cs.is_bfc_root() {
+        if h == 0.0 && out.base.is_none() && !own {
             // Bloco vazio: as margens dele se fundem com as vizinhas.
             *pending = collapse(collapse(*pending, mt), collapse(out.margin, mb));
             return;

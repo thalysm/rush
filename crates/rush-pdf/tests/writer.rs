@@ -85,6 +85,7 @@ fn sample() -> Vec<DisplayItem> {
             color: Color::rgba(0, 120, 255, 200),
         },
         DisplayItem::Border {
+            lines: [rush_gfx::Line::Solid; 4],
             rect: Rect::new(260.0, 120.0, 200.0, 80.0),
             widths: [2.0, 4.0, 6.0, 8.0],
             colors: [

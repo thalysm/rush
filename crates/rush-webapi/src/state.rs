@@ -583,6 +583,7 @@ pub(crate) struct State {
     pub parser_queue: VecDeque<usize>,
     pub defer_queue: VecDeque<usize>,
     pub current_script: Option<NodeId>,
+    pub(crate) writes: crate::write::Writes,
     pub ready_state: ReadyState,
     pub dcl_fired: bool,
     pub load_fired: bool,
@@ -699,6 +700,7 @@ pub(crate) struct State {
     pub(crate) defaults: HashMap<NodeId, Option<String>>,
     /// Seletor pedido à janela.
     pub(crate) picker_ask: Option<crate::fields::PickerAsk>,
+    pub(crate) select: crate::select::SelectState,
     /// Campos de login e de endereço.
     pub(crate) autofill: crate::autofill::Track,
     /// Texto provisório do IME.
@@ -855,6 +857,7 @@ impl State {
             parser_queue: VecDeque::new(),
             defer_queue: VecDeque::new(),
             current_script: None,
+            writes: Default::default(),
             ready_state: ReadyState::Loading,
             dcl_fired: false,
             load_fired: false,
@@ -920,6 +923,7 @@ impl State {
             date_part: 0,
             defaults: HashMap::new(),
             picker_ask: None,
+            select: Default::default(),
             composing: None,
             dirty_value: None,
             autofill: Default::default(),
@@ -1007,7 +1011,7 @@ impl State {
         let Some(el) = self.doc.element(node) else {
             return;
         };
-        if &*el.tag != "input" || el.attr("disabled").is_some() {
+        if &*el.tag != "input" || rush_style::fields::disabled(&self.doc, node) {
             return;
         }
         let ty = el.attr("type").unwrap_or("text").to_ascii_lowercase();

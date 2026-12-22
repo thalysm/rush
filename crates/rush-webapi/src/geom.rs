@@ -900,7 +900,7 @@ fn inner_size(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
 }
 
 fn border(st: &rush_style::ComputedStyle, i: usize) -> f32 {
-    if st.border_style[i] {
+    if st.border_style[i].on() {
         st.border_width[i]
     } else {
         0.0
@@ -1083,6 +1083,21 @@ fn align(mode: &str, at: f32, len: f32, view: (f32, f32)) -> f32 {
     }
 }
 
+/// Rola a caixa `outer` só o que falta para `item` aparecer inteiro.
+pub(crate) fn reveal(s: &mut State, outer: NodeId, item: NodeId) {
+    let Some(sc) = s.box_scrolls.get(&outer).copied() else {
+        return;
+    };
+    let (Some(view), Some(b)) = (rect_in_sync(s, outer), rect_in_sync(s, item)) else {
+        return;
+    };
+    let from = scroll_pos(s, outer);
+    let dy = align("nearest", b.y, b.h, (view.y, sc.size[1]));
+    if dy != 0.0 {
+        scroll_node(s, outer, [from[0], from[1] + dy]);
+    }
+}
+
 fn scroll_into_view(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let a0 = arg(args, 0);
@@ -1222,7 +1237,7 @@ fn border_side(rt: &mut Runtime, this: Value, i: usize) -> R {
     let w = with(|s| {
         crate::computed::ensure_styles(s);
         let st = s.styles()?.get(id)?;
-        (st.border_style[i] && st.display != rush_style::Display::Inline)
+        (st.border_style[i].on() && st.display != rush_style::Display::Inline)
             .then(|| st.border_width[i].round())
     });
     Ok(Value::Number(w.unwrap_or(0.0) as f64))

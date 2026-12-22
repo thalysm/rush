@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rush_gfx::{feature, Color, FontFeatures, FontSpec};
+use rush_gfx::{feature, Color, FontFeatures, FontSpec, Line};
 pub use rush_gfx::{Affine, Blend, Filter, Mat4, Radii, Shadow};
 
 /// Propriedades de recursos de fonte (todas herdadas). Cada propriedade
@@ -671,7 +671,7 @@ pub struct ComputedStyle {
     pub margin: [Len; 4],
     pub padding: [Len; 4],
     pub border_width: [f32; 4],
-    pub border_style: [bool; 4],
+    pub border_style: [Line; 4],
     pub border_color: [Option<Color>; 4],
     /// Borda de controle da folha do navegador, que a página não mudou: vale
     /// 2px na conta e é desenhada como uma linha de 1px.
@@ -822,7 +822,7 @@ impl ComputedStyle {
             margin: [Len::Px(0.0); 4],
             padding: [Len::Px(0.0); 4],
             border_width: [3.0; 4],
-            border_style: [false; 4],
+            border_style: [Line::None; 4],
             native_border: false,
             border_color: [None; 4],
             radius: [(Len::Px(0.0), Len::Px(0.0)); 4],
@@ -1105,7 +1105,7 @@ impl ComputedStyle {
     /// Ajustes finais após aplicar todas as declarações.
     pub(crate) fn finalize(&mut self) {
         for i in 0..4 {
-            if !self.border_style[i] {
+            if !self.border_style[i].on() {
                 self.border_width[i] = 0.0;
             }
         }

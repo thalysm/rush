@@ -45,6 +45,7 @@ mod platform;
 mod ranges;
 mod resolved;
 mod scripts;
+mod select;
 mod sheets;
 mod state;
 mod style_decl;
@@ -55,6 +56,7 @@ mod webgl;
 mod window;
 mod worker;
 mod wrap;
+mod write;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -1280,6 +1282,8 @@ impl WebRuntime {
                     } else if is_media_track_hit(target, x, y) {
                         with(|s| s.active_media_scrub = Some(target));
                         scrub_media_from_x(target, x);
+                    } else if let Some(sel) = with(|s| select::enabled_at(s, target)) {
+                        select::press(rt, sel, target, mods);
                     } else if with(|s| dom::is_editable_or_select(&s.doc, ft)) {
                         let double = with(|s| {
                             s.last_click.as_ref().is_some_and(|(t, lx, ly, ln)| {
@@ -1310,6 +1314,13 @@ impl WebRuntime {
         mods: Modifiers,
     ) -> bool {
         self.st_mut().drag_field = None;
+        if self.st().select.pressing() {
+            self.inside(page, |rt| {
+                select::release(rt);
+                checkpoint(rt);
+                scripts::pump(rt);
+            });
+        }
         let was_range = self.st_mut().active_range.take();
         if let Some(range_id) = was_range {
             self.inside(page, |rt| {
@@ -1377,9 +1388,6 @@ impl WebRuntime {
                 && was_media_scrub.is_none()
                 && !handle_media_control_click(target, x, y)
             {
-                if let Some(sel) = clicked_select(target) {
-                    cycle_select(rt, sel, 1);
-                }
                 fields::clicked(target, (x, y));
             }
             if b == 0 {
@@ -1581,7 +1589,7 @@ impl WebRuntime {
             "input" => dom::is_text_input_type(el.attr("type").unwrap_or("text")),
             _ => false,
         };
-        if !is_text || el.attr("disabled").is_some() {
+        if !is_text || rush_style::fields::disabled(&page.doc, f) {
             return None;
         }
         let pos = s.carets.get(&f).map_or_else(
@@ -1898,6 +1906,7 @@ impl WebRuntime {
             let fakepath = format!("C:\\fakepath\\{first_name}");
             with(|s| {
                 s.doc.set_attr(node, "value", &fakepath);
+                rush_style::fields::set_files(node, files.len());
                 s.input_files.insert(node, files);
                 s.files_seq += 1;
             });
@@ -2800,55 +2809,6 @@ fn update_range_from_x(rt: &mut Runtime, id: NodeId, x: f32, fire_change: bool) 
     }
 }
 
-/// O `<select>` habilitado sob o clique, se houver.
-fn clicked_select(target: NodeId) -> Option<NodeId> {
-    with(|s| {
-        let mut cur = Some(target);
-        while let Some(c) = cur {
-            if s.doc.is_tag(c, "select") {
-                let on = s.doc.element(c)?.attr("disabled").is_none();
-                return on.then_some(c);
-            }
-            cur = s.doc.parent(c);
-        }
-        None
-    })
-}
-
-fn cycle_select(rt: &mut Runtime, select_id: NodeId, delta: isize) {
-    let next_opt = with(|s| {
-        let opts: Vec<NodeId> = s
-            .doc
-            .descendants(select_id)
-            .filter(|&d| s.doc.is_tag(d, "option"))
-            .collect();
-        if opts.is_empty() {
-            return None;
-        }
-        let cur = opts
-            .iter()
-            .position(|&o| {
-                s.doc
-                    .element(o)
-                    .is_some_and(|e| e.attr("selected").is_some())
-            })
-            .unwrap_or(0);
-        let next = (cur as isize + delta).rem_euclid(opts.len() as isize) as usize;
-        Some((opts, next))
-    });
-    if let Some((opts, next)) = next_opt {
-        for (i, o) in opts.into_iter().enumerate() {
-            if i == next {
-                dom::set_attr(rt, o, "selected", "");
-            } else {
-                dom::remove_attr(rt, o, "selected");
-            }
-        }
-        dom::fire(rt, Target::Node(select_id), "input", true);
-        dom::fire(rt, Target::Node(select_id), "change", true);
-    }
-}
-
 fn cycle_tab_focus(rt: &mut Runtime, reverse: bool) {
     cycle_tab_focus_from(rt, reverse, TabFrom::Key);
 }
@@ -2950,7 +2910,7 @@ fn handle_default_key(
 
     let info = with(|s| {
         let e = s.doc.element(target)?;
-        if e.attr("disabled").is_some() {
+        if rush_style::fields::disabled(&s.doc, target) {
             return None;
         }
         let ro = e.attr("readonly").is_some();
@@ -3031,17 +2991,7 @@ fn handle_default_key(
     }
 
     if tag == "select" {
-        match key {
-            "ArrowDown" | "ArrowRight" => {
-                cycle_select(rt, target, 1);
-                return true;
-            }
-            "ArrowUp" | "ArrowLeft" => {
-                cycle_select(rt, target, -1);
-                return true;
-            }
-            _ => return false,
-        }
+        return select::key(rt, target, key, mods);
     }
 
     if matches!(tag.as_str(), "button" | "summary")
@@ -3197,7 +3147,7 @@ fn insert_text_into(rt: &mut Runtime, target: NodeId, text: &str) {
     }
     let next = with(|s| {
         let e = s.doc.element(target)?;
-        if e.attr("disabled").is_some() || e.attr("readonly").is_some() {
+        if e.attr("readonly").is_some() {
             return None;
         }
         if !dom::is_editable_or_select(&s.doc, target) || s.doc.is_tag(target, "select") {

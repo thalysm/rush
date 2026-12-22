@@ -687,7 +687,7 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
 }
 
 /// Troca o texto de um nó de texto/comentário com registro.
-fn set_data(s: &mut State, id: NodeId, text: &str) {
+pub(crate) fn set_data(s: &mut State, id: NodeId, text: &str) {
     let Some(old) = char_data(s, id) else { return };
     let (a, b) = (old.encode_utf16().count(), text.encode_utf16().count());
     crate::ranges::data_changed(s, id, 0, a as u32, b as u32);
@@ -1893,9 +1893,10 @@ pub(crate) fn is_editable_or_select(doc: &rush_dom::Document, id: NodeId) -> boo
         return false;
     };
     match &*e.tag {
-        "textarea" | "select" => e.attr("disabled").is_none(),
+        "textarea" | "select" => !rush_style::fields::disabled(doc, id),
         "input" => {
-            e.attr("disabled").is_none() && is_text_input_type(e.attr("type").unwrap_or("text"))
+            is_text_input_type(e.attr("type").unwrap_or("text"))
+                && !rush_style::fields::disabled(doc, id)
         }
         _ => is_contenteditable(doc, id),
     }
@@ -1905,7 +1906,7 @@ pub(crate) fn is_focusable(doc: &rush_dom::Document, id: NodeId) -> bool {
     let Some(e) = doc.element(id) else {
         return false;
     };
-    if e.attr("disabled").is_some() {
+    if rush_style::fields::disabled(doc, id) {
         return false;
     }
     if let Some(ti) = e.attr("tabindex") {
@@ -1913,19 +1914,33 @@ pub(crate) fn is_focusable(doc: &rush_dom::Document, id: NodeId) -> bool {
             return true;
         }
     }
+    takes_focus(doc, id)
+}
+
+/// Recebe foco mesmo sem `tabindex`.
+fn takes_focus(doc: &rush_dom::Document, id: NodeId) -> bool {
+    let Some(e) = doc.element(id) else {
+        return false;
+    };
     match &*e.tag {
-        "a" => e.attr("href").is_some(),
-        "button" | "select" | "textarea" => true,
+        "a" | "area" => e.attr("href").is_some() || e.attr("xlink:href").is_some(),
+        "button" | "select" | "textarea" | "iframe" => true,
+        "audio" | "video" => e.attr("controls").is_some(),
         "input" => !e
             .attr("type")
             .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        // Só a primeira abre e fecha o `<details>`.
+        "summary" => doc.parent(id).is_some_and(|p| {
+            doc.is_tag(p, "details")
+                && doc.children(p).find(|&c| doc.is_tag(c, "summary")) == Some(id)
+        }),
         _ => is_contenteditable(doc, id),
     }
 }
 
 pub(crate) fn is_tabbable(doc: &rush_dom::Document, id: NodeId) -> Option<i32> {
     let e = doc.element(id)?;
-    if e.attr("disabled").is_some() {
+    if rush_style::fields::disabled(doc, id) {
         return None;
     }
     if let Some(ti) = e.attr("tabindex") {
@@ -1933,15 +1948,7 @@ pub(crate) fn is_tabbable(doc: &rush_dom::Document, id: NodeId) -> Option<i32> {
             return if v < 0 { None } else { Some(v) };
         }
     }
-    let ok = match &*e.tag {
-        "a" => e.attr("href").is_some(),
-        "button" | "select" | "textarea" => true,
-        "input" => !e
-            .attr("type")
-            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
-        _ => is_contenteditable(doc, id),
-    };
-    ok.then_some(0)
+    takes_focus(doc, id).then_some(0)
 }
 
 pub(crate) fn editable_text(s: &State, id: NodeId) -> String {
@@ -1987,7 +1994,7 @@ pub(crate) fn sync_caret(s: &mut State) {
             "input" => is_text_input_type(e.attr("type").unwrap_or("text")),
             _ => false,
         };
-        if !is_text || e.attr("disabled").is_some() {
+        if !is_text || rush_style::fields::disabled(&s.doc, f) {
             return None;
         }
         let (anchor, pos) = s.carets.get(&f).copied().unwrap_or_else(|| {
@@ -2058,9 +2065,36 @@ pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: 
     }
 }
 
+/// Quem recebe o foco de `el.focus()`: o próprio, se pode e aparece na
+/// página, ou o primeiro que pode dentro de um componente que o repassa.
+fn focus_target(s: &mut State, id: NodeId) -> Option<NodeId> {
+    if !s.doc.is_connected(id) {
+        return None;
+    }
+    let can = |s: &State, n: NodeId| is_focusable(&s.doc, n) || s.doc.is_tag(n, "dialog");
+    let to = if can(s, id) {
+        id
+    } else {
+        let root = s.doc.shadow_root(id)?;
+        if !s.doc.shadow_init(id).delegates_focus {
+            return None;
+        }
+        let all: Vec<NodeId> = s.doc.descendants(root).collect();
+        all.into_iter().find(|&n| can(s, n))?
+    };
+    crate::computed::ensure_styles(s);
+    let hidden = s.styles().is_some_and(|st| {
+        st.get(to).is_some_and(|c| !c.visible)
+            || std::iter::successors(Some(to), |&n| s.doc.parent(n))
+                .filter_map(|n| st.get(n))
+                .any(|c| c.display == rush_style::Display::None)
+    });
+    (!hidden).then_some(to)
+}
+
 fn focus(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    if with(|s| s.doc.is_connected(id)) {
+    if let Some(id) = with(|s| focus_target(s, id)) {
         set_focus_node(rt, Some(id), false);
     }
     Ok(Value::Undefined)
@@ -2578,8 +2612,6 @@ fn has_focus(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(Value::Bool(true))
 }
 
-/// `document.write`: durante o carregamento, acrescenta o HTML ao fim do
-/// `<body>` (aproximação: o parser não é incremental).
 /// `N.fillDocument(doc, html)`: troca toda a árvore de um documento.
 pub(crate) fn fill_document(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let d = nodes::this_doc(rt, arg(args, 0));
@@ -2591,25 +2623,6 @@ pub(crate) fn fill_document(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         }
         with(|s| nodes::fill_html(s, d, &html));
     }
-    Ok(Value::Undefined)
-}
-
-fn doc_write(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let mut html = String::new();
-    for &a in args {
-        html.push_str(&to_str(rt, a)?);
-    }
-    let target = with(|s| {
-        s.current_script
-            .and_then(|c| s.doc.parent(c).map(|p| (p, s.doc.next_sibling(c))))
-            .or_else(|| s.doc.body().map(|b| (b, None)))
-    });
-    if let Some((parent, before)) = target {
-        for n in nodes::parse_in(&html, parent, true) {
-            insert(rt, parent, n, before)?;
-        }
-    }
-    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -3197,22 +3210,24 @@ pub(crate) fn option_value(s: &State, id: NodeId) -> String {
 
 fn selected_index(s: &State, id: NodeId) -> i32 {
     let opts = options_of(s, id);
-    if let Some(i) = opts.iter().position(|&o| {
+    let marked = |&o: &NodeId| {
         s.doc
             .element(o)
             .is_some_and(|e| e.attr("selected").is_some())
-    }) {
-        return i as i32;
-    }
-    let multiple = s
-        .doc
-        .element(id)
-        .is_some_and(|e| e.attr("multiple").is_some());
-    if opts.is_empty() || multiple {
-        -1
+    };
+    let e = s.doc.element(id);
+    // Fora do `multiple`, vale a última marcada; sem nenhuma, só o menu
+    // mostra a primeira que se pode escolher.
+    let found = if e.is_some_and(|e| e.attr("multiple").is_some()) {
+        opts.iter().position(marked)
     } else {
-        0
-    }
+        opts.iter().rposition(marked).or_else(|| {
+            let menu = !e.is_some_and(rush_style::fields::is_list_box);
+            let free = |&o: &NodeId| !rush_style::fields::disabled(&s.doc, o);
+            menu.then(|| opts.iter().position(free)).flatten()
+        })
+    };
+    found.map_or(-1, |i| i as i32)
 }
 
 fn get_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -3354,6 +3369,7 @@ pub(crate) fn set_input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         }
         None => remove_attr(rt, id, "value"),
     }
+    rush_style::fields::set_files(id, files.len());
     with(|s| {
         s.files_seq += 1;
         if files.is_empty() {
@@ -3654,7 +3670,7 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
             let Some(el) = s.doc.element(d) else {
                 continue;
             };
-            if el.attr("disabled").is_some() {
+            if rush_style::fields::disabled(&s.doc, d) {
                 continue;
             }
             let Some(name) = el.attr("name").filter(|n| !n.is_empty()) else {
@@ -4567,8 +4583,8 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     method(rt, document, "importNode", import_node, 1);
     method(rt, document, "adoptNode", adopt_node, 1);
     method(rt, document, "hasFocus", has_focus, 0);
-    method(rt, document, "write", doc_write, 1);
-    method(rt, document, "writeln", doc_write, 1);
+    method(rt, document, "write", crate::write::doc_write, 1);
+    method(rt, document, "writeln", crate::write::doc_write, 1);
     method(rt, document, "open", noop, 0);
     method(rt, document, "close", noop, 0);
     method(rt, document, "execCommand", ret_false, 1);

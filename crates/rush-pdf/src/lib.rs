@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use rush_gfx::line::{self, Line};
 use rush_gfx::{
     Affine, Blend, ClipShape, Color, DisplayItem, Filter, FontSpec, GlyphRuns, GlyphSource,
     Gradient, GradientKind, Image, Layer, Radii, Rect, Shadow,
@@ -433,7 +434,18 @@ impl<'a, 'e> Ctx<'a, 'e> {
                 widths,
                 colors,
                 radii,
-            } => self.border(*rect, *widths, *colors, radii),
+                lines,
+            } => {
+                let (a, b) = line::rings(*rect, radii, *widths, *colors, *lines);
+                for k in std::iter::once(a).chain(b) {
+                    self.border(k.rect, k.widths, k.colors, &k.radii);
+                }
+                for i in 0..4 {
+                    if lines[i].broken() && widths[i] > 0.0 && colors[i].a > 0 {
+                        self.dashes(*rect, radii, *widths, i, colors[i], lines[i]);
+                    }
+                }
+            }
             DisplayItem::RoundBorder {
                 rect,
                 radii,
@@ -470,6 +482,71 @@ impl<'a, 'e> Ctx<'a, 'e> {
             DisplayItem::Frame { .. } => {}
             DisplayItem::Clip(_) | DisplayItem::PushLayer(_) | DisplayItem::PopLayer => {}
         }
+    }
+
+    /// Lado tracejado ou pontilhado: o meio da borda riscado com o padrão de
+    /// traços do PDF, recortado à cunha do lado se há cantos.
+    fn dashes(&mut self, r: Rect, radii: &Radii, w: [f32; 4], side: usize, c: Color, kind: Line) {
+        let half = w.map(|v| v / 2.0);
+        let mid = Rect::new(
+            r.x + half[3],
+            r.y + half[0],
+            (r.w - half[1] - half[3]).max(0.0),
+            (r.h - half[0] - half[2]).max(0.0),
+        );
+        let round = !radii.is_zero();
+        let k = radii.fit(r.w, r.h).shrink(half);
+        let len = if round {
+            let bend: f32 = (0..4)
+                .map(|i| {
+                    let (x, y) = (k.x[i], k.y[i]);
+                    std::f32::consts::FRAC_PI_2 * ((x * x + y * y) / 2.0).sqrt() - x - y
+                })
+                .sum();
+            2.0 * (mid.w + mid.h) + bend
+        } else if side % 2 == 0 {
+            r.w
+        } else {
+            r.h
+        };
+        let t = w[side];
+        let (on, step) = line::dash(len, t, kind, round);
+        self.op("q");
+        self.set_alpha(c.a as f32 / 255.0);
+        let _ = writeln!(self.out, "{} RG {} w", rgb(c), num(t));
+        if kind == Line::Dotted && t > 3.0 {
+            // Ponta redonda num traço sem comprimento: um ponto.
+            let shift = if round { 0.0 } else { -t / 2.0 };
+            let _ = writeln!(self.out, "1 J [0 {}] {} d", num(step), num(step + shift));
+        } else {
+            let _ = writeln!(self.out, "[{} {}] 0 d", num(on), num(step - on));
+        }
+        if round {
+            let (x1, y1) = (r.right(), r.bottom());
+            let deep = r.w.min(r.h) / 2.0;
+            let (ix, iy) = (r.x + deep, r.y + deep);
+            let (jx, jy) = (x1 - deep, y1 - deep);
+            let wedge = match side {
+                0 => [(r.x, r.y), (x1, r.y), (jx, iy), (ix, iy)],
+                1 => [(x1, r.y), (x1, y1), (jx, jy), (jx, iy)],
+                2 => [(x1, y1), (r.x, y1), (ix, jy), (jx, jy)],
+                _ => [(r.x, y1), (r.x, r.y), (ix, iy), (ix, jy)],
+            };
+            self.polygon_path(&wedge);
+            self.op("W n");
+            self.rrect_path(mid, &k);
+        } else {
+            let (a, b) = match side {
+                0 => ((r.x, mid.y), (r.right(), mid.y)),
+                1 => ((mid.right(), r.y), (mid.right(), r.bottom())),
+                2 => ((r.x, mid.bottom()), (r.right(), mid.bottom())),
+                _ => ((mid.x, r.y), (mid.x, r.bottom())),
+            };
+            let _ = writeln!(self.out, "{} {} m", num(a.0), num(a.1));
+            let _ = writeln!(self.out, "{} {} l", num(b.0), num(b.1));
+        }
+        self.op("S");
+        self.op("Q");
     }
 
     fn border(&mut self, r: Rect, w: [f32; 4], colors: [Color; 4], radii: &Radii) {

@@ -2243,3 +2243,62 @@ fn a_half_typed_date_shows_until_the_value_changes() {
     assert_eq!(shown("2026-12-22"), "22/12/2026");
     rush_style::fields::reset();
 }
+
+#[test]
+fn a_legend_sits_on_the_fieldset_border() {
+    let css = "body{margin:0} fieldset{margin:0;border:2px solid red;padding:5px 10px} \
+               legend{padding:0} #a{width:200px}";
+    let t = lay(
+        "<fieldset id=a><legend>ab</legend>cd</fieldset><p>z",
+        css,
+        400.0,
+    );
+    // A borda começa no meio da legenda e se abre onde ela está.
+    let clips: Vec<Rect> = t
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Border { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    let line = 16.0;
+    assert!(clips.len() >= 3, "{clips:?}");
+    assert_eq!(clips[0].y, (line - 2.0) / 2.0);
+    let y = |s: &str| texts(&t).into_iter().find(|x| x.2.contains(s)).unwrap().1;
+    // O conteúdo vem depois da legenda e do espaçamento.
+    assert_eq!(y("cd") - y("ab"), line + 5.0);
+    // Sem legenda que valha (flutuante), a borda é uma só.
+    let t = lay(
+        "<fieldset><legend style=float:left>ab</legend>cd</fieldset>",
+        css,
+        400.0,
+    );
+    let n = t.items.iter().filter(|i| {
+        matches!(
+            i,
+            DisplayItem::Border { .. } | DisplayItem::RoundBorder { .. }
+        )
+    });
+    assert_eq!(n.count(), 1);
+}
+
+#[test]
+fn line_styles_reach_the_painter() {
+    use rush_gfx::Line;
+    let t = lay(
+        "<p></p><b>x</b>",
+        "p{border:2px dashed red;border-left:0} b{display:block;outline:1px dotted red}",
+        300.0,
+    );
+    let lines: Vec<[Line; 4]> = t
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Border { lines, .. } => Some(*lines),
+            _ => None,
+        })
+        .collect();
+    let d = Line::Dashed;
+    assert_eq!(lines, [[d, d, d, Line::Solid], [Line::Dotted; 4]]);
+}

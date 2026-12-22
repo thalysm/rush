@@ -170,7 +170,7 @@
   eventClass('CommandEvent', Event, { command: '', source: null });
   // Botão com `popovertarget` ou `commandfor`. `true` se tratou o clique.
   function runCommand(btn) {
-    if (btn.disabled) return false;
+    if (N.isDisabled(btn)) return false;
     var to = btn.commandForElement;
     if (to && btn.command) {
       var cmd = btn.command;

@@ -957,7 +957,7 @@ impl<'a> Lay<'a> {
                 return;
             }
         }
-        let control = matches!(&*e.tag, "input" | "textarea" | "select");
+        let control = control::is_control(e);
         if control || self.is_replaced(node) || s.display != Display::Inline {
             if &*e.tag == "input" && control::control_info(self.doc, self.m, node, e, s).is_none() {
                 return;
@@ -1820,7 +1820,7 @@ impl<'a> Lay<'a> {
                 return;
             }
         }
-        let control = matches!(&*e.tag, "input" | "textarea" | "select");
+        let control = control::is_control(e);
         if control || replaced || s.display != Display::Inline {
             if &*e.tag == "input" && control::control_info(self.doc, self.m, node, e, s).is_none() {
                 return;

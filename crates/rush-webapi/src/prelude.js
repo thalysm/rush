@@ -1383,7 +1383,7 @@
     var out = [];
     Array.from(form.elements).forEach(function (el) {
       var name = el.name;
-      if (!name || el.disabled) return;
+      if (!name || N.isDisabled(el)) return;
       var t = (el.type || '').toLowerCase();
       if ((t === 'checkbox' || t === 'radio') && !el.checked) return;
       if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image') return;
@@ -2245,7 +2245,7 @@
   }
   function clickOn(target, make, byUser) {
     var el = activeAt(target);
-    if (el && el.disabled) return true;
+    if (el && N.isDisabled(el)) return true;
     var post = el && preActivate(el);
     var ok = dispatch(target, make());
     if (post) post(ok);
@@ -2305,7 +2305,7 @@
     dispatch(input, trusted(Event, 'input', { bubbles: true, composed: true }));
     dispatch(input, trusted(Event, 'change', { bubbles: true }));
   }
-  def(G.HTMLElement.prototype, 'click', function () { if (!this.disabled) clickOn(this, makeClick, false); });
+  def(G.HTMLElement.prototype, 'click', function () { if (!N.isDisabled(this)) clickOn(this, makeClick, false); });
   // Enter num campo de texto: clica no botão padrão do formulário ou, sem
   // botão, envia se for o único campo.
   function implicitSubmit(el) {
@@ -2313,7 +2313,7 @@
     if (!form) return;
     var all = Array.from(form.elements);
     var btn = all.filter(function (c) { return (c.localName === 'button' || c.localName === 'input') && (c.type === 'submit' || c.type === 'image'); })[0];
-    if (btn) { if (!btn.disabled) clickOn(btn, trustedClick, false); return; }
+    if (btn) { if (!N.isDisabled(btn)) clickOn(btn, trustedClick, false); return; }
     var texts = all.filter(function (c) { return c.localName === 'input' && /^(text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/.test(c.type); });
     if (texts.length < 2) submitForm(form, null);
   }

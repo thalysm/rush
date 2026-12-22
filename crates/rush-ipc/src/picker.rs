@@ -9,13 +9,31 @@ use crate::wire::{Dec, DecodeError, Enc, Result};
 /// Um valor de data, hora ou cor (e os limites dele) nunca passa disto.
 pub const MAX_PICKER_TEXT: usize = 256;
 
+/// Linhas do menu de um `<select>`.
+pub const MAX_PICKER_OPTIONS: usize = 8192;
+/// Texto de uma linha, em bytes.
+const MAX_LABEL: usize = 1024;
+
+/// Linha do menu de um `<select>`: opção ou nome de grupo.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PickerOption {
+    /// Nó da `<option>`; é o que volta na resposta.
+    pub id: u32,
+    pub label: String,
+    pub disabled: bool,
+    pub selected: bool,
+    pub group: bool,
+    /// Dentro de um grupo (vai recuada).
+    pub inside: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PickerAsk {
     /// Navegação (o `Commit`) do documento que pediu.
     pub nav: u64,
     pub node: u32,
     /// O `type` do campo: `date`, `time`, `datetime-local`, `month`, `week`
-    /// ou `color`.
+    /// ou `color`; ou `select`.
     pub kind: String,
     /// `x, y, largura, altura` do campo em px CSS da janela da página.
     pub rect: [f32; 4],
@@ -23,6 +41,8 @@ pub struct PickerAsk {
     pub min: String,
     pub max: String,
     pub step: String,
+    /// Só de um `select`.
+    pub options: Vec<PickerOption>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +63,14 @@ pub(crate) fn put_ask(e: &mut Enc, a: &PickerAsk) {
     for s in [&a.kind, &a.value, &a.min, &a.max, &a.step] {
         e.str(s);
     }
+    e.len(a.options.len());
+    for o in &a.options {
+        e.u32(o.id);
+        e.str(&o.label);
+        for b in [o.disabled, o.selected, o.group, o.inside] {
+            e.bool(b);
+        }
+    }
 }
 
 pub(crate) fn get_ask(d: &mut Dec) -> Result<PickerAsk> {
@@ -54,7 +82,15 @@ pub(crate) fn get_ask(d: &mut Dec) -> Result<PickerAsk> {
         d.f32_in(0.0, 1.0e6)?,
     ];
     let kind = d.str(16)?;
-    let known = ["date", "time", "datetime-local", "month", "week", "color"];
+    let known = [
+        "date",
+        "time",
+        "datetime-local",
+        "month",
+        "week",
+        "color",
+        "select",
+    ];
     if !known.contains(&&*kind) {
         return Err(DecodeError("seletor desconhecido"));
     }
@@ -67,6 +103,21 @@ pub(crate) fn get_ask(d: &mut Dec) -> Result<PickerAsk> {
         min: d.str(MAX_PICKER_TEXT)?,
         max: d.str(MAX_PICKER_TEXT)?,
         step: d.str(MAX_PICKER_TEXT)?,
+        options: {
+            let n = d.count(MAX_PICKER_OPTIONS, 12)?;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(PickerOption {
+                    id: d.u32()?,
+                    label: d.str(MAX_LABEL)?,
+                    disabled: d.bool()?,
+                    selected: d.bool()?,
+                    group: d.bool()?,
+                    inside: d.bool()?,
+                });
+            }
+            v
+        },
     })
 }
 
@@ -101,6 +152,12 @@ mod tests {
             min: String::new(),
             max: "2027-01-01".into(),
             step: "any".into(),
+            options: vec![PickerOption {
+                id: 9,
+                label: "Maçã".into(),
+                selected: true,
+                ..PickerOption::default()
+            }],
         }
     }
 
@@ -132,6 +189,9 @@ mod tests {
         assert!(bad(&|a| a.rect[0] = 2.0e6));
         assert!(bad(&|a| a.rect[3] = -1.0));
         assert!(bad(&|a| a.min = "9".repeat(MAX_PICKER_TEXT + 1)));
+        assert!(bad(
+            &|a| a.options = vec![PickerOption::default(); MAX_PICKER_OPTIONS + 1]
+        ));
         assert!(!bad(&|_| ()));
     }
 }

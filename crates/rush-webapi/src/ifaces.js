@@ -523,6 +523,15 @@
       if (t === 'file') N.pickFile(this); else N.openPicker(this);
     }
   });
+  methods(G.HTMLSelectElement.prototype, {
+    showPicker: function () {
+      var fail = "Failed to execute 'showPicker' on 'HTMLSelectElement': ";
+      if (disabledBy(this)) throw new DOMException(fail + 'This element is immutable.', 'InvalidStateError');
+      if (G.top !== G && foreignTop()) throw new DOMException(fail + 'This control is in a cross-origin iframe.', 'SecurityError');
+      if (!hasActivation()) throw new DOMException(fail + 'A user gesture is required.', 'NotAllowedError');
+      N.openPicker(this);
+    }
+  });
   function foreignTop() { try { return !G.top.document; } catch (e) { return true; } }
   // Setas de um número, do teclado ou do mouse.
   function stepField(el, dir) {
@@ -540,15 +549,7 @@
 
   var EMAIL = /^[a-zA-Z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
   var TEXTUAL = { text: 1, search: 1, url: 1, tel: 1, email: 1, password: 1 };
-  function disabledBy(el) {
-    if (el.hasAttribute('disabled')) return true;
-    for (var f = el.parentElement; f; f = f.parentElement) {
-      if (f.localName !== 'fieldset' || !f.hasAttribute('disabled')) continue;
-      var lg = f.querySelector('legend');
-      if (!lg || lg.parentElement !== f || !lg.contains(el)) return true;
-    }
-    return false;
-  }
+  function disabledBy(el) { return N.isDisabled(el); }
   function validatable(el) {
     var t = el.localName;
     if (t !== 'input' && t !== 'select' && t !== 'textarea' && t !== 'button') return false;

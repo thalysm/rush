@@ -1348,6 +1348,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("postMessageChild", post_message_child, 2),
         ("pickFile", crate::dom::pick_file, 1),
         ("openPicker", crate::fields::js_open_picker, 1),
+        ("isDisabled", crate::select::js_disabled, 1),
         ("fieldBadInput", crate::fields::js_bad_input, 1),
         ("fieldDefault", crate::fields::js_default, 1),
         ("setFieldDefault", crate::fields::js_set_default, 2),

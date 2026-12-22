@@ -2543,7 +2543,7 @@ fn normalize_patchable(s: &mut ComputedStyle) {
 /// `n` está dentro de um `<svg>` (sem contar o próprio `<svg>`)?
 /// Alguma borda visível (largura e estilo)?
 fn has_border(s: &ComputedStyle) -> bool {
-    (0..4).any(|i| s.border_width[i] > 0.0 && s.border_style[i])
+    (0..4).any(|i| s.border_width[i] > 0.0 && s.border_style[i].on())
 }
 
 /// O layout lê este atributo direto do elemento (não pelo estilo)?

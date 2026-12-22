@@ -700,7 +700,8 @@ fn settle(v: &mut Vec<Classified>) {
 
 fn fillable(s: &State, id: NodeId) -> bool {
     s.doc.element(id).is_some_and(|e| {
-        e.attr("disabled").is_none() && (e.attr("readonly").is_none() || &*e.tag == "select")
+        !rush_style::fields::disabled(&s.doc, id)
+            && (e.attr("readonly").is_none() || &*e.tag == "select")
     })
 }
 

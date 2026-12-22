@@ -143,6 +143,12 @@ pub enum PseudoElement {
     SpinButton,
     /// `::-webkit-calendar-picker-indicator`: o ícone dos campos de data.
     PickerIndicator,
+    /// `::-webkit-progress-bar` e `::-webkit-progress-value`.
+    ProgressBar,
+    ProgressValue,
+    /// `::-webkit-meter-bar` e `::-webkit-meter-optimum-value`.
+    MeterBar,
+    MeterValue,
     /// `::slotted(x)`: os nós que o `<slot>` recebeu e casam
     /// [`Compound::slotted`].
     Slotted,
@@ -169,6 +175,10 @@ impl PseudoElement {
             "-webkit-scrollbar" => PseudoElement::Scrollbar,
             "-webkit-inner-spin-button" => PseudoElement::SpinButton,
             "-webkit-calendar-picker-indicator" => PseudoElement::PickerIndicator,
+            "-webkit-progress-bar" => PseudoElement::ProgressBar,
+            "-webkit-progress-value" => PseudoElement::ProgressValue,
+            "-webkit-meter-bar" => PseudoElement::MeterBar,
+            "-webkit-meter-optimum-value" => PseudoElement::MeterValue,
             _ => PseudoElement::Other,
         }
     }
@@ -417,6 +427,10 @@ impl Compound {
                 PseudoElement::Scrollbar => "::-webkit-scrollbar",
                 PseudoElement::SpinButton => "::-webkit-inner-spin-button",
                 PseudoElement::PickerIndicator => "::-webkit-calendar-picker-indicator",
+                PseudoElement::ProgressBar => "::-webkit-progress-bar",
+                PseudoElement::ProgressValue => "::-webkit-progress-value",
+                PseudoElement::MeterBar => "::-webkit-meter-bar",
+                PseudoElement::MeterValue => "::-webkit-meter-optimum-value",
                 PseudoElement::Slotted => "::slotted",
                 PseudoElement::Other => "::-pseudo",
             });

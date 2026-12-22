@@ -170,7 +170,7 @@ fn edge_sum(st: &ComputedStyle, a: usize, b: usize, base: f32) -> f32 {
         return 0.0;
     }
     let one = |i: usize| {
-        let border = if st.border_style[i] {
+        let border = if st.border_style[i].on() {
             st.border_width[i]
         } else {
             0.0
@@ -213,7 +213,7 @@ fn used_inset(s: &State, id: NodeId, st: &ComputedStyle, i: usize) -> Option<Str
                 Some((a, p)) => {
                     let r = crate::geom::rect_in(s, a)?;
                     let bw = |k: usize| {
-                        if p.border_style[k] {
+                        if p.border_style[k].on() {
                             p.border_width[k]
                         } else {
                             0.0
@@ -252,7 +252,7 @@ fn content_width(s: &State, id: NodeId) -> Option<f32> {
 
 /// Borda e espaçamento em px de um lado.
 fn inner_edge(st: &ComputedStyle, i: usize) -> f32 {
-    let border = if st.border_style[i] {
+    let border = if st.border_style[i].on() {
         st.border_width[i]
     } else {
         0.0
@@ -487,7 +487,7 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
             } else if let Some(i) = side("padding-", "") {
                 len(st.padding[i], parent_w)
             } else if let Some(i) = side("border-", "-width") {
-                px(if st.border_style[i] {
+                px(if st.border_style[i].on() {
                     st.border_width[i]
                 } else {
                     0.0
@@ -641,7 +641,7 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
             == Some(x)
     }) {
         let v = resolved::longhand(s, t, name, &u);
-        return match (st.border_style[i], v.as_str()) {
+        return match (st.border_style[i].on(), v.as_str()) {
             (true, "none" | "hidden" | "") => "solid".into(),
             _ => v,
         };
@@ -751,7 +751,7 @@ pub(crate) fn content_box(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
             _ => 0.0,
         };
         let border = |i: usize| {
-            if st.border_style[i] {
+            if st.border_style[i].on() {
                 st.border_width[i]
             } else {
                 0.0

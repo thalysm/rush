@@ -507,3 +507,136 @@ fn forms_send_the_sanitized_value() {
     };
     assert_eq!(url, "https://site.test/ir?d=&c=%23000000&t=a%0D%0Ab");
 }
+
+const PLAIN: Modifiers = Modifiers {
+    shift: false,
+    ctrl: false,
+    alt: false,
+    meta: false,
+};
+
+const FRUIT: &str = "<select id=a><optgroup label=Frutas><option value=m>Maçã<option value=b>Banana\
+    <option value=u disabled>Uva</optgroup><optgroup label=Fora disabled><option value=x>Xis</optgroup>\
+    <option value=t>Batata</select>";
+
+#[test]
+fn a_select_opens_a_menu() {
+    let mut t = T::new(FRUIT);
+    t.click(10.0, 10.0);
+    let ask = t.web.take_picker().expect("o clique abre o menu");
+    assert_eq!(ask.kind, "select");
+    let rows: Vec<String> = ask
+        .options
+        .iter()
+        .map(|o| {
+            let mark = |on: bool, c: &'static str| if on { c } else { "" };
+            format!(
+                "{}{}{}{}{}",
+                mark(o.group, "#"),
+                mark(o.inside, ">"),
+                mark(o.disabled, "-"),
+                mark(o.selected, "*"),
+                o.label
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        ["#-Frutas", ">*Maçã", ">Banana", ">-Uva", "#-Fora", ">-Xis", "Batata"]
+    );
+    let banana = ask.options[2].id.to_string();
+    t.web.picker_value(&mut t.page, ask.node, &banana, true);
+    assert_eq!(t.log(), "input:b change:b");
+    // Escolher de novo a mesma não avisa; uma desabilitada não vale.
+    t.web.picker_value(&mut t.page, ask.node, &banana, true);
+    let grape = ask.options[3].id.to_string();
+    t.web.picker_value(&mut t.page, ask.node, &grape, true);
+    assert_eq!((t.log(), t.value()), (String::new(), "b".into()));
+    // A página que cuida do clique não tem menu.
+    t.js("a.addEventListener('mousedown', e => e.preventDefault())");
+    t.click(10.0, 10.0);
+    assert!(t.web.take_picker().is_none());
+}
+
+#[test]
+fn a_closed_select_answers_to_the_keyboard() {
+    let mut t = T::new(FRUIT);
+    t.js("a.focus()");
+    t.keys("ArrowUp");
+    assert_eq!(t.log(), "", "não dá a volta");
+    t.keys("ArrowDown ArrowDown");
+    assert_eq!(t.log(), "input:b change:b input:t change:t");
+    t.keys("Home End");
+    assert_eq!(t.log(), "input:m change:m input:t change:t");
+    // "ba" acha a Banana; "bat", a Batata. O espaço no meio da busca é letra.
+    t.kind("ba");
+    assert_eq!(t.value(), "b");
+    t.kind("t");
+    assert_eq!(t.value(), "t");
+    let alt = Modifiers { alt: true, ..PLAIN };
+    for (k, m) in [("F4", PLAIN), ("ArrowDown", alt)] {
+        t.key(k, m);
+        assert!(t.web.take_picker().is_some(), "{k}");
+    }
+}
+
+#[test]
+fn a_list_selects_with_mouse_and_keys() {
+    let mut t = T::new(
+        "<select id=a multiple size=5><option>1<option>2<option disabled>3<option>4<option>5</select>",
+    );
+    t.js("window.now = () => [...a.selectedOptions].map(o => o.text).join('')");
+    let at = |t: &mut T, n: usize| -> (f32, f32) {
+        let r = t.js(&format!(
+            "(r => r.x + 5 + ',' + (r.y + r.height / 2))(a.options[{n}].getBoundingClientRect())"
+        ));
+        let (x, y) = r.split_once(',').unwrap();
+        (x.parse().unwrap(), y.parse().unwrap())
+    };
+    let click = |t: &mut T, n: usize, m: Modifiers| {
+        let (x, y) = at(t, n);
+        t.web.click(&mut t.page, x, y, Button::Left, m);
+        t.layout();
+        t.js("now()")
+    };
+    assert_eq!(click(&mut t, 1, PLAIN), "2");
+    assert_eq!(t.log(), "input:2 change:2");
+    assert_eq!(click(&mut t, 4, CTRL), "25");
+    assert_eq!(click(&mut t, 1, CTRL), "5");
+    assert_eq!(click(&mut t, 0, PLAIN), "1");
+    assert_eq!(click(&mut t, 3, SHIFT), "124", "a desabilitada fica fora");
+    assert_eq!(click(&mut t, 2, PLAIN), "124");
+    assert!(t.web.take_picker().is_none(), "lista não tem menu");
+    t.log();
+    t.keys("End");
+    assert_eq!(t.js("now()"), "5");
+    t.key("ArrowUp", SHIFT);
+    assert_eq!(t.js("now()"), "45");
+    t.key("a", CTRL);
+    assert_eq!(t.js("now()"), "1245");
+    // Sem nada marcado, a lista não escolhe a primeira.
+    assert_eq!(
+        t.js("a.innerHTML = '<option>x'; a.multiple = false; a.size = 3; a.selectedIndex"),
+        "-1"
+    );
+}
+
+#[test]
+fn a_disabled_fieldset_turns_its_controls_off() {
+    let mut t = T::new(
+        "<form id=f><fieldset disabled><legend><input name=l value=1 id=l></legend>\
+         <input id=a name=a value=2><button id=b>x</button></fieldset></form>",
+    );
+    t.js("window.n = 0; b.onclick = () => n++; b.click()");
+    assert_eq!(t.js("n"), "0");
+    assert_eq!(t.js("a.focus(); document.activeElement.id"), "");
+    assert_eq!(t.js("l.focus(); document.activeElement.id"), "l");
+    assert_eq!(t.js("new URLSearchParams(new FormData(f)) + ''"), "l=1");
+    assert_eq!(
+        t.js("[a, l].map(e => e.matches(':disabled')) + ' ' + a.disabled"),
+        "true,false false"
+    );
+    t.js("document.querySelector('fieldset').disabled = false; a.focus()");
+    t.kind("9");
+    assert_eq!(t.log(), "input:29");
+}

@@ -27,6 +27,8 @@ pub struct PickerAsk {
     pub min: String,
     pub max: String,
     pub step: String,
+    /// As linhas do menu de um `<select>`.
+    pub options: Vec<rush_ipc::PickerOption>,
     /// Caixa do campo em px CSS da janela da página.
     pub rect: Rect,
 }
@@ -425,7 +427,7 @@ pub(crate) fn step_number(rt: &mut Runtime, id: NodeId, dir: i32) {
 fn locked(s: &State, id: NodeId) -> bool {
     s.doc.element(id).map_or(true, |e| {
         let read_only = e.attr("readonly").is_some() && input_type(s, id) != "color";
-        e.attr("disabled").is_some() || read_only
+        read_only || shown::disabled(&s.doc, id)
     })
 }
 
@@ -724,7 +726,7 @@ pub(crate) fn publish(s: &mut State) {
         !s.frames.inactive
             && s.doc
                 .element(*f)
-                .is_some_and(|e| shown::date_kind(e).is_some() && e.attr("disabled").is_none())
+                .is_some_and(|e| shown::date_kind(e).is_some() && !shown::disabled(&s.doc, *f))
     });
     shown::set_part(part.map(|f| (f, s.date_part)));
 }
@@ -736,10 +738,20 @@ pub(crate) fn ask_picker(s: &mut State, id: NodeId) {
     if locked(s, id) {
         return;
     }
-    let kind = input_type(s, id);
-    if Kind::of(&kind).is_none() && kind != "color" {
+    let menu = s.doc.is_tag(id, "select");
+    let kind = if menu {
+        "select".to_string()
+    } else {
+        input_type(s, id)
+    };
+    if Kind::of(&kind).is_none() && kind != "color" && !menu {
         return;
     }
+    let options = if menu {
+        crate::select::menu_of(s, id)
+    } else {
+        Vec::new()
+    };
     let b = crate::geom::rect_in_sync(s, id).unwrap_or_default();
     let shift = if b.fixed { (0.0, 0.0) } else { s.scroll };
     let attr = |n: &str| {
@@ -748,7 +760,8 @@ pub(crate) fn ask_picker(s: &mut State, id: NodeId) {
     };
     s.picker_ask = Some(PickerAsk {
         node: id.0,
-        value: value_of(s, id),
+        value: if menu { String::new() } else { value_of(s, id) },
+        options,
         min: attr("min"),
         max: attr("max"),
         step: attr("step"),
@@ -759,6 +772,10 @@ pub(crate) fn ask_picker(s: &mut State, id: NodeId) {
 
 /// Aplica uma escolha do seletor (ou uma data colada).
 fn pick(rt: &mut Runtime, id: NodeId, value: &str, done: bool) {
+    if with(|s| id.index() < s.doc.len() && crate::select::enabled_at(s, id) == Some(id)) {
+        crate::select::picked(rt, id, value);
+        return;
+    }
     let change = with(|s| {
         let alive = id.index() < s.doc.len() && s.doc.is_connected(id) && !locked(s, id);
         if !alive || !s.doc.is_tag(id, "input") {

@@ -347,6 +347,11 @@ fn never_applies(sel: &Selector) -> bool {
                     | PseudoElement::Scrollbar
                     | PseudoElement::SpinButton
                     | PseudoElement::PickerIndicator
+                    | PseudoElement::FileSelectorButton
+                    | PseudoElement::ProgressBar
+                    | PseudoElement::ProgressValue
+                    | PseudoElement::MeterBar
+                    | PseudoElement::MeterValue
                     | PseudoElement::Slotted
             )
         )
@@ -1041,7 +1046,7 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
             "option" => el.attr("selected").is_some(),
             _ => false,
         },
-        Pseudo::Disabled(want) => form_control(&el.tag) && (el.attr("disabled").is_some() == *want),
+        Pseudo::Disabled(want) => form_control(&el.tag) && fields::disabled(doc, id) == *want,
         Pseudo::PlaceholderShown => {
             matches!(&*el.tag, "input" | "textarea")
                 && el.attr("placeholder").is_some()
@@ -1054,7 +1059,7 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
         }
         Pseudo::ReadOnly(want) => {
             let editable =
-                text_field(el) && el.attr("readonly").is_none() && el.attr("disabled").is_none();
+                text_field(el) && el.attr("readonly").is_none() && !fields::disabled(doc, id);
             editable != *want
         }
         Pseudo::InRange(want) => {
@@ -1698,6 +1703,11 @@ impl<'a> Cascade<'a> {
                         | PseudoElement::Scrollbar
                         | PseudoElement::SpinButton
                         | PseudoElement::PickerIndicator
+                        | PseudoElement::FileSelectorButton
+                        | PseudoElement::ProgressBar
+                        | PseudoElement::ProgressValue
+                        | PseudoElement::MeterBar
+                        | PseudoElement::MeterValue
                 ) && in_scope(doc, r.rule, id, || matches_host(doc, r.sel, id))
                 {
                     for d in &r.rule.declarations {
@@ -2023,6 +2033,11 @@ impl<'a> Cascade<'a> {
             PseudoElement::Selection,
             PseudoElement::SpinButton,
             PseudoElement::PickerIndicator,
+            PseudoElement::FileSelectorButton,
+            PseudoElement::ProgressBar,
+            PseudoElement::ProgressValue,
+            PseudoElement::MeterBar,
+            PseudoElement::MeterValue,
         ] {
             let mut list: Vec<Decl> = decls
                 .iter()
@@ -2038,7 +2053,11 @@ impl<'a> Cascade<'a> {
                 }
                 PseudoElement::Marker => host.display == Display::ListItem,
                 PseudoElement::Placeholder => matches!(&*el.tag, "input" | "textarea"),
-                PseudoElement::SpinButton | PseudoElement::PickerIndicator => &*el.tag == "input",
+                PseudoElement::SpinButton
+                | PseudoElement::PickerIndicator
+                | PseudoElement::FileSelectorButton => &*el.tag == "input",
+                PseudoElement::ProgressBar | PseudoElement::ProgressValue => &*el.tag == "progress",
+                PseudoElement::MeterBar | PseudoElement::MeterValue => &*el.tag == "meter",
                 _ => true,
             };
             if !wanted {
@@ -2077,6 +2096,9 @@ impl<'a> Cascade<'a> {
                 PseudoElement::Placeholder => &mut out.placeholder,
                 PseudoElement::SpinButton => &mut out.spin_button,
                 PseudoElement::PickerIndicator => &mut out.picker_indicator,
+                PseudoElement::FileSelectorButton => &mut out.file_button,
+                PseudoElement::ProgressBar | PseudoElement::MeterBar => &mut out.gauge_bar,
+                PseudoElement::ProgressValue | PseudoElement::MeterValue => &mut out.gauge_value,
                 _ => &mut out.selection,
             };
             *slot = Some(ps);
@@ -3721,7 +3743,7 @@ mod tests {
         assert_eq!(l.repeats[0], [false, false]);
         assert!(a.bg_clip_text());
         let o = a.ext().outline;
-        assert!(o.visible && o.dashed && o.width == 2.0 && o.offset == 3.0);
+        assert!(o.visible && o.line == rush_gfx::Line::Dashed && o.width == 2.0 && o.offset == 3.0);
         assert_eq!(a.inh().accent_color, Some(Color::rgb(0, 0, 255)));
         assert!(a.ext().appearance_none);
         assert_eq!(a.ext().scroll.snap_axes, [true, false]);

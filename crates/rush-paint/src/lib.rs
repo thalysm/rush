@@ -15,6 +15,7 @@
 
 mod cache;
 mod fx;
+mod line;
 mod path;
 
 pub use cache::{cache_bytes, release_cache};
@@ -1474,6 +1475,23 @@ impl<'a> Canvas<'a> {
                     widths,
                     colors,
                     radii,
+                    lines,
+                } if lines.iter().any(|l| *l != rush_gfx::Line::Solid) => {
+                    let w = widths.map(|v| {
+                        if v > 0.0 {
+                            (v * scale).max(1.0).round()
+                        } else {
+                            0.0
+                        }
+                    });
+                    self.draw_lines(map(rect), &radii.scale(scale), w, *colors, *lines);
+                }
+                DisplayItem::Border {
+                    rect,
+                    widths,
+                    colors,
+                    radii,
+                    ..
                 } if !radii.is_zero() => {
                     let w = widths.map(|v| if v > 0.0 { (v * scale).max(1.0) } else { 0.0 });
                     self.stroke_rrect(map(rect), &radii.scale(scale), w, *colors);
@@ -3587,6 +3605,7 @@ mod tests {
             30,
             20,
             &[DisplayItem::Border {
+                lines: [rush_gfx::Line::Solid; 4],
                 rect: Rect::new(0.0, 0.0, 30.0, 20.0),
                 radii: Radii {
                     x: [10.0; 4],

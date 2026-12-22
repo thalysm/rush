@@ -381,6 +381,7 @@ pub(crate) fn execute_classic(rt: &mut Runtime, node: NodeId, text: &str, name: 
     if !rush_js::embed::js_running(rt) {
         crate::checkpoint(rt);
     }
+    crate::write::finish(rt, node);
     with(|s| {
         s.current_script = prev;
         s.stats.scripts_run += 1;

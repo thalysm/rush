@@ -32,9 +32,7 @@ input[type=hidden], [hidden], [popover]:not(:popover-open) { display: none; }
 html { color: canvastext; font-size: 16px; line-height: normal; }
 body { margin: 8px; }
 
-p, dl, multicol, figure, ul, ol, menu, dir, blockquote, pre, listing, xmp, plaintext,
-fieldset, form { margin-top: 1em; margin-bottom: 1em; }
-form { margin-top: 0; }
+p, dl, multicol, figure, ul, ol, menu, dir, blockquote, pre, listing, xmp, plaintext { margin-top: 1em; margin-bottom: 1em; }
 blockquote, figure { margin-left: 40px; margin-right: 40px; }
 dd { margin-inline-start: 40px; }
 ul, ol, menu, dir { padding-inline-start: 40px; }
@@ -51,7 +49,7 @@ h4 { font-size: 1em; margin-top: 1.33em; margin-bottom: 1.33em; font-weight: bol
 h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; font-weight: bold; }
 h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: bold; }
 
-b, strong, th, dt, summary, legend { font-weight: bold; }
+b, strong, th { font-weight: bold; }
 i, em, cite, var, dfn, address { font-style: italic; }
 pre, code, kbd, samp, tt, listing, xmp, plaintext { font-family: monospace; }
 pre, listing, xmp, plaintext { white-space: pre; }
@@ -108,10 +106,33 @@ button:disabled, input[type=submit]:disabled, input[type=button]:disabled, input
   color: rgba(16, 16, 16, 0.3); background-color: rgba(239, 239, 239, 0.3);
   border-color: rgba(118, 118, 118, 0.3); -rush-native-border: 1;
 }
+option, optgroup { display: block; }
+select[multiple], select[size]:not([size=""], [size="0"], [size="1"]) {
+  border-radius: 2px; vertical-align: text-bottom; white-space: nowrap; overflow: hidden scroll;
+}
+select > option, select > optgroup::before, optgroup > option { min-height: 1.2em; padding: 0 2px 1px; }
+optgroup { font-weight: bold; }
+optgroup::before { content: attr(label); display: block; }
+optgroup > option { font-weight: normal; padding-left: 20px; }
+option:disabled, optgroup:disabled { color: #6d6d6d; }
+option:checked { background-color: #767676; color: white; }
+select:focus > option:checked, select:focus > optgroup > option:checked { background-color: #0078d7; }
 select:disabled { opacity: 0.7; border-color: rgba(118, 118, 118, 0.3); }
 input[type=checkbox] { margin: 3px 3px 3px 4px; padding: 0; border: 0; background: none; box-sizing: border-box; }
 input[type=radio] { margin: 3px 3px 0 5px; padding: 0; border: 0; background: none; box-sizing: border-box; }
 input[type=range] { margin: 2px; padding: 0; border: 0; background: none; }
+input[type=file] { padding: 0; border: 0; border-radius: 0; background: none; color: inherit; white-space: pre; }
+input[type=file]::file-selector-button {
+  font-family: Arial, sans-serif; color: black; box-sizing: border-box; margin: 0 4px 0 0;
+  border: 2px solid #767676; border-radius: 3px; padding: 1px 6px; background-color: #efefef;
+  -rush-native-border: 1;
+}
+input[type=file]:disabled::file-selector-button { color: rgba(16, 16, 16, 0.3); }
+progress { width: 10em; height: 1em; box-sizing: border-box; -rush-native-border: 1; }
+meter { width: 5em; height: 1em; box-sizing: border-box; -rush-native-border: 1; }
+progress::-webkit-progress-bar { background-color: gray; }
+progress::-webkit-progress-value { background-color: green; }
+meter::-webkit-meter-bar { background-color: #efefef; }
 input[type=color] {
   width: 50px; height: 27px; padding: 1px 2px; box-sizing: border-box;
   border: 1px solid #767676; background-color: #efefef; border-radius: 3px;
@@ -123,7 +144,9 @@ dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-
   border: 1.5px solid black; padding: 1em; background-color: white; color: black; }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto;
   border: 1.5px solid black; padding: 0.25em; overflow: auto; background-color: white; color: black; }
-fieldset { border: 2px solid #c0c0c0; padding: 0.35em 0.75em 0.625em; margin-left: 2px; margin-right: 2px; }
+fieldset { border: 2px groove #f0f0f0; padding: 0.35em 0.75em 0.625em; margin-left: 2px; margin-right: 2px;
+  min-width: min-content; }
+legend { padding-left: 2px; padding-right: 2px; }
 /* Impressão (folha de exemplo do CSS 2.1, como Firefox e Chrome): título
    não fica sozinho no pé da página. */
 @media print {

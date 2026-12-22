@@ -6,7 +6,7 @@
 use rush_forms::temporal::{self, DAY, MONTHS};
 use rush_forms::{color, Draft, Kind, Limits, Part};
 use rush_gfx::{Gradient, GradientKind, Radii, Rect};
-use rush_ipc::{PickerAnswer, PickerAsk};
+use rush_ipc::{PickerAnswer, PickerAsk, PickerOption};
 
 use super::panels::panel_bg;
 use super::*;
@@ -28,6 +28,13 @@ const COL_ROWS: usize = 6;
 const SV: (f32, f32) = (228.0, 150.0);
 const HUE_H: f32 = 14.0;
 const WEEK: i64 = 7 * DAY;
+/// Linha do menu de um `<select>` e o respiro em cima e embaixo.
+const ROW: f32 = 28.0;
+const LIST_PAD: f32 = 6.0;
+/// O menu mostra até tantas linhas (e o que a janela deixar).
+const LIST_ROWS: usize = 14;
+/// Letras digitadas com menos disto entre elas são uma busca só.
+const TYPING: Duration = Duration::from_millis(1000);
 
 #[derive(Default)]
 pub(super) struct PickerUi {
@@ -53,6 +60,10 @@ enum Act {
     Square,
     Hue,
     Hex,
+    /// Linha do menu.
+    Row(usize),
+    /// Barra de rolagem do menu.
+    Bar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +81,7 @@ enum Focus {
     Square,
     Hue,
     Hex,
+    List,
 }
 
 /// O que fazer depois de uma tecla ou um clique.
@@ -112,7 +124,21 @@ struct Tint {
     drag: Option<Act>,
 }
 
+/// O menu de um `<select>`.
+struct List {
+    rows: Vec<PickerOption>,
+    /// A linha acesa.
+    at: Option<usize>,
+    first: usize,
+    /// Quantas linhas cabem e a largura.
+    fits: usize,
+    w: f32,
+    typed: (String, Instant),
+    drag: bool,
+}
+
 enum Body {
+    List(List),
     Calendar(Calendar),
     Color(Tint),
 }
@@ -627,8 +653,153 @@ impl Tint {
     }
 }
 
+impl List {
+    fn new(rows: Vec<PickerOption>) -> List {
+        let free = |o: &PickerOption| !o.disabled;
+        let at = rows.iter().position(|o| o.selected);
+        let mut l = List {
+            at: at.or_else(|| rows.iter().position(free)),
+            fits: LIST_ROWS.min(rows.len()).max(1),
+            rows,
+            first: 0,
+            w: 120.0,
+            typed: (String::new(), Instant::now()),
+            drag: false,
+        };
+        l.fit(LIST_ROWS);
+        l
+    }
+
+    /// Só `n` linhas cabem na janela; a acesa vai para o meio.
+    fn fit(&mut self, n: usize) {
+        self.fits = n.clamp(1, LIST_ROWS).min(self.rows.len().max(1));
+        let at = self.at.unwrap_or(0);
+        self.first = at
+            .saturating_sub((self.fits - 1) / 2)
+            .min(self.last_first());
+    }
+
+    fn last_first(&self) -> usize {
+        self.rows.len().saturating_sub(self.fits)
+    }
+
+    fn scrolls(&self) -> bool {
+        self.rows.len() > self.fits
+    }
+
+    fn size(&self) -> (f32, f32) {
+        (self.w, self.fits as f32 * ROW + LIST_PAD * 2.0)
+    }
+
+    fn areas(&self, r: Rect) -> Vec<(Rect, Act)> {
+        let bar = if self.scrolls() { 12.0 } else { 0.0 };
+        let mut v = Vec::new();
+        if bar > 0.0 {
+            let h = r.h - LIST_PAD * 2.0;
+            v.push((Rect::new(r.right() - bar, r.y + LIST_PAD, bar, h), Act::Bar));
+        }
+        for k in 0..self.fits {
+            let i = self.first + k;
+            if self.rows.get(i).is_some_and(|o| !o.disabled) {
+                let y = r.y + LIST_PAD + k as f32 * ROW;
+                v.push((Rect::new(r.x + 4.0, y, r.w - 8.0 - bar, ROW), Act::Row(i)));
+            }
+        }
+        v
+    }
+
+    /// O polegar da barra.
+    fn thumb(&self, r: Rect) -> Rect {
+        let h = r.h - LIST_PAD * 2.0;
+        let n = self.rows.len().max(1) as f32;
+        let th = (h * self.fits as f32 / n).max(24.0).min(h);
+        let k = self.first as f32 / self.last_first().max(1) as f32;
+        Rect::new(r.right() - 9.0, r.y + LIST_PAD + k * (h - th), 5.0, th)
+    }
+
+    /// O ponteiro segura a barra em `y`.
+    fn drag_to(&mut self, r: Rect, y: f32) {
+        let t = self.thumb(r);
+        let room = (r.h - LIST_PAD * 2.0 - t.h).max(1.0);
+        let k = ((y - r.y - LIST_PAD - t.h / 2.0) / room).clamp(0.0, 1.0);
+        self.first = (k * self.last_first() as f32).round() as usize;
+    }
+
+    fn scroll(&mut self, by: i64) {
+        self.first = (self.first as i64 + by).clamp(0, self.last_first() as i64) as usize;
+    }
+
+    /// Acende a linha `i` e a deixa à vista.
+    fn go(&mut self, i: usize) {
+        self.at = Some(i);
+        self.first = self.first.clamp((i + 1).saturating_sub(self.fits), i);
+        // O nome do grupo aparece junto com a primeira opção dele.
+        if i == self.first && i > 0 && self.rows[i - 1].group && self.fits > 1 {
+            self.first -= 1;
+        }
+    }
+
+    fn step(&mut self, key: NamedKey) -> bool {
+        let free: Vec<usize> = (0..self.rows.len())
+            .filter(|i| !self.rows[*i].disabled)
+            .collect();
+        let Some(last) = free.len().checked_sub(1) else {
+            return true;
+        };
+        let k = self.at.and_then(|a| free.iter().position(|i| *i == a));
+        let page = self.fits.saturating_sub(1).max(1);
+        let to = match key {
+            NamedKey::ArrowDown => k.map_or(0, |k| (k + 1).min(last)),
+            NamedKey::ArrowUp => k.map_or(last, |k| k.saturating_sub(1)),
+            NamedKey::PageDown => (k.unwrap_or(0) + page).min(last),
+            NamedKey::PageUp => k.unwrap_or(0).saturating_sub(page),
+            NamedKey::Home => 0,
+            NamedKey::End => last,
+            _ => return false,
+        };
+        self.go(free[to]);
+        true
+    }
+
+    /// Busca pelas letras: a mesma repetida anda entre as que começam nela.
+    fn type_text(&mut self, text: &str) {
+        let now = Instant::now();
+        if now - self.typed.1 > TYPING {
+            self.typed.0.clear();
+        }
+        self.typed.1 = now;
+        self.typed.0.push_str(&text.to_lowercase());
+        let all = &self.typed.0;
+        let Some(first) = all.chars().next() else {
+            return;
+        };
+        let same = all.chars().all(|c| c == first);
+        let want = if same { first.to_string() } else { all.clone() };
+        let n = self.rows.len();
+        let from = self.at.map_or(0, |a| if same { a + 1 } else { a });
+        let hit = (0..n).map(|d| (from + d) % n).find(|&i| {
+            let o = &self.rows[i];
+            !o.disabled && o.label.to_lowercase().starts_with(&want)
+        });
+        if let Some(i) = hit {
+            self.go(i);
+        }
+    }
+
+    fn choose(&self, i: Option<usize>) -> Then {
+        match i.and_then(|i| self.rows.get(i)).filter(|o| !o.disabled) {
+            Some(o) => Then::Send {
+                value: o.id.to_string(),
+                done: true,
+                close: true,
+            },
+            None => Then::Close,
+        }
+    }
+}
+
 impl Picker {
-    fn new(tab: TabId, host: u64, ask: PickerAsk, now_ms: i64) -> Option<Picker> {
+    fn new(tab: TabId, host: u64, mut ask: PickerAsk, now_ms: i64) -> Option<Picker> {
         let text = |s: &str| (!s.is_empty()).then(|| s.to_string());
         let (body, focus) = match Kind::of(&ask.kind) {
             Some(kind) => {
@@ -641,6 +812,10 @@ impl Picker {
                     Focus::Col(0)
                 };
                 (Body::Calendar(c), focus)
+            }
+            None if ask.kind == "select" => {
+                let rows = std::mem::take(&mut ask.options);
+                (Body::List(List::new(rows)), Focus::List)
             }
             None if ask.kind == "color" => (Body::Color(Tint::new(&ask.value)), Focus::Square),
             None => return None,
@@ -661,6 +836,7 @@ impl Picker {
     fn size(&self) -> (f32, f32) {
         match &self.body {
             Body::Calendar(c) => c.size(),
+            Body::List(l) => l.size(),
             Body::Color(_) => Tint::size(),
         }
     }
@@ -668,6 +844,7 @@ impl Picker {
     fn areas(&self, r: Rect) -> Vec<(Rect, Act)> {
         match &self.body {
             Body::Calendar(c) => c.areas(r),
+            Body::List(l) => l.areas(r),
             Body::Color(_) => Tint::areas(r),
         }
     }
@@ -682,6 +859,7 @@ impl Picker {
                     .collect()
             }
             Body::Color(_) => vec![Focus::Square, Focus::Hue, Focus::Hex],
+            Body::List(_) => vec![Focus::List],
         }
     }
 
@@ -691,6 +869,15 @@ impl Picker {
             return Then::Nothing;
         };
         match &mut self.body {
+            Body::List(l) => match act {
+                Act::Row(i) => l.choose(Some(i)),
+                Act::Bar => {
+                    l.drag = true;
+                    l.drag_to(r, y);
+                    Then::Nothing
+                }
+                _ => Then::Nothing,
+            },
             Body::Calendar(c) => match act {
                 Act::Prev | Act::Next => {
                     c.turn(if act == Act::Prev { -1 } else { 1 });
@@ -759,6 +946,23 @@ impl Picker {
             Key::Character(t) => return self.character(t, ctrl),
             _ => return Then::Nothing,
         };
+        if let Body::List(l) = &mut self.body {
+            return match named {
+                NamedKey::Escape | NamedKey::F4 => Then::Close,
+                NamedKey::Enter | NamedKey::Tab => l.choose(l.at),
+                NamedKey::Space if l.typed.1.elapsed() > TYPING || l.typed.0.is_empty() => {
+                    l.choose(l.at)
+                }
+                NamedKey::Space => {
+                    l.type_text(" ");
+                    Then::Nothing
+                }
+                k => {
+                    self.keys |= l.step(k);
+                    Then::Nothing
+                }
+            };
+        }
         match named {
             NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super => {
                 return Then::Nothing;
@@ -901,6 +1105,12 @@ impl Picker {
     }
 
     fn character(&mut self, text: &str, ctrl: bool) -> Then {
+        if let Body::List(l) = &mut self.body {
+            if !ctrl {
+                l.type_text(text);
+            }
+            return Then::Nothing;
+        }
         let Body::Color(t) = &mut self.body else {
             // Digitou: a data agora é escrita no próprio campo.
             return if ctrl { Then::Nothing } else { Then::Pass };
@@ -947,7 +1157,42 @@ impl App {
         let local = unix as i64 + i64::from(rush_sys::utc_offset_minutes(unix)) * 60;
         self.close_fill_menu();
         self.x.picker.open = Picker::new(id, host, ask, local * 1000);
+        self.fit_list();
         self.redraw();
+    }
+
+    /// O menu de um `<select>`: a largura do texto e as linhas que cabem do
+    /// lado do campo com mais espaço.
+    fn fit_list(&mut self) {
+        let card = self.geom().card;
+        let zoom = self.active_zoom();
+        let Some(p) = self.x.picker.open.as_ref() else {
+            return;
+        };
+        let [_, fy, fw, fh] = p.ask.rect.map(|v| v * zoom);
+        let Body::List(l) = &p.body else { return };
+        let text = l
+            .rows
+            .iter()
+            .map(|o| self.fonts.advance(&o.label, &row_font(o)) + indent(o))
+            .fold(0.0f32, f32::max);
+        let bar = if l.rows.len() > LIST_ROWS { 12.0 } else { 0.0 };
+        let w = (text + 40.0 + bar)
+            .max(fw)
+            .clamp(60.0, (card.w - 16.0).max(60.0));
+        let below = card.h - fy - fh - 12.0;
+        let above = fy - 12.0;
+        let need = l.rows.len().min(LIST_ROWS) as f32 * ROW + LIST_PAD * 2.0;
+        let room = if below >= need {
+            below
+        } else {
+            below.max(above)
+        };
+        let n = ((room - LIST_PAD * 2.0) / ROW).floor().max(3.0) as usize;
+        if let Some(Body::List(l)) = self.x.picker.open.as_mut().map(|p| &mut p.body) {
+            l.w = w.round();
+            l.fit(n);
+        }
     }
 
     pub(super) fn close_picker(&mut self) {
@@ -1052,9 +1297,21 @@ impl App {
                 return true;
             }
         }
+        if let Body::List(l) = &mut p.body {
+            if l.drag {
+                l.drag_to(r, y);
+                self.redraw();
+                return true;
+            }
+        }
         let hover = areas.iter().find(|a| a.0.contains(x, y)).map(|a| a.1);
         if p.hover != hover {
             p.hover = hover;
+            if let (Some(Act::Row(i)), Body::List(l)) = (hover, &mut p.body) {
+                // O ponteiro acende a linha, como as setas.
+                l.at = Some(i);
+                p.keys = false;
+            }
             self.redraw();
         }
         r.contains(x, y)
@@ -1084,6 +1341,9 @@ impl App {
         let Some(p) = self.x.picker.open.as_mut() else {
             return false;
         };
+        if let Body::List(l) = &mut p.body {
+            return std::mem::take(&mut l.drag);
+        }
         let Body::Color(t) = &mut p.body else {
             return false;
         };
@@ -1109,6 +1369,11 @@ impl App {
             return false;
         }
         let dir: i64 = if dy > 0.0 { 1 } else { -1 };
+        if let Some(Body::List(l)) = self.x.picker.open.as_mut().map(|p| &mut p.body) {
+            l.scroll(dir * 3);
+            self.redraw();
+            return true;
+        }
         if let Some(Body::Calendar(c)) = self.x.picker.open.as_mut().map(|p| &mut p.body) {
             let (cx, _) = c.cols_at(r);
             if x >= cx && !c.cols.is_empty() {
@@ -1163,8 +1428,63 @@ impl App {
         panel_bg(p, r, 12.0);
         match &k.body {
             Body::Calendar(c) => paint_calendar(p, k, c, r),
+            Body::List(l) => paint_list(p, l, r),
             Body::Color(t) => paint_color(p, k, t, r),
         }
+    }
+}
+
+/// Recuo do texto de uma linha do menu.
+fn indent(o: &PickerOption) -> f32 {
+    if o.inside {
+        14.0
+    } else {
+        0.0
+    }
+}
+
+fn row_font(o: &PickerOption) -> FontSpec {
+    let f = FontSpec::new(13.0);
+    if o.group {
+        f.bold()
+    } else {
+        f
+    }
+}
+
+fn paint_list(p: &mut Painter, l: &List, r: Rect) {
+    let th = crate::theme::current();
+    let bar = if l.scrolls() { 12.0 } else { 0.0 };
+    for (k, o) in l.rows.iter().skip(l.first).take(l.fits).enumerate() {
+        let y = r.y + LIST_PAD + k as f32 * ROW;
+        let row = Rect::new(r.x + 4.0, y, r.w - 8.0 - bar, ROW);
+        let on = l.at == Some(l.first + k) && !o.disabled;
+        if on {
+            p.rrect(row, 7.0, th.accent);
+        }
+        let color = match (on, o.group, o.disabled) {
+            (true, ..) => th.on_accent,
+            (_, true, _) => th.dim,
+            (_, _, true) => th.dim.fade(0.6),
+            _ => th.text,
+        };
+        let f = row_font(o);
+        let x = row.x + 10.0 + indent(o);
+        let mark = if o.selected { 22.0 } else { 8.0 };
+        let text = p.ellipsize(&o.label, f, row.right() - mark - x);
+        p.text_in(row, x, &text, f, color);
+        if o.selected {
+            // A que está valendo.
+            let (cx, cy) = (row.right() - 14.0, row.y + row.h / 2.0);
+            p.circle(cx, cy, 3.0, if on { th.on_accent } else { th.accent });
+        }
+    }
+    if l.scrolls() {
+        p.rrect(
+            l.thumb(r),
+            2.5,
+            th.text.fade(if l.drag { 0.5 } else { 0.28 }),
+        );
     }
 }
 
@@ -1488,14 +1808,96 @@ mod tests {
             min: min.into(),
             max: max.into(),
             step: step.into(),
+            options: Vec::new(),
         };
         Picker::new(TabId(1), 1, ask, NOW).unwrap()
+    }
+
+    /// Menu de um `<select>`: `-` desabilitada, `#` grupo, `*` escolhida.
+    fn menu(rows: &[&str]) -> Picker {
+        let options = rows.iter().enumerate().map(|(i, r)| PickerOption {
+            id: i as u32 + 100,
+            label: r.trim_start_matches(['-', '#', '*']).into(),
+            disabled: r.starts_with(['-', '#']),
+            selected: r.starts_with('*'),
+            group: r.starts_with('#'),
+            inside: false,
+        });
+        let ask = PickerAsk {
+            options: options.collect(),
+            ..open("date", "", "", "", "").ask
+        };
+        let ask = PickerAsk {
+            kind: "select".into(),
+            ..ask
+        };
+        Picker::new(TabId(1), 1, ask, NOW).unwrap()
+    }
+
+    fn list(p: &Picker) -> &List {
+        match &p.body {
+            Body::List(l) => l,
+            _ => panic!("não é um menu"),
+        }
+    }
+
+    #[test]
+    fn a_menu_is_walked_and_searched() {
+        let mut p = menu(&["#Frutas", "Maçã", "*Banana", "-Uva", "Batata", "Bolo"]);
+        assert_eq!(list(&p).at, Some(2));
+        key(&mut p, NamedKey::ArrowDown);
+        assert_eq!(list(&p).at, Some(4), "pula a desabilitada");
+        for (k, at) in [
+            (NamedKey::Home, 1),
+            (NamedKey::ArrowUp, 1),
+            (NamedKey::End, 5),
+            (NamedKey::ArrowDown, 5),
+        ] {
+            key(&mut p, k);
+            assert_eq!(list(&p).at, Some(at), "{k:?}");
+        }
+        // A mesma letra anda entre as que começam com ela.
+        for at in [2, 4, 5] {
+            p.character("b", false);
+            assert_eq!(list(&p).at, Some(at));
+        }
+        assert_eq!(sent(key(&mut p, NamedKey::Enter)), ("105".into(), true));
+        assert_eq!(sent(click(&mut p, Act::Row(1))), ("101".into(), true));
+        assert_eq!(key(&mut p, NamedKey::Escape), Then::Close);
+        let (w, h) = p.size();
+        let r = Rect::new(0.0, 0.0, w, h);
+        assert!(p.areas(r).iter().all(|a| a.1 != Act::Row(3)));
+        assert_eq!(key(&mut menu(&[]), NamedKey::Enter), Then::Close);
+    }
+
+    #[test]
+    fn a_long_menu_scrolls() {
+        let rows: Vec<String> = (0..100).map(|i| format!("Item {i}")).collect();
+        let mut rows: Vec<&str> = rows.iter().map(|s| &**s).collect();
+        rows[50] = "*Item 50";
+        let mut p = menu(&rows);
+        let seen = |p: &Picker| (list(p).first, list(p).first + list(p).fits);
+        let (a, b) = seen(&p);
+        assert!(a < 50 && 50 < b && b - a == LIST_ROWS, "{a} {b}");
+        key(&mut p, NamedKey::End);
+        assert_eq!(seen(&p), (100 - LIST_ROWS, 100));
+        key(&mut p, NamedKey::Home);
+        assert_eq!(seen(&p).0, 0);
+        if let Body::List(l) = &mut p.body {
+            l.scroll(1000);
+            assert_eq!(l.first, l.last_first());
+            let r = Rect::new(0.0, 0.0, l.size().0, l.size().1);
+            l.drag_to(r, 0.0);
+            assert_eq!(l.first, 0);
+            l.drag_to(r, r.h);
+            assert_eq!(l.first, l.last_first());
+        }
     }
 
     fn cal(p: &Picker) -> &Calendar {
         match &p.body {
             Body::Calendar(c) => c,
-            Body::Color(_) => panic!("é uma cor"),
+            _ => panic!("não é um calendário"),
         }
     }
 

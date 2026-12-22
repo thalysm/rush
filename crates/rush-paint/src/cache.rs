@@ -325,8 +325,10 @@ impl Fx {
                 widths,
                 colors,
                 radii,
+                lines,
             } => {
                 self.add(3);
+                lines.hash(self);
                 self.rect(rect);
                 for w in widths {
                     self.f(*w);

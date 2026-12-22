@@ -71,9 +71,10 @@ fn compose(rt: &mut Runtime, text: &str, commit: bool) {
         return;
     }
     let editable = with(|s| {
-        s.doc.element(node).is_some_and(|e| {
-            e.attr("disabled").is_none() && e.attr("readonly").is_none() && &*e.tag != "select"
-        }) && dom::is_editable_or_select(&s.doc, node)
+        s.doc
+            .element(node)
+            .is_some_and(|e| e.attr("readonly").is_none() && &*e.tag != "select")
+            && dom::is_editable_or_select(&s.doc, node)
     });
     if !editable {
         return;

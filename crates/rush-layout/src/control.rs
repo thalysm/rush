@@ -9,8 +9,8 @@ use rush_dom::{Document, ElementData, NodeId};
 use rush_forms::{color, number, Draft, Kind, Seg};
 use rush_gfx::{Color, DisplayItem, Filter, FontSpec, Radii, Rect, TextMeasurer};
 use rush_style::{
-    fields, ComputedStyle, Display, LineHeight, PseudoElement, Styles, TextAlign, BOTTOM, LEFT,
-    RIGHT, TOP,
+    fields, ComputedStyle, Display, Len, LineHeight, PseudoElement, Styles, TextAlign, BOTTOM,
+    LEFT, RIGHT, TOP,
 };
 use rush_unicode::linebreak::{self, Break};
 
@@ -58,8 +58,125 @@ pub(crate) enum CtlKind {
     },
     /// `color`: amostra da cor.
     Swatch(Color),
+    /// `type=file`: o botão (com o tamanho dele) e o nome do arquivo.
+    File {
+        button: &'static str,
+        size: [f32; 2],
+    },
+    /// `<progress>` ou `<meter>`.
+    Gauge(Gauge),
     /// `appearance: none`: só a caixa do CSS.
     Plain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Gauge {
+    meter: bool,
+    /// `None`: `<progress>` sem valor, trabalhando.
+    frac: Option<f32>,
+    /// Quão longe do ideal um `<meter>` está: 0, 1 ou 2.
+    level: u8,
+}
+
+/// `node` é desenhado como controle (sem caixas para os filhos)?
+pub(crate) fn is_control(e: &ElementData) -> bool {
+    match &*e.tag {
+        "input" | "textarea" | "progress" | "meter" => true,
+        "select" => !fields::is_list_box(e),
+        _ => false,
+    }
+}
+
+/// Barra de rolagem de um `<select>` em lista: o lugar é reservado.
+pub(crate) const LIST_BAR: f32 = 15.0;
+
+/// Altura do conteúdo de um `<select>` em lista: as linhas pedidas, com a
+/// altura da primeira opção.
+pub(crate) fn list_height(
+    doc: &Document,
+    styles: &Styles,
+    m: &dyn TextMeasurer,
+    node: NodeId,
+    e: &ElementData,
+    s: &ComputedStyle,
+) -> f32 {
+    let first = doc.children(node).find_map(|n| {
+        let e = doc.element(n)?;
+        let s = styles.get(n)?;
+        let s = match &*e.tag {
+            "option" => s,
+            "optgroup" => s.pseudo(PseudoElement::Before)?,
+            _ => return None,
+        };
+        (s.display != Display::None).then_some(s)
+    });
+    let row = first.map_or(s.font_size * 1.2, |o| {
+        let min = o.min_height.or_zero(0.0);
+        line_box(m, o).1.max(min) + o.padding[TOP].or_zero(0.0) + o.padding[BOTTOM].or_zero(0.0)
+    });
+    row * fields::list_rows(e) as f32
+}
+
+/// O valor de um `<progress>` ou `<meter>`.
+fn gauge_of(e: &ElementData) -> Gauge {
+    let num = |n: &str| {
+        let v = e.attr(n)?.trim().parse::<f64>().ok()?;
+        v.is_finite().then_some(v)
+    };
+    if &*e.tag == "progress" {
+        let max = num("max").filter(|m| *m > 0.0).unwrap_or(1.0);
+        return Gauge {
+            meter: false,
+            frac: num("value").map(|v| (v / max).clamp(0.0, 1.0) as f32),
+            level: 0,
+        };
+    }
+    // HTML § 4.10.14: cada limite é contido nos anteriores.
+    let min = num("min").unwrap_or(0.0);
+    let max = num("max").unwrap_or(1.0).max(min);
+    let v = num("value").unwrap_or(0.0).clamp(min, max);
+    let low = num("low").unwrap_or(min).clamp(min, max);
+    let high = num("high").unwrap_or(max).clamp(low, max);
+    let best = num("optimum").unwrap_or((min + max) / 2.0).clamp(min, max);
+    let level = if best < low {
+        u8::from(v > low) + u8::from(v > high)
+    } else if best > high {
+        u8::from(v < high) + u8::from(v < low)
+    } else {
+        u8::from(v < low || v > high)
+    };
+    Gauge {
+        meter: true,
+        frac: Some(if max > min {
+            ((v - min) / (max - min)) as f32
+        } else {
+            0.0
+        }),
+        level,
+    }
+}
+
+/// `text` com o meio trocado por reticências para caber em `w`.
+fn middle_ellipsis(m: &dyn TextMeasurer, font: &FontSpec, text: &str, w: f32) -> String {
+    if m.advance(text, font) <= w + 0.5 {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cut = |keep: usize| -> String {
+        let left = keep / 2;
+        let tail = &chars[chars.len() - (keep - left)..];
+        chars[..left].iter().chain(&['…']).chain(tail).collect()
+    };
+    let (mut lo, mut hi) = (0, chars.len().saturating_sub(1));
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if m.advance(&cut(mid), font) <= w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    cut(lo)
 }
 
 /// Métricas arredondadas, como no Chrome: ascendente, descendente e o espaço
@@ -144,7 +261,52 @@ pub(crate) fn control_info(
     }
     match &*e.tag {
         "input" => match ty.as_str() {
-            "hidden" | "image" | "file" => return None,
+            "hidden" | "image" => return None,
+            "file" => {
+                let many = e.attr("multiple").is_some();
+                let button = if many {
+                    "Escolher Arquivos"
+                } else {
+                    "Escolher Arquivo"
+                };
+                let name = e.attr("value").filter(|v| !v.is_empty());
+                c.label = match (fields::files_of(node), name) {
+                    (Some(n), Some(_)) => format!("{n} arquivos"),
+                    (_, Some(v)) => v.rsplit('\\').next().unwrap_or(v).to_string(),
+                    _ => "Nenhum arquivo escolhido".into(),
+                };
+                let mut size = [0.0; 2];
+                let mut around = [0.0; 2];
+                if let Some(b) = s
+                    .pseudo(PseudoElement::FileSelectorButton)
+                    .filter(|b| b.display != Display::None)
+                {
+                    let edge = |a: usize, z: usize| {
+                        b.border_width[a]
+                            + b.border_width[z]
+                            + b.padding[a].or_zero(0.0)
+                            + b.padding[z].or_zero(0.0)
+                    };
+                    size = [
+                        m.advance(button, &b.font()) + edge(LEFT, RIGHT),
+                        line_box(m, b).1 + edge(TOP, BOTTOM),
+                    ];
+                    let own = |l: Len, bp: f32| match l {
+                        Len::Px(v) if b.border_box => Some(v.max(bp)),
+                        Len::Px(v) => Some(v + bp),
+                        _ => None,
+                    };
+                    size[0] = own(b.width, edge(LEFT, RIGHT)).unwrap_or(size[0]);
+                    size[1] = own(b.height, edge(TOP, BOTTOM)).unwrap_or(size[1]);
+                    around = [
+                        b.margin[LEFT].or_zero(0.0) + b.margin[RIGHT].or_zero(0.0),
+                        b.margin[TOP].or_zero(0.0) + b.margin[BOTTOM].or_zero(0.0),
+                    ];
+                }
+                c.content_w = (size[0] + around[0] + m.advance(&c.label, &font)).floor();
+                c.content_h = line_box(m, s).1.max(size[1] + around[1]);
+                c.kind = CtlKind::File { button, size };
+            }
             "checkbox" | "radio" => {
                 c.kind = or_plain(CtlKind::Check {
                     radio: ty == "radio",
@@ -231,6 +393,12 @@ pub(crate) fn control_info(
             c.kind = CtlKind::Area;
         }
         _ => {
+            if &*e.tag != "select" {
+                let g = gauge_of(e);
+                (c.content_w, c.content_h) = (0.0, 0.0);
+                c.kind = CtlKind::Gauge(g);
+                return Some(c);
+            }
             // select: opção marcada ou a primeira.
             let opts: Vec<NodeId> = doc
                 .descendants(node)
@@ -240,8 +408,9 @@ pub(crate) fn control_info(
                 doc.element(o)
                     .is_some_and(|el| el.attr("selected").is_some())
             };
-            let chosen = opts.iter().copied().find(marked).or(opts.first().copied());
-            let text = |o: NodeId| doc.text_content(o).trim().to_string();
+            let last = opts.iter().rev().copied().find(marked);
+            let chosen = last.or(opts.first().copied());
+            let text = |o: NodeId| fields::option_label(doc, o);
             c.label = chosen.map(text).unwrap_or_default();
             let widest = opts
                 .iter()
@@ -710,7 +879,14 @@ impl Lay<'_> {
         Some(match c.kind {
             CtlKind::Area => return None,
             // Sem texto: o pé do desenho.
-            CtlKind::Check { .. } | CtlKind::Range { .. } => h,
+            CtlKind::Check { .. } | CtlKind::Range { .. } | CtlKind::Gauge(_) => h,
+            CtlKind::File { size, .. } => {
+                let text = text(line_box(self.m, s));
+                match s.pseudo(PseudoElement::FileSelectorButton) {
+                    Some(b) if size[1] > 0.0 => (h - size[1]) / 2.0 + self.file_text(b, size[1]),
+                    _ => text,
+                }
+            }
             CtlKind::Swatch(_) => h - 4.0,
             CtlKind::Date(_) | CtlKind::Text { .. } => text(field_line(self.m, s)),
             _ => text(line_box(self.m, s)),
@@ -768,9 +944,149 @@ impl Lay<'_> {
                 });
             }
             CtlKind::Plain => {}
+            CtlKind::File { button, size } => self.paint_file(c, button, *size, s, content),
+            CtlKind::Gauge(g) => self.paint_gauge(*g, s, content, accent),
             CtlKind::Text { .. } | CtlKind::Area => self.paint_text(c, s, content),
             CtlKind::Date(d) => self.paint_date(c, d, s, content),
             CtlKind::Button | CtlKind::Select => self.paint_label(c, s, content),
+        }
+    }
+
+    /// Linha de base do texto do botão, a partir do topo dele.
+    fn file_text(&self, b: &ComputedStyle, h: f32) -> f32 {
+        let (base, lh) = line_box(self.m, b);
+        let top = b.border_width[TOP] + b.padding[TOP].or_zero(0.0);
+        let bottom = b.border_width[BOTTOM] + b.padding[BOTTOM].or_zero(0.0);
+        top + (h - top - bottom - lh) / 2.0 + base
+    }
+
+    fn paint_file(
+        &mut self,
+        c: &Control,
+        button: &str,
+        [bw, bh]: [f32; 2],
+        s: &ComputedStyle,
+        content: Rect,
+    ) {
+        let mark = self.mark();
+        let baseline = content.y + self.control_base(c, s, content.h).unwrap_or(0.0);
+        let rtl = s.inh().rtl;
+        let mut taken = 0.0;
+        let styled = s.pseudo(PseudoElement::FileSelectorButton);
+        if let Some(b) = styled.filter(|_| bw > 0.0) {
+            let (ml, mr) = (b.margin[LEFT].or_zero(0.0), b.margin[RIGHT].or_zero(0.0));
+            taken = bw + ml + mr;
+            let x = if rtl {
+                content.right() - ml.max(mr).min(0.0) - bw
+            } else {
+                content.x + ml
+            };
+            let r = Rect::new(x, content.y + (content.h - bh) / 2.0, bw, bh);
+            let items = self.box_items(b, r, self.key);
+            self.items.extend(items);
+            if b.visible {
+                let font = b.font();
+                self.push(DisplayItem::Text {
+                    x: r.x + (bw - self.m.advance(button, &font)) / 2.0,
+                    baseline,
+                    text: button.into(),
+                    font,
+                    color: b.color,
+                });
+            }
+        }
+        let room = (content.w - taken).max(0.0);
+        let font = s.font();
+        let label = middle_ellipsis(self.m, &font, &c.label, room);
+        let w = self.m.advance(&label, &font);
+        self.push_tagged(
+            DisplayItem::Text {
+                x: if rtl {
+                    content.x + room - w
+                } else {
+                    content.x + taken
+                },
+                baseline,
+                text: label.into(),
+                font,
+                color: s.color,
+            },
+            tag_of(s, TagProp::Color),
+        );
+        if taken + w > content.w + 0.5 {
+            self.clip_since(mark, content);
+        }
+    }
+
+    /// `<progress>` e `<meter>`: a barra fina do Chrome, ou as partes que a
+    /// página estilizou.
+    fn paint_gauge(&mut self, g: Gauge, s: &ComputedStyle, content: Rect, accent: Color) {
+        const LEVELS: [Color; 3] = [
+            Color::rgb(0x10, 0x7c, 0x10),
+            Color::rgb(0xff, 0xb9, 0x00),
+            Color::rgb(0xd8, 0x3b, 0x01),
+        ];
+        // Sem valor, um pedaço cheio.
+        let w = content.w * g.frac.unwrap_or(0.2);
+        let part = |r: Rect| {
+            let x = if s.inh().rtl { r.right() - w } else { r.x };
+            Rect::new(x, r.y, w, r.h)
+        };
+        let fill = if g.meter {
+            LEVELS[usize::from(g.level)]
+        } else {
+            accent
+        };
+        if s.native_border && !s.ext().appearance_none {
+            let h = (content.h / 2.0).round().max(1.0);
+            let bar = Rect::new(
+                content.x,
+                (content.y + (content.h - h) / 2.0).round(),
+                content.w,
+                h,
+            );
+            let radii = Radii::uniform(h / 2.0);
+            self.push(DisplayItem::RoundRect {
+                rect: bar,
+                radii,
+                color: Color::rgb(0xef, 0xef, 0xef),
+            });
+            let mark = self.mark();
+            if w > 0.0 {
+                self.push(DisplayItem::RoundRect {
+                    rect: bar,
+                    radii,
+                    color: fill,
+                });
+                self.clip_since(mark, part(bar));
+            }
+            let edge = if g.meter { 0xcb } else { 0xb2 };
+            self.push(DisplayItem::RoundBorder {
+                rect: bar,
+                radii,
+                width: 1.0,
+                color: Color::rgba(edge, edge, edge, if h > 2.0 { 255 } else { 0 }),
+            });
+            return;
+        }
+        let (bar, value) = if g.meter {
+            (PseudoElement::MeterBar, PseudoElement::MeterValue)
+        } else {
+            (PseudoElement::ProgressBar, PseudoElement::ProgressValue)
+        };
+        if let Some(b) = s.pseudo(bar) {
+            let items = self.box_items(b, content, self.key);
+            self.items.extend(items);
+        }
+        match s.pseudo(value) {
+            Some(v) => {
+                let items = self.box_items(v, part(content), self.key);
+                self.items.extend(items);
+            }
+            None => self.push(DisplayItem::Rect {
+                rect: part(content),
+                color: fill,
+            }),
         }
     }
 
@@ -967,10 +1283,9 @@ impl Lay<'_> {
 
     /// As setas de um número aparecem com o ponteiro em cima ou o foco.
     fn spin_shown(&self, node: NodeId) -> bool {
-        let locked = self
-            .doc
-            .element(node)
-            .is_some_and(|e| e.attr("disabled").is_some() || e.attr("readonly").is_some());
+        let read_only = |e: &ElementData| e.attr("readonly").is_some();
+        let locked =
+            fields::disabled(self.doc, node) || self.doc.element(node).is_some_and(read_only);
         !locked && (rush_style::focused() == Some(node) || fields::spin_hover() == Some(node))
     }
 
@@ -1031,10 +1346,7 @@ impl Lay<'_> {
                 tag_of(s, TagProp::Color).filter(|_| !on),
             );
         }
-        let locked = self
-            .doc
-            .element(c.node)
-            .is_some_and(|e| e.attr("disabled").is_some());
+        let locked = fields::disabled(self.doc, c.node);
         let icon = icon_rect(s, d.kind, content);
         if let Some(r) = icon.filter(|_| !locked) {
             let alpha = s

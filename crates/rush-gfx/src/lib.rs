@@ -5,8 +5,10 @@
 //! display list e as *portas* de texto (`TextMeasurer`, `GlyphSource`) que
 //! os adaptadores de fonte implementam.
 
+pub mod line;
 mod mat4;
 
+pub use line::Line;
 pub use mat4::Mat4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
@@ -1173,6 +1175,7 @@ pub enum DisplayItem {
         widths: [f32; 4],
         colors: [Color; 4],
         radii: Radii,
+        lines: [Line; 4],
     },
     Text {
         x: f32,

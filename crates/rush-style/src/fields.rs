@@ -2,7 +2,7 @@
 //! do cursor, a seleção e as partes já digitadas de uma data sem valor. Quem
 //! edita publica aqui (nesta thread) e o layout lê, como no foco.
 
-use rush_dom::{ElementData, NodeId};
+use rush_dom::{Document, ElementData, NodeId};
 use rush_forms::{number, Draft, Kind, Limits};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -25,6 +25,7 @@ thread_local! {
     static PART: Cell<Option<(NodeId, usize)>> = const { Cell::new(None) };
     static SPIN: Cell<Option<NodeId>> = const { Cell::new(None) };
     static DRAFTS: RefCell<Rc<Drafts>> = RefCell::default();
+    static FILES: RefCell<HashMap<NodeId, usize>> = RefCell::default();
 }
 
 pub fn set_caret(caret: Option<Caret>) {
@@ -55,8 +56,84 @@ pub fn spin_hover() -> Option<NodeId> {
     SPIN.with(Cell::get)
 }
 
+/// Quantos arquivos um campo tem (o atributo `value` só diz o primeiro).
+pub fn set_files(node: NodeId, n: usize) {
+    FILES.with_borrow_mut(|f| {
+        if n > 1 {
+            f.insert(node, n);
+        } else {
+            f.remove(&node);
+        }
+    });
+}
+
+pub fn files_of(node: NodeId) -> Option<usize> {
+    FILES.with_borrow(|f| f.get(&node).copied())
+}
+
+/// `<select>` em lista, com as opções à vista: `multiple` ou `size` > 1.
+pub fn is_list_box(e: &ElementData) -> bool {
+    &*e.tag == "select" && (e.attr("multiple").is_some() || rows_of(e) > 1)
+}
+
+/// O controle `id` está desabilitado: por ele mesmo, pelo `<optgroup>` ou por
+/// um `<fieldset>` de fora (menos na primeira `<legend>` dele).
+pub fn disabled(doc: &Document, id: NodeId) -> bool {
+    let has = |n: NodeId| doc.element(n).is_some_and(|e| e.attr("disabled").is_some());
+    let Some(tag) = doc.tag(id).filter(|t| crate::form_control(t)) else {
+        return false;
+    };
+    if has(id) {
+        return true;
+    }
+    if tag == "option" {
+        return doc
+            .parent(id)
+            .is_some_and(|p| doc.is_tag(p, "optgroup") && has(p));
+    }
+    let mut from = id;
+    while let Some(p) = doc.parent(from) {
+        if doc.is_tag(p, "fieldset") && has(p) {
+            let legend = doc.children(p).find(|&c| doc.is_tag(c, "legend"));
+            if legend != Some(from) {
+                return true;
+            }
+        }
+        from = p;
+    }
+    false
+}
+
+/// O `size` de um `<select>`; 0 sem ele.
+fn rows_of(e: &ElementData) -> u32 {
+    e.attr("size")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Linhas à vista de uma lista.
+pub fn list_rows(e: &ElementData) -> u32 {
+    match rows_of(e) {
+        0 => 4,
+        n => n,
+    }
+}
+
+/// O texto de uma `<option>`: `label`, ou o conteúdo sem espaços a mais.
+pub fn option_label(doc: &Document, o: NodeId) -> String {
+    let label = doc.element(o).and_then(|e| e.attr("label"));
+    match label.filter(|l| !l.is_empty()) {
+        Some(l) => l.to_string(),
+        None => {
+            let text = doc.text_content(o);
+            text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+        }
+    }
+}
+
 /// Documento novo na mesma thread: os nós de antes não valem nele.
 pub fn reset() {
+    FILES.with_borrow_mut(HashMap::clear);
     set_caret(None);
     set_part(None);
     set_spin_hover(None);

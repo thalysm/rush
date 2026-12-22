@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::computed::*;
 use rush_css::{parse_color, Value};
-use rush_gfx::Color;
+use rush_gfx::{Color, Line};
 
 /// Contexto para resolver unidades relativas.
 #[derive(Clone, Copy, Debug)]
@@ -361,14 +361,8 @@ fn border_width_kw(v: &Value, c: &LenCtx) -> Option<f32> {
     }
 }
 
-fn border_style_kw(v: &Value) -> Option<bool> {
-    match v.ident()?.to_ascii_lowercase().as_str() {
-        "none" | "hidden" => Some(false),
-        "solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset" => {
-            Some(true)
-        }
-        _ => None,
-    }
+fn border_style_kw(v: &Value) -> Option<Line> {
+    Line::parse(v.ident()?)
 }
 
 fn color_or_current(v: &Value, s: &ComputedStyle) -> Option<Color> {
@@ -379,7 +373,7 @@ fn color_or_current(v: &Value, s: &ComputedStyle) -> Option<Color> {
 }
 
 /// Lê `border: 1px solid red` (qualquer ordem).
-fn border_shorthand(vals: &[Value], c: &LenCtx) -> Option<(f32, bool, Option<Color>)> {
+fn border_shorthand(vals: &[Value], c: &LenCtx) -> Option<(f32, Line, Option<Color>)> {
     let mut width = None;
     let mut style = None;
     let mut color = None;
@@ -394,7 +388,7 @@ fn border_shorthand(vals: &[Value], c: &LenCtx) -> Option<(f32, bool, Option<Col
             color = Some(parse_color(v)?);
         }
     }
-    Some((width.unwrap_or(3.0), style.unwrap_or(false), color))
+    Some((width.unwrap_or(3.0), style.unwrap_or_default(), color))
 }
 
 fn side_index(name: &str) -> Option<usize> {
@@ -2286,7 +2280,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             set!(s.border_width, w.as_deref().and_then(four))
         }
         "border-style" => {
-            let st: Option<Vec<bool>> = vals.iter().map(border_style_kw).collect();
+            let st: Option<Vec<Line>> = vals.iter().map(border_style_kw).collect();
             set!(s.border_style, st.as_deref().and_then(four))
         }
         "border-color" => {
@@ -3130,9 +3124,9 @@ mod tests {
         );
         assert!(apply_str(&mut s, "border", "2px solid red"));
         assert_eq!(s.border_width, [2.0; 4]);
-        assert!(s.border_style[0]);
+        assert_eq!(s.border_style[0], Line::Solid);
         assert!(apply_str(&mut s, "border-left", "none"));
-        assert!(!s.border_style[LEFT]);
+        assert_eq!(s.border_style[LEFT], Line::None);
         assert!(apply_str(
             &mut s,
             "font",
