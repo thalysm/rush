@@ -169,6 +169,9 @@ body.light .comp .pn { color: #c80000; }
 /* Busca, marcas da árvore e edição em bloco. */
 .find { display: none; gap: 4px; border-bottom: none; border-top: 1px solid var(--card-line); }
 .find.on { display: flex; }
+#device .num { width: 46px; text-align: center; padding: 0 4px; }
+#device .x { color: var(--dim); font-size: 11px; }
+#device .chip { white-space: nowrap; }
 .find .field { flex: 1; min-width: 60px; }
 .find .n { color: var(--dim); font-size: 11px; white-space: nowrap; min-width: 48px; text-align: right; }
 .row.hit { background: rgba(233, 196, 106, 0.20); }
@@ -334,6 +337,9 @@ pre.body { margin: 0; padding: 8px 12px; white-space: pre-wrap; word-break: brea
   <div class="ib" id="pick" title="Selecionar um elemento da página (Ctrl+Shift+C)">
     <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M4 4h7M4 4v7M20 11V6a2 2 0 0 0-2-2h-3M4 15v3a2 2 0 0 0 2 2h4"/><path fill="none" d="M13 13l7 2.5-3 1.2-1.3 3.3z"/></svg>
   </div>
+  <div class="ib" id="dev-on" title="Tela responsiva (Ctrl+Shift+M com o painel em foco)">
+    <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect fill="none" x="3" y="5" width="12" height="14" rx="2"/><path fill="none" d="M18 9h1.5a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5H18M8 16h2"/></svg>
+  </div>
   <div class="sep"></div>
   <div class="tabs">
   <div class="tab on" data-p="el" data-n="Elementos"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M8 7l-5 5 5 5M16 7l5 5-5 5"/></svg>Elementos</div>
@@ -349,6 +355,17 @@ pre.body { margin: 0; padding: 8px 12px; white-space: pre-wrap; word-break: brea
   <div class="ib" id="close" title="Fechar (F12)">
     <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M6 6l12 12M18 6 6 18"/></svg>
   </div>
+</div>
+
+<div class="bar" id="device" style="display: none">
+  <div class="chip" id="dev-name" title="Telas prontas">Livre</div>
+  <input class="field num" id="dev-w" spellcheck="false" title="Largura em px CSS">
+  <span class="x">×</span>
+  <input class="field num" id="dev-h" spellcheck="false" title="Altura em px CSS">
+  <div class="ib" id="dev-turn" title="Girar"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect fill="none" x="4" y="9" width="11" height="11" rx="2"/><path fill="none" d="M9 4.5h6a5 5 0 0 1 5 5V13M17.5 11l2.5 2.5 2.5-2.5"/></svg></div>
+  <div class="chip" id="dev-dpr" title="Px físicos por px CSS (devicePixelRatio)">1x</div>
+  <div class="chip" id="dev-touch" title="O mouse vira um dedo: eventos de toque, sem hover">Toque</div>
+  <span class="x" id="dev-fit"></span>
 </div>
 
 <div class="panel on" id="p-el">

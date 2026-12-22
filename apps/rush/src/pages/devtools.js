@@ -741,6 +741,88 @@
   }
   $('pick').addEventListener('click', function () { setPicking(!Dom.picking); });
 
+  // ------------------------------------------------------------ tela responsiva
+  // O navegador desenha a página no tamanho pedido; aqui ficam os números.
+  var SCREENS = [
+    ['Celular pequeno', 320, 568, 2, true],
+    ['Celular Android', 360, 800, 3, true],
+    ['iPhone', 393, 852, 3, true],
+    ['Celular grande', 430, 932, 3, true],
+    null,
+    ['Tablet', 768, 1024, 2, true],
+    ['Tablet grande', 1024, 1366, 2, true],
+    null,
+    ['Notebook', 1280, 800, 1, false],
+    ['Monitor Full HD', 1920, 1080, 1, false]
+  ];
+  var Screen = {
+    now: { on: false },
+    last: { w: 393, h: 852, dpr: 3, touch: true },
+    set: function (d) {
+      call('Device.set', d || {}).then(Screen.show, function () {});
+    },
+    toggle: function () { Screen.set(Screen.now.on ? null : Screen.last); },
+    change: function (part) {
+      if (!Screen.now.on) return;
+      Screen.set(Object.assign({}, Screen.last, part));
+    },
+    show: function (d) {
+      Screen.now = d;
+      $('device').style.display = d.on ? '' : 'none';
+      $('dev-on').className = 'ib' + (d.on ? ' on' : '');
+      if (!d.on) return;
+      Screen.last = { w: d.w, h: d.h, dpr: d.dpr, touch: d.touch };
+      if (document.activeElement !== $('dev-w')) $('dev-w').value = d.w;
+      if (document.activeElement !== $('dev-h')) $('dev-h').value = d.h;
+      var name = 'Livre';
+      each(SCREENS, function (s) {
+        if (s && Math.min(s[1], s[2]) === Math.min(d.w, d.h) && Math.max(s[1], s[2]) === Math.max(d.w, d.h)) name = s[0];
+      });
+      $('dev-name').textContent = name + ' ▾';
+      $('dev-dpr').textContent = String(d.dpr).replace('.', ',') + 'x ▾';
+      $('dev-touch').className = 'chip' + (d.touch ? ' on' : '');
+      $('dev-fit').textContent = Math.round(d.fit * 100) + '%';
+    },
+    menu: function (at, items) {
+      var r = at.getBoundingClientRect();
+      DevUi.menu(r.left, r.bottom + 4, items);
+    }
+  };
+  $('dev-on').addEventListener('click', Screen.toggle);
+  $('dev-turn').addEventListener('click', function () { Screen.change({ w: Screen.last.h, h: Screen.last.w }); });
+  $('dev-touch').addEventListener('click', function () { Screen.change({ touch: !Screen.last.touch }); });
+  $('dev-name').addEventListener('click', function () {
+    Screen.menu($('dev-name'), SCREENS.map(function (s) {
+      return s && {
+        label: s[0], hint: s[1] + ' × ' + s[2] + ' · ' + s[3] + 'x',
+        on: Screen.now.w === s[1] && Screen.now.h === s[2],
+        fn: function () { Screen.set({ w: s[1], h: s[2], dpr: s[3], touch: s[4] }); }
+      };
+    }));
+  });
+  $('dev-dpr').addEventListener('click', function () {
+    Screen.menu($('dev-dpr'), [1, 1.5, 2, 2.625, 3, 4].map(function (n) {
+      return { label: String(n).replace('.', ',') + 'x', on: Screen.last.dpr === n, fn: function () { Screen.change({ dpr: n }); } };
+    }));
+  });
+  each([['dev-w', 'w'], ['dev-h', 'h']], function (p) {
+    var inp = $(p[0]);
+    function commit() {
+      var v = parseInt(inp.value, 10), part = {};
+      if (v >= 50 && v <= 4096) { part[p[1]] = v; Screen.change(part); }
+      else inp.value = Screen.last[p[1]];
+    }
+    inp.addEventListener('change', commit);
+    inp.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); commit(); inp.select(); }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        inp.value = (parseInt(inp.value, 10) || 0) + (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 10 : 1);
+        commit();
+      }
+    });
+  });
+
   // ------------------------------------------------------------ Estilos
   var Side = {
     load: function () {
@@ -1887,6 +1969,7 @@
   R.onDevtools(function (event, data) {
     if (event === 'Console.messages') Con.add(data);
     else if (event === 'DOM.changed') Dom.reloadSoon();
+    else if (event === 'Device.changed') Screen.show(data);
     else if (event === 'Overlay.picked') {
       setPicking(false);
       Dom.picking = false;
@@ -1911,6 +1994,7 @@
   document.addEventListener('keydown', function (e) {
     if (e.key === 'C' && e.ctrlKey && e.shiftKey) { e.preventDefault(); setPicking(!Dom.picking); }
     if (e.key === 'Escape' && Dom.picking) setPicking(false);
+    if (e.key === 'M' && e.ctrlKey && e.shiftKey) { e.preventDefault(); Screen.toggle(); }
     if (e.key.toLowerCase() === 'f' && e.ctrlKey && !e.shiftKey) {
       e.preventDefault();
       if (state.panel === 'el') Dom.openFind();
@@ -1929,6 +2013,7 @@
   R.ready(function () {
     call('CSS.properties').then(function (list) { CSS_NAMES = list; }, function () {});
     layoutTabs();
+    call('Device.get').then(Screen.show, function () {});
     Dom.load().then(function () {
       return call('DOM.getSelected');
     }).then(function (sel) {

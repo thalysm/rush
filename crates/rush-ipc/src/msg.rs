@@ -12,7 +12,7 @@ use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -457,6 +457,9 @@ pub enum ToRenderer {
     Devtools(String),
     /// Captura de tela (`shot.rs`).
     Shot(ShotCmd),
+    /// Tela imitada pelo modo responsivo (`None`: a de verdade). O tamanho
+    /// vem no `Viewport`; aqui, px físicos por px CSS e toque.
+    Device(Option<(f32, bool)>),
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -1258,6 +1261,13 @@ impl ToRenderer {
                 crate::shot::put_cmd(&mut e, c);
                 e.finish()
             }
+            ToRenderer::Device(v) => {
+                let mut e = Enc::new(82);
+                let (dpr, touch) = v.unwrap_or((0.0, false));
+                e.f32(dpr);
+                e.bool(touch);
+                e.finish()
+            }
             ToRenderer::Prefs(p) => {
                 let mut e = Enc::new(65);
                 e.bool(p.js);
@@ -1582,6 +1592,10 @@ impl ToRenderer {
             64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
             80 => ToRenderer::Devtools(d.str(MAX_DEVTOOLS)?),
             81 => ToRenderer::Shot(crate::shot::get_cmd(&mut d)?),
+            82 => {
+                let (dpr, touch) = (d.f32()?, d.bool()?);
+                ToRenderer::Device((dpr > 0.0).then_some((dpr, touch)))
+            }
             65 => {
                 let js = d.bool()?;
                 let reduced_motion = d.bool()?;

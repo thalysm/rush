@@ -639,6 +639,11 @@ pub(crate) struct State {
     pub active_range: Option<NodeId>,
     /// Elemento pintado sob o ponteiro, dito pelo embutidor (`aim`).
     pub pointer_target: Option<NodeId>,
+    /// Elemento onde o dedo desceu (modo responsivo): recebe o gesto todo.
+    pub touch_target: Option<NodeId>,
+    /// Os eventos de mouse em curso são os que seguem um toque: os de
+    /// ponteiro já saíram.
+    pub tapping: bool,
     /// Controle `<audio>`/`<video>` sendo arrastado na barra de progresso.
     pub active_media_scrub: Option<NodeId>,
     /// Estado de cada `<audio>`/`<video>` por `NodeId`.
@@ -814,6 +819,8 @@ impl State {
             selection_cleared: false,
             active_range: None,
             pointer_target: None,
+            touch_target: None,
+            tapping: false,
             active_media_scrub: None,
             media: HashMap::new(),
             media_cmds: Vec::new(),

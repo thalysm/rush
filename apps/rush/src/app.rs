@@ -35,6 +35,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
+mod device;
 mod devtools;
 mod panels;
 mod script;
@@ -539,6 +540,10 @@ impl App {
             g.m.card_radius = 0.0;
         }
         self.devtools_split(&mut g);
+        g.stage = g.card;
+        if g.devtools.is_some() {
+            self.device_place(&mut g);
+        }
         g
     }
 
@@ -625,6 +630,9 @@ impl App {
     }
 
     fn active_zoom(&self) -> f32 {
+        if let Some((_, _, fit)) = self.device_view() {
+            return fit;
+        }
         if self.tabs.is_empty() {
             1.0
         } else {
@@ -638,7 +646,8 @@ impl App {
     }
 
     fn set_zoom(&mut self, new_zoom: f32) {
-        if self.tabs.is_empty() {
+        // A tela imitada tem o próprio ajuste.
+        if self.tabs.is_empty() || self.device_view().is_some() {
             return;
         }
         let z = ((new_zoom * 10.0).round() / 10.0).clamp(ZOOM_MIN, ZOOM_MAX);
@@ -657,10 +666,14 @@ impl App {
         let zoom = self.active_zoom();
         let card = self.geom().card;
         let phys = card_px(card, self.scale);
+        let (w, h) = match self.device_view() {
+            Some((w, h, _)) => (w, h),
+            None => (card.w / zoom, card.h / zoom),
+        };
         (
             Viewport {
-                width: (card.w / zoom).max(1.0),
-                height: (card.h / zoom).max(1.0),
+                width: w.max(1.0),
+                height: h.max(1.0),
                 scale: self.scale * zoom,
             },
             (phys.w.max(1.0) as u32, phys.h.max(1.0) as u32),
@@ -830,6 +843,7 @@ impl App {
         c.favicon = None;
         match fresh {
             Some(Ok(h)) => {
+                devtools::greet(&h, c.devtools.as_deref());
                 c.host = Some(h);
                 c.shown = false;
                 c.crashed = None;
@@ -934,6 +948,7 @@ impl App {
         match fresh {
             // Outro site: processo novo (o antigo morre com o `Host`).
             Some(Ok(h)) => {
+                devtools::greet(&h, c.devtools.as_deref());
                 c.host = Some(h);
                 c.shown = false;
             }

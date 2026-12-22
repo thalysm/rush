@@ -988,6 +988,17 @@ fn layout_state(_: &mut Runtime, _: Value, _: &[Value]) -> R {
 }
 
 /// `N.viewport()` → `[largura, altura, scrollX, scrollY, alturaDoDocumento]`.
+/// `N.device()` → [imitando uma tela, px físicos por px, toque].
+fn device(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    let d = rush_css::device();
+    let vals = [
+        Value::Bool(d.is_some()),
+        Value::Number(d.map_or(1.0, |d| ((d.dpr as f64) * 1000.0).round() / 1000.0)),
+        Value::Bool(d.is_some_and(|d| d.touch)),
+    ];
+    Ok(rt.new_array(&vals))
+}
+
 fn viewport(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     let v = with(|s| {
         [
@@ -1290,6 +1301,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("storageKey", storage_key, 2),
         ("storageLen", storage_len, 1),
         ("matchMedia", match_media, 1),
+        ("device", device, 0),
         ("fetch", fetch, 6),
         ("fetchAbort", fetch_abort, 1),
         ("bodyText", body_text, 1),

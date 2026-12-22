@@ -21,6 +21,7 @@ use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::Key;
 use winit::window::CursorIcon;
 
+use super::device::{Device, Edge};
 use super::panels::bare_host;
 use super::{card_px, key_name, App};
 use crate::host::{Host, HostEvent};
@@ -39,7 +40,7 @@ const MIN_PAGE: f32 = 180.0;
 
 /// Painel aberto numa aba.
 pub(super) struct Pane {
-    host: Option<Host>,
+    pub host: Option<Host>,
     shown: bool,
     px: Vec<u32>,
     size: (u32, u32),
@@ -60,6 +61,18 @@ pub(super) struct Pane {
     preserve: bool,
     archive: Vec<Json>,
     no_cache: bool,
+    /// Tela imitada (modo responsivo), a borda dela em arraste e o que o
+    /// painel já sabe.
+    pub device: Option<Device>,
+    pub device_drag: Option<Edge>,
+    pub device_told: String,
+}
+
+/// Processo novo da aba: já nasce com a tela imitada pelo painel.
+pub(super) fn greet(h: &Host, p: Option<&Pane>) {
+    if let Some(d) = p.and_then(|p| p.device.as_ref()) {
+        h.send(&Device::message(Some(d)));
+    }
 }
 
 /// Quem atende um método do protocolo.
@@ -123,11 +136,11 @@ fn agent_cmd(method: &str, params: Json) -> ToRenderer {
 }
 
 impl App {
-    fn pane(&self, id: TabId) -> Option<&Pane> {
+    pub(super) fn pane(&self, id: TabId) -> Option<&Pane> {
         self.tabs.get(id)?.content.as_ref()?.devtools.as_deref()
     }
 
-    fn pane_mut(&mut self, id: TabId) -> Option<&mut Pane> {
+    pub(super) fn pane_mut(&mut self, id: TabId) -> Option<&mut Pane> {
         self.tabs
             .get_mut(id)?
             .content
@@ -136,13 +149,13 @@ impl App {
             .as_deref_mut()
     }
 
-    fn active_pane(&self) -> Option<&Pane> {
+    pub(super) fn active_pane(&self) -> Option<&Pane> {
         (!self.tabs.is_empty())
             .then(|| self.tabs.active().id)
             .and_then(|id| self.pane(id))
     }
 
-    fn active_pane_mut(&mut self) -> Option<&mut Pane> {
+    pub(super) fn active_pane_mut(&mut self) -> Option<&mut Pane> {
         let id = (!self.tabs.is_empty()).then(|| self.tabs.active().id)?;
         self.pane_mut(id)
     }
@@ -200,6 +213,9 @@ impl App {
             preserve: false,
             archive: Vec::new(),
             no_cache: false,
+            device: None,
+            device_drag: None,
+            device_told: String::new(),
         }));
         self.page_valid = false;
         self.full = true;
@@ -216,6 +232,7 @@ impl App {
         }
         if let Some(h) = c.host.as_ref() {
             h.send(&agent_cmd("Agent.attach", Json::obj().with("on", false)));
+            h.send(&Device::message(None));
             let log = h.netlog();
             log.detailed
                 .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -255,10 +272,10 @@ impl App {
     /// Área da divisória (entre a página e o painel), px lógicos.
     fn devtools_splitter(g: &Geom) -> Option<Rect> {
         let d = g.devtools?;
-        Some(if d.x > g.card.right() - 1.0 {
-            Rect::new(g.card.right(), d.y, d.x - g.card.right(), d.h)
+        Some(if d.x > g.stage.right() - 1.0 {
+            Rect::new(g.stage.right(), d.y, d.x - g.stage.right(), d.h)
         } else {
-            Rect::new(d.x, g.card.bottom(), d.w, d.y - g.card.bottom())
+            Rect::new(d.x, g.stage.bottom(), d.w, d.y - g.stage.bottom())
         })
     }
 
@@ -321,6 +338,7 @@ impl App {
         for id in attach {
             self.devtools_attach(id);
         }
+        self.device_report();
         if changed {
             self.full = true;
         }
@@ -539,6 +557,7 @@ impl App {
                 .with("url", url.as_str())
                 .with("title", title.as_str())
                 .with("dock", self.cfg.s.devtools.dock.as_str())),
+            "Device.set" | "Device.get" => self.device_call(tab, method, params),
             "Pane.close" => {
                 self.close_devtools(tab);
                 Ok(Json::Bool(true))
@@ -797,6 +816,14 @@ impl App {
                 };
                 c.fill_round_rect(grip, s, col);
             }
+            let col = if p.device_drag.is_some() {
+                th.accent
+            } else {
+                Color::rgba(th.dim.r, th.dim.g, th.dim.b, 140)
+            };
+            for r in self.device_grips(g) {
+                c.fill_round_rect(Rect::new(r.x * s, r.y * s, r.w * s, r.h * s), s, col);
+            }
         }
     }
 
@@ -808,12 +835,14 @@ impl App {
         let g = self.geom();
         let (x, y) = self.mouse;
         if p.drag.is_some() || Self::devtools_splitter(&g).is_some_and(|r| r.contains(x, y)) {
-            let vertical = g.devtools.is_some_and(|d| d.x > g.card.right() - 1.0);
+            let vertical = g.devtools.is_some_and(|d| d.x > g.stage.right() - 1.0);
             w.window.set_cursor(if vertical {
                 CursorIcon::EwResize
             } else {
                 CursorIcon::NsResize
             });
+        } else if let Some(c) = self.device_cursor() {
+            w.window.set_cursor(c);
         } else if p.mouse_in {
             w.window.set_cursor(match p.cursor {
                 Cursor::Pointer => CursorIcon::Pointer,
@@ -850,6 +879,10 @@ impl App {
             self.redraw();
             return true;
         }
+        if self.device_drag(x, y) {
+            self.devtools_cursor();
+            return true;
+        }
         let inside = dev.contains(x, y);
         let was = self.active_pane().is_some_and(|p| p.mouse_in);
         let down = self.active_pane().is_some_and(|p| p.mouse_down);
@@ -871,7 +904,9 @@ impl App {
         if was {
             self.devtools_input(InputEvent::MouseLeave);
         }
-        if Self::devtools_splitter(&g).is_some_and(|r| r.contains(x, y)) {
+        if Self::devtools_splitter(&g).is_some_and(|r| r.contains(x, y))
+            || self.device_cursor().is_some()
+        {
             self.devtools_cursor();
             return true;
         }
@@ -897,6 +932,9 @@ impl App {
             }
             self.full = true;
             self.redraw();
+            return true;
+        }
+        if self.device_press(button) {
             return true;
         }
         if !dev.contains(x, y) {
@@ -928,6 +966,11 @@ impl App {
     }
 
     pub(super) fn devtools_release(&mut self, button: MouseButton) -> bool {
+        if self.device_release() {
+            self.full = true;
+            self.redraw();
+            return true;
+        }
         let Some(p) = self.active_pane() else {
             return false;
         };
@@ -1038,8 +1081,10 @@ impl App {
     /// Com o painel em foco, alguns atalhos do navegador são dele (a busca
     /// na árvore em vez da busca na página). `true` se ficou com o painel.
     pub(super) fn devtools_action(&mut self, a: crate::shortcuts::Action) -> bool {
-        let (key, ctrl) = match a {
-            crate::shortcuts::Action::Find => ("f", true),
+        let (key, ctrl, shift) = match a {
+            crate::shortcuts::Action::Find => ("f", true, false),
+            // Com o teclado no painel, é o modo de tela responsiva.
+            crate::shortcuts::Action::MuteTab => ("M", true, true),
             _ => return false,
         };
         self.devtools_type(InputEvent::KeyDown {
@@ -1048,6 +1093,7 @@ impl App {
             text: String::new(),
             mods: Mods {
                 ctrl,
+                shift,
                 ..Default::default()
             },
             repeat: false,

@@ -139,6 +139,17 @@ fn prelude_source() -> &'static str {
 /// Embutidos da linguagem que o `rush-js` ainda nÃ£o tem (sÃ³ os que faltam).
 const BUILTINS: &str = include_str!("builtins.js");
 
+/// Momento de um gesto de toque ([`WebRuntime::touch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+    Start,
+    Move,
+    /// O navegador assumiu o gesto para rolar a página (`pointercancel`).
+    Take,
+    End,
+    Cancel,
+}
+
 /// ConfiguraÃ§Ã£o de uma pÃ¡gina com JS.
 pub struct Options {
     /// Tamanho da janela em px CSS.
@@ -785,6 +796,70 @@ impl WebRuntime {
             dom::call_hook(rt, "resized", &[]);
             checkpoint(rt);
         });
+    }
+
+    /// O modo responsivo trocou a tela imitada ([`rush_css::set_device`]).
+    pub fn device_changed(&mut self, page: &mut Page) {
+        self.st_mut().computed = None;
+        self.inside(page, |rt| {
+            dom::call_hook(rt, "deviceChanged", &[]);
+            checkpoint(rt);
+        });
+    }
+
+    /// Dedo na tela: eventos de ponteiro e de toque, sempre no elemento onde
+    /// ele desceu. Devolve `false` se a página cancelou o evento de toque.
+    pub fn touch(
+        &mut self,
+        page: &mut Page,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+        mods: Modifiers,
+        scrolling: bool,
+    ) -> bool {
+        if phase == TouchPhase::Start {
+            let t = self.hit_test(page, x, y);
+            self.st_mut().touch_target = t;
+        }
+        let Some(target) = self.st().touch_target else {
+            return true;
+        };
+        if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+            self.st_mut().touch_target = None;
+        }
+        let name = match phase {
+            TouchPhase::Start => "start",
+            TouchPhase::Move => "move",
+            TouchPhase::Take => "take",
+            TouchPhase::End => "end",
+            TouchPhase::Cancel => "cancel",
+        };
+        let bits = mods.ctrl as u8
+            | (mods.shift as u8) << 1
+            | (mods.alt as u8) << 2
+            | (mods.meta as u8) << 3;
+        self.inside(page, |rt| {
+            let t = wrap::wrap(rt, target);
+            let name = rt.new_string(name);
+            let args = [
+                name,
+                t,
+                Value::Number(x as f64),
+                Value::Number(y as f64),
+                Value::Number(bits as f64),
+                Value::Bool(scrolling),
+            ];
+            let r = dom::call_hook(rt, "touch", &args);
+            checkpoint(rt);
+            scripts::pump(rt);
+            !matches!(r, Value::Bool(false))
+        })
+    }
+
+    /// Enquanto ligado, os eventos de mouse são os que seguem um toque.
+    pub fn set_tapping(&mut self, on: bool) {
+        self.st_mut().tapping = on;
     }
 
     /// A pÃ¡gina rolou (pelo usuÃ¡rio): atualiza `scrollY` e dispara `scroll`.
@@ -2076,6 +2151,9 @@ fn mouse_event(
     bubbles: bool,
     cancelable: bool,
 ) -> bool {
+    if class == "PointerEvent" && with(|s| s.tapping) {
+        return true;
+    }
     let t = wrap::wrap(rt, target);
     let init = rt.new_object();
     let _ = rt.set(init, "bubbles", Value::Bool(bubbles));

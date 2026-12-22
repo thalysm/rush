@@ -657,6 +657,32 @@ impl PageJs {
         self.web.mouse_up(page, x, y, button, mods)
     }
 
+    /// O modo responsivo trocou a tela imitada.
+    pub fn device_changed(&mut self, page: &mut Page) {
+        self.web.device_changed(page);
+    }
+
+    /// Gesto de toque (ver [`WebRuntime::touch`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn touch(
+        &mut self,
+        page: &mut Page,
+        phase: rush_webapi::TouchPhase,
+        x: f32,
+        y: f32,
+        mods: Modifiers,
+        scrolling: bool,
+        viewport: (f32, f32),
+        m: &dyn TextMeasurer,
+    ) -> bool {
+        self.boxes_for_click(page, viewport, m);
+        self.web.touch(page, phase, x, y, mods, scrolling)
+    }
+
+    pub fn set_tapping(&mut self, on: bool) {
+        self.web.set_tapping(on);
+    }
+
     /// Ponteiro sobre a página (só com as caixas em dia: nada de layout
     /// extra a cada movimento).
     pub fn mouse_move(&mut self, page: &mut Page, x: f32, y: f32) {

@@ -21,6 +21,8 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
         },
         ToRenderer::Privileged(r#"{"type":"settings","data":{}}"#.into()),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
+        ToRenderer::Device(None),
+        ToRenderer::Device(Some((2.625, true))),
         ToRenderer::Shot(ShotCmd::Freeze),
         ToRenderer::Shot(ShotCmd::Release),
         ToRenderer::Shot(ShotCmd::Pick {

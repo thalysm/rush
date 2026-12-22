@@ -208,7 +208,7 @@ impl App {
     }
 
     pub(super) fn top_geom(&self) -> TopGeom {
-        TopGeom::new(self.geom().card, self.compact || self.fullscreen.is_some())
+        TopGeom::new(self.geom().stage, self.compact || self.fullscreen.is_some())
     }
 
     pub(super) fn top_hit(&self, x: f32, y: f32) -> Option<TopHit> {
@@ -225,7 +225,7 @@ impl App {
             || self.url_drag
             || self.ctx_menu.is_some();
         let open = self.top_allowed()
-            && (pinned() || stays_open(self.top.open, y, self.geom().card.y, busy));
+            && (pinned() || stays_open(self.top.open, y, self.geom().stage.y, busy));
         if open != self.top.open {
             self.top.open = open;
             self.top.pressed = None;

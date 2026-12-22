@@ -557,6 +557,22 @@ static VS_TICK_US: crate::vstats::Stat = crate::vstats::Stat::new();
 static VS_REBUILD: crate::vstats::Stat = crate::vstats::Stat::new();
 static VS_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
+/// Gesto de toque em curso (o botão esquerdo do mouse no modo responsivo).
+struct Finger {
+    start: (f32, f32),
+    last: (f32, f32),
+    at: Instant,
+    /// Velocidade vertical (px por ms), para o deslize ao soltar.
+    speed: f32,
+    /// A página cancelou o começo do gesto: a rolagem é dela.
+    claimed: bool,
+    moved: bool,
+    scrolling: bool,
+}
+
+/// Quanto o dedo pode tremer e ainda ser um toque (px CSS).
+const TOUCH_SLOP: f32 = 10.0;
+
 struct Renderer {
     /// Agente das ferramentas de desenvolvedor (`renderer/devtools.rs`).
     devtools: devtools::Agent,
@@ -592,6 +608,8 @@ struct Renderer {
     awaiting_ack: bool,
     last_input: u64,
     mouse: Option<(f32, f32)>,
+    /// Dedo na tela (modo responsivo com toque).
+    finger: Option<Finger>,
     hover_link: Option<String>,
     cursor: Cursor,
     rehover: bool,
@@ -740,6 +758,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         awaiting_ack: false,
         last_input: 0,
         mouse: None,
+        finger: None,
         hover_link: None,
         cursor: Cursor::Default,
         rehover: false,
@@ -1550,6 +1569,7 @@ impl Renderer {
                 }
             }
             ToRenderer::Shot(c) => self.shot_command(c),
+            ToRenderer::Device(d) => self.set_device(d),
             // Respondidos na thread leitora.
             ToRenderer::FetchDone { .. }
             | ToRenderer::CookieValue { .. }
@@ -2169,7 +2189,21 @@ impl Renderer {
                 _ => {}
             }
         }
+        let touch = rush_css::device().is_some_and(|d| d.touch);
         match ev {
+            InputEvent::MouseMove { x, y } if touch => self.finger_move(x, y),
+            InputEvent::MouseDown {
+                x,
+                y,
+                button: Button::Left,
+                mods: m,
+            } if touch => self.finger_down(x, y, m),
+            InputEvent::MouseUp {
+                x,
+                y,
+                button: Button::Left,
+                mods: m,
+            } if touch => self.finger_up(x, y, m),
             InputEvent::MouseMove { x, y } => {
                 self.mouse = Some((x, y));
                 self.mouse_move(x, y);
@@ -2702,6 +2736,146 @@ impl Renderer {
             url: resolved,
             disposition,
         });
+    }
+
+    // -------------------------------------------- modo de tela responsiva
+
+    fn set_device(&mut self, d: Option<(f32, bool)>) {
+        let new = d.map(|(dpr, touch)| rush_css::Device {
+            dpr: dpr.clamp(0.25, 8.0),
+            touch,
+        });
+        if rush_css::device() == new {
+            return;
+        }
+        rush_css::set_device(new);
+        self.finger = None;
+        self.full = true;
+        if let Some(p) = self.page.as_mut() {
+            // As media queries mudaram: estilos e layout do zero.
+            p.live = None;
+            p.force_image_sync = true;
+            if let Some(js) = p.js.as_mut() {
+                js.device_changed(&mut p.page);
+            }
+        }
+        if new.is_some_and(|d| d.touch) {
+            self.mouse = None;
+            self.hover(None);
+            self.set_link(None);
+        }
+        let _ = self.tx.send(Event::Js);
+    }
+
+    fn touch_event(&mut self, phase: rush_webapi::TouchPhase, x: f32, y: f32, m: Mods) -> bool {
+        let view = (self.view.width, self.view.height);
+        let scrolling = self.finger.as_ref().is_some_and(|f| f.scrolling);
+        let Some(p) = self.page.as_mut() else {
+            return true;
+        };
+        let Some(js) = p.js.as_mut() else { return true };
+        self.fonts.set_scope(Some(p.font_owner));
+        js.touch(
+            &mut p.page,
+            phase,
+            x,
+            y,
+            mods(m),
+            scrolling,
+            view,
+            &self.fonts,
+        )
+    }
+
+    /// O botão do mouse faz as vezes do dedo.
+    fn finger_down(&mut self, x: f32, y: f32, m: Mods) {
+        self.finger = None;
+        self.aim(x, y);
+        let ok = self.touch_event(rush_webapi::TouchPhase::Start, x, y, m);
+        self.finger = Some(Finger {
+            start: (x, y),
+            last: (x, y),
+            at: Instant::now(),
+            speed: 0.0,
+            claimed: !ok,
+            moved: false,
+            scrolling: false,
+        });
+    }
+
+    fn finger_move(&mut self, x: f32, y: f32) {
+        use rush_webapi::TouchPhase;
+        let Some(f) = self.finger.as_mut() else {
+            return;
+        };
+        let (dx, dy) = (x - f.last.0, y - f.last.1);
+        let ms = f.at.elapsed().as_secs_f32() * 1000.0;
+        f.speed = f.speed * 0.4 + dy / ms.max(1.0) * 0.6;
+        f.last = (x, y);
+        f.at = Instant::now();
+        let first = !f.moved;
+        f.moved |= (x - f.start.0).hypot(y - f.start.1) > TOUCH_SLOP;
+        if !f.moved {
+            return;
+        }
+        let ok = self.touch_event(TouchPhase::Move, x, y, Mods::default());
+        let Some(f) = self.finger.as_mut() else {
+            return;
+        };
+        if first && !ok {
+            f.claimed = true;
+        }
+        if f.claimed || !ok {
+            return;
+        }
+        let start = f.start;
+        if !f.scrolling {
+            f.scrolling = true;
+            self.touch_event(TouchPhase::Take, x, y, Mods::default());
+        }
+        // O conteúdo acompanha o dedo; a caixa que rola é a de onde ele
+        // desceu.
+        let here = self.mouse.replace(start);
+        if dx != 0.0 {
+            if let Some(p) = self.page.as_mut() {
+                if let Some(live) = p.live.as_mut() {
+                    live.scroll_box_at(start.0, start.1 + p.scroll_y, -dx, 0.0);
+                }
+            }
+        }
+        if dy != 0.0 {
+            self.scroll_by(-dy, 0.0);
+        }
+        self.mouse = here;
+    }
+
+    fn finger_up(&mut self, x: f32, y: f32, m: Mods) {
+        let ok = self.touch_event(rush_webapi::TouchPhase::End, x, y, m);
+        let Some(f) = self.finger.take() else { return };
+        if f.moved {
+            // Solto em movimento, o conteúdo desliza mais um pouco.
+            if f.scrolling && f.speed.abs() > 0.2 && f.at.elapsed() < Duration::from_millis(80) {
+                let here = self.mouse.replace(f.start);
+                self.scroll_by(-f.speed * 260.0, 600.0);
+                self.mouse = here;
+            }
+            return;
+        }
+        if !ok || f.claimed {
+            return;
+        }
+        // Toque parado: os eventos de mouse vêm depois, como em um celular.
+        self.set_tapping(true);
+        self.mouse_move(x, y);
+        self.mouse_down(x, y, Button::Left, m);
+        self.mouse_up(x, y, Button::Left, m);
+        self.set_tapping(false);
+    }
+
+    fn set_tapping(&mut self, on: bool) {
+        if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
+            js.set_tapping(on);
+        }
     }
 
     fn click(&mut self, x: f32, y: f32, button: Button, m: Mods) {
@@ -3888,6 +4062,7 @@ mod tests {
             awaiting_ack: false,
             last_input: 0,
             mouse: None,
+            finger: None,
             hover_link: None,
             cursor: Cursor::Default,
             rehover: false,

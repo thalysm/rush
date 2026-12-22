@@ -1340,3 +1340,50 @@ fn hidden_element_geometry_skips_layout() {
     );
     assert_eq!(r, "120");
 }
+
+/// Modo responsivo: DPR e toque da tela imitada, e o gesto de um dedo.
+#[test]
+fn emulated_device_reports_touch_and_dispatches_it() {
+    let (mut page, mut web) = page_with(
+        r#"<body style="margin:0"><div id="a" style="height:100px"></div></body>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 400.0, 200.0, &DummyMeasurer);
+    let what =
+        "[devicePixelRatio, navigator.maxTouchPoints, 'ontouchstart' in window, matchMedia('(pointer: coarse)').matches].join()";
+    assert_eq!(eval(&mut page, &mut web, what), "1,0,false,false");
+    rush_css::set_device(Some(rush_css::Device {
+        dpr: 3.0,
+        touch: true,
+    }));
+    web.device_changed(&mut page);
+    assert_eq!(eval(&mut page, &mut web, what), "3,5,true,true");
+    eval(
+        &mut page,
+        &mut web,
+        "window.ev = []; var a = document.getElementById('a');
+         ['pointerdown', 'touchstart', 'touchmove', 'pointerup', 'touchend', 'mousedown', 'click'].forEach(function (t) {
+           a.addEventListener(t, function (e) {
+             ev.push(t + (e.changedTouches ? ':' + e.changedTouches[0].clientX + '/' + e.touches.length : e.pointerType ? ':' + e.pointerType : ''));
+           });
+         });
+         a.ontouchstart = function (e) { e.preventDefault(); }",
+    );
+    use rush_webapi::TouchPhase as T;
+    let m = rush_webapi::Modifiers::default();
+    assert!(!web.touch(&mut page, T::Start, 10.0, 20.0, m, false));
+    // O gesto é do elemento onde começou, mesmo fora dele.
+    assert!(web.touch(&mut page, T::Move, 10.0, 180.0, m, false));
+    assert!(web.touch(&mut page, T::End, 12.0, 180.0, m, false));
+    web.set_tapping(true);
+    web.click(&mut page, 10.0, 20.0, rush_webapi::Button::Left, m);
+    web.set_tapping(false);
+    assert_eq!(
+        eval(&mut page, &mut web, "ev.join(' ')"),
+        "pointerdown:touch touchstart:10/1 touchmove:10/1 pointerup:touch touchend:12/0 mousedown click"
+    );
+    rush_css::set_device(None);
+    web.device_changed(&mut page);
+    assert_eq!(eval(&mut page, &mut web, what), "1,0,false,false");
+}
