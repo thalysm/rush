@@ -94,6 +94,7 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         Pseudo::ReadOnly(_) => &["readonly", "disabled", "contenteditable"],
         Pseudo::Link => &["href"],
         Pseudo::PopoverOpen => &["popover"],
+        Pseudo::Fullscreen => &["data-rush-fullscreen"],
         Pseudo::FirstChild
         | Pseudo::LastChild
         | Pseudo::OnlyChild
