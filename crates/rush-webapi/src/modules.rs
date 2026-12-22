@@ -66,6 +66,13 @@ pub(crate) fn scan_dynamic(src: &str) -> Vec<String> {
             continue;
         };
         let spec = &rest[..end];
+        // `import("./" + nome)`: só o prefixo é literal; não há o que buscar.
+        if !matches!(
+            rest[end + 1..].trim_start().as_bytes().first(),
+            Some(b')' | b',')
+        ) {
+            continue;
+        }
         if spec.is_empty() || spec.contains("${") || spec.contains('\n') || spec.len() > 512 {
             continue;
         }
@@ -680,7 +687,15 @@ pub(crate) fn install_loader(rt: &mut Runtime) {
 
 #[cfg(test)]
 mod tests {
-    use super::scan_imports;
+    use super::{scan_dynamic, scan_imports};
+
+    #[test]
+    fn so_import_dinamico_literal() {
+        // GitHub e MDN pediam o prefixo de `import("./" + nome)` à rede.
+        let src =
+            "import('./a.js');import(\"./\"+x+\".js\");import(`./b.js`, {});import(\"./c.js\" )";
+        assert_eq!(scan_dynamic(src), ["./a.js", "./b.js", "./c.js"]);
+    }
 
     #[test]
     fn imports_after_a_short_leading_statement() {

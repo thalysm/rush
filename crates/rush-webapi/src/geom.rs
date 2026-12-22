@@ -66,6 +66,34 @@ pub(crate) fn rect_in(s: &State, id: NodeId) -> Option<BoxRect> {
     s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied())
 }
 
+/// Tamanho da caixa antes das transformações. O layout entrega o retângulo
+/// que a envolve já transformada: com a parte linear `[a c; b d]` das
+/// matrizes dela e dos ancestrais, ele mede `|a|w + |c|h` por
+/// `|b|w + |d|h`, e as duas contas se resolvem para `w` e `h`.
+pub(crate) fn untransformed(s: &State, id: NodeId) -> Option<[f32; 2]> {
+    let r = rect_in(s, id)?;
+    let Some(styles) = s.styles() else {
+        return Some([r.w, r.h]);
+    };
+    let mut m = rush_gfx::Affine::IDENTITY;
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if let Some(st) = styles.get(n).filter(|st| st.has_transform()) {
+            // Só a parte linear interessa: ela não depende do tamanho.
+            m = st.transform_matrix(0.0, 0.0).then(&m);
+        }
+        cur = s.doc.parent(n);
+    }
+    let [a, b, c, d] = [m.a, m.b, m.c, m.d].map(f32::abs);
+    let det = a * d - b * c;
+    if (a, b, c, d) == (1.0, 0.0, 0.0, 1.0) || det.abs() < 1e-4 {
+        return Some([r.w, r.h]);
+    }
+    let w = (d * r.w - c * r.h) / det;
+    let h = (a * r.h - b * r.w) / det;
+    Some([w.max(0.0), h.max(0.0)])
+}
+
 struct FallbackMeasurer;
 
 impl rush_gfx::TextMeasurer for FallbackMeasurer {
@@ -129,12 +157,16 @@ fn needs_sync_layout(s: &State, id: NodeId) -> bool {
 
 /// Estilos guardados entre layouts síncronos (ver [`sync_styles`]).
 pub(crate) struct SyncStyles {
-    styles: rush_style::Styles,
+    pub(crate) styles: rush_style::Styles,
     memo: rush_style::StyleMemo,
     /// Documento e posição do diário dele quando os estilos foram feitos.
     doc: (u64, u64),
     /// Janela, tema e geração das folhas.
     key: (u32, u32, bool, u64),
+    /// Elemento com o foco no último cálculo.
+    focus: Option<NodeId>,
+    /// Contêineres medidos, se as folhas têm `@container`.
+    containers: Option<Vec<rush_style::ContainerBox>>,
     /// Conjuntos de invalidação das folhas (alcance de cada atributo).
     inv: rush_style::Invalidation,
     /// Subárvores já diagramadas que não mudaram.
@@ -208,11 +240,17 @@ fn forced_nodes(
             has_context(&mut mark, node);
         }
         match c {
-            Change::Full => return None,
+            Change::Full => {
+                why_full(|| "mudança do documento inteiro".into());
+                return None;
+            }
             Change::Attr { node, detail, .. } => {
                 let node = *node;
                 match inv.scope(detail.as_deref()) {
-                    rush_style::Scope::Document => return None,
+                    rush_style::Scope::Document => {
+                        why_full(|| format!("atributo com alcance no documento: {detail:?}"));
+                        return None;
+                    }
                     rush_style::Scope::Node => {
                         if let Some(m) = mark.get_mut(node.index()) {
                             *m = true;
@@ -230,7 +268,10 @@ fn forced_nodes(
                 }
             }
             Change::Subtree(node) => subtree(&mut whole, &mut mark, *node),
-            Change::Children(node) if inv.children_flip_deep_has(doc, *node) => return None,
+            Change::Children(node) if inv.children_flip_deep_has(doc, *node) => {
+                why_full(|| "filhos que mudam um :has() profundo".into());
+                return None;
+            }
             Change::Children(node) if inv.children_reach_subtrees() => {
                 subtree(&mut whole, &mut mark, *node)
             }
@@ -248,7 +289,20 @@ fn forced_nodes(
         .map(|i| NodeId(i as u32))
         .collect();
     // Metade do documento ou mais: a cascata inteira sai mais barata.
-    (out.len() <= n / 2).then_some(out)
+    if out.len() > n / 2 {
+        why_full(|| format!("{} de {n} nós, por {changes:.6?}", out.len()));
+        return None;
+    }
+    Some(out)
+}
+
+/// `RUSH_DEBUG_STYLE=1`: por que o layout síncrono refez a cascata inteira.
+fn why_full(why: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("RUSH_DEBUG_STYLE").is_some()) {
+        let w: String = why().chars().take(400).collect();
+        eprintln!("[estilo] cascata inteira (leitura do JS): {w}");
+    }
 }
 
 /// Estilos para o layout síncrono. Leituras de geometria em sequência (um
@@ -256,7 +310,7 @@ fn forced_nodes(
 /// agora só o que mudou desde a última é recalculado, e o cache de layout
 /// guarda as subárvores que não mudaram. Deixa os estilos em
 /// `s.sync_styles`.
-fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
+pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
     let key = (
         ctx.viewport_w.to_bits(),
         ctx.viewport_h.to_bits(),
@@ -264,12 +318,33 @@ fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         s.sheets_gen,
     );
     let doc = &s.doc;
+    let focus = rush_style::focused();
     let mut old_inv = None;
     if let Some(mut c) = s.sync_styles.take() {
-        let forced = (c.key == key && c.doc.0 == doc.serial())
+        let same = c.key == key
+            && c.doc.0 == doc.serial()
+            && c.containers
+                .as_ref()
+                .map_or(true, |l| *l == rush_style::containers());
+        if same && c.doc.1 == doc.journal_pos() && c.focus == focus {
+            s.sync_styles = Some(c);
+            return;
+        }
+        let forced = same
             .then(|| doc.changes_since(c.doc.1))
             .flatten()
-            .and_then(|ch| forced_nodes(doc, &c.inv, ch));
+            .and_then(|ch| forced_nodes(doc, &c.inv, ch))
+            .map(|mut f| {
+                if c.focus != focus {
+                    let known = |n: &NodeId| n.index() < doc.len();
+                    f.extend(rush_style::focus_affected(
+                        doc,
+                        c.focus.filter(known),
+                        focus.filter(known),
+                    ));
+                }
+                f
+            });
         if let Some(forced) = forced {
             let changed =
                 rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced);
@@ -277,8 +352,14 @@ fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             let moved: Vec<NodeId> = changed.into_iter().map(|(n, _)| n).collect();
             c.layout_cache.invalidate_nodes(doc, &moved);
             c.doc.1 = doc.journal_pos();
+            c.focus = focus;
             s.sync_styles = Some(c);
             return;
+        }
+        if !same {
+            why_full(|| format!("chave {:?} → {key:?}, ou documento/contêineres", c.key));
+        } else if doc.changes_since(c.doc.1).is_none() {
+            why_full(|| "diário do documento já descartado".into());
         }
         if c.key.3 == key.3 {
             old_inv = Some(c.inv);
@@ -291,6 +372,8 @@ fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         memo,
         doc: (doc.serial(), doc.journal_pos()),
         key,
+        focus,
+        containers: rush_style::uses_containers(&s.sheets).then(rush_style::containers),
         inv,
         layout_cache: rush_layout::LayoutCache::new(),
     }));
@@ -635,6 +718,9 @@ macro_rules! dim {
             let v = with(|$s| {
                 $s.geometry_used = true;
                 let $b = rect_in_sync($s, $id).unwrap_or_default();
+                if $s.styles().is_none() {
+                    crate::computed::ensure_styles($s);
+                }
                 $e
             });
             Ok(Value::Number((v as f64).round()))
@@ -642,26 +728,26 @@ macro_rules! dim {
     };
 }
 
-dim!(offset_width, |s, id, b| b.w);
-dim!(offset_height, |s, id, b| b.h);
+dim!(offset_width, |s, id, b| untransformed(s, id)
+    .map_or(b.w, |z| z[0]));
+dim!(offset_height, |s, id, b| untransformed(s, id)
+    .map_or(b.h, |z| z[1]));
 dim!(offset_left, |s, id, b| {
-    let p = offset_parent_of(s, id)
-        .and_then(|p| rect_in(s, p))
-        .unwrap_or_default();
-    b.x - p.x
+    let _ = b;
+    offset_pos(s, id)[0]
 });
 dim!(offset_top, |s, id, b| {
-    let p = offset_parent_of(s, id)
-        .and_then(|p| rect_in(s, p))
-        .unwrap_or_default();
-    b.y - p.y
+    let _ = b;
+    offset_pos(s, id)[1]
 });
 dim!(
     client_width,
     |s, id, b| if Some(id) == s.doc.document_element() {
         s.viewport.0
     } else {
-        s.box_scrolls.get(&id).map_or(b.w, |c| c.size[0])
+        s.box_scrolls
+            .get(&id)
+            .map_or_else(|| inner_size(s, id, b)[0], |c| c.size[0])
     }
 );
 dim!(
@@ -669,7 +755,9 @@ dim!(
     |s, id, b| if Some(id) == s.doc.document_element() {
         s.viewport.1
     } else {
-        s.box_scrolls.get(&id).map_or(b.h, |c| c.size[1])
+        s.box_scrolls
+            .get(&id)
+            .map_or_else(|| inner_size(s, id, b)[1], |c| c.size[1])
     }
 );
 /// Tamanho do conteúdo de um elemento (`scrollWidth`/`scrollHeight`): o da
@@ -679,7 +767,16 @@ fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
     if let Some(c) = s.box_scrolls.get(&id) {
         return [c.size[0] + c.max[0], c.size[1] + c.max[1]];
     }
-    let (mut right, mut bottom) = (b.x + b.w, b.y + b.h);
+    // Sem as bordas; num elemento de linha é zero, como `clientWidth`.
+    let inner = inner_size(s, id, b);
+    if inner == [0.0; 2] {
+        return inner;
+    }
+    let (left, top) = s
+        .styles()
+        .and_then(|x| x.get(id))
+        .map_or((b.x, b.y), |st| (b.x + border(st, 3), b.y + border(st, 0)));
+    let (mut right, mut bottom) = (left + inner[0], top + inner[1]);
     if let Some((_, boxes)) = s.boxes.as_ref() {
         let mut stack: Vec<NodeId> = s.doc.children(id).collect();
         while let Some(n) = stack.pop() {
@@ -695,7 +792,7 @@ fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
             }
         }
     }
-    [right - b.x, bottom - b.y]
+    [right - left, bottom - top]
 }
 
 dim!(scroll_width, |s, id, b| if is_root_scroller(s, id) {
@@ -709,21 +806,88 @@ dim!(scroll_height, |s, id, b| if is_root_scroller(s, id) {
     content_extent(s, id, b)[1]
 });
 
+/// `clientWidth`/`clientHeight`: a caixa sem as bordas (zero num elemento
+/// de linha, como manda o CSSOM View).
+fn inner_size(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
+    let [w, h] = untransformed(s, id).unwrap_or([b.w, b.h]);
+    let Some(st) = s.styles().and_then(|x| x.get(id)) else {
+        return [w, h];
+    };
+    let item = s
+        .doc
+        .parent(id)
+        .and_then(|p| s.styles()?.get(p))
+        .is_some_and(|p| p.display.is_flex() || p.display.is_grid());
+    if st.display == rush_style::Display::Inline && !item {
+        return [0.0; 2];
+    }
+    [
+        (w - border(st, 1) - border(st, 3)).max(0.0),
+        (h - border(st, 0) - border(st, 2)).max(0.0),
+    ]
+}
+
+fn border(st: &rush_style::ComputedStyle, i: usize) -> f32 {
+    if st.border_style[i] {
+        st.border_width[i]
+    } else {
+        0.0
+    }
+}
+
+/// `offsetLeft`/`offsetTop`: da borda interna do `offsetParent` até a caixa
+/// antes da transformação dela mesma.
+fn offset_pos(s: &State, id: NodeId) -> [f32; 2] {
+    let Some(b) = rect_in(s, id) else {
+        return [0.0; 2];
+    };
+    let mut at = [b.x, b.y];
+    let own = s.styles().and_then(|x| x.get(id));
+    if let Some(st) = own.filter(|st| st.has_transform()) {
+        let [w, h] = untransformed(s, id).unwrap_or([b.w, b.h]);
+        let m = st.transform_matrix(w, h);
+        // Canto do retângulo que envolve a caixa transformada.
+        let corner = |a: f32, c: f32, e: f32| e + (a * w).min(0.0) + (c * h).min(0.0);
+        at[0] -= corner(m.a, m.c, m.e);
+        at[1] -= corner(m.b, m.d, m.f);
+    }
+    let Some(p) = offset_parent_of(s, id) else {
+        return at;
+    };
+    let r = rect_in(s, p).unwrap_or_default();
+    let (left, top) = s
+        .styles()
+        .and_then(|x| x.get(p))
+        // O `<body>` sem posição mede a partir da página.
+        .filter(|st| !s.doc.is_tag(p, "body") || st.position != rush_style::Position::Static)
+        .map_or((0.0, 0.0), |st| (r.x + border(st, 3), r.y + border(st, 0)));
+    [at[0] - left, at[1] - top]
+}
+
+/// CSSOM View: o ancestral posicionado (ou que contém posicionados) mais
+/// próximo, a célula ou a tabela, ou o `<body>`. `None` para quem não tem
+/// caixa, para o `<body>` e para `position: fixed`.
 fn offset_parent_of(s: &State, id: NodeId) -> Option<NodeId> {
+    use rush_style::Position;
+    let styles = s.styles();
+    let own = styles.and_then(|x| x.get(id));
+    if s.doc.is_tag(id, "body")
+        || Some(id) == s.doc.document_element()
+        || own.is_some_and(|st| {
+            st.position == Position::Fixed || st.display == rush_style::Display::None
+        })
+    {
+        return None;
+    }
+    let fixed_flow = own.map_or(true, |st| st.position == Position::Static);
     let mut cur = s.doc.parent(id);
     while let Some(c) = cur {
-        if s.doc.is_tag(c, "body") {
-            return Some(c);
-        }
-        if let Some(st) = s
-            .doc
-            .element(c)
-            .and_then(|e| e.attr("style"))
-            .filter(|st| st.contains("position"))
-        {
-            if !st.contains("static") {
-                return Some(c);
-            }
+        let cell = fixed_flow && ["td", "th", "table"].iter().any(|t| s.doc.is_tag(c, t));
+        let holds = styles
+            .and_then(|x| x.get(c))
+            .is_some_and(|st| st.position != Position::Static || st.contains_fixed());
+        if cell || holds || s.doc.is_tag(c, "body") {
+            return s.doc.element(c).map(|_| c);
         }
         cur = s.doc.parent(c);
     }
@@ -732,12 +896,11 @@ fn offset_parent_of(s: &State, id: NodeId) -> Option<NodeId> {
 
 fn offset_parent(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let p = with(|s| offset_parent_of(s, id));
+    let p = with(|s| {
+        crate::computed::ensure_styles(s);
+        offset_parent_of(s, id)
+    });
     Ok(wrap_opt(rt, p))
-}
-
-fn zero(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(Value::Number(0.0))
 }
 
 fn scroll_top(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -981,6 +1144,26 @@ pub(crate) fn inner_text(s: &State, id: NodeId) -> String {
     out.trim().to_string()
 }
 
+/// Largura da borda do lado `i` (0 = cima, 3 = esquerda).
+fn border_side(rt: &mut Runtime, this: Value, i: usize) -> R {
+    let id = this_node(rt, this)?;
+    let w = with(|s| {
+        crate::computed::ensure_styles(s);
+        let st = s.styles()?.get(id)?;
+        (st.border_style[i] && st.display != rush_style::Display::Inline)
+            .then(|| st.border_width[i].round())
+    });
+    Ok(Value::Number(w.unwrap_or(0.0) as f64))
+}
+
+fn client_top(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    border_side(rt, this, 0)
+}
+
+fn client_left(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    border_side(rt, this, 3)
+}
+
 pub(crate) fn install(rt: &mut Runtime, element: Value, html: Value) {
     let acc = |rt: &mut Runtime,
                p: Value,
@@ -997,8 +1180,8 @@ pub(crate) fn install(rt: &mut Runtime, element: Value, html: Value) {
     rt.define_function(element, "scrollBy", el_scroll_by, 2);
     acc(rt, element, "clientWidth", client_width, None);
     acc(rt, element, "clientHeight", client_height, None);
-    acc(rt, element, "clientTop", zero, None);
-    acc(rt, element, "clientLeft", zero, None);
+    acc(rt, element, "clientTop", client_top, None);
+    acc(rt, element, "clientLeft", client_left, None);
     acc(rt, element, "scrollWidth", scroll_width, None);
     acc(rt, element, "scrollHeight", scroll_height, None);
     acc(rt, element, "scrollTop", scroll_top, Some(set_scroll_top));

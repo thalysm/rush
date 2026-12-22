@@ -28,6 +28,7 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, c, "time", noop, 0);
     method(rt, c, "timeEnd", noop, 0);
     method(rt, c, "timeLog", noop, 0);
+    method(rt, c, "timeStamp", noop, 0);
     method(rt, c, "count", noop, 0);
     method(rt, c, "clear", clear, 0);
     method(rt, c, "assert", assert, 0);
@@ -526,7 +527,7 @@ fn fmt_special(
         ObjKind::RegExp(_) => S::RegExp,
         ObjKind::Date(t) => S::Date(*t),
         ObjKind::BigInt(_) => S::Big,
-        ObjKind::Proxy(p) => S::Proxy(p.target),
+        ObjKind::Proxy(p) if p.native.is_none() => S::Proxy(p.target),
         ObjKind::TypedArray(t) => S::Typed(ta_name(t.kind)),
         ObjKind::ArrayBuffer(_) => S::Buffer,
         ObjKind::WeakMap(_) => S::Weak("WeakMap"),

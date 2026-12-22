@@ -140,11 +140,18 @@ pub(crate) enum Op {
     /// `[f this array]`
     CallSpread,
     NewSpread,
-    /// `[args...]` → `[resultado]` (constrói a superclasse).
+    /// `[F]` → `[superclasse]` (o protótipo da função ativa).
+    SuperParent,
+    /// `[superclasse args...]` → `[resultado]` (constrói a superclasse).
     SuperCall(u32),
     SuperCallSpread,
-    /// `[resultado]` → `[this]`: liga o `this` e inicializa os campos.
+    /// `[resultado]` → `[this]`: liga o `this` do frame.
     SuperBind,
+    /// `[this F]` → `[this]`: inicializa os campos de `F`.
+    SuperFields,
+    /// Copia o `this` da ligação capturada (saltos, slot) para o frame, se o
+    /// frame ainda não o tem (construtor derivado com arrows que usam `this`).
+    SyncThis(u16, u16),
     Return,
     Throw,
     // --- literais
@@ -269,6 +276,8 @@ pub(crate) struct EvalSite {
     /// `var`/funções do código avaliado vão para o objeto global (código
     /// global não estrito); senão ficam locais ao `eval`.
     pub(crate) var_global: bool,
+    /// O `this` do sítio é o de um construtor derivado.
+    pub(crate) derived_this: bool,
 }
 
 pub(crate) const METHOD_ENUMERABLE: u8 = 1;

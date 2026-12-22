@@ -57,7 +57,8 @@
   function cloneError(what) {
     return new DOMException(what + ' could not be cloned.', 'DataCloneError');
   }
-  function serializeTree(v, onObject) {
+  // `wire`: portas que viajam junto (messages.js), com a posição delas.
+  function serializeTree(v, onObject, wire) {
     var ids = hasMap ? new Map() : null;
     var next = 0;
     function enc(v) {
@@ -106,12 +107,15 @@
         v.forEach(function (val) { st.push(enc(val)); });
         return { t: 'S', i: id, v: st };
       }
+      if (wire && wire.has(v)) return { t: 'P', i: id, v: wire.get(v) };
+      if (v instanceof DOMException) return { t: 'Dx', i: id, n: v.name, m: v.message };
+      if (v instanceof ImageData) return { t: 'Id', i: id, w: v.width, h: v.height, v: N.b64enc(new Uint8Array(v.data.buffer, v.data.byteOffset, v.data.byteLength)) };
+      if (v instanceof G.ImageBitmap) return { t: 'Im', i: id, v: enc(bitmapPixels(v)) };
       if (v instanceof Error) return { t: 'E', i: id, n: String(v.name), m: String(v.message), s: v.stack ? String(v.stack) : '' };
       if (v instanceof Boolean) return { t: 'Bo', i: id, v: v.valueOf() };
       if (v instanceof Number) return { t: 'No', i: id, v: enc(v.valueOf()) };
       if (v instanceof String) return { t: 'St', i: id, v: v.valueOf() };
-      if ((G.Node && v instanceof G.Node) || v === G || (G.EventTarget && v instanceof G.EventTarget && !(v instanceof G.MessagePort)) ||
-          (G.WeakMap && v instanceof WeakMap) || (G.Promise && v instanceof Promise)) {
+      if (uncloneable(v)) {
         throw cloneError(Object.prototype.toString.call(v));
       }
       var o = [];
@@ -124,7 +128,7 @@
   function serialize(v) { return JSON.stringify(serializeTree(v)); }
   var VIEWS = { Int8Array: 1, Uint8Array: 1, Uint8ClampedArray: 1, Int16Array: 2, Uint16Array: 2, Int32Array: 4, Uint32Array: 4,
     Float32Array: 4, Float64Array: 8, BigInt64Array: 8, BigUint64Array: 8, DataView: 1 };
-  function deserializeTree(tree) {
+  function deserializeTree(tree, ports) {
     var refs = [];
     function dec(x) {
       if (x === null || typeof x !== 'object') return x;
@@ -152,6 +156,10 @@
         }
         case 'M': o = new Map(); refs[x.i] = o; x.v.forEach(function (p) { o.set(dec(p[0]), dec(p[1])); }); return o;
         case 'S': o = new Set(); refs[x.i] = o; x.v.forEach(function (p) { o.add(dec(p)); }); return o;
+        case 'P': return (refs[x.i] = ports[x.v]);
+        case 'Dx': return (refs[x.i] = new DOMException(x.m, x.n));
+        case 'Id': return (refs[x.i] = new ImageData(new Uint8ClampedArray(N.b64dec(x.v).buffer), x.w, x.h));
+        case 'Im': return (refs[x.i] = bitmapFromPixels(dec(x.v)));
         case 'E': {
           var EC = { EvalError: 1, RangeError: 1, ReferenceError: 1, SyntaxError: 1, TypeError: 1, URIError: 1 }[x.n] ? G[x.n] : Error;
           o = new EC(x.m); if (EC === Error && x.n !== 'Error') o.name = x.n; if (x.s) o.stack = x.s;

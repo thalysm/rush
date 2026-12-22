@@ -71,8 +71,9 @@
   }
 
   function Path2D(arg0) {
-    var otherId = arg0 instanceof Path2D ? arg0._id : null;
-    this._id = N.canvasNewPath(otherId);
+    if (!new.target) throw new TypeError("Failed to construct 'Path2D': Please use the 'new' operator.");
+    if (arg0 !== undefined && !(arg0 instanceof Path2D)) this._id = N.canvasSvgPath(String(arg0));
+    else this._id = N.canvasNewPath(arg0 ? arg0._id : null);
   }
   installPathMethods(Path2D.prototype, true);
   Path2D.prototype.addPath = function (other, m) {
@@ -82,6 +83,21 @@
   };
   G.Path2D = Path2D;
 
+  // `CanvasImageSource` para o lado nativo: o próprio `<canvas>` ou a
+  // descrição que o WebGL também usa (`['img', nó]`, `['bytes', ...]`).
+  function imageSource(x, what) {
+    if (x && x._bmp) { if (x._bmp === 1) throw new DOMException("Failed to execute '" + what + "' on 'CanvasRenderingContext2D': The image source is detached.", 'InvalidStateError'); return x._bmp; }
+    if (x && x._canvas) return x._canvas;
+    var t = x && x.nodeType === 1 ? x.localName : '';
+    if (t === 'canvas') return x;
+    if (t === 'img' || t === 'video') return texSrc(x);
+    if (t === 'image') {
+      var i = new Image();
+      i.src = x.href.baseVal;
+      return texSrc(i);
+    }
+    throw new TypeError("Failed to execute '" + what + "' on 'CanvasRenderingContext2D': The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
+  }
   function CanvasRenderingContext2D(canvas) {
     this.canvas = canvas;
     this._fill = '#000000';
@@ -143,8 +159,10 @@
     createRadialGradient: function (x0, y0, r0, x1, y1, r1) { return new CanvasGradient(N.canvasNewGrad(1, Number(x0), Number(y0), Number(r0), Number(x1), Number(y1), Number(r1))); },
     createConicGradient: function (a, x, y) { return new CanvasGradient(N.canvasNewGrad(2, Number(a), Number(x), Number(y))); },
     createPattern: function (src, rep) {
-      if (!src || String(src.tagName || '').toUpperCase() !== 'CANVAS') return null;
-      var pid = N.canvasNewPat(N.nodeId(src), rep == null ? 'repeat' : String(rep));
+      var kinds = { '': 'repeat', repeat: 'repeat', 'repeat-x': 'repeat-x', 'repeat-y': 'repeat-y', 'no-repeat': 'no-repeat' };
+      var from = imageSource(src, 'createPattern');
+      if (!from || !N.imageSize(from)) return null;
+      var pid = N.canvasNewPat(from, kinds[rep == null ? '' : String(rep)] || 'x');
       if (pid === null) throw new DOMException('repetição inválida', 'SyntaxError');
       return new CanvasPattern(pid);
     },
@@ -177,17 +195,19 @@
     strokeText: function (t, x, y, mw) { N.canvasDrawText(N.nodeId(this.canvas), true, String(t), Number(x), Number(y), mw === undefined ? null : Number(mw)); },
     measureText: function (t) {
       var m = N.canvasMeasureText(N.nodeId(this.canvas), String(t));
-      return {
+      return Object.setPrototypeOf({
         width: m[0], actualBoundingBoxLeft: m[1], actualBoundingBoxRight: m[2],
         actualBoundingBoxAscent: m[3], actualBoundingBoxDescent: m[4],
         fontBoundingBoxAscent: m[5], fontBoundingBoxDescent: m[6],
         emHeightAscent: m[7], emHeightDescent: m[8],
         alphabeticBaseline: m[9], hangingBaseline: m[10], ideographicBaseline: m[11]
-      };
+      }, G.TextMetrics.prototype);
     },
     drawImage: function (img, a, b, c, d, e, f, g, h) {
-      if (!img || String(img.tagName || '').toUpperCase() !== 'CANVAS') return;
-      var iw = img.width, ih = img.height, sid = N.nodeId(img), nid = N.nodeId(this.canvas);
+      var sid = imageSource(img, 'drawImage'), nid = N.nodeId(this.canvas);
+      var size = sid && (sid === img ? [img.width, img.height] : N.imageSize(sid));
+      if (!size || !size[0] || !size[1]) return;
+      var iw = size[0], ih = size[1];
       if (arguments.length === 3) N.canvasDrawImage(nid, sid, 0, 0, iw, ih, Number(a), Number(b), iw, ih);
       else if (arguments.length === 5) N.canvasDrawImage(nid, sid, 0, 0, iw, ih, Number(a), Number(b), Number(c), Number(d));
       else N.canvasDrawImage(nid, sid, Number(a), Number(b), Number(c), Number(d), Number(e), Number(f), Number(g), Number(h));

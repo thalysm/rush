@@ -2,21 +2,21 @@
 //!
 //! # Arquitetura
 //!
-//! - **Uma pÃ¡gina, uma thread.** O [`WebRuntime`] (e o `Runtime` JS dentro
-//!   dele) mora na thread da pÃ¡gina e nÃ£o Ã© `Send`. A rede de `fetch`/scripts
+//! - **Uma página, uma thread.** O [`WebRuntime`] (e o `Runtime` JS dentro
+//!   dele) mora na thread da página e não é `Send`. A rede de `fetch`/scripts
 //!   roda num pequeno grupo de threads ([`net`]) e volta por canal; o
-//!   embutidor Ã© acordado por um *waker* ([`WebRuntime::set_waker`]).
+//!   embutidor é acordado por um *waker* ([`WebRuntime::set_waker`]).
 //! - **O documento continua na `Page`.** Cada chamada que roda JS recebe a
-//!   `Page`, empresta o `Document` e as folhas para o estado da pÃ¡gina (um
-//!   `thread_local`, jÃ¡ que as nativas do `rush-js` nÃ£o tÃªm contexto) e
+//!   `Page`, empresta o `Document` e as folhas para o estado da página (um
+//!   `thread_local`, já que as nativas do `rush-js` não têm contexto) e
 //!   devolve no fim. Entre chamadas, o motor diagrama e pinta a `Page` como
 //!   sempre.
-//! - **Identidade dos nÃ³s.** Cada nÃ³ tem no mÃ¡ximo um objeto JS (guardado
-//!   por `NodeId` e enraizado), entÃ£o `a.firstChild === a.firstChild`.
-//!   ProtÃ³tipos seguem a cadeia do navegador: `EventTarget â†’ Node â†’ Element
-//!   â†’ HTMLElement â†’ HTMLDivElement`.
-//! - **LaÃ§o de eventos dirigido pelo embutidor.** Tarefas, microtarefas,
-//!   timers, quadros de animaÃ§Ã£o e entrada sÃ£o passos explÃ­citos
+//! - **Identidade dos nós.** Cada nó tem no máximo um objeto JS (guardado
+//!   por `NodeId` e enraizado), então `a.firstChild === a.firstChild`.
+//!   Protótipos seguem a cadeia do navegador: `EventTarget → Node → Element
+//!   → HTMLElement → HTMLDivElement`.
+//! - **Laço de eventos dirigido pelo embutidor.** Tarefas, microtarefas,
+//!   timers, quadros de animação e entrada são passos explícitos
 //!   ([`WebRuntime::run_tasks`], [`WebRuntime::run_timers`],
 //!   [`WebRuntime::run_animation_frame`], [`WebRuntime::click`]...), e
 //!   [`WebRuntime::next_wake_time`] diz quando acordar.
@@ -30,6 +30,7 @@ mod devtools;
 mod dom;
 mod embedder;
 mod eme;
+mod encoding;
 mod geom;
 pub mod idna;
 mod importmap;
@@ -37,7 +38,10 @@ mod mo;
 mod modules;
 mod mse;
 mod net;
+mod nodes;
 mod platform;
+mod ranges;
+mod resolved;
 mod scripts;
 mod sheets;
 mod state;
@@ -76,11 +80,11 @@ pub use state::{
 
 use state::{with, Purpose, State, Target, Task};
 
-/// Intervalo entre quadros de animaÃ§Ã£o (120 Hz), em ms.
+/// Intervalo entre quadros de animação (120 Hz), em ms.
 pub const FRAME_MS: f64 = 1000.0 / 120.0;
 
 const PRELUDE: &str = include_str!("prelude.js");
-/// Partes do prelÃºdio em arquivos prÃ³prios, coladas nas marcas de lÃ¡.
+/// Partes do prelúdio em arquivos próprios, coladas nas marcas de lá.
 const STREAMS: &str = include_str!("streams.js");
 const SOCKETS: &str = include_str!("sockets.js");
 const CANVAS: &str = include_str!("canvas.js");
@@ -94,13 +98,29 @@ const CACHES: &str = include_str!("caches.js");
 const SW: &str = include_str!("sw.js");
 const WEBGL: &str = include_str!("webgl.js");
 
-/// O prelÃºdio completo (com Streams/Blob e EventSource/WebSocket colados
+/// O prelúdio completo (com Streams/Blob e EventSource/WebSocket colados
 /// nas marcas `@rede:...@`), montado uma vez.
+/// Nós, componentes, travessias e CSSOM, colados nas marcas do prelúdio.
+const DOM: &str = include_str!("dom.js");
+const CSSOM: &str = include_str!("cssom.js");
+const SVG: &str = include_str!("svg.js");
+/// Interfaces menores: listas de arquivos, formulários, desempenho...
+const IFACES: &str = include_str!("ifaces.js");
+/// Atributos com regra própria, popovers e botões de comando.
+const ATTRS: &str = include_str!("attrs.js");
+/// Clone estruturado, MessageChannel e Web Workers.
+const MESSAGES: &str = include_str!("messages.js");
 fn prelude_source() -> &'static str {
     static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SRC.get_or_init(|| {
         let mut out = String::with_capacity(
             PRELUDE.len()
+                + DOM.len()
+                + CSSOM.len()
+                + SVG.len()
+                + IFACES.len()
+                + ATTRS.len()
+                + MESSAGES.len()
                 + STREAMS.len()
                 + SOCKETS.len()
                 + CANVAS.len()
@@ -113,7 +133,19 @@ fn prelude_source() -> &'static str {
                 + WEBGL.len(),
         );
         for line in PRELUDE.split_inclusive('\n') {
-            if line.trim_start().starts_with("// @rede:fluxos@") {
+            if line.trim_start().starts_with("// @dom:nos@") {
+                out.push_str(DOM);
+            } else if line.trim_start().starts_with("// @dom:svg@") {
+                out.push_str(SVG);
+            } else if line.trim_start().starts_with("// @dom:interfaces@") {
+                out.push_str(IFACES);
+            } else if line.trim_start().starts_with("// @dom:atributos@") {
+                out.push_str(ATTRS);
+            } else if line.trim_start().starts_with("// @dom:mensagens@") {
+                out.push_str(MESSAGES);
+            } else if line.trim_start().starts_with("// @dom:cssom@") {
+                out.push_str(CSSOM);
+            } else if line.trim_start().starts_with("// @rede:fluxos@") {
                 out.push_str(STREAMS);
             } else if line.trim_start().starts_with("// @rede:soquetes@") {
                 out.push_str(SOCKETS);
@@ -141,8 +173,6 @@ fn prelude_source() -> &'static str {
         out
     })
 }
-/// Embutidos da linguagem que o `rush-js` ainda nÃ£o tem (sÃ³ os que faltam).
-const BUILTINS: &str = include_str!("builtins.js");
 
 /// Momento de um gesto de toque ([`WebRuntime::touch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +185,7 @@ pub enum TouchPhase {
     Cancel,
 }
 
-/// ConfiguraÃ§Ã£o de uma pÃ¡gina com JS.
+/// Configuração de uma página com JS.
 pub struct Options {
     /// Tamanho da janela em px CSS.
     pub viewport: (f32, f32),
@@ -163,7 +193,7 @@ pub struct Options {
     /// `localStorage` da origem (o embutidor persiste; ver
     /// [`WebRuntime::take_local_storage`]).
     pub local_storage: Vec<(String, String)>,
-    /// Cookies visÃ­veis ao JS (`document.cookie`).
+    /// Cookies visíveis ao JS (`document.cookie`).
     pub cookies: Vec<(String, String)>,
     /// Destino do log (console, erros). Sem isto, vai para o stderr.
     pub log: Option<LogFn>,
@@ -188,15 +218,15 @@ impl Default for Options {
     }
 }
 
-/// MemÃ³ria usada pela pÃ¡gina com JS.
+/// Memória usada pela página com JS.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryReport {
-    /// Heap do `rush-js` (objetos, strings, cÃ³digo).
+    /// Heap do `rush-js` (objetos, strings, código).
     pub js_heap: usize,
-    /// NÃ³s do DOM (arena).
+    /// Nós do DOM (arena).
     pub dom_nodes: usize,
     pub dom_bytes: usize,
-    /// Objetos JS de nÃ³s (wrappers).
+    /// Objetos JS de nós (wrappers).
     pub wrappers: usize,
     /// Scripts em cache (texto).
     pub script_cache: usize,
@@ -204,7 +234,7 @@ pub struct MemoryReport {
     pub js_counts: (usize, usize, usize, usize),
 }
 
-/// BotÃµes do mouse (`MouseEvent.button`).
+/// Botões do mouse (`MouseEvent.button`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Left,
@@ -221,16 +251,26 @@ pub struct Modifiers {
     pub meta: bool,
 }
 
-/// JS de uma pÃ¡gina.
+/// JS de uma página.
 pub struct WebRuntime {
     rt: Runtime,
     state: Option<Box<State>>,
 }
 
 impl WebRuntime {
-    /// Prepara o JS da pÃ¡gina (protÃ³tipos, prelÃºdio, scripts encontrados).
-    /// Nenhum script roda aqui: o primeiro [`WebRuntime::run_tasks`] comeÃ§a.
+    /// Prepara o JS da página (protótipos, prelúdio, scripts encontrados).
+    /// Nenhum script roda aqui: o primeiro [`WebRuntime::run_tasks`] começa.
     pub fn new(page: &mut Page, loader: Arc<dyn ResourceLoader>, opts: Options) -> WebRuntime {
+        Self::with_worker(page, loader, opts, None)
+    }
+
+    /// `side`: o runtime é o escopo global de um Web Worker (worker.rs).
+    fn with_worker(
+        page: &mut Page,
+        loader: Arc<dyn ResourceLoader>,
+        opts: Options,
+        side: Option<worker::Side>,
+    ) -> WebRuntime {
         let url = url::Url::parse(&page.url)
             .unwrap_or_else(|| url::Url::parse("about:blank").expect("about:blank"));
         let mut s = State::new(url, loader);
@@ -241,6 +281,7 @@ impl WebRuntime {
         s.log = opts.log;
         s.platform.port = opts.platform;
         s.platform.service_worker = opts.service_worker;
+        s.worker_side = side;
         let mut rt = Runtime::new();
         rt.set_auto_microtasks(false);
         rt.set_console(|level, msg| {
@@ -275,9 +316,9 @@ impl WebRuntime {
         with(|s| {
             scripts::discover(s);
             s.parser_script_count = s.scripts.len();
-            //Elementos jÃ¡ presentes no HTML nÃ£o passam pelo `on_connected`
+            //Elementos já presentes no HTML não passam pelo `on_connected`
             //do wrapper: sem isto um `<video src>` da primeira tela nunca
-            //chega ao motor de mÃ­dia.
+            //chega ao motor de mídia.
             let media: Vec<_> = s
                 .doc
                 .descendants(NodeId::ROOT)
@@ -302,7 +343,8 @@ impl WebRuntime {
             .expect("WebRuntime: estado ausente (entrada aninhada?)");
         std::mem::swap(&mut s.doc, &mut page.doc);
         std::mem::swap(&mut s.sheets, &mut page.sheets);
-        webgl::enter(&mut s, &page.images);
+        std::mem::swap(&mut s.images, &mut page.images);
+        webgl::enter(&mut s);
         state::install(s);
     }
 
@@ -310,6 +352,7 @@ impl WebRuntime {
         self.rt.debug_end_turn();
         let mut s = state::uninstall();
         sheets::ensure(&mut s);
+        std::mem::swap(&mut s.images, &mut page.images);
         crate::canvas::sync_to_page(&mut s, &mut page.images);
         webgl::sync_to_page(&mut s, &mut page.images);
         // Sincroniza `<iframe srcdoc>` novos/editados para `page.frames`.
@@ -359,7 +402,7 @@ impl WebRuntime {
         self.state = Some(s);
     }
 
-    /// Roda `f` com o documento da pÃ¡gina emprestado ao JS.
+    /// Roda `f` com o documento da página emprestado ao JS.
     fn inside<R>(&mut self, page: &mut Page, f: impl FnOnce(&mut Runtime) -> R) -> R {
         self.enter(page);
         let r = f(&mut self.rt);
@@ -381,7 +424,7 @@ impl WebRuntime {
         self.st_mut().webgl.decoder = Some(d);
     }
 
-    /// FunÃ§Ã£o chamada (de qualquer thread) quando chega resposta da rede.
+    /// Função chamada (de qualquer thread) quando chega resposta da rede.
     pub fn set_waker(&mut self, f: Arc<dyn Fn() + Send + Sync>) {
         self.st_mut().waker = Some(f.clone());
         if let Ok(mut w) = self.st_mut().net.waker.lock() {
@@ -389,12 +432,12 @@ impl WebRuntime {
         }
     }
 
-    /// RelÃ³gio da pÃ¡gina em ms (o mesmo de `performance.now()`).
+    /// Relógio da página em ms (o mesmo de `performance.now()`).
     pub fn now(&self) -> f64 {
         self.st().now()
     }
 
-    /// Adianta o relÃ³gio da pÃ¡gina (o modo sem janela pula esperas longas
+    /// Adianta o relógio da página (o modo sem janela pula esperas longas
     /// de timers em vez de dormir).
     pub fn advance_clock(&mut self, ms: f64) {
         if ms > 0.0 {
@@ -402,7 +445,7 @@ impl WebRuntime {
         }
     }
 
-    /// Recolhe as respostas de rede jÃ¡ chegadas (viram tarefas).
+    /// Recolhe as respostas de rede já chegadas (viram tarefas).
     fn poll_network(&mut self) {
         let s = self.st_mut();
         for ev in s.net.poll() {
@@ -410,7 +453,7 @@ impl WebRuntime {
         }
     }
 
-    /// Espera atÃ© `timeout` por uma resposta de rede. `true` se chegou.
+    /// Espera até `timeout` por uma resposta de rede. `true` se chegou.
     pub fn wait_network(&mut self, timeout: Duration) -> bool {
         let s = self.st_mut();
         match s.net.wait(timeout) {
@@ -427,12 +470,12 @@ impl WebRuntime {
         self.st().net.in_flight
     }
 
-    /// URLs dos pedidos de rede em curso (diagnÃ³stico).
+    /// URLs dos pedidos de rede em curso (diagnóstico).
     pub fn pending_urls(&self) -> Vec<String> {
         self.st().net.pending_urls()
     }
 
-    /// Roda tarefas prontas (scripts, respostas, eventos) atÃ© esvaziar a
+    /// Roda tarefas prontas (scripts, respostas, eventos) até esvaziar a
     /// fila ou passar `budget`. Devolve quantas rodaram.
     pub fn run_tasks(&mut self, page: &mut Page, budget: Duration) -> usize {
         self.poll_network();
@@ -536,8 +579,8 @@ impl WebRuntime {
         })
     }
 
-    /// Um quadro: callbacks de `requestAnimationFrame` (e de Ã³cio, se
-    /// houver tempo). No mÃ¡ximo um a cada [`FRAME_MS`] do relÃ³gio da pÃ¡gina.
+    /// Um quadro: callbacks de `requestAnimationFrame` (e de ócio, se
+    /// houver tempo). No máximo um a cada [`FRAME_MS`] do relógio da página.
     pub fn run_animation_frame(&mut self, page: &mut Page) {
         let s = self.st();
         if s.raf.is_empty() && s.idle.is_empty() {
@@ -567,7 +610,7 @@ impl WebRuntime {
                 let f = rt.rooted(r);
                 rt.unroot(r);
                 let f = rt.temp_root(f);
-                let deadline = idle_deadline(rt);
+                let deadline = dom::call_hook(rt, "idleDeadline", &[]);
                 if let Err(e) = rt.call(f, Value::Undefined, &[deadline]) {
                     report_error(rt, &e);
                 }
@@ -590,8 +633,8 @@ impl WebRuntime {
         !self.st().raf.is_empty() || !self.st().idle.is_empty()
     }
 
-    /// Quando hÃ¡ trabalho (relÃ³gio da pÃ¡gina, ms): jÃ¡ (`now`) se hÃ¡
-    /// tarefas ou quadros pedidos; senÃ£o o prÃ³ximo timer.
+    /// Quando há trabalho (relógio da página, ms): já (`now`) se há
+    /// tarefas ou quadros pedidos; senão o próximo timer.
     pub fn next_wake_time(&self) -> Option<f64> {
         let s = self.st();
         let now = s.now();
@@ -609,18 +652,17 @@ impl WebRuntime {
             let frame = now.max(s.last_frame + s.frame_ms - 0.5);
             t = Some(t.map_or(frame, |x| x.min(frame)));
         }
-        if s.media
-            .values()
-            .any(|m| !m.paused && !m.has_external_engine)
-        {
-            let tick = now + 100.0;
-            t = Some(t.map_or(tick, |x| x.min(tick)));
+        for m in s.media.values() {
+            if !m.paused && !m.has_external_engine {
+                let tick = dom::media_wake(m, now);
+                t = Some(t.map_or(tick, |x| x.min(tick)));
+            }
         }
         t
     }
 
     /// Nada pronto para rodar nem chegando da rede (timers e quadros de
-    /// animaÃ§Ã£o futuros podem existir: ver [`WebRuntime::next_wake_time`]).
+    /// animação futuros podem existir: ver [`WebRuntime::next_wake_time`]).
     pub fn is_quiet(&self) -> bool {
         let s = self.st();
         s.tasks.is_empty()
@@ -634,7 +676,7 @@ impl WebRuntime {
         self.st().timers.map.len()
     }
 
-    /// O documento (ou as folhas) mudou desde o Ãºltimo [`WebRuntime::mark_rendered`]
+    /// O documento (ou as folhas) mudou desde o último [`WebRuntime::mark_rendered`]
     /// / [`WebRuntime::layout`].
     pub fn is_dirty(&self, page: &Page) -> bool {
         let s = self.st();
@@ -649,7 +691,7 @@ impl WebRuntime {
         self.st_mut().sheets_gen += 1;
     }
 
-    /// O embutidor diagramou a pÃ¡gina no estado atual.
+    /// O embutidor diagramou a página no estado atual.
     pub fn mark_rendered(&mut self, page: &Page) {
         let epoch = page.doc.epoch();
         let s = self.st_mut();
@@ -658,7 +700,7 @@ impl WebRuntime {
         s.rendered_sheets_gen = s.sheets_gen;
     }
 
-    /// MutaÃ§Ãµes granulares acumuladas desde a Ãºltima coleta.
+    /// Mutações granulares acumuladas desde a última coleta.
     pub fn take_mutations(&mut self) -> Vec<DomMutation> {
         std::mem::take(&mut self.st_mut().mutations)
     }
@@ -684,7 +726,7 @@ impl WebRuntime {
         s.rendered_sheets_gen = s.sheets_gen;
     }
 
-    /// As caixas do Ãºltimo [`WebRuntime::layout`] valem para o documento
+    /// As caixas do último [`WebRuntime::layout`] valem para o documento
     /// atual (o alvo dos cliques depende delas).
     pub fn boxes_current(&self, page: &Page) -> bool {
         self.st()
@@ -709,10 +751,10 @@ impl WebRuntime {
         self.st().geometry_used
     }
 
-    /// Diagrama a pÃ¡gina registrando a caixa de cada elemento (para
+    /// Diagrama a página registrando a caixa de cada elemento (para
     /// `getBoundingClientRect`, `offset*`, observadores e o alvo dos
-    /// cliques), roda os observadores de interseÃ§Ã£o/tamanho e devolve a
-    /// Ã¡rvore para pintar.
+    /// cliques), roda os observadores de interseção/tamanho e devolve a
+    /// árvore para pintar.
     pub fn layout(
         &mut self,
         page: &mut Page,
@@ -821,7 +863,7 @@ impl WebRuntime {
 
     /// O modo responsivo trocou a tela imitada ([`rush_css::set_device`]).
     pub fn device_changed(&mut self, page: &mut Page) {
-        self.st_mut().computed = None;
+        self.st_mut().sync_styles = None;
         self.inside(page, |rt| {
             dom::call_hook(rt, "deviceChanged", &[]);
             checkpoint(rt);
@@ -883,7 +925,7 @@ impl WebRuntime {
         self.st_mut().tapping = on;
     }
 
-    /// A pÃ¡gina rolou (pelo usuÃ¡rio): atualiza `scrollY` e dispara `scroll`.
+    /// A página rolou (pelo usuário): atualiza `scrollY` e dispara `scroll`.
     pub fn scrolled(&mut self, page: &mut Page, x: f32, y: f32) {
         if self.st().scroll == (x, y) {
             return;
@@ -953,7 +995,7 @@ impl WebRuntime {
     /// Todos os elementos sob o ponto (coordenadas da janela), do mais alto ao mais baixo.
     pub fn hit_tests(&self, page: &Page, x: f32, y: f32) -> Vec<NodeId> {
         let s = self.st();
-        hit_tests_in(s, s.computed.as_ref().map(|(_, st)| st), &page.doc, x, y)
+        hit_tests_in(s, s.styles(), &page.doc, x, y)
     }
 
     /// Movimento do ponteiro: `pointermove`/`mousemove` e, se o elemento sob
@@ -1121,7 +1163,7 @@ impl WebRuntime {
         });
     }
 
-    /// Pressionar botÃ£o do ponteiro (`pointerdown`, `mousedown`, foco).
+    /// Pressionar botão do ponteiro (`pointerdown`, `mousedown`, foco).
     pub fn mouse_down(
         &mut self,
         page: &mut Page,
@@ -1200,7 +1242,7 @@ impl WebRuntime {
         })
     }
 
-    /// Soltar botÃ£o do ponteiro (`pointerup`, `mouseup`, `click`/`auxclick`/`contextmenu`, `dblclick`).
+    /// Soltar botão do ponteiro (`pointerup`, `mouseup`, `click`/`auxclick`/`contextmenu`, `dblclick`).
     pub fn mouse_up(
         &mut self,
         page: &mut Page,
@@ -1269,14 +1311,16 @@ impl WebRuntime {
             } else {
                 "auxclick"
             };
-            let ok = mouse_event(rt, "MouseEvent", target, kind, x, y, b, mods, true, true);
+            let ok = mouse_event(rt, "PointerEvent", target, kind, x, y, b, mods, true, true);
             if b == 0
                 && ok
                 && was_range.is_none()
                 && was_media_scrub.is_none()
                 && !handle_media_control_click(target, x, y)
             {
-                activate_target(rt, target);
+                if let Some(sel) = clicked_select(target) {
+                    cycle_select(rt, sel, 1);
+                }
             }
             if b == 0 {
                 let now = std::time::Instant::now();
@@ -1318,7 +1362,7 @@ impl WebRuntime {
 
     /// Clique completo (pointerdown, mousedown, foco, pointerup, mouseup,
     /// click) no ponto (coordenadas da janela). Devolve `false` se o JS
-    /// cancelou o padrÃ£o (o embutidor nÃ£o deve seguir o link).
+    /// cancelou o padrão (o embutidor não deve seguir o link).
     pub fn click(
         &mut self,
         page: &mut Page,
@@ -1331,9 +1375,9 @@ impl WebRuntime {
         self.mouse_up(page, x, y, button, mods)
     }
 
-    /// Tecla (`keydown` com `down`, senÃ£o `keyup`) no elemento em foco.
+    /// Tecla (`keydown` com `down`, senão `keyup`) no elemento em foco.
     /// `key` segue `KeyboardEvent.key` ("a", "Enter", "Backspace"...).
-    /// Devolve `false` se o JS cancelou o padrÃ£o.
+    /// Devolve `false` se o JS cancelou o padrão.
     pub fn key(
         &mut self,
         page: &mut Page,
@@ -1394,7 +1438,7 @@ impl WebRuntime {
         })
     }
 
-    /// Texto colado ou de composiÃ§Ã£o (IME) para o elemento em foco.
+    /// Texto colado ou de composição (IME) para o elemento em foco.
     pub fn text_input(&mut self, page: &mut Page, text: &str) {
         if text.is_empty() {
             return;
@@ -1408,7 +1452,7 @@ impl WebRuntime {
         });
     }
 
-    /// Cola texto da Ã¡rea de transferÃªncia no elemento editÃ¡vel em foco.
+    /// Cola texto da área de transferência no elemento editável em foco.
     pub fn paste(&mut self, page: &mut Page, text: &str) {
         if text.is_empty() {
             return;
@@ -1428,29 +1472,30 @@ impl WebRuntime {
         });
     }
 
-    /// Texto copiado/recortado para a Ã¡rea de transferÃªncia do sistema.
+    /// Texto copiado/recortado para a área de transferência do sistema.
     pub fn take_clipboard(&mut self) -> Option<String> {
         self.st_mut().clipboard_out.take()
     }
 
-    /// Atualiza o texto selecionado na pÃ¡gina (para `window.getSelection()`).
+    /// Atualiza o texto selecionado na página (para `window.getSelection()`).
     pub fn set_selection_text(&mut self, text: String) {
         let s = self.st_mut();
         s.selection_text = text;
+        s.selection_seq += 1;
         s.selection_cleared = false;
     }
 
-    /// Texto selecionado na pÃ¡gina atualmente sincronizado com o JS.
+    /// Texto selecionado na página atualmente sincronizado com o JS.
     pub fn selection_text(&self) -> &str {
         &self.st().selection_text
     }
 
-    /// `true` se o JS pediu para limpar a seleÃ§Ã£o (`removeAllRanges()` / `empty()`).
+    /// `true` se o JS pediu para limpar a seleção (`removeAllRanges()` / `empty()`).
     pub fn take_selection_cleared(&mut self) -> bool {
         std::mem::take(&mut self.st_mut().selection_cleared)
     }
 
-    /// `true` se o foco estÃ¡ em um campo de texto, `<textarea>`, `<select>` ou `[contenteditable]`.
+    /// `true` se o foco está em um campo de texto, `<textarea>`, `<select>` ou `[contenteditable]`.
     pub fn has_text_focus(&self, page: &Page) -> bool {
         let s = self.st();
         let Some(f) = s.focused else {
@@ -1461,7 +1506,7 @@ impl WebRuntime {
             && dom::is_editable_or_select(&page.doc, f)
     }
 
-    /// NÃ³ editÃ¡vel em foco e posiÃ§Ã£o do cursor (Ã­ndice de `char`), para pintar o caret.
+    /// Nó editável em foco e posição do cursor (índice de `char`), para pintar o caret.
     pub fn focused_caret(&self, page: &Page) -> Option<(NodeId, usize)> {
         let s = self.st();
         let f = s.focused?;
@@ -1493,7 +1538,7 @@ impl WebRuntime {
         Some((f, pos))
     }
 
-    /// NavegaÃ§Ãµes pedidas pelo JS desde a Ãºltima chamada.
+    /// Navegações pedidas pelo JS desde a última chamada.
     pub fn take_nav_requests(&mut self) -> Vec<NavRequest> {
         std::mem::take(&mut self.st_mut().nav_requests)
     }
@@ -1518,7 +1563,7 @@ impl WebRuntime {
         self.st().url.href()
     }
 
-    /// `localStorage`, se mudou desde a Ãºltima chamada (para persistir).
+    /// `localStorage`, se mudou desde a última chamada (para persistir).
     pub fn take_local_storage(&mut self) -> Option<Vec<(String, String)>> {
         let s = self.st_mut();
         if std::mem::take(&mut s.storage_dirty) {
@@ -1585,7 +1630,7 @@ impl WebRuntime {
             .collect()
     }
 
-    /// Comandos pendentes para o motor de mÃ­dia externo (`(node_id, MediaCmd)`).
+    /// Comandos pendentes para o motor de mídia externo (`(node_id, MediaCmd)`).
     pub fn take_media_commands(&mut self) -> Vec<(u32, MediaCmd)> {
         std::mem::take(&mut self.st_mut().media_cmds)
     }
@@ -1602,8 +1647,8 @@ impl WebRuntime {
         self.eval(page, &code).ok().is_some_and(|v| v == "true")
     }
 
-    /// Encerra os players externos antes de trocar de pÃ¡gina: sem isto as
-    /// threads de Ã¡udio/vÃ­deo sobrevivem Ã  navegaÃ§Ã£o.
+    /// Encerra os players externos antes de trocar de página: sem isto as
+    /// threads de áudio/vídeo sobrevivem à navegação.
     pub fn dispose_all_media(&mut self) {
         let s = self.st_mut();
         let ids: Vec<u32> = s.media.keys().map(|n| n.0).collect();
@@ -1650,8 +1695,8 @@ impl WebRuntime {
         }
     }
 
-    /// DimensÃ£o dos quadros de um `<video>` vinda do motor (`videoWidth`/
-    /// `videoHeight`); a do MSE vem do segmento de inicializaÃ§Ã£o e manda.
+    /// Dimensão dos quadros de um `<video>` vinda do motor (`videoWidth`/
+    /// `videoHeight`); a do MSE vem do segmento de inicialização e manda.
     pub fn set_video_size(&mut self, id: u32, w: u32, h: u32) {
         let s = self.st_mut();
         let node = NodeId(id);
@@ -1669,7 +1714,7 @@ impl WebRuntime {
         });
     }
 
-    /// Atualiza o estado de um `<audio>`/`<video>` a partir do motor de mÃ­dia externo.
+    /// Atualiza o estado de um `<audio>`/`<video>` a partir do motor de mídia externo.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_media_state(
         &mut self,
@@ -1697,9 +1742,9 @@ impl WebRuntime {
             let was_ended = st.ended;
             let prev_time = st.current_time;
             if mse {
-                // MSE: `readyState`, duraÃ§Ã£o e `paused` sÃ£o da pÃ¡gina (o
-                // que foi anexado e o que o script pediu); do motor vÃªm o
-                // tempo e o fim. Um aviso atrasado durante a busca nÃ£o
+                // MSE: `readyState`, duração e `paused` são da página (o
+                // que foi anexado e o que o script pediu); do motor vêm o
+                // tempo e o fim. Um aviso atrasado durante a busca não
                 // pode desfazer o novo `currentTime`.
                 if !st.seeking {
                     st.current_time = current_time;
@@ -1792,6 +1837,7 @@ impl WebRuntime {
             with(|s| {
                 s.doc.set_attr(node, "value", &fakepath);
                 s.input_files.insert(node, files);
+                s.files_seq += 1;
             });
             dom::fire(rt, Target::Node(node), "input", true);
             dom::fire(rt, Target::Node(node), "change", true);
@@ -1808,7 +1854,7 @@ impl WebRuntime {
         &self.st().stats
     }
 
-    /// MemÃ³ria usada agora (o `page` sÃ³ Ã© lido para medir o DOM).
+    /// Memória usada agora (o `page` só é lido para medir o DOM).
     pub fn memory(&self, page: &Page) -> MemoryReport {
         let s = self.st();
         MemoryReport {
@@ -1831,8 +1877,8 @@ impl WebRuntime {
         }
     }
 
-    /// Roda o coletor do JS, libera os nÃ³s destacados que nenhum objeto
-    /// JS alcanÃ§a mais e descarta fontes de scripts jÃ¡ executados.
+    /// Roda o coletor do JS, libera os nós destacados que nenhum objeto
+    /// JS alcança mais e descarta fontes de scripts já executados.
     pub fn collect_garbage(&mut self, page: &mut Page) {
         self.inside(page, collect_detached);
         let s = self.st_mut();
@@ -1843,7 +1889,7 @@ impl WebRuntime {
         }
     }
 
-    /// Avalia um script avulso (depuraÃ§Ã£o e testes).
+    /// Avalia um script avulso (depuração e testes).
     pub fn eval(&mut self, page: &mut Page, src: &str) -> Result<String, String> {
         self.inside(page, |rt| {
             let r = rt.eval_script(src, "rush:eval");
@@ -1877,7 +1923,7 @@ fn event_target_ctor(rt: &mut Runtime, _: Value, _: &[Value]) -> Result<Value, V
     })
 }
 
-fn nodelist_item(rt: &mut Runtime, this: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn nodelist_item(rt: &mut Runtime, this: Value, args: &[Value]) -> Result<Value, Value> {
     let i = dom::num_arg(rt, args, 0)?;
     if i < 0.0 || !i.is_finite() {
         return Ok(Value::Null);
@@ -1886,7 +1932,11 @@ fn nodelist_item(rt: &mut Runtime, this: Value, args: &[Value]) -> Result<Value,
     Ok(if v.is_undefined() { Value::Null } else { v })
 }
 
-fn nodelist_named(rt: &mut Runtime, this: Value, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn nodelist_named(
+    rt: &mut Runtime,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
     let name = dom::str_arg(rt, args, 0)?;
     for v in E::array_values(rt, this) {
         if let Some(id) = wrap::node_of(rt, v) {
@@ -1903,7 +1953,7 @@ fn nodelist_named(rt: &mut Runtime, this: Value, args: &[Value]) -> Result<Value
     Ok(Value::Null)
 }
 
-/// ProtÃ³tipos, construtores, nativas e prelÃºdio.
+/// Protótipos, construtores, nativas e prelúdio.
 fn setup(rt: &mut Runtime) {
     let g = rt.global();
     let object_proto = {
@@ -1934,15 +1984,29 @@ fn setup(rt: &mut Runtime) {
         E::define_value(rt, g, name, c, false);
         protos.push(p);
     }
-    // Constantes de Node tambÃ©m no construtor.
+    // Constantes de Node também no construtor.
     let node_ctor = rt.get(g, "Node").unwrap_or(Value::Undefined);
     for (n, v) in dom::node_constants() {
         E::define_const(rt, node_ctor, n, Value::Number(*v as f64));
     }
     // A janela herda de Window.prototype.
     E::set_prototype(rt, g, protos[wrap::I_WINDOW]);
+    // Os nomes do documento ficam depois das propriedades de verdade: na
+    // cadeia da janela e na do documento.
+    for (i, parent, tag) in [
+        (
+            wrap::I_WINDOW,
+            wrap::I_EVENT_TARGET,
+            nodes::TAG_WINDOW_NAMES,
+        ),
+        (wrap::I_DOCUMENT, wrap::I_NODE, nodes::TAG_DOC_NAMES),
+    ] {
+        let target = E::new_object_with_proto(rt, protos[parent]);
+        let names = rt.new_exotic_object(tag, 0, target);
+        E::set_prototype(rt, protos[i], names);
+    }
 
-    // ProtÃ³tipos auxiliares.
+    // Protótipos auxiliares.
     let style_proto = rt.new_object();
     let css_ctor = E::new_constructor(rt, "CSSStyleDeclaration", illegal_ctor, 0, style_proto);
     E::define_value(rt, g, "CSSStyleDeclaration", css_ctor, false);
@@ -1954,33 +2018,18 @@ fn setup(rt: &mut Runtime) {
         let a = rt.new_array(&[]);
         E::get_prototype(rt, a)
     };
-    let nodelist_proto = E::new_object_with_proto(rt, array_proto);
-    rt.define_function(nodelist_proto, "item", nodelist_item, 1);
-    rt.define_function(nodelist_proto, "namedItem", nodelist_named, 1);
-    for name in [
-        "NodeList",
-        "HTMLCollection",
-        "HTMLAllCollection",
-        "HTMLFormControlsCollection",
-        "HTMLOptionsCollection",
-        "RadioNodeList",
-    ] {
-        let c = E::new_constructor(rt, name, illegal_ctor, 0, nodelist_proto);
-        E::define_value(rt, g, name, c, false);
-    }
+    nodes::install_protos(rt, g, array_proto);
     let roots: Vec<rush_js::Root> = protos.iter().map(|&p| rt.root(p)).collect();
-    let (sr, cr, tr, nr) = (
+    let (sr, cr, tr) = (
         rt.root(style_proto),
         rt.root(computed_proto),
         rt.root(token_proto),
-        rt.root(nodelist_proto),
     );
     with(|s| {
         s.protos = roots;
         s.style_proto = Some(sr);
         s.computed_proto = Some(cr);
         s.token_list_proto = Some(tr);
-        s.nodelist_proto = Some(nr);
     });
 
     let by_name = |name: &str| -> Value {
@@ -1995,30 +2044,22 @@ fn setup(rt: &mut Runtime) {
 
     let n = rt.new_object();
     window::install(rt, n);
+    nodes::install(rt, n);
+    sheets::install(rt, n);
+    ranges::install(rt, n);
     modules::install_loader(rt);
     let wasm_ctx = wasm::install(rt);
     with(|s| s.wasm = wasm_ctx);
 
-    match rt.eval_script(BUILTINS, "rush:builtins.js") {
-        Ok(f) => {
-            if let Err(e) = rt.call(f, Value::Undefined, &[g, n]) {
-                with(|s| {
-                    s.log(&format!(
-                        "[js] embutidos falharam: {e}
-{}",
-                        e.stack
-                    ))
-                });
-            }
-        }
-        Err(e) => with(|s| s.log(&format!("[js] embutidos nÃ£o compilaram: {e}"))),
+    if let Err(e) = rt.install_extras() {
+        with(|s| s.log(&format!("[js] embutidos falharam: {e}\n{}", e.stack)));
     }
 
     let doc = wrap::wrap(rt, NodeId::ROOT);
     let f = match rt.eval_script(prelude_source(), "rush:prelude.js") {
         Ok(f) => f,
         Err(e) => {
-            with(|s| s.log(&format!("[js] prelÃºdio nÃ£o compilou: {e}\n{}", e.stack)));
+            with(|s| s.log(&format!("[js] prelúdio não compilou: {e}\n{}", e.stack)));
             return;
         }
     };
@@ -2029,7 +2070,7 @@ fn setup(rt: &mut Runtime) {
         }
         Err(e) => {
             with(|s| {
-                let msg = format!("[js] prelÃºdio falhou: {e}\n{}", e.stack);
+                let msg = format!("[js] prelúdio falhou: {e}\n{}", e.stack);
                 s.log(&msg);
                 s.stats.errors.push(msg);
             });
@@ -2038,9 +2079,9 @@ fn setup(rt: &mut Runtime) {
     checkpoint(rt);
 }
 
-// ------------------------------------------------------------ laÃ§o
+// ------------------------------------------------------------ laço
 
-/// Ponto de verificaÃ§Ã£o de microtarefas (depois de cada tarefa/callback).
+/// Ponto de verificação de microtarefas (depois de cada tarefa/callback).
 pub(crate) fn checkpoint(rt: &mut Runtime) {
     for _ in 0..1000 {
         mo::sched(rt);
@@ -2051,7 +2092,7 @@ pub(crate) fn checkpoint(rt: &mut Runtime) {
     }
 }
 
-/// Resposta da rede: scripts e folhas vÃ£o para os caches; `fetch` vira
+/// Resposta da rede: scripts e folhas vão para os caches; `fetch` vira
 /// tarefa.
 pub(crate) fn route_done(s: &mut State, d: net::Done) {
     match s.requests.remove(&d.id) {
@@ -2137,7 +2178,7 @@ fn run_task(rt: &mut Runtime, task: Task) {
 }
 
 /// Argumentos do callback de `N.fetch`: `(null, status, statusText, url,
-/// cabeÃ§alhos, idDoCorpo, redirecionado, tipo)` ou `(mensagemDeErro)`.
+/// cabeçalhos, idDoCorpo, redirecionado, tipo)` ou `(mensagemDeErro)`.
 pub(crate) fn net_args(
     rt: &mut Runtime,
     result: Result<rush_engine::Response, String>,
@@ -2178,7 +2219,7 @@ pub(crate) fn net_args(
     }
 }
 
-/// Erro nÃ£o capturado: vai para o relatÃ³rio (com a pilha) e dispara
+/// Erro não capturado: vai para o relatório (com a pilha) e dispara
 /// `error` na janela.
 pub(crate) fn report_error(rt: &mut Runtime, e: &JsError) {
     devtools::record_exception(rt, e);
@@ -2194,16 +2235,6 @@ pub(crate) fn report_error(rt: &mut Runtime, e: &JsError) {
         }
     });
     dom::call_hook(rt, "errorEvent", &[e.value]);
-}
-
-fn idle_deadline(rt: &mut Runtime) -> Value {
-    fn time_remaining(_: &mut Runtime, _: Value, _: &[Value]) -> Result<Value, Value> {
-        Ok(Value::Number(15.0))
-    }
-    let o = rt.new_object();
-    let _ = rt.set(o, "didTimeout", Value::Bool(false));
-    rt.define_function(o, "timeRemaining", time_remaining, 0);
-    o
 }
 
 fn set_mods(rt: &mut Runtime, init: Value, m: Modifiers) {
@@ -2226,7 +2257,7 @@ fn mouse_event(
     bubbles: bool,
     cancelable: bool,
 ) -> bool {
-    if class == "PointerEvent" && with(|s| s.tapping) {
+    if kind.starts_with("pointer") && with(|s| s.tapping) {
         return true;
     }
     let t = wrap::wrap(rt, target);
@@ -2253,14 +2284,32 @@ fn mouse_event(
             },
         ),
     );
+    if class == "PointerEvent" {
+        let touch = with(|s| s.tapping);
+        let id = if touch { 2.0 } else { 1.0 };
+        let kind = rt.new_string(if touch { "touch" } else { "mouse" });
+        let _ = rt.set(init, "pointerId", Value::Number(id));
+        let _ = rt.set(init, "pointerType", kind);
+        let _ = rt.set(init, "isPrimary", Value::Bool(true));
+    }
     set_mods(rt, init, mods);
     let c = rt.new_string(class);
     let ty = rt.new_string(kind);
-    let r = dom::call_hook(rt, "input", &[c, t, ty, init]);
+    let r = if kind == "click" {
+        dom::call_hook(rt, "click", &[t, init, Value::Bool(true)])
+    } else {
+        dom::call_hook(rt, "input", &[c, t, ty, init])
+    };
     !matches!(r, Value::Bool(false))
 }
 
-/// Ancestrais de `from` (inclusive) que nÃ£o contÃªm `to`.
+/// Clique feito pelo teclado: o mesmo evento e a mesma ação do ponteiro.
+fn key_click(rt: &mut Runtime, id: NodeId) {
+    let t = wrap::wrap(rt, id);
+    dom::call_hook(rt, "click", &[t, Value::Null, Value::Bool(false)]);
+}
+
+/// Ancestrais de `from` (inclusive) que não contêm `to`.
 fn leave_chain(from: NodeId, to: NodeId) -> Vec<NodeId> {
     with(|s| {
         let mut out = Vec::new();
@@ -2350,13 +2399,13 @@ fn key_code(key: &str) -> u32 {
     }
 }
 
-/// NÃ³s removidos que disparam a coleta de destacados com a pÃ¡gina em uso.
+/// Nós removidos que disparam a coleta de destacados com a página em uso.
 const DETACHED_GC_NODES: usize = 2000;
 
-/// Coleta os nÃ³s destacados quando muitos foram removidos (pÃ¡ginas como o
-/// YouTube trocam milhares de nÃ³s por minuto; os objetos deles tÃªm raiz e o
-/// coletor comum nunca os solta). O intervalo mÃ­nimo Ã© 5 s ou 20Ã— a Ãºltima
-/// pausa, para a coleta nÃ£o pesar mais de ~5% do tempo.
+/// Coleta os nós destacados quando muitos foram removidos (páginas como o
+/// YouTube trocam milhares de nós por minuto; os objetos deles têm raiz e o
+/// coletor comum nunca os solta). O intervalo mínimo é 5 s ou 20× a última
+/// pausa, para a coleta não pesar mais de ~5% do tempo.
 fn maybe_collect_detached(rt: &mut Runtime) {
     let now = std::time::Instant::now();
     let due = with(|s| s.removed_since_gc >= DETACHED_GC_NODES && now >= s.next_detached_gc);
@@ -2369,31 +2418,35 @@ fn maybe_collect_detached(rt: &mut Runtime) {
     with(|s| s.next_detached_gc = std::time::Instant::now() + wait);
 }
 
-/// Libera nÃ³s destacados sem objeto JS vivo. Os objetos de nÃ³s destacados
-/// perdem a raiz, o coletor roda, e quem sobreviveu (alcanÃ§Ã¡vel pelo JS)
-/// volta a ter raiz; Ã¡rvores destacadas sem nenhum objeto vivo voltam para
+/// Libera nós destacados sem objeto JS vivo. Os objetos de nós destacados
+/// perdem a raiz, o coletor roda, e quem sobreviveu (alcançável pelo JS)
+/// volta a ter raiz; árvores destacadas sem nenhum objeto vivo voltam para
 /// a lista livre do documento.
 fn collect_detached(rt: &mut Runtime) {
-    // RaÃ­zes das Ã¡rvores destacadas.
+    // Raízes das árvores destacadas.
     let detached: Vec<NodeId> = with(|s| {
         let free: std::collections::HashSet<NodeId> = s.doc.free_ids().iter().copied().collect();
         (0..s.doc.len() as u32)
             .map(NodeId)
-            .filter(|&n| n != NodeId::ROOT && s.doc.parent(n).is_none() && !free.contains(&n))
+            .filter(|&n| {
+                n != NodeId::ROOT
+                    && s.doc.parent(n).is_none()
+                    && !free.contains(&n)
+                    // Shadow roots e conteúdos de `<template>` vão com o dono.
+                    && s.doc.shadow_host(n).is_none()
+                    && s.doc.template_of(n).is_none()
+            })
             .collect()
     });
     if detached.is_empty() {
         rt.gc();
         return;
     }
-    // Tira a raiz dos objetos dessas Ã¡rvores (guardando o Ã­ndice do objeto).
+    // Tira a raiz dos objetos dessas árvores (guardando o índice do objeto).
     let mut weak: Vec<(NodeId, u32)> = Vec::new();
     for &root in &detached {
-        let nodes: Vec<NodeId> = with(|s| {
-            std::iter::once(root)
-                .chain(s.doc.descendants(root))
-                .collect()
-        });
+        let nodes: Vec<NodeId> = with(|s| s.doc.owned_nodes(root));
+        let mut group: Vec<Value> = Vec::new();
         for n in nodes {
             let r = with(|s| s.wrappers.get_mut(n.index()).and_then(Option::take));
             if let Some(r) = r {
@@ -2402,6 +2455,15 @@ fn collect_detached(rt: &mut Runtime) {
                 if let Some(i) = E::object_index(v) {
                     weak.push((n, i));
                 }
+                group.push(v);
+            }
+        }
+        // Quem guarda um nó da árvore alcança os outros (`firstChild`...):
+        // os objetos deles, com os ouvintes, vivem ou morrem juntos.
+        if group.len() > 1 {
+            let arr = rt.new_array(&group);
+            for v in group {
+                E::define_value(rt, v, "__group", arr, false);
             }
         }
     }
@@ -2413,7 +2475,7 @@ fn collect_detached(rt: &mut Runtime) {
                 let r = rt.root(v);
                 with(|s| {
                     s.wrappers[n.index()] = Some(r);
-                    alive_roots.insert(s.doc.root_of(n));
+                    alive_roots.insert(s.doc.owner_root(n));
                 });
             }
         }
@@ -2425,40 +2487,47 @@ fn collect_detached(rt: &mut Runtime) {
             if alive_roots.contains(&root) {
                 continue;
             }
-            // NÃ³s ainda em uso pelo Rust (foco, observadores) ficam.
-            if s.focused.is_some_and(|f| s.doc.root_of(f) == root)
+            // Nós ainda em uso pelo Rust (foco, observadores) ficam.
+            if s.focused.is_some_and(|f| s.doc.owner_root(f) == root)
+                || s.ranges.nodes().any(|n| s.doc.owner_root(n) == root)
                 || s.mutation_regs
                     .iter()
-                    .any(|r| s.doc.root_of(r.target) == root)
+                    .any(|r| s.doc.owner_root(r.target) == root)
             {
                 continue;
             }
-            let ids: Vec<NodeId> = std::iter::once(root)
-                .chain(s.doc.descendants(root))
-                .collect();
+            let ids: Vec<NodeId> = s.doc.owned_nodes(root);
             for id in &ids {
                 unroot.extend(s.style_objs.remove(id));
-                unroot.extend(s.classlist_objs.remove(id));
+                unroot.extend(
+                    s.classlist_objs
+                        .remove(id)
+                        .into_iter()
+                        .flatten()
+                        .map(|(_, r)| r),
+                );
                 unroot.extend(s.dataset_objs.remove(id));
-                s.cssom_text.remove(id);
+                s.nodes.forget(*id);
+                s.cssom.forget(*id);
+                s.base_nodes.remove(id);
                 s.started_scripts.remove(id);
                 s.canvases.remove(id);
+                s.img_blobs.remove(id);
                 webgl::forget(s, *id);
             }
-            s.initial_styles.retain(|n| !ids.contains(n));
             freed += ids.len();
             s.doc.free_subtree(root);
         }
         s.removed_since_gc = 0;
         s.detached_wrapped = 0;
         if freed > 0 {
-            s.log(&format!("[js] coleta: {freed} nÃ³s destacados liberados"));
+            s.log(&format!("[js] coleta: {freed} nós destacados liberados"));
         }
         if std::env::var_os("RUSH_JS_DIAG").is_some() {
             let free = s.doc.free_ids().len();
             let wrapped = s.wrappers.iter().filter(|w| w.is_some()).count();
             let line = format!(
-                "[js] DOM {} nÃ³s ({} livres) Â· wrappers {wrapped} Â· style {} Â· classList {} Â· dataset {} Â· timers {} Â· raf {} Â· tarefas {}",
+                "[js] DOM {} nós ({} livres) · wrappers {wrapped} · style {} · classList {} · dataset {} · timers {} · raf {} · tarefas {}",
                 s.doc.len(),
                 free,
                 s.style_objs.len(),
@@ -2469,7 +2538,7 @@ fn collect_detached(rt: &mut Runtime) {
                 s.tasks.len(),
             );
             s.log(&line);
-            // Histograma "pai > nÃ³" dos nÃ³s ligados e dos destacados.
+            // Histograma "pai > nó" dos nós ligados e dos destacados.
             let freeset: std::collections::HashSet<NodeId> =
                 s.doc.free_ids().iter().copied().collect();
             let label = |n: NodeId| -> String {
@@ -2513,7 +2582,7 @@ fn collect_detached(rt: &mut Runtime) {
     }
 }
 
-// ------------------------------------------------------------------ Fase 2: interaÃ§Ã£o
+// ------------------------------------------------------------------ Fase 2: interação
 
 fn find_focus_target(mut cur: NodeId) -> Option<NodeId> {
     with(|s| loop {
@@ -2683,151 +2752,14 @@ fn update_range_from_x(rt: &mut Runtime, id: NodeId, x: f32, fire_change: bool) 
     }
 }
 
-fn toggle_check_or_radio(rt: &mut Runtime, id: NodeId) {
-    let action = with(|s| {
-        let e = s.doc.element(id)?;
-        if !s.doc.is_tag(id, "input") || e.attr("disabled").is_some() {
-            return None;
-        }
-        let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
-        let checked = e.attr("checked").is_some();
-        match ty.as_str() {
-            "checkbox" => Some((false, !checked, Vec::new())),
-            "radio" => {
-                let name = e.attr("name").map(str::to_string);
-                let others = match name {
-                    Some(n) if !n.is_empty() => s
-                        .doc
-                        .descendants(NodeId::ROOT)
-                        .filter(|&d| {
-                            d != id
-                                && s.doc.is_tag(d, "input")
-                                && s.doc
-                                    .element(d)
-                                    .is_some_and(|el| el.attr("name") == Some(n.as_str()))
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                Some((true, true, others))
-            }
-            _ => None,
-        }
-    });
-    if let Some((is_radio, next, others)) = action {
-        if is_radio {
-            for o in others {
-                dom::remove_attr(rt, o, "checked");
-            }
-        }
-        if next {
-            dom::set_attr(rt, id, "checked", "");
-        } else {
-            dom::remove_attr(rt, id, "checked");
-        }
-        dom::fire(rt, Target::Node(id), "input", true);
-        dom::fire(rt, Target::Node(id), "change", true);
-    }
-}
-
-/// Enter ou espaço num botão ou numa caixa: a página recebe o mesmo `click`
-/// do ponteiro, e pode cancelá-lo.
-fn click_by_key(rt: &mut Runtime, target: NodeId, mods: Modifiers) {
-    if mouse_event(rt, "MouseEvent", target, "click", 0.0, 0.0, 0, mods, true, true) {
-        activate_target(rt, target);
-    }
-}
-
-fn activate_target(rt: &mut Runtime, mut target: NodeId) {
-    // Verifica se o clique caiu em um <label> (ou dentro dele).
-    let label_target = with(|s| {
-        let mut cur = Some(target);
-        while let Some(c) = cur {
-            if s.doc.is_tag(c, "label") {
-                if let Some(for_id) = s.doc.element(c).and_then(|e| e.attr("for")) {
-                    if !for_id.is_empty() {
-                        return s
-                            .doc
-                            .descendants(NodeId::ROOT)
-                            .find(|&d| s.doc.element(d).and_then(|e| e.id()) == Some(for_id));
-                    }
-                }
-                return s.doc.descendants(c).find(|&d| {
-                    matches!(
-                        s.doc.tag(d),
-                        Some("input" | "textarea" | "select" | "button")
-                    )
-                });
-            }
-            cur = s.doc.parent(c);
-        }
-        None
-    });
-    if let Some(lt) = label_target {
-        if lt != target {
-            dom::set_focus_node(rt, Some(lt), false);
-            target = lt;
-        }
-    }
-
-    let kind = with(|s| {
-        let mut cur = Some(target);
-        while let Some(c) = cur {
-            if let Some(e) = s.doc.element(c) {
-                match &*e.tag {
-                    "input" => {
-                        let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
-                        return Some((c, ty));
-                    }
-                    "button" => {
-                        let ty = e.attr("type").unwrap_or("submit").to_ascii_lowercase();
-                        return Some((c, format!("button:{ty}")));
-                    }
-                    "select" => return Some((c, "select".into())),
-                    _ => {}
-                }
-            }
-            cur = s.doc.parent(c);
-        }
-        None
-    });
-
-    let Some((ctl, kind)) = kind else {
-        return;
-    };
-    match kind.as_str() {
-        "checkbox" | "radio" => toggle_check_or_radio(rt, ctl),
-        "select" => cycle_select(rt, ctl, 1),
-        "submit" | "button:submit" => {
-            if let Some(form_id) = find_form_ancestor(ctl) {
-                dom::submit_form(rt, form_id, Some(ctl), true);
-            }
-        }
-        "reset" | "button:reset" => {
-            if let Some(form_id) = find_form_ancestor(ctl) {
-                dom::fire(rt, Target::Node(form_id), "reset", true);
-            }
-        }
-        "file" => with(|s| s.queue_file_pick(ctl)),
-        _ => {}
-    }
-}
-
-fn find_form_ancestor(id: NodeId) -> Option<NodeId> {
+/// O `<select>` habilitado sob o clique, se houver.
+fn clicked_select(target: NodeId) -> Option<NodeId> {
     with(|s| {
-        if let Some(fid) = s.doc.element(id).and_then(|e| e.attr("form")) {
-            if !fid.is_empty() {
-                if let Some(f) = s.doc.descendants(NodeId::ROOT).find(|&d| {
-                    s.doc.is_tag(d, "form") && s.doc.element(d).and_then(|e| e.id()) == Some(fid)
-                }) {
-                    return Some(f);
-                }
-            }
-        }
-        let mut cur = s.doc.parent(id);
+        let mut cur = Some(target);
         while let Some(c) = cur {
-            if s.doc.is_tag(c, "form") {
-                return Some(c);
+            if s.doc.is_tag(c, "select") {
+                let on = s.doc.element(c)?.attr("disabled").is_none();
+                return on.then_some(c);
             }
             cur = s.doc.parent(c);
         }
@@ -2918,6 +2850,9 @@ fn handle_default_key(
         cycle_tab_focus(rt, mods.shift);
         return true;
     }
+    if key == "Escape" && matches!(dom::call_hook(rt, "escape", &[]), Value::Bool(true)) {
+        return true;
+    }
 
     let info = with(|s| {
         let e = s.doc.element(target)?;
@@ -2940,10 +2875,19 @@ fn handle_default_key(
 
     if tag == "input" && (ty == "checkbox" || ty == "radio") {
         if key == " " {
-            click_by_key(rt, target, mods);
+            key_click(rt, target);
+            return true;
+        }
+        if key == "Enter" {
+            let t = wrap::wrap(rt, target);
+            dom::call_hook(rt, "implicitSubmit", &[t]);
             return true;
         }
         return false;
+    }
+    if key == "Enter" && matches!(tag.as_str(), "a" | "area") {
+        key_click(rt, target);
+        return true;
     }
 
     if tag == "input" && ty == "range" {
@@ -3006,9 +2950,15 @@ fn handle_default_key(
         }
     }
 
-    if tag == "button" || (tag == "input" && matches!(ty.as_str(), "submit" | "button" | "reset")) {
+    if matches!(tag.as_str(), "button" | "summary")
+        || (tag == "input"
+            && matches!(
+                ty.as_str(),
+                "submit" | "button" | "reset" | "image" | "file"
+            ))
+    {
         if key == "Enter" || key == " " {
-            click_by_key(rt, target, mods);
+            key_click(rt, target);
             return true;
         }
         return false;
@@ -3188,9 +3138,8 @@ fn handle_default_key(
                 if dirty {
                     dom::fire(rt, Target::Node(target), "change", true);
                 }
-                if let Some(form_id) = find_form_ancestor(target) {
-                    dom::submit_form(rt, form_id, None, true);
-                }
+                let t = wrap::wrap(rt, target);
+                dom::call_hook(rt, "implicitSubmit", &[t]);
             }
             true
         }

@@ -184,13 +184,27 @@ pub fn run_for_shot(
     // relógio da página, como um quadro "pintado" de vez em quando.
     let mut last_layout = f64::NEG_INFINITY;
     let mut navs: Vec<String> = Vec::new();
+    // Depuração: `RUSH_JS_FASES=1` mostra as fases demoradas do laço.
+    let phases = std::env::var_os("RUSH_JS_FASES").is_some();
+    let mut mark = Instant::now();
+    let mut phase = |name: &str| {
+        let ms = mark.elapsed().as_secs_f64() * 1000.0;
+        if phases && ms > 100.0 {
+            eprintln!("[js] fase {name}: {ms:.0} ms");
+        }
+        mark = Instant::now();
+    };
     loop {
+        phase("volta");
         web.run_tasks(page, Duration::from_millis(250));
+        phase("tarefas");
         if let Some(b) = bridge.as_mut() {
             b.pump(&mut web, page);
         }
         web.run_timers(page);
+        phase("timers");
         web.run_animation_frame(page);
+        phase("quadro");
         for n in web.take_nav_requests() {
             navs.push(match n {
                 NavRequest::Load { url, .. } => url,
@@ -207,6 +221,7 @@ pub fn run_for_shot(
         if web.is_dirty(page) && (due || (quiet && !web.wants_frame())) {
             let t = Instant::now();
             let _ = web.layout(page, w, h, m);
+            phase("layout");
             layout_ms += t.elapsed().as_secs_f64() * 1000.0;
             layouts += 1;
             last_layout = web.now();

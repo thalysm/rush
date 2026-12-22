@@ -140,6 +140,9 @@ impl AppLoader {
 
 impl ResourceLoader for AppLoader {
     fn fetch_subresource(&self, url: &str) -> Result<Resource, String> {
+        if let Some(r) = rush_engine::blob::resource(url) {
+            return r;
+        }
         self.net.fetch_subresource(url)
     }
 
@@ -148,6 +151,9 @@ impl ResourceLoader for AppLoader {
             return self
                 .fetch(&req.url)
                 .map(rush_engine::Response::from_resource);
+        }
+        if let Some(r) = rush_engine::blob::response(&req.url) {
+            return r;
         }
         self.net.request(req)
     }

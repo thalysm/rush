@@ -33,6 +33,7 @@ mod path;
 mod png;
 mod raster;
 mod stroke;
+mod svg_path;
 mod text;
 
 pub use context::Context2D;

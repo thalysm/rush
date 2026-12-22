@@ -1,8 +1,8 @@
 //! Cache de bytecode em disco (estilo V8 Code Cache).
 //!
 //! Serializa `Code` (e todas as suas funções internas compiladas) num formato
-//! binário compacto `RUSHBC01`, indexado por um hash de 128 bits do código-fonte.
-//! Em carregamentos seguintes (incluindo `prelude.js`, `builtins.js`, `streams.js`
+//! binário compacto `RUSHBC02`, indexado por um hash de 128 bits do código-fonte.
+//! Em carregamentos seguintes (incluindo `prelude.js`, `extras.js`, `streams.js`
 //! e scripts de sites), o bytecode volta direto do disco sem lexer, parser nem
 //! compilador.
 
@@ -16,7 +16,7 @@ use crate::heap::Heap;
 use crate::string::JsString;
 use crate::value::{Key, StrRef};
 
-const MAGIC: &[u8; 8] = b"RUSHBC01";
+const MAGIC: &[u8; 8] = b"RUSHBC02";
 const MIN_CACHE_BYTES: usize = 16_384;
 const MAX_CACHED_FUNCS: usize = 8_192;
 
@@ -320,7 +320,8 @@ fn encode_flags(w: &mut Writer, f: FnFlags) {
         | ((f.is_class_field_init as u16) << 8)
         | ((f.strict as u16) << 9)
         | ((f.simple_params as u16) << 10)
-        | ((f.named_expr as u16) << 11);
+        | ((f.named_expr as u16) << 11)
+        | ((f.derived_this as u16) << 12);
     w.u16(bits);
 }
 
@@ -338,6 +339,7 @@ fn decode_flags(bits: u16) -> FnFlags {
         strict: bits & (1 << 9) != 0,
         simple_params: bits & (1 << 10) != 0,
         named_expr: bits & (1 << 11) != 0,
+        derived_this: bits & (1 << 12) != 0,
     }
 }
 
@@ -952,6 +954,13 @@ fn encode_op(w: &mut Writer, op: Op) {
             w.u8(151);
             w.u32(v);
         }
+        SuperParent => w.u8(152),
+        SuperFields => w.u8(153),
+        SyncThis(a, b) => {
+            w.u8(154);
+            w.u16(a);
+            w.u16(b);
+        }
         // Código do depurador não vai para o cache (`can_cache_and_compile`).
         Debug(_) => w.u8(255),
     }
@@ -1112,6 +1121,9 @@ fn decode_op(r: &mut Reader<'_>) -> Option<Op> {
         149 => EnterWith,
         150 => WithHas(r.u32()?),
         151 => DirectEval(r.u32()?),
+        152 => SuperParent,
+        153 => SuperFields,
+        154 => SyncThis(r.u16()?, r.u16()?),
         _ => return None,
     })
 }

@@ -26,9 +26,9 @@
       var status = e[1];
       var nobody = NULL_BODY[status] || e[4] === 'opaque' || e[4] === 'opaqueredirect';
       var r = new G.Response(nobody ? null : e[5], { status: status === 0 ? 200 : status, statusText: e[2], headers: e[3] });
-      r.status = status;
-      r.url = e[0];
-      r.type = e[4] || 'basic';
+      r._v.status = status;
+      r._v.url = e[0];
+      r._v.type = e[4] || 'basic';
       return r;
     }
     function httpOnly(req, what) {

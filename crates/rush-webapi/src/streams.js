@@ -6,20 +6,28 @@
   // ===================================================================
 
   // ---------------------------------------------------------- Blob
+  // Bytes de uma lista de partes (texto, Blob, buffers), num Uint8Array.
   function toBytes(parts) {
-    var out = [];
-    (parts || []).forEach(function (p) {
-      if (typeof p === 'string') out = out.concat(N.textEncode(p));
-      else if (p instanceof Blob) out = out.concat(p._b);
-      else if (p && (p.length !== undefined || p.byteLength !== undefined)) {
-        var src = p.length === undefined && hasU8 ? new G.Uint8Array(p) : p;
-        for (var i = 0; i < src.length; i++) out.push(src[i] & 255);
-      } else out = out.concat(N.textEncode(String(p)));
+    var list = Array.from(parts || [], function (p) {
+      if (p instanceof Blob) return p._b;
+      if (p instanceof ArrayBuffer) return new Uint8Array(p);
+      if (ArrayBuffer.isView(p)) return new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+      return N.textEncode(String(p));
     });
+    var n = 0;
+    list.forEach(function (b) { n += b.length; });
+    var out = new Uint8Array(n), at = 0;
+    list.forEach(function (b) { out.set(b, at); at += b.length; });
     return out;
   }
+  function byteString(b) {
+    var s = '';
+    for (var i = 0; i < b.length; i += 4096) s += String.fromCharCode.apply(null, b.subarray(i, i + 4096));
+    return s;
+  }
   function Blob(parts, opts) {
-    if (parts != null && (typeof parts !== 'object' || parts.length === undefined)) {
+    if (!new.target) throw new TypeError("Failed to construct 'Blob': Please use the 'new' operator.");
+    if (parts !== undefined && (parts === null || typeof parts !== 'object' || typeof parts[Symbol.iterator] !== 'function')) {
       throw new TypeError("Failed to construct 'Blob': The provided value cannot be converted to a sequence.");
     }
     def(this, '_b', toBytes(parts));
@@ -70,17 +78,16 @@
   function FileReader() {
     def(this, '_rs', 0);
     def(this, '_gen', 0);
-    this.result = null;
-    this.error = null;
-    this.onloadstart = this.onprogress = this.onload = this.onloadend = this.onerror = this.onabort = null;
+    def(this, '_v', { result: null, error: null });
   }
   FileReader.prototype = Object.create(ETP);
   def(FileReader.prototype, 'constructor', FileReader);
+  slots(FileReader.prototype, 'result error');
+  ['loadstart', 'progress', 'load', 'abort', 'error', 'loadend'].forEach(function (t) { defineHandler(FileReader.prototype, t); });
   ['EMPTY', 'LOADING', 'DONE'].forEach(function (n, i) { FileReader[n] = i; def(FileReader.prototype, n, i); });
   getter(FileReader.prototype, 'readyState', function () { return this._rs; });
   function frFire(fr, type, loaded, total) {
     var e = new G.ProgressEvent(type, { lengthComputable: true, loaded: loaded, total: total });
-    if (typeof fr['on' + type] === 'function') callListener(fr['on' + type], fr, e);
     dispatch(fr, e);
   }
   function readAs(kind) {
@@ -91,7 +98,7 @@
       var gen = self._gen + 1;
       def(self, '_gen', gen);
       def(self, '_rs', 1);
-      self.result = null;
+      self._v.result = null;
       var n = blob.size;
       setTimeout(function () {
         if (self._gen !== gen) return;
@@ -99,10 +106,10 @@
         setTimeout(function () {
           if (self._gen !== gen) return;
           var b = blob._b;
-          if (kind === 'text') self.result = N.textDecode(b, enc === undefined ? undefined : String(enc));
-          else if (kind === 'url') self.result = 'data:' + (blob._t || 'application/octet-stream') + ';base64,' + btoa(b.map(function (c) { return String.fromCharCode(c); }).join(''));
-          else if (kind === 'bin') self.result = b.map(function (c) { return String.fromCharCode(c); }).join('');
-          else { var u = bytes(b); self.result = u.buffer || u; }
+          if (kind === 'text') self._v.result = N.textDecode(b, enc === undefined ? undefined : String(enc));
+          else if (kind === 'url') self._v.result = 'data:' + (blob._t || 'application/octet-stream') + ';base64,' + btoa(byteString(b));
+          else if (kind === 'bin') self._v.result = byteString(b);
+          else { var u = bytes(b); self._v.result = u.buffer || u; }
           def(self, '_rs', 2);
           frFire(self, 'progress', n, n);
           frFire(self, 'load', n, n);
@@ -120,7 +127,7 @@
       if (this._rs !== 1) return;
       def(this, '_gen', this._gen + 1);
       def(this, '_rs', 2);
-      this.result = null;
+      this._v.result = null;
       frFire(this, 'abort', 0, 0);
       frFire(this, 'loadend', 0, 0);
     }

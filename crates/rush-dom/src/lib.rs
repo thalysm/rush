@@ -21,6 +21,12 @@
 //! índice liberado não está mais em uso é de quem libera (o `rush-webapi` só
 //! libera subárvores sem nenhum objeto JS vivo).
 
+mod names;
+pub use names::{svg_attr_case, svg_tag_case};
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
 
@@ -39,11 +45,54 @@ pub struct Attr {
     pub value: Box<str>,
 }
 
+/// Espaço de nomes de um elemento.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum Ns {
+    #[default]
+    Html,
+    Svg,
+    MathMl,
+    /// Elemento de XML sem espaço de nomes.
+    None,
+    /// Qualquer outro (documentos XML).
+    Other(Arc<str>),
+}
+
+impl Ns {
+    pub const HTML_URI: &'static str = "http://www.w3.org/1999/xhtml";
+    pub const SVG_URI: &'static str = "http://www.w3.org/2000/svg";
+    pub const MATHML_URI: &'static str = "http://www.w3.org/1998/Math/MathML";
+
+    /// URI do espaço de nomes (`None` = `null` no DOM).
+    pub fn uri(&self) -> Option<&str> {
+        match self {
+            Ns::Html => Some(Self::HTML_URI),
+            Ns::Svg => Some(Self::SVG_URI),
+            Ns::MathMl => Some(Self::MATHML_URI),
+            Ns::None => None,
+            Ns::Other(u) => Some(u),
+        }
+    }
+
+    pub fn from_uri(uri: Option<&str>) -> Ns {
+        match uri {
+            None | Some("") => Ns::None,
+            Some(Self::HTML_URI) => Ns::Html,
+            Some(Self::SVG_URI) => Ns::Svg,
+            Some(Self::MATHML_URI) => Ns::MathMl,
+            Some(o) => Ns::Other(o.into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElementData {
-    /// Nome da tag, sempre em minúsculas.
+    /// Nome da tag. Em minúsculas para HTML e SVG (a grafia com maiúsculas do
+    /// SVG, `linearGradient`, é refeita na saída por [`svg_tag_case`]); em
+    /// XML, o nome qualificado como veio (`soap:Envelope`).
     pub tag: Box<str>,
     pub attrs: Vec<Attr>,
+    pub ns: Ns,
 }
 
 impl ElementData {
@@ -51,6 +100,34 @@ impl ElementData {
         Self {
             tag: tag.into(),
             attrs: Vec::new(),
+            ns: Ns::Html,
+        }
+    }
+
+    pub fn new_ns(tag: &str, ns: Ns) -> Self {
+        Self {
+            tag: tag.into(),
+            attrs: Vec::new(),
+            ns,
+        }
+    }
+
+    /// Nome qualificado como o DOM o mostra (com a grafia do SVG).
+    pub fn qualified_name(&self) -> &str {
+        if self.ns == Ns::Svg {
+            svg_tag_case(&self.tag)
+        } else {
+            &self.tag
+        }
+    }
+
+    /// Parte local do nome (sem o prefixo, em XML).
+    pub fn local_name(&self) -> &str {
+        let q = self.qualified_name();
+        if self.ns == Ns::Html {
+            q
+        } else {
+            q.rsplit(':').next().unwrap_or(q)
         }
     }
 
@@ -98,6 +175,26 @@ impl ElementData {
     }
 }
 
+/// Conteúdo de [`NodeData::Doctype`]: o nome e, se houver, os identificadores
+/// público e de sistema, separados por `\n`.
+pub fn doctype_data(name: &str, public: &str, system: &str) -> Box<str> {
+    if public.is_empty() && system.is_empty() {
+        name.into()
+    } else {
+        format!("{name}\n{public}\n{system}").into()
+    }
+}
+
+/// `(nome, público, sistema)` de um [`NodeData::Doctype`].
+pub fn doctype_parts(data: &str) -> (&str, &str, &str) {
+    let mut it = data.splitn(3, '\n');
+    (
+        it.next().unwrap_or(""),
+        it.next().unwrap_or(""),
+        it.next().unwrap_or(""),
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeData {
     Document,
@@ -127,8 +224,22 @@ pub struct Document {
     free: Vec<NodeId>,
     /// Contador de mutações (ver [`Document::epoch`]).
     epoch: u64,
+    /// Só mudanças na árvore (ver [`Document::tree_epoch`]).
+    tree_epoch: u64,
     /// Shadow roots anexados por host (`Element -> DocumentFragment`).
-    shadows: std::collections::HashMap<NodeId, NodeId>,
+    shadows: HashMap<NodeId, NodeId>,
+    /// O inverso de `shadows`: host de cada shadow root.
+    hosts: HashMap<NodeId, NodeId>,
+    /// Modo de cada shadow root (por host); ausente = aberto, sem opções.
+    shadow_init: HashMap<NodeId, ShadowInit>,
+    /// Texto das folhas adotadas (`adoptedStyleSheets`) de cada shadow root.
+    adopted: HashMap<NodeId, Arc<str>>,
+    /// Conteúdo de cada `<template>` (um fragmento fora da árvore).
+    templates: HashMap<NodeId, NodeId>,
+    /// O inverso de `templates`.
+    template_owners: HashMap<NodeId, NodeId>,
+    /// Nós de XML que o layout vê como texto ou comentário (ver [`Special`]).
+    specials: HashMap<NodeId, Special>,
     /// Diário das últimas mudanças (ver [`Document::changes_since`]).
     journal: Vec<Change>,
     /// Entradas do diário já descartadas (posição da primeira guardada).
@@ -138,6 +249,29 @@ pub struct Document {
     journal_read: std::cell::Cell<u64>,
     /// Identidade do documento (as posições do diário só valem nele).
     serial: u64,
+}
+
+/// Opções de um shadow root (`attachShadow` ou `<template shadowrootmode>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ShadowInit {
+    pub closed: bool,
+    pub delegates_focus: bool,
+    pub serializable: bool,
+    pub clonable: bool,
+    /// Criado pelo parser (`shadowrootmode`): o primeiro `attachShadow` o
+    /// reaproveita vazio em vez de falhar.
+    pub declarative: bool,
+}
+
+/// Tipos de nó que só existem em XML. Ficam guardados como o nó parecido do
+/// HTML, para que estilo e layout não precisem conhecê-los.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Special {
+    /// Um [`NodeData::Text`] que é seção CDATA.
+    CData,
+    /// Um [`NodeData::Comment`] que é instrução de processamento, com o texto
+    /// `alvo dados`.
+    Pi,
 }
 
 /// Uma mudança do diário do documento.
@@ -229,7 +363,14 @@ impl Document {
             quirks: false,
             free: Vec::new(),
             epoch: 0,
-            shadows: std::collections::HashMap::new(),
+            tree_epoch: 0,
+            shadows: HashMap::new(),
+            hosts: HashMap::new(),
+            shadow_init: HashMap::new(),
+            adopted: HashMap::new(),
+            templates: HashMap::new(),
+            template_owners: HashMap::new(),
+            specials: HashMap::new(),
             journal: Vec::new(),
             journal_base: 0,
             journal_read: std::cell::Cell::new(0),
@@ -265,6 +406,13 @@ impl Document {
     #[inline]
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Como [`Document::epoch`], mas só muda quando um nó entra ou sai de uma
+    /// árvore (coleções vivas do DOM não dependem de texto nem atributos).
+    #[inline]
+    pub fn tree_epoch(&self) -> u64 {
+        self.tree_epoch
     }
 
     /// Marca o documento como alterado (ex.: folha de estilo trocada).
@@ -304,7 +452,7 @@ impl Document {
             }
             Change::Full => None,
         };
-        if node.is_some_and(|n| !self.rendered_tree(n)) {
+        if node.is_some_and(|n| !self.is_connected(n)) {
             return;
         }
         // Repetida e ainda não lida: uma vez basta. Se já foi lida, a nova
@@ -403,6 +551,10 @@ impl Document {
         id
     }
 
+    pub fn create_element_ns(&mut self, tag: &str, ns: Ns) -> NodeId {
+        self.create(NodeData::Element(ElementData::new_ns(tag, ns)))
+    }
+
     pub fn create_element(&mut self, tag: &str) -> NodeId {
         self.create(NodeData::Element(ElementData::new(tag)))
     }
@@ -416,6 +568,7 @@ impl Document {
     /// Liga `child` (sem pai) a `parent`, antes de `before` (ou no fim).
     fn link(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
         self.epoch += 1;
+        self.tree_epoch += 1;
         let prev = match before {
             Some(b) => self.nodes[b.index()].prev_sibling,
             None => self.nodes[parent.index()].last_child,
@@ -476,6 +629,7 @@ impl Document {
             return;
         };
         self.epoch += 1;
+        self.tree_epoch += 1;
         self.log(Change::Children(parent));
         let (prev, next) = {
             let n = &self.nodes[id.index()];
@@ -529,8 +683,23 @@ impl Document {
         while let Some(n) = stack.pop() {
             stack.extend(self.children(n));
             if let Some(sr) = self.shadows.remove(&n) {
+                self.hosts.remove(&sr);
+                self.shadow_init.remove(&n);
                 stack.push(sr);
             }
+            if let Some(t) = self.templates.remove(&n) {
+                self.template_owners.remove(&t);
+                stack.push(t);
+            }
+            if let Some(t) = self.template_owners.remove(&n) {
+                self.templates.remove(&t);
+            }
+            if let Some(h) = self.hosts.remove(&n) {
+                self.shadows.remove(&h);
+                self.shadow_init.remove(&h);
+            }
+            self.adopted.remove(&n);
+            self.specials.remove(&n);
             self.nodes[n.index()] = Node::new(NodeData::Comment("".into()));
             self.free.push(n);
         }
@@ -540,8 +709,99 @@ impl Document {
         self.shadows.get(&host).copied()
     }
 
+    /// Host do shadow root `root` (`None` se `root` não é um shadow root).
+    pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
+        if self.hosts.is_empty() {
+            return None;
+        }
+        self.hosts.get(&root).copied()
+    }
+
+    pub fn shadow_init(&self, host: NodeId) -> ShadowInit {
+        self.shadow_init.get(&host).copied().unwrap_or_default()
+    }
+
+    pub fn set_shadow_init(&mut self, host: NodeId, init: ShadowInit) {
+        self.shadow_init.insert(host, init);
+    }
+
+    /// Texto CSS das folhas adotadas por um shadow root
+    /// (`shadowRoot.adoptedStyleSheets`), a aplicar depois dos `<style>` dele.
+    pub fn adopted_css(&self, root: NodeId) -> Option<&Arc<str>> {
+        self.adopted.get(&root)
+    }
+
+    pub fn set_adopted_css(&mut self, root: NodeId, css: Option<Arc<str>>) {
+        match css {
+            Some(c) => self.adopted.insert(root, c),
+            None => self.adopted.remove(&root),
+        };
+        self.epoch += 1;
+        match self.shadow_host(root) {
+            Some(h) => self.log(Change::Subtree(h)),
+            None => self.log(Change::Full),
+        }
+    }
+
+    /// Fragmento com o conteúdo de um `<template>`, se já existe.
+    pub fn template_content(&self, id: NodeId) -> Option<NodeId> {
+        self.templates.get(&id).copied()
+    }
+
+    /// Fragmento com o conteúdo de um `<template>` (cria na primeira vez).
+    pub fn ensure_template_content(&mut self, id: NodeId) -> NodeId {
+        if let Some(c) = self.templates.get(&id) {
+            return *c;
+        }
+        let c = self.create(NodeData::Document);
+        self.set_template_content(id, c);
+        c
+    }
+
+    pub fn special(&self, id: NodeId) -> Option<Special> {
+        if self.specials.is_empty() {
+            return None;
+        }
+        self.specials.get(&id).copied()
+    }
+
+    pub fn set_special(&mut self, id: NodeId, s: Special) {
+        self.specials.insert(id, s);
+    }
+
+    /// Desfaz a ligação de um `<template>` com o conteúdo (que virou shadow
+    /// root) e libera o elemento.
+    pub fn drop_template(&mut self, id: NodeId) {
+        if let Some(c) = self.templates.remove(&id) {
+            self.template_owners.remove(&c);
+        }
+        self.free_subtree(id);
+    }
+
+    pub fn set_template_content(&mut self, id: NodeId, content: NodeId) {
+        self.templates.insert(id, content);
+        self.template_owners.insert(content, id);
+    }
+
+    /// `<template>` dono do fragmento de conteúdo `content`.
+    pub fn template_of(&self, content: NodeId) -> Option<NodeId> {
+        if self.template_owners.is_empty() {
+            return None;
+        }
+        self.template_owners.get(&content).copied()
+    }
+
+    /// Fragmentos fora da árvore que pertencem a `id` (shadow root e conteúdo
+    /// de `<template>`): vivem enquanto o dono viver.
+    pub fn owned_fragments(&self, id: NodeId) -> impl Iterator<Item = NodeId> {
+        self.shadow_root(id)
+            .into_iter()
+            .chain(self.template_content(id))
+    }
+
     pub fn set_shadow_root(&mut self, host: NodeId, root: NodeId) {
         self.shadows.insert(host, root);
+        self.hosts.insert(root, host);
         self.epoch += 1;
         self.log(Change::Subtree(host));
     }
@@ -570,7 +830,7 @@ impl Document {
         !self.shadows.is_empty()
     }
 
-    pub fn shadows(&self) -> &std::collections::HashMap<NodeId, NodeId> {
+    pub fn shadows(&self) -> &HashMap<NodeId, NodeId> {
         &self.shadows
     }
 
@@ -615,25 +875,24 @@ impl Document {
         cur
     }
 
-    /// Está no documento ou numa shadow root de um host que está (a árvore
-    /// que estilo e layout enxergam).
-    fn rendered_tree(&self, id: NodeId) -> bool {
-        let mut root = self.root_of(id);
-        for _ in 0..32 {
-            if root == NodeId::ROOT {
-                return true;
-            }
-            match self.shadows.iter().find(|(_, &f)| f == root) {
-                Some((&host, _)) => root = self.root_of(host),
-                None => return false,
-            }
-        }
-        false
+    /// Está ligado ao documento (`Node.isConnected`), atravessando os shadow
+    /// roots.
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        self.shadow_including_root(id) == NodeId::ROOT
     }
 
-    /// Está ligado ao documento (`Node.isConnected`).
-    pub fn is_connected(&self, id: NodeId) -> bool {
-        self.root_of(id) == NodeId::ROOT
+    /// Raiz da árvore de `id`, subindo dos shadow roots para os hosts.
+    pub fn shadow_including_root(&self, id: NodeId) -> NodeId {
+        let mut cur = self.root_of(id);
+        while let Some(h) = self.shadow_host(cur) {
+            cur = self.root_of(h);
+        }
+        cur
+    }
+
+    /// Há um shadow root entre `id` e a raiz da árvore dele.
+    pub fn in_shadow_tree(&self, id: NodeId) -> bool {
+        !self.hosts.is_empty() && self.hosts.contains_key(&self.root_of(id))
     }
 
     /// Define (ou troca) um atributo. O nome deve vir em minúsculas para
@@ -701,12 +960,38 @@ impl Document {
         }
     }
 
+    /// Acrescenta `text` ao fim de um nó de texto.
+    pub fn append_to_text(&mut self, id: NodeId, text: &str) {
+        if let NodeData::Text(t) = &mut self.nodes[id.index()].data {
+            t.push_str(text);
+            self.epoch += 1;
+            if let Some(p) = self.nodes[id.index()].parent {
+                self.log(Change::Children(p));
+            }
+        }
+    }
+
     /// Copia `id` (e, se `deep`, os descendentes) como nova subárvore
     /// destacada.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
         let data = self.nodes[id.index()].data.clone();
         let copy = self.create(data);
+        if let Some(s) = self.special(id) {
+            self.specials.insert(copy, s);
+        }
         if deep {
+            if let Some(content) = self.template_content(id) {
+                let c = self.clone_node(content, true);
+                self.set_template_content(copy, c);
+            }
+            if let Some(root) = self.shadow_root(id) {
+                let init = self.shadow_init(id);
+                if init.clonable {
+                    let r = self.clone_node(root, true);
+                    self.set_shadow_root(copy, r);
+                    self.set_shadow_init(copy, init);
+                }
+            }
             let kids: Vec<NodeId> = self.children(id).collect();
             for k in kids {
                 let c = self.clone_node(k, true);
@@ -724,9 +1009,42 @@ impl Document {
             .collect()
     }
 
+    /// Os nós de `root` em pré-ordem, com `root`, os shadow trees e o conteúdo
+    /// dos `<template>`.
+    pub fn owned_nodes(&self, root: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(top) = stack.pop() {
+            for n in std::iter::once(top).chain(self.descendants(top)) {
+                out.push(n);
+                if self.element(n).is_some() {
+                    stack.extend(self.owned_fragments(n));
+                }
+            }
+        }
+        out
+    }
+
+    /// Raiz de tudo que mantém `id` vivo: sobe dos shadow roots para os hosts
+    /// e do conteúdo de um `<template>` para ele.
+    pub fn owner_root(&self, id: NodeId) -> NodeId {
+        let mut cur = self.root_of(id);
+        while let Some(o) = self.shadow_host(cur).or_else(|| self.template_of(cur)) {
+            cur = self.root_of(o);
+        }
+        cur
+    }
+
     /// Copia um nó (e os descendentes) de outro documento.
     pub fn import_node(&mut self, src: &Document, node: NodeId) -> NodeId {
         let copy = self.create(src.data(node).clone());
+        if let Some(s) = src.special(node) {
+            self.specials.insert(copy, s);
+        }
+        if let Some(content) = src.template_content(node) {
+            let c = self.import_node(src, content);
+            self.set_template_content(copy, c);
+        }
         for c in src.children(node) {
             let k = self.import_node(src, c);
             self.link(copy, k, None);

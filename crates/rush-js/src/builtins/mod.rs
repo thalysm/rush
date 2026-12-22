@@ -11,6 +11,7 @@ pub(crate) mod collections;
 pub(crate) mod console;
 pub(crate) mod date;
 mod error;
+mod extras;
 mod function;
 pub(crate) mod generator;
 mod global;

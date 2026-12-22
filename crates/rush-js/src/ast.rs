@@ -363,6 +363,10 @@ pub struct FnFlags {
     pub simple_params: bool,
     /// Expressão de função com nome (o nome é visível dentro dela).
     pub named_expr: bool,
+    /// Arrow dentro de um construtor derivado (só através de arrows): o
+    /// `this` dela é a ligação viva do construtor, que pode ainda estar vazia
+    /// (`super()` não chamado) e pode ser ligada por ela (`() => super()`).
+    pub derived_this: bool,
 }
 
 #[derive(Debug)]

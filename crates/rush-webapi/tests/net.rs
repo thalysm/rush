@@ -52,6 +52,16 @@ impl ResourceLoader for Fake {
                 r.headers.push(("set-cookie".into(), "s=segredo".into()));
                 Ok(r)
             }
+            "/binario" => Ok(ok(
+                &req.url,
+                "text/plain; charset=x-user-defined",
+                &[0x41, 0x80, 0xff],
+            )),
+            "/latino" => Ok(ok(
+                &req.url,
+                "text/plain; charset=ISO-8859-1",
+                &[0x63, 0xe9],
+            )),
             "/old" => {
                 let mut r = ok("https://exemplo.test/new", "text/plain", b"novo");
                 r.redirected = true;
@@ -263,6 +273,24 @@ fn abort_signal_cancels() {
     settle(&mut page, &mut web);
     let r = eval(&mut page, &mut web, "out.sort().join(' ')");
     assert_eq!(r, "já:AbortError rejeitou:AbortError xhr-abort:4:0");
+}
+
+/// O charset da resposta vale para o texto do XHR (o Google Maps recebe os
+/// blocos do mapa assim); o `fetch` lê sempre UTF-8.
+#[test]
+fn charset_da_resposta() {
+    let (mut page, mut web, _) = page();
+    let r = eval(
+        &mut page,
+        &mut web,
+        "function ler(u, mime, tipo) { var x = new XMLHttpRequest(); x.open('GET', u, false); if (mime) x.overrideMimeType(mime); x.send(); return x.responseText }
+         window.bin = function (s) { return Array.from(s, function (c) { return c.charCodeAt(0).toString(16) }).join() };
+         window.t = ''; fetch('/latino').then(function (r) { return r.text() }).then(function (v) { t = v });
+         [bin(ler('/binario')), ler('/latino'), bin(ler('/latino', 'text/plain; charset=x-user-defined'))].join(' ')",
+    );
+    assert_eq!(r, "41,f780,f7ff cé 63,f7e9");
+    settle(&mut page, &mut web);
+    assert_eq!(eval(&mut page, &mut web, "t"), "c\u{fffd}");
 }
 
 #[test]

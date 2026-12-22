@@ -1880,6 +1880,7 @@ dependencies = [
  "rush-engine",
  "rush-gfx",
  "rush-html",
+ "rush-image",
  "rush-ipc",
  "rush-js",
  "rush-layout",

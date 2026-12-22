@@ -166,6 +166,13 @@ impl Path {
     }
 
     /// Sem comandos?
+    pub(crate) fn first_point(&self) -> Option<Pt> {
+        match self.cmds.first() {
+            Some(Cmd::Move(p)) => Some(*p),
+            _ => None,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.cmds.is_empty()
     }

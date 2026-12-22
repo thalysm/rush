@@ -9,10 +9,11 @@
 use std::rc::Rc;
 
 use rush_css::Selector;
-use rush_dom::{Document, NodeData, NodeId};
+use rush_dom::{NodeData, NodeId, Ns, Special};
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
 
+use crate::nodes::{self, attr_in, attr_out, live_list, List, Reaction};
 use crate::state::{with, DomMutation, MutationRec, State, Target, Task};
 use crate::style_decl;
 use crate::wrap::{node_list, node_of, this_node, wrap, wrap_opt, TAG_CLASSLIST, TAG_STYLE};
@@ -122,7 +123,7 @@ fn is_fragment(s: &State, id: NodeId) -> bool {
 
 /// Registra um `MutationRecord` para os observadores interessados.
 pub(crate) fn record(s: &mut State, rec: MutationRec) {
-    if s.mutation_regs.is_empty() {
+    if s.mutation_regs.is_empty() || s.mute_records {
         return;
     }
     let mut hits: Vec<(u32, bool)> = Vec::new();
@@ -174,8 +175,36 @@ fn check_insert(
 ) -> Option<&'static str> {
     let d = &s.doc;
     let parent_ok = matches!(d.data(parent), NodeData::Element(_) | NodeData::Document);
-    if !parent_ok || node == NodeId::ROOT || d.contains(node, parent) {
+    if !parent_ok || crate::nodes::is_document(s, node) || d.contains(node, parent) {
         return Some("HierarchyRequestError");
+    }
+    // Um shadow root não muda de host nem entra na árvore do próprio host.
+    if d.has_shadows() {
+        let mut r = d.root_of(parent);
+        while let Some(h) = d.shadow_host(r) {
+            if d.contains(node, h) {
+                return Some("HierarchyRequestError");
+            }
+            r = d.root_of(h);
+        }
+        if d.shadow_host(node).is_some() {
+            return Some("HierarchyRequestError");
+        }
+    }
+    if crate::nodes::is_document(s, parent) {
+        if matches!(d.data(node), NodeData::Text(_)) {
+            return Some("HierarchyRequestError");
+        }
+        // Um documento só tem um elemento raiz.
+        let has_root = |skip: NodeId| d.element_children(parent).any(|c| c != skip);
+        let adds = match d.data(node) {
+            NodeData::Element(_) => 1,
+            NodeData::Document => d.element_children(node).count(),
+            _ => 0,
+        };
+        if adds > 1 || (adds == 1 && has_root(node)) {
+            return Some("HierarchyRequestError");
+        }
     }
     if let Some(b) = before {
         if d.parent(b) != Some(parent) {
@@ -201,6 +230,11 @@ pub(crate) fn insert(
             "The operation would yield an incorrect node tree.",
         ));
     }
+    // Inserir antes de si mesmo é inserir antes do irmão seguinte.
+    let before = match before {
+        Some(b) if b == node => with(|s| s.doc.next_sibling(b)),
+        b => b,
+    };
     let connected = with(|s| {
         let nodes: Vec<NodeId> = if is_fragment(s, node) {
             let kids = s.doc.take_children(node);
@@ -223,9 +257,17 @@ pub(crate) fn insert(
         } else {
             if let Some(old) = s.doc.parent(node) {
                 let (prev, next) = (s.doc.prev_sibling(node), s.doc.next_sibling(node));
-                // Reinserir antes do próximo irmão de si mesmo não muda nada.
-                if old == parent && (before == Some(node) || (before.is_none() && next.is_none())) {
-                    return None;
+                let was_connected = s.doc.is_connected(old);
+                if was_connected {
+                    nodes::index_ids(s, node, false);
+                    s.record_mutation(DomMutation::Subtree(old));
+                    nodes::react_tree(s, node, Reaction::Disconnected);
+                    leave_sheets(s, node);
+                }
+                nodes::note_slots(s, old, Some(node));
+                crate::ranges::removing(s, node);
+                if s.doc.is_tag(old, "style") {
+                    crate::sheets::text_changed(s, old);
                 }
                 s.doc.detach(node);
                 record(
@@ -253,8 +295,17 @@ pub(crate) fn insert(
             Some(b) => s.doc.prev_sibling(b),
             None => s.doc.last_child(parent),
         };
+        let owner = (!s.nodes.docs.is_empty()).then(|| nodes::document_of(s, parent));
         for &n in &nodes {
             s.doc.insert_before(parent, n, before);
+            if owner.is_some() {
+                s.nodes.owner.remove(&n);
+            }
+            nodes::note_slots(s, parent, Some(n));
+        }
+        crate::ranges::inserted(s, parent, nodes[0], nodes.len() as u32);
+        if s.doc.is_tag(parent, "style") {
+            crate::sheets::text_changed(s, parent);
         }
         if s.doc.is_connected(parent) {
             s.record_mutation(DomMutation::Subtree(parent));
@@ -276,6 +327,7 @@ pub(crate) fn insert(
     });
     crate::mo::sched(rt);
     if let Some(nodes) = connected {
+        with(|s| s.mute_records = false);
         for n in nodes {
             on_connected(rt, n);
         }
@@ -291,7 +343,18 @@ pub(crate) fn remove(rt: &mut Runtime, node: NodeId) {
         };
         let was_connected = s.doc.is_connected(parent);
         let (prev, next) = (s.doc.prev_sibling(node), s.doc.next_sibling(node));
+        if was_connected {
+            nodes::index_ids(s, node, false);
+            nodes::react_tree(s, node, Reaction::Disconnected);
+        }
+        nodes::note_slots(s, parent, Some(node));
+        crate::ranges::removing(s, node);
+        if s.doc.is_tag(parent, "style") {
+            crate::sheets::text_changed(s, parent);
+        }
+        let doc = nodes::document_of(s, node);
         s.doc.detach(node);
+        nodes::own(s, node, doc);
         s.removed_since_gc += 1;
         if was_connected {
             s.record_mutation(DomMutation::Subtree(parent));
@@ -322,30 +385,65 @@ pub(crate) fn replace_children(
     parent: NodeId,
     nodes: Vec<NodeId>,
 ) -> Result<(), Value> {
-    let kids: Vec<NodeId> = with(|s| s.doc.children(parent).collect());
-    for k in kids {
+    // Um só `MutationRecord` com o que saiu e o que entrou.
+    let kids: Vec<NodeId> = with(|s| {
+        s.mute_records = true;
+        s.doc.children(parent).collect()
+    });
+    for &k in &kids {
         remove(rt, k);
     }
+    let mut res = Ok(());
+    let mut added = Vec::new();
     for n in nodes {
-        insert(rt, parent, n, None)?;
+        // Conectar um `<script>` roda código, que pode mudar a árvore.
+        with(|s| s.mute_records = true);
+        res = insert(rt, parent, n, None);
+        with(|s| s.mute_records = false);
+        if res.is_err() {
+            break;
+        }
+        added.push(n);
     }
-    Ok(())
+    with(|s| {
+        s.mute_records = false;
+        if !kids.is_empty() || !added.is_empty() {
+            record(
+                s,
+                MutationRec {
+                    kind: "childList",
+                    target: parent,
+                    added,
+                    removed: kids,
+                    prev: None,
+                    next: None,
+                    attr: None,
+                    old: None,
+                },
+            );
+        }
+    });
+    crate::mo::sched(rt);
+    res
 }
 
 /// Efeitos de um nó (e descendentes) passar a fazer parte do documento.
 fn on_connected(rt: &mut Runtime, node: NodeId) {
     let found: Vec<(NodeId, String)> = with(|s| {
+        nodes::index_ids(s, node, true);
+        nodes::react_tree(s, node, Reaction::Connected);
         let mut v = Vec::new();
-        let mut visit = |id: NodeId| {
-            if let Some(e) = s.doc.element(id) {
+        let mut stack = vec![node];
+        while let Some(top) = stack.pop() {
+            for id in std::iter::once(top).chain(s.doc.descendants(top)) {
+                let Some(e) = s.doc.element(id) else { continue };
                 if matches!(&*e.tag, "script" | "link" | "style" | "img" | "iframe") {
                     v.push((id, e.tag.to_string()));
                 }
+                if s.doc.has_shadows() {
+                    stack.extend(s.doc.shadow_root(id));
+                }
             }
-        };
-        visit(node);
-        for d in s.doc.descendants(node) {
-            visit(d);
         }
         v
     });
@@ -373,10 +471,15 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
 
 fn on_disconnected(s: &mut State, node: NodeId) {
     if let Some(f) = s.focused {
-        if s.doc.contains(node, f) {
+        if !s.doc.is_connected(f) {
             s.focused = None;
         }
     }
+    leave_sheets(s, node);
+}
+
+/// Uma subárvore com folhas de estilo saiu do lugar.
+fn leave_sheets(s: &mut State, node: NodeId) {
     let touches_sheets = std::iter::once(node)
         .chain(s.doc.descendants(node))
         .any(|n| matches!(s.doc.tag(n), Some("style" | "link")));
@@ -399,20 +502,61 @@ fn debug_sheets(why: &str) {
 /// layout): um `<img>` com `src` conectado recebe `load` logo, para que
 /// componentes que esperam o carregamento (fade-in) apareçam.
 fn queue_img_load(s: &mut State, id: NodeId) {
+    if nodes::document_of(s, id) != NodeId::ROOT {
+        return;
+    }
     let has_src = s.doc.element(id).is_some_and(|e| {
         e.attr("src").is_some_and(|v| !v.is_empty()) || e.attr("srcset").is_some()
     });
+    let kind = if hold_img_blob(s, id) {
+        "load"
+    } else {
+        "error"
+    };
     // Já há um `load` pendente (ex.: `src` posto antes de inserir): um só.
-    let pending = s.tasks.iter().any(
-        |t| matches!(t, Task::Event { target: Target::Node(n), kind: "load", .. } if *n == id),
-    );
-    if has_src && !pending {
+    if has_src && !img_load_pending(s, id) {
         s.tasks.push_back(Task::Event {
             target: Target::Node(id),
-            kind: "load",
+            kind,
             bubbles: false,
         });
     }
+}
+
+/// O `<img>` aponta para uma `blob:`: segura os bytes enquanto ela for o
+/// `src` dele. `false`: a URL já foi revogada ou o blob está vazio.
+fn hold_img_blob(s: &mut State, id: NodeId) -> bool {
+    let url = s
+        .doc
+        .element(id)
+        .and_then(|e| e.attr("src"))
+        .map(str::trim)
+        .filter(|u| u.starts_with("blob:"))
+        .map(|u| u.split('#').next().unwrap_or(u).to_string());
+    let Some(url) = url else {
+        s.img_blobs.remove(&id);
+        return true;
+    };
+    if s.img_blobs.get(&id).is_some_and(|h| h.url() == url) {
+        return true;
+    }
+    let full = rush_engine::blob::get(&url).is_some_and(|b| !b.bytes.is_empty());
+    match rush_engine::blob::hold(&url).filter(|_| full) {
+        Some(h) => {
+            s.img_blobs.insert(id, h);
+            true
+        }
+        None => {
+            s.img_blobs.remove(&id);
+            false
+        }
+    }
+}
+
+fn img_load_pending(s: &State, id: NodeId) -> bool {
+    s.tasks.iter().any(|t| {
+        matches!(t, Task::Event { target: Target::Node(n), kind: "load" | "error", .. } if *n == id)
+    })
 }
 
 /// Define um atributo registrando a mutação e os efeitos colaterais.
@@ -425,6 +569,7 @@ pub(crate) fn set_attr(rt: &mut Runtime, id: NodeId, name: &str, value: &str) {
         }
         let tag = e.tag.to_string();
         s.doc.set_attr(id, name, value);
+        attr_changed(s, id, name, old.as_deref(), Some(value));
         if s.doc.is_connected(id) {
             s.record_mutation(DomMutation::Attr {
                 node: id,
@@ -455,9 +600,10 @@ pub(crate) fn set_attr(rt: &mut Runtime, id: NodeId, name: &str, value: &str) {
 pub(crate) fn remove_attr(rt: &mut Runtime, id: NodeId, name: &str) {
     let effect = with(|s| {
         let e = s.doc.element(id)?;
-        let old = e.attr(name).map(str::to_string)?;
+        let old = Some(e.attr(name).map(str::to_string)?);
         let tag = e.tag.to_string();
         s.doc.remove_attr(id, name);
+        attr_changed(s, id, name, old.as_deref(), None);
         if s.doc.is_connected(id) {
             s.record_mutation(DomMutation::Attr {
                 node: id,
@@ -474,7 +620,7 @@ pub(crate) fn remove_attr(rt: &mut Runtime, id: NodeId, name: &str) {
                 prev: None,
                 next: None,
                 attr: Some(name.to_string()),
-                old: Some(old),
+                old,
             },
         );
         Some((tag, s.doc.is_connected(id)))
@@ -483,6 +629,31 @@ pub(crate) fn remove_attr(rt: &mut Runtime, id: NodeId, name: &str) {
     if let Some((tag, connected)) = effect {
         attr_effects(rt, id, &tag, name, connected);
     }
+}
+
+/// Índices e reações que dependem de um atributo.
+fn attr_changed(s: &mut State, id: NodeId, name: &str, old: Option<&str>, new: Option<&str>) {
+    match name {
+        "id" => nodes::index_id_change(s, id, old, new),
+        "slot" => {
+            if let Some(p) = s.doc.parent(id) {
+                nodes::note_slots(s, p, None);
+            }
+        }
+        "name" if s.doc.is_tag(id, "slot") => nodes::note_slots(s, id, None),
+        "name" => nodes::index_name_change(s, id, old, new),
+        _ => {}
+    }
+    if name == "style" && s.cssom.rule_nodes.contains(&id) {
+        s.nodes.ce_queue.push_back(Reaction::Rule(id));
+    }
+    nodes::react_attr(
+        s,
+        id,
+        name,
+        old.map(str::to_string),
+        new.map(str::to_string),
+    );
 }
 
 fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: bool) {
@@ -510,26 +681,38 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
         ("img", "src" | "srcset") => with(|s| queue_img_load(s, id)),
         ("audio" | "video", "src") => with(|s| media_load(s, id)),
         ("script", "src") => crate::scripts::on_connected(rt, id),
+        ("details", "open") => {
+            let open = with(|s| s.doc.element(id).is_some_and(|e| e.attr("open").is_some()));
+            let el = wrap(rt, id);
+            call_hook(rt, "detailsToggle", &[el, Value::Bool(open)]);
+        }
         _ => {}
     }
 }
 
 /// Troca o texto de um nó de texto/comentário com registro.
 fn set_data(s: &mut State, id: NodeId, text: &str) {
-    let old = match s.doc.data(id) {
-        NodeData::Text(t) => t.clone(),
-        NodeData::Comment(c) => c.to_string(),
-        _ => return,
-    };
+    let Some(old) = char_data(s, id) else { return };
+    let (a, b) = (old.encode_utf16().count(), text.encode_utf16().count());
+    crate::ranges::data_changed(s, id, 0, a as u32, b as u32);
+    put_data(s, id, text);
+}
+
+/// [`set_data`] sem mexer nos limites dos `Range`.
+fn put_data(s: &mut State, id: NodeId, text: &str) {
+    let Some(old) = char_data(s, id) else { return };
     if old == text {
         return;
     }
-    s.doc.set_text(id, text);
-    let parent_style = s.doc.parent(id).is_some_and(|p| s.doc.is_tag(p, "style"));
-    if parent_style {
-        s.sheets_dirty = true;
-        debug_sheets("texto de <style>");
-        s.record_mutation(DomMutation::StyleSheets);
+    if s.doc.special(id) == Some(Special::Pi) {
+        let t = format!("{} {text}", tag_name(s, id));
+        s.doc.set_text(id, &t);
+    } else {
+        s.doc.set_text(id, text);
+    }
+    let parent_style = s.doc.parent(id).filter(|&p| s.doc.is_tag(p, "style"));
+    if let Some(p) = parent_style {
+        crate::sheets::text_changed(s, p);
     } else if s.doc.is_connected(id) {
         let target = s.doc.parent(id).unwrap_or(id);
         s.record_mutation(DomMutation::Subtree(target));
@@ -557,7 +740,7 @@ pub(crate) fn set_text_content(rt: &mut Runtime, id: NodeId, text: &str) -> Resu
             0
         }
         NodeData::Element(_) => 1,
-        NodeData::Document if id != NodeId::ROOT => 1,
+        NodeData::Document if !nodes::is_document(s, id) => 1,
         _ => 0,
     });
     if kind == 0 {
@@ -568,7 +751,10 @@ pub(crate) fn set_text_content(rt: &mut Runtime, id: NodeId, text: &str) -> Resu
         let first = s.doc.first_child(id)?;
         (s.doc.next_sibling(first).is_none()
             && matches!(s.doc.data(first), NodeData::Text(_))
-            && !text.is_empty())
+            && !text.is_empty()
+            // Quem guardou o nó de texto antigo não pode vê-lo mudar.
+            && s.mutation_regs.is_empty()
+            && s.wrappers.get(first.index()).map_or(true, Option::is_none))
         .then(|| set_data(s, first, text))
     });
     if single.is_some() {
@@ -578,29 +764,18 @@ pub(crate) fn set_text_content(rt: &mut Runtime, id: NodeId, text: &str) -> Resu
     replace_children(rt, id, new.into_iter().collect())
 }
 
-/// `innerHTML = ...`: analisa o fragmento e troca os filhos.
+/// `innerHTML = ...`: analisa o fragmento e troca os filhos (num
+/// `<template>`, os do conteúdo).
 pub(crate) fn set_inner_html(rt: &mut Runtime, id: NodeId, html: &str) -> Result<(), Value> {
-    let nodes = parse_into_doc(html);
-    replace_children(rt, id, nodes)
-}
-
-/// Analisa HTML e copia os nós para o documento atual (destacados). Os
-/// `<script>` criados assim nunca executam (como no navegador).
-pub(crate) fn parse_into_doc(html: &str) -> Vec<NodeId> {
-    let frag = rush_html::parse_fragment(html);
-    with(|s| {
-        let nodes = s.doc.import_children(&frag, NodeId::ROOT);
-        for &n in &nodes {
-            let mut all = vec![n];
-            all.extend(s.doc.descendants(n));
-            for d in all {
-                if s.doc.is_tag(d, "script") {
-                    s.started_scripts.insert(d);
-                }
-            }
+    let nodes = nodes::parse_in(html, id, false);
+    let into = with(|s| {
+        if s.doc.is_tag(id, "template") {
+            s.doc.ensure_template_content(id)
+        } else {
+            id
         }
-        nodes
-    })
+    });
+    replace_children(rt, into, nodes)
 }
 
 // ------------------------------------------------------------- seletores
@@ -664,6 +839,52 @@ fn with_scope<T>(s: &mut State, src: &str, scope: NodeId, f: impl FnOnce(&State)
     r
 }
 
+/// Seletores de um pedaço só (`#id`, `.classe`, `tag`), sem passar pelo
+/// casador geral.
+fn simple_query(root: NodeId, src: &str, all: bool) -> Option<Vec<NodeId>> {
+    let sel = src.trim();
+    let (kind, name) = match sel.as_bytes().first()? {
+        b'#' | b'.' => (sel.as_bytes()[0], &sel[1..]),
+        _ => (b't', sel),
+    };
+    let plain = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    if !plain {
+        return None;
+    }
+    with(|s| {
+        // Com `quirks`, classe e id não diferenciam maiúsculas.
+        if s.doc.quirks && kind != b't' {
+            return None;
+        }
+        if kind == b'#' && root == NodeId::ROOT && !all {
+            return Some(nodes::element_by_id(s, name).into_iter().collect());
+        }
+        let lower = name.to_ascii_lowercase();
+        let xml = !nodes::is_html_doc(s, nodes::document_of(s, root));
+        let mut out = Vec::new();
+        for n in s.doc.descendants(root) {
+            let Some(e) = s.doc.element(n) else { continue };
+            let hit = match kind {
+                b'#' => e.id() == Some(name),
+                b'.' => e.has_class(name),
+                _ if xml => e.qualified_name() == name,
+                _ => *e.tag == *lower,
+            };
+            if hit {
+                out.push(n);
+                if !all {
+                    break;
+                }
+            }
+        }
+        Some(out)
+    })
+}
+
 pub(crate) fn query(
     rt: &mut Runtime,
     root: NodeId,
@@ -671,6 +892,9 @@ pub(crate) fn query(
     all: bool,
 ) -> Result<Vec<NodeId>, Value> {
     let sels = selectors(rt, src)?;
+    if let Some(v) = simple_query(root, src, all) {
+        return Ok(v);
+    }
     Ok(with(|s| {
         with_scope(s, src, root, |s| {
             let mut out = Vec::new();
@@ -687,28 +911,16 @@ pub(crate) fn query(
     }))
 }
 
-pub(crate) fn element_by_id(s: &mut State, id: &str) -> Option<NodeId> {
-    let epoch = s.doc.epoch();
-    if s.id_index.as_ref().map(|(e, _)| *e) != Some(epoch) {
-        let mut map = std::collections::HashMap::new();
-        for d in s.doc.descendants(NodeId::ROOT) {
-            if let Some(v) = s.doc.element(d).and_then(|e| e.id()) {
-                map.entry(v.to_string()).or_insert(d);
-            }
-        }
-        s.id_index = Some((epoch, map));
-    }
-    s.id_index.as_ref().and_then(|(_, m)| m.get(id).copied())
-}
-
 // ------------------------------------------------------------ Node
 
 fn node_type(s: &State, id: NodeId) -> u32 {
     match s.doc.data(id) {
         NodeData::Element(_) => 1,
+        NodeData::Text(_) if s.doc.special(id) == Some(Special::CData) => 4,
         NodeData::Text(_) => 3,
+        NodeData::Comment(_) if s.doc.special(id) == Some(Special::Pi) => 7,
         NodeData::Comment(_) => 8,
-        NodeData::Document if id == NodeId::ROOT => 9,
+        NodeData::Document if nodes::is_document(s, id) => 9,
         NodeData::Document => 11,
         NodeData::Doctype(_) => 10,
     }
@@ -717,21 +929,33 @@ fn node_type(s: &State, id: NodeId) -> u32 {
 fn tag_name(s: &State, id: NodeId) -> String {
     match s.doc.data(id) {
         NodeData::Element(e) => {
-            if crate::wrap::is_svg(&s.doc, id) || e.tag.contains(':') {
-                e.tag.to_string()
-            } else {
+            if e.ns == Ns::Html && nodes::is_html_doc(s, nodes::document_of(s, id)) {
                 e.tag.to_ascii_uppercase()
+            } else {
+                e.qualified_name().to_string()
             }
         }
+        NodeData::Text(_) if s.doc.special(id) == Some(Special::CData) => "#cdata-section".into(),
         NodeData::Text(_) => "#text".into(),
+        NodeData::Comment(c) if s.doc.special(id) == Some(Special::Pi) => {
+            c.split_once(' ').map_or(&**c, |(t, _)| t).to_string()
+        }
         NodeData::Comment(_) => "#comment".into(),
-        NodeData::Document if id == NodeId::ROOT => "#document".into(),
+        NodeData::Document if nodes::is_document(s, id) => "#document".into(),
         NodeData::Document => "#document-fragment".into(),
-        NodeData::Doctype(n) => n
-            .split_ascii_whitespace()
-            .next()
-            .unwrap_or("html")
-            .to_string(),
+        NodeData::Doctype(n) => rush_dom::doctype_parts(n).0.to_string(),
+    }
+}
+
+/// Texto de um nó de texto, comentário ou instrução de processamento.
+fn char_data(s: &State, id: NodeId) -> Option<String> {
+    match s.doc.data(id) {
+        NodeData::Text(t) => Some(t.clone()),
+        NodeData::Comment(c) if s.doc.special(id) == Some(Special::Pi) => {
+            Some(c.split_once(' ').map_or("", |(_, d)| d).to_string())
+        }
+        NodeData::Comment(c) => Some(c.to_string()),
+        _ => None,
     }
 }
 
@@ -748,11 +972,7 @@ fn get_node_name(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn get_node_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let v = with(|s| match s.doc.data(id) {
-        NodeData::Text(t) => Some(t.clone()),
-        NodeData::Comment(c) => Some(c.to_string()),
-        _ => None,
-    });
+    let v = with(|s| char_data(s, id));
     Ok(js_opt_str(rt, v.as_deref()))
 }
 
@@ -765,17 +985,20 @@ fn set_node_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 
 fn get_text_content(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    if id == NodeId::ROOT {
-        return Ok(Value::Null);
-    }
-    let t = with(|s| s.doc.text_content(id));
-    Ok(js_str(rt, &t))
+    let t = with(|s| match s.doc.data(id) {
+        NodeData::Comment(_) => char_data(s, id),
+        NodeData::Doctype(_) => None,
+        NodeData::Document if nodes::is_document(s, id) => None,
+        _ => Some(s.doc.text_content(id)),
+    });
+    Ok(js_opt_str(rt, t.as_deref()))
 }
 
 fn set_text_content_fn(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let v = opt_str(rt, arg(args, 0))?.unwrap_or_default();
     set_text_content(rt, id, &v)?;
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -812,19 +1035,17 @@ nav_getter!(get_next_element_sibling, |s, id| s
 nav_getter!(get_prev_element_sibling, |s, id| s
     .doc
     .prev_element_sibling(id));
-nav_getter!(get_owner_document, |_s, id| (id != NodeId::ROOT)
-    .then_some(NodeId::ROOT));
+nav_getter!(get_owner_document, |s, id| (!nodes::is_document(s, id))
+    .then(|| nodes::document_of(s, id)));
 
 fn get_child_nodes(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let kids: Vec<NodeId> = with(|s| s.doc.children(id).collect());
-    Ok(node_list(rt, &kids))
+    Ok(live_list(rt, id, List::ChildNodes, ""))
 }
 
 fn get_children(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let kids: Vec<NodeId> = with(|s| s.doc.element_children(id).collect());
-    Ok(node_list(rt, &kids))
+    Ok(live_list(rt, id, List::Children, ""))
 }
 
 fn get_child_element_count(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -835,8 +1056,13 @@ fn get_child_element_count(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 }
 
 fn get_is_connected(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    Ok(Value::Bool(with(|s| s.doc.is_connected(id))))
+    // Sem nó por trás (objeto de outro contexto): fora do documento.
+    let Some(id) = node_of(rt, this) else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(Value::Bool(with(|s| {
+        nodes::is_document(s, s.doc.shadow_including_root(id))
+    })))
 }
 
 fn get_base_uri(rt: &mut Runtime, _this: Value, _: &[Value]) -> R {
@@ -859,6 +1085,7 @@ fn append_child(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let child = node_arg(rt, args, 0)?;
     insert(rt, id, child, None)?;
+    nodes::flush_reactions(rt);
     Ok(arg(args, 0))
 }
 
@@ -867,6 +1094,7 @@ fn insert_before(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let child = node_arg(rt, args, 0)?;
     let before = node_of(rt, arg(args, 1));
     insert(rt, id, child, before)?;
+    nodes::flush_reactions(rt);
     Ok(arg(args, 0))
 }
 
@@ -881,6 +1109,7 @@ fn remove_child(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         ));
     }
     remove(rt, child);
+    nodes::flush_reactions(rt);
     Ok(arg(args, 0))
 }
 
@@ -896,17 +1125,54 @@ fn replace_child(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         ));
     }
     if new != old {
-        let next = with(|s| s.doc.next_sibling(old)).filter(|&n| n != new);
+        let mut next = with(|s| s.doc.next_sibling(old));
+        if next == Some(new) {
+            next = with(|s| s.doc.next_sibling(new));
+        }
+        let bad = with(|s| {
+            // O elemento raiz que sai não conta para o "só um".
+            if nodes::is_document(s, id) {
+                return s.doc.contains(new, id);
+            }
+            check_insert(s, id, new, None).is_some()
+        });
+        if bad {
+            return Err(dom_err(
+                rt,
+                "HierarchyRequestError",
+                "Failed to execute 'replaceChild' on 'Node': The new child element contains the parent.",
+            ));
+        }
         remove(rt, old);
         insert(rt, id, new, next)?;
     }
+    nodes::flush_reactions(rt);
     Ok(arg(args, 1))
 }
 
 fn clone_node(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let deep = rt_bool(rt, arg(args, 0));
-    let c = with(|s| s.doc.clone_node(id, deep));
+    if with(|s| s.doc.shadow_host(id).is_some()) {
+        return Err(dom_err(
+            rt,
+            "NotSupportedError",
+            "Failed to execute 'cloneNode' on 'Node': ShadowRoot nodes are not clonable.",
+        ));
+    }
+    let c = with(|s| {
+        let c = nodes::clone_tree(s, id, deep);
+        // O conteúdo de um `<template>` é de um documento inerte: os
+        // componentes copiados dele só acordam ao entrar na página.
+        if id != NodeId::ROOT
+            && s.doc.template_of(s.doc.root_of(id)).is_none()
+            && nodes::document_of(s, id) == NodeId::ROOT
+        {
+            nodes::react_tree(s, c, Reaction::Upgrade);
+        }
+        c
+    });
+    nodes::flush_reactions(rt);
     Ok(wrap(rt, c))
 }
 
@@ -920,81 +1186,19 @@ fn contains(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 
 fn get_root_node(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let composed = option_flag(rt, args, "composed");
+    let o = arg(args, 0);
+    let composed = o.is_object() && {
+        let v = rt.get(o, "composed").map_err(|e| e.value)?;
+        rt_bool(rt, v)
+    };
     let r = with(|s| {
-        let mut r = s.doc.root_of(id);
-        while let Some(h) = composed.then(|| host_of(&s.doc, r)).flatten() {
-            r = s.doc.root_of(h);
+        if composed {
+            s.doc.shadow_including_root(id)
+        } else {
+            s.doc.root_of(id)
         }
-        r
     });
     Ok(wrap(rt, r))
-}
-
-/// Opção booleana do primeiro argumento (`{ composed: true }`).
-fn option_flag(rt: &mut Runtime, args: &[Value], name: &str) -> bool {
-    let o = arg(args, 0);
-    matches!(o, Value::Object(_)) && matches!(rt.get(o, name), Ok(Value::Bool(true)))
-}
-
-fn host_of(doc: &Document, root: NodeId) -> Option<NodeId> {
-    doc.shadows().iter().find(|s| *s.1 == root).map(|s| *s.0)
-}
-
-/// `assignedNodes({flatten})`: sem nada atribuído, `flatten` devolve o
-/// conteúdo alternativo; `<slot>` dentro de `<slot>` é aberto.
-fn assigned_ids(rt: &mut Runtime, this: Value, args: &[Value]) -> Result<Vec<NodeId>, Value> {
-    fn flat(doc: &Document, slot: NodeId, out: &mut Vec<NodeId>, depth: u32) {
-        let mut ids = doc.assigned(slot);
-        if ids.is_empty() {
-            ids = doc.children(slot).collect();
-        }
-        for n in ids {
-            if depth < 32 && doc.is_tag(n, "slot") && host_of(doc, doc.root_of(n)).is_some() {
-                flat(doc, n, out, depth + 1);
-            } else {
-                out.push(n);
-            }
-        }
-    }
-    let id = this_node(rt, this)?;
-    let flatten = option_flag(rt, args, "flatten");
-    Ok(with(|s| {
-        if !flatten {
-            return s.doc.assigned(id);
-        }
-        let mut out = Vec::new();
-        if host_of(&s.doc, s.doc.root_of(id)).is_some() {
-            flat(&s.doc, id, &mut out, 0);
-        }
-        out
-    }))
-}
-
-fn assigned_nodes(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    let ids = assigned_ids(rt, this, args)?;
-    let vals: Vec<Value> = ids.iter().map(|n| wrap(rt, *n)).collect();
-    Ok(rt.new_array(&vals))
-}
-
-fn assigned_elements(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    let mut ids = assigned_ids(rt, this, args)?;
-    with(|s| ids.retain(|n| s.doc.element(*n).is_some()));
-    let vals: Vec<Value> = ids.iter().map(|n| wrap(rt, *n)).collect();
-    Ok(rt.new_array(&vals))
-}
-
-fn get_assigned_slot(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let slot = with(|s| {
-        let root = s.doc.shadow_root(s.doc.parent(id)?)?;
-        let slot = s.doc.descendants(root).find(|n| s.doc.assigned(*n).contains(&id));
-        slot
-    });
-    Ok(match slot {
-        Some(n) => wrap(rt, n),
-        None => Value::Null,
-    })
 }
 
 fn is_same_node(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
@@ -1007,9 +1211,34 @@ fn is_equal_node(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let Some(o) = node_of(rt, arg(args, 0)) else {
         return Ok(Value::Bool(false));
     };
-    let eq =
-        with(|s| rush_html::serialize_node(&s.doc, id) == rush_html::serialize_node(&s.doc, o));
+    let eq = with(|s| equal_nodes(&s.doc, id, o));
     Ok(Value::Bool(eq))
+}
+
+fn equal_nodes(d: &rush_dom::Document, a: NodeId, b: NodeId) -> bool {
+    let same = match (d.data(a), d.data(b)) {
+        (NodeData::Element(x), NodeData::Element(y)) => {
+            x.tag == y.tag
+                && x.ns == y.ns
+                && x.attrs.len() == y.attrs.len()
+                && x.attrs.iter().all(|k| y.attrs.contains(k))
+        }
+        (x, y) => x == y && d.special(a) == d.special(b),
+    };
+    if !same {
+        return false;
+    }
+    let (mut x, mut y) = (d.first_child(a), d.first_child(b));
+    loop {
+        match (x, y) {
+            (None, None) => return true,
+            (Some(p), Some(q)) if equal_nodes(d, p, q) => {
+                x = d.next_sibling(p);
+                y = d.next_sibling(q);
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Posição do nó numa travessia em pré-ordem a partir da raiz.
@@ -1053,26 +1282,39 @@ fn compare_document_position(rt: &mut Runtime, this: Value, args: &[Value]) -> R
 fn normalize(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
     // Funde textos adjacentes e remove os vazios.
-    let all: Vec<NodeId> = with(|s| std::iter::once(id).chain(s.doc.descendants(id)).collect());
-    for n in all {
-        loop {
-            let action = with(|s| {
-                let kids: Vec<NodeId> = s.doc.children(n).collect();
-                for w in kids.windows(2) {
-                    if let (NodeData::Text(a), NodeData::Text(b)) =
-                        (s.doc.data(w[0]), s.doc.data(w[1]))
-                    {
-                        let joined = format!("{a}{b}");
-                        set_data(s, w[0], &joined);
-                        return Some(w[1]);
-                    }
-                }
-                kids.into_iter()
-                    .find(|&k| matches!(s.doc.data(k), NodeData::Text(t) if t.is_empty()))
-            });
-            match action {
-                Some(r) => remove(rt, r),
-                None => break,
+    let texts: Vec<NodeId> = with(|s| {
+        s.doc
+            .descendants(id)
+            .filter(|&n| matches!(s.doc.data(n), NodeData::Text(_)))
+            .collect()
+    });
+    for n in texts {
+        let next: Vec<NodeId> = with(|s| {
+            let mut out = Vec::new();
+            if s.doc.parent(n).is_none() {
+                return out;
+            }
+            let mut cur = Some(n);
+            while let Some(c) = cur.filter(|&c| matches!(s.doc.data(c), NodeData::Text(_))) {
+                out.push(c);
+                cur = s.doc.next_sibling(c);
+            }
+            out
+        });
+        let Some((&first, rest)) = next.split_first() else {
+            continue;
+        };
+        let all: String = with(|s| next.iter().filter_map(|&n| char_data(s, n)).collect());
+        if all.is_empty() {
+            for &n in &next {
+                remove(rt, n);
+            }
+            continue;
+        }
+        if !rest.is_empty() {
+            with(|s| put_data(s, first, &all));
+            for &r in rest {
+                remove(rt, r);
             }
         }
     }
@@ -1111,6 +1353,7 @@ fn append(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     for n in nodes_from_args(rt, args)? {
         insert(rt, id, n, None)?;
     }
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1120,6 +1363,7 @@ fn prepend(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     for n in nodes_from_args(rt, args)? {
         insert(rt, id, n, first)?;
     }
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1127,6 +1371,7 @@ fn replace_children_fn(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let nodes = nodes_from_args(rt, args)?;
     replace_children(rt, id, nodes)?;
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1139,6 +1384,7 @@ fn before(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     for n in nodes {
         insert(rt, parent, n, Some(id))?;
     }
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1152,6 +1398,7 @@ fn after(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     for n in nodes {
         insert(rt, parent, n, next)?;
     }
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1167,12 +1414,14 @@ fn replace_with(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         let next = next.filter(|&x| with(|s| s.doc.parent(x)) == Some(parent));
         insert(rt, parent, n, next)?;
     }
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
 fn remove_self(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
     remove(rt, id);
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1192,54 +1441,21 @@ fn query_selector_all(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 
 fn get_by_tag(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let tag = str_arg(rt, args, 0)?.to_ascii_lowercase();
-    let r: Vec<NodeId> = with(|s| {
-        s.doc
-            .descendants(id)
-            .filter(|&d| s.doc.tag(d).is_some_and(|t| tag == "*" || t == tag))
-            .collect()
-    });
-    Ok(node_list(rt, &r))
+    let tag = str_arg(rt, args, 0)?;
+    Ok(live_list(rt, id, List::Tag, &tag))
 }
 
-/// `getElementsByTagNameNS(ns, localName)`: o documento não guarda
-/// namespaces (o XML passa pelo parser de HTML), então casa pelo nome local
-/// — a parte depois do prefixo, como em `soap:Envelope` — e qualquer `ns`
-/// vale como `*`.
 fn get_by_tag_ns(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let local = str_arg(rt, args, 1)?.to_ascii_lowercase();
-    let r: Vec<NodeId> = with(|s| {
-        s.doc
-            .descendants(id)
-            .filter(|&d| {
-                s.doc.tag(d).is_some_and(|t| {
-                    local == "*" || t.rsplit(':').next().is_some_and(|l| l == local)
-                })
-            })
-            .collect()
-    });
-    Ok(node_list(rt, &r))
+    let ns = opt_str(rt, arg(args, 0))?.unwrap_or_default();
+    let local = str_arg(rt, args, 1)?;
+    Ok(live_list(rt, id, List::TagNs, &format!("{ns}\0{local}")))
 }
 
 fn get_by_class(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let names = str_arg(rt, args, 0)?;
-    let want: Vec<&str> = names.split_ascii_whitespace().collect();
-    let r: Vec<NodeId> = with(|s| {
-        if want.is_empty() {
-            return Vec::new();
-        }
-        s.doc
-            .descendants(id)
-            .filter(|&d| {
-                s.doc
-                    .element(d)
-                    .is_some_and(|e| want.iter().all(|w| e.has_class(w)))
-            })
-            .collect()
-    });
-    Ok(node_list(rt, &r))
+    Ok(live_list(rt, id, List::Class, &names))
 }
 
 // ------------------------------------------------------------ Element
@@ -1250,28 +1466,66 @@ fn el_tag_name(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn el_local_name(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let t = with(|s| s.doc.tag(id).unwrap_or("").to_string());
+    let t = with(|s| s.doc.element(id).map_or("", |e| e.local_name()).to_string());
     Ok(js_str(rt, &t))
+}
+
+fn el_prefix(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let p = with(|s| {
+        let e = s.doc.element(id)?;
+        (e.ns != Ns::Html)
+            .then(|| e.tag.split_once(':').map(|(p, _)| p.to_string()))
+            .flatten()
+    });
+    Ok(js_opt_str(rt, p.as_deref()))
 }
 
 fn el_namespace(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let svg = with(|s| crate::wrap::is_svg(&s.doc, id));
-    Ok(js_str(
-        rt,
-        if svg {
-            "http://www.w3.org/2000/svg"
-        } else {
-            "http://www.w3.org/1999/xhtml"
-        },
-    ))
+    let ns = with(|s| {
+        s.doc
+            .element(id)
+            .and_then(|e| e.ns.uri())
+            .map(str::to_string)
+    });
+    Ok(js_opt_str(rt, ns.as_deref()))
 }
 
 fn attr_name(rt: &mut Runtime, this: Value, args: &[Value]) -> Result<(NodeId, String), Value> {
     let id = this_node(rt, this)?;
     let n = str_arg(rt, args, 0)?;
-    // Atributos de elementos HTML são insensíveis a caixa.
-    Ok((id, n.to_ascii_lowercase()))
+    Ok((id, attr_key(id, &n)))
+}
+
+/// Nome de atributo na forma guardada (minúsculas para HTML).
+fn attr_key(id: NodeId, n: &str) -> String {
+    with(|s| match s.doc.element(id) {
+        Some(e) => attr_in(e, nodes::is_html_doc(s, nodes::document_of(s, id)), n),
+        None => n.to_string(),
+    })
+}
+
+/// `(nó, nome guardado)` do atributo `local` no espaço `ns`.
+fn attr_by_ns(
+    rt: &mut Runtime,
+    this: Value,
+    args: &[Value],
+) -> Result<(NodeId, Option<String>), Value> {
+    let id = this_node(rt, this)?;
+    let ns = opt_str(rt, arg(args, 0))?.filter(|n| !n.is_empty());
+    let local = str_arg(rt, args, 1)?;
+    let name = with(|s| {
+        let e = s.doc.element(id)?;
+        e.attrs
+            .iter()
+            .find(|a| {
+                let n = attr_out(e, &a.name);
+                n.rsplit(':').next() == Some(local.as_str()) && nodes::attr_ns(s, id, n) == ns
+            })
+            .map(|a| a.name.to_string())
+    });
+    Ok((id, name))
 }
 
 fn get_attribute(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
@@ -1286,13 +1540,18 @@ fn get_attribute(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 }
 
 fn get_attribute_ns(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    get_attribute(rt, this, &args[1.min(args.len())..])
+    let (id, n) = attr_by_ns(rt, this, args)?;
+    let v = with(|s| {
+        let e = s.doc.element(id)?;
+        e.attr(&n?).map(str::to_string)
+    });
+    Ok(js_opt_str(rt, v.as_deref()))
 }
 
 fn set_attribute(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let (id, n) = attr_name(rt, this, args)?;
     let v = str_arg(rt, args, 1)?;
-    if n.is_empty() || n.contains([' ', '"', '\'', '>', '/', '=']) {
+    if n.is_empty() || n.contains([' ', '\t', '\n', '\r', '\x0c', '\0', '>', '/', '=']) {
         return Err(dom_err(
             rt,
             "InvalidCharacterError",
@@ -1300,6 +1559,7 @@ fn set_attribute(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         ));
     }
     set_attr(rt, id, &n, &v);
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1307,19 +1567,54 @@ fn set_attribute_ns(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let q = str_arg(rt, args, 1)?;
     let v = str_arg(rt, args, 2)?;
-    // `xlink:href` → `xlink:href` (mantém o prefixo, como no parser).
-    set_attr(rt, id, &q.to_ascii_lowercase(), &v);
+    let ns = opt_str(rt, arg(args, 0))?.filter(|n| !n.is_empty());
+    if q.is_empty() || q.contains([' ', '\t', '\n', '>', '/', '=']) {
+        return Err(dom_err(
+            rt,
+            "InvalidCharacterError",
+            &format!("Failed to execute 'setAttributeNS' on 'Element': '{q}' is not a valid attribute name."),
+        ));
+    }
+    if q.contains(':') && ns.is_none() {
+        return Err(dom_err(
+            rt,
+            "NamespaceError",
+            "Failed to execute 'setAttributeNS' on 'Element': '' is an invalid namespace for attributes.",
+        ));
+    }
+    // O prefixo faz parte do nome guardado (`xlink:href`), como no parser.
+    // Sem prefixo, `xlink` é posto para o par (espaço, nome) não se perder.
+    let q = match ns.as_deref() {
+        Some(nodes::XLINK) if !q.contains(':') => format!("xlink:{q}"),
+        _ => q,
+    };
+    let n = attr_key(id, &q);
+    with(|s| {
+        // O espaço que o prefixo sozinho não diz fica anotado à parte.
+        if ns.is_some() && nodes::attr_ns(s, id, &n) != ns {
+            s.nodes
+                .attr_ns
+                .insert((id, n.clone()), ns.clone().unwrap_or_default());
+        }
+    });
+    set_attr(rt, id, &n, &v);
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
 fn remove_attribute(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let (id, n) = attr_name(rt, this, args)?;
     remove_attr(rt, id, &n);
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
 fn remove_attribute_ns(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    remove_attribute(rt, this, &args[1.min(args.len())..])
+    if let (id, Some(n)) = attr_by_ns(rt, this, args)? {
+        remove_attr(rt, id, &n);
+    }
+    nodes::flush_reactions(rt);
+    Ok(Value::Undefined)
 }
 
 fn has_attribute(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
@@ -1330,7 +1625,7 @@ fn has_attribute(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 }
 
 fn has_attribute_ns(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    has_attribute(rt, this, &args[1.min(args.len())..])
+    Ok(Value::Bool(attr_by_ns(rt, this, args)?.1.is_some()))
 }
 
 fn has_attributes(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -1354,6 +1649,7 @@ fn toggle_attribute(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     } else if !want && has {
         remove_attr(rt, id, &n);
     }
+    nodes::flush_reactions(rt);
     Ok(Value::Bool(want))
 }
 
@@ -1362,47 +1658,16 @@ fn get_attribute_names(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let names: Vec<String> = with(|s| {
         s.doc
             .element(id)
-            .map(|e| e.attrs.iter().map(|a| a.name.to_string()).collect())
-            .unwrap_or_default()
-    });
-    let vals: Vec<Value> = names.iter().map(|n| rt.new_string(n)).collect();
-    Ok(rt.new_array(&vals))
-}
-
-/// `attributes`: instantâneo com objetos `{name, value, localName}`.
-fn get_attributes(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let attrs: Vec<(String, String)> = with(|s| {
-        s.doc
-            .element(id)
             .map(|e| {
                 e.attrs
                     .iter()
-                    .map(|a| (a.name.to_string(), a.value.to_string()))
+                    .map(|a| attr_out(e, &a.name).to_string())
                     .collect()
             })
             .unwrap_or_default()
     });
-    let mut vals = Vec::with_capacity(attrs.len());
-    for (n, v) in &attrs {
-        let o = rt.new_object();
-        let nv = rt.new_string(n);
-        let vv = rt.new_string(v);
-        E::define_value(rt, o, "name", nv, true);
-        E::define_value(rt, o, "localName", nv, true);
-        E::define_value(rt, o, "value", vv, true);
-        E::define_value(rt, o, "nodeValue", vv, true);
-        E::define_value(rt, o, "ownerElement", this, false);
-        E::define_value(rt, o, "namespaceURI", Value::Null, false);
-        vals.push(o);
-    }
-    let arr = rt.new_array(&vals);
-    for (i, (n, _)) in attrs.iter().enumerate() {
-        if !n.chars().all(|c| c.is_ascii_digit()) {
-            E::define_value(rt, arr, n, vals[i], false);
-        }
-    }
-    Ok(arr)
+    let vals: Vec<Value> = names.iter().map(|n| rt.new_string(n)).collect();
+    Ok(rt.new_array(&vals))
 }
 
 fn get_id(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -1413,6 +1678,7 @@ fn set_id(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let v = str_arg(rt, args, 0)?;
     set_attr(rt, id, "id", &v);
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1424,6 +1690,7 @@ fn set_class_name(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let v = str_arg(rt, args, 0)?;
     set_attr(rt, id, "class", &v);
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1449,7 +1716,14 @@ fn set_inner_html_fn(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let h = opt_str(rt, arg(args, 0))?.unwrap_or_default();
     set_inner_html(rt, id, &h)?;
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
+}
+
+fn get_template_content(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let c = with(|s| s.doc.ensure_template_content(id));
+    Ok(wrap(rt, c))
 }
 
 fn get_outer_html(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -1460,16 +1734,24 @@ fn get_outer_html(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn set_outer_html(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let h = str_arg(rt, args, 0)?;
+    let h = opt_str(rt, arg(args, 0))?.unwrap_or_default();
     let Some(parent) = with(|s| s.doc.parent(id)) else {
         return Ok(Value::Undefined);
     };
+    if with(|s| nodes::is_document(s, parent)) {
+        return Err(dom_err(
+            rt,
+            "NoModificationAllowedError",
+            "Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document', which is not an element node.",
+        ));
+    }
     let next = with(|s| s.doc.next_sibling(id));
-    let nodes = parse_into_doc(&h);
+    let nodes = nodes::parse_in(&h, parent, false);
     remove(rt, id);
     for n in nodes {
         insert(rt, parent, n, next)?;
     }
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1500,11 +1782,21 @@ fn insert_adjacent_html(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let pos = str_arg(rt, args, 0)?;
     let html = str_arg(rt, args, 1)?;
-    if let Some((parent, before)) = adjacent(rt, id, &pos)? {
-        for n in parse_into_doc(&html) {
-            insert(rt, parent, n, before)?;
+    match adjacent(rt, id, &pos)? {
+        Some((parent, before)) => {
+            for n in nodes::parse_in(&html, parent, false) {
+                insert(rt, parent, n, before)?;
+            }
+        }
+        None => {
+            return Err(dom_err(
+                rt,
+                "NoModificationAllowedError",
+                "Failed to execute 'insertAdjacentHTML' on 'Element': The element has no parent.",
+            ))
         }
     }
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1515,6 +1807,7 @@ fn insert_adjacent_element(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     match adjacent(rt, id, &pos)? {
         Some((parent, before)) => {
             insert(rt, parent, el, before)?;
+            nodes::flush_reactions(rt);
             Ok(arg(args, 1))
         }
         None => Ok(Value::Null),
@@ -1780,18 +2073,29 @@ fn ret_false(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(Value::Bool(false))
 }
 
-fn ret_null(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(Value::Null)
-}
-
 fn ret_empty_array(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(rt.new_array(&[]))
 }
 
 // ------------------------------------------------------- CharacterData
 
-fn get_data(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    get_node_value(rt, this, &[])
+fn whole_text(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let t = with(|s| {
+        let is_text = |n: NodeId| matches!(s.doc.data(n), NodeData::Text(_));
+        let mut first = id;
+        while let Some(p) = s.doc.prev_sibling(first).filter(|&p| is_text(p)) {
+            first = p;
+        }
+        let mut t = String::new();
+        let mut cur = Some(first);
+        while let Some(n) = cur.filter(|&n| is_text(n)) {
+            t.push_str(&char_data(s, n).unwrap_or_default());
+            cur = s.doc.next_sibling(n);
+        }
+        t
+    });
+    Ok(js_str(rt, &t))
 }
 
 fn get_length(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -1806,16 +2110,15 @@ fn get_length(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn char_units(rt: &mut Runtime, id: NodeId) -> Vec<u16> {
     let _ = rt;
-    with(|s| match s.doc.data(id) {
-        NodeData::Text(t) => t.encode_utf16().collect(),
-        NodeData::Comment(c) => c.encode_utf16().collect(),
-        _ => Vec::new(),
-    })
+    with(|s| char_data(s, id))
+        .unwrap_or_default()
+        .encode_utf16()
+        .collect()
 }
 
 fn set_units(id: NodeId, u: &[u16]) {
     let t = String::from_utf16_lossy(u);
-    with(|s| set_data(s, id, &t));
+    with(|s| put_data(s, id, &t));
 }
 
 pub(crate) fn num_arg(rt: &mut Runtime, args: &[Value], i: usize) -> Result<f64, Value> {
@@ -1849,6 +2152,10 @@ fn replace_data_impl(
     }
     let end = (off + count.max(0.0) as usize).min(u.len());
     u.splice(off..end, data.encode_utf16());
+    with(|s| {
+        let len = data.encode_utf16().count() as u32;
+        crate::ranges::data_changed(s, id, off as u32, (end - off) as u32, len);
+    });
     set_units(id, &u);
     Ok(())
 }
@@ -1905,53 +2212,84 @@ fn split_text(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     if let Some(parent) = with(|s| s.doc.parent(id)) {
         let next = with(|s| s.doc.next_sibling(id));
         insert(rt, parent, new, next)?;
+        with(|s| crate::ranges::split(s, id, off as u32, new));
     }
     Ok(wrap(rt, new))
 }
 
-fn whole_text(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    get_node_value(rt, this, &[])
-}
-
 // ------------------------------------------------------------ Document
 
-fn doc_element(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let r = with(|s| s.doc.document_element());
+fn doc_element(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let r = with(|s| s.doc.element_children(d).next());
     Ok(wrap_opt(rt, r))
 }
 
-fn doc_head(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let r = with(|s| {
-        let html = s.doc.document_element()?;
-        s.doc
-            .element_children(html)
-            .find(|&c| s.doc.is_tag(c, "head"))
+fn html_child(s: &State, doc: NodeId, tags: &[&str]) -> Option<NodeId> {
+    let html = s.doc.element_children(doc).next()?;
+    s.doc
+        .element_children(html)
+        .find(|&c| s.doc.tag(c).is_some_and(|t| tags.contains(&t)))
+}
+
+fn doc_head(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let r = with(|s| html_child(s, d, &["head"]));
+    Ok(wrap_opt(rt, r))
+}
+
+fn doc_body(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let r = with(|s| html_child(s, d, &["body", "frameset"]));
+    Ok(wrap_opt(rt, r))
+}
+
+fn doc_set_body(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let new = node_arg(rt, args, 0)?;
+    let (root, old, ok) = with(|s| {
+        (
+            s.doc.element_children(d).next(),
+            html_child(s, d, &["body", "frameset"]),
+            matches!(s.doc.tag(new), Some("body" | "frameset")),
+        )
     });
-    Ok(wrap_opt(rt, r))
+    let (Some(root), true) = (root, ok) else {
+        return Err(dom_err(
+            rt,
+            "HierarchyRequestError",
+            "Failed to set the 'body' property on 'Document': The new body element is of the wrong type.",
+        ));
+    };
+    if old != Some(new) {
+        let next = old.and_then(|o| with(|s| s.doc.next_sibling(o)));
+        if let Some(o) = old {
+            remove(rt, o);
+        }
+        insert(rt, root, new, next)?;
+        nodes::flush_reactions(rt);
+    }
+    Ok(Value::Undefined)
 }
 
-fn doc_body(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let r = with(|s| s.doc.body());
-    Ok(wrap_opt(rt, r))
+fn doc_title(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let t = with(|s| {
+        let t = s.doc.descendants(d).find(|&n| s.doc.is_tag(n, "title"))?;
+        let t = s.doc.text_content(t);
+        Some(t.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+    });
+    Ok(js_str(rt, &t.unwrap_or_default()))
 }
 
-fn doc_title(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let t = with(|s| s.doc.title().unwrap_or_default());
-    Ok(js_str(rt, &t))
-}
-
-fn doc_set_title(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+fn doc_set_title(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
     let t = str_arg(rt, args, 0)?;
-    let el = with(|s| s.doc.find_element("title"));
+    let el = with(|s| s.doc.descendants(d).find(|&n| s.doc.is_tag(n, "title")));
     let el = match el {
         Some(e) => e,
         None => {
-            let head = with(|s| {
-                let html = s.doc.document_element()?;
-                s.doc
-                    .element_children(html)
-                    .find(|&c| s.doc.is_tag(c, "head"))
-            });
+            let head = with(|s| html_child(s, d, &["head"]));
             let Some(head) = head else {
                 return Ok(Value::Undefined);
             };
@@ -1961,6 +2299,7 @@ fn doc_set_title(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         }
     };
     set_text_content(rt, el, &t)?;
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -1969,94 +2308,203 @@ fn doc_url(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(js_str(rt, &u))
 }
 
-fn doc_ready_state(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let r = with(|s| s.ready_state.as_str());
+fn doc_ready_state(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let r = with(|s| {
+        if d == NodeId::ROOT {
+            s.ready_state.as_str()
+        } else {
+            "complete"
+        }
+    });
     Ok(js_str(rt, r))
 }
 
-fn doc_compat_mode(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let q = with(|s| s.doc.quirks);
+fn doc_compat_mode(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let q = with(|s| s.nodes.docs.get(&d).map_or(s.doc.quirks, |i| i.quirks));
     Ok(js_str(rt, if q { "BackCompat" } else { "CSS1Compat" }))
 }
 
-fn doc_active_element(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+fn doc_active_element(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
     let r = with(|s| {
-        s.focused
-            .filter(|&f| s.doc.is_connected(f))
-            .or_else(|| s.doc.body())
+        if d != NodeId::ROOT {
+            return html_child(s, d, &["body", "frameset"]);
+        }
+        let mut f = s.focused.filter(|&f| s.doc.is_connected(f));
+        // De fora, o foco dentro de um componente é o host dele.
+        while let Some(h) = f.and_then(|f| s.doc.shadow_host(s.doc.root_of(f))) {
+            f = Some(h);
+        }
+        f.or_else(|| s.doc.body())
+            .or_else(|| s.doc.document_element())
     });
     Ok(wrap_opt(rt, r))
 }
 
-fn doc_current_script(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let r = with(|s| s.current_script);
+fn doc_current_script(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let r = with(|s| {
+        s.current_script
+            .filter(|&c| d == NodeId::ROOT && !s.doc.in_shadow_tree(c))
+    });
     Ok(wrap_opt(rt, r))
 }
 
-fn doc_doctype(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+fn doc_doctype(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
     let r = with(|s| {
         s.doc
-            .children(NodeId::ROOT)
+            .children(d)
             .find(|&c| matches!(s.doc.data(c), NodeData::Doctype(_)))
     });
     Ok(wrap_opt(rt, r))
 }
 
-fn doc_collection(rt: &mut Runtime, sel: &str) -> R {
-    let r = query(rt, NodeId::ROOT, sel, true)?;
-    Ok(node_list(rt, &r))
+fn doc_forms(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    Ok(live_list(rt, d, List::Forms, ""))
 }
 
-fn doc_forms(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    doc_collection(rt, "form")
+fn doc_images(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    Ok(live_list(rt, d, List::Images, ""))
 }
 
-fn doc_images(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    doc_collection(rt, "img")
+fn doc_links(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    Ok(live_list(rt, d, List::Links, ""))
 }
 
-fn doc_links(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    doc_collection(rt, "a[href], area[href]")
+fn doc_scripts(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    Ok(live_list(rt, d, List::Scripts, ""))
 }
 
-fn doc_scripts(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    doc_collection(rt, "script")
+/// Nome de elemento aceito por `createElement`.
+fn valid_tag(t: &str) -> bool {
+    let mut it = t.chars();
+    match it.next() {
+        Some(c) if c.is_ascii_alphabetic() => {
+            !t.contains(['\t', '\n', '\x0c', '\r', ' ', '\0', '/', '>'])
+        }
+        Some(c) if c == ':' || c == '_' || c as u32 >= 0x80 => it.all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_') || c as u32 >= 0x80
+        }),
+        _ => false,
+    }
 }
 
-fn create_element(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let tag = str_arg(rt, args, 0)?.to_ascii_lowercase();
-    if tag.is_empty() || tag.contains([' ', '<', '>', '"', '\'', '/']) {
+fn create_element(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let tag = str_arg(rt, args, 0)?;
+    if !valid_tag(&tag) {
         return Err(dom_err(
             rt,
             "InvalidCharacterError",
-            &format!("The tag name provided ('{tag}') is not a valid name."),
+            &format!("Failed to execute 'createElement' on 'Document': The tag name provided ('{tag}') is not a valid name."),
         ));
     }
-    let id = with(|s| s.doc.create_element(&tag));
-    Ok(wrap(rt, id))
+    let (id, custom) = with(|s| {
+        let html = nodes::is_html_doc(s, d);
+        let xhtml = s
+            .nodes
+            .docs
+            .get(&d)
+            .is_some_and(|i| i.content_type == "application/xhtml+xml");
+        let id = if html {
+            s.doc.create_element(&tag.to_ascii_lowercase())
+        } else {
+            let ns = if xhtml { Ns::Html } else { Ns::None };
+            s.doc.create_element_ns(&tag, ns)
+        };
+        nodes::own(s, id, d);
+        let custom = d == NodeId::ROOT
+            && !s.nodes.ce_defs.is_empty()
+            && s.doc
+                .tag(id)
+                .is_some_and(|t| s.nodes.ce_defs.contains_key(t));
+        (id, custom)
+    });
+    let el = wrap(rt, id);
+    let opts = arg(args, 1);
+    let is = if opts.is_object() {
+        let v = rt.get(opts, "is").map_err(|e| e.value)?;
+        opt_str(rt, v)?
+    } else {
+        None
+    };
+    if let Some(is) = &is {
+        with(|s| s.doc.set_attr(id, "is", is));
+    }
+    if custom || is.is_some() {
+        with(|s| nodes::react_tree(s, id, Reaction::Upgrade));
+        nodes::flush_reactions(rt);
+    }
+    Ok(el)
 }
 
-fn create_element_ns(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+fn create_element_ns(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let ns = opt_str(rt, arg(args, 0))?.filter(|n| !n.is_empty());
     let q = str_arg(rt, args, 1)?;
-    let local = q.rsplit(':').next().unwrap_or(&q).to_ascii_lowercase();
-    let id = with(|s| s.doc.create_element(&local));
+    if !valid_tag(q.split_once(':').map_or(q.as_str(), |(_, l)| l)) {
+        return Err(dom_err(
+            rt,
+            "InvalidCharacterError",
+            &format!("Failed to execute 'createElementNS' on 'Document': The qualified name provided ('{q}') is not a valid name."),
+        ));
+    }
+    if q.contains(':') && ns.is_none() {
+        return Err(dom_err(
+            rt,
+            "NamespaceError",
+            &format!("Failed to execute 'createElementNS' on 'Document': The namespace URI provided ('') is not valid for the qualified name provided ('{q}')."),
+        ));
+    }
+    let id = with(|s| {
+        let data = rush_html::xml::element_data(&q, Vec::new(), Ns::from_uri(ns.as_deref()));
+        let id = s.doc.create(NodeData::Element(data));
+        nodes::own(s, id, d);
+        if d == NodeId::ROOT {
+            nodes::react_tree(s, id, Reaction::Upgrade);
+        }
+        id
+    });
+    nodes::flush_reactions(rt);
     Ok(wrap(rt, id))
 }
 
-fn create_text_node(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+fn create_text_node(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
     let t = str_arg(rt, args, 0)?;
-    let id = with(|s| s.doc.create(NodeData::Text(t)));
+    let id = with(|s| {
+        let id = s.doc.create(NodeData::Text(t));
+        nodes::own(s, id, d);
+        id
+    });
     Ok(wrap(rt, id))
 }
 
-fn create_comment(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+fn create_comment(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
     let t = str_arg(rt, args, 0)?;
-    let id = with(|s| s.doc.create(NodeData::Comment(t.into())));
+    let id = with(|s| {
+        let id = s.doc.create(NodeData::Comment(t.into()));
+        nodes::own(s, id, d);
+        id
+    });
     Ok(wrap(rt, id))
 }
 
-fn create_fragment(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let id = with(|s| s.doc.create(NodeData::Document));
+fn create_fragment(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
+    let id = with(|s| {
+        let id = s.doc.create(NodeData::Document);
+        nodes::own(s, id, d);
+        id
+    });
     Ok(wrap(rt, id))
 }
 
@@ -2065,7 +2513,7 @@ fn get_element_by_id(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let want = str_arg(rt, args, 0)?;
     let r = with(|s| {
         if root == NodeId::ROOT {
-            element_by_id(s, &want)
+            nodes::element_by_id(s, &want)
         } else {
             s.doc
                 .descendants(root)
@@ -2075,27 +2523,45 @@ fn get_element_by_id(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     Ok(wrap_opt(rt, r))
 }
 
-fn get_elements_by_name(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+fn get_elements_by_name(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
     let want = str_arg(rt, args, 0)?;
-    let r: Vec<NodeId> = with(|s| {
-        s.doc
-            .descendants(NodeId::ROOT)
-            .filter(|&d| s.doc.element(d).and_then(|e| e.attr("name")) == Some(want.as_str()))
-            .collect()
-    });
-    Ok(node_list(rt, &r))
+    Ok(live_list(rt, d, List::Name, &want))
 }
 
-fn import_node(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+fn import_node(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
     let n = node_arg(rt, args, 0)?;
     let deep = rt_bool(rt, arg(args, 1));
-    let c = with(|s| s.doc.clone_node(n, deep));
+    if with(|s| nodes::is_document(s, n) || s.doc.shadow_host(n).is_some()) {
+        return Err(dom_err(
+            rt,
+            "NotSupportedError",
+            "Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.",
+        ));
+    }
+    let c = with(|s| {
+        let c = nodes::clone_tree(s, n, deep);
+        s.nodes.owner.remove(&c);
+        nodes::own(s, c, d);
+        if d == NodeId::ROOT {
+            nodes::react_tree(s, c, Reaction::Upgrade);
+        }
+        c
+    });
+    nodes::flush_reactions(rt);
     Ok(wrap(rt, c))
 }
 
-fn adopt_node(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+fn adopt_node(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let d = nodes::this_doc(rt, this);
     let n = node_arg(rt, args, 0)?;
     remove(rt, n);
+    with(|s| {
+        s.nodes.owner.remove(&n);
+        nodes::own(s, n, d);
+    });
+    nodes::flush_reactions(rt);
     Ok(arg(args, 0))
 }
 
@@ -2105,6 +2571,20 @@ fn has_focus(_: &mut Runtime, _: Value, _: &[Value]) -> R {
 
 /// `document.write`: durante o carregamento, acrescenta o HTML ao fim do
 /// `<body>` (aproximação: o parser não é incremental).
+/// `N.fillDocument(doc, html)`: troca toda a árvore de um documento.
+pub(crate) fn fill_document(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let d = nodes::this_doc(rt, arg(args, 0));
+    let html = str_arg(rt, args, 1)?;
+    if d != NodeId::ROOT {
+        let kids: Vec<NodeId> = with(|s| s.doc.children(d).collect());
+        for k in kids {
+            remove(rt, k);
+        }
+        with(|s| nodes::fill_html(s, d, &html));
+    }
+    Ok(Value::Undefined)
+}
+
 fn doc_write(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let mut html = String::new();
     for &a in args {
@@ -2116,10 +2596,11 @@ fn doc_write(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
             .or_else(|| s.doc.body().map(|b| (b, None)))
     });
     if let Some((parent, before)) = target {
-        for n in parse_into_doc(&html) {
+        for n in nodes::parse_in(&html, parent, true) {
             insert(rt, parent, n, before)?;
         }
     }
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -2168,19 +2649,44 @@ fn set_cookie(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-// -------------------------------------------------------- classList
+// ----------------------------------------------------- listas de tokens
 
-fn class_list_of(rt: &mut Runtime, this: Value) -> Result<NodeId, Value> {
+/// Atributos com `DOMTokenList`, com os tokens que `supports()` aceita. O
+/// índice fica na metade alta do identificador do objeto.
+const TOKEN_ATTRS: [(&str, Option<&str>); 7] = [
+    ("class", None),
+    (
+        "rel",
+        Some("modulepreload preload prefetch preconnect dns-prefetch stylesheet icon manifest alternate canonical"),
+    ),
+    ("rel", Some("noopener noreferrer opener")),
+    ("sizes", None),
+    ("for", None),
+    (
+        "sandbox",
+        Some("allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-same-origin allow-scripts allow-top-navigation allow-top-navigation-by-user-activation"),
+    ),
+    ("part", None),
+];
+
+/// Lista de tokens: o nó e a posição em [`TOKEN_ATTRS`].
+type Tokens = (NodeId, usize);
+
+fn tokens_id(id: u64) -> Tokens {
+    (NodeId(id as u32), (id >> 32) as usize % TOKEN_ATTRS.len())
+}
+
+fn class_list_of(rt: &mut Runtime, this: Value) -> Result<Tokens, Value> {
     match rt.host_data(this) {
-        Some((TAG_CLASSLIST, id)) => Ok(NodeId(id as u32)),
+        Some((TAG_CLASSLIST, id)) => Ok(tokens_id(id)),
         _ => Err(rt.type_error("Illegal invocation")),
     }
 }
 
-fn classes(s: &State, id: NodeId) -> Vec<String> {
+fn classes(s: &State, (id, k): Tokens) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
-    if let Some(e) = s.doc.element(id) {
-        for c in e.classes() {
+    if let Some(text) = s.doc.element(id).and_then(|e| e.attr(TOKEN_ATTRS[k].0)) {
+        for c in text.split_ascii_whitespace() {
             if !v.iter().any(|x| x == c) {
                 v.push(c.to_string());
             }
@@ -2189,25 +2695,66 @@ fn classes(s: &State, id: NodeId) -> Vec<String> {
     v
 }
 
-fn write_classes(rt: &mut Runtime, id: NodeId, v: &[String]) {
-    let had = with(|s| s.doc.element(id).is_some_and(|e| e.attr("class").is_some()));
+fn write_classes(rt: &mut Runtime, (id, k): Tokens, v: &[String]) {
+    let name = TOKEN_ATTRS[k].0;
+    let had = with(|s| s.doc.element(id).is_some_and(|e| e.attr(name).is_some()));
     if v.is_empty() && !had {
         return;
     }
-    set_attr(rt, id, "class", &v.join(" "));
+    set_attr(rt, id, name, &v.join(" "));
 }
 
 fn get_class_list(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    if let Some(v) = with(|s| s.classlist_objs.get(&id).map(|r| rt.rooted(*r))) {
-        return Ok(v);
-    }
-    let proto = with(|s| s.token_list_proto.map(|r| rt.rooted(r)));
-    let o = rt.new_host_object(TAG_CLASSLIST, id.0 as u64, proto);
-    let r = rt.root(o);
-    with(|s| s.classlist_objs.insert(id, r));
-    Ok(o)
+    Ok(token_list(rt, id, 0))
 }
+
+fn token_list(rt: &mut Runtime, id: NodeId, k: usize) -> Value {
+    let kind = k as u8;
+    if let Some(v) = with(|s| {
+        let l = s.classlist_objs.get(&id)?;
+        l.iter()
+            .find(|(x, _)| *x == kind)
+            .map(|(_, r)| rt.rooted(*r))
+    }) {
+        return v;
+    }
+    let proto = with(|s| s.token_list_proto.map(|r| rt.rooted(r))).unwrap_or(Value::Null);
+    let target = rush_js::embed::new_object_with_proto(rt, proto);
+    let o = rt.new_exotic_object(TAG_CLASSLIST, (k as u64) << 32 | id.0 as u64, target);
+    let r = rt.root(o);
+    with(|s| s.classlist_objs.entry(id).or_default().push((kind, r)));
+    o
+}
+
+/// `N.tokenList(el, tipo)`: a lista de um atributo de [`TOKEN_ATTRS`].
+pub(crate) fn native_token_list(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    let k = num_arg(rt, args, 1)? as usize;
+    Ok(token_list(rt, id, k.min(TOKEN_ATTRS.len() - 1)))
+}
+
+fn cl_supports(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let (_, k) = class_list_of(rt, this)?;
+    let t = str_arg(rt, args, 0)?.to_ascii_lowercase();
+    match TOKEN_ATTRS[k].1 {
+        Some(ok) => Ok(Value::Bool(ok.split(' ').any(|x| x == t))),
+        None => Err(rt.type_error(
+            "Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.",
+        )),
+    }
+}
+
+/// Posições da lista (`classList[0]`).
+pub(crate) const TOKEN_OPS: rush_js::embed::ExoticOps = rush_js::embed::ExoticOps {
+    len: |_, id| with(|s| classes(s, tokens_id(id)).len() as u32),
+    index: |rt, id, i| {
+        let t = with(|s| classes(s, tokens_id(id)).into_iter().nth(i as usize))?;
+        Some(rt.new_string(&t))
+    },
+    named: None,
+    names: None,
+};
 
 fn tokens_from_args(rt: &mut Runtime, args: &[Value]) -> Result<Vec<String>, Value> {
     let mut v = Vec::new();
@@ -2242,6 +2789,7 @@ fn cl_add(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         }
     }
     write_classes(rt, id, &v);
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -2251,6 +2799,7 @@ fn cl_remove(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let mut v = with(|s| classes(s, id));
     v.retain(|c| !rem.contains(c));
     write_classes(rt, id, &v);
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -2275,6 +2824,7 @@ fn cl_toggle(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         v.retain(|c| *c != t);
         write_classes(rt, id, &v);
     }
+    nodes::flush_reactions(rt);
     Ok(Value::Bool(want))
 }
 
@@ -2282,7 +2832,11 @@ fn cl_contains(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = class_list_of(rt, this)?;
     let t = str_arg(rt, args, 0)?;
     Ok(Value::Bool(with(|s| {
-        s.doc.element(id).is_some_and(|e| e.has_class(&t))
+        let text = s
+            .doc
+            .element(id.0)
+            .and_then(|e| e.attr(TOKEN_ATTRS[id.1].0));
+        text.is_some_and(|v| v.split_ascii_whitespace().any(|c| c == t))
     })))
 }
 
@@ -2302,6 +2856,7 @@ fn cl_replace(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         v[i] = t[1].clone();
     }
     write_classes(rt, id, &v);
+    nodes::flush_reactions(rt);
     Ok(Value::Bool(true))
 }
 
@@ -2322,8 +2877,8 @@ fn cl_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = class_list_of(rt, this)?;
     let v = with(|s| {
         s.doc
-            .element(id)
-            .and_then(|e| e.attr("class"))
+            .element(id.0)
+            .and_then(|e| e.attr(TOKEN_ATTRS[id.1].0))
             .unwrap_or("")
             .to_string()
     });
@@ -2333,7 +2888,8 @@ fn cl_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 fn cl_set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = class_list_of(rt, this)?;
     let v = str_arg(rt, args, 0)?;
-    set_attr(rt, id, "class", &v);
+    set_attr(rt, id.0, TOKEN_ATTRS[id.1].0, &v);
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -2369,6 +2925,7 @@ fn set_style(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let v = str_arg(rt, args, 0)?;
     set_attr(rt, id, "style", &v);
+    nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
 
@@ -2391,6 +2948,7 @@ fn write_decls(rt: &mut Runtime, id: NodeId, d: &[style_decl::Decl]) {
     } else {
         set_attr(rt, id, "style", &text);
     }
+    nodes::flush_reactions(rt);
 }
 
 pub(crate) fn style_set(rt: &mut Runtime, id: NodeId, name: &str, value: &str, important: bool) {
@@ -2503,377 +3061,8 @@ fn style_parent_rule(_: &mut Runtime, _: Value, _: &[Value]) -> R {
 
 // -------------------------------------------- atributos refletidos
 
-#[derive(Clone, Copy)]
-enum Kind {
-    /// Texto (ausente = padrão).
-    Str(&'static str),
-    /// URL resolvida contra o documento.
-    Url,
-    /// Booleano (presença).
-    Bool,
-    /// Inteiro (ausente/inválido = padrão).
-    Long(i32),
-}
-
-/// (interface, propriedade, atributo, tipo).
-const REFLECT: &[(&str, &str, &str, Kind)] = &[
-    ("HTMLElement", "title", "title", Kind::Str("")),
-    ("HTMLElement", "lang", "lang", Kind::Str("")),
-    ("HTMLElement", "dir", "dir", Kind::Str("")),
-    ("HTMLElement", "hidden", "hidden", Kind::Bool),
-    ("HTMLElement", "accessKey", "accesskey", Kind::Str("")),
-    ("HTMLElement", "nonce", "nonce", Kind::Str("")),
-    ("HTMLElement", "autofocus", "autofocus", Kind::Bool),
-    ("HTMLElement", "inert", "inert", Kind::Bool),
-    ("HTMLElement", "inputMode", "inputmode", Kind::Str("")),
-    ("HTMLElement", "enterKeyHint", "enterkeyhint", Kind::Str("")),
-    ("HTMLElement", "popover", "popover", Kind::Str("")),
-    ("HTMLElement", "translate", "translate", Kind::Str("")),
-    ("HTMLElement", "draggable", "draggable", Kind::Bool),
-    (
-        "HTMLElement",
-        "contentEditable",
-        "contenteditable",
-        Kind::Str("inherit"),
-    ),
-    ("Element", "slot", "slot", Kind::Str("")),
-    ("Element", "role", "role", Kind::Str("")),
-    ("HTMLAnchorElement", "href", "href", Kind::Url),
-    ("HTMLAnchorElement", "target", "target", Kind::Str("")),
-    ("HTMLAnchorElement", "download", "download", Kind::Str("")),
-    ("HTMLAnchorElement", "rel", "rel", Kind::Str("")),
-    ("HTMLAnchorElement", "hreflang", "hreflang", Kind::Str("")),
-    ("HTMLAnchorElement", "type", "type", Kind::Str("")),
-    (
-        "HTMLAnchorElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    ("HTMLAreaElement", "href", "href", Kind::Url),
-    ("HTMLAreaElement", "alt", "alt", Kind::Str("")),
-    ("HTMLAreaElement", "target", "target", Kind::Str("")),
-    ("HTMLImageElement", "src", "src", Kind::Url),
-    ("HTMLImageElement", "alt", "alt", Kind::Str("")),
-    ("HTMLImageElement", "srcset", "srcset", Kind::Str("")),
-    ("HTMLImageElement", "sizes", "sizes", Kind::Str("")),
-    (
-        "HTMLImageElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLImageElement", "useMap", "usemap", Kind::Str("")),
-    ("HTMLImageElement", "isMap", "ismap", Kind::Bool),
-    // Atributos obsoletos que o HTML ainda define (§ obsolete features).
-    ("HTMLImageElement", "name", "name", Kind::Str("")),
-    ("HTMLImageElement", "lowsrc", "lowsrc", Kind::Url),
-    ("HTMLImageElement", "align", "align", Kind::Str("")),
-    ("HTMLImageElement", "hspace", "hspace", Kind::Long(0)),
-    ("HTMLImageElement", "vspace", "vspace", Kind::Long(0)),
-    ("HTMLImageElement", "longDesc", "longdesc", Kind::Url),
-    ("HTMLImageElement", "border", "border", Kind::Str("")),
-    ("HTMLImageElement", "loading", "loading", Kind::Str("auto")),
-    (
-        "HTMLImageElement",
-        "decoding",
-        "decoding",
-        Kind::Str("auto"),
-    ),
-    (
-        "HTMLImageElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    (
-        "HTMLImageElement",
-        "fetchPriority",
-        "fetchpriority",
-        Kind::Str("auto"),
-    ),
-    ("HTMLInputElement", "accept", "accept", Kind::Str("")),
-    ("HTMLInputElement", "alt", "alt", Kind::Str("")),
-    (
-        "HTMLInputElement",
-        "autocomplete",
-        "autocomplete",
-        Kind::Str(""),
-    ),
-    ("HTMLInputElement", "defaultChecked", "checked", Kind::Bool),
-    ("HTMLInputElement", "defaultValue", "value", Kind::Str("")),
-    ("HTMLInputElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLInputElement", "max", "max", Kind::Str("")),
-    ("HTMLInputElement", "maxLength", "maxlength", Kind::Long(-1)),
-    ("HTMLInputElement", "min", "min", Kind::Str("")),
-    ("HTMLInputElement", "minLength", "minlength", Kind::Long(-1)),
-    ("HTMLInputElement", "multiple", "multiple", Kind::Bool),
-    ("HTMLInputElement", "name", "name", Kind::Str("")),
-    ("HTMLInputElement", "pattern", "pattern", Kind::Str("")),
-    (
-        "HTMLInputElement",
-        "placeholder",
-        "placeholder",
-        Kind::Str(""),
-    ),
-    ("HTMLInputElement", "readOnly", "readonly", Kind::Bool),
-    ("HTMLInputElement", "required", "required", Kind::Bool),
-    ("HTMLInputElement", "size", "size", Kind::Long(20)),
-    ("HTMLInputElement", "src", "src", Kind::Url),
-    ("HTMLInputElement", "step", "step", Kind::Str("")),
-    ("HTMLInputElement", "formAction", "formaction", Kind::Url),
-    ("HTMLButtonElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLButtonElement", "name", "name", Kind::Str("")),
-    ("HTMLButtonElement", "value", "value", Kind::Str("")),
-    ("HTMLButtonElement", "formAction", "formaction", Kind::Url),
-    ("HTMLTextAreaElement", "name", "name", Kind::Str("")),
-    (
-        "HTMLTextAreaElement",
-        "placeholder",
-        "placeholder",
-        Kind::Str(""),
-    ),
-    ("HTMLTextAreaElement", "rows", "rows", Kind::Long(2)),
-    ("HTMLTextAreaElement", "cols", "cols", Kind::Long(20)),
-    ("HTMLTextAreaElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLTextAreaElement", "readOnly", "readonly", Kind::Bool),
-    ("HTMLTextAreaElement", "required", "required", Kind::Bool),
-    (
-        "HTMLTextAreaElement",
-        "maxLength",
-        "maxlength",
-        Kind::Long(-1),
-    ),
-    (
-        "HTMLTextAreaElement",
-        "autocomplete",
-        "autocomplete",
-        Kind::Str(""),
-    ),
-    ("HTMLTextAreaElement", "wrap", "wrap", Kind::Str("")),
-    ("HTMLSelectElement", "name", "name", Kind::Str("")),
-    ("HTMLSelectElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLSelectElement", "multiple", "multiple", Kind::Bool),
-    ("HTMLSelectElement", "required", "required", Kind::Bool),
-    ("HTMLSelectElement", "size", "size", Kind::Long(0)),
-    ("HTMLOptionElement", "disabled", "disabled", Kind::Bool),
-    (
-        "HTMLOptionElement",
-        "defaultSelected",
-        "selected",
-        Kind::Bool,
-    ),
-    ("HTMLOptGroupElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLOptGroupElement", "label", "label", Kind::Str("")),
-    ("HTMLFormElement", "action", "action", Kind::Url),
-    ("HTMLFormElement", "method", "method", Kind::Str("get")),
-    (
-        "HTMLFormElement",
-        "enctype",
-        "enctype",
-        Kind::Str("application/x-www-form-urlencoded"),
-    ),
-    ("HTMLFormElement", "target", "target", Kind::Str("")),
-    ("HTMLFormElement", "name", "name", Kind::Str("")),
-    ("HTMLFormElement", "noValidate", "novalidate", Kind::Bool),
-    (
-        "HTMLFormElement",
-        "autocomplete",
-        "autocomplete",
-        Kind::Str("on"),
-    ),
-    ("HTMLLabelElement", "htmlFor", "for", Kind::Str("")),
-    ("HTMLOutputElement", "htmlFor", "for", Kind::Str("")),
-    ("HTMLLinkElement", "href", "href", Kind::Url),
-    ("HTMLLinkElement", "rel", "rel", Kind::Str("")),
-    ("HTMLLinkElement", "media", "media", Kind::Str("")),
-    ("HTMLLinkElement", "type", "type", Kind::Str("")),
-    ("HTMLLinkElement", "as", "as", Kind::Str("")),
-    (
-        "HTMLLinkElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLLinkElement", "integrity", "integrity", Kind::Str("")),
-    ("HTMLLinkElement", "hreflang", "hreflang", Kind::Str("")),
-    ("HTMLLinkElement", "disabled", "disabled", Kind::Bool),
-    (
-        "HTMLLinkElement",
-        "fetchPriority",
-        "fetchpriority",
-        Kind::Str("auto"),
-    ),
-    (
-        "HTMLLinkElement",
-        "imageSrcset",
-        "imagesrcset",
-        Kind::Str(""),
-    ),
-    ("HTMLLinkElement", "imageSizes", "imagesizes", Kind::Str("")),
-    ("HTMLScriptElement", "src", "src", Kind::Url),
-    ("HTMLScriptElement", "type", "type", Kind::Str("")),
-    ("HTMLScriptElement", "defer", "defer", Kind::Bool),
-    ("HTMLScriptElement", "noModule", "nomodule", Kind::Bool),
-    (
-        "HTMLScriptElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLScriptElement", "integrity", "integrity", Kind::Str("")),
-    ("HTMLScriptElement", "charset", "charset", Kind::Str("")),
-    (
-        "HTMLScriptElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    (
-        "HTMLScriptElement",
-        "fetchPriority",
-        "fetchpriority",
-        Kind::Str("auto"),
-    ),
-    ("HTMLStyleElement", "media", "media", Kind::Str("")),
-    ("HTMLStyleElement", "type", "type", Kind::Str("")),
-    ("HTMLMetaElement", "name", "name", Kind::Str("")),
-    ("HTMLMetaElement", "content", "content", Kind::Str("")),
-    ("HTMLMetaElement", "httpEquiv", "http-equiv", Kind::Str("")),
-    ("HTMLMetaElement", "charset", "charset", Kind::Str("")),
-    ("HTMLIFrameElement", "src", "src", Kind::Url),
-    ("HTMLIFrameElement", "name", "name", Kind::Str("")),
-    ("HTMLIFrameElement", "width", "width", Kind::Str("")),
-    ("HTMLIFrameElement", "height", "height", Kind::Str("")),
-    ("HTMLIFrameElement", "allow", "allow", Kind::Str("")),
-    (
-        "HTMLIFrameElement",
-        "allowFullscreen",
-        "allowfullscreen",
-        Kind::Bool,
-    ),
-    ("HTMLIFrameElement", "loading", "loading", Kind::Str("auto")),
-    ("HTMLIFrameElement", "srcdoc", "srcdoc", Kind::Str("")),
-    (
-        "HTMLIFrameElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    ("HTMLMediaElement", "src", "src", Kind::Url),
-    ("HTMLMediaElement", "autoplay", "autoplay", Kind::Bool),
-    ("HTMLMediaElement", "controls", "controls", Kind::Bool),
-    ("HTMLMediaElement", "loop", "loop", Kind::Bool),
-    ("HTMLMediaElement", "defaultMuted", "muted", Kind::Bool),
-    ("HTMLMediaElement", "preload", "preload", Kind::Str("auto")),
-    (
-        "HTMLMediaElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLVideoElement", "poster", "poster", Kind::Url),
-    ("HTMLVideoElement", "playsInline", "playsinline", Kind::Bool),
-    ("HTMLVideoElement", "width", "width", Kind::Long(0)),
-    ("HTMLVideoElement", "height", "height", Kind::Long(0)),
-    ("HTMLSourceElement", "src", "src", Kind::Url),
-    ("HTMLSourceElement", "srcset", "srcset", Kind::Str("")),
-    ("HTMLSourceElement", "sizes", "sizes", Kind::Str("")),
-    ("HTMLSourceElement", "media", "media", Kind::Str("")),
-    ("HTMLSourceElement", "type", "type", Kind::Str("")),
-    ("HTMLTableCellElement", "colSpan", "colspan", Kind::Long(1)),
-    ("HTMLTableCellElement", "rowSpan", "rowspan", Kind::Long(1)),
-    ("HTMLTableCellElement", "headers", "headers", Kind::Str("")),
-    ("HTMLTableCellElement", "scope", "scope", Kind::Str("")),
-    ("HTMLOListElement", "start", "start", Kind::Long(1)),
-    ("HTMLOListElement", "reversed", "reversed", Kind::Bool),
-    ("HTMLOListElement", "type", "type", Kind::Str("")),
-    ("HTMLLIElement", "value", "value", Kind::Long(0)),
-    ("HTMLDetailsElement", "open", "open", Kind::Bool),
-    ("HTMLSlotElement", "name", "name", Kind::Str("")),
-    ("HTMLDialogElement", "open", "open", Kind::Bool),
-    ("HTMLCanvasElement", "width", "width", Kind::Long(300)),
-    ("HTMLCanvasElement", "height", "height", Kind::Long(150)),
-    ("HTMLBaseElement", "href", "href", Kind::Url),
-    ("HTMLBaseElement", "target", "target", Kind::Str("")),
-    ("HTMLTimeElement", "dateTime", "datetime", Kind::Str("")),
-    ("HTMLDataElement", "value", "value", Kind::Str("")),
-    ("HTMLQuoteElement", "cite", "cite", Kind::Url),
-    ("HTMLModElement", "cite", "cite", Kind::Url),
-    ("HTMLEmbedElement", "src", "src", Kind::Url),
-    ("HTMLEmbedElement", "type", "type", Kind::Str("")),
-    ("HTMLObjectElement", "data", "data", Kind::Url),
-    ("HTMLObjectElement", "type", "type", Kind::Str("")),
-    ("HTMLTrackElement", "src", "src", Kind::Url),
-    ("HTMLTrackElement", "kind", "kind", Kind::Str("subtitles")),
-    ("HTMLTrackElement", "label", "label", Kind::Str("")),
-    ("HTMLProgressElement", "max", "max", Kind::Str("1")),
-    ("HTMLMeterElement", "min", "min", Kind::Str("0")),
-    ("HTMLMeterElement", "max", "max", Kind::Str("1")),
-    ("HTMLFieldSetElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLFieldSetElement", "name", "name", Kind::Str("")),
-];
-
-fn reflect_entry(rt: &Runtime) -> Option<(&'static str, Kind)> {
-    let i = rt.callee_data().as_number()?;
-    REFLECT.get(i as usize).map(|e| (e.2, e.3))
-}
-
-fn reflect_get(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let Some((attr, kind)) = reflect_entry(rt) else {
-        return Ok(Value::Undefined);
-    };
-    let (v, base) = with(|s| {
-        (
-            s.doc
-                .element(id)
-                .and_then(|e| e.attr(attr))
-                .map(str::to_string),
-            s.url.clone(),
-        )
-    });
-    Ok(match kind {
-        Kind::Bool => Value::Bool(v.is_some()),
-        Kind::Str(d) => js_str(rt, v.as_deref().unwrap_or(d)),
-        Kind::Long(d) => {
-            Value::Number(v.and_then(|x| x.trim().parse::<i32>().ok()).unwrap_or(d) as f64)
-        }
-        Kind::Url => match v {
-            Some(x) => {
-                let r = base.join(&x).map_or(x, |u| u.href());
-                js_str(rt, &r)
-            }
-            None => js_str(rt, ""),
-        },
-    })
-}
-
-fn reflect_set(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let Some((attr, kind)) = reflect_entry(rt) else {
-        return Ok(Value::Undefined);
-    };
-    match kind {
-        Kind::Bool => {
-            if rt_bool(rt, arg(args, 0)) {
-                set_attr(rt, id, attr, "");
-            } else {
-                remove_attr(rt, id, attr);
-            }
-        }
-        Kind::Long(_) => {
-            let n = num_arg(rt, args, 0)?;
-            let n = if n.is_finite() { n.trunc() as i64 } else { 0 };
-            set_attr(rt, id, attr, &n.to_string());
-        }
-        _ => {
-            let v = str_arg(rt, args, 0)?;
-            set_attr(rt, id, attr, &v);
-        }
-    }
-    Ok(Value::Undefined)
-}
+#[path = "reflect.rs"]
+mod reflect;
 
 // ------------------------------------- propriedades especiais de forms
 
@@ -3081,6 +3270,7 @@ fn set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         if v.is_empty() {
             with(|s| {
                 s.input_files.remove(&id);
+                s.files_seq += 1;
             });
             remove_attr(rt, id, "value");
         }
@@ -3091,8 +3281,53 @@ fn set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-fn get_files(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    let id = this_node(rt, this)?;
+/// `inputFilesSeq(input)`: a versão dos arquivos, ou `null` se não for
+/// `<input type=file>`.
+pub(crate) fn input_files_seq(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    Ok(with(|s| {
+        if s.doc.is_tag(id, "input") && input_type(s, id) == "file" {
+            Value::Number(s.files_seq as f64)
+        } else {
+            Value::Null
+        }
+    }))
+}
+
+/// `setInputFiles(input, [[nome, tipo, bytes, modificação]...])`.
+pub(crate) fn set_input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    let mut files = Vec::new();
+    for f in rush_js::embed::array_values(rt, arg(args, 1)) {
+        let f = rush_js::embed::array_values(rt, f);
+        files.push(crate::state::PickedFileData {
+            name: str_arg(rt, &f, 0)?,
+            mime: str_arg(rt, &f, 1)?,
+            bytes: crate::window::bytes_of(rt, arg(&f, 2))?,
+            last_modified: num_arg(rt, &f, 3)?.max(0.0) as u64,
+        });
+    }
+    match files.first() {
+        Some(f) => {
+            let v = format!("C:\\fakepath\\{}", f.name);
+            set_attr(rt, id, "value", &v);
+        }
+        None => remove_attr(rt, id, "value"),
+    }
+    with(|s| {
+        s.files_seq += 1;
+        if files.is_empty() {
+            s.input_files.remove(&id);
+        } else {
+            s.input_files.insert(id, files);
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+/// `inputFiles(input)`: `[[nome, tipo, bytes, modificação]...]`.
+pub(crate) fn input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
     let files = with(|s| {
         if !s.doc.is_tag(id, "input") || input_type(s, id) != "file" {
             return None;
@@ -3106,23 +3341,27 @@ fn get_files(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     for f in files {
         let name = rt.new_string(&f.name);
         let mime = rt.new_string(&f.mime);
-        let byte_vals: Vec<Value> = f
-            .bytes
-            .into_iter()
-            .map(|b| Value::Number(b as f64))
-            .collect();
-        let bytes_arr = rt.new_array(&byte_vals);
+        let bytes_arr = crate::window::bytes_value(rt, &f.bytes);
         let lm = Value::Number(f.last_modified as f64);
         items.push(rt.new_array(&[name, mime, bytes_arr, lm]));
     }
-    let items_arr = rt.new_array(&items);
-    let g = rt.global();
-    if let Ok(Value::Object(maker)) = rt.get(g, "__rush_make_file_list") {
-        return rt
-            .call(Value::Object(maker), g, &[items_arr])
-            .map_err(|e| e.value);
-    }
-    Ok(Value::Null)
+    Ok(rt.new_array(&items))
+}
+
+/// `formSubmitting(form)`: o preenchimento olha os campos antes do evento
+/// `submit`, que a página pode cancelar para mandar por `fetch`.
+pub(crate) fn form_submitting(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    crate::autofill::submitting(id);
+    Ok(Value::Undefined)
+}
+
+/// `formSubmit(form, botão|null)`: o envio de verdade, sem o evento.
+pub(crate) fn form_submit_native(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    let sub = node_of(rt, arg(args, 1));
+    submit_form(id, sub);
+    Ok(Value::Undefined)
 }
 
 pub(crate) fn pick_file(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
@@ -3245,8 +3484,36 @@ fn set_selected_index(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 
 fn get_options(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let o = with(|s| options_of(s, id));
-    Ok(node_list(rt, &o))
+    Ok(live_list(rt, id, List::Options, ""))
+}
+
+fn get_selected_options(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    Ok(live_list(rt, id, List::SelectedOptions, ""))
+}
+
+pub(crate) fn selected_options(s: &State, id: NodeId) -> Vec<NodeId> {
+    let multiple = s
+        .doc
+        .element(id)
+        .is_some_and(|e| e.attr("multiple").is_some());
+    let opts = options_of(s, id);
+    if multiple {
+        return opts
+            .into_iter()
+            .filter(|&o| {
+                s.doc
+                    .element(o)
+                    .is_some_and(|e| e.attr("selected").is_some())
+            })
+            .collect();
+    }
+    let i = selected_index(s, id);
+    opts.get(i.max(0) as usize)
+        .copied()
+        .filter(|_| i >= 0)
+        .into_iter()
+        .collect()
 }
 
 fn get_option_text(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -3278,7 +3545,7 @@ fn get_option_label(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 pub(crate) fn form_of_control(s: &State, id: NodeId) -> Option<NodeId> {
     if let Some(fid) = s.doc.element(id).and_then(|e| e.attr("form")) {
         if !fid.is_empty() {
-            if let Some(f) = s.doc.descendants(NodeId::ROOT).find(|&d| {
+            if let Some(f) = s.doc.descendants(s.doc.root_of(id)).find(|&d| {
                 s.doc.is_tag(d, "form") && s.doc.element(d).and_then(|e| e.id()) == Some(fid)
             }) {
                 return Some(f);
@@ -3314,16 +3581,7 @@ fn form_encode_component(s: &str) -> String {
     out
 }
 
-pub(crate) fn submit_form(
-    rt: &mut Runtime,
-    form_id: NodeId,
-    submitter: Option<NodeId>,
-    fire_event: bool,
-) {
-    crate::autofill::submitting(form_id);
-    if fire_event && !fire_cancelable(rt, Target::Node(form_id), "submit", true, true) {
-        return;
-    }
+fn submit_form(form_id: NodeId, submitter: Option<NodeId>) {
     let nav = with(|s| {
         let form_el = s.doc.element(form_id)?;
         let raw_action = submitter
@@ -3507,14 +3765,8 @@ pub(crate) fn submit_form(
 
 fn form_submit(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    submit_form(rt, id, None, false);
-    Ok(Value::Undefined)
-}
-
-fn form_request_submit(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let sub = node_of(rt, arg(args, 0));
-    submit_form(rt, id, sub, true);
+    crate::autofill::submitting(id);
+    submit_form(id, None);
     Ok(Value::Undefined)
 }
 
@@ -3547,47 +3799,18 @@ fn get_form(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn get_form_elements(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let r: Vec<NodeId> = with(|s| {
-        s.doc
-            .descendants(id)
-            .filter(|&d| {
-                matches!(
-                    s.doc.tag(d),
-                    Some(
-                        "input"
-                            | "button"
-                            | "select"
-                            | "textarea"
-                            | "fieldset"
-                            | "output"
-                            | "object"
-                    )
-                )
-            })
-            .collect()
-    });
-    Ok(node_list(rt, &r))
+    Ok(live_list(rt, id, List::Controls, ""))
 }
 
 fn get_labels(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let r: Vec<NodeId> = with(|s| {
-        let my_id = s.doc.element(id).and_then(|e| e.id()).map(str::to_string);
-        s.doc
-            .descendants(NodeId::ROOT)
-            .filter(|&d| {
-                s.doc.is_tag(d, "label")
-                    && (s.doc.contains(d, id)
-                        || (my_id.is_some()
-                            && s.doc.element(d).and_then(|e| e.attr("for")) == my_id.as_deref()))
-            })
-            .collect()
-    });
-    Ok(node_list(rt, &r))
+    Ok(live_list(rt, id, List::Labels, ""))
 }
 
-fn get_complete(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(Value::Bool(true))
+/// Sem `src`, ou com o `load` já entregue.
+fn get_complete(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    Ok(Value::Bool(with(|s| !img_load_pending(s, id))))
 }
 
 fn img_natural(rt: &mut Runtime, this: Value, attr: &str) -> R {
@@ -3868,14 +4091,6 @@ fn set_selection_end(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-fn ret_true(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(Value::Bool(true))
-}
-
-fn ret_empty_string(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(js_str(rt, ""))
-}
-
 // --------------------------------------------------------- instalação
 
 type Getter = rush_js::NativeFn;
@@ -3944,8 +4159,6 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
         1,
     );
     method(rt, node, "normalize", normalize, 0);
-    method(rt, node, "lookupNamespaceURI", ret_null, 1);
-    method(rt, node, "isDefaultNamespace", ret_false, 1);
 
     // ParentNode: Element, Document, DocumentFragment.
     for p in [element, document, fragment] {
@@ -3987,7 +4200,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     acc(rt, element, "tagName", el_tag_name, None);
     acc(rt, element, "localName", el_local_name, None);
     acc(rt, element, "namespaceURI", el_namespace, None);
-    acc(rt, element, "prefix", ret_null, None);
+    acc(rt, element, "prefix", el_prefix, None);
     acc(rt, element, "id", get_id, Some(set_id));
     acc(
         rt,
@@ -3997,7 +4210,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
         Some(set_class_name),
     );
     acc(rt, element, "classList", get_class_list, None);
-    acc(rt, element, "attributes", get_attributes, None);
+    acc(rt, element, "attributes", nodes::get_attributes, None);
     acc(
         rt,
         element,
@@ -4012,7 +4225,24 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
         get_outer_html,
         Some(set_outer_html),
     );
-    acc(rt, element, "shadowRoot", ret_null, None);
+    acc(rt, element, "shadowRoot", nodes::get_shadow_root, None);
+    for p in [element, text] {
+        acc(rt, p, "assignedSlot", nodes::get_assigned_slot, None);
+    }
+    acc(
+        rt,
+        protos[I_SHADOW_ROOT],
+        "innerHTML",
+        get_inner_html,
+        Some(set_inner_html_fn),
+    );
+    acc(
+        rt,
+        by_name("HTMLTemplateElement"),
+        "content",
+        get_template_content,
+        None,
+    );
     method(rt, element, "getAttribute", get_attribute, 1);
     method(rt, element, "getAttributeNS", get_attribute_ns, 2);
     method(rt, element, "setAttribute", set_attribute, 2);
@@ -4060,17 +4290,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     acc(rt, html, "isContentEditable", get_is_content_editable, None);
 
     // Atributos refletidos.
-    for (i, (iface, prop, _, _)) in REFLECT.iter().enumerate() {
-        let p = by_name(iface);
-        E::define_accessor_data(
-            rt,
-            p,
-            prop,
-            reflect_get,
-            Some(reflect_set),
-            Value::Number(i as f64),
-        );
-    }
+    reflect::install(rt, by_name);
     for name in ["HTMLAnchorElement", "HTMLAreaElement"] {
         let p = by_name(name);
         for (part, f) in ANCHOR_PARTS {
@@ -4092,11 +4312,6 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
         if name != "HTMLOptionElement" {
             acc(rt, p, "form", get_form, None);
             acc(rt, p, "labels", get_labels, None);
-            method(rt, p, "checkValidity", ret_true, 0);
-            method(rt, p, "reportValidity", ret_true, 0);
-            method(rt, p, "setCustomValidity", noop, 1);
-            acc(rt, p, "validationMessage", ret_empty_string, None);
-            acc(rt, p, "willValidate", ret_true, None);
         }
     }
     for name in [
@@ -4112,7 +4327,6 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
         let p = by_name(name);
         method(rt, p, "select", select_all_fn, 0);
         method(rt, p, "setSelectionRange", set_selection_range_fn, 2);
-        method(rt, p, "setRangeText", noop, 1);
         acc(
             rt,
             p,
@@ -4127,18 +4341,9 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
             get_selection_end,
             Some(set_selection_end),
         );
-        acc(rt, p, "selectionDirection", ret_null, Some(noop));
     }
-    let slot = by_name("HTMLSlotElement");
-    method(rt, slot, "assignedNodes", assigned_nodes, 0);
-    method(rt, slot, "assignedElements", assigned_elements, 0);
-    acc(rt, element, "assignedSlot", get_assigned_slot, None);
-    acc(rt, by_name("Text"), "assignedSlot", get_assigned_slot, None);
     let input = by_name("HTMLInputElement");
     acc(rt, input, "checked", get_checked, Some(set_checked));
-    acc(rt, input, "indeterminate", ret_false, Some(noop));
-    acc(rt, input, "files", get_files, None);
-    acc(rt, input, "list", ret_null, None);
     let select = by_name("HTMLSelectElement");
     acc(
         rt,
@@ -4148,7 +4353,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
         Some(set_selected_index),
     );
     acc(rt, select, "options", get_options, None);
-    acc(rt, select, "selectedOptions", get_options, None);
+    acc(rt, select, "selectedOptions", get_selected_options, None);
     let option = by_name("HTMLOptionElement");
     acc(rt, option, "selected", get_selected, Some(set_selected));
     acc(
@@ -4162,10 +4367,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     let form = by_name("HTMLFormElement");
     acc(rt, form, "elements", get_form_elements, None);
     method(rt, form, "submit", form_submit, 0);
-    method(rt, form, "requestSubmit", form_request_submit, 0);
     method(rt, form, "reset", form_reset, 0);
-    method(rt, form, "checkValidity", ret_true, 0);
-    method(rt, form, "reportValidity", ret_true, 0);
     let textarea = by_name("HTMLTextAreaElement");
     acc(
         rt,
@@ -4238,7 +4440,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     acc(rt, video, "videoHeight", get_video_height, None);
 
     // CharacterData / Text.
-    acc(rt, chardata, "data", get_data, Some(set_node_value));
+    acc(rt, chardata, "data", get_node_value, Some(set_node_value));
     acc(rt, chardata, "length", get_length, None);
     method(rt, chardata, "appendData", append_data, 1);
     method(rt, chardata, "insertData", insert_data, 2);
@@ -4252,7 +4454,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     // Document.
     acc(rt, document, "documentElement", doc_element, None);
     acc(rt, document, "head", doc_head, None);
-    acc(rt, document, "body", doc_body, None);
+    acc(rt, document, "body", doc_body, Some(doc_set_body));
     acc(rt, document, "title", doc_title, Some(doc_set_title));
     acc(rt, document, "URL", doc_url, None);
     acc(rt, document, "documentURI", doc_url, None);
@@ -4504,6 +4706,25 @@ pub(crate) fn media_toggle_mute_node(s: &mut State, id: NodeId) {
     s.doc.touch();
 }
 
+/// Intervalo entre os `timeupdate` de uma mídia tocando (o HTML pede entre
+/// 15 e 250 ms; o Chrome usa 250).
+const TIMEUPDATE_MS: f64 = 250.0;
+
+/// Quando o relógio da mídia sem motor externo precisa andar de novo: no
+/// próximo `timeupdate` ou no fim da reprodução.
+pub(crate) fn media_wake(st: &crate::state::MediaElementState, now: f64) -> f64 {
+    let Some(last) = st.last_tick_ms else {
+        return now;
+    };
+    let end = last + (st.duration - st.current_time) * 1000.0;
+    let next = st.last_timeupdate_ms + TIMEUPDATE_MS;
+    if end.is_finite() {
+        next.min(end).max(now)
+    } else {
+        next.max(now)
+    }
+}
+
 pub(crate) fn media_tick(s: &mut State) {
     let now = s.now();
     let playing_ids: Vec<NodeId> = s
@@ -4516,7 +4737,13 @@ pub(crate) fn media_tick(s: &mut State) {
         let is_loop = s.doc.element(id).is_some_and(|e| e.attr("loop").is_some());
         let mut events: Vec<&'static str> = Vec::new();
         if let Some(st) = s.media.get_mut(&id) {
-            let prev = st.last_tick_ms.unwrap_or(now);
+            let prev = match st.last_tick_ms {
+                Some(t) => t,
+                None => {
+                    st.last_timeupdate_ms = now;
+                    now
+                }
+            };
             let dt = ((now - prev) / 1000.0).max(0.0);
             st.last_tick_ms = Some(now);
             if dt > 0.0 {
@@ -4534,10 +4761,14 @@ pub(crate) fn media_tick(s: &mut State) {
                         events.push("pause");
                         events.push("ended");
                     }
-                } else {
+                } else if now - st.last_timeupdate_ms >= TIMEUPDATE_MS {
                     events.push("timeupdate");
                 }
             }
+            if events.is_empty() {
+                continue;
+            }
+            st.last_timeupdate_ms = now;
         }
         for kind in events {
             queue_media_event(s, id, kind);
@@ -4785,7 +5016,7 @@ pub(crate) fn install_style(rt: &mut Runtime, style_proto: Value, token_proto: V
     method(rt, token_proto, "contains", cl_contains, 1);
     method(rt, token_proto, "replace", cl_replace, 2);
     method(rt, token_proto, "item", cl_item, 1);
-    method(rt, token_proto, "supports", ret_true, 1);
+    method(rt, token_proto, "supports", cl_supports, 1);
     method(rt, token_proto, "__tokens", cl_tokens, 0);
     method(rt, token_proto, "toString", cl_value, 0);
     acc(rt, token_proto, "length", cl_length, None);

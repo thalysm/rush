@@ -78,6 +78,15 @@ fn settle(page: &mut Page, web: &mut WebRuntime) {
     }
 }
 
+/// Como [`settle`], sem adiantar o relógio: com uma mídia tocando sempre há
+/// um próximo aviso, e o `settle` a levaria até o fim.
+fn settle_now(page: &mut Page, web: &mut WebRuntime) {
+    for _ in 0..5 {
+        web.run_tasks(page, Duration::from_millis(50));
+        web.run_timers(page);
+    }
+}
+
 fn eval(page: &mut Page, web: &mut WebRuntime, src: &str) -> String {
     match web.eval(page, src) {
         Ok(v) => v,
@@ -1168,6 +1177,36 @@ fn window_get_selection_syncs_and_clears() {
     );
 }
 
+/// O laço de eventos dá muitas voltas por segundo: o `timeupdate` sai a cada
+/// 250 ms de relógio, não uma vez por volta.
+#[test]
+fn timeupdate_is_throttled() {
+    let (mut page, mut web) = page_with(
+        r#"<audio id="a"></audio><script>
+          var n = 0, a = document.getElementById('a');
+          a.addEventListener('timeupdate', function () { n++; });
+          a.src = 'https://example.com/sound.wav';
+        </script>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    eval(&mut page, &mut web, "a.play();");
+    settle_now(&mut page, &mut web);
+    eval(&mut page, &mut web, "n = 0;");
+    for _ in 0..200 {
+        web.advance_clock(5.0);
+        web.run_timers(&mut page);
+        web.run_tasks(&mut page, Duration::from_millis(5));
+    }
+    let n: u32 = eval(&mut page, &mut web, "n").parse().unwrap();
+    assert!((3..=6).contains(&n), "{n} timeupdate em 1 s");
+    let t: f64 = eval(&mut page, &mut web, "a.currentTime").parse().unwrap();
+    assert!((0.9..2.0).contains(&t), "currentTime {t}");
+    // Dorme até o próximo aviso, em vez de acordar a cada volta.
+    let wait = web.next_wake_time().unwrap() - web.now();
+    assert!(wait <= 250.0, "{wait}");
+}
+
 #[test]
 fn html_media_element_playback_and_events() {
     let (mut page, mut web) = page_with(r#"<body><audio id="a" controls></audio></body>"#, &[]);
@@ -1227,27 +1266,27 @@ fn html_media_element_playback_and_events() {
     assert!(eval(&mut page, &mut web, "window.__events.join(',')").contains("volumechange"));
 
     eval(&mut page, &mut web, "a.play();");
-    settle(&mut page, &mut web);
+    settle_now(&mut page, &mut web);
     assert_eq!(eval(&mut page, &mut web, "a.paused"), "false");
     assert!(eval(&mut page, &mut web, "window.__events.join(',')").contains("play"));
 
     web.advance_clock(2_500.0);
     web.run_timers(&mut page);
-    settle(&mut page, &mut web);
+    settle_now(&mut page, &mut web);
     let t: f64 = eval(&mut page, &mut web, "a.currentTime").parse().unwrap();
     assert!(t >= 2.0, "expected currentTime >= 2.0, got {t}");
     assert!(eval(&mut page, &mut web, "window.__events.join(',')").contains("timeupdate"));
 
     eval(&mut page, &mut web, "a.pause();");
-    settle(&mut page, &mut web);
+    settle_now(&mut page, &mut web);
     assert_eq!(eval(&mut page, &mut web, "a.paused"), "true");
     assert!(eval(&mut page, &mut web, "window.__events.join(',')").contains("pause"));
 
     eval(&mut page, &mut web, "a.currentTime = 9.5; a.play();");
-    settle(&mut page, &mut web);
+    settle_now(&mut page, &mut web);
     web.advance_clock(1_000.0);
     web.run_timers(&mut page);
-    settle(&mut page, &mut web);
+    settle_now(&mut page, &mut web);
     assert_eq!(eval(&mut page, &mut web, "a.ended"), "true");
     assert_eq!(eval(&mut page, &mut web, "a.paused"), "true");
     assert!(eval(&mut page, &mut web, "window.__events.join(',')").contains("ended"));
@@ -1259,7 +1298,7 @@ fn html_media_element_interactive_controls_click() {
         r#"<body style="margin:0"><audio id="a" controls src="https://example.com/a.wav"></audio></body>"#,
         &[],
     );
-    settle(&mut page, &mut web);
+    settle_now(&mut page, &mut web);
     let _ = web.layout(&mut page, 400.0, 200.0, &DummyMeasurer);
 
     assert_eq!(
@@ -1274,7 +1313,7 @@ fn html_media_element_interactive_controls_click() {
         rush_webapi::Button::Left,
         rush_webapi::Modifiers::default(),
     );
-    settle(&mut page, &mut web);
+    settle_now(&mut page, &mut web);
     assert_eq!(
         eval(&mut page, &mut web, "document.getElementById('a').paused"),
         "false"
@@ -1288,7 +1327,7 @@ fn html_media_element_interactive_controls_click() {
         rush_webapi::Button::Left,
         rush_webapi::Modifiers::default(),
     );
-    settle(&mut page, &mut web);
+    settle_now(&mut page, &mut web);
     assert_eq!(
         eval(&mut page, &mut web, "document.getElementById('a').paused"),
         "true"
@@ -1302,7 +1341,7 @@ fn html_media_element_interactive_controls_click() {
         rush_webapi::Button::Left,
         rush_webapi::Modifiers::default(),
     );
-    settle(&mut page, &mut web);
+    settle_now(&mut page, &mut web);
     assert_eq!(
         eval(&mut page, &mut web, "document.getElementById('a').muted"),
         "true"
@@ -1318,7 +1357,7 @@ fn html_media_element_interactive_controls_click() {
         rush_webapi::Button::Left,
         rush_webapi::Modifiers::default(),
     );
-    settle(&mut page, &mut web);
+    settle_now(&mut page, &mut web);
     let ct: f64 = eval(
         &mut page,
         &mut web,
@@ -1463,7 +1502,7 @@ fn emulated_device_reports_touch_and_dispatches_it() {
     web.set_tapping(false);
     assert_eq!(
         eval(&mut page, &mut web, "ev.join(' ')"),
-        "pointerdown:touch touchstart:10/1 touchmove:10/1 pointerup:touch touchend:12/0 mousedown click"
+        "pointerdown:touch touchstart:10/1 touchmove:10/1 pointerup:touch touchend:12/0 mousedown click:touch"
     );
     rush_css::set_device(None);
     web.device_changed(&mut page);
@@ -1558,7 +1597,11 @@ fn element_scrolling_moves_geometry_and_fires_scroll() {
     );
     settle(&mut page, &mut web);
     let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
-    eval(&mut page, &mut web, "window.box1 = document.getElementById('box')");
+    eval(
+        &mut page,
+        &mut web,
+        "window.box1 = document.getElementById('box')",
+    );
     let mut check = |js: &str, want: &str| {
         assert_eq!(eval(&mut page, &mut web, js), want, "{js}");
     };
@@ -1579,7 +1622,10 @@ fn element_scrolling_moves_geometry_and_fires_scroll() {
         "300",
     );
     check("box1.scrollTo({top: 20}); box1.scrollTop", "20");
-    check("document.getElementById('p').scrollTop = 10; document.getElementById('p').scrollTop", "0");
+    check(
+        "document.getElementById('p').scrollTop = 10; document.getElementById('p').scrollTop",
+        "0",
+    );
     let tree = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
     assert_eq!(tree.scrolls[0].scroll, [0.0, 20.0]);
     assert_eq!(eval(&mut page, &mut web, "seen.join()"), "20:false");

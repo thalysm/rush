@@ -10,10 +10,10 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use rush_dom::{Document, NodeData, NodeId};
+use rush_dom::{NodeData, NodeId, Ns, Special};
 use rush_js::{Runtime, Value};
 
-use crate::state::with;
+use crate::state::{with, State};
 
 /// Etiquetas dos objetos do embutidor.
 pub const TAG_NODE: u32 = 1;
@@ -23,26 +23,34 @@ pub const TAG_COMPUTED: u32 = 5;
 
 /// Interfaces: (nome, índice da mãe). A mãe sempre vem antes.
 pub const IFACES: &[(&str, usize)] = &[
-    ("EventTarget", usize::MAX), // 0
-    ("Node", 0),                 // 1
-    ("Document", 1),             // 2
-    ("HTMLDocument", 2),         // 3
-    ("DocumentFragment", 1),     // 4
-    ("CharacterData", 1),        // 5
-    ("Text", 5),                 // 6
-    ("Comment", 5),              // 7
-    ("DocumentType", 1),         // 8
-    ("Element", 1),              // 9
-    ("HTMLElement", 9),          // 10
-    ("SVGElement", 9),           // 11
-    ("SVGGraphicsElement", 11),  // 12
-    ("SVGSVGElement", 12),       // 13
-    ("HTMLUnknownElement", 10),  // 14
-    ("HTMLMediaElement", 10),    // 15
-    ("ShadowRoot", 4),           // 16
-    ("Window", 0),               // 17
-    ("CDATASection", 6),         // 18
-    ("ProcessingInstruction", 5),
+    ("EventTarget", usize::MAX),       // 0
+    ("Node", 0),                       // 1
+    ("Document", 1),                   // 2
+    ("HTMLDocument", 2),               // 3
+    ("DocumentFragment", 1),           // 4
+    ("CharacterData", 1),              // 5
+    ("Text", 5),                       // 6
+    ("Comment", 5),                    // 7
+    ("DocumentType", 1),               // 8
+    ("Element", 1),                    // 9
+    ("HTMLElement", 9),                // 10
+    ("SVGElement", 9),                 // 11
+    ("SVGGraphicsElement", 11),        // 12
+    ("SVGSVGElement", 12),             // 13
+    ("HTMLUnknownElement", 10),        // 14
+    ("HTMLMediaElement", 10),          // 15
+    ("ShadowRoot", 4),                 // 16
+    ("Window", 0),                     // 17
+    ("CDATASection", 6),               // 18
+    ("ProcessingInstruction", 5),      // 19
+    ("XMLDocument", 2),                // 20
+    ("Attr", 1),                       // 21
+    ("MathMLElement", 9),              // 22
+    ("SVGGeometryElement", 12),        // 23
+    ("SVGTextContentElement", 12),     // 24
+    ("SVGTextPositioningElement", 24), // 25
+    ("SVGGradientElement", 11),        // 26
+    ("SVGAnimationElement", 11),       // 27
 ];
 
 pub const I_EVENT_TARGET: usize = 0;
@@ -60,7 +68,18 @@ pub const I_SVG_ELEMENT: usize = 11;
 pub const I_SVG_GRAPHICS: usize = 12;
 pub const I_SVG_SVG: usize = 13;
 pub const I_MEDIA: usize = 15;
+pub const I_UNKNOWN: usize = 14;
+pub const I_SHADOW_ROOT: usize = 16;
 pub const I_WINDOW: usize = 17;
+pub const I_CDATA: usize = 18;
+pub const I_PI: usize = 19;
+pub const I_XML_DOCUMENT: usize = 20;
+pub const I_MATHML: usize = 22;
+const I_SVG_GEOMETRY: usize = 23;
+const I_SVG_TEXT_CONTENT: usize = 24;
+const I_SVG_TEXT_POS: usize = 25;
+const I_SVG_GRADIENT: usize = 26;
+const I_SVG_ANIMATION: usize = 27;
 
 /// Interfaces HTML específicas e as tags de cada uma (mãe: `HTMLElement`,
 /// exceto áudio e vídeo, filhas de `HTMLMediaElement`).
@@ -78,10 +97,14 @@ pub const HTML_IFACES: &[(&str, &[&str])] = &[
     ("HTMLDataListElement", &["datalist"]),
     ("HTMLDetailsElement", &["details"]),
     ("HTMLDialogElement", &["dialog"]),
+    ("HTMLDirectoryElement", &["dir"]),
     ("HTMLDivElement", &["div"]),
     ("HTMLEmbedElement", &["embed"]),
     ("HTMLFieldSetElement", &["fieldset"]),
+    ("HTMLFontElement", &["font"]),
     ("HTMLFormElement", &["form"]),
+    ("HTMLFrameElement", &["frame"]),
+    ("HTMLFrameSetElement", &["frameset"]),
     ("HTMLHRElement", &["hr"]),
     ("HTMLHeadElement", &["head"]),
     ("HTMLHeadingElement", &["h1", "h2", "h3", "h4", "h5", "h6"]),
@@ -94,6 +117,7 @@ pub const HTML_IFACES: &[(&str, &[&str])] = &[
     ("HTMLLegendElement", &["legend"]),
     ("HTMLLinkElement", &["link"]),
     ("HTMLMapElement", &["map"]),
+    ("HTMLMarqueeElement", &["marquee"]),
     ("HTMLMenuElement", &["menu"]),
     ("HTMLMetaElement", &["meta"]),
     ("HTMLMeterElement", &["meter"]),
@@ -104,6 +128,7 @@ pub const HTML_IFACES: &[(&str, &[&str])] = &[
     ("HTMLOptionElement", &["option"]),
     ("HTMLOutputElement", &["output"]),
     ("HTMLParagraphElement", &["p"]),
+    ("HTMLParamElement", &["param"]),
     ("HTMLPictureElement", &["picture"]),
     ("HTMLPreElement", &["pre", "listing", "xmp"]),
     ("HTMLProgressElement", &["progress"]),
@@ -129,32 +154,94 @@ pub const HTML_IFACES: &[(&str, &[&str])] = &[
     ("HTMLVideoElement", &["video"]),
 ];
 
-/// Interfaces SVG específicas (mãe: `SVGGraphicsElement`, exceto as de
-/// definição, filhas de `SVGElement`).
-pub const SVG_IFACES: &[(&str, &str, bool)] = &[
-    ("SVGPathElement", "path", true),
-    ("SVGGElement", "g", true),
-    ("SVGCircleElement", "circle", true),
-    ("SVGRectElement", "rect", true),
-    ("SVGLineElement", "line", true),
-    ("SVGPolylineElement", "polyline", true),
-    ("SVGPolygonElement", "polygon", true),
-    ("SVGEllipseElement", "ellipse", true),
-    ("SVGTextElement", "text", true),
-    ("SVGTSpanElement", "tspan", true),
-    ("SVGUseElement", "use", true),
-    ("SVGImageElement", "image", true),
-    ("SVGForeignObjectElement", "foreignobject", true),
-    ("SVGDefsElement", "defs", true),
-    ("SVGSymbolElement", "symbol", false),
-    ("SVGLinearGradientElement", "lineargradient", false),
-    ("SVGRadialGradientElement", "radialgradient", false),
-    ("SVGStopElement", "stop", false),
-    ("SVGClipPathElement", "clippath", false),
-    ("SVGMaskElement", "mask", false),
-    ("SVGPatternElement", "pattern", false),
-    ("SVGTitleElement", "title", false),
-    ("SVGFilterElement", "filter", false),
+/// Interfaces SVG específicas: nome, tag e mãe.
+pub const SVG_IFACES: &[(&str, &str, usize)] = &[
+    ("SVGAElement", "a", I_SVG_GRAPHICS),
+    ("SVGPathElement", "path", I_SVG_GEOMETRY),
+    ("SVGGElement", "g", I_SVG_GRAPHICS),
+    ("SVGCircleElement", "circle", I_SVG_GEOMETRY),
+    ("SVGRectElement", "rect", I_SVG_GEOMETRY),
+    ("SVGLineElement", "line", I_SVG_GEOMETRY),
+    ("SVGPolylineElement", "polyline", I_SVG_GEOMETRY),
+    ("SVGPolygonElement", "polygon", I_SVG_GEOMETRY),
+    ("SVGEllipseElement", "ellipse", I_SVG_GEOMETRY),
+    ("SVGTextElement", "text", I_SVG_TEXT_POS),
+    ("SVGTSpanElement", "tspan", I_SVG_TEXT_POS),
+    ("SVGTextPathElement", "textpath", I_SVG_TEXT_CONTENT),
+    ("SVGUseElement", "use", I_SVG_GRAPHICS),
+    ("SVGImageElement", "image", I_SVG_GRAPHICS),
+    ("SVGForeignObjectElement", "foreignobject", I_SVG_GRAPHICS),
+    ("SVGDefsElement", "defs", I_SVG_GRAPHICS),
+    ("SVGSwitchElement", "switch", I_SVG_GRAPHICS),
+    ("SVGSymbolElement", "symbol", I_SVG_GRAPHICS),
+    ("SVGLinearGradientElement", "lineargradient", I_SVG_GRADIENT),
+    ("SVGRadialGradientElement", "radialgradient", I_SVG_GRADIENT),
+    ("SVGStopElement", "stop", I_SVG_ELEMENT),
+    ("SVGClipPathElement", "clippath", I_SVG_GRAPHICS),
+    ("SVGMaskElement", "mask", I_SVG_ELEMENT),
+    ("SVGPatternElement", "pattern", I_SVG_ELEMENT),
+    ("SVGMarkerElement", "marker", I_SVG_ELEMENT),
+    ("SVGTitleElement", "title", I_SVG_ELEMENT),
+    ("SVGDescElement", "desc", I_SVG_ELEMENT),
+    ("SVGMetadataElement", "metadata", I_SVG_ELEMENT),
+    ("SVGStyleElement", "style", I_SVG_ELEMENT),
+    ("SVGScriptElement", "script", I_SVG_ELEMENT),
+    ("SVGViewElement", "view", I_SVG_ELEMENT),
+    ("SVGFilterElement", "filter", I_SVG_ELEMENT),
+    ("SVGAnimateElement", "animate", I_SVG_ANIMATION),
+    ("SVGAnimateMotionElement", "animatemotion", I_SVG_ANIMATION),
+    (
+        "SVGAnimateTransformElement",
+        "animatetransform",
+        I_SVG_ANIMATION,
+    ),
+    ("SVGSetElement", "set", I_SVG_ANIMATION),
+    ("SVGMPathElement", "mpath", I_SVG_ELEMENT),
+    ("SVGFEBlendElement", "feblend", I_SVG_ELEMENT),
+    ("SVGFEColorMatrixElement", "fecolormatrix", I_SVG_ELEMENT),
+    (
+        "SVGFEComponentTransferElement",
+        "fecomponenttransfer",
+        I_SVG_ELEMENT,
+    ),
+    ("SVGFECompositeElement", "fecomposite", I_SVG_ELEMENT),
+    (
+        "SVGFEConvolveMatrixElement",
+        "feconvolvematrix",
+        I_SVG_ELEMENT,
+    ),
+    (
+        "SVGFEDiffuseLightingElement",
+        "fediffuselighting",
+        I_SVG_ELEMENT,
+    ),
+    (
+        "SVGFEDisplacementMapElement",
+        "fedisplacementmap",
+        I_SVG_ELEMENT,
+    ),
+    ("SVGFEDistantLightElement", "fedistantlight", I_SVG_ELEMENT),
+    ("SVGFEDropShadowElement", "fedropshadow", I_SVG_ELEMENT),
+    ("SVGFEFloodElement", "feflood", I_SVG_ELEMENT),
+    ("SVGFEFuncAElement", "fefunca", I_SVG_ELEMENT),
+    ("SVGFEFuncBElement", "fefuncb", I_SVG_ELEMENT),
+    ("SVGFEFuncGElement", "fefuncg", I_SVG_ELEMENT),
+    ("SVGFEFuncRElement", "fefuncr", I_SVG_ELEMENT),
+    ("SVGFEGaussianBlurElement", "fegaussianblur", I_SVG_ELEMENT),
+    ("SVGFEImageElement", "feimage", I_SVG_ELEMENT),
+    ("SVGFEMergeElement", "femerge", I_SVG_ELEMENT),
+    ("SVGFEMergeNodeElement", "femergenode", I_SVG_ELEMENT),
+    ("SVGFEMorphologyElement", "femorphology", I_SVG_ELEMENT),
+    ("SVGFEOffsetElement", "feoffset", I_SVG_ELEMENT),
+    ("SVGFEPointLightElement", "fepointlight", I_SVG_ELEMENT),
+    (
+        "SVGFESpecularLightingElement",
+        "fespecularlighting",
+        I_SVG_ELEMENT,
+    ),
+    ("SVGFESpotLightElement", "fespotlight", I_SVG_ELEMENT),
+    ("SVGFETileElement", "fetile", I_SVG_ELEMENT),
+    ("SVGFETurbulenceElement", "feturbulence", I_SVG_ELEMENT),
 ];
 
 /// Lista completa de interfaces: base + HTML + SVG, com a mãe de cada uma.
@@ -170,15 +257,8 @@ pub fn all_ifaces() -> &'static [(&'static str, usize)] {
             };
             v.push((name, parent));
         }
-        for (name, _, graphics) in SVG_IFACES {
-            v.push((
-                name,
-                if *graphics {
-                    I_SVG_GRAPHICS
-                } else {
-                    I_SVG_ELEMENT
-                },
-            ));
+        for (name, _, parent) in SVG_IFACES {
+            v.push((name, *parent));
         }
         v
     })
@@ -208,47 +288,98 @@ fn tag_maps() -> &'static TagMaps {
     })
 }
 
-/// O elemento está no espaço de nomes SVG (é `<svg>` ou está dentro de um,
-/// fora de `<foreignObject>`).
-pub fn is_svg(doc: &Document, id: NodeId) -> bool {
-    let mut cur = Some(id);
-    while let Some(c) = cur {
-        match doc.tag(c) {
-            Some("svg") => return true,
-            Some("foreignobject") if c != id => return false,
-            None => return false,
-            _ => {}
-        }
-        cur = doc.parent(c);
-    }
-    false
-}
+/// Tags HTML conhecidas cuja interface é a própria `HTMLElement`.
+const PLAIN: &[&str] = &[
+    "abbr",
+    "acronym",
+    "address",
+    "article",
+    "aside",
+    "b",
+    "basefont",
+    "bdi",
+    "bdo",
+    "big",
+    "center",
+    "cite",
+    "code",
+    "dd",
+    "dfn",
+    "dt",
+    "em",
+    "figcaption",
+    "figure",
+    "footer",
+    "header",
+    "hgroup",
+    "i",
+    "kbd",
+    "main",
+    "mark",
+    "nav",
+    "nobr",
+    "noembed",
+    "noframes",
+    "noscript",
+    "plaintext",
+    "rb",
+    "rp",
+    "rt",
+    "rtc",
+    "ruby",
+    "s",
+    "samp",
+    "search",
+    "section",
+    "small",
+    "strike",
+    "strong",
+    "sub",
+    "summary",
+    "sup",
+    "tt",
+    "u",
+    "var",
+    "wbr",
+];
 
 /// Índice da interface de um nó.
-pub fn iface_of(doc: &Document, id: NodeId) -> usize {
+fn iface_of(s: &State, id: NodeId) -> usize {
+    let doc = &s.doc;
     match doc.data(id) {
         NodeData::Document => {
-            if id == NodeId::ROOT {
+            if let Some(i) = s.nodes.docs.get(&id) {
+                if i.html {
+                    I_HTML_DOCUMENT
+                } else {
+                    I_XML_DOCUMENT
+                }
+            } else if id == NodeId::ROOT {
                 I_HTML_DOCUMENT
+            } else if doc.shadow_host(id).is_some() {
+                I_SHADOW_ROOT
             } else {
                 I_FRAGMENT
             }
         }
         NodeData::Doctype(_) => I_DOCTYPE,
+        NodeData::Text(_) if doc.special(id) == Some(Special::CData) => I_CDATA,
         NodeData::Text(_) => I_TEXT,
+        NodeData::Comment(_) if doc.special(id) == Some(Special::Pi) => I_PI,
         NodeData::Comment(_) => I_COMMENT,
         NodeData::Element(e) => {
             let maps = tag_maps();
-            // Tags só de SVG valem mesmo antes de entrar num `<svg>` (o
-            // React cria os filhos com `createElementNS` e só depois anexa).
-            let svg_only = maps.svg.contains_key(&*e.tag) && &*e.tag != "title";
-            if svg_only || is_svg(doc, id) {
-                if &*e.tag == "svg" {
-                    return I_SVG_SVG;
-                }
-                return maps.svg.get(&*e.tag).copied().unwrap_or(I_SVG_GRAPHICS);
+            match e.ns {
+                Ns::Html => match maps.html.get(&*e.tag) {
+                    Some(i) => *i,
+                    None if e.tag.contains('-') || PLAIN.contains(&&*e.tag) => I_HTML_ELEMENT,
+                    None => I_UNKNOWN,
+                },
+                Ns::Svg if &*e.tag == "svg" => I_SVG_SVG,
+                Ns::Svg => maps.svg.get(&*e.tag).copied().unwrap_or(I_SVG_ELEMENT),
+                Ns::MathMl => I_MATHML,
+                _ => I_ELEMENT,
             }
-            maps.html.get(&*e.tag).copied().unwrap_or(I_HTML_ELEMENT)
         }
     }
 }
@@ -257,7 +388,9 @@ pub fn iface_of(doc: &Document, id: NodeId) -> usize {
 #[inline]
 pub fn node_of(rt: &Runtime, v: Value) -> Option<NodeId> {
     match rt.host_data(v) {
-        Some((TAG_NODE, id)) => Some(NodeId(id as u32)),
+        Some((TAG_NODE | crate::nodes::TAG_FORM | crate::nodes::TAG_SELECT, id)) => {
+            Some(NodeId(id as u32))
+        }
         _ => None,
     }
 }
@@ -272,11 +405,22 @@ pub fn wrap(rt: &mut Runtime, id: NodeId) -> Value {
     if let Some(v) = with(|s| s.wrapper(rt, id)) {
         return v;
     }
-    let (proto, connected) = with(|s| {
-        let i = iface_of(&s.doc, id);
-        (rt.rooted(s.protos[i]), s.doc.is_connected(id))
+    let (proto, connected, exotic) = with(|s| {
+        let i = iface_of(s, id);
+        let exotic = match s.doc.element(id) {
+            Some(e) if e.ns == rush_dom::Ns::Html => match &*e.tag {
+                "form" => Some(crate::nodes::TAG_FORM),
+                "select" => Some(crate::nodes::TAG_SELECT),
+                _ => None,
+            },
+            _ => None,
+        };
+        (rt.rooted(s.protos[i]), s.doc.is_connected(id), exotic)
     });
-    let obj = rt.new_host_object(TAG_NODE, id.0 as u64, Some(proto));
+    let mut obj = rt.new_host_object(TAG_NODE, id.0 as u64, Some(proto));
+    if let Some(tag) = exotic {
+        obj = rt.new_exotic_object(tag, id.0 as u64, obj);
+    }
     let root = rt.root(obj);
     with(|s| {
         if s.wrappers.len() <= id.index() {
@@ -298,12 +442,7 @@ pub fn wrap_opt(rt: &mut Runtime, id: Option<NodeId>) -> Value {
     }
 }
 
-/// Array JS (com protótipo de `NodeList`) com os objetos dos nós.
+/// `NodeList` parada com os objetos dos nós.
 pub fn node_list(rt: &mut Runtime, ids: &[NodeId]) -> Value {
-    let vals: Vec<Value> = ids.iter().map(|&n| wrap(rt, n)).collect();
-    let arr = rt.new_array(&vals);
-    if let Some(p) = with(|s| s.nodelist_proto.map(|r| rt.rooted(r))) {
-        rush_js::embed::set_prototype(rt, arr, p);
-    }
-    arr
+    crate::nodes::static_list(rt, ids)
 }

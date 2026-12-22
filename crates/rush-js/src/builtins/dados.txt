@@ -1,0 +1,661 @@
+R AC|Ascension Island|Ilha de Ascensão
+R AD|Andorra|Andorra
+R AE|United Arab Emirates|Emirados Árabes Unidos
+R AF|Afghanistan|Afeganistão
+R AG|Antigua & Barbuda|Antígua e Barbuda
+R AI|Anguilla|Anguila
+R AL|Albania|Albânia
+R AM|Armenia|Armênia
+R AO|Angola|Angola
+R AQ|Antarctica|Antártida
+R AR|Argentina|Argentina
+R AS|American Samoa|Samoa Americana
+R AT|Austria|Áustria
+R AU|Australia|Austrália
+R AW|Aruba|Aruba
+R AX|Åland Islands|Ilhas Aland
+R AZ|Azerbaijan|Azerbaijão
+R BA|Bosnia & Herzegovina|Bósnia e Herzegovina
+R BB|Barbados|Barbados
+R BD|Bangladesh|Bangladesh
+R BE|Belgium|Bélgica
+R BF|Burkina Faso|Burquina Faso
+R BG|Bulgaria|Bulgária
+R BH|Bahrain|Barein
+R BI|Burundi|Burundi
+R BJ|Benin|Benin
+R BL|St. Barthélemy|São Bartolomeu
+R BM|Bermuda|Bermudas
+R BN|Brunei|Brunei
+R BO|Bolivia|Bolívia
+R BQ|Bonaire, Sint Eustatius and Saba|Países Baixos Caribenhos
+R BR|Brazil|Brasil
+R BS|Bahamas|Bahamas
+R BT|Bhutan|Butão
+R BV|Bouvet Island|Ilha Bouvet
+R BW|Botswana|Botsuana
+R BY|Belarus|Bielorrússia
+R BZ|Belize|Belize
+R CA|Canada|Canadá
+R CC|Cocos (Keeling) Islands|Ilhas Cocos (Keeling)
+R CD|Congo (DRC)|Congo - Kinshasa
+R CF|Central African Republic|República Centro-Africana
+R CG|Congo|República do Congo
+R CH|Switzerland|Suíça
+R CI|Côte d’Ivoire|Costa do Marfim
+R CK|Cook Islands|Ilhas Cook
+R CL|Chile|Chile
+R CM|Cameroon|Camarões
+R CN|China|China
+R CO|Colombia|Colômbia
+R CP|Clipperton Island|Ilha de Clipperton
+R CQ|Sark|Sark
+R CR|Costa Rica|Costa Rica
+R CU|Cuba|Cuba
+R CV|Cabo Verde|Cabo Verde
+R CW|Curaçao|Curaçao
+R CX|Christmas Island|Ilha Christmas
+R CY|Cyprus|Chipre
+R CZ|Czechia|Tchéquia
+R DE|Germany|Alemanha
+R DJ|Djibouti|Djibuti
+R DK|Denmark|Dinamarca
+R DM|Dominica|Dominica
+R DO|Dominican Republic|República Dominicana
+R DZ|Algeria|Argélia
+R EA|Ceuta and Melilla|undefined
+R EC|Ecuador|Equador
+R EE|Estonia|Estônia
+R EG|Egypt|Egito
+R ER|Eritrea|Eritreia
+R ES|Spain|Espanha
+R ET|Ethiopia|Etiópia
+R EU|European Union|União Europeia
+R EZ|Eurozone|zona do euro
+R FI|Finland|Finlândia
+R FJ|Fiji|Fiji
+R FK|Falkland Islands|Ilhas Malvinas
+R FM|Micronesia|Micronésia
+R FO|Faroe Islands|Ilhas Faroé
+R FR|France|França
+R GA|Gabon|Gabão
+R GB|United Kingdom|Reino Unido
+R GD|Grenada|Granada
+R GE|Georgia|Geórgia
+R GF|French Guiana|Guiana Francesa
+R GG|Guernsey|Guernsey
+R GH|Ghana|Gana
+R GI|Gibraltar|Gibraltar
+R GL|Greenland|Groenlândia
+R GM|Gambia|Gâmbia
+R GN|Guinea|Guiné
+R GP|Guadeloupe|Guadalupe
+R GQ|Equatorial Guinea|Guiné Equatorial
+R GR|Greece|Grécia
+R GS|South Georgia & South Sandwich Islands|Ilhas Geórgia do Sul e Sandwich do Sul
+R GT|Guatemala|Guatemala
+R GU|Guam|Guam
+R GW|Guinea-Bissau|Guiné-Bissau
+R GY|Guyana|Guiana
+R HK|Hong Kong SAR|Hong Kong, RAE da China
+R HM|Heard & McDonald Islands|Ilhas Heard e McDonald
+R HN|Honduras|Honduras
+R HR|Croatia|Croácia
+R HT|Haiti|Haiti
+R HU|Hungary|Hungria
+R ID|Indonesia|Indonésia
+R IE|Ireland|Irlanda
+R IL|Israel|Israel
+R IM|Isle of Man|Ilha de Man
+R IN|India|Índia
+R IO|British Indian Ocean Territory|Território Britânico do Oceano Índico
+R IQ|Iraq|Iraque
+R IR|Iran|Irã
+R IS|Iceland|Islândia
+R IT|Italy|Itália
+R JE|Jersey|Jersey
+R JM|Jamaica|Jamaica
+R JO|Jordan|Jordânia
+R JP|Japan|Japão
+R KE|Kenya|Quênia
+R KG|Kyrgyzstan|Quirguistão
+R KH|Cambodia|Camboja
+R KI|Kiribati|Quiribati
+R KM|Comoros|Comores
+R KN|St. Kitts & Nevis|São Cristóvão e Névis
+R KP|North Korea|Coreia do Norte
+R KR|Korea|Coreia do Sul
+R KW|Kuwait|Kuwait
+R KY|Cayman Islands|Ilhas Cayman
+R KZ|Kazakhstan|Cazaquistão
+R LA|Laos|Laos
+R LB|Lebanon|Líbano
+R LC|St. Lucia|Santa Lúcia
+R LI|Liechtenstein|Liechtenstein
+R LK|Sri Lanka|Sri Lanka
+R LR|Liberia|Libéria
+R LS|Lesotho|Lesoto
+R LT|Lithuania|Lituânia
+R LU|Luxembourg|Luxemburgo
+R LV|Latvia|Letônia
+R LY|Libya|Líbia
+R MA|Morocco|Marrocos
+R MC|Monaco|Mônaco
+R MD|Moldova|Moldávia
+R ME|Montenegro|Montenegro
+R MF|St. Martin|São Martinho
+R MG|Madagascar|Madagascar
+R MH|Marshall Islands|Ilhas Marshall
+R MK|North Macedonia|Macedônia do Norte
+R ML|Mali|Mali
+R MM|Myanmar|Mianmar (Birmânia)
+R MN|Mongolia|Mongólia
+R MO|Macao SAR|RAE de Macau
+R MP|Northern Mariana Islands|Ilhas Marianas do Norte
+R MQ|Martinique|Martinica
+R MR|Mauritania|Mauritânia
+R MS|Montserrat|Montserrat
+R MT|Malta|Malta
+R MU|Mauritius|Maurício
+R MV|Maldives|Maldivas
+R MW|Malawi|Malaui
+R MX|Mexico|México
+R MY|Malaysia|Malásia
+R MZ|Mozambique|Moçambique
+R NA|Namibia|Namíbia
+R NC|New Caledonia|Nova Caledônia
+R NE|Niger|Níger
+R NF|Norfolk Island|Ilha Norfolk
+R NG|Nigeria|Nigéria
+R NI|Nicaragua|Nicarágua
+R NL|Netherlands|Países Baixos
+R NO|Norway|Noruega
+R NP|Nepal|Nepal
+R NR|Nauru|Nauru
+R NU|Niue|Niue
+R NZ|New Zealand|Nova Zelândia
+R OM|Oman|Omã
+R PA|Panama|Panamá
+R PE|Peru|Peru
+R PF|French Polynesia|Polinésia Francesa
+R PG|Papua New Guinea|Papua-Nova Guiné
+R PH|Philippines|Filipinas
+R PK|Pakistan|Paquistão
+R PL|Poland|Polônia
+R PM|St. Pierre & Miquelon|São Pedro e Miquelão
+R PN|Pitcairn Islands|Ilhas Pitcairn
+R PR|Puerto Rico|Porto Rico
+R PS|Palestinian Authority|Territórios palestinos
+R PT|Portugal|Portugal
+R PW|Palau|Palau
+R PY|Paraguay|Paraguai
+R QA|Qatar|Catar
+R QO|Outlying Oceania|Oceania Remota
+R RE|Réunion|Reunião
+R RO|Romania|Romênia
+R RS|Serbia|Sérvia
+R RU|Russia|Rússia
+R RW|Rwanda|Ruanda
+R SA|Saudi Arabia|Arábia Saudita
+R SB|Solomon Islands|Ilhas Salomão
+R SC|Seychelles|Seicheles
+R SD|Sudan|Sudão
+R SE|Sweden|Suécia
+R SG|Singapore|Singapura
+R SH|St Helena, Ascension, Tristan da Cunha|Santa Helena
+R SI|Slovenia|Eslovênia
+R SJ|Svalbard & Jan Mayen|Svalbard e Jan Mayen
+R SK|Slovakia|Eslováquia
+R SL|Sierra Leone|Serra Leoa
+R SM|San Marino|San Marino
+R SN|Senegal|Senegal
+R SO|Somalia|Somália
+R SR|Suriname|Suriname
+R SS|South Sudan|Sudão do Sul
+R ST|São Tomé & Príncipe|São Tomé e Príncipe
+R SV|El Salvador|El Salvador
+R SX|Sint Maarten|Sint Maarten
+R SY|Syria|Síria
+R SZ|Eswatini|Essuatíni
+R TA|Tristan da Cunha|Tristão da Cunha
+R TC|Turks & Caicos Islands|Ilhas Turcas e Caicos
+R TD|Chad|Chade
+R TF|French Southern Territories|Territórios Franceses do Sul
+R TG|Togo|Togo
+R TH|Thailand|Tailândia
+R TJ|Tajikistan|Tadjiquistão
+R TK|Tokelau|Tokelau
+R TL|Timor-Leste|Timor-Leste
+R TM|Turkmenistan|Turcomenistão
+R TN|Tunisia|Tunísia
+R TO|Tonga|Tonga
+R TR|Türkiye|Turquia
+R TT|Trinidad & Tobago|Trinidad e Tobago
+R TV|Tuvalu|Tuvalu
+R TW|Taiwan|Taiwan
+R TZ|Tanzania|Tanzânia
+R UA|Ukraine|Ucrânia
+R UG|Uganda|Uganda
+R UM|U.S. Outlying Islands|Ilhas Menores Distantes dos EUA
+R UN|United Nations|Nações Unidas
+R US|United States|Estados Unidos
+R UY|Uruguay|Uruguai
+R UZ|Uzbekistan|Uzbequistão
+R VA|Vatican City|Cidade do Vaticano
+R VC|St. Vincent & Grenadines|São Vicente e Granadinas
+R VE|Venezuela|Venezuela
+R VG|British Virgin Islands|Ilhas Virgens Britânicas
+R VI|U.S. Virgin Islands|Ilhas Virgens Americanas
+R VN|Vietnam|Vietnã
+R VU|Vanuatu|Vanuatu
+R WF|Wallis & Futuna|Wallis e Futuna
+R WS|Samoa|Samoa
+R XA|Pseudo-Accents|Pseudossotaques
+R XB|Pseudo-Bidi|Pseudobidirecional
+R XK|Kosovo|Kosovo
+R YE|Yemen|Iêmen
+R YT|Mayotte|Mayotte
+R ZA|South Africa|África do Sul
+R ZM|Zambia|Zâmbia
+R ZW|Zimbabwe|Zimbábue
+R ZZ|Unknown Region|Região desconhecida
+R 001|undefined|undefined
+R 419|Latin America|América Latina
+R 150|undefined|undefined
+R 019|undefined|undefined
+R 002|undefined|undefined
+R 142|undefined|undefined
+R 009|undefined|undefined
+L af|Afrikaans|africâner
+L ak|Akan|akan
+L am|Amharic|amárico
+L an|Aragonese|aragonês
+L ar|Arabic|árabe
+L as|Assamese|assamês
+L ay|Aymara|aimará
+L az|Azerbaijani|azerbaijano
+L be|Belarusian|bielorrusso
+L bg|Bulgarian|búlgaro
+L bh|Bhojpuri|bhojpuri
+L bm|Bamanankan|bambara
+L bn|Bangla|bengali
+L br|Breton|bretão
+L bs|Bosnian|bósnio
+L ca|Catalan|catalão
+L co|Corsican|corso
+L cs|Czech|tcheco
+L cy|Welsh|galês
+L da|Danish|dinamarquês
+L de|German|alemão
+L dv|Divehi|divehi
+L ee|Ewe|ewe
+L el|Greek|grego
+L en|English|inglês
+L eo|Esperanto|esperanto
+L es|Spanish|espanhol
+L et|Estonian|estoniano
+L eu|Basque|basco
+L fa|Persian|persa
+L fi|Finnish|finlandês
+L fo|Faroese|feroês
+L fr|French|francês
+L fy|Western Frisian|frísio ocidental
+L ga|Irish|irlandês
+L gd|Scottish Gaelic|gaélico escocês
+L gl|Galician|galego
+L gn|Guarani|guarani
+L gu|Gujarati|guzerate
+L ha|Hausa|hauçá
+L he|Hebrew|hebraico
+L hi|Hindi|hindi
+L hr|Croatian|croata
+L ht|Haitian Creole|haitiano
+L hu|Hungarian|húngaro
+L hy|Armenian|armênio
+L ia|Interlingua|interlíngua
+L id|Indonesian|indonésio
+L ig|Igbo|igbo
+L in|Indonesian|indonésio
+L is|Icelandic|islandês
+L it|Italian|italiano
+L iu|Inuktitut|inuktitut
+L iw|Hebrew|hebraico
+L ja|Japanese|japonês
+L ji|Yiddish|iídiche
+L jv|Javanese|javanês
+L jw|Javanese|javanês
+L ka|Georgian|georgiano
+L kk|Kazakh|cazaque
+L km|Khmer|khmer
+L kn|Kannada|canarim
+L ko|Korean|coreano
+L ku|Kurdish|curdo
+L ky|Kyrgyz|quirguiz
+L la|Latin|latim
+L lb|Luxembourgish|luxemburguês
+L lg|Ganda|luganda
+L ln|Lingala|lingala
+L lo|Lao|laosiano
+L lt|Lithuanian|lituano
+L lv|Latvian|letão
+L mg|Malagasy|malgaxe
+L mi|Māori|maori
+L mk|Macedonian|macedônio
+L ml|Malayalam|malaiala
+L mn|Mongolian|mongol
+L mo|Romanian|romeno
+L mr|Marathi|marati
+L ms|Malay|malaio
+L mt|Maltese|maltês
+L my|Burmese|birmanês
+L nb|Norwegian Bokmål|bokmål norueguês
+L ne|Nepali|nepalês
+L nl|Dutch|holandês
+L nn|Norwegian Nynorsk|nynorsk norueguês
+L no|Norwegian|norueguês
+L ny|Nyanja|nianja
+L oc|Occitan|occitânico
+L om|Oromo|oromo
+L or|Odia|oriá
+L pa|Punjabi|panjabi
+L pl|Polish|polonês
+L ps|Pashto|pashto
+L pt|Portuguese|português
+L qu|Quechua|quíchua
+L rm|Romansh|romanche
+L ro|Romanian|romeno
+L ru|Russian|russo
+L rw|Kinyarwanda|quiniaruanda
+L sa|Sanskrit|sânscrito
+L sd|Sindhi|sindi
+L sh|Serbian (Latin)|sérvio (latim)
+L si|Sinhala|cingalês
+L sk|Slovak|eslovaco
+L sl|Slovenian|esloveno
+L sm|Samoan|samoano
+L sn|Shona|xona
+L so|Somali|somali
+L sq|Albanian|albanês
+L sr|Serbian|sérvio
+L st|Sesotho|soto do sul
+L su|Sundanese|sundanês
+L sv|Swedish|sueco
+L sw|Kiswahili|suaíli
+L ta|Tamil|tâmil
+L te|Telugu|télugo
+L tg|Tajik|tadjique
+L th|Thai|tailandês
+L ti|Tigrinya|tigrínia
+L tk|Turkmen|turcomeno
+L tl|Filipino|filipino
+L tn|Setswana|tswana
+L to|Tongan|tonganês
+L tr|Turkish|turco
+L ts|Xitsonga|tsonga
+L tt|Tatar|tártaro
+L tw|Akan|akan
+L ug|Uyghur|uigur
+L uk|Ukrainian|ucraniano
+L ur|Urdu|urdu
+L uz|Uzbek|uzbeque
+L vi|Vietnamese|vietnamita
+L wa|Walloon|valão
+L wo|Wolof|uolofe
+L xh|isiXhosa|xhosa
+L yi|Yiddish|iídiche
+L yo|Yoruba|iorubá
+L zh|Chinese|chinês
+L zu|isiZulu|zulu
+L fil|Filipino|filipino
+L haw|Hawaiian|havaiano
+L ckb|Central Kurdish|curdo central
+L yue|Cantonese|cantonês
+L hmn|Hmong|hmong
+L ceb|Cebuano|cebuano
+L kok|Konkani|concani
+L mai|Maithili|maithili
+L ast|Asturian|asturiano
+L zh-Hans|Chinese (Simplified)|chinês (simplificado)
+L zh-Hant|Chinese (Traditional)|chinês (tradicional)
+L pt-BR|Portuguese (Brazil)|português (Brasil)
+L pt-PT|Portuguese (Portugal)|português (Portugal)
+L en-US|English (United States)|inglês (Estados Unidos)
+L en-GB|English (United Kingdom)|inglês (Reino Unido)
+L en-AU|English (Australia)|inglês (Austrália)
+L en-CA|English (Canada)|inglês (Canadá)
+L es-ES|Spanish (Spain)|espanhol (Espanha)
+L es-MX|Spanish (Mexico)|espanhol (México)
+L es-419|Spanish (Latin America)|espanhol (América Latina)
+L fr-CA|French (Canada)|francês (Canadá)
+L fr-CH|French (Switzerland)|francês (Suíça)
+L de-AT|German (Austria)|alemão (Áustria)
+L de-CH|German (Switzerland)|alemão (Suíça)
+L nl-BE|Dutch (Belgium)|holandês (Bélgica)
+L sr-Latn|Serbian (Latin)|sérvio (latim)
+C AED|United Arab Emirates Dirham|Dirham dos Emirados Árabes Unidos
+C AFN|Afghan Afghani|Afegane afegão
+C ALL|Albanian Lek|Lek albanês
+C AMD|Armenian Dram|Dram armênio
+C ANG|Netherlands Antillean Guilder|Florim das Antilhas Holandesas
+C AOA|Angolan Kwanza|Kwanza angolano
+C ARS|Argentine Peso|Peso argentino
+C AUD|Australian Dollar|Dólar australiano
+C AWG|Aruban Florin|Florim arubano
+C AZN|Azerbaijani Manat|Manat azeri
+C BAM|Bosnia-Herzegovina Convertible Mark|Marco conversível da Bósnia e Herzegovina
+C BBD|Barbadian Dollar|Dólar barbadense
+C BDT|Bangladeshi Taka|Taka bengali
+C BGN|Bulgarian Lev|Lev búlgaro
+C BHD|Bahraini Dinar|Dinar bareinita
+C BIF|Burundian Franc|Franco burundiano
+C BMD|Bermudan Dollar|Dólar bermudense
+C BND|Brunei Dollar|Dólar bruneano
+C BOB|Bolivian Boliviano|Boliviano da Bolívia
+C BRL|Brazilian Real|Real brasileiro
+C BSD|Bahamian Dollar|Dólar bahamense
+C BTN|Bhutanese Ngultrum|Ngultrum butanês
+C BWP|Botswanan Pula|Pula botsuanesa
+C BYN|Belarusian Ruble|Rublo bielorrusso
+C BZD|Belize Dollar|Dólar belizenho
+C CAD|Canadian Dollar|Dólar canadense
+C CDF|Congolese Franc|Franco congolês
+C CHF|Swiss Franc|Franco suíço
+C CLP|Chilean Peso|Peso chileno
+C CNY|Chinese Yuan|Yuan chinês
+C COP|Colombian Peso|Peso colombiano
+C CRC|Costa Rican Colón|Colón costarriquenho
+C CUC|Cuban Convertible Peso|Peso cubano conversível
+C CUP|Cuban Peso|Peso cubano
+C CVE|Cape Verdean Escudo|Escudo cabo-verdiano
+C CZK|Czech Koruna|Coroa tcheca
+C DJF|Djiboutian Franc|Franco djiboutiano
+C DKK|Danish Krone|Coroa dinamarquesa
+C DOP|Dominican Peso|Peso dominicano
+C DZD|Algerian Dinar|Dinar argelino
+C EGP|Egyptian Pound|Libra egípcia
+C ERN|Eritrean Nakfa|Nakfa da Eritreia
+C ETB|Ethiopian Birr|Birr etíope
+C EUR|Euro|Euro
+C FJD|Fijian Dollar|Dólar fijiano
+C FKP|Falkland Islands Pound|Libra malvinense
+C GBP|British Pound|Libra esterlina
+C GEL|Georgian Lari|Lari georgiano
+C GHS|Ghanaian Cedi|Cedi ganês
+C GIP|Gibraltar Pound|Libra de Gibraltar
+C GMD|Gambian Dalasi|Dalasi gambiano
+C GNF|Guinean Franc|Franco guineano
+C GTQ|Guatemalan Quetzal|Quetzal guatemalteco
+C GYD|Guyanaese Dollar|Dólar guianense
+C HKD|Hong Kong Dollar|Dólar de Hong Kong
+C HNL|Honduran Lempira|Lempira hondurenha
+C HRK|Croatian Kuna|Kuna croata
+C HTG|Haitian Gourde|Gourde haitiano
+C HUF|Hungarian Forint|Florim húngaro
+C IDR|Indonesian Rupiah|Rupia indonésia
+C ILS|Israeli New Shekel|Novo shekel israelense
+C INR|Indian Rupee|Rupia indiana
+C IQD|Iraqi Dinar|Dinar iraquiano
+C IRR|Iranian Rial|Rial iraniano
+C ISK|Icelandic Króna|Coroa islandesa
+C JMD|Jamaican Dollar|Dólar jamaicano
+C JOD|Jordanian Dinar|Dinar jordaniano
+C JPY|Japanese Yen|Iene japonês
+C KES|Kenyan Shilling|Xelim queniano
+C KGS|Kyrgyz Som|Som quirguiz
+C KHR|Cambodian Riel|Riel cambojano
+C KMF|Comorian Franc|Franco comoriano
+C KPW|North Korean Won|Won norte-coreano
+C KRW|South Korean Won|Won sul-coreano
+C KWD|Kuwaiti Dinar|Dinar kuwaitiano
+C KYD|Cayman Islands Dollar|Dólar das Ilhas Cayman
+C KZT|Kazakhstani Tenge|Tenge cazaque
+C LAK|Laotian Kip|Kip laosiano
+C LBP|Lebanese Pound|Libra libanesa
+C LKR|Sri Lankan Rupee|Rupia cingalesa
+C LRD|Liberian Dollar|Dólar liberiano
+C LSL|Lesotho Loti|Loti lesotiano
+C LYD|Libyan Dinar|Dinar líbio
+C MAD|Moroccan Dirham|Dirham marroquino
+C MDL|Moldovan Leu|Leu moldávio
+C MGA|Malagasy Ariary|Ariary malgaxe
+C MKD|Macedonian Denar|Dinar macedônio
+C MMK|Myanmar Kyat|Quiate mianmarense
+C MNT|Mongolian Tugrik|Tugrik mongol
+C MOP|Macanese Pataca|Pataca macaense
+C MRU|Mauritanian Ouguiya|Ouguiya mauritana
+C MUR|Mauritian Rupee|Rupia mauriciana
+C MVR|Maldivian Rufiyaa|Rupia maldivana
+C MWK|Malawian Kwacha|Kwacha malauiana
+C MXN|Mexican Peso|Peso mexicano
+C MYR|Malaysian Ringgit|Ringgit malaio
+C MZN|Mozambican Metical|Metical moçambicano
+C NAD|Namibian Dollar|Dólar namibiano
+C NGN|Nigerian Naira|Naira nigeriana
+C NIO|Nicaraguan Córdoba|Córdoba nicaraguense
+C NOK|Norwegian Krone|Coroa norueguesa
+C NPR|Nepalese Rupee|Rupia nepalesa
+C NZD|New Zealand Dollar|Dólar neozelandês
+C OMR|Omani Rial|Rial omanense
+C PAB|Panamanian Balboa|Balboa panamenho
+C PEN|Peruvian Sol|Novo sol peruano
+C PGK|Papua New Guinean Kina|Kina papuásia
+C PHP|Philippine Peso|Peso filipino
+C PKR|Pakistani Rupee|Rupia paquistanesa
+C PLN|Polish Zloty|Zloty polonês
+C PYG|Paraguayan Guarani|Guarani paraguaio
+C QAR|Qatari Riyal|Rial catariano
+C RON|Romanian Leu|Leu romeno
+C RSD|Serbian Dinar|Dinar sérvio
+C RUB|Russian Ruble|Rublo russo
+C RWF|Rwandan Franc|Franco ruandês
+C SAR|Saudi Riyal|Riyal saudita
+C SBD|Solomon Islands Dollar|Dólar das Ilhas Salomão
+C SCR|Seychellois Rupee|Rupia seichelense
+C SDG|Sudanese Pound|Libra sudanesa
+C SEK|Swedish Krona|Coroa sueca
+C SGD|Singapore Dollar|Dólar singapuriano
+C SHP|St. Helena Pound|Libra de Santa Helena
+C SLL|Sierra Leonean Leone (1964—2022)|Leone de Serra Leoa (1964—2022)
+C SOS|Somali Shilling|Xelim somali
+C SRD|Surinamese Dollar|Dólar surinamês
+C SSP|South Sudanese Pound|Libra sul-sudanesa
+C STN|São Tomé & Príncipe Dobra|Dobra de São Tomé e Príncipe
+C SVC|Salvadoran Colón|Colom salvadorenho
+C SYP|Syrian Pound|Libra síria
+C SZL|Swazi Lilangeni|Lilangeni suazi
+C THB|Thai Baht|Baht tailandês
+C TJS|Tajikistani Somoni|Somoni tadjique
+C TMT|Turkmenistani Manat|Manat turcomeno
+C TND|Tunisian Dinar|Dinar tunisiano
+C TOP|Tongan Paʻanga|Paʻanga tonganesa
+C TRY|Turkish Lira|Lira turca
+C TTD|Trinidad & Tobago Dollar|Dólar de Trinidad e Tobago
+C TWD|New Taiwan Dollar|Novo dólar taiwanês
+C TZS|Tanzanian Shilling|Xelim tanzaniano
+C UAH|Ukrainian Hryvnia|Hryvnia ucraniano
+C UGX|Ugandan Shilling|Xelim ugandense
+C USD|US Dollar|Dólar americano
+C UYU|Uruguayan Peso|Peso uruguaio
+C UZS|Uzbekistani Som|Som uzbeque
+C VES|Venezuelan Bolívar|Bolívar venezuelano
+C VND|Vietnamese Dong|Dong vietnamita
+C VUV|Vanuatu Vatu|Vatu de Vanuatu
+C WST|Samoan Tala|Tala samoano
+C XAF|Central African CFA Franc|Franco CFA de BEAC
+C XCD|East Caribbean Dollar|Dólar do Caribe Oriental
+C XDR|Special Drawing Rights|Direitos Especiais de Giro
+C XOF|West African CFA Franc|Franco CFA de BCEAO
+C XPF|CFP Franc|Franco CFP
+C XSU|Sucre|undefined
+C YER|Yemeni Rial|Rial iemenita
+C ZAR|South African Rand|Rand sul-africano
+C ZMW|Zambian Kwacha|Kwacha zambiano
+C ZWL|Zimbabwean Dollar (2009–2024)|Dólar do Zimbábue (2009)
+S Latn|Latin|latim
+S Cyrl|Cyrillic|cirílico
+S Arab|Arabic|árabe
+S Hebr|Hebrew|hebraico
+S Grek|Greek|grego
+S Hans|Simplified|simplificado
+S Hant|Traditional|tradicional
+S Jpan|Japanese|japonês
+S Kore|Korean|coreano
+S Deva|Devanagari|devanágari
+S Beng|Bangla|bengali
+S Taml|Tamil|tâmil
+S Telu|Telugu|télugo
+S Knda|Kannada|kannada
+S Mlym|Malayalam|malaiala
+S Gujr|Gujarati|guzerate
+S Guru|Gurmukhi|gurmuqui
+S Orya|Odia|oriá
+S Sinh|Sinhala|cingalês
+S Thai|Thai|tailandês
+S Laoo|Lao|lao
+S Khmr|Khmer|khmer
+S Mymr|Myanmar|birmanês
+S Ethi|Ethiopic|etiópico
+S Geor|Georgian|georgiano
+S Armn|Armenian|armênio
+S Tibt|Tibetan|tibetano
+S Mong|Mongolian|mongol
+S Thaa|Thaana|thaana
+S Hang|Hangul|hangul
+S Hira|Hiragana|hiragana
+S Kana|Katakana|katakana
+S Cher|Cherokee|cherokee
+S Cans|Unified Canadian Aboriginal Syllabics|escrita silábica unificada dos aborígenes canadenses
+M af:Latn-ZA ak:Latn-GH am:Ethi-ET an:Latn-ES ar:Arab-EG as:Beng-IN ay:Latn-BO az:Latn-AZ be:Cyrl-BY bg:Cyrl-BG bh:Deva-IN bm:Latn-ML bn:Beng-BD br:Latn-FR bs:Latn-BA ca:Latn-ES co:Latn-FR cs:Latn-CZ cy:Latn-GB da:Latn-DK de:Latn-DE dv:Thaa-MV ee:Latn-GH el:Grek-GR en:Latn-US eo:Latn-001 es:Latn-ES et:Latn-EE eu:Latn-ES fa:Arab-IR fi:Latn-FI fo:Latn-FO fr:Latn-FR fy:Latn-NL ga:Latn-IE gd:Latn-GB gl:Latn-ES gn:Latn-PY gu:Gujr-IN ha:Latn-NG he:Hebr-IL hi:Deva-IN hr:Latn-HR ht:Latn-HT hu:Latn-HU hy:Armn-AM ia:Latn-001 id:Latn-ID ig:Latn-NG in:Latn-ID is:Latn-IS it:Latn-IT iu:Cans-CA iw:Hebr-IL ja:Jpan-JP ji:Hebr-UA jv:Latn-ID jw:Latn-ID ka:Geor-GE kk:Cyrl-KZ km:Khmr-KH kn:Knda-IN ko:Kore-KR ku:Latn-TR ky:Cyrl-KG la:Latn-VA lb:Latn-LU lg:Latn-UG ln:Latn-CD lo:Laoo-LA lt:Latn-LT lv:Latn-LV mg:Latn-MG mi:Latn-NZ mk:Cyrl-MK ml:Mlym-IN mn:Cyrl-MN mo:Latn-RO mr:Deva-IN ms:Latn-MY mt:Latn-MT my:Mymr-MM nb:Latn-NO ne:Deva-NP nl:Latn-NL nn:Latn-NO no:Latn-NO ny:Latn-MW oc:Latn-FR om:Latn-ET or:Orya-IN pa:Guru-IN pl:Latn-PL ps:Arab-AF pt:Latn-BR qu:Latn-PE rm:Latn-CH ro:Latn-RO ru:Cyrl-RU rw:Latn-RW sa:Deva-IN sd:Arab-PK sh:Latn-RS si:Sinh-LK sk:Latn-SK sl:Latn-SI sm:Latn-WS sn:Latn-ZW so:Latn-SO sq:Latn-AL sr:Cyrl-RS st:Latn-ZA su:Latn-ID sv:Latn-SE sw:Latn-TZ ta:Taml-IN te:Telu-IN tg:Cyrl-TJ th:Thai-TH ti:Ethi-ET tk:Latn-TM tl:Latn-PH tn:Latn-ZA to:Latn-TO tr:Latn-TR ts:Latn-ZA tt:Cyrl-RU tw:Latn-GH ug:Arab-CN uk:Cyrl-UA ur:Arab-PK uz:Latn-UZ vi:Latn-VN wa:Latn-BE wo:Latn-SN xh:Latn-ZA yi:Hebr-UA yo:Latn-NG zh:Hans-CN zu:Latn-ZA fil:Latn-PH haw:Latn-US ckb:Arab-IQ yue:Hant-HK gsw:Latn-CH hmn:Latn-CN ceb:Latn-PH kok:Deva-IN mai:Deva-IN sah:Cyrl-RU ast:Latn-ES tzm:Latn-MA und:Latn-US zh-TW:zh-Hant-TW zh-HK:zh-Hant-HK zh-MO:zh-Hant-MO zh-Hant:zh-Hant-TW sr-ME:sr-Latn-ME sr-RO:sr-Latn-RO az-IR:az-Arab-IR uz-AF:uz-Arab-AF pa-PK:pa-Arab-PK pa-Arab:pa-Arab-PK kk-CN:kk-Arab-CN ky-CN:ky-Arab-CN mn-CN:mn-Mong-CN ug-KZ:ug-Cyrl-KZ ks-Deva:ks-Deva-IN sd-Deva:sd-Deva-IN ku-IQ:ku-Arab-IQ ha-SD:ha-Arab-SD und-AC:en-Latn-AC und-AD:ca-Latn-AD und-AE:ar-Arab-AE und-AF:fa-Arab-AF und-AG:en-Latn-AG und-AI:en-Latn-AI und-AL:sq-Latn-AL und-AM:hy-Armn-AM und-AO:pt-Latn-AO und-AQ:en-Latn-AQ und-AR:es-Latn-AR und-AS:sm-Latn-AS und-AT:de-Latn-AT und-AU:en-Latn-AU und-AW:nl-Latn-AW und-AX:sv-Latn-AX und-AZ:az-Latn-AZ und-BA:bs-Latn-BA und-BB:en-Latn-BB und-BD:bn-Beng-BD und-BE:nl-Latn-BE und-BF:fr-Latn-BF und-BG:bg-Cyrl-BG und-BH:ar-Arab-BH und-BI:rn-Latn-BI und-BJ:fr-Latn-BJ und-BL:fr-Latn-BL und-BM:en-Latn-BM und-BN:ms-Latn-BN und-BO:es-Latn-BO und-BQ:pap-Latn-BQ und-BR:pt-Latn-BR und-BS:en-Latn-BS und-BT:dz-Tibt-BT und-BV:no-Latn-BV und-BW:en-Latn-BW und-BY:ru-Cyrl-BY und-BZ:en-Latn-BZ und-CA:en-Latn-CA und-CC:ms-Arab-CC und-CD:fr-Latn-CD und-CF:sg-Latn-CF und-CG:fr-Latn-CG und-CH:de-Latn-CH und-CI:fr-Latn-CI und-CK:en-Latn-CK und-CL:es-Latn-CL und-CM:fr-Latn-CM und-CN:zh-Hans-CN und-CO:es-Latn-CO und-CP:en-Latn-CP und-CQ:en-Latn-CQ und-CR:es-Latn-CR und-CU:es-Latn-CU und-CV:pt-Latn-CV und-CW:pap-Latn-CW und-CX:en-Latn-CX und-CY:el-Grek-CY und-CZ:cs-Latn-CZ und-DE:de-Latn-DE und-DJ:fr-Latn-DJ und-DK:da-Latn-DK und-DM:en-Latn-DM und-DO:es-Latn-DO und-DZ:ar-Arab-DZ und-EA:es-Latn-EA und-EC:es-Latn-EC und-EE:et-Latn-EE und-EG:ar-Arab-EG und-ER:ti-Ethi-ER und-ES:es-Latn-ES und-ET:am-Ethi-ET und-EU:en-Latn-EU und-EZ:en-Latn-EZ und-FI:fi-Latn-FI und-FJ:en-Latn-FJ und-FK:en-Latn-FK und-FM:en-Latn-FM und-FO:fo-Latn-FO und-FR:fr-Latn-FR und-GA:fr-Latn-GA und-GB:en-Latn-GB und-GD:en-Latn-GD und-GE:ka-Geor-GE und-GF:fr-Latn-GF und-GG:en-Latn-GG und-GH:ak-Latn-GH und-GI:en-Latn-GI und-GL:kl-Latn-GL und-GM:en-Latn-GM und-GN:fr-Latn-GN und-GP:fr-Latn-GP und-GQ:es-Latn-GQ und-GR:el-Grek-GR und-GS:en-Latn-GS und-GT:es-Latn-GT und-GU:en-Latn-GU und-GW:pt-Latn-GW und-GY:en-Latn-GY und-HK:zh-Hant-HK und-HM:en-Latn-HM und-HN:es-Latn-HN und-HR:hr-Latn-HR und-HT:ht-Latn-HT und-HU:hu-Latn-HU und-ID:id-Latn-ID und-IE:en-Latn-IE und-IL:he-Hebr-IL und-IM:en-Latn-IM und-IN:hi-Deva-IN und-IO:en-Latn-IO und-IQ:ar-Arab-IQ und-IR:fa-Arab-IR und-IS:is-Latn-IS und-IT:it-Latn-IT und-JE:en-Latn-JE und-JM:en-Latn-JM und-JO:ar-Arab-JO und-JP:ja-Jpan-JP und-KE:sw-Latn-KE und-KG:ky-Cyrl-KG und-KH:km-Khmr-KH und-KI:en-Latn-KI und-KM:ar-Arab-KM und-KN:en-Latn-KN und-KP:ko-Kore-KP und-KR:ko-Kore-KR und-KW:ar-Arab-KW und-KY:en-Latn-KY und-KZ:ru-Cyrl-KZ und-LA:lo-Laoo-LA und-LB:ar-Arab-LB und-LC:en-Latn-LC und-LI:de-Latn-LI und-LK:si-Sinh-LK und-LR:en-Latn-LR und-LS:st-Latn-LS und-LT:lt-Latn-LT und-LU:fr-Latn-LU und-LV:lv-Latn-LV und-LY:ar-Arab-LY und-MA:ar-Arab-MA und-MC:fr-Latn-MC und-MD:ro-Latn-MD und-ME:sr-Latn-ME und-MF:fr-Latn-MF und-MG:mg-Latn-MG und-MH:en-Latn-MH und-MK:mk-Cyrl-MK und-ML:bm-Latn-ML und-MM:my-Mymr-MM und-MN:mn-Cyrl-MN und-MO:zh-Hant-MO und-MP:en-Latn-MP und-MQ:fr-Latn-MQ und-MR:ar-Arab-MR und-MS:en-Latn-MS und-MT:mt-Latn-MT und-MU:fr-Latn-MU und-MV:dv-Thaa-MV und-MW:en-Latn-MW und-MX:es-Latn-MX und-MY:ms-Latn-MY und-MZ:pt-Latn-MZ und-NA:af-Latn-NA und-NC:fr-Latn-NC und-NE:ha-Latn-NE und-NF:en-Latn-NF und-NG:en-Latn-NG und-NI:es-Latn-NI und-NL:nl-Latn-NL und-NO:nb-Latn-NO und-NP:ne-Deva-NP und-NR:en-Latn-NR und-NU:en-Latn-NU und-NZ:en-Latn-NZ und-OM:ar-Arab-OM und-PA:es-Latn-PA und-PE:es-Latn-PE und-PF:fr-Latn-PF und-PG:tpi-Latn-PG und-PH:fil-Latn-PH und-PK:ur-Arab-PK und-PL:pl-Latn-PL und-PM:fr-Latn-PM und-PN:en-Latn-PN und-PR:es-Latn-PR und-PS:ar-Arab-PS und-PT:pt-Latn-PT und-PW:pau-Latn-PW und-PY:gn-Latn-PY und-QA:ar-Arab-QA und-QO:en-Latn-QO und-RE:fr-Latn-RE und-RO:ro-Latn-RO und-RS:sr-Cyrl-RS und-RU:ru-Cyrl-RU und-RW:rw-Latn-RW und-SA:ar-Arab-SA und-SB:en-Latn-SB und-SC:fr-Latn-SC und-SD:ar-Arab-SD und-SE:sv-Latn-SE und-SG:en-Latn-SG und-SH:en-Latn-SH und-SI:sl-Latn-SI und-SJ:nb-Latn-SJ und-SK:sk-Latn-SK und-SL:en-Latn-SL und-SM:it-Latn-SM und-SN:wo-Latn-SN und-SO:so-Latn-SO und-SR:nl-Latn-SR und-SS:ar-Arab-SS und-ST:pt-Latn-ST und-SV:es-Latn-SV und-SX:en-Latn-SX und-SY:ar-Arab-SY und-SZ:en-Latn-SZ und-TA:en-Latn-TA und-TC:en-Latn-TC und-TD:ar-Arab-TD und-TF:fr-Latn-TF und-TG:fr-Latn-TG und-TH:th-Thai-TH und-TJ:tg-Cyrl-TJ und-TK:tkl-Latn-TK und-TL:pt-Latn-TL und-TM:tk-Latn-TM und-TN:ar-Arab-TN und-TO:to-Latn-TO und-TR:tr-Latn-TR und-TT:en-Latn-TT und-TV:tvl-Latn-TV und-TW:zh-Hant-TW und-TZ:sw-Latn-TZ und-UA:uk-Cyrl-UA und-UG:sw-Latn-UG und-UM:en-Latn-UM und-UN:en-Latn-UN und-US:en-Latn-US und-UY:es-Latn-UY und-UZ:uz-Latn-UZ und-VA:it-Latn-VA und-VC:en-Latn-VC und-VE:es-Latn-VE und-VG:en-Latn-VG und-VI:en-Latn-VI und-VN:vi-Latn-VN und-VU:bi-Latn-VU und-WF:fr-Latn-WF und-WS:sm-Latn-WS und-XA:en-Latn-XA und-XB:en-Latn-XB und-XK:sq-Latn-XK und-YE:ar-Arab-YE und-YT:fr-Latn-YT und-ZA:en-Latn-ZA und-ZM:en-Latn-ZM und-ZW:sn-Latn-ZW und-ZZ:en-Latn-US
+W 1/67 AC AD AE AI AL AM AO AQ AR AT AU AW AX AZ BA BB BE BF BG BI BJ BL BM BN BO BQ BV BY CC CD CF CG CH CI CK CL CM CN CP CQ CR CU CV CW CX CY CZ DE DK EA EC EE ER ES EU EZ FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GW GY HM HR HT HU IE IM IO IT JE KG KI KM KN KP KY KZ LB LC LI LK LR LS LT LU LV MA MC MD ME MF MG MK ML MN MP MQ MR MS MU MW MY NA NC NE NF NG NL NO NR NU NZ PF PG PL PM PN PS PW QO RE RO RS RU RW SB SC SE SH SI SJ SK SL SM SN SO SR SS ST SX SZ TA TC TD TF TG TJ TK TL TM TN TO TR TV TZ UA UN UY UZ VA VC VG VN VU WF XA XB XK YT ZM ZZ
+W 6/45 AF
+W 7/67 AG AS BD BR BS BT BW BZ CA CO DM DO ET GT GU HK HN ID IS JM JP KE KH KR LA MH MM MO MT MX MZ NI NP PA PE PH PK PR PT PY SG SV TH TT TW UM US VE VI WS ZA ZW
+W 6/56 BH DZ EG IQ JO KW LY OM QA SD SY
+W 6/67 DJ
+W 7/56 IL SA YE
+W 7/7 IN
+W 6/5 IR
+W 5/67 MV
+W 1/7 UG
+H h23 AC AD AF AI AM AO AQ AT AW AX AZ BA BE BF BG BI BJ BL BQ BR BV BW BY BZ CC CD CF CG CH CI CK CM CN CP CQ CV CW CX CZ DE DK EA EE ES EU EZ FI FK FO FR GA GB GE GF GG GI GL GN GP GQ GS GW HM HR HT HU ID IE IL IM IO IR IS IT JE JP KE KG KM KZ LA LI LK LT LU LV MA MC MD ME MF MG MK ML MM MN MQ MS MT MU MV MZ NC NE NF NG NL NO NP NR NU PF PL PM PN PT QO RE RO RS RU RW SC SE SH SI SJ SK SM SN SR ST SX TA TF TG TH TJ TK TL TM TR TV TZ UA UG UN UZ VA VN WF XA XB XK YT ZA ZW
+H h12 AE AG AL AR AS AU BB BD BH BM BN BO BS BT CA CL CO CR CU CY DJ DM DO DZ EC EG ER ET FJ FM GD GH GM GR GT GU GY HK HN IN IQ JM JO KH KI KN KP KR KW KY LB LC LR LS LY MH MO MP MR MW MX MY NA NI NZ OM PA PE PG PH PK PR PS PW PY QA SA SB SD SG SL SO SS SV SY SZ TC TD TN TO TT TW UM US UY VC VE VG VI VU WS YE ZM ZZ
+K gregory AC AD AG AI AM AO AQ AR AS AT AU AW AX BA BB BE BF BG BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CO CP CQ CR CU CV CW CY CZ DE DK DM DO EA EC EE ES EU EZ FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HM HN HR HT HU IE IM IO IS IT JE JM KE KG KH KI KN KP KY KZ LA LC LI LK LR LS LT LU LV MC MD ME MF MG MH MK ML MM MN MP MQ MS MT MU MW MX MZ NA NC NF NG NI NL NO NP NR NU NZ PA PE PF PG PH PL PM PN PR PT PW PY QO RE RO RS RU RW SB SC SE SH SI SJ SK SL SM SN SO SR SS ST SV SX SZ TA TC TF TG TK TL TO TT TV TZ UA UG UM UN US UY VA VC VE VG VI VN VU WF WS XA XB YT ZA ZM ZW ZZ
+K gregory,islamic-umalqura,islamic,islamic-civil,islamic-tbla AE BH KW QA
+K persian,gregory,islamic,islamic-civil,islamic-tbla AF IR
+K gregory,islamic-civil,islamic-tbla AL AZ MV TJ TM TR UZ XK
+K gregory,islamic,islamic-civil,islamic-tbla BD DJ DZ ER ID IQ JO KM LB LY MA MR MY NE OM PK PS SD SY TD TN YE
+K gregory,chinese CN CX HK MO SG
+K gregory,coptic,islamic,islamic-civil,islamic-tbla EG
+K gregory,ethiopic ET
+K gregory,hebrew,islamic,islamic-civil,islamic-tbla IL
+K gregory,indian IN
+K gregory,japanese JP
+K gregory,dangi KR
+K gregory,islamic-umalqura,islamic,islamic-rgsa SA
+K buddhist,gregory TH
+K gregory,roc,chinese TW
+Z AD:Europe/Andorra AE:Asia/Dubai AF:Asia/Kabul AG:America/Antigua AI:America/Anguilla AL:Europe/Tirane AM:Asia/Yerevan AO:Africa/Luanda AQ:Antarctica/Casey,Antarctica/Davis,Antarctica/DumontDUrville,Antarctica/Mawson,Antarctica/McMurdo,Antarctica/Palmer,Antarctica/Rothera,Antarctica/Syowa,Antarctica/Troll,Antarctica/Vostok AR:America/Argentina/La_Rioja,America/Argentina/Rio_Gallegos,America/Argentina/Salta,America/Argentina/San_Juan,America/Argentina/San_Luis,America/Argentina/Tucuman,America/Argentina/Ushuaia,America/Buenos_Aires,America/Catamarca,America/Cordoba,America/Jujuy,America/Mendoza AS:Pacific/Pago_Pago AT:Europe/Vienna AU:Antarctica/Macquarie,Australia/Adelaide,Australia/Brisbane,Australia/Broken_Hill,Australia/Darwin,Australia/Eucla,Australia/Hobart,Australia/Lindeman,Australia/Lord_Howe,Australia/Melbourne,Australia/Perth,Australia/Sydney AW:America/Aruba AX:Europe/Mariehamn AZ:Asia/Baku BA:Europe/Sarajevo BB:America/Barbados BD:Asia/Dhaka BE:Europe/Brussels BF:Africa/Ouagadougou BG:Europe/Sofia BH:Asia/Bahrain BI:Africa/Bujumbura BJ:Africa/Porto-Novo BL:America/St_Barthelemy BM:Atlantic/Bermuda BN:Asia/Brunei BO:America/La_Paz BQ:America/Kralendijk BR:America/Araguaina,America/Bahia,America/Belem,America/Boa_Vista,America/Campo_Grande,America/Cuiaba,America/Eirunepe,America/Fortaleza,America/Maceio,America/Manaus,America/Noronha,America/Porto_Velho,America/Recife,America/Rio_Branco,America/Santarem,America/Sao_Paulo BS:America/Nassau BT:Asia/Thimphu BW:Africa/Gaborone BY:Europe/Minsk BZ:America/Belize CA:America/Blanc-Sablon,America/Cambridge_Bay,America/Coral_Harbour,America/Creston,America/Dawson,America/Dawson_Creek,America/Edmonton,America/Fort_Nelson,America/Glace_Bay,America/Goose_Bay,America/Halifax,America/Inuvik,America/Iqaluit,America/Moncton,America/Rankin_Inlet,America/Regina,America/Resolute,America/St_Johns,America/Swift_Current,America/Toronto,America/Vancouver,America/Whitehorse,America/Winnipeg CC:Indian/Cocos CD:Africa/Kinshasa,Africa/Lubumbashi CF:Africa/Bangui CG:Africa/Brazzaville CH:Europe/Zurich CI:Africa/Abidjan CK:Pacific/Rarotonga CL:America/Coyhaique,America/Punta_Arenas,America/Santiago,Pacific/Easter CM:Africa/Douala CN:Asia/Shanghai,Asia/Urumqi CO:America/Bogota CR:America/Costa_Rica CU:America/Havana CV:Atlantic/Cape_Verde CW:America/Curacao CX:Indian/Christmas CY:Asia/Famagusta,Asia/Nicosia CZ:Europe/Prague DE:Europe/Berlin,Europe/Busingen DJ:Africa/Djibouti DK:Europe/Copenhagen DM:America/Dominica DO:America/Santo_Domingo DZ:Africa/Algiers EC:America/Guayaquil,Pacific/Galapagos EE:Europe/Tallinn EG:Africa/Cairo ER:Africa/Asmera ES:Africa/Ceuta,Atlantic/Canary,Europe/Madrid ET:Africa/Addis_Ababa FI:Europe/Helsinki FJ:Pacific/Fiji FK:Atlantic/Stanley FM:Pacific/Kosrae,Pacific/Ponape,Pacific/Truk FO:Atlantic/Faeroe FR:Europe/Paris GA:Africa/Libreville GB:Europe/London GD:America/Grenada GE:Asia/Tbilisi GF:America/Cayenne GG:Europe/Guernsey GH:Africa/Accra GI:Europe/Gibraltar GL:America/Danmarkshavn,America/Godthab,America/Scoresbysund,America/Thule GM:Africa/Banjul GN:Africa/Conakry GP:America/Guadeloupe GQ:Africa/Malabo GR:Europe/Athens GS:Atlantic/South_Georgia GT:America/Guatemala GU:Pacific/Guam GW:Africa/Bissau GY:America/Guyana HK:Asia/Hong_Kong HN:America/Tegucigalpa HR:Europe/Zagreb HT:America/Port-au-Prince HU:Europe/Budapest ID:Asia/Jakarta,Asia/Jayapura,Asia/Makassar,Asia/Pontianak IE:Europe/Dublin IL:Asia/Jerusalem IM:Europe/Isle_of_Man IN:Asia/Calcutta IO:Indian/Chagos IQ:Asia/Baghdad IR:Asia/Tehran IS:Atlantic/Reykjavik IT:Europe/Rome JE:Europe/Jersey JM:America/Jamaica JO:Asia/Amman JP:Asia/Tokyo KE:Africa/Nairobi KG:Asia/Bishkek KH:Asia/Phnom_Penh KI:Pacific/Enderbury,Pacific/Kiritimati,Pacific/Tarawa KM:Indian/Comoro KN:America/St_Kitts KP:Asia/Pyongyang KR:Asia/Seoul KW:Asia/Kuwait KY:America/Cayman KZ:Asia/Almaty,Asia/Aqtau,Asia/Aqtobe,Asia/Atyrau,Asia/Oral,Asia/Qostanay,Asia/Qyzylorda LA:Asia/Vientiane LB:Asia/Beirut LC:America/St_Lucia LI:Europe/Vaduz LK:Asia/Colombo LR:Africa/Monrovia LS:Africa/Maseru LT:Europe/Vilnius LU:Europe/Luxembourg LV:Europe/Riga LY:Africa/Tripoli MA:Africa/Casablanca MC:Europe/Monaco MD:Europe/Chisinau ME:Europe/Podgorica MF:America/Marigot MG:Indian/Antananarivo MH:Pacific/Kwajalein,Pacific/Majuro MK:Europe/Skopje ML:Africa/Bamako MM:Asia/Rangoon MN:Asia/Hovd,Asia/Ulaanbaatar MO:Asia/Macau MP:Pacific/Saipan MQ:America/Martinique MR:Africa/Nouakchott MS:America/Montserrat MT:Europe/Malta MU:Indian/Mauritius MV:Indian/Maldives MW:Africa/Blantyre MX:America/Bahia_Banderas,America/Cancun,America/Chihuahua,America/Ciudad_Juarez,America/Hermosillo,America/Matamoros,America/Mazatlan,America/Merida,America/Mexico_City,America/Monterrey,America/Ojinaga,America/Tijuana MY:Asia/Kuala_Lumpur,Asia/Kuching MZ:Africa/Maputo NA:Africa/Windhoek NC:Pacific/Noumea NE:Africa/Niamey NF:Pacific/Norfolk NG:Africa/Lagos NI:America/Managua NL:Europe/Amsterdam NO:Europe/Oslo NP:Asia/Katmandu NR:Pacific/Nauru NU:Pacific/Niue NZ:Pacific/Auckland,Pacific/Chatham OM:Asia/Muscat PA:America/Panama PE:America/Lima PF:Pacific/Gambier,Pacific/Marquesas,Pacific/Tahiti PG:Pacific/Bougainville,Pacific/Port_Moresby PH:Asia/Manila PK:Asia/Karachi PL:Europe/Warsaw PM:America/Miquelon PN:Pacific/Pitcairn PR:America/Puerto_Rico PS:Asia/Gaza,Asia/Hebron PT:Atlantic/Azores,Atlantic/Madeira,Europe/Lisbon PW:Pacific/Palau PY:America/Asuncion QA:Asia/Qatar RE:Indian/Reunion RO:Europe/Bucharest RS:Europe/Belgrade RU:Asia/Anadyr,Asia/Barnaul,Asia/Chita,Asia/Irkutsk,Asia/Kamchatka,Asia/Khandyga,Asia/Krasnoyarsk,Asia/Magadan,Asia/Novokuznetsk,Asia/Novosibirsk,Asia/Omsk,Asia/Sakhalin,Asia/Srednekolymsk,Asia/Tomsk,Asia/Ust-Nera,Asia/Vladivostok,Asia/Yakutsk,Asia/Yekaterinburg,Europe/Astrakhan,Europe/Kaliningrad,Europe/Kirov,Europe/Moscow,Europe/Samara,Europe/Saratov,Europe/Ulyanovsk,Europe/Volgograd RW:Africa/Kigali SA:Asia/Riyadh SB:Pacific/Guadalcanal SC:Indian/Mahe SD:Africa/Khartoum SE:Europe/Stockholm SG:Asia/Singapore SH:Atlantic/St_Helena SI:Europe/Ljubljana SJ:Arctic/Longyearbyen SK:Europe/Bratislava SL:Africa/Freetown SM:Europe/San_Marino SN:Africa/Dakar SO:Africa/Mogadishu SR:America/Paramaribo SS:Africa/Juba ST:Africa/Sao_Tome SV:America/El_Salvador SX:America/Lower_Princes SY:Asia/Damascus SZ:Africa/Mbabane TC:America/Grand_Turk TD:Africa/Ndjamena TF:Indian/Kerguelen TG:Africa/Lome TH:Asia/Bangkok TJ:Asia/Dushanbe TK:Pacific/Fakaofo TL:Asia/Dili TM:Asia/Ashgabat TN:Africa/Tunis TO:Pacific/Tongatapu TR:Europe/Istanbul TT:America/Port_of_Spain TV:Pacific/Funafuti TW:Asia/Taipei TZ:Africa/Dar_es_Salaam UA:Europe/Kiev,Europe/Simferopol UG:Africa/Kampala UM:Pacific/Midway,Pacific/Wake US:America/Adak,America/Anchorage,America/Boise,America/Chicago,America/Denver,America/Detroit,America/Indiana/Knox,America/Indiana/Marengo,America/Indiana/Petersburg,America/Indiana/Tell_City,America/Indiana/Vevay,America/Indiana/Vincennes,America/Indiana/Winamac,America/Indianapolis,America/Juneau,America/Kentucky/Monticello,America/Los_Angeles,America/Louisville,America/Menominee,America/Metlakatla,America/New_York,America/Nome,America/North_Dakota/Beulah,America/North_Dakota/Center,America/North_Dakota/New_Salem,America/Phoenix,America/Sitka,America/Yakutat,Pacific/Honolulu UY:America/Montevideo UZ:Asia/Samarkand,Asia/Tashkent VA:Europe/Vatican VC:America/St_Vincent VE:America/Caracas VG:America/Tortola VI:America/St_Thomas VN:Asia/Saigon VU:Pacific/Efate WF:Pacific/Wallis WS:Pacific/Apia YE:Asia/Aden YT:Indian/Mayotte ZA:Africa/Johannesburg ZM:Africa/Lusaka ZW:Africa/Harare
+V calendar buddhist chinese coptic dangi ethioaa ethiopic gregory hebrew indian islamic islamic-civil islamic-rgsa islamic-tbla islamic-umalqura iso8601 japanese persian roc
+V collation compat dict emoji eor phonebk pinyin searchjl stroke trad unihan zhuyin
+V numberingSystem adlm ahom arab arabext bali beng bhks brah cakm cham deva diak fullwide gara gong gonm gujr gukh guru hanidec hmng hmnp java kali kawi khmr knda krai lana lanatham laoo latn lepc limb mathbold mathdbl mathmono mathsanb mathsans mlym modi mong mroo mtei mymr mymrepka mymrpao mymrshan mymrtlng nagm newa nkoo olck onao orya osma outlined rohg saur segment shrd sind sinh sora sund sunu takr talu tamldec telu thai tibt tirh tnsa tols vaii wara wcho
+V unit acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram hectare hour inch kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile mile-scandinavian milliliter millimeter millisecond minute month nanosecond ounce percent petabyte pound second stone terabit terabyte week yard year
+V timeZone Africa/Abidjan Africa/Accra Africa/Addis_Ababa Africa/Algiers Africa/Asmera Africa/Bamako Africa/Bangui Africa/Banjul Africa/Bissau Africa/Blantyre Africa/Brazzaville Africa/Bujumbura Africa/Cairo Africa/Casablanca Africa/Ceuta Africa/Conakry Africa/Dakar Africa/Dar_es_Salaam Africa/Djibouti Africa/Douala Africa/El_Aaiun Africa/Freetown Africa/Gaborone Africa/Harare Africa/Johannesburg Africa/Juba Africa/Kampala Africa/Khartoum Africa/Kigali Africa/Kinshasa Africa/Lagos Africa/Libreville Africa/Lome Africa/Luanda Africa/Lubumbashi Africa/Lusaka Africa/Malabo Africa/Maputo Africa/Maseru Africa/Mbabane Africa/Mogadishu Africa/Monrovia Africa/Nairobi Africa/Ndjamena Africa/Niamey Africa/Nouakchott Africa/Ouagadougou Africa/Porto-Novo Africa/Sao_Tome Africa/Tripoli Africa/Tunis Africa/Windhoek America/Adak America/Anchorage America/Anguilla America/Antigua America/Araguaina America/Argentina/La_Rioja America/Argentina/Rio_Gallegos America/Argentina/Salta America/Argentina/San_Juan America/Argentina/San_Luis America/Argentina/Tucuman America/Argentina/Ushuaia America/Aruba America/Asuncion America/Bahia America/Bahia_Banderas America/Barbados America/Belem America/Belize America/Blanc-Sablon America/Boa_Vista America/Bogota America/Boise America/Buenos_Aires America/Cambridge_Bay America/Campo_Grande America/Cancun America/Caracas America/Catamarca America/Cayenne America/Cayman America/Chicago America/Chihuahua America/Ciudad_Juarez America/Coral_Harbour America/Cordoba America/Costa_Rica America/Coyhaique America/Creston America/Cuiaba America/Curacao America/Danmarkshavn America/Dawson America/Dawson_Creek America/Denver America/Detroit America/Dominica America/Edmonton America/Eirunepe America/El_Salvador America/Fort_Nelson America/Fortaleza America/Glace_Bay America/Godthab America/Goose_Bay America/Grand_Turk America/Grenada America/Guadeloupe America/Guatemala America/Guayaquil America/Guyana America/Halifax America/Havana America/Hermosillo America/Indiana/Knox America/Indiana/Marengo America/Indiana/Petersburg America/Indiana/Tell_City America/Indiana/Vevay America/Indiana/Vincennes America/Indiana/Winamac America/Indianapolis America/Inuvik America/Iqaluit America/Jamaica America/Jujuy America/Juneau America/Kentucky/Monticello America/Kralendijk America/La_Paz America/Lima America/Los_Angeles America/Louisville America/Lower_Princes America/Maceio America/Managua America/Manaus America/Marigot America/Martinique America/Matamoros America/Mazatlan America/Mendoza America/Menominee America/Merida America/Metlakatla America/Mexico_City America/Miquelon America/Moncton America/Monterrey America/Montevideo America/Montserrat America/Nassau America/New_York America/Nome America/Noronha America/North_Dakota/Beulah America/North_Dakota/Center America/North_Dakota/New_Salem America/Ojinaga America/Panama America/Paramaribo America/Phoenix America/Port-au-Prince America/Port_of_Spain America/Porto_Velho America/Puerto_Rico America/Punta_Arenas America/Rankin_Inlet America/Recife America/Regina America/Resolute America/Rio_Branco America/Santarem America/Santiago America/Santo_Domingo America/Sao_Paulo America/Scoresbysund America/Sitka America/St_Barthelemy America/St_Johns America/St_Kitts America/St_Lucia America/St_Thomas America/St_Vincent America/Swift_Current America/Tegucigalpa America/Thule America/Tijuana America/Toronto America/Tortola America/Vancouver America/Whitehorse America/Winnipeg America/Yakutat Antarctica/Casey Antarctica/Davis Antarctica/DumontDUrville Antarctica/Macquarie Antarctica/Mawson Antarctica/McMurdo Antarctica/Palmer Antarctica/Rothera Antarctica/Syowa Antarctica/Troll Antarctica/Vostok Arctic/Longyearbyen Asia/Aden Asia/Almaty Asia/Amman Asia/Anadyr Asia/Aqtau Asia/Aqtobe Asia/Ashgabat Asia/Atyrau Asia/Baghdad Asia/Bahrain Asia/Baku Asia/Bangkok Asia/Barnaul Asia/Beirut Asia/Bishkek Asia/Brunei Asia/Calcutta Asia/Chita Asia/Colombo Asia/Damascus Asia/Dhaka Asia/Dili Asia/Dubai Asia/Dushanbe Asia/Famagusta Asia/Gaza Asia/Hebron Asia/Hong_Kong Asia/Hovd Asia/Irkutsk Asia/Jakarta Asia/Jayapura Asia/Jerusalem Asia/Kabul Asia/Kamchatka Asia/Karachi Asia/Katmandu Asia/Khandyga Asia/Krasnoyarsk Asia/Kuala_Lumpur Asia/Kuching Asia/Kuwait Asia/Macau Asia/Magadan Asia/Makassar Asia/Manila Asia/Muscat Asia/Nicosia Asia/Novokuznetsk Asia/Novosibirsk Asia/Omsk Asia/Oral Asia/Phnom_Penh Asia/Pontianak Asia/Pyongyang Asia/Qatar Asia/Qostanay Asia/Qyzylorda Asia/Rangoon Asia/Riyadh Asia/Saigon Asia/Sakhalin Asia/Samarkand Asia/Seoul Asia/Shanghai Asia/Singapore Asia/Srednekolymsk Asia/Taipei Asia/Tashkent Asia/Tbilisi Asia/Tehran Asia/Thimphu Asia/Tokyo Asia/Tomsk Asia/Ulaanbaatar Asia/Urumqi Asia/Ust-Nera Asia/Vientiane Asia/Vladivostok Asia/Yakutsk Asia/Yekaterinburg Asia/Yerevan Atlantic/Azores Atlantic/Bermuda Atlantic/Canary Atlantic/Cape_Verde Atlantic/Faeroe Atlantic/Madeira Atlantic/Reykjavik Atlantic/South_Georgia Atlantic/St_Helena Atlantic/Stanley Australia/Adelaide Australia/Brisbane Australia/Broken_Hill Australia/Darwin Australia/Eucla Australia/Hobart Australia/Lindeman Australia/Lord_Howe Australia/Melbourne Australia/Perth Australia/Sydney Europe/Amsterdam Europe/Andorra Europe/Astrakhan Europe/Athens Europe/Belgrade Europe/Berlin Europe/Bratislava Europe/Brussels Europe/Bucharest Europe/Budapest Europe/Busingen Europe/Chisinau Europe/Copenhagen Europe/Dublin Europe/Gibraltar Europe/Guernsey Europe/Helsinki Europe/Isle_of_Man Europe/Istanbul Europe/Jersey Europe/Kaliningrad Europe/Kiev Europe/Kirov Europe/Lisbon Europe/Ljubljana Europe/London Europe/Luxembourg Europe/Madrid Europe/Malta Europe/Mariehamn Europe/Minsk Europe/Monaco Europe/Moscow Europe/Oslo Europe/Paris Europe/Podgorica Europe/Prague Europe/Riga Europe/Rome Europe/Samara Europe/San_Marino Europe/Sarajevo Europe/Saratov Europe/Simferopol Europe/Skopje Europe/Sofia Europe/Stockholm Europe/Tallinn Europe/Tirane Europe/Ulyanovsk Europe/Vaduz Europe/Vatican Europe/Vienna Europe/Vilnius Europe/Volgograd Europe/Warsaw Europe/Zagreb Europe/Zurich Indian/Antananarivo Indian/Chagos Indian/Christmas Indian/Cocos Indian/Comoro Indian/Kerguelen Indian/Mahe Indian/Maldives Indian/Mauritius Indian/Mayotte Indian/Reunion Pacific/Apia Pacific/Auckland Pacific/Bougainville Pacific/Chatham Pacific/Easter Pacific/Efate Pacific/Enderbury Pacific/Fakaofo Pacific/Fiji Pacific/Funafuti Pacific/Galapagos Pacific/Gambier Pacific/Guadalcanal Pacific/Guam Pacific/Honolulu Pacific/Kiritimati Pacific/Kosrae Pacific/Kwajalein Pacific/Majuro Pacific/Marquesas Pacific/Midway Pacific/Nauru Pacific/Niue Pacific/Norfolk Pacific/Noumea Pacific/Pago_Pago Pacific/Palau Pacific/Pitcairn Pacific/Ponape Pacific/Port_Moresby Pacific/Rarotonga Pacific/Saipan Pacific/Tahiti Pacific/Tarawa Pacific/Tongatapu Pacific/Truk Pacific/Wake Pacific/Wallis

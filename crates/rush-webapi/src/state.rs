@@ -195,6 +195,8 @@ pub struct MediaElementState {
     pub src: String,
     pub has_external_engine: bool,
     pub last_tick_ms: Option<f64>,
+    /// Relógio da página (ms) do último `timeupdate`.
+    pub last_timeupdate_ms: f64,
     /// O motor externo já avisou que não consegue decodificar esta fonte.
     pub error: bool,
     /// `autoplay` só dispara uma vez por fonte carregada.
@@ -241,6 +243,7 @@ impl Default for MediaElementState {
             src: String::new(),
             has_external_engine: false,
             last_tick_ms: None,
+            last_timeupdate_ms: 0.0,
             error: false,
             autoplay_started: false,
             mse: None,
@@ -547,10 +550,14 @@ pub(crate) struct State {
     pub style_proto: Option<Root>,
     pub computed_proto: Option<Root>,
     pub token_list_proto: Option<Root>,
-    pub nodelist_proto: Option<Root>,
+    /// Documentos secundários, coleções vivas, componentes e slots.
+    pub nodes: crate::nodes::Nodes,
+    pub(crate) ranges: crate::ranges::Ranges,
+    /// Mutações em andamento que registram um só `MutationRecord` no fim.
+    pub mute_records: bool,
     /// `el.style`, `el.classList`, `el.dataset` (um por nó, criados sob demanda).
     pub style_objs: HashMap<NodeId, Root>,
-    pub classlist_objs: HashMap<NodeId, Root>,
+    pub classlist_objs: HashMap<NodeId, Vec<(u8, Root)>>,
     pub dataset_objs: HashMap<NodeId, Root>,
 
     /// `<script>` já iniciados (do parser, de `innerHTML` ou já executados).
@@ -616,15 +623,21 @@ pub(crate) struct State {
     /// `WebRuntime::set_frame_interval`).
     pub frame_ms: f64,
 
-    /// Folhas inseridas por JS (por elemento), anexadas às do carregamento.
-    pub base_sheets: usize,
+    /// Origem de cada folha de `sheets` (ver `sheets.rs`).
+    pub(crate) sheet_keys: Vec<crate::sheets::SheetKey>,
+    /// Folhas do carregamento fora de uso (elemento removido).
+    pub(crate) sheet_store: HashMap<crate::sheets::SheetKey, Stylesheet>,
+    pub(crate) cssom: crate::sheets::Cssom,
+    /// Elementos do HTML → intervalo das folhas deles em `Base(n)`.
+    pub base_nodes: HashMap<NodeId, (u32, u32)>,
+    /// O mesmo para os `media="print"` do carregamento (já restritos).
+    pub print_nodes: HashMap<NodeId, (u32, u32)>,
     pub sheet_cache: HashMap<String, Rc<Stylesheet>>,
     pub sheets_dirty: bool,
     /// Muda a cada recálculo das folhas (chave de caches).
     pub sheets_gen: u64,
     /// `<link>` cujas folhas já estão na base (nó, URL).
     pub initial_links: Vec<(NodeId, String)>,
-    pub initial_styles: Vec<NodeId>,
     /// `<link>` inseridos por JS esperando a folha (nó, URL).
     pub pending_links: Vec<(NodeId, String)>,
 
@@ -647,7 +660,6 @@ pub(crate) struct State {
     pub module_defer_block: bool,
 
     pub selector_cache: HashMap<String, Rc<Vec<Selector>>>,
-    pub id_index: Option<(u64, HashMap<String, NodeId>)>,
     /// Caixas do último layout (por nó) e a época do documento delas.
     pub boxes: Option<(u64, HashMap<NodeId, BoxRect>)>,
     /// Geração das folhas usada na última atualização de `boxes`.
@@ -657,6 +669,8 @@ pub(crate) struct State {
     /// Estilos do último layout síncrono: o próximo recalcula só os nós
     /// que o diário do documento diz que mudaram.
     pub(crate) sync_styles: Option<Box<crate::geom::SyncStyles>>,
+    /// Regras por propriedade, para `getComputedStyle`.
+    pub(crate) decl_index: Option<crate::resolved::DeclIndex>,
     /// Caixas novas vindas do embutidor (`set_boxes`): os observadores de
     /// geometria rodam na próxima vez que o runtime entrar.
     pub(crate) after_layout_pending: bool,
@@ -675,6 +689,8 @@ pub(crate) struct State {
     pub clipboard_out: Option<String>,
     /// Texto atualmente selecionado na página (para `window.getSelection()`).
     pub selection_text: String,
+    /// Conta as seleções feitas pela pessoa (o JS descarta a dele).
+    pub selection_seq: u32,
     /// `true` quando o JS chamou `getSelection().removeAllRanges()` / `empty()`.
     pub selection_cleared: bool,
     /// Controle `<input type="range">` sendo arrastado.
@@ -726,6 +742,8 @@ pub(crate) struct State {
     pub(crate) webgl: crate::webgl::GlState,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
     pub next_worker: u32,
+    /// Este runtime é o de um Web Worker.
+    pub(crate) worker_side: Option<crate::worker::Side>,
     /// Porta de plataforma e respostas pendentes (`platform.rs`).
     pub platform: crate::platform::PlatformState,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -744,6 +762,15 @@ pub(crate) struct State {
     pub post_messages: Vec<(String, String, bool)>,
     /// Arquivos selecionados por nó `<input type="file">`.
     pub input_files: HashMap<NodeId, Vec<PickedFileData>>,
+    /// Muda a cada troca de arquivos (o JS guarda a `FileList` pronta).
+    pub files_seq: u32,
+    /// URLs `blob:` criadas pela página.
+    pub blobs: rush_engine::blob::Owned,
+    /// `blob:` que cada `<img>` segura: a página pode revogar a URL no
+    /// `load`, e a imagem só é lida depois (no layout ou no `drawImage`).
+    pub(crate) img_blobs: HashMap<NodeId, rush_engine::blob::Hold>,
+    /// Imagens da página, emprestadas enquanto o JS roda.
+    pub images: rush_layout::Images,
     /// Pedidos pendentes de seletor nativo de arquivos.
     pub pending_file_picks: Vec<FilePickerRequest>,
     pub next_file_pick_id: u32,
@@ -751,12 +778,8 @@ pub(crate) struct State {
     pub file_pick_nodes: HashMap<u32, NodeId>,
     /// Corpos de respostas de `fetch` ainda não lidos: (id, tipo, bytes).
     pub bodies: VecDeque<(u32, String, Vec<u8>)>,
-    /// Texto das folhas de `<style>` mexidas por CSSOM (`insertRule`).
-    pub cssom_text: HashMap<NodeId, String>,
     /// `performance.timeOrigin` (ms desde a época Unix).
     pub time_origin_epoch_ms: f64,
-    /// Estilos calculados para `getComputedStyle` (época do documento).
-    pub computed: Option<([u64; 3], rush_style::Styles)>,
 
     /// Próximo id de corpo de resposta.
     pub next_body: u32,
@@ -788,7 +811,9 @@ impl State {
             style_proto: None,
             computed_proto: None,
             token_list_proto: None,
-            nodelist_proto: None,
+            nodes: crate::nodes::Nodes::default(),
+            ranges: Default::default(),
+            mute_records: false,
             style_objs: HashMap::new(),
             classlist_objs: HashMap::new(),
             dataset_objs: HashMap::new(),
@@ -830,13 +855,16 @@ impl State {
             time_origin: Instant::now(),
             skew_ms: 0.0,
             last_frame: f64::NEG_INFINITY,
+            sheet_keys: Vec::new(),
+            sheet_store: HashMap::new(),
+            cssom: Default::default(),
+            base_nodes: HashMap::new(),
+            print_nodes: HashMap::new(),
             frame_ms: crate::FRAME_MS,
-            base_sheets: 0,
             sheet_cache: HashMap::new(),
             sheets_dirty: false,
             sheets_gen: 0,
             initial_links: Vec::new(),
-            initial_styles: Vec::new(),
             pending_links: Vec::new(),
             import_map: Default::default(),
             script_cache: HashMap::new(),
@@ -850,11 +878,11 @@ impl State {
             modules_pending: 0,
             module_defer_block: true,
             selector_cache: HashMap::new(),
-            id_index: None,
             boxes: None,
             sync_layout_sheets_gen: u64::MAX,
             last_sync_layout: None,
             sync_styles: None,
+            decl_index: None,
             after_layout_pending: false,
             doc_height: 0.0,
             focused: None,
@@ -865,6 +893,7 @@ impl State {
             autofill: Default::default(),
             clipboard_out: None,
             selection_text: String::new(),
+            selection_seq: 0,
             selection_cleared: false,
             active_range: None,
             pointer_target: None,
@@ -896,6 +925,7 @@ impl State {
             canvas_dirty: false,
             workers: HashMap::new(),
             next_worker: 0,
+            worker_side: None,
             platform: Default::default(),
             waker: None,
             iframe_pending: HashMap::new(),
@@ -905,15 +935,17 @@ impl State {
             has_opener: false,
             post_messages: Vec::new(),
             input_files: HashMap::new(),
+            files_seq: 0,
+            blobs: Default::default(),
+            img_blobs: HashMap::new(),
+            images: Default::default(),
             pending_file_picks: Vec::new(),
             next_file_pick_id: 1,
             file_pick_nodes: HashMap::new(),
             bodies: VecDeque::new(),
-            cssom_text: HashMap::new(),
             time_origin_epoch_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
-            computed: None,
             next_body: 1,
             geometry_used: false,
             hover: None,
@@ -1005,6 +1037,11 @@ impl State {
         let id = self.net.start(req, prio, self.loader.clone());
         self.requests.insert(id, purpose);
         id
+    }
+
+    /// Estilos calculados mais recentes (ver [`crate::computed::ensure_styles`]).
+    pub fn styles(&self) -> Option<&rush_style::Styles> {
+        self.sync_styles.as_ref().map(|c| &c.styles)
     }
 
     /// Registra uma mutação granular do DOM para invalidação incremental.

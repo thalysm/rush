@@ -1,7 +1,10 @@
 //! Parser de padrões de expressão regular (ES2024, com o Anexo B fora do
 //! modo `u`/`v`).
 
-use crate::unicode::{self, BinProp};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::unicode::{self, CpSet};
 
 /// Nó do padrão.
 #[derive(Debug, Clone)]
@@ -30,17 +33,56 @@ pub(crate) enum Node {
     },
     BackRef(u32),
     NamedRef(String),
+    /// Alternativa entre strings, as mais longas primeiro (modo `v`).
+    Strings(Rc<Strings>),
+}
+
+/// Strings de uma classe do modo `v` (`\q{abc}`, `\p{RGI_Emoji}`), em ordem
+/// decrescente de tamanho dentro de cada primeiro caractere.
+#[derive(Debug, Default)]
+pub(crate) struct Strings {
+    pub(crate) by_first: HashMap<u32, Vec<Vec<u32>>>,
+}
+
+/// Conteúdo de uma classe do modo `v`: caracteres e strings (de tamanho
+/// diferente de 1).
+struct VSet {
+    node: ClassNode,
+    strings: Vec<Vec<u32>>,
+}
+
+impl VSet {
+    fn chars(node: ClassNode) -> Self {
+        VSet {
+            node,
+            strings: Vec::new(),
+        }
+    }
+
+    /// Junta strings quaisquer: as de um caractere viram caracteres.
+    fn from_strings(list: impl IntoIterator<Item = Vec<u32>>) -> Self {
+        let mut ranges = Vec::new();
+        let mut strings = Vec::new();
+        for s in list {
+            if let [c] = s[..] {
+                ranges.push((c, c));
+            } else {
+                strings.push(s);
+            }
+        }
+        VSet {
+            node: ClassNode::Ranges(ranges),
+            strings,
+        }
+    }
 }
 
 /// Classe de caracteres (o modo `v` permite operações de conjunto).
 #[derive(Debug, Clone)]
 pub(crate) enum ClassNode {
     Ranges(Vec<(u32, u32)>),
-    Gc(u32),
-    Script(u8),
-    ScriptExt(u8),
-    Table(&'static [(u32, u32)]),
-    Bin(BinProp),
+    /// Conjunto pronto e compartilhado (propriedades Unicode).
+    Set(CpSet),
     Union(Vec<ClassNode>),
     Not(Box<ClassNode>),
     Inter(Vec<ClassNode>),
@@ -470,6 +512,9 @@ impl Parser<'_> {
             Some('(') => self.group(),
             Some('[') => {
                 self.i += 1;
+                if self.vmode {
+                    return self.class_v_node();
+                }
                 Ok(Node::Class(self.class()?))
             }
             Some('\\') => {
@@ -571,13 +616,13 @@ impl Parser<'_> {
             };
             let ch = char::from_u32(c).ok_or("Invalid capture group name")?;
             let ok = if name.is_empty() {
-                ch == '$' || ch == '_' || unicode::id_start(c)
+                ch == '$' || ch == '_' || unicode::is_id_start(c)
             } else {
                 ch == '$'
                     || ch == '_'
                     || ch == '\u{200C}'
                     || ch == '\u{200D}'
-                    || unicode::id_continue(c)
+                    || unicode::is_id_continue(c)
             };
             if !ok {
                 return Err("Invalid capture group name".into());
@@ -666,6 +711,9 @@ impl Parser<'_> {
             let name = self.group_name()?;
             return Ok(Node::NamedRef(name));
         }
+        if let Some(v) = self.string_property()? {
+            return Ok(vset_node(v));
+        }
         if let Some(cls) = self.class_escape()? {
             return Ok(Node::Class(cls));
         }
@@ -686,6 +734,45 @@ impl Parser<'_> {
         v
     }
 
+    /// `{nome}` depois de `\p`.
+    fn property_name(&mut self) -> PResult<String> {
+        if !self.eat('{') {
+            return Err("Invalid property name".into());
+        }
+        let mut name = String::new();
+        while let Some(c) = self.peek().and_then(char::from_u32) {
+            self.i += 1;
+            if c == '}' {
+                return Ok(name);
+            }
+            name.push(c);
+        }
+        Err("Invalid property name".into())
+    }
+
+    /// `\p{...}` com uma propriedade de strings (só no modo `v`; o `\` já
+    /// consumido). Não consome nada se não for o caso.
+    fn string_property(&mut self) -> PResult<Option<VSet>> {
+        if !self.vmode || !(self.peek_is('p') || self.peek_is('P')) {
+            return Ok(None);
+        }
+        let save = self.i;
+        let negated = self.peek_is('P');
+        self.i += 1;
+        let name = self.property_name()?;
+        match unicode::string_prop(&name) {
+            Some(_) if negated => Err("Invalid property name".into()),
+            Some(list) => Ok(Some(VSet::from_strings(
+                list.into_iter()
+                    .map(|s| s.chars().map(|c| c as u32).collect()),
+            ))),
+            None => {
+                self.i = save;
+                Ok(None)
+            }
+        }
+    }
+
     /// `\d \D \s \S \w \W \p{..} \P{..}` (o `\` já consumido).
     fn class_escape(&mut self) -> PResult<Option<ClassNode>> {
         let ch = self.peek().and_then(char::from_u32).unwrap_or('\0');
@@ -698,25 +785,18 @@ impl Parser<'_> {
             'W' => ClassNode::Not(Box::new(word_class())),
             'p' | 'P' if self.unicode => {
                 self.i += 1;
-                if !self.eat('{') {
-                    return Err("Invalid property name".into());
-                }
-                let mut name = String::new();
-                while let Some(c) = self.peek().and_then(char::from_u32) {
-                    if c == '}' {
-                        break;
-                    }
-                    name.push(c);
-                    self.i += 1;
-                }
-                if !self.eat('}') {
-                    return Err("Invalid property name".into());
-                }
+                let name = self.property_name()?;
                 let cls = property_class(&name).ok_or("Invalid property name")?;
-                return Ok(Some(if ch == 'P' {
-                    ClassNode::Not(Box::new(cls))
+                if ch == 'p' {
+                    return Ok(Some(cls));
+                }
+                let not = ClassNode::Not(Box::new(cls));
+                // Com `iu`, o complemento vem antes das equivalências de
+                // caixa (`/\P{Lu}/iu` casa "A"); no modo `v`, depois.
+                return Ok(Some(if self.vmode {
+                    not
                 } else {
-                    cls
+                    ClassNode::Union(vec![not])
                 }));
             }
             _ => return Ok(None),
@@ -801,11 +881,7 @@ impl Parser<'_> {
     /// Corpo de `[...]` (o `[` já consumido).
     fn class(&mut self) -> PResult<ClassNode> {
         let negated = self.eat('^');
-        let body = if self.vmode {
-            self.class_v()?
-        } else {
-            self.class_ranges()?
-        };
+        let body = self.class_ranges()?;
         Ok(if negated {
             ClassNode::Not(Box::new(body))
         } else {
@@ -879,123 +955,202 @@ impl Parser<'_> {
         Ok(ClassAtom::Char(self.char_escape(true)?))
     }
 
-    /// Classe no modo `v`: união, `&&`, `--`, classes aninhadas e `\q{}`.
-    fn class_v(&mut self) -> PResult<ClassNode> {
-        let first = self.class_v_operand()?;
-        let mut acc = match first {
-            Some(x) => x,
-            None => {
-                if self.eat(']') {
-                    return Ok(ClassNode::Ranges(Vec::new()));
-                }
-                return Err("Invalid set operation in character class".into());
-            }
-        };
-        // Operador?
-        if self.peek_is('&') && self.peek_at(1) == Some('&' as u32) {
-            let mut parts = vec![acc];
-            while self.peek_is('&') && self.peek_at(1) == Some('&' as u32) {
-                self.i += 2;
-                parts.push(
-                    self.class_v_operand()?
-                        .ok_or("Invalid set operation in character class")?,
-                );
-            }
-            if !self.eat(']') {
-                return Err("Invalid set operation in character class".into());
-            }
-            return Ok(ClassNode::Inter(parts));
+    /// `[...]` do modo `v` (o `[` já consumido) como nó do padrão.
+    fn class_v_node(&mut self) -> PResult<Node> {
+        Ok(vset_node(self.class_v_nested()?))
+    }
+
+    /// Conteúdo de `[...]` no modo `v`, com o `^` opcional.
+    fn class_v_nested(&mut self) -> PResult<VSet> {
+        let negated = self.eat('^');
+        let v = self.class_v()?;
+        if !negated {
+            return Ok(v);
         }
-        if self.peek_is('-') && self.peek_at(1) == Some('-' as u32) {
-            while self.peek_is('-') && self.peek_at(1) == Some('-' as u32) {
+        if !v.strings.is_empty() {
+            return Err("Negated character class may contain strings".into());
+        }
+        Ok(VSet::chars(ClassNode::Not(Box::new(v.node))))
+    }
+
+    /// Classe no modo `v`: união, `&&`, `--`, classes aninhadas e `\q{}`.
+    fn class_v(&mut self) -> PResult<VSet> {
+        const BAD_OP: &str = "Invalid set operation in character class";
+        let Some((mut acc, mut is_range)) = self.class_v_operand()? else {
+            self.i += 1; // `]`
+            return Ok(VSet::chars(ClassNode::Ranges(Vec::new())));
+        };
+        let is_op = |p: &Self, c: char| p.peek_is(c) && p.peek_at(1) == Some(c as u32);
+        for op in ['&', '-'] {
+            if !is_op(self, op) {
+                continue;
+            }
+            while is_op(self, op) {
                 self.i += 2;
-                let b = self
-                    .class_v_operand()?
-                    .ok_or("Invalid set operation in character class")?;
-                acc = ClassNode::Diff(Box::new(acc), Box::new(b));
+                if op == '&' && self.peek_is('&') {
+                    return Err("Invalid character in character class".into());
+                }
+                let (b, b_range) = self.class_v_operand()?.ok_or(BAD_OP)?;
+                if is_range || b_range {
+                    return Err(BAD_OP.into());
+                }
+                acc = if op == '&' {
+                    VSet {
+                        node: ClassNode::Inter(vec![acc.node, b.node]),
+                        strings: acc
+                            .strings
+                            .into_iter()
+                            .filter(|s| b.strings.contains(s))
+                            .collect(),
+                    }
+                } else {
+                    VSet {
+                        node: ClassNode::Diff(Box::new(acc.node), Box::new(b.node)),
+                        strings: acc
+                            .strings
+                            .into_iter()
+                            .filter(|s| !b.strings.contains(s))
+                            .collect(),
+                    }
+                };
             }
             if !self.eat(']') {
-                return Err("Invalid set operation in character class".into());
+                return Err(BAD_OP.into());
             }
             return Ok(acc);
         }
-        let mut items = vec![acc];
-        loop {
-            if self.eat(']') {
-                break;
-            }
-            match self.class_v_operand()? {
-                Some(x) => items.push(x),
-                None => return Err("Unterminated character class".into()),
+        let mut nodes = vec![acc.node];
+        let mut strings = acc.strings;
+        while let Some((x, r)) = self.class_v_operand()? {
+            nodes.push(x.node);
+            strings.extend(x.strings);
+            is_range = r;
+            if is_op(self, '&') || is_op(self, '-') {
+                return Err(BAD_OP.into());
             }
         }
-        Ok(if items.len() == 1 {
-            items.pop().unwrap_or(ClassNode::Ranges(Vec::new()))
-        } else {
-            ClassNode::Union(items)
+        let _ = is_range;
+        self.i += 1; // `]`
+        Ok(VSet {
+            node: ClassNode::Union(nodes),
+            strings,
         })
     }
 
-    /// Um operando do modo `v`: caractere/intervalo, escape de classe,
-    /// classe aninhada ou `\q{...}`. `None` em `]`.
-    fn class_v_operand(&mut self) -> PResult<Option<ClassNode>> {
-        let c = match self.peek() {
-            Some(c) => c,
-            None => return Err("Unterminated character class".into()),
-        };
+    /// Um operando do modo `v`: caractere/intervalo (o segundo valor diz se
+    /// é intervalo), escape de classe, classe aninhada ou `\q{...}`. `None`
+    /// em `]` (sem consumir).
+    fn class_v_operand(&mut self) -> PResult<Option<(VSet, bool)>> {
+        let c = self.peek().ok_or("Unterminated character class")?;
         if c == ']' as u32 {
             return Ok(None);
         }
         if c == '[' as u32 {
             self.i += 1;
-            return Ok(Some(self.class()?));
+            return Ok(Some((self.class_v_nested()?, false)));
         }
-        if c == '\\' as u32 && self.peek_at(1) == Some('q' as u32) {
-            self.i += 2;
-            if !self.eat('{') {
-                return Err("Invalid escape".into());
+        if c == '\\' as u32 {
+            if self.peek_at(1) == Some('q' as u32) {
+                self.i += 2;
+                return Ok(Some((self.class_v_strings()?, false)));
             }
-            // Só alternativas de um caractere (strings longas: TODO raro).
-            let mut ranges = Vec::new();
-            loop {
-                let c = self.peek().ok_or("Unterminated character class")?;
-                if c == '}' as u32 {
+            self.i += 1;
+            if let Some(v) = self.string_property()? {
+                return Ok(Some((v, false)));
+            }
+            if let Some(cls) = self.class_escape()? {
+                return Ok(Some((VSet::chars(cls), false)));
+            }
+            self.i -= 1;
+        }
+        let x = self.class_v_char()?;
+        if self.peek_is('-') && self.peek_at(1) != Some('-' as u32) {
+            self.i += 1;
+            let y = self.class_v_char()?;
+            if x > y {
+                return Err("Range out of order in character class".into());
+            }
+            return Ok(Some((VSet::chars(ClassNode::Ranges(vec![(x, y)])), true)));
+        }
+        Ok(Some((VSet::chars(ClassNode::Ranges(vec![(x, x)])), false)))
+    }
+
+    /// ClassSetCharacter: um caractere, com as pontuações reservadas do modo
+    /// `v` só por escape.
+    fn class_v_char(&mut self) -> PResult<u32> {
+        const BAD: &str = "Invalid character in character class";
+        let c = self.peek().ok_or("Unterminated character class")?;
+        let ch = char::from_u32(c).unwrap_or('\0');
+        self.i += 1;
+        if ch == '\\' {
+            if let Some(e) = self.peek().and_then(char::from_u32) {
+                if "&-!#%,:;<=>@`~".contains(e) {
                     self.i += 1;
-                    break;
+                    return Ok(e as u32);
                 }
-                if c == '|' as u32 {
-                    self.i += 1;
-                    continue;
-                }
+            }
+            return self.char_escape(true);
+        }
+        if "()[]{}/-|".contains(ch) {
+            return Err(BAD.into());
+        }
+        if self.peek() == Some(c) && "&!#$%*+,.:;<=>?@^`~".contains(ch) {
+            return Err("Invalid set operation in character class".into());
+        }
+        Ok(c)
+    }
+
+    /// `\q{a|bc|}` (o `\q` já consumido).
+    fn class_v_strings(&mut self) -> PResult<VSet> {
+        if !self.eat('{') {
+            return Err("Invalid escape".into());
+        }
+        let mut list = vec![Vec::new()];
+        loop {
+            let c = self.peek().ok_or("Unterminated character class")?;
+            if c == '}' as u32 {
                 self.i += 1;
-                let x = if c == '\\' as u32 {
-                    self.char_escape(true)?
-                } else {
-                    c
-                };
-                ranges.push((x, x));
+                return Ok(VSet::from_strings(list));
             }
-            return Ok(Some(ClassNode::Ranges(ranges)));
-        }
-        let a = self.class_atom()?;
-        match a {
-            ClassAtom::Class(c) => Ok(Some(c)),
-            ClassAtom::Char(x) => {
-                if self.peek_is('-')
-                    && self.peek_at(1) != Some('-' as u32)
-                    && self.peek_at(1) != Some(']' as u32)
-                {
-                    self.i += 1;
-                    match self.class_atom()? {
-                        ClassAtom::Char(y) if x <= y => Ok(Some(ClassNode::Ranges(vec![(x, y)]))),
-                        _ => Err("Range out of order in character class".into()),
-                    }
-                } else {
-                    Ok(Some(ClassNode::Ranges(vec![(x, x)])))
-                }
+            if c == '|' as u32 {
+                self.i += 1;
+                list.push(Vec::new());
+                continue;
+            }
+            let x = self.class_v_char()?;
+            if let Some(l) = list.last_mut() {
+                l.push(x);
             }
         }
     }
+}
+
+/// Nó de uma classe do modo `v`: as strings (mais longas primeiro), depois os
+/// caracteres, depois a string vazia.
+fn vset_node(v: VSet) -> Node {
+    if v.strings.is_empty() {
+        return Node::Class(v.node);
+    }
+    let mut alts = Vec::new();
+    let has_empty = v.strings.iter().any(Vec::is_empty);
+    let mut t = Strings::default();
+    for s in v.strings {
+        if let Some(&f) = s.first() {
+            t.by_first.entry(f).or_default().push(s);
+        }
+    }
+    for l in t.by_first.values_mut() {
+        l.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        l.dedup();
+    }
+    if !t.by_first.is_empty() {
+        alts.push(Node::Strings(Rc::new(t)));
+    }
+    alts.push(Node::Class(v.node));
+    if has_empty {
+        alts.push(Node::Empty);
+    }
+    Node::Group(Box::new(Node::Alt(alts)), None)
 }
 
 enum ClassAtom {
@@ -1005,19 +1160,13 @@ enum ClassAtom {
 
 /// `\p{...}`: categoria geral, script ou propriedade binária.
 fn property_class(name: &str) -> Option<ClassNode> {
-    if let Some((k, v)) = name.split_once('=') {
-        return match k {
-            "General_Category" | "gc" => unicode::category_mask(v).map(ClassNode::Gc),
-            "Script" | "sc" => unicode::script_index(v).map(ClassNode::Script),
-            "Script_Extensions" | "scx" => unicode::script_index(v).map(ClassNode::ScriptExt),
-            _ => None,
-        };
-    }
-    if let Some(m) = unicode::category_mask(name) {
-        return Some(ClassNode::Gc(m));
-    }
-    if let Some(b) = unicode::binary_prop(name) {
-        return Some(ClassNode::Bin(b));
-    }
-    unicode::binary_table(name).map(ClassNode::Table)
+    let gc = |v: &str| unicode::category_mask(v).map(unicode::category_set);
+    let set = match name.split_once('=') {
+        Some(("General_Category" | "gc", v)) => gc(v),
+        Some(("Script" | "sc", v)) => unicode::script(v),
+        Some(("Script_Extensions" | "scx", v)) => unicode::script_extensions(v),
+        Some(_) => None,
+        None => gc(name).or_else(|| unicode::binary(name)),
+    };
+    set.map(ClassNode::Set)
 }

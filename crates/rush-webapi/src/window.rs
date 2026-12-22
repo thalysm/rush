@@ -10,6 +10,7 @@ use rush_js::embed as E;
 use rush_js::{Runtime, Value};
 
 use crate::dom::{arg, js_str, num_arg, rt_bool, str_arg, to_str, R};
+use crate::encoding::Encoding;
 use crate::state::{with, NavRequest, Purpose, State, Timer, WindowOp};
 use crate::url::{self, Url};
 use crate::wrap::{node_of, wrap_opt};
@@ -284,10 +285,24 @@ pub(crate) fn bytes_of(rt: &mut Runtime, v: Value) -> Result<Vec<u8>, Value> {
     Ok(out)
 }
 
-/// Array JS de números (o prelúdio converte para `Uint8Array`).
+/// `Uint8Array` novo com os bytes.
 pub(crate) fn bytes_value(rt: &mut Runtime, b: &[u8]) -> Value {
-    let vals: Vec<Value> = b.iter().map(|&x| Value::Number(x as f64)).collect();
-    rt.new_array(&vals)
+    E::new_uint8_array(rt, b).unwrap_or(Value::Undefined)
+}
+
+/// `blobPut(url, bytes, tipo)`.
+fn blob_put(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let url = str_arg(rt, args, 0)?;
+    let bytes = bytes_of(rt, arg(args, 1))?;
+    let ty = str_arg(rt, args, 2)?;
+    with(|s| s.blobs.put(&url, bytes, &ty));
+    Ok(Value::Undefined)
+}
+
+fn blob_drop(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let url = str_arg(rt, args, 0)?;
+    with(|s| s.blobs.remove(&url));
+    Ok(Value::Undefined)
 }
 
 fn text_encode(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
@@ -300,60 +315,50 @@ fn text_encode(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(bytes_value(rt, s.as_bytes()))
 }
 
+/// `textDecode(bytes, rótulo)`: texto inteiro, sem a marca de ordem. Rótulo
+/// ausente ou desconhecido: UTF-8.
 fn text_decode(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let b = bytes_of(rt, arg(args, 0))?;
-    let label = match arg(args, 1) {
-        Value::Undefined => String::new(),
-        v => rt
-            .to_rust_string(v)
-            .map_err(|e| e.value)?
-            .to_ascii_lowercase(),
-    };
-    let s = match label.as_str() {
-        "latin1" | "iso-8859-1" | "windows-1252" | "ascii" | "us-ascii" => {
-            b.iter().map(|&c| rush_html::cp1252(c)).collect()
-        }
-        "utf-16le" | "utf-16" => {
-            let u: Vec<u16> = b
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            String::from_utf16_lossy(&u)
-        }
-        _ => {
-            let b = b.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&b);
-            String::from_utf8_lossy(b).into_owned()
-        }
-    };
-    Ok(js_str(rt, &s))
+    let enc = match arg(args, 1) {
+        Value::Undefined => None,
+        v => Encoding::from_label(&to_str(rt, v)?),
+    }
+    .unwrap_or(Encoding::Utf8);
+    // A marca vale mais que o rótulo.
+    let enc = [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be]
+        .into_iter()
+        .find(|e| e.bom(&b) > 0)
+        .unwrap_or(enc);
+    let t = enc.decode(&b[enc.bom(&b)..], false).unwrap_or_default();
+    Ok(js_str(rt, &t))
 }
 
-/// Quantos bytes do fim de `b` são um caractere UTF-8 incompleto (para o
-/// `TextDecoder` com `stream: true`).
-fn utf8_tail(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+/// Nome da codificação de um rótulo, ou `null`.
+fn encoding_name(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let l = str_arg(rt, args, 0)?;
+    Ok(Encoding::from_label(&l).map_or(Value::Null, |e| js_str(rt, e.name())))
+}
+
+/// `decodeStep(bytes, codificação, opções)`: um passo do `TextDecoder`.
+/// Opções: 1 = `fatal`, 2 = vem mais (`stream`), 4 = tira a marca de ordem.
+/// Devolve `[texto, bytes que sobraram]`, ou `null` se `fatal` achou erro.
+fn decode_step(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let b = bytes_of(rt, arg(args, 0))?;
-    let n = b.len();
-    let mut cut = 0;
-    for back in 1..=3.min(n) {
-        let c = b[n - back];
-        if c & 0xc0 == 0x80 {
-            continue;
-        }
-        let need = if c >= 0xf0 {
-            4
-        } else if c >= 0xe0 {
-            3
-        } else if c >= 0xc0 {
-            2
-        } else {
-            1
-        };
-        if need > back {
-            cut = back;
-        }
-        break;
-    }
-    Ok(Value::Number(cut as f64))
+    let l = str_arg(rt, args, 1)?;
+    let flags = num_arg(rt, args, 2)? as u32;
+    let enc = Encoding::from_label(&l).unwrap_or(Encoding::Utf8);
+    let end = b.len() - if flags & 2 != 0 { enc.tail(&b) } else { 0 };
+    let start = if flags & 4 != 0 {
+        enc.bom(&b[..end])
+    } else {
+        0
+    };
+    let Some(t) = enc.decode(&b[start..end], flags & 1 != 0) else {
+        return Ok(Value::Null);
+    };
+    let t = js_str(rt, &t);
+    let rest = Value::Number((b.len() - end) as f64);
+    Ok(rt.new_array(&[t, rest]))
 }
 
 // --------------------------------------------------------------------- URL
@@ -815,17 +820,6 @@ fn fetch_abort(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-fn body_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let id = num_arg(rt, args, 0)? as u32;
-    let t = with(|s| {
-        s.bodies
-            .iter()
-            .find(|b| b.0 == id)
-            .map(|(_, ct, b)| rush_engine::decode_text(b, ct))
-    });
-    Ok(js_str(rt, &t.unwrap_or_default()))
-}
-
 fn body_bytes(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = num_arg(rt, args, 0)? as u32;
     let b = with(|s| s.bodies.iter().find(|b| b.0 == id).map(|b| b.2.clone()));
@@ -1037,6 +1031,12 @@ fn hits(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(rt.new_array(&vals))
 }
 
+/// `constant(nome, valor)`: função que sempre devolve `valor`.
+fn constant(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let name = str_arg(rt, args, 0)?;
+    Ok(E::constant_function(rt, &name, arg(args, 1)))
+}
+
 /// `N.openTab(url, id, features)`; `false`: endereço inválido.
 fn open_tab(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let u = str_arg(rt, args, 0)?;
@@ -1107,22 +1107,6 @@ fn scroll_by(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     if changed {
         crate::dom::call_hook(rt, "scrolled", &[]);
     }
-    Ok(Value::Undefined)
-}
-
-// -------------------------------------------------------------- folhas CSSOM
-
-/// `N.setSheetText(styleEl, css)`: texto da folha de um `<style>` mudado
-/// por `insertRule`/`deleteRule` (CSS-in-JS em modo rápido).
-fn set_sheet_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let Some(id) = node_of(rt, arg(args, 0)) else {
-        return Ok(Value::Undefined);
-    };
-    let css = str_arg(rt, args, 1)?;
-    with(|s| {
-        s.cssom_text.insert(id, css);
-        s.sheets_dirty = true;
-    });
     Ok(Value::Undefined)
 }
 
@@ -1214,17 +1198,6 @@ fn cookie_enabled(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(Value::Bool(true))
 }
 
-fn attach_shadow(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let Some(host) = node_of(rt, arg(args, 0)) else {
-        return Ok(Value::Undefined);
-    };
-    let Some(root) = node_of(rt, arg(args, 1)) else {
-        return Ok(Value::Undefined);
-    };
-    with(|s| s.doc.set_shadow_root(host, root));
-    Ok(Value::Undefined)
-}
-
 fn iframe_set_html(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let Some(node) = node_of(rt, arg(args, 0)) else {
         return Ok(Value::Undefined);
@@ -1273,8 +1246,9 @@ fn post_message_child(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 
 /// Instala as nativas no objeto `N` (para o prelúdio) e as globais diretas.
 fn get_selection_text(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let text = with(|s| s.selection_text.clone());
-    Ok(rt.new_string(&text))
+    let (text, seq) = with(|s| (s.selection_text.clone(), s.selection_seq));
+    let text = rt.new_string(&text);
+    Ok(rt.new_array(&[Value::Number(seq as f64), text]))
 }
 
 fn set_fullscreen_js(_rt: &mut Runtime, _: Value, args: &[Value]) -> R {
@@ -1319,7 +1293,8 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("now", now as rush_js::NativeFn, 0),
         ("textEncode", text_encode, 1),
         ("textDecode", text_decode, 2),
-        ("utf8Tail", utf8_tail, 1),
+        ("encodingName", encoding_name, 1),
+        ("decodeStep", decode_step, 3),
         ("urlParse", url_parse, 2),
         ("urlSet", url_set, 3),
         ("formParse", form_parse, 1),
@@ -1327,6 +1302,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("locHref", loc_href, 0),
         ("navigate", navigate, 2),
         ("openTab", open_tab, 3),
+        ("constant", constant, 2),
         ("windowOp", window_op, 3),
         ("reload", reload, 0),
         ("setUrl", set_url, 1),
@@ -1340,7 +1316,6 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("device", device, 0),
         ("fetch", fetch, 6),
         ("fetchAbort", fetch_abort, 1),
-        ("bodyText", body_text, 1),
         ("bodyBytes", body_bytes, 1),
         ("bodyFree", body_free, 1),
         ("randomBytes", random_bytes, 1),
@@ -1354,11 +1329,11 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("hit", hit, 2),
         ("hits", hits, 2),
         ("viewport", viewport, 0),
-        ("setSheetText", set_sheet_text, 2),
         ("log", log, 1),
         ("error", error, 1),
         ("isDark", is_dark, 0),
         ("nodeId", node_id, 1),
+        ("tokenList", crate::dom::native_token_list, 2),
         ("nodeById", node_by_id, 1),
         ("evalText", eval_text, 2),
         ("cookieEnabled", cookie_enabled, 0),
@@ -1367,12 +1342,19 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("moObserve", crate::mo::observe, 3),
         ("moDisconnect", crate::mo::disconnect, 1),
         ("moTake", crate::mo::take_records, 1),
-        ("attachShadow", attach_shadow, 2),
         ("iframeSetHtml", iframe_set_html, 2),
         ("newRealm", new_realm, 0),
         ("postMessageOpener", post_message_opener, 2),
         ("postMessageChild", post_message_child, 2),
         ("pickFile", crate::dom::pick_file, 1),
+        ("inputFiles", crate::dom::input_files, 1),
+        ("inputFilesSeq", crate::dom::input_files_seq, 1),
+        ("setInputFiles", crate::dom::set_input_files, 2),
+        ("formSubmit", crate::dom::form_submit_native, 2),
+        ("formSubmitting", crate::dom::form_submitting, 1),
+        ("blobPut", blob_put, 3),
+        ("blobDrop", blob_drop, 1),
+        ("contentBox", crate::computed::content_box, 1),
         ("mediaPlay", crate::dom::media_play_js, 1),
         ("mediaSetRate", crate::dom::media_set_rate_js, 2),
         ("setFullscreen", set_fullscreen_js, 1),

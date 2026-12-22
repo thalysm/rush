@@ -281,23 +281,8 @@
     function packValue(v) { return N.packText(JSON.stringify(v)); }
     function unpackValue(bytes) { return bytes == null ? undefined : deserialize(N.unpackText(bytes)); }
 
-    // ------------------------------------------------------- DOMStringList
-    var DOMStringList = G.DOMStringList;
-    if (!DOMStringList) {
-      DOMStringList = iface('DOMStringList');
-      methods(DOMStringList.prototype, {
-        item: function (i) { var l = privOf(this, 'dsl').list; i = i >>> 0; return i < l.length ? l[i] : null; },
-        contains: function (s) { return privOf(this, 'dsl').list.indexOf(String(s)) >= 0; }
-      });
-      getter(DOMStringList.prototype, 'length', function () { return privOf(this, 'dsl').list.length; });
-      if (G.Symbol && Symbol.iterator) def(DOMStringList.prototype, Symbol.iterator, function () { return privOf(this, 'dsl').list.slice()[Symbol.iterator](); });
-    }
     function stringList(arr) {
-      var l = Object.create(DOMStringList.prototype);
-      arr = arr.slice().sort(function (a, b) { return a < b ? -1 : a > b ? 1 : 0; });
-      priv.set(l, { kind: 'dsl', list: arr });
-      for (var i = 0; i < arr.length; i++) Object.defineProperty(l, i, { value: arr[i], enumerable: true });
-      return l;
+      return listOf(G.DOMStringList, arr.slice().sort(function (a, b) { return a < b ? -1 : a > b ? 1 : 0; }));
     }
 
     // ------------------------------------------------------------ eventos

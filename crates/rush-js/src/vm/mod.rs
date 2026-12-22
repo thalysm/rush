@@ -14,6 +14,8 @@ mod interp;
 pub(crate) mod jobs;
 pub(crate) mod module;
 pub(crate) mod ops;
+#[cfg(feature = "perfil")]
+mod perfil;
 pub(crate) mod props;
 pub(crate) mod proxy;
 mod realm;
@@ -227,10 +229,12 @@ pub(crate) struct Syms {
     pub(crate) replace: SymRef,
     pub(crate) search: SymRef,
     pub(crate) split: SymRef,
+    pub(crate) dispose: SymRef,
+    pub(crate) async_dispose: SymRef,
 }
 
 impl Syms {
-    fn all(&self) -> [SymRef; 13] {
+    fn all(&self) -> [SymRef; 15] {
         [
             self.iterator,
             self.async_iterator,
@@ -245,6 +249,8 @@ impl Syms {
             self.replace,
             self.search,
             self.split,
+            self.dispose,
+            self.async_dispose,
         ]
     }
 }
@@ -382,10 +388,14 @@ pub struct Runtime {
     pub(crate) in_native: bool,
     /// `new.target` da chamada nativa atual (`Undefined` se não é `new`).
     pub(crate) native_new_target: Value,
+    /// Operações dos objetos exóticos do embutidor, por etiqueta.
+    pub(crate) exotics: Vec<(u32, crate::heap::ExoticOps)>,
     pub(crate) native_callee: Option<ObjRef>,
     /// Unidades UTF-16 da última string grande usada por RegExp (laços de
     /// `exec` sobre o mesmo texto). Limpo a cada coleta.
     pub(crate) units_cache: Option<(StrRef, Rc<[u16]>)>,
+    /// `RegExp.$1`, `RegExp.lastMatch`...
+    pub(crate) regexp_last: Option<crate::builtins::regexp::LastMatch>,
     console: Option<ConsoleFn>,
     console_hook: Option<ConsoleHook>,
     gc_stress: bool,
@@ -449,6 +459,8 @@ impl Runtime {
             replace: mk_sym(&mut heap, "Symbol.replace"),
             search: mk_sym(&mut heap, "Symbol.search"),
             split: mk_sym(&mut heap, "Symbol.split"),
+            dispose: mk_sym(&mut heap, "Symbol.dispose"),
+            async_dispose: mk_sym(&mut heap, "Symbol.asyncDispose"),
         };
         let mut k = |s: &str| Key::Str(heap.intern_pinned(s));
         let atoms = Atoms {
@@ -509,8 +521,10 @@ impl Runtime {
             native_depth: 0,
             in_native: false,
             native_new_target: Value::Undefined,
+            exotics: Vec::new(),
             native_callee: None,
             units_cache: None,
+            regexp_last: None,
             console: None,
             console_hook: None,
             gc_stress: false,
@@ -626,6 +640,7 @@ impl Runtime {
         strict: bool,
         scope: Option<Rc<StaticScope>>,
         var_global: bool,
+        derived_this: bool,
     ) -> JsResult<Rc<Code>> {
         // Depuração: `RUSH_JS_EVALS=1` imprime o código de cada `eval` direto.
         if std::env::var_os("RUSH_JS_EVALS").is_some() {
@@ -633,7 +648,7 @@ impl Runtime {
             eprintln!("[rush-js evals] {} chars: {s:?}", src.len());
         }
         let t0 = std::time::Instant::now();
-        let prog = crate::parser::parse_eval(src, strict);
+        let prog = crate::parser::parse_eval(src, strict, derived_this);
         crate::perf::update(|p| {
             p.parse_us += crate::perf::us(t0);
             p.parse_bytes += src.len() as u64;
@@ -653,8 +668,14 @@ impl Runtime {
         };
         let script = Rc::new(ScriptInfo::new("eval", Rc::from(src)));
         let t0 = std::time::Instant::now();
-        let compiled =
-            crate::compiler::compile_eval(&mut self.heap, &prog, script.clone(), scope, var_global);
+        let compiled = crate::compiler::compile_eval(
+            &mut self.heap,
+            &prog,
+            script.clone(),
+            scope,
+            var_global,
+            derived_this,
+        );
         crate::perf::update(|p| p.compile_us += crate::perf::us(t0));
         match compiled {
             Ok(c) => Ok(c),
@@ -853,11 +874,33 @@ impl Runtime {
         Value::Object(self.alloc_obj(Object::new(p, ObjKind::Host { tag, id })))
     }
 
+    /// Objeto exótico do embutidor: as propriedades virtuais vêm das
+    /// [`ExoticOps`](crate::embed::ExoticOps) registradas para `tag`; o
+    /// resto (protótipo, propriedades avulsas) é o de `target`.
+    pub fn new_exotic_object(&mut self, tag: u32, id: u64, target: Value) -> Value {
+        Value::Object(self.alloc_obj(Object::new(
+            None,
+            ObjKind::Proxy(Box::new(crate::heap::ProxyData {
+                target,
+                handler: Value::Null,
+                callable: false,
+                ctor: false,
+                native: Some((tag, id)),
+            })),
+        )))
+    }
+
+    pub fn set_exotic_ops(&mut self, tag: u32, ops: crate::heap::ExoticOps) {
+        self.exotics.retain(|(t, _)| *t != tag);
+        self.exotics.push((tag, ops));
+    }
+
     /// Etiqueta e identificador de um objeto do embutidor.
     pub fn host_data(&self, v: Value) -> Option<(u32, u64)> {
         match v {
             Value::Object(o) => match self.heap.obj(o).kind {
                 ObjKind::Host { tag, id } => Some((tag, id[0] as u64 | (id[1] as u64) << 32)),
+                ObjKind::Proxy(ref p) => p.native,
                 _ => None,
             },
             _ => None,
@@ -1189,6 +1232,8 @@ impl Runtime {
             roots.push(Value::Object(c));
         }
         let cleanups = self.heap.collect(&roots, &envs, full, lazy);
+        #[cfg(feature = "perfil")]
+        self.sample(None, "coleta de lixo");
         for reg in cleanups {
             self.jobs.push_back(jobs::Job::Cleanup(reg));
         }

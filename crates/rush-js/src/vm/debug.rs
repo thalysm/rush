@@ -663,7 +663,7 @@ impl Runtime {
             Some((s, e)) => (Some(s), Some(e)),
             None => (None, None),
         };
-        let code = self.compile_eval_src(src, strict, scope, false)?;
+        let code = self.compile_eval_src(src, strict, scope, false, false)?;
         self.run_eval_code(code, env, this, callee, nt)
     }
 }

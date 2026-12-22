@@ -1,11 +1,10 @@
 """Gera src/unicode/tables.rs a partir do `unicodedata` do Python.
 
 Tabelas compactas para o motor JS (sem dependências externas):
-- categoria geral (inícios de faixa + categoria), para \\p{L}, \\p{Lu}...;
 - classe de combinação canônica e decomposições (canônicas e de
   compatibilidade) e pares de composição, para String.prototype.normalize.
 
-Scripts e propriedades binárias: tools/gen_scripts.js.
+As propriedades de \\p{...} vêm de gen_unicode_props.py.
 
 Uso: python tools/gen_unicode.py  (a partir de crates/rush-js)
 """
@@ -15,21 +14,7 @@ import unicodedata as u
 CATS = ["Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No",
         "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So",
         "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co", "Cn"]
-CI = {c: i for i, c in enumerate(CATS)}
-
 MAX = 0x110000
-
-
-def gc_table():
-    starts, cats = [], []
-    prev = None
-    for cp in range(MAX):
-        c = CI[u.category(chr(cp))]
-        if c != prev:
-            starts.append(cp)
-            cats.append(c)
-            prev = c
-    return starts, cats
 
 
 def ccc_table():
@@ -99,7 +84,6 @@ def arr(name, ty, vals, per=16):
 
 
 def main():
-    starts, cats = gc_table()
     ccc = ccc_table()
     dec, pool = decomp_table()
     comp = compose_table()
@@ -110,8 +94,6 @@ def main():
     o.append("#![allow(clippy::unreadable_literal)]")
     o.append("")
     o.append("pub(crate) const CATS: [&str; %d] = [%s];" % (len(CATS), ", ".join('"%s"' % c for c in CATS)))
-    o.append(arr("GC_START", "u32", starts))
-    o.append(arr("GC_CAT", "u8", cats, 32))
     o.append(arr("CCC", "(u32, u32, u8)", ["(%d, %d, %d)" % t for t in ccc], 6))
     o.append(arr("DECOMP_CP", "u32", [e[0] for e in dec]))
     # offset (16 bits) << 8 | len << 1 | compat
@@ -121,7 +103,7 @@ def main():
     path = "src/unicode/tables.rs"
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(o) + "\n")
-    print("ok", len(starts), len(ccc), len(dec), len(pool), len(comp), file=sys.stderr)
+    print("ok", len(ccc), len(dec), len(pool), len(comp), file=sys.stderr)
 
 
 main()

@@ -1,23 +1,18 @@
-//! Propriedades Unicode (categoria geral, scripts, propriedades binárias
-//! comuns) e normalização (NFC/NFD/NFKC/NFKD), sobre tabelas compactas
-//! geradas por `tools/gen_unicode.py` e `tools/gen_scripts.js`. Maiúsculas/minúsculas e as
-//! propriedades que a biblioteca padrão do Rust já tem (`Alphabetic`,
-//! `White_Space`...) vêm dela.
+//! Propriedades Unicode (`\p{...}` das expressões regulares) e normalização
+//! (NFC/NFD/NFKC/NFKD), sobre tabelas compactas geradas por
+//! `tools/gen_unicode_props.py` e `tools/gen_unicode.py`.
 
-mod scripts;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[rustfmt::skip]
+mod props;
 #[rustfmt::skip]
 mod tables;
 
+use props::{GC_CAT, GC_START};
 use tables::*;
-
-/// Índice da categoria geral (posição em `CATS`).
-pub(crate) fn general_category(cp: u32) -> u8 {
-    let i = GC_START.partition_point(|&s| s <= cp);
-    if i == 0 {
-        return 29;
-    }
-    GC_CAT[i - 1]
-}
 
 /// Máscara de categorias para um nome (`L`, `Lu`, `Letter`...).
 pub(crate) fn category_mask(name: &str) -> Option<u32> {
@@ -78,105 +73,115 @@ pub(crate) fn category_mask(name: &str) -> Option<u32> {
             return Some(bit(s));
         }
     }
-    if name == "digit" {
-        return Some(bit("Nd"));
-    }
-    None
-}
-
-/// Posição do script de nome longo ou curto (`Greek`, `Grek`).
-pub(crate) fn script_index(name: &str) -> Option<u8> {
-    // Nome antigo do copta e do herdado (PropertyValueAliases.txt).
-    let name = match name {
-        "Qaac" => "Copt",
-        "Qaai" => "Zinh",
-        n => n,
-    };
-    scripts::NAMES
-        .iter()
-        .position(|(long, short)| *long == name || *short == name)
-        .map(|i| i as u8)
-}
-
-pub(crate) fn in_script(cp: u32, script: u8) -> bool {
-    let i = scripts::RANGES.partition_point(|r| r.0 <= cp);
-    i > 0 && {
-        let (_, b, s) = scripts::RANGES[i - 1];
-        cp <= b && s == script
+    // Apelidos de PropertyValueAliases.txt.
+    match name {
+        "digit" => Some(bit("Nd")),
+        "punct" => category_mask("P"),
+        "cntrl" => Some(bit("Cc")),
+        "Combining_Mark" => category_mask("M"),
+        _ => None,
     }
 }
 
-/// `Script_Extensions`: também os caracteres que vários scripts usam.
-pub(crate) fn in_script_ext(cp: u32, script: u8) -> bool {
-    if in_script(cp, script) {
-        return !in_ranges(cp, &scripts::LOST);
-    }
-    let i = scripts::EXTRA.partition_point(|r| (r.0, r.1) <= (script, cp));
-    i > 0 && {
-        let (s, _, b) = scripts::EXTRA[i - 1];
-        s == script && cp <= b
-    }
-}
+/// Conjunto de code points: faixas inclusivas, ordenadas e disjuntas.
+pub(crate) type CpSet = Rc<[(u32, u32)]>;
 
-/// Faixas de uma propriedade binária das tabelas (`Emoji`, `ID_Start`...).
-pub(crate) fn binary_table(name: &str) -> Option<&'static [(u32, u32)]> {
-    scripts::BINARY
-        .iter()
-        .find(|(long, short, _)| *long == name || *short == name)
-        .map(|t| t.2)
-}
-
-/// Pode começar um nome (`ID_Start`)?
-pub(crate) fn id_start(cp: u32) -> bool {
-    binary_table("ID_Start").is_some_and(|t| in_ranges(cp, t))
-}
-
-/// Pode continuar um nome (`ID_Continue`)?
-pub(crate) fn id_continue(cp: u32) -> bool {
-    binary_table("ID_Continue").is_some_and(|t| in_ranges(cp, t))
-}
-
-/// Propriedades binárias que não precisam de tabela própria.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BinProp {
-    Any,
-    Ascii,
-    Assigned,
-    Alphabetic,
-    Lowercase,
-    Uppercase,
-    WhiteSpace,
-}
-
-pub(crate) fn binary_prop(name: &str) -> Option<BinProp> {
-    Some(match name {
-        "Any" => BinProp::Any,
-        "ASCII" => BinProp::Ascii,
-        "Assigned" => BinProp::Assigned,
-        "Alphabetic" | "Alpha" => BinProp::Alphabetic,
-        "Lowercase" | "Lower" => BinProp::Lowercase,
-        "Uppercase" | "Upper" => BinProp::Uppercase,
-        "White_Space" | "space" => BinProp::WhiteSpace,
-        _ => return None,
-    })
-}
-
-pub(crate) fn in_ranges(cp: u32, r: &[(u32, u32)]) -> bool {
+/// `cp` está no conjunto?
+#[inline]
+pub(crate) fn in_set(cp: u32, r: &[(u32, u32)]) -> bool {
     let i = r.partition_point(|x| x.0 <= cp);
     i > 0 && cp <= r[i - 1].1
 }
 
-pub(crate) fn has_binary(cp: u32, p: BinProp) -> bool {
-    let ch = char::from_u32(cp);
-    match p {
-        BinProp::Any => true,
-        BinProp::Ascii => cp < 0x80,
-        BinProp::Assigned => general_category(cp) != 29,
-        BinProp::Alphabetic => ch.is_some_and(|c| c.is_alphabetic()),
-        BinProp::Lowercase => ch.is_some_and(|c| c.is_lowercase()),
-        BinProp::Uppercase => ch.is_some_and(|c| c.is_uppercase()),
-        BinProp::WhiteSpace => ch.is_some_and(|c| c.is_whitespace()),
+thread_local! {
+    /// Propriedades já descompactadas, pelo deslocamento em `props::DATA`
+    /// (as expressões que usam a mesma propriedade dividem o conjunto).
+    static DECODED: RefCell<HashMap<u32, CpSet>> = RefCell::new(HashMap::new());
+}
+
+fn varint(d: &[u8], i: &mut usize) -> u32 {
+    let (mut v, mut sh) = (0u32, 0);
+    loop {
+        let b = d[*i];
+        *i += 1;
+        v |= u32::from(b & 0x7F) << sh;
+        if b < 0x80 {
+            return v;
+        }
+        sh += 7;
     }
+}
+
+fn prop_set(table: &[props::Prop], name: &str) -> Option<CpSet> {
+    let i = table.binary_search_by(|p| p.0.cmp(name)).ok()?;
+    let (_, off, n) = table[i];
+    Some(DECODED.with(|m| {
+        m.borrow_mut()
+            .entry(off)
+            .or_insert_with(|| {
+                let (mut i, mut prev) = (off as usize, 0);
+                (0..n)
+                    .map(|_| {
+                        let a = prev + varint(props::DATA, &mut i);
+                        prev = a + varint(props::DATA, &mut i);
+                        (a, prev)
+                    })
+                    .collect()
+            })
+            .clone()
+    }))
+}
+
+/// `Script=` (nome longo ou código de quatro letras).
+pub(crate) fn script(name: &str) -> Option<CpSet> {
+    prop_set(&props::SCRIPT, name)
+}
+
+/// `Script_Extensions=`.
+pub(crate) fn script_extensions(name: &str) -> Option<CpSet> {
+    prop_set(&props::SCRIPT_EXT, name)
+}
+
+/// Propriedade binária do ECMA-262 (nome longo ou abreviado).
+pub(crate) fn binary(name: &str) -> Option<CpSet> {
+    prop_set(&props::BINARY, name)
+}
+
+/// Code points de uma máscara de categorias gerais.
+pub(crate) fn category_set(mask: u32) -> CpSet {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (i, &a) in GC_START.iter().enumerate() {
+        if mask & (1 << GC_CAT[i]) == 0 {
+            continue;
+        }
+        let b = GC_START.get(i + 1).map_or(0x10FFFF, |&n| n - 1);
+        match out.last_mut() {
+            Some(l) if l.1 + 1 == a => l.1 = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out.into()
+}
+
+/// Propriedades de strings (`\p{RGI_Emoji}` do modo `v`).
+pub(crate) fn string_prop(name: &str) -> Option<Vec<&'static str>> {
+    let mut out = Vec::new();
+    for (n, off, len) in &props::STRINGS {
+        if *n == name || name == "RGI_Emoji" {
+            let (a, b) = (*off as usize, (*off + *len) as usize);
+            let t = std::str::from_utf8(&props::DATA[a..b]).unwrap_or("");
+            out.extend(t.split('\n'));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub(crate) fn is_id_start(cp: u32) -> bool {
+    binary("ID_Start").is_some_and(|s| in_set(cp, &s))
+}
+
+pub(crate) fn is_id_continue(cp: u32) -> bool {
+    binary("ID_Continue").is_some_and(|s| in_set(cp, &s))
 }
 
 // --------------------------------------------------------- normalização
@@ -350,21 +355,17 @@ mod tests {
     }
 
     #[test]
-    fn categorias() {
-        let l = category_mask("L").unwrap();
-        assert!(l & (1 << general_category('a' as u32)) != 0);
-        assert!(l & (1 << general_category('é' as u32)) != 0);
-        assert!(l & (1 << general_category('1' as u32)) == 0);
-        let bin = |c: u32, p: &str| in_ranges(c, binary_table(p).unwrap());
-        assert!(bin(0x1F600, "Emoji") && !bin(0x1F600, "Dash"));
-        assert!(bin(0x301, "Dia") && bin('a' as u32, "ID_Start"));
-        let sc = |c: char, s: &str| in_script(c as u32, script_index(s).unwrap());
-        assert!(sc('ж', "Cyrillic") && sc('ж', "Cyrl") && sc('ࡀ', "Mandaic"));
-        assert!(!sc('a', "Greek") && sc('1', "Common") && script_index("Klingon").is_none());
-        // Vírgula árabe: `Common`, mas usada em árabe, siríaco e thaana.
-        let scx = |c: char, s: &str| in_script_ext(c as u32, script_index(s).unwrap());
-        assert!(sc('،', "Common") && !scx('،', "Common"));
-        assert!(scx('،', "Arabic") && scx('،', "Thaana") && !scx('،', "Latin"));
-        assert!(scx('a', "Latin") && scx('1', "Common"));
+    fn propriedades() {
+        let l = category_set(category_mask("L").unwrap());
+        assert!(in_set('a' as u32, &l) && in_set('é' as u32, &l) && !in_set('1' as u32, &l));
+        let has = |n: &str, c: u32| in_set(c, &binary(n).unwrap());
+        assert!(has("Emoji", 0x1F600));
+        assert!(has("Diacritic", 0x301));
+        assert!(has("XID_Start", 'x' as u32) && !has("XIDS", '1' as u32));
+        assert!(in_set('ж' as u32, &script("Cyrillic").unwrap()));
+        assert!(in_set(0x710, &script("Syrc").unwrap()));
+        assert!(in_set(0x60C, &script_extensions("Syriac").unwrap()));
+        assert!(script("Klingon").is_none() && binary("emoji").is_none());
+        assert!(string_prop("RGI_Emoji").unwrap().contains(&"👩‍🚀"));
     }
 }

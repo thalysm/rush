@@ -7,6 +7,8 @@ use crate::heap::{NativeFn, ObjKind, Object, CONFIGURABLE, ENUMERABLE, HIDDEN, W
 use crate::value::{Key, Value};
 use crate::vm::Runtime;
 
+pub use crate::heap::ExoticOps;
+
 fn key(rt: &mut Runtime, name: &str) -> Key {
     rt.heap.key_from_rust(name)
 }
@@ -29,6 +31,16 @@ pub fn define_accessor(
     });
     let k = key(rt, name);
     rt.define_accessor(o, k, g, s, ENUMERABLE | CONFIGURABLE);
+}
+
+/// Função nativa `name` que sempre devolve `v`: o `get` de um atributo fixo
+/// (`window.document`). A leitura pelo nome global não chega a chamá-la.
+pub fn constant_function(rt: &mut Runtime, name: &str, v: Value) -> Value {
+    Value::Object(rt.make_native(name, constant, 0, false, v))
+}
+
+pub(crate) fn constant(rt: &mut Runtime, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(rt.callee_data())
 }
 
 /// Como [`define_accessor`], com um dado associado às duas funções (lido

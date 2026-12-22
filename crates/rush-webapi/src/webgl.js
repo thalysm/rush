@@ -134,6 +134,7 @@
     if (typeof x === 'number') return x;
     if (ArrayBuffer.isView(x)) return off ? x.subarray(off) : x;
     if (x instanceof ArrayBuffer) return new Uint8Array(x);
+    if (x._bmp && x._bmp !== 1) return ['canvas', N.nodeId(x._bmp)];
     var tag = String(x.tagName || '').toUpperCase();
     if (tag === 'IMG') {
       var src = x.getAttribute('src') || '';

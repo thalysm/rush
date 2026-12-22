@@ -1,7 +1,7 @@
 //! `Function` e `Function.prototype` (call, apply, bind, toString).
 
 use crate::heap::{Bound, ObjKind, Object, CONFIGURABLE};
-use crate::value::{Key, Value};
+use crate::value::{Key, ObjRef, Value};
 use crate::vm::Runtime;
 
 use super::{arg, constructor, method, sym_method, NResult};
@@ -145,11 +145,34 @@ fn bind(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
     Ok(Value::Object(b))
 }
 
+/// Texto de um embutido. O nome só entra se for um nome de propriedade
+/// (`get $&` do RegExp não é): a gramática de NativeFunction.
+fn native_text(rt: &Runtime, o: ObjRef) -> String {
+    let n = match crate::vm::props::get_data_quiet(rt, o, rt.atoms.name) {
+        Some(Value::String(s)) => rt.heap.str(s).to_rust(),
+        _ => String::new(),
+    };
+    let bare = n
+        .strip_prefix("get ")
+        .or_else(|| n.strip_prefix("set "))
+        .unwrap_or(&n);
+    let ok = bare.starts_with('[')
+        || (!bare.starts_with(|c: char| c.is_ascii_digit())
+            && bare
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')));
+    let n = if ok { n.as_str() } else { "" };
+    format!("function {n}() {{ [native code] }}")
+}
+
 fn to_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let Value::Object(o) = this else {
         return Err(rt.type_error("Function.prototype.toString requires that 'this' be a Function"));
     };
     let text = match &rt.heap.obj(o).kind {
+        // Os embutidos escritos em JavaScript (`rush:`) se apresentam como
+        // os outros.
+        ObjKind::Function(c) if c.info.script.name.starts_with("rush:") => native_text(rt, o),
         ObjKind::Function(c) => {
             let (s, e) = c.info.src_range;
             let src = &c.info.script.source;
@@ -160,14 +183,7 @@ fn to_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
         // Funções ligadas e Proxies chamáveis não têm nome no texto (V8).
         ObjKind::Bound(_) => "function () { [native code] }".to_string(),
         ObjKind::Proxy(p) if p.callable => "function () { [native code] }".to_string(),
-        ObjKind::Native(_) => {
-            let nk = rt.atoms.name;
-            let n = match crate::vm::props::get_data_quiet(rt, o, nk) {
-                Some(Value::String(s)) => rt.heap.str(s).to_rust(),
-                _ => String::new(),
-            };
-            format!("function {n}() {{ [native code] }}")
-        }
+        ObjKind::Native(_) => native_text(rt, o),
         _ => {
             return Err(
                 rt.type_error("Function.prototype.toString requires that 'this' be a Function")
