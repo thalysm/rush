@@ -78,12 +78,14 @@ impl NavPerf {
         self.frames += 1;
         if self.first_frame.is_none() {
             self.first_frame = Some(self.since(Instant::now()));
+            crate::navlog::mark(|| "renderer: primeiro quadro".into());
         }
     }
 
     pub fn loaded(&mut self) {
         if self.loaded.is_none() {
             self.loaded = Some(self.since(Instant::now()));
+            crate::navlog::mark(|| "renderer: carregada".into());
         }
     }
 

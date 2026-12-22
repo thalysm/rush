@@ -615,6 +615,41 @@ impl Transport {
         }
     }
 
+    /// Abre a conexão de `url` antes do primeiro pedido, se ainda não há uma.
+    pub fn preconnect(&self, url: &Url, clock: Clock) {
+        if url.scheme() != "https" || !self.http2 {
+            return;
+        }
+        let Some(host) = url.host_str() else { return };
+        let proxy = self.proxy_for(url);
+        let key = Self::key_of(url, proxy.as_ref());
+        if self.h2_for(&key, url, proxy.is_some()).is_some() {
+            return;
+        }
+        {
+            let mut p = lock(&self.pool.st);
+            let ready = p.idle.get(&key).is_some_and(|v| !v.is_empty());
+            // Quem chegar enquanto isso espera por esta conexão.
+            if ready || !p.connecting.insert(key.clone()) {
+                return;
+            }
+        }
+        let hop = Hop {
+            method: "GET",
+            url,
+            headers: &[],
+            body: None,
+            priority: 4,
+            clock,
+        };
+        let r = self.dial(url, host, proxy.as_ref(), true, &hop);
+        if let Ok(Dialed::H1(c)) = r {
+            self.pool.put(&key, c);
+        }
+        lock(&self.pool.st).connecting.remove(&key);
+        self.pool.cv.notify_all();
+    }
+
     fn proxy_for(&self, url: &Url) -> Option<ProxyAddr> {
         self.proxy.for_url(url)
     }

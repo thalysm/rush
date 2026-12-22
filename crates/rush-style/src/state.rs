@@ -23,6 +23,25 @@ thread_local! {
     static ALL: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Os estados desta thread, para repassar a outra: apertados, forçados e
+/// "todos ativos".
+pub(crate) type Snapshot = (Vec<NodeId>, Vec<(NodeId, u8)>, bool);
+
+pub(crate) fn snapshot() -> Snapshot {
+    (
+        PRESSED.with(|p| p.borrow().clone()),
+        FORCED.with(|f| f.borrow().clone()),
+        ALL.with(Cell::get),
+    )
+}
+
+pub(crate) fn restore((pressed, forced, all): &Snapshot) {
+    PRESSED.with(|p| p.borrow_mut().clone_from(pressed));
+    FORCED.with(|f| f.borrow_mut().clone_from(forced));
+    ANY.with(|a| a.set(!forced.is_empty()));
+    ALL.with(|a| a.set(*all));
+}
+
 /// Estados forçados de `n` (`HOVER | ACTIVE | FOCUS`).
 pub fn forced(n: NodeId) -> u8 {
     if !ANY.with(Cell::get) {
@@ -85,7 +104,7 @@ pub fn set_pressed(doc: &Document, author: &[Stylesheet], node: Option<NodeId>) 
         return changed;
     }
     let mut watched = Vec::new();
-    for rule in author.iter().flat_map(|s| &s.rules) {
+    for rule in author.iter().flat_map(|s| s.rules.iter()) {
         for s in &rule.selectors {
             walk(s, &mut watched);
         }

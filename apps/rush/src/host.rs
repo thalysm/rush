@@ -1732,6 +1732,8 @@ pub fn fetch_navigation(
 ) -> Result<NavFetch, String> {
     let mut sink = NavSink {
         no_downloads: !downloads,
+        // Num quadro, a primeira parte dos pedidos é outra página.
+        top: req.top_site.is_none(),
         ..NavSink::default()
     };
     // Service Worker ativo para a URL responde primeiro (quebrado ou
@@ -1808,6 +1810,10 @@ struct NavSink {
     /// O usuário desistiu no "salvar como": nada a mostrar nem baixar.
     canceled: bool,
     no_downloads: bool,
+    /// Documento de uma aba (não de um `<iframe>`).
+    top: bool,
+    /// Adianta as folhas do `<head>` enquanto o resto chega.
+    preload: Option<crate::preload::Scanner>,
 }
 
 impl BodySink for NavSink {
@@ -1835,6 +1841,9 @@ impl BodySink for NavSink {
                 return false;
             }
         }
+        if self.top && self.download.is_none() {
+            self.preload = crate::preload::Scanner::new(&head);
+        }
         self.head = Some(head);
         true
     }
@@ -1860,6 +1869,9 @@ impl BodySink for NavSink {
         }
         let room = rush_ipc::MAX_BODY.saturating_sub(self.body.len());
         self.body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if let Some(p) = &mut self.preload {
+            p.feed(&self.body);
+        }
         // Documento sem fim: fica o que coube.
         chunk.len() <= room
     }

@@ -22,9 +22,9 @@ use crate::state::{with, State};
 /// Estado WebGL da página.
 #[derive(Default)]
 pub(crate) struct GlState {
-    pub ctxs: HashMap<NodeId, Context>,
+    pub ctxs: rush_dom::NodeMap<Context>,
     /// Contextos perdidos (`WEBGL_lose_context`): versão e atributos para restaurar.
-    pub lost: HashMap<NodeId, (u32, Attrs)>,
+    pub lost: rush_dom::NodeMap<(u32, Attrs)>,
     /// Decodificador de imagens (posto pelo embutidor).
     pub decoder: Option<Arc<dyn ImageDecoder>>,
     /// Imagens decodificadas para texturas, por URL.

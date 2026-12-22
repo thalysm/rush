@@ -178,6 +178,14 @@ impl Csp {
                 .any(|s| s.eq_ignore_ascii_case("'unsafe-inline'"))
     }
 
+    /// [`Csp::allows_url`] com os endereços em texto.
+    pub fn allows(&self, directive: &str, url: &str, page_url: &str) -> bool {
+        match (Url::parse(url), Url::parse(page_url)) {
+            (Ok(u), Ok(p)) => self.allows_url(directive, &u, &p),
+            _ => false,
+        }
+    }
+
     /// A política permite carregar `url` para `directive` (ex.: `"script-src"`, `"img-src"`)?
     pub fn allows_url(&self, directive: &str, url: &Url, page_url: &Url) -> bool {
         if self.blocks_mixed_content() && page_url.scheme() == "https" && url.scheme() == "http" {

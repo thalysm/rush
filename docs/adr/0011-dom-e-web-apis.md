@@ -36,6 +36,13 @@ Tudo o que liga o JS ao documento mora em `crates/rush-webapi`:
   observadores, `location`/`history`/`navigator`, `Storage`, `Intl` mínimo quando o
   motor ainda não tem).
 
+O `prelude.js` e as partes dele (perto de 770 KB) são montados e compilados
+para bytecode pelo `build.rs`, com o próprio `rush-js`, e vão prontos no
+executável; cada função só é lida na primeira chamada. Criar o ambiente de uma
+página caiu de 68 para 20 ms. Um erro de sintaxe ali quebra a compilação. O
+bytecode só entra por `include_bytes!`: o motor confia nele, e nada vindo de
+fora do executável pode passar por esse caminho.
+
 O `rush-js` ganhou só `src/embed.rs` (acessores, construtores, protótipos,
 `object_alive` para referências fracas, `js_running` para o ponto de
 verificação de microtarefas) — a API de embutidor que faltava.

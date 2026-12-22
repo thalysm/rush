@@ -419,3 +419,30 @@ fn map_com_chaves_numericas_nao_degrada() {
     let s = t.elapsed().as_secs_f64();
     assert!(s < 1.0, "{s} s");
 }
+
+/// O laço curto (`vm/fast.rs`) resolve o caso comum e devolve o resto ao
+/// completo: cada caso cruza essa fronteira depois de o cache aquecer.
+#[test]
+fn laco_curto_devolve_o_que_nao_e_comum() {
+    check(&[
+        // Chamadas: argumentos a menos e a mais, `this`, retorno em construtor.
+        ("function f(a, b) { return [a, b, arguments.length].join() } let r; for (let i = 0; i < 50; i++) r = f(i) + '|' + f(i, 1, 2); return r", "49,,1|49,1,3"),
+        ("const o = { v: 2, m() { return this.v } }, m = o.m; let n = 0; for (let i = 0; i < 50; i++) n += o.m(); try { m() } catch (e) { return n + (e instanceof TypeError ? '' : ' ok') }", "undefined"),
+        ("function P(x) { this.x = x; if (x > 40) return { x: -1 } } let n = 0; for (let i = 0; i < 50; i++) n += new P(i).x; return n", "811"),
+        ("function* g() { for (let i = 0; i < 3; i++) yield i } let s = ''; for (let k = 0; k < 20; k++) s = [...g()].join(); return s", "0,1,2"),
+        ("let n = 0; const f = d => d ? 1 + f(d - 1) : 0; for (let i = 0; i < 20; i++) n += f(30); return n", "600"),
+        // Exceção que atravessa quadros simples.
+        ("const t = i => { if (i === 30) throw i; return i }, u = i => t(i) + 1; let n = 0; for (let i = 0; i < 50; i++) try { n += u(i) } catch (e) { n += 1000 * e } finally { n++ } return n", "31294"),
+        // Literais com o cache de forma, e a forma que muda no meio.
+        ("const f = i => i === 30 ? { b: i, a: 0 } : { a: i, b: 1 }; const s = []; for (let i = 28; i < 32; i++) s.push(JSON.stringify(f(i))); return s.join('')", "{\"a\":28,\"b\":1}{\"a\":29,\"b\":1}{\"b\":30,\"a\":0}{\"a\":31,\"b\":1}"),
+        ("let r; for (let i = 0; i < 40; i++) r = { a: 1, __proto__: { z: i }, a: 2, get g() { return 3 } }; return [r.a, r.z, r.g, Object.keys(r)].join()", "2,39,3,a,g"),
+        // Índices: buraco, fora do fim, negativo, texto e par substituto.
+        ("const a = [1, , 3]; Array.prototype[1] = 'p'; let s; for (let i = 0; i < 40; i++) s = [a[0], a[1], a[3], a[-1], a['2']].join(); delete Array.prototype[1]; return s", "1,p,,,3"),
+        ("const t = 'aç😀'; let s; for (let i = 0; i < 40; i++) s = [t[0], t[1], t[2] + t[3], t[4], t['length'], t.charCodeAt(9)].join(); return s", "a,ç,😀,,4,NaN"),
+        // `for…in` com protótipo que ganha propriedade enumerável no meio.
+        ("const k = o => { let s = ''; for (const n in o) s += n; return s }; let a; for (let i = 0; i < 40; i++) a = k({ x: 1, y: 2 }); Object.prototype.w = 1; const b = k({ x: 1 }); delete Object.prototype.w; return a + ' ' + b + ' ' + k(Object.create({ q: 1 }))", "xy xw q"),
+        // Nativas trocadas e argumentos que não são números.
+        ("let n = 0; for (let i = 0; i < 40; i++) n = Math.max(i, 3, { valueOf: () => 70 }); const m = Math.max; Math.max = () => 'x'; const x = Math.max(1, 2); Math.max = m; return [n, x, Math.max(), Math.max(1, NaN), Object.is(Math.max(-0, 0), 0), Object.is(Math.min(0, -0), -0), Math.round(-0.4) === 0, Math.round(2.5), Math.imul(-5, 0xffffffff)].join()", "70,x,-Infinity,NaN,true,true,true,3,5"),
+        ("let r; for (let i = 0; i < 40; i++) r = [2147483647 + 1, -2147483648 - 1, 65536 * 65536, 1 << 31, 1 >>> 0, -1 >>> 0, 5 % 0, -4 % 2, 1e10 | 0].map(v => Object.is(v, -0) ? '-0' : v).join(); return r", "2147483648,-2147483649,4294967296,-2147483648,1,4294967295,NaN,-0,1410065408"),
+    ]);
+}

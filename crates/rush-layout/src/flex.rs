@@ -356,7 +356,7 @@ impl<'a> Lay<'a> {
             || matches!(self.doc.tag(node), Some("a" | "input" | "textarea" | "select" | "button"))
             // Caixas pedidas pelo motor (hover, animações) e fundos marcados
             // precisam do tamanho final.
-            || s.anchor
+            || self.wants_box(node, s)
             || s.will_animate
             || s.paint_tag & rush_style::TAG_BOX != 0
         {

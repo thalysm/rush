@@ -25,8 +25,8 @@ mas ainda erra em muitas páginas e não está pronto para uso diário.
 
 - **Plataforma:** Windows 10/11 é a única testada continuamente. Parte do
   código já tem caminhos para Linux e macOS, sem garantia de compilar.
-- **JavaScript:** o `rush-js` passa em cerca de 74% do
-  [test262](https://github.com/tc39/test262) oficial (36 313 de 49 069 casos).
+- **JavaScript:** o `rush-js` passa em cerca de 80% do
+  [test262](https://github.com/tc39/test262) oficial (39 077 de 49 069 casos).
 - **Identidade:** o Rush se apresenta como Rush (User-Agent e Client Hints).
   Ele não finge ser o Chrome: quando um site quebra, a correção é implementar
   o padrão web que falta, não imitar outro navegador.
@@ -63,7 +63,15 @@ Situação em 22 de dezembro de 2026.
   depurador, rede, armazenamento, desempenho e tela responsiva.
 - Captura de tela (`Ctrl Shift S`): elemento, área livre, área visível ou a página
   inteira, para copiar ou baixar em PNG.
-- WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker e MSE.
+- Troca de página rápida: a conexão abre ao apertar o mouse, o CSS é pedido
+  assim que o HTML começa a chegar, os estilos são calculados em vários núcleos e
+  uma linha no topo da página mostra que o clique valeu.
+- WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker, MSE e WebCrypto
+  (AES, RSA, curvas elípticas, HMAC, HKDF e PBKDF2, tudo pela CNG do Windows).
+- Imagens animadas (GIF, WebP e APNG), que param fora da tela, e o ícone de
+  cada site na aba (PNG, ICO, SVG).
+- Edição de texto rico (`contenteditable`), com desfazer, colar formatado e
+  editores como o CKEditor.
 - Campos de formulário completos, com calendário, relógio e seletor de cor
   próprios: datas, horas, cores, listas, menus com grupos, arquivos e
   `form.reset()`.
@@ -121,8 +129,10 @@ O detalhe de cada frente está em [docs/plano-completo.md](docs/plano-completo.m
 | TLS e certificados | TLS do sistema operacional (`native-tls`: SChannel no Windows) |
 | Vídeo H.264 | Media Foundation do Windows (`rush-codec`) |
 | Áudio | `symphonia` |
-| PNG, JPEG, GIF, WebP | `image` |
-| Rasterização de glifos TrueType | `fontdue` |
+| PNG, JPEG, GIF, WebP, BMP, ICO | `image` |
+| Rasterização de glifos TrueType | `fontdue`, `ttf-parser` |
+| Criptografia da Web (`crypto.subtle`) | CNG do Windows |
+| Alocador de memória | `mimalloc` |
 | Janela e eventos | `winit` + `softbuffer` |
 
 Criptografia própria está fora de questão. As bibliotecas externas ficam
@@ -271,7 +281,7 @@ crates/
   rush-vault       cofre de senhas e endereços
   rush-storage     armazenamento persistente (IndexedDB, Cache API)
   rush-text        fontes do sistema e escolha de face
-  rush-image       imagens (PNG, JPEG, GIF, WebP)
+  rush-image       imagens (PNG, JPEG, GIF, WebP, BMP, ICO)
   rush-media       demux de MP4
   rush-codec       decodificação de vídeo
   rush-cdm         EME: Clear Key e ponto de encaixe de CDMs
@@ -294,7 +304,7 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 - Páginas com animação contínua ainda gastam bem mais CPU do que deveriam:
   35 a 56% de um núcleo nos dois sites de referência com a página parada
   (antes da última rodada, cerca de 70%). Medida feita com a máquina ocupada.
-- SVG: faltam `<text>`, filtros e `<image>` embutida.
+- SVG: faltam filtros, `<textPath>` e `<image>` com endereço da rede.
 - Sem GPU: a pintura é por CPU, de propósito
   ([ADR 0006](docs/adr/0006-renderizacao-por-cpu.md)).
 - WebGL roda na CPU: cenas leves vão bem, PBR e jogos em tela cheia ficam

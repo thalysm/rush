@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use rush_core::motion::{SCROLL_MS, SCROLL_PAGE_MS};
 use rush_core::{FrameClock, SmoothScroll};
+use rush_engine::live::{Prepared, StyleSeed};
 use rush_engine::Change;
 use rush_engine::{
     BodySink, Destination, FetchedImage, ImageStore, Live, Page, Request, Resource, ResourceLoader,
@@ -41,7 +42,7 @@ use rush_text::{DocFonts, Fonts};
 use rush_webapi::{DomMutation, MediaCmd, Modifiers, PickedFileData};
 
 use crate::convert;
-use crate::js::PageJs;
+use crate::js::{PageJs, WarmJs};
 use crate::platform_ipc::IpcPlatform;
 use crate::raster::{self, PageRaster};
 use crate::webfonts::{self, Fetch};
@@ -440,6 +441,7 @@ enum Event {
         cosmetics: Option<filter::Cosmetics>,
         /// Um PDF: `result` é a página do leitor e este, o arquivo.
         pdf: Option<Vec<u8>>,
+        prepared: Option<Box<(Prepared, StyleSeed)>>,
     },
     /// Resultado da thread do PDF aberto.
     Pdf {
@@ -465,6 +467,8 @@ enum Event {
     LoadDone {
         nav: u64,
     },
+    /// Próximo quadro de uma imagem animada.
+    Anim(anim::Ready),
     /// O JS tem trabalho (resposta de rede).
     Js,
     Quit,
@@ -504,6 +508,7 @@ impl Surface {
     }
 }
 
+mod anim;
 mod autofill;
 mod debug;
 mod devtools;
@@ -517,6 +522,8 @@ mod shot;
 struct PageState {
     page: Page,
     live: Option<Live>,
+    /// Estilos do primeiro quadro, vindos da thread de carga.
+    prepared: Option<Box<Prepared>>,
     generation: u64,
     scroll: SmoothScroll,
     scroll_y: f32,
@@ -547,6 +554,7 @@ struct PageState {
     last_image_sync_at: Instant,
     force_image_sync: bool,
     pending_image_invalidate: bool,
+    pending_image_keys: HashSet<String>,
     restoring_images: HashSet<String>,
     /// Último layout do zero e quanto custou (para espaçar os próximos).
     last_rebuild: Instant,
@@ -578,6 +586,14 @@ fn journal_changes(p: &PageState) -> Option<&[Change]> {
 struct CaptureReq {
     max_height: u32,
     deadline: Instant,
+}
+
+/// Ambiente JS criado enquanto o documento da navegação `nav` é lido.
+struct Warm {
+    nav: u64,
+    url: String,
+    privileged: bool,
+    js: WarmJs,
 }
 
 /// Opções vindas do navegador (`Init`).
@@ -620,6 +636,8 @@ struct Renderer {
     devtools: devtools::Agent,
     /// Modo leitura: quando conferir de novo se a página é um artigo.
     reading: reading::Watch,
+    /// Ícones candidatos já pedidos para esta página.
+    icon_urls: Vec<String>,
     /// O PDF aberto, se o documento é um.
     pdf: Option<pdf::Viewer>,
     /// Captura de tela (`renderer/shot.rs`).
@@ -627,6 +645,8 @@ struct Renderer {
     /// `<iframe>` em outros processos (`renderer/frames.rs`).
     frames: frames::Side,
     fill: autofill::Autofill,
+    /// Imagens animadas (`renderer/anim.rs`).
+    anims: anim::Anims,
     out: Arc<Out>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
@@ -679,6 +699,8 @@ struct Renderer {
     profile: Option<Profile>,
     has_opener: bool,
     preloaded_storage: Option<Vec<(String, String)>>,
+    /// Ambiente JS da página que está sendo lida (`warm_js`).
+    warm: Option<Warm>,
     /// Último clique ou tecla da pessoa (ativação para `window.open`).
     last_gesture: Option<Instant>,
     /// Porta de plataforma (IndexedDB, Cache API, permissões...).
@@ -800,6 +822,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
     let mut r = Renderer {
         devtools: Default::default(),
         reading: Default::default(),
+        icon_urls: Vec::new(),
         pdf: None,
         out,
         tx,
@@ -839,6 +862,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         shot: shot::Shot::default(),
         frames: frames::Side::default(),
         fill: autofill::Autofill::default(),
+        anims: anim::Anims::default(),
         epoch: Instant::now(),
         clock: FrameClock::new(120.0),
         capture: None,
@@ -850,6 +874,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         profile: std::env::var_os("RUSH_PROFILE_RENDERER").map(|_| Profile::new(0)),
         has_opener: false,
         preloaded_storage: None,
+        warm: None,
         last_gesture: None,
         platform,
         service_worker: None,
@@ -1135,6 +1160,7 @@ impl Renderer {
                 break;
             }
             let t0 = Instant::now();
+            self.anim_step();
             if self.scrolling() {
                 self.maybe_frame();
             }
@@ -1144,9 +1170,15 @@ impl Renderer {
             self.perf.js(t1 - t_js);
             if !self.scrolling() {
                 if let Some(p) = self.page.as_mut() {
+                    let keys = std::mem::take(&mut p.pending_image_keys);
                     if std::mem::take(&mut p.pending_image_invalidate) {
                         if let Some(l) = p.live.as_mut() {
                             l.invalidate();
+                        }
+                        self.full = true;
+                    } else if !keys.is_empty() {
+                        if let Some(l) = p.live.as_mut() {
+                            l.images_arrived(&p.page, &keys);
                         }
                         self.full = true;
                     }
@@ -1270,6 +1302,9 @@ impl Renderer {
             if self.dirty() {
                 return Duration::ZERO;
             }
+            if let Some(t) = self.anims.wake() {
+                sooner(t);
+            }
             let now = self.now();
             if let Some(t) = self.clock.next(now, self.wanted_frame(now), true) {
                 sooner(self.epoch + Duration::from_secs_f64(t.max(0.0) / 1000.0));
@@ -1296,8 +1331,18 @@ impl Renderer {
                 requested_images,
                 cosmetics,
                 pdf,
+                prepared,
             } => {
-                self.on_loaded(nav, url, error, result, fonts, requested_images, pdf);
+                self.on_loaded(
+                    nav,
+                    url,
+                    error,
+                    result,
+                    fonts,
+                    requested_images,
+                    pdf,
+                    prepared,
+                );
                 if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
                     p.cosmetics = cosmetics;
                 }
@@ -1334,25 +1379,49 @@ impl Renderer {
                         p.pending_images = p.pending_images.saturating_sub(1);
                     }
                     if !images.is_empty() {
-                        for item in images {
+                        let keys: HashSet<String> = images.iter().map(|i| i.key.clone()).collect();
+                        let had = p.page.images.len();
+                        let new = keys
+                            .iter()
+                            .filter(|k| !p.page.images.contains_key(k.as_str()))
+                            .count();
+                        for mut item in images {
                             p.restoring_images.remove(&item.key);
+                            if let Some(bytes) = item.animated.take() {
+                                let img = &item.picture.image;
+                                let size = (img.width, img.height);
+                                self.anims.start(item.key.clone(), bytes, size, &self.tx);
+                            }
                             p.image_store.insert_fetched(item, &mut p.page.images);
                         }
                         p.page.stats.images = p.page.images.len();
+                        // Alguma saiu para dar lugar a estas: quem a usava
+                        // também muda.
+                        let evicted = p.page.images.len() < had + new;
                         if let Some(js) = p.js.as_mut() {
-                            js.web().layout_inputs_changed();
+                            if evicted {
+                                js.web().layout_inputs_changed();
+                            } else {
+                                js.web().images_arrived(&p.page, &keys);
+                            }
                         }
                         if scrolling {
-                            p.pending_image_invalidate = true;
+                            p.pending_image_invalidate |= evicted;
+                            p.pending_image_keys.extend(keys);
                         } else {
                             if let Some(l) = p.live.as_mut() {
-                                l.invalidate();
+                                if evicted {
+                                    l.invalidate();
+                                } else {
+                                    l.images_arrived(&p.page, &keys);
+                                }
                             }
                             self.full = true;
                         }
                     }
                 }
             }
+            Event::Anim(r) => self.anims.ready(r),
             Event::Fonts {
                 nav,
                 fonts,
@@ -1411,6 +1480,7 @@ impl Renderer {
             ToRenderer::Picked(a) => self.picked(&a),
             ToRenderer::Reader(msg) => self.reader_message(&msg),
             ToRenderer::Commit(c) => self.commit(c),
+            ToRenderer::Expect { nav, url } => self.expect(nav, url),
             ToRenderer::Resize { view, surface } => {
                 self.view = view;
                 self.surface = surface.and_then(|s| {
@@ -1453,6 +1523,7 @@ impl Renderer {
                     // Segundo plano: solta layout, raster, bitmaps decodificados e
                     // roda GC no runtime JS para devolver memória ao SO.
                     self.raster.release();
+                    self.anims.clear();
                     if let Some(p) = self.page.as_mut() {
                         p.live = None;
                         p.image_store.evict_all(&mut p.page.images);
@@ -1524,6 +1595,7 @@ impl Renderer {
                 }
             }
             ToRenderer::Stop => {
+                self.warm = None;
                 self.nav = self.nav.saturating_add(1);
                 self.loader.set_nav(self.nav);
             }
@@ -1746,6 +1818,7 @@ impl Renderer {
         if c.nav < self.nav {
             return;
         }
+        crate::navlog::mark(|| format!("renderer: recebeu {}", c.url));
         self.nav = c.nav;
         self.shot_release();
         self.perf.reset();
@@ -1756,7 +1829,7 @@ impl Renderer {
             }
         }
         self.send_media_cmds(media_cmds);
-        self.page = None;
+        let old = self.page.take();
         self.frames.reset();
         self.pdf = None;
         self.hover_link = None;
@@ -1765,6 +1838,14 @@ impl Renderer {
         let nav = c.nav;
         let url = c.url.clone();
         let error = c.error.clone();
+        let is_error = error.is_some();
+        let js = self.wants_js(&url, is_error, pdf::is_pdf(&c.content_type));
+        let plan = LoadPlan {
+            js,
+            viewport: (self.view.width, self.view.height),
+            device: rush_css::device(),
+            units: rush_style::export_units(),
+        };
         if error.is_none() {
             if let Ok(mut d) = self.loader.doc.lock() {
                 *d = Some(Resource {
@@ -1780,12 +1861,83 @@ impl Renderer {
         let loader = self.loader.clone();
         let platform = self.platform.clone();
         let tx = self.tx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("rush-load".into())
-            .spawn(move || load(nav, url, error, loader, &platform, tx));
+        let spawned = std::thread::Builder::new().name("rush-load".into()).spawn({
+            let url = url.clone();
+            move || load(nav, url, error, loader, &platform, tx, plan)
+        });
         if spawned.is_err() {
             eprintln!("rush --renderer: não foi possível criar a thread de carga");
         }
+        // Enquanto a outra thread lê o HTML e o CSS, esta não tem o que
+        // fazer: o ambiente JS leva mais de 100 ms para nascer.
+        // Se o pedido foi anunciado ([`Self::expect`]), já nasceu.
+        let ready = self.warm.take();
+        if js {
+            let privileged = !is_error && crate::privileged::is_privileged(&url);
+            let warm = ready
+                .filter(|w| w.nav == nav && w.url == url && w.privileged == privileged)
+                .unwrap_or_else(|| Warm {
+                    nav,
+                    js: self.warm_js(&url, nav, privileged),
+                    url,
+                    privileged,
+                });
+            self.platform
+                .bind(warm.js.platform_inbox(), warm.js.waker());
+            self.warm = Some(warm);
+            crate::navlog::mark(|| "renderer: ambiente JS pronto".into());
+        }
+        // Soltar uma página grande leva dezenas de ms: só agora, com a outra
+        // thread já lendo a nova.
+        drop(old);
+        crate::navlog::mark(|| "renderer: página anterior solta".into());
+    }
+
+    /// O documento de `url` foi pedido à rede: o ambiente JS dele nasce
+    /// enquanto isso. A página que está aí continua valendo.
+    fn expect(&mut self, nav: u64, url: String) {
+        self.warm = None;
+        if nav < self.nav || self.frames.inner() || !self.wants_js(&url, false, false) {
+            return;
+        }
+        let privileged = crate::privileged::is_privileged(&url);
+        self.warm = Some(Warm {
+            nav,
+            js: self.warm_js(&url, nav, privileged),
+            url,
+            privileged,
+        });
+        crate::navlog::mark(|| "renderer: ambiente JS adiantado".into());
+    }
+
+    /// A página roda JS? As internas não, exceto as privilegiadas
+    /// (configurações, histórico, favoritos, downloads) e o leitor de PDF,
+    /// que sempre rodam. As de erro do navegador seguem a preferência (o
+    /// script delas é nosso: "Avançado").
+    fn wants_js(&self, url: &str, error: bool, pdf: bool) -> bool {
+        (self.cfg.js && (error || !url.starts_with("about:")))
+            || (!error && crate::privileged::is_privileged(url))
+            || pdf
+    }
+
+    fn warm_js(&self, url: &str, nav: u64, privileged: bool) -> WarmJs {
+        let tx = Mutex::new(self.tx.clone());
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Ok(t) = tx.lock() {
+                let _ = t.send(Event::Js);
+            }
+        });
+        let loader: Arc<dyn ResourceLoader> = self.loader.clone();
+        let fonts = DocFonts::new(self.fonts.clone(), webfonts::owner(0, nav));
+        WarmJs::new(
+            url,
+            loader,
+            (self.view.width, self.view.height),
+            waker,
+            Some(self.platform.clone() as Arc<dyn rush_webapi::PlatformPort>),
+            (!privileged).then(|| self.frames.itself()),
+            Rc::new(fonts),
+        )
     }
 
     /// Preferências do usuário: JS e movimento valem na próxima página; o
@@ -1795,6 +1947,7 @@ impl Renderer {
         rush_engine::set_prefers_reduced_motion(p.reduced_motion);
         if rush_engine::prefers_dark() != p.dark {
             rush_engine::set_prefers_dark(p.dark);
+            self.warm = None;
             self.full = true;
             if let Some(page) = self.page.as_mut() {
                 // Como na troca de tela: estilos e layout do zero.
@@ -1840,10 +1993,12 @@ impl Renderer {
         fonts: Vec<WebFont>,
         mut requested_images: HashSet<String>,
         pdf: Option<Vec<u8>>,
+        prepared: Option<Box<(Prepared, StyleSeed)>>,
     ) {
         if nav != self.nav {
             return;
         }
+        crate::navlog::mark(|| "renderer: página montada (fontes)".into());
         self.fill = autofill::Autofill::start(nav);
         let mut error = error;
         let mut page = match result {
@@ -1859,34 +2014,26 @@ impl Renderer {
         page.stats.fonts = webfonts::register(&self.fonts, font_owner, fonts);
         page.stats.font_ms += t0.elapsed().as_millis() as u32;
         self.fonts.retain_owners(|o| o == font_owner);
-        // Páginas internas não rodam JS, exceto as privilegiadas
-        // (configurações, histórico, favoritos, downloads), que sempre rodam
-        // e recebem o canal. As páginas de erro do navegador seguem a
-        // preferência de JS (o script delas é nosso: "Avançado").
         let privileged = !error && crate::privileged::is_privileged(&page.url);
-        let own = privileged || pdf.is_some();
-        let js = ((self.cfg.js && (error || !page.url.starts_with("about:"))) || own).then(|| {
-            let local_storage = self.preloaded_storage.take().unwrap_or_default();
-            let tx = Mutex::new(self.tx.clone());
-            let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                if let Ok(t) = tx.lock() {
-                    let _ = t.send(Event::Js);
+        let warm = self
+            .warm
+            .take()
+            .filter(|w| w.nav == nav && w.url == page.url && w.privileged == privileged);
+        let js = self
+            .wants_js(&page.url, error, pdf.is_some())
+            .then(|| match warm {
+                Some(w) => w.js,
+                None => {
+                    let w = self.warm_js(&page.url, nav, privileged);
+                    self.platform.bind(w.platform_inbox(), w.waker());
+                    w
                 }
+            })
+            .map(|mut w| {
+                w.set_viewport((self.view.width, self.view.height));
+                w.set_local_storage(self.preloaded_storage.take().unwrap_or_default());
+                PageJs::attach(w, &mut page)
             });
-            let loader: Arc<dyn ResourceLoader> = self.loader.clone();
-            let pj = PageJs::attach(
-                &mut page,
-                loader,
-                (self.view.width, self.view.height),
-                local_storage,
-                waker.clone(),
-                Some(self.platform.clone() as Arc<dyn rush_webapi::PlatformPort>),
-                (!privileged).then(|| self.frames.itself()),
-                Rc::new(DocFonts::new(self.fonts.clone(), font_owner)),
-            );
-            self.platform.bind(pj.platform_inbox(), waker);
-            pj
-        });
         // O foco e o que estava sendo digitado eram do documento anterior.
         rush_style::set_focus(None, false);
         rush_style::fields::reset();
@@ -1914,44 +2061,40 @@ impl Renderer {
             }
             j
         });
+        let (prepared, seed) = prepared.map(|b| (Box::new(b.0), b.1)).unzip();
+        let js = js.map(|mut j| {
+            // O ambiente foi montado no pedido; os quadros da aba podem ter
+            // mudado até o documento chegar.
+            if !privileged {
+                let tree = self.frames.itself().tree;
+                j.web().set_frame_tree(&mut page, tree);
+            }
+            let (w, h) = (self.view.width, self.view.height);
+            if let Some(seed) =
+                seed.filter(|_| prepared.as_ref().is_some_and(|r| r.fits(&page, w, h)))
+            {
+                j.seed_styles(&mut page, seed);
+            }
+            j
+        });
         let has_js = js.is_some();
-        let favicon_url = (!error && !self.frames.inner())
-            .then(|| page.favicon_url(&*self.loader))
-            .flatten();
+        crate::navlog::mark(|| "renderer: página entregue ao JS".into());
         self.out.send(&ToBrowser::Committed {
             nav,
             url: page.url.clone(),
             title: clip(&page.title, 2048),
         });
-        if let Some(icon_url) = favicon_url {
-            let loader = self.loader.clone();
-            let out = self.out.clone();
-            let _ = std::thread::Builder::new()
-                .name("rush-favicon".into())
-                .spawn(move || {
-                    if let Ok(res) = loader.fetch_subresource(&icon_url) {
-                        if loader.nav.load(Ordering::Acquire) != nav || res.body.is_empty() {
-                            return;
-                        }
-                        if let Some((width, height, rgba)) =
-                            rush_image::Decoder.decode_rgba_scaled(&res.body, 32, 32)
-                        {
-                            if loader.nav.load(Ordering::Acquire) == nav {
-                                out.send(&ToBrowser::Favicon {
-                                    width,
-                                    height,
-                                    rgba,
-                                });
-                            }
-                        }
-                    }
-                });
+        self.icon_urls.clear();
+        if !error && !self.frames.inner() {
+            let urls = page.favicon_urls(&*self.loader);
+            self.fetch_icon(urls);
         }
         self.reading = reading::Watch::new(&page.url, error || pdf.is_some());
         let generation = self.gen();
         self.page = Some(PageState {
             page,
             live: None,
+            prepared,
             generation,
             scroll: SmoothScroll::new(),
             scroll_y: 0.0,
@@ -1971,6 +2114,7 @@ impl Renderer {
             last_image_sync_at: Instant::now(),
             force_image_sync: true,
             pending_image_invalidate: false,
+            pending_image_keys: HashSet::new(),
             restoring_images: HashSet::new(),
             last_rebuild: Instant::now(),
             rebuild_cost: Duration::ZERO,
@@ -1988,6 +2132,18 @@ impl Renderer {
             sel_moved: false,
             sel_last_click: None,
         });
+        self.anims.clear();
+        // Uma imagem aberta direto entra no mesmo armazém das outras: volta
+        // depois de a aba ficar escondida, e anima.
+        if let Some(p) = self.page.as_mut() {
+            if let Some(mut item) = p.page.doc_image.take() {
+                if let Some(bytes) = item.animated.take() {
+                    let size = (item.picture.image.width, item.picture.image.height);
+                    self.anims.start(item.key.clone(), bytes, size, &self.tx);
+                }
+                p.image_store.insert_fetched(item, &mut p.page.images);
+            }
+        }
         self.hover_link = None;
         self.full = true;
         if let Some(data) = pdf {
@@ -2061,19 +2217,16 @@ impl Renderer {
                     });
                 c.changed(&p.page.doc, nodes, self.nav, &self.platform, &self.tx);
             }
+            if mutations
+                .iter()
+                .any(|m| matches!(m, DomMutation::StyleSheets))
+            {
+                p.prepared = None;
+            }
             if let Some(l) = p.live.as_mut() {
                 match changes {
                     Some(ch) if !ch.is_empty() || !mutations.is_empty() => {
-                        for c in ch {
-                            match c {
-                                Change::Attr { node, detail, .. } => {
-                                    l.invalidate_change(&p.page, node, detail.as_deref());
-                                }
-                                Change::Subtree(node) => l.invalidate_subtree(&p.page, node),
-                                Change::Children(node) => l.invalidate_children(&p.page, node),
-                                Change::Full => {}
-                            }
-                        }
+                        l.apply_changes(&p.page, &ch);
                         if mutations
                             .iter()
                             .any(|m| matches!(m, DomMutation::StyleSheets))
@@ -2280,6 +2433,8 @@ impl Renderer {
         if let Some(t) = out.title {
             self.out.send(&ToBrowser::Title(clip(&t, 2048)));
         }
+        let icons = (out.icon && !self.frames.inner() && p.page.status == 200)
+            .then(|| p.page.favicon_urls(&*self.loader));
         if let Some(u) = out.url {
             self.out.send(&ToBrowser::HistoryPush(u));
         }
@@ -2352,10 +2507,51 @@ impl Renderer {
                 None => self.go(url, replace),
             }
         }
+        if let Some(urls) = icons {
+            self.fetch_icon(urls);
+        }
         self.frames_flush();
         for m in pdf_messages {
             self.pdf_message(&m);
         }
+    }
+
+    /// Busca o primeiro dos `urls` que for um ícone e o manda à janela.
+    fn fetch_icon(&mut self, urls: Vec<String>) {
+        if urls.is_empty() || urls == self.icon_urls {
+            return;
+        }
+        self.icon_urls = urls.clone();
+        let (nav, loader, out) = (self.nav, self.loader.clone(), self.out.clone());
+        let _ = std::thread::Builder::new()
+            .name("rush-favicon".into())
+            .spawn(move || {
+                let current = || loader.nav.load(Ordering::Acquire) == nav;
+                for url in urls {
+                    if !current() {
+                        return;
+                    }
+                    let Ok(res) = loader.fetch_subresource(&url) else {
+                        continue;
+                    };
+                    if !(200..300).contains(&res.status) {
+                        continue;
+                    }
+                    let side = rush_ipc::MAX_FAVICON_SIDE;
+                    let ct = &res.content_type;
+                    let dec = rush_image::Decoder;
+                    if let Some(img) = rush_engine::icon_from_bytes(&res.body, ct, &dec, side) {
+                        if current() {
+                            out.send(&ToBrowser::Favicon {
+                                width: img.width,
+                                height: img.height,
+                                rgba: img.to_rgba8(),
+                            });
+                        }
+                        return;
+                    }
+                }
+            });
     }
 
     fn send_media_cmds(&mut self, cmds: Vec<(u32, MediaCmd)>) {
@@ -3117,6 +3313,7 @@ impl Renderer {
             return;
         }
         rush_css::set_device(new);
+        self.warm = None;
         self.finger = None;
         self.full = true;
         if let Some(p) = self.page.as_mut() {
@@ -3490,15 +3687,20 @@ impl Renderer {
                 fresh = true;
             }
             None => {
+                let (page, js) = (&p.page, p.js.is_some());
+                let ready = p.prepared.take().filter(|r| r.fits(page, vw, vh));
+                if ready.is_none() {
+                    crate::navlog::mark(|| "renderer: estilos do zero".into());
+                }
+                let ready = ready.and_then(|r| {
+                    let ch = page.doc.changes_since(r.journal_pos())?;
+                    (!ch.iter().any(|c| matches!(c, Change::Full))).then_some((r, ch))
+                });
+                p.live = Some(match ready {
+                    Some((r, ch)) => Live::from_prepared(page, *r, &*self.fonts, now, js, ch),
+                    None => Live::new_with_boxes(page, vw, vh, &*self.fonts, now, js),
+                });
                 p.journal_pos = p.page.doc.journal_pos();
-                p.live = Some(Live::new_with_boxes(
-                    &p.page,
-                    vw,
-                    vh,
-                    &*self.fonts,
-                    now,
-                    p.js.is_some(),
-                ));
                 fresh = true;
             }
         }
@@ -3665,9 +3867,21 @@ impl Renderer {
             .is_some_and(|l| !l.tree.sticky.is_empty() || !l.tree.fixed.is_empty());
         let t_lay = Instant::now();
         self.ensure_layout(now);
+        if self.perf.first_frame.is_none() {
+            let st = self.page.as_ref().and_then(|p| p.live.as_ref());
+            let st = st.map(|l| {
+                (
+                    l.stats.style_total_ms,
+                    l.stats.layout_total_ms,
+                    l.stats.layouts,
+                )
+            });
+            crate::navlog::mark(|| format!("renderer: primeiro layout {st:?}"));
+        }
         if crate::vstats::on() && self.vstat_pending {
             VS_LAYOUT_US.add(t_lay.elapsed().as_micros() as u64);
         }
+        self.anims.unpark();
         let t_tick = Instant::now();
         self.tick(now);
         // O quadro conta mesmo que nada visível mude (animação parada num
@@ -4094,6 +4308,15 @@ fn error_page(url: &str, msg: &str, loader: &dyn ResourceLoader) -> Page {
     p
 }
 
+/// O que a thread de carga precisa saber da janela para adiantar os estilos.
+struct LoadPlan {
+    /// A página vai rodar JS (`<noscript>` some, por exemplo).
+    js: bool,
+    viewport: (f32, f32),
+    device: Option<rush_css::Device>,
+    units: Vec<(rush_gfx::FontSpec, rush_style::FontUnits)>,
+}
+
 /// Thread de carga de uma navegação: monta o documento (as folhas de
 /// estilo vêm pelo IPC), depois fontes (até o prazo do primeiro desenho) e
 /// imagens.
@@ -4104,7 +4327,10 @@ fn load(
     loader: Arc<IpcLoader>,
     platform: &Arc<IpcPlatform>,
     tx: Sender<Event>,
+    plan: LoadPlan,
 ) {
+    rush_css::set_device(plan.device);
+    rush_style::import_units(&plan.units);
     let decoder = rush_image::Decoder;
     let is_error = error.is_some();
     let mut pdf = None;
@@ -4133,18 +4359,32 @@ fn load(
             } else {
                 filter::first(&mut page, platform)
             };
-            let (mut images, fonts) = page.subresource_requests(&*loader);
+            crate::navlog::mark(|| "renderer: HTML e CSS lidos".into());
+            page.doc.scripted = plan.js;
+            let (w, h) = plan.viewport;
+            let ready = Prepared::new(&page, w, h).detached();
+            let seed = ready.seed();
+            crate::navlog::mark(|| "renderer: estilos prontos".into());
+            let (mut images, fonts) = page.subresource_requests_with(ready.styles(), &*loader);
             images.retain(|r| !r.lazy);
-            (page, images, fonts, cosmetics)
+            (page, images, fonts, cosmetics, Box::new((ready, seed)))
         })
     }));
-    let (result, images, fonts, mut cosmetics) = match outcome {
-        Ok(Ok((page, images, fonts, c))) => (Ok(Box::new(page)), images, fonts, c),
-        Ok(Err(e)) => (Err(e.to_string()), Vec::new(), Vec::new(), None),
+    crate::navlog::mark(|| {
+        let (h, c, b) = match &outcome {
+            Ok(Ok((p, ..))) => (p.stats.parse_ms, p.stats.css_ms, p.stats.bytes >> 10),
+            _ => (0, 0, 0),
+        };
+        format!("renderer: HTML e CSS prontos ({b} KB: HTML {h} ms, CSS {c} ms)")
+    });
+    let (result, images, fonts, mut cosmetics, mut prepared) = match outcome {
+        Ok(Ok((page, images, fonts, c, r))) => (Ok(Box::new(page)), images, fonts, c, Some(r)),
+        Ok(Err(e)) => (Err(e.to_string()), Vec::new(), Vec::new(), None, None),
         Err(_) => (
             Err("falha interna do motor ao processar a página".to_string()),
             Vec::new(),
             Vec::new(),
+            None,
             None,
         ),
     };
@@ -4184,6 +4424,7 @@ fn load(
                         requested_images,
                         cosmetics: cosmetics.take(),
                         pdf: pdf.take(),
+                        prepared: prepared.take(),
                     }
                 }
                 Fetch::Late(f) => Event::Fonts {
@@ -4580,9 +4821,11 @@ mod tests {
             hover_link: None,
             cursor: Cursor::Default,
             rehover: false,
+            icon_urls: Vec::new(),
             shot: shot::Shot::default(),
             frames: frames::Side::default(),
             fill: autofill::Autofill::default(),
+            anims: anim::Anims::default(),
             epoch: Instant::now(),
             clock: FrameClock::new(60.0),
             capture: None,
@@ -4597,6 +4840,7 @@ mod tests {
             profile: None,
             has_opener: false,
             preloaded_storage: None,
+            warm: None,
             last_gesture: None,
             platform,
             service_worker: None,
@@ -4605,16 +4849,16 @@ mod tests {
         };
         let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
         let js = if with_js {
-            let mut pj = PageJs::attach(
-                &mut page,
+            let warm = WarmJs::new(
+                &page.url,
                 loader,
                 (800.0, 600.0),
-                Vec::new(),
                 Arc::new(|| {}),
                 None,
                 None,
                 r.fonts.clone(),
             );
+            let mut pj = PageJs::attach(warm, &mut page);
             let _ = pj.pump(&mut page, (800.0, 600.0), 0.0, false, false, &*r.fonts);
             Some(pj)
         } else {
@@ -4626,6 +4870,7 @@ mod tests {
             cosmetics: None,
             page,
             live: Some(live),
+            prepared: None,
             generation,
             scroll: SmoothScroll::new(),
             scroll_y: 0.0,
@@ -4644,6 +4889,7 @@ mod tests {
             last_image_sync_at: Instant::now(),
             force_image_sync: false,
             pending_image_invalidate: false,
+            pending_image_keys: HashSet::new(),
             restoring_images: HashSet::new(),
             last_rebuild: Instant::now(),
             rebuild_cost: Duration::ZERO,
@@ -4758,6 +5004,7 @@ mod tests {
             Vec::new(),
             HashSet::new(),
             None,
+            None,
         );
         for _ in 0..4 {
             r.last_js_pump = Instant::now() - Duration::from_secs(5);
@@ -4825,6 +5072,7 @@ mod tests {
             Ok(Box::new(page)),
             Vec::new(),
             HashSet::new(),
+            None,
             None,
         );
         for _ in 0..4 {
@@ -4952,6 +5200,7 @@ mod tests {
             Ok(Box::new(page)),
             Vec::new(),
             HashSet::new(),
+            None,
             None,
         );
         let s = crate::settings::Settings::default();

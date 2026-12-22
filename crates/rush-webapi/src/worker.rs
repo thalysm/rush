@@ -103,7 +103,8 @@ fn run(
         log: Some(Box::new(move |m| log.send(WorkerOut::Log(m.to_string())))),
         ..Options::default()
     };
-    let mut web = WebRuntime::with_worker(&mut page, loader, opts, Some(side));
+    let mut web =
+        crate::WarmRuntime::with_worker(&page.url, loader, opts, Some(side)).adopt(&mut page);
     web.set_waker(wake);
     if module {
         web.inside(&mut page, |rt| {

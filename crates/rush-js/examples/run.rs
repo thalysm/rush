@@ -9,6 +9,9 @@ use std::time::Instant;
 
 use rush_js::{ConsoleLevel, Runtime};
 
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     // Pilha grande: o parser e o compilador são recursivos.
     let child = std::thread::Builder::new()

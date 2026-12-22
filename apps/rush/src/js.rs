@@ -344,6 +344,8 @@ pub struct Pumped {
     pub box_scrolls: Vec<(rush_dom::NodeId, [f32; 2])>,
     /// `document.title` mudou.
     pub title: Option<String>,
+    /// O ícone da página pode ser outro.
+    pub icon: bool,
     /// Texto copiado/recortado para a área de transferência do navegador.
     pub clipboard: Option<String>,
     /// O JS chamou `getSelection().removeAllRanges()` / `empty()`.
@@ -381,34 +383,61 @@ pub struct PageJs {
     profile: bool,
 }
 
-impl PageJs {
-    /// Começa a rodar os scripts da página. `waker` é chamado (de outra
-    /// thread) quando chega trabalho da rede.
-    #[allow(clippy::too_many_arguments)]
-    pub fn attach(
-        page: &mut Page,
+/// Ambiente JS de um documento que ainda está sendo lido.
+pub struct WarmJs {
+    web: rush_webapi::WarmRuntime,
+    waker: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl WarmJs {
+    /// `waker` é chamado (de outra thread) quando chega trabalho da rede.
+    pub fn new(
+        url: &str,
         loader: Arc<dyn ResourceLoader>,
         viewport: (f32, f32),
-        local_storage: Vec<(String, String)>,
         waker: Arc<dyn Fn() + Send + Sync>,
         platform: Option<Arc<dyn rush_webapi::PlatformPort>>,
         frame: Option<rush_webapi::frames::FrameSelf>,
         measurer: std::rc::Rc<dyn TextMeasurer>,
-    ) -> PageJs {
-        let mut web = WebRuntime::new(
-            page,
-            loader,
-            Options {
-                viewport,
-                local_storage,
-                log: Some(Box::new(|m| eprintln!("{m}"))),
-                platform,
-                frame,
-                measurer: Some(measurer),
-                ..Options::default()
-            },
-        );
-        web.set_waker(waker);
+    ) -> WarmJs {
+        let opts = Options {
+            viewport,
+            log: Some(Box::new(|m| eprintln!("{m}"))),
+            platform,
+            frame,
+            measurer: Some(measurer),
+            ..Options::default()
+        };
+        WarmJs {
+            web: rush_webapi::WarmRuntime::new(url, loader, opts),
+            waker,
+        }
+    }
+
+    pub fn set_viewport(&mut self, (w, h): (f32, f32)) {
+        self.web.set_viewport(w, h);
+    }
+
+    /// `waker` da criação, para a porta de plataforma.
+    pub fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        self.waker.clone()
+    }
+
+    pub fn set_local_storage(&mut self, entries: Vec<(String, String)>) {
+        self.web.set_local_storage(entries);
+    }
+
+    /// Caixa de entrada da porta de plataforma deste documento.
+    pub fn platform_inbox(&self) -> Arc<rush_webapi::Inbox> {
+        self.web.platform_inbox()
+    }
+}
+
+impl PageJs {
+    /// Começa a rodar os scripts da página no ambiente `warm`.
+    pub fn attach(warm: WarmJs, page: &mut Page) -> PageJs {
+        let mut web = warm.web.adopt(page);
+        web.set_waker(warm.waker);
         web.set_image_decoder(Arc::new(rush_image::Decoder));
         run_init_hook(&mut web, page);
         PageJs {
@@ -424,15 +453,14 @@ impl PageJs {
         }
     }
 
+    pub fn seed_styles(&mut self, page: &mut Page, seed: rush_engine::live::StyleSeed) {
+        self.web.seed_styles(page, seed);
+    }
+
     /// Fecha os players de mídia antes de descartar a página.
     pub fn dispose_media(&mut self) -> Vec<(u32, MediaCmd)> {
         self.web.dispose_all_media();
         self.web.take_media_commands()
-    }
-
-    /// Caixa de entrada da porta de plataforma deste documento.
-    pub fn platform_inbox(&self) -> Arc<rush_webapi::Inbox> {
-        self.web.platform_inbox()
     }
 
     /// A aba foi para o segundo plano ou voltou (Page Visibility).
@@ -537,6 +565,7 @@ impl PageJs {
         }
         out.mutations = web.take_mutations();
         out.clipboard = web.take_clipboard();
+        out.icon = web.take_icon_changed();
         out.selection_cleared = web.take_selection_cleared();
         out.local_storage = web.take_local_storage();
         out.post_messages = web.take_post_messages();

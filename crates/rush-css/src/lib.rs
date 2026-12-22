@@ -3,9 +3,12 @@
 
 mod color;
 mod selector;
+mod text;
 mod tokenizer;
 
 use std::sync::Arc;
+
+pub use text::{absolute_urls, imports, with_media, Import};
 
 pub use color::{named_color, parse_color, parse_hex, set_dark};
 pub use selector::{
@@ -330,9 +333,9 @@ pub const UNLAYERED: u32 = u32::MAX;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stylesheet {
-    pub rules: Vec<StyleRule>,
-    /// URLs de `@import` (relativas à folha).
-    pub imports: Vec<Box<str>>,
+    /// Repartidas entre as cópias da folha: quem guarda uma sabe, pelo
+    /// endereço, se as regras ainda são as mesmas.
+    pub rules: Arc<Vec<StyleRule>>,
     /// Regras `@font-face`, na ordem da folha.
     pub font_faces: Vec<FontFace>,
     /// Regras `@keyframes` (com ou sem prefixo), na ordem da folha.
@@ -1023,19 +1026,8 @@ impl<'a> Parser<'a> {
                     let (prelude, end) = self.prelude();
                     let prelude = prelude.to_vec();
                     match end {
-                        Some(Token::Semicolon) => match name.as_str() {
-                            "import" => {
-                                if let Some(url) = values_from_tokens(&prelude)
-                                    .into_iter()
-                                    .find_map(|v| match v {
-                                        Value::Url(u) | Value::Str(u) => Some(u),
-                                        _ => None,
-                                    })
-                                {
-                                    sheet.imports.push(url);
-                                }
-                            }
-                            "layer" => {
+                        Some(Token::Semicolon) => {
+                            if name == "layer" {
                                 // `@layer a, b;` só fixa a ordem das camadas.
                                 for n in Self::layer_names(&prelude) {
                                     let full = if ctx.layer_name.is_empty() {
@@ -1046,8 +1038,7 @@ impl<'a> Parser<'a> {
                                     self.layer_rank(&full);
                                 }
                             }
-                            _ => {}
-                        },
+                        }
                         Some(Token::LBrace) => match name.as_str() {
                             "media" => {
                                 let c = Self::with_media(ctx, &prelude);
@@ -1163,7 +1154,7 @@ impl<'a> Parser<'a> {
                 .collect();
             if !selectors.is_empty() {
                 let line = self.line_before(body);
-                sheet.rules.push(StyleRule {
+                Arc::make_mut(&mut sheet.rules).push(StyleRule {
                     selectors,
                     declarations: decls,
                     media: ctx.media.clone(),
@@ -1827,7 +1818,6 @@ mod tests {
             r.declarations[1].value,
             vec![Value::Number(0.0), Value::Ident("auto".into())]
         );
-        assert_eq!(s.imports, vec![Box::<str>::from("x.css")]);
     }
 
     #[test]

@@ -66,6 +66,10 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             back: false,
         })),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
+        ToRenderer::Expect {
+            nav: 7,
+            url: "https://exemplo.com.br/página".into(),
+        },
         ToRenderer::Device(None),
         ToRenderer::Device(Some((2.625, true))),
         ToRenderer::Shot(ShotCmd::Freeze),

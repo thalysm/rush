@@ -11,6 +11,7 @@ mod default_browser;
 mod downloads;
 #[cfg(test)]
 mod eme_e2e;
+mod favicons;
 mod frames;
 mod headless;
 mod history;
@@ -28,6 +29,7 @@ mod json;
 mod launch;
 mod media;
 mod mse_player;
+mod navlog;
 mod netlog;
 mod notify;
 mod omnibox;
@@ -42,6 +44,7 @@ mod platform_ui;
 #[cfg(windows)]
 mod playready;
 mod policy;
+mod preload;
 mod printing;
 mod privileged;
 mod profile;
@@ -65,6 +68,21 @@ mod webfonts;
 mod workspaces;
 
 use winit::event_loop::{ControlFlow, EventLoop};
+
+/// O motor cria e solta milhões de blocos pequenos (nós, caixas, objetos de
+/// JS); o alocador do Windows gasta nisso o dobro do tempo (ADR 0018).
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// `mi_option_purge_delay` do `mimalloc.h` da v2 (o crate não o exporta).
+const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+/// Memória solta volta ao sistema na hora: com o atraso padrão, uma página
+/// parada ficava com o triplo da memória que usa.
+fn tune_allocator() {
+    // SAFETY: só grava um número na tabela de opções.
+    unsafe { libmimalloc_sys::mi_option_set(PURGE_DELAY, 0) };
+}
 
 /// Erro que impede o navegador de abrir: vai para o stderr e para o registro
 /// de falhas, já que em release não há console.
@@ -99,9 +117,16 @@ fn run_cli(name: &str, r: Result<String, String>) -> ! {
 }
 
 fn main() {
+    tune_allocator();
     rush_sys::enable_high_res_timer();
     // A thread principal roda o JavaScript das páginas (reserva no `build.rs`).
     rush_webapi::set_stack_budget(48 << 20);
+    // Texto dentro de imagens SVG e de favicons.
+    rush_engine::set_system_text(|| {
+        let f = rush_text::Fonts::system().ok()?;
+        Some(std::rc::Rc::new(f) as std::rc::Rc<dyn rush_engine::TextMeasurer>)
+    });
+    rush_engine::set_svg_images(&rush_image::Decoder);
     let mut args: Vec<String> = std::env::args().collect();
     // Processo de página (ADR 0005): antes de tudo, sem perfil nem rede.
     if args.get(1).map(String::as_str) == Some("--renderer") {
@@ -260,5 +285,26 @@ fn main() {
     if let Err(e) = event_loop.run_app(&mut app) {
         fatal(&format!("rush: {e}"));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// O número da opção é da v2: noutra versão, tem de ser conferido.
+    #[test]
+    fn the_allocator_option_is_the_one_we_mean() {
+        // SAFETY: consultas sem efeito.
+        let (version, delay) = unsafe {
+            (
+                libmimalloc_sys::mi_version(),
+                libmimalloc_sys::mi_option_get(super::PURGE_DELAY),
+            )
+        };
+        assert_eq!(version / 10_000, 2, "{version}");
+        assert_eq!(delay, 10, "padrão da v2");
+        super::tune_allocator();
+        // SAFETY: consulta sem efeito.
+        let delay = unsafe { libmimalloc_sys::mi_option_get(super::PURGE_DELAY) };
+        assert_eq!(delay, 0);
     }
 }

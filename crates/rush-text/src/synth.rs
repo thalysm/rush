@@ -79,7 +79,7 @@ pub(crate) fn embolden(b: &GlyphBitmap, e: f32) -> GlyphBitmap {
 }
 
 /// Inclinação do itálico sintético (o Skia usa 1/4).
-const SKEW: f32 = 0.25;
+pub(crate) const SKEW: f32 = 0.25;
 
 /// Inclina o glifo para a direita em torno da linha de base.
 pub(crate) fn oblique(b: &GlyphBitmap) -> GlyphBitmap {

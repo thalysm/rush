@@ -1,0 +1,310 @@
+#chave aes
+    => {"t":"secret","e":true,"a":"length:128 name:AES-CBC","u":"encrypt,decrypt"}
+#cbc
+    => af27c22be1e5341d9c903a4b7cd0344b6e121859ef0853582974715269a6f4720633e6cd47e6bb854a1026983640e9ad
+#cbc volta
+    => uma mensagem qualquer, com acento: ção
+#cbc iv curto
+    => !OperationError
+#cbc sem iv
+    => !TypeError
+#cbc lixo
+    => !OperationError
+#nome trocado
+    => !InvalidAccessError
+#ctr 16 32
+    => 49297e12a362ec5005b0c7f42e21ce7293742c5207408dad0619cd2aeffd13daadbbbbb9e1d7d01d
+#ctr 16 64
+    => 49297e12a362ec5005b0c7f42e21ce7249a59c2dcf7232f5c0ad9fe66a3f1c3c49cf57cb9dd48fe9
+#ctr 16 128
+    => 49297e12a362ec5005b0c7f42e21ce72aad04e52f5a37be10022a103c2adb60d1c7c335632031771
+#ctr 32 32
+    => 9cf4853d21c21ea932e074167dfe228fec896d77c894e17ab42150bbfefda6fdb743c1e6879102e1
+#ctr 32 64
+    => 9cf4853d21c21ea932e074167dfe228ffd14f8129985cf2d45207678a5a4e8c3bf76d31e082bfadb
+#ctr 32 128
+    => 9cf4853d21c21ea932e074167dfe228f9ee175d35865bfb3c69eba0bbe4b19f49f67566ded7a3c8a
+#gcm iv 12 tag 128
+    => 326fb73ba880ac68ec26f2e691980d0cefa7f25182577f1f570ac5e47e0c6ec66e2a8e3f0802b1f7019a564ade44e5eafc85a1f93cb8c44d
+#gcm iv 12 tag 96
+    => 326fb73ba880ac68ec26f2e691980d0cefa7f25182577f1f570ac5e47e0c6ec66e2a8e3f0802b1f7019a564ade44e5eafc85a1f9
+#gcm iv 12 tag 32
+    => 326fb73ba880ac68ec26f2e691980d0cefa7f25182577f1f570ac5e47e0c6ec66e2a8e3f0802b1f7019a564a
+#gcm iv 12 tag 64
+    => 326fb73ba880ac68ec26f2e691980d0cefa7f25182577f1f570ac5e47e0c6ec66e2a8e3f0802b1f7019a564ade44e5ea
+#gcm iv 16 tag 128
+    => 1201c1565481245bfc98be4475d559d238c21ec415a1f3202b536db4ed9ca2be0745a937da8373a16d85cc44422b9c9b0733922659820bcc
+#gcm iv 16 tag 96
+    => 1201c1565481245bfc98be4475d559d238c21ec415a1f3202b536db4ed9ca2be0745a937da8373a16d85cc44422b9c9b07339226
+#gcm iv 16 tag 32
+    => 1201c1565481245bfc98be4475d559d238c21ec415a1f3202b536db4ed9ca2be0745a937da8373a16d85cc44
+#gcm iv 16 tag 64
+    => 1201c1565481245bfc98be4475d559d238c21ec415a1f3202b536db4ed9ca2be0745a937da8373a16d85cc44422b9c9b
+#gcm iv 8 tag 128
+    => 3c3b924c292a3f338924a14b8a5eff5853f025cfda7e1ee8802fe8a301b4f4c901c012d77440fc7ee0a60b6f390861d4133cd345e68a65c6
+#gcm iv 8 tag 96
+    => 3c3b924c292a3f338924a14b8a5eff5853f025cfda7e1ee8802fe8a301b4f4c901c012d77440fc7ee0a60b6f390861d4133cd345
+#gcm iv 8 tag 32
+    => 3c3b924c292a3f338924a14b8a5eff5853f025cfda7e1ee8802fe8a301b4f4c901c012d77440fc7ee0a60b6f
+#gcm iv 8 tag 64
+    => 3c3b924c292a3f338924a14b8a5eff5853f025cfda7e1ee8802fe8a301b4f4c901c012d77440fc7ee0a60b6f390861d4
+#gcm iv 1 tag 128
+    => cbe55d6323472a14ef31de07d3d841f772cfc425b1e4df533e47dd803fc06b56ed50c14c4ff22d02a215104ee5f3befbf98dd50d5b2e8330
+#gcm iv 1 tag 96
+    => cbe55d6323472a14ef31de07d3d841f772cfc425b1e4df533e47dd803fc06b56ed50c14c4ff22d02a215104ee5f3befbf98dd50d
+#gcm iv 1 tag 32
+    => cbe55d6323472a14ef31de07d3d841f772cfc425b1e4df533e47dd803fc06b56ed50c14c4ff22d02a215104e
+#gcm iv 1 tag 64
+    => cbe55d6323472a14ef31de07d3d841f772cfc425b1e4df533e47dd803fc06b56ed50c14c4ff22d02a215104ee5f3befb
+#gcm vazio
+    => f4c2db1dc38805a37b92171c5d0a81cc
+#gcm iv vazio
+    => !OperationError
+#gcm tag 100
+    => !OperationError
+#gcm mexido
+    => !OperationError
+#gcm não exportável
+    => !InvalidAccessError
+#aes 20 bytes
+    => !DataError
+#aes sem usos
+    => !SyntaxError
+#aes uso errado
+    => !SyntaxError
+#uso inválido
+    => !TypeError
+#formato inválido
+    => !TypeError
+#spki em aes
+    => !NotSupportedError
+#nome desconhecido
+    => !NotSupportedError
+#aes jwk
+    => [["alg","A128CBC"],["ext",true],["k","AQIDBAUGBwgJCgsMDQ4PEA"],["key_ops",["encrypt","decrypt"]],["kty","oct"]]
+#aes jwk volta
+    => {"t":"secret","e":true,"a":"length:128 name:AES-GCM","u":"encrypt,decrypt"}
+#aes jwk alg errado
+    => !DataError
+#aes jwk ext
+    => !DataError
+#aes jwk ops
+    => !DataError
+#jwk com bytes
+    => !TypeError
+#gera aes
+    => {"t":"secret","e":true,"a":"length:256 name:AES-GCM","u":"encrypt,decrypt"}
+#gera aes 100
+    => !OperationError
+#kw
+    => 969e883b7d8551e151cc09085e157dbf2bfc61e842a8f1f5
+#kw volta
+    => {"t":"secret","e":true,"a":"length:128 name:AES-CBC","u":"encrypt"}
+#kw errado
+    => !OperationError
+#kw cifra
+    => !NotSupportedError
+#gcm embrulha jwk
+    => {"t":"secret","e":true,"a":"length:128 name:AES-CBC","u":"encrypt"}
+#hmac SHA-1
+    => 60222f3aeb34ec2bf86a1f0b7a68775b030fa353
+#hmac jwk SHA-1
+    => [["alg","HS1"],["ext",true],["k","c2VncmVkbw"],["key_ops",["sign","verify"]],["kty","oct"]]
+#gera hmac SHA-1
+    => {"t":"secret","e":true,"a":"hash:{name:SHA-1} length:512 name:HMAC","u":"sign,verify"}
+#resumo SHA-1
+    => 9c5babcf2df28039232139d551871163131359b4
+#hmac SHA-256
+    => 0878074ae2299d5b9c0818c8624885bd184aaeefb7082fee443439801d76d816
+#hmac jwk SHA-256
+    => [["alg","HS256"],["ext",true],["k","c2VncmVkbw"],["key_ops",["sign","verify"]],["kty","oct"]]
+#gera hmac SHA-256
+    => {"t":"secret","e":true,"a":"hash:{name:SHA-256} length:512 name:HMAC","u":"sign,verify"}
+#resumo SHA-256
+    => 1b67cc30b97e8011c8bbe70e32296200bdf6295bc2cbfd8edb85d1851bd89e96
+#hmac SHA-384
+    => 671f574327d65607a3d378e58ebc3d56f168f9c7a8668572f6bca805f65531716cf151d276986ea923e55ed6f742b12b
+#hmac jwk SHA-384
+    => [["alg","HS384"],["ext",true],["k","c2VncmVkbw"],["key_ops",["sign","verify"]],["kty","oct"]]
+#gera hmac SHA-384
+    => {"t":"secret","e":true,"a":"hash:{name:SHA-384} length:1024 name:HMAC","u":"sign,verify"}
+#resumo SHA-384
+    => bc2155f28a47b27bb612af03b0a8b50c4d3683c4f82f5cf1cf58922335987728a95ca0322632c6dbb9734164ef41cf49
+#hmac SHA-512
+    => 84750d49236e58e631ace5e6945b4abb4e04be8ac0c13ee81afd20bca3366ac3dadece2377ba5ccdc3d91c043c2afa6644769b3a74ada49fc1f68213580bd7e9
+#hmac jwk SHA-512
+    => [["alg","HS512"],["ext",true],["k","c2VncmVkbw"],["key_ops",["sign","verify"]],["kty","oct"]]
+#gera hmac SHA-512
+    => {"t":"secret","e":true,"a":"hash:{name:SHA-512} length:1024 name:HMAC","u":"sign,verify"}
+#resumo SHA-512
+    => d11294e6a5ac4abeaeac8f4ac9e0c8c5df87d6268bd5952d10dd216befb104051e0c115cedaeac03afa3ca780ed8ee85f2631cabfea17191d24febfb77e1a312
+#hmac vazio
+    => !DataError
+#hmac bits
+    => [{"t":"secret","e":true,"a":"hash:{name:SHA-1} length:12 name:HMAC","u":"sign"},"fff0"]
+#hmac bits demais
+    => !DataError
+#hmac sem hash
+    => !TypeError
+#hmac hash errado
+    => !NotSupportedError
+#resumo md5
+    => !NotSupportedError
+#resumo de texto
+    => !TypeError
+#ec priv
+    => {"t":"private","e":true,"a":"name:ECDSA namedCurve:P-256","u":"sign"}
+#ec pub
+    => {"t":"public","e":true,"a":"name:ECDSA namedCurve:P-256","u":"verify"}
+#ec jwk
+    => [["crv","P-256"],["d","870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE"],["ext",true],["key_ops",["sign"]],["kty","EC"],["x","MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4"],["y","4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"]]
+#ec pkcs8
+    => 308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420f3bd0c07a81fb932781ed52752f60cc89a6be5e51934fe01938ddb55d8f77801a1440342000430a0424cd21c2944838a2d75c92b37e76ea20d9f00893a3b4eee8a3c0aafec3ee04b65e92456d9888b52b379bdfbd51ee869ef1f0fc65b6659695b6cce081723
+#ec spki
+    => 3059301306072a8648ce3d020106082a8648ce3d0301070342000430a0424cd21c2944838a2d75c92b37e76ea20d9f00893a3b4eee8a3c0aafec3ee04b65e92456d9888b52b379bdfbd51ee869ef1f0fc65b6659695b6cce081723
+#ec raw
+    => 0430a0424cd21c2944838a2d75c92b37e76ea20d9f00893a3b4eee8a3c0aafec3ee04b65e92456d9888b52b379bdfbd51ee869ef1f0fc65b6659695b6cce081723
+#ec raw da privada
+    => !InvalidAccessError
+#ec spki da privada
+    => !InvalidAccessError
+#ec pkcs8 volta
+    => [["crv","P-256"],["d","870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE"],["ext",true],["key_ops",["sign"]],["kty","EC"],["x","MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4"],["y","4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"]]
+#ec assina
+    => [64,true,false,false]
+#jws es256
+    => false
+#ec fora da curva
+    => !DataError
+#ec curva trocada
+    => !DataError
+#ec curva inexistente
+    => !NotSupportedError
+#ec d de outra
+    => !DataError
+#ec privada sem uso
+    => !SyntaxError
+#ec pública assina
+    => !SyntaxError
+#ec alg errado
+    => !DataError
+#ec use
+    => !DataError
+#ec raw lixo
+    => !DataError
+#gera ecdsa P-256
+    => {"pub":{"t":"public","e":true,"a":"name:ECDSA namedCurve:P-256","u":"verify"},"priv":{"t":"private","e":false,"a":"name:ECDSA namedCurve:P-256","u":"sign"}}
+#ecdh P-256
+    => [32,true,{"pub":{"t":"public","e":true,"a":"name:ECDH namedCurve:P-256","u":""},"priv":{"t":"private","e":true,"a":"name:ECDH namedCurve:P-256","u":"deriveKey,deriveBits"}},65,91,138]
+#gera ecdsa P-384
+    => {"pub":{"t":"public","e":true,"a":"name:ECDSA namedCurve:P-384","u":"verify"},"priv":{"t":"private","e":false,"a":"name:ECDSA namedCurve:P-384","u":"sign"}}
+#ecdh P-384
+    => [48,true,{"pub":{"t":"public","e":true,"a":"name:ECDH namedCurve:P-384","u":""},"priv":{"t":"private","e":true,"a":"name:ECDH namedCurve:P-384","u":"deriveKey,deriveBits"}},97,120,185]
+#gera ecdsa P-521
+    => {"pub":{"t":"public","e":true,"a":"name:ECDSA namedCurve:P-521","u":"verify"},"priv":{"t":"private","e":false,"a":"name:ECDSA namedCurve:P-521","u":"sign"}}
+#ecdh P-521
+    => [66,true,{"pub":{"t":"public","e":true,"a":"name:ECDH namedCurve:P-521","u":""},"priv":{"t":"private","e":true,"a":"name:ECDH namedCurve:P-521","u":"deriveKey,deriveBits"}},133,158,241]
+#ecdh fixo
+    => ef18326293c11e593b0456fbbd9bd1184a74d9f4cc0ed81c8016fcb553b10103
+#ecdh 100 bits
+    => ef18326293c11e593b0456fbb0
+#ecdh demais
+    => !OperationError
+#ecdh com privada
+    => !InvalidAccessError
+#ecdh chave aes
+    => {"t":"secret","e":false,"a":"length:256 name:AES-GCM","u":"encrypt"}
+#ecdh chave hmac
+    => {"t":"secret","e":true,"a":"hash:{name:SHA-256} length:256 name:HMAC","u":"sign"}
+#ecdh chave hkdf
+    => {"t":"secret","e":false,"a":"name:HKDF","u":"deriveBits"}
+#x25519
+    => [true,{"pub":{"t":"public","e":true,"a":"name:X25519","u":""},"priv":{"t":"private","e":true,"a":"name:X25519","u":"deriveBits"}},"crv,d,ext,key_ops,kty,x","OKP","X25519",44,48]
+#x25519 fixo
+    => ["[[\"crv\",\"X25519\"],[\"d\",\"BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY\"],[\"ext\",true],[\"key_ops\",[\"deriveBits\"]],[\"kty\",\"OKP\"],[\"x\",\"B7jFQkh2hqeDAYVfy20_aoqRHNfxmDqbRNydzSKDnSM\"]]","fc7d8c284e5065a1710204b938a80e97d4669519c42784ff30ba0d92b4dbe603"]
+#rsa priv
+    => {"t":"private","e":true,"a":"hash:{name:SHA-256} modulusLength:2048 name:RSASSA-PKCS1-v1_5 publicExponent:u8[1,0,1]","u":"sign"}
+#rsa pub
+    => {"t":"public","e":true,"a":"hash:{name:SHA-256} modulusLength:2048 name:RSASSA-PKCS1-v1_5 publicExponent:u8[1,0,1]","u":"verify"}
+#rs256
+    => 960f4dbef7e3bf26bbf7b0de5fcc723da700baeba4d880923e2cecb0fc77305e8c2e0d96b21e1395b84bbb77f780ab88671d31d6e22a36592c2203fb3f9ca9cf76f0d5d55532e241c6ef84b4e8c4ee81bd84d789f0b7ee2e8b6637937b492a7ab47b0b607f97f8b5957d68fad646e6000588ddc1f55d8ba11e7a81226ccecb2d51a0e215066db5c5c131eb04084947bbba4706570e59827d8decc6cd4c5bc7644ad6ff03dc13690b8fce6cd8b606c377de7e48c5e1f5e09c4a8088f8a2c93c53cb4d768105d87388253e323b23cec5028f441cd638b1af780fbe16b204cf0cdfd32e11d103b26488341c870540963c992604cf1bc35b9ef666b5a65bfb69a2bd
+#rs256 confere
+    => [true,false,false]
+#rsa jwk
+    => [["alg","RS256"],["d","aq9OmuKH0dkT88zOryboe-jWBUuMpNy2H7AzrTAKKQFSj7AlMj2tFhIUVlBpLwCFrQ9ncKAtk2t_hoZIeDqE5PXS5pLr-SFSjdp9MIUoiNklqThrIfwS4mJdjt-tvwYB2z3V_WQ-gBEbUhdgLmWY5OM6rhxl_9MFWRwmF6yeE010zVLBqytlXTdjUYmvIE7VRE-PKNpWIa9X0UAKC-Nqq69F3ShT2CjKDOgFxo4fwyoZK8ZRFA6JnZqQEfXftkajM36mMVVw19kwqRhGyz2E5Fmyld3REtUfZVcJFHXHDypZ390KZn6MHwaLRVOr--HVFOLUuK5M2X72hOI24wcmjQ"],["dp","P6RXO0BU_GZkCe4YjRZj0aJy71_MQvlCpUsYvCOTc2EyI_YtEDySkKRUPyJGK7C165wXPSfiHNsSwrsNwJt0SfkT3Ui6XMwiUDSTHbCOOrCo4dIplw68NYtFdh2OLTAVxvlpZKR4FpDhYaPAjX5dQW9xoDg5BId2_Id5NrormS0"],["dq","Bw2iNgmQIOv5BsioDrRh0he3vKp8earXHUp820mbeaky1aPMy16mYoGEMXL6u0jg5Xfjq7K8nNblCACb23a9uNkEIgSnHRvfJd4Zsw9y5WB8aGBA09NIT9PS5VSQz42TZ2tJB4plgbCEIwYye_QHky_FCSGngxQwasvv5-NgPtU"],["e","AQAB"],["ext",true],["key_ops",["sign"]],["kty","RSA"],["n","mZFt8YiH6oxpQ3jdVdRgWHFSQav5Ae-tTWCF2kq-5kuaAh4-jNJyLMlU99tWKnvw_BwG3CcOmaHEcYuoqJDIKxu8h1yu-0RsBTlL5X8CBMQul65KpoJDLwToiwZaA3k3JlQuGj-dmllXulZpngE4xqpEUw3-6RIEMgGah7c0uXcsQK76B15HDUN1XreRQxPmtNsbk-e3uELkRaiylbJS8KO3IpKzTkV-kz6HVo1cWQjFhF2IUUUcVTAWDpOT361PXx-1tE8BXM655LoVrsfTFozloI_VO9I2gJ-UluUQfTTOY8ds2w5RCZ_yeZ6BbZDKkEhQncz4i7ipZtj0WZX49Q"],["p","yIsgK54GNnJhJUXfAI2cym9gskQjMDIXqhsBiqBa4Dn4CcClgp4H_bi3yh4_JONjrmRtHwg86dWBSj6uyCg8hysUPYCfl06LVzT-YOQ0n5uagcXlFUxhPlmx4V0IuU0QwMvW6eQ9e7dT51jSvkgp8jkAzukL_4N6OiDP8ti2zas"],["q","xAjSlVzzdXrkSgILp-RDlHgOX1h_QbeP-TnGAER60WO3ySJaq-i9dzIEOvhrgnRnLQgoV4yE1uiJG8EEIieloMI5N-N2GDVxULEiN0bH2ibX7IefKsmDtASjaNEdU2vNTIF1xp1Rbyy16F5mSTrKt5-d9CHxUIYiMmnR8uTfc98"],["qi","f29hBLzM9YIVmZQYnF8Fgrd8usmZupHs2TN77I4ftvsKmyoGSk4g5_AnWNB2wozl5AgzEreAgttm8lCbUoM7f0g9Fe_2Mb9o0EIFOhwrHlPoUrMRXx_r4xAIZi0xA_K0RLadi7pY9eFv2Ciwap-BDfQn_dDsy8obbsm6YEd3sSA"]]
+#rsa pkcs8
+    => 62e790d173a10f25822a04b5e37fd01579f0bf633ca56bbf20f0dac7716fe659
+#rsa spki
+    => 30820122300d06092a864886f70d01010105000382010f003082010a028201010099916df18887ea8c694378dd55d46058715241abf901efad4d6085da4abee64b9a021e3e8cd2722cc954f7db562a7bf0fc1c06dc270e99a1c4718ba8a890c82b1bbc875caefb446c05394be57f0204c42e97ae4aa682432f04e88b065a03793726542e1a3f9d9a5957ba56699e0138c6aa44530dfee9120432019a87b734b9772c40aefa075e470d43755eb7914313e6b4db1b93e7b7b842e445a8b295b252f0a3b72292b34e457e933e87568d5c5908c5845d8851451c5530160e9393dfad4f5f1fb5b44f015cceb9e4ba15aec7d3168ce5a08fd53bd236809f9496e5107d34ce63c76cdb0e51099ff2799e816d90ca9048509dccf88bb8a966d8f45995f8f50203010001
+#rsa pkcs8 volta
+    => {"t":"private","e":false,"a":"hash:{name:SHA-512} modulusLength:2048 name:RSA-PSS publicExponent:u8[1,0,1]","u":"sign"}
+#rsa raw
+    => !NotSupportedError
+#pss SHA-1
+    => [true,false]
+#pss sal 0 SHA-1
+    => 5382af61398b236b37668de4b3f3a1221d4a1ae9
+#pss sem sal SHA-1
+    => !TypeError
+#pss SHA-384
+    => [true,false]
+#pss sal 0 SHA-384
+    => 7139f8d8ffbb55c4bd4f969209641219398da6e4
+#pss sem sal SHA-384
+    => !TypeError
+#oaep SHA-1
+    => [256,"6f69"]
+#oaep rótulo SHA-1
+    => !OperationError
+#oaep grande SHA-1
+    => !OperationError
+#oaep embrulha SHA-1
+    => {"t":"secret","e":true,"a":"length:128 name:AES-GCM","u":"encrypt"}
+#oaep SHA-256
+    => [256,"6f69"]
+#oaep rótulo SHA-256
+    => !OperationError
+#oaep grande SHA-256
+    => !OperationError
+#oaep embrulha SHA-256
+    => {"t":"secret","e":true,"a":"length:128 name:AES-GCM","u":"encrypt"}
+#rsa alg errado
+    => !DataError
+#rsa primos errados
+    => !DataError
+#rsa dp errado
+    => !DataError
+#rsa sem hash
+    => !TypeError
+#gera rsa
+    => {"pub":{"t":"public","e":true,"a":"hash:{name:SHA-256} modulusLength:2048 name:RSA-OAEP publicExponent:u8[1,0,1]","u":"encrypt"},"priv":{"t":"private","e":false,"a":"hash:{name:SHA-256} modulusLength:2048 name:RSA-OAEP publicExponent:u8[1,0,1]","u":"decrypt,unwrapKey"}}
+#gera rsa sem usos
+    => !SyntaxError
+#chave pbkdf2
+    => {"t":"secret","e":false,"a":"name:PBKDF2","u":"deriveKey,deriveBits"}
+#pbkdf2
+    => a0c40ca97663b9f2696261f28b3d7cc97838ddb15860d22b039e24d69dcca7ab
+#pbkdf2 aes
+    => dff092f269747cd580864eba2ea6a567
+#pbkdf2 hmac
+    => {"t":"secret","e":true,"a":"hash:{name:SHA-256} length:512 name:HMAC","u":"sign"}
+#pbkdf2 0
+    => !OperationError
+#pbkdf2 nulo
+    => !OperationError
+#pbkdf2 bits
+    => !OperationError
+#pbkdf2 exportável
+    => !SyntaxError
+#hkdf
+    => ae65ab9810d0d8304513a915cfcb2bba41e9d58201fb8993535e8dfd3102f7e78b71f7d0bbddf8b9fd44791c3c52f7297021a552a821ee978cb6723cf730598e
+#hkdf demais
+    => !OperationError
+#hkdf sem info
+    => !TypeError
+#construtor
+    => !TypeError
+#clone
+    => {"t":"private","e":true,"a":"name:ECDSA namedCurve:P-256","u":"sign"}
+#nomes
+    => [object SubtleCrypto],[object Crypto],[object CryptoKey],encrypt,3,5,7,2,0

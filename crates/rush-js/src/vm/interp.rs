@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use crate::bytecode::{
     Op, CMP_EQ, CMP_GE, CMP_GT, CMP_LE, CMP_LT, CMP_STRICT_EQ, CMP_STRICT_NE, ERR_REFERENCE,
-    ERR_SYNTAX, METHOD_ENUMERABLE, METHOD_GETTER, METHOD_SETTER,
+    ERR_SYNTAX, IC_ADD, METHOD_ENUMERABLE, METHOD_GETTER, METHOD_SETTER,
 };
 use crate::heap::{
     ForIn, ObjKind, Object, ACCESSOR, CONFIGURABLE, DICT_SHAPE, ENUMERABLE, WRITABLE,
@@ -29,7 +29,6 @@ impl Runtime {
         #[cfg(feature = "perfil")]
         super::perfil::start(self.frames.len() == 1);
         let mut code = self.frames[self.frames.len() - 1].code.clone();
-        let mut base = self.frames[self.frames.len() - 1].base;
         let mut fi = self.frames.len() - 1;
         let mut ip = self.pc;
 
@@ -37,7 +36,6 @@ impl Runtime {
             () => {{
                 fi = self.frames.len() - 1;
                 code = self.frames[fi].code.clone();
-                base = self.frames[fi].base;
                 ip = self.pc;
             }};
         }
@@ -140,7 +138,17 @@ impl Runtime {
         }
 
         loop {
-            let pc = ip;
+            // As instruções comuns correm no laço curto; ele para na primeira
+            // que precisa deste.
+            let pc = self.run_fast(entry, ip);
+            // Frame pode ter mudado (chamadas e retornos simples são lá).
+            // Mesmo índice não basta: pode ser outra chamada na mesma altura.
+            let top = self.frames.len() - 1;
+            if top != fi || !Rc::ptr_eq(&code, &self.frames[top].code) {
+                fi = top;
+                code = self.frames[fi].code.clone();
+            }
+            let base = self.frames[fi].base;
             let op = code.ops[pc];
             ip = pc + 1;
             // `self.pc` só é lido por quem observa o frame (pilhas de erro,
@@ -267,11 +275,9 @@ impl Runtime {
                 Op::GetProp(s) => {
                     let site = &code.sites[s as usize];
                     let recv = top!();
-                    if let Value::Object(o) = recv {
-                        if let Some(v) = self.ic_get(o, site.key, site.ic.get()) {
-                            set_top!(v);
-                            continue;
-                        }
+                    if let Some(v) = self.quick_get(recv, site) {
+                        set_top!(v);
+                        continue;
                     }
                     let v = tri!(self.get_prop_ic(recv, site.key, &site.ic));
                     set_top!(v);
@@ -279,11 +285,7 @@ impl Runtime {
                 Op::GetMethod(s) => {
                     let site = &code.sites[s as usize];
                     let recv = top!();
-                    let fast = match recv {
-                        Value::Object(o) => self.ic_get(o, site.key, site.ic.get()),
-                        _ => None,
-                    };
-                    let f = match fast {
+                    let f = match self.quick_get(recv, site) {
                         Some(v) => v,
                         None => tri!(self.get_prop_ic(recv, site.key, &site.ic)),
                     };
@@ -862,7 +864,23 @@ impl Runtime {
                     let key = code.sites[s as usize].key;
                     let (obj, v) = (peek!(1), peek!(0));
                     if let Value::Object(o) = obj {
+                        let from = self.heap.obj(o).shape;
                         tri!(self.create_data_prop(o, key, v));
+                        // O próximo literal igual pula a busca da transição.
+                        let to = self.heap.obj(o).shape;
+                        if from != to
+                            && from != DICT_SHAPE
+                            && to != DICT_SHAPE
+                            && !matches!(key, Key::Index(_))
+                        {
+                            code.sites[s as usize].ic.set(crate::bytecode::Ic {
+                                shape: from,
+                                slot: 0,
+                                holder: IC_ADD,
+                                holder_shape: to,
+                                epoch: self.heap.epoch,
+                            });
+                        }
                     }
                     self.stack.pop();
                 }
@@ -1433,7 +1451,8 @@ impl Runtime {
         })
     }
 
-    fn env_at(&self, fi: usize, hops: u16) -> crate::value::EnvRef {
+    #[inline]
+    pub(super) fn env_at(&self, fi: usize, hops: u16) -> crate::value::EnvRef {
         let mut e = self.frames[fi].env.expect("ambiente ausente");
         for _ in 0..hops {
             e = self
@@ -1453,6 +1472,33 @@ impl Runtime {
     }
 
     // ------------------------------------------------------------ globais
+
+    /// Leitura de propriedade resolvida só com o cache do sítio: objetos,
+    /// métodos de strings e os `length` de arrays e strings.
+    #[inline]
+    pub(super) fn quick_get(&self, recv: Value, site: &crate::bytecode::PropSite) -> Option<Value> {
+        match recv {
+            Value::Object(o) => {
+                if let Some(v) = self.ic_get(o, site.key, site.ic.get()) {
+                    return Some(v);
+                }
+                if site.key == self.atoms.length {
+                    let ob = self.heap.obj(o);
+                    if matches!(ob.kind, ObjKind::Array) {
+                        return Some(Value::Number(ob.elements().len() as f64));
+                    }
+                }
+                None
+            }
+            Value::String(s) => {
+                if site.key == self.atoms.length {
+                    return Some(Value::Number(self.heap.str_len(s) as f64));
+                }
+                self.ic_get(self.realm.string_proto?, site.key, site.ic.get())
+            }
+            _ => None,
+        }
+    }
 
     fn global_get(
         &mut self,
@@ -1980,6 +2026,23 @@ impl Runtime {
         self.guarded(&[&v], |rt| rt.for_in_start_in(v))
     }
 
+    /// Nenhum objeto da cadeia a partir de `p` tem propriedade enumerável: o
+    /// `for...in` não precisa andar por ela (o caso de `Object.prototype`).
+    fn silent_chain(&mut self, p: ObjRef) -> bool {
+        let mut cur = Some(p);
+        while let Some(c) = cur {
+            let ob = self.heap.obj(c);
+            if !matches!(ob.kind, ObjKind::Ordinary | ObjKind::Function(_))
+                || !ob.elements().is_empty()
+                || !self.heap.hides_all_props(c)
+            {
+                return false;
+            }
+            cur = ob.proto();
+        }
+        true
+    }
+
     fn for_in_start_in(&mut self, v: Value) -> JsResult<Value> {
         let mut keys: Vec<Value> = Vec::new();
         let obj = if v.is_nullish() {
@@ -2002,6 +2065,9 @@ impl Runtime {
                     }
                 }
                 cur = self.get_proto_r(c)?;
+                if cur.is_some_and(|p| self.silent_chain(p)) {
+                    break;
+                }
             }
             Value::Object(o)
         };

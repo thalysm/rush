@@ -453,6 +453,7 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
             "link" => crate::sheets::on_link_connected(rt, id),
             "style" => with(|s| {
                 s.sheets_dirty = true;
+                crate::sheets::style_connected(s, id);
                 debug_sheets("<style> conectado");
                 s.record_mutation(DomMutation::StyleSheets);
             }),

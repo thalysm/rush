@@ -13,3 +13,6 @@ publish.workspace = true
 [features]
 # Perfil por amostragem do JS no stderr (diagnóstico).
 perfil = []
+
+[dev-dependencies]
+mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }

@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use crate::heap::CONFIGURABLE;
+use crate::heap::{LeafFn, CONFIGURABLE};
 use crate::value::{Key, Value};
 use crate::vm::Runtime;
 
@@ -48,7 +48,38 @@ unary! {
     tanh => f64::tanh,
     trunc => f64::trunc,
     round => js_round,
-    clz32 => |x| crate::numconv::to_uint32(x).leading_zeros() as f64,
+    clz32 => js_clz32,
+}
+
+fn js_clz32(x: f64) -> f64 {
+    crate::numconv::to_uint32(x).leading_zeros() as f64
+}
+
+fn js_imul(a: f64, b: f64) -> f64 {
+    let int = crate::numconv::to_int32;
+    int(a).wrapping_mul(int(b)) as f64
+}
+
+/// Atalhos para um e dois argumentos numéricos.
+fn one(args: &[Value], f: fn(f64) -> f64) -> Option<Value> {
+    match args {
+        [Value::Number(x)] => Some(Value::Number(f(*x))),
+        _ => None,
+    }
+}
+
+fn two(args: &[Value], f: fn(f64, f64) -> Option<f64>) -> Option<Value> {
+    match args {
+        [Value::Number(x), Value::Number(y)] => f(*x, *y).map(Value::Number),
+        _ => None,
+    }
+}
+
+/// O escolhido entre dois números diferentes; iguais (±0) e NaN são do
+/// caminho completo.
+#[allow(clippy::double_comparisons)] // `x != y` aceitaria NaN
+fn pick(x: f64, y: f64, first: bool) -> Option<f64> {
+    (x < y || x > y).then_some(if first { x } else { y })
 }
 
 fn js_round(x: f64) -> f64 {
@@ -108,6 +139,26 @@ pub(crate) fn init(rt: &mut Runtime) {
     ];
     for (n, f, l) in fns {
         method(rt, m, n, f, l);
+    }
+    let leaves: [(&str, LeafFn, crate::heap::NativeFn, u32); 10] = [
+        ("abs", |_, _, a| one(a, f64::abs), abs, 1),
+        ("ceil", |_, _, a| one(a, f64::ceil), ceil, 1),
+        ("floor", |_, _, a| one(a, f64::floor), floor, 1),
+        ("round", |_, _, a| one(a, js_round), round, 1),
+        ("trunc", |_, _, a| one(a, f64::trunc), trunc, 1),
+        ("sqrt", |_, _, a| one(a, f64::sqrt), sqrt, 1),
+        ("clz32", |_, _, a| one(a, js_clz32), clz32, 1),
+        (
+            "imul",
+            |_, _, a| two(a, |x, y| Some(js_imul(x, y))),
+            imul,
+            2,
+        ),
+        ("max", |_, _, a| two(a, |x, y| pick(x, y, x > y)), max, 2),
+        ("min", |_, _, a| two(a, |x, y| pick(x, y, x < y)), min, 2),
+    ];
+    for (n, leaf, f, l) in leaves {
+        super::leaf_method(rt, m, n, f, l, leaf);
     }
     let consts = [
         ("E", std::f64::consts::E),

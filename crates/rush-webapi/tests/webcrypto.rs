@@ -64,3 +64,32 @@ fn os_csprng_and_crypto_subtle_work() {
     assert_eq!(parts[5], "16");
     assert_eq!(parts[6], "32");
 }
+
+/// Todos os algoritmos, formatos de chave e erros, contra o que o Edge
+/// responde (`dados/webcrypto.*`).
+#[test]
+fn answers_match_another_browser() {
+    let loader = Arc::new(Stub);
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body></body>",
+        loader.as_ref(),
+    );
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    web.eval(&mut page, include_str!("dados/webcrypto.js"))
+        .unwrap();
+    for _ in 0..120 {
+        web.run_tasks(&mut page, Duration::from_millis(500));
+        if web.eval(&mut page, "String(window.done)").unwrap() == "1" {
+            break;
+        }
+    }
+    let got = web.eval(&mut page, "String(window.res)").unwrap();
+    let want = include_str!("dados/webcrypto.txt").replace('\r', "");
+    let cases = |s: &str| -> Vec<String> { s.trim().split("\n#").map(str::to_string).collect() };
+    let (got, want) = (cases(&got), cases(&want));
+    for (g, w) in got.iter().zip(&want) {
+        assert_eq!(g, w);
+    }
+    assert_eq!(got.len(), want.len());
+}

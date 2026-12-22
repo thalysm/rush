@@ -39,6 +39,8 @@ pub struct FetchedImage {
     pub raw: Option<Arc<[u8]>>,
     pub target_px: Option<(u32, u32)>,
     pub picture: Picture,
+    /// O arquivo, quando é uma animação (`picture` é o primeiro quadro).
+    pub animated: Option<Arc<[u8]>>,
 }
 
 /// Tarefa de re-decodificação em segundo plano a partir dos bytes comprimidos em cache.
@@ -59,6 +61,7 @@ impl RestoreTask {
             picture_from_bytes_scaled(&self.raw, &self.content_type, Some(decoder), self.target_px)
         {
             Ok(FetchedImage {
+                animated: decoder.is_animated(&self.raw).then(|| self.raw.clone()),
                 key: self.key,
                 url: self.url,
                 referrer: self.referrer,
@@ -183,6 +186,7 @@ impl ImageStore {
                 raw: None,
                 target_px: None,
                 picture: pic,
+                animated: None,
             },
             images,
         );
@@ -397,6 +401,7 @@ mod tests {
                     raw: Some(fake_raw(10, 10)),
                     target_px: Some((10, 10)),
                     picture: pic,
+                    animated: None,
                 },
                 &mut images,
             );
@@ -436,6 +441,7 @@ mod tests {
                 raw: Some(fake_raw(8, 8)),
                 target_px: Some((8, 8)),
                 picture: pic,
+                animated: None,
             },
             &mut images,
         );

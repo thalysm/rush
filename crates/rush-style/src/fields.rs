@@ -18,14 +18,14 @@ pub struct Caret {
 }
 
 /// Datas em edição, por campo.
-pub type Drafts = HashMap<NodeId, Draft>;
+pub type Drafts = rush_dom::NodeMap<Draft>;
 
 thread_local! {
     static CARET: Cell<Option<Caret>> = const { Cell::new(None) };
     static PART: Cell<Option<(NodeId, usize)>> = const { Cell::new(None) };
     static SPIN: Cell<Option<NodeId>> = const { Cell::new(None) };
     static DRAFTS: RefCell<Rc<Drafts>> = RefCell::default();
-    static FILES: RefCell<HashMap<NodeId, usize>> = RefCell::default();
+    static FILES: RefCell<rush_dom::NodeMap<usize>> = RefCell::default();
 }
 
 pub fn set_caret(caret: Option<Caret>) {

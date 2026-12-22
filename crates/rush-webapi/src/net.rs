@@ -84,6 +84,21 @@ impl Shared {
     }
 }
 
+/// Uma folha pronta para valer em qualquer lugar: o que ela importa no lugar
+/// dos `@import` e as `url()` absolutas.
+fn whole_sheet(mut r: Response, job: &Job) -> Response {
+    if !(200..300).contains(&r.status) {
+        return r;
+    }
+    let css = rush_engine::decode_text(&r.body, &r.content_type());
+    let page = job.req.referrer.as_deref().unwrap_or(&r.url);
+    r.body = rush_engine::css::flatten(&css, &r.url, page, job.loader.as_ref()).into_bytes();
+    r.headers.retain(|(k, _)| k != "content-type");
+    r.headers
+        .push(("content-type".into(), "text/css; charset=utf-8".into()));
+    r
+}
+
 /// Resposta inteira de um pedido.
 pub(crate) struct Done {
     pub id: u32,
@@ -375,7 +390,11 @@ impl Net {
                     let result = if aborted {
                         Err(ABORTED.to_string())
                     } else {
-                        job.loader.request(&job.req)
+                        let r = job.loader.request(&job.req);
+                        match job.req.destination {
+                            rush_engine::Destination::Style => r.map(|r| whole_sheet(r, &job)),
+                            _ => r,
+                        }
                     };
                     Event::Done(Done { id: job.id, result })
                 };

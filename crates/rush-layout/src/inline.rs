@@ -1248,7 +1248,7 @@ impl<'a> Lay<'a> {
 
         let strut = self.line_h(cs);
         let indent = cs.inh().text_indent.map_or(0.0, |l| l.or_zero(w));
-        let limit = self.balance(cs, &mut run, w, indent);
+        let limit = self.balance(cs, &mut run, y, w, indent);
         let max_lines = cs
             .ext()
             .line_clamp
@@ -1374,12 +1374,16 @@ impl<'a> Lay<'a> {
 
     /// `text-wrap: balance`: a menor largura que mantém o número de linhas
     /// (o Chrome só equilibra blocos de até 6 linhas).
-    fn balance(&self, cs: &ComputedStyle, run: &mut Run<'a>, w: f32, indent: f32) -> f32 {
+    fn balance(&self, cs: &ComputedStyle, run: &mut Run<'a>, y: f32, w: f32, indent: f32) -> f32 {
         let plain = run
             .toks
             .iter()
             .all(|t| !matches!(t, Tok::Float(_) | Tok::Block { .. }));
-        if !cs.text_balance || !plain || !self.floats.is_empty() || w <= 0.0 || indent != 0.0 {
+        if !cs.text_balance || !plain || w <= 0.0 || indent != 0.0 {
+            return f32::INFINITY;
+        }
+        self.ask_floats(y);
+        if self.floats_below(y) {
             return f32::INFINITY;
         }
         let mut count = |limit: f32| {
@@ -1420,7 +1424,7 @@ impl<'a> Lay<'a> {
         let FloatSpec { a, left, clear } = &run.floats[f as usize];
         let (a, left) = (*a, *left);
         let mut y = y;
-        if let Some(c) = self.clearance(*clear) {
+        if let Some(c) = self.clearance(*clear, y) {
             y = y.max(c);
         }
         // Um flutuante não sobe acima de um anterior.
@@ -1447,6 +1451,7 @@ impl<'a> Lay<'a> {
             }
         }
         self.shift(a.from, Some(a.to), fx, y);
+        self.keep_together(y, a.h);
         self.floats.push(FloatBox {
             left,
             x0: fx,
@@ -1491,16 +1496,13 @@ impl<'a> Lay<'a> {
                 real = true;
                 out.push(LinkArea {
                     rect,
+                    node: None,
                     href: h.clone(),
                     new_tab: *new_tab,
                 });
             }
-            if b.s.anchor {
-                out.push(LinkArea {
-                    rect,
-                    href: rush_style::anchor_href(b.node),
-                    new_tab: false,
-                });
+            if self.wants_box(b.node, b.s) {
+                out.push(LinkArea::of(b.node, rect));
             }
         }
         self.links.extend(out.into_iter().rev());
@@ -2056,10 +2058,12 @@ impl<'a> Lay<'a> {
         let s = b.s;
         let base = base_of(b.aroot) + b.off;
         let rect = inline_rect(b, sp, x, base).translate(b.rel.0, b.rel.1);
-        if b.href.is_some() || s.anchor {
+        let boxed = self.wants_box(b.node, s);
+        if b.href.is_some() || boxed {
             let mut push = |href: Box<str>, new_tab| {
                 self.links.push(LinkArea {
                     rect,
+                    node: None,
                     href,
                     new_tab,
                 })
@@ -2067,8 +2071,8 @@ impl<'a> Lay<'a> {
             if let Some((h, t)) = &b.href {
                 push(h.clone(), *t);
             }
-            if s.anchor {
-                push(rush_style::anchor_href(b.node), false);
+            if boxed {
+                self.links.push(LinkArea::of(b.node, rect));
             }
         }
         let decorated = !s.background.is_transparent()
@@ -2509,6 +2513,8 @@ impl<'a> Lay<'a> {
             s.margin[RIGHT].or_zero(avail),
         );
         let bw = self.fit_width(node, s, avail);
+        // Quem diz às colunas onde o que está numa linha fica é a linha.
+        let log = self.break_log.take();
         let h = self.block_ex(
             node,
             ml,
@@ -2519,6 +2525,7 @@ impl<'a> Lay<'a> {
                 ..Force::default()
             },
         );
+        self.break_log = log;
         // Tabelas não encolhem além do conteúdo, nem com `width`.
         let bw = if s.display == Display::Table {
             bw.max(self.out.rect.w)

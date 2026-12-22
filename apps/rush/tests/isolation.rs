@@ -318,6 +318,41 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         "{committed_back:?}"
     );
 
+    // 5. Navegação anunciada: o ambiente de JS nasce antes do documento, e
+    // a janela muda de tamanho no meio. Serve quando o endereço bate, e é
+    // refeito quando não bate (redirecionamento).
+    let script = b"<!doctype html><title>x</title><script>document.title = \
+        [location.pathname, innerWidth, document.readyState, typeof fetch].join(' ')</script>";
+    for (nav, asked, got) in [(5, "/d", "/d"), (6, "/e", "/f")] {
+        r1.send(&ToRenderer::Expect {
+            nav,
+            url: format!("http://site-a.test{asked}"),
+        });
+        let width = 300.0 + nav as f32;
+        r1.send(&ToRenderer::Resize {
+            view: Viewport {
+                width,
+                height: 240.0,
+                scale: 1.0,
+            },
+            surface: None,
+        });
+        r1.send(&ToRenderer::Commit(Commit {
+            nav,
+            url: format!("http://site-a.test{got}"),
+            status: 200,
+            content_type: "text/html; charset=utf-8".into(),
+            body: script.to_vec(),
+            error: None,
+        }));
+        let want = format!("{got} {width} loading function");
+        r1.wait_for(timeout, |m| match m {
+            ToBrowser::Committed { nav: n, title, .. } if *n == nav => *title == want,
+            ToBrowser::Title(title) => *title == want,
+            _ => false,
+        });
+    }
+
     r1.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

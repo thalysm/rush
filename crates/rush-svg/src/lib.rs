@@ -4,26 +4,41 @@
 //! comandos, inclusive arcos), formas básicas, grupos com `transform`,
 //! `<svg>` aninhado, `<use>`/`<symbol>`, degradês lineares e radiais,
 //! padrões (`<pattern>`), `clipPath`, `mask`, opacidade de grupo, juntas, pontas e tracejado de
-//! contornos, e `currentColor`. As propriedades de apresentação vêm dos
+//! contornos, texto (`<text>`/`<tspan>`, ver [`text`]), e `currentColor`. As propriedades de apresentação vêm dos
 //! atributos e, quando quem chama passa os estilos, do CSS da página
 //! ([`NodeCss`]). Preenchimento nonzero/evenodd com antisserrilhado (4
 //! sub-linhas por pixel e cobertura horizontal exata).
 //!
-//! Fora do escopo: texto, imagens embutidas, filtros e marcadores.
+//! Fora do escopo: texto em caminho (`textPath`), imagens embutidas, filtros e marcadores.
 //! Um preenchimento com `url()` que não se resolve usa a cor de reserva ou
 //! não pinta, como manda a especificação.
 
 mod path;
 mod raster;
+mod text;
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use path::{ellipse_pts, nums, parse_path, parse_transform, Mat};
 use raster::{dash, stroke, Cap, Join, Kind, Pen, Poly, Pt, Shader, Spread, Surface};
 use rush_css::{parse_color, parse_value, Value};
 use rush_dom::{Document, ElementData, NodeData, NodeId};
-use rush_gfx::{Affine, Color, Image};
+use rush_gfx::{Affine, Color, FontSpec, Image, TextMeasurer};
+
+pub use text::{set_system_text, SystemText};
+
+/// Abre a imagem de um `<image href="...">`; `None` para o que não dá para
+/// abrir na hora (endereços da rede).
+pub type OpenImage = fn(&str) -> Option<Image>;
+
+static OPEN_IMAGE: OnceLock<OpenImage> = OnceLock::new();
+
+/// Diz como abrir as imagens embutidas nos desenhos. Vale a primeira chamada.
+pub fn set_image_opener(open: OpenImage) {
+    let _ = OPEN_IMAGE.set(open);
+}
 
 /// Estilo CSS de um elemento do desenho.
 #[derive(Clone, Debug)]
@@ -31,6 +46,7 @@ pub struct NodeCss<'a> {
     /// Propriedades do SVG declaradas (`fill`, `stroke-width`...).
     pub props: &'a [(Box<str>, Box<[Value]>)],
     pub color: Color,
+    pub font: FontSpec,
     /// `display: none`.
     pub hidden: bool,
     /// `visibility: hidden`.
@@ -70,6 +86,7 @@ struct Pres {
     stroke_opacity: f32,
     visible: bool,
     current: Color,
+    text: text::Type,
 }
 
 /// Efeitos de um elemento (não herdados).
@@ -135,6 +152,8 @@ fn ratio(v: &Value) -> Option<f32> {
 struct Ctx<'a> {
     doc: &'a Document,
     css: Option<CssOf<'a>>,
+    /// Fontes da página; `None`: as do sistema ([`set_system_text`]).
+    text: Option<&'a dyn TextMeasurer>,
     /// Elementos do documento por `id`.
     ids: OnceCell<HashMap<&'a str, NodeId>>,
     /// Tamanho da área de desenho atual (base das porcentagens).
@@ -248,13 +267,16 @@ impl<'a> Ctx<'a> {
             "display" => own.hidden = word("none"),
             "clip-path" => own.clip = self.url(v),
             "mask" => own.mask = self.url(v),
+            "text-anchor" | "dominant-baseline" => p.text.set_place(k, first),
+            // Com os estilos da página, a fonte vem pronta deles.
+            _ if self.css.is_none() => p.text.set_font(k, v),
             _ => {}
         }
     }
 
     /// Propriedades de `n` a partir das herdadas `p`.
     fn pres(&self, n: NodeId, e: &ElementData, p: &Pres) -> (Pres, Own) {
-        const ATTRS: [&str; 19] = [
+        const ATTRS: [&str; 26] = [
             "color",
             "fill",
             "stroke",
@@ -274,6 +296,13 @@ impl<'a> Ctx<'a> {
             "clip-path",
             "mask",
             "transform",
+            "text-anchor",
+            "dominant-baseline",
+            "font-size",
+            "font-family",
+            "font-weight",
+            "font-style",
+            "letter-spacing",
         ];
         let mut p = p.clone();
         let mut own = Own {
@@ -294,6 +323,7 @@ impl<'a> Ctx<'a> {
         match self.css.and_then(|f| f(n)) {
             Some(c) => {
                 p.current = c.color;
+                p.text.font = c.font;
                 p.visible = !c.invisible;
                 for (k, v) in c.props {
                     self.set(&mut p, &mut own, k, v);
@@ -319,6 +349,19 @@ impl<'a> Ctx<'a> {
             }
         }
         (p, own)
+    }
+
+    /// Propriedades de `n` herdadas de onde ele está no documento. O conteúdo
+    /// de `<mask>`, `<clipPath>` e `<pattern>` não herda de quem os usa.
+    fn inherited(&self, n: NodeId, current: Color) -> Pres {
+        let mut up = vec![n];
+        while let Some(p) = up.last().and_then(|&n| self.doc.parent(n)) {
+            up.push(p);
+        }
+        up.into_iter()
+            .rev()
+            .filter_map(|n| Some((n, self.doc.element(n)?)))
+            .fold(initial(current), |p, (n, e)| self.pres(n, e, &p).0)
     }
 
     /// Propriedade solta de um elemento (`stop-color`, `r`...): CSS, depois
@@ -422,8 +465,7 @@ impl<'a> Ctx<'a> {
             None => (Mat::ID, self.view),
         };
         let mut tile = Surface::new(tw as usize, th as usize);
-        let e = doc.element(source)?;
-        let (own, _) = self.pres(source, e, &initial(p.current));
+        let own = self.inherited(source, p.current);
         let saved = std::mem::replace(&mut self.view, view);
         self.tiles += 1;
         self.depth += 1;
@@ -436,6 +478,7 @@ impl<'a> Ctx<'a> {
         Some(Shader::Tile {
             inv: to_dev.mul(place).invert()?,
             tile,
+            repeat: true,
         })
     }
 
@@ -597,29 +640,7 @@ impl<'a> Ctx<'a> {
         let Some(v) = vb else {
             return (Mat::ID, (w, h));
         };
-        let par = at(e, "preserveAspectRatio").unwrap_or("").trim();
-        let (sx, sy) = (w / v[2], h / v[3]);
-        let m = if par.starts_with("none") {
-            Mat([sx, 0.0, 0.0, sy, -v[0] * sx, -v[1] * sy])
-        } else {
-            let s = if par.ends_with("slice") {
-                sx.max(sy)
-            } else {
-                sx.min(sy)
-            };
-            let part = |min: &str, max: &str, free: f32| {
-                if par.contains(min) {
-                    0.0
-                } else if par.contains(max) {
-                    free
-                } else {
-                    free / 2.0
-                }
-            };
-            let tx = part("xMin", "xMax", w - v[2] * s);
-            let ty = part("YMin", "YMax", h - v[3] * s);
-            Mat([s, 0.0, 0.0, s, tx - v[0] * s, ty - v[1] * s])
-        };
+        let m = fit_box(e, [v[0], v[1], v[2], v[3]], w, h);
         (m, (v[2], v[3]))
     }
 
@@ -644,7 +665,9 @@ impl<'a> Ctx<'a> {
         );
         let group = matches!(tag.as_str(), "g" | "a" | "svg" | "switch" | "use")
             || (tag == "symbol" && reused);
-        if !(shape || group) || self.depth > 24 {
+        let text = tag == "text";
+        let image = tag == "image";
+        if !(shape || group || text || image) || self.depth > 24 {
             return;
         }
         let (p, own) = self.pres(n, e, p);
@@ -653,8 +676,9 @@ impl<'a> Ctx<'a> {
         }
         let m = m.mul(own.transform);
         let both = p.fill != Paint::None && p.stroke != Paint::None;
-        let isolate =
-            own.clip.is_some() || own.mask.is_some() || (own.opacity < 1.0 && (group || both));
+        let isolate = own.clip.is_some()
+            || own.mask.is_some()
+            || (own.opacity < 1.0 && (group || text || both));
         self.depth += 1;
         if isolate {
             let mut top = Surface::new(surf.w, surf.h);
@@ -666,7 +690,8 @@ impl<'a> Ctx<'a> {
             }
             if let Some(c) = own.mask {
                 let mut k = Surface::new(surf.w, surf.h);
-                self.children(&mut k, c, m, &initial(p.current));
+                let inside = self.inherited(c, p.current);
+                self.children(&mut k, c, m, &inside);
                 top.mask(&k, true);
             }
             surf.compose(&top, own.opacity);
@@ -694,10 +719,22 @@ impl<'a> Ctx<'a> {
             }
             return;
         }
+        if tag == "text" {
+            let tol = 0.25 / m.scale().max(1e-3);
+            for (p, polys) in self.text_shapes(n, e, p, tol) {
+                self.draw_polys(surf, polys, m, &p, alpha, true);
+            }
+            return;
+        }
         let (vw, vh) = self.view;
         let size = |k: &str, base: f32| at(e, k).and_then(|v| len(v, base));
         let (x, y) = (size("x", vw).unwrap_or(0.0), size("y", vh).unwrap_or(0.0));
         match tag {
+            "image" => {
+                if p.visible {
+                    self.image(surf, e, m, (x, y), alpha);
+                }
+            }
             "use" => {
                 let Some(t) = href(e).and_then(|id| self.by_id(id)) else {
                     return;
@@ -733,6 +770,60 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// `<image>`: a figura encaixada na área pedida (`preserveAspectRatio`).
+    fn image(&self, surf: &mut Surface, e: &ElementData, m: Mat, at_: (f32, f32), alpha: f32) {
+        let (vw, vh) = self.view;
+        let Some(img) = e
+            .attr("href")
+            .or_else(|| e.attr("xlink:href"))
+            .and_then(|h| OPEN_IMAGE.get().and_then(|f| f(h.trim())))
+            .filter(|i| i.width > 0 && i.height > 0)
+        else {
+            return;
+        };
+        let (iw, ih) = (img.width as f32, img.height as f32);
+        let size = |k: &str, base: f32| at(e, k).and_then(|v| len(v, base));
+        let (w, h) = match (size("width", vw), size("height", vh)) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, w * ih / iw),
+            (None, Some(h)) => (h * iw / ih, h),
+            (None, None) => (iw, ih),
+        };
+        if !(w > 0.0 && h > 0.0) {
+            return;
+        }
+        // Figura (px) → área, e a parte dela que aparece.
+        let fit = fit_box(e, [0.0, 0.0, iw, ih], w, h);
+        let (fw, fh) = (iw * fit.0[0], ih * fit.0[3]);
+        let (x0, y0) = (fit.0[4].max(0.0), fit.0[5].max(0.0));
+        let (x1, y1) = ((fit.0[4] + fw).min(w), (fit.0[5] + fh).min(h));
+        let m = m.mul(Mat([1.0, 0.0, 0.0, 1.0, at_.0, at_.1]));
+        // Reduzida antes de amostrar, para não serrilhar.
+        let k = m.scale();
+        let side = |v: f32| (v * k).ceil().clamp(1.0, 4096.0) as u32;
+        let img = img.downscale(side(fw), side(fh));
+        let (pw, ph) = (img.width as f32, img.height as f32);
+        let place = Mat([fw / pw, 0.0, 0.0, fh / ph, fit.0[4], fit.0[5]]);
+        let Some(inv) = m.mul(place).invert() else {
+            return;
+        };
+        let mut tile = Surface::new(img.width as usize, img.height as usize);
+        for (d, s) in tile.px.iter_mut().zip(&img.px) {
+            let q = |shift: u32| ((s >> shift) & 0xff) as f32 / 255.0;
+            *d = [q(16), q(8), q(0), q(24)];
+        }
+        let area: Vec<Pt> = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            .iter()
+            .map(|p| m.apply(p.0, p.1))
+            .collect();
+        let shader = Shader::Tile {
+            inv,
+            tile,
+            repeat: false,
+        };
+        surf.fill(std::iter::once(&area[..]), false, &shader, alpha);
+    }
+
     fn draw_shape(
         &mut self,
         surf: &mut Surface,
@@ -744,6 +835,19 @@ impl<'a> Ctx<'a> {
     ) {
         let tol = 0.25 / m.scale().max(1e-3);
         let shape = self.shape(n, e, tol);
+        self.draw_polys(surf, shape, m, p, alpha, &*e.tag != "line");
+    }
+
+    /// Preenche e contorna polilinhas do espaço do usuário.
+    fn draw_polys(
+        &mut self,
+        surf: &mut Surface,
+        shape: Vec<Poly>,
+        m: Mat,
+        p: &Pres,
+        alpha: f32,
+        fill: bool,
+    ) {
         if shape.is_empty() {
             return;
         }
@@ -752,7 +856,7 @@ impl<'a> Ctx<'a> {
             .into_iter()
             .map(|(pts, c)| (pts.into_iter().map(|(x, y)| m.apply(x, y)).collect(), c))
             .collect();
-        if &*e.tag != "line" {
+        if fill {
             if let Some(s) = self.shader(p.fill, p, m, bbox) {
                 let polys = dev.iter().map(|d| &d.0[..]);
                 surf.fill(polys, p.evenodd, &s, alpha * p.fill_opacity);
@@ -808,8 +912,7 @@ impl<'a> Ctx<'a> {
             let b = bounds(&self.shape(target, te, 1.0));
             m = m.mul(Mat([b[2], 0.0, 0.0, b[3], b[0], b[1]]));
         }
-        let mut base = initial(Color::BLACK);
-        base.clip_evenodd = at(ce, "clip-rule").is_some_and(|v| v.trim() == "evenodd");
+        let base = self.inherited(clip, Color::BLACK);
         let kids: Vec<NodeId> = self.doc.element_children(clip).collect();
         for mut n in kids {
             let mut m = m;
@@ -831,7 +934,13 @@ impl<'a> Ctx<'a> {
                     }
                     continue;
                 }
-                let shape = self.shape(n, e, 0.25 / m.scale().max(1e-3));
+                let tol = 0.25 / m.scale().max(1e-3);
+                let shape = if &*e.tag == "text" {
+                    let runs = self.text_shapes(n, e, &p, tol).into_iter();
+                    runs.flat_map(|r| r.1).collect()
+                } else {
+                    self.shape(n, e, tol)
+                };
                 let dev: Vec<Vec<Pt>> = shape
                     .into_iter()
                     .map(|(v, _)| v.into_iter().map(|(x, y)| m.apply(x, y)).collect())
@@ -845,6 +954,34 @@ impl<'a> Ctx<'a> {
                 break;
             }
         }
+    }
+}
+
+/// Encaixa a caixa `v` (x, y, largura, altura) em `w` × `h`, como manda o
+/// `preserveAspectRatio` do elemento.
+fn fit_box(e: &ElementData, v: [f32; 4], w: f32, h: f32) -> Mat {
+    let par = at(e, "preserveAspectRatio").unwrap_or("").trim();
+    let (sx, sy) = (w / v[2], h / v[3]);
+    if par.starts_with("none") {
+        Mat([sx, 0.0, 0.0, sy, -v[0] * sx, -v[1] * sy])
+    } else {
+        let s = if par.ends_with("slice") {
+            sx.max(sy)
+        } else {
+            sx.min(sy)
+        };
+        let part = |min: &str, max: &str, free: f32| {
+            if par.contains(min) {
+                0.0
+            } else if par.contains(max) {
+                free
+            } else {
+                free / 2.0
+            }
+        };
+        let tx = part("xMin", "xMax", w - v[2] * s);
+        let ty = part("YMin", "YMax", h - v[3] * s);
+        Mat([s, 0.0, 0.0, s, tx - v[0] * s, ty - v[1] * s])
     }
 }
 
@@ -864,6 +1001,7 @@ fn initial(current: Color) -> Pres {
         stroke_opacity: 1.0,
         visible: true,
         current,
+        text: text::Type::default(),
     }
 }
 
@@ -893,11 +1031,12 @@ pub fn external_refs(doc: &Document, root: NodeId) -> bool {
 /// Desenha o elemento `<svg>` `root` em `w` × `h` px. `color` é o
 /// `currentColor` herdado do documento.
 pub fn rasterize(doc: &Document, root: NodeId, w: u32, h: u32, color: Color) -> Image {
-    rasterize_with(doc, root, w, h, color, None)
+    rasterize_with(doc, root, w, h, color, None, None)
 }
 
 /// Como [`rasterize`], com o CSS da página: além dos elementos do desenho, os
-/// ancestrais do `<svg>` contam para o que é herdado (`fill`, `stroke`...).
+/// ancestrais do `<svg>` contam para o que é herdado (`fill`, `stroke`...), e
+/// com as fontes dela.
 pub fn rasterize_with<'a>(
     doc: &'a Document,
     root: NodeId,
@@ -905,6 +1044,7 @@ pub fn rasterize_with<'a>(
     h: u32,
     color: Color,
     css: Option<CssOf<'a>>,
+    text: Option<&'a dyn TextMeasurer>,
 ) -> Image {
     let (w, h) = (w.clamp(1, 4096), h.clamp(1, 4096));
     let Some(re) = doc.element(root) else {
@@ -919,6 +1059,7 @@ pub fn rasterize_with<'a>(
     let mut ctx = Ctx {
         doc,
         css,
+        text,
         ids: OnceCell::new(),
         view: (w as f32, h as f32),
         depth: 0,
@@ -984,6 +1125,83 @@ pub fn rasterize_with<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rush_gfx::{GlyphOutline, LineMetrics, OutlineSeg};
+
+    /// Cada letra é um quadrado cheio de meio em, no passo de um em.
+    struct Blocks;
+
+    impl TextMeasurer for Blocks {
+        fn advance(&self, text: &str, font: &FontSpec) -> f32 {
+            text.chars().count() as f32 * (font.size + font.letter_spacing)
+        }
+        fn line_metrics(&self, font: &FontSpec) -> LineMetrics {
+            LineMetrics {
+                ascent: font.size,
+                descent: 0.0,
+                line_gap: 0.0,
+            }
+        }
+        fn outlines(&self, text: &str, font: &FontSpec) -> Vec<GlyphOutline> {
+            let s = font.size / 2.0;
+            let glyph = |(i, c): (usize, char)| {
+                (c != ' ').then(|| GlyphOutline {
+                    x: i as f32 * (font.size + font.letter_spacing),
+                    y: 0.0,
+                    char: i as u32,
+                    color: None,
+                    segs: vec![
+                        OutlineSeg::Move([0.0, 0.0]),
+                        OutlineSeg::Line([s, 0.0]),
+                        OutlineSeg::Line([s, -s]),
+                        OutlineSeg::Line([0.0, -s]),
+                        OutlineSeg::Close,
+                    ],
+                })
+            };
+            text.chars().enumerate().filter_map(glyph).collect()
+        }
+    }
+
+    /// Colunas pintadas na linha `y` de um desenho de 40 × 20.
+    fn row(body: &str, y: u32) -> String {
+        let doc = rush_html::parse(&format!("<svg viewBox='0 0 40 20'>{body}</svg>"));
+        let root = doc.find_element("svg").unwrap();
+        let img = rasterize_with(&doc, root, 40, 20, Color::BLACK, None, Some(&Blocks));
+        let dot = |x| if alpha(&img, x, y) > 128 { '#' } else { '.' };
+        (0..40).map(dot).collect::<String>()
+    }
+
+    #[test]
+    fn text_is_placed_aligned_and_spaced() {
+        let at = |body: &str, y| {
+            let r = row(body, y);
+            r.trim_end_matches('.').to_string()
+        };
+        let t = "font-size=4";
+        assert_eq!(at(&format!("<text x=2 y=10 {t}>ab</text>"), 9), "..##..##");
+        assert_eq!(at(&format!("<text x=2 y=10 {t}>ab</text>"), 10), "");
+        // Espaços das pontas somem; os do meio viram um.
+        assert_eq!(
+            at(&format!("<text y=10 {t}>\n a \n b </text>"), 9),
+            "##......##"
+        );
+        let mid = format!("<text x=20 y=10 {t} text-anchor=middle>ab</text>");
+        assert_eq!(at(&mid, 9), format!("{}##..##", ".".repeat(16)));
+        let end = format!("<text x=20 y=10 {t} style='text-anchor:end'>ab</text>");
+        assert_eq!(at(&end, 9), format!("{}##..##", ".".repeat(12)));
+        // `tspan` continua a linha, ou recomeça onde mandar.
+        let spans = format!("<text y=10 {t}>a<tspan dx=2>b</tspan><tspan x=20>c</tspan></text>");
+        assert_eq!(at(&spans, 9), "##....##............##");
+        let each = format!("<text x='0 10 20' y=10 {t}>abc</text>");
+        assert_eq!(at(&each, 9), "##........##........##");
+        let long = format!("<text y=10 {t} textLength=18>abc</text>");
+        assert_eq!(at(&long, 9), "##.....##.....##");
+        let top = format!("<text y=10 {t} dominant-baseline=hanging>a</text>");
+        assert_eq!(at(&top, 12), "##");
+        // Tamanhos fora da faixa das fontes: mesma figura, só escala.
+        let big = "<g transform='scale(.01)'><text x=200 y=1000 font-size=400>ab</text></g>";
+        assert_eq!(at(big, 9), "..##..##");
+    }
 
     fn svg(markup: &str, w: u32, h: u32) -> Image {
         let doc = rush_html::parse(markup);
@@ -1117,6 +1335,55 @@ mod tests {
     }
 
     #[test]
+    fn image_is_fitted_and_works_inside_nested_masks() {
+        // Metade esquerda vermelha, direita azul.
+        set_image_opener(|h| {
+            (h == "duas").then(|| Image {
+                width: 2,
+                height: 1,
+                px: vec![0xffff_0000, 0xff00_00ff],
+            })
+        });
+        let img = svg(
+            r##"<svg viewBox="0 0 40 40"><image href="duas" x="0" y="0" width="40" height="40"/></svg>"##,
+            40,
+            40,
+        );
+        // Encaixada no meio: 40×20, com sobra em cima e embaixo.
+        assert_eq!(alpha(&img, 20, 5), 0);
+        assert_eq!(rgb(&img, 2, 20), (255, 0, 0));
+        assert_eq!(rgb(&img, 37, 20), (0, 0, 255));
+        let img = svg(
+            r##"<svg viewBox="0 0 40 40"><image href="duas" width="40" height="40" preserveAspectRatio="none"/></svg>"##,
+            40,
+            40,
+        );
+        assert_eq!(rgb(&img, 2, 2), (255, 0, 0));
+        // O anel de carregamento da Netflix: a máscara é um traço, ele mesmo
+        // mascarado por uma figura.
+        let img = svg(
+            r##"<svg viewBox="0 0 40 40"><mask id="a"><mask id="b"><image href="duas" width="40" height="40" preserveAspectRatio="none"/></mask><rect width="40" height="40" fill="black"/><circle cx="20" cy="20" r="15" fill="black" stroke="white" stroke-width="6" mask="url(#b)"/></mask><circle cx="20" cy="20" r="20" fill="#0f0" mask="url(#a)"/></svg>"##,
+            40,
+            40,
+        );
+        assert_eq!(alpha(&img, 20, 20), 0);
+        assert!(alpha(&img, 5, 20) > alpha(&img, 35, 20) && alpha(&img, 35, 20) > 5);
+    }
+
+    #[test]
+    fn mask_content_inherits_from_its_place_in_the_document() {
+        // O traço da máscara tem a largura do `<svg>`, não a de quem a usa.
+        let img = svg(
+            r##"<svg viewBox="0 0 40 40" stroke-width="12"><mask id="m"><path d="M0 20h40" stroke="#fff"/></mask><rect width="40" height="40" fill="#0f0" stroke-width="1" mask="url(#m)"/></svg>"##,
+            40,
+            40,
+        );
+        assert_eq!(alpha(&img, 20, 15), 255);
+        assert_eq!(alpha(&img, 20, 25), 255);
+        assert_eq!(alpha(&img, 20, 10), 0);
+    }
+
+    #[test]
     fn css_props_override_attributes_and_inherit_from_outside() {
         let doc = rush_html::parse(
             "<div><svg viewBox='0 0 10 10'><rect width=5 height=10 fill=red></rect><path d='M5 0h5v10h-5z'></path></svg></div>",
@@ -1132,6 +1399,7 @@ mod tests {
                     _ => &[],
                 },
                 color: Color::BLACK,
+                font: FontSpec::new(16.0),
                 hidden: false,
                 invisible: false,
                 opacity: 1.0,
@@ -1139,7 +1407,7 @@ mod tests {
                 clip: None,
             })
         };
-        let img = rasterize_with(&doc, root, 10, 10, Color::BLACK, Some(&css));
+        let img = rasterize_with(&doc, root, 10, 10, Color::BLACK, Some(&css), None);
         assert_eq!(rgb(&img, 2, 5), (0, 255, 0));
         assert_eq!(rgb(&img, 7, 5), (0, 0, 255));
     }

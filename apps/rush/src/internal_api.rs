@@ -79,6 +79,7 @@ pub fn clear_data(
     if history_too {
         c.history = history::lock().remove_range(from.unwrap_or(0), u64::MAX);
         crate::import::history_cleared();
+        crate::favicons::forget(None);
         notify::send(Notice::History);
     }
     if cookies {
@@ -98,6 +99,7 @@ pub fn clear_data(
 pub fn clear_site(loader: &AppLoader, host: &str) -> (usize, usize) {
     let cookies = loader.net.clear_cookies_where(None, Some(host));
     let cache = loader.net.clear_cache_where(None, Some(host));
+    crate::favicons::forget(Some(host));
     let mut p = permissions::lock();
     for scheme in ["https", "http"] {
         let origin = format!("{scheme}://{host}");

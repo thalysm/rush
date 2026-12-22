@@ -8,7 +8,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 /// Uma multiplicação por palavra de 8 bytes. Bom para chaves curtas.
 #[derive(Default, Clone, Copy)]
-pub(crate) struct Fx(u64);
+pub struct Fx(u64);
 
 impl Fx {
     #[inline]
@@ -60,5 +60,9 @@ impl Hasher for Fx {
     }
 }
 
-pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
-pub(crate) type FxSet<K> = std::collections::HashSet<K, BuildHasherDefault<Fx>>;
+/// Mapas por nó da árvore.
+pub type NodeMap<V> = FxMap<crate::NodeId, V>;
+pub type NodeSet = FxSet<crate::NodeId>;
+
+pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+pub type FxSet<K> = std::collections::HashSet<K, BuildHasherDefault<Fx>>;

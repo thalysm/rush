@@ -50,6 +50,9 @@ rush-media.workspace = true
 symphonia.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
+mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
+# Só pelos ajustes (`mi_option_set`): a versão é a que o `mimalloc` acima usa.
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended", "v2"] }
 
 [dev-dependencies]
 

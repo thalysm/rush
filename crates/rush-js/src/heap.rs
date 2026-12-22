@@ -603,8 +603,13 @@ impl Closure {
     }
 }
 
+/// Atalho de uma função nativa para os argumentos comuns: não chama JS, não
+/// aloca nem lança. `None`: segue pelo caminho completo.
+pub(crate) type LeafFn = fn(&Heap, Value, &[Value]) -> Option<Value>;
+
 pub(crate) struct Native {
     pub(crate) f: NativeFn,
+    pub(crate) leaf: Option<LeafFn>,
     pub(crate) ctor: bool,
     /// Dado livre do embutidor (ex.: o nó do DOM ligado à função).
     pub(crate) data: Value,
@@ -1496,6 +1501,8 @@ pub(crate) struct Heap {
     /// Muda a cada coleta que libera algo: invalida os caches inline, que
     /// guardam índices de shapes e objetos.
     pub(crate) epoch: u32,
+    /// Strings de um caractere ASCII (`s[i]`, `charAt`), fixas.
+    pub(crate) ascii: [Option<StrRef>; 128],
     pub(crate) gc_count: u32,
     pub(crate) minor_count: u32,
     pub(crate) max_pause_us: u64,
@@ -1550,6 +1557,7 @@ impl Heap {
             debt: 0,
             threshold: MIN_THRESHOLD,
             epoch: 1,
+            ascii: [None; 128],
             gc_count: 0,
             minor_count: 0,
             max_pause_us: 0,
@@ -1942,6 +1950,27 @@ impl Heap {
         t
     }
 
+    /// `true` se nenhuma propriedade nomeada do objeto é enumerável.
+    pub(crate) fn hides_all_props(&self, o: ObjRef) -> bool {
+        let ob = self.obj(o);
+        if ob.shape == DICT_SHAPE {
+            let Some(d) = ob.dict() else { return true };
+            return d
+                .entries
+                .iter()
+                .all(|e| !e.live() || e.attrs() & ENUMERABLE == 0);
+        }
+        let mut s = ob.shape;
+        while s != 0 {
+            let sh = self.shapes.get(s);
+            if sh.attrs & ENUMERABLE != 0 {
+                return false;
+            }
+            s = sh.parent;
+        }
+        true
+    }
+
     /// Chaves e atributos de uma shape, em ordem de inserção.
     fn shape_props(&self, shape: u32) -> Vec<(Key, u8)> {
         let mut v = Vec::with_capacity(self.shapes.get(shape).len as usize);
@@ -2050,7 +2079,6 @@ impl Heap {
     /// nova): o objeto está em `from` e passa a `to`, com o valor no slot
     /// novo. Quem chama garante que `from` é a shape atual do objeto.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn add_prop_transition(&mut self, o: ObjRef, to: u32, v: Value) {
         let n = self.shapes.get(to).len as usize;
         let ob = self.obj_mut(o);

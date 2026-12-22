@@ -17,7 +17,9 @@ o sistema operacional entra por adaptadores que implementam portas definidas no 
 | (TLS) | `rush-net` | `native-tls` 0.2 (recurso `alpn`) | MIT/Apache-2.0 | TLS e certificados do próprio SO (SChannel no Windows), agora direto, com ALPN para negociar `h2`. Não compila C no Windows/macOS e não embute uma segunda pilha TLS. O proxy do sistema é lido do registro por FFI mínima a `advapi32` (sem crate); o SHA-1 do aceite do WebSocket é próprio |
 | (URL) | `rush-net` | `url` 2.5 | MIT/Apache-2.0 | implementação do padrão WHATWG URL |
 | `TextMeasurer`, `GlyphSource` | `rush-text` | `fontdue` 0.9 | MIT/Apache-2.0/Zlib | rasterizador TrueType em Rust puro, sem C |
-| `ImageDecoder` | `rush-image` | `image` 0.25 (png, jpeg, gif, webp) | MIT/Apache-2.0 | decodificadores em Rust puro, sem C (ver ADR 0007) |
+| (contornos das letras) | `rush-text` | `ttf-parser` (já vinha com o `fontdue`) | MIT/Apache-2.0 | os contornos que o texto dentro de SVG preenche e traça; o `fontdue` só entrega o bitmap |
+| `ImageDecoder` | `rush-image` | `image` 0.25 (png, jpeg, gif, webp, bmp, ico; animações de GIF, WebP e APNG) | MIT/Apache-2.0 | decodificadores em Rust puro, sem C (ver ADR 0007) |
+| alocador de memória | `apps/rush` | `mimalloc` 0.1 (e o `libmimalloc-sys` dele, para um ajuste) | MIT | ver ADR 0018 |
 | janela/eventos | `apps/rush` | `winit` 0.30 | Apache-2.0 | janelas e entrada multiplataforma |
 | apresentação | `apps/rush` | `softbuffer` 0.4 | MIT/Apache-2.0 | entrega um buffer de pixels à janela, sem GPU |
 | processos e sandbox (ADR 0005) | `rush-sys` | `windows-sys` 0.61 (só no Windows) | MIT/Apache-2.0 | declarações cruas da API Win32 (token restrito, Job Object, atributos de criação de processo, canos, memória compartilhada; para a impressão, `EnumPrinters`, `DocumentProperties` e o documento GDI `StartDoc`/`StartPage`/`StretchDIBits`), geradas pela Microsoft, sem código próprio além das declarações. A mesma versão já vinha na árvore (`softbuffer`, `native-tls`): não aumenta o binário nem a compilação. O protocolo do IPC (`rush-ipc`) é próprio e sem dependências |

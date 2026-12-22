@@ -54,11 +54,13 @@ rush-pdfview = { path = "crates/rush-pdfview" }
 winit = "0.30.13"
 softbuffer = "0.4.8"
 fontdue = "0.9.5"
+# A mesma que o fontdue usa: contornos dos glifos para o texto em SVG.
+ttf-parser = "0.25"
 native-tls = { version = "0.2.18", features = ["alpn"] }
 brotli-decompressor = "5.0.3"
 url = "2.5.9"
 flate2 = "1.1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 symphonia = { version = "0.5.4", default-features = false, features = ["mp3", "aac", "vorbis", "flac", "wav", "isomp4", "mkv", "pcm"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",

@@ -19,8 +19,6 @@
 //! Sem "imprimir fundos", cores e imagens de fundo somem (salvo
 //! `print-color-adjust: exact`) e textos claros escurecem, como no Blink.
 
-use std::collections::HashMap;
-
 use rush_css::{Stylesheet, Value};
 use rush_dom::{Document, NodeId};
 use rush_gfx::{Color, DisplayItem, FontSpec, Rect, TextMeasurer};
@@ -403,9 +401,9 @@ fn print_styles(
     sheets: &[Stylesheet],
     ctx: &StyleContext,
     backgrounds: bool,
-) -> (Styles, HashMap<NodeId, Role>) {
+) -> (Styles, rush_dom::NodeMap<Role>) {
     let mut styles = compute_styles(doc, sheets, ctx);
-    let mut roles = HashMap::new();
+    let mut roles = rush_dom::NodeMap::default();
     for n in doc.descendants(NodeId::ROOT) {
         if doc.element(n).is_none() {
             continue;
@@ -519,7 +517,7 @@ fn merge_spans(mut v: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
 fn hints(
     doc: &Document,
     styles: &Styles,
-    roles: &HashMap<NodeId, Role>,
+    roles: &rush_dom::NodeMap<Role>,
     tree: &LayoutTree,
     m: &dyn TextMeasurer,
 ) -> Hints {
@@ -528,16 +526,16 @@ fn hints(
     collect_lines(&tree.items, m, 0.0, &mut raw);
     h.lines = raw;
     // Caixas dos elementos marcados (a união, se o elemento se partiu).
-    let mut boxes: HashMap<NodeId, Rect> = HashMap::new();
+    let mut boxes: rush_dom::NodeMap<Rect> = rush_dom::NodeMap::default();
     for l in &tree.links {
-        if let Some(n) = rush_style::anchor_node(&l.href) {
+        if let Some(n) = l.node {
             boxes
                 .entry(n)
                 .and_modify(|r| *r = r.union(&l.rect))
                 .or_insert(l.rect);
         }
     }
-    let mut thead_of: HashMap<NodeId, Rect> = HashMap::new();
+    let mut thead_of: rush_dom::NodeMap<Rect> = rush_dom::NodeMap::default();
     for (&n, &r) in &boxes {
         let Some(s) = styles.get(n) else { continue };
         let ext = s.ext();
@@ -808,7 +806,7 @@ pub fn paginate(
         images,
         frames,
         [0.0, 0.0],
-        &HashMap::new(),
+        &rush_dom::NodeMap::default(),
     );
     let h = hints(doc, &styles, &roles, &tree, m);
     let lines = merge_spans(h.lines.clone());
@@ -841,7 +839,7 @@ pub fn paginate(
     let real_links: Vec<(Rect, String)> = tree
         .links
         .iter()
-        .filter(|l| rush_style::anchor_node(&l.href).is_none())
+        .filter(|l| l.node.is_none())
         .filter_map(|l| {
             let href = resolve(&l.href)?;
             Some((l.rect, href))

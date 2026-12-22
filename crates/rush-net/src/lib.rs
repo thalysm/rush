@@ -308,6 +308,16 @@ impl NetLoader {
         self.inner.jar().len()
     }
 
+    /// Abre a conexão (DNS, TCP e TLS) de um endereço que deve ser pedido
+    /// logo em seguida. Nada é pedido; bloqueia até conectar ou falhar.
+    pub fn preconnect(&self, url: &str) {
+        if let Ok(u) = Url::parse(url) {
+            self.inner
+                .transport
+                .preconnect(&u, clock_for(Destination::Document));
+        }
+    }
+
     /// Certificado da última conexão TLS com `host` (painel do site).
     pub fn cert_info(&self, host: &str) -> Option<CertInfo> {
         certs::info_for(host)

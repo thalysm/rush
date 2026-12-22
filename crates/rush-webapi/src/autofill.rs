@@ -5,7 +5,7 @@
 //! `rush_ipc::fill`). Só entram campos visíveis: quem diz o que está à
 //! vista é o embutidor, que tem o layout ([`Visible`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use rush_dom::{Document, NodeId};
@@ -42,7 +42,7 @@ struct Attempt {
 pub(crate) struct Track {
     attempt: Option<Attempt>,
     /// Já foram campo de senha ("mostrar senha" troca o `type` para texto).
-    passwords: HashSet<NodeId>,
+    passwords: rush_dom::NodeSet,
     /// Último usuário digitado num campo de usuário (logins em duas etapas
     /// na mesma página).
     username: String,
@@ -675,7 +675,7 @@ fn classify(s: &State, g: Group) -> Vec<Classified> {
         }
     }
     settle(&mut out);
-    let order: HashMap<NodeId, usize> = s
+    let order: rush_dom::NodeMap<usize> = s
         .doc
         .descendants(NodeId::ROOT)
         .enumerate()

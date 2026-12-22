@@ -10,7 +10,6 @@
 //! de `overflow` dos blocos contêineres.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 use rush_dom::{Document, NodeId};
 use rush_gfx::Rect;
@@ -193,7 +192,7 @@ fn steps(doc: &Document, styles: Option<&Styles>, n: NodeId) -> Vec<Step> {
 fn compare(
     a: &(NodeId, Vec<Step>),
     b: &(NodeId, Vec<Step>),
-    order: &HashMap<NodeId, u32>,
+    order: &rush_dom::NodeMap<u32>,
 ) -> Ordering {
     let seq = |n: NodeId| order.get(&n).copied().unwrap_or(u32::MAX);
     let mut i = 0;
@@ -217,7 +216,7 @@ fn compare(
     }
 }
 
-fn preorder(doc: &Document) -> HashMap<NodeId, u32> {
+fn preorder(doc: &Document) -> rush_dom::NodeMap<u32> {
     doc.deep_nodes()
         .into_iter()
         .filter(|&n| doc.element(n).is_some())
@@ -251,7 +250,7 @@ mod tests {
             dark: false,
         };
         let styles = compute_styles(&doc, &sheets, &ctx);
-        let map: HashMap<NodeId, HitBox> = doc
+        let map: rush_dom::NodeMap<HitBox> = doc
             .descendants(NodeId::ROOT)
             .filter_map(|n| {
                 let id = doc.element(n)?.attr("id")?;

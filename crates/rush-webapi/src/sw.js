@@ -97,8 +97,12 @@
 
     // ------------------------------------------------- lado da página
     if (!IS_SW) {
-      var init = N.platformSticky('sw.init');
-      var controller = init ? workerOf(init) : null;
+      // Lido só no primeiro uso: o ambiente pode nascer antes do documento.
+      var known;
+      function controllerNow() {
+        if (known === undefined) known = workerOf(N.platformSticky('sw.init'));
+        return known;
+      }
       var ServiceWorkerContainer = iface('ServiceWorkerContainer', Object.create(ETP));
       var container = Object.create(ServiceWorkerContainer.prototype);
       priv.set(container, { kind: 'swc' });
@@ -113,7 +117,7 @@
           }
         });
       };
-      getter(ServiceWorkerContainer.prototype, 'controller', function () { privOf(this, 'swc'); return controller; });
+      getter(ServiceWorkerContainer.prototype, 'controller', function () { privOf(this, 'swc'); return controllerNow(); });
       getter(ServiceWorkerContainer.prototype, 'ready', function () {
         privOf(this, 'swc');
         if (!ready) {
@@ -154,7 +158,7 @@
       });
       Object.defineProperty(Navigator.prototype, 'serviceWorker', { get: function () { privOf(this, 'nav'); return container; }, enumerable: true, configurable: true });
       onPlatform('sw.controller', function (info) {
-        controller = workerOf(info);
+        known = workerOf(info);
         flushState();
         fireSimple(container, 'controllerchange');
       });

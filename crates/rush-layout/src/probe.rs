@@ -2,7 +2,6 @@
 //! desenvolvedor. Desligada (o normal), a sonda custa um teste por grade.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 
 use rush_dom::NodeId;
 
@@ -16,7 +15,7 @@ pub struct GridLines {
 
 thread_local! {
     static ON: Cell<bool> = const { Cell::new(false) };
-    static GRIDS: RefCell<HashMap<NodeId, GridLines>> = RefCell::new(HashMap::new());
+    static GRIDS: RefCell<rush_dom::NodeMap<GridLines>> = RefCell::new(Default::default());
 }
 
 /// Liga ou desliga a sonda. Só os layouts feitos depois são anotados.

@@ -20,7 +20,7 @@
 //! remendar (`box-shadow`) refazem o layout, com um limite de quadros por
 //! segundo proporcional ao custo do layout.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rush_dom::{Document, NodeId};
@@ -165,41 +165,48 @@ pub struct Live {
     pending: Vec<NodeId>,
     /// As folhas de estilo mudaram: cascata inteira no próximo quadro.
     sheets_changed: bool,
+    /// As folhas podem ter mudado: compara com `sheet_set` no próximo quadro.
+    sheets_due: bool,
+    /// As folhas do último cálculo de estilos.
+    sheet_set: rush_style::SheetSet,
     sensitive: Vec<NodeId>,
     /// Os de `sensitive` que vieram das folhas dos shadow roots.
     shadow_sensitive: Vec<NodeId>,
     hover: Vec<NodeId>,
-    state: HashMap<NodeId, NodeState>,
-    anchors: HashMap<NodeId, Anchor>,
+    state: rush_dom::NodeMap<NodeState>,
+    anchors: rush_dom::NodeMap<Anchor>,
     /// Elementos inline com mais de um fragmento: os retângulos de cada um
     /// (o `Anchor` tem a união).
-    parts: HashMap<NodeId, Vec<Rect>>,
+    parts: rush_dom::NodeMap<Vec<Rect>>,
     /// Elementos que pediram caixa e não ganharam nenhuma (sem box, ex.
     /// dentro de `display: none`): animações neles não pedem quadros.
-    boxless: HashSet<NodeId>,
+    boxless: rush_dom::NodeSet,
     layers: Vec<LayerSlot>,
     colors: Vec<ColorSlot>,
     /// Posições em `layers` e em `colors` de cada elemento: numa página com
     /// milhares de links com `:hover`, procurar nas listas inteiras a cada
     /// remendo sairia mais caro que o layout.
-    slots_of: HashMap<NodeId, [Vec<usize>; 2]>,
+    slots_of: rush_dom::NodeMap<[Vec<usize>; 2]>,
+    /// Quem é pintado com a cor herdada de um elemento marcado: os itens
+    /// dele estão em nome desse dono.
+    color_heirs: rush_dom::NodeMap<NodeId>,
     /// Elementos com camada preparada / com cores preparadas (por prop).
-    layer_nodes: HashSet<NodeId>,
+    layer_nodes: rush_dom::NodeSet,
     /// Elementos animados pelo JS que já pediram um layout para ganhar
     /// camada (um pedido por elemento: se o layout não der camada, ex.
     /// `display: none`, os quadros seguintes não refazem o layout).
-    promoted: HashSet<NodeId>,
+    promoted: rush_dom::NodeSet,
     /// Pediram camada mas não pintaram nada (imagem ainda sem dados...):
     /// mudar transformação/opacidade deles não aparece, então não pede
     /// layout. O layout seguinte (quando a imagem chega) prepara de novo.
-    blank_layers: HashSet<NodeId>,
-    color_nodes: HashSet<(NodeId, Prop)>,
+    blank_layers: rush_dom::NodeSet,
+    color_nodes: rush_dom::fx::FxSet<(NodeId, Prop)>,
     /// Elementos cujo estilo o JS muda só no que dá para remendar
     /// (framer-motion, GSAP, WAAPI por JS reescrevendo o `style` a cada
     /// quadro): ganham camada/cores preparadas no próximo layout, e os
     /// quadros seguintes só remendam, como a promoção de camadas do Chrome.
     /// Bits: [`HOT_LAYER`], [`HOT_COLOR`], [`HOT_SHADOW`].
-    hot: HashMap<NodeId, u8>,
+    hot: rush_dom::NodeMap<u8>,
     /// Elementos cujo casamento de seletores pode ter mudado (classes,
     /// filhos, outros atributos) desde o último cálculo de
     /// [`Live::sensitive`] e dos alvos de pintura do hover.
@@ -215,10 +222,10 @@ pub struct Live {
     /// Até onde a troca de um atributo alcança (conjuntos de invalidação
     /// das folhas correntes).
     invalidation: rush_style::Invalidation,
-    box_scrolls: HashMap<NodeId, [f32; 2]>,
+    box_scrolls: rush_dom::NodeMap<[f32; 2]>,
     /// Caixa rolada à espera de parar para encaixar (`scroll-snap-type`).
     snap: Option<SnapWait>,
-    sticky_offsets: HashMap<NodeId, (f32, f32)>,
+    sticky_offsets: rush_dom::NodeMap<(f32, f32)>,
     last_view: Rect,
     stale: bool,
     /// Registra caixas de todos os elementos visíveis (para compartilhar com o JS).
@@ -227,6 +234,12 @@ pub struct Live {
     slow_at: f64,
     /// Cache incremental de larguras intrínsecas e subárvores limpas.
     layout_cache: rush_layout::LayoutCache,
+    /// O que o motor pediu ao layout em cada elemento na última vez (marcas
+    /// de cor, camada, caixa): o cache só vale para os mesmos pedidos.
+    asks: rush_dom::NodeMap<(u8, u32, u8)>,
+    /// Elementos com valores animados postos direto no estilo do último
+    /// layout.
+    wrote: rush_dom::NodeSet,
     pub stats: LiveStats,
 }
 
@@ -236,6 +249,133 @@ fn ctx(w: f32, h: f32) -> StyleContext {
         viewport_h: h,
         dark: rush_css::prefers_dark(),
     }
+}
+
+/// A cascata do primeiro quadro, calculada sem as fontes: a thread que lê a
+/// página a faz (e escolhe as imagens por ela) enquanto a principal prepara
+/// o JS.
+pub struct Prepared {
+    width: f32,
+    height: f32,
+    dark: bool,
+    scripted: bool,
+    device: Option<rush_css::Device>,
+    min_font: f32,
+    /// Documento e posição do diário em que os estilos valem.
+    doc: (u64, u64),
+    sheets: rush_style::SheetSet,
+    /// Fontes usadas por `ch`/`ex` ainda sem medida.
+    missing: Vec<rush_gfx::FontSpec>,
+    base: Styles,
+    memo: rush_style::StyleMemo,
+    sensitive: Vec<NodeId>,
+    hover_index: anim::HoverIndex,
+    hover_layers: Vec<NodeId>,
+    hover_colors: Vec<NodeId>,
+    invalidation: rush_style::Invalidation,
+    style_ms: f32,
+}
+
+impl Prepared {
+    pub fn new(page: &Page, width: f32, height: f32) -> Prepared {
+        let c = ctx(width, height);
+        let t0 = std::time::Instant::now();
+        // Enquanto a cascata anda, outra thread monta os índices das folhas
+        // (o estado que as media queries e o foco leem é de cada thread).
+        let device = rush_css::device();
+        let focus = rush_style::focus_state();
+        let side = || {
+            rush_css::set_device(device);
+            rush_style::set_focus(focus.0, focus.1);
+            let sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
+            let index = anim::HoverIndex::new(&page.sheets);
+            let (mut layers, mut colors) = index.paint_subjects(&page.doc);
+            layers.sort_unstable();
+            colors.sort_unstable();
+            let inv = rush_style::Invalidation::new(&page.sheets);
+            (sensitive, index, layers, colors, inv)
+        };
+        let ((base, memo), side) = std::thread::scope(|s| {
+            let h = s.spawn(side);
+            let styles = anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &[]);
+            (styles, h.join())
+        });
+        let (sensitive, hover_index, hover_layers, hover_colors, invalidation) =
+            side.unwrap_or_else(|e| std::panic::resume_unwind(e));
+        invalidation.learn(&page.doc);
+        Prepared {
+            width,
+            height,
+            dark: c.dark,
+            scripted: page.doc.scripted,
+            device: rush_css::device(),
+            min_font: rush_style::minimum_font_size(),
+            doc: (page.doc.serial(), page.doc.journal_pos()),
+            sheets: rush_style::SheetSet::of(&page.sheets),
+            missing: Vec::new(),
+            base,
+            memo,
+            sensitive,
+            hover_index,
+            hover_layers,
+            hover_colors,
+            invalidation,
+            style_ms: t0.elapsed().as_secs_f32() * 1000.0,
+        }
+    }
+
+    /// Para levar a outra thread: junta as fontes que faltou medir nesta.
+    pub fn detached(mut self) -> Prepared {
+        self.missing = rush_style::take_missing_fonts();
+        self
+    }
+
+    pub fn styles(&self) -> &Styles {
+        &self.base
+    }
+
+    /// Uma cópia dos estilos para o ambiente de JS da página, que assim não
+    /// refaz a cascata na primeira medida que um script pede.
+    pub fn seed(&self) -> StyleSeed {
+        StyleSeed {
+            styles: self.base.clone(),
+            memo: self.memo.clone(),
+            invalidation: self.invalidation.clone(),
+            sheets: self.sheets.clone(),
+            doc: self.doc,
+            window: (self.width, self.height, self.dark),
+        }
+    }
+
+    /// Posição do diário do documento em que os estilos valem.
+    pub fn journal_pos(&self) -> u64 {
+        self.doc.1
+    }
+
+    /// Ainda serve para `page` numa janela deste tamanho?
+    pub fn fits(&self, page: &Page, width: f32, height: f32) -> bool {
+        (self.width - width).abs() <= 0.5
+            && (self.height - height).abs() <= 0.5
+            && self.dark == rush_css::prefers_dark()
+            && self.scripted == page.doc.scripted
+            && self.device == rush_css::device()
+            && (self.min_font - rush_style::minimum_font_size()).abs() <= f32::EPSILON
+            && self.doc.0 == page.doc.serial()
+            && self.sheets.same(&page.sheets)
+    }
+}
+
+/// Estilos prontos de um documento, com o que é preciso para mantê-los
+/// ([`Prepared::seed`]).
+pub struct StyleSeed {
+    pub styles: Styles,
+    pub memo: rush_style::StyleMemo,
+    pub invalidation: rush_style::Invalidation,
+    pub sheets: rush_style::SheetSet,
+    /// Documento e posição do diário em que os estilos valem.
+    pub doc: (u64, u64),
+    /// Largura, altura e tema escuro.
+    pub window: (f32, f32, bool),
 }
 
 /// O que recalcular na cascata.
@@ -274,18 +414,102 @@ impl Live {
         now: f64,
         track_boxes: bool,
     ) -> Live {
-        let c = ctx(width, height);
+        let mut live = Self::unlaid(Prepared::new(page, width, height), track_boxes);
+        live.sync_shadow_hover(page);
+        live.sync_animations(page, now);
+        live.layout(page, m, now);
+        live
+    }
+
+    /// Como [`Live::new_with_boxes`], com os estilos que outra thread
+    /// calculou. `changes` diz o que o documento mudou desde então (o JS
+    /// pode ter rodado): só isso é refeito. O chamador confere antes
+    /// [`Prepared::fits`].
+    pub fn from_prepared(
+        page: &Page,
+        prepared: Prepared,
+        m: &dyn TextMeasurer,
+        now: f64,
+        track_boxes: bool,
+        changes: &[rush_dom::Change],
+    ) -> Live {
+        for f in &prepared.missing {
+            let _ = rush_style::font_units(f);
+        }
+        let mut live = Self::unlaid(prepared, track_boxes);
+        if !changes.is_empty() {
+            live.catch_up(page, changes);
+        }
+        live.sync_shadow_hover(page);
+        live.sync_animations(page, now);
+        live.layout(page, m, now);
+        live
+    }
+
+    /// Põe os estilos em dia com `changes` antes do primeiro layout: sem
+    /// quadro anterior, não há transição a começar nem desenho a remendar.
+    fn catch_up(&mut self, page: &Page, changes: &[rush_dom::Change]) {
         let t0 = std::time::Instant::now();
-        let sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
-        let (base, memo) = anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &[]);
-        let hover_index = anim::HoverIndex::new(&page.sheets);
-        let (mut hover_layers, mut hover_colors) = hover_index.paint_subjects(&page.doc);
-        hover_layers.sort_unstable();
-        hover_colors.sort_unstable();
-        let invalidation = rush_style::Invalidation::new(&page.sheets);
-        invalidation.learn(&page.doc);
-        let style_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        let mut live = Live {
+        self.apply_changes(page, changes);
+        let c = ctx(self.width, self.height);
+        if self.push_flips(&page.doc) {
+            self.update_match_sets(page, &c);
+            let mut forced = std::mem::take(&mut self.pending);
+            forced.sort_unstable();
+            forced.dedup();
+            anim::restyle_hover(
+                &page.doc,
+                &page.sheets,
+                &c,
+                &mut self.base,
+                &mut self.memo,
+                &[],
+                &forced,
+            );
+            self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        } else {
+            *self = Self::unlaid(
+                Prepared::new(page, self.width, self.height),
+                self.track_boxes,
+            );
+        }
+    }
+
+    /// Anota mudanças do diário do documento (ver [`rush_dom::Document`]).
+    pub fn apply_changes(&mut self, page: &Page, changes: &[rush_dom::Change]) {
+        use rush_dom::Change;
+        let here = rush_style::Present::new(changes.iter().filter_map(|c| match c {
+            Change::Attr { detail, .. } => detail.as_deref(),
+            _ => None,
+        }));
+        for c in changes {
+            match c {
+                Change::Attr { node, detail, .. } => {
+                    self.attr_changed(page, &here, *node, detail.as_deref());
+                }
+                Change::Subtree(node) => self.invalidate_subtree(page, *node),
+                Change::Children(node) => self.invalidate_children(page, *node),
+                Change::Full => {}
+            }
+        }
+    }
+
+    fn unlaid(p: Prepared, track_boxes: bool) -> Live {
+        let Prepared {
+            width,
+            height,
+            base,
+            memo,
+            sensitive,
+            hover_index,
+            hover_layers,
+            hover_colors,
+            invalidation,
+            style_ms,
+            sheets: sheet_set,
+            ..
+        } = p;
+        Live {
             tree: LayoutTree {
                 width,
                 height,
@@ -299,45 +523,46 @@ impl Live {
             hover_index,
             pending: Vec::new(),
             sheets_changed: false,
+            sheets_due: false,
+            sheet_set,
             sensitive,
             shadow_sensitive: Vec::new(),
             hover: Vec::new(),
-            state: HashMap::new(),
-            anchors: HashMap::new(),
-            parts: HashMap::new(),
-            boxless: HashSet::new(),
+            state: rush_dom::NodeMap::default(),
+            anchors: rush_dom::NodeMap::default(),
+            parts: rush_dom::NodeMap::default(),
+            boxless: rush_dom::NodeSet::default(),
             layers: Vec::new(),
             colors: Vec::new(),
-            slots_of: HashMap::new(),
-            layer_nodes: HashSet::new(),
-            promoted: HashSet::new(),
-            blank_layers: HashSet::new(),
-            color_nodes: HashSet::new(),
-            hot: HashMap::new(),
+            slots_of: rush_dom::NodeMap::default(),
+            color_heirs: rush_dom::NodeMap::default(),
+            layer_nodes: rush_dom::NodeSet::default(),
+            promoted: rush_dom::NodeSet::default(),
+            blank_layers: rush_dom::NodeSet::default(),
+            color_nodes: Default::default(),
+            hot: rush_dom::NodeMap::default(),
             match_dirty: Vec::new(),
             match_all: false,
             touched: Vec::new(),
             hover_layers,
             hover_colors,
             invalidation,
-            box_scrolls: HashMap::new(),
+            box_scrolls: rush_dom::NodeMap::default(),
             snap: None,
-            sticky_offsets: HashMap::new(),
+            sticky_offsets: rush_dom::NodeMap::default(),
             last_view: Rect::new(0.0, 0.0, width, height),
             stale: true,
             track_boxes,
             slow_at: 0.0,
             layout_cache: rush_layout::LayoutCache::new(),
+            asks: rush_dom::NodeMap::default(),
+            wrote: rush_dom::NodeSet::default(),
             stats: LiveStats {
                 style_ms,
                 style_total_ms: style_ms as f64,
                 ..Default::default()
             },
-        };
-        live.sync_shadow_hover(page);
-        live.sync_animations(page, now);
-        live.layout(page, m, now);
-        live
+        }
     }
 
     /// Refaz a parte de `sensitive` que vem dos shadow roots: as folhas deles
@@ -351,7 +576,7 @@ impl Live {
         self.sensitive.retain(|n| old.binary_search(n).is_err());
         // Um elemento pode estar nas duas listas: só o que falta entra.
         let mut add = anim::shadow_hover_sensitive(doc, &self.memo);
-        let have: HashSet<NodeId> = self.sensitive.iter().copied().collect();
+        let have: rush_dom::NodeSet = self.sensitive.iter().copied().collect();
         add.retain(|n| !have.contains(n));
         self.sensitive.extend(&add);
         self.sensitive.sort_unstable();
@@ -377,6 +602,19 @@ impl Live {
         }
         self.layout_cache.clear();
         self.stale = true;
+    }
+
+    /// As imagens `keys` chegaram: o próximo quadro refaz o layout de quem as
+    /// usa. O resto da página sai do cache.
+    pub fn images_arrived(&mut self, page: &Page, keys: &HashSet<String>) {
+        let users = crate::image_users(&page.doc, &self.base, keys);
+        if damage_debug() {
+            eprintln!("[live] {} imagens em {} elementos", keys.len(), users.len());
+        }
+        if !users.is_empty() {
+            self.layout_cache.invalidate_nodes(&page.doc, &users);
+            self.stale = true;
+        }
     }
 
     pub fn needs_layout(&self) -> bool {
@@ -408,8 +646,30 @@ impl Live {
         node: NodeId,
         detail: Option<&rush_dom::AttrChange>,
     ) {
+        let here = rush_style::Present::new(detail.into_iter());
+        self.attr_changed(page, &here, node, detail);
+    }
+
+    fn attr_changed(
+        &mut self,
+        page: &Page,
+        here: &rush_style::Present,
+        node: NodeId,
+        detail: Option<&rush_dom::AttrChange>,
+    ) {
         let doc = &page.doc;
         self.layout_cache.invalidate_node(doc, node);
+        let named = |l: &[&str]| detail.map_or(true, |d| l.contains(&&*d.name));
+        // A numeração da lista passa de um item para os seguintes.
+        let list = match doc.tag(node) {
+            Some("li") if named(&["value"]) => doc.parent(node),
+            Some("ol" | "ul") if named(&["start", "reversed"]) => Some(node),
+            _ => None,
+        };
+        if let Some(l) = list {
+            self.layout_cache.invalidate_children(doc, l);
+            self.stale = true;
+        }
         let style_only = detail.is_some_and(|d| d.name.eq_ignore_ascii_case("style"));
         // O estilo pode ficar igual e o desenho não: o texto de um campo é
         // o atributo `value`, a figura é o `src`.
@@ -429,15 +689,17 @@ impl Live {
         }
         let start = self.pending.len();
         self.pending.push(node);
+        let to = self.invalidation.targets(doc, here, detail);
+        let hit = |n: &NodeId| to.hit(doc, *n);
         if scope >= rush_style::Scope::Subtree {
-            self.pending.extend(doc.descendants(node));
+            self.pending.extend(doc.descendants(node).filter(hit));
         }
         if scope >= rush_style::Scope::Siblings {
             let mut sib = doc.next_element_sibling(node);
             while let Some(s) = sib {
                 self.layout_cache.invalidate_node(doc, s);
-                self.pending.push(s);
-                self.pending.extend(doc.descendants(s));
+                self.pending
+                    .extend(std::iter::once(s).chain(doc.descendants(s)).filter(hit));
                 sib = doc.next_element_sibling(s);
             }
         }
@@ -539,7 +801,7 @@ impl Live {
             self.push_has_context(&page.doc, node);
         }
         self.match_dirty.extend_from_slice(&self.pending[start..]);
-        self.stale = true;
+        self.stale |= !self.unseen(&page.doc, node);
     }
 
     /// A lista de filhos (ou o texto) de `node` mudou: recalcula o nó e a
@@ -550,27 +812,49 @@ impl Live {
     /// React recalculava a página inteira (o pai era a raiz do app).
     pub fn invalidate_children(&mut self, page: &Page, node: NodeId) {
         self.touch(|| Touch::Children(node));
-        if self.invalidation.children_reach_subtrees() {
-            self.push_subtree(page, node);
-            return;
-        }
         let doc = &page.doc;
-        self.layout_cache.invalidate_node(doc, node);
+        self.layout_cache.invalidate_children(doc, node);
         let start = self.pending.len();
         self.pending.push(node);
         self.pending.extend(doc.element_children(node));
+        let pending = &mut self.pending;
+        self.invalidation
+            .children_reach(doc, node, &mut |n| pending.push(n));
+        if damage_debug() {
+            eprintln!(
+                "[live] filhos de <{}>: {} nós",
+                doc.tag(node).unwrap_or("?"),
+                self.pending.len() - start
+            );
+        }
         if self.invalidation.children_reach_ancestors() {
             self.push_has_context(doc, node);
         }
         self.match_dirty.extend_from_slice(&self.pending[start..]);
-        self.stale = true;
+        self.stale |= !self.unseen(doc, node);
     }
 
-    /// As folhas de estilo mudaram: o próximo quadro refaz a cascata.
+    /// `node` está no `<head>`, que não aparece: um `<script>` ou `<link>`
+    /// que entra ali não muda o desenho (se o estilo de alguém mudar, a
+    /// cascata vê).
+    fn unseen(&self, doc: &rush_dom::Document, node: NodeId) -> bool {
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            if doc.is_tag(n, "head") {
+                return self
+                    .base
+                    .get(n)
+                    .is_some_and(|s| s.display == rush_style::Display::None);
+            }
+            cur = doc.parent(n);
+        }
+        false
+    }
+
+    /// As folhas de estilo mudaram: o próximo quadro compara com as de antes
+    /// e recalcula quem as regras que entraram ou saíram alcançam.
     pub fn invalidate_style_sheets(&mut self) {
-        self.layout_cache.clear();
-        self.sheets_changed = true;
-        self.match_all = true;
+        self.sheets_due = true;
     }
 
     /// O documento mudou pelo JS: refaz cascata e layout preservando
@@ -593,8 +877,16 @@ impl Live {
     /// Recalcula o que [`Live::invalidate_attr`] e afins pediram.
     fn flush_dom(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) -> Update {
         let c = ctx(self.width, self.height);
-        let full = std::mem::take(&mut self.sheets_changed) || !self.push_flips(&page.doc);
+        let mut full = std::mem::take(&mut self.sheets_changed);
+        let mut change = None;
+        if std::mem::take(&mut self.sheets_due) && !full {
+            change = self.sheet_set.diff(&page.doc, &page.sheets, &c);
+            full = change.is_none();
+        }
+        full = full || !self.push_flips(&page.doc);
         if full {
+            self.layout_cache.clear();
+            self.sheet_set = rush_style::SheetSet::of(&page.sheets);
             self.touched.clear();
             self.invalidation = rush_style::Invalidation::new(&page.sheets);
             if damage_debug() {
@@ -608,7 +900,10 @@ impl Live {
             self.hover_index = anim::HoverIndex::new(&page.sheets);
             self.match_all = true;
         }
-        self.update_match_sets(page, &c);
+        match change.filter(|_| !full) {
+            Some(change) => self.sheets_diffed(page, &c, change),
+            None => self.update_match_sets(page, &c),
+        }
         if full {
             if damage_debug() {
                 eprintln!("[live] cascata inteira (folhas ou documento inteiro mudaram)");
@@ -632,6 +927,44 @@ impl Live {
             );
         }
         up
+    }
+
+    /// Só parte das folhas mudou: acerta os índices e pede estilo novo para
+    /// quem as regras trocadas alcançam.
+    fn sheets_diffed(&mut self, page: &Page, c: &StyleContext, change: rush_style::SheetChange) {
+        let doc = &page.doc;
+        self.sheet_set = rush_style::SheetSet::of(&page.sheets);
+        self.pending.extend(change.forced);
+        if change.removed {
+            self.invalidation = rush_style::Invalidation::new(&page.sheets);
+            self.invalidation.learn(doc);
+            self.hover_index = anim::HoverIndex::new(&page.sheets);
+            self.match_all = true;
+        } else {
+            if self.invalidation.extend(&change.added) {
+                self.invalidation.learn(doc);
+            }
+            self.hover_index.extend(&change.added);
+        }
+        let all = self.match_all;
+        self.update_match_sets(page, c);
+        if !all {
+            let sens = anim::hover_sensitive(doc, &change.added, c);
+            let (l, k) = anim::HoverIndex::new(&change.added).paint_subjects(doc);
+            self.add_match_sets(sens, l, k);
+        }
+    }
+
+    fn add_match_sets(&mut self, sens: Vec<NodeId>, layers: Vec<NodeId>, colors: Vec<NodeId>) {
+        for (set, add) in [
+            (&mut self.sensitive, sens),
+            (&mut self.hover_layers, layers),
+            (&mut self.hover_colors, colors),
+        ] {
+            set.extend(add);
+            set.sort_unstable();
+            set.dedup();
+        }
     }
 
     /// Atualiza quem tem `:hover` e os alvos de pintura do hover: no
@@ -671,15 +1004,7 @@ impl Live {
         let (l, k) = self
             .hover_index
             .paint_subjects_in(doc, live.iter().copied());
-        for (set, add) in [
-            (&mut self.sensitive, sens),
-            (&mut self.hover_layers, l),
-            (&mut self.hover_colors, k),
-        ] {
-            set.extend(add);
-            set.sort_unstable();
-            set.dedup();
-        }
+        self.add_match_sets(sens, l, k);
         // `sensitive` sai em ordem de documento (quem consulta só testa
         // pertinência e caixas).
     }
@@ -695,7 +1020,7 @@ impl Live {
     }
 
     /// Todas as caixas registradas no último layout.
-    pub fn anchors(&self) -> &HashMap<NodeId, Anchor> {
+    pub fn anchors(&self) -> &rush_dom::NodeMap<Anchor> {
         &self.anchors
     }
 
@@ -770,7 +1095,7 @@ impl Live {
         let c = ctx(self.width, self.height);
         let (doc, sheets) = (&page.doc, &page.sheets);
         // Elementos que mudaram, com o estilo antigo (em ordem de documento).
-        let changed: Vec<(NodeId, ComputedStyle)> = match what {
+        let changed: Vec<(NodeId, Arc<ComputedStyle>)> = match what {
             Restyle::Full => {
                 let (new, memo) = anim::compute_styles_hover_memo(doc, sheets, &c, &self.hover);
                 let changed = doc
@@ -778,7 +1103,7 @@ impl Live {
                     .into_iter()
                     .filter(|&n| doc.element(n).is_some())
                     .filter_map(|n| match (self.base.get(n), new.get(n)) {
-                        (Some(a), Some(b)) if a != b => Some((n, a.clone())),
+                        (Some(a), Some(b)) if a != b => self.base.shared(n).map(|a| (n, a)),
                         _ => None,
                     })
                     .collect();
@@ -816,6 +1141,13 @@ impl Live {
             };
             dirty.push(n);
             self.layout_cache.invalidate_node(doc, n);
+            // Entrou ou saiu da contagem da lista: os irmãos mudam de número.
+            let item = |s: &ComputedStyle| s.display == rush_style::Display::ListItem;
+            if item(old) != item(cur) {
+                if let Some(p) = doc.parent(n) {
+                    self.layout_cache.invalidate_children(doc, p);
+                }
+            }
             if !relayout && doc.in_shadow_tree(n) {
                 relayout = true;
             }
@@ -896,7 +1228,7 @@ impl Live {
         }
         let mut up = Update::default();
         for n in dirty {
-            up.merge(self.patch_node(&page.doc, n, now));
+            up.merge(self.patch_node(&page.doc, n, m, now));
         }
         up
     }
@@ -971,7 +1303,13 @@ impl Live {
                         self.color_nodes.contains(&(root, p))
                             && self.base.get(root).is_some_and(|b| b.color == cur.color)
                     }
-                    None => self.color_nodes.contains(&(n, p)),
+                    None if self.color_nodes.contains(&(n, p)) => true,
+                    // Herdava a cor do dono dos itens e continua herdando:
+                    // muda junto com ele. Com cor própria, só o layout separa.
+                    None => self.color_heirs.get(&n).is_some_and(|o| {
+                        let owner = self.base.get(*o);
+                        owner.is_some_and(|b| b.color == cur.color)
+                    }),
                 }
             } else if p == Prop::BorderColor && !has_border(old) && !has_border(cur) {
                 // `currentColor` numa borda que não existe: nada a pintar.
@@ -1100,8 +1438,8 @@ impl Live {
 
     /// O que as animações e transições mostram em `now`, para o
     /// `getComputedStyle` da página.
-    pub fn animated(&self, now: f64) -> HashMap<NodeId, rush_style::anim::Shown> {
-        let mut out = HashMap::new();
+    pub fn animated(&self, now: f64) -> rush_dom::NodeMap<rush_style::anim::Shown> {
+        let mut out = rush_dom::NodeMap::default();
         for &n in self.state.keys() {
             let vals = self.sampled(n, now);
             let Some(base) = self.base.get(n).filter(|_| !vals.is_empty()) else {
@@ -1151,10 +1489,10 @@ impl Live {
     }
 
     /// Estilo exibido agora: base + valores animados.
-    fn shown(&self, n: NodeId, now: f64) -> Option<ComputedStyle> {
-        let mut s = self.base.get(n)?.clone();
+    fn shown(&self, n: NodeId, now: f64) -> Option<Arc<ComputedStyle>> {
+        let mut s = self.base.shared(n)?;
         for (p, v) in self.sampled(n, now) {
-            anim::write(p, &mut s, &v);
+            anim::write(p, Arc::make_mut(&mut s), &v);
         }
         Some(s)
     }
@@ -1223,8 +1561,11 @@ impl Live {
                 } else {
                     view
                 };
-                // Margem: animações de translação entram na tela pela borda.
-                r.intersect(&v.outset(64.0)).w > 0.0 && r.intersect(&v.outset(64.0)).h > 0.0
+                // Margem: animações de translação entram na tela pela borda. A
+                // caixa de altura zero (só tem flutuantes ou absolutos) conta:
+                // quem está dentro dela herda a cor e aparece.
+                let hit = r.outset(0.5).intersect(&v.outset(64.0));
+                hit.w > 0.0 && hit.h > 0.0
             }
         }
     }
@@ -1232,7 +1573,7 @@ impl Live {
     /// Calcula um quadro em `now`. `view` é a parte visível do documento
     /// (px CSS); elementos fora dela não são atualizados.
     pub fn frame(&mut self, page: &Page, now: f64, view: Rect, m: &dyn TextMeasurer) -> Update {
-        let dom = if !self.pending.is_empty() || self.sheets_changed {
+        let dom = if !self.pending.is_empty() || self.sheets_changed || self.sheets_due {
             let mut up = self.flush_dom(page, m, now);
             if up.full {
                 // O layout novo nasce sem os deslocamentos dos `sticky`.
@@ -1309,7 +1650,7 @@ impl Live {
                 continue;
             }
             patched += 1;
-            up.merge(self.patch_node(&page.doc, n, now));
+            up.merge(self.patch_node(&page.doc, n, m, now));
         }
         let t_sticky = std::time::Instant::now();
         if view != self.last_view || !self.tree.sticky.is_empty() {
@@ -1578,7 +1919,7 @@ impl Live {
     /// Quando o próximo quadro é necessário (ms da linha do tempo), ou
     /// `None` se nada visível vai mudar.
     pub fn next_frame(&self, now: f64, view: Rect) -> Option<f64> {
-        if self.stale || self.sheets_changed || !self.pending.is_empty() {
+        if self.stale || self.sheets_changed || self.sheets_due || !self.pending.is_empty() {
             return Some(now);
         }
         let mut best: Option<f64> = self.snap.map(|w| w.due.unwrap_or(now));
@@ -1664,17 +2005,19 @@ impl Live {
         let t0 = std::time::Instant::now();
         let doc = &page.doc;
         let mut ls = self.base.clone();
+        ls.all_boxes = self.track_boxes;
         self.hot.retain(|n, _| self.base.get(*n).is_some());
         self.layer_nodes.clear();
         self.blank_layers.clear();
         self.color_nodes.clear();
+        self.color_heirs.clear();
 
         let nodes: Vec<NodeId> = doc
             .deep_nodes()
             .into_iter()
             .filter(|&n| doc.element(n).is_some())
             .collect();
-        let sensitive: HashSet<NodeId> = self.sensitive.iter().copied().collect();
+        let sensitive: rush_dom::NodeSet = self.sensitive.iter().copied().collect();
         // Alvos de hover que mudam transformação/opacidade/filtro: camada
         // pronta desde já, para o hover (e a transição dele) só remendar.
         // Guardados entre layouts (ver `update_match_sets`).
@@ -1685,26 +2028,51 @@ impl Live {
                 self.hover_colors.len()
             );
         }
-        let hover_layers: HashSet<NodeId> = self.hover_layers.iter().copied().collect();
-        let hover_colors: HashSet<NodeId> = self.hover_colors.iter().copied().collect();
+        let hover_layers: rush_dom::NodeSet = self.hover_layers.iter().copied().collect();
+        let hover_colors: rush_dom::NodeSet = self.hover_colors.iter().copied().collect();
         // Contêineres de `@container`: o motor mede as caixas deles.
-        let containers: HashSet<NodeId> = if rush_style::uses_containers(&page.sheets) {
+        let containers: rush_dom::NodeSet = if rush_style::uses_containers(&page.sheets) {
             rush_style::container_elements(doc, &self.base)
                 .into_iter()
                 .map(|c| c.0)
                 .collect()
         } else {
-            HashSet::new()
+            rush_dom::NodeSet::default()
         };
         let mut requested: Vec<NodeId> = Vec::new();
+        let mut wrote: rush_dom::NodeSet = rush_dom::NodeSet::default();
+        // Dono da cor do texto de cada elemento (índice + 1, 0 = nenhum): quem
+        // herda a cor de um elemento marcado segue o dele.
+        let mut color_owner = vec![0u32; doc.len()];
+        let mut in_svg = vec![false; doc.len()];
         for &n in &nodes {
+            let parent = doc.parent(n);
+            let tag = doc.tag(n).unwrap_or("");
+            let inside_svg = parent.is_some_and(|p| in_svg[p.index()] || doc.tag(p) == Some("svg"));
+            in_svg[n.index()] = inside_svg;
             let Some(base) = self.base.get(n) else {
                 continue;
             };
             if base.display == rush_style::Display::None {
                 continue;
             }
-            let tag = doc.tag(n).unwrap_or("");
+            let heir_of = parent.map_or(0, |p| {
+                let o = color_owner[p.index()];
+                let same = o != 0 && self.base.get(p).is_some_and(|b| b.color == base.color);
+                if same {
+                    o
+                } else {
+                    0
+                }
+            });
+            if heir_of != 0 {
+                self.color_heirs.insert(n, NodeId(heir_of - 1));
+                // O `<svg>` é rasterizado inteiro: os filhos dele não têm
+                // itens próprios.
+                if tag != "svg" {
+                    color_owner[n.index()] = heir_of;
+                }
+            }
             let canvas = matches!(tag, "html" | "body");
             let live = self.change_window(n).is_some_and(|(_, b)| b > now);
             let vals = self.sampled(n, now);
@@ -1718,7 +2086,7 @@ impl Live {
             let wants_layer = !canvas
                 && ((live && props.iter().any(|p| p.is_layer()))
                     || hot & HOT_LAYER != 0
-                    || (hover_layers.contains(&n) && !inside_svg(page, n)));
+                    || (hover_layers.contains(&n) && !inside_svg));
             // Cores: quem anima cor, quem tem `:hover` e quem transiciona cor.
             let color_trans = base
                 .transition
@@ -1748,15 +2116,18 @@ impl Live {
                 || color_trans
                 || containers.contains(&n)
                 || base.ext().scroll.snap_align != [Snap::None; 2];
-            if !needs_anchor
-                && !wants_colors
-                && !wants_shadow
-                && vals.is_empty()
-                && !self.track_boxes
-            {
+            let plain = !needs_anchor && !wants_colors && !wants_shadow && vals.is_empty();
+            if plain && heir_of == 0 {
                 continue;
             }
             let Some(s) = ls.get_mut(n) else { continue };
+            if heir_of != 0 {
+                s.paint_tag = rush_style::TAG_TEXT;
+                s.tag_node = heir_of;
+            }
+            if plain {
+                continue;
+            }
             // Valores que só o layout aplica (ou animações já paradas):
             // entram direto no estilo.
             let mut wrote_layout_prop = false;
@@ -1767,12 +2138,10 @@ impl Live {
                 }
             }
             if wrote_layout_prop {
-                self.layout_cache.invalidate_node(doc, n);
-            }
-            if needs_anchor || (self.track_boxes && s.display != rush_style::Display::None) {
-                s.anchor = true;
+                wrote.insert(n);
             }
             if needs_anchor {
+                s.anchor = true;
                 requested.push(n);
             }
             if wants_layer {
@@ -1821,37 +2190,36 @@ impl Live {
                     // Ícone: a rasterização segue a cor (marca `Svg`).
                     s.paint_tag |= rush_style::TAG_TEXT;
                     self.color_nodes.insert((n, Prop::Color));
-                } else if !inside_svg(page, n) {
+                } else if !inside_svg {
                     s.paint_tag |= rush_style::TAG_TEXT;
-                    let base_color = base.color;
                     self.color_nodes.insert((n, Prop::Color));
                     // Descendentes que herdam a cor seguem a do elemento.
-                    let mut stack: Vec<NodeId> = doc.children(n).collect();
-                    while let Some(d) = stack.pop() {
-                        if doc.element(d).is_none() {
-                            continue;
-                        }
-                        let Some(ds) = self.base.get(d) else { continue };
-                        if ds.color != base_color {
-                            continue;
-                        }
-                        if let Some(dm) = ls.get_mut(d) {
-                            dm.paint_tag = rush_style::TAG_TEXT;
-                            dm.tag_node = owner;
-                        }
-                        self.color_nodes.insert((d, Prop::Color));
-                        // O `<svg>` é rasterizado inteiro: os filhos dele
-                        // não têm itens próprios.
-                        if doc.tag(d) != Some("svg") {
-                            stack.extend(doc.children(d));
-                        }
-                    }
+                    color_owner[n.index()] = owner;
                 }
                 for p in [Prop::BackgroundColor, Prop::BorderColor] {
                     self.color_nodes.insert((n, p));
                 }
             }
         }
+        let mut asks =
+            rush_dom::NodeMap::with_capacity_and_hasher(self.asks.len(), Default::default());
+        for &n in &nodes {
+            let Some(s) = ls.get(n) else { continue };
+            let flags = s.will_animate as u8 | (s.anim_contains as u8) << 1 | (s.anchor as u8) << 2;
+            if s.paint_tag != 0 || flags != 0 {
+                asks.insert(n, (s.paint_tag, s.tag_node, flags));
+            }
+        }
+        let mut other: Vec<NodeId> = asks
+            .iter()
+            .filter(|(n, a)| self.asks.get(n) != Some(a))
+            .map(|(n, _)| *n)
+            .collect();
+        other.extend(self.asks.keys().filter(|n| !asks.contains_key(n)));
+        other.extend(wrote.iter().chain(&self.wrote));
+        self.layout_cache.invalidate_nodes(doc, &other);
+        self.asks = asks;
+        self.wrote = wrote;
         let t_style = t0.elapsed().as_secs_f32() * 1000.0;
 
         let mut tree = rush_layout::layout_with_cache(
@@ -1866,6 +2234,7 @@ impl Live {
             &self.box_scrolls,
             Some(&mut self.layout_cache),
         );
+        let t_after = std::time::Instant::now();
         // Fica o que coube: um pedido além do fim não segue o conteúdo que
         // crescer depois. A caixa escondida (`display: none`) guarda o lugar.
         let base = &self.base;
@@ -1885,7 +2254,7 @@ impl Live {
         self.parts.clear();
         let mut links = Vec::with_capacity(tree.links.len());
         for l in std::mem::take(&mut tree.links) {
-            match rush_style::anchor_node(&l.href) {
+            match l.node {
                 Some(n) => match self.anchors.get_mut(&n) {
                     // Elemento inline: um retângulo por fragmento de linha.
                     Some(a) => {
@@ -1991,7 +2360,7 @@ impl Live {
             self.slots_of.entry(c.owner).or_default()[1].push(i);
         }
         // Camada não encontrada (elemento inline...): fica no caminho lento.
-        let found: HashSet<NodeId> = self.layers.iter().map(|s| s.node).collect();
+        let found: rush_dom::NodeSet = self.layers.iter().map(|s| s.node).collect();
         // Sem camada: se o elemento é de bloco/atômico, nada dele (nem dos
         // descendentes) foi pintado, pois a camada do dono sempre aparece
         // na cadeia de quem pinta dentro dela.
@@ -2009,13 +2378,32 @@ impl Live {
 
         // Valores de agora em todos os elementos preparados.
         let mut prepared: Vec<NodeId> = self.layer_nodes.iter().copied().collect();
-        prepared.extend(self.colors.iter().map(|c| c.owner));
+        // As cores de quem não anima nada já saíram certas do layout.
+        prepared.extend(
+            self.colors
+                .iter()
+                .map(|c| c.owner)
+                .filter(|n| self.state.contains_key(n)),
+        );
         prepared.sort_unstable();
         prepared.dedup();
         for n in prepared {
-            self.patch_node(doc, n, now);
+            self.patch_node(doc, n, m, now);
+        }
+        // Quem não tem camada nem marca teve os valores postos pelo layout.
+        for st in self.state.values_mut() {
+            st.patched = now;
         }
         let cost = t0.elapsed().as_secs_f32() * 1000.0;
+        if damage_debug() {
+            let ms = |a: std::time::Instant| a.elapsed().as_secs_f32() * 1000.0;
+            eprintln!(
+                "[live] layout: preparo {t_style:.1} ms · caixas {:.1} ms · depois {:.1} ms · {} itens",
+                cost - t_style - ms(t_after),
+                ms(t_after),
+                self.tree.items.len()
+            );
+        }
         self.stats.layouts += 1;
         self.stats.layout_ms = cost - t_style;
         self.stats.style_total_ms += t_style as f64;
@@ -2030,7 +2418,7 @@ impl Live {
 
     /// Aplica os valores de `now` de `n` na display list e devolve as áreas
     /// mudadas.
-    fn patch_node(&mut self, doc: &Document, n: NodeId, now: f64) -> Update {
+    fn patch_node(&mut self, doc: &Document, n: NodeId, m: &dyn TextMeasurer, now: f64) -> Update {
         let mut up = Update::default();
         if let Some(st) = self.state.get_mut(&n) {
             st.patched = now;
@@ -2193,6 +2581,7 @@ impl Live {
                         image.width,
                         image.height,
                         c,
+                        Some(m),
                     ));
                     self.colors[ci].svg = Some((svg, c));
                     let list = if slot.fixed {
@@ -2457,7 +2846,7 @@ const MAX_HOT: usize = 512;
 /// transformação, filtro, cores, sombra): marca em `hot` para o próximo
 /// layout preparar camada/cores, e os quadros seguintes não pedirem layout.
 fn mark_hot(
-    hot: &mut HashMap<NodeId, u8>,
+    hot: &mut rush_dom::NodeMap<u8>,
     page: &Page,
     n: NodeId,
     old: &ComputedStyle,
@@ -2932,6 +3321,423 @@ mod tests {
         l.invalidate_children(&p, s);
         assert!(l.frame(&p, 20.0, view, &Mono).full);
         assert_eq!(y(&l, s), Some(150.0));
+    }
+
+    /// Wikipédia: um elemento inline que não pinta nada fica sem camada; a
+    /// transição nunca terminava e a página parada refazia o layout sem fim.
+    /// Seletores, árvores e trocas sorteados: o recálculo parcial tem de dar
+    /// o mesmo que a cascata inteira.
+    #[test]
+    fn partial_restyle_equals_the_full_cascade() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % n
+        };
+        let (w, h) = (400.0, 300.0);
+        const PARTS: [&str; 26] = [
+            ".a",
+            ".b",
+            ".c",
+            ".d",
+            "p",
+            "i",
+            "*",
+            "#k",
+            "[data-x]",
+            "p.a",
+            ":not(.b)",
+            ":is(.a,.c)",
+            ":is(.d *)",
+            "i:nth-child(2 of .c)",
+            ":has(.b)",
+            ".c:has(> .a)",
+            ":first-child",
+            "p:last-child",
+            ":empty",
+            ".a:empty",
+            "i:nth-of-type(2)",
+            ":only-child",
+            ":not(:first-child)",
+            ":is(p:first-child,.a + .b)",
+            ".b:first-of-type",
+            ".a:hover",
+        ];
+        const COMB: [&str; 4] = [" ", ">", "+", "~"];
+        const PROPS: [&str; 6] = [
+            "color:",
+            "width:",
+            "--v:",
+            "margin-left:",
+            "font-size:",
+            "animation:",
+        ];
+        for round in 0..60 {
+            // Numa parte das rodadas, a cascata repartida entre threads.
+            let grain = [None, Some(1), Some(3), Some(9)][rnd(4)];
+            rush_style::split_small_documents(grain);
+            let rule = |i: usize, rnd: &mut dyn FnMut(usize) -> usize| {
+                let mut css = String::new();
+                for k in 0..1 + rnd(3) {
+                    if k > 0 {
+                        css.push_str(COMB[rnd(4)]);
+                    }
+                    css.push_str(PARTS[rnd(PARTS.len())]);
+                }
+                let prop = PROPS[rnd(6)];
+                let v = match prop {
+                    "color:" | "--v:" => format!("rgb({i},{},9)", rnd(200)),
+                    "animation:" => ["k0 1s", "k1 1s", "var(--v)"][rnd(3)].into(),
+                    _ => format!("{}px", 1 + rnd(40)),
+                };
+                css + &format!("{{{prop}{v}}}")
+            };
+            let mut html = String::from("<!doctype html><style>q{color:var(--v)}");
+            for i in 0..12 {
+                html.push_str(&rule(i, &mut rnd));
+            }
+            html.push_str("</style><body>");
+            let mut p = page(&html);
+            let mut all = vec![p.doc.find_element("body").unwrap()];
+            for _ in 0..40 {
+                let n = p.doc.create_element(["p", "i", "q"][rnd(3)]);
+                p.doc
+                    .set_attr(n, "class", ["", "a", "b", "c d", "a d"][rnd(5)]);
+                let to = all[rnd(all.len())];
+                p.doc.append(to, n);
+                all.push(n);
+            }
+            let mut l = Live::new(&p, w, h, &Mono, 0.0);
+            let mut log = String::new();
+            for step in 0..6 {
+                let from = p.doc.journal_pos();
+                for _ in 0..1 + rnd(3) {
+                    let n = all[rnd(all.len())];
+                    match rnd(9) {
+                        5 | 6 => {
+                            let new = p.doc.create_element(["p", "i", "q"][rnd(3)]);
+                            p.doc.set_attr(new, "class", ["", "a", "b"][rnd(3)]);
+                            let kids: Vec<NodeId> = p.doc.element_children(n).collect();
+                            let before = kids.get(rnd(kids.len() + 1)).copied();
+                            p.doc.insert_before(n, new, before);
+                            all.push(new);
+                        }
+                        7 if n != all[0] => {
+                            p.doc.detach(n);
+                            let doc = &p.doc;
+                            all.retain(|&n| doc.is_connected(n));
+                        }
+                        8 => p.doc.append_text(n, "x"),
+                        0 => p.doc.set_attr(n, "id", ["k", "z"][rnd(2)]),
+                        1 => p.doc.set_attr(n, "data-x", "1"),
+                        2 => {
+                            p.doc.remove_attr(n, "data-x");
+                        }
+                        _ => p
+                            .doc
+                            .set_attr(n, "class", ["", "a", "b c", "c", "d"][rnd(5)]),
+                    }
+                }
+                // Folhas que entram e saem, regras postas e tiradas no meio.
+                for _ in 0..rnd(3) {
+                    let at = rnd(p.sheets.len() + 1);
+                    let css = match rnd(4) {
+                        0 => format!("@keyframes k{}{{to{{width:{}px}}}}", rnd(2), rnd(9)),
+                        _ => rule(20 + step, &mut rnd),
+                    };
+                    log.push_str(&format!("[{step} {at}] {css} "));
+                    let new = rush_css::parse_stylesheet(&css);
+                    match p.sheets.get_mut(at) {
+                        Some(s) if rnd(2) == 0 => {
+                            let rules = Arc::make_mut(&mut s.rules);
+                            let i = rnd(rules.len() + 1);
+                            if rnd(3) == 0 && i < rules.len() {
+                                rules.remove(i);
+                            } else {
+                                rules.splice(i..i, new.rules.iter().cloned());
+                            }
+                        }
+                        Some(_) if rnd(3) == 0 => drop(p.sheets.remove(at)),
+                        _ => p.sheets.insert(at, new),
+                    }
+                    l.invalidate_style_sheets();
+                }
+                let ch = p.doc.changes_since(from).unwrap().to_vec();
+                l.apply_changes(&p, &ch);
+                l.frame(&p, 0.0, Rect::new(0.0, 0.0, w, h), &Mono);
+                rush_style::split_small_documents(None);
+                let full = Live::new(&p, w, h, &Mono, 0.0);
+                rush_style::split_small_documents(grain);
+                let sorted = |v: &[NodeId]| {
+                    let mut v = v.to_vec();
+                    v.sort_unstable();
+                    v
+                };
+                assert_eq!(
+                    sorted(&l.sensitive),
+                    sorted(&full.sensitive),
+                    "{html} {log}"
+                );
+                assert_eq!(l.hover_layers, full.hover_layers, "{html} {log}");
+                assert_eq!(l.hover_colors, full.hover_colors, "{html} {log}");
+                for &n in &all {
+                    assert_eq!(
+                        l.base.get(n),
+                        full.base.get(n),
+                        "rodada {round}, passo {step}, nó {n:?}: {html} {log}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Filhos que entram, saem e trocam de texto: o desenho com o cache de
+    /// layout tem de ser o de um layout do zero.
+    #[test]
+    fn partial_layout_equals_a_fresh_one() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % n
+        };
+        let (w, h) = (400.0, 300.0);
+        const CSS: &str = "<!doctype html><head></head><style>\
+            .a{background:red;padding:3px;margin:7px} .b{display:flex;gap:4px;border:1px solid}\
+            .c{counter-increment:n} .d::before{content:counter(n) ' '} .e{margin-top:20px}\
+            div:first-child>.a{background:blue} div+div p{color:green} p:last-child{color:teal}\
+            .f{float:left;width:30px} .g{position:relative;top:2px} .h{display:inline-block}\
+            :nth-child(2n) i{color:lime} .m{background:url(f1)} .n::before{content:url(f2)}\
+            .o{list-style-image:url(f3);display:list-item}\
+            .q{float:right;width:90px;height:50px} .r{margin-top:-25px} .s{clear:both}\
+            .t{overflow:hidden} .u{text-wrap:balance} i:hover{color:red} .v:hover{background:tan}\
+            .w{transition:color 1s;color:navy}\
+            .x{column-count:2;column-gap:8px} .y{position:sticky;top:0} .z{display:grid;grid-template-columns:1fr 1fr}\
+            .k{display:table} .j{overflow:auto;height:40px} .l{break-inside:avoid}</style><body>";
+        const WORDS: &str =
+            "um texto comprido que quebra em mais de uma linha ao lado do flutuante";
+        for round in 0..300 {
+            let mut p = page(CSS);
+            let mut all = vec![p.doc.find_element("body").unwrap()];
+            let add = |p: &mut Page, all: &mut Vec<NodeId>, rnd: &mut dyn FnMut(usize) -> usize| {
+                let tag = ["div", "p", "i", "ol", "li", "div", "ul", "img"][rnd(8)];
+                let n = p.doc.create_element(tag);
+                let class = [
+                    "", "a", "b", "c", "d", "c d", "e", "f", "g", "h", "m", "n", "o", "q", "r",
+                    "s", "t", "u", "v", "w", "f r", "q s", "x", "y", "z", "k", "j", "l", "x t",
+                ][rnd(29)];
+                p.doc.set_attr(n, "class", class);
+                if tag == "img" {
+                    p.doc.set_attr(n, "src", ["f1", "f2", "f3"][rnd(3)]);
+                }
+                p.doc
+                    .append_text(n, ["um", "dois tres", "", "quatro", WORDS][rnd(5)]);
+                let to = all[rnd(all.len())];
+                p.doc.append(to, n);
+                all.push(n);
+            };
+            for _ in 0..30 {
+                add(&mut p, &mut all, &mut rnd);
+            }
+            let mut l = Live::new(&p, w, h, &Mono, 0.0);
+            for step in 0..8 {
+                let from = p.doc.journal_pos();
+                match rnd(7) {
+                    _ if all.len() < 3 => add(&mut p, &mut all, &mut rnd),
+                    0 | 1 => add(&mut p, &mut all, &mut rnd),
+                    2 => {
+                        let n = all[1 + rnd(all.len() - 1)];
+                        p.doc.detach(n);
+                        let doc = &p.doc;
+                        all.retain(|&n| doc.is_connected(n));
+                    }
+                    3 => {
+                        let n = all[rnd(all.len())];
+                        p.doc.append_text(n, " mais");
+                    }
+                    4 => {
+                        let n = all[1 + rnd(all.len() - 1)];
+                        let class =
+                            ["", "q", "f", "r", "s", "v", "w", "a", "t", "x", "y", "j"][rnd(12)];
+                        p.doc.set_attr(n, "class", class);
+                    }
+                    5 => {
+                        let key = ["f1", "f2", "f3"][rnd(3)];
+                        let side = 5 + rnd(40) as u32;
+                        let pic = crate::Picture {
+                            svg_meet: false,
+                            ratio_only: false,
+                            image: std::sync::Arc::new(rush_gfx::Image {
+                                width: side,
+                                height: side,
+                                px: vec![0xff00_0000; (side * side) as usize],
+                            }),
+                            width: side as f32,
+                            height: side as f32,
+                        };
+                        p.images.insert(key.into(), pic);
+                        l.images_arrived(&p, &HashSet::from([key.to_string()]));
+                    }
+                    _ => {
+                        let head = p.doc.find_element("head").unwrap();
+                        let n = p.doc.create_element("script");
+                        p.doc.append(head, n);
+                    }
+                }
+                let ch = p.doc.changes_since(from).unwrap().to_vec();
+                l.apply_changes(&p, &ch);
+                // O segundo quadro é depois do fim das transições. A vista
+                // é enorme: o que está fora dela só é remendado ao aparecer.
+                let now = step as f64 * 10_000.0;
+                let view = Rect::new(-1e5, -1e5, 2e5, 2e5);
+                l.frame(&p, now, view, &Mono);
+                l.frame(&p, now + 5_000.0, view, &Mono);
+                let mut full = Live::new(&p, w, h, &Mono, 0.0);
+                full.frame(&p, 0.0, view, &Mono);
+                // Quem já mudou de cor ganha um fundo transparente de reserva.
+                let seen = |l: &Live| -> Vec<rush_gfx::DisplayItem> {
+                    use rush_gfx::DisplayItem as Item;
+                    let clear = |i: &Item| match i {
+                        Item::Rect { color, .. } => color.a == 0,
+                        Item::BoxShadow { shadow, .. } => shadow.color.a == 0,
+                        _ => false,
+                    };
+                    // As trocas de recorte só contam se algo é pintado depois.
+                    // Cada camada começa sem recorte.
+                    let (mut out, mut cur, mut want) = (Vec::new(), None, None);
+                    let mut outer = Vec::new();
+                    for i in l.tree.items.iter().filter(|i| !clear(i)) {
+                        if let Item::Clip(c) = i {
+                            want = *c;
+                            continue;
+                        }
+                        if matches!(i, Item::PopLayer) {
+                            (cur, want) = outer.pop().unwrap();
+                            out.push(i.clone());
+                            continue;
+                        }
+                        if want != cur {
+                            out.push(Item::Clip(want));
+                            cur = want;
+                        }
+                        if matches!(i, Item::PushLayer(_)) {
+                            outer.push((cur, want));
+                            (cur, want) = (None, None);
+                        }
+                        let mut i = i.clone();
+                        // A camada cresce com o fundo de reserva.
+                        if let Item::PushLayer(l) = &mut i {
+                            l.bounds = Rect::default();
+                        }
+                        out.push(i);
+                    }
+                    out
+                };
+                let (got, want) = (seen(&l), seen(&full));
+                let bad = (0..got.len().max(want.len())).find(|&i| got.get(i) != want.get(i));
+                let tall = (l.tree.height != full.tree.height).then_some(got.len());
+                if let Some(i) = bad.or(tall) {
+                    let mut html = String::new();
+                    for &n in &all[1..] {
+                        let (e, up) = (p.doc.element(n).unwrap(), p.doc.parent(n));
+                        html.push_str(&format!(
+                            "\n{n:?} em {up:?}: <{} class={:?}> {:?}",
+                            e.tag,
+                            e.attr("class").unwrap(),
+                            p.doc.text_content(n)
+                        ));
+                    }
+                    panic!(
+                        "rodada {round}, passo {step}: {ch:?}\n{:?}\n{:?}{html}",
+                        got.get(i),
+                        want.get(i)
+                    );
+                }
+                assert_eq!(l.tree.height, full.tree.height);
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_styles_catch_up_with_the_document() {
+        const HTML: &str = "<style>.a{color:red;transition:color 1s}.b{color:blue}\
+            .b + p{color:lime}#x:has(i){width:50px}div:first-child{height:9px}</style>\
+            <div id=x class=a>um</div><p>dois</p><section><div>tres</div></section>";
+        fn by_id(p: &Page, id: &str) -> NodeId {
+            let mut all = p.doc.descendants(NodeId::ROOT);
+            all.find(|&n| p.doc.element(n).is_some_and(|e| e.id() == Some(id)))
+                .unwrap()
+        }
+        let (w, h) = (400.0, 300.0);
+        let steps: [fn(&mut Page); 5] = [
+            |_| {},
+            |p| {
+                let n = by_id(p, "x");
+                p.doc.set_attr(n, "class", "b");
+            },
+            |p| {
+                let n = by_id(p, "x");
+                let i = p.doc.create_element("i");
+                p.doc.append(n, i);
+            },
+            |p| {
+                let n = by_id(p, "x");
+                p.doc.detach(n);
+            },
+            |p| {
+                let n = by_id(p, "x");
+                let d = p.doc.create_element("div");
+                p.doc.set_attr(d, "style", "color:teal");
+                p.doc.append(n, d);
+            },
+        ];
+        for (i, step) in steps.iter().enumerate() {
+            let mut p = page(HTML);
+            let prep = Prepared::new(&p, w, h).detached();
+            step(&mut p);
+            assert!(prep.fits(&p, w, h));
+            assert!(!prep.fits(&p, w + 20.0, h));
+            let ch = p.doc.changes_since(prep.journal_pos()).unwrap().to_vec();
+            assert_eq!(ch.is_empty(), i == 0);
+            let l = Live::from_prepared(&p, prep, &Mono, 0.0, false, &ch);
+            let fresh = Live::new(&p, w, h, &Mono, 0.0);
+            for n in p.doc.deep_nodes() {
+                assert_eq!(l.base.get(n), fresh.base.get(n), "passo {i}, nó {n:?}");
+            }
+            assert_eq!(l.sensitive, fresh.sensitive);
+            assert_eq!(
+                format!("{:?}", l.tree),
+                format!("{:?}", fresh.tree),
+                "passo {i}"
+            );
+            assert_eq!(l.state.len(), fresh.state.len(), "transição no passo {i}");
+        }
+        // Uma folha a mais: os estilos prontos não servem.
+        let mut p = page(HTML);
+        let prep = Prepared::new(&p, w, h);
+        p.sheets.push(rush_css::parse_stylesheet("p{color:red}"));
+        assert!(!prep.fits(&p, w, h));
+    }
+
+    #[test]
+    fn transition_without_a_layer_ends() {
+        let mut p = page(
+            "<style>#a{transition:transform 100ms} #a.on{transform:scale(2)} p{visibility:hidden}</style>\
+             <body><p>um <a id=a>dois</a></p></body>",
+        );
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let a = el(&p, "a");
+        p.doc.set_attr(a, "class", "on");
+        l.invalidate_attr(&p, a, "class");
+        for t in [10.0, 200.0, 2000.0, 4000.0] {
+            l.frame(&p, t, view, &Mono);
+        }
+        assert_eq!(l.next_frame(4001.0, view), None, "ocioso");
+        assert!(!l.frame(&p, 9000.0, view, &Mono).full);
     }
 
     #[test]

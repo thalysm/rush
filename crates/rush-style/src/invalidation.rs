@@ -19,10 +19,13 @@
 
 use std::cell::RefCell;
 
-use rush_css::{Combinator, Compound, Pseudo, Selector, Stylesheet};
+use std::sync::Arc;
+
+use rush_css::{Combinator, Compound, Pseudo, Selector, StyleRule, Stylesheet};
 use rush_dom::{AttrChange, Document, NodeId};
 
 use crate::fx::{FxMap, FxSet};
+use crate::Bucket;
 
 /// Alcance de uma mudança, do menor para o maior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -93,40 +96,275 @@ fn reads(c: &Compound) -> Reads {
 
 #[derive(Clone, Debug, Default)]
 struct Features {
+    classes: FxMap<Box<str>, Reach>,
+    ids: FxMap<Box<str>, Reach>,
+    /// Nomes de atributo (minúsculas).
+    attrs: FxMap<Box<str>, Reach>,
+}
+
+/// O que uma característica alcança, separado pelas classes e ids que os
+/// seletores também exigem: `.client-js .skin-minerva a` não muda ninguém
+/// numa página sem `.skin-minerva`, por mais links que ela tenha.
+#[derive(Clone, Debug, Default)]
+struct Reach(FxMap<Arc<Names>, Targets>);
+
+/// Classes e ids, em ordem.
+pub(crate) type Names = Vec<Box<str>>;
+
+impl Reach {
+    fn add(&mut self, needs: &Arc<Names>, to: &Targets) {
+        match self.0.get_mut(needs) {
+            Some(t) => t.merge(to),
+            None => drop(self.0.insert(needs.clone(), to.clone())),
+        }
+    }
+}
+
+/// As classes e os ids que aparecem no documento, ou que as mudanças em
+/// curso tiraram dele. Só se percorre o documento quando alguém pergunta.
+#[derive(Debug, Default)]
+pub struct Present {
+    changed: FxSet<Box<str>>,
+    doc: std::cell::OnceCell<FxSet<Box<str>>>,
+}
+
+impl Present {
+    pub fn new<'a>(changes: impl Iterator<Item = &'a AttrChange>) -> Present {
+        Present {
+            changed: changes.flat_map(|c| c.tokens.iter().cloned()).collect(),
+            ..Present::default()
+        }
+    }
+
+    pub(crate) fn has(&self, doc: &Document, name: &str) -> bool {
+        let names = self.doc.get_or_init(|| {
+            let mut out = FxSet::default();
+            for e in doc.deep_nodes().into_iter().filter_map(|n| doc.element(n)) {
+                let class = e.attr("class").unwrap_or("").split_ascii_whitespace();
+                for k in class.chain(e.id()) {
+                    if !out.contains(k) {
+                        out.insert(k.into());
+                    }
+                }
+            }
+            out
+        });
+        names.contains(name) || self.changed.contains(name)
+    }
+}
+
+/// Quem uma característica alcança: os sujeitos dos seletores em que ela
+/// aparece. `.client-js .x` só muda quem tem a classe `x`, mesmo com
+/// `client-js` no `<html>` de um documento de 20 mil elementos.
+#[derive(Clone, Debug, Default)]
+pub struct Targets {
+    /// Algum sujeito sem nada que o distinga (`.dark *`): qualquer um.
+    all: bool,
+    /// A raiz do documento (`:root`).
+    root: bool,
+    /// Quem tem o atributo.
+    attrs: FxSet<Box<str>>,
     classes: FxSet<Box<str>>,
     ids: FxSet<Box<str>>,
-    /// Nomes de atributo (minúsculas).
-    attrs: FxSet<Box<str>>,
+    tags: FxSet<Box<str>>,
+}
+
+impl Targets {
+    pub(crate) fn any() -> Targets {
+        Targets {
+            all: true,
+            ..Targets::default()
+        }
+    }
+
+    /// Os elementos que podem casar o composto `c`, pela parte mais rara (a
+    /// mesma do índice de regras).
+    pub(crate) fn of(c: &Compound) -> Targets {
+        let mut out = Targets::default();
+        let Some(list) = crate::buckets(c, &FxMap::default()) else {
+            return Targets::any();
+        };
+        for b in list {
+            match b {
+                Bucket::Id(k) => out.ids.insert(k),
+                Bucket::Class(k) => out.classes.insert(k),
+                Bucket::Tag(k) => out.tags.insert(k),
+                Bucket::Attr(k) => out.attrs.insert(k),
+                Bucket::Root => std::mem::replace(&mut out.root, true),
+            };
+        }
+        out
+    }
+
+    pub(crate) fn is_any(&self) -> bool {
+        self.all
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.all
+            && !self.root
+            && self.attrs.is_empty()
+            && self.classes.is_empty()
+            && self.ids.is_empty()
+            && self.tags.is_empty()
+    }
+
+    pub(crate) fn merge(&mut self, o: &Targets) {
+        self.all |= o.all;
+        if self.all {
+            return;
+        }
+        self.root |= o.root;
+        for (a, b) in [
+            (&mut self.attrs, &o.attrs),
+            (&mut self.classes, &o.classes),
+            (&mut self.ids, &o.ids),
+            (&mut self.tags, &o.tags),
+        ] {
+            for x in b {
+                if !a.contains(x) {
+                    a.insert(x.clone());
+                }
+            }
+        }
+    }
+
+    pub fn hit(&self, doc: &Document, n: NodeId) -> bool {
+        if self.all {
+            return true;
+        }
+        let Some(e) = doc.element(n) else {
+            return false;
+        };
+        self.tags.contains(&*e.tag)
+            || (self.root && doc.parent(n) == Some(NodeId::ROOT))
+            || (!self.attrs.is_empty() && e.attrs.iter().any(|a| self.attrs.contains(&*a.name)))
+            || (!self.ids.is_empty() && e.id().is_some_and(|i| self.ids.contains(i)))
+            || (!self.classes.is_empty()
+                && e.attr("class")
+                    .is_some_and(|v| v.split_ascii_whitespace().any(|k| self.classes.contains(k))))
+    }
+}
+
+/// Compostos que dependem da posição entre os irmãos e o que cada um alcança
+/// abaixo dele: em `li:first-child .x`, só um `<li>` que mude de posição mexe
+/// nos `.x` de dentro.
+#[derive(Clone, Debug, Default)]
+struct Gates {
+    /// Compostos sem id, classe nem etiqueta.
+    any: Targets,
+    ids: FxMap<Box<str>, Targets>,
+    classes: FxMap<Box<str>, Targets>,
+    tags: FxMap<Box<str>, Targets>,
+}
+
+impl Gates {
+    fn add(&mut self, c: &Compound, to: &Targets) {
+        let t = if let Some(id) = &c.id {
+            self.ids.entry(id.clone()).or_default()
+        } else if let Some(k) = c.classes.first() {
+            self.classes.entry(k.clone()).or_default()
+        } else if let Some(t) = &c.tag {
+            self.tags.entry(t.clone()).or_default()
+        } else {
+            &mut self.any
+        };
+        t.merge(to);
+    }
+
+    /// O que `n` pode alcançar.
+    fn of(&self, doc: &Document, n: NodeId) -> Vec<&Targets> {
+        let Some(e) = doc.element(n) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if doc.quirks {
+            // Classes e ids casam sem ligar para maiúsculas.
+            out.extend(self.ids.values().chain(self.classes.values()));
+        } else {
+            out.extend(e.id().and_then(|i| self.ids.get(i)));
+            let class = e.attr("class").unwrap_or("");
+            out.extend(
+                class
+                    .split_ascii_whitespace()
+                    .filter_map(|k| self.classes.get(k)),
+            );
+        }
+        out.extend(self.tags.get(&*e.tag));
+        out.push(&self.any);
+        out.retain(|t| !t.is_empty());
+        out
+    }
+
+    /// Os elementos de `from` que `n` pode alcançar.
+    fn reach(
+        &self,
+        doc: &Document,
+        n: NodeId,
+        from: impl Iterator<Item = NodeId>,
+        f: &mut dyn FnMut(NodeId),
+    ) {
+        let to = self.of(doc, n);
+        if !to.is_empty() {
+            from.filter(|&d| doc.quirks || to.iter().any(|t| t.hit(doc, d)))
+                .for_each(f);
+        }
+    }
 }
 
 impl Features {
+    /// Junta em `out` quem a mudança `c` alcança por aqui.
+    fn targets(&self, doc: &Document, here: &Present, c: &AttrChange, out: &mut Targets) {
+        let name = c.name.to_ascii_lowercase();
+        let map = match name.as_str() {
+            "class" => Some(&self.classes),
+            "id" => Some(&self.ids),
+            _ => None,
+        };
+        let by_token = map
+            .into_iter()
+            .flat_map(|m| c.tokens.iter().filter_map(move |t| m.get(t)));
+        for r in self.attrs.get(name.as_str()).into_iter().chain(by_token) {
+            for (needs, t) in &r.0 {
+                if needs.iter().all(|n| here.has(doc, n)) {
+                    out.merge(t);
+                }
+            }
+        }
+    }
+
     fn hit(&self, c: &AttrChange) -> bool {
         let name = c.name.to_ascii_lowercase();
-        if self.attrs.contains(name.as_str()) {
+        if self.attrs.contains_key(name.as_str()) {
             return true;
         }
         match name.as_str() {
-            "class" => c.tokens.iter().any(|t| self.classes.contains(t)),
-            "id" => c.tokens.iter().any(|t| self.ids.contains(t)),
+            "class" => c.tokens.iter().any(|t| self.classes.contains_key(t)),
+            "id" => c.tokens.iter().any(|t| self.ids.contains_key(t)),
             _ => false,
         }
     }
 
-    fn add_compound(&mut self, c: &Compound) {
+    fn add_compound(&mut self, c: &Compound, needs: &Arc<Names>, to: &Targets) {
         if let Some(id) = &c.id {
-            self.ids.insert(id.clone());
+            self.ids.entry(id.clone()).or_default().add(needs, to);
         }
         for k in &c.classes {
-            self.classes.insert(k.clone());
+            self.classes.entry(k.clone()).or_default().add(needs, to);
         }
         for a in &c.attrs {
-            self.attrs.insert(a.name.to_ascii_lowercase().into());
+            self.add_attr(&a.name, needs, to);
         }
         for p in &c.pseudos {
             for a in pseudo_attrs(p) {
-                self.attrs.insert((*a).into());
+                self.add_attr(a, needs, to);
             }
         }
+    }
+
+    fn add_attr(&mut self, name: &str, needs: &Arc<Names>, to: &Targets) {
+        let name = name.to_ascii_lowercase().into();
+        self.attrs.entry(name).or_default().add(needs, to);
     }
 }
 
@@ -204,8 +442,17 @@ pub struct Invalidation {
     /// fora do sujeito, ou combinador de irmão seguido de descendente
     /// (`.a + .b .c`).
     children_deep: bool,
+    /// Os compostos que ficam nesse elemento e os sujeitos dos seletores.
+    children: Gates,
+    /// Compostos com `:empty` que alcançam os irmãos seguintes
+    /// (`.lista:empty + .aviso`).
+    empty: Gates,
     /// Primeiro seletor que ligou `children_deep`/`any_has` (depuração).
     reason: Option<String>,
+    /// Sujeito do seletor que está entrando no índice.
+    subject: Targets,
+    /// Classes e ids que ele exige.
+    needs: Arc<Names>,
 }
 
 impl Invalidation {
@@ -213,60 +460,67 @@ impl Invalidation {
     /// para todas as media queries (um superconjunto basta).
     pub fn new(author: &[Stylesheet]) -> Invalidation {
         let mut out = Invalidation::default();
-        let ua = [crate::ua_sheet(), crate::quirks_sheet()];
-        for sheet in ua.into_iter().chain(author.iter()) {
-            for rule in &sheet.rules {
-                // As raízes e os limites de `@scope` decidem pelos descendentes.
-                for sc in rule.scope.iter().flat_map(|l| l.iter()) {
-                    for sel in sc.start.iter().chain(&sc.end) {
-                        out.add_selector(sel, Pos::Desc);
-                    }
-                }
-                for sel in &rule.selectors {
-                    let before = out.children_reach_subtrees();
-                    out.add_selector(sel, Pos::Subject);
-                    if !before && out.children_reach_subtrees() {
-                        out.reason = Some(format!("{sel:?}"));
-                    }
-                }
-            }
-        }
+        out.add_rules(&crate::ua_sheet().rules);
+        out.add_rules(&crate::quirks_sheet().rules);
+        out.extend(author);
         out
     }
 
-    fn set(&mut self, pos: Pos) -> Option<&mut Features> {
-        match pos {
-            Pos::Subject => None,
-            Pos::Desc => Some(&mut self.desc),
-            Pos::Sib => Some(&mut self.sib),
-            Pos::Has => Some(&mut self.has),
+    /// Acrescenta o que folhas novas leem. `true` se elas trazem um `:has()`
+    /// fora do sujeito que ainda não se conhecia ([`Invalidation::learn`]).
+    pub fn extend(&mut self, author: &[Stylesheet]) -> bool {
+        let had = self.deep_has.len();
+        for sheet in author {
+            self.add_rules(&sheet.rules);
         }
+        self.deep_has.len() > had
+    }
+
+    fn add_rules(&mut self, rules: &[StyleRule]) {
+        for rule in rules {
+            // As raízes e os limites de `@scope` decidem pelos descendentes.
+            self.subject = Targets::any();
+            self.needs = Arc::default();
+            for sc in rule.scope.iter().flat_map(|l| l.iter()) {
+                for sel in sc.start.iter().chain(&sc.end) {
+                    self.add_selector(sel, Pos::Desc);
+                }
+            }
+            for sel in &rule.selectors {
+                let before = self.children_reach_subtrees();
+                self.subject = Targets::of(sel.subject());
+                self.needs = Arc::new(needs_of(sel));
+                self.add_selector(sel, Pos::Subject);
+                if !before && self.children_reach_subtrees() {
+                    self.reason = Some(format!("{sel:?}"));
+                }
+            }
+        }
+    }
+
+    fn set(&mut self, pos: Pos) -> Option<(&mut Features, &Arc<Names>, &Targets)> {
+        let f = match pos {
+            Pos::Subject => return None,
+            Pos::Desc => &mut self.desc,
+            Pos::Sib => &mut self.sib,
+            Pos::Has => &mut self.has,
+        };
+        Some((f, &self.needs, &self.subject))
     }
 
     /// `outer`: onde o seletor inteiro está (aninhado em `:is()` de um
     /// composto que não é o sujeito, ele herda essa posição).
     fn add_selector(&mut self, sel: &Selector, outer: Pos) {
         let n = sel.compounds.len();
-        let mut sib_seen = false;
-        for c in &sel.combinators {
-            match c {
-                rush_css::Combinator::NextSibling | rush_css::Combinator::SubsequentSibling => {
-                    sib_seen = true
-                }
-                _ if sib_seen => self.children_deep = true,
-                _ => {}
+        let sibling =
+            |c: &Combinator| matches!(c, Combinator::NextSibling | Combinator::SubsequentSibling);
+        for (k, c) in sel.combinators.iter().enumerate() {
+            // `.a + .b .c`: quem alcança os de baixo é o `.b`. Aninhado fora
+            // do sujeito (`:is(.a + .b) .c`) também.
+            let down = outer != Pos::Subject || !sel.combinators[k + 1..].iter().all(sibling);
+            if sibling(c) && down {
+                self.reach_children(&sel.compounds[k + 1]);
             }
-        }
-        if outer != Pos::Subject
-            && sel.combinators.iter().any(|c| {
-                matches!(
-                    c,
-                    rush_css::Combinator::NextSibling | rush_css::Combinator::SubsequentSibling
-                )
-            })
-        {
-            // Seletor de irmãos aninhado fora do sujeito (`:is(.a + .b) .c`).
-            self.children_deep = true;
         }
         for (k, c) in sel.compounds.iter().enumerate() {
             let pos = if k + 1 == n {
@@ -285,17 +539,21 @@ impl Invalidation {
 
     fn add_compound(&mut self, c: &Compound, pos: Pos) {
         if pos != Pos::Subject && c.pseudos.iter().any(structural) {
-            self.children_deep = true;
+            self.reach_children(c);
+            if pos != Pos::Desc && c.pseudos.iter().any(|p| matches!(p, Pseudo::Empty)) {
+                self.empty.add(c, &self.subject);
+            }
         }
-        if let Some(f) = self.set(pos) {
-            f.add_compound(c);
+        if let Some((f, needs, to)) = self.set(pos) {
+            f.add_compound(c, needs, to);
         }
         for p in &c.pseudos {
             match p {
                 // `disabled` num `<fieldset>` ou `<optgroup>` vale para quem
                 // está dentro.
                 Pseudo::Disabled(_) => {
-                    self.desc.attrs.insert("disabled".into());
+                    self.desc
+                        .add_attr("disabled", &Arc::default(), &Targets::any());
                 }
                 Pseudo::Not(list) | Pseudo::Is(list) => {
                     for x in list {
@@ -353,6 +611,29 @@ impl Invalidation {
                 _ => {}
             }
         }
+    }
+
+    fn reach_children(&mut self, c: &Compound) {
+        self.children_deep = true;
+        self.children.add(c, &self.subject);
+    }
+
+    /// A lista de filhos de `parent` mudou: quem, além dele e dos filhos
+    /// (posição entre irmãos), pode passar a casar outros seletores.
+    pub fn children_reach(&self, doc: &Document, parent: NodeId, f: &mut dyn FnMut(NodeId)) {
+        if self.children_deep {
+            for c in doc.element_children(parent) {
+                self.children.reach(doc, c, doc.descendants(c), f);
+            }
+        }
+        let mut sib = doc.next_element_sibling(parent);
+        let after = std::iter::from_fn(|| {
+            let x = sib?;
+            sib = doc.next_element_sibling(x);
+            Some(x)
+        });
+        let after = after.flat_map(|x| std::iter::once(x).chain(doc.descendants(x)));
+        self.empty.reach(doc, parent, after, f);
     }
 
     /// A lista de filhos de um elemento mudou: além do elemento e dos
@@ -540,6 +821,22 @@ impl Invalidation {
         self.reason.as_deref()
     }
 
+    /// Quem, dentro do alcance de [`Invalidation::scope`], a mudança `c` no
+    /// elemento pode atingir (os filhos de quem mudar herdam à parte).
+    pub fn targets(&self, doc: &Document, here: &Present, c: Option<&AttrChange>) -> Targets {
+        let mut out = Targets::default();
+        match c {
+            // No modo de compatibilidade, classes e ids casam sem ligar
+            // para maiúsculas.
+            Some(c) if !doc.quirks => {
+                self.sib.targets(doc, here, c, &mut out);
+                self.desc.targets(doc, here, c, &mut out);
+            }
+            _ => out.all = true,
+        }
+        out
+    }
+
     /// Alcance da mudança de atributo `c` (`None`: não se sabe qual
     /// atributo mudou → o alcance mais largo), sem contar `:has()` fora do
     /// sujeito ([`Invalidation::flips`]).
@@ -555,6 +852,15 @@ impl Invalidation {
             Scope::Node
         }
     }
+}
+
+/// Classes e ids sem os quais `sel` não casa com ninguém, em ordem.
+pub(crate) fn needs_of(sel: &Selector) -> Names {
+    let named = |c: &Compound| c.classes.iter().chain(&c.id).cloned().collect::<Names>();
+    let mut out: Names = sel.compounds.iter().flat_map(named).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Onde o argumento de um `:has()` procura, a partir do elemento.
@@ -617,6 +923,51 @@ mod tests {
             Scope::Node
         );
         assert_eq!(i.scope(Some(&class("a", "a group"))), Scope::Subtree);
+    }
+
+    #[test]
+    fn a_class_on_the_root_reaches_only_the_subjects() {
+        let i = inv(
+            ".js .a{color:red} .js b{color:red} .js #c::before{color:red} \
+                     .dark *{color:red} .js:not(.x) i.d{color:red}",
+        );
+        let doc = rush_html::parse(
+            "<!doctype html><html class=js><p class='z a'></p><b></b><u id=c></u><i class=d></i><p></p>",
+        );
+        let hits = |c: &AttrChange| -> Vec<NodeId> {
+            let t = i.targets(&doc, &Present::new([c].into_iter()), Some(c));
+            let body = doc.find_element("body").unwrap();
+            doc.descendants(body).filter(|&n| t.hit(&doc, n)).collect()
+        };
+        assert_eq!(hits(&class("no-js", "js")).len(), 4);
+        assert_eq!(hits(&class("", "x")).len(), 1);
+        assert_eq!(hits(&class("", "dark")).len(), 5);
+        assert_eq!(hits(&class("", "outra")).len(), 0);
+        // Sem `<!doctype>`, `JS` casa `.js`: vale qualquer um.
+        let quirks = rush_html::parse("<p></p>");
+        assert!(
+            i.targets(&quirks, &Present::default(), Some(&class("", "js")))
+                .all
+        );
+    }
+
+    #[test]
+    fn selectors_that_need_something_absent_reach_nobody() {
+        let i = inv(".js .skin a{color:red} .js .skin #x > .z ~ b{color:red}");
+        let mut doc =
+            rush_html::parse("<!doctype html><div id=d class=skin><a></a></div><b></b><a></a>");
+        let js = class("", "js");
+        let hits = |doc: &Document, all: &[&AttrChange]| {
+            let t = i.targets(doc, &Present::new(all.iter().copied()), Some(&js));
+            let nodes = doc.descendants(NodeId::ROOT);
+            nodes.filter(|&n| t.hit(doc, n)).count()
+        };
+        assert_eq!(hits(&doc, &[&js]), 2);
+        let d = doc.find_element("div").unwrap();
+        doc.set_attr(d, "class", "");
+        assert_eq!(hits(&doc, &[&js]), 0);
+        // Tirada na mesma leva: o seletor casava antes.
+        assert_eq!(hits(&doc, &[&js, &class("skin", "")]), 2);
     }
 
     #[test]

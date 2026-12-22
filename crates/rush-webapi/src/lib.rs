@@ -23,8 +23,10 @@
 
 mod autofill;
 mod canvas;
+mod cng;
 mod compose;
 mod computed;
+mod crypto;
 pub mod debugger;
 mod devtools;
 mod dom;
@@ -37,6 +39,7 @@ pub mod frames;
 mod geom;
 pub mod idna;
 mod importmap;
+mod keyfmt;
 mod mo;
 mod modules;
 mod mse;
@@ -91,104 +94,11 @@ use state::{with, Purpose, State, Target, Task};
 /// Intervalo entre quadros de animação (120 Hz), em ms.
 pub const FRAME_MS: f64 = 1000.0 / 120.0;
 
-const PRELUDE: &str = include_str!("prelude.js");
-/// Partes do prelúdio em arquivos próprios, coladas nas marcas de lá.
-const STREAMS: &str = include_str!("streams.js");
-const SOCKETS: &str = include_str!("sockets.js");
-const CANVAS: &str = include_str!("canvas.js");
-const XPATH: &str = include_str!("xpath.js");
-const EME: &str = include_str!("eme.js");
-/// Serviços de plataforma (platform.js) e as partes dele: IndexedDB, Cache
-/// API e Service Worker (colados nas marcas `@plataforma:...@`).
-const PLATFORM: &str = include_str!("platform.js");
-const IDB: &str = include_str!("idb.js");
-const CACHES: &str = include_str!("caches.js");
-const SW: &str = include_str!("sw.js");
-const WEBGL: &str = include_str!("webgl.js");
-
-/// O prelúdio completo (com Streams/Blob e EventSource/WebSocket colados
-/// nas marcas `@rede:...@`), montado uma vez.
-/// Nós, componentes, travessias e CSSOM, colados nas marcas do prelúdio.
-const DOM: &str = include_str!("dom.js");
-/// Edição de texto rico e área de transferência.
-const EDIT: &str = include_str!("edit.js");
-const CSSOM: &str = include_str!("cssom.js");
-const SVG: &str = include_str!("svg.js");
-/// Interfaces menores: listas de arquivos, formulários, desempenho...
-const IFACES: &str = include_str!("ifaces.js");
-/// Atributos com regra própria, popovers e botões de comando.
-const ATTRS: &str = include_str!("attrs.js");
-/// Clone estruturado, MessageChannel e Web Workers.
-const MESSAGES: &str = include_str!("messages.js");
-const FRAMES: &str = include_str!("frames.js");
-fn prelude_source() -> &'static str {
-    static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SRC.get_or_init(|| {
-        let mut out = String::with_capacity(
-            PRELUDE.len()
-                + DOM.len()
-                + EDIT.len()
-                + CSSOM.len()
-                + SVG.len()
-                + IFACES.len()
-                + ATTRS.len()
-                + MESSAGES.len()
-                + FRAMES.len()
-                + STREAMS.len()
-                + SOCKETS.len()
-                + CANVAS.len()
-                + XPATH.len()
-                + EME.len()
-                + PLATFORM.len()
-                + IDB.len()
-                + CACHES.len()
-                + SW.len()
-                + WEBGL.len(),
-        );
-        for line in PRELUDE.split_inclusive('\n') {
-            if line.trim_start().starts_with("// @dom:nos@") {
-                out.push_str(DOM);
-                out.push_str(EDIT);
-            } else if line.trim_start().starts_with("// @dom:svg@") {
-                out.push_str(SVG);
-            } else if line.trim_start().starts_with("// @dom:interfaces@") {
-                out.push_str(IFACES);
-            } else if line.trim_start().starts_with("// @dom:quadros@") {
-                out.push_str(FRAMES);
-            } else if line.trim_start().starts_with("// @dom:atributos@") {
-                out.push_str(ATTRS);
-            } else if line.trim_start().starts_with("// @dom:mensagens@") {
-                out.push_str(MESSAGES);
-            } else if line.trim_start().starts_with("// @dom:cssom@") {
-                out.push_str(CSSOM);
-            } else if line.trim_start().starts_with("// @rede:fluxos@") {
-                out.push_str(STREAMS);
-            } else if line.trim_start().starts_with("// @rede:soquetes@") {
-                out.push_str(SOCKETS);
-            } else if line.trim_start().starts_with("// @dom:canvas@") {
-                out.push_str(CANVAS);
-            } else if line.trim_start().starts_with("// @dom:webgl@") {
-                out.push_str(WEBGL);
-            } else if line.trim_start().starts_with("// @dom:xpath@") {
-                out.push_str(XPATH);
-            } else if line.trim_start().starts_with("// @midia:eme@") {
-                out.push_str(EME);
-            } else if line.trim_start().starts_with("// @plataforma@") {
-                for l in PLATFORM.split_inclusive('\n') {
-                    match l.trim() {
-                        "// @plataforma:idb@" => out.push_str(IDB),
-                        "// @plataforma:caches@" => out.push_str(CACHES),
-                        "// @plataforma:sw@" => out.push_str(SW),
-                        _ => out.push_str(l),
-                    }
-                }
-            } else {
-                out.push_str(line);
-            }
-        }
-        out
-    })
-}
+/// O prelúdio completo e o bytecode dele e dos embutidos em JS do motor,
+/// feitos na compilação (`build.rs`): a página não os analisa ao nascer.
+const PRELUDE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude.js"));
+const PRELUDE_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.rbc"));
+const EXTRAS_CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/extras.rbc"));
 
 /// Momento de um gesto de toque ([`WebRuntime::touch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,23 +192,46 @@ pub struct WebRuntime {
     state: Option<Box<State>>,
 }
 
-impl WebRuntime {
-    /// Prepara o JS da página (protótipos, prelúdio, scripts encontrados).
-    /// Nenhum script roda aqui: o primeiro [`WebRuntime::run_tasks`] começa.
-    pub fn new(page: &mut Page, loader: Arc<dyn ResourceLoader>, opts: Options) -> WebRuntime {
-        Self::with_worker(page, loader, opts, None)
+/// Ambiente JS pronto antes do documento: protótipos e prelúdio já rodaram,
+/// e falta a página ([`WarmRuntime::adopt`]). Quem abre uma página prepara
+/// isto enquanto o HTML e o CSS são lidos noutra thread.
+pub struct WarmRuntime(WebRuntime);
+
+impl WarmRuntime {
+    /// `url` é o endereço final do documento que vem aí.
+    pub fn new(url: &str, loader: Arc<dyn ResourceLoader>, opts: Options) -> WarmRuntime {
+        Self::with_worker(url, loader, opts, None)
+    }
+
+    /// O endereço com que o ambiente foi criado.
+    pub fn url(&self) -> String {
+        self.0.st().url.href()
+    }
+
+    /// Caixa de entrada da porta de plataforma deste documento.
+    pub fn platform_inbox(&self) -> Arc<Inbox> {
+        self.0.platform_inbox()
+    }
+
+    /// Tamanho da janela, se mudou desde que o ambiente foi criado.
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        self.0.st_mut().viewport = (w, h);
+    }
+
+    /// `localStorage` que chegou depois de o ambiente ser criado.
+    pub fn set_local_storage(&mut self, entries: Vec<(String, String)>) {
+        self.0.st_mut().local_storage = entries;
     }
 
     /// `side`: o runtime é o escopo global de um Web Worker (worker.rs).
     fn with_worker(
-        page: &mut Page,
+        url: &str,
         loader: Arc<dyn ResourceLoader>,
         opts: Options,
         side: Option<worker::Side>,
-    ) -> WebRuntime {
-        let url = url::Url::parse(&page.url)
+    ) -> WarmRuntime {
+        let url = url::Url::parse(url)
             .unwrap_or_else(|| url::Url::parse("about:blank").expect("about:blank"));
-        page.doc.scripted = true;
         let mut s = State::new(url, loader);
         s.viewport = opts.viewport;
         s.dark = opts.dark;
@@ -335,13 +268,29 @@ impl WebRuntime {
             rt,
             state: Some(Box::new(s)),
         };
-        let base = page.sheets.len();
-        w.enter(page);
-        with(|s| sheets::init(s, base));
+        // Com o documento vazio: nada aqui depende do conteúdo da página.
+        state::install(w.state.take().expect("WebRuntime: estado ausente"));
         w.rt.host_scope(setup);
         // Antes de qualquer script da página (ver devtools.rs).
         w.rt.host_scope(devtools::install);
+        w.state = Some(state::uninstall());
+        WarmRuntime(w)
+    }
+
+    /// Entrega o documento ao ambiente e procura os scripts dele. Nenhum
+    /// roda aqui: o primeiro [`WebRuntime::run_tasks`] começa.
+    pub fn adopt(self, page: &mut Page) -> WebRuntime {
+        let mut w = self.0;
+        page.doc.scripted = true;
+        let base = page.sheets.len();
+        let s = w.st_mut();
+        debug_assert_eq!(s.doc.len(), 1, "o prelúdio criou nós no documento vazio");
+        s.nodes.forget_document();
+        s.sync_styles = None;
+        s.boxes = None;
+        w.enter(page);
         with(|s| {
+            sheets::init(s, base);
             scripts::discover(s);
             s.parser_script_count = s.scripts.len();
             //Elementos já presentes no HTML não passam pelo `on_connected`
@@ -362,8 +311,24 @@ impl WebRuntime {
             }
             frames::discover(s);
         });
+        w.rt.host_scope(sheets::init_shadows);
         w.exit(page);
         w
+    }
+}
+
+impl WebRuntime {
+    /// Prepara o JS da página (protótipos, prelúdio, scripts encontrados).
+    /// Nenhum script roda aqui: o primeiro [`WebRuntime::run_tasks`] começa.
+    pub fn new(page: &mut Page, loader: Arc<dyn ResourceLoader>, opts: Options) -> WebRuntime {
+        WarmRuntime::new(&page.url, loader, opts).adopt(page)
+    }
+
+    /// Aproveita os estilos que a carga da página já calculou.
+    pub fn seed_styles(&mut self, page: &mut Page, seed: rush_engine::live::StyleSeed) {
+        self.enter(page);
+        with(|s| geom::seed_styles(s, seed));
+        self.exit(page);
     }
 
     fn enter(&mut self, page: &mut Page) {
@@ -748,7 +713,7 @@ impl WebRuntime {
         &mut self,
         page: &Page,
         doc_height: f32,
-        boxes: std::collections::HashMap<NodeId, BoxRect>,
+        boxes: rush_dom::NodeMap<BoxRect>,
         scrolls: &[rush_layout::ScrollBox],
     ) {
         let epoch = page.doc.epoch();
@@ -773,11 +738,14 @@ impl WebRuntime {
         geom::forget_layout(self.st_mut());
     }
 
+    /// Como [`WebRuntime::layout_inputs_changed`], quando o que mudou foi a
+    /// chegada das imagens `keys`.
+    pub fn images_arrived(&mut self, page: &Page, keys: &std::collections::HashSet<String>) {
+        geom::images_arrived(self.st_mut(), &page.doc, keys);
+    }
+
     /// Valores animados neste quadro, para o `getComputedStyle`.
-    pub fn set_animated(
-        &mut self,
-        animated: std::collections::HashMap<NodeId, rush_style::anim::Shown>,
-    ) {
+    pub fn set_animated(&mut self, animated: rush_dom::NodeMap<rush_style::anim::Shown>) {
         self.st_mut().animated = animated;
     }
 
@@ -863,10 +831,10 @@ impl WebRuntime {
             [0.0, 0.0],
             &positions,
         );
-        let mut boxes = std::collections::HashMap::new();
+        let mut boxes = rush_dom::NodeMap::default();
         let mut links = Vec::with_capacity(tree.links.len());
         for l in std::mem::take(&mut tree.links) {
-            match rush_style::anchor_node(&l.href) {
+            match l.node {
                 Some(n) => {
                     let fixed = is_fixed(page, &styles, n);
                     boxes.insert(
@@ -1594,6 +1562,11 @@ impl WebRuntime {
     }
 
     /// Texto copiado/recortado para a área de transferência do sistema.
+    /// O JS pôs ou trocou um `<link rel="icon">` desde a última pergunta?
+    pub fn take_icon_changed(&mut self) -> bool {
+        std::mem::take(&mut self.st_mut().icon_changed)
+    }
+
     pub fn take_clipboard(&mut self) -> Option<String> {
         self.st_mut().clipboard_out.take()
     }
@@ -2192,12 +2165,12 @@ fn setup(rt: &mut Runtime) {
     let wasm_ctx = wasm::install(rt);
     with(|s| s.wasm = wasm_ctx);
 
-    if let Err(e) = rt.install_extras() {
+    if let Err(e) = rt.install_extras_ready(EXTRAS_CODE) {
         with(|s| s.log(&format!("[js] embutidos falharam: {e}\n{}", e.stack)));
     }
 
     let doc = wrap::wrap(rt, NodeId::ROOT);
-    let f = match rt.eval_script(prelude_source(), "rush:prelude.js") {
+    let f = match rt.eval_ready(PRELUDE, "rush:prelude.js", PRELUDE_CODE) {
         Ok(f) => f,
         Err(e) => {
             with(|s| s.log(&format!("[js] prelúdio não compilou: {e}\n{}", e.stack)));
@@ -2240,8 +2213,8 @@ pub(crate) fn route_done(s: &mut State, d: net::Done) {
         Some(Purpose::Prefetch(url)) => {
             scripts::on_response(s, &url, d.result.map(rush_engine::Response::into_resource))
         }
-        Some(Purpose::Sheet(n)) => {
-            sheets::on_sheet_response(s, n, d.result.map(rush_engine::Response::into_resource))
+        Some(Purpose::Sheet(url)) => {
+            sheets::on_sheet_response(s, &url, d.result.map(rush_engine::Response::into_resource))
         }
         Some(Purpose::Callback(r)) => s.tasks.push_back(Task::Net(r, d.result)),
         Some(Purpose::Stream(_) | Purpose::Socket(_)) | None => {}
@@ -2567,7 +2540,7 @@ fn maybe_collect_detached(rt: &mut Runtime) {
 fn collect_detached(rt: &mut Runtime) {
     // Raízes das árvores destacadas.
     let detached: Vec<NodeId> = with(|s| {
-        let free: std::collections::HashSet<NodeId> = s.doc.free_ids().iter().copied().collect();
+        let free: rush_dom::NodeSet = s.doc.free_ids().iter().copied().collect();
         (0..s.doc.len() as u32)
             .map(NodeId)
             .filter(|&n| {
@@ -2684,8 +2657,7 @@ fn collect_detached(rt: &mut Runtime) {
             );
             s.log(&line);
             // Histograma "pai > nó" dos nós ligados e dos destacados.
-            let freeset: std::collections::HashSet<NodeId> =
-                s.doc.free_ids().iter().copied().collect();
+            let freeset: rush_dom::NodeSet = s.doc.free_ids().iter().copied().collect();
             let label = |n: NodeId| -> String {
                 match s.doc.data(n) {
                     rush_dom::NodeData::Element(e) => {

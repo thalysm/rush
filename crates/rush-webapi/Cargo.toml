@@ -25,6 +25,15 @@ rush-unicode.workspace = true
 rush-wasm.workspace = true
 rush-webgl.workspace = true
 
+# Cifras e chaves do `crypto.subtle` pela CNG do Windows (BCrypt): nada de
+# criptografia própria (ADR 0002).
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+# O `build.rs` compila o prelúdio com o próprio motor.
+[build-dependencies]
+rush-js = { path = "../rush-js" }
+
 [dev-dependencies]
 rush-image.workspace = true
 rush-cdm.workspace = true

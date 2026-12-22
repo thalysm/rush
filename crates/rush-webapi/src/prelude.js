@@ -503,7 +503,8 @@
   Object.defineProperty(G, 'origin', { get: function () { return ownOrigin(); }, enumerable: true, configurable: true, set: function (v) {
     Object.defineProperty(G, 'origin', { value: v, writable: true, enumerable: true, configurable: true });
   } });
-  G.isSecureContext = true;
+  // Contexto seguro: HTTPS, a própria máquina e páginas do navegador.
+  G.isSecureContext = !/^http:/i.test(N.locHref()) || /^http:\/\/(localhost|[^/:?#]+\.localhost|127(\.\d+){3}|\[::1\])(?=[/:?#]|$)/i.test(N.locHref());
   G.crossOriginIsolated = false;
   G.document = D;
   // Tela imitada pelo modo responsivo: [ligado, px físicos por px, toque].
@@ -1026,7 +1027,7 @@
   G.localStorage = storageObject(0);
   G.sessionStorage = storageObject(1);
 
-  // ----------------------------------------------------------- crypto
+  // @dom:cripto@ (crypto.js: crypto.subtle e CryptoKey; ver lib.rs)
   G.crypto = {
     getRandomValues: function (a) {
       if (!a || typeof a.length !== 'number') throw new TypeError("Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not of type 'ArrayBufferView'.");
@@ -1047,99 +1048,7 @@
       var h = Array.from(b, function (x) { return (x + 256).toString(16).slice(1); }).join('');
       return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
     },
-    subtle: (function () {
-      function algName(a) {
-        return typeof a === 'string' ? a : (a && a.name ? String(a.name) : '');
-      }
-      function bufBytes(v) {
-        if (v instanceof ArrayBuffer) return new Uint8Array(v);
-        if (v && v.buffer instanceof ArrayBuffer) return new Uint8Array(v.buffer, v.byteOffset || 0, v.byteLength);
-        return new Uint8Array(v || 0);
-      }
-      function toBuf(arr) { return new Uint8Array(arr).buffer; }
-      function CryptoKey(type, extractable, algorithm, usages, raw) {
-        def(this, '_v', { type: type, extractable: !!extractable, algorithm: algorithm, usages: Array.isArray(usages) ? usages.slice() : [] });
-        def(this, '_raw', raw);
-      }
-      G.CryptoKey = CryptoKey;
-      function notSup(msg) { return rejected(new DOMException(msg || 'algoritmo não suportado', 'NotSupportedError')); }
-      function opErr(msg) { return rejected(new DOMException(msg || 'operação inválida', 'OperationError')); }
-      return {
-        digest: function (alg, data) {
-          var b = N.subtleDigest(algName(alg), bufBytes(data));
-          return b === null ? notSup('digest não suportado') : Promise.resolve(toBuf(b));
-        },
-        importKey: function (format, keyData, alg, extractable, usages) {
-          if (format !== 'raw') return notSup('formato não suportado: ' + format);
-          var name = algName(alg).toUpperCase();
-          var raw = bufBytes(keyData).slice();
-          if (name === 'HMAC') {
-            var hash = algName(alg && alg.hash);
-            if (!hash) return notSup('HMAC exige hash');
-            return Promise.resolve(new CryptoKey('secret', extractable, { name: 'HMAC', hash: { name: hash.toUpperCase() } }, usages, raw));
-          }
-          if (name === 'PBKDF2' || name === 'HKDF') {
-            return Promise.resolve(new CryptoKey('secret', extractable, { name: name }, usages, raw));
-          }
-          return notSup('algoritmo não suportado: ' + name);
-        },
-        exportKey: function (format, key) {
-          if (format !== 'raw') return notSup('formato não suportado');
-          if (!key || !key.extractable) return rejected(new DOMException('chave não exportável', 'InvalidAccessError'));
-          return Promise.resolve(key._raw.slice().buffer);
-        },
-        generateKey: function (alg, extractable, usages) {
-          var name = algName(alg).toUpperCase();
-          if (name === 'HMAC') {
-            var hash = algName(alg && alg.hash).toUpperCase();
-            var len = hash === 'SHA-1' ? 64 : (hash === 'SHA-384' || hash === 'SHA-512' ? 128 : (hash === 'SHA-256' ? 64 : 0));
-            if (!len) return notSup('hash não suportado');
-            var raw = new Uint8Array(N.randomBytes(len));
-            return Promise.resolve(new CryptoKey('secret', extractable, { name: 'HMAC', hash: { name: hash } }, usages, raw));
-          }
-          return notSup('generateKey: ' + name);
-        },
-        sign: function (alg, key, data) {
-          if (algName(alg).toUpperCase() !== 'HMAC' || !key || !key.algorithm || key.algorithm.name !== 'HMAC') return notSup();
-          var b = N.subtleHmac(algName(key.algorithm.hash), key._raw, bufBytes(data));
-          return b === null ? notSup() : Promise.resolve(toBuf(b));
-        },
-        verify: function (alg, key, sig, data) {
-          if (algName(alg).toUpperCase() !== 'HMAC' || !key || !key.algorithm || key.algorithm.name !== 'HMAC') return notSup();
-          var ok = N.subtleVerifyHmac(algName(key.algorithm.hash), key._raw, bufBytes(sig), bufBytes(data));
-          return ok === null ? notSup() : Promise.resolve(Boolean(ok));
-        },
-        deriveBits: function (alg, baseKey, length) {
-          var name = algName(alg).toUpperCase();
-          if (typeof length !== 'number' || length < 0 || (length % 8) !== 0) return opErr('length inválido');
-          var bytes = length / 8;
-          if (!baseKey || !baseKey._raw) return opErr('chave inválida');
-          if (name === 'PBKDF2') {
-            var it = Number(alg.iterations || 0);
-            if (!(it >= 1)) return opErr('iterations inválido');
-            var out = N.subtlePbkdf2(algName(alg.hash), baseKey._raw, bufBytes(alg.salt), it, bytes);
-            return out === null ? notSup() : Promise.resolve(toBuf(out));
-          }
-          if (name === 'HKDF') {
-            var out = N.subtleHkdf(algName(alg.hash), baseKey._raw, bufBytes(alg.salt), bufBytes(alg.info), bytes);
-            return out === null ? opErr('HKDF inválido') : Promise.resolve(toBuf(out));
-          }
-          return notSup();
-        },
-        deriveKey: function (alg, baseKey, derivedKeyType, extractable, usages) {
-          var dl = derivedKeyType && derivedKeyType.length;
-          var dname = algName(derivedKeyType).toUpperCase();
-          if (!dl && dname === 'HMAC') {
-            var hn = algName(derivedKeyType && derivedKeyType.hash).toUpperCase();
-            dl = hn === 'SHA-1' ? 160 : (hn === 'SHA-384' ? 384 : (hn === 'SHA-512' ? 512 : 256));
-          }
-          var self = this;
-          return this.deriveBits(alg, baseKey, dl || 256).then(function (bits) {
-            return self.importKey('raw', bits, derivedKeyType, extractable, usages);
-          });
-        }
-      };
-    })()
+    subtle: subtleCrypto
   };
 
   // ------------------------------------------------------ performance

@@ -54,7 +54,7 @@
     if (v instanceof G.FileList) return keep(listOf(G.FileList, itemsOf(v).slice()));
     if (v instanceof ImageData) return keep(new ImageData(new Uint8ClampedArray(v.data), v.width, v.height));
     if (v instanceof G.ImageBitmap) return keep(copyBitmap(v));
-    if (G.CryptoKey && v instanceof G.CryptoKey) return keep(v);
+    if (v instanceof CryptoKey) return keep(v);
     if (uncloneable(v)) throw notCloned(tagOf.call(v));
     out = keep({});
     var names = Object.keys(v);

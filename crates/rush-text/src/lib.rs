@@ -28,6 +28,7 @@
 //! Uso exclusivo da thread de interface (estado em `RefCell`).
 
 mod cache;
+mod outline;
 mod synth;
 mod system;
 
@@ -369,6 +370,8 @@ struct Registry {
     resolved: FxMap<(u32, char, u16), Resolved>,
     metrics: FxMap<(u32, u16), LineMetrics>,
     glyphs: FxMap<(u32, u16, u16, u8), Rc<GlyphBitmap>>,
+    /// Contornos em unidades de em, por (face, glifo).
+    outlines: FxMap<(u32, u16), Rc<[rush_gfx::OutlineSeg]>>,
     /// Planos de moldagem por (face, recursos, script, rtl).
     plans: FxMap<(u32, u64, rush_unicode::Script, bool), Plan>,
     words: WordCache,
@@ -1742,6 +1745,10 @@ impl TextMeasurer for Fonts {
         let chain = r.chain(font, self.scope.get());
         (x, r.extent(chain, font.size).unwrap_or(x))
     }
+
+    fn outlines(&self, text: &str, font: &FontSpec) -> Vec<rush_gfx::GlyphOutline> {
+        self.glyph_outlines(text, font)
+    }
 }
 
 /// As fontes vistas por um documento: as dele e as do sistema, qualquer que
@@ -1783,6 +1790,10 @@ impl TextMeasurer for DocFonts {
 
     fn char_widths(&self, font: &FontSpec) -> (f32, f32) {
         self.within(|f| f.char_widths(font))
+    }
+
+    fn outlines(&self, text: &str, font: &FontSpec) -> Vec<rush_gfx::GlyphOutline> {
+        self.within(|f| f.outlines(text, font))
     }
 }
 

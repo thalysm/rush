@@ -247,10 +247,24 @@ impl Runtime {
         }
     }
 
+    /// String de um caractere ASCII já criada antes.
+    #[inline]
+    pub(crate) fn char_cached(&self, c: u16) -> Option<Value> {
+        let s = *self.heap.ascii.get(c as usize)?;
+        s.map(Value::String)
+    }
+
     pub(crate) fn char_string(&mut self, c: u16) -> Value {
+        if let Some(v) = self.char_cached(c) {
+            return v;
+        }
         if c < 0x80 {
-            let s = self.heap.intern_js(JsString::Latin1(Box::new([c as u8])));
-            return self.root_if_native(Value::String(s));
+            // Fixa: são no máximo 128, e assim o cache nunca fica pendurado.
+            let s = self
+                .heap
+                .intern_js_pinned(JsString::Latin1(Box::new([c as u8])));
+            self.heap.ascii[c as usize] = Some(s);
+            return Value::String(s);
         }
         Value::String(self.alloc_str(JsString::from_units(vec![c])))
     }
@@ -375,6 +389,14 @@ impl Runtime {
                 }
             }
             return self.get_from(o, key, v);
+        }
+        // Métodos de string: o cache vale para o protótipo.
+        if let (Value::String(_), Key::Str(_), Some(p)) = (v, key, self.realm.string_proto) {
+            if key != self.atoms.length {
+                if let Some(entry) = self.ic_lookup(p, key) {
+                    ic.set(entry);
+                }
+            }
         }
         self.get_prop(v, key)
     }

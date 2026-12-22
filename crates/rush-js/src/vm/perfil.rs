@@ -1,6 +1,6 @@
 //! Perfil por amostragem do JS (só com a feature `perfil`): uma thread
 //! levanta um sinal a cada milissegundo e o motor anota, no próximo ponto,
-//! a função em que está. A cada 5 s
+//! a função em que está. A cada 2 s
 //! de JS imprime no stderr as mais caras, por tempo
 //! próprio e por tempo total. Uso: `cargo build -p rush --features perfil`.
 
@@ -43,6 +43,11 @@ pub(super) fn start(fresh: bool) {
     });
 }
 
+thread_local! {
+    /// Nome e posição das funções já vistas.
+    static NAMES: RefCell<HashMap<usize, String>> = RefCell::default();
+}
+
 impl Runtime {
     #[inline(always)]
     pub(super) fn sample(&mut self, native: Option<ObjRef>, what: &str) {
@@ -65,15 +70,22 @@ impl Runtime {
             stack.push(format!("[{what}]"));
         }
         for f in self.frames.iter().rev().take(60) {
-            let (l, c) = f.code.script.line_col(f.code.pos_at(0));
-            let file = &f.code.script.name;
-            let short = file.rsplit('/').next().unwrap_or(file);
-            let short: String = short.chars().take(40).collect();
-            stack.push(format!("{} {short}:{l}:{c}", f.code.name));
+            // Achar a linha percorre o arquivo: uma vez por função.
+            let key = std::rc::Rc::as_ptr(&f.code) as usize;
+            let known = NAMES.with(|n| n.borrow().get(&key).cloned());
+            stack.push(known.unwrap_or_else(|| {
+                let (l, c) = f.code.script.line_col(f.code.pos_at(0));
+                let file = &f.code.script.name;
+                let short = file.rsplit('/').next().unwrap_or(file);
+                let short: String = short.chars().take(40).collect();
+                let name = format!("{} {short}:{l}:{c}", f.code.name);
+                NAMES.with(|n| n.borrow_mut().insert(key, name.clone()));
+                name
+            }));
         }
         let print = DATA.with(|d| {
             let mut d = d.borrow_mut();
-            let before = d.sum / 5000;
+            let before = d.sum / 2000;
             d.sum += n;
             if let Some(t) = stack.first() {
                 *d.own.entry(t.clone()).or_default() += n;
@@ -83,9 +95,9 @@ impl Runtime {
             for s in stack {
                 *d.total.entry(s).or_default() += n;
             }
-            d.sum / 5000 != before
+            d.sum / 2000 != before
         });
-        // A cada 5 s de JS: o processo da página pode sair sem aviso.
+        // A cada 2 s de JS: o processo da página pode sair sem aviso.
         if print {
             print_profile();
         }

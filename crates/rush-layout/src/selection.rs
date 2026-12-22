@@ -1,7 +1,6 @@
 //! Seleção de texto sobre itens `DisplayItem::Text` da lista de pintura.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -102,7 +101,7 @@ fn width_to(m: &dyn TextMeasurer, text: &str, font: &FontSpec, to: usize) -> f32
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
     /// Bytes selecionados de cada nó (num `<br>`, `0..1`).
-    pub ranges: HashMap<NodeId, (u32, u32)>,
+    pub ranges: rush_dom::NodeMap<(u32, u32)>,
     /// Onde o cursor fica, na ordem de preferência: vale o primeiro ponto
     /// que tenha texto na tela.
     pub caret: Vec<(NodeId, u32)>,
@@ -419,7 +418,7 @@ fn joint(a: &TextRun, b: &TextRun) -> String {
 }
 
 /// O texto dos bytes `ranges` de cada nó, como aparece na tela.
-pub fn selected_text(runs: &[TextRun], ranges: &HashMap<NodeId, (u32, u32)>) -> String {
+pub fn selected_text(runs: &[TextRun], ranges: &rush_dom::NodeMap<(u32, u32)>) -> String {
     let mut out = String::new();
     let mut last: Option<&TextRun> = None;
     for r in runs {

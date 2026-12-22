@@ -388,8 +388,8 @@ pub(crate) enum Purpose {
     Stream(Root),
     /// WebSocket: o callback recebe os eventos.
     Socket(Root),
-    /// Folha de estilo de um `<link>`.
-    Sheet(NodeId),
+    /// Folha de estilo de um `<link>` ou de um `@import` (pela URL).
+    Sheet(String),
     /// Script ou módulo (pela URL): vai para o cache de scripts.
     Prefetch(String),
 }
@@ -558,12 +558,12 @@ pub(crate) struct State {
     /// Mutações em andamento que registram um só `MutationRecord` no fim.
     pub mute_records: bool,
     /// `el.style`, `el.classList`, `el.dataset` (um por nó, criados sob demanda).
-    pub style_objs: HashMap<NodeId, Root>,
-    pub classlist_objs: HashMap<NodeId, Vec<(u8, Root)>>,
-    pub dataset_objs: HashMap<NodeId, Root>,
+    pub style_objs: rush_dom::NodeMap<Root>,
+    pub classlist_objs: rush_dom::NodeMap<Vec<(u8, Root)>>,
+    pub dataset_objs: rush_dom::NodeMap<Root>,
 
     /// `<script>` já iniciados (do parser, de `innerHTML` ou já executados).
-    pub started_scripts: std::collections::HashSet<NodeId>,
+    pub started_scripts: rush_dom::NodeSet,
     /// Nós removidos desde a última coleta de nós destacados.
     pub removed_since_gc: usize,
     /// Quando a próxima coleta de nós destacados pode rodar sozinha (com a
@@ -611,9 +611,9 @@ pub(crate) struct State {
     pub scroll: (f32, f32),
     pub scroll_request: Option<(f32, f32)>,
     /// Caixas com rolagem própria (`overflow: auto/scroll`), do último layout.
-    pub box_scrolls: HashMap<NodeId, BoxScroll>,
+    pub box_scrolls: rush_dom::NodeMap<BoxScroll>,
     /// Rolagens de caixas pedidas pelo JS que o motor ainda não aplicou.
-    pub box_scroll_requests: HashMap<NodeId, [f32; 2]>,
+    pub box_scroll_requests: rush_dom::NodeMap<[f32; 2]>,
     /// Caixas que rolaram e ainda não receberam o evento `scroll`.
     pub box_scrolled: Vec<NodeId>,
     pub dark: bool,
@@ -632,10 +632,10 @@ pub(crate) struct State {
     pub(crate) sheet_store: HashMap<crate::sheets::SheetKey, Stylesheet>,
     pub(crate) cssom: crate::sheets::Cssom,
     /// Elementos do HTML → intervalo das folhas deles em `Base(n)`.
-    pub base_nodes: HashMap<NodeId, (u32, u32)>,
+    pub base_nodes: rush_dom::NodeMap<(u32, u32)>,
     /// O mesmo para os `media="print"` do carregamento (já restritos).
-    pub print_nodes: HashMap<NodeId, (u32, u32)>,
-    pub sheet_cache: HashMap<String, Rc<Stylesheet>>,
+    pub print_nodes: rush_dom::NodeMap<(u32, u32)>,
+    pub sheet_cache: HashMap<String, Arc<str>>,
     pub sheets_dirty: bool,
     /// Muda a cada recálculo das folhas (chave de caches).
     pub sheets_gen: u64,
@@ -664,7 +664,7 @@ pub(crate) struct State {
 
     pub selector_cache: HashMap<String, Rc<Vec<Selector>>>,
     /// Caixas do último layout (por nó) e a época do documento delas.
-    pub boxes: Option<(u64, HashMap<NodeId, BoxRect>)>,
+    pub boxes: Option<(u64, rush_dom::NodeMap<BoxRect>)>,
     /// Geração das folhas usada na última atualização de `boxes`.
     pub(crate) sync_layout_sheets_gen: u64,
     /// Tempo gasto em layouts síncronos na janela atual (início, ms).
@@ -684,15 +684,15 @@ pub(crate) struct State {
     pub focused: Option<NodeId>,
     pub focus_visible: bool,
     /// Posição do cursor / seleção por nó de texto: `(âncora, cursor)` em índices de `char`.
-    pub carets: HashMap<NodeId, (usize, usize)>,
+    pub carets: rush_dom::NodeMap<(usize, usize)>,
     /// Rolagem horizontal dos campos de uma linha (o cursor sempre à vista).
-    pub(crate) field_scroll: HashMap<NodeId, [f32; 2]>,
+    pub(crate) field_scroll: rush_dom::NodeMap<[f32; 2]>,
     /// Coluna de partida das setas para cima e para baixo.
     pub(crate) goal_x: Option<f32>,
     /// Edição de texto rico e seleção do documento.
     pub(crate) edit: crate::edit::Edit,
     /// O que desfazer em cada campo de formulário.
-    pub(crate) field_logs: HashMap<NodeId, crate::fields::Log>,
+    pub(crate) field_logs: rush_dom::NodeMap<crate::fields::Log>,
     /// Campo em que a pessoa arrasta uma seleção.
     pub(crate) drag_field: Option<NodeId>,
     /// Datas digitadas pela metade.
@@ -701,7 +701,7 @@ pub(crate) struct State {
     pub(crate) date_part: usize,
     /// O atributo `value` guarda o valor atual; aqui fica o de fábrica dos
     /// campos já mudados (`None`: não havia atributo).
-    pub(crate) defaults: HashMap<NodeId, Option<String>>,
+    pub(crate) defaults: rush_dom::NodeMap<Option<String>>,
     /// Seletor pedido à janela.
     pub(crate) picker_ask: Option<crate::fields::PickerAsk>,
     pub(crate) select: crate::select::SelectState,
@@ -733,7 +733,7 @@ pub(crate) struct State {
     /// Controle `<audio>`/`<video>` sendo arrastado na barra de progresso.
     pub active_media_scrub: Option<NodeId>,
     /// Estado de cada `<audio>`/`<video>` por `NodeId`.
-    pub media: HashMap<NodeId, MediaElementState>,
+    pub media: rush_dom::NodeMap<MediaElementState>,
     /// Comandos pendentes para o motor de mídia externo (`NodeId.0, MediaCmd`).
     pub media_cmds: Vec<(u32, MediaCmd)>,
     pub fullscreen_req: Option<bool>,
@@ -758,14 +758,16 @@ pub(crate) struct State {
     pub last_click: Option<(Instant, f32, f32, NodeId)>,
     pub rendered_epoch: u64,
     /// `<canvas>` com `Context2D` aberto por JS e objetos de apoio.
-    pub canvases: HashMap<NodeId, crate::canvas::CanvasRec>,
+    pub canvases: rush_dom::NodeMap<crate::canvas::CanvasRec>,
     pub canvas_paths: HashMap<u32, rush_canvas::Path>,
     pub canvas_gradients: HashMap<u32, rush_canvas::Gradient>,
     pub canvas_patterns: HashMap<u32, rush_canvas::Pattern>,
     pub next_canvas_obj: u32,
     pub canvas_dirty: bool,
+    /// Um `<link rel="icon">` entrou ou mudou.
+    pub icon_changed: bool,
     /// Valores que as animações do motor mostram agora (`set_animated`).
-    pub animated: std::collections::HashMap<NodeId, rush_style::anim::Shown>,
+    pub animated: rush_dom::NodeMap<rush_style::anim::Shown>,
     /// Contextos WebGL (vazio até a página pedir um).
     pub(crate) webgl: crate::webgl::GlState,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
@@ -778,8 +780,8 @@ pub(crate) struct State {
     pub platform: crate::platform::PlatformState,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// HTML editado em `<iframe>` (`srcdoc` / `contentDocument`) a sincronizar em `Page::frames`.
-    pub iframe_pending: HashMap<NodeId, String>,
-    pub iframe_srcdoc_cache: HashMap<NodeId, String>,
+    pub iframe_pending: rush_dom::NodeMap<String>,
+    pub iframe_srcdoc_cache: rush_dom::NodeMap<String>,
     /// `(serial, epoch)` do documento na última varredura de `srcdoc`: sem
     /// mutação desde então, a saída do JS não percorre a árvore de novo.
     pub iframe_scanned: (u64, u64),
@@ -791,14 +793,14 @@ pub(crate) struct State {
     /// Mensagens `postMessage` pendentes para envio via IPC: `(target_origin, json_data, to_opener)`.
     pub post_messages: Vec<(String, String, bool)>,
     /// Arquivos selecionados por nó `<input type="file">`.
-    pub input_files: HashMap<NodeId, Vec<PickedFileData>>,
+    pub input_files: rush_dom::NodeMap<Vec<PickedFileData>>,
     /// Muda a cada troca de arquivos (o JS guarda a `FileList` pronta).
     pub files_seq: u32,
     /// URLs `blob:` criadas pela página.
     pub blobs: rush_engine::blob::Owned,
     /// `blob:` que cada `<img>` segura: a página pode revogar a URL no
     /// `load`, e a imagem só é lida depois (no layout ou no `drawImage`).
-    pub(crate) img_blobs: HashMap<NodeId, rush_engine::blob::Hold>,
+    pub(crate) img_blobs: rush_dom::NodeMap<rush_engine::blob::Hold>,
     /// Imagens da página, emprestadas enquanto o JS roda.
     pub images: rush_layout::Images,
     /// Pedidos pendentes de seletor nativo de arquivos.
@@ -844,10 +846,10 @@ impl State {
             nodes: crate::nodes::Nodes::default(),
             ranges: Default::default(),
             mute_records: false,
-            style_objs: HashMap::new(),
-            classlist_objs: HashMap::new(),
-            dataset_objs: HashMap::new(),
-            started_scripts: std::collections::HashSet::new(),
+            style_objs: rush_dom::NodeMap::default(),
+            classlist_objs: rush_dom::NodeMap::default(),
+            dataset_objs: rush_dom::NodeMap::default(),
+            started_scripts: rush_dom::NodeSet::default(),
             removed_since_gc: 0,
             next_detached_gc: Instant::now(),
             tasks: VecDeque::new(),
@@ -879,8 +881,8 @@ impl State {
             viewport: (1280.0, 800.0),
             scroll: (0.0, 0.0),
             scroll_request: None,
-            box_scrolls: HashMap::new(),
-            box_scroll_requests: HashMap::new(),
+            box_scrolls: rush_dom::NodeMap::default(),
+            box_scroll_requests: rush_dom::NodeMap::default(),
             box_scrolled: Vec::new(),
             dark: false,
             time_origin: Instant::now(),
@@ -889,8 +891,8 @@ impl State {
             sheet_keys: Vec::new(),
             sheet_store: HashMap::new(),
             cssom: Default::default(),
-            base_nodes: HashMap::new(),
-            print_nodes: HashMap::new(),
+            base_nodes: rush_dom::NodeMap::default(),
+            print_nodes: rush_dom::NodeMap::default(),
             frame_ms: crate::FRAME_MS,
             sheet_cache: HashMap::new(),
             sheets_dirty: false,
@@ -919,15 +921,15 @@ impl State {
             doc_height: 0.0,
             focused: None,
             focus_visible: false,
-            carets: HashMap::new(),
-            field_scroll: HashMap::new(),
+            carets: rush_dom::NodeMap::default(),
+            field_scroll: rush_dom::NodeMap::default(),
             goal_x: None,
             edit: Default::default(),
-            field_logs: HashMap::new(),
+            field_logs: rush_dom::NodeMap::default(),
             drag_field: None,
             drafts: Default::default(),
             date_part: 0,
-            defaults: HashMap::new(),
+            defaults: rush_dom::NodeMap::default(),
             picker_ask: None,
             select: Default::default(),
             composing: None,
@@ -943,7 +945,7 @@ impl State {
             touch_target: None,
             tapping: false,
             active_media_scrub: None,
-            media: HashMap::new(),
+            media: rush_dom::NodeMap::default(),
             media_cmds: Vec::new(),
             fullscreen_req: None,
             mse_urls: HashMap::new(),
@@ -958,13 +960,14 @@ impl State {
             eme_keys: Vec::new(),
             last_click: None,
             rendered_epoch: u64::MAX,
-            canvases: HashMap::new(),
+            canvases: rush_dom::NodeMap::default(),
             webgl: Default::default(),
             canvas_paths: HashMap::new(),
             canvas_gradients: HashMap::new(),
             canvas_patterns: HashMap::new(),
             next_canvas_obj: 1,
             canvas_dirty: false,
+            icon_changed: false,
             animated: Default::default(),
             workers: HashMap::new(),
             next_worker: 0,
@@ -972,16 +975,16 @@ impl State {
             frames: Default::default(),
             platform: Default::default(),
             waker: None,
-            iframe_pending: HashMap::new(),
-            iframe_srcdoc_cache: HashMap::new(),
+            iframe_pending: rush_dom::NodeMap::default(),
+            iframe_srcdoc_cache: rush_dom::NodeMap::default(),
             iframe_scanned: (u64::MAX, u64::MAX),
             storage_dirty: false,
             has_opener: false,
             post_messages: Vec::new(),
-            input_files: HashMap::new(),
+            input_files: rush_dom::NodeMap::default(),
             files_seq: 0,
             blobs: Default::default(),
-            img_blobs: HashMap::new(),
+            img_blobs: rush_dom::NodeMap::default(),
             images: Default::default(),
             pending_file_picks: Vec::new(),
             next_file_pick_id: 1,

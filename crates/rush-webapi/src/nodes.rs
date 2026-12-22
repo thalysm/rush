@@ -2,7 +2,7 @@
 //! (`DOMParser`, `createHTMLDocument`), coleções vivas, reações de elementos
 //! personalizados, slots e o caminho dos eventos entre shadow trees.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use rush_dom::{ElementData, NodeData, NodeId, Ns, ShadowInit, Special};
@@ -55,9 +55,9 @@ type CachedList = (u64, Rc<Vec<NodeId>>);
 #[derive(Default)]
 pub(crate) struct Nodes {
     /// Documentos secundários (o da página é `NodeId::ROOT`).
-    pub docs: HashMap<NodeId, DocInfo>,
+    pub docs: rush_dom::NodeMap<DocInfo>,
     /// Documento dono das árvores destacadas que não são da página.
-    pub owner: HashMap<NodeId, NodeId>,
+    pub owner: rush_dom::NodeMap<NodeId>,
 
     lists: HashMap<u64, CachedList>,
     /// Objeto JS de cada coleção viva (referência fraca).
@@ -77,15 +77,22 @@ pub(crate) struct Nodes {
 
     /// Hosts cujos slots podem ter mudado (conferidos na microtarefa).
     slot_dirty: Vec<NodeId>,
-    slot_state: HashMap<NodeId, Vec<NodeId>>,
+    slot_state: rush_dom::NodeMap<Vec<NodeId>>,
 
     /// Elementos por `id` no documento (candidatos; ver `element_by_id`).
     pub ids: Option<HashMap<String, Vec<NodeId>>>,
     /// Espaços de atributos que o prefixo não revela (`setAttributeNS`).
-    pub attr_ns: HashMap<(NodeId, String), String>,
+    pub attr_ns: rush_dom::fx::FxMap<(NodeId, String), String>,
 }
 
 impl Nodes {
+    /// O documento da página é outro: o que foi calculado do anterior não
+    /// vale (as épocas dos dois podem coincidir).
+    pub fn forget_document(&mut self) {
+        self.ids = None;
+        self.lists.clear();
+    }
+
     /// Esquece um nó que voltou para a lista livre do documento.
     pub fn forget(&mut self, id: NodeId) {
         self.docs.remove(&id);
@@ -1718,7 +1725,7 @@ pub(crate) fn element_by_id(s: &mut State, id: &str) -> Option<NodeId> {
     if l.len() == 1 {
         return Some(l[0]);
     }
-    let set: HashSet<NodeId> = l.iter().copied().collect();
+    let set: rush_dom::NodeSet = l.iter().copied().collect();
     s.doc.descendants(NodeId::ROOT).find(|n| set.contains(n))
 }
 

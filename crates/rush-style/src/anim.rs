@@ -34,6 +34,19 @@ pub(crate) fn is_hovered(id: NodeId) -> bool {
     HOVER_ALL.with(|a| a.get()) || HOVER.with(|h| h.borrow().binary_search(&id).is_ok())
 }
 
+/// Quem está em `:hover` nesta thread, para repassar a outra.
+pub(crate) fn hover_state() -> (Vec<NodeId>, bool) {
+    (
+        HOVER.with(|h| h.borrow().clone()),
+        HOVER_ALL.with(|a| a.get()),
+    )
+}
+
+pub(crate) fn set_hover_state((list, all): &(Vec<NodeId>, bool)) {
+    HOVER.with(|h| h.borrow_mut().clone_from(list));
+    HOVER_ALL.with(|a| a.set(*all));
+}
+
 /// Como [`crate::compute_styles`], com os elementos de `hovered` casando
 /// `:hover`. Quem chama decide quem está sob o ponteiro (em geral, os
 /// elementos sensíveis cuja caixa contém o ponteiro; ver
@@ -99,7 +112,7 @@ pub(crate) fn shadow_hover_compounds(
     let (mut own, mut slotted) = (Vec::new(), Vec::new());
     for sel in sheets
         .iter()
-        .flat_map(|s| &s.rules)
+        .flat_map(|s| s.rules.iter())
         .flat_map(|r| &r.selectors)
     {
         hover_walk(sel, &mut own);
@@ -183,7 +196,7 @@ pub fn hover_sensitive_in(
     };
     let mut compounds: Vec<&rush_css::Compound> = Vec::new();
     for sheet in author {
-        for rule in &sheet.rules {
+        for rule in sheet.rules.iter() {
             if rule.media.as_ref().is_some_and(|m| !m.matches(&env)) {
                 continue;
             }
@@ -235,7 +248,7 @@ pub fn restyle_hover(
     memo: &mut crate::StyleMemo,
     hovered: &[NodeId],
     forced: &[NodeId],
-) -> Vec<(NodeId, ComputedStyle)> {
+) -> Vec<(NodeId, Arc<ComputedStyle>)> {
     set_hover(hovered);
     let out = crate::restyle(doc, author, ctx, styles, memo, forced);
     HOVER.with(|h| h.borrow_mut().clear());
@@ -286,10 +299,17 @@ pub struct HoverIndex {
 
 impl HoverIndex {
     pub fn new(author: &[Stylesheet]) -> HoverIndex {
-        let mut rules: Vec<HoverRule> = Vec::new();
+        let mut out = HoverIndex::default();
+        out.extend(author);
+        out
+    }
+
+    /// Acrescenta as regras de folhas novas.
+    pub fn extend(&mut self, author: &[Stylesheet]) {
+        let rules = &mut self.rules;
         let mut sites = Vec::new();
         for sheet in author {
-            for rule in &sheet.rules {
+            for rule in sheet.rules.iter() {
                 let layer = rule.declarations.iter().any(|d| {
                     props_of(&d.name).iter().any(|p| p.is_layer())
                         || (d.name.starts_with("--")
@@ -328,7 +348,6 @@ impl HoverIndex {
                 }
             }
         }
-        HoverIndex { rules }
     }
 
     pub fn is_empty(&self) -> bool {

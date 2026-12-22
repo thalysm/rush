@@ -27,7 +27,7 @@ pub(crate) mod string;
 mod symbol;
 pub(crate) mod typed;
 
-use crate::heap::{NativeFn, ObjKind, Object, HIDDEN};
+use crate::heap::{LeafFn, NativeFn, ObjKind, Object, HIDDEN};
 use crate::value::{Key, ObjRef, Value};
 use crate::vm::Runtime;
 
@@ -41,6 +41,7 @@ pub(crate) fn setup(rt: &mut Runtime) {
         Some(op),
         ObjKind::Native(Box::new(crate::heap::Native {
             f: function::noop,
+            leaf: None,
             ctor: false,
             data: Value::Undefined,
             realm: rt.cur_realm,
@@ -94,6 +95,21 @@ pub(crate) fn method(rt: &mut Runtime, obj: ObjRef, name: &str, f: NativeFn, len
     let k = key(rt, name);
     rt.define_data(obj, k, Value::Object(fo), HIDDEN);
     fo
+}
+
+/// Como [`method`], com o atalho para os argumentos comuns.
+pub(crate) fn leaf_method(
+    rt: &mut Runtime,
+    obj: ObjRef,
+    name: &str,
+    f: NativeFn,
+    len: u32,
+    leaf: LeafFn,
+) {
+    let fo = method(rt, obj, name, f, len);
+    if let ObjKind::Native(n) = &mut rt.heap.obj_mut(fo).kind {
+        n.leaf = Some(leaf);
+    }
 }
 
 /// Define método com chave símbolo (`[Symbol.iterator]`...).

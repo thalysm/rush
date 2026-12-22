@@ -620,12 +620,8 @@ impl<'a> Lay<'a> {
             out.extend(self.box_items(s, rect, at.0));
         }
         self.layer = layer;
-        if s.anchor {
-            self.links.push(LinkArea {
-                rect,
-                href: rush_style::anchor_href(node),
-                new_tab: false,
-            });
+        if self.wants_box(node, s) {
+            self.links.push(LinkArea::of(node, rect));
         }
     }
 

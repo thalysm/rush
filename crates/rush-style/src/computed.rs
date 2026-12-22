@@ -737,7 +737,7 @@ pub struct ComputedStyle {
     /// `transition-*` (ver `anim`).
     pub transition: Option<Arc<crate::anim::TransitionLists>>,
     /// O motor precisa da border box deste elemento (hover, animações): o
-    /// layout a registra em `LayoutTree::links` com [`anchor_href`]. Nunca
+    /// layout a registra em `LayoutTree::links` com o nó. Nunca
     /// vem da cascata.
     pub anchor: bool,
     /// Era inline antes de virar bloco por `position` ou `float`: decide a
@@ -1129,19 +1129,4 @@ impl ComputedStyle {
             };
         }
     }
-}
-
-/// Prefixo do `href` das caixas de elementos marcados com
-/// [`ComputedStyle::anchor`] (nunca é um link de verdade).
-pub const ANCHOR_PREFIX: char = '\u{1}';
-
-/// `href` que identifica a caixa do elemento `node` em `LayoutTree::links`.
-pub fn anchor_href(node: rush_dom::NodeId) -> Box<str> {
-    format!("{ANCHOR_PREFIX}{}", node.0).into()
-}
-
-/// Lê de volta o elemento de um `href` de [`anchor_href`].
-pub fn anchor_node(href: &str) -> Option<rush_dom::NodeId> {
-    let n = href.strip_prefix(ANCHOR_PREFIX)?.parse().ok()?;
-    Some(rush_dom::NodeId(n))
 }

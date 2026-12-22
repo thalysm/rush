@@ -20,7 +20,7 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, sp, "toString", value_of, 0);
     method(rt, sp, "valueOf", value_of, 0);
     method(rt, sp, "charAt", char_at, 1);
-    method(rt, sp, "charCodeAt", char_code_at, 1);
+    super::leaf_method(rt, sp, "charCodeAt", char_code_at, 1, char_code_leaf);
     method(rt, sp, "codePointAt", code_point_at, 1);
     method(rt, sp, "at", at, 1);
     method(rt, sp, "indexOf", index_of, 1);
@@ -244,6 +244,16 @@ fn char_code_at(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
         return Ok(Value::Number(f64::NAN));
     }
     Ok(Value::Number(js.at(i as usize) as f64))
+}
+
+fn char_code_leaf(h: &crate::heap::Heap, this: Value, args: &[Value]) -> Option<Value> {
+    let (Value::String(s), Some(Value::Number(i))) = (this, args.first()) else {
+        return None;
+    };
+    let js = h.str(s);
+    // Índice negativo, NaN ou além do fim: caminho completo.
+    let at = *i as usize;
+    (*i >= 0.0 && at < js.len()).then(|| Value::Number(js.at(at) as f64))
 }
 
 fn code_point_at(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {

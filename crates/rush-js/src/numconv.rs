@@ -507,6 +507,11 @@ pub fn to_int32(x: f64) -> i32 {
 /// ToUint32.
 #[inline]
 pub fn to_uint32(x: f64) -> u32 {
+    // Abaixo de 2^63 a conversão para i64 é exata; o resto da divisão
+    // (`fmod`) custa dezenas de vezes mais.
+    if x.abs() < 9.2e18 {
+        return x as i64 as u32;
+    }
     if !x.is_finite() {
         return 0;
     }

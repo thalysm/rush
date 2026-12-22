@@ -90,6 +90,45 @@ pub fn measure_missing_fonts(m: &dyn TextMeasurer) -> bool {
     true
 }
 
+/// As medidas desta thread, para quem calcula estilos em outra
+/// ([`import_units`]).
+pub fn export_units() -> Vec<(FontSpec, FontUnits)> {
+    TABLE.with(|t| {
+        t.borrow()
+            .iter()
+            .map(|(k, u)| {
+                let f = FontSpec {
+                    families: k.0,
+                    weight: k.1,
+                    italic: k.2,
+                    mono: k.3,
+                    ..FontSpec::new(100.0)
+                };
+                (f, *u)
+            })
+            .collect()
+    })
+}
+
+/// Adota medidas feitas em outra thread.
+pub fn import_units(list: &[(FontSpec, FontUnits)]) {
+    for (f, u) in list {
+        set_font_units(f, *u);
+    }
+}
+
+/// Tira da lista as fontes que esta thread usou sem medida.
+pub fn take_missing_fonts() -> Vec<FontSpec> {
+    MISSING.with(|x| std::mem::take(&mut *x.borrow_mut()))
+}
+
+/// Junta à lista desta thread as que faltaram em outra.
+pub(crate) fn note_missing(list: &[FontSpec]) {
+    for f in list {
+        font_units(f);
+    }
+}
+
 /// Informa as proporções de uma fonte (testes, ou medidas vindas de fora).
 pub fn set_font_units(f: &FontSpec, u: FontUnits) {
     TABLE.with(|t| t.borrow_mut().insert(key(f), u));

@@ -747,6 +747,19 @@ pub fn check_request(
     }
 }
 
+/// O bloqueador recusaria este pedido da página `doc`? Só consulta: nada é
+/// contado.
+pub fn would_block(doc: &str, url: &str, dest: rush_engine::Destination) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some(e) = engine() else { return false };
+    let host = host_of(doc);
+    let site = rush_net::registrable_domain(&host);
+    let rules = page_rules(&e, doc, &host, &site);
+    decide(&e, rules, (&host, &site), url, kind_of(dest)).is_some()
+}
+
 /// Mais um bloqueado na aba (também para os redirecionamentos, que a rede
 /// recusa por conta própria).
 pub fn count(id: u64, url: &str, rule: &str) {

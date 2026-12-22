@@ -296,6 +296,10 @@ pub(crate) const FIELD_PUBLIC: u8 = 10;
 pub(crate) const ERR_SYNTAX: u8 = 1;
 pub(crate) const ERR_REFERENCE: u8 = 2;
 
+/// `Ic::holder` de um sítio que cria a propriedade: o objeto sem ela tem a
+/// shape `shape` e passa a `holder_shape`.
+pub(crate) const IC_ADD: u32 = u32::MAX - 1;
+
 /// Cache inline de um acesso a propriedade.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Ic {
@@ -465,7 +469,7 @@ fn unzigzag(v: u64) -> i64 {
 /// Fonte de um script: nome do arquivo e texto (para linhas e `toString`).
 pub(crate) struct ScriptInfo {
     pub(crate) name: String,
-    pub(crate) source: Rc<str>,
+    pub(crate) source: Source,
     line_starts: OnceCell<Vec<u32>>,
     /// Índice do registro de módulo (`u32::MAX` = script clássico).
     pub(crate) module_id: std::cell::Cell<u32>,
@@ -479,11 +483,41 @@ pub(crate) struct ScriptInfo {
     pub(crate) stops: OnceCell<Rc<Vec<(u32, u32)>>>,
 }
 
+/// O texto de um script: da página, ou um que veio no executável.
+#[derive(Clone)]
+pub(crate) enum Source {
+    Own(Rc<str>),
+    Static(&'static str),
+}
+
+impl std::ops::Deref for Source {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Source::Own(s) => s,
+            Source::Static(s) => s,
+        }
+    }
+}
+
+impl From<Rc<str>> for Source {
+    fn from(s: Rc<str>) -> Source {
+        Source::Own(s)
+    }
+}
+
+impl From<&'static str> for Source {
+    fn from(s: &'static str) -> Source {
+        Source::Static(s)
+    }
+}
+
 impl ScriptInfo {
-    pub(crate) fn new(name: &str, source: Rc<str>) -> ScriptInfo {
+    pub(crate) fn new(name: &str, source: impl Into<Source>) -> ScriptInfo {
         ScriptInfo {
             name: name.to_string(),
-            source,
+            source: source.into(),
             line_starts: OnceCell::new(),
             module_id: std::cell::Cell::new(u32::MAX),
             imports: RefCell::new(Vec::new()),
@@ -553,10 +587,19 @@ pub(crate) struct FuncInfo {
     /// mesma função compartilham a string do `name`.
     pub(crate) name_str: Cell<Option<StrRef>>,
     pub(crate) code: RefCell<Option<Rc<Code>>>,
+    /// Bytecode que veio pronto no executável, lido na primeira chamada.
+    pub(crate) ready: Cell<Option<Ready>>,
     /// `length` da função: parâmetros antes do primeiro com padrão.
     pub(crate) length: u32,
     /// Intervalo do fonte para `toString` (classes usam o da classe).
     pub(crate) src_range: (u32, u32),
+}
+
+/// Onde está o código de uma função num bytecode embutido.
+#[derive(Clone, Copy)]
+pub(crate) struct Ready {
+    pub(crate) bytes: &'static [u8],
+    pub(crate) at: usize,
 }
 
 pub(crate) const CMP_LT: u8 = 0;

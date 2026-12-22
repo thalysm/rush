@@ -60,8 +60,16 @@ Crates:
 
 | De → para | Mensagens |
 |---|---|
-| navegador → renderer | `Init` (JS ligado, `prefers-reduced-motion`), `Commit` (documento buscado ou erro), `Resize` (viewport, escala e a seção de quadros), `Visibility`, `Input` (mouse, clique, roda, tecla, com número de sequência), `FrameAck`, `Ping`, `FetchDone`, `CookieValue`, `Capture` (modo sem janela), `Shutdown` |
+| navegador → renderer | `Init` (JS ligado, `prefers-reduced-motion`), `Expect` (documento pedido à rede), `Commit` (documento buscado ou erro), `Resize` (viewport, escala e a seção de quadros), `Visibility`, `Input` (mouse, clique, roda, tecla, com número de sequência), `FrameAck`, `Ping`, `FetchDone`, `CookieValue`, `Capture` (modo sem janela), `Shutdown` |
 | renderer → navegador | `Hello` (versão), `Fetch`, `GetCookie`, `SetCookie`, `Committed` (título), `Loaded`, `Title`, `Url` (`pushState`), `Frame`, `Cursor`, `HoverLink`, `Open` (navegar ou nova aba), `Reload`, `Pong`, `Stats`, `Captured` |
+
+**Antes do documento.** O `Expect` sai junto com o pedido à rede. Se a página vai
+para outro site, o processo dela nasce já nesse momento, em espera
+(`TabContent::next`); se é o mesmo, a página atual continua na tela. Quem recebe
+cria o ambiente de JavaScript enquanto espera. O `Commit` o aproveita se o
+endereço e o número da navegação batem; num redirecionamento para outro
+endereço, ele é refeito. O processo em espera só é usado pela navegação que o
+criou, e a trava de origem continua valendo a partir do `Commit`.
 
 **Rede.** O `IpcLoader` do renderer implementa `ResourceLoader`: cada
 pedido (folhas, scripts, fontes, imagens, `fetch()`/XHR do JS) vira um `Fetch`

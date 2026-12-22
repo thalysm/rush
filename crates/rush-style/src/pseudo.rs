@@ -42,7 +42,7 @@ impl Styles {
         if self.map.len() <= id.index() {
             self.map.resize(id.index() + 1, u32::MAX);
         }
-        self.table.push(s);
+        self.table.push(std::sync::Arc::new(s));
         self.map[id.index()] = (self.table.len() - 1) as u32;
     }
 
@@ -67,7 +67,7 @@ pub fn materialize_pseudos(doc: &Document, styles: &Styles) -> Option<(Document,
     let mut g = Gen {
         doc,
         st: styles,
-        out: doc.clone(),
+        out: doc.sketch(),
         styles: styles.clone(),
         counters: Vec::new(),
         quote_depth: 0,

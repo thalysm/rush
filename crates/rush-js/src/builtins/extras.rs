@@ -49,6 +49,21 @@ impl Runtime {
     /// vez por realm, antes do código da página.
     pub fn install_extras(&mut self) -> Result<(), JsError> {
         let f = self.eval_script(SOURCE, "rush:extras.js")?;
+        self.run_extras(f)
+    }
+
+    /// O bytecode de [`Runtime::install_extras`], para embutir.
+    pub fn compile_extras(&mut self) -> Result<Option<Vec<u8>>, JsError> {
+        self.compile_ready(SOURCE, "rush:extras.js")
+    }
+
+    /// Como [`Runtime::install_extras`], com o bytecode pronto.
+    pub fn install_extras_ready(&mut self, bytes: &'static [u8]) -> Result<(), JsError> {
+        let f = self.eval_ready(SOURCE, "rush:extras.js", bytes)?;
+        self.run_extras(f)
+    }
+
+    fn run_extras(&mut self, f: Value) -> Result<(), JsError> {
         let n = self.new_object();
         self.define_function(n, "isError", is_error, 1);
         self.define_function(n, "brand", brand, 2);

@@ -224,7 +224,7 @@ impl Runtime {
             .map(|k| ScriptSource {
                 id: k.id,
                 name: k.name.clone(),
-                source: k.script.upgrade().map(|s| s.source.clone()),
+                source: k.script.upgrade().map(|s| Rc::from(&*s.source)),
                 module: k.module,
                 debug: k.debug,
             })

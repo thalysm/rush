@@ -222,6 +222,10 @@ pub(crate) fn compile_eval(
 
 /// Compila o corpo de uma função (na primeira chamada).
 pub(crate) fn compile_function(heap: &mut Heap, info: &FuncInfo) -> CResult<Rc<Code>> {
+    if let Some(r) = info.ready.get() {
+        let code = crate::code_cache::decode_at(r, heap, info.script.clone());
+        return Ok(code.expect("bytecode embutido inválido"));
+    }
     let f = info
         .ast
         .borrow()
@@ -265,6 +269,7 @@ pub(crate) fn make_func_info(
         name,
         name_str: std::cell::Cell::new(None),
         code: RefCell::new(None),
+        ready: Cell::new(None),
         length,
         src_range,
     })

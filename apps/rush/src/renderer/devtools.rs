@@ -1227,7 +1227,9 @@ fn set_property(p: &mut PageState, n: NodeId, params: &Json) -> Result<(), Strin
         .sheets
         .get_mut(sheet as usize)
         .ok_or("folha não existe mais")?;
-    let rule = sh.rules.get_mut(rule_i).ok_or("regra não existe mais")?;
+    let rule = std::sync::Arc::make_mut(&mut sh.rules)
+        .get_mut(rule_i)
+        .ok_or("regra não existe mais")?;
     match index {
         Some(i) if i < rule.declarations.len() => {
             if let Some(v) = &value {

@@ -837,6 +837,7 @@ mod tests {
             Vec::new(),
             HashSet::new(),
             Some(data),
+            None,
         );
         Open { r, rx, sent }
     }

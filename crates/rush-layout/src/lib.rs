@@ -102,7 +102,7 @@ impl FrameDoc {
 }
 
 /// Mapa de `<iframe>` prontos por `NodeId`.
-pub type Frames = HashMap<NodeId, FrameDoc>;
+pub type Frames = rush_dom::NodeMap<FrameDoc>;
 
 /// Chave da imagem de um `<img>` (`src`, ou a primeira opção do `srcset`) e de
 /// um `<object>` ou `<embed>` que aponta para uma imagem.
@@ -155,6 +155,9 @@ fn may_be_image(url: &str, ty: Option<&str>) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkArea {
     pub rect: Rect,
+    /// Não é um link: é a caixa deste elemento, que o motor pediu
+    /// (`ComputedStyle::anchor`).
+    pub node: Option<NodeId>,
     pub href: Box<str>,
     pub new_tab: bool,
 }
@@ -221,6 +224,8 @@ struct BlockKey {
     fixed_mode: bool,
     dy: u32,
     rtl: bool,
+    /// Dentro de colunas: o bloco diz onde pode ser cortado.
+    breaks: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -231,6 +236,8 @@ struct CachedBlock {
     height: f32,
     items: Vec<It>,
     links: Vec<LinkArea>,
+    /// Trechos que não podem ser cortados entre colunas.
+    breaks: Vec<(f32, f32)>,
     out: BoxOut,
 }
 
@@ -251,8 +258,8 @@ struct BoxOut {
 /// (min/max-content) e subárvores de bloco limpas.
 #[derive(Debug, Default)]
 pub struct LayoutCache {
-    widths: HashMap<NodeId, (f32, f32)>,
-    blocks: HashMap<NodeId, CachedBlock>,
+    widths: rush_dom::NodeMap<(f32, f32)>,
+    blocks: rush_dom::NodeMap<CachedBlock>,
 }
 
 impl LayoutCache {
@@ -272,6 +279,25 @@ impl LayoutCache {
         while let Some(p) = cur {
             self.remove_entry(p);
             cur = doc.flat_parent(p);
+        }
+    }
+
+    /// A lista de filhos de `node` mudou: ele, os ancestrais e os filhos
+    /// (numeração de lista, margens que se juntam). O que está abaixo dos
+    /// filhos não depende da posição deles; os números de `counter()` não
+    /// entram no cache.
+    pub fn invalidate_children(&mut self, doc: &Document, node: NodeId) {
+        if doc.has_shadows() {
+            self.invalidate_node(doc, node);
+            return;
+        }
+        for c in doc.children(node) {
+            self.remove_entry(c);
+        }
+        let mut cur = Some(node);
+        while let Some(p) = cur {
+            self.remove_entry(p);
+            cur = doc.parent(p);
         }
     }
 
@@ -359,13 +385,28 @@ pub struct PaintTag {
     pub alpha: f32,
 }
 
+impl LinkArea {
+    /// A caixa `rect` do elemento `node`.
+    fn of(node: NodeId, rect: Rect) -> LinkArea {
+        LinkArea {
+            rect,
+            node: Some(node),
+            href: Box::default(),
+            new_tab: false,
+        }
+    }
+}
+
 impl LayoutTree {
     pub fn link_at(&self, x: f32, y: f32) -> Option<&str> {
         self.link_area_at(x, y).map(|l| &*l.href)
     }
 
     pub fn link_area_at(&self, x: f32, y: f32) -> Option<&LinkArea> {
-        self.links.iter().rev().find(|l| l.rect.contains(x, y))
+        self.links
+            .iter()
+            .rev()
+            .find(|l| l.node.is_none() && l.rect.contains(x, y))
     }
 }
 
@@ -395,7 +436,7 @@ pub fn layout_with(
         m,
         images,
         [0.0, 0.0],
-        &HashMap::new(),
+        &rush_dom::NodeMap::default(),
     )
 }
 
@@ -408,7 +449,7 @@ pub fn layout_with_scrolls(
     m: &dyn TextMeasurer,
     images: &Images,
     view_scroll: [f32; 2],
-    box_scrolls: &HashMap<NodeId, [f32; 2]>,
+    box_scrolls: &rush_dom::NodeMap<[f32; 2]>,
 ) -> LayoutTree {
     layout_with_frames(
         doc,
@@ -433,7 +474,7 @@ pub fn layout_with_frames(
     images: &Images,
     frames: Option<&Frames>,
     view_scroll: [f32; 2],
-    box_scrolls: &HashMap<NodeId, [f32; 2]>,
+    box_scrolls: &rush_dom::NodeMap<[f32; 2]>,
 ) -> LayoutTree {
     layout_with_cache(
         doc,
@@ -459,7 +500,7 @@ pub fn layout_with_cache(
     images: &Images,
     frames: Option<&Frames>,
     view_scroll: [f32; 2],
-    box_scrolls: &HashMap<NodeId, [f32; 2]>,
+    box_scrolls: &rush_dom::NodeMap<[f32; 2]>,
     mut cache: Option<&mut LayoutCache>,
 ) -> LayoutTree {
     // Fontes pedidas por `ch`/`ex`/`cap`/`ic` nesta cascata: medidas agora
@@ -474,7 +515,7 @@ pub fn layout_with_cache(
     };
     let (init_widths, init_blocks) = match cache.as_deref_mut() {
         Some(c) => (std::mem::take(&mut c.widths), std::mem::take(&mut c.blocks)),
-        None => (HashMap::new(), HashMap::new()),
+        None => (rush_dom::NodeMap::default(), rush_dom::NodeMap::default()),
     };
     let mut l = Lay {
         doc,
@@ -497,11 +538,18 @@ pub fn layout_with_cache(
         word_widths: inline::WordWidths::default(),
         block_cache: init_blocks,
         use_block_cache: cache.is_some(),
+        counted: if cache.is_some() {
+            with_counters(doc, styles, orig_nodes)
+        } else {
+            Default::default()
+        },
         orig_nodes,
         last_text: 0,
         line_of: (NodeId::ROOT, 0, false),
         stats: Stats::default(),
         floats: Vec::new(),
+        asked: std::cell::Cell::new(f32::INFINITY),
+        numbers: RefCell::new(Default::default()),
         order: tree_order(doc),
         frames,
         box_scrolls,
@@ -512,8 +560,9 @@ pub fn layout_with_cache(
         base_acc: None,
         out: BoxOut::default(),
         volatile: 0,
+        kept: 0,
         root_content: 0.0,
-        subgrids: HashMap::new(),
+        subgrids: Default::default(),
         break_log: None,
     };
     let t0 = std::time::Instant::now();
@@ -629,6 +678,31 @@ pub fn layout_with_cache(
         );
     }
     tree
+}
+
+/// Os ancestrais dos pseudo-elementos (criados a partir de `first`) que
+/// mostram um contador.
+fn with_counters(doc: &Document, styles: &Styles, first: usize) -> rush_dom::NodeSet {
+    use rush_style::ContentItem;
+    let mut out = rush_dom::NodeSet::default();
+    for i in first..doc.len() {
+        let n = NodeId(i as u32);
+        let counts = styles.get(n).is_some_and(|s| {
+            s.ext()
+                .content
+                .iter()
+                .flat_map(|c| c.iter())
+                .any(|c| matches!(c, ContentItem::Counter(..) | ContentItem::Counters(..)))
+        });
+        if !counts {
+            continue;
+        }
+        let mut cur = doc.parent(n);
+        while let Some(p) = cur.filter(|p| out.insert(*p)) {
+            cur = doc.parent(p);
+        }
+    }
+    out
 }
 
 /// Deslocamento `(dx, dy)` de um elemento `sticky` dada a área visível `view`
@@ -754,6 +828,7 @@ pub(crate) struct Mark {
     layers: usize,
     sticky: usize,
     scrolls: usize,
+    breaks: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -824,7 +899,7 @@ fn resolve_space(nodes: &mut [LNode], stack: &mut [SNode]) {
             .then(m)
             .then(&Mat4::translate(-x, -y, 0.0))
     };
-    let mut spaces: HashMap<NodeId, Outer> = HashMap::new();
+    let mut spaces: rush_dom::NodeMap<Outer> = Default::default();
     for n in nodes.iter_mut() {
         let Some(sp) = n.space.as_deref() else {
             continue;
@@ -1145,9 +1220,9 @@ struct Lay<'a> {
     cb_h: Option<f32>,
     viewport: Rect,
     /// (min-content, max-content) por elemento.
-    width_cache: RefCell<HashMap<NodeId, (f32, f32)>>,
+    width_cache: RefCell<rush_dom::NodeMap<(f32, f32)>>,
     word_widths: inline::WordWidths,
-    block_cache: HashMap<NodeId, CachedBlock>,
+    block_cache: rush_dom::NodeMap<CachedBlock>,
     use_block_cache: bool,
     orig_nodes: usize,
     /// Índice do último texto pintado por `emit_text`.
@@ -1159,8 +1234,14 @@ struct Lay<'a> {
     /// Flutuantes do contexto de formatação de bloco atual (coordenadas da
     /// página); cada raiz de BFC começa uma lista nova.
     floats: Vec<FloatBox>,
+    /// O ponto mais alto em que o bloco em construção perguntou pelos
+    /// flutuantes (ele mesmo ou quem está dentro). Sem perguntas acima do
+    /// próprio topo, só importam os que passam dele.
+    asked: std::cell::Cell<f32>,
+    /// Números dos itens das listas já vistas ([`Lay::item_number`]).
+    numbers: RefCell<rush_dom::NodeMap<i64>>,
     frames: Option<&'a Frames>,
-    box_scrolls: &'a HashMap<NodeId, [f32; 2]>,
+    box_scrolls: &'a rush_dom::NodeMap<[f32; 2]>,
     sticky_pend: Vec<PendingSticky>,
     scroll_stack: Vec<NodeId>,
     sticky_out: Vec<StickyBox>,
@@ -1169,13 +1250,18 @@ struct Lay<'a> {
     base_acc: Option<(f32, f32)>,
     /// Resultado do último bloco diagramado.
     out: BoxOut,
+    /// Elementos com `counter()` dentro: o número muda com o que vem antes
+    /// no documento, então não vão para o cache.
+    counted: rush_dom::NodeSet,
     /// Quantos elementos com desenho que muda sem layout (canvas, vídeo,
     /// quadros) já foram pintados: blocos com eles não vão para o cache.
     volatile: u32,
+    /// Itens que os blocos guardados no cache já repetem.
+    kept: usize,
     /// Fundo do conteúdo do `<body>`, mesmo com altura fixa menor.
     root_content: f32,
     /// Trilhas do grid pai para os itens com `subgrid`: (larguras, espaço).
-    subgrids: HashMap<NodeId, (Vec<f32>, f32)>,
+    subgrids: rush_dom::NodeMap<(Vec<f32>, f32)>,
     /// Trechos indivisíveis do fluxo em colunas em construção.
     break_log: Option<Vec<(f32, f32)>>,
 }
@@ -1786,6 +1872,7 @@ impl<'a> Lay<'a> {
             layers: self.layers.len(),
             sticky: self.sticky_out.len(),
             scrolls: self.scrolls_out.len(),
+            breaks: self.break_log.as_ref().map_or(0, Vec::len),
         }
     }
 
@@ -1846,7 +1933,18 @@ impl<'a> Lay<'a> {
         for sc in &mut self.scrolls_out[from.scrolls.min(sc_end)..sc_end] {
             sc.rect = sc.rect.translate(dx, dy);
         }
+        self.shift_breaks(from, to, dy);
         self.shift_layers(from, to, dx, dy);
+    }
+
+    fn shift_breaks(&mut self, from: Mark, to: Mark, dy: f32) {
+        if let Some(log) = &mut self.break_log {
+            let end = to.breaks.min(log.len());
+            for b in &mut log[from.breaks.min(end)..end] {
+                b.0 += dy;
+                b.1 += dy;
+            }
+        }
     }
 
     fn shift_layers(&mut self, from: Mark, to: Mark, dx: f32, dy: f32) {
@@ -2011,6 +2109,8 @@ impl<'a> Lay<'a> {
             let mut b = match &it.d {
                 DisplayItem::Text { x, baseline, .. } => Rect::new(*x, *baseline - 1.0, 1.0, 1.0),
                 DisplayItem::BoxShadow { .. } => continue,
+                // Fundo de reserva de quem anima a cor: não é pintura.
+                DisplayItem::Rect { color, .. } if color.a == 0 => continue,
                 d => d.bounds(),
             };
             if b.bottom() <= max && it.layer == 0 {
@@ -2350,6 +2450,11 @@ impl<'a> Lay<'a> {
         self.block_ex(node, x, y, cb_w, force)
     }
 
+    /// O motor quer saber onde ficou a caixa de `node`?
+    fn wants_box(&self, node: NodeId, s: &ComputedStyle) -> bool {
+        s.anchor || (self.st.all_boxes && (node.0 as usize) < self.orig_nodes)
+    }
+
     /// O contêiner de `node` escreve da direita para a esquerda?
     fn in_rtl(&self, node: NodeId) -> bool {
         self.doc
@@ -2364,14 +2469,24 @@ impl<'a> Lay<'a> {
         let Some(s) = self.style(node) else {
             return 0.0;
         };
+        // Raiz de BFC: flutuantes de fora não entram, os de dentro não saem e
+        // a altura automática os contém.
+        let table = matches!(
+            s.display,
+            Display::Table | Display::TableRow | Display::TableRowGroup
+        );
+        let bfc = self.is_bfc(node, s)
+            || table
+            || force.w.is_some()
+            || columns_of(s).is_some()
+            || self.doc.is_tag(node, "html");
         let cacheable = self.use_block_cache
             && (node.0 as usize) < self.orig_nodes
+            && !self.counted.contains(&node)
             && s.position == Position::Static
-            && self.floats.is_empty()
+            && (bfc || !self.floats_below(y))
             && !s.has_transform()
             && !s.will_animate
-            && s.paint_tag == 0
-            && self.break_log.is_none()
             && !s.grid_cols.as_ref().is_some_and(|g| g.subgrid);
         let bkey = BlockKey {
             cb_w: cb_w.to_bits(),
@@ -2382,7 +2497,11 @@ impl<'a> Lay<'a> {
             rtl: force.rtl,
             alpha: self.alpha.to_bits(),
             fixed_mode: self.fixed_mode,
+            breaks: self.break_log.is_some(),
         };
+        if !bfc {
+            self.ask_floats(y);
+        }
         if cacheable {
             if let Some(cb) = self.block_cache.get(&node) {
                 if cb.key == bkey {
@@ -2410,6 +2529,10 @@ impl<'a> Lay<'a> {
                         }
                         self.links.push(c);
                     }
+                    if let Some(log) = &mut self.break_log {
+                        log.extend(cb.breaks.iter().map(|b| (b.0 + dy, b.1 + dy)));
+                    }
+                    self.kept += cb.items.len();
                     self.out = BoxOut {
                         rect: cb.out.rect.translate(dx, dy),
                         ..cb.out
@@ -2425,6 +2548,9 @@ impl<'a> Lay<'a> {
         let entry_key = self.key;
         let entry_layer = self.layer;
         let entry_volatile = self.volatile;
+        let entry_floats = self.floats.len();
+        let entry_kept = self.kept;
+        let outer_asked = self.asked.replace(f32::INFINITY);
         let outer_base = self.base_acc.take();
         let (saved, box_key) = self.enter(node, s);
         let parent_cb_h = self.cb_h;
@@ -2476,10 +2602,6 @@ impl<'a> Lay<'a> {
             }
         }
 
-        let table = matches!(
-            s.display,
-            Display::Table | Display::TableRow | Display::TableRowGroup
-        );
         let mut table_cols = Vec::new();
         if table {
             let fill = s.display != Display::Table
@@ -2605,13 +2727,7 @@ impl<'a> Lay<'a> {
             }
             h
         } else {
-            // Raiz de BFC: flutuantes de fora não entram, os de dentro não
-            // saem e a altura automática os contém.
-            let bfc = self.is_bfc(node, s)
-                || table
-                || force.w.is_some()
-                || columns_of(s).is_some()
-                || self.doc.is_tag(node, "html");
+            let asked = self.asked.get();
             let outer = bfc.then(|| std::mem::take(&mut self.floats));
             let mut h = match s.display {
                 d if d.is_flex() => self.flex(node, s, cx, cy, hz.w, hd),
@@ -2640,6 +2756,7 @@ impl<'a> Lay<'a> {
                 if let Some(b) = inner.iter().map(|f| f.bottom).reduce(f32::max) {
                     h = h.max(b - cy);
                 }
+                self.asked.set(asked);
             }
             h
         };
@@ -2650,6 +2767,10 @@ impl<'a> Lay<'a> {
         let content_w = if is_scroller && s.overflow_scroll[0] {
             let mut max_r = cx + hz.w + hz.pr;
             for it in &self.items[content_mark.items..] {
+                // Fundo de reserva (o de verdade é transparente) não conta.
+                if matches!(it.d, DisplayItem::Rect { color, .. } if color.a == 0) {
+                    continue;
+                }
                 let b = it
                     .clip
                     .map_or(it.d.bounds(), |c| it.d.bounds().intersect(&c));
@@ -2843,6 +2964,7 @@ impl<'a> Lay<'a> {
                         .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
                     self.links.push(LinkArea {
                         rect,
+                        node: None,
                         href: href.into(),
                         new_tab,
                     });
@@ -2850,12 +2972,8 @@ impl<'a> Lay<'a> {
             }
         }
         // Caixa pedida pelo motor (hover, animações; ver `ComputedStyle::anchor`).
-        if s.anchor {
-            self.links.push(LinkArea {
-                rect,
-                href: rush_style::anchor_href(node),
-                new_tab: false,
-            });
+        if self.wants_box(node, s) {
+            self.links.push(LinkArea::of(node, rect));
         }
         // Deslocamentos visuais: `position: relative` e `translate`.
         let (mut dx, mut dy) = (0.0, 0.0);
@@ -2918,6 +3036,8 @@ impl<'a> Lay<'a> {
             self.clip_since(start, c);
         }
         self.shift(start, None, dx, dy);
+        // O deslocamento é só visual: não muda onde as colunas são cortadas.
+        self.shift_breaks(start, self.mark(), -dy);
         if s.position == Position::Sticky {
             let inset = [
                 resolve_h(s.inset[TOP], parent_cb_h),
@@ -2951,21 +3071,30 @@ impl<'a> Lay<'a> {
                 || s.display.is_flex()
                 || s.display.is_grid();
             if whole {
+                if let Some(log) = &mut self.break_log {
+                    log.truncate(start.breaks);
+                }
                 self.keep_together(y, bh);
             }
         }
         let item_count = self.items.len() - start.items;
+        let asked = self.asked.get();
+        self.asked.set(asked.min(outer_asked));
         if cacheable
-            && item_count <= 96
-            && self.floats.is_empty()
+            // Guardar um bloco repete os itens dos que ele contém: os grandes
+            // só valem a pena quando quase nada deles já está guardado.
+            && (item_count <= 96 || (self.kept - entry_kept) * 2 < item_count)
+            && self.floats.len() == entry_floats
+            && asked >= y
             && self.volatile == entry_volatile
             && self.pend.len() == start.pend
             && self.layers.len() == start.layers
-            && self.sticky_pend.len() == start.sticky
+            && self.sticky_out.len() == start.sticky
+            && self.sticky_pend.len() == sticky_pend_mark
             && self.scrolls_out.len() == start.scrolls
             && self.items[start.items..]
                 .iter()
-                .all(|it| it.key == entry_key && it.layer == entry_layer && it.tag.is_none())
+                .all(|it| it.key == entry_key && it.layer == entry_layer)
         {
             self.block_cache.insert(
                 node,
@@ -2976,9 +3105,14 @@ impl<'a> Lay<'a> {
                     height: bh,
                     items: self.items[start.items..].to_vec(),
                     links: self.links[start.links..].to_vec(),
+                    breaks: match &self.break_log {
+                        Some(log) => log[start.breaks..].to_vec(),
+                        None => Vec::new(),
+                    },
                     out: self.out,
                 },
             );
+            self.kept = entry_kept + item_count;
         }
         bh
     }
@@ -3601,6 +3735,7 @@ impl<'a> Lay<'a> {
             None => p.y + mt,
         };
         let start = self.mark();
+        let log = self.break_log.take();
         let bh = self.block_ex(
             p.node,
             bx,
@@ -3612,6 +3747,7 @@ impl<'a> Lay<'a> {
                 ..Force::default()
             },
         );
+        self.break_log = log;
         let y = match (t, b) {
             (Some(t), Some(b))
                 if s.margin[TOP].is_auto()
@@ -3635,39 +3771,61 @@ impl<'a> Lay<'a> {
 
     // ---------------------------------------------------------- marcadores
 
+    /// Número de um item de lista entre os irmãos, com `start` e `reversed`
+    /// do `<ol>` e `value` do `<li>`.
+    fn item_number(&self, node: NodeId) -> i64 {
+        if let Some(n) = self.numbers.borrow().get(&node) {
+            return *n;
+        }
+        let Some(list) = self.doc.parent(node) else {
+            return 1;
+        };
+        let items: Vec<NodeId> = self
+            .doc
+            .children(list)
+            .filter(|&c| {
+                let s = self.doc.element(c).and_then(|_| self.style(c));
+                s.is_some_and(|s| s.display == Display::ListItem)
+            })
+            .collect();
+        let int = |n: NodeId, name: &str| -> Option<i64> {
+            let v = self.doc.element(n)?.attr(name)?;
+            v.trim().parse::<i32>().ok().map(i64::from)
+        };
+        let back = self
+            .doc
+            .element(list)
+            .is_some_and(|e| &*e.tag == "ol" && e.attr("reversed").is_some());
+        let step = if back { -1 } else { 1 };
+        let first = int(list, "start").unwrap_or(if back { items.len() as i64 } else { 1 });
+        let mut numbers = self.numbers.borrow_mut();
+        let mut cur = first - step;
+        for c in items {
+            let own = self.doc.is_tag(c, "li").then(|| int(c, "value")).flatten();
+            cur = own.unwrap_or(cur + step);
+            numbers.insert(c, cur);
+        }
+        numbers.get(&node).copied().unwrap_or(1)
+    }
+
     fn marker(&mut self, node: NodeId, s: &ComputedStyle, cx: f32, cy: f32, cw: f32) {
         let rtl = s.inh().rtl;
-        let n = || -> u32 {
-            let mut n = 1;
-            let mut cur = self.doc.prev_element_sibling(node);
-            while let Some(p) = cur {
-                if self
-                    .style(p)
-                    .is_some_and(|ps| ps.display == Display::ListItem)
-                {
-                    n += 1;
-                }
-                cur = self.doc.prev_element_sibling(p);
-            }
-            let start = self
-                .doc
-                .parent(node)
-                .and_then(|p| self.doc.element(p))
-                .and_then(|e| e.attr("start"))
-                .and_then(|v| v.trim().parse::<i64>().ok())
-                .unwrap_or(1);
-            (n as i64 + start - 1).max(1) as u32
-        };
         let mut text = match s.list_style {
             ListStyle::None => return,
             ListStyle::Disc => "•".to_string(),
             ListStyle::Circle => "◦".to_string(),
             ListStyle::Square => "▪".to_string(),
-            ListStyle::Decimal => format!("{}.", n()),
-            ListStyle::LowerAlpha => format!("{}.", alpha(n(), false)),
-            ListStyle::UpperAlpha => format!("{}.", alpha(n(), true)),
-            ListStyle::LowerRoman => format!("{}.", roman(n(), false)),
-            ListStyle::UpperRoman => format!("{}.", roman(n(), true)),
+            style => {
+                let n = self.item_number(node);
+                let pos = u32::try_from(n).ok().filter(|n| *n > 0);
+                match (style, pos) {
+                    (ListStyle::LowerAlpha, Some(n)) => format!("{}.", alpha(n, false)),
+                    (ListStyle::UpperAlpha, Some(n)) => format!("{}.", alpha(n, true)),
+                    (ListStyle::LowerRoman, Some(n)) => format!("{}.", roman(n, false)),
+                    (ListStyle::UpperRoman, Some(n)) => format!("{}.", roman(n, true)),
+                    _ => format!("{n}."),
+                }
+            }
         };
         if !s.visible {
             return;
@@ -3877,11 +4035,12 @@ impl<'a> Lay<'a> {
         };
         let mb = cs.margin[BOTTOM].or_zero(w);
         let mut top = *cursor + collapse(*pending, mt);
-        if let Some(c) = self.clearance(cs.clear) {
+        if let Some(c) = self.clearance(cs.clear, top) {
             top = top.max(c);
         }
         let own = self.is_bfc(child, cs);
-        let h = if (own || self.is_replaced(child)) && !self.floats.is_empty() {
+        self.ask_floats(top);
+        let h = if (own || self.is_replaced(child)) && self.floats_below(top) {
             // Raiz de BFC não se sobrepõe a flutuantes: fica ao lado.
             let (t, bx, bw) = self.beside_floats(child, cs, top, x, w);
             top = t;
@@ -3905,10 +4064,21 @@ impl<'a> Lay<'a> {
 
     // ------------------------------------------------------------- flutuantes
 
+    /// Algum flutuante do contexto atual passa de `y`?
+    fn floats_below(&self, y: f32) -> bool {
+        self.floats.iter().any(|f| f.bottom > y)
+    }
+
+    /// O bloco em construção depende dos flutuantes que chegam a `y`.
+    fn ask_floats(&self, y: f32) {
+        self.asked.set(self.asked.get().min(y));
+    }
+
     /// Faixa livre [l, r) de [x0, x1) entre os flutuantes na altura y..y+h.
     fn float_band(&self, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
         let (mut l, mut r) = (x0, x1);
         let h = h.max(0.01);
+        self.ask_floats(y);
         for f in &self.floats {
             if f.top < y + h && f.bottom > y {
                 if f.left {
@@ -3922,10 +4092,12 @@ impl<'a> Lay<'a> {
     }
 
     /// Onde `clear` empurra uma caixa: o fundo dos flutuantes do lado pedido.
-    fn clearance(&self, c: Clear) -> Option<f32> {
+    /// `y` é onde ela ficaria sem isso.
+    fn clearance(&self, c: Clear, y: f32) -> Option<f32> {
         if c == Clear::None {
             return None;
         }
+        self.ask_floats(y);
         self.floats
             .iter()
             .filter(|f| match c {
@@ -4280,13 +4452,15 @@ impl<'a> Lay<'a> {
                 }
                 let c = s.color;
                 let key = (
-                    svg_hash(self.doc, self.st, node),
+                    svg_hash(self.doc, self.st, node, self.m),
                     pw,
                     ph,
                     u32::from_be_bytes([c.r, c.g, c.b, c.a]),
                 );
                 let t = std::time::Instant::now();
-                let image = svg_raster(key, || raster_svg(self.doc, self.st, node, pw, ph, c));
+                let image = svg_raster(key, || {
+                    raster_svg(self.doc, self.st, node, pw, ph, c, Some(self.m))
+                });
                 self.stats
                     .svg_us
                     .set(self.stats.svg_us.get() + t.elapsed().as_micros() as u32);
@@ -4373,7 +4547,8 @@ impl<'a> Lay<'a> {
 }
 
 /// Rasteriza um `<svg>` com os estilos da página. `color` é o
-/// `currentColor` a usar (o motor o troca sem refazer a cascata).
+/// `currentColor` a usar (o motor o troca sem refazer a cascata); `m`, as
+/// fontes da página (`None`: as do sistema).
 pub fn raster_svg(
     doc: &Document,
     styles: &Styles,
@@ -4381,6 +4556,7 @@ pub fn raster_svg(
     w: u32,
     h: u32,
     color: Color,
+    m: Option<&dyn TextMeasurer>,
 ) -> Image {
     let own = styles.get(root).map(|s| s.color);
     let css = |n: NodeId| {
@@ -4389,6 +4565,7 @@ pub fn raster_svg(
         Some(rush_svg::NodeCss {
             props: &e.svg,
             color: if Some(s.color) == own { color } else { s.color },
+            font: s.font(),
             hidden: s.display == Display::None,
             invisible: !s.visible,
             opacity: s.opacity,
@@ -4405,13 +4582,13 @@ pub fn raster_svg(
             clip: e.clip_path_url.as_deref(),
         })
     };
-    rush_svg::rasterize_with(doc, root, w, h, color, Some(&css))
+    rush_svg::rasterize_with(doc, root, w, h, color, Some(&css), m)
 }
 
 /// Hash (FNV-1a) do conteúdo de um `<svg>` inline: tags, atributos, texto e
 /// estilos da subárvore (e o que ele herda ou reaproveita de fora).
 /// Identifica o desenho entre um layout e outro.
-fn svg_hash(doc: &Document, styles: &Styles, root: NodeId) -> u64 {
+fn svg_hash(doc: &Document, styles: &Styles, root: NodeId, m: &dyn TextMeasurer) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |b: &[u8]| {
         for &x in b {
@@ -4475,7 +4652,18 @@ fn svg_hash(doc: &Document, styles: &Styles, root: NodeId) -> u64 {
                     }
                     style(n, &mut eat);
                 }
-                NodeData::Text(t) => eat(t.as_bytes()),
+                NodeData::Text(t) => {
+                    eat(t.as_bytes());
+                    let of = doc.parent(n).filter(|&p| {
+                        doc.tag(p)
+                            .is_some_and(|t| matches!(t, "text" | "tspan" | "a"))
+                    });
+                    if let Some(s) = of.and_then(|p| styles.get(p)) {
+                        // A medida muda quando a fonte da web chega.
+                        let f = s.font();
+                        eat(format!("{f:?}{}", m.advance(t, &f)).as_bytes());
+                    }
+                }
                 _ => eat(b"?"),
             }
         }
@@ -4560,8 +4748,8 @@ impl Default for MediaUiState {
 }
 
 thread_local! {
-    static MEDIA_UI_STATE: RefCell<HashMap<NodeId, MediaUiState>> =
-        RefCell::new(HashMap::new());
+    static MEDIA_UI_STATE: RefCell<rush_dom::NodeMap<MediaUiState>> =
+        RefCell::new(Default::default());
 }
 
 /// Atualiza (ou remove, se `None`) o estado visual de um elemento de mídia.

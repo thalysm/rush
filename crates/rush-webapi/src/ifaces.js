@@ -167,7 +167,7 @@
   promote('Crypto', G.crypto, null);
   promote('SubtleCrypto', G.crypto.subtle, null);
   promote('Performance', G.performance, G.EventTarget, ET);
-  slots(G.CryptoKey.prototype, 'type extractable algorithm usages');
+  slots(CryptoKey.prototype, 'type extractable algorithm usages');
   domIface('TextMetrics');
   fields(G.TextMetrics.prototype, 'width actualBoundingBoxLeft actualBoundingBoxRight fontBoundingBoxAscent fontBoundingBoxDescent actualBoundingBoxAscent actualBoundingBoxDescent emHeightAscent emHeightDescent hangingBaseline alphabeticBaseline ideographicBaseline');
   var FontFaceSet = domIface('FontFaceSet', G.EventTarget);
@@ -1097,3 +1097,11 @@
     var P = G[n] && G[n].prototype;
     if (P && !Object.prototype.hasOwnProperty.call(P, Symbol.toStringTag)) tag(P, n);
   });
+
+  // Fora de um contexto seguro estas APIs não existem.
+  if (!G.isSecureContext) {
+    delete G.Crypto.prototype.subtle;
+    delete G.Crypto.prototype.randomUUID;
+    delete G.SubtleCrypto;
+    delete G.CryptoKey;
+  }

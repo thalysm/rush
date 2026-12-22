@@ -1166,10 +1166,13 @@ impl Frames {
             ancestors,
             referrer: n.referrer.clone(),
         })));
-        h.commit(nav, url, res);
+        // A árvore vai antes do documento: os scripts dele já leem `parent`.
+        self.send_tree(root);
+        if let Some(h) = self.nodes.get_mut(&id).and_then(|n| n.host.as_mut()) {
+            h.commit(nav, url, res);
+        }
         self.send(root, parent, FrameIn::Opaque { node, opaque });
         self.place(id);
-        self.send_tree(root);
     }
 
     /// Dá ao processo do quadro o tamanho da caixa dele (sem superfície se

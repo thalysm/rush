@@ -192,6 +192,9 @@ struct ContextMenuState {
 /// dela.
 pub struct TabContent {
     host: Option<Host>,
+    /// Processo já criado para a navegação em curso (o número dela), que
+    /// deve ir para outro site.
+    next: Option<(u64, Host)>,
     /// O renderer está com a superfície (aba visível).
     shown: bool,
     /// Altura do documento (px CSS), do último quadro.
@@ -228,6 +231,7 @@ impl TabContent {
     fn fresh(last_active: u64, zoom: f32) -> TabContent {
         TabContent {
             host: None,
+            next: None,
             shown: false,
             page_h: 0.0,
             stats: PageStats::default(),
@@ -830,6 +834,7 @@ impl App {
     /// `post`: corpo de um formulário, com o endereço e a origem de quem o
     /// enviou.
     fn navigate_with(&mut self, id: TabId, url: String, push: bool, post: Option<Form>) {
+        crate::navlog::mark(|| format!("navegador: pedida {url}"));
         if self.is_active(id) {
             self.close_shot();
         }
@@ -857,6 +862,7 @@ impl App {
             .content
             .get_or_insert_with(|| TabContent::fresh(clock, zoom));
         c.discarded = false;
+        c.next = None;
         c.last_active = clock;
         c.favicon = None;
         c.article = false;
@@ -880,6 +886,7 @@ impl App {
         // Modo só HTTPS: busca a versão segura (o histórico fica com o
         // endereço final que chegar).
         let url = self.upgrade_url(url);
+        self.expect(id, seq, &url);
         let _ = std::thread::Builder::new()
             .name("rush-nav".into())
             .spawn(move || {
@@ -901,6 +908,32 @@ impl App {
         self.redraw();
     }
 
+    /// Avisa o processo que vai mostrar `url` que o documento está a
+    /// caminho. Para outro site é um processo novo, que já nasce agora.
+    fn expect(&mut self, id: TabId, seq: u64, url: &str) {
+        if !url.starts_with("http") {
+            return;
+        }
+        let site = host::site_of(url);
+        let msg = ToRenderer::Expect {
+            nav: seq,
+            url: url.to_string(),
+        };
+        let content = self.tabs.get(id).and_then(|t| t.content.as_ref());
+        let Some(h) = content.and_then(|c| c.host.as_ref()) else {
+            return;
+        };
+        if h.alive() && (h.site.is_empty() || h.site == site) {
+            h.send(&msg);
+            return;
+        }
+        let Ok(h) = self.spawn_host() else { return };
+        h.send(&msg);
+        if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
+            c.next = Some((seq, h));
+        }
+    }
+
     /// O documento chegou: escolhe o processo (mesmo site reaproveita) e
     /// entrega (ou inicia download se for `Content-Disposition: attachment`).
     fn on_fetched(
@@ -910,6 +943,7 @@ impl App {
         url: String,
         result: Result<host::NavFetch, String>,
     ) {
+        crate::navlog::mark(|| format!("navegador: documento chegou {url}"));
         let mut headers = Vec::new();
         let result = match result {
             Ok(nav) => {
@@ -918,6 +952,9 @@ impl App {
                     if let Some(tab) = self.tabs.get_mut(id) {
                         if tab.nav_seq == seq {
                             tab.loading = false;
+                            if let Some(c) = tab.content.as_mut() {
+                                c.next = None;
+                            }
                             if tab.history.can_back() {
                                 tab.history.back();
                             }
@@ -963,7 +1000,12 @@ impl App {
         if swap {
             self.devtools_before_swap(id);
         }
-        let fresh = swap.then(|| self.spawn_host());
+        let next = self
+            .tabs
+            .get_mut(id)
+            .and_then(|t| t.content.as_mut()?.next.take())
+            .filter(|(nav, h)| *nav == seq && h.alive());
+        let fresh = swap.then(|| next.map_or_else(|| self.spawn_host(), |(_, h)| Ok(h)));
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
         };
@@ -1228,6 +1270,9 @@ impl App {
         }
         tab.nav_seq += 1;
         tab.loading = false;
+        if let Some(c) = tab.content.as_mut() {
+            c.next = None;
+        }
         if let Some(h) = tab.content.as_ref().and_then(|c| c.host.as_ref()) {
             h.send(&ToRenderer::Stop);
         }
@@ -1398,6 +1443,7 @@ impl App {
                     }
                 }
                 if first {
+                    crate::navlog::mark(|| "navegador: primeiro quadro do processo novo".into());
                     self.full = true;
                 }
                 self.request_frame();
@@ -1405,6 +1451,7 @@ impl App {
             }
             ToBrowser::Shot(ev) => self.on_shot_event(id, ev),
             ToBrowser::Committed { nav, url, title } => {
+                crate::navlog::mark(|| format!("navegador: trocada {url}"));
                 // Outro documento na aba: a pré-visualização perde o sentido.
                 if self.print.as_ref().is_some_and(|p| p.src == id) {
                     self.close_print();
@@ -1584,10 +1631,18 @@ impl App {
                 height,
                 rgba,
             } => {
-                if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
-                    let img = Image::from_rgba8(width, height, &rgba).downscale(16, 16);
-                    c.favicon = Some(img);
-                    self.redraw();
+                let side = (16.0 * self.scale).round().max(16.0) as u32;
+                if let Some(t) = self.tabs.get_mut(id) {
+                    let img = Image::from_rgba8(width, height, &rgba);
+                    let web = t.url().starts_with("http");
+                    let host = display_host(t.url()).to_string();
+                    if let Some(c) = t.content.as_mut() {
+                        if web {
+                            crate::favicons::put(&host, &img);
+                        }
+                        c.favicon = Some(img.downscale(side, side));
+                        self.redraw();
+                    }
                 }
             }
             ToBrowser::SavePdf { filename, data } => self.save_open_pdf(id, &filename, data),
@@ -2192,6 +2247,14 @@ impl App {
             let mods = s.page_mods();
             s.page_mouse_down = true;
             s.note_activation();
+            // Entre apertar e soltar o botão num link passam uns 100 ms: a
+            // conexão com o outro site já pode ir sendo aberta.
+            if let Some(link) = s.hover_link.clone().filter(|l| l.starts_with("https://")) {
+                let loader = s.loader.clone();
+                let _ = std::thread::Builder::new()
+                    .name("rush-preconnect".into())
+                    .spawn(move || loader.net.preconnect(&link));
+            }
             s.send_input(
                 InputEvent::MouseDown {
                     x: (x - card.x) / zoom,
@@ -2811,6 +2874,15 @@ impl App {
                     backdrop.at(x, y, fw as u32).unwrap_or(fallback)
                 });
             }
+            p.c.set_clip(clip);
+        }
+
+        // Com a barra recolhida, o endereço (e a barra de progresso dele)
+        // não aparece: o andamento vai no topo da página.
+        if full && self.compact && tab.is_some_and(|t| t.loading) {
+            p.c.set_clip(phys.intersect(&clip));
+            let phase = (icons::clock(Instant::now()) * 0.85).fract();
+            ui::draw_page_progress(p, card, phase, self.cfg.theme.accent);
             p.c.set_clip(clip);
         }
 
@@ -3945,6 +4017,7 @@ mod tests {
             t.content = Some(TabContent {
                 article: false,
                 host: None,
+                next: None,
                 shown: false,
                 page_h: 1200.0,
                 stats: PageStats::default(),

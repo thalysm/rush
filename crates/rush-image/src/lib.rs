@@ -3,12 +3,16 @@
 //! Fica na borda, como `rush-net` e `rush-text` (ver docs/adr/0002 e 0004):
 //! o núcleo só conhece [`rush_gfx::Image`].
 
+mod anim;
+
 use std::io::Cursor;
+use std::sync::Arc;
 
 use image::{imageops::FilterType, ImageReader, Limits, RgbaImage};
 use rush_gfx::Image;
 
-/// Decodificador de PNG, JPEG, GIF (primeiro quadro) e WebP.
+/// Decodificador de PNG, JPEG, GIF, WebP, BMP e ICO. As animações (GIF, WebP e
+/// APNG) saem quadro a quadro por [`rush_engine::ImageDecoder::animation`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Decoder;
 
@@ -89,6 +93,14 @@ impl rush_engine::ImageDecoder for Decoder {
 
     fn decode_scaled(&self, bytes: &[u8], max_w: u32, max_h: u32) -> Option<Image> {
         Decoder::decode_scaled(self, bytes, max_w, max_h)
+    }
+
+    fn is_animated(&self, bytes: &[u8]) -> bool {
+        anim::is_animated(bytes)
+    }
+
+    fn animation(&self, bytes: Arc<[u8]>) -> Option<Box<dyn rush_engine::Animation>> {
+        anim::open(bytes)
     }
 
     fn dimensions(&self, bytes: &[u8]) -> Option<(u32, u32)> {

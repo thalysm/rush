@@ -1,7 +1,7 @@
 //! Cache de bytecode em disco (estilo V8 Code Cache).
 //!
 //! Serializa `Code` (e todas as suas funções internas compiladas) num formato
-//! binário compacto `RUSHBC02`, indexado por um hash de 128 bits do código-fonte.
+//! binário compacto `RUSHBC03`, indexado por um hash de 128 bits do código-fonte.
 //! Em carregamentos seguintes (incluindo `prelude.js`, `extras.js`, `streams.js`
 //! e scripts de sites), o bytecode volta direto do disco sem lexer, parser nem
 //! compilador.
@@ -11,12 +11,14 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::ast::FnFlags;
-use crate::bytecode::{Code, FuncInfo, GlobalDecls, Op, PropSite, RegExpLit, ScriptInfo, WithRef};
+use crate::bytecode::{
+    Code, FuncInfo, GlobalDecls, Op, PropSite, Ready, RegExpLit, ScriptInfo, WithRef,
+};
 use crate::heap::Heap;
 use crate::string::JsString;
 use crate::value::{Key, StrRef};
 
-const MAGIC: &[u8; 8] = b"RUSHBC02";
+const MAGIC: &[u8; 8] = b"RUSHBC03";
 const MIN_CACHE_BYTES: usize = 16_384;
 const MAX_CACHED_FUNCS: usize = 8_192;
 
@@ -303,7 +305,12 @@ fn encode_code(w: &mut Writer, heap: &Heap, code: &Code) -> Option<()> {
         w.u32(fi.src_range.1);
         let c = fi.code.borrow();
         let sub = c.as_ref()?;
+        // O tamanho antes: dá para pular e ler só quando for chamada.
+        let at = w.buf.len();
+        w.u32(0);
         encode_code(w, heap, sub)?;
+        let len = (w.buf.len() - at - 4) as u32;
+        w.buf[at..at + 4].copy_from_slice(&len.to_le_bytes());
     }
     Some(())
 }
@@ -431,14 +438,51 @@ pub(crate) fn decode_blob(
     script: Rc<ScriptInfo>,
 ) -> Option<Rc<Code>> {
     let mut r = Reader::new(bytes)?;
-    let code = decode_code(&mut r, heap, script)?;
+    let code = decode_code(&mut r, heap, script, None)?;
     if r.pos != bytes.len() {
         return None;
     }
     Some(code)
 }
 
-fn decode_code(r: &mut Reader<'_>, heap: &mut Heap, script: Rc<ScriptInfo>) -> Option<Rc<Code>> {
+/// Compila `src` por inteiro num bytecode para embutir no executável
+/// ([`crate::Runtime::eval_ready`]).
+pub(crate) fn blob_of(heap: &mut Heap, code: &Code) -> Option<Vec<u8>> {
+    let mut count = 0usize;
+    if !can_cache_and_compile(heap, code, &mut count) {
+        return None;
+    }
+    encode_blob(heap, code)
+}
+
+/// Lê um bytecode embutido: as funções de dentro ficam para quando forem
+/// chamadas.
+pub(crate) fn decode_ready(
+    bytes: &'static [u8],
+    heap: &mut Heap,
+    script: Rc<ScriptInfo>,
+) -> Option<Rc<Code>> {
+    let mut r = Reader::new(bytes)?;
+    decode_code(&mut r, heap, script, Some(bytes))
+}
+
+/// O código de uma função que [`decode_ready`] deixou para depois.
+pub(crate) fn decode_at(f: Ready, heap: &mut Heap, script: Rc<ScriptInfo>) -> Option<Rc<Code>> {
+    let mut r = Reader {
+        b: f.bytes,
+        pos: f.at,
+    };
+    decode_code(&mut r, heap, script, Some(f.bytes))
+}
+
+/// `later`: o bytecode vive para sempre, e as funções internas são lidas só
+/// na primeira chamada.
+fn decode_code(
+    r: &mut Reader<'_>,
+    heap: &mut Heap,
+    script: Rc<ScriptInfo>,
+    later: Option<&'static [u8]>,
+) -> Option<Rc<Code>> {
     let n_ops = r.u32()? as usize;
     let mut ops = Vec::with_capacity(n_ops);
     for _ in 0..n_ops {
@@ -549,7 +593,15 @@ fn decode_code(r: &mut Reader<'_>, heap: &mut Heap, script: Rc<ScriptInfo>) -> O
         let length = r.u32()?;
         let s0 = r.u32()?;
         let s1 = r.u32()?;
-        let sub = decode_code(r, heap, script.clone())?;
+        let len = r.u32()? as usize;
+        let ready = later.map(|bytes| Ready { bytes, at: r.pos });
+        let sub = match ready {
+            Some(_) => {
+                r.pos = r.pos.checked_add(len)?;
+                None
+            }
+            None => Some(decode_code(r, heap, script.clone(), None)?),
+        };
         funcs.push(Rc::new(FuncInfo {
             ast: RefCell::new(None),
             flags,
@@ -557,7 +609,8 @@ fn decode_code(r: &mut Reader<'_>, heap: &mut Heap, script: Rc<ScriptInfo>) -> O
             scope: None,
             name: fname,
             name_str: Cell::new(None),
-            code: RefCell::new(Some(sub)),
+            code: RefCell::new(sub),
+            ready: Cell::new(ready),
             length,
             src_range: (s0, s1),
         }));
@@ -1132,6 +1185,7 @@ fn decode_op(r: &mut Reader<'_>) -> Option<Op> {
 mod tests {
     use super::*;
     use crate::vm::Runtime;
+    use crate::Value;
 
     #[test]
     fn bytecode_cache_roundtrip_runs_identically() {
@@ -1150,5 +1204,43 @@ mod tests {
         let decoded = decode_blob(&blob, &mut rt2.heap, script).expect("decode");
         let val = rt2.run_code(decoded).unwrap();
         assert_eq!(val.as_number(), Some(55.0));
+    }
+
+    #[test]
+    fn embedded_bytecode_reads_functions_when_called() {
+        const SRC: &str = "(function outer(k) {\n\
+              const re = /a+/g;\n\
+              class P { #v = k; get v() { return this.#v; } static of(x) { return new P(x); } }\n\
+              function* gen() { yield 1; yield* [2, 3]; }\n\
+              const deep = () => () => [...gen()].reduce((a, b) => a + b, new P().v);\n\
+              function unused() { return `não ${k}`; }\n\
+              return [deep()(), 'baab'.replace(re, 'x'), unused.toString().length,\n\
+                      `é ${k}`, unused.name, outer.length].join('|');\n\
+            })(10)";
+        let blob = Runtime::new()
+            .compile_ready(SRC, "rush:teste.js")
+            .ok()
+            .flatten()
+            .expect("compila");
+        let blob: &'static [u8] = Box::leak(blob.into_boxed_slice());
+        let show = |v: Result<Value, crate::JsError>, rt: &mut Runtime| {
+            let v = v.unwrap_or_else(|e| panic!("{e}"));
+            rt.display(v)
+        };
+        let mut a = Runtime::new();
+        let want = a.eval_script(SRC, "rush:teste.js");
+        let want = show(want, &mut a);
+        let mut b = Runtime::new();
+        // Duas vezes: nada do bytecode fica preso ao primeiro uso.
+        for _ in 0..2 {
+            let got = b.eval_ready(SRC, "rush:teste.js", blob);
+            assert_eq!(show(got, &mut b), want);
+            b.gc();
+        }
+        assert!(want.starts_with("16|bxb|"), "{want}");
+        // Bytecode de outra versão: cai no texto.
+        let mut c = Runtime::new();
+        let got = c.eval_ready(SRC, "rush:teste.js", b"RUSHBC00");
+        assert_eq!(show(got, &mut c), want);
     }
 }

@@ -706,7 +706,7 @@ fn sticky_and_overflow_scroll_clamp_correctly() {
         &Fixed,
         &Images::new(),
         [0.0, 0.0],
-        &std::collections::HashMap::new(),
+        &rush_dom::NodeMap::default(),
     );
     assert_eq!(tree.sticky.len(), 1);
     let sb = &tree.sticky[0];
@@ -741,7 +741,7 @@ fn sticky_and_overflow_scroll_clamp_correctly() {
         .descendants(NodeId::ROOT)
         .find(|&n| sdoc.element(n).and_then(|e| e.attr("id")) == Some("sc"))
         .unwrap();
-    let mut bscroll = std::collections::HashMap::new();
+    let mut bscroll = rush_dom::NodeMap::default();
     bscroll.insert(sc_id, [0.0, 30.0]);
     let stree = crate::layout_with_scrolls(
         &sdoc,
@@ -900,7 +900,7 @@ fn object_shows_its_image_or_what_is_inside() {
             height: 20.0,
         },
     );
-    let none = std::collections::HashMap::new();
+    let none = rush_dom::NodeMap::default();
     let tree = crate::layout_with_frames(
         &doc,
         &styles,
@@ -987,7 +987,7 @@ fn video_frame_image_is_painted_under_controls() {
         &images,
         None,
         [0.0, 0.0],
-        &std::collections::HashMap::new(),
+        &rush_dom::NodeMap::default(),
     );
     assert!(
         tree.items
@@ -1135,7 +1135,7 @@ fn incremental_layout_cache_reuses_unchanged_subtrees() {
     };
     let styles = compute_styles(&doc, &[], &ctx);
     let images = Images::new();
-    let scrolls = HashMap::new();
+    let scrolls = rush_dom::NodeMap::default();
     let mut cache = LayoutCache::new();
 
     let t1 = layout_with_cache(
@@ -1997,10 +1997,7 @@ fn inline_controls_report_their_box() {
     let rects: Vec<Rect> = controls
         .iter()
         .map(|&n| {
-            let l = t
-                .links
-                .iter()
-                .find(|l| rush_style::anchor_node(&l.href) == Some(n));
+            let l = t.links.iter().find(|l| l.node == Some(n));
             l.expect("controle sem caixa").rect
         })
         .collect();
@@ -2206,7 +2203,7 @@ fn controls(html: &str) -> (Vec<Rect>, LayoutTree) {
     let t = layout(&doc, &st, 800.0, 600.0, &Arial);
     let rect = |n: &NodeId| {
         let mut l = t.links.iter();
-        let l = l.find(|l| rush_style::anchor_node(&l.href) == Some(*n));
+        let l = l.find(|l| l.node == Some(*n));
         l.expect("controle sem caixa").rect
     };
     (nodes.iter().map(rect).collect(), t)
@@ -2513,4 +2510,26 @@ fn copied_text_joins_lines_that_only_wrapped() {
         .collect();
     let got = crate::selection::selected_text(&runs, &all);
     assert_eq!(got, "aaaa bbbb cccc\n\ndd\n\nee ff\n\nx\ty");
+}
+
+#[test]
+fn list_numbers_follow_start_reversed_and_value() {
+    let markers = |html: &str| -> Vec<String> {
+        let t = lay(html, "", 300.0);
+        let dot = |i: &DisplayItem| match i {
+            DisplayItem::Text { text, .. } if text.ends_with('.') => Some(text.to_string()),
+            _ => None,
+        };
+        t.items.iter().filter_map(dot).collect()
+    };
+    assert_eq!(markers("<ol><li>a<li>b<li>c</ol>"), ["1.", "2.", "3."]);
+    assert_eq!(markers("<ol start=0><li>a<li>b</ol>"), ["0.", "1."]);
+    assert_eq!(
+        markers("<ol><li>a<li value=7>b<li>c</ol>"),
+        ["1.", "7.", "8."]
+    );
+    assert_eq!(
+        markers("<ol reversed><li>a<li>b<li>c</ol>"),
+        ["3.", "2.", "1."]
+    );
 }

@@ -7,8 +7,6 @@
 //! continuam aqui dentro (mesma origem, ver `prelude.js`), menos o `srcdoc`
 //! com `sandbox` sem `allow-same-origin`, que é de outra origem.
 
-use std::collections::HashMap;
-
 use rush_dom::{Document, NodeId};
 use rush_engine::Page;
 use rush_ipc::frames::{
@@ -64,7 +62,7 @@ struct Live {
 pub(crate) struct FrameState {
     /// `None`: quem embute não tem quadros vivos.
     me: Option<FrameSelf>,
-    live: HashMap<NodeId, Live>,
+    live: rush_dom::NodeMap<Live>,
     out: Vec<FrameOut>,
     next: u32,
     /// Falta passar a `Page::frames` quem entrou ou saiu.

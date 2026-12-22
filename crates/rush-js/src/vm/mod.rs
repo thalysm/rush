@@ -10,6 +10,7 @@
 mod call;
 pub(crate) mod coro;
 pub(crate) mod debug;
+mod fast;
 mod interp;
 pub(crate) mod jobs;
 pub(crate) mod module;
@@ -588,6 +589,40 @@ impl Runtime {
         let code = self
             .compile_script(src, filename)
             .map_err(|e| self.to_js_error(e))?;
+        let r = self.run_code(code);
+        let r = self.finish_outer(r);
+        r.map_err(|e| self.to_js_error(e))
+    }
+
+    /// O bytecode de `src`, com todas as funções, para embutir no executável
+    /// de quem usa o motor e rodar com [`Runtime::eval_ready`]. `None` se o
+    /// script usa algo que não se guarda (`eval` direto).
+    pub fn compile_ready(&mut self, src: &str, filename: &str) -> Result<Option<Vec<u8>>, JsError> {
+        let code = self
+            .compile_script(src, filename)
+            .map_err(|e| self.to_js_error(e))?;
+        Ok(crate::code_cache::blob_of(&mut self.heap, &code))
+    }
+
+    /// Como [`Runtime::eval_script`], com o bytecode já pronto: nada é
+    /// analisado, e cada função é lida na primeira chamada. `bytes` tem de
+    /// vir de [`Runtime::compile_ready`] com este mesmo `src` e esta mesma
+    /// versão do motor — nunca de fora do executável.
+    pub fn eval_ready(
+        &mut self,
+        src: &'static str,
+        filename: &str,
+        bytes: &'static [u8],
+    ) -> Result<Value, JsError> {
+        // O depurador precisa do código com os pontos de parada.
+        if self.debugger.is_some() {
+            return self.eval_script(src, filename);
+        }
+        let script = Rc::new(ScriptInfo::new(filename, src));
+        let Some(code) = crate::code_cache::decode_ready(bytes, &mut self.heap, script) else {
+            return self.eval_script(src, filename);
+        };
+        self.debug_register(&code.script);
         let r = self.run_code(code);
         let r = self.finish_outer(r);
         r.map_err(|e| self.to_js_error(e))

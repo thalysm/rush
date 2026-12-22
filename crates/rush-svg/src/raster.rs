@@ -19,11 +19,13 @@ pub(crate) enum Shader {
         stops: Vec<(f32, [f32; 4])>,
         spread: Spread,
     },
-    /// Ladrilho de um `<pattern>`, repetido nos dois eixos.
+    /// Ladrilho de um `<pattern>`, repetido nos dois eixos, ou os pixels de
+    /// uma `<image>` (`repeat` falso: a borda se estende).
     Tile {
         /// Dispositivo → pixels do ladrilho.
         inv: Mat,
         tile: Surface,
+        repeat: bool,
     },
 }
 
@@ -44,9 +46,9 @@ impl Shader {
     fn at(&self, x: f32, y: f32) -> [f32; 4] {
         let (inv, kind, stops, spread) = match self {
             Shader::Solid(c) => return *c,
-            Shader::Tile { inv, tile } => {
+            Shader::Tile { inv, tile, repeat } => {
                 let (x, y) = inv.apply(x, y);
-                return tile.wrapped(x, y);
+                return tile.sample(x, y, *repeat);
             }
             Shader::Gradient {
                 inv,
@@ -126,14 +128,19 @@ impl Surface {
         }
     }
 
-    /// Cor (não pré-multiplicada) em (x, y), com a superfície repetida e
-    /// interpolação entre os quatro pixels vizinhos.
-    fn wrapped(&self, x: f32, y: f32) -> [f32; 4] {
+    /// Cor (não pré-multiplicada) em (x, y), com a superfície repetida (ou a
+    /// borda estendida) e interpolação entre os quatro pixels vizinhos.
+    fn sample(&self, x: f32, y: f32, repeat: bool) -> [f32; 4] {
         let (x, y) = (x - 0.5, y - 0.5);
         let (fx, fy) = (x - x.floor(), y - y.floor());
         let at = |dx: f32, dy: f32| {
-            let i = (x.floor() + dx).rem_euclid(self.w as f32) as usize;
-            let j = (y.floor() + dy).rem_euclid(self.h as f32) as usize;
+            let (mut i, mut j) = (x.floor() + dx, y.floor() + dy);
+            if repeat {
+                i = i.rem_euclid(self.w as f32);
+                j = j.rem_euclid(self.h as f32);
+            }
+            // A conversão satura: negativo vira 0.
+            let (i, j) = (i as usize, j as usize);
             self.px[j.min(self.h - 1) * self.w + i.min(self.w - 1)]
         };
         let mut out = [0.0f32; 4];

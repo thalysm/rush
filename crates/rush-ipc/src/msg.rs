@@ -342,6 +342,12 @@ pub const MAX_READER: usize = 8 << 20;
 /// Navegador → renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToRenderer {
+    /// O documento da navegação `nav` foi pedido e deve chegar em seguida:
+    /// dá para ir preparando o ambiente dele.
+    Expect {
+        nav: u64,
+        url: String,
+    },
     /// Uma janela aberta por `window.open` desta página fechou.
     WindowClosed(u32),
     /// Primeira mensagem, resposta ao `Hello`.
@@ -1340,6 +1346,12 @@ impl ToRenderer {
                 e.bytes(rgba);
                 e.finish()
             }
+            ToRenderer::Expect { nav, url } => {
+                let mut e = Enc::new(83);
+                e.u64(*nav);
+                e.str(url);
+                e.finish()
+            }
             ToRenderer::HistoryGo(delta) => {
                 let mut e = Enc::new(25);
                 e.u32(*delta as u32);
@@ -1721,6 +1733,10 @@ impl ToRenderer {
                 }
                 ToRenderer::MediaFrame { id, w, h, rgba }
             }
+            83 => ToRenderer::Expect {
+                nav: d.u64()?,
+                url: d.str(MAX_URL)?,
+            },
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
             26 => ToRenderer::Cdm(crate::eme::get_reply(&mut d)?),
             100 => ToRenderer::Reader(d.str(MAX_READER)?),

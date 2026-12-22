@@ -107,6 +107,7 @@
         v.forEach(function (val) { st.push(enc(val)); });
         return { t: 'S', i: id, v: st };
       }
+      if (v instanceof CryptoKey) return { t: 'Ck', i: id, v: enc(packKey(v)) };
       if (wire && wire.has(v)) return { t: 'P', i: id, v: wire.get(v) };
       if (v instanceof DOMException) return { t: 'Dx', i: id, n: v.name, m: v.message };
       if (v instanceof ImageData) return { t: 'Id', i: id, w: v.width, h: v.height, v: N.b64enc(new Uint8Array(v.data.buffer, v.data.byteOffset, v.data.byteLength)) };
@@ -165,6 +166,7 @@
           o = new EC(x.m); if (EC === Error && x.n !== 'Error') o.name = x.n; if (x.s) o.stack = x.s;
           return (refs[x.i] = o);
         }
+        case 'Ck': return (refs[x.i] = unpackKey(dec(x.v)));
         case 'Bo': return (refs[x.i] = Object(x.v));
         case 'No': return (refs[x.i] = Object(dec(x.v)));
         case 'St': return (refs[x.i] = Object(x.v));

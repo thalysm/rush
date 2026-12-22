@@ -6,7 +6,7 @@
 //! zero (como um elemento ainda não diagramado), exceto o `<html>`, que
 //! mede a janela.
 
-use rush_dom::{NodeData, NodeId};
+use rush_dom::NodeId;
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
 
@@ -179,14 +179,31 @@ pub(crate) fn forget_layout(s: &mut State) {
     }
 }
 
+/// As imagens `keys` chegaram: só quem as usa é medido de novo.
+pub(crate) fn images_arrived(
+    s: &mut State,
+    doc: &rush_dom::Document,
+    keys: &std::collections::HashSet<String>,
+) {
+    if let Some(c) = s.sync_styles.as_mut() {
+        let users = rush_engine::image_users(doc, &c.styles, keys);
+        c.layout_cache.invalidate_nodes(doc, &users);
+        // Estilos atrasados podem não citar uma imagem que já é usada.
+        c.moved = true;
+    }
+}
+
 /// Estilos guardados entre layouts síncronos (ver [`sync_styles`]).
 pub(crate) struct SyncStyles {
     pub(crate) styles: rush_style::Styles,
-    memo: rush_style::StyleMemo,
+    pub(crate) memo: rush_style::StyleMemo,
     /// Documento e posição do diário dele quando os estilos foram feitos.
     doc: (u64, u64),
-    /// Janela, tema e geração das folhas.
-    key: (u32, u32, bool, u64),
+    /// Janela e tema.
+    key: (u32, u32, bool),
+    /// As folhas e a geração delas.
+    sheets: rush_style::SheetSet,
+    sheets_gen: u64,
     /// Elemento com o foco no último cálculo.
     focus: Option<NodeId>,
     /// Contêineres medidos, se as folhas têm `@container`.
@@ -210,6 +227,10 @@ fn forced_nodes(
 ) -> Option<Vec<NodeId>> {
     use rush_dom::Change;
     let n = doc.len();
+    let here = rush_style::Present::new(changes.iter().filter_map(|c| match c {
+        Change::Attr { detail, .. } => detail.as_deref(),
+        _ => None,
+    }));
     // `whole[i]`: a subárvore de `i` inteira já entrou (não percorre de novo).
     let mut whole = vec![false; n];
     let mut mark = vec![false; n];
@@ -272,28 +293,43 @@ fn forced_nodes(
             }
             Change::Attr { node, detail, .. } => {
                 let node = *node;
-                match inv.scope(detail.as_deref()) {
-                    rush_style::Scope::Node => {
-                        if let Some(m) = mark.get_mut(node.index()) {
+                let to = inv.targets(doc, &here, detail.as_deref());
+                // Só quem os seletores alcançam (os filhos herdam à parte).
+                let reached = |mark: &mut Vec<bool>, whole: &[bool], x: NodeId| {
+                    if x.index() >= n || covered(whole, x) {
+                        return;
+                    }
+                    for d in std::iter::once(x).chain(doc.descendants(x)) {
+                        if let Some(m) = mark.get_mut(d.index()).filter(|_| to.hit(doc, d)) {
                             *m = true;
                         }
                     }
-                    rush_style::Scope::Subtree => subtree(&mut whole, &mut mark, node),
+                };
+                if let Some(m) = mark.get_mut(node.index()) {
+                    *m = true;
+                }
+                match inv.scope(detail.as_deref()) {
+                    rush_style::Scope::Node => {}
+                    rush_style::Scope::Subtree => reached(&mut mark, &whole, node),
                     rush_style::Scope::Siblings => {
-                        subtree(&mut whole, &mut mark, node);
+                        reached(&mut mark, &whole, node);
                         let mut sib = doc.next_element_sibling(node);
                         while let Some(x) = sib {
-                            subtree(&mut whole, &mut mark, x);
+                            reached(&mut mark, &whole, x);
                             sib = doc.next_element_sibling(x);
                         }
                     }
                 }
             }
             Change::Subtree(node) => subtree(&mut whole, &mut mark, *node),
-            Change::Children(node) if inv.children_reach_subtrees() => {
-                subtree(&mut whole, &mut mark, *node)
-            }
             Change::Children(node) => {
+                if !covered(&whole, *node) {
+                    inv.children_reach(doc, *node, &mut |d| {
+                        if let Some(m) = mark.get_mut(d.index()) {
+                            *m = true;
+                        }
+                    });
+                }
                 for x in std::iter::once(*node).chain(doc.element_children(*node)) {
                     if let Some(m) = mark.get_mut(x.index()) {
                         *m = true;
@@ -363,12 +399,7 @@ fn why_full(why: impl FnOnce() -> String) {
 /// guarda as subárvores que não mudaram. Deixa os estilos em
 /// `s.sync_styles`.
 pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
-    let key = (
-        ctx.viewport_w.to_bits(),
-        ctx.viewport_h.to_bits(),
-        ctx.dark,
-        s.sheets_gen,
-    );
+    let key = (ctx.viewport_w.to_bits(), ctx.viewport_h.to_bits(), ctx.dark);
     let doc = &s.doc;
     let focus = rush_style::focused();
     let mut old_inv = None;
@@ -378,7 +409,8 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             && c.containers
                 .as_ref()
                 .map_or(true, |l| *l == rush_style::containers());
-        if same && c.doc.1 == doc.journal_pos() && c.focus == focus {
+        let same_sheets = c.sheets_gen == s.sheets_gen;
+        if same && same_sheets && c.doc.1 == doc.journal_pos() && c.focus == focus {
             s.sync_styles = Some(c);
             return;
         }
@@ -397,10 +429,43 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
                 }
                 f
             });
+        // As folhas mudaram: só quem as regras trocadas alcançam.
+        let forced = match forced {
+            Some(mut f) if !same_sheets => c.sheets.diff(doc, &s.sheets, ctx).map(|ch| {
+                c.sheets = rush_style::SheetSet::of(&s.sheets);
+                c.sheets_gen = s.sheets_gen;
+                f.extend(ch.forced);
+                if ch.removed {
+                    c.inv = rush_style::Invalidation::new(&s.sheets);
+                    c.inv.learn(doc);
+                } else if c.inv.extend(&ch.added) {
+                    c.inv.learn(doc);
+                }
+                f
+            }),
+            f => f,
+        };
         if let Some(forced) = forced {
             let changed =
                 rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced);
-            c.layout_cache.invalidate_nodes(doc, &forced);
+            // O layout só esquece o que mudou de estilo, de texto ou de
+            // filhos (não todo mundo que foi conferido).
+            for ch in doc.changes_since(c.doc.1).into_iter().flatten() {
+                use rush_dom::Change;
+                match ch {
+                    Change::Attr { node, .. } | Change::Subtree(node) => {
+                        c.layout_cache.invalidate_node(doc, *node);
+                    }
+                    Change::Children(node) => c.layout_cache.invalidate_children(doc, *node),
+                    Change::Full => c.layout_cache.clear(),
+                }
+            }
+            if c.focus != focus {
+                let known = |n: &NodeId| n.index() < doc.len();
+                for n in [c.focus, focus].into_iter().flatten().filter(known) {
+                    c.layout_cache.invalidate_node(doc, n);
+                }
+            }
             c.moved |= changed.iter().any(|(n, old)| {
                 let cur = c.styles.get(*n);
                 cur.map_or(true, |cur| rush_engine::live::moves_boxes(old, cur))
@@ -416,8 +481,10 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             why_full(|| format!("chave {:?} → {key:?}, ou documento/contêineres", c.key));
         } else if doc.changes_since(c.doc.1).is_none() {
             why_full(|| "diário do documento já descartado".into());
+        } else {
+            why_full(|| "folhas mexem com a cascata toda".into());
         }
-        if c.key.3 == key.3 {
+        if same_sheets {
             old_inv = Some(c.inv);
         }
     }
@@ -429,9 +496,39 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         memo,
         doc: (doc.serial(), doc.journal_pos()),
         key,
+        sheets: rush_style::SheetSet::of(&s.sheets),
+        sheets_gen: s.sheets_gen,
         focus,
         containers: rush_style::uses_containers(&s.sheets).then(rush_style::containers),
         inv,
+        layout_cache: rush_layout::LayoutCache::new(),
+        moved: true,
+    }));
+}
+
+/// Começa com os estilos que o motor já calculou para o documento, se são
+/// os desta janela e destas folhas.
+pub(crate) fn seed_styles(s: &mut State, seed: rush_engine::live::StyleSeed) {
+    let (w, h, dark) = seed.window;
+    if seed.doc.0 != s.doc.serial()
+        || (w, h) != s.viewport
+        || dark != s.dark
+        || !seed.sheets.same(&s.sheets)
+    {
+        return;
+    }
+    s.sync_styles = Some(Box::new(SyncStyles {
+        styles: seed.styles,
+        memo: seed.memo,
+        doc: seed.doc,
+        key: (w.to_bits(), h.to_bits(), dark),
+        sheets: seed.sheets,
+        sheets_gen: s.sheets_gen,
+        // Uma página recém-aberta não tem foco.
+        focus: None,
+        // Com contêineres, vale a medida do primeiro layout de verdade.
+        containers: rush_style::uses_containers(&s.sheets).then(Vec::new),
+        inv: seed.invalidation,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,
     }));
@@ -491,25 +588,8 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         spend(s, t0.elapsed().as_secs_f64() * 1000.0);
         return true;
     }
-    let elements: Vec<NodeId> = s
-        .doc
-        .deep_nodes()
-        .into_iter()
-        .filter(|&n| matches!(s.doc.data(n), NodeData::Element(_)))
-        .collect();
-    // As caixas saem como âncoras numa cópia: os estilos guardados ficam
-    // iguais aos da cascata, para o próximo recálculo parcial comparar.
     let mut styles = c.styles.clone();
-    for &n in &elements {
-        let visible = styles
-            .get(n)
-            .is_some_and(|st| st.display != rush_style::Display::None);
-        if visible {
-            if let Some(st) = styles.get_mut(n) {
-                st.anchor = true;
-            }
-        }
-    }
+    styles.all_boxes = true;
     let positions = box_positions(s);
     let mut tree = rush_layout::layout_with_cache(
         &s.doc,
@@ -523,10 +603,10 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         &positions,
         Some(&mut c.layout_cache),
     );
-    let mut boxes: std::collections::HashMap<NodeId, BoxRect> = Default::default();
+    let mut boxes: rush_dom::NodeMap<BoxRect> = Default::default();
     let any_fixed = |n: NodeId| is_fixed_in_doc(&s.doc, &styles, n);
     for l in std::mem::take(&mut tree.links) {
-        let Some(n) = rush_style::anchor_node(&l.href) else {
+        let Some(n) = l.node else {
             continue;
         };
         let mut r = l.rect;
@@ -686,7 +766,7 @@ fn client_rects(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 }
 
 /// Posições das caixas roladas, para um layout feito aqui.
-pub(crate) fn box_positions(s: &State) -> std::collections::HashMap<NodeId, [f32; 2]> {
+pub(crate) fn box_positions(s: &State) -> rush_dom::NodeMap<[f32; 2]> {
     s.box_scrolls
         .iter()
         .filter(|(_, b)| b.pos != [0.0; 2])

@@ -518,6 +518,7 @@ impl Runtime {
         self.function_object(
             ObjKind::Native(Box::new(Native {
                 f,
+                leaf: None,
                 ctor,
                 data,
                 realm: self.cur_realm,

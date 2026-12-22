@@ -5,7 +5,6 @@
 //! o cursor cai com o mouse e as setas, as caixas de um intervalo e o que o
 //! layout pinta. As mudanças na árvore ficam em `edit.js`.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -233,8 +232,8 @@ pub(crate) fn points(s: &State) -> Option<(Point, Point)> {
 }
 
 /// Os bytes que o intervalo pega de cada nó de texto (e os `<br>`).
-fn covered(doc: &Document, a: Point, b: Point) -> HashMap<NodeId, (u32, u32)> {
-    let mut out = HashMap::new();
+fn covered(doc: &Document, a: Point, b: Point) -> rush_dom::NodeMap<(u32, u32)> {
+    let mut out = rush_dom::NodeMap::default();
     let end = |n: NodeId| text(doc, n).map(|t| t.len() as u32);
     let mut add = |n: NodeId, from: u32, to: u32| {
         if from < to {
@@ -438,7 +437,7 @@ impl Stop {
 fn stops(s: &mut State, root: NodeId) -> Vec<Stop> {
     let map = text_map(s);
     let m = crate::geom::measurer(s);
-    let order: HashMap<NodeId, u32> = std::iter::once(root)
+    let order: rush_dom::NodeMap<u32> = std::iter::once(root)
         .chain(s.doc.descendants(root))
         .zip(0..)
         .collect();
@@ -566,7 +565,7 @@ fn stop_at(s: &State, list: &[Stop], root: NodeId, p: Point) -> usize {
             return i;
         }
     }
-    let order: HashMap<NodeId, u32> = std::iter::once(root)
+    let order: rush_dom::NodeMap<u32> = std::iter::once(root)
         .chain(s.doc.descendants(root))
         .zip(0..)
         .collect();

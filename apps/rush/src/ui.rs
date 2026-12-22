@@ -346,7 +346,25 @@ pub fn draw_loading_bar(p: &mut Painter, url: Rect, phase: f32, accent: Color) {
     }
 }
 
-/// "Favicon" provisório: inicial do domínio sobre uma cor derivada do nome.
+/// Linha de carregamento no topo da página, para quando a barra de endereço
+/// está recolhida.
+pub fn draw_page_progress(p: &mut Painter, card: Rect, phase: f32, accent: Color) {
+    let bar = card.w * 0.3;
+    let x = card.x + phase * (card.w + bar) - bar;
+    p.rrect(
+        Rect::new(card.x, card.y, card.w, 3.0),
+        0.0,
+        accent.fade(0.18),
+    );
+    let x0 = x.max(card.x);
+    let x1 = (x + bar).min(card.right());
+    if x1 > x0 {
+        p.rrect(Rect::new(x0, card.y, x1 - x0, 3.0), 1.5, accent);
+    }
+}
+
+/// Ícone do site; enquanto não se conhece, a inicial do domínio sobre uma cor
+/// derivada do nome.
 #[allow(dead_code)]
 pub fn site_badge(p: &mut Painter, x: f32, cy: f32, host: &str) {
     site_badge_alpha(p, x, cy, host, 1.0);
@@ -354,6 +372,9 @@ pub fn site_badge(p: &mut Painter, x: f32, cy: f32, host: &str) {
 
 /// [`site_badge`] com opacidade (abas surgindo e fechando).
 pub fn site_badge_alpha(p: &mut Painter, x: f32, cy: f32, host: &str, alpha: f32) {
+    if crate::favicons::paint(p, x, cy, host, alpha) {
+        return;
+    }
     const PALETTE: [u32; 6] = [0x8b7cf6, 0x5fa8f5, 0x48c3a4, 0xf0a35e, 0xe9739a, 0x9aa4b8];
     let h = host
         .bytes()

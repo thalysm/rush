@@ -925,6 +925,30 @@ pub struct LineMetrics {
     pub line_gap: f32,
 }
 
+/// Segmento do contorno de um glifo, em px, com o `y` para baixo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutlineSeg {
+    Move([f32; 2]),
+    Line([f32; 2]),
+    /// Controle e fim.
+    Quad([f32; 2], [f32; 2]),
+    Cubic([f32; 2], [f32; 2], [f32; 2]),
+    Close,
+}
+
+/// Contorno de um glifo de um texto moldado, com a origem na caneta.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphOutline {
+    /// Posição da caneta desde o início do texto.
+    pub x: f32,
+    pub y: f32,
+    /// Primeiro caractere do texto que ele representa.
+    pub char: u32,
+    /// Cor própria (camada de um emoji); `None`: a do texto.
+    pub color: Option<Color>,
+    pub segs: Vec<OutlineSeg>,
+}
+
 /// Porta usada pelo layout para medir texto (em px CSS).
 pub trait TextMeasurer {
     fn advance(&self, text: &str, font: &FontSpec) -> f32;
@@ -937,6 +961,11 @@ pub trait TextMeasurer {
     /// Altura das maiúsculas em px (unidade `cap`, `OS/2.sCapHeight`).
     fn cap_height(&self, font: &FontSpec) -> f32 {
         font.size * 0.7
+    }
+    /// Contornos dos glifos de `text` (texto dentro de SVG). Vazio: a fonte
+    /// não os tem ou o adaptador não os oferece.
+    fn outlines(&self, _text: &str, _font: &FontSpec) -> Vec<GlyphOutline> {
+        Vec::new()
     }
     /// Largura do "x" e a do maior desenho da fonte primária, em px: delas
     /// sai o tamanho dos campos de texto (`size`, `cols`).
@@ -961,6 +990,9 @@ impl<T: TextMeasurer + ?Sized> TextMeasurer for std::rc::Rc<T> {
     }
     fn char_widths(&self, font: &FontSpec) -> (f32, f32) {
         (**self).char_widths(font)
+    }
+    fn outlines(&self, text: &str, font: &FontSpec) -> Vec<GlyphOutline> {
+        (**self).outlines(text, font)
     }
 }
 
@@ -1056,6 +1088,22 @@ impl Image {
             })
             .collect();
         Image { width, height, px }
+    }
+
+    /// O inverso de [`Image::from_rgba8`].
+    pub fn to_rgba8(&self) -> Vec<u8> {
+        let un = |c: u32, a: u32| match a {
+            0 => 0,
+            _ => ((c * 255 + a / 2) / a).min(255) as u8,
+        };
+        self.px
+            .iter()
+            .flat_map(|&p| {
+                let a = p >> 24;
+                let c = |s: u32| un((p >> s) & 0xff, a);
+                [c(16), c(8), c(0), a as u8]
+            })
+            .collect()
     }
 
     pub fn bytes(&self) -> usize {

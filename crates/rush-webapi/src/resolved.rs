@@ -21,6 +21,8 @@ fn ua_sheet() -> &'static Stylesheet {
 }
 
 const UA: u32 = u32::MAX;
+/// Origem das folhas da árvore do elemento em [`winner`].
+const OWN: u8 = 64;
 
 /// Regras por propriedade declarada: ler uma propriedade só testa os
 /// seletores das regras que a declaram.
@@ -87,7 +89,7 @@ impl Target {
         }
         let id = s
             .doc
-            .parent(self.id)
+            .flat_parent(self.id)
             .filter(|p| matches!(s.doc.data(*p), NodeData::Element(_)))?;
         Some(Target { id, pseudo: None })
     }
@@ -124,6 +126,9 @@ fn hidden_ua_rule(tag: &str, name: &str) -> bool {
 
 /// Declaração que vence a cascata entre as de `names` (a propriedade e os
 /// atalhos que a contêm): nome, valor e se é da página.
+///
+/// As folhas do documento não alcançam o que está num shadow root; lá valem
+/// as dele ([`rush_style::shadow_rules`]).
 fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>, bool)> {
     ensure_index(s);
     let s = &*s;
@@ -153,6 +158,34 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
         .collect();
     seen.sort_unstable();
     seen.dedup();
+    if s.doc.in_shadow_tree(t.id) {
+        seen.retain(|at| at.0 == UA);
+    }
+    if let Some(cache) = s.sync_styles.as_deref() {
+        let ctx = rush_style::StyleContext {
+            viewport_w: env.width,
+            viewport_h: env.height,
+            dark: env.dark,
+        };
+        rush_style::shadow_rules(&s.doc, &ctx, &cache.memo, t.id, t.pseudo, &mut |r| {
+            let Some(di) = last(&r.rule.declarations) else {
+                return;
+            };
+            let d = &r.rule.declarations[di];
+            let layer = i64::from(r.layer);
+            // De fora para dentro; com `!important`, ao contrário.
+            let (origin, layer) = if d.important {
+                (OWN + r.depth, -layer)
+            } else {
+                (OWN - r.depth, layer)
+            };
+            let order = u64::from(r.order);
+            let rank = (d.important, origin, layer, r.specificity, order, di);
+            if best.as_ref().map_or(true, |b| b.0 < rank) {
+                best = Some((rank, d.name.to_string(), d.value.clone()));
+            }
+        });
+    }
     for at in seen {
         let Some(r) = rule_at(&s.sheets, at) else {
             continue;
@@ -161,7 +194,7 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
             continue;
         };
         let d = &r.declarations[di];
-        let origin = u8::from(at.0 != UA);
+        let origin = if at.0 == UA { 0 } else { OWN };
         if origin == 0 && hidden_ua_rule(&el.tag, names[0]) {
             continue;
         }
@@ -202,7 +235,7 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
             }
         }
     }
-    best.map(|(rank, n, v)| (n, v, rank.1 == 1))
+    best.map(|(rank, n, v)| (n, v, rank.1 > 0))
 }
 
 /// Valor (ainda em componentes) da propriedade personalizada `name`.

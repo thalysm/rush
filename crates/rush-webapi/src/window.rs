@@ -1365,7 +1365,10 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("setFullscreen", set_fullscreen_js, 1),
         ("getSelectionText", get_selection_text, 0),
         ("clearSelection", clear_selection, 0),
-    ] {
+    ]
+    .into_iter()
+    .chain(crate::crypto::NATIVES)
+    {
         rt.define_function(n, name, f, len);
     }
     crate::net::install(rt, n);

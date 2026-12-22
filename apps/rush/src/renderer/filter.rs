@@ -141,7 +141,7 @@ impl Cosmetics {
         };
         let rules = parse(css).rules;
         let any = !rules.is_empty();
-        s.rules.extend(rules);
+        std::sync::Arc::make_mut(&mut s.rules).extend(rules.iter().cloned());
         any
     }
 }

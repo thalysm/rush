@@ -6,7 +6,7 @@
 //! o CSSOM (`insertRule`, `disabled`, `adoptedStyleSheets`) e o truque
 //! `media=print` + `onload="this.media='all'"`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rush_css::{FontSrc, Stylesheet, Value as Css};
@@ -58,16 +58,19 @@ pub(crate) enum SheetKey {
 pub(crate) struct Cssom {
     /// Regras (texto) das folhas que o JS leu ou mudou. Vale no lugar do
     /// texto do `<style>` ou do arquivo do `<link>` se `edited`.
-    pub rules: HashMap<NodeId, Vec<Rc<str>>>,
-    pub edited: HashSet<NodeId>,
-    pub disabled: HashSet<NodeId>,
+    pub rules: rush_dom::NodeMap<Vec<Rc<str>>>,
+    pub edited: rush_dom::NodeSet,
+    pub disabled: rush_dom::NodeSet,
     /// `adoptedStyleSheets` por documento/shadow root: os `<style>`
     /// (destacados) que representam cada folha construída.
-    pub adopted: HashMap<NodeId, Vec<NodeId>>,
+    pub adopted: rush_dom::NodeMap<Vec<NodeId>>,
     /// Elementos que fazem o papel de `rule.style` (ver `cssom.js`).
-    pub rule_nodes: HashSet<NodeId>,
+    pub rule_nodes: rush_dom::NodeSet,
     /// Quantas vezes o texto de cada `<style>` mudou.
-    pub revs: HashMap<NodeId, u32>,
+    pub revs: rush_dom::NodeMap<u32>,
+    /// `<link>` e `<style>` de shadow roots a conferir em [`rebuild`]: o que
+    /// trazem de arquivos (ver [`sync_linked`]).
+    pub check: Vec<NodeId>,
 }
 
 impl Cssom {
@@ -103,8 +106,8 @@ pub(crate) fn init(s: &mut State, base_count: usize) {
         }
     };
     let mut links = Vec::new();
-    let mut base = HashMap::new();
-    let mut print = HashMap::new();
+    let mut base = rush_dom::NodeMap::default();
+    let mut print = rush_dom::NodeMap::default();
     for n in s.doc.descendants(NodeId::ROOT) {
         let Some(e) = s.doc.element(n) else { continue };
         let for_print = print_only(e.attr("media")).is_some();
@@ -139,6 +142,124 @@ pub(crate) fn init(s: &mut State, base_count: usize) {
     s.initial_links = links;
 }
 
+/// Folhas dos shadow roots que vieram no HTML (`shadowrootmode`): o motor já
+/// carregou os arquivos delas.
+pub(crate) fn init_shadows(rt: &mut Runtime) {
+    let links: Vec<NodeId> = with(|s| {
+        if !s.doc.has_shadows() {
+            return Vec::new();
+        }
+        let nodes = s.doc.deep_nodes();
+        let links: Vec<NodeId> = nodes
+            .into_iter()
+            .filter(|&n| s.doc.is_tag(n, "link") && s.doc.in_shadow_tree(n))
+            .collect();
+        for &n in &links {
+            let plain = s.doc.element(n).is_some_and(|e| e.attr("media").is_none());
+            if let (true, Some(t), Some(u)) = (plain, s.doc.linked_css(n).cloned(), href(s, n)) {
+                s.sheet_cache.entry(url_key(&u)).or_insert(t.css);
+            }
+        }
+        links
+    });
+    for n in links {
+        on_link_connected(rt, n);
+    }
+}
+
+/// Endereço de um `<link>`.
+fn href(s: &State, id: NodeId) -> Option<String> {
+    let h = s.doc.element(id)?.attr("href")?.trim();
+    (!h.is_empty())
+        .then(|| crate::url::resolve(&s.base_url(), h))
+        .flatten()
+}
+
+fn url_key(url: &str) -> String {
+    format!("url:{url}")
+}
+
+/// Pede a folha `url` para `id`, se ninguém a pediu ainda.
+fn request_sheet(s: &mut State, id: NodeId, url: &str) {
+    let asked = s.pending_links.iter().any(|(_, u)| u == url);
+    if !s.pending_links.iter().any(|(n, u)| *n == id && u == url) {
+        s.pending_links.push((id, url.to_string()));
+    }
+    if !asked {
+        s.pending_sheets += 1;
+        s.request(url, Purpose::Sheet(url.to_string()));
+    }
+}
+
+/// O que o texto de um `<style>` importa, pronto para vir antes dele; pede
+/// o que ainda não chegou.
+fn imported(s: &mut State, id: NodeId, css: &str) -> String {
+    let mut out = String::new();
+    let list = rush_css::imports(css);
+    if list.is_empty() {
+        return out;
+    }
+    let base = s.base_url();
+    for i in list {
+        let Some(url) = crate::url::resolve(&base, &i.url) else {
+            continue;
+        };
+        let text = s.sheet_cache.get(&url_key(&url)).cloned();
+        if text.is_none() && !s.sheet_cache.contains_key(&format!("fail:{url}")) {
+            request_sheet(s, id, &url);
+        }
+        out.push_str(&i.wrap(text.as_deref().unwrap_or("")));
+    }
+    out
+}
+
+/// Entrega ao documento o que um `<link>` ou `<style>` de shadow root traz
+/// de arquivos (`Document::linked_css`).
+fn sync_linked(s: &mut State, id: NodeId) {
+    use rush_dom::LinkedCss;
+    let style = s.doc.is_tag(id, "style");
+    let media = s.doc.element(id).and_then(|e| e.attr("media"));
+    let media = media.map(str::to_string).filter(|m| !m.trim().is_empty());
+    let whole = |css: std::sync::Arc<str>| LinkedCss { css, whole: true };
+    let new: Option<LinkedCss> = if !s.doc.is_connected(id) || !s.doc.in_shadow_tree(id) {
+        None
+    } else if s.cssom.disabled.contains(&id) {
+        style.then(|| whole("".into()))
+    } else if s.cssom.edited.contains(&id) {
+        let css = rules_text(s, id);
+        let css = imported(s, id, &css) + &css;
+        Some(whole(rush_css::with_media(&css, media.as_deref()).into()))
+    } else if style {
+        let css = s.doc.text_content(id);
+        let t = imported(s, id, &css);
+        (!t.is_empty()).then(|| LinkedCss {
+            css: t.into(),
+            whole: false,
+        })
+    } else {
+        let e = s.doc.element(id);
+        let on = is_stylesheet_link(&s.doc, id) && e.is_some_and(|e| e.attr("disabled").is_none());
+        let url = href(s, id).filter(|_| on);
+        let text = url
+            .as_ref()
+            .and_then(|u| s.sheet_cache.get(&url_key(u)).cloned());
+        match (text, media) {
+            // O mesmo texto para todos os que usam a mídia.
+            (Some(t), Some(m)) => {
+                let key = format!("media:{m}:{}", url.unwrap_or_default());
+                let make = || rush_css::with_media(&t, Some(&m)).into();
+                let t = s.sheet_cache.entry(key).or_insert_with(make).clone();
+                Some(whole(t))
+            }
+            (t, _) => t.map(whole),
+        }
+    };
+    if s.doc.linked_css(id) != new.as_ref() {
+        s.doc.set_linked_css(id, new);
+        s.record_mutation(DomMutation::StyleSheets);
+    }
+}
+
 fn in_noscript(doc: &Document, n: NodeId) -> bool {
     let mut cur = doc.parent(n);
     while let Some(p) = cur {
@@ -157,8 +278,16 @@ pub(crate) fn text_changed(s: &mut State, style: NodeId) {
     s.cssom.rules.remove(&style);
     s.cssom.edited.remove(&style);
     *s.cssom.revs.entry(style).or_default() += 1;
+    style_connected(s, style);
     s.sheets_dirty = true;
     s.record_mutation(DomMutation::StyleSheets);
+}
+
+/// Um `<style>` entrou no documento ou mudou.
+pub(crate) fn style_connected(s: &mut State, id: NodeId) {
+    if s.doc.in_shadow_tree(id) {
+        s.cssom.check.push(id);
+    }
 }
 
 /// Um `<link>` entrou no documento ou mudou (`href`, `rel`, `media`).
@@ -167,16 +296,18 @@ pub(crate) fn on_link_connected(_rt: &mut Runtime, id: NodeId) {
         if !s.doc.is_connected(id) {
             return;
         }
+        if s.doc.in_shadow_tree(id) {
+            s.cssom.check.push(id);
+            s.sheets_dirty = true;
+        }
+        let Some(url) = href(s, id) else { return };
         let Some(e) = s.doc.element(id) else { return };
         let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
-        let href = e.attr("href").unwrap_or("").trim().to_string();
-        if href.is_empty() {
+        let rels: Vec<&str> = rel.split_ascii_whitespace().collect();
+        if rels.contains(&"icon") {
+            s.icon_changed = true;
             return;
         }
-        let Some(url) = crate::url::resolve(&s.base_url(), &href) else {
-            return;
-        };
-        let rels: Vec<&str> = rel.split_ascii_whitespace().collect();
         let as_ = e.attr("as").unwrap_or("").to_ascii_lowercase();
         if rels.contains(&"modulepreload") || (rels.contains(&"preload") && as_ == "script") {
             crate::scripts::prefetch(s, &url);
@@ -189,8 +320,7 @@ pub(crate) fn on_link_connected(_rt: &mut Runtime, id: NodeId) {
         if s.initial_links.iter().any(|(n, u)| *n == id && *u == url) {
             return;
         }
-        let key = format!("url:{url}");
-        if s.sheet_cache.contains_key(&key) {
+        if s.sheet_cache.contains_key(&url_key(&url)) {
             s.tasks.push_back(Task::Event {
                 target: Target::Node(id),
                 kind: "load",
@@ -198,46 +328,26 @@ pub(crate) fn on_link_connected(_rt: &mut Runtime, id: NodeId) {
             });
             return;
         }
-        if s.pending_links.iter().any(|(_, u)| *u == url) {
-            s.pending_links.push((id, url));
-            return;
-        }
-        s.pending_links.push((id, url.clone()));
-        s.pending_sheets += 1;
-        s.request(&url, Purpose::Sheet(id));
+        request_sheet(s, id, &url);
     });
 }
 
-/// Resposta de uma folha externa pedida por [`on_link_connected`].
+/// Resposta de uma folha pedida por [`request_sheet`] (com o que ela importa
+/// no lugar e as `url()` absolutas: ver `net.rs`).
 pub(crate) fn on_sheet_response(
     s: &mut State,
-    id: NodeId,
+    url: &str,
     result: Result<rush_engine::Resource, String>,
 ) {
     s.pending_sheets = s.pending_sheets.saturating_sub(1);
-    let Some(url) = s
-        .pending_links
-        .iter()
-        .find(|(n, _)| *n == id)
-        .map(|(_, u)| u.clone())
-    else {
-        return;
-    };
-    let waiting: Vec<NodeId> = s
-        .pending_links
-        .iter()
-        .filter(|(_, u)| *u == url)
-        .map(|(n, _)| *n)
-        .collect();
-    s.pending_links.retain(|(_, u)| *u != url);
+    let (waiting, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut s.pending_links)
+        .into_iter()
+        .partition(|(_, u)| u == url);
+    s.pending_links = rest;
     let ok = match result {
         Ok(res) if (200..300).contains(&res.status) => {
             let css = rush_engine::decode_text(&res.body, &res.content_type);
-            let mut sheet = rush_css::parse_stylesheet(&css);
-            sheet.href = Some(res.url.as_str().into());
-            let loader = s.loader.clone();
-            absolutize_urls(&mut sheet, &res.url, loader.as_ref());
-            s.sheet_cache.insert(format!("url:{url}"), Rc::new(sheet));
+            s.sheet_cache.insert(url_key(url), css.into());
             s.sheets_dirty = true;
             true
         }
@@ -250,7 +360,13 @@ pub(crate) fn on_sheet_response(
             false
         }
     };
-    for n in waiting {
+    if !ok {
+        s.sheet_cache.insert(format!("fail:{url}"), "".into());
+    }
+    for (n, _) in waiting {
+        // O documento pode estar com o motor agora: quem não é de shadow root
+        // sai em `sync_linked`.
+        s.cssom.check.push(n);
         s.tasks.push_back(Task::Event {
             target: Target::Node(n),
             kind: if ok { "load" } else { "error" },
@@ -269,6 +385,12 @@ pub(crate) fn ensure(s: &mut State) {
 fn rebuild(s: &mut State) {
     s.sheets_dirty = false;
     s.sheets_gen += 1;
+    let mut check = std::mem::take(&mut s.cssom.check);
+    check.sort_unstable();
+    check.dedup();
+    for n in check {
+        sync_linked(s, n);
+    }
     let mut want: Vec<SheetKey> = Vec::new();
     let base = s.base_url();
     let nodes: Vec<NodeId> = s
@@ -305,7 +427,14 @@ fn rebuild(s: &mut State) {
             }
         };
         if s.cssom.edited.contains(&n) {
-            want.push(key(SheetKey::Text(rules_text(s, n))));
+            let text = rules_text(s, n);
+            let first = imported(s, n, &text);
+            let text = if first.is_empty() {
+                text
+            } else {
+                (first + &text).into()
+            };
+            want.push(key(SheetKey::Text(text)));
             continue;
         }
         if only.is_some() {
@@ -327,11 +456,12 @@ fn rebuild(s: &mut State) {
             None => {
                 let text = s.doc.text_content(n);
                 if !text.trim().is_empty() {
+                    let text = imported(s, n, &text) + &text;
                     want.push(key(SheetKey::Text(text.into())));
                 }
             }
             Some(u) => {
-                if s.sheet_cache.contains_key(&format!("url:{u}")) {
+                if s.sheet_cache.contains_key(&url_key(&u)) {
                     want.push(key(SheetKey::Url(u.into())));
                 }
             }
@@ -381,12 +511,19 @@ fn rebuild(s: &mut State) {
 fn make_sheet(s: &State, k: &SheetKey, base: &str) -> Stylesheet {
     match k {
         SheetKey::Text(t) => {
-            let mut sh = rush_css::parse_stylesheet(t);
-            absolutize_urls(&mut sh, base, s.loader.as_ref());
-            sh
+            let key = rush_engine::sheets::base_key(t, base);
+            rush_engine::sheets::parsed(t, &format!("js {key}"), || {
+                let mut sh = rush_css::parse_stylesheet(t);
+                absolutize_urls(&mut sh, base, s.loader.as_ref());
+                sh
+            })
         }
-        SheetKey::Url(u) => match s.sheet_cache.get(&format!("url:{u}")) {
-            Some(sh) => (**sh).clone(),
+        SheetKey::Url(u) => match s.sheet_cache.get(&url_key(u)) {
+            Some(t) => rush_engine::sheets::parsed(t, &format!("import {u}"), || {
+                let mut sh = rush_css::parse_stylesheet(t);
+                sh.href = Some((**u).into());
+                sh
+            }),
             None => Stylesheet::default(),
         },
         SheetKey::Only(m, k) => {
@@ -506,6 +643,8 @@ fn rules_changed(s: &mut State, id: NodeId) {
         .collect();
     if s.doc.in_shadow_tree(id) {
         roots.push(s.doc.root_of(id));
+        s.cssom.check.push(id);
+        s.sheets_dirty = true;
     }
     if connected || roots.contains(&NodeId::ROOT) {
         s.sheets_dirty = true;
@@ -518,17 +657,12 @@ fn rules_changed(s: &mut State, id: NodeId) {
     }
 }
 
-/// Entrega ao estilo as folhas de um shadow root que não estão no texto dos
-/// `<style>` dele (`Document::adopted_css`).
+/// Entrega ao estilo as folhas adotadas por um shadow root
+/// (`Document::adopted_css`).
 pub(crate) fn sync_shadow(s: &mut State, root: NodeId) {
     let mut css = String::new();
-    let edited: Vec<NodeId> = s
-        .doc
-        .descendants(root)
-        .filter(|n| s.cssom.edited.contains(n))
-        .collect();
     let adopted = s.cssom.adopted.get(&root).cloned().unwrap_or_default();
-    for n in edited.into_iter().chain(adopted) {
+    for n in adopted {
         if !s.cssom.disabled.contains(&n) {
             css.push_str(&rules_text(s, n));
             css.push('\n');
@@ -648,7 +782,7 @@ fn sheet_state(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         };
         let base = s.initial_links.iter().any(|(n, x)| *n == id && *x == u)
             && s.base_nodes.get(&id).map_or(true, |r| r.1 > r.0);
-        if !base && !s.sheet_cache.contains_key(&format!("url:{u}")) {
+        if !base && !s.sheet_cache.contains_key(&url_key(&u)) {
             return 0;
         }
         let same = rush_engine::same_origin(&u, &s.url.href());
@@ -750,7 +884,7 @@ pub(crate) fn absolutize_urls(sheet: &mut Stylesheet, base: &str, loader: &dyn R
             }
         }
     }
-    for rule in &mut sheet.rules {
+    for rule in std::sync::Arc::make_mut(&mut sheet.rules) {
         for d in &mut rule.declarations {
             if d.name.contains("background") || d.name.contains("image") || d.name.starts_with("--")
             {
