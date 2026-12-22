@@ -1005,9 +1005,6 @@ impl<'a> Parser<'a> {
                                 let c = Self::with_scope(ctx, &prelude);
                                 self.rules(sheet, &c, true);
                             }
-                            "document" | "-moz-document" => {
-                                self.rules(sheet, ctx, true);
-                            }
                             "page" => {
                                 let body = self.block();
                                 sheet.pages.push(page_rule(&prelude, body, ctx));
@@ -1793,6 +1790,15 @@ mod tests {
         );
         assert!(of(&b, 1, 2) > of(&b, 1, 0));
         assert_eq!(of(&b, 1, 3), UNLAYERED);
+    }
+
+    #[test]
+    fn other_engines_blocks_are_ignored() {
+        let s = parse_stylesheet(
+            "@-moz-document url-prefix() { a { top: 0 } } \
+             @supports (-webkit-touch-callout: none) { a { top: 0 } } b { top: 0 }",
+        );
+        assert_eq!(s.rules.len(), 1);
     }
 
     #[test]
