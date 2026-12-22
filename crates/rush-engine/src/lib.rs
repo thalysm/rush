@@ -33,7 +33,9 @@ pub use rush_layout::{
 
 use rush_css::{parse_stylesheet, FontSrc, MediaEnv, Stylesheet, Value};
 use rush_dom::{NodeData, NodeId};
-use rush_style::{compute_styles, BgImage, Display, StyleContext, Styles};
+use rush_style::{
+    compute_styles, BgImage, ComputedStyle, ContentItem, Display, StyleContext, Styles,
+};
 
 /// Resposta de uma busca de recurso.
 #[derive(Clone, Debug, Default)]
@@ -818,21 +820,7 @@ impl Page {
                     push(p);
                 }
             }
-            if let Some(layers) = &s.bg_layers {
-                for l in layers.iter() {
-                    if let BgImage::Url(u) = l {
-                        push(u);
-                    }
-                }
-            }
-            // `mask-image: url(...)` (ícones da Wikipédia, Codex, etc.).
-            if let Some(m) = &s.mask {
-                for l in m.images.iter().flatten() {
-                    if let BgImage::Url(u) = l {
-                        push(u);
-                    }
-                }
-            }
+            each_style_image(s, &mut |u, _| push(u));
         }
         out
     }
@@ -936,7 +924,11 @@ impl Page {
                 _ => None,
             }
         };
-        for n in self.doc.descendants(NodeId::ROOT) {
+        let shadow = self.doc.shadows().values().copied();
+        for n in std::iter::once(NodeId::ROOT)
+            .chain(shadow)
+            .flat_map(|r| self.doc.descendants(r))
+        {
             let Some(e) = self.doc.element(n) else {
                 continue;
             };
@@ -949,12 +941,13 @@ impl Page {
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
             let tw = len_px(s.width).or_else(|| attr_px(e, "width"));
             let th = len_px(s.height).or_else(|| attr_px(e, "height"));
-            let target_px = match (tw, th) {
+            let target = |tw: Option<u32>, th: Option<u32>| match (tw, th) {
                 (Some(w), Some(h)) => Some((w, h)),
                 (Some(w), None) => Some((w, MAX_IMAGE_SIDE)),
                 (None, Some(h)) => Some((MAX_IMAGE_SIDE, h)),
                 (None, None) => None,
             };
+            let target_px = target(tw, th);
             if &*e.tag == "img" {
                 if let Some(k) = img_key(e) {
                     want(k, target_px, lazy);
@@ -964,20 +957,13 @@ impl Page {
                     want(p, target_px, false);
                 }
             }
-            if let Some(layers) = &s.bg_layers {
-                for l in layers.iter() {
-                    if let BgImage::Url(u) = l {
-                        want(u, target_px, false);
-                    }
+            each_style_image(s, &mut |u, own| {
+                if std::ptr::eq(own, s) {
+                    want(u, target_px, false);
+                } else {
+                    want(u, target(len_px(own.width), len_px(own.height)), false);
                 }
-            }
-            if let Some(m) = &s.mask {
-                for l in m.images.iter().flatten() {
-                    if let BgImage::Url(u) = l {
-                        want(u, target_px, false);
-                    }
-                }
-            }
+            });
         }
         out
     }
@@ -1243,10 +1229,38 @@ pub(crate) fn picture_from_bytes_scaled(
     }
     Some(Picture {
         svg_meet: false,
+        ratio_only: false,
         image: Arc::new(img.downscale(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE)),
         width: w,
         height: h,
     })
+}
+
+/// Imagens que os estilos de um elemento usam (fundo, máscara, marcador de
+/// lista, `content`), inclusive as do `::before` e do `::after`, com o estilo
+/// de onde cada uma saiu.
+fn each_style_image(s: &ComputedStyle, f: &mut dyn FnMut(&str, &ComputedStyle)) {
+    let layers = s.bg_layers.iter().flat_map(|l| l.iter());
+    let masks = s.mask.iter().flat_map(|m| m.images.iter().flatten());
+    for l in layers.chain(masks) {
+        if let BgImage::Url(u) = l {
+            f(u, s);
+        }
+    }
+    if let Some(u) = s.inh.as_ref().and_then(|i| i.list_style_image.as_deref()) {
+        f(u, s);
+    }
+    let Some(p) = s.pseudo.as_deref() else {
+        return;
+    };
+    for p in [&p.before, &p.after].into_iter().flatten() {
+        for c in p.ext().content.as_deref().unwrap_or(&[]) {
+            if let ContentItem::Url(u) = c {
+                f(u, p);
+            }
+        }
+        each_style_image(p, f);
+    }
 }
 
 /// Rasteriza um documento SVG no dobro do tamanho intrínseco.
@@ -1307,6 +1321,7 @@ fn svg_picture(text: &str) -> Option<Picture> {
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
     Some(Picture {
         svg_meet: meet,
+        ratio_only: ratio.is_some() && num("width").is_none() && num("height").is_none(),
         image: Arc::new(img),
         width: w,
         height: h,
@@ -1399,7 +1414,10 @@ fn absolutize_urls(sheet: &mut Stylesheet, base: &str, loader: &dyn ResourceLoad
     }
     for rule in &mut sheet.rules {
         for d in &mut rule.declarations {
-            if d.name.contains("background") || d.name.contains("image") || d.name.starts_with("--")
+            if d.name.contains("background")
+                || d.name.contains("image")
+                || &*d.name == "content"
+                || d.name.starts_with("--")
             {
                 walk(&mut d.value, base, loader);
             }
@@ -1770,6 +1788,41 @@ mod tests {
         assert_eq!(reqs[1].desc.weight, (700, 700));
         assert!((reqs[2].desc.size_adjust - 1.1).abs() < 1e-6);
         assert_eq!(reqs[0].desc.family, rush_gfx::family::id("P"));
+    }
+
+    #[test]
+    fn svg_natural_size_comes_from_attributes_or_ratio() {
+        let size = |attrs: &str| {
+            let p = svg_picture(&format!("<svg viewBox='0 0 40 10' {attrs}></svg>")).unwrap();
+            (p.width, p.height, p.ratio_only)
+        };
+        assert_eq!(size(""), (40.0, 10.0, true));
+        assert_eq!(size("width='100%'"), (40.0, 10.0, true));
+        assert_eq!(size("width='20' height='30'"), (20.0, 30.0, false));
+        assert_eq!(size("width='20'"), (20.0, 5.0, false));
+        assert_eq!(size("height='5'"), (20.0, 5.0, false));
+    }
+
+    #[test]
+    fn image_requests_include_generated_content() {
+        let mut m = HashMap::new();
+        m.insert(
+            "http://t/index.html",
+            (
+                "text/html",
+                "<style>.a::before{content:url(a.svg)} .b::after{content:'';mask-image:url(b.svg)}\
+                 .c::before{content:'';background:url(c.png)} li{list-style-image:url(d.png)}\
+                 .e::before{background:url(e.png)}</style>\
+                 <i class=a></i><i class=b></i><i class=c></i><li>x</li><i class=e></i>",
+            ),
+        );
+        let loader = FakeLoader(m);
+        let page = load("http://t/index.html", &loader).unwrap();
+        let reqs = page.image_requests(&loader);
+        let mut keys: Vec<&str> = reqs.iter().map(|r| r.key.as_str()).collect();
+        keys.sort();
+        let want = ["a.svg", "b.svg", "c.png", "d.png"].map(|k| format!("http://t/{k}"));
+        assert_eq!(keys, want);
     }
 
     #[test]

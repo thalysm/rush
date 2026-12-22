@@ -893,6 +893,7 @@ fn video_frame_image_is_painted_under_controls() {
         format!("__video:{}", node.0).into_boxed_str(),
         Picture {
             svg_meet: false,
+            ratio_only: false,
             image: std::sync::Arc::new(rush_gfx::Image {
                 width: 4,
                 height: 2,
@@ -1567,5 +1568,124 @@ fn neutral_transform_and_will_change_contain_absolutes() {
         );
         let r = fill(&t, 0xff0000);
         assert_eq!((r.x, r.y), (70.0, 30.0), "{decl}");
+    }
+}
+
+#[test]
+fn generated_images_and_outer_counters() {
+    let doc = rush_html::parse("<section><h2>t</h2></section>");
+    let css =
+        "body{margin:0;counter-reset:s} section{counter-increment:s} h2{margin:0;font-size:10px}\
+         h2::before{content:counter(s) url(i.png) '-'}";
+    let ctx = StyleContext {
+        viewport_w: 300.0,
+        viewport_h: 300.0,
+        dark: false,
+    };
+    let st = compute_styles(&doc, &[parse_stylesheet(css)], &ctx);
+    let pic = Picture {
+        svg_meet: false,
+        ratio_only: false,
+        image: Arc::new(Image {
+            width: 1,
+            height: 1,
+            px: vec![0xff00_ff00],
+        }),
+        width: 12.0,
+        height: 8.0,
+    };
+    let images = Images::from([("i.png".into(), pic)]);
+    let t = layout_with(&doc, &st, 300.0, 300.0, &Fixed, &images);
+    let tx = texts(&t);
+    let all: Vec<&str> = tx.iter().map(|t| t.2.as_str()).collect();
+    assert_eq!(all, ["1", "-", "t"], "o contador já vale no `::before`");
+    let r = picture(&t).0;
+    assert_eq!((r.x, r.w, r.h), (8.0, 12.0, 8.0));
+    assert_eq!(tx[1].0, 20.0);
+}
+
+#[test]
+fn table_without_rows_wraps_its_content() {
+    // Figura encolhida em volta da imagem, com a legenda embaixo.
+    let t = lay(
+        "<figure><a><b></b></a><figcaption>aa bb</figcaption></figure>",
+        "body{margin:0} figure{display:table;margin:0 auto;background:#f00} \
+         figcaption{display:table-caption;caption-side:bottom;font-size:10px} \
+         b{display:inline-block;width:100px;height:20px;background:#00f}",
+        300.0,
+    );
+    let (red, blue) = (fill(&t, 0xff0000), fill(&t, 0x0000ff));
+    assert_eq!((red.x, red.w), (100.0, 100.0));
+    assert_eq!((blue.x, blue.w), (100.0, 100.0));
+    assert!(texts(&t)[0].1 >= blue.bottom(), "legenda embaixo");
+}
+
+#[test]
+fn ratio_only_image_as_background_fits_the_box() {
+    let draw = |ratio_only: bool, html: &str, css: &str| {
+        let doc = rush_html::parse(html);
+        let ctx = StyleContext {
+            viewport_w: 300.0,
+            viewport_h: 300.0,
+            dark: false,
+        };
+        let st = compute_styles(&doc, &[parse_stylesheet(css)], &ctx);
+        let pic = Picture {
+            svg_meet: true,
+            ratio_only,
+            image: Arc::new(Image {
+                width: 1,
+                height: 1,
+                px: vec![0xff00_ff00],
+            }),
+            width: 400.0,
+            height: 100.0,
+        };
+        let images = Images::from([("i.svg".into(), pic)]);
+        let r = picture(&layout_with(&doc, &st, 300.0, 300.0, &Fixed, &images)).0;
+        (r.w, r.h)
+    };
+    let css = |size: &str| {
+        format!(
+            "body{{margin:0}} div{{width:80px;height:40px;\
+             background:url(i.svg) no-repeat center{size}}}"
+        )
+    };
+    let bg = |only: bool, size: &str| draw(only, "<div></div>", &css(size));
+    assert_eq!(bg(true, ""), (80.0, 20.0), "auto vale contain");
+    assert_eq!(bg(true, "/auto auto"), (80.0, 20.0));
+    assert_eq!(bg(false, ""), (400.0, 100.0), "tamanho natural");
+    // Tamanho explícito: igual nos dois casos.
+    for (size, want) in [
+        ("/40px 30px", (40.0, 30.0)),
+        ("/40px auto", (40.0, 10.0)),
+        ("/cover", (160.0, 40.0)),
+        ("/contain", (80.0, 20.0)),
+    ] {
+        assert_eq!(bg(true, size), want, "{size}");
+        assert_eq!(bg(false, size), want, "{size}");
+    }
+    // `<img>` não muda.
+    let img = |only| draw(only, "<img src=i.svg>", "body{margin:0}");
+    assert_eq!(img(true), img(false));
+}
+
+#[test]
+fn absolute_child_of_flex_or_grid_follows_alignment() {
+    for css in [
+        "p{display:flex;align-items:center;justify-content:center}",
+        "p{display:flex;flex-direction:column;align-items:center;justify-content:center}",
+        "p{display:grid;place-items:center}",
+    ] {
+        let t = lay(
+            "<p><b></b></p>",
+            &format!(
+                "body{{margin:0}} p{{margin:0;width:100px;height:60px}} {css} \
+                 b{{position:absolute;width:20px;height:10px;background:#f00}}"
+            ),
+            300.0,
+        );
+        let r = fill(&t, 0xff0000);
+        assert_eq!((r.x, r.y), (40.0, 25.0), "{css}");
     }
 }

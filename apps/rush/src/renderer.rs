@@ -1469,6 +1469,7 @@ impl Renderer {
                     key,
                     rush_engine::Picture {
                         svg_meet: false,
+                        ratio_only: false,
                         image: img.clone(),
                         width: w as f32,
                         height: h as f32,

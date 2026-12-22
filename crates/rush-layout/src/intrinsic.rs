@@ -141,6 +141,11 @@ impl<'a> Lay<'a> {
 
     /// Filhos em fluxo normal: blocos e trechos inline.
     fn flow_widths(&self, node: NodeId) -> (f32, f32) {
+        self.kids_widths(node, &self.kids(node))
+    }
+
+    /// Como [`Self::flow_widths`], só com os filhos `kids`.
+    pub(crate) fn kids_widths(&self, node: NodeId, kids: &[NodeId]) -> (f32, f32) {
         let (mut min, mut max) = (0.0f32, 0.0f32);
         let mut run: Vec<NodeId> = Vec::new();
         // Flutuantes seguidos (e o que vem ao lado deles) somam.
@@ -148,7 +153,7 @@ impl<'a> Lay<'a> {
             min = min.max(w.0);
             max = max.max(w.1);
         };
-        for c in self.kids(node) {
+        for &c in kids {
             match self.classify(c) {
                 Kind::Skip | Kind::Abs => {}
                 Kind::Inline | Kind::Float => run.push(c),

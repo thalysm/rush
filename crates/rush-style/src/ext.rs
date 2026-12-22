@@ -381,6 +381,8 @@ pub struct Inh {
     pub border_spacing: [f32; 2],
     /// `border-collapse: collapse`.
     pub border_collapse: bool,
+    /// `caption-side: bottom`.
+    pub caption_bottom: bool,
     /// `tab-size` em caracteres (`None` = 8).
     pub tab_size: Option<f32>,
     /// `orphans` (`0` = o padrão, 2).
@@ -663,6 +665,7 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "user-select" | "-webkit-user-select" | "-moz-user-select" => inh!(user_select_none),
         "border-spacing" => inh!(border_spacing),
         "border-collapse" => inh!(border_collapse),
+        "caption-side" => inh!(caption_bottom),
         "tab-size" | "-moz-tab-size" => inh!(tab_size),
         "content" => ext!(content),
         "counter-reset" => ext!(counter_reset),
@@ -1395,6 +1398,17 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             };
             if v != s.inh().border_spacing {
                 s.inh_mut().border_spacing = v;
+            }
+            true
+        }
+        "caption-side" => {
+            let on = match kw.as_str() {
+                "top" | "block-start" => false,
+                "bottom" | "block-end" => true,
+                _ => return Some(false),
+            };
+            if on != s.inh().caption_bottom {
+                s.inh_mut().caption_bottom = on;
             }
             true
         }

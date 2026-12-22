@@ -1759,6 +1759,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             );
             if ok {
                 s.flow_root = kw == "flow-root";
+                s.table_caption = kw == "table-caption";
             }
             ok
         }

@@ -59,6 +59,9 @@ pub struct Picture {
     /// caixa de outra proporção, o desenho se encaixa centralizado (como
     /// `object-fit: contain`) em vez de esticar.
     pub svg_meet: bool,
+    /// SVG com proporção (`viewBox`) e sem medidas próprias: como fundo de
+    /// tamanho `auto`, ajusta-se à caixa como `contain`.
+    pub ratio_only: bool,
 }
 
 /// Imagens já baixadas, pela URL como aparece no `src` do documento ou, para
@@ -957,6 +960,9 @@ struct Pending {
     /// Posição estática (onde estaria no fluxo).
     x: f32,
     y: f32,
+    /// Fração da caixa que fica antes de (`x`, `y`): 0 no começo, 0,5
+    /// centralizada, 1 no fim (alinhamento do contêiner flex/grid).
+    align: [f32; 2],
     fixed: bool,
     /// Camada, chave e contexto de empilhamento em vigor onde o elemento
     /// aparece no documento.
@@ -1540,6 +1546,40 @@ fn tile_size(natural: Option<(f32, f32)>, r: Rect, size: BgSize) -> (f32, f32) {
             (None, Some(h)) => (r.w, h),
             (None, None) => (nw, nh),
         },
+    }
+}
+
+/// Posição estática de um absoluto filho de flex/grid: alinhado como se fosse
+/// o único item, em fração do espaço livre (x, y).
+fn static_align(s: &ComputedStyle, cs: &ComputedStyle) -> [f32; 2] {
+    let align = |a: Align| match a {
+        Align::Center => 0.5,
+        Align::End => 1.0,
+        _ => 0.0,
+    };
+    let cross = align(cs.align_self.unwrap_or(s.align_items));
+    if s.display.is_grid() {
+        return [align(cs.justify_self.unwrap_or(s.justify_items)), cross];
+    }
+    let main = match s.justify {
+        Justify::Center | Justify::SpaceAround | Justify::SpaceEvenly => 0.5,
+        Justify::End => 1.0,
+        _ => 0.0,
+    };
+    let main = if s.flex_reverse { 1.0 - main } else { main };
+    if s.flex_column {
+        [cross, main]
+    } else {
+        [main, cross]
+    }
+}
+
+/// `background-size` efetivo de uma imagem: sem medidas próprias, `auto` vale
+/// `contain`.
+fn image_size(pic: &Picture, size: BgSize) -> BgSize {
+    match size {
+        BgSize::Auto | BgSize::Explicit(Len::Auto, Len::Auto) if pic.ratio_only => BgSize::Contain,
+        s => s,
     }
 }
 
@@ -2342,6 +2382,19 @@ impl<'a> Lay<'a> {
         };
         let content_h = raw_ch + pt + pb;
         ch = hd.clamp(hd.def.unwrap_or(ch));
+        if s.display.is_flex() || s.display.is_grid() {
+            let from = content_mark.pend.min(self.pend.len());
+            for i in from..self.pend.len() {
+                let n = self.pend[i].node;
+                if let Some(cs) = self.style(n).filter(|_| self.doc.parent(n) == Some(node)) {
+                    let a = static_align(s, cs);
+                    let p = &mut self.pend[i];
+                    p.align = a;
+                    p.x = cx + a[0] * hz.w;
+                    p.y = cy + a[1] * ch;
+                }
+            }
+        }
         self.cb_h = parent_cb_h;
         // Células de tabela descem o conteúdo; botões o centralizam.
         let mut dy = force.dy;
@@ -2701,6 +2754,7 @@ impl<'a> Lay<'a> {
             let size = nth(&m.sizes, i, BgSize::Auto);
             let pos = nth(&m.positions, i, [BgPos::default(); 2]);
             let rep = nth(&m.repeats, i, [true, true]);
+            let mut size = size;
             let (image, natural) = match img {
                 BgImage::Gradient(g) => {
                     let (tw, th) = tile_size(None, rect, size);
@@ -2723,6 +2777,7 @@ impl<'a> Lay<'a> {
                         });
                         continue;
                     };
+                    size = image_size(pic, size);
                     (
                         MaskImage::Image(pic.image.clone()),
                         Some((pic.width, pic.height)),
@@ -2847,6 +2902,7 @@ impl<'a> Lay<'a> {
                 BgImage::Url(u) => {
                     if let Some(pic) = self.images.get(&**u) {
                         let nat = Some((pic.width, pic.height));
+                        let size = image_size(pic, size);
                         for dest in bg_tiles_in(nat, area, clip, size, pos, rep, BG_TILE_CAP, slack)
                         {
                             out.push((
@@ -3050,7 +3106,7 @@ impl<'a> Lay<'a> {
             }
             (Some(l), _) => cb.x + l + ml,
             (None, Some(r)) => cb.x + cb.w - r - mr - bw,
-            (None, None) => p.x + ml,
+            (None, None) => p.x + ml - p.align[0] * (ml + bw + mr),
         };
         let h_css = resolve_h(s.height, Some(cb.h)).map(to_bh);
         let force_h = match (h_css, t, b) {
@@ -3081,6 +3137,7 @@ impl<'a> Lay<'a> {
                 cb.y + t + ((cb.h - t - b - bh) / 2.0).max(0.0)
             }
             (None, Some(b)) => cb.y + cb.h - b - mb - bh,
+            (None, None) => y0 - p.align[1] * (mt + bh + mb),
             _ => y0,
         };
         self.shift(start, None, 0.0, y - y0);
@@ -3234,11 +3291,27 @@ impl<'a> Lay<'a> {
         w: f32,
         skip_top: bool,
     ) -> (f32, f32) {
+        let kids = self.kids(node);
+        self.flow_kids(node, &kids, s, x, y, w, skip_top)
+    }
+
+    /// Como [`Self::flow`], só com os filhos `kids`.
+    #[allow(clippy::too_many_arguments)]
+    fn flow_kids(
+        &mut self,
+        node: NodeId,
+        kids: &[NodeId],
+        s: &'a ComputedStyle,
+        x: f32,
+        y: f32,
+        w: f32,
+        skip_top: bool,
+    ) -> (f32, f32) {
         let mut cursor = y;
         let mut pending = 0.0f32;
         let mut first = skip_top;
         let mut run: Vec<NodeId> = Vec::new();
-        for child in self.kids(node) {
+        for &child in kids {
             match self.classify(child) {
                 Kind::Skip => {}
                 Kind::Abs if run.is_empty() => {

@@ -793,6 +793,7 @@ impl<'a> Lay<'a> {
             node,
             x,
             y,
+            align: [0.0; 2],
             fixed: s.position == Position::Fixed,
             layer: self.layer,
             key: self.key,

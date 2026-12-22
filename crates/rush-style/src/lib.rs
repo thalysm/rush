@@ -2081,6 +2081,7 @@ fn is_inherited(name: &str) -> bool {
             | "-webkit-user-select"
             | "border-spacing"
             | "border-collapse"
+            | "caption-side"
             | "tab-size"
     ) || name.starts_with("font-")
 }

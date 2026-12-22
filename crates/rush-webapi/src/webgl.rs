@@ -153,6 +153,7 @@ pub(crate) fn sync_to_page(s: &mut State, images: &mut rush_layout::Images) {
             format!("__canvas:{}", node.0).into(),
             rush_layout::Picture {
                 svg_meet: false,
+                ratio_only: false,
                 width: w as f32,
                 height: h as f32,
                 image: Arc::new(rush_gfx::Image {

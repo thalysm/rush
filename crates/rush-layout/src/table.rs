@@ -29,8 +29,13 @@ struct TableGrid {
     cols: usize,
     /// Larguras pedidas por `<col>`.
     col_w: Vec<Len>,
-    /// Legendas e outros filhos que não são linhas.
+    /// Legendas (e, se há linhas, outros elementos soltos).
     captions: Vec<NodeId>,
+    /// Conteúdo de uma tabela sem linhas (`figure { display: table }`): vale
+    /// por uma célula anônima só.
+    content: Vec<NodeId>,
+    /// Filhos fora do fluxo, quando há linhas.
+    abs: Vec<NodeId>,
 }
 
 /// Largura pedida, mínima e máxima de uma coluna.
@@ -51,6 +56,7 @@ impl<'a> Lay<'a> {
         let mut rows: Vec<(TRow, Vec<NodeId>)> = Vec::new();
         for c in self.kids(table) {
             let Some(s) = self.style(c).filter(|_| self.doc.element(c).is_some()) else {
+                g.content.push(c);
                 continue;
             };
             let tag = self.doc.tag(c).unwrap_or("");
@@ -59,10 +65,13 @@ impl<'a> Lay<'a> {
                 continue;
             }
             if s.is_out_of_flow() {
+                g.content.push(c);
+                g.abs.push(c);
                 continue;
             }
             match s.display {
                 Display::None => {}
+                _ if s.table_caption => g.captions.push(c),
                 Display::TableRow => parts[1].push(TRow {
                     node: Some(c),
                     group: None,
@@ -86,7 +95,7 @@ impl<'a> Lay<'a> {
                     }
                 }
                 Display::TableCell => loose.push(c),
-                _ => g.captions.push(c),
+                _ => g.content.push(c),
             }
         }
         for r in parts.into_iter().flatten() {
@@ -102,6 +111,14 @@ impl<'a> Lay<'a> {
             rows.push((r, loose));
         }
         let n_rows = rows.len();
+        if n_rows > 0 {
+            let extra = std::mem::take(&mut g.content)
+                .into_iter()
+                .filter(|c| self.doc.element(*c).is_some() && !g.abs.contains(c));
+            g.captions.extend(extra);
+        } else {
+            g.abs.clear();
+        }
         // Linhas ainda ocupadas por coluna (células de `rowspan`).
         let mut busy: Vec<usize> = Vec::new();
         for (i, (row, cells)) in rows.into_iter().enumerate() {
@@ -280,6 +297,9 @@ impl<'a> Lay<'a> {
                 max = max.max((c.max * 100.0 / p).min(1e5) + gaps);
             }
         }
+        if !g.content.is_empty() {
+            (min, max) = self.kids_widths(node, &g.content);
+        }
         for &c in &g.captions {
             let (a, _) = self.widths(c);
             min = min.max(a);
@@ -302,7 +322,8 @@ impl<'a> Lay<'a> {
         let gaps = table_gaps(g.cols, sp, outer);
         let avail = (w - gaps).max(0.0);
         if g.cols == 0 {
-            return (Vec::new(), if fill { w } else { 0.0 });
+            let (min, max) = self.table_widths(table, s);
+            return (Vec::new(), if fill { w } else { max.min(w) }.max(min));
         }
         if s.ext().table_layout_fixed && fill {
             let cols = self.fixed_columns(&g, avail);
@@ -372,11 +393,25 @@ impl<'a> Lay<'a> {
     ) -> f32 {
         let g = self.table_grid(node);
         let mut cy = y;
-        for &c in &g.captions {
+        let (below, above): (Vec<NodeId>, Vec<NodeId>) = g
+            .captions
+            .iter()
+            .partition(|&&c| self.style(c).is_some_and(|s| s.inh().caption_bottom));
+        for c in above {
             cy += self.block_with_margins(c, x, cy, w);
         }
         if g.rows.is_empty() {
+            let (h, pending) = self.flow_kids(node, &g.content, s, x, cy, w, false);
+            cy += h + pending;
+            for c in below {
+                cy += self.block_with_margins(c, x, cy, w);
+            }
             return cy - y;
+        }
+        for &c in &g.abs {
+            if let Some(cs) = self.style(c) {
+                self.defer(c, cs, x, y);
+            }
         }
         let (sp_x, sp_y, outer) = self.table_spacing(s, &g);
         let edge = |v: f32| if outer { v } else { 0.0 };
@@ -549,7 +584,11 @@ impl<'a> Lay<'a> {
         if let Some(m) = start.filter(|_| !under.is_empty()) {
             self.items.splice(m.items..m.items, under);
         }
-        ry - sp_y + edge(sp_y) - y
+        let mut cy = ry - sp_y + edge(sp_y);
+        for c in below {
+            cy += self.block_with_margins(c, x, cy, w);
+        }
+        cy - y
     }
 
     /// Caixa de uma linha ou grupo de linhas.

@@ -83,6 +83,14 @@ impl Gen<'_> {
         let shown = style.is_some_and(|s| s.display != Display::None);
         let shadow = if shown { self.doc.shadow_root(n) } else { None };
         let before_pos = self.out.first_child(n);
+        // Contadores e `::before` valem antes do conteúdo (`h2::before` usa o
+        // que a seção em volta incrementou).
+        if let Some(s) = style.filter(|_| shown && shadow.is_none()) {
+            self.counter_ops(s, self.doc.parent(n));
+            if let Some(b) = s.pseudo.as_ref().and_then(|p| p.before.as_ref()) {
+                self.generate(n, s, b, before_pos);
+            }
+        }
         if shadow.is_none() && shown || shadow.is_none() && style.is_none() {
             for c in &children {
                 self.walk(*c);
@@ -102,11 +110,12 @@ impl Gen<'_> {
             self.expand_shadow(n, &mut light);
         }
         if let Some(s) = style.filter(|_| shown) {
-            self.counter_ops(s, self.doc.parent(n));
-            if let Some(b) = s.pseudo.as_ref().and_then(|p| p.before.as_ref()) {
-                let first = before_pos.filter(|p| self.out.parent(*p) == Some(n));
-                let target = first.or_else(|| self.out.first_child(n));
-                self.generate(n, s, b, target);
+            if shadow.is_some() {
+                self.counter_ops(s, self.doc.parent(n));
+                if let Some(b) = s.pseudo.as_ref().and_then(|p| p.before.as_ref()) {
+                    let first = self.out.first_child(n);
+                    self.generate(n, s, b, first);
+                }
             }
             if let Some(a) = s.pseudo.as_ref().and_then(|p| p.after.as_ref()) {
                 self.generate(n, s, a, None);
@@ -250,6 +259,8 @@ impl Gen<'_> {
     ) {
         self.counter_ops(ps, Some(host));
         let mut text = String::new();
+        // Imagens, com o texto que veio antes de cada uma.
+        let mut images: Vec<(String, Box<str>)> = Vec::new();
         for item in ps.ext().content.as_deref().unwrap_or(&[]) {
             match item {
                 ContentItem::Text(t) => text.push_str(t),
@@ -290,8 +301,7 @@ impl Gen<'_> {
                 }
                 ContentItem::NoOpenQuote => self.quote_depth += 1,
                 ContentItem::NoCloseQuote => self.quote_depth = self.quote_depth.saturating_sub(1),
-                // Imagens geradas ainda não entram (sem busca da imagem).
-                ContentItem::Url(_) => {}
+                ContentItem::Url(u) => images.push((std::mem::take(&mut text), u.clone())),
             }
         }
         let el = self.out.create_element(PSEUDO_TAG);
@@ -304,11 +314,21 @@ impl Gen<'_> {
             style.tag_node = host_style.tag_node;
         }
         self.styles.put(el, style);
-        if !text.is_empty() {
-            self.out.append_text(el, &text);
-            if let Some(t) = self.out.last_child(el) {
-                self.styles.share(t, el);
+        let put_text = |g: &mut Self, text: &str| {
+            if !text.is_empty() {
+                g.out.append_text(el, text);
+                if let Some(t) = g.out.last_child(el) {
+                    g.styles.share(t, el);
+                }
             }
+        };
+        for (text, url) in images {
+            put_text(self, &text);
+            let img = self.out.create_element("img");
+            self.out.set_attr(img, "src", &url);
+            self.out.append(el, img);
+            self.styles.put(img, ComputedStyle::inherit_from(ps));
         }
+        put_text(self, &text);
     }
 }

@@ -158,6 +158,7 @@ fn video_poster_and_iframe_srcdoc_and_src_render() {
         "poster.png".into(),
         Picture {
             svg_meet: false,
+            ratio_only: false,
             image: Arc::new(Image::from_rgba8(2, 2, &[255, 0, 255, 255].repeat(4))),
             width: 2.0,
             height: 2.0,

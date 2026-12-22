@@ -659,6 +659,8 @@ pub struct ComputedStyle {
     pub clear: Clear,
     /// `display: flow-root`: bloco que cria contexto de formatação próprio.
     pub flow_root: bool,
+    /// `display: table-caption` (`display` guarda `Block`).
+    pub table_caption: bool,
     /// `mix-blend-mode`.
     pub blend: Blend,
     /// `background-blend-mode` (o primeiro valor da lista).
@@ -797,6 +799,7 @@ impl ComputedStyle {
             float: Float::None,
             clear: Clear::None,
             flow_root: false,
+            table_caption: false,
             blend: Blend::Normal,
             bg_blend: Blend::Normal,
             width: Len::Auto,
