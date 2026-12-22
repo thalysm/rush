@@ -27,7 +27,7 @@ use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, DisplayItem, Rect, TextMeasurer};
 use rush_layout::TagProp;
 use rush_style::anim::{self, AnimValue, KeyframeSet, Prop, Transition};
-use rush_style::{ComputedStyle, Position, StyleContext, StyleMemo, Styles};
+use rush_style::{ComputedStyle, Position, Snap, StyleContext, StyleMemo, Styles};
 
 use crate::{LayoutTree, Page};
 
@@ -56,6 +56,19 @@ pub struct Anchor {
     pub rect: Rect,
     pub fixed: bool,
 }
+
+/// Rolagem que ainda vai se encaixar num ponto de `scroll-snap`.
+#[derive(Clone, Copy, Debug)]
+struct SnapWait {
+    node: NodeId,
+    /// Sentido da última rolagem em cada eixo.
+    dir: [f32; 2],
+    /// Quando encaixar (`None`: contado do próximo quadro).
+    due: Option<f64>,
+}
+
+/// Tempo sem rolagem (ms) até encaixar.
+const SNAP_DELAY: f64 = 150.0;
 
 /// Uma camada de elemento composto na display list.
 #[derive(Clone, Debug)]
@@ -195,6 +208,8 @@ pub struct Live {
     /// das folhas correntes).
     invalidation: rush_style::Invalidation,
     box_scrolls: HashMap<NodeId, [f32; 2]>,
+    /// Caixa rolada à espera de parar para encaixar (`scroll-snap-type`).
+    snap: Option<SnapWait>,
     sticky_offsets: HashMap<NodeId, (f32, f32)>,
     last_view: Rect,
     stale: bool,
@@ -294,6 +309,7 @@ impl Live {
             hover_colors,
             invalidation,
             box_scrolls: HashMap::new(),
+            snap: None,
             sticky_offsets: HashMap::new(),
             last_view: Rect::new(0.0, 0.0, width, height),
             stale: true,
@@ -1097,6 +1113,7 @@ impl Live {
             Update::default()
         };
         let t0 = std::time::Instant::now();
+        self.settle_snap(&page.doc, now);
         if self.stale {
             if damage_debug() {
                 eprintln!("[live] layout: documento marcado (stale)");
@@ -1198,10 +1215,98 @@ impl Live {
                 let ny = (sc.scroll[1] + dy).clamp(0.0, sc.max[1]);
                 self.box_scrolls.insert(sc.node, [nx, ny]);
                 self.stale = true;
+                let snaps = self
+                    .base
+                    .get(sc.node)
+                    .is_some_and(|s| s.ext().scroll.snap_axes != [false; 2]);
+                self.snap = snaps.then_some(SnapWait {
+                    node: sc.node,
+                    dir: [dx, dy],
+                    due: None,
+                });
                 return true;
             }
         }
         false
+    }
+
+    /// Encaixa a caixa rolada quando a rolagem para.
+    fn settle_snap(&mut self, doc: &Document, now: f64) {
+        let Some(w) = self.snap.as_mut() else { return };
+        let due = *w.due.get_or_insert(now + SNAP_DELAY);
+        if self.stale || now < due {
+            return;
+        }
+        let w = *w;
+        self.snap = None;
+        if let Some(to) = self.snap_target(doc, w) {
+            self.box_scrolls.insert(w.node, to);
+            self.stale = true;
+        }
+    }
+
+    /// Rolagem do ponto de encaixe: com `mandatory`, o próximo no sentido da
+    /// rolagem; com `proximity`, o mais perto, se estiver perto.
+    fn snap_target(&self, doc: &Document, w: SnapWait) -> Option<[f32; 2]> {
+        let sc = self.tree.scrolls.iter().find(|s| s.node == w.node)?;
+        let props = &self.base.get(w.node)?.ext().scroll;
+        let snaps = |n: NodeId| {
+            let s = self.base.get(n);
+            s.is_some_and(|s| s.ext().scroll.snap_axes != [false; 2])
+        };
+        let mut points: [Vec<f32>; 2] = Default::default();
+        for n in doc.descendants(w.node) {
+            let Some(s) = self.base.get(n) else { continue };
+            let align = s.ext().scroll.snap_align;
+            if align == [Snap::None; 2] {
+                continue;
+            }
+            // Vale o contêiner de encaixe mais próximo.
+            let mut up = std::iter::successors(doc.parent(n), |&p| doc.parent(p));
+            if up.find(|&a| snaps(a)) != Some(w.node) {
+                continue;
+            }
+            let Some(a) = self.anchors.get(&n) else {
+                continue;
+            };
+            let [pt, pr, pb, pl] = props.padding;
+            let axes = [
+                (a.rect.x - sc.rect.x, a.rect.w, sc.rect.w, pl, pr),
+                (a.rect.y - sc.rect.y, a.rect.h, sc.rect.h, pt, pb),
+            ];
+            for (i, (at, size, port, before, after)) in axes.into_iter().enumerate() {
+                let p = match align[i] {
+                    Snap::None => continue,
+                    Snap::Start => at - before,
+                    Snap::Center => at + size / 2.0 - (before + port - after) / 2.0,
+                    Snap::End => at + size - (port - after),
+                };
+                points[i].push((p + sc.scroll[i]).clamp(0.0, sc.max[i]));
+            }
+        }
+        let mut to = sc.scroll;
+        for i in 0..2 {
+            if !props.snap_axes[i] {
+                continue;
+            }
+            let cur = sc.scroll[i];
+            let near = |ahead: bool| {
+                points[i]
+                    .iter()
+                    .copied()
+                    .filter(|p| !ahead || (p - cur) * w.dir[i] >= -0.5)
+                    .min_by(|a, b| (a - cur).abs().total_cmp(&(b - cur).abs()))
+            };
+            let best = if props.snap_mandatory {
+                near(w.dir[i] != 0.0).or_else(|| near(false))
+            } else {
+                let port = if i == 0 { sc.rect.w } else { sc.rect.h };
+                near(false).filter(|p| (p - cur).abs() <= port * 0.3)
+            };
+            to[i] = best.unwrap_or(cur);
+        }
+        let moved = (0..2).any(|i| (to[i] - sc.scroll[i]).abs() > 0.5);
+        moved.then_some(to)
     }
 
     /// Atualiza os deslocamentos de elementos `position: sticky` conforme `view`.
@@ -1298,7 +1403,7 @@ impl Live {
         if self.stale || self.sheets_changed || !self.pending.is_empty() {
             return Some(now);
         }
-        let mut best: Option<f64> = None;
+        let mut best: Option<f64> = self.snap.map(|w| w.due.unwrap_or(now));
         let mut want = |t: f64| best = Some(best.map_or(t, |b: f64| b.min(t)));
         for (&n, st) in &self.state {
             let Some((a, b)) = self.change_window(n) else {
@@ -1462,7 +1567,8 @@ impl Live {
                 || wants_shadow
                 || !vals.is_empty()
                 || color_trans
-                || containers.contains(&n);
+                || containers.contains(&n)
+                || base.ext().scroll.snap_align != [Snap::None; 2];
             if !needs_anchor
                 && !wants_colors
                 && !wants_shadow
@@ -2333,6 +2439,35 @@ mod tests {
 
     fn page(html: &str) -> Page {
         Page::from_html("about:test", html, &NoLoader)
+    }
+
+    /// Rolagem da caixa depois de um toque de `dy` e da espera.
+    fn snapped(kind: &str, dy: f32) -> f32 {
+        let p = page(&format!(
+            "<style>body{{margin:0}} #s{{height:100px;overflow:auto;{kind}}} \
+             p{{margin:0;height:80px;scroll-snap-align:start}}</style>\
+             <div id=s><p>a</p><p>b</p><p>c</p><p>d</p></div>"
+        ));
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        assert!(l.scroll_box_at(10.0, 10.0, 0.0, dy));
+        l.frame(&p, 0.0, view, &Mono);
+        assert_eq!(l.tree.scrolls[0].scroll[1], dy, "segue o dedo primeiro");
+        l.frame(&p, 100.0, view, &Mono);
+        l.frame(&p, 400.0, view, &Mono);
+        assert_eq!(l.next_frame(500.0, view), None, "ocioso");
+        l.tree.scrolls[0].scroll[1]
+    }
+
+    #[test]
+    fn scroll_snap_settles_on_the_next_point() {
+        assert_eq!(snapped("", 30.0), 30.0);
+        assert_eq!(snapped("scroll-snap-type:y mandatory", 30.0), 80.0);
+        assert_eq!(snapped("scroll-snap-type:y mandatory", 90.0), 160.0);
+        assert_eq!(snapped("scroll-snap-type:y proximity", 40.0), 40.0);
+        assert_eq!(snapped("scroll-snap-type:y proximity", 60.0), 80.0);
+        let pad = "scroll-snap-type:y mandatory;scroll-padding:10px";
+        assert_eq!(snapped(pad, 30.0), 70.0);
     }
 
     fn find_layer(l: &Live, n: NodeId) -> Option<rush_gfx::Layer> {
