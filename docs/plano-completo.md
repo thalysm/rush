@@ -53,10 +53,45 @@ Cada frente roda num subagente em worktree próprio e devolve um branch.
 8. **Plataforma web** — IndexedDB persistente, Service Worker, Notifications,
    Permissions, Fullscreen, Media Session.
 
-## Onda 2 (depois da integração)
+## Situação em 2026-12-21
 
-- WebGL 1/2 e composição por GPU (ADR novo: `wgpu` na borda).
-- Ferramentas de desenvolvedor (inspetor de DOM, console, rede).
-- Imprimir e salvar como PDF.
-- Modo leitura, tradução, gerenciador de senhas pelo cofre do Windows.
-- Comparação automática de capturas contra o Chrome.
+A onda 1 está integrada no `main`, junto com WebGL 1/2 (rasterizado na CPU),
+a segunda rodada de recursos de navegador e as ferramentas de desenvolvedor
+(F12). A tabela de lacunas acima descreve o ponto de partida, não o de hoje.
+Nenhum serviço comercial com DRM, Netflix incluída, foi testado com conta.
+
+### Varredura de sites
+
+`tools/varredura.py` abre 53 sites no Rush e no Edge e junta as capturas. A
+primeira rodada, sobre o `e3a9cc8`, gerou captura em 52; o Bing estourou os
+90 s. O número mede só se saiu imagem: vários desses sites aparecem quebrados
+ou em branco. Causas principais:
+
+- JS: `super()` em construtor derivado (Twitch, Maps, GitLab), `let` como
+  identificador (Spotify), `\p{Script=…}` (GitHub), `assignedElements` (MDN),
+  interfaces SVG ausentes (Svelte, Vue), script `blob:` (Bing).
+- Layout e pintura: grid do Guardian, tamanho de SVG no Magalu, fontes de
+  ícone como quadrados vazios, máscaras e SVG como blocos pretos.
+- Verificação contra robôs em parte dos sites (Amazon, Booking, NYTimes,
+  Reddit, iFood, Stack Overflow, W3C). O Rush não tenta contornar isso.
+
+## Onda 2 (em andamento)
+
+1. **Correções de JS e APIs web** a partir da varredura.
+2. **Correções de layout e pintura** a partir da varredura.
+3. **Captura de tela e inspetor**: área, elemento, página visível ou inteira;
+   depurador, tela responsiva, edição de armazenamento.
+4. **Janelas e Windows**: várias janelas, janela privada, instância única,
+   registro como navegador, instalador, recuperação de sessão.
+5. **Bloqueador, modo leitura e leitor de PDF.**
+6. **Imprimir e salvar como PDF.**
+7. **Desempenho 2**: CPU de páginas paradas com animação.
+
+## Onda 3 (na fila)
+
+- Gerenciador de senhas e preenchimento automático pela proteção do Windows.
+- Importar favoritos e histórico de outros navegadores.
+- Acessibilidade (UI Automation), corretor ortográfico do Windows, tradução.
+- Geolocalização, câmera e microfone reais; WebRTC; Web Audio.
+- Composição e WebGL por GPU (precisa de ADR), HTTP/3, extensões.
+- Atualização automática assinada.
