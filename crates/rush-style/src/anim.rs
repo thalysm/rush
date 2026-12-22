@@ -1326,7 +1326,7 @@ pub fn lerp_len(a: Len, b: Len, t: f32) -> Len {
         Len::Px(v) => Some((v, 0.0)),
         Len::Pct(p) => Some((0.0, p)),
         Len::Calc(px, p) => Some((px, p)),
-        Len::Auto | Len::Fit => None,
+        Len::Auto | Len::Fit | Len::Expr(_) => None,
     };
     match (a, b, parts(a), parts(b)) {
         (Len::Px(x), Len::Px(y), _, _) => Len::Px(lerp(x, y, t)),
@@ -1615,7 +1615,8 @@ pub fn interpolate(a: &AnimValue, b: &AnimValue, t: f32, bx: (f32, f32)) -> Anim
 pub fn interpolable(a: &AnimValue, b: &AnimValue) -> bool {
     match (a, b) {
         (AnimValue::Len(x), AnimValue::Len(y)) => {
-            !matches!(x, Len::Auto | Len::Fit) && !matches!(y, Len::Auto | Len::Fit)
+            !matches!(x, Len::Auto | Len::Fit | Len::Expr(_))
+                && !matches!(y, Len::Auto | Len::Fit | Len::Expr(_))
         }
         _ => try_interpolate(a, b, 0.5, (0.0, 0.0)).is_some(),
     }
@@ -1640,7 +1641,9 @@ fn try_interpolate(a: &AnimValue, b: &AnimValue, t: f32, bx: (f32, f32)) -> Opti
         (AnimValue::Filters(x), AnimValue::Filters(y)) => lerp_filters(x, y, t)?,
         (AnimValue::Shadows(x), AnimValue::Shadows(y)) => lerp_shadows(x, y, t)?,
         (AnimValue::Len(x), AnimValue::Len(y)) => {
-            if matches!(x, Len::Auto | Len::Fit) || matches!(y, Len::Auto | Len::Fit) {
+            if matches!(x, Len::Auto | Len::Fit | Len::Expr(_))
+                || matches!(y, Len::Auto | Len::Fit | Len::Expr(_))
+            {
                 return None;
             }
             AnimValue::Len(lerp_len(*x, *y, t))

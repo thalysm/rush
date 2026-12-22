@@ -57,7 +57,13 @@ big { font-size: larger; }
 center { text-align: -webkit-center; }
 th { text-align: center; padding: 1px; }
 td { padding: 1px; }
-table { border-spacing: 2px; }
+table { border-spacing: 2px; border-collapse: separate; text-indent: 0; box-sizing: border-box; }
+thead, tbody, tfoot, table > tr { vertical-align: middle; }
+tr, td, th { vertical-align: inherit; }
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
+slot { display: contents; }
+details:not([open]) > :not(summary:first-of-type) { display: none; }
 caption { text-align: center; }
 
 a:link { color: #0b57d0; text-decoration: underline; }
@@ -72,12 +78,14 @@ hr { border: 1px solid #c4c4c4; margin: 0.5em auto; color: gray; }
    como 1px arredondado; aqui 1px + 1px a mais de padding dá a mesma caixa). */
 input, button, select, textarea {
   font-size: 13.333px; font-family: Arial, sans-serif; letter-spacing: normal;
-  color: black; background-color: #ffffff;
+  color: black; background-color: #ffffff; font-weight: normal; font-style: normal;
+  line-height: normal; text-transform: none; text-indent: 0; text-align: left; text-shadow: none;
 }
 input { border: 1px solid #767676; border-radius: 2px; padding: 2px 3px; }
 textarea { border: 1px solid #767676; border-radius: 2px; padding: 3px; font-family: monospace; }
 select { border: 1px solid #767676; border-radius: 3px; padding: 1px 0 1px 4px; }
 button, input[type=submit], input[type=button], input[type=reset] {
+  text-align: center;
   border: 1px solid #767676; border-radius: 3px; padding: 2px 7px; background-color: #efefef;
 }
 input[type=checkbox] { margin: 3px 3px 3px 4px; padding: 0; border: 0; background: none; }
@@ -87,4 +95,8 @@ input[type=color] { width: 50px; height: 27px; padding: 1px 2px; background-colo
 :focus-visible { outline: auto 1px -webkit-focus-ring-color; }
 q::before { content: open-quote; }
 q::after { content: close-quote; }
+dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto;
+  border: 1.5px solid black; padding: 1em; background-color: white; color: black; }
+[popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto;
+  border: 1.5px solid black; padding: 0.25em; overflow: auto; background-color: white; color: black; }
 fieldset { border: 2px solid #c0c0c0; padding: 0.35em 0.75em 0.625em; margin-left: 2px; margin-right: 2px; }

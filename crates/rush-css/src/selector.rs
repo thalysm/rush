@@ -212,7 +212,10 @@ fn ident_css(s: &str, out: &mut String) {
 }
 
 fn list_css(list: &[Selector]) -> String {
-    list.iter().map(Selector::to_css).collect::<Vec<_>>().join(", ")
+    list.iter()
+        .map(Selector::to_css)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn nth_css(a: i32, b: i32) -> String {

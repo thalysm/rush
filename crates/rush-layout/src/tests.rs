@@ -991,9 +991,9 @@ fn grid_template_areas_place_items_by_name() {
 }
 
 #[test]
-fn grid_area_spanning_rows_sizes_the_last_row() {
-    // `side` ocupa as duas linhas; o rodapé vem depois dela, sem buraco
-    // entre `a` e `b`.
+fn grid_area_spanning_rows_grows_auto_rows() {
+    // `side` ocupa as duas linhas `auto`: o que falta (120px) se divide por
+    // igual entre elas, e o rodapé vem depois.
     let t = lay(
         "<div class=g><i class=s></i><i class=a></i><i class=b></i><i class=f></i></div>",
         "body{margin:0} i{display:block} .g{display:grid; grid-template-columns:1fr 100px; \
@@ -1005,7 +1005,7 @@ fn grid_area_spanning_rows_sizes_the_last_row() {
         500.0,
     );
     let r = |c| fills(&t, c)[0];
-    assert_eq!(r(Color::rgb(0, 0, 255)).y, 40.0);
+    assert_eq!(r(Color::rgb(0, 0, 255)).y, 100.0);
     assert_eq!(r(Color::rgb(255, 0, 0)).x, 400.0);
     assert_eq!(r(Color::rgb(255, 255, 0)).y, 200.0);
 }
@@ -1102,4 +1102,396 @@ fn incremental_layout_cache_reuses_unchanged_subtrees() {
     );
     assert_eq!(t1.height, t2.height);
     assert_eq!(t1.items.len(), t2.items.len());
+}
+
+/// Retângulo do primeiro fundo da cor dada.
+fn fill(t: &LayoutTree, hex: u32) -> Rect {
+    let c = Color::rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+    let v = fills(t, c);
+    assert!(!v.is_empty(), "sem fundo {hex:06x}");
+    v[0]
+}
+
+const STD: &str = "body{margin:0; font-size:16px; line-height:20px}";
+
+fn std_lay(html: &str, css: &str, w: f32) -> LayoutTree {
+    lay(&format!("<!DOCTYPE html>{html}"), &format!("{STD}{css}"), w)
+}
+
+#[test]
+fn inline_box_paints_background_with_padding_and_border() {
+    let t = std_lay(
+        "<p>ab <code>cd ef</code> g</p>",
+        "p{margin:0} code{padding:2px 6px; margin:0 3px; background:#f00; font:inherit}",
+        400.0,
+    );
+    // Um fundo só para o elemento, com o padding dos dois lados.
+    assert_eq!(fills(&t, Color::rgb(255, 0, 0)).len(), 1);
+    let r = fill(&t, 0xff0000);
+    assert_eq!((r.x, r.w), (24.0 + 3.0, 40.0 + 12.0));
+    assert_eq!((r.y, r.h), (0.0, 20.0));
+}
+
+#[test]
+fn split_inline_box_keeps_outer_edges_only() {
+    let t = std_lay(
+        "<p><b>aaaa bbbb</b></p>",
+        "p{margin:0} b{font:inherit; padding:0 8px; background:#f00}",
+        60.0,
+    );
+    let v = fills(&t, Color::rgb(255, 0, 0));
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert_eq!((v[0].x, v[0].w), (0.0, 40.0));
+    assert_eq!((v[1].x, v[1].w), (0.0, 40.0));
+    assert_eq!(v[1].y - v[0].y, 20.0);
+}
+
+#[test]
+fn relative_inline_moves_and_contains_absolutes() {
+    let t = std_lay(
+        "<p>ab <span>cd<i></i></span></p>",
+        "p{margin:0} span{position:relative; top:4px; left:10px} \
+         i{position:absolute; right:0; top:0; width:5px; height:5px; background:#f00}",
+        400.0,
+    );
+    let tx = texts(&t);
+    assert_eq!(tx[1].0, 24.0 + 10.0);
+    assert_eq!(tx[1].1, tx[0].1 + 4.0);
+    let r = fill(&t, 0xff0000);
+    assert_eq!((r.x, r.y), (34.0 + 16.0 - 5.0, 2.0 + 4.0));
+}
+
+#[test]
+fn block_inside_inline_link_spans_the_container() {
+    // `<a>` inline em volta de blocos (cartões): ocupa a largura toda e a
+    // área clicável acompanha.
+    let t = std_lay(
+        "<a href=/x><div class=c>ab</div></a><p>z</p>",
+        ".c{background:#f00; height:30px} p{margin:0}",
+        400.0,
+    );
+    let r = fill(&t, 0xff0000);
+    assert_eq!((r.x, r.y, r.w, r.h), (0.0, 0.0, 400.0, 30.0));
+    assert!(t.links.iter().any(|l| l.rect == r), "{:?}", t.links);
+    let tx = texts(&t);
+    assert!(tx.last().unwrap().1 > 30.0, "{tx:?}");
+}
+
+#[test]
+fn vertical_align_positions_atomics_and_text() {
+    let base = "p{margin:0} i{display:inline-block; width:10px; height:40px; background:#f00}";
+    let y = |v: &str| {
+        let t = std_lay(
+            "<p>a<i></i>b</p>",
+            &format!("{base} i{{vertical-align:{v}}}"),
+            400.0,
+        );
+        let r = fill(&t, 0xff0000);
+        (r.y, texts(&t)[0].1)
+    };
+    // Base do texto: 14,8 (entrelinha de 20px). Caixa sem linhas: base embaixo.
+    assert_eq!(y("baseline"), (0.0, 40.0));
+    assert_eq!(y("top"), (0.0, 14.8));
+    let (b, tx) = y("middle");
+    assert!((b + 20.0 - (tx - 4.0)).abs() < 0.01, "{b} {tx}");
+    let (b, tx) = y("bottom");
+    assert_eq!(b, 0.0);
+    assert!((tx - 34.8).abs() < 0.01, "{tx}");
+    // Índices sobem e descem.
+    let t = std_lay("<p>a<sup>b</sup><sub>c</sub></p>", "p{margin:0}", 400.0);
+    let tx = texts(&t);
+    assert!(tx[1].1 < tx[0].1 && tx[2].1 > tx[0].1, "{tx:?}");
+}
+
+#[test]
+fn inline_block_aligns_by_its_last_line() {
+    // Caso do rustdoc: rótulo inline-block de várias linhas dentro de `<pre>`.
+    let t = std_lay(
+        "<pre>xx<span>a\nbb</span>c</pre>",
+        "pre{margin:0; font-family:inherit; font-size:16px} span{display:inline-block}",
+        400.0,
+    );
+    let tx = texts(&t);
+    let y = |s: &str| tx.iter().find(|t| t.2 == s).unwrap().1.round();
+    assert_eq!(y("bb"), y("xx"));
+    assert_eq!(y("a"), y("xx") - 20.0);
+    assert_eq!(y("c"), y("bb"));
+}
+
+#[test]
+fn float_after_text_does_not_push_the_line() {
+    let t = std_lay(
+        "<p>ab <i></i>cd</p>",
+        "p{margin:0} i{float:right; width:50px; height:10px; background:#f00}",
+        400.0,
+    );
+    let r = fill(&t, 0xff0000);
+    assert_eq!((r.x, r.y), (350.0, 0.0));
+    let tx = texts(&t);
+    assert_eq!(tx.first().unwrap().1, tx.last().unwrap().1);
+}
+
+#[test]
+fn justify_stretches_all_lines_but_the_last() {
+    let t = std_lay("<p>aa bb cc</p>", "p{margin:0; text-align:justify}", 60.0);
+    let tx = texts(&t);
+    // "aa" e "bb" nas pontas da primeira linha; "cc" sem esticar.
+    assert_eq!((tx[0].0, tx[1].0), (0.0, 44.0), "{tx:?}");
+    assert_eq!(tx[2].0, 0.0);
+}
+
+#[test]
+fn parent_and_child_margins_collapse() {
+    let t = std_lay(
+        "<div class=a><p>x</p></div><div class=b></div><div class=c></div>",
+        "p{margin:30px 0} .a{margin:10px 0; background:#f00} .b{margin:40px 0} \
+         .c{height:5px; background:#00f}",
+        400.0,
+    );
+    // A margem do parágrafo atravessa o `div` sem borda nem padding.
+    let a = fill(&t, 0xff0000);
+    assert_eq!((a.y, a.h), (30.0, 20.0));
+    // A caixa vazia não soma margens: só a maior conta.
+    assert_eq!(fill(&t, 0x0000ff).y, 50.0 + 40.0);
+    // Padding impede o colapso.
+    let t = std_lay(
+        "<div class=a><p>x</p></div>",
+        "p{margin:30px 0} .a{padding:1px; background:#f00}",
+        400.0,
+    );
+    let a = fill(&t, 0xff0000);
+    assert_eq!((a.y, a.h), (0.0, 82.0));
+}
+
+#[test]
+fn stacking_follows_nested_contexts() {
+    // z-index vale dentro do contexto do pai e em itens flex estáticos.
+    let t = std_lay(
+        "<div class=p><i class=a></i><i class=n></i></div><i class=b></i>",
+        "i{position:absolute; width:9px; height:9px} \
+         .p{position:relative; z-index:1; background:#111; height:9px} \
+         .a{z-index:99; background:#f00} .n{z-index:-1; background:#0f0} \
+         .b{z-index:2; background:#00f}",
+        400.0,
+    );
+    let pos = |hex: u32| {
+        let c = Color::rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+        t.items
+            .iter()
+            .position(|i| matches!(i, DisplayItem::Rect { color, .. } if *color == c))
+            .unwrap()
+    };
+    assert!(
+        pos(0x111111) < pos(0x00ff00),
+        "fundo do contexto fica embaixo"
+    );
+    assert!(pos(0x00ff00) < pos(0xff0000));
+    assert!(pos(0xff0000) < pos(0x0000ff), "99 dentro de 1 fica sob 2");
+}
+
+#[test]
+fn grid_named_lines_and_implicit_columns() {
+    let t = std_lay(
+        "<div class=g><i class=a></i><i class=b></i></div>",
+        "i{height:10px} .g{display:grid; \
+         grid-template-columns:[full-start] 50px [texto-start] 100px 100px [texto-end] 50px [full-end]} \
+         .a{grid-column:texto; background:#f00} .b{grid-column:full-start / full-end; background:#00f}",
+        300.0,
+    );
+    let (a, b) = (fill(&t, 0xff0000), fill(&t, 0x0000ff));
+    assert_eq!((a.x, a.w, a.y), (50.0, 200.0, 0.0));
+    assert_eq!((b.x, b.w, b.y), (0.0, 300.0, 10.0));
+    // Colunas implícitas de `grid-auto-flow: column`.
+    let t = std_lay(
+        "<div class=g><i class=a></i><i class=b></i></div>",
+        "i{height:10px} .g{display:grid; grid-auto-flow:column; grid-auto-columns:80px} \
+         .a{background:#f00} .b{background:#00f}",
+        300.0,
+    );
+    assert_eq!((fill(&t, 0x0000ff).x, fill(&t, 0x0000ff).y), (80.0, 0.0));
+}
+
+#[test]
+fn grid_fr_respects_min_content_and_auto_fit_collapses() {
+    let t = std_lay(
+        "<div class=g><i class=a>aaaaaaaaaa</i><i class=b></i></div>",
+        ".g{display:grid; grid-template-columns:1fr 3fr} .a{background:#f00} .b{background:#00f}",
+        200.0,
+    );
+    // 1/4 de 200 seria 50; a palavra tem 80.
+    assert_eq!((fill(&t, 0xff0000).w, fill(&t, 0x0000ff).x), (80.0, 80.0));
+    let t = std_lay(
+        "<div class=g><i class=a>x</i><i class=b>y</i></div>",
+        ".g{display:grid; grid-template-columns:repeat(auto-fit, minmax(50px, 1fr))} \
+         .a{background:#f00} .b{background:#00f}",
+        300.0,
+    );
+    assert_eq!((fill(&t, 0xff0000).w, fill(&t, 0x0000ff).x), (150.0, 150.0));
+}
+
+#[test]
+fn grid_percent_height_and_row_alignment() {
+    let t = std_lay(
+        "<div class=g><i class=a></i><i class=b></i></div>",
+        ".g{display:grid; grid-template-columns:50px 50px; height:100px; align-content:center} \
+         .a{height:40px; background:#f00} .b{height:50%; background:#00f}",
+        200.0,
+    );
+    assert_eq!(fill(&t, 0xff0000).y, 30.0);
+    assert_eq!((fill(&t, 0x0000ff).y, fill(&t, 0x0000ff).h), (30.0, 20.0));
+}
+
+#[test]
+fn flex_column_uses_basis_reverse_and_auto_margins() {
+    let t = std_lay(
+        "<div class=f><i class=a></i><i class=b></i></div>",
+        ".f{display:flex; flex-direction:column; height:300px} \
+         .a{flex:1; background:#f00} .b{flex:2 1 0; background:#00f}",
+        200.0,
+    );
+    assert_eq!((fill(&t, 0xff0000).h, fill(&t, 0x0000ff).h), (100.0, 200.0));
+    let t = std_lay(
+        "<div class=f><i class=a></i><i class=b></i></div>",
+        "i{height:20px} .f{display:flex; flex-direction:column-reverse; height:100px} \
+         .a{background:#f00} .b{background:#00f; margin-bottom:auto}",
+        200.0,
+    );
+    assert_eq!((fill(&t, 0xff0000).y, fill(&t, 0x0000ff).y), (80.0, 0.0));
+}
+
+#[test]
+fn flex_wrap_align_content_and_baseline() {
+    let css = "i{width:60px; height:20px} .f{display:flex; flex-wrap:wrap; height:100px} \
+               .a{background:#f00} .b{background:#00f}";
+    let y = |extra: &str| {
+        let t = std_lay(
+            "<div class=f><i class=a></i><i class=b></i></div>",
+            &format!("{css}{extra}"),
+            100.0,
+        );
+        (fill(&t, 0xff0000).y, fill(&t, 0x0000ff).y)
+    };
+    assert_eq!(y(""), (0.0, 50.0), "linhas esticadas");
+    assert_eq!(y(".f{align-content:center}"), (30.0, 50.0));
+    assert_eq!(
+        y(".f{flex-wrap:wrap-reverse; align-content:flex-start}"),
+        (80.0, 60.0)
+    );
+    let t = std_lay(
+        "<div class=f><b>a</b><u>b</u></div>",
+        ".f{display:flex; align-items:baseline} b{font:inherit; padding-top:30px} u{text-decoration:none}",
+        400.0,
+    );
+    let tx = texts(&t);
+    assert_eq!(tx[0].1, tx[1].1, "{tx:?}");
+}
+
+#[test]
+fn table_rowspan_valign_and_spacing() {
+    let t = std_lay(
+        "<table><tr><td rowspan=2 class=a>x</td><td class=b>y</td></tr>\
+         <tr><td class=c>z</td></tr></table>",
+        "table{border-spacing:4px; width:208px; table-layout:fixed} td{padding:0} \
+         .a{background:#f00} .b{height:40px; background:#0f0} .c{height:20px; background:#00f}",
+        400.0,
+    );
+    let (a, b, c) = (fill(&t, 0xff0000), fill(&t, 0x00ff00), fill(&t, 0x0000ff));
+    assert_eq!((a.x, a.y, a.w, a.h), (4.0, 4.0, 98.0, 64.0));
+    assert_eq!((b.x, b.y, b.h), (106.0, 4.0, 40.0));
+    assert_eq!((c.x, c.y), (106.0, 48.0));
+    // `vertical-align: middle` é o padrão das células.
+    let tx = texts(&t);
+    assert!((tx[0].1 - (4.0 + 22.0 + 14.8)).abs() < 0.01, "{tx:?}");
+}
+
+#[test]
+fn table_columns_honor_width_and_percent() {
+    let t = std_lay(
+        "<table><tr><td class=a>x</td><td class=b>y</td><td class=c>z</td></tr></table>",
+        "table{border-spacing:0; width:400px} td{padding:0} .a{width:25%; background:#f00} \
+         .b{width:60px; background:#0f0} .c{background:#00f}",
+        500.0,
+    );
+    assert_eq!(fill(&t, 0xff0000).w, 100.0);
+    assert_eq!(fill(&t, 0x00ff00).w, 60.0);
+    assert_eq!(fill(&t, 0x0000ff).w, 240.0);
+}
+
+#[test]
+fn multicol_balances_lines_between_columns() {
+    let t = std_lay(
+        "<div>a<br>b<br>c<br>d</div>",
+        "div{column-count:2; column-gap:20px; background:#f00}",
+        220.0,
+    );
+    let tx = texts(&t);
+    let at = |i: usize| (tx[i].0, tx[i].1.round());
+    assert_eq!(at(2), (120.0, at(0).1), "{tx:?}");
+    assert_eq!(at(3), (120.0, at(1).1));
+    assert_eq!(fill(&t, 0xff0000).h, 40.0);
+}
+
+#[test]
+fn empty_inline_boxes_do_not_create_a_line() {
+    let t = std_lay(
+        "<div class=a><span></span> <span></span></div><div class=b></div>",
+        ".b{height:5px; background:#f00}",
+        220.0,
+    );
+    assert_eq!(fill(&t, 0xff0000).y, 0.0);
+}
+
+#[test]
+fn min_max_functions_resolve_against_the_container() {
+    let t = std_lay(
+        "<div></div>",
+        "div{width:min(100% - 40px, 500px); height:9px; background:#f00}",
+        300.0,
+    );
+    assert_eq!(fill(&t, 0xff0000).w, 260.0);
+}
+
+/// Retângulo e pixels da primeira imagem.
+fn picture(t: &LayoutTree) -> (Rect, Arc<Image>) {
+    t.items
+        .iter()
+        .find_map(|i| match i {
+            DisplayItem::Image { rect, image, .. } => Some((*rect, image.clone())),
+            _ => None,
+        })
+        .expect("uma imagem")
+}
+
+#[test]
+fn svg_size_follows_ratio_and_limits() {
+    let size = |attrs: &str, css: &str| {
+        let html = format!("<svg {attrs}><rect width=1 height=1></rect></svg>");
+        let r = picture(&std_lay(&html, css, 400.0)).0;
+        (r.w, r.h)
+    };
+    let vb = "viewBox='0 0 40 10'";
+    assert_eq!(size(vb, ""), (400.0, 100.0), "só proporção: largura toda");
+    assert_eq!(size(vb, "svg{height:20px}"), (80.0, 20.0));
+    assert_eq!(size("", ""), (300.0, 150.0));
+    assert_eq!(size("width=60", ""), (60.0, 150.0));
+    let big = "width=800 height=200 viewBox='0 0 40 10'";
+    assert_eq!(size(big, "svg{max-width:100%}"), (400.0, 100.0));
+    assert_eq!(size(big, "svg{max-height:50px}"), (200.0, 50.0));
+    assert_eq!(
+        size("width=40 height=10", "svg{min-height:20px}"),
+        (80.0, 20.0)
+    );
+}
+
+#[test]
+fn page_css_paints_inline_svg() {
+    let t = std_lay(
+        "<div class=i><svg width=10 height=10><path class=p d='M0 0h5v10h-5z'></path>\
+         <path d='M5 0h5v10h-5z'></path></svg></div>",
+        ".i{fill:#00f} .p{fill:#0f0}",
+        100.0,
+    );
+    let img = picture(&t).1;
+    let at = |x: u32| img.px[(10 * img.width + x) as usize] & 0xff_ffff;
+    assert_eq!((at(4), at(15)), (0x00ff00, 0x0000ff));
 }

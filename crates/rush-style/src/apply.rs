@@ -226,6 +226,89 @@ fn minmax(name: &str, args: &[Value], c: &LenCtx) -> Option<Lin> {
         .or(parts.first().copied())
 }
 
+/// Há `min()`, `max()` ou `clamp()` em algum nível?
+fn has_minmax(v: &Value) -> bool {
+    match v {
+        Value::Func(n, a) => matches!(&**n, "min" | "max" | "clamp") || a.iter().any(has_minmax),
+        _ => false,
+    }
+}
+
+/// Comprimento como árvore: ao contrário de [`lin`], `min()`/`max()` com
+/// unidades mistas ficam exatos e só se resolvem no layout.
+fn expr(v: &Value, c: &LenCtx) -> Option<LenExpr> {
+    if !has_minmax(v) {
+        return lin(v, c).map(|l| LenExpr::Lin(l.px, l.pct));
+    }
+    let Value::Func(name, args) = v else {
+        return None;
+    };
+    let list = || -> Option<Vec<LenExpr>> {
+        args.split(|v| *v == Value::Comma)
+            .map(|p| expr_sum(p, c))
+            .collect()
+    };
+    match &**name {
+        "calc" | "" => expr_sum(args, c),
+        "min" => Some(LenExpr::Min(list()?)),
+        "max" => Some(LenExpr::Max(list()?)),
+        "clamp" => {
+            let [lo, mid, hi]: [LenExpr; 3] = list()?.try_into().ok()?;
+            Some(LenExpr::Max(vec![lo, LenExpr::Min(vec![mid, hi])]))
+        }
+        _ => None,
+    }
+}
+
+/// `a + b * 2 - c` com termos que podem ser `min()`/`max()`.
+fn expr_sum(args: &[Value], c: &LenCtx) -> Option<LenExpr> {
+    if !args.iter().any(has_minmax) {
+        return calc(args, c).map(|l| LenExpr::Lin(l.px, l.pct));
+    }
+    let mut out = Vec::new();
+    let mut sign = 1.0;
+    let mut i = 0;
+    while i < args.len() {
+        let mut k = sign;
+        // Fator escalar antes ou depois do termo: `2 * min(...)`.
+        let mut term = match &args[i] {
+            Value::Number(n) if args.get(i + 1) == Some(&Value::Delim('*')) => {
+                k *= n;
+                i += 2;
+                expr(args.get(i)?, c)?
+            }
+            v => expr(v, c)?,
+        };
+        i += 1;
+        while let Some(op) = args.get(i) {
+            let by = match op {
+                Value::Delim('*') => args.get(i + 1).and_then(unitless)?,
+                Value::Slash => 1.0 / args.get(i + 1).and_then(unitless).filter(|n| *n != 0.0)?,
+                _ => break,
+            };
+            k *= by;
+            i += 2;
+        }
+        if let LenExpr::Lin(px, p) = &mut term {
+            *px *= k;
+            *p *= k;
+            k = 1.0;
+        }
+        out.push((k, term));
+        match args.get(i) {
+            Some(Value::Delim('+')) => sign = 1.0,
+            Some(Value::Delim('-')) => sign = -1.0,
+            None => break,
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(match out.as_slice() {
+        [(k, e)] if *k == 1.0 => e.clone(),
+        _ => LenExpr::Sum(out),
+    })
+}
+
 pub fn length(v: &Value, c: &LenCtx) -> Option<Len> {
     if let Some(k) = v.ident() {
         match k.to_ascii_lowercase().as_str() {
@@ -238,6 +321,9 @@ pub fn length(v: &Value, c: &LenCtx) -> Option<Len> {
             | "-webkit-max-content" => return Some(Len::Fit),
             _ => {}
         }
+    }
+    if has_minmax(v) {
+        return Some(expr(v, c)?.into_len());
     }
     let l = lin(v, c)?;
     Some(if l.pct == 0.0 {
@@ -458,7 +544,8 @@ fn list_style_kw(s: &str) -> Option<ListStyle> {
 fn align_kw(k: &str) -> Option<Align> {
     Some(match k {
         "stretch" | "normal" => Align::Stretch,
-        "flex-start" | "start" | "self-start" | "baseline" | "first" | "left" => Align::Start,
+        "baseline" => Align::Baseline,
+        "flex-start" | "start" | "self-start" | "first" | "left" => Align::Start,
         "flex-end" | "end" | "self-end" | "last" | "right" => Align::End,
         "center" => Align::Center,
         _ => return None,
@@ -489,7 +576,8 @@ fn place_pair<T: Copy>(vals: &[Value], parse: impl Fn(&str) -> Option<T>) -> Opt
 
 fn justify_kw(k: &str) -> Option<Justify> {
     Some(match k {
-        "flex-start" | "start" | "left" | "normal" | "stretch" => Justify::Start,
+        "normal" | "stretch" => Justify::Stretch,
+        "flex-start" | "start" | "left" | "baseline" => Justify::Start,
         "flex-end" | "end" | "right" => Justify::End,
         "center" => Justify::Center,
         "space-between" => Justify::SpaceBetween,
@@ -987,97 +1075,125 @@ fn mask_style() -> &'static ComputedStyle {
     S.get_or_init(ComputedStyle::initial)
 }
 
-fn track(v: &Value, c: &LenCtx) -> Option<Track> {
-    let auto = Track {
-        min: None,
-        max: TrackMax::Auto,
-    };
+fn track_size(v: &Value, c: &LenCtx) -> Option<TrackSize> {
     Some(match v {
-        Value::Dim(n, u) if &**u == "fr" => Track {
-            min: None,
-            max: TrackMax::Fr(*n),
+        Value::Dim(n, u) if &**u == "fr" => TrackSize::Fr(n.max(0.0)),
+        Value::Ident(k) => match k.to_ascii_lowercase().as_str() {
+            "auto" => TrackSize::Auto,
+            "min-content" | "-webkit-min-content" => TrackSize::MinContent,
+            "max-content" | "-webkit-max-content" => TrackSize::MaxContent,
+            _ => return None,
         },
-        Value::Ident(_) => auto,
-        Value::Percent(p) => Track {
-            min: None,
-            max: TrackMax::Pct(*p),
-        },
-        Value::Func(f, args) if &**f == "minmax" => {
-            let mut parts = args.split(|v| *v == Value::Comma);
-            let a = parts.next()?.first()?;
-            let b = track(parts.next()?.first()?, c)?;
-            Track {
-                min: match length(a, c) {
-                    Some(Len::Px(p)) => Some(p),
-                    _ => None,
-                },
-                max: b.max,
-            }
-        }
-        Value::Func(f, _) if &**f == "fit-content" => auto,
         other => match length(other, c)? {
-            Len::Px(p) => Track {
-                min: Some(p),
-                max: TrackMax::Px(p),
-            },
-            Len::Pct(p) => Track {
-                min: None,
-                max: TrackMax::Pct(p),
-            },
-            _ => auto,
+            Len::Auto | Len::Fit => TrackSize::Auto,
+            l => TrackSize::Len(l),
         },
     })
 }
 
-/// `grid-template-columns`. `Some(None)` = `none`.
-fn grid_cols(vals: &[Value], c: &LenCtx) -> Option<Option<GridCols>> {
-    if vals
-        .first()
-        .is_some_and(|v| v.is_ident("none") || v.is_ident("subgrid"))
-    {
-        return Some(None);
+fn track(v: &Value, c: &LenCtx) -> Option<Track> {
+    match v {
+        Value::Func(f, args) if &**f == "minmax" => {
+            let mut parts = args.split(|v| *v == Value::Comma);
+            let min = track_size(parts.next()?.first()?, c)?;
+            let max = track_size(parts.next()?.first()?, c)?;
+            let min = match min {
+                TrackSize::Fr(_) => return None,
+                m => m,
+            };
+            Some(Track {
+                min,
+                max,
+                fit: None,
+            })
+        }
+        Value::Func(f, args) if &**f == "fit-content" => Some(Track {
+            min: TrackSize::Auto,
+            max: TrackSize::MaxContent,
+            fit: Some(length(args.first()?, c)?),
+        }),
+        other => {
+            let t = track_size(other, c)?;
+            Some(Track {
+                min: match t {
+                    TrackSize::Fr(_) => TrackSize::Auto,
+                    t => t,
+                },
+                max: t,
+                fit: None,
+            })
+        }
     }
-    let mut tracks = Vec::new();
-    let mut auto_repeat = false;
+}
+
+/// Lista de trilhas de `grid-auto-columns`/`grid-auto-rows`.
+pub(crate) fn auto_tracks(vals: &[Value], c: &LenCtx) -> Option<Vec<Track>> {
+    vals.iter().map(|v| track(v, c)).collect()
+}
+
+/// Trilhas e nomes de linha (`[nome]`) de um trecho, acrescentados a `g`.
+fn push_tracks(g: &mut GridTracks, vals: &[Value], c: &LenCtx) -> Option<()> {
     let mut in_names = false;
     for v in vals {
         match v {
             Value::Delim('[') => in_names = true,
             Value::Delim(']') => in_names = false,
+            Value::Ident(n) if in_names => {
+                g.names.push((g.tracks.len() as u16, Arc::from(&**n)));
+            }
             _ if in_names => {}
             Value::Func(f, args) if &**f == "repeat" => {
                 let mut parts = args.splitn(2, |v| *v == Value::Comma);
                 let count = parts.next()?.first()?;
-                let body: Vec<Track> = parts
-                    .next()?
-                    .iter()
-                    .filter(|v| !matches!(v, Value::Delim(_)))
-                    .map(|v| track(v, c))
-                    .collect::<Option<_>>()?;
+                let body = parts.next()?;
                 match count {
                     Value::Number(n) => {
-                        for _ in 0..(*n as usize).clamp(1, 64) {
-                            tracks.extend_from_slice(&body);
+                        for _ in 0..(*n as usize).clamp(1, 512) {
+                            push_tracks(g, body, c)?;
                         }
                     }
                     _ => {
-                        // auto-fill / auto-fit: só a parte repetida importa.
-                        tracks = body;
-                        auto_repeat = true;
-                        break;
+                        if g.auto_repeat.is_some() {
+                            return None;
+                        }
+                        let at = g.tracks.len() as u16;
+                        push_tracks(g, body, c)?;
+                        g.auto_repeat = Some(AutoRepeat {
+                            at,
+                            len: g.tracks.len() as u16 - at,
+                            fit: count.is_ident("auto-fit"),
+                        });
                     }
                 }
             }
-            other => tracks.push(track(other, c)?),
+            other => {
+                if g.tracks.len() >= 1000 {
+                    return None;
+                }
+                g.tracks.push(track(other, c)?);
+            }
         }
     }
-    if tracks.is_empty() {
+    Some(())
+}
+
+/// `grid-template-columns`/`-rows`. `Some(None)` = `none`.
+fn grid_cols(vals: &[Value], c: &LenCtx) -> Option<Option<GridTracks>> {
+    if vals.first()?.is_ident("none") {
+        return Some(None);
+    }
+    if vals.first()?.is_ident("subgrid") {
+        return Some(Some(GridTracks {
+            subgrid: true,
+            ..GridTracks::default()
+        }));
+    }
+    let mut g = GridTracks::default();
+    push_tracks(&mut g, vals, c)?;
+    if g.tracks.is_empty() {
         return None;
     }
-    Some(Some(GridCols {
-        tracks,
-        auto_repeat,
-    }))
+    Some(Some(g))
 }
 
 /// `grid-template-areas`: uma string por linha, nomes separados por
@@ -1507,6 +1623,50 @@ fn border_radius(vals: &[Value], c: &LenCtx) -> Option<[(Len, Len); 4]> {
     Some([(h[0], v[0]), (h[1], v[1]), (h[2], v[2]), (h[3], v[3])])
 }
 
+/// Nome físico de uma propriedade lógica (modo de escrita horizontal, da
+/// esquerda para a direita).
+pub(crate) fn physical(name: &str) -> &str {
+    match name {
+        "inline-size" => "width",
+        "block-size" => "height",
+        "min-inline-size" => "min-width",
+        "min-block-size" => "min-height",
+        "max-inline-size" => "max-width",
+        "max-block-size" => "max-height",
+        "inset-block-start" => "top",
+        "inset-block-end" => "bottom",
+        "inset-inline-start" => "left",
+        "inset-inline-end" => "right",
+        "margin-block-start" => "margin-top",
+        "margin-block-end" => "margin-bottom",
+        "margin-inline-start" => "margin-left",
+        "margin-inline-end" => "margin-right",
+        "padding-block-start" => "padding-top",
+        "padding-block-end" => "padding-bottom",
+        "padding-inline-start" => "padding-left",
+        "padding-inline-end" => "padding-right",
+        "border-block-start" => "border-top",
+        "border-block-end" => "border-bottom",
+        "border-inline-start" => "border-left",
+        "border-inline-end" => "border-right",
+        "border-block-start-width" => "border-top-width",
+        "border-block-end-width" => "border-bottom-width",
+        "border-inline-start-width" => "border-left-width",
+        "border-inline-end-width" => "border-right-width",
+        "border-block-start-style" => "border-top-style",
+        "border-block-end-style" => "border-bottom-style",
+        "border-inline-start-style" => "border-left-style",
+        "border-inline-end-style" => "border-right-style",
+        "border-block-start-color" => "border-top-color",
+        "border-block-end-color" => "border-bottom-color",
+        "border-inline-start-color" => "border-left-color",
+        "border-inline-end-color" => "border-right-color",
+        "overflow-inline" => "overflow-x",
+        "overflow-block" => "overflow-y",
+        n => n,
+    }
+}
+
 /// Aplica uma declaração já com `var()` resolvido. Retorna `false` se inválida.
 pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> bool {
     let v0 = match vals.first() {
@@ -1515,6 +1675,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
     };
     let kw = v0.ident().map(|k| k.to_ascii_lowercase());
     let kw = kw.as_deref().unwrap_or("");
+    let name = physical(name);
     macro_rules! set {
         ($field:expr, $val:expr) => {
             match $val {
@@ -1716,7 +1877,8 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             match kw {
                 "fill" => Some(ObjectFit::Fill),
                 "cover" => Some(ObjectFit::Cover),
-                "contain" | "scale-down" => Some(ObjectFit::Contain),
+                "contain" => Some(ObjectFit::Contain),
+                "scale-down" => Some(ObjectFit::ScaleDown),
                 "none" => Some(ObjectFit::None),
                 _ => None,
             }
@@ -1811,12 +1973,30 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         "text-align" => set!(
             s.text_align,
             match kw {
-                "left" | "start" | "justify" | "-webkit-left" => Some(TextAlign::Left),
+                "left" | "start" | "-webkit-left" => Some(TextAlign::Left),
+                "justify" => Some(TextAlign::Justify),
                 "right" | "end" | "-webkit-right" => Some(TextAlign::Right),
                 "center" => Some(TextAlign::Center),
                 "-webkit-center" | "-moz-center" => Some(TextAlign::BlockCenter),
                 _ => None,
             }
+        ),
+        "vertical-align" => set!(
+            s.valign,
+            Some(match kw {
+                "baseline" => VAlign::Baseline,
+                "sub" => VAlign::Sub,
+                "super" => VAlign::Super,
+                "text-top" => VAlign::TextTop,
+                "text-bottom" => VAlign::TextBottom,
+                "middle" => VAlign::Middle,
+                "top" => VAlign::Top,
+                "bottom" => VAlign::Bottom,
+                _ => match length(v0, c) {
+                    Some(Len::Auto | Len::Fit) | None => return false,
+                    Some(l) => VAlign::Len(l),
+                },
+            })
         ),
         "text-decoration" | "text-decoration-line" => {
             let mut d = 0;
@@ -2071,20 +2251,25 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             s.flex_reverse = rev;
             true
         }
-        "flex-wrap" => set!(s.flex_wrap, Some(kw == "wrap" || kw == "wrap-reverse")),
+        "flex-wrap" => {
+            s.flex_wrap = kw == "wrap" || kw == "wrap-reverse";
+            s.wrap_reverse = kw == "wrap-reverse";
+            true
+        }
         "flex-flow" => {
-            for v in vals {
-                match v.ident() {
-                    Some("column") | Some("column-reverse") => s.flex_column = true,
-                    Some("row") | Some("row-reverse") => s.flex_column = false,
-                    Some("wrap") | Some("wrap-reverse") => s.flex_wrap = true,
-                    Some("nowrap") => s.flex_wrap = false,
-                    _ => {}
-                }
-            }
+            // O que o atalho não cita volta ao inicial.
+            let has = |k: &str| vals.iter().any(|v| v.is_ident(k));
+            s.flex_column = has("column") || has("column-reverse");
+            s.flex_reverse = has("row-reverse") || has("column-reverse");
+            s.wrap_reverse = has("wrap-reverse");
+            s.flex_wrap = has("wrap") || s.wrap_reverse;
             true
         }
         "justify-content" => set!(s.justify, last_kw(vals).as_deref().and_then(justify_kw)),
+        "align-content" => set!(
+            s.align_content,
+            last_kw(vals).as_deref().and_then(justify_kw)
+        ),
         "align-items" => set!(s.align_items, last_kw(vals).as_deref().and_then(align_kw)),
         "justify-items" => set!(s.justify_items, last_kw(vals).as_deref().and_then(align_kw)),
         "place-items" => match place_pair(vals, align_kw) {
@@ -2111,26 +2296,49 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
             }
             None => false,
         },
-        "place-content" => {
-            if let Some(j) = last_kw(vals).as_deref().and_then(justify_kw) {
+        "place-content" => match place_pair(vals, justify_kw) {
+            Some((a, j)) => {
+                s.align_content = a;
                 s.justify = j;
+                true
             }
-            true
-        }
+            None => false,
+        },
         "gap" | "grid-gap" => {
-            let row = px(v0, c);
-            let col = vals.get(1).map_or(row, |v| px(v, c));
+            let len = |v: &Value| {
+                if v.is_ident("normal") {
+                    Some(0.0)
+                } else {
+                    px(v, c)
+                }
+            };
+            let row = len(v0);
+            let col = vals.get(1).map_or(row, len);
             match (row, col) {
                 (Some(r), Some(cg)) => {
                     s.row_gap = r;
                     s.col_gap = cg;
+                    s.col_gap_normal = vals[vals.len() - 1].is_ident("normal");
                     true
                 }
                 _ => false,
             }
         }
+        "row-gap" | "grid-row-gap" if kw == "normal" => {
+            s.row_gap = 0.0;
+            true
+        }
+        "column-gap" | "grid-column-gap" if kw == "normal" => {
+            s.col_gap = 0.0;
+            s.col_gap_normal = true;
+            true
+        }
         "row-gap" | "grid-row-gap" => set!(s.row_gap, px(v0, c)),
-        "column-gap" | "grid-column-gap" => set!(s.col_gap, px(v0, c)),
+        "column-gap" | "grid-column-gap" => {
+            let ok = set!(s.col_gap, px(v0, c));
+            s.col_gap_normal &= !ok;
+            ok
+        }
         "flex-grow" => set!(s.flex_grow, unitless(v0)),
         "flex-shrink" => set!(s.flex_shrink, unitless(v0)),
         "flex-basis" => set!(
@@ -2185,12 +2393,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         },
         "grid-template-rows" => match grid_cols(vals, c) {
             Some(g) => {
-                s.grid_rows = g.map(|g| {
-                    Arc::new(GridCols {
-                        auto_repeat: false,
-                        ..g
-                    })
-                });
+                s.grid_rows = g.map(Arc::new);
                 true
             }
             None => false,
@@ -2222,11 +2425,35 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 .filter(|v| matches!(v, Value::Str(_)))
                 .cloned()
                 .collect();
-            let sizes: Vec<Value> = rows
-                .iter()
-                .filter(|v| !matches!(v, Value::Str(_)))
-                .cloned()
-                .collect();
+            // Com áreas, uma linha sem tamanho é `auto`.
+            let mut sizes: Vec<Value> = Vec::new();
+            let mut open = false;
+            let mut names = false;
+            for v in rows {
+                match v {
+                    Value::Str(_) => {
+                        if open {
+                            sizes.push(Value::Ident("auto".into()));
+                        }
+                        open = true;
+                    }
+                    v => {
+                        names |= *v == Value::Delim('[');
+                        if names && open && *v == Value::Delim('[') {
+                            sizes.push(Value::Ident("auto".into()));
+                            open = false;
+                        }
+                        if !names {
+                            open = false;
+                        }
+                        names &= *v != Value::Delim(']');
+                        sizes.push(v.clone());
+                    }
+                }
+            }
+            if open {
+                sizes.push(Value::Ident("auto".into()));
+            }
             let areas = if strs.is_empty() {
                 None
             } else {
@@ -2712,7 +2939,15 @@ mod tests {
         assert_eq!(l("10vw"), Some(Len::Px(100.0)));
         assert_eq!(l("calc(100% - 20px)"), Some(Len::Calc(-20.0, 100.0)));
         assert_eq!(l("calc(2 * 8px + 1rem)"), Some(Len::Px(32.0)));
-        assert_eq!(l("min(100%, 1200px)"), Some(Len::Px(1200.0)));
+        // Unidades mistas só se resolvem com o bloco contêiner.
+        let m = |s: &str, base: f32| l(s).unwrap().resolve(base);
+        assert_eq!(m("min(100%, 1200px)", 800.0), Some(800.0));
+        assert_eq!(m("min(100%, 1200px)", 1600.0), Some(1200.0));
+        assert_eq!(m("min(100% - 2rem, 70rem)", 632.0), Some(600.0));
+        assert_eq!(m("calc(100% - max(10%, 20px) * 2)", 100.0), Some(60.0));
+        assert_eq!(m("clamp(10px, 50%, 30px)", 100.0), Some(30.0));
+        assert_eq!(m("clamp(10px, 50%, 30px)", 4.0), Some(10.0));
+        assert_eq!(l("min(100%, 1200px)"), l("min(100%, 1200px)"));
         assert_eq!(l("clamp(10px, 20px, 30px)"), Some(Len::Px(20.0)));
     }
 
@@ -2965,6 +3200,38 @@ mod tests {
         assert_eq!(s.grid_col.span, 2);
         assert!(apply_str(&mut s, "inset", "0"));
         assert_eq!(s.inset, [Len::Px(0.0); 4]);
+    }
+
+    #[test]
+    fn grid_track_lists_with_line_names() {
+        let mut s = ComputedStyle::initial();
+        assert!(apply_str(
+            &mut s,
+            "grid-template-columns",
+            "[tela] minmax(20px, 1fr) [texto-start] repeat(2, [c] 60px) [texto-end] min-content"
+        ));
+        let g = s.grid_cols.clone().unwrap();
+        assert_eq!(g.tracks.len(), 4);
+        assert_eq!(g.tracks[0].min, TrackSize::Len(Len::Px(20.0)));
+        assert_eq!(g.tracks[3].max, TrackSize::MinContent);
+        let names: Vec<(u16, &str)> = g.names.iter().map(|(i, n)| (*i, &**n)).collect();
+        assert_eq!(
+            names,
+            [
+                (0, "tela"),
+                (1, "texto-start"),
+                (1, "c"),
+                (2, "c"),
+                (3, "texto-end")
+            ]
+        );
+        assert!(apply_str(
+            &mut s,
+            "grid-template-columns",
+            "100px repeat(auto-fit, minmax(50px, 1fr))"
+        ));
+        let r = s.grid_cols.as_ref().unwrap().auto_repeat.unwrap();
+        assert_eq!((r.at, r.len, r.fit), (1, 1, true));
     }
 
     #[test]

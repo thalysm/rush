@@ -447,9 +447,15 @@ mod tests {
     fn token_lines() {
         let (t, l) = tokenize_with_lines("a {\n  color: red;\n}\n\nb{x:y}");
         assert_eq!(t.len(), l.len());
-        let b = t.iter().position(|t| *t == Token::Ident("b".into())).unwrap();
+        let b = t
+            .iter()
+            .position(|t| *t == Token::Ident("b".into()))
+            .unwrap();
         assert_eq!(l[b], 4);
-        let color = t.iter().position(|t| *t == Token::Ident("color".into())).unwrap();
+        let color = t
+            .iter()
+            .position(|t| *t == Token::Ident("color".into()))
+            .unwrap();
         assert_eq!(l[color], 1);
     }
 

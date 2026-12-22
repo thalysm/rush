@@ -11,8 +11,8 @@ use std::sync::Arc;
 use rush_css::{parse_color, Value};
 use rush_gfx::Color;
 
-use crate::apply::{bg_position, bg_repeat, bg_size, length};
-use crate::{BgPos, BgSize, ComputedStyle, Len, LenCtx, ListStyle};
+use crate::apply::{auto_tracks, bg_position, bg_repeat, bg_size, length};
+use crate::{BgPos, BgSize, ComputedStyle, Len, LenCtx, ListStyle, Track};
 
 /// Um pedaço de `content` (`::before`/`::after`).
 #[derive(Clone, Debug, PartialEq)]
@@ -180,6 +180,64 @@ pub enum ClipPath {
     Polygon(Vec<(Len, Len)>),
 }
 
+/// Colunas de texto (`columns`, `column-*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Columns {
+    pub count: Option<u16>,
+    /// `column-width` em px.
+    pub width: Option<f32>,
+    /// `column-rule`: largura e cor (`None` = `currentColor`); 0 = nenhuma.
+    pub rule_width: f32,
+    pub rule_visible: bool,
+    pub rule_color: Option<Color>,
+    /// `column-fill: auto` (enche uma coluna de cada vez).
+    pub fill_auto: bool,
+}
+
+/// `grid-auto-*`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridAuto {
+    pub cols: Vec<Track>,
+    pub rows: Vec<Track>,
+    /// `grid-auto-flow: column`.
+    pub by_column: bool,
+    pub dense: bool,
+}
+
+/// Declarações de propriedades do SVG (`fill`, `stroke-width`...), cruas:
+/// quem entende os valores é o rasterizador.
+pub type SvgProps = Vec<(Box<str>, Box<[Value]>)>;
+
+/// Propriedades do SVG aceitas em CSS.
+const SVG_PROPS: &[&str] = &[
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-opacity",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stop-color",
+    "stop-opacity",
+    "clip-rule",
+    "paint-order",
+    "vector-effect",
+    "text-anchor",
+    "dominant-baseline",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "x",
+    "y",
+    "d",
+];
+
 /// Propriedades raras não herdadas.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ext {
@@ -206,6 +264,15 @@ pub struct Ext {
     pub table_layout_fixed: bool,
     /// `content-visibility`: `0` = visible, `1` = auto, `2` = hidden.
     pub content_visibility: u8,
+    pub grid_auto: Option<Arc<GridAuto>>,
+    pub columns: Columns,
+    /// `column-span: all`.
+    pub column_span_all: bool,
+    /// `break-inside: avoid`/`avoid-column`.
+    pub break_inside_avoid: bool,
+    pub svg: SvgProps,
+    /// `clip-path: url(#id)` (só entre elementos SVG).
+    pub clip_path_url: Option<Box<str>>,
 }
 
 /// Par de strings para aspas tipográficas (`quotes`).
@@ -243,6 +310,12 @@ pub struct Inh {
     pub text_indent: Option<Len>,
     /// `user-select: none`.
     pub user_select_none: bool,
+    /// `border-spacing` (x, y) em px.
+    pub border_spacing: [f32; 2],
+    /// `border-collapse: collapse`.
+    pub border_collapse: bool,
+    /// `tab-size` em caracteres (`None` = 8).
+    pub tab_size: Option<f32>,
 }
 
 /// Estilos dos pseudo-elementos de um elemento (só os que alguma regra
@@ -472,6 +545,100 @@ fn snap(k: &str) -> Option<Snap> {
         "end" => Snap::End,
         _ => return None,
     })
+}
+
+fn grid_auto(s: &mut ComputedStyle) -> &mut GridAuto {
+    Arc::make_mut(s.ext_mut().grid_auto.get_or_insert_with(Default::default))
+}
+
+/// Volta uma propriedade deste módulo ao valor de `src` (`inherit`,
+/// `initial`, `unset`). `false`: não é daqui.
+pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
+    macro_rules! inh {
+        ($($f:ident),+) => {{
+            if $(s.inh().$f != src.inh().$f)||+ {
+                let from = src.inh().clone();
+                let to = s.inh_mut();
+                $(to.$f = from.$f;)+
+            }
+        }};
+    }
+    macro_rules! ext {
+        ($($f:ident).+) => {{
+            if s.ext().$($f).+ != src.ext().$($f).+ {
+                s.ext_mut().$($f).+ = src.ext().$($f).+.clone();
+            }
+        }};
+    }
+    match name {
+        "accent-color" => inh!(accent_color),
+        "caret-color" => inh!(caret_color),
+        "quotes" => inh!(quotes),
+        "list-style-image" => inh!(list_style_image),
+        "list-style-position" => inh!(list_inside),
+        "direction" => inh!(rtl),
+        "word-break" => inh!(word_break),
+        "overflow-wrap" | "word-wrap" => inh!(overflow_wrap),
+        "line-break" => inh!(line_break),
+        "-webkit-text-stroke" => inh!(text_stroke_width, text_stroke_color),
+        "-webkit-text-stroke-width" => inh!(text_stroke_width),
+        "-webkit-text-stroke-color" => inh!(text_stroke_color),
+        "-webkit-text-fill-color" => inh!(text_fill_color),
+        "pointer-events" => inh!(pointer_events_none),
+        "text-indent" => inh!(text_indent),
+        "user-select" | "-webkit-user-select" | "-moz-user-select" => inh!(user_select_none),
+        "border-spacing" => inh!(border_spacing),
+        "border-collapse" => inh!(border_collapse),
+        "tab-size" | "-moz-tab-size" => inh!(tab_size),
+        "content" => ext!(content),
+        "counter-reset" => ext!(counter_reset),
+        "counter-increment" => ext!(counter_increment),
+        "counter-set" => ext!(counter_set),
+        "outline" => ext!(outline),
+        "outline-width" => ext!(outline.width),
+        "outline-style" => {
+            ext!(outline.visible);
+            ext!(outline.auto);
+            ext!(outline.dashed);
+        }
+        "outline-color" => ext!(outline.color),
+        "outline-offset" => ext!(outline.offset),
+        "appearance" | "-webkit-appearance" | "-moz-appearance" => ext!(appearance_none),
+        "container" | "container-type" | "container-name" => ext!(container),
+        "scroll-snap-type" => {
+            ext!(scroll.snap_axes);
+            ext!(scroll.snap_mandatory);
+        }
+        "scroll-snap-align" => ext!(scroll.snap_align),
+        "overscroll-behavior" => ext!(scroll.overscroll_contain),
+        "scrollbar-width" => ext!(scroll.scrollbar_width),
+        "scrollbar-color" => ext!(scroll.scrollbar_color),
+        "text-overflow" => ext!(text_overflow_ellipsis),
+        "-webkit-line-clamp" | "line-clamp" => ext!(line_clamp),
+        "clip-path" | "-webkit-clip-path" => {
+            ext!(clip_path);
+            ext!(clip_path_url);
+        }
+        "object-position" => ext!(object_position),
+        "table-layout" => ext!(table_layout_fixed),
+        "content-visibility" => ext!(content_visibility),
+        "grid-auto-columns" | "grid-auto-rows" | "grid-auto-flow" => ext!(grid_auto),
+        "columns" | "column-count" | "column-width" | "column-rule" => ext!(columns),
+        "column-span" => ext!(column_span_all),
+        "break-inside" => ext!(break_inside_avoid),
+        "background-clip"
+        | "-webkit-background-clip"
+        | "background-origin"
+        | "background-attachment" => ext!(bg),
+        n if SVG_PROPS.contains(&n) => {
+            // Herdadas no próprio rasterizador: sem declaração, vale o pai.
+            if s.ext().svg.iter().any(|(k, _)| **k == *n) {
+                s.ext_mut().svg.retain(|(k, _)| **k != *n);
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Propriedades deste módulo. `None`: não é daqui (segue para o resto da
@@ -971,12 +1138,169 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             }
             true
         }
+        "grid-auto-columns" | "grid-auto-rows" => {
+            let Some(list) = auto_tracks(vals, c) else {
+                return Some(false);
+            };
+            let g = grid_auto(s);
+            if name.ends_with("columns") {
+                g.cols = list;
+            } else {
+                g.rows = list;
+            }
+            true
+        }
+        "grid-auto-flow" => {
+            let mut by_column = false;
+            let mut dense = false;
+            for v in vals {
+                match v.ident().map(str::to_ascii_lowercase).as_deref() {
+                    Some("row") => {}
+                    Some("column") => by_column = true,
+                    Some("dense") => dense = true,
+                    _ => return Some(false),
+                }
+            }
+            if by_column || dense || s.ext.is_some() {
+                let g = grid_auto(s);
+                g.by_column = by_column;
+                g.dense = dense;
+            }
+            true
+        }
+        "columns"
+        | "column-count"
+        | "column-width"
+        | "-webkit-columns"
+        | "-webkit-column-count"
+        | "-webkit-column-width" => {
+            let (mut count, mut width) = (None, None);
+            for v in vals {
+                match v {
+                    Value::Number(n) if *n >= 1.0 => count = Some(n.min(1000.0) as u16),
+                    v if v.is_ident("auto") => {}
+                    v => match length(v, c) {
+                        Some(Len::Px(w)) if w > 0.0 => width = Some(w),
+                        _ => return Some(false),
+                    },
+                }
+            }
+            if count.is_some() || width.is_some() || s.ext.is_some() {
+                let e = &mut s.ext_mut().columns;
+                if !name.ends_with("width") {
+                    e.count = count;
+                }
+                if !name.ends_with("count") {
+                    e.width = width;
+                }
+            }
+            true
+        }
+        "column-rule" | "column-rule-width" | "column-rule-style" | "column-rule-color" => {
+            let mut r = s.ext().columns;
+            if name == "column-rule" {
+                r.rule_width = 3.0;
+                r.rule_visible = false;
+                r.rule_color = None;
+            }
+            for v in vals {
+                match v.ident().map(str::to_ascii_lowercase).as_deref() {
+                    Some("none" | "hidden") => r.rule_visible = false,
+                    Some(
+                        "solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset"
+                        | "outset",
+                    ) => r.rule_visible = true,
+                    Some("currentcolor") => r.rule_color = None,
+                    _ => {
+                        if let Some(w) = outline_width(v, c) {
+                            r.rule_width = w;
+                        } else if let Some(col) = parse_color(v) {
+                            r.rule_color = Some(col);
+                        } else {
+                            return Some(false);
+                        }
+                    }
+                }
+            }
+            s.ext_mut().columns = r;
+            true
+        }
+        "column-fill" => {
+            if kw == "auto" || s.ext.is_some() {
+                s.ext_mut().columns.fill_auto = kw == "auto";
+            }
+            true
+        }
+        "column-span" => {
+            if kw == "all" || s.ext.is_some() {
+                s.ext_mut().column_span_all = kw == "all";
+            }
+            true
+        }
+        "break-inside" | "-webkit-column-break-inside" | "page-break-inside" => {
+            let avoid = matches!(kw.as_str(), "avoid" | "avoid-column");
+            if avoid || s.ext.is_some() {
+                s.ext_mut().break_inside_avoid = avoid;
+            }
+            true
+        }
+        "border-spacing" => {
+            let v: Option<Vec<f32>> = vals
+                .iter()
+                .map(|v| match length(v, c) {
+                    Some(Len::Px(p)) if p >= 0.0 => Some(p),
+                    _ => None,
+                })
+                .collect();
+            let v = match v.as_deref() {
+                Some([a]) => [*a, *a],
+                Some([a, b]) => [*a, *b],
+                _ => return Some(false),
+            };
+            if v != s.inh().border_spacing {
+                s.inh_mut().border_spacing = v;
+            }
+            true
+        }
+        "border-collapse" => {
+            let on = match kw.as_str() {
+                "collapse" => true,
+                "separate" => false,
+                _ => return Some(false),
+            };
+            if on != s.inh().border_collapse {
+                s.inh_mut().border_collapse = on;
+            }
+            true
+        }
+        "tab-size" | "-moz-tab-size" => {
+            let n = match v0 {
+                Value::Number(n) if *n >= 0.0 => *n,
+                _ => return Some(false),
+            };
+            if s.inh().tab_size.unwrap_or(8.0) != n {
+                s.inh_mut().tab_size = Some(n);
+            }
+            true
+        }
+        n if SVG_PROPS.contains(&n) => {
+            let list = &mut s.ext_mut().svg;
+            list.retain(|(k, _)| **k != *n);
+            list.push((n.into(), vals.into()));
+            true
+        }
         "-webkit-box-orient" => true,
         "clip-path" | "-webkit-clip-path" => {
             if kw == "none" {
                 if s.ext.is_some() {
                     s.ext_mut().clip_path = None;
+                    s.ext_mut().clip_path_url = None;
                 }
+                return Some(true);
+            }
+            if let Value::Url(u) = v0 {
+                s.ext_mut().clip_path = None;
+                s.ext_mut().clip_path_url = Some(u.clone());
                 return Some(true);
             }
             let Some(cp) = parse_clip_path(v0, c) else {

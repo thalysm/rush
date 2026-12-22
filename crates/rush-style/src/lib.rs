@@ -1009,7 +1009,7 @@ fn has_var(vals: &[Value]) -> bool {
 }
 
 /// Dicas de apresentação vindas de atributos HTML legados (`bgcolor`, `align`...).
-fn presentational_hints(el: &ElementData) -> Vec<Declaration> {
+fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Declaration> {
     let mut css = String::new();
     let tag = &*el.tag;
     if let Some(v) = el.attr("bgcolor") {
@@ -1046,6 +1046,58 @@ fn presentational_hints(el: &ElementData) -> Vec<Declaration> {
             css.push_str(&format!("text-align: {v};"));
         }
     }
+    if matches!(
+        tag,
+        "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "img"
+    ) {
+        let v = match tag {
+            "img" => el.attr("align").filter(|a| {
+                let a = a.trim();
+                ["top", "middle", "bottom"]
+                    .iter()
+                    .any(|k| a.eq_ignore_ascii_case(k))
+            }),
+            _ => el.attr("valign"),
+        };
+        if let Some(v) = v {
+            css.push_str(&format!("vertical-align: {v};"));
+        }
+        if tag == "img" {
+            if let Some(a) = el.attr("align").map(str::trim) {
+                if a.eq_ignore_ascii_case("left") || a.eq_ignore_ascii_case("right") {
+                    css.push_str(&format!("float: {a};"));
+                }
+            }
+        }
+        if el.attr("nowrap").is_some() {
+            css.push_str("white-space: nowrap;");
+        }
+    }
+    if matches!(tag, "td" | "th") {
+        // `cellpadding` fica na tabela, mas vale para as células dela.
+        let mut up = doc.parent(id);
+        while let Some(p) = up {
+            let Some(e) = doc.element(p) else { break };
+            if &*e.tag == "table" {
+                if let Some(n) = e
+                    .attr("cellpadding")
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                {
+                    css.push_str(&format!("padding: {n}px;"));
+                }
+                break;
+            }
+            up = doc.parent(p);
+        }
+    }
+    if tag == "table" {
+        if let Some(n) = el
+            .attr("cellspacing")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+        {
+            css.push_str(&format!("border-spacing: {n}px;"));
+        }
+    }
     if matches!(tag, "table")
         && el
             .attr("align")
@@ -1080,6 +1132,16 @@ fn presentational_hints(el: &ElementData) -> Vec<Declaration> {
     } else {
         parse_declarations(&css)
     }
+}
+
+/// A página roda com JavaScript? (ver [`set_scripting`])
+static SCRIPTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Avisa que os scripts das páginas rodam: `style="opacity:0"` passa a valer
+/// como está (com JS, quem mostra o elemento é a própria página; menus e
+/// camadas fechadas continuam invisíveis).
+pub fn set_scripting(on: bool) {
+    SCRIPTING.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Sem JavaScript, animações de entrada (framer-motion e afins) nunca rodam e
@@ -1271,12 +1333,14 @@ impl<'a> Cascade<'a> {
                 }
             }
         }
-        let hints = presentational_hints(el);
+        let hints = presentational_hints(doc, id, el);
         for d in &hints {
             matched.push((1, 0, 0, 0, d));
         }
         let mut inline = el.attr("style").map(parse_declarations).unwrap_or_default();
-        hide_entry_animation(&mut inline);
+        if !SCRIPTING.load(std::sync::atomic::Ordering::Relaxed) {
+            hide_entry_animation(&mut inline);
+        }
         for d in &inline {
             matched.push((1, UNLAYERED, u32::MAX, u32::MAX, d));
         }
@@ -1908,9 +1972,15 @@ fn apply_keyword_or_value(
             k.as_str(),
             "inherit" | "initial" | "unset" | "revert" | "revert-layer"
         ) {
+            if name == "all" {
+                copy_all(s, &k, parent);
+                return;
+            }
             let initial = ComputedStyle::initial();
             let src = match (k.as_str(), parent) {
                 ("inherit", Some(p)) => p,
+                ("initial", _) => &initial,
+                (_, Some(p)) if is_inherited(name) => p,
                 _ => &initial,
             };
             copy_property(s, src, name);
@@ -1920,7 +1990,115 @@ fn apply_keyword_or_value(
     apply::apply(s, name, vals, c);
 }
 
+/// Propriedades herdadas (para `unset`/`revert`).
+fn is_inherited(name: &str) -> bool {
+    matches!(
+        name,
+        "color"
+            | "font"
+            | "line-height"
+            | "text-align"
+            | "text-align-last"
+            | "text-indent"
+            | "text-shadow"
+            | "text-transform"
+            | "text-wrap"
+            | "text-wrap-mode"
+            | "text-wrap-style"
+            | "white-space"
+            | "letter-spacing"
+            | "visibility"
+            | "list-style"
+            | "list-style-type"
+            | "list-style-image"
+            | "list-style-position"
+            | "accent-color"
+            | "caret-color"
+            | "quotes"
+            | "direction"
+            | "word-break"
+            | "overflow-wrap"
+            | "word-wrap"
+            | "line-break"
+            | "-webkit-text-stroke"
+            | "-webkit-text-stroke-width"
+            | "-webkit-text-stroke-color"
+            | "-webkit-text-fill-color"
+            | "pointer-events"
+            | "user-select"
+            | "-webkit-user-select"
+            | "border-spacing"
+            | "border-collapse"
+            | "tab-size"
+    ) || name.starts_with("font-")
+}
+
+/// `all: initial | inherit | unset | revert`: tudo menos `direction` e as
+/// variáveis.
+fn copy_all(s: &mut ComputedStyle, k: &str, parent: Option<&ComputedStyle>) {
+    let rtl = s.inh().rtl;
+    *s = match (k, parent) {
+        ("inherit", Some(p)) => ComputedStyle {
+            // Marcas do motor não são propriedades.
+            anchor: false,
+            will_animate: false,
+            paint_tag: 0,
+            tag_node: 0,
+            pseudo: None,
+            ..p.clone()
+        },
+        ("initial", _) | (_, None) => ComputedStyle::initial(),
+        (_, Some(p)) => ComputedStyle::inherit_from(p),
+    };
+    if s.inh().rtl != rtl {
+        s.inh_mut().rtl = rtl;
+    }
+}
+
 fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
+    let name = apply::physical(name);
+    if ext::copy(s, src, name) {
+        return;
+    }
+    let side = |n: &str| {
+        ["top", "right", "bottom", "left"]
+            .iter()
+            .position(|x| *x == n)
+    };
+    if let Some(i) = side(name) {
+        s.inset[i] = src.inset[i];
+        return;
+    }
+    if let Some(i) = name.strip_prefix("margin-").and_then(side) {
+        s.margin[i] = src.margin[i];
+        return;
+    }
+    if let Some(i) = name.strip_prefix("padding-").and_then(side) {
+        s.padding[i] = src.padding[i];
+        return;
+    }
+    if let Some(rest) = name.strip_prefix("border-") {
+        let (sd, prop) = rest.split_once('-').unwrap_or((rest, ""));
+        let range = match (side(sd), rest) {
+            (Some(i), _) => Some((i..i + 1, prop)),
+            (None, "width" | "style" | "color") => Some((0..4, rest)),
+            _ => None,
+        };
+        if let Some((sides, prop)) = range {
+            for i in sides {
+                if matches!(prop, "" | "width") {
+                    s.border_width[i] = src.border_width[i];
+                }
+                if matches!(prop, "" | "style") {
+                    s.border_style[i] = src.border_style[i];
+                }
+                if matches!(prop, "" | "color") {
+                    s.border_color[i] = src.border_color[i];
+                }
+            }
+            return;
+        }
+    }
     match name {
         "color" => s.color = src.color,
         "background-color" => s.background = src.background,
@@ -2010,7 +2188,173 @@ fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
         "width" => s.width = src.width,
         "height" => s.height = src.height,
         "max-width" => s.max_width = src.max_width,
-        "text-decoration" => s.decoration = src.decoration,
+        "min-width" => s.min_width = src.min_width,
+        "min-height" => s.min_height = src.min_height,
+        "max-height" => s.max_height = src.max_height,
+        "text-decoration" | "text-decoration-line" => s.decoration = src.decoration,
+        "vertical-align" => s.valign = src.valign,
+        "font" => {
+            s.font_size = src.font_size;
+            s.font_weight = src.font_weight;
+            s.italic = src.italic;
+            s.mono = src.mono;
+            s.families = src.families;
+            s.line_height = src.line_height;
+            s.font_variants = src.font_variants;
+        }
+        "inset" => s.inset = src.inset,
+        "inset-inline" => {
+            s.inset[LEFT] = src.inset[LEFT];
+            s.inset[RIGHT] = src.inset[RIGHT];
+        }
+        "inset-block" => {
+            s.inset[TOP] = src.inset[TOP];
+            s.inset[BOTTOM] = src.inset[BOTTOM];
+        }
+        "margin-inline" => {
+            s.margin[LEFT] = src.margin[LEFT];
+            s.margin[RIGHT] = src.margin[RIGHT];
+        }
+        "margin-block" => {
+            s.margin[TOP] = src.margin[TOP];
+            s.margin[BOTTOM] = src.margin[BOTTOM];
+        }
+        "padding-inline" => {
+            s.padding[LEFT] = src.padding[LEFT];
+            s.padding[RIGHT] = src.padding[RIGHT];
+        }
+        "padding-block" => {
+            s.padding[TOP] = src.padding[TOP];
+            s.padding[BOTTOM] = src.padding[BOTTOM];
+        }
+        "border-top-left-radius" | "border-start-start-radius" => s.radius[0] = src.radius[0],
+        "border-top-right-radius" | "border-start-end-radius" => s.radius[1] = src.radius[1],
+        "border-bottom-right-radius" | "border-end-end-radius" => s.radius[2] = src.radius[2],
+        "border-bottom-left-radius" | "border-end-start-radius" => s.radius[3] = src.radius[3],
+        "overflow" => {
+            s.overflow = src.overflow;
+            s.overflow_scroll = src.overflow_scroll;
+        }
+        "overflow-x" | "overflow-y" => {
+            let i = usize::from(name.ends_with('y'));
+            s.overflow[i] = src.overflow[i];
+            s.overflow_scroll[i] = src.overflow_scroll[i];
+        }
+        "object-fit" => s.object_fit = src.object_fit,
+        "aspect-ratio" => s.aspect_ratio = src.aspect_ratio,
+        "background-blend-mode" => s.bg_blend = src.bg_blend,
+        "box-sizing" => s.border_box = src.border_box,
+        "text-transform" => s.text_transform = src.text_transform,
+        "list-style-type" => s.list_style = src.list_style,
+        "list-style" => {
+            s.list_style = src.list_style;
+            ext::copy(s, src, "list-style-image");
+            ext::copy(s, src, "list-style-position");
+        }
+        "flex-direction" => {
+            s.flex_column = src.flex_column;
+            s.flex_reverse = src.flex_reverse;
+        }
+        "flex-wrap" => {
+            s.flex_wrap = src.flex_wrap;
+            s.wrap_reverse = src.wrap_reverse;
+        }
+        "flex-flow" => {
+            s.flex_column = src.flex_column;
+            s.flex_reverse = src.flex_reverse;
+            s.flex_wrap = src.flex_wrap;
+            s.wrap_reverse = src.wrap_reverse;
+        }
+        "flex" => {
+            s.flex_grow = src.flex_grow;
+            s.flex_shrink = src.flex_shrink;
+            s.flex_basis = src.flex_basis;
+        }
+        "flex-grow" => s.flex_grow = src.flex_grow,
+        "flex-shrink" => s.flex_shrink = src.flex_shrink,
+        "flex-basis" => s.flex_basis = src.flex_basis,
+        "order" => s.order = src.order,
+        "justify-content" => s.justify = src.justify,
+        "align-content" => s.align_content = src.align_content,
+        "align-items" => s.align_items = src.align_items,
+        "align-self" => s.align_self = src.align_self,
+        "justify-items" => s.justify_items = src.justify_items,
+        "justify-self" => s.justify_self = src.justify_self,
+        "place-content" => {
+            s.align_content = src.align_content;
+            s.justify = src.justify;
+        }
+        "place-items" => {
+            s.align_items = src.align_items;
+            s.justify_items = src.justify_items;
+        }
+        "place-self" => {
+            s.align_self = src.align_self;
+            s.justify_self = src.justify_self;
+        }
+        "gap" | "grid-gap" => {
+            s.row_gap = src.row_gap;
+            s.col_gap = src.col_gap;
+            s.col_gap_normal = src.col_gap_normal;
+        }
+        "row-gap" | "grid-row-gap" => s.row_gap = src.row_gap,
+        "column-gap" | "grid-column-gap" => {
+            s.col_gap = src.col_gap;
+            s.col_gap_normal = src.col_gap_normal;
+        }
+        "grid-template-columns" => s.grid_cols = src.grid_cols.clone(),
+        "grid-template-rows" => s.grid_rows = src.grid_rows.clone(),
+        "grid-template-areas" => s.grid_areas = src.grid_areas.clone(),
+        "grid-template" | "grid" => {
+            s.grid_cols = src.grid_cols.clone();
+            s.grid_rows = src.grid_rows.clone();
+            s.grid_areas = src.grid_areas.clone();
+            if name == "grid" {
+                ext::copy(s, src, "grid-auto-flow");
+            }
+        }
+        "grid-area" | "grid-column" | "grid-row" | "grid-column-start" | "grid-column-end"
+        | "grid-row-start" | "grid-row-end" => {
+            let rows = !name.starts_with("grid-column");
+            let cols = !name.starts_with("grid-row");
+            let mut names = s.grid_names.as_deref().cloned().unwrap_or_default();
+            let from = src.grid_names.as_deref().cloned().unwrap_or_default();
+            let ends = |i: usize| match i {
+                0 => !name.ends_with("-end"),
+                _ => !name.ends_with("-start"),
+            };
+            for (on, to, of, n, nf) in [
+                (
+                    rows,
+                    &mut s.grid_row,
+                    src.grid_row,
+                    &mut names.row,
+                    from.row,
+                ),
+                (
+                    cols,
+                    &mut s.grid_col,
+                    src.grid_col,
+                    &mut names.col,
+                    from.col,
+                ),
+            ] {
+                if !on {
+                    continue;
+                }
+                let [n0, n1] = nf;
+                if ends(0) {
+                    to.start = of.start;
+                    n[0] = n0;
+                }
+                if ends(1) {
+                    to.end = of.end;
+                    n[1] = n1;
+                }
+                to.span = of.span;
+            }
+            s.grid_names = (names != GridNames::default()).then(|| Arc::new(names));
+        }
         _ => {}
     }
 }
@@ -2234,6 +2578,52 @@ mod tests {
         // Sem pseudo-elementos gerados, nada é copiado.
         let (doc2, st2) = styles_for("<p>x</p>", "p::before { color: red }");
         assert!(materialize_pseudos(&doc2, &st2).is_none());
+    }
+
+    #[test]
+    fn css_wide_keywords_reset_any_property() {
+        let (doc, st) = styles_for(
+            "<div id=p><p id=a>x</p><button id=b>y</button><i id=c>z</i></div>",
+            "#p{color:#f00;height:40px;text-align:right}\
+             p{margin:5px;padding:3px} #a{margin-top:unset;padding-inline-start:initial;height:inherit;color:unset}\
+             #b{border:2px solid;min-width:9px;background-color:#00f} #b{all:unset}\
+             #c{color:initial;border-bottom:1px solid;border-bottom-width:unset}",
+        );
+        let a = st.get(by_id(&doc, "a")).unwrap();
+        assert_eq!(a.margin[TOP], Len::Px(0.0));
+        assert_eq!(a.margin[LEFT], Len::Px(5.0));
+        assert_eq!(
+            (a.padding[LEFT], a.padding[RIGHT]),
+            (Len::Px(0.0), Len::Px(3.0))
+        );
+        assert_eq!(a.height, Len::Px(40.0));
+        assert_eq!(
+            a.color,
+            Color::rgb(255, 0, 0),
+            "unset herda o que é herdado"
+        );
+        let b = st.get(by_id(&doc, "b")).unwrap();
+        assert_eq!(b.display, Display::Inline);
+        assert_eq!((b.has_border(), b.min_width), (false, Len::Auto));
+        assert!(b.background.is_transparent());
+        assert_eq!(b.color, Color::rgb(255, 0, 0));
+        assert_eq!(b.text_align, TextAlign::Right);
+        assert_eq!(st.get(by_id(&doc, "c")).unwrap().color, Color::BLACK);
+    }
+
+    #[test]
+    fn closed_details_and_legacy_table_attributes() {
+        let (doc, st) = styles_for(
+            "<details><summary id=s>a</summary><p id=p>b</p></details>\
+             <table cellpadding=7 cellspacing=0><tr><td id=t valign=top>x</td></tr></table>",
+            "",
+        );
+        let get = |id| st.get(by_id(&doc, id)).unwrap();
+        assert_eq!(get("p").display, Display::None);
+        assert_ne!(get("s").display, Display::None);
+        assert_eq!(get("t").padding[LEFT], Len::Px(7.0));
+        assert_eq!(get("t").valign, VAlign::Top);
+        assert_eq!(get("t").inh().border_spacing, [0.0; 2]);
     }
 
     #[test]

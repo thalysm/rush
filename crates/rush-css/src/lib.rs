@@ -60,7 +60,8 @@ pub fn values_to_css(vals: &[Value]) -> String {
         let sep = i > 0
             && !matches!(v, Value::Comma)
             && !(i == 1 && matches!(vals[0], Value::Delim('-') | Value::Delim('+')))
-            && !(matches!(v, Value::Delim(_)) && !matches!(v, Value::Delim('-') | Value::Delim('+')));
+            && !(matches!(v, Value::Delim(_))
+                && !matches!(v, Value::Delim('-') | Value::Delim('+')));
         if sep {
             out.push(' ');
         }
@@ -405,6 +406,9 @@ fn convert(t: &[Token], i: &mut usize, in_func: bool) -> Vec<Value> {
             Token::Comma => out.push(Value::Comma),
             Token::Delim('/') => out.push(Value::Slash),
             Token::Delim(c) => out.push(Value::Delim(*c)),
+            // Nomes de linha do grid: `[conteudo-start]`.
+            Token::LBracket => out.push(Value::Delim('[')),
+            Token::RBracket => out.push(Value::Delim(']')),
             _ => {}
         }
     }
@@ -858,9 +862,7 @@ impl<'a> Parser<'a> {
             return 0;
         }
         let idx = (at - base) / size;
-        self.lines
-            .get(idx.saturating_sub(1))
-            .map_or(0, |l| l + 1)
+        self.lines.get(idx.saturating_sub(1)).map_or(0, |l| l + 1)
     }
 
     /// Corpo de uma regra de estilo: declarações próprias primeiro, depois as

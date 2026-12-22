@@ -1655,7 +1655,14 @@ impl Live {
                 // Ícone: rasteriza de novo no mesmo tamanho com a cor nova.
                 let c = shown.color;
                 if c != drawn {
-                    *image = Arc::new(rush_svg::rasterize(doc, svg, image.width, image.height, c));
+                    *image = Arc::new(rush_layout::raster_svg(
+                        doc,
+                        &self.base,
+                        svg,
+                        image.width,
+                        image.height,
+                        c,
+                    ));
                     self.colors[ci].svg = Some((svg, c));
                     let list = if slot.fixed {
                         &self.tree.fixed

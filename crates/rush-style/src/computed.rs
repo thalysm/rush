@@ -57,6 +57,76 @@ pub enum Len {
     Calc(f32, f32),
     /// `fit-content`, `max-content`, `min-content`: encolhe até o conteúdo.
     Fit,
+    /// `min()`/`max()`/`clamp()` que misturam px e porcentagem: só dá para
+    /// resolver com o bloco contêiner em mãos.
+    Expr(LenExprId),
+}
+
+/// Expressão de comprimento guardada na tabela global (assim `Len` continua
+/// pequeno e `Copy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LenExprId(u32);
+
+/// Árvore de uma expressão de comprimento.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LenExpr {
+    /// px + porcentagem.
+    Lin(f32, f32),
+    /// Soma de termos com peso.
+    Sum(Vec<(f32, LenExpr)>),
+    Min(Vec<LenExpr>),
+    Max(Vec<LenExpr>),
+}
+
+static EXPRS: std::sync::RwLock<Vec<LenExpr>> = std::sync::RwLock::new(Vec::new());
+
+impl LenExpr {
+    pub fn eval(&self, base: f32) -> f32 {
+        match self {
+            LenExpr::Lin(px, p) => px + base * p / 100.0,
+            LenExpr::Sum(v) => v.iter().map(|(k, e)| k * e.eval(base)).sum(),
+            LenExpr::Min(v) => v.iter().map(|e| e.eval(base)).fold(f32::INFINITY, f32::min),
+            LenExpr::Max(v) => v
+                .iter()
+                .map(|e| e.eval(base))
+                .fold(f32::NEG_INFINITY, f32::max),
+        }
+    }
+
+    /// Depende do bloco contêiner?
+    fn has_pct(&self) -> bool {
+        match self {
+            LenExpr::Lin(_, p) => *p != 0.0,
+            LenExpr::Sum(v) => v.iter().any(|(_, e)| e.has_pct()),
+            LenExpr::Min(v) | LenExpr::Max(v) => v.iter().any(LenExpr::has_pct),
+        }
+    }
+
+    /// O comprimento equivalente; só o que não é linear vai para a tabela.
+    pub fn into_len(self) -> Len {
+        if !self.has_pct() {
+            return Len::Px(self.eval(0.0));
+        }
+        if let LenExpr::Lin(px, p) = self {
+            return if px == 0.0 {
+                Len::Pct(p)
+            } else {
+                Len::Calc(px, p)
+            };
+        }
+        let find = |v: &[LenExpr]| v.iter().position(|e| *e == self);
+        if let Some(i) = EXPRS.read().ok().and_then(|v| find(&v)) {
+            return Len::Expr(LenExprId(i as u32));
+        }
+        let Ok(mut v) = EXPRS.write() else {
+            return Len::Auto;
+        };
+        let i = find(&v).unwrap_or_else(|| {
+            v.push(self.clone());
+            v.len() - 1
+        });
+        Len::Expr(LenExprId(i as u32))
+    }
 }
 
 impl Len {
@@ -66,7 +136,16 @@ impl Len {
             Len::Px(v) => Some(v),
             Len::Pct(p) => Some(base * p / 100.0),
             Len::Calc(px, p) => Some(px + base * p / 100.0),
+            Len::Expr(id) => EXPRS
+                .read()
+                .ok()
+                .and_then(|v| v.get(id.0 as usize).map(|e| e.eval(base))),
         }
+    }
+
+    /// Depende do tamanho do bloco contêiner (`%`, `calc()` com `%`...)?
+    pub fn is_relative(self) -> bool {
+        matches!(self, Len::Pct(_) | Len::Calc(..) | Len::Expr(_))
     }
 
     pub fn or_zero(self, base: f32) -> f32 {
@@ -151,6 +230,8 @@ pub enum TextAlign {
     Left,
     Right,
     Center,
+    /// `justify`: estica os espaços de todas as linhas menos a última.
+    Justify,
     /// `-webkit-center` (de `<center>` e `align=center`): centraliza o texto
     /// e também os blocos filhos de largura definida, como uma tabela.
     BlockCenter,
@@ -215,6 +296,8 @@ pub enum LineHeight {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Justify {
+    /// `normal`/`stretch`: no começo, com as trilhas `auto` esticadas.
+    Stretch,
     Start,
     End,
     Center,
@@ -230,6 +313,23 @@ pub enum Align {
     Start,
     End,
     Center,
+    Baseline,
+}
+
+/// `vertical-align` de caixas inline e células de tabela.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum VAlign {
+    #[default]
+    Baseline,
+    Sub,
+    Super,
+    TextTop,
+    TextBottom,
+    Middle,
+    Top,
+    Bottom,
+    /// Comprimento acima da linha de base (`%` da altura de linha).
+    Len(Len),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +338,7 @@ pub enum ObjectFit {
     Cover,
     Contain,
     None,
+    ScaleDown,
 }
 
 /// `background-size` / `mask-size`.
@@ -326,27 +427,54 @@ pub enum BgImage {
     Url(Arc<str>),
 }
 
-/// Tamanho máximo de uma trilha de grid.
+/// Tamanho mínimo ou máximo de uma trilha de grid.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TrackMax {
-    Px(f32),
-    Pct(f32),
+pub enum TrackSize {
+    /// Comprimento fixo ou relativo ao contêiner.
+    Len(Len),
+    /// Só como máximo.
     Fr(f32),
     Auto,
+    MinContent,
+    MaxContent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Track {
-    /// Mínimo em px; `None` = automático (conteúdo).
-    pub min: Option<f32>,
-    pub max: TrackMax,
+    pub min: TrackSize,
+    pub max: TrackSize,
+    /// `fit-content(limite)`.
+    pub fit: Option<Len>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct GridCols {
+impl Track {
+    pub const AUTO: Track = Track {
+        min: TrackSize::Auto,
+        max: TrackSize::Auto,
+        fit: None,
+    };
+}
+
+/// `repeat(auto-fill | auto-fit, ...)` dentro de uma lista de trilhas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoRepeat {
+    /// Primeira trilha repetida e quantas são.
+    pub at: u16,
+    pub len: u16,
+    /// `auto-fit`: trilhas repetidas sem itens somem.
+    pub fit: bool,
+}
+
+/// `grid-template-columns`/`-rows`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridTracks {
+    /// Trilhas na ordem; as de [`AutoRepeat`] aparecem uma vez.
     pub tracks: Vec<Track>,
-    /// `repeat(auto-fill | auto-fit, ...)`: as trilhas se repetem até encher.
-    pub auto_repeat: bool,
+    pub auto_repeat: Option<AutoRepeat>,
+    /// Nomes de linha: (linha 0-based em `tracks`, nome).
+    pub names: Vec<(u16, Arc<str>)>,
+    /// `subgrid`: usa as trilhas do grid pai.
+    pub subgrid: bool,
 }
 
 /// `grid-template-areas`: retângulos nomeados, com linhas e colunas
@@ -488,6 +616,8 @@ pub struct ComputedStyle {
     pub text_balance: bool,
     pub line_height: LineHeight,
     pub text_align: TextAlign,
+    /// `vertical-align`.
+    pub valign: VAlign,
     pub decoration: u8,
     pub white_space: WhiteSpace,
     pub text_transform: TextTransform,
@@ -521,20 +651,24 @@ pub struct ComputedStyle {
     pub flex_column: bool,
     pub flex_reverse: bool,
     pub flex_wrap: bool,
+    /// `flex-wrap: wrap-reverse`: linhas de baixo para cima.
+    pub wrap_reverse: bool,
     pub justify: Justify,
+    pub align_content: Justify,
     pub align_items: Align,
     pub align_self: Option<Align>,
     pub justify_items: Align,
     pub justify_self: Option<Align>,
     pub row_gap: f32,
     pub col_gap: f32,
+    /// `column-gap: normal` (0 em flex/grid, 1em entre colunas de texto).
+    pub col_gap_normal: bool,
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub flex_basis: Len,
     pub order: i32,
-    pub grid_cols: Option<Arc<GridCols>>,
-    /// `grid-template-rows` (mesmas trilhas que as colunas).
-    pub grid_rows: Option<Arc<GridCols>>,
+    pub grid_cols: Option<Arc<GridTracks>>,
+    pub grid_rows: Option<Arc<GridTracks>>,
     pub grid_areas: Option<Arc<GridAreas>>,
     pub grid_col: GridPlace,
     pub grid_row: GridPlace,
@@ -548,6 +682,9 @@ pub struct ComputedStyle {
     /// layout a registra em `LayoutTree::links` com [`anchor_href`]. Nunca
     /// vem da cascata.
     pub anchor: bool,
+    /// Era inline antes de virar bloco por `position` ou `float`: decide a
+    /// posição estática de um absoluto.
+    pub was_inline: bool,
     /// O motor vai animar opacidade/transformação/filtro do elemento (como
     /// `will-change`): o layout abre uma camada própria marcada com o
     /// elemento (`Layer::owner`), cria contexto de empilhamento e contém os
@@ -623,6 +760,7 @@ impl ComputedStyle {
             text_balance: false,
             line_height: LineHeight::Normal,
             text_align: TextAlign::Left,
+            valign: VAlign::Baseline,
             decoration: 0,
             white_space: WhiteSpace::Normal,
             text_transform: TextTransform::None,
@@ -649,13 +787,16 @@ impl ComputedStyle {
             flex_column: false,
             flex_reverse: false,
             flex_wrap: false,
-            justify: Justify::Start,
+            wrap_reverse: false,
+            justify: Justify::Stretch,
+            align_content: Justify::Stretch,
             align_items: Align::Stretch,
             align_self: None,
             justify_items: Align::Stretch,
             justify_self: None,
             row_gap: 0.0,
             col_gap: 0.0,
+            col_gap_normal: true,
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Len::Auto,
@@ -669,6 +810,7 @@ impl ComputedStyle {
             animation: None,
             transition: None,
             anchor: false,
+            was_inline: false,
             will_animate: false,
             paint_tag: 0,
             tag_node: 0,
@@ -848,6 +990,7 @@ impl ComputedStyle {
             self.float = Float::None;
         }
         if self.is_out_of_flow() || self.float != Float::None {
+            self.was_inline = !self.display.is_block_level();
             self.display = match self.display {
                 Display::Inline | Display::InlineBlock => Display::Block,
                 Display::InlineFlex => Display::Flex,

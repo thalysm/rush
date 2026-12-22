@@ -96,6 +96,7 @@ fn len(l: Len, base: f32) -> String {
         Len::Pct(p) if base > 0.0 => px(base * p / 100.0),
         Len::Pct(p) => format!("{}%", num(p)),
         Len::Calc(a, p) => px(a + base * p / 100.0),
+        Len::Expr(_) => px(l.or_zero(base)),
     }
 }
 
@@ -124,6 +125,7 @@ fn align(a: Align) -> &'static str {
         Align::Start => "flex-start",
         Align::End => "flex-end",
         Align::Center => "center",
+        Align::Baseline => "baseline",
     }
 }
 
@@ -181,6 +183,7 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
             TextAlign::Left => "start",
             TextAlign::Right => "right",
             TextAlign::Center => "center",
+            TextAlign::Justify => "justify",
             TextAlign::BlockCenter => "-webkit-center",
         }
         .into(),
@@ -240,7 +243,8 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
         "flex-basis" => len(st.flex_basis, parent_w),
         "order" => st.order.to_string(),
         "justify-content" => match st.justify {
-            Justify::Start => "normal",
+            Justify::Stretch => "normal",
+            Justify::Start => "flex-start",
             Justify::End => "flex-end",
             Justify::Center => "center",
             Justify::SpaceBetween => "space-between",

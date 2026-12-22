@@ -672,18 +672,25 @@ impl Page {
         if faces.is_empty() {
             return Vec::new();
         }
+        // O texto dos `::before`/`::after` (ícones de fontes como a Font
+        // Awesome) e o das shadow roots só existe no documento materializado.
+        let gen = rush_style::materialize_pseudos(&self.doc, styles);
+        let (doc, styles) = match &gen {
+            Some((d, s)) => (d, s),
+            None => (&self.doc, styles),
+        };
         // Caracteres da página e combinações (famílias, peso, itálico) usadas
         // por elementos visíveis que têm texto.
         let mut chars = CharSet::new();
         let mut used: HashSet<([u32; 4], u16, bool)> = HashSet::new();
-        for n in self.doc.descendants(NodeId::ROOT) {
-            let NodeData::Text(t) = self.doc.data(n) else {
+        for n in doc.descendants(NodeId::ROOT) {
+            let NodeData::Text(t) = doc.data(n) else {
                 continue;
             };
             if t.trim().is_empty() {
                 continue;
             }
-            let Some(p) = self.doc.parent(n) else {
+            let Some(p) = doc.parent(n) else {
                 continue;
             };
             let Some(s) = styles.get(p) else { continue };
@@ -700,8 +707,8 @@ impl Page {
             used.insert((s.families, s.font_weight, s.italic));
         }
         // Controles de formulário mostram texto de atributos.
-        for n in self.doc.descendants(NodeId::ROOT) {
-            let Some(e) = self.doc.element(n) else {
+        for n in doc.descendants(NodeId::ROOT) {
+            let Some(e) = doc.element(n) else {
                 continue;
             };
             if !matches!(&*e.tag, "input" | "button" | "textarea" | "select") {
@@ -1217,13 +1224,27 @@ fn svg_picture(text: &str) -> Option<Picture> {
         _ => (300.0, 150.0),
     };
     let k = 2.0f32.min(2048.0 / w.max(h).max(1.0));
-    let img = rush_svg::rasterize(
-        &doc,
-        root,
+    let (pw, ph) = (
         (w * k).ceil().max(1.0) as u32,
         (h * k).ceil().max(1.0) as u32,
-        Color::BLACK,
     );
+    // Só faz a cascata se o desenho traz a própria folha de estilos.
+    let sheets: Vec<_> = doc
+        .descendants(root)
+        .filter(|&n| doc.is_tag(n, "style"))
+        .map(|n| rush_css::parse_stylesheet(&doc.text_content(n)))
+        .collect();
+    let img = if sheets.is_empty() {
+        rush_svg::rasterize(&doc, root, pw, ph, Color::BLACK)
+    } else {
+        let ctx = StyleContext {
+            viewport_w: w,
+            viewport_h: h,
+            dark: false,
+        };
+        let styles = compute_styles(&doc, &sheets, &ctx);
+        rush_layout::raster_svg(&doc, &styles, root, pw, ph, Color::BLACK)
+    };
     let meet = vb.len() == 4
         && !e
             .attr("preserveAspectRatio")
@@ -1656,6 +1677,27 @@ mod tests {
         assert_eq!(reqs[1].desc.weight, (700, 700));
         assert!((reqs[2].desc.size_adjust - 1.1).abs() < 1e-6);
         assert_eq!(reqs[0].desc.family, rush_gfx::family::id("P"));
+    }
+
+    #[test]
+    fn font_requests_include_generated_content() {
+        // Ícone clássico: elemento vazio, glifo de uso privado no `::before`.
+        let css = "@font-face{font-family:Icones;src:url(i.woff2);unicode-range:U+E000-F8FF}\
+             @font-face{font-family:Outra;src:url(o.woff2)}\
+             .i::before{font-family:Icones;content:'\\f007'} .x::after{font-family:Outra;content:none}";
+        let mut m = HashMap::new();
+        m.insert(
+            "http://t/index.html",
+            (
+                "text/html",
+                "<link rel=stylesheet href=s.css><p>texto</p><i class=i></i><i class=x></i>",
+            ),
+        );
+        m.insert("http://t/s.css", ("text/css", css));
+        let page = load("http://t/index.html", &FakeLoader(m)).unwrap();
+        let reqs = page.font_requests();
+        assert_eq!(reqs.len(), 1, "{reqs:#?}");
+        assert_eq!(reqs[0].desc.family, rush_gfx::family::id("Icones"));
     }
 
     #[test]

@@ -1618,7 +1618,9 @@ impl Renderer {
         // e recebem o canal. As páginas de erro do navegador seguem a
         // preferência de JS (o script delas é nosso: "Avançado").
         let privileged = !error && crate::privileged::is_privileged(&page.url);
-        let js = ((self.cfg.js && (error || !page.url.starts_with("about:"))) || privileged)
+        let js_on = (self.cfg.js && (error || !page.url.starts_with("about:"))) || privileged;
+        rush_style::set_scripting(js_on);
+        let js = js_on
             .then(|| {
                 let local_storage = self.preloaded_storage.take().unwrap_or_default();
                 let tx = Mutex::new(self.tx.clone());

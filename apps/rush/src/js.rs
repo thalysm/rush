@@ -143,6 +143,7 @@ pub fn run_for_shot(
     m: &dyn TextMeasurer,
     opts: &ShotOptions,
 ) -> String {
+    rush_style::set_scripting(true);
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(opts.budget_ms);
     let port = Arc::new(ShotPort {

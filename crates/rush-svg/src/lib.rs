@@ -1,761 +1,894 @@
 //! Rasterizador SVG próprio.
 //!
-//! Cobre o que ícones e logotipos usam: `path` (todos os comandos, inclusive
-//! arcos), `circle`, `ellipse`, `rect`, `line`, `polyline`, `polygon`, grupos
-//! com `transform`, atributos de apresentação herdados, `style` inline e
-//! `currentColor`. Preenchimento nonzero/evenodd com antisserrilhado (4
-//! sub-linhas por pixel e cobertura horizontal exata); contornos viram
-//! polígonos (um quadrilátero por segmento mais juntas redondas) preenchidos
-//! como união.
+//! Cobre o que ícones, logotipos e ilustrações usam: `path` (todos os
+//! comandos, inclusive arcos), formas básicas, grupos com `transform`,
+//! `<svg>` aninhado, `<use>`/`<symbol>`, degradês lineares e radiais,
+//! `clipPath`, `mask`, opacidade de grupo, juntas, pontas e tracejado de
+//! contornos, e `currentColor`. As propriedades de apresentação vêm dos
+//! atributos e, quando quem chama passa os estilos, do CSS da página
+//! ([`NodeCss`]). Preenchimento nonzero/evenodd com antisserrilhado (4
+//! sub-linhas por pixel e cobertura horizontal exata).
 //!
-//! Fora do escopo: texto, `<use>`, máscaras, filtros e padrões. Degradês usam
-//! a primeira cor.
+//! Fora do escopo: texto, imagens embutidas, filtros, padrões e marcadores.
+//! Um preenchimento com `url()` que não se resolve usa a cor de reserva ou
+//! não pinta, como manda a especificação.
 
-use rush_css::{parse_color, parse_value};
+mod path;
+mod raster;
+
+use std::cell::OnceCell;
+use std::collections::HashMap;
+
+use path::{ellipse_pts, nums, parse_path, parse_transform, Mat};
+use raster::{dash, stroke, Cap, Join, Kind, Pen, Poly, Pt, Shader, Spread, Surface};
+use rush_css::{parse_color, parse_value, Value};
 use rush_dom::{Document, ElementData, NodeData, NodeId};
-use rush_gfx::{Color, Image};
+use rush_gfx::{Affine, Color, Image};
 
-/// Matriz afim 2D: (a, b, c, d, e, f) como no SVG.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Mat([f32; 6]);
-
-impl Mat {
-    const ID: Mat = Mat([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-
-    fn mul(self, o: Mat) -> Mat {
-        let [a, b, c, d, e, f] = self.0;
-        let [a2, b2, c2, d2, e2, f2] = o.0;
-        Mat([
-            a * a2 + c * b2,
-            b * a2 + d * b2,
-            a * c2 + c * d2,
-            b * c2 + d * d2,
-            a * e2 + c * f2 + e,
-            b * e2 + d * f2 + f,
-        ])
-    }
-
-    fn apply(&self, x: f32, y: f32) -> (f32, f32) {
-        let [a, b, c, d, e, f] = self.0;
-        (a * x + c * y + e, b * x + d * y + f)
-    }
-
-    /// Escala média (para larguras de contorno).
-    fn scale(&self) -> f32 {
-        let [a, b, c, d, ..] = self.0;
-        ((a * d - b * c).abs()).sqrt()
-    }
+/// Estilo CSS de um elemento do desenho.
+#[derive(Clone, Debug)]
+pub struct NodeCss<'a> {
+    /// Propriedades do SVG declaradas (`fill`, `stroke-width`...).
+    pub props: &'a [(Box<str>, Box<[Value]>)],
+    pub color: Color,
+    /// `display: none`.
+    pub hidden: bool,
+    /// `visibility: hidden`.
+    pub invisible: bool,
+    pub opacity: f32,
+    pub transform: Option<Affine>,
+    /// `clip-path: url(#id)`.
+    pub clip: Option<&'a str>,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Estilos CSS por elemento.
+pub type CssOf<'a> = &'a dyn Fn(NodeId) -> Option<NodeCss<'a>>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Paint {
     None,
+    Current,
     Color(Color),
+    /// Degradê, com a cor de reserva de `url(#x) cor`.
+    Server(NodeId),
 }
 
-/// Atributos de apresentação herdáveis.
-#[derive(Clone, Copy, Debug)]
+/// Propriedades de apresentação herdáveis.
+#[derive(Clone, Debug)]
 struct Pres {
     fill: Paint,
     stroke: Paint,
     stroke_width: f32,
-    round_cap: bool,
+    cap: Cap,
+    join: Join,
+    miter: f32,
+    dash: Vec<f32>,
+    dash_offset: f32,
     evenodd: bool,
-    opacity: f32,
+    clip_evenodd: bool,
     fill_opacity: f32,
     stroke_opacity: f32,
+    visible: bool,
     current: Color,
 }
 
-/// Número de ponto flutuante no estilo SVG: `-1.5e-3`, `.5.5` = `.5 .5`.
-fn number(s: &[u8], i: &mut usize) -> Option<f32> {
-    while *i < s.len() && (s[*i].is_ascii_whitespace() || s[*i] == b',') {
-        *i += 1;
-    }
-    let start = *i;
-    if *i < s.len() && (s[*i] == b'-' || s[*i] == b'+') {
-        *i += 1;
-    }
-    let mut dot = false;
-    let mut digits = false;
-    while *i < s.len() {
-        match s[*i] {
-            b'0'..=b'9' => digits = true,
-            b'.' if !dot => dot = true,
-            _ => break,
-        }
-        *i += 1;
-    }
-    if digits && *i < s.len() && (s[*i] == b'e' || s[*i] == b'E') {
-        let save = *i;
-        *i += 1;
-        if *i < s.len() && (s[*i] == b'-' || s[*i] == b'+') {
-            *i += 1;
-        }
-        if *i < s.len() && s[*i].is_ascii_digit() {
-            while *i < s.len() && s[*i].is_ascii_digit() {
-                *i += 1;
-            }
-        } else {
-            *i = save;
-        }
-    }
-    if !digits {
-        *i = start;
-        return None;
-    }
-    std::str::from_utf8(&s[start..*i]).ok()?.parse().ok()
+/// Efeitos de um elemento (não herdados).
+#[derive(Clone, Debug)]
+struct Own {
+    opacity: f32,
+    clip: Option<NodeId>,
+    mask: Option<NodeId>,
+    transform: Mat,
+    hidden: bool,
 }
 
-/// Flag de arco: um único `0` ou `1`, mesmo sem separador (`a1 1 0 011 1`).
-fn flag(s: &[u8], i: &mut usize) -> Option<bool> {
-    while *i < s.len() && (s[*i].is_ascii_whitespace() || s[*i] == b',') {
-        *i += 1;
-    }
-    let v = match s.get(*i)? {
-        b'0' => false,
-        b'1' => true,
-        _ => return None,
-    };
-    *i += 1;
-    Some(v)
+/// Atributo com a grafia do SVG ou em minúsculas (como sai do HTML).
+fn at<'e>(e: &'e ElementData, n: &str) -> Option<&'e str> {
+    e.attr(n).or_else(|| e.attr(&n.to_ascii_lowercase()))
 }
 
-/// Polilinhas (em coordenadas do usuário) de um atributo `d`.
-fn parse_path(d: &str, tol: f32) -> Vec<(Vec<(f32, f32)>, bool)> {
-    let s = d.as_bytes();
-    let mut out: Vec<(Vec<(f32, f32)>, bool)> = Vec::new();
-    let mut cur: Vec<(f32, f32)> = Vec::new();
-    let (mut x, mut y) = (0.0f32, 0.0f32);
-    let (mut sx, mut sy) = (0.0f32, 0.0f32);
-    // Último ponto de controle (para S/T).
-    let mut last_c: Option<(f32, f32)> = None;
-    let mut last_q: Option<(f32, f32)> = None;
-    let mut cmd = b'M';
-    let mut i = 0;
-    let flush = |cur: &mut Vec<(f32, f32)>, out: &mut Vec<(Vec<(f32, f32)>, bool)>, closed| {
-        if cur.len() > 1 {
-            out.push((std::mem::take(cur), closed));
-        } else {
-            cur.clear();
-        }
-    };
-    loop {
-        while i < s.len() && (s[i].is_ascii_whitespace() || s[i] == b',') {
-            i += 1;
-        }
-        if i >= s.len() {
-            break;
-        }
-        if s[i].is_ascii_alphabetic() {
-            cmd = s[i];
-            i += 1;
-            if cmd == b'Z' || cmd == b'z' {
-                if !cur.is_empty() {
-                    cur.push((sx, sy));
-                }
-                flush(&mut cur, &mut out, true);
-                x = sx;
-                y = sy;
-                last_c = None;
-                last_q = None;
-                continue;
-            }
-        }
-        let rel = cmd.is_ascii_lowercase();
-        let (ox, oy) = if rel { (x, y) } else { (0.0, 0.0) };
-        let start_len = i;
-        macro_rules! n {
-            () => {
-                match number(s, &mut i) {
-                    Some(v) => v,
-                    None => break,
-                }
-            };
-        }
-        match cmd.to_ascii_uppercase() {
-            b'M' => {
-                let (nx, ny) = (ox + n!(), oy + n!());
-                flush(&mut cur, &mut out, false);
-                x = nx;
-                y = ny;
-                sx = x;
-                sy = y;
-                cur.push((x, y));
-                // Pares seguintes de um M são L.
-                cmd = if rel { b'l' } else { b'L' };
-                last_c = None;
-                last_q = None;
-            }
-            b'L' => {
-                x = ox + n!();
-                y = oy + n!();
-                if cur.is_empty() {
-                    cur.push((sx, sy));
-                }
-                cur.push((x, y));
-                last_c = None;
-                last_q = None;
-            }
-            b'H' => {
-                x = ox + n!();
-                if cur.is_empty() {
-                    cur.push((sx, sy));
-                }
-                cur.push((x, y));
-                last_c = None;
-                last_q = None;
-            }
-            b'V' => {
-                y = oy + n!();
-                if cur.is_empty() {
-                    cur.push((sx, sy));
-                }
-                cur.push((x, y));
-                last_c = None;
-                last_q = None;
-            }
-            b'C' | b'S' => {
-                let (x1, y1) = if cmd.eq_ignore_ascii_case(&b'C') {
-                    (ox + n!(), oy + n!())
-                } else {
-                    match last_c {
-                        Some((cx, cy)) => (2.0 * x - cx, 2.0 * y - cy),
-                        None => (x, y),
-                    }
-                };
-                let (x2, y2) = (ox + n!(), oy + n!());
-                let (x3, y3) = (ox + n!(), oy + n!());
-                if cur.is_empty() {
-                    cur.push((x, y));
-                }
-                cubic(&mut cur, (x, y), (x1, y1), (x2, y2), (x3, y3), tol);
-                last_c = Some((x2, y2));
-                last_q = None;
-                x = x3;
-                y = y3;
-            }
-            b'Q' | b'T' => {
-                let (x1, y1) = if cmd.eq_ignore_ascii_case(&b'Q') {
-                    (ox + n!(), oy + n!())
-                } else {
-                    match last_q {
-                        Some((cx, cy)) => (2.0 * x - cx, 2.0 * y - cy),
-                        None => (x, y),
-                    }
-                };
-                let (x2, y2) = (ox + n!(), oy + n!());
-                if cur.is_empty() {
-                    cur.push((x, y));
-                }
-                // Quadrática como cúbica equivalente.
-                let c1 = (x + 2.0 / 3.0 * (x1 - x), y + 2.0 / 3.0 * (y1 - y));
-                let c2 = (x2 + 2.0 / 3.0 * (x1 - x2), y2 + 2.0 / 3.0 * (y1 - y2));
-                cubic(&mut cur, (x, y), c1, c2, (x2, y2), tol);
-                last_q = Some((x1, y1));
-                last_c = None;
-                x = x2;
-                y = y2;
-            }
-            b'A' => {
-                let rx = n!().abs();
-                let ry = n!().abs();
-                let rot = n!();
-                let Some(large) = flag(s, &mut i) else { break };
-                let Some(sweep) = flag(s, &mut i) else { break };
-                let (x2, y2) = (ox + n!(), oy + n!());
-                if cur.is_empty() {
-                    cur.push((x, y));
-                }
-                arc(&mut cur, (x, y), rx, ry, rot, large, sweep, (x2, y2), tol);
-                x = x2;
-                y = y2;
-                last_c = None;
-                last_q = None;
-            }
-            _ => break,
-        }
-        if i == start_len {
-            break;
-        }
-    }
-    flush(&mut cur, &mut out, false);
-    out
+fn href(e: &ElementData) -> Option<&str> {
+    e.attr("href")
+        .or_else(|| e.attr("xlink:href"))
+        .and_then(|h| h.trim().strip_prefix('#'))
 }
 
-fn cubic(
-    out: &mut Vec<(f32, f32)>,
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    p3: (f32, f32),
-    tol: f32,
-) {
-    let len = dist(p0, p1) + dist(p1, p2) + dist(p2, p3);
-    let n = ((len / tol).sqrt().ceil() as usize).clamp(2, 64);
-    for k in 1..=n {
-        let t = k as f32 / n as f32;
-        let u = 1.0 - t;
-        let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-        out.push((
-            a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0,
-            a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1,
-        ));
-    }
-}
-
-fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
-    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
-}
-
-/// Arco elíptico (parametrização por extremos, SVG 1.1 apêndice F.6).
-#[allow(clippy::too_many_arguments)]
-fn arc(
-    out: &mut Vec<(f32, f32)>,
-    p0: (f32, f32),
-    mut rx: f32,
-    mut ry: f32,
-    rot_deg: f32,
-    large: bool,
-    sweep: bool,
-    p1: (f32, f32),
-    tol: f32,
-) {
-    if rx < 1e-6 || ry < 1e-6 || dist(p0, p1) < 1e-6 {
-        out.push(p1);
-        return;
-    }
-    let phi = rot_deg.to_radians();
-    let (sin, cos) = phi.sin_cos();
-    let dx = (p0.0 - p1.0) / 2.0;
-    let dy = (p0.1 - p1.1) / 2.0;
-    let x1 = cos * dx + sin * dy;
-    let y1 = -sin * dx + cos * dy;
-    let lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
-    if lambda > 1.0 {
-        let k = lambda.sqrt();
-        rx *= k;
-        ry *= k;
-    }
-    let num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1;
-    let den = rx * rx * y1 * y1 + ry * ry * x1 * x1;
-    let mut co = (num / den).max(0.0).sqrt();
-    if large == sweep {
-        co = -co;
-    }
-    let cxp = co * rx * y1 / ry;
-    let cyp = -co * ry * x1 / rx;
-    let cx = cos * cxp - sin * cyp + (p0.0 + p1.0) / 2.0;
-    let cy = sin * cxp + cos * cyp + (p0.1 + p1.1) / 2.0;
-    let ang = |ux: f32, uy: f32, vx: f32, vy: f32| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
-    let t1 = ang(1.0, 0.0, (x1 - cxp) / rx, (y1 - cyp) / ry);
-    let mut dt = ang(
-        (x1 - cxp) / rx,
-        (y1 - cyp) / ry,
-        (-x1 - cxp) / rx,
-        (-y1 - cyp) / ry,
-    );
-    if !sweep && dt > 0.0 {
-        dt -= std::f32::consts::TAU;
-    } else if sweep && dt < 0.0 {
-        dt += std::f32::consts::TAU;
-    }
-    let len = dt.abs() * rx.max(ry);
-    let n = ((len / tol).sqrt().ceil() as usize * 2).clamp(2, 96);
-    for k in 1..=n {
-        let t = t1 + dt * k as f32 / n as f32;
-        let (st, ct) = t.sin_cos();
-        out.push((
-            cx + cos * rx * ct - sin * ry * st,
-            cy + sin * rx * ct + cos * ry * st,
-        ));
-    }
-}
-
-fn ellipse_pts(cx: f32, cy: f32, rx: f32, ry: f32, tol: f32) -> Vec<(f32, f32)> {
-    let n = (((rx.max(ry) / tol).sqrt() * 6.0).ceil() as usize).clamp(12, 128);
-    (0..=n)
-        .map(|k| {
-            let t = std::f32::consts::TAU * k as f32 / n as f32;
-            (cx + rx * t.cos(), cy + ry * t.sin())
-        })
-        .collect()
-}
-
-fn attr_f(e: &ElementData, n: &str) -> Option<f32> {
-    let v = e.attr(n)?.trim();
-    let v = v.trim_end_matches("px");
+/// Comprimento em px do usuário; `%` contra `base`.
+fn len(v: &str, base: f32) -> Option<f32> {
+    let v = v.trim();
     if let Some(p) = v.strip_suffix('%') {
-        return p.trim().parse::<f32>().ok().map(|p| p / 100.0 * 24.0);
+        return p.trim().parse::<f32>().ok().map(|p| p / 100.0 * base);
+    }
+    for (unit, k) in [
+        ("px", 1.0),
+        ("em", 16.0),
+        ("pt", 4.0 / 3.0),
+        ("mm", 96.0 / 25.4),
+    ] {
+        if let Some(n) = v.strip_suffix(unit) {
+            return n.trim().parse::<f32>().ok().map(|n| n * k);
+        }
     }
     v.parse().ok()
 }
 
-fn nums(v: &str) -> Vec<f32> {
-    let s = v.as_bytes();
-    let mut i = 0;
-    let mut out = Vec::new();
-    while let Some(n) = number(s, &mut i) {
-        out.push(n);
+/// Um valor CSS como comprimento.
+fn css_len(v: &Value, base: f32) -> Option<f32> {
+    match v {
+        Value::Number(n) => Some(*n),
+        Value::Percent(p) => Some(p / 100.0 * base),
+        Value::Dim(n, u) => match &**u {
+            "px" => Some(*n),
+            "em" | "rem" => Some(n * 16.0),
+            "pt" => Some(n * 4.0 / 3.0),
+            _ => None,
+        },
+        _ => None,
     }
-    out
 }
 
-fn parse_transform(v: &str) -> Mat {
-    let mut m = Mat::ID;
-    let mut rest = v;
-    while let Some(open) = rest.find('(') {
-        let name = rest[..open]
-            .trim()
-            .trim_start_matches(',')
-            .trim()
-            .to_ascii_lowercase();
-        let Some(close) = rest[open..].find(')') else {
-            break;
-        };
-        let a = nums(&rest[open + 1..open + close]);
-        let g = |i: usize, d: f32| a.get(i).copied().unwrap_or(d);
-        let t = match name.as_str() {
-            "matrix" if a.len() == 6 => Mat([a[0], a[1], a[2], a[3], a[4], a[5]]),
-            "translate" => Mat([1.0, 0.0, 0.0, 1.0, g(0, 0.0), g(1, 0.0)]),
-            "scale" => Mat([g(0, 1.0), 0.0, 0.0, g(1, g(0, 1.0)), 0.0, 0.0]),
-            "rotate" => {
-                let (s, c) = g(0, 0.0).to_radians().sin_cos();
-                let r = Mat([c, s, -s, c, 0.0, 0.0]);
-                if a.len() == 3 {
-                    Mat([1.0, 0.0, 0.0, 1.0, a[1], a[2]])
-                        .mul(r)
-                        .mul(Mat([1.0, 0.0, 0.0, 1.0, -a[1], -a[2]]))
-                } else {
-                    r
-                }
-            }
-            "skewx" => Mat([1.0, 0.0, g(0, 0.0).to_radians().tan(), 1.0, 0.0, 0.0]),
-            "skewy" => Mat([1.0, g(0, 0.0).to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
-            _ => Mat::ID,
-        };
-        m = m.mul(t);
-        rest = &rest[open + close + 1..];
-    }
-    m
+/// `opacity` e afins: número ou porcentagem.
+fn ratio(v: &Value) -> Option<f32> {
+    css_len(v, 1.0).map(|v| v.clamp(0.0, 1.0))
 }
 
 struct Ctx<'a> {
     doc: &'a Document,
-    /// Cores de degradês por id (`fill="url(#g)"` usa a primeira parada).
-    grads: Vec<(String, Color)>,
+    css: Option<CssOf<'a>>,
+    /// Elementos do documento por `id`.
+    ids: OnceCell<HashMap<&'a str, NodeId>>,
+    /// Tamanho da área de desenho atual (base das porcentagens).
+    view: (f32, f32),
+    depth: u32,
 }
 
-impl Ctx<'_> {
-    fn paint(&self, v: &str, p: &Pres) -> Option<Paint> {
-        let v = v.trim();
-        if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("transparent") {
-            return Some(Paint::None);
-        }
-        if v.eq_ignore_ascii_case("currentcolor") {
-            return Some(Paint::Color(p.current));
-        }
-        if let Some(rest) = v.strip_prefix("url(") {
-            let id = rest
-                .trim_end_matches(')')
-                .trim_matches(|c| c == '\'' || c == '"' || c == '#');
-            let id = id.split(')').next().unwrap_or(id);
-            return Some(
-                self.grads
-                    .iter()
-                    .find(|(g, _)| g == id)
-                    .map_or(Paint::Color(p.current), |(_, c)| Paint::Color(*c)),
-            );
-        }
-        let vals = parse_value(v);
-        parse_color(vals.first()?).map(Paint::Color)
+impl<'a> Ctx<'a> {
+    fn by_id(&self, id: &str) -> Option<NodeId> {
+        self.ids
+            .get_or_init(|| {
+                let mut m = HashMap::new();
+                for n in self.doc.descendants(NodeId::ROOT) {
+                    if let Some(id) = self.doc.element(n).and_then(|e| e.id()) {
+                        m.entry(id).or_insert(n);
+                    }
+                }
+                m
+            })
+            .get(id)
+            .copied()
     }
 
-    /// Aplica atributos e `style` de `e` sobre `p`.
-    fn pres(&self, e: &ElementData, mut p: Pres) -> Pres {
-        let mut props: Vec<(String, String)> = Vec::new();
-        for n in [
+    fn url(&self, v: &[Value]) -> Option<NodeId> {
+        let id = v.iter().find_map(|v| match v {
+            Value::Url(u) => Some(&**u),
+            Value::Func(n, a) if n.eq_ignore_ascii_case("url") => match a.first() {
+                Some(Value::Str(s)) => Some(&**s),
+                _ => None,
+            },
+            _ => None,
+        })?;
+        self.by_id(id.rsplit_once('#').map_or(id, |(_, i)| i))
+    }
+
+    fn paint(&self, v: &[Value]) -> Option<Paint> {
+        let first = v.first()?;
+        let is_url = matches!(first, Value::Url(_))
+            || matches!(first, Value::Func(n, _) if n.eq_ignore_ascii_case("url"));
+        if is_url {
+            let server = self.url(v).filter(|&n| {
+                self.doc
+                    .tag(n)
+                    .is_some_and(|t| t.to_ascii_lowercase().ends_with("gradient"))
+            });
+            return Some(match server {
+                Some(n) => Paint::Server(n),
+                None => self.paint(&v[1..]).unwrap_or(Paint::None),
+            });
+        }
+        if first.is_ident("none") {
+            return Some(Paint::None);
+        }
+        if first.is_ident("currentcolor") {
+            return Some(Paint::Current);
+        }
+        parse_color(first).map(Paint::Color)
+    }
+
+    /// Aplica uma propriedade; `inherit` e afins ficam com o herdado.
+    fn set(&self, p: &mut Pres, own: &mut Own, k: &str, v: &[Value]) {
+        let Some(first) = v.first() else { return };
+        let diag = ((self.view.0.powi(2) + self.view.1.powi(2)) / 2.0).sqrt();
+        let word = |w: &str| first.is_ident(w);
+        match k {
+            "color" => {
+                if let Some(c) = parse_color(first) {
+                    p.current = c;
+                }
+            }
+            "fill" => p.fill = self.paint(v).unwrap_or(p.fill),
+            "stroke" => p.stroke = self.paint(v).unwrap_or(p.stroke),
+            "stroke-width" => p.stroke_width = css_len(first, diag).unwrap_or(p.stroke_width),
+            "stroke-linecap" => {
+                p.cap = if word("round") {
+                    Cap::Round
+                } else if word("square") {
+                    Cap::Square
+                } else if word("butt") {
+                    Cap::Butt
+                } else {
+                    p.cap
+                }
+            }
+            "stroke-linejoin" => {
+                p.join = if word("round") {
+                    Join::Round
+                } else if word("bevel") {
+                    Join::Bevel
+                } else if word("miter") {
+                    Join::Miter
+                } else {
+                    p.join
+                }
+            }
+            "stroke-miterlimit" => p.miter = css_len(first, 1.0).unwrap_or(p.miter),
+            "stroke-dasharray" => {
+                if !word("inherit") {
+                    p.dash = v.iter().filter_map(|v| css_len(v, diag)).collect();
+                }
+            }
+            "stroke-dashoffset" => p.dash_offset = css_len(first, diag).unwrap_or(p.dash_offset),
+            "fill-rule" => p.evenodd = word("evenodd"),
+            "clip-rule" => p.clip_evenodd = word("evenodd"),
+            "fill-opacity" => p.fill_opacity = ratio(first).unwrap_or(p.fill_opacity),
+            "stroke-opacity" => p.stroke_opacity = ratio(first).unwrap_or(p.stroke_opacity),
+            "visibility" => p.visible = word("visible") || (p.visible && word("inherit")),
+            "opacity" => own.opacity = ratio(first).unwrap_or(1.0),
+            "display" => own.hidden = word("none"),
+            "clip-path" => own.clip = self.url(v),
+            "mask" => own.mask = self.url(v),
+            _ => {}
+        }
+    }
+
+    /// Propriedades de `n` a partir das herdadas `p`.
+    fn pres(&self, n: NodeId, e: &ElementData, p: &Pres) -> (Pres, Own) {
+        const ATTRS: [&str; 19] = [
             "color",
             "fill",
             "stroke",
             "stroke-width",
             "stroke-linecap",
+            "stroke-linejoin",
+            "stroke-miterlimit",
+            "stroke-dasharray",
+            "stroke-dashoffset",
             "fill-rule",
-            "opacity",
+            "clip-rule",
             "fill-opacity",
             "stroke-opacity",
-        ] {
-            if let Some(v) = e.attr(n) {
-                props.push((n.to_string(), v.to_string()));
+            "visibility",
+            "opacity",
+            "display",
+            "clip-path",
+            "mask",
+            "transform",
+        ];
+        let mut p = p.clone();
+        let mut own = Own {
+            opacity: 1.0,
+            clip: None,
+            mask: None,
+            transform: Mat::ID,
+            hidden: false,
+        };
+        for a in &e.attrs {
+            let name = &*a.name;
+            if name == "transform" {
+                own.transform = parse_transform(&a.value);
+            } else if ATTRS.contains(&name) {
+                self.set(&mut p, &mut own, name, &parse_value(&a.value));
             }
         }
-        if let Some(st) = e.attr("style") {
-            for decl in st.split(';') {
-                if let Some((k, v)) = decl.split_once(':') {
-                    props.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        match self.css.and_then(|f| f(n)) {
+            Some(c) => {
+                p.current = c.color;
+                p.visible = !c.invisible;
+                for (k, v) in c.props {
+                    self.set(&mut p, &mut own, k, v);
+                }
+                own.hidden |= c.hidden;
+                if c.opacity < 1.0 {
+                    own.opacity = c.opacity;
+                }
+                if let Some(m) = c.transform {
+                    own.transform = Mat([m.a, m.b, m.c, m.d, m.e, m.f]);
+                }
+                if let Some(id) = c.clip {
+                    own.clip = self.by_id(id);
                 }
             }
-        }
-        let f = |v: &str| v.trim().trim_end_matches("px").parse::<f32>().ok();
-        for (k, v) in &props {
-            match k.as_str() {
-                "color" => {
-                    if let Some(c) = parse_value(v).first().and_then(parse_color) {
-                        p.current = c;
+            None => {
+                for d in e.attr("style").unwrap_or("").split(';') {
+                    if let Some((k, v)) = d.split_once(':') {
+                        let k = k.trim().to_ascii_lowercase();
+                        self.set(&mut p, &mut own, &k, &parse_value(v));
                     }
                 }
-                "fill" => p.fill = self.paint(v, &p).unwrap_or(p.fill),
-                "stroke" => p.stroke = self.paint(v, &p).unwrap_or(p.stroke),
-                "stroke-width" => p.stroke_width = f(v).unwrap_or(p.stroke_width),
-                "stroke-linecap" => p.round_cap = v.trim() == "round",
-                "fill-rule" => p.evenodd = v.trim() == "evenodd",
-                "opacity" => p.opacity *= f(v).unwrap_or(1.0),
-                "fill-opacity" => p.fill_opacity = f(v).unwrap_or(1.0),
-                "stroke-opacity" => p.stroke_opacity = f(v).unwrap_or(1.0),
-                _ => {}
             }
         }
-        p
+        (p, own)
     }
-}
 
-/// Superfície de desenho com alfa pré-multiplicado em f32.
-struct Surface {
-    w: usize,
-    h: usize,
-    px: Vec<[f32; 4]>,
-}
+    /// Propriedade solta de um elemento (`stop-color`, `r`...): CSS, depois
+    /// o atributo.
+    fn prop(&self, n: NodeId, e: &ElementData, name: &str) -> Option<Vec<Value>> {
+        if let Some(c) = self.css.and_then(|f| f(n)) {
+            if let Some((_, v)) = c.props.iter().rev().find(|(k, _)| &**k == name) {
+                return Some(v.to_vec());
+            }
+        } else if let Some(v) = e.attr("style").and_then(|s| {
+            s.split(';').find_map(|d| {
+                let (k, v) = d.split_once(':')?;
+                (k.trim().eq_ignore_ascii_case(name)).then_some(v)
+            })
+        }) {
+            return Some(parse_value(v));
+        }
+        at(e, name).map(parse_value)
+    }
 
-type Edge = (f32, f32, f32, f32, f32); // x0, y0, x1, y1, direção
+    fn geo(&self, n: NodeId, e: &ElementData, name: &str, base: f32) -> Option<f32> {
+        css_len(self.prop(n, e, name)?.first()?, base)
+    }
 
-impl Surface {
-    /// Preenche polígonos (já em px do dispositivo) com a regra dada.
-    fn fill(&mut self, polys: &[Vec<(f32, f32)>], evenodd: bool, c: Color, alpha: f32) {
-        let mut edges: Vec<Edge> = Vec::new();
-        let (mut ymin, mut ymax) = (f32::MAX, f32::MIN);
-        for poly in polys {
-            for k in 0..poly.len() {
-                let a = poly[k];
-                let b = poly[(k + 1) % poly.len()];
-                if (a.1 - b.1).abs() < 1e-6 {
+    /// Cor ou degradê para preencher algo com a caixa `bbox` (no espaço do
+    /// usuário, que `m` leva ao dispositivo).
+    fn shader(&self, paint: Paint, p: &Pres, m: Mat, bbox: [f32; 4]) -> Option<Shader> {
+        let solid = |c: Color| Shader::Solid([c.r, c.g, c.b, c.a].map(|v| v as f32 / 255.0));
+        match paint {
+            Paint::None => None,
+            Paint::Current => Some(solid(p.current)),
+            Paint::Color(c) => Some(solid(c)),
+            Paint::Server(n) => self.gradient(n, p, m, bbox),
+        }
+    }
+
+    fn gradient(&self, n: NodeId, p: &Pres, m: Mat, bbox: [f32; 4]) -> Option<Shader> {
+        // O degradê e os que ele referencia: atributos e paradas que faltam
+        // vêm do próximo da cadeia.
+        let mut chain = vec![n];
+        while let Some(next) = chain
+            .last()
+            .and_then(|&n| self.doc.element(n))
+            .and_then(href)
+            .and_then(|id| self.by_id(id))
+            .filter(|n| !chain.contains(n) && chain.len() < 8)
+        {
+            chain.push(next);
+        }
+        let attr = |name: &str| {
+            chain
+                .iter()
+                .find_map(|&n| self.doc.element(n).and_then(|e| at(e, name)))
+        };
+        let user = attr("gradientUnits").is_some_and(|v| v.trim() == "userSpaceOnUse");
+        let (bw, bh) = if user { self.view } else { (1.0, 1.0) };
+        let mut to_dev = m;
+        if !user {
+            if bbox[2] <= 0.0 || bbox[3] <= 0.0 {
+                return None;
+            }
+            to_dev = to_dev.mul(Mat([bbox[2], 0.0, 0.0, bbox[3], bbox[0], bbox[1]]));
+        }
+        if let Some(t) = attr("gradientTransform") {
+            to_dev = to_dev.mul(parse_transform(t));
+        }
+        let get = |name: &str, base: f32, d: f32| {
+            attr(name).and_then(|v| len(v, base)).unwrap_or(d * base)
+        };
+        let diag = ((bw * bw + bh * bh) / 2.0).sqrt();
+        let radial = self
+            .doc
+            .tag(n)
+            .is_some_and(|t| t.eq_ignore_ascii_case("radialgradient"));
+        let kind = if radial {
+            let c = (get("cx", bw, 0.5), get("cy", bh, 0.5));
+            let r = get("r", diag, 0.5);
+            let f = (
+                attr("fx").and_then(|v| len(v, bw)).unwrap_or(c.0),
+                attr("fy").and_then(|v| len(v, bh)).unwrap_or(c.1),
+            );
+            // Foco fora do círculo: encosta na borda.
+            let d = path::dist(c, f);
+            let f = if d > r * 0.999 && d > 0.0 {
+                let k = r * 0.999 / d;
+                (c.0 + (f.0 - c.0) * k, c.1 + (f.1 - c.1) * k)
+            } else {
+                f
+            };
+            Kind::Radial { c, r, f }
+        } else {
+            Kind::Linear {
+                a: (get("x1", bw, 0.0), get("y1", bh, 0.0)),
+                b: (get("x2", bw, 1.0), get("y2", bh, 0.0)),
+            }
+        };
+        let mut stops: Vec<(f32, [f32; 4])> = Vec::new();
+        for &g in &chain {
+            for s in self.doc.element_children(g) {
+                let Some(e) = self.doc.element(s).filter(|e| &*e.tag == "stop") else {
                     continue;
-                }
-                let (dir, a, b) = if a.1 < b.1 { (1.0, a, b) } else { (-1.0, b, a) };
-                ymin = ymin.min(a.1);
-                ymax = ymax.max(b.1);
-                edges.push((a.0, a.1, b.0, b.1, dir));
+                };
+                let o = e.attr("offset").and_then(|v| len(v, 1.0)).unwrap_or(0.0);
+                let color = self.prop(s, e, "stop-color");
+                let current = self.css.and_then(|f| f(s)).map_or(p.current, |c| c.color);
+                let c = match color.as_deref().and_then(|v| v.first()) {
+                    Some(v) if v.is_ident("currentcolor") => current,
+                    Some(v) => parse_color(v).unwrap_or(Color::BLACK),
+                    None => Color::BLACK,
+                };
+                let a = self
+                    .prop(s, e, "stop-opacity")
+                    .and_then(|v| ratio(v.first()?))
+                    .unwrap_or(1.0);
+                let mut c = [c.r, c.g, c.b, c.a].map(|v| v as f32 / 255.0);
+                c[3] *= a;
+                let min = stops.last().map_or(0.0, |s| s.0);
+                stops.push((o.clamp(0.0, 1.0).max(min), c));
+            }
+            if !stops.is_empty() {
+                break;
             }
         }
-        if edges.is_empty() {
+        let last = stops.last()?.1;
+        let Some(inv) = to_dev.invert() else {
+            return Some(Shader::Solid(last));
+        };
+        Some(Shader::Gradient {
+            inv,
+            kind,
+            stops,
+            spread: match attr("spreadMethod").map(str::trim) {
+                Some("reflect") => Spread::Reflect,
+                Some("repeat") => Spread::Repeat,
+                _ => Spread::Pad,
+            },
+        })
+    }
+
+    /// Contorno geométrico de uma forma, no espaço do usuário.
+    fn shape(&self, n: NodeId, e: &ElementData, tol: f32) -> Vec<Poly> {
+        let (vw, vh) = self.view;
+        let diag = ((vw * vw + vh * vh) / 2.0).sqrt();
+        let x = |k: &str| self.geo(n, e, k, vw).unwrap_or(0.0);
+        let y = |k: &str| self.geo(n, e, k, vh).unwrap_or(0.0);
+        match e.tag.to_ascii_lowercase().as_str() {
+            "path" => e.attr("d").map(|d| parse_path(d, tol)).unwrap_or_default(),
+            "circle" => {
+                let r = self.geo(n, e, "r", diag).unwrap_or(0.0);
+                if r <= 0.0 {
+                    return Vec::new();
+                }
+                vec![(ellipse_pts(x("cx"), y("cy"), r, r, tol), true)]
+            }
+            "ellipse" => {
+                let (rx, ry) = (x("rx"), y("ry"));
+                if rx <= 0.0 || ry <= 0.0 {
+                    return Vec::new();
+                }
+                vec![(ellipse_pts(x("cx"), y("cy"), rx, ry, tol), true)]
+            }
+            "rect" => {
+                let w = at(e, "width").and_then(|v| len(v, vw)).unwrap_or(0.0);
+                let h = at(e, "height").and_then(|v| len(v, vh)).unwrap_or(0.0);
+                let (x, y) = (x("x"), y("y"));
+                if w <= 0.0 || h <= 0.0 {
+                    return Vec::new();
+                }
+                let (rx, ry) = (self.geo(n, e, "rx", vw), self.geo(n, e, "ry", vh));
+                let (rx, ry) = (rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0));
+                let (rx, ry) = (rx.min(w / 2.0), ry.min(h / 2.0));
+                if rx <= 0.0 || ry <= 0.0 {
+                    let (r, b) = (x + w, y + h);
+                    return vec![(vec![(x, y), (r, y), (r, b), (x, b), (x, y)], true)];
+                }
+                let (iw, ih) = (w - 2.0 * rx, h - 2.0 * ry);
+                let d = format!(
+                    "M{},{y}h{iw}a{rx},{ry} 0 0 1 {rx},{ry}v{ih}a{rx},{ry} 0 0 1 -{rx},{ry}\
+                     h-{iw}a{rx},{ry} 0 0 1 -{rx},-{ry}v-{ih}a{rx},{ry} 0 0 1 {rx},-{ry}z",
+                    x + rx,
+                );
+                parse_path(&d, tol)
+            }
+            "line" => vec![(vec![(x("x1"), y("y1")), (x("x2"), y("y2"))], false)],
+            tag @ ("polyline" | "polygon") => {
+                let v = nums(e.attr("points").unwrap_or(""));
+                let mut pts: Vec<Pt> = v.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+                let closed = tag == "polygon";
+                if let (true, Some(&f)) = (closed, pts.first()) {
+                    pts.push(f);
+                }
+                vec![(pts, closed)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Transformação de um `viewBox` para a área (0, 0, w, h).
+    fn view_box(&self, e: &ElementData, w: f32, h: f32) -> (Mat, (f32, f32)) {
+        let vb = at(e, "viewBox")
+            .map(nums)
+            .filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
+        let Some(v) = vb else {
+            return (Mat::ID, (w, h));
+        };
+        let par = at(e, "preserveAspectRatio").unwrap_or("").trim();
+        let (sx, sy) = (w / v[2], h / v[3]);
+        let m = if par.starts_with("none") {
+            Mat([sx, 0.0, 0.0, sy, -v[0] * sx, -v[1] * sy])
+        } else {
+            let s = if par.ends_with("slice") {
+                sx.max(sy)
+            } else {
+                sx.min(sy)
+            };
+            let part = |min: &str, max: &str, free: f32| {
+                if par.contains(min) {
+                    0.0
+                } else if par.contains(max) {
+                    free
+                } else {
+                    free / 2.0
+                }
+            };
+            let tx = part("xMin", "xMax", w - v[2] * s);
+            let ty = part("YMin", "YMax", h - v[3] * s);
+            Mat([s, 0.0, 0.0, s, tx - v[0] * s, ty - v[1] * s])
+        };
+        (m, (v[2], v[3]))
+    }
+
+    fn children(&mut self, surf: &mut Surface, parent: NodeId, m: Mat, p: &Pres) {
+        let doc = self.doc;
+        for n in doc.children(parent) {
+            self.draw(surf, n, m, p, false);
+        }
+    }
+
+    /// Desenha um elemento. `reused`: conteúdo de um `<use>` (um `<symbol>`
+    /// só aparece assim).
+    fn draw(&mut self, surf: &mut Surface, n: NodeId, m: Mat, p: &Pres, reused: bool) {
+        let doc = self.doc;
+        let NodeData::Element(e) = doc.data(n) else {
+            return;
+        };
+        let tag = e.tag.to_ascii_lowercase();
+        let shape = matches!(
+            tag.as_str(),
+            "path" | "circle" | "ellipse" | "rect" | "line" | "polyline" | "polygon"
+        );
+        let group = matches!(tag.as_str(), "g" | "a" | "svg" | "switch" | "use")
+            || (tag == "symbol" && reused);
+        if !(shape || group) || self.depth > 24 {
             return;
         }
-        const SUB: usize = 4;
-        let y0 = (ymin.floor().max(0.0)) as usize;
-        let y1 = (ymax.ceil().min(self.h as f32)) as usize;
-        let mut cov = vec![0.0f32; self.w + 2];
-        let mut xs: Vec<(f32, f32)> = Vec::new();
-        for py in y0..y1 {
-            cov.iter_mut().for_each(|v| *v = 0.0);
-            let mut touched = (usize::MAX, 0usize);
-            for sub in 0..SUB {
-                let sy = py as f32 + (sub as f32 + 0.5) / SUB as f32;
-                xs.clear();
-                for &(x0, ey0, x1, ey1, dir) in &edges {
-                    if sy < ey0 || sy >= ey1 {
-                        continue;
-                    }
-                    let t = (sy - ey0) / (ey1 - ey0);
-                    xs.push((x0 + (x1 - x0) * t, dir));
-                }
-                if xs.len() < 2 {
-                    continue;
-                }
-                xs.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let mut wind = 0.0f32;
-                for k in 0..xs.len() - 1 {
-                    wind += xs[k].1;
-                    let inside = if evenodd {
-                        (k + 1) % 2 == 1
-                    } else {
-                        wind != 0.0
-                    };
-                    if !inside {
-                        continue;
-                    }
-                    let (a, b) = (xs[k].0.max(0.0), xs[k + 1].0.min(self.w as f32));
-                    if b <= a {
-                        continue;
-                    }
-                    // Cobertura horizontal exata do intervalo [a, b).
-                    let (ia, ib) = (a.floor() as usize, b.floor() as usize);
-                    touched.0 = touched.0.min(ia);
-                    touched.1 = touched.1.max(ib + 1);
-                    let wgt = 1.0 / SUB as f32;
-                    if ia == ib {
-                        cov[ia] += (b - a) * wgt;
-                    } else {
-                        cov[ia] += (ia as f32 + 1.0 - a) * wgt;
-                        for v in &mut cov[ia + 1..ib] {
-                            *v += wgt;
-                        }
-                        cov[ib] += (b - ib as f32) * wgt;
-                    }
-                }
+        let (p, own) = self.pres(n, e, p);
+        if own.hidden || own.opacity <= 0.0 {
+            return;
+        }
+        let m = m.mul(own.transform);
+        let both = p.fill != Paint::None && p.stroke != Paint::None;
+        let isolate =
+            own.clip.is_some() || own.mask.is_some() || (own.opacity < 1.0 && (group || both));
+        self.depth += 1;
+        if isolate {
+            let mut top = Surface::new(surf.w, surf.h);
+            self.content(&mut top, n, e, &tag, shape, m, &p, 1.0);
+            if let Some(c) = own.clip {
+                let mut k = Surface::new(surf.w, surf.h);
+                self.clip_shapes(&mut k, c, m, n, e);
+                top.mask(&k, false);
             }
-            if touched.0 == usize::MAX {
-                continue;
+            if let Some(c) = own.mask {
+                let mut k = Surface::new(surf.w, surf.h);
+                self.children(&mut k, c, m, &initial(p.current));
+                top.mask(&k, true);
             }
-            let (r, g, b, a) = (
-                c.r as f32 / 255.0,
-                c.g as f32 / 255.0,
-                c.b as f32 / 255.0,
-                c.a as f32 / 255.0 * alpha,
+            surf.compose(&top, own.opacity);
+        } else {
+            self.content(surf, n, e, &tag, shape, m, &p, own.opacity);
+        }
+        self.depth -= 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn content(
+        &mut self,
+        surf: &mut Surface,
+        n: NodeId,
+        e: &ElementData,
+        tag: &str,
+        shape: bool,
+        m: Mat,
+        p: &Pres,
+        alpha: f32,
+    ) {
+        if shape {
+            if p.visible {
+                self.draw_shape(surf, n, e, m, p, alpha);
+            }
+            return;
+        }
+        let (vw, vh) = self.view;
+        let size = |k: &str, base: f32| at(e, k).and_then(|v| len(v, base));
+        let (x, y) = (size("x", vw).unwrap_or(0.0), size("y", vh).unwrap_or(0.0));
+        match tag {
+            "use" => {
+                let Some(t) = href(e).and_then(|id| self.by_id(id)) else {
+                    return;
+                };
+                let m = m.mul(Mat([1.0, 0.0, 0.0, 1.0, x, y]));
+                let framed = self.doc.tag(t).is_some_and(|t| t == "symbol" || t == "svg");
+                if !framed {
+                    self.draw(surf, t, m, p, true);
+                    return;
+                }
+                let Some(te) = self.doc.element(t) else {
+                    return;
+                };
+                let own = |k: &str, base: f32| at(te, k).and_then(|v| len(v, base));
+                let w = size("width", vw).or(own("width", vw)).unwrap_or(vw);
+                let h = size("height", vh).or(own("height", vh)).unwrap_or(vh);
+                let (vb, view) = self.view_box(te, w, h);
+                let (p, own) = self.pres(t, te, p);
+                let saved = std::mem::replace(&mut self.view, view);
+                self.children(surf, t, m.mul(vb).mul(own.transform), &p);
+                self.view = saved;
+            }
+            "svg" => {
+                let w = size("width", vw).unwrap_or(vw);
+                let h = size("height", vh).unwrap_or(vh);
+                let (vb, view) = self.view_box(e, w, h);
+                let saved = std::mem::replace(&mut self.view, view);
+                let m = m.mul(Mat([1.0, 0.0, 0.0, 1.0, x, y])).mul(vb);
+                self.children(surf, n, m, p);
+                self.view = saved;
+            }
+            _ => self.children(surf, n, m, p),
+        }
+    }
+
+    fn draw_shape(
+        &self,
+        surf: &mut Surface,
+        n: NodeId,
+        e: &ElementData,
+        m: Mat,
+        p: &Pres,
+        alpha: f32,
+    ) {
+        let tol = 0.25 / m.scale().max(1e-3);
+        let shape = self.shape(n, e, tol);
+        if shape.is_empty() {
+            return;
+        }
+        let bbox = bounds(&shape);
+        let dev: Vec<Poly> = shape
+            .into_iter()
+            .map(|(pts, c)| (pts.into_iter().map(|(x, y)| m.apply(x, y)).collect(), c))
+            .collect();
+        if &*e.tag != "line" {
+            if let Some(s) = self.shader(p.fill, p, m, bbox) {
+                let polys = dev.iter().map(|d| &d.0[..]);
+                surf.fill(polys, p.evenodd, &s, alpha * p.fill_opacity);
+            }
+        }
+        let k = m.scale();
+        let hw = p.stroke_width * k / 2.0;
+        if hw <= 0.0 {
+            return;
+        }
+        if let Some(s) = self.shader(p.stroke, p, m, bbox) {
+            let pen = Pen {
+                hw: hw.max(0.35),
+                cap: p.cap,
+                join: p.join,
+                miter: p.miter.max(1.0),
+            };
+            let dev = if p.dash.is_empty() {
+                dev
+            } else {
+                let pat: Vec<f32> = p.dash.iter().map(|v| v * k).collect();
+                dash(dev, &pat, p.dash_offset * k)
+            };
+            let polys = stroke(&dev, &pen);
+            // Traço mais fino que um pixel: a largura mínima, mais claro.
+            let thin = (hw / pen.hw).min(1.0);
+            surf.fill(
+                polys.iter().map(|v| &v[..]),
+                false,
+                &s,
+                alpha * p.stroke_opacity * thin,
             );
-            let row = py * self.w;
-            for x in touched.0..touched.1.min(self.w) {
-                let k = cov[x].min(1.0) * a;
-                if k <= 0.0 {
+        }
+    }
+
+    /// Pinta em `surf` a área de um `<clipPath>` aplicado a `target`.
+    fn clip_shapes(
+        &mut self,
+        surf: &mut Surface,
+        clip: NodeId,
+        m: Mat,
+        target: NodeId,
+        te: &ElementData,
+    ) {
+        let Some(ce) = self.doc.element(clip) else {
+            return;
+        };
+        let mut m = m;
+        if let Some(t) = ce.attr("transform") {
+            m = m.mul(parse_transform(t));
+        }
+        if at(ce, "clipPathUnits").is_some_and(|v| v.trim() == "objectBoundingBox") {
+            let b = bounds(&self.shape(target, te, 1.0));
+            m = m.mul(Mat([b[2], 0.0, 0.0, b[3], b[0], b[1]]));
+        }
+        let mut base = initial(Color::BLACK);
+        base.clip_evenodd = at(ce, "clip-rule").is_some_and(|v| v.trim() == "evenodd");
+        let kids: Vec<NodeId> = self.doc.element_children(clip).collect();
+        for mut n in kids {
+            let mut m = m;
+            for _ in 0..4 {
+                let Some(e) = self.doc.element(n) else { break };
+                let (p, own) = self.pres(n, e, &base);
+                if own.hidden {
+                    break;
+                }
+                m = m.mul(own.transform);
+                if &*e.tag == "use" {
+                    let (vw, vh) = self.view;
+                    let x = at(e, "x").and_then(|v| len(v, vw)).unwrap_or(0.0);
+                    let y = at(e, "y").and_then(|v| len(v, vh)).unwrap_or(0.0);
+                    m = m.mul(Mat([1.0, 0.0, 0.0, 1.0, x, y]));
+                    match href(e).and_then(|id| self.by_id(id)) {
+                        Some(t) => n = t,
+                        None => break,
+                    }
                     continue;
                 }
-                let d = &mut self.px[row + x];
-                let inv = 1.0 - k;
-                d[0] = r * k + d[0] * inv;
-                d[1] = g * k + d[1] * inv;
-                d[2] = b * k + d[2] * inv;
-                d[3] = k + d[3] * inv;
+                let shape = self.shape(n, e, 0.25 / m.scale().max(1e-3));
+                let dev: Vec<Vec<Pt>> = shape
+                    .into_iter()
+                    .map(|(v, _)| v.into_iter().map(|(x, y)| m.apply(x, y)).collect())
+                    .collect();
+                surf.fill(
+                    dev.iter().map(|v| &v[..]),
+                    p.clip_evenodd,
+                    &Shader::Solid([1.0; 4]),
+                    1.0,
+                );
+                break;
             }
         }
     }
 }
 
-/// Contorno como união de polígonos (todos no mesmo sentido, para o nonzero).
-fn stroke_polys(
-    lines: &[(Vec<(f32, f32)>, bool)],
-    hw: f32,
-    round_cap: bool,
-) -> Vec<Vec<(f32, f32)>> {
-    let mut out = Vec::new();
-    let orient = |mut p: Vec<(f32, f32)>| {
-        let area: f32 = (0..p.len())
-            .map(|k| {
-                let (a, b) = (p[k], p[(k + 1) % p.len()]);
-                a.0 * b.1 - b.0 * a.1
-            })
-            .sum();
-        if area < 0.0 {
-            p.reverse();
-        }
-        p
-    };
-    let disc = |c: (f32, f32)| orient(ellipse_pts(c.0, c.1, hw, hw, 0.25)[..].to_vec());
-    for (pts, closed) in lines {
-        let n = pts.len();
-        for k in 0..n.saturating_sub(1) {
-            let (a, b) = (pts[k], pts[k + 1]);
-            let l = dist(a, b);
-            if l < 1e-4 {
-                continue;
-            }
-            let (nx, ny) = (-(b.1 - a.1) / l * hw, (b.0 - a.0) / l * hw);
-            out.push(orient(vec![
-                (a.0 + nx, a.1 + ny),
-                (b.0 + nx, b.1 + ny),
-                (b.0 - nx, b.1 - ny),
-                (a.0 - nx, a.1 - ny),
-            ]));
-        }
-        // Juntas internas sempre redondas; pontas conforme `stroke-linecap`.
-        for (k, &p) in pts.iter().enumerate() {
-            let end = k == 0 || k == n - 1;
-            if !end || *closed || round_cap {
-                out.push(disc(p));
-            }
-        }
+fn initial(current: Color) -> Pres {
+    Pres {
+        fill: Paint::Color(Color::BLACK),
+        stroke: Paint::None,
+        stroke_width: 1.0,
+        cap: Cap::Butt,
+        join: Join::Miter,
+        miter: 4.0,
+        dash: Vec::new(),
+        dash_offset: 0.0,
+        evenodd: false,
+        clip_evenodd: false,
+        fill_opacity: 1.0,
+        stroke_opacity: 1.0,
+        visible: true,
+        current,
     }
-    out
+}
+
+/// [x, y, largura, altura] de um conjunto de polilinhas.
+fn bounds(shape: &[Poly]) -> [f32; 4] {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in shape.iter().flat_map(|s| &s.0) {
+        (x0, y0) = (x0.min(*x), y0.min(*y));
+        (x1, y1) = (x1.max(*x), y1.max(*y));
+    }
+    if x1 < x0 {
+        return [0.0; 4];
+    }
+    [x0, y0, x1 - x0, y1 - y0]
+}
+
+/// Ids que o desenho de `root` usa de fora dele (`<use href="#icone">`,
+/// `fill="url(#g)"`), para quem guarda desenhos prontos saber do que
+/// dependem.
+pub fn external_refs(doc: &Document, root: NodeId) -> bool {
+    doc.descendants(root).any(|n| {
+        doc.element(n)
+            .is_some_and(|e| &*e.tag == "use" && href(e).is_some())
+    })
 }
 
 /// Desenha o elemento `<svg>` `root` em `w` × `h` px. `color` é o
 /// `currentColor` herdado do documento.
 pub fn rasterize(doc: &Document, root: NodeId, w: u32, h: u32, color: Color) -> Image {
+    rasterize_with(doc, root, w, h, color, None)
+}
+
+/// Como [`rasterize`], com o CSS da página: além dos elementos do desenho, os
+/// ancestrais do `<svg>` contam para o que é herdado (`fill`, `stroke`...).
+pub fn rasterize_with<'a>(
+    doc: &'a Document,
+    root: NodeId,
+    w: u32,
+    h: u32,
+    color: Color,
+    css: Option<CssOf<'a>>,
+) -> Image {
     let (w, h) = (w.clamp(1, 4096), h.clamp(1, 4096));
     let Some(re) = doc.element(root) else {
         return Image::default();
     };
-    let vb = re
-        .attr("viewBox")
-        .or_else(|| re.attr("viewbox"))
-        .map(nums)
-        .filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0);
-    let (vx, vy, vw, vh) = match vb {
-        Some(v) => (v[0], v[1], v[2], v[3]),
-        None => (
-            0.0,
-            0.0,
-            attr_f(re, "width").unwrap_or(w as f32),
-            attr_f(re, "height").unwrap_or(h as f32),
-        ),
+    // Sem `viewBox`, as unidades são px CSS do tamanho declarado.
+    let num = |k: &str| {
+        at(re, k)
+            .filter(|v| !v.contains('%'))
+            .and_then(|v| len(v, 0.0))
     };
-    // preserveAspectRatio padrão: xMidYMid meet.
-    let none = re
-        .attr("preserveAspectRatio")
-        .or_else(|| re.attr("preserveaspectratio"))
-        .is_some_and(|v| v.trim() == "none");
-    let (sx, sy) = (w as f32 / vw, h as f32 / vh);
-    let (sx, sy, tx, ty) = if none {
-        (sx, sy, 0.0, 0.0)
-    } else {
-        let s = sx.min(sy);
-        (s, s, (w as f32 - vw * s) / 2.0, (h as f32 - vh * s) / 2.0)
-    };
-    let base = Mat([sx, 0.0, 0.0, sy, tx - vx * sx, ty - vy * sy]);
-
     let mut ctx = Ctx {
         doc,
-        grads: Vec::new(),
+        css,
+        ids: OnceCell::new(),
+        view: (w as f32, h as f32),
+        depth: 0,
     };
-    for n in doc.descendants(root) {
-        let Some(e) = doc.element(n) else { continue };
-        if e.tag.ends_with("gradient") {
-            if let Some(id) = e.attr("id") {
-                let stop = doc
-                    .descendants(n)
-                    .filter_map(|s| doc.element(s))
-                    .find(|s| &*s.tag == "stop");
-                let col = stop.and_then(|s| {
-                    let v = s.attr("stop-color").map(str::to_string).or_else(|| {
-                        s.attr("style")?.split(';').find_map(|d| {
-                            let (k, v) = d.split_once(':')?;
-                            (k.trim() == "stop-color").then(|| v.trim().to_string())
-                        })
-                    })?;
-                    parse_value(&v).first().and_then(parse_color)
-                });
-                if let Some(c) = col {
-                    ctx.grads.push((id.to_string(), c));
+    let (mut base, view) = ctx.view_box(re, w as f32, h as f32);
+    ctx.view = view;
+    if at(re, "viewBox").is_none() {
+        let (vw, vh) = (
+            num("width").unwrap_or(w as f32),
+            num("height").unwrap_or(h as f32),
+        );
+        let s = (w as f32 / vw.max(1e-3)).min(h as f32 / vh.max(1e-3));
+        base = Mat([s, 0.0, 0.0, s, 0.0, 0.0]);
+        ctx.view = (vw, vh);
+    }
+
+    let mut pres = initial(color);
+    if css.is_some() {
+        let mut up = Vec::new();
+        let mut cur = doc.parent(root);
+        while let Some(p) = cur {
+            up.push(p);
+            cur = doc.parent(p);
+        }
+        for n in up.into_iter().rev() {
+            if let Some(c) = css.and_then(|f| f(n)) {
+                let mut own = Own {
+                    opacity: 1.0,
+                    clip: None,
+                    mask: None,
+                    transform: Mat::ID,
+                    hidden: false,
+                };
+                for (k, v) in c.props {
+                    ctx.set(&mut pres, &mut own, k, v);
                 }
             }
         }
     }
-
-    let pres = Pres {
-        fill: Paint::Color(Color::BLACK),
-        stroke: Paint::None,
-        stroke_width: 1.0,
-        round_cap: false,
-        evenodd: false,
-        opacity: 1.0,
-        fill_opacity: 1.0,
-        stroke_opacity: 1.0,
-        current: color,
-    };
-    let mut surf = Surface {
-        w: w as usize,
-        h: h as usize,
-        px: vec![[0.0; 4]; (w * h) as usize],
-    };
-    let root_pres = ctx.pres(re, pres);
-    draw_children(&ctx, &mut surf, root, base, root_pres);
+    let (mut p, _) = ctx.pres(root, re, &pres);
+    if css.is_some() {
+        p.current = color;
+    }
+    let mut surf = Surface::new(w as usize, h as usize);
+    ctx.children(&mut surf, root, base, &p);
 
     let px = surf
         .px
@@ -769,126 +902,6 @@ pub fn rasterize(doc: &Document, root: NodeId, w: u32, h: u32, color: Color) -> 
         width: w,
         height: h,
         px,
-    }
-}
-
-fn draw_children(ctx: &Ctx, surf: &mut Surface, parent: NodeId, m: Mat, p: Pres) {
-    let doc = ctx.doc;
-    for n in doc.children(parent) {
-        let NodeData::Element(e) = doc.data(n) else {
-            continue;
-        };
-        let tag = e.tag.to_ascii_lowercase();
-        if matches!(
-            tag.as_str(),
-            "defs"
-                | "clippath"
-                | "mask"
-                | "symbol"
-                | "title"
-                | "desc"
-                | "style"
-                | "script"
-                | "pattern"
-                | "marker"
-                | "filter"
-                | "text"
-                | "lineargradient"
-                | "radialgradient"
-                | "metadata"
-        ) {
-            continue;
-        }
-        if e.attr("display").is_some_and(|d| d.trim() == "none") {
-            continue;
-        }
-        let mut m = m;
-        if let Some(t) = e.attr("transform") {
-            m = m.mul(parse_transform(t));
-        }
-        let p = ctx.pres(e, p);
-        let tol = 0.25 / m.scale().max(1e-3);
-        let f = |n: &str| attr_f(e, n).unwrap_or(0.0);
-        let shape: Vec<(Vec<(f32, f32)>, bool)> = match tag.as_str() {
-            "g" | "a" | "svg" | "switch" => {
-                draw_children(ctx, surf, n, m, p);
-                Vec::new()
-            }
-            "path" => e.attr("d").map(|d| parse_path(d, tol)).unwrap_or_default(),
-            "circle" => {
-                let r = f("r");
-                if r <= 0.0 {
-                    continue;
-                }
-                vec![(ellipse_pts(f("cx"), f("cy"), r, r, tol), true)]
-            }
-            "ellipse" => {
-                let (rx, ry) = (f("rx"), f("ry"));
-                if rx <= 0.0 || ry <= 0.0 {
-                    continue;
-                }
-                vec![(ellipse_pts(f("cx"), f("cy"), rx, ry, tol), true)]
-            }
-            "rect" => {
-                let (x, y, w, h) = (f("x"), f("y"), f("width"), f("height"));
-                if w <= 0.0 || h <= 0.0 {
-                    continue;
-                }
-                let rx = attr_f(e, "rx").or(attr_f(e, "ry")).unwrap_or(0.0);
-                let ry = attr_f(e, "ry").unwrap_or(rx);
-                let (rx, ry) = (rx.min(w / 2.0), ry.min(h / 2.0));
-                if rx > 0.0 && ry > 0.0 {
-                    let d = format!(
-                        "M{},{}h{}a{rx},{ry} 0 0 1 {rx},{ry}v{}a{rx},{ry} 0 0 1 -{rx},{ry}h-{}a{rx},{ry} 0 0 1 -{rx},-{ry}v-{}a{rx},{ry} 0 0 1 {rx},-{ry}z",
-                        x + rx,
-                        y,
-                        w - 2.0 * rx,
-                        h - 2.0 * ry,
-                        w - 2.0 * rx,
-                        h - 2.0 * ry
-                    );
-                    parse_path(&d, tol)
-                } else {
-                    vec![(
-                        vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)],
-                        true,
-                    )]
-                }
-            }
-            "line" => vec![(vec![(f("x1"), f("y1")), (f("x2"), f("y2"))], false)],
-            "polyline" | "polygon" => {
-                let v = nums(e.attr("points").unwrap_or(""));
-                let mut pts: Vec<(f32, f32)> = v.chunks_exact(2).map(|c| (c[0], c[1])).collect();
-                let closed = tag == "polygon";
-                if closed {
-                    if let Some(&f) = pts.first() {
-                        pts.push(f);
-                    }
-                }
-                vec![(pts, closed)]
-            }
-            _ => Vec::new(),
-        };
-        if shape.is_empty() {
-            continue;
-        }
-        let dev: Vec<(Vec<(f32, f32)>, bool)> = shape
-            .into_iter()
-            .map(|(pts, c)| (pts.into_iter().map(|(x, y)| m.apply(x, y)).collect(), c))
-            .collect();
-        if let Paint::Color(c) = p.fill {
-            if tag != "line" {
-                let polys: Vec<Vec<(f32, f32)>> = dev.iter().map(|(v, _)| v.clone()).collect();
-                surf.fill(&polys, p.evenodd, c, p.opacity * p.fill_opacity);
-            }
-        }
-        if let Paint::Color(c) = p.stroke {
-            let hw = p.stroke_width * m.scale() / 2.0;
-            if hw > 0.0 {
-                let polys = stroke_polys(&dev, hw.max(0.35), p.round_cap);
-                surf.fill(&polys, false, c, p.opacity * p.stroke_opacity);
-            }
-        }
     }
 }
 
@@ -939,5 +952,105 @@ mod tests {
         assert_eq!(p >> 24, 255);
         assert_eq!((p >> 16) & 0xff, 255, "vermelho (currentColor)");
         assert_eq!(alpha(&img, 12, 6), 0, "sem preenchimento");
+    }
+
+    fn rgb(img: &Image, x: u32, y: u32) -> (u32, u32, u32) {
+        let p = img.px[(y * img.width + x) as usize];
+        ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff)
+    }
+
+    #[test]
+    fn use_draws_symbols_from_elsewhere_in_the_document() {
+        let doc = rush_html::parse(
+            r##"<svg style="display:none"><symbol id="i" viewBox="0 0 10 10"><rect width="5" height="10"/></symbol></svg>
+            <svg id="alvo" fill="#0f0"><use href="#i"/></svg>"##,
+        );
+        let root = doc
+            .descendants(NodeId::ROOT)
+            .find(|&n| doc.element(n).is_some_and(|e| e.id() == Some("alvo")))
+            .unwrap();
+        let img = rasterize(&doc, root, 20, 20, Color::BLACK);
+        assert_eq!(rgb(&img, 4, 10), (0, 255, 0), "herda o `fill` do uso");
+        assert_eq!(alpha(&img, 15, 10), 0);
+    }
+
+    #[test]
+    fn linear_gradient_and_missing_reference() {
+        let img = svg(
+            r##"<svg viewBox="0 0 20 10"><defs><linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>
+            <rect width="20" height="5" fill="url(#g)"/><rect y="5" width="20" height="5" fill="url(#nada)"/></svg>"##,
+            20,
+            10,
+        );
+        let (a, b) = (rgb(&img, 1, 2), rgb(&img, 18, 2));
+        assert!(a.0 > 220 && a.2 < 40, "{a:?}");
+        assert!(b.2 > 220 && b.0 < 40, "{b:?}");
+        assert_eq!(alpha(&img, 10, 7), 0, "referência perdida não pinta");
+    }
+
+    #[test]
+    fn clip_path_mask_and_group_opacity() {
+        let img = svg(
+            r##"<svg viewBox="0 0 20 20"><clipPath id="c"><rect width="10" height="20"/></clipPath>
+            <mask id="m"><rect width="20" height="20" fill="#fff"/><circle cx="5" cy="5" r="3" fill="#000"/></mask>
+            <g clip-path="url(#c)"><g mask="url(#m)"><rect width="20" height="20"/></g></g>
+            <g opacity=".5"><rect x="12" width="4" height="4"/><rect x="12" width="4" height="4"/></g></svg>"##,
+            20,
+            20,
+        );
+        assert_eq!(alpha(&img, 5, 15), 255);
+        assert_eq!(alpha(&img, 5, 5), 0, "furo da máscara");
+        assert_eq!(alpha(&img, 15, 15), 0, "fora do recorte");
+        assert!(
+            (127..=128).contains(&alpha(&img, 13, 2)),
+            "grupo uma vez só"
+        );
+    }
+
+    #[test]
+    fn css_props_override_attributes_and_inherit_from_outside() {
+        let doc = rush_html::parse(
+            "<div><svg viewBox='0 0 10 10'><rect width=5 height=10 fill=red></rect><path d='M5 0h5v10h-5z'></path></svg></div>",
+        );
+        let root = doc.find_element("svg").unwrap();
+        let blue = vec![("fill".into(), parse_value("#00f").into_boxed_slice())];
+        let green = vec![("fill".into(), parse_value("#0f0").into_boxed_slice())];
+        let css = |n: NodeId| {
+            Some(NodeCss {
+                props: match doc.tag(n) {
+                    Some("div") => &blue,
+                    Some("rect") => &green,
+                    _ => &[],
+                },
+                color: Color::BLACK,
+                hidden: false,
+                invisible: false,
+                opacity: 1.0,
+                transform: None,
+                clip: None,
+            })
+        };
+        let img = rasterize_with(&doc, root, 10, 10, Color::BLACK, Some(&css));
+        assert_eq!(rgb(&img, 2, 5), (0, 255, 0));
+        assert_eq!(rgb(&img, 7, 5), (0, 0, 255));
+    }
+
+    #[test]
+    fn miter_corners_and_dashes() {
+        let img = svg(
+            r##"<svg viewBox="0 0 20 20"><rect x="4" y="4" width="12" height="12" fill="none" stroke="#000" stroke-width="4"/></svg>"##,
+            20,
+            20,
+        );
+        assert_eq!(alpha(&img, 2, 2), 255, "canto vivo");
+        let img = svg(
+            r##"<svg viewBox="0 0 20 20"><path d="M0 10h20" stroke="#000" stroke-width="2" stroke-dasharray="5"/></svg>"##,
+            20,
+            20,
+        );
+        assert_eq!(
+            (alpha(&img, 2, 10), alpha(&img, 7, 10), alpha(&img, 12, 10)),
+            (255, 0, 255)
+        );
     }
 }
