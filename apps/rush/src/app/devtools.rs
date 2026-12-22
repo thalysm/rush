@@ -21,6 +21,7 @@ use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::Key;
 use winit::window::CursorIcon;
 
+use super::panels::bare_host;
 use super::{card_px, key_name, App};
 use crate::host::{Host, HostEvent};
 use crate::json::Json;
@@ -596,7 +597,7 @@ impl App {
                 Ok(Json::Bool(on))
             }
             "Storage.cookies" => {
-                let h = rush_core::display_host(&url).to_string();
+                let h = bare_host(&url);
                 let list = if h.is_empty() || origin.is_empty() {
                     Vec::new()
                 } else {
@@ -644,19 +645,20 @@ impl App {
                 });
                 // Um cookie de outro subdomínio do site é editado como se
                 // viesse dele.
+                let bare = bare_host(&url);
                 let host = if c.host_only && !c.domain.is_empty() {
                     c.domain.as_str()
                 } else {
-                    rush_core::display_host(&url)
+                    bare.as_str()
                 };
                 let ours = self
                     .loader
                     .net
-                    .cookies_for_site(rush_core::display_host(&url))
+                    .cookies_for_site(&bare)
                     .iter()
                     .any(|k| k.domain == host);
                 let from = match url.split_once("://") {
-                    Some((scheme, _)) if ours && host != rush_core::display_host(&url) => {
+                    Some((scheme, _)) if ours && host != bare => {
                         format!("{scheme}://{host}/")
                     }
                     _ => url.clone(),
@@ -665,7 +667,7 @@ impl App {
                 Ok(Json::Bool(true))
             }
             "Storage.deleteCookie" => {
-                let host = rush_core::display_host(&url).to_string();
+                let host = bare_host(&url);
                 let (name, domain, path) = (
                     params.get_str("name").unwrap_or(""),
                     params.get_str("domain").unwrap_or(""),
@@ -683,8 +685,8 @@ impl App {
                 ))
             }
             "Storage.clearCookies" => {
-                let host = rush_core::display_host(&url).to_string();
-                if host.is_empty() {
+                let host = bare_host(&url);
+                if host.is_empty() || origin.is_empty() {
                     return Err("esta página não tem cookies".into());
                 }
                 let n = self.loader.net.clear_cookies_where(None, Some(&host));
