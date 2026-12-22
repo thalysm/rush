@@ -420,6 +420,12 @@ enum Event {
         result: Result<Box<Page>, String>,
         fonts: Vec<WebFont>,
         requested_images: HashSet<String>,
+        cosmetics: Option<filter::Cosmetics>,
+    },
+    /// Regras do bloqueador para o que o JS acrescentou.
+    Cosmetics {
+        nav: u64,
+        css: String,
     },
     Images {
         nav: u64,
@@ -473,6 +479,7 @@ impl Surface {
 }
 
 mod devtools;
+mod filter;
 
 struct PageState {
     page: Page,
@@ -490,6 +497,8 @@ struct PageState {
     /// Posição do diário do documento já passada ao `live` (ver
     /// `apply_dom_changes`).
     journal_pos: u64,
+    /// Folha do bloqueador de anúncios (`None`: não age nesta página).
+    cosmetics: Option<filter::Cosmetics>,
     /// O JS pode ter inserido novas imagens.
     images_dirty: bool,
     /// Chaves de imagem já pedidas ao carregador (iniciais e dinâmicas).
@@ -1136,7 +1145,29 @@ impl Renderer {
                 result,
                 fonts,
                 requested_images,
-            } => self.on_loaded(nav, url, error, result, fonts, requested_images),
+                cosmetics,
+            } => {
+                self.on_loaded(nav, url, error, result, fonts, requested_images);
+                if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
+                    p.cosmetics = cosmetics;
+                }
+            }
+            Event::Cosmetics { nav, css } => {
+                if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
+                    let new = p
+                        .cosmetics
+                        .as_ref()
+                        .is_some_and(|c| c.add(&mut p.page, &css));
+                    if new {
+                        if let Some(l) = p.live.as_mut() {
+                            l.invalidate_style_sheets();
+                        }
+                        if let Some(js) = p.js.as_mut() {
+                            js.web().sheets_touched();
+                        }
+                    }
+                }
+            }
             Event::Images {
                 nav,
                 images,
@@ -1549,10 +1580,11 @@ impl Renderer {
             *d = None;
         }
         let loader = self.loader.clone();
+        let platform = self.platform.clone();
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new()
             .name("rush-load".into())
-            .spawn(move || load(nav, url, error, loader, tx));
+            .spawn(move || load(nav, url, error, loader, &platform, tx));
         if spawned.is_err() {
             eprintln!("rush --renderer: não foi possível criar a thread de carga");
         }
@@ -1699,6 +1731,7 @@ impl Renderer {
             dom_dirty: false,
             dom_mutations: Vec::new(),
             journal_pos: 0,
+            cosmetics: None,
             images_dirty: has_js,
             requested_images,
             pending_images: 0,
@@ -1779,6 +1812,15 @@ impl Renderer {
             // um carrossel React. Dela só vale a troca de folhas de estilo.
             let changes = journal_changes(p).map(<[Change]>::to_vec);
             p.journal_pos = p.page.doc.journal_pos();
+            if let Some(c) = p.cosmetics.as_mut() {
+                let all = [Change::Subtree(rush_dom::NodeId::ROOT)];
+                let nodes = changes.as_deref().unwrap_or(&all).iter().filter_map(|c| match c {
+                    Change::Attr { node, style } => (!style).then_some((*node, false)),
+                    Change::Subtree(node) => Some((*node, true)),
+                    Change::Full => None,
+                });
+                c.changed(&p.page.doc, nodes, self.nav, &self.platform, &self.tx);
+            }
             if let Some(l) = p.live.as_mut() {
                 match changes {
                     Some(ch) if !ch.is_empty() || !mutations.is_empty() => {
@@ -3217,7 +3259,14 @@ fn error_page(url: &str, msg: &str, loader: &dyn ResourceLoader) -> Page {
 /// Thread de carga de uma navegação: monta o documento (as folhas de
 /// estilo vêm pelo IPC), depois fontes (até o prazo do primeiro desenho) e
 /// imagens.
-fn load(nav: u64, url: String, error: Option<String>, loader: Arc<IpcLoader>, tx: Sender<Event>) {
+fn load(
+    nav: u64,
+    url: String,
+    error: Option<String>,
+    loader: Arc<IpcLoader>,
+    platform: &Arc<IpcPlatform>,
+    tx: Sender<Event>,
+) {
     let decoder = rush_image::Decoder;
     let is_error = error.is_some();
     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -3225,19 +3274,27 @@ fn load(nav: u64, url: String, error: Option<String>, loader: Arc<IpcLoader>, tx
             Some(msg) => Ok(error_page(&url, msg, &*loader)),
             None => rush_engine::load_document(&url, &*loader, Some(&decoder)),
         };
-        page.map(|page| {
+        page.map(|mut page| {
+            // Antes de escolher as imagens: o que o bloqueador esconde não
+            // é nem pedido.
+            let cosmetics = if is_error {
+                None
+            } else {
+                filter::first(&mut page, platform)
+            };
             let (mut images, fonts) = page.subresource_requests(&*loader);
             images.retain(|r| !r.lazy);
-            (page, images, fonts)
+            (page, images, fonts, cosmetics)
         })
     }));
-    let (result, images, fonts) = match outcome {
-        Ok(Ok((page, images, fonts))) => (Ok(Box::new(page)), images, fonts),
-        Ok(Err(e)) => (Err(e.to_string()), Vec::new(), Vec::new()),
+    let (result, images, fonts, mut cosmetics) = match outcome {
+        Ok(Ok((page, images, fonts, c))) => (Ok(Box::new(page)), images, fonts, c),
+        Ok(Err(e)) => (Err(e.to_string()), Vec::new(), Vec::new(), None),
         Err(_) => (
             Err("falha interna do motor ao processar a página".to_string()),
             Vec::new(),
             Vec::new(),
+            None,
         ),
     };
     let fonts = if webfonts::disabled() {
@@ -3270,6 +3327,7 @@ fn load(nav: u64, url: String, error: Option<String>, loader: Arc<IpcLoader>, tx
                         result,
                         fonts,
                         requested_images,
+                        cosmetics: cosmetics.take(),
                     }
                 }
                 Fetch::Late(f) => Event::Fonts {
@@ -3665,6 +3723,7 @@ mod tests {
         let live = Live::new(&page, 800.0, 600.0, &r.fonts, 0.0);
         let generation = r.gen();
         r.page = Some(PageState {
+            cosmetics: None,
             page,
             live: Some(live),
             generation,

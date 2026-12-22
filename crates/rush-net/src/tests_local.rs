@@ -622,6 +622,29 @@ fn dead_pooled_connection_is_retried() {
 }
 
 #[test]
+fn redirect_check_stops_before_the_next_hop() {
+    let srv = H1Server::start(|s, _, _| {
+        Act::Reply(match s.path.as_str() {
+            "/a" => reply(302, &[("location", "/rastreio")], b""),
+            "/ok" => reply(302, &[("location", "/fim")], b""),
+            _ => reply(200, &[], b"fim"),
+        })
+    });
+    let net = loader(false);
+    net.set_redirect_check(|r| {
+        if r.url.ends_with("/rastreio") {
+            return Err("bloqueado".into());
+        }
+        Ok(())
+    });
+    let e = net.request(&Request::get(&srv.url("/a"))).unwrap_err();
+    assert!(e.to_string().contains("bloqueado"), "{e}");
+    assert_eq!(srv.count("/rastreio"), 0, "o pedido nem saiu");
+    let r = net.request(&Request::get(&srv.url("/ok"))).unwrap();
+    assert_eq!(r.body, b"fim");
+}
+
+#[test]
 fn stalled_request_is_retried_before_total_timeout() {
     let srv = H1Server::start(|s, ci, ri| {
         if ci == 0 && ri == 1 {

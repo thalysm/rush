@@ -153,8 +153,11 @@ impl App {
             accept_language: s.accept_language(),
             gpc: s.privacy.send_gpc,
             dnt: s.privacy.send_dnt,
-            block_third_party_cookies: s.privacy.block_third_party_cookies,
+            // O nível rigoroso do bloqueador inclui os cookies de terceiros.
+            block_third_party_cookies: s.privacy.block_third_party_cookies
+                || s.privacy.adblock == settings::AdblockLevel::Strict,
         });
+        crate::adblock::apply(s, &self.loader);
         crate::policy::set_images(s.content.images);
         crate::policy::set_autoplay_blocked(s.content.autoplay == Autoplay::Block);
         let reduced = s.appearance.reduced_motion || env_reduced_motion();

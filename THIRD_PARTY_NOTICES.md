@@ -26,6 +26,14 @@ reescrito para o rush-js; os casos dessa pasta foram escritos para o projeto.
 O test262 oficial (BSD-3-Clause, © Ecma International) não vem no
 repositório: o runner `crates/rush-js/tools/t262.py` usa uma cópia baixada à parte.
 
+## Baixado pelo navegador, fora do repositório
+
+O bloqueador de anúncios (ADR 0014) baixa, só quando a pessoa o liga, listas de
+filtros do endereço oficial de cada projeto: EasyList, EasyPrivacy, EasyList
+Portuguese e Fanboy's Annoyance (GPLv3 ou CC BY-SA 3.0), uBlock filters (GPLv3)
+e a lista de Peter Lowe (termos próprios). Elas não fazem parte do repositório
+nem dos binários do Rush.
+
 ## Dependências (crates)
 
 As dependências externas ficam nas bordas do motor (ADR 0002) e estão

@@ -20,6 +20,7 @@ rush-style = { path = "crates/rush-style" }
 rush-layout = { path = "crates/rush-layout" }
 rush-paint = { path = "crates/rush-paint" }
 rush-svg = { path = "crates/rush-svg" }
+rush-filter = { path = "crates/rush-filter" }
 rush-font = { path = "crates/rush-font" }
 rush-unicode = { path = "crates/rush-unicode" }
 rush-engine = { path = "crates/rush-engine" }

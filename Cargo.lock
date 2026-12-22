@@ -1597,6 +1597,7 @@ dependencies = [
  "rush-css",
  "rush-dom",
  "rush-engine",
+ "rush-filter",
  "rush-gfx",
  "rush-html",
  "rush-image",
@@ -1669,6 +1670,10 @@ dependencies = [
  "rush-style",
  "rush-svg",
 ]
+
+[[package]]
+name = "rush-filter"
+version = "0.1.0"
 
 [[package]]
 name = "rush-font"

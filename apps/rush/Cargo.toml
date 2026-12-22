@@ -24,6 +24,7 @@ rush-paint.workspace = true
 rush-html.workspace = true
 rush-svg.workspace = true
 rush-text.workspace = true
+rush-filter.workspace = true
 rush-image.workspace = true
 rush-webapi.workspace = true
 rush-ipc.workspace = true

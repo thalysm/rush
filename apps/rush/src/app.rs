@@ -35,6 +35,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
+mod badges;
 mod devtools;
 mod panels;
 mod sidebar;
@@ -281,6 +282,8 @@ enum Hit {
     Reload,
     Compact,
     Bookmark,
+    /// Ícone da página no campo de endereço (ver `badges`).
+    Badge(badges::Badge),
     Url,
     Tab(usize),
     TabClose(usize),
@@ -1890,6 +1893,9 @@ impl App {
                 {
                     return Hit::Bookmark;
                 }
+                if let Some(b) = self.badge_at(&g, x, y) {
+                    return Hit::Badge(b);
+                }
                 if let Some(h) = self.side_hit(&g, x, y) {
                     return Hit::Extra(h);
                 }
@@ -2201,6 +2207,7 @@ impl App {
                 }
             }
             Hit::Bookmark => self.toggle_bookmark(),
+            Hit::Badge(b) => self.on_badge(b),
             Hit::CrashReload => self.reload(),
             Hit::Compact => {
                 self.compact = !self.compact;
@@ -2877,7 +2884,8 @@ impl App {
                 x += 18.0;
             }
             let show_star = m.show_bookmark && !t.url().starts_with("about:");
-            let star_w = if show_star { 26.0 } else { 0.0 };
+            let star_w = if show_star { 26.0 } else { 0.0 }
+                + self.badges(g).iter().map(|(_, r)| r.w).sum::<f32>();
             let zoom = self.active_zoom();
             let zoom_badge =
                 ((zoom - 1.0).abs() > 0.01).then(|| format!("{}%", (zoom * 100.0).round() as u32));
@@ -2900,6 +2908,7 @@ impl App {
             if show_star {
                 self.paint_bookmark_star(p, g, now);
             }
+            self.paint_badges(p, g, now);
             if loading {
                 let phase = (icons::clock(now) * 0.85).fract();
                 ui::draw_loading_bar(p, url, phase, th.accent);

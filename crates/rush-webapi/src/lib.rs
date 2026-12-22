@@ -604,6 +604,12 @@ impl WebRuntime {
             || s.sheets_gen != s.rendered_sheets_gen
     }
 
+    /// O embutidor mudou uma folha de `Page::sheets` (a do usuário): os
+    /// estilos e a geometria guardados não valem mais.
+    pub fn sheets_touched(&mut self) {
+        self.st_mut().sheets_gen += 1;
+    }
+
     /// O embutidor diagramou a pÃ¡gina no estado atual.
     pub fn mark_rendered(&mut self, page: &Page) {
         let epoch = page.doc.epoch();

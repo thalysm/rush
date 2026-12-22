@@ -68,6 +68,11 @@ str_enum!(
     Autoplay { Allow = "allow", Block = "block" }
 );
 
+str_enum!(
+    /// Bloqueador de anúncios e rastreadores.
+    AdblockLevel { Off = "off", Standard = "standard", Strict = "strict" }
+);
+
 /// Buscadores conhecidos: chave, nome e modelo (`%s` = termos).
 pub const SEARCH_ENGINES: &[(&str, &str, &str)] = &[
     ("duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q=%s"),
@@ -172,6 +177,12 @@ pub struct Privacy {
     pub clear_history_on_exit: bool,
     /// Idiomas preferidos, na ordem (`Accept-Language`).
     pub languages: Vec<String>,
+    /// Bloqueador: desligado até a pessoa escolher.
+    pub adblock: AdblockLevel,
+    /// Listas de filtros a mais, por endereço.
+    pub adblock_lists: Vec<String>,
+    /// Sites (domínio registrável) onde o bloqueador não age.
+    pub adblock_off_sites: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,6 +279,9 @@ impl Default for Settings {
                 clear_cache_on_exit: false,
                 clear_history_on_exit: false,
                 languages: vec!["pt-BR".into(), "pt".into(), "en-US".into(), "en".into()],
+                adblock: AdblockLevel::Off,
+                adblock_lists: Vec::new(),
+                adblock_off_sites: Vec::new(),
             },
             downloads: Downloads {
                 dir: String::new(),
@@ -327,6 +341,24 @@ pub fn search_template_ok(s: &str) -> bool {
     (l.starts_with("https://") || l.starts_with("http://")) && s.contains("%s") && s.len() <= 2048
 }
 
+/// Endereço de uma lista de filtros: só HTTPS (quem trocar a lista no
+/// caminho decide o que as páginas mostram).
+fn list_url_ok(s: &str) -> bool {
+    s.len() <= 2048
+        && s.starts_with("https://")
+        && s.len() > 8
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Domínio de um site, em minúsculas e sem esquema.
+fn site_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')
+        })
+}
+
 /// Etiqueta de idioma BCP 47 simples (`pt-BR`, `en`, `zh-Hant-TW`).
 fn language_ok(s: &str) -> bool {
     !s.is_empty()
@@ -374,11 +406,22 @@ fn rd_enum<T: Copy>(j: &Json, sec: &str, key: &str, d: T, parse: fn(&str) -> Opt
 }
 
 fn rd_list(j: &Json, sec: &str, key: &str, d: &[String], ok: impl Fn(&str) -> bool) -> Vec<String> {
+    rd_list_max(j, sec, key, d, ok, 32)
+}
+
+fn rd_list_max(
+    j: &Json,
+    sec: &str,
+    key: &str,
+    d: &[String],
+    ok: impl Fn(&str) -> bool,
+    max: usize,
+) -> Vec<String> {
     match rd(j, sec, key).and_then(Json::as_array) {
         Some(v) => {
             let mut out: Vec<String> = Vec::new();
             for s in v.iter().filter_map(Json::as_str).map(str::trim) {
-                if ok(s) && !out.iter().any(|o| o.eq_ignore_ascii_case(s)) && out.len() < 32 {
+                if ok(s) && !out.iter().any(|o| o.eq_ignore_ascii_case(s)) && out.len() < max {
                     out.push(s.to_string());
                 }
             }
@@ -523,6 +566,16 @@ impl Settings {
                 clear_cache_on_exit: rd_bool(j, "privacy", "clear_cache_on_exit", false),
                 clear_history_on_exit: rd_bool(j, "privacy", "clear_history_on_exit", false),
                 languages: rd_list(j, "privacy", "languages", &d.privacy.languages, language_ok),
+                adblock: rd_enum(j, "privacy", "adblock", d.privacy.adblock, AdblockLevel::parse),
+                adblock_lists: rd_list(j, "privacy", "adblock_lists", &[], list_url_ok),
+                adblock_off_sites: rd_list_max(
+                    j,
+                    "privacy",
+                    "adblock_off_sites",
+                    &[],
+                    site_ok,
+                    1000,
+                ),
             },
             downloads: Downloads {
                 dir: rd_str(j, "downloads", "dir", "", |s| s.len() <= 1024),
@@ -610,6 +663,9 @@ impl Settings {
         pr.set("clear_cache_on_exit", Json::Bool(p.clear_cache_on_exit));
         pr.set("clear_history_on_exit", Json::Bool(p.clear_history_on_exit));
         pr.set("languages", strs(&p.languages));
+        pr.set("adblock", Json::str(p.adblock.as_str()));
+        pr.set("adblock_lists", strs(&p.adblock_lists));
+        pr.set("adblock_off_sites", strs(&p.adblock_off_sites));
         root.set("privacy", pr);
 
         let mut dl = Json::obj();

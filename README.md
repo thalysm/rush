@@ -47,6 +47,7 @@ mas ainda erra em muitas páginas e não está pronto para uso diário.
 | JavaScript: parser, bytecode, VM, coletor de lixo, módulos ES, realms | próprio (`rush-js`) |
 | DOM e Web APIs: eventos, `fetch`, XHR, WebSocket, Workers, Web Crypto, MSE, XPath | próprio (`rush-webapi`) |
 | Rede: HTTP/1.1, HTTP/2 (HPACK), cookies, cache, CORS, HSTS, proxy | próprio (`rush-net`) |
+| Bloqueador de anúncios e rastreadores (sintaxe Adblock Plus/uBlock) | próprio (`rush-filter`, [ADR 0014](docs/adr/0014-bloqueador.md)); as listas são baixadas quando você liga |
 | Demux de MP4 e MP4 fragmentado | próprio (`rush-media`) |
 | Processos isolados com sandbox e protocolo próprio entre eles | próprio (`rush-ipc`, `rush-sys`) |
 | Interface (abas verticais, barra de endereço, ícones) | própria, desenhada pelo próprio motor |
@@ -158,6 +159,7 @@ crates/
   rush-engine      fachada do motor e portas (rede, imagens)
   rush-core        abas, histórico, barra de endereço
   rush-net         rede (HTTP/1.1, HTTP/2, TLS do sistema, cookies, cache)
+  rush-filter      bloqueador: listas de filtros e índice de regras
   rush-text        fontes do sistema e escolha de face
   rush-image       imagens (PNG, JPEG, GIF, WebP)
   rush-media       demux de MP4

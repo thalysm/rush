@@ -202,7 +202,12 @@ struct Inner {
     log: bool,
     /// Idiomas, sinais de privacidade e cookies de terceiros.
     prefs: std::sync::RwLock<NetPrefs>,
+    /// Quem confere cada redirecionamento (o bloqueador de conteúdo).
+    redirect_check: OnceLock<RedirectCheck>,
 }
+
+/// Recebe o pedido já com o endereço novo; `Err` cancela.
+pub type RedirectCheck = Box<dyn Fn(&Request) -> Result<(), String> + Send + Sync>;
 
 /// Carregador de rede. Clonar é barato e compartilha conexões, cookies e
 /// cache (um por perfil).
@@ -261,6 +266,7 @@ impl NetLoader {
             me: OnceLock::new(),
             log,
             prefs: std::sync::RwLock::new(NetPrefs::default()),
+            redirect_check: OnceLock::new(),
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
         NetLoader { inner }
@@ -343,6 +349,15 @@ impl NetLoader {
     /// Troca as preferências de privacidade (valem para os próximos pedidos).
     pub fn set_prefs(&self, p: NetPrefs) {
         *self.inner.prefs.write().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+
+    /// Confere cada redirecionamento antes de segui-lo (uma vez só: o
+    /// segundo registro é ignorado).
+    pub fn set_redirect_check(
+        &self,
+        f: impl Fn(&Request) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        let _ = self.inner.redirect_check.set(Box::new(f));
     }
 
     pub fn prefs(&self) -> NetPrefs {
@@ -945,6 +960,9 @@ impl Inner {
                     .retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
             }
             cur.url = next;
+            if let Some(check) = self.redirect_check.get() {
+                check(&cur)?;
+            }
             redirected = true;
         }
         Err(format!("redirecionamentos demais: {}", req.url))
