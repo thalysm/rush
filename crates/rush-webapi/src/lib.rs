@@ -650,12 +650,11 @@ impl WebRuntime {
             let frame = now.max(s.last_frame + s.frame_ms - 0.5);
             t = Some(t.map_or(frame, |x| x.min(frame)));
         }
-        if s.media
-            .values()
-            .any(|m| !m.paused && !m.has_external_engine)
-        {
-            let tick = now + 100.0;
-            t = Some(t.map_or(tick, |x| x.min(tick)));
+        for m in s.media.values() {
+            if !m.paused && !m.has_external_engine {
+                let tick = dom::media_wake(m, now);
+                t = Some(t.map_or(tick, |x| x.min(tick)));
+            }
         }
         t
     }
@@ -2271,6 +2270,14 @@ fn mouse_event(
             },
         ),
     );
+    if class == "PointerEvent" {
+        let touch = with(|s| s.tapping);
+        let id = if touch { 2.0 } else { 1.0 };
+        let kind = rt.new_string(if touch { "touch" } else { "mouse" });
+        let _ = rt.set(init, "pointerId", Value::Number(id));
+        let _ = rt.set(init, "pointerType", kind);
+        let _ = rt.set(init, "isPrimary", Value::Bool(true));
+    }
     set_mods(rt, init, mods);
     let c = rt.new_string(class);
     let ty = rt.new_string(kind);
@@ -2491,6 +2498,7 @@ fn collect_detached(rt: &mut Runtime) {
                 s.base_nodes.remove(id);
                 s.started_scripts.remove(id);
                 s.canvases.remove(id);
+                s.img_blobs.remove(id);
                 webgl::forget(s, *id);
             }
             freed += ids.len();

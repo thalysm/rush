@@ -27,6 +27,12 @@ pub fn hold(url: &str) -> Option<Hold> {
     Some(Hold(url.to_string()))
 }
 
+impl Hold {
+    pub fn url(&self) -> &str {
+        &self.0
+    }
+}
+
 impl Drop for Hold {
     fn drop(&mut self) {
         if let Ok(mut t) = table().lock() {

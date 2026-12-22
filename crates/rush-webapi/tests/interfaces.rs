@@ -241,6 +241,35 @@ fn script_e_imagem_de_url_blob() {
     assert_eq!(eval(&mut w, &mut p, "img"), "3,2,255,0,0,255");
 }
 
+/// `img.onload = () => URL.revokeObjectURL(url)` é o padrão dos sites (as
+/// telhas do Google Maps): a imagem já lida continua valendo.
+#[test]
+fn imagem_sobrevive_ao_revoke_da_url_blob() {
+    let (mut p, mut w) = page("");
+    eval(
+        &mut w,
+        &mut p,
+        "const c = document.createElement('canvas'); c.width = 3; c.height = 2;
+         c.getContext('2d').fillStyle = '#0f0'; c.getContext('2d').fillRect(0, 0, 3, 2);
+         globalThis.log = [];
+         c.toBlob((b) => {
+           const u = URL.createObjectURL(b), i = new Image();
+           i.onload = () => {
+             URL.revokeObjectURL(u);
+             setTimeout(() => {
+               const k = document.createElement('canvas').getContext('2d'); k.drawImage(i, 0, 0);
+               log.push(i.naturalWidth, ...k.getImageData(1, 1, 1, 1).data);
+               const j = new Image(); j.onload = () => log.push('load'); j.onerror = () => log.push('error');
+               j.src = URL.createObjectURL(new Blob([], { type: 'image/png' }));
+             }, 0);
+           };
+           i.src = u;
+         }); 0",
+    );
+    pump(&mut w, &mut p, |w, p| eval(w, p, "log.length") == "6");
+    assert_eq!(eval(&mut w, &mut p, "log.join()"), "3,0,255,0,255,error");
+}
+
 #[test]
 fn faixas_de_texto() {
     check(

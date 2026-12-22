@@ -508,20 +508,55 @@ fn queue_img_load(s: &mut State, id: NodeId) {
     let has_src = s.doc.element(id).is_some_and(|e| {
         e.attr("src").is_some_and(|v| !v.is_empty()) || e.attr("srcset").is_some()
     });
+    let kind = if hold_img_blob(s, id) {
+        "load"
+    } else {
+        "error"
+    };
     // Já há um `load` pendente (ex.: `src` posto antes de inserir): um só.
     if has_src && !img_load_pending(s, id) {
         s.tasks.push_back(Task::Event {
             target: Target::Node(id),
-            kind: "load",
+            kind,
             bubbles: false,
         });
     }
 }
 
+/// O `<img>` aponta para uma `blob:`: segura os bytes enquanto ela for o
+/// `src` dele. `false`: a URL já foi revogada ou o blob está vazio.
+fn hold_img_blob(s: &mut State, id: NodeId) -> bool {
+    let url = s
+        .doc
+        .element(id)
+        .and_then(|e| e.attr("src"))
+        .map(str::trim)
+        .filter(|u| u.starts_with("blob:"))
+        .map(|u| u.split('#').next().unwrap_or(u).to_string());
+    let Some(url) = url else {
+        s.img_blobs.remove(&id);
+        return true;
+    };
+    if s.img_blobs.get(&id).is_some_and(|h| h.url() == url) {
+        return true;
+    }
+    let full = rush_engine::blob::get(&url).is_some_and(|b| !b.bytes.is_empty());
+    match rush_engine::blob::hold(&url).filter(|_| full) {
+        Some(h) => {
+            s.img_blobs.insert(id, h);
+            true
+        }
+        None => {
+            s.img_blobs.remove(&id);
+            false
+        }
+    }
+}
+
 fn img_load_pending(s: &State, id: NodeId) -> bool {
-    s.tasks
-        .iter()
-        .any(|t| matches!(t, Task::Event { target: Target::Node(n), kind: "load", .. } if *n == id))
+    s.tasks.iter().any(|t| {
+        matches!(t, Task::Event { target: Target::Node(n), kind: "load" | "error", .. } if *n == id)
+    })
 }
 
 /// Define um atributo registrando a mutação e os efeitos colaterais.
@@ -4662,6 +4697,25 @@ pub(crate) fn media_toggle_mute_node(s: &mut State, id: NodeId) {
     s.doc.touch();
 }
 
+/// Intervalo entre os `timeupdate` de uma mídia tocando (o HTML pede entre
+/// 15 e 250 ms; o Chrome usa 250).
+const TIMEUPDATE_MS: f64 = 250.0;
+
+/// Quando o relógio da mídia sem motor externo precisa andar de novo: no
+/// próximo `timeupdate` ou no fim da reprodução.
+pub(crate) fn media_wake(st: &crate::state::MediaElementState, now: f64) -> f64 {
+    let Some(last) = st.last_tick_ms else {
+        return now;
+    };
+    let end = last + (st.duration - st.current_time) * 1000.0;
+    let next = st.last_timeupdate_ms + TIMEUPDATE_MS;
+    if end.is_finite() {
+        next.min(end).max(now)
+    } else {
+        next.max(now)
+    }
+}
+
 pub(crate) fn media_tick(s: &mut State) {
     let now = s.now();
     let playing_ids: Vec<NodeId> = s
@@ -4674,7 +4728,13 @@ pub(crate) fn media_tick(s: &mut State) {
         let is_loop = s.doc.element(id).is_some_and(|e| e.attr("loop").is_some());
         let mut events: Vec<&'static str> = Vec::new();
         if let Some(st) = s.media.get_mut(&id) {
-            let prev = st.last_tick_ms.unwrap_or(now);
+            let prev = match st.last_tick_ms {
+                Some(t) => t,
+                None => {
+                    st.last_timeupdate_ms = now;
+                    now
+                }
+            };
             let dt = ((now - prev) / 1000.0).max(0.0);
             st.last_tick_ms = Some(now);
             if dt > 0.0 {
@@ -4692,10 +4752,14 @@ pub(crate) fn media_tick(s: &mut State) {
                         events.push("pause");
                         events.push("ended");
                     }
-                } else {
+                } else if now - st.last_timeupdate_ms >= TIMEUPDATE_MS {
                     events.push("timeupdate");
                 }
             }
+            if events.is_empty() {
+                continue;
+            }
+            st.last_timeupdate_ms = now;
         }
         for kind in events {
             queue_media_event(s, id, kind);

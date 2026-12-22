@@ -240,11 +240,17 @@ fn forced_nodes(
             has_context(&mut mark, node);
         }
         match c {
-            Change::Full => return None,
+            Change::Full => {
+                why_full(|| "mudança do documento inteiro".into());
+                return None;
+            }
             Change::Attr { node, detail, .. } => {
                 let node = *node;
                 match inv.scope(detail.as_deref()) {
-                    rush_style::Scope::Document => return None,
+                    rush_style::Scope::Document => {
+                        why_full(|| format!("atributo com alcance no documento: {detail:?}"));
+                        return None;
+                    }
                     rush_style::Scope::Node => {
                         if let Some(m) = mark.get_mut(node.index()) {
                             *m = true;
@@ -262,7 +268,10 @@ fn forced_nodes(
                 }
             }
             Change::Subtree(node) => subtree(&mut whole, &mut mark, *node),
-            Change::Children(node) if inv.children_flip_deep_has(doc, *node) => return None,
+            Change::Children(node) if inv.children_flip_deep_has(doc, *node) => {
+                why_full(|| "filhos que mudam um :has() profundo".into());
+                return None;
+            }
             Change::Children(node) if inv.children_reach_subtrees() => {
                 subtree(&mut whole, &mut mark, *node)
             }
@@ -280,7 +289,20 @@ fn forced_nodes(
         .map(|i| NodeId(i as u32))
         .collect();
     // Metade do documento ou mais: a cascata inteira sai mais barata.
-    (out.len() <= n / 2).then_some(out)
+    if out.len() > n / 2 {
+        why_full(|| format!("{} de {n} nós, por {changes:.6?}", out.len()));
+        return None;
+    }
+    Some(out)
+}
+
+/// `RUSH_DEBUG_STYLE=1`: por que o layout síncrono refez a cascata inteira.
+fn why_full(why: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("RUSH_DEBUG_STYLE").is_some()) {
+        let w: String = why().chars().take(400).collect();
+        eprintln!("[estilo] cascata inteira (leitura do JS): {w}");
+    }
 }
 
 /// Estilos para o layout síncrono. Leituras de geometria em sequência (um
@@ -333,6 +355,11 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             c.focus = focus;
             s.sync_styles = Some(c);
             return;
+        }
+        if !same {
+            why_full(|| format!("chave {:?} → {key:?}, ou documento/contêineres", c.key));
+        } else if doc.changes_since(c.doc.1).is_none() {
+            why_full(|| "diário do documento já descartado".into());
         }
         if c.key.3 == key.3 {
             old_inv = Some(c.inv);

@@ -195,6 +195,8 @@ pub struct MediaElementState {
     pub src: String,
     pub has_external_engine: bool,
     pub last_tick_ms: Option<f64>,
+    /// Relógio da página (ms) do último `timeupdate`.
+    pub last_timeupdate_ms: f64,
     /// O motor externo já avisou que não consegue decodificar esta fonte.
     pub error: bool,
     /// `autoplay` só dispara uma vez por fonte carregada.
@@ -241,6 +243,7 @@ impl Default for MediaElementState {
             src: String::new(),
             has_external_engine: false,
             last_tick_ms: None,
+            last_timeupdate_ms: 0.0,
             error: false,
             autoplay_started: false,
             mse: None,
@@ -761,6 +764,9 @@ pub(crate) struct State {
     pub files_seq: u32,
     /// URLs `blob:` criadas pela página.
     pub blobs: rush_engine::blob::Owned,
+    /// `blob:` que cada `<img>` segura: a página pode revogar a URL no
+    /// `load`, e a imagem só é lida depois (no layout ou no `drawImage`).
+    pub(crate) img_blobs: HashMap<NodeId, rush_engine::blob::Hold>,
     /// Imagens da página, emprestadas enquanto o JS roda.
     pub images: rush_layout::Images,
     /// Pedidos pendentes de seletor nativo de arquivos.
@@ -928,6 +934,7 @@ impl State {
             input_files: HashMap::new(),
             files_seq: 0,
             blobs: Default::default(),
+            img_blobs: HashMap::new(),
             images: Default::default(),
             pending_file_picks: Vec::new(),
             next_file_pick_id: 1,
