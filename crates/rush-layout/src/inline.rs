@@ -185,6 +185,22 @@ struct Line<'a> {
     open: Vec<u32>,
 }
 
+/// Palavra latina comum (letras e dígitos, com pontuação só nas pontas): a
+/// UAX #14 nunca a divide, e reconhecê-la é bem mais barato que rodá-la.
+fn never_breaks(word: &str) -> bool {
+    let open = |c: char| matches!(c, '(' | '[' | '"' | '\'');
+    let close = |c: char| {
+        matches!(
+            c,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '"' | '\''
+        )
+    };
+    let letter =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, 'À'..='\u{24F}' if c != '×' && c != '÷');
+    let rest = word.trim_start_matches(open).trim_start_matches(letter);
+    rest.chars().all(close)
+}
+
 fn unicode_break(a: char, b: char, opts: &rush_unicode::linebreak::Options) -> bool {
     if a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric() {
         return false;
@@ -360,7 +376,7 @@ impl<'a> Run<'a> {
         let anywhere = s.inh().line_break == 3;
         if !anywhere
             && opts.word_break != rush_unicode::linebreak::WordBreak::BreakAll
-            && word.bytes().all(|b| b.is_ascii_alphanumeric())
+            && never_breaks(word)
         {
             push(self, a, b);
             return;
@@ -2161,4 +2177,44 @@ fn inline_rect(b: &IBox<'_>, sp: &Span, x: f32, base: f32) -> Rect {
     let top = base - b.asc - b.vpad[0] - s.border_width[TOP];
     let bottom = base + b.desc + b.vpad[1] + s.border_width[BOTTOM];
     Rect::new(x + sp.x0, top, (sp.x1 - sp.x0).max(0.0), bottom - top)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rush_unicode::linebreak::{breaks, Break, Options, Strictness, WordBreak};
+
+    /// O atalho só pode responder "não quebra" quando a UAX #14 concorda.
+    #[test]
+    fn shortcut_agrees_with_uax14() {
+        let set = "aZ9éçßž([\"'.,;:!?)]-/%$×÷«»ªº—…中";
+        let abc: Vec<char> = set.chars().collect();
+        let mut seen = 0;
+        for word_break in [WordBreak::Normal, WordBreak::KeepAll] {
+            for strictness in [Strictness::Normal, Strictness::Loose, Strictness::Strict] {
+                let o = Options {
+                    strictness,
+                    word_break,
+                    css: true,
+                };
+                for i in 0..abc.len().pow(4) {
+                    let mut k = i;
+                    let w: Vec<char> = (0..4)
+                        .map(|_| {
+                            let c = abc[k % abc.len()];
+                            k /= abc.len();
+                            c
+                        })
+                        .collect();
+                    if never_breaks(&w.iter().collect::<String>()) {
+                        seen += 1;
+                        let b = breaks(&w, &o);
+                        assert!(b[1..4].iter().all(|b| *b == Break::None), "{w:?}: {b:?}");
+                    }
+                }
+            }
+        }
+        assert!(seen > 1000);
+        assert!(never_breaks("República,") && !never_breaks("bem-vindo"));
+    }
 }
