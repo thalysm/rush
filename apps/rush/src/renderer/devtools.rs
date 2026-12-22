@@ -124,9 +124,14 @@ fn node_json(p: &PageState, n: NodeId, depth: u32, out: &mut String) {
     }
     let count = visible_children(p, n).count();
     out.push_str(&format!(",\"n\":{count}"));
-    if depth > 0 && count > 0 {
+    // Um texto curto sozinho já vem junto: aparece na linha do elemento.
+    let only_text = count == 1
+        && visible_children(p, n)
+            .next()
+            .is_some_and(|c| matches!(doc.data(c), NodeData::Text(t) if t.len() < 80));
+    if (depth > 0 && count > 0) || only_text {
         out.push_str(",\"c\":");
-        children_json(p, n, depth - 1, out);
+        children_json(p, n, depth.saturating_sub(1), out);
     }
     out.push('}');
 }

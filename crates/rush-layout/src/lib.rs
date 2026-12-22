@@ -4784,6 +4784,7 @@ impl<'a> Lay<'a> {
             };
             let content = Rect::new(0.0, 0.0, size, size);
             self.control_paint(&c, s, content, true);
+            self.control_anchor(node, s, content);
             return Some(Atomic {
                 w: size,
                 h: size,
@@ -4849,12 +4850,24 @@ impl<'a> Lay<'a> {
         }
         let content = Rect::new(hz.bl + hz.pl, bt + pt, inner_w, inner_h);
         self.control_paint(&c, s, content, true);
+        self.control_anchor(node, s, rect);
         Some(Atomic {
             w,
             h,
             from,
             to: self.mark(),
         })
+    }
+
+    /// Caixa pedida pelo motor (geometria do JS, hover) num controle inline.
+    fn control_anchor(&mut self, node: NodeId, s: &ComputedStyle, rect: Rect) {
+        if s.anchor {
+            self.links.push(LinkArea {
+                rect,
+                href: rush_style::anchor_href(node),
+                new_tab: false,
+            });
+        }
     }
 
     /// Largura max-content (sem quebras opcionais), com cache.

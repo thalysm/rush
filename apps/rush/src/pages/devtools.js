@@ -253,6 +253,7 @@
     },
 
     row: function (frag, n, depth) {
+      var marks = null;
       var r = el('div', 'row' + (Dom.selected === n.id ? ' sel' : ''));
       r.style.paddingLeft = (depth * 14 + 4) + 'px';
       r.setAttribute('data-id', n.id);
@@ -276,7 +277,7 @@
           }
         });
         line.appendChild(el('span', 'tg', '>'));
-        var marks = Dom.marks(n);
+        marks = Dom.marks(n);
         var tagEl = line.firstChild;
         tagEl.addEventListener('dblclick', function (e) { e.stopPropagation(); Dom.addAttr(n, tagEl); });
         // Filho único de texto curto: na mesma linha, como nos outros navegadores.
@@ -295,8 +296,8 @@
           if (only) {
             r.firstChild.textContent = '';
           }
-          if (marks) line.appendChild(marks);
           r.appendChild(line);
+          if (marks) r.appendChild(marks);
           Dom.hook(r, n);
           frag.appendChild(r);
           return;
@@ -305,7 +306,6 @@
           line.appendChild(el('span', 'dt', '…'));
           line.appendChild(el('span', 'tg', '</' + n.name + '>'));
         }
-        if (marks) line.appendChild(marks);
       } else if (n.t === 3) {
         var t = el('span', 'tx', '"' + n.text + '"');
         t.addEventListener('dblclick', function (e) { e.stopPropagation(); Dom.editText(n, t); });
@@ -316,6 +316,7 @@
         line.appendChild(el('span', 'dt', '<!DOCTYPE ' + n.name + '>'));
       }
       r.appendChild(line);
+      if (n.t === 1 && marks) r.appendChild(marks);
       Dom.hook(r, n);
       frag.appendChild(r);
       if (n.t === 1 && Dom.open[n.id] && n.c) {
@@ -331,7 +332,7 @@
     // Etiqueta de grade/flex (liga o realce das trilhas) e estados forçados.
     marks: function (n) {
       if (!n.d && !n.f) return null;
-      var m = el('span', '');
+      var m = el('div', 'marks');
       if (n.d) {
         var b = el('span', 'bdg' + (Dom.laid[n.id] ? ' on' : ''), n.d);
         b.title = n.d === 'grid' ? 'Mostrar as linhas da grade na página' : 'Mostrar os itens flexíveis na página';
@@ -587,7 +588,9 @@
       inp.spellcheck = false;
       if (source) DevUi.suggest(inp, source);
       inp.value = value;
-      inp.style.width = Math.max(60, value.length * 7 + 20) + 'px';
+      var fit = function () { inp.style.width = Math.max(60, inp.value.length * 7 + 20) + 'px'; };
+      fit();
+      inp.addEventListener('input', fit);
       var parent = target.parentNode;
       parent.replaceChild(inp, target);
       inp.focus();

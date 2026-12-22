@@ -40,6 +40,8 @@ const SETTINGS_JS: &str = include_str!("pages/settings.js");
 const WELCOME_HTML: &str = include_str!("pages/welcome.html");
 const HTTPS_ONLY_HTML: &str = include_str!("pages/https_only.html");
 const DEVTOOLS_HTML: &str = include_str!("pages/devtools.html");
+#[cfg(debug_assertions)]
+const DEVTOOLS_FILES: [&str; 2] = ["devtools_css.js", "devtools.js"];
 const DEVTOOLS_JS: &str = concat!(
     include_str!("pages/devtools_css.js"),
     "\n",
@@ -67,6 +69,18 @@ pub fn bootstrap() -> &'static str {
 /// HTML de uma página privilegiada (`None` se `url` não é uma).
 pub fn page_html(url: &str) -> Option<String> {
     let base = url.split(['?', '#']).next().unwrap_or("");
+    // Em compilações de depuração, `RUSH_PAGES_DIR` lê o painel do disco:
+    // mexer nele não pede recompilar.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("RUSH_PAGES_DIR").filter(|_| base == DEVTOOLS) {
+        let read = |n: &str| std::fs::read_to_string(std::path::Path::new(&dir).join(n)).ok();
+        let js: Vec<String> = DEVTOOLS_FILES.iter().filter_map(|n| read(n)).collect();
+        return Some(
+            read("devtools.html")?
+                .replacen("/*DEVTOOLS_JS*/", &js.join("\n"), 1)
+                .replacen("/*COMMON_CSS*/", COMMON_CSS, 1),
+        );
+    }
     let html = match base {
         SETTINGS => SETTINGS_HTML.replacen("/*SETTINGS_JS*/", SETTINGS_JS, 1),
         WELCOME => WELCOME_HTML.to_string(),

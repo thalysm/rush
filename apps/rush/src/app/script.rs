@@ -8,7 +8,7 @@
 //! ```text
 //! wait 1500; key Ctrl+Shift+S; move 600 300; click 600 300;
 //! down; up; rclick 500 400; wheel 300; key Shift+Right; type div;
-//! shot C:/tmp/a.png; quit
+//! size 1280 820; shot C:/tmp/a.png; quit
 //! ```
 
 use winit::keyboard::SmolStr;
@@ -25,6 +25,7 @@ enum Step {
     Key(Chord),
     Type(String),
     Shot(String),
+    Size(f32, f32),
     Quit,
 }
 
@@ -33,6 +34,9 @@ pub(super) struct Script {
     at: Instant,
     /// Arquivo a gravar depois do próximo quadro.
     shot: Option<String>,
+    /// Tamanho da janela mantido durante o roteiro: as coordenadas dele
+    /// dependem disso (há gerenciadores que maximizam janelas novas).
+    size: (f32, f32),
     pub(super) quit: bool,
 }
 
@@ -47,6 +51,7 @@ impl Script {
             steps: parse(&text)?,
             at: Instant::now(),
             shot: None,
+            size: (1280.0, 820.0),
             quit: false,
         })
     }
@@ -84,6 +89,7 @@ fn parse(text: &str) -> Option<VecDeque<Step>> {
             "key" => vec![Step::Key(Chord::parse(rest)?)],
             "type" => vec![Step::Type(rest.to_string())],
             "shot" => vec![Step::Shot(rest.to_string())],
+            "size" => vec![Step::Size(num()?, num()?)],
             "quit" => vec![Step::Quit],
             _ => {
                 eprintln!("rush: passo desconhecido em RUSH_UI_SCRIPT: {raw}");
@@ -122,6 +128,20 @@ fn key_of(c: &Chord) -> Key {
 }
 
 impl App {
+    /// Devolve a janela ao tamanho do roteiro, se algo a mudou.
+    pub(super) fn script_keep_size(&self) {
+        let (Some(s), Some(w)) = (&self.script, &self.win) else {
+            return;
+        };
+        let now = self.logical_size();
+        if (now.0 - s.size.0).abs() > 1.0 || (now.1 - s.size.1).abs() > 1.0 {
+            w.window.set_maximized(false);
+            let _ = w
+                .window
+                .request_inner_size(LogicalSize::new(s.size.0, s.size.1));
+        }
+    }
+
     /// Roda os passos vencidos; devolve quando acordar para o próximo.
     pub(super) fn script_deadline(&mut self) -> Option<Instant> {
         loop {
@@ -143,6 +163,10 @@ impl App {
                 Step::Shot(path) => {
                     s.shot = Some(path);
                     self.redraw();
+                }
+                Step::Size(w, h) => {
+                    s.size = (w, h);
+                    self.script_keep_size();
                 }
                 Step::Quit => {
                     s.quit = true;

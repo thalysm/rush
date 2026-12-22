@@ -22,14 +22,15 @@ var DevUi = (function () {
     if (l.node.parentNode) l.node.parentNode.removeChild(l.node);
     if (l.done) l.done(ok !== false);
   }
-  function openLayer(node, x, y, done) {
+  // `above`: topo de quem abriu (sem espaço embaixo, a camada termina nele).
+  function openLayer(node, x, y, done, above) {
     closeLayer();
     document.body.appendChild(node);
     var w = node.offsetWidth, h = node.offsetHeight;
     var W = window.innerWidth, H = window.innerHeight;
     node.style.left = Math.max(4, Math.min(x, W - w - 4)) + 'px';
     // Sem espaço embaixo, abre para cima do ponto.
-    node.style.top = Math.max(4, y + h + 4 > H ? Math.min(y - h, H - h - 4) : y) + 'px';
+    node.style.top = Math.max(4, y + h + 4 > H ? Math.min((above == null ? y : above - 4) - h, H - h - 4) : y) + 'px';
     layer = { node: node, done: done };
   }
   document.addEventListener('mousedown', function (e) {
@@ -336,7 +337,7 @@ var DevUi = (function () {
     var r = anchor.getBoundingClientRect();
     openLayer(box, r.left, r.bottom + 4, function (ok) {
       done(!moved ? undefined : ok ? inp.value.trim() || format(c, how) : null);
-    });
+    }, r.top);
   }
 
   // Palavras-chave por propriedade (o que se digita com mais frequência).

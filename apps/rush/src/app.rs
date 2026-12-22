@@ -2289,8 +2289,9 @@ impl App {
             _ => return,
         };
         let (x, y) = self.mouse;
-        let hit = self.hit(x, y);
-        if hit == Hit::Page || self.page_mouse_down {
+        // Só solta na página o que foi apertado nela: escolher um item do
+        // menu de contexto não clica no botão que estava embaixo.
+        if self.page_mouse_down {
             self.page_mouse_down = false;
             let card = self.geom().card;
             let zoom = self.active_zoom();
@@ -3054,7 +3055,11 @@ impl ApplicationHandler<UserEvent> for App {
             .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
             .with_min_inner_size(LogicalSize::new(520.0, 360.0))
-            .with_theme(self.cfg.window_theme());
+            .with_theme(self.cfg.window_theme())
+            // Num roteiro de teste, a janela não rouba o foco de quem usa
+            // o computador.
+            .with_active(self.script.is_none())
+            .with_resizable(self.script.is_none());
         let window = match el.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -3183,9 +3188,27 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // Com um roteiro de teste rodando, só ele mexe na janela.
+        if self.script.is_some()
+            && matches!(
+                event,
+                WindowEvent::CursorMoved { .. }
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::ModifiersChanged(_)
+                    | WindowEvent::Occluded(_)
+            )
+        {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::Resized(_) => self.redraw(),
+            WindowEvent::Resized(_) => {
+                self.script_keep_size();
+                self.redraw();
+            }
             WindowEvent::ThemeChanged(_) => self.on_system_theme(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale = scale_factor as f32;

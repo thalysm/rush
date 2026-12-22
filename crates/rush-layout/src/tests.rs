@@ -1103,3 +1103,41 @@ fn incremental_layout_cache_reuses_unchanged_subtrees() {
     assert_eq!(t1.height, t2.height);
     assert_eq!(t1.items.len(), t2.items.len());
 }
+
+#[test]
+fn inline_controls_report_their_box() {
+    // `getBoundingClientRect` de `<input>`, `<select>` e `<textarea>` no
+    // meio do texto vem da área marcada com `anchor`.
+    let doc = rush_html::parse(
+        "<p>ab <input style='width:50px;height:20px;padding:0;border:0'>\
+         <select><option>x</select><textarea></textarea><input type=checkbox></p>",
+    );
+    let ctx = StyleContext {
+        viewport_w: 800.0,
+        viewport_h: 600.0,
+        dark: false,
+    };
+    let mut st = compute_styles(&doc, &[parse_stylesheet("p{margin:0}body{margin:0}")], &ctx);
+    let controls: Vec<NodeId> = doc
+        .descendants(NodeId::ROOT)
+        .filter(|&n| matches!(doc.tag(n), Some("input" | "select" | "textarea")))
+        .collect();
+    assert_eq!(controls.len(), 4);
+    for &n in &controls {
+        st.get_mut(n).unwrap().anchor = true;
+    }
+    let t = layout(&doc, &st, 800.0, 600.0, &Fixed);
+    let rects: Vec<Rect> = controls
+        .iter()
+        .map(|&n| {
+            let l = t
+                .links
+                .iter()
+                .find(|l| rush_style::anchor_node(&l.href) == Some(n));
+            l.expect("controle sem caixa").rect
+        })
+        .collect();
+    assert_eq!((rects[0].x, rects[0].w, rects[0].h), (24.0, 50.0, 20.0));
+    assert!(rects.iter().all(|r| r.w > 5.0 && r.h > 5.0), "{rects:?}");
+    assert!(rects[1].x >= rects[0].right());
+}
