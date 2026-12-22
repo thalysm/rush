@@ -152,27 +152,57 @@ const NAMED: &[(&str, u32)] = &[
     ("wheat", 0xf5deb3),
     ("whitesmoke", 0xf5f5f5),
     ("yellowgreen", 0x9acd32),
-    // Cores de sistema mais comuns (aproximadas para tema claro).
-    ("canvas", 0xffffff),
-    ("canvastext", 0x000000),
-    ("linktext", 0x0000ee),
-    ("buttonface", 0xefefef),
-    ("buttontext", 0x000000),
-    ("field", 0xffffff),
-    ("fieldtext", 0x000000),
-    ("graytext", 0x6d6d6d),
-    ("highlight", 0x3390ff),
 ];
+
+/// Cores de sistema nos esquemas claro e escuro (as do Chrome no Windows).
+const SYSTEM: &[(&str, u32, u32)] = &[
+    ("canvas", 0xffffff, 0x121212),
+    ("canvastext", 0x000000, 0xffffff),
+    ("linktext", 0x0000ee, 0x9e9eff),
+    ("visitedtext", 0x551a8b, 0xd0adf0),
+    ("activetext", 0xff0000, 0xff0000),
+    ("buttonface", 0xefefef, 0x6b6b6b),
+    ("buttontext", 0x000000, 0xffffff),
+    ("buttonborder", 0x000000, 0xffffff),
+    ("field", 0xffffff, 0x3b3b3b),
+    ("fieldtext", 0x000000, 0xffffff),
+    ("graytext", 0x6d6d6d, 0x808080),
+    ("highlight", 0x3390ff, 0x0041c6),
+    ("highlighttext", 0xffffff, 0xffffff),
+    ("mark", 0xffff00, 0xffff00),
+    ("marktext", 0x000000, 0x000000),
+    ("accentcolor", 0x0075ff, 0x0075ff),
+    ("accentcolortext", 0xffffff, 0x000000),
+    ("selecteditem", 0x1967d2, 0x99c8ff),
+    ("selecteditemtext", 0xffffff, 0x3b3b3b),
+];
+
+thread_local! {
+    static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Esquema (`color-scheme`) do elemento cujas cores serão lidas agora: vale
+/// para as cores de sistema e `light-dark()` nesta thread.
+pub fn set_dark(on: bool) {
+    DARK.with(|d| d.set(on));
+}
 
 pub fn named_color(name: &str) -> Option<Color> {
     let lower = name.to_ascii_lowercase();
     if lower == "transparent" {
         return Some(Color::TRANSPARENT);
     }
-    NAMED
-        .iter()
-        .find(|(n, _)| *n == lower)
-        .map(|&(_, v)| Color::hex(v))
+    let named = NAMED.iter().find(|(n, _)| *n == lower).map(|n| n.1);
+    named
+        .or_else(|| {
+            let (_, light, dark) = SYSTEM.iter().find(|(n, ..)| *n == lower)?;
+            Some(if DARK.with(|d| d.get()) {
+                *dark
+            } else {
+                *light
+            })
+        })
+        .map(Color::hex)
 }
 
 fn hex_digit(b: u8) -> Option<u8> {
@@ -390,7 +420,9 @@ pub fn parse_color(v: &Value) -> Option<Color> {
         Value::Ident(n) => named_color(n),
         Value::Hash(h) => parse_hex(h),
         Value::Func(name, args) if &**name == "light-dark" => {
-            parse_color(args.iter().find(|a| !matches!(a, Value::Comma))?)
+            let mut sides = args.iter().filter(|a| !matches!(a, Value::Comma));
+            let (light, dark) = (sides.next()?, sides.next()?);
+            parse_color(if DARK.with(|d| d.get()) { dark } else { light })
         }
         Value::Func(name, args) if &**name == "color-mix" => color_mix(args),
         Value::Func(name, args) => {

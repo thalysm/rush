@@ -49,6 +49,10 @@ str_enum!(
     ThemeMode { Dark = "dark", Light = "light", System = "system" }
 );
 str_enum!(
+    /// Aparência pedida aos sites (`prefers-color-scheme`).
+    SiteTheme { Auto = "auto", Light = "light", Dark = "dark" }
+);
+str_enum!(
     /// Fundo da janela atrás do cartão e da barra lateral.
     BackgroundKind { Preset = "preset", Solid = "solid", Duo = "duo", Image = "image" }
 );
@@ -134,6 +138,8 @@ pub const ACCENTS: &[(&str, &str)] = &[
 #[derive(Clone, Debug, PartialEq)]
 pub struct Appearance {
     pub theme: ThemeMode,
+    /// O que os sites veem: o mesmo do Rush, sempre claro ou sempre escuro.
+    pub site_theme: SiteTheme,
     /// `#rrggbb`.
     pub accent: String,
     pub background: BackgroundKind,
@@ -312,6 +318,7 @@ impl Default for Settings {
         Settings {
             appearance: Appearance {
                 theme: ThemeMode::Dark,
+                site_theme: SiteTheme::Auto,
                 accent: "#a58cf6".into(),
                 background: BackgroundKind::Preset,
                 background_preset: "crepusculo".into(),
@@ -573,6 +580,13 @@ impl Settings {
         Settings {
             appearance: Appearance {
                 theme: rd_enum(j, "appearance", "theme", a.theme, ThemeMode::parse),
+                site_theme: rd_enum(
+                    j,
+                    "appearance",
+                    "site_theme",
+                    a.site_theme,
+                    SiteTheme::parse,
+                ),
                 accent: rd_hex(j, "appearance", "accent", &a.accent),
                 background: rd_enum(
                     j,
@@ -753,6 +767,7 @@ impl Settings {
         root.set("version", Json::Num(SCHEMA_VERSION as f64));
         let mut ap = Json::obj();
         ap.set("theme", Json::str(a.theme.as_str()));
+        ap.set("site_theme", Json::str(a.site_theme.as_str()));
         ap.set("accent", Json::str(&a.accent));
         ap.set("background", Json::str(a.background.as_str()));
         ap.set("background_preset", Json::str(&a.background_preset));
@@ -933,6 +948,15 @@ impl Settings {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
             ThemeMode::System => !rush_sys::system_prefers_light().unwrap_or(false),
+        }
+    }
+
+    /// Os sites recebem `prefers-color-scheme: dark`?
+    pub fn sites_dark(&self) -> bool {
+        match self.appearance.site_theme {
+            SiteTheme::Auto => self.dark(),
+            SiteTheme::Light => false,
+            SiteTheme::Dark => true,
         }
     }
 
@@ -1353,6 +1377,10 @@ mod tests {
         let t = s.with("appearance.theme", Json::str("light")).unwrap();
         assert_eq!(t.appearance.theme, ThemeMode::Light);
         assert!(s.with("appearance.theme", Json::str("roxo")).is_err());
+        // Os sites seguem o tema do Rush, até a pessoa escolher outro.
+        assert!(!t.sites_dark() && s.sites_dark());
+        let own = t.with("appearance.site_theme", Json::str("dark")).unwrap();
+        assert!(own.sites_dark() && !own.dark());
         assert!(s.with("appearance.theme", Json::Bool(true)).is_err());
         assert!(s.with("appearance.nada", Json::Bool(true)).is_err());
         assert!(s.with("appearance", Json::obj()).is_err());

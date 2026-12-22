@@ -517,6 +517,13 @@ pub fn layout_with_cache(
     let mut height = 0.0;
     if let Some(html) = doc.document_element() {
         if let Some(s) = l.style(html) {
+            // O papel por baixo da página, no `color-scheme` da raiz.
+            let base = if s.inh().dark {
+                Color::rgb(0x12, 0x12, 0x12)
+            } else {
+                Color::WHITE
+            };
+            background = base;
             let body_bg = doc.body().and_then(|b| l.style(b)).map(|b| b.background);
             if !s.background.is_transparent() {
                 background = s.background;
@@ -527,7 +534,7 @@ pub fn layout_with_cache(
                 canvas = background;
             }
             if background.a < 255 {
-                background = Color::WHITE;
+                background = base;
             }
             if s.display != Display::None {
                 height = l.block(html, 0.0, 0.0, viewport_w);
@@ -2925,9 +2932,14 @@ impl<'a> Lay<'a> {
             return;
         }
         let bar = if sb.scrollbar_width == 1 { 6.0 } else { 8.0 };
-        let (thumb_col, track_col) = sb
-            .scrollbar_color
-            .unwrap_or((Color::rgba(0, 0, 0, 95), Color::rgba(0, 0, 0, 16)));
+        let (thumb_col, track_col) = sb.scrollbar_color.unwrap_or(if s.inh().dark {
+            (
+                Color::rgba(255, 255, 255, 120),
+                Color::rgba(255, 255, 255, 28),
+            )
+        } else {
+            (Color::rgba(0, 0, 0, 95), Color::rgba(0, 0, 0, 16))
+        });
         if max_y > 0.5 && content_h > pad.h {
             let track_h = (pad.h - if max_x > 0.5 { bar } else { 0.0 }).max(0.0);
             if track_h > 0.0 {

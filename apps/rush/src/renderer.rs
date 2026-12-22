@@ -1788,11 +1788,24 @@ impl Renderer {
         }
     }
 
-    /// Preferências do usuário: JS e movimento valem na próxima página; as
-    /// fontes e o tamanho mínimo, nos próximos estilos; os quadros, já.
+    /// Preferências do usuário: JS e movimento valem na próxima página; o
+    /// esquema de cores, já; as fontes e o tamanho mínimo, nos próximos estilos; os quadros, já.
     fn apply_prefs(&mut self, p: &rush_ipc::RendererPrefs) {
         self.cfg.js = p.js;
         rush_engine::set_prefers_reduced_motion(p.reduced_motion);
+        if rush_engine::prefers_dark() != p.dark {
+            rush_engine::set_prefers_dark(p.dark);
+            self.full = true;
+            if let Some(page) = self.page.as_mut() {
+                // Como na troca de tela: estilos e layout do zero.
+                page.live = None;
+                page.force_image_sync = true;
+                if let Some(js) = page.js.as_mut() {
+                    js.scheme_changed(&mut page.page);
+                }
+            }
+            let _ = self.tx.send(Event::Js);
+        }
         let hz = if p.frame_rate == 0 {
             240.0
         } else {

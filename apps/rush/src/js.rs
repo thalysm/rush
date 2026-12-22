@@ -721,6 +721,11 @@ impl PageJs {
         self.web.device_changed(page);
     }
 
+    /// A preferência por cores escuras mudou.
+    pub fn scheme_changed(&mut self, page: &mut Page) {
+        self.web.scheme_changed(page);
+    }
+
     /// Gesto de toque (ver [`WebRuntime::touch`]).
     #[allow(clippy::too_many_arguments)]
     pub fn touch(

@@ -68,7 +68,7 @@ slot { display: contents; }
 details:not([open]) > :not(summary:first-of-type) { display: none; }
 caption { text-align: center; }
 
-a:link { color: #0b57d0; text-decoration: underline; }
+a:link { color: light-dark(#0b57d0, #9e9eff); text-decoration: underline; }
 u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
 mark { background-color: yellow; color: black; }
@@ -80,31 +80,32 @@ hr { border: 1px solid #c4c4c4; margin: 0.5em auto; color: gray; }
    uma linha de 1px (`-rush-native-border`) até a página mudar borda ou fundo. */
 input, button, select, textarea {
   font-size: 13.3333px; font-family: Arial, sans-serif; letter-spacing: normal;
-  color: black; background-color: #ffffff; font-weight: normal; font-style: normal;
+  color: fieldtext; background-color: field; font-weight: normal; font-style: normal;
   line-height: normal; text-transform: none; text-indent: 0; text-align: start; text-shadow: none;
 }
-input { border: 2px solid #767676; border-radius: 2px; padding: 1px 2px; -rush-native-border: 1; }
+input { border: 2px solid light-dark(#767676, #858585); border-radius: 2px; padding: 1px 2px; -rush-native-border: 1; }
 input[type=search] { box-sizing: border-box; }
 input[type=date], input[type=time], input[type=datetime-local], input[type=month], input[type=week] {
   padding: 0 0 0 1px; font-family: monospace;
 }
 textarea {
-  border: 1px solid #767676; border-radius: 2px; padding: 2px; font-family: monospace;
+  border: 1px solid light-dark(#767676, #858585); border-radius: 2px; padding: 2px; font-family: monospace;
   white-space: pre-wrap; overflow: auto;
 }
-select { border: 1px solid #767676; border-radius: 3px; padding: 0; box-sizing: border-box; }
+select { border: 1px solid light-dark(#767676, #858585); border-radius: 3px; padding: 0; box-sizing: border-box; }
 button, input[type=submit], input[type=button], input[type=reset] {
-  text-align: center; box-sizing: border-box;
-  border: 2px solid #767676; border-radius: 3px; padding: 1px 6px; background-color: #efefef;
+  color: buttontext; text-align: center; box-sizing: border-box;
+  border: 2px solid light-dark(#767676, #6b6b6b); border-radius: 3px; padding: 1px 6px; background-color: buttonface;
   -rush-native-border: 1;
 }
 input:disabled, textarea:disabled {
-  color: #545454; background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3);
+  color: light-dark(#545454, #aaaaaa); background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(59, 59, 59, 0.3)); border-color: rgba(118, 118, 118, 0.3);
   -rush-native-border: 1;
 }
 button:disabled, input[type=submit]:disabled, input[type=button]:disabled, input[type=reset]:disabled {
-  color: rgba(16, 16, 16, 0.3); background-color: rgba(239, 239, 239, 0.3);
-  border-color: rgba(118, 118, 118, 0.3); -rush-native-border: 1;
+  color: light-dark(rgba(16, 16, 16, 0.3), rgba(255, 255, 255, 0.3));
+  background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(107, 107, 107, 0.4));
+  border-color: light-dark(rgba(118, 118, 118, 0.3), transparent); -rush-native-border: 1;
 }
 option, optgroup { display: block; }
 select[multiple], select[size]:not([size=""], [size="0"], [size="1"]) {
@@ -114,20 +115,20 @@ select > option, select > optgroup::before, optgroup > option { min-height: 1.2e
 optgroup { font-weight: bold; }
 optgroup::before { content: attr(label); display: block; }
 optgroup > option { font-weight: normal; padding-left: 20px; }
-option:disabled, optgroup:disabled { color: #6d6d6d; }
-option:checked { background-color: #767676; color: white; }
-select:focus > option:checked, select:focus > optgroup > option:checked { background-color: #0078d7; }
+option:disabled, optgroup:disabled { color: light-dark(#6d6d6d, #aaaaaa); }
+option:checked { background-color: light-dark(#767676, #c3c3c3); color: light-dark(white, #101010); }
+select:focus > option:checked, select:focus > optgroup > option:checked { background-color: light-dark(#0078d7, #99c8ff); }
 select:disabled { opacity: 0.7; border-color: rgba(118, 118, 118, 0.3); }
 input[type=checkbox] { margin: 3px 3px 3px 4px; padding: 0; border: 0; background: none; box-sizing: border-box; }
 input[type=radio] { margin: 3px 3px 0 5px; padding: 0; border: 0; background: none; box-sizing: border-box; }
 input[type=range] { margin: 2px; padding: 0; border: 0; background: none; }
 input[type=file] { padding: 0; border: 0; border-radius: 0; background: none; color: inherit; white-space: pre; }
 input[type=file]::file-selector-button {
-  font-family: Arial, sans-serif; color: black; box-sizing: border-box; margin: 0 4px 0 0;
-  border: 2px solid #767676; border-radius: 3px; padding: 1px 6px; background-color: #efefef;
+  font-family: Arial, sans-serif; color: buttontext; box-sizing: border-box; margin: 0 4px 0 0;
+  border: 2px solid light-dark(#767676, #6b6b6b); border-radius: 3px; padding: 1px 6px; background-color: buttonface;
   -rush-native-border: 1;
 }
-input[type=file]:disabled::file-selector-button { color: rgba(16, 16, 16, 0.3); }
+input[type=file]:disabled::file-selector-button { color: light-dark(rgba(16, 16, 16, 0.3), rgba(255, 255, 255, 0.3)); }
 progress { width: 10em; height: 1em; box-sizing: border-box; -rush-native-border: 1; }
 meter { width: 5em; height: 1em; box-sizing: border-box; -rush-native-border: 1; }
 progress::-webkit-progress-bar { background-color: gray; }
@@ -135,16 +136,16 @@ progress::-webkit-progress-value { background-color: green; }
 meter::-webkit-meter-bar { background-color: #efefef; }
 input[type=color] {
   width: 50px; height: 27px; padding: 1px 2px; box-sizing: border-box;
-  border: 1px solid #767676; background-color: #efefef; border-radius: 3px;
+  border: 1px solid light-dark(#767676, #6b6b6b); background-color: buttonface; border-radius: 3px;
 }
 :focus-visible { outline: auto 1px -webkit-focus-ring-color; }
 q::before { content: open-quote; }
 q::after { content: close-quote; }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto;
-  border: 1.5px solid black; padding: 1em; background-color: white; color: black; }
+  border: 1.5px solid; padding: 1em; background-color: canvas; color: canvastext; }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto;
-  border: 1.5px solid black; padding: 0.25em; overflow: auto; background-color: white; color: black; }
-fieldset { border: 2px groove #f0f0f0; padding: 0.35em 0.75em 0.625em; margin-left: 2px; margin-right: 2px;
+  border: 1.5px solid; padding: 0.25em; overflow: auto; background-color: canvas; color: canvastext; }
+fieldset { border: 2px groove light-dark(#f0f0f0, #6b6b6b); padding: 0.35em 0.75em 0.625em; margin-left: 2px; margin-right: 2px;
   min-width: min-content; }
 legend { padding-left: 2px; padding-right: 2px; }
 /* Impressão (folha de exemplo do CSS 2.1, como Firefox e Chrome): título

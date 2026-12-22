@@ -449,6 +449,8 @@
       [{ type: 'preview' }],
       [{ key: 'appearance.theme', type: 'seg', label: 'Tema', desc: 'Escuro, claro ou o mesmo do Windows (muda junto).',
          options: [['dark', 'Escuro'], ['light', 'Claro'], ['system', 'Sistema']] },
+       { key: 'appearance.site_theme', type: 'seg', label: 'Aparência dos sites', desc: 'Sites que têm versão clara e escura abrem na que você escolher aqui.',
+         options: [['auto', 'Igual ao Rush'], ['light', 'Clara'], ['dark', 'Escura']] },
        { key: 'appearance.accent', type: 'color', col: true, label: 'Cor de destaque', desc: 'Botões, seleção, barra de carregamento e realces.' }],
       [{ key: 'appearance.background', type: 'seg', label: 'Fundo da janela', desc: 'O que aparece atrás das abas e em volta da página.',
          options: [['preset', 'Degradê'], ['solid', 'Cor sólida'], ['duo', 'Dois tons'], ['image', 'Imagem']] },

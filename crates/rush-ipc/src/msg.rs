@@ -318,6 +318,8 @@ pub struct PageStats {
 pub struct RendererPrefs {
     pub js: bool,
     pub reduced_motion: bool,
+    /// `prefers-color-scheme: dark` nas páginas.
+    pub dark: bool,
     /// Quadros por segundo: 60, 120 ou 0 (sem limite).
     pub frame_rate: u32,
     pub font_serif: String,
@@ -1394,6 +1396,7 @@ impl ToRenderer {
                 let mut e = Enc::new(65);
                 e.bool(p.js);
                 e.bool(p.reduced_motion);
+                e.bool(p.dark);
                 e.u32(p.frame_rate);
                 e.str(&p.font_serif);
                 e.str(&p.font_sans);
@@ -1734,6 +1737,7 @@ impl ToRenderer {
             65 => {
                 let js = d.bool()?;
                 let reduced_motion = d.bool()?;
+                let dark = d.bool()?;
                 let frame_rate = d.u32()?;
                 if !matches!(frame_rate, 0 | 60 | 120) {
                     return Err(DecodeError("taxa de quadros inválida"));
@@ -1741,6 +1745,7 @@ impl ToRenderer {
                 ToRenderer::Prefs(RendererPrefs {
                     js,
                     reduced_motion,
+                    dark,
                     frame_rate,
                     font_serif: d.str(MAX_FONT_NAME)?,
                     font_sans: d.str(MAX_FONT_NAME)?,

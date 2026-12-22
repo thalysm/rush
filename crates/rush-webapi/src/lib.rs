@@ -225,7 +225,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             viewport: (1280.0, 800.0),
-            dark: false,
+            dark: rush_css::prefers_dark(),
             local_storage: Vec::new(),
             cookies: Vec::new(),
             log: None,
@@ -903,6 +903,13 @@ impl WebRuntime {
             dom::call_hook(rt, "resized", &[]);
             checkpoint(rt);
         });
+    }
+
+    /// A preferência por cores escuras mudou ([`rush_css::set_prefers_dark`]):
+    /// `matchMedia` avisa a página.
+    pub fn scheme_changed(&mut self, page: &mut Page) {
+        self.st_mut().dark = rush_css::prefers_dark();
+        self.device_changed(page);
     }
 
     /// O modo responsivo trocou a tela imitada ([`rush_css::set_device`]).

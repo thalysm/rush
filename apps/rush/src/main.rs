@@ -115,6 +115,10 @@ fn main() {
     if std::env::var_os("RUSH_REDUCED_MOTION").is_some_and(|v| v != "0") {
         rush_engine::set_prefers_reduced_motion(true);
     }
+    // Só para os comandos sem janela: a página vê `prefers-color-scheme: dark`.
+    if std::env::var_os("RUSH_DARK").is_some_and(|v| v != "0") {
+        rush_engine::set_prefers_dark(true);
+    }
     let cmd = args.get(1).cloned().unwrap_or_default();
     let isolated = !from_system && args.iter().any(|a| a == "--isolated");
     // Comandos sem janela pelo caminho isolado (processo de página).

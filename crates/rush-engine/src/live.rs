@@ -234,7 +234,7 @@ fn ctx(w: f32, h: f32) -> StyleContext {
     StyleContext {
         viewport_w: w,
         viewport_h: h,
-        dark: false,
+        dark: rush_css::prefers_dark(),
     }
 }
 

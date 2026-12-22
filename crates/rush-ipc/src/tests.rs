@@ -85,6 +85,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
         ToRenderer::Prefs(RendererPrefs {
             js: false,
             reduced_motion: true,
+            dark: true,
             frame_rate: 60,
             font_serif: "Georgia".into(),
             font_sans: "Segoe UI".into(),

@@ -1923,6 +1923,10 @@ impl<'a> Cascade<'a> {
             self.ctx.viewport_h,
         );
         c.quirks = self.doc.quirks;
+        c.dark = self.ctx.dark;
+        if parent_style.is_none() && self.meta_dark() {
+            s.inh_mut().dark = true;
+        }
         c.rlh = self.root_lh.get();
         c.lh = s.line_height_px();
         c.font = Some(s.font());
@@ -1938,7 +1942,8 @@ impl<'a> Cascade<'a> {
                 let again = pass == 1 && &*d.name == "font";
                 let group = match &*d.name {
                     // `direction` decide o lado das propriedades lógicas.
-                    "font-size" | "font" | "direction" => 0,
+                    // `color-scheme`, as cores de sistema.
+                    "font-size" | "font" | "direction" | "color-scheme" => 0,
                     // A cor vem antes de quem usa `currentcolor`.
                     "font-family" | "font-weight" | "font-style" | "line-height" | "color" => 1,
                     _ => 2,
@@ -1979,6 +1984,7 @@ impl<'a> Cascade<'a> {
                 if min > 0.0 && s.font_size > 0.0 && s.font_size < min {
                     s.font_size = min;
                 }
+                rush_css::set_dark(s.inh().dark);
                 c.font_size = s.font_size;
                 c.font = Some(s.font());
                 c.lh = s.line_height_px();
@@ -1989,6 +1995,23 @@ impl<'a> Cascade<'a> {
             }
         }
         c
+    }
+
+    /// `<meta name="color-scheme" content="dark">`: o esquema da raiz.
+    fn meta_dark(&self) -> bool {
+        let named = |e: &ElementData| {
+            let name = e.attr("name")?;
+            let hit = &*e.tag == "meta" && name.trim().eq_ignore_ascii_case("color-scheme");
+            hit.then(|| e.attr("content"))
+                .flatten()
+                .map(|c| ext::scheme_is_dark(c.split_ascii_whitespace(), self.ctx.dark))
+        };
+        let html = self.doc.document_element();
+        let head = html.and_then(|h| self.doc.children(h).find(|&n| self.doc.is_tag(n, "head")));
+        head.is_some_and(|h| {
+            let mut all = self.doc.children(h).filter_map(|n| self.doc.element(n));
+            all.find_map(named).unwrap_or(false)
+        })
     }
 
     /// `::-webkit-scrollbar { display: none }` (ou de tamanho zero) esconde a
@@ -3965,6 +3988,45 @@ mod tests {
         let css =
             "@supports not at-rule(@scope){p{color:#f00}} @supports at-rule(@scope){p{color:#0f0}}";
         assert_eq!(color_of("<p id=a>", css, "a"), Color::rgb(0, 255, 0));
+    }
+
+    #[test]
+    fn color_scheme_picks_the_system_colors() {
+        let bg = |html: &str, css: &str, dark: bool| {
+            let doc = rush_html::parse(html);
+            let ctx = StyleContext {
+                viewport_w: 800.0,
+                viewport_h: 600.0,
+                dark,
+            };
+            let st = compute_styles(&doc, &[parse_stylesheet(css)], &ctx);
+            let n = doc.descendants(NodeId::ROOT).find(|&n| doc.is_tag(n, "i"));
+            st.get(n.unwrap()).unwrap().background
+        };
+        let (white, black) = (Color::WHITE, Color::hex(0x121212));
+        let i = "<i>x</i>";
+        let of = |scheme: &str, dark: bool| {
+            bg(
+                i,
+                &format!("html {{ {scheme} }} i {{ background: canvas }}"),
+                dark,
+            )
+        };
+        assert_eq!(of("", true), white, "a página não aceita o escuro");
+        assert_eq!(of("color-scheme: dark", false), black);
+        assert_eq!(of("color-scheme: light dark", false), white);
+        assert_eq!(of("color-scheme: light dark", true), black);
+        assert_eq!(of("color-scheme: only light", true), white);
+        let meta = "<head><meta name=color-scheme content='dark light'></head><i>x</i>";
+        let css = "i { background: light-dark(red, lime) }";
+        assert_eq!(bg(meta, css, true), Color::hex(0x00ff00));
+        assert_eq!(bg(meta, css, false), Color::hex(0xff0000));
+        // Vale a partir do elemento, mesmo declarado depois da cor.
+        let nested = "html { color-scheme: dark } i { background: canvas; color-scheme: light }";
+        assert_eq!(bg(i, nested, true), white);
+        // `initial` e `inherit` também.
+        let back = "html { color-scheme: dark } i { background: canvas; color-scheme: initial }";
+        assert_eq!(bg(i, back, true), white);
     }
 
     #[test]

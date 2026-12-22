@@ -39,6 +39,9 @@ pub struct Prefs {
     pub keymap: Keymap,
     /// Fundo da janela (degradê ou papel de parede) com cache.
     pub backdrop: RefCell<Backdrop>,
+    /// O que as abas têm agora (com "seguir o sistema", o tema muda sem as
+    /// configurações mudarem).
+    sent: RendererPrefs,
     recording: Option<Recording>,
     session_dirty: bool,
     /// Famílias instaladas (para a escolha de fontes), lidas uma vez.
@@ -57,6 +60,7 @@ impl Prefs {
             metrics: Metrics::from_settings(&s),
             keymap: Keymap::from_settings(&s.shortcuts),
             backdrop: RefCell::new(Backdrop::default()),
+            sent: renderer_prefs_of(&s),
             recording: None,
             session_dirty: false,
             fonts: fonts.installed_families(),
@@ -133,7 +137,8 @@ impl App {
             self.apply_top_bar();
         }
         let prefs = self.cfg.renderer_prefs();
-        if prefs != renderer_prefs_of(&old) {
+        if prefs != self.cfg.sent {
+            self.cfg.sent = prefs.clone();
             for t in self.tabs.iter() {
                 let Some(c) = t.content.as_ref() else {
                     continue;
@@ -783,6 +788,7 @@ fn renderer_prefs_of(s: &Settings) -> RendererPrefs {
     RendererPrefs {
         js: c.javascript && crate::js::env_choice().unwrap_or(true),
         reduced_motion: s.appearance.reduced_motion || env_reduced_motion(),
+        dark: s.sites_dark(),
         frame_rate: s.performance.frame_rate,
         font_serif: c.font_serif.clone(),
         font_sans: c.font_sans.clone(),

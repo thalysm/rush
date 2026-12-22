@@ -1039,7 +1039,7 @@ fn matched_json(p: &PageState, n: NodeId, vw: f32, vh: f32) -> String {
     let ctx = StyleContext {
         viewport_w: vw,
         viewport_h: vh,
-        dark: false,
+        dark: rush_css::prefers_dark(),
     };
     let rules = matched_rules(&p.page.doc, &p.page.sheets, n, &ctx);
     let style_attr = p

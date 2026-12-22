@@ -501,6 +501,8 @@ pub type QuotePairs = Arc<[(Box<str>, Box<str>)]>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inh {
     pub accent_color: Option<Color>,
+    /// `color-scheme`, já casado com a preferência da pessoa: cores escuras.
+    pub dark: bool,
     pub caret_color: Option<Color>,
     /// `quotes` (`None` = `auto`: aspas do idioma, “ ” e ‘ ’).
     pub quotes: Option<QuotePairs>,
@@ -778,6 +780,17 @@ fn grid_auto(s: &mut ComputedStyle) -> &mut GridAuto {
 
 /// Volta uma propriedade deste módulo ao valor de `src` (`inherit`,
 /// `initial`, `unset`). `false`: não é daqui.
+/// O esquema usado para uma lista `color-scheme`: o preferido, se a página
+/// aceita; sem ele, o que ela aceita.
+pub(crate) fn scheme_is_dark<'a>(words: impl Iterator<Item = &'a str>, prefers: bool) -> bool {
+    let (mut light, mut dark) = (false, false);
+    for w in words {
+        light |= w.eq_ignore_ascii_case("light");
+        dark |= w.eq_ignore_ascii_case("dark");
+    }
+    dark && (prefers || !light)
+}
+
 pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bool {
     macro_rules! inh {
         ($($f:ident),+) => {{
@@ -797,6 +810,7 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
     }
     match name {
         "accent-color" => inh!(accent_color),
+        "color-scheme" => inh!(dark),
         "caret-color" => inh!(caret_color),
         "quotes" => inh!(quotes),
         "list-style-image" => inh!(list_style_image),
@@ -932,6 +946,17 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
                 s.inh_mut().quotes = Some(Arc::from(pairs));
                 true
             }
+        }
+        "color-scheme" => {
+            let words = || vals.iter().filter_map(|v| v.ident());
+            if words().count() != vals.len() || vals.is_empty() {
+                return Some(false);
+            }
+            let dark = scheme_is_dark(words(), c.dark);
+            if dark || s.inh.is_some() {
+                s.inh_mut().dark = dark;
+            }
+            true
         }
         "accent-color" => {
             let c = if kw == "auto" { None } else { color_of(v0, s) };

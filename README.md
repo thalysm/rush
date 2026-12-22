@@ -67,6 +67,9 @@ Situação em 22 de dezembro de 2026.
 - Campos de formulário completos, com calendário, relógio e seletor de cor
   próprios: datas, horas, cores, listas, menus com grupos, arquivos e
   `form.reset()`.
+- Tema escuro nos sites que o oferecem (`prefers-color-scheme`,
+  `color-scheme`, `light-dark()`): segue o tema do Rush ou o que você escolher em
+  Configurações → Aparência, sem recarregar a página.
 - Páginas da direita para a esquerda (árabe, hebraico) e propriedades lógicas
   do CSS.
 - `<iframe>` vivos, cada um no seu processo isolado e travado na origem dele
@@ -186,6 +189,7 @@ Variáveis de ambiente úteis:
 |---|---|
 | `RUSH_JS=0` | desliga o JavaScript |
 | `RUSH_PROFILE=` (vazio) | perfil limpo, sem cookies nem cache |
+| `RUSH_DARK=1` | nos comandos sem janela, a página vê a preferência pelo tema escuro |
 | `RUSH_NET_LOG=1` | lista cada requisição com o tempo gasto |
 | `RUSH_SINGLE_PROCESS=1` | roda a página na mesma thread, sem isolamento |
 | `RUSH_UI_SCRIPT=<arquivo>` | conduz a janela por um roteiro, sem tomar o mouse (`apps/rush/src/app/script.rs`) |
@@ -285,8 +289,6 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 ## Limitações conhecidas
 
 - Muitos sites ainda aparecem com diferenças em relação ao Chrome e ao Firefox.
-- `color-scheme` ainda não muda os campos: eles ficam claros em páginas escuras
-  que não os estilizam.
 - `<object>` e `<embed>` mostram imagens ou o conteúdo de reserva; documentos e
   PDF dentro deles, não.
 - Páginas com animação contínua ainda gastam bem mais CPU do que deveriam:

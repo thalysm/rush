@@ -24,6 +24,8 @@ pub struct LenCtx {
     pub cq: (f32, f32),
     /// Modo de compatibilidade: medidas sem unidade valem px.
     pub quirks: bool,
+    /// A pessoa prefere o tema escuro (`color-scheme: light dark`).
+    pub dark: bool,
 }
 
 impl LenCtx {
@@ -39,6 +41,7 @@ impl LenCtx {
             lh: font_size * 1.2,
             rlh: root_font * 1.2,
             cq: (vw, vh),
+            dark: false,
             quirks: false,
         }
     }

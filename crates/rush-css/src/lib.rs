@@ -7,7 +7,7 @@ mod tokenizer;
 
 use std::sync::Arc;
 
-pub use color::{named_color, parse_color, parse_hex};
+pub use color::{named_color, parse_color, parse_hex, set_dark};
 pub use selector::{
     parse_selector, parse_selector_list, AttrOp, AttrSelector, Combinator, Compound, Nth, Pseudo,
     PseudoElement, Selector,
@@ -451,6 +451,18 @@ pub fn set_prefers_reduced_motion(on: bool) {
 
 pub fn prefers_reduced_motion() -> bool {
     REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Preferência do usuário por cores escuras (`prefers-color-scheme`), também
+/// do processo inteiro; clara por padrão.
+static DARK_SITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_prefers_dark(on: bool) {
+    DARK_SITES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn prefers_dark() -> bool {
+    DARK_SITES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Tela que o modo responsivo das ferramentas de desenvolvedor imita.

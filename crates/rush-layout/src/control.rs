@@ -20,7 +20,10 @@ const BAR_W: f32 = 15.0;
 const SELECT_ARROW: f32 = 20.0;
 const SELECT_PAD: f32 = 4.0;
 const SELECTION: Color = Color::rgba(76, 132, 255, 95);
-const GRAY: Color = Color::rgb(0x76, 0x76, 0x76);
+/// Cor de um desenho nativo nos esquemas escuro e claro.
+fn either(dark: bool, on: u32, off: u32) -> Color {
+    Color::hex(if dark { on } else { off })
+}
 
 /// O que um controle de formulário mostra.
 pub(crate) struct Control {
@@ -893,10 +896,15 @@ impl Lay<'_> {
     /// Desenha o conteúdo de um controle (texto, marca, trilho...) na
     /// content box `content`.
     pub(crate) fn control_paint(&mut self, c: &Control, s: &ComputedStyle, content: Rect) {
-        let accent = s.inh().accent_color.unwrap_or(Color::rgb(0x00, 0x75, 0xff));
+        let dark = s.inh().dark;
+        let accent = s.inh().accent_color.unwrap_or(if dark {
+            Color::rgb(0x99, 0xc8, 0xff)
+        } else {
+            Color::rgb(0x00, 0x75, 0xff)
+        });
         match &c.kind {
             CtlKind::Check { radio, checked } => {
-                self.paint_check(content, *radio, *checked, accent);
+                self.paint_check(content, *radio, *checked, accent, dark);
             }
             CtlKind::Range { frac } => {
                 let th = 16.0f32.min(content.h);
@@ -905,12 +913,12 @@ impl Lay<'_> {
                 self.push(DisplayItem::RoundRect {
                     rect: track,
                     radii: Radii::uniform(2.0),
-                    color: Color::rgb(0xb2, 0xb2, 0xb2),
+                    color: either(dark, 0x858585, 0xb2b2b2),
                 });
                 self.push(DisplayItem::RoundRect {
                     rect: track.inset(1.0),
                     radii: Radii::uniform(1.0),
-                    color: Color::rgb(0xef, 0xef, 0xef),
+                    color: either(dark, 0x3b3b3b, 0xefefef),
                 });
                 let tx = content.x + (content.w - th) * frac;
                 self.push(DisplayItem::RoundRect {
@@ -1018,11 +1026,15 @@ impl Lay<'_> {
     /// `<progress>` e `<meter>`: a barra fina do Chrome, ou as partes que a
     /// página estilizou.
     fn paint_gauge(&mut self, g: Gauge, s: &ComputedStyle, content: Rect, accent: Color) {
-        const LEVELS: [Color; 3] = [
+        const LEVELS: [Color; 6] = [
             Color::rgb(0x10, 0x7c, 0x10),
             Color::rgb(0xff, 0xb9, 0x00),
             Color::rgb(0xd8, 0x3b, 0x01),
+            Color::rgb(0x74, 0xb3, 0x74),
+            Color::rgb(0xf2, 0xc8, 0x12),
+            Color::rgb(0xe9, 0x83, 0x5e),
         ];
+        let dark = s.inh().dark;
         // Sem valor, um pedaço cheio.
         let w = content.w * g.frac.unwrap_or(0.2);
         let part = |r: Rect| {
@@ -1030,7 +1042,7 @@ impl Lay<'_> {
             Rect::new(x, r.y, w, r.h)
         };
         let fill = if g.meter {
-            LEVELS[usize::from(g.level)]
+            LEVELS[usize::from(g.level) + if dark { 3 } else { 0 }]
         } else {
             accent
         };
@@ -1046,7 +1058,7 @@ impl Lay<'_> {
             self.push(DisplayItem::RoundRect {
                 rect: bar,
                 radii,
-                color: Color::rgb(0xef, 0xef, 0xef),
+                color: either(dark, 0x3b3b3b, 0xefefef),
             });
             let mark = self.mark();
             if w > 0.0 {
@@ -1057,7 +1069,11 @@ impl Lay<'_> {
                 });
                 self.clip_since(mark, part(bar));
             }
-            let edge = if g.meter { 0xcb } else { 0xb2 };
+            let edge = match (dark, g.meter) {
+                (true, _) => 0x85,
+                (_, true) => 0xcb,
+                _ => 0xb2,
+            };
             self.push(DisplayItem::RoundBorder {
                 rect: bar,
                 radii,
@@ -1087,7 +1103,15 @@ impl Lay<'_> {
         }
     }
 
-    fn paint_check(&mut self, content: Rect, radio: bool, checked: bool, accent: Color) {
+    fn paint_check(
+        &mut self,
+        content: Rect,
+        radio: bool,
+        checked: bool,
+        accent: Color,
+        dark: bool,
+    ) {
+        let paper = either(dark, 0x3b3b3b, 0xffffff);
         let size = content.w.min(content.h).max(0.0);
         let r = Rect::new(
             content.x + (content.w - size) / 2.0,
@@ -1099,16 +1123,16 @@ impl Lay<'_> {
         self.push(DisplayItem::RoundRect {
             rect: r,
             radii: Radii::uniform(radius),
-            color: if checked { accent } else { GRAY },
+            color: if checked {
+                accent
+            } else {
+                either(dark, 0x858585, 0x767676)
+            },
         });
         self.push(DisplayItem::RoundRect {
             rect: r.inset(1.0),
             radii: Radii::uniform((radius - 1.0).max(0.0)),
-            color: if checked && !radio {
-                accent
-            } else {
-                Color::WHITE
-            },
+            color: if checked && !radio { accent } else { paper },
         });
         if checked && radio {
             let k = size * 0.27;
@@ -1118,11 +1142,11 @@ impl Lay<'_> {
                 color: accent,
             });
         } else if checked {
-            // Marca de seleção: dois traços brancos.
+            // Marca de seleção: dois traços.
             let u = size / 13.0;
             let at = |x: f32, y: f32| (r.x + x * u, r.y + y * u);
-            self.stroke(at(3.0, 6.5), at(5.5, 9.0), 1.8 * u, Color::WHITE);
-            self.stroke(at(5.5, 9.0), at(10.0, 4.0), 1.8 * u, Color::WHITE);
+            self.stroke(at(3.0, 6.5), at(5.5, 9.0), 1.8 * u, paper);
+            self.stroke(at(5.5, 9.0), at(10.0, 4.0), 1.8 * u, paper);
         }
     }
 
@@ -1202,7 +1226,7 @@ impl Lay<'_> {
         }
         let color = if c.placeholder {
             s.pseudo(PseudoElement::Placeholder)
-                .map_or(Color::rgb(0x75, 0x75, 0x75), |p| p.color)
+                .map_or(either(s.inh().dark, 0x8a8a8a, 0x757575), |p| p.color)
         } else {
             s.color
         };

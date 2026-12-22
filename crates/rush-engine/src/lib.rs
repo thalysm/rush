@@ -22,7 +22,9 @@ pub use fetch::{
 pub use images::{FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUDGET};
 pub use live::{Anchor, Live, LiveStats, Update};
 
-pub use rush_css::{prefers_reduced_motion, set_prefers_reduced_motion, FontDisplay};
+pub use rush_css::{
+    prefers_dark, prefers_reduced_motion, set_prefers_dark, set_prefers_reduced_motion, FontDisplay,
+};
 pub use rush_dom::{Change, Document};
 pub use rush_font::FaceDescriptor;
 pub use rush_gfx::{Color, DisplayItem, Image, TextMeasurer};
@@ -619,7 +621,7 @@ impl Page {
         let ctx = StyleContext {
             viewport_w: 1280.0,
             viewport_h: 800.0,
-            dark: false,
+            dark: rush_css::prefers_dark(),
         };
         compute_styles(&self.doc, &self.sheets, &ctx)
     }
@@ -715,7 +717,7 @@ impl Page {
         let env = MediaEnv {
             width: 1280.0,
             height: 800.0,
-            dark: false,
+            dark: rush_css::prefers_dark(),
         };
         // Todas as faces, na ordem das folhas.
         let mut faces: Vec<(FaceDescriptor, FontSource, FontDisplay)> = Vec::new();
@@ -1089,7 +1091,7 @@ impl Page {
         let ctx = StyleContext {
             viewport_w: width,
             viewport_h: height,
-            dark: false,
+            dark: rush_css::prefers_dark(),
         };
         let styles = compute_styles(&self.doc, &self.sheets, &ctx);
         rush_layout::layout_with_frames(
@@ -1386,7 +1388,7 @@ fn svg_picture(text: &str, target: Option<(u32, u32)>) -> Option<Picture> {
         let ctx = StyleContext {
             viewport_w: w,
             viewport_h: h,
-            dark: false,
+            dark: rush_css::prefers_dark(),
         };
         let styles = compute_styles(&doc, &sheets, &ctx);
         rush_layout::raster_svg(&doc, &styles, root, pw, ph, Color::BLACK)
