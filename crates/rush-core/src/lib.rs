@@ -6,6 +6,8 @@
 
 pub mod motion;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 pub use motion::{FrameClock, SmoothScroll};
 
 /// Histórico de uma aba (voltar/avançar).
@@ -114,11 +116,13 @@ impl<C> Tab<C> {
     }
 }
 
+/// Números de aba únicos no processo: a aba guarda o seu ao mudar de janela.
+static NEXT_TAB: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct Tabs<C> {
     tabs: Vec<Tab<C>>,
     active: usize,
-    next_id: u64,
     /// Espaço de trabalho visível: só as abas dele (e as fixadas) aparecem.
     group: u64,
     /// Última aba ativa de cada espaço, para voltar a ela ao trocar.
@@ -130,7 +134,6 @@ impl<C> Default for Tabs<C> {
         Self {
             tabs: Vec::new(),
             active: 0,
-            next_id: 1,
             group: 0,
             last_active: Vec::new(),
         }
@@ -144,8 +147,7 @@ impl<C> Tabs<C> {
 
     /// Abre uma aba logo após a ativa e a torna ativa.
     pub fn open(&mut self) -> TabId {
-        let id = TabId(self.next_id);
-        self.next_id += 1;
+        let id = TabId(NEXT_TAB.fetch_add(1, Ordering::Relaxed));
         let tab = Tab {
             id,
             history: History::default(),
@@ -304,6 +306,35 @@ impl<C> Tabs<C> {
         true
     }
 
+    /// Tira a aba da lista com tudo dentro (vai para outra janela). Ao
+    /// contrário de [`Tabs::close`], vale também para a última: a lista
+    /// fica vazia e quem chama fecha a janela.
+    pub fn take(&mut self, id: TabId) -> Option<Tab<C>> {
+        let i = self.index_of(id)?;
+        let tab = self.tabs.remove(i);
+        if self.active > i || (self.active >= self.tabs.len() && self.active > 0) {
+            self.active -= 1;
+        }
+        self.fix_active();
+        Some(tab)
+    }
+
+    /// Recebe uma aba de outra janela na posição `at` da lista (`None`:
+    /// depois da ativa), no espaço de trabalho à vista, e a torna ativa.
+    pub fn adopt(&mut self, mut tab: Tab<C>, at: Option<usize>) {
+        tab.group = self.group;
+        let pins = self.pinned_count();
+        let at = match at {
+            _ if self.tabs.is_empty() => 0,
+            Some(i) if tab.pinned => i.min(pins),
+            Some(i) => i.clamp(pins, self.tabs.len()),
+            None if tab.pinned => pins,
+            None => (self.active + 1).max(pins),
+        };
+        self.tabs.insert(at, tab);
+        self.active = at;
+    }
+
     pub fn get(&self, id: TabId) -> Option<&Tab<C>> {
         self.tabs.iter().find(|t| t.id == id)
     }
@@ -458,7 +489,7 @@ pub fn resolve_input_with(input: &str, search: impl Fn(&str) -> String) -> Strin
                 && !host_no_port.starts_with('.')
                 && !host_no_port.ends_with('.')
                 && host_no_port.rsplit('.').next().is_some_and(|tld| {
-                    tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+                    tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic)
                 })));
     if looks_like_host {
         let scheme =
@@ -476,6 +507,8 @@ pub fn resolve_input_with(input: &str, search: impl Fn(&str) -> String) -> Strin
 pub fn display_host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // `https://banco.com@golpe.test`: o site é o que vem depois do `@`.
+    let host = host.rsplit('@').next().unwrap_or(host);
     let host = host.strip_prefix("www.").unwrap_or(host);
     if host.is_empty() {
         url
@@ -546,6 +579,34 @@ mod tests {
         assert!(!t.close(c), "a última aba não é fechada aqui");
         t.activate_next(1);
         assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn a_tab_moves_between_windows_with_its_id_and_content() {
+        let mut a: Tabs<&str> = Tabs::new();
+        let mut b: Tabs<&str> = Tabs::new();
+        let a1 = a.open();
+        let a2 = a.open();
+        let b1 = b.open();
+        let b2 = b.open();
+        assert!(![a1, a2].contains(&b1), "ids únicos entre janelas");
+        a.get_mut(a2).unwrap().content = Some("vivo");
+        a.get_mut(a2).unwrap().group = 9;
+        b.set_pinned(b1, true);
+        let t = a.take(a2).unwrap();
+        assert_eq!((a.len(), a.active().id), (1, a1));
+        b.adopt(t, Some(0));
+        // Nunca antes das fixadas; ativa e no espaço da janela nova.
+        assert_eq!(b.index_of(a2), Some(1));
+        assert_eq!(b.active().id, a2);
+        assert_eq!(b.active().content, Some("vivo"));
+        assert_eq!(b.active().group, b.group());
+        assert_eq!(b.index_of(b2), Some(2));
+        // A última aba também sai (a janela fecha).
+        assert!(a.take(a1).is_some());
+        assert!(a.is_empty() && a.take(a1).is_none());
+        a.adopt(b.take(b2).unwrap(), None);
+        assert_eq!(a.active().id, b2);
     }
 
     #[test]

@@ -38,7 +38,9 @@ function DevSources(P) {
   }
 
   // ------------------------------------------------------------ arquivos
+  var pageUrl = '';
   function label(name) {
+    if (name === pageUrl) return 'módulo da página';
     var m = /#(inline|style)-(\d+)$/.exec(name);
     if (m) return (m[1] === 'inline' ? 'script da página ' : 'estilo da página ') + m[2];
     return P.shortUrl(name.split('?')[0]);
@@ -53,6 +55,7 @@ function DevSources(P) {
     return call('Sources.list').then(function (r) {
       var by = {};
       var out = [];
+      if (r.page) pageUrl = r.page;
       // O mesmo endereço carregado de novo: vale o último.
       each(r.scripts, function (s) {
         var f = { key: 'j' + s.name, name: s.name, kind: 'js', id: s.id, debug: s.debug, size: s.size };
@@ -175,7 +178,9 @@ function DevSources(P) {
     $('src-empty').style.display = 'none';
     $('src-pad').style.height = rows.length * LH + 'px';
     $('src-pad').style.width = Math.ceil(longest * 6.65 + 24) + 'px';
-    $('src-gut').style.width = Math.max(40, String(line).length * 7 + 18) + 'px';
+    var gut = Math.max(40, String(line).length * 7 + 18) + 'px';
+    $('src-gut').style.width = gut;
+    $('src-scroll').style.left = gut;
   }
 
   // Linhas que podem parar (o agente compila o arquivo uma vez para isso).
@@ -274,7 +279,7 @@ function DevSources(P) {
     var top = sc.scrollTop, h = sc.clientHeight || 400;
     var a = Math.max(0, Math.floor(top / LH) - 12);
     var b = Math.min(rows.length, Math.ceil((top + h) / LH) + 12);
-    $('src-gut-in').style.transform = 'translateY(' + -top + 'px)';
+    $('src-gut-in').style.top = -top + 'px';
     if (!force && drawn === a + ',' + b) return;
     drawn = a + ',' + b;
     var win = $('src-win'), gut = $('src-gut-in');
@@ -511,6 +516,8 @@ function DevSources(P) {
       box.appendChild(sc);
       box.appendChild(el('div', 'h', 'Pilha'));
       each(stop.frames, function (f, i) {
+        // O miolo do navegador não interessa a quem depura a página.
+        if (/^rush:/.test(f.script)) return;
         var r = el('div', 'fr mono' + (i === api.frame ? ' on' : ''));
         r.appendChild(el('span', '', f.fn === null ? '(topo do script)' : f.fn || '(anônima)'));
         r.appendChild(el('span', 'dim', label(f.script) + ':' + f.line));
@@ -677,7 +684,11 @@ function DevSources(P) {
   api.pageLoaded = function () {
     // A página nova não herda a pausa da anterior.
     if (stop) api.resumed();
-    if ($('p-src').classList.contains('on')) refresh().then(lines);
+    if ($('p-src').classList.contains('on')) {
+      refresh().then(lines);
+      // Módulos e scripts adiados entram depois do aviso.
+      setTimeout(refresh, 1500);
+    }
     else if (cur) { cur = null; setText(''); $('src-name').textContent = ''; $('src-empty').style.display = ''; }
   };
   api.paused = function (d) {

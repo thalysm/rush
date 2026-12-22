@@ -56,12 +56,22 @@ struct Edges {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
     /// Botão apertado sobre um elemento: ainda pode ser um clique.
-    Press { at: (f32, f32), doc: (f32, f32) },
+    Press {
+        at: (f32, f32),
+        doc: (f32, f32),
+    },
     /// Área nova a partir de um canto fixo.
-    New { from: (f32, f32) },
+    New {
+        from: (f32, f32),
+    },
     /// Seleção inteira; `grab` é a distância do canto ao ponteiro.
-    Move { grab: (f32, f32) },
-    Resize { edges: Edges, start: Rect },
+    Move {
+        grab: (f32, f32),
+    },
+    Resize {
+        edges: Edges,
+        start: Rect,
+    },
 }
 
 /// Imagem pronta (px físicos, opaca).
@@ -145,16 +155,17 @@ impl App {
     }
 
     /// Abre (ou fecha, se já aberta) a captura da aba da frente.
+    /// Há uma página na tela para capturar.
+    pub(super) fn can_shot(&self) -> bool {
+        !self.tabs.is_empty() && self.page_valid && self.crashed().is_none() && self.print.is_none()
+    }
+
     pub(super) fn toggle_shot(&mut self) {
         if self.shot.is_some() {
             self.close_shot();
             return;
         }
-        if self.tabs.is_empty()
-            || !self.page_valid
-            || self.crashed().is_some()
-            || self.print.is_some()
-        {
+        if !self.can_shot() {
             return;
         }
         let Some(c) = self.tabs.active().content.as_ref() else {
@@ -169,11 +180,10 @@ impl App {
                 continue;
             }
             if let Some(f) = &v.frame {
-                let rgba = f
-                    .px
-                    .iter()
-                    .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
-                    .collect();
+                let rgba =
+                    f.px.iter()
+                        .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
+                        .collect();
                 h.send(&ToRenderer::MediaFrame {
                     id: v.id,
                     w: f.width,
@@ -214,7 +224,10 @@ impl App {
     pub(super) fn close_shot(&mut self) {
         let Some(s) = self.shot.take() else { return };
         let tab = self.tab_of_host(s.host);
-        if let Some(c) = tab.and_then(|t| self.tabs.get_mut(t)).and_then(|t| t.content.as_mut()) {
+        if let Some(c) = tab
+            .and_then(|t| self.tabs.get_mut(t))
+            .and_then(|t| t.content.as_mut())
+        {
             for v in &mut c.videos {
                 if let Some(f) = s.held.get(&v.id) {
                     v.frame = Some(f.clone());
@@ -368,7 +381,12 @@ impl App {
         let (card, ..) = self.shot_space();
         let w = (card.w * 0.82).clamp(300.0f32.min(card.w), 940.0);
         let h = (card.h * 0.88).max(220.0f32.min(card.h));
-        Rect::new(card.x + (card.w - w) / 2.0, card.y + (card.h - h) / 2.0, w, h)
+        Rect::new(
+            card.x + (card.w - w) / 2.0,
+            card.y + (card.h - h) / 2.0,
+            w,
+            h,
+        )
     }
 
     /// Moldura da imagem dentro da prévia, e o tamanho dela ali.
@@ -730,7 +748,11 @@ impl App {
             let n = nudge(r, (step.0 * k * px, step.1 * k * px), ctrl, px, (dw, dh));
             s.sel = Some(n);
             // A borda que anda não some da tela.
-            let edge = if ctrl || step.1 > 0.0 { n.bottom() } else { n.y };
+            let edge = if ctrl || step.1 > 0.0 {
+                n.bottom()
+            } else {
+                n.y
+            };
             let to = if step.1 != 0.0 && edge > scroll + view_h {
                 Some(edge - view_h)
             } else if step.1 != 0.0 && edge < scroll {
@@ -739,7 +761,10 @@ impl App {
                 None
             };
             if let Some(y) = to {
-                self.send_input(InputEvent::ScrollTo(y.clamp(0.0, (dh - view_h).max(0.0))), true);
+                self.send_input(
+                    InputEvent::ScrollTo(y.clamp(0.0, (dh - view_h).max(0.0))),
+                    true,
+                );
             }
             self.redraw();
         } else if s.preview.is_some() {
@@ -794,6 +819,7 @@ impl App {
         let s = self.scale * zoom;
         let max_thumb = (self.shot_preview_rect().w * self.scale) as u32;
         let id = SHOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(win) = self.window_id() else { return };
         let Some(shot) = self.shot.as_deref_mut() else {
             return;
         };
@@ -814,7 +840,8 @@ impl App {
             .name("rush-shot".into())
             .spawn(move || {
                 if let Some(r) = assemble(&rx, columns, thumb) {
-                    let _ = proxy.send_event(UserEvent::Shot(ShotDone::Ready(id, r.map(Arc::new))));
+                    let _ = proxy
+                        .send_event(UserEvent::Shot(win, ShotDone::Ready(id, r.map(Arc::new))));
                 }
             });
         if started.is_err() {
@@ -859,7 +886,12 @@ impl App {
                         self.redraw();
                     }
                 }
-                if again && self.shot.as_ref().is_some_and(|s| s.sel.is_none() && s.inside) {
+                if again
+                    && self
+                        .shot
+                        .as_ref()
+                        .is_some_and(|s| s.sel.is_none() && s.inside)
+                {
                     let (x, y) = self.mouse;
                     self.shot_pick(x, y);
                 }
@@ -920,6 +952,7 @@ impl App {
         let page = t.url().to_string();
         let name = file_name(&t.title, crate::json::now_secs());
         let proxy = self.proxy.clone();
+        let Some(win) = self.window_id() else { return };
         let _ = std::thread::Builder::new()
             .name("rush-shot-save".into())
             .spawn(move || {
@@ -929,7 +962,7 @@ impl App {
                     Ok(Some((t, b))) => ShotDone::Notice(t, b, false),
                     Err(e) => ShotDone::Notice("A captura não foi salva".into(), e, true),
                 };
-                let _ = proxy.send_event(UserEvent::Shot(note));
+                let _ = proxy.send_event(UserEvent::Shot(win, note));
             });
     }
 
@@ -1004,7 +1037,11 @@ impl App {
             p.rrect(bar, 2.5, th.field);
             let frac = j.got.0 as f32 / j.got.1.max(1) as f32;
             if frac > 0.0 {
-                p.rrect(Rect::new(bar.x, bar.y, bar.w * frac.min(1.0), bar.h), 2.5, th.accent);
+                p.rrect(
+                    Rect::new(bar.x, bar.y, bar.w * frac.min(1.0), bar.h),
+                    2.5,
+                    th.accent,
+                );
             }
         }
         for b in &buttons {
@@ -1028,7 +1065,12 @@ impl App {
             let t = "Clique num elemento ou arraste para marcar uma área";
             let tw = p.measure(t, f);
             if tw + 40.0 < card.w {
-                let r = Rect::new(card.x + (card.w - tw) / 2.0 - 12.0, a.bottom() + 8.0, tw + 24.0, 26.0);
+                let r = Rect::new(
+                    card.x + (card.w - tw) / 2.0 - 12.0,
+                    a.bottom() + 8.0,
+                    tw + 24.0,
+                    26.0,
+                );
                 p.rrect(r, 13.0, Color::rgba(20, 17, 28, 225));
                 p.text_in(r, r.x + 12.0, t, f, Color::rgb(0xf2, 0xf0, 0xf8));
             }
@@ -1056,7 +1098,8 @@ impl App {
         } else {
             v.y.max(card.y) + 10.0
         };
-        let x = v.x.clamp(card.x + 6.0, (card.right() - tw - 26.0).max(card.x + 6.0));
+        let x =
+            v.x.clamp(card.x + 6.0, (card.right() - tw - 26.0).max(card.x + 6.0));
         let r = Rect::new(x, y, tw + 20.0, 24.0);
         p.rrect(r, 7.0, Color::rgba(20, 17, 28, 230));
         p.text_in(r, r.x + 10.0, &t, f, Color::rgb(0xf6, 0xf4, 0xfb));

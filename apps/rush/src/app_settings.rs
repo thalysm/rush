@@ -40,7 +40,6 @@ pub struct Prefs {
     /// Fundo da janela (degradê ou papel de parede) com cache.
     pub backdrop: RefCell<Backdrop>,
     recording: Option<Recording>,
-    session: session::Writer,
     session_dirty: bool,
     /// Famílias instaladas (para a escolha de fontes), lidas uma vez.
     fonts: Vec<String>,
@@ -59,7 +58,6 @@ impl Prefs {
             keymap: Keymap::from_settings(&s.shortcuts),
             backdrop: RefCell::new(Backdrop::default()),
             recording: None,
-            session: session::Writer::new(session::path()),
             session_dirty: false,
             fonts: fonts.installed_families(),
             s,
@@ -90,6 +88,11 @@ impl Prefs {
     pub fn mark_session(&mut self) {
         self.session_dirty = true;
     }
+
+    /// Algo da sessão mudou desde a última pergunta?
+    pub fn take_session_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.session_dirty)
+    }
 }
 
 fn env_reduced_motion() -> bool {
@@ -108,11 +111,6 @@ impl App {
         }
         if let Some(s) = latest {
             self.apply_settings(s);
-        }
-        if self.cfg.session_dirty {
-            self.cfg.session_dirty = false;
-            let snap = self.session_snapshot();
-            self.cfg.session.update(snap);
         }
     }
 
@@ -297,6 +295,15 @@ impl App {
                         });
                     });
             }
+            "browserStatus" => {
+                self.send_privileged(tab, reply(Ok(crate::default_browser::status_json())));
+            }
+            "makeDefault" => {
+                self.send_privileged(tab, reply(crate::default_browser::make_default()));
+            }
+            "unregisterBrowser" => {
+                self.send_privileged(tab, reply(crate::default_browser::unregister()));
+            }
             "clearNow" => {
                 let what: Vec<String> = req
                     .body
@@ -355,8 +362,8 @@ impl App {
             "history" => {
                 crate::history::lock().remove_range(0, u64::MAX);
                 crate::notify::send(crate::notify::Notice::History);
-                self.ac_items.clear();
-                self.closed_tabs.clear();
+                self.omni.clear();
+                self.shared.closed.borrow_mut().clear();
             }
             _ => {}
         }
@@ -462,12 +469,38 @@ impl App {
             Action::Print => self.open_print(),
             Action::Devtools => self.toggle_devtools(),
             Action::Screenshot => self.toggle_shot(),
+            Action::NewWindow => self
+                .shared
+                .ask(super::windows::Request::NewWindow(Vec::new())),
+            Action::NewPrivateWindow => self
+                .shared
+                .ask(super::windows::Request::Private(Vec::new())),
+            Action::CloseWindow => self.request_close_window(),
+            Action::MainMenu => self.open_main_menu(None),
+            Action::SearchTabs => self.toggle_tab_search(),
+            Action::ViewSource => self.open_view_source(),
         }
     }
 
     /// O que foi digitado na barra de endereço, com o buscador escolhido.
     pub(super) fn resolve_typed(&self, text: &str) -> String {
-        rush_core::resolve_input_with(text, |q| self.cfg.s.search_url(q))
+        // `view-source:exemplo.com` completa o esquema por dentro.
+        let t = text.trim();
+        let n = crate::view_source::SCHEME.len();
+        if t.get(..n)
+            .is_some_and(|h| h.eq_ignore_ascii_case(crate::view_source::SCHEME))
+        {
+            let url = format!(
+                "{}{}",
+                crate::view_source::SCHEME,
+                self.resolve_typed(&t[n..])
+            );
+            if crate::view_source::target(&url).is_some() {
+                return url;
+            }
+        }
+        let url = rush_core::resolve_input_with(text, |q| self.cfg.s.search_url(q));
+        crate::omnibox::ascii_host(&url).unwrap_or(url)
     }
 
     pub(super) fn open_find(&mut self) {
@@ -492,6 +525,9 @@ impl App {
 
     /// Abre (ou volta para) a aba de configurações.
     pub(super) fn open_settings(&mut self) {
+        if self.goes_to_normal(privileged::SETTINGS) {
+            return;
+        }
         let open = self
             .tabs
             .iter()
@@ -560,7 +596,7 @@ impl App {
 
     // ------------------------------------------------------------- sessão
 
-    fn session_snapshot(&self) -> Session {
+    pub(super) fn session_snapshot(&self) -> Session {
         let mut tabs = Vec::new();
         let mut active = 0;
         for (i, t) in self.tabs.iter().enumerate() {
@@ -583,27 +619,27 @@ impl App {
             tabs,
             active,
             workspaces,
+            bounds: self.bounds,
         }
     }
 
-    /// Abre as abas do início: assistente na primeira vez, endereço da
-    /// linha de comando, ou o que as configurações pedem.
-    pub(super) fn open_startup_tabs(&mut self) {
-        self.compact = self.cfg.s.appearance.start_compact;
-        let explicit = self.start_url != super::HOME;
-        if !explicit && settings::store().first_run() {
+    /// Abre as abas do início na primeira janela: assistente na primeira
+    /// vez, endereços da linha de comando, ou o que as configurações pedem.
+    /// `saved` é a sessão anterior (as abas fixadas e os espaços voltam
+    /// sempre; reabrir tudo é com `windows.rs`).
+    pub(super) fn open_startup_tabs(&mut self, urls: &[String], saved: Option<&session::State>) {
+        if urls.is_empty() && settings::store().first_run() {
             self.new_tab(privileged::WELCOME, false);
             return;
         }
         let s = self.cfg.s.clone();
-        if !explicit && matches!(s.startup.mode, StartupMode::Restore) && self.restore_session() {
-            return;
+        if let Some(saved) = saved {
+            self.restore_pinned(saved);
         }
-        // As abas fixadas e os espaços voltam sempre.
-        self.restore_pinned();
-        if explicit {
-            let url = self.start_url.clone();
-            self.new_tab(&url, false);
+        if !urls.is_empty() {
+            for u in urls {
+                self.new_tab(u, false);
+            }
             return;
         }
         match s.startup.mode {
@@ -621,17 +657,13 @@ impl App {
         }
     }
 
-    /// Reabre a sessão anterior: só a aba ativa carrega já; as outras
-    /// ficam "dormindo" e carregam quando escolhidas.
-    fn restore_session(&mut self) -> bool {
-        let Some(saved) = session::path().and_then(|p| session::load(&p)) else {
-            return false;
-        };
+    /// Põe nesta janela (vazia) as abas de uma janela salva: só a ativa
+    /// carrega já; as outras ficam "dormindo" e carregam quando escolhidas.
+    pub(super) fn restore_window(&mut self, saved: &Session) {
         let zoom = self.cfg.default_zoom();
         for t in &saved.tabs {
             let id = self.tabs.open();
-            self.tab_clock = self.tab_clock.wrapping_add(1);
-            let clock = self.tab_clock;
+            let clock = self.shared.tick();
             if let Some(tab) = self.tabs.get_mut(id) {
                 tab.history = rush_core::History::from_entries(t.history.clone(), t.index);
                 tab.pinned = t.pinned;
@@ -658,25 +690,24 @@ impl App {
         if self.tabs.visible_indices().is_empty() {
             let home = self.cfg.s.startup.home_page.clone();
             self.new_tab(&home, home == super::HOME);
-            return true;
+            return;
         }
         self.sync_all_tab_audio();
         self.after_switch();
-        true
     }
 
     /// Fora do "continuar de onde parei": só as abas fixadas e os espaços
     /// voltam (como nos outros navegadores).
-    fn restore_pinned(&mut self) {
-        let Some(saved) = session::path().and_then(|p| session::load(&p)) else {
+    fn restore_pinned(&mut self, saved: &session::State) {
+        let Some(front) = saved.windows.get(saved.focused) else {
             return;
         };
-        self.x.ws = saved.workspaces.clone();
+        self.x.ws = front.workspaces.clone();
         let zoom = self.cfg.default_zoom();
-        for t in saved.tabs.iter().filter(|t| t.pinned) {
+        let pinned = saved.windows.iter().flat_map(|w| &w.tabs);
+        for t in pinned.filter(|t| t.pinned) {
             let id = self.tabs.open();
-            self.tab_clock = self.tab_clock.wrapping_add(1);
-            let clock = self.tab_clock;
+            let clock = self.shared.tick();
             if let Some(tab) = self.tabs.get_mut(id) {
                 tab.history = rush_core::History::from_entries(t.history.clone(), t.index);
                 tab.title = t.title.clone();
@@ -689,28 +720,6 @@ impl App {
         }
         self.tabs.switch_group(self.x.ws.active);
         self.sync_all_tab_audio();
-    }
-
-    // -------------------------------------------------------------- saída
-
-    /// Fechando o navegador: sessão, limpezas pedidas e configurações.
-    pub(super) fn on_exit(&mut self) {
-        let p = self.cfg.s.privacy.clone();
-        let snap = self.session_snapshot();
-        self.cfg.session.update(snap);
-        if p.clear_history_on_exit {
-            self.clear_data("history");
-            self.cfg.session.forget();
-        } else {
-            self.cfg.session.flush();
-        }
-        if p.clear_cookies_on_exit {
-            self.clear_data("cookies");
-        }
-        if p.clear_cache_on_exit {
-            self.clear_data("cache");
-        }
-        settings::store().flush();
     }
 }
 

@@ -42,6 +42,6 @@ pub use vm::debug::{
 };
 pub use vm::module::{resolve_specifier, ModuleLoader};
 pub use vm::{
-    CompileStats, ConsoleHook, ConsoleLevel, HeapStats, JsError, NativeFn, RealmId, Root, Runtime, MAX_REALMS,
-    VALUE_SIZE,
+    CompileStats, ConsoleHook, ConsoleLevel, HeapStats, JsError, NativeFn, RealmId, Root, Runtime,
+    MAX_REALMS, VALUE_SIZE,
 };

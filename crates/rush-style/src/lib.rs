@@ -11,10 +11,10 @@ mod computed;
 mod ext;
 mod fx;
 pub mod hit;
-pub mod state;
 pub mod inspect;
 mod invalidation;
 mod pseudo;
+pub mod state;
 mod units;
 
 use fx::FxMap;

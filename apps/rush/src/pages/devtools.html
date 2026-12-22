@@ -339,10 +339,10 @@ body.light .src-note { color: var(--text); }
 .src-files .it b.css { color: #6fa8dc; }
 body.light .src-files .it b { color: #8a6400; }
 body.light .src-files .it b.css { color: #1a5fa6; }
-.src-view { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
-.src-code { flex: 1; min-height: 0; display: flex; position: relative; }
+.src-view { flex: 1 1 0px; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.src-code { flex: 1 1 0px; min-height: 0; position: relative; }
 .src-code .empty { position: absolute; left: 0; right: 0; top: 0; }
-.src-gut { position: relative; overflow: hidden; width: 46px; flex-shrink: 0; border-right: 1px solid var(--card-line);
+.src-gut { position: absolute; left: 0; top: 0; bottom: 0; overflow: hidden; width: 46px; border-right: 1px solid var(--card-line);
   background: var(--field); }
 #src-gut-in { position: absolute; left: 0; right: 0; top: 0; }
 .src-gut .ln { height: 17px; line-height: 17px; padding-right: 6px; text-align: right; color: var(--dim); font-size: 11px;
@@ -352,7 +352,7 @@ body.light .src-files .it b.css { color: #1a5fa6; }
 .src-gut .ln.bp { background: var(--accent); color: var(--on-accent); opacity: 1; border-radius: 0 8px 8px 0; }
 .src-gut .ln.cond { background: #c69026; color: #fff; }
 .src-gut .ln.off { background: none; color: var(--accent); }
-.src-scroll { flex: 1; min-width: 0; overflow: auto; outline: none; }
+.src-scroll { position: absolute; left: 46px; top: 0; right: 0; bottom: 0; overflow: auto; outline: none; }
 .src-pad { position: relative; min-width: 100%; }
 .src-win { position: absolute; left: 0; right: 0; top: 0; }
 .src-win .cl { height: 17px; line-height: 17px; padding-left: 8px; white-space: pre; }
@@ -365,8 +365,9 @@ body.light .src-files .it b.css { color: #1a5fa6; }
 body.light .k-kw { color: #881280; } body.light .k-str { color: #a31515; } body.light .k-com { color: #236e25; }
 body.light .k-num { color: #1c00cf; } body.light .k-fn { color: #795e26; } body.light .k-prop { color: #994500; }
 body.light .k-re { color: #811f3f; }
+.src-dbg > .scroll { position: absolute; left: 0; top: 0; right: 0; bottom: 0; }
 .src-dbg { height: 42%; flex-shrink: 0; border-top: 1px solid var(--card-line); display: none; flex-direction: column; }
-.src-dbg.on { display: flex; }
+.src-dbg.on { display: block; position: relative; }
 .src-dbg .why { padding: 7px 10px; background: rgba(233, 196, 106, 0.16); border-bottom: 1px solid var(--card-line); }
 .src-dbg .h { padding: 5px 10px; color: var(--dim); font-size: 11px; font-weight: 600; background: var(--field);
   border-bottom: 1px solid var(--card-line); display: flex; gap: 8px; align-items: center; }

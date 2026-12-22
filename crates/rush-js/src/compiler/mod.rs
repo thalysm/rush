@@ -15,11 +15,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::vm::debug::DebugSite;
 use crate::bytecode::*;
 use crate::heap::Heap;
 use crate::lexer::Atom;
 use crate::value::{Key, StrRef};
+use crate::vm::debug::DebugSite;
 use scope::{
     analyze_function, analyze_program, case_stmts, fn_decls, lexical_decls, lexical_decls_refs,
     pattern_names, private_name, scope_key, var_names, Analysis, LexKind, FN_SCOPE, TAG_BLOCK,

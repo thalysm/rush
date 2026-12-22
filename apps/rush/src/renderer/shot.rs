@@ -177,7 +177,9 @@ impl Renderer {
             if a.rect.w >= 40.0 && a.rect.h >= 16.0 {
                 break;
             }
-            let Some(up) = p.page.doc.parent(n) else { break };
+            let Some(up) = p.page.doc.parent(n) else {
+                break;
+            };
             match live.anchor(up) {
                 Some(b) if b.rect.w < vw * 0.9 || b.rect.h < vh * 0.9 => n = up,
                 _ => break,
@@ -502,7 +504,11 @@ mod tests {
         // Só cabeçalho, documento de uma janela ou camadas sobrepostas:
         // uma parte inteira, no alto.
         let cover = [Rect::new(0.0, 0.0, 800.0, 600.0)];
-        for (u, b, h) in [(&top, &[][..], 4000), (&top, &low[..], 600), (&cover, &low[..], 4000)] {
+        for (u, b, h) in [
+            (&top, &[][..], 4000),
+            (&top, &low[..], 600),
+            (&cover, &low[..], 4000),
+        ] {
             let p = fixed_parts(u, b, (800.0, 600.0), 1.0, (800, h));
             assert_eq!(p.len(), 1);
             assert_eq!(p[0].dy, 0.0);

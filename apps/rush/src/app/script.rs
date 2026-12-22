@@ -1,107 +1,43 @@
-//! `RUSH_UI_SCRIPT`: dirige a janela por passos, sem tocar no mouse nem no
-//! teclado de quem está usando o computador. Serve para conferir a interface
-//! de verdade (junto de `RUSH_WINDOW_SHOT`) em testes manuais e no CI.
+//! Depuração: `RUSH_UI_SCRIPT=<arquivo>` conduz a interface de verdade, por
+//! dentro, para conferir janelas, menus e arrastos sem tomar o mouse e o
+//! teclado de quem usa a máquina. Vai com `RUSH_WINDOW_SHOT`.
 //!
-//! Passos separados por `;` (ou um por linha, com `@arquivo`), em
-//! coordenadas lógicas da janela:
+//! Uma ação por linha; `N` é a ordem da janela (1 é a mais antiga aberta):
 //!
 //! ```text
-//! wait 1500; key Ctrl+Shift+S; move 600 300; click 600 300;
-//! down; up; rclick 500 400; wheel 300; key Shift+Right; type div;
-//! size 1280 820; shot C:/tmp/a.png; quit
+//! sleep 800            espera (ms)
+//! N move X Y           ponteiro (px lógicos da janela)
+//! N click X Y [mods]   clique (mods: ctrl, shift, alt)
+//! N rclick X Y         botão direito;  N mclick X Y: do meio
+//! N drag X Y X2 Y2     arrasta com o botão esquerdo
+//! N wheel DY           roda do mouse
+//! N action NOME        ação de atalho (`new_window`; ver `shortcuts.rs`)
+//! N vk CÓDIGO          tecla por código virtual do Windows (13: Enter)
+//! N over X Y           algo arrastado de fora passa por ali
+//! N drop X Y ENDEREÇO  solta um link, ou um arquivo (`arq:C:\\x.html`)
+//! N down X Y           aperta o botão esquerdo e segura;  N up X Y: solta
+//! N key COMBINAÇÃO     tecla ou atalho (`Ctrl+Shift+S`; `Insert` vale Esc)
+//! N type TEXTO         digita tecla por tecla na página ou no painel F12
+//! N size L A           tamanho da janela (px lógicos)
+//! N text TEXTO         digita no campo em foco (barra ou página)
+//! N shot ARQUIVO       grava o quadro da janela
+//! dump                 janelas e abas, no stderr
+//! quit                 fecha o Rush
 //! ```
 
-use winit::keyboard::SmolStr;
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{
+    DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+};
+use winit::event_loop::EventLoopProxy;
+use winit::keyboard::{Key, ModifiersState, NamedKey, SmolStr};
 
-use super::*;
+use rush_ipc::InputEvent;
+
+use super::{key_name, window_hwnd, App, UserEvent};
 use crate::shortcuts::Chord;
 
-#[derive(Clone, Debug, PartialEq)]
-enum Step {
-    Wait(Duration),
-    Move(f32, f32),
-    Button(MouseButton, bool),
-    Wheel(f32),
-    Key(Chord),
-    Type(String),
-    Shot(String),
-    Size(f32, f32),
-    Quit,
-}
-
-pub(super) struct Script {
-    steps: VecDeque<Step>,
-    at: Instant,
-    /// Arquivo a gravar depois do próximo quadro.
-    shot: Option<String>,
-    /// Tamanho da janela mantido durante o roteiro: as coordenadas dele
-    /// dependem disso (há gerenciadores que maximizam janelas novas).
-    size: (f32, f32),
-    pub(super) quit: bool,
-}
-
-impl Script {
-    pub(super) fn from_env() -> Option<Script> {
-        let v = std::env::var("RUSH_UI_SCRIPT").ok()?;
-        let text = match v.strip_prefix('@') {
-            Some(path) => std::fs::read_to_string(path).ok()?,
-            None => v,
-        };
-        Some(Script {
-            steps: parse(&text)?,
-            at: Instant::now(),
-            shot: None,
-            size: (1280.0, 820.0),
-            quit: false,
-        })
-    }
-}
-
-fn parse(text: &str) -> Option<VecDeque<Step>> {
-    let mut out = VecDeque::new();
-    for raw in text.split([';', '\n']).map(str::trim) {
-        if raw.is_empty() || raw.starts_with('#') {
-            continue;
-        }
-        let (verb, rest) = raw.split_once(' ').unwrap_or((raw, ""));
-        let rest = rest.trim();
-        let mut nums = rest.split_whitespace().map(|n| n.parse::<f32>().ok());
-        let mut num = || nums.next().flatten();
-        let steps = match verb {
-            "wait" => vec![Step::Wait(Duration::from_millis(num()? as u64))],
-            "move" => vec![Step::Move(num()?, num()?)],
-            "down" => vec![Step::Button(MouseButton::Left, true)],
-            "up" => vec![Step::Button(MouseButton::Left, false)],
-            "click" | "rclick" => {
-                let b = if verb == "click" {
-                    MouseButton::Left
-                } else {
-                    MouseButton::Right
-                };
-                vec![
-                    Step::Move(num()?, num()?),
-                    Step::Wait(Duration::from_millis(120)),
-                    Step::Button(b, true),
-                    Step::Button(b, false),
-                ]
-            }
-            "wheel" => vec![Step::Wheel(num()?)],
-            "key" => vec![Step::Key(Chord::parse(rest)?)],
-            "type" => vec![Step::Type(rest.to_string())],
-            "shot" => vec![Step::Shot(rest.to_string())],
-            "size" => vec![Step::Size(num()?, num()?)],
-            "quit" => vec![Step::Quit],
-            _ => {
-                eprintln!("rush: passo desconhecido em RUSH_UI_SCRIPT: {raw}");
-                return None;
-            }
-        };
-        out.extend(steps);
-    }
-    Some(out)
-}
-
-/// Tecla do winit de uma combinação (`Escape`, `Enter`, setas, letras).
+/// Tecla do winit de uma combinação (`Enter`, setas, letras).
 fn key_of(c: &Chord) -> Key {
     Key::Named(match c.key.as_str() {
         "Left" => NamedKey::ArrowLeft,
@@ -127,62 +63,177 @@ fn key_of(c: &Chord) -> Key {
     })
 }
 
-impl App {
-    /// Devolve a janela ao tamanho do roteiro, se algo a mudou.
-    pub(super) fn script_keep_size(&self) {
-        let (Some(s), Some(w)) = (&self.script, &self.win) else {
+/// Há um roteiro? Com ele a janela desenha mesmo coberta por outras.
+pub(super) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSH_UI_SCRIPT").is_some())
+}
+
+/// Lê o roteiro numa thread, uma linha de cada vez.
+pub(super) fn start(proxy: EventLoopProxy<UserEvent>) {
+    let Some(path) = std::env::var_os("RUSH_UI_SCRIPT") else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("rush: roteiro ilegível: {}", path.to_string_lossy());
             return;
         };
-        let now = self.logical_size();
-        if (now.0 - s.size.0).abs() > 1.0 || (now.1 - s.size.1).abs() > 1.0 {
-            w.window.set_maximized(false);
-            let _ = w
-                .window
-                .request_inner_size(LogicalSize::new(s.size.0, s.size.1));
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(ms) = line.strip_prefix("sleep ") {
+                let ms = ms.trim().parse().unwrap_or(0);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                continue;
+            }
+            if proxy
+                .send_event(UserEvent::Script(line.to_string()))
+                .is_err()
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
+    });
+}
+
+impl App {
+    fn script_event(&mut self, e: WindowEvent) {
+        self.on_window_event(e);
     }
 
-    /// Roda os passos vencidos; devolve quando acordar para o próximo.
-    pub(super) fn script_deadline(&mut self) -> Option<Instant> {
-        loop {
-            let s = self.script.as_mut()?;
-            // Uma foto pedida espera o quadro.
-            if s.shot.is_some() {
-                return Some(Instant::now() + Duration::from_millis(30));
-            }
-            let now = Instant::now();
-            if s.at > now {
-                return Some(s.at);
-            }
-            let Some(step) = s.steps.pop_front() else {
-                self.script = None;
-                return None;
-            };
-            match step {
-                Step::Wait(d) => s.at = now + d,
-                Step::Shot(path) => {
-                    s.shot = Some(path);
-                    self.redraw();
-                }
-                Step::Size(w, h) => {
-                    s.size = (w, h);
-                    self.script_keep_size();
-                }
-                Step::Quit => {
-                    s.quit = true;
-                    return None;
-                }
-                Step::Move(x, y) => self.on_mouse_move(x, y),
-                Step::Button(b, true) => self.on_click(b),
-                Step::Button(b, false) => self.on_mouse_release(b),
-                Step::Wheel(dy) => self.on_wheel(dy, false),
-                Step::Key(c) => self.script_key(&c),
-                Step::Type(t) => {
-                    for ch in t.chars() {
-                        self.script_input(&ch.to_string(), &ch.to_string());
+    fn script_move(&mut self, x: f32, y: f32) {
+        let s = self.scale;
+        self.script_event(WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(f64::from(x * s), f64::from(y * s)),
+        });
+    }
+
+    fn script_button(&mut self, button: MouseButton, down: bool) {
+        self.script_event(WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: if down {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            },
+            button,
+        });
+    }
+
+    /// Uma ação do roteiro nesta janela.
+    pub(super) fn script(&mut self, op: &str, rest: &str) {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let n = |i: usize| {
+            words
+                .get(i)
+                .and_then(|w| w.parse::<f32>().ok())
+                .unwrap_or(0.0)
+        };
+        match op {
+            "move" => self.script_move(n(0), n(1)),
+            "click" | "rclick" | "mclick" => {
+                let b = match op {
+                    "click" => MouseButton::Left,
+                    "rclick" => MouseButton::Right,
+                    _ => MouseButton::Middle,
+                };
+                let mut m = ModifiersState::empty();
+                for w in words.iter().skip(2) {
+                    match *w {
+                        "ctrl" => m |= ModifiersState::CONTROL,
+                        "shift" => m |= ModifiersState::SHIFT,
+                        "alt" => m |= ModifiersState::ALT,
+                        _ => {}
                     }
                 }
+                self.script_move(n(0), n(1));
+                let old = std::mem::replace(&mut self.mods, m);
+                self.script_button(b, true);
+                self.script_button(b, false);
+                self.mods = old;
             }
+            "down" | "up" => {
+                self.script_move(n(0), n(1));
+                self.script_button(MouseButton::Left, op == "down");
+            }
+            "key" => match Chord::parse(rest.trim()) {
+                Some(c) => self.script_key(&c),
+                None => eprintln!("roteiro: tecla desconhecida: {rest}"),
+            },
+            "type" => {
+                for ch in rest.chars() {
+                    self.script_input(&ch.to_string(), &ch.to_string());
+                }
+            }
+            "size" => {
+                if let Some(w) = &self.win {
+                    w.window.set_maximized(false);
+                    let _ = w.window.request_inner_size(LogicalSize::new(n(0), n(1)));
+                }
+            }
+            "drag" => {
+                let (a, b) = ((n(0), n(1)), (n(2), n(3)));
+                self.script_move(a.0, a.1);
+                self.script_button(MouseButton::Left, true);
+                for i in 1..=8 {
+                    let t = i as f32 / 8.0;
+                    self.script_move(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                }
+                if words.get(4) != Some(&"hold") {
+                    self.script_button(MouseButton::Left, false);
+                }
+            }
+            "wheel" => self.script_event(WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::LineDelta(0.0, -n(0)),
+                phase: TouchPhase::Moved,
+            }),
+            "action" => match crate::shortcuts::Action::from_key(rest.trim()) {
+                Some(a) => self.run_action(a),
+                None => eprintln!("roteiro: ação desconhecida: {rest}"),
+            },
+            "vk" => {
+                if let Some(h) = self.win.as_ref().and_then(|w| window_hwnd(&w.window)) {
+                    rush_sys::post_key(h, n(0) as u16);
+                }
+            }
+            "text" => self.script_text(rest),
+            "over" | "drop" => {
+                let Some(o) = self
+                    .win
+                    .as_ref()
+                    .and_then(|w| w.window.inner_position().ok())
+                else {
+                    return;
+                };
+                let (x, y) = (
+                    o.x + (n(0) * self.scale) as i32,
+                    o.y + (n(1) * self.scale) as i32,
+                );
+                self.on_drop_event(match words.get(2) {
+                    _ if op == "over" => rush_sys::DropEvent::Over(x, y),
+                    None => rush_sys::DropEvent::Leave,
+                    Some(u) => {
+                        let what = match u.strip_prefix("arq:") {
+                            Some(p) => rush_sys::Dropped::Files(vec![p.into()]),
+                            None => rush_sys::Dropped::Url((*u).into()),
+                        };
+                        rush_sys::DropEvent::Drop(x, y, what)
+                    }
+                });
+            }
+            "shot" => {
+                let (w, h) = self.frame_size;
+                let png = crate::headless::encode_png(&self.frame, w, h);
+                if let Err(e) = std::fs::write(rest.trim(), png) {
+                    eprintln!("roteiro: {e}");
+                }
+            }
+            _ => eprintln!("roteiro: operação desconhecida: {op}"),
         }
     }
 
@@ -210,12 +261,11 @@ impl App {
 
     /// Tecla para o painel das ferramentas (se em foco) ou para a página.
     fn script_input(&mut self, key: &str, text: &str) {
-        let mods = self.page_mods();
         let ev = InputEvent::KeyDown {
             key: key.to_string(),
             code: String::new(),
             text: text.to_string(),
-            mods,
+            mods: self.page_mods(),
             repeat: false,
         };
         if !self.devtools_type(ev.clone()) {
@@ -223,33 +273,26 @@ impl App {
         }
     }
 
-    /// Depois de um quadro: grava a foto pedida.
-    pub(super) fn script_after_render(&mut self) {
-        let Some(path) = self.script.as_mut().and_then(|s| s.shot.take()) else {
-            return;
-        };
-        let (w, h) = self.frame_size;
-        match rush_image::encode_png(&self.frame, w, h) {
-            Ok(png) => {
-                let _ = std::fs::write(path, png);
-            }
-            Err(e) => eprintln!("rush: {e}"),
+    pub(super) fn script_dump(&self, i: usize) {
+        eprintln!(
+            "janela {i}: popup={} compacta={} {:?}",
+            self.popup, self.compact, self.bounds
+        );
+        for (k, t) in self.tabs.iter().enumerate() {
+            let mark = if k == self.tabs.active_index() {
+                '*'
+            } else {
+                ' '
+            };
+            let c = t.content.as_ref();
+            eprintln!(
+                "  {mark} aba {} fixada={} processo={:?} {} «{}»",
+                t.id.0,
+                t.pinned,
+                c.and_then(|c| c.host.as_ref()).and_then(|h| h.pid()),
+                t.url(),
+                t.title
+            );
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn steps_are_parsed() {
-        let s = parse("wait 10; move 1 2.5\nkey Ctrl+Shift+S; # nota\n type a b; shot x.png;quit").unwrap();
-        assert_eq!(s.len(), 6);
-        assert_eq!(s[1], Step::Move(1.0, 2.5));
-        assert_eq!(s[3], Step::Type("a b".into()));
-        assert_eq!(parse("click 3 4").unwrap().len(), 4);
-        assert!(parse("voar 3").is_none());
-        assert!(parse("move 3").is_none());
     }
 }

@@ -143,7 +143,8 @@ mod tests {
 
     #[test]
     fn active_matches_the_pressed_chain_only() {
-        let (doc, sheets, ctx) = setup("#a:active b { color: #010203 } p:active { color: #040506 }");
+        let (doc, sheets, ctx) =
+            setup("#a:active b { color: #010203 } p:active { color: #040506 }");
         let (a, b, c) = (by_id(&doc, "a"), by_id(&doc, "b"), by_id(&doc, "c"));
         let color = |n| compute_styles(&doc, &sheets, &ctx).get(n).unwrap().color;
         // Só `#a` é observado: `b` e `body` mudam de estado sem efeito.

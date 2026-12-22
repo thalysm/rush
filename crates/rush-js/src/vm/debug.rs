@@ -448,7 +448,10 @@ impl Runtime {
         if d.paused || !wanted || same(d.thrown, exc) {
             return;
         }
-        let page = self.frames.last().is_some_and(|f| f.code.script.debug.get());
+        let page = self
+            .frames
+            .last()
+            .is_some_and(|f| f.code.script.debug.get());
         if page {
             d.thrown = exc;
             self.debug_pause(PauseReason::Exception, exc);
@@ -503,7 +506,12 @@ impl Runtime {
                 let pos = match self.debug_site(i, pc) {
                     // No topo a posição é a do comando, não a da última
                     // expressão avaliada.
-                    Some(s) if i + 1 == top && matches!(f.code.ops.get(pc.wrapping_sub(1)), Some(Op::Debug(_))) => s.pos,
+                    Some(s)
+                        if i + 1 == top
+                            && matches!(f.code.ops.get(pc.wrapping_sub(1)), Some(Op::Debug(_))) =>
+                    {
+                        s.pos
+                    }
                     _ => f.code.pos_at(pc.saturating_sub(1)),
                 };
                 let (line, col) = f.code.script.line_col(pos);
@@ -585,7 +593,10 @@ impl Runtime {
                     .get_opt(b.slot as usize)
                     .filter(|v| !matches!(v, Value::Empty));
                 // Nomes internos do compilador não são da página.
-                if b.name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                if b.name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                {
                     vars.push((b.name.to_string(), v));
                 }
             }

@@ -458,8 +458,25 @@ pub enum NavRequest {
         content_type: String,
         body: Vec<u8>,
     },
-    NewTab(String),
+    /// `window.open` (`id`: como a página chama a janela nova).
+    Window {
+        id: u32,
+        url: String,
+        features: String,
+    },
+    /// Numa janela aberta por ela (`id`) ou nela mesma (0).
+    WindowOp {
+        id: u32,
+        op: WindowOp,
+    },
     Reload,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowOp {
+    Close,
+    Focus,
+    Navigate(String),
 }
 
 /// Mutação granular do DOM para invalidação incremental no motor.
@@ -627,6 +644,8 @@ pub(crate) struct State {
     pub focus_visible: bool,
     /// Posição do cursor / seleção por nó de texto: `(âncora, cursor)` em índices de `char`.
     pub carets: HashMap<NodeId, (usize, usize)>,
+    /// Texto provisório do IME.
+    pub composing: Option<crate::compose::Composing>,
     /// Nó editável cujo valor mudou desde que recebeu foco (dispara `change` no `blur`).
     pub dirty_value: Option<NodeId>,
     /// Texto copiado/recortado para a área de transferência do navegador.
@@ -815,6 +834,7 @@ impl State {
             focused: None,
             focus_visible: false,
             carets: HashMap::new(),
+            composing: None,
             dirty_value: None,
             clipboard_out: None,
             selection_text: String::new(),

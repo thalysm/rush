@@ -291,6 +291,12 @@ impl MediaManager {
 
     /// Um pedido de EME da página; devolve as respostas e os eventos.
     pub fn handle_cdm(&self, req: rush_ipc::CdmRequest) -> Vec<rush_ipc::CdmReply> {
+        #[cfg(windows)]
+        if crate::playready::log_on() {
+            if let rush_ipc::CdmRequest::Access { key_system, .. } = &req {
+                eprintln!("[eme] a página pediu {key_system}");
+            }
+        }
         // O PlayReady pergunta ao Media Foundation, que bloqueia (muito, na
         // primeira individualização): numa thread, com a resposta saindo
         // por `cdm_send`, para não parar a leitura do IPC (rede, quadros).
@@ -393,7 +399,7 @@ fn slow_cdm_request(
 
 /// Abre um MP4 progressivo no player de amostras se ele tiver vídeo
 /// H.264 (o áudio sozinho continua no symphonia).
-fn progressive_mp4(
+pub(crate) fn progressive_mp4(
     id: u32,
     body: &[u8],
     send: impl Fn(ToRenderer) + Send + 'static,

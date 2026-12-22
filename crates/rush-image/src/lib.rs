@@ -120,7 +120,9 @@ mod tests {
 
     #[test]
     fn encoded_png_decodes_to_the_same_pixels() {
-        let px: Vec<u32> = (0..64 * 48).map(|i| 0xff00_0000 | (i * 7919) & 0xff_ffff).collect();
+        let px: Vec<u32> = (0..64 * 48)
+            .map(|i| 0xff00_0000 | (i * 7919) & 0xff_ffff)
+            .collect();
         let png = encode_png(&px, 64, 48).unwrap();
         assert_eq!(Decoder.decode(&png).unwrap().px, px);
         // Áreas lisas comprimem de verdade.

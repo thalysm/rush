@@ -184,6 +184,9 @@ pub struct MsePlayer {
     pos: f64,
     /// Relógio de parede: (instante, posição) do último ajuste.
     wall: Option<(Instant, f64)>,
+    /// O relógio está parado em `pos` até sair o primeiro quadro (ver
+    /// [`MsePlayer::prerolling`]).
+    held: bool,
     last_emit: Instant,
     /// Último `step` (`RUSH_VIDEO_STATS`).
     last_step: Option<Instant>,
@@ -214,6 +217,7 @@ impl MsePlayer {
             playback_rate: 1.0,
             pos: 0.0,
             wall: None,
+            held: false,
             last_emit: Instant::now(),
             last_step: None,
             cdm: None,
@@ -339,6 +343,7 @@ impl MsePlayer {
                 self.ended = false;
                 self.pos = 0.0;
                 self.wall = self.playing.then(|| (Instant::now(), 0.0));
+                self.held = self.playing;
                 self.locked = false;
                 self.waiting_for_key = false;
             }
@@ -494,6 +499,9 @@ impl MsePlayer {
 
     /// Posição atual da reprodução (s).
     fn clock(&mut self) -> f64 {
+        if self.held {
+            return self.pos;
+        }
         if (self.playback_rate - 1.0).abs() <= 1e-3 {
             if let Some(a) = self.audio.as_mut() {
                 if let (Some(base), Some(out)) = (a.base, a.out.as_mut()) {
@@ -509,6 +517,45 @@ impl MsePlayer {
         }
     }
 
+    /// Tocando, mas o primeiro quadro (do começo ou depois de uma busca)
+    /// ainda não saiu do decodificador: som e relógio esperam por ele, como
+    /// no Chrome. Sem isto, abrir o decodificador numa máquina ocupada
+    /// comia o começo do vídeo. Termina sempre: ou sai um quadro, ou o
+    /// vídeo falha, ou acabam as amostras já anexadas.
+    fn prerolling(&self) -> bool {
+        if self.audio.as_ref().is_some_and(|a| a.base.is_some()) {
+            return false;
+        }
+        let no_audio = self
+            .audio
+            .as_ref()
+            .map_or(true, |a| a.track.samples.is_empty());
+        let Some(v) = self.video.as_ref() else {
+            return no_audio && !self.stream_ended;
+        };
+        if v.failed || v.shown.is_some() {
+            return false;
+        }
+        if v.track.samples.is_empty() {
+            return no_audio && !self.stream_ended;
+        }
+        v.track.next_index() < v.track.samples.len()
+    }
+
+    /// Prende ou solta o relógio conforme [`MsePlayer::prerolling`].
+    fn update_hold(&mut self) {
+        let hold = self.playing && !self.waiting_for_key && self.prerolling();
+        if hold && !self.held {
+            self.pos = self.clock();
+            self.held = true;
+        } else if !hold && self.held {
+            self.held = false;
+            if self.playing && !self.waiting_for_key {
+                self.wall = Some((Instant::now(), self.pos));
+            }
+        }
+    }
+
     fn has_audio_clock(&self) -> bool {
         self.audio
             .as_ref()
@@ -519,6 +566,11 @@ impl MsePlayer {
         if self.ended {
             self.seek(0.0);
             self.ended = false;
+        }
+        if !self.playing {
+            // Até o próximo passo decidir se ainda falta o primeiro quadro.
+            self.pos = self.clock();
+            self.held = true;
         }
         self.playing = true;
         if self.waiting_for_key {
@@ -533,6 +585,7 @@ impl MsePlayer {
     fn pause(&mut self) {
         self.pos = self.clock();
         self.playing = false;
+        self.held = false;
         self.wall = None;
         if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
             o.pause();
@@ -543,6 +596,7 @@ impl MsePlayer {
         self.pos = t.max(0.0);
         self.ended = false;
         self.wall = (self.playing && !self.waiting_for_key).then(|| (Instant::now(), self.pos));
+        self.held = self.playing;
         if let Some(v) = self.video.as_mut() {
             v.track.seek(t, true);
             v.frames.clear();
@@ -595,12 +649,13 @@ impl MsePlayer {
         if self.step_keys() {
             self.emit();
         }
-        if self.playing && !self.waiting_for_key {
+        self.update_hold();
+        if self.playing && !self.waiting_for_key && !self.held {
             self.feed_audio();
         }
         let now = self.clock();
         // Sem relógio de áudio, o relógio de parede só anda com dados.
-        if self.playing && !self.waiting_for_key && !self.has_audio_clock() {
+        if self.playing && !self.waiting_for_key && !self.held && !self.has_audio_clock() {
             let end = self.video.as_ref().map_or(0.0, |v| v.track.end_time());
             if now > end + 0.05 && !self.stream_ended {
                 self.pos = end;
@@ -875,4 +930,87 @@ fn flush_pcm(a: &mut AudioState, volume: f32, muted: bool, playing: bool) {
         o.pause();
     }
     a.pending.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    type Sent = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    fn player(with_audio: bool) -> (MsePlayer, Sent) {
+        let data = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/rush-media/tests/data/prog.mp4"
+        ))
+        .unwrap();
+        let sent = Sent::default();
+        let out = sent.clone();
+        let mut m = crate::media::progressive_mp4(1, &data, move |m| {
+            if let ToRenderer::MediaFrame { rgba, .. } = m {
+                out.lock().unwrap().push(rgba);
+            }
+        })
+        .expect("player");
+        m.set_volume(0.0, true);
+        if !with_audio {
+            m.audio = None;
+        }
+        (m, sent)
+    }
+
+    /// Dá passos até sair um quadro.
+    fn first_frame(m: &mut MsePlayer, sent: &Sent) -> Vec<u8> {
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            m.step();
+            if let Some(f) = sent.lock().unwrap().first() {
+                return f.clone();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("nenhum quadro em 20 s");
+    }
+
+    #[test]
+    fn slow_start_still_shows_the_first_frame() {
+        // Parado, o player mostra o quadro 0: a referência.
+        let (mut m, sent) = player(false);
+        let want = first_frame(&mut m, &sent);
+        for audio in [false, true] {
+            let (mut m, sent) = player(audio);
+            m.handle(MediaCommandKind::Play);
+            // Máquina ocupada: o primeiro passo demora a acontecer.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                first_frame(&mut m, &sent) == want,
+                "pulou o começo (áudio: {audio})"
+            );
+            assert!(m.clock() < 0.05, "o relógio andou antes do quadro");
+            // E o relógio anda depois dele.
+            for _ in 0..60 {
+                m.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(m.clock() > 0.1, "parou em {} (áudio: {audio})", m.clock());
+        }
+    }
+
+    #[test]
+    fn clock_waits_again_after_a_seek_and_reaches_the_end() {
+        let (mut m, sent) = player(false);
+        m.handle(MediaCommandKind::Play);
+        first_frame(&mut m, &sent);
+        m.handle(MediaCommandKind::Seek { time_secs: 0.4 });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!((m.clock() - 0.4).abs() < 1e-6, "andou sem quadro");
+        m.handle(MediaCommandKind::MseEnd(true));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !m.ended && Instant::now() < end {
+            m.step();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(m.ended, "não chegou ao fim; parou em {}", m.clock());
+    }
 }

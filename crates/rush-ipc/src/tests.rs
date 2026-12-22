@@ -20,6 +20,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             reduced_motion: false,
         },
         ToRenderer::Privileged(r#"{"type":"settings","data":{}}"#.into()),
+        ToRenderer::WindowClosed(7),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
         ToRenderer::Device(None),
         ToRenderer::Device(Some((2.625, true))),
@@ -635,6 +636,39 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             url: "https://popup.com/".into(),
             disposition: Disposition::Popup,
         },
+        ToBrowser::OpenWindow {
+            id: 3,
+            url: "https://login.com/".into(),
+            features: "width=500,height=600".into(),
+            gesture: true,
+        },
+        ToBrowser::Panic("panicked at x.rs:1".into()),
+        ToBrowser::ComposeArea {
+            x: 1.0,
+            y: -2.0,
+            w: 3.0,
+            h: 4.0,
+        },
+        ToBrowser::Open {
+            url: "https://e.com/".into(),
+            disposition: Disposition::NewWindow,
+        },
+        ToBrowser::Open {
+            url: "https://e.com/".into(),
+            disposition: Disposition::Foreground,
+        },
+        ToBrowser::WindowOp {
+            id: 0,
+            op: WindowOp::Close,
+        },
+        ToBrowser::WindowOp {
+            id: 3,
+            op: WindowOp::Focus,
+        },
+        ToBrowser::WindowOp {
+            id: 3,
+            op: WindowOp::Navigate("https://e.com/".into()),
+        },
         ToBrowser::Reload,
         ToBrowser::Pong(77),
         ToBrowser::Stats(PageStats {
@@ -1172,7 +1206,12 @@ fn screenshot_sizes_are_limited() {
         })
     };
     assert!(ToBrowser::decode(body(&begin(1920, 30_000).encode())).is_ok());
-    for (w, h) in [(0, 10), (10, 0), (10, MAX_SHOT_HEIGHT + 1), (16_384, 32_767)] {
+    for (w, h) in [
+        (0, 10),
+        (10, 0),
+        (10, MAX_SHOT_HEIGHT + 1),
+        (16_384, 32_767),
+    ] {
         assert!(
             ToBrowser::decode(body(&begin(w, h).encode())).is_err(),
             "{w}x{h}"

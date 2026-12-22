@@ -102,7 +102,7 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
 
 - Mensagem: `u32` de tamanho (little-endian) + tag + campos. Teto de 64 MiB
   por mensagem; tamanho 0 ou acima do teto é erro de enquadramento.
-- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 8`); versão diferente
+- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 9`); versão diferente
   encerra o processo.
 - Tags reservadas por frente (cada mensagem nova pega a próxima livre e sobe
   `VERSION`): `ToRenderer` 26 `Cdm` (EME), 27 `PlatformReply`, 28
@@ -110,7 +110,8 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
   `StartServiceWorker` (APIs de plataforma), 64 `Privileged` e 65 `Prefs`
   (configurações); `ToBrowser` 33 `Fullscreen`, 34 `Cdm`, 35 `Platform`, 36
   `RequestPermission`, 64 `Privileged`; 80 `Devtools` nos dois sentidos
-  (ferramentas de desenvolvedor) e 81 `Shot` (captura de tela). Dentro de `MediaCommand`, 14–21 são
+  (ferramentas de desenvolvedor), 81 `Shot` (captura de tela) e
+  `ToRenderer` 82 `Device` (tela imitada). Dentro de `MediaCommand`, 14–21 são
   o MSE do caminho protegido (`ProtectedOpen` … `ProtectedAppendWindow`).
 - Ferramentas de desenvolvedor: o painel é a página interna privilegiada
   `about:devtools`, num segundo renderer encaixado no cartão da aba. Ela fala
@@ -122,6 +123,12 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
   embrulha antes de entregar só ao renderer do painel. Nada disso passa pelo
   JS da página inspecionada; o console é guardado desde o começo da carga
   (até 1000 entradas por aba) e só sai do processo com o painel ligado.
+- Depurador: parada, a página fica no meio do JS dela e o renderer roda um
+  laço próprio sobre a mesma fila (`renderer/debug.rs`), que responde aos
+  batimentos e ao painel (`Debugger.*`) e guarda o resto para depois.
+  Navegar, parar, fechar o painel ou perder o navegador solta a página. Só
+  os scripts carregados com o depurador ligado têm os pontos de parada
+  (`rush-js/src/vm/debug.rs`); sem ele, nada muda no código gerado.
 - Captura de tela (`rush-ipc/src/shot.rs`): o navegador congela a página,
   pergunta o elemento sob o ponteiro e pede uma faixa do documento; o
   renderer rasteriza em faixas de até 512 linhas, uma por volta do laço
@@ -180,8 +187,9 @@ para comparar o custo do isolamento.
   desenhado pelo navegador, "Esta página travou", o motivo e um botão
   **Recarregar** (cria um processo novo). O resto do navegador segue.
 - **Travamento:** um vigia manda `Ping` a cada segundo; sem `Pong` em
-  `RUSH_HANG_MS` (padrão 10 s), o processo é encerrado e a aba mostra "A
-  página parou de responder". Em `--single-process` não há como matar a
+  `RUSH_HANG_MS` (padrão 10 s), a aba pergunta: esperar (mais um prazo) ou
+  encerrar. Se a página volta sozinha, a pergunta some. Processos sem aba
+  (Service Workers, impressão, `--shot --isolated`) são encerrados direto. Em `--single-process` não há como matar a
   thread: a aba é dada como perdida.
 - **Protocolo violado:** o processo é encerrado na hora.
 - **Memória:** acima de 1 GiB o Job nega a alocação, o processo cai e a aba
@@ -191,6 +199,20 @@ para comparar o custo do isolamento.
   o processo por segundos) e `about:hang` (laço infinito).
 - `rush --selftest-crash <url>` derruba um renderer, trava outro e confere
   que um terceiro carrega `url`.
+
+### Processos do navegador
+
+- **Um por perfil.** O segundo passa o que recebeu (endereços, "nova janela")
+  ao primeiro por um cano nomeado, restrito ao mesmo usuário, e sai. Todas as
+  janelas do perfil são deste processo.
+- **A janela privada é outro processo**, com rede, cookies, cache, histórico e
+  permissões só na memória; do perfil ele lê as configurações e os favoritos.
+- **Queda do navegador:** `<perfil>/running` existe enquanto ele está aberto.
+  Se está lá na partida, a sessão gravada volta (quem escolheu "continuar de
+  onde parei") ou é oferecida. Na terceira queda seguida ela só é oferecida,
+  porque a culpa pode ser de uma das abas.
+- **Registro de falhas:** `<perfil>/crashes`, os 30 últimos: motivo, site (sem
+  o endereço inteiro) e pilha. Nada é enviado, e a janela privada não grava.
 
 ### JavaScript ligado por padrão
 

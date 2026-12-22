@@ -187,9 +187,7 @@ impl Debug {
                             ev,
                             Event::Quit
                                 | Event::Msg(
-                                    ToRenderer::Commit(_)
-                                        | ToRenderer::Shutdown
-                                        | ToRenderer::Stop
+                                    ToRenderer::Commit(_) | ToRenderer::Shutdown | ToRenderer::Stop
                                 )
                         );
                         deferred.borrow_mut().push(ev);
@@ -247,7 +245,10 @@ impl Renderer {
             return Ok("true".into());
         }
         // Resposta atrasada a uma pausa que já acabou.
-        if matches!(method, "Debugger.resume" | "Debugger.state" | "Debugger.scopes") {
+        if matches!(
+            method,
+            "Debugger.resume" | "Debugger.state" | "Debugger.scopes"
+        ) {
             return Ok("null".into());
         }
         let p = self.page.as_mut().ok_or("sem página")?;
@@ -293,7 +294,8 @@ impl Renderer {
                     sheets.push(format!("{{\"node\":{},\"name\":{}}}", n.0, esc(&name)));
                 }
                 Ok(format!(
-                    "{{\"scripts\":{scripts},\"sheets\":[{}]}}",
+                    "{{\"scripts\":{scripts},\"page\":{},\"sheets\":[{}]}}",
+                    esc(&p.page.url),
                     sheets.join(",")
                 ))
             }

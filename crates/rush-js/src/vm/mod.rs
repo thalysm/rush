@@ -8,8 +8,8 @@
 //! marco 3.
 
 mod call;
-pub(crate) mod debug;
 pub(crate) mod coro;
+pub(crate) mod debug;
 mod interp;
 pub(crate) mod jobs;
 pub(crate) mod module;

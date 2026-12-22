@@ -191,10 +191,9 @@ impl WebRuntime {
             return;
         }
         if !self.rt.debugger_on() {
-            self.rt
-                .set_debugger(Some(Rc::new(move |rt, reason, value| {
-                    hook(&mut Paused { rt, reason, value })
-                })));
+            self.rt.set_debugger(Some(Rc::new(move |rt, reason, value| {
+                hook(&mut Paused { rt, reason, value })
+            })));
         }
         apply(&mut self.rt, c);
     }

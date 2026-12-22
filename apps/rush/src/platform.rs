@@ -417,6 +417,11 @@ fn env_granted(kind: PermissionKind) -> bool {
 
 /// Estado atual sem perguntar nada (o que `permissions.query` mostra).
 pub fn query_state(origin: &str, kind: PermissionKind, visible: bool) -> PermissionState {
+    // Notificações ficam guardadas na central do Windows, com o nome do
+    // site: numa sessão privada, não.
+    if kind == PermissionKind::Notifications && crate::profile::is_private() {
+        return PermissionState::Denied;
+    }
     if let Some(s) = perms().lock().ok().and_then(|p| p.get(origin, kind)) {
         return s;
     }

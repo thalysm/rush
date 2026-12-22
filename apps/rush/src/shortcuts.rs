@@ -39,6 +39,12 @@ pub enum Action {
     Print,
     Devtools,
     Screenshot,
+    NewWindow,
+    NewPrivateWindow,
+    CloseWindow,
+    MainMenu,
+    SearchTabs,
+    ViewSource,
 }
 
 /// Ação, chave no `settings.json`, nome na interface e atalhos padrão.
@@ -135,6 +141,32 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
         "screenshot",
         "Capturar tela",
         &["Ctrl+Shift+S"],
+    ),
+    (Action::NewWindow, "new_window", "Nova janela", &["Ctrl+N"]),
+    (
+        Action::NewPrivateWindow,
+        "new_private_window",
+        "Nova janela privada",
+        &["Ctrl+Shift+N"],
+    ),
+    (
+        Action::CloseWindow,
+        "close_window",
+        "Fechar janela",
+        &["Ctrl+Shift+W"],
+    ),
+    (Action::MainMenu, "main_menu", "Menu principal", &["Alt+F"]),
+    (
+        Action::SearchTabs,
+        "search_tabs",
+        "Buscar abas",
+        &["Ctrl+Shift+A"],
+    ),
+    (
+        Action::ViewSource,
+        "view_source",
+        "Ver código-fonte",
+        &["Ctrl+U"],
     ),
 ];
 
@@ -360,6 +392,12 @@ impl Keymap {
             }
         }
         Keymap { entries }
+    }
+
+    /// O primeiro atalho da ação, para os menus.
+    pub fn hint(&self, a: Action) -> Option<String> {
+        let c = self.entries.iter().find(|(_, b)| *b == a)?;
+        Some(c.0.format())
     }
 
     pub fn lookup(&self, c: &Chord) -> Option<Action> {

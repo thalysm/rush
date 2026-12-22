@@ -47,7 +47,9 @@ fn unique_id(doc: &Document, n: NodeId) -> Option<&str> {
 /// Irmãos com a mesma etiqueta: `(posição a partir de 1, total)`.
 fn place(doc: &Document, n: NodeId) -> (usize, usize) {
     let (mut at, mut total) = (1, 0);
-    let Some(p) = doc.parent(n) else { return (1, 1) };
+    let Some(p) = doc.parent(n) else {
+        return (1, 1);
+    };
     for c in doc.children(p).filter(|&c| doc.tag(c) == doc.tag(n)) {
         total += 1;
         if c == n {

@@ -663,23 +663,37 @@ pub const PROCEED: &str = "about:rush-proceed";
 /// "Voltar" das páginas de erro.
 pub const BACK: &str = "about:rush-back";
 
+/// Claro por padrão, escuro com o tema escuro do navegador.
 const ERROR_CSS: &str = r#"
-body { margin: 0; background: #16141d; color: #ebe8f4; font-family: sans-serif; }
+body { margin: 0; background: #f7f5fb; color: #2a2737; font-family: sans-serif; }
 .box { max-width: 600px; margin: 0 auto; padding: 96px 30px 60px; }
 .art { width: 64px; height: 64px; border-radius: 18px; display: flex; align-items: center; justify-content: center; margin-bottom: 24px; }
 .art svg { width: 34px; height: 34px; }
 h1 { font-size: 26px; margin: 0 0 12px; letter-spacing: -0.4px; }
-p { color: #b5b0c7; line-height: 1.55; margin: 0 0 12px; }
-.host { color: #ffffff; font-weight: 700; }
-ul { color: #9d99ae; line-height: 1.8; padding-left: 20px; margin: 6px 0 22px; }
+p { color: #5d596f; line-height: 1.55; margin: 0 0 12px; }
+.host { color: #16141d; font-weight: 700; }
+ul { color: #6d687f; line-height: 1.8; padding-left: 20px; margin: 6px 0 22px; }
 .btns { display: flex; gap: 10px; align-items: center; margin-top: 26px; }
-.btn { display: inline-block; background: #a58cf6; color: #16141d; border-radius: 10px; padding: 10px 18px; font-weight: 700; font-size: 14px; text-decoration: none; }
-.btn.ghost { background: #27233a; color: #ebe8f4; border: 1px solid #3a3450; font-weight: 400; }
-.code { font-family: monospace; font-size: 12px; color: #7e7993; margin-top: 30px; word-break: break-all; }
-.adv { display: none; margin-top: 22px; padding: 16px 18px; background: #24131b; border: 1px solid #5c2b3d; border-radius: 12px; }
+.btn { display: inline-block; background: #6d5bd0; color: #ffffff; border-radius: 10px; padding: 10px 18px; font-weight: 700; font-size: 14px; text-decoration: none; }
+.btn.ghost { background: #ffffff; color: #2a2737; border: 1px solid #d9d4e6; font-weight: 400; }
+.code { font-family: monospace; font-size: 12px; color: #77738a; margin-top: 30px; word-break: break-all; }
+.adv { display: none; margin-top: 22px; padding: 16px 18px; background: #fdeef1; border: 1px solid #f0bcc8; border-radius: 12px; }
+.adv p { color: #6d2b3c; }
+.adv a { color: #b3264a; text-decoration: underline; }
+.link { color: #6d687f; font-size: 13px; cursor: pointer; text-decoration: underline; background: none; border: 0; }
+@media (prefers-color-scheme: dark) {
+body { background: #16141d; color: #ebe8f4; }
+p { color: #b5b0c7; }
+.host { color: #ffffff; }
+ul { color: #9d99ae; }
+.btn { background: #a58cf6; color: #16141d; }
+.btn.ghost { background: #27233a; color: #ebe8f4; border-color: #3a3450; }
+.code { color: #7e7993; }
+.adv { background: #24131b; border-color: #5c2b3d; }
 .adv p { color: #e9c3ce; }
-.adv a { color: #ff9fb3; text-decoration: underline; }
-.link { color: #9d99ae; font-size: 13px; cursor: pointer; text-decoration: underline; background: none; border: 0; }
+.adv a { color: #ff9fb3; }
+.link { color: #9d99ae; }
+}
 "#;
 
 const SVG_WIFI: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="#16141d" stroke-width="2.3" stroke-linecap="round"><path d="M2.5 8.5a14 14 0 0 1 19 0"/><path d="M5.5 12a9.5 9.5 0 0 1 13 0"/><path d="M8.7 15.4a5 5 0 0 1 6.6 0"/><circle cx="12" cy="19" r="1.2" fill="#16141d"/><path d="M3 3l18 18"/></svg>"##;

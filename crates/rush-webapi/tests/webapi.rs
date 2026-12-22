@@ -998,10 +998,48 @@ fn window_open_requests_new_tab() {
     eval(&mut page, &mut web, "window.open('/other', '_blank')");
     assert_eq!(
         web.take_nav_requests(),
-        vec![rush_webapi::NavRequest::NewTab(
-            "https://exemplo.test/other".into()
-        )]
+        vec![rush_webapi::NavRequest::Window {
+            id: 1,
+            url: "https://exemplo.test/other".into(),
+            features: String::new(),
+        }]
     );
+}
+
+/// O fluxo de login com pop-up: abre em branco, navega, espera fechar.
+#[test]
+fn opened_window_can_be_driven_and_reports_its_end() {
+    use rush_webapi::{NavRequest, WindowOp};
+    let (mut page, mut web) = page_with("<body></body>", &[]);
+    settle(&mut page, &mut web);
+    eval(
+        &mut page,
+        &mut web,
+        "var w = window.open('', 'login', 'width=500,height=600');
+         w.location.href = '/entrar'; w.focus(); w.close(); window.close();",
+    );
+    let op = |id, op| NavRequest::WindowOp { id, op };
+    assert_eq!(
+        web.take_nav_requests(),
+        vec![
+            NavRequest::Window {
+                id: 1,
+                url: "about:blank".into(),
+                features: "width=500,height=600".into(),
+            },
+            op(1, WindowOp::Navigate("https://exemplo.test/entrar".into())),
+            op(1, WindowOp::Focus),
+            op(1, WindowOp::Close),
+            op(0, WindowOp::Close),
+        ]
+    );
+    // Mesmo nome: a mesma janela.
+    let same = "String(window.open('/b', 'login') === w) + w.closed";
+    assert_eq!(eval(&mut page, &mut web, same), "truefalse");
+    web.window_closed(&mut page, 1);
+    assert_eq!(eval(&mut page, &mut web, "String(w.closed)"), "true");
+    let none = "String(window.open('/c', '', 'noopener'))";
+    assert_eq!(eval(&mut page, &mut web, none), "null");
 }
 
 #[test]
@@ -1386,4 +1424,76 @@ fn emulated_device_reports_touch_and_dispatches_it() {
     rush_css::set_device(None);
     web.device_changed(&mut page);
     assert_eq!(eval(&mut page, &mut web, what), "1,0,false,false");
+}
+
+#[test]
+fn ime_composition_replaces_the_draft_and_tells_the_page() {
+    let (mut page, mut web) = page_with(
+        "<body><input id=a value=xy><script>
+         var log = [], a = document.getElementById('a');
+         ['compositionstart', 'compositionupdate', 'compositionend', 'input'].forEach(function (t) {
+           a.addEventListener(t, function (e) {
+             log.push(t.replace('composition', 'c-') + ':' + e.data + (e.isComposing ? '*' : ''));
+           });
+         });
+         a.focus(); a.setSelectionRange(1, 1);
+         </script></body>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    web.compose(&mut page, "に", false);
+    web.compose(&mut page, "にほ", false);
+    assert_eq!(
+        eval(&mut page, &mut web, "a.value + a.selectionStart"),
+        "xにほy3"
+    );
+    web.compose(&mut page, "日本", true);
+    assert_eq!(
+        eval(&mut page, &mut web, "a.value + a.selectionStart"),
+        "x日本y3"
+    );
+    assert_eq!(
+        eval(&mut page, &mut web, "log.join(' ')"),
+        "c-start: c-update:に input:に* c-update:にほ input:にほ* input:日本 c-end:日本"
+    );
+    // Sem rascunho antes: texto comum (acento montado, emoji).
+    eval(&mut page, &mut web, "log = []");
+    web.compose(&mut page, "é", true);
+    assert_eq!(
+        eval(&mut page, &mut web, "a.value + ' ' + log"),
+        "x日本éy input:é"
+    );
+    // Desistir apaga só o rascunho.
+    web.compose(&mut page, "zz", false);
+    web.compose(&mut page, "", true);
+    assert_eq!(eval(&mut page, &mut web, "a.value"), "x日本éy");
+}
+
+#[test]
+fn inline_controls_have_boxes_and_take_the_focus() {
+    let (mut page, mut web) = page_with(
+        "<style>body{margin:0}</style><p>Nome: <input id=a style='width:200px'></p>
+         <p><label>Aceito <input id=c type=checkbox></label> <select id=s><option>x</select></p>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    let w = "['a', 'c', 's'].map(function (i) {
+        return document.getElementById(i).getBoundingClientRect().width > 8 }).join()";
+    assert_eq!(eval(&mut page, &mut web, w), "true,true,true");
+    let at = eval(
+        &mut page,
+        &mut web,
+        "var r = document.getElementById('a').getBoundingClientRect(); (r.left + 5) + ' ' + (r.top + 5)",
+    );
+    let (x, y) = at.split_once(' ').unwrap();
+    let (x, y) = (x.parse().unwrap(), y.parse().unwrap());
+    web.mouse_down(
+        &mut page,
+        x,
+        y,
+        rush_webapi::Button::Left,
+        Default::default(),
+    );
+    assert_eq!(eval(&mut page, &mut web, "document.activeElement.id"), "a");
 }

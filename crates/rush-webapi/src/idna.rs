@@ -768,7 +768,6 @@ fn uts46_to_ascii(domain: &str, be_strict: bool) -> Option<String> {
 
 /// "domain to Unicode" do WHATWG: mapeia e decodifica os rótulos `xn--`
 /// válidos; erros são ignorados (rótulos inválidos ficam como estão).
-#[allow(dead_code)] // usado pelos testes; ainda sem chamador na API JS
 pub fn domain_to_unicode(domain: &str) -> String {
     let mapped = map_domain(domain).unwrap_or_else(|| domain.to_lowercase());
     mapped

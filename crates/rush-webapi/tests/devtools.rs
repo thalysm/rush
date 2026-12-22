@@ -193,18 +193,17 @@ fn debugger_pauses_page_scripts_and_describes_scopes() {
     web.set_debug(
         &DebugConfig {
             on: true,
-            breakpoints: vec![(
-                "https://exemplo.test/#inline-1".into(),
-                4,
-                "n > 4".into(),
-            )],
+            breakpoints: vec![("https://exemplo.test/#inline-1".into(), 4, "n > 4".into())],
             pause_on: "never".into(),
         },
         Rc::new(move |p| {
             let mut l = l.borrow_mut();
             l.push(p.json());
             l.push(p.scopes(0));
-            l.push(p.eval(0, "lista.push(9), document.getElementById('a').textContent + n"));
+            l.push(p.eval(
+                0,
+                "lista.push(9), document.getElementById('a').textContent + n",
+            ));
             l.push(p.eval(0, "naoexiste"));
             Resume::Run
         }),
@@ -213,13 +212,32 @@ fn debugger_pauses_page_scripts_and_describes_scopes() {
     let l = log.borrow();
     assert_eq!(l.len(), 4, "{l:?}");
     assert!(l[0].contains("\"reason\":\"breakpoint\""), "{}", l[0]);
-    assert!(l[0].contains("\"fn\":\"f\"") && l[0].contains("\"line\":4"), "{}", l[0]);
-    assert!(l[0].contains("\"fn\":null") && l[0].contains("\"line\":6"), "{}", l[0]);
-    assert!(l[1].contains("\"kind\":\"local\"") && l[1].contains("Array(2)"), "{}", l[1]);
+    assert!(
+        l[0].contains("\"fn\":\"f\"") && l[0].contains("\"line\":4"),
+        "{}",
+        l[0]
+    );
+    assert!(
+        l[0].contains("\"fn\":null") && l[0].contains("\"line\":6"),
+        "{}",
+        l[0]
+    );
+    assert!(
+        l[1].contains("\"kind\":\"local\"") && l[1].contains("Array(2)"),
+        "{}",
+        l[1]
+    );
     assert!(l[2].contains("\"d\":\"x5\""), "{}", l[2]);
-    assert!(l[3].contains("exception") && l[3].contains("ReferenceError"), "{}", l[3]);
+    assert!(
+        l[3].contains("exception") && l[3].contains("ReferenceError"),
+        "{}",
+        l[3]
+    );
     let r = web.devtools_eval(&mut page, "r", None);
     assert!(r.contains("\"d\":\"3\""), "{r}");
     let s = web.debug_scripts();
-    assert!(s.contains("#inline-1") && s.contains("\"debug\":true"), "{s}");
+    assert!(
+        s.contains("#inline-1") && s.contains("\"debug\":true"),
+        "{s}"
+    );
 }

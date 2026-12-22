@@ -152,9 +152,10 @@ impl App {
             return;
         }
         p.device_told = text;
-        let msg = Json::obj()
-            .with("type", "devtools")
-            .with("msg", Json::obj().with("event", "Device.changed").with("data", j));
+        let msg = Json::obj().with("type", "devtools").with(
+            "msg",
+            Json::obj().with("event", "Device.changed").with("data", j),
+        );
         if let Some(h) = p.host.as_ref() {
             h.send(&ToRenderer::Privileged(msg.to_compact()));
         }

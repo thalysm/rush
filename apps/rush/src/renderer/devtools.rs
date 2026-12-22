@@ -850,7 +850,10 @@ fn page_call(
             Ok(hide.to_string())
         }
         "CSS.properties" => {
-            let names: Vec<String> = rush_webapi::css_properties().iter().map(|n| esc(n)).collect();
+            let names: Vec<String> = rush_webapi::css_properties()
+                .iter()
+                .map(|n| esc(n))
+                .collect();
             Ok(format!("[{}]", names.join(",")))
         }
         "DOM.select" => {

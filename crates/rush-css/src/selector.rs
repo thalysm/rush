@@ -215,7 +215,10 @@ fn ident_css(s: &str, out: &mut String) {
 }
 
 fn list_css(list: &[Selector]) -> String {
-    list.iter().map(Selector::to_css).collect::<Vec<_>>().join(", ")
+    list.iter()
+        .map(Selector::to_css)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn nth_css(a: i32, b: i32) -> String {
@@ -556,9 +559,7 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
                                 p @ (Pseudo::Hover
                                 | Pseudo::Active
                                 | Pseudo::Focus
-                                | Pseudo::FocusVisible) => {
-                                    c.pseudos.push(p)
-                                }
+                                | Pseudo::FocusVisible) => c.pseudos.push(p),
                                 _ => c.pseudos.push(Pseudo::Never),
                             }
                         } else {

@@ -4874,7 +4874,9 @@ impl<'a> Lay<'a> {
         })
     }
 
-    /// Caixa pedida pelo motor (geometria do JS, hover) num controle inline.
+    /// Caixa pedida pelo motor (`getBoundingClientRect`, clique para focar)
+    /// num controle inline: ele não passa por `block_ex`, que registra as
+    /// dos outros elementos.
     fn control_anchor(&mut self, node: NodeId, s: &ComputedStyle, rect: Rect) {
         if s.anchor {
             self.links.push(LinkArea {
@@ -4944,7 +4946,7 @@ impl<'a> Lay<'a> {
                             out.push(ch);
                         }
                     }
-                    
+
                     if out.is_empty() {
                         0.0
                     } else {

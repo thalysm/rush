@@ -109,7 +109,10 @@ fn stepping_into_over_and_out() {
             steps.borrow_mut().next().unwrap(),
         )
     });
-    assert_eq!(log, ["Breakpoint 8", "Step 9", "Step 3", "Step 4", "Step 7"]);
+    assert_eq!(
+        log,
+        ["Breakpoint 8", "Step 9", "Step 3", "Step 4", "Step 7"]
+    );
     assert_eq!(out, "6");
 }
 

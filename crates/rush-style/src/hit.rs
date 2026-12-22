@@ -50,7 +50,8 @@ fn stacking(s: &ComputedStyle) -> (bool, bool, i32) {
         || s.will_animate
         || s.mask.as_ref().is_some_and(|m| m.is_active())
         || s.ext.as_ref().is_some_and(|e| e.clip_path.is_some());
-    let context = z.is_some() || effects || matches!(s.position, Position::Fixed | Position::Sticky);
+    let context =
+        z.is_some() || effects || matches!(s.position, Position::Fixed | Position::Sticky);
     (positioned || effects, context, z.unwrap_or(0))
 }
 
@@ -78,7 +79,9 @@ fn clipped_out(
     while let Some(p) = cur {
         cur = doc.parent(p);
         // O `overflow` da raiz e do `body` vale para a janela.
-        let root_like = cur.map_or(true, |g| g == NodeId::ROOT || doc.parent(g) == Some(NodeId::ROOT));
+        let root_like = cur.map_or(true, |g| {
+            g == NodeId::ROOT || doc.parent(g) == Some(NodeId::ROOT)
+        });
         let Some(s) = styles.get(p) else { continue };
         let holds = match pos {
             Position::Fixed => s.contains_fixed(),
@@ -174,7 +177,11 @@ fn steps(doc: &Document, styles: Option<&Styles>, n: NodeId) -> Vec<Step> {
     out
 }
 
-fn compare(a: &(NodeId, Vec<Step>), b: &(NodeId, Vec<Step>), order: &HashMap<NodeId, u32>) -> Ordering {
+fn compare(
+    a: &(NodeId, Vec<Step>),
+    b: &(NodeId, Vec<Step>),
+    order: &HashMap<NodeId, u32>,
+) -> Ordering {
     let seq = |n: NodeId| order.get(&n).copied().unwrap_or(u32::MAX);
     let mut i = 0;
     loop {
@@ -210,7 +217,13 @@ mod tests {
     use crate::{compute_styles, StyleContext};
 
     /// Monta o documento com uma caixa por id (as outras cobrem tudo).
-    fn hit(html: &str, boxes: &[(&str, [f32; 4], bool)], x: f32, y: f32, scroll: f32) -> Vec<String> {
+    fn hit(
+        html: &str,
+        boxes: &[(&str, [f32; 4], bool)],
+        x: f32,
+        y: f32,
+        scroll: f32,
+    ) -> Vec<String> {
         let doc = rush_html::parse(html);
         let css: String = doc
             .descendants(NodeId::ROOT)
@@ -257,7 +270,12 @@ mod tests {
     fn shallow_overlay_beats_deep_content() {
         let html = "<style>#o{position:absolute}</style>\
             <div id=a><div id=b><p id=c>texto</p></div></div><div id=o></div>";
-        let b = [("a", FULL, false), ("b", FULL, false), ("c", FULL, false), ("o", FULL, false)];
+        let b = [
+            ("a", FULL, false),
+            ("b", FULL, false),
+            ("c", FULL, false),
+            ("o", FULL, false),
+        ];
         assert_eq!(hit(html, &b, 5.0, 5.0, 0.0), ["o", "c", "b", "a"]);
     }
 
@@ -266,7 +284,12 @@ mod tests {
         // `d` tem z enorme, mas preso num contexto de z 1; `e` tem z 2.
         let html = "<style>div{position:absolute}#c{z-index:1}#d{z-index:999}#e{z-index:2}\
             #n{z-index:-1}</style><div id=e></div><div id=c><div id=d></div></div><div id=n></div>";
-        let b = [("c", FULL, false), ("d", FULL, false), ("e", FULL, false), ("n", FULL, false)];
+        let b = [
+            ("c", FULL, false),
+            ("d", FULL, false),
+            ("e", FULL, false),
+            ("n", FULL, false),
+        ];
         assert_eq!(hit(html, &b, 5.0, 5.0, 0.0), ["e", "d", "c", "n"]);
         // Sem contexto (z auto), o filho escapa para o de fora.
         let html = html.replace("#c{z-index:1}", "");
@@ -303,7 +326,10 @@ mod tests {
     #[test]
     fn fixed_uses_window_coordinates() {
         let html = "<style>#f{position:fixed}</style><div id=f></div><div id=a></div>";
-        let b = [("a", [0.0, 0.0, 100.0, 5000.0], false), ("f", [0.0, 0.0, 100.0, 20.0], true)];
+        let b = [
+            ("a", [0.0, 0.0, 100.0, 5000.0], false),
+            ("f", [0.0, 0.0, 100.0, 20.0], true),
+        ];
         assert_eq!(hit(html, &b, 5.0, 5.0, 1000.0), ["f", "a"]);
         assert_eq!(hit(html, &b, 5.0, 50.0, 1000.0), ["a"]);
     }
