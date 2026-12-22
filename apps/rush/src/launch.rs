@@ -61,6 +61,27 @@ impl Launch {
         l
     }
 
+    /// A primeira opção que ninguém conhece: melhor avisar do que abrir o
+    /// perfil da pessoa por causa de um erro de digitação.
+    pub fn unknown_flag(args: &[String]) -> Option<&str> {
+        const KNOWN: [&str; 6] = [
+            "--private",
+            "--new-window",
+            "--js",
+            "--isolated",
+            "--single-process",
+            "--open-url",
+        ];
+        if args.first().map(String::as_str) == Some("--open-url") {
+            return None;
+        }
+        args.iter()
+            .map(String::as_str)
+            .find(|a| {
+                matches!(*a, "-h" | "-?" | "-V") || a.starts_with("--") && !KNOWN.contains(a)
+            })
+    }
+
     fn to_json(&self) -> String {
         Json::obj()
             .with("v", 1.0)
@@ -285,6 +306,19 @@ mod tests {
 
     fn args(v: &[&str]) -> Launch {
         Launch::from_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn unknown_flags_are_caught() {
+        let f = |v: &[&str]| {
+            let v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+            Launch::unknown_flag(&v).map(String::from)
+        };
+        assert_eq!(f(&["--help"]).as_deref(), Some("--help"));
+        assert_eq!(f(&["--private", "--novo", "x"]).as_deref(), Some("--novo"));
+        assert_eq!(f(&["--private", "--new-window", "a.test", "-busca"]), None);
+        // O que o Windows passa é endereço, mesmo que pareça opção.
+        assert_eq!(f(&["--open-url", "--help"]), None);
     }
 
     #[test]
