@@ -375,6 +375,24 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     true
 }
 
+/// Elementos sob o ponto (`elementsFromPoint`), com os estilos do documento
+/// como ele está agora: os do último `getComputedStyle` podem ser de antes
+/// de o elemento entrar no documento.
+pub(crate) fn hits_now(s: &mut State, x: f32, y: f32) -> Vec<NodeId> {
+    crate::sheets::ensure(s);
+    let ctx = rush_style::StyleContext {
+        viewport_w: s.viewport.0,
+        viewport_h: s.viewport.1,
+        dark: s.dark,
+    };
+    if s.boxes.is_none() {
+        flush_sync_layout_for(s, None);
+    }
+    sync_styles(s, &ctx);
+    let styles = s.sync_styles.as_ref().map(|c| &c.styles);
+    crate::hit_tests_in(s, styles, &s.doc, x, y)
+}
+
 /// Como `rect_in`, mas força um layout síncrono leve quando o elemento está
 /// conectado ao documento e ainda não tem caixa atualizada (ex.: componente
 /// recém-inserido lendo `clientWidth`).

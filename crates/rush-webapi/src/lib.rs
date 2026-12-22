@@ -801,12 +801,26 @@ impl WebRuntime {
 
     /// Elemento mais profundo sob o ponto (coordenadas da janela).
     pub fn hit_test(&self, page: &Page, x: f32, y: f32) -> Option<NodeId> {
-        hit_test_in(self.st(), &page.doc, x, y)
+        let s = self.st();
+        let aimed = s.pointer_target.filter(|&n| {
+            n.index() < page.doc.len() && page.doc.element(n).is_some() && page.doc.is_connected(n)
+        });
+        // Fora de qualquer caixa (abaixo do `<body>`), o alvo é a raiz.
+        aimed
+            .or_else(|| self.hit_tests(page, x, y).into_iter().next())
+            .or_else(|| page.doc.document_element())
+    }
+
+    /// O embutidor diz qual elemento está pintado sob o ponteiro (ele tem os
+    /// estilos e o layout que estão na tela); vale até a próxima chamada.
+    pub fn aim(&mut self, target: Option<NodeId>) {
+        self.st_mut().pointer_target = target;
     }
 
     /// Todos os elementos sob o ponto (coordenadas da janela), do mais alto ao mais baixo.
     pub fn hit_tests(&self, page: &Page, x: f32, y: f32) -> Vec<NodeId> {
-        hit_tests_in(self.st(), &page.doc, x, y)
+        let s = self.st();
+        hit_tests_in(s, s.computed.as_ref().map(|(_, st)| st), &page.doc, x, y)
     }
 
     /// Movimento do ponteiro: `pointermove`/`mousemove` e, se o elemento sob
@@ -2111,13 +2125,15 @@ fn leave_chain(from: NodeId, to: NodeId) -> Vec<NodeId> {
     })
 }
 
-pub(crate) fn hit_test_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -> Option<NodeId> {
-    hit_tests_in(s, doc, x, y).into_iter().next()
-}
-
 /// Elementos sob o ponto, do que está por cima ao de baixo, na ordem de
 /// pintura (`rush_style::hit`).
-pub(crate) fn hit_tests_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -> Vec<NodeId> {
+pub(crate) fn hit_tests_in(
+    s: &State,
+    styles: Option<&rush_style::Styles>,
+    doc: &rush_dom::Document,
+    x: f32,
+    y: f32,
+) -> Vec<NodeId> {
     let Some((_, boxes)) = s.boxes.as_ref() else {
         return Vec::new();
     };
@@ -2127,7 +2143,7 @@ pub(crate) fn hit_tests_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) 
     };
     rush_style::hit::hits_at(
         doc,
-        s.computed.as_ref().map(|(_, st)| st),
+        styles,
         &mut boxes.iter().map(|(&n, b)| (n, to_hit(b))),
         &|n| boxes.get(&n).map(to_hit),
         (x, y),

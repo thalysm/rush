@@ -2226,7 +2226,7 @@ impl Renderer {
             if up.full {
                 p.layout_ms = t0.elapsed().as_millis() as u32;
                 if let Some(js) = p.js.as_mut() {
-                    p.dom_dirty |= js.sync_boxes(&p.page, live);
+                    js.sync_boxes(&p.page, live);
                 }
             }
             self.absorb(up);
@@ -2246,7 +2246,7 @@ impl Renderer {
         if let Some(up) = live.states_changed(&p.page, nodes, &self.fonts, now) {
             if up.full {
                 if let Some(js) = p.js.as_mut() {
-                    p.dom_dirty |= js.sync_boxes(&p.page, live);
+                    js.sync_boxes(&p.page, live);
                 }
             }
             self.absorb(up);
@@ -2511,6 +2511,17 @@ impl Renderer {
         }
     }
 
+    /// Diz ao JS quem está pintado sob o ponteiro.
+    fn aim(&mut self, x: f32, y: f32) {
+        let Some(p) = self.page.as_mut().filter(|p| p.js.is_some()) else {
+            return;
+        };
+        let target = devtools::element_at(p, x, y);
+        if let Some(js) = p.js.as_mut() {
+            js.aim(target);
+        }
+    }
+
     fn mouse_move(&mut self, x: f32, y: f32) {
         let mut updated_sel = false;
         if let Some(p) = self.page.as_mut() {
@@ -2536,6 +2547,7 @@ impl Renderer {
             self.full = true;
         }
         self.hover(Some((x, y)));
+        self.aim(x, y);
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
                 js.mouse_move(&mut p.page, x, y);
@@ -2557,6 +2569,7 @@ impl Renderer {
         if button == Button::Left {
             self.press(Some((x, y)));
         }
+        self.aim(x, y);
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
                 self.fonts.set_scope(Some(p.font_owner));
@@ -2630,6 +2643,7 @@ impl Renderer {
             Button::Middle => rush_webapi::Button::Middle,
             Button::Right => rush_webapi::Button::Right,
         };
+        self.aim(x, y);
         let mut was_dragged = false;
         if button == Button::Left {
             self.press(None);
@@ -2945,7 +2959,7 @@ impl Renderer {
             self.next_gen = g;
             if let Some(l) = &p.live {
                 if let Some(js) = p.js.as_mut() {
-                    p.dom_dirty |= js.sync_boxes(&p.page, l);
+                    js.sync_boxes(&p.page, l);
                 }
                 p.scroll.clamp((l.tree.height - vh).max(0.0));
                 p.scroll_y = p.scroll.pos();
@@ -2991,7 +3005,7 @@ impl Renderer {
             p.scroll.clamp((live.tree.height - vh).max(0.0));
             p.scroll_y = p.scroll.pos();
             if let Some(js) = p.js.as_mut() {
-                p.dom_dirty |= js.sync_boxes(&p.page, live);
+                js.sync_boxes(&p.page, live);
             }
         } else if !p.dom_dirty && !live.needs_layout() {
             // Mudanças do JS só remendadas: o layout (e as caixas) seguem.

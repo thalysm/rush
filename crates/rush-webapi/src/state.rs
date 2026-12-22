@@ -637,6 +637,8 @@ pub(crate) struct State {
     pub selection_cleared: bool,
     /// Controle `<input type="range">` sendo arrastado.
     pub active_range: Option<NodeId>,
+    /// Elemento pintado sob o ponteiro, dito pelo embutidor (`aim`).
+    pub pointer_target: Option<NodeId>,
     /// Controle `<audio>`/`<video>` sendo arrastado na barra de progresso.
     pub active_media_scrub: Option<NodeId>,
     /// Estado de cada `<audio>`/`<video>` por `NodeId`.
@@ -811,6 +813,7 @@ impl State {
             selection_text: String::new(),
             selection_cleared: false,
             active_range: None,
+            pointer_target: None,
             active_media_scrub: None,
             media: HashMap::new(),
             media_cmds: Vec::new(),

@@ -344,6 +344,12 @@ pub struct PageJs {
     title: String,
     scroll_y: f32,
     last_layout: Option<Instant>,
+    /// Um layout feito fora do `pump` deu por pintadas mudanças do documento
+    /// que o motor ainda não viu (feitas por um ouvinte nesta mesma volta do
+    /// laço): o próximo `pump` avisa.
+    unseen: bool,
+    /// O alvo do ponteiro veio de quem embute ([`PageJs::aim`]).
+    aimed: bool,
     layout_cost: Duration,
     /// `RUSH_PROFILE_RENDERER`: pumps lentos no stderr.
     profile: bool,
@@ -379,6 +385,8 @@ impl PageJs {
             title: page.title.clone(),
             scroll_y: 0.0,
             last_layout: None,
+            unseen: false,
+            aimed: false,
             layout_cost: Duration::ZERO,
             profile: std::env::var_os("RUSH_PROFILE_RENDERER").is_some(),
         }
@@ -495,7 +503,7 @@ impl PageJs {
             self.scroll_y = y;
             out.scroll_y = Some(y);
         }
-        if web.is_dirty(page) {
+        if web.is_dirty(page) || std::mem::take(&mut self.unseen) {
             out.dirty = true;
             // Geometria para os scripts (e observadores de interseção), no
             // máximo a cada max(100 ms, 4 × o custo do último layout)
@@ -630,10 +638,7 @@ impl PageJs {
         viewport: (f32, f32),
         m: &dyn TextMeasurer,
     ) -> bool {
-        if !self.web.boxes_current(page) {
-            let _ = self.web.layout(page, viewport.0, viewport.1, m);
-            self.last_layout = Some(Instant::now());
-        }
+        self.boxes_for_click(page, viewport, m);
         self.web.mouse_down(page, x, y, button, mods)
     }
 
@@ -648,10 +653,7 @@ impl PageJs {
         viewport: (f32, f32),
         m: &dyn TextMeasurer,
     ) -> bool {
-        if !self.web.boxes_current(page) {
-            let _ = self.web.layout(page, viewport.0, viewport.1, m);
-            self.last_layout = Some(Instant::now());
-        }
+        self.boxes_for_click(page, viewport, m);
         self.web.mouse_up(page, x, y, button, mods)
     }
 
@@ -698,6 +700,21 @@ impl PageJs {
         self.web.set_selection_text(text);
     }
 
+    /// Elemento pintado sob o ponteiro (alvo do próximo evento de mouse).
+    pub fn aim(&mut self, target: Option<rush_dom::NodeId>) {
+        self.aimed = target.is_some();
+        self.web.aim(target);
+    }
+
+    /// Caixas em dia para achar o alvo do clique, se quem embute não o disse.
+    fn boxes_for_click(&mut self, page: &mut Page, viewport: (f32, f32), m: &dyn TextMeasurer) {
+        if !self.aimed && !self.web.boxes_current(page) {
+            self.unseen |= self.web.is_dirty(page);
+            let _ = self.web.layout(page, viewport.0, viewport.1, m);
+            self.last_layout = Some(Instant::now());
+        }
+    }
+
     pub fn take_selection_cleared(&mut self) -> bool {
         self.web.take_selection_cleared()
     }
@@ -709,12 +726,8 @@ impl PageJs {
     }
 
     /// Compartilha as caixas de `Live` com o runtime JS para evitar layouts duplicados.
-    /// Devolve se o documento tinha mudanças que o motor ainda não viu
-    /// (feitas por um ouvinte de evento nesta mesma volta do laço): as
-    /// caixas novas o dariam por pintado, então quem chama guarda o aviso.
-    #[must_use]
-    pub fn sync_boxes(&mut self, page: &Page, live: &Live) -> bool {
-        let unseen = self.web.is_dirty(page);
+    pub fn sync_boxes(&mut self, page: &Page, live: &Live) {
+        self.unseen |= self.web.is_dirty(page);
         let boxes = live
             .anchors()
             .iter()
@@ -732,7 +745,6 @@ impl PageJs {
             })
             .collect();
         self.web.set_boxes(page, live.tree.height, boxes);
-        unseen
     }
 
     /// Roda o coletor do JS e limpa fontes de scripts em cache (chamado ao

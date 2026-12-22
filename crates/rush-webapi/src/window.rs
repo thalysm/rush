@@ -1007,10 +1007,7 @@ fn hit(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let y = num_arg(rt, args, 1)? as f32;
     let id = with(|s| {
         s.geometry_used = true;
-        if s.computed.is_none() {
-            crate::computed::ensure_styles(s);
-        }
-        crate::hit_test_in(s, &s.doc, x, y)
+        crate::geom::hits_now(s, x, y).into_iter().next()
     });
     Ok(crate::wrap::wrap_opt(rt, id))
 }
@@ -1020,10 +1017,7 @@ fn hits(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let y = num_arg(rt, args, 1)? as f32;
     let ids = with(|s| {
         s.geometry_used = true;
-        if s.computed.is_none() {
-            crate::computed::ensure_styles(s);
-        }
-        crate::hit_tests_in(s, &s.doc, x, y)
+        crate::geom::hits_now(s, x, y)
     });
     let vals: Vec<Value> = ids
         .into_iter()
