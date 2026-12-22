@@ -503,20 +503,55 @@ fn queue_img_load(s: &mut State, id: NodeId) {
     let has_src = s.doc.element(id).is_some_and(|e| {
         e.attr("src").is_some_and(|v| !v.is_empty()) || e.attr("srcset").is_some()
     });
+    let kind = if hold_img_blob(s, id) {
+        "load"
+    } else {
+        "error"
+    };
     // Já há um `load` pendente (ex.: `src` posto antes de inserir): um só.
     if has_src && !img_load_pending(s, id) {
         s.tasks.push_back(Task::Event {
             target: Target::Node(id),
-            kind: "load",
+            kind,
             bubbles: false,
         });
     }
 }
 
+/// O `<img>` aponta para uma `blob:`: segura os bytes enquanto ela for o
+/// `src` dele. `false`: a URL já foi revogada ou o blob está vazio.
+fn hold_img_blob(s: &mut State, id: NodeId) -> bool {
+    let url = s
+        .doc
+        .element(id)
+        .and_then(|e| e.attr("src"))
+        .map(str::trim)
+        .filter(|u| u.starts_with("blob:"))
+        .map(|u| u.split('#').next().unwrap_or(u).to_string());
+    let Some(url) = url else {
+        s.img_blobs.remove(&id);
+        return true;
+    };
+    if s.img_blobs.get(&id).is_some_and(|h| h.url() == url) {
+        return true;
+    }
+    let full = rush_engine::blob::get(&url).is_some_and(|b| !b.bytes.is_empty());
+    match rush_engine::blob::hold(&url).filter(|_| full) {
+        Some(h) => {
+            s.img_blobs.insert(id, h);
+            true
+        }
+        None => {
+            s.img_blobs.remove(&id);
+            false
+        }
+    }
+}
+
 fn img_load_pending(s: &State, id: NodeId) -> bool {
-    s.tasks
-        .iter()
-        .any(|t| matches!(t, Task::Event { target: Target::Node(n), kind: "load", .. } if *n == id))
+    s.tasks.iter().any(|t| {
+        matches!(t, Task::Event { target: Target::Node(n), kind: "load" | "error", .. } if *n == id)
+    })
 }
 
 /// Define um atributo registrando a mutação e os efeitos colaterais.
@@ -642,6 +677,11 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
         ("audio" | "video", "src") => with(|s| media_load(s, id)),
         ("script", "src") => crate::scripts::on_connected(rt, id),
         ("iframe", _) => with(|s| crate::frames::attr(s, id, name)),
+        ("details", "open") => {
+            let open = with(|s| s.doc.element(id).is_some_and(|e| e.attr("open").is_some()));
+            let el = wrap(rt, id);
+            call_hook(rt, "detailsToggle", &[el, Value::Bool(open)]);
+        }
         _ => {}
     }
 }
@@ -1535,7 +1575,7 @@ fn set_attribute_ns(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         return Err(dom_err(
             rt,
             "NamespaceError",
-            &format!("Failed to execute 'setAttributeNS' on 'Element': '' is an invalid namespace for attributes."),
+            "Failed to execute 'setAttributeNS' on 'Element': '' is an invalid namespace for attributes.",
         ));
     }
     // O prefixo faz parte do nome guardado (`xlink:href`), como no parser.
@@ -2617,19 +2657,44 @@ fn set_cookie(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-// -------------------------------------------------------- classList
+// ----------------------------------------------------- listas de tokens
 
-fn class_list_of(rt: &mut Runtime, this: Value) -> Result<NodeId, Value> {
+/// Atributos com `DOMTokenList`, com os tokens que `supports()` aceita. O
+/// índice fica na metade alta do identificador do objeto.
+const TOKEN_ATTRS: [(&str, Option<&str>); 7] = [
+    ("class", None),
+    (
+        "rel",
+        Some("modulepreload preload prefetch preconnect dns-prefetch stylesheet icon manifest alternate canonical"),
+    ),
+    ("rel", Some("noopener noreferrer opener")),
+    ("sizes", None),
+    ("for", None),
+    (
+        "sandbox",
+        Some("allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-same-origin allow-scripts allow-top-navigation allow-top-navigation-by-user-activation"),
+    ),
+    ("part", None),
+];
+
+/// Lista de tokens: o nó e a posição em [`TOKEN_ATTRS`].
+type Tokens = (NodeId, usize);
+
+fn tokens_id(id: u64) -> Tokens {
+    (NodeId(id as u32), (id >> 32) as usize % TOKEN_ATTRS.len())
+}
+
+fn class_list_of(rt: &mut Runtime, this: Value) -> Result<Tokens, Value> {
     match rt.host_data(this) {
-        Some((TAG_CLASSLIST, id)) => Ok(NodeId(id as u32)),
+        Some((TAG_CLASSLIST, id)) => Ok(tokens_id(id)),
         _ => Err(rt.type_error("Illegal invocation")),
     }
 }
 
-fn classes(s: &State, id: NodeId) -> Vec<String> {
+fn classes(s: &State, (id, k): Tokens) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
-    if let Some(e) = s.doc.element(id) {
-        for c in e.classes() {
+    if let Some(text) = s.doc.element(id).and_then(|e| e.attr(TOKEN_ATTRS[k].0)) {
+        for c in text.split_ascii_whitespace() {
             if !v.iter().any(|x| x == c) {
                 v.push(c.to_string());
             }
@@ -2638,25 +2703,66 @@ fn classes(s: &State, id: NodeId) -> Vec<String> {
     v
 }
 
-fn write_classes(rt: &mut Runtime, id: NodeId, v: &[String]) {
-    let had = with(|s| s.doc.element(id).is_some_and(|e| e.attr("class").is_some()));
+fn write_classes(rt: &mut Runtime, (id, k): Tokens, v: &[String]) {
+    let name = TOKEN_ATTRS[k].0;
+    let had = with(|s| s.doc.element(id).is_some_and(|e| e.attr(name).is_some()));
     if v.is_empty() && !had {
         return;
     }
-    set_attr(rt, id, "class", &v.join(" "));
+    set_attr(rt, id, name, &v.join(" "));
 }
 
 fn get_class_list(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    if let Some(v) = with(|s| s.classlist_objs.get(&id).map(|r| rt.rooted(*r))) {
-        return Ok(v);
-    }
-    let proto = with(|s| s.token_list_proto.map(|r| rt.rooted(r)));
-    let o = rt.new_host_object(TAG_CLASSLIST, id.0 as u64, proto);
-    let r = rt.root(o);
-    with(|s| s.classlist_objs.insert(id, r));
-    Ok(o)
+    Ok(token_list(rt, id, 0))
 }
+
+fn token_list(rt: &mut Runtime, id: NodeId, k: usize) -> Value {
+    let kind = k as u8;
+    if let Some(v) = with(|s| {
+        let l = s.classlist_objs.get(&id)?;
+        l.iter()
+            .find(|(x, _)| *x == kind)
+            .map(|(_, r)| rt.rooted(*r))
+    }) {
+        return v;
+    }
+    let proto = with(|s| s.token_list_proto.map(|r| rt.rooted(r))).unwrap_or(Value::Null);
+    let target = rush_js::embed::new_object_with_proto(rt, proto);
+    let o = rt.new_exotic_object(TAG_CLASSLIST, (k as u64) << 32 | id.0 as u64, target);
+    let r = rt.root(o);
+    with(|s| s.classlist_objs.entry(id).or_default().push((kind, r)));
+    o
+}
+
+/// `N.tokenList(el, tipo)`: a lista de um atributo de [`TOKEN_ATTRS`].
+pub(crate) fn native_token_list(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    let k = num_arg(rt, args, 1)? as usize;
+    Ok(token_list(rt, id, k.min(TOKEN_ATTRS.len() - 1)))
+}
+
+fn cl_supports(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let (_, k) = class_list_of(rt, this)?;
+    let t = str_arg(rt, args, 0)?.to_ascii_lowercase();
+    match TOKEN_ATTRS[k].1 {
+        Some(ok) => Ok(Value::Bool(ok.split(' ').any(|x| x == t))),
+        None => Err(rt.type_error(
+            "Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.",
+        )),
+    }
+}
+
+/// Posições da lista (`classList[0]`).
+pub(crate) const TOKEN_OPS: rush_js::embed::ExoticOps = rush_js::embed::ExoticOps {
+    len: |_, id| with(|s| classes(s, tokens_id(id)).len() as u32),
+    index: |rt, id, i| {
+        let t = with(|s| classes(s, tokens_id(id)).into_iter().nth(i as usize))?;
+        Some(rt.new_string(&t))
+    },
+    named: None,
+    names: None,
+};
 
 fn tokens_from_args(rt: &mut Runtime, args: &[Value]) -> Result<Vec<String>, Value> {
     let mut v = Vec::new();
@@ -2734,7 +2840,11 @@ fn cl_contains(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = class_list_of(rt, this)?;
     let t = str_arg(rt, args, 0)?;
     Ok(Value::Bool(with(|s| {
-        s.doc.element(id).is_some_and(|e| e.has_class(&t))
+        let text = s
+            .doc
+            .element(id.0)
+            .and_then(|e| e.attr(TOKEN_ATTRS[id.1].0));
+        text.is_some_and(|v| v.split_ascii_whitespace().any(|c| c == t))
     })))
 }
 
@@ -2775,8 +2885,8 @@ fn cl_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = class_list_of(rt, this)?;
     let v = with(|s| {
         s.doc
-            .element(id)
-            .and_then(|e| e.attr("class"))
+            .element(id.0)
+            .and_then(|e| e.attr(TOKEN_ATTRS[id.1].0))
             .unwrap_or("")
             .to_string()
     });
@@ -2786,7 +2896,7 @@ fn cl_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 fn cl_set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = class_list_of(rt, this)?;
     let v = str_arg(rt, args, 0)?;
-    set_attr(rt, id, "class", &v);
+    set_attr(rt, id.0, TOKEN_ATTRS[id.1].0, &v);
     nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
@@ -2959,378 +3069,8 @@ fn style_parent_rule(_: &mut Runtime, _: Value, _: &[Value]) -> R {
 
 // -------------------------------------------- atributos refletidos
 
-#[derive(Clone, Copy)]
-enum Kind {
-    /// Texto (ausente = padrão).
-    Str(&'static str),
-    /// URL resolvida contra o documento.
-    Url,
-    /// Booleano (presença).
-    Bool,
-    /// Inteiro (ausente/inválido = padrão).
-    Long(i32),
-}
-
-/// (interface, propriedade, atributo, tipo).
-const REFLECT: &[(&str, &str, &str, Kind)] = &[
-    ("HTMLElement", "title", "title", Kind::Str("")),
-    ("HTMLElement", "lang", "lang", Kind::Str("")),
-    ("HTMLElement", "dir", "dir", Kind::Str("")),
-    ("HTMLElement", "hidden", "hidden", Kind::Bool),
-    ("HTMLElement", "accessKey", "accesskey", Kind::Str("")),
-    ("HTMLElement", "nonce", "nonce", Kind::Str("")),
-    ("HTMLElement", "autofocus", "autofocus", Kind::Bool),
-    ("HTMLElement", "inert", "inert", Kind::Bool),
-    ("HTMLElement", "inputMode", "inputmode", Kind::Str("")),
-    ("HTMLElement", "enterKeyHint", "enterkeyhint", Kind::Str("")),
-    ("HTMLElement", "popover", "popover", Kind::Str("")),
-    ("HTMLElement", "translate", "translate", Kind::Str("")),
-    ("HTMLElement", "draggable", "draggable", Kind::Bool),
-    (
-        "HTMLElement",
-        "contentEditable",
-        "contenteditable",
-        Kind::Str("inherit"),
-    ),
-    ("Element", "slot", "slot", Kind::Str("")),
-    ("Element", "role", "role", Kind::Str("")),
-    ("HTMLAnchorElement", "href", "href", Kind::Url),
-    ("HTMLAnchorElement", "target", "target", Kind::Str("")),
-    ("HTMLAnchorElement", "download", "download", Kind::Str("")),
-    ("HTMLAnchorElement", "rel", "rel", Kind::Str("")),
-    ("HTMLAnchorElement", "hreflang", "hreflang", Kind::Str("")),
-    ("HTMLAnchorElement", "type", "type", Kind::Str("")),
-    (
-        "HTMLAnchorElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    ("HTMLAreaElement", "href", "href", Kind::Url),
-    ("HTMLAreaElement", "alt", "alt", Kind::Str("")),
-    ("HTMLAreaElement", "target", "target", Kind::Str("")),
-    ("HTMLImageElement", "src", "src", Kind::Url),
-    ("HTMLImageElement", "alt", "alt", Kind::Str("")),
-    ("HTMLImageElement", "srcset", "srcset", Kind::Str("")),
-    ("HTMLImageElement", "sizes", "sizes", Kind::Str("")),
-    (
-        "HTMLImageElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLImageElement", "useMap", "usemap", Kind::Str("")),
-    ("HTMLImageElement", "isMap", "ismap", Kind::Bool),
-    // Atributos obsoletos que o HTML ainda define (§ obsolete features).
-    ("HTMLImageElement", "name", "name", Kind::Str("")),
-    ("HTMLImageElement", "lowsrc", "lowsrc", Kind::Url),
-    ("HTMLImageElement", "align", "align", Kind::Str("")),
-    ("HTMLImageElement", "hspace", "hspace", Kind::Long(0)),
-    ("HTMLImageElement", "vspace", "vspace", Kind::Long(0)),
-    ("HTMLImageElement", "longDesc", "longdesc", Kind::Url),
-    ("HTMLImageElement", "border", "border", Kind::Str("")),
-    ("HTMLImageElement", "loading", "loading", Kind::Str("auto")),
-    (
-        "HTMLImageElement",
-        "decoding",
-        "decoding",
-        Kind::Str("auto"),
-    ),
-    (
-        "HTMLImageElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    (
-        "HTMLImageElement",
-        "fetchPriority",
-        "fetchpriority",
-        Kind::Str("auto"),
-    ),
-    ("HTMLInputElement", "accept", "accept", Kind::Str("")),
-    ("HTMLInputElement", "alt", "alt", Kind::Str("")),
-    (
-        "HTMLInputElement",
-        "autocomplete",
-        "autocomplete",
-        Kind::Str(""),
-    ),
-    ("HTMLInputElement", "defaultChecked", "checked", Kind::Bool),
-    ("HTMLInputElement", "defaultValue", "value", Kind::Str("")),
-    ("HTMLInputElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLInputElement", "max", "max", Kind::Str("")),
-    ("HTMLInputElement", "maxLength", "maxlength", Kind::Long(-1)),
-    ("HTMLInputElement", "min", "min", Kind::Str("")),
-    ("HTMLInputElement", "minLength", "minlength", Kind::Long(-1)),
-    ("HTMLInputElement", "multiple", "multiple", Kind::Bool),
-    ("HTMLInputElement", "name", "name", Kind::Str("")),
-    ("HTMLInputElement", "pattern", "pattern", Kind::Str("")),
-    (
-        "HTMLInputElement",
-        "placeholder",
-        "placeholder",
-        Kind::Str(""),
-    ),
-    ("HTMLInputElement", "readOnly", "readonly", Kind::Bool),
-    ("HTMLInputElement", "required", "required", Kind::Bool),
-    ("HTMLInputElement", "size", "size", Kind::Long(20)),
-    ("HTMLInputElement", "src", "src", Kind::Url),
-    ("HTMLInputElement", "step", "step", Kind::Str("")),
-    ("HTMLInputElement", "formAction", "formaction", Kind::Url),
-    ("HTMLButtonElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLButtonElement", "name", "name", Kind::Str("")),
-    ("HTMLButtonElement", "value", "value", Kind::Str("")),
-    ("HTMLButtonElement", "formAction", "formaction", Kind::Url),
-    ("HTMLTextAreaElement", "name", "name", Kind::Str("")),
-    (
-        "HTMLTextAreaElement",
-        "placeholder",
-        "placeholder",
-        Kind::Str(""),
-    ),
-    ("HTMLTextAreaElement", "rows", "rows", Kind::Long(2)),
-    ("HTMLTextAreaElement", "cols", "cols", Kind::Long(20)),
-    ("HTMLTextAreaElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLTextAreaElement", "readOnly", "readonly", Kind::Bool),
-    ("HTMLTextAreaElement", "required", "required", Kind::Bool),
-    (
-        "HTMLTextAreaElement",
-        "maxLength",
-        "maxlength",
-        Kind::Long(-1),
-    ),
-    (
-        "HTMLTextAreaElement",
-        "autocomplete",
-        "autocomplete",
-        Kind::Str(""),
-    ),
-    ("HTMLTextAreaElement", "wrap", "wrap", Kind::Str("")),
-    ("HTMLSelectElement", "name", "name", Kind::Str("")),
-    ("HTMLSlotElement", "name", "name", Kind::Str("")),
-    ("HTMLSelectElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLSelectElement", "multiple", "multiple", Kind::Bool),
-    ("HTMLSelectElement", "required", "required", Kind::Bool),
-    ("HTMLSelectElement", "size", "size", Kind::Long(0)),
-    ("HTMLOptionElement", "disabled", "disabled", Kind::Bool),
-    (
-        "HTMLOptionElement",
-        "defaultSelected",
-        "selected",
-        Kind::Bool,
-    ),
-    ("HTMLOptGroupElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLOptGroupElement", "label", "label", Kind::Str("")),
-    ("HTMLFormElement", "action", "action", Kind::Url),
-    ("HTMLFormElement", "method", "method", Kind::Str("get")),
-    (
-        "HTMLFormElement",
-        "enctype",
-        "enctype",
-        Kind::Str("application/x-www-form-urlencoded"),
-    ),
-    ("HTMLFormElement", "target", "target", Kind::Str("")),
-    ("HTMLFormElement", "name", "name", Kind::Str("")),
-    ("HTMLFormElement", "noValidate", "novalidate", Kind::Bool),
-    (
-        "HTMLFormElement",
-        "autocomplete",
-        "autocomplete",
-        Kind::Str("on"),
-    ),
-    ("HTMLLabelElement", "htmlFor", "for", Kind::Str("")),
-    ("HTMLOutputElement", "htmlFor", "for", Kind::Str("")),
-    ("HTMLLinkElement", "href", "href", Kind::Url),
-    ("HTMLLinkElement", "rel", "rel", Kind::Str("")),
-    ("HTMLLinkElement", "media", "media", Kind::Str("")),
-    ("HTMLLinkElement", "type", "type", Kind::Str("")),
-    ("HTMLLinkElement", "as", "as", Kind::Str("")),
-    (
-        "HTMLLinkElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLLinkElement", "integrity", "integrity", Kind::Str("")),
-    ("HTMLLinkElement", "hreflang", "hreflang", Kind::Str("")),
-    ("HTMLLinkElement", "disabled", "disabled", Kind::Bool),
-    (
-        "HTMLLinkElement",
-        "fetchPriority",
-        "fetchpriority",
-        Kind::Str("auto"),
-    ),
-    (
-        "HTMLLinkElement",
-        "imageSrcset",
-        "imagesrcset",
-        Kind::Str(""),
-    ),
-    ("HTMLLinkElement", "imageSizes", "imagesizes", Kind::Str("")),
-    ("HTMLScriptElement", "src", "src", Kind::Url),
-    ("HTMLScriptElement", "type", "type", Kind::Str("")),
-    ("HTMLScriptElement", "defer", "defer", Kind::Bool),
-    ("HTMLScriptElement", "noModule", "nomodule", Kind::Bool),
-    (
-        "HTMLScriptElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLScriptElement", "integrity", "integrity", Kind::Str("")),
-    ("HTMLScriptElement", "charset", "charset", Kind::Str("")),
-    (
-        "HTMLScriptElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    (
-        "HTMLScriptElement",
-        "fetchPriority",
-        "fetchpriority",
-        Kind::Str("auto"),
-    ),
-    ("HTMLStyleElement", "media", "media", Kind::Str("")),
-    ("HTMLStyleElement", "type", "type", Kind::Str("")),
-    ("HTMLMetaElement", "name", "name", Kind::Str("")),
-    ("HTMLMetaElement", "content", "content", Kind::Str("")),
-    ("HTMLMetaElement", "httpEquiv", "http-equiv", Kind::Str("")),
-    ("HTMLMetaElement", "charset", "charset", Kind::Str("")),
-    ("HTMLIFrameElement", "src", "src", Kind::Url),
-    ("HTMLIFrameElement", "name", "name", Kind::Str("")),
-    ("HTMLIFrameElement", "width", "width", Kind::Str("")),
-    ("HTMLIFrameElement", "height", "height", Kind::Str("")),
-    ("HTMLIFrameElement", "allow", "allow", Kind::Str("")),
-    (
-        "HTMLIFrameElement",
-        "allowFullscreen",
-        "allowfullscreen",
-        Kind::Bool,
-    ),
-    ("HTMLIFrameElement", "loading", "loading", Kind::Str("auto")),
-    ("HTMLIFrameElement", "srcdoc", "srcdoc", Kind::Str("")),
-    (
-        "HTMLIFrameElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    ("HTMLMediaElement", "src", "src", Kind::Url),
-    ("HTMLMediaElement", "autoplay", "autoplay", Kind::Bool),
-    ("HTMLMediaElement", "controls", "controls", Kind::Bool),
-    ("HTMLMediaElement", "loop", "loop", Kind::Bool),
-    ("HTMLMediaElement", "defaultMuted", "muted", Kind::Bool),
-    ("HTMLMediaElement", "preload", "preload", Kind::Str("auto")),
-    (
-        "HTMLMediaElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLVideoElement", "poster", "poster", Kind::Url),
-    ("HTMLVideoElement", "playsInline", "playsinline", Kind::Bool),
-    ("HTMLVideoElement", "width", "width", Kind::Long(0)),
-    ("HTMLVideoElement", "height", "height", Kind::Long(0)),
-    ("HTMLSourceElement", "src", "src", Kind::Url),
-    ("HTMLSourceElement", "srcset", "srcset", Kind::Str("")),
-    ("HTMLSourceElement", "sizes", "sizes", Kind::Str("")),
-    ("HTMLSourceElement", "media", "media", Kind::Str("")),
-    ("HTMLSourceElement", "type", "type", Kind::Str("")),
-    ("HTMLTableCellElement", "colSpan", "colspan", Kind::Long(1)),
-    ("HTMLTableCellElement", "rowSpan", "rowspan", Kind::Long(1)),
-    ("HTMLTableCellElement", "headers", "headers", Kind::Str("")),
-    ("HTMLTableCellElement", "scope", "scope", Kind::Str("")),
-    ("HTMLOListElement", "start", "start", Kind::Long(1)),
-    ("HTMLOListElement", "reversed", "reversed", Kind::Bool),
-    ("HTMLOListElement", "type", "type", Kind::Str("")),
-    ("HTMLLIElement", "value", "value", Kind::Long(0)),
-    ("HTMLDetailsElement", "open", "open", Kind::Bool),
-    ("HTMLDialogElement", "open", "open", Kind::Bool),
-    ("HTMLCanvasElement", "width", "width", Kind::Long(300)),
-    ("HTMLCanvasElement", "height", "height", Kind::Long(150)),
-    ("HTMLBaseElement", "href", "href", Kind::Url),
-    ("HTMLBaseElement", "target", "target", Kind::Str("")),
-    ("HTMLTimeElement", "dateTime", "datetime", Kind::Str("")),
-    ("HTMLDataElement", "value", "value", Kind::Str("")),
-    ("HTMLQuoteElement", "cite", "cite", Kind::Url),
-    ("HTMLModElement", "cite", "cite", Kind::Url),
-    ("HTMLEmbedElement", "src", "src", Kind::Url),
-    ("HTMLEmbedElement", "type", "type", Kind::Str("")),
-    ("HTMLObjectElement", "data", "data", Kind::Url),
-    ("HTMLObjectElement", "type", "type", Kind::Str("")),
-    ("HTMLTrackElement", "src", "src", Kind::Url),
-    ("HTMLTrackElement", "kind", "kind", Kind::Str("subtitles")),
-    ("HTMLTrackElement", "label", "label", Kind::Str("")),
-    ("HTMLProgressElement", "max", "max", Kind::Str("1")),
-    ("HTMLMeterElement", "min", "min", Kind::Str("0")),
-    ("HTMLMeterElement", "max", "max", Kind::Str("1")),
-    ("HTMLFieldSetElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLFieldSetElement", "name", "name", Kind::Str("")),
-];
-
-fn reflect_entry(rt: &Runtime) -> Option<(&'static str, Kind)> {
-    let i = rt.callee_data().as_number()?;
-    REFLECT.get(i as usize).map(|e| (e.2, e.3))
-}
-
-fn reflect_get(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let Some((attr, kind)) = reflect_entry(rt) else {
-        return Ok(Value::Undefined);
-    };
-    let (v, base) = with(|s| {
-        (
-            s.doc
-                .element(id)
-                .and_then(|e| e.attr(attr))
-                .map(str::to_string),
-            s.url.clone(),
-        )
-    });
-    Ok(match kind {
-        Kind::Bool => Value::Bool(v.is_some()),
-        Kind::Str(d) => js_str(rt, v.as_deref().unwrap_or(d)),
-        Kind::Long(d) => {
-            Value::Number(v.and_then(|x| x.trim().parse::<i32>().ok()).unwrap_or(d) as f64)
-        }
-        Kind::Url => match v {
-            Some(x) => {
-                let r = base.join(&x).map_or(x, |u| u.href());
-                js_str(rt, &r)
-            }
-            None => js_str(rt, ""),
-        },
-    })
-}
-
-fn reflect_set(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let Some((attr, kind)) = reflect_entry(rt) else {
-        return Ok(Value::Undefined);
-    };
-    match kind {
-        Kind::Bool => {
-            if rt_bool(rt, arg(args, 0)) {
-                set_attr(rt, id, attr, "");
-            } else {
-                remove_attr(rt, id, attr);
-            }
-        }
-        Kind::Long(_) => {
-            let n = num_arg(rt, args, 0)?;
-            let n = if n.is_finite() { n.trunc() as i64 } else { 0 };
-            set_attr(rt, id, attr, &n.to_string());
-        }
-        _ => {
-            let v = str_arg(rt, args, 0)?;
-            set_attr(rt, id, attr, &v);
-        }
-    }
-    nodes::flush_reactions(rt);
-    Ok(Value::Undefined)
-}
+#[path = "reflect.rs"]
+mod reflect;
 
 // ------------------------------------- propriedades especiais de forms
 
@@ -3620,7 +3360,7 @@ pub(crate) fn input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 pub(crate) fn form_submit_native(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = this_node(rt, arg(args, 0))?;
     let sub = node_of(rt, arg(args, 1));
-    submit_form(rt, id, sub, false);
+    submit_form(rt, id, sub);
     Ok(Value::Undefined)
 }
 
@@ -3841,15 +3581,7 @@ fn form_encode_component(s: &str) -> String {
     out
 }
 
-pub(crate) fn submit_form(
-    rt: &mut Runtime,
-    form_id: NodeId,
-    submitter: Option<NodeId>,
-    fire_event: bool,
-) {
-    if fire_event && !fire_cancelable(rt, Target::Node(form_id), "submit", true, true) {
-        return;
-    }
+fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
     let nav = with(|s| {
         let form_el = s.doc.element(form_id)?;
         let raw_action = submitter
@@ -4064,7 +3796,7 @@ pub(crate) fn submit_form(
 
 fn form_submit(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    submit_form(rt, id, None, false);
+    submit_form(rt, id, None);
     Ok(Value::Undefined)
 }
 
@@ -4389,10 +4121,6 @@ fn set_selection_end(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-fn ret_true(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(Value::Bool(true))
-}
-
 // --------------------------------------------------------- instalação
 
 type Getter = rush_js::NativeFn;
@@ -4592,17 +4320,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     acc(rt, html, "isContentEditable", get_is_content_editable, None);
 
     // Atributos refletidos.
-    for (i, (iface, prop, _, _)) in REFLECT.iter().enumerate() {
-        let p = by_name(iface);
-        E::define_accessor_data(
-            rt,
-            p,
-            prop,
-            reflect_get,
-            Some(reflect_set),
-            Value::Number(i as f64),
-        );
-    }
+    reflect::install(rt, by_name);
     for name in ["HTMLAnchorElement", "HTMLAreaElement"] {
         let p = by_name(name);
         for (part, f) in ANCHOR_PARTS {
@@ -5018,6 +4736,25 @@ pub(crate) fn media_toggle_mute_node(s: &mut State, id: NodeId) {
     s.doc.touch();
 }
 
+/// Intervalo entre os `timeupdate` de uma mídia tocando (o HTML pede entre
+/// 15 e 250 ms; o Chrome usa 250).
+const TIMEUPDATE_MS: f64 = 250.0;
+
+/// Quando o relógio da mídia sem motor externo precisa andar de novo: no
+/// próximo `timeupdate` ou no fim da reprodução.
+pub(crate) fn media_wake(st: &crate::state::MediaElementState, now: f64) -> f64 {
+    let Some(last) = st.last_tick_ms else {
+        return now;
+    };
+    let end = last + (st.duration - st.current_time) * 1000.0;
+    let next = st.last_timeupdate_ms + TIMEUPDATE_MS;
+    if end.is_finite() {
+        next.min(end).max(now)
+    } else {
+        next.max(now)
+    }
+}
+
 pub(crate) fn media_tick(s: &mut State) {
     let now = s.now();
     let playing_ids: Vec<NodeId> = s
@@ -5030,7 +4767,13 @@ pub(crate) fn media_tick(s: &mut State) {
         let is_loop = s.doc.element(id).is_some_and(|e| e.attr("loop").is_some());
         let mut events: Vec<&'static str> = Vec::new();
         if let Some(st) = s.media.get_mut(&id) {
-            let prev = st.last_tick_ms.unwrap_or(now);
+            let prev = match st.last_tick_ms {
+                Some(t) => t,
+                None => {
+                    st.last_timeupdate_ms = now;
+                    now
+                }
+            };
             let dt = ((now - prev) / 1000.0).max(0.0);
             st.last_tick_ms = Some(now);
             if dt > 0.0 {
@@ -5048,10 +4791,14 @@ pub(crate) fn media_tick(s: &mut State) {
                         events.push("pause");
                         events.push("ended");
                     }
-                } else {
+                } else if now - st.last_timeupdate_ms >= TIMEUPDATE_MS {
                     events.push("timeupdate");
                 }
             }
+            if events.is_empty() {
+                continue;
+            }
+            st.last_timeupdate_ms = now;
         }
         for kind in events {
             queue_media_event(s, id, kind);
@@ -5299,7 +5046,7 @@ pub(crate) fn install_style(rt: &mut Runtime, style_proto: Value, token_proto: V
     method(rt, token_proto, "contains", cl_contains, 1);
     method(rt, token_proto, "replace", cl_replace, 2);
     method(rt, token_proto, "item", cl_item, 1);
-    method(rt, token_proto, "supports", ret_true, 1);
+    method(rt, token_proto, "supports", cl_supports, 1);
     method(rt, token_proto, "__tokens", cl_tokens, 0);
     method(rt, token_proto, "toString", cl_value, 0);
     acc(rt, token_proto, "length", cl_length, None);

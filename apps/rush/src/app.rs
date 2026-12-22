@@ -3879,6 +3879,7 @@ mod tests {
                 child_no: 0,
                 videos: Vec::new(),
                 devtools: None,
+                frames: Default::default(),
             });
         }
         let t = tabs.get_mut(id).unwrap();

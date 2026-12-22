@@ -29,6 +29,7 @@ mod devtools;
 mod dom;
 mod embedder;
 mod eme;
+mod encoding;
 pub mod frames;
 mod geom;
 pub mod idna;
@@ -40,6 +41,7 @@ mod net;
 mod nodes;
 mod platform;
 mod ranges;
+mod resolved;
 mod scripts;
 mod sheets;
 mod state;
@@ -103,6 +105,8 @@ const CSSOM: &str = include_str!("cssom.js");
 const SVG: &str = include_str!("svg.js");
 /// Interfaces menores: listas de arquivos, formulários, desempenho...
 const IFACES: &str = include_str!("ifaces.js");
+/// Atributos com regra própria, popovers e botões de comando.
+const ATTRS: &str = include_str!("attrs.js");
 /// Clone estruturado, MessageChannel e Web Workers.
 const MESSAGES: &str = include_str!("messages.js");
 const FRAMES: &str = include_str!("frames.js");
@@ -115,6 +119,7 @@ fn prelude_source() -> &'static str {
                 + CSSOM.len()
                 + SVG.len()
                 + IFACES.len()
+                + ATTRS.len()
                 + MESSAGES.len()
                 + FRAMES.len()
                 + STREAMS.len()
@@ -137,6 +142,8 @@ fn prelude_source() -> &'static str {
                 out.push_str(IFACES);
             } else if line.trim_start().starts_with("// @dom:quadros@") {
                 out.push_str(FRAMES);
+            } else if line.trim_start().starts_with("// @dom:atributos@") {
+                out.push_str(ATTRS);
             } else if line.trim_start().starts_with("// @dom:mensagens@") {
                 out.push_str(MESSAGES);
             } else if line.trim_start().starts_with("// @dom:cssom@") {
@@ -662,12 +669,11 @@ impl WebRuntime {
             let frame = now.max(s.last_frame + s.frame_ms - 0.5);
             t = Some(t.map_or(frame, |x| x.min(frame)));
         }
-        if s.media
-            .values()
-            .any(|m| !m.paused && !m.has_external_engine)
-        {
-            let tick = now + 100.0;
-            t = Some(t.map_or(tick, |x| x.min(tick)));
+        for m in s.media.values() {
+            if !m.paused && !m.has_external_engine {
+                let tick = dom::media_wake(m, now);
+                t = Some(t.map_or(tick, |x| x.min(tick)));
+            }
         }
         t
     }
@@ -868,7 +874,7 @@ impl WebRuntime {
 
     /// O modo responsivo trocou a tela imitada ([`rush_css::set_device`]).
     pub fn device_changed(&mut self, page: &mut Page) {
-        self.st_mut().computed = None;
+        self.st_mut().sync_styles = None;
         self.inside(page, |rt| {
             dom::call_hook(rt, "deviceChanged", &[]);
             checkpoint(rt);
@@ -1000,7 +1006,7 @@ impl WebRuntime {
     /// Todos os elementos sob o ponto (coordenadas da janela), do mais alto ao mais baixo.
     pub fn hit_tests(&self, page: &Page, x: f32, y: f32) -> Vec<NodeId> {
         let s = self.st();
-        hit_tests_in(s, s.computed.as_ref().map(|(_, st)| st), &page.doc, x, y)
+        hit_tests_in(s, s.styles(), &page.doc, x, y)
     }
 
     /// Movimento do ponteiro: `pointermove`/`mousemove` e, se o elemento sob
@@ -1313,14 +1319,16 @@ impl WebRuntime {
             } else {
                 "auxclick"
             };
-            let ok = mouse_event(rt, "MouseEvent", target, kind, x, y, b, mods, true, true);
+            let ok = mouse_event(rt, "PointerEvent", target, kind, x, y, b, mods, true, true);
             if b == 0
                 && ok
                 && was_range.is_none()
                 && was_media_scrub.is_none()
                 && !handle_media_control_click(target, x, y)
             {
-                activate_target(rt, target);
+                if let Some(sel) = clicked_select(target) {
+                    cycle_select(rt, sel, 1);
+                }
             }
             if b == 0 {
                 let now = std::time::Instant::now();
@@ -2256,7 +2264,7 @@ fn mouse_event(
     bubbles: bool,
     cancelable: bool,
 ) -> bool {
-    if class == "PointerEvent" && with(|s| s.tapping) {
+    if kind.starts_with("pointer") && with(|s| s.tapping) {
         return true;
     }
     let t = wrap::wrap(rt, target);
@@ -2283,11 +2291,29 @@ fn mouse_event(
             },
         ),
     );
+    if class == "PointerEvent" {
+        let touch = with(|s| s.tapping);
+        let id = if touch { 2.0 } else { 1.0 };
+        let kind = rt.new_string(if touch { "touch" } else { "mouse" });
+        let _ = rt.set(init, "pointerId", Value::Number(id));
+        let _ = rt.set(init, "pointerType", kind);
+        let _ = rt.set(init, "isPrimary", Value::Bool(true));
+    }
     set_mods(rt, init, mods);
     let c = rt.new_string(class);
     let ty = rt.new_string(kind);
-    let r = dom::call_hook(rt, "input", &[c, t, ty, init]);
+    let r = if kind == "click" {
+        dom::call_hook(rt, "click", &[t, init, Value::Bool(true)])
+    } else {
+        dom::call_hook(rt, "input", &[c, t, ty, init])
+    };
     !matches!(r, Value::Bool(false))
+}
+
+/// Clique feito pelo teclado: o mesmo evento e a mesma ação do ponteiro.
+fn key_click(rt: &mut Runtime, id: NodeId) {
+    let t = wrap::wrap(rt, id);
+    dom::call_hook(rt, "click", &[t, Value::Null, Value::Bool(false)]);
 }
 
 /// Ancestrais de `from` (inclusive) que não contêm `to`.
@@ -2480,13 +2506,20 @@ fn collect_detached(rt: &mut Runtime) {
             let ids: Vec<NodeId> = s.doc.owned_nodes(root);
             for id in &ids {
                 unroot.extend(s.style_objs.remove(id));
-                unroot.extend(s.classlist_objs.remove(id));
+                unroot.extend(
+                    s.classlist_objs
+                        .remove(id)
+                        .into_iter()
+                        .flatten()
+                        .map(|(_, r)| r),
+                );
                 unroot.extend(s.dataset_objs.remove(id));
                 s.nodes.forget(*id);
                 s.cssom.forget(*id);
                 s.base_nodes.remove(id);
                 s.started_scripts.remove(id);
                 s.canvases.remove(id);
+                s.img_blobs.remove(id);
                 webgl::forget(s, *id);
             }
             freed += ids.len();
@@ -2726,143 +2759,14 @@ fn update_range_from_x(rt: &mut Runtime, id: NodeId, x: f32, fire_change: bool) 
     }
 }
 
-fn toggle_check_or_radio(rt: &mut Runtime, id: NodeId) {
-    let action = with(|s| {
-        let e = s.doc.element(id)?;
-        if !s.doc.is_tag(id, "input") || e.attr("disabled").is_some() {
-            return None;
-        }
-        let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
-        let checked = e.attr("checked").is_some();
-        match ty.as_str() {
-            "checkbox" => Some((false, !checked, Vec::new())),
-            "radio" => {
-                let name = e.attr("name").map(str::to_string);
-                let others = match name {
-                    Some(n) if !n.is_empty() => s
-                        .doc
-                        .descendants(NodeId::ROOT)
-                        .filter(|&d| {
-                            d != id
-                                && s.doc.is_tag(d, "input")
-                                && s.doc
-                                    .element(d)
-                                    .is_some_and(|el| el.attr("name") == Some(n.as_str()))
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                Some((true, true, others))
-            }
-            _ => None,
-        }
-    });
-    if let Some((is_radio, next, others)) = action {
-        if is_radio {
-            for o in others {
-                dom::remove_attr(rt, o, "checked");
-            }
-        }
-        if next {
-            dom::set_attr(rt, id, "checked", "");
-        } else {
-            dom::remove_attr(rt, id, "checked");
-        }
-        dom::fire(rt, Target::Node(id), "input", true);
-        dom::fire(rt, Target::Node(id), "change", true);
-    }
-}
-
-fn activate_target(rt: &mut Runtime, mut target: NodeId) {
-    // Verifica se o clique caiu em um <label> (ou dentro dele).
-    let label_target = with(|s| {
-        let mut cur = Some(target);
-        while let Some(c) = cur {
-            if s.doc.is_tag(c, "label") {
-                if let Some(for_id) = s.doc.element(c).and_then(|e| e.attr("for")) {
-                    if !for_id.is_empty() {
-                        return s
-                            .doc
-                            .descendants(NodeId::ROOT)
-                            .find(|&d| s.doc.element(d).and_then(|e| e.id()) == Some(for_id));
-                    }
-                }
-                return s.doc.descendants(c).find(|&d| {
-                    matches!(
-                        s.doc.tag(d),
-                        Some("input" | "textarea" | "select" | "button")
-                    )
-                });
-            }
-            cur = s.doc.parent(c);
-        }
-        None
-    });
-    if let Some(lt) = label_target {
-        if lt != target {
-            dom::set_focus_node(rt, Some(lt), false);
-            target = lt;
-        }
-    }
-
-    let kind = with(|s| {
-        let mut cur = Some(target);
-        while let Some(c) = cur {
-            if let Some(e) = s.doc.element(c) {
-                match &*e.tag {
-                    "input" => {
-                        let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
-                        return Some((c, ty));
-                    }
-                    "button" => {
-                        let ty = e.attr("type").unwrap_or("submit").to_ascii_lowercase();
-                        return Some((c, format!("button:{ty}")));
-                    }
-                    "select" => return Some((c, "select".into())),
-                    _ => {}
-                }
-            }
-            cur = s.doc.parent(c);
-        }
-        None
-    });
-
-    let Some((ctl, kind)) = kind else {
-        return;
-    };
-    match kind.as_str() {
-        "checkbox" | "radio" => toggle_check_or_radio(rt, ctl),
-        "select" => cycle_select(rt, ctl, 1),
-        "submit" | "button:submit" => {
-            if let Some(form_id) = find_form_ancestor(ctl) {
-                dom::submit_form(rt, form_id, Some(ctl), true);
-            }
-        }
-        "reset" | "button:reset" => {
-            if let Some(form_id) = find_form_ancestor(ctl) {
-                dom::fire(rt, Target::Node(form_id), "reset", true);
-            }
-        }
-        "file" => with(|s| s.queue_file_pick(ctl)),
-        _ => {}
-    }
-}
-
-fn find_form_ancestor(id: NodeId) -> Option<NodeId> {
+/// O `<select>` habilitado sob o clique, se houver.
+fn clicked_select(target: NodeId) -> Option<NodeId> {
     with(|s| {
-        if let Some(fid) = s.doc.element(id).and_then(|e| e.attr("form")) {
-            if !fid.is_empty() {
-                if let Some(f) = s.doc.descendants(NodeId::ROOT).find(|&d| {
-                    s.doc.is_tag(d, "form") && s.doc.element(d).and_then(|e| e.id()) == Some(fid)
-                }) {
-                    return Some(f);
-                }
-            }
-        }
-        let mut cur = s.doc.parent(id);
+        let mut cur = Some(target);
         while let Some(c) = cur {
-            if s.doc.is_tag(c, "form") {
-                return Some(c);
+            if s.doc.is_tag(c, "select") {
+                let on = s.doc.element(c)?.attr("disabled").is_none();
+                return on.then_some(c);
             }
             cur = s.doc.parent(c);
         }
@@ -2980,6 +2884,9 @@ fn handle_default_key(
         cycle_tab_focus(rt, mods.shift);
         return true;
     }
+    if key == "Escape" && matches!(dom::call_hook(rt, "escape", &[]), Value::Bool(true)) {
+        return true;
+    }
 
     let info = with(|s| {
         let e = s.doc.element(target)?;
@@ -3002,10 +2909,19 @@ fn handle_default_key(
 
     if tag == "input" && (ty == "checkbox" || ty == "radio") {
         if key == " " {
-            toggle_check_or_radio(rt, target);
+            key_click(rt, target);
+            return true;
+        }
+        if key == "Enter" {
+            let t = wrap::wrap(rt, target);
+            dom::call_hook(rt, "implicitSubmit", &[t]);
             return true;
         }
         return false;
+    }
+    if key == "Enter" && matches!(tag.as_str(), "a" | "area") {
+        key_click(rt, target);
+        return true;
     }
 
     if tag == "input" && ty == "range" {
@@ -3068,9 +2984,15 @@ fn handle_default_key(
         }
     }
 
-    if tag == "button" || (tag == "input" && matches!(ty.as_str(), "submit" | "button" | "reset")) {
+    if matches!(tag.as_str(), "button" | "summary")
+        || (tag == "input"
+            && matches!(
+                ty.as_str(),
+                "submit" | "button" | "reset" | "image" | "file"
+            ))
+    {
         if key == "Enter" || key == " " {
-            activate_target(rt, target);
+            key_click(rt, target);
             return true;
         }
         return false;
@@ -3250,9 +3172,8 @@ fn handle_default_key(
                 if dirty {
                     dom::fire(rt, Target::Node(target), "change", true);
                 }
-                if let Some(form_id) = find_form_ancestor(target) {
-                    dom::submit_form(rt, form_id, None, true);
-                }
+                let t = wrap::wrap(rt, target);
+                dom::call_hook(rt, "implicitSubmit", &[t]);
             }
             true
         }

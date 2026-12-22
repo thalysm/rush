@@ -185,9 +185,7 @@ impl Session {
             let m = match ev {
                 HostEvent::Gone(reason) => return Err(reason),
                 HostEvent::Msg(m) => m,
-                HostEvent::VideoFrame { .. } | HostEvent::Audio | HostEvent::Hung(_) => {
-                    continue
-                }
+                HostEvent::VideoFrame { .. } | HostEvent::Audio | HostEvent::Hung(_) => continue,
                 HostEvent::Frame(hid, ev) => {
                     if let HostEvent::Msg(ToBrowser::Captured {
                         width,
@@ -251,8 +249,7 @@ fn answer(h: &Host, m: &ToBrowser) {
             gesture,
         } => {
             let (id, send) = (*id, h.sender());
-            let origin =
-                crate::platform::client(h.id).map_or_else(|| "null".into(), |c| c.origin);
+            let origin = crate::platform::client(h.id).map_or_else(|| "null".into(), |c| c.origin);
             crate::platform::decide(
                 crate::platform::PermissionRequest {
                     client: h.id,

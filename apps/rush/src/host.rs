@@ -796,7 +796,9 @@ fn spawn_reader(
                         if !cookie_allowed(&shared, &url) {
                             // Origem de outro documento.
                         } else if let Some(f) = shared.frame() {
-                            loader.net.set_script_cookie(&url, Some(&f.context), &cookie);
+                            loader
+                                .net
+                                .set_script_cookie(&url, Some(&f.context), &cookie);
                         } else {
                             loader.set_document_cookie(&url, &cookie);
                         }
@@ -887,10 +889,8 @@ fn spawn_reader(
                         if refuse {
                             media.handle_command(id, rush_ipc::MediaCommandKind::Pause, &l, &send);
                         }
-                        if dispose {
-                            if shared.audio.update(id, false).is_some() {
-                                (shared.sink)(shared.id, HostEvent::Audio);
-                            }
+                        if dispose && shared.audio.update(id, false).is_some() {
+                            (shared.sink)(shared.id, HostEvent::Audio);
                         }
                     }
                     // Canal das páginas internas: só de um processo travado
@@ -1295,13 +1295,13 @@ fn net_worker() {
             None => police(lock.as_deref(), req),
         }
         .and_then(crate::policy::content_filter)
-            .map(|mut r| {
-                // "Desativar cache" das ferramentas de desenvolvedor.
-                if shared.netlog.no_cache.load(Ordering::Relaxed) {
-                    r.cache = rush_engine::CacheMode::NoStore;
-                }
-                r
-            });
+        .map(|mut r| {
+            // "Desativar cache" das ferramentas de desenvolvedor.
+            if shared.netlog.no_cache.load(Ordering::Relaxed) {
+                r.cache = rush_engine::CacheMode::NoStore;
+            }
+            r
+        });
         let log = match &req {
             Ok(r) => shared.netlog.begin(r, lock.as_deref()),
             Err(_) => 0,
@@ -1378,7 +1378,9 @@ fn net_worker() {
             Ok(convert::response_to_ipc(res))
         });
         if log != 0 {
-            shared.netlog.finish(log, result.as_ref().err().map(String::as_str));
+            shared
+                .netlog
+                .finish(log, result.as_ref().err().map(String::as_str));
         }
         shared.send(&ToRenderer::FetchDone {
             id: job.id,
@@ -1582,70 +1584,70 @@ pub fn fetch_navigation(
     workers: bool,
     downloads: bool,
 ) -> Result<NavFetch, String> {
-        let mut sink = NavSink {
+    let mut sink = NavSink {
         no_downloads: !downloads,
         ..NavSink::default()
     };
-        // Service Worker ativo para a URL responde primeiro (quebrado ou
-        // lento, a navegação segue pela rede); a resposta passa pelo mesmo
-        // sink, então anexos viram download nos dois caminhos.
-        let hit = (workers && req.method == "GET")
-            .then(|| crate::sw::intercept_navigation(&req.url))
-            .flatten();
-        let r = match hit {
-            Some(res) => {
-                if sink.head(&res) {
-                    sink.data(&res.body);
-                }
-                Ok(())
+    // Service Worker ativo para a URL responde primeiro (quebrado ou
+    // lento, a navegação segue pela rede); a resposta passa pelo mesmo
+    // sink, então anexos viram download nos dois caminhos.
+    let hit = (workers && req.method == "GET")
+        .then(|| crate::sw::intercept_navigation(&req.url))
+        .flatten();
+    let r = match hit {
+        Some(res) => {
+            if sink.head(&res) {
+                sink.data(&res.body);
             }
-            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                loader.request_streaming(req, &mut sink)
-            }))
-            .unwrap_or_else(|_| Err("falha interna da rede".into())),
-        };
-        if sink.canceled {
-            // Como um download, mas sem arquivo: a aba fica onde estava.
-            let head = sink.head.unwrap_or_default();
-            return Ok(NavFetch {
-                resource: Resource {
-                    url: head.url,
-                    status: head.status,
-                    content_type: String::new(),
-                    body: Vec::new(),
-                },
-                attachment: Some(sink.name),
-                headers: Vec::new(),
-            });
+            Ok(())
         }
-        if let Some(dl) = sink.download.take() {
-            // O corpo foi para o arquivo; o fim (ou a falha) fecha o download.
-            dl.complete(r);
-            let head = sink.head.unwrap_or_default();
-            return Ok(NavFetch {
-                resource: Resource {
-                    url: head.url,
-                    status: head.status,
-                    content_type: String::new(),
-                    body: Vec::new(),
-                },
-                attachment: Some(sink.name),
-                headers: Vec::new(),
-            });
-        }
-        r?;
-        let head = sink.head.ok_or("resposta sem cabeçalho")?;
-        let content_type = head.header("content-type").unwrap_or_default();
-        Ok(NavFetch {
+        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loader.request_streaming(req, &mut sink)
+        }))
+        .unwrap_or_else(|_| Err("falha interna da rede".into())),
+    };
+    if sink.canceled {
+        // Como um download, mas sem arquivo: a aba fica onde estava.
+        let head = sink.head.unwrap_or_default();
+        return Ok(NavFetch {
             resource: Resource {
                 url: head.url,
                 status: head.status,
-                content_type,
-                body: sink.body,
+                content_type: String::new(),
+                body: Vec::new(),
             },
-            attachment: None,
-            headers: head.headers,
-        })
+            attachment: Some(sink.name),
+            headers: Vec::new(),
+        });
+    }
+    if let Some(dl) = sink.download.take() {
+        // O corpo foi para o arquivo; o fim (ou a falha) fecha o download.
+        dl.complete(r);
+        let head = sink.head.unwrap_or_default();
+        return Ok(NavFetch {
+            resource: Resource {
+                url: head.url,
+                status: head.status,
+                content_type: String::new(),
+                body: Vec::new(),
+            },
+            attachment: Some(sink.name),
+            headers: Vec::new(),
+        });
+    }
+    r?;
+    let head = sink.head.ok_or("resposta sem cabeçalho")?;
+    let content_type = head.header("content-type").unwrap_or_default();
+    Ok(NavFetch {
+        resource: Resource {
+            url: head.url,
+            status: head.status,
+            content_type,
+            body: sink.body,
+        },
+        attachment: None,
+        headers: head.headers,
+    })
 }
 
 /// Recebe a resposta de uma navegação: o documento vai para a memória

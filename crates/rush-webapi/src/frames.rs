@@ -213,7 +213,11 @@ pub fn dest_of(target: &str, me: &FrameSelf) -> Dest {
         "_blank" => Dest::Tab,
         "_top" => to(ROOT_FRAME),
         "_parent" => {
-            let parent = me.tree.iter().find(|f| f.id == mine).map_or(0, |f| f.parent);
+            let parent = me
+                .tree
+                .iter()
+                .find(|f| f.id == mine)
+                .map_or(0, |f| f.parent);
             to(if parent == 0 { ROOT_FRAME } else { parent })
         }
         _ => {
@@ -221,8 +225,15 @@ pub fn dest_of(target: &str, me: &FrameSelf) -> Dest {
                 return Dest::Here;
             }
             // Primeiro os de dentro deste, depois o resto da aba.
-            let named = || me.tree.iter().filter(|f| f.id != ROOT_FRAME && f.name == target);
-            match named().find(|f| f.parent == mine).or_else(|| named().next()) {
+            let named = || {
+                me.tree
+                    .iter()
+                    .filter(|f| f.id != ROOT_FRAME && f.name == target)
+            };
+            match named()
+                .find(|f| f.parent == mine)
+                .or_else(|| named().next())
+            {
                 Some(f) => to(f.id),
                 None => Dest::Tab,
             }

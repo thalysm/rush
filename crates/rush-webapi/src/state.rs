@@ -195,6 +195,8 @@ pub struct MediaElementState {
     pub src: String,
     pub has_external_engine: bool,
     pub last_tick_ms: Option<f64>,
+    /// Relógio da página (ms) do último `timeupdate`.
+    pub last_timeupdate_ms: f64,
     /// O motor externo já avisou que não consegue decodificar esta fonte.
     pub error: bool,
     /// `autoplay` só dispara uma vez por fonte carregada.
@@ -241,6 +243,7 @@ impl Default for MediaElementState {
             src: String::new(),
             has_external_engine: false,
             last_tick_ms: None,
+            last_timeupdate_ms: 0.0,
             error: false,
             autoplay_started: false,
             mse: None,
@@ -556,7 +559,7 @@ pub(crate) struct State {
     pub mute_records: bool,
     /// `el.style`, `el.classList`, `el.dataset` (um por nó, criados sob demanda).
     pub style_objs: HashMap<NodeId, Root>,
-    pub classlist_objs: HashMap<NodeId, Root>,
+    pub classlist_objs: HashMap<NodeId, Vec<(u8, Root)>>,
     pub dataset_objs: HashMap<NodeId, Root>,
 
     /// `<script>` já iniciados (do parser, de `innerHTML` ou já executados).
@@ -668,6 +671,8 @@ pub(crate) struct State {
     /// Estilos do último layout síncrono: o próximo recalcula só os nós
     /// que o diário do documento diz que mudaram.
     pub(crate) sync_styles: Option<Box<crate::geom::SyncStyles>>,
+    /// Regras por propriedade, para `getComputedStyle`.
+    pub(crate) decl_index: Option<crate::resolved::DeclIndex>,
     /// Caixas novas vindas do embutidor (`set_boxes`): os observadores de
     /// geometria rodam na próxima vez que o runtime entrar.
     pub(crate) after_layout_pending: bool,
@@ -763,6 +768,9 @@ pub(crate) struct State {
     pub files_seq: u32,
     /// URLs `blob:` criadas pela página.
     pub blobs: rush_engine::blob::Owned,
+    /// `blob:` que cada `<img>` segura: a página pode revogar a URL no
+    /// `load`, e a imagem só é lida depois (no layout ou no `drawImage`).
+    pub(crate) img_blobs: HashMap<NodeId, rush_engine::blob::Hold>,
     /// Imagens da página, emprestadas enquanto o JS roda.
     pub images: rush_layout::Images,
     /// Pedidos pendentes de seletor nativo de arquivos.
@@ -774,8 +782,6 @@ pub(crate) struct State {
     pub bodies: VecDeque<(u32, String, Vec<u8>)>,
     /// `performance.timeOrigin` (ms desde a época Unix).
     pub time_origin_epoch_ms: f64,
-    /// Estilos calculados para `getComputedStyle` (época do documento).
-    pub computed: Option<([u64; 3], rush_style::Styles)>,
 
     /// Próximo id de corpo de resposta.
     pub next_body: u32,
@@ -878,6 +884,7 @@ impl State {
             sync_layout_sheets_gen: u64::MAX,
             last_sync_layout: None,
             sync_styles: None,
+            decl_index: None,
             after_layout_pending: false,
             doc_height: 0.0,
             focused: None,
@@ -932,6 +939,7 @@ impl State {
             input_files: HashMap::new(),
             files_seq: 0,
             blobs: Default::default(),
+            img_blobs: HashMap::new(),
             images: Default::default(),
             pending_file_picks: Vec::new(),
             next_file_pick_id: 1,
@@ -940,7 +948,6 @@ impl State {
             time_origin_epoch_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
-            computed: None,
             next_body: 1,
             geometry_used: false,
             hover: None,
@@ -1032,6 +1039,11 @@ impl State {
         let id = self.net.start(req, prio, self.loader.clone());
         self.requests.insert(id, purpose);
         id
+    }
+
+    /// Estilos calculados mais recentes (ver [`crate::computed::ensure_styles`]).
+    pub fn styles(&self) -> Option<&rush_style::Styles> {
+        self.sync_styles.as_ref().map(|c| &c.styles)
     }
 
     /// Registra uma mutação granular do DOM para invalidação incremental.

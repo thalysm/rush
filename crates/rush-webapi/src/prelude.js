@@ -225,7 +225,7 @@
   getter(MEP, 'offsetX', function () { var r = this.target && this.target.getBoundingClientRect ? this.target.getBoundingClientRect() : { left: 0 }; return this._clientX - r.left; });
   getter(MEP, 'offsetY', function () { var r = this.target && this.target.getBoundingClientRect ? this.target.getBoundingClientRect() : { top: 0 }; return this._clientY - r.top; });
   def(MEP, 'getModifierState', function (k) { return k === 'Control' ? this._ctrlKey : k === 'Shift' ? this._shiftKey : k === 'Alt' ? this._altKey : k === 'Meta' ? this._metaKey : false; });
-  eventClass('PointerEvent', MouseEvent, { pointerId: 1, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: 'mouse', isPrimary: true });
+  eventClass('PointerEvent', MouseEvent, { pointerId: 0, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: '', isPrimary: false });
   def(G.PointerEvent.prototype, 'getCoalescedEvents', function () { return []; });
   eventClass('WheelEvent', MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 });
   eventClass('DragEvent', MouseEvent, { dataTransfer: null });
@@ -564,7 +564,7 @@
       if (target && target.charAt(0) !== '_') childNames[target] = id;
       return (childWins[id] = childWindow(id));
     },
-    getComputedStyle: function (el) { return N.computedStyle(el); },
+    getComputedStyle: function (el, pseudo) { return N.computedStyle(el, pseudo); },
     getSelection: function () { return selection; },
     postMessage: function (data, targetOrigin, transfer) {
       var origin = ownOrigin() || '';
@@ -1044,7 +1044,7 @@
       var b = N.randomBytes(16);
       b[6] = (b[6] & 15) | 64;
       b[8] = (b[8] & 63) | 128;
-      var h = b.map(function (x) { return (x + 256).toString(16).slice(1); }).join('');
+      var h = Array.from(b, function (x) { return (x + 256).toString(16).slice(1); }).join('');
       return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
     },
     subtle: (function () {
@@ -1227,37 +1227,48 @@
   methods(TextEncoder.prototype, {
     encode: function (s) { return bytes(N.textEncode(s === undefined ? '' : String(s))); },
     encodeInto: function (s, dest) {
-      var b = N.textEncode(String(s));
-      var n = Math.min(b.length, dest.length);
-      while (n > 0 && n < b.length && (b[n] & 0xc0) === 0x80) n--;
-      for (var i = 0; i < n; i++) dest[i] = b[i];
-      return { read: String(s).length, written: n };
+      s = String(s);
+      if (!(dest instanceof G.Uint8Array)) throw new TypeError("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'.");
+      var b = N.textEncode(s), n = b.length;
+      if (n > dest.length) {
+        for (n = dest.length; n > 0 && (b[n] & 0xc0) === 0x80;) n--;
+        b = b.subarray(0, n);
+      }
+      dest.set(b);
+      return { read: n === 0 ? 0 : N.decodeStep(b, 'utf-8', 0)[0].length, written: n };
     }
   });
   getter(TextEncoder.prototype, 'encoding', function () { return 'utf-8'; });
   G.TextEncoder = TextEncoder;
+  // `_rest`: bytes de um caractere que o próximo pedaço completa; `_open`:
+  // no meio de uma sequência de `decode(…, {stream: true})`.
   function TextDecoder(label, opts) {
-    var l = label === undefined ? 'utf-8' : String(label).trim().toLowerCase();
-    if (l === 'utf8' || l === 'unicode-1-1-utf-8') l = 'utf-8';
+    var l = label === undefined ? 'utf-8' : N.encodingName(String(label));
+    if (!l) throw new RangeError("Failed to construct 'TextDecoder': The encoding label provided ('" + label + "') is invalid.");
     def(this, '_label', l);
     def(this, '_fatal', !!(opts && opts.fatal));
     def(this, '_ignoreBOM', !!(opts && opts.ignoreBOM));
-    def(this, '_rest', []);
+    def(this, '_rest', null);
+    def(this, '_open', false);
   }
   methods(TextDecoder.prototype, {
     decode: function (buf, opts) {
-      var arr = [];
-      if (buf != null) {
-        var src = buf;
-        if (src.byteLength !== undefined && src.length === undefined && hasU8) src = new G.Uint8Array(src);
-        for (var i = 0; i < src.length; i++) arr.push(src[i]);
+      if (buf !== undefined && !(buf instanceof ArrayBuffer) && !ArrayBuffer.isView(buf) && !(G.SharedArrayBuffer && buf instanceof G.SharedArrayBuffer) && Object.prototype.toString.call(buf) !== '[object ArrayBuffer]') {
+        throw new TypeError("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.");
       }
-      if (this._rest.length) { arr = this._rest.concat(arr); def(this, '_rest', []); }
-      if (opts && opts.stream && this._label === 'utf-8') {
-        var cut = N.utf8Tail(arr);
-        if (cut) { def(this, '_rest', arr.slice(arr.length - cut)); arr = arr.slice(0, arr.length - cut); }
-      }
-      return N.textDecode(arr, this._label);
+      var stream = !!(opts && opts.stream), u = buf;
+      if (this._rest) {
+        var more = buf === undefined ? new Uint8Array(0) : ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(buf);
+        u = new Uint8Array(this._rest.length + more.length);
+        u.set(this._rest);
+        u.set(more, this._rest.length);
+      } else if (u === undefined) u = new Uint8Array(0);
+      var r = N.decodeStep(u, this._label, (this._fatal ? 1 : 0) + (stream ? 2 : 0) + (this._open || this._ignoreBOM ? 0 : 4));
+      def(this, '_rest', null);
+      if (!r) { def(this, '_open', false); throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid."); }
+      if (r[1]) def(this, '_rest', new Uint8Array(ArrayBuffer.isView(u) ? u.buffer.slice(u.byteOffset + u.byteLength - r[1], u.byteOffset + u.byteLength) : u.slice(u.byteLength - r[1])));
+      def(this, '_open', stream && (this._open || r[0] !== ''));
+      return r[0];
     }
   });
   getter(TextDecoder.prototype, 'encoding', function () { return this._label; });
@@ -1719,6 +1730,7 @@
   };
 
   // --------------------------------------------------- XMLHttpRequest
+  var CHARSET = /charset\s*=\s*"?([^\s;"]+)/i;
   function XMLHttpRequest() {
     if (!new.target) throw new TypeError("Failed to construct 'XMLHttpRequest': Please use the 'new' operator.");
     def(this, '_v', {});
@@ -1899,10 +1911,10 @@
           var u = bytes(raw || N.bodyBytes(bid));
           x._v.response = rt === 'blob' ? new Blob([u], { type: ct }) : (u.buffer || u);
         } else {
-          var cs = x._mime && /charset\s*=\s*"?([^\s;"]+)/i.exec(x._mime);
-          // `x-user-defined`: o jeito antigo de ler binário como texto.
-          var t = cs && /^x-user-defined$/i.test(cs[1]) ? Array.from(raw || N.bodyBytes(bid), function (c) { return String.fromCharCode(c < 128 ? c : 0xF700 + c); }).join('') :
-            cs ? N.textDecode(raw || N.bodyBytes(bid), cs[1]) : raw ? N.textDecode(raw) : N.bodyText(bid);
+          // Texto em `x-user-defined` é o jeito antigo de ler binário. JSON é
+          // sempre UTF-8.
+          var cs = rt !== 'json' && (CHARSET.exec(x._mime || '') || CHARSET.exec(x._rh.get('content-type') || ''));
+          var t = N.textDecode(raw || N.bodyBytes(bid), cs ? cs[1] : undefined);
           x._v.responseText = t;
           if (rt === 'document') x._v.response = xhrDocument(t, ct);
           else if (rt === 'json') { try { x._v.response = JSON.parse(t); } catch (e) { x._v.response = null; } }
@@ -2170,22 +2182,8 @@
   };
   // @dom:cssom@ (cssom.js: folhas e regras; ver lib.rs)
 
-  // relList (o polyfill de modulepreload do Vite testa `supports`).
-  function relList(el) {
-    return {
-      get value() { return el.getAttribute('rel') || ''; },
-      get length() { return this.value.split(/\s+/).filter(Boolean).length; },
-      contains: function (t) { return this.value.split(/\s+/).indexOf(t) >= 0; },
-      supports: function (t) { return /^(modulepreload|preload|prefetch|preconnect|dns-prefetch|stylesheet|icon|manifest|noopener|noreferrer)$/.test(String(t).toLowerCase()); },
-      add: function (t) { if (!this.contains(t)) el.setAttribute('rel', (this.value + ' ' + t).trim()); },
-      remove: function (t) { el.setAttribute('rel', this.value.split(/\s+/).filter(function (x) { return x !== t; }).join(' ')); },
-      toString: function () { return this.value; }
-    };
-  }
   // @dom:svg@ (svg.js: geometria e interfaces do SVG; ver lib.rs)
-  ['HTMLLinkElement', 'HTMLAnchorElement', 'HTMLAreaElement'].forEach(function (n) {
-    getter(G[n].prototype, 'relList', function () { return relList(this); });
-  });
+  // @dom:atributos@ (attrs.js: tokens, popovers, comandos; ver lib.rs)
 
   // ------------------------------------------------------- dataset
   function kebab(k) { return 'data-' + k.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); }); }
@@ -2235,37 +2233,61 @@
     N.formSubmit(form, submitter || null);
   }
 
-  // Ativação (clique): checkbox/radio, envio de formulário, links.
-  // `trusted`: veio da entrada real (o embutidor segue o link sozinho).
-  function activate(target, e, trusted) {
-    var t = target;
-    var label = closestTag(t, ['label']);
-    var input = closestTag(t, ['input', 'button', 'a', 'select', 'textarea']);
-    if (!input && label) {
-      var ctl = label.htmlFor ? D.getElementById(label.htmlFor) : label.querySelector('input,button,select,textarea');
-      if (ctl && ctl !== t) { ctl.click(); return; }
-    }
-    if (!input) return;
-    var type = (input.getAttribute('type') || '').toLowerCase();
-    if (input.localName === 'button' || (input.localName === 'input' && (type === 'submit' || type === 'image'))) {
-      var btype = input.localName === 'button' ? (type || 'submit') : type;
-      var form = input.form;
-      if (form && (btype === 'submit' || btype === 'image') && !input.disabled) submitForm(form, input);
-      else if (form && btype === 'reset') form.reset();
-    } else if (input.localName === 'a' && !trusted) {
-      var href = input.getAttribute('href');
-      if (href !== null && !input.hasAttribute('download')) {
-        var tgt = input.getAttribute('target') || '';
-        if (!tgt || tgt === '_self') navTo(input.href, false);
-        else if (!N.targetNavigate(input.href, tgt)) G.open(input.href, tgt, 'noopener');
-      }
-    } else if (input.localName === 'input' && type === 'file' && !input.disabled) {
-      N.pickFile(input);
+  // Clique: pré-ativação (caixas marcam antes do evento), `click` e, se
+  // ninguém cancelou, a ação do elemento. `byUser`: veio da entrada real (o
+  // embutidor segue o link e abre o `<select>` sozinho).
+  var ACTIVE = ['a', 'area', 'button', 'input', 'select', 'textarea', 'label', 'summary'];
+  function activeAt(t) {
+    var n = closestTag(t, ACTIVE);
+    while (n && (n.localName === 'a' || n.localName === 'area') && !n.hasAttribute('href')) n = closestTag(n.parentElement, ACTIVE);
+    return n;
+  }
+  function clickOn(target, make, byUser) {
+    var el = activeAt(target);
+    if (el && el.disabled) return true;
+    var post = el && preActivate(el);
+    var ok = dispatch(target, make());
+    if (post) post(ok);
+    if (ok && el) activate(el, target, byUser);
+    return ok;
+  }
+  function makeClick() { return new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 }); }
+  function trustedClick() { return trusted(G.PointerEvent, 'click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 }); }
+  function activate(el, target, byUser) {
+    var type = (el.getAttribute('type') || '').toLowerCase();
+    switch (el.localName) {
+      case 'label':
+        var ctl = labelControl(el);
+        if (!ctl || ctl === target || ctl.contains(target)) return;
+        if (byUser) ctl.focus();
+        clickOn(ctl, byUser ? trustedClick : makeClick, false);
+        return;
+      case 'summary':
+        var d = el.parentElement;
+        if (d && d.localName === 'details' && Array.from(d.children).filter(function (c) { return c.localName === 'summary'; })[0] === el) d.open = !d.open;
+        return;
+      case 'button':
+        type = type || 'submit';
+        // falls through
+      case 'input':
+        var form = el.form;
+        if (type === 'file' && el.localName === 'input') { N.pickFile(el); return; }
+        if (form && (type === 'submit' || type === 'image')) { if (form.isConnected) submitForm(form, el); }
+        else if (form && type === 'reset') form.reset();
+        else runCommand(el);
+        return;
+      case 'a':
+      case 'area':
+        if (byUser || el.hasAttribute('download')) return;
+        var to = el.getAttribute('target') || '';
+        if (!to || to.toLowerCase() === '_self') navTo(el.href, false);
+        else if (N.targetNavigate(el.href, to)) return;
+        else if (/^_(top|parent)$/i.test(to)) navTo(el.href, false);
+        else G.open(el.href, to, el.relList.contains('opener') ? '' : 'noopener');
     }
   }
-  function preActivate(el) {
-    var input = closestTag(el, ['input']);
-    if (!input || input.disabled) return null;
+  function preActivate(input) {
+    if (input.localName !== 'input') return null;
     var type = (input.getAttribute('type') || '').toLowerCase();
     if (type === 'checkbox') { var old = input.checked; input.checked = !old; return function (ok) { if (!ok) input.checked = old; else changed(input); }; }
     if (type === 'radio') {
@@ -2278,20 +2300,21 @@
     return null;
   }
   function changed(input) {
-    trustedFlag = true;
-    try {
-      dispatch(input, new G.InputEvent('input', { bubbles: true, composed: true }));
-      dispatch(input, new Event('change', { bubbles: true }));
-    } finally { trustedFlag = false; }
+    dispatch(input, trusted(Event, 'input', { bubbles: true, composed: true }));
+    dispatch(input, trusted(Event, 'change', { bubbles: true }));
   }
-  def(G.HTMLElement.prototype, 'click', function () {
-    if (this.disabled) return;
-    var post = preActivate(this);
-    var e = new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 });
-    var ok = dispatch(this, e);
-    if (post) post(ok);
-    if (ok) activate(this, e, false);
-  });
+  def(G.HTMLElement.prototype, 'click', function () { if (!this.disabled) clickOn(this, makeClick, false); });
+  // Enter num campo de texto: clica no botão padrão do formulário ou, sem
+  // botão, envia se for o único campo.
+  function implicitSubmit(el) {
+    var form = el.form;
+    if (!form) return;
+    var all = Array.from(form.elements);
+    var btn = all.filter(function (c) { return (c.localName === 'button' || c.localName === 'input') && (c.type === 'submit' || c.type === 'image'); })[0];
+    if (btn) { if (!btn.disabled) clickOn(btn, trustedClick, false); return; }
+    var texts = all.filter(function (c) { return c.localName === 'input' && /^(text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/.test(c.type); });
+    if (texts.length < 2) submitForm(form, null);
+  }
 
   // Fullscreen API: platform.js (@plataforma@).
   // @dom:xpath@ (xpath.js: document.evaluate, XPathEvaluator; ver lib.rs)
@@ -3176,31 +3199,7 @@
     try { e = new G.MessageEvent('message', { data: data, origin: origin, source: src }); } finally { trustedFlag = false; }
     dispatch(G, e);
   });
-  methods(G.HTMLDialogElement.prototype, {
-    show: function () { this.setAttribute('open', ''); },
-    showModal: function () { this.setAttribute('open', ''); },
-    close: function (v) { this.removeAttribute('open'); if (v !== undefined) this.returnValue = v; dispatch(this, new Event('close')); }
-  });
   getter(G.HTMLDialogElement.prototype, 'open', function () { return this.hasAttribute('open'); }, function (v) { if (v) this.setAttribute('open', ''); else this.removeAttribute('open'); });
-  methods(G.HTMLElement.prototype, {
-    showPopover: function () {
-      if (!this.hasAttribute('popover') || this.hasAttribute('data-rush-popover-open')) return;
-      this.setAttribute('data-rush-popover-open', '');
-      dispatch(this, new Event('toggle'));
-    },
-    hidePopover: function () {
-      if (!this.hasAttribute('data-rush-popover-open')) return;
-      this.removeAttribute('data-rush-popover-open');
-      dispatch(this, new Event('toggle'));
-    },
-    togglePopover: function (force) {
-      var open = this.hasAttribute('data-rush-popover-open');
-      var want = force === undefined ? !open : !!force;
-      if (want && !open) { this.showPopover(); return true; }
-      if (!want && open) { this.hidePopover(); return false; }
-      return open;
-    }
-  });
 
   // @plataforma@ (platform.js: armazenamento, permissões, notificações,
   // área de transferência, tela cheia, Media Session...; ver lib.rs)
@@ -3291,6 +3290,7 @@
   // Num worker, o objeto global perde agora o que é de janela.
   if (N.workerName() !== null) enterDedicatedWorker(N.workerName());
   else if (HAS_PLATFORM && N.isServiceWorker()) { hideWindow(); scopeInterfaces('ServiceWorkerGlobalScope'); }
+  else windowProps();
   return {
     fire: function (target, type, bubbles, cancelable) {
       var C = G[CLASS_OF[type]] || Event;
@@ -3313,12 +3313,27 @@
       }
       return r;
     },
+    // Clique real (ou do teclado, sem `init`) em `target`.
+    click: function (target, init, byUser) {
+      if (init) init.view = G;
+      lastActivation = N.now();
+      return clickOn(target, init ? function () { return trusted(G.PointerEvent, 'click', init); } : trustedClick, byUser);
+    },
+    implicitSubmit: implicitSubmit,
+    escape: escapeCloses,
+    detailsToggle: function (el, open) {
+      if (open && el.name) {
+        el.getRootNode().querySelectorAll('details[open]').forEach(function (o) { if (o !== el && o.name === el.name) o.open = false; });
+      }
+      queueToggle(el, open ? 'closed' : 'open', open ? 'open' : 'closed');
+    },
     // Entrada real do usuário. `kind`: classe do evento; devolve `false` se
     // o padrão foi cancelado.
     input: function (kind, target, type, init) {
       init.view = G;
       if (ACTIVATES[type] && !(type === 'keydown' && init.key === 'Escape')) lastActivation = N.now();
       var C = G[kind] || Event;
+      if (type === 'pointerdown') lightDismiss(target);
       return dispatch(target, trusted(C, type, init));
     },
     ce: ceReact,
@@ -3396,53 +3411,4 @@
     platform: function (name, data) { platformDispatch(name, data); },
     storage: function (key, oldV, newV) { dispatch(G, trusted(G.StorageEvent, 'storage', { key: key, oldValue: oldV, newValue: newV, url: N.locHref(), storageArea: G.localStorage })); }
   };
-
-  function closestFocusable(el) {
-    for (var n = el; n && n.nodeType === 1; n = n.parentNode) {
-      var t = n.localName;
-      if ((t === 'input' || t === 'textarea' || t === 'select' || t === 'button') && !n.disabled) return n;
-      if (t === 'a' && n.hasAttribute('href')) return n;
-      if (n.hasAttribute('tabindex') || n.isContentEditable) return n;
-    }
-    return null;
-  }
-  function keyDefault(init) {
-    var el = D.activeElement;
-    if (el && el.isContentEditable && el.localName !== 'input' && el.localName !== 'textarea') {
-      var k = init.key;
-      var txt = el.textContent || '';
-      if (k === 'Backspace') {
-        if (txt.length) { el.textContent = txt.slice(0, -1); inputEvent(el, null, 'deleteContentBackward'); }
-      } else if (k === 'Enter') {
-        el.textContent = txt + '\n'; inputEvent(el, '\n', 'insertParagraph');
-      } else if (!init.ctrlKey && !init.metaKey && !init.altKey && k && k.length === 1) {
-        el.textContent = txt + k; inputEvent(el, k, 'insertText');
-      }
-      return;
-    }
-    if (!el || (el.localName !== 'input' && el.localName !== 'textarea')) {
-      if (init.key === 'Enter' && el && el.localName === 'a') el.click();
-      return;
-    }
-    var key = init.key;
-    var v = el.value;
-    if (key === 'Enter') {
-      if (el.localName === 'textarea') { el.value = v + '\n'; inputEvent(el, '\n', 'insertLineBreak'); }
-      else if (el.form) submitForm(el.form, null);
-      return;
-    }
-    if (key === 'Backspace') {
-      if (!v) return;
-      el.value = v.slice(0, -1);
-      inputEvent(el, null, 'deleteContentBackward');
-      return;
-    }
-    if (key && key.length === 1 && !init.ctrlKey && !init.metaKey) {
-      el.value = v + key;
-      inputEvent(el, key, 'insertText');
-    }
-  }
-  function inputEvent(el, data, kind) {
-    dispatch(el, trusted(G.InputEvent, 'input', { bubbles: true, composed: true, data: data, inputType: kind }));
-  }
 })

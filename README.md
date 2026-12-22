@@ -57,6 +57,8 @@ Situação em 21 de dezembro de 2026.
 - Captura de tela (`Ctrl Shift S`): elemento, área livre, área visível ou a página
   inteira, para copiar ou baixar em PNG.
 - WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker e MSE.
+- `<iframe>` vivos, cada um no seu processo isolado e travado na origem dele
+  ([ADR 0005](docs/adr/0005-modelo-de-processos.md)).
 - Vídeo protegido: Clear Key e o PlayReady do Windows (veja a Netflix em
   [Limitações](#limitações-conhecidas)).
 
@@ -269,6 +271,8 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 - WebGL roda na CPU: cenas leves vão bem, PBR e jogos em tela cheia ficam
   abaixo de 60 fps; sem MSAA nem texturas comprimidas por enquanto.
 - `Intl` cobre só alguns idiomas (en-US e pt-BR); `Intl.Segmenter` ainda não existe.
+- `<iframe>`: na impressão e no PDF saem vazios, e um quadro da mesma origem da
+  página não dá acesso ao documento dele.
 - Sem extensões e sem sincronização de contas.
 - DRM: EME com Clear Key e, no Windows, PlayReady (SL2000/SL3000) pelo
   Media Foundation do sistema — o vídeo protegido não aparece em capturas

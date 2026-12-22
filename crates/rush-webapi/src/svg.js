@@ -447,7 +447,6 @@
     ['A', 'Use', 'Image', 'Script', 'TextPath', 'Pattern', 'Gradient', 'FEImage', 'MPath'].forEach(function (n) { str(P(n), 'href', { attr: 'href', href: true }); });
     str(P('A'), 'target', { attr: 'target' });
     ['download', 'ping', 'rel', 'hreflang', 'type', 'referrerPolicy'].forEach(function (k) { getter(P('A'), k, function () { return this.getAttribute(k.toLowerCase()) || ''; }, function (v) { this.setAttribute(k.toLowerCase(), v); }); });
-    getter(P('A'), 'relList', function () { return relList(this); });
     // `atributo[=padrão]:direção`.
     function L(n, list) { list.split(' ').forEach(function (s) { var p = s.split(':'), q = p[0].split('='); length(P(n), q[0], { attr: q[0], dir: p[1], def: q[1] }); }); }
     var BOX = 'x:x y:y width:x height:y', AREA = 'x=-10%:x y=-10%:y width=120%:x height=120%:y';

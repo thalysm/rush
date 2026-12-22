@@ -21,8 +21,8 @@ impl App {
         let (iso, loader, js) = (self.iso, self.loader.clone(), self.js);
         let prefs = self.cfg.renderer_prefs();
         let spawn = move |sink: host::Sink, scripts: bool| {
-            let h = Host::spawn(iso, loader.clone(), sink, js && scripts)
-                .map_err(|e| e.to_string())?;
+            let h =
+                Host::spawn(iso, loader.clone(), sink, js && scripts).map_err(|e| e.to_string())?;
             h.send(&ToRenderer::Prefs(prefs.clone()));
             Ok(h)
         };

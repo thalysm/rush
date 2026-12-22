@@ -843,6 +843,9 @@ pub(crate) struct ProxyData {
     pub(crate) native: Option<(u32, u64)>,
 }
 
+/// Lê a propriedade nomeada de um exótico, se existir.
+pub type NamedGet = fn(&mut crate::vm::Runtime, u64, &str) -> Option<Value>;
+
 /// Propriedades virtuais de um objeto exótico do embutidor (coleções vivas
 /// do DOM, `NamedNodeMap`...).
 #[derive(Clone, Copy)]
@@ -851,7 +854,7 @@ pub struct ExoticOps {
     pub len: fn(&mut crate::vm::Runtime, u64) -> u32,
     pub index: fn(&mut crate::vm::Runtime, u64, u32) -> Option<Value>,
     /// Propriedade nomeada; perde para as do protótipo.
-    pub named: Option<fn(&mut crate::vm::Runtime, u64, &str) -> Option<Value>>,
+    pub named: Option<NamedGet>,
     pub names: Option<fn(&mut crate::vm::Runtime, u64) -> Vec<String>>,
 }
 

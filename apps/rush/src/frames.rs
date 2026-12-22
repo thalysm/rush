@@ -277,14 +277,7 @@ fn invert(m: &[f32; 6]) -> Option<[f32; 6]> {
         return None;
     }
     let (a, b, c, d) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
-    Some([
-        a,
-        b,
-        c,
-        d,
-        -(a * m[4] + c * m[5]),
-        -(b * m[4] + d * m[5]),
-    ])
+    Some([a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])])
 }
 
 /// Escala e tamanho (px físicos) da superfície de um quadro.
@@ -422,8 +415,7 @@ fn blend(
             }
             let v = if plain {
                 let (cx, cy) = (x - ox, y - oy);
-                let inside =
-                    cx >= 0 && cy >= 0 && (cx as u32) < c.size.0 && (cy as u32) < c.size.1;
+                let inside = cx >= 0 && cy >= 0 && (cx as u32) < c.size.0 && (cy as u32) < c.size.1;
                 inside.then(|| c.px[cy as usize * c.size.0 as usize + cx as usize])
             } else {
                 inv.and_then(|i| {
@@ -724,10 +716,7 @@ impl Frames {
         else {
             return out;
         };
-        let outer = self
-            .nodes
-            .get(&parent)
-            .map_or(Allowed::ALL, |n| n.allowed);
+        let outer = self.nodes.get(&parent).map_or(Allowed::ALL, |n| n.allowed);
         let granted = sandbox
             .as_deref()
             .map_or(Allowed::ALL, Allowed::parse)
@@ -918,11 +907,7 @@ impl Frames {
             _ => return Err(format!("endereço que não abre num quadro: {scheme}:")),
         }
         let secure_out = std::iter::once(&self.root)
-            .chain(
-                self.ancestors(id)
-                    .into_iter()
-                    .filter_map(|a| self.doc(a)),
-            )
+            .chain(self.ancestors(id).into_iter().filter_map(|a| self.doc(a)))
             .any(|d| d.url.starts_with("https:"));
         if scheme == "http" && secure_out && !policy::is_local(url) {
             return Err("conteúdo sem segurança (http) numa página segura".into());
@@ -935,7 +920,10 @@ impl Frames {
         if rush_net::csp::allows_frame(&parent.csp, url, &parent.url) {
             Ok(())
         } else {
-            Err("a política de segurança (frame-src) desta página não deixa mostrar o quadro".into())
+            Err(
+                "a política de segurança (frame-src) desta página não deixa mostrar o quadro"
+                    .into(),
+            )
         }
     }
 
@@ -971,12 +959,7 @@ impl Frames {
     }
 
     /// Regras do próprio documento e do endereço final.
-    fn frame_ok(
-        &self,
-        id: u32,
-        url: &str,
-        headers: &[(String, String)],
-    ) -> Result<(), String> {
+    fn frame_ok(&self, id: u32, url: &str, headers: &[(String, String)]) -> Result<(), String> {
         let ancestors: Vec<String> = self
             .ancestors(id)
             .into_iter()
@@ -1376,8 +1359,10 @@ impl Frames {
                     .any(|a| self.doc(*a).is_some_and(|d| d.origin == me.origin)));
         if may && self.nodes.contains_key(&to) {
             let scheme = url.split(':').next().unwrap_or("");
-            if !matches!(scheme, "http" | "https" | "data" | "blob" | "about" | "file")
-                || (scheme != "http" && scheme != "https" && self.refuse(to, &url, &me).is_err())
+            if !matches!(
+                scheme,
+                "http" | "https" | "data" | "blob" | "about" | "file"
+            ) || (scheme != "http" && scheme != "https" && self.refuse(to, &url, &me).is_err())
             {
                 // Endereço local ou interno: a página fica onde está.
                 log(|| format!("quadro {to} não pode abrir {scheme}:"));
@@ -1421,14 +1406,7 @@ impl Frames {
 
     /// O processo de um quadro acabou: no lugar dele, o aviso do navegador
     /// (noutro processo). A página de fora segue.
-    fn on_gone(
-        &mut self,
-        env: &Env,
-        root: &Host,
-        id: u32,
-        reason: String,
-        out: &mut Vec<Effect>,
-    ) {
+    fn on_gone(&mut self, env: &Env, root: &Host, id: u32, reason: String, out: &mut Vec<Effect>) {
         eprintln!("rush: quadro {id}: {reason}");
         let Some(n) = self.nodes.get_mut(&id) else {
             return;
@@ -1515,11 +1493,7 @@ impl Frames {
                     add(v.clip);
                 }
                 self.touch(id);
-                out.extend(
-                    damage
-                        .and_then(|r| self.to_root(id, r))
-                        .map(Effect::Damage),
-                );
+                out.extend(damage.and_then(|r| self.to_root(id, r)).map(Effect::Damage));
             }
             ToBrowser::Url(u) | ToBrowser::HistoryPush(u) => {
                 if let Some(n) = self.nodes.get_mut(&id) {
@@ -1585,7 +1559,10 @@ impl Frames {
                     out.push(Effect::Tab(m));
                 }
             }
-            ToBrowser::Open { ref url, disposition } => {
+            ToBrowser::Open {
+                ref url,
+                disposition,
+            } => {
                 let rights = self.nodes.get(&id).map_or(Allowed(0), |n| n.allowed);
                 if disposition != Disposition::Current && rights.has(Allowed::POPUPS) {
                     log(|| format!("quadro {id} abre {url}"));
@@ -1682,8 +1659,8 @@ impl Frames {
             let parent = self.doc(n.parent).and_then(|d| d.origin.as_deref());
             let mine = n.doc.origin.as_deref();
             let same = mine.is_some() && mine == parent;
-            let given = feature_of(kind)
-                .is_some_and(|f| delegates(&n.allow, f, mine, parent, mine));
+            let given =
+                feature_of(kind).is_some_and(|f| delegates(&n.allow, f, mine, parent, mine));
             if !same && !given {
                 return false;
             }

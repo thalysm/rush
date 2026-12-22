@@ -26,6 +26,8 @@ use crate::heap::{CoKind, CoState};
 impl Runtime {
     /// Executa até o frame `entry` retornar; devolve o valor de retorno.
     pub(crate) fn run(&mut self, entry: usize) -> JsResult<Value> {
+        #[cfg(feature = "perfil")]
+        super::perfil::start(self.frames.len() == 1);
         let mut code = self.frames[self.frames.len() - 1].code.clone();
         let mut base = self.frames[self.frames.len() - 1].base;
         let mut fi = self.frames.len() - 1;
@@ -144,6 +146,8 @@ impl Runtime {
             // `self.pc` só é lido por quem observa o frame (pilhas de erro,
             // chamadas); o laço usa `ip` num registrador.
             self.pc = ip;
+            #[cfg(feature = "perfil")]
+            self.sample(None, "");
             match op {
                 Op::Undef => self.stack.push(Value::Undefined),
                 Op::Null => self.stack.push(Value::Null),
@@ -1473,6 +1477,9 @@ impl Runtime {
         if let Some(v) = self.ic_get(g, key, site.ic.get()) {
             return Ok(v);
         }
+        if let Some(v) = self.constant_accessor(g, key) {
+            return Ok(v);
+        }
         if !self.has_property(g, key) {
             if for_typeof {
                 return Ok(Value::Undefined);
@@ -1481,6 +1488,30 @@ impl Runtime {
             return Err(self.reference_error(&format!("{n} is not defined")));
         }
         self.get_prop_ic(Value::Object(g), key, &site.ic)
+    }
+
+    /// Valor de um acessor próprio feito por `embed::constant_function`
+    /// (`document`, `navigator`...), sem a chamada.
+    fn constant_accessor(&self, o: ObjRef, key: Key) -> Option<Value> {
+        let (loc, attrs) = self.heap.find_own(o, key)?;
+        if attrs & crate::heap::ACCESSOR == 0 {
+            return None;
+        }
+        let Value::Object(acc) = self.heap.read_loc(o, loc) else {
+            return None;
+        };
+        let ObjKind::Accessor(pair) = &self.heap.obj(acc).kind else {
+            return None;
+        };
+        let Value::Object(get) = pair.get else {
+            return None;
+        };
+        match &self.heap.obj(get).kind {
+            ObjKind::Native(n) if n.f as usize == crate::embed::constant as *const () as usize => {
+                Some(n.data)
+            }
+            _ => None,
+        }
     }
 
     fn global_set(&mut self, code: &crate::bytecode::Code, s: u32, v: Value) -> JsResult<()> {

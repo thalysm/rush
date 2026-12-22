@@ -177,13 +177,20 @@ fn iframes_open_reload_and_close() {
         "{out:?}"
     );
     assert_eq!(
-        eval(&mut page, &mut web, "[w0,same,f.contentDocument,w1.closed].join()"),
+        eval(
+            &mut page,
+            &mut web,
+            "[w0,same,f.contentDocument,w1.closed].join()"
+        ),
         ",true,,false"
     );
     eval(&mut page, &mut web, "f.remove()");
     let out = web.take_frame_out();
     assert!(matches!(&out[..], [FrameOut::Close(_)]), "{out:?}");
-    assert_eq!(eval(&mut page, &mut web, "''+w1.closed+f.contentWindow"), "truenull");
+    assert_eq!(
+        eval(&mut page, &mut web, "''+w1.closed+f.contentWindow"),
+        "truenull"
+    );
     assert_eq!(page.frames.values().filter(|f| f.live.is_some()).count(), 2);
 }
 
@@ -240,13 +247,21 @@ fn messages_and_ports_cross_both_ways() {
     );
     // Origem errada vai como foi pedida (quem recusa é o navegador); uma
     // que não é endereço é erro na hora.
-    eval(&mut pa, &mut a, "f.contentWindow.postMessage(1,'https://outra.test')");
+    eval(
+        &mut pa,
+        &mut a,
+        "f.contentWindow.postMessage(1,'https://outra.test')",
+    );
     assert!(matches!(
         &a.take_frame_out()[..],
         [FrameOut::Post { target_origin, to: FrameRef::Node(n), .. }] if target_origin == "https://outra.test" && *n == node
     ));
     assert_eq!(
-        eval(&mut pa, &mut a, "try{f.contentWindow.postMessage(1,'nada')}catch(e){e.name}"),
+        eval(
+            &mut pa,
+            &mut a,
+            "try{f.contentWindow.postMessage(1,'nada')}catch(e){e.name}"
+        ),
         "SyntaxError"
     );
 }
@@ -264,14 +279,29 @@ fn a_frame_sees_only_the_cross_origin_surface() {
         inner(2, "eu", Allowed::SCRIPTS, true, tree),
     );
     for (src, want) in [
-        ("parent!==window && parent===top && top.top===top && top.parent===top", "true"),
-        ("frameElement===null && window.length===0 && self===window", "true"),
+        (
+            "parent!==window && parent===top && top.top===top && top.parent===top",
+            "true",
+        ),
+        (
+            "frameElement===null && window.length===0 && self===window",
+            "true",
+        ),
         ("document.referrer", "https://a.test/"),
-        ("name+location.ancestorOrigins[0]+location.ancestorOrigins.length", "euhttps://a.test1"),
-        ("parent.length+':'+(parent.frames['a-1']===parent[1])+':'+(parent[0]===window)", "2:true:true"),
+        (
+            "name+location.ancestorOrigins[0]+location.ancestorOrigins.length",
+            "euhttps://a.test1",
+        ),
+        (
+            "parent.length+':'+(parent.frames['a-1']===parent[1])+':'+(parent[0]===window)",
+            "2:true:true",
+        ),
         ("parent.frames['a-1'].closed+''+parent.closed", "falsefalse"),
         ("Object.prototype.toString.call(parent)", "[object Object]"),
-        ("Object.getPrototypeOf(parent)===null && Object.keys(parent).length===0", "true"),
+        (
+            "Object.getPrototypeOf(parent)===null && Object.keys(parent).length===0",
+            "true",
+        ),
         ("'postMessage' in parent", "true"),
     ] {
         assert_eq!(eval(&mut page, &mut web, src), want, "{src}");
@@ -291,7 +321,11 @@ fn a_frame_sees_only_the_cross_origin_surface() {
         "document.cookie='a=b'",
         "parent.eval('1')",
     ] {
-        let got = eval(&mut page, &mut web, &format!("try{{{src};'passou'}}catch(e){{e.name}}"));
+        let got = eval(
+            &mut page,
+            &mut web,
+            &format!("try{{{src};'passou'}}catch(e){{e.name}}"),
+        );
         assert_eq!(got, "SecurityError", "{src}");
     }
     web.take_frame_out();
@@ -323,7 +357,10 @@ fn a_frame_sees_only_the_cross_origin_surface() {
         ]
     );
     // Sem `allow-popups` nem `allow-forms`.
-    assert_eq!(eval(&mut page, &mut web, "''+window.open('/n','_blank')"), "null");
+    assert_eq!(
+        eval(&mut page, &mut web, "''+window.open('/n','_blank')"),
+        "null"
+    );
     eval(
         &mut page,
         &mut web,

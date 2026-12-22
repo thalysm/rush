@@ -44,3 +44,6 @@ softbuffer.workspace = true
 [target.'cfg(windows)'.dependencies]
 # Vídeo protegido (PlayReady) pelo Media Foundation e DirectComposition.
 rush-mfplayer.workspace = true
+
+[features]
+perfil = ["rush-webapi/perfil"]

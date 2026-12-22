@@ -181,6 +181,41 @@ namespaces (Linux) e Seatbelt (macOS) ficam para depois.
 thread do navegador, sobre um cano em memória, com o mesmo protocolo: serve
 para comparar o custo do isolamento.
 
+### Quadros (`<iframe>`)
+
+Um `<iframe>` com endereço (`http`, `https`, `data:`, `blob:`) é **outro
+renderer**, com a mesma sandbox e travado na origem dele. `srcdoc` e
+`about:blank` continuam dentro do processo da página, que tem a mesma origem.
+
+- **Quem manda é o navegador** (`apps/rush/src/frames.rs`, uma árvore por
+  aba). A página só diz "o elemento X quer a URL Y"; o navegador confere,
+  busca e entrega o documento ao processo do quadro. O pai nunca recebe o
+  HTML nem os pixels do filho. Mensagens na tag 110 (`FrameOut`, `FrameIn`).
+- **Composição por buraco.** A página pinta o fundo, deixa a caixa do quadro
+  transparente e segue desenhando o que vem por cima. O byte alto de cada
+  pixel, só nessas caixas, guarda quanto do quadro aparece, e o navegador
+  soma `página + transparência × quadro`. Ordem de empilhamento, recortes,
+  cantos, opacidade e transformações saem certos. Página sem quadro não paga
+  nada. Vale na janela, na captura de tela e no `--shot --isolated`.
+- **Entrada.** O navegador acha o quadro sob o ponteiro; havendo algo
+  desenhado por cima, a página diz onde caiu. Roda sem uso volta à página de
+  fora, `Tab` entra e sai, e teclado, IME, cursor e menus seguem o foco.
+- **Mensagens.** `postMessage` passa pelo navegador, que preenche `origin` e
+  `source` e confere `targetOrigin`; uma `MessagePort` pode atravessar. De
+  outra origem só se vê o que o HTML permite; o resto é `SecurityError`.
+- **O que barra um quadro:** `X-Frame-Options`, `frame-ancestors`,
+  `frame-src`/`child-src`, conteúdo misto, `file:` e páginas internas. O
+  `sandbox` vale por inteiro (scripts, origem, formulários, janelas, topo).
+  Um quadro só leva a página embora com gesto recente da pessoa nele.
+- **Dados.** Cookies `SameSite` são retidos quando o quadro é de outro site, e
+  armazenamento fica separado por site do topo. Câmera, microfone e afins são
+  negados em outra origem, a menos que `allow` os conceda.
+- **Limites:** 24 quadros por aba e 6 níveis. Fora da tela o quadro solta a
+  superfície. Um processo que cai mostra a área de erro no lugar dele, e a
+  página continua. Fechar a aba encerra todos.
+- **Testes:** `apps/rush/tests/frames.rs` conduz o binário (`rush --drive`)
+  contra um servidor local visto como `127.0.0.1` e `localhost`.
+
 ### Quedas e travamentos
 
 - **Queda:** o cano fecha; o navegador lê o código de saída e a aba mostra,
@@ -227,7 +262,9 @@ desliga. Em `--single-process` fica desligado, a menos que `RUSH_JS=1` peça.
   sandbox aplicada e a memória dos dois processos.
 - `rush --bench-scroll <url> [w] [h] [escala] --isolated`: rolagem pelo
   caminho da janela (entrada → renderer → seção → cópia no navegador).
-- Os dois aceitam `--single-process`.
+- `rush --drive <url> <roteiro> [w] [h] --isolated [--js]`: conduz a página e
+  os quadros por um roteiro (`apps/rush/src/isolated/drive.rs`).
+- `--shot` e `--bench-scroll` aceitam `--single-process`.
 
 ## Medições
 
@@ -247,6 +284,14 @@ MEDICOES
 - Rede não bloqueada na sandbox (AppContainer) e sem *win32k lockdown*.
 - Linux e macOS sem sandbox.
 - Um processo por aba, sem limite nem compartilhamento entre abas do mesmo site.
-- Iframes de outro site rodam no processo do documento principal (sem
-  isolamento por frame).
+- Quadros: um processo por quadro, sem dividir entre quadros do mesmo site.
+  Quadro `http` da mesma origem da página também é outro processo: o
+  `contentDocument` dele não é acessível (no Chrome é).
+- Quadros na impressão e no PDF saem vazios; `--shot` sem `--isolated`
+  continua a mostrar uma foto sem JS.
+- Quadros não têm Service Worker, tela cheia, histórico na aba nem busca de
+  "Localizar na página". `window.open` de um quadro abre a aba sem `opener`.
+- Estilo inline só com `opacity: 0` é descartado mesmo com JS ligado (há
+  animações de entrada que o motor não leva até o fim); com
+  `visibility: hidden` ele é respeitado.
 - Fontes instaladas só para o usuário não carregam no renderer.

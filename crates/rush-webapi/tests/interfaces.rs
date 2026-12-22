@@ -241,6 +241,35 @@ fn script_e_imagem_de_url_blob() {
     assert_eq!(eval(&mut w, &mut p, "img"), "3,2,255,0,0,255");
 }
 
+/// `img.onload = () => URL.revokeObjectURL(url)` é o padrão dos sites (as
+/// telhas do Google Maps): a imagem já lida continua valendo.
+#[test]
+fn imagem_sobrevive_ao_revoke_da_url_blob() {
+    let (mut p, mut w) = page("");
+    eval(
+        &mut w,
+        &mut p,
+        "const c = document.createElement('canvas'); c.width = 3; c.height = 2;
+         c.getContext('2d').fillStyle = '#0f0'; c.getContext('2d').fillRect(0, 0, 3, 2);
+         globalThis.log = [];
+         c.toBlob((b) => {
+           const u = URL.createObjectURL(b), i = new Image();
+           i.onload = () => {
+             URL.revokeObjectURL(u);
+             setTimeout(() => {
+               const k = document.createElement('canvas').getContext('2d'); k.drawImage(i, 0, 0);
+               log.push(i.naturalWidth, ...k.getImageData(1, 1, 1, 1).data);
+               const j = new Image(); j.onload = () => log.push('load'); j.onerror = () => log.push('error');
+               j.src = URL.createObjectURL(new Blob([], { type: 'image/png' }));
+             }, 0);
+           };
+           i.src = u;
+         }); 0",
+    );
+    pump(&mut w, &mut p, |w, p| eval(w, p, "log.length") == "6");
+    assert_eq!(eval(&mut w, &mut p, "log.join()"), "3,0,255,0,255,error");
+}
+
 #[test]
 fn faixas_de_texto() {
     check(
@@ -272,6 +301,32 @@ fn nenhuma_interface_marca_os_objetos_comuns() {
                 "Object.getOwnPropertyNames(window).filter(k => /^[A-Z]/.test(k) && k !== 'Object' && window[k]?.prototype === Object.prototype).join()",
                 "",
             ),
+        ],
+    );
+}
+
+#[test]
+fn codifica_e_decodifica_texto() {
+    check(
+        "",
+        "var b = new TextEncoder().encode('aé🎉'); function erro(f) { try { f() } catch (e) { return e.name } }",
+        &[
+            ("b instanceof Uint8Array && b.length", "7"),
+            // Um caractere partido em três pedaços.
+            (
+                "var d = new TextDecoder(); d.decode(b.subarray(0, 2), {stream: true}) + '|' + d.decode(b.subarray(2, 5), {stream: true}) + '|' + d.decode(b.subarray(5))",
+                "a|é|🎉",
+            ),
+            ("d.decode(new Uint8Array([97, 195]), {stream: true}) + d.decode()", "a\u{fffd}"),
+            ("d.decode(new DataView(b.buffer, 1, 2))", "é"),
+            ("d.decode(new Uint8Array([239, 187, 191, 97])).length", "1"),
+            ("new TextDecoder('utf-8', {ignoreBOM: true}).decode(new Uint8Array([239, 187, 191, 97])).length", "2"),
+            ("erro(() => new TextDecoder('utf-8', {fatal: true}).decode(new Uint8Array([255])))", "TypeError"),
+            ("erro(() => new TextDecoder('zz'))", "RangeError"),
+            ("erro(() => d.decode('a'))", "TypeError"),
+            ("new TextDecoder(' Latin1 ').encoding", "windows-1252"),
+            ("new TextDecoder('utf-16be').decode(new Uint8Array([0, 65]))", "A"),
+            ("var u = new Uint8Array(4), r = new TextEncoder().encodeInto('aé🎉', u); [r.read, r.written, u].join()", "2,3,97,195,169,0"),
         ],
     );
 }

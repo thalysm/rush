@@ -42,10 +42,7 @@ impl Side {
 
     pub fn itself(&self) -> FrameSelf {
         FrameSelf {
-            ctx: self
-                .me
-                .clone()
-                .unwrap_or_else(|| FrameSelf::root().ctx),
+            ctx: self.me.clone().unwrap_or_else(|| FrameSelf::root().ctx),
             tree: self.tree.clone(),
         }
     }
