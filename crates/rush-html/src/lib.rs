@@ -383,7 +383,13 @@ impl Builder {
                 self.stack.push(head);
             }
         } else {
-            self.ensure_body();
+            // `<noscript>` do cabeçalho (pixels de medição) guarda o próprio
+            // conteúdo: não abre o `<body>` antes da hora.
+            let noscript =
+                self.body.is_none() && self.stack.iter().any(|&n| self.doc.is_tag(n, "noscript"));
+            if !noscript {
+                self.ensure_body();
+            }
             self.implicit_closes(&name);
         }
 
@@ -527,6 +533,16 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(tags_under(&d, rows[0]), ["td", "td"]);
+    }
+
+    #[test]
+    fn noscript_in_head_keeps_its_content() {
+        let d = parse("<head><noscript><img src=p><div>a</div></noscript><title>t</title></head><body class=c><p>x");
+        let img = d.find_element("img").unwrap();
+        assert_eq!(d.tag(d.parent(img).unwrap()), Some("noscript"));
+        let body = d.find_element("body").unwrap();
+        assert_eq!(tags_under(&d, body), ["p"]);
+        assert_eq!(d.element(body).unwrap().attr("class"), Some("c"));
     }
 
     #[test]
