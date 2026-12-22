@@ -13,6 +13,7 @@
 //! adaptador `rush-sys`.
 
 pub mod eme;
+pub mod frames;
 pub mod msg;
 pub mod platform;
 pub mod wire;

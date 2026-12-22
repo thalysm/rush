@@ -1,5 +1,6 @@
 use super::*;
 use crate::eme::*;
+use crate::frames::*;
 
 fn body(frame: &[u8]) -> &[u8] {
     let n = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
@@ -21,6 +22,47 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
         },
         ToRenderer::Privileged(r#"{"type":"settings","data":{}}"#.into()),
         ToRenderer::WindowClosed(7),
+        ToRenderer::Frames(FrameIn::Context(FrameContext {
+            id: 2,
+            name: "quadro".into(),
+            allowed: Allowed::parse("allow-scripts Allow-Forms outro"),
+            opaque_origin: true,
+            ancestors: vec!["https://a.com".into(), "null".into()],
+        })),
+        ToRenderer::Frames(FrameIn::Tree(vec![FrameInfo {
+            id: 2,
+            parent: 1,
+            node: 40,
+            doc: 3,
+            name: String::new(),
+            url: Some("https://a.com/x".into()),
+        }])),
+        ToRenderer::Frames(FrameIn::Opaque {
+            node: 4,
+            opaque: true,
+        }),
+        ToRenderer::Frames(FrameIn::Loaded { node: 4, gen: 2 }),
+        ToRenderer::Frames(FrameIn::Message(FrameMessage {
+            from: 1,
+            doc: 1,
+            origin: "https://a.com".into(),
+            data: "{}".into(),
+        })),
+        ToRenderer::Frames(FrameIn::Port {
+            from: 1,
+            doc: 1,
+            data: "{}".into(),
+        }),
+        ToRenderer::Frames(FrameIn::Wheel {
+            dy: -40.0,
+            smooth: true,
+        }),
+        ToRenderer::Frames(FrameIn::Focus(FocusMove::Active(true))),
+        ToRenderer::Frames(FrameIn::Focus(FocusMove::Enter { back: true })),
+        ToRenderer::Frames(FrameIn::Focus(FocusMove::After {
+            node: 9,
+            back: false,
+        })),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
         ToRenderer::Prefs(RendererPrefs {
             js: false,
@@ -478,6 +520,80 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             pid: 4242,
         },
         ToBrowser::Privileged(r#"{"op":"set","key":"appearance.theme","value":"light"}"#.into()),
+        ToBrowser::Frames(FrameOut::Open {
+            node: 7,
+            gen: 1,
+            name: "a".into(),
+            source: FrameSource::Url("https://a.com/".into()),
+            sandbox: Some(String::new()),
+            allow: "fullscreen".into(),
+            no_referrer: true,
+        }),
+        ToBrowser::Frames(FrameOut::Open {
+            node: 7,
+            gen: 2,
+            name: String::new(),
+            source: FrameSource::Inline {
+                url: "about:srcdoc".into(),
+                content_type: "text/html".into(),
+                body: b"<p>".to_vec(),
+            },
+            sandbox: None,
+            allow: String::new(),
+            no_referrer: false,
+        }),
+        ToBrowser::Frames(FrameOut::Renamed {
+            node: 7,
+            name: "b".into(),
+        }),
+        ToBrowser::Frames(FrameOut::Close(7)),
+        ToBrowser::Frames(FrameOut::Layout {
+            opaque: true,
+            capture: false,
+            slots: vec![FrameSlot {
+                node: 7,
+                width: 300.0,
+                height: 150.0,
+                matrix: [1.0, 0.0, 0.0, 1.0, 8.0, -4.0],
+                clip: IRect {
+                    x: 8,
+                    y: 0,
+                    w: 300,
+                    h: 146,
+                },
+            }],
+        }),
+        ToBrowser::Frames(FrameOut::Post {
+            to: FrameRef::Node(7),
+            target_origin: "*".into(),
+            data: "{}".into(),
+        }),
+        ToBrowser::Frames(FrameOut::Port {
+            to: 2,
+            doc: 1,
+            data: "{}".into(),
+        }),
+        ToBrowser::Frames(FrameOut::Target { seq: 5, node: 7 }),
+        ToBrowser::Frames(FrameOut::WheelUnused {
+            dy: 100.0,
+            smooth: false,
+        }),
+        ToBrowser::Frames(FrameOut::Navigate {
+            to: FrameRef::Id(ROOT_FRAME),
+            url: "https://a.com/f".into(),
+            replace: true,
+            post: Some(PostBody {
+                content_type: "application/x-www-form-urlencoded".into(),
+                body: b"a=1".to_vec(),
+            }),
+            gesture: true,
+        }),
+        ToBrowser::Frames(FrameOut::Focus {
+            node: 7,
+            enter: Some(true),
+        }),
+        ToBrowser::Frames(FrameOut::TabOut { back: false }),
+        ToBrowser::Frames(FrameOut::WindowLoad { nav: 3 }),
         ToBrowser::Devtools(r#"{"event":"Runtime.consoleAPICalled","data":{}}"#.into()),
         ToBrowser::Fetch {
             id: 1,

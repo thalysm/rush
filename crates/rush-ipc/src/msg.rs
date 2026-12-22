@@ -11,7 +11,7 @@ use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -342,6 +342,8 @@ pub enum ToRenderer {
     },
     /// Pré-visualização fechada: `afterprint` e o fim da paginação guardada.
     PrintEnd,
+    /// Quadros vivos (`<iframe>`; ver [`crate::frames`]).
+    Frames(crate::frames::FrameIn),
     Commit(Commit),
     /// Tamanho do viewport e superfície nova (`None`: soltar a memória).
     Resize {
@@ -679,6 +681,8 @@ pub enum ToBrowser {
         version: u32,
         pid: u32,
     },
+    /// Quadros vivos (`<iframe>`; ver [`crate::frames`]).
+    Frames(crate::frames::FrameOut),
     /// Resposta a [`ToRenderer::Print`].
     Printed {
         id: u32,
@@ -1378,6 +1382,11 @@ impl ToRenderer {
                 e.finish()
             }
             ToRenderer::PrintEnd => Enc::new(41).finish(),
+            ToRenderer::Frames(f) => {
+                let mut e = Enc::new(110);
+                f.put(&mut e);
+                e.finish()
+            }
         }
     }
 
@@ -1699,6 +1708,7 @@ impl ToRenderer {
                 ToRenderer::Print { id, options, job }
             }
             41 => ToRenderer::PrintEnd,
+            110 => ToRenderer::Frames(crate::frames::FrameIn::get(&mut d)?),
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1709,6 +1719,11 @@ impl ToRenderer {
 impl ToBrowser {
     pub fn encode(&self) -> Vec<u8> {
         match self {
+            ToBrowser::Frames(f) => {
+                let mut e = Enc::new(110);
+                f.put(&mut e);
+                e.finish()
+            }
             ToBrowser::Hello { version, pid } => {
                 let mut e = Enc::new(1);
                 e.u32(MAGIC);
@@ -2611,6 +2626,7 @@ impl ToBrowser {
                 ToBrowser::Printed { id, result }
             }
             80 => ToBrowser::Devtools(d.str(MAX_DEVTOOLS)?),
+            110 => ToBrowser::Frames(crate::frames::FrameOut::get(&mut d)?),
             35 => {
                 let id = d.u32()?;
                 let method = d.str(crate::platform::MAX_METHOD)?;
