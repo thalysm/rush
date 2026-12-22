@@ -1003,6 +1003,17 @@ fn layout_state(_: &mut Runtime, _: Value, _: &[Value]) -> R {
 }
 
 /// `N.viewport()` → `[largura, altura, scrollX, scrollY, alturaDoDocumento]`.
+/// `N.device()` → [imitando uma tela, px físicos por px, toque].
+fn device(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    let d = rush_css::device();
+    let vals = [
+        Value::Bool(d.is_some()),
+        Value::Number(d.map_or(1.0, |d| ((d.dpr as f64) * 1000.0).round() / 1000.0)),
+        Value::Bool(d.is_some_and(|d| d.touch)),
+    ];
+    Ok(rt.new_array(&vals))
+}
+
 fn viewport(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     let v = with(|s| {
         [
@@ -1022,10 +1033,7 @@ fn hit(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let y = num_arg(rt, args, 1)? as f32;
     let id = with(|s| {
         s.geometry_used = true;
-        if s.computed.is_none() {
-            crate::computed::ensure_styles(s);
-        }
-        crate::hit_test_in(s, &s.doc, x, y)
+        crate::geom::hits_now(s, x, y).into_iter().next()
     });
     Ok(crate::wrap::wrap_opt(rt, id))
 }
@@ -1035,10 +1043,7 @@ fn hits(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let y = num_arg(rt, args, 1)? as f32;
     let ids = with(|s| {
         s.geometry_used = true;
-        if s.computed.is_none() {
-            crate::computed::ensure_styles(s);
-        }
-        crate::hit_tests_in(s, &s.doc, x, y)
+        crate::geom::hits_now(s, x, y)
     });
     let vals: Vec<Value> = ids
         .into_iter()
@@ -1321,6 +1326,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("storageKey", storage_key, 2),
         ("storageLen", storage_len, 1),
         ("matchMedia", match_media, 1),
+        ("device", device, 0),
         ("fetch", fetch, 6),
         ("fetchAbort", fetch_abort, 1),
         ("bodyText", body_text, 1),

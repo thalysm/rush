@@ -412,6 +412,9 @@ impl App {
     }
 
     pub(super) fn run_action(&mut self, a: Action) {
+        if self.devtools_action(a) {
+            return;
+        }
         // O botão da HUD equivalente afunda (e o recarregar gira).
         self.tap_for_action(a);
         match a {
@@ -465,8 +468,13 @@ impl App {
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Print => self.open_print(),
             Action::Devtools => self.toggle_devtools(),
-            Action::NewWindow => self.shared.ask(super::windows::Request::NewWindow(Vec::new())),
-            Action::NewPrivateWindow => self.shared.ask(super::windows::Request::Private(Vec::new())),
+            Action::Screenshot => self.toggle_shot(),
+            Action::NewWindow => self
+                .shared
+                .ask(super::windows::Request::NewWindow(Vec::new())),
+            Action::NewPrivateWindow => self
+                .shared
+                .ask(super::windows::Request::Private(Vec::new())),
             Action::CloseWindow => self.request_close_window(),
             Action::MainMenu => self.open_main_menu(None),
             Action::SearchTabs => self.toggle_tab_search(),
@@ -482,7 +490,11 @@ impl App {
         if t.get(..n)
             .is_some_and(|h| h.eq_ignore_ascii_case(crate::view_source::SCHEME))
         {
-            let url = format!("{}{}", crate::view_source::SCHEME, self.resolve_typed(&t[n..]));
+            let url = format!(
+                "{}{}",
+                crate::view_source::SCHEME,
+                self.resolve_typed(&t[n..])
+            );
             if crate::view_source::target(&url).is_some() {
                 return url;
             }

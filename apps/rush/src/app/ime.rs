@@ -49,24 +49,18 @@ impl App {
                 } else if !text.is_empty() {
                     self.ime.in_page = true;
                     self.note_activation();
-                    self.send_input(
-                        InputEvent::Compose {
-                            text,
-                            commit: false,
-                        },
-                        true,
-                    );
+                    self.send_composed(InputEvent::Compose {
+                        text,
+                        commit: false,
+                    });
                 }
                 // Vazio: o `Commit` ou o `Disabled` vem logo em seguida; se
                 // não vier, a composição foi apagada tecla a tecla.
                 else if self.ime.in_page {
-                    self.send_input(
-                        InputEvent::Compose {
-                            text,
-                            commit: false,
-                        },
-                        true,
-                    );
+                    self.send_composed(InputEvent::Compose {
+                        text,
+                        commit: false,
+                    });
                 }
             }
             Ime::Commit(text) => {
@@ -77,6 +71,13 @@ impl App {
         }
     }
 
+    /// O teclado é do painel F12 (se ele está em foco) ou da página.
+    fn send_composed(&mut self, ev: InputEvent) {
+        if !self.devtools_type(ev.clone()) {
+            self.send_input(ev, true);
+        }
+    }
+
     /// Composição abandonada (outro campo, outra aba, Esc).
     pub(super) fn end_compose(&mut self) {
         if !self.ime.preedit.is_empty() {
@@ -84,13 +85,10 @@ impl App {
             self.redraw();
         }
         if std::mem::take(&mut self.ime.in_page) {
-            self.send_input(
-                InputEvent::Compose {
-                    text: String::new(),
-                    commit: true,
-                },
-                true,
-            );
+            self.send_composed(InputEvent::Compose {
+                text: String::new(),
+                commit: true,
+            });
         }
     }
 
@@ -113,13 +111,10 @@ impl App {
         } else {
             self.ime.in_page = false;
             self.note_activation();
-            self.send_input(
-                InputEvent::Compose {
-                    text: clean,
-                    commit: true,
-                },
-                true,
-            );
+            self.send_composed(InputEvent::Compose {
+                text: clean,
+                commit: true,
+            });
         }
     }
 
@@ -164,10 +159,8 @@ impl App {
         }
         self.ime.area = Some(r);
         if let Some(w) = &self.win {
-            w.window.set_ime_cursor_area(
-                LogicalPosition::new(r.x, r.y),
-                LogicalSize::new(r.w, r.h),
-            );
+            w.window
+                .set_ime_cursor_area(LogicalPosition::new(r.x, r.y), LogicalSize::new(r.w, r.h));
         }
     }
 

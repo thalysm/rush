@@ -110,6 +110,8 @@ pub enum Icon {
     FindInPage,
     Microphone,
     Camera,
+    /// Captura de tela: cantos de enquadramento e uma lente.
+    Screenshot,
     Location,
     /// Sino; `active` = há notificações (ponto).
     Bell,
@@ -139,7 +141,7 @@ pub enum Icon {
 
 impl Icon {
     /// Todos os ícones (para a folha de conferência e testes).
-    pub const ALL: [Icon; 47] = [
+    pub const ALL: [Icon; 48] = [
         Icon::Back,
         Icon::Forward,
         Icon::Reload,
@@ -168,6 +170,7 @@ impl Icon {
         Icon::FindInPage,
         Icon::Microphone,
         Icon::Camera,
+        Icon::Screenshot,
         Icon::Location,
         Icon::Bell,
         Icon::Fullscreen,
@@ -998,7 +1001,10 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             };
             pen.with(flip.then(&tr(dx, 0.0)), |pen| {
                 pen.stroke(&line((19.6, 12.0), (5.0, 12.0)));
-                pen.stroke(&round_poly_open(&[(11.2, 5.4), (4.6, 12.0), (11.2, 18.6)], 0.9));
+                pen.stroke(&round_poly_open(
+                    &[(11.2, 5.4), (4.6, 12.0), (11.2, 18.6)],
+                    0.9,
+                ));
             });
         }
         Icon::Reload => paint_reload(pen, st, t, accent),
@@ -1308,6 +1314,24 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
                     .line_to(15.6, 13.7);
                 pen.stroke(&lens);
             });
+        }
+        Icon::Screenshot => {
+            // Os cantos fecham um pouco e a lente cresce com o mouse.
+            let pull = 0.9 * st.hover;
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let f =
+                    |x: f32, y: f32| (12.0 + sx * (12.0 - x - pull), 12.0 + sy * (12.0 - y - pull));
+                pen.stroke(&round_poly_open(
+                    &[f(3.8, 8.4), f(3.8, 3.8), f(8.4, 3.8)],
+                    2.2,
+                ));
+            }
+            let mut lens = Path::new();
+            lens.circle(12.0, 12.0, 3.1 + 0.6 * st.hover);
+            pen.body(&lens);
+            if st.active > 0.01 {
+                pen.fill(&lens, accent.fade(0.5 * st.active));
+            }
         }
         Icon::Location => {
             let hop = hover_age.map_or(0.0, |a| ease::hump(a / 0.32));
@@ -1646,7 +1670,10 @@ fn paint_star(pen: &mut Pen, st: &IconState, accent: Color) {
             pen.fill(&shape, gold.fade(st.active));
         }
         if st.active < 0.99 {
-            pen.fill(&shape, line_col.fade((0.14 + 0.12 * st.hover) * (1.0 - st.active)));
+            pen.fill(
+                &shape,
+                line_col.fade((0.14 + 0.12 * st.hover) * (1.0 - st.active)),
+            );
         }
         pen.stroke_c(&shape, line_col);
     });

@@ -322,6 +322,8 @@ pub struct Pumped {
     pub url: Option<String>,
     /// Rolagem pedida (`scrollTo`), px CSS do documento.
     pub scroll_y: Option<f32>,
+    /// Caixas com rolagem própria que o JS rolou.
+    pub box_scrolls: Vec<(rush_dom::NodeId, [f32; 2])>,
     /// `document.title` mudou.
     pub title: Option<String>,
     /// Texto copiado/recortado para a área de transferência do navegador.
@@ -346,6 +348,14 @@ pub struct PageJs {
     title: String,
     scroll_y: f32,
     last_layout: Option<Instant>,
+    /// Um layout feito fora do `pump` deu por pintadas mudanças do documento
+    /// que o motor ainda não viu (feitas por um ouvinte nesta mesma volta do
+    /// laço): o próximo `pump` avisa.
+    unseen: bool,
+    /// O alvo do ponteiro veio de quem embute ([`PageJs::aim`]).
+    aimed: bool,
+    /// O último `pump` encontrou o layout do motor pronto.
+    live_boxes: bool,
     layout_cost: Duration,
     /// `RUSH_PROFILE_RENDERER`: pumps lentos no stderr.
     profile: bool,
@@ -381,6 +391,9 @@ impl PageJs {
             title: page.title.clone(),
             scroll_y: 0.0,
             last_layout: None,
+            unseen: false,
+            aimed: false,
+            live_boxes: false,
             layout_cost: Duration::ZERO,
             profile: std::env::var_os("RUSH_PROFILE_RENDERER").is_some(),
         }
@@ -467,6 +480,7 @@ impl PageJs {
             self.scroll_y = scroll_y;
             web.scrolled(page, 0.0, scroll_y);
         }
+        web.fire_box_scrolls(page);
         let t1 = Instant::now();
         web.run_tasks(page, Duration::from_millis(8));
         let t2 = Instant::now();
@@ -499,7 +513,12 @@ impl PageJs {
             self.scroll_y = y;
             out.scroll_y = Some(y);
         }
-        if web.is_dirty(page) {
+        // Sem layout do motor, o pedido espera por ele.
+        if live_boxes {
+            out.box_scrolls = web.take_box_scroll_requests();
+        }
+        self.live_boxes = live_boxes;
+        if web.is_dirty(page) || std::mem::take(&mut self.unseen) {
             out.dirty = true;
             // Geometria para os scripts (e observadores de interseção), no
             // máximo a cada max(100 ms, 4 × o custo do último layout)
@@ -541,6 +560,9 @@ impl PageJs {
 
     /// Quando a página precisa rodar de novo (timers, quadro de animação).
     pub fn next_wake(&self) -> Option<Instant> {
+        if self.live_boxes && self.web.has_box_scroll_requests() {
+            return Some(Instant::now());
+        }
         let at = self.web.next_wake_time()?;
         let wait = (at - self.web.now()).max(0.0);
         Some(Instant::now() + Duration::from_secs_f64(wait / 1000.0))
@@ -639,10 +661,7 @@ impl PageJs {
         viewport: (f32, f32),
         m: &dyn TextMeasurer,
     ) -> bool {
-        if !self.web.boxes_current(page) {
-            let _ = self.web.layout(page, viewport.0, viewport.1, m);
-            self.last_layout = Some(Instant::now());
-        }
+        self.boxes_for_click(page, viewport, m);
         self.web.mouse_down(page, x, y, button, mods)
     }
 
@@ -657,11 +676,34 @@ impl PageJs {
         viewport: (f32, f32),
         m: &dyn TextMeasurer,
     ) -> bool {
-        if !self.web.boxes_current(page) {
-            let _ = self.web.layout(page, viewport.0, viewport.1, m);
-            self.last_layout = Some(Instant::now());
-        }
+        self.boxes_for_click(page, viewport, m);
         self.web.mouse_up(page, x, y, button, mods)
+    }
+
+    /// O modo responsivo trocou a tela imitada.
+    pub fn device_changed(&mut self, page: &mut Page) {
+        self.web.device_changed(page);
+    }
+
+    /// Gesto de toque (ver [`WebRuntime::touch`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn touch(
+        &mut self,
+        page: &mut Page,
+        phase: rush_webapi::TouchPhase,
+        x: f32,
+        y: f32,
+        mods: Modifiers,
+        scrolling: bool,
+        viewport: (f32, f32),
+        m: &dyn TextMeasurer,
+    ) -> bool {
+        self.boxes_for_click(page, viewport, m);
+        self.web.touch(page, phase, x, y, mods, scrolling)
+    }
+
+    pub fn set_tapping(&mut self, on: bool) {
+        self.web.set_tapping(on);
     }
 
     /// Ponteiro sobre a página (só com as caixas em dia: nada de layout
@@ -717,6 +759,21 @@ impl PageJs {
         self.web.set_selection_text(text);
     }
 
+    /// Elemento pintado sob o ponteiro (alvo do próximo evento de mouse).
+    pub fn aim(&mut self, target: Option<rush_dom::NodeId>) {
+        self.aimed = target.is_some();
+        self.web.aim(target);
+    }
+
+    /// Caixas em dia para achar o alvo do clique, se quem embute não o disse.
+    fn boxes_for_click(&mut self, page: &mut Page, viewport: (f32, f32), m: &dyn TextMeasurer) {
+        if !self.aimed && !self.web.boxes_current(page) {
+            self.unseen |= self.web.is_dirty(page);
+            let _ = self.web.layout(page, viewport.0, viewport.1, m);
+            self.last_layout = Some(Instant::now());
+        }
+    }
+
     pub fn take_selection_cleared(&mut self) -> bool {
         self.web.take_selection_cleared()
     }
@@ -729,6 +786,7 @@ impl PageJs {
 
     /// Compartilha as caixas de `Live` com o runtime JS para evitar layouts duplicados.
     pub fn sync_boxes(&mut self, page: &Page, live: &Live) {
+        self.unseen |= self.web.is_dirty(page);
         let boxes = live
             .anchors()
             .iter()
@@ -745,7 +803,15 @@ impl PageJs {
                 )
             })
             .collect();
-        self.web.set_boxes(page, live.tree.height, boxes);
+        self.web
+            .set_boxes(page, live.tree.height, boxes, &live.tree.scrolls);
+    }
+
+    /// O motor refez o layout do zero: as caixas voltam para onde estavam.
+    pub fn restore_box_scrolls(&mut self, live: &mut Live) {
+        for (n, to) in self.web.restore_box_scrolls() {
+            live.set_box_scroll(n, to);
+        }
     }
 
     /// Roda o coletor do JS e limpa fontes de scripts em cache (chamado ao

@@ -21,6 +21,8 @@ use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::Key;
 use winit::window::CursorIcon;
 
+use super::device::{Device, Edge};
+use super::panels::bare_host;
 use super::{card_px, key_name, App};
 use crate::host::{Host, HostEvent};
 use crate::json::Json;
@@ -38,7 +40,7 @@ const MIN_PAGE: f32 = 180.0;
 
 /// Painel aberto numa aba.
 pub(super) struct Pane {
-    host: Option<Host>,
+    pub host: Option<Host>,
     shown: bool,
     px: Vec<u32>,
     size: (u32, u32),
@@ -59,6 +61,26 @@ pub(super) struct Pane {
     preserve: bool,
     archive: Vec<Json>,
     no_cache: bool,
+    /// Tela imitada (modo responsivo), a borda dela em arraste e o que o
+    /// painel já sabe.
+    pub device: Option<Device>,
+    pub device_drag: Option<Edge>,
+    pub device_told: String,
+    /// Último `Debugger.configure` do painel: vai antes da página num
+    /// processo novo, senão os primeiros scripts rodariam sem parar.
+    debug: Option<Json>,
+    /// A página está parada no depurador.
+    paused: bool,
+}
+
+/// Processo novo da aba: já nasce com a tela imitada pelo painel.
+pub(super) fn greet(h: &Host, p: Option<&Pane>) {
+    if let Some(d) = p.and_then(|p| p.device.as_ref()) {
+        h.send(&Device::message(Some(d)));
+    }
+    if let Some(c) = p.and_then(|p| p.debug.as_ref()) {
+        h.send(&agent_cmd("Debugger.configure", c.clone()));
+    }
 }
 
 impl Pane {
@@ -86,8 +108,12 @@ pub(super) enum Route {
 /// Roteamento pelo prefixo do método.
 pub(super) fn route(method: &str) -> Route {
     match method.split('.').next().unwrap_or("") {
-        "Network" | "Pane" => Route::Browser,
-        "Storage" if method != "Storage.session" => Route::Browser,
+        "Network" | "Pane" | "Device" => Route::Browser,
+        // O armazenamento da página é lido e escrito na própria página (ela
+        // tem a cópia viva e avisa as outras abas da origem).
+        "Storage" if !matches!(method, "Storage.local" | "Storage.session" | "Storage.edit") => {
+            Route::Browser
+        }
         _ => Route::Agent,
     }
 }
@@ -131,11 +157,11 @@ fn agent_cmd(method: &str, params: Json) -> ToRenderer {
 }
 
 impl App {
-    fn pane(&self, id: TabId) -> Option<&Pane> {
+    pub(super) fn pane(&self, id: TabId) -> Option<&Pane> {
         self.tabs.get(id)?.content.as_ref()?.devtools.as_deref()
     }
 
-    fn pane_mut(&mut self, id: TabId) -> Option<&mut Pane> {
+    pub(super) fn pane_mut(&mut self, id: TabId) -> Option<&mut Pane> {
         self.tabs
             .get_mut(id)?
             .content
@@ -144,13 +170,13 @@ impl App {
             .as_deref_mut()
     }
 
-    fn active_pane(&self) -> Option<&Pane> {
+    pub(super) fn active_pane(&self) -> Option<&Pane> {
         (!self.tabs.is_empty())
             .then(|| self.tabs.active().id)
             .and_then(|id| self.pane(id))
     }
 
-    fn active_pane_mut(&mut self) -> Option<&mut Pane> {
+    pub(super) fn active_pane_mut(&mut self) -> Option<&mut Pane> {
         let id = (!self.tabs.is_empty()).then(|| self.tabs.active().id)?;
         self.pane_mut(id)
     }
@@ -208,6 +234,11 @@ impl App {
             preserve: false,
             archive: Vec::new(),
             no_cache: false,
+            device: None,
+            device_drag: None,
+            device_told: String::new(),
+            debug: None,
+            paused: false,
         }));
         self.page_valid = false;
         self.full = true;
@@ -224,6 +255,7 @@ impl App {
         }
         if let Some(h) = c.host.as_ref() {
             h.send(&agent_cmd("Agent.attach", Json::obj().with("on", false)));
+            h.send(&Device::message(None));
             let log = h.netlog();
             log.detailed
                 .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -263,10 +295,10 @@ impl App {
     /// Área da divisória (entre a página e o painel), px lógicos.
     fn devtools_splitter(g: &Geom) -> Option<Rect> {
         let d = g.devtools?;
-        Some(if d.x > g.card.right() - 1.0 {
-            Rect::new(g.card.right(), d.y, d.x - g.card.right(), d.h)
+        Some(if d.x > g.stage.right() - 1.0 {
+            Rect::new(g.stage.right(), d.y, d.x - g.stage.right(), d.h)
         } else {
-            Rect::new(d.x, g.card.bottom(), d.w, d.y - g.card.bottom())
+            Rect::new(d.x, g.stage.bottom(), d.w, d.y - g.stage.bottom())
         })
     }
 
@@ -304,6 +336,7 @@ impl App {
             if let Some(hid) = tab_host {
                 if hid != p.attached_to {
                     p.attached_to = hid;
+                    p.paused = false;
                     attach.push(t.id);
                 }
             }
@@ -340,6 +373,7 @@ impl App {
         for id in attach {
             self.devtools_attach(id);
         }
+        self.device_report();
         if changed {
             self.full = true;
         }
@@ -477,6 +511,41 @@ impl App {
         if let Some(env) = envelope(text) {
             h.send(&ToRenderer::Privileged(env));
         }
+        let paused = if text.starts_with("{\"event\":\"Debugger.paused\"") {
+            true
+        } else if text.starts_with("{\"event\":\"Debugger.resumed\"") {
+            false
+        } else {
+            return;
+        };
+        if let Some(p) = self.pane_mut(tab) {
+            p.paused = paused;
+            // F8, F10 e F11 já valem sem um clique no painel.
+            p.focus |= paused;
+            self.full = true;
+            self.redraw();
+        }
+    }
+
+    /// Véu e aviso sobre a página parada no depurador.
+    pub(super) fn devtools_paint_paused(&self, p: &mut crate::ui::Painter, card: Rect) {
+        if !self.active_pane().is_some_and(|p| p.paused) {
+            return;
+        }
+        let th = self.cfg.theme;
+        p.rect(card, rush_gfx::Color::rgba(0, 0, 0, 70));
+        let f = rush_gfx::FontSpec::new(12.5);
+        let msg = "Página parada no depurador. F8 continua, F10 avança";
+        let w = p.measure(msg, f) + 28.0;
+        let r = Rect::new(
+            card.x + ((card.w - w) / 2.0).max(4.0),
+            card.y + 14.0,
+            w,
+            30.0,
+        );
+        p.rrect(r.outset(1.0), 16.0, th.outline);
+        p.rrect(r, 15.0, th.popup);
+        p.text(r.x + 14.0, r.y + 19.5, msg, f, th.text);
     }
 
     fn devtools_send(&self, tab: TabId, msg: String) {
@@ -513,6 +582,11 @@ impl App {
                 let method = req.str("method").unwrap_or("").to_string();
                 let params = req.body.get("params").cloned().unwrap_or_else(Json::obj);
                 let id = req.id;
+                if method == "Debugger.configure" {
+                    if let Some(p) = self.pane_mut(tab) {
+                        p.debug = Some(params.clone());
+                    }
+                }
                 if route(&method) == Route::Browser {
                     let r = self.devtools_browser_call(tab, &method, &params);
                     self.devtools_send(tab, reply(id, r));
@@ -558,8 +632,17 @@ impl App {
                 .with("url", url.as_str())
                 .with("title", title.as_str())
                 .with("dock", self.cfg.s.devtools.dock.as_str())),
+            "Device.set" | "Device.get" => self.device_call(tab, method, params),
             "Pane.close" => {
                 self.close_devtools(tab);
+                Ok(Json::Bool(true))
+            }
+            "Pane.reload" => {
+                self.reload_tab(tab);
+                Ok(Json::Bool(true))
+            }
+            "Pane.copy" => {
+                rush_sys::clipboard_set(params.get_str("text").unwrap_or(""));
                 Ok(Json::Bool(true))
             }
             "Pane.dock" => {
@@ -612,7 +695,7 @@ impl App {
                 Ok(Json::Bool(on))
             }
             "Storage.cookies" => {
-                let h = rush_core::display_host(&url).to_string();
+                let h = bare_host(&url);
                 let list = if h.is_empty() || origin.is_empty() {
                     Vec::new()
                 } else {
@@ -629,20 +712,83 @@ impl App {
                                 .with("expires", c.expires.map_or(Json::Null, Json::from))
                                 .with("secure", c.secure)
                                 .with("httpOnly", c.http_only)
+                                .with("hostOnly", c.host_only)
+                                .with("sameSite", c.same_site)
                         })
                         .collect(),
                 ))
             }
-            "Storage.local" => {
-                if origin.is_empty() || origin == "null" {
-                    return Ok(Json::Arr(Vec::new()));
-                }
-                let list = crate::storage::shared_storage().load_origin(&origin);
-                Ok(Json::Arr(
-                    list.into_iter()
-                        .map(|(k, v)| Json::Arr(vec![Json::str(k), Json::str(v)]))
-                        .collect(),
+            "Storage.setCookie" => {
+                let text = |k: &str| params.get_str(k).unwrap_or("").to_string();
+                let c = rush_net::CookieInfo {
+                    name: text("name"),
+                    value: text("value"),
+                    domain: text("domain"),
+                    path: Some(text("path"))
+                        .filter(|p| p.starts_with('/'))
+                        .unwrap_or_else(|| "/".into()),
+                    expires: params.num("expires").map(|n| n as i64),
+                    secure: params.bool("secure").unwrap_or(false),
+                    http_only: params.bool("httpOnly").unwrap_or(false),
+                    host_only: params.bool("hostOnly").unwrap_or(true),
+                    same_site: match params.get_str("sameSite").unwrap_or("") {
+                        "Strict" => "Strict",
+                        "Lax" => "Lax",
+                        "None" => "None",
+                        _ => "",
+                    },
+                };
+                let old = params.get("old").and_then(|o| {
+                    Some((o.get_str("name")?, o.get_str("domain")?, o.get_str("path")?))
+                });
+                // Um cookie de outro subdomínio do site é editado como se
+                // viesse dele.
+                let bare = bare_host(&url);
+                let host = if c.host_only && !c.domain.is_empty() {
+                    c.domain.as_str()
+                } else {
+                    bare.as_str()
+                };
+                let ours = self
+                    .loader
+                    .net
+                    .cookies_for_site(&bare)
+                    .iter()
+                    .any(|k| k.domain == host);
+                let from = match url.split_once("://") {
+                    Some((scheme, _)) if ours && host != bare => {
+                        format!("{scheme}://{host}/")
+                    }
+                    _ => url.clone(),
+                };
+                self.loader.net.edit_cookie(&from, old, &c)?;
+                Ok(Json::Bool(true))
+            }
+            "Storage.deleteCookie" => {
+                let host = bare_host(&url);
+                let (name, domain, path) = (
+                    params.get_str("name").unwrap_or(""),
+                    params.get_str("domain").unwrap_or(""),
+                    params.get_str("path").unwrap_or("/"),
+                );
+                // Só cookies do site da aba.
+                let ours = self
+                    .loader
+                    .net
+                    .cookies_for_site(&host)
+                    .iter()
+                    .any(|k| k.name == name && k.domain == domain && k.path == path);
+                Ok(Json::Bool(
+                    ours && self.loader.net.delete_cookie(name, domain, path),
                 ))
+            }
+            "Storage.clearCookies" => {
+                let host = bare_host(&url);
+                if host.is_empty() || origin.is_empty() {
+                    return Err("esta página não tem cookies".into());
+                }
+                let n = self.loader.net.clear_cookies_where(None, Some(&host));
+                Ok(Json::Num(n as f64))
             }
             "Storage.inspect" => {
                 if origin.is_empty() || origin == "null" {
@@ -749,6 +895,14 @@ impl App {
                 };
                 c.fill_round_rect(grip, s, col);
             }
+            let col = if p.device_drag.is_some() {
+                th.accent
+            } else {
+                Color::rgba(th.dim.r, th.dim.g, th.dim.b, 140)
+            };
+            for r in self.device_grips(g) {
+                c.fill_round_rect(Rect::new(r.x * s, r.y * s, r.w * s, r.h * s), s, col);
+            }
         }
     }
 
@@ -760,12 +914,14 @@ impl App {
         let g = self.geom();
         let (x, y) = self.mouse;
         if p.drag.is_some() || Self::devtools_splitter(&g).is_some_and(|r| r.contains(x, y)) {
-            let vertical = g.devtools.is_some_and(|d| d.x > g.card.right() - 1.0);
+            let vertical = g.devtools.is_some_and(|d| d.x > g.stage.right() - 1.0);
             w.window.set_cursor(if vertical {
                 CursorIcon::EwResize
             } else {
                 CursorIcon::NsResize
             });
+        } else if let Some(c) = self.device_cursor() {
+            w.window.set_cursor(c);
         } else if p.mouse_in {
             w.window.set_cursor(match p.cursor {
                 Cursor::Pointer => CursorIcon::Pointer,
@@ -802,6 +958,10 @@ impl App {
             self.redraw();
             return true;
         }
+        if self.device_drag(x, y) {
+            self.devtools_cursor();
+            return true;
+        }
         let inside = dev.contains(x, y);
         let was = self.active_pane().is_some_and(|p| p.mouse_in);
         let down = self.active_pane().is_some_and(|p| p.mouse_down);
@@ -823,7 +983,9 @@ impl App {
         if was {
             self.devtools_input(InputEvent::MouseLeave);
         }
-        if Self::devtools_splitter(&g).is_some_and(|r| r.contains(x, y)) {
+        if Self::devtools_splitter(&g).is_some_and(|r| r.contains(x, y))
+            || self.device_cursor().is_some()
+        {
             self.devtools_cursor();
             return true;
         }
@@ -849,6 +1011,9 @@ impl App {
             }
             self.full = true;
             self.redraw();
+            return true;
+        }
+        if self.device_press(button) {
             return true;
         }
         if !dev.contains(x, y) {
@@ -880,6 +1045,11 @@ impl App {
     }
 
     pub(super) fn devtools_release(&mut self, button: MouseButton) -> bool {
+        if self.device_release() {
+            self.full = true;
+            self.redraw();
+            return true;
+        }
         let Some(p) = self.active_pane() else {
             return false;
         };
@@ -978,6 +1148,43 @@ impl App {
         true
     }
 
+    /// Tecla de um roteiro de teste para o painel, se ele está em foco.
+    pub(super) fn devtools_type(&mut self, ev: InputEvent) -> bool {
+        let focus = self.active_pane().is_some_and(|p| p.focus) && !self.url_focus;
+        if focus {
+            self.devtools_input(ev);
+        }
+        focus
+    }
+
+    /// Com o painel em foco, alguns atalhos do navegador são dele (a busca
+    /// na árvore em vez da busca na página). `true` se ficou com o painel.
+    pub(super) fn devtools_action(&mut self, a: crate::shortcuts::Action) -> bool {
+        let (key, ctrl, shift) = match a {
+            crate::shortcuts::Action::Find => ("f", true, false),
+            // Com o teclado no painel, é o modo de tela responsiva.
+            crate::shortcuts::Action::MuteTab => ("M", true, true),
+            // Parada, F11 entra na função em vez de encher a tela.
+            crate::shortcuts::Action::Fullscreen
+                if self.active_pane().is_some_and(|p| p.paused) =>
+            {
+                ("F11", false, false)
+            }
+            _ => return false,
+        };
+        self.devtools_type(InputEvent::KeyDown {
+            key: key.into(),
+            code: String::new(),
+            text: String::new(),
+            mods: Mods {
+                ctrl,
+                shift,
+                ..Default::default()
+            },
+            repeat: false,
+        })
+    }
+
     /// "Inspecionar" do menu de contexto: abre o painel e escolhe o
     /// elemento sob o ponto (px CSS da página).
     pub(super) fn devtools_inspect_at(&mut self, x: f32, y: f32) {
@@ -1006,6 +1213,9 @@ mod tests {
         assert_eq!(route("CSS.getMatched"), Route::Agent);
         assert_eq!(route("Runtime.evaluate"), Route::Agent);
         assert_eq!(route("Storage.session"), Route::Agent);
+        assert_eq!(route("Storage.edit"), Route::Agent);
+        assert_eq!(route("Storage.setCookie"), Route::Browser);
+        assert_eq!(route("Device.set"), Route::Browser);
         assert_eq!(route("Network.list"), Route::Browser);
         assert_eq!(route("Storage.cookies"), Route::Browser);
         assert_eq!(route("Pane.close"), Route::Browser);

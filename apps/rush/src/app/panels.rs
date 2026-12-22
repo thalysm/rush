@@ -231,6 +231,7 @@ impl MenuAction {
                 Action::ZoomOut => Icon::ZoomOut,
                 Action::ZoomReset => Icon::Search,
                 Action::Fullscreen => Icon::Fullscreen,
+                Action::Screenshot => Icon::Screenshot,
                 Action::ViewSource => Icon::Reader,
                 Action::Devtools => Icon::Extensions,
                 Action::ClearData => Icon::Shield,
@@ -398,7 +399,13 @@ impl App {
         }
     }
 
-    pub(super) fn push_toast(&mut self, title: String, body: String, tab: Option<TabId>, error: bool) {
+    pub(super) fn push_toast(
+        &mut self,
+        title: String,
+        body: String,
+        tab: Option<TabId>,
+        error: bool,
+    ) {
         self.x.toasts.push(Toast {
             title,
             body,
@@ -858,6 +865,7 @@ impl App {
             || self.drop_at.is_some()
             || self.x.drag.as_ref().is_some_and(|d| d.active)
             || self.ctx_menu.is_some()
+            || self.shot.is_some()
             || self.top.open
             || self.ui_anim.top_amount() > 0.0
     }

@@ -8,10 +8,11 @@
 
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
 use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
+use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 10;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -470,6 +471,11 @@ pub enum ToRenderer {
     /// inspecionada (JSON `{id, method, params}`; `about:devtools` manda, o
     /// navegador repassa). O JS da página nunca vê estas mensagens.
     Devtools(String),
+    /// Captura de tela (`shot.rs`).
+    Shot(ShotCmd),
+    /// Tela imitada pelo modo responsivo (`None`: a de verdade). O tamanho
+    /// vem no `Viewport`; aqui, px físicos por px CSS e toque.
+    Device(Option<(f32, bool)>),
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -848,6 +854,8 @@ pub enum ToBrowser {
     /// do agente das ferramentas de desenvolvedor. O navegador só repassa a
     /// um `about:devtools` ligado a esta aba; sem ninguém olhando, descarta.
     Devtools(String),
+    /// Captura de tela: elemento apontado e faixas de pixels (`shot.rs`).
+    Shot(ShotEvent),
 }
 
 // --------------------------------------------------------------- validação
@@ -1304,6 +1312,18 @@ impl ToRenderer {
                 e.str(m);
                 e.finish()
             }
+            ToRenderer::Shot(c) => {
+                let mut e = Enc::new(81);
+                crate::shot::put_cmd(&mut e, c);
+                e.finish()
+            }
+            ToRenderer::Device(v) => {
+                let mut e = Enc::new(82);
+                let (dpr, touch) = v.unwrap_or((0.0, false));
+                e.f32(dpr);
+                e.bool(touch);
+                e.finish()
+            }
             ToRenderer::WindowClosed(id) => {
                 let mut e = Enc::new(96);
                 e.u32(*id);
@@ -1642,6 +1662,11 @@ impl ToRenderer {
             64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
             96 => ToRenderer::WindowClosed(d.u32()?),
             80 => ToRenderer::Devtools(d.str(MAX_DEVTOOLS)?),
+            81 => ToRenderer::Shot(crate::shot::get_cmd(&mut d)?),
+            82 => {
+                let (dpr, touch) = (d.f32()?, d.bool()?);
+                ToRenderer::Device((dpr > 0.0).then_some((dpr, touch)))
+            }
             65 => {
                 let js = d.bool()?;
                 let reduced_motion = d.bool()?;
@@ -2170,6 +2195,11 @@ impl ToBrowser {
                 e.str(m);
                 e.finish()
             }
+            ToBrowser::Shot(v) => {
+                let mut e = Enc::new(81);
+                crate::shot::put_event(&mut e, v);
+                e.finish()
+            }
             ToBrowser::Platform { id, method, args } => {
                 let mut e = Enc::new(35);
                 e.u32(*id);
@@ -2626,6 +2656,7 @@ impl ToBrowser {
                 ToBrowser::Printed { id, result }
             }
             80 => ToBrowser::Devtools(d.str(MAX_DEVTOOLS)?),
+            81 => ToBrowser::Shot(crate::shot::get_event(&mut d)?),
             110 => ToBrowser::Frames(crate::frames::FrameOut::get(&mut d)?),
             35 => {
                 let id = d.u32()?;

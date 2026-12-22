@@ -16,6 +16,7 @@ pub mod eme;
 pub mod frames;
 pub mod msg;
 pub mod platform;
+pub mod shot;
 pub mod wire;
 
 use std::collections::VecDeque;
@@ -24,6 +25,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 pub use msg::*;
 pub use platform::{PVal, PermissionKind, PermissionState};
+pub use shot::*;
 pub use wire::DecodeError;
 
 /// Escreve uma mensagem já codificada (`encode()`, com o prefixo) e esvazia

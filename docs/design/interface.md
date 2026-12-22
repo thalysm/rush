@@ -58,6 +58,38 @@ Um pássaro rompendo as ondas de Mach. `rush-logo.svg` vale de 40 px para cima;
 mude o desenho lá, não nos arquivos gerados. O logo mantém as cores próprias em
 qualquer tema.
 
+## Captura de tela
+
+`Ctrl Shift S`, o ícone do rodapé, o menu principal ou o menu da página. Código:
+`apps/rush/src/app/shot.rs` e `renderer/shot.rs`.
+
+- A página congela e escurece. O elemento sob o mouse fica aceso; um clique o
+  escolhe, arrastar faz uma área livre. No alto, "Página inteira" e "Área visível".
+- A seleção tem 8 alças, o tamanho em px ao lado e a barra Cancelar, Copiar e
+  Baixar. Setas movem 1 px (com `Shift`, 10 px); `Ctrl` + setas redimensionam;
+  `Esc` cancela e `Enter` copia. Arrastar até a borda rola a página.
+- Página inteira e área visível mostram a prévia antes. A página inteira é rasterizada
+  de novo, com imagens preguiçosas carregadas e elementos `fixed`/`sticky` uma vez só.
+- Vídeo protegido por DRM sai preto: o sistema não entrega esses pixels.
+- Durante a captura a faixa do topo não desce.
+
+## Ferramentas de desenvolvedor
+
+`F12`, encaixadas à direita ou embaixo. Código: `apps/rush/src/app/devtools.rs`,
+`renderer/devtools.rs` e `pages/devtools*`.
+
+- Abas que não cabem vão para o menu "»".
+- Elementos: `Ctrl F` busca por texto, seletor CSS ou XPath; o menu do nó copia,
+  edita como HTML, esconde e força `:hover`, `:active` e `:focus`; a marca "grid" ou
+  "flex" ao lado do nó liga o realce do contêiner.
+- Fontes: scripts e folhas da página. Clique no número da linha põe um ponto de
+  parada (botão direito: condição). `F8` continua ou pausa, `F10` avança, `F11`
+  entra, `Shift F11` sai; dois cliques num valor o trocam; o console avalia no
+  quadro escolhido. O depurador vale para o que carregar depois de ligado.
+- Tela responsiva: o botão ao lado do seletor, ou `Ctrl Shift M` com o teclado no painel
+  (fora dele o atalho é "silenciar aba"). Telas prontas, tamanho livre pelas alças,
+  girar, DPR e toque.
+
 ## Ícones e movimento
 
 - Ícones próprios (`apps/rush/src/icons.rs`), desenhados com caminhos numa grade de

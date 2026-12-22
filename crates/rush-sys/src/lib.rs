@@ -93,8 +93,8 @@ impl DropTarget {
 
 mod desktop;
 pub mod instance;
-pub mod register;
 pub mod print;
+pub mod register;
 pub mod shell;
 pub use desktop::{pick_folder_dialog, save_file_dialog, system_prefers_light};
 pub use shell::{
@@ -370,6 +370,58 @@ pub fn clipboard_get() -> Option<String> {
 /// Escreve texto Unicode na área de transferência do sistema.
 pub fn clipboard_set(text: &str) {
     imp::clipboard_set(text)
+}
+
+/// Põe uma imagem na área de transferência em dois formatos: `PNG`
+/// (registrado; editores e navegadores leem sem perda) e `CF_DIBV5` (todo o
+/// resto do Windows). `px` são `0xAARRGGBB` linha a linha, tratados como
+/// opacos; `png` é o arquivo já codificado.
+pub fn clipboard_set_image(png: &[u8], px: &[u32], w: u32, h: u32) -> std::io::Result<()> {
+    if w == 0 || h == 0 || px.len() != w as usize * h as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "imagem vazia",
+        ));
+    }
+    imp::clipboard_set_image(png, &dib_v5(px, w, h))
+}
+
+/// Tamanho do `BITMAPV5HEADER`.
+const V5_HEADER: usize = 124;
+
+/// `BITMAPV5HEADER` + pixels BGRA de 32 bits, de baixo para cima (a ordem
+/// que todos os programas entendem), em sRGB.
+fn dib_v5(px: &[u32], w: u32, h: u32) -> Vec<u8> {
+    let size = px.len() * 4;
+    let mut b = Vec::with_capacity(V5_HEADER + size);
+    let mut u32le = |v: u32| b.extend_from_slice(&v.to_le_bytes());
+    u32le(V5_HEADER as u32);
+    u32le(w);
+    u32le(h);
+    u32le(1 | 32 << 16); // 1 plano, 32 bits
+    u32le(3); // BI_BITFIELDS
+    u32le(size as u32);
+    u32le(3780); // 96 DPI em px por metro
+    u32le(3780);
+    u32le(0);
+    u32le(0);
+    for mask in [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000u32] {
+        u32le(mask);
+    }
+    u32le(u32::from_be_bytes(*b"sRGB"));
+    for _ in 0..9 + 3 {
+        u32le(0); // primárias e gama (ignorados em sRGB)
+    }
+    u32le(4); // LCS_GM_IMAGES
+    for _ in 0..3 {
+        u32le(0); // perfil e reservado
+    }
+    for row in px.chunks_exact(w as usize).rev() {
+        for p in row {
+            b.extend_from_slice(&(p | 0xff00_0000).to_le_bytes());
+        }
+    }
+    b
 }
 
 /// Ajusta a resolução do timer do sistema para 1 ms no Windows (`timeBeginPeriod(1)`),
@@ -811,5 +863,57 @@ mod tests {
             assert_ne!(e, ToastEvent::Failed);
         }
         toast_close(id);
+    }
+}
+
+#[cfg(test)]
+mod dib_tests {
+    use super::*;
+
+    /// Leitura de volta, como faz quem cola.
+    fn parse_dib_v5(b: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
+        let at = |i: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?))
+        };
+        let header = at(0)? as usize;
+        let (w, h) = (at(4)?, at(8)? as i32);
+        if header < V5_HEADER || at(12)? >> 16 != 32 || w == 0 || w > 1 << 16 {
+            return None;
+        }
+        let rows = h.unsigned_abs();
+        let n = (w as usize).checked_mul(rows as usize)?;
+        let data = b.get(header..header.checked_add(n.checked_mul(4)?)?)?;
+        let mut px: Vec<u32> = data
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        if h > 0 {
+            px = px
+                .chunks_exact(w as usize)
+                .rev()
+                .flatten()
+                .copied()
+                .collect();
+        }
+        Some((w, rows, px))
+    }
+
+    #[test]
+    fn dib_v5_round_trips_and_is_bottom_up() {
+        let px = [
+            0xff11_2233,
+            0xff44_5566,
+            0xff77_8899,
+            0xffaa_bbcc,
+            0xff00_0001,
+            0xffff_ffff,
+        ];
+        let b = dib_v5(&px, 2, 3);
+        assert_eq!(b.len(), V5_HEADER + 24);
+        // A última linha vem primeiro, em BGRA.
+        assert_eq!(b[V5_HEADER..V5_HEADER + 4], [0x01, 0x00, 0x00, 0xff]);
+        assert_eq!(parse_dib_v5(&b), Some((2, 3, px.to_vec())));
+        assert_eq!(parse_dib_v5(&b[..b.len() - 1]), None);
+        assert!(clipboard_set_image(&[], &px, 2, 2).is_err());
     }
 }

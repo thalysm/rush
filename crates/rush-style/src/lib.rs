@@ -10,9 +10,11 @@ mod apply;
 mod computed;
 mod ext;
 mod fx;
+pub mod hit;
 pub mod inspect;
 mod invalidation;
 mod pseudo;
+pub mod state;
 mod units;
 
 use fx::FxMap;
@@ -517,8 +519,15 @@ pub fn caret() -> Option<(NodeId, usize)> {
 /// `new`: eles, os ancestrais (`:focus-within`), os descendentes
 /// (`group-focus:`) e os irmãos seguintes com os descendentes (`peer-focus:`).
 pub fn focus_affected(doc: &Document, old: Option<NodeId>, new: Option<NodeId>) -> Vec<NodeId> {
+    let list: Vec<NodeId> = [old, new].into_iter().flatten().collect();
+    states_affected(doc, &list)
+}
+
+/// Quem pode mudar de estilo quando um estado muda em `nodes`: eles, os
+/// ancestrais, os descendentes e os irmãos seguintes (com os descendentes).
+pub fn states_affected(doc: &Document, nodes: &[NodeId]) -> Vec<NodeId> {
     let mut out = Vec::new();
-    for n in [old, new].into_iter().flatten() {
+    for &n in nodes {
         if doc.element(n).is_none() {
             continue;
         }
@@ -542,7 +551,7 @@ pub fn focus_affected(doc: &Document, old: Option<NodeId>, new: Option<NodeId>) 
 }
 
 fn is_focused(id: NodeId) -> bool {
-    FOCUS.with(|f| f.get().0 == Some(id))
+    FOCUS.with(|f| f.get().0 == Some(id)) || state::forced(id) & state::FOCUS != 0
 }
 
 /// Elemento de formulário que aceita `disabled`.
@@ -776,7 +785,8 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
         }),
         Pseudo::Not(list) => !list.iter().any(|c| match_compound(doc, c, id)),
         Pseudo::Is(list) => list.iter().any(|c| match_compound(doc, c, id)),
-        Pseudo::Hover => anim::is_hovered(id),
+        Pseudo::Hover => anim::is_hovered(id) || state::forced(id) & state::HOVER != 0,
+        Pseudo::Active => state::is_active(id),
         Pseudo::Matches(l) | Pseudo::Where(l) => l.iter().any(|s| matches_selector(doc, s, id)),
         Pseudo::NotMatches(l) => !l.iter().any(|s| matches_selector(doc, s, id)),
         Pseudo::Nth(nth) => {
@@ -806,7 +816,10 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
         }
         Pseudo::Has(list) => list.iter().any(|(comb, s)| has_match(doc, *comb, s, id)),
         Pseudo::Focus => is_focused(id),
-        Pseudo::FocusVisible => is_focused(id) && (FOCUS.with(|f| f.get().1) || text_field(el)),
+        Pseudo::FocusVisible => {
+            state::forced(id) & state::FOCUS != 0
+                || is_focused(id) && (FOCUS.with(|f| f.get().1) || text_field(el))
+        }
         Pseudo::FocusWithin => focused().is_some_and(|f| {
             let mut cur = Some(f);
             while let Some(x) = cur {
