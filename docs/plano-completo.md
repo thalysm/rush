@@ -58,7 +58,7 @@ Cada frente roda num subagente em worktree próprio e devolve um branch.
 A onda 1 está integrada no `main`, junto com WebGL 1/2 (rasterizado na CPU),
 a segunda rodada de recursos de navegador e as ferramentas de desenvolvedor
 (F12). A tabela de lacunas acima descreve o ponto de partida, não o de hoje.
-Nenhum serviço comercial com DRM, Netflix incluída, foi testado com conta.
+Dos serviços comerciais com DRM, só a Netflix foi testada com conta (abaixo).
 
 ### Netflix sem login (2026-12-21)
 
@@ -70,7 +70,9 @@ Nenhum serviço comercial com DRM, Netflix incluída, foi testado com conta.
   página do título, sem login; `RUSH_EME_LOG=1` mostra cada pedido). Sem
   Widevine licenciado, ou sem a Netflix oferecer PlayReady ao Rush, o vídeo
   não toca. Trocar o User-Agent para parecer o Edge está fora de questão.
-- Falta ver, com a conta da pessoa, se o player pede outra coisa após o login.
+- Com a conta da pessoa (2026-12-22): o login entra e o título abre, mas o
+  player também só pede `com.widevine.alpha` (três vezes) e para com
+  "Unsupported keySystem"; na tela fica o anel de carregamento.
 
 ### Varredura de sites
 

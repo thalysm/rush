@@ -321,10 +321,11 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 - DRM: EME com Clear Key e, no Windows, PlayReady (SL2000/SL3000) pelo
   Media Foundation do sistema — o vídeo protegido não aparece em capturas
   de tela, por desenho. Teste local em [bench/drm](bench/drm).
-- **A Netflix ainda não toca.** Sem login, ela só pede Widevine ao Rush, e o
-  Widevine exige licença do Google, que o projeto não tem. O PlayReady está
-  pronto do nosso lado, mas quem escolhe o sistema é o serviço. Nenhum serviço
-  comercial foi testado com conta.
+- **A Netflix ainda não toca.** O login e o catálogo funcionam, mas o player,
+  mesmo com conta, só pede Widevine ao Rush, e o Widevine exige licença do
+  Google, que o projeto não tem. O PlayReady está pronto do nosso lado, mas
+  quem escolhe o sistema é o serviço. Outros serviços comerciais não foram
+  testados com conta.
 - Sites com verificação anti-robô pesada podem recusar o Rush: o Stack Overflow
   para na verificação do Cloudflare e a busca do Google pode pedir um captcha.
 
