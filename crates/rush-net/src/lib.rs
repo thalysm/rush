@@ -301,6 +301,7 @@ impl NetLoader {
             .filter(|c| in_site(&c.domain, &site))
             .map(|c| CookieInfo {
                 name: c.name.clone(),
+                value: c.value.clone(),
                 domain: c.domain.clone(),
                 path: c.path.clone(),
                 expires: c.expires,
@@ -364,6 +365,8 @@ impl NetLoader {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CookieInfo {
     pub name: String,
+    /// Valor (para as ferramentas de desenvolvedor).
+    pub value: String,
     pub domain: String,
     pub path: String,
     /// Segundos Unix; `None` para cookie de sessão.

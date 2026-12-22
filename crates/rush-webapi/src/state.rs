@@ -709,6 +709,8 @@ pub(crate) struct State {
 
     pub stats: Stats,
     pub log: Option<LogFn>,
+    /// Ferramentas de desenvolvedor: console guardado e objetos registrados.
+    pub devtools: crate::devtools::Agent,
 }
 
 impl State {
@@ -847,6 +849,7 @@ impl State {
             rendered_sheets_gen: 0,
             stats: Stats::default(),
             log: None,
+            devtools: Default::default(),
         }
     }
 

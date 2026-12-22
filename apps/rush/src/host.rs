@@ -101,6 +101,8 @@ struct Shared {
     gone_sent: AtomicBool,
     /// Som da aba (silenciar, quem toca, regra de reprodução automática).
     audio: Arc<crate::tab_audio::TabAudio>,
+    /// Pedidos de rede (aba "Rede" das ferramentas de desenvolvedor).
+    netlog: Arc<crate::netlog::NetLog>,
 }
 
 impl Shared {
@@ -228,6 +230,7 @@ impl Host {
             }
         };
         let shared = Arc::new(Shared {
+            netlog: Arc::default(),
             id,
             writer: Mutex::new(Some(to_child)),
             lock: Mutex::new(None),
@@ -275,6 +278,11 @@ impl Host {
 
     pub fn send(&self, m: &ToRenderer) -> bool {
         self.shared.send(m)
+    }
+
+    /// Registro de rede deste processo.
+    pub fn netlog(&self) -> &Arc<crate::netlog::NetLog> {
+        &self.shared.netlog
     }
 
     pub fn alive(&self) -> bool {
@@ -937,6 +945,8 @@ struct IpcStreamSink<'a> {
     cancel: Arc<AtomicBool>,
     orb_blocked: bool,
     sent_bytes: usize,
+    /// Número do pedido no registro de rede.
+    log: u64,
 }
 
 impl BodySink for IpcStreamSink<'_> {
@@ -948,6 +958,7 @@ impl BodySink for IpcStreamSink<'_> {
             return false;
         }
         self.orb_blocked = orb_should_strip(self.req, resp);
+        self.shared.netlog.head(self.log, resp, false);
         let mut r = resp.clone();
         r.body.clear();
         if self.orb_blocked {
@@ -974,6 +985,7 @@ impl BodySink for IpcStreamSink<'_> {
         }
         let take = chunk.len().min(avail);
         self.sent_bytes += take;
+        self.shared.netlog.data(self.log, &chunk[..take]);
         self.shared.send(&ToRenderer::StreamChunk {
             id: self.id,
             data: chunk[..take].to_vec(),
@@ -1107,7 +1119,18 @@ fn net_worker() {
         }
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
         let req = police(lock.as_deref(), convert::request_from_ipc(job.req))
-            .and_then(crate::policy::content_filter);
+            .and_then(crate::policy::content_filter)
+            .map(|mut r| {
+                // "Desativar cache" das ferramentas de desenvolvedor.
+                if shared.netlog.no_cache.load(Ordering::Relaxed) {
+                    r.cache = rush_engine::CacheMode::NoStore;
+                }
+                r
+            });
+        let log = match &req {
+            Ok(r) => shared.netlog.begin(r, lock.as_deref()),
+            Err(_) => 0,
+        };
         // Documento controlado por Service Worker: o worker responde primeiro.
         if let Ok(r) = &req {
             let controller = platform::client(shared.id).and_then(|c| c.controller);
@@ -1118,6 +1141,14 @@ fn net_worker() {
                     crate::sw::Intercept::Network => None,
                 };
                 if let Some(out) = out {
+                    match &out {
+                        Ok(resp) => {
+                            shared.netlog.head(log, resp, true);
+                            shared.netlog.data(log, &resp.body);
+                            shared.netlog.finish(log, None);
+                        }
+                        Err(e) => shared.netlog.finish(log, Some(e)),
+                    }
                     deliver(&shared, job.id, job.nav_gen, job.streaming, r, out);
                     shared.in_flight.fetch_sub(1, Ordering::Relaxed);
                     continue;
@@ -1139,6 +1170,7 @@ fn net_worker() {
                         cancel,
                         orb_blocked: false,
                         sent_bytes: 0,
+                        log,
                     };
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         job.loader.request_streaming(&req, &mut sink)
@@ -1150,6 +1182,9 @@ fn net_worker() {
             };
             if let Ok(mut st) = shared.streams.lock() {
                 st.remove(&job.id);
+            }
+            if log != 0 {
+                shared.netlog.finish(log, error.as_deref());
             }
             shared.send(&ToRenderer::StreamEnd { id: job.id, error });
             shared.in_flight.fetch_sub(1, Ordering::Relaxed);
@@ -1163,8 +1198,13 @@ fn net_worker() {
             if res.body.len() > rush_ipc::MAX_BODY {
                 res.body.truncate(rush_ipc::MAX_BODY);
             }
+            shared.netlog.head(log, &res, false);
+            shared.netlog.data(log, &res.body);
             Ok(convert::response_to_ipc(res))
         });
+        if log != 0 {
+            shared.netlog.finish(log, result.as_ref().err().map(String::as_str));
+        }
         shared.send(&ToRenderer::FetchDone {
             id: job.id,
             result: result.map_err(|e| e.chars().take(4000).collect()),
@@ -1200,6 +1240,8 @@ fn deliver(
                 cancel: Arc::new(AtomicBool::new(false)),
                 orb_blocked: false,
                 sent_bytes: 0,
+                // Já registrado pelo chamador.
+                log: 0,
             };
             if sink.head(&res) && !res.body.is_empty() {
                 for chunk in res.body.chunks(256 << 10) {

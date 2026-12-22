@@ -179,6 +179,188 @@ impl Selector {
     pub fn pseudo_element(&self) -> Option<PseudoElement> {
         self.subject().pseudo_element
     }
+
+    /// Texto do seletor (para exibição: ferramentas de desenvolvedor).
+    /// Aproximado onde o parser descartou a forma original (pseudo-classes
+    /// desconhecidas viram `:not-supported`).
+    pub fn to_css(&self) -> String {
+        let mut out = String::new();
+        for (i, c) in self.compounds.iter().enumerate() {
+            if i > 0 {
+                out.push_str(match self.combinators.get(i - 1) {
+                    Some(Combinator::Child) => " > ",
+                    Some(Combinator::NextSibling) => " + ",
+                    Some(Combinator::SubsequentSibling) => " ~ ",
+                    _ => " ",
+                });
+            }
+            c.write_css(&mut out);
+        }
+        out
+    }
+}
+
+/// Identificador CSS com escapes (classes do Tailwind: `md\:flex`).
+fn ident_css(s: &str, out: &mut String) {
+    for (i, ch) in s.chars().enumerate() {
+        let ok = ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii();
+        if !ok || (i == 0 && ch.is_ascii_digit()) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+}
+
+fn list_css(list: &[Selector]) -> String {
+    list.iter().map(Selector::to_css).collect::<Vec<_>>().join(", ")
+}
+
+fn nth_css(a: i32, b: i32) -> String {
+    match (a, b) {
+        (0, b) => b.to_string(),
+        (2, 0) => "even".into(),
+        (2, 1) => "odd".into(),
+        (a, 0) => format!("{a}n"),
+        (a, b) if b < 0 => format!("{a}n{b}"),
+        (a, b) => format!("{a}n+{b}"),
+    }
+}
+
+impl Compound {
+    fn write_css(&self, out: &mut String) {
+        let start = out.len();
+        if let Some(t) = &self.tag {
+            out.push_str(t);
+        }
+        if let Some(id) = &self.id {
+            out.push('#');
+            ident_css(id, out);
+        }
+        for c in &self.classes {
+            out.push('.');
+            ident_css(c, out);
+        }
+        for a in &self.attrs {
+            out.push('[');
+            out.push_str(&a.name);
+            let op = match a.op {
+                AttrOp::Exists => "",
+                AttrOp::Equals => "=",
+                AttrOp::Includes => "~=",
+                AttrOp::DashMatch => "|=",
+                AttrOp::Prefix => "^=",
+                AttrOp::Suffix => "$=",
+                AttrOp::Substring => "*=",
+            };
+            if !op.is_empty() {
+                out.push_str(op);
+                out.push('"');
+                out.push_str(&a.value.replace('"', "\\\""));
+                out.push('"');
+                if a.case_insensitive {
+                    out.push_str(" i");
+                }
+            }
+            out.push(']');
+        }
+        for p in &self.pseudos {
+            let s = match p {
+                Pseudo::FirstChild => ":first-child".to_string(),
+                Pseudo::LastChild => ":last-child".into(),
+                Pseudo::OnlyChild => ":only-child".into(),
+                Pseudo::FirstOfType => ":first-of-type".into(),
+                Pseudo::LastOfType => ":last-of-type".into(),
+                Pseudo::NthChild { a, b } => format!(":nth-child({})", nth_css(*a, *b)),
+                Pseudo::Link => ":link".into(),
+                Pseudo::Root => ":root".into(),
+                Pseudo::Empty => ":empty".into(),
+                Pseudo::Not(list) => {
+                    let mut inner = Vec::new();
+                    for c in list {
+                        let mut t = String::new();
+                        c.write_css(&mut t);
+                        inner.push(t);
+                    }
+                    format!(":not({})", inner.join(", "))
+                }
+                Pseudo::Is(list) => {
+                    let mut inner = Vec::new();
+                    for c in list {
+                        let mut t = String::new();
+                        c.write_css(&mut t);
+                        inner.push(t);
+                    }
+                    format!(":is({})", inner.join(", "))
+                }
+                Pseudo::Hover => ":hover".into(),
+                Pseudo::Matches(l) => format!(":is({})", list_css(l)),
+                Pseudo::Where(l) => format!(":where({})", list_css(l)),
+                Pseudo::NotMatches(l) => format!(":not({})", list_css(l)),
+                Pseudo::Nth(n) => {
+                    let name = match (n.last, n.of_type) {
+                        (false, false) => "nth-child",
+                        (true, false) => "nth-last-child",
+                        (false, true) => "nth-of-type",
+                        (true, true) => "nth-last-of-type",
+                    };
+                    let of = if n.of.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" of {}", list_css(&n.of))
+                    };
+                    format!(":{name}({}{of})", nth_css(n.a, n.b))
+                }
+                Pseudo::Has(list) => {
+                    let inner: Vec<String> = list
+                        .iter()
+                        .map(|(c, s)| {
+                            let comb = match c {
+                                Combinator::Child => "> ",
+                                Combinator::NextSibling => "+ ",
+                                Combinator::SubsequentSibling => "~ ",
+                                Combinator::Descendant => "",
+                            };
+                            format!("{comb}{}", s.to_css())
+                        })
+                        .collect();
+                    format!(":has({})", inner.join(", "))
+                }
+                Pseudo::Focus => ":focus".into(),
+                Pseudo::FocusVisible => ":focus-visible".into(),
+                Pseudo::FocusWithin => ":focus-within".into(),
+                Pseudo::Checked => ":checked".into(),
+                Pseudo::Disabled(true) => ":disabled".into(),
+                Pseudo::Disabled(false) => ":enabled".into(),
+                Pseudo::PlaceholderShown => ":placeholder-shown".into(),
+                Pseudo::Required(true) => ":required".into(),
+                Pseudo::Required(false) => ":optional".into(),
+                Pseudo::ReadOnly(true) => ":read-only".into(),
+                Pseudo::ReadOnly(false) => ":read-write".into(),
+                Pseudo::PopoverOpen => ":popover-open".into(),
+                Pseudo::Fullscreen => ":fullscreen".into(),
+                Pseudo::Always => String::new(),
+                Pseudo::Never => ":not-supported".into(),
+            };
+            out.push_str(&s);
+        }
+        if let Some(pe) = self.pseudo_element {
+            out.push_str(match pe {
+                PseudoElement::Before => "::before",
+                PseudoElement::After => "::after",
+                PseudoElement::Marker => "::marker",
+                PseudoElement::Placeholder => "::placeholder",
+                PseudoElement::Selection => "::selection",
+                PseudoElement::FirstLine => "::first-line",
+                PseudoElement::FirstLetter => "::first-letter",
+                PseudoElement::Backdrop => "::backdrop",
+                PseudoElement::FileSelectorButton => "::file-selector-button",
+                PseudoElement::Other => "::-pseudo",
+            });
+        }
+        if out.len() == start {
+            out.push('*');
+        }
+    }
 }
 
 fn spec_of(c: &Compound) -> (u32, u32, u32) {
@@ -630,6 +812,21 @@ mod tests {
         assert_eq!(last.id.as_deref(), Some("x"));
         assert_eq!(last.attrs[0].op, AttrOp::Prefix);
         assert_eq!(last.pseudos, [Pseudo::FirstChild]);
+    }
+
+    #[test]
+    fn selector_text_round_trip() {
+        for src in [
+            "div.a > p#b",
+            "ul li:first-child + li",
+            "a[href^=\"http\"]:hover",
+            ".md\\:flex",
+            "p::before",
+            ":nth-child(3n+1)",
+        ] {
+            let sel = parse_selector(&crate::tokenize(src)).expect(src);
+            assert_eq!(sel.to_css(), src);
+        }
     }
 
     #[test]

@@ -1594,6 +1594,7 @@ dependencies = [
  "rush-cdm",
  "rush-codec",
  "rush-core",
+ "rush-css",
  "rush-dom",
  "rush-engine",
  "rush-gfx",

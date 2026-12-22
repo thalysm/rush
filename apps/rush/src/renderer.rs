@@ -472,6 +472,8 @@ impl Surface {
     }
 }
 
+mod devtools;
+
 struct PageState {
     page: Page,
     live: Option<Live>,
@@ -554,6 +556,8 @@ static VS_REBUILD: crate::vstats::Stat = crate::vstats::Stat::new();
 static VS_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 struct Renderer {
+    /// Agente das ferramentas de desenvolvedor (`renderer/devtools.rs`).
+    devtools: devtools::Agent,
     out: Arc<Out>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
@@ -697,6 +701,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         }
     };
     let mut r = Renderer {
+        devtools: Default::default(),
         out,
         tx,
         loader,
@@ -1066,6 +1071,7 @@ impl Renderer {
             }
             self.maybe_capture();
             self.observe_idle();
+            self.devtools_tick();
         }
     }
 
@@ -1108,6 +1114,9 @@ impl Renderer {
             }
         }
         if let Some(t) = self.rebuild_due() {
+            sooner(t);
+        }
+        if let Some(t) = self.devtools_wake() {
             sooner(t);
         }
         if self.can_frame() {
@@ -1207,6 +1216,7 @@ impl Renderer {
                     }
                 }
             }
+            ToRenderer::Devtools(msg) => self.devtools_message(&msg),
             ToRenderer::Commit(c) => self.commit(c),
             ToRenderer::Resize { view, surface } => {
                 self.view = view;
@@ -1733,6 +1743,7 @@ impl Renderer {
         });
         self.hover_link = None;
         self.full = true;
+        self.devtools_page_loaded();
     }
 
     // ------------------------------------------------------------- JS
@@ -2069,6 +2080,28 @@ impl Renderer {
     // ---------------------------------------------------------- entrada
 
     fn input(&mut self, ev: InputEvent) {
+        // Modo "selecionar elemento" das ferramentas de desenvolvedor: o
+        // ponteiro é delas até o botão soltar.
+        if self.devtools.inspecting || self.devtools.swallow {
+            match ev {
+                InputEvent::MouseMove { x, y } => {
+                    if self.devtools_pointer(x, y, false) {
+                        return;
+                    }
+                }
+                InputEvent::MouseDown { x, y, .. } => {
+                    if self.devtools_pointer(x, y, true) {
+                        self.devtools.swallow = true;
+                        return;
+                    }
+                }
+                InputEvent::MouseUp { .. } | InputEvent::Click { .. } if self.devtools.swallow => {
+                    self.devtools.swallow = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
         match ev {
             InputEvent::MouseMove { x, y } => {
                 self.mouse = Some((x, y));
@@ -3116,6 +3149,14 @@ impl Renderer {
                 }
             }
             c.draw_list(&live.tree.fixed, 0.0, 0.0, s, &self.fonts);
+            devtools::paint(
+                &self.devtools,
+                p,
+                &self.fonts,
+                (s, self.view.width, self.view.height),
+                &mut c,
+                scroll as f32,
+            );
         }
         let rects: Vec<IRect> = rects_to_paint
             .iter()
@@ -3717,6 +3758,7 @@ mod tests {
             last_hidden_pump: Instant::now(),
             last_js_pump: Instant::now(),
             last_scroll_input: Instant::now(),
+            devtools: Default::default(),
             quit: false,
             profile: None,
             has_opener: false,
@@ -3880,6 +3922,93 @@ mod tests {
         // Outra página interna (sem canal) nem roda JS.
         let (title, _) = load_and_probe("about:home", PROBE, true);
         assert_eq!(title, "x");
+    }
+
+    /// Respostas do agente das ferramentas (`ToBrowser::Devtools`) desde a
+    /// última limpeza de `sent`.
+    fn devtools_sent(sent: &Arc<Mutex<Vec<u8>>>) -> Vec<String> {
+        let msgs = decode_sent(&sent.lock().unwrap());
+        sent.lock().unwrap().clear();
+        msgs.into_iter()
+            .filter_map(|m| match m {
+                ToBrowser::Devtools(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn devtools_agent_reads_dom_styles_and_console_and_page_sees_nothing() {
+        const HTML: &str = "<title>x</title><style>\n.caixa { color: red; padding: 4px }\n\
+            #alvo { color: blue }</style><div id=alvo class=caixa style='margin: 2px'>oi</div>\
+            <script>console.log('antes do painel', {a: 1});\
+            window.addEventListener('message', function () { document.title = 'vazou'; });\
+            </script>";
+        let (mut r, sent) = test_renderer("", false);
+        r.cfg.js = true;
+        let page = Page::from_html("https://exemplo.test/", HTML, r.loader.as_ref());
+        r.on_loaded(
+            1,
+            "https://exemplo.test/".into(),
+            false,
+            Ok(Box::new(page)),
+            Vec::new(),
+            HashSet::new(),
+        );
+        for _ in 0..4 {
+            r.last_js_pump = Instant::now() - Duration::from_secs(5);
+            r.pump_js();
+        }
+        sent.lock().unwrap().clear();
+        // Painel fechado: nenhum evento sai do renderer.
+        r.devtools_tick();
+        assert!(devtools_sent(&sent).is_empty());
+
+        r.devtools_message(r#"{"id":0,"method":"Agent.attach","params":{"on":true}}"#);
+        r.devtools_message(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#);
+        let out = devtools_sent(&sent);
+        let doc = out.iter().find(|t| t.starts_with("{\"id\":1,")).expect("resposta 1");
+        assert!(doc.contains("\"result\"") && doc.contains("\"html\""), "{doc}");
+
+        let alvo = {
+            let p = r.page.as_ref().unwrap();
+            let d = &p.page.doc;
+            d.descendants(rush_dom::NodeId::ROOT)
+                .find(|&n| d.element(n).is_some_and(|e| e.attr("id") == Some("alvo")))
+                .unwrap()
+        };
+        r.devtools_message(&format!(
+            r#"{{"id":2,"method":"CSS.getMatched","params":{{"id":{}}}}}"#,
+            alvo.0
+        ));
+        let out = devtools_sent(&sent);
+        let css = out.iter().find(|t| t.starts_with("{\"id\":2,")).expect("resposta 2");
+        assert!(css.contains("#alvo") && css.contains(".caixa"), "{css}");
+        assert!(css.contains("\"overridden\":true"), "color de .caixa perde: {css}");
+        assert!(css.contains("margin"), "estilo inline: {css}");
+
+        // O console guardado desde antes de o painel abrir.
+        r.devtools_message(r#"{"id":3,"method":"Console.getMessages","params":{}}"#);
+        let out = devtools_sent(&sent);
+        let con = out.iter().find(|t| t.starts_with("{\"id\":3,")).expect("resposta 3");
+        assert!(con.contains("antes do painel"), "{con}");
+
+        // Edição pelo painel muda o DOM.
+        r.devtools_message(&format!(
+            r#"{{"id":4,"method":"DOM.setAttribute","params":{{"id":{},"name":"data-x","value":"1"}}}}"#,
+            alvo.0
+        ));
+        let p = r.page.as_ref().unwrap();
+        assert_eq!(
+            p.page.doc.element(alvo).and_then(|e| e.attr("data-x")),
+            Some("1")
+        );
+        // Nada disso chega ao JS da página nem vira mensagem privilegiada.
+        r.pump_js();
+        let p = r.page.as_ref().unwrap();
+        assert_eq!(p.page.doc.title().as_deref(), Some("x"));
+        let msgs = decode_sent(&sent.lock().unwrap());
+        assert!(!msgs.iter().any(|m| matches!(m, ToBrowser::Privileged(_))));
     }
 
     #[test]

@@ -25,15 +25,24 @@ pub enum Token {
 }
 
 pub fn tokenize(src: &str) -> Vec<Token> {
+    tokenize_with_lines(src).0
+}
+
+/// Como [`tokenize`], com a linha (contada de 0) onde cada token começa:
+/// as ferramentas de desenvolvedor mostram `arquivo:linha` das regras.
+pub fn tokenize_with_lines(src: &str) -> (Vec<Token>, Vec<u32>) {
     let chars: Vec<char> = src.chars().collect();
     let mut t = Lexer {
         c: &chars,
         i: 0,
         out: Vec::with_capacity(chars.len() / 3),
         font_face: FontFace::Outside,
+        lines: Vec::with_capacity(chars.len() / 3),
+        line: 0,
+        line_i: 0,
     };
     t.run();
-    t.out
+    (t.out, t.lines)
 }
 
 /// Posição em relação a um bloco `@font-face`: só dentro dele `U+0-FF` vira
@@ -52,6 +61,11 @@ struct Lexer<'a> {
     i: usize,
     out: Vec<Token>,
     font_face: FontFace,
+    /// Linha de cada token de `out`.
+    lines: Vec<u32>,
+    /// Linha da posição `line_i` (as quebras antes dela já contadas).
+    line: u32,
+    line_i: usize,
 }
 
 fn is_name_start(c: char) -> bool {
@@ -293,13 +307,32 @@ impl Lexer<'_> {
 
     fn run(&mut self) {
         while let Some(c) = self.peek(0) {
+            let before = self.out.len();
+            let start = self.i;
+            self.step(c);
+            if self.out.len() > before {
+                // Linha do início deste passo para os tokens que ele gerou.
+                let end = start.min(self.c.len());
+                self.line += self.c[self.line_i..end]
+                    .iter()
+                    .filter(|&&c| c == '\n')
+                    .count() as u32;
+                self.line_i = end;
+                let n = self.out.len() - self.lines.len();
+                self.lines.extend(std::iter::repeat(self.line).take(n));
+            }
+        }
+    }
+
+    fn step(&mut self, c: char) {
+        {
             if matches!(c, '{' | '}' | ';') {
                 self.track_font_face(c);
             }
             if matches!(self.font_face, FontFace::Inside(_)) && matches!(c, 'u' | 'U') {
                 if let Some(r) = self.unicode_range() {
                     self.out.push(Token::Ident(r.into()));
-                    continue;
+                    return;
                 }
             }
             match c {
@@ -408,6 +441,16 @@ mod tests {
         let t = tokenize("@font-face{src:x} u+a{color:red}");
         assert!(t.contains(&Token::Ident("u".into())));
         assert!(t.contains(&Token::Delim('+')));
+    }
+
+    #[test]
+    fn token_lines() {
+        let (t, l) = tokenize_with_lines("a {\n  color: red;\n}\n\nb{x:y}");
+        assert_eq!(t.len(), l.len());
+        let b = t.iter().position(|t| *t == Token::Ident("b".into())).unwrap();
+        assert_eq!(l[b], 4);
+        let color = t.iter().position(|t| *t == Token::Ident("color".into())).unwrap();
+        assert_eq!(l[color], 1);
     }
 
     #[test]

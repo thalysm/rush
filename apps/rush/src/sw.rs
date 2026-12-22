@@ -303,6 +303,35 @@ fn match_reg<'a>(g: &'a Mgr, url: &str) -> Option<&'a Reg> {
 }
 
 /// Registração ativa que controla um documento novo em `url`.
+/// Registros da origem, para as ferramentas de desenvolvedor: escopo,
+/// script e estado de cada versão.
+pub fn registrations_json(origin: &str) -> crate::json::Json {
+    use crate::json::Json;
+    let g = lock();
+    Json::Arr(
+        g.regs
+            .iter()
+            .filter(|r| r.origin == origin)
+            .map(|r| {
+                let mut j = Json::obj();
+                j.put("scope", r.scope.as_str());
+                let v = |v: &Option<Version>| {
+                    v.as_ref().map_or(Json::Null, |v| {
+                        Json::obj()
+                            .with("url", v.url.as_str())
+                            .with("state", v.state.name())
+                    })
+                };
+                j.put("active", v(&r.active));
+                j.put("waiting", v(&r.waiting));
+                j.put("installing", v(&r.installing));
+                j.put("running", g.running.values().any(|x| x.reg == r.id));
+                j
+            })
+            .collect(),
+    )
+}
+
 pub fn controller_for(url: &str) -> Option<u64> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return None;

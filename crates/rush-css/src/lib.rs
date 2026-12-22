@@ -43,6 +43,66 @@ impl Value {
     }
 }
 
+fn num_css(n: f32) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e9 {
+        format!("{}", n as i64)
+    } else {
+        let s = format!("{n:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Texto CSS de um valor já analisado (para as ferramentas de
+/// desenvolvedor; não precisa ser idêntico ao da folha original).
+pub fn values_to_css(vals: &[Value]) -> String {
+    let mut out = String::new();
+    for (i, v) in vals.iter().enumerate() {
+        let sep = i > 0
+            && !matches!(v, Value::Comma)
+            && !(i == 1 && matches!(vals[0], Value::Delim('-') | Value::Delim('+')))
+            && !(matches!(v, Value::Delim(_)) && !matches!(v, Value::Delim('-') | Value::Delim('+')));
+        if sep {
+            out.push(' ');
+        }
+        match v {
+            Value::Ident(s) => out.push_str(s),
+            Value::Str(s) => {
+                out.push('"');
+                out.push_str(&s.replace('\\', "\\\\").replace('"', "\\\""));
+                out.push('"');
+            }
+            Value::Hash(s) => {
+                out.push('#');
+                out.push_str(s);
+            }
+            Value::Url(s) => {
+                out.push_str("url(\"");
+                out.push_str(s);
+                out.push_str("\")");
+            }
+            Value::Number(n) => out.push_str(&num_css(*n)),
+            Value::Percent(n) => {
+                out.push_str(&num_css(*n));
+                out.push('%');
+            }
+            Value::Dim(n, u) => {
+                out.push_str(&num_css(*n));
+                out.push_str(u);
+            }
+            Value::Func(name, args) => {
+                out.push_str(name);
+                out.push('(');
+                out.push_str(&values_to_css(args));
+                out.push(')');
+            }
+            Value::Comma => out.push(','),
+            Value::Slash => out.push('/'),
+            Value::Delim(c) => out.push(*c),
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Declaration {
     /// Em minúsculas, exceto propriedades personalizadas (`--x`), que diferenciam caixa.
@@ -181,6 +241,9 @@ pub struct StyleRule {
     pub layer: u32,
     /// Condições de `@container` em volta da regra (todas valem).
     pub container: Option<Arc<Vec<ContainerQuery>>>,
+    /// Linha (contada de 1) da regra na folha, para as ferramentas de
+    /// desenvolvedor; 0 quando desconhecida.
+    pub line: u32,
 }
 
 /// Uma condição `@container [nome] (largura...)`: avaliada contra o
@@ -231,6 +294,9 @@ pub struct Stylesheet {
     pub properties: Vec<PropertyRule>,
     /// Regras `@page`, na ordem da folha.
     pub pages: Vec<PageRule>,
+    /// De onde a folha veio (URL de um `<link>`); `None` para `<style>` e
+    /// folhas criadas pelo JS. Só informativo (ferramentas de desenvolvedor).
+    pub href: Option<Box<str>>,
 }
 
 /// Um bloco de `@keyframes`: as posições (`0%, 82%`, `from`, `to`) já como
@@ -423,10 +489,11 @@ pub fn parse_declarations(src: &str) -> Vec<Declaration> {
 }
 
 pub fn parse_stylesheet(src: &str) -> Stylesheet {
-    let tokens = tokenize(src);
+    let (tokens, lines) = tokenizer::tokenize_with_lines(src);
     let mut sheet = Stylesheet::default();
     let mut p = Parser {
         t: &tokens,
+        lines: &lines,
         i: 0,
         layers: Vec::new(),
         anon_layers: 0,
@@ -452,6 +519,8 @@ struct Ctx {
 
 struct Parser<'a> {
     t: &'a [Token],
+    /// Linha (de 0) de cada token de `t`.
+    lines: &'a [u32],
     i: usize,
     /// Nomes de camada na ordem em que apareceram pela primeira vez.
     layers: Vec<String>,
@@ -844,6 +913,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Linha (de 1) do token logo antes de `body` (o `{` da regra), se
+    /// `body` é um pedaço dos tokens da folha.
+    fn line_before(&self, body: &[Token]) -> u32 {
+        let base = self.t.as_ptr() as usize;
+        let at = body.as_ptr() as usize;
+        let size = std::mem::size_of::<Token>().max(1);
+        if at < base || at > base + self.t.len() * size {
+            return 0;
+        }
+        let idx = (at - base) / size;
+        self.lines
+            .get(idx.saturating_sub(1))
+            .map_or(0, |l| l + 1)
+    }
+
     /// Corpo de uma regra de estilo: declarações próprias primeiro, depois as
     /// regras aninhadas (`&:hover {}`, `@media {}` dentro da regra...).
     fn style_body(
@@ -867,12 +951,14 @@ impl<'a> Parser<'a> {
                 .flat_map(|p| parse_selector_list(p))
                 .collect();
             if !selectors.is_empty() {
+                let line = self.line_before(body);
                 sheet.rules.push(StyleRule {
                     selectors,
                     declarations: decls,
                     media: ctx.media.clone(),
                     layer: ctx.layer,
                     container: ctx.container.clone(),
+                    line,
                 });
             }
         }
@@ -1664,5 +1750,24 @@ mod tests {
         let d = parse_declarations("color: blue; --Gap: 4px; font-weight:bold");
         assert_eq!(d.len(), 3);
         assert_eq!(&*d[1].name, "--Gap");
+    }
+}
+
+#[cfg(test)]
+mod values_css_tests {
+    use super::*;
+
+    #[test]
+    fn values_round_trip_text() {
+        for src in [
+            "1px solid #fff",
+            "rgba(0, 0, 0, 0.5)",
+            "\"Inter\", sans-serif",
+            "calc(100% - 2px)",
+            "0 0 4px var(--x)",
+        ] {
+            let d = parse_declarations(&format!("x: {src}"));
+            assert_eq!(values_to_css(&d[0].value), src);
+        }
     }
 }

@@ -198,6 +198,9 @@ impl App {
                 h.send(&ToRenderer::Privileged(m.clone()));
             }
         }
+        // Os painéis das ferramentas de desenvolvedor seguem o tema.
+        let m = msg.unwrap_or_else(|| self.state_for(&self.cfg.s));
+        self.devtools_push_state(&m);
     }
 
     /// Manda uma mensagem a uma aba, se ela ainda está numa página interna.
@@ -247,6 +250,14 @@ impl App {
         let id = req.id;
         let reply = |r: Result<Json, String>| privileged::reply(id, r);
         match req.op.as_str() {
+            // `about:devtools` aberto como aba comum: o protocolo só existe
+            // no painel encaixado (F12).
+            "devtools" => {
+                self.send_privileged(
+                    tab,
+                    reply(Err("abra as ferramentas de desenvolvedor com F12".into())),
+                );
+            }
             "recordShortcut" => {
                 let Some(action) = req.str("action").and_then(Action::from_key) else {
                     self.send_privileged(tab, reply(Err("ação desconhecida".into())));
@@ -443,6 +454,7 @@ impl App {
             Action::PrevWorkspace => self.cycle_workspace(-1),
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Print => self.open_print(),
+            Action::Devtools => self.toggle_devtools(),
         }
     }
 

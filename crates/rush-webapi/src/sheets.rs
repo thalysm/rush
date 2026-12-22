@@ -133,6 +133,7 @@ pub(crate) fn on_sheet_response(
         Ok(res) if (200..300).contains(&res.status) => {
             let css = rush_engine::decode_text(&res.body, &res.content_type);
             let mut sheet = rush_css::parse_stylesheet(&css);
+            sheet.href = Some(res.url.as_str().into());
             let loader = s.loader.clone();
             absolutize_urls(&mut sheet, &res.url, loader.as_ref());
             s.sheet_cache.insert(format!("url:{url}"), Rc::new(sheet));

@@ -429,6 +429,11 @@ impl PageJs {
     }
 
     /// Resposta do navegador para a página interna.
+    /// O runtime, para o agente das ferramentas de desenvolvedor.
+    pub fn web(&mut self) -> &mut WebRuntime {
+        &mut self.web
+    }
+
     pub fn dispatch_embedder(&mut self, page: &mut Page, msg: &str) {
         self.web.dispatch_embedder_message(page, msg);
     }
