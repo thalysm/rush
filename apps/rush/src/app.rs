@@ -48,6 +48,9 @@ use crate::ui::{self, Geom, Painter};
 #[path = "app_settings.rs"]
 mod app_settings;
 
+#[path = "app_print.rs"]
+mod app_print;
+
 mod hud_glue;
 
 pub enum UserEvent {
@@ -72,6 +75,8 @@ pub enum UserEvent {
     PrivilegedReply { tab: TabId, text: String },
     /// Clique numa notificação: traz a aba do host (renderer) para a frente.
     FocusHost(u64),
+    /// Impressão: impressoras, "Salvar como" e o trabalho na impressora.
+    Print(app_print::PrintEvent),
 }
 
 /// Tela cheia da janela.
@@ -377,6 +382,8 @@ pub struct App {
     /// Vídeos protegidos (DRM) por cima da janela, via DirectComposition.
     #[cfg(windows)]
     protected: crate::overlay::ProtectedOverlays,
+    /// Pré-visualização de impressão (`about:print`) aberta sobre uma aba.
+    print: Option<app_print::Preview>,
 }
 
 static VS_WIN_GAP_MS: crate::vstats::Stat = crate::vstats::Stat::new();
@@ -472,6 +479,7 @@ impl App {
             vstat_video_at: None,
             #[cfg(windows)]
             protected: crate::overlay::ProtectedOverlays::new(),
+            print: None,
         }
     }
 
@@ -660,6 +668,7 @@ impl App {
                 c.shown = false;
             }
         }
+        self.sync_print();
     }
 
     /// Descarta abas em segundo plano menos recentemente usadas quando o número
@@ -730,6 +739,10 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
+        // Pré-visualização de impressão aberta: a entrada é dela.
+        let Some(event) = self.route_print_input(event) else {
+            return;
+        };
         if matches!(
             event,
             InputEvent::MouseDown { .. } | InputEvent::Key { .. } | InputEvent::KeyDown { .. }
@@ -946,6 +959,10 @@ impl App {
     }
 
     fn close_tab(&mut self, index: usize) {
+        let src = self.tabs.iter().nth(index).map(|t| t.id);
+        if src.is_some() && self.print.as_ref().map(|p| p.src) == src {
+            self.close_print();
+        }
         let Some((id, closed)) = self.tabs.iter().nth(index).map(|t| {
             (
                 t.id,
@@ -1111,6 +1128,11 @@ impl App {
     // ------------------------------------------------- mensagens das páginas
 
     fn on_host(&mut self, hid: u64, ev: HostEvent) {
+        let mut ev = Some(ev);
+        if self.on_print_host(hid, &mut ev) {
+            return;
+        }
+        let Some(ev) = ev else { return };
         let Some(id) = self.tab_of_host(hid) else {
             return; // processo de uma navegação já trocada
         };
@@ -1254,6 +1276,10 @@ impl App {
                 self.request_frame();
             }
             ToBrowser::Committed { nav, url, title } => {
+                // Outro documento na aba: a pré-visualização perde o sentido.
+                if self.print.as_ref().is_some_and(|p| p.src == id) {
+                    self.close_print();
+                }
                 if let Some(FullscreenMode::Page(hid)) = self.fullscreen {
                     if self.host_of_tab(id).is_some_and(|h| h.id == hid) {
                         self.set_fullscreen(None);
@@ -1283,7 +1309,18 @@ impl App {
                 }
                 self.redraw();
             }
-            ToBrowser::Loaded { .. } => {}
+            ToBrowser::Loaded { .. } => {
+                // Depuração: `RUSH_PRINT_PREVIEW=1` abre a pré-visualização
+                // de impressão quando a primeira página termina de carregar.
+                static ONCE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if active
+                    && std::env::var_os("RUSH_PRINT_PREVIEW").is_some()
+                    && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    self.open_print();
+                }
+            }
             ToBrowser::Title(t) => {
                 let info = if let Some(tab) = self.tabs.get_mut(id) {
                     tab.title = tab_title(&t, tab.url());
@@ -1518,6 +1555,7 @@ impl App {
             | ToBrowser::MediaCommand { .. }
             | ToBrowser::Cdm(_) => {}
             ToBrowser::Privileged(text) => self.on_privileged(id, text),
+            ToBrowser::Printed { id: rid, result } => self.on_printed(id, rid, result),
             ToBrowser::Fullscreen(on) => {
                 let hid = self.host_of_tab(id).map(|h| h.id);
                 // Tela cheia bloqueada para o site (painel do cadeado).
@@ -1539,6 +1577,20 @@ impl App {
                 method,
                 args,
             } => {
+                // `window.print()` (com gesto, conferido no renderer): a
+                // mesma pré-visualização do Ctrl+P.
+                if method == "page.print" {
+                    if let Some(h) = self.host_of_tab(id) {
+                        h.send(&ToRenderer::PlatformReply {
+                            id: rid,
+                            result: Ok(rush_ipc::PVal::Null),
+                        });
+                    }
+                    if active {
+                        self.open_print();
+                    }
+                    return;
+                }
                 let hwnd = self.win.as_ref().and_then(|w| window_hwnd(&w.window));
                 let visible = active && !self.hidden;
                 if let Some(h) = self.host_of_tab(id) {
@@ -2104,6 +2156,11 @@ impl App {
             return;
         }
         if button == MouseButton::Right {
+            if hit == Hit::Page && self.print_shown() {
+                // Sob o modal de impressão: sem o menu da página.
+                page_click(self, Button::Right);
+                return;
+            }
             if hit == Hit::Page && !self.tabs.is_empty() {
                 page_click(self, Button::Right);
                 self.ctx_seq = self.ctx_seq.wrapping_add(1);
@@ -2271,6 +2328,9 @@ impl App {
             Key::Named(NamedKey::F3) if self.find_open => {
                 self.send_find(!shift, true);
                 return;
+            }
+            Key::Named(NamedKey::Escape) if self.print_shown() && !self.url_focus => {
+                return self.close_print();
             }
             Key::Named(NamedKey::Escape) => {
                 if self.ctx_menu.take().is_some() {
@@ -2531,6 +2591,7 @@ impl App {
         } else if region.is_some() {
             Canvas::new(px, fw, fh).fill_rect(clip.intersect(&phys), Color::WHITE);
         }
+        self.paint_print(px, g.card, clip);
         let mut canvas = Canvas::new(px, fw, fh);
         canvas.set_clip(clip);
         let mut p = Painter {
@@ -3058,6 +3119,7 @@ impl ApplicationHandler<UserEvent> for App {
             } => self.on_fetched(tab, seq, url, result),
             UserEvent::Notice(n) => self.on_notice(n),
             UserEvent::Host { id, ev } => self.on_host(id, ev),
+            UserEvent::Print(ev) => self.on_print_event(ev),
             UserEvent::FocusHost(host) => {
                 if let Some(tab) = self.tab_of_host(host) {
                     let pos = self.tabs.iter().position(|t| t.id == tab);

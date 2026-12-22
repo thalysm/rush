@@ -230,6 +230,7 @@ pub fn pdf(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resul
     let (args, margins) = split_flag(&args, "--margins");
     let (args, scale) = split_flag(&args, "--scale");
     let (args, pages) = split_flag(&args, "--pages");
+    let (args, printer) = split_flag(&args, "--printer");
     let flag = |n: &str| args.iter().any(|a| a == n);
     let (landscape, backgrounds, no_headers) = (
         flag("--landscape"),
@@ -285,6 +286,33 @@ pub fn pdf(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resul
         ),
         Err(e) => format!("PDF INVÁLIDO: {e}"),
     };
+    // `--printer <nome>`: as mesmas páginas pela impressora do sistema
+    // (GDI), rasterizadas na resolução dela; o arquivo de saída vai para o
+    // driver (impressoras virtuais como "Microsoft Print to PDF" gravam nele).
+    let mut printed = String::new();
+    if let Some(name) = printer {
+        let dest = format!("{out}.impressora.pdf");
+        let t2 = Instant::now();
+        let mut job = rush_sys::print::PrintJob::start(
+            &name,
+            &page.title,
+            doc.page_mm,
+            1,
+            Some(std::path::Path::new(&dest)),
+        )?;
+        let dpi = job.dpi().min(300);
+        for &i in &which {
+            let (w, h, px) =
+                rush_engine::print::rasterize_page(&doc.pages[i], dpi as f32 / 96.0, fonts);
+            job.page(w, h, &px)?;
+        }
+        job.finish()?;
+        printed = format!(
+            "\n  impressora \"{name}\": {} páginas a {dpi} dpi em {} ms → {dest}",
+            which.len(),
+            t2.elapsed().as_millis()
+        );
+    }
     let mut pngs = Vec::new();
     if let Some(prefix) = png {
         for (k, &i) in which.iter().enumerate() {
@@ -295,7 +323,7 @@ pub fn pdf(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resul
         }
     }
     Ok(format!(
-        "{report}\n  impressão: {} páginas de {:.0}×{:.0} mm · paginar: {paginate_ms} ms · PDF: {write_ms} ms · {:.1} KB → {out}\n  {check}{}",
+        "{report}\n  impressão: {} páginas de {:.0}×{:.0} mm · paginar: {paginate_ms} ms · PDF: {write_ms} ms · {:.1} KB → {out}\n  {check}{printed}{}",
         doc.pages.len(),
         doc.page_mm.0,
         doc.page_mm.1,

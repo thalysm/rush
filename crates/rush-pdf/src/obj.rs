@@ -115,7 +115,7 @@ impl Pdf {
         if let Some(slot) = self.offsets.get_mut(id as usize - 1) {
             *slot = Some(self.buf.len());
         }
-        let _ = write!(self.buf, "{id} 0 obj\n");
+        let _ = writeln!(self.buf, "{id} 0 obj");
     }
 
     /// Escreve um fluxo: `dict` são as entradas extras do dicionário (sem

@@ -30,6 +30,7 @@ const PAGES: &[&str] = &[
     "about:history",
     "about:bookmarks",
     "about:downloads",
+    "about:print",
 ];
 
 const BRIDGE_JS: &str = include_str!("pages/bridge.js");
@@ -38,6 +39,7 @@ const SETTINGS_HTML: &str = include_str!("pages/settings.html");
 const SETTINGS_JS: &str = include_str!("pages/settings.js");
 const WELCOME_HTML: &str = include_str!("pages/welcome.html");
 const HTTPS_ONLY_HTML: &str = include_str!("pages/https_only.html");
+const PRINT_HTML: &str = include_str!("pages/print.html");
 
 /// A URL (do documento travado no processo) é de uma página privilegiada?
 pub fn is_privileged(url: &str) -> bool {
@@ -61,6 +63,7 @@ pub fn page_html(url: &str) -> Option<String> {
     let html = match base {
         SETTINGS => SETTINGS_HTML.replacen("/*SETTINGS_JS*/", SETTINGS_JS, 1),
         WELCOME => WELCOME_HTML.to_string(),
+        "about:print" => PRINT_HTML.to_string(),
         HTTPS_ONLY => {
             let target = https_target(url).unwrap_or_default();
             HTTPS_ONLY_HTML
@@ -542,6 +545,9 @@ mod tests {
         assert!(!html.contains("/*COMMON_CSS*/"));
         assert!(page_html("about:welcome?x").is_some());
         assert!(page_html("about:home").is_none());
+        let print = page_html("about:print").unwrap();
+        assert!(print.contains("print.layout") && !print.contains("/*COMMON_CSS*/"));
+        assert!(is_privileged("about:print"));
     }
 
     #[test]

@@ -237,7 +237,7 @@ impl<'a> Lexer<'a> {
                             && self
                                 .d
                                 .get(self.p + 1)
-                                .is_none_or(|c| is_ws(*c) || is_delim(*c))
+                                .map_or(true, |c| is_ws(*c) || is_delim(*c))
                         {
                             self.p += 1;
                             return Ok(Obj::Ref(n as u32));

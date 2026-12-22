@@ -128,6 +128,10 @@ impl ResourceLoader for AppLoader {
     fn fetch(&self, url: &str) -> Result<Resource, String> {
         // Configurações, boas-vindas e aviso do modo só HTTPS; histórico,
         // favoritos e downloads (com os dados embutidos).
+        // A pré-visualização de impressão só existe no modal sobre a aba.
+        if url.split(['?', '#']).next() == Some("about:print") {
+            return Err("about:print abre pela impressão (Ctrl+P)".into());
+        }
         let page = crate::privileged::page_html(url).or_else(|| crate::internal_pages::page(url));
         if let Some(html) = page {
             return Ok(Resource {

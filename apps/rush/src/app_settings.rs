@@ -173,7 +173,7 @@ impl App {
 
     // ------------------------------------------------- canal das páginas
 
-    fn state_for(&self, s: &Settings) -> String {
+    pub(super) fn state_for(&self, s: &Settings) -> String {
         let theme = Theme::from_settings(s, s.dark());
         privileged::state_message(
             s,
@@ -442,6 +442,7 @@ impl App {
             Action::NextWorkspace => self.cycle_workspace(1),
             Action::PrevWorkspace => self.cycle_workspace(-1),
             Action::Fullscreen => self.toggle_fullscreen(),
+            Action::Print => self.open_print(),
         }
     }
 

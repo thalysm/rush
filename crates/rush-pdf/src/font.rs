@@ -185,7 +185,7 @@ impl Embedded {
         let tag: String = {
             // Prefixo de subconjunto: seis letras maiúsculas, estável.
             let mut h: u32 = 0x811c_9dc5 ^ index as u32;
-            for (&g, _) in &self.used {
+            for &g in self.used.keys() {
                 h = (h ^ g as u32).wrapping_mul(0x0100_0193);
             }
             (0..6)

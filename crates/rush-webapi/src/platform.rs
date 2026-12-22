@@ -394,6 +394,11 @@ impl WebRuntime {
         self.run_tasks(page, std::time::Duration::from_millis(50));
     }
 
+    /// Impressão: `beforeprint` (`true`, antes de paginar) ou `afterprint`.
+    pub fn print_event(&mut self, page: &mut Page, before: bool) {
+        self.platform_event(page, "page.print", PVal::Bool(before));
+    }
+
     /// A aba ficou visível ou foi para o segundo plano (Page Visibility).
     pub fn set_visible(&mut self, page: &mut Page, visible: bool) {
         self.platform_event(page, "page.visibility", PVal::Bool(visible));

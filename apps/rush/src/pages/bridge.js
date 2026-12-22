@@ -12,6 +12,7 @@
   var waiting = [];
   var pending = {};
   var seq = 0;
+  var events = {};
 
   function post(op, args) {
     var m = args || {};
@@ -48,6 +49,8 @@
       waiting = [];
       each(ready, function (f) { f(api); });
       each(subs.slice(), function (f) { f(state, theme, meta); });
+    } else if (m.type === 'event' && typeof m.name === 'string') {
+      each((events[m.name] || []).slice(), function (f) { f(m.data); });
     } else if (m.type === 'reply') {
       var r = pending[m.id];
       delete pending[m.id];
@@ -79,6 +82,10 @@
         var i = subs.indexOf(cb);
         if (i >= 0) subs.splice(i, 1);
       };
+    },
+    // Avisos do navegador sem pedido (`print.progress` e afins).
+    on: function (name, cb) {
+      (events[name] || (events[name] = [])).push(cb);
     },
     ready: function (cb) {
       if (state) cb(api);

@@ -992,7 +992,7 @@ pub fn write_pdf(
     which: &[usize],
     runs: &dyn rush_gfx::GlyphRuns,
     glyphs: &dyn rush_gfx::GlyphSource,
-    jpeg: &dyn Fn(&std::sync::Arc<rush_gfx::Image>) -> Option<std::sync::Arc<[u8]>>,
+    jpeg: &rush_pdf::JpegSource<'_>,
     created: Option<i64>,
 ) -> Vec<u8> {
     let all: Vec<usize> = (0..doc.pages.len()).collect();

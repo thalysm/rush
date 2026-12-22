@@ -67,6 +67,7 @@ pub fn route_of(method: &str) -> Route {
         || method.starts_with("media.")
         || method == "wakelock.set"
         || method == "storage.persist"
+        || method == "page.print"
     {
         Route::Window
     } else {

@@ -98,8 +98,11 @@ pub struct Env<'a> {
     /// Para rasterizar o que não tem equivalente vetorial.
     pub glyphs: &'a dyn GlyphSource,
     /// Bytes JPEG originais de uma imagem, se ela veio de um JPEG.
-    pub jpeg: &'a dyn Fn(&Arc<Image>) -> Option<Arc<[u8]>>,
+    pub jpeg: &'a JpegSource<'a>,
 }
+
+/// Bytes JPEG originais de uma imagem decodificada (`None`: não veio de um).
+pub type JpegSource<'a> = dyn Fn(&Arc<Image>) -> Option<Arc<[u8]>> + 'a;
 
 /// Recursos compartilhados por todas as páginas e formulários.
 #[derive(Default)]
@@ -409,14 +412,12 @@ impl<'a, 'e> Ctx<'a, 'e> {
 
     fn item(&mut self, item: &DisplayItem) {
         let b = item.bounds();
-        if b.right() < self.view.x - 2.0
+        let outside = b.right() < self.view.x - 2.0
             || b.x > self.view.right() + 2.0
             || b.bottom() < self.view.y - 2.0
-            || b.y > self.view.bottom() + 2.0
-        {
-            if !matches!(item, DisplayItem::Text { .. }) {
-                return;
-            }
+            || b.y > self.view.bottom() + 2.0;
+        if outside && !matches!(item, DisplayItem::Text { .. }) {
+            return;
         }
         match item {
             DisplayItem::Rect { rect, color } => {
