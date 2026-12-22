@@ -1283,7 +1283,7 @@ impl WebRuntime {
                         with(|s| s.active_media_scrub = Some(target));
                         scrub_media_from_x(target, x);
                     } else if let Some(sel) = with(|s| select::enabled_at(s, target)) {
-                        select::press(rt, sel, target, mods);
+                        select::press(sel, target, mods);
                     } else if with(|s| dom::is_editable_or_select(&s.doc, ft)) {
                         let double = with(|s| {
                             s.last_click.as_ref().is_some_and(|(t, lx, ly, ln)| {

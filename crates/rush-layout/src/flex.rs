@@ -127,8 +127,8 @@ fn resolve_flex(fs: &mut [Flex], avail: f32) {
 pub(crate) fn justify(j: Justify, free: f32, n: usize) -> (f32, f32) {
     let n = n.max(1) as f32;
     match j {
-        Justify::Start | Justify::Stretch => (0.0, 0.0),
-        Justify::End => (free, 0.0),
+        Justify::Start | Justify::FlexStart | Justify::Left | Justify::Stretch => (0.0, 0.0),
+        Justify::End | Justify::FlexEnd | Justify::Right => (free, 0.0),
         Justify::Center => (free / 2.0, 0.0),
         _ if free <= 0.0 => (0.0, 0.0),
         Justify::SpaceBetween if n > 1.0 => (0.0, free / (n - 1.0)),
@@ -138,11 +138,20 @@ pub(crate) fn justify(j: Justify, free: f32, n: usize) -> (f32, f32) {
     }
 }
 
-/// Começo e fim trocados (`row-reverse`, `wrap-reverse`).
-fn reversed(j: Justify, on: bool) -> Justify {
+/// O lado da caixa (`Start` é a esquerda ou o topo) de um `justify-content` ou
+/// `align-content`: `flipped`, o eixo flexível vai ao contrário; `rtl`, o
+/// texto também (só na horizontal).
+pub(crate) fn pack(j: Justify, flipped: bool, rtl: bool, column: bool) -> Justify {
+    let side = |end: bool| if end { Justify::End } else { Justify::Start };
     match j {
-        Justify::Start | Justify::Stretch if on => Justify::End,
-        Justify::End if on => Justify::Start,
+        Justify::FlexStart | Justify::Stretch => side(flipped),
+        Justify::FlexEnd => side(!flipped),
+        Justify::Start | Justify::Left | Justify::Right if column => side(false),
+        Justify::End if column => side(true),
+        Justify::Start => side(rtl),
+        Justify::End => side(!rtl),
+        Justify::Left => side(false),
+        Justify::Right => side(true),
         j => j,
     }
 }
@@ -479,7 +488,7 @@ impl<'a> Lay<'a> {
         let outer = |f: &Flex| f.hypo + f.m[LEFT] + f.m[RIGHT];
         let lines = split_lines(fs.iter().map(outer), gap, w, s.flex_wrap);
 
-        let justify_kw = reversed(s.justify, reverse);
+        let justify_kw = pack(s.justify, reverse, s.inh().rtl, false);
         let mut placed: Vec<Placed> = Vec::with_capacity(items.len());
         let mut order: Vec<usize> = Vec::with_capacity(items.len());
         // Por linha: (primeiro em `placed`, topo, altura do conteúdo, linha
@@ -567,7 +576,7 @@ impl<'a> Lay<'a> {
                     top = free;
                 }
             } else {
-                let kw = reversed(s.align_content, s.wrap_reverse);
+                let kw = pack(s.align_content, s.wrap_reverse, false, true);
                 (top, between) = justify(kw, free, cross.len());
             }
         } else {
@@ -771,7 +780,7 @@ impl<'a> Lay<'a> {
                 (left, between) = justify(s.align_content, free, widths.len());
             }
         }
-        let justify_kw = reversed(s.justify, s.flex_reverse);
+        let justify_kw = pack(s.justify, s.flex_reverse, false, true);
         let mut lx = left;
         for (l, r) in lines.iter().enumerate() {
             let margins: f32 = fs[r.clone()].iter().map(|f| f.m[TOP] + f.m[BOTTOM]).sum();

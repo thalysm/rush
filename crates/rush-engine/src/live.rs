@@ -1741,7 +1741,7 @@ impl Live {
             // Imagens e vídeos: a caixa diz quais estão perto da tela (para
             // decodificar de novo as soltas em segundo plano, mesmo sem JS).
             let needs_anchor = sensitive.contains(&n)
-                || matches!(tag, "img" | "video")
+                || matches!(tag, "img" | "video" | "object" | "embed")
                 || wants_layer
                 || wants_shadow
                 || !vals.is_empty()

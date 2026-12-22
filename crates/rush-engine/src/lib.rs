@@ -877,7 +877,7 @@ impl Page {
             if s.display == Display::None {
                 continue;
             }
-            if &*e.tag == "img" {
+            if matches!(&*e.tag, "img" | "object" | "embed") {
                 if let Some(k) = img_key(e) {
                     push(k);
                 }
@@ -916,7 +916,7 @@ impl Page {
             if s.display == Display::None {
                 continue;
             }
-            if &*e.tag == "img" {
+            if matches!(&*e.tag, "img" | "object" | "embed") {
                 if let Some(k) = img_key(e) {
                     if !self.images.contains_key(k)
                         && !exclude.contains(k)
@@ -1014,7 +1014,7 @@ impl Page {
                 (None, None) => None,
             };
             let target_px = target(tw, th);
-            if &*e.tag == "img" {
+            if matches!(&*e.tag, "img" | "object" | "embed") {
                 if let Some(k) = img_key(e) {
                     want(k, target_px, lazy);
                 }

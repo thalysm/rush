@@ -321,8 +321,14 @@ pub enum LineHeight {
 pub enum Justify {
     /// `normal`/`stretch`: no começo, com as trilhas `auto` esticadas.
     Stretch,
+    /// Começo do texto, mesmo num eixo invertido (`*-reverse`).
     Start,
     End,
+    /// Começo do eixo flexível, que o `*-reverse` inverte.
+    FlexStart,
+    FlexEnd,
+    Left,
+    Right,
     Center,
     SpaceBetween,
     SpaceAround,

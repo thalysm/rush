@@ -1397,10 +1397,10 @@ fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Dec
     }
     if matches!(
         tag,
-        "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "img"
+        "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "img" | "object" | "embed"
     ) {
         let v = match tag {
-            "img" => el.attr("align").filter(|a| {
+            "img" | "object" | "embed" => el.attr("align").filter(|a| {
                 let a = a.trim();
                 ["top", "middle", "bottom"]
                     .iter()
@@ -1411,7 +1411,7 @@ fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Dec
         if let Some(v) = v {
             css.push_str(&format!("vertical-align: {v};"));
         }
-        if tag == "img" {
+        if matches!(tag, "img" | "object" | "embed") {
             if let Some(a) = el.attr("align").map(str::trim) {
                 if a.eq_ignore_ascii_case("left") || a.eq_ignore_ascii_case("right") {
                     css.push_str(&format!("float: {a};"));
@@ -1463,7 +1463,17 @@ fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Dec
     }
     if matches!(
         tag,
-        "img" | "table" | "td" | "th" | "iframe" | "canvas" | "video" | "hr" | "col"
+        "img"
+            | "table"
+            | "td"
+            | "th"
+            | "iframe"
+            | "canvas"
+            | "video"
+            | "hr"
+            | "col"
+            | "object"
+            | "embed"
     ) {
         for dim in ["width", "height"] {
             if let Some(v) = el.attr(dim) {

@@ -570,8 +570,12 @@ fn place_pair<T: Copy>(vals: &[Value], parse: impl Fn(&str) -> Option<T>) -> Opt
 fn justify_kw(k: &str) -> Option<Justify> {
     Some(match k {
         "normal" | "stretch" => Justify::Stretch,
-        "flex-start" | "start" | "left" | "baseline" => Justify::Start,
-        "flex-end" | "end" | "right" => Justify::End,
+        "flex-start" | "baseline" => Justify::FlexStart,
+        "flex-end" => Justify::FlexEnd,
+        "start" => Justify::Start,
+        "end" => Justify::End,
+        "left" => Justify::Left,
+        "right" => Justify::Right,
         "center" => Justify::Center,
         "space-between" => Justify::SpaceBetween,
         "space-around" => Justify::SpaceAround,

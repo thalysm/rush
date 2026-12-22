@@ -31,7 +31,7 @@ mas ainda erra em muitas páginas e não está pronto para uso diário.
   Ele não finge ser o Chrome: quando um site quebra, a correção é implementar
   o padrão web que falta, não imitar outro navegador.
 
-Situação em 21 de dezembro de 2026.
+Situação em 22 de dezembro de 2026.
 
 **Já funciona**
 
@@ -64,6 +64,11 @@ Situação em 21 de dezembro de 2026.
 - Captura de tela (`Ctrl Shift S`): elemento, área livre, área visível ou a página
   inteira, para copiar ou baixar em PNG.
 - WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker e MSE.
+- Campos de formulário completos, com calendário, relógio e seletor de cor
+  próprios: datas, horas, cores, listas, menus com grupos, arquivos e
+  `form.reset()`.
+- Páginas da direita para a esquerda (árabe, hebraico) e propriedades lógicas
+  do CSS.
 - `<iframe>` vivos, cada um no seu processo isolado e travado na origem dele
   ([ADR 0005](docs/adr/0005-modelo-de-processos.md)).
 - Componentes web: shadow DOM com slots, `:host`, `::slotted()` e folhas
@@ -222,7 +227,6 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `Ctrl ,` | configurações |
 | `Ctrl B` | modo compacto (esconde a barra lateral) |
 | `F11` | tela cheia |
-| `F12` / `Ctrl Shift I` | ferramentas de desenvolvedor |
 | `Ctrl U` | ver o código-fonte |
 | `Ctrl P` | imprimir ou salvar como PDF (pré-visualização) |
 | `Esc` | parar o carregamento |
@@ -281,6 +285,10 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 ## Limitações conhecidas
 
 - Muitos sites ainda aparecem com diferenças em relação ao Chrome e ao Firefox.
+- `color-scheme` ainda não muda os campos: eles ficam claros em páginas escuras
+  que não os estilizam.
+- `<object>` e `<embed>` mostram imagens ou o conteúdo de reserva; documentos e
+  PDF dentro deles, não.
 - Páginas com animação contínua ainda gastam bem mais CPU do que deveriam:
   35 a 56% de um núcleo nos dois sites de referência com a página parada
   (antes da última rodada, cerca de 70%). Medida feita com a máquina ocupada.
@@ -303,7 +311,8 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
   Widevine exige licença do Google, que o projeto não tem. O PlayReady está
   pronto do nosso lado, mas quem escolhe o sistema é o serviço. Nenhum serviço
   comercial foi testado com conta.
-- Sites com verificação anti-robô pesada podem recusar o Rush.
+- Sites com verificação anti-robô pesada podem recusar o Rush: o Stack Overflow
+  para na verificação do Cloudflare e a busca do Google pode pedir um captcha.
 
 ## Contribuindo
 

@@ -103,8 +103,20 @@ impl FrameDoc {
 /// Mapa de `<iframe>` prontos por `NodeId`.
 pub type Frames = HashMap<NodeId, FrameDoc>;
 
-/// Chave da imagem de um `<img>`: `src`, ou a primeira opção do `srcset`.
+/// Chave da imagem de um `<img>` (`src`, ou a primeira opção do `srcset`) e de
+/// um `<object>` ou `<embed>` que aponta para uma imagem.
 pub fn img_key(e: &ElementData) -> Option<&str> {
+    let plugin = match &*e.tag {
+        "object" => e.attr("data"),
+        "embed" => e.attr("src"),
+        "img" => None,
+        _ => return None,
+    };
+    if &*e.tag != "img" {
+        return plugin
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && may_be_image(u, e.attr("type")));
+    }
     e.attr("src")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -114,6 +126,28 @@ pub fn img_key(e: &ElementData) -> Option<&str> {
                 .next()?
                 .split_ascii_whitespace()
                 .next()
+        })
+}
+
+/// O endereço de um `<object>` pode ser de uma imagem? Vale o `type`; sem ele,
+/// só a extensão de outra coisa (`.swf`, `.pdf`) descarta o pedido.
+fn may_be_image(url: &str, ty: Option<&str>) -> bool {
+    let starts = |s: &str, p: &str| s.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+    if let Some(t) = ty.map(str::trim).filter(|t| !t.is_empty()) {
+        return starts(t, "image/");
+    }
+    if starts(url, "data:") {
+        return starts(url, "data:image/");
+    }
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let file = path.rsplit('/').next().unwrap_or("");
+    let ext = file.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    ext.filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map_or(true, |e| {
+            matches!(
+                &*e,
+                "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" | "apng"
+            )
         })
 }
 
@@ -1627,16 +1661,19 @@ fn static_align(s: &ComputedStyle, cs: &ComputedStyle) -> [f32; 2] {
         let x = align(cs.justify_self.unwrap_or(s.justify_items));
         return [side(x), cross];
     }
-    let main = match s.justify {
+    let column = s.flex_column;
+    let flipped = s.flex_reverse != (rtl && !column);
+    let main = match flex::pack(s.justify, flipped, rtl, column) {
         Justify::Center | Justify::SpaceAround | Justify::SpaceEvenly => 0.5,
         Justify::End => 1.0,
+        // `space-between` com um item só: no começo do eixo.
+        Justify::SpaceBetween if flipped => 1.0,
         _ => 0.0,
     };
-    let main = if s.flex_reverse { 1.0 - main } else { main };
-    if s.flex_column {
+    if column {
         [side(cross), main]
     } else {
-        [side(main), cross]
+        [main, cross]
     }
 }
 
@@ -3857,10 +3894,16 @@ impl<'a> Lay<'a> {
     // ------------------------------------------------- elementos substituídos
 
     fn is_replaced(&self, node: NodeId) -> bool {
-        matches!(
-            self.doc.tag(node),
-            Some("img" | "svg" | "video" | "audio" | "iframe" | "canvas" | "embed" | "object")
-        )
+        match self.doc.tag(node) {
+            Some("img" | "svg" | "video" | "audio" | "iframe" | "canvas") => true,
+            // Só com a imagem; sem ela, vale o conteúdo de dentro.
+            Some("embed" | "object") => {
+                let e = self.doc.element(node);
+                e.and_then(img_key)
+                    .is_some_and(|k| self.images.contains_key(k))
+            }
+            _ => false,
+        }
     }
 
     /// Tamanho intrínseco (largura, altura, proporção) de um substituído.
@@ -3877,7 +3920,7 @@ impl<'a> Lay<'a> {
         };
         let (w, h) = (attr("width"), attr("height"));
         match &*e.tag {
-            "img" => {
+            "img" | "object" | "embed" => {
                 if let Some(p) = img_key(e).and_then(|k| self.images.get(k)) {
                     // Os atributos `width`/`height` já entraram na cascata; o
                     // que o CSS devolve para `auto` segue a imagem.
@@ -4064,11 +4107,11 @@ impl<'a> Lay<'a> {
         let Some(e) = self.doc.element(node) else {
             return;
         };
-        if !matches!(&*e.tag, "img" | "svg") {
+        if !matches!(&*e.tag, "img" | "svg" | "object" | "embed") {
             self.volatile += 1;
         }
         match &*e.tag {
-            "img" => {
+            "img" | "object" | "embed" => {
                 if let Some(pic) = img_key(e).and_then(|k| self.images.get(k)) {
                     self.paint_fit_image(pic, s, content, radii);
                 }

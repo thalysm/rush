@@ -72,7 +72,7 @@ fn choices(s: &State, id: NodeId) -> Vec<NodeId> {
     v
 }
 
-fn set_marked(rt: &mut Runtime, id: NodeId, want: impl Fn(NodeId) -> Option<bool>) {
+fn set_marked(id: NodeId, want: impl Fn(NodeId) -> Option<bool>) {
     let change: Vec<(NodeId, bool)> = with(|s| {
         options_of(s, id)
             .into_iter()
@@ -99,7 +99,7 @@ fn choose(rt: &mut Runtime, id: NodeId, o: NodeId) {
     if was == [o] {
         return;
     }
-    set_marked(rt, id, |x| Some(x == o));
+    set_marked(id, |x| Some(x == o));
     tell(rt, id);
 }
 
@@ -159,7 +159,7 @@ pub(crate) fn picked(rt: &mut Runtime, id: NodeId, value: &str) {
 // ------------------------------------------------------------------ mouse
 
 /// Botão apertado em `target`, dentro do `<select>` `id`.
-pub(crate) fn press(rt: &mut Runtime, id: NodeId, target: NodeId, mods: Modifiers) {
+pub(crate) fn press(id: NodeId, target: NodeId, mods: Modifiers) {
     if !with(|s| is_list(s, id)) {
         with(|s| crate::fields::ask_picker(s, id));
         return;
@@ -177,10 +177,10 @@ pub(crate) fn press(rt: &mut Runtime, id: NodeId, target: NodeId, mods: Modifier
     let many = with(|s| multiple(s, id));
     if many && mods.ctrl {
         let on = with(|s| marked(s, o));
-        set_marked(rt, id, |x| (x == o).then_some(!on));
+        set_marked(id, |x| (x == o).then_some(!on));
         with(|s| s.select.cursor = Some((id, o, o)));
     } else {
-        point(rt, id, o, many && mods.shift);
+        point(id, o, many && mods.shift);
     }
 }
 
@@ -197,7 +197,7 @@ pub(crate) fn release(rt: &mut Runtime) {
 }
 
 /// Numa lista, marca `o`; com `extend`, tudo entre o começo e `o`.
-fn point(rt: &mut Runtime, id: NodeId, o: NodeId, extend: bool) {
+fn point(id: NodeId, o: NodeId, extend: bool) {
     let (anchor, all) = with(|s| {
         let all = choices(s, id);
         let old = s.select.cursor.filter(|c| c.0 == id && all.contains(&c.1));
@@ -212,7 +212,7 @@ fn point(rt: &mut Runtime, id: NodeId, o: NodeId, extend: bool) {
     });
     let at = |n: NodeId| all.iter().position(|&x| x == n).unwrap_or(0);
     let (a, b) = (at(anchor).min(at(o)), at(anchor).max(at(o)));
-    set_marked(rt, id, |x| {
+    set_marked(id, |x| {
         Some(
             all.iter()
                 .position(|&y| y == x)
@@ -256,7 +256,7 @@ pub(crate) fn key(rt: &mut Runtime, id: NodeId, key: &str, mods: Modifiers) -> b
         "PageDown" => (at.unwrap_or(0) + page(id)).min(last),
         "a" | "A" if mods.ctrl && list && with(|s| multiple(s, id)) => {
             let before = with(|s| dom::selected_options(s, id).len());
-            set_marked(rt, id, |x| all.contains(&x).then_some(true));
+            set_marked(id, |x| all.contains(&x).then_some(true));
             if before != all.len() {
                 tell(rt, id);
             }
@@ -276,7 +276,7 @@ pub(crate) fn key(rt: &mut Runtime, id: NodeId, key: &str, mods: Modifiers) -> b
     }
     let before = with(|s| dom::selected_options(s, id));
     let extend = mods.shift && with(|s| multiple(s, id));
-    point(rt, id, all[to], extend);
+    point(id, all[to], extend);
     if with(|s| dom::selected_options(s, id)) != before {
         tell(rt, id);
     }

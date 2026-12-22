@@ -873,6 +873,81 @@ fn target_blank_sets_link_area_new_tab() {
 }
 
 #[test]
+fn object_shows_its_image_or_what_is_inside() {
+    let doc = rush_html::parse(
+        "<p>a <object><b>x</b></object> <object data=ok.svg>y</object> \
+         <object data=no.png width=90 height=90>z</object> <object data=ok.svg type=text/html>w</object> \
+         <embed src=ok.svg width=20><embed src=no.swf></p>",
+    );
+    let ctx = StyleContext {
+        viewport_w: 800.0,
+        viewport_h: 400.0,
+        dark: false,
+    };
+    let styles = compute_styles(&doc, &[], &ctx);
+    let mut images = Images::new();
+    images.insert(
+        "ok.svg".into(),
+        Picture {
+            svg_meet: false,
+            ratio_only: false,
+            image: std::sync::Arc::new(rush_gfx::Image {
+                width: 4,
+                height: 2,
+                px: vec![0xffff0000; 8],
+            }),
+            width: 40.0,
+            height: 20.0,
+        },
+    );
+    let none = std::collections::HashMap::new();
+    let tree = crate::layout_with_frames(
+        &doc,
+        &styles,
+        800.0,
+        400.0,
+        &Fixed,
+        &images,
+        None,
+        [0.0, 0.0],
+        &none,
+    );
+    let words: String = texts(&tree).into_iter().map(|t| t.2).collect();
+    assert_eq!(words.split_whitespace().collect::<String>(), "axzw");
+    let sizes: Vec<(f32, f32)> = tree
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Image { rect, .. } => Some((rect.w, rect.h)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes, [(40.0, 20.0), (20.0, 10.0)]);
+}
+
+#[test]
+fn only_what_may_be_an_image_is_asked_for() {
+    let key = |tag: &str, attrs: &str| {
+        let doc = rush_html::parse(&format!("<{tag} {attrs}>"));
+        let n = doc.descendants(NodeId::ROOT).find(|&n| doc.is_tag(n, tag));
+        crate::img_key(doc.element(n.unwrap()).unwrap()).map(str::to_string)
+    };
+    assert_eq!(
+        key("object", "data=https://x.y/badge/v1").as_deref(),
+        Some("https://x.y/badge/v1")
+    );
+    assert_eq!(
+        key("object", "data=a.PNG?b=1.swf").as_deref(),
+        Some("a.PNG?b=1.swf")
+    );
+    assert_eq!(key("object", "data=a.pdf"), None);
+    assert_eq!(key("object", "data=a type=application/pdf"), None);
+    assert_eq!(key("object", "data='data:text/html,x'"), None);
+    assert_eq!(key("embed", "src=a.svg").as_deref(), Some("a.svg"));
+    assert_eq!(key("iframe", "src=a.svg"), None);
+}
+
+#[test]
 fn video_frame_image_is_painted_under_controls() {
     let doc = rush_html::parse(r#"<body style="margin:0"><video controls></video></body>"#);
     let styles = compute_styles(
@@ -2281,6 +2356,38 @@ fn a_legend_sits_on_the_fieldset_border() {
         )
     });
     assert_eq!(n.count(), 1);
+}
+
+#[test]
+fn justify_start_is_not_flex_start_on_a_reversed_axis() {
+    let at = |css: &str| {
+        let t = lay(
+            "<div><i>a</i><i>b</i></div>",
+            &format!("body{{margin:0}} div{{display:flex;width:100px;height:100px;{css}}} i{{width:10px;height:20px;text-align:left}}"),
+            300.0,
+        );
+        let v = texts(&t);
+        let of = |s: &str| v.iter().find(|x| x.2 == s).map(|x| (x.0, x.1)).unwrap();
+        (of("a"), of("b"))
+    };
+    let y = |css: &str| at(css).0 .1 - at("").0 .1;
+    let col = "flex-direction:column-reverse;justify-content";
+    assert_eq!(y(&format!("{col}:start")), 20.0);
+    assert_eq!(y(&format!("{col}:flex-start")), 80.0);
+    assert_eq!(y(&format!("{col}:end")), 80.0);
+    assert_eq!(y(&format!("{col}:right")), 20.0);
+    let x = |css: &str| at(css).0 .0;
+    let row = "flex-direction:row-reverse;justify-content";
+    for (k, want) in [
+        ("start", 10.0),
+        ("left", 10.0),
+        ("flex-start", 90.0),
+        ("right", 90.0),
+    ] {
+        assert_eq!(x(&format!("{row}:{k}")), want, "{k}");
+    }
+    assert_eq!(x("direction:rtl;justify-content:start"), 90.0);
+    assert_eq!(x("direction:rtl;justify-content:left"), 10.0);
 }
 
 #[test]

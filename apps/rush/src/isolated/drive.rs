@@ -23,14 +23,23 @@
 //! ```
 
 use super::*;
-use rush_ipc::{Button, Mods};
+use rush_ipc::{Button, Disposition, Mods};
 
 struct Drive {
     s: Session,
     title: String,
     seq: u64,
     nav: u64,
+    /// Endereço do documento atual (para recarregar).
+    url: String,
+    loader: Arc<AppLoader>,
     out: String,
+}
+
+enum Heard {
+    Title(String),
+    /// A página pede outro endereço ou, sem ele, para recarregar.
+    Go(Option<String>),
 }
 
 impl Drive {
@@ -50,18 +59,36 @@ impl Drive {
                 return Ok(());
             }
             let r = self.s.wait(left, |_, m| match m {
-                ToBrowser::Title(t) | ToBrowser::Committed { title: t, .. } => Some(t.clone()),
+                ToBrowser::Title(t) | ToBrowser::Committed { title: t, .. } => {
+                    Some(Heard::Title(t.clone()))
+                }
+                ToBrowser::Open {
+                    url,
+                    disposition: Disposition::Current,
+                } => Some(Heard::Go(Some(url.clone()))),
+                ToBrowser::Reload => Some(Heard::Go(None)),
                 _ => None,
             });
             for t in std::mem::take(&mut self.s.top) {
                 self.out.push_str(&format!("topo: {t}\n"));
             }
             match r {
-                Ok(t) => self.title = t,
+                Ok(Heard::Title(t)) => self.title = t,
+                Ok(Heard::Go(url)) => {
+                    let url = url.unwrap_or_else(|| self.url.clone());
+                    self.go(&url);
+                }
                 Err(e) if e == "tempo esgotado" => return Ok(()),
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    fn go(&mut self, url: &str) {
+        self.nav += 1;
+        self.title.clear();
+        self.url = url.to_string();
+        self.s.navigate(&self.loader, self.nav, url);
     }
 
     fn input(&mut self, event: InputEvent) {
@@ -113,7 +140,7 @@ impl Drive {
         px
     }
 
-    fn step(&mut self, line: &str, loader: &AppLoader) -> Result<(), String> {
+    fn step(&mut self, line: &str) -> Result<(), String> {
         let (op, rest) = line.split_once(' ').unwrap_or((line, ""));
         let n = |i: usize| -> f32 {
             rest.split_whitespace()
@@ -162,11 +189,7 @@ impl Drive {
                     .args(["/F", "/PID", &pid.to_string()])
                     .output();
             }
-            "url" => {
-                self.nav += 1;
-                self.title.clear();
-                self.s.navigate(loader, self.nav, rest);
-            }
+            "url" => self.go(rest),
             "title" => self.out.push_str(&format!("título: {}\n", self.title)),
             "js" => {
                 let cmd = crate::json::Json::obj()
@@ -210,13 +233,15 @@ pub fn drive(args: &[String]) -> Result<String, String> {
         title: String::new(),
         seq: 0,
         nav: 1,
+        url,
+        loader,
         out: String::new(),
     };
     for line in script.lines().map(str::trim_end) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Err(e) = d.step(line, &loader) {
+        if let Err(e) = d.step(line) {
             return Err(format!("{line}: {e}\n{}", d.out));
         }
     }

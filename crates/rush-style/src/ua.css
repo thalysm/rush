@@ -26,7 +26,7 @@ video { object-fit: contain; }
 video:fullscreen, iframe:fullscreen { background: black; }
 
 head, script, style, title, meta, link, base, template, datalist, area, map, param,
-source, track, math, object, embed, audio:not([controls]), noembed, noframes, noscript, rp, dialog:not([open]),
+source, track, math, audio:not([controls]), noembed, noframes, noscript, rp, dialog:not([open]),
 input[type=hidden], [hidden], [popover]:not(:popover-open) { display: none; }
 
 html { color: canvastext; font-size: 16px; line-height: normal; }
