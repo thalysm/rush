@@ -1736,3 +1736,11 @@ fn tables_do_not_scroll() {
     );
     assert!(t.scrolls.is_empty());
 }
+
+#[test]
+fn video_without_a_frame_is_transparent() {
+    let t = lay("<video></video>", "", 800.0);
+    assert!(t.items.is_empty(), "{:?}", t.items);
+    let t = lay("<video controls></video>", "", 800.0);
+    assert!(!t.items.is_empty());
+}

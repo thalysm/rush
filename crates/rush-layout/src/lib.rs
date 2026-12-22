@@ -3781,11 +3781,16 @@ impl<'a> Lay<'a> {
                 }
             }
             "video" => {
-                self.push(DisplayItem::RoundRect {
-                    rect: content,
-                    radii,
-                    color: Color::rgb(18, 18, 22),
-                });
+                // Sem quadro nem capa, o vídeo é transparente (o fundo é o da
+                // página); com controles, um fundo escuro os deixa visíveis.
+                let controls = e.attr("controls").is_some();
+                if controls {
+                    self.push(DisplayItem::RoundRect {
+                        rect: content,
+                        radii,
+                        color: Color::rgb(18, 18, 22),
+                    });
+                }
                 let poster = e
                     .attr("poster")
                     .map(str::trim)
@@ -3799,31 +3804,8 @@ impl<'a> Lay<'a> {
                 if let Some(pic) = frame {
                     self.paint_fit_image(pic, s, content, radii);
                 }
-                if e.attr("controls").is_some() {
+                if controls {
                     self.paint_media_controls(node, content, true);
-                } else if poster.is_none() && frame.is_none() {
-                    let d = content.w.min(content.h).clamp(16.0, 44.0);
-                    let cx = content.x + content.w / 2.0;
-                    let cy = content.y + content.h / 2.0;
-                    self.push(DisplayItem::RoundRect {
-                        rect: Rect::new(cx - d / 2.0, cy - d / 2.0, d, d),
-                        radii: Radii::uniform(d / 2.0),
-                        color: Color::rgba(0, 0, 0, 150),
-                    });
-                    let tw = (d * 0.36).max(6.0);
-                    for col in 0..=tw as i32 {
-                        let frac = col as f32 / tw;
-                        let half = (tw * 0.58 * (1.0 - frac)).max(1.0);
-                        self.push(DisplayItem::Rect {
-                            rect: Rect::new(
-                                cx - tw * 0.35 + col as f32,
-                                cy - half,
-                                1.5,
-                                half * 2.0,
-                            ),
-                            color: Color::WHITE,
-                        });
-                    }
                 }
             }
             "audio" => {
