@@ -475,6 +475,17 @@ impl App {
 
         // Endereço: só o domínio, centrado; o clique abre o campo.
         let url = mv(g.url);
+        if crate::profile::is_private() {
+            // O sinal da janela privada, entre a navegação e o endereço.
+            let left = g.nav.map_or(g.bar.x, |n| n[3].right()) + 12.0;
+            let bf = self.cfg.metrics.font(10.5).bold();
+            let bw = p.measure("PRIVADO", bf) + 16.0;
+            if left + bw < url.x - 4.0 {
+                let r = Rect::new(left, url.y + url.h / 2.0 - 9.0, bw, 18.0);
+                p.rrect(r, 9.0, th.accent);
+                p.text_in(r, r.x + 8.0, "PRIVADO", bf, th.on_accent);
+            }
+        }
         let field = if self.hover == Hit::Top(TopHit::Url) {
             th.active
         } else {

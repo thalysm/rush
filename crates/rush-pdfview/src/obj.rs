@@ -416,6 +416,15 @@ impl<'a> Lexer<'a> {
         })
     }
 
+    /// Como [`finish`](Self::finish), para fluxos de conteúdo: ali não há
+    /// referências, e procurar por `R` depois de cada número custa caro.
+    pub fn finish_plain(&mut self, t: Token) -> Option<Obj> {
+        match t {
+            Token::Obj(o) => Some(o),
+            t => self.finish(t, 0),
+        }
+    }
+
     /// Objeto que começa no símbolo já lido.
     pub fn finish(&mut self, t: Token, depth: u32) -> Option<Obj> {
         if depth > MAX_NEST {

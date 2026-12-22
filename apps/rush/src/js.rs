@@ -194,7 +194,8 @@ pub fn run_for_shot(
             navs.push(match n {
                 NavRequest::Load { url, .. } => url,
                 NavRequest::Post { url, .. } => url,
-                NavRequest::NewTab(url) => url,
+                NavRequest::Window { url, .. } => url,
+                NavRequest::WindowOp { op, .. } => format!("({op:?})"),
                 NavRequest::Reload => "(reload)".into(),
             });
         }
@@ -313,8 +314,8 @@ pub struct Pumped {
     pub mutations: Vec<DomMutation>,
     /// Navegação pedida (`location.href = ...`).
     pub navigate: Option<String>,
-    /// Novas abas pedidas (`window.open` / `target="_blank"`).
-    pub new_tabs: Vec<String>,
+    /// `window.open` e o que a página fez com as janelas dela, em ordem.
+    pub windows: Vec<NavRequest>,
     pub reload: bool,
     /// URL nova sem navegação (`history.pushState`).
     pub url: Option<String>,
@@ -478,7 +479,9 @@ impl PageJs {
             match n {
                 NavRequest::Load { url, .. } => out.navigate = Some(url),
                 NavRequest::Post { url, .. } => out.navigate = Some(url),
-                NavRequest::NewTab(url) => out.new_tabs.push(url),
+                w @ (NavRequest::Window { .. } | NavRequest::WindowOp { .. }) => {
+                    out.windows.push(w)
+                }
                 NavRequest::Reload => out.reload = true,
             }
         }
@@ -540,6 +543,11 @@ impl PageJs {
         let at = self.web.next_wake_time()?;
         let wait = (at - self.web.now()).max(0.0);
         Some(Instant::now() + Duration::from_secs_f64(wait / 1000.0))
+    }
+
+    /// Uma janela que esta página abriu fechou.
+    pub fn window_closed(&mut self, page: &mut Page, id: u32) {
+        self.web.window_closed(page, id);
     }
 
     /// Informa se esta aba possui `window.opener`.
@@ -684,6 +692,16 @@ impl PageJs {
 
     pub fn paste(&mut self, page: &mut Page, text: &str) {
         self.web.paste(page, text);
+    }
+
+    /// Texto do IME (`commit`: o definitivo).
+    pub fn compose(&mut self, page: &mut Page, text: &str, commit: bool) {
+        self.web.compose(page, text, commit);
+    }
+
+    /// O campo em que se compõe, em px CSS da janela.
+    pub fn compose_area(&self) -> Option<(f32, f32, f32, f32)> {
+        self.web.compose_area()
     }
 
     pub fn has_text_focus(&self, page: &Page) -> bool {

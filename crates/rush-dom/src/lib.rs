@@ -133,7 +133,8 @@ pub struct Document {
     journal: Vec<Change>,
     /// Entradas do diário já descartadas (posição da primeira guardada).
     journal_base: u64,
-    /// Até onde alguém já leu o diário ([`Document::journal_pos`]).
+    /// Até onde alguém já leu ([`Document::journal_pos`]): só o que veio
+    /// depois pode ser juntado com a última entrada.
     journal_read: std::cell::Cell<u64>,
     /// Identidade do documento (as posições do diário só valem nele).
     serial: u64,
@@ -306,12 +307,10 @@ impl Document {
         if node.is_some_and(|n| !self.rendered_tree(n)) {
             return;
         }
-        // Repetição da última mudança, se ninguém a leu ainda. Depois de
-        // lida ela conta de novo: tirar a classe que se acabou de pôr
-        // registra a mesma mudança, e juntá-las perdia a segunda (o
-        // destaque ficava na tela).
+        // Repetida e ainda não lida: uma vez basta. Se já foi lida, a nova
+        // conta (um relógio troca sempre o mesmo texto).
         let end = self.journal_base + self.journal.len() as u64;
-        if self.journal_read.get() < end && self.journal.last() == Some(&c) {
+        if end > self.journal_read.get() && self.journal.last() == Some(&c) {
             return;
         }
         if self.journal.len() >= JOURNAL_MAX {
@@ -933,6 +932,14 @@ mod tests {
         }
         assert!(d.changes_since(pos).is_none(), "descartado: tudo");
         assert_eq!(d.changes_since(d.journal_pos()).unwrap(), &[]);
+        // O mesmo nó mudando de novo depois de lido é uma mudança nova.
+        let text = d.first_child(p).unwrap();
+        for i in 0..3 {
+            let pos = d.journal_pos();
+            d.set_text(text, &format!("relógio {i}"));
+            d.set_text(text, &format!("relógio {i}!"));
+            assert_eq!(d.changes_since(pos).unwrap().len(), 1, "volta {i}");
+        }
     }
 
     #[test]

@@ -175,8 +175,9 @@ para comparar o custo do isolamento.
   desenhado pelo navegador, "Esta página travou", o motivo e um botão
   **Recarregar** (cria um processo novo). O resto do navegador segue.
 - **Travamento:** um vigia manda `Ping` a cada segundo; sem `Pong` em
-  `RUSH_HANG_MS` (padrão 10 s), o processo é encerrado e a aba mostra "A
-  página parou de responder". Em `--single-process` não há como matar a
+  `RUSH_HANG_MS` (padrão 10 s), a aba pergunta: esperar (mais um prazo) ou
+  encerrar. Se a página volta sozinha, a pergunta some. Processos sem aba
+  (Service Workers, impressão, `--shot --isolated`) são encerrados direto. Em `--single-process` não há como matar a
   thread: a aba é dada como perdida.
 - **Protocolo violado:** o processo é encerrado na hora.
 - **Memória:** acima de 1 GiB o Job nega a alocação, o processo cai e a aba
@@ -186,6 +187,20 @@ para comparar o custo do isolamento.
   o processo por segundos) e `about:hang` (laço infinito).
 - `rush --selftest-crash <url>` derruba um renderer, trava outro e confere
   que um terceiro carrega `url`.
+
+### Processos do navegador
+
+- **Um por perfil.** O segundo passa o que recebeu (endereços, "nova janela")
+  ao primeiro por um cano nomeado, restrito ao mesmo usuário, e sai. Todas as
+  janelas do perfil são deste processo.
+- **A janela privada é outro processo**, com rede, cookies, cache, histórico e
+  permissões só na memória; do perfil ele lê as configurações e os favoritos.
+- **Queda do navegador:** `<perfil>/running` existe enquanto ele está aberto.
+  Se está lá na partida, a sessão gravada volta (quem escolheu "continuar de
+  onde parei") ou é oferecida. Na terceira queda seguida ela só é oferecida,
+  porque a culpa pode ser de uma das abas.
+- **Registro de falhas:** `<perfil>/crashes`, os 30 últimos: motivo, site (sem
+  o endereço inteiro) e pilha. Nada é enviado, e a janela privada não grava.
 
 ### JavaScript ligado por padrão
 

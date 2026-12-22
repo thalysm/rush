@@ -22,13 +22,14 @@
 //!   [`WebRuntime::next_wake_time`] diz quando acordar.
 
 mod canvas;
+mod compose;
 mod computed;
 mod devtools;
 mod dom;
 mod embedder;
 mod eme;
 mod geom;
-mod idna;
+pub mod idna;
 mod importmap;
 mod mo;
 mod modules;
@@ -61,7 +62,7 @@ pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
 pub use rush_js::perf as js_perf;
 pub use state::{
-    BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats,
+    BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats, WindowOp,
 };
 
 use state::{with, Purpose, State, Target, Task};
@@ -1379,6 +1380,17 @@ impl WebRuntime {
     /// Mensagens `postMessage` pendentes para outras abas (`(target_origin, json_data, to_opener)`).
     pub fn take_post_messages(&mut self) -> Vec<(String, String, bool)> {
         std::mem::take(&mut self.st_mut().post_messages)
+    }
+
+    /// Uma janela aberta por esta página fechou (`w.closed`).
+    pub fn window_closed(&mut self, page: &mut Page, id: u32) {
+        self.inside(page, |rt| {
+            let g = rt.global();
+            if let Ok(Value::Object(f)) = rt.get(g, "__rush_window_closed") {
+                let _ = rt.call(Value::Object(f), g, &[Value::Number(f64::from(id))]);
+            }
+            checkpoint(rt);
+        });
     }
 
     /// Informa ao JS se a aba tem um `window.opener`.

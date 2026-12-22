@@ -26,20 +26,29 @@ use rush_ipc::{
 };
 use rush_paint::Canvas;
 use rush_text::Fonts;
-use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
 use winit::event::{
     ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Window};
 
 mod badges;
 mod reading;
 mod devtools;
 mod panels;
 mod sidebar;
+mod autoscroll;
+mod dropin;
+mod finder;
+mod ime;
+mod rescue;
+mod script;
+mod urlbar;
+mod windows;
+
+pub use windows::Browser;
+use windows::{Ctx, Shared};
 mod topbar;
 
 use crate::host::{self, Host, HostEvent, Isolation};
@@ -79,6 +88,12 @@ pub enum UserEvent {
     PrivilegedReply { tab: TabId, text: String },
     /// Clique numa notificação: traz a aba do host (renderer) para a frente.
     FocusHost(u64),
+    /// Outro processo do Rush (ou a barra de tarefas) pediu algo a este.
+    Remote(crate::launch::Launch, crate::launch::Ack),
+    /// Arrastaram algo de outro programa sobre a janela.
+    Dropped(winit::window::WindowId, rush_sys::DropEvent),
+    /// Uma linha de `RUSH_UI_SCRIPT` (depuração, `script.rs`).
+    Script(String),
     /// Impressão: impressoras, "Salvar como" e o trabalho na impressora.
     Print(app_print::PrintEvent),
 }
@@ -106,17 +121,17 @@ const MAX_CLOSED_TABS: usize = 16;
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 2.5;
 const ZOOM_STEP: f32 = 0.1;
-const LOGO_SVG: &str = include_str!("../../../rush-logo.svg");
 
 fn rasterize_logo(size: u32) -> Option<Image> {
-    let doc = rush_html::parse(LOGO_SVG);
+    let doc = rush_html::parse(crate::internal::logo_source(size));
     let root = doc.find_element("svg")?;
     let img = rush_svg::rasterize(&doc, root, size, size, Color::BLACK);
     (!img.px.is_empty()).then_some(img)
 }
 
-fn window_icon() -> Option<winit::window::Icon> {
-    let img = rasterize_logo(64)?;
+/// O logo em RGBA (alfa não multiplicado), num quadrado de `size`.
+fn logo_rgba(size: u32) -> Option<Vec<u8>> {
+    let img = rasterize_logo(size)?;
     let mut rgba = Vec::with_capacity(img.px.len() * 4);
     for &p in &img.px {
         let a = ((p >> 24) & 0xff) as u8;
@@ -138,20 +153,17 @@ fn window_icon() -> Option<winit::window::Icon> {
         };
         rgba.extend_from_slice(&[r, g, b, a]);
     }
-    winit::window::Icon::from_rgba(rgba, img.width, img.height).ok()
+    Some(rgba)
+}
+
+fn window_icon() -> Option<winit::window::Icon> {
+    winit::window::Icon::from_rgba(logo_rgba(64)?, 64, 64).ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ClosedTab {
     url: String,
     title: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HistoryEntry {
-    pub url: String,
-    pub title: String,
-    pub ts: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +187,8 @@ pub struct TabContent {
     stats: PageStats,
     /// O processo da página caiu ou travou: motivo.
     crashed: Option<String>,
+    /// O processo não responde (o cartão pergunta o que fazer).
+    hung: bool,
     /// Aba descartada em segundo plano (recarrega ao ser ativada).
     discarded: bool,
     /// Relógio lógico do último uso (para eviction LRU de abas em segundo plano).
@@ -185,6 +199,8 @@ pub struct TabContent {
     favicon: Option<Image>,
     /// Aba que abriu esta aba via `window.open` / `target="_blank"`.
     opener: Option<TabId>,
+    /// Como a página que abriu chama esta aba (`window.open`; 0: não chama).
+    child_no: u32,
     /// Vídeos compostos pela janela (ver [`ShownVideo`]).
     videos: Vec<ShownVideo>,
     /// Ferramentas de desenvolvedor abertas nesta aba.
@@ -202,11 +218,13 @@ impl TabContent {
             page_h: 0.0,
             stats: PageStats::default(),
             crashed: None,
+            hung: false,
             discarded: false,
             last_active,
             zoom,
             favicon: None,
             opener: None,
+            child_no: 0,
             videos: Vec::new(),
             devtools: None,
             article: false,
@@ -310,6 +328,8 @@ enum Hit {
 }
 
 struct Win {
+    /// Antes da janela: o registro sai enquanto ela existe.
+    drops: Option<rush_sys::DropTarget>,
     window: Rc<Window>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     _context: softbuffer::Context<Rc<Window>>,
@@ -318,17 +338,24 @@ struct Win {
 pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     sink: host::Sink,
-    /// Notificações, área de transferência, Wake Lock, Media Session.
-    platform_ui: crate::platform_ui::PlatformUi,
+    /// O que as janelas dividem (fontes, plataforma, abas fechadas, pedidos).
+    shared: Rc<Shared>,
     /// Janela em tela cheia (página ou `F11`).
     fullscreen: Option<FullscreenMode>,
     loader: Arc<AppLoader>,
     iso: Isolation,
     js: bool,
-    fonts: Fonts,
+    fonts: Rc<Fonts>,
     win: Option<Win>,
     tabs: Tabs<TabContent>,
-    start_url: String,
+    /// Janela de `window.open` com tamanho: nasce compacta, fecha com a
+    /// última aba e fica fora da sessão.
+    popup: bool,
+    /// Ordem de abertura (1, 2…): só para depuração.
+    number: u32,
+    shot_at: std::cell::Cell<Option<Instant>>,
+    /// Tamanho e posição fora de "maximizada" (para a sessão).
+    bounds: Option<crate::session::Bounds>,
     mouse: (f32, f32),
     mouse_in_page: bool,
     hover: Hit,
@@ -342,10 +369,15 @@ pub struct App {
     url_drag: bool,
     /// HUD animada: ícones, abas e modo compacto (custo zero quando parada).
     ui_anim: hud::Hud,
-    ac_items: Vec<HistoryEntry>,
-    ac_sel: Option<usize>,
-    /// Pilha limitada de abas fechadas (`Ctrl+Shift+T`).
-    closed_tabs: VecDeque<ClosedTab>,
+    omni: urlbar::Omni,
+    ime: ime::ImeState,
+    /// Último nome de site em `xn--` conferido (`urlbar.rs`).
+    /// A janela do sistema (vale também durante o desenho, com `win` fora).
+    id: Option<winit::window::WindowId>,
+    host_name_cache: std::cell::RefCell<Option<(String, crate::omnibox::HostName)>>,
+    autoscroll: Option<autoscroll::AutoScroll>,
+    /// Ponteiro de um arrasto de fora sobre a janela.
+    drop_at: Option<(f32, f32)>,
     /// Barra de busca na página (`Ctrl+F`).
     find_open: bool,
     find_query: String,
@@ -393,8 +425,6 @@ pub struct App {
     cfg: app_settings::Prefs,
     /// Cache do logotipo rasterizado da barra lateral (`(tamanho_px, imagem)`).
     logo_img: std::cell::RefCell<(u32, Option<Image>)>,
-    /// Relógio lógico para rastrear a aba usada mais recentemente (LRU).
-    tab_clock: u64,
     /// `RUSH_VIDEO_STATS`: chegada do último quadro de vídeo.
     vstat_video_at: Option<Instant>,
     /// Vídeos protegidos (DRM) por cima da janela, via DirectComposition.
@@ -409,48 +439,25 @@ static VS_WIN_DRAW_US: crate::vstats::Stat = crate::vstats::Stat::new();
 static VS_WIN_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 impl App {
-    pub fn new(
-        proxy: EventLoopProxy<UserEvent>,
-        fonts: Fonts,
-        loader: AppLoader,
-        start_url: String,
-        iso: Isolation,
-    ) -> Self {
-        let p = Mutex::new(proxy.clone());
-        let sink: host::Sink = Arc::new(move |id, ev| {
-            if let Ok(p) = p.lock() {
-                let _ = p.send_event(UserEvent::Host { id, ev });
-            }
-        });
-        let loader = Arc::new(loader);
-        Self::install_notices(&proxy, loader.clone());
-        let cfg = app_settings::Prefs::load(&fonts);
-        // O cartão de permissão responde aos pedidos da plataforma.
-        crate::permissions::install_prompt_hook();
-        // Identidade do app no Windows (toasts com nome e ícone do Rush).
-        if let Err(e) = rush_sys::register_app_identity() {
-            eprintln!("rush: identidade do app para notificações: {e}");
-        }
-        crate::sw::init(loader.clone(), iso);
-        let fp = Mutex::new(proxy.clone());
-        let focus: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |host| {
-            if let Ok(p) = fp.lock() {
-                let _ = p.send_event(UserEvent::FocusHost(host));
-            }
-        });
+    /// Janela nova, ainda sem a janela do sistema ([`App::open_window`]).
+    fn new(ctx: &Ctx) -> Self {
+        let cfg = app_settings::Prefs::load(&ctx.shared.fonts);
         Self {
             cfg,
-            proxy,
-            sink,
-            platform_ui: crate::platform_ui::PlatformUi::new(loader.clone(), focus),
+            proxy: ctx.proxy.clone(),
+            sink: ctx.sink.clone(),
+            shared: ctx.shared.clone(),
             fullscreen: None,
-            loader,
-            js: crate::js::enabled(iso.isolated()),
-            iso,
-            fonts,
+            loader: ctx.loader.clone(),
+            js: crate::js::enabled(ctx.iso.isolated()),
+            iso: ctx.iso,
+            fonts: ctx.shared.fonts.clone(),
             win: None,
             tabs: Tabs::new(),
-            start_url,
+            popup: false,
+            number: ctx.shared.next_number(),
+            shot_at: std::cell::Cell::new(None),
+            bounds: None,
             mouse: (0.0, 0.0),
             mouse_in_page: false,
             hover: Hit::None,
@@ -463,9 +470,12 @@ impl App {
             url_anchor: 0,
             url_drag: false,
             ui_anim: hud::Hud::new(),
-            ac_items: Vec::new(),
-            ac_sel: None,
-            closed_tabs: VecDeque::new(),
+            omni: urlbar::Omni::default(),
+            ime: ime::ImeState::default(),
+            id: None,
+            host_name_cache: std::cell::RefCell::new(None),
+            autoscroll: None,
+            drop_at: None,
             find_open: false,
             find_query: String::new(),
             find_cursor: 0,
@@ -494,7 +504,6 @@ impl App {
             scroll_drag: None,
             page_mouse_down: false,
             logo_img: std::cell::RefCell::new((0, None)),
-            tab_clock: 0,
             vstat_video_at: None,
             #[cfg(windows)]
             protected: crate::overlay::ProtectedOverlays::new(),
@@ -607,8 +616,15 @@ impl App {
     fn update_title(&self) {
         if let Some(w) = &self.win {
             if !self.tabs.is_empty() {
-                w.window
-                    .set_title(&format!("{} — Rush", self.tabs.active().title));
+                let t = self.tabs.active();
+                let app = crate::profile::app_name();
+                // Um pop-up não tem barra de endereço: o site vai no título.
+                let host = display_host(t.url());
+                w.window.set_title(&if self.popup && !host.is_empty() {
+                    format!("{host} — {} — {app}", t.title)
+                } else {
+                    format!("{} — {app}", t.title)
+                });
             }
         }
     }
@@ -678,8 +694,7 @@ impl App {
                 continue;
             };
             if i == active {
-                self.tab_clock = self.tab_clock.wrapping_add(1);
-                c.last_active = self.tab_clock;
+                c.last_active = self.shared.tick();
             }
             let Some(h) = c.host.as_mut() else { continue };
             let want = i == active && !hidden;
@@ -690,7 +705,7 @@ impl App {
                 h.resize(view, size);
             } else if c.shown {
                 h.hide();
-                self.platform_ui.host_hidden(h.id);
+                self.shared.platform_ui.borrow_mut().host_hidden(h.id);
                 c.shown = false;
             }
         }
@@ -698,49 +713,16 @@ impl App {
         self.devtools_sync();
     }
 
-    /// Descarta abas em segundo plano menos recentemente usadas quando o número
-    /// de renderers em segundo plano excede `RUSH_MAX_BG_TABS` (padrão 3) ou o
-    /// uso total de memória excede `RUSH_MAX_MB` (padrão 512 MiB).
-    fn enforce_tab_budget(&mut self) {
-        let max_bg = max_bg_tabs(self.cfg.s.performance.max_bg_tabs as usize);
-        let max_mb = max_total_mb(self.cfg.s.performance.max_memory_mb as usize);
-        let active = if self.tabs.is_empty() {
-            usize::MAX
-        } else {
-            self.tabs.active_index()
-        };
-        let browser_bytes = rush_sys::self_memory().map_or(0, |m| m.working_set);
-        loop {
-            let mut bg_live = Vec::new();
-            let mut total_bytes = browser_bytes;
-            for (i, t) in self.tabs.iter().enumerate() {
-                let Some(c) = t.content.as_ref() else {
-                    continue;
-                };
-                let Some(h) = c.host.as_ref() else { continue };
-                let mem = h.memory().map_or(0, |m| m.working_set);
-                total_bytes += mem;
-                if i != active {
-                    bg_live.push((i, c.last_active, mem));
-                }
-            }
-            let Some(victim) = pick_discard_victim(&bg_live, total_bytes, max_bg, max_mb) else {
-                break;
-            };
-            if let Some(t) = self.tabs.iter_mut().nth(victim) {
-                t.loading = false;
-                if let Some(c) = t.content.as_mut() {
-                    c.host = None;
-                    c.shown = false;
-                    c.discarded = true;
-                }
-            }
-        }
+    /// Pede para conferir o teto de abas vivas e de memória (feito uma vez
+    /// por volta do laço, somando todas as janelas: `windows.rs`).
+    fn enforce_tab_budget(&self) {
+        self.shared.budget_dirty.set(true);
     }
 
     fn spawn_host(&self) -> Result<Host, String> {
         let h = Host::spawn(self.iso, self.loader.clone(), self.sink.clone(), self.js)
             .map_err(|e| format!("não foi possível criar o processo da página: {e}"))?;
+        h.ask_when_hung();
         h.send(&ToRenderer::Prefs(self.cfg.renderer_prefs()));
         Ok(h)
     }
@@ -802,8 +784,7 @@ impl App {
             .is_some_and(|t| needs_host(t.content.as_ref()));
         // Processo novo já em paralelo com a busca do documento.
         let fresh = missing.then(|| self.spawn_host());
-        self.tab_clock = self.tab_clock.wrapping_add(1);
-        let clock = self.tab_clock;
+        let clock = self.shared.tick();
         let zoom = self.cfg.default_zoom();
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
@@ -828,6 +809,7 @@ impl App {
                 c.host = Some(h);
                 c.shown = false;
                 c.crashed = None;
+                c.hung = false;
             }
             Some(Err(e)) => {
                 c.crashed = Some(e);
@@ -931,6 +913,7 @@ impl App {
             Some(Ok(h)) => {
                 c.host = Some(h);
                 c.shown = false;
+                c.hung = false;
             }
             Some(Err(e)) => {
                 c.host = None;
@@ -1020,7 +1003,7 @@ impl App {
             return;
         };
         if !closed.url.is_empty() && closed.url != HOME {
-            push_closed_tab(&mut self.closed_tabs, closed);
+            self.shared.remember_closed(windows::Closed::Tab(closed));
         }
         self.cfg.mark_session();
         self.x.popups.remove(&id);
@@ -1028,6 +1011,12 @@ impl App {
         if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
             crate::permissions::lock().dismiss_host(hid, None);
         }
+        if self.tabs.len() == 1 && (self.popup || self.shared.list.borrow().len() > 1) {
+            // Um pop-up vai embora com a aba dele; uma janela, se há outras.
+            self.request_close_window();
+            return;
+        }
+        self.shared.tab_gone(self.tabs.get(id).and_then(|t| t.content.as_ref()));
         if self.tabs.visible_indices() == [index] {
             // Como no Zen: fechar a última aba não fecha o navegador,
             // abre uma aba nova no lugar.
@@ -1044,9 +1033,16 @@ impl App {
     }
 
     fn reopen_closed_tab(&mut self) {
-        if let Some(closed) = self.closed_tabs.pop_back() {
-            self.new_tab(&closed.url, false);
-            self.blur_url();
+        let last = self.shared.closed.borrow_mut().pop_back();
+        match last {
+            Some(windows::Closed::Tab(closed)) => {
+                self.new_tab(&closed.url, false);
+                self.blur_url();
+            }
+            Some(windows::Closed::Window(w)) => {
+                self.shared.ask(windows::Request::Reopen(w));
+            }
+            None => {}
         }
     }
 
@@ -1065,6 +1061,9 @@ impl App {
         self.page_valid = false;
         self.hover_link = None;
         self.url_focus = false;
+        self.omni.clear();
+        self.ime = ime::ImeState::default();
+        self.autoscroll = None;
         let reload_id = (!self.tabs.is_empty())
             .then(|| {
                 let t = self.tabs.active();
@@ -1189,9 +1188,10 @@ impl App {
         match ev {
             HostEvent::Gone(reason) => {
                 eprintln!("rush: {reason}");
+                self.record_page_crash(id, &reason);
                 #[cfg(windows)]
                 crate::overlay::unregister_host(hid);
-                self.platform_ui.host_gone(hid);
+                self.shared.platform_ui.borrow_mut().host_gone(hid);
                 if self.fullscreen == Some(FullscreenMode::Page(hid)) {
                     self.set_fullscreen(None);
                 }
@@ -1200,6 +1200,7 @@ impl App {
                     if let Some(c) = tab.content.as_mut() {
                         c.host = None;
                         c.shown = false;
+                        c.hung = false;
                         c.crashed = Some(reason);
                     }
                 }
@@ -1211,6 +1212,7 @@ impl App {
             }
             HostEvent::Msg(m) => self.on_message(id, active, m),
             HostEvent::Audio(on) => self.on_tab_audio(id, on),
+            HostEvent::Hung(on) => self.on_hung(id, on),
             HostEvent::VideoFrame { media, image } => {
                 let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) else {
                     return;
@@ -1426,6 +1428,20 @@ impl App {
                 }
             }
             ToBrowser::Open { url, disposition } => self.on_open(id, url, disposition),
+            ToBrowser::ComposeArea { x, y, w, h } => {
+                if active {
+                    self.on_compose_area(x, y, w, h);
+                }
+            }
+            ToBrowser::OpenWindow {
+                id: child,
+                url,
+                features,
+                gesture,
+            } => self.on_open_window(id, child, url, features, gesture),
+            ToBrowser::WindowOp { id: child, op } => {
+                self.shared.ask(windows::Request::WindowOp { from: id, child, op })
+            }
             ToBrowser::Reload => self.reload_tab(id),
             ToBrowser::Stats(s) => {
                 if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
@@ -1534,61 +1550,20 @@ impl App {
                 source_url,
                 to_opener,
             } => {
-                let origin = rush_engine::origin_of(&source_url).unwrap_or_default();
-                let matches_target = |tab_url: &str| -> bool {
-                    if target_origin == "*" {
-                        return true;
-                    }
-                    let tab_orig = rush_engine::origin_of(tab_url).unwrap_or_default();
-                    let tgt_orig = rush_engine::origin_of(&target_origin)
-                        .unwrap_or_else(|| target_origin.clone());
-                    !tab_orig.is_empty() && tab_orig == tgt_orig
-                };
-                if to_opener {
-                    let opener = self
+                // Quem abriu e quem foi aberto podem estar em janelas
+                // diferentes: a entrega é em `windows.rs`.
+                self.shared.ask(windows::Request::PostMessage {
+                    from: id,
+                    opener: self
                         .tabs
-                        .get_mut(id)
+                        .get(id)
                         .and_then(|t| t.content.as_ref())
-                        .and_then(|c| c.opener);
-                    if let Some(op_id) = opener {
-                        if let Some(op_tab) = self.tabs.get_mut(op_id) {
-                            let url = op_tab.url().to_string();
-                            if matches_target(&url) {
-                                if let Some(h) =
-                                    op_tab.content.as_ref().and_then(|c| c.host.as_ref())
-                                {
-                                    h.send(&ToRenderer::PostMessage {
-                                        data,
-                                        origin,
-                                        source_is_opener: false,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let children: Vec<TabId> = self
-                        .tabs
-                        .iter()
-                        .filter(|t| t.content.as_ref().is_some_and(|c| c.opener == Some(id)))
-                        .map(|t| t.id)
-                        .collect();
-                    for cid in children {
-                        if let Some(ctab) = self.tabs.get_mut(cid) {
-                            let url = ctab.url().to_string();
-                            if matches_target(&url) {
-                                if let Some(h) = ctab.content.as_ref().and_then(|c| c.host.as_ref())
-                                {
-                                    h.send(&ToRenderer::PostMessage {
-                                        data: data.clone(),
-                                        origin: origin.clone(),
-                                        source_is_opener: true,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
+                        .and_then(|c| c.opener),
+                    target_origin,
+                    data,
+                    source_url,
+                    to_opener,
+                });
             }
             // Respondidos pelo `Host` ou só do modo sem janela.
             ToBrowser::Hello { .. }
@@ -1603,6 +1578,7 @@ impl App {
             | ToBrowser::GetStorage { .. }
             | ToBrowser::SetStorage { .. }
             | ToBrowser::Pong(_)
+            | ToBrowser::Panic(_)
             | ToBrowser::Captured { .. }
             | ToBrowser::MediaCommand { .. }
             | ToBrowser::Cdm(_) => {}
@@ -1651,7 +1627,10 @@ impl App {
                         visible,
                         send: h.sender(),
                     };
-                    self.platform_ui.call(&caller, hwnd, rid, &method, args);
+                    self.shared
+                        .platform_ui
+                        .borrow_mut()
+                        .call(&caller, hwnd, rid, &method, args);
                 }
             }
             ToBrowser::RequestPermission {
@@ -1667,7 +1646,9 @@ impl App {
                         visible,
                         send: h.sender(),
                     };
-                    self.platform_ui
+                    self.shared
+                        .platform_ui
+                        .borrow_mut()
                         .permission(&caller, rid, kind, prompt, gesture);
                 }
             }
@@ -1686,15 +1667,16 @@ impl App {
         };
         self.url_cursor = self.url_text.len();
         self.url_anchor = 0;
-        self.update_autocomplete();
+        self.end_compose();
+        self.update_autocomplete(false);
         self.redraw();
     }
 
     fn blur_url(&mut self) {
         self.url_focus = false;
         self.url_drag = false;
-        self.ac_items.clear();
-        self.ac_sel = None;
+        self.omni.clear();
+        self.end_compose();
         self.sync_url_text();
         self.redraw();
     }
@@ -1749,42 +1731,11 @@ impl App {
         self.url_text.len()
     }
 
-    fn update_autocomplete(&mut self) {
-        if !self.url_focus {
-            self.ac_items.clear();
-            self.ac_sel = None;
-            return;
-        }
-        let q = self.url_text.trim();
-        let mut items: Vec<HistoryEntry> = Vec::new();
-        if !q.is_empty() {
-            // Favoritos primeiro, depois o histórico (frequência e recência).
-            for b in crate::bookmarks::lock().search(q).into_iter().take(3) {
-                items.push(HistoryEntry {
-                    url: b.url,
-                    title: b.title,
-                    ts: 0,
-                });
-            }
-            for v in crate::history::lock().suggest(q, 8) {
-                if items.len() >= 6 {
-                    break;
-                }
-                if !items.iter().any(|e| e.url == v.url) {
-                    items.push(HistoryEntry {
-                        url: v.url,
-                        title: v.title,
-                        ts: v.ts,
-                    });
-                }
-            }
-        }
-        self.ac_items = items;
-        self.ac_sel = None;
-    }
-
     fn record_history(&mut self, url: &str, title: &str) {
-        if url.is_empty() || url.starts_with("about:") {
+        if url.is_empty()
+            || url.starts_with("about:")
+            || url.starts_with(crate::view_source::SCHEME)
+        {
             return;
         }
         crate::history::lock().record(url, title);
@@ -1793,43 +1744,22 @@ impl App {
     fn url_key(&mut self, ev: &KeyEvent) -> bool {
         let ctrl = self.mods.control_key() || self.mods.super_key();
         let shift = self.mods.shift_key();
-        let mut text_changed = false;
+        // `Some(true)`: entrou texto; `Some(false)`: só saiu.
+        let mut changed: Option<bool> = None;
         match &ev.logical_key {
             Key::Named(NamedKey::Enter) => {
-                let target = if let Some(idx) = self.ac_sel {
-                    self.ac_items
-                        .get(idx)
-                        .map(|e| e.url.clone())
-                        .unwrap_or_else(|| self.resolve_typed(&self.url_text))
-                } else {
-                    self.resolve_typed(&self.url_text)
-                };
-                self.url_focus = false;
-                self.url_drag = false;
-                self.ac_items.clear();
-                self.ac_sel = None;
-                self.navigate(target);
+                // Alt+Enter abre numa aba nova, como nos outros navegadores.
+                self.url_go(self.omni.sel, self.mods.alt_key());
             }
             Key::Named(NamedKey::Escape) => {
                 self.blur_url();
                 return false;
             }
             Key::Named(NamedKey::ArrowDown) => {
-                if !self.ac_items.is_empty() {
-                    self.ac_sel = Some(match self.ac_sel {
-                        None => 0,
-                        Some(i) => (i + 1) % self.ac_items.len(),
-                    });
-                }
+                self.omni_move(true);
             }
             Key::Named(NamedKey::ArrowUp) => {
-                if !self.ac_items.is_empty() {
-                    let n = self.ac_items.len();
-                    self.ac_sel = Some(match self.ac_sel {
-                        None => n - 1,
-                        Some(i) => (i + n - 1) % n,
-                    });
-                }
+                self.omni_move(false);
             }
             Key::Named(NamedKey::Backspace) => {
                 if !self.url_delete_selection() {
@@ -1841,7 +1771,7 @@ impl App {
                         self.url_anchor = i;
                     }
                 }
-                text_changed = true;
+                changed = Some(false);
             }
             Key::Named(NamedKey::Delete) => {
                 if !self.url_delete_selection() {
@@ -1850,7 +1780,7 @@ impl App {
                         self.url_text.replace_range(self.url_cursor..end, "");
                     }
                 }
-                text_changed = true;
+                changed = Some(false);
             }
             Key::Named(NamedKey::ArrowLeft) => {
                 if shift {
@@ -1908,7 +1838,7 @@ impl App {
                 if let Some(sel) = self.url_selected_text().map(str::to_string) {
                     rush_sys::clipboard_set(&sel);
                     self.url_delete_selection();
-                    text_changed = true;
+                    changed = Some(false);
                 }
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
@@ -1918,7 +1848,7 @@ impl App {
                     self.url_text.insert_str(self.url_cursor, &clean);
                     self.url_cursor += clean.len();
                     self.url_anchor = self.url_cursor;
-                    text_changed = true;
+                    changed = Some(true);
                 }
             }
             _ => {
@@ -1933,11 +1863,11 @@ impl App {
                 self.url_text.insert_str(self.url_cursor, &insert);
                 self.url_cursor += insert.len();
                 self.url_anchor = self.url_cursor;
-                text_changed = true;
+                changed = Some(true);
             }
         }
-        if text_changed {
-            self.update_autocomplete();
+        if let Some(typing) = changed {
+            self.update_autocomplete(typing);
         }
         true
     }
@@ -2054,10 +1984,9 @@ impl App {
         }
         if let Some(ac_r) = self.autocomplete_rect() {
             if ac_r.contains(x, y) {
-                let idx = ((y - (ac_r.y + 4.0)) / 38.0).max(0.0) as usize;
-                let new_sel = (idx < self.ac_items.len()).then_some(idx);
-                if new_sel != self.ac_sel {
-                    self.ac_sel = new_sel;
+                let sel = self.omni_row_at(y, ac_r);
+                if sel != self.omni.sel {
+                    self.omni.sel = sel;
                     self.redraw();
                 }
                 return;
@@ -2131,6 +2060,9 @@ impl App {
 
     fn on_click(&mut self, button: MouseButton) {
         let (x, y) = self.mouse;
+        if self.stop_autoscroll() {
+            return;
+        }
         if button == MouseButton::Left {
             let t = self.hud_target();
             self.ui_anim.press(t, Instant::now());
@@ -2169,15 +2101,10 @@ impl App {
         if button == MouseButton::Left {
             if let Some(ac_r) = self.autocomplete_rect() {
                 if ac_r.contains(x, y) {
-                    let idx = ((y - (ac_r.y + 4.0)) / 38.0).max(0.0) as usize;
-                    if let Some(item) = self.ac_items.get(idx).cloned() {
-                        self.url_focus = false;
-                        self.url_drag = false;
-                        self.ac_items.clear();
-                        self.ac_sel = None;
-                        self.navigate(item.url);
-                        return;
+                    if let Some(i) = self.omni_row_at(y, ac_r) {
+                        self.url_go(Some(i), self.mods.control_key());
                     }
+                    return;
                 }
             }
             if let Some(fb) = self.find_bar_rect() {
@@ -2216,8 +2143,13 @@ impl App {
         if button == MouseButton::Middle {
             match hit {
                 Hit::Tab(i) | Hit::TabClose(i) => self.close_tab(i),
-                // O renderer responde com `Open` em segundo plano.
-                Hit::Page => page_click(self, Button::Middle),
+                // Num link, o renderer responde com `Open` em segundo plano.
+                Hit::Page => {
+                    page_click(self, Button::Middle);
+                    if self.hover_link.is_none() && !self.print_shown() {
+                        self.start_autoscroll();
+                    }
+                }
                 _ => {}
             }
             return;
@@ -2334,6 +2266,9 @@ impl App {
         if self.top_release(button) {
             return;
         }
+        if button == MouseButton::Middle {
+            self.release_autoscroll();
+        }
         if self.devtools_release(button) {
             return;
         }
@@ -2385,7 +2320,7 @@ impl App {
             }
             return;
         }
-        if self.x_key(&ev) {
+        if self.stop_autoscroll() || self.x_key(&ev) {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -2560,18 +2495,22 @@ impl App {
     /// (no máximo a cada 0,5 s), para conferir a composição sem captura de tela.
     fn debug_window_shot(&self) {
         static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         let Some(path) = PATH.get_or_init(|| std::env::var("RUSH_WINDOW_SHOT").ok()) else {
             return;
         };
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let last = self.shot_at.get();
         if last.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
             return;
         }
-        *last = Some(Instant::now());
+        self.shot_at.set(Some(Instant::now()));
+        // Da segunda janela em diante: `arquivo-2.png`, `arquivo-3.png`…
+        let numbered = match (self.number, path.strip_suffix(".png")) {
+            (n, Some(base)) if n > 1 => format!("{base}-{n}.png"),
+            _ => path.clone(),
+        };
         let (w, h) = self.frame_size;
         let png = crate::headless::encode_png(&self.frame, w, h);
-        let _ = std::fs::write(path, png);
+        let _ = std::fs::write(numbered, png);
     }
 
     /// Vídeos da aba ativa sobre a página já copiada em `px`: o quadro do
@@ -2718,6 +2657,8 @@ impl App {
         }
         if region.is_none() {
             self.paint_overlays(&mut p, &g);
+            self.paint_autoscroll(&mut p);
+            self.paint_drop_hint(&mut p);
             self.paint_top_bar(&mut p, Instant::now());
         }
     }
@@ -2898,6 +2839,18 @@ impl App {
             }
         }
         self.paint_nav_buttons(p, g, now);
+        if crate::profile::is_private() {
+            // Etiqueta entre os botões e o do modo compacto.
+            let left = g.home.map_or(g.reload.right(), |h| h.right()) + 6.0;
+            let f = m.font(10.5).bold();
+            let label = "PRIVADO";
+            let w = p.measure(label, f) + 16.0;
+            if left + w < g.compact.x - 2.0 {
+                let r = Rect::new(left, g.reload.y + g.reload.h / 2.0 - 9.0, w, 18.0);
+                p.rrect(r, 9.0, th.accent);
+                p.text_in(r, r.x + 8.0, label, f, th.on_accent);
+            }
+        }
         // Rodapé: configurações e downloads.
         self.paint_footer_buttons(p, g, now);
 
@@ -2938,13 +2891,14 @@ impl App {
                     th.accent.with_alpha(110),
                 );
             }
-            p.text_in(url, url.x + pad - shift, &self.url_text, f, th.text);
+            self.paint_url_text(p, url, url.x + pad - shift, f);
             if self.url_sel_range().is_none() {
+                let before = before + p.measure(&self.ime.preedit, f);
                 let cx = url.x + pad + before - shift;
                 p.rect(Rect::new(cx, url.y + 10.0, 1.2, url.h - 20.0), th.accent);
             }
             p.c.reset_clip();
-            if self.url_text.is_empty() {
+            if self.url_text.is_empty() && self.ime.preedit.is_empty() {
                 p.text_in(
                     url,
                     url.x + pad,
@@ -2954,18 +2908,23 @@ impl App {
                 );
             }
         } else if let Some(t) = tab {
+            let page = crate::reader::original(t.url());
+            let site = self.host_name(page.as_deref().unwrap_or(t.url()));
             let shown = if t.url() == HOME {
                 "Pesquise ou digite um endereço".to_string()
             } else {
-                let page = crate::reader::original(t.url());
-                display_host(page.as_deref().unwrap_or(t.url())).to_string()
+                match crate::view_source::target(t.url()) {
+                    Some(_) => format!("código de {}", site.shown),
+                    None => site.shown,
+                }
             };
             let color = if t.url() == HOME { th.dim } else { th.text };
             let mut x = url.x + pad;
-            if t.url().starts_with("https://") {
+            if t.url().starts_with("https://") && site.suspect.is_none() {
                 x += self.paint_lock(p, x, url.y + url.h / 2.0, now);
-            } else if t.url().starts_with("http://") {
-                // Conexão não segura: aviso âmbar (abre o painel do site).
+            } else if t.url().starts_with("http") {
+                // Conexão não segura, ou nome que imita outro site: aviso
+                // âmbar (abre o painel do site).
                 icons::draw(
                     p,
                     Icon::Warning,
@@ -3043,9 +3002,11 @@ impl App {
     }
 }
 
-/// A aba precisa de processo novo (não tem, ou o dela morreu)?
+/// A aba precisa de processo novo (não tem, ou o dela morreu ou travou)?
 fn needs_host(c: Option<&TabContent>) -> bool {
-    c.map_or(true, |c| c.host.as_ref().map_or(true, |h| !h.alive()))
+    c.map_or(true, |c| {
+        c.hung || c.host.as_ref().map_or(true, |h| !h.alive())
+    })
 }
 
 /// Título para a aba: o do documento, ou o domínio.
@@ -3113,60 +3074,9 @@ pub fn key_name(k: &Key) -> Option<String> {
     )
 }
 
-impl ApplicationHandler<UserEvent> for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.win.is_some() {
-            return;
-        }
-        let attrs = Window::default_attributes()
-            .with_title("Rush")
-            .with_window_icon(window_icon())
-            .with_inner_size(LogicalSize::new(1280.0, 820.0))
-            .with_min_inner_size(LogicalSize::new(520.0, 360.0))
-            .with_theme(self.cfg.window_theme());
-        let attrs = topbar::attributes(attrs, &self.cfg.s);
-        let window = match el.create_window(attrs) {
-            Ok(w) => Rc::new(w),
-            Err(e) => {
-                crate::fatal(&format!("rush: não foi possível criar a janela: {e}"));
-                el.exit();
-                return;
-            }
-        };
-        let context = match softbuffer::Context::new(window.clone()) {
-            Ok(c) => c,
-            Err(e) => {
-                crate::fatal(&format!(
-                    "rush: falha ao iniciar a superfície de desenho: {e}"
-                ));
-                el.exit();
-                return;
-            }
-        };
-        let surface = match softbuffer::Surface::new(&context, window.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                crate::fatal(&format!(
-                    "rush: falha ao criar a superfície de desenho: {e}"
-                ));
-                el.exit();
-                return;
-            }
-        };
-        self.scale = window.scale_factor() as f32;
-        self.win = Some(Win {
-            window,
-            surface,
-            _context: context,
-        });
-        self.apply_runtime_prefs();
-        self.sync_frame();
-        if self.tabs.is_empty() {
-            self.open_startup_tabs();
-        }
-    }
-
-    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+impl App {
+    /// O laço acordou (`cause`).
+    fn on_wake(&mut self, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             if self.ui_anim.needs_frame(Instant::now()) {
                 self.full = true;
@@ -3178,14 +3088,17 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if self.top.close {
-            el.exit();
-            return;
+    /// Fim de uma volta do laço: aplica configurações e diz quando esta
+    /// janela precisa acordar sozinha (`None`: só com um evento).
+    fn before_wait(&mut self) -> Option<Instant> {
+        // O botão fechar da faixa de cima.
+        if std::mem::take(&mut self.top.close) {
+            self.request_close_window();
         }
         self.poll_settings();
         // Notificações, pulso dos downloads e painéis: o próprio prazo.
         let extra = self.extras_deadline();
+        let scroll = self.tick_autoscroll(Instant::now());
         // A HUD só pede quadros enquanto algo se move (custo zero parada),
         // espaçados pelo ritmo de quadros desde o último pintado.
         let now = Instant::now();
@@ -3195,16 +3108,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(w) = &self.win {
                     w.window.request_redraw();
                 }
-                el.set_control_flow(ControlFlow::Wait);
+                None
             }
-            hud => match hud.into_iter().chain(extra).min() {
-                Some(at) => el.set_control_flow(ControlFlow::WaitUntil(at)),
-                None => el.set_control_flow(ControlFlow::Wait),
-            },
+            hud => hud.into_iter().chain(extra).chain(scroll).min(),
         }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
+    /// Evento já encaminhado à janela dona dele (`windows.rs`).
+    fn on_user_event(&mut self, ev: UserEvent) {
         match ev {
             UserEvent::Fetched {
                 tab,
@@ -3215,6 +3126,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Notice(n) => self.on_notice(n),
             UserEvent::Host { id, ev } => self.on_host(id, ev),
             UserEvent::Print(ev) => self.on_print_event(ev),
+            UserEvent::Dropped(_, ev) => self.on_drop_event(ev),
             UserEvent::FocusHost(host) => {
                 if let Some(tab) = self.tab_of_host(host) {
                     let pos = self.tabs.iter().position(|t| t.id == tab);
@@ -3223,10 +3135,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.after_switch();
                     }
                 }
-                if let Some(w) = &self.win {
-                    w.window.set_minimized(false);
-                    w.window.focus_window();
-                }
+                self.bring_to_front();
             }
             UserEvent::FilePicked { tab, id, files } => {
                 if let Some(h) = self
@@ -3239,17 +3148,19 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::PrivilegedReply { tab, text } => self.send_privileged(tab, text),
+            // Do conjunto das janelas, não de uma.
+            UserEvent::Remote(..) | UserEvent::Script(_) => {}
         }
     }
 
-    fn exiting(&mut self, _el: &ActiveEventLoop) {
-        self.on_exit();
-    }
-
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn on_window_event(&mut self, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::Resized(_) => self.redraw(),
+            WindowEvent::CloseRequested => self.request_close_window(),
+            WindowEvent::Resized(_) => {
+                self.note_bounds();
+                self.redraw();
+            }
+            WindowEvent::Moved(_) => self.note_bounds(),
             WindowEvent::ThemeChanged(_) => self.on_system_theme(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale = scale_factor as f32;
@@ -3257,6 +3168,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // Janela coberta ou minimizada: nenhum quadro até voltar, e a
             // aba ativa solta a superfície.
+            WindowEvent::Occluded(_) if script::on() => {}
             WindowEvent::Occluded(hidden) => {
                 self.hidden = hidden;
                 self.page_valid = false;
@@ -3295,14 +3207,19 @@ impl ApplicationHandler<UserEvent> for App {
                 button,
                 ..
             } => self.on_mouse_release(button),
+            WindowEvent::Ime(ev) => self.on_ime(ev),
+            WindowEvent::Focused(false) => {
+                self.stop_autoscroll();
+            }
             WindowEvent::MouseWheel { delta, .. } => {
+                self.stop_autoscroll();
                 // Roda com "dentes": rolagem animada. Trackpad (pixels): o
                 // sistema já suaviza, então vai direto.
                 let (dy, smooth) = match delta {
                     MouseScrollDelta::LineDelta(_, y) => (-y * WHEEL_STEP, true),
                     MouseScrollDelta::PixelDelta(p) => (-(p.y as f32) / self.scale, false),
                 };
-                if self.devtools_wheel(dy, smooth) {
+                if self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
                     // Rolou o painel das ferramentas de desenvolvedor.
                 } else if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
                     self.send_input(InputEvent::Wheel { dy, smooth }, true);
@@ -3427,6 +3344,7 @@ impl App {
             self.find_bar_rect(),
             self.autocomplete_rect(),
             self.context_menu_rect(),
+            self.autoscroll_rect(),
         ]
         .into_iter()
         .flatten()
@@ -3443,17 +3361,23 @@ impl App {
         // Vídeo protegido tocando na aba da frente mantém a tela acesa,
         // como o Wake Lock (o caminho comum passa pela página).
         let playing = active.filter(|&h| !self.hidden && crate::overlay::is_playing(h));
-        self.platform_ui.set_video_wake(playing);
+        self.shared
+            .platform_ui
+            .borrow_mut()
+            .set_video_wake(hwnd, playing);
     }
 }
 
 #[derive(Clone)]
 enum ContextAction {
     OpenLinkNewTab(String),
+    OpenLinkNewWindow(String),
+    OpenLinkPrivate(String),
     CopyLink(String),
     Back,
     Forward,
     Reload,
+    ViewSource,
     Inspect(f32, f32),
 }
 
@@ -3473,16 +3397,6 @@ impl App {
         Some(Rect::new(card.right() - w - 12.0, card.y + 12.0, w, 38.0))
     }
 
-    fn autocomplete_rect(&self) -> Option<Rect> {
-        if !self.url_focus || self.ac_items.is_empty() {
-            return None;
-        }
-        let g = self.geom();
-        let h = self.ac_items.len() as f32 * 38.0 + 8.0;
-        let w = g.url.w.max(320.0);
-        Some(Rect::new(g.url.x, g.url.bottom() + 4.0, w, h))
-    }
-
     fn context_menu_items(&self) -> Vec<ContextItem> {
         let Some(menu) = &self.ctx_menu else {
             return Vec::new();
@@ -3496,6 +3410,16 @@ impl App {
                 label: "Abrir link em nova aba",
                 enabled: true,
                 action: ContextAction::OpenLinkNewTab(link.clone()),
+            });
+            items.push(ContextItem {
+                label: "Abrir link em nova janela",
+                enabled: true,
+                action: ContextAction::OpenLinkNewWindow(link.clone()),
+            });
+            items.push(ContextItem {
+                label: "Abrir link em janela privada",
+                enabled: true,
+                action: ContextAction::OpenLinkPrivate(link.clone()),
             });
             items.push(ContextItem {
                 label: "Copiar endereço do link",
@@ -3519,6 +3443,11 @@ impl App {
             action: ContextAction::Reload,
         });
         items.push(ContextItem {
+            label: "Ver código-fonte",
+            enabled: tab.is_some_and(|t| crate::view_source::available(t.url())),
+            action: ContextAction::ViewSource,
+        });
+        items.push(ContextItem {
             label: "Inspecionar",
             enabled: true,
             action: ContextAction::Inspect(menu.page.0, menu.page.1),
@@ -3540,10 +3469,21 @@ impl App {
                     self.new_tab(&url, true);
                 }
             }
+            ContextAction::OpenLinkNewWindow(url) => {
+                if navigable(&url) {
+                    self.shared.ask(windows::Request::NewWindow(vec![url]));
+                }
+            }
+            ContextAction::OpenLinkPrivate(url) => {
+                if navigable(&url) {
+                    self.shared.ask(windows::Request::Private(vec![url]));
+                }
+            }
             ContextAction::CopyLink(url) => rush_sys::clipboard_set(&url),
             ContextAction::Back => self.back(),
             ContextAction::Forward => self.forward(),
             ContextAction::Reload => self.reload(),
+            ContextAction::ViewSource => self.open_view_source(),
             ContextAction::Inspect(x, y) => self.devtools_inspect_at(x, y),
         }
     }
@@ -3666,36 +3606,7 @@ impl App {
         let th = self.cfg.theme;
         let now = Instant::now();
         // 1. Autocomplete dropdown da barra de endereço.
-        if let Some(ac_r) = self.autocomplete_rect() {
-            p.rrect(
-                Rect::new(ac_r.x - 1.0, ac_r.y - 1.0, ac_r.w + 2.0, ac_r.h + 2.0),
-                11.0,
-                th.outline,
-            );
-            p.rrect(ac_r, 10.0, th.popup);
-            let tf = FontSpec::new(12.5);
-            let uf = FontSpec::new(11.0);
-            for (i, item) in self.ac_items.iter().enumerate() {
-                let row = Rect::new(
-                    ac_r.x + 4.0,
-                    ac_r.y + 4.0 + i as f32 * 38.0,
-                    ac_r.w - 8.0,
-                    36.0,
-                );
-                if self.ac_sel == Some(i) {
-                    p.rrect(row, 7.0, th.active);
-                }
-                let title = if item.title.is_empty() {
-                    display_host(&item.url).to_string()
-                } else {
-                    item.title.clone()
-                };
-                let t_str = p.ellipsize(&title, tf, row.w - 18.0);
-                let u_str = p.ellipsize(&item.url, uf, row.w - 18.0);
-                p.text(row.x + 9.0, row.y + 15.0, &t_str, tf, th.text);
-                p.text(row.x + 9.0, row.y + 30.0, &u_str, uf, th.dim);
-            }
-        }
+        self.paint_omnibox(p);
 
         // 2. Barra flutuante de busca na página (Ctrl+F).
         if let Some(fb) = self.find_bar_rect() {
@@ -3798,13 +3709,6 @@ fn tab_index_for_shortcut(digit: u8, tab_count: usize) -> Option<usize> {
     }
 }
 
-fn push_closed_tab(stack: &mut VecDeque<ClosedTab>, tab: ClosedTab) {
-    if stack.len() >= MAX_CLOSED_TABS {
-        stack.pop_front();
-    }
-    stack.push_back(tab);
-}
-
 fn guess_picked_mime(path: &Path) -> &'static str {
     match path
         .extension()
@@ -3905,11 +3809,13 @@ mod tests {
                 page_h: 1200.0,
                 stats: PageStats::default(),
                 crashed: None,
+                hung: false,
                 discarded: true,
                 last_active: 1,
                 zoom: 1.0,
                 favicon: None,
                 opener: None,
+                child_no: 0,
                 videos: Vec::new(),
                 devtools: None,
             });
@@ -3919,26 +3825,6 @@ mod tests {
         assert!(t.history.can_back());
         assert_eq!(t.scroll_y, 240.0);
         assert!(t.content.as_ref().unwrap().discarded);
-    }
-
-    #[test]
-    fn closed_tabs_stack_is_bounded_and_lifo() {
-        let mut stack = VecDeque::new();
-        for i in 0..(MAX_CLOSED_TABS + 4) {
-            push_closed_tab(
-                &mut stack,
-                ClosedTab {
-                    url: format!("https://example.com/{i}"),
-                    title: format!("Tab {i}"),
-                },
-            );
-        }
-        assert_eq!(stack.len(), MAX_CLOSED_TABS);
-        assert_eq!(
-            stack.pop_back().unwrap().url,
-            format!("https://example.com/{}", MAX_CLOSED_TABS + 3)
-        );
-        assert_eq!(stack.front().unwrap().url, "https://example.com/4");
     }
 
     #[test]

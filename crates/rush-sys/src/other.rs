@@ -216,6 +216,26 @@ pub fn register_app_identity() -> Result<(), String> {
     Err(UNAVAILABLE.into())
 }
 
+pub fn set_process_app_id() {}
+
+pub fn on_session_end(_hwnd: isize, _f: fn()) -> bool {
+    false
+}
+
+pub fn post_key(_hwnd: isize, _vk: u16) {}
+
+pub fn process_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+pub fn window_from_point(_x: i32, _y: i32) -> Option<isize> {
+    None
+}
+
+pub fn message_box(title: &str, text: &str) {
+    eprintln!("{title}: {text}");
+}
+
 pub fn toast_show(
     _spec: &crate::ToastSpec,
     _on_event: Box<dyn Fn(crate::ToastEvent) + Send + Sync>,
@@ -253,4 +273,34 @@ impl MediaControls {
     pub fn set_timeline(&self, _position_s: f64, _duration_s: f64) {}
 
     pub fn clear(&self) {}
+}
+
+pub fn user_registry() -> Result<Box<dyn crate::register::Registry>, String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub fn associations_changed() {}
+
+pub fn open_default_apps(_client: &str) -> Result<(), String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub fn create_shortcut(_file: &std::path::Path, _s: &crate::Shortcut) -> Result<(), String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub fn set_jump_list(_app_id: &str, _tasks: &[crate::Shortcut]) -> Result<(), String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub fn clear_jump_list(_app_id: &str) -> Result<(), String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub struct DropTarget;
+
+impl DropTarget {
+    pub fn new(_hwnd: isize, _f: Box<dyn Fn(crate::DropEvent)>) -> Result<DropTarget, String> {
+        Err("arrastar e soltar só existe no Windows".into())
+    }
 }

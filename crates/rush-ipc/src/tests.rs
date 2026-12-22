@@ -21,6 +21,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
         },
         ToRenderer::Privileged(r#"{"type":"settings","data":{}}"#.into()),
         ToRenderer::Reader("extract".into()),
+        ToRenderer::WindowClosed(7),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
         ToRenderer::Prefs(RendererPrefs {
             js: false,
@@ -601,6 +602,39 @@ fn to_browser_samples() -> Vec<ToBrowser> {
         ToBrowser::Open {
             url: "https://popup.com/".into(),
             disposition: Disposition::Popup,
+        },
+        ToBrowser::OpenWindow {
+            id: 3,
+            url: "https://login.com/".into(),
+            features: "width=500,height=600".into(),
+            gesture: true,
+        },
+        ToBrowser::Panic("panicked at x.rs:1".into()),
+        ToBrowser::ComposeArea {
+            x: 1.0,
+            y: -2.0,
+            w: 3.0,
+            h: 4.0,
+        },
+        ToBrowser::Open {
+            url: "https://e.com/".into(),
+            disposition: Disposition::NewWindow,
+        },
+        ToBrowser::Open {
+            url: "https://e.com/".into(),
+            disposition: Disposition::Foreground,
+        },
+        ToBrowser::WindowOp {
+            id: 0,
+            op: WindowOp::Close,
+        },
+        ToBrowser::WindowOp {
+            id: 3,
+            op: WindowOp::Focus,
+        },
+        ToBrowser::WindowOp {
+            id: 3,
+            op: WindowOp::Navigate("https://e.com/".into()),
         },
         ToBrowser::Reload,
         ToBrowser::Pong(77),

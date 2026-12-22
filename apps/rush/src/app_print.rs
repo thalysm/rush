@@ -145,6 +145,18 @@ impl App {
         if self.tabs.is_empty() || self.print.is_some() {
             return;
         }
+        if let Some(w) = self.shared.printing.get() {
+            // Uma de cada vez: os avisos da impressora não dizem a janela.
+            if Some(w) != self.window_id() {
+                self.push_toast(
+                    "Imprimir".into(),
+                    "Já há uma impressão aberta em outra janela.".into(),
+                    None,
+                    false,
+                );
+                return;
+            }
+        }
         let tab = self.tabs.active();
         let src = tab.id;
         let title = tab.title.clone();
@@ -193,6 +205,14 @@ impl App {
             run: None,
         });
         self.redraw();
+    }
+
+    pub(super) fn is_printing(&self) -> bool {
+        self.print.is_some()
+    }
+
+    pub(super) fn print_owns(&self, hid: u64) -> bool {
+        self.print.as_ref().is_some_and(|p| p.host.id == hid)
     }
 
     /// Fecha a pré-visualização (cancela a impressão em andamento) e avisa

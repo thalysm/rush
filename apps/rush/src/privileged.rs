@@ -81,7 +81,11 @@ pub fn page_html(url: &str) -> Option<String> {
         crate::reader::URL => crate::reader::page_html(url)?,
         _ => return None,
     };
-    Some(html.replacen("/*COMMON_CSS*/", COMMON_CSS, 1))
+    Some(
+        html.replacen("/*COMMON_CSS*/", COMMON_CSS, 1)
+            .replacen("<!--LOGO-->", &crate::internal::logo_svg(26), 1)
+            .replacen("<!--LOGO-GRANDE-->", &crate::internal::logo_svg(44), 1),
+    )
 }
 
 /// Endereço HTTP do aviso do modo só HTTPS (`about:https-only?u=...`):
@@ -560,6 +564,11 @@ mod tests {
         let print = page_html("about:print").unwrap();
         assert!(print.contains("print.layout") && !print.contains("/*COMMON_CSS*/"));
         assert!(is_privileged("about:print"));
+        for p in ["about:settings", "about:welcome", "about:print"] {
+            let html = page_html(p).unwrap();
+            assert!(html.contains("rush-") && html.contains("<svg width="), "{p}");
+            assert!(!html.contains("<!--LOGO"), "{p}");
+        }
     }
 
     #[test]

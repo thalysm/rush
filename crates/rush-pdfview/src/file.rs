@@ -107,6 +107,16 @@ impl File {
         self.recovered.get()
     }
 
+    /// Versão do cabeçalho (`1.7`).
+    pub fn version(&self) -> String {
+        self.data[self.base + 5..]
+            .iter()
+            .take(3)
+            .take_while(|b| b.is_ascii_digit() || **b == b'.')
+            .map(|b| *b as char)
+            .collect()
+    }
+
     pub fn encrypted(&self) -> bool {
         self.crypt.is_some()
     }
@@ -375,6 +385,14 @@ impl File {
         }
     }
 
+    /// Objetos `/Type /Page`, para quando a árvore de páginas se perdeu.
+    pub fn loose_pages(&self) -> Vec<u32> {
+        let mut nums: Vec<u32> = self.xref.borrow().keys().copied().collect();
+        nums.sort_unstable();
+        nums.retain(|n| self.load(*n).dict().is_some_and(|d| d.name("Type") == Some("Page")));
+        nums
+    }
+
     fn find_catalog(&mut self) {
         let mut nums: Vec<u32> = self.xref.borrow().keys().copied().collect();
         nums.sort_unstable();
@@ -513,13 +531,11 @@ impl File {
             return None;
         }
         let o = lx.object().unwrap_or_default();
-        let after = lx.at;
         let Obj::Dict(d) = &o else {
             return Some((id, self.decrypt(o, id, 0)));
         };
         lx.skip_space();
         if !data.get(lx.at..)?.starts_with(b"stream") {
-            lx.at = after;
             return Some((id, self.decrypt(o, id, 0)));
         }
         let mut from = lx.at + 6;

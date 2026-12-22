@@ -174,7 +174,7 @@ impl Sfnt {
                 (dx, dy) = (*d.get(p)? as i8 as f32, *d.get(p + 1)? as i8 as f32);
                 p += 2;
             }
-            let mut f = |p: &mut usize| -> Option<f32> {
+            let f = |p: &mut usize| -> Option<f32> {
                 *p += 2;
                 Some(i16at(d, *p - 2)? as f32 / 16384.0)
             };

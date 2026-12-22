@@ -23,6 +23,11 @@ o sistema operacional entra por adaptadores que implementam portas definidas no 
 | processos e sandbox (ADR 0005) | `rush-sys` | `windows-sys` 0.61 (só no Windows) | MIT/Apache-2.0 | declarações cruas da API Win32 (token restrito, Job Object, atributos de criação de processo, canos, memória compartilhada; para a impressão, `EnumPrinters`, `DocumentProperties` e o documento GDI `StartDoc`/`StartPage`/`StretchDIBits`), geradas pela Microsoft, sem código próprio além das declarações. A mesma versão já vinha na árvore (`softbuffer`, `native-tls`): não aumenta o binário nem a compilação. O protocolo do IPC (`rush-ipc`) é próprio e sem dependências |
 | mídia do sistema e vídeo protegido | `rush-codec`, `rush-mfplayer` | `windows` 0.62 e `windows-core` 0.62 (só no Windows) | MIT/Apache-2.0 | Media Foundation (decodificadores do SO; no `rush-mfplayer`, o Media Engine com MSE nativo e o CDM PlayReady do sistema), Direct3D 11 e DirectComposition para pôr na janela o vídeo protegido, que só o compositor do SO lê. São as projeções COM geradas pela Microsoft; o `windows-core` é exigido pelo `#[implement]` (objetos de retorno, como os avisos do Media Engine). O DRM é do sistema: o Rush só repassa licenças e segmentos e nunca lê os quadros protegidos. O mesmo crate dá a voz do sistema (SAPI, `ISpVoice`) à leitura em voz alta do modo leitura |
 
+O instalador (`rush-setup`) usa o mesmo `flate2` da rede para o pacote dentro do
+executável, e o `rush-sys` usa o mesmo `windows`/`windows-core` acima para as interfaces COM
+do Windows que a interface precisa implementar ou chamar (arrastar e soltar, lista de
+atalhos, atalhos do menu Iniciar). Nenhum dos dois acrescenta versão nova à árvore.
+
 ## Regras
 
 - Nada de criptografia própria. A validação de certificados não pode ser desligada.

@@ -37,6 +37,15 @@ Situação em 21 de dezembro de 2026.
 
 - Abas verticais, fixadas e arrastáveis, espaços de trabalho, favoritos,
   histórico, downloads, permissões por site e atalhos configuráveis.
+- Várias janelas (abas vão de uma para outra sem recarregar), janela privada
+  que não grava nada, e uma instância só por perfil: um link clicado em outro
+  programa abre na janela que já existe.
+- Barra de endereço com abas, favoritos, histórico e busca juntos, completar
+  no campo e aviso de endereço que imita outro site.
+- Registro como navegador do Windows (Configurações → "Tornar padrão") e
+  instalador por usuário, sem administrador.
+- Se o Rush cair, ele oferece as abas de volta; se uma página travar, você
+  escolhe esperar ou encerrar. O registro de falhas fica só no computador.
 - Foco na página: a janela não tem barra de título. Uma faixa com endereço e
   botões da janela desce quando o mouse encosta no topo; `Ctrl B` esconde
   também a barra lateral.
@@ -51,7 +60,6 @@ Situação em 21 de dezembro de 2026.
 **Em andamento**
 
 - Captura de tela (área, elemento, página inteira) e inspetor mais completo.
-- Várias janelas, janela privada, instalador e registro como navegador no Windows.
 - Bloqueador de anúncios, modo leitura e leitor de PDF.
 - Correções de JavaScript, layout e SVG a partir de um teste em 53 sites.
 
@@ -123,6 +131,15 @@ cargo run --release -p rush -- https://example.com
 
 O binário fica em `target/release/rush.exe`.
 
+### Instalador
+
+```powershell
+python tools/instalador.py
+```
+
+Gera `target/instalador/rush-<versão>-setup.exe`, que instala, atualiza e
+remove só para o usuário atual, sem administrador.
+
 ### Sem janela
 
 O modo `--shot` grava a página num PNG; é o jeito mais rápido de depurar o
@@ -168,9 +185,12 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | Atalho | Ação |
 |---|---|
 | `Ctrl L` / `F6` | barra de endereço |
+| `Ctrl N` / `Ctrl Shift N` | nova janela / nova janela privada |
 | `Ctrl T` / `Ctrl Shift T` | nova aba / reabrir a última fechada |
 | `Ctrl W` | fechar aba |
 | `Ctrl Tab` / `Ctrl Shift Tab` | próxima / anterior |
+| `Ctrl Shift A` | buscar abas, em todas as janelas |
+| `Alt F` | menu principal |
 | `Alt ←` / `Alt →` | voltar / avançar |
 | `F5` / `Ctrl R` | recarregar |
 | `Ctrl F` / `F3` | procurar na página / próxima ocorrência |
@@ -181,8 +201,13 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `Ctrl B` | modo compacto (esconde a barra lateral) |
 | `F11` | tela cheia |
 | `F12` / `Ctrl Shift I` | ferramentas de desenvolvedor |
+| `Ctrl U` | ver o código-fonte |
 | `Ctrl P` | imprimir ou salvar como PDF (pré-visualização) |
 | `Esc` | parar o carregamento |
+
+Nos links: `Ctrl`+clique ou botão do meio abre em segundo plano,
+`Ctrl Shift`+clique na frente e `Shift`+clique em outra janela. Fora de um
+link, o botão do meio rola a página.
 
 A maioria pode ser trocada em Configurações → Atalhos de teclado.
 
@@ -190,6 +215,7 @@ A maioria pode ser trocada em Configurações → Atalhos de teclado.
 
 ```text
 apps/rush          aplicação desktop: janela, interface, processos
+apps/rush-setup    instalador por usuário (Windows)
 crates/
   rush-gfx         primitivas: cor, geometria, fonte, display list
   rush-html        tokenizador e construtor de árvore HTML

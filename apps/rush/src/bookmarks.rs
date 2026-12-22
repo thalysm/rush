@@ -804,6 +804,14 @@ impl FolderHead for Option<(String, Option<u64>, Special)> {
 pub fn store() -> &'static Mutex<Bookmarks> {
     static STORE: OnceLock<Mutex<Bookmarks>> = OnceLock::new();
     STORE.get_or_init(|| {
+        if crate::profile::is_private() {
+            // Os do perfil, só para ler: sem caminho, nada é gravado.
+            let dir = crate::profile::real_dir();
+            let has = dir.as_ref().is_some_and(|d| d.join("bookmarks.json").is_file());
+            let mut b = Bookmarks::load(dir.as_deref().filter(|_| has));
+            b.path = None;
+            return Mutex::new(b);
+        }
         let dir = crate::internal::profile_dir();
         Mutex::new(Bookmarks::load(dir.as_deref()))
     })
