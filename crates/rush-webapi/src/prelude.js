@@ -3138,9 +3138,10 @@
   }
   function tickWaapi(now) {
     waapiRaf = false;
-    var next = [];
-    for (var i = 0; i < waapiAnims.length; i++) {
-      var a = waapiAnims[i];
+    // Cópia: os `finish` da página cancelam e criam animações no meio.
+    var list = waapiAnims.slice();
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i];
       if (a.playState !== 'running') continue;
       if (a._start === null) a._start = now - a.currentTime / (a.playbackRate || 1);
       var elapsed = (now - a._start) * a.playbackRate;
@@ -3151,7 +3152,6 @@
           var p0 = (a._dir === 'reverse' || a._dir === 'alternate-reverse') ? 1 : 0;
           sampleKeyframes(a._el, a._frames, a._ease(p0));
         }
-        next.push(a);
         continue;
       }
       var activeTime = elapsed - a._delay;
@@ -3174,9 +3174,8 @@
       var p = rev ? 1 - rawP : rawP;
       a._progress = a._ease(p);
       sampleKeyframes(a._el, a._frames, a._progress);
-      next.push(a);
     }
-    waapiAnims = next;
+    waapiAnims = waapiAnims.filter(function (a) { return a.playState === 'running'; });
     if (waapiAnims.length && !waapiRaf) {
       waapiRaf = true;
       requestAnimationFrame(tickWaapi);

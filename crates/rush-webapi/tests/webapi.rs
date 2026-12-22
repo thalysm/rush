@@ -846,6 +846,50 @@ fn form_submission_get_post_and_prevent_default() {
     assert!(web.take_nav_requests().is_empty());
 }
 
+/// O `finish` de uma animação mexe na lista enquanto o quadro a percorre:
+/// nada pode ser pulado, descartado nem ressuscitado.
+#[test]
+fn waapi_finish_callbacks_may_change_the_running_animations() {
+    let (mut page, mut web) = page_with(
+        "<body><i id=a></i><i id=b></i><i id=c></i><i id=d></i><i id=e></i><i id=f></i></body>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    eval(
+        &mut page,
+        &mut web,
+        r#"
+        window.log = [];
+        const go = (id, duration) => {
+            const an = document.getElementById(id).animate(
+                { opacity: [0, 1] }, { duration, easing: 'linear', fill: 'both' });
+            an.addEventListener('finish', () => log.push(id));
+            return an;
+        };
+        // `a` se cancela ao terminar (como as bibliotecas de animação fazem).
+        const a = go('a', 50);
+        a.onfinish = () => a.cancel();
+        const b = go('b', 100);
+        const c = go('c', 100);
+        // `d` vem antes de `e` na lista e é cancelada por ela.
+        const d = go('d', 100);
+        const e = go('e', 50);
+        e.onfinish = () => { d.cancel(); go('f', 100); };
+        window.states = () => [b, c, d].map((x) => x.playState).join();
+        "#,
+    );
+    for _ in 0..5 {
+        web.advance_clock(60.0);
+        web.run_animation_frame(&mut page);
+        web.run_tasks(&mut page, Duration::from_millis(50));
+    }
+    assert_eq!(eval(&mut page, &mut web, "log.join()"), "a,e,b,c,f");
+    assert_eq!(
+        eval(&mut page, &mut web, "states()"),
+        "finished,finished,idle"
+    );
+}
+
 #[test]
 fn waapi_animate_progress_and_cancel() {
     let (mut page, mut web) = page_with(
