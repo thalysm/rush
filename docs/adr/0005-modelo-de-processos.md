@@ -102,7 +102,7 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
 
 - Mensagem: `u32` de tamanho (little-endian) + tag + campos. Teto de 64 MiB
   por mensagem; tamanho 0 ou acima do teto é erro de enquadramento.
-- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 9`); versão diferente
+- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 10`); versão diferente
   encerra o processo.
 - Tags reservadas por frente (cada mensagem nova pega a próxima livre e sobe
   `VERSION`): `ToRenderer` 26 `Cdm` (EME), 27 `PlatformReply`, 28
@@ -111,8 +111,9 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
   (configurações); `ToBrowser` 33 `Fullscreen`, 34 `Cdm`, 35 `Platform`, 36
   `RequestPermission`, 64 `Privileged`; 80 `Devtools` nos dois sentidos
   (ferramentas de desenvolvedor), 81 `Shot` (captura de tela) e
-  `ToRenderer` 82 `Device` (tela imitada). Dentro de `MediaCommand`, 14–21 são
-  o MSE do caminho protegido (`ProtectedOpen` … `ProtectedAppendWindow`).
+  `ToRenderer` 82 `Device` (tela imitada); 100 `Reader` (modo leitura) nos dois
+  sentidos e `ToBrowser` 101 `SavePdf` (salvar o PDF aberto). Dentro de
+  `MediaCommand`, 14–21 são o MSE do caminho protegido (`ProtectedOpen` … `ProtectedAppendWindow`).
 - Ferramentas de desenvolvedor: o painel é a página interna privilegiada
   `about:devtools`, num segundo renderer encaixado no cartão da aba. Ela fala
   com o navegador por `Privileged` (`op: "devtools"`); o navegador atende o

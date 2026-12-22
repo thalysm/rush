@@ -501,11 +501,29 @@
          options: [['allow', 'Permitir'], ['block', 'Bloquear com som']] },
        { key: 'content.block_popups', type: 'switch', label: 'Bloquear pop-ups', desc: 'Janelas abertas sem um clique seu não abrem.' }]
     ] },
+    { id: 'bloqueador', key: null, ico: 'E', title: 'Bloqueador de anúncios', lead: 'Anúncios e rastreadores não são nem baixados: as páginas abrem mais rápido e gastam menos dados.', groups: [
+      [{ key: 'privacy.adblock', type: 'seg', label: 'Nível', desc: 'Padrão: anúncios e rastreadores. Rigoroso: também avisos de cookies, botões sociais, sites perigosos e cookies de terceiros; pode quebrar alguns sites.',
+         options: [['off', 'Desligado'], ['standard', 'Padrão'], ['strict', 'Rigoroso']] }],
+      [{ type: 'filters', label: 'Listas de filtros', desc: 'easylist ublock atualizar',
+         show: function () { return S.privacy.adblock !== 'off'; } }],
+      [{ key: 'privacy.adblock_lists', type: 'list', col: true, label: 'Suas listas', desc: 'Endereço de uma lista no formato do Adblock Plus ou do uBlock Origin.', placeholder: 'https://exemplo.com/lista.txt' },
+       { key: 'privacy.adblock_off_sites', type: 'list', col: true, label: 'Sites liberados', desc: 'O bloqueador não age neles. O botão no painel do cadeado põe e tira o site aberto.', placeholder: 'exemplo.com' }]
+    ] },
     { id: 'privacidade', key: 'privacy', ico: 'P', title: 'Privacidade e segurança', lead: 'O que os sites recebem e o que fica guardado.', groups: [
       [{ key: 'privacy.https_only', type: 'switch', label: 'Modo só HTTPS', desc: 'Tenta sempre a conexão segura; se o site não tiver, avisa antes de abrir sem criptografia.' },
        { key: 'privacy.block_third_party_cookies', type: 'switch', label: 'Bloquear cookies de terceiros', desc: 'Pedidos de um site para outro não levam nem guardam cookies.' },
+       { key: 'privacy.isolate_third_party_cookies', type: 'switch', label: 'Isolar cookies de terceiros', desc: 'Cada site que você visita guarda os dele em separado: um rastreador não reconhece você de um site para outro. Entrar com a conta de outro site pode falhar. Sempre ligado na janela privada.',
+         show: function () { return !S.privacy.block_third_party_cookies && S.privacy.adblock !== 'strict'; } },
+       { key: 'privacy.strip_tracking', type: 'switch', label: 'Limpar links rastreados', desc: 'Tira utm_source, fbclid, gclid e parecidos dos endereços que você abre. Sempre ligado na janela privada e no bloqueador rigoroso.' },
        { key: 'privacy.send_gpc', type: 'switch', label: 'Enviar Global Privacy Control', desc: 'Cabeçalho Sec-GPC: pede aos sites que não vendam nem compartilhem seus dados.' },
        { key: 'privacy.send_dnt', type: 'switch', label: 'Enviar "Do Not Track"', desc: 'Cabeçalho DNT (antigo; poucos sites respeitam).' }],
+      [{ key: 'privacy.doh', type: 'seg', label: 'DNS seguro', desc: 'As consultas de endereço vão cifradas (DNS sobre HTTPS), e a sua rede deixa de ver os nomes dos sites por elas. "Só seguro" não usa o DNS da rede nem se o servidor falhar.',
+         options: [['off', 'Do sistema'], ['auto', 'Seguro'], ['strict', 'Só seguro']] },
+       { key: 'privacy.doh_server', type: 'seg', label: 'Servidor de DNS', desc: 'Quem responde passa a ver os nomes dos sites que você abre.',
+         options: [['cloudflare', 'Cloudflare'], ['quad9', 'Quad9'], ['google', 'Google'], ['custom', 'Outro']],
+         show: function () { return S.privacy.doh !== 'off'; } },
+       { key: 'privacy.doh_url', type: 'text', label: 'Endereço do servidor', desc: 'Sem um endereço, vale o DNS do sistema.', placeholder: 'https://dns.exemplo.com/dns-query', width: '340px',
+         show: function () { return S.privacy.doh !== 'off' && S.privacy.doh_server === 'custom'; } }],
       [{ key: 'privacy.languages', type: 'list', col: true, label: 'Idiomas preferidos', desc: 'Em ordem de preferência; vão no cabeçalho Accept-Language.', placeholder: 'pt-BR' }],
       [{ key: 'privacy.clear_cookies_on_exit', type: 'switch', label: 'Apagar cookies ao fechar' },
        { key: 'privacy.clear_cache_on_exit', type: 'switch', label: 'Esvaziar o cache ao fechar' },
@@ -700,6 +718,55 @@
     return { el: el, update: function () {} };
   }
 
+  // Listas do bloqueador: o que cada uma tem, quando foi baixada e o total
+  // de regras. Enquanto baixa (ou monta), pergunta de novo a cada segundo.
+  function filterLists() {
+    var total = h('span');
+    var btn = h('div', { class: 'btn small', text: 'Atualizar agora' });
+    var list = h('div');
+    var el = h('div', {}, [h('div', { class: 'row' }, [
+      h('div', { class: 'label' }, [h('b', { text: 'Listas de filtros' }), total]), btn]), list]);
+    var timer = 0, level = null;
+    function ago(t) {
+      if (!t) return 'ainda não baixada';
+      var s = Math.max(0, Date.now() / 1000 - t);
+      if (s < 90) return 'atualizada agora';
+      if (s < 5400) return 'atualizada há ' + Math.round(s / 60) + ' min';
+      if (s < 129600) return 'atualizada há ' + Math.round(s / 3600) + ' h';
+      return 'atualizada há ' + Math.round(s / 86400) + ' dias';
+    }
+    function draw(st) {
+      total.textContent = st.downloading ? 'Baixando as listas…' : st.network
+        ? (st.network + st.cosmetic).toLocaleString('pt-BR') + ' regras, ' + (st.bytes / 1048576).toFixed(1).replace('.', ',') + ' MB de memória'
+        : 'Nenhuma lista carregada ainda.';
+      list.textContent = '';
+      st.lists.forEach(function (l) {
+        list.appendChild(h('div', { class: 'row' }, [
+          h('div', { class: 'label' }, [h('b', { text: l.name }), h('span', { text: l.what })]),
+          h('span', { class: l.error ? 'err' : 'dim', style: 'font-size:12px', title: l.url, text: l.error ? 'Falhou: ' + l.error : ago(l.updated) })]));
+      });
+    }
+    function refresh() {
+      clearTimeout(timer);
+      R.call('adblock.status').then(function (st) {
+        draw(st);
+        if (st.downloading || !st.ready) timer = setTimeout(refresh, 1000);
+      });
+    }
+    btn.addEventListener('click', function () {
+      R.call('adblock.refresh').then(function () { setTimeout(refresh, 250); });
+    });
+    return {
+      el: el,
+      update: function () {
+        var now = S.privacy.adblock + ' ' + S.privacy.adblock_lists.join(' ');
+        if (now === level) return;
+        level = now;
+        if (S.privacy.adblock !== 'off') setTimeout(refresh, 250);
+      }
+    };
+  }
+
   function build() {
     var main = document.getElementById('main');
     var nav = document.getElementById('navitems');
@@ -740,6 +807,9 @@
             row = ctl.el;
           } else if (item.type === 'permissions') {
             ctl = sitePermissions();
+            row = ctl.el;
+          } else if (item.type === 'filters') {
+            ctl = filterLists();
             row = ctl.el;
           } else {
             ctl = control(item);

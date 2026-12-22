@@ -10,7 +10,7 @@ use rush_sys::register::{self, App, Registry};
 use crate::json::Json;
 
 /// Só se oferece para `.pdf` quando houver um leitor de PDF.
-const PDF_READER: bool = false;
+const PDF_READER: bool = true;
 
 fn app() -> Result<App, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

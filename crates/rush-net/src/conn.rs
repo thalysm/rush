@@ -13,7 +13,7 @@ use crate::certs::{der, CertInfo};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Espera entre o início de duas tentativas de conexão (RFC 8305, seção 5).
@@ -162,10 +162,22 @@ fn left(deadline: Instant) -> io::Result<Duration> {
 /// não tem prazo: roda numa thread e o chamador desiste no prazo).
 #[derive(Default)]
 pub struct Dns {
+    /// Endereços e quando vencem.
     cache: Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>,
+    doh: Mutex<Option<Arc<crate::doh::Client>>>,
 }
 
 impl Dns {
+    /// Liga, troca ou desliga o DNS sobre HTTPS.
+    pub fn set_doh(&self, conf: Option<crate::Doh>, proxy: &crate::proxy::ProxyConfig, log: bool) {
+        let mut g = self.doh.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().map(|c| c.conf()) == conf.as_ref() {
+            return;
+        }
+        *g = conf.map(|c| Arc::new(crate::doh::Client::new(c, proxy.clone(), log)));
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     pub fn lookup(&self, host: &str, deadline: Instant) -> io::Result<Vec<IpAddr>> {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = bare.parse::<IpAddr>() {
@@ -178,8 +190,15 @@ impl Dns {
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
         {
-            if t.elapsed() < DNS_TTL {
+            if *t > Instant::now() {
                 return Ok(v.clone());
+            }
+        }
+        let doh = self.doh.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(c) = doh {
+            if let Some((ips, ttl)) = c.lookup(&key, deadline)? {
+                self.keep(key, &ips, ttl);
+                return Ok(ips);
             }
         }
         let (tx, rx) = mpsc::channel();
@@ -202,11 +221,15 @@ impl Dns {
                 format!("DNS: {key} sem endereços"),
             ));
         }
+        self.keep(key, &ips, DNS_TTL);
+        Ok(ips)
+    }
+
+    fn keep(&self, key: String, ips: &[IpAddr], ttl: Duration) {
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, (Instant::now(), ips.clone()));
-        Ok(ips)
+            .insert(key, (Instant::now() + ttl, ips.to_vec()));
     }
 
     /// Endereços já conhecidos (sem ir ao DNS).
@@ -217,7 +240,7 @@ impl Dns {
         }
         let g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         g.get(&bare.to_ascii_lowercase())
-            .filter(|(t, _)| t.elapsed() < DNS_TTL)
+            .filter(|(t, _)| *t > Instant::now())
             .map(|(_, v)| v.clone())
     }
 }

@@ -760,15 +760,50 @@ dim!(
             .map_or_else(|| inner_size(s, id, b)[1], |c| c.size[1])
     }
 );
+/// Tamanho do conteúdo de um elemento (`scrollWidth`/`scrollHeight`): o da
+/// caixa rolável, ou até onde vão as caixas dos descendentes (um acordeão
+/// com `height: 0` mede assim a altura que vai abrir).
+fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
+    if let Some(c) = s.box_scrolls.get(&id) {
+        return [c.size[0] + c.max[0], c.size[1] + c.max[1]];
+    }
+    // Sem as bordas; num elemento de linha é zero, como `clientWidth`.
+    let inner = inner_size(s, id, b);
+    if inner == [0.0; 2] {
+        return inner;
+    }
+    let (left, top) = s
+        .styles()
+        .and_then(|x| x.get(id))
+        .map_or((b.x, b.y), |st| (b.x + border(st, 3), b.y + border(st, 0)));
+    let (mut right, mut bottom) = (left + inner[0], top + inner[1]);
+    if let Some((_, boxes)) = s.boxes.as_ref() {
+        let mut stack: Vec<NodeId> = s.doc.children(id).collect();
+        while let Some(n) = stack.pop() {
+            let Some(r) = boxes.get(&n) else { continue };
+            if r.fixed != b.fixed {
+                continue;
+            }
+            right = right.max(r.x + r.w);
+            bottom = bottom.max(r.y + r.h);
+            // O que passa da borda de uma caixa rolável não conta.
+            if !s.box_scrolls.contains_key(&n) {
+                stack.extend(s.doc.children(n));
+            }
+        }
+    }
+    [right - left, bottom - top]
+}
+
 dim!(scroll_width, |s, id, b| if is_root_scroller(s, id) {
     s.viewport.0
 } else {
-    s.box_scrolls.get(&id).map_or(b.w, |c| c.size[0] + c.max[0])
+    content_extent(s, id, b)[0]
 });
 dim!(scroll_height, |s, id, b| if is_root_scroller(s, id) {
     s.doc_height.max(s.viewport.1)
 } else {
-    s.box_scrolls.get(&id).map_or(b.h, |c| c.size[1] + c.max[1])
+    content_extent(s, id, b)[1]
 });
 
 /// `clientWidth`/`clientHeight`: a caixa sem as bordas (zero num elemento
@@ -899,6 +934,11 @@ fn set_scroll_left(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 }
 
 pub(crate) fn request_scroll(s: &mut State, x: f32, y: f32) {
+    // Além do fim conhecido e com o documento mudado desde o layout: pode
+    // haver mais página agora (conteúdo criado logo antes de rolar).
+    if y > s.doc_height - s.viewport.1 && s.boxes.is_some() && !boxes_fresh(s) {
+        flush_sync_layout_for(s, None);
+    }
     let max_y = (s.doc_height - s.viewport.1).max(0.0);
     let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
     let y = if y.is_finite() {

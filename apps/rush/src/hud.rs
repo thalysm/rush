@@ -38,6 +38,9 @@ pub enum Target {
     Reload,
     Compact,
     Bookmark,
+    /// Escudo do bloqueador, no campo de endereço.
+    Shield,
+    Reader,
     NewTab,
     Home,
     Settings,
@@ -76,6 +79,8 @@ pub struct HudInput<'a> {
     /// A aba ativa está carregando.
     pub loading: bool,
     pub bookmarked: bool,
+    /// O bloqueador age na página ativa.
+    pub shielded: bool,
     /// Barra lateral fixa (fora do modo compacto).
     pub sidebar_open: bool,
     /// Barra flutuante aparecendo no modo compacto.
@@ -182,6 +187,8 @@ pub struct Hud {
     pub reload: IconAnimator,
     pub compact: IconAnimator,
     pub bookmark: IconAnimator,
+    pub shield: IconAnimator,
+    pub reader: IconAnimator,
     pub new_tab: IconAnimator,
     pub home: IconAnimator,
     pub settings: IconAnimator,
@@ -232,6 +239,8 @@ impl Hud {
             reload: IconAnimator::new(Icon::Reload),
             compact: IconAnimator::new(Icon::Sidebar),
             bookmark: IconAnimator::new(Icon::Star),
+            shield: IconAnimator::new(Icon::Shield),
+            reader: IconAnimator::new(Icon::Reader),
             new_tab: IconAnimator::new(Icon::Plus),
             home: IconAnimator::new(Icon::Home),
             settings: IconAnimator::new(Icon::Settings),
@@ -267,6 +276,8 @@ impl Hud {
             &mut self.reload,
             &mut self.compact,
             &mut self.bookmark,
+            &mut self.shield,
+            &mut self.reader,
             &mut self.new_tab,
             &mut self.home,
             &mut self.settings,
@@ -296,6 +307,8 @@ impl Hud {
             &self.reload,
             &self.compact,
             &self.bookmark,
+            &self.shield,
+            &self.reader,
             &self.new_tab,
             &self.home,
             &self.settings,
@@ -330,6 +343,8 @@ impl Hud {
             Target::Reload => &mut self.reload,
             Target::Compact => &mut self.compact,
             Target::Bookmark => &mut self.bookmark,
+            Target::Shield => &mut self.shield,
+            Target::Reader => &mut self.reader,
             Target::NewTab => &mut self.new_tab,
             Target::Home => &mut self.home,
             Target::Settings => &mut self.settings,
@@ -490,9 +505,11 @@ impl Hud {
         self.reload.set_busy(input.loading);
         if self.synced {
             self.bookmark.set_active(input.bookmarked);
+            self.shield.set_active(input.shielded);
             self.compact.set_active(input.sidebar_open);
         } else {
             self.bookmark.snap_active(input.bookmarked);
+            self.shield.snap_active(input.shielded);
             self.compact.snap_active(input.sidebar_open);
         }
         // Download começando: a seta cai; o anel mostra o lote.
@@ -932,6 +949,7 @@ mod tests {
             can_forward: false,
             loading: false,
             bookmarked: false,
+            shielded: false,
             sidebar_open: true,
             peek: false,
             geom: &g,
@@ -1022,6 +1040,7 @@ mod tests {
             can_forward: false,
             loading: true,
             bookmarked: false,
+            shielded: false,
             sidebar_open: true,
             peek: false,
             geom: &g,
@@ -1062,6 +1081,7 @@ mod tests {
             can_forward: false,
             loading: false,
             bookmarked: false,
+            shielded: false,
             sidebar_open,
             peek: false,
             geom: g,
@@ -1110,6 +1130,7 @@ mod tests {
             can_forward: false,
             loading: false,
             bookmarked: false,
+            shielded: false,
             sidebar_open,
             peek: false,
             geom: g,
@@ -1163,6 +1184,7 @@ mod tests {
             can_forward: false,
             loading: false,
             bookmarked: false,
+            shielded: false,
             sidebar_open: true,
             peek: false,
             geom: &g,

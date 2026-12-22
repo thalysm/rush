@@ -39,6 +39,9 @@ pub struct Cookie {
     pub secure: bool,
     pub http_only: bool,
     pub same_site: SameSite,
+    /// Site visitado (`https://exemplo.com`) a que o cookie pertence; vazio
+    /// no cookie comum (CHIPS e isolamento de terceiros).
+    pub partition: String,
     /// Criação (ms Unix) e ordem de chegada, para a ordem do cabeçalho.
     pub creation: i64,
     order: u64,
@@ -47,7 +50,7 @@ pub struct Cookie {
 
 /// Contexto de um pedido, para decidir o que enviar e o que aceitar.
 #[derive(Clone, Copy, Debug)]
-pub struct Context {
+pub struct Context<'a> {
     /// Pela rede (`false`: `document.cookie`, que não vê `HttpOnly`).
     pub http: bool,
     /// O pedido é do mesmo site (esquema + domínio registrável) de quem
@@ -57,16 +60,32 @@ pub struct Context {
     pub top_level_nav: bool,
     /// Método seguro (`GET`/`HEAD`): condição do `Lax` entre sites.
     pub safe_method: bool,
+    /// Site da página aberta (`https://exemplo.com`; vazio: origem opaca).
+    pub top: &'a str,
+    /// O que os cookies comuns fazem neste pedido.
+    pub plain: Plain,
 }
 
-impl Context {
+/// Cookies sem partição num pedido.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plain {
+    Allow,
+    /// Terceiros isolados: os que chegam ficam na partição do site aberto.
+    Isolate,
+    /// Terceiros bloqueados.
+    Block,
+}
+
+impl<'a> Context<'a> {
     /// O contexto de `document.cookie` (mesmo site, sem `HttpOnly`).
-    pub fn script() -> Context {
+    pub fn script(top: &'a str) -> Context<'a> {
         Context {
             http: false,
             same_site: true,
             top_level_nav: true,
             safe_method: true,
+            top,
+            plain: Plain::Allow,
         }
     }
 }
@@ -179,6 +198,7 @@ impl CookieJar {
         let mut domain: Option<String> = None;
         let mut path: Option<String> = None;
         let (mut secure, mut http_only, mut same_site) = (false, false, SameSite::Unspecified);
+        let mut partitioned = false;
         for attr in parts {
             let (k, v) = match attr.split_once('=') {
                 Some((k, v)) => (k.trim(), v.trim()),
@@ -216,6 +236,7 @@ impl CookieJar {
                 }
                 "secure" => secure = true,
                 "httponly" => http_only = true,
+                "partitioned" => partitioned = true,
                 "samesite" => {
                     same_site = match v.to_ascii_lowercase().as_str() {
                         "strict" => SameSite::Strict,
@@ -261,6 +282,19 @@ impl CookieJar {
         if same_site == SameSite::None && !secure {
             return None;
         }
+        // `Partitioned` exige `Secure` (CHIPS).
+        if partitioned && !secure {
+            return None;
+        }
+        let partition = match ctx.plain {
+            _ if partitioned => ctx.top,
+            Plain::Allow => "",
+            Plain::Isolate => ctx.top,
+            Plain::Block => return None,
+        };
+        if partition.is_empty() && (partitioned || ctx.plain == Plain::Isolate) {
+            return None;
+        }
         let path = path.unwrap_or_else(|| default_path(url));
         let lname = name.to_ascii_lowercase();
         if lname.starts_with("__secure-") && !(secure && secure_origin(url)) {
@@ -283,6 +317,7 @@ impl CookieJar {
             secure,
             http_only,
             same_site,
+            partition: partition.to_string(),
             creation: ms,
             order: self.seq,
             last_access: ms,
@@ -295,6 +330,7 @@ impl CookieJar {
             let shadows = self.cookies.iter().any(|o| {
                 o.secure
                     && o.name == c.name
+                    && o.partition == c.partition
                     && (domain_match(&o.domain, &c.domain) || domain_match(&c.domain, &o.domain))
                     && path_match(&c.path, &o.path)
             });
@@ -308,6 +344,7 @@ impl CookieJar {
                 && o.domain == c.domain
                 && o.host_only == c.host_only
                 && o.path == c.path
+                && o.partition == c.partition
         }) {
             if self.cookies[i].http_only && !ctx.http {
                 return false;
@@ -326,18 +363,19 @@ impl CookieJar {
         if c.expires.is_some() {
             self.dirty = true;
         }
-        let domain = c.domain.clone();
+        let (domain, partition) = (c.domain.clone(), c.partition.clone());
         self.cookies.push(c);
-        self.evict(&domain, now);
+        self.evict(&domain, &partition, now);
         true
     }
 
     /// Tira os vencidos e respeita os tetos (sai o acessado há mais tempo).
-    fn evict(&mut self, domain: &str, now: i64) {
+    fn evict(&mut self, domain: &str, partition: &str, now: i64) {
+        let same = |c: &Cookie| c.domain == domain && c.partition == partition;
         let before = self.cookies.len();
         self.cookies.retain(|c| c.expires.map_or(true, |t| t > now));
         loop {
-            let in_domain = self.cookies.iter().filter(|c| c.domain == domain).count();
+            let in_domain = self.cookies.iter().filter(|c| same(c)).count();
             let over = if in_domain > MAX_PER_DOMAIN {
                 Some(true)
             } else if self.cookies.len() > MAX_TOTAL {
@@ -350,7 +388,7 @@ impl CookieJar {
                 .cookies
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| !only_domain || c.domain == domain)
+                .filter(|(_, c)| !only_domain || same(c))
                 .min_by_key(|(_, c)| (c.last_access, c.order))
                 .map(|(i, _)| i);
             match victim {
@@ -383,6 +421,11 @@ impl CookieJar {
                 }) && path_match(path, &c.path)
                     && (!c.secure || secure)
                     && (!c.http_only || ctx.http)
+                    && if c.partition.is_empty() {
+                        ctx.plain == Plain::Allow
+                    } else {
+                        c.partition == ctx.top
+                    }
                     && c.expires.map_or(true, |t| t > now)
                     && (ctx.same_site
                         || match c.same_site {
@@ -432,7 +475,7 @@ impl CookieJar {
                 SameSite::Strict => "s",
             };
             out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{ss}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{ss}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 c.domain,
                 u8::from(c.host_only),
                 escape(&c.path),
@@ -443,6 +486,7 @@ impl CookieJar {
                 c.last_access,
                 escape(&c.name),
                 escape(&c.value),
+                escape(&c.partition),
             ));
         }
         self.dirty = false;
@@ -457,7 +501,8 @@ impl CookieJar {
                 continue;
             }
             let f: Vec<&str> = line.split('\t').collect();
-            if f.len() != 11 {
+            // Os gravados antes das partições têm 11 campos.
+            if f.len() != 11 && f.len() != 12 {
                 continue;
             }
             let Ok(expires) = f[6].parse::<i64>() else {
@@ -484,6 +529,7 @@ impl CookieJar {
                 last_access: f[8].parse().unwrap_or(0),
                 name: unescape(f[9]),
                 value: unescape(f[10]),
+                partition: f.get(11).map(|p| unescape(p)).unwrap_or_default(),
                 order: jar.seq,
             });
         }
@@ -518,17 +564,65 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000;
 
-    fn http(same_site: bool) -> Context {
+    fn http(same_site: bool) -> Context<'static> {
         Context {
             http: true,
             same_site,
             top_level_nav: false,
             safe_method: true,
+            top: "https://a.test",
+            plain: Plain::Allow,
         }
     }
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn partitions_keep_third_parties_apart() {
+        let mut j = CookieJar::new();
+        let ad = u("https://ads.test/p");
+        let on = |top: &'static str, plain| Context {
+            top,
+            plain,
+            ..http(false)
+        };
+        let (a, b) = ("https://a.test", "https://b.test");
+        // Isolado: cada site visitado tem o seu.
+        for (top, v) in [(a, "id=1"), (b, "id=2")] {
+            let h = format!("{v}; Secure; SameSite=None; Max-Age=600");
+            assert!(j.set(&ad, &h, on(top, Plain::Isolate), NOW));
+        }
+        assert_eq!(j.len(), 2);
+        let get = |j: &mut CookieJar, c| j.get(&ad, c, NOW).unwrap_or_default();
+        assert_eq!(get(&mut j, on(a, Plain::Isolate)), "id=1");
+        assert_eq!(get(&mut j, on(b, Plain::Isolate)), "id=2");
+        assert_eq!(get(&mut j, on("https://c.test", Plain::Isolate)), "");
+        // O próprio site aberto não vê os guardados nos outros.
+        let own = Context {
+            top: "https://ads.test",
+            ..http(true)
+        };
+        assert_eq!(get(&mut j, own), "");
+        assert!(j.set(&ad, "own=1; Secure; SameSite=None", own, NOW));
+        assert_eq!(get(&mut j, on(a, Plain::Isolate)), "id=1");
+        // Bloqueado: só `Partitioned` (CHIPS) entra e sai.
+        let blocked = on("https://c.test", Plain::Block);
+        assert!(!j.set(&ad, "x=1; Secure; SameSite=None", blocked, NOW));
+        assert!(j.set(&ad, "x=1; Secure; SameSite=None; Partitioned", blocked, NOW));
+        assert_eq!(get(&mut j, blocked), "x=1");
+        assert!(!j.set(&ad, "y=1; SameSite=None; Partitioned", blocked, NOW));
+        // Origem opaca não tem onde guardar.
+        assert!(!j.set(&ad, "z=1; Secure; SameSite=None", on("", Plain::Isolate), NOW));
+        // A partição vai ao disco e volta; o formato antigo ainda abre.
+        let text = j.serialize(NOW);
+        let mut k = CookieJar::load(&text, NOW);
+        assert_eq!(k.len(), 2);
+        assert_eq!(get(&mut k, on(b, Plain::Isolate)), "id=2");
+        let old = "a.test\t1\t/\t0\t0\tu\t1900000000\t1\t1\tn\tv\n";
+        let mut k = CookieJar::load(old, NOW);
+        assert_eq!(k.get(&u("https://a.test/"), http(true), NOW).as_deref(), Some("n=v"));
     }
 
     #[test]
@@ -586,7 +680,7 @@ mod tests {
         assert_eq!(all, "sec=1; ho=1; none=1; strict=1; life=1");
         // document.cookie não vê HttpOnly; http:// não vê Secure.
         assert_eq!(
-            j.get(&a, Context::script(), NOW).as_deref(),
+            j.get(&a, Context::script("https://a.test"), NOW).as_deref(),
             Some("sec=1; none=1; strict=1; life=1")
         );
         assert_eq!(
@@ -606,7 +700,7 @@ mod tests {
         // Vence com o tempo.
         assert!(!j.get(&a, http(true), NOW + 61).unwrap().contains("life"));
         // Script não sobrescreve HttpOnly.
-        assert!(!j.set(&a, "ho=2", Context::script(), NOW));
+        assert!(!j.set(&a, "ho=2", Context::script("https://a.test"), NOW));
         // Cookie Lax vindo de resposta de outro site é recusado.
         assert!(!j.set(&a, "x=1", http(false), NOW));
     }

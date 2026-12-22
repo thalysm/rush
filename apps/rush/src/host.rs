@@ -411,8 +411,10 @@ impl Host {
         if let Ok(mut l) = self.shared.lock.lock() {
             *l = Some(final_url);
         }
-        // Documento novo: a ativação do usuário recomeça.
+        // Documento novo: a ativação do usuário e a contagem do bloqueador
+        // recomeçam.
         crate::policy::clear_activation(self.id);
+        crate::adblock::page_started(self.id);
         self.send(&ToRenderer::StorageData {
             id: 0,
             entries: storage_entries,
@@ -571,6 +573,7 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         platform::detach(self.id);
+        crate::adblock::page_gone(self.id);
         self.loader.net.flush();
         self.shared.send(&ToRenderer::Shutdown);
         // Fechar o cano encerra a thread (`--single-process`); o processo
@@ -587,6 +590,11 @@ impl Drop for Host {
 /// Site de uma URL: esquema + domínio registrável (`https://exemplo.com.br`).
 /// Documentos do mesmo site dividem o processo; outro site, processo novo.
 pub fn site_of(url: &str) -> String {
+    // O modo leitura mostra texto de sites: não divide o processo com as
+    // outras páginas internas.
+    if crate::reader::is_reader(url) {
+        return crate::reader::URL.to_string();
+    }
     match origin_of(url) {
         Some(o) => {
             let (scheme, rest) = o.split_once("://").unwrap_or(("", &o));
@@ -768,7 +776,17 @@ fn spawn_reader(
                         }
                     }
                     ToBrowser::MediaCommand { id, cmd } => {
-                        let cmd = autoplay.filter(shared.id, id, cmd);
+                        let mut cmd = autoplay.filter(shared.id, id, cmd);
+                        if let rush_ipc::MediaCommandKind::Load { url } = &mut cmd {
+                            let lock = shared.lock.lock().ok().and_then(|l| l.clone());
+                            let media = rush_filter::Kind::Media;
+                            if crate::adblock::check(shared.id, lock.as_deref(), url, media).is_err()
+                            {
+                                // Endereço que não abre: o elemento recebe o
+                                // erro de sempre.
+                                *url = "about:bloqueado".into();
+                            }
+                        }
                         let sh = Arc::clone(&shared);
                         let l: Arc<dyn rush_engine::ResourceLoader> =
                             Arc::clone(&loader) as Arc<dyn rush_engine::ResourceLoader>;
@@ -851,8 +869,7 @@ fn spawn_reader(
 fn is_data_call(shared: &Shared, text: &str) -> bool {
     let lock = shared.lock.lock().ok().and_then(|l| l.clone());
     lock.as_deref()
-        .is_some_and(crate::internal_api::is_internal)
-        && crate::internal_api::is_call(text)
+        .is_some_and(|l| crate::internal_api::may_call(l, text))
 }
 
 fn cookie_allowed(shared: &Shared, url: &str) -> bool {
@@ -993,6 +1010,9 @@ fn submit(
     p.cv.notify_one();
 }
 
+/// Maior corpo entregue em pedaços a um processo de página.
+const MAX_STREAM: usize = 512 << 20;
+
 struct IpcStreamSink<'a> {
     shared: &'a Shared,
     id: u32,
@@ -1001,6 +1021,8 @@ struct IpcStreamSink<'a> {
     cancel: Arc<AtomicBool>,
     orb_blocked: bool,
     sent_bytes: usize,
+    /// Passou de [`MAX_STREAM`]: o pedido termina com erro, não cortado.
+    too_big: bool,
     /// Número do pedido no registro de rede.
     log: u64,
 }
@@ -1035,18 +1057,17 @@ impl BodySink for IpcStreamSink<'_> {
         {
             return false;
         }
-        let avail = rush_ipc::MAX_BODY.saturating_sub(self.sent_bytes);
-        if avail == 0 {
+        self.sent_bytes += chunk.len();
+        if self.sent_bytes > MAX_STREAM {
+            self.too_big = true;
             return false;
         }
-        let take = chunk.len().min(avail);
-        self.sent_bytes += take;
-        self.shared.netlog.data(self.log, &chunk[..take]);
+        self.shared.netlog.data(self.log, chunk);
         self.shared.send(&ToRenderer::StreamChunk {
             id: self.id,
-            data: chunk[..take].to_vec(),
+            data: chunk.to_vec(),
         });
-        take == chunk.len()
+        true
     }
 }
 
@@ -1073,6 +1094,15 @@ fn open_ws(
         shared.send(&ToRenderer::WsEvent {
             id,
             event: WsEventMsg::Error(format!("esquema recusado para WebSocket: {scheme}")),
+        });
+        return;
+    }
+    if let Err(e) =
+        crate::adblock::check(shared.id, Some(&lock), &url, rush_filter::Kind::Websocket)
+    {
+        shared.send(&ToRenderer::WsEvent {
+            id,
+            event: WsEventMsg::Error(e),
         });
         return;
     }
@@ -1176,6 +1206,14 @@ fn net_worker() {
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
         let req = police(lock.as_deref(), convert::request_from_ipc(job.req))
             .and_then(crate::policy::content_filter)
+            .and_then(|r| {
+                crate::adblock::check_request(shared.id, lock.as_deref(), r).map_err(|(r, e)| {
+                    // Aparece na aba Rede das ferramentas, como bloqueado.
+                    let id = shared.netlog.begin(&r, lock.as_deref());
+                    shared.netlog.finish(id, Some(&e));
+                    e
+                })
+            })
             .map(|mut r| {
                 // "Desativar cache" das ferramentas de desenvolvedor.
                 if shared.netlog.no_cache.load(Ordering::Relaxed) {
@@ -1216,7 +1254,7 @@ fn net_worker() {
             if let Ok(mut st) = shared.streams.lock() {
                 st.insert(job.id, cancel.clone());
             }
-            let error = match req {
+            let error: Option<String> = match req {
                 Ok(req) => {
                     let mut sink = IpcStreamSink {
                         shared: &shared,
@@ -1226,13 +1264,20 @@ fn net_worker() {
                         cancel,
                         orb_blocked: false,
                         sent_bytes: 0,
+                        too_big: false,
                         log,
                     };
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         job.loader.request_streaming(&req, &mut sink)
                     }))
                     .unwrap_or_else(|_| Err("falha interna da rede".into()));
-                    res.err().map(|e| e.chars().take(4000).collect())
+                    if let Err(e) = &res {
+                        count_redirect(&shared, &req.url, e);
+                    }
+                    let big = sink.too_big.then(|| "resposta grande demais".to_string());
+                    res.err()
+                        .map(|e| e.chars().take(4000).collect())
+                        .or(big)
                 }
                 Err(e) => Some(e.chars().take(4000).collect()),
             };
@@ -1249,7 +1294,8 @@ fn net_worker() {
         let result = req.and_then(|req| {
             let res =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.loader.request(&req)))
-                    .unwrap_or_else(|_| Err("falha interna da rede".into()))?;
+                    .unwrap_or_else(|_| Err("falha interna da rede".into()))
+                    .inspect_err(|e| count_redirect(&shared, &req.url, e))?;
             let mut res = orb_filter(&req, res);
             if res.body.len() > rush_ipc::MAX_BODY {
                 res.body.truncate(rush_ipc::MAX_BODY);
@@ -1266,6 +1312,13 @@ fn net_worker() {
             result: result.map_err(|e| e.chars().take(4000).collect()),
         });
         shared.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Conta na aba um redirecionamento que o bloqueador recusou no meio.
+fn count_redirect(shared: &Shared, url: &str, error: &str) {
+    if let Some(rule) = error.strip_prefix(crate::adblock::BLOCKED) {
+        crate::adblock::count(shared.id, url, rule);
     }
 }
 
@@ -1296,6 +1349,7 @@ fn deliver(
                 cancel: Arc::new(AtomicBool::new(false)),
                 orb_blocked: false,
                 sent_bytes: 0,
+                too_big: false,
                 // Já registrado pelo chamador.
                 log: 0,
             };
@@ -1434,7 +1488,11 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
                 Ok(())
             }
             None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                loader.request_streaming(&Request::get(url), &mut sink)
+                let req = Request {
+                    mode: RequestMode::Navigate,
+                    ..Request::get(url)
+                };
+                loader.request_streaming(&req, &mut sink)
             }))
             .unwrap_or_else(|_| Err("falha interna da rede".into())),
         };
@@ -1525,9 +1583,23 @@ impl BodySink for NavSink {
         if let Some(d) = self.download.as_mut() {
             return d.data(chunk);
         }
+        // PDF grande demais para o leitor: vira download, com o que já veio.
+        if self.body.len() + chunk.len() > rush_ipc::MAX_BODY {
+            let pdf = self.head.as_ref().filter(|h| {
+                h.header("content-type")
+                    .is_some_and(|t| t.trim().to_ascii_lowercase().starts_with("application/pdf"))
+            });
+            if let Some(h) = pdf {
+                self.download = crate::downloads::begin_from_response(h, None, None);
+                self.canceled = self.download.is_none();
+                let Some(d) = self.download.as_mut() else { return false };
+                return d.data(&std::mem::take(&mut self.body)) && d.data(chunk);
+            }
+        }
         let room = rush_ipc::MAX_BODY.saturating_sub(self.body.len());
         self.body.extend_from_slice(&chunk[..chunk.len().min(room)]);
-        true
+        // Documento sem fim: fica o que coube.
+        chunk.len() <= room
     }
 }
 
