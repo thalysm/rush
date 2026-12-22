@@ -23,6 +23,7 @@
 
 mod canvas;
 mod computed;
+pub mod debugger;
 mod devtools;
 mod dom;
 mod embedder;
@@ -302,6 +303,7 @@ impl WebRuntime {
     }
 
     fn exit(&mut self, page: &mut Page) {
+        self.rt.debug_end_turn();
         let mut s = state::uninstall();
         sheets::ensure(&mut s);
         crate::canvas::sync_to_page(&mut s, &mut page.images);

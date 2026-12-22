@@ -60,7 +60,7 @@ fn node_param(params: &Json) -> Option<NodeId> {
         .map(|n| NodeId(n as u32))
 }
 
-fn esc(s: &str) -> String {
+pub(super) fn esc(s: &str) -> String {
     Json::Str(s.to_string()).to_compact()
 }
 
@@ -346,6 +346,9 @@ impl Renderer {
                 Ok(flags.to_string())
             }
             "Perf.get" => Ok(self.devtools_perf()),
+            m if m.starts_with("Debugger.") || m.starts_with("Sources.") => {
+                self.debug_call(method, params)
+            }
             _ => {
                 let p = self.page.as_mut().ok_or("sem página")?;
                 let r = page_call(
@@ -374,6 +377,7 @@ impl Renderer {
 
     fn devtools_attach(&mut self, on: bool) {
         self.devtools.attached = on;
+        self.debug_attach(on);
         if !on {
             self.devtools.inspecting = false;
             self.devtools_highlight(None);

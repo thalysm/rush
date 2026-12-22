@@ -639,6 +639,8 @@ pub(crate) struct State {
     pub active_range: Option<NodeId>,
     /// Elemento pintado sob o ponteiro, dito pelo embutidor (`aim`).
     pub pointer_target: Option<NodeId>,
+    /// Scripts clássicos inline já executados.
+    pub inline_scripts: u32,
     /// Elemento onde o dedo desceu (modo responsivo): recebe o gesto todo.
     pub touch_target: Option<NodeId>,
     /// Os eventos de mouse em curso são os que seguem um toque: os de
@@ -819,6 +821,7 @@ impl State {
             selection_cleared: false,
             active_range: None,
             pointer_target: None,
+            inline_scripts: 0,
             touch_target: None,
             tapping: false,
             active_media_scrub: None,

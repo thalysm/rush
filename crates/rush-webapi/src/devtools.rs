@@ -257,7 +257,7 @@ pub(crate) fn install(rt: &mut Runtime) {
 }
 
 /// Chama `helper[name](args)` e devolve o texto (JSON) que ela devolve.
-fn helper_call(rt: &mut Runtime, name: &str, args: &[Value]) -> Option<String> {
+pub(crate) fn helper_call(rt: &mut Runtime, name: &str, args: &[Value]) -> Option<String> {
     let h = with(|s| s.devtools.helper).map(|r| rt.rooted(r))?;
     let f = rt.get(h, name).ok()?;
     let v = rt.call(f, h, args).ok()?;
@@ -275,6 +275,12 @@ fn helper_try(rt: &mut Runtime, name: &str, args: &[Value]) -> Result<String, St
     let f = rt.get(h, name).map_err(|e| e.to_string())?;
     let v = rt.call(f, h, args).map_err(|e| e.to_string())?;
     Ok(rt.display(v))
+}
+
+pub(crate) fn props(rt: &mut Runtime, id: u32) -> Option<String> {
+    let r = with(|s| s.devtools.objects.get(&id).copied())?;
+    let v = rt.rooted(r);
+    helper_call(rt, "props", &[v])
 }
 
 fn helper_value(rt: &mut Runtime, name: &str) -> Value {
@@ -383,11 +389,7 @@ impl WebRuntime {
     /// Propriedades de um objeto registrado (JSON), ou `None` se o objeto
     /// já foi solto.
     pub fn devtools_props(&mut self, page: &mut Page, id: u32) -> Option<String> {
-        self.inside(page, |rt| {
-            let r = with(|s| s.devtools.objects.get(&id).copied())?;
-            let v = rt.rooted(r);
-            helper_call(rt, "props", &[v])
-        })
+        self.inside(page, |rt| props(rt, id))
     }
 
     /// Avalia `src` no contexto global da página (`$0` = `selected`). JSON

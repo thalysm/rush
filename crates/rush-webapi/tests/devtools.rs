@@ -175,3 +175,51 @@ fn dom_edits_go_through_the_js_paths() {
     let seen: f64 = web.eval(&mut page, "vistos").unwrap().parse().unwrap();
     assert!(seen >= 4.0, "observador viu {seen}");
 }
+
+/// O depurador para no script da página, mostra pilha e escopos com valores
+/// descritos, avalia no quadro e segue.
+#[test]
+fn debugger_pauses_page_scripts_and_describes_scopes() {
+    use rush_webapi::debugger::{DebugConfig, Resume};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (mut page, mut web) = page_with(
+        "<p id=a>x</p><script>\nfunction f(n) {\n  var lista = [n, 2];\n  return lista.length;\n}\nwindow.r = f(5);\n</script>",
+    );
+    let log: Rc<RefCell<Vec<String>>> = Rc::default();
+    let l = log.clone();
+    web.keep_sources(true);
+    web.set_debug(
+        &DebugConfig {
+            on: true,
+            breakpoints: vec![(
+                "https://exemplo.test/#inline-1".into(),
+                4,
+                "n > 4".into(),
+            )],
+            pause_on: "never".into(),
+        },
+        Rc::new(move |p| {
+            let mut l = l.borrow_mut();
+            l.push(p.json());
+            l.push(p.scopes(0));
+            l.push(p.eval(0, "lista.push(9), document.getElementById('a').textContent + n"));
+            l.push(p.eval(0, "naoexiste"));
+            Resume::Run
+        }),
+    );
+    settle(&mut page, &mut web);
+    let l = log.borrow();
+    assert_eq!(l.len(), 4, "{l:?}");
+    assert!(l[0].contains("\"reason\":\"breakpoint\""), "{}", l[0]);
+    assert!(l[0].contains("\"fn\":\"f\"") && l[0].contains("\"line\":4"), "{}", l[0]);
+    assert!(l[0].contains("\"fn\":null") && l[0].contains("\"line\":6"), "{}", l[0]);
+    assert!(l[1].contains("\"kind\":\"local\"") && l[1].contains("Array(2)"), "{}", l[1]);
+    assert!(l[2].contains("\"d\":\"x5\""), "{}", l[2]);
+    assert!(l[3].contains("exception") && l[3].contains("ReferenceError"), "{}", l[3]);
+    let r = web.devtools_eval(&mut page, "r", None);
+    assert!(r.contains("\"d\":\"3\""), "{r}");
+    let s = web.debug_scripts();
+    assert!(s.contains("#inline-1") && s.contains("\"debug\":true"), "{s}");
+}

@@ -8,6 +8,7 @@
 //! marco 3.
 
 mod call;
+pub(crate) mod debug;
 pub(crate) mod coro;
 mod interp;
 pub(crate) mod jobs;
@@ -416,6 +417,9 @@ pub struct Runtime {
     pub(crate) template_cache: HashMap<(usize, u32), (Rc<Code>, ObjRef), FastBuild>,
     /// Fuso horário local fixado (minutos a leste de UTC); `None` = do SO.
     pub(crate) date_tz_offset: Option<i32>,
+    /// Depurador (só com ele ligado) e os scripts da página.
+    pub(crate) debugger: Option<Box<debug::Debugger>>,
+    pub(crate) scripts: debug::Scripts,
 }
 
 impl Default for Runtime {
@@ -524,6 +528,8 @@ impl Runtime {
             modules: module::Modules::default(),
             template_cache: HashMap::default(),
             date_tz_offset: None,
+            debugger: None,
+            scripts: debug::Scripts::default(),
         };
         crate::builtins::setup(&mut rt);
         rt
@@ -557,7 +563,13 @@ impl Runtime {
 
     pub(crate) fn compile_script(&mut self, src: &str, filename: &str) -> JsResult<Rc<Code>> {
         let t0 = std::time::Instant::now();
-        if let Some(cached) = crate::code_cache::load(&mut self.heap, src, filename) {
+        let cached = match self.debugger {
+            // O depurador precisa do código com os pontos de parada.
+            Some(_) => None,
+            None => crate::code_cache::load(&mut self.heap, src, filename),
+        };
+        if let Some(cached) = cached {
+            self.debug_register(&cached.script);
             crate::perf::update(|p| {
                 p.cache_hits += 1;
                 p.cache_load_us += crate::perf::us(t0);
@@ -578,12 +590,15 @@ impl Runtime {
             }
         };
         let script = Rc::new(ScriptInfo::new(filename, Rc::from(src)));
+        self.debug_new_script(&script);
         let t0 = std::time::Instant::now();
         let compiled = crate::compiler::compile_program(&mut self.heap, &prog, script.clone());
         crate::perf::update(|p| p.compile_us += crate::perf::us(t0));
         match compiled {
             Ok(c) => {
-                crate::code_cache::save(&mut self.heap, src, &c);
+                if !script.debug.get() {
+                    crate::code_cache::save(&mut self.heap, src, &c);
+                }
                 Ok(c)
             }
             Err(e) => {

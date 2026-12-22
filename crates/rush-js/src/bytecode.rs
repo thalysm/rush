@@ -244,6 +244,9 @@ pub(crate) enum Op {
     /// `Call(argc)`: se o alvo é o `eval` intrínseco, roda o código no escopo
     /// do chamador e pula o `Call`; senão segue para a chamada comum.
     DirectEval(u32),
+    /// Começo de um comando (índice em `Code::debug`): só existe no código
+    /// compilado com o depurador ligado (`vm/debug.rs`).
+    Debug(u32),
 }
 
 /// Consulta dinâmica de nome num `with` ([`Op::WithHas`]).
@@ -341,6 +344,8 @@ pub(crate) struct Code {
     /// Consultas de `with` e sítios de `eval` direto (quase sempre vazios).
     pub(crate) withs: Vec<WithRef>,
     pub(crate) evals: Vec<EvalSite>,
+    /// Comandos onde o depurador pode parar (vazio com ele desligado).
+    pub(crate) debug: Vec<crate::vm::debug::DebugSite>,
 }
 
 /// Nome importado: um export do outro módulo ou o namespace inteiro.
@@ -457,6 +462,12 @@ pub(crate) struct ScriptInfo {
     pub(crate) module_id: std::cell::Cell<u32>,
     /// Nomes locais importados (módulos), na ordem de `ModuleInfo.imports`.
     pub(crate) imports: RefCell<Vec<Atom>>,
+    /// Compilado com o depurador ligado.
+    pub(crate) debug: Cell<bool>,
+    /// Pontos de parada resolvidos: posição e condição (vazia = sempre).
+    pub(crate) breaks: RefCell<Vec<(u32, Rc<str>)>>,
+    /// Linha e posição de cada comando, calculadas sob demanda.
+    pub(crate) stops: OnceCell<Rc<Vec<(u32, u32)>>>,
 }
 
 impl ScriptInfo {
@@ -467,6 +478,9 @@ impl ScriptInfo {
             line_starts: OnceCell::new(),
             module_id: std::cell::Cell::new(u32::MAX),
             imports: RefCell::new(Vec::new()),
+            debug: Cell::new(false),
+            breaks: RefCell::new(Vec::new()),
+            stops: OnceCell::new(),
         }
     }
 

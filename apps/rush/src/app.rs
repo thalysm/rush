@@ -2780,6 +2780,7 @@ impl App {
                 );
                 p.c.set_clip(clip);
             }
+            self.devtools_paint_paused(p, card);
         } else if tab.is_some_and(|t| t.loading) {
             let f = FontSpec::new(13.0);
             let msg = "Carregando…";

@@ -37,6 +37,9 @@ mod vm;
 pub use lexer::SyntaxError;
 pub use parser::{parse_module, parse_script};
 pub use value::{ObjRef, Value};
+pub use vm::debug::{
+    DebugFrame, DebugScope, PauseHook, PauseOn, PauseReason, Resume, ScopeKind, ScriptSource,
+};
 pub use vm::module::{resolve_specifier, ModuleLoader};
 pub use vm::{
     CompileStats, ConsoleHook, ConsoleLevel, HeapStats, JsError, NativeFn, RealmId, Root, Runtime, MAX_REALMS,

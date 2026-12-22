@@ -472,6 +472,7 @@ impl Surface {
     }
 }
 
+mod debug;
 mod devtools;
 mod inspect;
 mod shot;
@@ -608,6 +609,8 @@ struct Renderer {
     awaiting_ack: bool,
     last_input: u64,
     mouse: Option<(f32, f32)>,
+    /// Depurador da página.
+    debug: debug::Debug,
     /// Dedo na tela (modo responsivo com toque).
     finger: Option<Finger>,
     hover_link: Option<String>,
@@ -759,6 +762,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         last_input: 0,
         mouse: None,
         finger: None,
+        debug: Default::default(),
         hover_link: None,
         cursor: Cursor::Default,
         rehover: false,
@@ -780,6 +784,8 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         print: None,
         perf: Default::default(),
     };
+    let rx = std::rc::Rc::new(rx);
+    r.debug.rx = Some(rx.clone());
     r.main_loop(&rx);
     if let Some((url, script)) = r.service_worker.take() {
         run_service_worker(&r, &rx, url, script);
@@ -999,7 +1005,12 @@ impl Renderer {
     fn main_loop(&mut self, rx: &Receiver<Event>) {
         let mut batch = Vec::new();
         loop {
-            let wait = self.wait_time();
+            let wait = if self.debug.has_deferred() {
+                batch = self.debug.take_deferred();
+                Duration::ZERO
+            } else {
+                self.wait_time()
+            };
             if wait.is_zero() {
                 match rx.try_recv() {
                     Ok(ev) => batch.push(ev),
@@ -1722,6 +1733,9 @@ impl Renderer {
             },
         );
         let js = js.map(|mut j| {
+            if !privileged {
+                self.debug_new_page(&mut j);
+            }
             if self.has_opener {
                 j.set_has_opener(&mut page, true);
             }
@@ -4063,6 +4077,7 @@ mod tests {
             last_input: 0,
             mouse: None,
             finger: None,
+            debug: Default::default(),
             hover_link: None,
             cursor: Cursor::Default,
             rehover: false,

@@ -66,12 +66,20 @@ pub(super) struct Pane {
     pub device: Option<Device>,
     pub device_drag: Option<Edge>,
     pub device_told: String,
+    /// Último `Debugger.configure` do painel: vai antes da página num
+    /// processo novo, senão os primeiros scripts rodariam sem parar.
+    debug: Option<Json>,
+    /// A página está parada no depurador.
+    paused: bool,
 }
 
 /// Processo novo da aba: já nasce com a tela imitada pelo painel.
 pub(super) fn greet(h: &Host, p: Option<&Pane>) {
     if let Some(d) = p.and_then(|p| p.device.as_ref()) {
         h.send(&Device::message(Some(d)));
+    }
+    if let Some(c) = p.and_then(|p| p.debug.as_ref()) {
+        h.send(&agent_cmd("Debugger.configure", c.clone()));
     }
 }
 
@@ -216,6 +224,8 @@ impl App {
             device: None,
             device_drag: None,
             device_told: String::new(),
+            debug: None,
+            paused: false,
         }));
         self.page_valid = false;
         self.full = true;
@@ -302,6 +312,7 @@ impl App {
             if let Some(hid) = tab_host {
                 if hid != p.attached_to {
                     p.attached_to = hid;
+                    p.paused = false;
                     attach.push(t.id);
                 }
             }
@@ -476,6 +487,36 @@ impl App {
         if let Some(env) = envelope(text) {
             h.send(&ToRenderer::Privileged(env));
         }
+        let paused = if text.starts_with("{\"event\":\"Debugger.paused\"") {
+            true
+        } else if text.starts_with("{\"event\":\"Debugger.resumed\"") {
+            false
+        } else {
+            return;
+        };
+        if let Some(p) = self.pane_mut(tab) {
+            p.paused = paused;
+            // F8, F10 e F11 já valem sem um clique no painel.
+            p.focus |= paused;
+            self.full = true;
+            self.redraw();
+        }
+    }
+
+    /// Véu e aviso sobre a página parada no depurador.
+    pub(super) fn devtools_paint_paused(&self, p: &mut crate::ui::Painter, card: Rect) {
+        if !self.active_pane().is_some_and(|p| p.paused) {
+            return;
+        }
+        let th = self.cfg.theme;
+        p.rect(card, rush_gfx::Color::rgba(0, 0, 0, 70));
+        let f = rush_gfx::FontSpec::new(12.5);
+        let msg = "Página parada no depurador. F8 continua, F10 avança";
+        let w = p.measure(msg, f) + 28.0;
+        let r = Rect::new(card.x + ((card.w - w) / 2.0).max(4.0), card.y + 14.0, w, 30.0);
+        p.rrect(r.outset(1.0), 16.0, th.outline);
+        p.rrect(r, 15.0, th.popup);
+        p.text(r.x + 14.0, r.y + 19.5, msg, f, th.text);
     }
 
     fn devtools_send(&self, tab: TabId, msg: String) {
@@ -512,6 +553,11 @@ impl App {
                 let method = req.str("method").unwrap_or("").to_string();
                 let params = req.body.get("params").cloned().unwrap_or_else(Json::obj);
                 let id = req.id;
+                if method == "Debugger.configure" {
+                    if let Some(p) = self.pane_mut(tab) {
+                        p.debug = Some(params.clone());
+                    }
+                }
                 if route(&method) == Route::Browser {
                     let r = self.devtools_browser_call(tab, &method, &params);
                     self.devtools_send(tab, reply(id, r));
@@ -560,6 +606,10 @@ impl App {
             "Device.set" | "Device.get" => self.device_call(tab, method, params),
             "Pane.close" => {
                 self.close_devtools(tab);
+                Ok(Json::Bool(true))
+            }
+            "Pane.reload" => {
+                self.reload_tab(tab);
                 Ok(Json::Bool(true))
             }
             "Pane.copy" => {
@@ -1085,6 +1135,12 @@ impl App {
             crate::shortcuts::Action::Find => ("f", true, false),
             // Com o teclado no painel, é o modo de tela responsiva.
             crate::shortcuts::Action::MuteTab => ("M", true, true),
+            // Parada, F11 entra na função em vez de encher a tela.
+            crate::shortcuts::Action::Fullscreen
+                if self.active_pane().is_some_and(|p| p.paused) =>
+            {
+                ("F11", false, false)
+            }
             _ => return false,
         };
         self.devtools_type(InputEvent::KeyDown {

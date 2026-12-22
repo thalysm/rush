@@ -43,9 +43,11 @@ const HTTPS_ONLY_HTML: &str = include_str!("pages/https_only.html");
 const PRINT_HTML: &str = include_str!("pages/print.html");
 const DEVTOOLS_HTML: &str = include_str!("pages/devtools.html");
 #[cfg(debug_assertions)]
-const DEVTOOLS_FILES: [&str; 2] = ["devtools_css.js", "devtools.js"];
+const DEVTOOLS_FILES: [&str; 3] = ["devtools_css.js", "devtools_src.js", "devtools.js"];
 const DEVTOOLS_JS: &str = concat!(
     include_str!("pages/devtools_css.js"),
+    "\n",
+    include_str!("pages/devtools_src.js"),
     "\n",
     include_str!("pages/devtools.js")
 );

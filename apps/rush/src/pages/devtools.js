@@ -109,6 +109,7 @@
     if (name === 'net') Net.refresh();
     if (name === 'app') App.refresh();
     if (name === 'perf') Perf.tick();
+    if (name === 'src') Src.show();
     if (name === 'con') { Con.scrollEnd(); $('con-in').focus(); }
     layoutTabs();
   }
@@ -1168,6 +1169,8 @@
       if (m.url) {
         var loc = el('span', 'loc', shortUrl(m.url) + (m.line ? ':' + m.line : ''));
         loc.title = m.url + (m.line ? ':' + m.line + ':' + m.col : '');
+        loc.style.cursor = 'pointer';
+        loc.addEventListener('click', function () { Src.open(m.url, m.line); });
         r.appendChild(loc);
       }
       return r;
@@ -1354,7 +1357,7 @@
       Con.histAt = Con.hist.length;
       try { localStorage.setItem('rush-devtools-hist', JSON.stringify(Con.hist)); } catch (e) {}
       Con.add([{ level: 'log', kind: 'input', text: src }]);
-      return call('Runtime.evaluate', { expr: src }).then(function (r) {
+      return call('Runtime.evaluate', { expr: src, frame: Src.frame }).then(function (r) {
         if (r.exception !== undefined) {
           Con.add([{ level: 'error', kind: 'exception', text: r.text || 'Erro', args: r.exception ? [r.exception] : [], stack: r.text }]);
         } else {
@@ -1965,11 +1968,17 @@
     }
   };
 
+  // ------------------------------------------------------------ Fontes
+  var Src = DevSources({ $: $, el: el, call: call, clear: clear, each: each, shortUrl: shortUrl,
+    value: Con.value, showPanel: showPanel });
+
   // ------------------------------------------------------------ eventos
   R.onDevtools(function (event, data) {
     if (event === 'Console.messages') Con.add(data);
     else if (event === 'DOM.changed') Dom.reloadSoon();
     else if (event === 'Device.changed') Screen.show(data);
+    else if (event === 'Debugger.paused') Src.paused(data);
+    else if (event === 'Debugger.resumed') Src.resumed();
     else if (event === 'Overlay.picked') {
       setPicking(false);
       Dom.picking = false;
@@ -1986,6 +1995,7 @@
       Con.add([{ level: 'info', kind: 'note', text: 'Navegou para ' + data.url, args: [{ t: 'string', d: 'Navegou para ' + data.url }] }]);
       call('Console.getMessages').then(function (list) { Con.add(list); });
       Dom.load();
+      Src.pageLoaded();
       if (state.panel === 'net') Net.refresh();
       if (state.panel === 'app') App.refresh();
     }
@@ -1998,11 +2008,13 @@
     if (e.key.toLowerCase() === 'f' && e.ctrlKey && !e.shiftKey) {
       e.preventDefault();
       if (state.panel === 'el') Dom.openFind();
+      else if (state.panel === 'src') Src.openFind();
       else {
         var q = { con: 'con-filter', net: 'net-filter', app: 'app-q' }[state.panel];
         if (q) $(q).focus();
       }
     }
+    if (/^F(8|10|11)$/.test(e.key) && Src.key(e.key, e.shiftKey)) e.preventDefault();
     if (e.key === 'Delete' && state.panel === 'app' && !App.editing && document.activeElement !== $('app-q')) App.remove();
   });
 
@@ -2046,7 +2058,7 @@
           if (c.getAttribute('data-s') === sub) c.click();
         });
       }
-      if (/^(el|con|net|app|perf)$/.test(name)) showPanel(name);
+      if (/^(el|con|src|net|app|perf)$/.test(name)) showPanel(name);
       if (at > 0) {
         var xy = h.slice(at + 1).split(/[!,]/);
         setTimeout(function () { call('Overlay.pickAt', { x: +xy[0], y: +xy[1] }); }, 1500);

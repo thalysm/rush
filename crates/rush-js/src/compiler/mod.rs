@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::ast::*;
+use crate::vm::debug::DebugSite;
 use crate::bytecode::*;
 use crate::heap::Heap;
 use crate::lexer::Atom;
@@ -177,6 +178,7 @@ pub(crate) struct Compiler<'h> {
     outer_with: bool,
     withs: Vec<WithRef>,
     evals: Vec<EvalSite>,
+    debug: Vec<DebugSite>,
     /// `eval` direto não estrito em código global: `var` vai para o global.
     eval_var_global: bool,
 }
@@ -351,6 +353,8 @@ impl<'h> Compiler<'h> {
             outer_with |= s.is_with;
             cur = s.parent.as_ref();
         }
+        let mut analysis = analysis;
+        analysis.all |= script.debug.get();
         Compiler {
             heap,
             script,
@@ -385,6 +389,7 @@ impl<'h> Compiler<'h> {
             outer_with,
             withs: Vec::new(),
             evals: Vec::new(),
+            debug: Vec::new(),
             eval_var_global: false,
         }
     }
@@ -419,6 +424,7 @@ impl<'h> Compiler<'h> {
             module: self.module_info.map(Rc::new),
             withs: self.withs,
             evals: self.evals,
+            debug: self.debug,
         })
     }
 
@@ -1137,6 +1143,7 @@ impl<'h> Compiler<'h> {
                 self.emit(Op::Return);
             }
             FnBody::Expr(e) => {
+                self.stop_here(e.pos, false);
                 self.expr(e)?;
                 self.emit(Op::Return);
             }
@@ -1466,8 +1473,30 @@ impl<'h> Compiler<'h> {
         }
     }
 
+    /// Marca o começo de um comando para o depurador (nada com ele
+    /// desligado).
+    fn stop_here(&mut self, pos: u32, statement: bool) {
+        if !self.script.debug.get() {
+            return;
+        }
+        self.at(pos);
+        let scope = self.static_chain();
+        self.debug.push(DebugSite {
+            pos,
+            statement,
+            scope,
+        });
+        self.emit(Op::Debug((self.debug.len() - 1) as u32));
+    }
+
     fn stmt(&mut self, s: &Stmt) -> CResult<()> {
         self.at(s.pos);
+        if !matches!(
+            s.kind,
+            StmtKind::Block(_) | StmtKind::Empty | StmtKind::Func(_) | StmtKind::Labeled(..)
+        ) {
+            self.stop_here(s.pos, matches!(s.kind, StmtKind::Debugger));
+        }
         self.reset_completion(s);
         match &s.kind {
             StmtKind::Expr(e) => match self.completion {
@@ -1694,6 +1723,7 @@ impl<'h> Compiler<'h> {
                 match jtest {
                     Some(j) => {
                         self.patch(j, test_at);
+                        self.stop_here(t.pos, false);
                         self.expr(t)?;
                         self.emit(Op::JumpIfTrue(top as u32));
                     }
@@ -1719,6 +1749,7 @@ impl<'h> Compiler<'h> {
                 for j in c.continues {
                     self.patch_here(j);
                 }
+                self.stop_here(t.pos, false);
                 self.expr(t)?;
                 self.emit(Op::JumpIfTrue(top as u32));
                 for b in c.breaks {
@@ -1782,11 +1813,13 @@ impl<'h> Compiler<'h> {
                     self.emit(Op::CopyEnv);
                 }
                 if let Some(u) = update {
+                    self.stop_here(u.pos, false);
                     self.expr_discard(u)?;
                 }
                 match (jtest, test) {
                     (Some(j), Some(t)) => {
                         self.patch_here(j);
+                        self.stop_here(t.pos, false);
                         self.expr(t)?;
                         self.emit(Op::JumpIfTrue(top as u32));
                     }
