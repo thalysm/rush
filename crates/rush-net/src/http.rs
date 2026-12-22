@@ -541,6 +541,11 @@ impl Transport {
         }
     }
 
+    /// Troca o servidor de DNS sobre HTTPS (`None`: o DNS do sistema).
+    pub fn set_doh(&self, conf: Option<crate::Doh>) {
+        self.dns.set_doh(conf, &self.proxy, self.log);
+    }
+
     /// Envia um salto, repetindo numa conexão nova o que falhou sem
     /// resposta (ver o comentário do módulo).
     pub fn send(&self, hop: &Hop) -> Result<Raw, String> {

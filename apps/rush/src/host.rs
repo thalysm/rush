@@ -1488,7 +1488,11 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
                 Ok(())
             }
             None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                loader.request_streaming(&Request::get(url), &mut sink)
+                let req = Request {
+                    mode: RequestMode::Navigate,
+                    ..Request::get(url)
+                };
+                loader.request_streaming(&req, &mut sink)
             }))
             .unwrap_or_else(|_| Err("falha interna da rede".into())),
         };

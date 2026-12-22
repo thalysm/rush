@@ -78,6 +78,27 @@ str_enum!(
     AdblockLevel { Off = "off", Standard = "standard", Strict = "strict" }
 );
 
+str_enum!(
+    /// DNS sobre HTTPS: o do sistema, o seguro com o do sistema de reserva,
+    /// ou só o seguro.
+    DohMode { Off = "off", Auto = "auto", Strict = "strict" }
+);
+str_enum!(
+    /// Servidor de DNS sobre HTTPS.
+    DohServer { Cloudflare = "cloudflare", Quad9 = "quad9", Google = "google", Custom = "custom" }
+);
+
+impl DohServer {
+    fn url(self) -> Option<&'static str> {
+        match self {
+            DohServer::Cloudflare => Some("https://cloudflare-dns.com/dns-query"),
+            DohServer::Quad9 => Some("https://dns.quad9.net/dns-query"),
+            DohServer::Google => Some("https://dns.google/dns-query"),
+            DohServer::Custom => None,
+        }
+    }
+}
+
 /// Buscadores conhecidos: chave, nome e modelo (`%s` = termos).
 pub const SEARCH_ENGINES: &[(&str, &str, &str)] = &[
     ("duckduckgo", "DuckDuckGo", "https://duckduckgo.com/?q=%s"),
@@ -175,6 +196,14 @@ pub struct Content {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Privacy {
     pub block_third_party_cookies: bool,
+    /// Cookies de terceiros num pote por site visitado.
+    pub isolate_third_party_cookies: bool,
+    /// Tira `utm_*`, `fbclid`, `gclid`... dos endereços abertos.
+    pub strip_tracking: bool,
+    pub doh: DohMode,
+    pub doh_server: DohServer,
+    /// Endereço do servidor próprio (`DohServer::Custom`).
+    pub doh_url: String,
     pub send_gpc: bool,
     pub send_dnt: bool,
     pub https_only: bool,
@@ -190,6 +219,29 @@ pub struct Privacy {
     /// Sites (domínio registrável) onde o bloqueador não age.
     pub adblock_off_sites: Vec<String>,
 }
+
+impl Privacy {
+    /// Tirar parâmetros de rastreamento? (Sempre na janela privada e no
+    /// nível rigoroso do bloqueador.)
+    pub fn strips_tracking(&self) -> bool {
+        self.strip_tracking
+            || self.adblock == AdblockLevel::Strict
+            || crate::profile::is_private()
+    }
+
+    /// Servidor de DNS sobre HTTPS escolhido (sem endereço próprio, nenhum).
+    pub fn doh(&self) -> Option<rush_net::Doh> {
+        let url = match self.doh_server.url() {
+            Some(u) => u.to_string(),
+            None => self.doh_url.clone(),
+        };
+        (self.doh != DohMode::Off && !url.is_empty()).then(|| rush_net::Doh {
+            url,
+            strict: self.doh == DohMode::Strict,
+        })
+    }
+}
+
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Downloads {
@@ -297,6 +349,11 @@ impl Default for Settings {
             },
             privacy: Privacy {
                 block_third_party_cookies: false,
+                isolate_third_party_cookies: false,
+                strip_tracking: false,
+                doh: DohMode::Off,
+                doh_server: DohServer::Cloudflare,
+                doh_url: String::new(),
                 send_gpc: false,
                 send_dnt: false,
                 https_only: false,
@@ -593,6 +650,24 @@ impl Settings {
                     "block_third_party_cookies",
                     d.privacy.block_third_party_cookies,
                 ),
+                isolate_third_party_cookies: rd_bool(
+                    j,
+                    "privacy",
+                    "isolate_third_party_cookies",
+                    d.privacy.isolate_third_party_cookies,
+                ),
+                strip_tracking: rd_bool(j, "privacy", "strip_tracking", d.privacy.strip_tracking),
+                doh: rd_enum(j, "privacy", "doh", d.privacy.doh, DohMode::parse),
+                doh_server: rd_enum(
+                    j,
+                    "privacy",
+                    "doh_server",
+                    d.privacy.doh_server,
+                    DohServer::parse,
+                ),
+                doh_url: rd_str(j, "privacy", "doh_url", "", |s| {
+                    s.is_empty() || (s.len() <= 2048 && rush_net::parse_doh_url(s).is_some())
+                }),
                 send_gpc: rd_bool(j, "privacy", "send_gpc", d.privacy.send_gpc),
                 send_dnt: rd_bool(j, "privacy", "send_dnt", d.privacy.send_dnt),
                 https_only: rd_bool(j, "privacy", "https_only", d.privacy.https_only),
@@ -705,6 +780,14 @@ impl Settings {
             "block_third_party_cookies",
             Json::Bool(p.block_third_party_cookies),
         );
+        pr.set(
+            "isolate_third_party_cookies",
+            Json::Bool(p.isolate_third_party_cookies),
+        );
+        pr.set("strip_tracking", Json::Bool(p.strip_tracking));
+        pr.set("doh", Json::str(p.doh.as_str()));
+        pr.set("doh_server", Json::str(p.doh_server.as_str()));
+        pr.set("doh_url", Json::str(&p.doh_url));
         pr.set("send_gpc", Json::Bool(p.send_gpc));
         pr.set("send_dnt", Json::Bool(p.send_dnt));
         pr.set("https_only", Json::Bool(p.https_only));
@@ -1276,6 +1359,28 @@ mod tests {
             vec!["Ctrl+K".to_string()]
         );
         assert_eq!(s.accept_language(), "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7");
+    }
+
+    #[test]
+    fn secure_dns_and_link_cleaning() {
+        let mut p = Settings::default().privacy;
+        assert!(p.doh().is_none() && !p.strips_tracking());
+        p.doh = DohMode::Auto;
+        p.doh_server = DohServer::Quad9;
+        let d = p.doh().unwrap();
+        assert!(d.url.contains("quad9") && !d.strict);
+        // Servidor próprio ainda sem endereço.
+        p.doh = DohMode::Strict;
+        p.doh_server = DohServer::Custom;
+        assert!(p.doh().is_none());
+        p.doh_url = "https://dns.exemplo/q".into();
+        assert!(p.doh().unwrap().strict);
+        p.adblock = AdblockLevel::Strict;
+        assert!(p.strips_tracking());
+        for (url, ok) in [("https://dns.exemplo/q", true), ("http://dns.exemplo/q", false)] {
+            let j = Json::parse(&format!(r#"{{"privacy":{{"doh_url":"{url}"}}}}"#)).unwrap();
+            assert_eq!(!Settings::from_json(&j).privacy.doh_url.is_empty(), ok, "{url}");
+        }
     }
 
     #[test]

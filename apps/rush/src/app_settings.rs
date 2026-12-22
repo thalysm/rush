@@ -157,6 +157,10 @@ impl App {
             // O nível rigoroso do bloqueador inclui os cookies de terceiros.
             block_third_party_cookies: s.privacy.block_third_party_cookies
                 || s.privacy.adblock == settings::AdblockLevel::Strict,
+            isolate_third_party_cookies: s.privacy.isolate_third_party_cookies
+                || crate::profile::is_private(),
+            strip_tracking: s.privacy.strips_tracking(),
+            doh: s.privacy.doh(),
         });
         crate::adblock::apply(s, &self.loader);
         crate::policy::set_images(s.content.images);
@@ -594,6 +598,25 @@ impl App {
             .and_then(|t| t.content.as_ref())
             .and_then(|c| c.host.as_ref())
             .is_some_and(|h| crate::policy::activated(h.id, Some(crate::policy::TRANSIENT)))
+    }
+
+    // ----------------------------------------- parâmetros de rastreamento
+
+    /// Endereço a abrir na aba `id` sem `utm_*`, `fbclid`, `gclid`... se a
+    /// pessoa pediu. Dentro do mesmo site eles são do próprio site e ficam.
+    pub(super) fn clean_url(&self, id: TabId, url: String) -> String {
+        if !self.cfg.s.privacy.strips_tracking() {
+            return url;
+        }
+        let Some(clean) = rush_net::tracking::strip(&url) else {
+            return url;
+        };
+        let here = self.tabs.get(id).map(|t| t.url()).unwrap_or_default();
+        let site = |u: &str| rush_net::registrable_domain(&super::panels::bare_host(u));
+        if here.starts_with("http") && site(here) == site(&url) {
+            return url;
+        }
+        clean
     }
 
     // ------------------------------------------------------ modo só HTTPS

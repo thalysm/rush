@@ -800,6 +800,7 @@ impl App {
         if self.is_active(id) {
             self.close_shot();
         }
+        let url = if push { self.clean_url(id, url) } else { url };
         let missing = self
             .tabs
             .get_mut(id)
@@ -1503,15 +1504,18 @@ impl App {
                     let zoom = self.active_zoom();
                     let (lw, lh) = self.logical_size();
                     let sx = (g.card.x + x * zoom).clamp(8.0, (lw - 230.0).max(8.0));
-                    let rows = if link.is_some() { 7.0 } else { 5.0 };
-                    let sy = (g.card.y + y * zoom).clamp(8.0, (lh - rows * 30.0 - 20.0).max(8.0));
                     self.ctx_menu = Some(ContextMenuState {
                         x: sx,
-                        y: sy,
+                        y: g.card.y + y * zoom,
                         page: (x, y),
                         link,
                         hover: None,
                     });
+                    // Perto do fim da janela, sobe até caber.
+                    let h = self.context_menu_rect().map_or(0.0, |r| r.h);
+                    if let Some(m) = self.ctx_menu.as_mut() {
+                        m.y = m.y.clamp(8.0, (lh - h - 8.0).max(8.0));
+                    }
                     self.redraw();
                 }
             }
@@ -3500,6 +3504,13 @@ impl App {
                 enabled: true,
                 action: ContextAction::CopyLink(link.clone()),
             });
+            if let Some(clean) = rush_net::tracking::strip(link) {
+                items.push(ContextItem {
+                    label: "Copiar link sem rastreamento",
+                    enabled: true,
+                    action: ContextAction::CopyLink(clean),
+                });
+            }
         }
         items.push(ContextItem {
             label: "Voltar",

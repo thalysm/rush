@@ -190,6 +190,10 @@ fn regexp_basico() {
         ("/(?<=\\$)\\d+/.exec('custa $42')[0]", "42"),
         ("/(?<!\\$)\\b\\d+/.exec('$4 e 7')[0]", "7"),
         ("/\\p{L}+/u.exec('123 ação')[0]", "ação"),
+        // A página de repositório do GitHub parava aqui.
+        ("/[\\p{Script=Arabic}\\p{Script=Syriac}\\p{Script=Thaana}\\p{Script=Mandaic}]/u.test('ܐ')", "true"),
+        ("/^\\p{sc=Grek}\\P{scx=Latn}\\p{Ideographic}$/u.test('αж漢')", "true"),
+        ("/\\p{Default_Ignorable_Code_Point}|\\p{Case_Ignorable}/u.test('a')", "false"),
         ("/[\\u{1F600}-\\u{1F64F}]/u.test('😀')", "true"),
         ("/^.$/u.test('😀')", "true"),
         ("/^.$/.test('😀')", "false"),

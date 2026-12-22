@@ -93,6 +93,7 @@ O detalhe de cada frente está em [docs/plano-completo.md](docs/plano-completo.m
 | Rede: HTTP/1.1, HTTP/2 (HPACK), cookies, cache, CORS, HSTS, proxy | próprio (`rush-net`) |
 | Bloqueador de anúncios e rastreadores (sintaxe Adblock Plus/uBlock) | próprio (`rush-filter`, [ADR 0014](docs/adr/0014-bloqueador.md)); as listas são baixadas quando você liga |
 | Modo leitura (`F9`; o ícone só aparece em artigos) | próprio (`rush-reader`: extração, HTML limpo, tempo de leitura; `about:reader`) |
+| Privacidade: DNS sobre HTTPS, cookies de terceiros por site, links sem `utm_*`/`fbclid`/`gclid` | próprio (`rush-net`, [ADR 0016](docs/adr/0016-privacidade-na-rede.md)); desligados de fábrica |
 | Leitor de PDF: miniaturas, sumário, busca, seleção, senha, impressão | próprio (`rush-pdfview`, [ADR 0015](docs/adr/0015-leitor-de-pdf.md)); cifra pela CNG do Windows |
 | Demux de MP4 e MP4 fragmentado | próprio (`rush-media`) |
 | Processos isolados com sandbox e protocolo próprio entre eles | próprio (`rush-ipc`, `rush-sys`) |
