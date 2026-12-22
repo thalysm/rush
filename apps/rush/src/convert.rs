@@ -88,7 +88,8 @@ fn dest_to(d: Destination) -> u8 {
         Destination::Font => 3,
         Destination::Image => 4,
         Destination::Fetch => 5,
-        Destination::Other => 6,
+        // Navegações são do navegador: um quadro nunca sai daqui.
+        Destination::Other | Destination::Iframe => 6,
     }
 }
 

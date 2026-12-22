@@ -79,6 +79,36 @@ pub enum HostEvent {
     Hung(bool),
     /// A página começou (`true`) ou parou de tocar som (ícone na aba).
     Audio(bool),
+    /// De um quadro da página (`<iframe>`), que tem processo próprio: o id
+    /// do processo dele. Chega em nome do processo da aba.
+    Frame(u64, Box<HostEvent>),
+    /// Terminou a busca do documento de um quadro da página.
+    FrameDoc(Box<crate::frames::Fetched>),
+}
+
+/// O que o navegador impõe a um processo que mostra um `<iframe>`.
+#[derive(Clone, Debug, Default)]
+pub struct FrameLock {
+    /// Origem do documento; `None`: opaca (`sandbox` sem
+    /// `allow-same-origin`, `data:`), sem cookies nem armazenamento.
+    pub origin: Option<String>,
+    /// O documento de fora que decide o contexto: o topo da página ou, se
+    /// houver um no caminho, um ancestral de outro site (endereço dele).
+    pub context: String,
+}
+
+impl FrameLock {
+    /// Chave do armazenamento: num contexto de terceiros, separada por site
+    /// de fora (o mesmo anúncio em dois sites não se reconhece).
+    pub fn storage_key(&self) -> Option<String> {
+        let origin = self.origin.as_ref()?;
+        let outer = site_of(&self.context);
+        Some(if site_of(origin) == outer {
+            origin.clone()
+        } else {
+            format!("{origin}^{outer}")
+        })
+    }
 }
 
 pub type Sink = Arc<dyn Fn(u64, HostEvent) + Send + Sync>;
@@ -88,6 +118,8 @@ struct Shared {
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     /// URL do documento entregue ao renderer (trava de origem).
     lock: Mutex<Option<String>>,
+    /// Regras de quadro, se o processo mostra um `<iframe>`.
+    frame: Mutex<Option<FrameLock>>,
     hello: AtomicBool,
     /// Batimento pendente: número e hora do envio.
     ping: Mutex<Option<(u64, Instant)>>,
@@ -113,6 +145,21 @@ struct Shared {
 }
 
 impl Shared {
+    fn frame(&self) -> Option<FrameLock> {
+        self.frame.lock().ok()?.clone()
+    }
+
+    /// Chave de armazenamento do documento `url` (`None`: sem acesso).
+    fn storage_key(&self, url: &str) -> Option<String> {
+        if !cookie_allowed(self, url) {
+            return None;
+        }
+        match self.frame() {
+            Some(f) => f.storage_key(),
+            None => origin_of(url),
+        }
+    }
+
     fn send(&self, m: &ToRenderer) -> bool {
         if self.dead.load(Ordering::Relaxed) {
             return false;
@@ -254,6 +301,7 @@ impl Host {
             id,
             writer: Mutex::new(Some(to_child)),
             lock: Mutex::new(None),
+            frame: Mutex::new(None),
             hello: AtomicBool::new(false),
             ping: Mutex::new(None),
             last_ping: Mutex::new(Instant::now()),
@@ -397,13 +445,24 @@ impl Host {
             }
         }
         self.site = site_of(&final_url);
-        let storage_entries = origin_of(&final_url)
-            .map(|orig| crate::storage::shared_storage().load_origin(&orig))
+        let frame = self.shared.frame();
+        let key = match &frame {
+            Some(f) => f.storage_key(),
+            None => origin_of(&final_url),
+        };
+        let storage_entries = key
+            .as_deref()
+            .map(|k| crate::storage::shared_storage().load_origin(k))
             .unwrap_or_default();
         // Serviços de plataforma: o documento novo, a origem travada e o
         // Service Worker que o controla (lido de forma síncrona pela página).
-        let controller = crate::sw::controller_for(&final_url);
-        platform::attach(self.id, &final_url, self.sender(), controller, false);
+        // Quadros não são controlados por Service Worker.
+        let controller = match &frame {
+            Some(_) => None,
+            None => crate::sw::controller_for(&final_url),
+        };
+        let place = frame.map(|f| (f.origin.unwrap_or_else(|| "null".into()), key));
+        platform::attach(self.id, &final_url, self.sender(), controller, false, place);
         self.send(&ToRenderer::PlatformEvent {
             name: "sw.init".into(),
             data: controller.map_or(rush_ipc::PVal::Null, crate::sw::controller_info),
@@ -418,6 +477,13 @@ impl Host {
             entries: storage_entries,
         });
         self.send(&ToRenderer::Commit(commit));
+    }
+
+    /// Este processo passa a mostrar um `<iframe>` (antes do `commit`).
+    pub fn set_frame(&self, lock: FrameLock) {
+        if let Ok(mut f) = self.shared.frame.lock() {
+            *f = Some(lock);
+        }
     }
 
     /// Como mandar mensagens a este renderer de outra thread (eventos de
@@ -520,6 +586,21 @@ impl Host {
         });
         self.surface = None;
         self.size = (0, 0);
+    }
+
+    /// Visível mas sem nada a desenhar (um quadro fora da tela ou sem
+    /// caixa): roda com o tamanho `view`, sem superfície.
+    pub fn park(&mut self, view: Viewport) {
+        if self.surface.is_none() && self.size == (0, 0) && self.view == view {
+            return;
+        }
+        self.view = view;
+        self.size = (0, 0);
+        self.surface = None;
+        self.send(&ToRenderer::Resize {
+            view,
+            surface: None,
+        });
     }
 
     pub fn show(&mut self, view: Viewport, size: (u32, u32)) {
@@ -696,30 +777,34 @@ fn spawn_reader(
                         }
                     }
                     ToBrowser::GetCookie { id, url } => {
-                        let value = cookie_allowed(&shared, &url)
-                            .then(|| loader.document_cookie(&url))
-                            .flatten();
+                        let value = if !cookie_allowed(&shared, &url) {
+                            None
+                        } else if let Some(f) = shared.frame() {
+                            Some(loader.net.script_cookies(&url, Some(&f.context)))
+                        } else {
+                            loader.document_cookie(&url)
+                        };
                         shared.send(&ToRenderer::CookieValue { id, value });
                     }
                     ToBrowser::SetCookie { url, cookie } => {
-                        if cookie_allowed(&shared, &url) {
+                        if !cookie_allowed(&shared, &url) {
+                            // Origem de outro documento.
+                        } else if let Some(f) = shared.frame() {
+                            loader.net.set_script_cookie(&url, Some(&f.context), &cookie);
+                        } else {
                             loader.set_document_cookie(&url, &cookie);
                         }
                     }
                     ToBrowser::GetStorage { id, url } => {
-                        let entries = if cookie_allowed(&shared, &url) {
-                            let origin = origin_of(&url).unwrap_or_default();
-                            crate::storage::shared_storage().load_origin(&origin)
-                        } else {
-                            Vec::new()
-                        };
+                        let entries = shared
+                            .storage_key(&url)
+                            .map(|k| crate::storage::shared_storage().load_origin(&k))
+                            .unwrap_or_default();
                         shared.send(&ToRenderer::StorageData { id, entries });
                     }
                     ToBrowser::SetStorage { url, entries } => {
-                        if cookie_allowed(&shared, &url) {
-                            if let Some(origin) = origin_of(&url) {
-                                crate::storage::shared_storage().save_origin(&origin, entries);
-                            }
+                        if let Some(k) = shared.storage_key(&url) {
+                            crate::storage::shared_storage().save_origin(&k, entries);
                         }
                     }
                     ToBrowser::Committed { .. } => {
@@ -856,6 +941,9 @@ fn is_data_call(shared: &Shared, text: &str) -> bool {
 }
 
 fn cookie_allowed(shared: &Shared, url: &str) -> bool {
+    if shared.frame().is_some_and(|f| f.origin.is_none()) {
+        return false;
+    }
     let lock = shared.lock.lock().ok().and_then(|l| l.clone());
     match (lock.as_deref().and_then(origin_of), origin_of(url)) {
         (Some(a), Some(b)) => a == b,
@@ -892,6 +980,22 @@ pub fn police(lock: Option<&str>, mut req: Request) -> Result<Request, String> {
         req.referrer = Some(lock.to_string());
     }
     req.origin = origin;
+    Ok(req)
+}
+
+/// [`police`] num processo de `<iframe>`: a origem é a que o navegador deu
+/// (talvez opaca) e o pedido leva o contexto de fora.
+fn police_frame(lock: Option<&str>, frame: &FrameLock, req: Request) -> Result<Request, String> {
+    let lock = lock.ok_or("nenhum documento neste processo")?;
+    if !req.url.starts_with("http:") && !req.url.starts_with("https:") {
+        return Err("esquema recusado para um quadro".into());
+    }
+    let mut req = police(Some(lock), req)?;
+    req.origin = Some(frame.origin.clone().unwrap_or_else(|| "null".into()));
+    if !lock.starts_with("http") {
+        req.referrer = None;
+    }
+    req.top_site = Some(frame.context.clone());
     Ok(req)
 }
 
@@ -1076,10 +1180,15 @@ fn open_ws(
         });
         return;
     }
+    let frame = shared.frame();
     let req = SocketRequest {
         url,
         protocols,
-        origin: origin_of(&lock),
+        origin: match &frame {
+            Some(f) => Some(f.origin.clone().unwrap_or_else(|| "null".into())),
+            None => origin_of(&lock),
+        },
+        top_site: frame.map(|f| f.context),
     };
     let s = shared.clone();
     let cb = Box::new(move |ev: SocketEvent| {
@@ -1174,8 +1283,12 @@ fn net_worker() {
             continue;
         }
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
-        let req = police(lock.as_deref(), convert::request_from_ipc(job.req))
-            .and_then(crate::policy::content_filter)
+        let req = convert::request_from_ipc(job.req);
+        let req = match shared.frame() {
+            Some(f) => police_frame(lock.as_deref(), &f, req),
+            None => police(lock.as_deref(), req),
+        }
+        .and_then(crate::policy::content_filter)
             .map(|mut r| {
                 // "Desativar cache" das ferramentas de desenvolvedor.
                 if shared.netlog.no_cache.load(Ordering::Relaxed) {
@@ -1383,6 +1496,8 @@ pub struct NavFetch {
     /// tipo que o navegador não mostra): `Some(nome sugerido)`. O download
     /// já segue no gerenciador, pela mesma conexão.
     pub attachment: Option<Option<String>>,
+    /// Cabeçalhos da resposta (nomes em minúsculas).
+    pub headers: Vec<(String, String)>,
 }
 
 /// Extrai `Some(Some(nome))` ou `Some(None)` quando `Content-Disposition` é `attachment`.
@@ -1419,14 +1534,42 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
         return fetch_document(loader, target).map(|r| NavFetch {
             resource: crate::view_source::page(&r),
             attachment: None,
+            headers: Vec::new(),
         });
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        let mut sink = NavSink::default();
+        return fetch_navigation(loader, &Request::get(url), true, true);
+    }
+    fetch_document(loader, url).map(|resource| NavFetch {
+        resource,
+        attachment: None,
+        headers: Vec::new(),
+    })
+}
+
+/// O pedido de uma navegação `http(s)`: o endereço de uma aba, um formulário
+/// enviado por `POST` ou o documento de um `<iframe>`. `workers`: um Service
+/// Worker do site pode responder.
+///
+/// `downloads`: um anexo pode virar download (`sandbox` sem
+/// `allow-downloads` não deixa).
+pub fn fetch_navigation(
+    loader: &AppLoader,
+    req: &Request,
+    workers: bool,
+    downloads: bool,
+) -> Result<NavFetch, String> {
+        let mut sink = NavSink {
+        no_downloads: !downloads,
+        ..NavSink::default()
+    };
         // Service Worker ativo para a URL responde primeiro (quebrado ou
         // lento, a navegação segue pela rede); a resposta passa pelo mesmo
         // sink, então anexos viram download nos dois caminhos.
-        let r = match crate::sw::intercept_navigation(url) {
+        let hit = (workers && req.method == "GET")
+            .then(|| crate::sw::intercept_navigation(&req.url))
+            .flatten();
+        let r = match hit {
             Some(res) => {
                 if sink.head(&res) {
                     sink.data(&res.body);
@@ -1434,7 +1577,7 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
                 Ok(())
             }
             None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                loader.request_streaming(&Request::get(url), &mut sink)
+                loader.request_streaming(req, &mut sink)
             }))
             .unwrap_or_else(|_| Err("falha interna da rede".into())),
         };
@@ -1449,6 +1592,7 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
                     body: Vec::new(),
                 },
                 attachment: Some(sink.name),
+                headers: Vec::new(),
             });
         }
         if let Some(dl) = sink.download.take() {
@@ -1463,12 +1607,13 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
                     body: Vec::new(),
                 },
                 attachment: Some(sink.name),
+                headers: Vec::new(),
             });
         }
         r?;
         let head = sink.head.ok_or("resposta sem cabeçalho")?;
         let content_type = head.header("content-type").unwrap_or_default();
-        return Ok(NavFetch {
+        Ok(NavFetch {
             resource: Resource {
                 url: head.url,
                 status: head.status,
@@ -1476,12 +1621,8 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
                 body: sink.body,
             },
             attachment: None,
-        });
-    }
-    fetch_document(loader, url).map(|resource| NavFetch {
-        resource,
-        attachment: None,
-    })
+            headers: head.headers,
+        })
 }
 
 /// Recebe a resposta de uma navegação: o documento vai para a memória
@@ -1495,6 +1636,7 @@ struct NavSink {
     name: Option<String>,
     /// O usuário desistiu no "salvar como": nada a mostrar nem baixar.
     canceled: bool,
+    no_downloads: bool,
 }
 
 impl BodySink for NavSink {
@@ -1508,6 +1650,11 @@ impl BodySink for NavSink {
         let renderable =
             crate::downloads::renderable_mime(&resp.header("content-type").unwrap_or_default());
         if ok && (attachment.is_some() || !renderable) {
+            if self.no_downloads {
+                self.canceled = true;
+                self.head = Some(head);
+                return false;
+            }
             let name = attachment.flatten();
             self.download = crate::downloads::begin_from_response(resp, name.as_deref(), None);
             self.canceled = self.download.is_none();

@@ -81,6 +81,10 @@ pub fn route_of(method: &str) -> Route {
 #[derive(Clone)]
 pub struct Client {
     pub origin: String,
+    /// Tem armazenamento (documentos de origem opaca não têm).
+    pub storage: bool,
+    /// Está dentro de um `<iframe>`.
+    pub framed: bool,
     pub url: String,
     pub send: Sender,
     /// Registro de Service Worker que controla o documento.
@@ -96,12 +100,26 @@ fn clients() -> &'static Mutex<HashMap<u64, Client>> {
 }
 
 /// Liga o documento `id` (host) à origem dele, depois do `Commit`.
-pub fn attach(id: u64, url: &str, send: Sender, controller: Option<u64>, worker: bool) {
-    let origin = rush_engine::origin_of(url).unwrap_or_else(|| "null".into());
+/// `frame`: a origem e a chave de armazenamento de um `<iframe>`
+/// ([`crate::host::FrameLock`]); num documento de aba as duas são a origem.
+pub fn attach(
+    id: u64,
+    url: &str,
+    send: Sender,
+    controller: Option<u64>,
+    worker: bool,
+    frame: Option<(String, Option<String>)>,
+) {
+    let framed = frame.is_some();
+    let (origin, key) = frame.unwrap_or_else(|| {
+        let o = rush_engine::origin_of(url).unwrap_or_else(|| "null".into());
+        (o.clone(), Some(o))
+    });
+    let storage = key.is_some();
     let s2 = send.clone();
     service().attach(
         id,
-        &origin,
+        key.as_deref().unwrap_or("null"),
         Arc::new(move |name: &str, data: PVal| {
             s2(&ToRenderer::PlatformEvent {
                 name: name.to_string(),
@@ -114,6 +132,8 @@ pub fn attach(id: u64, url: &str, send: Sender, controller: Option<u64>, worker:
             id,
             Client {
                 origin,
+                storage,
+                framed,
                 url: url.to_string(),
                 send,
                 controller,
@@ -173,7 +193,7 @@ pub fn clients_of(origin: &str) -> Vec<(u64, Client)> {
         .map(|c| {
             let mut v: Vec<(u64, Client)> = c
                 .iter()
-                .filter(|(_, cl)| !cl.worker && cl.origin == origin)
+                .filter(|(_, cl)| !cl.worker && !cl.framed && cl.origin == origin)
                 .map(|(id, cl)| (*id, cl.clone()))
                 .collect();
             v.sort_by_key(|(id, _)| *id);
@@ -201,7 +221,20 @@ pub fn call(
     args: PVal,
     reply: Box<dyn FnOnce(Result<PVal, String>) + Send>,
 ) -> bool {
+    let who = client(id);
     match route_of(method) {
+        Route::Storage if who.as_ref().is_some_and(|c| !c.storage) => {
+            reply(Err(
+                "SecurityError: um documento de origem opaca não tem armazenamento".into(),
+            ));
+            true
+        }
+        Route::ServiceWorker if who.as_ref().is_some_and(|c| c.framed) => {
+            reply(Err(
+                "SecurityError: Service Workers não estão disponíveis num quadro".into(),
+            ));
+            true
+        }
         Route::Storage => {
             service().call(id, method, args, reply);
             true

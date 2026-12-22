@@ -7,6 +7,7 @@ mod convert;
 mod crashes;
 mod default_browser;
 mod downloads;
+mod frames;
 #[cfg(test)]
 mod eme_e2e;
 mod headless;

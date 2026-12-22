@@ -171,6 +171,7 @@ pub fn run_for_shot(
         }),
         None,
         false,
+        None,
     );
     web.set_image_decoder(Arc::new(rush_image::Decoder));
     run_init_hook(&mut web, page);
