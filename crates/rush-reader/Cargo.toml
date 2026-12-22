@@ -1,0 +1,15 @@
+[package]
+name = "rush-reader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Modo leitura: acha o artigo de uma página e o devolve limpo"
+
+[dependencies]
+rush-dom.workspace = true
+
+[dev-dependencies]
+rush-html.workspace = true

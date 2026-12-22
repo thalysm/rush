@@ -62,6 +62,12 @@ impl Last {
             .with("visits", hex(&self.visits))
     }
 
+    /// Só as visitas que ainda estão no histórico.
+    fn keep_visits(mut self, there: &HashSet<u64>) -> Option<Last> {
+        self.visits.retain(|v| there.contains(v));
+        (!(self.bookmarks.is_empty() && self.visits.is_empty())).then_some(self)
+    }
+
     fn from_json(j: &Json) -> Option<Last> {
         let list = |k: &str| -> Vec<u64> {
             let b = j.get_str(k).unwrap_or("").as_bytes();
@@ -106,6 +112,16 @@ fn set_last(l: Option<Last>) {
         }
     }
     *last().lock().unwrap_or_else(|e| e.into_inner()) = l;
+}
+
+/// O histórico foi apagado (todo ou em parte): as marcas das visitas que
+/// saíram vão junto. O resto da importação ainda pode ser desfeito.
+pub fn history_cleared() {
+    let l = last().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(l) = l.filter(|l| !l.visits.is_empty()) {
+        let there = history::lock().marks();
+        set_last(l.keep_visits(&there));
+    }
 }
 
 pub fn handle_call(text: &str) -> Option<String> {

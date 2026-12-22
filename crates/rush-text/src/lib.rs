@@ -1310,8 +1310,38 @@ impl Registry {
     }
 }
 
+/// Arquivo da face instalada mais próxima de uma família conhecida (e a
+/// posição dela, numa coleção). Não depende de um [`Fonts`]: serve a outras
+/// threads, como a do leitor de PDF.
+pub fn system_face_file(family: &str, bold: bool, italic: bool) -> Option<(Vec<u8>, u32)> {
+    let math = family.eq_ignore_ascii_case("Cambria Math");
+    let name = if math { "Cambria" } else { family };
+    let fam = system::FAMILIES
+        .iter()
+        .find(|f| f.names.iter().any(|n| n.eq_ignore_ascii_case(name)))?;
+    let dirs = system::font_dirs();
+    let mut faces: Vec<_> = fam.faces.iter().collect();
+    let weight = if bold { 700 } else { 400 };
+    faces.sort_by_key(|k| {
+        let mut d = FaceDescriptor::new(family::SYSTEM_UI);
+        d.weight = (k.weight, k.weight);
+        d.italic = k.italic;
+        d.rank(weight, italic && !math)
+    });
+    faces
+        .iter()
+        .flat_map(|k| k.files)
+        .flat_map(|f| dirs.iter().map(move |d| d.join(f)))
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|d| {
+            // A Cambria Math é a 2ª face do arquivo da Cambria regular.
+            let math = math && matches!(rush_font::sniff(&d), rush_font::Format::Collection);
+            (d, math as u32)
+        })
+}
+
 impl Fonts {
-    /// Prepara o registro e lê a fonte padrão (as demais sob demanda).
     /// Troca a família real de uma genérica (`family::SERIF`,
     /// `SANS_SERIF`, `MONOSPACE`), como nas configurações de fontes do
     /// navegador. `None` (ou um nome que não é de uma família conhecida e
@@ -1346,6 +1376,7 @@ impl Fonts {
         out
     }
 
+    /// Prepara o registro e lê a fonte padrão (as demais sob demanda).
     pub fn system() -> Result<Self, NoFontError> {
         let reg = Registry {
             dirs: system::font_dirs(),

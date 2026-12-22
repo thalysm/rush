@@ -34,6 +34,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window};
 
 mod autoscroll;
+mod badges;
 mod device;
 mod devtools;
 mod dropin;
@@ -41,6 +42,7 @@ mod fill;
 mod finder;
 mod ime;
 mod panels;
+mod reading;
 mod rescue;
 mod script;
 mod shot;
@@ -211,6 +213,8 @@ pub struct TabContent {
     videos: Vec<ShownVideo>,
     /// Ferramentas de desenvolvedor abertas nesta aba.
     devtools: Option<Box<devtools::Pane>>,
+    /// A página é um artigo: o ícone do modo leitura aparece.
+    article: bool,
 }
 
 impl TabContent {
@@ -231,6 +235,7 @@ impl TabContent {
             child_no: 0,
             videos: Vec::new(),
             devtools: None,
+            article: false,
         }
     }
 }
@@ -313,6 +318,8 @@ enum Hit {
     Reload,
     Compact,
     Bookmark,
+    /// Ícone da página no campo de endereço (ver `badges`).
+    Badge(badges::Badge),
     Url,
     Tab(usize),
     TabClose(usize),
@@ -818,6 +825,7 @@ impl App {
         if self.is_active(id) {
             self.close_shot();
         }
+        let url = if push { self.clean_url(id, url) } else { url };
         let missing = self
             .tabs
             .get_mut(id)
@@ -843,6 +851,7 @@ impl App {
         c.discarded = false;
         c.last_active = clock;
         c.favicon = None;
+        c.article = false;
         match fresh {
             Some(Ok(h)) => {
                 devtools::greet(&h, c.devtools.as_deref());
@@ -1510,6 +1519,7 @@ impl App {
                 rush_sys::clipboard_set(&text);
             }
             ToBrowser::Devtools(text) => self.devtools_from_agent(id, &text),
+            ToBrowser::Reader(text) => self.on_reader(id, &text),
             ToBrowser::FindResult { current, total } => {
                 if active {
                     self.find_current = current;
@@ -1528,15 +1538,18 @@ impl App {
                     let zoom = self.active_zoom();
                     let (lw, lh) = self.logical_size();
                     let sx = (g.card.x + x * zoom).clamp(8.0, (lw - 230.0).max(8.0));
-                    let rows = if link.is_some() { 7.0 } else { 5.0 };
-                    let sy = (g.card.y + y * zoom).clamp(8.0, (lh - rows * 30.0 - 20.0).max(8.0));
                     self.ctx_menu = Some(ContextMenuState {
                         x: sx,
-                        y: sy,
+                        y: g.card.y + y * zoom,
                         page: (x, y),
                         link,
                         hover: None,
                     });
+                    // Perto do fim da janela, sobe até caber.
+                    let h = self.context_menu_rect().map_or(0.0, |r| r.h);
+                    if let Some(m) = self.ctx_menu.as_mut() {
+                        m.y = m.y.clamp(8.0, (lh - h - 8.0).max(8.0));
+                    }
                     self.redraw();
                 }
             }
@@ -1551,6 +1564,7 @@ impl App {
                     self.redraw();
                 }
             }
+            ToBrowser::SavePdf { filename, data } => self.save_open_pdf(id, &filename, data),
             ToBrowser::Download { url, filename } => {
                 self.start_download_from_page(id, url, filename);
             }
@@ -1951,6 +1965,9 @@ impl App {
                 {
                     return Hit::Bookmark;
                 }
+                if let Some(b) = self.badge_at(&g, x, y) {
+                    return Hit::Badge(b);
+                }
                 if let Some(h) = self.side_hit(&g, x, y) {
                     return Hit::Extra(h);
                 }
@@ -2282,6 +2299,7 @@ impl App {
                 }
             }
             Hit::Bookmark => self.toggle_bookmark(),
+            Hit::Badge(b) => self.on_badge(b),
             Hit::CrashReload => self.reload(),
             Hit::Compact => {
                 self.compact = !self.compact;
@@ -2977,7 +2995,8 @@ impl App {
                 );
             }
         } else if let Some(t) = tab {
-            let site = self.host_name(t.url());
+            let page = crate::reader::original(t.url());
+            let site = self.host_name(page.as_deref().unwrap_or(t.url()));
             let shown = if t.url() == HOME {
                 "Pesquise ou digite um endereço".to_string()
             } else {
@@ -3004,7 +3023,8 @@ impl App {
                 x += 18.0;
             }
             let show_star = m.show_bookmark && !t.url().starts_with("about:");
-            let star_w = if show_star { 26.0 } else { 0.0 };
+            let star_w = if show_star { 26.0 } else { 0.0 }
+                + self.badges(g).iter().map(|(_, r)| r.w).sum::<f32>();
             let zoom = self.active_zoom();
             let zoom_badge =
                 ((zoom - 1.0).abs() > 0.01).then(|| format!("{}%", (zoom * 100.0).round() as u32));
@@ -3027,6 +3047,7 @@ impl App {
             if show_star {
                 self.paint_bookmark_star(p, g, now);
             }
+            self.paint_badges(p, g, now);
             if loading {
                 let phase = (icons::clock(now) * 0.85).fract();
                 ui::draw_loading_bar(p, url, phase, th.accent);
@@ -3530,6 +3551,13 @@ impl App {
                 enabled: true,
                 action: ContextAction::CopyLink(link.clone()),
             });
+            if let Some(clean) = rush_net::tracking::strip(link) {
+                items.push(ContextItem {
+                    label: "Copiar link sem rastreamento",
+                    enabled: true,
+                    action: ContextAction::CopyLink(clean),
+                });
+            }
         }
         items.push(ContextItem {
             label: "Voltar",
@@ -3913,6 +3941,7 @@ mod tests {
             t.scroll_y = 240.0;
             t.title = "Página B".into();
             t.content = Some(TabContent {
+                article: false,
                 host: None,
                 shown: false,
                 page_h: 1200.0,

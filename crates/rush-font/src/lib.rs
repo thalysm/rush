@@ -38,7 +38,7 @@ pub use brotli::decompress as brotli_decompress;
 pub use color::ColorFont;
 pub use face::{FaceDescriptor, UnicodeRanges};
 pub use gsub::{script_of, Glyph, Gsub, Tag};
-pub use inflate::zlib_decompress;
+pub use inflate::{inflate, zlib_decompress};
 pub use kern::Kerning;
 pub use sfnt::{face_count, Sfnt};
 pub use subset::{glyph_count, glyph_count_face, subset, subset_embed, subset_face, CharMap};

@@ -440,6 +440,8 @@ fn class_has(cls: &ClassNode, c: u32) -> bool {
         ClassNode::Ranges(r) => r.iter().any(|&(a, b)| a <= c && c <= b),
         ClassNode::Gc(m) => m & (1 << unicode::general_category(c)) != 0,
         ClassNode::Script(s) => unicode::in_script(c, *s),
+        ClassNode::ScriptExt(s) => unicode::in_script_ext(c, *s),
+        ClassNode::Table(t) => unicode::in_ranges(c, t),
         ClassNode::Bin(p) => unicode::has_binary(c, *p),
         ClassNode::Union(v) => v.iter().any(|x| class_has(x, c)),
         ClassNode::Not(x) => !class_has(x, c),

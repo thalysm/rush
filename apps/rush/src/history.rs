@@ -210,6 +210,11 @@ impl History {
         marks
     }
 
+    /// As marcas de todas as visitas guardadas.
+    pub fn marks(&self) -> std::collections::HashSet<u64> {
+        self.visits.iter().map(mark).collect()
+    }
+
     /// Tira as visitas com estas marcas.
     pub fn unmerge(&mut self, marks: &std::collections::HashSet<u64>) -> usize {
         let before = self.visits.len();

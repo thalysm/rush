@@ -43,7 +43,7 @@
 <body>
 <div class="wrap">
   <div class="left">
-    <div class="steps" id="dots"><b class="on"></b><b></b><b></b><b></b><b></b></div>
+    <div class="steps" id="dots"><b class="on"></b><b></b><b></b><b></b><b></b><b></b></div>
     <div class="hello">
       <div class="mark big"><!--LOGO-GRANDE--></div>
       <h1>Boas-vindas ao Rush</h1>
@@ -72,6 +72,12 @@
     </div>
 
     <div class="step" id="s3">
+      <h2>Anúncios e rastreadores</h2>
+      <p>O Rush pode bloquear antes de baixar. As listas de filtros são mantidas pela comunidade (EasyList, uBlock Origin) e vêm do endereço oficial de cada uma quando você liga.</p>
+      <div class="cards" id="adblock"></div>
+    </div>
+
+    <div class="step" id="s4">
       <h2>Últimos detalhes</h2>
       <p>Onde fica a barra de abas e o que abrir quando o Rush começar.</p>
       <div class="opts">
@@ -81,7 +87,7 @@
       </div>
     </div>
 
-    <div class="step" id="s4">
+    <div class="step" id="s5">
       <h2>Trazer do navegador de antes</h2>
       <p>Favoritos e histórico, se você quiser. Também dá para fazer depois, em Configurações.</p>
       <div class="imp" id="import"></div>
@@ -104,7 +110,7 @@
   'use strict';
   var R = window.rushSettings;
   var S, T, M, step = 0, built = false;
-  var LAST = 4;
+  var LAST = 5;
 
   function h(tag, cls, text) {
     var el = document.createElement(tag);
@@ -126,7 +132,7 @@
     return c;
   }
 
-  var themeCards = [], presetCards = [], engineCards = [], accentDots = [];
+  var themeCards = [], presetCards = [], engineCards = [], blockCards = [], accentDots = [];
   var toggles = {};
 
   function toggle(id, key, on, off) {
@@ -201,6 +207,19 @@
       c.addEventListener('click', function () { R.set('search.engine', e.key); });
       engineCards.push(c);
       en.appendChild(c);
+    });
+    var bl = document.getElementById('adblock');
+    [['off', 'Desligado', 'As páginas carregam tudo, como o site mandou.'],
+     ['standard', 'Padrão', 'Bloqueia anúncios e rastreadores. Recomendado.'],
+     ['strict', 'Rigoroso', 'Também avisos de cookies, botões sociais e cookies de terceiros. Pode quebrar alguns sites.']
+    ].forEach(function (o) {
+      var c = h('div', 'card');
+      c.appendChild(h('b', null, o[1]));
+      c.appendChild(h('span', null, o[2]));
+      c.key = o[0];
+      c.addEventListener('click', function () { R.set('privacy.adblock', o[0]); });
+      blockCards.push(c);
+      bl.appendChild(c);
     });
     var side = document.getElementById('side');
     var seg = h('div', 'seg');
@@ -284,6 +303,7 @@
     st.setProperty('--text', T.text); st.setProperty('--dim', T.dim);
     st.setProperty('--hover', T.hover); st.setProperty('--active', T.active);
     st.setProperty('--accent', T.accent); st.setProperty('--on-accent', T.onAccent);
+    st.setProperty('--danger', T.danger);
     st.setProperty('--field', T.field); st.setProperty('--outline', T.outline);
     st.setProperty('--card', T.dark ? 'rgba(255,255,255,0.035)' : 'rgba(255,255,255,0.6)');
     st.setProperty('--card-line', T.dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)');
@@ -294,6 +314,7 @@
       c.className = 'card' + (S.appearance.background === 'preset' && c.key === S.appearance.background_preset ? ' on' : '');
     });
     engineCards.forEach(function (c) { c.className = 'card' + (c.key === S.search.engine ? ' on' : ''); });
+    blockCards.forEach(function (c) { c.className = 'card' + (c.key === S.privacy.adblock ? ' on' : ''); });
     accentDots.forEach(function (d) { d.className = 'swatch' + (d.color === S.appearance.accent ? ' on' : ''); });
     for (var k in toggles) toggles[k]();
     mock();

@@ -51,7 +51,8 @@ const H2_IDLE_MAX: Duration = Duration::from_secs(120);
 /// Tentativas de um pedido (a primeira e até duas repetições).
 const ATTEMPTS: usize = 3;
 
-/// Tamanho máximo de um corpo (protege a memória contra respostas gigantes).
+/// Maior corpo juntado na memória (respostas gigantes). Quem recebe em
+/// pedaços ([`crate::BodySink`]) decide o próprio teto: um download não tem.
 pub const MAX_BODY: u64 = 32 * 1024 * 1024;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -265,11 +266,6 @@ impl Body {
                 }
                 Ok(n) => {
                     self.bytes += n as u64;
-                    if self.bytes > MAX_BODY {
-                        self.inner = None;
-                        self.permit = None;
-                        return Err(format!("corpo maior que {} MB", MAX_BODY >> 20));
-                    }
                     return Ok(n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -290,6 +286,11 @@ impl Body {
             let n = self.read_chunk(&mut buf)?;
             if n == 0 {
                 return Ok(out);
+            }
+            if self.bytes > MAX_BODY {
+                self.inner = None;
+                self.permit = None;
+                return Err(format!("corpo maior que {} MB", MAX_BODY >> 20));
             }
             out.extend_from_slice(&buf[..n]);
         }
@@ -538,6 +539,11 @@ impl Transport {
             h2c: false,
             log,
         }
+    }
+
+    /// Troca o servidor de DNS sobre HTTPS (`None`: o DNS do sistema).
+    pub fn set_doh(&self, conf: Option<crate::Doh>) {
+        self.dns.set_doh(conf, &self.proxy, self.log);
     }
 
     /// Envia um salto, repetindo numa conexão nova o que falhou sem
@@ -947,6 +953,19 @@ mod tests {
         let mut out = Vec::new();
         r.read_to_end(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn only_bodies_kept_in_memory_have_a_limit() {
+        let body = || Body {
+            inner: Some(Box::new(io::repeat(7).take(MAX_BODY + 10))),
+            permit: None,
+            bytes: 0,
+        };
+        assert!(body().read_all().is_err());
+        let (mut b, mut buf) = (body(), vec![0u8; 1 << 20]);
+        while b.read_chunk(&mut buf).unwrap() > 0 {}
+        assert_eq!(b.bytes, MAX_BODY + 10);
     }
 
     #[test]

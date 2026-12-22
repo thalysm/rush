@@ -24,6 +24,8 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
+pub mod legacy_crypto;
+
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]

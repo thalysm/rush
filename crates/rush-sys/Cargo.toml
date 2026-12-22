@@ -16,6 +16,7 @@ publish.workspace = true
 # Impressão: impressoras do spooler e documento GDI (`print.rs`).
 # Confirmar a pessoa pela credencial do Windows (`win/verify.rs`).
 windows-sys = { workspace = true, features = [
+    "Win32_Globalization",
     "Win32_Graphics_Printing",
     "Win32_Security_Credentials",
     "Win32_Storage_Xps",

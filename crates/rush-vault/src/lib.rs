@@ -3,7 +3,7 @@
 //! O arquivo é um só e vai cifrado inteiro (nem os sites aparecem): uma
 //! chave aleatória de 256 bits embrulhada pela DPAPI do usuário do Windows e
 //! o conteúdo em AES-256-GCM, tudo pelo sistema (`rush_sys::secret`). O que
-//! isso protege, e o que não protege, está no ADR 0016.
+//! isso protege, e o que não protege, está no ADR 0017.
 //!
 //! - [`Vault`]: abre, consulta e muda; cada mudança grava antes de valer.
 //! - [`origin_of`]: a origem (esquema, host e porta) que amarra uma senha a

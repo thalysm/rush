@@ -1,9 +1,10 @@
 //! Propriedades Unicode (categoria geral, scripts, propriedades binárias
 //! comuns) e normalização (NFC/NFD/NFKC/NFKD), sobre tabelas compactas
-//! geradas por `tools/gen_unicode.py`. Maiúsculas/minúsculas e as
+//! geradas por `tools/gen_unicode.py` e `tools/gen_scripts.js`. Maiúsculas/minúsculas e as
 //! propriedades que a biblioteca padrão do Rust já tem (`Alphabetic`,
 //! `White_Space`...) vêm dela.
 
+mod scripts;
 #[rustfmt::skip]
 mod tables;
 
@@ -83,54 +84,59 @@ pub(crate) fn category_mask(name: &str) -> Option<u32> {
     None
 }
 
+/// Posição do script de nome longo ou curto (`Greek`, `Grek`).
 pub(crate) fn script_index(name: &str) -> Option<u8> {
-    let alias: &[(&str, &str)] = &[
-        ("Latn", "Latin"),
-        ("Grek", "Greek"),
-        ("Cyrl", "Cyrillic"),
-        ("Armn", "Armenian"),
-        ("Hebr", "Hebrew"),
-        ("Arab", "Arabic"),
-        ("Deva", "Devanagari"),
-        ("Beng", "Bengali"),
-        ("Taml", "Tamil"),
-        ("Thai", "Thai"),
-        ("Geor", "Georgian"),
-        ("Hang", "Hangul"),
-        ("Hira", "Hiragana"),
-        ("Kana", "Katakana"),
-        ("Hani", "Han"),
-        ("Ethi", "Ethiopic"),
-        ("Khmr", "Khmer"),
-        ("Laoo", "Lao"),
-        ("Mymr", "Myanmar"),
-        ("Sinh", "Sinhala"),
-        ("Tibt", "Tibetan"),
-        ("Gujr", "Gujarati"),
-        ("Guru", "Gurmukhi"),
-        ("Knda", "Kannada"),
-        ("Mlym", "Malayalam"),
-        ("Telu", "Telugu"),
-    ];
-    let name = alias
+    // Nome antigo do copta e do herdado (PropertyValueAliases.txt).
+    let name = match name {
+        "Qaac" => "Copt",
+        "Qaai" => "Zinh",
+        n => n,
+    };
+    scripts::NAMES
         .iter()
-        .find(|(a, _)| *a == name)
-        .map_or(name, |(_, n)| n);
-    SCRIPT_NAMES
-        .iter()
-        .position(|s| *s == name)
+        .position(|(long, short)| *long == name || *short == name)
         .map(|i| i as u8)
 }
 
 pub(crate) fn in_script(cp: u32, script: u8) -> bool {
-    let i = SCRIPT_RANGES.partition_point(|r| r.0 <= cp);
+    let i = scripts::RANGES.partition_point(|r| r.0 <= cp);
     i > 0 && {
-        let (a, b, s) = SCRIPT_RANGES[i - 1];
-        a <= cp && cp <= b && s == script
+        let (_, b, s) = scripts::RANGES[i - 1];
+        cp <= b && s == script
     }
 }
 
-/// Propriedades binárias suportadas.
+/// `Script_Extensions`: também os caracteres que vários scripts usam.
+pub(crate) fn in_script_ext(cp: u32, script: u8) -> bool {
+    if in_script(cp, script) {
+        return !in_ranges(cp, &scripts::LOST);
+    }
+    let i = scripts::EXTRA.partition_point(|r| (r.0, r.1) <= (script, cp));
+    i > 0 && {
+        let (s, _, b) = scripts::EXTRA[i - 1];
+        s == script && cp <= b
+    }
+}
+
+/// Faixas de uma propriedade binária das tabelas (`Emoji`, `ID_Start`...).
+pub(crate) fn binary_table(name: &str) -> Option<&'static [(u32, u32)]> {
+    scripts::BINARY
+        .iter()
+        .find(|(long, short, _)| *long == name || *short == name)
+        .map(|t| t.2)
+}
+
+/// Pode começar um nome (`ID_Start`)?
+pub(crate) fn id_start(cp: u32) -> bool {
+    binary_table("ID_Start").is_some_and(|t| in_ranges(cp, t))
+}
+
+/// Pode continuar um nome (`ID_Continue`)?
+pub(crate) fn id_continue(cp: u32) -> bool {
+    binary_table("ID_Continue").is_some_and(|t| in_ranges(cp, t))
+}
+
+/// Propriedades binárias que não precisam de tabela própria.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BinProp {
     Any,
@@ -140,16 +146,6 @@ pub(crate) enum BinProp {
     Lowercase,
     Uppercase,
     WhiteSpace,
-    Emoji,
-    EmojiPresentation,
-    ExtendedPictographic,
-    Diacritic,
-    AsciiHexDigit,
-    HexDigit,
-    IdStart,
-    IdContinue,
-    Math,
-    RegionalIndicator,
 }
 
 pub(crate) fn binary_prop(name: &str) -> Option<BinProp> {
@@ -161,262 +157,14 @@ pub(crate) fn binary_prop(name: &str) -> Option<BinProp> {
         "Lowercase" | "Lower" => BinProp::Lowercase,
         "Uppercase" | "Upper" => BinProp::Uppercase,
         "White_Space" | "space" => BinProp::WhiteSpace,
-        "Emoji" => BinProp::Emoji,
-        "Emoji_Presentation" | "EPres" => BinProp::EmojiPresentation,
-        "Extended_Pictographic" | "ExtPict" => BinProp::ExtendedPictographic,
-        "Diacritic" | "Dia" => BinProp::Diacritic,
-        "ASCII_Hex_Digit" | "AHex" => BinProp::AsciiHexDigit,
-        "Hex_Digit" | "Hex" => BinProp::HexDigit,
-        "ID_Start" | "IDS" => BinProp::IdStart,
-        "ID_Continue" | "IDC" => BinProp::IdContinue,
-        "Math" => BinProp::Math,
-        "Regional_Indicator" | "RI" => BinProp::RegionalIndicator,
         _ => return None,
     })
 }
 
-fn in_ranges(cp: u32, r: &[(u32, u32)]) -> bool {
+pub(crate) fn in_ranges(cp: u32, r: &[(u32, u32)]) -> bool {
     let i = r.partition_point(|x| x.0 <= cp);
     i > 0 && cp <= r[i - 1].1
 }
-
-/// Faixas de emoji (aproximação de emoji-data.txt, Unicode 13).
-const EMOJI_EXTRA: &[(u32, u32)] = &[
-    (0x23, 0x23),
-    (0x2A, 0x2A),
-    (0x30, 0x39),
-    (0xA9, 0xA9),
-    (0xAE, 0xAE),
-];
-
-const PICTO: &[(u32, u32)] = &[
-    (0xA9, 0xA9),
-    (0xAE, 0xAE),
-    (0x203C, 0x203C),
-    (0x2049, 0x2049),
-    (0x2122, 0x2122),
-    (0x2139, 0x2139),
-    (0x2194, 0x2199),
-    (0x21A9, 0x21AA),
-    (0x231A, 0x231B),
-    (0x2328, 0x2328),
-    (0x2388, 0x2388),
-    (0x23CF, 0x23CF),
-    (0x23E9, 0x23F3),
-    (0x23F8, 0x23FA),
-    (0x24C2, 0x24C2),
-    (0x25AA, 0x25AB),
-    (0x25B6, 0x25B6),
-    (0x25C0, 0x25C0),
-    (0x25FB, 0x25FE),
-    (0x2600, 0x2605),
-    (0x2607, 0x2612),
-    (0x2614, 0x2685),
-    (0x2690, 0x2705),
-    (0x2708, 0x2712),
-    (0x2714, 0x2714),
-    (0x2716, 0x2716),
-    (0x271D, 0x271D),
-    (0x2721, 0x2721),
-    (0x2728, 0x2728),
-    (0x2733, 0x2734),
-    (0x2744, 0x2744),
-    (0x2747, 0x2747),
-    (0x274C, 0x274C),
-    (0x274E, 0x274E),
-    (0x2753, 0x2755),
-    (0x2757, 0x2757),
-    (0x2763, 0x2767),
-    (0x2795, 0x2797),
-    (0x27A1, 0x27A1),
-    (0x27B0, 0x27B0),
-    (0x27BF, 0x27BF),
-    (0x2934, 0x2935),
-    (0x2B05, 0x2B07),
-    (0x2B1B, 0x2B1C),
-    (0x2B50, 0x2B50),
-    (0x2B55, 0x2B55),
-    (0x3030, 0x3030),
-    (0x303D, 0x303D),
-    (0x3297, 0x3297),
-    (0x3299, 0x3299),
-    (0x1F000, 0x1F0FF),
-    (0x1F10D, 0x1F10F),
-    (0x1F12F, 0x1F12F),
-    (0x1F16C, 0x1F171),
-    (0x1F17E, 0x1F17F),
-    (0x1F18E, 0x1F18E),
-    (0x1F191, 0x1F19A),
-    (0x1F1AD, 0x1F1E5),
-    (0x1F201, 0x1F20F),
-    (0x1F21A, 0x1F21A),
-    (0x1F22F, 0x1F22F),
-    (0x1F232, 0x1F23A),
-    (0x1F23C, 0x1F23F),
-    (0x1F249, 0x1F3FA),
-    (0x1F400, 0x1F53D),
-    (0x1F546, 0x1F64F),
-    (0x1F680, 0x1F6FF),
-    (0x1F774, 0x1F77F),
-    (0x1F7D5, 0x1F7FF),
-    (0x1F80C, 0x1F80F),
-    (0x1F848, 0x1F84F),
-    (0x1F85A, 0x1F85F),
-    (0x1F888, 0x1F88F),
-    (0x1F8AE, 0x1F8FF),
-    (0x1F90C, 0x1F93A),
-    (0x1F93C, 0x1F945),
-    (0x1F947, 0x1FAFF),
-    (0x1FC00, 0x1FFFD),
-];
-
-/// Emoji com apresentação de emoji por padrão (subconjunto comum).
-const EMOJI_PRES: &[(u32, u32)] = &[
-    (0x231A, 0x231B),
-    (0x23E9, 0x23EC),
-    (0x23F0, 0x23F0),
-    (0x23F3, 0x23F3),
-    (0x25FD, 0x25FE),
-    (0x2614, 0x2615),
-    (0x2648, 0x2653),
-    (0x267F, 0x267F),
-    (0x2693, 0x2693),
-    (0x26A1, 0x26A1),
-    (0x26AA, 0x26AB),
-    (0x26BD, 0x26BE),
-    (0x26C4, 0x26C5),
-    (0x26CE, 0x26CE),
-    (0x26D4, 0x26D4),
-    (0x26EA, 0x26EA),
-    (0x26F2, 0x26F3),
-    (0x26F5, 0x26F5),
-    (0x26FA, 0x26FA),
-    (0x26FD, 0x26FD),
-    (0x2705, 0x2705),
-    (0x270A, 0x270B),
-    (0x2728, 0x2728),
-    (0x274C, 0x274C),
-    (0x274E, 0x274E),
-    (0x2753, 0x2755),
-    (0x2757, 0x2757),
-    (0x2795, 0x2797),
-    (0x27B0, 0x27B0),
-    (0x27BF, 0x27BF),
-    (0x2B1B, 0x2B1C),
-    (0x2B50, 0x2B50),
-    (0x2B55, 0x2B55),
-    (0x1F004, 0x1F004),
-    (0x1F0CF, 0x1F0CF),
-    (0x1F18E, 0x1F18E),
-    (0x1F191, 0x1F19A),
-    (0x1F1E6, 0x1F1FF),
-    (0x1F201, 0x1F201),
-    (0x1F21A, 0x1F21A),
-    (0x1F22F, 0x1F22F),
-    (0x1F232, 0x1F236),
-    (0x1F238, 0x1F23A),
-    (0x1F250, 0x1F251),
-    (0x1F300, 0x1F320),
-    (0x1F32D, 0x1F335),
-    (0x1F337, 0x1F37C),
-    (0x1F37E, 0x1F393),
-    (0x1F3A0, 0x1F3CA),
-    (0x1F3CF, 0x1F3D3),
-    (0x1F3E0, 0x1F3F0),
-    (0x1F3F4, 0x1F3F4),
-    (0x1F3F8, 0x1F43E),
-    (0x1F440, 0x1F440),
-    (0x1F442, 0x1F4FC),
-    (0x1F4FF, 0x1F53D),
-    (0x1F54B, 0x1F54E),
-    (0x1F550, 0x1F567),
-    (0x1F57A, 0x1F57A),
-    (0x1F595, 0x1F596),
-    (0x1F5A4, 0x1F5A4),
-    (0x1F5FB, 0x1F64F),
-    (0x1F680, 0x1F6C5),
-    (0x1F6CC, 0x1F6CC),
-    (0x1F6D0, 0x1F6D2),
-    (0x1F6D5, 0x1F6D7),
-    (0x1F6EB, 0x1F6EC),
-    (0x1F6F4, 0x1F6FC),
-    (0x1F7E0, 0x1F7EB),
-    (0x1F90C, 0x1F93A),
-    (0x1F93C, 0x1F945),
-    (0x1F947, 0x1F978),
-    (0x1F97A, 0x1F9CB),
-    (0x1F9CD, 0x1F9FF),
-    (0x1FA70, 0x1FA74),
-    (0x1FA78, 0x1FA7A),
-    (0x1FA80, 0x1FA86),
-    (0x1FA90, 0x1FAA8),
-    (0x1FAB0, 0x1FAB6),
-    (0x1FAC0, 0x1FAC2),
-    (0x1FAD0, 0x1FAD6),
-];
-
-/// Diacríticos (aproximação de PropList.txt: sinais combinantes e
-/// modificadores usados como acento).
-const DIACRITIC: &[(u32, u32)] = &[
-    (0x5E, 0x5E),
-    (0x60, 0x60),
-    (0xA8, 0xA8),
-    (0xAF, 0xAF),
-    (0xB4, 0xB4),
-    (0xB7, 0xB8),
-    (0x2B0, 0x34E),
-    (0x350, 0x357),
-    (0x35D, 0x362),
-    (0x374, 0x375),
-    (0x37A, 0x37A),
-    (0x384, 0x385),
-    (0x483, 0x487),
-    (0x559, 0x559),
-    (0x591, 0x5A1),
-    (0x5A3, 0x5BD),
-    (0x5BF, 0x5BF),
-    (0x5C1, 0x5C2),
-    (0x5C4, 0x5C4),
-    (0x64B, 0x652),
-    (0x657, 0x658),
-    (0x6DF, 0x6E0),
-    (0x6E5, 0x6E6),
-    (0x6EA, 0x6EC),
-    (0x93C, 0x93C),
-    (0x94D, 0x94D),
-    (0x951, 0x954),
-    (0x971, 0x971),
-    (0xE47, 0xE4C),
-    (0xE4E, 0xE4E),
-    (0x1AB0, 0x1ABD),
-    (0x1DC4, 0x1DCF),
-    (0x1DF5, 0x1DF9),
-    (0x1DFD, 0x1DFF),
-    (0x1FBD, 0x1FBD),
-    (0x1FBF, 0x1FC1),
-    (0x1FCD, 0x1FCF),
-    (0x1FDD, 0x1FDF),
-    (0x1FED, 0x1FEF),
-    (0x1FFD, 0x1FFE),
-    (0x2CEF, 0x2CF1),
-    (0x302A, 0x302F),
-    (0x3099, 0x309C),
-    (0x30FC, 0x30FC),
-    (0xA66F, 0xA66F),
-    (0xA67C, 0xA67D),
-    (0xA67F, 0xA67F),
-    (0xA69C, 0xA69D),
-    (0xA6F0, 0xA6F1),
-    (0xA717, 0xA721),
-    (0xA788, 0xA78A),
-    (0xA7F8, 0xA7F9),
-    (0xFE20, 0xFE2F),
-    (0xFF3E, 0xFF3E),
-    (0xFF40, 0xFF40),
-    (0xFF70, 0xFF70),
-    (0xFF9E, 0xFF9F),
-    (0xFFE3, 0xFFE3),
-];
 
 pub(crate) fn has_binary(cp: u32, p: BinProp) -> bool {
     let ch = char::from_u32(cp);
@@ -428,34 +176,6 @@ pub(crate) fn has_binary(cp: u32, p: BinProp) -> bool {
         BinProp::Lowercase => ch.is_some_and(|c| c.is_lowercase()),
         BinProp::Uppercase => ch.is_some_and(|c| c.is_uppercase()),
         BinProp::WhiteSpace => ch.is_some_and(|c| c.is_whitespace()),
-        BinProp::Emoji => {
-            in_ranges(cp, EMOJI_EXTRA)
-                || (in_ranges(cp, PICTO) && general_category(cp) != 29)
-                || (0x1F1E6..=0x1F1FF).contains(&cp)
-                || (0x1F3FB..=0x1F3FF).contains(&cp)
-        }
-        BinProp::EmojiPresentation => in_ranges(cp, EMOJI_PRES),
-        BinProp::ExtendedPictographic => in_ranges(cp, PICTO),
-        BinProp::Diacritic => in_ranges(cp, DIACRITIC),
-        BinProp::AsciiHexDigit => ch.is_some_and(|c| c.is_ascii_hexdigit()),
-        BinProp::HexDigit => {
-            ch.is_some_and(|c| c.is_ascii_hexdigit())
-                || (0xFF10..=0xFF19).contains(&cp)
-                || (0xFF21..=0xFF26).contains(&cp)
-                || (0xFF41..=0xFF46).contains(&cp)
-        }
-        BinProp::IdStart => {
-            let gc = general_category(cp);
-            gc <= 4 || gc == 9 || cp == 0x2118 || cp == 0x212E || cp == 0x309B || cp == 0x309C
-        }
-        BinProp::IdContinue => {
-            let gc = general_category(cp);
-            gc <= 6 || gc == 8 || gc == 9 || gc == 11 || cp == 0xB7 || cp == 0x387
-        }
-        BinProp::Math => {
-            general_category(cp) == 18 || matches!(cp, 0x5E | 0x3D0..=0x3D2 | 0x2032..=0x2034)
-        }
-        BinProp::RegionalIndicator => (0x1F1E6..=0x1F1FF).contains(&cp),
     }
 }
 
@@ -635,8 +355,16 @@ mod tests {
         assert!(l & (1 << general_category('a' as u32)) != 0);
         assert!(l & (1 << general_category('é' as u32)) != 0);
         assert!(l & (1 << general_category('1' as u32)) == 0);
-        assert!(has_binary(0x1F600, BinProp::Emoji));
-        assert!(has_binary(0x301, BinProp::Diacritic));
-        assert!(in_script('ж' as u32, script_index("Cyrillic").unwrap()));
+        let bin = |c: u32, p: &str| in_ranges(c, binary_table(p).unwrap());
+        assert!(bin(0x1F600, "Emoji") && !bin(0x1F600, "Dash"));
+        assert!(bin(0x301, "Dia") && bin('a' as u32, "ID_Start"));
+        let sc = |c: char, s: &str| in_script(c as u32, script_index(s).unwrap());
+        assert!(sc('ж', "Cyrillic") && sc('ж', "Cyrl") && sc('ࡀ', "Mandaic"));
+        assert!(!sc('a', "Greek") && sc('1', "Common") && script_index("Klingon").is_none());
+        // Vírgula árabe: `Common`, mas usada em árabe, siríaco e thaana.
+        let scx = |c: char, s: &str| in_script_ext(c as u32, script_index(s).unwrap());
+        assert!(sc('،', "Common") && !scx('،', "Common"));
+        assert!(scx('،', "Arabic") && scx('،', "Thaana") && !scx('،', "Latin"));
+        assert!(scx('a', "Latin") && scx('1', "Common"));
     }
 }

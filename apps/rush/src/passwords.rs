@@ -1,7 +1,7 @@
 //! O cofre do perfil no processo do navegador: quem o abre, quem confirma
 //! a identidade da pessoa e por quanto tempo uma senha copiada fica na área
 //! de transferência. O formato e a cifra estão em `rush-vault`; o modelo de
-//! ameaça, na ADR 0016.
+//! ameaça, na ADR 0017.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -76,6 +76,7 @@ pub fn note_window(hwnd: isize) {
     WINDOW.store(hwnd, Ordering::Relaxed);
 }
 
+#[cfg_attr(feature = "ui-teste", allow(dead_code))]
 pub struct Windows;
 
 impl System for Windows {

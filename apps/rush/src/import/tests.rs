@@ -262,3 +262,22 @@ fn pages_cannot_name_a_path() {
     assert!(call("import.run", &Json::obj().with("token", 1u64)).is_err());
     assert!(call("vault.list", &Json::obj()).is_err());
 }
+
+#[test]
+fn clearing_history_takes_the_visit_marks_along() {
+    let l = Last {
+        name: "Google Chrome".into(),
+        when: 5,
+        bookmarks: vec![3],
+        visits: vec![7, 8],
+    };
+    let some = l.clone().keep_visits(&HashSet::from([8])).unwrap();
+    assert_eq!((some.bookmarks, some.visits), (vec![3], vec![8]));
+    let none = l.clone().keep_visits(&HashSet::new()).unwrap();
+    assert!(none.visits.is_empty() && none.bookmarks == [3]);
+    let l = Last {
+        bookmarks: Vec::new(),
+        ..l
+    };
+    assert_eq!(l.keep_visits(&HashSet::new()), None);
+}

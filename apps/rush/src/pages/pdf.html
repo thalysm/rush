@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>PDF</title>
+<style>
+/*COMMON_CSS*/
+/* O leitor segue o tema do sistema: não recebe as cores do navegador. */
+:root { --bar: #26232f; --back: #17151d; --h: 46px; --side: 196px; }
+@media (prefers-color-scheme: light) {
+  :root {
+    --bar: #ffffff; --back: #e7e5ec; --text: #24212d; --dim: #6d687c; --hover: #efedf4;
+    --active: #e3dff0; --accent: #6a4fd0; --on-accent: #ffffff; --field: #f3f1f7;
+    --field-focus: #ffffff; --outline: #d5d1df; --popup: #ffffff; --soft: rgba(0, 0, 0, 0.05);
+    --card-line: rgba(0, 0, 0, 0.1);
+  }
+}
+body { background: var(--back); background-image: none; }
+#bar {
+  position: fixed; left: 0; right: 0; top: 0; height: var(--h); display: flex; align-items: center;
+  gap: 4px; padding: 0 10px; background: var(--bar); border-bottom: 1px solid var(--card-line);
+  user-select: none; z-index: 5;
+}
+.ib {
+  width: 32px; height: 32px; border-radius: 8px; border: 0; padding: 7px; background: transparent;
+  color: var(--text); cursor: pointer; flex: none;
+}
+.ib:hover { background: var(--hover); }
+.ib.on { background: var(--active); }
+.ib svg { display: block; width: 18px; height: 18px; }
+#name {
+  flex: 1; min-width: 0; padding: 0 8px; font-size: 13px; font-weight: 600; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.sep { width: 1px; height: 20px; background: var(--card-line); margin: 0 6px; flex: none; }
+#page {
+  width: 48px; height: 28px; text-align: center; border-radius: 7px; border: 1px solid var(--card-line);
+  background: var(--field); color: var(--text); font: 13px var(--ui); outline: none; padding: 0 4px;
+}
+#page:focus { border-color: var(--accent); background: var(--field-focus); }
+#total, #pct { font-size: 13px; color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#total { padding: 0 4px 0 6px; }
+#pct { width: 46px; text-align: center; cursor: pointer; border-radius: 6px; line-height: 26px; }
+#pct:hover { background: var(--hover); color: var(--text); }
+
+#side {
+  position: fixed; left: 0; top: var(--h); bottom: 0; width: var(--side); background: var(--bar);
+  border-right: 1px solid var(--card-line); user-select: none; z-index: 4;
+}
+#side.off { display: none; }
+#tabs { display: flex; gap: 4px; padding: 8px; height: 46px; }
+#tabs div {
+  flex: 1; text-align: center; border-radius: 7px; font-size: 12px; line-height: 30px; cursor: pointer;
+  color: var(--dim);
+}
+#tabs div:hover { background: var(--hover); }
+#tabs div.on { background: var(--active); color: var(--text); font-weight: 600; }
+#thumbs, #outline { position: absolute; left: 0; right: 0; top: 46px; bottom: 0; overflow-x: hidden; overflow-y: auto; }
+#thumbs > div { position: relative; }
+.th { position: absolute; left: 32px; width: 130px; cursor: pointer; }
+.th canvas {
+  display: block; width: 130px; background: #ffffff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+.th.on canvas { outline: 3px solid var(--accent); }
+.th span { display: block; text-align: center; font-size: 11px; line-height: 22px; color: var(--dim); }
+.th.on span { color: var(--text); font-weight: 600; }
+#outline a {
+  display: block; padding: 5px 10px; font-size: 12.5px; line-height: 17px; color: var(--text); cursor: pointer;
+}
+#outline a:hover { background: var(--hover); }
+
+#doc { position: relative; margin-top: var(--h); overflow: hidden; }
+#doc.side { margin-left: var(--side); }
+.pg { position: absolute; background: #ffffff; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35); overflow: hidden; }
+.pg canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+.pg .txt span {
+  position: absolute; color: transparent; font-family: Arial; line-height: 1; white-space: pre; cursor: text;
+}
+.pg a { position: absolute; }
+.pg a:hover { background: rgba(106, 79, 208, 0.14); }
+.pg i { position: absolute; background: rgba(255, 214, 0, 0.42); }
+.pg i.now { background: rgba(255, 120, 0, 0.6); }
+
+#hbar { position: fixed; bottom: 2px; height: 10px; z-index: 3; display: none; }
+#hbar b { position: absolute; top: 2px; height: 6px; border-radius: 3px; background: var(--dim); opacity: 0.7; }
+
+#msg {
+  position: fixed; left: 0; right: 0; top: var(--h); bottom: 0; display: flex; align-items: center;
+  justify-content: center; z-index: 2;
+}
+#box { width: 380px; padding: 26px; border-radius: 14px; background: var(--popup); border: 1px solid var(--card-line); }
+#box h1 { font-size: 17px; margin-bottom: 8px; }
+#box p { margin: 0 0 14px; color: var(--dim); font-size: 13px; }
+#box .err { color: #e5484d; }
+#box input { width: 100%; margin-bottom: 12px; }
+#info {
+  position: fixed; right: 12px; top: 54px; width: 340px; padding: 16px 18px; border-radius: 12px; z-index: 6;
+  background: var(--popup); border: 1px solid var(--card-line); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  font-size: 12.5px;
+}
+#info div { display: flex; gap: 10px; padding: 3px 0; }
+#info b { width: 96px; flex: none; color: var(--dim); font-weight: 400; }
+#info span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="doc"></div>
+<div id="hbar"><b></b></div>
+<div id="side" class="off">
+  <div id="tabs"><div id="tab-thumbs" class="on">Miniaturas</div><div id="tab-outline" hidden>Sumário</div></div>
+  <div id="thumbs"><div></div></div>
+  <div id="outline" hidden></div>
+</div>
+<div id="bar">
+  <button class="ib" id="b-side" title="Barra lateral"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="14" height="12" rx="2"/><path d="M7 3v12"/></svg></button>
+  <div id="name"></div>
+  <button class="ib" id="b-prev" title="Página anterior"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11l5-5 5 5"/></svg></button>
+  <button class="ib" id="b-next" title="Próxima página"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7l5 5 5-5"/></svg></button>
+  <input id="page" title="Ir para a página" autocomplete="off"><div id="total"></div>
+  <div class="sep"></div>
+  <button class="ib" id="b-out" title="Diminuir"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h10"/></svg></button>
+  <div id="pct" title="Tamanho real"></div>
+  <button class="ib" id="b-in" title="Aumentar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h10M9 4v10"/></svg></button>
+  <button class="ib" id="b-width" title="Ajustar à largura"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4v10M16 4v10M5 9h8M7 7L5 9l2 2M11 7l2 2-2 2"/></svg></button>
+  <button class="ib" id="b-fit" title="Página inteira"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="10" height="14" rx="1.5"/><path d="M9 5v8M7.500 6.500L9 5l1.500 1.500M7.500 11.500L9 13l1.500-1.500"/></svg></button>
+  <button class="ib" id="b-rot" title="Girar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14.500 9a5.500 5.500 0 1 1-1.800-4.100M13 2v3h-3"/></svg></button>
+  <div class="sep"></div>
+  <button class="ib" id="b-print" title="Imprimir"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7V2.500h8V7M5 13H3V7h12v6h-2"/><rect x="5" y="11" width="8" height="4.500"/></svg></button>
+  <button class="ib" id="b-save" title="Baixar"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v8M5.500 8L9 11.500 12.500 8M3 15h12"/></svg></button>
+  <button class="ib" id="b-info" title="Propriedades"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="6.500"/><path d="M9 8.500v4M9 5.500v.1"/></svg></button>
+</div>
+<div id="msg"><div id="box"><p>Abrindo o documento...</p></div></div>
+<div id="info" hidden></div>
+</body>
+</html>
