@@ -232,7 +232,11 @@ impl OwnedIndex {
             ix.add_sheet(quirks_sheet(), QUIRKS_SHEET, 0, env, &[], &mut order);
         }
         let layers = rush_css::layer_ranks(author);
-        for (i, s) in author.iter().enumerate() {
+        // As do usuário entram na origem do navegador, depois dela.
+        for (i, s) in author.iter().enumerate().filter(|(_, s)| s.user) {
+            ix.add_sheet(s, i as u32, 0, env, &layers[i], &mut order);
+        }
+        for (i, s) in author.iter().enumerate().filter(|(_, s)| !s.user) {
             ix.add_sheet(s, i as u32, 1, env, &layers[i], &mut order);
         }
         ix
@@ -3009,6 +3013,22 @@ mod tests {
         set_containers(Vec::new());
         assert_eq!(st.get(b).unwrap().width, Len::Px(150.0));
         assert_eq!(st.get(b).unwrap().height, Len::Px(5.0));
+    }
+
+    #[test]
+    fn user_sheet_important_beats_author_important() {
+        let doc = rush_html::parse("<p id=a>x</p><p id=b>y</p>");
+        let author = parse_stylesheet("#a { display: block !important; color: red }");
+        let mut user = parse_stylesheet("p { display: none !important; color: blue }");
+        user.user = true;
+        // A ordem na lista não importa: a origem decide.
+        for sheets in [vec![user.clone(), author.clone()], vec![author, user]] {
+            let st = compute_styles(&doc, &sheets, &CTX);
+            assert_eq!(st.get(by_id(&doc, "a")).unwrap().display, Display::None);
+            // Sem `!important`, a do autor vence a do usuário.
+            let a = st.get(by_id(&doc, "a")).unwrap();
+            assert_eq!(a.color, rush_gfx::Color::rgb(255, 0, 0));
+        }
     }
 
     #[test]

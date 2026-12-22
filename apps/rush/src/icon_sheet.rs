@@ -249,6 +249,7 @@ fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
         can_forward: false,
         loading: false,
         bookmarked: true,
+        shielded: false,
         sidebar_open: true,
         peek: false,
         geom: &g,

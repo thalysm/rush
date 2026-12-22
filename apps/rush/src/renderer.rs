@@ -428,6 +428,19 @@ enum Event {
         result: Result<Box<Page>, String>,
         fonts: Vec<WebFont>,
         requested_images: HashSet<String>,
+        cosmetics: Option<filter::Cosmetics>,
+        /// Um PDF: `result` é a página do leitor e este, o arquivo.
+        pdf: Option<Vec<u8>>,
+    },
+    /// Resultado da thread do PDF aberto.
+    Pdf {
+        nav: u64,
+        out: pdf::Out,
+    },
+    /// Regras do bloqueador para o que o JS acrescentou.
+    Cosmetics {
+        nav: u64,
+        css: String,
     },
     Images {
         nav: u64,
@@ -484,6 +497,9 @@ impl Surface {
 
 mod debug;
 mod devtools;
+mod filter;
+mod pdf;
+mod reading;
 mod inspect;
 mod shot;
 
@@ -493,6 +509,8 @@ struct PageState {
     generation: u64,
     scroll: SmoothScroll,
     scroll_y: f32,
+    /// Posição pedida pela página além do fim do layout atual.
+    want_scroll: Option<f32>,
     js: Option<PageJs>,
     layout_ms: u32,
     font_owner: u64,
@@ -503,6 +521,8 @@ struct PageState {
     /// Posição do diário do documento já passada ao `live` (ver
     /// `apply_dom_changes`).
     journal_pos: u64,
+    /// Folha do bloqueador de anúncios (`None`: não age nesta página).
+    cosmetics: Option<filter::Cosmetics>,
     /// O JS pode ter inserido novas imagens.
     images_dirty: bool,
     /// Chaves de imagem já pedidas ao carregador (iniciais e dinâmicas).
@@ -587,6 +607,10 @@ const TOUCH_SLOP: f32 = 10.0;
 struct Renderer {
     /// Agente das ferramentas de desenvolvedor (`renderer/devtools.rs`).
     devtools: devtools::Agent,
+    /// Modo leitura: quando conferir de novo se a página é um artigo.
+    reading: reading::Watch,
+    /// O PDF aberto, se o documento é um.
+    pdf: Option<pdf::Viewer>,
     /// Captura de tela (`renderer/shot.rs`).
     shot: shot::Shot,
     out: Arc<Out>,
@@ -760,6 +784,8 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
     };
     let mut r = Renderer {
         devtools: Default::default(),
+        reading: Default::default(),
+        pdf: None,
         out,
         tx,
         loader,
@@ -1163,6 +1189,7 @@ impl Renderer {
             self.shot_step();
             self.observe_idle();
             self.devtools_tick();
+            self.reader_tick();
         }
     }
 
@@ -1218,6 +1245,9 @@ impl Renderer {
         if let Some(t) = self.devtools_wake() {
             sooner(t);
         }
+        if let Some(t) = self.reading.wake() {
+            sooner(t);
+        }
         if self.can_frame() {
             if self.dirty() {
                 return Duration::ZERO;
@@ -1246,7 +1276,35 @@ impl Renderer {
                 result,
                 fonts,
                 requested_images,
-            } => self.on_loaded(nav, url, error, result, fonts, requested_images),
+                cosmetics,
+                pdf,
+            } => {
+                self.on_loaded(nav, url, error, result, fonts, requested_images, pdf);
+                if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
+                    p.cosmetics = cosmetics;
+                }
+            }
+            Event::Pdf { nav, out } => {
+                if nav == self.nav {
+                    self.pdf_result(out);
+                }
+            }
+            Event::Cosmetics { nav, css } => {
+                if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
+                    let new = p
+                        .cosmetics
+                        .as_ref()
+                        .is_some_and(|c| c.add(&mut p.page, &css));
+                    if new {
+                        if let Some(l) = p.live.as_mut() {
+                            l.invalidate_style_sheets();
+                        }
+                        if let Some(js) = p.js.as_mut() {
+                            js.web().sheets_touched();
+                        }
+                    }
+                }
+            }
             Event::Images {
                 nav,
                 images,
@@ -1323,6 +1381,7 @@ impl Renderer {
                 }
             }
             ToRenderer::Devtools(msg) => self.devtools_message(&msg),
+            ToRenderer::Reader(msg) => self.reader_message(&msg),
             ToRenderer::Commit(c) => self.commit(c),
             ToRenderer::Resize { view, surface } => {
                 self.view = view;
@@ -1668,6 +1727,7 @@ impl Renderer {
         }
         self.send_media_cmds(media_cmds);
         self.page = None;
+        self.pdf = None;
         self.hover_link = None;
         self.full = true;
         self.loader.set_nav(c.nav);
@@ -1687,10 +1747,11 @@ impl Renderer {
             *d = None;
         }
         let loader = self.loader.clone();
+        let platform = self.platform.clone();
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new()
             .name("rush-load".into())
-            .spawn(move || load(nav, url, error, loader, tx));
+            .spawn(move || load(nav, url, error, loader, &platform, tx));
         if spawned.is_err() {
             eprintln!("rush --renderer: não foi possível criar a thread de carga");
         }
@@ -1725,6 +1786,7 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_loaded(
         &mut self,
         nav: u64,
@@ -1733,6 +1795,7 @@ impl Renderer {
         result: Result<Box<Page>, String>,
         fonts: Vec<WebFont>,
         mut requested_images: HashSet<String>,
+        pdf: Option<Vec<u8>>,
     ) {
         if nav != self.nav {
             return;
@@ -1756,7 +1819,8 @@ impl Renderer {
         // e recebem o canal. As páginas de erro do navegador seguem a
         // preferência de JS (o script delas é nosso: "Avançado").
         let privileged = !error && crate::privileged::is_privileged(&page.url);
-        let js_on = (self.cfg.js && (error || !page.url.starts_with("about:"))) || privileged;
+        let own = privileged || pdf.is_some();
+        let js_on = (self.cfg.js && (error || !page.url.starts_with("about:"))) || own;
         rush_style::set_scripting(js_on);
         let js = js_on.then(|| {
             let local_storage = self.preloaded_storage.take().unwrap_or_default();
@@ -1794,6 +1858,11 @@ impl Renderer {
                     }
                     Err(e) => eprintln!("rush --renderer: canal interno: {e}"),
                 }
+            } else if pdf.is_some() {
+                // O canal do leitor termina neste processo (`pdf.rs`).
+                if let Err(e) = j.install_embedder(&mut page, pdf::bootstrap()) {
+                    eprintln!("rush --renderer: leitor de PDF: {e}");
+                }
             }
             j
         });
@@ -1828,6 +1897,7 @@ impl Renderer {
                     }
                 });
         }
+        self.reading = reading::Watch::new(&page.url, error || pdf.is_some());
         let generation = self.gen();
         self.page = Some(PageState {
             page,
@@ -1835,12 +1905,14 @@ impl Renderer {
             generation,
             scroll: SmoothScroll::new(),
             scroll_y: 0.0,
+            want_scroll: None,
             js,
             layout_ms: 0,
             font_owner,
             dom_dirty: false,
             dom_mutations: Vec::new(),
             journal_pos: 0,
+            cosmetics: None,
             images_dirty: has_js,
             requested_images,
             pending_images: 0,
@@ -1868,6 +1940,9 @@ impl Renderer {
         });
         self.hover_link = None;
         self.full = true;
+        if let Some(data) = pdf {
+            self.pdf_start(data);
+        }
         self.devtools_page_loaded();
     }
 
@@ -1895,7 +1970,8 @@ impl Renderer {
         } else {
             (p.rebuild_cost * 4).max(Duration::from_millis(16))
         };
-        if self.scrolling() {
+        // As páginas de um PDF entram enquanto ele rola.
+        if self.scrolling() && self.pdf.is_none() {
             gap = gap.max(SCROLL_JS_GAP);
         }
         Some(p.last_rebuild + gap)
@@ -1921,6 +1997,15 @@ impl Renderer {
             // um carrossel React. Dela só vale a troca de folhas de estilo.
             let changes = journal_changes(p).map(<[Change]>::to_vec);
             p.journal_pos = p.page.doc.journal_pos();
+            if let Some(c) = p.cosmetics.as_mut() {
+                let all = [Change::Subtree(rush_dom::NodeId::ROOT)];
+                let nodes = changes.as_deref().unwrap_or(&all).iter().filter_map(|c| match c {
+                    Change::Attr { node, style, .. } => (!style).then_some((*node, false)),
+                    Change::Subtree(node) | Change::Children(node) => Some((*node, true)),
+                    Change::Full => None,
+                });
+                c.changed(&p.page.doc, nodes, self.nav, &self.platform, &self.tx);
+            }
             if let Some(l) = p.live.as_mut() {
                 match changes {
                     Some(ch) if !ch.is_empty() || !mutations.is_empty() => {
@@ -2044,7 +2129,7 @@ impl Renderer {
                 return;
             }
             self.last_hidden_pump = Instant::now();
-        } else if self.scrolling() && self.last_js_pump.elapsed() < SCROLL_JS_GAP {
+        } else if self.scrolling() && self.pdf.is_none() && self.last_js_pump.elapsed() < SCROLL_JS_GAP {
             // Rolando: os quadros primeiro. Tarefas, timers e
             // `requestAnimationFrame` da página (que em sites reais forçam
             // layouts de centenas de ms) rodam no máximo uma vez por
@@ -2062,7 +2147,7 @@ impl Renderer {
         let out = js.pump(
             &mut p.page,
             view,
-            p.scroll_y,
+            p.want_scroll.unwrap_or(p.scroll_y),
             visible,
             live_boxes,
             &self.fonts,
@@ -2125,6 +2210,13 @@ impl Renderer {
         if let Some(y) = out.scroll_y {
             p.scroll.jump(y);
             p.scroll_y = y;
+            // Conteúdo criado agora e ainda sem layout: a posição volta a
+            // valer quando a página crescer.
+            let end = p
+                .live
+                .as_ref()
+                .map_or(0.0, |l| l.tree.height - self.view.height);
+            p.want_scroll = (p.dom_dirty && y > end).then_some(y);
         }
         if let Some(live) = p.live.as_mut() {
             for (n, to) in out.box_scrolls {
@@ -2157,9 +2249,14 @@ impl Renderer {
                 entries,
             });
         }
-        for m in out.embedder {
-            self.out.send(&ToBrowser::Privileged(m));
-        }
+        let pdf_messages = if self.pdf.is_some() {
+            out.embedder
+        } else {
+            for m in out.embedder {
+                self.out.send(&ToBrowser::Privileged(m));
+            }
+            Vec::new()
+        };
         for (target_origin, data, to_opener) in out.post_messages {
             self.out.send(&ToBrowser::PostMessage {
                 target_origin,
@@ -2176,6 +2273,9 @@ impl Renderer {
             });
         }
         self.send_media_cmds(out.media_commands);
+        for m in pdf_messages {
+            self.pdf_message(&m);
+        }
     }
 
     fn send_media_cmds(&mut self, cmds: Vec<(u32, MediaCmd)>) {
@@ -2430,6 +2530,9 @@ impl Renderer {
         job: rush_ipc::PrintJob,
     ) -> Result<rush_ipc::PrintOut, String> {
         use rush_engine::print;
+        if self.pdf.is_some() {
+            return self.pdf_print(job);
+        }
         let nav = self.loaded_nav;
         let Some(p) = self.page.as_mut() else {
             return Err("a página ainda não carregou".into());
@@ -2531,6 +2634,10 @@ impl Renderer {
     }
 
     fn find_in_page(&mut self, query: &str, forward: bool, step: bool) {
+        if self.pdf.is_some() {
+            self.pdf_find(query, forward, step);
+            return;
+        }
         let Some(p) = self.page.as_mut() else {
             self.out.send(&ToBrowser::FindResult {
                 current: 0,
@@ -2961,7 +3068,7 @@ impl Renderer {
         if dx != 0.0 {
             if let Some(p) = self.page.as_mut() {
                 if let Some(live) = p.live.as_mut() {
-                    live.scroll_box_at(start.0, start.1 + p.scroll_y, -dx, 0.0);
+                    live.scroll_box_at(&p.page.doc, start, p.scroll_y, (-dx, 0.0));
                 }
             }
         }
@@ -3107,8 +3214,9 @@ impl Renderer {
             dur
         };
         let Some(p) = self.page.as_mut() else { return };
+        p.want_scroll = None;
         if let (Some((mx, my)), Some(live)) = (mouse, p.live.as_mut()) {
-            if live.scroll_box_at(mx, my + p.scroll_y, 0.0, dy) {
+            if live.scroll_box_at(&p.page.doc, (mx, my), p.scroll_y, (0.0, dy)) {
                 // A página acompanha a rolagem de uma caixa dela a cada
                 // quadro (listas virtuais): não entra em `scrolling`.
                 self.rehover = true;
@@ -3263,6 +3371,9 @@ impl Renderer {
                     }
                     js.sync_boxes(&p.page, l);
                 }
+                if let Some(y) = p.want_scroll.take() {
+                    p.scroll.jump(y);
+                }
                 p.scroll.clamp((l.tree.height - vh).max(0.0));
                 p.scroll_y = p.scroll.pos();
                 let st = &p.page.stats;
@@ -3304,6 +3415,9 @@ impl Renderer {
             p.last_rebuild = Instant::now();
             p.rebuild_cost = cost;
             p.layout_ms = cost.as_millis() as u32;
+            if let Some(y) = p.want_scroll.take_if(|_| !p.dom_dirty) {
+                p.scroll.jump(y);
+            }
             p.scroll.clamp((live.tree.height - vh).max(0.0));
             p.scroll_y = p.scroll.pos();
             if let Some(js) = p.js.as_mut() {
@@ -3787,27 +3901,52 @@ fn error_page(url: &str, msg: &str, loader: &dyn ResourceLoader) -> Page {
 /// Thread de carga de uma navegação: monta o documento (as folhas de
 /// estilo vêm pelo IPC), depois fontes (até o prazo do primeiro desenho) e
 /// imagens.
-fn load(nav: u64, url: String, error: Option<String>, loader: Arc<IpcLoader>, tx: Sender<Event>) {
+fn load(
+    nav: u64,
+    url: String,
+    error: Option<String>,
+    loader: Arc<IpcLoader>,
+    platform: &Arc<IpcPlatform>,
+    tx: Sender<Event>,
+) {
     let decoder = rush_image::Decoder;
     let is_error = error.is_some();
+    let mut pdf = None;
+    if !is_error {
+        if let Ok(mut d) = loader.doc.lock() {
+            if let Some(d) = d.as_mut().filter(|d| pdf::is_pdf(&d.content_type)) {
+                d.content_type = "text/html; charset=utf-8".into();
+                pdf = Some(std::mem::replace(&mut d.body, pdf::viewer_html().into_bytes()));
+            }
+        }
+    }
+    let is_pdf = pdf.is_some();
     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let page = match &error {
             Some(msg) => Ok(error_page(&url, msg, &*loader)),
             None => rush_engine::load_document(&url, &*loader, Some(&decoder)),
         };
-        page.map(|page| {
+        page.map(|mut page| {
+            // Antes de escolher as imagens: o que o bloqueador esconde não
+            // é nem pedido.
+            let cosmetics = if is_error || is_pdf {
+                None
+            } else {
+                filter::first(&mut page, platform)
+            };
             let (mut images, fonts) = page.subresource_requests(&*loader);
             images.retain(|r| !r.lazy);
-            (page, images, fonts)
+            (page, images, fonts, cosmetics)
         })
     }));
-    let (result, images, fonts) = match outcome {
-        Ok(Ok((page, images, fonts))) => (Ok(Box::new(page)), images, fonts),
-        Ok(Err(e)) => (Err(e.to_string()), Vec::new(), Vec::new()),
+    let (result, images, fonts, mut cosmetics) = match outcome {
+        Ok(Ok((page, images, fonts, c))) => (Ok(Box::new(page)), images, fonts, c),
+        Ok(Err(e)) => (Err(e.to_string()), Vec::new(), Vec::new(), None),
         Err(_) => (
             Err("falha interna do motor ao processar a página".to_string()),
             Vec::new(),
             Vec::new(),
+            None,
         ),
     };
     let fonts = if webfonts::disabled() {
@@ -3844,6 +3983,8 @@ fn load(nav: u64, url: String, error: Option<String>, loader: Arc<IpcLoader>, tx
                         result,
                         fonts,
                         requested_images,
+                        cosmetics: cosmetics.take(),
+                        pdf: pdf.take(),
                     }
                 }
                 Fetch::Late(f) => Event::Fonts {
@@ -4149,7 +4290,7 @@ mod tests {
         }
     }
 
-    fn decode_sent(buf: &[u8]) -> Vec<ToBrowser> {
+    pub(super) fn decode_sent(buf: &[u8]) -> Vec<ToBrowser> {
         let mut cur = std::io::Cursor::new(buf);
         let mut msgs = Vec::new();
         while let Ok(Some(frame)) = read_message(&mut cur) {
@@ -4160,7 +4301,7 @@ mod tests {
         msgs
     }
 
-    fn test_renderer(html: &str, with_js: bool) -> (Renderer, Arc<Mutex<Vec<u8>>>) {
+    pub(super) fn test_renderer(html: &str, with_js: bool) -> (Renderer, Arc<Mutex<Vec<u8>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let out = Out::new(Box::new(SharedWriter(sent.clone())));
         let loader = IpcLoader::new(out.clone());
@@ -4216,6 +4357,8 @@ mod tests {
             last_js_pump: Instant::now(),
             last_scroll_input: Instant::now(),
             devtools: Default::default(),
+            reading: Default::default(),
+            pdf: None,
             quit: false,
             profile: None,
             has_opener: false,
@@ -4244,11 +4387,13 @@ mod tests {
         let live = Live::new(&page, 800.0, 600.0, &r.fonts, 0.0);
         let generation = r.gen();
         r.page = Some(PageState {
+            cosmetics: None,
             page,
             live: Some(live),
             generation,
             scroll: SmoothScroll::new(),
             scroll_y: 0.0,
+            want_scroll: None,
             js,
             layout_ms: 0,
             font_owner: 0,
@@ -4376,6 +4521,7 @@ mod tests {
             Ok(Box::new(page)),
             Vec::new(),
             HashSet::new(),
+            None,
         );
         for _ in 0..4 {
             r.last_js_pump = Instant::now() - Duration::from_secs(5);
@@ -4443,6 +4589,7 @@ mod tests {
             Ok(Box::new(page)),
             Vec::new(),
             HashSet::new(),
+            None,
         );
         for _ in 0..4 {
             r.last_js_pump = Instant::now() - Duration::from_secs(5);
@@ -4569,6 +4716,7 @@ mod tests {
             Ok(Box::new(page)),
             Vec::new(),
             HashSet::new(),
+            None,
         );
         let s = crate::settings::Settings::default();
         let theme = crate::theme::Theme::from_settings(&s, true);

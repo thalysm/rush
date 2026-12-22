@@ -41,12 +41,12 @@
 <body>
 <div class="wrap">
   <div class="left">
-    <div class="steps" id="dots"><b class="on"></b><b></b><b></b><b></b></div>
+    <div class="steps" id="dots"><b class="on"></b><b></b><b></b><b></b><b></b></div>
     <div class="hello">
       <div class="mark big"><!--LOGO-GRANDE--></div>
       <h1>Boas-vindas ao Rush</h1>
     </div>
-    <p class="sub">Quatro escolhas rápidas para deixar o navegador com a sua cara. Dá para mudar tudo depois em Configurações (Ctrl+,).</p>
+    <p class="sub">Cinco escolhas rápidas para deixar o navegador com a sua cara. Dá para mudar tudo depois em Configurações (Ctrl+,).</p>
 
     <div class="step on" id="s0">
       <h2>Claro ou escuro?</h2>
@@ -70,6 +70,12 @@
     </div>
 
     <div class="step" id="s3">
+      <h2>Anúncios e rastreadores</h2>
+      <p>O Rush pode bloquear antes de baixar. As listas de filtros são mantidas pela comunidade (EasyList, uBlock Origin) e vêm do endereço oficial de cada uma quando você liga.</p>
+      <div class="cards" id="adblock"></div>
+    </div>
+
+    <div class="step" id="s4">
       <h2>Últimos detalhes</h2>
       <p>Onde fica a barra de abas e o que abrir quando o Rush começar.</p>
       <div class="opts">
@@ -94,7 +100,7 @@
   'use strict';
   var R = window.rushSettings;
   var S, T, M, step = 0, built = false;
-  var LAST = 3;
+  var LAST = 4;
 
   function h(tag, cls, text) {
     var el = document.createElement(tag);
@@ -116,7 +122,7 @@
     return c;
   }
 
-  var themeCards = [], presetCards = [], engineCards = [], accentDots = [];
+  var themeCards = [], presetCards = [], engineCards = [], blockCards = [], accentDots = [];
   var toggles = {};
 
   function toggle(id, key, on, off) {
@@ -191,6 +197,19 @@
       c.addEventListener('click', function () { R.set('search.engine', e.key); });
       engineCards.push(c);
       en.appendChild(c);
+    });
+    var bl = document.getElementById('adblock');
+    [['off', 'Desligado', 'As páginas carregam tudo, como o site mandou.'],
+     ['standard', 'Padrão', 'Bloqueia anúncios e rastreadores. Recomendado.'],
+     ['strict', 'Rigoroso', 'Também avisos de cookies, botões sociais e cookies de terceiros. Pode quebrar alguns sites.']
+    ].forEach(function (o) {
+      var c = h('div', 'card');
+      c.appendChild(h('b', null, o[1]));
+      c.appendChild(h('span', null, o[2]));
+      c.key = o[0];
+      c.addEventListener('click', function () { R.set('privacy.adblock', o[0]); });
+      blockCards.push(c);
+      bl.appendChild(c);
     });
     var side = document.getElementById('side');
     var seg = h('div', 'seg');
@@ -283,6 +302,7 @@
       c.className = 'card' + (S.appearance.background === 'preset' && c.key === S.appearance.background_preset ? ' on' : '');
     });
     engineCards.forEach(function (c) { c.className = 'card' + (c.key === S.search.engine ? ' on' : ''); });
+    blockCards.forEach(function (c) { c.className = 'card' + (c.key === S.privacy.adblock ? ' on' : ''); });
     accentDots.forEach(function (d) { d.className = 'swatch' + (d.color === S.appearance.accent ? ' on' : ''); });
     for (var k in toggles) toggles[k]();
     mock();

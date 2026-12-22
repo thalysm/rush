@@ -1,0 +1,11 @@
+[package]
+name = "rush-filter"
+description = "Bloqueio de anúncios e rastreadores: listas Adblock Plus/uBlock, casamento por tokens e regras cosméticas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]

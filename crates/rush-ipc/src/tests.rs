@@ -20,6 +20,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             reduced_motion: false,
         },
         ToRenderer::Privileged(r#"{"type":"settings","data":{}}"#.into()),
+        ToRenderer::Reader("extract".into()),
         ToRenderer::WindowClosed(7),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
         ToRenderer::Device(None),
@@ -494,6 +495,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             pid: 4242,
         },
         ToBrowser::Privileged(r#"{"op":"set","key":"appearance.theme","value":"light"}"#.into()),
+        ToBrowser::Reader(r#"{"ready":true}"#.into()),
         ToBrowser::Devtools(r#"{"event":"Runtime.consoleAPICalled","data":{}}"#.into()),
         ToBrowser::Shot(ShotEvent::Picked {
             seq: 3,
@@ -726,6 +728,10 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             width: 2,
             height: 2,
             rgba: vec![255; 16],
+        },
+        ToBrowser::SavePdf {
+            filename: "contrato.pdf".into(),
+            data: b"%PDF-1.7".to_vec(),
         },
         ToBrowser::Download {
             url: "https://a.com/file.zip".into(),

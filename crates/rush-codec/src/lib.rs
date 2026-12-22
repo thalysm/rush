@@ -19,6 +19,8 @@ mod aac;
 mod avc;
 #[cfg(windows)]
 mod mf;
+#[cfg(windows)]
+pub mod speech;
 mod yuv;
 
 pub use aac::AacDecoder;

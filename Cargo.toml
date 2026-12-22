@@ -20,6 +20,8 @@ rush-style = { path = "crates/rush-style" }
 rush-layout = { path = "crates/rush-layout" }
 rush-paint = { path = "crates/rush-paint" }
 rush-svg = { path = "crates/rush-svg" }
+rush-filter = { path = "crates/rush-filter" }
+rush-reader = { path = "crates/rush-reader" }
 rush-font = { path = "crates/rush-font" }
 rush-unicode = { path = "crates/rush-unicode" }
 rush-engine = { path = "crates/rush-engine" }
@@ -43,6 +45,7 @@ rush-sys = { path = "crates/rush-sys" }
 rush-storage = { path = "crates/rush-storage" }
 # Impressão: escritor de PDF próprio
 rush-pdf = { path = "crates/rush-pdf" }
+rush-pdfview = { path = "crates/rush-pdfview" }
 
 # Dependências externas: só nas bordas (ver docs/adr/0002)
 winit = "0.30.13"
@@ -63,6 +66,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Media_MediaFoundation",
+    "Win32_Media_Speech",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",

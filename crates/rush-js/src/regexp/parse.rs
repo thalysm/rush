@@ -38,6 +38,8 @@ pub(crate) enum ClassNode {
     Ranges(Vec<(u32, u32)>),
     Gc(u32),
     Script(u8),
+    ScriptExt(u8),
+    Table(&'static [(u32, u32)]),
     Bin(BinProp),
     Union(Vec<ClassNode>),
     Not(Box<ClassNode>),
@@ -569,13 +571,13 @@ impl Parser<'_> {
             };
             let ch = char::from_u32(c).ok_or("Invalid capture group name")?;
             let ok = if name.is_empty() {
-                ch == '$' || ch == '_' || unicode::has_binary(c, BinProp::IdStart)
+                ch == '$' || ch == '_' || unicode::id_start(c)
             } else {
                 ch == '$'
                     || ch == '_'
                     || ch == '\u{200C}'
                     || ch == '\u{200D}'
-                    || unicode::has_binary(c, BinProp::IdContinue)
+                    || unicode::id_continue(c)
             };
             if !ok {
                 return Err("Invalid capture group name".into());
@@ -1006,9 +1008,8 @@ fn property_class(name: &str) -> Option<ClassNode> {
     if let Some((k, v)) = name.split_once('=') {
         return match k {
             "General_Category" | "gc" => unicode::category_mask(v).map(ClassNode::Gc),
-            "Script" | "sc" | "Script_Extensions" | "scx" => {
-                unicode::script_index(v).map(ClassNode::Script)
-            }
+            "Script" | "sc" => unicode::script_index(v).map(ClassNode::Script),
+            "Script_Extensions" | "scx" => unicode::script_index(v).map(ClassNode::ScriptExt),
             _ => None,
         };
     }
@@ -1018,56 +1019,5 @@ fn property_class(name: &str) -> Option<ClassNode> {
     if let Some(b) = unicode::binary_prop(name) {
         return Some(ClassNode::Bin(b));
     }
-    match name {
-        "Regional_Indicator" | "RI" => Some(ClassNode::Ranges(vec![(0x1F1E6, 0x1F1FF)])),
-        "Emoji_Modifier" | "EMod" => Some(ClassNode::Ranges(vec![(0x1F3FB, 0x1F3FF)])),
-        "Emoji_Component" | "EComp" => Some(ClassNode::Ranges(vec![
-            (0x0023, 0x0023),
-            (0x002A, 0x002A),
-            (0x0030, 0x0039),
-            (0x200D, 0x200D),
-            (0x20E3, 0x20E3),
-            (0xFE0F, 0xFE0F),
-            (0x1F1E6, 0x1F1FF),
-            (0x1F3FB, 0x1F3FF),
-            (0xE0020, 0xE007F),
-        ])),
-        "Emoji"
-        | "Emoji_Presentation"
-        | "EPres"
-        | "Emoji_Modifier_Base"
-        | "EBase"
-        | "Extended_Pictographic"
-        | "ExtPict" => Some(ClassNode::Ranges(vec![
-            (0x00A9, 0x00A9),
-            (0x00AE, 0x00AE),
-            (0x203C, 0x203C),
-            (0x2049, 0x2049),
-            (0x2122, 0x2122),
-            (0x2139, 0x2139),
-            (0x2194, 0x2199),
-            (0x21A9, 0x21AA),
-            (0x231A, 0x231B),
-            (0x2328, 0x2328),
-            (0x23CF, 0x23CF),
-            (0x23E9, 0x23F3),
-            (0x23F8, 0x23FA),
-            (0x24C2, 0x24C2),
-            (0x25AA, 0x25AB),
-            (0x25B6, 0x25B6),
-            (0x25C0, 0x25C0),
-            (0x25FB, 0x25FE),
-            (0x2600, 0x27BF),
-            (0x2934, 0x2935),
-            (0x2B05, 0x2B07),
-            (0x2B1B, 0x2B1C),
-            (0x2B50, 0x2B55),
-            (0x3030, 0x3030),
-            (0x303D, 0x303D),
-            (0x3297, 0x3297),
-            (0x3299, 0x3299),
-            (0x1F000, 0x1FAFF),
-        ])),
-        _ => None,
-    }
+    unicode::binary_table(name).map(ClassNode::Table)
 }

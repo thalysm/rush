@@ -15,6 +15,8 @@ pub enum Notice {
     /// Download terminou (sucesso ou falha): `(nome, erro)`.
     DownloadDone(String, Option<String>),
     Permissions,
+    /// O bloqueador de anúncios contou mais um pedido ou trocou de listas.
+    Adblock,
     /// Uma página interna pediu para abrir um endereço (`nova_aba`).
     Open(String, bool),
     /// Dados de navegação apagados (a janela limpa o que guarda em memória).

@@ -202,6 +202,7 @@ pub fn shot(args: &[String]) -> Result<String, String> {
 
     let t0 = Instant::now();
     let loader = Arc::new(AppLoader::shared());
+    crate::adblock::apply(&crate::settings::store().get(), &loader);
     let mut s = Session::open(iso, loader.clone(), js_on)?;
     let spawn_ms = s.host.spawn_ms;
     s.resize(w, vh, 1.0);
@@ -328,6 +329,7 @@ pub fn bench_scroll(args: &[String]) -> Result<String, String> {
     let js = crate::js::enabled(iso.isolated());
 
     let loader = Arc::new(AppLoader::shared());
+    crate::adblock::apply(&crate::settings::store().get(), &loader);
     let mut s = Session::open(iso, loader.clone(), js)?;
     let (pw, ph) = ((w * scale).round() as u32, (vh * scale).round() as u32);
     s.resize(pw, ph, scale);

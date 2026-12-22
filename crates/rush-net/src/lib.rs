@@ -34,6 +34,7 @@ mod cookies;
 mod cors;
 pub mod csp;
 mod date;
+mod doh;
 mod h1;
 mod h2;
 mod hpack;
@@ -42,6 +43,7 @@ mod http;
 mod prefs;
 mod proxy;
 mod psl;
+pub mod tracking;
 mod ws;
 
 #[cfg(test)]
@@ -61,6 +63,7 @@ use url::Url;
 
 pub use cache::CacheStats;
 pub use certs::CertInfo;
+pub use doh::{parse_url as parse_doh_url, Doh};
 pub use prefs::NetPrefs;
 pub use psl::registrable_domain;
 
@@ -125,6 +128,18 @@ fn forbidden_header(name: &str) -> bool {
 
 fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Navegação da página inteira (e não de algo dentro dela)?
+fn is_top_nav(req: &Request) -> bool {
+    req.destination == Destination::Document && req.mode == RequestMode::Navigate
+}
+
+/// [`site_of`] em texto (`https://exemplo.com`; vazio se opaco).
+fn site_key(url: &str) -> String {
+    site_of(url)
+        .map(|(s, d)| format!("{s}://{d}"))
+        .unwrap_or_default()
 }
 
 /// Site "com esquema" (esquema + domínio registrável) de uma URL/origem.
@@ -202,7 +217,12 @@ struct Inner {
     log: bool,
     /// Idiomas, sinais de privacidade e cookies de terceiros.
     prefs: std::sync::RwLock<NetPrefs>,
+    /// Quem confere cada redirecionamento (o bloqueador de conteúdo).
+    redirect_check: OnceLock<RedirectCheck>,
 }
+
+/// Recebe o pedido já com o endereço novo; `Err` cancela.
+pub type RedirectCheck = Box<dyn Fn(&Request) -> Result<(), String> + Send + Sync>;
 
 /// Carregador de rede. Clonar é barato e compartilha conexões, cookies e
 /// cache (um por perfil).
@@ -261,6 +281,7 @@ impl NetLoader {
             me: OnceLock::new(),
             log,
             prefs: std::sync::RwLock::new(NetPrefs::default()),
+            redirect_check: OnceLock::new(),
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
         NetLoader { inner }
@@ -298,7 +319,8 @@ impl NetLoader {
             .jar()
             .list()
             .iter()
-            .filter(|c| in_site(&c.domain, &site))
+            // (Os que ele guardou dentro de outros sites não valem aqui.)
+            .filter(|c| in_site(&c.domain, &site) && own_partition(c, &site))
             .map(|c| CookieInfo {
                 name: c.name.clone(),
                 value: c.value.clone(),
@@ -323,7 +345,7 @@ impl NetLoader {
         let n = self
             .inner
             .jar()
-            .remove_where(|c| c.name == name && c.domain == domain && c.path == path);
+            .remove_where(|c| same_cookie(c, name, domain, path));
         if n > 0 {
             self.inner.save_cookies();
         }
@@ -367,12 +389,21 @@ impl NetLoader {
         if !c.same_site.is_empty() {
             h.push_str(&format!("; SameSite={}", c.same_site));
         }
+        let top = site_key(url);
         let ctx = cookies::Context {
             http: true,
-            ..cookies::Context::script()
+            ..cookies::Context::script(&top)
         };
         {
             let mut jar = self.inner.jar();
+            let partitioned = old.is_some_and(|(name, domain, path)| {
+                jar.list()
+                    .iter()
+                    .any(|k| !k.partition.is_empty() && same_cookie(k, name, domain, path))
+            });
+            if partitioned {
+                h.push_str("; Partitioned");
+            }
             if !jar.set(&u, &h, ctx, now) && !c.expires.is_some_and(|t| t <= now) {
                 return Err("o cookie foi recusado pelas regras do site                      (domínio, Secure ou SameSite)"
                     .into());
@@ -384,7 +415,7 @@ impl NetLoader {
                     c.domain.trim_start_matches('.').to_ascii_lowercase()
                 };
                 if (name, domain, path) != (&*c.name, &*domain_now, &*c.path) {
-                    jar.remove_where(|k| k.name == name && k.domain == domain && k.path == path);
+                    jar.remove_where(|k| same_cookie(k, name, domain, path));
                 }
             }
         }
@@ -393,12 +424,15 @@ impl NetLoader {
     }
 
     /// Apaga cookies criados desde `since_ms` (ms Unix; todos se `None`),
-    /// só do site de `host` se houver. Devolve quantos saíram.
+    /// só do site de `host` se houver (com os que terceiros guardaram dentro
+    /// dele). Devolve quantos saíram.
     pub fn clear_cookies_where(&self, since_ms: Option<i64>, host: Option<&str>) -> usize {
         let site = host.map(site_of_host);
         let n = self.inner.jar().remove_where(|c| {
             since_ms.map_or(true, |t| c.creation >= t)
-                && site.as_deref().map_or(true, |s| in_site(&c.domain, s))
+                && site
+                    .as_deref()
+                    .map_or(true, |s| in_site(&c.domain, s) || partition_of(c, s))
         });
         if n > 0 {
             self.inner.save_cookies();
@@ -423,7 +457,17 @@ impl NetLoader {
 
     /// Troca as preferências de privacidade (valem para os próximos pedidos).
     pub fn set_prefs(&self, p: NetPrefs) {
+        self.inner.transport.set_doh(p.doh.clone());
         *self.inner.prefs.write().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+
+    /// Confere cada redirecionamento antes de segui-lo (uma vez só: o
+    /// segundo registro é ignorado).
+    pub fn set_redirect_check(
+        &self,
+        f: impl Fn(&Request) -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        let _ = self.inner.redirect_check.set(Box::new(f));
     }
 
     pub fn prefs(&self) -> NetPrefs {
@@ -475,6 +519,26 @@ fn site_of_host(host: &str) -> String {
 }
 
 /// `domain` é o próprio site ou um subdomínio dele.
+/// O cookie fica na partição do site?
+fn partition_of(c: &cookies::Cookie, site: &str) -> bool {
+    c.partition
+        .split_once("://")
+        .is_some_and(|(_, host)| host == site)
+}
+
+/// Cookie comum, ou particionado dentro do próprio site.
+fn own_partition(c: &cookies::Cookie, site: &str) -> bool {
+    c.partition.is_empty() || partition_of(c, site)
+}
+
+/// O cookie que o próprio site vê com essa chave.
+fn same_cookie(c: &cookies::Cookie, name: &str, domain: &str, path: &str) -> bool {
+    c.name == name
+        && c.domain == domain
+        && c.path == path
+        && own_partition(c, &site_of_host(domain))
+}
+
 fn in_site(domain: &str, site: &str) -> bool {
     let d = domain.trim_start_matches('.').to_ascii_lowercase();
     d == site || d.ends_with(&format!(".{site}"))
@@ -695,18 +759,6 @@ impl Inner {
             .map_or_else(|e| e.into_inner().clone(), |p| p.clone())
     }
 
-    /// O pedido é de terceiros (outro site pedindo `req.url`) e as
-    /// preferências bloqueiam cookies nesse caso.
-    fn third_party_blocked(&self, req: &Request) -> bool {
-        if !self.prefs.read().is_ok_and(|p| p.block_third_party_cookies) {
-            return false;
-        }
-        match req.origin.as_deref() {
-            None => false,
-            Some(o) => site_of(o).is_none() || site_of(o) != site_of(&req.url),
-        }
-    }
-
     fn save_cookies(&self) {
         let Some(file) = &self.cookie_file else {
             return;
@@ -759,7 +811,8 @@ impl Inner {
     }
 
     /// Contexto dos cookies de um pedido.
-    fn cookie_context(&self, req: &Request) -> cookies::Context {
+    fn cookie_context<'a>(&self, req: &Request, top: &'a str) -> cookies::Context<'a> {
+        let top_level_nav = is_top_nav(req);
         let same_site = match &req.origin {
             None => true,
             Some(o) => site_of(o).is_some() && site_of(o) == site_of(&req.url),
@@ -767,17 +820,33 @@ impl Inner {
         cookies::Context {
             http: true,
             same_site,
-            top_level_nav: req.destination == Destination::Document
-                && req.mode == RequestMode::Navigate,
+            top_level_nav,
             safe_method: req.method == "GET" || req.method == "HEAD",
+            top,
+            plain: if same_site || top_level_nav {
+                cookies::Plain::Allow
+            } else {
+                match self.prefs.read() {
+                    Ok(p) if p.block_third_party_cookies => cookies::Plain::Block,
+                    Ok(p) if p.isolate_third_party_cookies => cookies::Plain::Isolate,
+                    _ => cookies::Plain::Allow,
+                }
+            },
+        }
+    }
+
+    /// Site da página aberta (`https://exemplo.com`), dono das partições de
+    /// cookies: numa navegação, o de destino. Os documentos embutidos não
+    /// fazem pedidos próprios, então quem pede é sempre a página de cima.
+    fn top_site(req: &Request) -> String {
+        match req.origin.as_deref() {
+            Some(o) if !is_top_nav(req) => site_key(o),
+            _ => site_key(&req.url),
         }
     }
 
     /// O pedido leva (e aceita) cookies?
     fn uses_cookies(&self, req: &Request) -> bool {
-        if self.third_party_blocked(req) {
-            return false;
-        }
         match req.credentials {
             Credentials::Omit => false,
             Credentials::SameOrigin => req
@@ -790,7 +859,8 @@ impl Inner {
 
     /// Guarda os `Set-Cookie` de uma resposta.
     fn take_cookies(&self, req: &Request, url: &Url, headers: &[(String, String)]) {
-        let ctx = self.cookie_context(req);
+        let top = Self::top_site(req);
+        let ctx = self.cookie_context(req, &top);
         let now = date::now_secs();
         let mut any = false;
         {
@@ -883,7 +953,8 @@ impl Inner {
             h.push(("upgrade-insecure-requests".into(), "1".into()));
         }
         if self.uses_cookies(cur) {
-            let ctx = self.cookie_context(cur);
+            let top = Self::top_site(cur);
+            let ctx = self.cookie_context(cur, &top);
             if let Some(c) = self.jar().get(url, ctx, date::now_secs()) {
                 h.push(("cookie".into(), c));
             }
@@ -1029,7 +1100,19 @@ impl Inner {
                 cur.headers
                     .retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
             }
+            // Clique num anúncio ou encurtador: o destino não recebe o
+            // identificador.
+            if is_top_nav(&cur)
+                && cur.method == "GET"
+                && self.prefs.read().is_ok_and(|p| p.strip_tracking)
+                && site_of(&next) != site_of(&cur.url)
+            {
+                next = tracking::strip(&next).unwrap_or(next);
+            }
             cur.url = next;
+            if let Some(check) = self.redirect_check.get() {
+                check(&cur)?;
+            }
             redirected = true;
         }
         Err(format!("redirecionamentos demais: {}", req.url))
@@ -1543,11 +1626,9 @@ impl Inner {
         if let Some(o) = &req.origin {
             headers.push(("Origin".into(), o.clone()));
         }
-        let ctx = self.cookie_context(&as_req);
-        let blocked = self.third_party_blocked(&as_req);
-        if let Some(c) = (!blocked)
-            .then(|| self.jar().get(&http_url, ctx, date::now_secs()))
-            .flatten()
+        let top = Self::top_site(&as_req);
+        let ctx = self.cookie_context(&as_req, &top);
+        if let Some(c) = self.jar().get(&http_url, ctx, date::now_secs())
         {
             headers.push(("Cookie".into(), c));
         }
@@ -1628,6 +1709,7 @@ fn file(url: &Url) -> Result<Resource, String> {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
         "ttf" => "font/ttf",
@@ -1768,7 +1850,7 @@ impl ResourceLoader for NetLoader {
         let c = self
             .inner
             .jar()
-            .get(&u, cookies::Context::script(), date::now_secs());
+            .get(&u, cookies::Context::script(&site_key(url)), date::now_secs());
         Some(c.unwrap_or_default())
     }
 
@@ -1780,7 +1862,7 @@ impl ResourceLoader for NetLoader {
             let changed =
                 self.inner
                     .jar()
-                    .set(&u, cookie, cookies::Context::script(), date::now_secs());
+                    .set(&u, cookie, cookies::Context::script(&site_key(url)), date::now_secs());
             if changed {
                 self.inner.maybe_save_cookies();
             }

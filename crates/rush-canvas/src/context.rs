@@ -33,11 +33,72 @@ const MAX_AREA: u64 = 1 << 28;
 /// Profundidade máxima da pilha de `save`.
 const MAX_STACK: usize = 1 << 16;
 
-/// Recorte: cobertura por pixel do bitmap inteiro e a caixa onde é > 0.
+/// Recorte: a caixa onde a cobertura é > 0 e, se ela não for 1 em toda a
+/// caixa, a cobertura por pixel (só da caixa: páginas com centenas de
+/// recortes pequenos não alocam o bitmap inteiro a cada um).
 #[derive(Clone, Debug)]
 struct Clip {
-    mask: Vec<f32>,
+    mask: Option<Vec<f32>>,
     rect: IRect,
+}
+
+impl Clip {
+    /// Cobertura da linha `y` (dentro da caixa); `None` = 1 em toda ela.
+    fn row(&self, y: i32) -> Option<&[f32]> {
+        let w = (self.rect.x1 - self.rect.x0) as usize;
+        let o = (y - self.rect.y0) as usize * w;
+        self.mask.as_ref().map(|m| &m[o..o + w])
+    }
+
+    /// Recorte por `m`, dentro do recorte `old`.
+    fn new(m: Option<&Mask>, old: Option<&Clip>) -> Clip {
+        match m {
+            Some(m) => Clip::of(m.rect(), &m.a, old),
+            None => Clip::EMPTY,
+        }
+    }
+
+    const EMPTY: Clip = Clip {
+        mask: None,
+        rect: IRect {
+            x0: 0,
+            y0: 0,
+            x1: 0,
+            y1: 0,
+        },
+    };
+
+    /// Recorte pela cobertura `a` da caixa `area`, dentro de `old`.
+    fn of(area: IRect, a: &[f32], old: Option<&Clip>) -> Clip {
+        let mut rect = area;
+        if let Some(c) = old {
+            rect = rect.intersect(&c.rect);
+        }
+        if rect.is_empty() {
+            return Clip::EMPTY;
+        }
+        let w = (area.x1 - area.x0) as usize;
+        let mut mask = Vec::with_capacity(((rect.x1 - rect.x0) * (rect.y1 - rect.y0)) as usize);
+        let mut full = true;
+        for y in rect.y0..rect.y1 {
+            let o = (y - area.y0) as usize * w;
+            let row = &a[o + (rect.x0 - area.x0) as usize..o + (rect.x1 - area.x0) as usize];
+            match old.and_then(|c| c.row(y).map(|r| (c.rect.x0, r))) {
+                Some((x0, prev)) => mask.extend(
+                    row.iter()
+                        .zip(&prev[(rect.x0 - x0) as usize..])
+                        .map(|(a, b)| a * b),
+                ),
+                None => mask.extend_from_slice(row),
+            }
+            let n = row.len();
+            full &= mask[mask.len() - n..].iter().all(|&k| k >= 1.0);
+        }
+        Clip {
+            mask: (!full).then_some(mask),
+            rect,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -572,27 +633,28 @@ impl Context2D {
         let canvas = self.canvas_rect();
         let polys = self.fill_shape(path);
         let mask = fill_polys(&polys, rule, canvas);
-        let w = self.img.width as usize;
-        let mut new = vec![0.0f32; w * self.img.height as usize];
-        let old = self.state.clip.clone();
-        let mut rect = IRect::new(0, 0, 0, 0);
-        if let Some(m) = &mask {
-            let r = match &old {
-                Some(c) => m.rect().intersect(&c.rect),
-                None => m.rect(),
-            };
-            if !r.is_empty() {
-                rect = r;
-                for y in r.y0..r.y1 {
-                    for x in r.x0..r.x1 {
-                        let i = y as usize * w + x as usize;
-                        let prev = old.as_ref().map_or(1.0, |c| c.mask[i]);
-                        new[i] = m.at(x, y) * prev;
-                    }
-                }
-            }
+        let new = Clip::new(mask.as_ref(), self.state.clip.as_deref());
+        self.state.clip = Some(Arc::new(new));
+    }
+
+    /// Intersecta o recorte com uma cobertura (0..1) do bitmap inteiro, linha
+    /// a linha (máscaras suaves do PDF).
+    pub fn clip_mask(&mut self, a: &[f32]) {
+        if a.len() != self.img.px.len() {
+            return;
         }
-        self.state.clip = Some(Arc::new(Clip { mask: new, rect }));
+        let new = Clip::of(self.canvas_rect(), a, self.state.clip.as_deref());
+        self.state.clip = Some(Arc::new(new));
+    }
+
+    /// Caixa do recorte atual em px do bitmap: `(x0, y0, x1, y1)`, vazia se
+    /// nada mais aparece.
+    pub fn clip_bounds(&self) -> (i32, i32, i32, i32) {
+        let r = match &self.state.clip {
+            Some(c) => c.rect,
+            None => self.canvas_rect(),
+        };
+        (r.x0, r.y0, r.x1, r.y1)
     }
 
     /// Ponto (em px do canvas, sem a transformação) dentro do caminho.
@@ -641,13 +703,12 @@ impl Context2D {
             return;
         };
         let iw = self.img.width as usize;
-        let clip = self.state.clip.clone();
-        for y in m.y0..m.y0 + m.h as i32 {
-            let Some(row) = m.row(y) else { continue };
-            for (i, &c) in row.iter().enumerate() {
-                let x = m.x0 as usize + i;
-                let idx = y as usize * iw + x;
-                let k = c * clip.as_ref().map_or(1.0, |cl| cl.mask[idx]);
+        let area = Clip::new(Some(&m), self.state.clip.as_deref());
+        for y in area.rect.y0..area.rect.y1 {
+            let row = area.row(y);
+            for x in area.rect.x0..area.rect.x1 {
+                let idx = y as usize * iw + x as usize;
+                let k = row.map_or(1.0, |r| r[(x - area.rect.x0) as usize]);
                 if k >= 1.0 {
                     self.img.px[idx] = 0;
                 } else if k > 0.0 {
@@ -1039,16 +1100,14 @@ impl Context2D {
                 shader.shade_row(sx0, y, &mut row[..(sx1 - sx0) as usize]);
             }
             let line = &mut self.img.px[y as usize * w..(y as usize + 1) * w];
-            let crow = clip
-                .as_ref()
-                .map(|c| &c.mask[y as usize * w..(y as usize + 1) * w]);
+            let crow = clip.as_ref().and_then(|c| Some((c.rect.x0, c.row(y)?)));
             let (xa, xb) = if bounded {
                 (sx0, sx1)
             } else {
                 (region.x0, region.x1)
             };
             for x in xa..xb {
-                let k = crow.map_or(1.0, |c| c[x as usize]);
+                let k = crow.map_or(1.0, |(x0, c)| c[(x - x0) as usize]);
                 if k <= 0.0 {
                     continue;
                 }

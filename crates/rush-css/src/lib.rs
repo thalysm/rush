@@ -347,6 +347,9 @@ pub struct Stylesheet {
     /// De onde a folha veio (URL de um `<link>`); `None` para `<style>` e
     /// folhas criadas pelo JS. Só informativo (ferramentas de desenvolvedor).
     pub href: Option<Box<str>>,
+    /// Folha do usuário (bloqueador de anúncios): na cascata vale como as
+    /// do navegador, então o `!important` dela vence o da página.
+    pub user: bool,
 }
 
 /// Precedência das camadas de um conjunto de folhas: para cada folha, a
