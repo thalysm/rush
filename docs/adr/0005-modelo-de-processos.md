@@ -243,6 +243,13 @@ MEDICOES
   na porta (por exemplo fluxos ou WebSocket) precisam de mensagens no
   protocolo para funcionar no renderer.
 
+## Preenchimento e envio de formulário
+
+As mensagens 120 (`Fill`, nos dois sentidos) e 121 (`NavigatePost`) seguem a mesma regra
+dos cookies: a origem sai da trava do navegador, e a mensagem de uma navegação que já
+acabou é descartada. `NavigatePost` só aceita os três tipos que um formulário manda; outro
+encerra o processo. Detalhes no [ADR 0017](0017-cofre-de-senhas.md).
+
 ## Lacunas
 
 - Rede não bloqueada na sandbox (AppContainer) e sem *win32k lockdown*.

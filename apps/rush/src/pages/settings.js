@@ -530,6 +530,15 @@
        { key: 'privacy.clear_history_on_exit', type: 'switch', label: 'Apagar o histórico ao fechar' },
        { type: 'clearnow', label: 'Apagar agora', desc: 'Não dá para desfazer.' }]
     ] },
+    { id: 'senhas', key: 'autofill', ico: 'E', title: 'Senhas e preenchimento', lead: 'Guardados cifrados neste computador. O Rush só preenche quando você escolhe no menu do campo.', groups: [
+      [{ key: 'autofill.offer_save', type: 'switch', label: 'Oferecer para salvar senhas', desc: 'Pergunta depois de um login que deu certo.' },
+       { key: 'autofill.passwords', type: 'switch', label: 'Preencher senhas', desc: 'Mostra as contas do site no campo de login e sugere senhas fortes no cadastro.' },
+       { key: 'autofill.addresses', type: 'switch', label: 'Preencher endereços e contatos', desc: 'Nome, e-mail, telefone e endereço.' },
+       { type: 'links', label: 'Gerenciar', desc: 'Ver, editar, apagar, exportar e importar CSV.', links: [['Senhas…', 'about:passwords'], ['Endereços…', 'about:passwords#enderecos']] }]
+    ] },
+    { id: 'importar', key: null, ico: 'M', title: 'Importar de outro navegador', lead: 'Favoritos e histórico de quem você usava antes.', groups: [
+      [{ type: 'import', label: 'Importar favoritos e histórico', desc: 'chrome edge brave opera vivaldi firefox trazer desfazer' }]
+    ] },
     { id: 'permissoes', key: null, ico: 'S', title: 'Permissões dos sites', lead: 'O que você permitiu ou bloqueou em cada site. Revogar faz o site perguntar de novo.', groups: [
       [{ type: 'permissions', label: 'Permissões dos sites', desc: 'notificações localização câmera microfone área de transferência armazenamento revogar' }]
     ] },
@@ -595,6 +604,10 @@
           mk('Histórico', ['history'], 'Histórico apagado.'),
           mk('Tudo', ['cookies', 'cache', 'history'], 'Cookies, cache e histórico apagados.')]), update: function () {} };
       }
+      case 'links':
+        return { el: h('div', { class: 'inline' }, item.links.map(function (l) {
+          return h('button', { type: 'button', class: 'btn small', text: l[0], onclick: function () { R.open(l[1]); } });
+        })), update: function () {} };
       default: return { el: h('span'), update: function () {} };
     }
   }
@@ -805,6 +818,10 @@
           } else if (item.type === 'browser') {
             ctl = defaultBrowser();
             row = ctl.el;
+          } else if (item.type === 'import') {
+            row = h('div', {});
+            rushImport(row, toast);
+            ctl = { el: row, update: function () {} };
           } else if (item.type === 'permissions') {
             ctl = sitePermissions();
             row = ctl.el;
@@ -884,6 +901,7 @@
     st.setProperty('--active', T.active);
     st.setProperty('--accent', T.accent);
     st.setProperty('--on-accent', T.onAccent);
+    st.setProperty('--danger', T.danger);
     st.setProperty('--field', T.field);
     st.setProperty('--field-focus', T.fieldFocus);
     st.setProperty('--outline', T.outline);

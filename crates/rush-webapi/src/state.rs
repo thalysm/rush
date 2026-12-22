@@ -679,6 +679,8 @@ pub(crate) struct State {
     pub focus_visible: bool,
     /// Posição do cursor / seleção por nó de texto: `(âncora, cursor)` em índices de `char`.
     pub carets: HashMap<NodeId, (usize, usize)>,
+    /// Campos de login e de endereço.
+    pub(crate) autofill: crate::autofill::Track,
     /// Texto provisório do IME.
     pub composing: Option<crate::compose::Composing>,
     /// Nó editável cujo valor mudou desde que recebeu foco (dispara `change` no `blur`).
@@ -888,6 +890,7 @@ impl State {
             carets: HashMap::new(),
             composing: None,
             dirty_value: None,
+            autofill: Default::default(),
             clipboard_out: None,
             selection_text: String::new(),
             selection_seq: 0,

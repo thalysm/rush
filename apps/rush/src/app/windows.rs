@@ -790,6 +790,7 @@ impl Browser {
         } else {
             self.session.flush();
         }
+        crate::passwords::on_exit();
         settings::store().flush();
         session::forget_recover();
         self.running.finish();

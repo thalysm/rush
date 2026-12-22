@@ -9,6 +9,7 @@
 //! Importar e exportar usam o formato HTML "Netscape Bookmark File", o que
 //! Chrome, Firefox, Edge e Safari exportam e importam.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -480,86 +481,223 @@ impl Bookmarks {
     /// Importa um arquivo "Netscape Bookmark File". A barra do arquivo
     /// (`PERSONAL_TOOLBAR_FOLDER`) vai para a nossa barra se ela estiver
     /// vazia, e os "outros favoritos" (`UNFILED_BOOKMARKS_FOLDER`) para os
-    /// nossos se eles estiverem vazios; o resto entra numa pasta nova
-    /// "Importados" em "Outros favoritos". Devolve quantos favoritos entraram.
+    /// nossos se eles estiverem vazios; o resto entra na pasta "Importados"
+    /// de "Outros favoritos". O que já é favorito não entra de novo. Devolve
+    /// quantos entraram.
     pub fn import_netscape(&mut self, html: &str) -> usize {
-        let parsed = parse_netscape(html);
+        let seen = self.urls();
         let bar_empty = self.bar().is_empty();
         let other_empty = self.get(OTHER).is_some_and(|n| n.children().is_empty());
-        let mut count = 0;
-        let mut import_folder: Option<u64> = None;
-        let target = |s: &mut Bookmarks, import_folder: &mut Option<u64>| -> u64 {
-            if let Some(f) = *import_folder {
-                return f;
-            }
-            let f = s.add_folder(OTHER, "Importados", None).unwrap_or(OTHER);
-            *import_folder = Some(f);
-            f
-        };
-        for item in parsed {
+        let mut m = Merge::default();
+        let mut rest = Vec::new();
+        for item in parse_netscape(html) {
             match item {
                 Parsed::Folder {
                     special: Special::Toolbar,
                     children,
                     ..
-                } if bar_empty => count += self.insert_parsed(BAR, children),
+                } if bar_empty => self.merge_into(BAR, children, &seen, &mut m),
                 Parsed::Folder {
                     special: Special::Unfiled,
                     children,
                     ..
-                } if other_empty => count += self.insert_parsed(OTHER, children),
-                other => {
-                    let t = target(self, &mut import_folder);
-                    count += self.insert_parsed(t, vec![other]);
-                }
+                } if other_empty => self.merge_into(OTHER, children, &seen, &mut m),
+                other => rest.push(other),
             }
+        }
+        if !rest.is_empty() {
+            let folder = Parsed::Folder {
+                title: "Importados".into(),
+                added: None,
+                special: Special::None,
+                children: rest,
+            };
+            self.merge_into(OTHER, vec![folder], &seen, &mut m);
         }
         self.changed();
-        count
+        m.links
     }
 
-    fn insert_parsed(&mut self, parent: u64, items: Vec<Parsed>) -> usize {
-        let mut count = 0;
+    /// Junta uma lista lida de outro navegador: a barra na nossa barra, o
+    /// resto em "Outros favoritos". Pastas de mesmo nome no mesmo lugar viram
+    /// uma só e um endereço que já é favorito, em qualquer pasta, não entra
+    /// de novo.
+    pub fn merge(&mut self, items: Vec<Parsed>) -> Merge {
+        let seen = self.urls();
+        let mut m = Merge::default();
         for item in items {
             match item {
-                Parsed::Link { title, url, added } => {
-                    let node = Node {
-                        id: self.alloc(),
-                        title: clean_title(&title, &url),
-                        added: added.unwrap_or_else(json::now_secs),
-                        kind: Kind::Url(url),
-                    };
-                    if let Some(kids) = self.root.find_mut(parent).and_then(Node::children_mut) {
-                        kids.push(node);
-                        count += 1;
-                    }
-                }
                 Parsed::Folder {
-                    title,
-                    added,
+                    special: Special::Toolbar,
                     children,
                     ..
-                } => {
-                    let node = Node {
-                        id: self.alloc(),
-                        title: if title.is_empty() {
-                            "Pasta".into()
-                        } else {
-                            title
-                        },
-                        added: added.unwrap_or_else(json::now_secs),
-                        kind: Kind::Folder(Vec::new()),
-                    };
-                    let id = node.id;
-                    if let Some(kids) = self.root.find_mut(parent).and_then(Node::children_mut) {
-                        kids.push(node);
-                        count += self.insert_parsed(id, children);
-                    }
-                }
+                } => self.merge_into(BAR, children, &seen, &mut m),
+                Parsed::Folder {
+                    special: Special::Unfiled,
+                    children,
+                    ..
+                } => self.merge_into(OTHER, children, &seen, &mut m),
+                other => self.merge_into(OTHER, vec![other], &seen, &mut m),
             }
         }
-        count
+        if !m.ids.is_empty() {
+            self.changed();
+        }
+        m
     }
+
+    /// Tira o que [`Bookmarks::merge`] pôs e ainda está aqui. Uma pasta que
+    /// a pessoa usou depois fica. Devolve quantos favoritos saíram.
+    pub fn unmerge(&mut self, ids: &HashSet<u64>) -> usize {
+        fn go(n: &mut Node, ids: &HashSet<u64>) -> usize {
+            let Some(kids) = n.children_mut() else {
+                return 0;
+            };
+            let mut out: usize = kids.iter_mut().map(|k| go(k, ids)).sum();
+            kids.retain(|k| {
+                let drop = ids.contains(&k.id) && k.children().is_empty();
+                out += usize::from(drop && !k.is_folder());
+                !drop
+            });
+            out
+        }
+        let n = go(&mut self.root, ids);
+        self.changed();
+        n
+    }
+
+    fn urls(&self) -> HashSet<String> {
+        let mut all = Vec::new();
+        self.root.walk(&mut all);
+        all.iter()
+            .filter_map(|n| n.url().map(str::to_string))
+            .collect()
+    }
+
+    fn merge_into(
+        &mut self,
+        parent: u64,
+        items: Vec<Parsed>,
+        seen: &HashSet<String>,
+        m: &mut Merge,
+    ) {
+        let next = &mut self.next_id;
+        if let Some(n) = self.root.find_mut(parent) {
+            merge_node(n, items, seen, next, m, 2);
+        }
+    }
+}
+
+/// O que uma junção pôs.
+#[derive(Debug, Default, PartialEq)]
+pub struct Merge {
+    pub links: usize,
+    /// Já eram favoritos.
+    pub same: usize,
+    /// Ids novos (favoritos e pastas).
+    pub ids: Vec<u64>,
+}
+
+/// Mais fundo que isto o arquivo do perfil não se lê de volta (o JSON tem
+/// teto de aninhamento): o que vier abaixo fica nesta pasta.
+const MAX_DEPTH: usize = 24;
+
+fn merge_node(
+    at: &mut Node,
+    items: Vec<Parsed>,
+    seen: &HashSet<String>,
+    next: &mut u64,
+    m: &mut Merge,
+    depth: usize,
+) {
+    /// Sobra algo desta pasta? (Vazia no arquivo, ela vem vazia.)
+    fn worth(items: &[Parsed], seen: &HashSet<String>) -> bool {
+        items.is_empty()
+            || items.iter().any(|i| match i {
+                Parsed::Link { url, .. } => !seen.contains(url),
+                Parsed::Folder { children, .. } => worth(children, seen),
+            })
+    }
+    let mut deeper: Vec<Parsed> = Vec::new();
+    let Some(kids) = at.children_mut() else {
+        return;
+    };
+    for item in items {
+        match item {
+            Parsed::Link { title, url, added } => {
+                if seen.contains(&url) {
+                    m.same += 1;
+                    continue;
+                }
+                let n = Node {
+                    id: take_id(next),
+                    title: clean_title(&title, &url),
+                    added: added.unwrap_or_else(json::now_secs),
+                    kind: Kind::Url(url),
+                };
+                m.ids.push(n.id);
+                m.links += 1;
+                kids.push(n);
+            }
+            Parsed::Folder {
+                title,
+                added,
+                children,
+                ..
+            } => {
+                if depth >= MAX_DEPTH {
+                    deeper.extend(children);
+                    continue;
+                }
+                let title: String = title.trim().chars().take(500).collect();
+                let title = if title.is_empty() {
+                    "Pasta".to_string()
+                } else {
+                    title
+                };
+                let old = kids
+                    .iter()
+                    .position(|k| k.is_folder() && k.title == title);
+                let i = match old {
+                    Some(i) => i,
+                    None if !worth(&children, seen) => {
+                        m.same += links_in(&children);
+                        continue;
+                    }
+                    None => {
+                        let n = Node {
+                            id: take_id(next),
+                            title,
+                            added: added.unwrap_or_else(json::now_secs),
+                            kind: Kind::Folder(Vec::new()),
+                        };
+                        m.ids.push(n.id);
+                        kids.push(n);
+                        kids.len() - 1
+                    }
+                };
+                merge_node(&mut kids[i], children, seen, next, m, depth + 1);
+            }
+        }
+    }
+    if !deeper.is_empty() {
+        merge_node(at, deeper, seen, next, m, depth);
+    }
+}
+
+fn take_id(next: &mut u64) -> u64 {
+    *next += 1;
+    *next - 1
+}
+
+fn links_in(items: &[Parsed]) -> usize {
+    items
+        .iter()
+        .map(|i| match i {
+            Parsed::Link { .. } => 1,
+            Parsed::Folder { children, .. } => links_in(children),
+        })
+        .sum()
 }
 
 fn clean_title(title: &str, url: &str) -> String {
@@ -600,7 +738,7 @@ fn unescape_html(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        let Some(end) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -634,15 +772,17 @@ fn unescape_html(s: &str) -> String {
     out
 }
 
+/// Pasta especial do outro navegador.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Special {
+pub enum Special {
     None,
     Toolbar,
     Unfiled,
 }
 
-#[derive(Debug)]
-enum Parsed {
+/// Favoritos de fora, antes de entrar na árvore.
+#[derive(Debug, PartialEq)]
+pub enum Parsed {
     Link {
         title: String,
         url: String,
@@ -697,6 +837,8 @@ fn parse_netscape(html: &str) -> Vec<Parsed> {
     let mut pending: Option<PendingFolder> = None;
     let mut i = 0;
     let mut opened_root = false;
+    // Listas abertas além do teto: o que têm fica na última pasta.
+    let mut flat = 0usize;
     while let Some(off) = html[i..].find('<') {
         let start = i + off;
         let Some(end_off) = html[start..].find('>') else {
@@ -717,12 +859,17 @@ fn parse_netscape(html: &str) -> Vec<Parsed> {
                 if !opened_root && pending.is_none() {
                     // A `<DL>` de fora: a própria raiz.
                     opened_root = true;
+                } else if stack.len() >= 64 {
+                    flat += 1;
+                    pending = None;
                 } else {
                     stack.push((pending.take(), Vec::new()));
                 }
             }
             ("dl", true) => {
-                if stack.len() > 1 {
+                if flat > 0 {
+                    flat -= 1;
+                } else if stack.len() > 1 {
                     if let Some((Some((title, added, special)), children)) = stack.pop() {
                         if let Some(top) = stack.last_mut() {
                             top.1.push(Parsed::Folder {
@@ -761,7 +908,7 @@ fn parse_netscape(html: &str) -> Vec<Parsed> {
             ("a", false) => {
                 let text_end = html[i..].find("</").map_or(html.len(), |e| i + e);
                 let title = unescape_html(html[i..text_end].trim());
-                if let Some(url) = attr(tag, "HREF").filter(|u| !u.is_empty()) {
+                if let Some(url) = attr(tag, "HREF").filter(|u| from_file(u)) {
                     let added = attr(tag, "ADD_DATE").and_then(|v| v.parse().ok());
                     if let Some(top) = stack.last_mut() {
                         top.1.push(Parsed::Link { title, url, added });
@@ -786,6 +933,12 @@ fn parse_netscape(html: &str) -> Vec<Parsed> {
         }
     }
     stack.pop().map(|(_, v)| v).unwrap_or_default()
+}
+
+/// Endereço que um arquivo de fora pode trazer (nada de `javascript:`).
+fn from_file(url: &str) -> bool {
+    let l = url.to_ascii_lowercase();
+    l.starts_with("file:") || crate::import::browsers::importable(url)
 }
 
 trait FolderHead {

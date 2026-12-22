@@ -101,8 +101,8 @@ ou em branco. Causas principais:
 
 ## Onda 3 (na fila)
 
-- Gerenciador de senhas e preenchimento automático pela proteção do Windows.
-- Importar favoritos e histórico de outros navegadores.
+- ~~Gerenciador de senhas, preenchimento e importação de outros navegadores~~: feito
+  ([ADR 0017](adr/0017-cofre-de-senhas.md)). Faltam cartões e o preenchimento em `iframe`.
 - Acessibilidade (UI Automation), corretor ortográfico do Windows, tradução.
 - Geolocalização, câmera e microfone reais; WebRTC; Web Audio.
 - Composição e WebGL por GPU (precisa de ADR), HTTP/3, extensões.

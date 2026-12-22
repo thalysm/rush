@@ -14,8 +14,15 @@ publish.workspace = true
 # notificações (toasts) e dos controles de mídia do sistema (SMTC).
 [target.'cfg(windows)'.dependencies]
 # Impressão: impressoras do spooler e documento GDI (`print.rs`).
-windows-sys = { workspace = true, features = ["Win32_Graphics_Printing", "Win32_Storage_Xps", "Win32_Globalization"] }
-windows.workspace = true
+# Confirmar a pessoa pela credencial do Windows (`win/verify.rs`).
+windows-sys = { workspace = true, features = [
+    "Win32_Globalization",
+    "Win32_Graphics_Printing",
+    "Win32_Security_Credentials",
+    "Win32_Storage_Xps",
+] }
+# `Security_Credentials_UI`: o pedido do Windows Hello.
+windows = { workspace = true, features = ["Security_Credentials_UI"] }
 # Exigido pelo `#[implement]` (alvo de arrastar e soltar, `win/drop.rs`).
 windows-core.workspace = true
 

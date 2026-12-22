@@ -79,6 +79,18 @@ pub enum HostEvent {
     Hung(bool),
     /// A página começou (`true`) ou parou de tocar som (ícone na aba).
     Audio(bool),
+    /// Formulário enviado por `POST`: endereço, corpo e de onde veio
+    /// (endereço e origem da trava, nunca da mensagem).
+    Form {
+        url: String,
+        post: rush_ipc::PostBody,
+        from: (String, Option<String>),
+    },
+    /// Campos de login e de endereço, com a origem da trava.
+    Fill {
+        origin: String,
+        event: rush_ipc::FillEvent,
+    },
 }
 
 pub type Sink = Arc<dyn Fn(u64, HostEvent) + Send + Sync>;
@@ -101,6 +113,8 @@ struct Shared {
     dead: AtomicBool,
     child: Option<rush_sys::Child>,
     nav_gen: AtomicU64,
+    /// Navegação do documento da trava (muda junto com ela).
+    nav: AtomicU64,
     in_flight: AtomicUsize,
     streams: Mutex<HashMap<u32, Arc<AtomicBool>>>,
     sockets: Mutex<HashMap<u32, Arc<dyn SocketHandle>>>,
@@ -264,6 +278,7 @@ impl Host {
             dead: AtomicBool::new(false),
             child,
             nav_gen: AtomicU64::new(0),
+            nav: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
             streams: Mutex::new(HashMap::new()),
             sockets: Mutex::new(HashMap::new()),
@@ -410,6 +425,7 @@ impl Host {
         });
         if let Ok(mut l) = self.shared.lock.lock() {
             *l = Some(final_url);
+            self.shared.nav.store(nav, Ordering::SeqCst);
         }
         // Documento novo: a ativação do usuário e a contagem do bloqueador
         // recomeçam.
@@ -420,6 +436,11 @@ impl Host {
             entries: storage_entries,
         });
         self.send(&ToRenderer::Commit(commit));
+    }
+
+    /// Origem do documento, se ele ainda é o da navegação `nav`.
+    pub fn fill_origin(&self, nav: u64) -> Option<String> {
+        fill_origin(&self.shared, nav)
     }
 
     /// Como mandar mensagens a este renderer de outra thread (eventos de
@@ -820,6 +841,29 @@ fn spawn_reader(
                             }
                         }
                     }
+                    ToBrowser::NavigatePost { post, .. } if !form_type(&post.content_type) => {
+                        shared.hostile("formulário com tipo que formulário não manda");
+                        break;
+                    }
+                    ToBrowser::NavigatePost { url, post } => {
+                        let at = shared.lock.lock().ok().and_then(|l| l.clone());
+                        if let Some(at) = at {
+                            let origin = origin_of(&at);
+                            (shared.sink)(
+                                shared.id,
+                                HostEvent::Form {
+                                    url,
+                                    post,
+                                    from: (at, origin),
+                                },
+                            );
+                        }
+                    }
+                    ToBrowser::Fill(event) => {
+                        if let Some(origin) = fill_origin(&shared, event.nav) {
+                            (shared.sink)(shared.id, HostEvent::Fill { origin, event });
+                        }
+                    }
                     // Canal das páginas internas: só de um processo travado
                     // numa delas (about:settings e afins).
                     ToBrowser::Privileged(_)
@@ -836,10 +880,14 @@ fn spawn_reader(
                     ToBrowser::Privileged(text) if is_data_call(&shared, &text) => {
                         let sh = Arc::clone(&shared);
                         let l = Arc::clone(&loader);
+                        let at = shared.lock.lock().ok().and_then(|l| l.clone());
                         let _ = std::thread::Builder::new()
                             .name("rush-internal".into())
                             .spawn(move || {
-                                if let Some(reply) = crate::internal_api::handle_call(&l, &text) {
+                                let at = at.unwrap_or_default();
+                                if let Some(reply) =
+                                    crate::internal_api::route(&l, sh.id, &at, &text)
+                                {
                                     sh.send(&ToRenderer::Privileged(reply));
                                 }
                             });
@@ -878,6 +926,17 @@ fn cookie_allowed(shared: &Shared, url: &str) -> bool {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
+}
+
+/// A origem que vale para um aviso de preenchimento: a da trava, e só se
+/// quem fala é o documento atual. O aviso de um documento que já saiu não
+/// vai parar na conta do seguinte.
+fn fill_origin(shared: &Shared, nav: u64) -> Option<String> {
+    let lock = shared.lock.lock().ok()?;
+    if shared.nav.load(Ordering::SeqCst) != nav {
+        return None;
+    }
+    rush_vault::origin_of(lock.as_deref()?)
 }
 
 // --------------------------------------------------------- serviço de rede
@@ -1476,68 +1535,103 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
         });
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        let mut sink = NavSink::default();
-        // Service Worker ativo para a URL responde primeiro (quebrado ou
-        // lento, a navegação segue pela rede); a resposta passa pelo mesmo
-        // sink, então anexos viram download nos dois caminhos.
-        let r = match crate::sw::intercept_navigation(url) {
-            Some(res) => {
-                if sink.head(&res) {
-                    sink.data(&res.body);
-                }
-                Ok(())
-            }
-            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let req = Request {
-                    mode: RequestMode::Navigate,
-                    ..Request::get(url)
-                };
-                loader.request_streaming(&req, &mut sink)
-            }))
-            .unwrap_or_else(|_| Err("falha interna da rede".into())),
+        let req = Request {
+            mode: RequestMode::Navigate,
+            ..Request::get(url)
         };
-        if sink.canceled {
-            // Como um download, mas sem arquivo: a aba fica onde estava.
-            let head = sink.head.unwrap_or_default();
-            return Ok(NavFetch {
-                resource: Resource {
-                    url: head.url,
-                    status: head.status,
-                    content_type: String::new(),
-                    body: Vec::new(),
-                },
-                attachment: Some(sink.name),
-            });
+        return fetch_navigation(loader, &req);
+    }
+    fetch_document(loader, url).map(|resource| NavFetch {
+        resource,
+        attachment: None,
+    })
+}
+
+/// Um formulário enviado por `POST` pela aba. `from`: endereço e origem de
+/// quem enviou, pela trava do navegador.
+pub fn fetch_form(
+    loader: &AppLoader,
+    url: &str,
+    post: rush_ipc::PostBody,
+    from: (String, Option<String>),
+) -> Result<NavFetch, String> {
+    let mut req = Request::new("POST", url);
+    req.mode = RequestMode::Navigate;
+    req.headers.push(("content-type".into(), post.content_type));
+    req.body = Some(post.body);
+    req.origin = Some(from.1.unwrap_or_else(|| "null".into()));
+    req.referrer = from.0.starts_with("http").then_some(from.0);
+    fetch_navigation(loader, &req)
+}
+
+/// Os tipos que um formulário manda. Outro qualquer (JSON, por exemplo)
+/// passaria por cima do CORS.
+fn form_type(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    !t.contains(['\r', '\n'])
+        && (t == "application/x-www-form-urlencoded"
+            || t == "text/plain"
+            || t.starts_with("multipart/form-data; boundary="))
+}
+
+/// O pedido de uma navegação `http(s)`.
+fn fetch_navigation(loader: &AppLoader, req: &Request) -> Result<NavFetch, String> {
+    let mut sink = NavSink::default();
+    // Service Worker ativo para a URL responde primeiro (quebrado ou
+    // lento, a navegação segue pela rede); a resposta passa pelo mesmo
+    // sink, então anexos viram download nos dois caminhos.
+    let hit = (req.method == "GET")
+        .then(|| crate::sw::intercept_navigation(&req.url))
+        .flatten();
+    let r = match hit {
+        Some(res) => {
+            if sink.head(&res) {
+                sink.data(&res.body);
+            }
+            Ok(())
         }
-        if let Some(dl) = sink.download.take() {
-            // O corpo foi para o arquivo; o fim (ou a falha) fecha o download.
-            dl.complete(r);
-            let head = sink.head.unwrap_or_default();
-            return Ok(NavFetch {
-                resource: Resource {
-                    url: head.url,
-                    status: head.status,
-                    content_type: String::new(),
-                    body: Vec::new(),
-                },
-                attachment: Some(sink.name),
-            });
-        }
-        r?;
-        let head = sink.head.ok_or("resposta sem cabeçalho")?;
-        let content_type = head.header("content-type").unwrap_or_default();
+        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loader.request_streaming(req, &mut sink)
+        }))
+        .unwrap_or_else(|_| Err("falha interna da rede".into())),
+    };
+    if sink.canceled {
+        // Como um download, mas sem arquivo: a aba fica onde estava.
+        let head = sink.head.unwrap_or_default();
         return Ok(NavFetch {
             resource: Resource {
                 url: head.url,
                 status: head.status,
-                content_type,
-                body: sink.body,
+                content_type: String::new(),
+                body: Vec::new(),
             },
-            attachment: None,
+            attachment: Some(sink.name),
         });
     }
-    fetch_document(loader, url).map(|resource| NavFetch {
-        resource,
+    if let Some(dl) = sink.download.take() {
+        // O corpo foi para o arquivo; o fim (ou a falha) fecha o download.
+        dl.complete(r);
+        let head = sink.head.unwrap_or_default();
+        return Ok(NavFetch {
+            resource: Resource {
+                url: head.url,
+                status: head.status,
+                content_type: String::new(),
+                body: Vec::new(),
+            },
+            attachment: Some(sink.name),
+        });
+    }
+    r?;
+    let head = sink.head.ok_or("resposta sem cabeçalho")?;
+    let content_type = head.header("content-type").unwrap_or_default();
+    Ok(NavFetch {
+        resource: Resource {
+            url: head.url,
+            status: head.status,
+            content_type,
+            body: sink.body,
+        },
         attachment: None,
     })
 }
@@ -1648,6 +1742,168 @@ mod tests {
                 for d in [Destination::Fetch, Destination::Other, Destination::Script] {
                     let r = Request::subresource(u, d, None);
                     assert!(police(lock, r).is_err(), "{u} de {lock:?}");
+                }
+            }
+        }
+    }
+
+    /// Um renderer comprometido: escreve o que quiser no canal, do outro
+    /// lado do leitor de verdade.
+    struct Hostile {
+        shared: Arc<Shared>,
+        to_host: rush_ipc::MemWriter,
+        from_host: rush_ipc::MemReader,
+        got: std::sync::mpsc::Receiver<HostEvent>,
+    }
+
+    impl Hostile {
+        fn at(lock: &str, nav: u64) -> Hostile {
+            let (r_in, w_in) = rush_ipc::mem_pipe();
+            let (r_out, w_out) = rush_ipc::mem_pipe();
+            let (tx, got) = std::sync::mpsc::channel();
+            let tx = Mutex::new(tx);
+            let shared = Arc::new(Shared {
+                netlog: Arc::default(),
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                writer: Mutex::new(Some(Box::new(w_in))),
+                lock: Mutex::new(Some(lock.into())),
+                hello: AtomicBool::new(true),
+                ping: Mutex::new(None),
+                last_ping: Mutex::new(Instant::now()),
+                ping_seq: AtomicU64::new(0),
+                ask_hung: AtomicBool::new(false),
+                panic: Mutex::new(None),
+                hung: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+                child: None,
+                nav_gen: AtomicU64::new(0),
+                nav: AtomicU64::new(nav),
+                in_flight: AtomicUsize::new(0),
+                streams: Mutex::new(HashMap::new()),
+                sockets: Mutex::new(HashMap::new()),
+                sink: Arc::new(move |_, ev| {
+                    let _ = tx.lock().unwrap().send(ev);
+                }),
+                gone_sent: AtomicBool::new(false),
+                audio: Arc::default(),
+            });
+            let loader = Arc::new(AppLoader::shared());
+            spawn_reader(shared.clone(), Box::new(r_out), loader).unwrap();
+            Hostile {
+                shared,
+                to_host: w_out,
+                from_host: r_in,
+                got,
+            }
+        }
+
+        fn say(&mut self, m: &ToBrowser) {
+            write_message(&mut self.to_host, &m.encode()).unwrap();
+        }
+
+        fn next(&self) -> HostEvent {
+            self.got.recv_timeout(Duration::from_secs(10)).unwrap()
+        }
+    }
+
+    fn submitted(nav: u64, username: &str) -> ToBrowser {
+        ToBrowser::Fill(rush_ipc::FillEvent {
+            nav,
+            what: rush_ipc::fill::FillWhat::Submitted {
+                username: username.into(),
+                password: rush_ipc::fill::Hidden("s".into()),
+                new: false,
+            },
+        })
+    }
+
+    #[test]
+    fn fill_events_get_their_origin_from_the_lock() {
+        let mut r = Hostile::at("https://golpe.test:8443/entrar", 7);
+        // De outro documento (já saiu, ou inventado): descartado.
+        r.say(&submitted(6, "velho"));
+        r.say(&submitted(0, "zero"));
+        r.say(&submitted(7, "certo"));
+        match r.next() {
+            HostEvent::Fill { origin, event } => {
+                assert_eq!(origin, "https://golpe.test:8443");
+                assert!(matches!(event.what,
+                    rush_ipc::fill::FillWhat::Submitted { ref username, .. } if username == "certo"));
+            }
+            _ => panic!("esperava o preenchimento"),
+        }
+        // A navegação trocou: o que era certo deixou de ser.
+        assert_eq!(
+            fill_origin(&r.shared, 7).as_deref(),
+            Some("https://golpe.test:8443")
+        );
+        r.shared.nav.store(8, Ordering::SeqCst);
+        assert_eq!(fill_origin(&r.shared, 7), None);
+    }
+
+    #[test]
+    fn pages_without_an_origin_have_no_fill() {
+        for lock in ["about:passwords", "about:blank", "file:///C:/a.html", "data:text/html,x"] {
+            let mut r = Hostile::at(lock, 1);
+            r.say(&submitted(1, "x"));
+            r.say(&ToBrowser::Reload);
+            assert!(
+                matches!(r.next(), HostEvent::Msg(ToBrowser::Reload)),
+                "{lock}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_form_says_where_it_came_from_by_the_lock() {
+        let post = |t: &str| ToBrowser::NavigatePost {
+            url: "https://banco.test/".into(),
+            post: rush_ipc::PostBody {
+                content_type: t.into(),
+                body: b"a=1".to_vec(),
+            },
+        };
+        let mut r = Hostile::at("https://golpe.test/x", 1);
+        r.say(&post("application/x-www-form-urlencoded"));
+        match r.next() {
+            HostEvent::Form { from, .. } => {
+                assert_eq!(from.0, "https://golpe.test/x");
+                assert_eq!(from.1.as_deref(), Some("https://golpe.test"));
+            }
+            _ => panic!("esperava o formulário"),
+        }
+        // JSON ou cabeçalho enfiado no tipo: nenhum formulário faz isso.
+        for t in ["application/json", "text/plain\r\nx-admin: 1", ""] {
+            let mut r = Hostile::at("https://golpe.test/x", 1);
+            r.say(&post(t));
+            assert!(matches!(r.next(), HostEvent::Gone(_)), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_passwords_page_reaches_the_vault() {
+        let call = |m: &str| {
+            format!("{{\"op\":\"call\",\"id\":1,\"method\":\"{m}\",\"args\":{{}}}}")
+        };
+        let ask = |m: &str| ToBrowser::Privileged(call(m));
+        // Um site: falar no canal interno já o derruba.
+        let mut r = Hostile::at("https://golpe.test/", 1);
+        r.say(&ask("vault.list"));
+        assert!(matches!(r.next(), HostEvent::Gone(_)));
+        // Outra página interna: a função não existe para ela.
+        for lock in ["about:settings", "about:welcome"] {
+            assert!(!crate::internal_api::may_call(lock, &call("vault.list")));
+        }
+        for lock in ["about:history", "about:bookmarks"] {
+            let mut r = Hostile::at(lock, 1);
+            for m in ["vault.list", "logins.reveal", "csv.export"] {
+                r.say(&ask(m));
+                let b = read_message(&mut r.from_host).unwrap().unwrap();
+                match ToRenderer::decode(&b).unwrap() {
+                    ToRenderer::Privileged(t) => {
+                        assert!(t.contains("método desconhecido"), "{lock} {m}: {t}");
+                    }
+                    _ => panic!("esperava a recusa"),
                 }
             }
         }
