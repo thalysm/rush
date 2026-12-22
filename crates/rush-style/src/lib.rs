@@ -1682,6 +1682,7 @@ pub fn compute_styles_memo(
         let mut pending: Vec<(NodeId, NodeId)> =
             doc.shadows().iter().map(|(&h, &r)| (h, r)).collect();
         pending.sort_by_key(|(h, _)| h.0);
+        let mut parsed: std::collections::HashMap<String, Vec<Stylesheet>> = Default::default();
         for _ in 0..=pending.len() {
             let mut progressed = false;
             let mut rest = Vec::new();
@@ -1701,12 +1702,18 @@ pub fn compute_styles_memo(
                         css_text.push('\n');
                     }
                 }
-                let sheets = if css_text.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![rush_css::parse_stylesheet(&css_text)]
-                };
-                let scascade = Cascade::new(doc, &sheets, ctx);
+                if let Some(adopted) = doc.adopted_css(frag) {
+                    css_text.push_str(adopted);
+                }
+                // Cem instâncias de um componente trazem a mesma folha.
+                let sheets = parsed.entry(css_text).or_insert_with_key(|t| {
+                    if t.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![rush_css::parse_stylesheet(t)]
+                    }
+                });
+                let scascade = Cascade::new(doc, sheets, ctx);
                 let mut scands = Vec::new();
                 for id in doc.descendants(frag) {
                     let Some(el) = doc.element(id) else { continue };
@@ -2210,13 +2217,38 @@ mod tests {
     #[test]
     fn hidden_and_presentational() {
         let (doc, st) = styles_for(
-            r##"<td id=t bgcolor="#ff0000" align=center>x</td><div hidden id=h></div>"##,
+            r##"<table><tr><td id=t bgcolor="#ff0000" align=center>x</td></tr></table><div hidden id=h></div>"##,
             "",
         );
         let t = st.get(by_id(&doc, "t")).unwrap();
         assert_eq!(t.background, Color::rgb(255, 0, 0));
         assert_eq!(t.text_align, TextAlign::BlockCenter);
         assert_eq!(st.get(by_id(&doc, "h")).unwrap().display, Display::None);
+    }
+
+    #[test]
+    fn adopted_sheets_style_the_shadow_after_its_own() {
+        let mut doc = rush_html::parse("<x-a id=h></x-a><p id=p>y</p>");
+        let h = by_id(&doc, "h");
+        let root = doc.create(NodeData::Document);
+        for (tag, text) in [("style", "b { color: red; width: 5px }"), ("b", "x")] {
+            let e = doc.create(NodeData::Element(ElementData::new(tag)));
+            let t = doc.create(NodeData::Text(text.into()));
+            doc.append(e, t);
+            doc.append(root, e);
+        }
+        doc.set_shadow_root(h, root);
+        let css = "b { color: blue } p { color: red }";
+        doc.set_adopted_css(root, Some(css.into()));
+        let st = compute_styles(&doc, &[], &CTX);
+        let b = doc.descendants(root).find(|n| doc.is_tag(*n, "b")).unwrap();
+        assert_eq!(st.get(b).unwrap().color, Color::rgb(0, 0, 255));
+        assert_eq!(st.get(b).unwrap().width, Len::Px(5.0));
+        assert_ne!(
+            st.get(by_id(&doc, "p")).unwrap().color,
+            Color::rgb(255, 0, 0),
+            "a folha não sai do shadow root"
+        );
     }
 
     #[test]
