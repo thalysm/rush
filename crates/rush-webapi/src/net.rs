@@ -685,6 +685,7 @@ fn ws_open(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
                 url,
                 protocols,
                 origin,
+                top_site: None,
             },
             loader,
         );

@@ -863,6 +863,7 @@ fn ws_roundtrip(deflate: bool) {
                 url: format!("ws://127.0.0.1:{port}/eco"),
                 protocols: vec!["chat".into(), "outro".into()],
                 origin: Some("http://exemplo.test".into()),
+                top_site: None,
             },
             Box::new(move |e| {
                 let _ = tx.send(e);
