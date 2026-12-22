@@ -240,7 +240,7 @@ impl<'a> Run<'a> {
                     match c {
                         '\t' => {
                             let n = tab - col % tab;
-                            out.extend(std::iter::repeat_n(' ', n));
+                            out.extend(std::iter::repeat(' ').take(n));
                             col += n;
                         }
                         '\r' => {}
@@ -588,7 +588,7 @@ impl<'a> Run<'a> {
         for j in i..end {
             match self.toks[j] {
                 Tok::Space { t, n, w, keep } => {
-                    if !(content || keep) || last.is_none_or(|l| j > l) {
+                    if !(content || keep) || last.map_or(true, |l| j > l) {
                         continue;
                     }
                     if content && !keep {
@@ -612,7 +612,7 @@ impl<'a> Run<'a> {
                             kind: FragKind::Text { text, .. },
                             ..
                         }) if same(cur, t) => {
-                            text.extend(std::iter::repeat_n(' ', gap as usize));
+                            text.extend(std::iter::repeat(' ').take(gap as usize));
                             text.push_str(word);
                             *fw = x + w - *fx;
                         }
@@ -1497,7 +1497,7 @@ impl<'a> Lay<'a> {
         // Caixas que continuam da linha anterior pintam primeiro.
         for sp in &spans {
             if bidi || !sp.first {
-                self.paint_inline_box(run, sp, x, &base_of);
+                self.paint_inline_box(run, sp, x, base_of);
             }
         }
         for f in &line.frags {
@@ -1505,7 +1505,7 @@ impl<'a> Lay<'a> {
             match &f.kind {
                 FragKind::Open => {
                     if let Some(sp) = spans.iter().find(|s| s.ib == f.ib).filter(|_| !bidi) {
-                        self.paint_inline_box(run, sp, x, &base_of);
+                        self.paint_inline_box(run, sp, x, base_of);
                     }
                 }
                 FragKind::Close => {}
@@ -1579,8 +1579,9 @@ impl<'a> Lay<'a> {
         let mut mine: Vec<(usize, Rect)> = Vec::new();
         for b in run.boxes[1..].iter().rev() {
             let Some(area) = b.area else { continue };
-            for i in b.pend.0..b.pend.1 {
-                if !self.pend[i].fixed && !mine.iter().any(|m| m.0 == i) {
+            let from = b.pend.0;
+            for (i, p) in self.pend.iter().enumerate().take(b.pend.1).skip(from) {
+                if !p.fixed && !mine.iter().any(|m| m.0 == i) {
                     mine.push((i, area));
                 }
             }

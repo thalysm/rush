@@ -331,7 +331,7 @@ pub(crate) fn stroke(lines: &[Poly], pen: &Pen) -> Vec<Vec<Pt>> {
         // Segmentos com comprimento, e a direção de cada um.
         let mut p: Vec<Pt> = Vec::with_capacity(pts.len());
         for &q in pts {
-            if p.last().is_none_or(|l| dist(*l, q) > 1e-3) {
+            if p.last().map_or(true, |l| dist(*l, q) > 1e-3) {
                 p.push(q);
             }
         }

@@ -178,7 +178,7 @@ impl<'a> Lay<'a> {
             .unwrap_or(1)
             .clamp(1, 1000);
         let w = self.style(node).map_or(Len::Auto, |s| s.width);
-        out.extend(std::iter::repeat_n(w, n));
+        out.extend(std::iter::repeat(w).take(n));
     }
 
     fn cells_of(&self, row: NodeId) -> Vec<NodeId> {

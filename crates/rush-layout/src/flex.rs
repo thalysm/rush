@@ -475,8 +475,7 @@ impl<'a> Lay<'a> {
                 order.extend(range.clone());
             }
             let mut cx = x + off;
-            for j in first..first + n {
-                let k = order[j];
+            for (j, &k) in order.iter().enumerate().skip(first).take(n) {
                 let f = fs[k];
                 if j > first {
                     cx += gap + between;
