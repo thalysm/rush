@@ -301,6 +301,7 @@ fn never_applies(sel: &Selector) -> bool {
                     | PseudoElement::Marker
                     | PseudoElement::Placeholder
                     | PseudoElement::Selection
+                    | PseudoElement::Scrollbar
             )
         )
 }
@@ -1031,7 +1032,8 @@ type SubstResult = Result<Vec<Value>, Option<Box<str>>>;
 
 fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>>) -> SubstResult {
     if depth > 16 {
-        return Err(None);
+        // Fundo demais: desiste de tudo, sem tentar cada reserva no caminho.
+        return Err(Some("".into()));
     }
     let mut out = Vec::with_capacity(vals.len());
     for v in vals {
@@ -1060,6 +1062,9 @@ fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>
                             // O ciclo começa aqui: esta variável é inválida
                             // e vale o fallback deste `var()`.
                             Err(Some(n)) if *n == **var => None,
+                            // Valor que cita variável indefinida: esta
+                            // também é inválida (`--md: var(--nada)`).
+                            Err(None) => None,
                             Err(e) => return Err(e),
                         }
                     }
@@ -1449,6 +1454,7 @@ impl<'a> Cascade<'a> {
                         | PseudoElement::Marker
                         | PseudoElement::Placeholder
                         | PseudoElement::Selection
+                        | PseudoElement::Scrollbar
                 ) && in_scope(doc, r.rule, id, || matches_host(doc, r.sel, id))
                 {
                     for d in &r.rule.declarations {
@@ -1555,6 +1561,11 @@ impl<'a> Cascade<'a> {
         if parent_style.is_none() {
             self.root_lh.set(s.line_height_px());
         }
+        if (s.overflow_scroll[0] || s.overflow_scroll[1])
+            && pseudo.iter().any(|(p, _)| *p == PseudoElement::Scrollbar)
+        {
+            self.webkit_scrollbar(&mut s, id, &pseudo, &vars, from.root_font);
+        }
         if !pseudo.is_empty() {
             s.pseudo = self.pseudos(el, id, &s, pseudo, &vars, from.root_font);
         }
@@ -1602,6 +1613,7 @@ impl<'a> Cascade<'a> {
             self.ctx.viewport_w,
             self.ctx.viewport_h,
         );
+        c.quirks = self.doc.quirks;
         c.rlh = self.root_lh.get();
         c.lh = s.line_height_px();
         c.font = Some(s.font());
@@ -1667,6 +1679,35 @@ impl<'a> Cascade<'a> {
             }
         }
         c
+    }
+
+    /// `::-webkit-scrollbar { display: none }` (ou de tamanho zero) esconde a
+    /// barra, como `scrollbar-width: none`. As propriedades padrão, quando
+    /// declaradas, vencem.
+    fn webkit_scrollbar(
+        &self,
+        s: &mut ComputedStyle,
+        id: NodeId,
+        decls: &[(PseudoElement, Decl<'a>)],
+        vars: &Vars,
+        root_font: f32,
+    ) {
+        let sb = s.ext().scroll;
+        if sb.scrollbar_width != 0 || sb.scrollbar_color.is_some() {
+            return;
+        }
+        let mut list: Vec<Decl> = decls
+            .iter()
+            .filter(|(p, _)| *p == PseudoElement::Scrollbar)
+            .map(|(_, d)| *d)
+            .collect();
+        sort_cascade(&mut list);
+        let mut ps = ComputedStyle::inherit_from(s);
+        self.cascade_decls(&mut ps, id, &list, vars, root_font, Some(s));
+        let zero = |l: Len| matches!(l, Len::Px(p) if p <= 0.0);
+        if ps.display == Display::None || zero(ps.width) || zero(ps.height) {
+            s.ext_mut().scroll.scrollbar_width = 2;
+        }
     }
 
     /// Estilos dos pseudo-elementos de um elemento com estilo `host`. Só
@@ -2999,6 +3040,57 @@ mod tests {
         assert_eq!(
             st.get(by_id(&doc, "a")).unwrap().color,
             Color::rgb(0, 255, 0)
+        );
+    }
+
+    #[test]
+    fn calc_divides_and_multiplies_by_groups() {
+        let doc = rush_html::parse("<p id=a>x</p>");
+        let css = "p{--v:(0.9 * 16);--p:(1rem / var(--v));width:calc(36 * var(--p));\
+                   height:calc((1 + 1) * min(10px, 50%));margin-top:calc(50% * (1 / 2))}";
+        let st = compute_styles(&doc, &[parse_stylesheet(css)], &CTX);
+        let s = st.get(by_id(&doc, "a")).unwrap();
+        assert_eq!(s.width, Len::Px(40.0));
+        assert_ne!(s.height, Len::Auto);
+        assert_eq!(s.margin[0], Len::Pct(25.0));
+    }
+
+    #[test]
+    fn invalid_variable_uses_the_fallback() {
+        let css = "p{--ok:#0f0;--md:var(--nada);--lg:var(--nada);\
+                   color:var(--lg,var(--md,var(--ok)))}";
+        assert_eq!(color_of("<p id=a>x</p>", css, "a"), Color::rgb(0, 255, 0));
+    }
+
+    #[test]
+    fn lengths_need_units_outside_quirks_mode() {
+        let size = |html: &str| {
+            let doc = rush_html::parse(html);
+            let css = "p{font-size:20px} p{font-size:9;width:50}";
+            let st = compute_styles(&doc, &[parse_stylesheet(css)], &CTX);
+            let p = by_id(&doc, "a");
+            (st.get(p).unwrap().font_size, st.get(p).unwrap().width)
+        };
+        assert_eq!(size("<!DOCTYPE html><p id=a>x</p>"), (20.0, Len::Auto));
+        assert_eq!(size("<p id=a>x</p>"), (9.0, Len::Px(50.0)));
+    }
+
+    #[test]
+    fn webkit_scrollbar_can_be_hidden() {
+        let bar = |css: &str| {
+            let doc = rush_html::parse("<div id=a>x</div>");
+            let css = format!("div{{overflow:auto}}{css}");
+            let st = compute_styles(&doc, &[parse_stylesheet(&css)], &CTX);
+            let d = by_id(&doc, "a");
+            st.get(d).unwrap().ext().scroll.scrollbar_width
+        };
+        assert_eq!(bar("div::-webkit-scrollbar{display:none}"), 2);
+        assert_eq!(bar("::-webkit-scrollbar{width:0;height:0}"), 2);
+        assert_eq!(bar("::-webkit-scrollbar{width:8px}"), 0);
+        // A propriedade padrão vence.
+        assert_eq!(
+            bar("::-webkit-scrollbar{width:0} div{scrollbar-width:thin}"),
+            1
         );
     }
 

@@ -128,7 +128,9 @@ pub enum PseudoElement {
     FirstLetter,
     Backdrop,
     FileSelectorButton,
-    /// Outros (`::-webkit-scrollbar`...): reconhecidos, nunca gerados.
+    /// `::-webkit-scrollbar`: só decide se a barra aparece.
+    Scrollbar,
+    /// Outros (`::-webkit-scrollbar-thumb`...): reconhecidos, nunca gerados.
     Other,
 }
 
@@ -148,6 +150,7 @@ impl PseudoElement {
             "file-selector-button" | "-webkit-file-upload-button" => {
                 PseudoElement::FileSelectorButton
             }
+            "-webkit-scrollbar" => PseudoElement::Scrollbar,
             _ => PseudoElement::Other,
         }
     }
@@ -360,6 +363,7 @@ impl Compound {
                 PseudoElement::FirstLetter => "::first-letter",
                 PseudoElement::Backdrop => "::backdrop",
                 PseudoElement::FileSelectorButton => "::file-selector-button",
+                PseudoElement::Scrollbar => "::-webkit-scrollbar",
                 PseudoElement::Other => "::-pseudo",
             });
         }
@@ -872,6 +876,10 @@ mod tests {
         );
         assert_eq!(
             sel("::-webkit-scrollbar").pseudo_element(),
+            Some(PseudoElement::Scrollbar)
+        );
+        assert_eq!(
+            sel("::-webkit-scrollbar-thumb").pseudo_element(),
             Some(PseudoElement::Other)
         );
         // Pseudo-elemento fora do sujeito: inválido.

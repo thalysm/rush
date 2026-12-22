@@ -785,11 +785,28 @@ impl<'a> Lay<'a> {
                         + cs.border_width[BOTTOM]
                         + cs.padding[TOP].or_zero(p.cb_w)
                         + cs.padding[BOTTOM].or_zero(p.cb_w);
+                    // Os limites valem antes do alinhamento: o que sobra da
+                    // área vai para as margens `auto` ou para `align-self`.
+                    let max = resolve_h(cs.max_height, Some(ah)).unwrap_or(f32::MAX);
+                    let min = resolve_h(cs.min_height, Some(ah)).unwrap_or(0.0);
+                    let h = h.min(max).max(min);
+                    let h = if cs.border_box { h.max(vbp) } else { h + vbp };
+                    let free = ah - h - m[TOP] - m[BOTTOM];
+                    let shift = match (mt, mb) {
+                        (true, true) => free.max(0.0) / 2.0,
+                        (true, false) => free.max(0.0),
+                        (false, true) => 0.0,
+                        _ => match al {
+                            Align::Center => free / 2.0,
+                            Align::End => free,
+                            _ => 0.0,
+                        },
+                    };
                     acts.push(Act::Relayout {
                         x: p.x,
-                        y: top,
+                        y: top + shift,
                         w: p.w,
-                        h: Some(if cs.border_box { h.max(vbp) } else { h + vbp }),
+                        h: Some(h),
                         dy: 0.0,
                     });
                     continue;

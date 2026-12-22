@@ -1773,6 +1773,47 @@ fn size_containers_ignore_their_content() {
 }
 
 #[test]
+fn grid_item_with_percent_height_honors_limits_and_auto_margins() {
+    let css = |extra: &str| {
+        format!(
+            "body{{margin:0}} #g{{display:grid;height:200px;grid-template-rows:minmax(0,1fr)}} \
+             #c{{background:red;height:100%;max-height:50px;{extra}}}"
+        )
+    };
+    let at = |extra: &str| first_rect(&lay("<div id=g><div id=c></div></div>", &css(extra), 300.0));
+    assert_eq!(at(""), Rect::new(0.0, 0.0, 300.0, 50.0));
+    assert_eq!(at("margin-top:auto"), Rect::new(0.0, 150.0, 300.0, 50.0));
+    assert_eq!(at("align-self:center"), Rect::new(0.0, 75.0, 300.0, 50.0));
+}
+
+#[test]
+fn auto_height_image_follows_the_picture_not_the_attributes() {
+    // `width=24 height=24` num arquivo de 4x8 com `height: auto`.
+    let doc = rush_html::parse("<img src=i.png width=24 height=24>");
+    let css = "body{margin:0} img{display:block;max-width:100%;height:auto}";
+    let ctx = StyleContext {
+        viewport_w: 300.0,
+        viewport_h: 300.0,
+        dark: false,
+    };
+    let st = compute_styles(&doc, &[parse_stylesheet(css)], &ctx);
+    let pic = Picture {
+        svg_meet: false,
+        ratio_only: false,
+        image: Arc::new(Image {
+            width: 1,
+            height: 2,
+            px: vec![0xffff_0000; 2],
+        }),
+        width: 4.0,
+        height: 8.0,
+    };
+    let images = Images::from([("i.png".into(), pic)]);
+    let r = picture(&layout_with(&doc, &st, 300.0, 300.0, &Fixed, &images)).0;
+    assert_eq!(r, Rect::new(0.0, 0.0, 24.0, 48.0));
+}
+
+#[test]
 fn svg_attributes_accept_css_units() {
     let css = "body{margin:0;font-size:20px} svg{display:block;background:red}";
     let t = lay(

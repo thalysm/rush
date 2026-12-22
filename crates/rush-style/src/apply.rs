@@ -22,6 +22,8 @@ pub struct LenCtx {
     /// Content box do contêiner de consulta mais próximo (`cqw`, `cqh`...);
     /// sem contêiner, a janela.
     pub cq: (f32, f32),
+    /// Modo de compatibilidade: medidas sem unidade valem px.
+    pub quirks: bool,
 }
 
 impl LenCtx {
@@ -37,6 +39,7 @@ impl LenCtx {
             lh: font_size * 1.2,
             rlh: root_font * 1.2,
             cq: (vw, vh),
+            quirks: false,
         }
     }
 
@@ -140,11 +143,11 @@ fn calc_by(args: &[Value], leaf: &dyn Fn(&Value) -> Option<Lin>) -> Option<Lin> 
         while i + 1 < args.len() {
             match &args[i] {
                 Value::Delim('*') => {
-                    let k = match &args[i + 1] {
-                        Value::Number(n) => *n,
-                        other => {
+                    let k = match unitless(&args[i + 1]) {
+                        Some(n) => n,
+                        None => {
                             // `2 * 10px`: o termo atual é o escalar.
-                            let l = leaf(other)?;
+                            let l = leaf(&args[i + 1])?;
                             let k = term.px;
                             term = l;
                             k
@@ -154,12 +157,8 @@ fn calc_by(args: &[Value], leaf: &dyn Fn(&Value) -> Option<Lin>) -> Option<Lin> 
                     term.pct *= k;
                 }
                 Value::Slash => {
-                    let Value::Number(n) = &args[i + 1] else {
-                        return None;
-                    };
-                    if *n == 0.0 {
-                        return None;
-                    }
+                    // Inclusive entre parênteses: `1rem / (0.9 * 16)`.
+                    let n = unitless(&args[i + 1]).filter(|n| *n != 0.0)?;
                     term.px /= n;
                     term.pct /= n;
                 }
@@ -272,8 +271,8 @@ fn expr_sum(args: &[Value], c: &LenCtx) -> Option<LenExpr> {
         let mut k = sign;
         // Fator escalar antes ou depois do termo: `2 * min(...)`.
         let mut term = match &args[i] {
-            Value::Number(n) if args.get(i + 1) == Some(&Value::Delim('*')) => {
-                k *= n;
+            v if args.get(i + 1) == Some(&Value::Delim('*')) && unitless(v).is_some() => {
+                k *= unitless(v)?;
                 i += 2;
                 expr(args.get(i)?, c)?
             }
@@ -493,18 +492,18 @@ fn apply_family(s: &mut ComputedStyle, vals: &[Value]) -> bool {
     true
 }
 
-/// Número puro, inclusive `calc(1.75 / 1.25)` (sem unidades).
+/// Número puro, inclusive `calc(1.75 / 1.25)` e `(0.9 * 16)` (sem unidades).
 fn unitless(v: &Value) -> Option<f32> {
     fn pure(vals: &[Value]) -> bool {
         vals.iter().all(|v| match v {
             Value::Number(_) | Value::Slash | Value::Delim(_) => true,
-            Value::Func(n, a) => &**n == "calc" && pure(a),
+            Value::Func(n, a) => matches!(&**n, "calc" | "") && pure(a),
             _ => false,
         })
     }
     match v {
         Value::Number(n) => Some(*n),
-        Value::Func(n, a) if &**n == "calc" && pure(a) => {
+        Value::Func(n, a) if matches!(&**n, "calc" | "") && pure(a) => {
             let c = LenCtx::new(0.0, 0.0, 0.0, 0.0);
             calc(a, &c).map(|l| l.px)
         }
@@ -1657,6 +1656,37 @@ fn border_radius(vals: &[Value], c: &LenCtx) -> Option<[(Len, Len); 4]> {
 
 /// Nome físico de uma propriedade lógica (modo de escrita horizontal, da
 /// esquerda para a direita).
+/// Propriedades que só aceitam número com unidade (menos o zero) fora do
+/// modo de compatibilidade.
+fn needs_unit(name: &str) -> bool {
+    matches!(
+        name,
+        "font-size"
+            | "width"
+            | "height"
+            | "min-width"
+            | "min-height"
+            | "max-width"
+            | "max-height"
+            | "margin"
+            | "padding"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-indent"
+            | "border-width"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+    ) || name.starts_with("margin-")
+        || name.starts_with("padding-")
+}
+
 pub(crate) fn physical(name: &str) -> &str {
     match name {
         "inline-size" => "width",
@@ -1718,6 +1748,15 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 None => false,
             }
         };
+    }
+    // `font-size: .8` é inválida: a declaração não vale nada.
+    if !c.quirks
+        && vals
+            .iter()
+            .any(|v| matches!(v, Value::Number(n) if *n != 0.0))
+        && needs_unit(name)
+    {
+        return false;
     }
     if name.contains("mask") {
         return apply_mask(s, name, vals, c);
