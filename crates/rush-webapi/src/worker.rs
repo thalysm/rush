@@ -1,441 +1,205 @@
-//! Web Workers (`new Worker(url)`) executando `rush-js` em thread dedicada.
+//! Web Workers (`new Worker(url)`): cada um é um [`WebRuntime`] numa thread
+//! própria, sobre um documento vazio, com o prelúdio em modo de worker
+//! (`enterDedicatedWorker` em messages.js). Assim o worker tem as mesmas
+//! APIs da página que fazem sentido lá: `fetch`, Streams, `crypto`, Blob,
+//! WebSocket, `OffscreenCanvas`...
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
-use rush_engine::ResourceLoader;
-use rush_js::embed as E;
+use rush_engine::{Page, ResourceLoader};
 use rush_js::{Runtime, Value};
 
-use crate::dom::{arg, call_hook, js_str, num_arg, str_arg, to_str, R};
+use crate::dom::{arg, call_hook, js_str, num_arg, rt_bool, str_arg, R};
 use crate::state::with;
-use crate::window::{bytes_of, bytes_value, fill_os_random};
+use crate::{Options, WebRuntime};
 
 pub(crate) enum WorkerIn {
+    /// Mensagem no formato de `Link` (messages.js).
     Msg(String),
+    /// Chegou algo da rede: há tarefa nova.
+    Wake,
     Terminate,
 }
 
 pub(crate) enum WorkerOut {
     Msg(String),
+    /// `[mensagem, arquivo, linha, coluna]` em JSON.
     Error(String),
+    Log(String),
     Closed,
 }
 
+/// Um worker visto pela página. Largar encerra a thread.
 pub(crate) struct WorkerHost {
-    pub tx: mpsc::Sender<WorkerIn>,
-    pub rx: mpsc::Receiver<WorkerOut>,
-    pub alive: Arc<AtomicBool>,
+    tx: mpsc::Sender<WorkerIn>,
+    rx: mpsc::Receiver<WorkerOut>,
 }
 
-struct WorkerState {
+impl Drop for WorkerHost {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WorkerIn::Terminate);
+    }
+}
+
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// O lado do worker: por onde ele fala com quem o criou.
+#[derive(Clone)]
+pub(crate) struct Side {
     tx: mpsc::Sender<WorkerOut>,
-    waker: Option<Arc<dyn Fn() + Send + Sync>>,
-    loader: Arc<dyn ResourceLoader>,
-    base_url: String,
-    start: Instant,
+    waker: Option<Waker>,
+    name: String,
     closed: bool,
-    timers: Vec<(u32, Instant, Option<u64>, rush_js::Root)>,
-    next_timer: u32,
+    /// O módulo de entrada ainda não rodou: as mensagens esperam.
+    starting: bool,
 }
 
-thread_local! {
-    static WST: std::cell::RefCell<Option<WorkerState>> = const { std::cell::RefCell::new(None) };
-}
-
-fn with_w<R>(f: impl FnOnce(&mut WorkerState) -> R) -> R {
-    WST.with(|c| {
-        let mut g = c.borrow_mut();
-        f(g.as_mut().expect("worker state"))
-    })
-}
-
-fn wake() {
-    let w = with_w(|s| s.waker.clone());
-    if let Some(w) = w {
-        w();
-    }
-}
-
-fn send_out(ev: WorkerOut) {
-    with_w(|s| {
-        let _ = s.tx.send(ev);
-    });
-    wake();
-}
-
-const WORKER_PRELUDE: &str = r#"
-(function (G) {
-  G.self = G;
-  var listeners = { message: [], error: [] };
-  G.onmessage = null;
-  G.onerror = null;
-  G.addEventListener = function (t, fn) {
-    if (typeof fn === 'function' && listeners[t]) listeners[t].push(fn);
-  };
-  G.removeEventListener = function (t, fn) {
-    if (!listeners[t]) return;
-    listeners[t] = listeners[t].filter(function (f) { return f !== fn; });
-  };
-  G.postMessage = function (data) {
-    N.post(JSON.stringify(data === undefined ? null : data));
-  };
-  G.close = function () { N.close(); };
-  G.importScripts = function () {
-    for (var i = 0; i < arguments.length; i++) N.importScript(String(arguments[i]));
-  };
-  G.atob = function (s) { return N.atob(String(s)); };
-  G.btoa = function (s) { return N.btoa(String(s)); };
-  G.setTimeout = function (fn, ms) {
-    if (typeof fn === 'string') fn = Function(fn);
-    return N.timer(fn, Number(ms) || 0, false);
-  };
-  G.setInterval = function (fn, ms) {
-    if (typeof fn === 'string') fn = Function(fn);
-    return N.timer(fn, Math.max(1, Number(ms) || 1), true);
-  };
-  G.clearTimeout = G.clearInterval = function (id) { N.clearTimer(Number(id) || 0); };
-  G.crypto = {
-    getRandomValues: function (a) {
-      var per = a.BYTES_PER_ELEMENT || 1;
-      var b = N.rand(a.length * per);
-      for (var i = 0; i < a.length; i++) {
-        var v = 0;
-        for (var j = per - 1; j >= 0; j--) v = v * 256 + b[i * per + j];
-        a[i] = v;
-      }
-      return a;
-    },
-    randomUUID: function () {
-      var b = N.rand(16);
-      b[6] = (b[6] & 15) | 64;
-      b[8] = (b[8] & 63) | 128;
-      var h = b.map(function (x) { return (x + 256).toString(16).slice(1); }).join('');
-      return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
-    }
-  };
-  G.performance = { now: function () { return N.now(); } };
-  G.TextEncoder = function TextEncoder() {};
-  G.TextEncoder.prototype.encode = function (s) { return new Uint8Array(N.encode(s == null ? '' : String(s))); };
-  G.TextDecoder = function TextDecoder() {};
-  G.TextDecoder.prototype.decode = function (b) { return N.decode(b); };
-  G.__dispatchMsg = function (raw) {
-    var ev = { type: 'message', data: JSON.parse(raw), origin: '' };
-    if (typeof G.onmessage === 'function') G.onmessage.call(G, ev);
-    listeners.message.slice().forEach(function (fn) { fn.call(G, ev); });
-  };
-})(globalThis);
-"#;
-
-fn w_post(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let json = str_arg(rt, args, 0)?;
-    send_out(WorkerOut::Msg(json));
-    Ok(Value::Undefined)
-}
-
-fn w_close(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    with_w(|s| s.closed = true);
-    Ok(Value::Undefined)
-}
-
-fn w_now(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    let ms = with_w(|s| s.start.elapsed().as_secs_f64() * 1000.0);
-    Ok(Value::Number(ms))
-}
-
-fn w_rand(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let n = num_arg(rt, args, 0)?.clamp(0.0, 65536.0) as usize;
-    let mut b = vec![0u8; n];
-    let _ = fill_os_random(&mut b);
-    Ok(bytes_value(rt, &b))
-}
-
-fn w_encode(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let s = str_arg(rt, args, 0)?;
-    Ok(bytes_value(rt, s.as_bytes()))
-}
-
-fn w_decode(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let b = bytes_of(rt, arg(args, 0))?;
-    Ok(js_str(rt, &String::from_utf8_lossy(&b)))
-}
-
-fn w_timer(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let f = arg(args, 0);
-    if !E::is_callable(rt, f) {
-        return Ok(Value::Number(0.0));
-    }
-    let ms = num_arg(rt, args, 1)?.max(0.0) as u64;
-    let repeat = crate::dom::rt_bool(rt, arg(args, 2));
-    let root = rt.root(f);
-    let id = with_w(|s| {
-        s.next_timer += 1;
-        let id = s.next_timer;
-        s.timers.push((
-            id,
-            Instant::now() + Duration::from_millis(ms),
-            repeat.then_some(ms.max(1)),
-            root,
-        ));
-        id
-    });
-    Ok(Value::Number(id as f64))
-}
-
-fn w_clear_timer(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let id = num_arg(rt, args, 0)? as u32;
-    let drop_roots: Vec<rush_js::Root> = with_w(|s| {
-        let mut rm = Vec::new();
-        s.timers.retain(|t| {
-            if t.0 == id {
-                rm.push(t.3);
-                false
-            } else {
-                true
-            }
-        });
-        rm
-    });
-    for r in drop_roots {
-        rt.unroot(r);
-    }
-    Ok(Value::Undefined)
-}
-
-fn w_import_script(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let rel = str_arg(rt, args, 0)?;
-    let (base, loader) = with_w(|s| (s.base_url.clone(), s.loader.clone()));
-    let abs = loader.resolve(&base, &rel).unwrap_or(rel);
-    let res = loader
-        .fetch_subresource(&abs)
-        .map_err(|e| rt.type_error(&e))?;
-    let code = String::from_utf8_lossy(&res.body).into_owned();
-    rt.eval_script(&code, &abs).map_err(|e| e.value)
-}
-
-fn decode_data_url(u: &str) -> Option<String> {
-    let rest = u.strip_prefix("data:")?;
-    let (meta, body) = rest.split_once(',')?;
-    if meta.ends_with(";base64") {
-        let bytes = crate::window::base64_decode(body)?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
-    } else {
-        Some(percent_decode(body))
-    }
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = (
-                (b[i + 1] as char).to_digit(16),
-                (b[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
+impl Side {
+    fn send(&self, m: WorkerOut) {
+        let _ = self.tx.send(m);
+        if let Some(w) = &self.waker {
+            w();
         }
-        out.push(b[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
-fn run_worker(
-    url: String,
-    inline_src: Option<String>,
-    rx: mpsc::Receiver<WorkerIn>,
-    tx: mpsc::Sender<WorkerOut>,
-    waker: Option<Arc<dyn Fn() + Send + Sync>>,
-    alive: Arc<AtomicBool>,
-    loader: Arc<dyn ResourceLoader>,
-) {
-    let last_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let mut rt = Runtime::new();
-    let err_slot = last_err.clone();
-    rt.set_exception_handler(move |rt, e| {
-        let msg = rt
-            .to_rust_string(e.value)
-            .unwrap_or_else(|_| "Worker error".into());
-        if let Ok(mut g) = err_slot.lock() {
-            *g = Some(msg);
-        }
-    });
-    let n_obj = rt.new_object();
-    for (name, f, len) in [
-        ("post", w_post as rush_js::NativeFn, 1),
-        ("close", w_close, 0),
-        ("now", w_now, 0),
-        ("rand", w_rand, 1),
-        ("encode", w_encode, 1),
-        ("decode", w_decode, 1),
-        ("timer", w_timer, 3),
-        ("clearTimer", w_clear_timer, 1),
-        ("importScript", w_import_script, 1),
-    ] {
-        rt.define_function(n_obj, name, f, len);
-    }
-    let g = rt.global();
-    E::define_value(&mut rt, g, "N", n_obj, false);
-    WST.with(|c| {
-        *c.borrow_mut() = Some(WorkerState {
-            tx: tx.clone(),
-            waker: waker.clone(),
-            loader: loader.clone(),
-            base_url: url.clone(),
-            start: Instant::now(),
-            closed: false,
-            timers: Vec::new(),
-            next_timer: 0,
-        });
-    });
-
-    if rt.install_extras().is_err() || rt.eval_script(WORKER_PRELUDE, "rush:worker.js").is_err() {
-        let _ = tx.send(WorkerOut::Closed);
-        alive.store(false, Ordering::Release);
-        return;
-    }
-    // A loja de wasm vive enquanto a thread do worker.
-    let _wasm = crate::wasm::install(&mut rt);
-
-    let source = if let Some(s) = inline_src {
-        Ok(s)
-    } else if let Some(d) = decode_data_url(&url) {
-        Ok(d)
-    } else {
-        loader
-            .fetch_subresource(&url)
-            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+fn load(loader: &dyn ResourceLoader, url: &str) -> Result<(String, String), String> {
+    let r = match rush_engine::blob::resource(url) {
+        Some(r) => r?,
+        None => loader.fetch_subresource(url)?,
     };
-    match source {
-        Ok(code) => {
-            if rt.eval_script(&code, &url).is_err() {
-                let msg = last_err
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take())
-                    .unwrap_or_else(|| "Worker script error".into());
-                send_out(WorkerOut::Error(msg));
-            }
-        }
+    if !(200..300).contains(&r.status) {
+        return Err(format!("HTTP {}", r.status));
+    }
+    Ok((String::from_utf8_lossy(&r.body).into_owned(), r.url))
+}
+
+fn run(
+    url: String,
+    module: bool,
+    side: Side,
+    rx: mpsc::Receiver<WorkerIn>,
+    wake: Waker,
+    loader: Arc<dyn ResourceLoader>,
+    mut hold: Option<rush_engine::blob::Hold>,
+) {
+    let source = if module {
+        Ok((String::new(), url.clone()))
+    } else {
+        load(&*loader, &url)
+    };
+    let (src, name) = match source {
+        Ok(s) => s,
         Err(e) => {
-            send_out(WorkerOut::Error(e));
-            let _ = tx.send(WorkerOut::Closed);
-            alive.store(false, Ordering::Release);
+            side.send(WorkerOut::Log(format!("[worker] {url}: {e}")));
+            side.send(WorkerOut::Error("[null]".into()));
             return;
         }
+    };
+    let mut page = Page::from_html(&url, "<!doctype html>", &*loader);
+    let log = side.clone();
+    let opts = Options {
+        log: Some(Box::new(move |m| log.send(WorkerOut::Log(m.to_string())))),
+        ..Options::default()
+    };
+    let mut web = WebRuntime::with_worker(&mut page, loader, opts, Some(side));
+    web.set_waker(wake);
+    if module {
+        web.inside(&mut page, |rt| {
+            let u = js_str(rt, &url);
+            call_hook(rt, "workerModule", &[u]);
+            crate::checkpoint(rt);
+        });
+    } else {
+        let _ = web.run_worker_script(&mut page, &src, &name);
     }
-
+    let mut waiting: Vec<String> = Vec::new();
     loop {
-        if with_w(|s| s.closed) || !alive.load(Ordering::Acquire) {
-            break;
+        web.run_tasks(&mut page, Duration::from_millis(50));
+        web.run_timers(&mut page);
+        web.run_animation_frame(&mut page);
+        let (closed, starting) = web
+            .st()
+            .worker_side
+            .as_ref()
+            .map_or((true, false), |s| (s.closed, s.starting));
+        if closed {
+            return;
         }
-        let next_wait = with_w(|s| {
-            s.timers
-                .iter()
-                .map(|t| t.1.saturating_duration_since(Instant::now()))
-                .min()
-                .unwrap_or(Duration::from_millis(50))
-        });
-        match rx.recv_timeout(next_wait.min(Duration::from_millis(50))) {
-            Ok(WorkerIn::Msg(json)) => {
-                let f = rt
-                    .get(rt.global(), "__dispatchMsg")
-                    .unwrap_or(Value::Undefined);
-                if E::is_callable(&rt, f) {
-                    let arg = rt.new_string(&json);
-                    if rt.call(f, Value::Undefined, &[arg]).is_err() {
-                        let msg = last_err
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.take())
-                            .unwrap_or_else(|| "Worker handler error".into());
-                        send_out(WorkerOut::Error(msg));
-                    }
-                }
-                rt.run_microtasks();
+        if !starting {
+            drop(hold.take());
+            for m in std::mem::take(&mut waiting) {
+                receive(&mut web, &mut page, &m);
             }
-            Ok(WorkerIn::Terminate) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        // Dispara timers vencidos do worker.
-        let now = Instant::now();
-        let due: Vec<(u32, rush_js::Root, bool)> = with_w(|s| {
-            let mut run = Vec::new();
-            let mut keep = Vec::new();
-            for (id, at, iv, r) in s.timers.drain(..) {
-                if at <= now {
-                    run.push((id, r, iv.is_none()));
-                    if let Some(ms) = iv {
-                        keep.push((id, now + Duration::from_millis(ms), Some(ms), r));
-                    }
-                } else {
-                    keep.push((id, at, iv, r));
-                }
+        let more = !web.st().tasks.is_empty();
+        let wait = match web.next_wake_time() {
+            _ if more => Duration::ZERO,
+            Some(t) => Duration::from_secs_f64(((t - web.now()) / 1000.0).clamp(0.0, 60.0)),
+            None => Duration::from_secs(60),
+        };
+        let mut next = rx.recv_timeout(wait).ok();
+        while let Some(m) = next {
+            match m {
+                WorkerIn::Msg(m) => waiting.push(m),
+                WorkerIn::Wake => {}
+                WorkerIn::Terminate => return,
             }
-            s.timers = keep;
-            run
-        });
-        for (_, r, once) in due {
-            let cb = rt.rooted(r);
-            if once {
-                rt.unroot(r);
-            }
-            if E::is_callable(&rt, cb) && rt.call(cb, Value::Undefined, &[]).is_err() {
-                let msg = last_err
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take())
-                    .unwrap_or_else(|| "Worker timer error".into());
-                send_out(WorkerOut::Error(msg));
-            }
-            rt.run_microtasks();
+            next = rx.try_recv().ok();
         }
     }
-    alive.store(false, Ordering::Release);
-    let _ = tx.send(WorkerOut::Closed);
-    WST.with(|c| *c.borrow_mut() = None);
+}
+
+fn receive(web: &mut WebRuntime, page: &mut Page, m: &str) {
+    web.inside(page, |rt| {
+        let m = js_str(rt, m);
+        call_hook(rt, "workerReceive", &[m]);
+        crate::checkpoint(rt);
+    });
 }
 
 fn spawn(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
-    let raw_url = str_arg(rt, args, 0)?;
-    let inline = {
-        let v = arg(args, 1);
-        if v.is_nullish() {
-            None
-        } else {
-            Some(to_str(rt, v)?)
-        }
-    };
+    let url = str_arg(rt, args, 0)?;
+    let module = rt_bool(rt, arg(args, 1));
+    let name = str_arg(rt, args, 2)?;
     let id = with(|s| {
         s.next_worker += 1;
         let id = s.next_worker;
-        let resolved = if inline.is_some() || raw_url.starts_with("data:") {
-            raw_url
-        } else {
-            s.loader.resolve(&s.base_url(), &raw_url).unwrap_or(raw_url)
-        };
         let (in_tx, in_rx) = mpsc::channel();
         let (out_tx, out_rx) = mpsc::channel();
-        let alive = Arc::new(AtomicBool::new(true));
-        let alive_t = alive.clone();
-        let waker = s.waker.clone();
+        let side = Side {
+            tx: out_tx,
+            waker: s.waker.clone(),
+            name,
+            closed: false,
+            starting: module,
+        };
+        // A página costuma revogar a URL logo depois de criar o worker.
+        let hold = rush_engine::blob::hold(&url);
         let loader = s.loader.clone();
-        std::thread::spawn(move || {
-            run_worker(resolved, inline, in_rx, out_tx, waker, alive_t, loader)
+        let wake_tx = std::sync::Mutex::new(in_tx.clone());
+        let wake: Waker = Arc::new(move || {
+            if let Ok(t) = wake_tx.lock() {
+                let _ = t.send(WorkerIn::Wake);
+            }
         });
+        let end = side.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rush-worker".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                run(url, module, side, in_rx, wake, loader, hold);
+                end.send(WorkerOut::Closed);
+            });
+        if let Err(e) = spawned {
+            s.log(&format!("[worker] não iniciou: {e}"));
+        }
         s.workers.insert(
             id,
             WorkerHost {
                 tx: in_tx,
                 rx: out_rx,
-                alive,
             },
         );
         id
@@ -456,10 +220,52 @@ fn send(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 
 fn terminate(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = num_arg(rt, args, 0)? as u32;
+    with(|s| s.workers.remove(&id));
+    Ok(Value::Undefined)
+}
+
+// ------------------------------------------------------- lado do worker
+
+fn worker_name(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    match with(|s| s.worker_side.as_ref().map(|w| w.name.clone())) {
+        Some(n) => Ok(js_str(rt, &n)),
+        None => Ok(Value::Null),
+    }
+}
+
+fn post(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let m = str_arg(rt, args, 0)?;
     with(|s| {
-        if let Some(w) = s.workers.remove(&id) {
-            w.alive.store(false, Ordering::Release);
-            let _ = w.tx.send(WorkerIn::Terminate);
+        if let Some(w) = &s.worker_side {
+            w.send(WorkerOut::Msg(m));
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+fn post_error(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let m = str_arg(rt, args, 0)?;
+    with(|s| {
+        if let Some(w) = &s.worker_side {
+            w.send(WorkerOut::Error(m));
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+fn started(_: &mut Runtime, _: Value, _: &[Value]) -> R {
+    with(|s| {
+        if let Some(w) = &mut s.worker_side {
+            w.starting = false;
+        }
+    });
+    Ok(Value::Undefined)
+}
+
+fn close(_: &mut Runtime, _: Value, _: &[Value]) -> R {
+    with(|s| {
+        if let Some(w) = &mut s.worker_side {
+            w.closed = true;
         }
     });
     Ok(Value::Undefined)
@@ -467,30 +273,39 @@ fn terminate(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 
 pub(crate) fn install(rt: &mut Runtime, n: Value) {
     for (name, f, len) in [
-        ("workerSpawn", spawn as rush_js::NativeFn, 2),
+        ("workerSpawn", spawn as rush_js::NativeFn, 3),
         ("workerSend", send, 2),
         ("workerTerminate", terminate, 1),
+        ("workerName", worker_name, 0),
+        ("workerPost", post, 1),
+        ("workerError", post_error, 1),
+        ("workerClose", close, 0),
+        ("workerStarted", started, 0),
     ] {
         rt.define_function(n, name, f, len);
     }
 }
 
-/// Drena mensagens/erros dos Web Workers e entrega na thread da página.
+/// Entrega na página o que os workers mandaram.
 pub(crate) fn poll(rt: &mut Runtime) {
     let events: Vec<(u32, WorkerOut)> = with(|s| {
         let mut out = Vec::new();
+        let mut logs = Vec::new();
         let mut closed = Vec::new();
-        for (&id, w) in &mut s.workers {
+        for (&id, w) in &s.workers {
             while let Ok(ev) = w.rx.try_recv() {
-                if matches!(ev, WorkerOut::Closed) {
-                    closed.push(id);
-                } else {
-                    out.push((id, ev));
+                match ev {
+                    WorkerOut::Closed => closed.push(id),
+                    WorkerOut::Log(m) => logs.push(m),
+                    ev => out.push((id, ev)),
                 }
             }
         }
         for id in closed {
             s.workers.remove(&id);
+        }
+        for m in logs {
+            s.log(&m);
         }
         out
     });
@@ -498,14 +313,11 @@ pub(crate) fn poll(rt: &mut Runtime) {
         let (kind, payload) = match ev {
             WorkerOut::Msg(m) => ("message", m),
             WorkerOut::Error(e) => ("error", e),
-            WorkerOut::Closed => continue,
+            _ => continue,
         };
         let k = js_str(rt, kind);
         let p = js_str(rt, &payload);
         call_hook(rt, "workerDispatch", &[Value::Number(id as f64), k, p]);
+        crate::checkpoint(rt);
     }
 }
-
-/// Mapa opcional de blobs criados por JS.
-#[allow(dead_code)]
-fn _keep_hashmap(_: &HashMap<u32, WorkerHost>) {}

@@ -1060,7 +1060,8 @@ fn open_tab(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
             crate::url::resolve(&base, &u)
         };
         let Some(url) = url else { return false };
-        s.nav_requests.push(NavRequest::Window { id, url, features });
+        s.nav_requests
+            .push(NavRequest::Window { id, url, features });
         true
     });
     Ok(Value::Bool(ok))

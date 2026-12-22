@@ -787,6 +787,17 @@
   def(ImageBitmap.prototype, 'close', function () { this._bmp || illegalInvocation(); def(this, '_bmp', 1); });
   function offCanvas(w, h) { var c = D.createElement('canvas'); c.width = w; c.height = h; return c; }
   function bitmapOf(canvas) { var b = Object.create(ImageBitmap.prototype); def(b, '_bmp', canvas); return b; }
+  // Os pixels de um `ImageBitmap` (cópia estruturada e transferência).
+  function bitmapPixels(b) {
+    if (b._bmp === 1) throw notCloned('An ImageBitmap is detached and');
+    return b._bmp.getContext('2d').getImageData(0, 0, b._bmp.width, b._bmp.height);
+  }
+  function bitmapFromPixels(d) {
+    var c = offCanvas(d.width, d.height);
+    c.getContext('2d').putImageData(d, 0, 0);
+    return bitmapOf(c);
+  }
+  function copyBitmap(b) { return bitmapFromPixels(bitmapPixels(b)); }
   def(G, 'createImageBitmap', function (src, a, b, c, d) {
     var crop = arguments.length >= 5 ? [Number(a), Number(b), Number(c), Number(d)] : null;
     var opts = (crop ? arguments[5] : a) || {};
@@ -810,7 +821,7 @@
         return resolved(draw(t, src.width, src.height));
       }
       if (src instanceof G.Blob) {
-        var url = URL.createObjectURL(src), im = new Image();
+        var url = URL.createObjectURL(src), im = D.createElement('img');
         im.src = url;
         return imageReady(im).then(function () {
           try {
@@ -832,7 +843,7 @@
     } catch (e) { return rejected(e); }
   });
 
-  // `OffscreenCanvas` da página (nos workers ainda não existe).
+  // `OffscreenCanvas`, na página e nos workers.
   var OffscreenCanvas = domIface('OffscreenCanvas', G.EventTarget, function OffscreenCanvas(w, h) {
     if (!new.target) throw new TypeError("Failed to construct 'OffscreenCanvas': Please use the 'new' operator.");
     if (arguments.length < 2) throw new TypeError("Failed to construct 'OffscreenCanvas': 2 arguments required, but only " + arguments.length + ' present.');

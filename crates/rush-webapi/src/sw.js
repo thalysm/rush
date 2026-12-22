@@ -169,30 +169,13 @@
     // ------------------------------------------------- lado do worker
     var initW = N.platformSticky('sw.init') || [null, null];
     // Escopo global: o objeto global faz o papel de ServiceWorkerGlobalScope.
-    ['document', 'window', 'localStorage', 'sessionStorage', 'history', 'alert', 'confirm', 'prompt', 'open', 'frames', 'parent', 'top', 'opener'].forEach(function (k) {
-      try { delete G[k]; } catch (e) {}
-      if (k in G) { try { Object.defineProperty(G, k, { value: undefined, configurable: true, writable: false }); } catch (e) {} }
-    });
-    var globalProto = Object.getPrototypeOf(G);
-    ['WorkerGlobalScope', 'ServiceWorkerGlobalScope'].forEach(function (n) {
-      var C = function () { illegal(); };
-      Object.defineProperty(C, 'name', { value: n });
-      C.prototype = globalProto;
-      G[n] = C;
-    });
     var registration = regOf(initW[0]);
     var self_sw = workerOf(initW[1]);
     Object.defineProperty(G, 'registration', { get: function () { return registration; }, enumerable: true, configurable: true });
     Object.defineProperty(G, 'serviceWorker', { get: function () { return self_sw; }, enumerable: true, configurable: true });
     ['install', 'activate', 'fetch', 'message', 'messageerror', 'notificationclick', 'notificationclose', 'push', 'sync'].forEach(function (t) { defineHandler(G, t); });
     def(G, 'skipWaiting', function () { return pcallP('sw.skipwaiting', []).then(function () {}); });
-    def(G, 'importScripts', function () {
-      for (var i = 0; i < arguments.length; i++) {
-        var u = new URL(String(arguments[i]), G.location.href).href;
-        var r = N.fetchSync(u);
-        N.evalGlobal(r[1], r[0]);
-      }
-    });
+    def(G, 'importScripts', importScripts);
 
     // ExtendableEvent / FetchEvent / ExtendableMessageEvent
     var ExtendableEvent = eventClass('ExtendableEvent', Event, {});

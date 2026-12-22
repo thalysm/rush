@@ -705,6 +705,8 @@ pub(crate) struct State {
     pub(crate) webgl: crate::webgl::GlState,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
     pub next_worker: u32,
+    /// Este runtime é o de um Web Worker.
+    pub(crate) worker_side: Option<crate::worker::Side>,
     /// Porta de plataforma e respostas pendentes (`platform.rs`).
     pub platform: crate::platform::PlatformState,
     pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -876,6 +878,7 @@ impl State {
             canvas_dirty: false,
             workers: HashMap::new(),
             next_worker: 0,
+            worker_side: None,
             platform: Default::default(),
             waker: None,
             iframe_pending: HashMap::new(),

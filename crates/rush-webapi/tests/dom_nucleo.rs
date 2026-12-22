@@ -165,7 +165,10 @@ fn folha_de_impressao_que_vira_de_tela() {
     let (mut p, mut w) = page(
         "<style id=s media=print>.a { color: rgb(1, 2, 3) }</style><style media=print>.a { color: rgb(9, 9, 9) }</style><p id=p class=a></p>",
     );
-    assert_ne!(eval(&mut w, &mut p, "getComputedStyle(p).color"), "rgb(1, 2, 3)");
+    assert_ne!(
+        eval(&mut w, &mut p, "getComputedStyle(p).color"),
+        "rgb(1, 2, 3)"
+    );
     assert_eq!(
         eval(&mut w, &mut p, "s.media = 'all'; getComputedStyle(p).color"),
         "rgb(1, 2, 3)"

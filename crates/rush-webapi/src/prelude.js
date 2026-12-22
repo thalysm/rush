@@ -8,6 +8,8 @@
 (function (N, G, D) {
   'use strict';
 
+  var NodeC = G.Node; // nos workers `Node` sai do objeto global
+
   var hasU8 = typeof G.Uint8Array === 'function';
   var hasProxy = typeof G.Proxy === 'function';
   var hasPromise = typeof G.Promise === 'function';
@@ -317,7 +319,7 @@
     var s = ev(e);
     s.dispatching = true;
     var path, targets = null, related = null;
-    if (target !== G && target instanceof G.Node) {
+    if (target !== G && target instanceof NodeC) {
       var info = N.eventPath(target, s.composed, e._relatedTarget || null);
       path = info[0]; targets = info[1]; related = info[2];
       if (path[path.length - 1] === D && s.type !== 'load') {
@@ -445,23 +447,26 @@
   }
   // Dispara `error` na janela; `true` se ninguém cancelou.
   function errorEvent(err) {
-    var e;
+    var e, at = null;
+    // Onde o erro nasceu: a primeira linha da pilha.
+    try { at = err && typeof err.stack === 'string' ? /\(?(\S+?):(\d+):(\d+)\)?$/m.exec(err.stack) : null; } catch (x) { /* `stack` da página */ }
     trustedFlag = true;
     try {
       e = new G.ErrorEvent('error', {
-        cancelable: true, message: err && err.message !== undefined ? String(err.message) : String(err),
-        error: err, filename: '', lineno: 0, colno: 0
+        cancelable: true, message: 'Uncaught ' + (err instanceof Error || err instanceof DOMException ? err.name + (err.message ? ': ' + err.message : '') : errText(err)),
+        error: err, filename: at ? at[1] : '', lineno: at ? Number(at[2]) : 0, colno: at ? Number(at[3]) : 0
       });
     } finally { trustedFlag = false; }
     var go = true;
     var h = G.__on && G.__on.error;
     if (typeof h === 'function') {
-      try { if (h.call(G, e.message, '', 0, 0, err) === true) go = false; } catch (x) { /* nada */ }
+      try { if (h.call(G, e.message, e.filename, e.lineno, e.colno, err) === true) go = false; } catch (x) { /* nada */ }
       var saved = G.__on.error;
       G.__on.error = null;
       if (!dispatch(G, e)) go = false;
       G.__on.error = saved;
     } else if (!dispatch(G, e)) go = false;
+    if (go && parentLink) N.workerError(JSON.stringify([e.message, e.filename, e.lineno, e.colno]));
     return go;
   }
   G.reportError = function (e) { reportException(e); };
@@ -537,19 +542,14 @@
     },
     getComputedStyle: function (el) { return N.computedStyle(el); },
     getSelection: function () { return selection; },
-    postMessage: function (data, targetOrigin) {
+    postMessage: function (data, targetOrigin, transfer) {
       var origin = location.origin || '';
-      if (targetOrigin && targetOrigin !== '*' && targetOrigin !== origin) return;
-      var cloned = clone(data, hasMap ? new Map() : null);
-      setTimeout(function () {
-        trustedFlag = true;
-        var e;
-        try { e = new G.MessageEvent('message', { data: cloned, origin: origin, source: G }); } finally { trustedFlag = false; }
-        dispatch(G, e);
-      }, 0);
+      if (targetOrigin && typeof targetOrigin === 'object') { transfer = targetOrigin.transfer; targetOrigin = targetOrigin.targetOrigin; }
+      var m = cloneMessage(data, transfer);
+      if (targetOrigin && targetOrigin !== '*' && targetOrigin !== '/' && targetOrigin !== origin) return;
+      N.postTask(function () { dispatch(G, messageEvent(m, { origin: origin, source: G })); });
     },
-    matchMedia: function (q) { return new MediaQueryList(String(q)); },
-    structuredClone: function (v) { return clone(v, hasMap ? new Map() : null); }
+    matchMedia: function (q) { return new MediaQueryList(String(q)); }
   });
 
   // --------------------------------------------------------- matchMedia
@@ -582,41 +582,6 @@
         dispatch(m, e);
       }
     }
-  }
-
-  // ---------------------------------------------------- structuredClone
-  function clone(v, seen) {
-    if (v === null || typeof v !== 'object') {
-      if (typeof v === 'function' || typeof v === 'symbol') throw new DOMException(String(v) + ' could not be cloned.', 'DataCloneError');
-      return v;
-    }
-    if (seen && seen.has(v)) return seen.get(v);
-    var out;
-    if (Array.isArray(v)) {
-      out = [];
-      if (seen) seen.set(v, out);
-      for (var i = 0; i < v.length; i++) out[i] = clone(v[i], seen);
-      return out;
-    }
-    if (v instanceof Date) return new Date(v.getTime());
-    if (G.RegExp && v instanceof RegExp) return new RegExp(v.source, v.flags);
-    if (hasMap && v instanceof Map) {
-      out = new Map(); seen.set(v, out);
-      v.forEach(function (val, k) { out.set(clone(k, seen), clone(val, seen)); });
-      return out;
-    }
-    if (typeof G.Set === 'function' && v instanceof Set) {
-      out = new Set(); seen.set(v, out);
-      v.forEach(function (val) { out.add(clone(val, seen)); });
-      return out;
-    }
-    if (G.ArrayBuffer && ArrayBuffer.isView && ArrayBuffer.isView(v)) return v.slice();
-    if (v instanceof Error) { out = new Error(v.message); out.name = v.name; return out; }
-    if (v instanceof G.Node) throw new DOMException('Node could not be cloned.', 'DataCloneError');
-    out = {};
-    if (seen) seen.set(v, out);
-    for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) out[k] = clone(v[k], seen);
-    return out;
   }
 
   // ------------------------------------------------------- URL / params
@@ -792,10 +757,12 @@
       this.index++;
     }
   };
+  var scrollRestoration = 'auto';
   var history = {
     get length() { return hist.entries.length; },
     get state() { return hist.entries[hist.index].state; },
-    scrollRestoration: 'auto',
+    get scrollRestoration() { return scrollRestoration; },
+    set scrollRestoration(v) { v = String(v); if (v === 'auto' || v === 'manual') scrollRestoration = v; },
     pushState: function (state, title, url) {
       var s = clone(state, hasMap ? new Map() : null);
       var u = url == null ? N.locHref() : N.setUrl(String(url));
@@ -1314,39 +1281,8 @@
   G.AbortSignal = AbortSignal;
   G.AbortController = AbortController;
 
-  // ----------------------------------------------------- MessageChannel
-  function MessagePort() {
-    def(this, '_other', null);
-    def(this, '_closed', false);
-  }
-  MessagePort.prototype = Object.create(ETP);
-  defineHandler(MessagePort.prototype, 'message');
-  defineHandler(MessagePort.prototype, 'messageerror');
-  methods(MessagePort.prototype, {
-    constructor: MessagePort,
-    postMessage: function (data) {
-      var to = this._other;
-      if (!to || this._closed) return;
-      N.postTask(function () {
-        if (to._closed) return;
-        trustedFlag = true;
-        var e;
-        try { e = new G.MessageEvent('message', { data: data }); } finally { trustedFlag = false; }
-        dispatch(to, e);
-      });
-    },
-    start: function () {},
-    close: function () { def(this, '_closed', true); }
-  });
-  function MessageChannel() {
-    var a = new MessagePort(), b = new MessagePort();
-    def(a, '_other', b);
-    def(b, '_other', a);
-    def(this, '_v', { port1: a, port2: b });
-  }
-  slots(MessageChannel.prototype, 'port1 port2');
-  G.MessagePort = MessagePort;
-  G.MessageChannel = MessageChannel;
+  // @dom:mensagens@ (messages.js: clone estruturado, MessageChannel e
+  // Web Workers; ver lib.rs)
 
   // @rede:fluxos@ (streams.js: Blob/File/FileReader e Streams; ver lib.rs)
 
@@ -3092,17 +3028,16 @@
     frameElement: 1, document: 1, location: 1, length: 1, name: 1, closed: 1, onmessage: 1,
     postMessage: 1, addEventListener: 1, removeEventListener: 1, dispatchEvent: 1 };
   function framePostMessage(w) {
-    return function (data, targetOrigin) {
+    return function (data, targetOrigin, transfer) {
       var origin = location.origin || '';
+      if (targetOrigin && typeof targetOrigin === 'object') { transfer = targetOrigin.transfer; targetOrigin = targetOrigin.targetOrigin; }
+      var m = cloneMessage(data, transfer);
       if (targetOrigin && targetOrigin !== '*' && targetOrigin !== '/' && targetOrigin !== origin) return;
-      var cloned = clone(data, hasMap ? new Map() : null);
-      setTimeout(function () {
-        trustedFlag = true;
-        var e;
-        try { e = new G.MessageEvent('message', { data: cloned, origin: origin, source: G }); } finally { trustedFlag = false; }
+      N.postTask(function () {
+        var e = messageEvent(m, { origin: origin, source: G });
         if (typeof w.onmessage === 'function') callListener(w.onmessage, w, e);
         dispatch(w, e);
-      }, 0);
+      });
     };
   }
   function frameSameOrigin(fr) {
@@ -3212,25 +3147,6 @@
     try { e = new G.MessageEvent('message', { data: data, origin: origin, source: src }); } finally { trustedFlag = false; }
     dispatch(G, e);
   });
-  // ----------------------------------------------------------- Web Workers
-  var activeWorkers = Object.create(null);
-  function Worker(url) {
-    if (arguments.length < 1) throw new TypeError("Failed to construct 'Worker': 1 argument required.");
-    var u = String(url);
-    var inline = null;
-    if (blobUrls[u]) inline = N.textDecode(blobUrls[u]._b);
-    var id = N.workerSpawn(u, inline);
-    def(this, '_wid', id);
-    activeWorkers[id] = this;
-  }
-  Worker.prototype = Object.create(EventTarget.prototype);
-  def(Worker.prototype, 'constructor', Worker);
-  ['message', 'messageerror', 'error'].forEach(function (t) { defineHandler(Worker.prototype, t); });
-  methods(Worker.prototype, {
-    postMessage: function (data) { N.workerSend(this._wid, JSON.stringify(data === undefined ? null : data)); },
-    terminate: function () { N.workerTerminate(this._wid); delete activeWorkers[this._wid]; }
-  });
-  G.Worker = Worker;
   methods(G.HTMLDialogElement.prototype, {
     show: function () { this.setAttribute('open', ''); },
     showModal: function () { this.setAttribute('open', ''); },
@@ -3343,6 +3259,9 @@
     try { return new C(type, init); } finally { trustedFlag = false; }
   }
   WEB_GLOBALS = Object.getOwnPropertyNames(G);
+  // Num worker, o objeto global perde agora o que é de janela.
+  if (N.workerName() !== null) enterDedicatedWorker(N.workerName());
+  else if (HAS_PLATFORM && N.isServiceWorker()) { hideWindow(); scopeInterfaces('ServiceWorkerGlobalScope'); }
   return {
     fire: function (target, type, bubbles, cancelable) {
       var C = G[CLASS_OF[type]] || Event;
@@ -3383,15 +3302,9 @@
     },
     afterLayout: afterLayout,
     idleDeadline: idleDeadline,
-    workerDispatch: function (id, kind, payload) {
-      var w = activeWorkers[id];
-      if (!w) return;
-      if (kind === 'message') {
-        dispatch(w, trusted(G.MessageEvent, 'message', { data: JSON.parse(payload) }));
-      } else if (kind === 'error') {
-        dispatch(w, trusted(G.ErrorEvent, 'error', { cancelable: true, message: payload }));
-      }
-    },
+    workerDispatch: workerDispatch,
+    workerReceive: workerReceive,
+    workerModule: workerModule,
     mediaChanged: mediaChanged,
     // Texto do IME: `kind` é o evento de composição, ou o `inputType`.
     compose: function (target, kind, data, composing) {

@@ -64,7 +64,8 @@ pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
 pub use rush_js::perf as js_perf;
 pub use state::{
-    BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats, WindowOp,
+    BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats,
+    WindowOp,
 };
 
 use state::{with, Purpose, State, Target, Task};
@@ -95,6 +96,8 @@ const CSSOM: &str = include_str!("cssom.js");
 const SVG: &str = include_str!("svg.js");
 /// Interfaces menores: listas de arquivos, formulários, desempenho...
 const IFACES: &str = include_str!("ifaces.js");
+/// Clone estruturado, MessageChannel e Web Workers.
+const MESSAGES: &str = include_str!("messages.js");
 fn prelude_source() -> &'static str {
     static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SRC.get_or_init(|| {
@@ -104,6 +107,7 @@ fn prelude_source() -> &'static str {
                 + CSSOM.len()
                 + SVG.len()
                 + IFACES.len()
+                + MESSAGES.len()
                 + STREAMS.len()
                 + SOCKETS.len()
                 + CANVAS.len()
@@ -122,6 +126,8 @@ fn prelude_source() -> &'static str {
                 out.push_str(SVG);
             } else if line.trim_start().starts_with("// @dom:interfaces@") {
                 out.push_str(IFACES);
+            } else if line.trim_start().starts_with("// @dom:mensagens@") {
+                out.push_str(MESSAGES);
             } else if line.trim_start().starts_with("// @dom:cssom@") {
                 out.push_str(CSSOM);
             } else if line.trim_start().starts_with("// @rede:fluxos@") {
@@ -229,6 +235,16 @@ impl WebRuntime {
     /// Prepara o JS da página (protótipos, prelúdio, scripts encontrados).
     /// Nenhum script roda aqui: o primeiro [`WebRuntime::run_tasks`] começa.
     pub fn new(page: &mut Page, loader: Arc<dyn ResourceLoader>, opts: Options) -> WebRuntime {
+        Self::with_worker(page, loader, opts, None)
+    }
+
+    /// `side`: o runtime é o escopo global de um Web Worker (worker.rs).
+    fn with_worker(
+        page: &mut Page,
+        loader: Arc<dyn ResourceLoader>,
+        opts: Options,
+        side: Option<worker::Side>,
+    ) -> WebRuntime {
         let url = url::Url::parse(&page.url)
             .unwrap_or_else(|| url::Url::parse("about:blank").expect("about:blank"));
         let mut s = State::new(url, loader);
@@ -239,6 +255,7 @@ impl WebRuntime {
         s.log = opts.log;
         s.platform.port = opts.platform;
         s.platform.service_worker = opts.service_worker;
+        s.worker_side = side;
         let mut rt = Runtime::new();
         rt.set_auto_microtasks(false);
         rt.set_console(|level, msg| {

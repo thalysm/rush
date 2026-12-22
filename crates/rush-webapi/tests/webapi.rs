@@ -1396,9 +1396,15 @@ fn ime_composition_replaces_the_draft_and_tells_the_page() {
     settle(&mut page, &mut web);
     web.compose(&mut page, "に", false);
     web.compose(&mut page, "にほ", false);
-    assert_eq!(eval(&mut page, &mut web, "a.value + a.selectionStart"), "xにほy3");
+    assert_eq!(
+        eval(&mut page, &mut web, "a.value + a.selectionStart"),
+        "xにほy3"
+    );
     web.compose(&mut page, "日本", true);
-    assert_eq!(eval(&mut page, &mut web, "a.value + a.selectionStart"), "x日本y3");
+    assert_eq!(
+        eval(&mut page, &mut web, "a.value + a.selectionStart"),
+        "x日本y3"
+    );
     assert_eq!(
         eval(&mut page, &mut web, "log.join(' ')"),
         "c-start: c-update:に input:に* c-update:にほ input:にほ* input:日本 c-end:日本"
@@ -1406,7 +1412,10 @@ fn ime_composition_replaces_the_draft_and_tells_the_page() {
     // Sem rascunho antes: texto comum (acento montado, emoji).
     eval(&mut page, &mut web, "log = []");
     web.compose(&mut page, "é", true);
-    assert_eq!(eval(&mut page, &mut web, "a.value + ' ' + log"), "x日本éy input:é");
+    assert_eq!(
+        eval(&mut page, &mut web, "a.value + ' ' + log"),
+        "x日本éy input:é"
+    );
     // Desistir apaga só o rascunho.
     web.compose(&mut page, "zz", false);
     web.compose(&mut page, "", true);
@@ -1432,6 +1441,12 @@ fn inline_controls_have_boxes_and_take_the_focus() {
     );
     let (x, y) = at.split_once(' ').unwrap();
     let (x, y) = (x.parse().unwrap(), y.parse().unwrap());
-    web.mouse_down(&mut page, x, y, rush_webapi::Button::Left, Default::default());
+    web.mouse_down(
+        &mut page,
+        x,
+        y,
+        rush_webapi::Button::Left,
+        Default::default(),
+    );
     assert_eq!(eval(&mut page, &mut web, "document.activeElement.id"), "a");
 }

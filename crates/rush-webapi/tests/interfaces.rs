@@ -267,6 +267,7 @@ fn nenhuma_interface_marca_os_objetos_comuns() {
             ("Object.prototype.toString.call(() => 1)", "[object Function]"),
             ("Object.getOwnPropertySymbols(Object.prototype).length", "0"),
             ("String(history) + String(location instanceof Location)", "[object History]true"),
+            ("'use strict'; history.scrollRestoration = 'manual'; history.scrollRestoration = 'x'; history.scrollRestoration", "manual"),
             (
                 "Object.getOwnPropertyNames(window).filter(k => /^[A-Z]/.test(k) && k !== 'Object' && window[k]?.prototype === Object.prototype).join()",
                 "",

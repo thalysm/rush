@@ -237,6 +237,171 @@ fn web_worker_runs_blob_and_external_scripts() {
 }
 
 #[test]
+fn worker_tem_as_apis_da_plataforma() {
+    let mut pages: HashMap<String, (&'static str, &'static [u8])> = HashMap::new();
+    pages.insert("https://ex.test/d.txt".into(), ("text/plain", b"dados"));
+    pages.insert(
+        "https://ex.test/lib.js".into(),
+        ("text/javascript", b"self.LIB = 7;"),
+    );
+    pages.insert(
+        "https://ex.test/m.js".into(),
+        (
+            "text/javascript",
+            b"import { n } from './n.js'; onmessage = e => postMessage(['mod', n, e.data, import.meta.url]);",
+        ),
+    );
+    pages.insert(
+        "https://ex.test/n.js".into(),
+        ("text/javascript", b"export const n = 5;"),
+    );
+    pages.insert(
+        "https://ex.test/w.js".into(),
+        (
+            "text/javascript",
+            br#"
+            importScripts('lib.js');
+            onmessage = async e => {
+              const k = e.data.kind;
+              if (k === 'escopo') postMessage([typeof document, typeof window, typeof HTMLElement, self instanceof WorkerGlobalScope,
+                self.constructor.name, name, LIB, location.href].join());
+              if (k === 'fetch') postMessage((await (await fetch('d.txt')).text()) + (await crypto.subtle.digest('SHA-256', new Uint8Array(1))).byteLength);
+              if (k === 'clone') postMessage({ m: e.data.m.get('x') instanceof Date, s: e.data.s.has(3), n: Object.is(e.data.n, -0), self: e.data.eu === e.data, b: e.data.b });
+              if (k === 'porta') { const p = e.data.p; p.onmessage = m => p.postMessage('eco ' + m.data); p.postMessage('oi'); }
+              if (k === 'canvas') { const c = new OffscreenCanvas(2, 1), g = c.getContext('2d'); g.fillStyle = '#010203'; g.fillRect(0, 0, 2, 1); postMessage(g.getImageData(1, 0, 1, 1)); }
+              if (k === 'erro') setTimeout(() => { throw new RangeError('quebrou'); });
+              if (k === 'fim') { postMessage('tchau'); close(); }
+            };
+            "#,
+        ),
+    );
+    let loader = Arc::new(FakeLoader { pages });
+    let mut page = Page::from_html(
+        "https://ex.test/index.html",
+        "<body></body>",
+        loader.as_ref(),
+    );
+    let mut web = WebRuntime::new(
+        &mut page,
+        loader,
+        Options {
+            log: Some(Box::new(|m| eprintln!("{m}"))),
+            ..Options::default()
+        },
+    );
+    web.eval(
+        &mut page,
+        r#"
+        window.res = {}; window.pend = 0;
+        const w = new Worker('w.js', { name: 'nome' });
+        const pede = (kind, extra, t) => new Promise(ok => { w.addEventListener('message', e => ok(e.data), { once: true }); w.postMessage({ kind, ...extra }, t); });
+        (async () => {
+          res.escopo = await pede('escopo');
+          res.fetch = await pede('fetch');
+          const b = new Uint8Array([1, 2, 3]).buffer;
+          const o = { m: new Map([['x', new Date(5)]]), s: new Set([3]), n: -0, b }; o.eu = o; o.kind = 'clone';
+          w.postMessage(o, [b]);
+          const c = await new Promise(ok => { w.onmessage = e => ok(e.data); });
+          w.onmessage = null;
+          res.clone = [c.m, c.s, c.n, c.self, new Uint8Array(c.b).join('-'), b.byteLength].join();
+          const ch = new MessageChannel();
+          ch.port1.postMessage('antes');
+          w.postMessage({ kind: 'porta', p: ch.port2 }, [ch.port2]);
+          const got = [];
+          await new Promise(ok => { ch.port1.onmessage = e => { got.push(e.data); if (got.length === 2) ok(); }; });
+          res.porta = got.join('|');
+          const img = await pede('canvas');
+          res.canvas = (img instanceof ImageData) + Array.from(img.data).join();
+          const er = new Promise(ok => { w.onerror = e => { e.preventDefault(); ok(e.message + ' ' + e.filename + ':' + (e.lineno > 1)); }; });
+          w.postMessage({ kind: 'erro' });
+          res.erro = await er;
+          res.fim = await pede('fim');
+          const u = URL.createObjectURL(new Blob(['postMessage(typeof importScripts)']));
+          const wb = new Worker(u); URL.revokeObjectURL(u);
+          res.blob = await new Promise(ok => { wb.onmessage = e => ok(e.data); });
+          const wm = new Worker('m.js', { type: 'module' });
+          wm.postMessage('cedo');
+          res.modulo = await new Promise(ok => { wm.onmessage = e => ok(e.data.join()); });
+          const w404 = new Worker('nada.js');
+          res.falha = await new Promise(ok => { w404.onerror = e => ok(e.constructor.name); });
+          try { new Worker('https://outro.test/w.js'); } catch (e) { res.origem = e.name; }
+          window.done = true;
+        })().catch(e => { window.done = 'ERRO ' + e + e.stack; });
+        "#,
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) {
+        web.run_tasks(&mut page, Duration::from_millis(50));
+        web.run_timers(&mut page);
+        if web.eval(&mut page, "String(window.done)").unwrap() != "undefined" {
+            break;
+        }
+        web.wait_network(Duration::from_millis(5));
+    }
+    let get = |web: &mut WebRuntime, page: &mut Page, e: &str| web.eval(page, e).unwrap();
+    assert_eq!(
+        get(
+            &mut web,
+            &mut page,
+            "JSON.stringify([window.done, res], null, 1)"
+        ),
+        r#"[
+ true,
+ {
+  "escopo": "undefined,undefined,undefined,true,DedicatedWorkerGlobalScope,nome,7,https://ex.test/w.js",
+  "fetch": "dados32",
+  "clone": "true,true,true,true,1-2-3,0",
+  "porta": "oi|eco antes",
+  "canvas": "true1,2,3,255",
+  "erro": "Uncaught RangeError: quebrou https://ex.test/w.js:true",
+  "fim": "tchau",
+  "blob": "function",
+  "modulo": "mod,5,cedo,https://ex.test/m.js",
+  "falha": "Event",
+  "origem": "SecurityError"
+ }
+]"#
+    );
+}
+
+#[test]
+fn portas_na_mesma_pagina() {
+    let loader = Arc::new(FakeLoader {
+        pages: HashMap::new(),
+    });
+    let mut page = Page::from_html("https://ex.test/", "<body></body>", loader.as_ref());
+    let mut web = WebRuntime::new(&mut page, loader, Options::default());
+    web.eval(
+        &mut page,
+        r#"
+        window.o = [];
+        const a = new MessageChannel(), b = new MessageChannel();
+        const v = { x: [1, , 3], d: new DataView(new ArrayBuffer(4), 1) };
+        a.port1.postMessage(v); v.x[0] = 9;
+        a.port2.onmessage = e => o.push(e.data.x[0] + ',' + (1 in e.data.x) + ',' + e.data.d.byteOffset);
+        // A porta muda de mãos com a mensagem ainda na fila.
+        b.port1.postMessage('na fila');
+        window.addEventListener('message', e => { const p = e.ports[0]; p.onmessage = m => { o.push(m.data); p.postMessage('volta'); }; });
+        b.port1.onmessage = e => o.push(e.data);
+        window.postMessage('x', '*', [b.port2]);
+        try { b.port1.postMessage(1, [b.port2]); } catch (e) { o.push(e.name); }
+        try { structuredClone({ f() {} }); } catch (e) { o.push(e.name); }
+        try { structuredClone(document.body); } catch (e) { o.push(e.name); }
+        const er = structuredClone(new TypeError('m')); o.push((er instanceof TypeError) + er.message);
+        "#,
+    )
+    .unwrap();
+    for _ in 0..5 {
+        web.run_tasks(&mut page, Duration::from_millis(50));
+    }
+    assert_eq!(
+        web.eval(&mut page, "o.join('|')").unwrap(),
+        "DataCloneError|DataCloneError|DataCloneError|truem|1,false,1|na fila|volta"
+    );
+}
+
+#[test]
 fn post_message_opener_and_iframe() {
     let loader = Arc::new(FakeLoader {
         pages: HashMap::new(),

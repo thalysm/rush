@@ -12,6 +12,31 @@ use crate::{Resource, Response};
 pub struct Blob {
     pub bytes: Arc<[u8]>,
     pub content_type: String,
+    /// Quantos [`Hold`] seguram esta URL, e se ela já foi revogada.
+    holds: u32,
+    revoked: bool,
+}
+
+/// Segura uma URL `blob:` mesmo que a página a revogue: o worker criado por
+/// ela ainda vai buscar o script.
+pub struct Hold(String);
+
+pub fn hold(url: &str) -> Option<Hold> {
+    let mut t = table().lock().ok()?;
+    t.get_mut(url)?.holds += 1;
+    Some(Hold(url.to_string()))
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Ok(mut t) = table().lock() {
+            let Some(b) = t.get_mut(&self.0) else { return };
+            b.holds -= 1;
+            if b.holds == 0 && b.revoked {
+                t.remove(&self.0);
+            }
+        }
+    }
 }
 
 fn table() -> &'static Mutex<HashMap<String, Blob>> {
@@ -26,6 +51,8 @@ pub fn put(url: &str, bytes: Vec<u8>, content_type: &str) {
             Blob {
                 bytes: bytes.into(),
                 content_type: content_type.to_string(),
+                holds: 0,
+                revoked: false,
             },
         );
     }
@@ -37,7 +64,12 @@ pub fn get(url: &str) -> Option<Blob> {
 
 pub fn remove(url: &str) {
     if let Ok(mut t) = table().lock() {
-        t.remove(url);
+        match t.get_mut(url) {
+            Some(b) if b.holds > 0 => b.revoked = true,
+            _ => {
+                t.remove(url);
+            }
+        }
     }
 }
 
