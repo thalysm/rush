@@ -57,6 +57,10 @@ pub enum Pseudo {
     Matches(Vec<Selector>),
     /// `:scope`: a raiz do `@scope` em volta (fora dele, qualquer elemento).
     Scope,
+    /// `:host` e `:host(x)`: o host do shadow root em que a folha está.
+    Host(Option<Vec<Compound>>),
+    /// `:host-context(x)`: o host, se ele ou um ancestral casa `x`.
+    HostContext(Vec<Compound>),
     /// `:where()`: como `Matches`, sem especificidade.
     Where(Vec<Selector>),
     /// `:not()` com seletores complexos.
@@ -133,6 +137,9 @@ pub enum PseudoElement {
     FileSelectorButton,
     /// `::-webkit-scrollbar`: só decide se a barra aparece.
     Scrollbar,
+    /// `::slotted(x)`: os nós que o `<slot>` recebeu e casam
+    /// [`Compound::slotted`].
+    Slotted,
     /// Outros (`::-webkit-scrollbar-thumb`...): reconhecidos, nunca gerados.
     Other,
 }
@@ -168,6 +175,23 @@ pub struct Compound {
     pub pseudos: Vec<Pseudo>,
     /// Pseudo-elemento (só no último composto de um seletor).
     pub pseudo_element: Option<PseudoElement>,
+    /// Argumento de `::slotted()`.
+    pub slotted: Vec<Compound>,
+}
+
+impl Compound {
+    /// Fala do host do shadow root (`:host`): o único jeito de um seletor de
+    /// dentro casar o host.
+    pub fn wants_host(&self) -> bool {
+        self.pseudos.iter().any(|p| match p {
+            Pseudo::Host(_) | Pseudo::HostContext(_) => true,
+            Pseudo::Is(l) => l.iter().any(Compound::wants_host),
+            Pseudo::Matches(l) | Pseudo::Where(l) => l
+                .iter()
+                .any(|s| s.compounds.len() == 1 && s.subject().wants_host()),
+            _ => false,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -224,6 +248,16 @@ fn list_css(list: &[Selector]) -> String {
         .map(Selector::to_css)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn compounds_css(list: &[Compound]) -> String {
+    let mut inner = Vec::new();
+    for c in list {
+        let mut t = String::new();
+        c.write_css(&mut t);
+        inner.push(t);
+    }
+    inner.join(", ")
 }
 
 fn nth_css(a: i32, b: i32) -> String {
@@ -352,6 +386,9 @@ impl Compound {
                 Pseudo::Fullscreen => ":fullscreen".into(),
                 Pseudo::Always => String::new(),
                 Pseudo::Scope => ":scope".into(),
+                Pseudo::Host(None) => ":host".into(),
+                Pseudo::Host(Some(l)) => format!(":host({})", compounds_css(l)),
+                Pseudo::HostContext(l) => format!(":host-context({})", compounds_css(l)),
                 Pseudo::Never => ":not-supported".into(),
             };
             out.push_str(&s);
@@ -368,8 +405,12 @@ impl Compound {
                 PseudoElement::Backdrop => "::backdrop",
                 PseudoElement::FileSelectorButton => "::file-selector-button",
                 PseudoElement::Scrollbar => "::-webkit-scrollbar",
+                PseudoElement::Slotted => "::slotted",
                 PseudoElement::Other => "::-pseudo",
             });
+            if pe == PseudoElement::Slotted {
+                out.push_str(&format!("({})", compounds_css(&self.slotted)));
+            }
         }
         if out.len() == start {
             out.push('*');
@@ -381,6 +422,11 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
     let mut a = c.id.is_some() as u32;
     let mut b = (c.classes.len() + c.attrs.len()) as u32;
     let mut t = c.tag.is_some() as u32 + c.pseudo_element.is_some() as u32;
+    if let Some(best) = c.slotted.iter().map(spec_of).max() {
+        a += best.0;
+        b += best.1;
+        t += best.2;
+    }
     for p in &c.pseudos {
         match p {
             Pseudo::Not(list) | Pseudo::Is(list) => {
@@ -409,6 +455,12 @@ fn spec_of(c: &Compound) -> (u32, u32, u32) {
                 t += best & 1023;
             }
             Pseudo::Always => {}
+            Pseudo::Host(Some(list)) | Pseudo::HostContext(list) => {
+                let best = list.iter().map(spec_of).max().unwrap_or((0, 0, 0));
+                a += best.0;
+                b += 1 + best.1;
+                t += best.2;
+            }
             _ => b += 1,
         }
     }
@@ -577,8 +629,11 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
                     Some(Token::Function(f)) => {
                         let close = matching_paren(t, j + 1)?;
                         let args = &t[j + 1..close];
-                        if element {
-                            // `::part()`, `::slotted()`, `::highlight()`...
+                        if element && f.eq_ignore_ascii_case("slotted") {
+                            c.slotted = compound_list(args)?;
+                            c.pseudo_element = Some(PseudoElement::Slotted);
+                        } else if element {
+                            // `::part()`, `::highlight()`...
                             c.pseudo_element = Some(PseudoElement::Other);
                         } else {
                             c.pseudos.push(func_pseudo(f, args)?);
@@ -638,6 +693,7 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
         "defined" => Pseudo::Always,
         "scope" => Pseudo::Scope,
+        "host" => Pseudo::Host(None),
         "only-of-type" => Pseudo::Nth(Box::new(Nth {
             a: 0,
             b: 0,
@@ -649,19 +705,23 @@ fn simple_pseudo(name: &str) -> Pseudo {
     }
 }
 
-fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
-    let compounds = |args: &[Token]| -> Option<Vec<Compound>> {
-        let mut out = Vec::new();
-        for part in split_commas(args) {
-            let part = trim_ws(part);
-            let (c, used) = parse_compound(part)?;
-            if used != part.len() || used == 0 || c.pseudo_element.is_some() {
-                return None;
-            }
-            out.push(c);
+/// Lista de compostos simples (`a, .b[c]`); `None` se algum tem combinador
+/// ou pseudo-elemento.
+fn compound_list(args: &[Token]) -> Option<Vec<Compound>> {
+    let mut out = Vec::new();
+    for part in split_commas(args) {
+        let part = trim_ws(part);
+        let (c, used) = parse_compound(part)?;
+        if used != part.len() || used == 0 || c.pseudo_element.is_some() {
+            return None;
         }
-        Some(out)
-    };
+        out.push(c);
+    }
+    Some(out)
+}
+
+fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
+    let compounds = compound_list;
     // Seletores complexos (com combinadores) só quando a forma simples falha.
     // Pseudo-elementos não valem dentro de pseudo-classes.
     let plain = |p: &[Token]| parse_selector(p).filter(|s| s.pseudo_element().is_none());
@@ -678,6 +738,8 @@ fn func_pseudo(name: &str, args: &[Token]) -> Option<Pseudo> {
             Some(c) => Pseudo::Not(c),
             None => Pseudo::NotMatches(complex(args)?),
         },
+        "host" => Pseudo::Host(Some(compounds(args)?)),
+        "host-context" => Pseudo::HostContext(compounds(args)?),
         "where" => Pseudo::Where(forgiving(args)),
         "is" | "matches" => match compounds(args) {
             Some(c) => Pseudo::Is(c),

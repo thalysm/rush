@@ -732,6 +732,11 @@ impl Live {
                         _ => None,
                     })
                     .collect();
+                // A lista acima não entra nos shadow roots.
+                if doc.has_shadows() {
+                    self.layout_cache.clear();
+                    self.stale = true;
+                }
                 self.base = new;
                 self.memo = memo;
                 self.hover.retain(|n| self.base.get(*n).is_some());
@@ -760,6 +765,9 @@ impl Live {
             };
             dirty.push(n);
             self.layout_cache.invalidate_node(doc, n);
+            if !relayout && doc.in_shadow_tree(n) {
+                relayout = true;
+            }
             if old.transition.is_some() || cur.transition.is_some() {
                 let bx = self.box_size(n);
                 let st = self.state.entry(n).or_default();

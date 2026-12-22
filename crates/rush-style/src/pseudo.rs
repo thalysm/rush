@@ -55,9 +55,10 @@ impl Styles {
     }
 }
 
-/// Cópia do documento e dos estilos com os `::before`/`::after` como
-/// elementos ([`PSEUDO_TAG`]) primeiro e último filho do dono. `None`
-/// quando nenhum elemento gera pseudo-elementos (o caso comum: nada é
+/// Cópia do documento e dos estilos como a tela os vê: os shadow roots no
+/// lugar do conteúdo dos hosts, os nós de cada `<slot>` dentro dele e os
+/// `::before`/`::after` como elementos ([`PSEUDO_TAG`]) primeiro e último
+/// filho do dono. `None` quando nada disso existe (o caso comum: nada é
 /// copiado).
 pub fn materialize_pseudos(doc: &Document, styles: &Styles) -> Option<(Document, Styles)> {
     if !styles.has_generated() && !doc.has_shadows() {
@@ -71,52 +72,92 @@ pub fn materialize_pseudos(doc: &Document, styles: &Styles) -> Option<(Document,
         counters: Vec::new(),
         quote_depth: 0,
     };
+    if doc.has_shadows() {
+        flatten(doc, styles, &mut g.out);
+    }
     g.walk(NodeId::ROOT);
     Some((g.out, g.styles))
 }
 
+/// Monta em `out` (cópia de `doc`) a árvore achatada. Quem vai para onde sai
+/// de `doc`, então a ordem dos hosts não importa, nem um `<slot>` repassado
+/// a outro componente.
+fn flatten(doc: &Document, st: &Styles, out: &mut Document) {
+    let mut slots = Vec::new();
+    for (&host, &root) in doc.shadows() {
+        if !st.get(host).is_some_and(|s| s.display != Display::None) {
+            continue;
+        }
+        for c in doc.children(host) {
+            // Um `<slot>` de fora pode já ter levado o nó.
+            if out.parent(c) == Some(host) {
+                out.detach(c);
+            }
+        }
+        for c in doc.children(root) {
+            out.detach(c);
+            out.append(host, c);
+        }
+        for s in doc.descendants(root).filter(|&n| doc.is_tag(n, "slot")) {
+            slots.push(s);
+            let given = doc.assigned(s);
+            if given.is_empty() {
+                continue;
+            }
+            for c in doc.children(s) {
+                if out.parent(c) == Some(s) {
+                    out.detach(c);
+                }
+            }
+            for n in given {
+                out.detach(n);
+                out.append(s, n);
+            }
+        }
+    }
+    // O `<slot>` não gera caixa (`display: contents`): some da árvore. Com
+    // outro `display` (`slot { display: flex }`) ele fica, e oculto leva o
+    // conteúdo junto.
+    for s in slots {
+        match st.get(s).map(|x| x.display) {
+            Some(Display::None) => out.detach(s),
+            None | Some(Display::Contents) => {
+                if let Some(p) = out.parent(s) {
+                    let kids: Vec<NodeId> = out.children(s).collect();
+                    for k in kids {
+                        out.detach(k);
+                        out.insert_before(p, k, Some(s));
+                    }
+                }
+                out.detach(s);
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 impl Gen<'_> {
     fn walk(&mut self, n: NodeId) {
-        let (doc, st) = (self.doc, self.st);
-        let children: Vec<NodeId> = doc.children(n).collect();
-        let style = doc.element(n).and_then(|_| st.get(n));
+        let st = self.st;
+        let children: Vec<NodeId> = self.out.children(n).collect();
+        let style = self.out.element(n).and_then(|_| st.get(n));
         let shown = style.is_some_and(|s| s.display != Display::None);
-        let shadow = if shown { self.doc.shadow_root(n) } else { None };
-        let before_pos = self.out.first_child(n);
+        let parent = self.out.parent(n);
+        let before_pos = children.first().copied();
         // Contadores e `::before` valem antes do conteúdo (`h2::before` usa o
         // que a seção em volta incrementou).
-        if let Some(s) = style.filter(|_| shown && shadow.is_none()) {
-            self.counter_ops(s, self.doc.parent(n));
+        if let Some(s) = style.filter(|_| shown) {
+            self.counter_ops(s, parent);
             if let Some(b) = s.pseudo.as_ref().and_then(|p| p.before.as_ref()) {
                 self.generate(n, s, b, before_pos);
             }
         }
-        if shadow.is_none() && shown || shadow.is_none() && style.is_none() {
+        if shown || style.is_none() {
             for c in &children {
                 self.walk(*c);
             }
         }
-        if let Some(frag) = shadow {
-            let light_raw: Vec<NodeId> = self.out.children(n).collect();
-            for &lc in &light_raw {
-                self.out.detach(lc);
-            }
-            let mut light: Vec<Option<NodeId>> = light_raw.into_iter().map(Some).collect();
-            let sch: Vec<NodeId> = self.out.children(frag).collect();
-            for sc in sch {
-                self.out.detach(sc);
-                self.out.append(n, sc);
-            }
-            self.expand_shadow(n, &mut light);
-        }
         if let Some(s) = style.filter(|_| shown) {
-            if shadow.is_some() {
-                self.counter_ops(s, self.doc.parent(n));
-                if let Some(b) = s.pseudo.as_ref().and_then(|p| p.before.as_ref()) {
-                    let first = self.out.first_child(n);
-                    self.generate(n, s, b, first);
-                }
-            }
             if let Some(a) = s.pseudo.as_ref().and_then(|p| p.after.as_ref()) {
                 self.generate(n, s, a, None);
             }
@@ -124,72 +165,6 @@ impl Gen<'_> {
         // Fim do escopo dos contadores criados pelos filhos de `n`.
         while self.counters.last().is_some_and(|c| c.scope == Some(n)) {
             self.counters.pop();
-        }
-    }
-
-    fn expand_shadow(&mut self, cur: NodeId, light: &mut [Option<NodeId>]) {
-        let kids: Vec<NodeId> = self.out.children(cur).collect();
-        for c in kids {
-            if self.out.is_tag(c, "slot") {
-                let name = self
-                    .out
-                    .element(c)
-                    .and_then(|e| e.attr("name"))
-                    .unwrap_or("")
-                    .to_string();
-                let mut matched = Vec::new();
-                for slot in light.iter_mut() {
-                    let Some(ln) = *slot else { continue };
-                    let target = self
-                        .out
-                        .element(ln)
-                        .and_then(|e| e.attr("slot"))
-                        .unwrap_or("");
-                    if target == name {
-                        matched.push(ln);
-                        *slot = None;
-                    }
-                }
-                if !matched.is_empty() {
-                    for ln in matched {
-                        self.out.insert_before(cur, ln, Some(c));
-                        self.walk(ln);
-                    }
-                    self.out.detach(c);
-                } else {
-                    let fb: Vec<NodeId> = self.out.children(c).collect();
-                    for f in fb {
-                        self.out.detach(f);
-                        self.out.insert_before(cur, f, Some(c));
-                        self.expand_shadow(f, light);
-                        if self.out.element(f).is_some() {
-                            self.walk_shadow_node(f);
-                        }
-                    }
-                    self.out.detach(c);
-                }
-            } else if self.out.element(c).is_some() {
-                self.expand_shadow(c, light);
-                self.walk_shadow_node(c);
-            }
-        }
-    }
-
-    fn walk_shadow_node(&mut self, n: NodeId) {
-        if self.doc.shadow_root(n).is_some() {
-            self.walk(n);
-            return;
-        }
-        if let Some(s) = self.st.get(n) {
-            if s.display != Display::None {
-                if let Some(b) = s.pseudo.as_ref().and_then(|p| p.before.as_ref()) {
-                    let first = self.out.first_child(n);
-                    self.generate(n, s, b, first);
-                }
-                if let Some(a) = s.pseudo.as_ref().and_then(|p| p.after.as_ref()) {
-                    self.generate(n, s, a, None);
-                }
-            }
         }
     }
 

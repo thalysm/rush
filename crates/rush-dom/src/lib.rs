@@ -810,6 +810,39 @@ impl Document {
         self.log(Change::Subtree(host));
     }
 
+    /// O `<slot>` que recebe `id`, filho de um host (o primeiro com o nome).
+    pub fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
+        if self.shadows.is_empty() {
+            return None;
+        }
+        let root = self.shadow_root(self.parent(id)?)?;
+        let name = match self.data(id) {
+            NodeData::Element(e) => e.attr("slot").unwrap_or(""),
+            NodeData::Text(_) => "",
+            _ => return None,
+        };
+        self.slot_named(root, name)
+    }
+
+    fn slot_named(&self, root: NodeId, name: &str) -> Option<NodeId> {
+        self.descendants(root).find(|&n| {
+            self.is_tag(n, "slot")
+                && self.element(n).and_then(|e| e.attr("name")).unwrap_or("") == name
+        })
+    }
+
+    /// Pai de `id` como a tela o vê: o `<slot>` que recebeu o nó e, no topo
+    /// de um shadow root, o host.
+    pub fn flat_parent(&self, id: NodeId) -> Option<NodeId> {
+        let p = self.parent(id)?;
+        if self.shadows.is_empty() {
+            return Some(p);
+        }
+        self.assigned_slot(id)
+            .or_else(|| self.shadow_host(p))
+            .or(Some(p))
+    }
+
     /// Nós do hospedeiro que caem neste `<slot>` (vazio: vale o conteúdo
     /// alternativo dele). Só elementos e textos.
     pub fn assigned(&self, slot: NodeId) -> Vec<NodeId> {
@@ -817,10 +850,17 @@ impl Document {
             return Vec::new();
         }
         let root = self.root_of(slot);
-        let Some(host) = self.shadows.iter().find(|s| *s.1 == root).map(|s| *s.0) else {
+        let Some(host) = self.shadow_host(root) else {
             return Vec::new();
         };
-        let name = self.element(slot).and_then(|e| e.attr("name")).unwrap_or("");
+        let name = self
+            .element(slot)
+            .and_then(|e| e.attr("name"))
+            .unwrap_or("");
+        // Só o primeiro de cada nome recebe.
+        if self.slot_named(root, name) != Some(slot) {
+            return Vec::new();
+        }
         self.children(host)
             .filter(|c| match self.data(*c) {
                 NodeData::Element(e) => e.attr("slot").unwrap_or("") == name,

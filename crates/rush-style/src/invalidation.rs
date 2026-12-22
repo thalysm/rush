@@ -116,6 +116,8 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         | Pseudo::FocusVisible
         | Pseudo::FocusWithin
         | Pseudo::Scope
+        | Pseudo::Host(_)
+        | Pseudo::HostContext(_)
         | Pseudo::Always
         | Pseudo::Never => &[],
     }

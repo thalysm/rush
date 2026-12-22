@@ -164,6 +164,13 @@ struct RuleRef<'a> {
     sel: &'a Selector,
 }
 
+/// Origens na cascata. Entre os atributos de apresentação e a página ficam as
+/// folhas de dentro de um shadow root que falam do host ou do que os slots
+/// receberam (`AUTHOR` menos a profundidade): a página vence as normais e
+/// perde das `!important`.
+const HINTS: u8 = 1;
+const AUTHOR: u8 = 32;
+
 /// Folha de uma [`IdxRef`]: o UA e o modo de compatibilidade ficam fora
 /// das folhas do autor.
 const UA_SHEET: u32 = u32::MAX;
@@ -218,6 +225,10 @@ struct OwnedIndex {
     by_tag: FxMap<Box<str>, Vec<IdxRef>>,
     by_attr: FxMap<Box<str>, Vec<IdxRef>>,
     universal: Vec<IdxRef>,
+    /// Regras do host (`:host`) e do que os slots receberam (`::slotted()`):
+    /// valem fora do shadow root da folha ([`Outside`]).
+    host: Vec<IdxRef>,
+    slotted: Vec<IdxRef>,
 }
 
 impl OwnedIndex {
@@ -237,7 +248,7 @@ impl OwnedIndex {
             ix.add_sheet(s, i as u32, 0, env, &layers[i], &mut order);
         }
         for (i, s) in author.iter().enumerate().filter(|(_, s)| !s.user) {
-            ix.add_sheet(s, i as u32, 1, env, &layers[i], &mut order);
+            ix.add_sheet(s, i as u32, AUTHOR, env, &layers[i], &mut order);
         }
         ix
     }
@@ -272,7 +283,11 @@ impl OwnedIndex {
                     anc_mask: selector_ancestor_mask(sel),
                 };
                 let subj = sel.subject();
-                let list = if let Some(id) = &subj.id {
+                let list = if sel.pseudo_element() == Some(PseudoElement::Slotted) {
+                    &mut self.slotted
+                } else if subj.wants_host() {
+                    &mut self.host
+                } else if let Some(id) = &subj.id {
                     self.by_id.entry(id.clone()).or_default()
                 } else if let Some(c) = subj.classes.first() {
                     self.by_class.entry(c.clone()).or_default()
@@ -308,6 +323,7 @@ fn never_applies(sel: &Selector) -> bool {
                     | PseudoElement::Placeholder
                     | PseudoElement::Selection
                     | PseudoElement::Scrollbar
+                    | PseudoElement::Slotted
             )
         )
 }
@@ -389,6 +405,17 @@ pub(crate) fn matches_host(doc: &Document, sel: &Selector, el: NodeId) -> bool {
 thread_local! {
     /// Raiz do `@scope` da regra em teste (`:scope`).
     static SCOPE_ROOT: std::cell::Cell<Option<NodeId>> = const { std::cell::Cell::new(None) };
+    /// Host do shadow root da folha em teste (`:host`).
+    static HOST: std::cell::Cell<Option<NodeId>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pai de `el` para o composto `next`: do topo de um shadow root só se chega
+/// ao host com um composto que fale dele (`:host(.x) .y`).
+fn climb(doc: &Document, el: NodeId, next: &Compound) -> Option<NodeId> {
+    parent_element(doc, el).or_else(|| {
+        let h = HOST.with(|h| h.get())?;
+        (next.wants_host() && doc.shadow_host(doc.parent(el)?) == Some(h)).then_some(h)
+    })
 }
 
 /// `sel`, um dos seletores de `rule`, casa `el`? Como [`matches_selector`],
@@ -728,17 +755,23 @@ fn match_from(doc: &Document, sel: &Selector, idx: usize, el: NodeId) -> bool {
     if idx == 0 {
         return true;
     }
+    // Acima do host a folha não enxerga nada.
+    if HOST.with(|h| h.get()) == Some(el) {
+        return false;
+    }
+    let next = &sel.compounds[idx - 1];
     match sel.combinators[idx - 1] {
-        Combinator::Child => {
-            parent_element(doc, el).is_some_and(|p| match_from(doc, sel, idx - 1, p))
-        }
+        Combinator::Child => climb(doc, el, next).is_some_and(|p| match_from(doc, sel, idx - 1, p)),
         Combinator::Descendant => {
-            let mut cur = parent_element(doc, el);
+            let mut cur = climb(doc, el, next);
             while let Some(p) = cur {
                 if match_from(doc, sel, idx - 1, p) {
                     return true;
                 }
-                cur = parent_element(doc, p);
+                if HOST.with(|h| h.get()) == Some(p) {
+                    break;
+                }
+                cur = climb(doc, p, next);
             }
             false
         }
@@ -936,6 +969,23 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
         }
         Pseudo::PopoverOpen => el.attr("data-rush-popover-open").is_some(),
         Pseudo::Fullscreen => el.attr("data-rush-fullscreen").is_some(),
+        Pseudo::Host(arg) => {
+            HOST.with(|h| h.get()) == Some(id)
+                && arg
+                    .as_ref()
+                    .map_or(true, |l| l.iter().any(|c| match_compound(doc, c, id)))
+        }
+        Pseudo::HostContext(l) => {
+            HOST.with(|h| h.get()) == Some(id) && {
+                let mut cur = Some(id);
+                let mut hit = false;
+                while let Some(x) = cur.filter(|_| !hit) {
+                    hit = l.iter().any(|c| match_compound(doc, c, x));
+                    cur = doc.parent(x).and_then(|p| doc.shadow_host(p).or(Some(p)));
+                }
+                hit
+            }
+        }
         Pseudo::Scope => SCOPE_ROOT.with(|s| s.get()).map_or(true, |r| r == id),
         Pseudo::Always => true,
         Pseudo::Never => false,
@@ -1345,6 +1395,25 @@ pub struct StyleMemo {
     /// enquanto as folhas e a janela forem as mesmas (montar o índice de
     /// um Tailwind inteiro custa milissegundos a cada quadro animado).
     index: Option<Arc<OwnedIndex>>,
+    /// Folhas dos shadow roots, pelo texto: cem instâncias de um componente
+    /// trazem a mesma.
+    shadows: std::collections::HashMap<String, Arc<ShadowSheets>>,
+}
+
+/// As folhas de um shadow root e o índice das regras delas.
+struct ShadowSheets {
+    sheets: Vec<Stylesheet>,
+    owned: Arc<OwnedIndex>,
+}
+
+/// Uma folha de shadow root que alcança um elemento de fora dele: o host ou,
+/// com `slot`, um nó que o slot recebeu.
+struct Outside {
+    sheets: Arc<ShadowSheets>,
+    host: NodeId,
+    slot: Option<NodeId>,
+    /// Quantos shadow roots para dentro (1 = o do próprio host).
+    depth: u8,
 }
 
 /// Regras e contexto de um cálculo de estilos.
@@ -1359,6 +1428,8 @@ struct Cascade<'a> {
     non_inherited: Vec<(Box<str>, Vec<Value>)>,
     /// Altura de linha da raiz (`rlh`), em px.
     root_lh: std::cell::Cell<f32>,
+    /// As folhas são do shadow root deste host.
+    host: Option<NodeId>,
 }
 
 /// Resultado da cascata de um elemento.
@@ -1435,6 +1506,7 @@ impl<'a> Cascade<'a> {
             empty_vars,
             non_inherited,
             root_lh: std::cell::Cell::new(16.0 * 1.2),
+            host: None,
         }
     }
 
@@ -1446,15 +1518,17 @@ impl<'a> Cascade<'a> {
         from: Inherit,
         anc_bloom: u64,
         cands: &mut Vec<RuleRef<'a>>,
+        outside: &[Outside],
     ) -> One {
         let doc = self.doc;
+        HOST.with(|h| h.set(self.host));
         self.index.candidates(el, cands);
         // (origem, camada, especificidade, ordem, declaração)
         let mut matched: Vec<Decl> = Vec::with_capacity(16);
         // Variáveis declaradas pelas regras casadas, como (ordem, endereço).
         let mut raw_vars: Vec<(u32, usize)> = Vec::new();
         // Declarações dos pseudo-elementos do elemento.
-        let mut pseudo: Vec<(PseudoElement, Decl<'a>)> = Vec::new();
+        let mut pseudo: Vec<(PseudoElement, Decl)> = Vec::new();
         for r in cands.iter() {
             if r.anc_mask != 0 && (anc_bloom & r.anc_mask) != r.anc_mask {
                 continue;
@@ -1490,16 +1564,62 @@ impl<'a> Cascade<'a> {
                 }
             }
         }
+        for o in outside {
+            let owned = &o.sheets.owned;
+            let ix = RuleIndex {
+                owned: owned.clone(),
+                author: &o.sheets.sheets,
+            };
+            HOST.with(|h| h.set(Some(o.host)));
+            let list = if o.slot.is_some() {
+                &owned.slotted
+            } else {
+                &owned.host
+            };
+            let subject = o.slot.unwrap_or(id);
+            for r in list.iter().filter_map(|r| ix.resolve(r)) {
+                let pe = r
+                    .sel
+                    .pseudo_element()
+                    .filter(|p| *p != PseudoElement::Slotted);
+                let hit = in_scope(doc, r.rule, subject, || matches_host(doc, r.sel, subject))
+                    && (o.slot.is_none()
+                        || r.sel
+                            .subject()
+                            .slotted
+                            .iter()
+                            .any(|c| match_compound(doc, c, id)))
+                    && r.rule
+                        .container
+                        .as_ref()
+                        .map_or(true, |cq| container_matches(doc, id, cq));
+                if !hit {
+                    continue;
+                }
+                for d in &r.rule.declarations {
+                    let decl = (AUTHOR - o.depth, r.layer, r.sel.specificity, r.order, d);
+                    if let Some(pe) = pe {
+                        pseudo.push((pe, decl));
+                        continue;
+                    }
+                    matched.push(decl);
+                    if d.name.starts_with("--") {
+                        raw_vars.push((r.order, d as *const Declaration as usize));
+                    }
+                }
+            }
+        }
+        HOST.with(|h| h.set(None));
         let hints = presentational_hints(doc, id, el);
         for d in &hints {
-            matched.push((1, 0, 0, 0, d));
+            matched.push((HINTS, 0, 0, 0, d));
         }
         let mut inline = el.attr("style").map(parse_declarations).unwrap_or_default();
         if !doc.scripted {
             hide_entry_animation(&mut inline);
         }
         for d in &inline {
-            matched.push((1, UNLAYERED, u32::MAX, u32::MAX, d));
+            matched.push((AUTHOR, UNLAYERED, u32::MAX, u32::MAX, d));
         }
         sort_cascade(&mut matched);
 
@@ -1706,7 +1826,7 @@ impl<'a> Cascade<'a> {
         &self,
         s: &mut ComputedStyle,
         id: NodeId,
-        decls: &[(PseudoElement, Decl<'a>)],
+        decls: &[(PseudoElement, Decl)],
         vars: &Vars,
         root_font: f32,
     ) {
@@ -1737,7 +1857,7 @@ impl<'a> Cascade<'a> {
         el: &ElementData,
         id: NodeId,
         host: &ComputedStyle,
-        mut decls: Vec<(PseudoElement, Decl<'a>)>,
+        mut decls: Vec<(PseudoElement, Decl)>,
         vars: &Vars,
         root_font: f32,
     ) -> Option<Arc<Pseudos>> {
@@ -1867,129 +1987,220 @@ pub fn compute_styles_memo(
         index: Some(cascade.index.owned.clone()),
         ..StyleMemo::default()
     };
-    let mut root_font = 16.0f32;
-    let mut cands = Vec::new();
-    let mut bloom = vec![0u64; doc.len()];
-
-    for id in doc.descendants(NodeId::ROOT) {
-        let Some(el) = doc.element(id) else { continue };
-        let parent = parent_element(doc, id);
-        let parent_style = parent.and_then(|p| styles.get(p));
-
-        // Elementos dentro de `display: none` não precisam de estilo.
-        if parent_style.is_some_and(|p| p.display == Display::None) {
-            styles.map[id.index()] = styles.map[parent.unwrap().index()];
-            continue;
-        }
-
-        let anc_bloom = parent.map_or(0, |p| bloom[p.index()]);
-        bloom[id.index()] = anc_bloom | element_bloom(el);
-
-        let from = Inherit {
-            style: parent_style,
-            vars: parent.and_then(|p| memo.vars.get(&p)),
-            raw: parent.and_then(|p| memo.raw.get(&p)),
-            root_font,
-        };
-        let one = cascade.one(id, el, from, anc_bloom, &mut cands);
-        if parent.is_none() {
-            root_font = one.style.font_size;
-        }
-        if !one.vars.is_empty() {
-            memo.vars.insert(id, one.vars);
-        }
-        if let Some(r) = one.raw {
-            memo.raw.insert(id, r);
-        }
-        let s = one.style;
-
-        // Compartilha a entrada com o irmão anterior quando o estilo é idêntico.
-        let shared = doc
-            .prev_element_sibling(id)
-            .map(|p| styles.map[p.index()])
-            .filter(|&i| i != u32::MAX && styles.table[i as usize] == s);
-        styles.map[id.index()] = match shared {
-            Some(i) => i,
-            None => {
-                styles.table.push(s);
-                (styles.table.len() - 1) as u32
-            }
-        };
+    Tree {
+        doc,
+        ctx,
+        styles: &mut styles,
+        memo: &mut memo,
+        roots: &mut FxMap::default(),
+        root_font: 16.0,
+        root_lh: 16.0 * 1.2,
     }
-    if doc.has_shadows() {
-        let mut pending: Vec<(NodeId, NodeId)> =
-            doc.shadows().iter().map(|(&h, &r)| (h, r)).collect();
-        pending.sort_by_key(|(h, _)| h.0);
-        let mut parsed: std::collections::HashMap<String, Vec<Stylesheet>> = Default::default();
-        for _ in 0..=pending.len() {
-            let mut progressed = false;
-            let mut rest = Vec::new();
-            for (host, frag) in pending {
-                let Some(host_style) = styles.get(host).cloned() else {
-                    rest.push((host, frag));
-                    continue;
-                };
-                progressed = true;
-                if host_style.display == Display::None {
-                    continue;
-                }
-                let mut css_text = String::new();
-                for n in doc.descendants(frag) {
-                    if doc.is_tag(n, "style") {
-                        css_text.push_str(&doc.text_content(n));
-                        css_text.push('\n');
-                    }
-                }
-                if let Some(adopted) = doc.adopted_css(frag) {
-                    css_text.push_str(adopted);
-                }
-                // Cem instâncias de um componente trazem a mesma folha.
-                let sheets = parsed.entry(css_text).or_insert_with_key(|t| {
-                    if t.trim().is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![rush_css::parse_stylesheet(t)]
-                    }
-                });
-                let scascade = Cascade::new(doc, sheets, ctx);
-                let mut scands = Vec::new();
-                for id in doc.descendants(frag) {
-                    let Some(el) = doc.element(id) else { continue };
-                    let parent = parent_element(doc, id);
-                    let pstyle = parent
-                        .and_then(|p| styles.get(p).cloned())
-                        .or_else(|| Some(host_style.clone()));
-                    if pstyle.as_ref().is_some_and(|p| p.display == Display::None) {
-                        if let Some(p) = parent {
-                            styles.map[id.index()] = styles.map[p.index()];
-                        }
-                        continue;
-                    }
-                    let from = Inherit {
-                        style: pstyle.as_ref(),
-                        vars: parent
-                            .and_then(|p| memo.vars.get(&p))
-                            .or_else(|| memo.vars.get(&host)),
-                        raw: parent.and_then(|p| memo.raw.get(&p)),
-                        root_font,
-                    };
-                    let one = scascade.one(id, el, from, u64::MAX, &mut scands);
-                    if !one.vars.is_empty() {
-                        memo.vars.insert(id, one.vars);
-                    }
-                    let idx = styles.table.len() as u32;
-                    styles.table.push(one.style);
-                    styles.map[id.index()] = idx;
-                }
-            }
-            pending = rest;
-            if pending.is_empty() || !progressed {
-                break;
-            }
-        }
-    }
+    .walk(NodeId::ROOT, &cascade);
     memo.base_len = styles.table.len();
     (styles, memo)
+}
+
+/// Shadow roots já lidos num cálculo.
+type Roots = FxMap<NodeId, Arc<ShadowSheets>>;
+
+/// As folhas do shadow root de `host`: os `<style>` e depois as adotadas.
+fn shadow_sheets(
+    doc: &Document,
+    ctx: &StyleContext,
+    memo: &mut StyleMemo,
+    roots: &mut Roots,
+    host: NodeId,
+) -> Option<Arc<ShadowSheets>> {
+    let frag = doc.shadow_root(host)?;
+    if let Some(s) = roots.get(&frag) {
+        return Some(s.clone());
+    }
+    let mut css = String::new();
+    for n in doc.descendants(frag) {
+        if doc.is_tag(n, "style") {
+            css.push_str(&doc.text_content(n));
+            css.push('\n');
+        }
+    }
+    if let Some(adopted) = doc.adopted_css(frag) {
+        css.push_str(adopted);
+    }
+    let out = match memo.shadows.get(&css) {
+        Some(s) => s.clone(),
+        None => {
+            let sheets = if css.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![rush_css::parse_stylesheet(&css)]
+            };
+            let env = MediaEnv {
+                width: ctx.viewport_w,
+                height: ctx.viewport_h,
+                dark: ctx.dark,
+            };
+            let owned = Arc::new(OwnedIndex::build(doc, &sheets, &env));
+            let s = Arc::new(ShadowSheets { sheets, owned });
+            memo.shadows.insert(css, s.clone());
+            s
+        }
+    };
+    roots.insert(frag, out.clone());
+    Some(out)
+}
+
+/// As folhas de shadow roots que alcançam `id` de fora: a do dele, se é um
+/// host, e as dos slots que o receberam (um slot pode ser repassado a outro
+/// componente).
+fn outside_of(
+    doc: &Document,
+    ctx: &StyleContext,
+    memo: &mut StyleMemo,
+    roots: &mut Roots,
+    id: NodeId,
+) -> Vec<Outside> {
+    let mut out = Vec::new();
+    if !doc.has_shadows() {
+        return out;
+    }
+    if let Some(sheets) = shadow_sheets(doc, ctx, memo, roots, id) {
+        out.push(Outside {
+            sheets,
+            host: id,
+            slot: None,
+            depth: 1,
+        });
+    }
+    let mut cur = id;
+    for depth in 1..=16 {
+        let Some(slot) = doc.assigned_slot(cur) else {
+            break;
+        };
+        let host = doc.parent(cur).unwrap_or(cur);
+        if let Some(sheets) = shadow_sheets(doc, ctx, memo, roots, host) {
+            out.push(Outside {
+                sheets,
+                host,
+                slot: Some(slot),
+                depth,
+            });
+        }
+        cur = slot;
+    }
+    out
+}
+
+/// De quem `id` herda: o pai ou, para o que está dentro de um host, o slot
+/// que o recebeu; no topo de um shadow root, o host.
+fn inherits_from(doc: &Document, styles: &Styles, id: NodeId) -> Option<NodeId> {
+    let Some(p) = parent_element(doc, id) else {
+        return doc.parent(id).and_then(|r| doc.shadow_host(r));
+    };
+    // Um host oculto não tem o shadow root calculado.
+    doc.assigned_slot(id)
+        .filter(|s| styles.get(*s).is_some())
+        .or(Some(p))
+}
+
+/// Cálculo completo de uma árvore, entrando nos shadow roots.
+struct Tree<'s> {
+    doc: &'s Document,
+    ctx: &'s StyleContext,
+    styles: &'s mut Styles,
+    memo: &'s mut StyleMemo,
+    roots: &'s mut Roots,
+    root_font: f32,
+    root_lh: f32,
+}
+
+impl Tree<'_> {
+    /// Todos os elementos de `root` (o documento ou um shadow root, com a
+    /// cascata dele). O host vem antes do shadow root e este antes dos filhos
+    /// do host, que herdam dos slots.
+    fn walk(&mut self, root: NodeId, cascade: &Cascade) {
+        let doc = self.doc;
+        let mut cands = Vec::new();
+        let mut bloom: FxMap<NodeId, u64> = FxMap::default();
+        for id in doc.descendants(root) {
+            let Some(el) = doc.element(id) else { continue };
+            let parent = parent_element(doc, id);
+            let from_id = inherits_from(doc, self.styles, id);
+            let anc_bloom = parent.map_or(0, |p| bloom.get(&p).copied().unwrap_or(0));
+            if doc.first_child(id).is_some() {
+                bloom.insert(id, anc_bloom | element_bloom(el));
+            }
+
+            // Elementos dentro de `display: none` não precisam de estilo.
+            if let Some(p) = from_id.filter(|p| {
+                self.styles
+                    .get(*p)
+                    .is_some_and(|s| s.display == Display::None)
+            }) {
+                self.styles.map[id.index()] = self.styles.map[p.index()];
+                continue;
+            }
+
+            let outside = outside_of(doc, self.ctx, self.memo, self.roots, id);
+            let from = Inherit {
+                style: from_id.and_then(|p| self.styles.get(p)),
+                vars: from_id.and_then(|p| self.memo.vars.get(&p)),
+                raw: from_id.and_then(|p| self.memo.raw.get(&p)),
+                root_font: self.root_font,
+            };
+            let one = cascade.one(id, el, from, anc_bloom, &mut cands, &outside);
+            if from_id.is_none() {
+                self.root_font = one.style.font_size;
+                self.root_lh = one.style.line_height_px();
+            }
+            if one.vars.is_empty() {
+                self.memo.vars.remove(&id);
+            } else {
+                self.memo.vars.insert(id, one.vars);
+            }
+            match one.raw {
+                Some(r) => self.memo.raw.insert(id, r),
+                None => self.memo.raw.remove(&id),
+            };
+            let s = one.style;
+
+            // Compartilha a entrada com o irmão anterior quando o estilo é
+            // idêntico.
+            let shared = doc
+                .prev_element_sibling(id)
+                .map(|p| self.styles.map[p.index()])
+                .filter(|&i| i != u32::MAX && self.styles.table[i as usize] == s);
+            self.styles.map[id.index()] = match shared {
+                Some(i) => i,
+                None => {
+                    self.styles.table.push(s);
+                    (self.styles.table.len() - 1) as u32
+                }
+            };
+            self.shadow(id);
+        }
+    }
+
+    /// O shadow root de `host`, se ele tem um e aparece.
+    fn shadow(&mut self, host: NodeId) {
+        let doc = self.doc;
+        let Some(root) = doc.shadow_root(host) else {
+            return;
+        };
+        if !self
+            .styles
+            .get(host)
+            .is_some_and(|s| s.display != Display::None)
+        {
+            return;
+        }
+        let Some(sh) = shadow_sheets(doc, self.ctx, self.memo, self.roots, host) else {
+            return;
+        };
+        let mut cascade = Cascade::with_index(doc, &sh.sheets, self.ctx, sh.owned.clone());
+        cascade.host = Some(host);
+        cascade.root_lh.set(self.root_lh);
+        self.walk(root, &cascade);
+    }
 }
 
 /// Recalcula os estilos de `forced` e de quem depende deles (descendentes de
@@ -2054,6 +2265,21 @@ pub fn restyle(
     if let Some(rs) = root.and_then(|r| styles.get(r)) {
         cascade.root_lh.set(rs.line_height_px());
     }
+    let root_lh = cascade.root_lh.get();
+    let mut roots = Roots::default();
+    // Hosts com alguma mudança dentro do shadow root (em qualquer nível).
+    let mut inner: FxMap<NodeId, ()> = FxMap::default();
+    if doc.has_shadows() {
+        for &f in forced {
+            let mut r = doc.root_of(f);
+            while let Some(h) = doc.shadow_host(r) {
+                if inner.insert(h, ()).is_some() {
+                    break;
+                }
+                r = doc.root_of(h);
+            }
+        }
+    }
     let mut cands = Vec::new();
     // Filtro de Bloom dos ancestrais (como no cálculo completo): sem ele cada
     // seletor com ancestral (`.dark .x`, `.group:hover .y`) subia a árvore
@@ -2064,14 +2290,29 @@ pub fn restyle(
         let Some(el) = doc.element(id) else { continue };
         let parent = parent_element(doc, id);
         if !force[id.index()] && !parent.is_some_and(|p| dirty[p.index()]) {
+            if inner.contains_key(&id) {
+                restyle_shadow(
+                    doc,
+                    ctx,
+                    styles,
+                    memo,
+                    &mut roots,
+                    id,
+                    root_font,
+                    root_lh,
+                    &mut force,
+                    &mut changed,
+                );
+            }
             continue;
         }
+        let from_id = inherits_from(doc, styles, id);
         let anc_bloom = parent.map_or(0, |p| ancestor_bloom(doc, p, &mut bloom));
         bloom[id.index()] = Some(anc_bloom | element_bloom(el));
         let old_idx = styles.map[id.index()];
         let old = (old_idx != u32::MAX).then(|| styles.table[old_idx as usize].clone());
-        let parent_style = parent.and_then(|p| styles.get(p)).cloned();
-        if let Some(p) = parent.filter(|_| {
+        let parent_style = from_id.and_then(|p| styles.get(p)).cloned();
+        if let Some(p) = from_id.filter(|_| {
             parent_style
                 .as_ref()
                 .is_some_and(|s| s.display == Display::None)
@@ -2089,14 +2330,15 @@ pub fn restyle(
             }
             continue;
         }
+        let outside = outside_of(doc, ctx, memo, &mut roots, id);
         let from = Inherit {
             style: parent_style.as_ref(),
-            vars: parent.and_then(|p| memo.vars.get(&p)),
-            raw: parent.and_then(|p| memo.raw.get(&p)),
+            vars: from_id.and_then(|p| memo.vars.get(&p)),
+            raw: from_id.and_then(|p| memo.raw.get(&p)),
             root_font,
         };
         computed += 1;
-        let one = cascade.one(id, el, from, anc_bloom, &mut cands);
+        let one = cascade.one(id, el, from, anc_bloom, &mut cands, &outside);
         if parent.is_none()
             && old
                 .as_ref()
@@ -2137,6 +2379,28 @@ pub fn restyle(
             }
         }
         dirty[id.index()] = !style_same || !vars_same || !raw_same;
+        // Um atributo do host pode mudar o que está dentro (`:host([open])`).
+        if doc.shadow_root(id).is_some() {
+            restyle_shadow(
+                doc,
+                ctx,
+                styles,
+                memo,
+                &mut roots,
+                id,
+                root_font,
+                root_lh,
+                &mut force,
+                &mut changed,
+            );
+        }
+    }
+    // Um componente que reescreve a própria folha a cada quadro não pode
+    // guardar todas.
+    if memo.shadows.len() > 512 {
+        let mut rest = restyle_all(doc, author, ctx, styles, memo);
+        changed.append(&mut rest);
+        return changed;
     }
     // Cada mudança acrescenta entradas na tabela: de tempos em tempos, só
     // as usadas ficam.
@@ -2153,6 +2417,53 @@ pub fn restyle(
         );
     }
     changed
+}
+
+/// Recalcula o shadow root de `host` inteiro (e os de dentro dele) e marca os
+/// filhos do host, que herdam dos slots e obedecem aos `::slotted()`.
+#[allow(clippy::too_many_arguments)]
+fn restyle_shadow(
+    doc: &Document,
+    ctx: &StyleContext,
+    styles: &mut Styles,
+    memo: &mut StyleMemo,
+    roots: &mut Roots,
+    host: NodeId,
+    root_font: f32,
+    root_lh: f32,
+    force: &mut [bool],
+    changed: &mut Vec<(NodeId, ComputedStyle)>,
+) {
+    let mut before: Vec<(NodeId, u32)> = Vec::new();
+    let mut stack: Vec<NodeId> = doc.shadow_root(host).into_iter().collect();
+    while let Some(r) = stack.pop() {
+        for n in doc.descendants(r).filter(|&n| doc.element(n).is_some()) {
+            before.push((n, styles.map[n.index()]));
+            stack.extend(doc.shadow_root(n));
+        }
+    }
+    Tree {
+        doc,
+        ctx,
+        styles,
+        memo,
+        roots,
+        root_font,
+        root_lh,
+    }
+    .shadow(host);
+    for (n, old) in before {
+        let new = styles.map[n.index()];
+        if old != u32::MAX && new != old {
+            let was = &styles.table[old as usize];
+            if *was != styles.table[new as usize] {
+                changed.push((n, was.clone()));
+            }
+        }
+    }
+    for c in doc.children(host) {
+        force[c.index()] = true;
+    }
 }
 
 /// `RUSH_DEBUG_STYLE=1`: por que um recálculo parcial ficou caro.
@@ -2797,6 +3108,156 @@ mod tests {
             Color::rgb(255, 0, 0),
             "a folha não sai do shadow root"
         );
+    }
+
+    /// `html` com o shadow root `inner` (e a folha `css`) no elemento `#h`.
+    fn with_shadow(html: &str, inner: &str, css: &str) -> Document {
+        let mut doc = rush_html::parse(html);
+        let h = by_id(&doc, "h");
+        add_shadow(&mut doc, h, inner, css);
+        doc
+    }
+
+    fn add_shadow(doc: &mut Document, host: NodeId, inner: &str, css: &str) {
+        fn copy(src: &Document, dst: &mut Document, from: NodeId, to: NodeId) {
+            for c in src.children(from) {
+                let n = dst.create(src.node(c).data.clone());
+                dst.append(to, n);
+                copy(src, dst, c, n);
+            }
+        }
+        let src = rush_html::parse(&format!("<body>{inner}</body>"));
+        let body = src
+            .descendants(NodeId::ROOT)
+            .find(|n| src.is_tag(*n, "body"))
+            .unwrap();
+        let root = doc.create(NodeData::Document);
+        copy(&src, doc, body, root);
+        doc.set_shadow_root(host, root);
+        doc.set_adopted_css(root, Some(css.into()));
+    }
+
+    /// Como `by_id`, também dentro dos shadow roots.
+    fn deep_id(doc: &Document, id: &str) -> NodeId {
+        std::iter::once(NodeId::ROOT)
+            .chain(doc.shadows().values().copied())
+            .find_map(|r| {
+                doc.descendants(r)
+                    .find(|n| doc.element(*n).and_then(|e| e.attr("id")) == Some(id))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn host_rules_style_the_host_and_lose_to_the_page() {
+        let doc = with_shadow(
+            "<x-a id=h class=k open><p id=p>x</p></x-a><x-a id=o></x-a>",
+            "<b id=b><slot></slot></b>",
+            ":host { display: flex; color: red; width: 5px; height: 7px !important }
+             :host([open]) #b { color: blue }
+             :host(.zzz) { display: none }
+             :host-context(body) { min-width: 3px }
+             x-a, .k { max-width: 9px }",
+        );
+        let page = parse_stylesheet("x-a { width: 8px; height: 8px }");
+        let st = compute_styles(&doc, &[page], &CTX);
+        let h = st.get(by_id(&doc, "h")).unwrap();
+        assert_eq!(h.display, Display::Flex);
+        assert_eq!(h.color, Color::rgb(255, 0, 0));
+        assert_eq!(h.width, Len::Px(8.0), "a página vence");
+        assert_eq!(h.height, Len::Px(7.0), "menos das !important de dentro");
+        assert_eq!(h.min_width, Len::Px(3.0));
+        assert_ne!(h.max_width, Len::Px(9.0), "sem :host o host não casa");
+        let blue = Color::rgb(0, 0, 255);
+        assert_eq!(st.get(deep_id(&doc, "b")).unwrap().color, blue);
+        // Herda do slot, não do host.
+        assert_eq!(st.get(by_id(&doc, "p")).unwrap().color, blue);
+        assert_eq!(
+            st.get(by_id(&doc, "o")).unwrap().display,
+            Display::Inline,
+            "as regras não saem do host delas"
+        );
+    }
+
+    #[test]
+    fn slotted_rules_and_hidden_slots() {
+        let mut doc = with_shadow(
+            "<x-a id=h><i id=t slot=t>t</i><i id=m slot=m>m</i>solto</x-a>",
+            "<slot name=t></slot><slot name=m hidden></slot><slot id=s></slot>",
+            ":host(:not([open])) ::slotted([slot=t]) { display: none }
+             ::slotted(i) { width: 4px; height: 4px }
+             #s { display: flex }",
+        );
+        let page = [parse_stylesheet("i { width: 6px }")];
+        let (mut st, mut memo) = compute_styles_memo(&doc, &page, &CTX);
+        let (t, m) = (by_id(&doc, "t"), by_id(&doc, "m"));
+        let none = |st: &Styles, n| st.get(n).unwrap().display == Display::None;
+        assert!(none(&st, t) && none(&st, m));
+        let shown = |doc: &Document, st: &Styles| {
+            let (flat, _) = materialize_pseudos(doc, st).unwrap();
+            let h = by_id(&flat, "h");
+            let kids: Vec<_> = flat.children(h).map(|n| flat.tag(n)).collect();
+            (kids.len(), flat.text_content(h))
+        };
+        let (kids, text) = shown(&doc, &st);
+        assert_eq!(kids, 2, "o slot com display fica; o oculto sai");
+        assert!(text.contains("solto") && !text.contains('m'));
+
+        // O atributo do host muda o que o `::slotted()` casa.
+        let h = by_id(&doc, "h");
+        doc.set_attr(h, "open", "");
+        let changed = restyle(&doc, &page, &CTX, &mut st, &mut memo, &[h]);
+        assert!(changed.iter().any(|(n, _)| *n == t));
+        assert!(!none(&st, t) && none(&st, m));
+        assert_eq!(st.get(t).unwrap().width, Len::Px(6.0));
+        assert_eq!(st.get(t).unwrap().height, Len::Px(4.0));
+    }
+
+    #[test]
+    fn a_change_inside_the_shadow_restyles_only_the_component() {
+        let mut doc = with_shadow(
+            "<x-a id=h><p id=p>x</p></x-a><p id=q>y</p>",
+            "<b id=b><slot></slot></b>",
+            ".on { color: red }",
+        );
+        let (mut st, mut memo) = compute_styles_memo(&doc, &[], &CTX);
+        let b = deep_id(&doc, "b");
+        doc.set_attr(b, "class", "on");
+        let changed: Vec<NodeId> = restyle(&doc, &[], &CTX, &mut st, &mut memo, &[b])
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        let p = by_id(&doc, "p");
+        let slot = doc.assigned_slot(p).unwrap();
+        assert_eq!(changed, [b, slot, p]);
+        let full = compute_styles(&doc, &[], &CTX);
+        for n in [b, p, by_id(&doc, "q"), by_id(&doc, "h")] {
+            assert_eq!(st.get(n), full.get(n));
+        }
+        assert_eq!(st.get(p).unwrap().color, Color::rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn a_slot_forwarded_to_another_component() {
+        let mut doc = with_shadow(
+            "<x-a id=h><i id=t slot=a>t</i></x-a>",
+            "<x-b id=n><slot name=a slot=z></slot></x-b>",
+            "::slotted(i) { width: 1px; height: 1px }",
+        );
+        let n = deep_id(&doc, "n");
+        add_shadow(
+            &mut doc,
+            n,
+            "<u id=u><slot name=z></slot></u>",
+            "::slotted(*) { width: 2px; min-width: 2px } u { color: red }",
+        );
+        let st = compute_styles(&doc, &[], &CTX);
+        let t = st.get(by_id(&doc, "t")).unwrap();
+        assert_eq!(t.color, Color::rgb(255, 0, 0));
+        assert_eq!((t.width, t.min_width), (Len::Px(1.0), Len::Px(2.0)));
+        let (flat, _) = materialize_pseudos(&doc, &st).unwrap();
+        let u = by_id(&flat, "u");
+        assert_eq!(flat.parent(by_id(&flat, "t")), Some(u));
     }
 
     #[test]

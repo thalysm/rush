@@ -225,14 +225,28 @@ impl LayoutCache {
 
     /// Invalida `node`, todos os seus descendentes e todos os seus ancestrais.
     pub fn invalidate_node(&mut self, doc: &Document, node: NodeId) {
+        self.forget_below(doc, node);
+        let mut cur = doc.flat_parent(node);
+        while let Some(p) = cur {
+            self.remove_entry(p);
+            cur = doc.flat_parent(p);
+        }
+    }
+
+    /// `node` e tudo abaixo dele, com os shadow roots.
+    fn forget_below(&mut self, doc: &Document, node: NodeId) {
         self.remove_entry(node);
         for d in doc.descendants(node) {
             self.remove_entry(d);
         }
-        let mut cur = doc.parent(node);
-        while let Some(p) = cur {
-            self.remove_entry(p);
-            cur = doc.parent(p);
+        if doc.has_shadows() {
+            let roots: Vec<NodeId> = std::iter::once(node)
+                .chain(doc.descendants(node))
+                .filter_map(|n| doc.shadow_root(n))
+                .collect();
+            for r in roots {
+                self.forget_below(doc, r);
+            }
         }
     }
 
@@ -242,17 +256,14 @@ impl LayoutCache {
             return;
         }
         for &n in nodes {
-            self.remove_entry(n);
-            for d in doc.descendants(n) {
-                self.remove_entry(d);
-            }
-            let mut cur = doc.parent(n);
+            self.forget_below(doc, n);
+            let mut cur = doc.flat_parent(n);
             while let Some(p) = cur {
                 if !self.remove_entry(p) {
                     // Ancestral já estava limpo? Ainda pode ter outro campo no cache,
                     // então continuamos só se precisarmos — remove_entry checa os 3.
                 }
-                cur = doc.parent(p);
+                cur = doc.flat_parent(p);
             }
         }
     }
