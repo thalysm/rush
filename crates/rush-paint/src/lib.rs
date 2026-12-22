@@ -2311,11 +2311,21 @@ impl<'a> Canvas<'a> {
         let mut buf = vec![0u32; bw * bh];
         note_layer(buf.len() * 4);
         let w = self.w as usize;
-        // Bordas replicadas: o desfoque não escurece nas beiradas da tela.
+        // Só entra no filtro o fundo que está sob a caixa, espelhado nas
+        // bordas (como o Chrome): a vizinhança não vaza para dentro do vidro
+        // e o desfoque não escurece nas beiradas.
+        let under = irect_round(&r).intersect(&IRect {
+            x0: 0,
+            y0: 0,
+            x1: self.w,
+            y1: self.h,
+        });
+        let cols: Vec<usize> = (0..bw as i32)
+            .map(|i| mirror(bx + i, under.x0, under.x1))
+            .collect();
         for (j, row) in buf.chunks_exact_mut(bw).enumerate() {
-            let sy = (by + j as i32).clamp(0, self.h - 1) as usize;
-            for (i, p) in row.iter_mut().enumerate() {
-                let sx = (bx + i as i32).clamp(0, self.w - 1) as usize;
+            let sy = mirror(by + j as i32, under.y0, under.y1);
+            for (p, &sx) in row.iter_mut().zip(&cols) {
                 let v = self.px[sy * w + sx];
                 *p = if self.premul { v } else { v | 0xff00_0000 };
             }
@@ -2344,6 +2354,13 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+}
+
+/// Índice `i` refletido para dentro de `lo..hi` (não vazio).
+fn mirror(i: i32, lo: i32, hi: i32) -> usize {
+    let n = hi - lo;
+    let k = (i - lo).rem_euclid(2 * n);
+    (lo + k.min(2 * n - 1 - k)) as usize
 }
 
 /// Recorte de um `Clip` (já em px de dispositivo) dentro de `base`.
@@ -3420,6 +3437,27 @@ mod tests {
         let v = px[5 * 40 + 20] & 0xff;
         assert!(v > 60 && v < 200, "cinza sob o vidro: {v}");
         assert_eq!(px[5 * 40 + 1] & 0xff, 0, "fora do vidro fica nítido");
+    }
+
+    #[test]
+    fn backdrop_ignores_what_is_outside_the_box() {
+        // Botão de vidro sobre branco, encostado numa faixa preta: o preto
+        // não pode vazar para dentro dele.
+        let mut l = Layer::new(Rect::default());
+        l.backdrop = vec![Filter::Blur(50.0)];
+        l.backdrop_rect = Rect::new(10.0, 0.0, 20.0, 10.0);
+        let items = [
+            rect_item(30.0, 10.0, Color::BLACK),
+            rect_item(0.0, 10.0, Color::BLACK),
+            DisplayItem::PushLayer(Box::new(l)),
+            DisplayItem::PopLayer,
+        ];
+        let px = draw(40, 10, &items);
+        for x in 10..30 {
+            assert!(px[5 * 40 + x] & 0xff >= 0xfd, "x = {x}");
+        }
+        assert_eq!((mirror(-1, 0, 4), mirror(4, 0, 4)), (0, 3));
+        assert_eq!((mirror(9, 2, 5), mirror(3, 2, 5)), (3, 3));
     }
 
     #[test]
