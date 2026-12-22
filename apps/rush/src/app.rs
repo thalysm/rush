@@ -113,10 +113,10 @@ enum FullscreenMode {
     Browser,
 }
 
-/// HWND da janela (controles de mídia do sistema).
 /// Corpo de um formulário, e o endereço e a origem de quem o enviou.
 type Form = (rush_ipc::PostBody, (String, Option<String>));
 
+/// HWND da janela (controles de mídia do sistema).
 fn window_hwnd(w: &Window) -> Option<isize> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match w.window_handle().ok()?.as_raw() {
