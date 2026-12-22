@@ -4,6 +4,7 @@
 mod app;
 mod bookmarks;
 mod convert;
+mod crashes;
 mod default_browser;
 mod downloads;
 #[cfg(test)]
@@ -27,6 +28,7 @@ mod netlog;
 mod notify;
 #[cfg(windows)]
 mod overlay;
+mod omnibox;
 mod perf;
 mod permissions;
 mod profile;
@@ -51,55 +53,18 @@ mod tab_audio;
 mod theme;
 mod ui;
 mod video;
+mod view_source;
 mod vstats;
 mod webfonts;
 mod workspaces;
 
 use winit::event_loop::{ControlFlow, EventLoop};
 
-/// Em release não há console: panics vão para `rush-crash.log` na pasta
-/// temporária, para não fechar a janela sem deixar rastro.
-fn install_crash_log() {
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let path = std::env::temp_dir().join("rush-crash.log");
-        let thread = std::thread::current();
-        let msg = format!(
-            "[{}] thread '{}': {info}
-{}
-
-",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            thread.name().unwrap_or("?"),
-            std::backtrace::Backtrace::force_capture()
-        );
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            use std::io::Write;
-            let _ = f.write_all(msg.as_bytes());
-        }
-        default(info);
-    }));
-}
-
-/// Erro que impede o navegador de abrir: vai para o stderr e para o log,
-/// já que em release não há console.
+/// Erro que impede o navegador de abrir: vai para o stderr e para o registro
+/// de falhas, já que em release não há console.
 pub fn fatal(msg: &str) {
     eprintln!("{msg}");
-    let path = std::env::temp_dir().join("rush-crash.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "{msg}");
-    }
+    crashes::record("erro", &format!("{msg}\n"));
 }
 
 /// Roda um comando sem janela: relatório no stdout, erro no stderr.
@@ -123,7 +88,7 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--renderer") {
         std::process::exit(renderer::run_process());
     }
-    install_crash_log();
+    crashes::install_panic_log();
     // Um link clicado em outro programa: só um endereço, nenhuma opção.
     let from_system = args.get(1).map(String::as_str) == Some("--open-url");
     // `prefers-reduced-motion: reduce` (desligado por padrão): sem rolagem

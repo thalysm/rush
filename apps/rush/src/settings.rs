@@ -727,6 +727,18 @@ impl Settings {
         rush_core::search_url_with(tpl, query)
     }
 
+    /// Nome do buscador, para a interface.
+    pub fn search_name(&self) -> String {
+        if self.search.engine == "custom" && search_template_ok(&self.search.custom_url) {
+            return rush_core::display_host(&self.search.custom_url).to_string();
+        }
+        SEARCH_ENGINES
+            .iter()
+            .find(|(k, ..)| *k == self.search.engine)
+            .map_or(SEARCH_ENGINES[0].1, |e| e.1)
+            .to_string()
+    }
+
     /// `Accept-Language` com pesos decrescentes (`pt-BR,pt;q=0.9,...`).
     pub fn accept_language(&self) -> String {
         let mut out = String::new();

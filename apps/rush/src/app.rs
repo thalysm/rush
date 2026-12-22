@@ -36,8 +36,13 @@ use winit::window::{CursorIcon, Window};
 mod devtools;
 mod panels;
 mod sidebar;
+mod autoscroll;
+mod dropin;
+mod finder;
 mod ime;
+mod rescue;
 mod script;
+mod urlbar;
 mod windows;
 
 pub use windows::Browser;
@@ -83,6 +88,8 @@ pub enum UserEvent {
     FocusHost(u64),
     /// Outro processo do Rush (ou a barra de tarefas) pediu algo a este.
     Remote(crate::launch::Launch, crate::launch::Ack),
+    /// Arrastaram algo de outro programa sobre a janela.
+    Dropped(winit::window::WindowId, rush_sys::DropEvent),
     /// Uma linha de `RUSH_UI_SCRIPT` (depuração, `script.rs`).
     Script(String),
     /// Impressão: impressoras, "Salvar como" e o trabalho na impressora.
@@ -158,13 +165,6 @@ struct ClosedTab {
     title: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HistoryEntry {
-    pub url: String,
-    pub title: String,
-    pub ts: u64,
-}
-
 #[derive(Clone, Debug)]
 struct ContextMenuState {
     x: f32,
@@ -186,6 +186,8 @@ pub struct TabContent {
     stats: PageStats,
     /// O processo da página caiu ou travou: motivo.
     crashed: Option<String>,
+    /// O processo não responde (o cartão pergunta o que fazer).
+    hung: bool,
     /// Aba descartada em segundo plano (recarrega ao ser ativada).
     discarded: bool,
     /// Relógio lógico do último uso (para eviction LRU de abas em segundo plano).
@@ -213,6 +215,7 @@ impl TabContent {
             page_h: 0.0,
             stats: PageStats::default(),
             crashed: None,
+            hung: false,
             discarded: false,
             last_active,
             zoom,
@@ -319,6 +322,8 @@ enum Hit {
 }
 
 struct Win {
+    /// Antes da janela: o registro sai enquanto ela existe.
+    drops: Option<rush_sys::DropTarget>,
     window: Rc<Window>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     _context: softbuffer::Context<Rc<Window>>,
@@ -358,8 +363,15 @@ pub struct App {
     url_drag: bool,
     /// HUD animada: ícones, abas e modo compacto (custo zero quando parada).
     ui_anim: hud::Hud,
-    ac_items: Vec<HistoryEntry>,
-    ac_sel: Option<usize>,
+    omni: urlbar::Omni,
+    ime: ime::ImeState,
+    /// Último nome de site em `xn--` conferido (`urlbar.rs`).
+    /// A janela do sistema (vale também durante o desenho, com `win` fora).
+    id: Option<winit::window::WindowId>,
+    host_name_cache: std::cell::RefCell<Option<(String, crate::omnibox::HostName)>>,
+    autoscroll: Option<autoscroll::AutoScroll>,
+    /// Ponteiro de um arrasto de fora sobre a janela.
+    drop_at: Option<(f32, f32)>,
     /// Barra de busca na página (`Ctrl+F`).
     find_open: bool,
     find_query: String,
@@ -452,8 +464,12 @@ impl App {
             url_anchor: 0,
             url_drag: false,
             ui_anim: hud::Hud::new(),
-            ac_items: Vec::new(),
-            ac_sel: None,
+            omni: urlbar::Omni::default(),
+            ime: ime::ImeState::default(),
+            id: None,
+            host_name_cache: std::cell::RefCell::new(None),
+            autoscroll: None,
+            drop_at: None,
             find_open: false,
             find_query: String::new(),
             find_cursor: 0,
@@ -700,6 +716,7 @@ impl App {
     fn spawn_host(&self) -> Result<Host, String> {
         let h = Host::spawn(self.iso, self.loader.clone(), self.sink.clone(), self.js)
             .map_err(|e| format!("não foi possível criar o processo da página: {e}"))?;
+        h.ask_when_hung();
         h.send(&ToRenderer::Prefs(self.cfg.renderer_prefs()));
         Ok(h)
     }
@@ -785,6 +802,7 @@ impl App {
                 c.host = Some(h);
                 c.shown = false;
                 c.crashed = None;
+                c.hung = false;
             }
             Some(Err(e)) => {
                 c.crashed = Some(e);
@@ -888,6 +906,7 @@ impl App {
             Some(Ok(h)) => {
                 c.host = Some(h);
                 c.shown = false;
+                c.hung = false;
             }
             Some(Err(e)) => {
                 c.host = None;
@@ -1035,6 +1054,9 @@ impl App {
         self.page_valid = false;
         self.hover_link = None;
         self.url_focus = false;
+        self.omni.clear();
+        self.ime = ime::ImeState::default();
+        self.autoscroll = None;
         let reload_id = (!self.tabs.is_empty())
             .then(|| {
                 let t = self.tabs.active();
@@ -1159,6 +1181,7 @@ impl App {
         match ev {
             HostEvent::Gone(reason) => {
                 eprintln!("rush: {reason}");
+                self.record_page_crash(id, &reason);
                 #[cfg(windows)]
                 crate::overlay::unregister_host(hid);
                 self.shared.platform_ui.borrow_mut().host_gone(hid);
@@ -1170,6 +1193,7 @@ impl App {
                     if let Some(c) = tab.content.as_mut() {
                         c.host = None;
                         c.shown = false;
+                        c.hung = false;
                         c.crashed = Some(reason);
                     }
                 }
@@ -1181,6 +1205,7 @@ impl App {
             }
             HostEvent::Msg(m) => self.on_message(id, active, m),
             HostEvent::Audio(on) => self.on_tab_audio(id, on),
+            HostEvent::Hung(on) => self.on_hung(id, on),
             HostEvent::VideoFrame { media, image } => {
                 let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) else {
                     return;
@@ -1396,6 +1421,11 @@ impl App {
                 }
             }
             ToBrowser::Open { url, disposition } => self.on_open(id, url, disposition),
+            ToBrowser::ComposeArea { x, y, w, h } => {
+                if active {
+                    self.on_compose_area(x, y, w, h);
+                }
+            }
             ToBrowser::OpenWindow {
                 id: child,
                 url,
@@ -1540,6 +1570,7 @@ impl App {
             | ToBrowser::GetStorage { .. }
             | ToBrowser::SetStorage { .. }
             | ToBrowser::Pong(_)
+            | ToBrowser::Panic(_)
             | ToBrowser::Captured { .. }
             | ToBrowser::MediaCommand { .. }
             | ToBrowser::Cdm(_) => {}
@@ -1628,15 +1659,16 @@ impl App {
         };
         self.url_cursor = self.url_text.len();
         self.url_anchor = 0;
-        self.update_autocomplete();
+        self.end_compose();
+        self.update_autocomplete(false);
         self.redraw();
     }
 
     fn blur_url(&mut self) {
         self.url_focus = false;
         self.url_drag = false;
-        self.ac_items.clear();
-        self.ac_sel = None;
+        self.omni.clear();
+        self.end_compose();
         self.sync_url_text();
         self.redraw();
     }
@@ -1691,42 +1723,11 @@ impl App {
         self.url_text.len()
     }
 
-    fn update_autocomplete(&mut self) {
-        if !self.url_focus {
-            self.ac_items.clear();
-            self.ac_sel = None;
-            return;
-        }
-        let q = self.url_text.trim();
-        let mut items: Vec<HistoryEntry> = Vec::new();
-        if !q.is_empty() {
-            // Favoritos primeiro, depois o histórico (frequência e recência).
-            for b in crate::bookmarks::lock().search(q).into_iter().take(3) {
-                items.push(HistoryEntry {
-                    url: b.url,
-                    title: b.title,
-                    ts: 0,
-                });
-            }
-            for v in crate::history::lock().suggest(q, 8) {
-                if items.len() >= 6 {
-                    break;
-                }
-                if !items.iter().any(|e| e.url == v.url) {
-                    items.push(HistoryEntry {
-                        url: v.url,
-                        title: v.title,
-                        ts: v.ts,
-                    });
-                }
-            }
-        }
-        self.ac_items = items;
-        self.ac_sel = None;
-    }
-
     fn record_history(&mut self, url: &str, title: &str) {
-        if url.is_empty() || url.starts_with("about:") {
+        if url.is_empty()
+            || url.starts_with("about:")
+            || url.starts_with(crate::view_source::SCHEME)
+        {
             return;
         }
         crate::history::lock().record(url, title);
@@ -1735,43 +1736,22 @@ impl App {
     fn url_key(&mut self, ev: &KeyEvent) -> bool {
         let ctrl = self.mods.control_key() || self.mods.super_key();
         let shift = self.mods.shift_key();
-        let mut text_changed = false;
+        // `Some(true)`: entrou texto; `Some(false)`: só saiu.
+        let mut changed: Option<bool> = None;
         match &ev.logical_key {
             Key::Named(NamedKey::Enter) => {
-                let target = if let Some(idx) = self.ac_sel {
-                    self.ac_items
-                        .get(idx)
-                        .map(|e| e.url.clone())
-                        .unwrap_or_else(|| self.resolve_typed(&self.url_text))
-                } else {
-                    self.resolve_typed(&self.url_text)
-                };
-                self.url_focus = false;
-                self.url_drag = false;
-                self.ac_items.clear();
-                self.ac_sel = None;
-                self.navigate(target);
+                // Alt+Enter abre numa aba nova, como nos outros navegadores.
+                self.url_go(self.omni.sel, self.mods.alt_key());
             }
             Key::Named(NamedKey::Escape) => {
                 self.blur_url();
                 return false;
             }
             Key::Named(NamedKey::ArrowDown) => {
-                if !self.ac_items.is_empty() {
-                    self.ac_sel = Some(match self.ac_sel {
-                        None => 0,
-                        Some(i) => (i + 1) % self.ac_items.len(),
-                    });
-                }
+                self.omni_move(true);
             }
             Key::Named(NamedKey::ArrowUp) => {
-                if !self.ac_items.is_empty() {
-                    let n = self.ac_items.len();
-                    self.ac_sel = Some(match self.ac_sel {
-                        None => n - 1,
-                        Some(i) => (i + n - 1) % n,
-                    });
-                }
+                self.omni_move(false);
             }
             Key::Named(NamedKey::Backspace) => {
                 if !self.url_delete_selection() {
@@ -1783,7 +1763,7 @@ impl App {
                         self.url_anchor = i;
                     }
                 }
-                text_changed = true;
+                changed = Some(false);
             }
             Key::Named(NamedKey::Delete) => {
                 if !self.url_delete_selection() {
@@ -1792,7 +1772,7 @@ impl App {
                         self.url_text.replace_range(self.url_cursor..end, "");
                     }
                 }
-                text_changed = true;
+                changed = Some(false);
             }
             Key::Named(NamedKey::ArrowLeft) => {
                 if shift {
@@ -1850,7 +1830,7 @@ impl App {
                 if let Some(sel) = self.url_selected_text().map(str::to_string) {
                     rush_sys::clipboard_set(&sel);
                     self.url_delete_selection();
-                    text_changed = true;
+                    changed = Some(false);
                 }
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
@@ -1860,7 +1840,7 @@ impl App {
                     self.url_text.insert_str(self.url_cursor, &clean);
                     self.url_cursor += clean.len();
                     self.url_anchor = self.url_cursor;
-                    text_changed = true;
+                    changed = Some(true);
                 }
             }
             _ => {
@@ -1875,11 +1855,11 @@ impl App {
                 self.url_text.insert_str(self.url_cursor, &insert);
                 self.url_cursor += insert.len();
                 self.url_anchor = self.url_cursor;
-                text_changed = true;
+                changed = Some(true);
             }
         }
-        if text_changed {
-            self.update_autocomplete();
+        if let Some(typing) = changed {
+            self.update_autocomplete(typing);
         }
         true
     }
@@ -1993,10 +1973,9 @@ impl App {
         }
         if let Some(ac_r) = self.autocomplete_rect() {
             if ac_r.contains(x, y) {
-                let idx = ((y - (ac_r.y + 4.0)) / 38.0).max(0.0) as usize;
-                let new_sel = (idx < self.ac_items.len()).then_some(idx);
-                if new_sel != self.ac_sel {
-                    self.ac_sel = new_sel;
+                let sel = self.omni_row_at(y, ac_r);
+                if sel != self.omni.sel {
+                    self.omni.sel = sel;
                     self.redraw();
                 }
                 return;
@@ -2070,6 +2049,9 @@ impl App {
 
     fn on_click(&mut self, button: MouseButton) {
         let (x, y) = self.mouse;
+        if self.stop_autoscroll() {
+            return;
+        }
         if button == MouseButton::Left {
             let t = self.hud_target();
             self.ui_anim.press(t, Instant::now());
@@ -2108,15 +2090,10 @@ impl App {
         if button == MouseButton::Left {
             if let Some(ac_r) = self.autocomplete_rect() {
                 if ac_r.contains(x, y) {
-                    let idx = ((y - (ac_r.y + 4.0)) / 38.0).max(0.0) as usize;
-                    if let Some(item) = self.ac_items.get(idx).cloned() {
-                        self.url_focus = false;
-                        self.url_drag = false;
-                        self.ac_items.clear();
-                        self.ac_sel = None;
-                        self.navigate(item.url);
-                        return;
+                    if let Some(i) = self.omni_row_at(y, ac_r) {
+                        self.url_go(Some(i), self.mods.control_key());
                     }
+                    return;
                 }
             }
             if let Some(fb) = self.find_bar_rect() {
@@ -2155,8 +2132,13 @@ impl App {
         if button == MouseButton::Middle {
             match hit {
                 Hit::Tab(i) | Hit::TabClose(i) => self.close_tab(i),
-                // O renderer responde com `Open` em segundo plano.
-                Hit::Page => page_click(self, Button::Middle),
+                // Num link, o renderer responde com `Open` em segundo plano.
+                Hit::Page => {
+                    page_click(self, Button::Middle);
+                    if self.hover_link.is_none() && !self.print_shown() {
+                        self.start_autoscroll();
+                    }
+                }
                 _ => {}
             }
             return;
@@ -2272,6 +2254,9 @@ impl App {
         if self.top_release(button) {
             return;
         }
+        if button == MouseButton::Middle {
+            self.release_autoscroll();
+        }
         if self.devtools_release(button) {
             return;
         }
@@ -2323,7 +2308,7 @@ impl App {
             }
             return;
         }
-        if self.x_key(&ev) {
+        if self.stop_autoscroll() || self.x_key(&ev) {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -2660,6 +2645,8 @@ impl App {
         }
         if region.is_none() {
             self.paint_overlays(&mut p, &g);
+            self.paint_autoscroll(&mut p);
+            self.paint_drop_hint(&mut p);
             self.paint_top_bar(&mut p, Instant::now());
         }
     }
@@ -2892,13 +2879,14 @@ impl App {
                     th.accent.with_alpha(110),
                 );
             }
-            p.text_in(url, url.x + pad - shift, &self.url_text, f, th.text);
+            self.paint_url_text(p, url, url.x + pad - shift, f);
             if self.url_sel_range().is_none() {
+                let before = before + p.measure(&self.ime.preedit, f);
                 let cx = url.x + pad + before - shift;
                 p.rect(Rect::new(cx, url.y + 10.0, 1.2, url.h - 20.0), th.accent);
             }
             p.c.reset_clip();
-            if self.url_text.is_empty() {
+            if self.url_text.is_empty() && self.ime.preedit.is_empty() {
                 p.text_in(
                     url,
                     url.x + pad,
@@ -2908,17 +2896,22 @@ impl App {
                 );
             }
         } else if let Some(t) = tab {
+            let site = self.host_name(t.url());
             let shown = if t.url() == HOME {
                 "Pesquise ou digite um endereço".to_string()
             } else {
-                display_host(t.url()).to_string()
+                match crate::view_source::target(t.url()) {
+                    Some(_) => format!("código de {}", site.shown),
+                    None => site.shown,
+                }
             };
             let color = if t.url() == HOME { th.dim } else { th.text };
             let mut x = url.x + pad;
-            if t.url().starts_with("https://") {
+            if t.url().starts_with("https://") && site.suspect.is_none() {
                 x += self.paint_lock(p, x, url.y + url.h / 2.0, now);
-            } else if t.url().starts_with("http://") {
-                // Conexão não segura: aviso âmbar (abre o painel do site).
+            } else if t.url().starts_with("http") {
+                // Conexão não segura, ou nome que imita outro site: aviso
+                // âmbar (abre o painel do site).
                 icons::draw(
                     p,
                     Icon::Warning,
@@ -2994,9 +2987,11 @@ impl App {
     }
 }
 
-/// A aba precisa de processo novo (não tem, ou o dela morreu)?
+/// A aba precisa de processo novo (não tem, ou o dela morreu ou travou)?
 fn needs_host(c: Option<&TabContent>) -> bool {
-    c.map_or(true, |c| c.host.as_ref().map_or(true, |h| !h.alive()))
+    c.map_or(true, |c| {
+        c.hung || c.host.as_ref().map_or(true, |h| !h.alive())
+    })
 }
 
 /// Título para a aba: o do documento, ou o domínio.
@@ -3088,6 +3083,7 @@ impl App {
         self.poll_settings();
         // Notificações, pulso dos downloads e painéis: o próprio prazo.
         let extra = self.extras_deadline();
+        let scroll = self.tick_autoscroll(Instant::now());
         // A HUD só pede quadros enquanto algo se move (custo zero parada),
         // espaçados pelo ritmo de quadros desde o último pintado.
         let now = Instant::now();
@@ -3099,7 +3095,7 @@ impl App {
                 }
                 None
             }
-            hud => hud.into_iter().chain(extra).min(),
+            hud => hud.into_iter().chain(extra).chain(scroll).min(),
         }
     }
 
@@ -3115,6 +3111,7 @@ impl App {
             UserEvent::Notice(n) => self.on_notice(n),
             UserEvent::Host { id, ev } => self.on_host(id, ev),
             UserEvent::Print(ev) => self.on_print_event(ev),
+            UserEvent::Dropped(_, ev) => self.on_drop_event(ev),
             UserEvent::FocusHost(host) => {
                 if let Some(tab) = self.tab_of_host(host) {
                     let pos = self.tabs.iter().position(|t| t.id == tab);
@@ -3195,14 +3192,19 @@ impl App {
                 button,
                 ..
             } => self.on_mouse_release(button),
+            WindowEvent::Ime(ev) => self.on_ime(ev),
+            WindowEvent::Focused(false) => {
+                self.stop_autoscroll();
+            }
             WindowEvent::MouseWheel { delta, .. } => {
+                self.stop_autoscroll();
                 // Roda com "dentes": rolagem animada. Trackpad (pixels): o
                 // sistema já suaviza, então vai direto.
                 let (dy, smooth) = match delta {
                     MouseScrollDelta::LineDelta(_, y) => (-y * WHEEL_STEP, true),
                     MouseScrollDelta::PixelDelta(p) => (-(p.y as f32) / self.scale, false),
                 };
-                if self.devtools_wheel(dy, smooth) {
+                if self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
                     // Rolou o painel das ferramentas de desenvolvedor.
                 } else if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
                     self.send_input(InputEvent::Wheel { dy, smooth }, true);
@@ -3327,6 +3329,7 @@ impl App {
             self.find_bar_rect(),
             self.autocomplete_rect(),
             self.context_menu_rect(),
+            self.autoscroll_rect(),
         ]
         .into_iter()
         .flatten()
@@ -3359,6 +3362,7 @@ enum ContextAction {
     Back,
     Forward,
     Reload,
+    ViewSource,
     Inspect(f32, f32),
 }
 
@@ -3376,16 +3380,6 @@ impl App {
         let card = self.geom().card;
         let w = 310.0f32.min((card.w - 24.0).max(180.0));
         Some(Rect::new(card.right() - w - 12.0, card.y + 12.0, w, 38.0))
-    }
-
-    fn autocomplete_rect(&self) -> Option<Rect> {
-        if !self.url_focus || self.ac_items.is_empty() {
-            return None;
-        }
-        let g = self.geom();
-        let h = self.ac_items.len() as f32 * 38.0 + 8.0;
-        let w = g.url.w.max(320.0);
-        Some(Rect::new(g.url.x, g.url.bottom() + 4.0, w, h))
     }
 
     fn context_menu_items(&self) -> Vec<ContextItem> {
@@ -3434,6 +3428,11 @@ impl App {
             action: ContextAction::Reload,
         });
         items.push(ContextItem {
+            label: "Ver código-fonte",
+            enabled: tab.is_some_and(|t| crate::view_source::available(t.url())),
+            action: ContextAction::ViewSource,
+        });
+        items.push(ContextItem {
             label: "Inspecionar",
             enabled: true,
             action: ContextAction::Inspect(menu.page.0, menu.page.1),
@@ -3469,6 +3468,7 @@ impl App {
             ContextAction::Back => self.back(),
             ContextAction::Forward => self.forward(),
             ContextAction::Reload => self.reload(),
+            ContextAction::ViewSource => self.open_view_source(),
             ContextAction::Inspect(x, y) => self.devtools_inspect_at(x, y),
         }
     }
@@ -3591,36 +3591,7 @@ impl App {
         let th = self.cfg.theme;
         let now = Instant::now();
         // 1. Autocomplete dropdown da barra de endereço.
-        if let Some(ac_r) = self.autocomplete_rect() {
-            p.rrect(
-                Rect::new(ac_r.x - 1.0, ac_r.y - 1.0, ac_r.w + 2.0, ac_r.h + 2.0),
-                11.0,
-                th.outline,
-            );
-            p.rrect(ac_r, 10.0, th.popup);
-            let tf = FontSpec::new(12.5);
-            let uf = FontSpec::new(11.0);
-            for (i, item) in self.ac_items.iter().enumerate() {
-                let row = Rect::new(
-                    ac_r.x + 4.0,
-                    ac_r.y + 4.0 + i as f32 * 38.0,
-                    ac_r.w - 8.0,
-                    36.0,
-                );
-                if self.ac_sel == Some(i) {
-                    p.rrect(row, 7.0, th.active);
-                }
-                let title = if item.title.is_empty() {
-                    display_host(&item.url).to_string()
-                } else {
-                    item.title.clone()
-                };
-                let t_str = p.ellipsize(&title, tf, row.w - 18.0);
-                let u_str = p.ellipsize(&item.url, uf, row.w - 18.0);
-                p.text(row.x + 9.0, row.y + 15.0, &t_str, tf, th.text);
-                p.text(row.x + 9.0, row.y + 30.0, &u_str, uf, th.dim);
-            }
-        }
+        self.paint_omnibox(p);
 
         // 2. Barra flutuante de busca na página (Ctrl+F).
         if let Some(fb) = self.find_bar_rect() {
@@ -3822,6 +3793,7 @@ mod tests {
                 page_h: 1200.0,
                 stats: PageStats::default(),
                 crashed: None,
+                hung: false,
                 discarded: true,
                 last_active: 1,
                 zoom: 1.0,

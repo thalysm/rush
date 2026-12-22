@@ -1611,6 +1611,7 @@ dependencies = [
  "rush-svg",
  "rush-sys",
  "rush-text",
+ "rush-unicode",
  "rush-webapi",
  "softbuffer",
  "symphonia",
@@ -1806,6 +1807,7 @@ name = "rush-sys"
 version = "0.1.0"
 dependencies = [
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

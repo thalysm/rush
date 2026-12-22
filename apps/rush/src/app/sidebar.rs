@@ -32,6 +32,8 @@ pub(super) enum XHit {
     WorkspaceAdd,
     /// Rodapé: 0 histórico, 1 favoritos.
     Shortcut(u8),
+    /// Os três pontos, no canto do rodapé.
+    MainMenu,
 }
 
 /// Onde a aba arrastada cai.
@@ -53,6 +55,7 @@ pub(super) struct Side {
     pub ws_label: Rect,
     /// Histórico e favoritos, no rodapé.
     pub shortcuts: [Rect; 2],
+    pub menu: Rect,
 }
 
 impl App {
@@ -143,6 +146,7 @@ impl App {
             ws_add,
             ws_label,
             shortcuts,
+            menu: Rect::new(left + iw - 28.0, after.y, 28.0, 28.0),
         }
     }
 
@@ -188,6 +192,9 @@ impl App {
         }
         if side.ws_add.contains(x, y) {
             return Some(XHit::WorkspaceAdd);
+        }
+        if side.menu.contains(x, y) {
+            return Some(XHit::MainMenu);
         }
         side.shortcuts
             .iter()
@@ -296,6 +303,10 @@ impl App {
                     .unwrap_or_default();
                 self.close_panels();
                 self.x.ws_rename = Some((id, Field::new(&name)));
+            }
+            XHit::MainMenu => {
+                let r = self.side(&self.geom()).menu;
+                self.open_main_menu(Some((r.x, r.y)));
             }
             XHit::Shortcut(0) => self.open_internal("about:history"),
             XHit::Shortcut(_) => self.open_internal("about:bookmarks"),
@@ -561,6 +572,8 @@ impl App {
             MenuAction::DeleteWorkspace(id) => self.delete_workspace(id),
             MenuAction::Detach(tab) => self.shared.ask(windows::Request::Detach { tab, at: None }),
             MenuAction::ToWindow(tab, to) => self.shared.ask(windows::Request::MoveTab { tab, to }),
+            MenuAction::Act(a) => self.run_action(a),
+            MenuAction::Quit => self.shared.ask(windows::Request::Quit),
             MenuAction::RemoveBookmark(id) => {
                 bookmarks::lock().remove(id);
                 crate::notify::send(crate::notify::Notice::Bookmarks);
@@ -962,6 +975,9 @@ impl App {
             let c = ui::lerp_color(th.dim, th.text, if on { 1.0 } else { 0.0 });
             icons::draw_button(p, icon, *r, 18.0, c, &state(on), now);
         }
+        let on = hov(XHit::MainMenu);
+        let c = if on { th.text } else { th.dim };
+        icons::draw_button(p, Icon::Menu, side.menu, 18.0, c, &state(on), now);
     }
 }
 

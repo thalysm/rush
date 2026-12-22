@@ -11,7 +11,7 @@ use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -20,6 +20,8 @@ pub const MAX_MESSAGE: usize = 64 << 20;
 /// Teto de um corpo de resposta ou de documento (sobra folga para o resto).
 pub const MAX_BODY: usize = MAX_MESSAGE - (1 << 20);
 /// Teto de uma URL (o mesmo do Chrome).
+/// Texto de uma queda do renderer.
+pub const MAX_PANIC: usize = 32 << 10;
 pub const MAX_URL: usize = 2 << 20;
 /// Teto de textos curtos (título, mensagem de erro, cookie, relatório).
 pub const MAX_TEXT: usize = 64 << 10;
@@ -137,6 +139,12 @@ pub enum InputEvent {
     TextInput(String),
     Paste(String),
     ScrollTo(f32),
+    /// Texto do IME: o provisório (troca o anterior) ou, com `commit`, o
+    /// definitivo.
+    Compose {
+        text: String,
+        commit: bool,
+    },
 }
 
 /// Viewport da página: tamanho em px CSS e escala (px físicos por px CSS).
@@ -277,6 +285,10 @@ pub enum Disposition {
     /// `window.open` sem gesto recente da pessoa: o navegador bloqueia
     /// (com aviso) a não ser que o site tenha permissão de pop-ups.
     Popup,
+    /// Shift+clique: uma janela nova.
+    NewWindow,
+    /// Ctrl+Shift+clique: aba nova na frente, sem ligação com esta.
+    Foreground,
 }
 
 /// Diagnóstico do motor para o rodapé.
@@ -706,6 +718,16 @@ pub enum ToBrowser {
         url: String,
         disposition: Disposition,
     },
+    /// Onde está o campo em que a pessoa compõe (px CSS da página), para o
+    /// IME pôr a lista de candidatos.
+    ComposeArea {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    /// O renderer está caindo: mensagem e pilha, para o registro local.
+    Panic(String),
     /// `window.open`: a página chama a aba ou janela nova de `id`.
     OpenWindow {
         id: u32,
@@ -1080,6 +1102,11 @@ impl ToRenderer {
                     InputEvent::ScrollTo(y) => {
                         e.u8(11);
                         e.f32(*y);
+                    }
+                    InputEvent::Compose { text, commit } => {
+                        e.u8(12);
+                        e.str(text);
+                        e.bool(*commit);
                     }
                 }
                 e.finish()
@@ -1456,6 +1483,10 @@ impl ToRenderer {
                     9 => InputEvent::TextInput(d.str(MAX_TEXT)?),
                     10 => InputEvent::Paste(d.str(MAX_TEXT)?),
                     11 => InputEvent::ScrollTo(d.f32_in(0.0, 1.0e9)?),
+                    12 => InputEvent::Compose {
+                        text: d.str(MAX_TEXT)?,
+                        commit: d.bool()?,
+                    },
                     _ => return Err(DecodeError("entrada desconhecida")),
                 };
                 ToRenderer::Input { seq, event }
@@ -1787,6 +1818,18 @@ impl ToBrowser {
                 let mut e = Enc::new(12);
                 e.str(url);
                 e.u8(*disposition as u8);
+                e.finish()
+            }
+            ToBrowser::Panic(text) => {
+                let mut e = Enc::new(99);
+                e.str(text);
+                e.finish()
+            }
+            ToBrowser::ComposeArea { x, y, w, h } => {
+                let mut e = Enc::new(98);
+                for v in [x, y, w, h] {
+                    e.f32(*v);
+                }
                 e.finish()
             }
             ToBrowser::OpenWindow {
@@ -2267,8 +2310,17 @@ impl ToBrowser {
                     1 => Disposition::Background,
                     2 => Disposition::NewTab,
                     3 => Disposition::Popup,
+                    4 => Disposition::NewWindow,
+                    5 => Disposition::Foreground,
                     _ => return Err(DecodeError("destino inválido")),
                 },
+            },
+            99 => ToBrowser::Panic(d.str(MAX_PANIC)?),
+            98 => ToBrowser::ComposeArea {
+                x: d.f32_in(-1.0e6, 1.0e6)?,
+                y: d.f32_in(-1.0e6, 1.0e6)?,
+                w: d.f32_in(0.0, 1.0e6)?,
+                h: d.f32_in(0.0, 1.0e6)?,
             },
             96 => ToBrowser::OpenWindow {
                 id: d.u32()?,

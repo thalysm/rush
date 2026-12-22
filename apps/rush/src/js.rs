@@ -694,6 +694,16 @@ impl PageJs {
         self.web.paste(page, text);
     }
 
+    /// Texto do IME (`commit`: o definitivo).
+    pub fn compose(&mut self, page: &mut Page, text: &str, commit: bool) {
+        self.web.compose(page, text, commit);
+    }
+
+    /// O campo em que se compõe, em px CSS da janela.
+    pub fn compose_area(&self) -> Option<(f32, f32, f32, f32)> {
+        self.web.compose_area()
+    }
+
     pub fn has_text_focus(&self, page: &Page) -> bool {
         self.web.has_text_focus(page)
     }

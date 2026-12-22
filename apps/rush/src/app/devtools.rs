@@ -438,7 +438,7 @@ impl App {
                 self.redraw();
             }
             HostEvent::Msg(m) => self.devtools_message(tab, active, m),
-            HostEvent::Audio(_) | HostEvent::VideoFrame { .. } => {}
+            HostEvent::Audio(_) | HostEvent::VideoFrame { .. } | HostEvent::Hung(_) => {}
         }
         None
     }

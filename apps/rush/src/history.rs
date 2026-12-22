@@ -260,6 +260,19 @@ impl History {
         by_url.into_iter().take(limit).map(|(v, _, _)| v).collect()
     }
 
+    /// Sites visitados, dos mais recentes para os mais antigos, olhando as
+    /// últimas `limit` visitas.
+    pub fn hosts(&self, limit: usize) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.visits
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|v| rush_core::display_host(&v.url).to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && seen.insert(h.clone()))
+            .collect()
+    }
+
     /// Lista agrupada por dia (fuso do sistema) para `about:history`.
     pub fn days_json(&self, query: &str, before: Option<u64>, limit: usize) -> Json {
         let items = self.query(query, before, limit);

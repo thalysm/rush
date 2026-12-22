@@ -218,6 +218,10 @@ pub fn register_app_identity() -> Result<(), String> {
 
 pub fn set_process_app_id() {}
 
+pub fn on_session_end(_hwnd: isize, _f: fn()) -> bool {
+    false
+}
+
 pub fn post_key(_hwnd: isize, _vk: u16) {}
 
 pub fn process_alive(pid: u32) -> bool {
@@ -291,4 +295,12 @@ pub fn set_jump_list(_app_id: &str, _tasks: &[crate::Shortcut]) -> Result<(), St
 
 pub fn clear_jump_list(_app_id: &str) -> Result<(), String> {
     Err(UNAVAILABLE.into())
+}
+
+pub struct DropTarget;
+
+impl DropTarget {
+    pub fn new(_hwnd: isize, _f: Box<dyn Fn(crate::DropEvent)>) -> Result<DropTarget, String> {
+        Err("arrastar e soltar só existe no Windows".into())
+    }
 }

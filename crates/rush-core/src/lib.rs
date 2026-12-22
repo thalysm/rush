@@ -489,7 +489,7 @@ pub fn resolve_input_with(input: &str, search: impl Fn(&str) -> String) -> Strin
                 && !host_no_port.starts_with('.')
                 && !host_no_port.ends_with('.')
                 && host_no_port.rsplit('.').next().is_some_and(|tld| {
-                    tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+                    tld.chars().count() >= 2 && tld.chars().all(char::is_alphabetic)
                 })));
     if looks_like_host {
         let scheme =
@@ -507,6 +507,8 @@ pub fn resolve_input_with(input: &str, search: impl Fn(&str) -> String) -> Strin
 pub fn display_host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // `https://banco.com@golpe.test`: o site é o que vem depois do `@`.
+    let host = host.rsplit('@').next().unwrap_or(host);
     let host = host.strip_prefix("www.").unwrap_or(host);
     if host.is_empty() {
         url

@@ -63,6 +63,34 @@ pub fn clear_jump_list(app_id: &str) -> Result<(), String> {
     imp::clear_jump_list(app_id)
 }
 
+/// Algo de outro programa arrastado sobre uma janela (px físicos da tela).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropEvent {
+    Over(i32, i32),
+    /// Saiu da janela ou desistiu.
+    Leave,
+    Drop(i32, i32, Dropped),
+}
+
+/// O que foi solto.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    Url(String),
+    Files(Vec<std::path::PathBuf>),
+    Text(String),
+}
+
+/// Enquanto existe, a janela aceita links, arquivos e textos arrastados.
+pub struct DropTarget(#[allow(dead_code)] imp::DropTarget);
+
+impl DropTarget {
+    /// `f` roda na thread da janela, dentro do arrasto do sistema: só deve
+    /// passar o evento adiante.
+    pub fn new(hwnd: isize, f: impl Fn(DropEvent) + 'static) -> Result<DropTarget, String> {
+        imp::DropTarget::new(hwnd, Box::new(f)).map(DropTarget)
+    }
+}
+
 mod desktop;
 pub mod instance;
 pub mod register;
@@ -420,6 +448,12 @@ pub fn register_app_identity() -> Result<(), String> {
 /// barra de tarefas sem gravar nada no registro.
 pub fn set_process_app_id() {
     imp::set_process_app_id()
+}
+
+/// Chama `f` se o Windows desligar ou sair da conta com a janela aberta (o
+/// processo é encerrado sem terminar o laço de eventos).
+pub fn on_session_end(hwnd: isize, f: fn()) -> bool {
+    imp::on_session_end(hwnd, f)
 }
 
 /// Depuração: põe na fila da janela a tecla `vk` (apertar e soltar), sem

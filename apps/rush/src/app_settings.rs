@@ -362,7 +362,7 @@ impl App {
             "history" => {
                 crate::history::lock().remove_range(0, u64::MAX);
                 crate::notify::send(crate::notify::Notice::History);
-                self.ac_items.clear();
+                self.omni.clear();
                 self.shared.closed.borrow_mut().clear();
             }
             _ => {}
@@ -468,11 +468,25 @@ impl App {
             Action::NewWindow => self.shared.ask(super::windows::Request::NewWindow(Vec::new())),
             Action::NewPrivateWindow => self.shared.ask(super::windows::Request::Private(Vec::new())),
             Action::CloseWindow => self.request_close_window(),
+            Action::MainMenu => self.open_main_menu(None),
+            Action::SearchTabs => self.toggle_tab_search(),
+            Action::ViewSource => self.open_view_source(),
         }
     }
 
     /// O que foi digitado na barra de endereço, com o buscador escolhido.
     pub(super) fn resolve_typed(&self, text: &str) -> String {
+        // `view-source:exemplo.com` completa o esquema por dentro.
+        let t = text.trim();
+        let n = crate::view_source::SCHEME.len();
+        if t.get(..n)
+            .is_some_and(|h| h.eq_ignore_ascii_case(crate::view_source::SCHEME))
+        {
+            let url = format!("{}{}", crate::view_source::SCHEME, self.resolve_typed(&t[n..]));
+            if crate::view_source::target(&url).is_some() {
+                return url;
+            }
+        }
         rush_core::resolve_input_with(text, |q| self.cfg.s.search_url(q))
     }
 

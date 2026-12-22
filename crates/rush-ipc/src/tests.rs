@@ -607,6 +607,21 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             features: "width=500,height=600".into(),
             gesture: true,
         },
+        ToBrowser::Panic("panicked at x.rs:1".into()),
+        ToBrowser::ComposeArea {
+            x: 1.0,
+            y: -2.0,
+            w: 3.0,
+            h: 4.0,
+        },
+        ToBrowser::Open {
+            url: "https://e.com/".into(),
+            disposition: Disposition::NewWindow,
+        },
+        ToBrowser::Open {
+            url: "https://e.com/".into(),
+            disposition: Disposition::Foreground,
+        },
         ToBrowser::WindowOp {
             id: 0,
             op: WindowOp::Close,

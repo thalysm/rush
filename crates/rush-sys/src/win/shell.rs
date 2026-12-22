@@ -111,10 +111,14 @@ pub fn post_key(hwnd: isize, vk: u16) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
     let h = hwnd as *mut c_void;
     // SAFETY: só mensagens para uma janela deste processo.
-    unsafe {
-        PostMessageW(h, WM_KEYDOWN, vk as usize, 1);
-        PostMessageW(h, WM_KEYUP, vk as usize, 0xC000_0001);
-    }
+    unsafe { PostMessageW(h, WM_KEYDOWN, vk as usize, 1) };
+    // A soltura vai depois, como no teclado de verdade: o caractere que o
+    // Windows deriva da tecla precisa chegar antes dela (acentos mortos).
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        // SAFETY: idem; se a janela já se foi, a chamada só falha.
+        unsafe { PostMessageW(hwnd as *mut c_void, WM_KEYUP, vk as usize, 0xC000_0001) };
+    });
 }
 
 pub fn process_alive(pid: u32) -> bool {

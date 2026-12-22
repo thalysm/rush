@@ -4117,6 +4117,14 @@
       }
     },
     mediaChanged: mediaChanged,
+    // Texto do IME: `kind` é o evento de composição, ou o `inputType`.
+    compose: function (target, kind, data, composing) {
+      if (kind.slice(0, 11) === 'composition') {
+        dispatch(target, trusted(G.CompositionEvent, kind, { bubbles: true, composed: true, cancelable: kind === 'compositionstart', data: data }));
+      } else {
+        dispatch(target, trusted(G.InputEvent, 'input', { bubbles: true, composed: true, data: data, inputType: kind, isComposing: composing }));
+      }
+    },
     resized: function () { mediaChanged(); dispatch(G, trusted(UIEvent, 'resize', {})); runGeo(); },
     scrolled: function () { dispatch(D, trusted(Event, 'scroll', { bubbles: true })); onScrollGeo(); },
     rejection: function (promise, reason) {

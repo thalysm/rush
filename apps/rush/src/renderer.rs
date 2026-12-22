@@ -61,6 +61,14 @@ impl Out {
         })
     }
 
+    /// Última palavra de um processo que está caindo: se o cano está
+    /// ocupado (a queda foi durante um envio), desiste em vez de travar.
+    fn send_last(&self, m: &ToBrowser) {
+        if let Ok(mut w) = self.w.try_lock() {
+            let _ = write_message(&mut **w, &m.encode());
+        }
+    }
+
     pub fn send(&self, m: &ToBrowser) -> bool {
         if self.broken.load(Ordering::Relaxed) {
             return false;
@@ -679,9 +687,28 @@ pub fn run_process() -> i32 {
     0
 }
 
+/// Panics deste processo vão para o navegador, que os guarda no registro
+/// local de falhas se a página cair.
+fn report_panics(out: Arc<Out>) {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut text = format!("{info}\n{}", std::backtrace::Backtrace::force_capture());
+        let mut end = text.len().min(rush_ipc::MAX_PANIC);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        out.send_last(&ToBrowser::Panic(text));
+        default(info);
+    }));
+}
+
 /// Laço do renderer sobre um par de canos (processo ou thread).
 pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mode: bool) {
     let out = Out::new(output);
+    if !thread_mode {
+        report_panics(out.clone());
+    }
     out.send(&ToBrowser::Hello {
         version: rush_ipc::VERSION,
         pid: std::process::id(),
@@ -1312,6 +1339,7 @@ impl Renderer {
                         | InputEvent::MouseUp { .. }
                         | InputEvent::Key { .. }
                         | InputEvent::KeyDown { .. }
+                        | InputEvent::Compose { .. }
                 ) {
                     self.last_gesture = Some(Instant::now());
                 }
@@ -2205,6 +2233,17 @@ impl Renderer {
             InputEvent::KeyUp { key, code, mods: m } => self.key_up(&key, &code, m),
             InputEvent::TextInput(s) => self.text_input(&s),
             InputEvent::Paste(s) => self.paste(&s),
+            InputEvent::Compose { text, commit } => self.compose(&text, commit),
+        }
+    }
+
+    /// Texto do IME no campo em foco.
+    fn compose(&mut self, text: &str, commit: bool) {
+        let Some(p) = self.page.as_mut() else { return };
+        let Some(js) = p.js.as_mut() else { return };
+        js.compose(&mut p.page, text, commit);
+        if let Some((x, y, w, h)) = js.compose_area() {
+            self.out.send(&ToBrowser::ComposeArea { x, y, w, h });
         }
     }
 
@@ -2637,7 +2676,13 @@ impl Renderer {
         }
         let current = self.page.as_ref().map_or("", |p| p.page.url.as_str());
         let disposition = if middle || m.ctrl || m.meta {
-            Disposition::Background
+            if m.shift {
+                Disposition::Foreground
+            } else {
+                Disposition::Background
+            }
+        } else if m.shift {
+            Disposition::NewWindow
         } else if new_tab {
             Disposition::NewTab
         } else if same_document(&resolved, current) {
@@ -3227,7 +3272,14 @@ impl Renderer {
                 scroll as f32,
             );
         }
-        let rects: Vec<IRect> = rects_to_paint
+        // A rolagem mexeu na superfície inteira (o deslocamento acima), não só
+        // nas faixas repintadas: a janela tem de copiar tudo.
+        let sent: &[Rect] = if scroll_delta.is_some() {
+            std::slice::from_ref(&whole)
+        } else {
+            &rects_to_paint
+        };
+        let rects: Vec<IRect> = sent
             .iter()
             .map(|r| IRect {
                 x: r.x as u32,
@@ -3940,6 +3992,34 @@ mod tests {
         // Ctrl+A selects all document text
         r.key_down("a", "KeyA", "", ctrl, false);
         assert_eq!(r.page.as_ref().unwrap().sel_text, "Hello world");
+    }
+
+    #[test]
+    fn scrolled_frames_reach_the_window_whole() {
+        let lines: String = (0..200).map(|i| format!("<p>Linha {i}</p>")).collect();
+        let (mut r, sent) = test_renderer(&lines, false);
+        let mut window = vec![0u32; 800 * 600];
+        for (step, y) in [0.0f32, 57.0, 190.0, 130.0].into_iter().enumerate() {
+            sent.lock().unwrap().clear();
+            r.page.as_mut().unwrap().scroll_y = y;
+            r.render(step as f64 * 0.1);
+            for m in decode_sent(&sent.lock().unwrap()) {
+                let ToBrowser::Frame(f) = m else { continue };
+                // Como `Host::take_frame` com os pixels na mensagem.
+                let px = f.pixels.unwrap();
+                let mut at = 0;
+                for q in &f.rects {
+                    for row in 0..q.h as usize {
+                        let d = (q.y as usize + row) * 800 + q.x as usize;
+                        window[d..d + q.w as usize].copy_from_slice(&px[at..at + q.w as usize]);
+                        at += q.w as usize;
+                    }
+                }
+            }
+            let shown = r.surface.as_mut().unwrap().pixels();
+            let wrong = window.iter().zip(shown.iter()).filter(|(a, b)| a != b).count();
+            assert_eq!(wrong, 0, "rolagem {y}");
+        }
     }
 
     /// Carrega `html` em `url` pelo caminho normal (`on_loaded`), roda o JS

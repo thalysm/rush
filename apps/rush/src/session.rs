@@ -235,6 +235,23 @@ impl State {
     pub fn tab_count(&self) -> usize {
         self.windows.iter().map(|w| w.tabs.len()).sum()
     }
+
+    /// Há alguma aba além das em branco?
+    pub fn worth_restoring(&self) -> bool {
+        let mut tabs = self.windows.iter().flat_map(|w| &w.tabs);
+        tabs.any(|t| t.history.get(t.index).is_some_and(|u| u != crate::internal::HOME))
+    }
+}
+
+/// O retrato de antes de uma queda, enquanto a pessoa não decide.
+pub fn recover_path() -> Option<PathBuf> {
+    crate::internal::profile_dir().map(|d| d.join("session-recover.json"))
+}
+
+pub fn forget_recover() {
+    if let Some(p) = recover_path() {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 pub fn path() -> Option<PathBuf> {

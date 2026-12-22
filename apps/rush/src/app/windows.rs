@@ -30,9 +30,11 @@ use super::{
     max_bg_tabs, max_total_mb, pick_discard_victim, window_hwnd, window_icon, App, ClosedTab,
     TabContent, UserEvent, Win, MAX_CLOSED_TABS,
 };
+use crate::crashes::Running;
 use crate::host::{self, Isolation};
 use crate::internal::AppLoader;
 use crate::launch::{self, Launch};
+use crate::omnibox::OpenTab;
 use crate::session::{self, Bounds, Session, State};
 use crate::settings::{self, StartupMode};
 
@@ -46,10 +48,12 @@ pub(super) enum Closed {
     Window(Session),
 }
 
-/// Uma janela aberta, para as outras (menu "Mover para a janela").
+/// Uma janela aberta, para as outras (menu "Mover para a janela", busca de
+/// abas e sugestões da barra).
 pub(super) struct WinInfo {
     pub id: WindowId,
     pub title: String,
+    pub tabs: Vec<OpenTab>,
 }
 
 /// Dividido por todas as janelas (tudo na thread da interface).
@@ -63,6 +67,8 @@ pub(super) struct Shared {
     pub list: RefCell<Vec<WinInfo>>,
     /// Janela com a pré-visualização de impressão aberta.
     pub printing: Cell<Option<WindowId>>,
+    /// O que estava aberto quando o navegador caiu, até a pessoa decidir.
+    pub recover: RefCell<Option<State>>,
     requests: RefCell<Vec<Request>>,
     clock: Cell<u64>,
     windows: Cell<u32>,
@@ -77,6 +83,7 @@ impl Shared {
             budget_dirty: Cell::new(false),
             list: RefCell::new(Vec::new()),
             printing: Cell::new(None),
+            recover: RefCell::new(None),
             requests: RefCell::new(Vec::new()),
             clock: Cell::new(0),
             windows: Cell::new(0),
@@ -168,6 +175,10 @@ pub(super) enum Request {
         source_url: String,
         to_opener: bool,
     },
+    /// Reabre o que estava aberto antes da queda.
+    Recover,
+    /// Traz uma aba (de qualquer janela) para a frente.
+    ShowTab(TabId),
     Close(WindowId),
     /// Fecha o navegador com todas as janelas na sessão.
     Quit,
@@ -199,6 +210,7 @@ pub struct Browser {
     front: Option<WindowId>,
     start: Launch,
     session: session::Writer,
+    running: Running,
     /// Retrato da última janela comum fechada enquanto só restam pop-ups:
     /// é o que "continuar de onde parei" deve reabrir.
     last_normal: Option<Session>,
@@ -249,6 +261,7 @@ impl Browser {
             front: None,
             start,
             session: session::Writer::new(session::path()),
+            running: Running::start(),
             last_normal: None,
             exited: false,
         }
@@ -329,13 +342,23 @@ impl Browser {
     /// As janelas do início: a sessão inteira ("continuar de onde parei"),
     /// ou uma com o que as configurações ou a linha de comando pedem.
     fn open_startup(&mut self, el: &ActiveEventLoop) {
-        let saved = session::path().and_then(|p| session::load(&p));
+        let mut saved = session::path().and_then(|p| session::load(&p));
+        let crashes = self.running.crashes;
+        // Caiu de novo antes de a pessoa decidir: vale o retrato da primeira.
+        let mut lost = (crashes > 0)
+            .then(|| session::load(&session::recover_path()?).or_else(|| saved.clone()))
+            .flatten();
         let s = settings::store().get();
         let restore = !crate::profile::is_private()
             && self.start.urls.is_empty()
             && !settings::store().first_run()
-            && matches!(s.startup.mode, StartupMode::Restore);
+            && matches!(s.startup.mode, StartupMode::Restore)
+            // Caindo em seguida: a culpa pode ser de uma das abas; pergunta
+            // em vez de abrir tudo e cair outra vez.
+            && crashes < 3;
         if restore {
+            // A própria sessão volta; não há o que perguntar.
+            saved = lost.take().or(saved);
             if let Some(saved) = &saved {
                 for w in &saved.windows {
                     self.reopen(el, w);
@@ -363,8 +386,57 @@ impl Browser {
             if urls.is_empty() && crate::profile::is_private() {
                 urls.push(super::HOME.to_string());
             }
+            // Só abas em branco: nada a recuperar.
+            let lost = lost.filter(session::State::worth_restoring);
+            if let (Some(l), Some(p)) = (&lost, session::recover_path()) {
+                let _ = session::save(&p, l);
+            }
+            self.wins[i].x.offer_restore = lost.is_some();
+            *self.ctx.shared.recover.borrow_mut() = lost;
             self.wins[i].open_startup_tabs(&urls, saved.as_ref());
         }
+    }
+
+    /// "Restaurar", depois de uma queda: as janelas de antes voltam e a que
+    /// perguntou sai, se só tinha uma aba em branco.
+    fn recover(&mut self, el: &ActiveEventLoop) {
+        let Some(mut saved) = self.ctx.shared.recover.borrow_mut().take() else {
+            return;
+        };
+        session::forget_recover();
+        // As fixadas já voltaram na partida.
+        let pinned: Vec<String> = self
+            .wins
+            .iter()
+            .flat_map(|w| w.tabs.iter())
+            .filter(|t| t.pinned)
+            .map(|t| t.url().to_string())
+            .collect();
+        for w in &mut saved.windows {
+            w.tabs
+                .retain(|t| !t.pinned || !t.url().is_some_and(|u| pinned.iter().any(|p| p == u)));
+            w.active = w.active.min(w.tabs.len().saturating_sub(1));
+        }
+        saved.windows.retain(|w| !w.tabs.is_empty());
+        let asked = self
+            .front_index()
+            .map(|i| &self.wins[i])
+            .filter(|w| !w.worth_reopening())
+            .and_then(App::window_id);
+        let first = self.wins.len();
+        for w in &saved.windows {
+            self.reopen(el, w);
+        }
+        if self.wins.len() == first {
+            return;
+        }
+        if let Some(w) = self.wins.get(first + saved.focused) {
+            w.bring_to_front();
+        }
+        if let Some(i) = asked.and_then(|id| self.index_of(id)) {
+            self.close(el, i);
+        }
+        self.save_session();
     }
 
     /// Tira a janela da tela. A última encerra o navegador (com ela ainda
@@ -696,6 +768,8 @@ impl Browser {
             self.session.flush();
         }
         settings::store().flush();
+        session::forget_recover();
+        self.running.finish();
     }
 
     // ------------------------------------------------------------ pedidos
@@ -736,6 +810,7 @@ impl Browser {
             Request::Reopen(s) => {
                 self.reopen(el, &s);
             }
+            Request::Recover => self.recover(el),
             Request::Detach { tab, at } => self.detach(el, tab, at),
             Request::MoveTab { tab, to } => {
                 if let Some(i) = self.index_of(to) {
@@ -767,6 +842,15 @@ impl Browser {
             Request::Close(id) => {
                 if let Some(i) = self.index_of(id) {
                     self.close(el, i);
+                }
+            }
+            Request::ShowTab(tab) => {
+                if let Some(w) = self.index_of_tab(tab).map(|i| &mut self.wins[i]) {
+                    if let Some(i) = w.tabs.index_of(tab) {
+                        w.tabs.activate(i);
+                        w.after_switch();
+                    }
+                    w.bring_to_front();
                 }
             }
             Request::Quit => el.exit(),
@@ -893,6 +977,7 @@ impl ApplicationHandler<UserEvent> for Browser {
         if dirty {
             self.save_session();
         }
+        self.running.check_stable();
         self.enforce_budget();
         *self.ctx.shared.list.borrow_mut() = self
             .wins
@@ -902,6 +987,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                 Some(WinInfo {
                     id: w.window_id()?,
                     title: w.tabs.active().title.clone(),
+                    tabs: w.tabs.iter().map(OpenTab::of).collect(),
                 })
             })
             .collect();
@@ -937,6 +1023,7 @@ impl ApplicationHandler<UserEvent> for Browser {
             UserEvent::Fetched { tab, .. }
             | UserEvent::FilePicked { tab, .. }
             | UserEvent::PrivilegedReply { tab, .. } => self.index_of_tab(*tab),
+            UserEvent::Dropped(id, _) => self.index_of(*id),
             // Só uma janela imprime de cada vez.
             UserEvent::Print(_) => self.wins.iter().position(App::is_printing),
             UserEvent::Host { id, .. } | UserEvent::FocusHost(id) => {
@@ -992,6 +1079,12 @@ impl App {
             })
             .with_theme(self.cfg.window_theme());
         attrs = super::topbar::attributes(attrs, &self.cfg.s);
+        #[cfg(windows)]
+        {
+            // O alvo de arrastar e soltar é o nosso (`dropin.rs`).
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs = attrs.with_drag_and_drop(false);
+        }
         let monitors: Vec<_> = el
             .available_monitors()
             .map(|m| {
@@ -1019,8 +1112,15 @@ impl App {
             .map_err(|e| format!("falha ao iniciar a superfície de desenho: {e}"))?;
         let surface = softbuffer::Surface::new(&context, window.clone())
             .map_err(|e| format!("falha ao criar a superfície de desenho: {e}"))?;
+        // Acentos e teclados com IME (japonês, chinês…).
+        window.set_ime_allowed(true);
         self.scale = window.scale_factor() as f32;
+        self.id = Some(window.id());
+        if let Some(h) = window_hwnd(&window) {
+            rush_sys::on_session_end(h, crate::crashes::session_ended);
+        }
         self.win = Some(Win {
+            drops: None,
             window,
             surface,
             _context: context,
@@ -1032,13 +1132,17 @@ impl App {
                 *cur = b;
             }
         }
+        let drops = self.accept_drops();
+        if let Some(w) = &mut self.win {
+            w.drops = drops;
+        }
         self.apply_runtime_prefs();
         self.sync_frame();
         Ok(())
     }
 
     pub(super) fn window_id(&self) -> Option<WindowId> {
-        self.win.as_ref().map(|w| w.window.id())
+        self.id
     }
 
     /// O processo é de uma aba desta janela (ou do painel dela)?
@@ -1094,7 +1198,7 @@ impl App {
     }
 
     /// Ponto da tela (px físicos) → px lógicos desta janela.
-    fn screen_to_logical(&self, x: i32, y: i32) -> Option<(f32, f32)> {
+    pub(super) fn screen_to_logical(&self, x: i32, y: i32) -> Option<(f32, f32)> {
         let p = self.win.as_ref()?.window.inner_position().ok()?;
         Some((
             (x - p.x) as f32 / self.scale,

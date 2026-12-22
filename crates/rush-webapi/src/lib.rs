@@ -22,13 +22,14 @@
 //!   [`WebRuntime::next_wake_time`] diz quando acordar.
 
 mod canvas;
+mod compose;
 mod computed;
 mod devtools;
 mod dom;
 mod embedder;
 mod eme;
 mod geom;
-mod idna;
+pub mod idna;
 mod importmap;
 mod mo;
 mod modules;
