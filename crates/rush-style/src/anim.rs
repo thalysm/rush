@@ -1766,16 +1766,17 @@ pub(crate) struct KeyframeIndex<'a> {
 impl<'a> KeyframeIndex<'a> {
     pub(crate) fn new(author: &'a [Stylesheet], env: &MediaEnv) -> Self {
         let mut map: crate::fx::FxMap<&str, &Keyframes> = Default::default();
-        for sheet in author {
+        let ranks = rush_css::layer_ranks(author);
+        let mut won: crate::fx::FxMap<&str, u32> = Default::default();
+        for (i, sheet) in author.iter().enumerate() {
             for k in &sheet.keyframes {
                 if k.media.as_ref().is_some_and(|m| !m.matches(env)) {
                     continue;
                 }
-                match map.get(&*k.name) {
-                    Some(old) if old.layer > k.layer => {}
-                    _ => {
-                        map.insert(&k.name, k);
-                    }
+                let layer = rush_css::global_layer(&ranks[i], k.layer);
+                if won.get(&*k.name).map_or(true, |old| *old <= layer) {
+                    won.insert(&k.name, layer);
+                    map.insert(&k.name, k);
                 }
             }
         }

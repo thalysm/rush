@@ -157,6 +157,7 @@ struct RuleRef<'a> {
     origin: u8,
     order: u32,
     anc_mask: u64,
+    layer: u32,
     rule: &'a StyleRule,
     sel: &'a Selector,
 }
@@ -175,6 +176,8 @@ struct IdxRef {
     sel: u32,
     origin: u8,
     order: u32,
+    /// Precedência da camada entre todas as folhas.
+    layer: u32,
     anc_mask: u64,
 }
 
@@ -182,7 +185,7 @@ struct IdxRef {
 /// regras de cada folha, a janela das media queries e o modo do documento.
 #[derive(Clone, Default, PartialEq)]
 struct IndexKey {
-    sheets: Vec<(usize, usize)>,
+    sheets: Vec<(usize, usize, usize)>,
     env: (u32, u32, bool),
     quirks: bool,
     /// Cascata da impressão (`rush_css::print_media`).
@@ -194,7 +197,7 @@ impl IndexKey {
         IndexKey {
             sheets: author
                 .iter()
-                .map(|s| (s.rules.as_ptr() as usize, s.rules.len()))
+                .map(|s| (s.rules.as_ptr() as usize, s.rules.len(), s.layers.len()))
                 .collect(),
             env: (env.width.to_bits(), env.height.to_bits(), env.dark),
             quirks: doc.quirks,
@@ -222,12 +225,13 @@ impl OwnedIndex {
             ..OwnedIndex::default()
         };
         let mut order = 0;
-        ix.add_sheet(ua_sheet(), UA_SHEET, 0, env, &mut order);
+        ix.add_sheet(ua_sheet(), UA_SHEET, 0, env, &[], &mut order);
         if doc.quirks {
-            ix.add_sheet(quirks_sheet(), QUIRKS_SHEET, 0, env, &mut order);
+            ix.add_sheet(quirks_sheet(), QUIRKS_SHEET, 0, env, &[], &mut order);
         }
+        let layers = rush_css::layer_ranks(author);
         for (i, s) in author.iter().enumerate() {
-            ix.add_sheet(s, i as u32, 1, env, &mut order);
+            ix.add_sheet(s, i as u32, 1, env, &layers[i], &mut order);
         }
         ix
     }
@@ -238,6 +242,7 @@ impl OwnedIndex {
         sheet_id: u32,
         origin: u8,
         env: &MediaEnv,
+        layers: &[u32],
         order: &mut u32,
     ) {
         for (ri, rule) in sheet.rules.iter().enumerate() {
@@ -257,6 +262,7 @@ impl OwnedIndex {
                     sel: si as u32,
                     origin,
                     order: *order,
+                    layer: rush_css::global_layer(layers, rule.layer),
                     anc_mask: selector_ancestor_mask(sel),
                 };
                 let subj = sel.subject();
@@ -318,6 +324,7 @@ impl<'a> RuleIndex<'a> {
             origin: r.origin,
             order: r.order,
             anc_mask: r.anc_mask,
+            layer: r.layer,
             rule,
             sel,
         })
@@ -1445,14 +1452,14 @@ impl<'a> Cascade<'a> {
                 ) && in_scope(doc, r.rule, id, || matches_host(doc, r.sel, id))
                 {
                     for d in &r.rule.declarations {
-                        pseudo.push((pe, (r.origin, r.rule.layer, r.sel.specificity, r.order, d)));
+                        pseudo.push((pe, (r.origin, r.layer, r.sel.specificity, r.order, d)));
                     }
                 }
                 continue;
             }
             if rule_matches(doc, r.rule, r.sel, id) {
                 for d in &r.rule.declarations {
-                    matched.push((r.origin, r.rule.layer, r.sel.specificity, r.order, d));
+                    matched.push((r.origin, r.layer, r.sel.specificity, r.order, d));
                     if d.name.starts_with("--") {
                         raw_vars.push((r.order, d as *const Declaration as usize));
                     }
@@ -1603,13 +1610,18 @@ impl<'a> Cascade<'a> {
         }
         for pass in 0..3 {
             for (_, _, _, _, d) in matched {
+                // `font` define o tamanho na primeira volta e o peso, a
+                // família e a altura de linha na segunda, na ordem das
+                // propriedades longas (`h1 { font: 500 ... }` vence o
+                // `font-weight: bold` do navegador).
+                let again = pass == 1 && &*d.name == "font";
                 let group = match &*d.name {
                     "font-size" | "font" => 0,
                     // A cor vem antes de quem usa `currentcolor`.
                     "font-family" | "font-weight" | "font-style" | "line-height" | "color" => 1,
                     _ => 2,
                 };
-                if pass != group || d.name.starts_with("--") {
+                if (pass != group && !again) || d.name.starts_with("--") {
                     continue;
                 }
                 let resolved;
@@ -1632,8 +1644,12 @@ impl<'a> Cascade<'a> {
                 } else {
                     &d.value
                 };
+                let size = s.font_size;
                 if !anim::apply(s, &d.name, vals, parent_style) {
                     apply_keyword_or_value(s, &d.name, vals, &c, parent_style);
+                }
+                if again {
+                    s.font_size = size;
                 }
             }
             if pass < 2 {
@@ -2959,6 +2975,31 @@ mod tests {
         let doc = rush_html::parse(html);
         let st = compute_styles(&doc, &[parse_stylesheet(css)], &CTX);
         st.get(by_id(&doc, id)).unwrap().color
+    }
+
+    #[test]
+    fn font_shorthand_beats_earlier_longhands() {
+        let doc = rush_html::parse("<h1 id=a>x</h1>");
+        let css = parse_stylesheet("h1{line-height:9;font:500 20px/2em serif}");
+        let st = compute_styles(&doc, &[css], &CTX);
+        let s = st.get(by_id(&doc, "a")).unwrap();
+        assert_eq!((s.font_size, s.font().weight), (20.0, 500));
+        assert_eq!(s.line_height_px(), 40.0);
+    }
+
+    #[test]
+    fn layers_keep_their_order_between_sheets() {
+        let doc = rush_html::parse("<p id=a>x</p>");
+        let sheets = [
+            parse_stylesheet("@layer base, comp;"),
+            parse_stylesheet("@layer comp{p{color:#0f0}}"),
+            parse_stylesheet("@layer base{#a{color:#f00}}"),
+        ];
+        let st = compute_styles(&doc, &sheets, &CTX);
+        assert_eq!(
+            st.get(by_id(&doc, "a")).unwrap().color,
+            Color::rgb(0, 255, 0)
+        );
     }
 
     #[test]

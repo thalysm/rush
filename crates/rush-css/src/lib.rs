@@ -306,9 +306,80 @@ pub struct Stylesheet {
     pub properties: Vec<PropertyRule>,
     /// Regras `@page`, na ordem da folha.
     pub pages: Vec<PageRule>,
+    /// Nomes completos das camadas (`a.b`), na ordem em que apareceram:
+    /// `StyleRule::layer` é a posição aqui mais um (ver [`layer_ranks`]).
+    pub layers: Vec<Box<str>>,
     /// De onde a folha veio (URL de um `<link>`); `None` para `<style>` e
     /// folhas criadas pelo JS. Só informativo (ferramentas de desenvolvedor).
     pub href: Option<Box<str>>,
+}
+
+/// Precedência das camadas de um conjunto de folhas: para cada folha, a
+/// posição global de cada camada dela (na ordem de [`Stylesheet::layers`]).
+/// A mesma camada pode aparecer em várias folhas, e vale a primeira
+/// declaração; dentro de uma camada, o que está solto ganha das subcamadas.
+pub fn layer_ranks(sheets: &[Stylesheet]) -> Vec<Vec<u32>> {
+    #[derive(Default)]
+    struct Node<'a> {
+        kids: Vec<(&'a str, Node<'a>)>,
+        rank: u32,
+    }
+    impl<'a> Node<'a> {
+        fn at(&mut self, path: &'a str) -> &mut Node<'a> {
+            let mut cur = self;
+            for part in path.split('.') {
+                let i = match cur.kids.iter().position(|(n, _)| *n == part) {
+                    Some(i) => i,
+                    None => {
+                        cur.kids.push((part, Node::default()));
+                        cur.kids.len() - 1
+                    }
+                };
+                cur = &mut cur.kids[i].1;
+            }
+            cur
+        }
+        fn number(&mut self, next: &mut u32) {
+            for (_, k) in &mut self.kids {
+                k.number(next);
+            }
+            *next += 1;
+            self.rank = *next;
+        }
+    }
+    // Camadas sem nome são só da folha em que estão.
+    let named: Vec<Vec<String>> = sheets
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            s.layers
+                .iter()
+                .map(|n| n.replace('\0', &format!("\0{i} ")))
+                .collect()
+        })
+        .collect();
+    let mut root = Node::default();
+    for n in named.iter().flatten() {
+        root.at(n);
+    }
+    root.number(&mut 0);
+    named
+        .iter()
+        .map(|l| l.iter().map(|n| root.at(n).rank).collect())
+        .collect()
+}
+
+/// A posição global da camada `local` de uma folha, dado o resultado de
+/// [`layer_ranks`] para ela.
+pub fn global_layer(ranks: &[u32], local: u32) -> u32 {
+    match local {
+        UNLAYERED => UNLAYERED,
+        l => (l as usize)
+            .checked_sub(1)
+            .and_then(|i| ranks.get(i))
+            .copied()
+            .unwrap_or(l),
+    }
 }
 
 /// Um bloco de `@keyframes`: as posições (`0%, 82%`, `from`, `to`) já como
@@ -521,6 +592,7 @@ pub fn parse_stylesheet(src: &str) -> Stylesheet {
         scope: None,
     };
     p.rules(&mut sheet, &ctx, false);
+    sheet.layers = p.layers.into_iter().map(Into::into).collect();
     sheet
 }
 
@@ -1701,6 +1773,26 @@ mod tests {
         assert_eq!(s.rules[1].selectors[0].subject().pseudos.len(), 1);
         // `.space-y-4 > :not(:last-child)`
         assert_eq!(s.rules[2].selectors[0].compounds.len(), 2);
+    }
+
+    #[test]
+    fn layers_are_ranked_across_sheets() {
+        let a = parse_stylesheet(
+            "@layer base, comp; @layer comp.x { a{top:0} } @layer comp { a{top:0} }",
+        );
+        let b = parse_stylesheet(
+            "@layer comp { a{top:0} } @layer base { a{top:0} } @layer { a{top:0} } a{top:0}",
+        );
+        let ranks = layer_ranks(&[a.clone(), b.clone()]);
+        let of = |s: &Stylesheet, i: usize, r: usize| global_layer(&ranks[i], s.rules[r].layer);
+        assert_eq!(of(&a, 0, 1), of(&b, 1, 0), "a mesma camada nas duas folhas");
+        assert!(of(&a, 0, 1) > of(&a, 0, 0), "solto ganha da subcamada");
+        assert!(
+            of(&b, 1, 0) > of(&b, 1, 1),
+            "vale a ordem da primeira folha"
+        );
+        assert!(of(&b, 1, 2) > of(&b, 1, 0));
+        assert_eq!(of(&b, 1, 3), UNLAYERED);
     }
 
     #[test]

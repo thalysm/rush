@@ -28,13 +28,15 @@ pub struct MatchedRule<'a> {
     /// Posição na cascata entre regras de mesma origem, camada e
     /// especificidade (a maior vence).
     pub order: u32,
+    /// Precedência da camada (`@layer`) entre todas as folhas.
+    pub layer: u32,
 }
 
 impl MatchedRule<'_> {
     /// Chave de precedência das declarações normais (a maior vence).
     pub fn key(&self) -> (u8, u32, u32, u32) {
         let o = matches!(self.origin, RuleOrigin::Author(_)) as u8;
-        (o, self.rule.layer, self.selector.specificity, self.order)
+        (o, self.layer, self.selector.specificity, self.order)
     }
 }
 
@@ -66,7 +68,12 @@ pub fn matched_rules<'a>(
             .enumerate()
             .map(|(i, s)| (RuleOrigin::Author(i), s)),
     );
+    let ranks = rush_css::layer_ranks(author);
     for (origin, sheet) in sheets {
+        let layers = match origin {
+            RuleOrigin::Author(i) => &ranks[i][..],
+            RuleOrigin::UserAgent => &[],
+        };
         for (index, rule) in sheet.rules.iter().enumerate() {
             if rule.media.as_ref().is_some_and(|m| !m.matches(&env)) {
                 order += rule.selectors.len() as u32;
@@ -98,6 +105,7 @@ pub fn matched_rules<'a>(
                     index,
                     selector,
                     order,
+                    layer: rush_css::global_layer(layers, rule.layer),
                 });
             }
         }
