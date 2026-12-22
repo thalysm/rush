@@ -1,0 +1,20 @@
+[package]
+name = "rush-pdf"
+description = "Escritor de PDF próprio do Rush: display list paginada → PDF 1.7 vetorial"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rush-gfx.workspace = true
+rush-font.workspace = true
+rush-paint.workspace = true
+# Compressão Flate dos fluxos (o mesmo `flate2` do `rush-net`; ver ADR 0002).
+flate2.workspace = true
+
+[dev-dependencies]
+# Fontes reais (do sistema e da web) para os testes do escritor.
+rush-text.workspace = true

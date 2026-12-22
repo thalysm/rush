@@ -41,7 +41,7 @@ pub use gsub::{script_of, Glyph, Gsub, Tag};
 pub use inflate::zlib_decompress;
 pub use kern::Kerning;
 pub use sfnt::{face_count, Sfnt};
-pub use subset::{glyph_count, glyph_count_face, subset, subset_face, CharMap};
+pub use subset::{glyph_count, glyph_count_face, subset, subset_embed, subset_face, CharMap};
 pub use var::{instance, variation_axes, Axis};
 
 /// Tamanho máximo de uma fonte decodificada (proteção de memória).

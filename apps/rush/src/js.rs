@@ -405,6 +405,11 @@ impl PageJs {
         self.web.fullscreen_changed(page, on);
     }
 
+    /// `beforeprint` (`true`) ou `afterprint` na página.
+    pub fn print_event(&mut self, page: &mut Page, before: bool) {
+        self.web.print_event(page, before);
+    }
+
     pub fn take_fullscreen_request(&mut self) -> Option<bool> {
         self.web.take_fullscreen_request()
     }

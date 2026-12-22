@@ -202,6 +202,12 @@ impl WaveOut {
 
 const UNAVAILABLE: &str = "indisponível nesta plataforma";
 
+pub fn set_frame(_hwnd: isize, _state: crate::FrameState) -> bool {
+    false
+}
+
+pub fn clear_frame(_hwnd: isize) {}
+
 pub fn keep_display_on(_on: bool) -> bool {
     false
 }

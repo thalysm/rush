@@ -614,6 +614,16 @@ struct Renderer {
     service_worker: Option<(String, Vec<u8>)>,
     /// Linha do tempo e custos da navegação atual (`perf.rs`).
     perf: crate::perf::NavPerf,
+    /// Impressão em andamento: escolhas e páginas já paginadas.
+    print: Option<PrintSession>,
+}
+
+/// Pré-visualização aberta: `beforeprint` já disparou; a paginação fica
+/// guardada enquanto as escolhas não mudam.
+struct PrintSession {
+    nav: u64,
+    options: String,
+    doc: Option<rush_engine::print::PrintDoc>,
 }
 
 struct Profile {
@@ -743,6 +753,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         last_gesture: None,
         platform,
         service_worker: None,
+        print: None,
         perf: Default::default(),
     };
     r.main_loop(&rx);
@@ -1325,6 +1336,11 @@ impl Renderer {
                 });
             }
             ToRenderer::Shutdown => self.quit = true,
+            ToRenderer::Print { id, options, job } => {
+                let result = self.print_job(&options, job);
+                self.out.send(&ToBrowser::Printed { id, result });
+            }
+            ToRenderer::PrintEnd => self.end_print(),
             ToRenderer::StartServiceWorker { url, script } => {
                 self.service_worker = Some((url, script));
             }
@@ -2200,6 +2216,113 @@ impl Renderer {
     fn link_at(&self, x: f32, y: f32) -> Option<(String, bool)> {
         self.link_at_raw(x, y)
             .map(|((url, _), new_tab)| (url, new_tab))
+    }
+
+    /// Atende um pedido da pré-visualização de impressão.
+    fn print_job(
+        &mut self,
+        options: &str,
+        job: rush_ipc::PrintJob,
+    ) -> Result<rush_ipc::PrintOut, String> {
+        use rush_engine::print;
+        let nav = self.loaded_nav;
+        let Some(p) = self.page.as_mut() else {
+            return Err("a página ainda não carregou".into());
+        };
+        // Outra navegação desde a última: sessão nova.
+        if self.print.as_ref().is_some_and(|s| s.nav != nav) {
+            self.print = None;
+        }
+        if self.print.is_none() {
+            if let Some(js) = p.js.as_mut() {
+                js.print_event(&mut p.page, true);
+                let _ = self.tx.send(Event::Js);
+            }
+            self.print = Some(PrintSession {
+                nav,
+                options: String::new(),
+                doc: None,
+            });
+        }
+        let Some(session) = self.print.as_mut() else {
+            return Err("sem sessão de impressão".into());
+        };
+        if session.doc.is_none() || session.options != options {
+            let choice =
+                crate::json::Json::parse(options).unwrap_or_else(|_| crate::json::Json::obj());
+            let o = crate::printing::options_from(
+                &choice,
+                &p.page.title,
+                &p.page.url,
+                crate::json::now_secs(),
+            );
+            self.fonts.set_scope(Some(p.font_owner));
+            session.doc = Some(p.page.print(&self.fonts, &o, &*self.loader));
+            session.options = options.to_string();
+        }
+        let Some(doc) = session.doc.as_ref() else {
+            return Err("paginação falhou".into());
+        };
+        let pages = doc.pages.len() as u32;
+        let mut out = rush_ipc::PrintOut {
+            pages,
+            page_mm: doc.page_mm,
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+        let raster = |page: &print::PrintPage, scale: f32, out: &mut rush_ipc::PrintOut| {
+            let (w, h, px) = print::rasterize_page(page, scale, &self.fonts);
+            out.width = w;
+            out.height = h;
+            out.data = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+        };
+        match job {
+            rush_ipc::PrintJob::Layout => {}
+            rush_ipc::PrintJob::Thumb { page, width } => {
+                let pg = doc.pages.get(page as usize).ok_or("página inexistente")?;
+                raster(pg, width as f32 / pg.width.max(1.0), &mut out);
+            }
+            rush_ipc::PrintJob::Raster { page, dpi } => {
+                let pg = doc.pages.get(page as usize).ok_or("página inexistente")?;
+                let mut scale = dpi as f32 / 96.0;
+                let px = pg.width * pg.height * scale * scale;
+                if px > rush_ipc::MAX_PRINT_PX as f32 * 0.98 {
+                    scale *= (rush_ipc::MAX_PRINT_PX as f32 * 0.98 / px).sqrt();
+                }
+                raster(pg, scale, &mut out);
+            }
+            rush_ipc::PrintJob::Pdf { pages } => {
+                let which = print::parse_ranges(&pages, doc.pages.len());
+                let jpeg = p.page.jpeg_source(&*self.loader);
+                out.data = print::write_pdf(
+                    doc,
+                    &which,
+                    &self.fonts,
+                    &self.fonts,
+                    &jpeg,
+                    Some(crate::json::now_secs() as i64),
+                );
+                if out.data.len() > rush_ipc::MAX_BODY {
+                    return Err("o PDF passou do tamanho máximo".into());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Pré-visualização fechada: `afterprint`.
+    fn end_print(&mut self) {
+        if self.print.take().is_none() {
+            return;
+        }
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                js.print_event(&mut p.page, false);
+                // A página pode ter mudado no `afterprint`: quadro novo.
+                let _ = self.tx.send(Event::Js);
+            }
+        }
     }
 
     fn find_in_page(&mut self, query: &str, forward: bool, step: bool) {
@@ -3693,6 +3816,7 @@ mod tests {
             platform,
             service_worker: None,
             perf: Default::default(),
+            print: None,
         };
         let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
         let js = if with_js {

@@ -36,6 +36,7 @@ pub enum Action {
     NextWorkspace,
     PrevWorkspace,
     Fullscreen,
+    Print,
     Devtools,
 }
 
@@ -121,6 +122,7 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
         &["Ctrl+Alt+Left"],
     ),
     (Action::Fullscreen, "fullscreen", "Tela cheia", &["F11"]),
+    (Action::Print, "print", "Imprimir", &["Ctrl+P"]),
     (
         Action::Devtools,
         "devtools",

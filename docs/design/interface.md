@@ -9,7 +9,7 @@ com identidade própria. Não copia arte, ícones nem marca.
    (10 px por padrão), com 8 px de respiro, sobre um fundo em degradê suave.
 2. **Uma só barra.** Navegação, endereço e abas ficam na barra lateral (244 px e à
    esquerda por padrão; largura e lado nas configurações). Não há barra de
-   ferramentas no topo. O rodapé da barra tem configurações e downloads.
+   ferramentas nem barra de título no topo: ver "Barra superior". O rodapé da barra tem configurações e downloads.
 3. **Modo compacto** (`Ctrl B` ou o ícone da barra): a barra some e a página ocupa a
    janela. Ao encostar o mouse na borda do lado da barra, ela aparece flutuando sobre
    a página.
@@ -18,10 +18,28 @@ com identidade própria. Não copia arte, ícones nem marca.
 5. **Status discreto.** O destino de um link aparece numa pílula no canto do cartão. A barra
    de rolagem é fina e só aparece quando há o que rolar.
 
+## Barra superior
+
+A janela não tem moldura nativa (Windows). Encostar o mouse no topo faz descer uma
+faixa flutuante sobre a página; afastar o mouse a recolhe.
+
+- Da esquerda para a direita: barra lateral, voltar, avançar e recarregar (só no modo
+  compacto ou com `F11`), o domínio (o clique abre o campo de endereço) e os botões
+  minimizar, maximizar e fechar. Fechar alcança o canto da janela.
+- O fundo da faixa, o vazio da barra lateral e o respiro em volta do cartão arrastam a
+  janela; clique duplo maximiza; botão direito na faixa abre o menu do sistema.
+- As bordas redimensionam por 5 px, dentro do respiro de 8 px: não tomam nada da
+  página. Parar no botão maximizar mostra os layouts do Windows 11
+  (`crates/rush-sys/src/win/frame.rs`).
+- Com a página em tela cheia a faixa não aparece.
+- Configurações → Aparência → "Barra superior" volta para a barra do Windows
+  (`appearance.top_bar`). Código: `apps/rush/src/app/topbar.rs`.
+
 ## Ícones e movimento
 
 - Ícones próprios (`apps/rush/src/icons.rs`), desenhados com caminhos numa grade de
-  24×24: traço de 1,5–1,8 px lógicos, junções e pontas redondas, alinhados à grade de
+  24×24, em dois tons: miolo suave (a tinta a 14%, que puxa para a cor de destaque no
+  hover) e contorno de 1,4–1,7 px lógicos, junções e pontas redondas, alinhados à grade de
   px (nítidos em 1×, 1,25×, 1,5× e 2×). `rush --icon-sheet <prefixo>` gera a folha.
 - Cada botão tem um animador com molas: hover, "afundar" ao clicar (escala 0,92 que
   volta com quique) e um efeito próprio — recarregar gira e vira "parar" enquanto

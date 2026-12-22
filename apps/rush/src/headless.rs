@@ -3,6 +3,9 @@
 //! ```text
 //! rush --shot <url> <saida.png> [largura] [altura] [--at-ms N] [--js] [--js-ms N]
 //! rush --bench-scroll <url> [largura] [altura] [escala]
+//! rush --pdf <url> <saida.pdf> [--png prefixo] [--js] [--paper A4] [--landscape]
+//!     [--margins default|none|minimum] [--scale 100] [--backgrounds] [--no-headers]
+//!     [--pages 1-3]
 //! rush --bench-anim <url> [ms] [largura] [altura]
 //! ```
 //!
@@ -215,6 +218,121 @@ pub fn shot(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Resu
         "{report} · layout: {layout_ms} ms · itens: {} · altura: {:.0}px → {out}{anim}",
         tree.items.len(),
         tree.height
+    ))
+}
+
+/// `--pdf`: carrega a página (com JS se `--js`), pagina para impressão e
+/// grava o PDF; com `--png prefixo`, grava também cada página rasterizada
+/// (`prefixo-1.png`...) a 96 dpi, para conferir a paginação a olho.
+pub fn pdf(args: &[String], fonts: &Fonts, loader: &dyn ResourceLoader) -> Result<String, String> {
+    let (args, png) = split_flag(args, "--png");
+    let (args, paper) = split_flag(&args, "--paper");
+    let (args, margins) = split_flag(&args, "--margins");
+    let (args, scale) = split_flag(&args, "--scale");
+    let (args, pages) = split_flag(&args, "--pages");
+    let (args, printer) = split_flag(&args, "--printer");
+    let flag = |n: &str| args.iter().any(|a| a == n);
+    let (landscape, backgrounds, no_headers) = (
+        flag("--landscape"),
+        flag("--backgrounds"),
+        flag("--no-headers"),
+    );
+    let mut args: Vec<String> = args
+        .iter()
+        .filter(|a| !matches!(a.as_str(), "--landscape" | "--backgrounds" | "--no-headers"))
+        .cloned()
+        .collect();
+    let js = crate::js::ShotOptions::take(&mut args);
+    let url = args
+        .first()
+        .ok_or("uso: rush --pdf <url> <saida.pdf> [--png prefixo]")?;
+    let out = args.get(1).ok_or("falta o arquivo de saída")?;
+    let js_opts = js.on.then_some((&js, 1280.0, 800.0));
+    let Loaded { page, report } = load_js(url, fonts, loader, js_opts)?;
+    fonts.set_scope(Some(crate::webfonts::owner(0, 0)));
+
+    let mut choice = crate::json::Json::obj()
+        .with("landscape", landscape)
+        .with("backgrounds", backgrounds)
+        .with("headers", !no_headers);
+    if let Some(p) = paper {
+        choice.put("paper", p);
+    }
+    if let Some(m) = margins {
+        choice.put("margins", m);
+    }
+    if let Some(s) = scale.and_then(|s| s.parse::<f64>().ok()) {
+        choice.put("scale", s);
+    }
+    let now = crate::json::now_secs();
+    let o = crate::printing::options_from(&choice, &page.title, &page.url, now);
+    let t0 = Instant::now();
+    let doc = page.print(fonts, &o, loader);
+    let paginate_ms = t0.elapsed().as_millis();
+    let which = rush_engine::print::parse_ranges(pages.as_deref().unwrap_or(""), doc.pages.len());
+    let t1 = Instant::now();
+    let jpeg = page.jpeg_source(loader);
+    let bytes = rush_engine::print::write_pdf(&doc, &which, fonts, fonts, &jpeg, Some(now as i64));
+    let write_ms = t1.elapsed().as_millis();
+    std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
+    let check = match rush_pdf::verify::verify(&bytes) {
+        Ok(r) => format!(
+            "estrutura ok · {} páginas · {} fontes · {} links · sumário: {} · {} caracteres de texto",
+            r.pages.len(),
+            r.fonts,
+            r.links,
+            r.outline,
+            r.text.iter().map(|t| t.chars().count()).sum::<usize>()
+        ),
+        Err(e) => format!("PDF INVÁLIDO: {e}"),
+    };
+    // `--printer <nome>`: as mesmas páginas pela impressora do sistema
+    // (GDI), rasterizadas na resolução dela; o arquivo de saída vai para o
+    // driver (impressoras virtuais como "Microsoft Print to PDF" gravam nele).
+    let mut printed = String::new();
+    if let Some(name) = printer {
+        let dest = format!("{out}.impressora.pdf");
+        let t2 = Instant::now();
+        let mut job = rush_sys::print::PrintJob::start(
+            &name,
+            &page.title,
+            doc.page_mm,
+            1,
+            Some(std::path::Path::new(&dest)),
+        )?;
+        let dpi = job.dpi().min(300);
+        for &i in &which {
+            let (w, h, px) =
+                rush_engine::print::rasterize_page(&doc.pages[i], dpi as f32 / 96.0, fonts);
+            job.page(w, h, &px)?;
+        }
+        job.finish()?;
+        printed = format!(
+            "\n  impressora \"{name}\": {} páginas a {dpi} dpi em {} ms → {dest}",
+            which.len(),
+            t2.elapsed().as_millis()
+        );
+    }
+    let mut pngs = Vec::new();
+    if let Some(prefix) = png {
+        for (k, &i) in which.iter().enumerate() {
+            let (w, h, px) = rush_engine::print::rasterize_page(&doc.pages[i], 1.0, fonts);
+            let path = format!("{prefix}-{}.png", k + 1);
+            std::fs::write(&path, encode_png(&px, w, h)).map_err(|e| format!("{path}: {e}"))?;
+            pngs.push(path);
+        }
+    }
+    Ok(format!(
+        "{report}\n  impressão: {} páginas de {:.0}×{:.0} mm · paginar: {paginate_ms} ms · PDF: {write_ms} ms · {:.1} KB → {out}\n  {check}{printed}{}",
+        doc.pages.len(),
+        doc.page_mm.0,
+        doc.page_mm.1,
+        bytes.len() as f64 / 1024.0,
+        if pngs.is_empty() {
+            String::new()
+        } else {
+            format!("\n  PNGs: {}", pngs.join(", "))
+        }
     ))
 }
 
