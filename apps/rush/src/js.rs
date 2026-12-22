@@ -194,7 +194,8 @@ pub fn run_for_shot(
             navs.push(match n {
                 NavRequest::Load { url, .. } => url,
                 NavRequest::Post { url, .. } => url,
-                NavRequest::NewTab(url) => url,
+                NavRequest::Window { url, .. } => url,
+                NavRequest::WindowOp { op, .. } => format!("({op:?})"),
                 NavRequest::Reload => "(reload)".into(),
             });
         }
@@ -313,8 +314,8 @@ pub struct Pumped {
     pub mutations: Vec<DomMutation>,
     /// Navegação pedida (`location.href = ...`).
     pub navigate: Option<String>,
-    /// Novas abas pedidas (`window.open` / `target="_blank"`).
-    pub new_tabs: Vec<String>,
+    /// `window.open` e o que a página fez com as janelas dela, em ordem.
+    pub windows: Vec<NavRequest>,
     pub reload: bool,
     /// URL nova sem navegação (`history.pushState`).
     pub url: Option<String>,
@@ -405,6 +406,11 @@ impl PageJs {
         self.web.fullscreen_changed(page, on);
     }
 
+    /// `beforeprint` (`true`) ou `afterprint` na página.
+    pub fn print_event(&mut self, page: &mut Page, before: bool) {
+        self.web.print_event(page, before);
+    }
+
     pub fn take_fullscreen_request(&mut self) -> Option<bool> {
         self.web.take_fullscreen_request()
     }
@@ -417,6 +423,12 @@ impl PageJs {
     /// `privileged.rs`). Antes dos scripts da página.
     pub fn install_embedder(&mut self, page: &mut Page, bootstrap: &str) -> Result<(), String> {
         self.web.install_embedder_channel(page, bootstrap)
+    }
+
+    /// Intervalo mínimo entre quadros de `requestAnimationFrame` (ms): o
+    /// mesmo do relógio de quadros da janela.
+    pub fn set_frame_interval(&mut self, ms: f64) {
+        self.web.set_frame_interval(ms);
     }
 
     pub fn take_embedder(&mut self) -> Vec<String> {
@@ -467,7 +479,9 @@ impl PageJs {
             match n {
                 NavRequest::Load { url, .. } => out.navigate = Some(url),
                 NavRequest::Post { url, .. } => out.navigate = Some(url),
-                NavRequest::NewTab(url) => out.new_tabs.push(url),
+                w @ (NavRequest::Window { .. } | NavRequest::WindowOp { .. }) => {
+                    out.windows.push(w)
+                }
                 NavRequest::Reload => out.reload = true,
             }
         }
@@ -489,10 +503,13 @@ impl PageJs {
             // Geometria para os scripts (e observadores de interseção), no
             // máximo a cada max(100 ms, 4 × o custo do último layout)
             // enquanto a página muda: um layout do zero custa dezenas de ms
-            // numa página grande.
+            // numa página grande. Aba escondida (`frame` falso) não atualiza
+            // a renderização, como nos outros navegadores: nada de layout do
+            // zero a cada rodada de 1 s (quem mede ainda tem o layout
+            // síncrono; ao voltar, o `Live` refaz tudo).
             let gap = (self.layout_cost * 4).max(Duration::from_millis(100));
             let due = self.last_layout.map_or(true, |l| l.elapsed() > gap);
-            if !live_boxes && web.geometry_used() && !web.boxes_current(page) && due {
+            if frame && !live_boxes && web.geometry_used() && !web.boxes_current(page) && due {
                 let t0 = Instant::now();
                 let _ = web.layout(page, viewport.0, viewport.1, m);
                 self.layout_cost = t0.elapsed();
@@ -526,6 +543,11 @@ impl PageJs {
         let at = self.web.next_wake_time()?;
         let wait = (at - self.web.now()).max(0.0);
         Some(Instant::now() + Duration::from_secs_f64(wait / 1000.0))
+    }
+
+    /// Uma janela que esta página abriu fechou.
+    pub fn window_closed(&mut self, page: &mut Page, id: u32) {
+        self.web.window_closed(page, id);
     }
 
     /// Informa se esta aba possui `window.opener`.
@@ -593,6 +615,11 @@ impl PageJs {
     /// Dimensão dos quadros de um `<video>` (o primeiro quadro decodificado).
     pub fn set_video_size(&mut self, id: u32, w: u32, h: u32) {
         self.web.set_video_size(id, w, h);
+    }
+
+    /// Contadores do runtime (tarefas, timers, quadros, layouts síncronos).
+    pub fn stats(&self) -> &rush_webapi::Stats {
+        self.web.stats()
     }
 
     /// Sem tarefas nem rede pendentes (para a captura sem janela).
@@ -665,6 +692,16 @@ impl PageJs {
 
     pub fn paste(&mut self, page: &mut Page, text: &str) {
         self.web.paste(page, text);
+    }
+
+    /// Texto do IME (`commit`: o definitivo).
+    pub fn compose(&mut self, page: &mut Page, text: &str, commit: bool) {
+        self.web.compose(page, text, commit);
+    }
+
+    /// O campo em que se compõe, em px CSS da janela.
+    pub fn compose_area(&self) -> Option<(f32, f32, f32, f32)> {
+        self.web.compose_area()
     }
 
     pub fn has_text_focus(&self, page: &Page) -> bool {

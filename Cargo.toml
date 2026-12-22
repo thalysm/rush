@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "apps/rush"]
+members = ["crates/*", "apps/rush", "apps/rush-setup"]
 
 [workspace.package]
 version = "0.1.0"
@@ -41,6 +41,8 @@ rush-ipc = { path = "crates/rush-ipc" }
 rush-sys = { path = "crates/rush-sys" }
 # Armazenamento das páginas (IndexedDB, Cache API, cota)
 rush-storage = { path = "crates/rush-storage" }
+# Impressão: escritor de PDF próprio
+rush-pdf = { path = "crates/rush-pdf" }
 
 # Dependências externas: só nas bordas (ver docs/adr/0002)
 winit = "0.30.13"
@@ -54,6 +56,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 symphonia = { version = "0.5.4", default-features = false, features = ["mp3", "aac", "vorbis", "flac", "wav", "isomp4", "mkv", "pcm"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
@@ -62,10 +65,13 @@ windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_WinRT",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Foundation",
     "Media",
     "Storage_Streams",
@@ -80,6 +86,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_JobObjects",
     "Win32_System_Memory",
@@ -91,6 +98,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

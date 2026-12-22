@@ -115,13 +115,21 @@ pub(crate) struct SyncStyles {
     doc: (u64, u64),
     /// Janela, tema e geração das folhas.
     key: (u32, u32, bool, u64),
+    /// Conjuntos de invalidação das folhas (alcance de cada atributo).
+    inv: rush_style::Invalidation,
+    /// Subárvores já diagramadas que não mudaram.
+    layout_cache: rush_layout::LayoutCache,
 }
 
 /// Nós a recalcular pelas mudanças do diário, com as mesmas regras do
-/// motor (`Live::invalidate_attr`/`invalidate_subtree`): atributo → o nó,
-/// os descendentes e os irmãos seguintes (seletores `+`/`~`); `style` → só
-/// o nó; filhos → a subárvore. `None` = recalcular tudo.
-fn forced_nodes(doc: &rush_dom::Document, changes: &[rush_dom::Change]) -> Option<Vec<NodeId>> {
+/// motor (`Live::invalidate_change`/`invalidate_subtree`): atributo → o
+/// alcance dos conjuntos de invalidação (o nó; a subárvore; também os
+/// irmãos seguintes); filhos → a subárvore. `None` = recalcular tudo.
+fn forced_nodes(
+    doc: &rush_dom::Document,
+    inv: &rush_style::Invalidation,
+    changes: &[rush_dom::Change],
+) -> Option<Vec<NodeId>> {
     use rush_dom::Change;
     let n = doc.len();
     // `whole[i]`: a subárvore de `i` inteira já entrou (não percorre de novo).
@@ -149,23 +157,70 @@ fn forced_nodes(doc: &rush_dom::Document, changes: &[rush_dom::Change]) -> Optio
             }
         }
     };
-    for c in changes {
-        match *c {
-            Change::Full => return None,
-            Change::Attr { node, style: true } => {
-                if let Some(m) = mark.get_mut(node.index()) {
+    // `:has()` no sujeito: ancestrais e irmãos anteriores do nó.
+    let has_context = |mark: &mut Vec<bool>, node: NodeId| {
+        let mut cur = Some(node);
+        while let Some(c) = cur {
+            let mut sib = doc.prev_element_sibling(c);
+            while let Some(x) = sib {
+                if let Some(m) = mark.get_mut(x.index()) {
                     *m = true;
                 }
+                sib = doc.prev_element_sibling(x);
             }
-            Change::Attr { node, style: false } => {
-                subtree(&mut whole, &mut mark, node);
-                let mut sib = doc.next_element_sibling(node);
-                while let Some(x) = sib {
-                    subtree(&mut whole, &mut mark, x);
-                    sib = doc.next_element_sibling(x);
+            cur = doc.parent(c);
+            if let Some(m) = cur.and_then(|p| mark.get_mut(p.index())) {
+                *m = true;
+            }
+        }
+    };
+    for c in changes {
+        let ancestors = match c {
+            Change::Attr { node, detail, .. } => inv
+                .attr_reaches_ancestors(detail.as_deref())
+                .then_some(*node),
+            Change::Subtree(node) | Change::Children(node) => {
+                inv.children_reach_ancestors().then_some(*node)
+            }
+            Change::Full => None,
+        };
+        if let Some(node) = ancestors {
+            has_context(&mut mark, node);
+        }
+        match c {
+            Change::Full => return None,
+            Change::Attr { node, detail, .. } => {
+                let node = *node;
+                match inv.scope(detail.as_deref()) {
+                    rush_style::Scope::Document => return None,
+                    rush_style::Scope::Node => {
+                        if let Some(m) = mark.get_mut(node.index()) {
+                            *m = true;
+                        }
+                    }
+                    rush_style::Scope::Subtree => subtree(&mut whole, &mut mark, node),
+                    rush_style::Scope::Siblings => {
+                        subtree(&mut whole, &mut mark, node);
+                        let mut sib = doc.next_element_sibling(node);
+                        while let Some(x) = sib {
+                            subtree(&mut whole, &mut mark, x);
+                            sib = doc.next_element_sibling(x);
+                        }
+                    }
                 }
             }
-            Change::Subtree(node) => subtree(&mut whole, &mut mark, node),
+            Change::Subtree(node) => subtree(&mut whole, &mut mark, *node),
+            Change::Children(node) if inv.children_flip_deep_has(doc, *node) => return None,
+            Change::Children(node) if inv.children_reach_subtrees() => {
+                subtree(&mut whole, &mut mark, *node)
+            }
+            Change::Children(node) => {
+                for x in std::iter::once(*node).chain(doc.element_children(*node)) {
+                    if let Some(m) = mark.get_mut(x.index()) {
+                        *m = true;
+                    }
+                }
+            }
         }
     }
     let out: Vec<NodeId> = (0..n)
@@ -178,8 +233,10 @@ fn forced_nodes(doc: &rush_dom::Document, changes: &[rush_dom::Change]) -> Optio
 
 /// Estilos para o layout síncrono. Leituras de geometria em sequência (um
 /// carrossel medindo os cartões a cada troca) refaziam a cascata inteira;
-/// agora só o que mudou desde a última é recalculado.
-fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) -> rush_style::Styles {
+/// agora só o que mudou desde a última é recalculado, e o cache de layout
+/// guarda as subárvores que não mudaram. Deixa os estilos em
+/// `s.sync_styles`.
+fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
     let key = (
         ctx.viewport_w.to_bits(),
         ctx.viewport_h.to_bits(),
@@ -187,30 +244,64 @@ fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) -> rush_style::Sty
         s.sheets_gen,
     );
     let doc = &s.doc;
+    let mut old_inv = None;
     if let Some(mut c) = s.sync_styles.take() {
         let forced = (c.key == key && c.doc.0 == doc.serial())
             .then(|| doc.changes_since(c.doc.1))
             .flatten()
-            .and_then(|ch| forced_nodes(doc, ch));
+            .and_then(|ch| forced_nodes(doc, &c.inv, ch));
         if let Some(forced) = forced {
-            rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced);
+            let changed =
+                rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced);
+            c.layout_cache.invalidate_nodes(doc, &forced);
+            let moved: Vec<NodeId> = changed.into_iter().map(|(n, _)| n).collect();
+            c.layout_cache.invalidate_nodes(doc, &moved);
             c.doc.1 = doc.journal_pos();
-            let out = c.styles.clone();
             s.sync_styles = Some(c);
-            return out;
+            return;
+        }
+        if c.key.3 == key.3 {
+            old_inv = Some(c.inv);
         }
     }
     let (styles, memo) = rush_style::compute_styles_memo(doc, &s.sheets, ctx);
+    let inv = old_inv.unwrap_or_else(|| rush_style::Invalidation::new(&s.sheets));
     s.sync_styles = Some(Box::new(SyncStyles {
-        styles: styles.clone(),
+        styles,
         memo,
         doc: (doc.serial(), doc.journal_pos()),
         key,
+        inv,
+        layout_cache: rush_layout::LayoutCache::new(),
     }));
-    styles
 }
 
-fn flush_sync_layout(s: &mut State) {
+/// `id` ou um ancestral não gera caixa (`display: none`) nos estilos do
+/// layout síncrono.
+fn hidden_in_sync_styles(s: &State, id: NodeId) -> bool {
+    let Some(c) = s.sync_styles.as_ref() else {
+        return false;
+    };
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if s.doc.element(n).is_some()
+            && c.styles
+                .get(n)
+                .is_some_and(|st| st.display == rush_style::Display::None)
+        {
+            return true;
+        }
+        cur = s.doc.parent(n);
+    }
+    false
+}
+
+/// Layout síncrono. Com `want`, se o elemento não gera caixa
+/// (`display: none` nele ou num ancestral) devolve `false` sem diagramar:
+/// o framer-motion mede a "pílula" de uma barra de navegação escondida a
+/// cada render, e cada leitura refazia o layout da página (~200 ms).
+fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
+    let t0 = std::time::Instant::now();
     crate::sheets::ensure(s);
     let (width, height) = s.viewport;
     let ctx = rush_style::StyleContext {
@@ -218,12 +309,21 @@ fn flush_sync_layout(s: &mut State) {
         viewport_h: height,
         dark: s.dark,
     };
-    let mut styles = sync_styles(s, &ctx);
+    sync_styles(s, &ctx);
+    if want.is_some_and(|id| hidden_in_sync_styles(s, id)) {
+        return false;
+    }
+    let Some(mut c) = s.sync_styles.take() else {
+        return false;
+    };
     let elements: Vec<NodeId> = s
         .doc
         .descendants(NodeId::ROOT)
         .filter(|&n| matches!(s.doc.data(n), NodeData::Element(_)))
         .collect();
+    // As caixas saem como âncoras numa cópia: os estilos guardados ficam
+    // iguais aos da cascata, para o próximo recálculo parcial comparar.
+    let mut styles = c.styles.clone();
     for &n in &elements {
         let visible = styles
             .get(n)
@@ -236,7 +336,7 @@ fn flush_sync_layout(s: &mut State) {
     }
     let empty_images = std::collections::HashMap::new();
     let empty_scroll = std::collections::HashMap::new();
-    let mut tree = rush_layout::layout_with_frames(
+    let mut tree = rush_layout::layout_with_cache(
         &s.doc,
         &styles,
         width,
@@ -246,6 +346,7 @@ fn flush_sync_layout(s: &mut State) {
         None,
         [0.0, 0.0],
         &empty_scroll,
+        Some(&mut c.layout_cache),
     );
     let mut boxes = std::collections::HashMap::new();
     for l in std::mem::take(&mut tree.links) {
@@ -263,11 +364,15 @@ fn flush_sync_layout(s: &mut State) {
             );
         }
     }
+    s.sync_styles = Some(c);
     let epoch = s.doc.epoch();
     s.boxes = Some((epoch, boxes));
     s.sync_layout_sheets_gen = s.sheets_gen;
     s.last_sync_layout = Some(std::time::Instant::now());
     s.doc_height = tree.height;
+    s.stats.sync_layouts += 1;
+    s.stats.sync_layout_ms += t0.elapsed().as_secs_f64() * 1000.0;
+    true
 }
 
 /// Como `rect_in`, mas força um layout síncrono leve quando o elemento está
@@ -281,10 +386,45 @@ pub(crate) fn rect_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
         return Some(b);
     }
     if needs_sync_layout(s, id) {
-        flush_sync_layout(s);
+        let t0 = std::time::Instant::now();
+        if !flush_sync_layout_for(s, Some(id)) {
+            // Sem caixa: as próximas leituras na mesma época não refazem
+            // nada (`needs_sync_layout` compara a época das caixas).
+            if let Some((epoch, _)) = s.boxes.as_mut() {
+                *epoch = s.doc.epoch();
+            }
+            if debug_geometry() {
+                eprintln!(
+                    "[geom] <{}> sem caixa (display: none): {:.1} ms",
+                    s.doc.tag(id).unwrap_or("?"),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            return None;
+        }
+        if debug_geometry() {
+            let class = s
+                .doc
+                .element(id)
+                .and_then(|e| e.attr("class"))
+                .unwrap_or("");
+            eprintln!(
+                "[geom] layout síncrono por <{} class=\"{}\">: {:.1} ms, caixa {}",
+                s.doc.tag(id).unwrap_or("?"),
+                &class[..class.len().min(60)],
+                t0.elapsed().as_secs_f64() * 1000.0,
+                s.boxes.as_ref().is_some_and(|(_, m)| m.contains_key(&id)),
+            );
+        }
         return s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied());
     }
     None
+}
+
+/// `RUSH_DEBUG_GEOMETRY=1`: cada layout síncrono pedido pelo JS no stderr.
+fn debug_geometry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSH_DEBUG_GEOMETRY").is_some())
 }
 
 fn make_rect(rt: &mut Runtime, x: f32, y: f32, w: f32, h: f32) -> Value {
@@ -413,10 +553,6 @@ fn offset_parent(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
     let p = with(|s| offset_parent_of(s, id));
     Ok(wrap_opt(rt, p))
-}
-
-fn zero(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(Value::Number(0.0))
 }
 
 fn scroll_top(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
@@ -610,6 +746,26 @@ pub(crate) fn inner_text(s: &State, id: NodeId) -> String {
     out.trim().to_string()
 }
 
+/// Largura da borda do lado `i` (0 = cima, 3 = esquerda).
+fn border_side(rt: &mut Runtime, this: Value, i: usize) -> R {
+    let id = this_node(rt, this)?;
+    let w = with(|s| {
+        crate::computed::ensure_styles(s);
+        let st = s.computed.as_ref()?.1.get(id)?;
+        (st.border_style[i] && st.display != rush_style::Display::Inline)
+            .then(|| st.border_width[i].round())
+    });
+    Ok(Value::Number(w.unwrap_or(0.0) as f64))
+}
+
+fn client_top(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    border_side(rt, this, 0)
+}
+
+fn client_left(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+    border_side(rt, this, 3)
+}
+
 pub(crate) fn install(rt: &mut Runtime, element: Value, html: Value) {
     let acc = |rt: &mut Runtime,
                p: Value,
@@ -626,8 +782,8 @@ pub(crate) fn install(rt: &mut Runtime, element: Value, html: Value) {
     rt.define_function(element, "scrollBy", el_scroll_to, 2);
     acc(rt, element, "clientWidth", client_width, None);
     acc(rt, element, "clientHeight", client_height, None);
-    acc(rt, element, "clientTop", zero, None);
-    acc(rt, element, "clientLeft", zero, None);
+    acc(rt, element, "clientTop", client_top, None);
+    acc(rt, element, "clientLeft", client_left, None);
     acc(rt, element, "scrollWidth", scroll_width, None);
     acc(rt, element, "scrollHeight", scroll_height, None);
     acc(rt, element, "scrollTop", scroll_top, Some(set_scroll_top));

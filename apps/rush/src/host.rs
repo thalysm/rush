@@ -74,6 +74,9 @@ pub enum HostEvent {
     },
     /// O processo acabou (queda, travamento, mensagem inválida).
     Gone(String),
+    /// Parou de responder (`true`), ou voltou. Só para quem pediu com
+    /// [`Host::ask_when_hung`]; os outros são encerrados sozinhos.
+    Hung(bool),
     /// A página começou (`true`) ou parou de tocar som (ícone na aba).
     Audio(bool),
 }
@@ -90,6 +93,10 @@ struct Shared {
     ping: Mutex<Option<(u64, Instant)>>,
     last_ping: Mutex<Instant>,
     ping_seq: AtomicU64,
+    /// Travado: avisar em vez de encerrar.
+    ask_hung: AtomicBool,
+    /// O que o renderer disse ao cair.
+    panic: Mutex<Option<String>>,
     hung: AtomicBool,
     dead: AtomicBool,
     child: Option<rush_sys::Child>,
@@ -145,6 +152,18 @@ impl Shared {
         }
     }
 
+    fn end_hung(&self) {
+        self.hung.store(true, Ordering::Relaxed);
+        match &self.child {
+            Some(c) => c.kill(),
+            // Thread: não há como matar; a aba é dada como perdida.
+            None => self.gone("a página parou de responder".into()),
+        }
+        if let Ok(mut p) = self.ping.lock() {
+            *p = None;
+        }
+    }
+
     /// Mensagem inválida ou fora do protocolo: o renderer é tratado como
     /// comprometido e encerrado.
     fn hostile(&self, why: &str) {
@@ -186,7 +205,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_IN_FLIGHT: usize = 512;
 
 /// Prazo do batimento: sem `Pong` nesse tempo, o renderer é dado como
-/// travado e encerrado (`RUSH_HANG_MS` muda; padrão 10 s).
+/// travado — a aba pergunta o que fazer; quem não tem a quem perguntar é
+/// encerrado (`RUSH_HANG_MS` muda; padrão 10 s).
 fn hang_timeout() -> Duration {
     let ms = std::env::var("RUSH_HANG_MS")
         .ok()
@@ -238,6 +258,8 @@ impl Host {
             ping: Mutex::new(None),
             last_ping: Mutex::new(Instant::now()),
             ping_seq: AtomicU64::new(0),
+            ask_hung: AtomicBool::new(false),
+            panic: Mutex::new(None),
             hung: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             child,
@@ -283,6 +305,32 @@ impl Host {
     /// Registro de rede deste processo.
     pub fn netlog(&self) -> &Arc<crate::netlog::NetLog> {
         &self.shared.netlog
+    }
+
+    /// Se travar, a janela pergunta à pessoa (esperar ou encerrar).
+    pub fn ask_when_hung(&self) {
+        self.shared.ask_hung.store(true, Ordering::Relaxed);
+    }
+
+    /// "Esperar": mais um prazo inteiro antes de perguntar de novo.
+    pub fn keep_waiting(&self) {
+        if let Ok(mut p) = self.shared.ping.lock() {
+            if let Some((_, at)) = p.as_mut() {
+                *at = Instant::now();
+            }
+        }
+        self.shared.hung.store(false, Ordering::Relaxed);
+    }
+
+    /// "Encerrar": derruba o processo travado; o aviso de fim chega como em
+    /// qualquer queda.
+    pub fn kill_hung(&self) {
+        self.shared.end_hung();
+    }
+
+    /// Mensagem e pilha do panic que derrubou o processo, se houve.
+    pub fn panic_text(&self) -> Option<String> {
+        self.shared.panic.lock().ok()?.take()
     }
 
     pub fn alive(&self) -> bool {
@@ -684,6 +732,14 @@ fn spawn_reader(
                                 *p = None;
                             }
                         }
+                        if shared.hung.swap(false, Ordering::Relaxed) {
+                            (shared.sink)(shared.id, HostEvent::Hung(false));
+                        }
+                    }
+                    ToBrowser::Panic(text) => {
+                        if let Ok(mut p) = shared.panic.lock() {
+                            *p = Some(text);
+                        }
                     }
                     ToBrowser::Cdm(req) => {
                         // EME: o CDM fica aqui, ao lado dos players.
@@ -794,7 +850,8 @@ fn spawn_reader(
 /// `about:downloads` (o processo já passou pela trava de origem).
 fn is_data_call(shared: &Shared, text: &str) -> bool {
     let lock = shared.lock.lock().ok().and_then(|l| l.clone());
-    lock.as_deref().is_some_and(crate::internal_api::is_internal)
+    lock.as_deref()
+        .is_some_and(crate::internal_api::is_internal)
         && crate::internal_api::is_call(text)
 }
 
@@ -1269,7 +1326,7 @@ fn watchdog() -> &'static Mutex<Vec<Weak<Shared>>> {
 }
 
 /// Batimentos: um `Ping` por segundo para cada renderer vivo; sem resposta
-/// dentro do prazo, o processo é encerrado e a aba mostra o erro.
+/// dentro do prazo, a aba pergunta o que fazer ou o processo é encerrado.
 fn watch() {
     let limit = hang_timeout();
     loop {
@@ -1288,15 +1345,12 @@ fn watch() {
             let pending = s.ping.lock().ok().and_then(|p| *p);
             match pending {
                 Some((_, at)) if at.elapsed() > limit => {
-                    s.hung.store(true, Ordering::Relaxed);
-                    eprintln!("rush: renderer {} não responde há {:?}", s.id, at.elapsed());
-                    match &s.child {
-                        Some(c) => c.kill(),
-                        // Thread: não há como matar; a aba é dada como perdida.
-                        None => s.gone("a página parou de responder".into()),
-                    }
-                    if let Ok(mut p) = s.ping.lock() {
-                        *p = None;
+                    if !s.ask_hung.load(Ordering::Relaxed) {
+                        eprintln!("rush: renderer {} não responde há {:?}", s.id, at.elapsed());
+                        s.end_hung();
+                    } else if !s.hung.swap(true, Ordering::Relaxed) {
+                        eprintln!("rush: renderer {} não responde há {:?}", s.id, at.elapsed());
+                        (s.sink)(s.id, HostEvent::Hung(true));
                     }
                 }
                 Some(_) => {}
@@ -1361,6 +1415,12 @@ pub fn parse_content_disposition_attachment(value: &str) -> Option<Option<String
 /// Busca o documento de uma navegação (no navegador, nunca no renderer),
 /// detectando respostas `Content-Disposition: attachment` para download.
 pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFetch, String> {
+    if let Some(target) = crate::view_source::target(url) {
+        return fetch_document(loader, target).map(|r| NavFetch {
+            resource: crate::view_source::page(&r),
+            attachment: None,
+        });
+    }
     if url.starts_with("http://") || url.starts_with("https://") {
         let mut sink = NavSink::default();
         // Service Worker ativo para a URL responde primeiro (quebrado ou

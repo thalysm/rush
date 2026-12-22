@@ -161,7 +161,9 @@ fn to_ipc(cmd: MediaCmd) -> MediaCommandKind {
         MediaCmd::MseEnd(b) => MediaCommandKind::MseEnd(b),
         MediaCmd::SetPlaybackRate(r) => MediaCommandKind::SetPlaybackRate(r),
         MediaCmd::SetMediaKeys(k) => MediaCommandKind::SetMediaKeys(k),
-        other => other.into_protected_ipc().expect("comando do caminho protegido"),
+        other => other
+            .into_protected_ipc()
+            .expect("comando do caminho protegido"),
     }
 }
 
@@ -266,6 +268,22 @@ impl Rig {
         }
     }
 
+    /// Roda até `done` valer. O prazo é largo: abrir o decodificador do
+    /// sistema passa de 1 s com a máquina ocupada.
+    fn run_until(&mut self, what: &str, done: impl Fn(&mut Rig) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done(self) {
+            assert!(
+                Instant::now() < end,
+                "esperando {what}: {} quadros; log {:?}",
+                self.seen.frames.len(),
+                self.log()
+            );
+            self.turn();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn log(&mut self) -> Vec<String> {
         let l = self.web.eval(&mut self.page, "log.join('\\n')").unwrap();
         l.lines().map(String::from).collect()
@@ -292,19 +310,8 @@ fn frag() -> Vec<u8> {
 /// O primeiro quadro do arquivo em claro, pelo mesmo caminho.
 fn clear_first_frame() -> Vec<u8> {
     let mut rig = Rig::new(&frag());
-    rig.run_for(1500);
-    let log = rig.log();
-    let f = rig.seen.frames.first().cloned().unwrap_or_else(|| {
-        panic!(
-            "sem quadro do arquivo em claro; estados {:?}; log {log:?}",
-            rig.seen.waiting.len()
-        )
-    });
-    assert!(
-        rig.seen.frames.len() >= 5,
-        "poucos quadros: {}",
-        rig.seen.frames.len()
-    );
+    rig.run_until("o arquivo em claro", |r| r.seen.frames.len() >= 5);
+    let f = rig.seen.frames[0].clone();
     rig.dispose();
     f
 }
@@ -322,7 +329,13 @@ fn encrypted_plays(scheme: Scheme, pssh: bool, first: &[u8]) {
     .unwrap();
     let mut rig = Rig::new(&data);
     // Sem licença: o player espera a chave e não sai quadro.
-    rig.run_for(800);
+    rig.run_until("o pedido de chave", |r| {
+        let log = r.log();
+        r.seen.waiting.contains(&true)
+            && log.iter().any(|l| l.starts_with("message:"))
+            && log.iter().any(|l| l == "waitingforkey")
+    });
+    rig.run_for(500);
     let log = rig.log();
     assert!(log.iter().any(|l| l.starts_with("encrypted:")), "{log:#?}");
     assert!(log.iter().any(|l| l.starts_with("message:")), "{log:#?}");
@@ -337,7 +350,9 @@ fn encrypted_plays(scheme: Scheme, pssh: bool, first: &[u8]) {
     );
     // Com a licença, toca.
     rig.eval("license()");
-    rig.run_for(1500);
+    rig.run_until("os quadros decifrados", |r| {
+        r.seen.frames.len() >= 5 && r.seen.waiting.last() == Some(&false)
+    });
     let log = rig.log();
     assert!(log.contains(&"status:usable".to_string()), "{log:#?}");
     assert_eq!(rig.seen.waiting.last(), Some(&false));

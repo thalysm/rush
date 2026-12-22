@@ -13,8 +13,11 @@ publish.workspace = true
 # memória compartilhada; o crate `windows` dá as projeções WinRT das
 # notificações (toasts) e dos controles de mídia do sistema (SMTC).
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+# Impressão: impressoras do spooler e documento GDI (`print.rs`).
+windows-sys = { workspace = true, features = ["Win32_Graphics_Printing", "Win32_Storage_Xps"] }
 windows.workspace = true
+# Exigido pelo `#[implement]` (alvo de arrastar e soltar, `win/drop.rs`).
+windows-core.workspace = true
 
 # Só para o exemplo `sampler` (perfilador por amostragem das ferramentas de
 # desempenho): tabelas de processos/threads e ciclos por thread.

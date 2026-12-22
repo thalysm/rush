@@ -11,7 +11,7 @@ use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 7;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -20,6 +20,8 @@ pub const MAX_MESSAGE: usize = 64 << 20;
 /// Teto de um corpo de resposta ou de documento (sobra folga para o resto).
 pub const MAX_BODY: usize = MAX_MESSAGE - (1 << 20);
 /// Teto de uma URL (o mesmo do Chrome).
+/// Texto de uma queda do renderer.
+pub const MAX_PANIC: usize = 32 << 10;
 pub const MAX_URL: usize = 2 << 20;
 /// Teto de textos curtos (título, mensagem de erro, cookie, relatório).
 pub const MAX_TEXT: usize = 64 << 10;
@@ -137,6 +139,12 @@ pub enum InputEvent {
     TextInput(String),
     Paste(String),
     ScrollTo(f32),
+    /// Texto do IME: o provisório (troca o anterior) ou, com `commit`, o
+    /// definitivo.
+    Compose {
+        text: String,
+        commit: bool,
+    },
 }
 
 /// Viewport da página: tamanho em px CSS e escala (px físicos por px CSS).
@@ -277,6 +285,10 @@ pub enum Disposition {
     /// `window.open` sem gesto recente da pessoa: o navegador bloqueia
     /// (com aviso) a não ser que o site tenha permissão de pop-ups.
     Popup,
+    /// Shift+clique: uma janela nova.
+    NewWindow,
+    /// Ctrl+Shift+clique: aba nova na frente, sem ligação com esta.
+    Foreground,
 }
 
 /// Diagnóstico do motor para o rodapé.
@@ -314,11 +326,22 @@ pub const MAX_DEVTOOLS: usize = 16 << 20;
 /// Navegador → renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToRenderer {
+    /// Uma janela aberta por `window.open` desta página fechou.
+    WindowClosed(u32),
     /// Primeira mensagem, resposta ao `Hello`.
     Init {
         js: bool,
         reduced_motion: bool,
     },
+    /// Impressão da página: `options` são as escolhas da pré-visualização
+    /// (JSON). A primeira do documento dispara `beforeprint`.
+    Print {
+        id: u32,
+        options: String,
+        job: PrintJob,
+    },
+    /// Pré-visualização fechada: `afterprint` e o fim da paginação guardada.
+    PrintEnd,
     Commit(Commit),
     /// Tamanho do viewport e superfície nova (`None`: soltar a memória).
     Resize {
@@ -593,6 +616,15 @@ fn media_time(d: &mut Dec, allow_inf: bool) -> Result<f64> {
 }
 
 /// Evento de WebSocket no IPC (espelho de `rush_engine::SocketEvent`).
+/// O que uma página pode fazer com uma janela (`w.close()`…).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowOp {
+    Close,
+    Focus,
+    /// `w.location = url`.
+    Navigate(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WsEventMsg {
     Open {
@@ -609,12 +641,48 @@ pub enum WsEventMsg {
     },
 }
 
+/// Teto das escolhas de impressão (JSON) e do intervalo de páginas.
+pub const MAX_PRINT_OPTIONS: usize = 4 << 10;
+/// Teto de pixels de uma página rasterizada para a impressora.
+pub const MAX_PRINT_PX: u64 = 14_000_000;
+
+/// O que o navegador pede da impressão de uma página.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PrintJob {
+    /// Só paginar (quantas páginas e de que tamanho).
+    Layout,
+    /// Miniatura (ou pré-visualização) de uma página com `width` px.
+    Thumb { page: u32, width: u32 },
+    /// O PDF das páginas do intervalo (`"1-3, 5"`; vazio = todas).
+    Pdf { pages: String },
+    /// Uma página rasterizada a `dpi` pontos por polegada (impressora).
+    Raster { page: u32, dpi: u32 },
+}
+
+/// Resultado de um [`PrintJob`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrintOut {
+    pub pages: u32,
+    /// Papel efetivo em mm (o `@page` pode trocar o escolhido).
+    pub page_mm: (f32, f32),
+    /// Dimensões de `data` para miniaturas e rasters (pixels BGRA).
+    pub width: u32,
+    pub height: u32,
+    /// PDF, pixels `0xAARRGGBB` em little-endian ou nada (`Layout`).
+    pub data: Vec<u8>,
+}
+
 /// Renderer → navegador.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToBrowser {
     Hello {
         version: u32,
         pid: u32,
+    },
+    /// Resposta a [`ToRenderer::Print`].
+    Printed {
+        id: u32,
+        result: std::result::Result<PrintOut, String>,
     },
     Fetch {
         id: u32,
@@ -649,6 +717,30 @@ pub enum ToBrowser {
     Open {
         url: String,
         disposition: Disposition,
+    },
+    /// Onde está o campo em que a pessoa compõe (px CSS da página), para o
+    /// IME pôr a lista de candidatos.
+    ComposeArea {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    /// O renderer está caindo: mensagem e pilha, para o registro local.
+    Panic(String),
+    /// `window.open`: a página chama a aba ou janela nova de `id`.
+    OpenWindow {
+        id: u32,
+        url: String,
+        /// O terceiro argumento, como veio (`"width=500,height=600"`).
+        features: String,
+        /// Houve um clique ou tecla há pouco.
+        gesture: bool,
+    },
+    /// A página mexe numa janela que abriu (`id`) ou nela mesma (0).
+    WindowOp {
+        id: u32,
+        op: WindowOp,
     },
     Reload,
     Pong(u64),
@@ -1011,6 +1103,11 @@ impl ToRenderer {
                         e.u8(11);
                         e.f32(*y);
                     }
+                    InputEvent::Compose { text, commit } => {
+                        e.u8(12);
+                        e.str(text);
+                        e.bool(*commit);
+                    }
                 }
                 e.finish()
             }
@@ -1203,6 +1300,11 @@ impl ToRenderer {
                 e.str(m);
                 e.finish()
             }
+            ToRenderer::WindowClosed(id) => {
+                let mut e = Enc::new(96);
+                e.u32(*id);
+                e.finish()
+            }
             ToRenderer::Prefs(p) => {
                 let mut e = Enc::new(65);
                 e.bool(p.js);
@@ -1252,6 +1354,30 @@ impl ToRenderer {
                 e.bytes(script);
                 e.finish()
             }
+            ToRenderer::Print { id, options, job } => {
+                let mut e = Enc::new(40);
+                e.u32(*id);
+                e.str(options);
+                match job {
+                    PrintJob::Layout => e.u8(0),
+                    PrintJob::Thumb { page, width } => {
+                        e.u8(1);
+                        e.u32(*page);
+                        e.u32(*width);
+                    }
+                    PrintJob::Pdf { pages } => {
+                        e.u8(2);
+                        e.str(pages);
+                    }
+                    PrintJob::Raster { page, dpi } => {
+                        e.u8(3);
+                        e.u32(*page);
+                        e.u32(*dpi);
+                    }
+                }
+                e.finish()
+            }
+            ToRenderer::PrintEnd => Enc::new(41).finish(),
         }
     }
 
@@ -1357,6 +1483,10 @@ impl ToRenderer {
                     9 => InputEvent::TextInput(d.str(MAX_TEXT)?),
                     10 => InputEvent::Paste(d.str(MAX_TEXT)?),
                     11 => InputEvent::ScrollTo(d.f32_in(0.0, 1.0e9)?),
+                    12 => InputEvent::Compose {
+                        text: d.str(MAX_TEXT)?,
+                        commit: d.bool()?,
+                    },
                     _ => return Err(DecodeError("entrada desconhecida")),
                 };
                 ToRenderer::Input { seq, event }
@@ -1501,6 +1631,7 @@ impl ToRenderer {
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
             26 => ToRenderer::Cdm(crate::eme::get_reply(&mut d)?),
             64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
+            96 => ToRenderer::WindowClosed(d.u32()?),
             80 => ToRenderer::Devtools(d.str(MAX_DEVTOOLS)?),
             65 => {
                 let js = d.bool()?;
@@ -1547,6 +1678,27 @@ impl ToRenderer {
                 url: d.str(MAX_URL)?,
                 script: d.bytes(MAX_BODY)?.to_vec(),
             },
+            40 => {
+                let id = d.u32()?;
+                let options = d.str(MAX_PRINT_OPTIONS)?;
+                let job = match d.u8()? {
+                    0 => PrintJob::Layout,
+                    1 => PrintJob::Thumb {
+                        page: d.u32()?,
+                        width: d.u32()?.clamp(16, 4096),
+                    },
+                    2 => PrintJob::Pdf {
+                        pages: d.str(MAX_PRINT_OPTIONS)?,
+                    },
+                    3 => PrintJob::Raster {
+                        page: d.u32()?,
+                        dpi: d.u32()?.clamp(36, 1200),
+                    },
+                    _ => return Err(DecodeError("pedido de impressão desconhecido")),
+                };
+                ToRenderer::Print { id, options, job }
+            }
+            41 => ToRenderer::PrintEnd,
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1666,6 +1818,44 @@ impl ToBrowser {
                 let mut e = Enc::new(12);
                 e.str(url);
                 e.u8(*disposition as u8);
+                e.finish()
+            }
+            ToBrowser::Panic(text) => {
+                let mut e = Enc::new(99);
+                e.str(text);
+                e.finish()
+            }
+            ToBrowser::ComposeArea { x, y, w, h } => {
+                let mut e = Enc::new(98);
+                for v in [x, y, w, h] {
+                    e.f32(*v);
+                }
+                e.finish()
+            }
+            ToBrowser::OpenWindow {
+                id,
+                url,
+                features,
+                gesture,
+            } => {
+                let mut e = Enc::new(96);
+                e.u32(*id);
+                e.str(url);
+                e.str(features);
+                e.bool(*gesture);
+                e.finish()
+            }
+            ToBrowser::WindowOp { id, op } => {
+                let mut e = Enc::new(97);
+                e.u32(*id);
+                match op {
+                    WindowOp::Close => e.u8(0),
+                    WindowOp::Focus => e.u8(1),
+                    WindowOp::Navigate(u) => {
+                        e.u8(2);
+                        e.str(u);
+                    }
+                }
                 e.finish()
             }
             ToBrowser::Reload => Enc::new(13).finish(),
@@ -1940,6 +2130,26 @@ impl ToBrowser {
                 e.str(m);
                 e.finish()
             }
+            ToBrowser::Printed { id, result } => {
+                let mut e = Enc::new(40);
+                e.u32(*id);
+                match result {
+                    Ok(o) => {
+                        e.bool(true);
+                        e.u32(o.pages);
+                        e.f32(o.page_mm.0);
+                        e.f32(o.page_mm.1);
+                        e.u32(o.width);
+                        e.u32(o.height);
+                        e.bytes(&o.data);
+                    }
+                    Err(m) => {
+                        e.bool(false);
+                        e.str(m);
+                    }
+                }
+                e.finish()
+            }
             ToBrowser::Devtools(m) => {
                 let mut e = Enc::new(80);
                 e.str(m);
@@ -2100,7 +2310,31 @@ impl ToBrowser {
                     1 => Disposition::Background,
                     2 => Disposition::NewTab,
                     3 => Disposition::Popup,
+                    4 => Disposition::NewWindow,
+                    5 => Disposition::Foreground,
                     _ => return Err(DecodeError("destino inválido")),
+                },
+            },
+            99 => ToBrowser::Panic(d.str(MAX_PANIC)?),
+            98 => ToBrowser::ComposeArea {
+                x: d.f32_in(-1.0e6, 1.0e6)?,
+                y: d.f32_in(-1.0e6, 1.0e6)?,
+                w: d.f32_in(0.0, 1.0e6)?,
+                h: d.f32_in(0.0, 1.0e6)?,
+            },
+            96 => ToBrowser::OpenWindow {
+                id: d.u32()?,
+                url: d.str(MAX_URL)?,
+                features: d.str(4096)?,
+                gesture: d.bool()?,
+            },
+            97 => ToBrowser::WindowOp {
+                id: d.u32()?,
+                op: match d.u8()? {
+                    0 => WindowOp::Close,
+                    1 => WindowOp::Focus,
+                    2 => WindowOp::Navigate(d.str(MAX_URL)?),
+                    _ => return Err(DecodeError("operação de janela inválida")),
                 },
             },
             13 => ToBrowser::Reload,
@@ -2351,6 +2585,31 @@ impl ToBrowser {
             33 => ToBrowser::Fullscreen(d.bool()?),
             34 => ToBrowser::Cdm(crate::eme::get_request(&mut d)?),
             64 => ToBrowser::Privileged(d.str(MAX_PRIVILEGED)?),
+            40 => {
+                let id = d.u32()?;
+                let result = if d.bool()? {
+                    let pages = d.u32()?;
+                    let page_mm = (d.f32_in(1.0, 5000.0)?, d.f32_in(1.0, 5000.0)?);
+                    let width = d.u32()?;
+                    let height = d.u32()?;
+                    let data = d.bytes(MAX_BODY)?.to_vec();
+                    // Pixels: as dimensões têm de bater com os bytes.
+                    let px = width as u64 * height as u64;
+                    if px > MAX_PRINT_PX || (px > 0 && px * 4 != data.len() as u64) {
+                        return Err(DecodeError("página impressa com tamanho inválido"));
+                    }
+                    Ok(PrintOut {
+                        pages,
+                        page_mm,
+                        width,
+                        height,
+                        data,
+                    })
+                } else {
+                    Err(d.str(MAX_TEXT)?)
+                };
+                ToBrowser::Printed { id, result }
+            }
             80 => ToBrowser::Devtools(d.str(MAX_DEVTOOLS)?),
             35 => {
                 let id = d.u32()?;

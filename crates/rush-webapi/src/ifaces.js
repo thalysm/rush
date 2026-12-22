@@ -40,7 +40,7 @@
   // ------------------------------------------- arquivos e transferência
   var FileList = itemsIface('FileList');
   function fileList(items) {
-    return listOf(FileList, items.map(function (f) { return new G.File([f[2]], f[0], { type: f[1], lastModified: f[3] }); }));
+    return listOf(FileList, items.map(function (f) { return new G.File([bytes(f[2])], f[0], { type: f[1], lastModified: f[3] }); }));
   }
   getter(G.HTMLInputElement.prototype, 'files', function () {
     var seq = N.inputFilesSeq(this);

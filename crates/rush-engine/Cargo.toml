@@ -17,3 +17,5 @@ rush-style.workspace = true
 rush-layout.workspace = true
 rush-svg.workspace = true
 rush-font.workspace = true
+rush-paint.workspace = true
+rush-pdf.workspace = true

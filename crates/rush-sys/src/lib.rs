@@ -32,7 +32,69 @@ mod other;
 #[cfg(not(windows))]
 use other as imp;
 
+/// Identidade do Rush no Windows (AppUserModelID): agrupa as janelas na barra
+/// de tarefas e dá nome às notificações.
+pub const APP_ID: &str = "Rush.Browser";
+
+/// Um atalho: arquivo `.lnk` ou tarefa da barra de tarefas.
+#[derive(Clone, Debug)]
+pub struct Shortcut {
+    pub name: String,
+    pub exe: std::path::PathBuf,
+    pub args: String,
+    /// Texto ao passar o mouse.
+    pub tip: String,
+    /// Índice do ícone dentro do executável.
+    pub icon: i32,
+}
+
+/// Grava o `.lnk` em `file`.
+pub fn create_shortcut(file: &Path, s: &Shortcut) -> Result<(), String> {
+    imp::create_shortcut(file, s)
+}
+
+/// Tarefas do menu do ícone na barra de tarefas (botão direito), para as
+/// janelas com esse AppUserModelID.
+pub fn set_jump_list(app_id: &str, tasks: &[Shortcut]) -> Result<(), String> {
+    imp::set_jump_list(app_id, tasks)
+}
+
+pub fn clear_jump_list(app_id: &str) -> Result<(), String> {
+    imp::clear_jump_list(app_id)
+}
+
+/// Algo de outro programa arrastado sobre uma janela (px físicos da tela).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropEvent {
+    Over(i32, i32),
+    /// Saiu da janela ou desistiu.
+    Leave,
+    Drop(i32, i32, Dropped),
+}
+
+/// O que foi solto.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    Url(String),
+    Files(Vec<std::path::PathBuf>),
+    Text(String),
+}
+
+/// Enquanto existe, a janela aceita links, arquivos e textos arrastados.
+pub struct DropTarget(#[allow(dead_code)] imp::DropTarget);
+
+impl DropTarget {
+    /// `f` roda na thread da janela, dentro do arrasto do sistema: só deve
+    /// passar o evento adiante.
+    pub fn new(hwnd: isize, f: impl Fn(DropEvent) + 'static) -> Result<DropTarget, String> {
+        imp::DropTarget::new(hwnd, Box::new(f)).map(DropTarget)
+    }
+}
+
 mod desktop;
+pub mod instance;
+pub mod register;
+pub mod print;
 pub mod shell;
 pub use desktop::{pick_folder_dialog, save_file_dialog, system_prefers_light};
 pub use shell::{
@@ -124,6 +186,28 @@ pub struct Memory {
 pub struct ChildIo {
     pub to_child: Box<dyn Write + Send>,
     pub from_child: Box<dyn Read + Send>,
+}
+
+/// Moldura própria de uma janela sem barra de título (ver [`set_frame`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameState {
+    /// Largura da borda que redimensiona (px físicos; 0: nenhuma, como em
+    /// tela cheia).
+    pub edge: i32,
+    /// Botão maximizar visível: x, y, largura e altura (px físicos do
+    /// cliente). O Windows 11 mostra ali o menu de layouts.
+    pub max_button: Option<[i32; 4]>,
+}
+
+/// Instala ou atualiza a moldura própria na janela `hwnd` (na thread dela).
+/// Devolve `false` se não deu (ou fora do Windows).
+pub fn set_frame(hwnd: isize, state: FrameState) -> bool {
+    imp::set_frame(hwnd, state)
+}
+
+/// Devolve a janela à moldura do sistema.
+pub fn clear_frame(hwnd: isize) {
+    imp::clear_frame(hwnd)
 }
 
 /// Processo de página.
@@ -358,6 +442,39 @@ pub fn keep_display_on(on: bool) -> bool {
 /// tarefas coerente desde o início. Idempotente.
 pub fn register_app_identity() -> Result<(), String> {
     imp::register_app_identity()
+}
+
+/// Só a parte do processo de [`register_app_identity`]: agrupa as janelas na
+/// barra de tarefas sem gravar nada no registro.
+pub fn set_process_app_id() {
+    imp::set_process_app_id()
+}
+
+/// Chama `f` se o Windows desligar ou sair da conta com a janela aberta (o
+/// processo é encerrado sem terminar o laço de eventos).
+pub fn on_session_end(hwnd: isize, f: fn()) -> bool {
+    imp::on_session_end(hwnd, f)
+}
+
+/// Depuração: põe na fila da janela a tecla `vk` (apertar e soltar), sem
+/// mexer no teclado de quem usa a máquina.
+pub fn post_key(hwnd: isize, vk: u16) {
+    imp::post_key(hwnd, vk)
+}
+
+/// O processo `pid` (do mesmo usuário) está vivo?
+pub fn process_alive(pid: u32) -> bool {
+    imp::process_alive(pid)
+}
+
+/// Janela de topo (HWND) no ponto da tela (px físicos), se houver.
+pub fn window_from_point(x: i32, y: i32) -> Option<isize> {
+    imp::window_from_point(x, y)
+}
+
+/// Aviso do sistema, com um botão OK (espera a pessoa fechar).
+pub fn message_box(title: &str, text: &str) {
+    imp::message_box(title, text)
 }
 
 /// Notificação nativa (toast do Windows).

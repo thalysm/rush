@@ -13,14 +13,20 @@ o sistema operacional entra por adaptadores que implementam portas definidas no 
 |---|---|---|---|---|
 | `ResourceLoader` | `rush-net` | nenhuma para HTTP: HTTP/1.1, HTTP/2 (HPACK, controle de fluxo), WebSocket e o grupo de conexões são próprios sobre `std::net` (ADR 0012). `brotli-decompressor` 5.0 para `br` | MIT/Apache-2.0 (+BSD-3 no brotli) | o `ureq` saiu: não falava HTTP/2, não tinha prazo de travamento nem nova tentativa (a causa do pedido pendurado do atlastreino) e tentava os endereços em ordem. O decodificador de brotli é Rust puro, só a descompressão |
 | (gzip, deflate) | `rush-net` | `flate2` 1.1 (backend `miniz_oxide`) | MIT/Apache-2.0 | `Content-Encoding: gzip`/`deflate` e o `permessage-deflate` do WebSocket. Rust puro |
+| (compressão do PDF) | `rush-pdf` | `flate2` 1.1 (o mesmo da rede) | MIT/Apache-2.0 | só o `FlateDecode` dos fluxos do PDF. O escritor de PDF (objetos, xref, fontes CID em subconjunto com `ToUnicode`, sombreamentos, imagens, anotações, sumário) e o verificador estrutural dos testes são próprios |
 | (TLS) | `rush-net` | `native-tls` 0.2 (recurso `alpn`) | MIT/Apache-2.0 | TLS e certificados do próprio SO (SChannel no Windows), agora direto, com ALPN para negociar `h2`. Não compila C no Windows/macOS e não embute uma segunda pilha TLS. O proxy do sistema é lido do registro por FFI mínima a `advapi32` (sem crate); o SHA-1 do aceite do WebSocket é próprio |
 | (URL) | `rush-net` | `url` 2.5 | MIT/Apache-2.0 | implementação do padrão WHATWG URL |
 | `TextMeasurer`, `GlyphSource` | `rush-text` | `fontdue` 0.9 | MIT/Apache-2.0/Zlib | rasterizador TrueType em Rust puro, sem C |
 | `ImageDecoder` | `rush-image` | `image` 0.25 (png, jpeg, gif, webp) | MIT/Apache-2.0 | decodificadores em Rust puro, sem C (ver ADR 0007) |
 | janela/eventos | `apps/rush` | `winit` 0.30 | Apache-2.0 | janelas e entrada multiplataforma |
 | apresentação | `apps/rush` | `softbuffer` 0.4 | MIT/Apache-2.0 | entrega um buffer de pixels à janela, sem GPU |
-| processos e sandbox (ADR 0005) | `rush-sys` | `windows-sys` 0.61 (só no Windows) | MIT/Apache-2.0 | declarações cruas da API Win32 (token restrito, Job Object, atributos de criação de processo, canos, memória compartilhada), geradas pela Microsoft, sem código próprio além das declarações. A mesma versão já vinha na árvore (`softbuffer`, `native-tls`): não aumenta o binário nem a compilação. O protocolo do IPC (`rush-ipc`) é próprio e sem dependências |
+| processos e sandbox (ADR 0005) | `rush-sys` | `windows-sys` 0.61 (só no Windows) | MIT/Apache-2.0 | declarações cruas da API Win32 (token restrito, Job Object, atributos de criação de processo, canos, memória compartilhada; para a impressão, `EnumPrinters`, `DocumentProperties` e o documento GDI `StartDoc`/`StartPage`/`StretchDIBits`), geradas pela Microsoft, sem código próprio além das declarações. A mesma versão já vinha na árvore (`softbuffer`, `native-tls`): não aumenta o binário nem a compilação. O protocolo do IPC (`rush-ipc`) é próprio e sem dependências |
 | mídia do sistema e vídeo protegido | `rush-codec`, `rush-mfplayer` | `windows` 0.62 e `windows-core` 0.62 (só no Windows) | MIT/Apache-2.0 | Media Foundation (decodificadores do SO; no `rush-mfplayer`, o Media Engine com MSE nativo e o CDM PlayReady do sistema), Direct3D 11 e DirectComposition para pôr na janela o vídeo protegido, que só o compositor do SO lê. São as projeções COM geradas pela Microsoft; o `windows-core` é exigido pelo `#[implement]` (objetos de retorno, como os avisos do Media Engine). O DRM é do sistema: o Rush só repassa licenças e segmentos e nunca lê os quadros protegidos |
+
+O instalador (`rush-setup`) usa o mesmo `flate2` da rede para o pacote dentro do
+executável, e o `rush-sys` usa o mesmo `windows`/`windows-core` acima para as interfaces COM
+do Windows que a interface precisa implementar ou chamar (arrastar e soltar, lista de
+atalhos, atalhos do menu Iniciar). Nenhum dos dois acrescenta versão nova à árvore.
 
 ## Regras
 

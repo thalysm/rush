@@ -57,6 +57,11 @@ str_enum!(
     Density { Compact = "compact", Normal = "normal", Spacious = "spacious" }
 );
 str_enum!(
+    /// Barra superior: escondida até o mouse encostar no topo, ou a barra de
+    /// título do sistema.
+    TopBar { Auto = "auto", System = "system" }
+);
+str_enum!(
     SidebarSide { Left = "left", Right = "right" }
 );
 str_enum!(
@@ -119,6 +124,7 @@ pub struct Appearance {
     pub card_radius: u32,
     pub density: Density,
     pub sidebar_side: SidebarSide,
+    pub top_bar: TopBar,
     pub sidebar_width: u32,
     pub start_compact: bool,
     /// Tamanho da fonte da interface (px; 13 é o normal).
@@ -229,6 +235,7 @@ impl Default for Settings {
                 wallpaper_dim: 35,
                 card_radius: 10,
                 density: Density::Normal,
+                top_bar: TopBar::Auto,
                 sidebar_side: SidebarSide::Left,
                 sidebar_width: 244,
                 start_compact: false,
@@ -449,6 +456,7 @@ impl Settings {
                 wallpaper_dim: rd_u32(j, "appearance", "wallpaper_dim", a.wallpaper_dim, 0, 90),
                 card_radius: rd_u32(j, "appearance", "card_radius", a.card_radius, 0, 24),
                 density: rd_enum(j, "appearance", "density", a.density, Density::parse),
+                top_bar: rd_enum(j, "appearance", "top_bar", a.top_bar, TopBar::parse),
                 sidebar_side: rd_enum(
                     j,
                     "appearance",
@@ -561,6 +569,7 @@ impl Settings {
         ap.set("wallpaper_dim", Json::Num(a.wallpaper_dim as f64));
         ap.set("card_radius", Json::Num(a.card_radius as f64));
         ap.set("density", Json::str(a.density.as_str()));
+        ap.set("top_bar", Json::str(a.top_bar.as_str()));
         ap.set("sidebar_side", Json::str(a.sidebar_side.as_str()));
         ap.set("sidebar_width", Json::Num(a.sidebar_width as f64));
         ap.set("start_compact", Json::Bool(a.start_compact));
@@ -718,6 +727,18 @@ impl Settings {
         rush_core::search_url_with(tpl, query)
     }
 
+    /// Nome do buscador, para a interface.
+    pub fn search_name(&self) -> String {
+        if self.search.engine == "custom" && search_template_ok(&self.search.custom_url) {
+            return rush_core::display_host(&self.search.custom_url).to_string();
+        }
+        SEARCH_ENGINES
+            .iter()
+            .find(|(k, ..)| *k == self.search.engine)
+            .map_or(SEARCH_ENGINES[0].1, |e| e.1)
+            .to_string()
+    }
+
     /// `Accept-Language` com pesos decrescentes (`pt-BR,pt;q=0.9,...`).
     pub fn accept_language(&self) -> String {
         let mut out = String::new();
@@ -871,6 +892,30 @@ impl Store {
             )),
         };
         store.spawn_writer();
+        store
+    }
+
+    /// Cópia só de leitura de `path` para uma sessão privada: mudanças
+    /// valem até o fim dela e nada é gravado.
+    pub fn open_private(path: Option<PathBuf>) -> Store {
+        let mut s = path
+            .filter(|p| p.is_file())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| Json::parse(t.trim_start_matches('\u{feff}')).ok())
+            .filter(|j| matches!(j, Json::Obj(_)))
+            .map(|j| Settings::from_json(&migrate(j)))
+            .unwrap_or_default();
+        // Visual próprio: sempre escuro e violeta, para não haver dúvida de
+        // em qual janela se está.
+        let a = &mut s.appearance;
+        a.theme = ThemeMode::Dark;
+        a.background = BackgroundKind::Duo;
+        a.background_from = "#3a1a63".into();
+        a.background_to = "#160b29".into();
+        a.accent = "#c9a2ff".into();
+        s.startup.new_tab_page = "about:home".into();
+        let store = Store::open(None);
+        store.replace(s);
         store
     }
 
@@ -1034,6 +1079,9 @@ impl Drop for Store {
 pub fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
     STORE.get_or_init(|| {
+        if crate::profile::is_private() {
+            return Store::open_private(crate::profile::real_dir().map(|d| d.join("settings.json")));
+        }
         Store::open(crate::internal::profile_dir().map(|d| d.join("settings.json")))
     })
 }

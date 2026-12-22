@@ -965,6 +965,47 @@ pub trait GlyphSource {
     }
 }
 
+/// Um glifo de um trecho de texto já moldado, com a face e o id reais (para
+/// quem desenha texto como texto, como o escritor de PDF).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunGlyph {
+    /// Face no registro do adaptador (ver [`GlyphRuns::face_program`]).
+    pub face: u32,
+    pub gid: u16,
+    /// Posição da caneta desde a origem do texto, em px CSS (com
+    /// `letter-spacing`).
+    pub x: f32,
+    /// Deslocamento vertical (`GPOS`), positivo para baixo, em px CSS.
+    pub y: f32,
+    /// Tamanho da fonte em px CSS (com `size-adjust`).
+    pub size: f32,
+    /// bit 0: negrito sintético; bit 1: itálico sintético.
+    pub synth: u8,
+    /// Glifo colorido (camadas `COLR`): não dá para desenhar só o contorno.
+    pub color: bool,
+    /// Caracteres do texto que o glifo representa (índices de `char`,
+    /// `[início, fim)`; ligaduras cobrem mais de um, marcas podem não cobrir
+    /// nenhum).
+    pub chars: (u32, u32),
+}
+
+/// Programa de uma face: os bytes sfnt (TrueType ou OpenType/CFF) de uma
+/// fonte avulsa, como foram lidos para desenhar (instância já gerada, se a
+/// fonte é variável).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceProgram {
+    pub sfnt: Vec<u8>,
+}
+
+/// Porta usada por quem precisa dos glifos reais de um texto e das fontes
+/// que os desenham (o escritor de PDF incorpora as fontes como subconjunto).
+pub trait GlyphRuns {
+    /// Glifos de `text` (com os espaços) na mesma moldagem do desenho.
+    fn glyph_run(&self, text: &str, font: &FontSpec) -> Vec<RunGlyph>;
+    /// Bytes da face `face`, se ainda estiver carregada.
+    fn face_program(&self, face: u32) -> Option<FaceProgram>;
+}
+
 /// Imagem decodificada: pixels 0xAARRGGBB com alfa pré-multiplicado.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Image {

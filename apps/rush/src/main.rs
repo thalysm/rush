@@ -4,6 +4,8 @@
 mod app;
 mod bookmarks;
 mod convert;
+mod crashes;
+mod default_browser;
 mod downloads;
 #[cfg(test)]
 mod eme_e2e;
@@ -19,21 +21,25 @@ mod internal_pages;
 mod isolated;
 mod js;
 mod json;
+mod launch;
 mod media;
 mod mse_player;
 mod netlog;
 mod notify;
 #[cfg(windows)]
 mod overlay;
+mod omnibox;
 mod perf;
 mod permissions;
-#[cfg(windows)]
-mod playready;
-mod policy;
-mod privileged;
+mod profile;
 mod platform;
 mod platform_ipc;
 mod platform_ui;
+#[cfg(windows)]
+mod playready;
+mod policy;
+mod printing;
+mod privileged;
 #[cfg(windows)]
 mod protected_media;
 mod raster;
@@ -42,60 +48,23 @@ mod session;
 mod settings;
 mod shortcuts;
 mod storage;
+mod sw;
 mod tab_audio;
 mod theme;
-mod sw;
 mod ui;
 mod video;
+mod view_source;
 mod vstats;
 mod webfonts;
 mod workspaces;
 
 use winit::event_loop::{ControlFlow, EventLoop};
 
-/// Em release não há console: panics vão para `rush-crash.log` na pasta
-/// temporária, para não fechar a janela sem deixar rastro.
-fn install_crash_log() {
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let path = std::env::temp_dir().join("rush-crash.log");
-        let thread = std::thread::current();
-        let msg = format!(
-            "[{}] thread '{}': {info}
-{}
-
-",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            thread.name().unwrap_or("?"),
-            std::backtrace::Backtrace::force_capture()
-        );
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            use std::io::Write;
-            let _ = f.write_all(msg.as_bytes());
-        }
-        default(info);
-    }));
-}
-
-/// Erro que impede o navegador de abrir: vai para o stderr e para o log,
-/// já que em release não há console.
+/// Erro que impede o navegador de abrir: vai para o stderr e para o registro
+/// de falhas, já que em release não há console.
 pub fn fatal(msg: &str) {
     eprintln!("{msg}");
-    let path = std::env::temp_dir().join("rush-crash.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "{msg}");
-    }
+    crashes::record("erro", &format!("{msg}\n"));
 }
 
 /// Roda um comando sem janela: relatório no stdout, erro no stderr.
@@ -119,14 +88,16 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("--renderer") {
         std::process::exit(renderer::run_process());
     }
-    install_crash_log();
+    crashes::install_panic_log();
+    // Um link clicado em outro programa: só um endereço, nenhuma opção.
+    let from_system = args.get(1).map(String::as_str) == Some("--open-url");
     // `prefers-reduced-motion: reduce` (desligado por padrão): sem rolagem
     // suave, e as páginas veem a preferência nas media queries.
     if std::env::var_os("RUSH_REDUCED_MOTION").is_some_and(|v| v != "0") {
         rush_engine::set_prefers_reduced_motion(true);
     }
     let cmd = args.get(1).cloned().unwrap_or_default();
-    let isolated = args.iter().any(|a| a == "--isolated");
+    let isolated = !from_system && args.iter().any(|a| a == "--isolated");
     // Comandos sem janela pelo caminho isolado (processo de página).
     match cmd.as_str() {
         "--shot" if isolated => run_cli("--shot", isolated::shot(&args[2..])),
@@ -136,12 +107,36 @@ fn main() {
         "--selftest-crash" => run_cli("--selftest-crash", isolated::selftest_crash(&args[2..])),
         _ => {}
     }
-    let single = isolated::take_flag(&mut args, "--single-process");
-    let start_url = args
-        .get(1)
-        .filter(|a| !a.starts_with("--"))
-        .map(|a| rush_core::resolve_input(a))
-        .unwrap_or_else(|| internal::HOME.to_string());
+    let single = !from_system && isolated::take_flag(&mut args, "--single-process");
+    let headless = [
+        "--shot",
+        "--bench-anim",
+        "--bench-scroll",
+        "--icon-sheet",
+        "--compare",
+    ]
+    .contains(&cmd.as_str());
+    let start = launch::Launch::from_args(&args[1..]);
+    // Vale até o fim do `main`: apaga os temporários da sessão privada.
+    let mut _private = None;
+    if !headless {
+        if start.private {
+            _private = Some(profile::set_private());
+        }
+        // Já aberto neste perfil: ele abre o que foi pedido.
+        match launch::claim_or_forward(&start) {
+            launch::Next::Run => {}
+            launch::Next::Done => return,
+            launch::Next::Stuck => {
+                rush_sys::message_box(
+                    profile::app_name(),
+                    "O Rush já está aberto, mas não responde.\n\nFeche-o pelo Gerenciador de \
+                     Tarefas e tente de novo.",
+                );
+                std::process::exit(1);
+            }
+        }
+    }
 
     let fonts = match rush_text::Fonts::system() {
         Ok(f) => f,
@@ -191,6 +186,9 @@ fn main() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("--pdf") {
+        run_cli("--pdf", headless::pdf(&args[2..], &fonts, &loader));
+    }
     if args.get(1).map(String::as_str) == Some("--icon-sheet") {
         run_cli("--icon-sheet", icon_sheet::run(&args[2..], &fonts));
     }
@@ -205,6 +203,7 @@ fn main() {
         return;
     }
 
+    default_browser::install_jump_list();
     let event_loop = match EventLoop::<app::UserEvent>::with_user_event().build() {
         Ok(el) => el,
         Err(e) => {
@@ -217,7 +216,7 @@ fn main() {
     // Sem eventos, sem trabalho: a aplicação dorme até algo acontecer.
     event_loop.set_control_flow(ControlFlow::Wait);
     let iso = host::Isolation::from_env(single);
-    let mut app = app::App::new(event_loop.create_proxy(), fonts, loader, start_url, iso);
+    let mut app = app::Browser::new(event_loop.create_proxy(), fonts, loader, start, iso);
     if let Err(e) = event_loop.run_app(&mut app) {
         fatal(&format!("rush: {e}"));
         std::process::exit(1);

@@ -12,6 +12,7 @@
   var waiting = [];
   var pending = {};
   var seq = 0;
+  var events = {};
   // Ferramentas de desenvolvedor (só no painel encaixado).
   var dtPending = {};
   var dtSubs = [];
@@ -51,6 +52,8 @@
       waiting = [];
       each(ready, function (f) { f(api); });
       each(subs.slice(), function (f) { f(state, theme, meta); });
+    } else if (m.type === 'event' && typeof m.name === 'string') {
+      each((events[m.name] || []).slice(), function (f) { f(m.data); });
     } else if (m.type === 'reply') {
       var d = dtPending[m.id];
       if (d) {
@@ -101,6 +104,10 @@
         if (i >= 0) subs.splice(i, 1);
       };
     },
+    // Avisos do navegador sem pedido (`print.progress` e afins).
+    on: function (name, cb) {
+      (events[name] || (events[name] = [])).push(cb);
+    },
     ready: function (cb) {
       if (state) cb(api);
       else waiting.push(cb);
@@ -110,6 +117,12 @@
     cancelRecording: function () { return post('cancelRecording'); },
     pickFolder: function () { return post('pickFolder'); },
     pickWallpaper: function () { return post('pickWallpaper'); },
+    // Navegador padrão: `value` é `{ supported, registered, here, exe,
+    // default, installed }`.
+    browserStatus: function () { return post('browserStatus'); },
+    // Registra o Rush e abre a tela do Windows onde a pessoa escolhe.
+    makeDefault: function () { return post('makeDefault'); },
+    unregisterBrowser: function () { return post('unregisterBrowser'); },
     // `['cookies', 'cache', 'history']`.
     clearNow: function (what) { return post('clearNow', { what: what }); },
     finishWelcome: function () { return post('finishWelcome'); },

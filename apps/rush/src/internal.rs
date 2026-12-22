@@ -6,18 +6,36 @@ use rush_net::NetLoader;
 
 pub const HOME: &str = "about:home";
 
+/// O logo completo e a versão para tamanhos pequenos (uma onda só, vãos
+/// maiores). Os dois saem de `tools/logo.py`.
 const LOGO_SVG: &str = include_str!("../../../rush-logo.svg");
+const LOGO_SMALL_SVG: &str = include_str!("../../../rush-logo-pequeno.svg");
+
+/// O desenho do logo certo para `px` pixels de lado.
+pub fn logo_source(px: u32) -> &'static str {
+    if px <= 32 {
+        LOGO_SMALL_SVG
+    } else {
+        LOGO_SVG
+    }
+}
+
+/// O logo como `<svg>` embutido numa página interna.
+pub fn logo_svg(px: u32) -> String {
+    logo_source(px).replacen(
+        r#"width="512" height="512""#,
+        &format!(r#"width="{px}" height="{px}""#),
+        1,
+    )
+}
 
 fn home_html() -> &'static str {
+    if crate::profile::is_private() {
+        static PRIVATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        return PRIVATE.get_or_init(|| PRIVATE_HTML.replacen("<!--LOGO-->", &logo_svg(56), 1));
+    }
     static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HTML.get_or_init(|| {
-        let svg = LOGO_SVG.replacen(
-            r#"width="512" height="512""#,
-            r#"width="48" height="48""#,
-            1,
-        );
-        HOME_HTML.replacen("<!--LOGO-->", &svg, 1)
-    })
+    HTML.get_or_init(|| HOME_HTML.replacen("<!--LOGO-->", &logo_svg(48), 1))
 }
 
 const HOME_HTML: &str = r#"<!doctype html>
@@ -56,27 +74,44 @@ kbd { font-family: monospace; font-size: 12px; background: #ebe7f5; color: #4a46
 </div>
 "#;
 
+/// Nova aba da janela privada: o que ela faz e o que não faz.
+const PRIVATE_HTML: &str = r##"<!doctype html>
+<title>Janela privada</title>
+<style>
+body { margin: 0; background: #1b0f31; color: #ece4fb; font-family: sans-serif; }
+.wrap { max-width: 640px; margin: 0 auto; padding: 84px 28px 40px; }
+.wrap > svg { width: 64px; height: 64px; }
+h1 { font-size: 32px; margin: 18px 0 8px; letter-spacing: -0.5px; }
+.sub { color: #b9a9d9; margin: 0 0 30px; font-size: 15px; line-height: 1.6; }
+.cols { display: flex; flex-wrap: wrap; gap: 14px; }
+.card { flex: 1 1 260px; background: #281845; border: 1px solid #3d2a63; border-radius: 14px; padding: 16px 20px; }
+.card b { font-size: 14px; }
+ul { margin: 10px 0 4px; padding-left: 18px; color: #cfc2e8; font-size: 14px; line-height: 1.8; }
+</style>
+<div class="wrap">
+  <!--LOGO-->
+  <h1>Janela privada</h1>
+  <p class="sub">O que você faz aqui fica só na memória e some ao fechar a última janela privada.</p>
+  <div class="cols">
+    <div class="card"><b>O Rush não guarda</b><ul><li>histórico e abas abertas</li><li>cookies, contas e dados de sites</li><li>cache, permissões e a lista de downloads</li></ul></div>
+    <div class="card"><b>Continua existindo</b><ul><li>arquivos baixados, no seu disco</li><li>o que os sites e sua conta neles registram</li><li>o que sua rede ou provedor consegue ver</li></ul></div>
+  </div>
+</div>
+"##;
+
 /// Página de erro de uma navegação (rede, DNS, certificado): ver
 /// `internal_pages::error_page`.
 pub fn error_page(url: &str, message: &str) -> String {
     crate::internal_pages::error_page(url, message)
 }
 
-/// Pasta do perfil (cookies, cache HTTP): `RUSH_PROFILE`, senão
-/// `%LOCALAPPDATA%\Rush` (Windows) ou `$XDG_DATA_HOME/rush` /
-/// `~/.local/share/rush`. `RUSH_PROFILE=` vazio: sem perfil (só memória).
+/// Pasta onde este processo grava (cookies, cache, histórico…): a do perfil
+/// ou `None` (só memória) numa sessão privada e com `RUSH_PROFILE=` vazio.
 pub fn profile_dir() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
-    if let Some(p) = std::env::var_os("RUSH_PROFILE") {
-        return (!p.is_empty()).then(|| PathBuf::from(p));
+    if crate::profile::is_private() {
+        return None;
     }
-    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
-        return Some(PathBuf::from(p).join("Rush"));
-    }
-    if let Some(p) = std::env::var_os("XDG_DATA_HOME") {
-        return Some(PathBuf::from(p).join("rush"));
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/rush"))
+    crate::profile::real_dir()
 }
 
 /// A rede do processo: uma só, para que páginas, JS e sub-recursos dividam
@@ -134,6 +169,10 @@ impl ResourceLoader for AppLoader {
     fn fetch(&self, url: &str) -> Result<Resource, String> {
         // Configurações, boas-vindas e aviso do modo só HTTPS; histórico,
         // favoritos e downloads (com os dados embutidos).
+        // A pré-visualização de impressão só existe no modal sobre a aba.
+        if url.split(['?', '#']).next() == Some("about:print") {
+            return Err("about:print abre pela impressão (Ctrl+P)".into());
+        }
         let page = crate::privileged::page_html(url).or_else(|| crate::internal_pages::page(url));
         if let Some(html) = page {
             return Ok(Resource {

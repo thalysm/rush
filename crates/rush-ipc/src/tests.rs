@@ -20,6 +20,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             reduced_motion: false,
         },
         ToRenderer::Privileged(r#"{"type":"settings","data":{}}"#.into()),
+        ToRenderer::WindowClosed(7),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
         ToRenderer::Prefs(RendererPrefs {
             js: false,
@@ -324,6 +325,32 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             url: "https://a.test/sw.js".into(),
             script: b"self.onfetch = null;".to_vec(),
         },
+        ToRenderer::Print {
+            id: 1,
+            options: r#"{"paper":"A4"}"#.into(),
+            job: PrintJob::Layout,
+        },
+        ToRenderer::Print {
+            id: 2,
+            options: "{}".into(),
+            job: PrintJob::Thumb {
+                page: 3,
+                width: 240,
+            },
+        },
+        ToRenderer::Print {
+            id: 3,
+            options: "{}".into(),
+            job: PrintJob::Pdf {
+                pages: "1-3".into(),
+            },
+        },
+        ToRenderer::Print {
+            id: 4,
+            options: "{}".into(),
+            job: PrintJob::Raster { page: 0, dpi: 300 },
+        },
+        ToRenderer::PrintEnd,
     ]
 }
 
@@ -574,6 +601,39 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             url: "https://popup.com/".into(),
             disposition: Disposition::Popup,
         },
+        ToBrowser::OpenWindow {
+            id: 3,
+            url: "https://login.com/".into(),
+            features: "width=500,height=600".into(),
+            gesture: true,
+        },
+        ToBrowser::Panic("panicked at x.rs:1".into()),
+        ToBrowser::ComposeArea {
+            x: 1.0,
+            y: -2.0,
+            w: 3.0,
+            h: 4.0,
+        },
+        ToBrowser::Open {
+            url: "https://e.com/".into(),
+            disposition: Disposition::NewWindow,
+        },
+        ToBrowser::Open {
+            url: "https://e.com/".into(),
+            disposition: Disposition::Foreground,
+        },
+        ToBrowser::WindowOp {
+            id: 0,
+            op: WindowOp::Close,
+        },
+        ToBrowser::WindowOp {
+            id: 3,
+            op: WindowOp::Focus,
+        },
+        ToBrowser::WindowOp {
+            id: 3,
+            op: WindowOp::Navigate("https://e.com/".into()),
+        },
         ToBrowser::Reload,
         ToBrowser::Pong(77),
         ToBrowser::Stats(PageStats {
@@ -666,6 +726,20 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             prompt: true,
             gesture: false,
         },
+        ToBrowser::Printed {
+            id: 3,
+            result: Ok(PrintOut {
+                pages: 12,
+                page_mm: (210.0, 297.0),
+                width: 2,
+                height: 1,
+                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            }),
+        },
+        ToBrowser::Printed {
+            id: 4,
+            result: Err("sem página".into()),
+        },
     ]
 }
 
@@ -690,13 +764,21 @@ fn tags_are_unique_per_variant() {
     for m in to_renderer_samples() {
         let tag = body(&m.encode())[0];
         let d = std::mem::discriminant(&m);
-        assert_eq!(*seen.entry(tag).or_insert(d), d, "ToRenderer: tag {tag} repetida ({m:?})");
+        assert_eq!(
+            *seen.entry(tag).or_insert(d),
+            d,
+            "ToRenderer: tag {tag} repetida ({m:?})"
+        );
     }
     let mut seen: HashMap<u8, std::mem::Discriminant<ToBrowser>> = HashMap::new();
     for m in to_browser_samples() {
         let tag = body(&m.encode())[0];
         let d = std::mem::discriminant(&m);
-        assert_eq!(*seen.entry(tag).or_insert(d), d, "ToBrowser: tag {tag} repetida ({m:?})");
+        assert_eq!(
+            *seen.entry(tag).or_insert(d),
+            d,
+            "ToBrowser: tag {tag} repetida ({m:?})"
+        );
     }
 }
 
@@ -1075,4 +1157,19 @@ fn prefs_reject_invalid_frame_rate_and_font_size() {
         ..RendererPrefs::default()
     });
     assert!(ToRenderer::decode(body(&bad.encode())).is_err());
+}
+
+#[test]
+fn printed_pixels_must_match_dimensions() {
+    let m = ToBrowser::Printed {
+        id: 1,
+        result: Ok(PrintOut {
+            pages: 1,
+            page_mm: (210.0, 297.0),
+            width: 3,
+            height: 1,
+            data: vec![0; 8],
+        }),
+    };
+    assert!(ToBrowser::decode(body(&m.encode())).is_err());
 }

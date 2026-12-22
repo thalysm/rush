@@ -159,6 +159,31 @@ fn folhas_de_estilo() {
 }
 
 #[test]
+fn folha_de_impressao_que_vira_de_tela() {
+    // `media=print` + `onload="this.media='all'"`; e a que continua só de
+    // impressão não vale na tela nem some das folhas.
+    let (mut p, mut w) = page(
+        "<style id=s media=print>.a { color: rgb(1, 2, 3) }</style><style media=print>.a { color: rgb(9, 9, 9) }</style><p id=p class=a></p>",
+    );
+    assert_ne!(eval(&mut w, &mut p, "getComputedStyle(p).color"), "rgb(1, 2, 3)");
+    assert_eq!(
+        eval(&mut w, &mut p, "s.media = 'all'; getComputedStyle(p).color"),
+        "rgb(1, 2, 3)"
+    );
+    assert_eq!(p.sheets.len(), 2);
+    assert!(p.sheets[1].rules[0].media.is_some());
+}
+
+#[test]
+fn bordas_do_elemento() {
+    check(
+        "<div id=d style='border: 3px solid; border-left-width: 5px'></div>",
+        "0",
+        &[("d.clientTop + ',' + d.clientLeft", "3,5")],
+    );
+}
+
+#[test]
 fn xml_e_serializacao() {
     check(
         "",

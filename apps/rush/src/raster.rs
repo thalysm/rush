@@ -178,6 +178,7 @@ impl PageRaster {
         r: Rect,
         glyphs: &dyn GlyphSource,
     ) -> u64 {
+        let t0 = std::time::Instant::now();
         let mut c = Canvas::new(&mut self.px, self.w, self.h);
         c.set_clip(r);
         // O fundo do cartão é opaco: um fundo translúcido da página fica
@@ -192,6 +193,36 @@ impl PageRaster {
             c.draw_list(&tree.items, 0.0, -(scroll as f32), scale, glyphs);
         }
         c.reset_clip();
+        // `RUSH_PAINT_TREE=1`: as camadas e os itens de uma pintura lenta
+        // (> 3 ms, depois dos primeiros 9 s: a página já parada), até duas
+        // vezes, para achar o que repinta a cada quadro.
+        static TREE: std::sync::OnceLock<(bool, std::time::Instant)> = std::sync::OnceLock::new();
+        let (on, start) = *TREE.get_or_init(|| {
+            (
+                std::env::var_os("RUSH_PAINT_TREE").is_some(),
+                std::time::Instant::now(),
+            )
+        });
+        if on
+            && r.w * r.h > 100.0 * 100.0
+            && start.elapsed().as_secs() >= 9
+            && t0.elapsed().as_millis() > 3
+        {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 2 {
+                let area = Rect::new(
+                    r.x / scale,
+                    (r.y + scroll as f32) / scale,
+                    r.w / scale,
+                    r.h / scale,
+                );
+                eprintln!(
+                    "[pintura] árvore em {r:?}:\n{}",
+                    rush_paint::describe_tree(&tree.items, area)
+                );
+            }
+        }
         (r.w * r.h) as u64
     }
 }

@@ -1605,11 +1605,13 @@ dependencies = [
  "rush-mfplayer",
  "rush-net",
  "rush-paint",
+ "rush-pdf",
  "rush-storage",
  "rush-style",
  "rush-svg",
  "rush-sys",
  "rush-text",
+ "rush-unicode",
  "rush-webapi",
  "softbuffer",
  "symphonia",
@@ -1666,6 +1668,8 @@ dependencies = [
  "rush-gfx",
  "rush-html",
  "rush-layout",
+ "rush-paint",
+ "rush-pdf",
  "rush-style",
  "rush-svg",
 ]
@@ -1752,6 +1756,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rush-pdf"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rush-font",
+ "rush-gfx",
+ "rush-paint",
+ "rush-text",
+]
+
+[[package]]
+name = "rush-setup"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rush-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rush-storage"
 version = "0.1.0"
 dependencies = [
@@ -1783,6 +1807,7 @@ name = "rush-sys"
 version = "0.1.0"
 dependencies = [
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

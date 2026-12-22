@@ -88,7 +88,9 @@ impl Session {
             let m = match ev {
                 HostEvent::Gone(reason) => return Err(reason),
                 HostEvent::Msg(m) => m,
-                HostEvent::VideoFrame { .. } | HostEvent::Audio(_) => continue,
+                HostEvent::VideoFrame { .. } | HostEvent::Audio(_) | HostEvent::Hung(_) => {
+                    continue
+                },
             };
             // Sem janela: serviços da janela respondem com erro honesto; as
             // permissões seguem a política padrão (sem pedido visual).

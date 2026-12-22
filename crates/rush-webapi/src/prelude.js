@@ -512,24 +512,28 @@
     stop: function () {},
     focus: function () {},
     blur: function () {},
-    close: function () {},
+    close: function () { N.windowOp(0, 'close'); },
     moveTo: function () {}, moveBy: function () {}, resizeTo: function () {}, resizeBy: function () {},
-    open: function (url, target) {
+    open: function (url, target, features) {
       if (url && (target === '_self' || target === '_top')) {
         N.navigate(String(url), false);
         return G;
       }
-      if (url) {
-        N.openTab(String(url));
-        return {
-          closed: false,
-          postMessage: function (data, targetOrigin) {
-            var json = JSON.stringify(data === undefined ? null : data);
-            N.postMessageChild(json, targetOrigin == null ? '*' : String(targetOrigin));
-          }
-        };
+      url = url === undefined ? '' : String(url);
+      features = features == null ? '' : String(features);
+      target = target == null ? '' : String(target);
+      // Uma janela com este nome continua aberta: navega nela.
+      var named = target && target.charAt(0) !== '_' ? childNames[target] : 0;
+      if (named && childWins[named]) {
+        if (url) N.windowOp(named, 'navigate', url);
+        N.windowOp(named, 'focus');
+        return childWins[named];
       }
-      return null;
+      var id = ++childSeq;
+      if (!N.openTab(url, id, features)) return null;
+      if (/(^|[\s,;])(noopener|noreferrer)(?!\s*=\s*(0|no|false))/i.test(features)) return null;
+      if (target && target.charAt(0) !== '_') childNames[target] = id;
+      return (childWins[id] = childWindow(id));
     },
     getComputedStyle: function (el) { return N.computedStyle(el); },
     getSelection: function () { return selection; },
@@ -1062,11 +1066,8 @@
       }
       function toBuf(arr) { return new Uint8Array(arr).buffer; }
       function CryptoKey(type, extractable, algorithm, usages, raw) {
-        this.type = type;
-        this.extractable = !!extractable;
-        this.algorithm = algorithm;
-        this.usages = Array.isArray(usages) ? usages.slice() : [];
-        this._raw = raw;
+        def(this, '_v', { type: type, extractable: !!extractable, algorithm: algorithm, usages: Array.isArray(usages) ? usages.slice() : [] });
+        def(this, '_raw', raw);
       }
       G.CryptoKey = CryptoKey;
       function notSup(msg) { return rejected(new DOMException(msg || 'algoritmo não suportado', 'NotSupportedError')); }
@@ -3165,6 +3166,30 @@
   // @dom:interfaces@ (ifaces.js: listas de arquivos, validação de
   // formulários, desempenho, faixas de texto...; ver lib.rs)
 
+  // Janelas abertas por esta página: o que ela pode fazer com cada uma.
+  // Outro processo, então `document` fica de fora, como entre origens.
+  var childSeq = 0, childWins = Object.create(null), childNames = Object.create(null);
+  function childWindow(id) {
+    var w = { closed: false, opener: G };
+    var go = function (u) { if (!w.closed) N.windowOp(id, 'navigate', String(u)); };
+    var loc = { assign: go, replace: go, reload: function () {}, toString: function () { return ''; } };
+    getter(loc, 'href', function () { return ''; }, go);
+    getter(w, 'location', function () { return loc; }, go);
+    w.window = w.self = w;
+    w.close = function () { if (!w.closed) N.windowOp(id, 'close'); };
+    w.focus = function () { if (!w.closed) N.windowOp(id, 'focus'); };
+    w.blur = function () {};
+    w.postMessage = function (data, targetOrigin) {
+      if (targetOrigin && typeof targetOrigin === 'object') targetOrigin = targetOrigin.targetOrigin;
+      var json = JSON.stringify(data === undefined ? null : data);
+      N.postMessageChild(json, targetOrigin == null ? '*' : String(targetOrigin));
+    };
+    return w;
+  }
+  def(G, '__rush_window_closed', function (id) {
+    var w = childWins[id];
+    if (w) { w.closed = true; delete childWins[id]; }
+  });
   def(G, '__rush_set_opener', function (has) {
     if (has) {
       G.opener = {
@@ -3368,6 +3393,14 @@
       }
     },
     mediaChanged: mediaChanged,
+    // Texto do IME: `kind` é o evento de composição, ou o `inputType`.
+    compose: function (target, kind, data, composing) {
+      if (kind.slice(0, 11) === 'composition') {
+        dispatch(target, trusted(G.CompositionEvent, kind, { bubbles: true, composed: true, cancelable: kind === 'compositionstart', data: data }));
+      } else {
+        dispatch(target, trusted(G.InputEvent, 'input', { bubbles: true, composed: true, data: data, inputType: kind, isComposing: composing }));
+      }
+    },
     resized: function () { mediaChanged(); dispatch(G, trusted(UIEvent, 'resize', {})); dispatch(G.visualViewport, trusted(Event, 'resize', {})); runGeo(); },
     scrolled: function () { dispatch(D, trusted(Event, 'scroll', { bubbles: true })); onScrollGeo(); },
     rejection: function (promise, reason) {

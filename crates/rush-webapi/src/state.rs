@@ -458,8 +458,25 @@ pub enum NavRequest {
         content_type: String,
         body: Vec<u8>,
     },
-    NewTab(String),
+    /// `window.open` (`id`: como a página chama a janela nova).
+    Window {
+        id: u32,
+        url: String,
+        features: String,
+    },
+    /// Numa janela aberta por ela (`id`) ou nela mesma (0).
+    WindowOp {
+        id: u32,
+        op: WindowOp,
+    },
     Reload,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowOp {
+    Close,
+    Focus,
+    Navigate(String),
 }
 
 /// Mutação granular do DOM para invalidação incremental no motor.
@@ -481,6 +498,9 @@ pub struct Stats {
     pub timers_fired: u64,
     pub frames: u64,
     pub fetches: u32,
+    /// Layouts síncronos pedidos por leituras de geometria (e o tempo deles).
+    pub sync_layouts: u64,
+    pub sync_layout_ms: f64,
 }
 
 /// Caixa de um nó no último layout (px CSS, coordenadas do documento).
@@ -575,6 +595,9 @@ pub(crate) struct State {
     pub skew_ms: f64,
     /// Relógio do último quadro de animação (ms; quadros a ~60 Hz).
     pub last_frame: f64,
+    /// Intervalo mínimo entre quadros de animação (ver
+    /// `WebRuntime::set_frame_interval`).
+    pub frame_ms: f64,
 
     /// Origem de cada folha de `sheets` (ver `sheets.rs`).
     pub(crate) sheet_keys: Vec<crate::sheets::SheetKey>,
@@ -583,6 +606,8 @@ pub(crate) struct State {
     pub(crate) cssom: crate::sheets::Cssom,
     /// Elementos do HTML → intervalo das folhas deles em `Base(n)`.
     pub base_nodes: HashMap<NodeId, (u32, u32)>,
+    /// O mesmo para os `media="print"` do carregamento (já restritos).
+    pub print_nodes: HashMap<NodeId, (u32, u32)>,
     pub sheet_cache: HashMap<String, Rc<Stylesheet>>,
     pub sheets_dirty: bool,
     /// Muda a cada recálculo das folhas (chave de caches).
@@ -628,6 +653,8 @@ pub(crate) struct State {
     pub focus_visible: bool,
     /// Posição do cursor / seleção por nó de texto: `(âncora, cursor)` em índices de `char`.
     pub carets: HashMap<NodeId, (usize, usize)>,
+    /// Texto provisório do IME.
+    pub composing: Option<crate::compose::Composing>,
     /// Nó editável cujo valor mudou desde que recebeu foco (dispara `change` no `blur`).
     pub dirty_value: Option<NodeId>,
     /// Texto copiado/recortado para a área de transferência do navegador.
@@ -684,6 +711,9 @@ pub(crate) struct State {
     /// HTML editado em `<iframe>` (`srcdoc` / `contentDocument`) a sincronizar em `Page::frames`.
     pub iframe_pending: HashMap<NodeId, String>,
     pub iframe_srcdoc_cache: HashMap<NodeId, String>,
+    /// `(serial, epoch)` do documento na última varredura de `srcdoc`: sem
+    /// mutação desde então, a saída do JS não percorre a árvore de novo.
+    pub iframe_scanned: (u64, u64),
 
     /// `localStorage` mudou desde a última persistência.
     pub storage_dirty: bool,
@@ -786,6 +816,8 @@ impl State {
             sheet_store: HashMap::new(),
             cssom: Default::default(),
             base_nodes: HashMap::new(),
+            print_nodes: HashMap::new(),
+            frame_ms: crate::FRAME_MS,
             sheet_cache: HashMap::new(),
             sheets_dirty: false,
             sheets_gen: 0,
@@ -812,6 +844,7 @@ impl State {
             focused: None,
             focus_visible: false,
             carets: HashMap::new(),
+            composing: None,
             dirty_value: None,
             clipboard_out: None,
             selection_text: String::new(),
@@ -847,6 +880,7 @@ impl State {
             waker: None,
             iframe_pending: HashMap::new(),
             iframe_srcdoc_cache: HashMap::new(),
+            iframe_scanned: (u64::MAX, u64::MAX),
             storage_dirty: false,
             has_opener: false,
             post_messages: Vec::new(),

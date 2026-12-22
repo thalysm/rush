@@ -28,6 +28,12 @@ pub(crate) fn media_ok(m: Option<&str>) -> bool {
     })
 }
 
+/// Só vale na impressão (`media="print"`): entra nas folhas com a condição
+/// de mídia nas regras, como no carregamento.
+fn print_only(m: Option<&str>) -> Option<&str> {
+    m.filter(|v| v.contains("print") && !media_ok(m) && rush_css::parse_media_attr(v).is_some())
+}
+
 fn is_stylesheet_link(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some_and(|e| {
         let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
@@ -43,6 +49,8 @@ pub(crate) enum SheetKey {
     Base(u32),
     Text(Rc<str>),
     Url(Rc<str>),
+    /// A folha restrita à mídia dada (`media="print"`).
+    Only(Rc<str>, Box<SheetKey>),
 }
 
 /// CSSOM de uma página: o que o JS mudou por cima dos elementos.
@@ -96,12 +104,17 @@ pub(crate) fn init(s: &mut State, base_count: usize) {
     };
     let mut links = Vec::new();
     let mut base = HashMap::new();
+    let mut print = HashMap::new();
     for n in s.doc.descendants(NodeId::ROOT) {
         let Some(e) = s.doc.element(n) else { continue };
-        if in_noscript(&s.doc, n) || !media_ok(e.attr("media")) {
+        let for_print = print_only(e.attr("media")).is_some();
+        if in_noscript(&s.doc, n) || !(for_print || media_ok(e.attr("media"))) {
             continue;
         }
         match &*e.tag {
+            "style" if for_print => {
+                print.insert(n, own(None));
+            }
             "style" => {
                 base.insert(n, own(None));
             }
@@ -110,6 +123,10 @@ pub(crate) fn init(s: &mut State, base_count: usize) {
                     .attr("href")
                     .and_then(|h| crate::url::resolve(&s.base_url(), h))
                 {
+                    if for_print {
+                        print.insert(n, own(Some(&u)));
+                        continue;
+                    }
                     base.insert(n, own(Some(&u)));
                     links.push((n, u));
                 }
@@ -118,6 +135,7 @@ pub(crate) fn init(s: &mut State, base_count: usize) {
         }
     }
     s.base_nodes = base;
+    s.print_nodes = print;
     s.initial_links = links;
 }
 
@@ -135,6 +153,7 @@ fn in_noscript(doc: &Document, n: NodeId) -> bool {
 /// O texto de um `<style>` mudou: vale o texto novo, sem as regras do CSSOM.
 pub(crate) fn text_changed(s: &mut State, style: NodeId) {
     s.base_nodes.remove(&style);
+    s.print_nodes.remove(&style);
     s.cssom.rules.remove(&style);
     s.cssom.edited.remove(&style);
     *s.cssom.revs.entry(style).or_default() += 1;
@@ -262,9 +281,17 @@ fn rebuild(s: &mut State) {
             continue;
         }
         let Some(e) = s.doc.element(n) else { continue };
-        if !media_ok(e.attr("media")) {
-            continue;
-        }
+        let only: Option<Rc<str>> = match e.attr("media") {
+            m if media_ok(m) => None,
+            m => match print_only(m) {
+                Some(m) => Some(m.into()),
+                None => continue,
+            },
+        };
+        let key = |k: SheetKey| match &only {
+            Some(m) => SheetKey::Only(m.clone(), Box::new(k)),
+            None => k,
+        };
         let is_style = &*e.tag == "style";
         let url = if is_style {
             None
@@ -278,10 +305,15 @@ fn rebuild(s: &mut State) {
             }
         };
         if s.cssom.edited.contains(&n) {
-            want.push(SheetKey::Text(rules_text(s, n)));
+            want.push(key(SheetKey::Text(rules_text(s, n))));
             continue;
         }
-        if let Some(&(a, b)) = s.base_nodes.get(&n) {
+        if only.is_some() {
+            if let Some(&(a, b)) = s.print_nodes.get(&n) {
+                want.extend((a..b).map(SheetKey::Base));
+                continue;
+            }
+        } else if let Some(&(a, b)) = s.base_nodes.get(&n) {
             let same = url.is_none()
                 || s.initial_links
                     .iter()
@@ -295,12 +327,12 @@ fn rebuild(s: &mut State) {
             None => {
                 let text = s.doc.text_content(n);
                 if !text.trim().is_empty() {
-                    want.push(SheetKey::Text(text.into()));
+                    want.push(key(SheetKey::Text(text.into())));
                 }
             }
             Some(u) => {
                 if s.sheet_cache.contains_key(&format!("url:{u}")) {
-                    want.push(SheetKey::Url(u.into()));
+                    want.push(key(SheetKey::Url(u.into())));
                 }
             }
         }
@@ -330,19 +362,7 @@ fn rebuild(s: &mut State) {
         let old = have.get_mut(k).and_then(Vec::pop);
         let sh = match old {
             Some(sh) => sh,
-            None => match k {
-                SheetKey::Text(t) => {
-                    let mut sh = rush_css::parse_stylesheet(t);
-                    let loader = s.loader.clone();
-                    absolutize_urls(&mut sh, &base, loader.as_ref());
-                    sh
-                }
-                SheetKey::Url(u) => match s.sheet_cache.get(&format!("url:{u}")) {
-                    Some(sh) => (**sh).clone(),
-                    None => Stylesheet::default(),
-                },
-                SheetKey::Base(_) => Stylesheet::default(),
-            },
+            None => make_sheet(s, k, &base),
         };
         s.sheets.push(sh);
     }
@@ -355,6 +375,28 @@ fn rebuild(s: &mut State) {
                 s.sheet_store.insert(k, sh);
             }
         }
+    }
+}
+
+fn make_sheet(s: &State, k: &SheetKey, base: &str) -> Stylesheet {
+    match k {
+        SheetKey::Text(t) => {
+            let mut sh = rush_css::parse_stylesheet(t);
+            absolutize_urls(&mut sh, base, s.loader.as_ref());
+            sh
+        }
+        SheetKey::Url(u) => match s.sheet_cache.get(&format!("url:{u}")) {
+            Some(sh) => (**sh).clone(),
+            None => Stylesheet::default(),
+        },
+        SheetKey::Only(m, k) => {
+            let mut sh = make_sheet(s, k, base);
+            if let Some(m) = rush_css::parse_media_attr(m) {
+                rush_engine::restrict_media(&mut sh, &m);
+            }
+            sh
+        }
+        SheetKey::Base(_) => Stylesheet::default(),
     }
 }
 

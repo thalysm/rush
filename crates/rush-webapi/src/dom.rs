@@ -453,6 +453,7 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
             "link" => crate::sheets::on_link_connected(rt, id),
             "style" => with(|s| {
                 s.sheets_dirty = true;
+                debug_sheets("<style> conectado");
                 s.record_mutation(DomMutation::StyleSheets);
             }),
             "img" => with(|s| queue_img_load(s, id)),
@@ -484,7 +485,16 @@ fn leave_sheets(s: &mut State, node: NodeId) {
         .any(|n| matches!(s.doc.tag(n), Some("style" | "link")));
     if touches_sheets {
         s.sheets_dirty = true;
+        debug_sheets("<style>/<link> desconectado");
         s.record_mutation(DomMutation::StyleSheets);
+    }
+}
+
+/// `RUSH_DEBUG_GEOMETRY=1`: por que as folhas de estilo mudaram.
+fn debug_sheets(why: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("RUSH_DEBUG_GEOMETRY").is_some()) {
+        eprintln!("[dom] folhas de estilo mudaram: {why}");
     }
 }
 
@@ -624,11 +634,13 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
             crate::sheets::on_link_connected(rt, id);
             with(|s| {
                 s.sheets_dirty = true;
+                debug_sheets("atributo de <link>");
                 s.record_mutation(DomMutation::StyleSheets);
             });
         }
         ("style", "media") => with(|s| {
             s.sheets_dirty = true;
+            debug_sheets("media de <style>");
             s.record_mutation(DomMutation::StyleSheets);
         }),
         ("img", "src" | "srcset") => with(|s| queue_img_load(s, id)),
@@ -771,7 +783,7 @@ fn with_scope<T>(s: &mut State, src: &str, scope: NodeId, f: impl FnOnce(&State)
     };
     let mark = src.contains(":scope") && el.is_some();
     if let (true, Some(e)) = (mark, el) {
-        if let Some(d) = s.doc.element_mut(e) {
+        if let Some(d) = s.doc.element_mut_untracked(e) {
             d.attrs.push(rush_dom::Attr {
                 name: "rush-scope".into(),
                 value: "".into(),
@@ -780,7 +792,7 @@ fn with_scope<T>(s: &mut State, src: &str, scope: NodeId, f: impl FnOnce(&State)
     }
     let r = f(s);
     if let (true, Some(e)) = (mark, el) {
-        if let Some(d) = s.doc.element_mut(e) {
+        if let Some(d) = s.doc.element_mut_untracked(e) {
             d.attrs.pop();
         }
     }
@@ -1004,7 +1016,10 @@ fn get_child_element_count(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 }
 
 fn get_is_connected(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    let id = this_node(rt, this)?;
+    // Sem nó por trás (objeto de outro contexto): fora do documento.
+    let Some(id) = node_of(rt, this) else {
+        return Ok(Value::Bool(false));
+    };
     Ok(Value::Bool(with(|s| {
         nodes::is_document(s, s.doc.shadow_including_root(id))
     })))
