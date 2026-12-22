@@ -2177,6 +2177,15 @@ fn key_code(key: &str) -> u32 {
         "ArrowRight" => 39,
         "ArrowDown" => 40,
         "Delete" => 46,
+        "Insert" => 45,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ContextMenu" => 93,
+        k if k.len() > 1 && k.starts_with('F') && k[1..].parse::<u32>().is_ok() => {
+            111 + k[1..].parse::<u32>().unwrap_or(0).min(24)
+        }
         "Shift" => 16,
         "Control" => 17,
         "Alt" => 18,

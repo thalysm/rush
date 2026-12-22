@@ -582,8 +582,9 @@
       c.scrollLeft = c.scrollWidth;
     },
 
-    // `source`: sugestões enquanto digita (devtools_css.js).
-    inline: function (target, value, done, source) {
+    // `source`: sugestões enquanto digita (devtools_css.js). `more`: o que
+    // acrescentar quando o Enter chega cedo (`cor` vira `cor: `).
+    inline: function (target, value, done, source, more) {
       var inp = el('input', 'edit');
       inp.spellcheck = false;
       if (source) DevUi.suggest(inp, source);
@@ -602,7 +603,13 @@
         if (ok) done(inp.value); else done(null);
       }
       inp.addEventListener('keydown', function (e) {
-        if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+        var add = e.key === 'Enter' && more ? more(inp.value) : '';
+        if (add) {
+          e.preventDefault();
+          inp.value += add;
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+          inp.dispatchEvent(new Event('input'));
+        } else if (e.key === 'Enter') { e.preventDefault(); finish(true); }
         else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
         e.stopPropagation();
       });
@@ -843,7 +850,7 @@
               var m = /^\s*([-\w]+)\s*:\s*([\s\S]*?)\s*;?\s*$/.exec(v || '');
               if (m && m[2]) Side.set(rule, null, { name: m[1].toLowerCase(), value: m[2] });
               else Side.load();
-            }, DevUi.declSource(CSS_NAMES));
+            }, DevUi.declSource(CSS_NAMES), function (v) { return /^\s*[-\w]+\s*$/.test(v) ? ': ' : ''; });
           });
           d.appendChild(add);
         }

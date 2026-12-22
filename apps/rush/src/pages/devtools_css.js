@@ -90,7 +90,7 @@ var DevUi = (function () {
   // ------------------------------------------------------------ sugestões
   // `source(texto antes do cursor)` devolve { from, items } ou null.
   function suggest(inp, source) {
-    var box = null, items = [], at = -1, from = 0;
+    var box = null, items = [], at = -1, from = 0, after = '';
     function hide() {
       if (box && box.parentNode) box.parentNode.removeChild(box);
       box = null;
@@ -121,6 +121,7 @@ var DevUi = (function () {
       var s = source(inp.value.slice(0, pos));
       if (!s || !s.items.length) { hide(); return; }
       from = s.from;
+      after = s.after || '';
       items = s.items.slice(0, 80);
       at = -1;
       paint();
@@ -129,13 +130,14 @@ var DevUi = (function () {
       if (at < 0) at = 0;
       var pos = inp.selectionStart == null ? inp.value.length : inp.selectionStart;
       var tail = inp.value.slice(pos);
-      var word = items[at];
+      var word = items[at] + after, more = !!after;
       inp.value = inp.value.slice(0, from) + word + tail;
       var c = from + word.length;
       if (inp.setSelectionRange) inp.setSelectionRange(c, c);
       hide();
       inp.dispatchEvent(new Event('input'));
-      hide();
+      // Depois do nome vêm as sugestões de valor.
+      if (!more) hide();
     }
     inp.addEventListener('input', update);
     inp.addEventListener('blur', hide);
@@ -441,7 +443,7 @@ var DevUi = (function () {
       var i = before.indexOf(':');
       if (i < 0) {
         var w = before.replace(/^\s+/, '');
-        return w ? { from: before.length - w.length, items: rank(names, w) } : null;
+        return w ? { from: before.length - w.length, items: rank(names, w), after: ': ' } : null;
       }
       var s = valueSource(before.slice(0, i).trim().toLowerCase())(before.slice(i + 1).replace(/^\s+/, ' '));
       if (!s) return null;
