@@ -1101,8 +1101,11 @@ impl Live {
     /// (px CSS); elementos fora dela não são atualizados.
     pub fn frame(&mut self, page: &Page, now: f64, view: Rect, m: &dyn TextMeasurer) -> Update {
         let dom = if !self.pending.is_empty() || self.sheets_changed {
-            let up = self.flush_dom(page, m, now);
+            let mut up = self.flush_dom(page, m, now);
             if up.full {
+                // O layout novo nasce sem os deslocamentos dos `sticky`.
+                self.last_view = view;
+                let _ = self.sync_sticky(view, &mut up);
                 return up;
             }
             up
@@ -2525,6 +2528,32 @@ mod tests {
 
     /// Classe trocada pelo DOM: só o que depende dela é recalculado, e uma
     /// mudança de cor não pede layout.
+    #[test]
+    fn sticky_stays_put_after_a_dom_change() {
+        let mut p = page(
+            "<style>body{margin:0}</style><div style='height:50px'></div>\
+             <div id=s style='position:sticky;top:0;height:20px'>a</div>\
+             <div style='height:3000px'></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 200.0, 400.0, 300.0);
+        let y = |l: &Live, n: NodeId| {
+            l.tree.items.iter().find_map(|it| match it {
+                DisplayItem::PushLayer(k) if k.owner == n.0 + 1 => {
+                    Some(k.transform.map_or(0.0, |t| t.f))
+                }
+                _ => None,
+            })
+        };
+        let s = el(&p, "s");
+        l.frame(&p, 10.0, view, &Mono);
+        assert_eq!(y(&l, s), Some(150.0));
+        p.doc.append_text(s, " outra linha");
+        l.invalidate_children(&p, s);
+        assert!(l.frame(&p, 20.0, view, &Mono).full);
+        assert_eq!(y(&l, s), Some(150.0));
+    }
+
     #[test]
     fn attribute_change_restyles_incrementally() {
         let mut p = page(
