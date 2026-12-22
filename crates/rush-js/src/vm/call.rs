@@ -323,6 +323,8 @@ impl Runtime {
             let v = self.stack[args_at..args_at + argc].to_vec();
             f(self, this, &v)
         };
+        #[cfg(feature = "perfil")]
+        self.sample(Some(fo), "");
         self.native_depth -= 1;
         self.enter_realm(saved_realm);
         self.temp_roots.truncate(mark);

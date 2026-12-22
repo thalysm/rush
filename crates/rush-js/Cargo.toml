@@ -9,3 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+
+[features]
+# Perfil por amostragem do JS no stderr (diagnóstico).
+perfil = []

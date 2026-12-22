@@ -13,6 +13,8 @@ mod interp;
 pub(crate) mod jobs;
 pub(crate) mod module;
 pub(crate) mod ops;
+#[cfg(feature = "perfil")]
+mod perfil;
 pub(crate) mod props;
 pub(crate) mod proxy;
 mod realm;
@@ -1215,6 +1217,8 @@ impl Runtime {
             roots.push(Value::Object(c));
         }
         let cleanups = self.heap.collect(&roots, &envs, full, lazy);
+        #[cfg(feature = "perfil")]
+        self.sample(None, "coleta de lixo");
         for reg in cleanups {
             self.jobs.push_back(jobs::Job::Cleanup(reg));
         }

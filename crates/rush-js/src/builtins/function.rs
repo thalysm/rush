@@ -172,9 +172,7 @@ fn to_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     let text = match &rt.heap.obj(o).kind {
         // Os embutidos escritos em JavaScript (`rush:`) se apresentam como
         // os outros.
-        ObjKind::Function(c) if c.info.script.name.starts_with("rush:") => {
-            native_text(rt, o)
-        }
+        ObjKind::Function(c) if c.info.script.name.starts_with("rush:") => native_text(rt, o),
         ObjKind::Function(c) => {
             let (s, e) = c.info.src_range;
             let src = &c.info.script.source;
@@ -185,9 +183,7 @@ fn to_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
         // Funções ligadas e Proxies chamáveis não têm nome no texto (V8).
         ObjKind::Bound(_) => "function () { [native code] }".to_string(),
         ObjKind::Proxy(p) if p.callable => "function () { [native code] }".to_string(),
-        ObjKind::Native(_) => {
-            native_text(rt, o)
-        }
+        ObjKind::Native(_) => native_text(rt, o),
         _ => {
             return Err(
                 rt.type_error("Function.prototype.toString requires that 'this' be a Function")
