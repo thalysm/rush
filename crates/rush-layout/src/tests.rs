@@ -1476,12 +1476,10 @@ fn svg_size_follows_ratio_and_limits() {
     assert_eq!(size("", ""), (300.0, 150.0));
     assert_eq!(size("width=60", ""), (60.0, 150.0));
     let big = "width=800 height=200 viewBox='0 0 40 10'";
-    assert_eq!(size(big, "svg{max-width:100%}"), (400.0, 100.0));
-    assert_eq!(size(big, "svg{max-height:50px}"), (200.0, 50.0));
-    assert_eq!(
-        size("width=40 height=10", "svg{min-height:20px}"),
-        (80.0, 20.0)
-    );
+    // `width`/`height` valem como CSS: a proporção só volta com `auto`.
+    assert_eq!(size(big, "svg{max-width:100%}"), (400.0, 200.0));
+    assert_eq!(size(big, "svg{max-width:100%;height:auto}"), (400.0, 100.0));
+    assert_eq!(size(big, "svg{max-height:50px;width:auto}"), (200.0, 50.0));
 }
 
 #[test]
@@ -1760,4 +1758,33 @@ fn page_scrolls_past_a_fixed_height_root() {
     let view = h("html,body,#a{height:100%} #a{overflow:hidden}");
     assert!(view < 3000.0);
     assert_eq!(h("html,body{height:100%} body{overflow:hidden}"), view);
+}
+
+#[test]
+fn size_containers_ignore_their_content() {
+    // O contêiner não alarga a trilha automática nem o item flex.
+    let css = "body{margin:0} #g{display:grid} #c{container-type:inline-size;background:red} \
+               p{width:900px;margin:0;height:10px}";
+    let t = lay("<div id=g><div id=c><p></p></div></div>", css, 300.0);
+    assert_eq!(first_rect(&t), Rect::new(0.0, 0.0, 300.0, 10.0));
+}
+
+#[test]
+fn svg_attributes_accept_css_units() {
+    let css = "body{margin:0;font-size:20px} svg{display:block;background:red}";
+    let t = lay("<svg width='1em' height='2em' viewBox='0 0 9 9'></svg>", css, 300.0);
+    assert_eq!(first_rect(&t), Rect::new(0.0, 0.0, 20.0, 40.0));
+    let t = lay("<svg width='50%' height='20' viewBox='0 0 9 9'></svg>", css, 300.0);
+    assert_eq!(first_rect(&t), Rect::new(0.0, 0.0, 150.0, 20.0));
+}
+
+/// O primeiro retângulo pintado.
+fn first_rect(t: &LayoutTree) -> Rect {
+    t.items
+        .iter()
+        .find_map(|i| match i {
+            DisplayItem::Rect { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("um retângulo")
 }

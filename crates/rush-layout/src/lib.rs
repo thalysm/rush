@@ -2439,6 +2439,9 @@ impl<'a> Lay<'a> {
             hz.w + hz.pl + hz.pr
         };
         let content_h = raw_ch + pt + pb;
+        if s.ext.is_some() && intrinsic::size_contained(s, 2) {
+            ch = 0.0;
+        }
         ch = hd.clamp(hd.def.unwrap_or(ch));
         if s.display.is_flex() || s.display.is_grid() {
             let from = content_mark.pend.min(self.pend.len());

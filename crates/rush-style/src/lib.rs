@@ -1141,6 +1141,18 @@ fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Dec
             css.push_str(&format!("color: {v};"));
         }
     }
+    if tag == "svg" {
+        // Atributos de apresentação: aceitam qualquer medida (`1em`, `50%`).
+        for k in ["width", "height"] {
+            if let Some(v) = el.attr(k).map(str::trim) {
+                if v.parse::<f32>().is_ok_and(|n| n >= 0.0) {
+                    css.push_str(&format!("{k}: {v}px;"));
+                } else if !v.contains([';', '!']) {
+                    css.push_str(&format!("{k}: {v};"));
+                }
+            }
+        }
+    }
     if matches!(
         tag,
         "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "td" | "th" | "tr" | "caption"

@@ -80,6 +80,8 @@ impl<'a> Lay<'a> {
             (if s.width.is_relative() { 0.0 } else { w }, w)
         } else if let (Some(ar), Len::Px(h)) = (s.aspect_ratio, s.height) {
             (h * ar, h * ar)
+        } else if size_contained(s, 1) {
+            (0.0, 0.0)
         } else {
             self.content_widths(node, s)
         };
@@ -217,6 +219,13 @@ impl<'a> Lay<'a> {
 
 /// Contribuição de um item flex para a largura do contêiner: a base manda
 /// quando o item não pode crescer ou encolher.
+/// O conteúdo não influi no tamanho da caixa (`container-type`)? `axis`: 1 =
+/// largura, 2 = altura (só `size`).
+pub(crate) fn size_contained(s: &ComputedStyle, axis: u8) -> bool {
+    let kind = s.ext().container.as_ref().map_or(0, |c| c.kind);
+    kind >= axis && !matches!(s.display, Display::Table | Display::Inline)
+}
+
 fn flex_contribution(it: &FItem<'_>, min: f32, max: f32) -> (f32, f32) {
     let Some(s) = it.s else { return (min, max) };
     let (Len::Px(b), Len::Auto) = (s.flex_basis, s.width) else {
