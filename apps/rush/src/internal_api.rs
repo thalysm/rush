@@ -24,6 +24,24 @@ pub fn is_internal(url: &str) -> bool {
     PAGES.contains(&base)
 }
 
+/// Leva a chamada a quem atende a página `at` (a da trava do processo
+/// `who`). As do cofre e as da importação têm métodos próprios, que as
+/// outras páginas não alcançam.
+pub fn route(loader: &AppLoader, who: u64, at: &str, text: &str) -> Option<String> {
+    let base = at.split(['?', '#']).next().unwrap_or(at);
+    let import = || {
+        crate::privileged::Request::parse(text)
+            .is_some_and(|r| r.str("method").is_some_and(|m| m.starts_with("import.")))
+    };
+    if base == crate::passwords::page::PAGE {
+        crate::passwords::page::handle_call(who, text)
+    } else if crate::import::PAGES.contains(&base) && import() {
+        crate::import::handle_call(text)
+    } else {
+        handle_call(loader, text)
+    }
+}
+
 /// Início do período de "limpar dados" (segundos Unix); `None` é tudo.
 pub fn range_start(range: &str, now: u64) -> Option<u64> {
     let span = match range {
@@ -60,6 +78,7 @@ pub fn clear_data(
     let mut c = Cleared::default();
     if history_too {
         c.history = history::lock().remove_range(from.unwrap_or(0), u64::MAX);
+        crate::import::history_cleared();
         notify::send(Notice::History);
     }
     if cookies {
@@ -112,7 +131,8 @@ fn done(changed: bool) -> Json {
 }
 
 /// A mensagem do canal é uma chamada às funções de dados que a página `url`
-/// pode fazer? As configurações só falam com o bloqueador.
+/// pode fazer? As configurações só falam com o bloqueador e com a
+/// importação.
 pub fn may_call(url: &str, text: &str) -> bool {
     let base = url.split(['?', '#']).next().unwrap_or(url);
     if crate::reader::is_reader(url) {
@@ -123,11 +143,14 @@ pub fn may_call(url: &str, text: &str) -> bool {
                     .is_some_and(|m| m.starts_with("reader.") && m != "reader.exit")
         });
     }
+    if base == crate::passwords::page::PAGE {
+        return crate::privileged::Request::parse(text).is_some_and(|r| r.op == "call");
+    }
     let settings = base == crate::privileged::SETTINGS || base == crate::privileged::WELCOME;
     (is_internal(url) || settings)
         && crate::privileged::Request::parse(text).is_some_and(|r| {
             let method = r.str("method").unwrap_or("");
-            r.op == "call" && (!settings || method.starts_with("adblock."))
+            r.op == "call" && (!settings || method.starts_with("adblock.") || method.starts_with("import."))
         })
 }
 
@@ -388,7 +411,9 @@ mod tests {
         let m = |x: &str| format!(r#"{{"id":1,"op":"call","method":"{x}","args":{{}}}}"#);
         for page in ["about:settings", "about:settings#bloqueador", "about:welcome"] {
             assert!(may_call(page, &m("adblock.status")), "{page}");
+            assert!(may_call(page, &m("import.sources")), "{page}");
             assert!(!may_call(page, &m("history.list")), "{page}");
+            assert!(!may_call(page, &m("vault.list")), "{page}");
         }
         assert!(!may_call("https://a.com/", &m("adblock.status")));
         assert!(!may_call("about:settings", r#"{"id":1,"op":"set","key":"x"}"#));

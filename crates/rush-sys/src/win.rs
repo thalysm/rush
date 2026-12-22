@@ -82,6 +82,7 @@ mod links;
 mod registry;
 mod session_end;
 pub(crate) mod shell;
+pub mod verify;
 pub use drop::DropTarget;
 pub use frame::{clear_frame, set_frame};
 pub use links::{clear_jump_list, create_shortcut, set_jump_list};
@@ -1111,6 +1112,7 @@ extern "system" {
     fn GetClipboardData(format: u32) -> HANDLE;
     fn SetClipboardData(format: u32, mem: HANDLE) -> HANDLE;
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -1215,6 +1217,73 @@ pub fn clipboard_get() -> Option<String> {
         CloseClipboard();
         out
     }
+}
+
+/// Texto que não deve ir ao histórico (Win+V), à nuvem nem aos programas que
+/// vigiam a área de transferência: os três formatos que o Windows documenta
+/// para isso, junto do texto.
+pub fn clipboard_set_secret(text: &str) -> io::Result<()> {
+    let wide: Vec<u8> = text
+        .encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut marks = Vec::new();
+    for name in [
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "CanIncludeInClipboardHistory",
+        "CanUploadToCloudClipboard",
+    ] {
+        let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: nome terminado em zero, vivo durante a chamada.
+        let f = unsafe { RegisterClipboardFormatW(w.as_ptr()) };
+        if f == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        marks.push(f);
+    }
+    if !open_clipboard() {
+        return Err(io::Error::other(
+            "outro programa está usando a área de transferência",
+        ));
+    }
+    // SAFETY: aberta logo acima e fechada antes de sair. As marcas vão antes
+    // do texto: quem vigia nunca vê o texto sem elas.
+    unsafe {
+        EmptyClipboard();
+        let r = marks
+            .iter()
+            .try_for_each(|f| put_clipboard(*f, &0u32.to_le_bytes()))
+            .and_then(|()| put_clipboard(CF_UNICODETEXT, &wide));
+        if r.is_err() {
+            EmptyClipboard();
+        }
+        CloseClipboard();
+        r
+    }
+}
+
+/// Esvazia a área de transferência se ela ainda tem `text`.
+pub fn clipboard_clear_if(text: &str) -> bool {
+    if clipboard_get().as_deref() != Some(text) || !open_clipboard() {
+        return false;
+    }
+    // SAFETY: aberta logo acima e fechada em seguida.
+    unsafe {
+        EmptyClipboard();
+        CloseClipboard();
+    }
+    true
+}
+
+/// O conteúdo atual leva as marcas de [`clipboard_set_secret`] (testes).
+pub fn clipboard_is_marked_secret() -> bool {
+    let w: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: nome terminado em zero; a consulta não abre nada.
+    unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(w.as_ptr())) != 0 }
 }
 
 pub fn clipboard_set(text: &str) {

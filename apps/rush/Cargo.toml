@@ -12,6 +12,12 @@ publish.workspace = true
 name = "rush"
 path = "src/main.rs"
 
+[features]
+# Só para conferir a janela: a confirmação do Windows, a área de
+# transferência e os diálogos do cofre viram variáveis de ambiente. Nunca na
+# versão distribuída.
+ui-teste = []
+
 [dependencies]
 rush-gfx.workspace = true
 rush-style.workspace = true
@@ -36,6 +42,7 @@ rush-ipc.workspace = true
 rush-cdm.workspace = true
 rush-storage.workspace = true
 rush-sys.workspace = true
+rush-vault.workspace = true
 rush-codec.workspace = true
 rush-media.workspace = true
 symphonia.workspace = true

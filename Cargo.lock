@@ -1616,6 +1616,7 @@ dependencies = [
  "rush-sys",
  "rush-text",
  "rush-unicode",
+ "rush-vault",
  "rush-webapi",
  "softbuffer",
  "symphonia",
@@ -1849,6 +1850,13 @@ dependencies = [
 [[package]]
 name = "rush-unicode"
 version = "0.1.0"
+
+[[package]]
+name = "rush-vault"
+version = "0.1.0"
+dependencies = [
+ "rush-sys",
+]
 
 [[package]]
 name = "rush-wasm"

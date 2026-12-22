@@ -53,6 +53,7 @@ fn key_of(c: &Chord) -> Key {
         "PageUp" => NamedKey::PageUp,
         "PageDown" => NamedKey::PageDown,
         "F2" => NamedKey::F2,
+        "F6" => NamedKey::F6,
         "F8" => NamedKey::F8,
         "F10" => NamedKey::F10,
         "F11" => NamedKey::F11,
@@ -244,7 +245,7 @@ impl App {
         m.set(ModifiersState::ALT, c.alt);
         let old = std::mem::replace(&mut self.mods, m);
         let key = key_of(c);
-        if !self.shot_key(&key) {
+        if !self.fill_key(&key) && !self.shot_key(&key) {
             if let Some(a) = self.cfg.keymap.lookup(c) {
                 self.run_action(a);
             } else if let Some(k) = key_name(&key) {

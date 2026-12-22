@@ -31,6 +31,7 @@ const PAGES: &[&str] = &[
     "about:bookmarks",
     "about:downloads",
     "about:print",
+    crate::passwords::page::PAGE,
     DEVTOOLS,
     crate::reader::URL,
 ];
@@ -40,6 +41,9 @@ const COMMON_CSS: &str = include_str!("pages/common.css");
 const SETTINGS_HTML: &str = include_str!("pages/settings.html");
 const SETTINGS_JS: &str = include_str!("pages/settings.js");
 const WELCOME_HTML: &str = include_str!("pages/welcome.html");
+const IMPORT_JS: &str = include_str!("pages/import.js");
+const PASSWORDS_HTML: &str = include_str!("pages/passwords.html");
+const PASSWORDS_JS: &str = include_str!("pages/passwords.js");
 const HTTPS_ONLY_HTML: &str = include_str!("pages/https_only.html");
 const PRINT_HTML: &str = include_str!("pages/print.html");
 const DEVTOOLS_HTML: &str = include_str!("pages/devtools.html");
@@ -87,8 +91,13 @@ pub fn page_html(url: &str) -> Option<String> {
         );
     }
     let html = match base {
-        SETTINGS => SETTINGS_HTML.replacen("/*SETTINGS_JS*/", SETTINGS_JS, 1),
-        WELCOME => WELCOME_HTML.to_string(),
+        SETTINGS => SETTINGS_HTML
+            .replacen("/*IMPORT_JS*/", IMPORT_JS, 1)
+            .replacen("/*SETTINGS_JS*/", SETTINGS_JS, 1),
+        WELCOME => WELCOME_HTML.replacen("/*IMPORT_JS*/", IMPORT_JS, 1),
+        crate::passwords::page::PAGE => {
+            PASSWORDS_HTML.replacen("/*PASSWORDS_JS*/", PASSWORDS_JS, 1)
+        }
         "about:print" => PRINT_HTML.to_string(),
         DEVTOOLS => DEVTOOLS_HTML.replacen("/*DEVTOOLS_JS*/", DEVTOOLS_JS, 1),
         HTTPS_ONLY => {
@@ -169,6 +178,7 @@ pub fn theme_json(t: &Theme) -> Json {
         ("popup", t.popup),
         ("onAccent", t.on_accent),
         ("secure", t.secure),
+        ("danger", t.danger()),
     ] {
         o.set(k, hex(c));
     }
