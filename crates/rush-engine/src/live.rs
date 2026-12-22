@@ -177,6 +177,10 @@ pub struct Live {
     boxless: HashSet<NodeId>,
     layers: Vec<LayerSlot>,
     colors: Vec<ColorSlot>,
+    /// Posições em `layers` e em `colors` de cada elemento: numa página com
+    /// milhares de links com `:hover`, procurar nas listas inteiras a cada
+    /// remendo sairia mais caro que o layout.
+    slots_of: HashMap<NodeId, [Vec<usize>; 2]>,
     /// Elementos com camada preparada / com cores preparadas (por prop).
     layer_nodes: HashSet<NodeId>,
     /// Elementos animados pelo JS que já pediram um layout para ganhar
@@ -298,6 +302,7 @@ impl Live {
             boxless: HashSet::new(),
             layers: Vec::new(),
             colors: Vec::new(),
+            slots_of: HashMap::new(),
             layer_nodes: HashSet::new(),
             promoted: HashSet::new(),
             blank_layers: HashSet::new(),
@@ -1864,6 +1869,13 @@ impl Live {
                 }
             }
         }
+        self.slots_of.clear();
+        for (i, s) in self.layers.iter().enumerate() {
+            self.slots_of.entry(s.node).or_default()[0].push(i);
+        }
+        for (i, c) in self.colors.iter().enumerate() {
+            self.slots_of.entry(c.owner).or_default()[1].push(i);
+        }
         // Camada não encontrada (elemento inline...): fica no caminho lento.
         let found: HashSet<NodeId> = self.layers.iter().map(|s| s.node).collect();
         // Sem camada: se o elemento é de bloco/atômico, nada dele (nem dos
@@ -1920,11 +1932,9 @@ impl Live {
         // quadro do script não tem hora marcada, mas costuma vir.
         let moving = self.change_window(n).is_some_and(|(_, b)| b > now)
             || self.hot.get(&n).is_some_and(|h| h & HOT_LAYER != 0);
+        let [layers, colors] = self.slots_of.get(&n).cloned().unwrap_or_default();
         // Camadas.
-        for si in 0..self.layers.len() {
-            if self.layers[si].node != n {
-                continue;
-            }
+        for si in layers {
             let slot = self.layers[si].clone();
             let list = if slot.fixed {
                 &mut self.tree.fixed
@@ -2007,10 +2017,7 @@ impl Live {
             out.push(before.union(&after));
         }
         // Cores: itens do próprio elemento e dos que herdam dele.
-        for ci in 0..self.colors.len() {
-            if self.colors[ci].owner != n {
-                continue;
-            }
+        for ci in colors {
             let slot = self.colors[ci].clone();
             let fade = |v: Color| v.with_alpha((v.a as f32 * slot.alpha).round() as u8);
             let sides = shown.border_colors().map(fade);
