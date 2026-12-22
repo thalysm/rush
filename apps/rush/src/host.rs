@@ -1203,7 +1203,9 @@ fn net_worker() {
             Ok(convert::response_to_ipc(res))
         });
         if log != 0 {
-            shared.netlog.finish(log, result.as_ref().err().map(String::as_str));
+            shared
+                .netlog
+                .finish(log, result.as_ref().err().map(String::as_str));
         }
         shared.send(&ToRenderer::FetchDone {
             id: job.id,

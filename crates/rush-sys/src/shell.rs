@@ -191,7 +191,10 @@ mod imp {
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_EXPLORER: u32 = 0x0008_0000;
 
-    pub fn save_file_dialog_filtered(default_name: &str, filter: &[(&str, &str)]) -> Option<PathBuf> {
+    pub fn save_file_dialog_filtered(
+        default_name: &str,
+        filter: &[(&str, &str)],
+    ) -> Option<PathBuf> {
         let mut spec = String::new();
         for (label, pat) in filter {
             spec.push_str(&format!("{label}\0{pat}\0"));
@@ -276,7 +279,10 @@ mod imp {
         open_path(dir)
     }
 
-    pub fn save_file_dialog_filtered(_default_name: &str, _filter: &[(&str, &str)]) -> Option<PathBuf> {
+    pub fn save_file_dialog_filtered(
+        _default_name: &str,
+        _filter: &[(&str, &str)],
+    ) -> Option<PathBuf> {
         None
     }
 }
