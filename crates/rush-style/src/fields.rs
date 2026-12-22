@@ -70,9 +70,12 @@ pub fn set_drafts(d: Rc<Drafts>) {
 /// As partes de um campo de data: as que estão sendo digitadas ou as do
 /// atributo `value`.
 pub fn draft_of(node: NodeId, e: &ElementData, kind: Kind) -> Draft {
+    let value = e.attr("value").unwrap_or("");
+    // Se o JS trocou o valor depois, o rascunho ficou velho.
+    let fits = |d: &&Draft| d.kind == kind && d.value() == value;
     DRAFTS
-        .with(|d| d.borrow().get(&node).filter(|d| d.kind == kind).cloned())
-        .unwrap_or_else(|| Draft::new(kind, e.attr("value").unwrap_or(""), &limits(e, kind)))
+        .with(|d| d.borrow().get(&node).filter(fits).cloned())
+        .unwrap_or_else(|| Draft::new(kind, value, &limits(e, kind)))
 }
 
 /// O tipo de data ou hora de um `<input>`.

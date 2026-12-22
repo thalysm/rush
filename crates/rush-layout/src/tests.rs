@@ -2197,3 +2197,24 @@ fn a_date_is_drawn_part_by_part() {
     let (r, _) = controls("<input type=date><input type=date value=2026-12-22>");
     assert_eq!(r[0].w, r[1].w);
 }
+
+#[test]
+fn a_half_typed_date_shows_until_the_value_changes() {
+    use rush_forms::{Draft, Kind, Limits};
+    let html = |v: &str| format!("<input type=date value='{v}'>");
+    let id = {
+        let doc = rush_html::parse(&html(""));
+        let mut nodes = doc.descendants(NodeId::ROOT);
+        nodes.find(|n| doc.is_tag(*n, "input")).unwrap()
+    };
+    let mut d = Draft::new(Kind::Date, "", &Limits::new(Kind::Date, None, None, None));
+    d.type_char(0, '7');
+    rush_style::fields::set_drafts(std::rc::Rc::new([(id, d)].into_iter().collect()));
+    let shown = |v: &str| -> String {
+        let t = controls(&html(v)).1;
+        texts(&t).into_iter().map(|t| t.2).collect()
+    };
+    assert_eq!(shown(""), "07/mm/aaaa");
+    assert_eq!(shown("2026-12-22"), "22/12/2026");
+    rush_style::fields::reset();
+}

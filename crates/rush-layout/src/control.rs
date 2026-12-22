@@ -712,8 +712,7 @@ impl Lay<'_> {
             // Sem texto: o pé do desenho.
             CtlKind::Check { .. } | CtlKind::Range { .. } => h,
             CtlKind::Swatch(_) => h - 4.0,
-            CtlKind::Date(_) => text(field_line(self.m, s)) + 1.0,
-            CtlKind::Text { .. } => text(field_line(self.m, s)),
+            CtlKind::Date(_) | CtlKind::Text { .. } => text(field_line(self.m, s)),
             _ => text(line_box(self.m, s)),
         })
     }
@@ -1002,7 +1001,7 @@ impl Lay<'_> {
         let baseline = content.y + self.control_base(c, s, content.h).unwrap_or(0.0);
         let (parts, _) = date_parts(self.m, &font, d);
         let active = fields::part_of(c.node);
-        let top = content.y + (content.h - lh) / 2.0 + 1.0;
+        let top = content.y + (content.h - lh) / 2.0;
         for p in &parts {
             // Os números encostam à direita da largura reservada.
             let named = d.kind == Kind::Month && p.seg.part == Some(0);
