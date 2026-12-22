@@ -479,10 +479,8 @@ fn columns_of(sql: &str) -> Result<(Vec<String>, Option<usize>)> {
     let mut parts = vec![String::new()];
     let (mut depth, mut quote, mut tail) = (0usize, None, "");
     for (i, c) in sql[open + 1..].char_indices() {
-        let cur = parts.last_mut().map(|p| {
-            p.push(c);
-            p
-        });
+        let Some(cur) = parts.last_mut() else { break };
+        cur.push(c);
         match (quote, c) {
             (Some(q), _) => {
                 if c == q {
@@ -493,17 +491,13 @@ fn columns_of(sql: &str) -> Result<(Vec<String>, Option<usize>)> {
             (None, '[') => quote = Some(']'),
             (None, '(') => depth += 1,
             (None, ')') if depth == 0 => {
-                if let Some(p) = cur {
-                    p.pop();
-                }
+                cur.pop();
                 tail = &sql[open + 1 + i + 1..];
                 break;
             }
             (None, ')') => depth -= 1,
             (None, ',') if depth == 0 => {
-                if let Some(p) = cur {
-                    p.pop();
-                }
+                cur.pop();
                 if parts.len() > MAX_COLUMNS {
                     return bad("colunas demais");
                 }

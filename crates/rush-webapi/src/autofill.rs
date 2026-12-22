@@ -501,19 +501,17 @@ fn classify(s: &State, g: Group) -> Vec<Classified> {
         }
         // O usuário do login: o campo marcado, ou o texto logo antes da
         // primeira senha.
-        if !out.iter().any(|c| c.kind == Username && c.sure) {
-            if any_current {
-                if let Some(u) = before_first {
-                    match out.iter_mut().find(|c| c.id == u) {
-                        Some(c) => c.kind = Username,
-                        None => out.push(Classified {
-                            id: u,
-                            kind: Username,
-                            sure: false,
-                        }),
-                    }
-                    out.retain(|c| c.kind != Username || c.id == u);
+        if any_current && !out.iter().any(|c| c.kind == Username && c.sure) {
+            if let Some(u) = before_first {
+                match out.iter_mut().find(|c| c.id == u) {
+                    Some(c) => c.kind = Username,
+                    None => out.push(Classified {
+                        id: u,
+                        kind: Username,
+                        sure: false,
+                    }),
                 }
+                out.retain(|c| c.kind != Username || c.id == u);
             }
         }
     }
