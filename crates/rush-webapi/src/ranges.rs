@@ -11,7 +11,7 @@ use crate::dom::{arg, num_arg, R};
 use crate::state::{with, State};
 use crate::wrap::{this_node, wrap};
 
-type Point = (NodeId, u32);
+pub(crate) type Point = (NodeId, u32);
 
 pub(crate) struct Range {
     id: u32,
@@ -31,6 +31,12 @@ pub(crate) struct Ranges {
 impl Ranges {
     pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.list.iter().flat_map(|r| [r.start.0, r.end.0])
+    }
+
+    /// Começo e fim do `Range` de número `id`.
+    pub fn get(&self, id: u32) -> Option<(Point, Point)> {
+        let i = self.list.binary_search_by_key(&id, |r| r.id).ok()?;
+        Some((self.list[i].start, self.list[i].end))
     }
 
     fn points(&mut self) -> impl Iterator<Item = &mut Point> {
@@ -125,6 +131,11 @@ pub(crate) fn split(s: &mut State, node: NodeId, off: u32, new: NodeId) {
     }
 }
 
+/// `a` vem depois de `b` no documento.
+pub(crate) fn is_after(s: &State, a: Point, b: Point) -> bool {
+    compare(s, a, b) == Some(Ordering::Greater)
+}
+
 /// Ordem de dois pontos; `None` em árvores diferentes.
 fn compare(s: &State, a: Point, b: Point) -> Option<Ordering> {
     if a.0 == b.0 {
@@ -188,11 +199,7 @@ fn range_new(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 
 fn range_get(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = num_arg(rt, args, 0)? as u32;
-    let Some((a, b)) = with(|s| {
-        let l = &s.ranges.list;
-        let i = l.binary_search_by_key(&id, |r| r.id).ok()?;
-        Some((l[i].start, l[i].end))
-    }) else {
+    let Some((a, b)) = with(|s| s.ranges.get(id)) else {
         return Err(rt.type_error("Illegal invocation"));
     };
     let (x, y) = (wrap(rt, a.0), wrap(rt, b.0));

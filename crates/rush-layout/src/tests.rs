@@ -2409,3 +2409,108 @@ fn line_styles_reach_the_painter() {
     let d = Line::Dashed;
     assert_eq!(lines, [[d, d, d, Line::Solid], [Line::Dotted; 4]]);
 }
+
+/// Cada texto pintado com a origem: `texto<nó a..b, …>`.
+fn sources(html: &str, css: &str, w: f32) -> Vec<String> {
+    let t = lay(html, css, w);
+    crate::document_runs(&t, &Fixed)
+        .iter()
+        .map(|r| {
+            let p: Vec<String> = r
+                .pieces()
+                .iter()
+                .map(|p| format!("{}+{}={}+{}", p.at, p.len, p.raw, p.raw_len))
+                .collect();
+            format!("{}<{}>", r.text, p.join(" "))
+        })
+        .collect()
+}
+
+#[test]
+fn painted_text_knows_where_it_came_from() {
+    // Espaços juntados valem um sinal; o resto anda byte a byte.
+    assert_eq!(
+        sources("<p>um  dois\n três</p>", "", 800.0),
+        ["um dois três<0+2=0+2 2+1=2+2 3+4=4+4 7+1=8+2 8+5=10+5>"]
+    );
+    // Dois nós do mesmo elemento, e o espaço antes do `<b>`.
+    assert_eq!(
+        sources("<p>oi <b>tu</b>!</p>", "", 800.0),
+        ["oi<0+3=0+3>", "tu<0+2=0+2>", "!<0+1=0+1>"]
+    );
+    // Tabulação no texto preservado.
+    let got = sources("<pre>a\tb</pre>", "pre{tab-size:4}", 800.0);
+    assert_eq!(got, ["a   b<0+1=0+1 1+3=1+1 4+1=2+1>"]);
+    // Maiúscula que cresce.
+    let got = sources("<p>aﬁc</p>", "p{text-transform:uppercase}", 800.0);
+    assert_eq!(got, ["AFIC<0+1=0+1 1+2=1+3 3+1=4+1>"]);
+}
+
+#[test]
+fn editable_lines_without_text_have_a_place_for_the_caret() {
+    // Sem edição, nada além do texto.
+    assert_eq!(sources("<div>a<br><br>b</div>", "", 800.0).len(), 2);
+    let html = "<div contenteditable>a<br><br>b</div>";
+    assert_eq!(
+        sources(html, "", 800.0),
+        ["a<0+1=0+1>", "<0+0=0+0>", "<0+0=0+0>", "b<0+1=0+1>"]
+    );
+    // Vazio: uma linha de altura, e o conteúdo continua do tamanho dele.
+    let t = lay("<div contenteditable></div><p>x</p>", "p{margin:0}", 800.0);
+    let runs = crate::document_runs(&t, &Fixed);
+    assert_eq!(runs.len(), 2);
+    assert!(runs[1].top > runs[0].top + 10.0, "{runs:?}");
+    let t = lay("<div></div><p>x</p>", "p{margin:0}", 800.0);
+    assert!(crate::document_runs(&t, &Fixed)[0].top < 10.0);
+    // Espaços preservados no fim continuam contando para o cursor.
+    let html = "<div contenteditable style='white-space:pre-wrap'>ab  \n   </div>";
+    assert_eq!(
+        sources(html, "", 800.0),
+        ["ab<0+4=0+4>", "<0+0=4+0>", "<0+3=5+3>"]
+    );
+}
+
+#[test]
+fn selection_and_caret_are_painted_with_the_text() {
+    use crate::selection::{show, Shown};
+    let html = "<div contenteditable>abc def</div>";
+    let plain = lay(html, "", 800.0);
+    let node = plain.texts[0].origin.pieces[0].node;
+    let x = crate::document_runs(&plain, &Fixed)[0].x;
+    let mut v = Shown {
+        caret: vec![(node, 3)],
+        ..Shown::default()
+    };
+    show(Some(v.clone()));
+    let t = lay(html, "", 800.0);
+    let Some(DisplayItem::Rect { rect, .. }) = t.items.get(t.texts[0].index + 1) else {
+        panic!("sem cursor: {:?}", t.items);
+    };
+    let step = Fixed.advance("abc", &crate::document_runs(&t, &Fixed)[0].font);
+    assert_eq!((rect.x, rect.w), (x + step, 1.0));
+    v.ranges.insert(node, (1, 3));
+    show(Some(v));
+    let t = lay(html, "", 800.0);
+    let Some(DisplayItem::Rect { rect, .. }) = t.items.get(t.texts[0].index - 1) else {
+        panic!("sem seleção: {:?}", t.items);
+    };
+    assert_eq!((rect.x, rect.w), (x + step / 3.0, step * 2.0 / 3.0));
+    show(None);
+}
+
+#[test]
+fn copied_text_joins_lines_that_only_wrapped() {
+    let html = "<p>aaaa bbbb cccc</p><p>dd<br><br>ee <b>ff</b></p><table><tr><td>x<td>y</table>";
+    let t = lay(html, "", 100.0);
+    let runs = crate::document_runs(&t, &Fixed);
+    let (a, b) = crate::select_all_range(&runs).unwrap();
+    let got = crate::extract_selected_text(&runs, a, b);
+    assert_eq!(got, "aaaa bbbb cccc\n\ndd\n\nee ff\n\nx\ty");
+    let all = runs
+        .iter()
+        .flat_map(|r| r.pieces())
+        .map(|p| (p.node, (0, 99)))
+        .collect();
+    let got = crate::selection::selected_text(&runs, &all);
+    assert_eq!(got, "aaaa bbbb cccc\n\ndd\n\nee ff\n\nx\ty");
+}

@@ -19,7 +19,7 @@ const BAR_W: f32 = 15.0;
 /// Espaço da seta de um `<select>` e recuo do texto dele.
 const SELECT_ARROW: f32 = 20.0;
 const SELECT_PAD: f32 = 4.0;
-const SELECTION: Color = Color::rgba(76, 132, 255, 95);
+const SELECTION: Color = crate::selection::COLOR;
 /// Cor de um desenho nativo nos esquemas escuro e claro.
 fn either(dark: bool, on: u32, off: u32) -> Color {
     Color::hex(if dark { on } else { off })

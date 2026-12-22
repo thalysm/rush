@@ -10,9 +10,12 @@
 //! until TEXTO          espera o título da página conter TEXTO (até 15 s)
 //! move X Y             ponteiro (px CSS da página)
 //! click X Y            clique com o botão esquerdo
+//! drag X Y X2 Y2       arrasta com o botão esquerdo
 //! wheel DY             roda
 //! type TEXTO           digita tecla por tecla
-//! key TECLA            uma tecla (`Tab`, `Shift+Tab`)
+//! key TECLA            uma tecla (`Tab`, `Shift+Tab`, `Ctrl+z`)
+//! paste TEXTO          cola (`\n` quebra a linha)
+//! compose TEXTO        texto provisório do IME; `commit TEXTO` o termina
 //! pixel X Y            cor composta no ponto
 //! frames               os quadros da aba (sem medidas)
 //! kill N               derruba o processo do quadro N
@@ -38,6 +41,7 @@ struct Drive {
 
 enum Heard {
     Title(String),
+    Copy(String),
     /// A página pede outro endereço ou, sem ele, para recarregar.
     Go(Option<String>),
 }
@@ -67,6 +71,7 @@ impl Drive {
                     disposition: Disposition::Current,
                 } => Some(Heard::Go(Some(url.clone()))),
                 ToBrowser::Reload => Some(Heard::Go(None)),
+                ToBrowser::Copy(t) => Some(Heard::Copy(t.clone())),
                 _ => None,
             });
             for t in std::mem::take(&mut self.s.top) {
@@ -74,6 +79,7 @@ impl Drive {
             }
             match r {
                 Ok(Heard::Title(t)) => self.title = t,
+                Ok(Heard::Copy(t)) => self.out.push_str(&format!("copiado: {t:?}\n")),
                 Ok(Heard::Go(url)) => {
                     let url = url.unwrap_or_else(|| self.url.clone());
                     self.go(&url);
@@ -106,14 +112,16 @@ impl Drive {
     }
 
     fn key(&mut self, name: &str, text: &str) {
-        let (shift, key) = match name.strip_prefix("Shift+") {
-            Some(k) => (true, k),
-            None => (false, name),
-        };
-        let mods = Mods {
-            shift,
-            ..Mods::default()
-        };
+        let (mut mods, mut key) = (Mods::default(), name);
+        while let Some((m, k)) = key.split_once('+').filter(|(_, k)| !k.is_empty()) {
+            match m.to_ascii_lowercase().as_str() {
+                "shift" => mods.shift = true,
+                "ctrl" => mods.ctrl = true,
+                "alt" => mods.alt = true,
+                _ => break,
+            }
+            key = k;
+        }
         self.input(InputEvent::KeyDown {
             key: key.into(),
             code: String::new(),
@@ -165,6 +173,26 @@ impl Drive {
                 self.run(60)?;
                 self.input(InputEvent::MouseUp { x, y, button, mods });
             }
+            // drag x0 y0 x1 y1
+            "drag" => {
+                let (button, mods) = (Button::Left, Mods::default());
+                let at = |k: f32| (n(0) + (n(2) - n(0)) * k, n(1) + (n(3) - n(1)) * k);
+                let (x, y) = at(0.0);
+                self.input(InputEvent::MouseMove { x, y });
+                self.input(InputEvent::MouseDown { x, y, button, mods });
+                for i in 1..=8 {
+                    let (x, y) = at(i as f32 / 8.0);
+                    self.input(InputEvent::MouseMove { x, y });
+                    self.run(16)?;
+                }
+                let (x, y) = at(1.0);
+                self.input(InputEvent::MouseUp { x, y, button, mods });
+            }
+            "paste" => self.input(InputEvent::Paste(rest.replace("\\n", "\n"))),
+            "compose" | "commit" => self.input(InputEvent::Compose {
+                text: rest.into(),
+                commit: op == "commit",
+            }),
             "wheel" => self.input(InputEvent::Wheel {
                 dy: n(0),
                 smooth: false,

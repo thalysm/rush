@@ -29,9 +29,9 @@ pub use rush_dom::{Change, Document};
 pub use rush_font::FaceDescriptor;
 pub use rush_gfx::{Color, DisplayItem, Image, TextMeasurer};
 pub use rush_layout::{
-    collect_text_runs, extract_selected_text, hit_test_text, hit_test_text_strict, img_key,
-    select_all_range, selection_rects, word_range_at, Images, LayoutTree, LinkArea, Picture,
-    TextPos, TextRun,
+    collect_text_runs, document_runs, extract_selected_text, hit_test_text, hit_test_text_strict,
+    img_key, select_all_range, selection_rects, word_range_at, Images, LayoutTree, LinkArea,
+    Picture, TextPos, TextRun,
 };
 
 use rush_css::{parse_stylesheet, FontSrc, MediaEnv, Stylesheet, Value};

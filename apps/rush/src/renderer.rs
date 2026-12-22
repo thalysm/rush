@@ -2290,7 +2290,7 @@ impl Renderer {
         if let Some(clip) = out.clipboard {
             self.out.send(&ToBrowser::Copy(clip));
         }
-        if out.selection_cleared && clear_page_selection(p) {
+        if out.selection_cleared && forget_page_selection(p) {
             self.full = true;
         }
         if let Some(entries) = out.local_storage {
@@ -2952,6 +2952,7 @@ impl Renderer {
         };
         let mut text_focus = false;
         let mut js_cleared_sel = false;
+        let mut keeps_sel = false;
         if button == Button::Left {
             self.press(Some((x, y)));
         }
@@ -2959,7 +2960,8 @@ impl Renderer {
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
                 self.fonts.set_scope(Some(p.font_owner));
-                let _ = js.mouse_down(&mut p.page, x, y, b, mods(m), view, &*self.fonts);
+                let ok = js.mouse_down(&mut p.page, x, y, b, mods(m), view, &*self.fonts);
+                keeps_sel = !ok || js.click_keeps_selection();
                 text_focus = js.has_text_focus(&p.page);
                 js_cleared_sel = js.take_selection_cleared();
             }
@@ -2967,7 +2969,7 @@ impl Renderer {
         if button != Button::Left {
             if js_cleared_sel {
                 if let Some(p) = self.page.as_mut() {
-                    if clear_page_selection(p) {
+                    if forget_page_selection(p) {
                         self.full = true;
                     }
                 }
@@ -2981,9 +2983,20 @@ impl Renderer {
             p.sel_dragging = false;
             p.sel_moved = false;
             p.sel_last_click = None;
-            if clear_page_selection(p) {
+            // A seleção nova é do lugar em que se digita.
+            let had = if js_cleared_sel {
+                forget_page_selection(p)
+            } else {
+                !keeps_sel && clear_page_selection(p)
+            };
+            if had {
                 self.full = true;
             }
+            return;
+        }
+        if keeps_sel {
+            p.sel_dragging = false;
+            p.sel_moved = true;
             return;
         }
         let doc_x = x;
@@ -3037,7 +3050,8 @@ impl Renderer {
                 was_dragged = p.sel_moved;
                 p.sel_dragging = false;
                 p.sel_moved = false;
-                if !was_dragged && clear_page_selection(p) {
+                let own = p.sel_anchor.is_some() || !p.sel_text.is_empty();
+                if !was_dragged && own && clear_page_selection(p) {
                     self.full = true;
                 }
             }
@@ -3046,7 +3060,7 @@ impl Renderer {
             if let Some(js) = p.js.as_mut() {
                 self.fonts.set_scope(Some(p.font_owner));
                 let ok = js.mouse_up(&mut p.page, x, y, b, mods(m), view, &*self.fonts);
-                if js.take_selection_cleared() && clear_page_selection(p) {
+                if js.take_selection_cleared() && forget_page_selection(p) {
                     self.full = true;
                 }
                 if !ok {
@@ -4269,21 +4283,30 @@ fn ensure_text_runs(p: &mut PageState, fonts: &Fonts) {
     if p.text_runs_gen != p.generation {
         p.text_runs = p.live.as_ref().map_or_else(Vec::new, |live| {
             fonts.set_scope(Some(p.font_owner));
-            rush_engine::collect_text_runs(&live.tree.items, fonts)
+            let mut runs = rush_engine::document_runs(&live.tree, fonts);
+            runs.retain(|r| !r.fixed && !r.text.is_empty() && r.selectable());
+            runs
         });
         p.text_runs_gen = p.generation;
     }
 }
 
+/// Desfaz a seleção do mouse, na tela e para a página.
 fn clear_page_selection(p: &mut PageState) -> bool {
+    let had = forget_page_selection(p);
+    if let Some(js) = p.js.as_mut() {
+        js.select_text(&mut p.page, String::new(), None);
+    }
+    had
+}
+
+/// Só na tela: a página já tem outra seleção, ou nenhuma.
+fn forget_page_selection(p: &mut PageState) -> bool {
     let had = !p.sel_rects.is_empty() || !p.sel_text.is_empty() || p.sel_anchor.is_some();
     p.sel_anchor = None;
     p.sel_focus = None;
     p.sel_rects.clear();
     p.sel_text.clear();
-    if let Some(js) = p.js.as_mut() {
-        js.set_selection_text(String::new());
-    }
     had
 }
 
@@ -4299,7 +4322,9 @@ fn apply_page_selection(p: &mut PageState, a: TextPos, b: TextPos, fonts: &Fonts
         p.sel_text = rush_engine::extract_selected_text(&p.text_runs, a, b);
     }
     if let Some(js) = p.js.as_mut() {
-        js.set_selection_text(p.sel_text.clone());
+        let spot = |t: TextPos| p.text_runs.get(t.run_idx)?.spot(t.byte_idx);
+        let at = spot(a).zip(spot(b)).filter(|_| a != b);
+        js.select_text(&mut p.page, p.sel_text.clone(), at);
     }
 }
 

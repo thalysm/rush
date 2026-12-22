@@ -1,6 +1,262 @@
 //! Seleção de texto sobre itens `DisplayItem::Text` da lista de pintura.
 
-use rush_gfx::{DisplayItem, FontSpec, Rect, TextMeasurer};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rush_dom::NodeId;
+use rush_gfx::{Color, DisplayItem, FontSpec, Rect, TextMeasurer};
+use rush_style::{ComputedStyle, PseudoElement};
+
+use crate::LayoutTree;
+
+/// Cor do trecho selecionado, sem `::selection`.
+pub(crate) const COLOR: Color = Color::rgba(76, 132, 255, 95);
+
+/// De onde veio um pedaço do texto pintado: os bytes `at..at+len` do que
+/// aparece são os bytes `raw..raw+raw_len` do nó de texto. Com tamanhos
+/// iguais, um a um; diferentes, o trecho é um sinal só (espaços juntados,
+/// tabulação). Num elemento (`<br>`, imagem), `raw` 0 é antes dele e 1,
+/// depois.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextPiece {
+    pub node: NodeId,
+    pub at: u32,
+    pub len: u32,
+    pub raw: u32,
+    pub raw_len: u32,
+}
+
+impl TextPiece {
+    pub fn raw_end(&self) -> u32 {
+        self.raw + self.raw_len
+    }
+
+    /// Byte do texto pintado em que está o byte `raw` do nó.
+    pub fn shown(&self, raw: u32) -> u32 {
+        let k = raw.clamp(self.raw, self.raw_end()) - self.raw;
+        if self.len == self.raw_len {
+            self.at + k
+        } else if k >= self.raw_len && k > 0 {
+            self.at + self.len
+        } else {
+            self.at
+        }
+    }
+
+    /// O contrário de [`TextPiece::shown`].
+    pub fn raw_of(&self, at: u32) -> u32 {
+        let k = at.clamp(self.at, self.at + self.len) - self.at;
+        if self.len == self.raw_len {
+            self.raw + k
+        } else if k * 2 > self.len {
+            self.raw_end()
+        } else {
+            self.raw
+        }
+    }
+}
+
+/// De onde veio um texto pintado inteiro.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+    pub pieces: Arc<[TextPiece]>,
+    /// O bloco cujas linhas o texto forma.
+    pub block: NodeId,
+    /// Sem `user-select: none`: a pessoa pode selecionar.
+    pub selectable: bool,
+    /// Quebras de linha obrigatórias entre o texto anterior do bloco e este.
+    pub breaks: u8,
+    /// O bloco é um parágrafo: o texto copiado leva uma linha em branco.
+    pub paragraph: bool,
+}
+
+/// Origem de um `DisplayItem::Text` da árvore pronta.
+#[derive(Clone, Debug)]
+pub struct TextSource {
+    /// Na lista `fixed` (senão em `items`).
+    pub fixed: bool,
+    pub index: usize,
+    pub clip: Option<Rect>,
+    pub origin: Origin,
+}
+
+/// Largura do texto até o byte `to`, que pode passar do fim: a linha não
+/// pinta os espaços do fim dela.
+fn width_to(m: &dyn TextMeasurer, text: &str, font: &FontSpec, to: usize) -> f32 {
+    if to == 0 {
+        return 0.0;
+    }
+    if to > text.len() {
+        return m.advance(text, font) + m.advance(" ", font) * (to - text.len()) as f32;
+    }
+    let mut to = to;
+    while !text.is_char_boundary(to) {
+        to -= 1;
+    }
+    m.advance(&text[..to], font)
+}
+
+/// A seleção do documento, para o layout pintar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    /// Bytes selecionados de cada nó (num `<br>`, `0..1`).
+    pub ranges: HashMap<NodeId, (u32, u32)>,
+    /// Onde o cursor fica, na ordem de preferência: vale o primeiro ponto
+    /// que tenha texto na tela.
+    pub caret: Vec<(NodeId, u32)>,
+}
+
+thread_local! {
+    static SHOWN: RefCell<Option<Rc<Shown>>> = const { RefCell::new(None) };
+}
+
+/// Troca a seleção que os próximos layouts pintam. `true` se mudou.
+pub fn show(v: Option<Shown>) -> bool {
+    SHOWN.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.as_deref() == v.as_ref() {
+            return false;
+        }
+        *s = v.map(Rc::new);
+        true
+    })
+}
+
+pub(crate) fn shown() -> Option<Rc<Shown>> {
+    SHOWN.with(|s| s.borrow().clone())
+}
+
+/// O melhor pedaço para o ponto `(node, raw)`: o que o contém (entre dois, o
+/// de baixo) ou o mais perto.
+pub fn piece_for<'p>(
+    all: impl Iterator<Item = (usize, &'p [TextPiece])>,
+    (node, raw): (NodeId, u32),
+) -> Option<usize> {
+    let mut best: Option<(u32, usize)> = None;
+    for (i, src) in all {
+        for p in src.iter().filter(|p| p.node == node) {
+            let far = p.raw.saturating_sub(raw) + raw.saturating_sub(p.raw_end());
+            if best.map_or(true, |b| far <= b.0) {
+                best = Some((far, i));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+impl Shown {
+    /// O item em que o cursor fica e o ponto que valeu.
+    pub(crate) fn caret_item<'p>(
+        &self,
+        all: impl Iterator<Item = (usize, &'p [TextPiece])> + Clone,
+    ) -> Option<(usize, (NodeId, u32))> {
+        self.caret
+            .iter()
+            .find_map(|&at| Some((piece_for(all.clone(), at)?, at)))
+    }
+
+    /// Fundo dos trechos selecionados de um texto.
+    pub(crate) fn marks(
+        &self,
+        d: &DisplayItem,
+        src: &[TextPiece],
+        s: Option<&ComputedStyle>,
+        m: &dyn TextMeasurer,
+    ) -> Vec<DisplayItem> {
+        let mut out = Vec::new();
+        let DisplayItem::Text {
+            x,
+            baseline,
+            text,
+            font,
+            ..
+        } = d
+        else {
+            return out;
+        };
+        if self.ranges.is_empty() {
+            return out;
+        }
+        let color = s
+            .and_then(|s| s.pseudo(PseudoElement::Selection))
+            .map(|p| p.background)
+            .filter(|c| !c.is_transparent())
+            .unwrap_or(COLOR);
+        let lm = m.line_metrics(font);
+        let mut spans: Vec<(f32, f32)> = Vec::new();
+        for p in src {
+            let Some(&(a, b)) = self.ranges.get(&p.node) else {
+                continue;
+            };
+            let (a, b) = (
+                a.max(p.raw),
+                b.min(p.raw_end().max(p.raw + u32::from(p.len == 0))),
+            );
+            if a >= b {
+                continue;
+            }
+            let x0 = width_to(m, text, font, p.shown(a) as usize);
+            // A quebra de linha selecionada aparece como um espaço.
+            let x1 = if p.len == 0 {
+                x0 + m.advance(" ", font)
+            } else {
+                width_to(m, text, font, p.shown(b) as usize)
+            };
+            match spans.last_mut() {
+                Some(l) if (l.1 - x0).abs() < 0.01 => l.1 = x1,
+                _ => spans.push((x0, x1)),
+            }
+        }
+        for (x0, x1) in spans {
+            let (top, h) = (*baseline - lm.ascent, lm.ascent + lm.descent);
+            out.push(DisplayItem::Rect {
+                rect: Rect::new(x + x0, top, x1 - x0, h),
+                color,
+            });
+        }
+        out
+    }
+
+    pub(crate) fn caret(
+        &self,
+        d: &DisplayItem,
+        src: &[TextPiece],
+        at: (NodeId, u32),
+        s: Option<&ComputedStyle>,
+        m: &dyn TextMeasurer,
+    ) -> Option<DisplayItem> {
+        let DisplayItem::Text {
+            x,
+            baseline,
+            text,
+            font,
+            color,
+        } = d
+        else {
+            return None;
+        };
+        let rect = caret_rect(m, (*x, *baseline), text, font, src, at)?;
+        let color = s.map_or(*color, |s| s.inh().caret_color.unwrap_or(s.color));
+        Some(DisplayItem::Rect { rect, color })
+    }
+}
+
+/// O traço do cursor no ponto `at` de um texto pintado em `(x, base)`.
+fn caret_rect(
+    m: &dyn TextMeasurer,
+    (x, base): (f32, f32),
+    text: &str,
+    font: &FontSpec,
+    src: &[TextPiece],
+    at: (NodeId, u32),
+) -> Option<Rect> {
+    let i = piece_for(src.chunks(1).enumerate(), at)?;
+    let cx = x + width_to(m, text, font, src[i].shown(at.1) as usize);
+    let lm = m.line_metrics(font);
+    Some(Rect::new(cx, base - lm.ascent, 1.0, lm.ascent + lm.descent))
+}
 
 /// Um trecho contínuo de texto pintado na lista de exibição (em coordenadas do documento).
 #[derive(Clone, Debug)]
@@ -12,6 +268,205 @@ pub struct TextRun {
     pub width: f32,
     pub text: Box<str>,
     pub font: FontSpec,
+    /// Origem no documento (só em [`document_runs`]).
+    pub src: Option<Origin>,
+    pub clip: Option<Rect>,
+    pub fixed: bool,
+}
+
+impl TextRun {
+    fn new(
+        d: &DisplayItem,
+        m: &dyn TextMeasurer,
+        src: Option<Origin>,
+        clip: Option<Rect>,
+        fixed: bool,
+    ) -> Option<TextRun> {
+        let DisplayItem::Text {
+            x,
+            baseline,
+            text,
+            font,
+            ..
+        } = d
+        else {
+            return None;
+        };
+        let lm = m.line_metrics(font);
+        Some(TextRun {
+            x: *x,
+            baseline: *baseline,
+            top: *baseline - lm.ascent,
+            height: (lm.ascent + lm.descent).max(font.size),
+            width: m.advance(text, font),
+            text: text.clone(),
+            font: *font,
+            src,
+            clip,
+            fixed,
+        })
+    }
+
+    pub fn pieces(&self) -> &[TextPiece] {
+        self.src.as_ref().map(|o| &*o.pieces).unwrap_or_default()
+    }
+
+    /// O lugar do documento em que está o byte `at` do trecho.
+    pub fn spot(&self, at: usize) -> Option<(NodeId, u32)> {
+        let at = at as u32;
+        let src = self.pieces();
+        let p = src.iter().find(|p| at < p.at + p.len).or(src.last())?;
+        Some((p.node, p.raw_of(at)))
+    }
+
+    pub fn selectable(&self) -> bool {
+        self.src.as_ref().map_or(true, |o| o.selectable)
+    }
+
+    pub fn block(&self) -> NodeId {
+        self.src.as_ref().map_or(NodeId::ROOT, |o| o.block)
+    }
+
+    /// O traço do cursor no ponto `(nó, byte)`, que está neste trecho.
+    pub fn caret(&self, m: &dyn TextMeasurer, at: (NodeId, u32)) -> Option<Rect> {
+        let from = (self.x, self.baseline);
+        caret_rect(m, from, &self.text, &self.font, self.pieces(), at)
+    }
+
+    /// O ponto do documento mais perto da coluna `x`.
+    pub fn point_at(&self, x: f32, m: &dyn TextMeasurer) -> Option<(NodeId, u32)> {
+        let src = self.pieces();
+        let end = src.iter().map(|p| p.at + p.len).max()?;
+        let mut best = (f32::INFINITY, 0u32);
+        let mut near = |b: u32| {
+            let d = (self.x + width_to(m, &self.text, &self.font, b as usize) - x).abs();
+            if d < best.0 {
+                best = (d, b);
+            }
+        };
+        let len = self.text.len() as u32;
+        // Um emoji ou uma letra com acento composto não se parte.
+        let mut b = 0;
+        for g in rush_unicode::grapheme::graphemes(&self.text) {
+            near(b);
+            b += g.len() as u32;
+        }
+        (len..=end).for_each(&mut near);
+        let b = best.1;
+        let p = src
+            .iter()
+            .find(|p| p.at <= b && b < p.at + p.len)
+            .or_else(|| src.iter().rev().find(|p| p.at + p.len <= b))
+            .or(src.first())?;
+        Some((p.node, p.raw_of(b)))
+    }
+
+    /// Caixas dos bytes `a..b` de `node` que estão neste trecho.
+    pub fn rects(&self, m: &dyn TextMeasurer, node: NodeId, a: u32, b: u32) -> Vec<Rect> {
+        let mut out: Vec<Rect> = Vec::new();
+        for p in self.pieces().iter().filter(|p| p.node == node) {
+            let (a, b) = (a.max(p.raw), b.min(p.raw_end()));
+            if a > b || (a == b && p.raw_len > 0) {
+                continue;
+            }
+            let x0 = width_to(m, &self.text, &self.font, p.shown(a) as usize);
+            let x1 = width_to(m, &self.text, &self.font, p.shown(b) as usize);
+            match out.last_mut() {
+                Some(r) if (r.right() - self.x - x0).abs() < 0.01 => r.w = self.x + x1 - r.x,
+                _ => out.push(Rect::new(self.x + x0, self.top, x1 - x0, self.height)),
+            }
+        }
+        out
+    }
+}
+
+/// O que separa dois trechos seguidos no texto copiado: linhas quebradas só
+/// por falta de espaço voltam a ser uma.
+fn joint(a: &TextRun, b: &TextRun) -> String {
+    let level = (a.baseline - b.baseline).abs() <= 2.0;
+    let (Some(x), Some(y)) = (&a.src, &b.src) else {
+        return if !level {
+            "\n".into()
+        } else if b.x - a.right() > 1.5 {
+            " ".into()
+        } else {
+            String::new()
+        };
+    };
+    if x.block != y.block {
+        // Células da mesma linha, como no Chrome.
+        return match (level, x.paragraph) {
+            (true, _) => "\t",
+            (false, true) => "\n\n",
+            (false, false) => "\n",
+        }
+        .into();
+    }
+    if y.breaks > 0 {
+        return "\n".repeat(y.breaks as usize);
+    }
+    let (p, q) = (x.pieces.last(), y.pieces.first());
+    let lost = match (p, q) {
+        (Some(p), Some(q)) if p.node == q.node => q.raw > p.raw_end(),
+        (_, Some(q)) => q.raw > 0,
+        _ => false,
+    };
+    if lost {
+        " ".into()
+    } else {
+        String::new()
+    }
+}
+
+/// O texto dos bytes `ranges` de cada nó, como aparece na tela.
+pub fn selected_text(runs: &[TextRun], ranges: &HashMap<NodeId, (u32, u32)>) -> String {
+    let mut out = String::new();
+    let mut last: Option<&TextRun> = None;
+    for r in runs {
+        let mut part = String::new();
+        for p in r.pieces() {
+            let Some(&(a, b)) = ranges.get(&p.node) else {
+                continue;
+            };
+            let (a, b) = (a.max(p.raw), b.min(p.raw_end()));
+            if a >= b {
+                continue;
+            }
+            for k in p.shown(a)..p.shown(b) {
+                let k = k as usize;
+                match r.text.get(k..) {
+                    Some("") | None if k >= r.text.len() => part.push(' '),
+                    Some(t) => part.extend(t.chars().next()),
+                    None => {}
+                }
+            }
+        }
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(l) = last {
+            out.push_str(&joint(l, r));
+        }
+        out.push_str(&part);
+        last = Some(r);
+    }
+    out
+}
+
+/// Os textos da árvore que vêm do documento, com a origem de cada um. Os
+/// lugares editáveis sem texto entram com o texto vazio.
+pub fn document_runs(tree: &LayoutTree, m: &dyn TextMeasurer) -> Vec<TextRun> {
+    let run = |t: &TextSource| {
+        let list = if t.fixed { &tree.fixed } else { &tree.items };
+        TextRun::new(
+            list.get(t.index)?,
+            m,
+            Some(t.origin.clone()),
+            t.clip,
+            t.fixed,
+        )
+    };
+    tree.texts.iter().filter_map(run).collect()
 }
 
 impl TextRun {
@@ -33,36 +488,11 @@ pub struct TextPos {
 
 /// Extrai todos os trechos de texto não vazios de uma lista de exibição.
 pub fn collect_text_runs(items: &[DisplayItem], m: &dyn TextMeasurer) -> Vec<TextRun> {
-    let mut runs = Vec::new();
-    for item in items {
-        let DisplayItem::Text {
-            x,
-            baseline,
-            text,
-            font,
-            ..
-        } = item
-        else {
-            continue;
-        };
-        if text.is_empty() {
-            continue;
-        }
-        let lm = m.line_metrics(font);
-        let height = (lm.ascent + lm.descent).max(font.size);
-        let top = *baseline - lm.ascent;
-        let width = m.advance(text, font);
-        runs.push(TextRun {
-            x: *x,
-            baseline: *baseline,
-            top,
-            height,
-            width,
-            text: text.clone(),
-            font: *font,
-        });
-    }
-    runs
+    items
+        .iter()
+        .filter_map(|d| TextRun::new(d, m, None, None, false))
+        .filter(|r| !r.text.is_empty())
+        .collect()
 }
 
 /// Encontra a fronteira de caractere em `run` mais próxima de `x`.
@@ -281,20 +711,19 @@ pub fn extract_selected_text(runs: &[TextRun], a: TextPos, b: TextPos) -> String
         }
         let slice = &run.text[from..to];
         if i > start.run_idx && !out.is_empty() && !slice.is_empty() {
-            let prev = &runs[i - 1];
-            if (run.baseline - prev.baseline).abs() > 2.0 {
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-            } else {
-                let prev_ends_ws = out.chars().next_back().is_some_and(char::is_whitespace);
-                let cur_starts_ws = slice.chars().next().is_some_and(char::is_whitespace);
-                if !prev_ends_ws && !cur_starts_ws && (run.x - prev.right()) > 1.5 {
-                    out.push(' ');
-                }
+            let gap = joint(&runs[i - 1], run);
+            let ends_ws = out.chars().next_back().is_some_and(char::is_whitespace);
+            let starts_ws = slice.chars().next().is_some_and(char::is_whitespace);
+            if gap != " " || !(ends_ws || starts_ws) {
+                out.push_str(&gap);
             }
         }
         out.push_str(slice);
+        // Espaços que a linha não pinta (antes de um elemento, no fim dela).
+        if i < end.run_idx && to == run.text.len() {
+            let shown = run.pieces().last().map_or(0, |p| (p.at + p.len) as usize);
+            out.extend(std::iter::repeat(' ').take(shown.saturating_sub(to)));
+        }
     }
     out
 }

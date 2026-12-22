@@ -342,6 +342,10 @@ fn clip_rect(slot: &FrameSlot) -> Rect {
 fn mix(page: u32, c: u32, hole: bool, opaque: bool, alpha: bool) -> u32 {
     let chan = |v: u32, s: u32| (v >> s) & 0xff;
     let div = |v: u32| (v + 127) / 255;
+    // As caixas novas chegam antes da página pintada com elas: cor onde só
+    // cabia preto é a pintura anterior, sem buraco.
+    let top = [16, 8, 0].map(|s| chan(page, s)).into_iter().max();
+    let hole = hole && top.unwrap_or(0) + (page >> 24) <= 257;
     // Num quadro sem fundo próprio, o byte alto da página é a cobertura
     // dela; a transparência do que está por cima conta como total.
     let (t, page_a) = if hole || !alpha {

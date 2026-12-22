@@ -796,8 +796,17 @@ impl PageJs {
         self.web.take_clipboard()
     }
 
-    pub fn set_selection_text(&mut self, text: String) {
-        self.web.set_selection_text(text);
+    pub fn select_text(
+        &mut self,
+        page: &mut Page,
+        text: String,
+        at: Option<((rush_dom::NodeId, u32), (rush_dom::NodeId, u32))>,
+    ) {
+        self.web.select_text(page, text, at);
+    }
+
+    pub fn click_keeps_selection(&self) -> bool {
+        self.web.click_keeps_selection()
     }
 
     /// Elemento pintado sob o ponteiro (alvo do próximo evento de mouse).
@@ -851,6 +860,7 @@ impl PageJs {
             .collect();
         self.web
             .set_boxes(page, live.tree.height, boxes, &live.tree.scrolls);
+        self.web.set_texts(page, &live.tree);
     }
 
     /// O motor refez o layout do zero: as caixas voltam para onde estavam.

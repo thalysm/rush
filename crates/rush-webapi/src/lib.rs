@@ -28,6 +28,7 @@ mod computed;
 pub mod debugger;
 mod devtools;
 mod dom;
+mod edit;
 mod embedder;
 mod eme;
 mod encoding;
@@ -43,6 +44,7 @@ mod net;
 mod nodes;
 mod platform;
 mod ranges;
+mod rendered;
 mod resolved;
 mod scripts;
 mod select;
@@ -108,6 +110,8 @@ const WEBGL: &str = include_str!("webgl.js");
 /// nas marcas `@rede:...@`), montado uma vez.
 /// Nós, componentes, travessias e CSSOM, colados nas marcas do prelúdio.
 const DOM: &str = include_str!("dom.js");
+/// Edição de texto rico e área de transferência.
+const EDIT: &str = include_str!("edit.js");
 const CSSOM: &str = include_str!("cssom.js");
 const SVG: &str = include_str!("svg.js");
 /// Interfaces menores: listas de arquivos, formulários, desempenho...
@@ -123,6 +127,7 @@ fn prelude_source() -> &'static str {
         let mut out = String::with_capacity(
             PRELUDE.len()
                 + DOM.len()
+                + EDIT.len()
                 + CSSOM.len()
                 + SVG.len()
                 + IFACES.len()
@@ -143,6 +148,7 @@ fn prelude_source() -> &'static str {
         for line in PRELUDE.split_inclusive('\n') {
             if line.trim_start().starts_with("// @dom:nos@") {
                 out.push_str(DOM);
+                out.push_str(EDIT);
             } else if line.trim_start().starts_with("// @dom:svg@") {
                 out.push_str(SVG);
             } else if line.trim_start().starts_with("// @dom:interfaces@") {
@@ -375,6 +381,7 @@ impl WebRuntime {
     fn exit(&mut self, page: &mut Page) {
         self.rt.debug_end_turn();
         let mut s = state::uninstall();
+        edit::publish(&mut s);
         sheets::ensure(&mut s);
         std::mem::swap(&mut s.images, &mut page.images);
         crate::canvas::sync_to_page(&mut s, &mut page.images);
@@ -756,6 +763,11 @@ impl WebRuntime {
         s.rendered_sheets_gen = s.sheets_gen;
     }
 
+    /// A árvore que está na tela, para saber onde cai o cursor de quem edita.
+    pub fn set_texts(&mut self, page: &Page, tree: &LayoutTree) {
+        edit::note_tree(self.st_mut(), page.doc.epoch(), tree);
+    }
+
     /// Chegaram fontes ou imagens: o layout síncrono guardado não vale mais.
     pub fn layout_inputs_changed(&mut self) {
         geom::forget_layout(self.st_mut());
@@ -783,9 +795,11 @@ impl WebRuntime {
     /// [`WebRuntime::set_boxes`] seguem valendo para o documento atual.
     pub fn boxes_unchanged(&mut self, page: &Page) {
         let epoch = page.doc.epoch();
-        if let Some((e, _)) = self.st_mut().boxes.as_mut() {
+        let s = self.st_mut();
+        if let Some((e, _)) = s.boxes.as_mut() {
             *e = epoch;
         }
+        edit::map_unchanged(s, epoch);
     }
 
     /// Algum script usou geometria (`getBoundingClientRect`, observadores):
@@ -1060,6 +1074,12 @@ impl WebRuntime {
                 });
             });
         }
+        if edit::dragging(self.st()) {
+            self.inside(page, |rt| {
+                edit::drag(rt, (x, y));
+                with(dom::sync_caret);
+            });
+        }
         if let Some(range_id) = self.st().active_range {
             self.inside(page, |rt| {
                 update_range_from_x(rt, range_id, x, false);
@@ -1272,6 +1292,7 @@ impl WebRuntime {
                 true,
             );
             let ok = p_ok && m_ok;
+            with(|s| s.edit.keeps = edit::keeps_selection(s, target));
             if button == Button::Left && ok {
                 let focus_target = find_focus_target(target);
                 dom::set_focus_node(rt, focus_target, false);
@@ -1291,6 +1312,13 @@ impl WebRuntime {
                         scrub_media_from_x(target, x);
                     } else if let Some(sel) = with(|s| select::enabled_at(s, target)) {
                         select::press(sel, target, mods);
+                    } else if let Some(root) = with(|s| {
+                        edit::focused_host(s).filter(|_| ft == target || s.focused == Some(ft))
+                    }) {
+                        // Uma ilha `contenteditable=false` não recebe o cursor.
+                        if with(|s| edit::host_of(&s.doc, target) == Some(root)) {
+                            edit::press(rt, root, (x, y), mods);
+                        }
                     } else if with(|s| dom::is_editable_or_select(&s.doc, ft)) {
                         let double = with(|s| {
                             s.last_click.as_ref().is_some_and(|(t, lx, ly, ln)| {
@@ -1321,6 +1349,7 @@ impl WebRuntime {
         mods: Modifiers,
     ) -> bool {
         self.st_mut().drag_field = None;
+        edit::release(self.st_mut());
         if self.st().select.pressing() {
             self.inside(page, |rt| {
                 select::release(rt);
@@ -1397,6 +1426,8 @@ impl WebRuntime {
             {
                 fields::clicked(target, (x, y));
             }
+            // Dentro de um lugar editável, um link é só texto.
+            let ok = ok && (b == 2 || with(|s| edit::host_of(&s.doc, target).is_none()));
             if b == 0 {
                 let now = std::time::Instant::now();
                 let is_dbl = with(|s| {
@@ -1503,8 +1534,14 @@ impl WebRuntime {
             let ty = rt.new_string(if down { "keydown" } else { "keyup" });
             let r = dom::call_hook(rt, "input", &[kind, t, ty, init]);
             let mut ok = !matches!(r, Value::Bool(false));
-            if down && ok && handle_default_key(rt, target, key, text, mods) {
-                ok = false;
+            if down && ok {
+                // O tratador pode ter mudado o foco: a letra vai para lá.
+                let target = with(|s| {
+                    let f = s.focused.filter(|f| s.doc.is_connected(*f));
+                    f.or_else(|| s.doc.body()).unwrap_or(target)
+                });
+                ok = key_press(rt, target, key, code, text, repeat, mods)
+                    && !handle_default_key(rt, target, key, text, mods);
             }
             checkpoint(rt);
             scripts::pump(rt);
@@ -1519,8 +1556,10 @@ impl WebRuntime {
             return;
         }
         self.inside(page, |rt| {
-            if let Some(f) = with(|s| s.focused.filter(|f| s.doc.is_connected(*f))) {
-                insert_text_into(rt, f, text);
+            if let Some(root) = with(|s| edit::focused_host(s)) {
+                edit::command(rt, root, "insertText", Some(text), None);
+            } else if let Some(f) = with(|s| s.focused.filter(|f| s.doc.is_connected(*f))) {
+                insert_text_into(rt, f, text, "insertText", false);
             }
             checkpoint(rt);
             scripts::pump(rt);
@@ -1528,21 +1567,26 @@ impl WebRuntime {
         });
     }
 
-    /// Cola texto da área de transferência no elemento editável em foco.
+    /// Cola texto da área de transferência: o evento `paste` e, se a página
+    /// não o tratar, o texto no lugar editável em foco.
     pub fn paste(&mut self, page: &mut Page, text: &str) {
         if text.is_empty() {
             return;
         }
         self.inside(page, |rt| {
-            if let Some(f) = with(|s| s.focused.filter(|f| s.doc.is_connected(*f))) {
+            let t = rt.new_string(text);
+            let go = matches!(dom::call_hook(rt, "paste", &[t]), Value::Bool(true));
+            let f = with(|s| s.focused.filter(|f| go && s.doc.is_connected(*f)));
+            if let Some(f) = f {
                 let single_line = with(|s| s.doc.is_tag(f, "input"));
                 let clean = if single_line {
-                    text.replace(['\r', '\n'], " ")
+                    text.replace("\r\n", " ").replace(['\r', '\n'], " ")
                 } else {
                     text.replace("\r\n", "\n")
                 };
-                insert_text_into(rt, f, &clean);
+                insert_text_into(rt, f, &clean, "insertFromPaste", false);
             }
+            with(edit::reveal);
             checkpoint(rt);
             scripts::pump(rt);
             with(dom::sync_caret);
@@ -1554,12 +1598,29 @@ impl WebRuntime {
         self.st_mut().clipboard_out.take()
     }
 
-    /// Atualiza o texto selecionado na página (para `window.getSelection()`).
-    pub fn set_selection_text(&mut self, text: String) {
-        let s = self.st_mut();
-        s.selection_text = text;
-        s.selection_seq += 1;
-        s.selection_cleared = false;
+    /// A pessoa selecionou texto da página com o mouse: o texto e as pontas
+    /// (nó e byte, ver `TextRun::spot`), da âncora ao foco. `None` desfaz.
+    pub fn select_text(
+        &mut self,
+        page: &mut Page,
+        text: String,
+        at: Option<((NodeId, u32), (NodeId, u32))>,
+    ) {
+        let s = self.st();
+        if at.is_none() && s.edit.sel.is_none() && s.selection_text.is_empty() {
+            return;
+        }
+        self.inside(page, |rt| {
+            with(|s| edit::page_selected(s, text, at));
+            dom::call_hook(rt, "pageSelected", &[]);
+            with(dom::sync_caret);
+        });
+    }
+
+    /// O último clique caiu onde a seleção não muda (um botão, um texto com
+    /// `user-select: none`).
+    pub fn click_keeps_selection(&self) -> bool {
+        self.st().edit.keeps
     }
 
     /// Texto selecionado na página atualmente sincronizado com o JS.
@@ -2126,6 +2187,7 @@ fn setup(rt: &mut Runtime) {
     nodes::install(rt, n);
     sheets::install(rt, n);
     ranges::install(rt, n);
+    edit::install(rt, n);
     modules::install_loader(rt);
     let wasm_ctx = wasm::install(rt);
     with(|s| s.wasm = wasm_ctx);
@@ -2915,6 +2977,15 @@ fn handle_default_key(
         return true;
     }
 
+    let ctrl = mods.ctrl || mods.meta;
+    if let Some(root) = with(|s| edit::focused_host(s)) {
+        return edit::key(rt, root, key, text, mods);
+    }
+    let clip = key.eq_ignore_ascii_case("c") || key.eq_ignore_ascii_case("x");
+    if ctrl && !mods.alt && clip {
+        return edit::copy(rt, key.eq_ignore_ascii_case("x"));
+    }
+
     let info = with(|s| {
         let e = s.doc.element(target)?;
         if rush_style::fields::disabled(&s.doc, target) {
@@ -2927,10 +2998,9 @@ fn handle_default_key(
         } else {
             String::new()
         };
-        let ce = dom::is_contenteditable(&s.doc, target);
-        Some((tag, ty, ro, ce))
+        Some((tag, ty, ro))
     });
-    let Some((tag, ty, readonly, contenteditable)) = info else {
+    let Some((tag, ty, readonly)) = info else {
         return false;
     };
 
@@ -3015,26 +3085,13 @@ fn handle_default_key(
         return false;
     }
 
-    let is_text =
-        tag == "textarea" || (tag == "input" && dom::is_text_input_type(&ty)) || contenteditable;
+    let is_text = tag == "textarea" || (tag == "input" && dom::is_text_input_type(&ty));
     if !is_text {
         return false;
     }
 
-    let ctrl = mods.ctrl || mods.meta;
-    if date.is_some() {
-        if ctrl && key.eq_ignore_ascii_case("c") {
-            with(|s| {
-                let v = fields::value_of(s, target);
-                if !v.is_empty() {
-                    s.clipboard_out = Some(v);
-                }
-            });
-            return true;
-        }
-        if key != "Enter" {
-            return false;
-        }
+    if date.is_some() && key != "Enter" {
+        return false;
     }
     if fields::move_key(target, key, mods) {
         return true;
@@ -3044,23 +3101,12 @@ fn handle_default_key(
         return true;
     }
     if matches!(key, "Backspace" | "Delete") {
-        if !readonly {
-            let next = with(|s| {
-                let (lo, hi) = fields::erase_range(s, target, key, ctrl)?;
-                let val = dom::editable_text(s, target);
-                let mut out = String::new();
-                out.extend(val.chars().take(lo));
-                out.extend(val.chars().skip(hi));
-                s.carets.insert(target, (lo, lo));
-                s.dirty_value = Some(target);
-                Some(out)
-            });
-            if let Some(v) = next {
-                dom::set_editable_text(rt, target, &v);
-                with(|s| fields::reveal(s, target));
-                dom::fire(rt, Target::Node(target), "input", true);
-            }
+        let back = key == "Backspace";
+        if !back && mods.shift && !ctrl {
+            return edit::copy(rt, true);
         }
+        let key = if back { "Backspace" } else { "Delete" };
+        fields::erase(rt, target, key, ctrl, false);
         return true;
     }
     if ctrl {
@@ -3072,35 +3118,9 @@ fn handle_default_key(
             });
             return true;
         }
-        if key.eq_ignore_ascii_case("c") || key.eq_ignore_ascii_case("x") {
-            let cut = key.eq_ignore_ascii_case("x") && !readonly;
-            if ty != "password" {
-                let copied = with(|s| {
-                    let val = dom::editable_text(s, target);
-                    let len = val.chars().count();
-                    let (a, b) = s.carets.get(&target).copied().unwrap_or((len, len));
-                    let (lo, hi) = (a.min(b).min(len), a.max(b).min(len));
-                    if lo == hi {
-                        return None;
-                    }
-                    let slice: String = val.chars().skip(lo).take(hi - lo).collect();
-                    s.clipboard_out = Some(slice);
-                    if cut {
-                        let mut new_val = String::new();
-                        new_val.extend(val.chars().take(lo));
-                        new_val.extend(val.chars().skip(hi));
-                        s.carets.insert(target, (lo, lo));
-                        s.dirty_value = Some(target);
-                        Some(new_val)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(new_val) = copied {
-                    dom::set_editable_text(rt, target, &new_val);
-                    dom::fire(rt, Target::Node(target), "input", true);
-                }
-            }
+        let undo = key.eq_ignore_ascii_case("z");
+        if (undo || key.eq_ignore_ascii_case("y")) && !mods.alt {
+            fields::time_travel(rt, target, undo && !mods.shift, false);
             return true;
         }
         return false;
@@ -3108,9 +3128,9 @@ fn handle_default_key(
 
     match key {
         "Enter" => {
-            if tag == "textarea" || contenteditable {
+            if tag == "textarea" {
                 if !readonly {
-                    insert_text_into(rt, target, "\n");
+                    insert_text_into(rt, target, "\n", "insertLineBreak", false);
                 }
             } else if tag == "input" {
                 let dirty = with(|s| {
@@ -3139,7 +3159,7 @@ fn handle_default_key(
                 ""
             };
             if !txt.is_empty() && !mods.alt && !readonly {
-                insert_text_into(rt, target, txt);
+                insert_text_into(rt, target, txt, "insertText", false);
                 return true;
             }
             false
@@ -3147,23 +3167,25 @@ fn handle_default_key(
     }
 }
 
-fn insert_text_into(rt: &mut Runtime, target: NodeId, text: &str) {
+/// Digita ou cola `text` no campo. `quiet`: sem `beforeinput`.
+fn insert_text_into(
+    rt: &mut Runtime,
+    target: NodeId,
+    text: &str,
+    kind: &'static str,
+    quiet: bool,
+) -> bool {
     if let Some(kind) = fields::date_kind(target) {
         fields::date_text(rt, target, kind, text);
-        return;
+        return true;
     }
-    let next = with(|s| {
+    if !with(|s| dom::is_editable_or_select(&s.doc, target) && !s.doc.is_tag(target, "select")) {
+        return false;
+    }
+    let data = (kind != "insertLineBreak").then_some(text);
+    fields::change(rt, target, kind, data, quiet, |s| {
         let e = s.doc.element(target)?;
-        if e.attr("readonly").is_some() {
-            return None;
-        }
-        if !dom::is_editable_or_select(&s.doc, target) || s.doc.is_tag(target, "select") {
-            return None;
-        }
-        let max = match &*e.tag {
-            "input" | "textarea" => e.attr("maxlength").and_then(|v| v.trim().parse().ok()),
-            _ => None,
-        };
+        let max: Option<usize> = e.attr("maxlength").and_then(|v| v.trim().parse().ok());
         let val = dom::editable_text(s, target);
         let mut text = fields::filter_typed(s, target, text);
         let len = val.chars().count();
@@ -3182,21 +3204,51 @@ fn insert_text_into(rt: &mut Runtime, target: NodeId, text: &str) {
                 })
                 .collect();
         }
-        if text.is_empty() {
-            return None;
-        }
-        let mut out = String::new();
-        out.extend(val.chars().take(lo));
-        out.push_str(&text);
-        out.extend(val.chars().skip(hi));
-        let new_pos = lo + text.chars().count();
-        s.carets.insert(target, (new_pos, new_pos));
-        s.dirty_value = Some(target);
-        Some(out)
-    });
-    if let Some(v) = next {
-        dom::set_editable_text(rt, target, &v);
-        with(|s| fields::reveal(s, target));
-        dom::fire(rt, Target::Node(target), "input", true);
+        (!text.is_empty()).then_some((lo, hi, text))
+    })
+}
+
+/// `keypress` das teclas que escrevem e do Enter. `false`: cancelado.
+fn key_press(
+    rt: &mut Runtime,
+    target: NodeId,
+    key: &str,
+    code: &str,
+    text: &str,
+    repeat: bool,
+    mods: Modifiers,
+) -> bool {
+    let ch = if key == "Enter" {
+        Some('\r')
+    } else {
+        let one = |t: &str| t.chars().next().filter(|c| !c.is_control());
+        one(text).or_else(|| one(key).filter(|_| key.chars().count() == 1))
+    };
+    let Some(ch) = ch.filter(|_| !mods.ctrl && !mods.meta && !mods.alt) else {
+        return true;
+    };
+    let init = rt.new_object();
+    let (k, c) = (rt.new_string(key), rt.new_string(code));
+    let n = Value::Number(f64::from(ch as u32));
+    for (name, v) in [
+        ("key", k),
+        ("code", c),
+        ("keyCode", n),
+        ("charCode", n),
+        ("repeat", Value::Bool(repeat)),
+        ("bubbles", Value::Bool(true)),
+        ("cancelable", Value::Bool(true)),
+        ("composed", Value::Bool(true)),
+    ] {
+        let _ = rt.set(init, name, v);
     }
+    set_mods(rt, init, mods);
+    let t = wrap::wrap(rt, target);
+    let args = [
+        rt.new_string("KeyboardEvent"),
+        t,
+        rt.new_string("keypress"),
+        init,
+    ];
+    !matches!(dom::call_hook(rt, "input", &args), Value::Bool(false))
 }

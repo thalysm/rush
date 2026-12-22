@@ -176,7 +176,7 @@ fn kind_of(c: char) -> CharKind {
     }
 }
 
-fn word_left(t: &[char], mut i: usize) -> usize {
+pub(crate) fn word_left(t: &[char], mut i: usize) -> usize {
     while i > 0 && kind_of(t[i - 1]) == CharKind::Space {
         i -= 1;
     }
@@ -190,7 +190,7 @@ fn word_left(t: &[char], mut i: usize) -> usize {
 }
 
 /// Começo da próxima palavra, como no Windows.
-fn word_right(t: &[char], mut i: usize) -> usize {
+pub(crate) fn word_right(t: &[char], mut i: usize) -> usize {
     if i < t.len() {
         let k = kind_of(t[i]);
         while i < t.len() && kind_of(t[i]) == k {
@@ -204,7 +204,7 @@ fn word_right(t: &[char], mut i: usize) -> usize {
 }
 
 /// A palavra em volta de `i` (duplo clique).
-fn word_at(t: &[char], i: usize) -> (usize, usize) {
+pub(crate) fn word_at(t: &[char], i: usize) -> (usize, usize) {
     if t.is_empty() {
         return (0, 0);
     }
@@ -301,6 +301,273 @@ pub(crate) fn erase_range(s: &State, id: NodeId, key: &str, ctrl: bool) -> Optio
         (true, false) => (c, step_char(&t, c, true)),
     };
     (lo < hi).then_some((lo, hi))
+}
+
+/// Uma troca no texto do campo, em letras.
+struct Change {
+    kind: &'static str,
+    at: usize,
+    cut: String,
+    put: String,
+    before: (usize, usize),
+}
+
+/// Histórico de um campo.
+#[derive(Default)]
+pub(crate) struct Log {
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+    /// O valor depois da última mudança: se um script o trocou, o que havia
+    /// para desfazer não vale mais.
+    value: u64,
+    /// A próxima letra continua a última mudança.
+    open: bool,
+}
+
+const MAX_UNDO: usize = 200;
+
+fn mark(t: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
+}
+
+fn splice(val: &str, at: usize, cut: usize, put: &str) -> (String, String) {
+    let mut out = String::with_capacity(val.len() + put.len());
+    let mut it = val.chars();
+    out.extend(it.by_ref().take(at));
+    let gone = it.by_ref().take(cut).collect();
+    out.push_str(put);
+    out.extend(it);
+    (out, gone)
+}
+
+impl Log {
+    fn note(&mut self, old: &str, c: Change, new: &str) {
+        if self.value != mark(old) {
+            self.undo.clear();
+            self.open = false;
+        }
+        self.redo.clear();
+        self.value = mark(new);
+        let open = std::mem::replace(&mut self.open, true);
+        if let Some(l) = self.undo.last_mut().filter(|l| open && l.kind == c.kind) {
+            // Letras seguidas voltam juntas, uma palavra por vez.
+            let end = l.at + l.put.chars().count();
+            let new_word =
+                l.put.ends_with(char::is_whitespace) && !c.put.starts_with(char::is_whitespace);
+            if c.kind == "insertText" && c.cut.is_empty() && c.at == end && !new_word {
+                l.put.push_str(&c.put);
+                return;
+            }
+            let erased = c.put.is_empty() && l.put.is_empty();
+            if erased && c.at + c.cut.chars().count() == l.at {
+                l.at = c.at;
+                l.cut.insert_str(0, &c.cut);
+                return;
+            }
+            if erased && c.at == l.at {
+                l.cut.push_str(&c.cut);
+                return;
+            }
+        }
+        self.undo.push(c);
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+    }
+}
+
+/// `beforeinput` ou `input` num campo. `false`: a página cancelou.
+pub(crate) fn tell(rt: &mut Runtime, id: NodeId, ty: &str, kind: &str, data: Option<&str>) -> bool {
+    let args = [
+        wrap::wrap(rt, id),
+        rt.new_string(ty),
+        rt.new_string(kind),
+        match data {
+            Some(d) => rt.new_string(d),
+            None => Value::Null,
+        },
+    ];
+    !matches!(dom::call_hook(rt, "fieldInput", &args), Value::Bool(false))
+}
+
+/// A pessoa muda o texto do campo: `beforeinput`, a troca que `what` diz
+/// (olhada depois do evento) e `input`. `quiet`: sem o primeiro, como em
+/// `execCommand`.
+pub(crate) fn change(
+    rt: &mut Runtime,
+    id: NodeId,
+    kind: &'static str,
+    data: Option<&str>,
+    quiet: bool,
+    what: impl FnOnce(&State) -> Option<(usize, usize, String)>,
+) -> bool {
+    if with(|s| locked(s, id)) || (!quiet && !tell(rt, id, "beforeinput", kind, data)) {
+        return false;
+    }
+    let next = with(|s| {
+        if !s.doc.is_connected(id) {
+            return None;
+        }
+        let (lo, hi, put) = what(s)?;
+        let val = editable_text(s, id);
+        let before = caret_of(s, id, val.chars().count());
+        let (out, cut) = splice(&val, lo, hi - lo, &put);
+        let end = lo + put.chars().count();
+        let c = Change {
+            kind,
+            at: lo,
+            cut,
+            put,
+            before,
+        };
+        s.field_logs.entry(id).or_default().note(&val, c, &out);
+        s.carets.insert(id, (end, end));
+        s.dirty_value = Some(id);
+        Some(out)
+    });
+    let Some(v) = next else {
+        return false;
+    };
+    dom::set_editable_text(rt, id, &v);
+    with(|s| reveal(s, id));
+    tell(rt, id, "input", kind, data);
+    true
+}
+
+/// Desfaz (ou refaz) a última mudança do campo.
+pub(crate) fn time_travel(rt: &mut Runtime, id: NodeId, back: bool, quiet: bool) -> bool {
+    let kind = if back { "historyUndo" } else { "historyRedo" };
+    let any = with(|s| {
+        let now = mark(&editable_text(s, id));
+        let l = s.field_logs.get(&id);
+        l.is_some_and(|l| l.value == now && !if back { &l.undo } else { &l.redo }.is_empty())
+    });
+    if !any || with(|s| locked(s, id)) {
+        return false;
+    }
+    if !quiet && !tell(rt, id, "beforeinput", kind, None) {
+        return false;
+    }
+    let next = with(|s| {
+        let val = editable_text(s, id);
+        let l = s
+            .field_logs
+            .get_mut(&id)
+            .filter(|l| l.value == mark(&val))?;
+        let c = if back { &mut l.undo } else { &mut l.redo }.pop()?;
+        let (gone, put) = if back {
+            (&c.put, &c.cut)
+        } else {
+            (&c.cut, &c.put)
+        };
+        let (out, _) = splice(&val, c.at, gone.chars().count(), put);
+        let end = c.at + put.chars().count();
+        let to = if back { c.before } else { (end, end) };
+        l.value = mark(&out);
+        l.open = false;
+        if back { &mut l.redo } else { &mut l.undo }.push(c);
+        s.carets.insert(id, to);
+        s.dirty_value = Some(id);
+        Some(out)
+    });
+    let Some(v) = next else {
+        return false;
+    };
+    dom::set_editable_text(rt, id, &v);
+    with(|s| reveal(s, id));
+    tell(rt, id, "input", kind, None);
+    true
+}
+
+/// `Backspace`, `Delete` ou recortar.
+pub(crate) fn erase(rt: &mut Runtime, id: NodeId, key: &'static str, ctrl: bool, quiet: bool) {
+    let some = with(|s| {
+        let len = editable_text(s, id).chars().count();
+        let (a, c) = caret_of(s, id, len);
+        a != c
+    });
+    let kind = match (key, ctrl && !some) {
+        ("Backspace", false) => "deleteContentBackward",
+        ("Backspace", true) => "deleteWordBackward",
+        ("Delete", false) => "deleteContentForward",
+        ("Delete", true) => "deleteWordForward",
+        _ => "deleteByCut",
+    };
+    change(rt, id, kind, None, quiet, |s| {
+        let (lo, hi) = erase_range(s, id, key, ctrl)?;
+        Some((lo, hi, String::new()))
+    });
+}
+
+/// O texto selecionado no campo em foco, se dá para copiar.
+fn selected(s: &State) -> Option<String> {
+    let id = s.focused.filter(|f| s.doc.is_connected(*f))?;
+    if s.doc.element(id).and_then(shown::date_kind).is_some() {
+        return Some(value_of(s, id));
+    }
+    if input_type(s, id) == "password" {
+        return None;
+    }
+    let val = editable_text(s, id);
+    let (a, c) = caret_of(s, id, val.chars().count());
+    let len = a.abs_diff(c);
+    Some(val.chars().skip(a.min(c)).take(len).collect())
+}
+
+pub(crate) fn js_selected(rt: &mut Runtime, _: Value, _: &[Value]) -> dom::R {
+    let t = with(|s| selected(s)).unwrap_or_default();
+    Ok(rt.new_string(&t))
+}
+
+/// `execCommand` com o foco num campo.
+pub(crate) fn js_command(rt: &mut Runtime, _: Value, args: &[Value]) -> dom::R {
+    let cmd = dom::str_arg(rt, args, 0)?;
+    let text = dom::str_arg(rt, args, 1)?;
+    let Some(id) = with(|s| {
+        let f = s.focused.filter(|f| s.doc.is_connected(*f))?;
+        dom::is_editable_or_select(&s.doc, f).then_some(f)
+    }) else {
+        return Ok(Value::Bool(false));
+    };
+    let area = with(|s| s.doc.is_tag(id, "textarea"));
+    let done = match cmd.as_str() {
+        "inserttext" => crate::insert_text_into(rt, id, &text, "insertText", true),
+        "insertparagraph" | "insertlinebreak" if area => {
+            crate::insert_text_into(rt, id, "\n", "insertLineBreak", true)
+        }
+        "delete" => {
+            erase(rt, id, "Backspace", false, true);
+            true
+        }
+        "forwarddelete" => {
+            erase(rt, id, "Delete", false, true);
+            true
+        }
+        // Veio da tecla: o evento `cut` já passou.
+        "cut" if with(|s| locked(s, id) || date_kind_of(s, id).is_some()) => false,
+        "cut" => {
+            erase(rt, id, "Cut", false, false);
+            true
+        }
+        "undo" => time_travel(rt, id, true, true),
+        "redo" => time_travel(rt, id, false, true),
+        "selectall" => {
+            with(|s| {
+                let len = editable_text(s, id).chars().count();
+                set_caret(s, id, 0, len);
+            });
+            true
+        }
+        _ => false,
+    };
+    Ok(Value::Bool(done))
+}
+
+fn date_kind_of(s: &State, id: NodeId) -> Option<Kind> {
+    s.doc.element(id).and_then(shown::date_kind)
 }
 
 /// O texto que entra no campo: um número só aceita os sinais dele, e a

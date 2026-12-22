@@ -300,14 +300,53 @@ impl Body {
 /// Envolve o corpo cru no decodificador de `Content-Encoding` (gzip,
 /// deflate zlib ou cru, br). Devolve se decodificou.
 fn decoded(raw: Box<dyn Read + Send>, encoding: &str) -> (Box<dyn Read + Send>, bool) {
-    match encoding.trim().to_ascii_lowercase().as_str() {
-        "gzip" | "x-gzip" => (Box::new(flate2::read::GzDecoder::new(raw)), true),
-        "br" => (
-            Box::new(brotli_decompressor::Decompressor::new(raw, 64 * 1024)),
-            true,
-        ),
-        "deflate" => (Box::new(Inflate::new(raw)), true),
-        _ => (raw, false),
+    let raw = Shared(Arc::new(Mutex::new(raw)));
+    let rest = raw.clone();
+    let dec: Box<dyn Read + Send> = match encoding.trim().to_ascii_lowercase().as_str() {
+        "gzip" | "x-gzip" => Box::new(flate2::read::GzDecoder::new(raw)),
+        "br" => Box::new(brotli_decompressor::Decompressor::new(raw, 64 * 1024)),
+        "deflate" => Box::new(Inflate::new(Box::new(raw))),
+        _ => return (Box::new(raw), false),
+    };
+    let rest = Some(rest);
+    (Box::new(ToEnd { dec, rest }), true)
+}
+
+/// O corpo cru, também na mão de quem o decodifica.
+#[derive(Clone)]
+struct Shared(Arc<Mutex<Box<dyn Read + Send>>>);
+
+impl Read for Shared {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        lock(&self.0).read(buf)
+    }
+}
+
+/// Lê o corpo cru até o fim depois que a compressão acabou: numa resposta em
+/// blocos ainda falta o bloco vazio, e sem ele a conexão não volta ao grupo.
+struct ToEnd {
+    dec: Box<dyn Read + Send>,
+    rest: Option<Shared>,
+}
+
+/// O que se aceita ler depois do fim da compressão.
+const TRAILING_MAX: usize = 64 * 1024;
+
+impl Read for ToEnd {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.dec.read(buf)?;
+        if n == 0 && !buf.is_empty() {
+            if let Some(mut raw) = self.rest.take() {
+                let (mut tmp, mut got) = ([0; 1024], 0);
+                while let Ok(n @ 1..) = raw.read(&mut tmp) {
+                    got += n;
+                    if got > TRAILING_MAX {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(n)
     }
 }
 

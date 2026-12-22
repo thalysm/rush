@@ -603,6 +603,30 @@ fn h1_streams_chunked_body_and_cancels() {
     );
 }
 
+/// Quem descomprime para no fim do gzip; o bloco vazio que encerra a resposta
+/// também tem de ser lido para a conexão servir ao próximo pedido.
+#[test]
+fn compressed_chunked_body_keeps_the_connection() {
+    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(b"texto").unwrap();
+    let body = z.finish().unwrap();
+    let srv = H1Server::start(move |_, _, _| {
+        let (a, b) = body.split_at(9);
+        Act::Reply(Reply {
+            status: 200,
+            headers: vec![("Content-Encoding".into(), "gzip".into())],
+            parts: vec![a.to_vec(), b.to_vec()],
+            ..Reply::default()
+        })
+    });
+    let net = loader(false);
+    for path in ["/a", "/b", "/c"] {
+        let r = net.request(&Request::get(&srv.url(path))).unwrap();
+        assert_eq!(r.body, b"texto");
+    }
+    assert_eq!(srv.conns.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn dead_pooled_connection_is_retried() {
     let srv = H1Server::start(|s, ci, ri| {

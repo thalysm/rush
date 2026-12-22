@@ -689,6 +689,10 @@ pub(crate) struct State {
     pub(crate) field_scroll: HashMap<NodeId, [f32; 2]>,
     /// Coluna de partida das setas para cima e para baixo.
     pub(crate) goal_x: Option<f32>,
+    /// Edição de texto rico e seleção do documento.
+    pub(crate) edit: crate::edit::Edit,
+    /// O que desfazer em cada campo de formulário.
+    pub(crate) field_logs: HashMap<NodeId, crate::fields::Log>,
     /// Campo em que a pessoa arrasta uma seleção.
     pub(crate) drag_field: Option<NodeId>,
     /// Datas digitadas pela metade.
@@ -918,6 +922,8 @@ impl State {
             carets: HashMap::new(),
             field_scroll: HashMap::new(),
             goal_x: None,
+            edit: Default::default(),
+            field_logs: HashMap::new(),
             drag_field: None,
             drafts: Default::default(),
             date_part: 0,

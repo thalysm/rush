@@ -1,0 +1,252 @@
+# Casos de execCommand: HTML com {} no cursor (ou {seleção}) | comandos, e o resultado
+# do Edge. tests/edicao.rs os repete.
+a{}b | insertText:X
+    => aX{}b
+{} | insertText:X
+    => X{}
+<p>a{}</p> | insertText: 
+    => <p>a&nbsp;{}</p>
+<p>a{}b</p> | insertText: 
+    => <p>a {}b</p>
+a {} | insertText: 
+    => a&nbsp;{}
+a{} | insertText:  | insertText:b
+    => a b{}
+<p>ab{}</p> | insertParagraph
+    => <p>ab</p><p>{}<br></p>
+<p>a{}b</p> | insertParagraph
+    => <p>a</p><p>{}b</p>
+<p>{}ab</p> | insertParagraph
+    => <p><br></p><p>{}ab</p>
+ab{} | insertParagraph
+    => ab<div>{}<br></div>
+a{}b | insertParagraph
+    => a<div>{}b</div>
+{}ab | insertParagraph
+    => <div><br></div>{}ab
+{} | insertParagraph
+    => <div><br></div><div>{}<br></div>
+ab{} | insertParagraph | insertText:c
+    => ab<div>c{}</div>
+ab{} | insertParagraph | insertParagraph | insertText:c
+    => ab<div><br></div><div>c{}</div>
+<h1>ab{}</h1> | insertParagraph | insertText:c
+    => <h1>ab</h1><div>c{}</div>
+<h1>a{}b</h1> | insertParagraph
+    => <h1>a</h1><h1>{}b</h1>
+<div>a<b>b{}c</b>d</div> | insertParagraph
+    => <div>a<b>b</b></div><div><b>{}c</b>d</div>
+<ul><li>a{}</li></ul> | insertParagraph | insertText:b
+    => <ul><li>a</li><li>b{}</li></ul>
+<ul><li>a</li><li>{}<br></li></ul> | insertParagraph
+    => <ul><li>a</li></ul><div>{}<br></div>
+<ul><li>a</li><li>{}<br></li><li>c</li></ul> | insertParagraph
+    => <ul><li>a</li></ul><div>{}<br></div><ul><li>c</li></ul>
+<p>a b{}</p> | insertLineBreak
+    => <p>a b<br>{}<br></p>
+<p>a{}b</p> | insertLineBreak
+    => <p>a<br>{}b</p>
+ab{} | insertLineBreak | insertText:c
+    => ab<br>c{}
+<p>ab{}</p> | delete
+    => <p>a{}</p>
+<p>a{}b</p> | delete
+    => <p>{}b</p>
+<p>a{}</p> | delete
+    => <p>{}<br></p>
+a{} | delete
+    => {}<br>
+<p>a</p><p>{}b</p> | delete
+    => <p>a{}b</p>
+<p>a</p><p>{}<br></p> | delete
+    => <p>a{}</p>
+<p>a{}</p><p>b</p> | forwardDelete
+    => <p>a{}b</p>
+<p>a<b>b</b>{}c</p> | delete
+    => <p>a{}c</p>
+<p>a{b</p><p>c}d</p> | delete
+    => <p>a{}d</p>
+<p>{ab</p><p>cd}</p> | delete
+    => <p>{}<br></p>
+a{b<b>c}d</b> | delete
+    => a{}<b>d</b>
+<div>a</div>b{}c | delete
+    => <div>a</div>{}c
+<ul><li>{}a</li></ul> | delete
+    => <ul><li>{}a</li></ul>
+<ul><li>a</li><li>{}b</li></ul> | delete
+    => <ul><li>a{}b</li></ul>
+<p>x</p><ul><li>{}b</li></ul> | delete
+    => <p>x{}b</p>
+a<br>{}b | delete
+    => a{}b
+<p>a b {}c</p> | delete
+    => <p>a b{}c</p>
+<p>a {b} c</p> | delete
+    => <p>a&nbsp;{} c</p>
+<blockquote><p>{}a</p></blockquote> | delete
+    => <blockquote><p>{}a</p></blockquote>
+<h1>{}a</h1> | delete
+    => <h1>{}a</h1>
+a{b}c | bold
+    => a<b>{b}</b>c
+a<b>{b}</b>c | bold
+    => a{b}c
+<b>a{b}c</b> | bold
+    => <b>a</b>{b}<b>c</b>
+<p>a{b</p><p>c}d</p> | bold
+    => <p>a<b>{b</b></p><p><b>c}</b>d</p>
+a{}b | bold | insertText:X
+    => a<b>X{}</b>b
+<b>a{}b</b> | bold | insertText:X
+    => <b>a</b>X{}<b>b</b>
+a{b}c | bold | italic
+    => a<b><i>{b}</i></b>c
+a{b}c | underline
+    => a<u>{b}</u>c
+a{b}c | strikeThrough
+    => a<strike>{b}</strike>c
+a{b}c | superscript
+    => a<sup>{b}</sup>c
+a{b<b>c</b>} | bold
+    => a<b>{bc}</b>
+<b>a</b>{b} | bold
+    => <b>a{b}</b>
+a{b}c | foreColor:red
+    => a<font color="#ff0000">{b}</font>c
+a{b}c | foreColor:#00ff00 | foreColor:blue
+    => a<font color="#0000ff">{b}</font>c
+a{b}c | fontName:Arial
+    => a{b}c
+a{b}c | fontSize:5
+    => a<font size="5">{b}</font>c
+a{b}c | backColor:yellow
+    => a<span style="background-color: yellow;">{b}</span>c
+a{b}c | createLink:http://x/
+    => a<a href="http://x/">{b}</a>c
+a<a href="http://x/">{b}</a>c | unlink
+    => a{b}c
+<p>a{b}c</p> | insertHTML:<i>z</i>
+    => <p>a<i>z{}</i>c</p>
+<p>a{}c</p> | insertHTML:<p>z</p>
+    => <p>az{}c</p>
+<p>a{}c</p> | insertImage:x.png
+    => <p>a<img src="x.png">{}c</p>
+<p>a{}b</p> | formatBlock:h2
+    => <h2>a{}b</h2>
+a{}b | formatBlock:p
+    => <p>a{}b</p>
+<h1>a{}</h1> | formatBlock:div
+    => <div>a{}</div>
+<p>a{</p><p>b}</p> | formatBlock:blockquote
+    => <blockquote>a{<br>b}</blockquote>
+<ul><li>a{}b</li></ul> | insertOrderedList
+    => <ol><li>a{}b</li></ol>
+<p>a{}b</p> | justifyCenter
+    => <p style="text-align: center;">a{}b</p>
+a{}b | justifyRight
+    => <div style="text-align: right;">a{}b</div>
+<p>a{}b</p> | indent
+    => <blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;"><p>a{}b</p></blockquote>
+<p>a{}b</p> | indent | outdent
+    => <p>a{}b</p>
+<ul><li>a</li><li>b{}</li></ul> | indent
+    => <ul><li>a</li><ul><li>b{}</li></ul></ul>
+a<b>{b</b><i>c}</i> | removeFormat
+    => a{bc}
+a{}b | insertText:X | undo
+    => a{}b
+a{b}c | bold | undo
+    => a{b}c
+a{b}c | bold | undo | redo
+    => a<b>{b}</b>c
+<p>ab{}</p> | insertParagraph | undo
+    => <p>ab{}</p>
+<table><tbody><tr><td>a{}b</td></tr></tbody></table> | insertParagraph
+    => <table><tbody><tr><td>a<br>{}b</td></tr></tbody></table>
+<p>a{}<br></p> | insertText:b
+    => <p>ab{}<br></p>
+<p>{}<br></p> | insertText:b
+    => <p>b{}</p>
+<pre>a{}b</pre> | insertParagraph
+    => <pre>a<br>{}b</pre>
+<div>a{}<div>b</div></div> | insertParagraph
+    => <div>a</div><div>{}<br><div>b</div></div>
+<p>a</p>{}b | delete
+    => <p>a{}b</p>
+<p><b>a{}</b></p> | insertParagraph | insertText:c
+    => <p><b>a</b></p><p><b>c{}</b></p>
+<p><b>{ab}</b>c</p> | insertText:x
+    => <p><b>x{}</b>c</p>
+<p><b>{ab}</b></p> | delete | insertText:x
+    => <p><b>x{}</b></p>
+a{} | defaultParagraphSeparator:p | insertParagraph
+    => a<p>{}<br></p>
+<p>a{}b</p> | selectAll | delete
+    => <p>{}<br></p>
+a{b}c | styleWithCSS:true | bold | styleWithCSS:false
+    => a<span style="font-weight: bold;">{b}</span>c
+a{b}c | styleWithCSS:true | foreColor:red | styleWithCSS:false
+    => a<span style="color: red;">{b}</span>c
+<p>a{}c</p> | insertHTML:<p>x</p><p>y</p>
+    => <p>ax</p><p>y{}c</p>
+<p>{}c</p> | insertHTML:<p>x</p><p>y</p>
+    => <p>x</p><p>y{}c</p>
+<p>a{}</p> | insertHTML:<p>x</p><p>y</p>
+    => <p>ax</p><p>y{}</p>
+<p>{}<br></p> | insertHTML:<p>x</p>
+    => <p>x{}</p>
+<p>a{}c</p> | insertHTML:<b>x</b>y
+    => <p>a<b>x</b>y{}c</p>
+<p>a{</p><p>b}</p> | formatBlock:h2
+    => <h2>a{<br>b}</h2>
+<pre>a{}b</pre> | insertLineBreak
+    => <pre>a<br>{}b</pre>
+<p>a<b>b{</b>c}</p> | italic
+    => <p>a<b>b</b><i>{c}</i></p>
+<p>{a</p><p>b</p><p>c}</p> | delete
+    => <p>{}<br></p>
+<p>a{</p><ul><li>b}c</li></ul> | delete
+    => <p>a{}c</p>
+<p><i>a{b</i></p><p><b>c}d</b></p> | delete
+    => <p><i>a{}</i><b>d</b></p>
+<table><tbody><tr><td>a{b</td><td>c}d</td></tr></tbody></table> | delete
+    => <table><tbody><tr><td>a{}</td><td>d</td></tr></tbody></table>
+<p>a{b}c</p> | insertText:x y
+    => <p>ax y{}c</p>
+<p>a &nbsp;{}b</p> | delete
+    => <p>a {}b</p>
+<ul><li>{}<br></li></ul> | delete
+    => <div>{}<br></div>
+<p>a<br>b{}</p> | delete
+    => <p>a<br>{}<br></p>
+<p>a{}<br>b</p> | forwardDelete
+    => <p>a{}b</p>
+<p>a{}</p><p><br></p><p>b</p> | forwardDelete
+    => <p>a{}</p><p>b</p>
+<p>\n  a{}\n</p> | insertText: 
+    => <p>\n  a&nbsp;{}</p>
+<p>\n  {}a\n</p> | insertText: 
+    => <p>&nbsp;{}a\n</p>
+<p>a😀{}</p> | delete
+    => <p>a{}</p>
+<p>a{}😀b</p> | forwardDelete
+    => <p>a{}b</p>
+<p>é{}</p> | delete
+    => <p>{}<br></p>
+<p><b>a</b>{}<i>b</i></p> | insertText:x
+    => <p><b>ax{}</b><i>b</i></p>
+<p>a{}<b>b</b></p> | insertText:x
+    => <p>ax{}<b>b</b></p>
+<p><b>{}a</b></p> | insertText:x
+    => <p><b>x{}a</b></p>
+<p><a href="x">a{}</a></p> | insertText:x
+    => <p><a href="x">a</a>x{}</p>
+<p>a{b}</p> | bold | insertText:x
+    => <p>a<b>x{}</b></p>
+a{b}c | bold | bold
+    => a{b}c
+a<b>b</b>{}c | insertParagraph
+    => a<b>b</b><div>{}c</div>
+<p>a</p>{}<p>b</p> | insertText:x
+    => <p>a</p><p>x{}b</p>

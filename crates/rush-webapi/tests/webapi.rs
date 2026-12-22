@@ -1131,7 +1131,7 @@ fn script_cache_is_dropped_after_execution_and_gc() {
 
 #[test]
 fn window_get_selection_syncs_and_clears() {
-    let (mut page, mut web) = page_with("<body><p>Hello world</p></body>", &[]);
+    let (mut page, mut web) = page_with("<body><p>Hello world Hello world</p></body>", &[]);
     settle(&mut page, &mut web);
 
     assert_eq!(
@@ -1147,7 +1147,22 @@ fn window_get_selection_syncs_and_clears() {
         "true"
     );
 
-    web.set_selection_text("Hello world".to_string());
+    // As pontas da seleção chegam como nó e byte: vale a segunda ocorrência.
+    let text = page
+        .doc
+        .descendants(rush_dom::NodeId::ROOT)
+        .filter(|&n| matches!(page.doc.data(n), rush_dom::NodeData::Text(_)))
+        .last()
+        .unwrap();
+    web.select_text(
+        &mut page,
+        "Hello world".to_string(),
+        Some(((text, 12), (text, 23))),
+    );
+    assert_eq!(
+        eval(&mut page, &mut web, "getSelection().anchorOffset"),
+        "12"
+    );
     assert_eq!(
         eval(&mut page, &mut web, "window.getSelection().toString()"),
         "Hello world"
@@ -1184,7 +1199,11 @@ fn window_get_selection_syncs_and_clears() {
         "0"
     );
 
-    web.set_selection_text("world".to_string());
+    web.select_text(
+        &mut page,
+        "world".to_string(),
+        Some(((text, 18), (text, 23))),
+    );
     eval(&mut page, &mut web, "document.getSelection().empty()");
     assert!(web.take_selection_cleared());
     assert_eq!(

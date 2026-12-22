@@ -477,7 +477,9 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     let Some(mut c) = s.sync_styles.take() else {
         return false;
     };
+    let texts = crate::edit::wants_texts(s);
     if !std::mem::replace(&mut c.moved, false)
+        && !texts
         && s.sync_layout_sheets_gen == s.sheets_gen
         && s.boxes.is_some()
     {
@@ -560,12 +562,20 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         b.size = [sc.rect.w, sc.rect.h];
     }
     s.sync_layout_sheets_gen = s.sheets_gen;
+    if texts {
+        crate::edit::keep_tree(s, epoch, &tree);
+    }
     s.doc_height = tree.height;
     s.stats.sync_layouts += 1;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     s.stats.sync_layout_ms += ms;
     spend(s, ms);
     true
+}
+
+/// Diagrama só para saber onde está cada texto (`edit.rs`).
+pub(crate) fn flush_text(s: &mut State) {
+    flush_sync_layout_for(s, None);
 }
 
 /// Elementos sob o ponto (`elementsFromPoint`), com os estilos do documento
@@ -1148,87 +1158,6 @@ fn scroll_into_view(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         }
     });
     Ok(Value::Undefined)
-}
-
-/// `innerText` aproximado: texto sem `<script>`/`<style>`, com espaços
-/// colapsados e quebras nos blocos comuns.
-pub(crate) fn inner_text(s: &State, id: NodeId) -> String {
-    fn walk(s: &State, id: NodeId, out: &mut String) {
-        for c in s.doc.children(id) {
-            match s.doc.data(c) {
-                NodeData::Text(t) => {
-                    for w in t.split_ascii_whitespace() {
-                        if !out.is_empty() && !out.ends_with([' ', '\n']) {
-                            out.push(' ');
-                        }
-                        out.push_str(w);
-                    }
-                    if t.ends_with(|c: char| c.is_ascii_whitespace())
-                        && !out.ends_with([' ', '\n'])
-                        && !out.is_empty()
-                    {
-                        out.push(' ');
-                    }
-                }
-                NodeData::Element(e) => {
-                    let tag = &*e.tag;
-                    if matches!(tag, "script" | "style" | "template" | "noscript") {
-                        continue;
-                    }
-                    if tag == "br" {
-                        while out.ends_with(' ') {
-                            out.pop();
-                        }
-                        out.push('\n');
-                        continue;
-                    }
-                    let block = matches!(
-                        tag,
-                        "div"
-                            | "p"
-                            | "li"
-                            | "ul"
-                            | "ol"
-                            | "h1"
-                            | "h2"
-                            | "h3"
-                            | "h4"
-                            | "h5"
-                            | "h6"
-                            | "section"
-                            | "article"
-                            | "header"
-                            | "footer"
-                            | "tr"
-                            | "table"
-                            | "nav"
-                            | "main"
-                            | "aside"
-                            | "form"
-                            | "blockquote"
-                            | "pre"
-                    );
-                    if block && !out.is_empty() && !out.ends_with('\n') {
-                        while out.ends_with(' ') {
-                            out.pop();
-                        }
-                        out.push('\n');
-                    }
-                    walk(s, c, out);
-                    if block && !out.ends_with('\n') {
-                        while out.ends_with(' ') {
-                            out.pop();
-                        }
-                        out.push('\n');
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut out = String::new();
-    walk(s, id, &mut out);
-    out.trim().to_string()
 }
 
 /// Largura da borda do lado `i` (0 = cima, 3 = esquerda).

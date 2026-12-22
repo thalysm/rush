@@ -32,8 +32,9 @@ mod table;
 
 pub use control::{field_geom, FieldDate, FieldGeom, FieldRow, FieldText};
 pub use selection::{
-    collect_text_runs, extract_selected_text, hit_test_text, hit_test_text_strict,
-    select_all_range, selection_rects, word_range_at, TextPos, TextRun,
+    collect_text_runs, document_runs, extract_selected_text, hit_test_text, hit_test_text_strict,
+    select_all_range, selection_rects, word_range_at, Origin, TextPiece, TextPos, TextRun,
+    TextSource,
 };
 
 use std::cell::RefCell;
@@ -205,6 +206,8 @@ pub struct LayoutTree {
     pub tags: Vec<PaintTag>,
     pub sticky: Vec<StickyBox>,
     pub scrolls: Vec<ScrollBox>,
+    /// Origem no documento de cada texto pintado.
+    pub texts: Vec<TextSource>,
 }
 
 /// Chave de reutilização de uma subárvore de bloco.
@@ -495,6 +498,8 @@ pub fn layout_with_cache(
         block_cache: init_blocks,
         use_block_cache: cache.is_some(),
         orig_nodes,
+        last_text: 0,
+        line_of: (NodeId::ROOT, 0, false),
         stats: Stats::default(),
         floats: Vec::new(),
         order: tree_order(doc),
@@ -603,7 +608,7 @@ pub fn layout_with_cache(
     let links = std::mem::take(&mut l.links);
     let sticky = std::mem::take(&mut l.sticky_out);
     let scrolls = std::mem::take(&mut l.scrolls_out);
-    let (items, fixed, tags) = l.finish();
+    let (items, fixed, tags, texts) = l.finish();
     let mut tree = LayoutTree {
         items,
         fixed,
@@ -615,6 +620,7 @@ pub fn layout_with_cache(
         tags,
         sticky,
         scrolls,
+        texts,
     };
     if view_scroll[0] != 0.0 || view_scroll[1] != 0.0 {
         apply_sticky(
@@ -762,6 +768,8 @@ struct It {
     /// Cor que o motor troca sem layout: (elemento, propriedade, alfa já
     /// aplicado ao item).
     tag: Option<(NodeId, TagProp, f32)>,
+    /// De que nós de texto veio um `DisplayItem::Text`.
+    src: Option<Origin>,
 }
 
 impl It {
@@ -1142,6 +1150,11 @@ struct Lay<'a> {
     block_cache: HashMap<NodeId, CachedBlock>,
     use_block_cache: bool,
     orig_nodes: usize,
+    /// Índice do último texto pintado por `emit_text`.
+    last_text: usize,
+    /// Bloco do trecho inline em construção e quebras (`<br>`, `\n`) desde
+    /// o último texto dele, e se é um parágrafo com margem embaixo.
+    line_of: (NodeId, u8, bool),
     stats: Stats,
     /// Flutuantes do contexto de formatação de bloco atual (coordenadas da
     /// página); cada raiz de BFC começa uma lista nova.
@@ -1792,6 +1805,7 @@ impl<'a> Lay<'a> {
             layer: self.layer,
             d,
             tag: tag.map(|(n, p)| (n, p, alpha)),
+            src: None,
         });
     }
 
@@ -2026,7 +2040,17 @@ impl<'a> Lay<'a> {
         max
     }
 
-    fn finish(self) -> (Vec<DisplayItem>, Vec<DisplayItem>, Vec<PaintTag>) {
+    #[allow(clippy::type_complexity)]
+    fn finish(
+        self,
+    ) -> (
+        Vec<DisplayItem>,
+        Vec<DisplayItem>,
+        Vec<PaintTag>,
+        Vec<TextSource>,
+    ) {
+        let (m, st) = (self.m, self.st);
+        let doc = self.doc;
         let mut items = self.items;
         let mut nodes = self.layers;
         let mut stack = self.stack;
@@ -2116,7 +2140,16 @@ impl<'a> Lay<'a> {
         let mut fixed = Emitter::new();
         let mut chain = Vec::new();
         let mut tags = Vec::new();
-        for it in items {
+        let mut texts = Vec::new();
+        let shown = selection::shown();
+        let caret_at = shown.as_ref().and_then(|v| {
+            let found = items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, it)| Some((i, &*it.src.as_ref()?.pieces)));
+            v.caret_item(found)
+        });
+        for (i, it) in items.into_iter().enumerate() {
             let out = if it.fixed { &mut fixed } else { &mut page };
             chain.clear();
             let mut l = it.layer;
@@ -2126,7 +2159,33 @@ impl<'a> Lay<'a> {
             }
             chain.reverse();
             out.enter_chain(&chain, &nodes);
+            // Seleção por baixo do texto, cursor por cima.
+            let mut caret = None;
+            if let (Some(v), Some(Origin { pieces: src, .. })) = (&shown, &it.src) {
+                let owner = src.first().map(|p| p.node);
+                let s = owner.and_then(|n| {
+                    let e = st.get(n).filter(|_| doc.element(n).is_some());
+                    e.or_else(|| st.get(doc.parent(n)?))
+                });
+                for d in v.marks(&it.d, src, s, m) {
+                    out.item(it.clip, d);
+                }
+                caret = caret_at
+                    .filter(|c| c.0 == i)
+                    .and_then(|c| v.caret(&it.d, src, c.1, s, m));
+            }
             let index = out.item(it.clip, it.d);
+            if let Some(d) = caret {
+                out.item(it.clip, d);
+            }
+            if let Some(src) = it.src {
+                texts.push(TextSource {
+                    fixed: it.fixed,
+                    index,
+                    clip: it.clip,
+                    origin: src,
+                });
+            }
             if let Some((node, prop, alpha)) = it.tag {
                 tags.push(PaintTag {
                     fixed: it.fixed,
@@ -2137,7 +2196,7 @@ impl<'a> Lay<'a> {
                 });
             }
         }
-        (page.end(), fixed.end(), tags)
+        (page.end(), fixed.end(), tags, texts)
     }
 
     /// Filhos para layout, com `display: contents` achatado.
@@ -2148,6 +2207,12 @@ impl<'a> Lay<'a> {
             out.retain(|&c| c != l);
         }
         out
+    }
+
+    /// O elemento que torna o próprio conteúdo editável.
+    fn is_edit_root(&self, node: NodeId) -> bool {
+        let parent = self.doc.parent(node).and_then(|p| self.style(p));
+        !parent.is_some_and(|p| p.inh().editable)
     }
 
     /// A `<legend>` que vai em cima da borda do `<fieldset>` `node`: a
@@ -2556,7 +2621,10 @@ impl<'a> Lay<'a> {
                     Some(c) => self.columns(node, s, c, cx, cy, hz.w, hd),
                     None => {
                         let top = !bfc && self.collapses_top(node, s);
-                        let (h, pending) = self.flow(node, s, cx, cy, hz.w, top);
+                        let (mut h, pending) = self.flow(node, s, cx, cy, hz.w, top);
+                        if h == 0.0 && s.inh().editable && self.is_edit_root(node) {
+                            h = self.empty_host(node, s, cx, cy, hz.w);
+                        }
                         // A margem do último filho atravessa a borda de baixo.
                         if !bfc && pb == 0.0 && bb == 0.0 && hd.def.is_none() && hd.min == 0.0 {
                             out_margin = pending;
@@ -3213,6 +3281,7 @@ impl<'a> Lay<'a> {
                     layer: id,
                     d,
                     tag: tag.map(|(n, p)| (n, p, alpha.min(1.0))),
+                    src: None,
                 }
             })
             .collect()
@@ -3234,6 +3303,7 @@ impl<'a> Lay<'a> {
                 layer,
                 d,
                 tag: tag.map(|(n, p)| (n, p, alpha.min(1.0))),
+                src: None,
             });
         };
         let (outer_sh, inset_sh) = shadow_items(s, rect, radii);
@@ -4444,7 +4514,8 @@ fn svg_raster(key: SvgKey, make: impl FnOnce() -> Image) -> Arc<Image> {
     img
 }
 
-fn transform<'t>(text: &'t str, t: TextTransform) -> std::borrow::Cow<'t, str> {
+/// `text-transform` aplicado ao texto.
+pub fn transform_text<'t>(text: &'t str, t: TextTransform) -> std::borrow::Cow<'t, str> {
     match t {
         TextTransform::None => text.into(),
         TextTransform::Upper => text.to_uppercase().into(),

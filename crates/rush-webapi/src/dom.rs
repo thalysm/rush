@@ -1984,6 +1984,7 @@ pub(crate) fn set_editable_text(rt: &mut Runtime, id: NodeId, text: &str) {
 
 pub(crate) fn sync_caret(s: &mut State) {
     crate::fields::publish(s);
+    crate::edit::publish(s);
     let caret = s.focused.and_then(|f| {
         if s.frames.inactive || !s.doc.is_connected(f) {
             return None;
@@ -2046,6 +2047,9 @@ pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: 
         return;
     }
     with(|s| crate::frames::focus_moved(s, prev, target));
+    if let Some(id) = target {
+        crate::edit::focused(rt, id);
+    }
     if let Some(p) = prev_dirty {
         if with(|s| s.doc.is_connected(p)) {
             fire(rt, Target::Node(p), "change", true);
@@ -4073,7 +4077,7 @@ anchor_getters!(
 
 fn get_inner_text(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let t = with(|s| crate::geom::inner_text(s, id));
+    let t = with(|s| crate::rendered::inner_text(s, id));
     Ok(js_str(rt, &t))
 }
 
@@ -4588,8 +4592,6 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     method(rt, document, "writeln", crate::write::doc_write, 1);
     method(rt, document, "open", noop, 0);
     method(rt, document, "close", noop, 0);
-    method(rt, document, "execCommand", ret_false, 1);
-    method(rt, document, "queryCommandSupported", ret_false, 1);
 }
 
 const NODE_CONSTANTS: &[(&str, u32)] = &[

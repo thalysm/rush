@@ -30,6 +30,7 @@ pub(crate) struct Atomic {
     pub lh: f32,
     pub from: Mark,
     pub to: Mark,
+    pub node: NodeId,
 }
 
 /// Elemento inline aberto (o índice 0 é o próprio bloco contêiner).
@@ -71,6 +72,90 @@ struct TextEnt<'a> {
     ib: u32,
     font: FontSpec,
     space: f32,
+    node: NodeId,
+    /// Onde o texto mostrado deixa de acompanhar o do documento, byte a byte
+    /// (tabulações, `ß` em maiúsculas): (byte mostrado, byte no documento).
+    /// Vazio = iguais.
+    map: Vec<(u32, u32)>,
+}
+
+impl TextEnt<'_> {
+    /// Pedaços de origem do texto mostrado em `a..b`, que na linha começa no
+    /// byte `at`.
+    fn pieces(&self, a: u32, b: u32, at: u32, out: &mut Vec<TextPiece>) {
+        if self.map.is_empty() {
+            return add_piece(out, self.node, at, b - a, a, b - a);
+        }
+        let mut i = self.map.partition_point(|m| m.0 <= a).max(1) - 1;
+        let mut p = a;
+        while p < b && i < self.map.len() {
+            let (t, r) = self.map[i];
+            let next = self.map.get(i + 1);
+            let end = next.map_or(b, |n| n.0.min(b));
+            // Entre dois marcos com o mesmo tamanho dos dois lados o passo é
+            // igual; senão o trecho todo vale por um sinal só.
+            if next.map_or(true, |n| n.0 - t == n.1 - r) {
+                add_piece(out, self.node, at + p - a, end - p, r + p - t, end - p);
+            } else if end > p {
+                let raw = next.map_or(0, |n| n.1 - r);
+                add_piece(out, self.node, at + p - a, end - p, r, raw);
+            }
+            p = end;
+            i += 1;
+        }
+    }
+
+    /// Byte do documento em que está o byte mostrado `a`.
+    fn raw(&self, a: u32) -> u32 {
+        match self.map.partition_point(|m| m.0 <= a) {
+            0 => a,
+            i => {
+                let (t, r) = self.map[i - 1];
+                let end = self.map.get(i).map_or(u32::MAX, |n| n.1);
+                (r + a - t).min(end)
+            }
+        }
+    }
+}
+
+fn add_piece(out: &mut Vec<TextPiece>, node: NodeId, at: u32, len: u32, raw: u32, raw_len: u32) {
+    if let Some(l) = out.last_mut() {
+        let next = l.node == node && l.at + l.len == at && l.raw + l.raw_len == raw;
+        if next && l.len == l.raw_len && len == raw_len {
+            l.len += len;
+            l.raw_len += len;
+            return;
+        }
+    }
+    out.push(TextPiece {
+        node,
+        at,
+        len,
+        raw,
+        raw_len,
+    });
+}
+
+/// Marcos de `shown` contra `raw`, quando a transformação mudou tamanhos.
+fn char_map(raw: &str, shown: &str) -> Vec<(u32, u32)> {
+    let mut map = Vec::new();
+    if raw.len() == shown.len() {
+        return map;
+    }
+    // Uma letra pode virar duas (`ß` → `SS`).
+    let grew = raw.chars().count() < shown.chars().count();
+    let mut s = shown.char_indices();
+    for (r, ch) in raw.char_indices() {
+        let Some((t, _)) = s.next() else { break };
+        map.push((t as u32, r as u32));
+        if grew {
+            for _ in 1..ch.to_uppercase().count() {
+                s.next();
+            }
+        }
+    }
+    map.push((shown.len() as u32, raw.len() as u32));
+    map
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -82,10 +167,11 @@ enum Tok {
         b: u32,
         w: f32,
     },
-    /// `n` espaços; `keep`: preservados (`pre-wrap`).
+    /// Os espaços em `a..b`; `keep`: preservados (`pre-wrap`), senão um só.
     Space {
         t: u32,
-        n: u32,
+        a: u32,
+        b: u32,
         w: f32,
         keep: bool,
     },
@@ -95,7 +181,12 @@ enum Tok {
         i: u32,
         ib: u32,
     },
-    Break,
+    /// Quebra obrigatória: o `<br>`, ou o texto e o byte dele no documento.
+    Break {
+        node: NodeId,
+        raw: u32,
+        ib: u32,
+    },
     Float(u32),
     Abs(u32),
     Block {
@@ -105,7 +196,13 @@ enum Tok {
 }
 
 enum FragKind<'a> {
-    Text { text: String, s: &'a ComputedStyle },
+    Text {
+        text: String,
+        s: &'a ComputedStyle,
+        /// De onde veio o texto. Pode passar do fim dele: são os espaços que
+        /// a linha não pinta.
+        src: Vec<TextPiece>,
+    },
     Atomic(u32),
     Open,
     Close,
@@ -118,6 +215,12 @@ struct Frag<'a> {
     w: f32,
     ib: u32,
     kind: FragKind<'a>,
+}
+
+impl Frag<'_> {
+    fn is_text(&self) -> bool {
+        matches!(self.kind, FragKind::Text { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -248,6 +351,7 @@ impl<'a> Run<'a> {
         &mut self,
         m: &dyn TextMeasurer,
         words: &WordWidths,
+        node: NodeId,
         raw: &'a str,
         s: &'a ComputedStyle,
         ib: u32,
@@ -259,12 +363,20 @@ impl<'a> Run<'a> {
         let t = self.texts.len() as u32;
         let ws = s.white_space;
         self.texts.push(TextEnt {
-            text: transform(raw, s.text_transform),
+            text: crate::transform_text(raw, s.text_transform),
             s,
             ib,
             font,
             space: m.advance(" ", &font),
+            node,
+            map: Vec::new(),
         });
+        {
+            let e = &mut self.texts[t as usize];
+            if let Cow::Owned(shown) = &e.text {
+                e.map = char_map(raw, shown);
+            }
+        }
         if matches!(ws, WhiteSpace::Pre | WhiteSpace::PreWrap) {
             // Tabulações viram espaços até a próxima parada.
             let e = &mut self.texts[t as usize];
@@ -272,14 +384,19 @@ impl<'a> Run<'a> {
                 let tab = s.inh().tab_size.unwrap_or(8.0).max(1.0) as usize;
                 let mut out = String::with_capacity(e.text.len() + 16);
                 let mut col = self.col;
-                for c in e.text.chars() {
+                let mut map = vec![(0, 0)];
+                for (i, c) in e.text.char_indices() {
+                    if matches!(c, '\t' | '\r') {
+                        map.push((out.len() as u32, e.raw(i as u32)));
+                    }
                     match c {
                         '\t' => {
                             let n = tab - col % tab;
                             out.extend(std::iter::repeat(' ').take(n));
                             col += n;
+                            map.push((out.len() as u32, e.raw(i as u32 + 1)));
                         }
-                        '\r' => {}
+                        '\r' => map.push((out.len() as u32, e.raw(i as u32 + 1))),
                         '\n' => {
                             out.push(c);
                             col = 0;
@@ -291,6 +408,7 @@ impl<'a> Run<'a> {
                     }
                 }
                 e.text = out.into();
+                e.map = map;
             }
         }
         // O texto sai da tabela enquanto as peças entram.
@@ -303,7 +421,8 @@ impl<'a> Run<'a> {
             let c = bytes[i];
             let start = i;
             if c == b'\n' && ws.keeps_newlines() {
-                self.hard(Tok::Break);
+                let raw = self.texts[t as usize].raw(i as u32);
+                self.hard(Tok::Break { node, raw, ib });
                 i += 1;
             } else if ws.collapses_spaces() && c.is_ascii_whitespace() {
                 while i < bytes.len()
@@ -315,7 +434,8 @@ impl<'a> Run<'a> {
                 if !self.after_space {
                     self.push(Tok::Space {
                         t,
-                        n: 1,
+                        a: start as u32,
+                        b: i as u32,
                         w: space,
                         keep: false,
                     });
@@ -333,7 +453,8 @@ impl<'a> Run<'a> {
                 self.col += n as usize;
                 self.push(Tok::Space {
                     t,
-                    n,
+                    a: start as u32,
+                    b: i as u32,
                     w: space * n as f32,
                     keep: true,
                 });
@@ -438,7 +559,12 @@ impl<'a> Run<'a> {
             if i > 0 && allowed {
                 push(self, from, at);
                 if hard {
-                    self.push(Tok::Break);
+                    let (node, ib) = {
+                        let e = &self.texts[t as usize];
+                        (e.node, e.ib)
+                    };
+                    let raw = self.texts[t as usize].raw(at as u32);
+                    self.push(Tok::Break { node, raw, ib });
                 } else {
                     self.opp();
                 }
@@ -552,7 +678,7 @@ impl<'a> Run<'a> {
                     j += 1;
                     continue;
                 }
-                Tok::Break => return (j + 1, Stop::Hard, solid),
+                Tok::Break { .. } => return (j + 1, Stop::Hard, solid),
                 Tok::Block { .. } => return (j, Stop::Block, solid),
                 Tok::Close(b) => (self.edge(b, 1), None),
                 Tok::Atomic { i, .. } => (self.atomics[i as usize].w, None),
@@ -635,6 +761,18 @@ impl<'a> Run<'a> {
         // espaços à espera da próxima palavra.
         let mut cur: Option<u32> = None;
         let mut gap = 0u32;
+        // Espaços já anotados na origem depois do último texto.
+        let mut over = 0u32;
+        let bare = |s, ib| Frag {
+            x: 0.0,
+            w: 0.0,
+            ib,
+            kind: FragKind::Text {
+                text: String::new(),
+                s,
+                src: Vec::new(),
+            },
+        };
         // Nós de texto vizinhos do mesmo elemento formam um pedaço só.
         let same = |cur: Option<u32>, t: u32| {
             cur.is_some_and(|c| {
@@ -644,8 +782,34 @@ impl<'a> Run<'a> {
         };
         for j in i..end {
             match self.toks[j] {
-                Tok::Space { t, n, w, keep } => {
-                    if !(content || keep) || last.map_or(true, |l| j > l) {
+                Tok::Space { t, a, b, w, keep } => {
+                    let e = &self.texts[t as usize];
+                    let n = if keep { b - a } else { 1 };
+                    let tail = last.map_or(true, |l| j > l);
+                    if keep && !matches!(out.last(), Some(f) if f.is_text()) {
+                        // Só espaços: a linha existe mesmo assim.
+                        out.push(Frag {
+                            x,
+                            ..bare(e.s, e.ib)
+                        });
+                        cur = Some(t);
+                        (gap, over) = (0, 0);
+                    }
+                    if keep || (content && !tail) {
+                        if let Some(FragKind::Text { text, src, .. }) =
+                            out.last_mut().map(|f| &mut f.kind)
+                        {
+                            let at = text.len() as u32 + over;
+                            if keep {
+                                e.pieces(a, b, at, src);
+                            } else {
+                                let (ra, rb) = (e.raw(a), e.raw(b));
+                                add_piece(src, e.node, at, 1, ra, rb - ra);
+                            }
+                            over += n;
+                        }
+                    }
+                    if !(content || keep) || tail {
                         continue;
                     }
                     if content && !keep {
@@ -666,25 +830,31 @@ impl<'a> Run<'a> {
                         Some(Frag {
                             x: fx,
                             w: fw,
-                            kind: FragKind::Text { text, .. },
+                            kind: FragKind::Text { text, src, .. },
                             ..
                         }) if same(cur, t) => {
                             text.extend(std::iter::repeat(' ').take(gap as usize));
+                            e.pieces(a, b, text.len() as u32, src);
                             text.push_str(word);
                             *fw = x + w - *fx;
                         }
-                        _ => out.push(Frag {
-                            x,
-                            w,
-                            ib: e.ib,
-                            kind: FragKind::Text {
-                                text: word.to_owned(),
-                                s: e.s,
-                            },
-                        }),
+                        _ => {
+                            let mut src = Vec::with_capacity(1);
+                            e.pieces(a, b, 0, &mut src);
+                            out.push(Frag {
+                                x,
+                                w,
+                                ib: e.ib,
+                                kind: FragKind::Text {
+                                    text: word.to_owned(),
+                                    s: e.s,
+                                    src,
+                                },
+                            });
+                        }
                     }
                     cur = Some(t);
-                    gap = 0;
+                    (gap, over) = (0, 0);
                     x += w;
                     content = true;
                 }
@@ -722,7 +892,18 @@ impl<'a> Run<'a> {
                     ib: 0,
                     kind: FragKind::Abs(p),
                 }),
-                Tok::Break | Tok::Float(_) | Tok::Block { .. } => {}
+                Tok::Break { node, raw, ib } => {
+                    // Onde o cursor fica numa linha vazia.
+                    let s = self.boxes[ib as usize].s;
+                    if s.inh().editable {
+                        let mut f = Frag { x, ..bare(s, ib) };
+                        if let FragKind::Text { src, .. } = &mut f.kind {
+                            add_piece(src, node, 0, 0, raw, 0);
+                        }
+                        out.push(f);
+                    }
+                }
+                Tok::Float(_) | Tok::Block { .. } => {}
             }
         }
         (out, x, spaces)
@@ -909,7 +1090,7 @@ impl<'a> Lay<'a> {
             NodeData::Text(t) => {
                 if let Some(s) = doc.parent(node).and_then(|p| self.style(p)) {
                     if s.display != Display::None {
-                        run.text(self.m, &self.word_widths, t, s, ib);
+                        run.text(self.m, &self.word_widths, node, t, s, ib);
                     }
                 }
                 return;
@@ -943,7 +1124,7 @@ impl<'a> Lay<'a> {
             return;
         }
         if &*e.tag == "br" {
-            run.hard(Tok::Break);
+            run.hard(Tok::Break { node, raw: 0, ib });
             return;
         }
         if s.display.is_block_level() {
@@ -953,7 +1134,7 @@ impl<'a> Lay<'a> {
         let outer = run.boxes[ib as usize].s;
         if self.is_replaced(node) && &*e.tag == "img" {
             if let Some(alt) = self.alt_text(node, e, s, avail) {
-                run.text(self.m, &self.word_widths, alt, s, ib);
+                run.text(self.m, &self.word_widths, node, alt, s, ib);
                 return;
             }
         }
@@ -1062,6 +1243,8 @@ impl<'a> Lay<'a> {
         }
         run.seal();
         run.align_boxes(self.m);
+        let line = (container, 0, self.is_paragraph(container));
+        let outer_line = std::mem::replace(&mut self.line_of, line);
 
         let strut = self.line_h(cs);
         let indent = cs.inh().text_indent.map_or(0.0, |l| l.or_zero(w));
@@ -1125,7 +1308,7 @@ impl<'a> Lay<'a> {
             if cs.text_align == TextAlign::Justify && soft && spaces > 0 && avail > lw {
                 (frags, lw, _) = run.build(i, end_tok, (avail - lw) / spaces as f32);
             }
-            let has_break = matches!(run.toks[end_tok - 1], Tok::Break);
+            let has_break = matches!(run.toks[end_tok - 1], Tok::Break { .. });
             let mut line = Line {
                 frags,
                 w: lw,
@@ -1171,6 +1354,9 @@ impl<'a> Lay<'a> {
                 empty,
                 has_break,
             );
+            if has_break {
+                self.line_of.1 = self.line_of.1.saturating_add(1);
+            }
             if !empty {
                 end.y = top + h;
                 end.pending = 0.0;
@@ -1182,6 +1368,7 @@ impl<'a> Lay<'a> {
             self.put_float(&run, j, x, end.y + end.pending, w);
         }
         self.place_in_boxes(&run);
+        self.line_of = outer_line;
         end
     }
 
@@ -1370,7 +1557,7 @@ impl<'a> Lay<'a> {
                     continue;
                 }
                 _ if cut => continue,
-                FragKind::Text { text, s: ts } if !fits => {
+                FragKind::Text { text, s: ts, src } if !fits => {
                     (s, ib) = (ts, f.ib);
                     let font = ts.font();
                     let rem = budget - f.x;
@@ -1394,6 +1581,7 @@ impl<'a> Lay<'a> {
                             kind: FragKind::Text {
                                 text: prefix.to_owned(),
                                 s: ts,
+                                src,
                             },
                         });
                     }
@@ -1417,6 +1605,7 @@ impl<'a> Lay<'a> {
                 kind: FragKind::Text {
                     text: ELL.to_owned(),
                     s,
+                    src: Vec::new(),
                 },
             });
             x += w;
@@ -1583,7 +1772,7 @@ impl<'a> Lay<'a> {
                     }
                 }
                 FragKind::Close => {}
-                FragKind::Text { text, s } => {
+                FragKind::Text { text, s, src } => {
                     let b = &run.boxes[f.ib as usize];
                     (self.key, self.layer) = (b.key, b.layer);
                     let base = base_of(b.aroot) + b.off + b.rel.1;
@@ -1595,6 +1784,7 @@ impl<'a> Lay<'a> {
                         });
                     let area = area.translate(b.rel.0, 0.0);
                     self.emit_text(fx + b.rel.0, base, f.w, text, s, area, f.ib != 0);
+                    self.mark_source(fx + b.rel.0, base, text, s, src);
                 }
                 FragKind::Atomic(i) => {
                     let a = run.atomics[*i as usize];
@@ -1603,6 +1793,15 @@ impl<'a> Lay<'a> {
                     let (ax, ay) = (fx + b.rel.0, base_of(root) + top + b.rel.1);
                     self.shift(a.from, Some(a.to), ax, ay);
                     self.push_chain(run, f.ib, Rect::new(ax, ay, a.w, a.h));
+                    if b.s.inh().editable {
+                        // O cursor para dos dois lados de uma imagem.
+                        let base = base_of(b.aroot) + b.off + b.rel.1;
+                        for (raw, x) in [(0, ax), (1, ax + a.w)] {
+                            let mut src = Vec::new();
+                            add_piece(&mut src, a.node, 0, 0, raw, 0);
+                            self.mark_source(x, base, "", b.s, &src);
+                        }
+                    }
                 }
                 FragKind::Abs(p) => {
                     let inline = self
@@ -1741,7 +1940,7 @@ impl<'a> Lay<'a> {
                     floats += a.w;
                     min = min.max(a.h);
                 }
-                Tok::Break | Tok::Block { .. } => {
+                Tok::Break { .. } | Tok::Block { .. } => {
                     max = max.max(line + floats);
                     min = min.max(seg);
                     (line, seg, gap, content) = (0.0, 0.0, 0.0, false);
@@ -1766,7 +1965,7 @@ impl<'a> Lay<'a> {
             NodeData::Text(t) => {
                 if let Some(s) = doc.parent(node).and_then(|p| self.style(p)) {
                     if s.display != Display::None {
-                        run.text(self.m, &self.word_widths, t, s, ib);
+                        run.text(self.m, &self.word_widths, node, t, s, ib);
                     }
                 }
                 return;
@@ -1788,6 +1987,7 @@ impl<'a> Lay<'a> {
                 lh: 0.0,
                 from: Mark::default(),
                 to: Mark::default(),
+                node,
             }
         };
         if s.float != Float::None {
@@ -1806,7 +2006,7 @@ impl<'a> Lay<'a> {
             return;
         }
         if &*e.tag == "br" {
-            run.hard(Tok::Break);
+            run.hard(Tok::Break { node, raw: 0, ib });
             return;
         }
         if s.display.is_block_level() {
@@ -1816,7 +2016,7 @@ impl<'a> Lay<'a> {
         let replaced = self.is_replaced(node);
         if replaced && &*e.tag == "img" {
             if let Some(alt) = self.alt_text(node, e, s, f32::INFINITY) {
-                run.text(self.m, &self.word_widths, alt, s, ib);
+                run.text(self.m, &self.word_widths, node, alt, s, ib);
                 return;
             }
         }
@@ -1917,7 +2117,7 @@ impl<'a> Lay<'a> {
         area: Rect,
         inline: bool,
     ) {
-        if !s.visible {
+        if !s.visible || text.is_empty() {
             return;
         }
         let font = s.font();
@@ -1951,6 +2151,7 @@ impl<'a> Lay<'a> {
             },
             fg_tag,
         );
+        self.last_text = self.items.len() - 1;
         self.text_stroke(x, baseline, text, font, s);
         let thick = (s.font_size / 14.0).max(1.0);
         for (bit, y) in [
@@ -1967,6 +2168,84 @@ impl<'a> Lay<'a> {
                 );
             }
         }
+    }
+
+    /// `<p>` ou título com margem de pelo menos meia letra: ao copiar, uma
+    /// linha em branco o separa do seguinte.
+    fn is_paragraph(&self, n: NodeId) -> bool {
+        matches!(
+            self.doc.tag(n),
+            Some("p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+        ) && self.style(n).is_some_and(
+            |s| matches!(s.margin[2], rush_style::Len::Px(m) if m * 2.0 >= s.font_size),
+        )
+    }
+
+    /// Anota de onde veio o texto que [`Lay::emit_text`] acabou de pintar.
+    /// Sem texto, só num lugar editável: é onde o cursor pode ficar.
+    fn mark_source(
+        &mut self,
+        x: f32,
+        baseline: f32,
+        text: &str,
+        s: &'a ComputedStyle,
+        src: &[TextPiece],
+    ) {
+        let own = |p: &TextPiece| (p.node.0 as usize) < self.orig_nodes;
+        if !s.visible || src.is_empty() || !src.iter().all(own) {
+            return;
+        }
+        if text.is_empty() {
+            if !s.inh().editable {
+                return;
+            }
+            self.push(DisplayItem::Text {
+                x,
+                baseline,
+                text: "".into(),
+                font: s.font(),
+                color: s.color,
+            });
+            self.last_text = self.items.len() - 1;
+        }
+        if let Some(it) = self.items.get_mut(self.last_text) {
+            it.src = Some(Origin {
+                pieces: src.into(),
+                block: self.line_of.0,
+                selectable: s
+                    .inh
+                    .as_ref()
+                    .map_or(true, |i| i.editable || !i.user_select_none),
+                breaks: std::mem::take(&mut self.line_of.1),
+                paragraph: self.line_of.2,
+            });
+        }
+    }
+
+    /// Bloco editável sem nada dentro: continua com uma linha, onde se
+    /// digita.
+    pub(crate) fn empty_host(
+        &mut self,
+        node: NodeId,
+        s: &'a ComputedStyle,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        let (base, h) = self.line_box(s);
+        let x = match s.text_align {
+            TextAlign::Center | TextAlign::BlockCenter => x + w / 2.0,
+            TextAlign::Right => x + w,
+            TextAlign::Start if s.inh().rtl => x + w,
+            TextAlign::End if !s.inh().rtl => x + w,
+            _ => x,
+        };
+        let mut src = Vec::new();
+        add_piece(&mut src, node, 0, 0, 0, 0);
+        let outer_line = std::mem::replace(&mut self.line_of, (node, 0, false));
+        self.mark_source(x, y + base, "", s, &src);
+        self.line_of = outer_line;
+        h
     }
 
     /// `-webkit-text-stroke`: o contorno dos glifos, por cima do
@@ -2025,12 +2304,15 @@ impl<'a> Lay<'a> {
     fn reorder(&self, frags: Vec<Frag<'a>>, rtl: bool) -> Vec<Frag<'a>> {
         #[derive(Clone, Copy)]
         enum Unit<'a> {
-            Char(char, &'a ComputedStyle, u32),
+            /// O sinal, o estilo, a caixa e a origem dele.
+            Char(char, &'a ComputedStyle, u32, Option<(NodeId, u32, u32)>),
             Gap(f32),
             /// Pedaço que não é texto: índice em `frags`.
             Whole(usize),
         }
         let mut units: Vec<Unit<'a>> = Vec::new();
+        // Marcas do cursor sem texto: ficam no fim da linha.
+        let mut bare: Vec<usize> = Vec::new();
         let mut chars: Vec<char> = Vec::new();
         let mut cur = 0.0f32;
         for (i, f) in frags.iter().enumerate() {
@@ -2039,10 +2321,24 @@ impl<'a> Lay<'a> {
                 chars.push(' ');
             }
             match &f.kind {
-                FragKind::Text { text, s } => {
-                    for ch in text.chars() {
-                        units.push(Unit::Char(ch, s, f.ib));
+                FragKind::Text { text, s, src } => {
+                    let mut from = src.iter().peekable();
+                    for (k, ch) in text.char_indices() {
+                        let k = k as u32;
+                        while from.next_if(|p| p.at + p.len <= k).is_some() {}
+                        let at = from.peek().filter(|p| p.at <= k).map(|p| {
+                            let step = ch.len_utf8() as u32;
+                            if p.len == p.raw_len {
+                                (p.node, p.raw + k - p.at, step)
+                            } else {
+                                (p.node, p.raw, p.raw_len)
+                            }
+                        });
+                        units.push(Unit::Char(ch, s, f.ib, at));
                         chars.push(ch);
+                    }
+                    if text.is_empty() {
+                        bare.push(i);
                     }
                 }
                 k => {
@@ -2094,29 +2390,36 @@ impl<'a> Lay<'a> {
         let mut frags: Vec<Option<Frag<'a>>> = frags.into_iter().map(Some).collect();
         let mut out: Vec<Frag<'a>> = Vec::new();
         let mut vx = 0.0f32;
-        let text_frag = |vx: &mut f32, text: String, s: &'a ComputedStyle, ib: u32| {
-            let w = self.m.advance(&text, &s.font());
-            let x = *vx;
-            *vx += w;
-            Frag {
-                x,
-                w,
-                ib,
-                kind: FragKind::Text { text, s },
-            }
-        };
+        let text_frag =
+            |vx: &mut f32, text: String, src: Vec<TextPiece>, s: &'a ComputedStyle, ib: u32| {
+                let w = self.m.advance(&text, &s.font());
+                let x = *vx;
+                *vx += w;
+                Frag {
+                    x,
+                    w,
+                    ib,
+                    kind: FragKind::Text { text, s, src },
+                }
+            };
         for (rs, re, level) in rush_unicode::bidi::visual_runs(&levels) {
             let rtl_run = level % 2 != 0;
             // Trecho LTR: caracteres contíguos do mesmo estilo. RTL: palavras
             // da mesma escrita, em ordem lógica (o `rush-text` molda e
             // espelha), emitidas da última para a primeira.
-            let mut groups: Vec<(String, Unit<'a>)> = Vec::new();
+            let mut groups: Vec<(String, Vec<TextPiece>, Unit<'a>)> = Vec::new();
+            let note = |src: &mut Vec<TextPiece>, txt: &str, ch: char, at| {
+                if let Some((node, raw, raw_len)) = at {
+                    let len = ch.len_utf8() as u32;
+                    add_piece(src, node, txt.len() as u32, len, raw, raw_len);
+                }
+            };
             let mut i = rs;
             while i < re {
                 let u = units[i];
                 i += 1;
-                let Unit::Char(ch, s, ib) = u else {
-                    groups.push((String::new(), u));
+                let Unit::Char(ch, s, ib, at) = u else {
+                    groups.push((String::new(), Vec::new(), u));
                     continue;
                 };
                 if is_ctrl(ch) {
@@ -2124,18 +2427,22 @@ impl<'a> Lay<'a> {
                 }
                 let sc = rush_unicode::script(ch);
                 let mut txt = String::new();
+                let mut src = Vec::new();
                 if rtl_run && !ch.is_whitespace() && !sc.is_rtl() {
-                    txt.push(rush_unicode::mirror(ch).unwrap_or(ch));
-                    groups.push((txt, u));
+                    let ch = rush_unicode::mirror(ch).unwrap_or(ch);
+                    note(&mut src, &txt, ch, at);
+                    txt.push(ch);
+                    groups.push((txt, src, u));
                     continue;
                 }
+                note(&mut src, &txt, ch, at);
                 txt.push(ch);
                 if rtl_run && ch.is_whitespace() {
-                    groups.push((txt, u));
+                    groups.push((txt, src, u));
                     continue;
                 }
                 while i < re {
-                    let Unit::Char(c2, s2, ib2) = units[i] else {
+                    let Unit::Char(c2, s2, ib2, at2) = units[i] else {
                         break;
                     };
                     if !std::ptr::eq(s2, s) || ib2 != ib {
@@ -2154,18 +2461,19 @@ impl<'a> Lay<'a> {
                                 break;
                             }
                         }
+                        note(&mut src, &txt, c2, at2);
                         txt.push(c2);
                     }
                     i += 1;
                 }
-                groups.push((txt, u));
+                groups.push((txt, src, u));
             }
             if rtl_run {
                 groups.reverse();
             }
-            for (txt, u) in groups {
+            for (txt, src, u) in groups {
                 match u {
-                    Unit::Char(_, s, ib) => out.push(text_frag(&mut vx, txt, s, ib)),
+                    Unit::Char(_, s, ib, _) => out.push(text_frag(&mut vx, txt, src, s, ib)),
                     Unit::Gap(w) => vx += w,
                     Unit::Whole(k) => {
                         if let Some(mut f) = frags[k].take() {
@@ -2175,6 +2483,12 @@ impl<'a> Lay<'a> {
                         }
                     }
                 }
+            }
+        }
+        for k in bare {
+            if let Some(mut f) = frags[k].take() {
+                f.x = if rtl { 0.0 } else { vx };
+                out.push(f);
             }
         }
         out
@@ -2228,6 +2542,7 @@ impl<'a> Lay<'a> {
             lh: self.line_h(s),
             from,
             to: self.mark(),
+            node,
         }
     }
 

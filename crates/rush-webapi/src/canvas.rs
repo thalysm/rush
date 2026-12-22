@@ -190,6 +190,17 @@ fn get_prop(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
             "shadowOffsetX" => Out::Num(ctx.shadow().2 as f64),
             "shadowOffsetY" => Out::Num(ctx.shadow().3 as f64),
             "shadowColor" => Out::Str(color_to_css(ctx.shadow().0)),
+            "fillStyle" | "strokeStyle" => {
+                let p = if prop == "fillStyle" {
+                    ctx.fill_style()
+                } else {
+                    ctx.stroke_style()
+                };
+                match p {
+                    Paint::Color(c) => Out::Str(color_to_css(*c)),
+                    _ => Out::Undef,
+                }
+            }
             "imageSmoothingEnabled" => Out::Bool(ctx.image_smoothing()),
             "font" => Out::Str(ctx.font().into()),
             "textAlign" => Out::Str(ctx.text_align().name().into()),

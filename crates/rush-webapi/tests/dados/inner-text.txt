@@ -1,0 +1,81 @@
+# innerText de cada HTML, como o Edge o devolve (JSON).
+<span>a</span><span>b</span>
+    => "ab"
+<span>a </span> <span> b</span>
+    => "a b"
+a<b> b </b>c
+    => "a b c"
+  a  \n b 
+    => "a b"
+<p>a</p><p>b</p>
+    => "a\n\nb"
+<div>a</div><p>b</p><div>c</div>
+    => "a\n\nb\n\nc"
+<div>a</div><div>b</div>
+    => "a\nb"
+<div>a<div>b</div>c</div>
+    => "a\nb\nc"
+a<br>b
+    => "a\nb"
+a<br><br>b<br>
+    => "a\n\nb\n"
+<p>a<br></p>b
+    => "a\n\n\nb"
+<ul><li>a<li>b</ul>
+    => "a\nb"
+<table><tr><td>a<td>b<tr><td>c<td>d</table>
+    => "a\tb\nc\td"
+<table><thead><tr><th>h</thead><tbody><tr><td>c</tbody></table>x
+    => "h\nc\nx"
+<pre>  a\n  b\n</pre>c
+    => "  a\n  b\n\nc"
+<span style="display:none">x</span>y
+    => "y"
+<span style="visibility:hidden">x<i style="visibility:visible">z</i></span>y
+    => "zy"
+<span style="text-transform:uppercase">abc</span>
+    => "ABC"
+<span style="display:inline-block">a</span> <span style="display:inline-block">b</span>
+    => "a b"
+<span style="display:block">a</span>b
+    => "a\nb"
+<div style="display:flex"><span>a</span><span>b</span></div>
+    => "a\nb"
+a<script>1</script>b
+    => "ab"
+<h1>t</h1><p>x</p>
+    => "t\n\nx"
+<div>a</div>  <div>b</div>
+    => "a\nb"
+<div> </div>a
+    => "a"
+<div>a</div><br><div>b</div>
+    => "a\n\n\nb"
+<button>b</button>c
+    => "bc"
+<select><option>1<option>2</select>
+    => "1\n2"
+<textarea>x</textarea>y
+    => "y"
+a&nbsp; b
+    => "a  b"
+<div style="white-space:pre-line">a  b\n c</div>
+    => "a b\nc"
+<p></p>a<p></p>b
+    => "a\n\nb"
+<div><p>a</p></div><p>b</p>
+    => "a\n\nb"
+<a href=#>x</a>, <a href=#>y</a>
+    => "x, y"
+<img alt=k>z
+    => "z"
+<div style="float:left">a</div>b
+    => "a\nb"
+<div style="display:contents">a</div>b
+    => "ab"
+<label>a</label><input value=q><span>c</span>
+    => "ac"
+<details><summary>s</summary>corpo</details>
+    => "s"
+a<svg><text>t</text></svg>b
+    => "a\nt\nb"

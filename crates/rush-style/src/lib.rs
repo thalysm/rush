@@ -1349,6 +1349,20 @@ fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Dec
         }
         _ => {}
     }
+    if let Some(v) = el.attr("contenteditable") {
+        match v.trim() {
+            v if v.eq_ignore_ascii_case("false") => {
+                css.push_str("-webkit-user-modify: read-only;");
+            }
+            v if v.is_empty() || v.eq_ignore_ascii_case("true") => {
+                css.push_str("-webkit-user-modify: read-write; overflow-wrap: break-word;");
+            }
+            v if v.eq_ignore_ascii_case("plaintext-only") => css.push_str(
+                "-webkit-user-modify: read-write-plaintext-only; overflow-wrap: break-word;",
+            ),
+            _ => {}
+        }
+    }
     if let Some(v) = el.attr("bgcolor") {
         css.push_str(&format!("background-color: {v};"));
     }

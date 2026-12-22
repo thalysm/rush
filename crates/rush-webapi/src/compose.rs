@@ -35,6 +35,10 @@ impl WebRuntime {
     pub fn compose_area(&self) -> Option<(f32, f32, f32, f32)> {
         let s = self.st();
         let f = s.focused?;
+        if let Some((c, fixed)) = s.edit.caret.filter(|_| s.edit.sel.is_some()) {
+            let (x, y) = if fixed { (0.0, 0.0) } else { s.scroll };
+            return Some((c.x - x, c.y - y, c.w, c.h));
+        }
         let mut b = crate::geom::rect_in(s, f)?;
         if !b.fixed {
             b.x -= s.scroll.0;
@@ -49,6 +53,15 @@ fn compose(rt: &mut Runtime, text: &str, commit: bool) {
         with(|s| s.composing = None);
         return;
     };
+    if let Some(root) = with(|s| crate::edit::focused_host(s)) {
+        let args = [wrap(rt, root), rt.new_string(text), Value::Bool(commit)];
+        dom::call_hook(rt, "composeRich", &args);
+        with(|s| {
+            crate::edit::reveal(s);
+            dom::sync_caret(s);
+        });
+        return;
+    }
     // Datas não têm texto corrido: só o texto pronto conta, como digitado.
     if let Some(kind) = crate::fields::date_kind(node) {
         with(|s| s.composing = None);

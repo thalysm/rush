@@ -639,25 +639,24 @@
     if (mode !== 2) N.rangeSet(rid(r), nn, no, nn, no);
     return frag;
   }
-  // Retângulos dos elementos e textos do intervalo. Sem posição de letra:
-  // um trecho de texto vale pela caixa do elemento em que está.
+  // Retângulos do intervalo: os elementos inteiros dentro dele (menos os de
+  // dentro de outro) e cada linha de texto.
   function rangeRects(r) {
-    var g = N.rangeGet(rid(r)), out = [], seen = [];
-    function add(el) {
-      if (!el || el.nodeType !== 1 || seen.indexOf(el) >= 0) return;
-      seen.push(el);
-      Array.prototype.push.apply(out, Array.from(el.getClientRects()));
-    }
-    if (isText(g[0])) add(g[0].parentElement);
-    var ca = r.commonAncestorContainer;
-    if (isText(ca)) return out;
-    for (var n = isText(g[0]) ? follow(g[0], ca) : g[0].childNodes[g[1]] || follow(g[0], ca); n; ) {
+    var g = N.rangeGet(rid(r)), out = [], ca = r.commonAncestorContainer;
+    if (!isText(ca)) for (var n = isText(g[0]) ? follow(g[0], ca) : g[0].childNodes[g[1]] || follow(g[0], ca); n; ) {
       var c = N.cmpPoints(n.parentNode, indexOf(n), g[2], g[3]);
       if (c === null || c >= 0) break;
-      if (n.nodeType === 1 && r.isPointInRange(n.parentNode, indexOf(n) + 1)) { add(n); var k = n; while (k && !k.nextSibling && k !== ca) k = k.parentNode; n = k && k !== ca ? k.nextSibling : null; continue; }
-      if (isText(n)) add(n.parentElement);
+      if (n.nodeType === 1 && r.isPointInRange(n.parentNode, indexOf(n) + 1)) {
+        Array.prototype.push.apply(out, Array.from(n.getClientRects()));
+        var k = n;
+        while (k && !k.nextSibling && k !== ca) k = k.parentNode;
+        n = k && k !== ca ? k.nextSibling : null;
+        continue;
+      }
       n = follow(n, ca);
     }
+    var b = N.rangeBoxes(rid(r));
+    for (var i = 0; i < b.length; i += 4) out.push(new DOMRect(b[i], b[i + 1], b[i + 2], b[i + 3]));
     return out;
   }
   methods(RP, {
@@ -748,8 +747,9 @@
   });
 
   // ------------------------------------------------- Selection
-  // A seleção feita com o mouse pertence ao navegador e só se conhece pelo
-  // texto; a feita pelo script é um Range.
+  // Um Range, com o sentido à parte. A feita com o mouse no texto da página
+  // vem do navegador (`N.pageSelection`) e vira um Range quando alguém olha.
+  // O Rust espelha a de script (`N.selMirror`), para pintar e editar.
   var Selection = domIface('Selection');
   var selection = Object.create(Selection.prototype);
   var selRange = null, selBack = false, selQueued = false;
@@ -764,32 +764,15 @@
     N.clearSelection();
     if (r !== selRange || !!back !== selBack) selChanged();
     selRange = r; selBack = !!back;
+    N.selMirror(r ? rid(r) : 0, selBack);
   }
-  // A seleção do mouse vira um Range procurando o texto dela na página,
-  // sem contar espaços (o leiaute os junta). Um texto repetido cai na
-  // primeira ocorrência: a posição exata não chega até aqui.
   var selSeq = 0, selCache = null;
-  function selFind(text) {
-    var want = text.replace(/\s+/g, ''), all = '', at = [];
-    if (!want || !D.body) return null;
-    var w = D.createTreeWalker(D.body, NodeFilter.SHOW_TEXT), n;
-    while ((n = w.nextNode())) {
-      if (/^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA)$/.test(n.parentNode.tagName)) continue;
-      var t = n.data.replace(/\s+/g, '');
-      if (t) { at.push([all.length, n]); all += t; }
-    }
-    var i = all.indexOf(want);
-    if (i < 0) return null;
-    function point(pos, end) {
-      for (var k = at.length - 1; k >= 0; k--) {
-        if (end ? at[k][0] >= pos : at[k][0] > pos) continue;
-        var left = pos - at[k][0], d = at[k][1].data, o = 0;
-        for (; o < d.length; o++) { if (/\s/.test(d[o])) continue; if (left === 0) break; left--; if (end && left === 0) { o++; break; } }
-        return [at[k][1], o];
-      }
-    }
-    var a = point(i, false), b = point(i + want.length, true), r = new Range();
-    r.setStart(a[0], a[1]); r.setEnd(b[0], b[1]);
+  function selFromPage() {
+    var p = N.pageSelection();
+    if (!p) return null;
+    var c = N.cmpPoints(p[0], p[1], p[2], p[3]), r = new Range();
+    selBack = c !== null && c > 0;
+    if (selBack) { r.setStart(p[2], p[3]); r.setEnd(p[0], p[1]); } else { r.setStart(p[0], p[1]); r.setEnd(p[2], p[3]); }
     return r;
   }
   function selText() {
@@ -802,7 +785,7 @@
     var t = selText();
     if (selRange) return selRange;
     if (!t) return null;
-    if (!selCache) selCache = selFind(t);
+    if (!selCache) selCache = selFromPage();
     return selCache;
   }
   function selAt(start) {
@@ -859,7 +842,20 @@
     },
     deleteFromDocument: function () { var r = selNow(); if (r) r.deleteContents(); },
     getComposedRanges: function () { var r = selNow(); return r ? [new StaticRange(r)] : []; },
-    modify: function () {},
+    modify: function (alter, dir, unit) {
+      if (!selNow() || !selRange && !selCache) return;
+      if (!selRange) { var p = selAt(true), q = selAt(false); selNew(p[0], p[1], q[0], q[1]); }
+      dir = String(dir).toLowerCase(); unit = String(unit).toLowerCase();
+      var fwd = dir === 'forward' || dir === 'right', key = null, ctrl = false;
+      if (unit === 'character') key = fwd ? 'ArrowRight' : 'ArrowLeft';
+      else if (unit === 'word') { key = fwd ? 'ArrowRight' : 'ArrowLeft'; ctrl = true; }
+      else if (unit === 'line') key = fwd ? 'ArrowDown' : 'ArrowUp';
+      else if (unit === 'lineboundary' || unit === 'sentenceboundary' || unit === 'paragraphboundary') key = fwd ? 'End' : 'Home';
+      else if (unit === 'documentboundary') { key = fwd ? 'End' : 'Home'; ctrl = true; }
+      var to = key && N.selModify(key, ctrl);
+      if (!to) return;
+      if (String(alter).toLowerCase() === 'extend') { var a = selAt(true); selNew(a[0], a[1], to[0], to[1]); } else selNew(to[0], to[1], to[0], to[1]);
+    },
     toString: function () { var t = selText(); return selRange ? selRange.toString() : t; }
   });
 

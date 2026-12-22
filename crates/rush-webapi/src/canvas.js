@@ -102,6 +102,7 @@
     this.canvas = canvas;
     this._fill = '#000000';
     this._stroke = '#000000';
+    this._saved = [];
   }
   G.CanvasRenderingContext2D = CanvasRenderingContext2D;
   installPathMethods(CanvasRenderingContext2D.prototype, false);
@@ -120,23 +121,24 @@
     var nid = N.nodeId(self.canvas);
     if (v instanceof CanvasGradient) { N.canvasSetProp(nid, isStroke, 1, v._id); self[field] = v; }
     else if (v instanceof CanvasPattern) { N.canvasSetProp(nid, isStroke, 2, v._id); self[field] = v; }
-    else if (typeof v === 'string') { N.canvasSetProp(nid, isStroke, 0, v); self[field] = v; }
+    else N.canvasSetProp(nid, isStroke, 0, String(v));
   }
   Object.defineProperty(CanvasRenderingContext2D.prototype, 'fillStyle', {
     configurable: true, enumerable: true,
-    get: function () { return this._fill; },
+    get: function () { var c = N.canvasGetProp(N.nodeId(this.canvas), 'fillStyle'); return c === undefined ? this._fill : c; },
     set: function (v) { setStyleProp(this, false, '_fill', v); }
   });
   Object.defineProperty(CanvasRenderingContext2D.prototype, 'strokeStyle', {
     configurable: true, enumerable: true,
-    get: function () { return this._stroke; },
+    get: function () { var c = N.canvasGetProp(N.nodeId(this.canvas), 'strokeStyle'); return c === undefined ? this._stroke : c; },
     set: function (v) { setStyleProp(this, true, '_stroke', v); }
   });
 
   methods(CanvasRenderingContext2D.prototype, {
-    save: function () { N.canvasStack(N.nodeId(this.canvas), 0); },
-    restore: function () { N.canvasStack(N.nodeId(this.canvas), 1); },
-    reset: function () { N.canvasStack(N.nodeId(this.canvas), 2); },
+    // Degradês e padrões são objetos daqui: a pilha os acompanha.
+    save: function () { N.canvasStack(N.nodeId(this.canvas), 0); this._saved.push([this._fill, this._stroke]); },
+    restore: function () { N.canvasStack(N.nodeId(this.canvas), 1); var s = this._saved.pop(); if (s) { this._fill = s[0]; this._stroke = s[1]; } },
+    reset: function () { N.canvasStack(N.nodeId(this.canvas), 2); this._saved = []; },
     getTransform: function () {
       var a = N.canvasGetTransform(N.nodeId(this.canvas));
       return typeof DOMMatrix === 'function' ? new DOMMatrix(a) : { a: a[0], b: a[1], c: a[2], d: a[3], e: a[4], f: a[5] };

@@ -546,6 +546,9 @@ pub struct Inh {
     /// `print-color-adjust: exact` (`-webkit-print-color-adjust`): fundos
     /// e cores saem na impressão mesmo sem "imprimir fundos".
     pub print_exact: bool,
+    /// Texto que a pessoa pode editar (`contenteditable`, que o Chrome
+    /// traduz em `-webkit-user-modify`).
+    pub editable: bool,
 }
 
 /// Estilos dos pseudo-elementos de um elemento (só os que alguma regra
@@ -1763,6 +1766,17 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             };
             if exact || s.inh.is_some() {
                 s.inh_mut().print_exact = exact;
+            }
+            true
+        }
+        "-webkit-user-modify" => {
+            let on = match kw.as_str() {
+                "read-write" | "read-write-plaintext-only" => true,
+                "read-only" => false,
+                _ => return Some(false),
+            };
+            if on || s.inh.is_some() {
+                s.inh_mut().editable = on;
             }
             true
         }
