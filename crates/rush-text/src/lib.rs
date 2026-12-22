@@ -76,6 +76,10 @@ struct Face {
     lazy: Option<Lazy>,
     /// De onde vieram os bytes (para incorporar a fonte num PDF).
     origin: Origin,
+    /// Ver [`read_extent`]; lida no primeiro campo de texto.
+    extent: std::cell::OnceCell<Option<f32>>,
+    /// Ver [`read_win_lines`].
+    win_lines: std::cell::OnceCell<Option<[f32; 3]>>,
 }
 
 /// Origem dos bytes de uma face lida.
@@ -129,8 +133,60 @@ fn open_subset(bytes: &[u8], want: &mut Vec<bool>) -> Option<Font> {
 /// Lê só o diretório de tabelas e o `cmap` de um arquivo de fonte, para
 /// saber se ele tem um caractere sem abri-lo (fallback de emoji/símbolos).
 fn read_cmap(path: &std::path::Path) -> Option<CharMap> {
-    use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
+    CharMap::from_table(&read_table(&mut f, b"cmap")?)
+}
+
+/// Distância entre o ponto mais à esquerda e o mais à direita dos desenhos
+/// da fonte (`head`), em frações do em.
+fn read_extent(origin: &Origin) -> Option<f32> {
+    let head = match origin {
+        Origin::File(p) => read_table(&mut std::fs::File::open(p).ok()?, b"head"),
+        Origin::Bytes(b) | Origin::Instance(b, _) => {
+            read_table(&mut std::io::Cursor::new(&b[..]), b"head")
+        }
+    }?;
+    let i16_at = |i: usize| Some(i16::from_be_bytes([*head.get(i)?, *head.get(i + 1)?]));
+    let upem = i16_at(18)? as u16 as f32;
+    let w = f32::from(i16_at(40)?) - f32::from(i16_at(36)?);
+    (upem > 0.0 && w > 0.0).then(|| w / upem)
+}
+
+/// Subida, descida e espaço extra (em frações do em) de uma fonte do
+/// sistema como o Windows os calcula, e com ele os outros navegadores: os da
+/// tabela `OS/2`, com o que sobra do `hhea`. A Consolas e a Calibri têm
+/// valores bem diferentes nos dois lugares.
+fn read_win_lines(origin: &Origin) -> Option<[f32; 3]> {
+    let Origin::File(p) = origin else { return None };
+    let mut f = std::fs::File::open(p).ok()?;
+    let tables = [b"OS/2", b"hhea", b"head"].map(|t| read_table(&mut f, t));
+    let [Some(os2), Some(hhea), Some(head)] = tables else {
+        return None;
+    };
+    let at = |t: &[u8], i: usize| {
+        let b = [*t.get(i)?, *t.get(i + 1)?];
+        Some((
+            i32::from(i16::from_be_bytes(b)),
+            i32::from(u16::from_be_bytes(b)),
+        ))
+    };
+    let upem = at(&head, 18)?.1 as f32;
+    // Bit 7 de `fsSelection`: a fonte pede as medidas tipográficas.
+    let [asc, desc, gap] = if at(&os2, 62)?.1 & 0x80 != 0 {
+        [at(&os2, 68)?.0, -at(&os2, 70)?.0, at(&os2, 72)?.0]
+    } else {
+        let (asc, desc) = (at(&os2, 74)?.1, at(&os2, 76)?.1);
+        let whole = at(&hhea, 4)?.0 - at(&hhea, 6)?.0 + at(&hhea, 8)?.0;
+        [asc, desc, whole - asc - desc]
+    };
+    let ok = upem > 0.0 && asc > 0 && asc + desc > 0;
+    ok.then(|| [asc, desc, gap.max(0)].map(|v| v as f32 / upem))
+}
+
+/// Uma tabela de um arquivo de fonte, sem ler o resto dele.
+fn read_table(f: &mut (impl std::io::Read + std::io::Seek), tag: &[u8; 4]) -> Option<Vec<u8>> {
+    use std::io::SeekFrom;
+    f.seek(SeekFrom::Start(0)).ok()?;
     let mut head = [0u8; 12];
     f.read_exact(&mut head).ok()?;
     if &head[..4] == b"ttcf" {
@@ -146,16 +202,16 @@ fn read_cmap(path: &std::path::Path) -> Option<CharMap> {
     let n = u16::from_be_bytes([head[4], head[5]]) as usize;
     let mut dir = vec![0u8; n * 16];
     f.read_exact(&mut dir).ok()?;
-    let rec = dir.chunks_exact(16).find(|r| &r[..4] == b"cmap")?;
+    let rec = dir.chunks_exact(16).find(|r| &r[..4] == tag)?;
     let off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as u64;
     let len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
     if len > 4 << 20 {
         return None;
     }
-    let mut cmap = vec![0u8; len];
+    let mut table = vec![0u8; len];
     f.seek(SeekFrom::Start(off)).ok()?;
-    f.read_exact(&mut cmap).ok()?;
-    CharMap::from_table(&cmap)
+    f.read_exact(&mut table).ok()?;
+    Some(table)
 }
 
 /// Marca que se apoia na letra anterior (acentos, vogais árabes e hebraicas).
@@ -719,6 +775,8 @@ impl Registry {
             upem,
             lazy,
             origin,
+            extent: Default::default(),
+            win_lines: Default::default(),
         });
         self.sources[si].base = Slot::Loaded(id);
         Some(id)
@@ -823,6 +881,8 @@ impl Registry {
                     upem,
                     lazy: None,
                     origin,
+                    extent: Default::default(),
+                    win_lines: Default::default(),
                 })
             }
             None => base,
@@ -1313,10 +1373,15 @@ impl Registry {
             let Some(f) = self.face_for(e, px) else {
                 continue;
             };
-            if let Some(m) = self.faces[f as usize]
-                .as_ref()
-                .and_then(|fc| fc.font.horizontal_line_metrics(px))
-            {
+            let metrics = self.faces[f as usize].as_ref().and_then(|fc| {
+                let win = fc.win_lines.get_or_init(|| read_win_lines(&fc.origin));
+                let mut m = fc.font.horizontal_line_metrics(px)?;
+                if let Some([asc, desc, gap]) = *win {
+                    (m.ascent, m.descent, m.line_gap) = (asc * px, -desc * px, gap * px);
+                }
+                Some(m)
+            });
+            if let Some(m) = metrics {
                 out = LineMetrics {
                     ascent: d.ascent_override.map_or(m.ascent, |a| a * size),
                     descent: d.descent_override.map_or(-m.descent, |a| a * size),
@@ -1330,6 +1395,25 @@ impl Registry {
         }
         self.metrics.insert(key, out);
         out
+    }
+
+    /// Maior largura de um desenho da fonte primária, em px.
+    fn extent(&mut self, chain: u32, size: f32) -> Option<f32> {
+        let entries = self.chains.get(chain as usize)?.clone();
+        for e in entries.iter() {
+            let d = self.sources[e.source as usize].desc.clone();
+            if !d.ranges.contains(0x20) {
+                continue;
+            }
+            let px = size * d.size_adjust;
+            let Some(f) = self.face_for(e, px) else {
+                continue;
+            };
+            let face = self.faces[f as usize].as_ref()?;
+            let em = *face.extent.get_or_init(|| read_extent(&face.origin));
+            return em.map(|v| v * px);
+        }
+        None
     }
 
     fn rebuild_web_index(&mut self) {
@@ -1646,6 +1730,59 @@ impl TextMeasurer for Fonts {
         let mut r = self.reg.borrow_mut();
         let chain = r.chain(font, self.scope.get());
         r.line_metrics(chain, font.size)
+    }
+
+    fn char_widths(&self, font: &FontSpec) -> (f32, f32) {
+        let plain = FontSpec {
+            letter_spacing: 0.0,
+            ..*font
+        };
+        let x = self.advance("x", &plain);
+        let mut r = self.reg.borrow_mut();
+        let chain = r.chain(font, self.scope.get());
+        (x, r.extent(chain, font.size).unwrap_or(x))
+    }
+}
+
+/// As fontes vistas por um documento: as dele e as do sistema, qualquer que
+/// seja o escopo que quem desenha deixou em [`Fonts::set_scope`].
+pub struct DocFonts {
+    fonts: Rc<Fonts>,
+    owner: u64,
+}
+
+impl DocFonts {
+    pub fn new(fonts: Rc<Fonts>, owner: u64) -> DocFonts {
+        DocFonts { fonts, owner }
+    }
+
+    fn within<R>(&self, f: impl FnOnce(&Fonts) -> R) -> R {
+        let old = self.fonts.scope.replace(self.owner);
+        let r = f(&self.fonts);
+        self.fonts.scope.set(old);
+        r
+    }
+}
+
+impl TextMeasurer for DocFonts {
+    fn advance(&self, text: &str, font: &FontSpec) -> f32 {
+        self.within(|f| f.advance(text, font))
+    }
+
+    fn line_metrics(&self, font: &FontSpec) -> LineMetrics {
+        self.within(|f| f.line_metrics(font))
+    }
+
+    fn x_height(&self, font: &FontSpec) -> f32 {
+        self.within(|f| f.x_height(font))
+    }
+
+    fn cap_height(&self, font: &FontSpec) -> f32 {
+        self.within(|f| f.cap_height(font))
+    }
+
+    fn char_widths(&self, font: &FontSpec) -> (f32, f32) {
+        self.within(|f| f.char_widths(font))
     }
 }
 
@@ -2186,6 +2323,22 @@ mod tests {
             if let (Some(first), Some(last)) = (x(0), x(7)) {
                 assert!(last < first, "{name}: {last} {first}");
             }
+        }
+    }
+
+    #[test]
+    fn line_height_of_system_fonts_is_the_one_of_windows() {
+        let Ok(fonts) = Fonts::system() else {
+            return;
+        };
+        // A altura de uma linha no Edge, em px.
+        for (name, size, want) in [("Arial", 13.3333, 15.0), ("Consolas", 14.0, 17.0)] {
+            let mut font = spec(&[name], 400);
+            font.size = size;
+            let known = fonts.installed_families().iter().any(|f| f == name);
+            let m = fonts.line_metrics(&font);
+            let h = m.ascent.round() + m.descent.round() + m.line_gap.round();
+            assert!(!known || h == want, "{name}: {h}");
         }
     }
 

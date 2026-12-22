@@ -936,6 +936,30 @@ pub trait TextMeasurer {
     fn cap_height(&self, font: &FontSpec) -> f32 {
         font.size * 0.7
     }
+    /// Largura do "x" e a do maior desenho da fonte primária, em px: delas
+    /// sai o tamanho dos campos de texto (`size`, `cols`).
+    fn char_widths(&self, font: &FontSpec) -> (f32, f32) {
+        let w = self.advance("x", font);
+        (w, w)
+    }
+}
+
+impl<T: TextMeasurer + ?Sized> TextMeasurer for std::rc::Rc<T> {
+    fn advance(&self, text: &str, font: &FontSpec) -> f32 {
+        (**self).advance(text, font)
+    }
+    fn line_metrics(&self, font: &FontSpec) -> LineMetrics {
+        (**self).line_metrics(font)
+    }
+    fn x_height(&self, font: &FontSpec) -> f32 {
+        (**self).x_height(font)
+    }
+    fn cap_height(&self, font: &FontSpec) -> f32 {
+        (**self).cap_height(font)
+    }
+    fn char_widths(&self, font: &FontSpec) -> (f32, f32) {
+        (**self).char_widths(font)
+    }
 }
 
 /// Bitmap de cobertura (alpha) de um glifo já rasterizado.
