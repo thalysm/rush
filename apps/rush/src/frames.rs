@@ -226,6 +226,13 @@ fn own_address(s: &FrameSource) -> Result<(), String> {
     }
 }
 
+/// Um quadro pode levar a página de cima embora? `same`: é da mesma origem
+/// dela; `gesture`: a pessoa acabou de agir nele.
+fn leads_top(rights: Allowed, same: bool, gesture: bool) -> bool {
+    let free = rights.has(Allowed::TOP_NAVIGATION) && (same || gesture);
+    free || (gesture && rights.has(Allowed::TOP_NAVIGATION_BY_USER))
+}
+
 /// Só quem já é um arquivo abre outro: a web não alcança o disco.
 pub fn reaches_disk(from: &str, url: &str) -> bool {
     let file = |u: &str| u.trim_start().to_ascii_lowercase().starts_with("file:");
@@ -1423,16 +1430,17 @@ impl Frames {
         }
         if to == ROOT_FRAME {
             if from != ROOT_FRAME {
-                // Um quadro só leva a página embora se a pessoa acabou de
-                // agir nele, e se o `sandbox` deixa.
+                // Um quadro só leva a página embora se é do mesmo site dela
+                // (os resultados do DuckDuckGo abrem assim) ou se a pessoa
+                // acabou de agir nele, e se o `sandbox` deixa.
                 let gesture = self
                     .nodes
                     .get(&from)
                     .and_then(|n| n.host.as_ref())
                     .is_some_and(|h| policy::activated(h.id, Some(policy::TRANSIENT)));
-                let may = rights.has(Allowed::TOP_NAVIGATION)
-                    || rights.has(Allowed::TOP_NAVIGATION_BY_USER);
-                if !gesture || !may || !is_http(&url) {
+                let top = self.doc(ROOT_FRAME).and_then(|d| d.origin.as_ref());
+                let same = top.is_some() && top == me.origin.as_ref();
+                if !leads_top(rights, same, gesture) || !is_http(&url) {
                     log(|| format!("quadro {from} não pode navegar a página para {url}"));
                     return;
                 }
@@ -2371,6 +2379,17 @@ mod tests {
             assert!(!inline(bad), "{bad}");
         }
         assert!(own_address(&FrameSource::Url("https://banco.test/".into())).is_ok());
+    }
+
+    #[test]
+    fn who_may_take_the_page_away() {
+        assert!(leads_top(Allowed::ALL, true, false), "mesma origem");
+        assert!(leads_top(Allowed::ALL, false, true), "a pessoa clicou");
+        assert!(!leads_top(Allowed::ALL, false, false), "anúncio sozinho");
+        let by_user = Allowed::TOP_NAVIGATION_BY_USER;
+        assert!(leads_top(by_user, true, true));
+        assert!(!leads_top(by_user, true, false), "o sandbox pede o gesto");
+        assert!(!leads_top(Allowed(0), true, true), "o sandbox não deixa");
     }
 
     #[test]

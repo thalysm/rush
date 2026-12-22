@@ -2212,56 +2212,74 @@ impl Renderer {
             || self.page.as_ref().is_some_and(|p| p.scroll.animating())
     }
 
+    /// O clique vale para o que a página é agora: se o que está desenhado sob
+    /// o ponteiro já saiu do documento (menus que se refazem ao passar o
+    /// mouse), o layout não espera a vez dele.
+    fn catch_up(&mut self, x: f32, y: f32) {
+        let Some(p) = self.page.as_mut() else { return };
+        if devtools::stale_at(p, x, y) {
+            p.dom_dirty = true;
+            self.apply_changes_now();
+            let now = self.now();
+            self.tick(now);
+        }
+    }
+
     fn apply_dom_changes(&mut self) {
         let due = self.rebuild_due();
+        let unlaid = self.page.as_ref().is_some_and(|p| p.live.is_none());
+        if unlaid || due.is_some_and(|t| Instant::now() >= t) {
+            self.apply_changes_now();
+        }
+    }
+
+    fn apply_changes_now(&mut self) {
         let Some(p) = self.page.as_mut() else { return };
         if !p.dom_dirty {
             return;
         }
-        if p.live.is_none() || due.is_some_and(|t| Instant::now() >= t) {
-            let mutations = std::mem::take(&mut p.dom_mutations);
-            // O diário do documento diz onde ele mudou (até 4096 mudanças,
-            // inclusive as feitas fora do JS); a lista do runtime desiste
-            // em 64 e virava uma cascata inteira a cada troca de slide de
-            // um carrossel React. Dela só vale a troca de folhas de estilo.
-            let changes = journal_changes(p).map(<[Change]>::to_vec);
-            p.journal_pos = p.page.doc.journal_pos();
-            if let Some(c) = p.cosmetics.as_mut() {
-                let all = [Change::Subtree(rush_dom::NodeId::ROOT)];
-                let nodes = changes
-                    .as_deref()
-                    .unwrap_or(&all)
-                    .iter()
-                    .filter_map(|c| match c {
-                        Change::Attr { node, style, .. } => (!style).then_some((*node, false)),
-                        Change::Subtree(node) | Change::Children(node) => Some((*node, true)),
-                        Change::Full => None,
-                    });
-                c.changed(&p.page.doc, nodes, self.nav, &self.platform, &self.tx);
-            }
-            if mutations
+        let mutations = std::mem::take(&mut p.dom_mutations);
+        // O diário do documento diz onde ele mudou (até 4096 mudanças,
+        // inclusive as feitas fora do JS); a lista do runtime desiste
+        // em 64 e virava uma cascata inteira a cada troca de slide de
+        // um carrossel React. Dela só vale a troca de folhas de estilo.
+        let changes = journal_changes(p).map(<[Change]>::to_vec);
+        p.journal_pos = p.page.doc.journal_pos();
+        if let Some(c) = p.cosmetics.as_mut() {
+            let all = [Change::Subtree(rush_dom::NodeId::ROOT)];
+            let nodes = changes
+                .as_deref()
+                .unwrap_or(&all)
                 .iter()
-                .any(|m| matches!(m, DomMutation::StyleSheets))
-            {
-                p.prepared = None;
-            }
-            if let Some(l) = p.live.as_mut() {
-                match changes {
-                    Some(ch) if !ch.is_empty() || !mutations.is_empty() => {
-                        l.apply_changes(&p.page, &ch);
-                        if mutations
-                            .iter()
-                            .any(|m| matches!(m, DomMutation::StyleSheets))
-                        {
-                            l.invalidate_style_sheets();
-                        }
-                    }
-                    _ => l.invalidate_dom(),
-                }
-            }
-            p.dom_dirty = false;
-            self.rehover = true;
+                .filter_map(|c| match c {
+                    Change::Attr { node, style, .. } => (!style).then_some((*node, false)),
+                    Change::Subtree(node) | Change::Children(node) => Some((*node, true)),
+                    Change::Full => None,
+                });
+            c.changed(&p.page.doc, nodes, self.nav, &self.platform, &self.tx);
         }
+        if mutations
+            .iter()
+            .any(|m| matches!(m, DomMutation::StyleSheets))
+        {
+            p.prepared = None;
+        }
+        if let Some(l) = p.live.as_mut() {
+            match changes {
+                Some(ch) if !ch.is_empty() || !mutations.is_empty() => {
+                    l.apply_changes(&p.page, &ch);
+                    if mutations
+                        .iter()
+                        .any(|m| matches!(m, DomMutation::StyleSheets))
+                    {
+                        l.invalidate_style_sheets();
+                    }
+                }
+                _ => l.invalidate_dom(),
+            }
+        }
+        p.dom_dirty = false;
+        self.rehover = true;
     }
 
     fn queue_dynamic_images(&mut self) {
@@ -3191,6 +3209,7 @@ impl Renderer {
         if button == Button::Left {
             self.press(Some((x, y)));
         }
+        self.catch_up(x, y);
         self.link_down = self.link_node_at(x, y);
         self.aim(x, y);
         if let Some(p) = self.page.as_mut() {
@@ -3260,7 +3279,8 @@ impl Renderer {
             return;
         }
         p.sel_last_click = Some((now, x, y));
-        p.sel_dragging = true;
+        // Arrastar a partir de um link não seleciona texto.
+        p.sel_dragging = self.link_down.is_none();
         p.sel_drag_origin = (x, y);
         p.sel_moved = false;
         if clear_page_selection(p) {
@@ -3288,11 +3308,10 @@ impl Renderer {
         // o endereço, o de depois.
         let link = self.link_node_at(x, y);
         let link = link.filter(|_| link == self.link_down.take());
-        let mut was_dragged = false;
         if button == Button::Left {
             self.press(None);
             if let Some(p) = self.page.as_mut() {
-                was_dragged = p.sel_moved;
+                let was_dragged = p.sel_moved;
                 p.sel_dragging = false;
                 p.sel_moved = false;
                 let own = p.sel_anchor.is_some() || !p.sel_text.is_empty();
@@ -3313,10 +3332,11 @@ impl Renderer {
                 }
             }
         }
-        if button == Button::Right || was_dragged {
+        // Apertar e soltar no mesmo link é clicar nele, mesmo que a mão tenha
+        // tremido ou que a página impeça a seleção de texto.
+        let Some(link) = link.filter(|_| button != Button::Right) else {
             return;
-        }
-        let Some(link) = link else { return };
+        };
         let Some(href) = self.href_of(link).map(str::to_string) else {
             return;
         };

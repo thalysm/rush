@@ -305,6 +305,46 @@ mod tests {
         }
     }
 
+    /// O "Entrar" da Netflix e os menus de muitos sites.
+    #[test]
+    fn links_that_refuse_selection_and_shaky_hands_still_click() {
+        let (mut r, sent) = test_renderer(
+            "<style>body{margin:0} a{display:block;height:40px}</style>
+             <a href=/a onmousedown='event.preventDefault()'>a</a>
+             <a href=/b style='user-select:none'>b</a>
+             <a href=/c><button style='pointer-events:none'>c</button></a>
+             <a href=/d onclick='event.preventDefault()'>d</a>",
+            true,
+        );
+        let m = Mods::default();
+        for (y, want) in [(20.0, "a"), (60.0, "b"), (100.0, "c")] {
+            r.mouse_down(20.0, y, Button::Left, m);
+            r.mouse_move(34.0, y + 8.0);
+            r.mouse_up(34.0, y + 8.0, Button::Left, m);
+            assert_eq!(
+                moves(&sent),
+                [format!("Current https://exemplo.test/{want}")]
+            );
+        }
+        r.click(20.0, 140.0, Button::Left, m);
+        assert!(moves(&sent).is_empty(), "a página cancelou o clique");
+    }
+
+    /// O menu do UOL: refeito por inteiro quando o mouse passa por ele.
+    #[test]
+    fn a_menu_rebuilt_under_the_pointer_still_opens() {
+        let (mut r, sent) = test_renderer(
+            "<style>body{margin:0} a{display:block;height:40px}</style><nav><a href=/a>a</a></nav>
+             <script>var n=document.querySelector('nav'),h=n.innerHTML,ja;
+             n.addEventListener('mouseover',function(){if(!ja){ja=1;n.innerHTML=h}})</script>",
+            true,
+        );
+        r.mouse_move(20.0, 20.0);
+        r.mouse_down(20.0, 20.0, Button::Left, Mods::default());
+        r.mouse_up(20.0, 20.0, Button::Left, Mods::default());
+        assert_eq!(moves(&sent), ["Current https://exemplo.test/a"]);
+    }
+
     #[test]
     fn anchors_scroll_without_leaving_the_page() {
         for js in [false, true] {

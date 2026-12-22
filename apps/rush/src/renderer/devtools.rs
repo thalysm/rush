@@ -738,6 +738,19 @@ pub(super) fn element_at(p: &PageState, x: f32, y: f32) -> Option<NodeId> {
     .next()
 }
 
+/// O que está desenhado no ponto já saiu do documento: a página trocou o
+/// conteúdo e o layout ainda não acompanhou.
+pub(super) fn stale_at(p: &PageState, x: f32, y: f32) -> bool {
+    let Some(live) = p.live.as_ref() else {
+        return false;
+    };
+    let doc = &p.page.doc;
+    live.anchors().iter().any(|(&n, a)| {
+        let at = if a.fixed { (x, y) } else { (x, y + p.scroll_y) };
+        a.rect.contains(at.0, at.1) && (n.index() >= doc.len() || !doc.is_connected(n))
+    })
+}
+
 fn path_json(p: &PageState, n: NodeId) -> String {
     let mut path = vec![n.0];
     let mut cur = p.page.doc.parent(n);

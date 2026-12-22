@@ -163,6 +163,7 @@ fn messages_input_and_composition_across_origins() {
 until netotrue1true2
 until load-f load
 frames
+wait 1500
 pixel 5 180
 pixel 30 80
 pixel 220 120
