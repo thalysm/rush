@@ -1,131 +1,94 @@
-//! Parser HTML do Rush: tokenizador próprio + construtor de árvore simplificado.
-//!
-//! O construtor segue a ideia dos "insertion modes" da especificação HTML de
-//! forma reduzida: cria `html`/`head`/`body` implícitos, fecha `p`, `li`,
-//! `dt/dd`, células de tabela e cabeçalhos automaticamente, trata elementos
-//! vazios e ignora fechamentos sem par. Scripting é tratado como desativado,
-//! então o conteúdo de `<noscript>` é analisado como HTML normal.
+//! Parser HTML do Rush: tokenizador e construtor de árvore da especificação
+//! HTML (§ 13.2), com serialização (§ 13.3).
 
 mod entities;
 mod tokenizer;
+mod tree;
+pub mod xml;
 
 pub use entities::{cp1252, decode as decode_entities};
-pub use tokenizer::{Token, Tokenizer};
+pub use tree::{can_host_shadow, Options};
 
-use rush_dom::{Document, ElementData, NodeData, NodeId};
+use std::borrow::Cow;
+
+use rush_dom::{Document, ElementData, NodeData, NodeId, Ns, Special};
+use tokenizer::Raw;
+use tree::Builder;
 
 const VOID: &[&str] = &[
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
-    "wbr", "param", "keygen",
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+    "keygen", "link", "meta", "param", "source", "track", "wbr",
 ];
 
-const HEAD_ELEMENTS: &[&str] = &[
-    "base", "link", "meta", "script", "style", "title", "noscript", "template",
-];
-
-/// Tags que fecham um `<p>` aberto.
-const CLOSES_P: &[&str] = &[
-    "address",
-    "article",
-    "aside",
-    "blockquote",
-    "center",
-    "details",
-    "dialog",
-    "dir",
-    "div",
-    "dl",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "hgroup",
-    "hr",
-    "main",
-    "menu",
-    "nav",
-    "ol",
-    "p",
-    "pre",
-    "section",
-    "summary",
-    "table",
-    "ul",
-    "li",
-    "dd",
-    "dt",
-    "search",
-];
-
-const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
-
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum Mode {
-    BeforeHtml,
-    InHead,
-    AfterHead,
-    InBody,
+/// Quebras de linha normalizadas (`\r\n` e `\r` viram `\n`).
+fn normalize(src: &str) -> Cow<'_, str> {
+    if src.contains('\r') {
+        Cow::Owned(src.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(src)
+    }
 }
 
-struct Builder {
-    doc: Document,
-    stack: Vec<NodeId>,
-    html: Option<NodeId>,
-    head: Option<NodeId>,
-    body: Option<NodeId>,
-    mode: Mode,
-    saw_doctype: bool,
+/// O nome (estático) de um elemento de texto cru.
+fn raw_name(name: &str) -> &'static str {
+    const NAMES: &[&str] = &[
+        "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript",
+    ];
+    NAMES.iter().find(|n| **n == name).copied().unwrap_or("")
 }
 
-/// Analisa um documento HTML completo.
+/// Analisa um documento HTML completo, como um navegador com scripts ligados
+/// (o conteúdo de `<noscript>` é texto).
 pub fn parse(html: &str) -> Document {
-    let mut b = Builder {
-        doc: Document::new(),
-        stack: Vec::with_capacity(32),
-        html: None,
-        head: None,
-        body: None,
-        mode: Mode::BeforeHtml,
-        saw_doctype: false,
-    };
-    for tok in Tokenizer::new(html) {
-        b.token(tok);
-    }
-    b.ensure_body();
-    b.doc.quirks = !b.saw_doctype;
+    parse_with(
+        html,
+        Options {
+            scripting: true,
+            declarative_shadow: true,
+        },
+    )
+}
+
+pub fn parse_with(html: &str, opts: Options) -> Document {
+    let mut b = Builder::document(opts);
+    b.run(&normalize(html), None);
     b.doc
 }
 
-/// Analisa um fragmento HTML (`innerHTML`, `insertAdjacentHTML`). Os nós
-/// ficam como filhos da raiz do documento devolvido; o chamador os copia
-/// para o documento de destino ([`Document::import_children`]). `html`,
-/// `head` e `body` no fragmento são ignorados, como no algoritmo de
-/// fragmentos da especificação.
+/// Analisa um fragmento HTML no contexto de um `<div>`. Os nós ficam como
+/// filhos da raiz do documento devolvido; o chamador os copia para o
+/// documento de destino ([`Document::import_children`]).
 pub fn parse_fragment(html: &str) -> Document {
-    let mut b = Builder {
-        doc: Document::new(),
-        stack: Vec::with_capacity(16),
-        html: Some(NodeId::ROOT),
-        head: Some(NodeId::ROOT),
-        body: Some(NodeId::ROOT),
-        mode: Mode::InBody,
-        saw_doctype: true,
+    parse_fragment_in(
+        html,
+        &ElementData::new("div"),
+        false,
+        Options {
+            scripting: true,
+            declarative_shadow: false,
+        },
+    )
+}
+
+/// O mesmo com o elemento de contexto (`innerHTML` de uma `<table>` aceita
+/// `<tr>`, o de um `<svg>` cria elementos SVG).
+pub fn parse_fragment_in(html: &str, ctx: &ElementData, quirks: bool, opts: Options) -> Document {
+    // Do contexto só importam o nome, o espaço de nomes e o `encoding` do
+    // `annotation-xml`.
+    let ctx = ElementData {
+        tag: ctx.tag.clone(),
+        ns: ctx.ns.clone(),
+        attrs: ctx
+            .attrs
+            .iter()
+            .filter(|a| &*a.name == "encoding")
+            .cloned()
+            .collect(),
     };
-    for tok in Tokenizer::new(html) {
-        match tok {
-            Token::Doctype(_) => {}
-            t => b.token(t),
-        }
-    }
-    b.doc
+    let (mut b, raw): (Builder, Option<Raw>) = Builder::fragment(ctx, opts);
+    b.doc.quirks = quirks;
+    b.run(&normalize(html), raw);
+    b.finish_fragment()
 }
 
 /// Elementos cujo conteúdo é texto cru (não escapado na serialização).
@@ -140,10 +103,16 @@ const RAW_SERIALIZE: &[&str] = &[
     "noscript",
 ];
 
-/// Serializa os filhos de `id` (`innerHTML`).
+fn is_raw(doc: &Document, id: NodeId) -> bool {
+    doc.element(id)
+        .is_some_and(|e| e.ns == Ns::Html && RAW_SERIALIZE.contains(&&*e.tag))
+}
+
+/// Serializa os filhos de `id` (`innerHTML`; o conteúdo, num `<template>`).
 pub fn serialize_children(doc: &Document, id: NodeId) -> String {
     let mut out = String::new();
-    let raw = doc.tag(id).is_some_and(|t| RAW_SERIALIZE.contains(&t));
+    let raw = is_raw(doc, id);
+    let id = doc.template_content(id).unwrap_or(id);
     for c in doc.children(id) {
         serialize_into(doc, c, raw, &mut out);
     }
@@ -153,10 +122,7 @@ pub fn serialize_children(doc: &Document, id: NodeId) -> String {
 /// Serializa o nó e os descendentes (`outerHTML`).
 pub fn serialize_node(doc: &Document, id: NodeId) -> String {
     let mut out = String::new();
-    let raw = doc
-        .parent(id)
-        .and_then(|p| doc.tag(p))
-        .is_some_and(|t| RAW_SERIALIZE.contains(&t));
+    let raw = doc.parent(id).is_some_and(|p| is_raw(doc, p));
     serialize_into(doc, id, raw, &mut out);
     out
 }
@@ -167,8 +133,8 @@ fn escape_into(s: &str, attr: bool, out: &mut String) {
             '&' => out.push_str("&amp;"),
             '\u{a0}' => out.push_str("&nbsp;"),
             '"' if attr => out.push_str("&quot;"),
-            '<' if !attr => out.push_str("&lt;"),
-            '>' if !attr => out.push_str("&gt;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
             c => out.push(c),
         }
     }
@@ -184,13 +150,14 @@ fn serialize_into(doc: &Document, id: NodeId, raw_parent: bool, out: &mut String
             }
         }
         NodeData::Comment(c) => {
-            out.push_str("<!--");
+            let pi = doc.special(id) == Some(Special::Pi);
+            out.push_str(if pi { "<?" } else { "<!--" });
             out.push_str(c);
-            out.push_str("-->");
+            out.push_str(if pi { ">" } else { "-->" });
         }
         NodeData::Doctype(n) => {
             out.push_str("<!DOCTYPE ");
-            out.push_str(n);
+            out.push_str(rush_dom::doctype_parts(n).0);
             out.push('>');
         }
         NodeData::Document => {
@@ -200,281 +167,31 @@ fn serialize_into(doc: &Document, id: NodeId, raw_parent: bool, out: &mut String
         }
         NodeData::Element(e) => {
             out.push('<');
-            out.push_str(&e.tag);
+            let name = e.qualified_name();
+            out.push_str(name);
             for a in &e.attrs {
                 out.push(' ');
-                out.push_str(&a.name);
+                out.push_str(if e.ns == Ns::Svg {
+                    rush_dom::svg_attr_case(&a.name)
+                } else {
+                    &a.name
+                });
                 out.push_str("=\"");
                 escape_into(&a.value, true, out);
                 out.push('"');
             }
             out.push('>');
-            if VOID.contains(&&*e.tag) {
+            if e.ns == Ns::Html && VOID.contains(&&*e.tag) {
                 return;
             }
-            let raw = RAW_SERIALIZE.contains(&&*e.tag);
-            for c in doc.children(id) {
+            let raw = is_raw(doc, id);
+            let from = doc.template_content(id).unwrap_or(id);
+            for c in doc.children(from) {
                 serialize_into(doc, c, raw, out);
             }
             out.push_str("</");
-            out.push_str(&e.tag);
+            out.push_str(name);
             out.push('>');
-        }
-    }
-}
-
-impl Builder {
-    fn current(&self) -> NodeId {
-        *self.stack.last().unwrap_or(&NodeId::ROOT)
-    }
-
-    fn current_tag(&self) -> Option<&str> {
-        self.stack.last().and_then(|&n| self.doc.tag(n))
-    }
-
-    fn ensure_html(&mut self) -> NodeId {
-        if let Some(h) = self.html {
-            return h;
-        }
-        let h = self.doc.create_element("html");
-        self.doc.append(NodeId::ROOT, h);
-        self.stack.clear();
-        self.stack.push(h);
-        self.html = Some(h);
-        if self.mode == Mode::BeforeHtml {
-            self.mode = Mode::InHead;
-        }
-        h
-    }
-
-    fn ensure_head(&mut self) -> NodeId {
-        let html = self.ensure_html();
-        if let Some(h) = self.head {
-            return h;
-        }
-        let h = self.doc.create_element("head");
-        self.doc.append(html, h);
-        self.head = Some(h);
-        if self.body.is_none() {
-            self.stack.truncate(1);
-            self.stack.push(h);
-            self.mode = Mode::InHead;
-        }
-        h
-    }
-
-    fn ensure_body(&mut self) -> NodeId {
-        if let Some(b) = self.body {
-            return b;
-        }
-        self.ensure_head();
-        let html = self.ensure_html();
-        let b = self.doc.create_element("body");
-        self.doc.append(html, b);
-        self.stack.truncate(1);
-        self.stack.push(b);
-        self.body = Some(b);
-        self.mode = Mode::InBody;
-        b
-    }
-
-    fn in_foreign(&self) -> bool {
-        self.stack
-            .iter()
-            .any(|&n| matches!(self.doc.tag(n), Some("svg") | Some("math")))
-    }
-
-    /// Posição no topo da pilha do elemento `tag`, sem atravessar as tags de `limits`.
-    fn find_open(&self, tag: &str, limits: &[&str]) -> Option<usize> {
-        for (i, &n) in self.stack.iter().enumerate().rev() {
-            let t = self.doc.tag(n)?;
-            if t == tag {
-                return Some(i);
-            }
-            if limits.contains(&t) || t == "body" || t == "html" {
-                return None;
-            }
-        }
-        None
-    }
-
-    fn close_if_open(&mut self, tag: &str, limits: &[&str]) {
-        if let Some(i) = self.find_open(tag, limits) {
-            self.stack.truncate(i);
-        }
-    }
-
-    fn token(&mut self, tok: Token) {
-        match tok {
-            Token::Doctype(name) => {
-                if self.mode == Mode::BeforeHtml && self.doc.is_empty() {
-                    // Simplificação: qualquer doctype que comece com "html" é padrão.
-                    self.saw_doctype = name.trim().to_ascii_lowercase().starts_with("html");
-                    let d = self.doc.create(NodeData::Doctype(name.into()));
-                    self.doc.append(NodeId::ROOT, d);
-                }
-            }
-            Token::Comment(text) => {
-                let parent = self.current();
-                let c = self.doc.create(NodeData::Comment(text.into()));
-                self.doc.append(parent, c);
-            }
-            Token::Text(text) => self.text(&text),
-            Token::Start {
-                name,
-                attrs,
-                self_closing,
-            } => self.start(name, attrs, self_closing),
-            Token::End(name) => self.end(&name),
-        }
-    }
-
-    fn text(&mut self, text: &str) {
-        let blank = text.bytes().all(|c| c.is_ascii_whitespace());
-        if self.body.is_none() {
-            let cur = self.current_tag();
-            let in_head_child = matches!(cur, Some(t) if t != "html" && t != "head");
-            if !in_head_child {
-                if blank {
-                    return;
-                }
-                self.ensure_body();
-            }
-        }
-        let parent = self.current();
-        self.doc.append_text(parent, text);
-    }
-
-    fn start(&mut self, name: String, attrs: Vec<rush_dom::Attr>, self_closing: bool) {
-        match name.as_str() {
-            "html" => {
-                let h = self.ensure_html();
-                if let Some(e) = self.doc.element_mut(h) {
-                    for a in attrs {
-                        if e.attr(&a.name).is_none() {
-                            e.attrs.push(a);
-                        }
-                    }
-                }
-                return;
-            }
-            "head" => {
-                self.ensure_head();
-                return;
-            }
-            "body" => {
-                let existed = self.body.is_some();
-                let b = self.ensure_body();
-                if !existed {
-                    if let Some(e) = self.doc.element_mut(b) {
-                        e.attrs = attrs;
-                    }
-                }
-                return;
-            }
-            _ => {}
-        }
-
-        let to_head = self.body.is_none() && HEAD_ELEMENTS.contains(&name.as_str());
-        if to_head {
-            let head = self.ensure_head();
-            if self.mode == Mode::AfterHead {
-                self.stack.truncate(1);
-                self.stack.push(head);
-            }
-        } else {
-            self.ensure_body();
-            self.implicit_closes(&name);
-        }
-
-        let el = self.doc.create(NodeData::Element(ElementData {
-            tag: name.as_str().into(),
-            attrs,
-        }));
-        let parent = self.current();
-        self.doc.append(parent, el);
-
-        let is_void = VOID.contains(&name.as_str());
-        let closes_now = is_void || (self_closing && self.in_foreign());
-        if !closes_now {
-            self.stack.push(el);
-        }
-    }
-
-    fn implicit_closes(&mut self, name: &str) {
-        if CLOSES_P.contains(&name) {
-            self.close_if_open("p", &["button", "table", "td", "th"]);
-        }
-        match name {
-            "li" => self.close_if_open("li", &["ul", "ol", "menu"]),
-            "dt" | "dd" => {
-                self.close_if_open("dt", &["dl"]);
-                self.close_if_open("dd", &["dl"]);
-            }
-            "option" | "optgroup" => {
-                if self.current_tag() == Some("option") {
-                    self.stack.pop();
-                }
-            }
-            "tr" => {
-                self.close_if_open("td", &["table"]);
-                self.close_if_open("th", &["table"]);
-                self.close_if_open("tr", &["table"]);
-            }
-            "td" | "th" => {
-                self.close_if_open("td", &["tr", "table"]);
-                self.close_if_open("th", &["tr", "table"]);
-            }
-            "thead" | "tbody" | "tfoot" => {
-                for t in ["td", "th", "tr", "thead", "tbody", "tfoot"] {
-                    self.close_if_open(t, &["table"]);
-                }
-            }
-            "a" => self.close_if_open("a", &[]),
-            "button" => self.close_if_open("button", &[]),
-            _ if HEADINGS.contains(&name) => {
-                if matches!(self.current_tag(), Some(t) if HEADINGS.contains(&t)) {
-                    self.stack.pop();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn end(&mut self, name: &str) {
-        match name {
-            "html" | "body" => {}
-            "head" => {
-                if self.current_tag() == Some("head") {
-                    self.stack.pop();
-                    self.mode = Mode::AfterHead;
-                }
-            }
-            "br" => {
-                self.start("br".into(), Vec::new(), false);
-            }
-            "p" if self.find_open("p", &["button", "table"]).is_none() => {
-                // `</p>` sem `<p>` aberto cria um parágrafo vazio (como na especificação).
-                self.start("p".into(), Vec::new(), false);
-                self.stack.pop();
-            }
-            _ => {
-                if HEADINGS.contains(&name) {
-                    // Qualquer `</hN>` fecha o cabeçalho aberto mais próximo.
-                    let pos = self.stack.iter().rposition(
-                        |&n| matches!(self.doc.tag(n), Some(t) if HEADINGS.contains(&t)),
-                    );
-                    if let Some(i) = pos {
-                        if i > 0 {
-                            self.stack.truncate(i);
-                        }
-                    }
-                    return;
-                }
-                if let Some(i) = self.find_open(name, &[]) {
-                    self.stack.truncate(i);
-                }
-            }
         }
     }
 }
