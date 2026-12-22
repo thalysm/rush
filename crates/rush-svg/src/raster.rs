@@ -19,6 +19,12 @@ pub(crate) enum Shader {
         stops: Vec<(f32, [f32; 4])>,
         spread: Spread,
     },
+    /// Ladrilho de um `<pattern>`, repetido nos dois eixos.
+    Tile {
+        /// Dispositivo → pixels do ladrilho.
+        inv: Mat,
+        tile: Surface,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +44,10 @@ impl Shader {
     fn at(&self, x: f32, y: f32) -> [f32; 4] {
         let (inv, kind, stops, spread) = match self {
             Shader::Solid(c) => return *c,
+            Shader::Tile { inv, tile } => {
+                let (x, y) = inv.apply(x, y);
+                return tile.wrapped(x, y);
+            }
             Shader::Gradient {
                 inv,
                 kind,
@@ -114,6 +124,38 @@ impl Surface {
             h,
             px: vec![[0.0; 4]; w * h],
         }
+    }
+
+    /// Cor (não pré-multiplicada) em (x, y), com a superfície repetida e
+    /// interpolação entre os quatro pixels vizinhos.
+    fn wrapped(&self, x: f32, y: f32) -> [f32; 4] {
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (fx, fy) = (x - x.floor(), y - y.floor());
+        let at = |dx: f32, dy: f32| {
+            let i = (x.floor() + dx).rem_euclid(self.w as f32) as usize;
+            let j = (y.floor() + dy).rem_euclid(self.h as f32) as usize;
+            self.px[j.min(self.h - 1) * self.w + i.min(self.w - 1)]
+        };
+        let mut out = [0.0f32; 4];
+        for (dx, dy, k) in [
+            (0.0, 0.0, (1.0 - fx) * (1.0 - fy)),
+            (1.0, 0.0, fx * (1.0 - fy)),
+            (0.0, 1.0, (1.0 - fx) * fy),
+            (1.0, 1.0, fx * fy),
+        ] {
+            if k > 1e-4 {
+                let c = at(dx, dy);
+                for i in 0..4 {
+                    out[i] += c[i] * k;
+                }
+            }
+        }
+        if out[3] > 1e-6 {
+            for i in 0..3 {
+                out[i] /= out[3];
+            }
+        }
+        out
     }
 
     /// Preenche polígonos (em px do dispositivo) com a regra dada.

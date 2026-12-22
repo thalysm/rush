@@ -3,13 +3,13 @@
 //! Cobre o que ícones, logotipos e ilustrações usam: `path` (todos os
 //! comandos, inclusive arcos), formas básicas, grupos com `transform`,
 //! `<svg>` aninhado, `<use>`/`<symbol>`, degradês lineares e radiais,
-//! `clipPath`, `mask`, opacidade de grupo, juntas, pontas e tracejado de
+//! padrões (`<pattern>`), `clipPath`, `mask`, opacidade de grupo, juntas, pontas e tracejado de
 //! contornos, e `currentColor`. As propriedades de apresentação vêm dos
 //! atributos e, quando quem chama passa os estilos, do CSS da página
 //! ([`NodeCss`]). Preenchimento nonzero/evenodd com antisserrilhado (4
 //! sub-linhas por pixel e cobertura horizontal exata).
 //!
-//! Fora do escopo: texto, imagens embutidas, filtros, padrões e marcadores.
+//! Fora do escopo: texto, imagens embutidas, filtros e marcadores.
 //! Um preenchimento com `url()` que não se resolve usa a cor de reserva ou
 //! não pinta, como manda a especificação.
 
@@ -140,6 +140,8 @@ struct Ctx<'a> {
     /// Tamanho da área de desenho atual (base das porcentagens).
     view: (f32, f32),
     depth: u32,
+    /// Padrões dentro de padrões em desenho.
+    tiles: u32,
 }
 
 impl<'a> Ctx<'a> {
@@ -178,7 +180,7 @@ impl<'a> Ctx<'a> {
             let server = self.url(v).filter(|&n| {
                 self.doc
                     .tag(n)
-                    .is_some_and(|t| t.to_ascii_lowercase().ends_with("gradient"))
+                    .is_some_and(|t| t == "pattern" || t.to_ascii_lowercase().ends_with("gradient"))
             });
             return Some(match server {
                 Some(n) => Paint::Server(n),
@@ -341,21 +343,22 @@ impl<'a> Ctx<'a> {
         css_len(self.prop(n, e, name)?.first()?, base)
     }
 
-    /// Cor ou degradê para preencher algo com a caixa `bbox` (no espaço do
+    /// Cor, degradê ou padrão para preencher algo com a caixa `bbox` (no espaço do
     /// usuário, que `m` leva ao dispositivo).
-    fn shader(&self, paint: Paint, p: &Pres, m: Mat, bbox: [f32; 4]) -> Option<Shader> {
+    fn shader(&mut self, paint: Paint, p: &Pres, m: Mat, bbox: [f32; 4]) -> Option<Shader> {
         let solid = |c: Color| Shader::Solid([c.r, c.g, c.b, c.a].map(|v| v as f32 / 255.0));
         match paint {
             Paint::None => None,
             Paint::Current => Some(solid(p.current)),
             Paint::Color(c) => Some(solid(c)),
+            Paint::Server(n) if self.doc.is_tag(n, "pattern") => self.pattern(n, p, m, bbox),
             Paint::Server(n) => self.gradient(n, p, m, bbox),
         }
     }
 
-    fn gradient(&self, n: NodeId, p: &Pres, m: Mat, bbox: [f32; 4]) -> Option<Shader> {
-        // O degradê e os que ele referencia: atributos e paradas que faltam
-        // vêm do próximo da cadeia.
+    /// O servidor de pintura e os que ele referencia por `href`: o que falta
+    /// num vem do próximo da cadeia.
+    fn server_chain(&self, n: NodeId) -> Vec<NodeId> {
         let mut chain = vec![n];
         while let Some(next) = chain
             .last()
@@ -366,6 +369,78 @@ impl<'a> Ctx<'a> {
         {
             chain.push(next);
         }
+        chain
+    }
+
+    /// `<pattern>`: o conteúdo desenhado num ladrilho, na resolução em que
+    /// ele aparece no dispositivo.
+    fn pattern(&mut self, n: NodeId, p: &Pres, m: Mat, bbox: [f32; 4]) -> Option<Shader> {
+        if self.tiles >= 3 || self.depth > 24 {
+            return None;
+        }
+        let doc = self.doc;
+        let chain = self.server_chain(n);
+        let attr = |name: &str| {
+            chain
+                .iter()
+                .find_map(|&n| doc.element(n).and_then(|e| at(e, name)))
+        };
+        let user = |name: &str| attr(name).map(|v| v.trim() == "userSpaceOnUse");
+        let boxed = !user("patternUnits").unwrap_or(false);
+        let (ux, uy) = if boxed { (1.0, 1.0) } else { self.view };
+        let get = |name: &str, base: f32| attr(name).and_then(|v| len(v, base)).unwrap_or(0.0);
+        let (mut x, mut y) = (get("x", ux), get("y", uy));
+        let (mut w, mut h) = (get("width", ux), get("height", uy));
+        if boxed {
+            (x, y) = (bbox[0] + x * bbox[2], bbox[1] + y * bbox[3]);
+            (w, h) = (w * bbox[2], h * bbox[3]);
+        }
+        if !(w > 0.0 && h > 0.0) {
+            return None;
+        }
+        let mut to_dev = m;
+        if let Some(t) = attr("patternTransform") {
+            to_dev = to_dev.mul(parse_transform(t));
+        }
+        let k = to_dev.scale();
+        let side = |v: f32| (v * k).round().clamp(1.0, 2048.0);
+        let (tw, th) = (side(w), side(h));
+        let source = chain
+            .iter()
+            .copied()
+            .find(|&n| doc.element_children(n).next().is_some())?;
+        // O conteúdo parte do canto do ladrilho.
+        let framed = chain
+            .iter()
+            .filter_map(|&n| doc.element(n))
+            .find(|e| at(e, "viewBox").is_some());
+        let (inner, view) = match framed {
+            Some(e) => self.view_box(e, w, h),
+            None if user("patternContentUnits") == Some(false) => {
+                (Mat([bbox[2], 0.0, 0.0, bbox[3], 0.0, 0.0]), (1.0, 1.0))
+            }
+            None => (Mat::ID, self.view),
+        };
+        let mut tile = Surface::new(tw as usize, th as usize);
+        let e = doc.element(source)?;
+        let (own, _) = self.pres(source, e, &initial(p.current));
+        let saved = std::mem::replace(&mut self.view, view);
+        self.tiles += 1;
+        self.depth += 1;
+        let base = Mat([tw / w, 0.0, 0.0, th / h, 0.0, 0.0]);
+        self.children(&mut tile, source, base.mul(inner), &own);
+        self.depth -= 1;
+        self.tiles -= 1;
+        self.view = saved;
+        let place = Mat([w / tw, 0.0, 0.0, h / th, x, y]);
+        Some(Shader::Tile {
+            inv: to_dev.mul(place).invert()?,
+            tile,
+        })
+    }
+
+    fn gradient(&self, n: NodeId, p: &Pres, m: Mat, bbox: [f32; 4]) -> Option<Shader> {
+        let chain = self.server_chain(n);
         let attr = |name: &str| {
             chain
                 .iter()
@@ -659,7 +734,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn draw_shape(
-        &self,
+        &mut self,
         surf: &mut Surface,
         n: NodeId,
         e: &ElementData,
@@ -847,6 +922,7 @@ pub fn rasterize_with<'a>(
         ids: OnceCell::new(),
         view: (w as f32, h as f32),
         depth: 0,
+        tiles: 0,
     };
     let (mut base, view) = ctx.view_box(re, w as f32, h as f32);
     ctx.view = view;
@@ -986,6 +1062,39 @@ mod tests {
         assert!(a.0 > 220 && a.2 < 40, "{a:?}");
         assert!(b.2 > 220 && b.0 < 40, "{b:?}");
         assert_eq!(alpha(&img, 10, 7), 0, "referência perdida não pinta");
+    }
+
+    #[test]
+    fn pattern_repeats_its_content() {
+        // Metade esquerda de cada ladrilho de 4 px.
+        let img = svg(
+            "<svg viewBox='0 0 16 8'><defs><pattern id=p patternUnits=userSpaceOnUse width=4 height=4>\
+             <rect width=2 height=4 fill='#f00'/></pattern></defs>\
+             <rect width='100%' height='100%' fill='url(#p)'/></svg>",
+            16,
+            8,
+        );
+        assert_eq!(rgb(&img, 0, 0), (255, 0, 0));
+        assert_eq!(alpha(&img, 3, 5), 0);
+        assert_eq!(rgb(&img, 9, 7), (255, 0, 0));
+        // `objectBoundingBox`: 2 colunas, conteúdo pelo `viewBox`.
+        let img = svg(
+            "<svg viewBox='0 0 16 8'><pattern id=a viewBox='0 0 2 1'><path d='M0 0h1v1H0z' fill='lime'/>\
+             </pattern><pattern id=p href='#a' width='.5' height='1'/>\
+             <rect width=16 height=8 fill='url(#p)'/></svg>",
+            16,
+            8,
+        );
+        assert_eq!(rgb(&img, 2, 4), (0, 255, 0));
+        assert_eq!(alpha(&img, 6, 4), 0);
+        assert_eq!(rgb(&img, 10, 4), (0, 255, 0));
+        // Padrão que usa a si mesmo não trava.
+        svg(
+            "<svg viewBox='0 0 8 8'><pattern id=p width=1 height=1><rect width=8 height=8 fill='url(#p)'/>\
+             </pattern><rect width=8 height=8 fill='url(#p)'/></svg>",
+            8,
+            8,
+        );
     }
 
     #[test]
