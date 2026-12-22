@@ -690,13 +690,12 @@ impl Frames {
     // ----------------------------------------------------------- carregar
 
     /// Documento de fora que decide o contexto (cookies, armazenamento) de
-    /// `url` no quadro `id`: um ancestral de outro site, se houver, senão o
-    /// topo.
+    /// `url` no quadro `id`: o topo. Se o topo é do mesmo site mas há outro
+    /// no caminho (A > B > A), é esse outro: o quadro está em mãos alheias.
     fn context(&self, id: u32, url: &str) -> String {
         let site = site_of(url);
-        self.ancestors(id)
-            .into_iter()
-            .filter_map(|a| self.doc(a))
+        std::iter::once(&self.root)
+            .chain(self.ancestors(id).into_iter().filter_map(|a| self.doc(a)))
             .find(|d| site_of(&d.url) != site)
             .unwrap_or(&self.root)
             .url
@@ -818,15 +817,16 @@ impl Frames {
         }
         // Anúncio: o lugar fica vazio, sem processo nenhum. Com as listas
         // ainda a caminho, quem espera é a thread da busca, não a janela.
-        let asked_by = match self.nodes.get(&from).and_then(|n| n.host.as_ref()) {
-            Some(h) => h.id,
-            None => root.id,
+        // A primeira parte é a página de cima; se ela é local, quem pediu.
+        let first = match is_http(&self.root.url) {
+            true => self.root.url.clone(),
+            false => asker.url.clone(),
         };
-        let known = adblock::ready();
-        let ad = move |doc: &str, url: &str| {
-            adblock::check(asked_by, Some(doc), url, rush_filter::Kind::Frame)
+        let (known, tab) = (adblock::ready(), root.id);
+        let ad = move |url: &str| {
+            adblock::check(tab, Some(&first), url, rush_filter::Kind::Frame)
         };
-        if known && is_http(&url) && ad(&asker.url, &url).is_err() {
+        if known && is_http(&url) && ad(&url).is_err() {
             self.vacate(root, id, &url, out);
             return;
         }
@@ -890,7 +890,7 @@ impl Frames {
                     match known {
                         true => Ok(()),
                         // Já contou: segue sem a regra.
-                        false => ad(&asker.url, &url).map_err(|_| adblock::BLOCKED.to_string()),
+                        false => ad(&url).map_err(|_| adblock::BLOCKED.to_string()),
                     }
                     .and_then(|()| host::fetch_navigation(&loader, &req, false, downloads))
                 } else {

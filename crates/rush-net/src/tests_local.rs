@@ -1093,6 +1093,85 @@ fn isolated_third_parties_and_clean_redirects() {
     assert!(r.url.ends_with("/page?id=7"));
 }
 
+/// Um quadro de terceiros faz os próprios pedidos: o dono da partição é a
+/// página de cima, não o quadro.
+#[test]
+fn frames_use_the_partition_of_the_top_page() {
+    let srv = H1Server::start(move |s, _, _| {
+        let value = match s.path.as_str() {
+            "/set" => "id=1; Max-Age=600; SameSite=None; Secure",
+            "/chips" => "ch=1; Max-Age=600; SameSite=None; Secure; Partitioned",
+            _ => return Act::Reply(reply(200, &[("cache-control", "no-store")], b"ok")),
+        };
+        let head = [("set-cookie", value), ("cache-control", "no-store")];
+        Act::Reply(reply(200, &head, b"ok"))
+    });
+    let net = loader(false);
+    let me = srv.url("/").trim_end_matches('/').to_string();
+    let sent = || {
+        let s = srv.seen.lock().unwrap().last().cloned().unwrap();
+        s.get("cookie").map(str::to_string)
+    };
+    // O documento do quadro (quem pede é a página) e um pedido de dentro
+    // dele (quem pede é o próprio site do quadro).
+    let document = |top: &str, path: &str| {
+        let mut r = Request::get(&srv.url(path));
+        r.destination = Destination::Iframe;
+        r.mode = rush_engine::RequestMode::Navigate;
+        r.credentials = rush_engine::Credentials::Include;
+        r.origin = Some(top.into());
+        r.top_site = Some(format!("{top}/pagina"));
+        net.request(&r).unwrap();
+        sent()
+    };
+    let inside = |top: &str, path: &str| {
+        let mut r = Request::subresource(&srv.url(path), Destination::Image, Some(&me));
+        r.credentials = rush_engine::Credentials::Include;
+        r.top_site = Some(format!("{top}/pagina"));
+        net.request(&r).unwrap();
+        sent()
+    };
+    let (a, b) = ("https://um.test", "https://dois.test");
+    let script = |top: &str| net.script_cookies(&srv.url("/"), Some(top));
+
+    // Permitir: o cookie comum é um só; o `Partitioned` é de cada página.
+    document(a, "/set");
+    inside(a, "/chips");
+    assert_eq!(document(a, "/x").as_deref(), Some("id=1; ch=1"));
+    assert_eq!(inside(b, "/x").as_deref(), Some("id=1"));
+    assert_eq!((script(a), script(b)), ("id=1; ch=1".into(), "id=1".into()));
+
+    // Isolar: até o comum fica na partição da página de cima.
+    net.clear_cookies();
+    net.set_prefs(crate::NetPrefs {
+        isolate_third_party_cookies: true,
+        ..crate::NetPrefs::default()
+    });
+    inside(a, "/set");
+    net.set_script_cookie(&srv.url("/"), Some(a), "js=1; SameSite=None; Secure");
+    assert_eq!(document(a, "/x").as_deref(), Some("id=1; js=1"));
+    assert_eq!(inside(a, "/x").as_deref(), Some("id=1; js=1"));
+    assert_eq!(document(b, "/x"), None);
+    assert_eq!((script(a), script(b)), ("id=1; js=1".into(), String::new()));
+    net.request(&Request::get(&srv.url("/x"))).unwrap();
+    assert_eq!(sent(), None, "o site aberto direto não vê");
+
+    // Bloquear: o comum não entra nem sai; o `Partitioned` continua.
+    net.clear_cookies();
+    net.set_prefs(crate::NetPrefs {
+        block_third_party_cookies: true,
+        ..crate::NetPrefs::default()
+    });
+    document(a, "/set");
+    inside(a, "/set");
+    net.set_script_cookie(&srv.url("/"), Some(a), "js=1; SameSite=None; Secure");
+    assert_eq!(net.cookie_count(), 0);
+    inside(a, "/chips");
+    assert_eq!(document(a, "/x").as_deref(), Some("ch=1"));
+    assert_eq!(inside(b, "/x"), None);
+    assert_eq!(script(b), "");
+}
+
 /// Servidor de DNS sobre HTTPS que diz que todo nome é 127.0.0.1.
 #[test]
 fn names_resolve_over_https_and_fall_back() {

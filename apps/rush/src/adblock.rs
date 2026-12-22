@@ -285,12 +285,11 @@ fn start(loader: AppLoader) {
     st().started.get_or_init(|| {
         // Redirecionamentos passam pelas mesmas regras que o pedido.
         loader.net.set_redirect_check(|req| {
-            let doc = req.referrer.as_deref().or(req.origin.as_deref());
-            match doc {
-                Some(d)
-                    if req.destination != Destination::Document
-                        && req.top_site.as_deref().map_or(true, page_allows) =>
-                {
+            let page = req.referrer.as_deref().or(req.origin.as_deref());
+            // Num quadro, a primeira parte é a página de cima.
+            let top = req.top_site.as_deref().filter(|t| t.starts_with("http"));
+            match top.or(page) {
+                Some(d) if req.destination != Destination::Document => {
                     match verdict(d, &req.url, kind_of(req.destination)) {
                         Some(rule) => Err(format!("{BLOCKED}{rule}")),
                         None => Ok(()),
@@ -647,8 +646,8 @@ fn decide(
 }
 
 /// O processo `id` mostra um quadro da página `top`, da aba do processo
-/// `tab`: vale o que se decidiu para a página (site liberado, exceções), e o
-/// que for bloqueado conta nela.
+/// `tab`: a primeira parte dos pedidos é a página (com o que se decidiu para
+/// ela: site liberado, exceções), e o que for bloqueado conta nela.
 pub fn frame_of(id: u64, tab: u64, top: &str) {
     if let Ok(mut f) = st().frames.lock() {
         f.insert(id, (tab, top.to_string()));
@@ -691,7 +690,9 @@ fn verdict(document: &str, url: &str, kind: Kind) -> Option<String> {
 /// Decide um pedido do processo `id` (documento em `lock`): `Err` com a
 /// regra se ele não deve sair para a rede. Conta na aba.
 pub fn check(id: u64, lock: Option<&str>, url: &str, kind: Kind) -> Result<(), String> {
-    let Some(doc) = lock.filter(|d| d.starts_with("http")) else {
+    let top = outer(id).map(|(_, top)| top);
+    let web = |d: &&str| d.starts_with("http");
+    let Some(doc) = top.as_deref().filter(web).or(lock.filter(web)) else {
         return Ok(());
     };
     if !enabled() || !(url.starts_with("http") || url.starts_with("ws")) {
@@ -714,10 +715,7 @@ pub fn check(id: u64, lock: Option<&str>, url: &str, kind: Kind) -> Result<(), S
         let rules = match t.rules {
             Some((g, f, off)) if g == gen => (f, off),
             _ => {
-                let mut r = page_rules(&e, doc, &t.host, &t.site);
-                if outer(id).is_some_and(|(_, top)| !page_allows(&top)) {
-                    r.1 = true;
-                }
+                let r = page_rules(&e, doc, &t.host, &t.site);
                 t.rules = Some((gen, r.0, r.1));
                 r
             }
@@ -965,7 +963,7 @@ mod tests {
     fn requests_exceptions_and_cosmetics() {
         let mut b = Builder::new();
         b.add_list(
-            "||ads.test^\n@@||ok.test^$document\n##.banner\nsite.test##.promo\n@@||semcss.test^$elemhide\n",
+            "||ads.test^\n@@||ok.test^$document\n##.banner\nsite.test##.promo\n@@||semcss.test^$elemhide\n||wid.test^$subdocument\n",
         );
         {
             *st().cfg.write().unwrap() = Config {
@@ -991,6 +989,23 @@ mod tests {
         assert!(check(id, Some("https://site.test/"), "https://bom.test/a.js", Kind::Script).is_ok());
         page_started(id);
         assert_eq!(blocked(id), 0);
+
+        // Um quadro: a primeira parte é a página de cima, e a conta é dela.
+        let frame = 0xAE;
+        let inner = |top: &str| {
+            frame_of(frame, id, top);
+            check(frame, Some("https://quadro.test/"), ad, Kind::Script)
+        };
+        assert!(inner("https://site.test/").is_err());
+        assert_eq!((blocked(frame), blocked(id)), (0, 1));
+        assert!(inner("https://ok.test/").is_ok(), "exceção da página");
+        assert!(inner("https://livre.test/").is_ok(), "página liberada");
+        assert!(!applies(frame, "https://quadro.test/"));
+        assert!(inner("file:///c:/a.html").is_err(), "página local: vale o quadro");
+        let doc = |k| check(id, Some("https://site.test/"), "https://wid.test/", k);
+        assert!(doc(Kind::Frame).is_err() && doc(Kind::Script).is_ok());
+        page_gone(frame);
+        page_started(id);
 
         let keys = |k: &[u32]| {
             PVal::list([PVal::Bytes(k.iter().flat_map(|k| k.to_le_bytes()).collect())])

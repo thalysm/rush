@@ -395,6 +395,7 @@ impl App {
                 crate::notify::send(crate::notify::Notice::History);
                 self.omni.clear();
                 self.shared.closed.borrow_mut().clear();
+                crate::session::forget_previous();
             }
             _ => {}
         }

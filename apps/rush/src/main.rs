@@ -70,6 +70,17 @@ pub fn fatal(msg: &str) {
     crashes::record("erro", &format!("{msg}\n"));
 }
 
+const USAGE: &str = "\
+Uso: rush [opções] [endereço, arquivo ou busca]...
+
+  --new-window   abre numa janela nova
+  --private      abre numa janela privada
+  --help         mostra esta ajuda
+  --version      mostra a versão
+
+RUSH_PROFILE=<pasta> usa outro perfil; vazio, nenhum é gravado.
+Comandos de desenvolvimento (--shot, --pdf...): veja o README.";
+
 /// Roda um comando sem janela: relatório no stdout, erro no stderr.
 fn run_cli(name: &str, r: Result<String, String>) -> ! {
     match r {
@@ -118,8 +129,23 @@ fn main() {
         "--bench-scroll",
         "--icon-sheet",
         "--compare",
+        "--pdf",
     ]
     .contains(&cmd.as_str());
+    if !headless {
+        if let Some(a) = launch::Launch::unknown_flag(&args[1..]) {
+            let help = matches!(a, "--help" | "-h" | "-?");
+            match a {
+                "--version" | "-V" => println!("Rush {}", env!("CARGO_PKG_VERSION")),
+                _ if help => println!("{USAGE}"),
+                _ => {
+                    eprintln!("rush: opção desconhecida: {a}\n\n{USAGE}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+    }
     let start = launch::Launch::from_args(&args[1..]);
     // Vale até o fim do `main`: apaga os temporários da sessão privada.
     let mut _private = None;

@@ -93,8 +93,9 @@ pub struct FrameLock {
     /// Origem do documento; `None`: opaca (`sandbox` sem
     /// `allow-same-origin`, `data:`), sem cookies nem armazenamento.
     pub origin: Option<String>,
-    /// O documento de fora que decide o contexto: o topo da página ou, se
-    /// houver um no caminho, um ancestral de outro site (endereço dele).
+    /// O documento de fora que decide o contexto (endereço dele): o topo da
+    /// página ou, se o topo é do mesmo site do quadro, o ancestral de outro
+    /// site que houver no caminho.
     pub context: String,
 }
 
