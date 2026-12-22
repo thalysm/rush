@@ -263,7 +263,7 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 - Páginas com animação contínua ainda gastam bem mais CPU do que deveriam:
   35 a 56% de um núcleo nos dois sites de referência com a página parada
   (antes da última rodada, cerca de 70%). Medida feita com a máquina ocupada.
-- SVG: degradês saem com uma cor só (correção em andamento).
+- SVG: faltam `<text>`, filtros e `<image>` embutida.
 - Sem GPU: a pintura é por CPU, de propósito
   ([ADR 0006](docs/adr/0006-renderizacao-por-cpu.md)).
 - WebGL roda na CPU: cenas leves vão bem, PBR e jogos em tela cheia ficam
