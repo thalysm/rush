@@ -1917,3 +1917,29 @@ fn text_that_fits_makes_no_horizontal_scroll() {
     let tree = lay(html, "", 800.0);
     assert!(tree.scrolls.iter().all(|s| s.max[0] == 0.0));
 }
+
+/// Itens esticados que só têm fundo e borda não são diagramados de novo;
+/// o resultado tem de ser o mesmo de quem passa pelo caminho completo.
+#[test]
+fn stretching_only_the_box_matches_a_full_relayout() {
+    let html = "<!DOCTYPE html>
+        <table><tr><td>um<td>a b c d e f g h<tr><td><p>dois</p><td><i>x</i> <a href=/y>y</a><p>z</p></table>
+        <div class=f><section>a<b>b</b></section><section>a b c d e f g h i j k</section></div>
+        <div class=g><section>a<b>b</b></section><section>a b c d e f g h i j k</section></div>";
+    let css =
+        "body{margin:0;font:10px a} td,section{background:#abc;border:2px solid red;padding:3px}
+        td{width:40px} td p{background:lime} i,b{background:blue}
+        .f{display:flex;width:90px} .g{display:grid;grid-template-columns:40px 40px}";
+    let dump = |t: &LayoutTree| (format!("{:?}", t.items), t.links.clone(), t.height);
+    let quick = dump(&lay(html, css, 300.0));
+    // `z-index` sem posição não pinta nada, mas força o caminho completo.
+    let full = dump(&lay(html, &format!("{css} td{{z-index:0}}"), 300.0));
+    assert_eq!(quick, full);
+
+    let grown = |extra: &str| {
+        let t = lay(html, &format!("{css}{extra}"), 300.0);
+        fills(&t, Color::rgb(0xaa, 0xbb, 0xcc))
+    };
+    // Um filho com altura em `%` também força.
+    assert_eq!(grown(""), grown(" section b{min-height:0%}"));
+}

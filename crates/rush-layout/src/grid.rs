@@ -586,11 +586,36 @@ impl<'a> Lay<'a> {
         }
     }
 
-    fn col_contribs(&self, node: NodeId, items: &[FItem<'a>], cells: &[Cell]) -> Vec<Contrib> {
+    /// Contribuições dos itens para as colunas `tracks`. Com o espaço
+    /// `definite`, trilhas de comprimento ou `minmax(0, 1fr)` não olham o
+    /// conteúdo: medir a página inteira por elas seria trabalho à toa.
+    fn col_contribs(
+        &self,
+        node: NodeId,
+        items: &[FItem<'a>],
+        cells: &[Cell],
+        tracks: &[Track],
+        definite: bool,
+    ) -> Vec<Contrib> {
+        let blind = |t: &Track| {
+            matches!(t.min, TrackSize::Len(_))
+                && matches!(t.max, TrackSize::Len(_) | TrackSize::Fr(_))
+                && t.fit.is_none()
+        };
         items
             .iter()
             .zip(cells)
             .map(|(it, c)| {
+                let (at, span) = c.col;
+                if definite && tracks[at..at + span].iter().all(blind) {
+                    return Contrib {
+                        at,
+                        span,
+                        auto_min: 0.0,
+                        min: 0.0,
+                        max: 0.0,
+                    };
+                }
                 let (min, max) = self.item_widths(it, node);
                 // Itens que recortam podem encolher além do conteúdo.
                 let auto_min = match it.s {
@@ -627,7 +652,7 @@ impl<'a> Lay<'a> {
         if cols.tracks.is_empty() {
             return (0.0, 0.0);
         }
-        let contribs = self.col_contribs(node, items, &cells);
+        let contribs = self.col_contribs(node, items, &cells, &cols.tracks, false);
         let gaps = s.col_gap * (cols.tracks.len() - 1) as f32;
         let sum = |room| {
             size_tracks(&cols.tracks, &contribs, s.col_gap, room, false)
@@ -683,7 +708,7 @@ impl<'a> Lay<'a> {
         self.fill_axis(s, &mut rows, &mut cells, true);
 
         // Colunas.
-        let contribs = self.col_contribs(node, &items, &cells);
+        let contribs = self.col_contribs(node, &items, &cells, &cols.tracks, true);
         let col_w = size_tracks(
             &cols.tracks,
             &contribs,

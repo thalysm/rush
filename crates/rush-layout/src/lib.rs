@@ -449,6 +449,7 @@ pub fn layout_with_cache(
         cb_h: Some(viewport_h),
         viewport: Rect::new(0.0, 0.0, viewport_w, viewport_h),
         width_cache: RefCell::new(init_widths),
+        word_widths: inline::WordWidths::default(),
         block_cache: init_blocks,
         use_block_cache: cache.is_some(),
         orig_nodes,
@@ -1081,6 +1082,7 @@ struct Lay<'a> {
     viewport: Rect,
     /// (min-content, max-content) por elemento.
     width_cache: RefCell<HashMap<NodeId, (f32, f32)>>,
+    word_widths: inline::WordWidths,
     block_cache: HashMap<NodeId, CachedBlock>,
     use_block_cache: bool,
     orig_nodes: usize,

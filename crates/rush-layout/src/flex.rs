@@ -327,14 +327,22 @@ impl<'a> Lay<'a> {
     /// mudar algo visível: fundo, borda, alinhamento interno ou filhos que
     /// dependem da altura.
     pub(crate) fn needs_relayout(&self, node: NodeId) -> bool {
+        self.style(node).is_some_and(|s| {
+            !s.background.is_transparent()
+                || s.bg_layers.is_some()
+                || s.has_border()
+                || s.box_shadow.is_some()
+        }) || self.height_matters(node)
+    }
+
+    /// A altura forçada muda mais do que o fundo e a borda da caixa?
+    fn height_matters(&self, node: NodeId) -> bool {
         let Some(s) = self.style(node) else {
             return false;
         };
-        if !s.background.is_transparent()
-            || s.bg_layers.is_some()
-            || s.mask.is_some()
-            || s.has_border()
-            || s.box_shadow.is_some()
+        if s.mask.is_some()
+            || s.bg_clip_text()
+            || s.z_index.is_some()
             || s.has_filter()
             || s.has_transform()
             || s.is_positioned()
@@ -401,6 +409,36 @@ impl<'a> Lay<'a> {
                     self.sticky_out.extend(sticky.by_ref().take(ns));
                     self.scrolls_out.extend(scrolls.by_ref().take(nc));
                     self.shift(to, None, dx, dy);
+                }
+                Act::Relayout {
+                    x,
+                    y,
+                    w,
+                    h: Some(h),
+                    dy,
+                } if (x, w) == (p.x, p.w) && !p.text && !self.height_matters(p.node) => {
+                    // Só a caixa cresce: troca os itens dela e desloca o
+                    // resto, que já está pronto.
+                    let saved = (self.layer, self.key, self.ctx);
+                    (self.layer, self.key, self.ctx) = (p.layer, p.key, p.ctx);
+                    let boxed = |l: &Self, y: f32, h: f32| {
+                        let s = l.style(p.node);
+                        s.map_or(Vec::new(), |s| l.box_items(s, Rect::new(x, y, w, h), p.key))
+                    };
+                    let old = boxed(self, p.y, p.h).len().min(ni);
+                    let new = boxed(self, y, h);
+                    (self.layer, self.key, self.ctx) = saved;
+                    items.by_ref().take(old).for_each(drop);
+                    self.items.extend(new);
+                    let to = self.mark();
+                    let dy = y - p.y + dy;
+                    self.shift_layers(p.from, p.to, 0.0, dy);
+                    self.items.extend(items.by_ref().take(ni - old));
+                    self.links.extend(links.by_ref().take(nl));
+                    self.pend.extend(pend.by_ref().take(np));
+                    self.sticky_out.extend(sticky.by_ref().take(ns));
+                    self.scrolls_out.extend(scrolls.by_ref().take(nc));
+                    self.shift(to, None, 0.0, dy);
                 }
                 Act::Relayout { x, y, w, h, dy } => {
                     Stats::bump(&self.stats.relayouts);

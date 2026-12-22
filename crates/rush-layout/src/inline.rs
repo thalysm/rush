@@ -8,6 +8,7 @@
 //! pedaços ([`Frag`]) da linha são montados e pintados.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use super::*;
 
@@ -147,6 +148,10 @@ struct Span {
     last: bool,
 }
 
+/// Larguras das palavras já medidas no cálculo das larguras intrínsecas,
+/// por texto e estilo: a diagramação do mesmo texto não mede de novo.
+pub(crate) type WordWidths = RefCell<HashMap<(*const u8, *const ComputedStyle), Rc<[f32]>>>;
+
 /// Um trecho inline em preparação.
 #[derive(Default)]
 struct Run<'a> {
@@ -167,6 +172,11 @@ struct Run<'a> {
     prev: Option<char>,
     /// Coluna atual do texto preservado (tabulações).
     col: usize,
+    /// Larguras conhecidas do texto atual e a próxima a usar.
+    known: Option<(Rc<[f32]>, usize)>,
+    /// Só mede (larguras intrínsecas): guarda as larguras para depois.
+    measuring: bool,
+    fresh: Vec<f32>,
 }
 
 /// Onde o trecho terminou.
@@ -234,7 +244,17 @@ impl<'a> Run<'a> {
         self.opps.push(self.toks.len());
     }
 
-    fn text(&mut self, m: &dyn TextMeasurer, raw: &'a str, s: &'a ComputedStyle, ib: u32) {
+    fn text(
+        &mut self,
+        m: &dyn TextMeasurer,
+        words: &WordWidths,
+        raw: &'a str,
+        s: &'a ComputedStyle,
+        ib: u32,
+    ) {
+        let key = (raw.as_ptr(), s as *const ComputedStyle);
+        self.known = words.borrow().get(&key).map(|v| (v.clone(), 0));
+        self.fresh.clear();
         let font = s.font();
         let t = self.texts.len() as u32;
         let ws = s.white_space;
@@ -335,6 +355,24 @@ impl<'a> Run<'a> {
             }
         }
         self.texts[t as usize].text = text;
+        if self.measuring && self.known.is_none() {
+            words.borrow_mut().insert(key, self.fresh.as_slice().into());
+        }
+    }
+
+    /// Largura do próximo pedaço do texto atual.
+    fn word_w(&mut self, m: &dyn TextMeasurer, piece: &str, font: &FontSpec) -> f32 {
+        if let Some((v, i)) = &mut self.known {
+            if let Some(w) = v.get(*i) {
+                *i += 1;
+                return *w;
+            }
+        }
+        let w = m.advance(piece, font);
+        if self.measuring {
+            self.fresh.push(w);
+        }
+        w
     }
 
     /// Palavra `text[a..b]`, dividida nas oportunidades Unicode (UAX #14)
@@ -353,11 +391,12 @@ impl<'a> Run<'a> {
     ) {
         let word = &text[a..b];
         let push = |run: &mut Self, a: usize, b: usize| {
+            let w = run.word_w(m, &text[a..b], font);
             run.push(Tok::Word {
                 t,
                 a: a as u32,
                 b: b as u32,
-                w: m.advance(&text[a..b], font),
+                w,
             });
         };
         self.col += word.chars().count();
@@ -858,7 +897,7 @@ impl<'a> Lay<'a> {
             NodeData::Text(t) => {
                 if let Some(s) = doc.parent(node).and_then(|p| self.style(p)) {
                     if s.display != Display::None {
-                        run.text(self.m, t, s, ib);
+                        run.text(self.m, &self.word_widths, t, s, ib);
                     }
                 }
                 return;
@@ -902,7 +941,7 @@ impl<'a> Lay<'a> {
         let outer = run.boxes[ib as usize].s;
         if self.is_replaced(node) && &*e.tag == "img" {
             if let Some(alt) = self.alt_text(node, e, s, avail) {
-                run.text(self.m, alt, s, ib);
+                run.text(self.m, &self.word_widths, alt, s, ib);
                 return;
             }
         }
@@ -1625,6 +1664,7 @@ impl<'a> Lay<'a> {
         };
         let mut run = Run {
             after_space: cs.white_space.collapses_spaces(),
+            measuring: true,
             ..Run::default()
         };
         run.boxes.push(self.inline_box(container, cs, 0, 0.0));
@@ -1705,7 +1745,7 @@ impl<'a> Lay<'a> {
             NodeData::Text(t) => {
                 if let Some(s) = doc.parent(node).and_then(|p| self.style(p)) {
                     if s.display != Display::None {
-                        run.text(self.m, t, s, ib);
+                        run.text(self.m, &self.word_widths, t, s, ib);
                     }
                 }
                 return;
@@ -1755,7 +1795,7 @@ impl<'a> Lay<'a> {
         let replaced = self.is_replaced(node);
         if replaced && &*e.tag == "img" {
             if let Some(alt) = self.alt_text(node, e, s, f32::INFINITY) {
-                run.text(self.m, alt, s, ib);
+                run.text(self.m, &self.word_widths, alt, s, ib);
                 return;
             }
         }
