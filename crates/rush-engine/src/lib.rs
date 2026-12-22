@@ -719,25 +719,6 @@ impl Page {
         out
     }
 
-    /// Se existe `<a download ...>` para `href`, devolve `Some(nome_sugerido)`.
-    pub fn link_download(&self, href: &str) -> Option<Option<String>> {
-        for n in self.doc.deep_nodes() {
-            let Some(el) = self.doc.element(n) else {
-                continue;
-            };
-            if !el.tag.eq_ignore_ascii_case("a") {
-                continue;
-            }
-            if el.attr("href") == Some(href) {
-                if let Some(dl) = el.attr("download") {
-                    let name = dl.trim();
-                    return Some((!name.is_empty()).then(|| name.to_string()));
-                }
-            }
-        }
-        None
-    }
-
     /// Imagens e fontes que a página usa, com um só cálculo de estilos.
     pub fn subresource_requests(
         &self,

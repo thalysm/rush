@@ -301,6 +301,9 @@ pub enum Disposition {
     NewWindow,
     /// Ctrl+Shift+clique: aba nova na frente, sem ligação com esta.
     Foreground,
+    /// Nesta aba, no lugar da entrada atual do histórico
+    /// (`location.replace`).
+    Replace,
 }
 
 /// Diagnóstico do motor para o rodapé.
@@ -342,6 +345,13 @@ pub const MAX_READER: usize = 8 << 20;
 /// Navegador → renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToRenderer {
+    /// A entrada do histórico em que vai o próximo `Commit`: quantas há
+    /// antes e depois dela e, se ela já foi vista, a rolagem.
+    Entry {
+        before: u32,
+        after: u32,
+        scroll: f32,
+    },
     /// O documento da navegação `nav` foi pedido e deve chegar em seguida:
     /// dá para ir preparando o ambiente dele.
     Expect {
@@ -455,7 +465,12 @@ pub enum ToRenderer {
         rgba: Vec<u8>,
     },
     /// Navegação SPA no histórico (`history.go(delta)` disparando `popstate`).
-    HistoryGo(i32),
+    /// `url` e `scroll`: a entrada de chegada, para páginas sem JavaScript.
+    HistoryGo {
+        delta: i32,
+        url: String,
+        scroll: f32,
+    },
     /// Resposta ou evento do CDM (EME).
     Cdm(CdmReply),
     /// Resposta ou aviso do navegador para a página interna (JSON). Só
@@ -748,6 +763,8 @@ pub enum ToBrowser {
     Url(String),
     /// URL nova empurrada no histórico (`history.pushState`).
     HistoryPush(String),
+    /// A página quer andar no histórico da aba (`history.go`).
+    HistoryGo(i32),
     Frame(Frame),
     Cursor(Cursor),
     HoverLink(Option<String>),
@@ -1346,15 +1363,28 @@ impl ToRenderer {
                 e.bytes(rgba);
                 e.finish()
             }
+            ToRenderer::Entry {
+                before,
+                after,
+                scroll,
+            } => {
+                let mut e = Enc::new(84);
+                e.u32(*before);
+                e.u32(*after);
+                e.f32(*scroll);
+                e.finish()
+            }
             ToRenderer::Expect { nav, url } => {
                 let mut e = Enc::new(83);
                 e.u64(*nav);
                 e.str(url);
                 e.finish()
             }
-            ToRenderer::HistoryGo(delta) => {
+            ToRenderer::HistoryGo { delta, url, scroll } => {
                 let mut e = Enc::new(25);
                 e.u32(*delta as u32);
+                e.str(url);
+                e.f32(*scroll);
                 e.finish()
             }
             ToRenderer::Cdm(r) => {
@@ -1733,11 +1763,20 @@ impl ToRenderer {
                 }
                 ToRenderer::MediaFrame { id, w, h, rgba }
             }
+            84 => ToRenderer::Entry {
+                before: d.u32()?,
+                after: d.u32()?,
+                scroll: d.f32()?,
+            },
             83 => ToRenderer::Expect {
                 nav: d.u64()?,
                 url: d.str(MAX_URL)?,
             },
-            25 => ToRenderer::HistoryGo(d.u32()? as i32),
+            25 => ToRenderer::HistoryGo {
+                delta: d.u32()? as i32,
+                url: d.str(MAX_URL)?,
+                scroll: d.f32()?,
+            },
             26 => ToRenderer::Cdm(crate::eme::get_reply(&mut d)?),
             100 => ToRenderer::Reader(d.str(MAX_READER)?),
             64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
@@ -1879,6 +1918,11 @@ impl ToBrowser {
             ToBrowser::Url(u) => {
                 let mut e = Enc::new(8);
                 e.str(u);
+                e.finish()
+            }
+            ToBrowser::HistoryGo(delta) => {
+                let mut e = Enc::new(124);
+                e.u32(*delta as u32);
                 e.finish()
             }
             ToBrowser::HistoryPush(u) => {
@@ -2485,6 +2529,7 @@ impl ToBrowser {
                     3 => Disposition::Popup,
                     4 => Disposition::NewWindow,
                     5 => Disposition::Foreground,
+                    6 => Disposition::Replace,
                     _ => return Err(DecodeError("destino inválido")),
                 },
             },
@@ -2559,6 +2604,7 @@ impl ToBrowser {
                 code: d.u16()?,
                 reason: d.str(MAX_TEXT)?,
             },
+            124 => ToBrowser::HistoryGo(d.u32()? as i32),
             22 => ToBrowser::HistoryPush(d.str(MAX_URL)?),
             23 => ToBrowser::Copy(d.str(MAX_BODY)?),
             24 => ToBrowser::FindResult {

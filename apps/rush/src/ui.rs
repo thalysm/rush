@@ -346,8 +346,7 @@ pub fn draw_loading_bar(p: &mut Painter, url: Rect, phase: f32, accent: Color) {
     }
 }
 
-/// Linha de carregamento no topo da página, para quando a barra de endereço
-/// está recolhida.
+/// Linha de carregamento no topo da página.
 pub fn draw_page_progress(p: &mut Painter, card: Rect, phase: f32, accent: Color) {
     let bar = card.w * 0.3;
     let x = card.x + phase * (card.w + bar) - bar;

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rush_engine::{Page, Resource, ResourceLoader};
-use rush_webapi::{Options, WebRuntime};
+use rush_webapi::{HistoryOp, Options, WebRuntime};
 
 /// Carregador em memória: URL → (tipo, corpo).
 struct Fake {
@@ -454,10 +454,73 @@ fn history_push_state() {
         "pops.join() + '|' + location.href + '|' + history.length",
     );
     assert_eq!(r, "{\"n\":1}@/p1|https://exemplo.test/p1|3");
+    let url = |p: &str| format!("https://exemplo.test{p}");
     assert_eq!(
-        web.take_url_change().as_deref(),
-        Some("https://exemplo.test/p1")
+        web.take_history(),
+        [
+            HistoryOp::Push(url("/p1")),
+            HistoryOp::Push(url("/p2?q=1")),
+            HistoryOp::Replace(url("/p1")),
+            HistoryOp::Scroll(0.0),
+        ]
     );
+    // Numa aba, quem anda é o navegador, que conhece as outras entradas.
+    web.set_history_around(2, 1);
+    let r = eval(
+        &mut page,
+        &mut web,
+        "history.go(-2); history.scrollRestoration = 'manual'; history.length + location.pathname",
+    );
+    assert_eq!(r, "6/p1");
+    assert_eq!(web.take_history(), [HistoryOp::Go(-2)]);
+    assert!(web.scroll_manual());
+}
+
+#[test]
+fn fragments_scroll_and_become_the_target() {
+    let css = "html { scroll-padding-top: 50px } h2 { scroll-margin-top: 10px; height: 20px;
+               margin: 0 } :target { color: red } body { margin: 0 } div { height: 2000px }";
+    let html = format!(
+        "<style>{css}</style><a id=l href='#s%C3%A9c'>x</a><div></div><h2 id='séc'>a</h2>
+         <a name=velha></a><div></div>"
+    );
+    let (mut page, mut web) = page_with(&html, &[]);
+    let m = DummyMeasurer;
+    let _ = web.layout(&mut page, 800.0, 600.0, &m);
+    let log = "window.log = []; ['popstate', 'hashchange'].forEach(t => addEventListener(t, e =>
+         log.push(t + location.hash)));
+         const h = document.querySelector('h2'), cor = () => getComputedStyle(h).color;
+         const topo = () => h.getBoundingClientRect().top;";
+    eval(&mut page, &mut web, log);
+    let r = eval(
+        &mut page,
+        &mut web,
+        "location.href = '#s%C3%A9c'; [location.hash, topo(), cor(), history.length].join()",
+    );
+    assert_eq!(r, "#s%C3%A9c,60,rgb(255, 0, 0),2");
+    settle(&mut page, &mut web);
+    assert_eq!(
+        eval(&mut page, &mut web, "log.splice(0).join()"),
+        "popstate#s%C3%A9c,hashchange#s%C3%A9c"
+    );
+    // De novo no mesmo: rola, sem entrada nova nem evento.
+    let r = eval(
+        &mut page,
+        &mut web,
+        "scrollTo(0, 0); l.click(); [topo(), history.length, document.querySelector(':target').id].join()",
+    );
+    settle(&mut page, &mut web);
+    assert_eq!(r, "60,2,séc");
+    assert_eq!(eval(&mut page, &mut web, "log.length"), "0");
+    let r = eval(
+        &mut page,
+        &mut web,
+        "location.replace('#velha'); [cor(), scrollY > 1000, history.length].join()",
+    );
+    assert_eq!(r, "rgb(0, 0, 0),true,2");
+    let r = eval(&mut page, &mut web, "location.hash = 'top'; scrollY");
+    assert_eq!(r, "0");
+    assert!(web.take_nav_requests().is_empty());
 }
 
 #[test]

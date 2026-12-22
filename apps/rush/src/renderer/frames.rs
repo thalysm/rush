@@ -426,28 +426,16 @@ impl Renderer {
     }
 
     /// Leva esta página, um quadro da aba ou uma aba nova a `url`, conforme
-    /// o `target` do link no ponto.
-    pub(super) fn follow(&mut self, url: String, x: f32, y: f32, new_tab: bool) {
-        let target = self.page.as_ref().and_then(|p| {
-            let mut n = devtools::element_at(p, x, y);
-            while let Some(e) = n.filter(|e| !p.page.doc.is_tag(*e, "a")) {
-                n = p.page.doc.parent(e);
-            }
-            n.map(|a| target_of(&p.page.doc, a))
-        });
-        let dest = match target {
-            Some(t) => dest_of(&t, &self.frames.itself()),
-            None if new_tab => Dest::Tab,
-            None => Dest::Here,
-        };
+    /// o `target` do link.
+    pub(super) fn follow(&mut self, url: String, link: NodeId) {
+        let target = self.page.as_ref().map(|p| target_of(&p.page.doc, link));
+        let dest = target.map_or(Dest::Here, |t| dest_of(&t, &self.frames.itself()));
         let disposition = match dest {
             Dest::Tab => Disposition::NewTab,
             Dest::Here => {
-                let current = self.page.as_ref().map_or("", |p| p.page.url.as_str());
-                if same_document(&url, current) {
-                    return;
+                if !self.go_fragment(&url) {
+                    self.go(url, false);
                 }
-                self.go(url, false);
                 return;
             }
             Dest::Frame(to) => {
@@ -466,20 +454,17 @@ impl Renderer {
 
     /// Navega este documento.
     pub(super) fn go(&mut self, url: String, replace: bool) {
-        self.out.send(&if self.frames.inner() {
-            ToBrowser::Frames(FrameOut::Navigate {
-                to: FrameRef::Id(self.frames.id()),
-                url,
-                replace,
-                post: None,
-                gesture: false,
-            })
-        } else {
-            ToBrowser::Open {
-                url,
-                disposition: Disposition::Current,
-            }
-        });
+        if !self.frames.inner() {
+            self.open_here(url, replace);
+            return;
+        }
+        self.out.send(&ToBrowser::Frames(FrameOut::Navigate {
+            to: FrameRef::Id(self.frames.id()),
+            url,
+            replace,
+            post: None,
+            gesture: false,
+        }));
     }
 
     /// Avisa o navegador se as caixas dos quadros (ou o fundo desta página)

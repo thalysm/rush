@@ -726,7 +726,10 @@ pub(super) fn element_at(p: &PageState, x: f32, y: f32) -> Option<NodeId> {
     hits_at(
         &p.page.doc,
         Some(live.styles()),
-        &mut live.anchors().iter().map(|(&n, a)| (n, to_box(a))),
+        &mut live.anchors().iter().filter_map(|(&n, a)| {
+            let at = if a.fixed { (x, y) } else { (x, y + p.scroll_y) };
+            Some((n, to_box(&live.part_at(n, at)?)))
+        }),
         &|n| live.anchor(n).map(|a| to_box(&a)),
         (x, y),
         (0.0, p.scroll_y),

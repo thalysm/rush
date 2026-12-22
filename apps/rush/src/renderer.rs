@@ -514,6 +514,7 @@ mod debug;
 mod devtools;
 mod filter;
 mod frames;
+mod history;
 mod inspect;
 mod pdf;
 mod reading;
@@ -529,6 +530,8 @@ struct PageState {
     scroll_y: f32,
     /// Posição pedida pela página além do fim do layout atual.
     want_scroll: Option<f32>,
+    /// Onde a página deve aparecer (`renderer/history.rs`).
+    aim: Option<history::Aim>,
     js: Option<PageJs>,
     layout_ms: u32,
     font_owner: u64,
@@ -657,6 +660,10 @@ struct Renderer {
     nav: u64,
     page: Option<PageState>,
     loaded_nav: u64,
+    /// Link em que o botão do mouse desceu.
+    link_down: Option<rush_dom::NodeId>,
+    /// Lugar do próximo documento no histórico da aba.
+    entry: Option<history::Entry>,
     view: Viewport,
     surface: Option<Surface>,
     visible: bool,
@@ -833,6 +840,8 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         nav: 0,
         page: None,
         loaded_nav: 0,
+        entry: None,
+        link_down: None,
         view: Viewport {
             width: 800.0,
             height: 600.0,
@@ -1446,6 +1455,9 @@ impl Renderer {
             Event::LoadDone { nav } => {
                 if nav == self.nav {
                     self.loaded_nav = nav;
+                    if let Some(a) = self.page.as_mut().and_then(|p| p.aim.as_mut()) {
+                        a.loaded();
+                    }
                     self.perf.loaded();
                     self.out.send(&ToBrowser::Loaded { nav });
                     self.frames_loaded();
@@ -1481,6 +1493,17 @@ impl Renderer {
             ToRenderer::Reader(msg) => self.reader_message(&msg),
             ToRenderer::Commit(c) => self.commit(c),
             ToRenderer::Expect { nav, url } => self.expect(nav, url),
+            ToRenderer::Entry {
+                before,
+                after,
+                scroll,
+            } => {
+                self.entry = Some(history::Entry {
+                    before,
+                    after,
+                    scroll,
+                })
+            }
             ToRenderer::Resize { view, surface } => {
                 self.view = view;
                 self.surface = surface.and_then(|s| {
@@ -1605,7 +1628,7 @@ impl Renderer {
                 step,
             } => self.find_in_page(&query, forward, step),
             ToRenderer::ContextQuery { id, x, y } => {
-                let link = self.link_at(x, y).map(|(u, _)| u);
+                let link = self.link_at(x, y);
                 self.out.send(&ToBrowser::ContextMenu { id, x, y, link });
             }
             ToRenderer::WindowClosed(id) => {
@@ -1778,14 +1801,7 @@ impl Renderer {
             ToRenderer::PlatformReply { .. }
             | ToRenderer::PlatformEvent { .. }
             | ToRenderer::PermissionResult { .. } => {}
-            ToRenderer::HistoryGo(delta) => {
-                if let Some(p) = self.page.as_mut() {
-                    if let Some(js) = p.js.as_mut() {
-                        js.history_go(&mut p.page, delta);
-                        let _ = self.tx.send(Event::Js);
-                    }
-                }
-            }
+            ToRenderer::HistoryGo { delta, url, scroll } => self.history_go(delta, &url, scroll),
             ToRenderer::Shot(c) => self.shot_command(c),
             ToRenderer::Device(d) => self.set_device(d),
             // Respondidos na thread leitora.
@@ -2061,6 +2077,7 @@ impl Renderer {
             }
             j
         });
+        let entry = self.entry.take().unwrap_or_default();
         let (prepared, seed) = prepared.map(|b| (Box::new(b.0), b.1)).unzip();
         let js = js.map(|mut j| {
             // O ambiente foi montado no pedido; os quadros da aba podem ter
@@ -2068,6 +2085,9 @@ impl Renderer {
             if !privileged {
                 let tree = self.frames.itself().tree;
                 j.web().set_frame_tree(&mut page, tree);
+            }
+            if !self.frames.inner() {
+                j.web().set_history_around(entry.before, entry.after);
             }
             let (w, h) = (self.view.width, self.view.height);
             if let Some(seed) =
@@ -2090,6 +2110,7 @@ impl Renderer {
             self.fetch_icon(urls);
         }
         self.reading = reading::Watch::new(&page.url, error || pdf.is_some());
+        let aim = history::Aim::new(&page.url, entry.scroll);
         let generation = self.gen();
         self.page = Some(PageState {
             page,
@@ -2099,6 +2120,7 @@ impl Renderer {
             scroll: SmoothScroll::new(),
             scroll_y: 0.0,
             want_scroll: None,
+            aim,
             js,
             layout_ms: 0,
             font_owner,
@@ -2424,6 +2446,7 @@ impl Renderer {
                 .as_ref()
                 .map_or(0.0, |l| l.tree.height - self.view.height);
             p.want_scroll = (p.dom_dirty && y > end).then_some(y);
+            p.aim = None;
         }
         if let Some(live) = p.live.as_mut() {
             for (n, to) in out.box_scrolls {
@@ -2435,9 +2458,6 @@ impl Renderer {
         }
         let icons = (out.icon && !self.frames.inner() && p.page.status == 200)
             .then(|| p.page.favicon_urls(&*self.loader));
-        if let Some(u) = out.url {
-            self.out.send(&ToBrowser::HistoryPush(u));
-        }
         self.fill.leaving |= out.navigate.is_some();
         if out.navigate.is_none() && out.reload {
             self.out.send(&ToBrowser::Reload);
@@ -2499,12 +2519,18 @@ impl Renderer {
             }));
         }
         self.send_media_cmds(out.media_commands);
+        self.history_ops(out.history);
         if let Some((url, replace)) = out.navigate {
             match out.post {
                 Some(post) => {
                     self.out.send(&ToBrowser::NavigatePost { url, post });
                 }
-                None => self.go(url, replace),
+                None => {
+                    if !self.go_fragment(&url) {
+                        let replace = replace || self.redirecting();
+                        self.go(url, replace);
+                    }
+                }
             }
         }
         if let Some(urls) = icons {
@@ -2797,16 +2823,29 @@ impl Renderer {
         self.states_changed(&changed);
     }
 
-    fn link_at_raw(&self, x: f32, y: f32) -> Option<((String, String), bool)> {
+    /// O `<a>` (ou `<area>`) com `href` em volta do que está sob o ponto. O
+    /// que cobre um link esconde o link.
+    fn link_node_at(&self, x: f32, y: f32) -> Option<rush_dom::NodeId> {
         let p = self.page.as_ref()?;
-        let area = p.live.as_ref()?.tree.link_area_at(x, y + p.scroll_y)?;
-        let url = p.page.resolve(&area.href, &*self.loader)?;
-        Some(((url, area.href.to_string()), area.new_tab))
+        let doc = &p.page.doc;
+        let mut n = devtools::element_at(p, x, y)?;
+        while !doc.element(n).is_some_and(|e| {
+            matches!(&*e.tag, "a" | "area") && (e.attr("href").or(e.attr("xlink:href"))).is_some()
+        }) {
+            n = doc.flat_parent(n)?;
+        }
+        Some(n)
     }
 
-    fn link_at(&self, x: f32, y: f32) -> Option<(String, bool)> {
-        self.link_at_raw(x, y)
-            .map(|((url, _), new_tab)| (url, new_tab))
+    /// O `href` do link `n`, como está escrito.
+    fn href_of(&self, n: rush_dom::NodeId) -> Option<&str> {
+        let e = self.page.as_ref()?.page.doc.element(n)?;
+        e.attr("href").or_else(|| e.attr("xlink:href"))
+    }
+
+    fn link_at(&self, x: f32, y: f32) -> Option<String> {
+        let href = self.href_of(self.link_node_at(x, y)?)?;
+        self.page.as_ref()?.page.resolve(href, &*self.loader)
     }
 
     /// Atende um pedido da pré-visualização de impressão.
@@ -3135,7 +3174,7 @@ impl Renderer {
                 js.mouse_move(&mut p.page, x, y);
             }
         }
-        let link = self.link_at(x, y).map(|(u, _)| u);
+        let link = self.link_at(x, y);
         self.set_link(link);
     }
 
@@ -3152,6 +3191,7 @@ impl Renderer {
         if button == Button::Left {
             self.press(Some((x, y)));
         }
+        self.link_down = self.link_node_at(x, y);
         self.aim(x, y);
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
@@ -3239,6 +3279,15 @@ impl Renderer {
             Button::Right => rush_webapi::Button::Right,
         };
         self.aim(x, y);
+        // Clicar logo depois de rolar: o que o clique faz não espera a
+        // rolagem parar.
+        if let Some(t) = Instant::now().checked_sub(SCROLL_JS_GAP) {
+            self.last_js_pump = self.last_js_pump.min(t);
+        }
+        // O link é o de antes dos scripts, que podem trocar o que há no ponto;
+        // o endereço, o de depois.
+        let link = self.link_node_at(x, y);
+        let link = link.filter(|_| link == self.link_down.take());
         let mut was_dragged = false;
         if button == Button::Left {
             self.press(None);
@@ -3267,22 +3316,29 @@ impl Renderer {
         if button == Button::Right || was_dragged {
             return;
         }
-        let Some((url, new_tab)) = self.link_at_raw(x, y) else {
+        let Some(link) = link else { return };
+        let Some(href) = self.href_of(link).map(str::to_string) else {
             return;
         };
-        let (resolved, raw_href) = url;
-        if !middle && !m.ctrl && !m.meta {
-            if let Some(filename) = self
-                .page
-                .as_ref()
-                .and_then(|p| p.page.link_download(&raw_href))
-            {
-                self.out.send(&ToBrowser::Download {
-                    url: resolved,
-                    filename,
-                });
-                return;
+        let plain = !middle && !m.ctrl && !m.meta;
+        if history::script_url(&href) {
+            if plain {
+                self.run_link_script(&href);
             }
+            return;
+        }
+        let Some(p) = self.page.as_ref() else { return };
+        let Some(resolved) = p.page.resolve(&href, &*self.loader) else {
+            return;
+        };
+        let download = p.page.doc.element(link).and_then(|e| e.attr("download"));
+        if let Some(name) = download.filter(|_| plain) {
+            let name = name.trim();
+            self.out.send(&ToBrowser::Download {
+                url: resolved,
+                filename: (!name.is_empty()).then(|| name.to_string()),
+            });
+            return;
         }
         let disposition = if middle || m.ctrl || m.meta {
             if m.shift {
@@ -3293,7 +3349,7 @@ impl Renderer {
         } else if m.shift {
             Disposition::NewWindow
         } else {
-            self.follow(resolved, x, y, new_tab);
+            self.follow(resolved, link);
             return;
         };
         self.out.send(&ToBrowser::Open {
@@ -3534,6 +3590,7 @@ impl Renderer {
             .as_ref()
             .map_or(0.0, |l| (l.tree.height - vh).max(0.0));
         let target = y.clamp(0.0, max);
+        p.aim = None;
         p.scroll.jump(target);
         p.scroll_y = target;
     }
@@ -3551,6 +3608,7 @@ impl Renderer {
         };
         let Some(p) = self.page.as_mut() else { return };
         p.want_scroll = None;
+        p.aim = None;
         if let (Some((mx, my)), Some(live)) = (mouse, p.live.as_mut()) {
             if live.scroll_box_at(&p.page.doc, (mx, my), p.scroll_y, (0.0, dy)) {
                 // A página acompanha a rolagem de uma caixa dela a cada
@@ -3687,7 +3745,7 @@ impl Renderer {
                 fresh = true;
             }
             None => {
-                let (page, js) = (&p.page, p.js.is_some());
+                let page = &p.page;
                 let ready = p.prepared.take().filter(|r| r.fits(page, vw, vh));
                 if ready.is_none() {
                     crate::navlog::mark(|| "renderer: estilos do zero".into());
@@ -3697,8 +3755,8 @@ impl Renderer {
                     (!ch.iter().any(|c| matches!(c, Change::Full))).then_some((r, ch))
                 });
                 p.live = Some(match ready {
-                    Some((r, ch)) => Live::from_prepared(page, *r, &*self.fonts, now, js, ch),
-                    None => Live::new_with_boxes(page, vw, vh, &*self.fonts, now, js),
+                    Some((r, ch)) => Live::from_prepared(page, *r, &*self.fonts, now, true, ch),
+                    None => Live::new_with_boxes(page, vw, vh, &*self.fonts, now, true),
                 });
                 p.journal_pos = p.page.doc.journal_pos();
                 fresh = true;
@@ -3729,6 +3787,7 @@ impl Renderer {
                     layout_ms: l.stats.layout_ms,
                 }));
             }
+            history::settle(p, vh);
         }
     }
 
@@ -3769,6 +3828,7 @@ impl Renderer {
             if let Some(js) = p.js.as_mut() {
                 js.sync_boxes(&p.page, live);
             }
+            history::settle(p, vh);
         } else if !p.dom_dirty && !live.needs_layout() {
             // Mudanças do JS só remendadas: o layout (e as caixas) seguem.
             if let Some(js) = p.js.as_mut() {
@@ -4361,6 +4421,8 @@ fn load(
             };
             crate::navlog::mark(|| "renderer: HTML e CSS lidos".into());
             page.doc.scripted = plan.js;
+            let target = history::target_of(&page.doc, &page.url);
+            page.doc.set_target(target);
             let (w, h) = plan.viewport;
             let ready = Prepared::new(&page, w, h).detached();
             let seed = ready.seed();
@@ -4791,6 +4853,8 @@ mod tests {
             nav: 1,
             page: None,
             loaded_nav: 1,
+            entry: None,
+            link_down: None,
             view: Viewport {
                 width: 800.0,
                 height: 600.0,
@@ -4832,7 +4896,7 @@ mod tests {
             next_gen: 1,
             last_hidden_pump: Instant::now(),
             last_js_pump: Instant::now(),
-            last_scroll_input: Instant::now(),
+            last_scroll_input: Instant::now() - Duration::from_secs(10),
             devtools: Default::default(),
             reading: Default::default(),
             pdf: None,
@@ -4864,7 +4928,7 @@ mod tests {
         } else {
             None
         };
-        let live = Live::new(&page, 800.0, 600.0, &*r.fonts, 0.0);
+        let live = Live::new_with_boxes(&page, 800.0, 600.0, &*r.fonts, 0.0, true);
         let generation = r.gen();
         r.page = Some(PageState {
             cosmetics: None,
@@ -4875,6 +4939,7 @@ mod tests {
             scroll: SmoothScroll::new(),
             scroll_y: 0.0,
             want_scroll: None,
+            aim: None,
             js,
             layout_ms: 0,
             font_owner: 0,

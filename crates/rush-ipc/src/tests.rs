@@ -66,6 +66,16 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             back: false,
         })),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
+        ToRenderer::HistoryGo {
+            delta: -3,
+            url: "https://a.com/#sec".into(),
+            scroll: 40.0,
+        },
+        ToRenderer::Entry {
+            before: 3,
+            after: 1,
+            scroll: 812.5,
+        },
         ToRenderer::Expect {
             nav: 7,
             url: "https://exemplo.com.br/página".into(),
@@ -680,6 +690,11 @@ fn to_browser_samples() -> Vec<ToBrowser> {
         ToBrowser::Title("Título".into()),
         ToBrowser::Url("https://a.com/#b".into()),
         ToBrowser::HistoryPush("https://a.com/next".into()),
+        ToBrowser::HistoryGo(-2),
+        ToBrowser::Open {
+            url: "https://a.com/outra".into(),
+            disposition: Disposition::Replace,
+        },
         ToBrowser::Copy("copiado".into()),
         ToBrowser::Frame(Frame {
             seq: 1,

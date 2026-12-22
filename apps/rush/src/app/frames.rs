@@ -63,12 +63,12 @@ impl App {
                 if !navigable(&url) {
                     return;
                 }
+                let post = post.map(|p| (p, from));
                 if replace {
-                    if let Some(t) = self.tabs.get_mut(id) {
-                        t.history.replace(&url);
-                    }
+                    self.navigate_replacing(id, url, post);
+                } else {
+                    self.navigate_with(id, url, true, post);
                 }
-                self.navigate_with(id, url, !replace, post.map(|p| (p, from)));
             }
             Effect::Routed(seq) => self.inputs.retain(|(s, _)| *s != seq),
             Effect::Entered => {

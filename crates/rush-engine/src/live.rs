@@ -1019,6 +1019,20 @@ impl Live {
         self.anchors.get(&n).copied()
     }
 
+    /// O retângulo de `n` que tem o ponto `(x, y)` (na página ou, se a caixa
+    /// é fixa, na janela), ou a caixa toda. Um texto quebrado em linhas tem
+    /// um retângulo por linha, e o canto entre elas não é dele.
+    pub fn part_at(&self, n: NodeId, (x, y): (f32, f32)) -> Option<Anchor> {
+        let a = self.anchor(n)?;
+        match self.parts.get(&n) {
+            Some(ps) => {
+                let rect = *ps.iter().find(|r| r.contains(x, y))?;
+                Some(Anchor { rect, ..a })
+            }
+            None => Some(a),
+        }
+    }
+
     /// Todas as caixas registradas no último layout.
     pub fn anchors(&self) -> &rush_dom::NodeMap<Anchor> {
         &self.anchors

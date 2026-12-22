@@ -85,8 +85,8 @@ pub fn css_properties() -> &'static [&'static str] {
     style_decl::PROPERTIES
 }
 pub use state::{
-    BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats,
-    WindowOp,
+    BoxRect, DomMutation, HistoryOp, LogFn, MediaCmd, MseSample, MseTrack, NavRequest,
+    PickedFileData, Stats, WindowOp,
 };
 
 use state::{with, Purpose, State, Target, Task};
@@ -1659,14 +1659,37 @@ impl WebRuntime {
         self.st_mut().scroll_request.take()
     }
 
-    /// Nova URL se o JS mudou a URL sem navegar (`history.pushState`).
-    pub fn take_url_change(&mut self) -> Option<String> {
-        let s = self.st_mut();
-        if std::mem::take(&mut s.url_changed) {
-            Some(s.url.href())
-        } else {
-            None
-        }
+    /// O que o JS fez com o histórico desde a última vez, em ordem.
+    pub fn take_history(&mut self) -> Vec<HistoryOp> {
+        std::mem::take(&mut self.st_mut().history_ops)
+    }
+
+    /// Há uma aba com histórico, e quantas entradas dela vêm antes e depois
+    /// das deste documento.
+    pub fn set_history_around(&mut self, before: u32, after: u32) {
+        self.st_mut().history_around = Some((before, after));
+    }
+
+    /// A página cuida da própria rolagem ao voltar
+    /// (`history.scrollRestoration = 'manual'`).
+    pub fn scroll_manual(&self) -> bool {
+        self.st().scroll_manual
+    }
+
+    /// Clique num link que não sai deste documento: outro ponto dele ou
+    /// `javascript:`.
+    pub fn go_fragment(&mut self, page: &mut Page, url: &str) {
+        self.inside(page, |rt| {
+            let u = dom::js_str(rt, url);
+            dom::call_hook(rt, "goFragment", &[u]);
+            checkpoint(rt);
+        });
+    }
+
+    /// Rola até o `#fragmento` do endereço (documento que acabou de abrir).
+    /// `false` se o elemento ainda não existe.
+    pub fn to_fragment(&mut self, page: &mut Page) -> bool {
+        self.inside(page, |_| with(geom::to_fragment))
     }
 
     /// URL atual do documento.

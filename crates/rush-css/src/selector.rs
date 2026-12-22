@@ -94,6 +94,8 @@ pub enum Pseudo {
     PopoverOpen,
     /// `:fullscreen`: elemento em tela cheia (`requestFullscreen()`).
     Fullscreen,
+    /// `:target`: o elemento do `#fragmento` do endereço.
+    Target,
     /// Sempre casa (`:defined`, `:scope` fora de `:has`).
     Always,
     /// Estados dinâmicos ainda não suportados: nunca casa.
@@ -409,6 +411,7 @@ impl Compound {
                 Pseudo::Host(None) => ":host".into(),
                 Pseudo::Host(Some(l)) => format!(":host({})", compounds_css(l)),
                 Pseudo::HostContext(l) => format!(":host-context({})", compounds_css(l)),
+                Pseudo::Target => ":target".into(),
                 Pseudo::Never => ":not-supported".into(),
             };
             out.push_str(&s);
@@ -708,6 +711,7 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "focus-visible" => Pseudo::FocusVisible,
         "focus-within" => Pseudo::FocusWithin,
         "checked" => Pseudo::Checked,
+        "target" => Pseudo::Target,
         "disabled" => Pseudo::Disabled(true),
         "enabled" => Pseudo::Disabled(false),
         "placeholder-shown" => Pseudo::PlaceholderShown,

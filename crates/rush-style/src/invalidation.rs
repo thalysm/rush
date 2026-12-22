@@ -390,6 +390,7 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         Pseudo::Link => &["href"],
         Pseudo::PopoverOpen => &["popover"],
         Pseudo::Fullscreen => &["data-rush-fullscreen"],
+        Pseudo::Target => &[":target"],
         Pseudo::FirstChild
         | Pseudo::LastChild
         | Pseudo::OnlyChild

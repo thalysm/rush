@@ -10,36 +10,201 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use motion::{FrameClock, SmoothScroll};
 
+/// Entradas que uma aba guarda.
+const MAX_ENTRIES: usize = 100;
+
+/// Uma entrada do histórico além do endereço.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Entry {
+    /// A navegação que criou o documento dela. Entradas com o mesmo número
+    /// (as do `pushState` e as de `#âncora`) se alcançam sem carregar nada.
+    /// 0: ainda não carregada (sessão restaurada).
+    pub doc: u64,
+    /// Rolagem ao sair dela.
+    pub scroll: f32,
+}
+
 /// Histórico de uma aba (voltar/avançar).
+///
+/// `index` é para onde a aba vai; `shown`, a entrada do documento na tela.
+/// Só diferem com uma navegação em andamento, que a pessoa pode desistir de
+/// fazer e durante a qual a página antiga ainda mexe na entrada dela.
 #[derive(Clone, Debug, Default)]
 pub struct History {
-    entries: Vec<String>,
+    urls: Vec<String>,
+    /// Na mesma ordem de `urls`.
+    entries: Vec<Entry>,
     index: usize,
+    shown: usize,
+    /// Endereço do documento na tela (o de `urls` já pode ser o do que vem).
+    shown_url: String,
 }
 
 impl History {
     pub fn current(&self) -> Option<&str> {
-        self.entries.get(self.index).map(String::as_str)
+        self.urls.get(self.index).map(String::as_str)
     }
 
-    /// Nova navegação: descarta o "avançar".
+    /// Nova navegação: descarta o "avançar". Para o endereço que já está
+    /// aberto, fica a mesma entrada, que abre do começo.
     pub fn push(&mut self, url: &str) {
         if self.current() == Some(url) {
+            self.entries[self.index].scroll = 0.0;
             return;
         }
-        if !self.entries.is_empty() {
+        if !self.urls.is_empty() {
+            self.urls.truncate(self.index + 1);
             self.entries.truncate(self.index + 1);
         }
-        self.entries.push(url.to_string());
-        self.index = self.entries.len() - 1;
+        self.insert(self.urls.len(), url, Entry::default());
+        self.index = self.urls.len() - 1;
+    }
+
+    /// Entrada nova do documento na tela (`history.pushState`, `#âncora`),
+    /// mesmo com o endereço igual. Se outra navegação está a caminho, entra
+    /// antes dela.
+    pub fn push_state(&mut self, url: &str) {
+        let doc = self.entries.get(self.shown).map_or(0, |e| e.doc);
+        let pending = self.index != self.shown;
+        if !pending {
+            self.urls.truncate(self.shown + 1);
+            self.entries.truncate(self.shown + 1);
+        }
+        let at = (self.shown + 1).min(self.urls.len());
+        self.insert(at, url, Entry { doc, scroll: 0.0 });
+        if !pending {
+            self.index = self.shown + 1;
+        } else if self.index >= at {
+            self.index += 1;
+        }
+        self.shown += 1;
+        self.shown_url = url.to_string();
+        self.trim();
+    }
+
+    fn insert(&mut self, at: usize, url: &str, e: Entry) {
+        self.urls.insert(at, url.to_string());
+        self.entries.insert(at, e);
+    }
+
+    /// Descarta as entradas mais antigas além do limite.
+    fn trim(&mut self) {
+        let extra = self.urls.len().saturating_sub(MAX_ENTRIES);
+        let extra = extra.min(self.index).min(self.shown);
+        self.urls.drain(..extra);
+        self.entries.drain(..extra);
+        self.index -= extra;
+        self.shown -= extra;
+    }
+
+    /// O documento da navegação `doc` está na tela, na entrada atual.
+    pub fn commit(&mut self, doc: u64) {
+        if let Some(e) = self.entries.get_mut(self.index) {
+            e.doc = doc;
+        }
+        self.shown = self.index;
+        self.shown_url = self.current().unwrap_or("").to_string();
+        self.trim();
+    }
+
+    /// Endereço do documento na tela.
+    pub fn shown_url(&self) -> &str {
+        &self.shown_url
+    }
+
+    /// O documento na tela trocou de endereço (`history.replaceState`).
+    pub fn replace_shown(&mut self, url: &str) {
+        if let Some(e) = self.urls.get_mut(self.shown) {
+            if *e == self.shown_url {
+                *e = url.to_string();
+            }
+        }
+        self.shown_url = url.to_string();
+    }
+
+    /// Guarda onde estava o documento na tela.
+    pub fn save_scroll(&mut self, y: f32) {
+        if let Some(e) = self.entries.get_mut(self.shown) {
+            e.scroll = y;
+        }
+    }
+
+    /// Há outra navegação a caminho da entrada atual.
+    pub fn leaving(&self) -> bool {
+        self.index != self.shown
+    }
+
+    /// Desiste da navegação em andamento: volta à entrada na tela.
+    pub fn cancel(&mut self) {
+        if self.shown_url.is_empty() {
+            return;
+        }
+        // A que ela criou, no fim da lista, nunca abriu.
+        if self.index == self.shown + 1 && self.entry().doc == 0 && !self.can_forward() {
+            self.urls.pop();
+            self.entries.pop();
+        }
+        self.index = self.shown;
+        if let Some(u) = self.urls.get_mut(self.shown) {
+            u.clone_from(&self.shown_url);
+        }
+    }
+
+    /// Anda `delta` passos dentro do documento na tela, desistindo da
+    /// navegação em andamento. Devolve quantos passos o próprio documento dá;
+    /// `None`: a entrada de lá não é dele (ou não há), nada mudou.
+    pub fn go_within(&mut self, delta: i32) -> Option<i32> {
+        let (_, to) = self.peek(delta)?;
+        let doc = self.entries.get(self.shown)?.doc;
+        if doc == 0 || to.doc != doc {
+            return None;
+        }
+        let to = self.index.checked_add_signed(delta as isize)?;
+        let steps = to as i32 - self.shown as i32;
+        if let Some(u) = self.urls.get_mut(self.shown) {
+            u.clone_from(&self.shown_url);
+        }
+        self.index = to;
+        self.shown = to;
+        self.shown_url.clone_from(&self.urls[to]);
+        Some(steps)
     }
 
     /// Substitui a entrada atual (ex.: URL final depois de redirecionamento).
     pub fn replace(&mut self, url: &str) {
-        match self.entries.get_mut(self.index) {
+        match self.urls.get_mut(self.index) {
             Some(e) => *e = url.to_string(),
             None => self.push(url),
         }
+    }
+
+    /// Outra página no lugar da entrada atual (`location.replace`): abre do
+    /// começo.
+    pub fn replace_page(&mut self, url: &str) {
+        self.replace(url);
+        if let Some(e) = self.entries.get_mut(self.index) {
+            e.scroll = 0.0;
+        }
+    }
+
+    /// A entrada atual.
+    pub fn entry(&self) -> Entry {
+        self.entries.get(self.index).copied().unwrap_or_default()
+    }
+
+    /// A entrada a `delta` passos daqui.
+    pub fn peek(&self, delta: i32) -> Option<(&str, Entry)> {
+        let i = self.index.checked_add_signed(delta as isize)?;
+        Some((self.urls.get(i)?, self.entries[i]))
+    }
+
+    /// Anda `delta` passos; `false` se não há entrada lá.
+    pub fn go(&mut self, delta: i32) -> bool {
+        if self.peek(delta).is_none() {
+            return false;
+        }
+        self.index = self.index.saturating_add_signed(delta as isize);
+        true
     }
 
     pub fn can_back(&self) -> bool {
@@ -47,43 +212,48 @@ impl History {
     }
 
     pub fn can_forward(&self) -> bool {
-        self.index + 1 < self.entries.len()
+        self.index + 1 < self.urls.len()
+    }
+
+    /// Quantas entradas há antes e depois da atual.
+    pub fn around(&self) -> (usize, usize) {
+        (self.index, self.urls.len().saturating_sub(self.index + 1))
     }
 
     pub fn back(&mut self) -> Option<&str> {
-        if !self.can_back() {
-            return None;
-        }
-        self.index -= 1;
+        self.go(-1).then_some(())?;
         self.current()
     }
 
     pub fn forward(&mut self) -> Option<&str> {
-        if !self.can_forward() {
-            return None;
-        }
-        self.index += 1;
+        self.go(1).then_some(())?;
         self.current()
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.urls.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.urls.is_empty()
     }
 
-    /// Entradas e posição atual (para gravar a sessão).
+    /// Endereços e posição atual (para gravar a sessão).
     pub fn entries(&self) -> (&[String], usize) {
-        (&self.entries, self.index)
+        (&self.urls, self.index)
     }
 
     /// Histórico restaurado (sessão anterior). Posição fora da lista vai
     /// para a última entrada.
-    pub fn from_entries(entries: Vec<String>, index: usize) -> History {
-        let index = index.min(entries.len().saturating_sub(1));
-        History { entries, index }
+    pub fn from_entries(urls: Vec<String>, index: usize) -> History {
+        let index = index.min(urls.len().saturating_sub(1));
+        History {
+            entries: vec![Entry::default(); urls.len()],
+            urls,
+            index,
+            shown: index,
+            shown_url: String::new(),
+        }
     }
 }
 
@@ -698,5 +868,75 @@ mod tests {
             "rust-lang.org"
         );
         assert_eq!(display_host("about:home"), "about:home");
+    }
+
+    #[test]
+    fn history_knows_which_document_each_entry_belongs_to() {
+        let mut h = History::default();
+        h.push("https://a.test/1");
+        h.commit(1);
+        h.save_scroll(40.0);
+        h.push_state("https://a.test/1#x");
+        h.save_scroll(90.0);
+        h.push_state("https://a.test/1#x");
+        assert_eq!(h.len(), 3, "pushState com o mesmo endereço também conta");
+        h.push("https://a.test/2");
+        h.commit(2);
+        h.push("https://a.test/2");
+        assert_eq!((h.len(), h.around()), (4, (3, 0)));
+        let docs = |h: &History| [-3, -2, -1, 0].map(|d| h.peek(d).unwrap().1.doc);
+        assert_eq!(docs(&h), [1, 1, 1, 2]);
+        assert!(!h.go(-4) && !h.go(1));
+        // As do outro documento precisam carregar.
+        assert_eq!(h.go_within(-1), None);
+        assert!(h.go(-2));
+        assert_eq!(h.current(), Some("https://a.test/1#x"));
+        assert_eq!((h.entry().scroll, h.leaving()), (90.0, true));
+        h.commit(3);
+        h.push("https://b.test/");
+        assert_eq!((h.len(), h.can_forward()), (3, false));
+        h.commit(4);
+        for i in 0..300 {
+            h.push_state(&format!("https://b.test/#{i}"));
+        }
+        assert_eq!(h.len(), MAX_ENTRIES);
+        assert_eq!(h.current(), Some("https://b.test/#299"));
+        assert_eq!(h.go_within(-99), Some(-99));
+    }
+
+    #[test]
+    fn history_with_a_navigation_on_its_way() {
+        let mut h = History::default();
+        h.push("https://a.test/");
+        h.commit(1);
+        h.push_state("https://a.test/#1");
+        // A pessoa clicou num link e desistiu.
+        h.push("https://b.test/");
+        assert_eq!(h.shown_url(), "https://a.test/#1");
+        assert_eq!(h.go_within(-1), Some(0), "a página já está lá");
+        assert_eq!(h.current(), Some("https://a.test/#1"));
+        h.push("https://b.test/");
+        assert_eq!(h.go_within(-2), Some(-1));
+        assert_eq!(h.current(), Some("https://a.test/"));
+        h.push("https://b.test/");
+        h.cancel();
+        assert_eq!((h.len(), h.current()), (1, Some("https://a.test/")));
+        // A página antiga mexe na entrada dela com a outra a caminho.
+        h.push("https://c.test/");
+        h.push_state("https://a.test/#2");
+        h.replace_shown("https://a.test/#3");
+        assert_eq!(h.current(), Some("https://c.test/"));
+        assert_eq!(h.peek(-1).unwrap().0, "https://a.test/#3");
+        h.commit(2);
+        assert_eq!(h.around(), (2, 0));
+        // `location.replace` que não chegou a abrir.
+        h.replace("https://d.test/");
+        h.cancel();
+        assert_eq!(h.current(), Some("https://c.test/"));
+        // Sessão restaurada: nada foi carregado ainda.
+        let mut h = History::from_entries(vec!["a".into(), "b".into()], 1);
+        assert_eq!(h.go_within(-1), None);
+        h.cancel();
+        assert_eq!(h.current(), Some("b"));
     }
 }

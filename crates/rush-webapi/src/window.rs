@@ -11,7 +11,7 @@ use rush_js::{Runtime, Value};
 
 use crate::dom::{arg, js_str, num_arg, rt_bool, str_arg, to_str, R};
 use crate::encoding::Encoding;
-use crate::state::{with, NavRequest, Purpose, State, Timer, WindowOp};
+use crate::state::{with, HistoryOp, NavRequest, Purpose, State, Timer, WindowOp};
 use crate::url::{self, Url};
 use crate::wrap::{node_of, wrap_opt};
 
@@ -490,18 +490,27 @@ fn reload(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-/// `N.setUrl(url)` (history.pushState/replaceState e mudança de hash):
+/// `N.setUrl(url, push)` (history.pushState/replaceState e mudança de hash):
 /// troca a URL do documento sem navegar. Exige a mesma origem.
 fn set_url(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let target = str_arg(rt, args, 0)?;
+    let push = rt_bool(rt, arg(args, 1));
     let r = with(|s| {
         let u = Url::parse_with(&target, Some(&s.url))?;
         if u.origin() != s.url.origin() {
             return Some(Err(u.href()));
         }
         s.url = u;
-        s.url_changed = true;
-        Some(Ok(s.url.href()))
+        let href = s.url.href();
+        s.history_ops.push(if push {
+            if let Some((_, after)) = s.history_around.as_mut() {
+                *after = 0;
+            }
+            HistoryOp::Push(href.clone())
+        } else {
+            HistoryOp::Replace(href.clone())
+        });
+        Some(Ok(href))
     });
     match r {
         Some(Ok(h)) => Ok(js_str(rt, &h)),
@@ -512,6 +521,51 @@ fn set_url(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         )),
         None => Err(crate::dom::dom_err(rt, "SyntaxError", "Invalid URL")),
     }
+}
+
+/// `N.historyGo(delta)`: pede ao navegador; `false` se não há um.
+fn history_go(_: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let delta = arg(args, 0).as_number().unwrap_or(0.0) as i32;
+    Ok(Value::Bool(with(|s| {
+        let hosted = s.history_around.is_some();
+        if hosted {
+            s.history_ops.push(HistoryOp::Go(delta));
+        }
+        hosted
+    })))
+}
+
+/// `N.historyOthers()`: entradas da aba que não são deste documento.
+fn history_others(_: &mut Runtime, _: Value, _: &[Value]) -> R {
+    let (a, b) = with(|s| s.history_around.unwrap_or_default());
+    Ok(Value::Number(a as f64 + b as f64))
+}
+
+/// `N.historyScroll(y)`: rolagem de uma entrada deste documento.
+fn history_scroll(_: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let y = arg(args, 0).as_number().unwrap_or(0.0) as f32;
+    with(|s| s.history_ops.push(HistoryOp::Scroll(y)));
+    Ok(Value::Undefined)
+}
+
+/// `N.scrollManual(sim)`: `history.scrollRestoration`.
+fn scroll_manual(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let on = rt_bool(rt, arg(args, 0));
+    with(|s| s.scroll_manual = on);
+    Ok(Value::Undefined)
+}
+
+/// `N.toFragment()`: rola até o elemento do `#fragmento` do endereço, que
+/// passa a ser o `:target` (com `true`, só isso).
+fn to_fragment(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let mark_only = rt_bool(rt, arg(args, 0));
+    with(|s| {
+        crate::geom::mark_target(s);
+        if !mark_only {
+            crate::geom::to_fragment(s);
+        }
+    });
+    Ok(Value::Undefined)
 }
 
 // ----------------------------------------------------------------- storage
@@ -1305,7 +1359,12 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("constant", constant, 2),
         ("windowOp", window_op, 3),
         ("reload", reload, 0),
-        ("setUrl", set_url, 1),
+        ("setUrl", set_url, 2),
+        ("historyGo", history_go, 1),
+        ("historyOthers", history_others, 0),
+        ("historyScroll", history_scroll, 1),
+        ("scrollManual", scroll_manual, 1),
+        ("toFragment", to_fragment, 0),
         ("storageGet", storage_get, 2),
         ("storageSet", storage_set, 3),
         ("storageRemove", storage_remove, 2),

@@ -66,6 +66,8 @@ Situação em 22 de dezembro de 2026.
 - Troca de página rápida: a conexão abre ao apertar o mouse, o CSS é pedido
   assim que o HTML começa a chegar, os estilos são calculados em vários núcleos e
   uma linha no topo da página mostra que o clique valeu.
+- Voltar e avançar com a página no ponto em que estava, inclusive em sites que
+  trocam de tela sem recarregar, e links para seções (`#sumário`, `:target`).
 - WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker, MSE e WebCrypto
   (AES, RSA, curvas elípticas, HMAC, HKDF e PBKDF2, tudo pela CNG do Windows).
 - Imagens animadas (GIF, WebP e APNG), que param fora da tela, e o ícone de

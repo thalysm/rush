@@ -336,8 +336,8 @@ pub struct Pumped {
     /// `window.open` e o que a página fez com as janelas dela, em ordem.
     pub windows: Vec<NavRequest>,
     pub reload: bool,
-    /// URL nova sem navegação (`history.pushState`).
-    pub url: Option<String>,
+    /// O que o JS fez com o histórico (`history.pushState`...), em ordem.
+    pub history: Vec<rush_webapi::HistoryOp>,
     /// Rolagem pedida (`scrollTo`), px CSS do documento.
     pub scroll_y: Option<f32>,
     /// Caixas com rolagem própria que o JS rolou.
@@ -573,7 +573,7 @@ impl PageJs {
         out.picker = web.take_picker();
         out.media_commands = web.take_media_commands();
         out.embedder = web.take_embedder_messages();
-        out.url = web.take_url_change();
+        out.history = web.take_history();
         if let Some((_, y)) = web.take_scroll_request() {
             self.scroll_y = y;
             out.scroll_y = Some(y);
@@ -890,6 +890,15 @@ impl PageJs {
         self.web
             .set_boxes(page, live.tree.height, boxes, &live.tree.scrolls);
         self.web.set_texts(page, &live.tree);
+    }
+
+    /// Onde está o `#fragmento` do endereço; `None` se ainda não existe.
+    pub fn fragment_y(&mut self, page: &mut Page) -> Option<f32> {
+        if !self.web.to_fragment(page) {
+            return None;
+        }
+        let y = self.web.take_scroll_request().map(|(_, y)| y);
+        Some(y.unwrap_or(self.scroll_y))
     }
 
     /// O motor refez o layout do zero: as caixas voltam para onde estavam.

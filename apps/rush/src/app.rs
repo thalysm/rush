@@ -850,6 +850,10 @@ impl App {
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
         };
+        // Menos no `location.replace`, em que a entrada já é da outra.
+        if push || tab.history.leaving() || tab.history.shown_url() == url {
+            tab.history.save_scroll(tab.scroll_y);
+        }
         if push {
             tab.history.push(&url);
         }
@@ -955,9 +959,7 @@ impl App {
                             if let Some(c) = tab.content.as_mut() {
                                 c.next = None;
                             }
-                            if tab.history.can_back() {
-                                tab.history.back();
-                            }
+                            tab.history.cancel();
                         }
                     }
                     // O download já segue no gerenciador, pela mesma conexão.
@@ -990,6 +992,16 @@ impl App {
         if let Ok(r) = &result {
             tab.history.replace(&r.url);
         }
+        if tab.history.leaving() {
+            // Pode ter rolado enquanto a outra não chegava.
+            tab.history.save_scroll(tab.scroll_y);
+        }
+        let (before, after) = tab.history.around();
+        let entry = ToRenderer::Entry {
+            before: before as u32,
+            after: after as u32,
+            scroll: tab.history.entry().scroll,
+        };
         let swap = tab
             .content
             .as_ref()
@@ -1049,6 +1061,7 @@ impl App {
             .and_then(|t| t.content.as_mut())
             .and_then(|c| c.host.as_mut())
         {
+            h.send(&entry);
             h.commit(seq, &url, result);
         }
         self.devtools_document(id, &doc_url, doc, doc_err.as_deref(), 0.0);
@@ -1200,42 +1213,54 @@ impl App {
     }
 
     fn back(&mut self) {
-        if self.tabs.is_empty() {
-            return;
-        }
-        let tab = self.tabs.active_mut();
-        let cur = tab.url().to_string();
-        if let Some(u) = tab.history.back().map(str::to_owned) {
-            if rush_engine::same_origin(&u, &cur) {
-                if let Some(h) = tab.content.as_ref().and_then(|c| c.host.as_ref()) {
-                    h.send(&ToRenderer::HistoryGo(-1));
-                    self.sync_url_text();
-                    self.redraw();
-                    return;
-                }
-            }
-            let id = tab.id;
-            self.navigate_tab(id, u, false);
+        if !self.tabs.is_empty() {
+            self.traverse(self.tabs.active().id, -1);
         }
     }
 
     fn forward(&mut self) {
-        if self.tabs.is_empty() {
-            return;
+        if !self.tabs.is_empty() {
+            self.traverse(self.tabs.active().id, 1);
         }
-        let tab = self.tabs.active_mut();
-        let cur = tab.url().to_string();
-        if let Some(u) = tab.history.forward().map(str::to_owned) {
-            if rush_engine::same_origin(&u, &cur) {
-                if let Some(h) = tab.content.as_ref().and_then(|c| c.host.as_ref()) {
-                    h.send(&ToRenderer::HistoryGo(1));
-                    self.sync_url_text();
-                    self.redraw();
-                    return;
+    }
+
+    /// Anda no histórico da aba: dentro do documento aberto, se a entrada é
+    /// dele, ou carregando a página dela.
+    fn traverse(&mut self, id: TabId, delta: i32) {
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return;
+        };
+        let y = tab.scroll_y;
+        let alive = tab
+            .content
+            .as_ref()
+            .is_some_and(|c| c.crashed.is_none() && c.host.as_ref().is_some_and(|h| h.alive()));
+        if alive {
+            tab.history.save_scroll(y);
+            if let Some(steps) = tab.history.go_within(delta) {
+                let msg = ToRenderer::HistoryGo {
+                    delta: steps,
+                    url: tab.url().to_string(),
+                    scroll: tab.history.entry().scroll,
+                };
+                let loading = tab.loading;
+                if let Some(h) = self.host_of_tab(id).filter(|_| steps != 0) {
+                    h.send(&msg);
                 }
+                if loading {
+                    self.stop_tab(id);
+                }
+                self.cfg.mark_session();
+                if self.is_active(id) {
+                    self.sync_url_text();
+                }
+                self.redraw();
+                return;
             }
-            let id = tab.id;
-            self.navigate_tab(id, u, false);
+        }
+        if tab.history.go(delta) {
+            let url = tab.url().to_string();
+            self.navigate_tab(id, url, false);
         }
     }
 
@@ -1268,6 +1293,17 @@ impl App {
         if !tab.loading {
             return;
         }
+        // A página que ficou volta a ser a do endereço.
+        tab.history.cancel();
+        let id = tab.id;
+        self.stop_tab(id);
+        self.sync_url_text();
+    }
+
+    fn stop_tab(&mut self, id: TabId) {
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return;
+        };
         tab.nav_seq += 1;
         tab.loading = false;
         if let Some(c) = tab.content.as_mut() {
@@ -1280,6 +1316,30 @@ impl App {
     }
 
     // ------------------------------------------------- mensagens das páginas
+
+    /// A página trocou o próprio endereço sem navegar; `push`: numa entrada
+    /// nova do histórico.
+    fn on_page_url(&mut self, id: TabId, u: String, push: bool) {
+        self.frames_root_url(id, &u);
+        if let Some(h) = self.host_of_tab(id) {
+            crate::platform::set_url(h.id, &u);
+        }
+        if let Some(tab) = self.tabs.get_mut(id) {
+            if rush_engine::same_origin(&u, tab.history.shown_url()) {
+                if push {
+                    tab.history.save_scroll(tab.scroll_y);
+                    tab.history.push_state(&u);
+                } else {
+                    tab.history.replace_shown(&u);
+                }
+            }
+        }
+        self.cfg.mark_session();
+        if self.is_active(id) {
+            self.sync_url_text();
+            self.redraw();
+        }
+    }
 
     fn on_host(&mut self, hid: u64, ev: HostEvent) {
         // Processo de um painel das ferramentas de desenvolvedor.
@@ -1469,6 +1529,7 @@ impl App {
                         return;
                     }
                     tab.loading = false;
+                    tab.history.commit(nav);
                     tab.scroll_y = 0.0;
                     tab.title = tab_title(&title, tab.url());
                     tab.title.clone()
@@ -1480,6 +1541,8 @@ impl App {
                 self.on_committed_extra(id, &url);
                 self.cfg.mark_session();
                 if active {
+                    // Era de um link da página que saiu.
+                    self.hover_link = None;
                     self.update_title();
                     self.sync_url_text();
                     if self.find_open && !self.find_query.is_empty() {
@@ -1502,8 +1565,8 @@ impl App {
             }
             ToBrowser::Title(t) => {
                 let info = if let Some(tab) = self.tabs.get_mut(id) {
-                    tab.title = tab_title(&t, tab.url());
-                    Some((tab.url().to_string(), tab.title.clone()))
+                    tab.title = tab_title(&t, tab.history.shown_url());
+                    Some((tab.history.shown_url().to_string(), tab.title.clone()))
                 } else {
                     None
                 };
@@ -1514,38 +1577,9 @@ impl App {
                 self.redraw();
             }
             ToBrowser::Frames(m) => self.on_frames(id, active, m),
-            ToBrowser::Url(u) => {
-                self.frames_root_url(id, &u);
-                if let Some(h) = self.host_of_tab(id) {
-                    crate::platform::set_url(h.id, &u);
-                }
-                if let Some(tab) = self.tabs.get_mut(id) {
-                    if rush_engine::same_origin(&u, tab.url()) {
-                        tab.history.replace(&u);
-                    }
-                }
-                self.cfg.mark_session();
-                if active {
-                    self.sync_url_text();
-                    self.redraw();
-                }
-            }
-            ToBrowser::HistoryPush(u) => {
-                self.frames_root_url(id, &u);
-                if let Some(h) = self.host_of_tab(id) {
-                    crate::platform::set_url(h.id, &u);
-                }
-                if let Some(tab) = self.tabs.get_mut(id) {
-                    if rush_engine::same_origin(&u, tab.url()) {
-                        tab.history.push(&u);
-                    }
-                }
-                self.cfg.mark_session();
-                if active {
-                    self.sync_url_text();
-                    self.redraw();
-                }
-            }
+            ToBrowser::Url(u) => self.on_page_url(id, u, false),
+            ToBrowser::HistoryPush(u) => self.on_page_url(id, u, true),
+            ToBrowser::HistoryGo(delta) => self.traverse(id, delta),
             ToBrowser::Cursor(c) => {
                 if active {
                     self.page_cursor = c;
@@ -2877,9 +2911,9 @@ impl App {
             p.c.set_clip(clip);
         }
 
-        // Com a barra recolhida, o endereço (e a barra de progresso dele)
-        // não aparece: o andamento vai no topo da página.
-        if full && self.compact && tab.is_some_and(|t| t.loading) {
+        // O andamento, no topo da página: é para lá que a pessoa olha depois
+        // de clicar num link, com a barra lateral aberta ou recolhida.
+        if tab.is_some_and(|t| t.loading) {
             p.c.set_clip(phys.intersect(&clip));
             let phase = (icons::clock(Instant::now()) * 0.85).fract();
             ui::draw_page_progress(p, card, phase, self.cfg.theme.accent);

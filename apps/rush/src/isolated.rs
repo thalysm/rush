@@ -217,6 +217,14 @@ impl Session {
                 ToBrowser::Url(u) | ToBrowser::HistoryPush(u) => {
                     self.tree.root_url(&self.host, u);
                 }
+                // Sem abas, o histórico é só o do documento.
+                ToBrowser::HistoryGo(delta) => {
+                    self.host.send(&ToRenderer::HistoryGo {
+                        delta: *delta,
+                        url: String::new(),
+                        scroll: 0.0,
+                    });
+                }
                 ToBrowser::Frames(m) => {
                     let m = m.clone();
                     self.with_frames(|f, env, root| f.on_root(env, root, m));

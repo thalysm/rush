@@ -273,6 +273,8 @@ pub struct Document {
     /// Caixas marcadas e opções escolhidas depois de carregar, quando já não
     /// seguem o atributo (ver [`Document::is_on`]).
     picked: NodeMap<bool>,
+    /// Elemento do `#fragmento` do endereço (`:target`).
+    target: Option<NodeId>,
     /// Diário das últimas mudanças (ver [`Document::changes_since`]).
     journal: Vec<Change>,
     /// Entradas do diário já descartadas (posição da primeira guardada).
@@ -458,6 +460,7 @@ impl Document {
             template_owners: Default::default(),
             specials: Default::default(),
             picked: Default::default(),
+            target: None,
             journal: Vec::new(),
             journal_base: 0,
             journal_read: Mark::default(),
@@ -489,6 +492,7 @@ impl Document {
             template_owners: self.template_owners.clone(),
             specials: self.specials.clone(),
             picked: self.picked.clone(),
+            target: self.target,
             journal: Vec::new(),
             journal_base: self.journal_base + self.journal.len() as u64,
             journal_read: self.journal_read.clone(),
@@ -584,6 +588,43 @@ impl Document {
                 })),
             });
         }
+    }
+
+    /// Elemento que `:target` casa.
+    pub fn target(&self) -> Option<NodeId> {
+        self.target
+    }
+
+    pub fn set_target(&mut self, id: Option<NodeId>) {
+        let old = std::mem::replace(&mut self.target, id);
+        if old == id {
+            return;
+        }
+        self.epoch += 1;
+        for node in [old, id].into_iter().flatten() {
+            self.log(Change::Attr {
+                node,
+                style: false,
+                detail: Some(Box::new(AttrChange {
+                    name: ":target".into(),
+                    tokens: Vec::new(),
+                })),
+            });
+        }
+    }
+
+    /// O elemento que o fragmento `name` (já decodificado) indica: o de `id`
+    /// igual ou, sem ele, um `<a name>`.
+    pub fn find_target(&self, name: &str) -> Option<NodeId> {
+        let find = |by: &dyn Fn(&ElementData) -> bool| {
+            self.descendants(NodeId::ROOT)
+                .find(|&n| self.element(n).is_some_and(by))
+        };
+        if name.is_empty() {
+            return None;
+        }
+        find(&|e| e.id() == Some(name))
+            .or_else(|| find(&|e| &*e.tag == "a" && e.attr("name") == Some(name)))
     }
 
     /// Identidade deste documento: posições do diário de outro não valem.
@@ -851,6 +892,9 @@ impl Document {
         while let Some(n) = stack.pop() {
             stack.extend(self.children(n));
             self.picked.remove(&n);
+            if self.target == Some(n) {
+                self.target = None;
+            }
             if let Some(sr) = self.shadows.remove(&n) {
                 self.hosts.remove(&sr);
                 self.shadow_init.remove(&n);

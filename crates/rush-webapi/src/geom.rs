@@ -1203,41 +1203,102 @@ fn scroll_into_view(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     } else if matches!(a0, Value::Bool(false)) {
         block = "end".into();
     }
-    with(|s| {
-        let Some(mut b) = rect_in_sync(s, id) else {
-            return;
-        };
-        let [dx, dy] = unlaid_scroll(s, id);
-        b.x -= dx;
-        b.y -= dy;
-        // De dentro para fora: cada caixa rolável e, no fim, a janela.
-        let mut cur = s.doc.parent(id);
-        while let Some(n) = cur {
-            cur = s.doc.parent(n);
-            if is_root_scroller(s, n) || !s.box_scrolls.contains_key(&n) {
-                continue;
-            }
-            let (Some(view), Some(sc)) = (rect_in(s, n), s.box_scrolls.get(&n).copied()) else {
-                continue;
-            };
-            let from = scroll_pos(s, n);
-            let [vx, vy] = unlaid_scroll(s, n);
-            let dx = align(&inline, b.x, b.w, (view.x - vx, sc.size[0]));
-            let dy = align(&block, b.y, b.h, (view.y - vy, sc.size[1]));
-            scroll_node(s, n, [from[0] + dx, from[1] + dy]);
-            let to = scroll_pos(s, n);
-            b.x -= to[0] - from[0];
-            b.y -= to[1] - from[1];
-        }
-        if !b.fixed {
-            let (x, y) = s.scroll;
-            let dy = align(&block, b.y, b.h, (y, s.viewport.1));
-            if dy != 0.0 {
-                request_scroll(s, x, y + dy);
-            }
-        }
-    });
+    with(|s| bring_into_view(s, id, &block, &inline));
     Ok(Value::Undefined)
+}
+
+/// Uma medida em px já calculada (`auto` e o que não for px valem 0).
+fn px_of(s: &mut State, id: NodeId, name: &str) -> f32 {
+    let v = crate::computed::value(s, id, name);
+    v.strip_suffix("px")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// Rola as caixas em volta de `id` e, por fim, a janela.
+fn bring_into_view(s: &mut State, id: NodeId, block: &str, inline: &str) {
+    let Some(mut b) = rect_in_sync(s, id) else {
+        return;
+    };
+    let [dx, dy] = unlaid_scroll(s, id);
+    b.x -= dx;
+    b.y -= dy;
+    // `scroll-margin`: a folga que o elemento pede em volta.
+    let [t, r, d, l] = ["top", "right", "bottom", "left"]
+        .map(|side| px_of(s, id, &format!("scroll-margin-{side}")));
+    b.x -= l;
+    b.y -= t;
+    b.w += l + r;
+    b.h += t + d;
+    // De dentro para fora: cada caixa rolável e, no fim, a janela.
+    let mut cur = s.doc.parent(id);
+    while let Some(n) = cur {
+        cur = s.doc.parent(n);
+        if is_root_scroller(s, n) || !s.box_scrolls.contains_key(&n) {
+            continue;
+        }
+        let (Some(view), Some(sc)) = (rect_in(s, n), s.box_scrolls.get(&n).copied()) else {
+            continue;
+        };
+        let from = scroll_pos(s, n);
+        let [vx, vy] = unlaid_scroll(s, n);
+        let top = px_of(s, n, "scroll-padding-top");
+        let bottom = px_of(s, n, "scroll-padding-bottom");
+        let dx = align(inline, b.x, b.w, (view.x - vx, sc.size[0]));
+        let dy = align(
+            block,
+            b.y,
+            b.h,
+            (view.y - vy + top, sc.size[1] - top - bottom),
+        );
+        scroll_node(s, n, [from[0] + dx, from[1] + dy]);
+        let to = scroll_pos(s, n);
+        b.x -= to[0] - from[0];
+        b.y -= to[1] - from[1];
+    }
+    if !b.fixed {
+        let (x, y) = s.scroll;
+        let (top, bottom) = match s.doc.document_element() {
+            Some(root) => (
+                px_of(s, root, "scroll-padding-top"),
+                px_of(s, root, "scroll-padding-bottom"),
+            ),
+            None => (0.0, 0.0),
+        };
+        let view = (y + top, s.viewport.1 - top - bottom);
+        let dy = align(block, b.y, b.h, view);
+        if dy != 0.0 {
+            request_scroll(s, x, y + dy);
+        }
+    }
+}
+
+/// O elemento do `#fragmento` do endereço vira o `:target`.
+pub(crate) fn mark_target(s: &mut State) -> Option<NodeId> {
+    let found = s.url.fragment.as_deref().and_then(|raw| {
+        let name = crate::url::percent_decode(raw);
+        s.doc.find_target(raw).or_else(|| s.doc.find_target(&name))
+    });
+    s.doc.set_target(found);
+    found
+}
+
+/// Vai ao `#fragmento` do endereço e faz dele o `:target`. `false` se o
+/// documento não tem (ainda) esse elemento. `#` e `#top` são o começo.
+pub(crate) fn to_fragment(s: &mut State) -> bool {
+    let found = mark_target(s);
+    let Some(name) = s.url.fragment.as_deref() else {
+        return false;
+    };
+    match found {
+        Some(id) => bring_into_view(s, id, "start", "nearest"),
+        None if name.is_empty() || name.eq_ignore_ascii_case("top") => {
+            let x = s.scroll.0;
+            request_scroll(s, x, 0.0);
+        }
+        None => return false,
+    }
+    true
 }
 
 /// Largura da borda do lado `i` (0 = cima, 3 = esquerda).

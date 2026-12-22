@@ -451,6 +451,19 @@ pub(crate) struct ObserverReg {
     pub opts: ObserveOpts,
 }
 
+/// O que o JS fez com o histórico, para o navegador acompanhar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistoryOp {
+    /// Entrada nova deste documento (`pushState`, `#âncora`).
+    Push(String),
+    /// Só o endereço da entrada atual mudou.
+    Replace(String),
+    /// `history.go`: quem conhece as outras entradas é o navegador.
+    Go(i32),
+    /// Voltou a uma entrada deste documento: a rolagem dela.
+    Scroll(f32),
+}
+
 /// Navegação pedida pelo JS (`location.href = ...`), para o embutidor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavRequest {
@@ -605,7 +618,12 @@ pub(crate) struct State {
     pub nav_requests: Vec<NavRequest>,
     pub mutations: Vec<DomMutation>,
     /// URL mudou por `history.pushState` (o embutidor atualiza a barra).
-    pub url_changed: bool,
+    pub history_ops: Vec<HistoryOp>,
+    /// Entradas da aba antes e depois das deste documento. `None`: não há
+    /// aba (quadros, testes), e o `history` anda só no documento.
+    pub history_around: Option<(u32, u32)>,
+    /// `history.scrollRestoration` é `manual`.
+    pub scroll_manual: bool,
 
     pub viewport: (f32, f32),
     pub scroll: (f32, f32),
@@ -877,7 +895,9 @@ impl State {
             cookies: Vec::new(),
             nav_requests: Vec::new(),
             mutations: Vec::new(),
-            url_changed: false,
+            history_ops: Vec::new(),
+            history_around: None,
+            scroll_manual: false,
             viewport: (1280.0, 800.0),
             scroll: (0.0, 0.0),
             scroll_request: None,

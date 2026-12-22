@@ -479,8 +479,8 @@ impl App {
         // Botões das páginas de erro.
         if url == internal_pages::BACK {
             let can_back = self.tabs.iter().any(|t| t.id == id && t.history.can_back());
-            if can_back && self.is_active(id) {
-                self.back();
+            if can_back {
+                self.traverse(id, -1);
             } else {
                 self.navigate_tab(id, HOME.into(), true);
             }
@@ -508,15 +508,11 @@ impl App {
         // marca `window.open` sem ativação (`Popup`) e o navegador confere a
         // ativação que ele mesmo viu (`popup_allowed`). Bloqueados vão para o
         // aviso "Pop-up bloqueado", que deixa abrir ou liberar o site.
-        if disposition != Disposition::Current
-            && disposition != Disposition::Background
-            && self.popup_is_ad(id, &src, &url)
-        {
+        let here = matches!(disposition, Disposition::Current | Disposition::Replace);
+        if !here && disposition != Disposition::Background && self.popup_is_ad(id, &src, &url) {
             return;
         }
-        if disposition != Disposition::Current
-            && !self.popup_passes(id, &src, &url, disposition != Disposition::Popup)
-        {
+        if !here && !self.popup_passes(id, &src, &url, disposition != Disposition::Popup) {
             return;
         }
         match disposition {
@@ -524,11 +520,21 @@ impl App {
             Disposition::Foreground => self.new_tab(&url, false),
             Disposition::NewWindow => self.shared.ask(windows::Request::NewWindow(vec![url])),
             Disposition::NewTab | Disposition::Popup => self.open_child_tab(id, &url),
+            Disposition::Replace => self.navigate_replacing(id, url, None),
             Disposition::Current => {
                 if self.tabs.get_mut(id).is_some() {
                     self.navigate_tab(id, url, true);
                 }
             }
+        }
+    }
+
+    /// Navega no lugar da entrada atual do histórico.
+    pub(super) fn navigate_replacing(&mut self, id: TabId, url: String, post: Option<Form>) {
+        let url = self.clean_url(id, url);
+        if let Some(t) = self.tabs.get_mut(id) {
+            t.history.replace_page(&url);
+            self.navigate_with(id, url, false, post);
         }
     }
 

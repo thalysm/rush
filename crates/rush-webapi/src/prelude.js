@@ -728,24 +728,36 @@
   function Location() { illegal(); }
   URL_PARTS.forEach(function (name, i) {
     getter(location, name, function () { return parts()[i]; }, name === 'origin' ? undefined : function (v) {
-      if (name === 'href') { N.navigate(String(v), false); return; }
+      if (name === 'href') { navTo(String(v), false); return; }
       var cur = parts();
       var p = N.urlSet(cur[0], name, String(v));
       if (!p) return;
-      if (name === 'hash') { setHash(cur[0], p[0]); return; }
+      if (name === 'hash') { if (cur[0] !== p[0]) setHash(cur[0], p[0]); return; }
       N.navigate(p[0], false);
     });
   });
-  function setHash(oldUrl, newUrl) {
-    if (oldUrl === newUrl) return;
-    N.setUrl(newUrl);
-    hist.push(newUrl, null);
-    setTimeout(function () {
+  // Navegação para outro ponto deste documento. Para o mesmo endereço, só
+  // rola de novo.
+  function setHash(oldUrl, newUrl, replace) {
+    var moved = oldUrl !== newUrl;
+    if (moved) {
+      if (!replace) hist.push(newUrl, null);
+      else hist.entries[hist.index] = { url: newUrl, state: null };
+      N.setUrl(newUrl, !replace);
+    }
+    N.toFragment();
+    if (moved) setTimeout(function () { fireTraverse(null, oldUrl, newUrl); }, 0);
+  }
+  function fireTraverse(state, oldUrl, newUrl) {
+    var e;
+    trustedFlag = true;
+    try { e = new G.PopStateEvent('popstate', { state: state }); } finally { trustedFlag = false; }
+    dispatch(G, e);
+    if (oldUrl !== newUrl && oldUrl.split('#')[0] === newUrl.split('#')[0]) {
       trustedFlag = true;
-      var e;
       try { e = new G.HashChangeEvent('hashchange', { oldURL: oldUrl, newURL: newUrl }); } finally { trustedFlag = false; }
       dispatch(G, e);
-    }, 0);
+    }
   }
   methods(location, {
     assign: function (u) { navTo(String(u), false); },
@@ -757,18 +769,25 @@
   function navTo(u, replace) {
     var cur = parts();
     var p = N.urlParse(u, cur[0]);
-    if (p && p[9] && p[0].split('#')[0] === cur[0].split('#')[0]) { setHash(cur[0], p[0]); return; }
+    if (p && /^javascript:/.test(p[0])) {
+      // Roda como um script da página; o valor não vira documento.
+      var code = p[0].slice(11);
+      try { code = decodeURIComponent(code.replace(/%(?![0-9a-f]{2})/gi, '%25')); } catch (e) { /* fica como está */ }
+      setTimeout(function () { (0, G.eval)(code); }, 0);
+      return;
+    }
+    if (p && p[9] && p[0].split('#')[0] === cur[0].split('#')[0]) { setHash(cur[0], p[0], replace); return; }
     N.navigate(u, replace);
   }
   location.ancestorOrigins = [];
   Object.defineProperty(G, 'location', {
     get: function () { return location; },
-    set: function (v) { N.navigate(String(v), false); },
+    set: function (v) { navTo(String(v), false); },
     configurable: false, enumerable: true
   });
   Object.defineProperty(D, 'location', {
     get: function () { return location; },
-    set: function (v) { N.navigate(String(v), false); },
+    set: function (v) { navTo(String(v), false); },
     configurable: true, enumerable: true
   });
   Object.setPrototypeOf(location, Location.prototype);
@@ -777,7 +796,10 @@
   var hist = {
     entries: [{ url: N.locHref(), state: null }],
     index: 0,
+    // Guarda a rolagem da entrada de onde se sai.
+    leave: function () { this.entries[this.index].y = N.viewport()[3]; },
     push: function (url, state) {
+      this.leave();
       this.entries.length = this.index + 1;
       this.entries.push({ url: url, state: state });
       this.index++;
@@ -785,50 +807,45 @@
   };
   var scrollRestoration = 'auto';
   var history = {
-    get length() { return hist.entries.length; },
+    get length() { return N.historyOthers() + hist.entries.length; },
     get state() { return hist.entries[hist.index].state; },
     get scrollRestoration() { return scrollRestoration; },
-    set scrollRestoration(v) { v = String(v); if (v === 'auto' || v === 'manual') scrollRestoration = v; },
+    set scrollRestoration(v) { v = String(v); if (v === 'auto' || v === 'manual') { scrollRestoration = v; N.scrollManual(v === 'manual'); } },
     pushState: function (state, title, url) {
       var s = clone(state, hasMap ? new Map() : null);
-      var u = url == null ? N.locHref() : N.setUrl(String(url));
+      var u = N.setUrl(url == null ? N.locHref() : String(url), true);
       hist.push(u, s);
     },
     replaceState: function (state, title, url) {
       var s = clone(state, hasMap ? new Map() : null);
-      var u = url == null ? N.locHref() : N.setUrl(String(url));
+      var u = N.setUrl(url == null ? N.locHref() : String(url), false);
       hist.entries[hist.index] = { url: u, state: s };
     },
     go: function (n) {
       n = Number(n) || 0;
       if (n === 0) { N.reload(); return; }
-      var to = hist.index + n;
-      if (to < 0 || to >= hist.entries.length) { N.log('[js] history.go(' + n + ') sai da página'); return; }
-      setTimeout(function () {
-        var old = N.locHref();
-        hist.index = to;
-        var en = hist.entries[to];
-        N.setUrl(en.url);
-        trustedFlag = true;
-        var e;
-        try { e = new G.PopStateEvent('popstate', { state: en.state }); } finally { trustedFlag = false; }
-        dispatch(G, e);
-        if (old.split('#')[0] === en.url.split('#')[0] && old !== en.url) {
-          trustedFlag = true;
-          try { e = new G.HashChangeEvent('hashchange', { oldURL: old, newURL: en.url }); } finally { trustedFlag = false; }
-          dispatch(G, e);
-        }
-      }, 0);
+      // As entradas dos outros documentos são da aba: o navegador decide, e
+      // volta por `__rushHistoryGo` se o destino é deste.
+      if (!N.historyGo(n)) traverse(n);
     },
     back: function () { this.go(-1); },
     forward: function () { this.go(1); }
   };
-  def(G, '__rushHistoryGo', function (delta) {
-    var to = hist.index + Number(delta);
-    if (to < 0 || to >= hist.entries.length) return false;
-    history.go(delta);
-    return true;
-  });
+  // Anda dentro deste documento.
+  function traverse(n) {
+    setTimeout(function () {
+      var to = hist.index + Number(n), en = hist.entries[to];
+      if (!en) return;
+      var old = N.locHref();
+      hist.leave();
+      hist.index = to;
+      N.setUrl(en.url, false);
+      N.toFragment(true);
+      fireTraverse(en.state, old, en.url);
+      if (scrollRestoration === 'auto') N.historyScroll(en.y || 0);
+    }, 0);
+  }
+  def(G, '__rushHistoryGo', traverse);
   G.history = history;
 
   // ---------------------------------------------------------- navigator
@@ -3260,6 +3277,7 @@
     attrNode: attrNode,
     // Formulário com `target=_blank`.
     openTab: function (url) { G.open(url, '_blank', 'noopener'); },
+    goFragment: function (url) { navTo(url, false); },
     frameTree: readTree,
     frameMessage: frameMessage,
     framePort: framePort,
