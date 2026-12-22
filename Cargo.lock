@@ -1816,6 +1816,7 @@ dependencies = [
  "rush-dom",
  "rush-gfx",
  "rush-html",
+ "rush-unicode",
 ]
 
 [[package]]

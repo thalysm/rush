@@ -34,8 +34,8 @@ p, dl, multicol, figure, ul, ol, menu, dir, blockquote, pre, listing, xmp, plain
 fieldset, form { margin-top: 1em; margin-bottom: 1em; }
 form { margin-top: 0; }
 blockquote, figure { margin-left: 40px; margin-right: 40px; }
-dd { margin-left: 40px; }
-ul, ol, menu, dir { padding-left: 40px; }
+dd { margin-inline-start: 40px; }
+ul, ol, menu, dir { padding-inline-start: 40px; }
 ul { list-style-type: disc; }
 ol { list-style-type: decimal; }
 ul ul, ol ul { list-style-type: circle; margin-top: 0; margin-bottom: 0; }
@@ -81,7 +81,7 @@ hr { border: 1px solid #c4c4c4; margin: 0.5em auto; color: gray; }
 input, button, select, textarea {
   font-size: 13.333px; font-family: Arial, sans-serif; letter-spacing: normal;
   color: black; background-color: #ffffff; font-weight: normal; font-style: normal;
-  line-height: normal; text-transform: none; text-indent: 0; text-align: left; text-shadow: none;
+  line-height: normal; text-transform: none; text-indent: 0; text-align: start; text-shadow: none;
 }
 input { border: 1px solid #767676; border-radius: 2px; padding: 2px 3px; }
 textarea { border: 1px solid #767676; border-radius: 2px; padding: 3px; font-family: monospace; }

@@ -12,6 +12,7 @@ publish.workspace = true
 rush-gfx.workspace = true
 rush-dom.workspace = true
 rush-css.workspace = true
+rush-unicode.workspace = true
 
 [dev-dependencies]
 rush-html.workspace = true

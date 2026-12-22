@@ -1979,3 +1979,84 @@ fn table_cells_share_the_row_height_and_align_vertically() {
     let at: Vec<f32> = got.iter().map(|g| g.1 - base).collect();
     assert_eq!(at, [(100.0 - lh) / 2.0, 0.0, 100.0 - lh, 100.0]);
 }
+
+/// Posição do texto `what`.
+fn at(t: &LayoutTree, what: &str) -> f32 {
+    let tx = texts(t);
+    let hit = tx.iter().find(|t| t.2 == what);
+    hit.unwrap_or_else(|| panic!("sem «{what}»: {tx:?}")).0
+}
+
+#[test]
+fn right_to_left_mirrors_boxes() {
+    // 8px por caractere numa página de 400px.
+    let page = |body: &str| {
+        lay(
+            &format!("<html dir=rtl><body>{body}"),
+            "body,p{margin:0} .f{display:flex;gap:10px} td{padding:0} table{border-spacing:0}
+             .g{display:grid;grid-template-columns:100px 200px} ul{margin:0}
+             .m{margin-inline-start:40px;padding-inline-start:10px;width:200px}",
+            400.0,
+        )
+    };
+    assert_eq!(at(&page("<p>abcd"), "abcd"), 400.0 - 32.0);
+    assert_eq!(at(&page("<p style='text-align:left'>abcd"), "abcd"), 0.0);
+    assert_eq!(at(&page("<p style='text-align:end'>abcd"), "abcd"), 0.0);
+    assert_eq!(at(&page("<p dir=ltr>abcd"), "abcd"), 0.0);
+    assert_eq!(at(&page("<p dir=auto>abcd"), "abcd"), 0.0);
+
+    let t = page("<div class=f><i>aa</i><i>bb</i></div>");
+    assert_eq!((at(&t, "aa"), at(&t, "bb")), (384.0, 358.0));
+    let t = page("<div class=f style='flex-direction:row-reverse'><i>aa</i><i>bb</i></div>");
+    assert_eq!((at(&t, "aa"), at(&t, "bb")), (0.0, 26.0));
+
+    // Colunas de 100 e 200 a partir da direita; `span 2` ocupa as duas.
+    let t = page("<div class=g dir=rtl><b>a</b><b>b</b><b style='grid-column:span 2'>c</b></div>");
+    assert_eq!(
+        (at(&t, "a"), at(&t, "b"), at(&t, "c")),
+        (392.0, 292.0, 392.0)
+    );
+
+    let t = page("<table><tr><td>aa<td>b<tr><td colspan=2>c</table>");
+    assert_eq!(
+        (at(&t, "aa"), at(&t, "b"), at(&t, "c")),
+        (384.0, 376.0, 392.0)
+    );
+
+    // Largura fixa encosta à direita, com a margem e o padding lógicos.
+    assert_eq!(
+        at(&page("<div class=m>ab</div>"), "ab"),
+        400.0 - 50.0 - 16.0
+    );
+    let t = page("<ul><li>ab</ul>");
+    assert_eq!(at(&t, "ab"), 400.0 - 40.0 - 16.0);
+    assert!(at(&t, "•") > 360.0);
+
+    let t = page("<div style='position:relative'><b style='position:absolute'>abc</b></div>");
+    assert_eq!(at(&t, "abc"), 376.0);
+    let t = page("<b style='position:absolute;inset-inline-start:20px'>abc</b>");
+    assert_eq!(at(&t, "abc"), 356.0);
+}
+
+#[test]
+fn a_box_around_ltr_text_stays_whole_in_rtl() {
+    let t = lay(
+        "<html dir=rtl><body><p>אב <b>ab</b> גד</p>",
+        "body,p{margin:0} b{background:red;padding:0 4px;margin:0 2px}",
+        400.0,
+    );
+    let r = fills(&t, Color::rgb(255, 0, 0));
+    assert_eq!(r.len(), 1);
+    assert_eq!((r[0].x, r[0].w), (at(&t, "ab") - 4.0, 24.0));
+}
+
+#[test]
+fn floated_table_reserves_its_real_width() {
+    let t = lay(
+        "<body><table style='float:left;width:20px;border-spacing:0'><td style='padding:0'>\
+         <div style='width:100px;height:50px'></div></table>abc",
+        "body{margin:0}",
+        400.0,
+    );
+    assert_eq!(at(&t, "abc"), 100.0);
+}

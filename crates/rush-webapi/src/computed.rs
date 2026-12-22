@@ -389,7 +389,9 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
             }
         }
         "text-align" => match st.text_align {
-            TextAlign::Left => "start",
+            TextAlign::Start => "start",
+            TextAlign::End => "end",
+            TextAlign::Left => "left",
             TextAlign::Right => "right",
             TextAlign::Center => "center",
             TextAlign::Justify => "justify",

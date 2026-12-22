@@ -227,6 +227,10 @@ pub enum Position {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAlign {
+    /// O lado onde a escrita começa: à esquerda, ou à direita com
+    /// `direction: rtl`.
+    Start,
+    End,
     Left,
     Right,
     Center,
@@ -785,7 +789,7 @@ impl ComputedStyle {
             font_variants: FontVariants::default(),
             text_balance: false,
             line_height: LineHeight::Normal,
-            text_align: TextAlign::Left,
+            text_align: TextAlign::Start,
             valign: VAlign::Baseline,
             decoration: 0,
             white_space: WhiteSpace::Normal,

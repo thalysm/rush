@@ -121,7 +121,11 @@ impl<'a> Lay<'a> {
             .map(|(a, b)| b - a)
             .fold(0.0, f32::max);
         let col_of = |v: f32| starts.iter().rposition(|a| v >= *a - 0.01).unwrap_or(0);
-        let offset = |c: usize| (c as f32 * (cw + gap), y - starts[c]);
+        let rtl = s.inh().rtl;
+        let offset = |c: usize| {
+            let dx = c as f32 * (cw + gap);
+            (if rtl { w - cw - dx } else { dx }, y - starts[c])
+        };
 
         let items = self.items.split_off(from.items);
         for mut it in items {
@@ -173,7 +177,8 @@ impl<'a> Lay<'a> {
         if c.rule_visible && c.rule_width > 0.0 {
             let color = c.rule_color.unwrap_or(s.color);
             for i in 1..starts.len() {
-                let rx = x + i as f32 * (cw + gap) - gap / 2.0 - c.rule_width / 2.0;
+                let mid = i as f32 * (cw + gap) - gap / 2.0;
+                let rx = x + if rtl { w - mid } else { mid } - c.rule_width / 2.0;
                 self.push(DisplayItem::Rect {
                     rect: Rect::new(rx, y, c.rule_width, height),
                     color,

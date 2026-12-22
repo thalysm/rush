@@ -158,6 +158,15 @@ fn read_cmap(path: &std::path::Path) -> Option<CharMap> {
     CharMap::from_table(&cmap)
 }
 
+/// Marca que se apoia na letra anterior (acentos, vogais árabes e hebraicas).
+fn combining(c: char) -> bool {
+    c >= '\u{300}'
+        && matches!(
+            rush_unicode::general_category(c),
+            rush_unicode::GeneralCategory::Mn | rush_unicode::GeneralCategory::Mc
+        )
+}
+
 /// Caracteres que o Chrome desenha com a fonte de emoji (apresentação emoji
 /// por padrão), e não com a de símbolos.
 fn emoji_presentation(c: u32) -> bool {
@@ -252,6 +261,8 @@ struct Source {
 /// Uma face candidata na cadeia de uma `FontSpec`.
 #[derive(Clone, Copy)]
 struct Entry {
+    /// Pedida pela página (as demais são reservas do navegador).
+    asked: bool,
     source: u32,
     /// Peso a usar (instância de fonte variável).
     weight: u16,
@@ -546,6 +557,7 @@ impl Registry {
         for &i in sel.iter().rev() {
             let d = &self.sources[i].desc;
             out.push(Entry {
+                asked: false,
                 source: i as u32,
                 weight: face::used_weight(key.weight, d.weight.0, d.weight.1),
                 want_weight: key.weight,
@@ -605,6 +617,7 @@ impl Registry {
             let sys = self.system_sources(fam);
             self.pick(&sys, &key, &mut entries);
         }
+        entries.iter_mut().for_each(|e: &mut Entry| e.asked = true);
         // Fonte padrão e fontes de símbolos.
         let default = self.system_sources(family::SYSTEM_UI);
         self.pick(&default, &key, &mut entries);
@@ -853,6 +866,10 @@ impl Registry {
                 let fb_ids: Vec<u32> = system::FALLBACKS.iter().map(|n| family::id(n)).collect();
                 order.sort_by_key(|e| {
                     let fam = self.sources[e.source as usize].desc.family;
+                    // A escolha da página vem antes das preferidas da escrita.
+                    if e.asked {
+                        return (0u8, 0);
+                    }
                     if let Some(pos) = pref_ids.iter().position(|&id| id == fam) {
                         (1u8, pos)
                     } else if fb_ids.contains(&fam) {
@@ -961,10 +978,35 @@ impl Registry {
 
     fn shape_word(&mut self, chain: u32, font: &FontSpec, feat: u64, text: &str) -> Shaped {
         let chars: Vec<char> = text.chars().collect();
-        let res: Vec<Option<Resolved>> = chars
-            .iter()
-            .map(|&c| self.resolve(chain, c, font.size))
-            .collect();
+        let mut res: Vec<Option<Resolved>> = Vec::with_capacity(chars.len());
+        for &c in &chars {
+            let own = self.resolve(chain, c, font.size);
+            // Marca de vogal ou acento: a face da letra que a carrega, se ela
+            // tiver o glifo. Em outra face a palavra se partiria ali.
+            let base = res.last().copied().flatten().filter(|b: &Resolved| {
+                combining(c) && own.is_some_and(|o| (o.face, o.px) != (b.face, b.px))
+            });
+            let joined = base.and_then(|b| {
+                let f = self.faces[b.face as usize].as_ref()?;
+                let gid = f.font.lookup_glyph_index(c);
+                (gid != 0).then(|| Resolved {
+                    gid,
+                    advance: f.font.metrics_indexed(gid, b.px).advance_width,
+                    ..b
+                })
+            });
+            if let (Some(j), Some(b)) = (joined, base) {
+                if let Some(l) = self.faces[b.face as usize]
+                    .as_mut()
+                    .and_then(|f| f.lazy.as_mut())
+                {
+                    if let Some(w) = l.want.get_mut(j.gid as usize) {
+                        *w = true;
+                    }
+                }
+            }
+            res.push(joined.or(own));
+        }
         let kern_on = feat as u32 & feature::KERN != 0;
         let script_runs = rush_unicode::script::runs(&chars);
         let mut out = Vec::with_capacity(chars.len());
@@ -978,6 +1020,8 @@ impl Registry {
                         rush_unicode::BidiClass::R | rush_unicode::BidiClass::AL
                     )
                 });
+            // Trechos do mesmo script em faces diferentes: (glifos, começo, fim).
+            let mut parts: Vec<(std::ops::Range<usize>, f32, f32)> = Vec::new();
             let mut i = rs;
             while i < re {
                 let Some(r0) = res[i] else {
@@ -1036,6 +1080,7 @@ impl Registry {
                 let use_legacy_kern = kern_on && !layout.has_gpos() && face.kern.is_some();
                 let kern_tbl = face.kern.clone();
                 let mut prev: Option<u16> = None;
+                let (first, start) = (out.len(), pen);
                 for sg in &sbuf {
                     if let (Some(p), true, Some(k)) = (prev, use_legacy_kern, kern_tbl.as_ref()) {
                         pen += k.get(p, sg.glyph) as f32 * scale;
@@ -1066,6 +1111,7 @@ impl Registry {
                     pen += adv;
                     prev = Some(sg.glyph);
                 }
+                parts.push((first..out.len(), start, pen));
                 if let Some(lazy) = self.faces[r0.face as usize]
                     .as_mut()
                     .and_then(|f| f.lazy.as_mut())
@@ -1077,6 +1123,14 @@ impl Registry {
                     }
                 }
                 i = j;
+            }
+            // Da direita para a esquerda, o primeiro trecho fica no fim.
+            if rtl && parts.len() > 1 {
+                let (from, to) = (parts[0].1, pen);
+                for (glyphs, a, b) in parts {
+                    let dx = (from + to - b) - a;
+                    out[glyphs].iter_mut().for_each(|g| g.x += dx);
+                }
             }
         }
         Shaped::new(out, pen, chars.len() as u32)
@@ -2112,6 +2166,27 @@ mod tests {
             widths[1] > widths[0],
             "negrito sintético engorda: {widths:?}"
         );
+    }
+
+    #[test]
+    fn arabic_marks_keep_the_word_together() {
+        let Ok(fonts) = Fonts::system() else {
+            return;
+        };
+        let mut r = fonts.reg.borrow_mut();
+        for name in ["Arial", "Times New Roman", "Segoe UI", "Consolas"] {
+            let font = spec(&[name], 400);
+            let chain = r.chain(&font, ALL_OWNERS);
+            // Tanwin entre duas letras: o alef final fica à esquerda.
+            let word = r.word(chain, &font, "تاريخي\u{64B}ا");
+            let x = |c: u16| {
+                let g = word.glyphs.iter().find(|g| g.chars_before == c);
+                g.map(|g| g.x)
+            };
+            if let (Some(first), Some(last)) = (x(0), x(7)) {
+                assert!(last < first, "{name}: {last} {first}");
+            }
+        }
     }
 
     #[test]

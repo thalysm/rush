@@ -421,6 +421,14 @@ impl<'a> Lay<'a> {
             col_x.push(cx);
             cx += c + sp_x;
         }
+        let rtl = s.inh().rtl;
+        if rtl {
+            // Espelha: a primeira coluna fica à direita.
+            let end = cx - sp_x + edge(sp_x);
+            for (at, c) in col_x.iter_mut().zip(cols) {
+                *at = x + end - *at - c;
+            }
+        }
         let top = cy + edge(sp_y);
 
         // Células na largura da coluna e com a altura do conteúdo.
@@ -442,18 +450,19 @@ impl<'a> Lay<'a> {
                 let c = &g.cells[k];
                 k += 1;
                 let last = c.col + c.cols - 1;
-                let cw = col_x[last] + cols[last] - col_x[c.col];
+                let (l, r) = if rtl { (last, c.col) } else { (c.col, last) };
+                let cw = col_x[r] + cols[r] - col_x[l];
                 let from = self.mark();
                 let force = Force {
                     w: Some(cw),
                     ..Force::default()
                 };
-                let h = self.block_ex(c.node, col_x[c.col], top, cw, force);
+                let h = self.block_ex(c.node, col_x[l], top, cw, force);
                 placed.push(Placed {
                     node: c.node,
                     from,
                     to: self.mark(),
-                    x: col_x[c.col],
+                    x: col_x[l],
                     y: top,
                     w: cw,
                     cb_w: cw,

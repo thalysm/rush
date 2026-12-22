@@ -1687,7 +1687,14 @@ fn needs_unit(name: &str) -> bool {
         || name.starts_with("padding-")
 }
 
-pub(crate) fn physical(name: &str) -> &str {
+/// Propriedade física de uma lógica. Os lados do eixo inline trocam com
+/// `direction: rtl` (resolvida antes das demais na cascata).
+pub(crate) fn physical(name: &str, rtl: bool) -> &str {
+    if rtl {
+        if let Some(n) = physical_rtl(name) {
+            return n;
+        }
+    }
     match name {
         "inline-size" => "width",
         "block-size" => "height",
@@ -1723,10 +1730,38 @@ pub(crate) fn physical(name: &str) -> &str {
         "border-block-end-color" => "border-bottom-color",
         "border-inline-start-color" => "border-left-color",
         "border-inline-end-color" => "border-right-color",
+        "border-start-start-radius" => "border-top-left-radius",
+        "border-start-end-radius" => "border-top-right-radius",
+        "border-end-start-radius" => "border-bottom-left-radius",
+        "border-end-end-radius" => "border-bottom-right-radius",
         "overflow-inline" => "overflow-x",
         "overflow-block" => "overflow-y",
         n => n,
     }
+}
+
+fn physical_rtl(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "inset-inline-start" => "right",
+        "inset-inline-end" => "left",
+        "margin-inline-start" => "margin-right",
+        "margin-inline-end" => "margin-left",
+        "padding-inline-start" => "padding-right",
+        "padding-inline-end" => "padding-left",
+        "border-inline-start" => "border-right",
+        "border-inline-end" => "border-left",
+        "border-inline-start-width" => "border-right-width",
+        "border-inline-end-width" => "border-left-width",
+        "border-inline-start-style" => "border-right-style",
+        "border-inline-end-style" => "border-left-style",
+        "border-inline-start-color" => "border-right-color",
+        "border-inline-end-color" => "border-left-color",
+        "border-start-start-radius" => "border-top-right-radius",
+        "border-start-end-radius" => "border-top-left-radius",
+        "border-end-start-radius" => "border-bottom-right-radius",
+        "border-end-end-radius" => "border-bottom-left-radius",
+        _ => return None,
+    })
 }
 
 /// Aplica uma declaração já com `var()` resolvido. Retorna `false` se inválida.
@@ -1737,7 +1772,8 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
     };
     let kw = v0.ident().map(|k| k.to_ascii_lowercase());
     let kw = kw.as_deref().unwrap_or("");
-    let name = physical(name);
+    let rtl = s.inh().rtl;
+    let name = physical(name, rtl);
     macro_rules! set {
         ($field:expr, $val:expr) => {
             match $val {
@@ -1830,6 +1866,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 _ => return false,
             };
             if name == "inset-inline" {
+                let (a, b) = if rtl { (b, a) } else { (a, b) };
                 s.inset[LEFT] = a;
                 s.inset[RIGHT] = b;
             } else {
@@ -2062,9 +2099,11 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         "text-align" => set!(
             s.text_align,
             match kw {
-                "left" | "start" | "-webkit-left" => Some(TextAlign::Left),
+                "start" => Some(TextAlign::Start),
+                "end" => Some(TextAlign::End),
+                "left" | "-webkit-left" => Some(TextAlign::Left),
                 "justify" => Some(TextAlign::Justify),
-                "right" | "end" | "-webkit-right" => Some(TextAlign::Right),
+                "right" | "-webkit-right" => Some(TextAlign::Right),
                 "center" => Some(TextAlign::Center),
                 "-webkit-center" | "-moz-center" => Some(TextAlign::BlockCenter),
                 _ => None,
@@ -2209,6 +2248,7 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 &mut s.padding
             };
             if name.ends_with("inline") {
+                let (a, b) = if rtl { (b, a) } else { (a, b) };
                 arr[LEFT] = a;
                 arr[RIGHT] = b;
             } else {
@@ -2278,6 +2318,8 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         "float" => set!(
             s.float,
             match kw {
+                "inline-start" if rtl => Some(Float::Right),
+                "inline-end" if rtl => Some(Float::Left),
                 "left" | "inline-start" => Some(Float::Left),
                 "right" | "inline-end" => Some(Float::Right),
                 "none" => Some(Float::None),
@@ -2287,6 +2329,8 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         "clear" => set!(
             s.clear,
             match kw {
+                "inline-start" if rtl => Some(Clear::Right),
+                "inline-end" if rtl => Some(Clear::Left),
                 "left" | "inline-start" => Some(Clear::Left),
                 "right" | "inline-end" => Some(Clear::Right),
                 "both" => Some(Clear::Both),

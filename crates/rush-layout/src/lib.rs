@@ -179,6 +179,7 @@ struct BlockKey {
     alpha: u32,
     fixed_mode: bool,
     dy: u32,
+    rtl: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1039,6 +1040,8 @@ struct Force {
     h: Option<f32>,
     /// Desce o conteúdo dentro da caixa (`vertical-align` de células).
     dy: f32,
+    /// Bloco no fluxo de um contêiner `direction: rtl`: encosta à direita.
+    rtl: bool,
 }
 
 /// Altura do conteúdo: definida, mínima e máxima.
@@ -1621,8 +1624,11 @@ fn static_align(s: &ComputedStyle, cs: &ComputedStyle) -> [f32; 2] {
         _ => 0.0,
     };
     let cross = align(cs.align_self.unwrap_or(s.align_items));
+    let rtl = s.inh().rtl;
+    let side = |v: f32| if rtl { 1.0 - v } else { v };
     if s.display.is_grid() {
-        return [align(cs.justify_self.unwrap_or(s.justify_items)), cross];
+        let x = align(cs.justify_self.unwrap_or(s.justify_items));
+        return [side(x), cross];
     }
     let main = match s.justify {
         Justify::Center | Justify::SpaceAround | Justify::SpaceEvenly => 0.5,
@@ -1631,9 +1637,9 @@ fn static_align(s: &ComputedStyle, cs: &ComputedStyle) -> [f32; 2] {
     };
     let main = if s.flex_reverse { 1.0 - main } else { main };
     if s.flex_column {
-        [cross, main]
+        [side(cross), main]
     } else {
-        [main, cross]
+        [side(main), cross]
     }
 }
 
@@ -2179,7 +2185,19 @@ impl<'a> Lay<'a> {
     // ------------------------------------------------------------- blocos
 
     fn block(&mut self, node: NodeId, x: f32, y: f32, cb_w: f32) -> f32 {
-        self.block_ex(node, x, y, cb_w, Force::default())
+        let force = Force {
+            rtl: self.in_rtl(node),
+            ..Force::default()
+        };
+        self.block_ex(node, x, y, cb_w, force)
+    }
+
+    /// O contêiner de `node` escreve da direita para a esquerda?
+    fn in_rtl(&self, node: NodeId) -> bool {
+        self.doc
+            .parent(node)
+            .and_then(|p| self.style(p))
+            .is_some_and(|s| s.inh().rtl)
     }
 
     /// Diagrama um elemento como caixa de bloco. `y` é o topo da border box;
@@ -2203,6 +2221,7 @@ impl<'a> Lay<'a> {
             force_w: force.w.map(f32::to_bits),
             force_h: force.h.map(f32::to_bits),
             dy: force.dy.to_bits(),
+            rtl: force.rtl,
             alpha: self.alpha.to_bits(),
             fixed_mode: self.fixed_mode,
         };
@@ -2328,6 +2347,7 @@ impl<'a> Lay<'a> {
                 let free = (hz.w - total).max(0.0);
                 if (hz.ml_auto && hz.mr_auto) || center {
                     hz.ml += free / 2.0;
+                    hz.mr += free / 2.0;
                 } else if hz.ml_auto {
                     hz.ml += free;
                 }
@@ -2341,7 +2361,12 @@ impl<'a> Lay<'a> {
         let pt = s.padding[TOP].or_zero(cb_w);
         let pb = s.padding[BOTTOM].or_zero(cb_w);
         let vbp = bt + pt + pb + bb;
-        let bx = x + hz.ml;
+        // Medidas que sobram ou faltam: em `rtl` quem cede é a margem esquerda.
+        let bx = if force.rtl && (hz.ml_auto || !hz.mr_auto) {
+            x + cb_w - hz.mr - hz.bp() - hz.w
+        } else {
+            x + hz.ml
+        };
         let to_content_h = |h: f32| {
             if s.border_box {
                 (h - vbp).max(0.0)
@@ -2376,7 +2401,7 @@ impl<'a> Lay<'a> {
         let cx = bx + hz.bl + hz.pl;
         let cy = y + bt + pt;
         if s.display == Display::ListItem {
-            self.marker(node, s, cx, cy);
+            self.marker(node, s, cx, cy, hz.w);
         }
         let content_mark = self.mark();
         let sticky_pend_mark = self.sticky_pend.len();
@@ -3346,6 +3371,10 @@ impl<'a> Lay<'a> {
                 let part = if s.margin[RIGHT].is_auto() { 0.5 } else { 1.0 };
                 cb.x + l + (free * part).max(0.0)
             }
+            // Os dois lados e a largura: em `rtl` vale o `right`.
+            (Some(_), Some(r)) if (w_css.is_some() || replaced) && self.in_rtl(p.node) => {
+                cb.x + cb.w - r - mr - bw
+            }
             (Some(l), _) => cb.x + l + ml,
             (None, Some(r)) => cb.x + cb.w - r - mr - bw,
             (None, None) => p.x + ml - p.align[0] * (ml + bw + mr),
@@ -3369,7 +3398,7 @@ impl<'a> Lay<'a> {
             Force {
                 w: Some(bw),
                 h: force_h,
-                dy: 0.0,
+                ..Force::default()
             },
         );
         let y = match (t, b) {
@@ -3395,7 +3424,8 @@ impl<'a> Lay<'a> {
 
     // ---------------------------------------------------------- marcadores
 
-    fn marker(&mut self, node: NodeId, s: &ComputedStyle, cx: f32, cy: f32) {
+    fn marker(&mut self, node: NodeId, s: &ComputedStyle, cx: f32, cy: f32, cw: f32) {
+        let rtl = s.inh().rtl;
         let n = || -> u32 {
             let mut n = 1;
             let mut cur = self.doc.prev_element_sibling(node);
@@ -3417,7 +3447,7 @@ impl<'a> Lay<'a> {
                 .unwrap_or(1);
             (n as i64 + start - 1).max(1) as u32
         };
-        let text = match s.list_style {
+        let mut text = match s.list_style {
             ListStyle::None => return,
             ListStyle::Disc => "•".to_string(),
             ListStyle::Circle => "◦".to_string(),
@@ -3431,6 +3461,11 @@ impl<'a> Lay<'a> {
         if !s.visible {
             return;
         }
+        // O ponto vem depois do número: à esquerda dele.
+        if rtl && text.ends_with('.') {
+            text.pop();
+            text.insert(0, '.');
+        }
         let (base, _) = self.line_box(s);
         // `list-style-image`: a imagem no lugar do marcador.
         if let Some(pic) = s
@@ -3440,7 +3475,12 @@ impl<'a> Lay<'a> {
             .and_then(|u| self.images.get(u))
         {
             let (w, h) = (pic.width, pic.height);
-            let r = Rect::new(cx - w - s.font_size * 0.5, cy + base - h, w, h);
+            let x = if rtl {
+                cx + cw + s.font_size * 0.5
+            } else {
+                cx - w - s.font_size * 0.5
+            };
+            let r = Rect::new(x, cy + base - h, w, h);
             self.push(DisplayItem::Image {
                 rect: r,
                 clip: r,
@@ -3454,10 +3494,17 @@ impl<'a> Lay<'a> {
         let ms = s.pseudo(rush_style::PseudoElement::Marker).unwrap_or(s);
         let font = ms.font();
         let w = self.m.advance(&text, &font);
-        let x = if s.inh().list_inside {
-            cx
+        // Números levam um espaço depois; os outros marcadores ficam mais longe.
+        let gap = if text.contains('.') {
+            self.m.advance(" ", &font)
         } else {
-            cx - w - font.size * 0.5
+            font.size * 0.5
+        };
+        let x = match (s.inh().list_inside, rtl) {
+            (true, false) => cx,
+            (true, true) => cx + cw - w,
+            (false, false) => cx - w - gap,
+            (false, true) => cx + cw + gap,
         };
         self.push_tagged(
             DisplayItem::Text {
@@ -3561,7 +3608,11 @@ impl<'a> Lay<'a> {
                 Kind::Skip => {}
                 Kind::Abs if run.is_empty() => {
                     if let Some(cs) = self.style(child) {
-                        self.defer(child, cs, x, cursor + pending);
+                        let rtl = s.inh().rtl;
+                        self.defer(child, cs, if rtl { x + w } else { x }, cursor + pending);
+                        if let Some(p) = self.pend.last_mut().filter(|_| rtl) {
+                            p.align[0] = 1.0;
+                        }
                     }
                 }
                 // Flutuantes entram no trecho inline: encurtam as linhas a
@@ -4338,6 +4389,8 @@ impl<'a> Lay<'a> {
                         content.x + (content.w - tw) / 2.0
                     }
                     (_, TextAlign::Right) => content.right() - tw,
+                    (_, TextAlign::Start) if s.inh().rtl => content.right() - tw,
+                    (_, TextAlign::End) if !s.inh().rtl => content.right() - tw,
                     _ => content.x,
                 };
                 if !c.label.is_empty() {

@@ -510,6 +510,8 @@ impl<'a> Run<'a> {
 
     fn edge(&self, ib: u32, side: usize) -> f32 {
         let b = &self.boxes[ib as usize];
+        // Lado 0 é onde a caixa abre: à direita em `rtl`.
+        let side = if b.s.inh().rtl { 1 - side } else { side };
         b.margin[side] + b.edge[side]
     }
 
@@ -811,8 +813,18 @@ impl<'a> Run<'a> {
                         });
                         out.len() - 1
                     });
-                    out[k].x0 = out[k].x0.min(f.x);
-                    out[k].x1 = out[k].x1.max(f.x + f.w);
+                    // As margens da própria caixa ficam de fora dela.
+                    let b = &self.boxes[ib as usize];
+                    let rtl = b.s.inh().rtl;
+                    let (l, r) = match f.kind {
+                        FragKind::Open if ib == f.ib && rtl => (0.0, b.margin[1]),
+                        FragKind::Open if ib == f.ib => (b.margin[0], 0.0),
+                        FragKind::Close if ib == f.ib && rtl => (b.margin[0], 0.0),
+                        FragKind::Close if ib == f.ib => (0.0, b.margin[1]),
+                        _ => (0.0, 0.0),
+                    };
+                    out[k].x0 = out[k].x0.min(f.x + l);
+                    out[k].x1 = out[k].x1.max(f.x + f.w - r);
                 }
             }
             out.retain(|s| s.x1 >= s.x0);
@@ -1533,18 +1545,25 @@ impl<'a> Lay<'a> {
             self.keep_together(y, line_h);
         }
 
+        let rtl = cs.inh().rtl;
         let off = match cs.text_align {
-            TextAlign::Left | TextAlign::Justify => 0.0,
+            // O que não cabe sai pelo lado do fim.
+            TextAlign::Start | TextAlign::Justify if rtl => avail - line.w,
+            TextAlign::End if !rtl => (avail - line.w).max(0.0),
+            TextAlign::Start | TextAlign::End | TextAlign::Left | TextAlign::Justify => 0.0,
             TextAlign::Center | TextAlign::BlockCenter => ((avail - line.w) / 2.0).max(0.0),
             TextAlign::Right => (avail - line.w).max(0.0),
         };
         let x = x + off;
-        let bidi = line.frags.iter().any(|f| match &f.kind {
-            FragKind::Text { text, s, .. } => s.inh().rtl || rush_unicode::bidi::needs_bidi(text),
-            _ => false,
-        });
+        let bidi = rtl
+            || line.frags.iter().any(|f| match &f.kind {
+                FragKind::Text { text, s, .. } => {
+                    s.inh().rtl || rush_unicode::bidi::needs_bidi(text)
+                }
+                _ => false,
+            });
         if bidi {
-            line.frags = self.reorder(std::mem::take(&mut line.frags), cs.inh().rtl);
+            line.frags = self.reorder(std::mem::take(&mut line.frags), rtl);
         }
         let spans = run.spans(&line, bidi);
 
@@ -1591,10 +1610,12 @@ impl<'a> Lay<'a> {
                         .is_some_and(|s| s.was_inline);
                     let q = &mut self.pend[*p as usize];
                     // Um bloco começaria na linha de baixo.
+                    q.align[0] = f32::from(u8::from(rtl));
                     (q.x, q.y) = if inline {
                         (fx, y)
                     } else {
-                        (block_x, if f.x > 0.0 { y + line_h } else { y })
+                        let at = if rtl { block_x + avail } else { block_x };
+                        (at, if f.x > 0.0 { y + line_h } else { y })
                     };
                 }
             }
@@ -1866,11 +1887,16 @@ impl<'a> Lay<'a> {
             // Pedaço do meio: sem borda nem cantos do lado cortado.
             let mut c = s.clone();
             let zero = (Len::Px(0.0), Len::Px(0.0));
-            if !sp.first {
+            let (left, right) = if s.inh().rtl {
+                (sp.last, sp.first)
+            } else {
+                (sp.first, sp.last)
+            };
+            if !left {
                 c.border_width[LEFT] = 0.0;
                 (c.radius[0], c.radius[3]) = (zero, zero);
             }
-            if !sp.last {
+            if !right {
                 c.border_width[RIGHT] = 0.0;
                 (c.radius[1], c.radius[2]) = (zero, zero);
             }
@@ -2037,7 +2063,28 @@ impl<'a> Lay<'a> {
         let line: String = chars.iter().collect();
         let cls = rush_unicode::bidi::classes(&line);
         let para = rush_unicode::bidi::resolve(&chars, &cls, Some(u8::from(rtl)));
-        let levels = rush_unicode::bidi::line_levels(&cls, &para, 0..chars.len());
+        let mut levels = rush_unicode::bidi::line_levels(&cls, &para, 0..chars.len());
+        // As bordas de um elemento ficam por fora do conteúdo dele: seguem o
+        // menor nível dos vizinhos, e não o da letra encostada.
+        let edge = |i: usize| match units[i] {
+            Unit::Whole(k) => matches!(frags[k].kind, FragKind::Open | FragKind::Close),
+            _ => false,
+        };
+        let outer = u8::from(rtl);
+        let mut i = 0;
+        while i < levels.len() {
+            if !edge(i) {
+                i += 1;
+                continue;
+            }
+            let end = (i..levels.len())
+                .find(|&k| !edge(k))
+                .unwrap_or(levels.len());
+            let before = if i == 0 { outer } else { levels[i - 1] };
+            let after = levels.get(end).copied().unwrap_or(outer);
+            levels[i..end].fill(before.min(after));
+            i = end;
+        }
         let is_ctrl = |c: char| {
             matches!(
                 c,
@@ -2158,6 +2205,12 @@ impl<'a> Lay<'a> {
                 ..Force::default()
             },
         );
+        // Tabelas não encolhem além do conteúdo, nem com `width`.
+        let bw = if s.display == Display::Table {
+            bw.max(self.out.rect.w)
+        } else {
+            bw
+        };
         let base = self.out.base.map(|(first, last)| {
             mt + if s.display == Display::InlineBlock {
                 last

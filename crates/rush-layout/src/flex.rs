@@ -301,6 +301,7 @@ impl<'a> Lay<'a> {
                     w: Some(w),
                     h: force_h,
                     dy: 0.0,
+                    ..Force::default()
                 };
                 let h = self.block_ex(it.node, x, y, cb_w, force);
                 (h, self.out.base.map(|b| b.0))
@@ -447,7 +448,12 @@ impl<'a> Lay<'a> {
                     pend.by_ref().take(np).for_each(drop);
                     sticky.by_ref().take(ns).for_each(drop);
                     scrolls.by_ref().take(nc).for_each(drop);
-                    let force = Force { w: Some(w), h, dy };
+                    let force = Force {
+                        w: Some(w),
+                        h,
+                        dy,
+                        rtl: false,
+                    };
                     let saved = (self.layer, self.key, self.ctx);
                     (self.layer, self.key, self.ctx) = (p.layer, p.key, p.ctx);
                     self.block_ex(p.node, x, y, p.cb_w, force);
@@ -469,6 +475,8 @@ impl<'a> Lay<'a> {
         hd: HDef,
     ) -> f32 {
         let gap = s.col_gap;
+        // A linha corre no sentido da escrita: `rtl` a espelha.
+        let reverse = s.flex_reverse != s.inh().rtl;
         let line_def = if s.flex_wrap { None } else { hd.def };
         let mut fs: Vec<Flex> = items
             .iter()
@@ -479,7 +487,7 @@ impl<'a> Lay<'a> {
         let outer = |f: &Flex| f.hypo + f.m[LEFT] + f.m[RIGHT];
         let lines = split_lines(fs.iter().map(outer), gap, w, s.flex_wrap);
 
-        let justify_kw = reversed(s.justify, s.flex_reverse);
+        let justify_kw = reversed(s.justify, reverse);
         let mut placed: Vec<Placed> = Vec::with_capacity(items.len());
         let mut order: Vec<usize> = Vec::with_capacity(items.len());
         // Por linha: (primeiro em `placed`, topo, altura do conteúdo, linha
@@ -507,7 +515,7 @@ impl<'a> Lay<'a> {
                 (o, b, 0.0)
             };
             let first = placed.len();
-            if s.flex_reverse {
+            if reverse {
                 order.extend(range.clone().rev());
             } else {
                 order.extend(range.clone());
@@ -647,9 +655,12 @@ impl<'a> Lay<'a> {
         align: Align,
         w: f32,
     ) -> ([f32; 4], f32, f32) {
+        let rtl = self.style(container).is_some_and(|s| s.inh().rtl);
         let place = |free: f32| match align {
             Align::Center => free / 2.0,
+            Align::End if rtl => 0.0,
             Align::End => free,
+            _ if rtl => free,
             _ => 0.0,
         };
         let Some(cs) = it.s else {
@@ -799,7 +810,9 @@ impl<'a> Lay<'a> {
                     let it = &items[order[j]];
                     let align = it.s.and_then(|c| c.align_self).unwrap_or(s.align_items);
                     let (_, bw, ox) = self.cross_width(it, node, align, widths[l]);
-                    dx = x + lx + ox - p.x;
+                    // As colunas também correm no sentido da escrita.
+                    let at = if s.inh().rtl { w - lx - widths[l] } else { lx };
+                    dx = x + at + ox - p.x;
                     nw = bw;
                 }
                 let resized = (f.main - p.h).abs() > 0.5 && self.needs_relayout(p.node);

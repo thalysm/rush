@@ -45,7 +45,7 @@ fn quirks_sheet() -> &'static Stylesheet {
     static Q: OnceLock<Stylesheet> = OnceLock::new();
     Q.get_or_init(|| {
         parse_stylesheet(
-            "table { font-weight: normal; font-style: normal; font-size: medium;              line-height: normal; white-space: normal; text-align: left; }",
+            "table { font-weight: normal; font-style: normal; font-size: medium;              line-height: normal; white-space: normal; text-align: start; }",
         )
     })
 }
@@ -1277,7 +1277,6 @@ fn has_var(vals: &[Value]) -> bool {
     })
 }
 
-/// Dicas de apresentação vindas de atributos HTML legados (`bgcolor`, `align`...).
 /// `color: currentcolor` é a cor herdada.
 fn is_current_color(v: &[Value]) -> bool {
     matches!(v, [v] if v.is_ident("currentcolor"))
@@ -1296,9 +1295,58 @@ const SVG_VAR_ATTRS: &[&str] = &[
     "stroke-opacity",
 ];
 
+/// `dir=auto`: a primeira letra com direção própria manda.
+fn first_strong_rtl(doc: &Document, id: NodeId, el: &ElementData) -> bool {
+    use rush_unicode::BidiClass::{AL, L, R};
+    let strong = |t: &str| {
+        t.chars()
+            .map(rush_unicode::bidi_class)
+            .find(|c| matches!(c, L | R | AL))
+            .map(|c| c != L)
+    };
+    if matches!(&*el.tag, "input" | "textarea") {
+        return el.attr("value").and_then(strong).unwrap_or(false);
+    }
+    // Partes com direção própria e código não contam.
+    let mut stack: Vec<NodeId> = doc.children(id).collect();
+    stack.reverse();
+    while let Some(n) = stack.pop() {
+        match doc.data(n) {
+            NodeData::Text(t) => {
+                if let Some(r) = strong(t) {
+                    return r;
+                }
+            }
+            NodeData::Element(e)
+                if !matches!(&*e.tag, "bdi" | "script" | "style" | "textarea")
+                    && e.attr("dir").is_none() =>
+            {
+                let at = stack.len();
+                stack.extend(doc.children(n));
+                stack[at..].reverse();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Dicas de apresentação vindas de atributos HTML (`dir`, `bgcolor`, `align`...).
 fn presentational_hints(doc: &Document, id: NodeId, el: &ElementData) -> Vec<Declaration> {
     let mut css = String::new();
     let tag = &*el.tag;
+    match el.attr("dir").map(str::trim) {
+        Some(d) if d.eq_ignore_ascii_case("rtl") => css.push_str("direction: rtl;"),
+        Some(d) if d.eq_ignore_ascii_case("ltr") => css.push_str("direction: ltr;"),
+        d if tag == "bdi" || d.is_some_and(|d| d.eq_ignore_ascii_case("auto")) => {
+            css.push_str(if first_strong_rtl(doc, id, el) {
+                "direction: rtl;"
+            } else {
+                "direction: ltr;"
+            });
+        }
+        _ => {}
+    }
     if let Some(v) = el.attr("bgcolor") {
         css.push_str(&format!("background-color: {v};"));
     }
@@ -1870,7 +1918,8 @@ impl<'a> Cascade<'a> {
                 // `font-weight: bold` do navegador).
                 let again = pass == 1 && &*d.name == "font";
                 let group = match &*d.name {
-                    "font-size" | "font" => 0,
+                    // `direction` decide o lado das propriedades lógicas.
+                    "font-size" | "font" | "direction" => 0,
                     // A cor vem antes de quem usa `currentcolor`.
                     "font-family" | "font-weight" | "font-style" | "line-height" | "color" => 1,
                     _ => 2,
@@ -2723,7 +2772,7 @@ fn copy_all(s: &mut ComputedStyle, k: &str, parent: Option<&ComputedStyle>) {
 }
 
 fn copy_property(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) {
-    let name = apply::physical(name);
+    let name = apply::physical(name, s.inh().rtl);
     if ext::copy(s, src, name) {
         return;
     }

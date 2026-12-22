@@ -716,7 +716,13 @@ impl<'a> Lay<'a> {
             Room::Def(w),
             s.justify == Justify::Stretch,
         );
-        let col_x = track_offsets(&col_w, col_gap, s.justify, Some(w));
+        let mut col_x = track_offsets(&col_w, col_gap, s.justify, Some(w));
+        let rtl = s.inh().rtl;
+        if rtl {
+            for (at, cw) in col_x.iter_mut().zip(&col_w) {
+                *at = w - *at - cw;
+            }
+        }
 
         // Itens na largura da área e com a altura do conteúdo.
         let cb_h = self.cb_h;
@@ -724,7 +730,13 @@ impl<'a> Lay<'a> {
         let mut meta: Vec<([f32; 4], Align)> = Vec::with_capacity(items.len());
         for (it, c) in items.iter().zip(&cells) {
             let last = c.col.0 + c.col.1 - 1;
-            let aw = col_x[last] + col_w[last] - col_x[c.col.0];
+            // A coluna mais à esquerda e a mais à direita da área.
+            let (l, r) = if rtl {
+                (last, c.col.0)
+            } else {
+                (c.col.0, last)
+            };
+            let aw = col_x[r] + col_w[r] - col_x[l];
             let ji =
                 it.s.and_then(|cs| cs.justify_self)
                     .unwrap_or(s.justify_items);
@@ -739,7 +751,7 @@ impl<'a> Lay<'a> {
                 let sizes = col_w[c.col.0..=last].to_vec();
                 self.subgrids.insert(it.node, (sizes, col_gap));
             }
-            let ix = x + col_x[c.col.0] + ox;
+            let ix = x + col_x[l] + ox;
             placed.push(self.place_item(it, node, s, ix, y + m[TOP], bw, aw, None));
             let al = it.s.and_then(|cs| cs.align_self).unwrap_or(s.align_items);
             meta.push((m, al));
