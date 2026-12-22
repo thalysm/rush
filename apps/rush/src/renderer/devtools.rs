@@ -19,7 +19,7 @@ use rush_style::inspect::{matched_rules, RuleOrigin};
 use rush_style::StyleContext;
 use rush_text::Fonts;
 
-use super::{PageState, Renderer};
+use super::{inspect, PageState, Renderer};
 use crate::json::Json;
 
 /// Prefixo do nome de uma declaração desligada no painel: a cascata não
@@ -43,6 +43,8 @@ pub(super) struct Agent {
     pub highlight: Option<NodeId>,
     /// Nó escolhido no painel (`$0` do console).
     pub selected: Option<NodeId>,
+    /// Contêineres grid e flex com as trilhas à mostra.
+    pub overlays: Vec<NodeId>,
     /// Posição do diário do documento já avisada ao painel.
     journal: u64,
     last_dom_event: Option<Instant>,
@@ -102,6 +104,16 @@ fn node_json(p: &PageState, n: NodeId, depth: u32, out: &mut String) {
                 out.push_str(&format!("[{},{}]", esc(&a.name), esc(&clip(&a.value, 500))));
             }
             out.push(']');
+            if let Some(kind) = inspect::container_kind(p, n) {
+                out.push_str(&format!(",\"d\":\"{kind}\""));
+            }
+            if e.attr("style").is_some_and(is_hidden_inline) {
+                out.push_str(",\"h\":true");
+            }
+            let forced = rush_style::state::forced(n);
+            if forced != 0 {
+                out.push_str(&format!(",\"f\":{forced}"));
+            }
         }
         NodeData::Text(t) => {
             out.push_str(&format!(",\"t\":3,\"text\":{}", esc(&clip(t, 2000))));
@@ -297,6 +309,37 @@ impl Renderer {
                 self.devtools_highlight(n);
                 Ok("true".into())
             }
+            "Overlay.container" => {
+                let n = node_param(params).ok_or("nó ausente")?;
+                let on = params.bool("on").unwrap_or(true);
+                let had = self.devtools.overlays.contains(&n);
+                self.devtools.overlays.retain(|&k| k != n);
+                if on {
+                    self.devtools.overlays.push(n);
+                }
+                if on != had {
+                    self.devtools_overlays_changed();
+                }
+                Ok(on.to_string())
+            }
+            "CSS.forceState" => {
+                let n = node_param(params).ok_or("nó ausente")?;
+                let flags = num(params, "flags").unwrap_or(0.0) as u8 & 7;
+                if self
+                    .page
+                    .as_ref()
+                    .map_or(true, |p| p.page.doc.element(n).is_none())
+                {
+                    return Err("não é elemento".into());
+                }
+                rush_style::state::set_forced(n, flags);
+                if let Some(js) = self.page.as_mut().and_then(|p| p.js.as_mut()) {
+                    js.web().devtools_sheets_edited();
+                }
+                self.states_changed(&[n]);
+                self.full = true;
+                Ok(flags.to_string())
+            }
             "Perf.get" => Ok(self.devtools_perf()),
             _ => {
                 let p = self.page.as_mut().ok_or("sem página")?;
@@ -309,6 +352,8 @@ impl Renderer {
                     self.view.height,
                 )?;
                 if method.starts_with("DOM.set")
+                    || method == "DOM.toggleHidden"
+                    || method == "Storage.edit"
                     || method.starts_with("DOM.remove")
                     || method.starts_with("CSS.set")
                     || method == "Runtime.evaluate"
@@ -328,6 +373,7 @@ impl Renderer {
             self.devtools.inspecting = false;
             self.devtools_highlight(None);
             self.devtools.selected = None;
+            self.devtools_clear_marks();
         }
         if let Some(p) = self.page.as_mut() {
             self.devtools.journal = p.page.doc.journal_pos();
@@ -344,12 +390,37 @@ impl Renderer {
         }
         self.devtools.highlight = None;
         self.devtools.selected = None;
+        self.devtools_clear_marks();
         self.devtools_attach(true);
         let url = self
             .page
             .as_ref()
             .map_or(String::new(), |p| p.page.url.clone());
         self.devtools_event("Page.loaded", &format!("{{\"url\":{}}}", esc(&url)));
+    }
+
+    /// Solta os realces de contêiner e os estados forçados.
+    fn devtools_clear_marks(&mut self) {
+        if !self.devtools.overlays.is_empty() {
+            self.devtools.overlays.clear();
+            self.devtools_overlays_changed();
+        }
+        if rush_style::state::clear_forced() {
+            if let Some(l) = self.page.as_mut().and_then(|p| p.live.as_mut()) {
+                l.invalidate_dom();
+            }
+            self.full = true;
+        }
+    }
+
+    /// As trilhas das grades só são anotadas com algum realce ligado, e num
+    /// layout feito depois disso.
+    fn devtools_overlays_changed(&mut self) {
+        rush_layout::probe::watch_grids(!self.devtools.overlays.is_empty());
+        if let Some(l) = self.page.as_mut().and_then(|p| p.live.as_mut()) {
+            l.invalidate_dom();
+        }
+        self.full = true;
     }
 
     fn devtools_highlight(&mut self, n: Option<NodeId>) {
@@ -473,6 +544,7 @@ pub(super) fn paint(
     c: &mut Canvas,
     scroll: f32,
 ) {
+    inspect::paint_containers(&agent.overlays, p, fonts, s, c, scroll);
     let Some(n) = agent.highlight else { return };
     let Some(b) = box_model(p, n) else { return };
     let dy = if b.fixed { 0.0 } else { scroll };
@@ -633,36 +705,25 @@ pub(super) fn box_model(p: &PageState, n: NodeId) -> Option<BoxModel> {
     })
 }
 
-/// O elemento visível mais interno sob o ponto (px CSS da janela).
+/// O elemento pintado por cima no ponto (px CSS da janela), como o
+/// `document.elementFromPoint` da página.
 pub(super) fn element_at(p: &PageState, x: f32, y: f32) -> Option<NodeId> {
+    use rush_style::hit::{hits_at, HitBox};
     let live = p.live.as_ref()?;
-    let doc = &p.page.doc;
-    let mut best: Option<(NodeId, f32, u32)> = None;
-    for (&n, a) in live.anchors() {
-        let (px, py) = if a.fixed { (x, y) } else { (x, y + p.scroll_y) };
-        if !a.rect.contains(px, py) || doc.element(n).is_none() {
-            continue;
-        }
-        if !doc.is_connected(n) {
-            continue;
-        }
-        let area = a.rect.w * a.rect.h;
-        let mut depth = 0u32;
-        let mut cur = doc.parent(n);
-        while let Some(c) = cur {
-            depth += 1;
-            cur = doc.parent(c);
-        }
-        // O mais fundo ganha; no empate, o menor.
-        let better = match best {
-            None => true,
-            Some((_, ba, bd)) => depth > bd || (depth == bd && area < ba),
-        };
-        if better {
-            best = Some((n, area, depth));
-        }
-    }
-    best.map(|(n, _, _)| n)
+    let to_box = |a: &rush_engine::Anchor| HitBox {
+        rect: a.rect,
+        fixed: a.fixed,
+    };
+    hits_at(
+        &p.page.doc,
+        Some(live.styles()),
+        &mut live.anchors().iter().map(|(&n, a)| (n, to_box(a))),
+        &|n| live.anchor(n).map(|a| to_box(&a)),
+        (x, y),
+        (0.0, p.scroll_y),
+    )
+    .into_iter()
+    .next()
 }
 
 fn path_json(p: &PageState, n: NodeId) -> String {
@@ -680,6 +741,11 @@ fn path_json(p: &PageState, n: NodeId) -> String {
             .collect::<Vec<_>>()
             .join(",")
     )
+}
+
+fn ids_json(ids: &[NodeId]) -> String {
+    let list: Vec<String> = ids.iter().map(|n| n.0.to_string()).collect();
+    format!("[{}]", list.join(","))
 }
 
 /// Comandos que mexem só na página (DOM, CSS, console).
@@ -714,6 +780,69 @@ fn page_call(
         "DOM.pathTo" => {
             let n = need_node(node, p)?;
             Ok(path_json(p, n))
+        }
+        "DOM.search" => {
+            let q = params.get_str("query").unwrap_or("");
+            let extra = match p.js.as_mut() {
+                Some(js) => js.web().devtools_find(&mut p.page, q),
+                None => Vec::new(),
+            };
+            Ok(ids_json(&inspect::search(&p.page.doc, q, &extra)))
+        }
+        "DOM.describe" => {
+            let n = need_node(node, p)?;
+            let doc = &p.page.doc;
+            let text = match params.get_str("as").unwrap_or("") {
+                "selector" => inspect::css_path(doc, n),
+                "xpath" => inspect::xpath(doc, n, true),
+                "fullXpath" => inspect::xpath(doc, n, false),
+                "innerHTML" => rush_html::serialize_children(doc, n),
+                _ => rush_html::serialize_node(doc, n),
+            };
+            Ok(esc(&text))
+        }
+        "DOM.setOuterHTML" => {
+            let n = need_node(node, p)?;
+            if p.page.doc.element(n).is_none() || p.page.doc.parent(n) == Some(NodeId::ROOT) {
+                return Err("este nó não pode ser trocado por HTML".into());
+            }
+            let html = params.get_str("html").unwrap_or("").to_string();
+            // Quem entra no lugar: o irmão depois do anterior.
+            let (parent, prev) = (p.page.doc.parent(n), p.page.doc.prev_sibling(n));
+            let js = p.js.as_mut().ok_or("sem JavaScript")?;
+            js.web().devtools_set_outer_html(&mut p.page, n, &html)?;
+            let doc = &p.page.doc;
+            let new = match prev {
+                Some(k) => doc.next_sibling(k),
+                None => parent.and_then(|k| doc.children(k).next()),
+            };
+            Ok(new.map_or("null".into(), |k| path_json(p, k)))
+        }
+        "DOM.scrollIntoView" => {
+            let n = need_node(node, p)?;
+            let b = box_model(p, n).ok_or("o elemento não tem caixa")?;
+            let y = b.border_box.y - 80.0;
+            let max = p.live.as_ref().map_or(0.0, |l| l.tree.height);
+            p.scroll.jump(y.clamp(0.0, max));
+            p.scroll_y = p.scroll.pos();
+            Ok("true".into())
+        }
+        "DOM.toggleHidden" => {
+            let n = need_node(node, p)?;
+            let style = p.page.doc.element(n).ok_or("não é elemento")?;
+            let mut decls = inline_decls(style.attr("style").unwrap_or(""));
+            let had = decls.len();
+            decls.retain(|d| !is_hide(d));
+            let hide = decls.len() == had;
+            if hide {
+                decls.push(("visibility".into(), "hidden".into(), true, false));
+            }
+            write_inline(p, n, &decls);
+            Ok(hide.to_string())
+        }
+        "CSS.properties" => {
+            let names: Vec<String> = rush_webapi::css_properties().iter().map(|n| esc(n)).collect();
+            Ok(format!("[{}]", names.join(",")))
         }
         "DOM.select" => {
             agent.selected = node.filter(|&n| p.page.doc.element(n).is_some());
@@ -861,10 +990,26 @@ fn page_call(
             }
             Ok("true".into())
         }
-        "Storage.session" => Ok(match p.js.as_mut() {
-            Some(js) => js.web().devtools_session_storage(&mut p.page),
-            None => "[]".into(),
-        }),
+        "Storage.local" | "Storage.session" | "Storage.edit" => {
+            let area = match method {
+                "Storage.local" => "local",
+                "Storage.session" => "session",
+                _ => params.get_str("area").unwrap_or("local"),
+            };
+            let op = if method == "Storage.edit" {
+                params.get_str("op").unwrap_or("list")
+            } else {
+                "list"
+            };
+            let js = p.js.as_mut().ok_or("JavaScript desligado nesta página")?;
+            js.web().devtools_storage(
+                &mut p.page,
+                area,
+                op,
+                params.get_str("key").unwrap_or(""),
+                params.get_str("value").unwrap_or(""),
+            )
+        }
         _ => Err(format!("método desconhecido: {method}")),
     }
 }
@@ -987,6 +1132,28 @@ fn matched_json(p: &PageState, n: NodeId, vw: f32, vh: f32) -> String {
     out
 }
 
+/// Escondido por "Esconder elemento".
+fn is_hidden_inline(style: &str) -> bool {
+    style.contains("visibility") && inline_decls(style).iter().any(is_hide)
+}
+
+fn is_hide(d: &(String, String, bool, bool)) -> bool {
+    d.0 == "visibility" && d.1 == "hidden" && d.2 && !d.3
+}
+
+/// Grava o atributo `style` a partir das declarações.
+fn write_inline(p: &mut PageState, n: NodeId, decls: &[(String, String, bool, bool)]) {
+    let text = inline_text(decls);
+    let value = (!text.is_empty()).then_some(text.as_str());
+    match (p.js.as_mut(), value) {
+        (Some(js), v) => js.web().devtools_set_attr(&mut p.page, n, "style", v),
+        (None, Some(v)) => p.page.doc.set_attr(n, "style", v),
+        (None, None) => {
+            p.page.doc.remove_attr(n, "style");
+        }
+    }
+}
+
 /// Liga, desliga, edita, cria ou apaga uma declaração (de uma regra da
 /// página ou do atributo `style`).
 fn set_property(p: &mut PageState, n: NodeId, params: &Json) -> Result<(), String> {
@@ -1036,13 +1203,7 @@ fn set_property(p: &mut PageState, n: NodeId, params: &Json) -> Result<(), Strin
                 }
             }
         }
-        let text = inline_text(&decls);
-        match p.js.as_mut() {
-            Some(js) => js
-                .web()
-                .devtools_set_attr(&mut p.page, n, "style", Some(&text)),
-            None => p.page.doc.set_attr(n, "style", &text),
-        }
+        write_inline(p, n, &decls);
         return Ok(());
     }
     if sheet < 0.0 {

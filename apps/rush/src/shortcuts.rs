@@ -37,6 +37,7 @@ pub enum Action {
     PrevWorkspace,
     Fullscreen,
     Devtools,
+    Screenshot,
 }
 
 /// Ação, chave no `settings.json`, nome na interface e atalhos padrão.
@@ -126,6 +127,12 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
         "devtools",
         "Ferramentas de desenvolvedor",
         &["F12", "Ctrl+Shift+I"],
+    ),
+    (
+        Action::Screenshot,
+        "screenshot",
+        "Capturar tela",
+        &["Ctrl+Shift+S"],
     ),
 ];
 

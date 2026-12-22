@@ -109,6 +109,12 @@ impl ImageStore {
         self.budget
     }
 
+    /// Muda o orçamento (a captura da página inteira precisa de todas as
+    /// imagens ao mesmo tempo). Reduzir vale a partir do próximo descarte.
+    pub fn set_budget(&mut self, bytes: usize) {
+        self.budget = bytes;
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

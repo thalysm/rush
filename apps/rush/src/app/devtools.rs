@@ -73,8 +73,12 @@ pub(super) enum Route {
 /// Roteamento pelo prefixo do método.
 pub(super) fn route(method: &str) -> Route {
     match method.split('.').next().unwrap_or("") {
-        "Network" | "Pane" => Route::Browser,
-        "Storage" if method != "Storage.session" => Route::Browser,
+        "Network" | "Pane" | "Device" => Route::Browser,
+        // O armazenamento da página é lido e escrito na própria página (ela
+        // tem a cópia viva e avisa as outras abas da origem).
+        "Storage" if !matches!(method, "Storage.local" | "Storage.session" | "Storage.edit") => {
+            Route::Browser
+        }
         _ => Route::Agent,
     }
 }
@@ -538,6 +542,10 @@ impl App {
                 self.close_devtools(tab);
                 Ok(Json::Bool(true))
             }
+            "Pane.copy" => {
+                rush_sys::clipboard_set(params.get_str("text").unwrap_or(""));
+                Ok(Json::Bool(true))
+            }
             "Pane.dock" => {
                 let dock = params.get_str("dock").unwrap_or("right");
                 let dock = if dock == "bottom" { "bottom" } else { "right" };
@@ -605,20 +613,82 @@ impl App {
                                 .with("expires", c.expires.map_or(Json::Null, Json::from))
                                 .with("secure", c.secure)
                                 .with("httpOnly", c.http_only)
+                                .with("hostOnly", c.host_only)
+                                .with("sameSite", c.same_site)
                         })
                         .collect(),
                 ))
             }
-            "Storage.local" => {
-                if origin.is_empty() || origin == "null" {
-                    return Ok(Json::Arr(Vec::new()));
-                }
-                let list = crate::storage::shared_storage().load_origin(&origin);
-                Ok(Json::Arr(
-                    list.into_iter()
-                        .map(|(k, v)| Json::Arr(vec![Json::str(k), Json::str(v)]))
-                        .collect(),
+            "Storage.setCookie" => {
+                let text = |k: &str| params.get_str(k).unwrap_or("").to_string();
+                let c = rush_net::CookieInfo {
+                    name: text("name"),
+                    value: text("value"),
+                    domain: text("domain"),
+                    path: Some(text("path"))
+                        .filter(|p| p.starts_with('/'))
+                        .unwrap_or_else(|| "/".into()),
+                    expires: params.num("expires").map(|n| n as i64),
+                    secure: params.bool("secure").unwrap_or(false),
+                    http_only: params.bool("httpOnly").unwrap_or(false),
+                    host_only: params.bool("hostOnly").unwrap_or(true),
+                    same_site: match params.get_str("sameSite").unwrap_or("") {
+                        "Strict" => "Strict",
+                        "Lax" => "Lax",
+                        "None" => "None",
+                        _ => "",
+                    },
+                };
+                let old = params.get("old").and_then(|o| {
+                    Some((o.get_str("name")?, o.get_str("domain")?, o.get_str("path")?))
+                });
+                // Um cookie de outro subdomínio do site é editado como se
+                // viesse dele.
+                let host = if c.host_only && !c.domain.is_empty() {
+                    c.domain.as_str()
+                } else {
+                    rush_core::display_host(&url)
+                };
+                let ours = self
+                    .loader
+                    .net
+                    .cookies_for_site(rush_core::display_host(&url))
+                    .iter()
+                    .any(|k| k.domain == host);
+                let from = match url.split_once("://") {
+                    Some((scheme, _)) if ours && host != rush_core::display_host(&url) => {
+                        format!("{scheme}://{host}/")
+                    }
+                    _ => url.clone(),
+                };
+                self.loader.net.edit_cookie(&from, old, &c)?;
+                Ok(Json::Bool(true))
+            }
+            "Storage.deleteCookie" => {
+                let host = rush_core::display_host(&url).to_string();
+                let (name, domain, path) = (
+                    params.get_str("name").unwrap_or(""),
+                    params.get_str("domain").unwrap_or(""),
+                    params.get_str("path").unwrap_or("/"),
+                );
+                // Só cookies do site da aba.
+                let ours = self
+                    .loader
+                    .net
+                    .cookies_for_site(&host)
+                    .iter()
+                    .any(|k| k.name == name && k.domain == domain && k.path == path);
+                Ok(Json::Bool(
+                    ours && self.loader.net.delete_cookie(name, domain, path),
                 ))
+            }
+            "Storage.clearCookies" => {
+                let host = rush_core::display_host(&url).to_string();
+                if host.is_empty() {
+                    return Err("esta página não tem cookies".into());
+                }
+                let n = self.loader.net.clear_cookies_where(None, Some(&host));
+                Ok(Json::Num(n as f64))
             }
             "Storage.inspect" => {
                 if origin.is_empty() || origin == "null" {
@@ -954,6 +1024,34 @@ impl App {
         true
     }
 
+    /// Tecla de um roteiro de teste para o painel, se ele está em foco.
+    pub(super) fn devtools_type(&mut self, ev: InputEvent) -> bool {
+        let focus = self.active_pane().is_some_and(|p| p.focus) && !self.url_focus;
+        if focus {
+            self.devtools_input(ev);
+        }
+        focus
+    }
+
+    /// Com o painel em foco, alguns atalhos do navegador são dele (a busca
+    /// na árvore em vez da busca na página). `true` se ficou com o painel.
+    pub(super) fn devtools_action(&mut self, a: crate::shortcuts::Action) -> bool {
+        let (key, ctrl) = match a {
+            crate::shortcuts::Action::Find => ("f", true),
+            _ => return false,
+        };
+        self.devtools_type(InputEvent::KeyDown {
+            key: key.into(),
+            code: String::new(),
+            text: String::new(),
+            mods: Mods {
+                ctrl,
+                ..Default::default()
+            },
+            repeat: false,
+        })
+    }
+
     /// "Inspecionar" do menu de contexto: abre o painel e escolhe o
     /// elemento sob o ponto (px CSS da página).
     pub(super) fn devtools_inspect_at(&mut self, x: f32, y: f32) {
@@ -982,6 +1080,9 @@ mod tests {
         assert_eq!(route("CSS.getMatched"), Route::Agent);
         assert_eq!(route("Runtime.evaluate"), Route::Agent);
         assert_eq!(route("Storage.session"), Route::Agent);
+        assert_eq!(route("Storage.edit"), Route::Agent);
+        assert_eq!(route("Storage.setCookie"), Route::Browser);
+        assert_eq!(route("Device.set"), Route::Browser);
         assert_eq!(route("Network.list"), Route::Browser);
         assert_eq!(route("Storage.cookies"), Route::Browser);
         assert_eq!(route("Pane.close"), Route::Browser);

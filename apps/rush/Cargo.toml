@@ -19,6 +19,7 @@ rush-css.workspace = true
 rush-dom.workspace = true
 rush-core.workspace = true
 rush-engine.workspace = true
+rush-layout.workspace = true
 rush-net.workspace = true
 rush-paint.workspace = true
 rush-html.workspace = true

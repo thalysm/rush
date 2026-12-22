@@ -307,8 +307,89 @@ impl NetLoader {
                 expires: c.expires,
                 secure: c.secure,
                 http_only: c.http_only,
+                host_only: c.host_only,
+                same_site: match c.same_site {
+                    cookies::SameSite::Unspecified => "",
+                    cookies::SameSite::None => "None",
+                    cookies::SameSite::Lax => "Lax",
+                    cookies::SameSite::Strict => "Strict",
+                },
             })
             .collect()
+    }
+
+    /// Apaga um cookie. `true` se ele existia.
+    pub fn delete_cookie(&self, name: &str, domain: &str, path: &str) -> bool {
+        let n = self
+            .inner
+            .jar()
+            .remove_where(|c| c.name == name && c.domain == domain && c.path == path);
+        if n > 0 {
+            self.inner.save_cookies();
+        }
+        n > 0
+    }
+
+    /// Cria ou troca um cookie pelas ferramentas de desenvolvedor, com as
+    /// mesmas regras de um `Set-Cookie` recebido de `url`. `old` é a chave
+    /// `(nome, domínio, caminho)` do cookie editado, que só sai se o novo
+    /// for aceito.
+    pub fn edit_cookie(
+        &self,
+        url: &str,
+        old: Option<(&str, &str, &str)>,
+        c: &CookieInfo,
+    ) -> Result<(), String> {
+        let u = Url::parse(url).map_err(|_| "endereço inválido")?;
+        let bad = |s: &str| s.contains(|ch: char| ch == ';' || ch.is_control());
+        if c.name.is_empty()
+            || c.name.contains('=')
+            || [&c.name, &c.value, &c.domain, &c.path]
+                .into_iter()
+                .any(|s| bad(s))
+        {
+            return Err("nome ou valor com caracteres não aceitos em cookies".into());
+        }
+        let mut h = format!("{}={}; Path={}", c.name, c.value, c.path);
+        if !c.host_only {
+            h.push_str(&format!("; Domain={}", c.domain));
+        }
+        let now = date::now_secs();
+        if let Some(t) = c.expires {
+            h.push_str(&format!("; Max-Age={}", t.saturating_sub(now)));
+        }
+        if c.secure {
+            h.push_str("; Secure");
+        }
+        if c.http_only {
+            h.push_str("; HttpOnly");
+        }
+        if !c.same_site.is_empty() {
+            h.push_str(&format!("; SameSite={}", c.same_site));
+        }
+        let ctx = cookies::Context {
+            http: true,
+            ..cookies::Context::script()
+        };
+        {
+            let mut jar = self.inner.jar();
+            if !jar.set(&u, &h, ctx, now) && !c.expires.is_some_and(|t| t <= now) {
+                return Err("o cookie foi recusado pelas regras do site                      (domínio, Secure ou SameSite)"
+                    .into());
+            }
+            if let Some((name, domain, path)) = old {
+                let domain_now = if c.host_only {
+                    u.host_str().unwrap_or("").to_ascii_lowercase()
+                } else {
+                    c.domain.trim_start_matches('.').to_ascii_lowercase()
+                };
+                if (name, domain, path) != (&*c.name, &*domain_now, &*c.path) {
+                    jar.remove_where(|k| k.name == name && k.domain == domain && k.path == path);
+                }
+            }
+        }
+        self.inner.save_cookies();
+        Ok(())
     }
 
     /// Apaga cookies criados desde `since_ms` (ms Unix; todos se `None`),
@@ -373,6 +454,10 @@ pub struct CookieInfo {
     pub expires: Option<i64>,
     pub secure: bool,
     pub http_only: bool,
+    /// Sem `Domain`: só vai ao próprio host.
+    pub host_only: bool,
+    /// `"Strict"`, `"Lax"`, `"None"` ou vazio (sem o atributo).
+    pub same_site: &'static str,
 }
 
 /// Site (domínio registrável) de um host; IPs e `localhost` ficam iguais.
@@ -1720,6 +1805,37 @@ mod tests {
             Some("https://b.com/p")
         );
         assert_eq!(n.resolve("https://a.com/", "javascript:void(0)"), None);
+    }
+
+    #[test]
+    fn devtools_edit_cookies_like_set_cookie() {
+        let n = NetLoader::new();
+        let url = "https://www.a.test/";
+        n.set_document_cookie(url, "x=1");
+        let mut c = n.cookies_for_site("www.a.test").remove(0);
+        assert!(c.host_only);
+        // Trocar o nome tira o antigo.
+        c.name = "novo".into();
+        c.value = "2".into();
+        c.http_only = true;
+        c.same_site = "Lax";
+        n.edit_cookie(url, Some(("x", "www.a.test", "/")), &c)
+            .unwrap();
+        assert_eq!(n.cookies_for_site("a.test"), [c.clone()]);
+        // Recusado (outro domínio): o antigo fica.
+        let mut bad = c.clone();
+        bad.host_only = false;
+        bad.domain = "b.test".into();
+        assert!(n
+            .edit_cookie(url, Some(("novo", "www.a.test", "/")), &bad)
+            .is_err());
+        // Um `;` não injeta atributos.
+        bad = c.clone();
+        bad.value = "1; Domain=a.test".into();
+        assert!(n.edit_cookie(url, None, &bad).is_err());
+        assert_eq!(n.cookie_count(), 1);
+        assert!(n.delete_cookie("novo", "www.a.test", "/"));
+        assert!(!n.delete_cookie("novo", "www.a.test", "/"));
     }
 
     #[test]

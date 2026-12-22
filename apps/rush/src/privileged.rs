@@ -40,7 +40,11 @@ const SETTINGS_JS: &str = include_str!("pages/settings.js");
 const WELCOME_HTML: &str = include_str!("pages/welcome.html");
 const HTTPS_ONLY_HTML: &str = include_str!("pages/https_only.html");
 const DEVTOOLS_HTML: &str = include_str!("pages/devtools.html");
-const DEVTOOLS_JS: &str = include_str!("pages/devtools.js");
+const DEVTOOLS_JS: &str = concat!(
+    include_str!("pages/devtools_css.js"),
+    "\n",
+    include_str!("pages/devtools.js")
+);
 /// Ferramentas de desenvolvedor (o painel encaixado; ver `app/devtools.rs`).
 pub const DEVTOOLS: &str = "about:devtools";
 

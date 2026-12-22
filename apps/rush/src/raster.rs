@@ -196,6 +196,25 @@ impl PageRaster {
     }
 }
 
+/// Pinta a parte que rola do documento em `px` (`w`×`h` px físicos), com a
+/// linha `top` do documento no alto (captura de tela).
+pub fn paint_page(
+    px: &mut [u32],
+    (w, h): (u32, u32),
+    tree: &LayoutTree,
+    scale: f32,
+    top: i32,
+    glyphs: &dyn GlyphSource,
+) {
+    let mut c = Canvas::new(px, w, h);
+    let whole = Rect::new(0.0, 0.0, w as f32, h as f32);
+    if tree.background.a < 255 {
+        c.fill_rect(whole, Color::WHITE);
+    }
+    c.fill_rect(whole, tree.background);
+    c.draw_list_parallel(&tree.items, 0.0, -(top as f32), scale, glyphs);
+}
+
 /// Arredonda para fora até px inteiros.
 pub fn snap(r: Rect) -> Rect {
     let x0 = r.x.floor();

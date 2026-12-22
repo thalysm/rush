@@ -1601,6 +1601,7 @@ dependencies = [
  "rush-html",
  "rush-image",
  "rush-ipc",
+ "rush-layout",
  "rush-media",
  "rush-mfplayer",
  "rush-net",

@@ -130,6 +130,67 @@ body.light .prop .pn { color: #c80000; }
 body.light .comp .pn { color: #c80000; }
 .comp:hover { background: var(--hover); }
 
+/* Menu, sugestões e seletor de cor (devtools_css.js). */
+.menu, .sug, .picker { position: fixed; z-index: 50; background: var(--popup); border: 1px solid var(--outline);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); }
+.menu { min-width: 210px; padding: 4px; border-radius: 10px; }
+.menu .mi { display: flex; align-items: center; height: 26px; padding: 0 10px 0 4px; border-radius: 6px;
+  white-space: nowrap; cursor: pointer; color: var(--text); font-size: 12px; }
+.menu .mi.at { background: var(--hover); }
+.menu .mi.off { opacity: 0.4; cursor: default; }
+.menu .ck { width: 20px; flex-shrink: 0; text-align: center; color: var(--accent); }
+.menu .lb { flex: 1; }
+.menu .hint { margin-left: 24px; color: var(--dim); font-size: 11px; }
+.menu .line { height: 1px; margin: 4px 6px; background: var(--card-line); }
+.sug { max-height: 190px; overflow: auto; min-width: 140px; padding: 3px; border-radius: 8px;
+  font-family: Consolas, monospace; font-size: 12px; }
+.sug div { padding: 1px 8px; line-height: 18px; border-radius: 5px; cursor: pointer; white-space: nowrap; }
+.sug div:hover { background: var(--hover); }
+.sug div.on { background: var(--accent); color: var(--on-accent); }
+.picker { width: 232px; padding: 10px; border-radius: 12px; }
+.picker .sv { position: relative; height: 130px; border-radius: 8px; cursor: crosshair; }
+.picker .sv .w, .picker .sv .b { width: 100%; height: 130px; border-radius: 8px; }
+.picker .sv .w { background: linear-gradient(to right, #fff, rgba(255, 255, 255, 0)); }
+.picker .sv .b { background: linear-gradient(to top, #000, rgba(0, 0, 0, 0)); }
+.picker .knob { position: absolute; width: 12px; height: 12px; margin: -7px 0 0 -7px; border-radius: 7px;
+  border: 2px solid #fff; box-shadow: 0 0 3px rgba(0, 0, 0, 0.6); }
+.picker .bar1 { position: relative; height: 10px; margin-top: 12px; border-radius: 5px; cursor: pointer; }
+.picker .bar1 .knob { top: 5px; }
+.picker .hue { background: linear-gradient(to right, #f00, #ff0 16.6%, #0f0 33.3%, #0ff 50%, #00f 66.6%, #f0f 83.3%, #f00); }
+.picker .alpha { background: repeating-linear-gradient(90deg, #bbb 0, #bbb 5px, #eee 5px, #eee 10px); }
+.picker .fill1 { height: 10px; border-radius: 5px; }
+.picker .foot1 { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
+.picker .now { width: 20px; height: 20px; border-radius: 6px; border: 1px solid var(--outline); flex-shrink: 0; }
+.picker .foot1 .field { flex: 1; min-width: 0; }
+.picker .foot1 .chip { border-color: var(--card-line); }
+.swatch.pick { cursor: pointer; }
+
+/* Busca, marcas da árvore e edição em bloco. */
+.find { display: none; gap: 4px; border-bottom: none; border-top: 1px solid var(--card-line); }
+.find.on { display: flex; }
+.find .field { flex: 1; min-width: 60px; }
+.find .n { color: var(--dim); font-size: 11px; white-space: nowrap; min-width: 48px; text-align: right; }
+.row.hit { background: rgba(233, 196, 106, 0.20); }
+.row.hit.sel { background: rgba(233, 196, 106, 0.38); }
+.bdg { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 6px; border: 1px solid var(--outline);
+  color: var(--dim); font-family: var(--ui); font-size: 10px; line-height: 14px; cursor: pointer; }
+.bdg:hover { color: var(--text); }
+.bdg.on { background: #925cff; border-color: #925cff; color: #fff; }
+.forced { display: inline-block; width: 7px; height: 7px; margin-left: 6px; border-radius: 4px; background: #e2703a; }
+textarea.html { width: 96%; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--accent); outline: none;
+  background: var(--field); color: var(--text); font-family: Consolas, monospace; font-size: 12px; line-height: 16px;
+  resize: none; white-space: pre; }
+.states { display: none; gap: 14px; }
+.states.on { display: flex; }
+
+/* Tabelas editáveis (cookies e armazenamento). */
+.gr .ed { cursor: text; }
+.gr .tick { cursor: pointer; }
+.gr .edit { width: 96% !important; }
+.note { padding: 6px 12px; color: #ff8c84; border-bottom: 1px solid var(--card-line); display: none; }
+body.light .note { color: #c0221a; }
+.note.on { display: block; }
+
 /* Modelo de caixa. */
 .box { margin: 14px auto; text-align: center; font-size: 11px; position: relative; }
 .bm { border: 1px dashed var(--outline); padding: 4px 14px 6px; border-radius: 3px; display: inline-block;
@@ -273,12 +334,13 @@ pre.body { margin: 0; padding: 8px 12px; white-space: pre-wrap; word-break: brea
   </div>
   <div class="sep"></div>
   <div class="tabs">
-  <div class="tab on" data-p="el"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M8 7l-5 5 5 5M16 7l5 5-5 5"/></svg>Elementos</div>
-  <div class="tab" data-p="con"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect fill="none" x="3" y="4" width="18" height="16" rx="2.5"/><path fill="none" d="M7 9l3 3-3 3M12.5 15H17"/></svg>Console<span class="badge" id="errs" style="display:none"></span><span class="badge warn" id="warns" style="display:none"></span></div>
-  <div class="tab" data-p="net"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M7 4v13M3.5 13.5 7 17l3.5-3.5M17 20V7M13.5 10.5 17 7l3.5 3.5"/></svg>Rede</div>
-  <div class="tab" data-p="app"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse fill="none" cx="12" cy="6" rx="7" ry="2.8"/><path fill="none" d="M5 6v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6M5 12v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-6"/></svg>Aplicação</div>
-  <div class="tab" data-p="perf"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg>Desempenho</div>
+  <div class="tab on" data-p="el" data-n="Elementos"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M8 7l-5 5 5 5M16 7l5 5-5 5"/></svg>Elementos</div>
+  <div class="tab" data-p="con" data-n="Console"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect fill="none" x="3" y="4" width="18" height="16" rx="2.5"/><path fill="none" d="M7 9l3 3-3 3M12.5 15H17"/></svg>Console<span class="badge" id="errs" style="display:none"></span><span class="badge warn" id="warns" style="display:none"></span></div>
+  <div class="tab" data-p="net" data-n="Rede"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M7 4v13M3.5 13.5 7 17l3.5-3.5M17 20V7M13.5 10.5 17 7l3.5 3.5"/></svg>Rede</div>
+  <div class="tab" data-p="app" data-n="Aplicação"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse fill="none" cx="12" cy="6" rx="7" ry="2.8"/><path fill="none" d="M5 6v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6M5 12v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-6"/></svg>Aplicação</div>
+  <div class="tab" data-p="perf" data-n="Desempenho"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg>Desempenho</div>
   </div>
+  <div class="ib" id="more" title="Mais abas" style="display: none">»</div>
   <div class="ib" id="dock" title="Encaixar embaixo">
     <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" id="dock-ico"><rect fill="none" x="3" y="4" width="18" height="16" rx="2.5"/><path fill="none" d="M3 14h18"/></svg>
   </div>
@@ -290,6 +352,13 @@ pre.body { margin: 0; padding: 8px 12px; white-space: pre-wrap; word-break: brea
 <div class="panel on" id="p-el">
   <div class="tree-wrap">
     <div class="fill"><div class="scroll tree" id="tree" tabindex="0"></div></div>
+    <div class="bar find" id="dom-find">
+      <input class="field" id="dom-q" spellcheck="false" placeholder="Texto, seletor CSS ou XPath">
+      <span class="n" id="dom-n"></span>
+      <div class="ib" id="dom-prev" title="Anterior (Shift+Enter)"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M6 15l6-6 6 6"/></svg></div>
+      <div class="ib" id="dom-next" title="Próximo (Enter)"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M6 9l6 6 6-6"/></svg></div>
+      <div class="ib" id="dom-x" title="Fechar a busca (Esc)"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M6 6l12 12M18 6 6 18"/></svg></div>
+    </div>
     <div class="crumbs mono" id="crumbs"></div>
   </div>
   <div class="side-wrap">
@@ -298,7 +367,13 @@ pre.body { margin: 0; padding: 8px 12px; white-space: pre-wrap; word-break: brea
       <div class="chip" data-s="computed">Calculado</div>
       <div class="chip" data-s="box">Caixa</div>
       <div class="grow"></div>
-      <input class="field" id="cfilter" placeholder="Filtrar" style="width: 120px">
+      <div class="chip" id="hov" title="Forçar estados do elemento">:hov</div>
+      <input class="field" id="cfilter" placeholder="Filtrar" style="width: 100px">
+    </div>
+    <div class="bar states" id="states">
+      <div class="check" data-f="1"><i></i>:hover</div>
+      <div class="check" data-f="2"><i></i>:active</div>
+      <div class="check" data-f="4"><i></i>:focus</div>
     </div>
     <div class="fill"><div class="scroll mono" id="side"></div></div>
   </div>
@@ -374,8 +449,13 @@ pre.body { margin: 0; padding: 8px 12px; white-space: pre-wrap; word-break: brea
       <div class="ib" id="app-refresh" title="Atualizar">
         <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg>
       </div>
+      <div class="ib" id="app-add" title="Adicionar"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M12 5v14M5 12h14"/></svg></div>
+      <div class="ib" id="app-del" title="Apagar o selecionado (Delete)"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M6 6l12 12M18 6 6 18"/></svg></div>
+      <div class="ib" id="app-clear" title="Apagar tudo desta lista"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle fill="none" cx="12" cy="12" r="8"/><path fill="none" d="M6.5 17.5l11-11"/></svg></div>
+      <input class="field" id="app-q" placeholder="Filtrar" style="width: 110px">
       <span class="dim" id="app-origin"></span>
     </div>
+    <div class="note" id="app-note"></div>
     <div class="fill"><div class="scroll" id="app-body"></div></div>
   </div>
 </div>

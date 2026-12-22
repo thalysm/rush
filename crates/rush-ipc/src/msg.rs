@@ -8,10 +8,11 @@
 
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
 use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
+use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -445,6 +446,8 @@ pub enum ToRenderer {
     /// inspecionada (JSON `{id, method, params}`; `about:devtools` manda, o
     /// navegador repassa). O JS da página nunca vê estas mensagens.
     Devtools(String),
+    /// Captura de tela (`shot.rs`).
+    Shot(ShotCmd),
 }
 
 /// Estado de reprodução de mídia enviado ao renderer.
@@ -752,6 +755,8 @@ pub enum ToBrowser {
     /// do agente das ferramentas de desenvolvedor. O navegador só repassa a
     /// um `about:devtools` ligado a esta aba; sem ninguém olhando, descarta.
     Devtools(String),
+    /// Captura de tela: elemento apontado e faixas de pixels (`shot.rs`).
+    Shot(ShotEvent),
 }
 
 // --------------------------------------------------------------- validação
@@ -1203,6 +1208,11 @@ impl ToRenderer {
                 e.str(m);
                 e.finish()
             }
+            ToRenderer::Shot(c) => {
+                let mut e = Enc::new(81);
+                crate::shot::put_cmd(&mut e, c);
+                e.finish()
+            }
             ToRenderer::Prefs(p) => {
                 let mut e = Enc::new(65);
                 e.bool(p.js);
@@ -1502,6 +1512,7 @@ impl ToRenderer {
             26 => ToRenderer::Cdm(crate::eme::get_reply(&mut d)?),
             64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
             80 => ToRenderer::Devtools(d.str(MAX_DEVTOOLS)?),
+            81 => ToRenderer::Shot(crate::shot::get_cmd(&mut d)?),
             65 => {
                 let js = d.bool()?;
                 let reduced_motion = d.bool()?;
@@ -1945,6 +1956,11 @@ impl ToBrowser {
                 e.str(m);
                 e.finish()
             }
+            ToBrowser::Shot(v) => {
+                let mut e = Enc::new(81);
+                crate::shot::put_event(&mut e, v);
+                e.finish()
+            }
             ToBrowser::Platform { id, method, args } => {
                 let mut e = Enc::new(35);
                 e.u32(*id);
@@ -2352,6 +2368,7 @@ impl ToBrowser {
             34 => ToBrowser::Cdm(crate::eme::get_request(&mut d)?),
             64 => ToBrowser::Privileged(d.str(MAX_PRIVILEGED)?),
             80 => ToBrowser::Devtools(d.str(MAX_DEVTOOLS)?),
+            81 => ToBrowser::Shot(crate::shot::get_event(&mut d)?),
             35 => {
                 let id = d.u32()?;
                 let method = d.str(crate::platform::MAX_METHOD)?;

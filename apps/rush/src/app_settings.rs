@@ -402,6 +402,9 @@ impl App {
     }
 
     pub(super) fn run_action(&mut self, a: Action) {
+        if self.devtools_action(a) {
+            return;
+        }
         // O botão da HUD equivalente afunda (e o recarregar gira).
         self.tap_for_action(a);
         match a {
@@ -454,6 +457,7 @@ impl App {
             Action::PrevWorkspace => self.cycle_workspace(-1),
             Action::Fullscreen => self.toggle_fullscreen(),
             Action::Devtools => self.toggle_devtools(),
+            Action::Screenshot => self.toggle_shot(),
         }
     }
 

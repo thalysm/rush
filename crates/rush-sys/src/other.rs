@@ -157,6 +157,10 @@ pub fn clipboard_get() -> Option<String> {
 
 pub fn clipboard_set(_text: &str) {}
 
+pub fn clipboard_set_image(_png: &[u8], _dib: &[u8]) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 pub fn enable_high_res_timer() {}
 
 pub fn open_file_dialog(_accept: &str, _multiple: bool) -> Vec<std::path::PathBuf> {

@@ -102,7 +102,7 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
 
 - Mensagem: `u32` de tamanho (little-endian) + tag + campos. Teto de 64 MiB
   por mensagem; tamanho 0 ou acima do teto é erro de enquadramento.
-- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 5`); versão diferente
+- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 6`); versão diferente
   encerra o processo.
 - Tags reservadas por frente (cada mensagem nova pega a próxima livre e sobe
   `VERSION`): `ToRenderer` 26 `Cdm` (EME), 27 `PlatformReply`, 28
@@ -110,7 +110,7 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
   `StartServiceWorker` (APIs de plataforma), 64 `Privileged` e 65 `Prefs`
   (configurações); `ToBrowser` 33 `Fullscreen`, 34 `Cdm`, 35 `Platform`, 36
   `RequestPermission`, 64 `Privileged`; 80 `Devtools` nos dois sentidos
-  (ferramentas de desenvolvedor). Dentro de `MediaCommand`, 14–21 são
+  (ferramentas de desenvolvedor) e 81 `Shot` (captura de tela). Dentro de `MediaCommand`, 14–21 são
   o MSE do caminho protegido (`ProtectedOpen` … `ProtectedAppendWindow`).
 - Ferramentas de desenvolvedor: o painel é a página interna privilegiada
   `about:devtools`, num segundo renderer encaixado no cartão da aba. Ela fala
@@ -122,6 +122,12 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
   embrulha antes de entregar só ao renderer do painel. Nada disso passa pelo
   JS da página inspecionada; o console é guardado desde o começo da carga
   (até 1000 entradas por aba) e só sai do processo com o painel ligado.
+- Captura de tela (`rush-ipc/src/shot.rs`): o navegador congela a página,
+  pergunta o elemento sob o ponteiro e pede uma faixa do documento; o
+  renderer rasteriza em faixas de até 512 linhas, uma por volta do laço
+  (o batimento continua sendo respondido), até 32 767 px de altura e
+  120 MP. Recorte, PNG, área de transferência e disco ficam no navegador:
+  o processo da página não alcança nenhum dos dois.
 - Tudo tem teto: URL 2 MiB, texto 64 KiB, 256 cabeçalhos, corpo
   64 MiB − 1 MiB, 256 retângulos, lado da superfície 16384 px, nome de tecla
   64 bytes. Contagens são conferidas contra o que ainda resta na mensagem

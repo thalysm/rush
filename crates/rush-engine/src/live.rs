@@ -466,6 +466,19 @@ impl Live {
         Some(self.restyle(page, m, now, Restyle::Only(forced), false))
     }
 
+    /// Um estado que não vem do documento (`:active`, os forçados pelas
+    /// ferramentas) mudou em `nodes`: recalcula quem pode depender deles.
+    pub fn states_changed(
+        &mut self,
+        page: &Page,
+        nodes: &[NodeId],
+        m: &dyn TextMeasurer,
+        now: f64,
+    ) -> Option<Update> {
+        let forced = rush_style::states_affected(&page.doc, nodes);
+        (!forced.is_empty()).then(|| self.restyle(page, m, now, Restyle::Only(forced), false))
+    }
+
     /// Recalcula a cascata (hover, DOM ou janela mudaram), inicia transições
     /// e decide entre remendar a display list e refazer o layout.
     fn restyle(

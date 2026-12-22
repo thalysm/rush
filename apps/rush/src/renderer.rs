@@ -473,6 +473,8 @@ impl Surface {
 }
 
 mod devtools;
+mod inspect;
+mod shot;
 
 struct PageState {
     page: Page,
@@ -558,6 +560,8 @@ static VS_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 struct Renderer {
     /// Agente das ferramentas de desenvolvedor (`renderer/devtools.rs`).
     devtools: devtools::Agent,
+    /// Captura de tela (`renderer/shot.rs`).
+    shot: shot::Shot,
     out: Arc<Out>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
@@ -725,6 +729,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         hover_link: None,
         cursor: Cursor::Default,
         rehover: false,
+        shot: shot::Shot::default(),
         epoch: Instant::now(),
         clock: FrameClock::new(120.0),
         capture: None,
@@ -948,7 +953,8 @@ fn coalesce_events(events: Vec<Event>) -> Vec<Event> {
 
 impl Renderer {
     fn now(&self) -> f64 {
-        self.epoch.elapsed().as_secs_f64() * 1000.0
+        let t = self.shot.frozen_at().unwrap_or_else(Instant::now);
+        t.saturating_duration_since(self.epoch).as_secs_f64() * 1000.0
     }
 
     fn gen(&mut self) -> u64 {
@@ -1059,6 +1065,7 @@ impl Renderer {
                 }
             }
             self.maybe_capture();
+            self.shot_step();
             self.observe_idle();
             self.devtools_tick();
         }
@@ -1091,7 +1098,15 @@ impl Renderer {
                 until = t;
             }
         };
-        if let Some(js) = self.page.as_ref().and_then(|p| p.js.as_ref()) {
+        if let Some(t) = self.shot.wake() {
+            sooner(t);
+        }
+        let running = self
+            .page
+            .as_ref()
+            .filter(|_| !self.shot.frozen())
+            .and_then(|p| p.js.as_ref());
+        if let Some(js) = running {
             if let Some(w) = js.next_wake() {
                 // Em segundo plano, timers no máximo uma vez por segundo.
                 let w = if self.visible {
@@ -1389,6 +1404,9 @@ impl Renderer {
                     let _ = self.tx.send(Event::Js);
                 }
             }
+            ToRenderer::MediaFrame { id, w, h, rgba } if self.shot.frozen() => {
+                self.shot.hold_frame(id, w, h, rgba);
+            }
             ToRenderer::MediaFrame { id, w, h, rgba } => {
                 if crate::vstats::on() {
                     let now_i = Instant::now();
@@ -1490,6 +1508,7 @@ impl Renderer {
                     }
                 }
             }
+            ToRenderer::Shot(c) => self.shot_command(c),
             // Respondidos na thread leitora.
             ToRenderer::FetchDone { .. }
             | ToRenderer::CookieValue { .. }
@@ -1521,6 +1540,7 @@ impl Renderer {
             return;
         }
         self.nav = c.nav;
+        self.shot_release();
         self.perf.reset();
         let mut media_cmds = Vec::new();
         if let Some(p) = self.page.as_mut() {
@@ -1864,6 +1884,9 @@ impl Renderer {
     }
 
     fn pump_js(&mut self) {
+        if self.shot.frozen() {
+            return;
+        }
         let visible = self.visible;
         if !visible {
             if self.last_hidden_pump.elapsed() < Duration::from_secs(1) {
@@ -2063,6 +2086,10 @@ impl Renderer {
     // ---------------------------------------------------------- entrada
 
     fn input(&mut self, ev: InputEvent) {
+        // Congelada para a captura de tela: só rola.
+        if self.shot.frozen() && !matches!(ev, InputEvent::Wheel { .. } | InputEvent::ScrollTo(_)) {
+            return;
+        }
         // Modo "selecionar elemento" das ferramentas de desenvolvedor: o
         // ponteiro é delas até o botão soltar.
         if self.devtools.inspecting || self.devtools.swallow {
@@ -2147,6 +2174,34 @@ impl Renderer {
             }
             self.absorb(up);
         }
+    }
+
+    /// Um estado de fora do documento (`:active`, forçado pelas ferramentas)
+    /// mudou em `nodes`.
+    fn states_changed(&mut self, nodes: &[rush_dom::NodeId]) {
+        if nodes.is_empty() {
+            return;
+        }
+        let now = self.now();
+        let Some(p) = self.page.as_mut() else { return };
+        let Some(live) = p.live.as_mut() else { return };
+        self.fonts.set_scope(Some(p.font_owner));
+        if let Some(up) = live.states_changed(&p.page, nodes, &self.fonts, now) {
+            if up.full {
+                if let Some(js) = p.js.as_mut() {
+                    js.sync_boxes(&p.page, live);
+                }
+            }
+            self.absorb(up);
+        }
+    }
+
+    /// Botão esquerdo apertado no ponto (`None`: soltou): `:active`.
+    fn press(&mut self, point: Option<(f32, f32)>) {
+        let Some(p) = self.page.as_ref() else { return };
+        let node = point.and_then(|(x, y)| devtools::element_at(p, x, y));
+        let changed = rush_style::state::set_pressed(&p.page.doc, &p.page.sheets, node);
+        self.states_changed(&changed);
     }
 
     fn link_at_raw(&self, x: f32, y: f32) -> Option<((String, String), bool)> {
@@ -2335,6 +2390,9 @@ impl Renderer {
         };
         let mut text_focus = false;
         let mut js_cleared_sel = false;
+        if button == Button::Left {
+            self.press(Some((x, y)));
+        }
         if let Some(p) = self.page.as_mut() {
             if let Some(js) = p.js.as_mut() {
                 self.fonts.set_scope(Some(p.font_owner));
@@ -2410,6 +2468,7 @@ impl Renderer {
         };
         let mut was_dragged = false;
         if button == Button::Left {
+            self.press(None);
             if let Some(p) = self.page.as_mut() {
                 was_dragged = p.sel_moved;
                 p.sel_dragging = false;
@@ -2569,7 +2628,7 @@ impl Renderer {
         let now = self.now();
         let vh = self.view.height;
         let mouse = self.mouse;
-        let dur = if rush_engine::prefers_reduced_motion() {
+        let dur = if rush_engine::prefers_reduced_motion() || self.shot.frozen() {
             0.0
         } else {
             dur
@@ -2618,7 +2677,11 @@ impl Renderer {
     }
 
     fn can_frame(&self) -> bool {
-        self.visible && !self.awaiting_ack && self.surface.is_some() && self.page.is_some()
+        self.visible
+            && !self.awaiting_ack
+            && self.surface.is_some()
+            && self.page.is_some()
+            && !self.shot.painting()
     }
 
     /// Há mudança à espera de um quadro.
@@ -2637,6 +2700,10 @@ impl Renderer {
 
     /// Quando a página quer o próximo quadro (rolagem suave, animações).
     fn wanted_frame(&self, now: f64) -> Option<f64> {
+        // Congelada, nada anda sozinho (e `now` não passa).
+        if self.shot.frozen() {
+            return None;
+        }
         let p = self.page.as_ref()?;
         let scroll = p.scroll.animating().then_some(now);
         let view = Rect::new(0.0, p.scroll_y, self.view.width, self.view.height);
@@ -2776,12 +2843,22 @@ impl Renderer {
 
     fn sync_viewport_images(&mut self) {
         let Some(p) = self.page.as_mut() else { return };
-        let Some(live) = p.live.as_mut() else { return };
+        if p.live.is_none() {
+            return;
+        }
         p.last_image_sync_y = Some(p.scroll_y);
         p.last_image_sync_at = Instant::now();
         p.force_image_sync = false;
         let y_min = (p.scroll_y - self.view.height).max(0.0);
         let y_max = p.scroll_y + self.view.height * 2.0;
+        self.sync_images_in(y_min, y_max);
+    }
+
+    /// Busca ou redecodifica as imagens da faixa `[y_min, y_max]` do
+    /// documento que não estão na memória.
+    fn sync_images_in(&mut self, y_min: f32, y_max: f32) {
+        let Some(p) = self.page.as_mut() else { return };
+        let Some(live) = p.live.as_mut() else { return };
         let keys = p
             .page
             .viewport_image_keys(live.styles(), live.anchors(), y_min, y_max);
@@ -3630,6 +3707,7 @@ mod tests {
             hover_link: None,
             cursor: Cursor::Default,
             rehover: false,
+            shot: shot::Shot::default(),
             epoch: Instant::now(),
             clock: FrameClock::new(60.0),
             capture: None,

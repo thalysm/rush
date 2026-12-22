@@ -37,6 +37,8 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 mod devtools;
 mod panels;
+mod script;
+mod shot;
 mod sidebar;
 
 use crate::host::{self, Host, HostEvent, Isolation};
@@ -73,6 +75,8 @@ pub enum UserEvent {
     PrivilegedReply { tab: TabId, text: String },
     /// Clique numa notificação: traz a aba do host (renderer) para a frente.
     FocusHost(u64),
+    /// Resultado de uma thread da captura de tela.
+    Shot(shot::ShotDone),
 }
 
 /// Tela cheia da janela.
@@ -342,6 +346,10 @@ pub struct App {
     ctx_seq: u32,
     /// Favoritos, downloads, permissões, espaços e painéis.
     x: panels::Extras,
+    /// Captura de tela aberta sobre a página.
+    shot: Option<Box<shot::Shot>>,
+    /// `RUSH_UI_SCRIPT`: passos que dirigem a janela em testes.
+    script: Option<script::Script>,
     compact: bool,
     peek: bool,
     scale: f32,
@@ -455,6 +463,8 @@ impl App {
             ctx_menu: None,
             ctx_seq: 0,
             x: panels::Extras::new(),
+            shot: None,
+            script: script::Script::from_env(),
             compact: false,
             peek: false,
             scale: 1.0,
@@ -764,6 +774,9 @@ impl App {
     // --------------------------------------------------------- navigation
 
     fn navigate_tab(&mut self, id: TabId, url: String, push: bool) {
+        if self.is_active(id) {
+            self.close_shot();
+        }
         let missing = self
             .tabs
             .get_mut(id)
@@ -1024,6 +1037,7 @@ impl App {
                 self.set_fullscreen(None);
             }
         }
+        self.close_shot();
         // Os pixels guardados eram da aba anterior.
         self.page_valid = false;
         self.hover_link = None;
@@ -1147,6 +1161,9 @@ impl App {
         match ev {
             HostEvent::Gone(reason) => {
                 eprintln!("rush: {reason}");
+                if active {
+                    self.close_shot();
+                }
                 #[cfg(windows)]
                 crate::overlay::unregister_host(hid);
                 self.platform_ui.host_gone(hid);
@@ -1170,6 +1187,9 @@ impl App {
             HostEvent::Msg(m) => self.on_message(id, active, m),
             HostEvent::Audio(on) => self.on_tab_audio(id, on),
             HostEvent::VideoFrame { media, image } => {
+                if self.shot_hold_frame(hid, media, &image) {
+                    return;
+                }
                 let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) else {
                     return;
                 };
@@ -1281,7 +1301,9 @@ impl App {
                     self.full = true;
                 }
                 self.request_frame();
+                self.shot_after_frame();
             }
+            ToBrowser::Shot(ev) => self.on_shot_event(id, ev),
             ToBrowser::Committed { nav, url, title } => {
                 if let Some(FullscreenMode::Page(hid)) = self.fullscreen {
                     if self.host_of_tab(id).is_some_and(|h| h.id == hid) {
@@ -1397,7 +1419,8 @@ impl App {
                     let zoom = self.active_zoom();
                     let (lw, lh) = self.logical_size();
                     let sx = (g.card.x + x * zoom).clamp(8.0, (lw - 230.0).max(8.0));
-                    let sy = (g.card.y + y * zoom).clamp(8.0, (lh - 180.0).max(8.0));
+                    let rows = if link.is_some() { 7.0 } else { 5.0 };
+                    let sy = (g.card.y + y * zoom).clamp(8.0, (lh - rows * 30.0 - 20.0).max(8.0));
                     self.ctx_menu = Some(ContextMenuState {
                         x: sx,
                         y: sy,
@@ -1926,6 +1949,10 @@ impl App {
 
     fn update_cursor(&self) {
         if let Some(w) = &self.win {
+            if let Some(icon) = self.shot_cursor() {
+                w.window.set_cursor(icon);
+                return;
+            }
             let icon = match self.hover {
                 Hit::Url => CursorIcon::Text,
                 Hit::Page => match self.page_cursor {
@@ -1943,6 +1970,9 @@ impl App {
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
         if self.x_mouse_move(x, y) {
+            return;
+        }
+        if self.shot_mouse_move(x, y) {
             return;
         }
         if self.ctx_menu.is_none() && self.devtools_mouse_move(x, y) {
@@ -2056,7 +2086,7 @@ impl App {
             let t = self.hud_target();
             self.ui_anim.press(t, Instant::now());
         }
-        if self.ctx_menu.is_none() && self.x_click(button) {
+        if self.ctx_menu.is_none() && (self.x_click(button) || self.shot_click(button)) {
             return;
         }
         if self.ctx_menu.is_none() && self.devtools_click(button) {
@@ -2240,7 +2270,7 @@ impl App {
             self.ui_anim.release_all(Instant::now());
             self.request_frame();
         }
-        if self.devtools_release(button) {
+        if self.shot_release(button) || self.devtools_release(button) {
             return;
         }
         let b = match button {
@@ -2291,7 +2321,7 @@ impl App {
             }
             return;
         }
-        if self.x_key(&ev) {
+        if self.x_key(&ev) || self.shot_key(&ev.logical_key) {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
@@ -2586,6 +2616,8 @@ impl App {
             s,
             fonts: &self.fonts,
         };
+        // Antes dos cantos: o escuro da captura também é aparado.
+        self.shot_paint_dim(&mut p, g.card);
         self.paint_card(&mut p, &g, phys, clip, region.is_none());
         let side = self
             .fullscreen
@@ -2619,6 +2651,7 @@ impl App {
             }
         }
         if region.is_none() {
+            self.shot_paint(&mut p, g.card);
             self.paint_overlays(&mut p, &g);
         }
     }
@@ -3077,7 +3110,18 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.poll_settings();
         // Notificações, pulso dos downloads e painéis: o próprio prazo.
-        let extra = self.extras_deadline();
+        let extra = [
+            self.extras_deadline(),
+            self.shot_deadline(),
+            self.script_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if self.script.as_ref().is_some_and(|s| s.quit) {
+            el.exit();
+            return;
+        }
         // A HUD só pede quadros enquanto algo se move (custo zero parada),
         // espaçados pelo ritmo de quadros desde o último pintado.
         let now = Instant::now();
@@ -3130,6 +3174,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::PrivilegedReply { tab, text } => self.send_privileged(tab, text),
+            UserEvent::Shot(d) => self.on_shot_done(d),
         }
     }
 
@@ -3192,11 +3237,7 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => (-y * WHEEL_STEP, true),
                     MouseScrollDelta::PixelDelta(p) => (-(p.y as f32) / self.scale, false),
                 };
-                if self.devtools_wheel(dy, smooth) {
-                    // Rolou o painel das ferramentas de desenvolvedor.
-                } else if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
-                    self.send_input(InputEvent::Wheel { dy, smooth }, true);
-                }
+                self.on_wheel(dy, smooth);
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -3210,6 +3251,16 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl App {
+    /// Roda do mouse: captura de tela, painel ou página, nessa ordem.
+    fn on_wheel(&mut self, dy: f32, smooth: bool) {
+        if self.shot_wheel(dy) || self.devtools_wheel(dy, smooth) {
+            return;
+        }
+        if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
+            self.send_input(InputEvent::Wheel { dy, smooth }, true);
+        }
+    }
+
     fn render(&mut self) {
         let t0 = Instant::now();
         self.sync_hud(t0);
@@ -3244,6 +3295,7 @@ impl App {
         #[cfg(windows)]
         self.sync_protected();
         self.debug_window_shot();
+        self.script_after_render();
         self.frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
         if let Some(at) = self.latency_from.take() {
             self.input_ms = at.elapsed().as_secs_f32() * 1000.0;
@@ -3260,6 +3312,7 @@ fn context_icon(a: &ContextAction) -> Option<Icon> {
         ContextAction::Back => Some(Icon::Back),
         ContextAction::Forward => Some(Icon::Forward),
         ContextAction::Reload => Some(Icon::Reload),
+        ContextAction::Screenshot => Some(Icon::Screenshot),
         _ => None,
     }
 }
@@ -3313,6 +3366,8 @@ impl App {
             self.find_bar_rect(),
             self.autocomplete_rect(),
             self.context_menu_rect(),
+            // Na captura o vídeo protegido aparece como vai sair: preto.
+            self.shot.as_ref().map(|_| g.card),
         ]
         .into_iter()
         .flatten()
@@ -3339,6 +3394,7 @@ enum ContextAction {
     Back,
     Forward,
     Reload,
+    Screenshot,
     Inspect(f32, f32),
 }
 
@@ -3404,6 +3460,11 @@ impl App {
             action: ContextAction::Reload,
         });
         items.push(ContextItem {
+            label: "Capturar tela",
+            enabled: self.page_valid && self.crashed().is_none(),
+            action: ContextAction::Screenshot,
+        });
+        items.push(ContextItem {
             label: "Inspecionar",
             enabled: true,
             action: ContextAction::Inspect(menu.page.0, menu.page.1),
@@ -3429,6 +3490,7 @@ impl App {
             ContextAction::Back => self.back(),
             ContextAction::Forward => self.forward(),
             ContextAction::Reload => self.reload(),
+            ContextAction::Screenshot => self.toggle_shot(),
             ContextAction::Inspect(x, y) => self.devtools_inspect_at(x, y),
         }
     }

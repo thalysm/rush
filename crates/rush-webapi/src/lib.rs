@@ -60,6 +60,11 @@ pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
 pub use rush_js::perf as js_perf;
+
+/// Nomes das propriedades CSS conhecidas (autocompletar das ferramentas).
+pub fn css_properties() -> &'static [&'static str] {
+    style_decl::PROPERTIES
+}
 pub use state::{
     BoxRect, DomMutation, LogFn, MediaCmd, MseSample, MseTrack, NavRequest, PickedFileData, Stats,
 };
@@ -2089,78 +2094,28 @@ fn leave_chain(from: NodeId, to: NodeId) -> Vec<NodeId> {
     })
 }
 
-fn depth_of_doc(doc: &rush_dom::Document, n: NodeId) -> usize {
-    let mut d = 0;
-    let mut cur = doc.parent(n);
-    while let Some(c) = cur {
-        d += 1;
-        cur = doc.parent(c);
-    }
-    d
-}
-
 pub(crate) fn hit_test_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -> Option<NodeId> {
-    let (_, boxes) = s.boxes.as_ref()?;
-    let styles = s.computed.as_ref().map(|(_, st)| st);
-    let (sx, sy) = s.scroll;
-    let mut best: Option<(NodeId, usize, bool)> = None;
-    for (&n, b) in boxes {
-        if n.index() >= doc.len() || !doc.is_connected(n) {
-            continue;
-        }
-        if styles
-            .and_then(|st| st.get(n))
-            .is_some_and(|cs| cs.inh().pointer_events_none)
-        {
-            continue;
-        }
-        let (px, py) = if b.fixed { (x, y) } else { (x + sx, y + sy) };
-        if px < b.x || py < b.y || px >= b.x + b.w || py >= b.y + b.h {
-            continue;
-        }
-        let depth = depth_of_doc(doc, n);
-        let better = match best {
-            None => true,
-            Some((bn, d, f)) => {
-                (b.fixed && !f) || (b.fixed == f && (depth > d || (depth == d && n.0 > bn.0)))
-            }
-        };
-        if better {
-            best = Some((n, depth, b.fixed));
-        }
-    }
-    best.map(|b| b.0)
+    hit_tests_in(s, doc, x, y).into_iter().next()
 }
 
+/// Elementos sob o ponto, do que está por cima ao de baixo, na ordem de
+/// pintura (`rush_style::hit`).
 pub(crate) fn hit_tests_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -> Vec<NodeId> {
     let Some((_, boxes)) = s.boxes.as_ref() else {
         return Vec::new();
     };
-    let styles = s.computed.as_ref().map(|(_, st)| st);
-    let (sx, sy) = s.scroll;
-    let mut hits: Vec<(NodeId, usize, bool)> = Vec::new();
-    for (&n, b) in boxes {
-        if n.index() >= doc.len() || !doc.is_connected(n) {
-            continue;
-        }
-        if styles
-            .and_then(|st| st.get(n))
-            .is_some_and(|cs| cs.inh().pointer_events_none)
-        {
-            continue;
-        }
-        let (px, py) = if b.fixed { (x, y) } else { (x + sx, y + sy) };
-        if px < b.x || py < b.y || px >= b.x + b.w || py >= b.y + b.h {
-            continue;
-        }
-        hits.push((n, depth_of_doc(doc, n), b.fixed));
-    }
-    hits.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| b.0 .0.cmp(&a.0 .0))
-    });
-    hits.into_iter().map(|(n, _, _)| n).collect()
+    let to_hit = |b: &BoxRect| rush_style::hit::HitBox {
+        rect: rush_gfx::Rect::new(b.x, b.y, b.w, b.h),
+        fixed: b.fixed,
+    };
+    rush_style::hit::hits_at(
+        doc,
+        s.computed.as_ref().map(|(_, st)| st),
+        &mut boxes.iter().map(|(&n, b)| (n, to_hit(b))),
+        &|n| boxes.get(&n).map(to_hit),
+        (x, y),
+        s.scroll,
+    )
 }
 
 fn is_fixed(page: &Page, styles: &rush_style::Styles, n: NodeId) -> bool {

@@ -21,6 +21,7 @@
 //! translação e linhas de grid explícitas.
 
 mod lines;
+pub mod probe;
 pub mod selection;
 
 pub use selection::{
@@ -6069,6 +6070,7 @@ impl<'a> Lay<'a> {
         // altura com margens).
         let mut spanning: Vec<(usize, f32, f32)> = Vec::new();
         let mut row_top = Vec::with_capacity(rows);
+        let mut row_size = Vec::with_capacity(rows);
         let mut cy = y;
         for row in 0..rows {
             row_top.push(cy);
@@ -6232,11 +6234,20 @@ impl<'a> Lay<'a> {
                 })
                 .collect();
             self.reflow(&placed, &acts);
+            row_size.push(row_h);
             cy += row_h;
             if row + 1 < rows {
                 cy += s.row_gap;
             }
         }
+        probe::record(node, || probe::GridLines {
+            cols: col_x.iter().copied().zip(size.iter().copied()).collect(),
+            rows: row_top
+                .iter()
+                .map(|t| t - y)
+                .zip(row_size.iter().copied())
+                .collect(),
+        });
         let elastic = (0..rows).filter(|&r| stretchy(r) > 0.0).count();
         (cy - y, elastic)
     }
