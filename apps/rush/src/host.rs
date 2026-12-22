@@ -794,7 +794,8 @@ fn spawn_reader(
 /// `about:downloads` (o processo já passou pela trava de origem).
 fn is_data_call(shared: &Shared, text: &str) -> bool {
     let lock = shared.lock.lock().ok().and_then(|l| l.clone());
-    lock.as_deref().is_some_and(crate::internal_api::is_internal)
+    lock.as_deref()
+        .is_some_and(crate::internal_api::is_internal)
         && crate::internal_api::is_call(text)
 }
 

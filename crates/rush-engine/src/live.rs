@@ -166,6 +166,10 @@ pub struct Live {
     colors: Vec<ColorSlot>,
     /// Elementos com camada preparada / com cores preparadas (por prop).
     layer_nodes: HashSet<NodeId>,
+    /// Elementos animados pelo JS que já pediram um layout para ganhar
+    /// camada (um pedido por elemento: se o layout não der camada, ex.
+    /// `display: none`, os quadros seguintes não refazem o layout).
+    promoted: HashSet<NodeId>,
     /// Pediram camada mas não pintaram nada (imagem ainda sem dados...):
     /// mudar transformação/opacidade deles não aparece, então não pede
     /// layout. O layout seguinte (quando a imagem chega) prepara de novo.
@@ -177,9 +181,19 @@ pub struct Live {
     /// quadros seguintes só remendam, como a promoção de camadas do Chrome.
     /// Bits: [`HOT_LAYER`], [`HOT_COLOR`], [`HOT_SHADOW`].
     hot: HashMap<NodeId, u8>,
-    /// Alguma mudança do DOM além do atributo `style` desde o último
-    /// cálculo de [`Live::sensitive`] (classes, filhos, outros atributos).
-    sensitive_stale: bool,
+    /// Elementos cujo casamento de seletores pode ter mudado (classes,
+    /// filhos, outros atributos) desde o último cálculo de
+    /// [`Live::sensitive`] e dos alvos de pintura do hover.
+    match_dirty: Vec<NodeId>,
+    /// Recalcular esses conjuntos no documento inteiro.
+    match_all: bool,
+    /// Alvos de hover que mudam camada (transformação/opacidade/filtro) e
+    /// cor, em ordem de id (ver [`anim::HoverIndex::paint_subjects`]).
+    hover_layers: Vec<NodeId>,
+    hover_colors: Vec<NodeId>,
+    /// Até onde a troca de um atributo alcança (conjuntos de invalidação
+    /// das folhas correntes).
+    invalidation: rush_style::Invalidation,
     box_scrolls: HashMap<NodeId, [f32; 2]>,
     sticky_offsets: HashMap<NodeId, (f32, f32)>,
     last_view: Rect,
@@ -242,6 +256,10 @@ impl Live {
         let sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
         let (base, memo) = anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &[]);
         let hover_index = anim::HoverIndex::new(&page.sheets);
+        let (mut hover_layers, mut hover_colors) = hover_index.paint_subjects(&page.doc);
+        hover_layers.sort_unstable();
+        hover_colors.sort_unstable();
+        let invalidation = rush_style::Invalidation::new(&page.sheets);
         let style_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let mut live = Live {
             tree: LayoutTree {
@@ -266,10 +284,15 @@ impl Live {
             layers: Vec::new(),
             colors: Vec::new(),
             layer_nodes: HashSet::new(),
+            promoted: HashSet::new(),
             blank_layers: HashSet::new(),
             color_nodes: HashSet::new(),
             hot: HashMap::new(),
-            sensitive_stale: false,
+            match_dirty: Vec::new(),
+            match_all: false,
+            hover_layers,
+            hover_colors,
+            invalidation,
             box_scrolls: HashMap::new(),
             sticky_offsets: HashMap::new(),
             last_view: Rect::new(0.0, 0.0, width, height),
@@ -296,6 +319,7 @@ impl Live {
         self.layout_cache.clear();
         let c = ctx(width, height);
         self.sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
+        self.match_dirty.clear();
         self.restyle(page, m, now, Restyle::Full, true);
     }
 
@@ -315,23 +339,98 @@ impl Live {
     /// O atributo `name` de `node` mudou (DOM): o próximo quadro recalcula
     /// o estilo de quem pode depender dele. `style` só afeta o próprio
     /// elemento (e quem herda dele); os outros podem casar seletores de
-    /// descendentes e de irmãos seguintes.
+    /// descendentes e de irmãos seguintes. Sem saber o valor antigo, vale o
+    /// alcance mais largo (veja [`Live::invalidate_change`]).
     pub fn invalidate_attr(&mut self, page: &Page, node: NodeId, name: &str) {
+        if name.eq_ignore_ascii_case("style") {
+            let c = rush_dom::AttrChange::new("style", None, None);
+            self.invalidate_change(page, node, Some(&c));
+        } else {
+            self.invalidate_change(page, node, None);
+        }
+    }
+
+    /// Um atributo de `node` mudou (`detail` do diário do documento): o
+    /// próximo quadro recalcula só quem os conjuntos de invalidação das
+    /// folhas dizem que pode mudar (a troca de `opacity-0` por
+    /// `opacity-100` num slide recalcula o slide; a de `group` ou `dark`,
+    /// a subárvore; a de `peer`, também os irmãos seguintes).
+    pub fn invalidate_change(
+        &mut self,
+        page: &Page,
+        node: NodeId,
+        detail: Option<&rush_dom::AttrChange>,
+    ) {
         let doc = &page.doc;
         self.layout_cache.invalidate_node(doc, node);
-        if name.eq_ignore_ascii_case("style") {
+        let style_only = detail.is_some_and(|d| d.name.eq_ignore_ascii_case("style"));
+        let scope = if self.sheets_changed {
+            // A cascata inteira já vem aí.
+            rush_style::Scope::Node
+        } else {
+            self.invalidation.scope(detail)
+        };
+        if style_only && scope == rush_style::Scope::Node {
             self.pending.push(node);
             return;
         }
-        self.sensitive_stale = true;
+        if scope == rush_style::Scope::Document {
+            if damage_debug() {
+                eprintln!("[live] atributo com alcance no documento inteiro (:has)");
+            }
+            self.sheets_changed = true;
+            self.match_all = true;
+            return;
+        }
+        let start = self.pending.len();
         self.pending.push(node);
-        self.pending.extend(doc.descendants(node));
-        let mut sib = doc.next_element_sibling(node);
-        while let Some(s) = sib {
-            self.layout_cache.invalidate_node(doc, s);
-            self.pending.push(s);
-            self.pending.extend(doc.descendants(s));
-            sib = doc.next_element_sibling(s);
+        if scope >= rush_style::Scope::Subtree {
+            self.pending.extend(doc.descendants(node));
+        }
+        if scope >= rush_style::Scope::Siblings {
+            let mut sib = doc.next_element_sibling(node);
+            while let Some(s) = sib {
+                self.layout_cache.invalidate_node(doc, s);
+                self.pending.push(s);
+                self.pending.extend(doc.descendants(s));
+                sib = doc.next_element_sibling(s);
+            }
+        }
+        if self.invalidation.attr_reaches_ancestors(detail) {
+            self.push_has_context(doc, node);
+        }
+        if damage_debug() && scope > rush_style::Scope::Node {
+            eprintln!(
+                "[live] atributo {:?} {:?} em <{} class=\"{}\">: {:?}, {} nós",
+                detail.map(|d| &*d.name),
+                detail.map(|d| &d.tokens),
+                doc.tag(node).unwrap_or("?"),
+                doc.element(node)
+                    .and_then(|e| e.attr("class"))
+                    .map_or("", |c| &c[..c.len().min(60)]),
+                scope,
+                self.pending.len() - start
+            );
+        }
+        if !style_only {
+            self.match_dirty.extend_from_slice(&self.pending[start..]);
+        }
+    }
+
+    /// `:has()` no sujeito de alguma regra: os ancestrais de `node` e os
+    /// irmãos anteriores (dele e deles) podem passar a casar.
+    fn push_has_context(&mut self, doc: &rush_dom::Document, node: NodeId) {
+        let mut cur = Some(node);
+        while let Some(c) = cur {
+            let mut sib = doc.prev_element_sibling(c);
+            while let Some(x) = sib {
+                self.pending.push(x);
+                sib = doc.prev_element_sibling(x);
+            }
+            cur = doc.parent(c);
+            if let Some(p) = cur.filter(|p| doc.element(*p).is_some()) {
+                self.pending.push(p);
+            }
         }
     }
 
@@ -345,15 +444,53 @@ impl Live {
                 .and_then(|e| e.attr("class"))
                 .unwrap_or("");
             eprintln!(
-                "[live] subárvore <{} class=\"{}\">",
+                "[live] subárvore <{} class=\"{}\">: {} nós",
                 page.doc.tag(node).unwrap_or("#text"),
-                &class[..class.len().min(80)]
+                &class[..class.len().min(80)],
+                page.doc.descendants(node).count() + 1
             );
         }
-        self.sensitive_stale = true;
         self.layout_cache.invalidate_node(&page.doc, node);
+        let start = self.pending.len();
         self.pending.push(node);
         self.pending.extend(page.doc.descendants(node));
+        if self.invalidation.children_reach_ancestors() {
+            self.push_has_context(&page.doc, node);
+        }
+        self.match_dirty.extend_from_slice(&self.pending[start..]);
+        self.stale = true;
+    }
+
+    /// A lista de filhos (ou o texto) de `node` mudou: recalcula o nó e a
+    /// posição dos filhos entre os irmãos; as subárvores dos filhos só se
+    /// alguma regra depende dessa posição lá embaixo (`li:first-child .x`,
+    /// `:has()`). Filhos inseridos vêm do diário como subárvores novas
+    /// ([`Live::invalidate_subtree`]). Antes, inserir o rodapé de um app
+    /// React recalculava a página inteira (o pai era a raiz do app).
+    pub fn invalidate_children(&mut self, page: &Page, node: NodeId) {
+        if !self.sheets_changed && self.invalidation.children_flip_deep_has(&page.doc, node) {
+            if damage_debug() {
+                eprintln!("[live] filhos podem virar um :has() fora do sujeito: cascata inteira");
+            }
+            self.layout_cache.clear();
+            self.sheets_changed = true;
+            self.match_all = true;
+            self.stale = true;
+            return;
+        }
+        if self.invalidation.children_reach_subtrees() {
+            self.invalidate_subtree(page, node);
+            return;
+        }
+        let doc = &page.doc;
+        self.layout_cache.invalidate_node(doc, node);
+        let start = self.pending.len();
+        self.pending.push(node);
+        self.pending.extend(doc.element_children(node));
+        if self.invalidation.children_reach_ancestors() {
+            self.push_has_context(doc, node);
+        }
+        self.match_dirty.extend_from_slice(&self.pending[start..]);
         self.stale = true;
     }
 
@@ -361,6 +498,7 @@ impl Live {
     pub fn invalidate_style_sheets(&mut self) {
         self.layout_cache.clear();
         self.sheets_changed = true;
+        self.match_all = true;
     }
 
     /// O documento mudou pelo JS: refaz cascata e layout preservando
@@ -371,6 +509,7 @@ impl Live {
         }
         self.layout_cache.clear();
         self.sheets_changed = true;
+        self.match_all = true;
         self.stale = true;
     }
 
@@ -382,13 +521,26 @@ impl Live {
     /// Recalcula o que [`Live::invalidate_attr`] e afins pediram.
     fn flush_dom(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) -> Update {
         let c = ctx(self.width, self.height);
-        // Só `style` mudou (animação por JS): quem tem `:hover` é o mesmo.
-        if std::mem::take(&mut self.sensitive_stale) || self.sheets_changed {
-            self.sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
-        }
-        if std::mem::take(&mut self.sheets_changed) {
-            self.pending.clear();
+        let full = std::mem::take(&mut self.sheets_changed);
+        if full {
+            self.invalidation = rush_style::Invalidation::new(&page.sheets);
+            if damage_debug() {
+                if let Some(r) = self.invalidation.reason() {
+                    eprintln!(
+                        "[live] filhos alcançam subárvores por: {}",
+                        &r[..r.len().min(600)]
+                    );
+                }
+            }
             self.hover_index = anim::HoverIndex::new(&page.sheets);
+            self.match_all = true;
+        }
+        self.update_match_sets(page, &c);
+        if full {
+            if damage_debug() {
+                eprintln!("[live] cascata inteira (folhas ou documento inteiro mudaram)");
+            }
+            self.pending.clear();
             return self.restyle(page, m, now, Restyle::Full, false);
         }
         let mut forced = std::mem::take(&mut self.pending);
@@ -406,6 +558,56 @@ impl Live {
             );
         }
         up
+    }
+
+    /// Atualiza quem tem `:hover` e os alvos de pintura do hover: no
+    /// documento inteiro quando as folhas mudaram, senão só entre os
+    /// elementos cujo casamento pode ter mudado (antes era o documento
+    /// inteiro a cada mudança de classe ou de filhos: ~10% da CPU de uma
+    /// página React parada).
+    fn update_match_sets(&mut self, page: &Page, c: &StyleContext) {
+        let doc = &page.doc;
+        if std::mem::take(&mut self.match_all) {
+            self.match_dirty.clear();
+            self.sensitive = anim::hover_sensitive(doc, &page.sheets, c);
+            let (mut l, mut k) = self.hover_index.paint_subjects(doc);
+            l.sort_unstable();
+            k.sort_unstable();
+            self.hover_layers = l;
+            self.hover_colors = k;
+            return;
+        }
+        if self.match_dirty.is_empty() {
+            return;
+        }
+        let mut dirty = std::mem::take(&mut self.match_dirty);
+        dirty.sort_unstable();
+        dirty.dedup();
+        // Fora: os recalculados e os que saíram do documento.
+        let keep = |n: &NodeId| dirty.binary_search(n).is_err() && doc.is_connected(*n);
+        self.sensitive.retain(keep);
+        self.hover_layers.retain(keep);
+        self.hover_colors.retain(keep);
+        let live: Vec<NodeId> = dirty
+            .iter()
+            .copied()
+            .filter(|&n| doc.element(n).is_some() && doc.is_connected(n))
+            .collect();
+        let sens = anim::hover_sensitive_in(doc, &page.sheets, c, live.iter().copied());
+        let (l, k) = self
+            .hover_index
+            .paint_subjects_in(doc, live.iter().copied());
+        for (set, add) in [
+            (&mut self.sensitive, sens),
+            (&mut self.hover_layers, l),
+            (&mut self.hover_colors, k),
+        ] {
+            set.extend(add);
+            set.sort_unstable();
+            set.dedup();
+        }
+        // `sensitive` sai em ordem de documento (quem consulta só testa
+        // pertinência e caixas).
     }
 
     /// Elementos cujo `:hover` pode mudar algum estilo (ferramentas e testes).
@@ -528,7 +730,31 @@ impl Live {
                 };
                 anim::update_transitions(&mut st.trans, old, cur, now, &current, bx);
             }
+            let was_hot = self.hot.get(&n).is_some_and(|h| h & HOT_LAYER != 0);
             mark_hot(&mut self.hot, page, n, old, cur);
+            // Segunda mudança de opacidade/transformação feita pelo JS num
+            // elemento ainda sem camada (o `framer-motion` animando o
+            // brilho do atlastreino.com a cada quadro): um layout agora
+            // prepara a camada, e os quadros seguintes só a compõem em vez
+            // de repintar tudo o que ela cobre. A primeira mudança só
+            // marca: um elemento que muda uma vez não custa um layout.
+            if !relayout
+                && was_hot
+                && paint_only_change(old, cur) & HOT_LAYER != 0
+                && !self.layer_nodes.contains(&n)
+                && !self.blank_layers.contains(&n)
+                && !inside_svg(page, n)
+                && self.promoted.len() < MAX_HOT
+                && self.promoted.insert(n)
+            {
+                relayout = true;
+                if debug_enabled() {
+                    eprintln!(
+                        "[live] layout para dar camada a <{}> animado pelo JS",
+                        doc.tag(n).unwrap_or("?")
+                    );
+                }
+            }
             if !relayout && !self.can_patch(page, n, old, cur) {
                 relayout = true;
                 if debug_enabled() {
@@ -736,6 +962,7 @@ impl Live {
         self.state
             .retain(|n, s| alive(n) && (!s.anims.is_empty() || !s.trans.is_empty()));
         self.hot.retain(|n, _| alive(n));
+        self.promoted.retain(|n| alive(n));
         started.dedup();
         started
     }
@@ -1097,6 +1324,8 @@ impl Live {
 
     /// Refaz o layout com as marcas e aplica os valores de `now`.
     fn layout(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) {
+        let c = ctx(self.width, self.height);
+        self.update_match_sets(page, &c);
         // `ch`/`ex`/`cap`/`ic` com fonte ainda sem medida usaram valores de
         // reserva: mede e refaz a cascata (só na primeira vez de cada fonte).
         if rush_style::measure_missing_fonts(m) {
@@ -1164,16 +1393,16 @@ impl Live {
         let sensitive: HashSet<NodeId> = self.sensitive.iter().copied().collect();
         // Alvos de hover que mudam transformação/opacidade/filtro: camada
         // pronta desde já, para o hover (e a transição dele) só remendar.
-        let (hover_layers, hover_colors) = self.hover_index.paint_subjects(doc);
+        // Guardados entre layouts (ver `update_match_sets`).
         if debug_enabled() {
             eprintln!(
                 "[live] hover prepara {} camadas e {} cores",
-                hover_layers.len(),
-                hover_colors.len()
+                self.hover_layers.len(),
+                self.hover_colors.len()
             );
         }
-        let hover_layers: HashSet<NodeId> = hover_layers.into_iter().collect();
-        let hover_colors: HashSet<NodeId> = hover_colors.into_iter().collect();
+        let hover_layers: HashSet<NodeId> = self.hover_layers.iter().copied().collect();
+        let hover_colors: HashSet<NodeId> = self.hover_colors.iter().copied().collect();
         // Contêineres de `@container`: o motor mede as caixas deles.
         let containers: HashSet<NodeId> = if rush_style::uses_containers(&page.sheets) {
             rush_style::container_elements(doc, &self.base)

@@ -131,6 +131,9 @@ impl App {
         if let Some(w) = &self.win {
             w.window.set_theme(self.cfg.window_theme());
         }
+        if old.appearance.top_bar != s.appearance.top_bar {
+            self.apply_top_bar();
+        }
         let prefs = self.cfg.renderer_prefs();
         if prefs != renderer_prefs_of(&old) {
             for t in self.tabs.iter() {
@@ -453,6 +456,7 @@ impl App {
             Action::NextWorkspace => self.cycle_workspace(1),
             Action::PrevWorkspace => self.cycle_workspace(-1),
             Action::Fullscreen => self.toggle_fullscreen(),
+            Action::Print => self.open_print(),
             Action::Devtools => self.toggle_devtools(),
         }
     }

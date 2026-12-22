@@ -58,6 +58,17 @@ pub fn compute_styles_hover(
 /// inclusive dentro de `:is()`/`:where()`/`:not()` (o `group-hover:` do
 /// Tailwind marca o `.group`, não o alvo).
 pub fn hover_sensitive(doc: &Document, author: &[Stylesheet], ctx: &StyleContext) -> Vec<NodeId> {
+    hover_sensitive_in(doc, author, ctx, doc.descendants(NodeId::ROOT))
+}
+
+/// Como [`hover_sensitive`], só entre `nodes` (os que mudaram desde o
+/// último cálculo: o resto do conjunto continua valendo).
+pub fn hover_sensitive_in(
+    doc: &Document,
+    author: &[Stylesheet],
+    ctx: &StyleContext,
+    nodes: impl Iterator<Item = NodeId>,
+) -> Vec<NodeId> {
     let env = MediaEnv {
         width: ctx.viewport_w,
         height: ctx.viewport_h,
@@ -106,8 +117,7 @@ pub fn hover_sensitive(doc: &Document, author: &[Stylesheet], ctx: &StyleContext
         }
     }
     HOVER_ALL.with(|a| a.set(true));
-    let out = doc
-        .descendants(NodeId::ROOT)
+    let out = nodes
         .filter(|&n| doc.element(n).is_some())
         .filter(|&n| uniq.iter().any(|c| crate::match_compound(doc, c, n)))
         .collect();
@@ -243,12 +253,21 @@ impl HoverIndex {
     /// que ele pode mudar de cor (em ordem de documento): com camada e cores
     /// marcadas desde o layout, o hover só remenda a display list.
     pub fn paint_subjects(&self, doc: &Document) -> (Vec<NodeId>, Vec<NodeId>) {
+        self.paint_subjects_in(doc, doc.descendants(NodeId::ROOT))
+    }
+
+    /// Como [`HoverIndex::paint_subjects`], só entre `nodes`.
+    pub fn paint_subjects_in(
+        &self,
+        doc: &Document,
+        nodes: impl Iterator<Item = NodeId>,
+    ) -> (Vec<NodeId>, Vec<NodeId>) {
         let (mut layer, mut color) = (Vec::new(), Vec::new());
         let rules: Vec<&HoverRule> = self.rules.iter().filter(|r| r.layer || r.color).collect();
         if rules.is_empty() {
             return (layer, color);
         }
-        for n in doc.descendants(NodeId::ROOT) {
+        for n in nodes {
             if doc.element(n).is_none() {
                 continue;
             }

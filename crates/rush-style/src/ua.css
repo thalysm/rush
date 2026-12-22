@@ -100,3 +100,8 @@ dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto;
   border: 1.5px solid black; padding: 0.25em; overflow: auto; background-color: white; color: black; }
 fieldset { border: 2px solid #c0c0c0; padding: 0.35em 0.75em 0.625em; margin-left: 2px; margin-right: 2px; }
+/* Impressão (folha de exemplo do CSS 2.1, como Firefox e Chrome): título
+   não fica sozinho no pé da página. */
+@media print {
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+}

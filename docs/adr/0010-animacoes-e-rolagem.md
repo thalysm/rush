@@ -117,4 +117,20 @@ quadros da janela e confere o raster incremental contra uma pintura nova.
   couber nos remendos (no atlastreino.com ainda 19 de 64 trocas mudam caixas).
 - `background-size` e propriedades não listadas acima não animam.
 - O cache de bitmaps custa memória (até 64 MiB por thread); camadas vivas maiores que
-  4 Mi pixels e grupos maiores que 6 Mi pixels caem na pintura de sempre.
+  4 Mi pixels e grupos maiores que 6 Mi pixels caem na pintura de sempre. Com 16 MiB a
+  troca de slide do tikritica.com (duas camadas de ~4,5 MiB num degrau acima da tela,
+  mais os grupos) expulsava as entradas a cada quadro.
+- Camada viva com filtro animado (`blur()` que diminui numa troca de slide): o conteúdo
+  sem filtro fica num bitmap próprio (folga de 16 px CSS por degrau acima da margem do
+  filtro) e só o filtro é refeito por quadro. Camada parada com máscara, filtro ou
+  muitos itens (a grade com `mask-image` sob o brilho do atlastreino.com) também guarda
+  o bitmap final: repintar o que anima por cima dela não a rasteriza de novo.
+- Elemento cuja opacidade/transformação o JS muda a cada quadro (framer-motion) ganha
+  camada na segunda mudança (um layout por elemento, no máximo 512).
+- Invalidação de estilo por conjuntos (`rush_style::Invalidation`, como o
+  `RuleFeatureSet` do Blink): classe, id e atributo que só aparecem no sujeito dos
+  seletores recalculam só o nó; os que aparecem à esquerda de um combinador de
+  descendente/irmão alcançam a subárvore ou os irmãos seguintes; `:has()` no sujeito
+  invalida ancestrais e irmãos anteriores, e fora do sujeito só refaz tudo quando a
+  lista de filhos de quem casa o composto muda. O diário do `rush_dom::Document`
+  registra, por atributo, os tokens de classe que mudaram.
