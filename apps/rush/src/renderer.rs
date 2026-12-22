@@ -437,6 +437,8 @@ enum Event {
     Fonts {
         nav: u64,
         fonts: Vec<WebFont>,
+        /// Pedidas depois da carga ([`Renderer::queue_dynamic_images`]).
+        dynamic: bool,
     },
     LoadDone {
         nav: u64,
@@ -1227,8 +1229,15 @@ impl Renderer {
                     }
                 }
             }
-            Event::Fonts { nav, fonts } => {
+            Event::Fonts {
+                nav,
+                fonts,
+                dynamic,
+            } => {
                 if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
+                    if dynamic {
+                        p.pending_images = p.pending_images.saturating_sub(1);
+                    }
                     let n = webfonts::register(&self.fonts, p.font_owner, fonts);
                     if n > 0 {
                         p.page.stats.fonts += n;
@@ -1907,6 +1916,34 @@ impl Renderer {
             return;
         }
         p.images_dirty = false;
+        // O conteúdo criado por JS também estreia pesos e famílias.
+        if !webfonts::disabled() {
+            let styles = p.live.as_ref().map(Live::styles);
+            let fonts = p.page.font_requests_unseen(styles, &p.requested_images);
+            if !fonts.is_empty() {
+                p.requested_images.extend(fonts.iter().map(|f| f.key()));
+                p.pending_images += 1;
+                let nav = self.nav;
+                let loader = self.loader.clone();
+                let tx = self.tx.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("rush-dyn-fonts".into())
+                    .spawn(move || {
+                        let fonts = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            rush_engine::fetch_fonts(&fonts, &*loader)
+                        }))
+                        .unwrap_or_default();
+                        let _ = tx.send(Event::Fonts {
+                            nav,
+                            fonts,
+                            dynamic: true,
+                        });
+                    });
+                if spawned.is_err() {
+                    p.pending_images = p.pending_images.saturating_sub(1);
+                }
+            }
+        }
         let mut reqs = p.page.image_requests_unseen(
             p.live.as_ref().map(Live::styles),
             &*self.loader,
@@ -3489,7 +3526,11 @@ fn load(nav: u64, url: String, error: Option<String>, loader: Arc<IpcLoader>, tx
         fonts
     };
     let t0 = Instant::now();
-    let requested_images: HashSet<String> = images.iter().map(|r| r.key.clone()).collect();
+    let requested_images: HashSet<String> = images
+        .iter()
+        .map(|r| r.key.clone())
+        .chain(fonts.iter().map(|f| f.key()))
+        .collect();
     let mut loaded = Some((url, result, requested_images));
     webfonts::fetch_all(
         loader,
@@ -3518,6 +3559,7 @@ fn load(nav: u64, url: String, error: Option<String>, loader: Arc<IpcLoader>, tx
                 Fetch::Late(f) => Event::Fonts {
                     nav,
                     fonts: vec![f],
+                    dynamic: false,
                 },
                 Fetch::Images(images) => Event::Images {
                     nav,

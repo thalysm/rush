@@ -303,6 +303,14 @@ pub struct FontRequest {
     pub referrer: Option<String>,
 }
 
+impl FontRequest {
+    /// Identifica o pedido entre os já feitos pela página. O prefixo deixa
+    /// guardar no mesmo conjunto das chaves de imagens.
+    pub fn key(&self) -> String {
+        format!("font:{:?}{:?}", self.source, self.desc)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum FontData {
     /// Bytes sfnt (TrueType/OpenType), já sem WOFF/WOFF2.
@@ -645,6 +653,26 @@ impl Page {
         self.font_requests_with(&self.default_styles())
     }
 
+    /// Faces que a página passou a usar depois da carga (conteúdo ou folhas
+    /// criados por JS) e que não estão em `seen` (ver [`FontRequest::key`]).
+    pub fn font_requests_unseen(
+        &self,
+        styles: Option<&Styles>,
+        seen: &HashSet<String>,
+    ) -> Vec<FontRequest> {
+        // Tudo já pedido, ou nada a pedir: nem percorre o documento.
+        let faces: usize = self.sheets.iter().map(|s| s.font_faces.len()).sum();
+        if faces == 0 || seen.iter().filter(|k| k.starts_with("font:")).count() >= faces {
+            return Vec::new();
+        }
+        let mut reqs = match styles {
+            Some(s) => self.font_requests_with(s),
+            None => self.font_requests_with(&self.default_styles()),
+        };
+        reqs.retain(|r| !seen.contains(&r.key()));
+        reqs
+    }
+
     fn font_requests_with(&self, styles: &Styles) -> Vec<FontRequest> {
         let env = MediaEnv {
             width: 1280.0,
@@ -756,7 +784,7 @@ impl Page {
             .collect();
         // Mesma URL e descritores repetidos (folha incluída duas vezes).
         let mut seen = HashSet::new();
-        out.retain(|r| seen.insert(format!("{:?}{:?}", r.source, r.desc)));
+        out.retain(|r| seen.insert(r.key()));
         // Fatia latina primeiro.
         out.sort_by_key(|r| !r.desc.ranges.contains('a' as u32));
         out.truncate(MAX_FONTS);
@@ -1786,6 +1814,19 @@ mod tests {
             ],
             "{reqs:#?}"
         );
+        // Conteúdo novo (um script) pede só a face que faltava.
+        let seen: HashSet<String> = reqs.iter().map(FontRequest::key).collect();
+        assert!(page.font_requests_unseen(None, &seen).is_empty());
+        let mut page = page;
+        let body = page
+            .doc
+            .descendants(NodeId::ROOT)
+            .find(|&n| page.doc.is_tag(n, "b"))
+            .unwrap();
+        page.doc.set_attr(body, "style", "font-weight:900");
+        let new = page.font_requests_unseen(None, &seen);
+        assert_eq!(new.len(), 1, "{new:#?}");
+        assert_eq!(new[0].desc.weight, (900, 900));
         assert_eq!(reqs[1].desc.weight, (700, 700));
         assert!((reqs[2].desc.size_adjust - 1.1).abs() < 1e-6);
         assert_eq!(reqs[0].desc.family, rush_gfx::family::id("P"));
