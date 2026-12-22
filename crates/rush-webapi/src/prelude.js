@@ -2273,6 +2273,7 @@
       case 'input':
         var form = el.form;
         if (type === 'file' && el.localName === 'input') { N.pickFile(el); return; }
+        if (type === 'color' && el.localName === 'input') { if (hasActivation()) N.openPicker(el); return; }
         if (form && (type === 'submit' || type === 'image')) { if (form.isConnected) submitForm(form, el); }
         else if (form && type === 'reset') form.reset();
         else runCommand(el);
@@ -3324,6 +3325,7 @@
       return clickOn(target, init ? function () { return trusted(G.PointerEvent, 'click', init); } : trustedClick, byUser);
     },
     implicitSubmit: implicitSubmit,
+    stepField: stepField,
     escape: escapeCloses,
     detailsToggle: function (el, open) {
       if (open && el.name) {

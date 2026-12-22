@@ -1071,7 +1071,7 @@ fn has_child_nodes(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     Ok(Value::Bool(with(|s| s.doc.first_child(id).is_some())))
 }
 
-fn node_arg(rt: &mut Runtime, args: &[Value], i: usize) -> Result<NodeId, Value> {
+pub(crate) fn node_arg(rt: &mut Runtime, args: &[Value], i: usize) -> Result<NodeId, Value> {
     node_of(rt, arg(args, i)).ok_or_else(|| {
         rt.type_error("Failed to execute on 'Node': parameter is not of type 'Node'.")
     })
@@ -1965,14 +1965,18 @@ pub(crate) fn editable_text(s: &State, id: NodeId) -> String {
 pub(crate) fn set_editable_text(rt: &mut Runtime, id: NodeId, text: &str) {
     let tag = with(|s| s.doc.tag(id).map(str::to_string));
     match tag.as_deref() {
-        Some("input") | Some("textarea") => set_attr(rt, id, "value", text),
+        Some("input") | Some("textarea") => {
+            with(|s| crate::fields::note_default(s, id));
+            set_attr(rt, id, "value", text);
+        }
         _ => {
             let _ = set_text_content(rt, id, text);
         }
     }
 }
 
-pub(crate) fn sync_caret(s: &State) {
+pub(crate) fn sync_caret(s: &mut State) {
+    crate::fields::publish(s);
     let caret = s.focused.and_then(|f| {
         if s.frames.inactive || !s.doc.is_connected(f) {
             return None;
@@ -1986,13 +1990,17 @@ pub(crate) fn sync_caret(s: &State) {
         if !is_text || e.attr("disabled").is_some() {
             return None;
         }
-        let pos = s
-            .carets
-            .get(&f)
-            .map_or_else(|| editable_text(s, f).chars().count(), |(_, c)| *c);
-        Some((f, pos))
+        let (anchor, pos) = s.carets.get(&f).copied().unwrap_or_else(|| {
+            let len = editable_text(s, f).chars().count();
+            (len, len)
+        });
+        Some(rush_style::fields::Caret {
+            node: f,
+            anchor,
+            pos,
+        })
     });
-    rush_style::set_caret(caret);
+    rush_style::fields::set_caret(caret);
 }
 
 pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: bool) {
@@ -2010,6 +2018,9 @@ pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: 
         if dirty.is_some() {
             s.dirty_value = None;
         }
+        if let Some(p) = prev {
+            crate::fields::blurred(s, p);
+        }
         s.focused = target;
         s.focus_visible = visible;
         rush_style::set_focus(target, visible);
@@ -2018,6 +2029,7 @@ pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: 
                 let len = editable_text(s, id).chars().count();
                 s.carets.insert(id, (len, len));
             }
+            crate::fields::focused(s, id, false);
         }
         s.doc.touch();
         sync_caret(s);
@@ -3229,17 +3241,14 @@ fn get_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
                     .map(|f| format!("C:\\fakepath\\{}", f.name))
                     .unwrap_or_default()
             } else {
-                let v = s
+                let none = s
                     .doc
                     .element(id)
-                    .and_then(|e| e.attr("value"))
-                    .map(str::to_string);
-                match v {
-                    Some(v) => v,
-                    None if matches!(input_type(s, id).as_str(), "checkbox" | "radio") => {
-                        "on".into()
-                    }
-                    None => String::new(),
+                    .map_or(true, |e| e.attr("value").is_none());
+                if none && matches!(input_type(s, id).as_str(), "checkbox" | "radio") {
+                    "on".into()
+                } else {
+                    crate::fields::value_of(s, id)
                 }
             }
         }
@@ -3285,7 +3294,30 @@ fn set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         return Ok(Value::Undefined);
     }
     // O valor aparece na tela pelo atributo (o layout lê `value`).
+    let v = with(|s| {
+        if tag != "input" {
+            // As quebras de linha do valor são sempre `\n`.
+            return if tag == "textarea" {
+                v.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                v
+            };
+        }
+        let v = crate::fields::sanitize(s, id, &v);
+        crate::fields::note_default(s, id);
+        crate::fields::replaced(s, id);
+        v
+    });
+    let moved = matches!(tag.as_str(), "input" | "textarea")
+        && with(|s| editable_text(s, id) != v && s.carets.contains_key(&id));
     set_attr(rt, id, "value", &v);
+    if moved {
+        // Com um valor novo o cursor vai para o fim.
+        with(|s| {
+            let n = v.chars().count();
+            s.carets.insert(id, (n, n));
+        });
+    }
     Ok(Value::Undefined)
 }
 
@@ -3654,7 +3686,7 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
                             }
                         }
                         _ => {
-                            let val = el.attr("value").unwrap_or("").to_string();
+                            let val = crate::fields::value_of(s, d);
                             pairs.push((name.to_string(), val));
                         }
                     }
@@ -3667,8 +3699,8 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
                     pairs.push((name.to_string(), val));
                 }
                 "textarea" => {
-                    let val = editable_text(s, d);
-                    pairs.push((name.to_string(), val));
+                    let val = editable_text(s, d).replace("\r\n", "\n");
+                    pairs.push((name.to_string(), val.replace('\n', "\r\n")));
                 }
                 "select" => {
                     let opts = options_of(s, d);
@@ -3825,7 +3857,18 @@ fn form_reset(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
         if tag.as_deref() == Some("textarea") {
             let def = with(|s| s.doc.text_content(n));
             set_attr(rt, n, "value", &def);
+        } else if tag.as_deref() == Some("input") {
+            let def = with(|s| {
+                crate::fields::replaced(s, n);
+                s.defaults.remove(&n)
+            });
+            match def {
+                Some(Some(v)) => set_attr(rt, n, "value", &v),
+                Some(None) => remove_attr(rt, n, "value"),
+                None => {}
+            }
         }
+        with(|s| s.carets.remove(&n));
     }
     Ok(Value::Undefined)
 }
@@ -4068,7 +4111,8 @@ fn select_all_fn(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     with(|s| {
         let len = editable_text(s, id).chars().count();
         s.carets.insert(id, (0, len));
-        s.doc.touch();
+        s.doc.touch_node(id);
+        sync_caret(s);
     });
     Ok(Value::Undefined)
 }
@@ -4080,7 +4124,8 @@ fn set_selection_range_fn(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     with(|s| {
         let len = editable_text(s, id).chars().count();
         s.carets.insert(id, (start.min(len), end.min(len)));
-        s.doc.touch();
+        s.doc.touch_node(id);
+        sync_caret(s);
     });
     Ok(Value::Undefined)
 }
@@ -4104,7 +4149,8 @@ fn set_selection_start(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         let (_, b) = s.carets.get(&id).copied().unwrap_or((len, len));
         let s_clamped = start.min(len);
         s.carets.insert(id, (s_clamped, b.max(s_clamped).min(len)));
-        s.doc.touch();
+        s.doc.touch_node(id);
+        sync_caret(s);
     });
     Ok(Value::Undefined)
 }
@@ -4128,7 +4174,8 @@ fn set_selection_end(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         let (a, _) = s.carets.get(&id).copied().unwrap_or((len, len));
         let e_clamped = end.min(len);
         s.carets.insert(id, (a.min(e_clamped), e_clamped));
-        s.doc.touch();
+        s.doc.touch_node(id);
+        sync_caret(s);
     });
     Ok(Value::Undefined)
 }

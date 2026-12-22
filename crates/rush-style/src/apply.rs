@@ -1810,7 +1810,15 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
     ) {
         crate::ext::bg_lists(s, name, vals, c);
     }
+    // Borda ou fundo da página: o controle deixa de ter o desenho nativo.
+    if s.native_border && (name.starts_with("border") || name.starts_with("background")) {
+        s.native_border = false;
+    }
     match name {
+        "-rush-native-border" => {
+            s.native_border = true;
+            true
+        }
         "display" => {
             let ok = set!(
                 s.display,

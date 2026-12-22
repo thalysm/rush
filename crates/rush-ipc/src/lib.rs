@@ -16,6 +16,7 @@ pub mod eme;
 pub mod fill;
 pub mod frames;
 pub mod msg;
+pub mod picker;
 pub mod platform;
 pub mod shot;
 pub mod wire;
@@ -26,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 pub use fill::*;
 pub use msg::*;
+pub use picker::*;
 pub use platform::{PVal, PermissionKind, PermissionState};
 pub use shot::*;
 pub use wire::DecodeError;

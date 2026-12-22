@@ -314,6 +314,8 @@ pub(super) struct Extras {
     pub finder: Option<super::finder::Finder>,
     /// Senhas e endereços (`fill.rs`).
     pub fill: super::fill::FillUi,
+    /// Calendário, horas e cor (`picker.rs`).
+    pub picker: super::picker::PickerUi,
     /// "O Rush fechou sem avisar" (`rescue.rs`).
     pub offer_restore: bool,
     pub rescue_hover: Option<super::rescue::Act>,
@@ -336,6 +338,7 @@ impl Extras {
             toasts: Vec::new(),
             finder: None,
             fill: Default::default(),
+            picker: Default::default(),
             offer_restore: false,
             rescue_hover: None,
             hover: None,
@@ -643,6 +646,9 @@ impl App {
             self.x.popups.remove(&id);
         }
         self.fill_committed(id);
+        if self.is_active(id) {
+            self.close_picker();
+        }
         self.sync_tab_audio(id);
         self.warn_lookalike(id, url);
         if self.x.site.as_ref().is_some_and(|s| s.url != url) && self.is_active(id) {
@@ -964,6 +970,7 @@ impl App {
             || self.x.finder.is_some()
             || self.rescue_shown()
             || self.fill_shown()
+            || self.picker_shown()
             || self.autoscrolling()
             || self.drop_at.is_some()
             || self.x.drag.as_ref().is_some_and(|d| d.active)
@@ -1460,6 +1467,7 @@ impl App {
     pub(super) fn paint_extras(&self, p: &mut Painter) {
         self.paint_rescue(p);
         self.paint_fill(p);
+        self.paint_picker(p);
         self.paint_finder(p);
         let _ = self.panel_buttons(Some(p));
     }
@@ -1469,7 +1477,10 @@ impl App {
         if self.drag_move(x, y) {
             return true;
         }
-        let in_finder = self.finder_move(x, y) || self.fill_move(x, y) || self.rescue_move(x, y);
+        let in_finder = self.finder_move(x, y)
+            || self.picker_move(x, y)
+            || self.fill_move(x, y)
+            || self.rescue_move(x, y);
         let (areas, buttons) = self.panel_buttons(None);
         let over = in_finder || areas.iter().any(|a| a.contains(x, y));
         let hover = buttons
@@ -1514,7 +1525,7 @@ impl App {
         let (areas, buttons) = self.panel_buttons(None);
         if !areas.iter().any(|a| a.contains(x, y))
             && self.x.menu.is_none()
-            && (self.fill_click(button) || self.rescue_click(button))
+            && (self.picker_click(button) || self.fill_click(button) || self.rescue_click(button))
         {
             return true;
         }
@@ -1741,6 +1752,9 @@ impl App {
             return self.finder_key(ev);
         }
         if self.x.menu.is_some() && self.menu_key(ev) {
+            return true;
+        }
+        if self.x.menu.is_none() && self.picker_key(&ev.logical_key) {
             return true;
         }
         if self.x.menu.is_none() && self.fill_key(&ev.logical_key) {

@@ -1056,7 +1056,9 @@ fn hostile_fields_are_rejected() {
         videos: Vec::new(),
     });
     assert!(ToBrowser::decode(body(&bad.encode())).is_err());
-    // Injeção de cabeçalho e método que não é token.
+    // Injeção de cabeçalho e método que não é token. O codificador já pula o
+    // cabeçalho ruim: aqui os bytes são trocados depois dele, como faria um
+    // processo comprometido.
     for (method, hk, hv) in [
         ("GET", "x", "a\r\nHost: evil"),
         ("GET", "bad name", "v"),
@@ -1068,12 +1070,19 @@ fn hostile_fields_are_rejected() {
             req: FetchRequest {
                 url: "https://a.com/".into(),
                 method: method.into(),
-                headers: vec![(hk.into(), hv.into())],
+                headers: vec![("n".repeat(hk.len()), "u".repeat(hv.len()))],
                 ..FetchRequest::default()
             },
         };
+        let mut b = m.encode();
+        for (good, bad) in [("n".repeat(hk.len()), hk), ("u".repeat(hv.len()), hv)] {
+            let mut tagged = (good.len() as u32).to_le_bytes().to_vec();
+            tagged.extend_from_slice(good.as_bytes());
+            let at = b.windows(tagged.len()).rposition(|w| w == tagged).unwrap() + 4;
+            b[at..at + bad.len()].copy_from_slice(bad.as_bytes());
+        }
         assert!(
-            ToBrowser::decode(body(&m.encode())).is_err(),
+            ToBrowser::decode(body(&b)).is_err(),
             "{method:?} {hk:?} {hv:?}"
         );
     }
@@ -1382,4 +1391,26 @@ fn oversized_messages_are_refused_before_sending() {
     assert!(ok(ToBrowser::Copy("a".repeat(5 << 20))));
     assert!(!ok(ToBrowser::HistoryPush("a".repeat(3 << 20))));
     assert!(!ok(ToBrowser::Copy("a".repeat(70 << 20))));
+}
+
+#[test]
+fn odd_headers_do_not_break_the_reader() {
+    let mut headers: Vec<(String, String)> =
+        (0..400).map(|i| (format!("x-{i}"), "v".into())).collect();
+    headers.insert(0, ("nome com espaço".into(), "v".into()));
+    headers.insert(0, ("x-longo".into(), "v".repeat(1 << 20)));
+    let m = ToBrowser::Fetch {
+        id: 1,
+        req: FetchRequest {
+            url: "https://a.com/".into(),
+            method: "GET".into(),
+            headers,
+            ..FetchRequest::default()
+        },
+    };
+    let ToBrowser::Fetch { req, .. } = ToBrowser::decode(&m.encode()[4..]).unwrap() else {
+        panic!()
+    };
+    assert_eq!(req.headers.len(), 256);
+    assert_eq!(req.headers[0].0, "x-0");
 }

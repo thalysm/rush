@@ -15,6 +15,12 @@ fn key(rt: &mut Runtime, name: &str) -> Key {
 
 /// Define um acessor nativo (`get`/`set`), enumerável e configurável, como
 /// os atributos WebIDL nos protótipos.
+/// Agora no fuso da pessoa (o mesmo do `Date`), em ms contados como se fosse
+/// UTC.
+pub fn local_now(rt: &mut Runtime) -> f64 {
+    crate::builtins::intl::local_now(rt)
+}
+
 pub fn define_accessor(
     rt: &mut Runtime,
     obj: Value,

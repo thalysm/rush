@@ -15,6 +15,7 @@ rush-css.workspace = true
 rush-style.workspace = true
 rush-svg.workspace = true
 rush-unicode.workspace = true
+rush-forms.workspace = true
 
 [dev-dependencies]
 rush-html.workspace = true

@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -36,7 +37,7 @@ use rush_ipc::{
     InputEvent, MediaCommandKind, Mods, PageStats, ToBrowser, ToRenderer, Viewport, WsEventMsg,
 };
 use rush_paint::Canvas;
-use rush_text::Fonts;
+use rush_text::{DocFonts, Fonts};
 use rush_webapi::{DomMutation, MediaCmd, Modifiers, PickedFileData};
 
 use crate::convert;
@@ -44,7 +45,6 @@ use crate::js::PageJs;
 use crate::platform_ipc::IpcPlatform;
 use crate::raster::{self, PageRaster};
 use crate::webfonts::{self, Fetch};
-use std::rc::Rc;
 
 // ------------------------------------------------------------ saída
 
@@ -630,6 +630,7 @@ struct Renderer {
     out: Arc<Out>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
+    /// Também medem o texto para o JS (`rush_text::DocFonts`).
     fonts: Rc<Fonts>,
     cfg: Config,
     thread_mode: bool,
@@ -1407,6 +1408,7 @@ impl Renderer {
             ToRenderer::Devtools(msg) => self.devtools_message(&msg),
             ToRenderer::Frames(m) => self.frames_message(m),
             ToRenderer::Fill(c) => self.fill_command(&c),
+            ToRenderer::Picked(a) => self.picked(&a),
             ToRenderer::Reader(msg) => self.reader_message(&msg),
             ToRenderer::Commit(c) => self.commit(c),
             ToRenderer::Resize { view, surface } => {
@@ -1867,11 +1869,14 @@ impl Renderer {
                 waker.clone(),
                 Some(self.platform.clone() as Arc<dyn rush_webapi::PlatformPort>),
                 (!privileged).then(|| self.frames.itself()),
-                self.fonts.clone(),
+                Rc::new(DocFonts::new(self.fonts.clone(), font_owner)),
             );
             self.platform.bind(pj.platform_inbox(), waker);
             pj
         });
+        // O foco e o que estava sendo digitado eram do documento anterior.
+        rush_style::set_focus(None, false);
+        rush_style::fields::reset();
         let js = js.map(|mut j| {
             if !privileged {
                 self.debug_new_page(&mut j);
@@ -2304,6 +2309,26 @@ impl Renderer {
                 multiple,
             });
         }
+        if let Some(a) = out.picker {
+            // Um limite absurdo do HTML não vale nada: vai vazio.
+            let short = |s: String| {
+                if s.len() > rush_ipc::MAX_PICKER_TEXT {
+                    String::new()
+                } else {
+                    s
+                }
+            };
+            self.out.send(&ToBrowser::Picker(rush_ipc::PickerAsk {
+                nav: self.nav,
+                node: a.node,
+                kind: a.kind,
+                rect: [a.rect.x, a.rect.y, a.rect.w, a.rect.h],
+                value: short(a.value),
+                min: short(a.min),
+                max: short(a.max),
+                step: short(a.step),
+            }));
+        }
         self.send_media_cmds(out.media_commands);
         if let Some((url, replace)) = out.navigate {
             match out.post {
@@ -2466,6 +2491,7 @@ impl Renderer {
             InputEvent::MouseLeave => {
                 self.mouse = None;
                 self.hover(None);
+                self.spin_hover(None);
                 self.set_link(None);
             }
             InputEvent::Click {
@@ -2818,6 +2844,18 @@ impl Renderer {
         }
     }
 
+    /// O que a pessoa escolheu no calendário (ou nas horas, ou na cor).
+    fn picked(&mut self, a: &rush_ipc::PickerAnswer) {
+        // Escolha feita para um documento que já saiu.
+        if a.nav != self.nav {
+            return;
+        }
+        let Some(p) = self.page.as_mut() else { return };
+        let Some(js) = p.js.as_mut() else { return };
+        js.web().picker_value(&mut p.page, a.node, &a.value, a.done);
+        let _ = self.tx.send(Event::Js);
+    }
+
     /// Diz ao JS quem está pintado sob o ponteiro.
     fn aim(&mut self, x: f32, y: f32) {
         let Some(p) = self.page.as_mut().filter(|p| p.js.is_some()) else {
@@ -2827,6 +2865,30 @@ impl Renderer {
         if let Some(js) = p.js.as_mut() {
             js.aim(target);
         }
+        self.spin_hover(target);
+    }
+
+    /// As setas de um número aparecem com o ponteiro em cima dele.
+    fn spin_hover(&mut self, target: Option<rush_dom::NodeId>) {
+        let Some(p) = self.page.as_mut() else { return };
+        let doc = &mut p.page.doc;
+        let number = target.filter(|n| {
+            doc.element(*n).is_some_and(|e| {
+                &*e.tag == "input"
+                    && e.attr("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("number"))
+            })
+        });
+        let old = rush_style::fields::spin_hover();
+        if number == old {
+            return;
+        }
+        rush_style::fields::set_spin_hover(number);
+        let known = old.filter(|n| n.index() < doc.len());
+        for n in known.into_iter().chain(number) {
+            doc.touch_node(n);
+        }
+        p.dom_dirty = true;
     }
 
     fn mouse_move(&mut self, x: f32, y: f32) {

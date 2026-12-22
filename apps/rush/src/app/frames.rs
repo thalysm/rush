@@ -131,6 +131,10 @@ impl App {
     /// Pedido de um quadro que a janela responde (já conferido com o
     /// `allow` do elemento).
     fn on_frame_ask(&mut self, id: TabId, active: bool, hid: u64, m: ToBrowser) {
+        if let ToBrowser::Picker(ask) = m {
+            self.open_picker(id, hid, ask);
+            return;
+        }
         let hwnd = self.win.as_ref().and_then(|w| window_hwnd(&w.window));
         let visible = active && !self.hidden;
         let Some(h) = self

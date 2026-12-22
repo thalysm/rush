@@ -555,6 +555,8 @@ pub struct Pseudos {
     pub marker: Option<ComputedStyle>,
     pub placeholder: Option<ComputedStyle>,
     pub selection: Option<ComputedStyle>,
+    pub spin_button: Option<ComputedStyle>,
+    pub picker_indicator: Option<ComputedStyle>,
 }
 
 impl ComputedStyle {
@@ -603,6 +605,8 @@ impl ComputedStyle {
             P::Marker => p.marker.as_ref(),
             P::Placeholder => p.placeholder.as_ref(),
             P::Selection => p.selection.as_ref(),
+            P::SpinButton => p.spin_button.as_ref(),
+            P::PickerIndicator => p.picker_indicator.as_ref(),
             _ => None,
         }
     }

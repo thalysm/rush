@@ -148,6 +148,7 @@ fn pseudo_attrs(p: &Pseudo) -> &'static [&'static str] {
         Pseudo::PlaceholderShown => &["placeholder", "value"],
         Pseudo::Required(_) => &["required"],
         Pseudo::ReadOnly(_) => &["readonly", "disabled", "contenteditable"],
+        Pseudo::InRange(_) => &["value", "min", "max", "type", "readonly", "disabled"],
         Pseudo::Link => &["href"],
         Pseudo::PopoverOpen => &["popover"],
         Pseudo::Fullscreen => &["data-rush-fullscreen"],

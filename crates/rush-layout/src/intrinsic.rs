@@ -101,7 +101,8 @@ impl<'a> Lay<'a> {
             let shrinks = s.width.is_relative() || s.max_width.is_relative();
             (if shrinks { 0.0 } else { w }, w)
         } else if matches!(&*e.tag, "input" | "textarea" | "select") {
-            let w = self.control_info(node, e, s).map_or(0.0, |c| c.content_w);
+            let w = crate::control::control_info(self.doc, self.m, node, e, s)
+                .map_or(0.0, |c| c.content_w);
             (if s.width.is_relative() { 0.0 } else { w }, w)
         } else if let (Some(ar), Len::Px(h)) = (s.aspect_ratio, s.height) {
             (h * ar, h * ar)

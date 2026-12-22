@@ -415,10 +415,12 @@
   var IP = G.HTMLInputElement.prototype;
   var CONTROLS = ['HTMLInputElement', 'HTMLButtonElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLOutputElement', 'HTMLFieldSetElement', 'HTMLObjectElement'];
   var DAY = 86400000;
+  // `Date.UTC` lê os anos 0 a 99 como 19xx.
+  function utcDay(y, m, d) { return new Date(0).setUTCFullYear(y, m, d); }
   function parseDate(s) {
     var m = /^(\d{4,})-(\d\d)-(\d\d)$/.exec(s);
     if (!m) return NaN;
-    var t = Date.UTC(+m[1], +m[2] - 1, +m[3]), d = new Date(t);
+    var t = utcDay(+m[1], +m[2] - 1, +m[3]), d = new Date(t);
     return d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3] ? t : NaN;
   }
   function parseTime(s) {
@@ -427,7 +429,7 @@
     return ((+m[1] * 60 + +m[2]) * 60 + +(m[3] || 0)) * 1000 + +((m[4] || '') + '000').slice(0, 3);
   }
   function weekStart(y, w) {
-    var j4 = Date.UTC(y, 0, 4), dow = (new Date(j4).getUTCDay() + 6) % 7;
+    var j4 = utcDay(y, 0, 4), dow = (new Date(j4).getUTCDay() + 6) % 7;
     return j4 - dow * DAY + (w - 1) * 7 * DAY;
   }
   function two(n) { return (n < 10 ? '0' : '') + n; }
@@ -469,9 +471,8 @@
   }
   function stepBase(el, n) {
     var b = n.to(el.getAttribute('min') || '');
-    if (b !== b) b = n.to(el.getAttribute('value') || '');
-    if (n.scale !== 1 || el.type === 'month' || b !== b) { b = n.to(el.getAttribute('min') || ''); if (b !== b) b = n.base || 0; }
-    return b;
+    if (b !== b) b = n.to(N.fieldDefault(el));
+    return b !== b ? n.base || 0 : b;
   }
   function near(a, b) { return Math.abs(a - b) <= Math.max(1, Math.abs(a), Math.abs(b)) * 1e-10; }
 
@@ -493,8 +494,10 @@
     var t = d.getTime();
     this.value = t !== t ? '' : n.from(this.type === 'month' ? (d.getUTCFullYear() - 1970) * 12 + d.getUTCMonth() : this.type === 'time' ? ((t % DAY) + DAY) % DAY : this.type === 'week' ? t - (new Date(t).getUTCDay() + 6) % 7 * DAY - ((t % DAY) + DAY) % DAY : t);
   });
-  function stepBy(el, k, dir, what) {
+  // `byUser`: as setas andam de um passo comum mesmo com `step="any"`.
+  function stepBy(el, k, dir, what, byUser) {
     var n = numericOf(el), s = n && stepOf(el, n);
+    if (byUser && n && s === null) s = n.step * n.scale;
     if (!n || s === null) throw new DOMException("Failed to execute '" + what + "' on 'HTMLInputElement': This form element " + (n ? 'does not have an allowed value step.' : 'is not steppable.'), 'InvalidStateError');
     k = k === undefined ? 1 : Number(k) | 0;
     var min = limitOf(el, 'min', n), max = limitOf(el, 'max', n), base = stepBase(el, n), v = n.to(el.value), start;
@@ -511,8 +514,24 @@
   }
   methods(IP, {
     stepUp: function (k) { stepBy(this, k, 1, 'stepUp'); },
-    stepDown: function (k) { stepBy(this, k, -1, 'stepDown'); }
+    stepDown: function (k) { stepBy(this, k, -1, 'stepDown'); },
+    showPicker: function () {
+      var t = this.type, fail = "Failed to execute 'showPicker' on 'HTMLInputElement': ";
+      if (disabledBy(this) || (this.readOnly && t !== 'color' && t !== 'file')) throw new DOMException(fail + 'This element is immutable.', 'InvalidStateError');
+      if (t !== 'file' && t !== 'color' && G.top !== G && foreignTop()) throw new DOMException(fail + 'This control is in a cross-origin iframe.', 'SecurityError');
+      if (!hasActivation()) throw new DOMException(fail + 'A user gesture is required.', 'NotAllowedError');
+      if (t === 'file') N.pickFile(this); else N.openPicker(this);
+    }
   });
+  function foreignTop() { try { return !G.top.document; } catch (e) { return true; } }
+  // Setas de um número, do teclado ou do mouse.
+  function stepField(el, dir) {
+    var before = el.value;
+    stepBy(el, 1, dir, dir > 0 ? 'stepUp' : 'stepDown', true);
+    if (el.value !== before) changed(el);
+  }
+  // O atributo `value` acompanha o valor; o de fábrica fica à parte.
+  getter(IP, 'defaultValue', function () { return N.fieldDefault(this); }, function (v) { N.setFieldDefault(this, String(v)); });
   getter(IP, 'indeterminate', function () { return !!this.__ind; }, function (v) { def(this, '__ind', !!v); });
   getter(IP, 'list', function () {
     var id = this.getAttribute('list'), l = id && this.getRootNode().getElementById && this.getRootNode().getElementById(id);
@@ -558,6 +577,7 @@
       var group = radioGroup(el);
       if (group.some(function (r) { return r.hasAttribute('required'); })) f.valueMissing = !group.some(function (r) { return r.checked; });
     }
+    if (t === 'input' && N.fieldBadInput(el)) f.badInput = true;
     if (t === 'select' || v === '' || type === 'checkbox' || type === 'radio' || type === 'file') return f;
     if (type === 'email') f.typeMismatch = !(el.hasAttribute('multiple') ? v.split(',') : [v]).every(function (x) { return EMAIL.test(x.trim()); });
     else if (type === 'url') f.typeMismatch = !N.urlParse(v);
@@ -575,8 +595,9 @@
     var n = numericOf(el);
     if (n) {
       var x = n.to(v), min = limitOf(el, 'min', n), max = limitOf(el, 'max', n), s = stepOf(el, n);
-      f.rangeUnderflow = x < min;
-      f.rangeOverflow = x > max;
+      // Um horário pode passar da meia-noite (das 22:00 às 06:00).
+      if (type === 'time' && min > max) f.rangeUnderflow = f.rangeOverflow = x < min && x > max;
+      else { f.rangeUnderflow = x < min; f.rangeOverflow = x > max; }
       if (s !== null && x === x) { var q = (x - stepBase(el, n)) / s; f.stepMismatch = !near(q, Math.round(q)); }
     }
     return f;
@@ -586,10 +607,21 @@
     var form = el.form;
     return Array.from(form ? form.elements : el.getRootNode().querySelectorAll('input')).filter(function (r) { return r.localName === 'input' && r.type === 'radio' && r.name === el.name && r.form === form; });
   }
+  // Data como a pessoa lê, para as mensagens.
+  function dateText(type, v) {
+    var p = v.split('T'), d = p[0].split('-');
+    if (type === 'date') return d.reverse().join('/');
+    if (type === 'datetime-local') return d.reverse().join('/') + ' ' + p[1];
+    if (type === 'month') return d[1] + '/' + d[0];
+    if (type === 'week') return 'semana ' + d[1].slice(1) + ' de ' + d[0];
+    return v;
+  }
   function validationText(el) {
     var f = validityFlags(el), pt = /^pt/i.test(G.navigator.language || ''), t = el.type;
     function m(a, b) { return pt ? a : b; }
     if (f.customError) return el.__cv;
+    if (f.badInput) return t === 'number' ? m('Insira um número.', 'Please enter a number.')
+      : m('Insira um valor válido. O campo está incompleto ou tem uma data inválida.', 'Please enter a valid value. The field is incomplete or has an invalid date.');
     if (f.valueMissing) {
       if (t === 'checkbox') return m('Marque esta caixa se deseja continuar.', 'Please check this box if you want to proceed.');
       if (t === 'radio') return m('Selecione uma destas opções.', 'Please select one of these options.');
@@ -601,6 +633,9 @@
     if (f.patternMismatch) return m('É preciso que o formato corresponda ao exigido.', 'Please match the requested format.');
     if (f.tooShort) return m('Aumente este texto para ' + el.minLength + ' caracteres ou mais.', 'Please lengthen this text to ' + el.minLength + ' characters or more.');
     if (f.tooLong) return m('Diminua este texto para ' + el.maxLength + ' caracteres ou menos.', 'Please shorten this text to ' + el.maxLength + ' characters or less.');
+    var when = NUMERIC[t] && t !== 'number' && t !== 'range';
+    if (when && f.rangeUnderflow) return m('O valor deve ser ' + dateText(t, el.min) + ' ou posterior.', 'Value must be ' + el.min + ' or later.');
+    if (when && f.rangeOverflow) return m('O valor deve ser ' + dateText(t, el.max) + ' ou anterior.', 'Value must be ' + el.max + ' or earlier.');
     if (f.rangeUnderflow) return m('O valor deve ser maior ou igual a ' + el.min + '.', 'Value must be greater than or equal to ' + el.min + '.');
     if (f.rangeOverflow) return m('O valor deve ser menor ou igual a ' + el.max + '.', 'Value must be less than or equal to ' + el.max + '.');
     if (f.stepMismatch) return m('Insira um valor válido.', 'Please enter a valid value.');

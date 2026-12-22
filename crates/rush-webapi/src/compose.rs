@@ -49,6 +49,16 @@ fn compose(rt: &mut Runtime, text: &str, commit: bool) {
         with(|s| s.composing = None);
         return;
     };
+    // Datas não têm texto corrido: só o texto pronto conta, como digitado.
+    if let Some(kind) = crate::fields::date_kind(node) {
+        with(|s| s.composing = None);
+        if commit {
+            crate::fields::date_text(rt, node, kind, text);
+        }
+        with(dom::sync_caret);
+        return;
+    }
+    let text = &*with(|s| crate::fields::filter_typed(s, node, text));
     // Digitou ou clicou no meio do caminho: o rascunho já é texto comum.
     let current = with(|s| {
         s.composing.filter(|c| {
@@ -117,7 +127,10 @@ fn compose(rt: &mut Runtime, text: &str, commit: bool) {
     if commit && current.is_some() {
         notify(rt, node, "compositionend", text);
     }
-    with(|s| dom::sync_caret(s));
+    with(|s| {
+        crate::fields::reveal(s, node);
+        dom::sync_caret(s);
+    });
 }
 
 fn notify(rt: &mut Runtime, node: NodeId, kind: &str, data: &str) {

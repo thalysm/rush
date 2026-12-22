@@ -78,7 +78,7 @@ impl WebRuntime {
             let done = fill(rt, cmd, visible);
             checkpoint(rt);
             scripts::pump(rt);
-            with(|s| dom::sync_caret(s));
+            with(dom::sync_caret);
             done
         })
     }

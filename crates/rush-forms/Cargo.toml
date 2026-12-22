@@ -1,0 +1,9 @@
+[package]
+name = "rush-forms"
+description = "Regras dos controles de formulário: datas, horas, números, cores e a edição por partes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true

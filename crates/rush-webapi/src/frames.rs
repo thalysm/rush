@@ -711,6 +711,10 @@ impl WebRuntime {
                 FocusMove::Active(on) => {
                     let changed = with(|s| {
                         let was = std::mem::replace(&mut s.frames.inactive, !on);
+                        // A parte da data em foco só aparece no quadro ativo.
+                        if let Some(id) = s.focused.filter(|_| was == on) {
+                            s.doc.touch_node(id);
+                        }
                         dom::sync_caret(s);
                         was == on
                     });

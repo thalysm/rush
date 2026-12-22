@@ -8,6 +8,7 @@
 
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
 use crate::fill::{FillCmd, FillEvent};
+use crate::picker::{PickerAnswer, PickerAsk};
 use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
@@ -489,6 +490,8 @@ pub enum ToRenderer {
     Shot(ShotCmd),
     /// Preenche o que a pessoa escolheu no menu do navegador.
     Fill(FillCmd),
+    /// O que a pessoa escolheu no calendário, nas horas ou na cor.
+    Picked(PickerAnswer),
     /// Tela imitada pelo modo responsivo (`None`: a de verdade). O tamanho
     /// vem no `Viewport`; aqui, px físicos por px CSS e toque.
     Device(Option<(f32, bool)>),
@@ -882,6 +885,8 @@ pub enum ToBrowser {
     Shot(ShotEvent),
     /// Campos de senha e de endereço (ver [`crate::fill`]).
     Fill(FillEvent),
+    /// Abrir o seletor de um campo (ver [`crate::picker`]).
+    Picker(PickerAsk),
     /// Formulário enviado por `POST` no documento principal. O navegador
     /// confere o endereço e navega levando o corpo.
     NavigatePost {
@@ -903,9 +908,18 @@ fn header_value_ok(s: &str) -> bool {
     !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
 
+const MAX_HEADER_NAME: usize = 1024;
+
+fn header_ok(k: &str, v: &str) -> bool {
+    k.len() <= MAX_HEADER_NAME && v.len() <= MAX_TEXT && is_token(k) && header_value_ok(v)
+}
+
+/// Só os que [`get_headers`] aceita: um cabeçalho estranho do servidor não
+/// pode encerrar quem o lê.
 fn put_headers(e: &mut Enc, h: &[(String, String)]) {
-    e.len(h.len());
-    for (k, v) in h {
+    let ok = || h.iter().filter(|(k, v)| header_ok(k, v)).take(MAX_HEADERS);
+    e.len(ok().count());
+    for (k, v) in ok() {
         e.str(k);
         e.str(v);
     }
@@ -915,9 +929,9 @@ fn get_headers(d: &mut Dec) -> Result<Vec<(String, String)>> {
     let n = d.count(MAX_HEADERS, 8)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let k = d.str(1024)?;
+        let k = d.str(MAX_HEADER_NAME)?;
         let v = d.str(MAX_TEXT)?;
-        if !is_token(&k) || !header_value_ok(&v) {
+        if !header_ok(&k, &v) {
             return Err(DecodeError("cabeçalho inválido"));
         }
         out.push((k, v));
@@ -1354,6 +1368,11 @@ impl ToRenderer {
                 crate::shot::put_cmd(&mut e, c);
                 e.finish()
             }
+            ToRenderer::Picked(a) => {
+                let mut e = Enc::new(122);
+                crate::picker::put_answer(&mut e, a);
+                e.finish()
+            }
             ToRenderer::Fill(c) => {
                 let mut e = Enc::new(120);
                 crate::fill::put_cmd(&mut e, c);
@@ -1706,6 +1725,7 @@ impl ToRenderer {
             96 => ToRenderer::WindowClosed(d.u32()?),
             80 => ToRenderer::Devtools(d.str(MAX_DEVTOOLS)?),
             81 => ToRenderer::Shot(crate::shot::get_cmd(&mut d)?),
+            122 => ToRenderer::Picked(crate::picker::get_answer(&mut d)?),
             120 => ToRenderer::Fill(crate::fill::get_cmd(&mut d)?),
             82 => {
                 let (dpr, touch) = (d.f32()?, d.bool()?);
@@ -2255,6 +2275,11 @@ impl ToBrowser {
                 crate::shot::put_event(&mut e, v);
                 e.finish()
             }
+            ToBrowser::Picker(a) => {
+                let mut e = Enc::new(122);
+                crate::picker::put_ask(&mut e, a);
+                e.finish()
+            }
             ToBrowser::Fill(v) => {
                 let mut e = Enc::new(120);
                 crate::fill::put_event(&mut e, v);
@@ -2745,6 +2770,7 @@ impl ToBrowser {
             80 => ToBrowser::Devtools(d.str(MAX_DEVTOOLS)?),
             81 => ToBrowser::Shot(crate::shot::get_event(&mut d)?),
             110 => ToBrowser::Frames(crate::frames::FrameOut::get(&mut d)?),
+            122 => ToBrowser::Picker(crate::picker::get_ask(&mut d)?),
             120 => ToBrowser::Fill(crate::fill::get_event(&mut d)?),
             121 => ToBrowser::NavigatePost {
                 url: d.str(MAX_URL)?,
