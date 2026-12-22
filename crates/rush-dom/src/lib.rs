@@ -133,6 +133,9 @@ pub struct Document {
     journal: Vec<Change>,
     /// Entradas do diário já descartadas (posição da primeira guardada).
     journal_base: u64,
+    /// Até onde alguém já leu ([`Document::journal_pos`]): só o que veio
+    /// depois pode ser juntado com a última entrada.
+    journal_read: std::cell::Cell<u64>,
     /// Identidade do documento (as posições do diário só valem nele).
     serial: u64,
 }
@@ -181,6 +184,7 @@ impl Document {
             shadows: std::collections::HashMap::new(),
             journal: Vec::new(),
             journal_base: 0,
+            journal_read: std::cell::Cell::new(0),
             serial: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -229,7 +233,9 @@ impl Document {
 
     /// Posição atual do diário (para [`Document::changes_since`]).
     pub fn journal_pos(&self) -> u64 {
-        self.journal_base + self.journal.len() as u64
+        let pos = self.journal_base + self.journal.len() as u64;
+        self.journal_read.set(pos);
+        pos
     }
 
     /// Mudanças desde a posição `pos` do diário; `None` se algumas já foram
@@ -240,7 +246,10 @@ impl Document {
     }
 
     fn log(&mut self, c: Change) {
-        if self.journal.last() == Some(&c) {
+        // Repetida e ainda não lida: uma vez basta. Se já foi lida, a nova
+        // conta (um relógio troca sempre o mesmo texto).
+        let end = self.journal_base + self.journal.len() as u64;
+        if end > self.journal_read.get() && self.journal.last() == Some(&c) {
             return;
         }
         if self.journal.len() >= JOURNAL_MAX {
@@ -774,6 +783,14 @@ mod tests {
         }
         assert!(d.changes_since(pos).is_none(), "descartado: tudo");
         assert_eq!(d.changes_since(d.journal_pos()).unwrap(), &[]);
+        // O mesmo nó mudando de novo depois de lido é uma mudança nova.
+        let text = d.first_child(p).unwrap();
+        for i in 0..3 {
+            let pos = d.journal_pos();
+            d.set_text(text, &format!("relógio {i}"));
+            d.set_text(text, &format!("relógio {i}!"));
+            assert_eq!(d.changes_since(pos).unwrap().len(), 1, "volta {i}");
+        }
     }
 
     #[test]
