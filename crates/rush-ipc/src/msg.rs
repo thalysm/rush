@@ -8,11 +8,12 @@
 
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
 use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
+use crate::fill::{FillCmd, FillEvent};
 use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -42,6 +43,15 @@ pub const MAX_STORAGE_ENTRIES: usize = 4096;
 pub const MAX_PICKED_FILES: usize = 64;
 /// Teto de bytes por arquivo selecionado em `<input type="file">` (16 MiB).
 pub const MAX_PICKED_FILE_BYTES: usize = 16 << 20;
+/// Corpo de um formulário enviado por `POST`.
+pub const MAX_POST: usize = 48 << 20;
+
+/// Corpo de um formulário enviado por `POST`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PostBody {
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
 
 /// Arquivo selecionado pelo usuário no seletor nativo (`<input type="file">`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -471,6 +481,8 @@ pub enum ToRenderer {
     Devtools(String),
     /// Captura de tela (`shot.rs`).
     Shot(ShotCmd),
+    /// Preenche o que a pessoa escolheu no menu do navegador.
+    Fill(FillCmd),
     /// Tela imitada pelo modo responsivo (`None`: a de verdade). O tamanho
     /// vem no `Viewport`; aqui, px físicos por px CSS e toque.
     Device(Option<(f32, bool)>),
@@ -852,6 +864,14 @@ pub enum ToBrowser {
     Devtools(String),
     /// Captura de tela: elemento apontado e faixas de pixels (`shot.rs`).
     Shot(ShotEvent),
+    /// Campos de senha e de endereço (ver [`crate::fill`]).
+    Fill(FillEvent),
+    /// Formulário enviado por `POST` no documento principal. O navegador
+    /// confere o endereço e navega levando o corpo.
+    NavigatePost {
+        url: String,
+        post: PostBody,
+    },
 }
 
 // --------------------------------------------------------------- validação
@@ -1313,6 +1333,11 @@ impl ToRenderer {
                 crate::shot::put_cmd(&mut e, c);
                 e.finish()
             }
+            ToRenderer::Fill(c) => {
+                let mut e = Enc::new(120);
+                crate::fill::put_cmd(&mut e, c);
+                e.finish()
+            }
             ToRenderer::Device(v) => {
                 let mut e = Enc::new(82);
                 let (dpr, touch) = v.unwrap_or((0.0, false));
@@ -1654,6 +1679,7 @@ impl ToRenderer {
             96 => ToRenderer::WindowClosed(d.u32()?),
             80 => ToRenderer::Devtools(d.str(MAX_DEVTOOLS)?),
             81 => ToRenderer::Shot(crate::shot::get_cmd(&mut d)?),
+            120 => ToRenderer::Fill(crate::fill::get_cmd(&mut d)?),
             82 => {
                 let (dpr, touch) = (d.f32()?, d.bool()?);
                 ToRenderer::Device((dpr > 0.0).then_some((dpr, touch)))
@@ -2185,6 +2211,18 @@ impl ToBrowser {
                 crate::shot::put_event(&mut e, v);
                 e.finish()
             }
+            ToBrowser::Fill(v) => {
+                let mut e = Enc::new(120);
+                crate::fill::put_event(&mut e, v);
+                e.finish()
+            }
+            ToBrowser::NavigatePost { url, post } => {
+                let mut e = Enc::new(121);
+                e.str(url);
+                e.str(&post.content_type);
+                e.bytes(&post.body);
+                e.finish()
+            }
             ToBrowser::Platform { id, method, args } => {
                 let mut e = Enc::new(35);
                 e.u32(*id);
@@ -2642,6 +2680,14 @@ impl ToBrowser {
             }
             80 => ToBrowser::Devtools(d.str(MAX_DEVTOOLS)?),
             81 => ToBrowser::Shot(crate::shot::get_event(&mut d)?),
+            120 => ToBrowser::Fill(crate::fill::get_event(&mut d)?),
+            121 => ToBrowser::NavigatePost {
+                url: d.str(MAX_URL)?,
+                post: PostBody {
+                    content_type: d.str(MAX_MIME)?,
+                    body: d.bytes(MAX_POST)?.to_vec(),
+                },
+            },
             35 => {
                 let id = d.u32()?;
                 let method = d.str(crate::platform::MAX_METHOD)?;

@@ -2809,7 +2809,7 @@ fn form_tag(rt: &mut Runtime, this: Value) -> Result<(NodeId, String), Value> {
     Ok((id, t))
 }
 
-fn input_type(s: &State, id: NodeId) -> String {
+pub(crate) fn input_type(s: &State, id: NodeId) -> String {
     let t = s
         .doc
         .element(id)
@@ -2893,14 +2893,14 @@ fn set_type(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 }
 
 /// Opções de um `<select>` (inclusive dentro de `<optgroup>`).
-fn options_of(s: &State, id: NodeId) -> Vec<NodeId> {
+pub(crate) fn options_of(s: &State, id: NodeId) -> Vec<NodeId> {
     s.doc
         .descendants(id)
         .filter(|&d| s.doc.is_tag(d, "option"))
         .collect()
 }
 
-fn option_value(s: &State, id: NodeId) -> String {
+pub(crate) fn option_value(s: &State, id: NodeId) -> String {
     match s.doc.element(id).and_then(|e| e.attr("value")) {
         Some(v) => v.to_string(),
         None => s
@@ -3201,7 +3201,7 @@ fn get_option_label(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     }
 }
 
-fn form_of_control(s: &State, id: NodeId) -> Option<NodeId> {
+pub(crate) fn form_of_control(s: &State, id: NodeId) -> Option<NodeId> {
     if let Some(fid) = s.doc.element(id).and_then(|e| e.attr("form")) {
         if !fid.is_empty() {
             if let Some(f) = s.doc.descendants(NodeId::ROOT).find(|&d| {
@@ -3246,6 +3246,7 @@ pub(crate) fn submit_form(
     submitter: Option<NodeId>,
     fire_event: bool,
 ) {
+    crate::autofill::submitting(form_id);
     if fire_event && !fire_cancelable(rt, Target::Node(form_id), "submit", true, true) {
         return;
     }
