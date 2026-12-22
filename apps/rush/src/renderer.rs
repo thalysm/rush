@@ -3970,14 +3970,8 @@ mod tests {
         r.devtools_message(r#"{"id":0,"method":"Agent.attach","params":{"on":true}}"#);
         r.devtools_message(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#);
         let out = devtools_sent(&sent);
-        let doc = out
-            .iter()
-            .find(|t| t.starts_with("{\"id\":1,"))
-            .expect("resposta 1");
-        assert!(
-            doc.contains("\"result\"") && doc.contains("\"html\""),
-            "{doc}"
-        );
+        let doc = out.iter().find(|t| t.starts_with("{\"id\":1,")).expect("resposta 1");
+        assert!(doc.contains("\"result\"") && doc.contains("\"html\""), "{doc}");
 
         let alvo = {
             let p = r.page.as_ref().unwrap();
@@ -3991,24 +3985,15 @@ mod tests {
             alvo.0
         ));
         let out = devtools_sent(&sent);
-        let css = out
-            .iter()
-            .find(|t| t.starts_with("{\"id\":2,"))
-            .expect("resposta 2");
+        let css = out.iter().find(|t| t.starts_with("{\"id\":2,")).expect("resposta 2");
         assert!(css.contains("#alvo") && css.contains(".caixa"), "{css}");
-        assert!(
-            css.contains("\"overridden\":true"),
-            "color de .caixa perde: {css}"
-        );
+        assert!(css.contains("\"overridden\":true"), "color de .caixa perde: {css}");
         assert!(css.contains("margin"), "estilo inline: {css}");
 
         // O console guardado desde antes de o painel abrir.
         r.devtools_message(r#"{"id":3,"method":"Console.getMessages","params":{}}"#);
         let out = devtools_sent(&sent);
-        let con = out
-            .iter()
-            .find(|t| t.starts_with("{\"id\":3,"))
-            .expect("resposta 3");
+        let con = out.iter().find(|t| t.starts_with("{\"id\":3,")).expect("resposta 3");
         assert!(con.contains("antes do painel"), "{con}");
 
         // Edição pelo painel muda o DOM.

@@ -931,9 +931,7 @@ impl App {
             .map(|r| (r.status, r.content_type.clone(), r.body.len()))
             .ok();
         let doc_err = result.as_ref().err().cloned();
-        let doc_url = result
-            .as_ref()
-            .map_or_else(|_| url.clone(), |r| r.url.clone());
+        let doc_url = result.as_ref().map_or_else(|_| url.clone(), |r| r.url.clone());
         if let Some(h) = self
             .tabs
             .get_mut(id)
@@ -942,7 +940,13 @@ impl App {
         {
             h.commit(seq, &url, result);
         }
-        self.devtools_document(id, &doc_url, doc, doc_err.as_deref(), 0.0);
+        self.devtools_document(
+            id,
+            &doc_url,
+            doc,
+            doc_err.as_deref(),
+            0.0,
+        );
         if !swap {
             self.sync_visibility();
         }

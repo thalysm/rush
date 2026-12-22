@@ -538,9 +538,7 @@ impl Settings {
                 max_memory_mb: rd_u32(j, "performance", "max_memory_mb", 512, 128, 16384),
             },
             devtools: Devtools {
-                dock: rd_str(j, "devtools", "dock", "right", |s| {
-                    matches!(s, "right" | "bottom")
-                }),
+                dock: rd_str(j, "devtools", "dock", "right", |s| matches!(s, "right" | "bottom")),
                 size: rd_u32(j, "devtools", "size", 460, 160, 4000),
             },
             shortcuts,
