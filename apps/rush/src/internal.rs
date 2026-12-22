@@ -6,21 +6,36 @@ use rush_net::NetLoader;
 
 pub const HOME: &str = "about:home";
 
+/// O logo completo e a versão para tamanhos pequenos (uma onda só, vãos
+/// maiores). Os dois saem de `tools/logo.py`.
 const LOGO_SVG: &str = include_str!("../../../rush-logo.svg");
+const LOGO_SMALL_SVG: &str = include_str!("../../../rush-logo-pequeno.svg");
+
+/// O desenho do logo certo para `px` pixels de lado.
+pub fn logo_source(px: u32) -> &'static str {
+    if px <= 32 {
+        LOGO_SMALL_SVG
+    } else {
+        LOGO_SVG
+    }
+}
+
+/// O logo como `<svg>` embutido numa página interna.
+pub fn logo_svg(px: u32) -> String {
+    logo_source(px).replacen(
+        r#"width="512" height="512""#,
+        &format!(r#"width="{px}" height="{px}""#),
+        1,
+    )
+}
 
 fn home_html() -> &'static str {
     if crate::profile::is_private() {
-        return PRIVATE_HTML;
+        static PRIVATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        return PRIVATE.get_or_init(|| PRIVATE_HTML.replacen("<!--LOGO-->", &logo_svg(56), 1));
     }
     static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HTML.get_or_init(|| {
-        let svg = LOGO_SVG.replacen(
-            r#"width="512" height="512""#,
-            r#"width="48" height="48""#,
-            1,
-        );
-        HOME_HTML.replacen("<!--LOGO-->", &svg, 1)
-    })
+    HTML.get_or_init(|| HOME_HTML.replacen("<!--LOGO-->", &logo_svg(48), 1))
 }
 
 const HOME_HTML: &str = r#"<!doctype html>
@@ -65,7 +80,7 @@ const PRIVATE_HTML: &str = r##"<!doctype html>
 <style>
 body { margin: 0; background: #1b0f31; color: #ece4fb; font-family: sans-serif; }
 .wrap { max-width: 640px; margin: 0 auto; padding: 84px 28px 40px; }
-svg { width: 56px; height: 56px; }
+.wrap > svg { width: 64px; height: 64px; }
 h1 { font-size: 32px; margin: 18px 0 8px; letter-spacing: -0.5px; }
 .sub { color: #b9a9d9; margin: 0 0 30px; font-size: 15px; line-height: 1.6; }
 .cols { display: flex; flex-wrap: wrap; gap: 14px; }
@@ -74,7 +89,7 @@ h1 { font-size: 32px; margin: 18px 0 8px; letter-spacing: -0.5px; }
 ul { margin: 10px 0 4px; padding-left: 18px; color: #cfc2e8; font-size: 14px; line-height: 1.8; }
 </style>
 <div class="wrap">
-  <svg viewBox="0 0 56 56"><circle cx="28" cy="28" r="28" fill="#3d2568"/><path d="M12 25c8-5 24-5 32 0 0 9-3 15-9 15-4 0-5-4-7-4s-3 4-7 4c-6 0-9-6-9-15z" fill="#c9a2ff"/><ellipse cx="20.500" cy="29" rx="4" ry="2.800" fill="#3d2568"/><ellipse cx="35.500" cy="29" rx="4" ry="2.800" fill="#3d2568"/></svg>
+  <!--LOGO-->
   <h1>Janela privada</h1>
   <p class="sub">O que você faz aqui fica só na memória e some ao fechar a última janela privada.</p>
   <div class="cols">

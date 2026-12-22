@@ -119,17 +119,16 @@ const MAX_CLOSED_TABS: usize = 16;
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 2.5;
 const ZOOM_STEP: f32 = 0.1;
-const LOGO_SVG: &str = include_str!("../../../rush-logo.svg");
 
 fn rasterize_logo(size: u32) -> Option<Image> {
-    let doc = rush_html::parse(LOGO_SVG);
+    let doc = rush_html::parse(crate::internal::logo_source(size));
     let root = doc.find_element("svg")?;
     let img = rush_svg::rasterize(&doc, root, size, size, Color::BLACK);
     (!img.px.is_empty()).then_some(img)
 }
 
 /// O logo em RGBA (alfa não multiplicado), num quadrado de `size`.
-pub fn logo_rgba(size: u32) -> Option<Vec<u8>> {
+fn logo_rgba(size: u32) -> Option<Vec<u8>> {
     let img = rasterize_logo(size)?;
     let mut rgba = Vec::with_capacity(img.px.len() * 4);
     for &p in &img.px {

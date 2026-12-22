@@ -35,6 +35,14 @@ faixa flutuante sobre a página; afastar o mouse a recolhe.
 - Configurações → Aparência → "Barra superior" volta para a barra do Windows
   (`appearance.top_bar`). Código: `apps/rush/src/app/topbar.rs`.
 
+## Logo
+
+Um pássaro rompendo as ondas de Mach. `rush-logo.svg` vale de 40 px para cima;
+`rush-logo-pequeno.svg` (uma onda só, vãos maiores) até 32 px, na barra lateral e nos
+ícones; `apps/rush/rush.ico` junta os dois. Os três saem de `python tools/logo.py`:
+mude o desenho lá, não nos arquivos gerados. O logo mantém as cores próprias em
+qualquer tema.
+
 ## Ícones e movimento
 
 - Ícones próprios (`apps/rush/src/icons.rs`), desenhados com caminhos numa grade de

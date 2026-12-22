@@ -113,7 +113,6 @@ fn main() {
         "--bench-anim",
         "--bench-scroll",
         "--icon-sheet",
-        "--export-icon",
         "--compare",
     ]
     .contains(&cmd.as_str());
@@ -192,9 +191,6 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("--icon-sheet") {
         run_cli("--icon-sheet", icon_sheet::run(&args[2..], &fonts));
-    }
-    if args.get(1).map(String::as_str) == Some("--export-icon") {
-        run_cli("--export-icon", icon_sheet::export_icon(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("--compare") {
         match headless::compare(&args[2..]) {

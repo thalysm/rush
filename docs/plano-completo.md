@@ -60,6 +60,18 @@ a segunda rodada de recursos de navegador e as ferramentas de desenvolvedor
 (F12). A tabela de lacunas acima descreve o ponto de partida, não o de hoje.
 Nenhum serviço comercial com DRM, Netflix incluída, foi testado com conta.
 
+### Netflix sem login (2026-12-21)
+
+- A home e a página de um título abrem. O login mostra "Algo deu errado"
+  porque falta a interface `FileList` (em correção na frente de JS).
+- O PlayReady do Windows responde no Rush: `com.microsoft.playready.recommendation`
+  e `.recommendation.3000` são aceitos com H.264, HEVC e AV1, em 2000 e 3000.
+- A Netflix, porém, só pediu `com.widevine.alpha` ao Rush (três vezes na
+  página do título, sem login; `RUSH_EME_LOG=1` mostra cada pedido). Sem
+  Widevine licenciado, ou sem a Netflix oferecer PlayReady ao Rush, o vídeo
+  não toca. Trocar o User-Agent para parecer o Edge está fora de questão.
+- Falta ver, com a conta da pessoa, se o player pede outra coisa após o login.
+
 ### Varredura de sites
 
 `tools/varredura.py` abre 53 sites no Rush e no Edge e junta as capturas. A
