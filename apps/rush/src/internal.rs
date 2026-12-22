@@ -62,21 +62,13 @@ pub fn error_page(url: &str, message: &str) -> String {
     crate::internal_pages::error_page(url, message)
 }
 
-/// Pasta do perfil (cookies, cache HTTP): `RUSH_PROFILE`, senão
-/// `%LOCALAPPDATA%\Rush` (Windows) ou `$XDG_DATA_HOME/rush` /
-/// `~/.local/share/rush`. `RUSH_PROFILE=` vazio: sem perfil (só memória).
+/// Pasta onde este processo grava (cookies, cache, histórico…): a do perfil
+/// ou `None` (só memória) numa sessão privada e com `RUSH_PROFILE=` vazio.
 pub fn profile_dir() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
-    if let Some(p) = std::env::var_os("RUSH_PROFILE") {
-        return (!p.is_empty()).then(|| PathBuf::from(p));
+    if crate::profile::is_private() {
+        return None;
     }
-    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
-        return Some(PathBuf::from(p).join("Rush"));
-    }
-    if let Some(p) = std::env::var_os("XDG_DATA_HOME") {
-        return Some(PathBuf::from(p).join("rush"));
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/rush"))
+    crate::profile::real_dir()
 }
 
 /// A rede do processo: uma só, para que páginas, JS e sub-recursos dividam

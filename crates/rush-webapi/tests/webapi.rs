@@ -998,10 +998,48 @@ fn window_open_requests_new_tab() {
     eval(&mut page, &mut web, "window.open('/other', '_blank')");
     assert_eq!(
         web.take_nav_requests(),
-        vec![rush_webapi::NavRequest::NewTab(
-            "https://exemplo.test/other".into()
-        )]
+        vec![rush_webapi::NavRequest::Window {
+            id: 1,
+            url: "https://exemplo.test/other".into(),
+            features: String::new(),
+        }]
     );
+}
+
+/// O fluxo de login com pop-up: abre em branco, navega, espera fechar.
+#[test]
+fn opened_window_can_be_driven_and_reports_its_end() {
+    use rush_webapi::{NavRequest, WindowOp};
+    let (mut page, mut web) = page_with("<body></body>", &[]);
+    settle(&mut page, &mut web);
+    eval(
+        &mut page,
+        &mut web,
+        "var w = window.open('', 'login', 'width=500,height=600');
+         w.location.href = '/entrar'; w.focus(); w.close(); window.close();",
+    );
+    let op = |id, op| NavRequest::WindowOp { id, op };
+    assert_eq!(
+        web.take_nav_requests(),
+        vec![
+            NavRequest::Window {
+                id: 1,
+                url: "about:blank".into(),
+                features: "width=500,height=600".into(),
+            },
+            op(1, WindowOp::Navigate("https://exemplo.test/entrar".into())),
+            op(1, WindowOp::Focus),
+            op(1, WindowOp::Close),
+            op(0, WindowOp::Close),
+        ]
+    );
+    // Mesmo nome: a mesma janela.
+    let same = "String(window.open('/b', 'login') === w) + w.closed";
+    assert_eq!(eval(&mut page, &mut web, same), "truefalse");
+    web.window_closed(&mut page, 1);
+    assert_eq!(eval(&mut page, &mut web, "String(w.closed)"), "true");
+    let none = "String(window.open('/c', '', 'noopener'))";
+    assert_eq!(eval(&mut page, &mut web, none), "null");
 }
 
 #[test]

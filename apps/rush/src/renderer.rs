@@ -1324,6 +1324,14 @@ impl Renderer {
                 let link = self.link_at(x, y).map(|(u, _)| u);
                 self.out.send(&ToBrowser::ContextMenu { id, x, y, link });
             }
+            ToRenderer::WindowClosed(id) => {
+                if let Some(p) = self.page.as_mut() {
+                    if let Some(js) = p.js.as_mut() {
+                        js.window_closed(&mut p.page, id);
+                        let _ = self.tx.send(Event::Js);
+                    }
+                }
+            }
             ToRenderer::SetOpener(v) => {
                 self.has_opener = v;
                 if let Some(p) = self.page.as_mut() {
@@ -1912,15 +1920,27 @@ impl Renderer {
         let activated = self
             .last_gesture
             .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-        for u in out.new_tabs {
-            self.out.send(&ToBrowser::Open {
-                url: u,
-                disposition: if activated {
-                    Disposition::NewTab
-                } else {
-                    Disposition::Popup
+        for w in out.windows {
+            use rush_ipc::WindowOp as Op;
+            use rush_webapi::{NavRequest, WindowOp};
+            let m = match w {
+                NavRequest::Window { id, url, features } => ToBrowser::OpenWindow {
+                    id,
+                    url,
+                    features: clip(&features, 4096),
+                    gesture: activated,
                 },
-            });
+                NavRequest::WindowOp { id, op } => ToBrowser::WindowOp {
+                    id,
+                    op: match op {
+                        WindowOp::Close => Op::Close,
+                        WindowOp::Focus => Op::Focus,
+                        WindowOp::Navigate(u) => Op::Navigate(u),
+                    },
+                },
+                _ => continue,
+            };
+            self.out.send(&m);
         }
         if let Some(y) = out.scroll_y {
             p.scroll.jump(y);

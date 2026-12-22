@@ -458,8 +458,25 @@ pub enum NavRequest {
         content_type: String,
         body: Vec<u8>,
     },
-    NewTab(String),
+    /// `window.open` (`id`: como a página chama a janela nova).
+    Window {
+        id: u32,
+        url: String,
+        features: String,
+    },
+    /// Numa janela aberta por ela (`id`) ou nela mesma (0).
+    WindowOp {
+        id: u32,
+        op: WindowOp,
+    },
     Reload,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowOp {
+    Close,
+    Focus,
+    Navigate(String),
 }
 
 /// Mutação granular do DOM para invalidação incremental no motor.

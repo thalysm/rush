@@ -25,6 +25,8 @@ pub struct Caller {
 }
 
 struct Media {
+    /// Janela a que os controles estão ligados.
+    hwnd: isize,
     controls: Arc<Mutex<rush_sys::MediaControls>>,
     /// Host da aba dona dos controles (a última que tocou).
     owner: Arc<Mutex<Option<u64>>>,
@@ -39,8 +41,8 @@ pub struct PlatformUi {
     toasts: Arc<Mutex<HashMap<(u64, u32), u64>>>,
     /// Hosts segurando o Wake Lock de tela.
     wake: HashSet<u64>,
-    /// Host com vídeo protegido (PlayReady) tocando na frente.
-    video_wake: Option<u64>,
+    /// Janela → host com vídeo protegido (PlayReady) tocando na frente.
+    video_wake: HashMap<isize, u64>,
     media: Option<Media>,
     /// Traz a aba do host para a frente (clique numa notificação).
     focus: Arc<dyn Fn(u64) + Send + Sync>,
@@ -60,7 +62,7 @@ impl PlatformUi {
             loader,
             toasts: Arc::new(Mutex::new(HashMap::new())),
             wake: HashSet::new(),
-            video_wake: None,
+            video_wake: HashMap::new(),
             media: None,
             focus,
         }
@@ -245,7 +247,7 @@ impl PlatformUi {
     // ---------------------------------------------------------- Wake Lock
 
     fn held(&self) -> bool {
-        !self.wake.is_empty() || self.video_wake.is_some()
+        !self.wake.is_empty() || !self.video_wake.is_empty()
     }
 
     fn set_wake(&mut self, host: u64, on: bool) {
@@ -260,16 +262,32 @@ impl PlatformUi {
         }
     }
 
-    /// O vídeo protegido da aba da frente (`None`: nenhum tocando). Chamado
-    /// a cada quadro da janela: só fala com o sistema quando muda.
-    pub fn set_video_wake(&mut self, host: Option<u64>) {
-        if self.video_wake == host {
+    /// O vídeo protegido da aba da frente de uma janela (`None`: nenhum
+    /// tocando). Chamado a cada quadro: só fala com o sistema quando muda.
+    pub fn set_video_wake(&mut self, hwnd: isize, host: Option<u64>) {
+        if self.video_wake.get(&hwnd).copied() == host {
             return;
         }
         let before = self.held();
-        self.video_wake = host;
+        match host {
+            Some(h) => self.video_wake.insert(hwnd, h),
+            None => self.video_wake.remove(&hwnd),
+        };
         if before != self.held() {
             rush_sys::keep_display_on(!before);
+        }
+    }
+
+    /// A janela fechou: os controles de mídia presos a ela vão junto (a
+    /// próxima aba que tocar cria outros).
+    pub fn window_closed(&mut self, hwnd: isize) {
+        self.set_video_wake(hwnd, None);
+        if self.media.as_ref().is_some_and(|m| m.hwnd == hwnd) {
+            if let Some(m) = self.media.take() {
+                if let Ok(c) = m.controls.lock() {
+                    c.clear();
+                }
+            }
         }
     }
 
@@ -280,8 +298,13 @@ impl PlatformUi {
 
     pub fn host_gone(&mut self, host: u64) {
         self.set_wake(host, false);
-        if self.video_wake == Some(host) {
-            self.set_video_wake(None);
+        let window = self
+            .video_wake
+            .iter()
+            .find(|(_, h)| **h == host)
+            .map(|(w, _)| *w);
+        if let Some(w) = window {
+            self.set_video_wake(w, None);
         }
         if let Some(m) = &self.media {
             let mine = m.owner.lock().ok().is_some_and(|o| *o == Some(host));
@@ -325,6 +348,7 @@ impl PlatformUi {
             match rush_sys::MediaControls::for_window(hwnd, on_button) {
                 Ok(ctl) => {
                     self.media = Some(Media {
+                        hwnd,
                         controls: Arc::new(Mutex::new(ctl)),
                         owner,
                         artwork_url: String::new(),

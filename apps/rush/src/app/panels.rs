@@ -183,6 +183,9 @@ pub(super) enum MenuAction {
     DeleteWorkspace(u64),
     RemoveBookmark(u64),
     Open(String, bool),
+    /// A aba ganha uma janela só dela.
+    Detach(TabId),
+    ToWindow(TabId, winit::window::WindowId),
 }
 
 impl MenuAction {
@@ -203,7 +206,9 @@ impl MenuAction {
             MenuAction::DeleteWorkspace(_) | MenuAction::RemoveBookmark(_) => Icon::Close,
             MenuAction::Open(u, _) if u.starts_with("#folder") => Icon::Folder,
             MenuAction::Open(u, _) if u.starts_with("about:") => Icon::Star,
-            MenuAction::Open(_, true) => Icon::NewWindow,
+            MenuAction::Detach(_) | MenuAction::ToWindow(..) | MenuAction::Open(_, true) => {
+                Icon::NewWindow
+            }
             MenuAction::Open(..) => Icon::Globe,
         }
     }
@@ -414,21 +419,10 @@ impl App {
         // marca `window.open` sem ativação (`Popup`) e o navegador confere a
         // ativação que ele mesmo viu (`popup_allowed`). Bloqueados vão para o
         // aviso "Pop-up bloqueado", que deixa abrir ou liberar o site.
-        if disposition != Disposition::Current {
-            let origin = permissions::origin_of(&src);
-            let site_allows = permissions::lock().setting(&origin, Kind::Popups) == Setting::Allow;
-            let gesture = disposition != Disposition::Popup && self.popup_allowed(id);
-            if self.cfg.s.content.block_popups && !site_allows && !gesture {
-                let list = self.x.popups.entry(id).or_default();
-                if !list.contains(&url) {
-                    list.push(url);
-                }
-                if list.len() > 10 {
-                    list.remove(0);
-                }
-                self.redraw();
-                return;
-            }
+        if disposition != Disposition::Current
+            && !self.popup_passes(id, &src, &url, disposition != Disposition::Popup)
+        {
+            return;
         }
         match disposition {
             Disposition::Background => self.new_background_tab(url),
@@ -442,6 +436,63 @@ impl App {
     }
 
     /// Aba nova aberta pela página (`target=_blank`, `window.open`).
+    /// Uma aba ou janela nova pedida pela página pode abrir? Senão, entra no
+    /// aviso "Pop-up bloqueado".
+    fn popup_passes(&mut self, id: TabId, src: &str, url: &str, gesture: bool) -> bool {
+        let origin = permissions::origin_of(src);
+        let site_allows = permissions::lock().setting(&origin, Kind::Popups) == Setting::Allow;
+        let gesture = gesture && self.popup_allowed(id);
+        if !self.cfg.s.content.block_popups || site_allows || gesture {
+            return true;
+        }
+        let list = self.x.popups.entry(id).or_default();
+        if !list.iter().any(|u| u == url) {
+            list.push(url.to_string());
+        }
+        if list.len() > 10 {
+            list.remove(0);
+        }
+        self.redraw();
+        false
+    }
+
+    /// `window.open` da página: aba nova ou, se ela pediu tamanho, janela.
+    pub(super) fn on_open_window(
+        &mut self,
+        id: TabId,
+        child: u32,
+        url: String,
+        features: String,
+        gesture: bool,
+    ) {
+        let Some(src) = self.tabs.get(id).map(|t| t.url().to_string()) else {
+            return;
+        };
+        if !navigable(&url) || !self.popup_passes(id, &src, &url, gesture) {
+            // A página não fica esperando uma janela que não existe.
+            if let Some(h) = self.host_of_tab(id) {
+                h.send(&ToRenderer::WindowClosed(child));
+            }
+            return;
+        }
+        if super::windows::PopupFeatures::wants_window(&features) {
+            self.shared.ask(super::windows::Request::Popup {
+                opener: id,
+                child,
+                url,
+                features,
+            });
+        } else if super::windows::no_opener(&features) {
+            self.new_tab(&url, false);
+        } else {
+            self.open_child_tab(id, &url);
+            let last = self.tabs.active_mut();
+            if let Some(c) = last.content.as_mut() {
+                c.child_no = child;
+            }
+        }
+    }
+
     fn open_child_tab(&mut self, opener: TabId, url: &str) {
         self.new_tab(url, true);
         let child_id = self.tabs.active().id;
@@ -1525,6 +1576,18 @@ impl App {
             }
         }
         false
+    }
+
+    /// Texto do IME para o campo de um painel aberto.
+    pub(super) fn x_commit_text(&mut self, s: &str) -> bool {
+        let f = match (self.x.bm_editor.as_mut(), self.x.ws_rename.as_mut()) {
+            (Some(ed), _) => &mut ed.name,
+            (None, Some((_, f))) => f,
+            _ => return false,
+        };
+        f.text.insert_str(f.cursor, s);
+        f.cursor += s.len();
+        true
     }
 
     pub(super) fn open_menu(&mut self, x: f32, y: f32, items: Vec<MenuItem>) {

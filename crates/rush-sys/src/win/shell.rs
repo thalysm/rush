@@ -93,11 +93,58 @@ pub fn register_app_identity() -> Result<(), String> {
     static DONE: OnceLock<Result<(), String>> = OnceLock::new();
     DONE.get_or_init(|| {
         register_aumid_key()?;
-        // SAFETY: a string vive durante a chamada (HSTRING termina em nulo).
-        unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_ID)) }
-            .map_err(|e| format!("SetCurrentProcessExplicitAppUserModelID: {e}"))
+        set_aumid().map_err(|e| format!("SetCurrentProcessExplicitAppUserModelID: {e}"))
     })
     .clone()
+}
+
+fn set_aumid() -> windows::core::Result<()> {
+    // SAFETY: a string vive durante a chamada (HSTRING termina em nulo).
+    unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_ID)) }
+}
+
+pub fn set_process_app_id() {
+    let _ = set_aumid();
+}
+
+pub fn post_key(hwnd: isize, vk: u16) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+    let h = hwnd as *mut c_void;
+    // SAFETY: só mensagens para uma janela deste processo.
+    unsafe {
+        PostMessageW(h, WM_KEYDOWN, vk as usize, 1);
+        PostMessageW(h, WM_KEYUP, vk as usize, 0xC000_0001);
+    }
+}
+
+pub fn window_from_point(x: i32, y: i32) -> Option<isize> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+    // SAFETY: consultas sem ponteiros; HWND nulo é tratado.
+    unsafe {
+        let h = WindowFromPoint(POINT { x, y });
+        if h.is_null() {
+            return None;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        (!root.is_null()).then_some(root as isize)
+    }
+}
+
+pub fn message_box(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+    };
+    let (t, m) = (wide(title), wide(text));
+    // SAFETY: textos terminados em zero, vivos durante a chamada.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            m.as_ptr(),
+            t.as_ptr(),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+    }
 }
 
 fn register_aumid_key() -> Result<(), String> {

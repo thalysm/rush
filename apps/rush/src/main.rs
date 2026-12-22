@@ -19,6 +19,7 @@ mod internal_pages;
 mod isolated;
 mod js;
 mod json;
+mod launch;
 mod media;
 mod mse_player;
 mod netlog;
@@ -31,6 +32,7 @@ mod permissions;
 mod playready;
 mod policy;
 mod privileged;
+mod profile;
 mod platform;
 mod platform_ipc;
 mod platform_ui;
@@ -120,13 +122,15 @@ fn main() {
         std::process::exit(renderer::run_process());
     }
     install_crash_log();
+    // Um link clicado em outro programa: só um endereço, nenhuma opção.
+    let from_system = args.get(1).map(String::as_str) == Some("--open-url");
     // `prefers-reduced-motion: reduce` (desligado por padrão): sem rolagem
     // suave, e as páginas veem a preferência nas media queries.
     if std::env::var_os("RUSH_REDUCED_MOTION").is_some_and(|v| v != "0") {
         rush_engine::set_prefers_reduced_motion(true);
     }
     let cmd = args.get(1).cloned().unwrap_or_default();
-    let isolated = args.iter().any(|a| a == "--isolated");
+    let isolated = !from_system && args.iter().any(|a| a == "--isolated");
     // Comandos sem janela pelo caminho isolado (processo de página).
     match cmd.as_str() {
         "--shot" if isolated => run_cli("--shot", isolated::shot(&args[2..])),
@@ -136,12 +140,34 @@ fn main() {
         "--selftest-crash" => run_cli("--selftest-crash", isolated::selftest_crash(&args[2..])),
         _ => {}
     }
-    let single = isolated::take_flag(&mut args, "--single-process");
-    let start_url = args
-        .get(1)
-        .filter(|a| !a.starts_with("--"))
-        .map(|a| rush_core::resolve_input(a))
-        .unwrap_or_else(|| internal::HOME.to_string());
+    let single = !from_system && isolated::take_flag(&mut args, "--single-process");
+    let headless = [
+        "--shot",
+        "--bench-anim",
+        "--bench-scroll",
+        "--icon-sheet",
+        "--compare",
+    ]
+    .contains(&cmd.as_str());
+    let start = launch::Launch::from_args(&args[1..]);
+    if !headless {
+        if start.private {
+            profile::set_private();
+        }
+        // Já aberto neste perfil: ele abre o que foi pedido.
+        match launch::claim_or_forward(&start) {
+            launch::Next::Run => {}
+            launch::Next::Done => return,
+            launch::Next::Stuck => {
+                rush_sys::message_box(
+                    profile::app_name(),
+                    "O Rush já está aberto, mas não responde.\n\nFeche-o pelo Gerenciador de \
+                     Tarefas e tente de novo.",
+                );
+                std::process::exit(1);
+            }
+        }
+    }
 
     let fonts = match rush_text::Fonts::system() {
         Ok(f) => f,
@@ -217,7 +243,7 @@ fn main() {
     // Sem eventos, sem trabalho: a aplicação dorme até algo acontecer.
     event_loop.set_control_flow(ControlFlow::Wait);
     let iso = host::Isolation::from_env(single);
-    let mut app = app::App::new(event_loop.create_proxy(), fonts, loader, start_url, iso);
+    let mut app = app::Browser::new(event_loop.create_proxy(), fonts, loader, start, iso);
     if let Err(e) = event_loop.run_app(&mut app) {
         fatal(&format!("rush: {e}"));
         std::process::exit(1);

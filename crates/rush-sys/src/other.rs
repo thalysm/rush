@@ -210,6 +210,18 @@ pub fn register_app_identity() -> Result<(), String> {
     Err(UNAVAILABLE.into())
 }
 
+pub fn set_process_app_id() {}
+
+pub fn post_key(_hwnd: isize, _vk: u16) {}
+
+pub fn window_from_point(_x: i32, _y: i32) -> Option<isize> {
+    None
+}
+
+pub fn message_box(title: &str, text: &str) {
+    eprintln!("{title}: {text}");
+}
+
 pub fn toast_show(
     _spec: &crate::ToastSpec,
     _on_event: Box<dyn Fn(crate::ToastEvent) + Send + Sync>,

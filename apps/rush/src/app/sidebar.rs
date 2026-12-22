@@ -362,6 +362,19 @@ impl App {
             }
         }
         items.push(item("Mover para novo espaço", MenuAction::MoveToNew(id)));
+        if self.tabs.len() > 1 {
+            items.push(item("Mover para nova janela", MenuAction::Detach(id)));
+        }
+        let me = self.win.as_ref().map(|w| w.window.id());
+        for w in self.shared.list.borrow().iter().take(6) {
+            if Some(w.id) != me {
+                let title: String = w.title.chars().take(22).collect();
+                items.push(item(
+                    &format!("Mover para “{title}”"),
+                    MenuAction::ToWindow(id, w.id),
+                ));
+            }
+        }
         items.push(sep());
         items.push(item("Fechar outras abas", MenuAction::CloseOthers(id)));
         items.push(item("Fechar abas abaixo", MenuAction::CloseBelow(id)));
@@ -528,6 +541,8 @@ impl App {
                 self.cfg.mark_session();
             }
             MenuAction::DeleteWorkspace(id) => self.delete_workspace(id),
+            MenuAction::Detach(tab) => self.shared.ask(windows::Request::Detach { tab, at: None }),
+            MenuAction::ToWindow(tab, to) => self.shared.ask(windows::Request::MoveTab { tab, to }),
             MenuAction::RemoveBookmark(id) => {
                 bookmarks::lock().remove(id);
                 crate::notify::send(crate::notify::Notice::Bookmarks);
@@ -634,7 +649,8 @@ impl App {
             return false;
         }
         let g = self.geom();
-        let target = self.drop_target(&g, x, y);
+        let id = d.id;
+        let target = self.drop_target(&g, x, y, id);
         if let Some(d) = self.x.drag.as_mut() {
             d.active = true;
             d.target = target;
@@ -674,17 +690,37 @@ impl App {
             };
             self.tabs.move_tab(d.id, to);
             self.cfg.mark_session();
+        } else if self.drag_is_out() {
+            // Fora da barra: vai para a janela debaixo do ponteiro ou ganha
+            // a própria.
+            let (x, y) = self.mouse;
+            self.shared.ask(windows::Request::Detach {
+                tab: d.id,
+                at: self.logical_to_screen(x, y),
+            });
         }
         self.redraw();
         true
     }
 
-    fn drop_target(&self, g: &Geom, x: f32, y: f32) -> Option<Drop> {
+    /// O ponteiro está longe o bastante da barra para a aba sair dela?
+    fn drag_is_out(&self) -> bool {
+        let (x, y) = self.mouse;
+        let g = self.geom();
+        let far = g.panel.is_none_or(|p| {
+            let dx = (p.x - x).max(x - p.right());
+            let dy = (p.y - y).max(y - p.bottom());
+            dx.max(dy) > 24.0
+        });
+        far && !self.popup
+    }
+
+    /// Onde a aba `drag` cairia na barra, solta em (x, y).
+    pub(super) fn drop_target(&self, g: &Geom, x: f32, y: f32, drag: TabId) -> Option<Drop> {
         let panel = g.panel?;
         if !panel.contains(x, y) {
             return None;
         }
-        let drag = self.x.drag.as_ref()?.id;
         let split = self.unpinned_top(g);
         let pin_zone = y < split - 2.0 || (self.tabs.pinned_count() == 0 && y < split + 6.0);
         if pin_zone {
@@ -771,6 +807,13 @@ impl App {
             let f = g.m.font(12.5);
             let title = p.ellipsize(&tab.title, f, r.w - 40.0);
             p.text_in(r, r.x + 32.0, &title, f, th.text);
+            if d.target.is_none() && self.drag_is_out() && self.tabs.len() > 1 {
+                let hint = "Solte para abrir em outra janela";
+                let f = g.m.font(11.5);
+                let r = Rect::new(r.x, r.bottom() + 4.0, 206.0, 24.0);
+                super::panels::panel_bg(p, r, 7.0);
+                p.text_in(r, r.x + 10.0, hint, f, th.dim);
+            }
         }
     }
 

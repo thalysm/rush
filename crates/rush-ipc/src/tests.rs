@@ -20,6 +20,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             reduced_motion: false,
         },
         ToRenderer::Privileged(r#"{"type":"settings","data":{}}"#.into()),
+        ToRenderer::WindowClosed(7),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
         ToRenderer::Prefs(RendererPrefs {
             js: false,
@@ -573,6 +574,24 @@ fn to_browser_samples() -> Vec<ToBrowser> {
         ToBrowser::Open {
             url: "https://popup.com/".into(),
             disposition: Disposition::Popup,
+        },
+        ToBrowser::OpenWindow {
+            id: 3,
+            url: "https://login.com/".into(),
+            features: "width=500,height=600".into(),
+            gesture: true,
+        },
+        ToBrowser::WindowOp {
+            id: 0,
+            op: WindowOp::Close,
+        },
+        ToBrowser::WindowOp {
+            id: 3,
+            op: WindowOp::Focus,
+        },
+        ToBrowser::WindowOp {
+            id: 3,
+            op: WindowOp::Navigate("https://e.com/".into()),
         },
         ToBrowser::Reload,
         ToBrowser::Pong(77),

@@ -37,6 +37,9 @@ pub enum Action {
     PrevWorkspace,
     Fullscreen,
     Devtools,
+    NewWindow,
+    NewPrivateWindow,
+    CloseWindow,
 }
 
 /// Ação, chave no `settings.json`, nome na interface e atalhos padrão.
@@ -126,6 +129,19 @@ pub const ACTIONS: &[(Action, &str, &str, &[&str])] = &[
         "devtools",
         "Ferramentas de desenvolvedor",
         &["F12", "Ctrl+Shift+I"],
+    ),
+    (Action::NewWindow, "new_window", "Nova janela", &["Ctrl+N"]),
+    (
+        Action::NewPrivateWindow,
+        "new_private_window",
+        "Nova janela privada",
+        &["Ctrl+Shift+N"],
+    ),
+    (
+        Action::CloseWindow,
+        "close_window",
+        "Fechar janela",
+        &["Ctrl+Shift+W"],
     ),
 ];
 

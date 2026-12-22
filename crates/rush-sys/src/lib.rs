@@ -33,6 +33,7 @@ mod other;
 use other as imp;
 
 mod desktop;
+pub mod instance;
 pub mod shell;
 pub use desktop::{pick_folder_dialog, save_file_dialog, system_prefers_light};
 pub use shell::{
@@ -358,6 +359,28 @@ pub fn keep_display_on(on: bool) -> bool {
 /// tarefas coerente desde o início. Idempotente.
 pub fn register_app_identity() -> Result<(), String> {
     imp::register_app_identity()
+}
+
+/// Só a parte do processo de [`register_app_identity`]: agrupa as janelas na
+/// barra de tarefas sem gravar nada no registro.
+pub fn set_process_app_id() {
+    imp::set_process_app_id()
+}
+
+/// Depuração: põe na fila da janela a tecla `vk` (apertar e soltar), sem
+/// mexer no teclado de quem usa a máquina.
+pub fn post_key(hwnd: isize, vk: u16) {
+    imp::post_key(hwnd, vk)
+}
+
+/// Janela de topo (HWND) no ponto da tela (px físicos), se houver.
+pub fn window_from_point(x: i32, y: i32) -> Option<isize> {
+    imp::window_from_point(x, y)
+}
+
+/// Aviso do sistema, com um botão OK (espera a pessoa fechar).
+pub fn message_box(title: &str, text: &str) {
+    imp::message_box(title, text)
 }
 
 /// Notificação nativa (toast do Windows).

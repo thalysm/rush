@@ -3,6 +3,9 @@
 //! um retrato a cada mudança; uma thread grava (no máximo uma vez por
 //! segundo, de forma atômica) e a saída grava o último na hora. Vão junto
 //! as abas fixadas, silenciadas e o espaço de trabalho de cada aba.
+//!
+//! Desde a versão 2 o arquivo guarda uma lista de janelas ([`State`]), com
+//! posição e tamanho; o da versão 1 (uma janela só) continua sendo lido.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
@@ -11,7 +14,9 @@ use std::time::Duration;
 use crate::json::Json;
 use crate::workspaces::Workspaces;
 
-const VERSION: f64 = 1.0;
+const VERSION: f64 = 2.0;
+/// Janelas restauradas no máximo.
+const MAX_WINDOWS: usize = 20;
 /// Entradas de histórico guardadas por aba (em volta da atual).
 const MAX_HISTORY: usize = 50;
 const MAX_TABS: usize = 200;
@@ -29,11 +34,32 @@ pub struct SavedTab {
     pub group: u64,
 }
 
+/// Posição e tamanho de uma janela na tela (px físicos; tamanho da área
+/// interna), fora do estado "maximizada".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub maximized: bool,
+}
+
+/// Uma janela salva.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     pub workspaces: Workspaces,
+    pub bounds: Option<Bounds>,
+}
+
+/// Todas as janelas, na ordem em que foram abertas.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct State {
+    pub windows: Vec<Session>,
+    /// A que estava na frente.
+    pub focused: usize,
 }
 
 fn url_ok(u: &str) -> bool {
@@ -62,7 +88,15 @@ impl SavedTab {
 impl Session {
     pub fn to_json(&self) -> Json {
         let mut o = Json::obj();
-        o.set("version", Json::Num(VERSION));
+        if let Some(b) = self.bounds {
+            let mut j = Json::obj();
+            j.set("x", Json::Num(b.x as f64));
+            j.set("y", Json::Num(b.y as f64));
+            j.set("w", Json::Num(b.w as f64));
+            j.set("h", Json::Num(b.h as f64));
+            j.set("maximized", Json::Bool(b.maximized));
+            o.set("bounds", j);
+        }
         o.set("active", Json::Num(self.active as f64));
         let tabs = self
             .tabs
@@ -137,7 +171,69 @@ impl Session {
             active: active.min(tabs.len().saturating_sub(1)),
             tabs,
             workspaces,
+            bounds: j.get("bounds").and_then(Bounds::from_json),
         }
+    }
+}
+
+impl Bounds {
+    /// Recusa medidas absurdas (arquivo mexido à mão).
+    fn from_json(j: &Json) -> Option<Bounds> {
+        let n = |k: &str| j.get(k).and_then(Json::as_f64).filter(|v| v.is_finite());
+        let (x, y, w, h) = (n("x")?, n("y")?, n("w")?, n("h")?);
+        let ok = x.abs() < 100_000.0
+            && y.abs() < 100_000.0
+            && (200.0..=32_000.0).contains(&w)
+            && (150.0..=32_000.0).contains(&h);
+        ok.then_some(Bounds {
+            x: x as i32,
+            y: y as i32,
+            w: w as u32,
+            h: h as u32,
+            maximized: j.bool("maximized").unwrap_or(false),
+        })
+    }
+}
+
+impl State {
+    pub fn to_json(&self) -> Json {
+        let mut o = Json::obj();
+        o.set("version", Json::Num(VERSION));
+        o.set("focused", Json::Num(self.focused as f64));
+        o.set(
+            "windows",
+            Json::Arr(self.windows.iter().map(Session::to_json).collect()),
+        );
+        o
+    }
+
+    /// Lê com tolerância; janelas sem abas somem. A versão 1 tinha as abas
+    /// na raiz.
+    pub fn from_json(j: &Json) -> State {
+        let windows: Vec<Session> = match j.get("windows").and_then(Json::as_array) {
+            Some(list) => list
+                .iter()
+                .take(MAX_WINDOWS)
+                .map(Session::from_json)
+                .collect(),
+            None => vec![Session::from_json(j)],
+        };
+        let focused = j.u64("focused").unwrap_or(0) as usize;
+        let mut out = State::default();
+        for (i, w) in windows.into_iter().enumerate() {
+            if w.tabs.is_empty() {
+                continue;
+            }
+            if i == focused {
+                out.focused = out.windows.len();
+            }
+            out.windows.push(w);
+        }
+        out
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.windows.iter().map(|w| w.tabs.len()).sum()
     }
 }
 
@@ -145,13 +241,13 @@ pub fn path() -> Option<PathBuf> {
     crate::internal::profile_dir().map(|d| d.join("session.json"))
 }
 
-pub fn load(path: &Path) -> Option<Session> {
+pub fn load(path: &Path) -> Option<State> {
     let text = std::fs::read_to_string(path).ok()?;
-    let s = Session::from_json(&Json::parse(&text).ok()?);
-    (!s.tabs.is_empty()).then_some(s)
+    let s = State::from_json(&Json::parse(&text).ok()?);
+    (!s.windows.is_empty()).then_some(s)
 }
 
-pub fn save(path: &Path, s: &Session) -> std::io::Result<()> {
+pub fn save(path: &Path, s: &State) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -163,9 +259,9 @@ pub fn save(path: &Path, s: &Session) -> std::io::Result<()> {
 /// Gravação em segundo plano: o navegador manda retratos, a thread grava o
 /// último depois de `SAVE_DELAY` sem mudanças novas.
 pub struct Writer {
-    tx: Option<Sender<Session>>,
+    tx: Option<Sender<State>>,
     path: Option<PathBuf>,
-    last: Option<Session>,
+    last: Option<State>,
 }
 
 impl Writer {
@@ -177,7 +273,7 @@ impl Writer {
         }
     }
 
-    pub fn update(&mut self, s: Session) {
+    pub fn update(&mut self, s: State) {
         if self.last.as_ref() == Some(&s) {
             return;
         }
@@ -208,8 +304,8 @@ impl Writer {
     }
 }
 
-fn spawn_writer(p: PathBuf) -> Option<Sender<Session>> {
-    let (tx, rx) = std::sync::mpsc::channel::<Session>();
+fn spawn_writer(p: PathBuf) -> Option<Sender<State>> {
+    let (tx, rx) = std::sync::mpsc::channel::<State>();
     std::thread::Builder::new()
         .name("rush-session".into())
         .spawn(move || writer_loop(&p, &rx))
@@ -217,7 +313,7 @@ fn spawn_writer(p: PathBuf) -> Option<Sender<Session>> {
         .map(|_| tx)
 }
 
-fn writer_loop(path: &Path, rx: &Receiver<Session>) {
+fn writer_loop(path: &Path, rx: &Receiver<State>) {
     while let Ok(mut s) = rx.recv() {
         loop {
             match rx.recv_timeout(SAVE_DELAY) {
@@ -267,10 +363,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let p = dir.join("session.json");
         let mut w = Writer::new(Some(p.clone()));
-        let s = Session {
-            tabs: vec![SavedTab::new("t", &["https://c.test/".to_string()], 0)],
-            active: 0,
-            ..Session::default()
+        let s = State {
+            windows: vec![Session {
+                tabs: vec![SavedTab::new("t", &["https://c.test/".to_string()], 0)],
+                active: 0,
+                ..Session::default()
+            }],
+            focused: 0,
         };
         w.update(s.clone());
         w.flush();
@@ -279,6 +378,39 @@ mod tests {
         w.forget();
         assert!(load(&p).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn several_windows_survive_and_version_1_still_loads() {
+        let win = |u: &str, b: Option<Bounds>| Session {
+            tabs: vec![SavedTab::new("t", &[u.to_string()], 0)],
+            bounds: b,
+            ..Session::default()
+        };
+        let b = Bounds {
+            x: -1200,
+            y: 40,
+            w: 900,
+            h: 700,
+            maximized: true,
+        };
+        let s = State {
+            windows: vec![win("https://a.test/", Some(b)), win("https://b.test/", None)],
+            focused: 1,
+        };
+        let back = State::from_json(&Json::parse(&s.to_json().to_compact()).unwrap());
+        assert_eq!(back, s);
+        assert_eq!(back.tab_count(), 2);
+        // Versão 1: as abas na raiz viram a única janela.
+        let v1 = r#"{"version":1,"active":1,"tabs":[{"history":["https://x.test/"]},{"history":["https://y.test/"]}]}"#;
+        let s = State::from_json(&Json::parse(v1).unwrap());
+        assert_eq!((s.windows.len(), s.focused), (1, 0));
+        assert_eq!((s.windows[0].tabs.len(), s.windows[0].active), (2, 1));
+        // Janela vazia some e o foco acompanha; medida absurda é ignorada.
+        let v2 = r#"{"focused":1,"windows":[{"tabs":[]},{"bounds":{"x":0,"y":0,"w":1,"h":9e9},"tabs":[{"history":["https://z.test/"]}]}]}"#;
+        let s = State::from_json(&Json::parse(v2).unwrap());
+        assert_eq!((s.windows.len(), s.focused), (1, 0));
+        assert_eq!(s.windows[0].bounds, None);
     }
 
     #[test]
