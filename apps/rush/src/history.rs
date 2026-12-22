@@ -174,6 +174,53 @@ impl History {
         changed
     }
 
+    /// Junta visitas de outro navegador, em ordem de tempo, sem repetir: uma
+    /// visita à mesma página a menos de 30 minutos de outra é a mesma. As
+    /// daqui têm preferência se não couber tudo. Devolve a marca de cada uma
+    /// que entrou, para [`History::unmerge`].
+    pub fn merge(&mut self, list: Vec<Visit>) -> Vec<u64> {
+        use std::collections::HashMap;
+        let mut known: HashMap<&str, Vec<u64>> = HashMap::new();
+        for v in &self.visits {
+            known.entry(&v.url).or_default().push(v.ts);
+        }
+        let near = |t: &[u64], ts: u64| {
+            let i = t.partition_point(|x| *x < ts);
+            let close = |x: Option<&u64>| x.is_some_and(|x| x.abs_diff(ts) < MERGE_SECS);
+            close(t.get(i)) || close(i.checked_sub(1).and_then(|i| t.get(i)))
+        };
+        let mut last: HashMap<String, u64> = HashMap::new();
+        let mut new: Vec<Visit> = Vec::new();
+        for v in list {
+            let again = last
+                .insert(v.url.clone(), v.ts)
+                .is_some_and(|t| v.ts.abs_diff(t) < MERGE_SECS);
+            if !again && !known.get(v.url.as_str()).is_some_and(|t| near(t, v.ts)) {
+                new.push(v);
+            }
+        }
+        let room = MAX_VISITS.saturating_sub(self.visits.len());
+        new.drain(..new.len().saturating_sub(room));
+        let marks: Vec<u64> = new.iter().map(mark).collect();
+        if !new.is_empty() {
+            self.visits.extend(new);
+            self.visits.sort_by_key(|v| v.ts);
+            self.removed();
+        }
+        marks
+    }
+
+    /// Tira as visitas com estas marcas.
+    pub fn unmerge(&mut self, marks: &std::collections::HashSet<u64>) -> usize {
+        let before = self.visits.len();
+        self.visits.retain(|v| !marks.contains(&mark(v)));
+        let n = before - self.visits.len();
+        if n > 0 {
+            self.removed();
+        }
+        n
+    }
+
     /// Apaga todas as visitas a um endereço.
     pub fn remove_url(&mut self, url: &str) -> usize {
         let before = self.visits.len();
@@ -321,6 +368,14 @@ impl History {
             .with("next", last_ts)
             .with("total", self.visits.len())
     }
+}
+
+/// Resumo de uma visita que não diz o endereço (FNV-1a).
+fn mark(v: &Visit) -> u64 {
+    let b = v.url.bytes().chain(v.ts.to_le_bytes());
+    b.fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 fn url_host(url: &str) -> String {
