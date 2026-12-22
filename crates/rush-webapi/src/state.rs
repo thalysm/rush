@@ -681,6 +681,9 @@ pub(crate) struct State {
     /// HTML editado em `<iframe>` (`srcdoc` / `contentDocument`) a sincronizar em `Page::frames`.
     pub iframe_pending: HashMap<NodeId, String>,
     pub iframe_srcdoc_cache: HashMap<NodeId, String>,
+    /// `(serial, epoch)` do documento na última varredura de `srcdoc`: sem
+    /// mutação desde então, a saída do JS não percorre a árvore de novo.
+    pub iframe_scanned: (u64, u64),
 
     /// `localStorage` mudou desde a última persistência.
     pub storage_dirty: bool,
@@ -837,6 +840,7 @@ impl State {
             waker: None,
             iframe_pending: HashMap::new(),
             iframe_srcdoc_cache: HashMap::new(),
+            iframe_scanned: (u64::MAX, u64::MAX),
             storage_dirty: false,
             has_opener: false,
             post_messages: Vec::new(),

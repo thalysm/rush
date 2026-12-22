@@ -39,9 +39,9 @@ mod scripts;
 mod sheets;
 mod state;
 mod style_decl;
-mod wasm;
 pub mod subtle;
 pub mod url;
+mod wasm;
 mod webgl;
 mod window;
 mod worker;
@@ -292,7 +292,17 @@ impl WebRuntime {
         webgl::sync_to_page(&mut s, &mut page.images);
         // Sincroniza `<iframe srcdoc>` novos/editados para `page.frames`.
         let mut iframes: Vec<(NodeId, String)> = s.iframe_pending.drain().collect();
-        for n in s.doc.descendants(NodeId::ROOT) {
+        // Só percorre o documento se ele mudou desde a última saída do JS
+        // (antes: a árvore inteira, ~3700 nós no tikritica, a cada rodada de
+        // timers, tarefas ou rAF).
+        let mark = (s.doc.serial(), s.doc.epoch());
+        let all: Vec<NodeId> = if s.iframe_scanned != mark {
+            s.doc.descendants(NodeId::ROOT).collect()
+        } else {
+            Vec::new()
+        };
+        s.iframe_scanned = mark;
+        for n in all {
             if let Some(e) = s.doc.element(n).filter(|e| &*e.tag == "iframe") {
                 if let Some(sd) = e.attr("srcdoc") {
                     if s.iframe_srcdoc_cache.get(&n).map(String::as_str) != Some(sd) {
