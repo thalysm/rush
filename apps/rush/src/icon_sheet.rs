@@ -20,6 +20,38 @@ use crate::icons::{self, Icon, IconState};
 use crate::theme::{self, Theme};
 use crate::ui::{Geom, Metrics, Painter};
 
+/// `rush --export-icon <saida.ico>`: o logo nos tamanhos que o Windows usa.
+/// Gera `apps/rush/rush.ico`, que vai dentro do executável e do instalador.
+pub fn export_icon(args: &[String]) -> Result<String, String> {
+    let out = args.first().ok_or("uso: rush --export-icon <saida.ico>")?;
+    let sizes = [16u32, 20, 24, 32, 40, 48, 64, 256];
+    let mut dir = vec![0, 0, 1, 0, sizes.len() as u8, 0];
+    let mut data = Vec::new();
+    for s in sizes {
+        let rgba = crate::app::logo_rgba(s).ok_or("não foi possível desenhar o logo")?;
+        let start = data.len();
+        // BITMAPINFOHEADER: altura dobrada por causa da máscara.
+        for v in [40, s, s * 2, 1 | (32 << 16), 0, 0, 0, 0, 0, 0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        for y in (0..s as usize).rev() {
+            let w = s as usize * 4;
+            for p in rgba[y * w..(y + 1) * w].chunks_exact(4) {
+                data.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+            }
+        }
+        // A máscara de 1 bit: o alfa já diz tudo.
+        data.resize(data.len() + (s.div_ceil(32) * 4 * s) as usize, 0);
+        let b = if s == 256 { 0 } else { s as u8 };
+        dir.extend_from_slice(&[b, b, 0, 0, 1, 0, 32, 0]);
+        dir.extend_from_slice(&((data.len() - start) as u32).to_le_bytes());
+        dir.extend_from_slice(&((6 + sizes.len() * 16 + start) as u32).to_le_bytes());
+    }
+    dir.extend_from_slice(&data);
+    std::fs::write(out, &dir).map_err(|e| format!("{out}: {e}"))?;
+    Ok(format!("{out}: {} bytes", dir.len()))
+}
+
 const CELL: f32 = 34.0;
 const GLYPH: f32 = 18.0;
 

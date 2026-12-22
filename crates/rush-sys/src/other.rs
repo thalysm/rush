@@ -264,3 +264,25 @@ impl MediaControls {
 
     pub fn clear(&self) {}
 }
+
+pub fn user_registry() -> Result<Box<dyn crate::register::Registry>, String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub fn associations_changed() {}
+
+pub fn open_default_apps(_client: &str) -> Result<(), String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub fn create_shortcut(_file: &std::path::Path, _s: &crate::Shortcut) -> Result<(), String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub fn set_jump_list(_app_id: &str, _tasks: &[crate::Shortcut]) -> Result<(), String> {
+    Err(UNAVAILABLE.into())
+}
+
+pub fn clear_jump_list(_app_id: &str) -> Result<(), String> {
+    Err(UNAVAILABLE.into())
+}

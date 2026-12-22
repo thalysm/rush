@@ -292,6 +292,15 @@ impl App {
                         });
                     });
             }
+            "browserStatus" => {
+                self.send_privileged(tab, reply(Ok(crate::default_browser::status_json())));
+            }
+            "makeDefault" => {
+                self.send_privileged(tab, reply(crate::default_browser::make_default()));
+            }
+            "unregisterBrowser" => {
+                self.send_privileged(tab, reply(crate::default_browser::unregister()));
+            }
             "clearNow" => {
                 let what: Vec<String> = req
                     .body

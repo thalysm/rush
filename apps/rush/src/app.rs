@@ -115,8 +115,9 @@ fn rasterize_logo(size: u32) -> Option<Image> {
     (!img.px.is_empty()).then_some(img)
 }
 
-fn window_icon() -> Option<winit::window::Icon> {
-    let img = rasterize_logo(64)?;
+/// O logo em RGBA (alfa não multiplicado), num quadrado de `size`.
+pub fn logo_rgba(size: u32) -> Option<Vec<u8>> {
+    let img = rasterize_logo(size)?;
     let mut rgba = Vec::with_capacity(img.px.len() * 4);
     for &p in &img.px {
         let a = ((p >> 24) & 0xff) as u8;
@@ -138,7 +139,11 @@ fn window_icon() -> Option<winit::window::Icon> {
         };
         rgba.extend_from_slice(&[r, g, b, a]);
     }
-    winit::window::Icon::from_rgba(rgba, img.width, img.height).ok()
+    Some(rgba)
+}
+
+fn window_icon() -> Option<winit::window::Icon> {
+    winit::window::Icon::from_rgba(logo_rgba(64)?, 64, 64).ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

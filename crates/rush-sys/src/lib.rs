@@ -32,8 +32,40 @@ mod other;
 #[cfg(not(windows))]
 use other as imp;
 
+/// Identidade do Rush no Windows (AppUserModelID): agrupa as janelas na barra
+/// de tarefas e dá nome às notificações.
+pub const APP_ID: &str = "Rush.Browser";
+
+/// Um atalho: arquivo `.lnk` ou tarefa da barra de tarefas.
+#[derive(Clone, Debug)]
+pub struct Shortcut {
+    pub name: String,
+    pub exe: std::path::PathBuf,
+    pub args: String,
+    /// Texto ao passar o mouse.
+    pub tip: String,
+    /// Índice do ícone dentro do executável.
+    pub icon: i32,
+}
+
+/// Grava o `.lnk` em `file`.
+pub fn create_shortcut(file: &Path, s: &Shortcut) -> Result<(), String> {
+    imp::create_shortcut(file, s)
+}
+
+/// Tarefas do menu do ícone na barra de tarefas (botão direito), para as
+/// janelas com esse AppUserModelID.
+pub fn set_jump_list(app_id: &str, tasks: &[Shortcut]) -> Result<(), String> {
+    imp::set_jump_list(app_id, tasks)
+}
+
+pub fn clear_jump_list(app_id: &str) -> Result<(), String> {
+    imp::clear_jump_list(app_id)
+}
+
 mod desktop;
 pub mod instance;
+pub mod register;
 pub mod shell;
 pub use desktop::{pick_folder_dialog, save_file_dialog, system_prefers_light};
 pub use shell::{

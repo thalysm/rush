@@ -110,6 +110,12 @@
     cancelRecording: function () { return post('cancelRecording'); },
     pickFolder: function () { return post('pickFolder'); },
     pickWallpaper: function () { return post('pickWallpaper'); },
+    // Navegador padrão: `value` é `{ supported, registered, here, exe,
+    // default, installed }`.
+    browserStatus: function () { return post('browserStatus'); },
+    // Registra o Rush e abre a tela do Windows onde a pessoa escolhe.
+    makeDefault: function () { return post('makeDefault'); },
+    unregisterBrowser: function () { return post('unregisterBrowser'); },
     // `['cookies', 'cache', 'history']`.
     clearNow: function (what) { return post('clearNow', { what: what }); },
     finishWelcome: function () { return post('finishWelcome'); },

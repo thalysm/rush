@@ -45,7 +45,7 @@ use crate::{MediaButton, MediaMetadata, MediaPlayback, ToastEvent, ToastSpec};
 
 /// AppUserModelID do Rush: sem ele um app Win32 não empacotado não mostra
 /// toasts.
-pub(crate) const APP_ID: &str = "Rush.Browser";
+pub(crate) use crate::APP_ID;
 /// Grupo de todos os toasts do Rush (para tirá-los da central de ações).
 const TOAST_GROUP: &str = "rush";
 /// O Windows recusa etiquetas (tags) maiores que isso.
@@ -65,7 +65,7 @@ fn ensure_mta() {
     });
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
