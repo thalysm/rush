@@ -53,7 +53,7 @@ fn compose(rt: &mut Runtime, text: &str, commit: bool) {
     let current = with(|s| {
         s.composing.filter(|c| {
             let end = c.start + c.len;
-            c.node == node && s.carets.get(&node).is_none_or(|&k| k == (end, end))
+            c.node == node && s.carets.get(&node).map_or(true, |&k| k == (end, end))
         })
     });
     if current.is_none() && text.is_empty() {

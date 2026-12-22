@@ -102,10 +102,10 @@ pub fn suggest(
             out.push(s);
         }
     };
+    let folded = fold(q);
     let hits = |t: &OpenTab| {
-        let words = low.split_whitespace();
-        let text = format!("{} {}", t.title.to_lowercase(), t.url.to_lowercase());
-        words.into_iter().all(|w| text.contains(w))
+        let text = fold(&format!("{} {}", t.title, t.url));
+        folded.split_whitespace().all(|w| text.contains(w))
     };
     for t in tabs
         .iter()
@@ -275,7 +275,9 @@ const FAMOUS: [&str; 24] = [
 /// outro alfabeto só aparece escrito quando não engana; senão fica em
 /// `xn--`, com o motivo.
 pub fn host_name(host: &str, visited: &[String]) -> HostName {
-    let ascii = host.to_ascii_lowercase();
+    // Enquanto carrega, o endereço ainda está como foi digitado.
+    let ascii = rush_webapi::idna::domain_to_ascii(host, false)
+        .unwrap_or_else(|| host.to_ascii_lowercase());
     let plain = |suspect| HostName {
         shown: ascii.clone(),
         suspect,
@@ -312,6 +314,22 @@ pub fn host_name(host: &str, visited: &[String]) -> HostName {
         shown: uni,
         suspect: None,
     }
+}
+
+/// Passa o nome do site para `xn--…`, como na rede, se tem letras de fora
+/// do ASCII: daqui em diante é ele que decide se pode aparecer por extenso.
+pub fn ascii_host(url: &str) -> Option<String> {
+    let start = url.find("://")? + 3;
+    let end = url[start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| start + i);
+    let start = start + url[start..end].rfind('@').map_or(0, |i| i + 1);
+    let host = url[start..end].split(':').next().unwrap_or("");
+    if host.is_ascii() {
+        return None;
+    }
+    let ascii = rush_webapi::idna::domain_to_ascii(host, false)?;
+    Some(format!("{}{ascii}{}", &url[..start], &url[start + host.len()..]))
 }
 
 /// Um rótulo pode ser mostrado como está? Um alfabeto só (ou as misturas
@@ -377,8 +395,13 @@ fn lookalike(c: char) -> Option<char> {
     })
 }
 
+/// Minúsculas e sem acento, para achar "ação" digitando "acao".
+pub fn fold(s: &str) -> String {
+    s.to_lowercase().chars().map(unaccent).collect()
+}
+
 /// Tira o acento de uma letra latina.
-pub fn unaccent(c: char) -> char {
+fn unaccent(c: char) -> char {
     const GROUPS: [(char, &str); 17] = [
         ('a', "àáâãäåāăąǎạảấầẩẫậắằẳẵặȧ"),
         ('c', "çćĉċč"),
@@ -482,6 +505,17 @@ mod tests {
         assert_eq!(c("gi t"), None);
         assert_eq!(c(""), None);
         assert_eq!(c("about:h"), None);
+    }
+
+    #[test]
+    fn typed_names_go_out_in_ascii() {
+        assert_eq!(
+            ascii_host("https://ação.test:81/é?x").as_deref(),
+            Some("https://xn--ao-siap.test:81/é?x")
+        );
+        assert_eq!(ascii_host("https://a.test/é"), None);
+        // Cirílico e latino misturados, antes mesmo de carregar.
+        assert_eq!(host_name("\u{440}\u{430}ypal.test", &[]).suspect, Some(Suspect::Mixed));
     }
 
     #[test]

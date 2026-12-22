@@ -228,7 +228,7 @@ impl History {
     /// Sugestões para a barra de endereço: um por endereço, ordenados pela
     /// "frecência" (prefixo do domínio na frente, depois visitas e idade).
     pub fn suggest(&self, query: &str, limit: usize) -> Vec<Visit> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = crate::omnibox::fold(query.trim());
         if q.is_empty() || limit == 0 {
             return Vec::new();
         }
@@ -243,7 +243,7 @@ impl History {
                 continue;
             }
             let u = v.url.to_ascii_lowercase();
-            let t = v.title.to_ascii_lowercase();
+            let t = crate::omnibox::fold(&v.title);
             let host = rush_core::display_host(&v.url).to_ascii_lowercase();
             let scheme_less = u.split_once("://").map_or(u.as_str(), |(_, r)| r);
             let prefix = host.starts_with(&q) || scheme_less.starts_with(&q) || u.starts_with(&q);

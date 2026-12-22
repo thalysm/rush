@@ -229,7 +229,7 @@ pub fn uninstall(dir: &Path, reg: &mut dyn Registry) -> Result<Vec<String>, Erro
         return Err(Error::InUse);
     }
     // Se outra cópia do Rush se registrou depois, os links são dela.
-    let ours = register::registered_exe(reg).is_none_or(|e| e.starts_with(dir));
+    let ours = register::registered_exe(reg).map_or(true, |e| e.starts_with(dir));
     if ours {
         register::unregister(reg)?;
     } else {

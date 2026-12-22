@@ -258,7 +258,7 @@ fn attrs(o: &mut String, s: &str, base: &str) -> usize {
         push_esc(o, &s[i..v]);
         let (quote, inner) = match s[v..].chars().next() {
             Some(q @ ('"' | '\'')) => {
-                let e = s[v + 1..].find(q).map_or(s.len() - v - 1, |e| e);
+                let e = s[v + 1..].find(q).unwrap_or(s.len() - v - 1);
                 (Some(q), v + 1..v + 1 + e)
             }
             _ => {

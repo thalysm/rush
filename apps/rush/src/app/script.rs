@@ -13,6 +13,8 @@
 //! N wheel DY           roda do mouse
 //! N action NOME        ação de atalho (`new_window`; ver `shortcuts.rs`)
 //! N vk CÓDIGO          tecla por código virtual do Windows (13: Enter)
+//! N over X Y           algo arrastado de fora passa por ali
+//! N drop X Y ENDEREÇO  solta um link, ou um arquivo (`arq:C:\\x.html`)
 //! N text TEXTO         digita no campo em foco (barra ou página)
 //! N shot ARQUIVO       grava o quadro da janela
 //! dump                 janelas e abas, no stderr
@@ -137,6 +139,26 @@ impl App {
                 }
             }
             "text" => self.script_text(rest),
+            "over" | "drop" => {
+                let Some(o) = self.win.as_ref().and_then(|w| w.window.inner_position().ok()) else {
+                    return;
+                };
+                let (x, y) = (
+                    o.x + (n(0) * self.scale) as i32,
+                    o.y + (n(1) * self.scale) as i32,
+                );
+                self.on_drop_event(match words.get(2) {
+                    _ if op == "over" => rush_sys::DropEvent::Over(x, y),
+                    None => rush_sys::DropEvent::Leave,
+                    Some(u) => {
+                        let what = match u.strip_prefix("arq:") {
+                            Some(p) => rush_sys::Dropped::Files(vec![p.into()]),
+                            None => rush_sys::Dropped::Url((*u).into()),
+                        };
+                        rush_sys::DropEvent::Drop(x, y, what)
+                    }
+                });
+            }
             "shot" => {
                 let (w, h) = self.frame_size;
                 let png = crate::headless::encode_png(&self.frame, w, h);

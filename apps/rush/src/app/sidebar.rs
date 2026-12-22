@@ -738,7 +738,7 @@ impl App {
     fn drag_is_out(&self) -> bool {
         let (x, y) = self.mouse;
         let g = self.geom();
-        let far = g.panel.is_none_or(|p| {
+        let far = g.panel.map_or(true, |p| {
             let dx = (p.x - x).max(x - p.right());
             let dy = (p.y - y).max(y - p.bottom());
             dx.max(dy) > 24.0

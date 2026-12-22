@@ -207,10 +207,13 @@ impl App {
                 p.text_in(chip, chip.x + 8.0, label, uf, th.text);
                 right = chip.x - 8.0;
             }
-            let url = readable(&s.url);
-            let title = if s.title.is_empty() { &url } else { &s.title };
+            let url = self.readable(&s.url);
+            // Um endereço digitado é uma linha só, sem título.
+            let single = matches!(s.source, Source::Search | Source::Typed);
+            let no_title = s.title.is_empty() || s.source == Source::Typed;
+            let title = if no_title { &url } else { &s.title };
             let title = p.ellipsize(title, tf, right - x);
-            if s.source == Source::Search {
+            if single {
                 p.text_in(row, x, &title, tf, th.text);
                 continue;
             }
@@ -260,7 +263,7 @@ impl App {
     /// O nome do site da aba, para mostrar (guardado: só muda com ele).
     pub(super) fn host_name(&self, url: &str) -> HostName {
         let host = rush_core::display_host(url);
-        if !host.to_ascii_lowercase().contains("xn--") {
+        if host.is_ascii() && !host.to_ascii_lowercase().contains("xn--") {
             return HostName {
                 shown: host.to_string(),
                 suspect: None,
@@ -278,6 +281,18 @@ impl App {
         n
     }
 
+    /// Endereço para ler: sem o esquema seguro, com acentos no lugar de
+    /// `%C3%A7` e o nome do site por extenso, se ele não engana.
+    fn readable(&self, url: &str) -> String {
+        let u = url.strip_prefix("https://").unwrap_or(url);
+        let u = rush_core::percent_decode(u);
+        let host = rush_core::display_host(url);
+        if host.contains("xn--") {
+            return u.replacen(host, &self.host_name(url).shown, 1);
+        }
+        u
+    }
+
     /// A aba abriu um site cujo nome imita outro: avisa uma vez por visita.
     pub(super) fn warn_lookalike(&mut self, id: TabId, url: &str) {
         if !url.starts_with("http") {
@@ -289,8 +304,4 @@ impl App {
     }
 }
 
-/// Endereço para ler: sem o esquema seguro e com acentos no lugar de `%C3%A7`.
-fn readable(url: &str) -> String {
-    let u = url.strip_prefix("https://").unwrap_or(url);
-    rush_core::percent_decode(u)
-}
+

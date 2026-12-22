@@ -487,7 +487,8 @@ impl App {
                 return url;
             }
         }
-        rush_core::resolve_input_with(text, |q| self.cfg.s.search_url(q))
+        let url = rush_core::resolve_input_with(text, |q| self.cfg.s.search_url(q));
+        crate::omnibox::ascii_host(&url).unwrap_or(url)
     }
 
     pub(super) fn open_find(&mut self) {

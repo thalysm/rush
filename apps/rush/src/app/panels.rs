@@ -416,6 +416,8 @@ impl App {
 
     /// Uma página pediu para abrir um endereço.
     pub(super) fn on_open(&mut self, id: TabId, url: String, disposition: Disposition) {
+        // O clique do meio era num link: não é rolagem.
+        self.stop_autoscroll();
         let src = self
             .tabs
             .iter()

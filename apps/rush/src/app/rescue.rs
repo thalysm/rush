@@ -37,7 +37,7 @@ impl App {
                 Icon::Warning,
                 "Esta página não responde",
                 vec![
-                    format!("{} está ocupada há algum tempo.", display_host(t.url())),
+                    format!("A página de {} está ocupada.", display_host(t.url())),
                     "Você pode esperar ou encerrar só esta aba.".to_string(),
                 ],
                 ("Esperar", Act::Wait),

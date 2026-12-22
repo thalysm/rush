@@ -6,7 +6,7 @@ use rush_core::display_host;
 
 use super::panels::{panel_bg, Field, FieldKey, MenuAction, MenuItem};
 use super::*;
-use crate::omnibox::OpenTab;
+use crate::omnibox::{fold, OpenTab};
 
 const FIELD_H: f32 = 34.0;
 const ROW: f32 = 42.0;
@@ -319,11 +319,6 @@ impl App {
             p.text(x, row.y + 33.0, &sub, uf, th.dim);
         }
     }
-}
-
-/// Minúsculas e sem acento, para achar "ação" digitando "acao".
-fn fold(s: &str) -> String {
-    s.to_lowercase().chars().map(crate::omnibox::unaccent).collect()
 }
 
 #[cfg(test)]
