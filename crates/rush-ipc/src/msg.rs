@@ -1251,7 +1251,7 @@ impl ToRenderer {
                 e.finish()
             }
             ToRenderer::Reader(m) => {
-                let mut e = Enc::new(96);
+                let mut e = Enc::new(100);
                 e.str(m);
                 e.finish()
             }
@@ -1581,7 +1581,7 @@ impl ToRenderer {
             }
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
             26 => ToRenderer::Cdm(crate::eme::get_reply(&mut d)?),
-            96 => ToRenderer::Reader(d.str(MAX_READER)?),
+            100 => ToRenderer::Reader(d.str(MAX_READER)?),
             64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
             80 => ToRenderer::Devtools(d.str(MAX_DEVTOOLS)?),
             65 => {
@@ -2064,7 +2064,7 @@ impl ToBrowser {
                 e.finish()
             }
             ToBrowser::Reader(m) => {
-                let mut e = Enc::new(96);
+                let mut e = Enc::new(100);
                 e.str(m);
                 e.finish()
             }
@@ -2478,7 +2478,7 @@ impl ToBrowser {
             }
             33 => ToBrowser::Fullscreen(d.bool()?),
             34 => ToBrowser::Cdm(crate::eme::get_request(&mut d)?),
-            96 => ToBrowser::Reader(d.str(MAX_READER)?),
+            100 => ToBrowser::Reader(d.str(MAX_READER)?),
             64 => ToBrowser::Privileged(d.str(MAX_PRIVILEGED)?),
             40 => {
                 let id = d.u32()?;
