@@ -488,12 +488,14 @@ function status(it) {
 }
 function btns(it) {
   var b = function (act, label, cls) { return '<button class="btn small' + (cls ? ' ' + cls : '') + '" data-act="' + act + '" data-id="' + it.id + '">' + label + '</button>'; };
+  // Uma captura de tela não tem de onde baixar outra vez.
+  var again = it.url === 'about:screenshot' ? '' : b('retry', 'Baixar de novo');
   switch (it.state) {
     case 'progress': return b('pause', 'Pausar') + b('cancel', 'Cancelar', 'danger');
     case 'paused': return b('resume', 'Retomar', 'primary') + b('cancel', 'Cancelar', 'danger');
     case 'failed': return b('resume', 'Tentar de novo', 'primary') + b('cancel', 'Cancelar', 'danger');
-    case 'canceled': return b('retry', 'Baixar de novo') + b('remove', 'Remover');
-    default: return (it.exists ? b('open', 'Abrir', 'primary') + b('reveal', 'Mostrar na pasta') : b('retry', 'Baixar de novo')) + b('remove', 'Remover');
+    case 'canceled': return again + b('remove', 'Remover');
+    default: return (it.exists ? b('open', 'Abrir', 'primary') + b('reveal', 'Mostrar na pasta') : again) + b('remove', 'Remover');
   }
 }
 function render() {

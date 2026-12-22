@@ -54,14 +54,16 @@ Situação em 21 de dezembro de 2026.
 - Imprimir e salvar como PDF, com pré-visualização e texto pesquisável.
 - Bloqueador de anúncios e rastreadores, modo leitura com voz (`F9`) e leitor
   de PDF na própria aba.
-- Ferramentas de desenvolvedor (`F12`).
+- Ferramentas de desenvolvedor (`F12`): elementos e estilos, console, fontes com
+  depurador, rede, armazenamento, desempenho e tela responsiva.
+- Captura de tela (`Ctrl Shift S`): elemento, área livre, área visível ou a página
+  inteira, para copiar ou baixar em PNG.
 - WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker e MSE.
 - Vídeo protegido: Clear Key e o PlayReady do Windows (veja a Netflix em
   [Limitações](#limitações-conhecidas)).
 
 **Em andamento**
 
-- Captura de tela (área, elemento, página inteira) e inspetor mais completo.
 - Correções de JavaScript, layout e SVG a partir de um teste em 53 sites.
 
 **Na fila**
@@ -169,6 +171,8 @@ Variáveis de ambiente úteis:
 | `RUSH_PROFILE=` (vazio) | perfil limpo, sem cookies nem cache |
 | `RUSH_NET_LOG=1` | lista cada requisição com o tempo gasto |
 | `RUSH_SINGLE_PROCESS=1` | roda a página na mesma thread, sem isolamento |
+| `RUSH_UI_SCRIPT=<arquivo>` | conduz a janela por um roteiro, sem tomar o mouse (`apps/rush/src/app/script.rs`) |
+| `RUSH_PAGES_DIR=<pasta>` | só em debug: lê o painel do `F12` do disco (`apps/rush/src/pages`), sem recompilar |
 
 ### Testes
 
@@ -197,6 +201,8 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `F5` / `Ctrl R` | recarregar |
 | `Ctrl F` / `F3` | procurar na página / próxima ocorrência |
 | `Ctrl +` / `Ctrl -` / `Ctrl 0` | zoom |
+| `Ctrl Shift S` | capturar a tela |
+| `F12` / `Ctrl Shift I` | ferramentas de desenvolvedor |
 | `Ctrl D` | favoritar a página |
 | `Ctrl H` / `Ctrl J` | histórico / downloads |
 | `Ctrl ,` | configurações |

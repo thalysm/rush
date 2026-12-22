@@ -537,11 +537,14 @@ impl DownloadSink {
                     }
                     match std::fs::rename(&part, &it.path) {
                         Ok(()) => {
-                            let _ = rush_sys::mark_of_the_web(
-                                &it.path,
-                                &it.url,
-                                it.referrer.as_deref(),
-                            );
+                            // Gerado aqui, não veio da internet.
+                            if it.url != GENERATED {
+                                let _ = rush_sys::mark_of_the_web(
+                                    &it.path,
+                                    &it.url,
+                                    it.referrer.as_deref(),
+                                );
+                            }
                             it.state = State::Completed;
                             it.total = Some(self.received);
                             it.finished = Some(json::now_secs());
@@ -788,20 +791,43 @@ pub fn begin_from_response(
     Some(s)
 }
 
-/// Salva um arquivo que já está inteiro na memória (o PDF aberto).
-pub fn save_bytes(url: &str, name: &str, mime: &str, data: &[u8]) {
+/// Endereço dos arquivos gerados pelo próprio navegador (captura de tela).
+pub const GENERATED: &str = "about:screenshot";
+
+/// Grava um arquivo gerado pelo navegador (nada veio da rede) como um
+/// download comum: pasta, "perguntar onde salvar", lista e aviso.
+/// `Ok(false)` se a pessoa cancelou o "salvar como".
+pub fn save_generated(name: &str, mime: &str, page: &str, bytes: &[u8]) -> Result<bool, String> {
+    save_bytes(GENERATED, name, mime, Some(page), bytes)
+}
+
+/// Salva um arquivo que já está inteiro na memória (o PDF aberto, que veio
+/// de `url`), do mesmo jeito.
+pub fn save_bytes(
+    url: &str,
+    name: &str,
+    mime: &str,
+    page: Option<&str>,
+    bytes: &[u8],
+) -> Result<bool, String> {
     let resp = Response {
-        url: url.to_string(),
+        url: url.into(),
         status: 200,
         headers: vec![
             ("content-type".into(), mime.into()),
-            ("content-length".into(), data.len().to_string()),
+            ("content-length".into(), bytes.len().to_string()),
         ],
         ..Response::default()
     };
-    if let Some(mut s) = begin_from_response(&resp, Some(name), None) {
-        let ok = s.data(data);
-        s.complete(if ok { Ok(()) } else { Err("não foi possível gravar".into()) });
+    let Some(mut sink) = begin_from_response(&resp, Some(name), page.map(str::to_string)) else {
+        return Ok(false);
+    };
+    let ok = sink.data(bytes);
+    let error = sink.error.clone();
+    sink.complete(Ok(()));
+    match error {
+        Some(e) if !ok => Err(e),
+        _ => Ok(true),
     }
 }
 
@@ -843,6 +869,10 @@ pub fn retry(id: u64) -> bool {
     let (url, name, referrer) = {
         let m = lock();
         let Some(it) = m.get(id) else { return false };
+        // Uma captura de tela não tem de onde baixar outra vez.
+        if it.url == GENERATED {
+            return false;
+        }
         (it.url.clone(), it.name(), it.referrer.clone())
     };
     {

@@ -596,9 +596,10 @@ impl Browser {
         match op {
             WindowOp::Close => {
                 // Como no HTML: um script só fecha o que um script abriu.
-                let scripted = w.tabs.get(tab).is_some_and(|t| {
-                    t.content.as_ref().is_some_and(|c| c.opener.is_some())
-                });
+                let scripted = w
+                    .tabs
+                    .get(tab)
+                    .is_some_and(|t| t.content.as_ref().is_some_and(|c| c.opener.is_some()));
                 if !scripted {
                     return;
                 }
@@ -697,7 +698,11 @@ impl Browser {
     }
 
     /// Uma linha de `RUSH_UI_SCRIPT`.
-    fn script(&mut self, line: &str) {
+    fn script(&mut self, el: &ActiveEventLoop, line: &str) {
+        if line == "quit" {
+            el.exit();
+            return;
+        }
         if line == "dump" {
             for (i, w) in self.wins.iter().enumerate() {
                 w.script_dump(i + 1);
@@ -860,7 +865,9 @@ impl Browser {
     /// Outro processo do Rush (um link clicado em outro programa, a lista
     /// da barra de tarefas, abrir o Rush de novo).
     fn on_remote(&mut self, el: &ActiveEventLoop, l: Launch) {
-        let target = self.front_index().filter(|_| !l.new_window && !l.urls.is_empty());
+        let target = self
+            .front_index()
+            .filter(|_| !l.new_window && !l.urls.is_empty());
         match target {
             Some(i) => {
                 for u in &l.urls {
@@ -1017,13 +1024,13 @@ impl ApplicationHandler<UserEvent> for Browser {
                 return;
             }
             UserEvent::Script(line) => {
-                self.script(line);
+                self.script(el, line);
                 return self.serve(el);
             }
             UserEvent::Fetched { tab, .. }
             | UserEvent::FilePicked { tab, .. }
             | UserEvent::PrivilegedReply { tab, .. } => self.index_of_tab(*tab),
-            UserEvent::Dropped(id, _) => self.index_of(*id),
+            UserEvent::Dropped(id, _) | UserEvent::Shot(id, _) => self.index_of(*id),
             // Só uma janela imprime de cada vez.
             UserEvent::Print(_) => self.wins.iter().position(App::is_printing),
             UserEvent::Host { id, .. } | UserEvent::FocusHost(id) => {
@@ -1046,6 +1053,18 @@ impl ApplicationHandler<UserEvent> for Browser {
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(i) = self.index_of(id) else { return };
+        // Num roteiro de teste, o mouse de quem usa a máquina não entra.
+        if super::script::on()
+            && matches!(
+                event,
+                WindowEvent::CursorMoved { .. }
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+            )
+        {
+            return;
+        }
         if let WindowEvent::Focused(true) = event {
             self.front = Some(id);
         }
@@ -1077,6 +1096,8 @@ impl App {
             } else {
                 LogicalSize::new(520.0, 360.0)
             })
+            // Num roteiro de teste, a janela não toma o foco de ninguém.
+            .with_active(!super::script::on())
             .with_theme(self.cfg.window_theme());
         attrs = super::topbar::attributes(attrs, &self.cfg.s);
         #[cfg(windows)]
@@ -1200,10 +1221,7 @@ impl App {
     /// Ponto da tela (px físicos) → px lógicos desta janela.
     pub(super) fn screen_to_logical(&self, x: i32, y: i32) -> Option<(f32, f32)> {
         let p = self.win.as_ref()?.window.inner_position().ok()?;
-        Some((
-            (x - p.x) as f32 / self.scale,
-            (y - p.y) as f32 / self.scale,
-        ))
+        Some(((x - p.x) as f32 / self.scale, (y - p.y) as f32 / self.scale))
     }
 
     /// Ponto desta janela (px lógicos) → tela (px físicos).

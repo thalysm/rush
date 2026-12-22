@@ -1379,6 +1379,53 @@ fn hidden_element_geometry_skips_layout() {
     assert_eq!(r, "120");
 }
 
+/// Modo responsivo: DPR e toque da tela imitada, e o gesto de um dedo.
+#[test]
+fn emulated_device_reports_touch_and_dispatches_it() {
+    let (mut page, mut web) = page_with(
+        r#"<body style="margin:0"><div id="a" style="height:100px"></div></body>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 400.0, 200.0, &DummyMeasurer);
+    let what =
+        "[devicePixelRatio, navigator.maxTouchPoints, 'ontouchstart' in window, matchMedia('(pointer: coarse)').matches].join()";
+    assert_eq!(eval(&mut page, &mut web, what), "1,0,false,false");
+    rush_css::set_device(Some(rush_css::Device {
+        dpr: 3.0,
+        touch: true,
+    }));
+    web.device_changed(&mut page);
+    assert_eq!(eval(&mut page, &mut web, what), "3,5,true,true");
+    eval(
+        &mut page,
+        &mut web,
+        "window.ev = []; var a = document.getElementById('a');
+         ['pointerdown', 'touchstart', 'touchmove', 'pointerup', 'touchend', 'mousedown', 'click'].forEach(function (t) {
+           a.addEventListener(t, function (e) {
+             ev.push(t + (e.changedTouches ? ':' + e.changedTouches[0].clientX + '/' + e.touches.length : e.pointerType ? ':' + e.pointerType : ''));
+           });
+         });
+         a.ontouchstart = function (e) { e.preventDefault(); }",
+    );
+    use rush_webapi::TouchPhase as T;
+    let m = rush_webapi::Modifiers::default();
+    assert!(!web.touch(&mut page, T::Start, 10.0, 20.0, m, false));
+    // O gesto é do elemento onde começou, mesmo fora dele.
+    assert!(web.touch(&mut page, T::Move, 10.0, 180.0, m, false));
+    assert!(web.touch(&mut page, T::End, 12.0, 180.0, m, false));
+    web.set_tapping(true);
+    web.click(&mut page, 10.0, 20.0, rush_webapi::Button::Left, m);
+    web.set_tapping(false);
+    assert_eq!(
+        eval(&mut page, &mut web, "ev.join(' ')"),
+        "pointerdown:touch touchstart:10/1 touchmove:10/1 pointerup:touch touchend:12/0 mousedown click"
+    );
+    rush_css::set_device(None);
+    web.device_changed(&mut page);
+    assert_eq!(eval(&mut page, &mut web, what), "1,0,false,false");
+}
+
 #[test]
 fn ime_composition_replaces_the_draft_and_tells_the_page() {
     let (mut page, mut web) = page_with(
@@ -1396,9 +1443,15 @@ fn ime_composition_replaces_the_draft_and_tells_the_page() {
     settle(&mut page, &mut web);
     web.compose(&mut page, "に", false);
     web.compose(&mut page, "にほ", false);
-    assert_eq!(eval(&mut page, &mut web, "a.value + a.selectionStart"), "xにほy3");
+    assert_eq!(
+        eval(&mut page, &mut web, "a.value + a.selectionStart"),
+        "xにほy3"
+    );
     web.compose(&mut page, "日本", true);
-    assert_eq!(eval(&mut page, &mut web, "a.value + a.selectionStart"), "x日本y3");
+    assert_eq!(
+        eval(&mut page, &mut web, "a.value + a.selectionStart"),
+        "x日本y3"
+    );
     assert_eq!(
         eval(&mut page, &mut web, "log.join(' ')"),
         "c-start: c-update:に input:に* c-update:にほ input:にほ* input:日本 c-end:日本"
@@ -1406,7 +1459,10 @@ fn ime_composition_replaces_the_draft_and_tells_the_page() {
     // Sem rascunho antes: texto comum (acento montado, emoji).
     eval(&mut page, &mut web, "log = []");
     web.compose(&mut page, "é", true);
-    assert_eq!(eval(&mut page, &mut web, "a.value + ' ' + log"), "x日本éy input:é");
+    assert_eq!(
+        eval(&mut page, &mut web, "a.value + ' ' + log"),
+        "x日本éy input:é"
+    );
     // Desistir apaga só o rascunho.
     web.compose(&mut page, "zz", false);
     web.compose(&mut page, "", true);
@@ -1432,7 +1488,13 @@ fn inline_controls_have_boxes_and_take_the_focus() {
     );
     let (x, y) = at.split_once(' ').unwrap();
     let (x, y) = (x.parse().unwrap(), y.parse().unwrap());
-    web.mouse_down(&mut page, x, y, rush_webapi::Button::Left, Default::default());
+    web.mouse_down(
+        &mut page,
+        x,
+        y,
+        rush_webapi::Button::Left,
+        Default::default(),
+    );
     assert_eq!(eval(&mut page, &mut web, "document.activeElement.id"), "a");
 }
 
@@ -1474,17 +1536,9 @@ fn element_scrolling_moves_geometry_and_fires_scroll() {
     );
     check("box1.scrollTo({top: 20}); box1.scrollTop", "20");
     check("document.getElementById('p').scrollTop = 10; document.getElementById('p').scrollTop", "0");
-    let asked = web.take_box_scrolls();
-    assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].1, [0.0, 20.0]);
-    web.box_scroll_events(&mut page);
-    assert_eq!(eval(&mut page, &mut web, "seen.join()"), "20:false");
-    // O usuário rola; o próximo layout mantém a posição.
-    web.box_scrolled(&mut page, asked[0].0, [0.0, 60.0]);
-    web.box_scroll_events(&mut page);
     let tree = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
-    assert_eq!(tree.scrolls[0].scroll, [0.0, 60.0]);
-    assert_eq!(eval(&mut page, &mut web, "seen.join()"), "20:false,60:false");
+    assert_eq!(tree.scrolls[0].scroll, [0.0, 20.0]);
+    assert_eq!(eval(&mut page, &mut web, "seen.join()"), "20:false");
     // Conteúdo novo e `scrollTop = scrollHeight` antes do layout.
     eval(
         &mut page,
@@ -1493,4 +1547,57 @@ fn element_scrolling_moves_geometry_and_fires_scroll() {
     );
     let tree = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
     assert_eq!(tree.scrolls[0].scroll, [0.0, 490.0]);
+}
+
+#[test]
+fn inner_boxes_scroll_from_js_and_fire_scroll() {
+    let (mut page, mut web) = page_with(
+        "<style>body{margin:0} #c{width:200px;height:100px;overflow:auto}
+         #c div{height:50px} #n{height:60px;overflow:hidden}</style>
+         <div id=c></div><div id=n><p>x</p></div>
+         <script>
+           var c = document.getElementById('c'), n = document.getElementById('n'), log = [], bubbled = 0;
+           for (var i = 0; i < 20; i++) c.appendChild(document.createElement('div')).id = 'l' + i;
+           c.addEventListener('scroll', function (e) { log.push(c.scrollTop + '/' + e.isTrusted) });
+           document.body.addEventListener('scroll', function () { bubbled++ });
+         </script>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    let dims = "[c.scrollTop, c.scrollHeight, c.clientHeight].join()";
+    assert_eq!(eval(&mut page, &mut web, dims), "0,1000,100");
+    assert_eq!(eval(&mut page, &mut web, "log.length"), "0");
+    // Rola, limita ao conteúdo e avisa uma vez só, sem subir na árvore.
+    eval(&mut page, &mut web, "c.scrollTop = 250; c.scrollBy(0, 50)");
+    assert_eq!(eval(&mut page, &mut web, "c.scrollTop"), "300");
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    assert_eq!(
+        eval(&mut page, &mut web, "log + ' ' + bubbled"),
+        "300/true 0"
+    );
+    let top = "document.getElementById('l6').getBoundingClientRect().top";
+    assert_eq!(eval(&mut page, &mut web, top), "0");
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    assert_eq!(eval(&mut page, &mut web, "log.length"), "1");
+    eval(&mut page, &mut web, "c.scrollTop = 1e9");
+    assert_eq!(eval(&mut page, &mut web, "c.scrollTop"), "900");
+    // `scrollIntoView` rola a caixa, não a janela.
+    let into = "document.getElementById('l3').scrollIntoView(OPT); c.scrollTop + ' ' + scrollY";
+    assert_eq!(eval(&mut page, &mut web, &into.replace("OPT", "")), "150 0");
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    let near = into
+        .replace("l3", "l5")
+        .replace("OPT", "{block: 'nearest'}");
+    assert_eq!(eval(&mut page, &mut web, &near), "200 0");
+    // Vai para o fim do conteúdo que acabou de entrar.
+    let more = "for (i = 0; i < 80; i++) c.appendChild(document.createElement('div')); c.scrollTop = c.scrollHeight";
+    eval(&mut page, &mut web, more);
+    let _ = web.layout(&mut page, 800.0, 600.0, &DummyMeasurer);
+    assert_eq!(eval(&mut page, &mut web, dims), "4900,5000,100");
+    // Conteúdo que cabe não rola.
+    assert_eq!(
+        eval(&mut page, &mut web, "n.scrollTop = 30; n.scrollTop"),
+        "0"
+    );
 }

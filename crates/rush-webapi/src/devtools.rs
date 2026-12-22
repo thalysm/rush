@@ -257,7 +257,7 @@ pub(crate) fn install(rt: &mut Runtime) {
 }
 
 /// Chama `helper[name](args)` e devolve o texto (JSON) que ela devolve.
-fn helper_call(rt: &mut Runtime, name: &str, args: &[Value]) -> Option<String> {
+pub(crate) fn helper_call(rt: &mut Runtime, name: &str, args: &[Value]) -> Option<String> {
     let h = with(|s| s.devtools.helper).map(|r| rt.rooted(r))?;
     let f = rt.get(h, name).ok()?;
     let v = rt.call(f, h, args).ok()?;
@@ -265,6 +265,22 @@ fn helper_call(rt: &mut Runtime, name: &str, args: &[Value]) -> Option<String> {
         Value::String(_) => Some(rt.display(v)),
         _ => None,
     }
+}
+
+/// Como [`helper_call`], com o texto da exceção.
+fn helper_try(rt: &mut Runtime, name: &str, args: &[Value]) -> Result<String, String> {
+    let h = with(|s| s.devtools.helper)
+        .map(|r| rt.rooted(r))
+        .ok_or("sem o agente da página")?;
+    let f = rt.get(h, name).map_err(|e| e.to_string())?;
+    let v = rt.call(f, h, args).map_err(|e| e.to_string())?;
+    Ok(rt.display(v))
+}
+
+pub(crate) fn props(rt: &mut Runtime, id: u32) -> Option<String> {
+    let r = with(|s| s.devtools.objects.get(&id).copied())?;
+    let v = rt.rooted(r);
+    helper_call(rt, "props", &[v])
 }
 
 fn helper_value(rt: &mut Runtime, name: &str) -> Value {
@@ -373,11 +389,7 @@ impl WebRuntime {
     /// Propriedades de um objeto registrado (JSON), ou `None` se o objeto
     /// já foi solto.
     pub fn devtools_props(&mut self, page: &mut Page, id: u32) -> Option<String> {
-        self.inside(page, |rt| {
-            let r = with(|s| s.devtools.objects.get(&id).copied())?;
-            let v = rt.rooted(r);
-            helper_call(rt, "props", &[v])
-        })
+        self.inside(page, |rt| props(rt, id))
     }
 
     /// Avalia `src` no contexto global da página (`$0` = `selected`). JSON
@@ -555,14 +567,54 @@ impl WebRuntime {
         })
     }
 
-    /// `sessionStorage` da página (JSON: lista de `[chave, valor]`).
-    pub fn devtools_session_storage(&mut self, page: &mut Page) -> String {
+    /// `localStorage` (`"local"`) ou `sessionStorage` (`"session"`) da
+    /// página: lista, grava, apaga ou esvazia. Devolve o que ficou (JSON:
+    /// lista de `[chave, valor]`).
+    pub fn devtools_storage(
+        &mut self,
+        page: &mut Page,
+        area: &str,
+        op: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<String, String> {
         self.inside(page, |rt| {
-            let src = "(function(){var s;try{s=window.sessionStorage}catch(e){return '[]'}var o=[];for(var i=0;s&&i<s.length;i++){var k=s.key(i);o.push([k,s.getItem(k)])}return JSON.stringify(o)})()";
-            match rt.eval_script(src, "rush:devtools") {
-                Ok(v @ Value::String(_)) => rt.display(v),
-                _ => "[]".into(),
-            }
+            let args: Vec<Value> = [area, op, key, value]
+                .iter()
+                .map(|s| rt.new_string(s))
+                .collect();
+            let r = helper_try(rt, "storage", &args);
+            checkpoint(rt);
+            r
+        })
+    }
+
+    /// Nós que casam um seletor CSS ou uma expressão XPath.
+    pub fn devtools_find(&mut self, page: &mut Page, query: &str) -> Vec<NodeId> {
+        self.inside(page, |rt| {
+            let q = rt.new_string(query);
+            let list = helper_call(rt, "find", &[q]).unwrap_or_default();
+            list.trim_matches(['[', ']'])
+                .split(',')
+                .filter_map(|n| n.trim().parse().ok().map(NodeId))
+                .collect()
+        })
+    }
+
+    /// `el.outerHTML = html` (editar como HTML).
+    pub fn devtools_set_outer_html(
+        &mut self,
+        page: &mut Page,
+        node: NodeId,
+        html: &str,
+    ) -> Result<(), String> {
+        self.inside(page, |rt| {
+            let el = wrap::wrap(rt, node);
+            let v = rt.new_string(html);
+            let r = rt.set(el, "outerHTML", v).map_err(|e| e.to_string());
+            checkpoint(rt);
+            scripts::pump(rt);
+            r
         })
     }
 }

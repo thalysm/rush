@@ -668,6 +668,19 @@ impl Live {
         Some(self.restyle(page, m, now, Restyle::Only(forced), false))
     }
 
+    /// Um estado que não vem do documento (`:active`, os forçados pelas
+    /// ferramentas) mudou em `nodes`: recalcula quem pode depender deles.
+    pub fn states_changed(
+        &mut self,
+        page: &Page,
+        nodes: &[NodeId],
+        m: &dyn TextMeasurer,
+        now: f64,
+    ) -> Option<Update> {
+        let forced = rush_style::states_affected(&page.doc, nodes);
+        (!forced.is_empty()).then(|| self.restyle(page, m, now, Restyle::Only(forced), false))
+    }
+
     /// Recalcula a cascata (hover, DOM ou janela mudaram), inicia transições
     /// e decide entre remendar a display list e refazer o layout.
     fn restyle(
@@ -1088,8 +1101,11 @@ impl Live {
     /// (px CSS); elementos fora dela não são atualizados.
     pub fn frame(&mut self, page: &Page, now: f64, view: Rect, m: &dyn TextMeasurer) -> Update {
         let dom = if !self.pending.is_empty() || self.sheets_changed {
-            let up = self.flush_dom(page, m, now);
+            let mut up = self.flush_dom(page, m, now);
             if up.full {
+                // O layout novo nasce sem os deslocamentos dos `sticky`.
+                self.last_view = view;
+                let _ = self.sync_sticky(view, &mut up);
                 return up;
             }
             up
@@ -1184,16 +1200,15 @@ impl Live {
 
     /// Rola a caixa interna com `overflow: auto/scroll` sob `(x, y)` (px da
     /// janela, com a página rolada `scroll_y`), se houver: a mais de dentro
-    /// que ainda tenha para onde ir. Devolve a caixa e a posição nova; sem
-    /// ela, o evento é da página. `None` na caixa: consumido sem rolar
-    /// (`overscroll-behavior: contain`).
+    /// que ainda tenha para onde ir. `true`: o evento foi consumido e não
+    /// vai para a página (rolou, ou `overscroll-behavior: contain`).
     pub fn scroll_box_at(
         &mut self,
         doc: &rush_dom::Document,
         (x, y): (f32, f32),
         scroll_y: f32,
         (dx, dy): (f32, f32),
-    ) -> Option<Option<(NodeId, [f32; 2])>> {
+    ) -> bool {
         let under: Vec<&rush_layout::ScrollBox> = self
             .tree
             .scrolls
@@ -1212,12 +1227,15 @@ impl Live {
         };
         // A caixa de cima (as presas à janela primeiro) e as de dentro dela;
         // o layout emite as internas antes das externas.
-        let top = under
+        let Some(top) = under
             .iter()
             .rev()
             .find(|b| b.fixed)
-            .or_else(|| under.last())?
-            .node;
+            .or_else(|| under.last())
+            .map(|b| b.node)
+        else {
+            return false;
+        };
         for sc in under.iter().filter(|b| inside(b.node, top)) {
             let to = [
                 (sc.scroll[0] + dx).clamp(0.0, sc.max[0]),
@@ -1226,23 +1244,26 @@ impl Live {
             if (to[0] - sc.scroll[0]).abs() > 0.01 || (to[1] - sc.scroll[1]).abs() > 0.01 {
                 let node = sc.node;
                 self.set_box_scroll(node, to);
-                return Some(Some((node, to)));
+                return true;
             }
             if sc.overscroll_contain[1] {
-                return Some(None);
+                return true;
             }
         }
-        None
+        false
     }
 
-    /// Rolagem de uma caixa pedida pela página (`scrollTop = ...`); o
-    /// próximo layout a limita ao que o conteúdo permite.
+    /// Rola a caixa de `node` até `to` (o layout limita ao conteúdo).
     pub fn set_box_scroll(&mut self, node: NodeId, to: [f32; 2]) {
-        self.box_scrolls.insert(node, to);
-        for b in self.tree.scrolls.iter_mut().filter(|b| b.node == node) {
-            b.scroll = [to[0].min(b.max[0]), to[1].min(b.max[1])];
+        let now = self.box_scrolls.get(&node).copied().unwrap_or([0.0; 2]);
+        if now != to {
+            self.box_scrolls.insert(node, to);
+            // Outro evento antes do próximo layout parte daqui.
+            for b in self.tree.scrolls.iter_mut().filter(|b| b.node == node) {
+                b.scroll = [to[0].min(b.max[0]), to[1].min(b.max[1])];
+            }
+            self.stale = true;
         }
-        self.stale = true;
     }
 
     /// Atualiza os deslocamentos de elementos `position: sticky` conforme `view`.
@@ -1620,9 +1641,13 @@ impl Live {
             &self.box_scrolls,
             Some(&mut self.layout_cache),
         );
-        // A rolagem guardada passa a ser a que o layout aceitou; caixa que
-        // sumiu volta do começo.
-        self.box_scrolls.clear();
+        // Fica o que coube: um pedido além do fim não segue o conteúdo que
+        // crescer depois. A caixa escondida (`display: none`) guarda o lugar.
+        let base = &self.base;
+        self.box_scrolls.retain(|n, _| {
+            base.get(*n)
+                .map_or(true, |s| s.display == rush_style::Display::None)
+        });
         for b in &mut tree.scrolls {
             b.fixed = is_fixed(page, &self.base, b.node);
             if b.scroll != [0.0, 0.0] {
@@ -2562,6 +2587,32 @@ mod tests {
 
     /// Classe trocada pelo DOM: só o que depende dela é recalculado, e uma
     /// mudança de cor não pede layout.
+    #[test]
+    fn sticky_stays_put_after_a_dom_change() {
+        let mut p = page(
+            "<style>body{margin:0}</style><div style='height:50px'></div>\
+             <div id=s style='position:sticky;top:0;height:20px'>a</div>\
+             <div style='height:3000px'></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 200.0, 400.0, 300.0);
+        let y = |l: &Live, n: NodeId| {
+            l.tree.items.iter().find_map(|it| match it {
+                DisplayItem::PushLayer(k) if k.owner == n.0 + 1 => {
+                    Some(k.transform.map_or(0.0, |t| t.f))
+                }
+                _ => None,
+            })
+        };
+        let s = el(&p, "s");
+        l.frame(&p, 10.0, view, &Mono);
+        assert_eq!(y(&l, s), Some(150.0));
+        p.doc.append_text(s, " outra linha");
+        l.invalidate_children(&p, s);
+        assert!(l.frame(&p, 20.0, view, &Mono).full);
+        assert_eq!(y(&l, s), Some(150.0));
+    }
+
     #[test]
     fn attribute_change_restyles_incrementally() {
         let mut p = page(

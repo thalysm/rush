@@ -23,6 +23,22 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
         ToRenderer::Reader("extract".into()),
         ToRenderer::WindowClosed(7),
         ToRenderer::Devtools(r#"{"id":1,"method":"DOM.getDocument","params":{}}"#.into()),
+        ToRenderer::Device(None),
+        ToRenderer::Device(Some((2.625, true))),
+        ToRenderer::Shot(ShotCmd::Freeze),
+        ToRenderer::Shot(ShotCmd::Release),
+        ToRenderer::Shot(ShotCmd::Pick {
+            seq: 3,
+            x: 10.5,
+            y: 20.0,
+        }),
+        ToRenderer::Shot(ShotCmd::Capture {
+            id: 7,
+            full: false,
+            y: 120.0,
+            h: 300.5,
+        }),
+        ToRenderer::Shot(ShotCmd::Cancel(7)),
         ToRenderer::Prefs(RendererPrefs {
             js: false,
             reduced_motion: true,
@@ -481,6 +497,25 @@ fn to_browser_samples() -> Vec<ToBrowser> {
         ToBrowser::Privileged(r#"{"op":"set","key":"appearance.theme","value":"light"}"#.into()),
         ToBrowser::Reader(r#"{"ready":true}"#.into()),
         ToBrowser::Devtools(r#"{"event":"Runtime.consoleAPICalled","data":{}}"#.into()),
+        ToBrowser::Shot(ShotEvent::Picked {
+            seq: 3,
+            rect: Some([1.0, 2.0, 30.0, 40.0]),
+        }),
+        ToBrowser::Shot(ShotEvent::Picked { seq: 4, rect: None }),
+        ToBrowser::Shot(ShotEvent::Begin {
+            id: 7,
+            width: 1200,
+            height: 9000,
+            top: 0,
+            wanted: 40_000,
+        }),
+        ToBrowser::Shot(ShotEvent::Band {
+            id: 7,
+            width: 2,
+            y: 1024,
+            pixels: vec![1, 2, 3, 4],
+        }),
+        ToBrowser::Shot(ShotEvent::Done { id: 7, ok: true }),
         ToBrowser::Fetch {
             id: 1,
             req: FetchRequest {
@@ -1163,6 +1198,39 @@ fn prefs_reject_invalid_frame_rate_and_font_size() {
         ..RendererPrefs::default()
     });
     assert!(ToRenderer::decode(body(&bad.encode())).is_err());
+}
+
+#[test]
+fn screenshot_sizes_are_limited() {
+    let begin = |width, height| {
+        ToBrowser::Shot(ShotEvent::Begin {
+            id: 1,
+            width,
+            height,
+            top: 0,
+            wanted: height,
+        })
+    };
+    assert!(ToBrowser::decode(body(&begin(1920, 30_000).encode())).is_ok());
+    for (w, h) in [
+        (0, 10),
+        (10, 0),
+        (10, MAX_SHOT_HEIGHT + 1),
+        (16_384, 32_767),
+    ] {
+        assert!(
+            ToBrowser::decode(body(&begin(w, h).encode())).is_err(),
+            "{w}x{h}"
+        );
+    }
+    // Faixa que promete mais linhas do que traz.
+    let mut e = crate::wire::Enc::new(81);
+    e.u8(2);
+    for v in [1u32, 100, 0, 512] {
+        e.u32(v);
+    }
+    e.pixels_raw(&[0; 100]);
+    assert!(ToBrowser::decode(body(&e.finish())).is_err());
 }
 
 #[test]

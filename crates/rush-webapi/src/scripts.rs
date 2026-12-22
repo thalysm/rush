@@ -335,7 +335,13 @@ pub(crate) fn run(rt: &mut Runtime, idx: usize) {
             crate::modules::start(rt, node, &name, text.unwrap_or_default(), external);
         }
         ScriptStatus::Ready => {
-            let name = url.unwrap_or_else(|| with(|s| format!("{}#inline", s.url.href())));
+            // Numerados: as ferramentas de desenvolvedor os separam pelo nome.
+            let name = url.unwrap_or_else(|| {
+                with(|s| {
+                    s.inline_scripts += 1;
+                    format!("{}#inline-{}", s.url.href(), s.inline_scripts)
+                })
+            });
             execute_classic(rt, node, &text.unwrap_or_default(), &name);
             if external {
                 fire(rt, Target::Node(node), "load", false);
