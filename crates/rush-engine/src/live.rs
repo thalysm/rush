@@ -1989,7 +1989,7 @@ fn content_max_alpha(list: &[DisplayItem], start: usize) -> f32 {
                 let m = gradient.stops.iter().map(|s| s.0.a).max().unwrap_or(0);
                 m as f32 / 255.0 * alpha
             }
-            DisplayItem::Image { .. } => return 1.0,
+            DisplayItem::Image { .. } | DisplayItem::Frame { .. } => return 1.0,
             DisplayItem::BoxShadow { shadow, .. } => shadow.color.a as f32 / 255.0,
             DisplayItem::Clip(_) => 0.0,
             DisplayItem::PushLayer(l) => {

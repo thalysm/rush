@@ -416,6 +416,19 @@ impl Fx {
                 self.layer(l);
             }
             DisplayItem::PopLayer => self.add(11),
+            DisplayItem::Frame {
+                rect,
+                radii,
+                id,
+                opaque,
+                alpha,
+            } => {
+                self.add(12);
+                self.rect(rect);
+                self.radii(radii);
+                self.add(u64::from(*id) << 1 | u64::from(*opaque));
+                self.f(*alpha);
+            }
         }
     }
 

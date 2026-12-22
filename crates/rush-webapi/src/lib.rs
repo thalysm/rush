@@ -360,6 +360,7 @@ impl WebRuntime {
                         doc: sub.doc,
                         sheets: sub.sheets,
                         images: sub.images,
+                        live: None,
                     },
                 );
             }
