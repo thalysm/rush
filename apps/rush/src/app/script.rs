@@ -245,7 +245,7 @@ impl App {
         m.set(ModifiersState::ALT, c.alt);
         let old = std::mem::replace(&mut self.mods, m);
         let key = key_of(c);
-        if !self.fill_key(&key) && !self.shot_key(&key) {
+        if !self.picker_key(&key) && !self.fill_key(&key) && !self.shot_key(&key) {
             if let Some(a) = self.cfg.keymap.lookup(c) {
                 self.run_action(a);
             } else if let Some(k) = key_name(&key) {

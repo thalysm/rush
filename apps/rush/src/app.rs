@@ -43,6 +43,7 @@ mod finder;
 mod frames;
 mod ime;
 mod panels;
+mod picker;
 mod reading;
 mod rescue;
 mod script;
@@ -1120,6 +1121,7 @@ impl App {
         }
         self.close_shot();
         self.close_fill_menu();
+        self.close_picker();
         // Os pixels guardados eram da aba anterior.
         self.page_valid = false;
         self.hover_link = None;
@@ -1513,6 +1515,11 @@ impl App {
             ToBrowser::ComposeArea { x, y, w, h } => {
                 if active {
                     self.on_compose_area(x, y, w, h);
+                }
+            }
+            ToBrowser::Picker(ask) => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.open_picker(id, hid, ask);
                 }
             }
             ToBrowser::OpenWindow {
@@ -2319,6 +2326,9 @@ impl App {
         if button == MouseButton::Left {
             self.ui_anim.release_all(Instant::now());
             self.request_frame();
+        }
+        if button == MouseButton::Left && self.picker_release() {
+            return;
         }
         if self.shot_release(button) || self.top_release(button) {
             return;
@@ -3183,6 +3193,7 @@ impl App {
             self.extras_deadline(),
             self.shot_deadline(),
             self.fill_deadline(),
+            self.picker_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -3253,6 +3264,7 @@ impl App {
             WindowEvent::Resized(_) => {
                 self.note_bounds();
                 self.close_fill_menu();
+                self.close_picker();
                 self.redraw();
             }
             WindowEvent::Moved(_) => self.note_bounds(),
@@ -3311,6 +3323,7 @@ impl App {
             WindowEvent::Focused(false) => {
                 self.stop_autoscroll();
                 self.close_fill_menu();
+                self.close_picker();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.stop_autoscroll();
@@ -3336,7 +3349,7 @@ impl App {
 impl App {
     /// Roda do mouse: captura de tela, painel ou página, nessa ordem.
     fn on_wheel(&mut self, dy: f32, smooth: bool) {
-        if self.fill_wheel(dy) {
+        if self.picker_wheel(dy) || self.fill_wheel(dy) {
             return;
         }
         if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {

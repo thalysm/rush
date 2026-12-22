@@ -75,6 +75,7 @@ impl App {
     fn send_composed(&mut self, ev: InputEvent) {
         // Digitou pelo IME: a escolha agora é da pessoa.
         self.close_fill_menu();
+        self.close_picker();
         if !self.devtools_type(ev.clone()) {
             self.send_input(ev, true);
         }

@@ -22,6 +22,7 @@ perfil = ["rush-webapi/perfil"]
 [dependencies]
 rush-gfx.workspace = true
 rush-style.workspace = true
+rush-forms.workspace = true
 rush-css.workspace = true
 rush-dom.workspace = true
 rush-core.workspace = true

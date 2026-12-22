@@ -1625,6 +1625,17 @@ impl Frames {
                     out.push(Effect::Tab(m));
                 }
             }
+            ToBrowser::Picker(mut ask) => {
+                let [x, y, w, h] = ask.rect;
+                let to = |x, y| self.css_to_root(id, x, y);
+                let host = self.nodes.get(&id).and_then(|n| n.host.as_ref());
+                if let (true, Some(host), Some((x0, y0)), Some((x1, y1))) =
+                    (self.focus == id, host, to(x, y), to(x + w, y + h))
+                {
+                    ask.rect = [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)];
+                    out.push(Effect::Ask(host.id, ToBrowser::Picker(ask)));
+                }
+            }
             ToBrowser::ComposeArea { x, y, w, h } => {
                 if let (true, Some((x0, y0)), Some((x1, y1))) = (
                     self.focus == id,

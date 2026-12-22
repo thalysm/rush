@@ -1598,6 +1598,7 @@ dependencies = [
  "rush-dom",
  "rush-engine",
  "rush-filter",
+ "rush-forms",
  "rush-gfx",
  "rush-html",
  "rush-image",

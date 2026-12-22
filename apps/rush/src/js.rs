@@ -353,6 +353,8 @@ pub struct Pumped {
     pub post_messages: Vec<(String, String, bool)>,
     /// Pedidos de abertura do seletor nativo de arquivos (`id, accept, multiple`).
     pub file_picks: Vec<(u32, String, bool)>,
+    /// Campo que pediu o calendário, as horas ou a cor.
+    pub picker: Option<rush_webapi::PickerAsk>,
     /// Comandos de mídia para o processo do navegador.
     pub media_commands: Vec<(u32, MediaCmd)>,
     /// Mensagens das páginas internas ao navegador (`rushSettings`).
@@ -535,6 +537,7 @@ impl PageJs {
         out.local_storage = web.take_local_storage();
         out.post_messages = web.take_post_messages();
         out.file_picks = web.take_file_picks();
+        out.picker = web.take_picker();
         out.media_commands = web.take_media_commands();
         out.embedder = web.take_embedder_messages();
         out.url = web.take_url_change();
