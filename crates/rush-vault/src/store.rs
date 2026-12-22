@@ -190,6 +190,20 @@ impl Vault {
 
     // ---------------------------------------------------------- gravação
 
+    /// O cofre não abriu antes: pode ter sido passageiro (um antivírus com o
+    /// arquivo aberto). Antes de o pôr de lado por um novo, tenta outra vez.
+    fn try_again(&mut self) {
+        if !matches!(self.health, Health::Damaged(_)) {
+            return;
+        }
+        if let Some(Ok(Some(o))) = self.path.as_deref().map(load) {
+            self.key = o.key;
+            self.wrapped = o.wrapped;
+            self.data = o.data;
+            self.health = Health::Ready;
+        }
+    }
+
     /// Aplica `f` numa cópia e só fica com ela se a gravação deu certo.
     fn change<T>(&mut self, f: impl FnOnce(&mut Data) -> Result<T, String>) -> Result<T, String> {
         if self.read_only {
@@ -198,6 +212,7 @@ impl Vault {
         if self.health == Health::Unavailable {
             return Err("sem cofre cifrado neste sistema".into());
         }
+        self.try_again();
         let mut next = self.data.clone();
         let r = f(&mut next)?;
         if next != self.data {
@@ -717,6 +732,24 @@ mod tests {
         assert_eq!(names.len(), 2, "{names:?}");
         assert_eq!(std::fs::read(d.0.join(&names[1])).unwrap(), bad);
         assert_eq!(Vault::open(Some(d.file()), false).logins().len(), 1);
+    }
+
+    #[test]
+    fn a_passing_read_failure_does_not_replace_the_vault() {
+        let d = Dir::new("passageiro");
+        let mut v = Vault::open(Some(d.file()), false);
+        v.save(A, "ana", "s", 1).unwrap();
+        drop(v);
+        // Na hora de abrir, o arquivo não pôde ser lido; depois, sim.
+        let good = std::fs::read(d.file()).unwrap();
+        std::fs::write(d.file(), &good[..30]).unwrap();
+        let mut v = Vault::open(Some(d.file()), false);
+        assert!(matches!(v.health(), Health::Damaged(_)));
+        std::fs::write(d.file(), &good).unwrap();
+        v.save(A, "bia", "s", 2).unwrap();
+        assert_eq!(v.logins().len(), 2);
+        assert_eq!(d.names().len(), 1, "{:?}", d.names());
+        assert_eq!(Vault::open(Some(d.file()), false).logins().len(), 2);
     }
 
     #[test]
