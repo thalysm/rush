@@ -707,3 +707,22 @@ fn console_exibe_tipos_novos() {
         ("(function* () {})()", "Object [Generator] {}"),
     ]);
 }
+
+/// Os métodos privados existem antes de qualquer campo da instância.
+#[test]
+fn campo_usa_metodo_privado_escrito_depois() {
+    let src = r#"
+        class A {
+            #x = 1;
+            #l = this.#c.bind(this);
+            v = this.#g;
+            #c() { return 'ok' + this.#x; }
+            get #g() { return this.#x + 1; }
+            go() { return this.#l() + this.v; }
+        }
+        console.log(new A().go());
+        class B { f = this.#a; #a = 1; }
+        try { new B(); } catch (e) { console.log(e.name); }
+    "#;
+    assert_eq!(run(src), "ok12\nTypeError");
+}

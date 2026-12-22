@@ -357,21 +357,9 @@ pub fn kids(doc: &Document, id: NodeId) -> Vec<NodeId> {
     if let Some(root) = doc.shadow_root(id) {
         return doc.children(root).collect();
     }
-    if doc.is_tag(id, "slot") {
-        let mut top = id;
-        while let Some(p) = doc.parent(top) {
-            top = p;
-        }
-        if let Some((host, _)) = doc.shadows().iter().find(|s| *s.1 == top) {
-            let name = doc.element(id).and_then(|e| e.attr("name")).unwrap_or("");
-            let put: Vec<NodeId> = doc
-                .children(*host)
-                .filter(|c| doc.element(*c).and_then(|e| e.attr("slot")).unwrap_or("") == name)
-                .collect();
-            if !put.is_empty() {
-                return put;
-            }
-        }
+    let put = doc.assigned(id);
+    if !put.is_empty() {
+        return put;
     }
     doc.children(id).collect()
 }

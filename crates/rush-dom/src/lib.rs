@@ -547,6 +547,26 @@ impl Document {
         self.log(Change::Subtree(host));
     }
 
+    /// Nós do hospedeiro que caem neste `<slot>` (vazio: vale o conteúdo
+    /// alternativo dele). Só elementos e textos.
+    pub fn assigned(&self, slot: NodeId) -> Vec<NodeId> {
+        if self.shadows.is_empty() || !self.is_tag(slot, "slot") {
+            return Vec::new();
+        }
+        let root = self.root_of(slot);
+        let Some(host) = self.shadows.iter().find(|s| *s.1 == root).map(|s| *s.0) else {
+            return Vec::new();
+        };
+        let name = self.element(slot).and_then(|e| e.attr("name")).unwrap_or("");
+        self.children(host)
+            .filter(|c| match self.data(*c) {
+                NodeData::Element(e) => e.attr("slot").unwrap_or("") == name,
+                NodeData::Text(_) => name.is_empty(),
+                _ => false,
+            })
+            .collect()
+    }
+
     pub fn has_shadows(&self) -> bool {
         !self.shadows.is_empty()
     }
