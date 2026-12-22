@@ -180,10 +180,21 @@ fn by_attribute(v: &str) -> Option<Option<FieldKind>> {
                 || t.starts_with("bday")
                 || matches!(
                     t,
-                    "one-time-code" | "transaction-amount" | "transaction-currency" | "sex"
-                        | "language" | "photo" | "impp" | "url" | "organization-title"
-                        | "nickname" | "honorific-prefix" | "honorific-suffix"
-                        | "address-level4" | "tel-country-code" | "tel-extension"
+                    "one-time-code"
+                        | "transaction-amount"
+                        | "transaction-currency"
+                        | "sex"
+                        | "language"
+                        | "photo"
+                        | "impp"
+                        | "url"
+                        | "organization-title"
+                        | "nickname"
+                        | "honorific-prefix"
+                        | "honorific-suffix"
+                        | "address-level4"
+                        | "tel-country-code"
+                        | "tel-extension"
                 ) =>
             {
                 Some(None)
@@ -195,10 +206,37 @@ fn by_attribute(v: &str) -> Option<Option<FieldKind>> {
 }
 
 const OTHER: &[&str] = &[
-    "cartao", "card", "credit", "cvv", "cvc", "cvv2", "titular", "validade", "cpf", "cnpj", "rg",
-    "captcha", "busca", "buscar", "pesquisa", "pesquisar", "search", "query", "cupom", "coupon",
-    "voucher", "otp", "token", "pin", "verification code", "codigo de verificacao", "estado civil",
-    "conta bancaria", "agencia", "quantidade", "quantity",
+    "cartao",
+    "card",
+    "credit",
+    "cvv",
+    "cvc",
+    "cvv2",
+    "titular",
+    "validade",
+    "cpf",
+    "cnpj",
+    "rg",
+    "captcha",
+    "busca",
+    "buscar",
+    "pesquisa",
+    "pesquisar",
+    "search",
+    "query",
+    "cupom",
+    "coupon",
+    "voucher",
+    "otp",
+    "token",
+    "pin",
+    "verification code",
+    "codigo de verificacao",
+    "estado civil",
+    "conta bancaria",
+    "agencia",
+    "quantidade",
+    "quantity",
 ];
 
 /// Por nome, rótulo e exemplo do campo, em português e inglês.
@@ -211,61 +249,158 @@ fn by_text(t: &str, input: &str) -> Option<FieldKind> {
         (Email, &["email", "e mail", "mail", "correio eletronico"]),
         (
             PostalCode,
-            &["cep", "zip", "zipcode", "zip code", "postal", "postcode", "post code", "postalcode"],
+            &[
+                "cep",
+                "zip",
+                "zipcode",
+                "zip code",
+                "postal",
+                "postcode",
+                "post code",
+                "postalcode",
+            ],
         ),
         (
             Tel,
-            &["telefone", "tel", "phone", "celular", "whatsapp", "mobile", "fone", "telephone",
-              "phonenumber", "telemovel"],
+            &[
+                "telefone",
+                "tel",
+                "phone",
+                "celular",
+                "whatsapp",
+                "mobile",
+                "fone",
+                "telephone",
+                "phonenumber",
+                "telemovel",
+            ],
         ),
         (
             Username,
-            &["usuario", "username", "user name", "userid", "user id", "login", "nickname",
-              "apelido", "identifier", "user"],
+            &[
+                "usuario",
+                "username",
+                "user name",
+                "userid",
+                "user id",
+                "login",
+                "nickname",
+                "apelido",
+                "identifier",
+                "user",
+            ],
         ),
         (
             Organization,
-            &["empresa", "company", "organization", "organisation", "organizacao", "razao social",
-              "nome da empresa"],
+            &[
+                "empresa",
+                "company",
+                "organization",
+                "organisation",
+                "organizacao",
+                "razao social",
+                "nome da empresa",
+            ],
         ),
         (
             FamilyName,
-            &["sobrenome", "last name", "lastname", "surname", "family name", "familyname",
-              "lname", "ultimo nome", "apelidos"],
+            &[
+                "sobrenome",
+                "last name",
+                "lastname",
+                "surname",
+                "family name",
+                "familyname",
+                "lname",
+                "ultimo nome",
+                "apelidos",
+            ],
         ),
         (
             GivenName,
-            &["primeiro nome", "first name", "firstname", "given name", "givenname", "fname"],
+            &[
+                "primeiro nome",
+                "first name",
+                "firstname",
+                "given name",
+                "givenname",
+                "fname",
+            ],
         ),
         (
             Line2,
-            &["complemento", "apartamento", "apto", "apartment", "apt", "suite", "address2",
-              "address 2", "address line2", "address line 2", "addressline2", "endereco2",
-              "endereco 2", "line2", "line 2"],
+            &[
+                "complemento",
+                "apartamento",
+                "apto",
+                "apartment",
+                "apt",
+                "suite",
+                "address2",
+                "address 2",
+                "address line2",
+                "address line 2",
+                "addressline2",
+                "endereco2",
+                "endereco 2",
+                "line2",
+                "line 2",
+            ],
         ),
         (
             District,
-            &["bairro", "district", "neighborhood", "neighbourhood", "distrito"],
+            &[
+                "bairro",
+                "district",
+                "neighborhood",
+                "neighbourhood",
+                "distrito",
+            ],
         ),
-        (
-            City,
-            &["cidade", "city", "municipio", "localidade", "town"],
-        ),
+        (City, &["cidade", "city", "municipio", "localidade", "town"]),
         (State, &["estado", "state", "uf", "province", "provincia"]),
         (Country, &["pais", "country"]),
         (
             StreetNumber,
-            &["numero", "number", "num", "nro", "street number", "house number", "housenumber",
-              "numero da casa"],
+            &[
+                "numero",
+                "number",
+                "num",
+                "nro",
+                "street number",
+                "house number",
+                "housenumber",
+                "numero da casa",
+            ],
         ),
         (
             Line1,
-            &["rua", "logradouro", "endereco", "address", "street", "avenida", "address1",
-              "address 1", "addressline1", "address line1", "morada", "streetaddress"],
+            &[
+                "rua",
+                "logradouro",
+                "endereco",
+                "address",
+                "street",
+                "avenida",
+                "address1",
+                "address 1",
+                "addressline1",
+                "address line1",
+                "morada",
+                "streetaddress",
+            ],
         ),
         (
             Name,
-            &["nome completo", "full name", "fullname", "nome", "name", "your name", "seu nome"],
+            &[
+                "nome completo",
+                "full name",
+                "fullname",
+                "nome",
+                "name",
+                "your name",
+                "seu nome",
+            ],
         ),
     ];
     let not_name = [
@@ -370,10 +505,29 @@ fn value(s: &State, id: NodeId) -> String {
 /// O formulário fala em criar conta ou trocar de senha.
 fn looks_like_signup(s: &State, g: Group, text: &str) -> bool {
     const W: &[&str] = &[
-        "cadastro", "cadastrar", "cadastre", "registro", "registrar", "register", "registration",
-        "signup", "sign up", "criar conta", "crie sua conta", "create account", "create an account",
-        "inscrever", "nova senha", "new password", "newpassword", "confirmar senha",
-        "confirme a senha", "confirm password", "repita a senha", "repeat password", "senha nova",
+        "cadastro",
+        "cadastrar",
+        "cadastre",
+        "registro",
+        "registrar",
+        "register",
+        "registration",
+        "signup",
+        "sign up",
+        "criar conta",
+        "crie sua conta",
+        "create account",
+        "create an account",
+        "inscrever",
+        "nova senha",
+        "new password",
+        "newpassword",
+        "confirmar senha",
+        "confirme a senha",
+        "confirm password",
+        "repita a senha",
+        "repeat password",
+        "senha nova",
     ];
     if has(text, W) {
         return true;
@@ -389,7 +543,10 @@ fn looks_like_signup(s: &State, g: Group, text: &str) -> bool {
     for d in s.doc.descendants(f) {
         let Some(e) = s.doc.element(d) else { continue };
         match &*e.tag {
-            "button" if e.attr("type").map_or(true, |t| t.eq_ignore_ascii_case("submit")) => {
+            "button"
+                if e.attr("type")
+                    .map_or(true, |t| t.eq_ignore_ascii_case("submit")) =>
+            {
                 t.push_str(&words(&s.doc.text_content(d)));
                 t.push(' ');
             }
@@ -458,9 +615,7 @@ fn classify(s: &State, g: Group) -> Vec<Classified> {
                 // Observações, mensagem: nada disso é endereço.
                 (_, "textarea" | "url") => None,
                 (Some(k), "select") => matches!(k, State | Country | City).then_some(k),
-                (Some(k), "number") => {
-                    matches!(k, PostalCode | StreetNumber | Tel).then_some(k)
-                }
+                (Some(k), "number") => matches!(k, PostalCode | StreetNumber | Tel).then_some(k),
                 (k, _) => k,
             }
         };
@@ -474,15 +629,19 @@ fn classify(s: &State, g: Group) -> Vec<Classified> {
     }
     if !passwords.is_empty() {
         let n = passwords.len();
-        let signup = passwords
-            .iter()
-            .any(|(_, _, t)| looks_like_signup(s, g, t))
-            || n > 1;
+        let signup = passwords.iter().any(|(_, _, t)| looks_like_signup(s, g, t)) || n > 1;
         let old = |t: &str| {
             has(
                 t,
-                &["atual", "current", "antiga", "old", "oldpassword", "currentpassword",
-                  "senha atual"],
+                &[
+                    "atual",
+                    "current",
+                    "antiga",
+                    "old",
+                    "oldpassword",
+                    "currentpassword",
+                    "senha atual",
+                ],
             )
         };
         let mut any_current = false;
@@ -670,9 +829,8 @@ fn fill(rt: &mut Runtime, cmd: &FillCmd, visible: Visible) -> bool {
     let mut done = false;
     for (id, kind) in targets {
         // Um tratador de `input` pode ter tirado ou travado os seguintes.
-        let ok = with(|s| {
-            s.doc.is_connected(id) && fillable(s, id) && visible(&s.doc, id).is_some()
-        });
+        let ok =
+            with(|s| s.doc.is_connected(id) && fillable(s, id) && visible(&s.doc, id).is_some());
         if !ok {
             continue;
         }

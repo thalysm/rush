@@ -10,7 +10,7 @@ use rush_ipc::frames::{
     Allowed, FocusMove, FrameContext, FrameInfo, FrameMessage, FrameOut, FrameRef, FrameSource,
 };
 use rush_webapi::frames::FrameSelf;
-use rush_webapi::{Options, WebRuntime};
+use rush_webapi::{NavRequest, Options, WebRuntime};
 
 struct NullLoader;
 impl ResourceLoader for NullLoader {
@@ -380,15 +380,33 @@ fn forms_post_with_the_body_and_tab_moves_between_frames() {
     );
     web.take_frame_out();
     eval(&mut page, &mut web, "document.forms[0].submit()");
-    match &web.take_frame_out()[..] {
+    // A página de cima navega como sempre, sem passar pelos quadros.
+    assert!(web.take_frame_out().is_empty());
+    match &web.take_nav_requests()[..] {
+        [NavRequest::Post { url, body, .. }] => assert_eq!(
+            (url.as_str(), &body[..]),
+            ("https://a.test/ir", &b"q=a+b"[..])
+        ),
+        o => panic!("{o:?}"),
+    }
+    // Um quadro pede ao navegador, que confere o que ele pode.
+    let (mut p, mut w) = open(
+        "https://b.test/",
+        "<body><form method=post action=/ir><input name=q value=c></form>",
+        inner(2, "", Allowed::ALL, false, vec![info(1, 0, 0, 1, "")]),
+    );
+    w.take_frame_out();
+    eval(&mut p, &mut w, "document.forms[0].submit()");
+    assert!(w.take_nav_requests().is_empty());
+    match &w.take_frame_out()[..] {
         [FrameOut::Navigate {
-            to: FrameRef::Id(1),
+            to: FrameRef::Id(2),
             url,
             post: Some(p),
             ..
         }] => assert_eq!(
             (url.as_str(), &p.body[..]),
-            ("https://a.test/ir", &b"q=a+b"[..])
+            ("https://b.test/ir", &b"q=c"[..])
         ),
         o => panic!("{o:?}"),
     }

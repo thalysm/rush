@@ -248,15 +248,19 @@ fn address_by_attribute_and_by_portuguese_labels() {
 #[test]
 fn classic_submit_is_noticed_before_leaving() {
     let mut t = T::new(LOGIN);
-    t.js("u.value='ana'; p.value='s3'");
+    // Endereço inválido num `type=email`: a validação segura o envio.
+    t.js("u.value='ana'; p.value='s3'; document.getElementById('p').focus()");
+    t.enter();
+    assert!(t.web.take_nav_requests().is_empty());
+    t.js("u.value='ana@x.com'; p.value='s3'");
     t.js("document.getElementById('p').focus()");
     t.enter();
     let nav = t.web.take_nav_requests();
     assert!(
-        matches!(&nav[..], [NavRequest::Post { body, .. }] if body == b"email=ana&senha=s3"),
+        matches!(&nav[..], [NavRequest::Post { body, .. }] if body == b"email=ana%40x.com&senha=s3"),
         "{nav:?}"
     );
-    assert_eq!(t.poll(true).submitted, sent("ana", "s3", false));
+    assert_eq!(t.poll(true).submitted, sent("ana@x.com", "s3", false));
     // Uma vez só.
     assert_eq!(t.poll(true).submitted, None);
 }
