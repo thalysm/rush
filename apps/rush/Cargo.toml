@@ -33,6 +33,7 @@ rush-ipc.workspace = true
 rush-cdm.workspace = true
 rush-storage.workspace = true
 rush-sys.workspace = true
+rush-vault.workspace = true
 rush-codec.workspace = true
 rush-media.workspace = true
 symphonia.workspace = true

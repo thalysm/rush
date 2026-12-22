@@ -13,6 +13,8 @@
 //! - [`renderer_stdio`]: no filho, toma stdin/stdout para o IPC e manda a
 //!   saída padrão para o stderr (um `println!` perdido não corrompe o canal).
 //! - [`Memory`]: memória de um processo, para medir.
+//! - [`secret`]: DPAPI, AES-256-GCM e números aleatórios (CNG), área de
+//!   transferência para senhas e o pedido de identidade do Windows.
 //! - [`keep_display_on`], [`toast_show`] e [`MediaControls`]: integração com
 //!   o sistema (Screen Wake Lock, notificações nativas e teclas/sobreposição
 //!   de mídia). No Windows: `SetThreadExecutionState`, toasts e o
@@ -95,6 +97,7 @@ mod desktop;
 pub mod instance;
 pub mod print;
 pub mod register;
+pub mod secret;
 pub mod shell;
 pub use desktop::{pick_folder_dialog, save_file_dialog, system_prefers_light};
 pub use shell::{
