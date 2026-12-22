@@ -946,10 +946,10 @@
       box.appendChild(info);
     }
   };
-  each(document.querySelectorAll('.side-wrap .chip'), function (c) {
+  each(document.querySelectorAll('.side-wrap .chip[data-s]'), function (c) {
     c.addEventListener('click', function () {
       state.side = c.getAttribute('data-s');
-      each(document.querySelectorAll('.side-wrap .chip'), function (x) {
+      each(document.querySelectorAll('.side-wrap .chip[data-s]'), function (x) {
         x.className = 'chip' + (x === c ? ' on' : '');
       });
       Side.load();
@@ -1957,7 +1957,7 @@
         });
       }
       if (sub && name === 'el') {
-        each(document.querySelectorAll('.side-wrap .chip'), function (c) {
+        each(document.querySelectorAll('.side-wrap .chip[data-s]'), function (c) {
           if (c.getAttribute('data-s') === sub) c.click();
         });
       }

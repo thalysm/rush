@@ -2259,9 +2259,24 @@ impl<'a> Lay<'a> {
         let content_w = if is_scroller && s.overflow_scroll[0] {
             let mut max_r = cx + hz.w + hz.pr;
             for it in &self.items[content_mark.items..] {
-                let b = it.d.bounds();
-                if b.w > 0.0 && b.right().is_finite() {
-                    max_r = max_r.max(b.right());
+                // Sombras não rolam; a largura do texto é a medida (a de
+                // `bounds` é uma estimativa folgada, de 1em por letra, e
+                // punha uma barra horizontal em qualquer caixa com texto).
+                let right = match &it.d {
+                    DisplayItem::BoxShadow { .. } => continue,
+                    DisplayItem::Text { x, text, font, .. } => x + self.m.advance(text, font),
+                    d => {
+                        let b = d.bounds();
+                        if b.w <= 0.0 {
+                            continue;
+                        }
+                        b.right()
+                    }
+                };
+                // O que uma caixa de dentro recorta também não conta.
+                let right = it.clip.map_or(right, |c| right.min(c.right()));
+                if right.is_finite() {
+                    max_r = max_r.max(right);
                 }
             }
             (max_r - (bx + hz.bl)).max(hz.w + hz.pl + hz.pr)

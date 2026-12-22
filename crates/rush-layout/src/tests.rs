@@ -1141,3 +1141,13 @@ fn inline_controls_report_their_box() {
     assert!(rects.iter().all(|r| r.w > 5.0 && r.h > 5.0), "{rects:?}");
     assert!(rects[1].x >= rects[0].right());
 }
+
+#[test]
+fn text_that_fits_makes_no_horizontal_scroll() {
+    // Texto curto, sombra e filho recortado: nada disso rola na horizontal.
+    let html = "<div style=\"overflow:auto;width:200px;height:50px\">\
+        <p style=\"margin:0;box-shadow:0 0 40px #000\">iiiiiiiiiiiiiiiiiiii</p>\
+        <div style=\"overflow:hidden;width:100px\"><b style=\"display:block;width:900px;background:red\">x</b></div></div>";
+    let tree = lay(html, "", 800.0);
+    assert!(tree.scrolls.iter().all(|s| s.max[0] == 0.0));
+}
