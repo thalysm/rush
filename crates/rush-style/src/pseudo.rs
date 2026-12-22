@@ -327,7 +327,10 @@ impl Gen<'_> {
             let img = self.out.create_element("img");
             self.out.set_attr(img, "src", &url);
             self.out.append(el, img);
-            self.styles.put(img, ComputedStyle::inherit_from(ps));
+            let mut s = ComputedStyle::inherit_from(ps);
+            // Sem `border-style`, a largura inicial (`medium`) não conta.
+            s.border_width = [0.0; 4];
+            self.styles.put(img, s);
         }
         put_text(self, &text);
     }

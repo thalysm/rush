@@ -1600,8 +1600,8 @@ fn generated_images_and_outer_counters() {
     let all: Vec<&str> = tx.iter().map(|t| t.2.as_str()).collect();
     assert_eq!(all, ["1", "-", "t"], "o contador já vale no `::before`");
     let r = picture(&t).0;
-    assert_eq!((r.x, r.w, r.h), (8.0, 12.0, 8.0));
-    assert_eq!(tx[1].0, 20.0);
+    assert_eq!((r.x, r.w, r.h), (5.0, 12.0, 8.0));
+    assert_eq!(tx[1].0, 17.0);
 }
 
 #[test]
