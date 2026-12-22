@@ -851,6 +851,26 @@ impl App {
         self.redraw();
     }
 
+    /// O leitor de PDF salva o arquivo aberto. O renderer não é confiável:
+    /// só entra o que parece um PDF, e sempre com esse nome.
+    pub(super) fn save_open_pdf(&mut self, id: TabId, filename: &str, data: Vec<u8>) {
+        let Some(url) = self.tabs.get(id).map(|t| t.url().to_string()) else {
+            return;
+        };
+        let head = &data[..data.len().min(4096)];
+        if !head.windows(5).any(|w| w == b"%PDF-") {
+            return;
+        }
+        let mut name = downloads::sanitize_filename(filename);
+        if !name.to_ascii_lowercase().ends_with(".pdf") {
+            name.push_str(".pdf");
+        }
+        let _ = std::thread::Builder::new()
+            .name("rush-download-start".into())
+            .spawn(move || downloads::save_bytes(&url, &name, "application/pdf", &data));
+        self.redraw();
+    }
+
     fn downloads_panel_rect(&self, g: &Geom) -> Option<Rect> {
         if !self.x.dl_panel {
             return None;

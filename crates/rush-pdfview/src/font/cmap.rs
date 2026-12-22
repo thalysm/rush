@@ -19,6 +19,8 @@ pub struct CMap {
     pub unicode: bool,
     /// Predefinido sem tabela: os CIDs não são conhecidos.
     pub unknown: bool,
+    /// Página de código do Windows de um CMap antigo.
+    pub codepage: u32,
 }
 
 impl CMap {
@@ -79,7 +81,21 @@ impl CMap {
         } else {
             vec![(2, 0, 0xffff)]
         };
+        let codepage = if n.contains("RKSJ") {
+            932
+        } else if n == "EUC-H" || n == "EUC-V" {
+            20932
+        } else if n.starts_with("GB") {
+            936
+        } else if n.starts_with("ETen") || n.contains("B5") {
+            950
+        } else if n.starts_with("KSC") {
+            949
+        } else {
+            0
+        };
         CMap {
+            codepage: if unicode { 0 } else { codepage },
             spaces,
             vertical,
             unicode,
@@ -175,6 +191,21 @@ impl CMap {
                 if v.len() == n {
                     add(self, &v);
                     v.clear();
+                }
+            }
+        }
+    }
+
+    /// Texto dos códigos de dois bytes de uma codificação antiga.
+    pub fn load_codepage(&mut self, char_of: &dyn Fn(u32, &[u8]) -> Option<char>) {
+        for (n, a, b) in self.spaces.clone() {
+            for c in a..=b.min(0xffff) {
+                let bytes = [(c >> 8) as u8, c as u8];
+                let bytes = if n == 1 { &bytes[1..] } else { &bytes[..] };
+                if c & 255 >= 0x20 {
+                    if let Some(t) = char_of(self.codepage, bytes) {
+                        self.texts.entry(c).or_insert_with(|| t.into());
+                    }
                 }
             }
         }

@@ -26,6 +26,12 @@ pub trait Fonts {
     /// Arquivo (e o índice na coleção) da face mais próxima da família.
     /// `None` se a família não está instalada.
     fn face(&self, family: &str, bold: bool, italic: bool) -> Option<(Rc<Vec<u8>>, u32)>;
+
+    /// Letra de um código das codificações antigas do leste asiático
+    /// (página de código do Windows).
+    fn legacy(&self, _codepage: u32, _bytes: &[u8]) -> Option<char> {
+        None
+    }
 }
 
 /// Nenhuma fonte do sistema (testes).
@@ -149,6 +155,9 @@ impl Font {
         }
         if composite {
             font.load_composite(f, d, main);
+            if font.cmap.codepage != 0 && (matches!(font.program, Program::None) || !font.to_unicode.has_texts()) {
+                font.cmap.load_codepage(&|cp, b| sys.legacy(cp, b));
+            }
         } else {
             font.load_simple(f, d, info);
         }
@@ -381,7 +390,7 @@ impl Font {
     /// Alguma letra conhecida desta fonte não está nas substitutas?
     fn lacks(&self) -> bool {
         let has = |t: &str| {
-            t.chars().next().is_none_or(|c| {
+            t.chars().next().map_or(true, |c| {
                 c.is_whitespace() || c.is_control() || self.subs.iter().any(|s| s.unicode(c).is_some())
             })
         };
@@ -469,6 +478,9 @@ impl Font {
             return expand(t);
         }
         if self.composite {
+            if let Some(t) = self.cmap.text(code) {
+                return expand(t);
+            }
             if self.cmap.unicode {
                 return char::from_u32(code).map(String::from).unwrap_or_default();
             }

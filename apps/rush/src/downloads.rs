@@ -788,6 +788,23 @@ pub fn begin_from_response(
     Some(s)
 }
 
+/// Salva um arquivo que já está inteiro na memória (o PDF aberto).
+pub fn save_bytes(url: &str, name: &str, mime: &str, data: &[u8]) {
+    let resp = Response {
+        url: url.to_string(),
+        status: 200,
+        headers: vec![
+            ("content-type".into(), mime.into()),
+            ("content-length".into(), data.len().to_string()),
+        ],
+        ..Response::default()
+    };
+    if let Some(mut s) = begin_from_response(&resp, Some(name), None) {
+        let ok = s.data(data);
+        s.complete(if ok { Ok(()) } else { Err("não foi possível gravar".into()) });
+    }
+}
+
 impl DownloadSink {
     /// Termina um download que veio de uma navegação.
     pub fn complete(self, result: Result<(), String>) {
@@ -978,6 +995,8 @@ pub fn renderable_mime(content_type: &str) -> bool {
                 | "application/javascript"
                 | "application/ecmascript"
                 | "application/x-javascript"
+                | "application/pdf"
+                | "application/x-pdf"
         )
 }
 
@@ -1040,7 +1059,7 @@ mod tests {
         assert!(renderable_mime("text/html; charset=utf-8"));
         assert!(renderable_mime("image/svg+xml"));
         assert!(!renderable_mime("application/octet-stream"));
-        assert!(!renderable_mime("application/pdf"));
+        assert!(renderable_mime("application/pdf"));
         assert_eq!(human_size(1536), "1,5 KB");
         assert_eq!(human_size(50 * 1024 * 1024), "50 MB");
         assert_eq!(

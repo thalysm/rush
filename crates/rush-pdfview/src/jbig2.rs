@@ -170,6 +170,7 @@ impl Ints {
 }
 
 /// Região genérica com codificação aritmética.
+#[allow(clippy::too_many_arguments)]
 fn generic(m: &mut Mq, cx: &mut [Cx], w: usize, h: usize, t: u8, tpgd: bool, at: &[(i32, i32)], skip: Option<&Bm>) -> Option<Bm> {
     // Janelas por linha (bits, até que x à direita) e onde ficam os pixels
     // adaptáveis, na ordem de leitura das figuras 3 a 6 da norma.
@@ -276,6 +277,7 @@ struct Refine<'a> {
 }
 
 /// Refina `r` (deslocado por `dx`, `dy`).
+#[allow(clippy::too_many_arguments)]
 fn refine(m: &mut Mq, cx: &mut [Cx], w: usize, h: usize, r: &Bm, dx: i32, dy: i32, p: &Refine) -> Option<Bm> {
     let mut b = Bm::new(w, h, 0)?;
     let at = |i: usize| p.at.get(i).copied().unwrap_or((-1, -1));
@@ -432,8 +434,7 @@ fn symbols(d: &[u8], input: Vec<Rc<Bm>>) -> Option<Vec<Rc<Bm>>> {
     while all.len() < nin + nnew {
         h = h.checked_add(ints.int(&mut m, "DH")?)?;
         let mut w = 0i32;
-        loop {
-            let Some(dw) = ints.int(&mut m, "DW") else { break };
+        while let Some(dw) = ints.int(&mut m, "DW") {
             w = w.checked_add(dw)?;
             let (uw, uh) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
             area = area.checked_add(uw.checked_mul(uh)?)?;

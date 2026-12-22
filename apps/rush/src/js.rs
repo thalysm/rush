@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rush_dom::NodeId;
 use rush_engine::{Live, Page, ResourceLoader, TextMeasurer};
 use rush_webapi::{
     BoxRect, Button, DomMutation, MediaCmd, Modifiers, NavRequest, Options, PickedFileData,
@@ -321,6 +322,8 @@ pub struct Pumped {
     pub url: Option<String>,
     /// Rolagem pedida (`scrollTo`), px CSS do documento.
     pub scroll_y: Option<f32>,
+    /// Caixas roladas pela página (`scrollTop = ...`).
+    pub box_scrolls: Vec<(NodeId, [f32; 2])>,
     /// `document.title` mudou.
     pub title: Option<String>,
     /// Texto copiado/recortado para a área de transferência do navegador.
@@ -466,6 +469,7 @@ impl PageJs {
             self.scroll_y = scroll_y;
             web.scrolled(page, 0.0, scroll_y);
         }
+        web.box_scroll_events(page);
         let t1 = Instant::now();
         web.run_tasks(page, Duration::from_millis(8));
         let t2 = Instant::now();
@@ -498,6 +502,7 @@ impl PageJs {
             self.scroll_y = y;
             out.scroll_y = Some(y);
         }
+        out.box_scrolls = web.take_box_scrolls();
         if web.is_dirty(page) {
             out.dirty = true;
             // Geometria para os scripts (e observadores de interseção), no
@@ -745,6 +750,12 @@ impl PageJs {
             })
             .collect();
         self.web.set_boxes(page, live.tree.height, boxes);
+        self.web.set_scroll_boxes(&live.tree.scrolls);
+    }
+
+    /// O usuário rolou uma caixa da página.
+    pub fn box_scrolled(&mut self, page: &mut Page, node: NodeId, to: [f32; 2]) {
+        self.web.box_scrolled(page, node, to);
     }
 
     /// Roda o coletor do JS e limpa fontes de scripts em cache (chamado ao

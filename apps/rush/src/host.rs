@@ -1010,6 +1010,9 @@ fn submit(
     p.cv.notify_one();
 }
 
+/// Maior corpo entregue em pedaços a um processo de página.
+const MAX_STREAM: usize = 512 << 20;
+
 struct IpcStreamSink<'a> {
     shared: &'a Shared,
     id: u32,
@@ -1018,6 +1021,8 @@ struct IpcStreamSink<'a> {
     cancel: Arc<AtomicBool>,
     orb_blocked: bool,
     sent_bytes: usize,
+    /// Passou de [`MAX_STREAM`]: o pedido termina com erro, não cortado.
+    too_big: bool,
     /// Número do pedido no registro de rede.
     log: u64,
 }
@@ -1052,18 +1057,17 @@ impl BodySink for IpcStreamSink<'_> {
         {
             return false;
         }
-        let avail = rush_ipc::MAX_BODY.saturating_sub(self.sent_bytes);
-        if avail == 0 {
+        self.sent_bytes += chunk.len();
+        if self.sent_bytes > MAX_STREAM {
+            self.too_big = true;
             return false;
         }
-        let take = chunk.len().min(avail);
-        self.sent_bytes += take;
-        self.shared.netlog.data(self.log, &chunk[..take]);
+        self.shared.netlog.data(self.log, chunk);
         self.shared.send(&ToRenderer::StreamChunk {
             id: self.id,
-            data: chunk[..take].to_vec(),
+            data: chunk.to_vec(),
         });
-        take == chunk.len()
+        true
     }
 }
 
@@ -1260,6 +1264,7 @@ fn net_worker() {
                         cancel,
                         orb_blocked: false,
                         sent_bytes: 0,
+                        too_big: false,
                         log,
                     };
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1269,7 +1274,10 @@ fn net_worker() {
                     if let Err(e) = &res {
                         count_redirect(&shared, &req.url, e);
                     }
-                    res.err().map(|e| e.chars().take(4000).collect())
+                    let big = sink.too_big.then(|| "resposta grande demais".to_string());
+                    res.err()
+                        .map(|e| e.chars().take(4000).collect())
+                        .or(big)
                 }
                 Err(e) => Some(e.chars().take(4000).collect()),
             };
@@ -1341,6 +1349,7 @@ fn deliver(
                 cancel: Arc::new(AtomicBool::new(false)),
                 orb_blocked: false,
                 sent_bytes: 0,
+                too_big: false,
                 // Já registrado pelo chamador.
                 log: 0,
             };
@@ -1570,9 +1579,23 @@ impl BodySink for NavSink {
         if let Some(d) = self.download.as_mut() {
             return d.data(chunk);
         }
+        // PDF grande demais para o leitor: vira download, com o que já veio.
+        if self.body.len() + chunk.len() > rush_ipc::MAX_BODY {
+            let pdf = self.head.as_ref().filter(|h| {
+                h.header("content-type")
+                    .is_some_and(|t| t.trim().to_ascii_lowercase().starts_with("application/pdf"))
+            });
+            if let Some(h) = pdf {
+                self.download = crate::downloads::begin_from_response(h, None, None);
+                self.canceled = self.download.is_none();
+                let Some(d) = self.download.as_mut() else { return false };
+                return d.data(&std::mem::take(&mut self.body)) && d.data(chunk);
+            }
+        }
         let room = rush_ipc::MAX_BODY.saturating_sub(self.body.len());
         self.body.extend_from_slice(&chunk[..chunk.len().min(room)]);
-        true
+        // Documento sem fim: fica o que coube.
+        chunk.len() <= room
     }
 }
 

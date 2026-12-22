@@ -1435,3 +1435,62 @@ fn inline_controls_have_boxes_and_take_the_focus() {
     web.mouse_down(&mut page, x, y, rush_webapi::Button::Left, Default::default());
     assert_eq!(eval(&mut page, &mut web, "document.activeElement.id"), "a");
 }
+
+#[test]
+fn element_scrolling_moves_geometry_and_fires_scroll() {
+    let (mut page, mut web) = page_with(
+        r#"<body style="margin:0">
+        <div id="box" style="height:100px;width:200px;overflow-y:auto">
+          <div style="height:300px"></div><p id="p" style="margin:0;height:50px">x</p>
+          <div style="height:150px"></div>
+        </div>
+        <div id="fold" style="height:0;overflow:hidden"><div style="height:80px"></div></div>
+        <script>window.seen = [];
+        document.getElementById('box').addEventListener('scroll', e => seen.push(e.target.scrollTop + ':' + e.bubbles));
+        </script>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    eval(&mut page, &mut web, "window.box1 = document.getElementById('box')");
+    let mut check = |js: &str, want: &str| {
+        assert_eq!(eval(&mut page, &mut web, js), want, "{js}");
+    };
+    check(
+        "[box1.scrollHeight, box1.clientHeight, box1.scrollTop].join()",
+        "500,100,0",
+    );
+    check("document.getElementById('fold').scrollHeight", "80");
+    // Limitada ao conteúdo; a geometria dos filhos acompanha.
+    check("box1.scrollTop = 9999; box1.scrollTop", "400");
+    check(
+        "document.getElementById('p').getBoundingClientRect().top",
+        "-100",
+    );
+    check("box1.scrollBy(0, -50); box1.scrollTop", "350");
+    check(
+        "document.getElementById('p').scrollIntoView({block: 'nearest'}); box1.scrollTop",
+        "300",
+    );
+    check("box1.scrollTo({top: 20}); box1.scrollTop", "20");
+    check("document.getElementById('p').scrollTop = 10; document.getElementById('p').scrollTop", "0");
+    let asked = web.take_box_scrolls();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1, [0.0, 20.0]);
+    web.box_scroll_events(&mut page);
+    assert_eq!(eval(&mut page, &mut web, "seen.join()"), "20:false");
+    // O usuário rola; o próximo layout mantém a posição.
+    web.box_scrolled(&mut page, asked[0].0, [0.0, 60.0]);
+    web.box_scroll_events(&mut page);
+    let tree = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    assert_eq!(tree.scrolls[0].scroll, [0.0, 60.0]);
+    assert_eq!(eval(&mut page, &mut web, "seen.join()"), "20:false,60:false");
+    // Conteúdo novo e `scrollTop = scrollHeight` antes do layout.
+    eval(
+        &mut page,
+        &mut web,
+        "for (let i = 0; i < 3; i++) { const d = document.createElement('div'); d.style.height = '30px'; box1.appendChild(d); } box1.scrollTop = box1.scrollHeight",
+    );
+    let tree = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    assert_eq!(tree.scrolls[0].scroll, [0.0, 490.0]);
+}

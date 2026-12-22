@@ -136,6 +136,9 @@ pub struct Run<'a> {
     base: Affine,
     res: Vec<Rc<Dict>>,
     depth: u32,
+    /// Fluxos em execução, pelo lugar dos dados: um que se usa (direto ou por
+    /// outro) não entra de novo.
+    active: Vec<(usize, usize)>,
     ops: u64,
     layers: u64,
     paint: bool,
@@ -210,6 +213,7 @@ impl<'a> Run<'a> {
             base,
             res: Vec::new(),
             depth: 0,
+            active: Vec::new(),
             ops: 0,
             layers: 0,
             paint,
@@ -264,6 +268,17 @@ impl<'a> Run<'a> {
         let cancelled = self.s.cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         self.stopped = late || cancelled || self.ops > MAX_OPS;
         self.stopped
+    }
+
+    /// Executa o conteúdo (já decodificado) de um formulário, padrão ou glifo.
+    fn execute(&mut self, s: &Stream, data: &[u8], res: Option<Rc<Dict>>) {
+        let key = (s.data.as_ptr() as usize, s.data.len());
+        if self.active.contains(&key) {
+            return;
+        }
+        self.active.push(key);
+        self.content(data, res);
+        self.active.pop();
     }
 
     /// Executa um fluxo de conteúdo com os recursos `res`.
@@ -906,9 +921,9 @@ impl<'a> Run<'a> {
             gs.stroke_alpha = alpha;
             gs.smask = r.gs.smask.clone();
             gs.blend = r.gs.blend;
-            r.nested(gs, &bbox, |r| {
+            r.nested(gs, Some(&bbox), |r| {
                 let was = std::mem::replace(&mut r.fixed_color, uncolored);
-                r.content(&data, res.clone());
+                r.execute(s, &data, res.clone());
                 r.fixed_color = was;
             });
         };
@@ -958,8 +973,8 @@ impl<'a> Run<'a> {
         });
     }
 
-    /// Roda `f` com outro estado gráfico, recortado em `bbox`, e volta.
-    fn nested(&mut self, gs: Gs, bbox: &[f32; 4], f: impl FnOnce(&mut Self)) {
+    /// Roda `f` com outro estado gráfico, recortado em `bbox` (se há), e volta.
+    fn nested(&mut self, gs: Gs, bbox: Option<&[f32; 4]>, f: impl FnOnce(&mut Self)) {
         if self.stack.len() + 1 >= MAX_GSTATE || self.depth >= MAX_DEPTH {
             return;
         }
@@ -968,7 +983,7 @@ impl<'a> Run<'a> {
         let path = std::mem::take(&mut self.path);
         let text = (self.tm, self.tlm, self.text_clip.take());
         self.gs = gs;
-        if self.paint {
+        if let Some(bbox) = bbox.filter(|_| self.paint) {
             let mut p = Path::new();
             p.rect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
             self.cv.set_transform(self.gs.ctm);
@@ -1019,7 +1034,7 @@ impl<'a> Run<'a> {
                 !plain || isolated && res.as_ref().is_some_and(|r| self.blends(r))
             });
         if !layer {
-            self.nested(gs, &bbox, |r| r.content(&data, res));
+            self.nested(gs, Some(&bbox), |r| r.execute(s, &data, res));
             return;
         }
         // Grupo de transparência: desenha à parte e compõe de uma vez.
@@ -1039,7 +1054,7 @@ impl<'a> Run<'a> {
         gs.smask = None;
         let new = Context2D::new((x1 - x0) as u32, (y1 - y0) as u32);
         let outer = std::mem::replace(&mut self.cv, new);
-        self.nested(gs, &bbox, |r| r.content(&data, res));
+        self.nested(gs, Some(&bbox), |r| r.execute(s, &data, res));
         let img = std::mem::replace(&mut self.cv, outer).image().clone();
         self.draw(self.gs.fill_alpha, |cv| {
             cv.set_transform(Affine::IDENTITY);
@@ -1137,7 +1152,35 @@ impl<'a> Run<'a> {
             return;
         }
         if f.get2(&s.dict, "ImageMask", "IM").bool() == Some(true) {
-            let Some(p) = image::stencil(f, s, tw, th) else { return };
+            let straight = m.b.abs() < 1e-3 && m.c.abs() < 1e-3;
+            // Em pé, o recorte vai exato para os pixels: é como chegam os
+            // glifos em bitmap e as páginas digitalizadas.
+            let (rw, rh) = if straight { (1e9, 1e9) } else { (tw, th) };
+            let Some(mut p) = image::stencil(f, s, rw, rh) else { return };
+            let mut at = None;
+            if straight {
+                let mut r = [m.e, m.f + m.d, m.e + m.a, m.f];
+                if tw > 64.0 || th > 64.0 {
+                    // Faixas de uma imagem maior não podem deixar emendas.
+                    r = r.map(f32::round);
+                    if r[0] == r[2] || r[1] == r[3] {
+                        return;
+                    }
+                }
+                let Some((q, x, y)) = p.fit(r, (x0, y0, x1, y1)) else { return };
+                p = q;
+                at = Some((x as f32, y as f32));
+            }
+            let place = |cv: &mut Context2D, img: &Image| match at {
+                Some((x, y)) => {
+                    let (w, h) = (img.width as f32, img.height as f32);
+                    cv.set_transform(Affine::IDENTITY);
+                    cv.set_image_smoothing(false);
+                    cv.draw_image(img, 0.0, 0.0, w, h, x, y, w, h);
+                    cv.set_image_smoothing(true);
+                }
+                None => place(cv, img, &m),
+            };
             let c = self.gs.fill.clone();
             if !c.space.paints() {
                 return;
@@ -1161,12 +1204,12 @@ impl<'a> Run<'a> {
                 let (w, h) = (self.cv.width(), self.cv.height());
                 if self.budget(w, h) {
                     let mut t = Context2D::new(w, h);
-                    place(&mut t, &img, &m);
+                    place(&mut t, &img);
                     self.masked(&t, |r| r.fill_pattern(&c, r.gs.fill_alpha));
                 }
                 return;
             }
-            self.draw(self.gs.fill_alpha, |cv| place(cv, &img, &m));
+            self.draw(self.gs.fill_alpha, |cv| place(cv, &img));
             return;
         }
         let spaces = self.spaces();
@@ -1204,7 +1247,7 @@ impl<'a> Run<'a> {
         };
         let end = |p: usize| {
             lx.d.get(p..p + 2) == Some(b"EI")
-                && lx.d.get(p + 2).copied().is_none_or(crate::obj::is_space)
+                && lx.d.get(p + 2).copied().map_or(true, crate::obj::is_space)
                 && lx.d[(p + 2).min(lx.d.len())..].iter().take(12).all(|b| (9..127).contains(b))
         };
         let start = raw.map_or(from, |n| from.saturating_add(n));
@@ -1303,9 +1346,9 @@ impl<'a> Run<'a> {
             let base = self.base;
             let res = t.resources.clone();
             let fixed = self.fixed_color;
-            self.nested(gs, &[-1e5, -1e5, 1e5, 1e5], |r| {
+            self.nested(gs, None, |r| {
                 r.base = base;
-                r.content(&data, res);
+                r.execute(s, &data, res);
             });
             self.fixed_color = fixed;
             return;

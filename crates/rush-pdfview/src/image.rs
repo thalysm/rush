@@ -176,6 +176,58 @@ impl Plane {
     }
 }
 
+/// Cobertura de um eixo: para cada pixel de destino, as amostras que ele
+/// cobre e o peso de cada uma. `at(p)` leva o destino à posição na origem.
+fn weights(from: i32, to: i32, n: usize, at: impl Fn(f32) -> f32) -> Vec<(usize, Vec<f32>)> {
+    (from..to)
+        .map(|p| {
+            let (a, b) = (at(p as f32), at(p as f32 + 1.0));
+            let (a, b) = (a.min(b), a.max(b));
+            let len = (b - a).max(1e-6);
+            let i0 = a.floor().max(0.0) as usize;
+            let i1 = (b.ceil().max(0.0) as usize).min(n);
+            let w = (i0..i1.max(i0))
+                .map(|i| ((b.min(i as f32 + 1.0) - a.max(i as f32)) / len).max(0.0))
+                .collect();
+            (i0, w)
+        })
+        .collect()
+}
+
+impl Plane {
+    /// Leva o plano ao retângulo `r` (x0, y0, x1, y1; invertido espelha) do
+    /// dispositivo, pela área de cada pixel. Devolve só o que cai em `clip`,
+    /// com a origem.
+    pub fn fit(&self, r: [f32; 4], clip: (i32, i32, i32, i32)) -> Option<(Plane, i32, i32)> {
+        let lim = |a: f32, b: f32, lo: i32, hi: i32| {
+            let (a, b) = (a.min(b).floor().max(lo as f32), a.max(b).ceil().min(hi as f32));
+            (a as i32, b as i32)
+        };
+        let (x0, x1) = lim(r[0], r[2], clip.0, clip.2);
+        let (y0, y1) = lim(r[1], r[3], clip.1, clip.3);
+        if x1 <= x0 || y1 <= y0 || self.a.len() < self.w * self.h {
+            return None;
+        }
+        let xs = weights(x0, x1, self.w, |p| (p - r[0]) / (r[2] - r[0]) * self.w as f32);
+        let ys = weights(y0, y1, self.h, |p| (p - r[1]) / (r[3] - r[1]) * self.h as f32);
+        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let mut a = Vec::with_capacity(w * h);
+        let mut line = vec![0.0f32; w];
+        for (j0, wy) in &ys {
+            line.fill(0.0);
+            for (j, ky) in wy.iter().enumerate() {
+                let row = &self.a[(j0 + j) * self.w..][..self.w];
+                for (o, (i0, wx)) in line.iter_mut().zip(&xs) {
+                    let s: f32 = row[(*i0).min(self.w)..].iter().zip(wx).map(|(v, k)| *v as f32 * k).sum();
+                    *o += s * ky;
+                }
+            }
+            a.extend(line.iter().map(|v| (v + 0.5).min(255.0) as u8));
+        }
+        Some((Plane { w, h, a }, x0, y0))
+    }
+}
+
 /// Máscara de recorte (`ImageMask`): 255 onde pinta.
 pub fn stencil(f: &File, s: &Stream, tw: f32, th: f32) -> Option<Plane> {
     let invert = decode_array(f, &s.dict).first().is_some_and(|d| d[0] > d[1]);
@@ -250,7 +302,7 @@ pub fn color(f: &File, s: &Stream, spaces: Option<&Dict>, tw: f32, th: f32) -> O
     let comps = space.as_ref().map_or(1, |s| s.comps());
     let sm = samples(f, s, bits, comps)?;
     bits = sm.bits;
-    if space.as_ref().is_none_or(|s| s.comps() != sm.comps) {
+    if !space.as_ref().is_some_and(|s| s.comps() == sm.comps) {
         // Sem espaço (JPX) ou que não bate com os dados: o dos componentes.
         space = sm.space.clone().or_else(|| {
             Some(Rc::new(match sm.comps {
@@ -380,7 +432,7 @@ fn apply(img: Image, a: &Plane) -> Image {
         for x in 0..w {
             let p = row[x * iw / w];
             let k = a.at(x, y, w, h) as u32;
-            let m = |s: u32| ((p >> s & 255) * k + 127) / 255 << s;
+            let m = |s: u32| ((((p >> s) & 255) * k + 127) / 255) << s;
             px.push(m(24) | m(16) | m(8) | m(0));
         }
     }

@@ -514,6 +514,13 @@ pub struct BoxRect {
     pub fixed: bool,
 }
 
+/// Caixa rolável: área visível e até onde ela rola, em px.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollExtent {
+    pub client: [f32; 2],
+    pub max: [f32; 2],
+}
+
 pub(crate) struct State {
     /// Contexto do WebAssembly da página (a loja some com a página).
     pub wasm: Option<crate::wasm::CtxGuard>,
@@ -585,6 +592,15 @@ pub(crate) struct State {
     pub viewport: (f32, f32),
     pub scroll: (f32, f32),
     pub scroll_request: Option<(f32, f32)>,
+    /// Caixas roláveis do último layout (`overflow: auto/scroll` com
+    /// conteúdo que não cabe).
+    pub scroll_boxes: std::collections::HashMap<NodeId, ScrollExtent>,
+    /// Rolagem das caixas, `[x, y]` em px.
+    pub box_scrolls: std::collections::HashMap<NodeId, [f32; 2]>,
+    /// Rolagens pedidas pela página (`scrollTop = ...`) ainda não entregues.
+    pub box_scroll_requests: Vec<(NodeId, [f32; 2])>,
+    /// Caixas que devem receber `scroll` no próximo quadro.
+    pub box_scroll_events: Vec<NodeId>,
     pub dark: bool,
     pub time_origin: Instant,
     /// Adiantamento do relógio virtual (o modo sem janela pula esperas).
@@ -791,6 +807,10 @@ impl State {
             viewport: (1280.0, 800.0),
             scroll: (0.0, 0.0),
             scroll_request: None,
+            scroll_boxes: Default::default(),
+            box_scrolls: Default::default(),
+            box_scroll_requests: Vec::new(),
+            box_scroll_events: Vec::new(),
             dark: false,
             time_origin: Instant::now(),
             skew_ms: 0.0,

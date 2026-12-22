@@ -11,7 +11,7 @@ use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -790,6 +790,11 @@ pub enum ToBrowser {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+    },
+    /// O leitor de PDF salva o arquivo que está aberto, sem buscar de novo.
+    SavePdf {
+        filename: String,
+        data: Vec<u8>,
     },
     Download {
         url: String,
@@ -1962,6 +1967,12 @@ impl ToBrowser {
                 e.bytes(rgba);
                 e.finish()
             }
+            ToBrowser::SavePdf { filename, data } => {
+                let mut e = Enc::new(101);
+                e.str(filename);
+                e.bytes(data);
+                e.finish()
+            }
             ToBrowser::Download { url, filename } => {
                 let mut e = Enc::new(27);
                 e.str(url);
@@ -2437,6 +2448,10 @@ impl ToBrowser {
                     rgba,
                 }
             }
+            101 => ToBrowser::SavePdf {
+                filename: d.str(MAX_TEXT)?,
+                data: d.bytes(MAX_BODY)?.to_vec(),
+            },
             27 => ToBrowser::Download {
                 url: d.str(MAX_URL)?,
                 filename: d.opt_str(MAX_TEXT)?,

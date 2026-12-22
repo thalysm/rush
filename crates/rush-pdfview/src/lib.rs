@@ -29,4 +29,4 @@ pub use crypt::Crypto;
 pub use doc::{Dest, Document, Info, Link, Outline, Rendered};
 pub use file::OpenError;
 pub use font::{Fonts, NoFonts};
-pub use text::{At, Run, Sep};
+pub use text::{Run, Sep};

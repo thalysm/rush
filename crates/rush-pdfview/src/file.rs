@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::crypt::{Crypt, Crypto, Failure};
 use crate::filter::{self, Params};
@@ -38,7 +39,7 @@ pub enum OpenError {
 }
 
 pub struct File {
-    data: Rc<Vec<u8>>,
+    data: Arc<Vec<u8>>,
     /// Posição do `%PDF-`: os endereços contam a partir dela.
     base: usize,
     xref: RefCell<HashMap<u32, Entry>>,
@@ -53,11 +54,11 @@ pub struct File {
 }
 
 impl File {
-    pub fn open(data: Vec<u8>, password: &[u8], crypto: Rc<dyn Crypto>) -> Result<File, OpenError> {
+    pub fn open(data: Arc<Vec<u8>>, password: &[u8], crypto: Rc<dyn Crypto>) -> Result<File, OpenError> {
         let head = &data[..data.len().min(4096)];
         let base = find(head, b"%PDF-", 0).ok_or(OpenError::NotPdf)?;
         let mut f = File {
-            data: Rc::new(data),
+            data,
             base,
             xref: Default::default(),
             trailer: Dict::default(),
@@ -213,7 +214,7 @@ impl File {
 
     /// Lê uma tabela (de qualquer tipo) e devolve o `trailer` dela.
     fn xref_at(&self, at: usize) -> Option<Dict> {
-        let data = Rc::clone(&self.data);
+        let data = Arc::clone(&self.data);
         let mut lx = Lexer::new(&data, at);
         lx.skip_space();
         if data.get(lx.at..)?.starts_with(b"xref") {
@@ -320,7 +321,7 @@ impl File {
         self.recovered.set(true);
         self.cache.borrow_mut().clear();
         self.packed.borrow_mut().clear();
-        let data = Rc::clone(&self.data);
+        let data = Arc::clone(&self.data);
         self.base = 0;
         let mut map = HashMap::new();
         let mut trailer = Dict::default();

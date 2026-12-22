@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rush_canvas::{Context2D, Paint};
@@ -34,13 +35,16 @@ struct Page {
     resources: Option<Rc<Dict>>,
 }
 
+/// Texto já extraído, por página e rotação.
+type Texts = HashMap<(usize, i32), Rc<Vec<Run>>>;
+
 pub struct Document {
     file: File,
     pages: Vec<Page>,
     fonts: Box<dyn Fonts>,
     cache: RefCell<HashMap<u32, Rc<Font>>>,
     hidden: HashSet<u32>,
-    texts: RefCell<HashMap<(usize, i32), Rc<Vec<Run>>>>,
+    texts: RefCell<Texts>,
 }
 
 pub struct Rendered {
@@ -85,12 +89,12 @@ pub struct Info {
 
 impl Document {
     pub fn open(
-        data: Vec<u8>,
+        data: Arc<Vec<u8>>,
         password: &str,
         crypto: Rc<dyn Crypto>,
         fonts: Box<dyn Fonts>,
     ) -> Result<Document, OpenError> {
-        let file = match File::open(data.clone(), password.as_bytes(), Rc::clone(&crypto)) {
+        let file = match File::open(Arc::clone(&data), password.as_bytes(), Rc::clone(&crypto)) {
             // Senhas antigas são em PDFDocEncoding (Latin-1, na prática).
             Err(OpenError::Password(true)) if password.chars().any(|c| !c.is_ascii() && (c as u32) < 256) => {
                 let latin: Vec<u8> = password.chars().map(|c| c as u32 as u8).collect();
@@ -360,8 +364,23 @@ impl Document {
         t
     }
 
-    pub fn search(&self, i: usize, query: &str) -> Vec<(lines::At, lines::At)> {
-        lines::search(&self.text(i, 0), query)
+    /// Ocorrências de `query` na página: os retângulos (x, y, largura e
+    /// altura em pontos) de cada uma, um por trecho de linha.
+    pub fn search(&self, i: usize, query: &str, extra: i32) -> Vec<Vec<[f32; 4]>> {
+        let runs = self.text(i, extra);
+        lines::search(&runs, query)
+            .into_iter()
+            .map(|((r0, u0), (r1, u1))| {
+                (r0..=r1)
+                    .filter_map(|k| {
+                        let r = runs.get(k)?;
+                        let from = if k == r0 { u0 } else { 0 };
+                        let to = if k == r1 { u1 } else { r.at.len() - 1 };
+                        r.rect(from, to)
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     pub fn links(&self, i: usize, extra: i32) -> Vec<Link> {
@@ -598,5 +617,5 @@ fn roman(mut n: usize) -> String {
 
 fn letters(n: usize) -> String {
     let c = (b'a' + ((n - 1) % 26) as u8) as char;
-    std::iter::repeat_n(c, ((n - 1) / 26 + 1).min(64)).collect()
+    std::iter::repeat(c).take(((n - 1) / 26 + 1).min(64)).collect()
 }

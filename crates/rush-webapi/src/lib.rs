@@ -661,6 +661,38 @@ impl WebRuntime {
         s.rendered_sheets_gen = s.sheets_gen;
     }
 
+    /// Caixas roláveis do mesmo layout de [`WebRuntime::set_boxes`].
+    pub fn set_scroll_boxes(&mut self, scrolls: &[rush_layout::ScrollBox]) {
+        geom::note_scroll_boxes(self.st_mut(), scrolls);
+    }
+
+    /// O usuário rolou uma caixa (`scroll` sai em [`WebRuntime::box_scroll_events`]).
+    pub fn box_scrolled(&mut self, page: &mut Page, node: NodeId, to: [f32; 2]) {
+        self.inside(page, |_| {
+            state::with(|s| geom::move_box(s, node, to));
+        });
+    }
+
+    /// Dispara `scroll` nas caixas que rolaram desde a última chamada.
+    pub fn box_scroll_events(&mut self, page: &mut Page) {
+        let nodes = std::mem::take(&mut self.st_mut().box_scroll_events);
+        if nodes.is_empty() {
+            return;
+        }
+        self.inside(page, |rt| {
+            for n in nodes {
+                let v = wrap::wrap(rt, n);
+                dom::call_hook(rt, "boxScrolled", &[v]);
+            }
+            checkpoint(rt);
+        });
+    }
+
+    /// Rolagens de caixas pedidas pela página.
+    pub fn take_box_scrolls(&mut self) -> Vec<(NodeId, [f32; 2])> {
+        std::mem::take(&mut self.st_mut().box_scroll_requests)
+    }
+
     /// As caixas do Ãºltimo [`WebRuntime::layout`] valem para o documento
     /// atual (o alvo dos cliques depende delas).
     pub fn boxes_current(&self, page: &Page) -> bool {
@@ -733,7 +765,7 @@ impl WebRuntime {
             &page.images,
             Some(&page.frames),
             [0.0, 0.0],
-            &std::collections::HashMap::new(),
+            &self.st().box_scrolls.clone(),
         );
         let mut boxes = std::collections::HashMap::new();
         let mut links = Vec::with_capacity(tree.links.len());
@@ -759,6 +791,7 @@ impl WebRuntime {
         let epoch = page.doc.epoch();
         {
             let s = self.st_mut();
+            geom::note_scroll_boxes(s, &tree.scrolls);
             s.boxes = Some((epoch, boxes));
             s.sync_layout_sheets_gen = s.sheets_gen;
             s.doc_height = tree.height;

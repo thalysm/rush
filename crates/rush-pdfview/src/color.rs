@@ -16,7 +16,6 @@ pub enum Space {
         range: [f32; 4],
     },
     Indexed {
-        base: Rc<Space>,
         /// Cores prontas.
         table: Vec<[u8; 3]>,
     },
@@ -149,7 +148,7 @@ impl Space {
                         base.rgb(&c)
                     })
                     .collect();
-                Space::Indexed { base, table }
+                Space::Indexed { table }
             }
             "Separation" | "DeviceN" => {
                 let names = f.resolve(a.get(1)?);
@@ -261,7 +260,7 @@ impl Space {
                     })
                 })
             }
-            Space::Indexed { table, .. } => {
+            Space::Indexed { table } => {
                 let i = (g(0).max(0.0) as usize).min(table.len() - 1);
                 table[i]
             }

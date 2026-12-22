@@ -102,7 +102,7 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
 
 - Mensagem: `u32` de tamanho (little-endian) + tag + campos. Teto de 64 MiB
   por mensagem; tamanho 0 ou acima do teto é erro de enquadramento.
-- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 5`); versão diferente
+- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 8`); versão diferente
   encerra o processo.
 - Tags reservadas por frente (cada mensagem nova pega a próxima livre e sobe
   `VERSION`): `ToRenderer` 26 `Cdm` (EME), 27 `PlatformReply`, 28
@@ -110,7 +110,7 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
   `StartServiceWorker` (APIs de plataforma), 64 `Privileged` e 65 `Prefs`
   (configurações); `ToBrowser` 33 `Fullscreen`, 34 `Cdm`, 35 `Platform`, 36
   `RequestPermission`, 64 `Privileged`; 80 `Devtools` nos dois sentidos; 100 `Reader`
-  (modo leitura) nos dois sentidos
+  (modo leitura) nos dois sentidos; `ToBrowser` 101 `SavePdf` (salvar o PDF aberto)
   (ferramentas de desenvolvedor). Dentro de `MediaCommand`, 14–21 são
   o MSE do caminho protegido (`ProtectedOpen` … `ProtectedAppendWindow`).
 - Ferramentas de desenvolvedor: o painel é a página interna privilegiada

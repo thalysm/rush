@@ -398,8 +398,14 @@ fn store(planes: &[PlaneF], comps: &[CompInfo], a: [usize; 4], s: &Size, (w, n):
 
 /// Árvore de marcas (tag tree).
 struct Tree {
-    levels: Vec<(usize, usize, Vec<(u32, bool)>)>,
+    levels: Vec<Level>,
 }
+
+/// Largura, altura e (valor, conhecido) de cada nó.
+type Level = (usize, usize, Vec<(u32, bool)>);
+
+/// Bloco e os trechos (bytes, passadas) dele num pacote.
+type Pending = (usize, usize, Vec<(usize, u32)>);
 
 impl Tree {
     fn new(w: usize, h: usize) -> Tree {
@@ -502,8 +508,6 @@ struct Band {
     kind: u8,
     x0: usize,
     y0: usize,
-    x1: usize,
-    y1: usize,
     step: f32,
     mb: u32,
     precincts: Vec<Precinct>,
@@ -648,8 +652,6 @@ fn resolutions(cod: &Cod, q: &Qcd, c: &CompInfo, a: [usize; 4], budget: &mut usi
                 kind: k,
                 x0: bx0,
                 y0: by0,
-                x1: bx1.max(bx0),
-                y1: by1.max(by0),
                 step,
                 mb: (q.guard + e).saturating_sub(1),
                 precincts,
@@ -745,7 +747,7 @@ fn packet(t: &Tile, res: &mut Res, k: usize, layer: usize, cod: &Cod, at: &mut u
         n: 0,
         ff: false,
     };
-    let mut todo: Vec<(usize, usize, Vec<(usize, u32)>)> = Vec::new();
+    let mut todo: Vec<Pending> = Vec::new();
     if b.bit() == 1 {
         for (bi, band) in res.bands.iter_mut().enumerate() {
             let p = &mut band.precincts[k];
@@ -1298,12 +1300,12 @@ fn lift(l: &mut [f32], n: usize, p: usize, reversible: bool) {
     const G: f32 = 0.882_911_1;
     const D: f32 = 0.443_506_85;
     const K: f32 = 1.230_174_1;
-    for k in 1..end {
+    for (k, v) in l.iter_mut().enumerate().take(end).skip(1) {
         // Escala: baixas × K, altas ÷ K (com o ganho 2 da norma).
         if (k + even) % 2 == 0 {
-            l[k] *= K;
+            *v *= K;
         } else {
-            l[k] /= K;
+            *v /= K;
         }
     }
     let mut step = |from: usize, to: usize, c: f32| {

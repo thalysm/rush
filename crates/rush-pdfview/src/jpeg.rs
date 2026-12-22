@@ -572,7 +572,7 @@ fn idct(blk: &[i16], q: &[u16; 64], out: &mut [u8], stride: usize) {
         (x * 4096.0 + 0.5) as i32
     }
     if blk[1..].iter().all(|c| *c == 0) {
-        let v = ((blk[0] as i32).wrapping_mul(q[0] as i32) + 4 >> 3) + 128;
+        let v = (((blk[0] as i32).wrapping_mul(q[0] as i32) + 4) >> 3) + 128;
         let v = v.clamp(0, 255) as u8;
         for r in 0..8 {
             out[r * stride..r * stride + 8].fill(v);

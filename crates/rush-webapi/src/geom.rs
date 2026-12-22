@@ -335,7 +335,6 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         }
     }
     let empty_images = std::collections::HashMap::new();
-    let empty_scroll = std::collections::HashMap::new();
     let mut tree = rush_layout::layout_with_cache(
         &s.doc,
         &styles,
@@ -345,7 +344,7 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         &empty_images,
         None,
         [0.0, 0.0],
-        &empty_scroll,
+        &s.box_scrolls,
         Some(&mut c.layout_cache),
     );
     let mut boxes = std::collections::HashMap::new();
@@ -365,6 +364,7 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         }
     }
     s.sync_styles = Some(c);
+    note_scroll_boxes(s, &tree.scrolls);
     let epoch = s.doc.epoch();
     s.boxes = Some((epoch, boxes));
     s.sync_layout_sheets_gen = s.sheets_gen;
@@ -501,32 +501,56 @@ dim!(offset_top, |s, id, b| {
         .unwrap_or_default();
     b.y - p.y
 });
-dim!(
-    client_width,
-    |s, id, b| if Some(id) == s.doc.document_element() {
+dim!(client_width, |s, id, b| {
+    if Some(id) == s.doc.document_element() {
         s.viewport.0
     } else {
-        b.w
+        s.scroll_boxes.get(&id).map_or(b.w, |e| e.client[0])
     }
-);
-dim!(
-    client_height,
-    |s, id, b| if Some(id) == s.doc.document_element() {
+});
+dim!(client_height, |s, id, b| {
+    if Some(id) == s.doc.document_element() {
         s.viewport.1
     } else {
-        b.h
+        s.scroll_boxes.get(&id).map_or(b.h, |e| e.client[1])
     }
-);
+});
 dim!(scroll_width, |s, id, b| if is_root_scroller(s, id) {
     s.viewport.0
 } else {
-    b.w
+    content_extent(s, id, b)[0]
 });
 dim!(scroll_height, |s, id, b| if is_root_scroller(s, id) {
     s.doc_height.max(s.viewport.1)
 } else {
-    b.h
+    content_extent(s, id, b)[1]
 });
+
+/// Tamanho do conteúdo de um elemento (`scrollWidth`/`scrollHeight`): o da
+/// caixa rolável, ou até onde vão as caixas dos descendentes (um acordeão
+/// com `height: 0` mede assim a altura que vai abrir).
+fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
+    if let Some(e) = s.scroll_boxes.get(&id) {
+        return [e.client[0] + e.max[0], e.client[1] + e.max[1]];
+    }
+    let (mut right, mut bottom) = (b.x + b.w, b.y + b.h);
+    if let Some((_, boxes)) = s.boxes.as_ref() {
+        let mut stack: Vec<NodeId> = s.doc.children(id).collect();
+        while let Some(n) = stack.pop() {
+            let Some(r) = boxes.get(&n) else { continue };
+            if r.fixed != b.fixed {
+                continue;
+            }
+            right = right.max(r.x + r.w);
+            bottom = bottom.max(r.y + r.h);
+            // O que passa da borda de uma caixa rolável não conta.
+            if !s.scroll_boxes.contains_key(&n) {
+                stack.extend(s.doc.children(n));
+            }
+        }
+    }
+    [right - b.x, bottom - b.y]
+}
 
 fn offset_parent_of(s: &State, id: NodeId) -> Option<NodeId> {
     let mut cur = s.doc.parent(id);
@@ -559,55 +583,133 @@ fn zero(_: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(Value::Number(0.0))
 }
 
+fn scroll_of(s: &State, id: NodeId) -> [f32; 2] {
+    if is_root_scroller(s, id) {
+        [s.scroll.0, s.scroll.1]
+    } else {
+        s.box_scrolls.get(&id).copied().unwrap_or_default()
+    }
+}
+
 fn scroll_top(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let v = with(|s| {
-        if is_root_scroller(s, id) {
-            s.scroll.1
-        } else {
-            0.0
-        }
-    });
-    Ok(Value::Number(v as f64))
+    Ok(Value::Number(with(|s| scroll_of(s, id)[1]) as f64))
 }
 
 fn scroll_left(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let v = with(|s| {
-        if is_root_scroller(s, id) {
-            s.scroll.0
-        } else {
-            0.0
-        }
-    });
-    Ok(Value::Number(v as f64))
+    Ok(Value::Number(with(|s| scroll_of(s, id)[0]) as f64))
 }
 
 fn set_scroll_top(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let y = num_arg(rt, args, 0)?;
+    let y = num_arg(rt, args, 0)? as f32;
     with(|s| {
-        if is_root_scroller(s, id) {
-            let x = s.scroll.0;
-            request_scroll(s, x, y as f32);
-        }
+        let [x, _] = scroll_of(s, id);
+        scroll_element(s, id, x, y);
     });
     Ok(Value::Undefined)
 }
 
 fn set_scroll_left(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let x = num_arg(rt, args, 0)?;
+    let x = num_arg(rt, args, 0)? as f32;
     with(|s| {
-        if is_root_scroller(s, id) {
-            let y = s.scroll.1;
-            request_scroll(s, x as f32, y);
-        }
+        let [_, y] = scroll_of(s, id);
+        scroll_element(s, id, x, y);
     });
     Ok(Value::Undefined)
 }
 
+/// Rola um elemento (ou a página, no elemento raiz).
+fn scroll_element(s: &mut State, id: NodeId, x: f32, y: f32) {
+    if is_root_scroller(s, id) {
+        request_scroll(s, x, y);
+        return;
+    }
+    s.geometry_used = true;
+    if rect_in_sync(s, id).is_none() {
+        return;
+    }
+    let ok = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let mut to = [ok(x), ok(y)];
+    let current = s
+        .boxes
+        .as_ref()
+        .is_some_and(|(epoch, _)| *epoch == s.doc.epoch());
+    // Com o layout em dia, o limite é conhecido. Se o documento mudou depois
+    // dele (`append` e `scrollTop = scrollHeight`, como num bate-papo), quem
+    // limita é o próximo layout.
+    if current {
+        let Some(e) = s.scroll_boxes.get(&id) else {
+            return;
+        };
+        to = [to[0].min(e.max[0]), to[1].min(e.max[1])];
+    }
+    if move_box(s, id, to) {
+        s.box_scroll_requests.retain(|(n, _)| *n != id);
+        s.box_scroll_requests.push((id, to));
+    }
+}
+
+/// Registra a rolagem de uma caixa e desloca a geometria do conteúdo dela.
+/// `false` se nada mudou.
+pub(crate) fn move_box(s: &mut State, id: NodeId, to: [f32; 2]) -> bool {
+    let from = s.box_scrolls.get(&id).copied().unwrap_or_default();
+    if (from[0] - to[0]).abs() < 0.01 && (from[1] - to[1]).abs() < 0.01 {
+        return false;
+    }
+    s.box_scrolls.insert(id, to);
+    if !s.box_scroll_events.contains(&id) {
+        s.box_scroll_events.push(id);
+    }
+    if let Some((_, boxes)) = s.boxes.as_mut() {
+        let fixed = boxes.get(&id).is_some_and(|b| b.fixed);
+        for n in s.doc.descendants(id) {
+            if n == id {
+                continue;
+            }
+            if let Some(b) = boxes.get_mut(&n).filter(|b| b.fixed == fixed) {
+                b.x += from[0] - to[0];
+                b.y += from[1] - to[1];
+            }
+        }
+    }
+    true
+}
+
+/// Caixas roláveis de um layout recém-feito.
+pub(crate) fn note_scroll_boxes(s: &mut State, scrolls: &[rush_layout::ScrollBox]) {
+    s.scroll_boxes.clear();
+    let pending = std::mem::take(&mut s.box_scrolls);
+    for b in scrolls {
+        s.scroll_boxes.insert(
+            b.node,
+            crate::state::ScrollExtent {
+                client: [b.rect.w, b.rect.h],
+                max: b.max,
+            },
+        );
+        s.box_scrolls.insert(b.node, b.scroll);
+    }
+    // O que a página pediu e ainda não foi entregue continua valendo.
+    for (n, _) in &s.box_scroll_requests {
+        if let Some(v) = pending.get(n) {
+            s.box_scrolls.entry(*n).or_insert(*v);
+        }
+    }
+}
+
 pub(crate) fn request_scroll(s: &mut State, x: f32, y: f32) {
+    // Além do fim conhecido e com o documento mudado desde o layout: pode
+    // haver mais página agora (conteúdo criado logo antes de rolar).
+    if y > s.doc_height - s.viewport.1
+        && s.boxes
+            .as_ref()
+            .is_some_and(|(epoch, _)| *epoch != s.doc.epoch())
+    {
+        flush_sync_layout_for(s, None);
+    }
     let max_y = (s.doc_height - s.viewport.1).max(0.0);
     let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
     let y = if y.is_finite() {
@@ -648,22 +750,105 @@ pub(crate) fn scroll_args(
 
 fn el_scroll_to(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    let cur = with(|s| s.scroll);
-    let (x, y) = scroll_args(rt, args, cur)?;
+    let cur = with(|s| scroll_of(s, id));
+    let (x, y) = scroll_args(rt, args, (cur[0], cur[1]))?;
+    with(|s| scroll_element(s, id, x, y));
+    Ok(Value::Undefined)
+}
+
+fn el_scroll_by(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let id = this_node(rt, this)?;
+    let (dx, dy) = scroll_args(rt, args, (0.0, 0.0))?;
     with(|s| {
-        if is_root_scroller(s, id) {
-            request_scroll(s, x, y);
-        }
+        let [x, y] = scroll_of(s, id);
+        scroll_element(s, id, x + dx, y + dy);
     });
     Ok(Value::Undefined)
 }
 
-fn scroll_into_view(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
+/// Onde o elemento deve parar na área visível (`scrollIntoView`).
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Start,
+    Center,
+    End,
+    Nearest,
+}
+
+impl Align {
+    fn read(rt: &mut Runtime, o: Value, key: &str, default: Align) -> Result<Align, Value> {
+        let v = rt.get(o, key).map_err(|e| e.value)?;
+        if v.is_undefined() {
+            return Ok(default);
+        }
+        let t = rt.to_rust_string(v).map_err(|e| e.value)?;
+        Ok(match t.as_str() {
+            "start" => Align::Start,
+            "center" => Align::Center,
+            "end" => Align::End,
+            "nearest" => Align::Nearest,
+            _ => default,
+        })
+    }
+
+    /// Quanto rolar para levar `at..at + len` à área `0..view`.
+    fn delta(self, at: f32, len: f32, view: f32) -> f32 {
+        match self {
+            Align::Start => at,
+            Align::Center => at + (len - view) / 2.0,
+            Align::End => at + len - view,
+            Align::Nearest => {
+                let (a, b) = (at, at + len - view);
+                if (a >= 0.0 && b <= 0.0) || (a <= 0.0 && b >= 0.0) {
+                    0.0
+                } else if a.abs() < b.abs() {
+                    a
+                } else {
+                    b
+                }
+            }
+        }
+    }
+}
+
+fn scroll_into_view(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = this_node(rt, this)?;
+    let a0 = arg(args, 0);
+    let (mut block, mut inline) = (Align::Start, Align::Nearest);
+    if a0.is_object() {
+        block = Align::read(rt, a0, "block", block)?;
+        inline = Align::read(rt, a0, "inline", inline)?;
+    } else if matches!(a0, Value::Bool(false)) {
+        block = Align::End;
+    }
     with(|s| {
-        if let Some(b) = rect_in(s, id) {
-            let x = s.scroll.0;
-            request_scroll(s, x, b.y);
+        s.geometry_used = true;
+        if rect_in_sync(s, id).is_none() {
+            return;
+        }
+        // De dentro para fora: cada caixa rolável, depois a página.
+        let mut cur = s.doc.parent(id);
+        while let Some(p) = cur {
+            cur = s.doc.parent(p);
+            let Some(e) = s.scroll_boxes.get(&p).copied() else {
+                continue;
+            };
+            let (Some(b), Some(o)) = (rect_in(s, id), rect_in(s, p)) else {
+                continue;
+            };
+            let [x, y] = scroll_of(s, p);
+            let dx = inline.delta(b.x - o.x, b.w, e.client[0]);
+            let dy = block.delta(b.y - o.y, b.h, e.client[1]);
+            let to = [
+                (x + dx).clamp(0.0, e.max[0]),
+                (y + dy).clamp(0.0, e.max[1]),
+            ];
+            scroll_element(s, p, to[0], to[1]);
+        }
+        if let Some(b) = rect_in(s, id).filter(|b| !b.fixed) {
+            let (x, y) = s.scroll;
+            let dy = block.delta(b.y - y, b.h, s.viewport.1);
+            request_scroll(s, x, y + dy);
         }
     });
     Ok(Value::Undefined)
@@ -763,7 +948,7 @@ pub(crate) fn install(rt: &mut Runtime, element: Value, html: Value) {
     rt.define_function(element, "scrollIntoView", scroll_into_view, 0);
     rt.define_function(element, "scrollTo", el_scroll_to, 2);
     rt.define_function(element, "scroll", el_scroll_to, 2);
-    rt.define_function(element, "scrollBy", el_scroll_to, 2);
+    rt.define_function(element, "scrollBy", el_scroll_by, 2);
     acc(rt, element, "clientWidth", client_width, None);
     acc(rt, element, "clientHeight", client_height, None);
     acc(rt, element, "clientTop", zero, None);

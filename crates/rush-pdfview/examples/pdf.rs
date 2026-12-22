@@ -50,7 +50,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let data = std::fs::read(&a[0]).expect("arquivo");
     let t = Instant::now();
-    let d = match Document::open(data, "", Rc::new(NoCrypto), Box::new(Dir)) {
+    let d = match Document::open(std::sync::Arc::new(data), "", Rc::new(NoCrypto), Box::new(Dir)) {
         Ok(d) => d,
         Err(e) => {
             println!("erro: {e:?}");
@@ -69,7 +69,7 @@ fn main() {
             if ms > worst.0 {
                 worst = (ms, i + 1);
             }
-            if r.is_none_or(|r| r.partial) {
+            if !r.is_some_and(|r| !r.partial) {
                 println!("  página {} incompleta", i + 1);
             }
         }

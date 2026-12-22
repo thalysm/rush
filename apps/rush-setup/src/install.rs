@@ -173,7 +173,7 @@ pub fn install(
     m.save(&to.dir)?;
     let app = App {
         exe,
-        pdf: false,
+        pdf: true,
     };
     let bytes: usize = all.iter().map(|(_, d)| d.len()).sum();
     register::write(reg, &register::entries(&app))?;

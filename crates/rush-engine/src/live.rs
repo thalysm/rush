@@ -1182,26 +1182,67 @@ impl Live {
         up
     }
 
-    /// Rola a caixa interna com `overflow: auto/scroll` sob `(doc_x, doc_y)`, se houver.
-    /// Retorna `true` se o evento foi consumido pela caixa (sem vazar para a página).
-    pub fn scroll_box_at(&mut self, doc_x: f32, doc_y: f32, dx: f32, dy: f32) -> bool {
-        for sc in self.tree.scrolls.iter().rev() {
-            if !sc.rect.contains(doc_x, doc_y) {
-                continue;
+    /// Rola a caixa interna com `overflow: auto/scroll` sob `(x, y)` (px da
+    /// janela, com a página rolada `scroll_y`), se houver: a mais de dentro
+    /// que ainda tenha para onde ir. Devolve a caixa e a posição nova; sem
+    /// ela, o evento é da página. `None` na caixa: consumido sem rolar
+    /// (`overscroll-behavior: contain`).
+    pub fn scroll_box_at(
+        &mut self,
+        doc: &rush_dom::Document,
+        (x, y): (f32, f32),
+        scroll_y: f32,
+        (dx, dy): (f32, f32),
+    ) -> Option<Option<(NodeId, [f32; 2])>> {
+        let under: Vec<&rush_layout::ScrollBox> = self
+            .tree
+            .scrolls
+            .iter()
+            .filter(|b| b.rect.contains(x, if b.fixed { y } else { y + scroll_y }))
+            .collect();
+        let inside = |n: NodeId, outer: NodeId| {
+            let mut cur = Some(n);
+            while let Some(c) = cur {
+                if c == outer {
+                    return true;
+                }
+                cur = doc.parent(c);
             }
-            let can_y =
-                (dy > 0.0 && sc.scroll[1] < sc.max[1] - 0.5) || (dy < 0.0 && sc.scroll[1] > 0.5);
-            let can_x =
-                (dx > 0.0 && sc.scroll[0] < sc.max[0] - 0.5) || (dx < 0.0 && sc.scroll[0] > 0.5);
-            if can_x || can_y || sc.overscroll_contain[1] {
-                let nx = (sc.scroll[0] + dx).clamp(0.0, sc.max[0]);
-                let ny = (sc.scroll[1] + dy).clamp(0.0, sc.max[1]);
-                self.box_scrolls.insert(sc.node, [nx, ny]);
-                self.stale = true;
-                return true;
+            false
+        };
+        // A caixa de cima (as presas à janela primeiro) e as de dentro dela;
+        // o layout emite as internas antes das externas.
+        let top = under
+            .iter()
+            .rev()
+            .find(|b| b.fixed)
+            .or_else(|| under.last())?
+            .node;
+        for sc in under.iter().filter(|b| inside(b.node, top)) {
+            let to = [
+                (sc.scroll[0] + dx).clamp(0.0, sc.max[0]),
+                (sc.scroll[1] + dy).clamp(0.0, sc.max[1]),
+            ];
+            if (to[0] - sc.scroll[0]).abs() > 0.01 || (to[1] - sc.scroll[1]).abs() > 0.01 {
+                let node = sc.node;
+                self.set_box_scroll(node, to);
+                return Some(Some((node, to)));
+            }
+            if sc.overscroll_contain[1] {
+                return Some(None);
             }
         }
-        false
+        None
+    }
+
+    /// Rolagem de uma caixa pedida pela página (`scrollTop = ...`); o
+    /// próximo layout a limita ao que o conteúdo permite.
+    pub fn set_box_scroll(&mut self, node: NodeId, to: [f32; 2]) {
+        self.box_scrolls.insert(node, to);
+        for b in self.tree.scrolls.iter_mut().filter(|b| b.node == node) {
+            b.scroll = [to[0].min(b.max[0]), to[1].min(b.max[1])];
+        }
+        self.stale = true;
     }
 
     /// Atualiza os deslocamentos de elementos `position: sticky` conforme `view`.
@@ -1579,6 +1620,15 @@ impl Live {
             &self.box_scrolls,
             Some(&mut self.layout_cache),
         );
+        // A rolagem guardada passa a ser a que o layout aceitou; caixa que
+        // sumiu volta do começo.
+        self.box_scrolls.clear();
+        for b in &mut tree.scrolls {
+            b.fixed = is_fixed(page, &self.base, b.node);
+            if b.scroll != [0.0, 0.0] {
+                self.box_scrolls.insert(b.node, b.scroll);
+            }
+        }
         self.sticky_offsets.clear();
         // Caixas pedidas (anchors) saem da lista de links.
         self.anchors.clear();

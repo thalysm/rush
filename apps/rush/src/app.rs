@@ -1493,6 +1493,7 @@ impl App {
                     self.redraw();
                 }
             }
+            ToBrowser::SavePdf { filename, data } => self.save_open_pdf(id, &filename, data),
             ToBrowser::Download { url, filename } => {
                 self.start_download_from_page(id, url, filename);
             }

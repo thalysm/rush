@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Aninhamento máximo de listas e dicionários.
 const MAX_NEST: u32 = 64;
@@ -40,16 +41,16 @@ pub struct Stream {
 /// Trecho de um buffer dividido (o arquivo, ou um fluxo já decifrado).
 #[derive(Clone, PartialEq, Default)]
 pub struct Bytes {
-    buf: Rc<Vec<u8>>,
+    buf: Arc<Vec<u8>>,
     from: usize,
     to: usize,
 }
 
 impl Bytes {
-    pub fn slice(buf: &Rc<Vec<u8>>, from: usize, to: usize) -> Bytes {
+    pub fn slice(buf: &Arc<Vec<u8>>, from: usize, to: usize) -> Bytes {
         let to = to.min(buf.len());
         Bytes {
-            buf: Rc::clone(buf),
+            buf: Arc::clone(buf),
             from: from.min(to),
             to,
         }
@@ -60,7 +61,7 @@ impl From<Vec<u8>> for Bytes {
     fn from(v: Vec<u8>) -> Bytes {
         let to = v.len();
         Bytes {
-            buf: Rc::new(v),
+            buf: Arc::new(v),
             from: 0,
             to,
         }

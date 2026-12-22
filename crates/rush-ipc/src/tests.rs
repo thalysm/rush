@@ -694,6 +694,10 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             height: 2,
             rgba: vec![255; 16],
         },
+        ToBrowser::SavePdf {
+            filename: "contrato.pdf".into(),
+            data: b"%PDF-1.7".to_vec(),
+        },
         ToBrowser::Download {
             url: "https://a.com/file.zip".into(),
             filename: Some("file.zip".into()),

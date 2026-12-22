@@ -52,6 +52,8 @@ Situação em 21 de dezembro de 2026.
 - Personalização: tema claro ou escuro, cor de destaque, densidade, lado da
   barra e papel de parede, com ícones próprios animados.
 - Imprimir e salvar como PDF, com pré-visualização e texto pesquisável.
+- Bloqueador de anúncios e rastreadores, modo leitura com voz (`F9`) e leitor
+  de PDF na própria aba.
 - Ferramentas de desenvolvedor (`F12`).
 - WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker e MSE.
 - Vídeo protegido: Clear Key e o PlayReady do Windows (veja a Netflix em
@@ -60,7 +62,6 @@ Situação em 21 de dezembro de 2026.
 **Em andamento**
 
 - Captura de tela (área, elemento, página inteira) e inspetor mais completo.
-- Bloqueador de anúncios, modo leitura e leitor de PDF.
 - Correções de JavaScript, layout e SVG a partir de um teste em 53 sites.
 
 **Na fila**
@@ -90,6 +91,7 @@ O detalhe de cada frente está em [docs/plano-completo.md](docs/plano-completo.m
 | Rede: HTTP/1.1, HTTP/2 (HPACK), cookies, cache, CORS, HSTS, proxy | próprio (`rush-net`) |
 | Bloqueador de anúncios e rastreadores (sintaxe Adblock Plus/uBlock) | próprio (`rush-filter`, [ADR 0014](docs/adr/0014-bloqueador.md)); as listas são baixadas quando você liga |
 | Modo leitura (`F9`; o ícone só aparece em artigos) | próprio (`rush-reader`: extração, HTML limpo, tempo de leitura; `about:reader`) |
+| Leitor de PDF: miniaturas, sumário, busca, seleção, senha, impressão | próprio (`rush-pdfview`, [ADR 0015](docs/adr/0015-leitor-de-pdf.md)); cifra pela CNG do Windows |
 | Demux de MP4 e MP4 fragmentado | próprio (`rush-media`) |
 | Processos isolados com sandbox e protocolo próprio entre eles | próprio (`rush-ipc`, `rush-sys`) |
 | Impressão: `@media print`, `@page`, paginação, escritor de PDF vetorial (texto pesquisável) | próprio (`rush-engine::print`, `rush-pdf`); impressoras pelo GDI do Windows |
@@ -247,6 +249,7 @@ crates/
   rush-mfplayer    PlayReady e vídeo protegido pelo Media Foundation
   rush-ipc         protocolo entre processos
   rush-pdf         escritor de PDF próprio (e verificador estrutural)
+  rush-pdfview     leitor de PDF: estrutura, filtros, fontes, imagens e desenho
   rush-sys         processos, sandbox, memória compartilhada e impressoras do sistema
 docs/              arquitetura, decisões (ADRs), design e roadmap
 ```
