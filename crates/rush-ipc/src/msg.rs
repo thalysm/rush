@@ -12,7 +12,7 @@ use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -320,6 +320,15 @@ pub enum ToRenderer {
         js: bool,
         reduced_motion: bool,
     },
+    /// Impressão da página: `options` são as escolhas da pré-visualização
+    /// (JSON). A primeira do documento dispara `beforeprint`.
+    Print {
+        id: u32,
+        options: String,
+        job: PrintJob,
+    },
+    /// Pré-visualização fechada: `afterprint` e o fim da paginação guardada.
+    PrintEnd,
     Commit(Commit),
     /// Tamanho do viewport e superfície nova (`None`: soltar a memória).
     Resize {
@@ -612,12 +621,48 @@ pub enum WsEventMsg {
     },
 }
 
+/// Teto das escolhas de impressão (JSON) e do intervalo de páginas.
+pub const MAX_PRINT_OPTIONS: usize = 4 << 10;
+/// Teto de pixels de uma página rasterizada para a impressora.
+pub const MAX_PRINT_PX: u64 = 14_000_000;
+
+/// O que o navegador pede da impressão de uma página.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PrintJob {
+    /// Só paginar (quantas páginas e de que tamanho).
+    Layout,
+    /// Miniatura (ou pré-visualização) de uma página com `width` px.
+    Thumb { page: u32, width: u32 },
+    /// O PDF das páginas do intervalo (`"1-3, 5"`; vazio = todas).
+    Pdf { pages: String },
+    /// Uma página rasterizada a `dpi` pontos por polegada (impressora).
+    Raster { page: u32, dpi: u32 },
+}
+
+/// Resultado de um [`PrintJob`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrintOut {
+    pub pages: u32,
+    /// Papel efetivo em mm (o `@page` pode trocar o escolhido).
+    pub page_mm: (f32, f32),
+    /// Dimensões de `data` para miniaturas e rasters (pixels BGRA).
+    pub width: u32,
+    pub height: u32,
+    /// PDF, pixels `0xAARRGGBB` em little-endian ou nada (`Layout`).
+    pub data: Vec<u8>,
+}
+
 /// Renderer → navegador.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToBrowser {
     Hello {
         version: u32,
         pid: u32,
+    },
+    /// Resposta a [`ToRenderer::Print`].
+    Printed {
+        id: u32,
+        result: std::result::Result<PrintOut, String>,
     },
     Fetch {
         id: u32,
@@ -1262,6 +1307,30 @@ impl ToRenderer {
                 e.bytes(script);
                 e.finish()
             }
+            ToRenderer::Print { id, options, job } => {
+                let mut e = Enc::new(40);
+                e.u32(*id);
+                e.str(options);
+                match job {
+                    PrintJob::Layout => e.u8(0),
+                    PrintJob::Thumb { page, width } => {
+                        e.u8(1);
+                        e.u32(*page);
+                        e.u32(*width);
+                    }
+                    PrintJob::Pdf { pages } => {
+                        e.u8(2);
+                        e.str(pages);
+                    }
+                    PrintJob::Raster { page, dpi } => {
+                        e.u8(3);
+                        e.u32(*page);
+                        e.u32(*dpi);
+                    }
+                }
+                e.finish()
+            }
+            ToRenderer::PrintEnd => Enc::new(41).finish(),
         }
     }
 
@@ -1558,6 +1627,27 @@ impl ToRenderer {
                 url: d.str(MAX_URL)?,
                 script: d.bytes(MAX_BODY)?.to_vec(),
             },
+            40 => {
+                let id = d.u32()?;
+                let options = d.str(MAX_PRINT_OPTIONS)?;
+                let job = match d.u8()? {
+                    0 => PrintJob::Layout,
+                    1 => PrintJob::Thumb {
+                        page: d.u32()?,
+                        width: d.u32()?.clamp(16, 4096),
+                    },
+                    2 => PrintJob::Pdf {
+                        pages: d.str(MAX_PRINT_OPTIONS)?,
+                    },
+                    3 => PrintJob::Raster {
+                        page: d.u32()?,
+                        dpi: d.u32()?.clamp(36, 1200),
+                    },
+                    _ => return Err(DecodeError("pedido de impressão desconhecido")),
+                };
+                ToRenderer::Print { id, options, job }
+            }
+            41 => ToRenderer::PrintEnd,
             _ => return Err(DecodeError("mensagem desconhecida")),
         };
         d.end()?;
@@ -1949,6 +2039,26 @@ impl ToBrowser {
             ToBrowser::Privileged(m) => {
                 let mut e = Enc::new(64);
                 e.str(m);
+                e.finish()
+            }
+            ToBrowser::Printed { id, result } => {
+                let mut e = Enc::new(40);
+                e.u32(*id);
+                match result {
+                    Ok(o) => {
+                        e.bool(true);
+                        e.u32(o.pages);
+                        e.f32(o.page_mm.0);
+                        e.f32(o.page_mm.1);
+                        e.u32(o.width);
+                        e.u32(o.height);
+                        e.bytes(&o.data);
+                    }
+                    Err(m) => {
+                        e.bool(false);
+                        e.str(m);
+                    }
+                }
                 e.finish()
             }
             ToBrowser::Devtools(m) => {
@@ -2367,6 +2477,31 @@ impl ToBrowser {
             33 => ToBrowser::Fullscreen(d.bool()?),
             34 => ToBrowser::Cdm(crate::eme::get_request(&mut d)?),
             64 => ToBrowser::Privileged(d.str(MAX_PRIVILEGED)?),
+            40 => {
+                let id = d.u32()?;
+                let result = if d.bool()? {
+                    let pages = d.u32()?;
+                    let page_mm = (d.f32_in(1.0, 5000.0)?, d.f32_in(1.0, 5000.0)?);
+                    let width = d.u32()?;
+                    let height = d.u32()?;
+                    let data = d.bytes(MAX_BODY)?.to_vec();
+                    // Pixels: as dimensões têm de bater com os bytes.
+                    let px = width as u64 * height as u64;
+                    if px > MAX_PRINT_PX || (px > 0 && px * 4 != data.len() as u64) {
+                        return Err(DecodeError("página impressa com tamanho inválido"));
+                    }
+                    Ok(PrintOut {
+                        pages,
+                        page_mm,
+                        width,
+                        height,
+                        data,
+                    })
+                } else {
+                    Err(d.str(MAX_TEXT)?)
+                };
+                ToBrowser::Printed { id, result }
+            }
             80 => ToBrowser::Devtools(d.str(MAX_DEVTOOLS)?),
             81 => ToBrowser::Shot(crate::shot::get_event(&mut d)?),
             35 => {

@@ -30,6 +30,7 @@ const PAGES: &[&str] = &[
     "about:history",
     "about:bookmarks",
     "about:downloads",
+    "about:print",
     DEVTOOLS,
 ];
 
@@ -39,6 +40,7 @@ const SETTINGS_HTML: &str = include_str!("pages/settings.html");
 const SETTINGS_JS: &str = include_str!("pages/settings.js");
 const WELCOME_HTML: &str = include_str!("pages/welcome.html");
 const HTTPS_ONLY_HTML: &str = include_str!("pages/https_only.html");
+const PRINT_HTML: &str = include_str!("pages/print.html");
 const DEVTOOLS_HTML: &str = include_str!("pages/devtools.html");
 #[cfg(debug_assertions)]
 const DEVTOOLS_FILES: [&str; 2] = ["devtools_css.js", "devtools.js"];
@@ -84,6 +86,7 @@ pub fn page_html(url: &str) -> Option<String> {
     let html = match base {
         SETTINGS => SETTINGS_HTML.replacen("/*SETTINGS_JS*/", SETTINGS_JS, 1),
         WELCOME => WELCOME_HTML.to_string(),
+        "about:print" => PRINT_HTML.to_string(),
         DEVTOOLS => DEVTOOLS_HTML.replacen("/*DEVTOOLS_JS*/", DEVTOOLS_JS, 1),
         HTTPS_ONLY => {
             let target = https_target(url).unwrap_or_default();
@@ -569,6 +572,9 @@ mod tests {
         assert!(dt.contains("rushSettings") && !dt.contains("/*DEVTOOLS_JS*/"));
         assert!(is_privileged("about:devtools"));
         assert!(page_html("about:home").is_none());
+        let print = page_html("about:print").unwrap();
+        assert!(print.contains("print.layout") && !print.contains("/*COMMON_CSS*/"));
+        assert!(is_privileged("about:print"));
     }
 
     #[test]
@@ -651,7 +657,10 @@ mod tests {
         let site = j
             .path("value")
             .and_then(Json::as_array)
-            .and_then(|a| a.iter().find(|s| s.path("origin").and_then(Json::as_str) == Some(o)))
+            .and_then(|a| {
+                a.iter()
+                    .find(|s| s.path("origin").and_then(Json::as_str) == Some(o))
+            })
             .cloned()
             .unwrap();
         assert_eq!(
@@ -673,10 +682,16 @@ mod tests {
             r#"{"op":"setPermission","id":2,"origin":"https://a.test","kind":"nada","state":"granted"}"#,
             r#"{"op":"setPermission","id":2,"origin":"https://a.test","kind":"camera","state":"sim"}"#,
         ] {
-            assert_eq!(run(bad).path("ok").and_then(Json::as_bool), Some(false), "{bad}");
+            assert_eq!(
+                run(bad).path("ok").and_then(Json::as_bool),
+                Some(false),
+                "{bad}"
+            );
         }
         // Revogar volta a perguntar.
-        run(&format!(r#"{{"op":"clearPermissions","id":3,"origin":"{o}"}}"#));
+        run(&format!(
+            r#"{{"op":"clearPermissions","id":3,"origin":"{o}"}}"#
+        ));
         assert!(!crate::platform::decisions().contains_key(o));
         assert_eq!(
             crate::platform::query_state(o, PermissionKind::Notifications, true),

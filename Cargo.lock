@@ -1606,6 +1606,7 @@ dependencies = [
  "rush-mfplayer",
  "rush-net",
  "rush-paint",
+ "rush-pdf",
  "rush-storage",
  "rush-style",
  "rush-svg",
@@ -1667,6 +1668,8 @@ dependencies = [
  "rush-gfx",
  "rush-html",
  "rush-layout",
+ "rush-paint",
+ "rush-pdf",
  "rush-style",
  "rush-svg",
 ]
@@ -1750,6 +1753,17 @@ name = "rush-paint"
 version = "0.1.0"
 dependencies = [
  "rush-gfx",
+]
+
+[[package]]
+name = "rush-pdf"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rush-font",
+ "rush-gfx",
+ "rush-paint",
+ "rush-text",
 ]
 
 [[package]]

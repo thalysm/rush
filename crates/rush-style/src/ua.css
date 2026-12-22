@@ -88,3 +88,8 @@ input[type=color] { width: 50px; height: 27px; padding: 1px 2px; background-colo
 q::before { content: open-quote; }
 q::after { content: close-quote; }
 fieldset { border: 2px solid #c0c0c0; padding: 0.35em 0.75em 0.625em; margin-left: 2px; margin-right: 2px; }
+/* Impressão (folha de exemplo do CSS 2.1, como Firefox e Chrome): título
+   não fica sozinho no pé da página. */
+@media print {
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+}

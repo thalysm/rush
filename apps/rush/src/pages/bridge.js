@@ -12,6 +12,7 @@
   var waiting = [];
   var pending = {};
   var seq = 0;
+  var events = {};
   // Ferramentas de desenvolvedor (só no painel encaixado).
   var dtPending = {};
   var dtSubs = [];
@@ -51,6 +52,8 @@
       waiting = [];
       each(ready, function (f) { f(api); });
       each(subs.slice(), function (f) { f(state, theme, meta); });
+    } else if (m.type === 'event' && typeof m.name === 'string') {
+      each((events[m.name] || []).slice(), function (f) { f(m.data); });
     } else if (m.type === 'reply') {
       var d = dtPending[m.id];
       if (d) {
@@ -100,6 +103,10 @@
         var i = subs.indexOf(cb);
         if (i >= 0) subs.splice(i, 1);
       };
+    },
+    // Avisos do navegador sem pedido (`print.progress` e afins).
+    on: function (name, cb) {
+      (events[name] || (events[name] = [])).push(cb);
     },
     ready: function (cb) {
       if (state) cb(api);

@@ -77,6 +77,8 @@ use crate::{ChildIo, Memory, Sandbox, SpawnOptions};
 
 /// Tela acesa, toasts e controles de mídia do sistema (WinRT).
 pub(crate) mod shell;
+mod frame;
+pub use frame::{clear_frame, set_frame};
 pub use shell::{keep_display_on, register_app_identity, toast_close, toast_show, MediaControls};
 
 /// EXCEPTION_NONCONTINUABLE.

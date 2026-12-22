@@ -22,8 +22,12 @@ use rush_gfx::{
     Affine, DisplayItem, Filter, Gradient, GradientKind, Image, Layer, Mask, MaskImage, Radii, Rect,
 };
 
-/// Teto de memória do cache (16 MiB).
-const BUDGET: usize = 16 << 20;
+/// Teto de memória do cache (64 MiB). Uma troca de slide com "Ken Burns"
+/// (tikritica.com) tem duas camadas de ~4,5 MiB cada (rasterizadas num
+/// degrau de escala acima da tela), mais os grupos por cima: com 16 MiB
+/// as entradas se expulsavam a cada quadro e tudo era rasterizado de novo
+/// (~70 ms por quadro). As entradas paradas somem em [`IDLE`].
+const BUDGET: usize = 64 << 20;
 /// Entradas sem uso por mais que isto são soltas.
 const IDLE: Duration = Duration::from_secs(3);
 
@@ -521,33 +525,33 @@ mod tests {
     }
 
     #[test]
-    fn lru_evicts_oldest_at_16mib_cap() {
+    fn lru_evicts_oldest_at_budget_cap() {
         release_cache();
-        // Cada entrada 1024x1024 ocupa 4 MiB; 4 entradas = 16 MiB exatos.
-        for slot in 1..=4 {
+        // Cada entrada 1024x1024 ocupa 4 MiB; o teto cabe `n` delas.
+        let n = (BUDGET >> 22) as u64;
+        for slot in 1..=n {
             let mut e = Entry::new(slot);
             e.reset(slot, 1024, 1024);
             put(e);
         }
-        assert_eq!(cache_bytes(), 16 << 20);
+        assert_eq!(cache_bytes(), BUDGET);
 
         // Reacessa o slot 1 para que o slot 2 passe a ser o mais antigo (LRU).
         let e1 = take(1).expect("slot 1 presente");
         put(e1);
-        assert_eq!(cache_bytes(), 16 << 20);
+        assert_eq!(cache_bytes(), BUDGET);
 
-        // Inserir o slot 5 (4 MiB) deve despejar o slot 2 e manter <= 16 MiB.
-        let mut e5 = Entry::new(5);
-        e5.reset(5, 1024, 1024);
-        put(e5);
-        assert!(cache_bytes() <= (16 << 20));
-        assert_eq!(cache_bytes(), 16 << 20);
+        // Mais uma entrada de 4 MiB deve despejar o slot 2 e manter o teto.
+        let mut e = Entry::new(n + 1);
+        e.reset(n + 1, 1024, 1024);
+        put(e);
+        assert_eq!(cache_bytes(), BUDGET);
 
         assert!(take(2).is_none(), "slot 2 (LRU) deve ter sido despejado");
         assert!(take(1).is_some(), "slot 1 re-usado deve permanecer");
-        assert!(take(3).is_some(), "slot 3 deve permanecer");
-        assert!(take(4).is_some(), "slot 4 deve permanecer");
-        assert!(take(5).is_some(), "slot 5 recem-inserido deve permanecer");
+        for slot in 3..=n + 1 {
+            assert!(take(slot).is_some(), "slot {slot} deve permanecer");
+        }
 
         release_cache();
         assert_eq!(cache_bytes(), 0);

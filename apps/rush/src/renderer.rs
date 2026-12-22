@@ -618,6 +618,16 @@ struct Renderer {
     service_worker: Option<(String, Vec<u8>)>,
     /// Linha do tempo e custos da navegação atual (`perf.rs`).
     perf: crate::perf::NavPerf,
+    /// Impressão em andamento: escolhas e páginas já paginadas.
+    print: Option<PrintSession>,
+}
+
+/// Pré-visualização aberta: `beforeprint` já disparou; a paginação fica
+/// guardada enquanto as escolhas não mudam.
+struct PrintSession {
+    nav: u64,
+    options: String,
+    doc: Option<rush_engine::print::PrintDoc>,
 }
 
 struct Profile {
@@ -632,6 +642,9 @@ struct Profile {
     compose: Duration,
     /// Área danificada somada (milhares de px CSS).
     damage_kpx: f64,
+    /// Contadores do JS no começo do segundo (tarefas, timers, quadros de
+    /// animação, layouts síncronos e o tempo deles).
+    js_stats: (u64, u64, u64, u64, f64),
 }
 
 impl Profile {
@@ -646,6 +659,7 @@ impl Profile {
             raster: Duration::ZERO,
             compose: Duration::ZERO,
             damage_kpx: 0.0,
+            js_stats: (0, 0, 0, 0, 0.0),
         }
     }
 }
@@ -744,6 +758,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         last_gesture: None,
         platform,
         service_worker: None,
+        print: None,
         perf: Default::default(),
     };
     r.main_loop(&rx);
@@ -974,13 +989,12 @@ impl Renderer {
                 }
             } else {
                 let deadline = Instant::now() + wait;
-                if wait >= Duration::from_millis(2) {
-                    let sleep_for = if wait < Duration::from_millis(20) {
-                        wait - Duration::from_millis(2)
-                    } else {
-                        wait
-                    };
-                    match rx.recv_timeout(sleep_for) {
+                // Dorme o intervalo inteiro: com o timer do sistema em 1 ms
+                // (`enable_high_res_timer`) o quadro sai no máximo ~1 ms
+                // depois. Antes os últimos 2 ms eram girados com
+                // `yield_now`, ~25% de um núcleo a 120 quadros/s.
+                if wait >= Duration::from_millis(1) {
+                    match rx.recv_timeout(wait) {
                         Ok(ev) => batch.push(ev),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -1044,10 +1058,31 @@ impl Renderer {
                 pr.frame += t1.elapsed();
                 pr.turns += 1;
                 if pr.since.elapsed() >= Duration::from_secs(1) {
+                    let js = self
+                        .page
+                        .as_ref()
+                        .and_then(|p| p.js.as_ref())
+                        .map(|j| {
+                            let s = j.stats();
+                            (
+                                s.tasks,
+                                s.timers_fired,
+                                s.frames,
+                                s.sync_layouts,
+                                s.sync_layout_ms,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let o = pr.js_stats;
                     eprintln!(
-                        "rush --renderer: 1 s: {} voltas · JS {:.0} ms · quadros {:.0} ms ({} enviados; tick {:.0} · raster {:.0} · composição {:.0}; dano {:.0} kpx)",
+                        "rush --renderer: 1 s: {} voltas · JS {:.0} ms (tarefas {} · timers {} · rAF {} · layouts síncronos {} em {:.0} ms) · quadros {:.0} ms ({} enviados; tick {:.0} · raster {:.0} · composição {:.0}; dano {:.0} kpx)",
                         pr.turns,
                         pr.js.as_secs_f64() * 1000.0,
+                        js.0.saturating_sub(o.0),
+                        js.1.saturating_sub(o.1),
+                        js.2.saturating_sub(o.2),
+                        js.3.saturating_sub(o.3),
+                        (js.4 - o.4).max(0.0),
                         pr.frame.as_secs_f64() * 1000.0,
                         self.frame_seq - pr.frames,
                         pr.tick.as_secs_f64() * 1000.0,
@@ -1056,6 +1091,7 @@ impl Renderer {
                         pr.damage_kpx,
                     );
                     *pr = Profile::new(self.frame_seq);
+                    pr.js_stats = js;
                 }
             }
             if std::mem::take(&mut self.rehover) {
@@ -1315,6 +1351,11 @@ impl Renderer {
                 });
             }
             ToRenderer::Shutdown => self.quit = true,
+            ToRenderer::Print { id, options, job } => {
+                let result = self.print_job(&options, job);
+                self.out.send(&ToBrowser::Printed { id, result });
+            }
+            ToRenderer::PrintEnd => self.end_print(),
             ToRenderer::StartServiceWorker { url, script } => {
                 self.service_worker = Some((url, script));
             }
@@ -1638,8 +1679,8 @@ impl Renderer {
         // e recebem o canal. As páginas de erro do navegador seguem a
         // preferência de JS (o script delas é nosso: "Avançado").
         let privileged = !error && crate::privileged::is_privileged(&page.url);
-        let js = ((self.cfg.js && (error || !page.url.starts_with("about:"))) || privileged)
-            .then(|| {
+        let js = ((self.cfg.js && (error || !page.url.starts_with("about:"))) || privileged).then(
+            || {
                 let local_storage = self.preloaded_storage.take().unwrap_or_default();
                 let tx = Mutex::new(self.tx.clone());
                 let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -1658,7 +1699,8 @@ impl Renderer {
                 );
                 self.platform.bind(pj.platform_inbox(), waker);
                 pj
-            });
+            },
+        );
         let js = js.map(|mut j| {
             if self.has_opener {
                 j.set_has_opener(&mut page, true);
@@ -1804,11 +1846,11 @@ impl Renderer {
                     Some(ch) if !ch.is_empty() || !mutations.is_empty() => {
                         for c in ch {
                             match c {
-                                Change::Attr { node, style } => {
-                                    let name = if style { "style" } else { "class" };
-                                    l.invalidate_attr(&p.page, node, name);
+                                Change::Attr { node, detail, .. } => {
+                                    l.invalidate_change(&p.page, node, detail.as_deref());
                                 }
                                 Change::Subtree(node) => l.invalidate_subtree(&p.page, node),
+                                Change::Children(node) => l.invalidate_children(&p.page, node),
                                 Change::Full => {}
                             }
                         }
@@ -1908,6 +1950,7 @@ impl Renderer {
         let Some(js) = p.js.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
         let live_boxes = p.live.is_some();
+        js.set_frame_interval(self.clock.interval);
         let out = js.pump(
             &mut p.page,
             view,
@@ -1920,7 +1963,21 @@ impl Renderer {
             // Documento mudou: estilos e layout incrementais/do zero, quando couber
             // (`apply_dom_changes`).
             p.dom_dirty = true;
-            p.images_dirty = true;
+            // Imagens novas só podem vir de algo além de um `style` sem
+            // `url(`: uma animação feita em JS (opacidade, transformação a
+            // cada quadro) não refaz a varredura do documento atrás delas.
+            let doc = &p.page.doc;
+            let style_only = !out.mutations.is_empty()
+                && out.mutations.iter().all(|m| match m {
+                    DomMutation::Attr { node, name } if name == "style" => !doc
+                        .element(*node)
+                        .and_then(|e| e.attr("style"))
+                        .is_some_and(|v| v.contains("url(")),
+                    _ => false,
+                });
+            if !style_only {
+                p.images_dirty = true;
+            }
             if !out.mutations.is_empty() {
                 if p.dom_mutations.len() + out.mutations.len() > 512 {
                     p.dom_mutations.clear();
@@ -2214,6 +2271,113 @@ impl Renderer {
     fn link_at(&self, x: f32, y: f32) -> Option<(String, bool)> {
         self.link_at_raw(x, y)
             .map(|((url, _), new_tab)| (url, new_tab))
+    }
+
+    /// Atende um pedido da pré-visualização de impressão.
+    fn print_job(
+        &mut self,
+        options: &str,
+        job: rush_ipc::PrintJob,
+    ) -> Result<rush_ipc::PrintOut, String> {
+        use rush_engine::print;
+        let nav = self.loaded_nav;
+        let Some(p) = self.page.as_mut() else {
+            return Err("a página ainda não carregou".into());
+        };
+        // Outra navegação desde a última: sessão nova.
+        if self.print.as_ref().is_some_and(|s| s.nav != nav) {
+            self.print = None;
+        }
+        if self.print.is_none() {
+            if let Some(js) = p.js.as_mut() {
+                js.print_event(&mut p.page, true);
+                let _ = self.tx.send(Event::Js);
+            }
+            self.print = Some(PrintSession {
+                nav,
+                options: String::new(),
+                doc: None,
+            });
+        }
+        let Some(session) = self.print.as_mut() else {
+            return Err("sem sessão de impressão".into());
+        };
+        if session.doc.is_none() || session.options != options {
+            let choice =
+                crate::json::Json::parse(options).unwrap_or_else(|_| crate::json::Json::obj());
+            let o = crate::printing::options_from(
+                &choice,
+                &p.page.title,
+                &p.page.url,
+                crate::json::now_secs(),
+            );
+            self.fonts.set_scope(Some(p.font_owner));
+            session.doc = Some(p.page.print(&self.fonts, &o, &*self.loader));
+            session.options = options.to_string();
+        }
+        let Some(doc) = session.doc.as_ref() else {
+            return Err("paginação falhou".into());
+        };
+        let pages = doc.pages.len() as u32;
+        let mut out = rush_ipc::PrintOut {
+            pages,
+            page_mm: doc.page_mm,
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+        let raster = |page: &print::PrintPage, scale: f32, out: &mut rush_ipc::PrintOut| {
+            let (w, h, px) = print::rasterize_page(page, scale, &self.fonts);
+            out.width = w;
+            out.height = h;
+            out.data = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+        };
+        match job {
+            rush_ipc::PrintJob::Layout => {}
+            rush_ipc::PrintJob::Thumb { page, width } => {
+                let pg = doc.pages.get(page as usize).ok_or("página inexistente")?;
+                raster(pg, width as f32 / pg.width.max(1.0), &mut out);
+            }
+            rush_ipc::PrintJob::Raster { page, dpi } => {
+                let pg = doc.pages.get(page as usize).ok_or("página inexistente")?;
+                let mut scale = dpi as f32 / 96.0;
+                let px = pg.width * pg.height * scale * scale;
+                if px > rush_ipc::MAX_PRINT_PX as f32 * 0.98 {
+                    scale *= (rush_ipc::MAX_PRINT_PX as f32 * 0.98 / px).sqrt();
+                }
+                raster(pg, scale, &mut out);
+            }
+            rush_ipc::PrintJob::Pdf { pages } => {
+                let which = print::parse_ranges(&pages, doc.pages.len());
+                let jpeg = p.page.jpeg_source(&*self.loader);
+                out.data = print::write_pdf(
+                    doc,
+                    &which,
+                    &self.fonts,
+                    &self.fonts,
+                    &jpeg,
+                    Some(crate::json::now_secs() as i64),
+                );
+                if out.data.len() > rush_ipc::MAX_BODY {
+                    return Err("o PDF passou do tamanho máximo".into());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Pré-visualização fechada: `afterprint`.
+    fn end_print(&mut self) {
+        if self.print.take().is_none() {
+            return;
+        }
+        if let Some(p) = self.page.as_mut() {
+            if let Some(js) = p.js.as_mut() {
+                js.print_event(&mut p.page, false);
+                // A página pode ter mudado no `afterprint`: quadro novo.
+                let _ = self.tx.send(Event::Js);
+            }
+        }
     }
 
     fn find_in_page(&mut self, query: &str, forward: bool, step: bool) {
@@ -2919,14 +3083,16 @@ impl Renderer {
         // composta por cima do conteúdo que rola. O deslocamento em-lugar
         // da superfície só é seguro quando o dano de todas essas camadas é
         // perfeito; um único retângulo perdido deixa um "fantasma" do quadro
-        // anterior. Nesses casos repintamos o cartão inteiro: o buffer do
-        // raster continua incremental, só a cópia final passa a ser cheia.
+        // anterior. Nesses casos, quando a página rolou, repintamos o cartão
+        // inteiro: o buffer do raster continua incremental, só a cópia final
+        // passa a ser cheia. Sem rolagem, só o dano é copiado (com as fixas
+        // por cima dele): antes o cartão inteiro era recomposto a cada
+        // quadro de qualquer animação (~2 ms de cópia mais as fixas).
         let has_overlays = self
             .page
             .as_ref()
             .and_then(|p| p.live.as_ref())
             .is_some_and(|l| !l.tree.sticky.is_empty() || !l.tree.fixed.is_empty());
-        self.full |= has_overlays;
         let t_lay = Instant::now();
         self.ensure_layout(now);
         if crate::vstats::on() && self.vstat_pending {
@@ -2934,6 +3100,10 @@ impl Renderer {
         }
         let t_tick = Instant::now();
         self.tick(now);
+        // O quadro conta mesmo que nada visível mude (animação parada num
+        // trecho constante, dano fora da tela): sem isso o relógio pede o
+        // mesmo quadro de novo na hora e o laço gira sem dormir.
+        self.clock.frame(now);
         if crate::vstats::on() && self.vstat_pending {
             VS_TICK_US.add(t_tick.elapsed().as_micros() as u64);
         }
@@ -2993,7 +3163,7 @@ impl Renderer {
         for f in &fixed {
             video_damage.push(Rect::new(f.x * s, f.y * s, f.w * s, f.h * s));
         }
-        let scroll_delta = (!self.full && self.shown_gen == p.generation)
+        let scroll_delta = (!self.full && !has_overlays && self.shown_gen == p.generation)
             .then_some(self.shown_scroll)
             .flatten()
             .map(|old| scroll - old)
@@ -3724,6 +3894,7 @@ mod tests {
             platform,
             service_worker: None,
             perf: Default::default(),
+            print: None,
         };
         let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
         let js = if with_js {
@@ -4095,7 +4266,10 @@ mod tests {
         let doc = &p.page.doc;
         let sec = doc
             .descendants(rush_dom::NodeId::ROOT)
-            .find(|&n| doc.element(n).is_some_and(|e| e.attr("id") == Some("permissoes")))
+            .find(|&n| {
+                doc.element(n)
+                    .is_some_and(|e| e.attr("id") == Some("permissoes"))
+            })
             .map(|n| doc.text_content(n))
             .unwrap_or_default();
         assert!(

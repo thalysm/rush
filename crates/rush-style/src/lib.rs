@@ -13,6 +13,7 @@ mod fx;
 pub mod hit;
 pub mod state;
 pub mod inspect;
+mod invalidation;
 mod pseudo;
 mod units;
 
@@ -22,6 +23,7 @@ use std::sync::{Arc, OnceLock};
 pub use apply::LenCtx;
 pub use computed::*;
 pub use ext::*;
+pub use invalidation::{Invalidation, Scope};
 pub use pseudo::{materialize_pseudos, PSEUDO_TAG};
 pub use rush_css::PseudoElement;
 pub use units::{font_units, has_missing_fonts, measure_missing_fonts, set_font_units, FontUnits};
@@ -185,6 +187,8 @@ struct IndexKey {
     sheets: Vec<(usize, usize)>,
     env: (u32, u32, bool),
     quirks: bool,
+    /// Cascata da impressão (`rush_css::print_media`).
+    print: bool,
 }
 
 impl IndexKey {
@@ -196,6 +200,7 @@ impl IndexKey {
                 .collect(),
             env: (env.width.to_bits(), env.height.to_bits(), env.dark),
             quirks: doc.quirks,
+            print: rush_css::print_media(),
         }
     }
 }
@@ -1002,6 +1007,20 @@ fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>
                     }
                 }
             }
+            // `env()` (Environment Variables 1): numa janela de desktop as
+            // áreas seguras são zero; as outras variáveis não existem e valem
+            // o fallback.
+            Value::Func(name, args) if &**name == "env" => {
+                let Some(Value::Ident(var)) = args.first() else {
+                    return Err(None);
+                };
+                if var.starts_with("safe-area-inset-") || var.starts_with("safe-area-max-inset-") {
+                    out.push(Value::Dim(0.0, "px".into()));
+                } else {
+                    let comma = args.iter().position(|a| *a == Value::Comma).ok_or(None)?;
+                    out.extend(substitute_in(&args[comma + 1..], vars, depth + 1, open)?);
+                }
+            }
             Value::Func(name, args) if has_var(args) => {
                 out.push(Value::Func(
                     name.clone(),
@@ -1016,7 +1035,7 @@ fn substitute_in(vals: &[Value], vars: &Vars, depth: u8, open: &mut Vec<Box<str>
 
 fn has_var(vals: &[Value]) -> bool {
     vals.iter().any(|v| match v {
-        Value::Func(n, a) => &**n == "var" || has_var(a),
+        Value::Func(n, a) => &**n == "var" || &**n == "env" || has_var(a),
         _ => false,
     })
 }
@@ -1568,7 +1587,17 @@ fn same_scope(a: &Vars, b: &Vars) -> bool {
     Arc::ptr_eq(a, b)
         || (a.depth == b.depth
             && match (&a.parent, &b.parent) {
-                (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                // A base (valores iniciais das `@property`) é criada a cada
+                // cascata: comparada pelo conteúdo, senão a raiz nunca tinha
+                // "as mesmas variáveis" e um recálculo parcial que passasse
+                // por ela refazia o documento inteiro.
+                (Some(x), Some(y)) => {
+                    Arc::ptr_eq(x, y)
+                        || (x.parent.is_none()
+                            && y.parent.is_none()
+                            && x.sticky == y.sticky
+                            && x.own == y.own)
+                }
                 (None, None) => true,
                 _ => false,
             }
@@ -1734,6 +1763,8 @@ pub fn restyle(
     if forced.is_empty() {
         return changed;
     }
+    let t0 = std::time::Instant::now();
+    let mut computed = 0usize;
     let n = doc.len();
     if styles.map.len() < n {
         styles.map.resize(n, u32::MAX);
@@ -1756,6 +1787,9 @@ pub fn restyle(
     let owned = match memo.index.as_ref().filter(|ix| ix.key == key) {
         Some(ix) => ix.clone(),
         None => {
+            if debug_style() {
+                eprintln!("[estilo] índice de regras refeito no recálculo parcial");
+            }
             let ix = Arc::new(OwnedIndex::build(doc, author, &env));
             memo.index = Some(ix.clone());
             ix
@@ -1812,6 +1846,7 @@ pub fn restyle(
             raw: parent.and_then(|p| memo.raw.get(&p)),
             root_font,
         };
+        computed += 1;
         let one = cascade.one(id, el, from, anc_bloom, &mut cands);
         if parent.is_none()
             && old
@@ -1819,6 +1854,9 @@ pub fn restyle(
                 .is_some_and(|o| o.font_size != one.style.font_size)
         {
             // `rem` mudou: tudo depende da raiz.
+            if debug_style() {
+                eprintln!("[estilo] fonte da raiz mudou: cascata inteira");
+            }
             return restyle_all(doc, author, ctx, styles, memo);
         }
         // Variáveis iguais às de antes: o escopo antigo fica (os filhos não
@@ -1857,7 +1895,21 @@ pub fn restyle(
         styles.compact();
         memo.base_len = styles.table.len();
     }
+    if debug_style() && t0.elapsed().as_millis() >= 20 {
+        eprintln!(
+            "[estilo] recálculo parcial: {} pedidos, {computed} calculados, {} mudaram, {:.1} ms",
+            forced.len(),
+            changed.len(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     changed
+}
+
+/// `RUSH_DEBUG_STYLE=1`: por que um recálculo parcial ficou caro.
+fn debug_style() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSH_DEBUG_STYLE").is_some())
 }
 
 /// Máscara de Bloom de `id` e dos ancestrais dele (o que um filho de `id`
@@ -2080,6 +2132,19 @@ mod tests {
             Color::rgb(255, 0, 0)
         );
         assert_eq!(st.get(by_id(&doc, "one")).unwrap().font_weight, 700);
+    }
+
+    #[test]
+    fn env_safe_area_is_zero() {
+        let (doc, st) = styles_for(
+            r#"<p id=a>t</p><p id=b>u</p>"#,
+            "#a { margin-bottom: max(12px, env(safe-area-inset-bottom)); padding-top: env(safe-area-inset-top) } #b { margin-top: env(titlebar-area-height, 7px) }",
+        );
+        let a = st.get(by_id(&doc, "a")).unwrap();
+        assert_ne!(a.margin[BOTTOM], Len::Px(0.0));
+        assert_eq!(a.padding[TOP], Len::Px(0.0));
+        let b = st.get(by_id(&doc, "b")).unwrap();
+        assert_eq!(b.margin[TOP], Len::Px(7.0));
     }
 
     #[test]

@@ -207,7 +207,10 @@ impl ProtectedOverlays {
                     }
                 }
                 // O motor apresenta no tamanho da caixa (px físicos).
-                let out = (v.dest[2].round().max(1.0) as u32, v.dest[3].round().max(1.0) as u32);
+                let out = (
+                    v.dest[2].round().max(1.0) as u32,
+                    v.dest[3].round().max(1.0) as u32,
+                );
                 let shown = self.shown.entry(k).or_insert(Shown {
                     output: (0, 0),
                     cover_key: None,
@@ -320,7 +323,10 @@ mod tests {
             intersect([0.0, 0.0, 10.0, 10.0], [5.0, 5.0, 10.0, 10.0]),
             Some([5.0, 5.0, 5.0, 5.0])
         );
-        assert_eq!(intersect([0.0, 0.0, 10.0, 10.0], [10.0, 0.0, 5.0, 5.0]), None);
+        assert_eq!(
+            intersect([0.0, 0.0, 10.0, 10.0], [10.0, 0.0, 5.0, 5.0]),
+            None
+        );
     }
 
     #[test]

@@ -1493,6 +1493,15 @@ impl<'a> Canvas<'a> {
         };
         let mut e = cache::take(slot).unwrap_or_else(|| Entry::new(slot));
         if e.key != key || e.w != rw || e.h != rh {
+            if paint_tree_debug() {
+                eprintln!(
+                    "[pintura] grupo refeito: {} itens, {rw}x{rh} em ({},{}), novo {}",
+                    run.len(),
+                    r.x0,
+                    r.y0,
+                    e.key == 0
+                );
+            }
             e.reset(key, rw, rh);
             note_layer(rw * rh * 4);
             let shift = |q: IRect| {
@@ -1810,19 +1819,67 @@ impl<'a> Canvas<'a> {
         if lw == 0 || lh == 0 || lw * lh > MAX_LAYER_PX * 2 {
             return;
         }
-        let mut buf = vec![0u32; lw * lh];
-        note_layer(buf.len() * 4);
-        {
-            let mut c = Canvas::layer(&mut buf, lw, lh);
-            c.draw_list_inner(inner, u.0, u.1, s, glyphs);
+        // Camada parada com conteúdo caro (máscara, filtro, muitos itens),
+        // repintada porque algo por cima ou por baixo dela anima (a grade
+        // com `mask-image` sob o brilho do atlastreino.com): o bitmap fica
+        // no cache enquanto o conteúdo e a posição não mudarem.
+        let cacheable = l.clip_path.is_none()
+            && lw * lh <= LIVE_MAX_PX
+            && (!l.filters.is_empty() || l.mask.is_some() || inner.len() >= 24);
+        let mut cached = None;
+        if cacheable {
+            let mut h = Fx::new(0x6e6c);
+            h.items(inner);
+            h.filters(&l.filters);
+            h.mask(l.mask.as_deref());
+            for v in [s, u.0, u.1] {
+                h.f(v);
+            }
+            h.u64(((x0 as u32 as u64) << 32) | y0 as u32 as u64);
+            h.u64(((lw as u64) << 32) | lh as u64);
+            let key = h.finish();
+            let slot = {
+                let mut f = Fx::new(0x6e73);
+                f.u64(l.owner as u64);
+                f.u64(inner.as_ptr() as usize as u64);
+                f.u64(inner.len() as u64);
+                f.finish()
+            };
+            let mut e = cache::take(slot).unwrap_or_else(|| Entry::new(slot));
+            if e.key != key || e.w != lw || e.h != lh {
+                e.reset(key, lw, lh);
+                note_layer(lw * lh * 4);
+                {
+                    let mut c = Canvas::layer(&mut e.px, lw, lh);
+                    c.draw_list_inner(inner, u.0, u.1, s, glyphs);
+                }
+                apply_filters(&mut e.px, lw, lh, &l.filters, s);
+                if let Some(mask) = &l.mask {
+                    apply_mask(&mut e.px, lw, lh, mask, u, s, glyphs);
+                }
+            }
+            cached = Some(e);
         }
-        apply_filters(&mut buf, lw, lh, &l.filters, s);
-        if let Some(mask) = &l.mask {
-            apply_mask(&mut buf, lw, lh, mask, u, s, glyphs);
-        }
-        if let Some(cp) = &l.clip_path {
-            apply_clip_path(&mut buf, lw, lh, cp, u, s);
-        }
+        let mut owned = Vec::new();
+        let buf: &[u32] = match &cached {
+            Some(e) => &e.px,
+            None => {
+                owned = vec![0u32; lw * lh];
+                note_layer(owned.len() * 4);
+                {
+                    let mut c = Canvas::layer(&mut owned, lw, lh);
+                    c.draw_list_inner(inner, u.0, u.1, s, glyphs);
+                }
+                apply_filters(&mut owned, lw, lh, &l.filters, s);
+                if let Some(mask) = &l.mask {
+                    apply_mask(&mut owned, lw, lh, mask, u, s, glyphs);
+                }
+                if let Some(cp) = &l.clip_path {
+                    apply_clip_path(&mut owned, lw, lh, cp, u, s);
+                }
+                &owned
+            }
+        };
         let w = self.w as usize;
         let out = match &round {
             Some((r, _)) => out.intersect(&irect_out(r)),
@@ -1842,13 +1899,17 @@ impl<'a> Canvas<'a> {
                     }
                 }
             }
-            return;
+        } else {
+            // Destino → camada, amostrando no centro dos pixels.
+            let a = Affine::translate(u.0 - 0.5, u.1 - 0.5)
+                .then(&Affine::scale(s, s))
+                .then(&inv);
+            self.composite_mapped(buf, lw, lh, &a, out, k256, round.as_ref(), mode);
         }
-        // Destino → camada, amostrando no centro dos pixels.
-        let a = Affine::translate(u.0 - 0.5, u.1 - 0.5)
-            .then(&Affine::scale(s, s))
-            .then(&inv);
-        self.composite_mapped(&buf, lw, lh, &a, out, k256, round.as_ref(), mode);
+        drop(owned);
+        if let Some(e) = cached {
+            cache::put(e);
+        }
     }
 
     /// Camada viva: o bitmap do conteúdo inteiro (já filtrado) fica no
@@ -1903,12 +1964,37 @@ impl<'a> Canvas<'a> {
         };
         let mut e = cache::take(slot).unwrap_or_else(|| Entry::new(slot));
         if e.key != key || e.w != lw || e.h != lh {
+            if paint_tree_debug() {
+                eprintln!(
+                    "[pintura] camada viva {} refeita: {lw}x{lh}, nova {}, cache {} KiB",
+                    l.owner,
+                    e.key == 0,
+                    cache::cache_bytes() / 1024
+                );
+            }
             e.reset(key, lw, lh);
             note_layer(lw * lh * 4);
-            {
+            if l.filters.is_empty() {
                 let mut c = Canvas::layer(&mut e.px, lw, lh);
                 let b = c.clip;
                 c.draw_items(inner, -x0 as f32, -y0 as f32, s, glyphs, b);
+            } else {
+                // Filtro animado (`blur()` que diminui numa troca de slide):
+                // o conteúdo sem filtro fica num bitmap próprio, com uma
+                // folga arredondada para cima, e só o filtro é refeito.
+                let src = self.live_content(l, inner, s, glyphs);
+                let (cx0, cy0, cw, cpx) = (src.x0, src.y0, src.w, &src.e.px);
+                for (y, row) in e.px.chunks_exact_mut(lw).enumerate() {
+                    let sy = y as i32 + y0 - cy0;
+                    let sx = x0 - cx0;
+                    if sy < 0 || sx < 0 || (sy as usize + 1) * cw > cpx.len() {
+                        continue;
+                    }
+                    let from = sy as usize * cw + sx as usize;
+                    let n = lw.min(cw.saturating_sub(sx as usize));
+                    row[..n].copy_from_slice(&cpx[from..from + n]);
+                }
+                cache::put(src.e);
             }
             apply_filters(&mut e.px, lw, lh, &l.filters, s);
             if let Some(mask) = &l.mask {
@@ -1961,6 +2047,45 @@ impl<'a> Canvas<'a> {
         }
         cache::put(e);
         true
+    }
+
+    /// Conteúdo (sem filtros) de uma camada viva filtrada, rasterizado na
+    /// escala `s` sobre `bounds` com uma folga de 16 px CSS por degrau
+    /// acima da margem do filtro: o bitmap só muda quando os itens mudam
+    /// ou a margem passa de degrau.
+    fn live_content(
+        &mut self,
+        l: &Layer,
+        inner: &[DisplayItem],
+        s: f32,
+        glyphs: &dyn GlyphSource,
+    ) -> LiveContent {
+        let pad = (l.filter_margin() / 16.0).ceil() * 16.0;
+        let r = l.bounds.outset(pad);
+        let (x0, y0) = ((r.x * s).floor() as i32, (r.y * s).floor() as i32);
+        let w = ((r.right() * s).ceil() as i32 - x0).max(0) as usize;
+        let h = ((r.bottom() * s).ceil() as i32 - y0).max(0) as usize;
+        let mut k = Fx::new(0x636e);
+        k.items(inner);
+        k.f(s);
+        k.u64(((x0 as u32 as u64) << 32) | y0 as u32 as u64);
+        k.u64(((w as u64) << 32) | h as u64);
+        let key = k.finish();
+        let slot = {
+            let mut f = Fx::new(0x6373);
+            f.u64(l.owner as u64);
+            f.f(s);
+            f.finish()
+        };
+        let mut e = cache::take(slot).unwrap_or_else(|| Entry::new(slot));
+        if e.key != key || e.w != w || e.h != h {
+            e.reset(key, w, h);
+            note_layer(w * h * 4);
+            let mut c = Canvas::layer(&mut e.px, w, h);
+            let b = c.clip;
+            c.draw_items(inner, -x0 as f32, -y0 as f32, s, glyphs, b);
+        }
+        LiveContent { e, x0, y0, w }
     }
 
     /// Compõe o bitmap `buf` (`lw`×`lh`, pré-multiplicado) em `out`; `a`
@@ -2750,6 +2875,85 @@ impl GlyphSource for TextSnapshot {
     }
 }
 
+/// Conteúdo sem filtro de uma camada viva (ver `Canvas::live_content`).
+struct LiveContent {
+    e: Entry,
+    x0: i32,
+    y0: i32,
+    w: usize,
+}
+
+/// `RUSH_PAINT_TREE=1`: conta no stderr os bitmaps do cache refeitos.
+fn paint_tree_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSH_PAINT_TREE").is_some())
+}
+
+/// Depuração (`RUSH_PAINT_TREE=1`): as camadas e itens da lista que tocam
+/// `area` (px CSS do documento), um por linha, com recuo por nível.
+pub fn describe_tree(items: &[DisplayItem], area: Rect) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    let mut skip_at: Option<usize> = None;
+    for it in items {
+        match it {
+            DisplayItem::PushLayer(l) => {
+                if skip_at.is_none() && l.outer_bounds().intersect(&area).is_empty() {
+                    skip_at = Some(depth);
+                }
+                if skip_at.is_none() {
+                    out.push_str(&format!(
+                        "{}camada dono={} viva={} opac={:.2} transf={} filtros={} máscara={} recorte={} b=({:.0},{:.0},{:.0},{:.0})\n",
+                        "  ".repeat(depth),
+                        l.owner,
+                        l.live,
+                        l.opacity,
+                        l.transform.is_some(),
+                        l.filters.len(),
+                        l.mask.is_some(),
+                        l.clip.is_some() || l.round_clip.is_some(),
+                        l.bounds.x,
+                        l.bounds.y,
+                        l.bounds.w,
+                        l.bounds.h
+                    ));
+                }
+                depth += 1;
+            }
+            DisplayItem::PopLayer => {
+                depth = depth.saturating_sub(1);
+                if skip_at == Some(depth) {
+                    skip_at = None;
+                }
+            }
+            _ if skip_at.is_some() => {}
+            DisplayItem::Clip(_) => {}
+            other => {
+                let b = other.bounds();
+                if !b.intersect(&area).is_empty() {
+                    let kind = match other {
+                        DisplayItem::Gradient { .. } => "gradiente",
+                        DisplayItem::Image { .. } => "imagem",
+                        DisplayItem::Text { .. } => "texto",
+                        DisplayItem::BoxShadow { .. } => "sombra",
+                        DisplayItem::Rect { .. } | DisplayItem::RoundRect { .. } => "retângulo",
+                        _ => "borda",
+                    };
+                    out.push_str(&format!(
+                        "{}{kind} ({:.0},{:.0},{:.0},{:.0})\n",
+                        "  ".repeat(depth),
+                        b.x,
+                        b.y,
+                        b.w,
+                        b.h
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2850,6 +3054,64 @@ mod tests {
         assert_ne!(last, draw(40, 30, &list(1.0)));
         release_cache();
         assert_eq!(cache_bytes(), 0);
+    }
+
+    /// Camada viva com `blur()` animado (troca de slide): o conteúdo sem
+    /// filtro fica no cache e só o filtro é refeito; cada quadro sai igual
+    /// a pintar a mesma camada com o cache vazio.
+    #[test]
+    fn live_layer_with_animated_blur_matches_cold_paint() {
+        let list = |blur: f32| {
+            let mut l = Layer::new(Rect::new(10.0, 8.0, 30.0, 20.0));
+            l.filters = vec![Filter::Blur(blur)];
+            l.transform = Some(Affine::translate(3.0, 2.0));
+            l.live = true;
+            l.owner = 7;
+            vec![
+                DisplayItem::PushLayer(Box::new(l)),
+                DisplayItem::Rect {
+                    rect: Rect::new(10.0, 8.0, 30.0, 20.0),
+                    color: Color::rgba(200, 40, 40, 255),
+                },
+                DisplayItem::Rect {
+                    rect: Rect::new(18.0, 12.0, 8.0, 6.0),
+                    color: Color::rgba(20, 40, 220, 200),
+                },
+                DisplayItem::PopLayer,
+            ]
+        };
+        release_cache();
+        let _ = draw(64, 48, &list(6.0));
+        for blur in [5.0, 3.5, 2.0, 0.5] {
+            let warm = draw(64, 48, &list(blur));
+            release_cache();
+            let cold = draw(64, 48, &list(blur));
+            assert_eq!(warm, cold, "blur {blur}: cache = do zero");
+        }
+        release_cache();
+    }
+
+    /// Camada parada com filtro (ou máscara) repintada porque algo em volta
+    /// anima: o bitmap vem do cache e o resultado é o mesmo.
+    #[test]
+    fn still_filtered_layer_reuses_bitmap() {
+        let mut l = Layer::new(Rect::new(4.0, 4.0, 40.0, 30.0));
+        l.filters = vec![Filter::Blur(2.0)];
+        l.opacity = 0.5;
+        let items = vec![
+            DisplayItem::PushLayer(Box::new(l)),
+            rect_item(6.0, 20.0, Color::rgba(0, 120, 0, 255)),
+            rect_item(20.0, 10.0, Color::rgba(0, 0, 160, 255)),
+            DisplayItem::PopLayer,
+        ];
+        release_cache();
+        let cold = draw(48, 40, &items);
+        let bytes = cache_bytes();
+        assert!(bytes > 0, "a camada filtrada foi guardada");
+        let warm = draw(48, 40, &items);
+        assert_eq!(cold, warm);
+        assert_eq!(cache_bytes(), bytes, "sem bitmaps novos");
+        release_cache();
     }
 
     #[test]

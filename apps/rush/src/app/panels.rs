@@ -752,6 +752,8 @@ impl App {
             || self.x.drag.as_ref().is_some_and(|d| d.active)
             || self.ctx_menu.is_some()
             || self.shot.is_some()
+            || self.top.open
+            || self.ui_anim.top_amount() > 0.0
     }
 
     /// Próximo momento em que algo da frente muda sozinho (notificação some,

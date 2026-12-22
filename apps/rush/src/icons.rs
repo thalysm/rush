@@ -131,13 +131,17 @@ pub enum Icon {
     ChevronDown,
     ChevronLeft,
     ChevronRight,
+    /// Minimizar a janela.
+    Minimize,
+    /// Maximizar; `active` = maximizada (mostra "restaurar").
+    Maximize,
     /// Anel de carregamento (gira sempre que desenhado).
     Spinner,
 }
 
 impl Icon {
     /// Todos os ícones (para a folha de conferência e testes).
-    pub const ALL: [Icon; 46] = [
+    pub const ALL: [Icon; 48] = [
         Icon::Back,
         Icon::Forward,
         Icon::Reload,
@@ -183,6 +187,8 @@ impl Icon {
         Icon::ChevronDown,
         Icon::ChevronLeft,
         Icon::ChevronRight,
+        Icon::Minimize,
+        Icon::Maximize,
         Icon::Spinner,
     ];
 
@@ -699,7 +705,7 @@ impl IconAnimator {
 
 /// Espessura do traço (px lógicos) para um glifo de `size` px.
 pub fn stroke_px(size: f32) -> f32 {
-    (1.6 + (size - 16.0) * 0.05).clamp(1.5, 1.8)
+    (1.5 + (size - 16.0) * 0.05).clamp(1.4, 1.7)
 }
 
 /// Rotação de `deg` graus em torno de `(cx, cy)` (grade do ícone).
@@ -728,6 +734,9 @@ struct Pen<'a, 'b> {
     /// Traço em unidades da grade.
     wu: f32,
     color: Color,
+    /// Segundo tom: o preenchimento suave dos corpos fechados. Parado é a
+    /// própria tinta bem clara; com o mouse em cima puxa para o destaque.
+    tone: Color,
 }
 
 impl Pen<'_, '_> {
@@ -743,6 +752,12 @@ impl Pen<'_, '_> {
         self.c.stroke_path(path, &self.m, self.w * k, c);
     }
 
+    /// Corpo fechado em dois tons: miolo suave e contorno.
+    fn body(&mut self, path: &Path) {
+        self.fill(path, self.tone);
+        self.stroke(path);
+    }
+
     fn fill(&mut self, path: &Path, c: Color) {
         self.c.fill_path(path, &self.m, c);
     }
@@ -753,6 +768,25 @@ impl Pen<'_, '_> {
         self.m = saved.then(&local);
         f(self);
         self.m = saved;
+    }
+
+    /// Volta de 3/4 com a seta no alto: horária (recarregar, seta à
+    /// direita) ou espelhada (histórico). `k` é a fração desenhada.
+    fn stroke_arrow_loop(&mut self, mirror: bool, k: f32, c: Color) {
+        let flip = if mirror {
+            tr(24.0, 0.0).then(&Affine::scale(-1.0, 1.0))
+        } else {
+            Affine::IDENTITY
+        };
+        self.with(flip, |pen| {
+            // Termina na dobra da seta, um pouco para dentro do círculo.
+            let mut p = Path::new();
+            p.arc(12.0, 12.0, 8.2, 270.0 * (1.0 - k), 270.0);
+            p.cubic_to(14.5, 3.8, 16.6, 4.8, 18.2, 6.5)
+                .line_to(20.0, 8.4);
+            pen.stroke_c(&p, c);
+            pen.stroke_c(&poly(&[(20.0, 3.8), (20.0, 8.4), (15.4, 8.4)], false), c);
+        });
     }
 
     fn dot(&mut self, x: f32, y: f32, r: f32, c: Color) {
@@ -850,19 +884,6 @@ fn trim(pts: &[(f32, f32)], t: f32) -> Vec<(f32, f32)> {
     out
 }
 
-/// Ponta de seta em `e`, apontando na direção `dir` (vetor unitário).
-fn arrow_head(e: (f32, f32), dir: (f32, f32), len: f32, spread_deg: f32) -> Path {
-    let back = (-dir.0, -dir.1);
-    let r = |deg: f32| {
-        let (s, c) = deg.to_radians().sin_cos();
-        (
-            e.0 + len * (back.0 * c - back.1 * s),
-            e.1 + len * (back.0 * s + back.1 * c),
-        )
-    };
-    poly(&[r(spread_deg), e, r(-spread_deg)], false)
-}
-
 fn polar(cx: f32, cy: f32, r: f32, deg: f32) -> (f32, f32) {
     let (s, c) = deg.to_radians().sin_cos();
     (cx + r * c, cy + r * s)
@@ -881,7 +902,11 @@ pub fn draw_hover_bg(p: &mut Painter, r: Rect, radius: f32, st: &IconState) {
     let tint = crate::theme::current().tint;
     // No claro o preto pesa mais que o branco no escuro: um pouco menos.
     let k = if tint.r < 128 { k * 0.7 } else { k };
-    p.rrect(rr, radius * sc, Color::rgba(tint.r, tint.g, tint.b, k.round() as u8));
+    p.rrect(
+        rr,
+        radius * sc,
+        Color::rgba(tint.r, tint.g, tint.b, k.round() as u8),
+    );
 }
 
 /// Botão completo: pílula de hover em `button` e o glifo (`glyph` px)
@@ -952,6 +977,10 @@ pub fn draw_on(
         w,
         wu: w / unit,
         color,
+        tone: {
+            let accent = crate::theme::current().accent.with_alpha(color.a);
+            lerp_color(color, accent, 0.8 * st.hover).fade(0.14 + 0.16 * st.hover)
+        },
     };
     paint_icon(&mut pen, icon, st, clock(now));
 }
@@ -971,8 +1000,8 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
                 Affine::IDENTITY
             };
             pen.with(flip.then(&tr(dx, 0.0)), |pen| {
-                pen.stroke(&line((19.0, 12.0), (5.2, 12.0)));
-                pen.stroke(&poly(&[(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)], false));
+                pen.stroke(&line((19.6, 12.0), (5.0, 12.0)));
+                pen.stroke(&round_poly_open(&[(11.2, 5.4), (4.6, 12.0), (11.2, 18.6)], 0.9));
             });
         }
         Icon::Reload => paint_reload(pen, st, t, accent),
@@ -983,25 +1012,29 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             }
         }
         Icon::Home => {
-            let lift = -1.1 * st.hover;
-            pen.with(tr(0.0, lift), |pen| {
-                pen.stroke(&poly(&[(3.4, 11.4), (12.0, 3.9), (20.6, 11.4)], false));
-            });
-            let mut body = Path::new();
-            body.move_to(5.8, 9.6)
-                .line_to(5.8, 18.0)
-                .quad_to(5.8, 20.0, 7.8, 20.0)
-                .line_to(16.2, 20.0)
-                .quad_to(18.2, 20.0, 18.2, 18.0)
-                .line_to(18.2, 9.6);
-            pen.stroke(&body);
+            // Casa numa peça só, de cantos macios; a porta sobe no hover.
+            let mut house = Path::new();
+            house
+                .move_to(3.8, 11.6)
+                .quad_to(3.8, 10.4, 4.7, 9.6)
+                .line_to(10.6, 4.4)
+                .quad_to(12.0, 3.2, 13.4, 4.4)
+                .line_to(19.3, 9.6)
+                .quad_to(20.2, 10.4, 20.2, 11.6)
+                .line_to(20.2, 17.6)
+                .quad_to(20.2, 20.4, 17.4, 20.4)
+                .line_to(6.6, 20.4)
+                .quad_to(3.8, 20.4, 3.8, 17.6)
+                .close();
+            pen.body(&house);
+            let y = 15.4 - 1.4 * st.hover;
             let mut door = Path::new();
-            door.move_to(10.0, 20.0)
-                .line_to(10.0, 15.6)
-                .quad_to(10.0, 14.3, 11.3, 14.3)
-                .line_to(12.7, 14.3)
-                .quad_to(14.0, 14.3, 14.0, 15.6)
-                .line_to(14.0, 20.0);
+            door.move_to(9.6, 20.4)
+                .line_to(9.6, y)
+                .quad_to(9.6, y - 1.8, 11.4, y - 1.8)
+                .line_to(12.6, y - 1.8)
+                .quad_to(14.4, y - 1.8, 14.4, y)
+                .line_to(14.4, 20.4);
             pen.stroke(&door);
         }
         Icon::Star => paint_star(pen, st, accent),
@@ -1016,14 +1049,14 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
                 pen.stroke(&sh);
             });
             let mut body = Path::new();
-            body.round_rect(Rect::new(5.0, 10.6, 14.0, 9.8), 2.6);
-            pen.stroke(&body);
-            pen.stroke(&line((12.0, 14.6), (12.0, 16.4)));
+            body.round_rect(Rect::new(4.6, 10.4, 14.8, 10.2), 3.4);
+            pen.body(&body);
+            pen.stroke(&line((12.0, 14.5), (12.0, 16.6)));
         }
         Icon::Warning => {
             let wob = hover_age.map_or(0.0, |a| ease::wobble(a, 0.2, 7.0)) * 7.0;
             pen.with(rot(wob, 12.0, 19.0), |pen| {
-                pen.stroke(&round_poly(&[(12.0, 3.8), (21.0, 19.4), (3.0, 19.4)], 2.0));
+                pen.body(&round_poly(&[(12.0, 3.2), (21.6, 19.8), (2.4, 19.8)], 2.8));
                 pen.stroke(&line((12.0, 9.6), (12.0, 13.4)));
                 pen.dot(12.0, 16.3, pen.wu * 0.62, col);
             });
@@ -1040,10 +1073,7 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
                     .line_to(4.6, 5.5)
                     .cubic_to(7.1, 5.3, 9.6, 4.6, 12.0, 3.2)
                     .close();
-                if st.active > 0.01 {
-                    pen.fill(&sh, col.fade(0.14 * st.active));
-                }
-                pen.stroke(&sh);
+                pen.body(&sh);
                 if st.active > 0.01 {
                     let pts = trim(&[(8.7, 12.2), (11.0, 14.5), (15.4, 10.1)], st.active);
                     pen.stroke(&poly(&pts, false));
@@ -1054,26 +1084,18 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
         Icon::Settings => {
             let ang = 60.0 * st.hover + st.spin * 360.0;
             pen.with(rot(ang, 12.0, 12.0), |pen| {
-                let mut g = Path::new();
-                let (ri, ro) = (7.0, 9.6);
-                for k in 0..6 {
-                    let c = k as f32 * 60.0 - 90.0;
-                    let a = polar(12.0, 12.0, ri, c - 19.0);
-                    if k == 0 {
-                        g.move_to(a.0, a.1);
-                    } else {
-                        g.line_to(a.0, a.1);
-                    }
-                    let b = polar(12.0, 12.0, ro, c - 10.0);
-                    let d = polar(12.0, 12.0, ro, c + 10.0);
-                    let e = polar(12.0, 12.0, ri, c + 19.0);
-                    g.line_to(b.0, b.1).line_to(d.0, d.1).line_to(e.0, e.1);
-                    g.arc(12.0, 12.0, ri, c + 19.0, c + 41.0);
-                }
-                g.close();
-                pen.stroke(&g);
+                // Oito dentes arredondados numa curva só, sem quinas.
+                let pts: Vec<(f32, f32)> = (0..128)
+                    .map(|i| {
+                        let deg = i as f32 * (360.0 / 128.0) - 90.0;
+                        let wave = ((deg + 90.0) * 8.0).to_radians().cos();
+                        let tooth = (wave * 3.2 - 0.5).tanh();
+                        polar(12.0, 12.0, 8.3 + 1.35 * tooth, deg)
+                    })
+                    .collect();
+                pen.body(&poly(&pts, true));
                 let mut hub = Path::new();
-                hub.circle(12.0, 12.0, 3.1);
+                hub.circle(12.0, 12.0, 3.0);
                 pen.stroke(&hub);
             });
         }
@@ -1087,7 +1109,7 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
         Icon::Close => paint_x(pen, 5.5, 90.0 * st.hover),
         Icon::Sidebar => {
             let mut frame = Path::new();
-            frame.round_rect(Rect::new(3.0, 5.0, 18.0, 14.0), 3.2);
+            frame.round_rect(Rect::new(3.0, 4.4, 18.0, 15.2), 3.8);
             pen.stroke(&frame);
             let nudge = if st.on { -1.0 } else { 1.0 } * st.hover;
             let x = 6.6 + 3.0 * st.active + nudge;
@@ -1096,18 +1118,18 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             if panel_w > 0.2 {
                 let mut panel = Path::new();
                 panel.round_rect(
-                    Rect::new(3.0 + inset, 5.0 + inset, panel_w, 14.0 - 2.0 * inset),
-                    1.6,
+                    Rect::new(3.0 + inset, 4.4 + inset, panel_w, 15.2 - 2.0 * inset),
+                    2.2,
                 );
                 pen.fill(&panel, accent.fade(0.32 + 0.3 * st.hover + 0.2 * st.active));
             }
-            pen.stroke(&line((x, 5.0), (x, 19.0)));
+            pen.stroke(&line((x, 4.4), (x, 19.6)));
         }
         Icon::Menu => {
             for i in 0..3 {
                 let hop = hover_age.map_or(0.0, |a| ease::hump((a - i as f32 * 0.07) / 0.26));
                 let x = 5.5 + i as f32 * 6.5;
-                pen.dot(x, 12.0 - 2.4 * hop, pen.wu * 0.78, col);
+                pen.dot(x, 12.0 - 2.4 * hop, pen.wu * 0.86, col);
             }
         }
         Icon::Search | Icon::ZoomIn | Icon::ZoomOut => {
@@ -1124,9 +1146,9 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             };
             pen.with(rot(tilt, cx, cy).then(&scale_at(k, cx, cy)), |pen| {
                 let mut lens = Path::new();
-                lens.circle(cx, cy, 6.6);
-                pen.stroke(&lens);
-                pen.stroke(&line((15.5, 15.5), (20.2, 20.2)));
+                lens.circle(cx, cy, 7.0);
+                pen.body(&lens);
+                pen.stroke(&line((15.7, 15.7), (20.4, 20.4)));
                 if icon != Icon::Search {
                     pen.stroke(&line((7.8, cy), (13.4, cy)));
                     if icon == Icon::ZoomIn {
@@ -1150,23 +1172,19 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
                     .line_to(6.0, 19.0)
                     .quad_to(3.5, 19.0, 3.5, 16.5)
                     .close();
-                if st.hover + st.active > 0.01 {
-                    pen.fill(&f, col.fade(0.12 * (st.hover + st.active).min(1.0)));
-                }
-                pen.stroke(&f);
+                pen.body(&f);
                 pen.stroke(&line((3.5, 10.6), (20.5, 10.6)));
             });
         }
         Icon::History => {
-            let a0 = 200.0;
-            pen.stroke(&arc(12.0, 12.0, 8.3, a0, a0 + 305.0));
-            let e = polar(12.0, 12.0, 8.3, a0);
-            let (s, c) = a0.to_radians().sin_cos();
             // Seta no sentido anti-horário (voltar no tempo).
-            pen.stroke(&arrow_head(e, (s, -c), 3.4, 45.0));
+            let mut face = Path::new();
+            face.circle(12.0, 12.0, 8.2);
+            pen.fill(&face, pen.tone);
+            pen.stroke_arrow_loop(true, 1.0, col);
             let ang = -60.0 * st.hover;
             pen.with(rot(ang, 12.0, 12.0), |pen| {
-                pen.stroke(&poly(&[(12.0, 7.6), (12.0, 12.0), (15.0, 13.9)], false));
+                pen.stroke(&poly(&[(12.0, 7.8), (12.0, 12.2), (15.0, 13.9)], false));
             });
         }
         Icon::Extensions => {
@@ -1191,7 +1209,7 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
                         .line_to(4.0, 15.8);
                     x.arc(5.5, 13.8, 2.5, 126.87, -126.87);
                     x.close();
-                    pen.stroke(&x);
+                    pen.body(&x);
                 },
             );
         }
@@ -1230,12 +1248,12 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             if st.active > 0.01 {
                 pen.fill(&tl, col.fade(st.active));
             }
-            pen.stroke(&tl);
+            pen.body(&tl);
             let mut c = Path::new();
             c.circle(17.0 + d, 7.0 - d, 3.4);
-            pen.stroke(&c);
-            pen.stroke(&sq(3.6 - d, 13.6 + d));
-            pen.stroke(&sq(13.6 + d, 13.6 + d));
+            pen.body(&c);
+            pen.body(&sq(3.6 - d, 13.6 + d));
+            pen.body(&sq(13.6 + d, 13.6 + d));
         }
         Icon::FindInPage => {
             let mut page = Path::new();
@@ -1268,7 +1286,7 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             if st.active > 0.01 {
                 pen.fill(&cap, accent.fade(st.active));
             }
-            pen.stroke(&cap);
+            pen.body(&cap);
             let lift = -0.6 * st.hover;
             pen.with(tr(0.0, lift), |pen| {
                 pen.stroke(&arc(12.0, 11.0, 6.6, 0.0, 180.0));
@@ -1282,7 +1300,7 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             if st.active > 0.01 {
                 pen.fill(&body, accent.fade(0.5 * st.active));
             }
-            pen.stroke(&body);
+            pen.body(&body);
             pen.with(tr(0.8 * st.hover, 0.0), |pen| {
                 let mut lens = Path::new();
                 lens.move_to(15.6, 10.3)
@@ -1303,10 +1321,10 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             }
             let mut lens = Path::new();
             lens.circle(12.0, 12.0, 3.1 + 0.6 * st.hover);
+            pen.body(&lens);
             if st.active > 0.01 {
                 pen.fill(&lens, accent.fade(0.5 * st.active));
             }
-            pen.stroke(&lens);
         }
         Icon::Location => {
             let hop = hover_age.map_or(0.0, |a| ease::hump(a / 0.32));
@@ -1316,7 +1334,7 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
                     .cubic_to(9.2, 18.2, 5.5, 14.6, 5.5, 10.2);
                 pin.arc(12.0, 10.2, 6.5, 180.0, 360.0);
                 pin.cubic_to(18.5, 14.6, 14.8, 18.2, 12.0, 21.0).close();
-                pen.stroke(&pin);
+                pen.body(&pin);
                 let mut dot = Path::new();
                 dot.circle(12.0, 10.2, 2.4);
                 pen.stroke(&dot);
@@ -1337,7 +1355,7 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
                 b.line_to(17.4, 13.2)
                     .quad_to(17.4, 16.0, 19.2, 17.4)
                     .close();
-                pen.stroke(&b);
+                pen.body(&b);
                 pen.stroke(&line((12.0, 3.4), (12.0, 5.2)));
                 pen.with(rot(-swing * 0.8, 12.0, 17.4), |pen| {
                     pen.stroke(&arc(12.0, 18.4, 2.3, 30.0, 150.0));
@@ -1384,8 +1402,8 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             });
             pen.with(tr(-2.2 * pop, -2.2 * pop), |pen| {
                 let mut front = Path::new();
-                front.round_rect(Rect::new(8.5, 8.5, 12.0, 12.0), 2.5);
-                pen.stroke(&front);
+                front.round_rect(Rect::new(8.5, 8.5, 12.0, 12.0), 3.2);
+                pen.body(&front);
                 if st.active > 0.01 {
                     let pts = trim(&[(11.5, 14.6), (13.7, 16.8), (17.5, 12.7)], st.active);
                     pen.stroke(&poly(&pts, false));
@@ -1427,13 +1445,13 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             for n in [a, b, c2] {
                 let mut circ = Path::new();
                 circ.circle(n.0, n.1, r);
-                pen.stroke(&circ);
+                pen.body(&circ);
             }
         }
         Icon::NewWindow => {
             let mut win = Path::new();
-            win.round_rect(Rect::new(3.5, 8.0, 13.0, 12.5), 2.6);
-            pen.stroke(&win);
+            win.round_rect(Rect::new(3.5, 8.0, 13.0, 12.5), 3.0);
+            pen.body(&win);
             pen.stroke(&line((3.5, 11.6), (16.5, 11.6)));
             pen.with(rot(90.0 * st.hover, 18.6, 5.4), |pen| {
                 pen.stroke(&line((18.6, 2.8), (18.6, 8.0)));
@@ -1489,8 +1507,8 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             let out = burst.map_or(0.0, |a| 1.0 - ease::out_cubic(a / 0.6)) * -4.0;
             pen.with(tr(0.0, out + 0.8 * st.hover), |pen| {
                 let mut paper = Path::new();
-                paper.round_rect(Rect::new(7.0, 13.4, 10.0, 7.1), 1.2);
-                pen.stroke(&paper);
+                paper.round_rect(Rect::new(7.0, 13.4, 10.0, 7.1), 1.4);
+                pen.body(&paper);
             });
         }
         Icon::Check => {
@@ -1503,7 +1521,7 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             let rx = 3.8 * (std::f32::consts::PI * spin).cos();
             let mut g = Path::new();
             g.circle(12.0, 12.0, 8.6);
-            pen.stroke(&g);
+            pen.body(&g);
             pen.stroke(&ellipse(12.0, 12.0, rx.abs().max(0.01), 8.6));
             pen.stroke(&line((3.4, 12.0), (20.6, 12.0)));
         }
@@ -1517,6 +1535,35 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
             pen.with(rot(deg, 12.0, 12.0).then(&tr(0.0, -st.hover)), |pen| {
                 pen.stroke(&poly(&[(6.5, 14.8), (12.0, 9.3), (17.5, 14.8)], false));
             });
+        }
+        Icon::Minimize => {
+            let d = 1.4 * st.hover;
+            pen.stroke(&line((6.0, 12.0 + d), (18.0, 12.0 + d)));
+        }
+        Icon::Maximize => {
+            // Um quadro que encolhe e deixa ver o de trás ("restaurar").
+            let a = st.active;
+            let grow = 0.6 * st.hover * (1.0 - a);
+            let mut front = Path::new();
+            front.round_rect(
+                Rect::new(
+                    5.5 - grow,
+                    5.5 + 3.0 * a - grow,
+                    13.0 - 3.0 * a + 2.0 * grow,
+                    13.0 - 3.0 * a + 2.0 * grow,
+                ),
+                2.8,
+            );
+            pen.body(&front);
+            if a > 0.01 {
+                let d = 0.6 * st.hover;
+                let mut back = Path::new();
+                back.move_to(9.2 + d, 5.5 - d)
+                    .line_to(15.7 + d, 5.5 - d)
+                    .quad_to(18.5 + d, 5.5 - d, 18.5 + d, 8.3 - d)
+                    .line_to(18.5 + d, 14.8 - d);
+                pen.stroke_c(&back, col.fade(a));
+            }
         }
         Icon::Spinner => paint_spinner(pen, t, col),
     }
@@ -1571,13 +1618,7 @@ fn paint_reload(pen: &mut Pen, st: &IconState, t: f32, accent: Color) {
     pen.with(rot(ang, 12.0, 12.0), |pen| {
         if b < 0.98 {
             let k = 1.0 - b;
-            // Abertura no alto à direita; a seta fecha o arco no sentido horário.
-            let (a0, a1) = (-5.0, -5.0 + 290.0 * k.max(0.05));
-            let c = col.fade(k);
-            pen.stroke_c(&arc(12.0, 12.0, 7.4, a0, a1), c);
-            let e = polar(12.0, 12.0, 7.4, a1);
-            let (s, cs) = a1.to_radians().sin_cos();
-            pen.stroke_c(&arrow_head(e, (-s, cs), 4.0, 42.0), c);
+            pen.stroke_arrow_loop(false, k, col.fade(k));
         }
     });
     if b > 0.02 {
@@ -1616,10 +1657,13 @@ fn paint_star(pen: &mut Pen, st: &IconState, accent: Color) {
         gold
     };
     let line_col = lerp_color(col, edge, (st.active + 0.35 * st.hover).min(1.0));
-    let shape = round_poly(&star_points(cx, cy, 8.8, 4.0), 1.1);
+    let shape = round_poly(&star_points(cx, cy, 9.5, 4.7), 1.7);
     pen.with(rot(spin, cx, cy).then(&scale_at(k, cx, cy)), |pen| {
         if st.active > 0.01 {
             pen.fill(&shape, gold.fade(st.active));
+        }
+        if st.active < 0.99 {
+            pen.fill(&shape, line_col.fade((0.14 + 0.12 * st.hover) * (1.0 - st.active)));
         }
         pen.stroke_c(&shape, line_col);
     });
@@ -1700,7 +1744,7 @@ fn paint_speaker(pen: &mut Pen, st: &IconState, t: f32) {
         .line_to(3.4, 10.4)
         .quad_to(3.4, 9.2, 4.6, 9.2)
         .close();
-    pen.stroke(&body);
+    pen.body(&body);
     let mute = st.active;
     if mute < 0.99 {
         let animate = st.playing && !st.reduced_motion;

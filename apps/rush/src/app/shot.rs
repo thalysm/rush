@@ -150,7 +150,11 @@ impl App {
             self.close_shot();
             return;
         }
-        if self.tabs.is_empty() || !self.page_valid || self.crashed().is_some() {
+        if self.tabs.is_empty()
+            || !self.page_valid
+            || self.crashed().is_some()
+            || self.print.is_some()
+        {
             return;
         }
         let Some(c) = self.tabs.active().content.as_ref() else {
@@ -179,6 +183,7 @@ impl App {
             }
         }
         h.send(&ToRenderer::Shot(ShotCmd::Freeze));
+        self.top.open = false;
         self.shot = Some(Box::new(Shot {
             host: h.id,
             hover: None,

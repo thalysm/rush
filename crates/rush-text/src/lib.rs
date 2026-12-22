@@ -74,6 +74,17 @@ struct Face {
     weight: u16,
     /// Fonte do sistema aberta só com parte dos contornos.
     lazy: Option<Lazy>,
+    /// De onde vieram os bytes (para incorporar a fonte num PDF).
+    origin: Origin,
+}
+
+/// Origem dos bytes de uma face lida.
+#[derive(Clone)]
+enum Origin {
+    File(PathBuf),
+    Bytes(Rc<[u8]>),
+    /// Instância de uma fonte variável: bytes da fonte e coordenadas.
+    Instance(Rc<[u8]>, Vec<(Tag, f32)>),
 }
 
 /// Fonte do sistema aberta como subconjunto ([`rush_font::subset`]): o
@@ -201,9 +212,9 @@ enum Slot {
 }
 
 enum Data {
-    /// Bytes sfnt da web. Fontes estáticas os soltam depois de lidas;
-    /// variáveis os guardam para gerar instâncias.
-    Bytes(Vec<u8>),
+    /// Bytes sfnt da web. Fontes estáticas os passam para a face depois de
+    /// lidas; variáveis os guardam para gerar instâncias.
+    Bytes(Rc<[u8]>),
     /// Arquivo do sistema (candidatos, o primeiro que ler vale).
     Files(Vec<PathBuf>),
     Gone,
@@ -618,11 +629,13 @@ impl Registry {
         let mut lazy = None;
         let hint = self.hint.take();
         self.sources[si].cmap = None;
+        let mut origin = None;
         let (font, weight, axes, kern, layout, colr) = match &self.sources[si].data {
             Data::Bytes(b) => {
                 let font = parse_font(b);
                 let axes = rush_font::variation_axes(b);
                 let w = os2_weight(b).unwrap_or(self.sources[si].desc.weight.0);
+                origin = Some(Origin::Bytes(b.clone()));
                 (font, w, axes, kerning(b), ot_layout(b), color_font(b))
             }
             Data::Files(paths) => {
@@ -653,6 +666,7 @@ impl Registry {
                         }
                     }
                     if let Some(f) = opened.or_else(|| parse_font(&bytes)) {
+                        origin = Some(Origin::File(p.clone()));
                         let w = os2_weight(&bytes).unwrap_or(400);
                         found =
                             Some((f, w, kerning(&bytes), ot_layout(&bytes), color_font(&bytes)));
@@ -666,7 +680,7 @@ impl Registry {
             }
             Data::Gone => (None, 0, Vec::new(), None, Rc::default(), None),
         };
-        let Some(font) = font else {
+        let (Some(font), Some(origin)) = (font, origin) else {
             self.sources[si].base = Slot::Failed;
             return None;
         };
@@ -691,6 +705,7 @@ impl Registry {
             colr,
             upem,
             lazy,
+            origin,
         });
         self.sources[si].base = Slot::Loaded(id);
         Some(id)
@@ -778,6 +793,7 @@ impl Registry {
         let inst = rush_font::instance(bytes, &coords)
             .ok()
             .and_then(|b| parse_font(&b));
+        let origin = Origin::Instance(bytes.clone(), coords.clone());
         let (kern, layout, colr, base_weight) = match self.faces[base as usize].as_ref() {
             Some(f) => (f.kern.clone(), f.layout.clone(), f.colr.clone(), f.weight),
             None => (None, Rc::default(), None, 400),
@@ -793,6 +809,7 @@ impl Registry {
                     colr,
                     upem,
                     lazy: None,
+                    origin,
                 })
             }
             None => base,
@@ -1388,7 +1405,7 @@ impl Fonts {
         }
         let si = r.push_source(Source {
             desc: desc.clone(),
-            data: Data::Bytes(sfnt),
+            data: Data::Bytes(sfnt.into()),
             base: Slot::Unloaded,
             var: None,
             owners: vec![owner],
@@ -1600,6 +1617,86 @@ impl GlyphSource for Fonts {
         for (pen, dy, b) in &out {
             f(*pen, *dy, b);
         }
+    }
+}
+
+impl rush_gfx::GlyphRuns for Fonts {
+    fn glyph_run(&self, text: &str, font: &FontSpec) -> Vec<rush_gfx::RunGlyph> {
+        let mut out = Vec::with_capacity(text.len());
+        let mut r = self.reg.borrow_mut();
+        let chain = r.chain(font, self.scope.get());
+        let ls = font.letter_spacing;
+        let mut pen = 0.0;
+        let mut ci = 0u32;
+        let is_color = |r: &Registry, face: u32, gid: u16| {
+            r.faces
+                .get(face as usize)
+                .and_then(Option::as_ref)
+                .and_then(|f| f.colr.as_ref())
+                .is_some_and(|c| c.layers(gid).is_some())
+        };
+        for (seg, space) in segments(text) {
+            let n = seg.chars().count() as u32;
+            if space {
+                let c = seg.chars().next().unwrap_or(' ');
+                if let Some(g) = r.resolve(chain, c, font.size) {
+                    out.push(rush_gfx::RunGlyph {
+                        face: g.face,
+                        gid: g.gid,
+                        x: pen,
+                        y: 0.0,
+                        size: g.px,
+                        synth: g.synth,
+                        color: false,
+                        chars: (ci, ci + 1),
+                    });
+                    pen += g.advance + ls;
+                }
+                ci += n;
+                continue;
+            }
+            let s = r.word(chain, font, seg);
+            // Fim de cada cluster: o próximo cluster maior da palavra.
+            let mut starts: Vec<u32> = s.glyphs.iter().map(|g| g.chars_before as u32).collect();
+            starts.sort_unstable();
+            starts.dedup();
+            for g in s.glyphs.iter() {
+                let a = g.chars_before as u32;
+                let b = starts.iter().copied().find(|&c| c > a).unwrap_or(n);
+                out.push(rush_gfx::RunGlyph {
+                    face: g.face,
+                    gid: g.gid,
+                    x: pen + g.x + ls * g.chars_before as f32,
+                    y: g.y,
+                    size: g.px,
+                    synth: g.synth,
+                    color: is_color(&r, g.face, g.gid),
+                    chars: (ci + a, ci + b.min(n)),
+                });
+            }
+            pen += s.width + ls * s.chars as f32;
+            ci += n;
+        }
+        out
+    }
+
+    fn face_program(&self, face: u32) -> Option<rush_gfx::FaceProgram> {
+        let origin = {
+            let r = self.reg.borrow();
+            r.faces.get(face as usize)?.as_ref()?.origin.clone()
+        };
+        let sfnt = match origin {
+            Origin::File(p) => {
+                let bytes = std::fs::read(&p).ok()?;
+                match rush_font::sniff(&bytes) {
+                    rush_font::Format::Collection => rush_font::decode(&bytes).ok()?,
+                    _ => bytes,
+                }
+            }
+            Origin::Bytes(b) => b.to_vec(),
+            Origin::Instance(b, coords) => rush_font::instance(&b, &coords).ok()?,
+        };
+        Some(rush_gfx::FaceProgram { sfnt })
     }
 }
 
