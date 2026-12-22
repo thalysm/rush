@@ -33,6 +33,16 @@ pub fn define_accessor(
     rt.define_accessor(o, k, g, s, ENUMERABLE | CONFIGURABLE);
 }
 
+/// Função nativa `name` que sempre devolve `v`: o `get` de um atributo fixo
+/// (`window.document`). A leitura pelo nome global não chega a chamá-la.
+pub fn constant_function(rt: &mut Runtime, name: &str, v: Value) -> Value {
+    Value::Object(rt.make_native(name, constant, 0, false, v))
+}
+
+pub(crate) fn constant(rt: &mut Runtime, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(rt.callee_data())
+}
+
 /// Como [`define_accessor`], com um dado associado às duas funções (lido
 /// por `Runtime::callee_data`): um acessor genérico serve a várias
 /// propriedades (atributos refletidos, propriedades CSS).

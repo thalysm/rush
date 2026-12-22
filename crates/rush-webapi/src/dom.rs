@@ -646,6 +646,11 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
         ("img", "src" | "srcset") => with(|s| queue_img_load(s, id)),
         ("audio" | "video", "src") => with(|s| media_load(s, id)),
         ("script", "src") => crate::scripts::on_connected(rt, id),
+        ("details", "open") => {
+            let open = with(|s| s.doc.element(id).is_some_and(|e| e.attr("open").is_some()));
+            let el = wrap(rt, id);
+            call_hook(rt, "detailsToggle", &[el, Value::Bool(open)]);
+        }
         _ => {}
     }
 }
@@ -2951,378 +2956,8 @@ fn style_parent_rule(_: &mut Runtime, _: Value, _: &[Value]) -> R {
 
 // -------------------------------------------- atributos refletidos
 
-#[derive(Clone, Copy)]
-enum Kind {
-    /// Texto (ausente = padrão).
-    Str(&'static str),
-    /// URL resolvida contra o documento.
-    Url,
-    /// Booleano (presença).
-    Bool,
-    /// Inteiro (ausente/inválido = padrão).
-    Long(i32),
-}
-
-/// (interface, propriedade, atributo, tipo).
-const REFLECT: &[(&str, &str, &str, Kind)] = &[
-    ("HTMLElement", "title", "title", Kind::Str("")),
-    ("HTMLElement", "lang", "lang", Kind::Str("")),
-    ("HTMLElement", "dir", "dir", Kind::Str("")),
-    ("HTMLElement", "hidden", "hidden", Kind::Bool),
-    ("HTMLElement", "accessKey", "accesskey", Kind::Str("")),
-    ("HTMLElement", "nonce", "nonce", Kind::Str("")),
-    ("HTMLElement", "autofocus", "autofocus", Kind::Bool),
-    ("HTMLElement", "inert", "inert", Kind::Bool),
-    ("HTMLElement", "inputMode", "inputmode", Kind::Str("")),
-    ("HTMLElement", "enterKeyHint", "enterkeyhint", Kind::Str("")),
-    ("HTMLElement", "popover", "popover", Kind::Str("")),
-    ("HTMLElement", "translate", "translate", Kind::Str("")),
-    ("HTMLElement", "draggable", "draggable", Kind::Bool),
-    (
-        "HTMLElement",
-        "contentEditable",
-        "contenteditable",
-        Kind::Str("inherit"),
-    ),
-    ("Element", "slot", "slot", Kind::Str("")),
-    ("Element", "role", "role", Kind::Str("")),
-    ("HTMLAnchorElement", "href", "href", Kind::Url),
-    ("HTMLAnchorElement", "target", "target", Kind::Str("")),
-    ("HTMLAnchorElement", "download", "download", Kind::Str("")),
-    ("HTMLAnchorElement", "rel", "rel", Kind::Str("")),
-    ("HTMLAnchorElement", "hreflang", "hreflang", Kind::Str("")),
-    ("HTMLAnchorElement", "type", "type", Kind::Str("")),
-    (
-        "HTMLAnchorElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    ("HTMLAreaElement", "href", "href", Kind::Url),
-    ("HTMLAreaElement", "alt", "alt", Kind::Str("")),
-    ("HTMLAreaElement", "target", "target", Kind::Str("")),
-    ("HTMLImageElement", "src", "src", Kind::Url),
-    ("HTMLImageElement", "alt", "alt", Kind::Str("")),
-    ("HTMLImageElement", "srcset", "srcset", Kind::Str("")),
-    ("HTMLImageElement", "sizes", "sizes", Kind::Str("")),
-    (
-        "HTMLImageElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLImageElement", "useMap", "usemap", Kind::Str("")),
-    ("HTMLImageElement", "isMap", "ismap", Kind::Bool),
-    // Atributos obsoletos que o HTML ainda define (§ obsolete features).
-    ("HTMLImageElement", "name", "name", Kind::Str("")),
-    ("HTMLImageElement", "lowsrc", "lowsrc", Kind::Url),
-    ("HTMLImageElement", "align", "align", Kind::Str("")),
-    ("HTMLImageElement", "hspace", "hspace", Kind::Long(0)),
-    ("HTMLImageElement", "vspace", "vspace", Kind::Long(0)),
-    ("HTMLImageElement", "longDesc", "longdesc", Kind::Url),
-    ("HTMLImageElement", "border", "border", Kind::Str("")),
-    ("HTMLImageElement", "loading", "loading", Kind::Str("auto")),
-    (
-        "HTMLImageElement",
-        "decoding",
-        "decoding",
-        Kind::Str("auto"),
-    ),
-    (
-        "HTMLImageElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    (
-        "HTMLImageElement",
-        "fetchPriority",
-        "fetchpriority",
-        Kind::Str("auto"),
-    ),
-    ("HTMLInputElement", "accept", "accept", Kind::Str("")),
-    ("HTMLInputElement", "alt", "alt", Kind::Str("")),
-    (
-        "HTMLInputElement",
-        "autocomplete",
-        "autocomplete",
-        Kind::Str(""),
-    ),
-    ("HTMLInputElement", "defaultChecked", "checked", Kind::Bool),
-    ("HTMLInputElement", "defaultValue", "value", Kind::Str("")),
-    ("HTMLInputElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLInputElement", "max", "max", Kind::Str("")),
-    ("HTMLInputElement", "maxLength", "maxlength", Kind::Long(-1)),
-    ("HTMLInputElement", "min", "min", Kind::Str("")),
-    ("HTMLInputElement", "minLength", "minlength", Kind::Long(-1)),
-    ("HTMLInputElement", "multiple", "multiple", Kind::Bool),
-    ("HTMLInputElement", "name", "name", Kind::Str("")),
-    ("HTMLInputElement", "pattern", "pattern", Kind::Str("")),
-    (
-        "HTMLInputElement",
-        "placeholder",
-        "placeholder",
-        Kind::Str(""),
-    ),
-    ("HTMLInputElement", "readOnly", "readonly", Kind::Bool),
-    ("HTMLInputElement", "required", "required", Kind::Bool),
-    ("HTMLInputElement", "size", "size", Kind::Long(20)),
-    ("HTMLInputElement", "src", "src", Kind::Url),
-    ("HTMLInputElement", "step", "step", Kind::Str("")),
-    ("HTMLInputElement", "formAction", "formaction", Kind::Url),
-    ("HTMLButtonElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLButtonElement", "name", "name", Kind::Str("")),
-    ("HTMLButtonElement", "value", "value", Kind::Str("")),
-    ("HTMLButtonElement", "formAction", "formaction", Kind::Url),
-    ("HTMLTextAreaElement", "name", "name", Kind::Str("")),
-    (
-        "HTMLTextAreaElement",
-        "placeholder",
-        "placeholder",
-        Kind::Str(""),
-    ),
-    ("HTMLTextAreaElement", "rows", "rows", Kind::Long(2)),
-    ("HTMLTextAreaElement", "cols", "cols", Kind::Long(20)),
-    ("HTMLTextAreaElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLTextAreaElement", "readOnly", "readonly", Kind::Bool),
-    ("HTMLTextAreaElement", "required", "required", Kind::Bool),
-    (
-        "HTMLTextAreaElement",
-        "maxLength",
-        "maxlength",
-        Kind::Long(-1),
-    ),
-    (
-        "HTMLTextAreaElement",
-        "autocomplete",
-        "autocomplete",
-        Kind::Str(""),
-    ),
-    ("HTMLTextAreaElement", "wrap", "wrap", Kind::Str("")),
-    ("HTMLSelectElement", "name", "name", Kind::Str("")),
-    ("HTMLSlotElement", "name", "name", Kind::Str("")),
-    ("HTMLSelectElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLSelectElement", "multiple", "multiple", Kind::Bool),
-    ("HTMLSelectElement", "required", "required", Kind::Bool),
-    ("HTMLSelectElement", "size", "size", Kind::Long(0)),
-    ("HTMLOptionElement", "disabled", "disabled", Kind::Bool),
-    (
-        "HTMLOptionElement",
-        "defaultSelected",
-        "selected",
-        Kind::Bool,
-    ),
-    ("HTMLOptGroupElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLOptGroupElement", "label", "label", Kind::Str("")),
-    ("HTMLFormElement", "action", "action", Kind::Url),
-    ("HTMLFormElement", "method", "method", Kind::Str("get")),
-    (
-        "HTMLFormElement",
-        "enctype",
-        "enctype",
-        Kind::Str("application/x-www-form-urlencoded"),
-    ),
-    ("HTMLFormElement", "target", "target", Kind::Str("")),
-    ("HTMLFormElement", "name", "name", Kind::Str("")),
-    ("HTMLFormElement", "noValidate", "novalidate", Kind::Bool),
-    (
-        "HTMLFormElement",
-        "autocomplete",
-        "autocomplete",
-        Kind::Str("on"),
-    ),
-    ("HTMLLabelElement", "htmlFor", "for", Kind::Str("")),
-    ("HTMLOutputElement", "htmlFor", "for", Kind::Str("")),
-    ("HTMLLinkElement", "href", "href", Kind::Url),
-    ("HTMLLinkElement", "rel", "rel", Kind::Str("")),
-    ("HTMLLinkElement", "media", "media", Kind::Str("")),
-    ("HTMLLinkElement", "type", "type", Kind::Str("")),
-    ("HTMLLinkElement", "as", "as", Kind::Str("")),
-    (
-        "HTMLLinkElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLLinkElement", "integrity", "integrity", Kind::Str("")),
-    ("HTMLLinkElement", "hreflang", "hreflang", Kind::Str("")),
-    ("HTMLLinkElement", "disabled", "disabled", Kind::Bool),
-    (
-        "HTMLLinkElement",
-        "fetchPriority",
-        "fetchpriority",
-        Kind::Str("auto"),
-    ),
-    (
-        "HTMLLinkElement",
-        "imageSrcset",
-        "imagesrcset",
-        Kind::Str(""),
-    ),
-    ("HTMLLinkElement", "imageSizes", "imagesizes", Kind::Str("")),
-    ("HTMLScriptElement", "src", "src", Kind::Url),
-    ("HTMLScriptElement", "type", "type", Kind::Str("")),
-    ("HTMLScriptElement", "defer", "defer", Kind::Bool),
-    ("HTMLScriptElement", "noModule", "nomodule", Kind::Bool),
-    (
-        "HTMLScriptElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLScriptElement", "integrity", "integrity", Kind::Str("")),
-    ("HTMLScriptElement", "charset", "charset", Kind::Str("")),
-    (
-        "HTMLScriptElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    (
-        "HTMLScriptElement",
-        "fetchPriority",
-        "fetchpriority",
-        Kind::Str("auto"),
-    ),
-    ("HTMLStyleElement", "media", "media", Kind::Str("")),
-    ("HTMLStyleElement", "type", "type", Kind::Str("")),
-    ("HTMLMetaElement", "name", "name", Kind::Str("")),
-    ("HTMLMetaElement", "content", "content", Kind::Str("")),
-    ("HTMLMetaElement", "httpEquiv", "http-equiv", Kind::Str("")),
-    ("HTMLMetaElement", "charset", "charset", Kind::Str("")),
-    ("HTMLIFrameElement", "src", "src", Kind::Url),
-    ("HTMLIFrameElement", "name", "name", Kind::Str("")),
-    ("HTMLIFrameElement", "width", "width", Kind::Str("")),
-    ("HTMLIFrameElement", "height", "height", Kind::Str("")),
-    ("HTMLIFrameElement", "allow", "allow", Kind::Str("")),
-    (
-        "HTMLIFrameElement",
-        "allowFullscreen",
-        "allowfullscreen",
-        Kind::Bool,
-    ),
-    ("HTMLIFrameElement", "loading", "loading", Kind::Str("auto")),
-    ("HTMLIFrameElement", "srcdoc", "srcdoc", Kind::Str("")),
-    (
-        "HTMLIFrameElement",
-        "referrerPolicy",
-        "referrerpolicy",
-        Kind::Str(""),
-    ),
-    ("HTMLMediaElement", "src", "src", Kind::Url),
-    ("HTMLMediaElement", "autoplay", "autoplay", Kind::Bool),
-    ("HTMLMediaElement", "controls", "controls", Kind::Bool),
-    ("HTMLMediaElement", "loop", "loop", Kind::Bool),
-    ("HTMLMediaElement", "defaultMuted", "muted", Kind::Bool),
-    ("HTMLMediaElement", "preload", "preload", Kind::Str("auto")),
-    (
-        "HTMLMediaElement",
-        "crossOrigin",
-        "crossorigin",
-        Kind::Str(""),
-    ),
-    ("HTMLVideoElement", "poster", "poster", Kind::Url),
-    ("HTMLVideoElement", "playsInline", "playsinline", Kind::Bool),
-    ("HTMLVideoElement", "width", "width", Kind::Long(0)),
-    ("HTMLVideoElement", "height", "height", Kind::Long(0)),
-    ("HTMLSourceElement", "src", "src", Kind::Url),
-    ("HTMLSourceElement", "srcset", "srcset", Kind::Str("")),
-    ("HTMLSourceElement", "sizes", "sizes", Kind::Str("")),
-    ("HTMLSourceElement", "media", "media", Kind::Str("")),
-    ("HTMLSourceElement", "type", "type", Kind::Str("")),
-    ("HTMLTableCellElement", "colSpan", "colspan", Kind::Long(1)),
-    ("HTMLTableCellElement", "rowSpan", "rowspan", Kind::Long(1)),
-    ("HTMLTableCellElement", "headers", "headers", Kind::Str("")),
-    ("HTMLTableCellElement", "scope", "scope", Kind::Str("")),
-    ("HTMLOListElement", "start", "start", Kind::Long(1)),
-    ("HTMLOListElement", "reversed", "reversed", Kind::Bool),
-    ("HTMLOListElement", "type", "type", Kind::Str("")),
-    ("HTMLLIElement", "value", "value", Kind::Long(0)),
-    ("HTMLDetailsElement", "open", "open", Kind::Bool),
-    ("HTMLDialogElement", "open", "open", Kind::Bool),
-    ("HTMLCanvasElement", "width", "width", Kind::Long(300)),
-    ("HTMLCanvasElement", "height", "height", Kind::Long(150)),
-    ("HTMLBaseElement", "href", "href", Kind::Url),
-    ("HTMLBaseElement", "target", "target", Kind::Str("")),
-    ("HTMLTimeElement", "dateTime", "datetime", Kind::Str("")),
-    ("HTMLDataElement", "value", "value", Kind::Str("")),
-    ("HTMLQuoteElement", "cite", "cite", Kind::Url),
-    ("HTMLModElement", "cite", "cite", Kind::Url),
-    ("HTMLEmbedElement", "src", "src", Kind::Url),
-    ("HTMLEmbedElement", "type", "type", Kind::Str("")),
-    ("HTMLObjectElement", "data", "data", Kind::Url),
-    ("HTMLObjectElement", "type", "type", Kind::Str("")),
-    ("HTMLTrackElement", "src", "src", Kind::Url),
-    ("HTMLTrackElement", "kind", "kind", Kind::Str("subtitles")),
-    ("HTMLTrackElement", "label", "label", Kind::Str("")),
-    ("HTMLProgressElement", "max", "max", Kind::Str("1")),
-    ("HTMLMeterElement", "min", "min", Kind::Str("0")),
-    ("HTMLMeterElement", "max", "max", Kind::Str("1")),
-    ("HTMLFieldSetElement", "disabled", "disabled", Kind::Bool),
-    ("HTMLFieldSetElement", "name", "name", Kind::Str("")),
-];
-
-fn reflect_entry(rt: &Runtime) -> Option<(&'static str, Kind)> {
-    let i = rt.callee_data().as_number()?;
-    REFLECT.get(i as usize).map(|e| (e.2, e.3))
-}
-
-fn reflect_get(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let Some((attr, kind)) = reflect_entry(rt) else {
-        return Ok(Value::Undefined);
-    };
-    let (v, base) = with(|s| {
-        (
-            s.doc
-                .element(id)
-                .and_then(|e| e.attr(attr))
-                .map(str::to_string),
-            s.url.clone(),
-        )
-    });
-    Ok(match kind {
-        Kind::Bool => Value::Bool(v.is_some()),
-        Kind::Str(d) => js_str(rt, v.as_deref().unwrap_or(d)),
-        Kind::Long(d) => {
-            Value::Number(v.and_then(|x| x.trim().parse::<i32>().ok()).unwrap_or(d) as f64)
-        }
-        Kind::Url => match v {
-            Some(x) => {
-                let r = base.join(&x).map_or(x, |u| u.href());
-                js_str(rt, &r)
-            }
-            None => js_str(rt, ""),
-        },
-    })
-}
-
-fn reflect_set(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
-    let id = this_node(rt, this)?;
-    let Some((attr, kind)) = reflect_entry(rt) else {
-        return Ok(Value::Undefined);
-    };
-    match kind {
-        Kind::Bool => {
-            if rt_bool(rt, arg(args, 0)) {
-                set_attr(rt, id, attr, "");
-            } else {
-                remove_attr(rt, id, attr);
-            }
-        }
-        Kind::Long(_) => {
-            let n = num_arg(rt, args, 0)?;
-            let n = if n.is_finite() { n.trunc() as i64 } else { 0 };
-            set_attr(rt, id, attr, &n.to_string());
-        }
-        _ => {
-            let v = str_arg(rt, args, 0)?;
-            set_attr(rt, id, attr, &v);
-        }
-    }
-    nodes::flush_reactions(rt);
-    Ok(Value::Undefined)
-}
+#[path = "reflect.rs"]
+mod reflect;
 
 // ------------------------------------- propriedades especiais de forms
 
@@ -3612,7 +3247,7 @@ pub(crate) fn input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 pub(crate) fn form_submit_native(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = this_node(rt, arg(args, 0))?;
     let sub = node_of(rt, arg(args, 1));
-    submit_form(rt, id, sub, false);
+    submit_form(id, sub);
     Ok(Value::Undefined)
 }
 
@@ -3833,15 +3468,7 @@ fn form_encode_component(s: &str) -> String {
     out
 }
 
-pub(crate) fn submit_form(
-    rt: &mut Runtime,
-    form_id: NodeId,
-    submitter: Option<NodeId>,
-    fire_event: bool,
-) {
-    if fire_event && !fire_cancelable(rt, Target::Node(form_id), "submit", true, true) {
-        return;
-    }
+fn submit_form(form_id: NodeId, submitter: Option<NodeId>) {
     let nav = with(|s| {
         let form_el = s.doc.element(form_id)?;
         let raw_action = submitter
@@ -4025,7 +3652,7 @@ pub(crate) fn submit_form(
 
 fn form_submit(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    submit_form(rt, id, None, false);
+    submit_form(id, None);
     Ok(Value::Undefined)
 }
 
@@ -4553,17 +4180,7 @@ pub(crate) fn install(rt: &mut Runtime, protos: &[Value], by_name: &dyn Fn(&str)
     acc(rt, html, "isContentEditable", get_is_content_editable, None);
 
     // Atributos refletidos.
-    for (i, (iface, prop, _, _)) in REFLECT.iter().enumerate() {
-        let p = by_name(iface);
-        E::define_accessor_data(
-            rt,
-            p,
-            prop,
-            reflect_get,
-            Some(reflect_set),
-            Value::Number(i as f64),
-        );
-    }
+    reflect::install(rt, by_name);
     for name in ["HTMLAnchorElement", "HTMLAreaElement"] {
         let p = by_name(name);
         for (part, f) in ANCHOR_PARTS {

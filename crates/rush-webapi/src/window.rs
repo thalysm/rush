@@ -1047,6 +1047,12 @@ fn hits(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(rt.new_array(&vals))
 }
 
+/// `constant(nome, valor)`: função que sempre devolve `valor`.
+fn constant(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let name = str_arg(rt, args, 0)?;
+    Ok(E::constant_function(rt, &name, arg(args, 1)))
+}
+
 /// `N.openTab(url, id, features)`; `false`: endereço inválido.
 fn open_tab(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let u = str_arg(rt, args, 0)?;
@@ -1311,6 +1317,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("locHref", loc_href, 0),
         ("navigate", navigate, 2),
         ("openTab", open_tab, 3),
+        ("constant", constant, 2),
         ("windowOp", window_op, 3),
         ("reload", reload, 0),
         ("setUrl", set_url, 1),
