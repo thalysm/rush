@@ -2369,7 +2369,20 @@ impl<'h> Compiler<'h> {
         self.emit(Op::SetReg(f_reg));
         // Elementos estáticos (campos e blocos), avaliados depois.
         let mut statics: Vec<(&ClassMember, Option<u32>)> = Vec::new();
-        for m in &c.members {
+        // Os métodos privados da instância existem antes de qualquer campo
+        // ser inicializado (`#f = this.#metodo.bind(this)`), venham onde
+        // vierem no corpo da classe.
+        let private_method = |m: &&ClassMember| {
+            !m.is_static
+                && matches!(m.kind, ClassMemberKind::Method(..))
+                && matches!(m.key, PropKey::Private(_))
+        };
+        let ordered = c
+            .members
+            .iter()
+            .filter(private_method)
+            .chain(c.members.iter().filter(|m| !private_method(m)));
+        for m in ordered {
             let target = if m.is_static { f_reg } else { p_reg };
             match &m.kind {
                 ClassMemberKind::Method(kind, f) => {

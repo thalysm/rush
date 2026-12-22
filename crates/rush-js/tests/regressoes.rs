@@ -115,3 +115,106 @@ for (const s of ["[^\\q{ab}]", "\\P{RGI_Emoji}", "[a--b&&c]", "[(]", "[a-z&&b]"]
         "[\"abc\"] [\"aabca\"]\n[\"👩‍🚀\"] [\"1\u{FE0F}\u{20E3}\"]\n[\"C\"] [\"1\"] [\"c\"]\n[\"d\"] [\"km\"]\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError"
     );
 }
+
+/// mdn: `#aoMudar = this.#mudou.bind(this)` antes do método no corpo.
+#[test]
+fn metodos_privados_antes_dos_campos() {
+    let src = r#"
+class V {
+  #f = this.#m.bind(this);
+  g = this.#v + 1;
+  constructor(n) { this.n = n; }
+  #m() { return this.n; }
+  get #v() { return 41; }
+  ler() { return this.#f(); }
+}
+const v = new V(7);
+console.log(v.ler(), v.g);
+"#;
+    assert_eq!(run(src), "7 42");
+}
+
+/// wikipedia (Wikiminiatlas): `RegExp.$1` depois de `exec`.
+#[test]
+fn estaticas_herdadas_do_regexp() {
+    let src = r#"
+/(\d+)-(\w)?(x)?/.exec("ab 12-c!");
+console.log(RegExp.$1, RegExp.$2, JSON.stringify(RegExp.$3), RegExp.$9 === "", RegExp.lastMatch, RegExp["$`"] + "|" + RegExp["$'"]);
+console.log(JSON.stringify(RegExp.lastParen), RegExp.input);
+/nada/.test("zz");
+console.log(RegExp.$1);
+"a1b2".replace(/([a-z])(\d)/g, "");
+console.log(RegExp.$1 + RegExp.$2);
+RegExp.input = 5; console.log(RegExp.$_ === "5"); /b/.test("abc"); console.log(RegExp.$_);
+class R extends RegExp {}
+try { R.$1 } catch (e) { console.log(e.name) }
+console.log(RegExp.escape("a.b-c\n é/"), new RegExp("^" + RegExp.escape("1+1=(2)") + "$").test("1+1=(2)"));
+"#;
+    assert_eq!(
+        run(src),
+        "12 c \"\" true 12-c ab |!\n\"\" ab 12-c!\n12\nb2\ntrue\nabc\nTypeError\n\\x61\\.b\\x2dc\\n\\x20é\\/ true"
+    );
+}
+
+/// Avalia com os embutidos escritos em JavaScript instalados.
+fn extras(src: &str) -> String {
+    let mut rt = rush_js::Runtime::new();
+    rt.install_extras()
+        .unwrap_or_else(|e| panic!("embutidos: {e}\n{}", e.stack));
+    let v = rt
+        .eval_script(src, "t.js")
+        .unwrap_or_else(|e| panic!("`{src}`: {e}"));
+    rt.display(v)
+}
+
+#[test]
+fn auxiliares_de_iterador() {
+    for (src, want) in [
+        ("[1,2,3,4].values().filter(x => x % 2).map(x => x * 10).toArray().join()", "10,30"),
+        ("Iterator.from({ next() { return { done: this.n > 3, value: this.n++ }; }, n: 1 }).drop(1).take(2).toArray().join()", "2,3"),
+        ("[1,2].values().flatMap(x => [x, x]).reduce((a, b) => a + b)", "6"),
+        ("let c = 0; const it = { next: () => ({ done: false, value: 1 }), return() { c++; return {}; }, __proto__: Iterator.prototype }; it.map(x => x).return(); it.some(x => true); c", "2"),
+        ("String([].values().map(x => x))", "[object Iterator Helper]"),
+        ("try { new Iterator() } catch (e) { e.name }", "TypeError"),
+        ("[...Iterator.concat([1], new Set([2, 3]))].join()", "1,2,3"),
+        ("String(Iterator.prototype.map)", "function map() { [native code] }"),
+    ] {
+        assert_eq!(extras(src), want, "{src}");
+    }
+}
+
+#[test]
+fn intl_locale_e_nomes() {
+    // O Spotify parava em `Intl.Locale is not a constructor`.
+    for (src, want) in [
+        ("const l = new Intl.Locale('pt-br'); [l, l.language, l.region, l.script, l.baseName].join()", "pt-BR,pt,BR,,pt-BR"),
+        ("String(new Intl.Locale('en', { region: 'gb', hourCycle: 'h12', numeric: true }))", "en-GB-u-hc-h12-kn"),
+        ("String(new Intl.Locale('zh-TW').maximize()) + ' ' + new Intl.Locale('en-Latn-US').minimize()", "zh-Hant-TW en"),
+        ("new Intl.Locale('ar').getTextInfo().direction + new Intl.Locale('pt').getTextInfo().direction", "rtlltr"),
+        ("new Intl.Locale('pt-BR').getWeekInfo().firstDay", "7"),
+        ("try { new Intl.Locale('x_y') } catch (e) { e.name }", "RangeError"),
+        ("new Intl.NumberFormat(new Intl.Locale('pt-BR')).format(1234.5)", "1.234,5"),
+        ("new Intl.DisplayNames('pt', { type: 'region' }).of('US')", "Estados Unidos"),
+        ("new Intl.DisplayNames(['en'], { type: 'language' }).of('pt-BR')", "Portuguese (Brazil)"),
+        ("new Intl.DisplayNames('pt-BR', { type: 'currency' }).of('BRL')", "Real brasileiro"),
+        ("Intl.supportedValuesOf('currency').includes('BRL')", "true"),
+    ] {
+        assert_eq!(extras(src), want, "{src}");
+    }
+}
+
+#[test]
+fn outros_embutidos_em_javascript() {
+    for (src, want) in [
+        ("const s = new DisposableStack(), o = []; s.defer(() => o.push(1)); s.adopt(2, v => o.push(v)); s.dispose(); o.join() + s.disposed", "2,1true"),
+        ("Math.sumPrecise([1e20, 0.1, -1e20])", "0.1"),
+        ("Math.f16round(1.1)", "1.099609375"),
+        ("new Uint8Array([104, 105, 33, 255]).toBase64() + Uint8Array.fromBase64('aGk=').join()", "aGkh/w==104,105"),
+        ("Uint8Array.fromHex('ff00').toHex()", "ff00"),
+        ("const m = new Map([['a', 1]]); m.getOrInsert('a', 2) + m.getOrInsertComputed('b', k => k + '!')", "1b!"),
+        ("Atomics.add(new Int32Array([5]), 0, 2)", "5"),
+        ("Error.isError(new TypeError()) + ',' + Error.isError({ __proto__: Error.prototype })", "true,false"),
+    ] {
+        assert_eq!(extras(src), want, "{src}");
+    }
+}

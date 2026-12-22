@@ -7,6 +7,8 @@ use crate::heap::{NativeFn, ObjKind, Object, CONFIGURABLE, ENUMERABLE, HIDDEN, W
 use crate::value::{Key, Value};
 use crate::vm::Runtime;
 
+pub use crate::heap::ExoticOps;
+
 fn key(rt: &mut Runtime, name: &str) -> Key {
     rt.heap.key_from_rust(name)
 }

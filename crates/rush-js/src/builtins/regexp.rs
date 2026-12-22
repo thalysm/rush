@@ -28,6 +28,8 @@ pub(crate) fn init(rt: &mut Runtime) {
     rt.realm.regexp_ctor = Some(c);
     let sp = rt.syms.species;
     getter_sym(rt, c, sp, "[Symbol.species]", species);
+    method(rt, c, "escape", escape, 1);
+    legacy_statics(rt, c);
     let ex = method(rt, rp, "exec", exec, 1);
     rt.realm.regexp_exec = Some(ex);
     method(rt, rp, "test", test, 1);
@@ -61,6 +63,201 @@ pub(crate) fn init(rt: &mut Runtime) {
     let tk = Key::Sym(rt.syms.to_string_tag);
     let tv = rt.str_value("RegExp String Iterator");
     rt.define_data(sip, tk, tv, CONFIGURABLE);
+}
+
+/// Último casamento bem-sucedido, para as propriedades herdadas
+/// `RegExp.$1`..`$9`, `lastMatch`, `leftContext`...
+pub(crate) struct LastMatch {
+    input: Rc<[u16]>,
+    /// O casamento inteiro e os nove primeiros grupos.
+    caps: [Option<(u32, u32)>; 10],
+    /// Último grupo do padrão (`lastParen`).
+    last: Option<(u32, u32)>,
+    /// `RegExp.input = "..."`, até o próximo casamento.
+    shown: Option<Rc<[u16]>>,
+}
+
+fn remember(rt: &mut Runtime, s: &Rc<[u16]>, c: &Captures) {
+    let mut caps = [None; 10];
+    for (o, g) in caps.iter_mut().zip(c) {
+        *o = g.map(|(a, b)| (a as u32, b as u32));
+    }
+    let last = match c.len() {
+        0 | 1 => None,
+        n => c[n - 1].map(|(a, b)| (a as u32, b as u32)),
+    };
+    match &mut rt.regexp_last {
+        Some(l) if Rc::ptr_eq(&l.input, s) => {
+            l.caps = caps;
+            l.last = last;
+            l.shown = None;
+        }
+        l => {
+            *l = Some(LastMatch {
+                input: s.clone(),
+                caps,
+                last,
+                shown: None,
+            })
+        }
+    }
+}
+
+/// As propriedades só respondem no próprio `RegExp` (não em subclasses).
+fn legacy_receiver(rt: &mut Runtime, this: Value) -> Result<(), Value> {
+    match (this, rt.realm.regexp_ctor) {
+        (Value::Object(t), Some(c)) if t == c => Ok(()),
+        _ => Err(rt.type_error("RegExp static property accessed on an incompatible receiver")),
+    }
+}
+
+fn legacy_get(rt: &mut Runtime, this: Value, f: fn(&LastMatch) -> Option<(u32, u32)>) -> NResult {
+    legacy_receiver(rt, this)?;
+    let u = rt
+        .regexp_last
+        .as_ref()
+        .and_then(|l| f(l).map(|(a, b)| l.input[a as usize..b as usize].to_vec()))
+        .unwrap_or_default();
+    Ok(rt.units_value(u))
+}
+
+fn legacy_input(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    legacy_receiver(rt, this)?;
+    let u = rt
+        .regexp_last
+        .as_ref()
+        .map(|l| l.shown.as_ref().unwrap_or(&l.input).to_vec())
+        .unwrap_or_default();
+    Ok(rt.units_value(u))
+}
+
+fn legacy_set_input(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    legacy_receiver(rt, this)?;
+    let s = rt.to_string(arg(args, 0))?;
+    let u = str_units(rt, s);
+    rt.regexp_last
+        .get_or_insert_with(|| LastMatch {
+            input: Vec::new().into(),
+            caps: [None; 10],
+            last: None,
+            shown: None,
+        })
+        .shown = Some(u);
+    Ok(Value::Undefined)
+}
+
+macro_rules! paren {
+    ($($name:ident $i:literal),*) => {
+        $(fn $name(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+            legacy_get(rt, this, |l| l.caps[$i])
+        })*
+    };
+}
+paren!(paren1 1, paren2 2, paren3 3, paren4 4, paren5 5, paren6 6, paren7 7, paren8 8, paren9 9);
+
+fn last_match(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    legacy_get(rt, this, |l| l.caps[0])
+}
+
+fn last_paren(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    legacy_get(rt, this, |l| l.last)
+}
+
+fn left_context(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    legacy_get(rt, this, |l| l.caps[0].map(|(a, _)| (0, a)))
+}
+
+fn right_context(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
+    legacy_get(rt, this, |l| {
+        l.caps[0].map(|(_, b)| (b, l.input.len() as u32))
+    })
+}
+
+fn legacy_statics(rt: &mut Runtime, c: ObjRef) {
+    let gets: [(&str, crate::heap::NativeFn); 17] = [
+        ("$1", paren1),
+        ("$2", paren2),
+        ("$3", paren3),
+        ("$4", paren4),
+        ("$5", paren5),
+        ("$6", paren6),
+        ("$7", paren7),
+        ("$8", paren8),
+        ("$9", paren9),
+        ("lastMatch", last_match),
+        ("$&", last_match),
+        ("lastParen", last_paren),
+        ("$+", last_paren),
+        ("leftContext", left_context),
+        ("$`", left_context),
+        ("rightContext", right_context),
+        ("$'", right_context),
+    ];
+    for (name, f) in gets {
+        getter(rt, c, name, f);
+    }
+    for name in ["input", "$_"] {
+        let g = rt.make_native(
+            &format!("get {name}"),
+            legacy_input,
+            0,
+            false,
+            Value::Undefined,
+        );
+        let s = rt.make_native(
+            &format!("set {name}"),
+            legacy_set_input,
+            1,
+            false,
+            Value::Undefined,
+        );
+        let k = key(rt, name);
+        rt.define_accessor(
+            c,
+            k,
+            Some(Value::Object(g)),
+            Some(Value::Object(s)),
+            CONFIGURABLE,
+        );
+    }
+}
+
+/// `RegExp.escape(texto)`.
+fn escape(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
+    let Value::String(s) = arg(args, 0) else {
+        return Err(rt.type_error("Input argument must be a string"));
+    };
+    let src = str_units(rt, s);
+    let mut out: Vec<u16> = Vec::with_capacity(src.len() + 8);
+    let hex = |out: &mut Vec<u16>, c: u16| {
+        let t = if c < 0x100 {
+            format!("\\x{c:02x}")
+        } else {
+            format!("\\u{c:04x}")
+        };
+        out.extend(t.encode_utf16());
+    };
+    for (i, &c) in src.iter().enumerate() {
+        let ch = char::from_u32(c as u32);
+        let lone = (0xD800..0xDC00).contains(&c)
+            && !src.get(i + 1).is_some_and(|d| (0xDC00..0xE000).contains(d))
+            || (0xDC00..0xE000).contains(&c) && !(i > 0 && (0xD800..0xDC00).contains(&src[i - 1]));
+        match ch {
+            Some(k) if i == 0 && k.is_ascii_alphanumeric() => hex(&mut out, c),
+            Some(k) if "^$\\.*+?()[]{}|/".contains(k) => out.extend([0x5C, c]),
+            Some('\t') => out.extend("\\t".encode_utf16()),
+            Some('\n') => out.extend("\\n".encode_utf16()),
+            Some('\u{b}') => out.extend("\\v".encode_utf16()),
+            Some('\u{c}') => out.extend("\\f".encode_utf16()),
+            Some('\r') => out.extend("\\r".encode_utf16()),
+            Some(k) if ",-=<>#&!%:;@~'`\"".contains(k) || k.is_whitespace() || k == '\u{feff}' => {
+                hex(&mut out, c)
+            }
+            _ if lone => hex(&mut out, c),
+            _ => out.push(c),
+        }
+    }
+    Ok(rt.units_value(out))
 }
 
 fn species(_: &mut Runtime, this: Value, _: &[Value]) -> NResult {
@@ -353,7 +550,7 @@ fn compile(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
 
 /// RegExpBuiltinExec sem montar o resultado: lê/grava `lastIndex` como a
 /// especificação e devolve as capturas.
-fn exec_raw(rt: &mut Runtime, r: ObjRef, s: &[u16]) -> Result<Option<Captures>, Value> {
+fn exec_raw(rt: &mut Runtime, r: ObjRef, s: &Rc<[u16]>) -> Result<Option<Captures>, Value> {
     let rv = Value::Object(r);
     let li = get_last_index(rt, rv)?;
     let prog = prog_of(rt, r);
@@ -378,6 +575,7 @@ fn exec_raw(rt: &mut Runtime, r: ObjRef, s: &[u16]) -> Result<Option<Captures>, 
                 let e = c[0].map_or(start, |m| m.1);
                 set_last_index(rt, rv, e)?;
             }
+            remember(rt, s, &c);
             Ok(Some(c))
         }
     }
@@ -886,7 +1084,7 @@ fn replace_fast(
     rt: &mut Runtime,
     this: Value,
     sv: StrRef,
-    su: &[u16],
+    su: &Rc<[u16]>,
     rep: Value,
     functional: bool,
     rep_units: &[u16],

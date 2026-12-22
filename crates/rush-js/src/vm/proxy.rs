@@ -7,7 +7,7 @@
 //! falível e engolem o erro. Os caminhos visíveis ao JS (`in`, `delete`,
 //! `Object.keys`, `Reflect`...) usam as versões `_r`, que propagam.
 
-use crate::heap::{ObjKind, CONFIGURABLE, ENUMERABLE, WRITABLE};
+use crate::heap::{ExoticOps, ObjKind, CONFIGURABLE, ENUMERABLE, WRITABLE};
 use crate::value::{Key, ObjRef, Value};
 
 use super::props::{OwnProp, PropDesc};
@@ -25,7 +25,9 @@ impl Runtime {
             _ => return Err(self.type_error("not a proxy")),
         };
         match t {
-            Value::Object(t) if h.is_object() => Ok((t, h)),
+            Value::Object(t) if h.is_object() || self.host_data(Value::Object(o)).is_some() => {
+                Ok((t, h))
+            }
             _ => Err(self.type_error(&format!(
                 "Cannot perform '{op}' on a proxy that has been revoked"
             ))),
@@ -34,6 +36,9 @@ impl Runtime {
 
     /// A armadilha `name` do manipulador (ou `None`).
     fn trap(&mut self, handler: Value, name: &str) -> JsResult<Option<Value>> {
+        if !handler.is_object() {
+            return Ok(None);
+        }
         let k = self.heap.key_from_rust(name);
         let mark = self.temp_roots.len();
         self.temp_roots.push(handler);
@@ -49,6 +54,48 @@ impl Runtime {
         Ok(Some(t))
     }
 
+    /// Objeto exótico do embutidor: `(alvo, id, operações)`.
+    fn exotic(&self, o: ObjRef) -> Option<(ObjRef, u64, ExoticOps)> {
+        let ObjKind::Proxy(p) = &self.heap.obj(o).kind else {
+            return None;
+        };
+        let (tag, id) = p.native?;
+        let Value::Object(t) = p.target else {
+            return None;
+        };
+        let ops = self.exotics.iter().find(|(x, _)| *x == tag)?.1;
+        Some((t, id, ops))
+    }
+
+    /// Propriedade virtual `key` de um objeto exótico.
+    fn exotic_own(
+        &mut self,
+        t: ObjRef,
+        id: u64,
+        ops: &ExoticOps,
+        key: Key,
+    ) -> Option<(Value, bool)> {
+        let was = std::mem::replace(&mut self.in_native, true);
+        let mark = self.temp_roots.len();
+        let r = match key {
+            Key::Index(i) => (ops.index)(self, id, i).map(|v| (v, true)),
+            Key::Str(s) => ops.named.and_then(|f| {
+                if self.has_property(t, key) {
+                    return None;
+                }
+                let name = self.heap.str(s).to_rust();
+                f(self, id, &name).map(|v| (v, false))
+            }),
+            Key::Sym(_) => None,
+        };
+        self.in_native = was;
+        self.temp_roots.truncate(mark);
+        if let (true, Some((v, _))) = (was, r) {
+            self.temp_roots.push(v);
+        }
+        r
+    }
+
     fn call_trap(&mut self, f: Value, handler: Value, args: &[Value]) -> JsResult<Value> {
         let mark = self.temp_roots.len();
         self.temp_roots.push(f);
@@ -60,6 +107,12 @@ impl Runtime {
     }
 
     pub(crate) fn proxy_get(&mut self, o: ObjRef, key: Key, receiver: Value) -> JsResult<Value> {
+        if let Some((t, id, ops)) = self.exotic(o) {
+            return match self.exotic_own(t, id, &ops, key) {
+                Some((v, _)) => Ok(v),
+                None => self.get_from(t, key, receiver),
+            };
+        }
         let (t, h) = self.proxy_parts(o, "get")?;
         match self.trap(h, "get")? {
             None => self.get_from(t, key, receiver),
@@ -97,6 +150,31 @@ impl Runtime {
         v: Value,
         receiver: Value,
     ) -> JsResult<bool> {
+        if let Some((t, _, _)) = self.exotic(o) {
+            // Chegou aqui pela cadeia de protótipos de outro objeto.
+            if !matches!(receiver, Value::Object(r) if r == o) {
+                return self.set_on(t, key, v, receiver);
+            }
+            if matches!(key, Key::Index(_)) {
+                return Ok(false);
+            }
+            // Um setter do protótipo recebe o próprio objeto como `this`; a
+            // propriedade nova fica no alvo.
+            if !self.has_own(t, key) && self.has_property(t, key) {
+                let mut cur = Some(t);
+                while let Some(c) = cur {
+                    if let Some(OwnProp::Accessor(_, s, _)) = self.get_own(c, key) {
+                        if s.is_undefined() {
+                            return Ok(false);
+                        }
+                        self.call_function(s, receiver, &[v])?;
+                        return Ok(true);
+                    }
+                    cur = self.heap.obj(c).proto();
+                }
+            }
+            return self.set_on(t, key, v, Value::Object(t));
+        }
         let (t, h) = self.proxy_parts(o, "set")?;
         match self.trap(h, "set")? {
             None => self.set_on(t, key, v, receiver),
@@ -125,6 +203,9 @@ impl Runtime {
     }
 
     pub(crate) fn proxy_has(&mut self, o: ObjRef, key: Key) -> JsResult<bool> {
+        if let Some((t, id, ops)) = self.exotic(o) {
+            return Ok(self.exotic_own(t, id, &ops, key).is_some() || self.has_property_r(t, key)?);
+        }
         let (t, h) = self.proxy_parts(o, "has")?;
         match self.trap(h, "has")? {
             None => self.has_property_r(t, key),
@@ -151,6 +232,12 @@ impl Runtime {
     }
 
     pub(crate) fn proxy_delete(&mut self, o: ObjRef, key: Key) -> JsResult<bool> {
+        if let Some((t, id, ops)) = self.exotic(o) {
+            if self.exotic_own(t, id, &ops, key).is_some() {
+                return Ok(false);
+            }
+            return self.delete_prop_r(t, key);
+        }
         let (t, h) = self.proxy_parts(o, "deleteProperty")?;
         match self.trap(h, "deleteProperty")? {
             None => self.delete_prop_r(t, key),
@@ -176,6 +263,12 @@ impl Runtime {
     }
 
     pub(crate) fn proxy_define(&mut self, o: ObjRef, key: Key, d: PropDesc) -> JsResult<bool> {
+        if let Some((t, _, _)) = self.exotic(o) {
+            if matches!(key, Key::Index(_)) {
+                return Ok(false);
+            }
+            return self.define_own(t, key, d);
+        }
         let (t, h) = self.proxy_parts(o, "defineProperty")?;
         match self.trap(h, "defineProperty")? {
             None => self.define_own(t, key, d),
@@ -189,6 +282,19 @@ impl Runtime {
     }
 
     pub(crate) fn proxy_get_own(&mut self, o: ObjRef, key: Key) -> JsResult<Option<OwnProp>> {
+        if let Some((t, id, ops)) = self.exotic(o) {
+            return match self.exotic_own(t, id, &ops, key) {
+                Some((v, indexed)) => Ok(Some(OwnProp::Data(
+                    v,
+                    if indexed {
+                        CONFIGURABLE | ENUMERABLE
+                    } else {
+                        CONFIGURABLE
+                    },
+                ))),
+                None => self.get_own_r(t, key),
+            };
+        }
         let (t, h) = self.proxy_parts(o, "getOwnPropertyDescriptor")?;
         match self.trap(h, "getOwnPropertyDescriptor")? {
             None => self.get_own_r(t, key),
@@ -232,6 +338,24 @@ impl Runtime {
     }
 
     pub(crate) fn proxy_own_keys(&mut self, o: ObjRef) -> JsResult<Vec<Key>> {
+        if let Some((t, id, ops)) = self.exotic(o) {
+            let n = (ops.len)(self, id);
+            let mut keys: Vec<Key> = (0..n).map(Key::Index).collect();
+            if let Some(f) = ops.names {
+                for name in f(self, id) {
+                    let k = self.heap.key_from_rust(&name);
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+            for (k, _) in self.own_keys_r(t)? {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            return Ok(keys);
+        }
         let (t, h) = self.proxy_parts(o, "ownKeys")?;
         match self.trap(h, "ownKeys")? {
             None => Ok(self.own_keys_r(t)?.into_iter().map(|(k, _)| k).collect()),
@@ -364,6 +488,7 @@ impl Runtime {
         loop {
             match &self.heap.obj(o).kind {
                 ObjKind::Array => return Ok(true),
+                ObjKind::Proxy(p) if p.native.is_some() => return Ok(false),
                 ObjKind::Proxy(_) => o = self.proxy_parts(o, "IsArray")?.0,
                 _ => return Ok(false),
             }

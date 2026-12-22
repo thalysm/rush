@@ -150,6 +150,16 @@ fn to_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
         return Err(rt.type_error("Function.prototype.toString requires that 'this' be a Function"));
     };
     let text = match &rt.heap.obj(o).kind {
+        // Os embutidos escritos em JavaScript (`rush:`) se apresentam como
+        // os outros.
+        ObjKind::Function(c) if c.info.script.name.starts_with("rush:") => {
+            let nk = rt.atoms.name;
+            let n = match crate::vm::props::get_data_quiet(rt, o, nk) {
+                Some(Value::String(s)) => rt.heap.str(s).to_rust(),
+                _ => String::new(),
+            };
+            format!("function {n}() {{ [native code] }}")
+        }
         ObjKind::Function(c) => {
             let (s, e) = c.info.src_range;
             let src = &c.info.script.source;

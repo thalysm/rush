@@ -726,8 +726,7 @@ impl Vm<'_> {
     /// longa para a mais curta.
     fn match_strings(&self, t: &Strings, pos: usize, back: bool) -> Vec<usize> {
         let eq = |a: u32, b: u32| {
-            a == b
-                || (self.icase && canonicalize(a, self.unicode) == canonicalize(b, self.unicode))
+            a == b || (self.icase && canonicalize(a, self.unicode) == canonicalize(b, self.unicode))
         };
         let try_one = |s: &[u32]| -> Option<usize> {
             let mut p = pos;

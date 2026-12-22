@@ -2,7 +2,7 @@
 //!
 //! Serializa `Code` (e todas as suas funções internas compiladas) num formato
 //! binário compacto `RUSHBC02`, indexado por um hash de 128 bits do código-fonte.
-//! Em carregamentos seguintes (incluindo `prelude.js`, `builtins.js`, `streams.js`
+//! Em carregamentos seguintes (incluindo `prelude.js`, `extras.js`, `streams.js`
 //! e scripts de sites), o bytecode volta direto do disco sem lexer, parser nem
 //! compilador.
 

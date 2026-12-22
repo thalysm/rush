@@ -54,6 +54,7 @@ fn create_proxy(rt: &mut Runtime, target: Value, handler: Value) -> Result<ObjRe
             handler,
             callable,
             ctor,
+            native: None,
         })),
     )))
 }

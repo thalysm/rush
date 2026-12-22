@@ -108,6 +108,9 @@ fn requested_locales(rt: &mut Runtime, v: Value) -> Result<Vec<String>, Value> {
     if let Value::String(s) = v {
         return Ok(vec![rt.heap.str(s).to_rust()]);
     }
+    if let Some(t) = super::extras::locale_tag(rt, v) {
+        return Ok(vec![t]);
+    }
     let o = rt.to_object(v)?;
     let n = super::length_of(rt, Value::Object(o))?;
     let mut out = Vec::new();

@@ -381,10 +381,14 @@ pub struct Runtime {
     pub(crate) in_native: bool,
     /// `new.target` da chamada nativa atual (`Undefined` se não é `new`).
     pub(crate) native_new_target: Value,
+    /// Operações dos objetos exóticos do embutidor, por etiqueta.
+    pub(crate) exotics: Vec<(u32, crate::heap::ExoticOps)>,
     pub(crate) native_callee: Option<ObjRef>,
     /// Unidades UTF-16 da última string grande usada por RegExp (laços de
     /// `exec` sobre o mesmo texto). Limpo a cada coleta.
     pub(crate) units_cache: Option<(StrRef, Rc<[u16]>)>,
+    /// `RegExp.$1`, `RegExp.lastMatch`...
+    pub(crate) regexp_last: Option<crate::builtins::regexp::LastMatch>,
     console: Option<ConsoleFn>,
     console_hook: Option<ConsoleHook>,
     gc_stress: bool,
@@ -505,8 +509,10 @@ impl Runtime {
             native_depth: 0,
             in_native: false,
             native_new_target: Value::Undefined,
+            exotics: Vec::new(),
             native_callee: None,
             units_cache: None,
+            regexp_last: None,
             console: None,
             console_hook: None,
             gc_stress: false,
@@ -845,11 +851,33 @@ impl Runtime {
         Value::Object(self.alloc_obj(Object::new(p, ObjKind::Host { tag, id })))
     }
 
+    /// Objeto exótico do embutidor: as propriedades virtuais vêm das
+    /// [`ExoticOps`](crate::embed::ExoticOps) registradas para `tag`; o
+    /// resto (protótipo, propriedades avulsas) é o de `target`.
+    pub fn new_exotic_object(&mut self, tag: u32, id: u64, target: Value) -> Value {
+        Value::Object(self.alloc_obj(Object::new(
+            None,
+            ObjKind::Proxy(Box::new(crate::heap::ProxyData {
+                target,
+                handler: Value::Null,
+                callable: false,
+                ctor: false,
+                native: Some((tag, id)),
+            })),
+        )))
+    }
+
+    pub fn set_exotic_ops(&mut self, tag: u32, ops: crate::heap::ExoticOps) {
+        self.exotics.retain(|(t, _)| *t != tag);
+        self.exotics.push((tag, ops));
+    }
+
     /// Etiqueta e identificador de um objeto do embutidor.
     pub fn host_data(&self, v: Value) -> Option<(u32, u64)> {
         match v {
             Value::Object(o) => match self.heap.obj(o).kind {
                 ObjKind::Host { tag, id } => Some((tag, id[0] as u64 | (id[1] as u64) << 32)),
+                ObjKind::Proxy(ref p) => p.native,
                 _ => None,
             },
             _ => None,

@@ -102,7 +102,10 @@ fn create_realm(rt: &mut Runtime, _: Value, _: &[Value]) -> Result<Value, Value>
     let Some((id, _)) = rt.create_realm() else {
         return Err(rt.range_error("realms demais"));
     };
-    Ok(rt.with_realm(id, |rt| install_262(rt, id)))
+    Ok(rt.with_realm(id, |rt| {
+        let _ = rt.install_extras();
+        install_262(rt, id)
+    }))
 }
 
 fn eval_script(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
@@ -200,6 +203,8 @@ fn run_mode(
     let mut rt = Runtime::new();
     rt.set_console(|_, _| {});
     rt.set_timezone_offset(0);
+    rt.install_extras()
+        .map_err(|e| format!("embutidos: {}: {}", e.name, e.message))?;
     install_262(&mut rt, 0);
     if !harness.is_empty() {
         rt.eval_script(harness, "harness")
