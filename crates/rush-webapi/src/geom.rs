@@ -46,6 +46,34 @@ pub(crate) fn rect_in(s: &State, id: NodeId) -> Option<BoxRect> {
     s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied())
 }
 
+/// Tamanho da caixa antes das transformações. O layout entrega o retângulo
+/// que a envolve já transformada: com a parte linear `[a c; b d]` das
+/// matrizes dela e dos ancestrais, ele mede `|a|w + |c|h` por
+/// `|b|w + |d|h`, e as duas contas se resolvem para `w` e `h`.
+pub(crate) fn untransformed(s: &State, id: NodeId) -> Option<[f32; 2]> {
+    let r = rect_in(s, id)?;
+    let Some(styles) = s.styles() else {
+        return Some([r.w, r.h]);
+    };
+    let mut m = rush_gfx::Affine::IDENTITY;
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if let Some(st) = styles.get(n).filter(|st| st.has_transform()) {
+            // Só a parte linear interessa: ela não depende do tamanho.
+            m = st.transform_matrix(0.0, 0.0).then(&m);
+        }
+        cur = s.doc.parent(n);
+    }
+    let [a, b, c, d] = [m.a, m.b, m.c, m.d].map(f32::abs);
+    let det = a * d - b * c;
+    if (a, b, c, d) == (1.0, 0.0, 0.0, 1.0) || det.abs() < 1e-4 {
+        return Some([r.w, r.h]);
+    }
+    let w = (d * r.w - c * r.h) / det;
+    let h = (a * r.h - b * r.w) / det;
+    Some([w.max(0.0), h.max(0.0)])
+}
+
 struct FallbackMeasurer;
 
 impl rush_gfx::TextMeasurer for FallbackMeasurer {
@@ -109,12 +137,16 @@ fn needs_sync_layout(s: &State, id: NodeId) -> bool {
 
 /// Estilos guardados entre layouts síncronos (ver [`sync_styles`]).
 pub(crate) struct SyncStyles {
-    styles: rush_style::Styles,
+    pub(crate) styles: rush_style::Styles,
     memo: rush_style::StyleMemo,
     /// Documento e posição do diário dele quando os estilos foram feitos.
     doc: (u64, u64),
     /// Janela, tema e geração das folhas.
     key: (u32, u32, bool, u64),
+    /// Elemento com o foco no último cálculo.
+    focus: Option<NodeId>,
+    /// Contêineres medidos, se as folhas têm `@container`.
+    containers: Option<Vec<rush_style::ContainerBox>>,
     /// Conjuntos de invalidação das folhas (alcance de cada atributo).
     inv: rush_style::Invalidation,
     /// Subárvores já diagramadas que não mudaram.
@@ -236,7 +268,7 @@ fn forced_nodes(
 /// agora só o que mudou desde a última é recalculado, e o cache de layout
 /// guarda as subárvores que não mudaram. Deixa os estilos em
 /// `s.sync_styles`.
-fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
+pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
     let key = (
         ctx.viewport_w.to_bits(),
         ctx.viewport_h.to_bits(),
@@ -244,12 +276,33 @@ fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         s.sheets_gen,
     );
     let doc = &s.doc;
+    let focus = rush_style::focused();
     let mut old_inv = None;
     if let Some(mut c) = s.sync_styles.take() {
-        let forced = (c.key == key && c.doc.0 == doc.serial())
+        let same = c.key == key
+            && c.doc.0 == doc.serial()
+            && c.containers
+                .as_ref()
+                .is_none_or(|l| *l == rush_style::containers());
+        if same && c.doc.1 == doc.journal_pos() && c.focus == focus {
+            s.sync_styles = Some(c);
+            return;
+        }
+        let forced = same
             .then(|| doc.changes_since(c.doc.1))
             .flatten()
-            .and_then(|ch| forced_nodes(doc, &c.inv, ch));
+            .and_then(|ch| forced_nodes(doc, &c.inv, ch))
+            .map(|mut f| {
+                if c.focus != focus {
+                    let known = |n: &NodeId| n.index() < doc.len();
+                    f.extend(rush_style::focus_affected(
+                        doc,
+                        c.focus.filter(known),
+                        focus.filter(known),
+                    ));
+                }
+                f
+            });
         if let Some(forced) = forced {
             let changed =
                 rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced);
@@ -257,6 +310,7 @@ fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             let moved: Vec<NodeId> = changed.into_iter().map(|(n, _)| n).collect();
             c.layout_cache.invalidate_nodes(doc, &moved);
             c.doc.1 = doc.journal_pos();
+            c.focus = focus;
             s.sync_styles = Some(c);
             return;
         }
@@ -271,6 +325,8 @@ fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         memo,
         doc: (doc.serial(), doc.journal_pos()),
         key,
+        focus,
+        containers: rush_style::uses_containers(&s.sheets).then(rush_style::containers),
         inv,
         layout_cache: rush_layout::LayoutCache::new(),
     }));
@@ -751,7 +807,7 @@ fn border_side(rt: &mut Runtime, this: Value, i: usize) -> R {
     let id = this_node(rt, this)?;
     let w = with(|s| {
         crate::computed::ensure_styles(s);
-        let st = s.computed.as_ref()?.1.get(id)?;
+        let st = s.styles()?.get(id)?;
         (st.border_style[i] && st.display != rush_style::Display::Inline)
             .then(|| st.border_width[i].round())
     });

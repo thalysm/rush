@@ -275,3 +275,29 @@ fn nenhuma_interface_marca_os_objetos_comuns() {
         ],
     );
 }
+
+#[test]
+fn codifica_e_decodifica_texto() {
+    check(
+        "",
+        "var b = new TextEncoder().encode('aé🎉'); function erro(f) { try { f() } catch (e) { return e.name } }",
+        &[
+            ("b instanceof Uint8Array && b.length", "7"),
+            // Um caractere partido em três pedaços.
+            (
+                "var d = new TextDecoder(); d.decode(b.subarray(0, 2), {stream: true}) + '|' + d.decode(b.subarray(2, 5), {stream: true}) + '|' + d.decode(b.subarray(5))",
+                "a|é|🎉",
+            ),
+            ("d.decode(new Uint8Array([97, 195]), {stream: true}) + d.decode()", "a\u{fffd}"),
+            ("d.decode(new DataView(b.buffer, 1, 2))", "é"),
+            ("d.decode(new Uint8Array([239, 187, 191, 97])).length", "1"),
+            ("new TextDecoder('utf-8', {ignoreBOM: true}).decode(new Uint8Array([239, 187, 191, 97])).length", "2"),
+            ("erro(() => new TextDecoder('utf-8', {fatal: true}).decode(new Uint8Array([255])))", "TypeError"),
+            ("erro(() => new TextDecoder('zz'))", "RangeError"),
+            ("erro(() => d.decode('a'))", "TypeError"),
+            ("new TextDecoder(' Latin1 ').encoding", "windows-1252"),
+            ("new TextDecoder('utf-16be').decode(new Uint8Array([0, 65]))", "A"),
+            ("var u = new Uint8Array(4), r = new TextEncoder().encodeInto('aé🎉', u); [r.read, r.written, u].join()", "2,3,97,195,169,0"),
+        ],
+    );
+}

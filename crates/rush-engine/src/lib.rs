@@ -1418,7 +1418,16 @@ pub fn decode_text(bytes: &[u8], content_type: &str) -> String {
             .collect();
         return String::from_utf16_lossy(&units);
     }
+    // Só páginas declaram a codificação no texto (`<meta charset>`); num
+    // script, `charset=` é uma string qualquer.
+    let kind = content_type.to_ascii_lowercase();
+    let page = !["script", "css", "json", "text/plain"]
+        .iter()
+        .any(|k| kind.contains(k));
     let charset = charset_of(content_type).or_else(|| {
+        if !page {
+            return None;
+        }
         let head = &bytes[..bytes.len().min(2048)];
         let head = String::from_utf8_lossy(head).to_ascii_lowercase();
         let i = head.find("charset=")?;
@@ -1668,6 +1677,8 @@ mod tests {
     fn decodes_latin1() {
         let s = decode_text(&[0x63, 0x61, 0x66, 0xe9], "text/html; charset=ISO-8859-1");
         assert_eq!(s, "café");
+        let s = decode_text("let a = 'charset=latin1é'".as_bytes(), "text/javascript");
+        assert_eq!(s, "let a = 'charset=latin1é'");
         let s = decode_text(b"<meta charset=\"windows-1252\">\x93ok\x94", "text/html");
         assert!(s.ends_with("\u{201c}ok\u{201d}"));
     }

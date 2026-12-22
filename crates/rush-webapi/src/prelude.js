@@ -540,7 +540,7 @@
       if (target && target.charAt(0) !== '_') childNames[target] = id;
       return (childWins[id] = childWindow(id));
     },
-    getComputedStyle: function (el) { return N.computedStyle(el); },
+    getComputedStyle: function (el, pseudo) { return N.computedStyle(el, pseudo); },
     getSelection: function () { return selection; },
     postMessage: function (data, targetOrigin, transfer) {
       var origin = location.origin || '';
@@ -1019,7 +1019,7 @@
       var b = N.randomBytes(16);
       b[6] = (b[6] & 15) | 64;
       b[8] = (b[8] & 63) | 128;
-      var h = b.map(function (x) { return (x + 256).toString(16).slice(1); }).join('');
+      var h = Array.from(b, function (x) { return (x + 256).toString(16).slice(1); }).join('');
       return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
     },
     subtle: (function () {
@@ -1202,37 +1202,48 @@
   methods(TextEncoder.prototype, {
     encode: function (s) { return bytes(N.textEncode(s === undefined ? '' : String(s))); },
     encodeInto: function (s, dest) {
-      var b = N.textEncode(String(s));
-      var n = Math.min(b.length, dest.length);
-      while (n > 0 && n < b.length && (b[n] & 0xc0) === 0x80) n--;
-      for (var i = 0; i < n; i++) dest[i] = b[i];
-      return { read: String(s).length, written: n };
+      s = String(s);
+      if (!(dest instanceof G.Uint8Array)) throw new TypeError("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'.");
+      var b = N.textEncode(s), n = b.length;
+      if (n > dest.length) {
+        for (n = dest.length; n > 0 && (b[n] & 0xc0) === 0x80;) n--;
+        b = b.subarray(0, n);
+      }
+      dest.set(b);
+      return { read: n === 0 ? 0 : N.decodeStep(b, 'utf-8', 0)[0].length, written: n };
     }
   });
   getter(TextEncoder.prototype, 'encoding', function () { return 'utf-8'; });
   G.TextEncoder = TextEncoder;
+  // `_rest`: bytes de um caractere que o próximo pedaço completa; `_open`:
+  // no meio de uma sequência de `decode(…, {stream: true})`.
   function TextDecoder(label, opts) {
-    var l = label === undefined ? 'utf-8' : String(label).trim().toLowerCase();
-    if (l === 'utf8' || l === 'unicode-1-1-utf-8') l = 'utf-8';
+    var l = label === undefined ? 'utf-8' : N.encodingName(String(label));
+    if (!l) throw new RangeError("Failed to construct 'TextDecoder': The encoding label provided ('" + label + "') is invalid.");
     def(this, '_label', l);
     def(this, '_fatal', !!(opts && opts.fatal));
     def(this, '_ignoreBOM', !!(opts && opts.ignoreBOM));
-    def(this, '_rest', []);
+    def(this, '_rest', null);
+    def(this, '_open', false);
   }
   methods(TextDecoder.prototype, {
     decode: function (buf, opts) {
-      var arr = [];
-      if (buf != null) {
-        var src = buf;
-        if (src.byteLength !== undefined && src.length === undefined && hasU8) src = new G.Uint8Array(src);
-        for (var i = 0; i < src.length; i++) arr.push(src[i]);
+      if (buf !== undefined && !(buf instanceof ArrayBuffer) && !ArrayBuffer.isView(buf) && !(G.SharedArrayBuffer && buf instanceof G.SharedArrayBuffer) && Object.prototype.toString.call(buf) !== '[object ArrayBuffer]') {
+        throw new TypeError("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.");
       }
-      if (this._rest.length) { arr = this._rest.concat(arr); def(this, '_rest', []); }
-      if (opts && opts.stream && this._label === 'utf-8') {
-        var cut = N.utf8Tail(arr);
-        if (cut) { def(this, '_rest', arr.slice(arr.length - cut)); arr = arr.slice(0, arr.length - cut); }
-      }
-      return N.textDecode(arr, this._label);
+      var stream = !!(opts && opts.stream), u = buf;
+      if (this._rest) {
+        var more = buf === undefined ? new Uint8Array(0) : ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(buf);
+        u = new Uint8Array(this._rest.length + more.length);
+        u.set(this._rest);
+        u.set(more, this._rest.length);
+      } else if (u === undefined) u = new Uint8Array(0);
+      var r = N.decodeStep(u, this._label, (this._fatal ? 1 : 0) + (stream ? 2 : 0) + (this._open || this._ignoreBOM ? 0 : 4));
+      def(this, '_rest', null);
+      if (!r) { def(this, '_open', false); throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid."); }
+      if (r[1]) def(this, '_rest', new Uint8Array(ArrayBuffer.isView(u) ? u.buffer.slice(u.byteOffset + u.byteLength - r[1], u.byteOffset + u.byteLength) : u.slice(u.byteLength - r[1])));
+      def(this, '_open', stream && (this._open || r[0] !== ''));
+      return r[0];
     }
   });
   getter(TextDecoder.prototype, 'encoding', function () { return this._label; });
@@ -1694,6 +1705,7 @@
   };
 
   // --------------------------------------------------- XMLHttpRequest
+  var CHARSET = /charset\s*=\s*"?([^\s;"]+)/i;
   function XMLHttpRequest() {
     if (!new.target) throw new TypeError("Failed to construct 'XMLHttpRequest': Please use the 'new' operator.");
     def(this, '_v', {});
@@ -1874,10 +1886,10 @@
           var u = bytes(raw || N.bodyBytes(bid));
           x._v.response = rt === 'blob' ? new Blob([u], { type: ct }) : (u.buffer || u);
         } else {
-          var cs = x._mime && /charset\s*=\s*"?([^\s;"]+)/i.exec(x._mime);
-          // `x-user-defined`: o jeito antigo de ler binário como texto.
-          var t = cs && /^x-user-defined$/i.test(cs[1]) ? Array.from(raw || N.bodyBytes(bid), function (c) { return String.fromCharCode(c < 128 ? c : 0xF700 + c); }).join('') :
-            cs ? N.textDecode(raw || N.bodyBytes(bid), cs[1]) : raw ? N.textDecode(raw) : N.bodyText(bid);
+          // Texto em `x-user-defined` é o jeito antigo de ler binário. JSON é
+          // sempre UTF-8.
+          var cs = rt !== 'json' && (CHARSET.exec(x._mime || '') || CHARSET.exec(x._rh.get('content-type') || ''));
+          var t = N.textDecode(raw || N.bodyBytes(bid), cs ? cs[1] : undefined);
           x._v.responseText = t;
           if (rt === 'document') x._v.response = xhrDocument(t, ct);
           else if (rt === 'json') { try { x._v.response = JSON.parse(t); } catch (e) { x._v.response = null; } }

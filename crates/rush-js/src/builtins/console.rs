@@ -28,6 +28,7 @@ pub(crate) fn init(rt: &mut Runtime) {
     method(rt, c, "time", noop, 0);
     method(rt, c, "timeEnd", noop, 0);
     method(rt, c, "timeLog", noop, 0);
+    method(rt, c, "timeStamp", noop, 0);
     method(rt, c, "count", noop, 0);
     method(rt, c, "clear", clear, 0);
     method(rt, c, "assert", assert, 0);

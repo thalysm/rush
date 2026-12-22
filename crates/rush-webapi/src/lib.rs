@@ -28,6 +28,7 @@ mod devtools;
 mod dom;
 mod embedder;
 mod eme;
+mod encoding;
 mod geom;
 pub mod idna;
 mod importmap;
@@ -38,6 +39,7 @@ mod net;
 mod nodes;
 mod platform;
 mod ranges;
+mod resolved;
 mod scripts;
 mod sheets;
 mod state;
@@ -2171,7 +2173,7 @@ fn depth_of_doc(doc: &rush_dom::Document, n: NodeId) -> usize {
 
 pub(crate) fn hit_test_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) -> Option<NodeId> {
     let (_, boxes) = s.boxes.as_ref()?;
-    let styles = s.computed.as_ref().map(|(_, st)| st);
+    let styles = s.styles();
     let (sx, sy) = s.scroll;
     let mut best: Option<(NodeId, usize, bool)> = None;
     for (&n, b) in boxes {
@@ -2206,7 +2208,7 @@ pub(crate) fn hit_tests_in(s: &State, doc: &rush_dom::Document, x: f32, y: f32) 
     let Some((_, boxes)) = s.boxes.as_ref() else {
         return Vec::new();
     };
-    let styles = s.computed.as_ref().map(|(_, st)| st);
+    let styles = s.styles();
     let (sx, sy) = s.scroll;
     let mut hits: Vec<(NodeId, usize, bool)> = Vec::new();
     for (&n, b) in boxes {
@@ -2370,7 +2372,13 @@ fn collect_detached(rt: &mut Runtime) {
             let ids: Vec<NodeId> = s.doc.owned_nodes(root);
             for id in &ids {
                 unroot.extend(s.style_objs.remove(id));
-                unroot.extend(s.classlist_objs.remove(id));
+                unroot.extend(
+                    s.classlist_objs
+                        .remove(id)
+                        .into_iter()
+                        .flatten()
+                        .map(|(_, r)| r),
+                );
                 unroot.extend(s.dataset_objs.remove(id));
                 s.nodes.forget(*id);
                 s.cssom.forget(*id);

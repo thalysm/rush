@@ -4,80 +4,17 @@
   // que só refletem o texto ficam na tabela de reflect.rs.
   // ===================================================================
 
-  // `DOMTokenList` de um atributo que não é `class` (`rel`, `sizes`,
-  // `sandbox`...). `ok`: tokens aceitos por `supports`.
-  var AttrTokens = Object.create(G.DOMTokenList.prototype);
-  function badToken(t) {
-    t = String(t);
-    if (!t) throw new DOMException("Failed to execute 'add' on 'DOMTokenList': The token provided must not be empty.", 'SyntaxError');
-    if (/\s/.test(t)) throw new DOMException("The token provided ('" + t + "') contains HTML space characters, which are not valid in tokens.", 'InvalidCharacterError');
-    return t;
+  // `DOMTokenList` de um atributo que não é `class`. O tipo é a posição em
+  // TOKEN_ATTRS (dom.rs).
+  function tokenAttr(iface, prop, attr, kind) {
+    getter(G[iface].prototype, prop, function () { return N.tokenList(this, kind); }, function (v) { this.setAttribute(attr, String(v)); });
   }
-  function tokens(l) {
-    var seen = Object.create(null);
-    return (l._el.getAttribute(l._attr) || '').split(/[\t\n\f\r ]+/).filter(function (t) { return t && !seen[t] && (seen[t] = true); });
-  }
-  function putTokens(l, list) {
-    if (list.length || l._el.hasAttribute(l._attr)) l._el.setAttribute(l._attr, list.join(' '));
-  }
-  getter(AttrTokens, 'length', function () { return tokens(this).length; });
-  getter(AttrTokens, 'value', function () { return this._el.getAttribute(this._attr) || ''; }, function (v) { this._el.setAttribute(this._attr, String(v)); });
-  methods(AttrTokens, {
-    __tokens: function () { return tokens(this); },
-    item: function (i) { var t = tokens(this)[i >>> 0]; return t === undefined ? null : t; },
-    contains: function (t) { return tokens(this).indexOf(String(t)) >= 0; },
-    add: function () {
-      var l = tokens(this);
-      Array.from(arguments, badToken).forEach(function (t) { if (l.indexOf(t) < 0) l.push(t); });
-      putTokens(this, l);
-    },
-    remove: function () {
-      var gone = Array.from(arguments, badToken);
-      putTokens(this, tokens(this).filter(function (t) { return gone.indexOf(t) < 0; }));
-    },
-    toggle: function (t, force) {
-      t = badToken(t);
-      var has = this.contains(t);
-      if (has ? force === undefined || !force : force === undefined || force) { if (has) this.remove(t); else this.add(t); return !has; }
-      return has;
-    },
-    replace: function (a, b) {
-      a = badToken(a); b = badToken(b);
-      var l = tokens(this), i = l.indexOf(a);
-      if (i < 0) return false;
-      l[i] = b;
-      putTokens(this, l.filter(function (t, k) { return l.indexOf(t) === k; }));
-      return true;
-    },
-    supports: function (t) {
-      if (!this._ok) throw new TypeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.");
-      return this._ok.indexOf(String(t).toLowerCase()) >= 0;
-    },
-    toString: function () { return this.value; }
-  });
-  function tokenAttr(iface, prop, attr, ok) {
-    ok = ok && ok.split(' ');
-    getter(G[iface].prototype, prop, function () {
-      var c = this.__toks || (def(this, '__toks', {}), this.__toks);
-      if (!c[prop]) {
-        var l = Object.create(AttrTokens);
-        def(l, '_el', this); def(l, '_attr', attr); def(l, '_ok', ok);
-        // Índices (`relList[0]`) são raros: o Proxy só responde por eles.
-        c[prop] = new Proxy(l, {
-          get: function (o, k) { return typeof k === 'string' && /^\d+$/.test(k) ? tokens(o)[k] : o[k]; },
-          has: function (o, k) { return typeof k === 'string' && /^\d+$/.test(k) ? k < tokens(o).length : k in o; }
-        });
-      }
-      return c[prop];
-    }, function (v) { this.setAttribute(attr, String(v)); });
-  }
-  tokenAttr('HTMLLinkElement', 'relList', 'rel', 'modulepreload preload prefetch preconnect dns-prefetch stylesheet icon manifest alternate canonical');
-  ['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLFormElement'].forEach(function (n) { tokenAttr(n, 'relList', 'rel', 'noopener noreferrer opener'); });
-  tokenAttr('SVGAElement', 'relList', 'rel', 'noopener noreferrer opener');
-  tokenAttr('HTMLLinkElement', 'sizes', 'sizes');
-  tokenAttr('HTMLOutputElement', 'htmlFor', 'for');
-  tokenAttr('HTMLIFrameElement', 'sandbox', 'sandbox', 'allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-same-origin allow-scripts allow-top-navigation allow-top-navigation-by-user-activation');
-  tokenAttr('Element', 'part', 'part');
+  tokenAttr('HTMLLinkElement', 'relList', 'rel', 1);
+  ['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLFormElement', 'SVGAElement'].forEach(function (n) { tokenAttr(n, 'relList', 'rel', 2); });
+  tokenAttr('HTMLLinkElement', 'sizes', 'sizes', 3);
+  tokenAttr('HTMLOutputElement', 'htmlFor', 'for', 4);
+  tokenAttr('HTMLIFrameElement', 'sandbox', 'sandbox', 5);
+  tokenAttr('Element', 'part', 'part', 6);
 
   // Partes da URL de `<a>` e `<area>`: escrever muda o `href`.
   [G.HTMLAnchorElement.prototype, G.HTMLAreaElement.prototype].forEach(function (P) {

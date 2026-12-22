@@ -1544,7 +1544,7 @@ fn set_attribute_ns(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         return Err(dom_err(
             rt,
             "NamespaceError",
-            &format!("Failed to execute 'setAttributeNS' on 'Element': '' is an invalid namespace for attributes."),
+            "Failed to execute 'setAttributeNS' on 'Element': '' is an invalid namespace for attributes.",
         ));
     }
     // O prefixo faz parte do nome guardado (`xlink:href`), como no parser.
@@ -2614,19 +2614,44 @@ fn set_cookie(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-// -------------------------------------------------------- classList
+// ----------------------------------------------------- listas de tokens
 
-fn class_list_of(rt: &mut Runtime, this: Value) -> Result<NodeId, Value> {
+/// Atributos com `DOMTokenList`, com os tokens que `supports()` aceita. O
+/// índice fica na metade alta do identificador do objeto.
+const TOKEN_ATTRS: [(&str, Option<&str>); 7] = [
+    ("class", None),
+    (
+        "rel",
+        Some("modulepreload preload prefetch preconnect dns-prefetch stylesheet icon manifest alternate canonical"),
+    ),
+    ("rel", Some("noopener noreferrer opener")),
+    ("sizes", None),
+    ("for", None),
+    (
+        "sandbox",
+        Some("allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-same-origin allow-scripts allow-top-navigation allow-top-navigation-by-user-activation"),
+    ),
+    ("part", None),
+];
+
+/// Lista de tokens: o nó e a posição em [`TOKEN_ATTRS`].
+type Tokens = (NodeId, usize);
+
+fn tokens_id(id: u64) -> Tokens {
+    (NodeId(id as u32), (id >> 32) as usize % TOKEN_ATTRS.len())
+}
+
+fn class_list_of(rt: &mut Runtime, this: Value) -> Result<Tokens, Value> {
     match rt.host_data(this) {
-        Some((TAG_CLASSLIST, id)) => Ok(NodeId(id as u32)),
+        Some((TAG_CLASSLIST, id)) => Ok(tokens_id(id)),
         _ => Err(rt.type_error("Illegal invocation")),
     }
 }
 
-fn classes(s: &State, id: NodeId) -> Vec<String> {
+fn classes(s: &State, (id, k): Tokens) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
-    if let Some(e) = s.doc.element(id) {
-        for c in e.classes() {
+    if let Some(text) = s.doc.element(id).and_then(|e| e.attr(TOKEN_ATTRS[k].0)) {
+        for c in text.split_ascii_whitespace() {
             if !v.iter().any(|x| x == c) {
                 v.push(c.to_string());
             }
@@ -2635,25 +2660,66 @@ fn classes(s: &State, id: NodeId) -> Vec<String> {
     v
 }
 
-fn write_classes(rt: &mut Runtime, id: NodeId, v: &[String]) {
-    let had = with(|s| s.doc.element(id).is_some_and(|e| e.attr("class").is_some()));
+fn write_classes(rt: &mut Runtime, (id, k): Tokens, v: &[String]) {
+    let name = TOKEN_ATTRS[k].0;
+    let had = with(|s| s.doc.element(id).is_some_and(|e| e.attr(name).is_some()));
     if v.is_empty() && !had {
         return;
     }
-    set_attr(rt, id, "class", &v.join(" "));
+    set_attr(rt, id, name, &v.join(" "));
 }
 
 fn get_class_list(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    if let Some(v) = with(|s| s.classlist_objs.get(&id).map(|r| rt.rooted(*r))) {
-        return Ok(v);
-    }
-    let proto = with(|s| s.token_list_proto.map(|r| rt.rooted(r)));
-    let o = rt.new_host_object(TAG_CLASSLIST, id.0 as u64, proto);
-    let r = rt.root(o);
-    with(|s| s.classlist_objs.insert(id, r));
-    Ok(o)
+    Ok(token_list(rt, id, 0))
 }
+
+fn token_list(rt: &mut Runtime, id: NodeId, k: usize) -> Value {
+    let kind = k as u8;
+    if let Some(v) = with(|s| {
+        let l = s.classlist_objs.get(&id)?;
+        l.iter()
+            .find(|(x, _)| *x == kind)
+            .map(|(_, r)| rt.rooted(*r))
+    }) {
+        return v;
+    }
+    let proto = with(|s| s.token_list_proto.map(|r| rt.rooted(r))).unwrap_or(Value::Null);
+    let target = rush_js::embed::new_object_with_proto(rt, proto);
+    let o = rt.new_exotic_object(TAG_CLASSLIST, (k as u64) << 32 | id.0 as u64, target);
+    let r = rt.root(o);
+    with(|s| s.classlist_objs.entry(id).or_default().push((kind, r)));
+    o
+}
+
+/// `N.tokenList(el, tipo)`: a lista de um atributo de [`TOKEN_ATTRS`].
+pub(crate) fn native_token_list(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    let k = num_arg(rt, args, 1)? as usize;
+    Ok(token_list(rt, id, k.min(TOKEN_ATTRS.len() - 1)))
+}
+
+fn cl_supports(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
+    let (_, k) = class_list_of(rt, this)?;
+    let t = str_arg(rt, args, 0)?.to_ascii_lowercase();
+    match TOKEN_ATTRS[k].1 {
+        Some(ok) => Ok(Value::Bool(ok.split(' ').any(|x| x == t))),
+        None => Err(rt.type_error(
+            "Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.",
+        )),
+    }
+}
+
+/// Posições da lista (`classList[0]`).
+pub(crate) const TOKEN_OPS: rush_js::embed::ExoticOps = rush_js::embed::ExoticOps {
+    len: |_, id| with(|s| classes(s, tokens_id(id)).len() as u32),
+    index: |rt, id, i| {
+        let t = with(|s| classes(s, tokens_id(id)).into_iter().nth(i as usize))?;
+        Some(rt.new_string(&t))
+    },
+    named: None,
+    names: None,
+};
 
 fn tokens_from_args(rt: &mut Runtime, args: &[Value]) -> Result<Vec<String>, Value> {
     let mut v = Vec::new();
@@ -2731,7 +2797,11 @@ fn cl_contains(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = class_list_of(rt, this)?;
     let t = str_arg(rt, args, 0)?;
     Ok(Value::Bool(with(|s| {
-        s.doc.element(id).is_some_and(|e| e.has_class(&t))
+        let text = s
+            .doc
+            .element(id.0)
+            .and_then(|e| e.attr(TOKEN_ATTRS[id.1].0));
+        text.is_some_and(|v| v.split_ascii_whitespace().any(|c| c == t))
     })))
 }
 
@@ -2772,8 +2842,8 @@ fn cl_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = class_list_of(rt, this)?;
     let v = with(|s| {
         s.doc
-            .element(id)
-            .and_then(|e| e.attr("class"))
+            .element(id.0)
+            .and_then(|e| e.attr(TOKEN_ATTRS[id.1].0))
             .unwrap_or("")
             .to_string()
     });
@@ -2783,7 +2853,7 @@ fn cl_value(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 fn cl_set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let id = class_list_of(rt, this)?;
     let v = str_arg(rt, args, 0)?;
-    set_attr(rt, id, "class", &v);
+    set_attr(rt, id.0, TOKEN_ATTRS[id.1].0, &v);
     nodes::flush_reactions(rt);
     Ok(Value::Undefined)
 }
@@ -3977,10 +4047,6 @@ fn set_selection_end(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
-fn ret_true(_: &mut Runtime, _: Value, _: &[Value]) -> R {
-    Ok(Value::Bool(true))
-}
-
 // --------------------------------------------------------- instalação
 
 type Getter = rush_js::NativeFn;
@@ -4877,7 +4943,7 @@ pub(crate) fn install_style(rt: &mut Runtime, style_proto: Value, token_proto: V
     method(rt, token_proto, "contains", cl_contains, 1);
     method(rt, token_proto, "replace", cl_replace, 2);
     method(rt, token_proto, "item", cl_item, 1);
-    method(rt, token_proto, "supports", ret_true, 1);
+    method(rt, token_proto, "supports", cl_supports, 1);
     method(rt, token_proto, "__tokens", cl_tokens, 0);
     method(rt, token_proto, "toString", cl_value, 0);
     acc(rt, token_proto, "length", cl_length, None);

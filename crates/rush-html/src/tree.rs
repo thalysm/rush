@@ -2167,12 +2167,10 @@ impl Builder {
                 "noframes" => self.raw_element("noframes", attrs, Raw::Rawtext),
                 _ => {}
             },
-            Token::End(n) if n == "frameset" => {
-                if self.stack.len() > 1 {
-                    self.stack.pop();
-                    if self.context.is_none() && !self.cur_is("frameset") {
-                        self.mode = Mode::AfterFrameset;
-                    }
+            Token::End(n) if n == "frameset" && self.stack.len() > 1 => {
+                self.stack.pop();
+                if self.context.is_none() && !self.cur_is("frameset") {
+                    self.mode = Mode::AfterFrameset;
                 }
             }
             _ => {}

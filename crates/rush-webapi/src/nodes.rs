@@ -637,7 +637,7 @@ fn list_parts(id: u64) -> (NodeId, List, u32) {
     )
 }
 
-fn html_tag<'a>(s: &'a State, n: NodeId) -> Option<&'a str> {
+fn html_tag(s: &State, n: NodeId) -> Option<&str> {
     s.doc
         .element(n)
         .filter(|e| e.ns == Ns::Html)
@@ -1740,6 +1740,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         names: Some(list_names),
     };
     rt.set_exotic_ops(TAG_LIST, list);
+    rt.set_exotic_ops(crate::wrap::TAG_CLASSLIST, crate::dom::TOKEN_OPS);
     rt.set_exotic_ops(
         TAG_FORM,
         E::ExoticOps {
