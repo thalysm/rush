@@ -129,8 +129,10 @@ pub(crate) struct WordCache {
     old: FxMap<u64, Rc<Shaped>>,
 }
 
-/// Palavras por geração (~150 B cada no caso típico).
-const WORDS_PER_GENERATION: usize = 4096;
+/// Palavras por geração (~150 B cada no caso típico). Um artigo longo da
+/// Wikipédia passa de 8 mil pares de palavra e fonte: se não couberem nas duas
+/// gerações, cada layout molda todas outra vez.
+const WORDS_PER_GENERATION: usize = 8192;
 
 impl WordCache {
     /// Chave: (cadeia, tamanho, recursos) e o texto.
