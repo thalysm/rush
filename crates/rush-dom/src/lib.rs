@@ -243,6 +243,9 @@ pub struct Document {
     template_owners: HashMap<NodeId, NodeId>,
     /// Nós de XML que o layout vê como texto ou comentário (ver [`Special`]).
     specials: HashMap<NodeId, Special>,
+    /// Caixas marcadas e opções escolhidas depois de carregar, quando já não
+    /// seguem o atributo (ver [`Document::is_on`]).
+    picked: HashMap<NodeId, bool>,
     /// Diário das últimas mudanças (ver [`Document::changes_since`]).
     journal: Vec<Change>,
     /// Entradas do diário já descartadas (posição da primeira guardada).
@@ -252,6 +255,15 @@ pub struct Document {
     journal_read: std::cell::Cell<u64>,
     /// Identidade do documento (as posições do diário só valem nele).
     serial: u64,
+}
+
+/// Atributo que diz o estado inicial de uma caixa ou opção.
+fn on_attr(tag: &str) -> &'static str {
+    if tag == "option" {
+        "selected"
+    } else {
+        "checked"
+    }
 }
 
 /// Opções de um shadow root (`attachShadow` ou `<template shadowrootmode>`).
@@ -375,6 +387,7 @@ impl Document {
             templates: HashMap::new(),
             template_owners: HashMap::new(),
             specials: HashMap::new(),
+            picked: HashMap::new(),
             journal: Vec::new(),
             journal_base: 0,
             journal_read: std::cell::Cell::new(0),
@@ -438,6 +451,41 @@ impl Document {
                 tokens: Vec::new(),
             })),
         });
+    }
+
+    /// Caixa (`<input>`) marcada ou `<option>` escolhida: o que a pessoa ou o
+    /// JS puseram por último ou, sem isso, o atributo `checked`/`selected`.
+    pub fn is_on(&self, id: NodeId) -> bool {
+        match self.picked.get(&id) {
+            Some(on) => *on,
+            None => self
+                .element(id)
+                .is_some_and(|e| e.attr(on_attr(&e.tag)).is_some()),
+        }
+    }
+
+    /// Muda o estado de [`Document::is_on`] sem tocar no atributo. `None`
+    /// volta a seguir o atributo (`form.reset()`).
+    pub fn set_on(&mut self, id: NodeId, on: Option<bool>) {
+        let Some(name) = self.tag(id).map(on_attr) else {
+            return;
+        };
+        let before = self.is_on(id);
+        match on {
+            Some(v) => self.picked.insert(id, v),
+            None => self.picked.remove(&id),
+        };
+        if self.is_on(id) != before {
+            self.epoch += 1;
+            self.log(Change::Attr {
+                node: id,
+                style: false,
+                detail: Some(Box::new(AttrChange {
+                    name: name.into(),
+                    tokens: Vec::new(),
+                })),
+            });
+        }
     }
 
     /// Identidade deste documento: posições do diário de outro não valem.
@@ -700,6 +748,7 @@ impl Document {
         let mut stack = vec![id];
         while let Some(n) = stack.pop() {
             stack.extend(self.children(n));
+            self.picked.remove(&n);
             if let Some(sr) = self.shadows.remove(&n) {
                 self.hosts.remove(&sr);
                 self.shadow_init.remove(&n);
@@ -1036,6 +1085,9 @@ impl Document {
         let copy = self.create(data);
         if let Some(s) = self.special(id) {
             self.specials.insert(copy, s);
+        }
+        if let Some(&on) = self.picked.get(&id) {
+            self.picked.insert(copy, on);
         }
         if deep {
             if let Some(content) = self.template_content(id) {

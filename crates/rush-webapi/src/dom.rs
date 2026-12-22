@@ -3210,11 +3210,7 @@ pub(crate) fn option_value(s: &State, id: NodeId) -> String {
 
 fn selected_index(s: &State, id: NodeId) -> i32 {
     let opts = options_of(s, id);
-    let marked = |&o: &NodeId| {
-        s.doc
-            .element(o)
-            .is_some_and(|e| e.attr("selected").is_some())
-    };
+    let marked = |&o: &NodeId| s.doc.is_on(o);
     let e = s.doc.element(id);
     // Fora do `multiple`, vale a última marcada; sem nenhuma, só o menu
     // mostra a primeira que se pode escolher.
@@ -3290,21 +3286,17 @@ fn set_value(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
         let mut done = false;
         for (o, m) in opts {
             if m && !done {
-                set_attr(rt, o, "selected", "");
+                set_on(o, Some(true));
                 done = true;
             } else {
-                remove_attr(rt, o, "selected");
+                set_on(o, Some(false));
             }
         }
         return Ok(Value::Undefined);
     }
     if tag == "input" && with(|s| input_type(s, id) == "file") {
         if v.is_empty() {
-            with(|s| {
-                s.input_files.remove(&id);
-                s.files_seq += 1;
-            });
-            remove_attr(rt, id, "value");
+            put_files(rt, id, Vec::new());
         }
         return Ok(Value::Undefined);
     }
@@ -3362,6 +3354,12 @@ pub(crate) fn set_input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
             last_modified: num_arg(rt, &f, 3)?.max(0.0) as u64,
         });
     }
+    put_files(rt, id, files);
+    Ok(Value::Undefined)
+}
+
+/// Troca os arquivos escolhidos num `<input type="file">`.
+fn put_files(rt: &mut Runtime, id: NodeId, files: Vec<crate::state::PickedFileData>) {
     match files.first() {
         Some(f) => {
             let v = format!("C:\\fakepath\\{}", f.name);
@@ -3378,7 +3376,6 @@ pub(crate) fn set_input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
             s.input_files.insert(id, files);
         }
     });
-    Ok(Value::Undefined)
 }
 
 /// `inputFiles(input)`: `[[nome, tipo, bytes, modificação]...]`.
@@ -3426,13 +3423,15 @@ pub(crate) fn pick_file(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(Value::Undefined)
 }
 
+/// Marca ou desmarca uma caixa ou opção (`None`: como no HTML), sem mexer no
+/// atributo.
+pub(crate) fn set_on(id: NodeId, on: Option<bool>) {
+    with(|s| s.doc.set_on(id, on));
+}
+
 fn get_checked(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
-    Ok(Value::Bool(with(|s| {
-        s.doc
-            .element(id)
-            .is_some_and(|e| e.attr("checked").is_some())
-    })))
+    Ok(Value::Bool(with(|s| s.doc.is_on(id))))
 }
 
 fn set_checked(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
@@ -3457,11 +3456,11 @@ fn set_checked(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
             }
         });
         for o in others {
-            remove_attr(rt, o, "checked");
+            set_on(o, Some(false));
         }
-        set_attr(rt, id, "checked", "");
+        set_on(id, Some(true));
     } else {
-        remove_attr(rt, id, "checked");
+        set_on(id, Some(false));
     }
     Ok(Value::Undefined)
 }
@@ -3477,14 +3476,18 @@ fn get_selected(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
             }
         });
         match select {
+            Some(sel)
+                if s.doc
+                    .element(sel)
+                    .is_some_and(|e| e.attr("multiple").is_some()) =>
+            {
+                s.doc.is_on(id)
+            }
             Some(sel) => {
                 let i = selected_index(s, sel);
                 i >= 0 && options_of(s, sel).get(i as usize) == Some(&id)
             }
-            None => s
-                .doc
-                .element(id)
-                .is_some_and(|e| e.attr("selected").is_some()),
+            None => s.doc.is_on(id),
         }
     });
     Ok(Value::Bool(sel))
@@ -3510,11 +3513,11 @@ fn set_selected(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
             Vec::new()
         });
         for o in siblings {
-            remove_attr(rt, o, "selected");
+            set_on(o, Some(false));
         }
-        set_attr(rt, id, "selected", "");
+        set_on(id, Some(true));
     } else {
-        remove_attr(rt, id, "selected");
+        set_on(id, Some(false));
     }
     Ok(Value::Undefined)
 }
@@ -3530,9 +3533,9 @@ fn set_selected_index(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
     let opts = with(|s| options_of(s, id));
     for (k, o) in opts.into_iter().enumerate() {
         if k as f64 == i {
-            set_attr(rt, o, "selected", "");
+            set_on(o, Some(true));
         } else {
-            remove_attr(rt, o, "selected");
+            set_on(o, Some(false));
         }
     }
     Ok(Value::Undefined)
@@ -3555,14 +3558,7 @@ pub(crate) fn selected_options(s: &State, id: NodeId) -> Vec<NodeId> {
         .is_some_and(|e| e.attr("multiple").is_some());
     let opts = options_of(s, id);
     if multiple {
-        return opts
-            .into_iter()
-            .filter(|&o| {
-                s.doc
-                    .element(o)
-                    .is_some_and(|e| e.attr("selected").is_some())
-            })
-            .collect();
+        return opts.into_iter().filter(|&o| s.doc.is_on(o)).collect();
     }
     let i = selected_index(s, id);
     opts.get(i.max(0) as usize)
@@ -3681,7 +3677,7 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
                     let ty = input_type(s, d);
                     match ty.as_str() {
                         "checkbox" | "radio" => {
-                            if el.attr("checked").is_none() {
+                            if !s.doc.is_on(d) {
                                 continue;
                             }
                             let val = el.attr("value").unwrap_or("on").to_string();
@@ -3722,10 +3718,7 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
                     let opts = options_of(s, d);
                     if el.attr("multiple").is_some() {
                         for o in opts {
-                            if s.doc
-                                .element(o)
-                                .is_some_and(|oe| oe.attr("selected").is_some())
-                            {
+                            if s.doc.is_on(o) {
                                 pairs.push((name.to_string(), option_value(s, o)));
                             }
                         }
@@ -3882,6 +3875,14 @@ fn form_reset(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
                 Some(Some(v)) => set_attr(rt, n, "value", &v),
                 Some(None) => remove_attr(rt, n, "value"),
                 None => {}
+            }
+            set_on(n, None);
+            if with(|s| s.input_files.contains_key(&n)) {
+                put_files(rt, n, Vec::new());
+            }
+        } else if tag.as_deref() == Some("select") {
+            for o in with(|s| options_of(s, n)) {
+                set_on(o, None);
             }
         }
         with(|s| s.carets.remove(&n));

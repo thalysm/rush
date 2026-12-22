@@ -310,7 +310,7 @@ pub(crate) fn control_info(
             "checkbox" | "radio" => {
                 c.kind = or_plain(CtlKind::Check {
                     radio: ty == "radio",
-                    checked: e.attr("checked").is_some(),
+                    checked: doc.is_on(node),
                 });
                 let side = if native { 13.0 } else { 0.0 };
                 (c.content_w, c.content_h) = (side, side);
@@ -404,10 +404,7 @@ pub(crate) fn control_info(
                 .descendants(node)
                 .filter(|&n| doc.is_tag(n, "option"))
                 .collect();
-            let marked = |&o: &NodeId| {
-                doc.element(o)
-                    .is_some_and(|el| el.attr("selected").is_some())
-            };
+            let marked = |&o: &NodeId| doc.is_on(o);
             let last = opts.iter().rev().copied().find(marked);
             let chosen = last.or(opts.first().copied());
             let text = |o: NodeId| fields::option_label(doc, o);

@@ -803,9 +803,9 @@ fn choose(rt: &mut Runtime, id: NodeId, texts: &[&str]) -> bool {
     };
     for (k, o) in opts.into_iter().enumerate() {
         if k == i {
-            dom::set_attr(rt, o, "selected", "");
+            dom::set_on(o, Some(true));
         } else {
-            dom::remove_attr(rt, o, "selected");
+            dom::set_on(o, Some(false));
         }
     }
     dom::fire(rt, Target::Node(id), "input", true);

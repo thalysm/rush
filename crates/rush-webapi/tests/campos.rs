@@ -640,3 +640,46 @@ fn a_disabled_fieldset_turns_its_controls_off() {
     t.kind("9");
     assert_eq!(t.log(), "input:29");
 }
+
+#[test]
+fn state_is_apart_from_the_attribute_and_reset_brings_it_back() {
+    let mut t = T::new(
+        "<form id=f><input id=a value=x><input type=checkbox id=c checked><input type=checkbox id=d>\
+         <select id=s><option>1<option selected>2<option>3</select>\
+         <select id=m multiple><option selected>1<option>2</select></form>",
+    );
+    t.js(
+        "window.see = () => [a.value, c.checked, d.checked, s.value, m.options[0].selected,\
+         m.options[1].selected].join(); window.first = f.innerHTML",
+    );
+    assert_eq!(t.js("see()"), "x,true,false,2,true,false");
+    t.js("c.checked = false; d.click(); s.value = '3'; m.options[1].selected = true; a.focus()");
+    assert_eq!(t.js("see()"), "x,false,true,3,true,true");
+    assert_eq!(t.js("first == f.innerHTML"), "true", "o HTML não muda");
+    assert_eq!(
+        t.js("[c, d].map(e => e.matches(':checked') + '' + e.matches('[checked]')).join()"),
+        "falsetrue,truefalse"
+    );
+    // O que já mudou não segue mais o atributo; o clone leva o estado.
+    t.js("c.setAttribute('checked', '')");
+    assert_eq!(t.js("c.checked + '' + d.cloneNode().checked"), "falsetrue");
+    t.kind("y");
+    t.js("f.reset()");
+    assert_eq!(t.js("see()"), "x,true,false,2,true,false");
+    t.js("d.setAttribute('checked', '')");
+    assert_eq!(t.js("d.checked + ''"), "true", "volta a seguir o atributo");
+}
+
+#[test]
+fn only_what_can_have_focus_gets_it() {
+    let mut t = T::new(
+        "<input id=a><div id=d>x</div><div id=e tabindex=-1>x</div><p hidden><button id=h>h</button></p>\
+         <details><summary id=s>s</summary></details><div id=host></div>",
+    );
+    t.js("window.at = e => (a.focus(), e.focus(), document.activeElement.id)");
+    for (id, to) in [("d", "a"), ("e", "e"), ("h", "a"), ("s", "s")] {
+        assert_eq!(t.js(&format!("at({id})")), to, "{id}");
+    }
+    t.js("host.attachShadow({mode: 'open', delegatesFocus: true}).innerHTML = '<b>x</b><input id=i>'");
+    assert_eq!(t.js("at(host) + host.shadowRoot.activeElement.id"), "hosti");
+}

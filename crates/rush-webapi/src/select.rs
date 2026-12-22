@@ -58,9 +58,7 @@ fn multiple(s: &State, id: NodeId) -> bool {
 }
 
 fn marked(s: &State, o: NodeId) -> bool {
-    s.doc
-        .element(o)
-        .is_some_and(|e| e.attr("selected").is_some())
+    s.doc.is_on(o)
 }
 
 fn hidden(s: &State, o: NodeId) -> bool {
@@ -83,9 +81,9 @@ fn set_marked(rt: &mut Runtime, id: NodeId, want: impl Fn(NodeId) -> Option<bool
     });
     for (o, on) in change {
         if on {
-            dom::set_attr(rt, o, "selected", "");
+            dom::set_on(o, Some(true));
         } else {
-            dom::remove_attr(rt, o, "selected");
+            dom::set_on(o, Some(false));
         }
     }
 }

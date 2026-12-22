@@ -1042,8 +1042,8 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
             false
         }),
         Pseudo::Checked => match &*el.tag {
-            "input" => el.attr("checked").is_some(),
-            "option" => el.attr("selected").is_some(),
+            "input" => doc.is_on(id),
+            "option" => doc.is_on(id),
             _ => false,
         },
         Pseudo::Disabled(want) => form_control(&el.tag) && fields::disabled(doc, id) == *want,
