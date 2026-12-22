@@ -42,6 +42,7 @@ mod windows;
 
 pub use windows::Browser;
 use windows::{Ctx, Shared};
+mod topbar;
 
 use crate::host::{self, Host, HostEvent, Isolation};
 use crate::hud::{self, Target};
@@ -52,6 +53,9 @@ use crate::ui::{self, Geom, Painter};
 
 #[path = "app_settings.rs"]
 mod app_settings;
+
+#[path = "app_print.rs"]
+mod app_print;
 
 mod hud_glue;
 
@@ -81,6 +85,8 @@ pub enum UserEvent {
     Remote(crate::launch::Launch, crate::launch::Ack),
     /// Uma linha de `RUSH_UI_SCRIPT` (depuração, `script.rs`).
     Script(String),
+    /// Impressão: impressoras, "Salvar como" e o trabalho na impressora.
+    Print(app_print::PrintEvent),
 }
 
 /// Tela cheia da janela.
@@ -308,6 +314,8 @@ enum Hit {
     Downloads,
     /// Barra lateral e painéis do dia a dia (ver `sidebar`).
     Extra(sidebar::XHit),
+    /// Faixa flutuante do topo (ver `topbar`).
+    Top(topbar::TopHit),
 }
 
 struct Win {
@@ -365,6 +373,8 @@ pub struct App {
     x: panels::Extras,
     compact: bool,
     peek: bool,
+    /// Faixa flutuante do topo (botões da janela e endereço).
+    top: topbar::TopState,
     scale: f32,
     /// Janela minimizada ou coberta: nada de quadros.
     hidden: bool,
@@ -402,6 +412,8 @@ pub struct App {
     /// Vídeos protegidos (DRM) por cima da janela, via DirectComposition.
     #[cfg(windows)]
     protected: crate::overlay::ProtectedOverlays,
+    /// Pré-visualização de impressão (`about:print`) aberta sobre uma aba.
+    print: Option<app_print::Preview>,
 }
 
 static VS_WIN_GAP_MS: crate::vstats::Stat = crate::vstats::Stat::new();
@@ -452,6 +464,7 @@ impl App {
             x: panels::Extras::new(),
             compact: false,
             peek: false,
+            top: topbar::TopState::default(),
             scale: 1.0,
             hidden: false,
             frame: Vec::new(),
@@ -472,6 +485,7 @@ impl App {
             vstat_video_at: None,
             #[cfg(windows)]
             protected: crate::overlay::ProtectedOverlays::new(),
+            print: None,
         }
     }
 
@@ -499,7 +513,7 @@ impl App {
             h,
             self.tabs.len(),
             self.compact,
-            self.peek && self.fullscreen.is_none(),
+            self.peeking() && self.fullscreen.is_none(),
             &self.cfg.metrics,
         );
         self.layout_tabs(&mut g);
@@ -510,6 +524,12 @@ impl App {
         }
         self.devtools_split(&mut g);
         g
+    }
+
+    /// A barra lateral flutuante está à mostra: pelo mouse na borda ou
+    /// porque o campo de endereço (que mora nela) está em uso.
+    fn peeking(&self) -> bool {
+        self.compact && (self.peek || self.url_focus)
     }
 
     /// Entra ou sai da tela cheia da janela.
@@ -667,6 +687,7 @@ impl App {
                 c.shown = false;
             }
         }
+        self.sync_print();
         self.devtools_sync();
     }
 
@@ -704,6 +725,10 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
+        // Pré-visualização de impressão aberta: a entrada é dela.
+        let Some(event) = self.route_print_input(event) else {
+            return;
+        };
         if matches!(
             event,
             InputEvent::MouseDown { .. } | InputEvent::Key { .. } | InputEvent::KeyDown { .. }
@@ -936,6 +961,10 @@ impl App {
     }
 
     fn close_tab(&mut self, index: usize) {
+        let src = self.tabs.iter().nth(index).map(|t| t.id);
+        if src.is_some() && self.print.as_ref().map(|p| p.src) == src {
+            self.close_print();
+        }
         let Some((id, closed)) = self.tabs.iter().nth(index).map(|t| {
             (
                 t.id,
@@ -1118,6 +1147,11 @@ impl App {
         let Some(ev) = self.devtools_on_host(hid, ev) else {
             return;
         };
+        let mut ev = Some(ev);
+        if self.on_print_host(hid, &mut ev) {
+            return;
+        }
+        let Some(ev) = ev else { return };
         let Some(id) = self.tab_of_host(hid) else {
             return; // processo de uma navegação já trocada
         };
@@ -1216,8 +1250,8 @@ impl App {
                     let mut overlay_gen = old_gen;
                     let overlay = match l.overlay {
                         Some(px) => {
-                            overlay_gen = OVERLAY_GEN
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            overlay_gen =
+                                OVERLAY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             Some(Image {
                                 width: l.clip.w,
                                 height: l.clip.h,
@@ -1261,6 +1295,10 @@ impl App {
                 self.request_frame();
             }
             ToBrowser::Committed { nav, url, title } => {
+                // Outro documento na aba: a pré-visualização perde o sentido.
+                if self.print.as_ref().is_some_and(|p| p.src == id) {
+                    self.close_print();
+                }
                 if let Some(FullscreenMode::Page(hid)) = self.fullscreen {
                     if self.host_of_tab(id).is_some_and(|h| h.id == hid) {
                         self.set_fullscreen(None);
@@ -1290,7 +1328,18 @@ impl App {
                 }
                 self.redraw();
             }
-            ToBrowser::Loaded { .. } => {}
+            ToBrowser::Loaded { .. } => {
+                // Depuração: `RUSH_PRINT_PREVIEW=1` abre a pré-visualização
+                // de impressão quando a primeira página termina de carregar.
+                static ONCE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if active
+                    && std::env::var_os("RUSH_PRINT_PREVIEW").is_some()
+                    && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    self.open_print();
+                }
+            }
             ToBrowser::Title(t) => {
                 let info = if let Some(tab) = self.tabs.get_mut(id) {
                     tab.title = tab_title(&t, tab.url());
@@ -1495,6 +1544,7 @@ impl App {
             | ToBrowser::MediaCommand { .. }
             | ToBrowser::Cdm(_) => {}
             ToBrowser::Privileged(text) => self.on_privileged(id, text),
+            ToBrowser::Printed { id: rid, result } => self.on_printed(id, rid, result),
             ToBrowser::Fullscreen(on) => {
                 let hid = self.host_of_tab(id).map(|h| h.id);
                 // Tela cheia bloqueada para o site (painel do cadeado).
@@ -1516,6 +1566,20 @@ impl App {
                 method,
                 args,
             } => {
+                // `window.print()` (com gesto, conferido no renderer): a
+                // mesma pré-visualização do Ctrl+P.
+                if method == "page.print" {
+                    if let Some(h) = self.host_of_tab(id) {
+                        h.send(&ToRenderer::PlatformReply {
+                            id: rid,
+                            result: Ok(rush_ipc::PVal::Null),
+                        });
+                    }
+                    if active {
+                        self.open_print();
+                    }
+                    return;
+                }
                 let hwnd = self.win.as_ref().and_then(|w| window_hwnd(&w.window));
                 let visible = active && !self.hidden;
                 if let Some(h) = self.host_of_tab(id) {
@@ -1884,7 +1948,7 @@ impl App {
                     Cursor::Text => CursorIcon::Text,
                     Cursor::Default => CursorIcon::Default,
                 },
-                Hit::None => CursorIcon::Default,
+                Hit::None | Hit::Top(topbar::TopHit::Drag) => CursorIcon::Default,
                 _ => CursorIcon::Pointer,
             };
             w.window.set_cursor(icon);
@@ -1893,6 +1957,9 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
+        if self.top_mouse_move(x, y) {
+            return;
+        }
         if self.x_mouse_move(x, y) {
             return;
         }
@@ -2007,6 +2074,9 @@ impl App {
             let t = self.hud_target();
             self.ui_anim.press(t, Instant::now());
         }
+        if self.top_click(button) {
+            return;
+        }
         if self.ctx_menu.is_none() && self.x_click(button) {
             return;
         }
@@ -2092,6 +2162,11 @@ impl App {
             return;
         }
         if button == MouseButton::Right {
+            if hit == Hit::Page && self.print_shown() {
+                // Sob o modal de impressão: sem o menu da página.
+                page_click(self, Button::Right);
+                return;
+            }
             if hit == Hit::Page && !self.tabs.is_empty() {
                 page_click(self, Button::Right);
                 self.ctx_seq = self.ctx_seq.wrapping_add(1);
@@ -2182,7 +2257,10 @@ impl App {
             Hit::Settings => self.open_settings(),
             Hit::Downloads => self.toggle_downloads_panel(),
             Hit::Page => page_click(self, Button::Left),
-            Hit::Extra(_) | Hit::None => {}
+            // Vazio da barra lateral e respiro em volta do cartão: movem a
+            // janela, que não tem barra de título.
+            Hit::None if !card.contains(x, y) => self.drag_window(),
+            Hit::Extra(_) | Hit::Top(_) | Hit::None => {}
         }
     }
 
@@ -2190,6 +2268,9 @@ impl App {
         if button == MouseButton::Left {
             self.ui_anim.release_all(Instant::now());
             self.request_frame();
+        }
+        if self.top_release(button) {
+            return;
         }
         if self.devtools_release(button) {
             return;
@@ -2269,6 +2350,9 @@ impl App {
             Key::Named(NamedKey::F3) if self.find_open => {
                 self.send_find(!shift, true);
                 return;
+            }
+            Key::Named(NamedKey::Escape) if self.print_shown() && !self.url_focus => {
+                return self.close_print();
             }
             Key::Named(NamedKey::Escape) => {
                 if self.ctx_menu.take().is_some() {
@@ -2533,6 +2617,7 @@ impl App {
         } else if region.is_some() {
             Canvas::new(px, fw, fh).fill_rect(clip.intersect(&phys), Color::WHITE);
         }
+        self.paint_print(px, g.card, clip);
         self.devtools_compose(px, &g, clip, region.is_none());
         let mut canvas = Canvas::new(px, fw, fh);
         canvas.set_clip(clip);
@@ -2575,6 +2660,7 @@ impl App {
         }
         if region.is_none() {
             self.paint_overlays(&mut p, &g);
+            self.paint_top_bar(&mut p, Instant::now());
         }
     }
 
@@ -2995,6 +3081,10 @@ impl App {
     /// Fim de uma volta do laço: aplica configurações e diz quando esta
     /// janela precisa acordar sozinha (`None`: só com um evento).
     fn before_wait(&mut self) -> Option<Instant> {
+        // O botão fechar da faixa de cima.
+        if std::mem::take(&mut self.top.close) {
+            self.request_close_window();
+        }
         self.poll_settings();
         // Notificações, pulso dos downloads e painéis: o próprio prazo.
         let extra = self.extras_deadline();
@@ -3024,6 +3114,7 @@ impl App {
             } => self.on_fetched(tab, seq, url, result),
             UserEvent::Notice(n) => self.on_notice(n),
             UserEvent::Host { id, ev } => self.on_host(id, ev),
+            UserEvent::Print(ev) => self.on_print_event(ev),
             UserEvent::FocusHost(host) => {
                 if let Some(tab) = self.tab_of_host(host) {
                     let pos = self.tabs.iter().position(|t| t.id == tab);
@@ -3081,6 +3172,7 @@ impl App {
                 self.update_hud_hover();
             }
             WindowEvent::CursorLeft { .. } => {
+                self.top_mouse_left();
                 if self.mouse_in_page {
                     self.mouse_in_page = false;
                     self.send_input(InputEvent::MouseLeave, false);
@@ -3131,6 +3223,7 @@ impl App {
     fn render(&mut self) {
         let t0 = Instant::now();
         self.sync_hud(t0);
+        self.sync_frame();
         let Some(mut win) = self.win.take() else {
             return;
         };
@@ -3221,7 +3314,10 @@ impl App {
                     media: v.id,
                     dest: [dest.x, dest.y, dest.w, dest.h],
                     clip: [clip.x, clip.y, clip.w, clip.h],
-                    cover: v.overlay.as_ref().map(|o| (o.px.as_slice(), o.width, o.height)),
+                    cover: v
+                        .overlay
+                        .as_ref()
+                        .map(|o| (o.px.as_slice(), o.width, o.height)),
                     cover_gen: v.overlay_gen,
                 });
             }
@@ -3242,7 +3338,8 @@ impl App {
             height: fh,
             occluders: &occluders,
         };
-        self.protected.sync(hwnd, active, !self.hidden, &boxes, &window);
+        self.protected
+            .sync(hwnd, active, !self.hidden, &boxes, &window);
         // Vídeo protegido tocando na aba da frente mantém a tela acesa,
         // como o Wake Lock (o caminho comum passa pela página).
         let playing = active.filter(|&h| !self.hidden && crate::overlay::is_playing(h));

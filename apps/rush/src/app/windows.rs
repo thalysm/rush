@@ -61,6 +61,8 @@ pub(super) struct Shared {
     /// Conferir o teto de abas vivas nesta volta do laço.
     pub budget_dirty: Cell<bool>,
     pub list: RefCell<Vec<WinInfo>>,
+    /// Janela com a pré-visualização de impressão aberta.
+    pub printing: Cell<Option<WindowId>>,
     requests: RefCell<Vec<Request>>,
     clock: Cell<u64>,
     windows: Cell<u32>,
@@ -74,6 +76,7 @@ impl Shared {
             closed: RefCell::new(VecDeque::new()),
             budget_dirty: Cell::new(false),
             list: RefCell::new(Vec::new()),
+            printing: Cell::new(None),
             requests: RefCell::new(Vec::new()),
             clock: Cell::new(0),
             windows: Cell::new(0),
@@ -902,6 +905,12 @@ impl ApplicationHandler<UserEvent> for Browser {
                 })
             })
             .collect();
+        self.ctx.shared.printing.set(
+            self.wins
+                .iter()
+                .find(|w| w.is_printing())
+                .and_then(App::window_id),
+        );
         el.set_control_flow(match next {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
@@ -928,6 +937,8 @@ impl ApplicationHandler<UserEvent> for Browser {
             UserEvent::Fetched { tab, .. }
             | UserEvent::FilePicked { tab, .. }
             | UserEvent::PrivilegedReply { tab, .. } => self.index_of_tab(*tab),
+            // Só uma janela imprime de cada vez.
+            UserEvent::Print(_) => self.wins.iter().position(App::is_printing),
             UserEvent::Host { id, .. } | UserEvent::FocusHost(id) => {
                 self.wins.iter().position(|w| w.owns_host(*id))
             }
@@ -980,6 +991,7 @@ impl App {
                 LogicalSize::new(520.0, 360.0)
             })
             .with_theme(self.cfg.window_theme());
+        attrs = super::topbar::attributes(attrs, &self.cfg.s);
         let monitors: Vec<_> = el
             .available_monitors()
             .map(|m| {
@@ -1021,16 +1033,17 @@ impl App {
             }
         }
         self.apply_runtime_prefs();
+        self.sync_frame();
         Ok(())
     }
 
-    fn window_id(&self) -> Option<WindowId> {
+    pub(super) fn window_id(&self) -> Option<WindowId> {
         self.win.as_ref().map(|w| w.window.id())
     }
 
     /// O processo é de uma aba desta janela (ou do painel dela)?
     fn owns_host(&self, hid: u64) -> bool {
-        self.tab_of_host(hid).is_some() || self.devtools_owns(hid)
+        self.tab_of_host(hid).is_some() || self.devtools_owns(hid) || self.print_owns(hid)
     }
 
     pub(super) fn bring_to_front(&self) {
@@ -1108,6 +1121,9 @@ impl App {
     /// Tira a aba desta janela, com o processo e tudo (ele solta a
     /// superfície e ganha outra na janela nova).
     fn take_tab(&mut self, id: TabId) -> Option<Tab<TabContent>> {
+        if self.print.as_ref().is_some_and(|p| p.src == id) {
+            self.close_print();
+        }
         let mut t = self.tabs.take(id)?;
         if let Some(c) = t.content.as_mut() {
             if let Some(h) = c.host.as_mut().filter(|_| c.shown) {

@@ -1343,3 +1343,38 @@ fn sync_layout_restyles_only_what_changed() {
     );
     assert_eq!(r, "70", "estilo inline");
 }
+
+#[test]
+fn hidden_element_geometry_skips_layout() {
+    // Medir um elemento sem caixa (`display: none` nele ou num ancestral,
+    // como a "pílula" do framer-motion numa barra escondida) devolve zero
+    // sem diagramar a página; a geometria dos outros continua certa.
+    let (mut page, mut web) = page_with(
+        "<style>.off{display:none} .w{width:120px}</style>\
+         <body><nav class=off><span id=p>x</span></nav><div id=a class=w>a</div></body>",
+        &[],
+    );
+    settle(&mut page, &mut web);
+    std::thread::sleep(Duration::from_millis(150));
+    let before = web.stats().sync_layouts;
+    let r = eval(
+        &mut page,
+        &mut web,
+        "var n = document.createElement('i'); document.getElementById('p').appendChild(n);
+         var r = n.getBoundingClientRect(); r.width + ':' + r.height",
+    );
+    assert_eq!(r, "0:0");
+    assert_eq!(
+        web.stats().sync_layouts,
+        before,
+        "sem layout para quem não tem caixa"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    let r = eval(
+        &mut page,
+        &mut web,
+        "var d = document.createElement('div'); d.className = 'w'; document.body.appendChild(d);
+         d.getBoundingClientRect().width",
+    );
+    assert_eq!(r, "120");
+}

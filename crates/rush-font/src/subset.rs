@@ -179,6 +179,52 @@ pub fn subset(sfnt: &[u8], keep: &mut Vec<bool>) -> Option<Vec<u8>> {
 /// [`subset`] da face `index` de uma coleção (`.ttc`): o resultado é uma
 /// fonte avulsa, com os mesmos ids de glifo.
 pub fn subset_face(sfnt: &[u8], index: u32, keep: &mut Vec<bool>) -> Option<Vec<u8>> {
+    subset_tables(sfnt, index, keep, &KEEP, |_, t| Some(t.to_vec()))
+}
+
+/// Tabelas de uma fonte incorporada num PDF (`FontFile2`): contornos e
+/// métricas; `cmap`, `name` e `OS/2` ajudam leitores que conferem a fonte
+/// (os grandes demais saem, e o `cmap` vira um mínimo). Sem as dicas
+/// (`fpgm`/`prep`/`cvt `): numa instância de fonte variável o `cvt ` não
+/// acompanha os contornos e as dicas deformam os glifos; os leitores de PDF
+/// desenham bem sem elas.
+const EMBED: [&[u8; 4]; 7] = [
+    b"head", b"hhea", b"hmtx", b"maxp", b"OS/2", b"name", b"cmap",
+];
+
+/// `cmap` mínimo válido (formato 4, só o segmento final), para fontes
+/// incorporadas cujo `cmap` original é grande demais.
+fn tiny_cmap() -> Vec<u8> {
+    let mut t = Vec::new();
+    for v in [0u16, 1, 3, 1] {
+        t.extend_from_slice(&v.to_be_bytes());
+    }
+    t.extend_from_slice(&12u32.to_be_bytes());
+    // Formato 4 com um segmento (0xFFFF).
+    for v in [4u16, 24, 0, 2, 2, 0, 0, 0xFFFF, 0, 0xFFFF, 1, 0] {
+        t.extend_from_slice(&v.to_be_bytes());
+    }
+    t
+}
+
+/// Subconjunto para incorporar num PDF: os contornos só dos glifos de
+/// `keep` (e componentes), com os mesmos ids (o PDF usa `CIDToGIDMap
+/// /Identity`). `None` para fontes sem `glyf` (CFF) ou malformadas.
+pub fn subset_embed(sfnt: &[u8], keep: &mut Vec<bool>) -> Option<Vec<u8>> {
+    subset_tables(sfnt, 0, keep, &EMBED, |tag, t| match tag {
+        b"cmap" if t.len() > 32 << 10 => Some(tiny_cmap()),
+        b"name" if t.len() > 16 << 10 => None,
+        _ => Some(t.to_vec()),
+    })
+}
+
+fn subset_tables(
+    sfnt: &[u8],
+    index: u32,
+    keep: &mut Vec<bool>,
+    tags: &[&[u8; 4]],
+    pick: impl Fn(&[u8; 4], &[u8]) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
     let s = Sfnt::parse_index(sfnt, index).ok()?;
     let head = s.table(b"head")?;
     let n = be16(s.table(b"maxp")?, 4)? as usize;
@@ -236,10 +282,10 @@ pub fn subset_face(sfnt: &[u8], index: u32, keep: &mut Vec<bool>) -> Option<Vec<
         }
     }
     new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
-    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(KEEP.len() + 2);
-    for tag in KEEP {
-        if let Some(t) = s.table(tag) {
-            let mut t = t.to_vec();
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(tags.len() + 2);
+    for &tag in tags {
+        if let Some(t) = s.table(tag).and_then(|t| pick(tag, t)) {
+            let mut t = t;
             if tag == b"head" && t.len() >= 52 {
                 t[50..52].copy_from_slice(&1u16.to_be_bytes());
             }

@@ -49,6 +49,7 @@ mas ainda erra em muitas páginas e não está pronto para uso diário.
 | Rede: HTTP/1.1, HTTP/2 (HPACK), cookies, cache, CORS, HSTS, proxy | próprio (`rush-net`) |
 | Demux de MP4 e MP4 fragmentado | próprio (`rush-media`) |
 | Processos isolados com sandbox e protocolo próprio entre eles | próprio (`rush-ipc`, `rush-sys`) |
+| Impressão: `@media print`, `@page`, paginação, escritor de PDF vetorial (texto pesquisável) | próprio (`rush-engine::print`, `rush-pdf`); impressoras pelo GDI do Windows |
 | Interface (abas verticais, barra de endereço, ícones) | própria, desenhada pelo próprio motor |
 | TLS e certificados | TLS do sistema operacional (`native-tls`: SChannel no Windows) |
 | Vídeo H.264 | Media Foundation do Windows (`rush-codec`) |
@@ -96,6 +97,12 @@ motor:
 cargo run --release -p rush -- --shot https://example.com pagina.png 1280 800 --js --js-ms 4000
 ```
 
+`--pdf <url> <saida.pdf>` salva a página como PDF pela mesma paginação do
+`Ctrl P` (opções `--paper A4|Letter|…`, `--landscape`, `--margins none|minimum`,
+`--scale 100`, `--backgrounds`, `--no-headers`, `--pages 1-3`, `--png <prefixo>`
+para conferir cada página em PNG e `--printer "<nome>"` para mandar as mesmas
+páginas a uma impressora do Windows).
+
 `--icon-sheet <prefixo>` rasteriza os ícones da interface (1×, 1,25×, 1,5× e 2×,
 estados e quadros das animações) e uma barra lateral de exemplo em PNGs, para
 conferir o desenho sem abrir a janela.
@@ -134,6 +141,7 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `Ctrl F` / `F3` | procurar na página / próxima ocorrência |
 | `Ctrl +` / `Ctrl -` / `Ctrl 0` | zoom |
 | `Ctrl B` | modo compacto (esconde a barra lateral) |
+| `Ctrl P` | imprimir ou salvar como PDF (pré-visualização) |
 | `Esc` | parar o carregamento |
 
 ## Estrutura
@@ -163,7 +171,8 @@ crates/
   rush-media       demux de MP4
   rush-codec       decodificação de vídeo
   rush-ipc         protocolo entre processos
-  rush-sys         processos, sandbox e memória compartilhada do sistema
+  rush-pdf         escritor de PDF próprio (e verificador estrutural)
+  rush-sys         processos, sandbox, memória compartilhada e impressoras do sistema
 docs/              arquitetura, decisões (ADRs), design e roadmap
 ```
 

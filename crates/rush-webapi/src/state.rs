@@ -498,6 +498,9 @@ pub struct Stats {
     pub timers_fired: u64,
     pub frames: u64,
     pub fetches: u32,
+    /// Layouts síncronos pedidos por leituras de geometria (e o tempo deles).
+    pub sync_layouts: u64,
+    pub sync_layout_ms: f64,
 }
 
 /// Caixa de um nó no último layout (px CSS, coordenadas do documento).
@@ -588,6 +591,9 @@ pub(crate) struct State {
     pub skew_ms: f64,
     /// Relógio do último quadro de animação (ms; quadros a ~60 Hz).
     pub last_frame: f64,
+    /// Intervalo mínimo entre quadros de animação (ver
+    /// `WebRuntime::set_frame_interval`).
+    pub frame_ms: f64,
 
     /// Folhas inseridas por JS (por elemento), anexadas às do carregamento.
     pub base_sheets: usize,
@@ -692,6 +698,9 @@ pub(crate) struct State {
     /// HTML editado em `<iframe>` (`srcdoc` / `contentDocument`) a sincronizar em `Page::frames`.
     pub iframe_pending: HashMap<NodeId, String>,
     pub iframe_srcdoc_cache: HashMap<NodeId, String>,
+    /// `(serial, epoch)` do documento na última varredura de `srcdoc`: sem
+    /// mutação desde então, a saída do JS não percorre a árvore de novo.
+    pub iframe_scanned: (u64, u64),
 
     /// `localStorage` mudou desde a última persistência.
     pub storage_dirty: bool,
@@ -784,6 +793,7 @@ impl State {
             time_origin: Instant::now(),
             skew_ms: 0.0,
             last_frame: f64::NEG_INFINITY,
+            frame_ms: crate::FRAME_MS,
             base_sheets: 0,
             sheet_cache: HashMap::new(),
             sheets_dirty: false,
@@ -847,6 +857,7 @@ impl State {
             waker: None,
             iframe_pending: HashMap::new(),
             iframe_srcdoc_cache: HashMap::new(),
+            iframe_scanned: (u64::MAX, u64::MAX),
             storage_dirty: false,
             has_opener: false,
             post_messages: Vec::new(),

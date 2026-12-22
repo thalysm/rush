@@ -679,6 +679,24 @@
     if (!on && fullscreenEl) setFullscreenEl(null, false);
   });
 
+  // ------------------------------------------------------- impressão
+  // window.print() abre a pré-visualização do navegador (só do documento
+  // principal e com gesto do usuário, como o bloqueio de pop-ups);
+  // beforeprint/afterprint chegam do navegador em volta da paginação.
+  if (HAS_PLATFORM && G.top === G) {
+    var printAsked = 0;
+    def(G, 'print', function () {
+      // Sem gesto: ignorado (o Chrome também bloqueia print() em laço).
+      if (!hasActivation() || N.now() - printAsked < 1000) return;
+      consumeActivation();
+      printAsked = N.now();
+      pcall('page.print', []);
+    });
+    onPlatform('page.print', function (before) {
+      fireSimple(G, before ? 'beforeprint' : 'afterprint');
+    });
+  }
+
   // @plataforma:idb@
   // @plataforma:caches@
   // @plataforma:sw@

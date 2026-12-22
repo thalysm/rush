@@ -76,9 +76,11 @@ use windows_sys::Win32::System::Threading::{
 use crate::{ChildIo, Memory, Sandbox, SpawnOptions};
 
 /// Tela acesa, toasts e controles de mídia do sistema (WinRT).
+mod frame;
 mod links;
 mod registry;
 pub(crate) mod shell;
+pub use frame::{clear_frame, set_frame};
 pub use links::{clear_jump_list, create_shortcut, set_jump_list};
 pub use registry::{associations_changed, open_default_apps, user_registry};
 pub use shell::{

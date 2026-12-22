@@ -206,7 +206,20 @@ pub struct Ext {
     pub table_layout_fixed: bool,
     /// `content-visibility`: `0` = visible, `1` = auto, `2` = hidden.
     pub content_visibility: u8,
+    /// `break-before` (e `page-break-before`): ver [`BREAK_AVOID`] e
+    /// [`BREAK_PAGE`]; `0` = `auto`.
+    pub break_before: u8,
+    /// `break-after` (e `page-break-after`), como `break_before`.
+    pub break_after: u8,
+    /// `break-inside: avoid` (e `avoid-page`, `page-break-inside: avoid`).
+    pub break_inside_avoid: bool,
 }
+
+/// `break-before`/`break-after: avoid` (`avoid-page`).
+pub const BREAK_AVOID: u8 = 1;
+/// Quebra de página forçada (`page`, `always`, `left`, `right`, `recto`,
+/// `verso`).
+pub const BREAK_PAGE: u8 = 2;
 
 /// Par de strings para aspas tipográficas (`quotes`).
 pub type QuotePairs = Arc<[(Box<str>, Box<str>)]>;
@@ -243,6 +256,13 @@ pub struct Inh {
     pub text_indent: Option<Len>,
     /// `user-select: none`.
     pub user_select_none: bool,
+    /// `orphans` (`0` = o padrão, 2).
+    pub orphans: u8,
+    /// `widows` (`0` = o padrão, 2).
+    pub widows: u8,
+    /// `print-color-adjust: exact` (`-webkit-print-color-adjust`): fundos
+    /// e cores saem na impressão mesmo sem "imprimir fundos".
+    pub print_exact: bool,
 }
 
 /// Estilos dos pseudo-elementos de um elemento (só os que alguma regra
@@ -1020,6 +1040,63 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             };
             if fixed || s.ext.is_some() {
                 s.ext_mut().table_layout_fixed = fixed;
+            }
+            true
+        }
+        "break-before" | "break-after" | "page-break-before" | "page-break-after" => {
+            let v = match kw.as_str() {
+                "auto" => 0,
+                "avoid" | "avoid-page" => BREAK_AVOID,
+                "page" | "always" | "left" | "right" | "recto" | "verso" => BREAK_PAGE,
+                // Colunas e regiões: sem efeito na paginação.
+                "avoid-column" | "column" | "avoid-region" | "region" => 0,
+                _ => return Some(false),
+            };
+            if v != 0 || s.ext.is_some() {
+                let e = s.ext_mut();
+                if name.ends_with("before") {
+                    e.break_before = v;
+                } else {
+                    e.break_after = v;
+                }
+            }
+            true
+        }
+        "break-inside" | "page-break-inside" => {
+            let avoid = match kw.as_str() {
+                "avoid" | "avoid-page" => true,
+                "auto" | "avoid-column" | "avoid-region" => false,
+                _ => return Some(false),
+            };
+            if avoid || s.ext.is_some() {
+                s.ext_mut().break_inside_avoid = avoid;
+            }
+            true
+        }
+        "orphans" | "widows" => {
+            let Value::Number(n) = v0 else {
+                return Some(false);
+            };
+            if *n < 1.0 {
+                return Some(false);
+            }
+            let n = n.min(255.0) as u8;
+            let i = s.inh_mut();
+            if name == "orphans" {
+                i.orphans = n;
+            } else {
+                i.widows = n;
+            }
+            true
+        }
+        "print-color-adjust" | "-webkit-print-color-adjust" | "color-adjust" => {
+            let exact = match kw.as_str() {
+                "exact" => true,
+                "economy" => false,
+                _ => return Some(false),
+            };
+            if exact || s.inh.is_some() {
+                s.inh_mut().print_exact = exact;
             }
             true
         }

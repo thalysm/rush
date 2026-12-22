@@ -363,7 +363,7 @@ impl App {
         }
     }
 
-    fn push_toast(&mut self, title: String, body: String, tab: Option<TabId>, error: bool) {
+    pub(super) fn push_toast(&mut self, title: String, body: String, tab: Option<TabId>, error: bool) {
         self.x.toasts.push(Toast {
             title,
             body,
@@ -812,6 +812,8 @@ impl App {
             || self.x.ws_rename.is_some()
             || self.x.drag.as_ref().is_some_and(|d| d.active)
             || self.ctx_menu.is_some()
+            || self.top.open
+            || self.ui_anim.top_amount() > 0.0
     }
 
     /// Próximo momento em que algo da frente muda sozinho (notificação some,
