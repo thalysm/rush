@@ -35,6 +35,29 @@ faixa flutuante sobre a página; afastar o mouse a recolhe.
 - Configurações → Aparência → "Barra superior" volta para a barra do Windows
   (`appearance.top_bar`). Código: `apps/rush/src/app/topbar.rs`.
 
+## Janelas, menu e avisos
+
+- A janela privada é outro processo, com os dados só na memória. O sinal é o fundo
+  violeta e o selo "PRIVADO", também na barra superior.
+- Os três pontos no rodapé da barra lateral (`Alt F`) abrem o menu com tudo o que não
+  tem botão próprio, cada item com o seu atalho.
+- A busca de abas (`Ctrl Shift A`) é uma caixa no meio da janela, com as abas de todas
+  as janelas; as usadas há pouco primeiro.
+- Na lista da barra de endereço, a primeira linha é sempre o que o Enter faz. Uma aba já
+  aberta mostra "Ir para a aba" em vez de abrir outra.
+- Um endereço que imita outro (`аpple.com` com letras cirílicas) aparece em `xn--`, em
+  âmbar, com o motivo no painel do site.
+- Perguntas sobre a página (não responde) ficam no meio, no alto do cartão; a oferta de
+  restaurar depois de uma queda, no canto, sem atrapalhar.
+
+## Logo
+
+Um pássaro rompendo as ondas de Mach. `rush-logo.svg` vale de 40 px para cima;
+`rush-logo-pequeno.svg` (uma onda só, vãos maiores) até 32 px, na barra lateral e nos
+ícones; `apps/rush/rush.ico` junta os dois. Os três saem de `python tools/logo.py`:
+mude o desenho lá, não nos arquivos gerados. O logo mantém as cores próprias em
+qualquer tema.
+
 ## Ícones e movimento
 
 - Ícones próprios (`apps/rush/src/icons.rs`), desenhados com caminhos numa grade de

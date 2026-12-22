@@ -10,7 +10,7 @@ use rush_js::embed as E;
 use rush_js::{Runtime, Value};
 
 use crate::dom::{arg, js_str, num_arg, rt_bool, str_arg, to_str, R};
-use crate::state::{with, NavRequest, Purpose, State, Timer};
+use crate::state::{with, NavRequest, Purpose, State, Timer, WindowOp};
 use crate::url::{self, Url};
 use crate::wrap::{node_of, wrap_opt};
 
@@ -1032,13 +1032,47 @@ fn hits(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(rt.new_array(&vals))
 }
 
+/// `N.openTab(url, id, features)`; `false`: endereço inválido.
 fn open_tab(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let u = str_arg(rt, args, 0)?;
-    with(|s| {
+    let id = num_arg(rt, args, 1)? as u32;
+    let features = str_arg(rt, args, 2)?.chars().take(1000).collect();
+    let ok = with(|s| {
         let base = s.base_url();
-        if let Some(resolved) = crate::url::resolve(&base, &u) {
-            s.nav_requests.push(NavRequest::NewTab(resolved));
-        }
+        let url = if u.is_empty() {
+            Some("about:blank".to_string())
+        } else {
+            crate::url::resolve(&base, &u)
+        };
+        let Some(url) = url else { return false };
+        s.nav_requests.push(NavRequest::Window { id, url, features });
+        true
+    });
+    Ok(Value::Bool(ok))
+}
+
+/// `N.windowOp(id, "close" | "focus" | "navigate", url)`.
+fn window_op(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = num_arg(rt, args, 0)? as u32;
+    let op = str_arg(rt, args, 1)?;
+    let url = if op == "navigate" {
+        str_arg(rt, args, 2)?
+    } else {
+        String::new()
+    };
+    with(|s| {
+        let op = match op.as_str() {
+            "close" => WindowOp::Close,
+            "focus" => WindowOp::Focus,
+            _ => {
+                let base = s.base_url();
+                match crate::url::resolve(&base, &url) {
+                    Some(u) => WindowOp::Navigate(u),
+                    None => return,
+                }
+            }
+        };
+        s.nav_requests.push(NavRequest::WindowOp { id, op });
     });
     Ok(Value::Undefined)
 }
@@ -1286,7 +1320,8 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("formSerialize", form_serialize, 1),
         ("locHref", loc_href, 0),
         ("navigate", navigate, 2),
-        ("openTab", open_tab, 1),
+        ("openTab", open_tab, 3),
+        ("windowOp", window_op, 3),
         ("reload", reload, 0),
         ("setUrl", set_url, 1),
         ("storageGet", storage_get, 2),

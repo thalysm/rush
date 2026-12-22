@@ -3663,13 +3663,10 @@ impl<'a> Lay<'a> {
         match &*e.tag {
             "img" => {
                 if let Some(p) = img_key(e).and_then(|k| self.images.get(k)) {
+                    // Os atributos `width`/`height` já entraram na cascata; o
+                    // que o CSS devolve para `auto` segue a imagem.
                     let ratio = p.width / p.height.max(1e-3);
-                    return match (w, h) {
-                        (Some(w), Some(h)) => (Some(w), Some(h), Some(w / h)),
-                        (Some(w), None) => (Some(w), Some(w / ratio), Some(ratio)),
-                        (None, Some(h)) => (Some(h * ratio), Some(h), Some(ratio)),
-                        (None, None) => (Some(p.width), Some(p.height), Some(ratio)),
-                    };
+                    return (Some(p.width), Some(p.height), Some(ratio));
                 }
                 let ratio = w.zip(h).map(|(w, h)| w / h);
                 (w, h, ratio)
@@ -3701,12 +3698,7 @@ impl<'a> Lay<'a> {
                 let key = format!("__video:{}", node.0);
                 if let Some(p) = self.images.get(key.as_str()) {
                     let ratio = p.width / p.height.max(1e-3);
-                    return match (w, h) {
-                        (Some(w), Some(h)) => (Some(w), Some(h), Some(w / h)),
-                        (Some(w), None) => (Some(w), Some(w / ratio), Some(ratio)),
-                        (None, Some(h)) => (Some(h * ratio), Some(h), Some(ratio)),
-                        (None, None) => (Some(p.width), Some(p.height), Some(ratio)),
-                    };
+                    return (Some(p.width), Some(p.height), Some(ratio));
                 }
                 (
                     Some(w.unwrap_or(300.0)),

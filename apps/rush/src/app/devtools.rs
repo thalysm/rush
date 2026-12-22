@@ -61,6 +61,19 @@ pub(super) struct Pane {
     no_cache: bool,
 }
 
+impl Pane {
+    /// A aba vai para outra janela: solta a superfície do painel (lá ele
+    /// ganha uma do tamanho certo).
+    pub(super) fn conceal(&mut self) {
+        if let Some(h) = self.host.as_mut().filter(|_| self.shown) {
+            h.hide();
+        }
+        self.shown = false;
+        self.valid = false;
+        self.drag = None;
+    }
+}
+
 /// Quem atende um método do protocolo.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Route {
@@ -259,6 +272,17 @@ impl App {
 
     /// Mostra, redimensiona ou esconde os painéis (junto com as páginas) e
     /// religa o agente quando o processo da aba muda.
+    /// O processo é do painel de alguma aba desta janela?
+    pub(super) fn devtools_owns(&self, hid: u64) -> bool {
+        self.tabs.iter().any(|t| {
+            t.content
+                .as_ref()
+                .and_then(|c| c.devtools.as_ref())
+                .and_then(|p| p.host.as_ref())
+                .is_some_and(|h| h.id == hid)
+        })
+    }
+
     pub(super) fn devtools_sync(&mut self) {
         if self.tabs.is_empty() {
             return;
@@ -414,7 +438,7 @@ impl App {
                 self.redraw();
             }
             HostEvent::Msg(m) => self.devtools_message(tab, active, m),
-            HostEvent::Audio(_) | HostEvent::VideoFrame { .. } => {}
+            HostEvent::Audio(_) | HostEvent::VideoFrame { .. } | HostEvent::Hung(_) => {}
         }
         None
     }

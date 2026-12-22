@@ -18,6 +18,7 @@ use crate::internal_api;
 use crate::internal_pages;
 use crate::notify::Notice;
 use crate::permissions::{self, Kind, Setting};
+use crate::shortcuts::Action;
 use crate::workspaces::Workspaces;
 /// Começo da lista de permissões no painel do site.
 const SITE_PERMS_Y: f32 = 194.0;
@@ -164,6 +165,8 @@ pub(super) struct SitePanel {
     pub cookies: usize,
     pub perms: Vec<(Kind, Setting)>,
     pub cleared: bool,
+    /// O nome do site imita outro.
+    pub suspect: Option<crate::omnibox::Suspect>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,6 +186,12 @@ pub(super) enum MenuAction {
     DeleteWorkspace(u64),
     RemoveBookmark(u64),
     Open(String, bool),
+    /// A aba ganha uma janela só dela.
+    Detach(TabId),
+    ToWindow(TabId, winit::window::WindowId),
+    /// Item do menu principal: a mesma ação do atalho.
+    Act(Action),
+    Quit,
 }
 
 impl MenuAction {
@@ -203,8 +212,30 @@ impl MenuAction {
             MenuAction::DeleteWorkspace(_) | MenuAction::RemoveBookmark(_) => Icon::Close,
             MenuAction::Open(u, _) if u.starts_with("#folder") => Icon::Folder,
             MenuAction::Open(u, _) if u.starts_with("about:") => Icon::Star,
-            MenuAction::Open(_, true) => Icon::NewWindow,
+            MenuAction::Detach(_) | MenuAction::ToWindow(..) | MenuAction::Open(_, true) => {
+                Icon::NewWindow
+            }
             MenuAction::Open(..) => Icon::Globe,
+            MenuAction::Quit => Icon::Close,
+            MenuAction::Act(a) => match a {
+                Action::NewTab => Icon::Plus,
+                Action::NewWindow | Action::NewPrivateWindow => Icon::NewWindow,
+                Action::SearchTabs => Icon::Search,
+                Action::ReopenTab => Icon::Back,
+                Action::Bookmarks => Icon::Star,
+                Action::History => Icon::History,
+                Action::Downloads => Icon::Download,
+                Action::Find => Icon::FindInPage,
+                Action::Print => Icon::Print,
+                Action::ZoomIn => Icon::ZoomIn,
+                Action::ZoomOut => Icon::ZoomOut,
+                Action::ZoomReset => Icon::Search,
+                Action::Fullscreen => Icon::Fullscreen,
+                Action::ViewSource => Icon::Reader,
+                Action::Devtools => Icon::Extensions,
+                Action::ClearData => Icon::Shield,
+                _ => Icon::Settings,
+            },
         }
     }
 }
@@ -217,6 +248,7 @@ pub(super) struct MenuItem {
 pub(super) struct Menu {
     pub x: f32,
     pub y: f32,
+    pub w: f32,
     pub items: Vec<MenuItem>,
     pub hover: Option<usize>,
 }
@@ -252,6 +284,11 @@ pub(super) struct Extras {
     /// Endereço do aviso de certificado que a aba mostra.
     pub cert_errors: HashMap<TabId, String>,
     pub toasts: Vec<Toast>,
+    /// Busca de abas (`finder.rs`).
+    pub finder: Option<super::finder::Finder>,
+    /// "O Rush fechou sem avisar" (`rescue.rs`).
+    pub offer_restore: bool,
+    pub rescue_hover: Option<super::rescue::Act>,
     /// Item sob o mouse num painel (`id` do botão).
     pub hover: Option<u32>,
 }
@@ -269,6 +306,9 @@ impl Extras {
             popups: HashMap::new(),
             cert_errors: HashMap::new(),
             toasts: Vec::new(),
+            finder: None,
+            offer_restore: false,
+            rescue_hover: None,
             hover: None,
         }
     }
@@ -358,7 +398,7 @@ impl App {
         }
     }
 
-    fn push_toast(&mut self, title: String, body: String, tab: Option<TabId>, error: bool) {
+    pub(super) fn push_toast(&mut self, title: String, body: String, tab: Option<TabId>, error: bool) {
         self.x.toasts.push(Toast {
             title,
             body,
@@ -376,6 +416,8 @@ impl App {
 
     /// Uma página pediu para abrir um endereço.
     pub(super) fn on_open(&mut self, id: TabId, url: String, disposition: Disposition) {
+        // O clique do meio era num link: não é rolagem.
+        self.stop_autoscroll();
         let src = self
             .tabs
             .iter()
@@ -414,24 +456,15 @@ impl App {
         // marca `window.open` sem ativação (`Popup`) e o navegador confere a
         // ativação que ele mesmo viu (`popup_allowed`). Bloqueados vão para o
         // aviso "Pop-up bloqueado", que deixa abrir ou liberar o site.
-        if disposition != Disposition::Current {
-            let origin = permissions::origin_of(&src);
-            let site_allows = permissions::lock().setting(&origin, Kind::Popups) == Setting::Allow;
-            let gesture = disposition != Disposition::Popup && self.popup_allowed(id);
-            if self.cfg.s.content.block_popups && !site_allows && !gesture {
-                let list = self.x.popups.entry(id).or_default();
-                if !list.contains(&url) {
-                    list.push(url);
-                }
-                if list.len() > 10 {
-                    list.remove(0);
-                }
-                self.redraw();
-                return;
-            }
+        if disposition != Disposition::Current
+            && !self.popup_passes(id, &src, &url, disposition != Disposition::Popup)
+        {
+            return;
         }
         match disposition {
             Disposition::Background => self.new_background_tab(url),
+            Disposition::Foreground => self.new_tab(&url, false),
+            Disposition::NewWindow => self.shared.ask(windows::Request::NewWindow(vec![url])),
             Disposition::NewTab | Disposition::Popup => self.open_child_tab(id, &url),
             Disposition::Current => {
                 if self.tabs.get_mut(id).is_some() {
@@ -442,6 +475,63 @@ impl App {
     }
 
     /// Aba nova aberta pela página (`target=_blank`, `window.open`).
+    /// Uma aba ou janela nova pedida pela página pode abrir? Senão, entra no
+    /// aviso "Pop-up bloqueado".
+    fn popup_passes(&mut self, id: TabId, src: &str, url: &str, gesture: bool) -> bool {
+        let origin = permissions::origin_of(src);
+        let site_allows = permissions::lock().setting(&origin, Kind::Popups) == Setting::Allow;
+        let gesture = gesture && self.popup_allowed(id);
+        if !self.cfg.s.content.block_popups || site_allows || gesture {
+            return true;
+        }
+        let list = self.x.popups.entry(id).or_default();
+        if !list.iter().any(|u| u == url) {
+            list.push(url.to_string());
+        }
+        if list.len() > 10 {
+            list.remove(0);
+        }
+        self.redraw();
+        false
+    }
+
+    /// `window.open` da página: aba nova ou, se ela pediu tamanho, janela.
+    pub(super) fn on_open_window(
+        &mut self,
+        id: TabId,
+        child: u32,
+        url: String,
+        features: String,
+        gesture: bool,
+    ) {
+        let Some(src) = self.tabs.get(id).map(|t| t.url().to_string()) else {
+            return;
+        };
+        if !navigable(&url) || !self.popup_passes(id, &src, &url, gesture) {
+            // A página não fica esperando uma janela que não existe.
+            if let Some(h) = self.host_of_tab(id) {
+                h.send(&ToRenderer::WindowClosed(child));
+            }
+            return;
+        }
+        if super::windows::PopupFeatures::wants_window(&features) {
+            self.shared.ask(super::windows::Request::Popup {
+                opener: id,
+                child,
+                url,
+                features,
+            });
+        } else if super::windows::no_opener(&features) {
+            self.new_tab(&url, false);
+        } else {
+            self.open_child_tab(id, &url);
+            let last = self.tabs.active_mut();
+            if let Some(c) = last.content.as_mut() {
+                c.child_no = child;
+            }
+        }
+    }
+
     fn open_child_tab(&mut self, opener: TabId, url: &str) {
         self.new_tab(url, true);
         let child_id = self.tabs.active().id;
@@ -482,6 +572,7 @@ impl App {
             self.x.popups.remove(&id);
         }
         self.sync_tab_audio(id);
+        self.warn_lookalike(id, url);
         if self.x.site.as_ref().is_some_and(|s| s.url != url) && self.is_active(id) {
             self.x.site = None;
         }
@@ -572,6 +663,16 @@ impl App {
         if url.is_empty() || url.starts_with("about:") {
             return;
         }
+        if crate::profile::is_private() {
+            self.push_toast(
+                "Janela privada".into(),
+                "Favoritos só são gravados nas janelas normais.".into(),
+                None,
+                false,
+            );
+            self.redraw();
+            return;
+        }
         if self.x.bm_editor.is_some() {
             self.close_bookmark_editor();
             return;
@@ -639,6 +740,7 @@ impl App {
         self.close_panels();
         let host = display_host(&url).to_string();
         self.x.site = Some(SitePanel {
+            suspect: self.host_name(&url).suspect,
             origin: permissions::origin_of(&url),
             host,
             url,
@@ -727,6 +829,7 @@ impl App {
         self.x.dl_panel = false;
         self.x.menu = None;
         self.x.ws_rename = None;
+        self.x.finder = None;
     }
 
     /// O pedido de permissão que a aba mostra agora (do documento dela).
@@ -749,6 +852,10 @@ impl App {
             || self.x.dl_panel
             || self.x.menu.is_some()
             || self.x.ws_rename.is_some()
+            || self.x.finder.is_some()
+            || self.rescue_shown()
+            || self.autoscrolling()
+            || self.drop_at.is_some()
             || self.x.drag.as_ref().is_some_and(|d| d.active)
             || self.ctx_menu.is_some()
             || self.top.open
@@ -1175,7 +1282,15 @@ impl App {
                         let ir = Rect::new(row.x + 9.0, row.y + row.h / 2.0 - 8.0, 16.0, 16.0);
                         icons::draw(p, icon, ir, th.dim, &st, now);
                     }
-                    let label = p.ellipsize(&it.label, f, row.w - 44.0);
+                    let mut room = row.w - 44.0;
+                    if let Some(MenuAction::Act(a)) = &it.action {
+                        if let Some(h) = self.cfg.keymap.hint(*a) {
+                            let hw = p.measure(&h, small);
+                            p.text_in(row, row.right() - 10.0 - hw, &h, small, th.dim);
+                            room -= hw + 12.0;
+                        }
+                    }
+                    let label = p.ellipsize(&it.label, f, room);
                     p.text_in(row, row.x + 34.0, &label, f, col);
                 }
             }
@@ -1226,6 +1341,8 @@ impl App {
 
     /// Desenha os painéis (por cima de tudo).
     pub(super) fn paint_extras(&self, p: &mut Painter) {
+        self.paint_rescue(p);
+        self.paint_finder(p);
         let _ = self.panel_buttons(Some(p));
     }
 
@@ -1234,8 +1351,9 @@ impl App {
         if self.drag_move(x, y) {
             return true;
         }
+        let in_finder = self.finder_move(x, y) || self.rescue_move(x, y);
         let (areas, buttons) = self.panel_buttons(None);
-        let over = areas.iter().any(|a| a.contains(x, y));
+        let over = in_finder || areas.iter().any(|a| a.contains(x, y));
         let hover = buttons
             .iter()
             .rev()
@@ -1272,7 +1390,16 @@ impl App {
     /// Clique: painéis primeiro; depois botões próprios da barra lateral.
     pub(super) fn x_click(&mut self, button: MouseButton) -> bool {
         let (x, y) = self.mouse;
+        if self.finder_click(button) {
+            return true;
+        }
         let (areas, buttons) = self.panel_buttons(None);
+        if !areas.iter().any(|a| a.contains(x, y))
+            && self.x.menu.is_none()
+            && self.rescue_click(button)
+        {
+            return true;
+        }
         // Menu próprio.
         if let Some(m) = &self.x.menu {
             let g = self.geom();
@@ -1481,6 +1608,12 @@ impl App {
     /// Teclas: campos dos painéis e `Esc` (os atalhos ficam em `shortcuts.rs`).
     pub(super) fn x_key(&mut self, ev: &KeyEvent) -> bool {
         let ctrl = self.mods.control_key() || self.mods.super_key();
+        if self.x.finder.is_some() {
+            return self.finder_key(ev);
+        }
+        if self.x.menu.is_some() && self.menu_key(ev) {
+            return true;
+        }
         if let Some(ed) = self.x.bm_editor.as_mut() {
             match ed.name.key(ev, ctrl) {
                 FieldKey::Enter | FieldKey::Escape => self.close_bookmark_editor(),
@@ -1529,12 +1662,71 @@ impl App {
         false
     }
 
+    /// Setas, Enter e Tab num menu aberto.
+    fn menu_key(&mut self, ev: &KeyEvent) -> bool {
+        let Some(m) = self.x.menu.as_mut() else {
+            return false;
+        };
+        let n = m.items.len();
+        let ok = |i: usize| m.items[i].action.is_some();
+        let next = match &ev.logical_key {
+            Key::Named(NamedKey::ArrowDown | NamedKey::Tab) => {
+                let from = m.hover.map_or(0, |h| h + 1);
+                (0..n).map(|k| (from + k) % n).find(|&i| ok(i))
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                let from = m.hover.unwrap_or(0) + n - 1;
+                (0..n).map(|k| (from + n - k) % n).find(|&i| ok(i))
+            }
+            Key::Named(NamedKey::Enter) => {
+                let a = m.hover.and_then(|h| m.items[h].action.clone());
+                self.x.menu = None;
+                self.redraw();
+                if let Some(a) = a {
+                    self.run_menu_action(a);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        m.hover = next;
+        self.redraw();
+        true
+    }
+
+    /// Um painel com campo de texto está aberto?
+    pub(super) fn x_has_field(&self) -> bool {
+        self.x.bm_editor.is_some() || self.x.ws_rename.is_some() || self.x.finder.is_some()
+    }
+
+    /// Texto do IME para o campo de um painel aberto.
+    pub(super) fn x_commit_text(&mut self, s: &str) -> bool {
+        if let Some(f) = self.x.finder.as_mut() {
+            f.insert(s);
+            return true;
+        }
+        let f = match (self.x.bm_editor.as_mut(), self.x.ws_rename.as_mut()) {
+            (Some(ed), _) => &mut ed.name,
+            (None, Some((_, f))) => f,
+            _ => return false,
+        };
+        f.text.insert_str(f.cursor, s);
+        f.cursor += s.len();
+        true
+    }
+
     pub(super) fn open_menu(&mut self, x: f32, y: f32, items: Vec<MenuItem>) {
         self.close_panels();
         let (lw, lh) = self.logical_size();
         let h = items.len() as f32 * 30.0 + 12.0;
+        // Com atalhos à direita o menu é mais largo.
+        let wide = items
+            .iter()
+            .any(|i| matches!(i.action, Some(MenuAction::Act(_))));
+        let w = if wide { 306.0 } else { 236.0 };
         self.x.menu = Some(Menu {
-            x: x.min(lw - 240.0).max(4.0),
+            w,
+            x: x.min(lw - w - 4.0).max(4.0),
             y: y.min(lh - h - 4.0).max(4.0),
             items,
             hover: None,
@@ -1562,7 +1754,7 @@ fn ease_out(t: f32) -> f32 {
 }
 
 fn menu_rect(m: &Menu, _g: &Geom) -> Rect {
-    Rect::new(m.x, m.y, 236.0, m.items.len() as f32 * 30.0 + 12.0)
+    Rect::new(m.x, m.y, m.w, m.items.len() as f32 * 30.0 + 12.0)
 }
 
 pub(super) fn panel_bg(p: &mut Painter, r: Rect, radius: f32) {
@@ -1722,7 +1914,10 @@ fn paint_site_panel(p: &mut Painter, r: Rect, s: &SitePanel) {
     // Segurança.
     let secure = s.url.starts_with("https://");
     let trusted = s.cert.as_ref().map_or(true, |c| c.trusted);
-    let (color, title, detail) = if !secure {
+    let warn = s.suspect.as_ref().map(|w| w.short());
+    let (color, title, detail) = if let Some(w) = &warn {
+        (th.danger(), "Endereço suspeito", w.as_str())
+    } else if !secure {
         (
             th.warning(),
             "Conexão não segura",
@@ -1743,7 +1938,9 @@ fn paint_site_panel(p: &mut Painter, r: Rect, s: &SitePanel) {
     };
     let row = Rect::new(r.x + 12.0, r.y + 42.0, r.w - 24.0, 54.0);
     p.rrect(row, 10.0, color.fade(0.12));
-    let icon = if !secure {
+    let icon = if warn.is_some() {
+        Icon::Warning
+    } else if !secure {
         Icon::LockOpen
     } else if trusted {
         Icon::Lock

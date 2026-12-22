@@ -475,6 +475,7 @@
        { key: 'appearance.reduced_motion', type: 'switch', label: 'Reduzir animações', desc: 'Menos movimento na interface e rolagem sem suavização. As páginas também ficam sabendo (prefers-reduced-motion).' }]
     ] },
     { id: 'inicio', key: 'startup', ico: 'I', title: 'Ao iniciar', lead: 'O que abre quando o Rush começa e nas abas novas.', groups: [
+      [{ type: 'browser', label: 'Navegador padrão', desc: 'links padrão windows registrar html' }],
       [{ key: 'startup.mode', type: 'seg', label: 'Ao abrir o Rush', desc: 'Continuar de onde parou restaura as abas, a ordem e o histórico de cada uma.',
          options: [['home', 'Página inicial'], ['restore', 'Continuar de onde parei'], ['urls', 'Endereços específicos']] },
        { key: 'startup.urls', type: 'list', col: true, label: 'Endereços para abrir', placeholder: 'https://exemplo.com',
@@ -607,6 +608,40 @@
     return { el: el, update: function () { ver.textContent = 'Rush ' + M.version; prof.textContent = M.profile; prof.title = M.profile; } };
   }
 
+  // Navegador padrão: o Rush se registra no clique, e a escolha é feita na
+  // tela do Windows que abre em seguida.
+  function defaultBrowser() {
+    var note = h('span');
+    var make = h('div', { class: 'btn small primary', text: 'Tornar padrão…' });
+    var drop = h('div', { class: 'btn small', text: 'Tirar da lista do Windows' });
+    var acts = h('div', { class: 'inline' }, [drop, make]);
+    var el = h('div', { class: 'row' }, [h('div', { class: 'label' }, [h('b', { text: 'Navegador padrão' }), note]), acts]);
+    function draw(s) {
+      acts.style.display = s.supported ? '' : 'none';
+      drop.style.display = s.registered && !s.installed ? '' : 'none';
+      make.style.display = s.default ? 'none' : '';
+      note.textContent = !s.supported ? 'Escolha pelo sistema: aqui o Rush não sabe se registrar.'
+        : s.default ? 'Os links dos outros programas abrem no Rush.'
+        : s.registered && !s.here ? 'O Windows conhece outra cópia do Rush: ' + s.exe
+        : s.registered ? 'O Rush já está na lista do Windows. Falta escolher por lá.'
+        : 'Põe o Rush na lista do Windows e abre a tela de aplicativos padrão, onde você escolhe.';
+    }
+    function run(p, done) {
+      p.then(function (r) {
+        if (r.ok && r.value) draw(r.value);
+        toast(r.ok ? done : r.error, !r.ok);
+      });
+    }
+    make.addEventListener('click', function () { run(R.makeDefault(), 'Escolha o Rush na tela do Windows que abriu.'); });
+    drop.addEventListener('click', function () { run(R.unregisterBrowser(), 'O Rush saiu da lista do Windows.'); });
+    function refresh() { R.browserStatus().then(function (r) { if (r.ok) draw(r.value); }); }
+    refresh();
+    // A pessoa volta da tela do Windows com a escolha feita.
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) refresh(); });
+    return { el: el, update: function () {} };
+  }
+
   // Lista das decisões gravadas no perfil (permissions.json): uma linha por
   // site, cada permissão com Permitir/Bloquear e o × que revoga.
   function sitePermissions() {
@@ -699,6 +734,9 @@
             });
           } else if (item.type === 'about') {
             ctl = about();
+            row = ctl.el;
+          } else if (item.type === 'browser') {
+            ctl = defaultBrowser();
             row = ctl.el;
           } else if (item.type === 'permissions') {
             ctl = sitePermissions();

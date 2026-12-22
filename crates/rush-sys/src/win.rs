@@ -76,10 +76,21 @@ use windows_sys::Win32::System::Threading::{
 use crate::{ChildIo, Memory, Sandbox, SpawnOptions};
 
 /// Tela acesa, toasts e controles de mídia do sistema (WinRT).
-pub(crate) mod shell;
+mod drop;
 mod frame;
+mod links;
+mod registry;
+mod session_end;
+pub(crate) mod shell;
+pub use drop::DropTarget;
 pub use frame::{clear_frame, set_frame};
-pub use shell::{keep_display_on, register_app_identity, toast_close, toast_show, MediaControls};
+pub use links::{clear_jump_list, create_shortcut, set_jump_list};
+pub use registry::{associations_changed, open_default_apps, user_registry};
+pub use session_end::on_session_end;
+pub use shell::{
+    keep_display_on, message_box, post_key, process_alive, register_app_identity, set_process_app_id, toast_close,
+    toast_show, window_from_point, MediaControls,
+};
 
 /// EXCEPTION_NONCONTINUABLE.
 const EXCEPTION_NONCONTINUABLE: u32 = 1;

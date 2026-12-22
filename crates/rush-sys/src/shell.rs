@@ -138,6 +138,18 @@ mod imp {
         }
     }
 
+    pub fn open_system_uri(uri: &str) -> Result<(), String> {
+        let file = wide(std::ffi::OsStr::new(uri));
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        // SAFETY: textos UTF-16 terminados em zero, vivos durante a chamada.
+        let r = unsafe { ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null(), null(), 1) };
+        if r > 32 {
+            Ok(())
+        } else {
+            Err(format!("o Windows não abriu a tela (código {r})"))
+        }
+    }
+
     pub fn reveal_path(path: &Path) -> io::Result<()> {
         let p = path.to_string_lossy().replace('"', "");
         if path.exists() {
@@ -290,6 +302,14 @@ pub fn utc_offset_minutes(unix: u64) -> i32 {
 /// Abre o arquivo com o programa padrão do sistema.
 pub fn open_path(path: &Path) -> io::Result<()> {
     imp::open_path(path)
+}
+
+/// Abre uma tela do Windows (`ms-settings:…`). Só com endereços fixos do
+/// próprio Rush.
+#[cfg(windows)]
+pub(crate) fn open_system_uri(uri: &str) -> Result<(), String> {
+    debug_assert!(uri.starts_with("ms-settings:"));
+    imp::open_system_uri(uri)
 }
 
 /// Abre a pasta do arquivo com ele selecionado.

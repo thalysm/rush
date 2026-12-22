@@ -11,7 +11,7 @@ use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -20,6 +20,8 @@ pub const MAX_MESSAGE: usize = 64 << 20;
 /// Teto de um corpo de resposta ou de documento (sobra folga para o resto).
 pub const MAX_BODY: usize = MAX_MESSAGE - (1 << 20);
 /// Teto de uma URL (o mesmo do Chrome).
+/// Texto de uma queda do renderer.
+pub const MAX_PANIC: usize = 32 << 10;
 pub const MAX_URL: usize = 2 << 20;
 /// Teto de textos curtos (título, mensagem de erro, cookie, relatório).
 pub const MAX_TEXT: usize = 64 << 10;
@@ -137,6 +139,12 @@ pub enum InputEvent {
     TextInput(String),
     Paste(String),
     ScrollTo(f32),
+    /// Texto do IME: o provisório (troca o anterior) ou, com `commit`, o
+    /// definitivo.
+    Compose {
+        text: String,
+        commit: bool,
+    },
 }
 
 /// Viewport da página: tamanho em px CSS e escala (px físicos por px CSS).
@@ -277,6 +285,10 @@ pub enum Disposition {
     /// `window.open` sem gesto recente da pessoa: o navegador bloqueia
     /// (com aviso) a não ser que o site tenha permissão de pop-ups.
     Popup,
+    /// Shift+clique: uma janela nova.
+    NewWindow,
+    /// Ctrl+Shift+clique: aba nova na frente, sem ligação com esta.
+    Foreground,
 }
 
 /// Diagnóstico do motor para o rodapé.
@@ -314,6 +326,8 @@ pub const MAX_DEVTOOLS: usize = 16 << 20;
 /// Navegador → renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToRenderer {
+    /// Uma janela aberta por `window.open` desta página fechou.
+    WindowClosed(u32),
     /// Primeira mensagem, resposta ao `Hello`.
     Init {
         js: bool,
@@ -602,6 +616,15 @@ fn media_time(d: &mut Dec, allow_inf: bool) -> Result<f64> {
 }
 
 /// Evento de WebSocket no IPC (espelho de `rush_engine::SocketEvent`).
+/// O que uma página pode fazer com uma janela (`w.close()`…).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowOp {
+    Close,
+    Focus,
+    /// `w.location = url`.
+    Navigate(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WsEventMsg {
     Open {
@@ -694,6 +717,30 @@ pub enum ToBrowser {
     Open {
         url: String,
         disposition: Disposition,
+    },
+    /// Onde está o campo em que a pessoa compõe (px CSS da página), para o
+    /// IME pôr a lista de candidatos.
+    ComposeArea {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    /// O renderer está caindo: mensagem e pilha, para o registro local.
+    Panic(String),
+    /// `window.open`: a página chama a aba ou janela nova de `id`.
+    OpenWindow {
+        id: u32,
+        url: String,
+        /// O terceiro argumento, como veio (`"width=500,height=600"`).
+        features: String,
+        /// Houve um clique ou tecla há pouco.
+        gesture: bool,
+    },
+    /// A página mexe numa janela que abriu (`id`) ou nela mesma (0).
+    WindowOp {
+        id: u32,
+        op: WindowOp,
     },
     Reload,
     Pong(u64),
@@ -1056,6 +1103,11 @@ impl ToRenderer {
                         e.u8(11);
                         e.f32(*y);
                     }
+                    InputEvent::Compose { text, commit } => {
+                        e.u8(12);
+                        e.str(text);
+                        e.bool(*commit);
+                    }
                 }
                 e.finish()
             }
@@ -1248,6 +1300,11 @@ impl ToRenderer {
                 e.str(m);
                 e.finish()
             }
+            ToRenderer::WindowClosed(id) => {
+                let mut e = Enc::new(96);
+                e.u32(*id);
+                e.finish()
+            }
             ToRenderer::Prefs(p) => {
                 let mut e = Enc::new(65);
                 e.bool(p.js);
@@ -1426,6 +1483,10 @@ impl ToRenderer {
                     9 => InputEvent::TextInput(d.str(MAX_TEXT)?),
                     10 => InputEvent::Paste(d.str(MAX_TEXT)?),
                     11 => InputEvent::ScrollTo(d.f32_in(0.0, 1.0e9)?),
+                    12 => InputEvent::Compose {
+                        text: d.str(MAX_TEXT)?,
+                        commit: d.bool()?,
+                    },
                     _ => return Err(DecodeError("entrada desconhecida")),
                 };
                 ToRenderer::Input { seq, event }
@@ -1570,6 +1631,7 @@ impl ToRenderer {
             25 => ToRenderer::HistoryGo(d.u32()? as i32),
             26 => ToRenderer::Cdm(crate::eme::get_reply(&mut d)?),
             64 => ToRenderer::Privileged(d.str(MAX_PRIVILEGED)?),
+            96 => ToRenderer::WindowClosed(d.u32()?),
             80 => ToRenderer::Devtools(d.str(MAX_DEVTOOLS)?),
             65 => {
                 let js = d.bool()?;
@@ -1756,6 +1818,44 @@ impl ToBrowser {
                 let mut e = Enc::new(12);
                 e.str(url);
                 e.u8(*disposition as u8);
+                e.finish()
+            }
+            ToBrowser::Panic(text) => {
+                let mut e = Enc::new(99);
+                e.str(text);
+                e.finish()
+            }
+            ToBrowser::ComposeArea { x, y, w, h } => {
+                let mut e = Enc::new(98);
+                for v in [x, y, w, h] {
+                    e.f32(*v);
+                }
+                e.finish()
+            }
+            ToBrowser::OpenWindow {
+                id,
+                url,
+                features,
+                gesture,
+            } => {
+                let mut e = Enc::new(96);
+                e.u32(*id);
+                e.str(url);
+                e.str(features);
+                e.bool(*gesture);
+                e.finish()
+            }
+            ToBrowser::WindowOp { id, op } => {
+                let mut e = Enc::new(97);
+                e.u32(*id);
+                match op {
+                    WindowOp::Close => e.u8(0),
+                    WindowOp::Focus => e.u8(1),
+                    WindowOp::Navigate(u) => {
+                        e.u8(2);
+                        e.str(u);
+                    }
+                }
                 e.finish()
             }
             ToBrowser::Reload => Enc::new(13).finish(),
@@ -2210,7 +2310,31 @@ impl ToBrowser {
                     1 => Disposition::Background,
                     2 => Disposition::NewTab,
                     3 => Disposition::Popup,
+                    4 => Disposition::NewWindow,
+                    5 => Disposition::Foreground,
                     _ => return Err(DecodeError("destino inválido")),
+                },
+            },
+            99 => ToBrowser::Panic(d.str(MAX_PANIC)?),
+            98 => ToBrowser::ComposeArea {
+                x: d.f32_in(-1.0e6, 1.0e6)?,
+                y: d.f32_in(-1.0e6, 1.0e6)?,
+                w: d.f32_in(0.0, 1.0e6)?,
+                h: d.f32_in(0.0, 1.0e6)?,
+            },
+            96 => ToBrowser::OpenWindow {
+                id: d.u32()?,
+                url: d.str(MAX_URL)?,
+                features: d.str(4096)?,
+                gesture: d.bool()?,
+            },
+            97 => ToBrowser::WindowOp {
+                id: d.u32()?,
+                op: match d.u8()? {
+                    0 => WindowOp::Close,
+                    1 => WindowOp::Focus,
+                    2 => WindowOp::Navigate(d.str(MAX_URL)?),
+                    _ => return Err(DecodeError("operação de janela inválida")),
                 },
             },
             13 => ToBrowser::Reload,
