@@ -21,6 +21,7 @@
 //!   [`WebRuntime::run_animation_frame`], [`WebRuntime::click`]...), e
 //!   [`WebRuntime::next_wake_time`] diz quando acordar.
 
+mod autofill;
 mod canvas;
 mod compose;
 mod computed;
@@ -63,6 +64,7 @@ use rush_js::embed as E;
 use rush_js::{ConsoleLevel, JsError, Runtime, Value};
 use rush_style::{Position, StyleContext};
 
+pub use autofill::{Polled, Visible};
 pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
@@ -1293,6 +1295,9 @@ impl WebRuntime {
             Button::Right => 2,
         };
         self.inside(page, |rt| {
+            if b == 0 {
+                autofill::pressed(target);
+            }
             mouse_event(
                 rt,
                 "PointerEvent",
@@ -1422,6 +1427,9 @@ impl WebRuntime {
                     .or_else(|| s.doc.body())
                     .unwrap_or(NodeId::ROOT)
             });
+            if down && key == "Enter" {
+                autofill::entered(target);
+            }
             let t = wrap::wrap(rt, target);
             let init = rt.new_object();
             let k = rt.new_string(key);

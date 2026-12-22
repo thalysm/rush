@@ -330,6 +330,8 @@ pub struct Pumped {
     pub mutations: Vec<DomMutation>,
     /// Navegação pedida (`location.href = ...`).
     pub navigate: Option<(String, bool)>,
+    /// `navigate` é o envio de um formulário por `POST`: tipo e corpo.
+    pub post: Option<rush_ipc::PostBody>,
     /// `window.open` e o que a página fez com as janelas dela, em ordem.
     pub windows: Vec<NavRequest>,
     pub reload: bool,
@@ -509,8 +511,18 @@ impl PageJs {
         let t4 = Instant::now();
         for n in web.take_nav_requests() {
             match n {
-                NavRequest::Load { url, replace } => out.navigate = Some((url, replace)),
-                NavRequest::Post { url, .. } => out.navigate = Some((url, false)),
+                NavRequest::Load { url, replace } => {
+                    out.navigate = Some((url, replace));
+                    out.post = None;
+                }
+                NavRequest::Post {
+                    url,
+                    content_type,
+                    body,
+                } => {
+                    out.navigate = Some((url, false));
+                    out.post = Some(rush_ipc::PostBody { content_type, body });
+                }
                 w @ (NavRequest::Window { .. } | NavRequest::WindowOp { .. }) => {
                     out.windows.push(w)
                 }

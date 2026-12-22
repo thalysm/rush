@@ -242,6 +242,13 @@ impl Privacy {
     }
 }
 
+/// Senhas e preenchimento (os dados ficam no cofre, não aqui).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Autofill {
+    pub offer_save: bool,
+    pub passwords: bool,
+    pub addresses: bool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Downloads {
@@ -293,6 +300,7 @@ pub struct Settings {
     pub search: Search,
     pub content: Content,
     pub privacy: Privacy,
+    pub autofill: Autofill,
     pub downloads: Downloads,
     pub performance: Performance,
     pub devtools: Devtools,
@@ -364,6 +372,11 @@ impl Default for Settings {
                 adblock: AdblockLevel::Off,
                 adblock_lists: Vec::new(),
                 adblock_off_sites: Vec::new(),
+            },
+            autofill: Autofill {
+                offer_save: true,
+                passwords: true,
+                addresses: true,
             },
             downloads: Downloads {
                 dir: String::new(),
@@ -686,6 +699,11 @@ impl Settings {
                     1000,
                 ),
             },
+            autofill: Autofill {
+                offer_save: rd_bool(j, "autofill", "offer_save", d.autofill.offer_save),
+                passwords: rd_bool(j, "autofill", "passwords", d.autofill.passwords),
+                addresses: rd_bool(j, "autofill", "addresses", d.autofill.addresses),
+            },
             downloads: Downloads {
                 dir: rd_str(j, "downloads", "dir", "", |s| s.len() <= 1024),
                 ask: rd_bool(j, "downloads", "ask", false),
@@ -799,6 +817,13 @@ impl Settings {
         pr.set("adblock_lists", strs(&p.adblock_lists));
         pr.set("adblock_off_sites", strs(&p.adblock_off_sites));
         root.set("privacy", pr);
+
+        let a = &self.autofill;
+        let mut af = Json::obj();
+        af.set("offer_save", Json::Bool(a.offer_save));
+        af.set("passwords", Json::Bool(a.passwords));
+        af.set("addresses", Json::Bool(a.addresses));
+        root.set("autofill", af);
 
         let mut dl = Json::obj();
         dl.set("dir", Json::str(&self.downloads.dir));

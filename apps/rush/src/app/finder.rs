@@ -74,6 +74,7 @@ impl App {
             items.push(act(A::ViewSource, "Ver código-fonte"));
         }
         items.push(act(A::Devtools, "Ferramentas de desenvolvedor"));
+        items.push(act(A::Passwords, "Senhas e endereços"));
         items.push(act(A::ClearData, "Limpar dados de navegação…"));
         items.push(act(A::Settings, "Configurações"));
         items.push(sep());

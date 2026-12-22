@@ -3080,7 +3080,7 @@ fn form_tag(rt: &mut Runtime, this: Value) -> Result<(NodeId, String), Value> {
     Ok((id, t))
 }
 
-fn input_type(s: &State, id: NodeId) -> String {
+pub(crate) fn input_type(s: &State, id: NodeId) -> String {
     let t = s
         .doc
         .element(id)
@@ -3164,14 +3164,14 @@ fn set_type(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
 }
 
 /// Opções de um `<select>` (inclusive dentro de `<optgroup>`).
-fn options_of(s: &State, id: NodeId) -> Vec<NodeId> {
+pub(crate) fn options_of(s: &State, id: NodeId) -> Vec<NodeId> {
     s.doc
         .descendants(id)
         .filter(|&d| s.doc.is_tag(d, "option"))
         .collect()
 }
 
-fn option_value(s: &State, id: NodeId) -> String {
+pub(crate) fn option_value(s: &State, id: NodeId) -> String {
     match s.doc.element(id).and_then(|e| e.attr("value")) {
         Some(v) => v.to_string(),
         None => s
@@ -3354,6 +3354,14 @@ pub(crate) fn input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         items.push(rt.new_array(&[name, mime, bytes_arr, lm]));
     }
     Ok(rt.new_array(&items))
+}
+
+/// `formSubmitting(form)`: logo antes do evento `submit`, que a página pode
+/// cancelar para mandar o login por `fetch`.
+pub(crate) fn form_submitting(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = this_node(rt, arg(args, 0))?;
+    crate::autofill::submitting(id);
+    Ok(Value::Undefined)
 }
 
 /// `formSubmit(form, botão|null)`: o envio de verdade, sem o evento.
@@ -3796,6 +3804,7 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
 
 fn form_submit(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
+    crate::autofill::submitting(id);
     submit_form(rt, id, None);
     Ok(Value::Undefined)
 }

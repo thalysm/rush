@@ -235,34 +235,6 @@ fn tag_prop(p: TagProp) -> Prop {
     }
 }
 
-/// O layout lê este atributo direto do documento: ele muda o que se desenha
-/// (o texto de um campo, a marca de uma caixa) sem mudar estilo nenhum.
-fn draws_attr(name: &str) -> bool {
-    [
-        "value",
-        "placeholder",
-        "checked",
-        "selected",
-        "type",
-        "size",
-        "rows",
-        "cols",
-        "colspan",
-        "rowspan",
-        "start",
-        "src",
-        "srcset",
-        "poster",
-        "controls",
-        "alt",
-        "width",
-        "height",
-        "label",
-    ]
-    .iter()
-    .any(|a| name.eq_ignore_ascii_case(a))
-}
-
 impl Live {
     /// Estilos, animações (começando em `now`) e layout de `page`.
     pub fn new(page: &Page, width: f32, height: f32, m: &dyn TextMeasurer, now: f64) -> Live {
@@ -391,10 +363,12 @@ impl Live {
     ) {
         let doc = &page.doc;
         self.layout_cache.invalidate_node(doc, node);
-        if detail.is_some_and(|d| draws_attr(&d.name)) {
+        let style_only = detail.is_some_and(|d| d.name.eq_ignore_ascii_case("style"));
+        // O estilo pode ficar igual e o desenho não: o texto de um campo é
+        // o atributo `value`, a figura é o `src`.
+        if detail.is_some_and(|d| laid_out(page, node, &d.name)) {
             self.stale = true;
         }
-        let style_only = detail.is_some_and(|d| d.name.eq_ignore_ascii_case("style"));
         let scope = if self.sheets_changed {
             // A cascata inteira já vem aí.
             rush_style::Scope::Node
@@ -2326,6 +2300,47 @@ fn has_border(s: &ComputedStyle) -> bool {
     (0..4).any(|i| s.border_width[i] > 0.0 && s.border_style[i])
 }
 
+/// O layout lê este atributo direto do elemento (não pelo estilo)?
+fn laid_out(page: &Page, node: NodeId, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let svg = page.doc.tag(node) == Some("svg") || inside_svg(page, node);
+    if svg && !matches!(&*name, "class" | "style" | "id") {
+        return !name.starts_with("data-") && !name.starts_with("aria-");
+    }
+    matches!(
+        &*name,
+        "value"
+            | "placeholder"
+            | "checked"
+            | "selected"
+            | "type"
+            | "label"
+            | "min"
+            | "max"
+            | "size"
+            | "rows"
+            | "cols"
+            | "multiple"
+            | "src"
+            | "srcset"
+            | "sizes"
+            | "srcdoc"
+            | "alt"
+            | "poster"
+            | "controls"
+            | "width"
+            | "height"
+            | "colspan"
+            | "rowspan"
+            | "span"
+            | "start"
+            | "reversed"
+            | "href"
+            | "target"
+            | "download"
+    )
+}
+
 fn inside_svg(page: &Page, n: NodeId) -> bool {
     svg_root(page, n).is_some()
 }
@@ -2679,6 +2694,27 @@ mod tests {
         for n in p.doc.descendants(NodeId::ROOT) {
             assert_eq!(l.base.get(n), full.get(n));
         }
+    }
+
+    #[test]
+    fn typed_text_shows_even_when_no_style_changes() {
+        let mut p = page("<input id=i placeholder=Nome><p>texto</p>");
+        let i = el(&p, "i");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let mut change = |p: &mut Page, name: &str, v: &str| {
+            let pos = p.doc.journal_pos();
+            p.doc.set_attr(i, name, v);
+            for c in p.doc.changes_since(pos).unwrap().to_vec() {
+                if let rush_dom::Change::Attr { node, detail, .. } = c {
+                    l.invalidate_change(p, node, detail.as_deref());
+                }
+            }
+            l.frame(p, 5.0, view, &Mono).full
+        };
+        assert!(change(&mut p, "value", "Ana"));
+        // Atributo que ninguém desenha: sem layout.
+        assert!(!change(&mut p, "data-x", "1"));
     }
 
     #[test]

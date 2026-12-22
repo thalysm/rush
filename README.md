@@ -54,6 +54,11 @@ Situação em 21 de dezembro de 2026.
 - Imprimir e salvar como PDF, com pré-visualização e texto pesquisável.
 - Bloqueador de anúncios e rastreadores, modo leitura com voz (`F9`) e leitor
   de PDF na própria aba.
+- Senhas e endereços num cofre cifrado do perfil (`Ctrl Shift L`): o Rush oferece
+  salvar depois do login, preenche só quando você escolhe no menu do campo, gera
+  senhas fortes e importa e exporta CSV.
+- Importar favoritos e histórico do Chrome, Edge, Brave, Opera, Vivaldi e Firefox,
+  com prévia e desfazer.
 - Ferramentas de desenvolvedor (`F12`): elementos e estilos, console, fontes com
   depurador, rede, armazenamento, desempenho e tela responsiva.
 - Captura de tela (`Ctrl Shift S`): elemento, área livre, área visível ou a página
@@ -70,8 +75,7 @@ Situação em 21 de dezembro de 2026.
 
 **Na fila**
 
-- Senhas e preenchimento automático, importação de outros navegadores,
-  acessibilidade, corretor e tradução.
+- Acessibilidade, corretor e tradução. Cartões no preenchimento automático.
 - WebRTC, Web Audio, composição por GPU, HTTP/3, extensões e atualização
   automática.
 
@@ -97,6 +101,8 @@ O detalhe de cada frente está em [docs/plano-completo.md](docs/plano-completo.m
 | Modo leitura (`F9`; o ícone só aparece em artigos) | próprio (`rush-reader`: extração, HTML limpo, tempo de leitura; `about:reader`) |
 | Privacidade: DNS sobre HTTPS, cookies de terceiros por site, links sem `utm_*`/`fbclid`/`gclid` | próprio (`rush-net`, [ADR 0016](docs/adr/0016-privacidade-na-rede.md)); desligados de fábrica |
 | Leitor de PDF: miniaturas, sumário, busca, seleção, senha, impressão | próprio (`rush-pdfview`, [ADR 0015](docs/adr/0015-leitor-de-pdf.md)); cifra pela CNG do Windows |
+| Cofre de senhas e endereços | formato próprio (`rush-vault`, [ADR 0017](docs/adr/0017-cofre-de-senhas.md)); chave pela DPAPI e AES-GCM pela CNG do Windows |
+| Leitura do histórico de outros navegadores (SQLite, com WAL) | própria, só leitura (`apps/rush/src/import/sqlite.rs`) |
 | Demux de MP4 e MP4 fragmentado | próprio (`rush-media`) |
 | Processos isolados com sandbox e protocolo próprio entre eles | próprio (`rush-ipc`, `rush-sys`) |
 | Impressão: `@media print`, `@page`, paginação, escritor de PDF vetorial (texto pesquisável) | próprio (`rush-engine::print`, `rush-pdf`); impressoras pelo GDI do Windows |
@@ -208,6 +214,8 @@ Para rodar o test262 oficial no `rush-js`, veja `crates/rush-js/tools/t262.py`.
 | `F12` / `Ctrl Shift I` | ferramentas de desenvolvedor |
 | `Ctrl D` | favoritar a página |
 | `Ctrl H` / `Ctrl J` | histórico / downloads |
+| `Ctrl Shift L` | senhas e endereços |
+| `F6` com a oferta de salvar senha aberta | leva o teclado até ela |
 | `Ctrl ,` | configurações |
 | `Ctrl B` | modo compacto (esconde a barra lateral) |
 | `F11` | tela cheia |
@@ -249,6 +257,7 @@ crates/
   rush-net         rede (HTTP/1.1, HTTP/2, TLS do sistema, cookies, cache)
   rush-filter      bloqueador: listas de filtros e índice de regras
   rush-reader      modo leitura: acha o artigo e o reescreve em HTML limpo
+  rush-vault       cofre de senhas e endereços
   rush-storage     armazenamento persistente (IndexedDB, Cache API)
   rush-text        fontes do sistema e escolha de face
   rush-image       imagens (PNG, JPEG, GIF, WebP)
@@ -281,6 +290,9 @@ As decisões de arquitetura estão em [docs/adr](docs/adr) e o plano em
 - `<iframe>`: na impressão e no PDF saem vazios, e um quadro da mesma origem da
   página não dá acesso ao documento dele.
 - Sem extensões e sem sincronização de contas.
+- As senhas ficam presas ao usuário do Windows: o cofre não abre em outra conta
+  nem depois de reinstalar o sistema. Para levar a outro lugar, exporte o CSV
+  (que fica sem proteção). O preenchimento não entra em `iframe`.
 - DRM: EME com Clear Key e, no Windows, PlayReady (SL2000/SL3000) pelo
   Media Foundation do sistema — o vídeo protegido não aparece em capturas
   de tela, por desenho. Teste local em [bench/drm](bench/drm).

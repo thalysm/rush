@@ -185,7 +185,11 @@ impl Session {
             let m = match ev {
                 HostEvent::Gone(reason) => return Err(reason),
                 HostEvent::Msg(m) => m,
-                HostEvent::VideoFrame { .. } | HostEvent::Audio | HostEvent::Hung(_) => continue,
+                HostEvent::VideoFrame { .. }
+                | HostEvent::Audio
+                | HostEvent::Hung(_)
+                | HostEvent::Form { .. }
+                | HostEvent::Fill { .. } => continue,
                 HostEvent::Frame(hid, ev) => {
                     if let HostEvent::Msg(ToBrowser::Captured {
                         width,

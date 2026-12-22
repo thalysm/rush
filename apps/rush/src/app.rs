@@ -38,6 +38,7 @@ mod badges;
 mod device;
 mod devtools;
 mod dropin;
+mod fill;
 mod finder;
 mod frames;
 mod ime;
@@ -810,6 +811,21 @@ impl App {
         self.navigate_with(id, url, push, None);
     }
 
+    /// Formulário enviado por `POST` pela página (o tipo do corpo e a
+    /// origem já foram conferidos no `Host`).
+    fn on_form(
+        &mut self,
+        id: TabId,
+        url: String,
+        post: rush_ipc::PostBody,
+        from: (String, Option<String>),
+    ) {
+        let l = url.to_ascii_lowercase();
+        if l.starts_with("http://") || l.starts_with("https://") {
+            self.navigate_with(id, url, true, Some((post, from)));
+        }
+    }
+
     /// `post`: corpo de um formulário, com o endereço e a origem de quem o
     /// enviou.
     fn navigate_with(&mut self, id: TabId, url: String, push: bool, post: Option<frames::Form>) {
@@ -1051,6 +1067,7 @@ impl App {
         self.cfg.mark_session();
         self.x.popups.remove(&id);
         self.x.cert_errors.remove(&id);
+        self.fill_forget_tab(id);
         if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
             crate::permissions::lock().dismiss_host(hid, None);
         }
@@ -1102,6 +1119,7 @@ impl App {
             }
         }
         self.close_shot();
+        self.close_fill_menu();
         // Os pixels guardados eram da aba anterior.
         self.page_valid = false;
         self.hover_link = None;
@@ -1260,6 +1278,8 @@ impl App {
                 }
             }
             HostEvent::Msg(m) => self.on_message(id, active, m),
+            HostEvent::Form { url, post, from } => self.on_form(id, url, post, from),
+            HostEvent::Fill { origin, event } => self.on_fill(id, hid, origin, event),
             HostEvent::Audio => self.on_frame_audio(id),
             HostEvent::Frame(from, ev) => self.on_frame_event(id, active, from, *ev),
             HostEvent::FrameDoc(d) => self.on_frame_doc(id, active, *d),
@@ -1507,6 +1527,8 @@ impl App {
                 op,
             }),
             ToBrowser::Reload => self.reload_tab(id),
+            // Conferidos no `Host`, que os entrega com a origem da trava.
+            ToBrowser::Fill(_) | ToBrowser::NavigatePost { .. } => {}
             ToBrowser::Stats(s) => {
                 if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
                     c.stats = s;
@@ -2287,7 +2309,10 @@ impl App {
             Hit::Home => self.go_home(),
             Hit::Settings => self.open_settings(),
             Hit::Downloads => self.toggle_downloads_panel(),
-            Hit::Page => page_click(self, Button::Left),
+            Hit::Page => {
+                page_click(self, Button::Left);
+                self.fill_clicked((x - card.x) / zoom, (y - card.y) / zoom);
+            }
             // Vazio da barra lateral e respiro em volta do cartão: movem a
             // janela, que não tem barra de título.
             Hit::None if !card.contains(x, y) => self.drag_window(),
@@ -3156,7 +3181,7 @@ impl App {
         }
         self.poll_settings();
         // Notificações, pulso dos downloads e painéis: o próprio prazo.
-        let extra = [self.extras_deadline(), self.shot_deadline()]
+        let extra = [self.extras_deadline(), self.shot_deadline(), self.fill_deadline()]
             .into_iter()
             .flatten()
             .min();
@@ -3225,6 +3250,7 @@ impl App {
             WindowEvent::CloseRequested => self.request_close_window(),
             WindowEvent::Resized(_) => {
                 self.note_bounds();
+                self.close_fill_menu();
                 self.redraw();
             }
             WindowEvent::Moved(_) => self.note_bounds(),
@@ -3275,8 +3301,14 @@ impl App {
                 ..
             } => self.on_mouse_release(button),
             WindowEvent::Ime(ev) => self.on_ime(ev),
+            WindowEvent::Focused(true) => {
+                if let Some(h) = self.win.as_ref().and_then(|w| window_hwnd(&w.window)) {
+                    crate::passwords::note_window(h);
+                }
+            }
             WindowEvent::Focused(false) => {
                 self.stop_autoscroll();
+                self.close_fill_menu();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.stop_autoscroll();
@@ -3302,6 +3334,9 @@ impl App {
 impl App {
     /// Roda do mouse: captura de tela, painel ou página, nessa ordem.
     fn on_wheel(&mut self, dy: f32, smooth: bool) {
+        if self.fill_wheel(dy) {
+            return;
+        }
         if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
             return;
         }

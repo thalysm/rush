@@ -13,6 +13,7 @@
 //! adaptador `rush-sys`.
 
 pub mod eme;
+pub mod fill;
 pub mod frames;
 pub mod msg;
 pub mod platform;
@@ -23,6 +24,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
 
+pub use fill::*;
 pub use msg::*;
 pub use platform::{PVal, PermissionKind, PermissionState};
 pub use shot::*;

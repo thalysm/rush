@@ -392,6 +392,7 @@ impl App {
             "cache" => self.loader.net.clear_cache(),
             "history" => {
                 crate::history::lock().remove_range(0, u64::MAX);
+                crate::import::history_cleared();
                 crate::notify::send(crate::notify::Notice::History);
                 self.omni.clear();
                 self.shared.closed.borrow_mut().clear();
@@ -488,6 +489,7 @@ impl App {
             Action::History => self.open_internal("about:history"),
             Action::Downloads => self.open_internal("about:downloads"),
             Action::Bookmarks => self.open_internal("about:bookmarks"),
+            Action::Passwords => self.open_internal(crate::passwords::page::PAGE),
             Action::ClearData => self.open_internal("about:history#limpar"),
             Action::MuteTab => {
                 if !self.tabs.is_empty() {

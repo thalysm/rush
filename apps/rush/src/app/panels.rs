@@ -254,6 +254,7 @@ impl MenuAction {
                 Action::ViewSource => Icon::Reader,
                 Action::Devtools => Icon::Extensions,
                 Action::ClearData => Icon::Shield,
+                Action::Passwords => Icon::Key,
                 _ => Icon::Settings,
             },
         }
@@ -306,6 +307,8 @@ pub(super) struct Extras {
     pub toasts: Vec<Toast>,
     /// Busca de abas (`finder.rs`).
     pub finder: Option<super::finder::Finder>,
+    /// Senhas e endereços (`fill.rs`).
+    pub fill: super::fill::FillUi,
     /// "O Rush fechou sem avisar" (`rescue.rs`).
     pub offer_restore: bool,
     pub rescue_hover: Option<super::rescue::Act>,
@@ -327,6 +330,7 @@ impl Extras {
             cert_errors: HashMap::new(),
             toasts: Vec::new(),
             finder: None,
+            fill: Default::default(),
             offer_restore: false,
             rescue_hover: None,
             hover: None,
@@ -626,6 +630,7 @@ impl App {
         if self.x.popups.contains_key(&id) {
             self.x.popups.remove(&id);
         }
+        self.fill_committed(id);
         self.sync_tab_audio(id);
         self.warn_lookalike(id, url);
         if self.x.site.as_ref().is_some_and(|s| s.url != url) && self.is_active(id) {
@@ -921,6 +926,7 @@ impl App {
         self.x.menu = None;
         self.x.ws_rename = None;
         self.x.finder = None;
+        self.close_fill_menu();
     }
 
     /// O pedido de permissão que a aba mostra agora (do documento dela).
@@ -945,6 +951,7 @@ impl App {
             || self.x.ws_rename.is_some()
             || self.x.finder.is_some()
             || self.rescue_shown()
+            || self.fill_shown()
             || self.autoscrolling()
             || self.drop_at.is_some()
             || self.x.drag.as_ref().is_some_and(|d| d.active)
@@ -1445,6 +1452,7 @@ impl App {
     /// Desenha os painéis (por cima de tudo).
     pub(super) fn paint_extras(&self, p: &mut Painter) {
         self.paint_rescue(p);
+        self.paint_fill(p);
         self.paint_finder(p);
         let _ = self.panel_buttons(Some(p));
     }
@@ -1454,7 +1462,7 @@ impl App {
         if self.drag_move(x, y) {
             return true;
         }
-        let in_finder = self.finder_move(x, y) || self.rescue_move(x, y);
+        let in_finder = self.finder_move(x, y) || self.fill_move(x, y) || self.rescue_move(x, y);
         let (areas, buttons) = self.panel_buttons(None);
         let over = in_finder || areas.iter().any(|a| a.contains(x, y));
         let hover = buttons
@@ -1499,7 +1507,7 @@ impl App {
         let (areas, buttons) = self.panel_buttons(None);
         if !areas.iter().any(|a| a.contains(x, y))
             && self.x.menu.is_none()
-            && self.rescue_click(button)
+            && (self.fill_click(button) || self.rescue_click(button))
         {
             return true;
         }
@@ -1726,6 +1734,9 @@ impl App {
             return self.finder_key(ev);
         }
         if self.x.menu.is_some() && self.menu_key(ev) {
+            return true;
+        }
+        if self.x.menu.is_none() && self.fill_key(&ev.logical_key) {
             return true;
         }
         if let Some(ed) = self.x.bm_editor.as_mut() {

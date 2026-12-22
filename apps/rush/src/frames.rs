@@ -1448,6 +1448,8 @@ impl Frames {
         match ev {
             HostEvent::Gone(reason) => self.on_gone(env, root, id, reason, &mut out),
             HostEvent::Msg(m) => return self.on_message(env, root, id, m),
+            // O `Host` já não os entrega de um quadro.
+            HostEvent::Form { .. } | HostEvent::Fill { .. } => {}
             HostEvent::VideoFrame { media, image } => {
                 let r = self.nodes.get_mut(&id).and_then(|n| {
                     let v = n.videos.iter_mut().find(|v| v.id == media)?;

@@ -43,6 +43,8 @@ rush-ipc = { path = "crates/rush-ipc" }
 rush-sys = { path = "crates/rush-sys" }
 # Armazenamento das páginas (IndexedDB, Cache API, cota)
 rush-storage = { path = "crates/rush-storage" }
+# Cofre do perfil: senhas e endereços cifrados (ADR 0017)
+rush-vault = { path = "crates/rush-vault" }
 # Impressão: escritor de PDF próprio
 rush-pdf = { path = "crates/rush-pdf" }
 rush-pdfview = { path = "crates/rush-pdfview" }

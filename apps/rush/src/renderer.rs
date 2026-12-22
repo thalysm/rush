@@ -497,6 +497,7 @@ impl Surface {
     }
 }
 
+mod autofill;
 mod debug;
 mod devtools;
 mod frames;
@@ -618,6 +619,7 @@ struct Renderer {
     shot: shot::Shot,
     /// `<iframe>` em outros processos (`renderer/frames.rs`).
     frames: frames::Side,
+    fill: autofill::Autofill,
     out: Arc<Out>,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
@@ -828,6 +830,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         rehover: false,
         shot: shot::Shot::default(),
         frames: frames::Side::default(),
+        fill: autofill::Autofill::default(),
         epoch: Instant::now(),
         clock: FrameClock::new(120.0),
         capture: None,
@@ -1143,6 +1146,7 @@ impl Renderer {
             }
             self.apply_dom_changes();
             self.maybe_frame();
+            self.fill_tick();
             self.queue_dynamic_images();
             if let Some(pr) = self.profile.as_mut() {
                 pr.js += t1 - t0;
@@ -1382,6 +1386,7 @@ impl Renderer {
             }
             ToRenderer::Devtools(msg) => self.devtools_message(&msg),
             ToRenderer::Frames(m) => self.frames_message(m),
+            ToRenderer::Fill(c) => self.fill_command(&c),
             ToRenderer::Reader(msg) => self.reader_message(&msg),
             ToRenderer::Commit(c) => self.commit(c),
             ToRenderer::Resize { view, surface } => {
@@ -1803,6 +1808,7 @@ impl Renderer {
         if nav != self.nav {
             return;
         }
+        self.fill = autofill::Autofill::start(nav);
         let mut error = error;
         let mut page = match result {
             Ok(p) => *p,
@@ -2206,6 +2212,7 @@ impl Renderer {
         if let Some(u) = out.url {
             self.out.send(&ToBrowser::HistoryPush(u));
         }
+        self.fill.leaving |= out.navigate.is_some();
         if out.navigate.is_none() && out.reload {
             self.out.send(&ToBrowser::Reload);
         }
@@ -2246,7 +2253,12 @@ impl Renderer {
         }
         self.send_media_cmds(out.media_commands);
         if let Some((url, replace)) = out.navigate {
-            self.go(url, replace);
+            match out.post {
+                Some(post) => {
+                    self.out.send(&ToBrowser::NavigatePost { url, post });
+                }
+                None => self.go(url, replace),
+            }
         }
         self.frames_flush();
         for m in pdf_messages {
@@ -2347,6 +2359,15 @@ impl Renderer {
         // Congelada para a captura de tela: só rola.
         if self.shot.frozen() && !matches!(ev, InputEvent::Wheel { .. } | InputEvent::ScrollTo(_)) {
             return;
+        }
+        if matches!(
+            ev,
+            InputEvent::Click { .. }
+                | InputEvent::MouseDown { .. }
+                | InputEvent::KeyDown { .. }
+                | InputEvent::Compose { .. }
+        ) {
+            self.fill.urgent = true;
         }
         // Modo "selecionar elemento" das ferramentas de desenvolvedor: o
         // ponteiro é delas até o botão soltar.
@@ -4374,6 +4395,7 @@ mod tests {
             rehover: false,
             shot: shot::Shot::default(),
         frames: frames::Side::default(),
+            fill: autofill::Autofill::default(),
             epoch: Instant::now(),
             clock: FrameClock::new(60.0),
             capture: None,

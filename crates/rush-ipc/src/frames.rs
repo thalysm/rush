@@ -171,12 +171,7 @@ pub enum FrameSource {
     },
 }
 
-/// Corpo de um formulário enviado por `POST`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PostBody {
-    pub content_type: String,
-    pub body: Vec<u8>,
-}
+pub use crate::msg::PostBody;
 
 /// Onde a caixa de um quadro está na superfície da página.
 #[derive(Clone, Debug, PartialEq)]

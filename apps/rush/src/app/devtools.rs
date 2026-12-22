@@ -475,6 +475,8 @@ impl App {
             HostEvent::Audio
             | HostEvent::VideoFrame { .. }
             | HostEvent::Hung(_)
+            | HostEvent::Form { .. }
+            | HostEvent::Fill { .. }
             | HostEvent::Frame(..)
             | HostEvent::FrameDoc(_) => {}
         }

@@ -2222,6 +2222,7 @@
   function submitForm(form, submitter, checked) {
     var novalidate = form.hasAttribute('novalidate') || !!submitter && submitter.hasAttribute('formnovalidate');
     if (!checked && !novalidate && !reportForm(form)) return;
+    N.formSubmitting(form);
     trustedFlag = true;
     var e;
     try { e = new G.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter || null }); } finally { trustedFlag = false; }

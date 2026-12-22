@@ -87,6 +87,10 @@ pub enum Icon {
     Warning,
     /// Escudo (rastreadores); `active` desenha o visto.
     Shield,
+    /// Chave (senhas).
+    Key,
+    /// Pessoa (endereços e contatos).
+    Person,
     /// Download; `progress` mostra o anel, `burst` faz a seta cair.
     Download,
     Settings,
@@ -141,7 +145,7 @@ pub enum Icon {
 
 impl Icon {
     /// Todos os ícones (para a folha de conferência e testes).
-    pub const ALL: [Icon; 48] = [
+    pub const ALL: [Icon; 50] = [
         Icon::Back,
         Icon::Forward,
         Icon::Reload,
@@ -152,6 +156,8 @@ impl Icon {
         Icon::LockOpen,
         Icon::Warning,
         Icon::Shield,
+        Icon::Key,
+        Icon::Person,
         Icon::Download,
         Icon::Settings,
         Icon::Plus,
@@ -1082,6 +1088,27 @@ fn paint_icon(pen: &mut Pen, icon: Icon, st: &IconState, t: f32) {
                     pen.stroke(&poly(&pts, false));
                 }
             });
+        }
+        Icon::Key => {
+            // Gira um pouco, como quem abre.
+            pen.with(rot(-10.0 * st.hover, 8.2, 15.8), |pen| {
+                let mut bow = Path::new();
+                bow.circle(8.2, 15.8, 4.6);
+                pen.body(&bow);
+                pen.stroke(&line((11.5, 12.5), (20.0, 4.0)));
+                pen.stroke(&poly(&[(16.2, 7.8), (18.9, 10.5)], false));
+            });
+        }
+        Icon::Person => {
+            let mut head = Path::new();
+            head.circle(12.0, 8.2 - 0.5 * st.hover, 3.9);
+            pen.body(&head);
+            let mut body = Path::new();
+            body.move_to(4.6, 20.0)
+                .cubic_to(4.8, 16.2, 7.8, 14.6, 12.0, 14.6)
+                .cubic_to(16.2, 14.6, 19.2, 16.2, 19.4, 20.0)
+                .close();
+            pen.body(&body);
         }
         Icon::Download => paint_download(pen, st, accent),
         Icon::Settings => {
