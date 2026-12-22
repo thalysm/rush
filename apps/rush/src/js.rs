@@ -495,10 +495,13 @@ impl PageJs {
             // Geometria para os scripts (e observadores de interseção), no
             // máximo a cada max(100 ms, 4 × o custo do último layout)
             // enquanto a página muda: um layout do zero custa dezenas de ms
-            // numa página grande.
+            // numa página grande. Aba escondida (`frame` falso) não atualiza
+            // a renderização, como nos outros navegadores: nada de layout do
+            // zero a cada rodada de 1 s (quem mede ainda tem o layout
+            // síncrono; ao voltar, o `Live` refaz tudo).
             let gap = (self.layout_cost * 4).max(Duration::from_millis(100));
             let due = self.last_layout.map_or(true, |l| l.elapsed() > gap);
-            if !live_boxes && web.geometry_used() && !web.boxes_current(page) && due {
+            if frame && !live_boxes && web.geometry_used() && !web.boxes_current(page) && due {
                 let t0 = Instant::now();
                 let _ = web.layout(page, viewport.0, viewport.1, m);
                 self.layout_cost = t0.elapsed();
