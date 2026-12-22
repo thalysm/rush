@@ -506,6 +506,11 @@ pub struct Page {
 }
 
 impl Page {
+    /// Endereço base das URLs relativas do documento (`<base href>`).
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     /// Monta uma página a partir de HTML já em memória.
     pub fn from_html(url: &str, html: &str, loader: &dyn ResourceLoader) -> Page {
         Self::from_html_depth(url, html, loader, 0)

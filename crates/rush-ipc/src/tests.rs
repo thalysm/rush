@@ -577,6 +577,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
                     w: 300,
                     h: 146,
                 },
+                opaque: true,
             }],
         }),
         ToBrowser::Frames(FrameOut::Post {

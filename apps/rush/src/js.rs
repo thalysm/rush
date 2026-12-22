@@ -314,7 +314,7 @@ pub struct Pumped {
     /// Mutações granulares acumuladas neste turno.
     pub mutations: Vec<DomMutation>,
     /// Navegação pedida (`location.href = ...`).
-    pub navigate: Option<String>,
+    pub navigate: Option<(String, bool)>,
     /// `window.open` e o que a página fez com as janelas dela, em ordem.
     pub windows: Vec<NavRequest>,
     pub reload: bool,
@@ -371,6 +371,7 @@ impl PageJs {
         local_storage: Vec<(String, String)>,
         waker: Arc<dyn Fn() + Send + Sync>,
         platform: Option<Arc<dyn rush_webapi::PlatformPort>>,
+        frame: Option<rush_webapi::frames::FrameSelf>,
     ) -> PageJs {
         let mut web = WebRuntime::new(
             page,
@@ -380,6 +381,7 @@ impl PageJs {
                 local_storage,
                 log: Some(Box::new(|m| eprintln!("{m}"))),
                 platform,
+                frame,
                 ..Options::default()
             },
         );
@@ -492,8 +494,8 @@ impl PageJs {
         let t4 = Instant::now();
         for n in web.take_nav_requests() {
             match n {
-                NavRequest::Load { url, .. } => out.navigate = Some(url),
-                NavRequest::Post { url, .. } => out.navigate = Some(url),
+                NavRequest::Load { url, replace } => out.navigate = Some((url, replace)),
+                NavRequest::Post { url, .. } => out.navigate = Some((url, false)),
                 w @ (NavRequest::Window { .. } | NavRequest::WindowOp { .. }) => {
                     out.windows.push(w)
                 }

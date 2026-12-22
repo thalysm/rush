@@ -237,7 +237,7 @@ pub struct VideoLayer {
 pub const MAX_VIDEO_LAYERS: usize = 8;
 
 /// Retângulo inteiro (px físicos da superfície).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IRect {
     pub x: u32,
     pub y: u32,

@@ -543,13 +543,12 @@
     close: function () { N.windowOp(0, 'close'); },
     moveTo: function () {}, moveBy: function () {}, resizeTo: function () {}, resizeBy: function () {},
     open: function (url, target, features) {
-      if (url && (target === '_self' || target === '_top')) {
-        N.navigate(String(url), false);
-        return G;
-      }
       url = url === undefined ? '' : String(url);
       features = features == null ? '' : String(features);
       target = target == null ? '' : String(target);
+      // Um quadro da aba (ou esta janela).
+      if (target && url && !childNames[target] && N.targetNavigate(url, target)) return targetWindow(target);
+      if (FR && !(FR[4] & 8)) return null;
       // Uma janela com este nome continua aberta: navega nela.
       var named = target && target.charAt(0) !== '_' ? childNames[target] : 0;
       if (named && childWins[named]) {
@@ -566,9 +565,10 @@
     getComputedStyle: function (el) { return N.computedStyle(el); },
     getSelection: function () { return selection; },
     postMessage: function (data, targetOrigin, transfer) {
-      var origin = location.origin || '';
+      var origin = ownOrigin() || '';
       if (targetOrigin && typeof targetOrigin === 'object') { transfer = targetOrigin.transfer; targetOrigin = targetOrigin.targetOrigin; }
       var m = cloneMessage(data, transfer);
+      if (targetOrigin !== undefined) targetOrigin = checkTarget(String(targetOrigin));
       if (targetOrigin && targetOrigin !== '*' && targetOrigin !== '/' && targetOrigin !== origin) return;
       N.postTask(function () { dispatch(G, messageEvent(m, { origin: origin, source: G })); });
     },
@@ -2253,8 +2253,9 @@
     } else if (input.localName === 'a' && !trusted) {
       var href = input.getAttribute('href');
       if (href !== null && !input.hasAttribute('download')) {
-        var tgt = input.getAttribute('target');
-        if (!tgt || tgt === '_self' || tgt === '_top' || tgt === '_parent') navTo(input.href, false);
+        var tgt = input.getAttribute('target') || '';
+        if (!tgt || tgt === '_self') navTo(input.href, false);
+        else if (!N.targetNavigate(input.href, tgt)) G.open(input.href, tgt, 'noopener');
       }
     } else if (input.localName === 'input' && type === 'file' && !input.disabled) {
       N.pickFile(input);
@@ -3121,6 +3122,9 @@
     return this.__iwin;
   });
 
+  // @dom:quadros@ (frames.js: janelas de quadros noutro processo; ver
+  // lib.rs)
+
   // @dom:interfaces@ (ifaces.js: listas de arquivos, validação de
   // formulários, desempenho, faixas de texto...; ver lib.rs)
 
@@ -3317,6 +3321,11 @@
     },
     ce: ceReact,
     attrNode: attrNode,
+    // Formulário com `target=_blank`.
+    openTab: function (url) { G.open(url, '_blank', 'noopener'); },
+    frameTree: readTree,
+    frameMessage: frameMessage,
+    framePort: framePort,
     // O modo responsivo mudou a tela imitada.
     deviceChanged: function () {
       device = N.device();

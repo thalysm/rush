@@ -188,6 +188,9 @@ pub struct FrameSlot {
     pub matrix: [f32; 6],
     /// Parte da superfície em que ele pode aparecer.
     pub clip: IRect,
+    /// Como a página pintou o lugar: preto (`true`: o quadro é opaco) ou com
+    /// o que há atrás dele.
+    pub opaque: bool,
 }
 
 /// Renderer → navegador.
@@ -492,6 +495,7 @@ impl FrameOut {
                     for v in [s.clip.x, s.clip.y, s.clip.w, s.clip.h] {
                         e.u32(v);
                     }
+                    e.bool(s.opaque);
                 }
             }
             FrameOut::Post {
@@ -583,7 +587,7 @@ impl FrameOut {
             3 => FrameOut::Close(d.u32()?),
             4 => {
                 let (opaque, capture) = (d.bool()?, d.bool()?);
-                let n = d.count(MAX_SLOTS, 52)?;
+                let n = d.count(MAX_SLOTS, 53)?;
                 let mut slots = Vec::with_capacity(n);
                 for _ in 0..n {
                     let node = d.u32()?;
@@ -611,6 +615,7 @@ impl FrameOut {
                         height,
                         matrix,
                         clip,
+                        opaque: d.bool()?,
                     });
                 }
                 FrameOut::Layout {

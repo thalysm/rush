@@ -67,7 +67,7 @@ fn now_ms() -> f64 {
 fn kind_of(req: &Request) -> &'static str {
     use rush_engine::Destination as D;
     match req.destination {
-        D::Document => "doc",
+        D::Document | D::Iframe => "doc",
         D::Style => "css",
         D::Script => "js",
         D::Font => "font",
