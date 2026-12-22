@@ -254,6 +254,34 @@ pub fn forget_recover() {
     }
 }
 
+fn previous_path() -> Option<PathBuf> {
+    crate::internal::profile_dir().map(|d| d.join("session-previous.json"))
+}
+
+/// O Rush abriu sem restaurar `saved`: guarda-o à parte, porque o
+/// `session.json` vai ser regravado com a janela nova, e devolve a última
+/// sessão que vale a pena oferecer.
+pub fn keep_previous(saved: Option<&State>) -> Option<State> {
+    keep_previous_at(&previous_path()?, saved)
+}
+
+fn keep_previous_at(path: &Path, saved: Option<&State>) -> Option<State> {
+    match saved.filter(|s| s.worth_restoring()) {
+        Some(s) => {
+            let _ = save(path, s);
+            Some(s.clone())
+        }
+        // Da última vez só houve abas em branco: vale a de antes.
+        None => load(path),
+    }
+}
+
+pub fn forget_previous() {
+    if let Some(p) = previous_path() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 pub fn path() -> Option<PathBuf> {
     crate::internal::profile_dir().map(|d| d.join("session.json"))
 }
@@ -372,6 +400,28 @@ mod tests {
         let s = Session::from_json(&j);
         assert_eq!(s.tabs.len(), 1);
         assert_eq!((s.active, s.tabs[0].index), (0, 0));
+    }
+
+    #[test]
+    fn a_blank_start_keeps_the_previous_session() {
+        let dir = std::env::temp_dir().join(format!("rush-anterior-{}", std::process::id()));
+        let p = dir.join("session-previous.json");
+        let with = |url: &str| State {
+            windows: vec![Session {
+                tabs: vec![SavedTab::new("t", &[url.to_string()], 0)],
+                ..Session::default()
+            }],
+            focused: 0,
+        };
+        assert!(keep_previous_at(&p, None).is_none());
+        let (good, blank) = (with("https://a.test/"), with(crate::internal::HOME));
+        assert_eq!(keep_previous_at(&p, Some(&good)), Some(good.clone()));
+        // Aberto e fechado em branco no meio: a boa continua lá.
+        assert_eq!(keep_previous_at(&p, Some(&blank)), Some(good.clone()));
+        assert_eq!(keep_previous_at(&p, None), Some(good));
+        let newer = with("https://b.test/");
+        assert_eq!(keep_previous_at(&p, Some(&newer)), Some(newer));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
