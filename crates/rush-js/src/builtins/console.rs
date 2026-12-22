@@ -710,6 +710,7 @@ fn ta_name(k: crate::heap::TaKind) -> &'static str {
         T::Uint16 => "Uint16Array",
         T::Int32 => "Int32Array",
         T::Uint32 => "Uint32Array",
+        T::Float16 => "Float16Array",
         T::Float32 => "Float32Array",
         T::Float64 => "Float64Array",
         T::BigInt64 => "BigInt64Array",

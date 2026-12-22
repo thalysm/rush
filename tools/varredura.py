@@ -97,6 +97,19 @@ def navegador_ref():
     return None
 
 
+def sistema_escuro():
+    """O navegador de referência segue o tema do Windows; o Rush tem de abrir
+    os sites no mesmo, senão a comparação só mostra a troca de cores."""
+    try:
+        import winreg
+
+        chave = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, chave) as k:
+            return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+    except (ImportError, OSError):
+        return False
+
+
 def matar(proc):
     """Encerra só a árvore do processo que esta ferramenta abriu."""
     subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
@@ -121,6 +134,8 @@ def um(nome, url, a, ref):
     r_png, e_png = cru / f"{nome}-rush.png", cru / f"{nome}-ref.png"
     r_png.unlink(missing_ok=True)
     env = dict(os.environ, RUSH_PROFILE="")
+    if sistema_escuro():
+        env.setdefault("RUSH_DARK", "1")
     estado, log, seg = rodar(
         [a.exe, "--shot", url, str(r_png), str(W), str(H), "--js", "--js-ms", str(a.js_ms), "--viewport"],
         a.limite, env)

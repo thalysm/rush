@@ -286,8 +286,7 @@ fn map_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let sk = super::key(rt, "set");
     let adder = rt.get_prop(Value::Object(m), sk)?;
     require_callable(rt, adder)?;
-    let items = rt.iterate_to_vec(it)?;
-    for e in items {
+    rt.for_each_item(it, |rt, e| {
         if !e.is_object() {
             let d = super::console::inspect(rt, e);
             return Err(rt.type_error(&format!("Iterator value {d} is not an entry object")));
@@ -295,7 +294,8 @@ fn map_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         let k = super::get_index(rt, e, 0)?;
         let v = super::get_index(rt, e, 1)?;
         rt.call_function(adder, Value::Object(m), &[k, v])?;
-    }
+        Ok(())
+    })?;
     Ok(Value::Object(m))
 }
 
@@ -508,14 +508,14 @@ fn set_ctor(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
         .set_proto
         .and_then(|p| crate::vm::props::get_data_quiet(rt, p, ak))
         .is_some_and(|f| f.same_ref(adder));
-    let items = rt.iterate_to_vec(it)?;
-    for v in items {
+    rt.for_each_item(it, |rt, v| {
         if intrinsic {
             md_insert(rt, s, v, Value::Undefined);
         } else {
             rt.call_function(adder, Value::Object(s), &[v])?;
         }
-    }
+        Ok(())
+    })?;
     Ok(Value::Object(s))
 }
 
@@ -723,11 +723,15 @@ fn group_by(
         return Err(rt.type_error("groupBy called on null or undefined"));
     }
     let f = require_callable(rt, arg(args, 1))?;
-    let values = rt.iterate_to_vec(items)?;
     let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
     let mut index: HashMap<MapKey, usize> = HashMap::new();
-    for (i, v) in values.into_iter().enumerate() {
+    let mut i = 0;
+    // Os itens e as chaves só estão em `groups`: sem esta raiz, o próximo
+    // passo do iterador poderia coletá-los.
+    let held = rt.alloc_array(Vec::new());
+    rt.for_each_item(items, |rt, v| {
         let k = rt.call_function(f, Value::Undefined, &[v, Value::Number(i as f64)])?;
+        i += 1;
         let k = if property_keys {
             let pk = rt.to_property_key(k)?;
             rt.key_to_value(pk)
@@ -735,8 +739,10 @@ fn group_by(
             k
         };
         let Some((mk, kv)) = map_key(rt, k, true) else {
-            continue;
+            return Ok(());
         };
+        rt.heap.obj_mut(held).elements_mut().push(v);
+        rt.heap.obj_mut(held).elements_mut().push(kv);
         match index.get(&mk) {
             Some(&g) => groups[g].1.push(v),
             None => {
@@ -744,7 +750,10 @@ fn group_by(
                 groups.push((kv, vec![v]));
             }
         }
-    }
+        Ok(())
+    })?;
+    // As listas seguem vivas até o fim da função nativa que chamou.
+    rt.root_if_native(Value::Object(held));
     Ok(groups)
 }
 
@@ -809,8 +818,7 @@ fn weak_ctor(rt: &mut Runtime, args: &[Value], set: bool) -> NResult {
     let ak = super::key(rt, if set { "add" } else { "set" });
     let adder = rt.get_prop(Value::Object(o), ak)?;
     require_callable(rt, adder)?;
-    let items = rt.iterate_to_vec(it)?;
-    for e in items {
+    rt.for_each_item(it, |rt, e| {
         if set {
             rt.call_function(adder, Value::Object(o), &[e])?;
         } else {
@@ -821,7 +829,8 @@ fn weak_ctor(rt: &mut Runtime, args: &[Value], set: bool) -> NResult {
             let v = super::get_index(rt, e, 1)?;
             rt.call_function(adder, Value::Object(o), &[k, v])?;
         }
-    }
+        Ok(())
+    })?;
     Ok(Value::Object(o))
 }
 

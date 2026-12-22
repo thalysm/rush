@@ -72,6 +72,8 @@ pub(crate) fn get_data_quiet(rt: &Runtime, o: ObjRef, key: Key) -> Option<Value>
     None
 }
 
+use super::proxy::Held as _;
+
 impl Runtime {
     /// Define propriedade de dados nova ou sobrescreve (sem checagens).
     pub(crate) fn define_data(&mut self, o: ObjRef, key: Key, v: Value, attrs: u8) {
@@ -574,8 +576,11 @@ impl Runtime {
         v: Value,
         receiver: Value,
     ) -> JsResult<bool> {
+        // Quem recebe é outro objeto (`super.x = v`, `Reflect.set` com um
+        // Proxy): o valor vai para ele, não para onde a propriedade foi achada.
+        let own = matches!(receiver, Value::Object(r) if r == o);
         // Caminho rápido: elemento de array denso.
-        if let Key::Index(i) = key {
+        if let (Key::Index(i), true) = (key, own) {
             let ob = self.heap.obj_mut(o);
             if !ob.elems_frozen() && ob.elements_mut().set_existing(i as usize, v) {
                 return Ok(true);
@@ -596,7 +601,7 @@ impl Runtime {
             }
             let ob = self.heap.obj(cur);
             if matches!(ob.kind, ObjKind::Array) && key == self.atoms.length {
-                if cur != o {
+                if cur != o || !own {
                     break;
                 }
                 return self.set_array_length(o, v);
@@ -625,7 +630,7 @@ impl Runtime {
                 if attrs & WRITABLE == 0 {
                     return Ok(false);
                 }
-                if cur == o {
+                if cur == o && own {
                     if let PropLoc::Elem(_) = loc {
                         if self.heap.obj(o).elems_frozen() {
                             return Ok(false);
@@ -987,6 +992,13 @@ impl Runtime {
                 keys = v;
             }
             _ => {}
+        }
+        // Um getter chamado no meio de uma volta pelas chaves pode apagar as
+        // que ainda faltam.
+        if self.in_native {
+            for (k, _) in &keys {
+                k.held(&mut self.temp_roots);
+            }
         }
         keys
     }

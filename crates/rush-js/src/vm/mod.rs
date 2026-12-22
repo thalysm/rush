@@ -151,7 +151,7 @@ pub(crate) struct Realm {
     pub(crate) data_view_proto: Option<ObjRef>,
     pub(crate) typed_array_proto: Option<ObjRef>,
     pub(crate) typed_array_ctor: Option<ObjRef>,
-    pub(crate) typed_array_protos: [Option<ObjRef>; 11],
+    pub(crate) typed_array_protos: [Option<ObjRef>; 12],
     pub(crate) aggregate_error_proto: Option<ObjRef>,
     pub(crate) iterator_helper_proto: Option<ObjRef>,
     pub(crate) wrap_for_valid_iter_proto: Option<ObjRef>,
@@ -425,6 +425,8 @@ pub struct Runtime {
     console: Option<ConsoleFn>,
     console_hook: Option<ConsoleHook>,
     gc_stress: bool,
+    /// No modo de teste, um ponto seguro a cada tantos (e quantos faltam).
+    gc_every: (u32, u32),
     /// Diagnóstico (`RUSH_JS_DIAG`): cada coleta e o detalhamento do heap
     /// vão para o stderr.
     diag: bool,
@@ -556,6 +558,7 @@ impl Runtime {
             console: None,
             console_hook: None,
             gc_stress: false,
+            gc_every: (1, 0),
             diag: std::env::var_os("RUSH_JS_DIAG").is_some(),
             symbol_registry: Vec::new(),
             join_stack: Vec::new(),
@@ -574,6 +577,7 @@ impl Runtime {
             scripts: debug::Scripts::default(),
         };
         crate::builtins::setup(&mut rt);
+        rt.gc_stress_from_env();
         rt
     }
 
@@ -1163,6 +1167,18 @@ impl Runtime {
 
     // ------------------------------------------------------------- raízes
 
+    /// Uma visita do embutidor: tudo que `f` criar ou receber do motor fica
+    /// vivo até ela terminar, como numa função nativa. Sem isto, um valor que
+    /// só está numa variável do Rust some se o JS rodar no meio.
+    pub fn host_scope<R>(&mut self, f: impl FnOnce(&mut Runtime) -> R) -> R {
+        let mark = self.temp_roots.len();
+        let saved = std::mem::replace(&mut self.in_native, true);
+        let r = f(self);
+        self.in_native = saved;
+        self.temp_roots.truncate(mark);
+        r
+    }
+
     /// Mantém `v` vivo até [`Runtime::unroot`].
     pub fn root(&mut self, v: Value) -> Root {
         if let Some(i) = self.free_roots.pop() {
@@ -1308,6 +1324,11 @@ impl Runtime {
     #[inline]
     pub(crate) fn maybe_gc(&mut self) {
         if self.heap.debt > self.heap.threshold || self.gc_stress {
+            if self.gc_stress && self.heap.debt <= self.heap.threshold && self.gc_every.1 > 0 {
+                self.gc_every.1 -= 1;
+                return;
+            }
+            self.gc_every.1 = self.gc_every.0 - 1;
             // No modo de teste, alterna: duas menores para cada completa.
             let full = if self.gc_stress {
                 self.heap.gc_count % 3 == 0
@@ -1337,6 +1358,20 @@ impl Runtime {
     pub fn set_gc_stress(&mut self, on: bool) {
         self.gc_stress = on;
         self.heap.set_no_reuse(on);
+    }
+
+    /// `RUSH_JS_GC_STRESS=N`: o modo de teste em páginas reais, coletando a
+    /// cada N pontos seguros.
+    fn gc_stress_from_env(&mut self) {
+        static EVERY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let n = *EVERY.get_or_init(|| {
+            let v = std::env::var("RUSH_JS_GC_STRESS").ok();
+            v.and_then(|v| v.parse().ok()).unwrap_or(0)
+        });
+        if n > 0 {
+            self.gc_every = (n, 0);
+            self.set_gc_stress(true);
+        }
     }
 
     /// Bytes ocupados pelo heap de JS (estimativa).

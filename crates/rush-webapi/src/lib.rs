@@ -332,9 +332,9 @@ impl WebRuntime {
         let base = page.sheets.len();
         w.enter(page);
         with(|s| sheets::init(s, base));
-        setup(&mut w.rt);
+        w.rt.host_scope(setup);
         // Antes de qualquer script da página (ver devtools.rs).
-        devtools::install(&mut w.rt);
+        w.rt.host_scope(devtools::install);
         with(|s| {
             scripts::discover(s);
             s.parser_script_count = s.scripts.len();
@@ -435,7 +435,7 @@ impl WebRuntime {
     /// Roda `f` com o documento da página emprestado ao JS.
     fn inside<R>(&mut self, page: &mut Page, f: impl FnOnce(&mut Runtime) -> R) -> R {
         self.enter(page);
-        let r = f(&mut self.rt);
+        let r = self.rt.host_scope(f);
         self.exit(page);
         r
     }

@@ -826,6 +826,45 @@ impl Runtime {
         Ok(())
     }
 
+    /// Chama `f` com cada item de um iterável; se ela falhar, o iterador é
+    /// fechado (`return`) antes de o erro seguir.
+    pub(crate) fn for_each_item(
+        &mut self,
+        v: Value,
+        mut f: impl FnMut(&mut Runtime, Value) -> JsResult<()>,
+    ) -> JsResult<()> {
+        if self.is_plain_array(v) {
+            // Array comum: os índices direto, com o tamanho de cada momento.
+            let mut i = 0;
+            return self.guarded(&[&v], |rt| {
+                let mark = rt.temp_roots.len();
+                while i < crate::builtins::length_of(rt, v)? {
+                    let x = crate::builtins::get_index(rt, v, i)?;
+                    f(rt, x)?;
+                    rt.temp_roots.truncate(mark);
+                    i += 1;
+                }
+                Ok(())
+            });
+        }
+        let (it, next) = self.get_iterator(v)?;
+        self.guarded(&[&it, &next], |rt| {
+            let mark = rt.temp_roots.len();
+            while let Some(x) = rt.iter_step(it, next)? {
+                rt.temp_roots.push(x);
+                if let Err(e) = f(rt, x) {
+                    // O erro de `f` vale mais que um do fechamento.
+                    rt.temp_roots.push(e);
+                    let _ = rt.iter_close(it);
+                    return Err(e);
+                }
+                // O que `f` quis guardar já está num objeto.
+                rt.temp_roots.truncate(mark);
+            }
+            Ok(())
+        })
+    }
+
     /// Esgota um iterável num vetor (os valores ficam enraizados em
     /// `temp_roots` até o chamador soltar).
     pub(crate) fn iterate_to_vec(&mut self, v: Value) -> JsResult<Vec<Value>> {

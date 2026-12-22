@@ -221,3 +221,201 @@ fn outros_embutidos_em_javascript() {
         assert_eq!(extras(src), want, "{src}");
     }
 }
+
+/// uol: o JS chamado no meio de uma operação do motor (armadilha de Proxy,
+/// getter) coleta as chaves e os valores que só o Rust segurava.
+#[test]
+fn chaves_e_valores_vivos_enquanto_o_js_roda_no_meio() {
+    let head = "
+        const lixo = () => { let s = ''; for (let i = 0; i < 6; i++) s = [s, i].join('-'); return s; };
+        const nomes = n => Array.from({ length: n }, (_, i) => 'chave' + lixo().length + i);
+        const guarda = new Proxy({}, {
+            ownKeys: () => nomes(4),
+            getOwnPropertyDescriptor: (t, k) => (lixo(), { value: k + lixo().length, enumerable: true, configurable: true, writable: true }),
+            get: (t, k) => typeof k === 'symbol' ? undefined : (lixo(), String(k) + '!'),
+            has: (t, k) => (lixo(), k.endsWith('1')),
+            set: (t, k, v) => (lixo(), t[k] = v + lixo().length, true),
+            deleteProperty: (t, k) => (lixo(), delete t[k]),
+            defineProperty: (t, k, d) => (lixo(), Object.defineProperty(t, k, d), true),
+            getPrototypeOf: () => (lixo(), { ['p' + lixo().length]: 1 }),
+        });
+        const some = {};
+        nomes(4).forEach((n, i, l) => Object.defineProperty(some, n, {
+            enumerable: true, configurable: true,
+            get() { for (const x of l) if (x !== n) delete some[x]; return lixo() + n; },
+        }));
+        const copia = () => Object.defineProperties({}, Object.getOwnPropertyDescriptors(some));
+        ";
+    for (src, want) in [
+        (
+            "Object.keys(guarda).join()",
+            "chave120,chave121,chave122,chave123",
+        ),
+        (
+            "Object.values(guarda).join()",
+            "chave120!,chave121!,chave122!,chave123!",
+        ),
+        ("Object.entries(guarda).flat().length", "8"),
+        (
+            "JSON.stringify(Object.getOwnPropertyDescriptors(guarda)).length > 200",
+            "true",
+        ),
+        (
+            "Object.getOwnPropertyNames({ ...guarda }).join()",
+            "chave120,chave121,chave122,chave123",
+        ),
+        (
+            "const { chave120, ...r } = guarda; chave120 + Object.keys(r).length",
+            "chave120!3",
+        ),
+        (
+            "Object.values(Object.assign({}, guarda)).join('')",
+            "chave120!chave121!chave122!chave123!",
+        ),
+        (
+            "const l = []; for (const k in guarda) l.push(k); l.join()",
+            "chave120,chave121,chave122,chave123,p12",
+        ),
+        (
+            "JSON.stringify(guarda, null, lixo().slice(0, 1)).length",
+            "106",
+        ),
+        (
+            "('k' + lixo() + '1' in guarda) + ',' + ('k' + lixo() in guarda)",
+            "true,false",
+        ),
+        (
+            "guarda['n' + lixo().length] = 'v' + lixo().length; delete guarda['n' + lixo().length]",
+            "true",
+        ),
+        (
+            "Reflect.ownKeys(guarda).concat(Reflect.getPrototypeOf(guarda).p12).length",
+            "5",
+        ),
+        ("Object.keys({ ...some }).length", "1"),
+        ("Object.keys(some).length", "4"),
+        ("JSON.stringify(some).includes('chave120')", "true"),
+        ("let n = 0; for (const k in some) { some[k]; n++; } n", "1"),
+        ("Object.keys(structuredClone(some)).length > 0", "true"),
+    ] {
+        let code = format!("{head}\nconsole.log((() => {{ {} }})())", {
+            // A última expressão é o resultado.
+            let at = src.rfind("; ").map_or(0, |i| i + 2);
+            let last = src[at..].trim_start_matches("} ");
+            let at = src.len() - last.len();
+            format!("{}return {last}", &src[..at])
+        });
+        assert_eq!(run(&code), want, "{src}");
+    }
+}
+
+/// O embutidor guarda valores em variáveis do Rust durante uma visita.
+#[test]
+fn valores_do_embutidor_vivos_durante_a_visita() {
+    let mut rt = Runtime::new();
+    rt.set_gc_stress(true);
+    let got = rt.host_scope(|rt| {
+        let o = rt.new_object();
+        let s = rt.new_string("solto");
+        let f = rt
+            .eval_script("(() => { let a = []; for (let i = 0; i < 9; i++) a.push('' + i); return a.join('') })", "a.js")
+            .unwrap();
+        let r = rt.call(f, rush_js::Value::Undefined, &[]).unwrap();
+        rt.call(f, rush_js::Value::Undefined, &[]).unwrap();
+        rt.set(o, "s", s).unwrap();
+        rt.set(o, "r", r).unwrap();
+        let (s, r) = (rt.get(o, "s").unwrap(), rt.get(o, "r").unwrap());
+        rt.to_rust_string(s).unwrap() + &rt.to_rust_string(r).unwrap()
+    });
+    assert_eq!(got, "solto012345678");
+}
+
+fn check(cases: &[(&str, &str)]) {
+    for (src, want) in cases {
+        let code = format!("console.log(String((() => {{ {src} }})()))");
+        assert_eq!(run(&code), *want, "{src}");
+    }
+}
+
+#[test]
+fn json_com_o_texto_original() {
+    check(&[
+        // Inteiro maior que o double aguenta, sem perder dígitos.
+        ("const big = (k, v, { source }) => typeof v === 'number' ? BigInt(source) : v; return JSON.parse('{\"id\":12345678901234567890}', big).id", "12345678901234567890"),
+        ("return JSON.stringify({ id: JSON.rawJSON('12345678901234567890') })", "{\"id\":12345678901234567890}"),
+        ("return JSON.isRawJSON(JSON.rawJSON('1')) + ',' + JSON.isRawJSON({ rawJSON: '1' })", "true,false"),
+        ("try { JSON.rawJSON('{}') } catch (e) { return e.name }", "SyntaxError"),
+        ("try { JSON.rawJSON(' 1') } catch (e) { return e.name }", "SyntaxError"),
+        // Só primitivos têm fonte, e ela some se o reviver trocar o valor.
+        ("const l = []; JSON.parse('[1.0,{\"a\":\"x\"}]', function (k, v, c) { l.push(k + ':' + c.source); if (k === '0') this[1] = { a: 2 }; return v }); return l.join()", "0:1.0,a:undefined,1:undefined,:undefined"),
+        ("return JSON.parse('{\"a\":1,\"a\":22}', (k, v, c) => k ? c.source : v).a", "22"),
+        ("return JSON.stringify({ a: 1, b: 2 }, new Proxy(['b'], {}))", "{\"b\":2}"),
+        ("return JSON.parse('\"a\\\\u00e9\\\\n\"').length + JSON.parse('\"ação ☃\"')", "3ação ☃"),
+        ("return JSON.parse('[0,-0,10,1e3,123456789012345678]').join()", "0,0,10,1000,123456789012345680"),
+        ("return ['01', '1.', '\"\\t\"', '[1,]', '{\"a\"}', ''].map(t => { try { return JSON.parse(t) } catch (e) { return e.name[0] } }).join('')", "SSSSSS"),
+    ]);
+}
+
+#[test]
+fn proxy_respeita_o_alvo() {
+    check(&[
+        ("const p = new Proxy(Object.freeze({ a: 1 }), { ownKeys: () => [] }); try { Object.keys(p) } catch (e) { return e.message }", "'ownKeys' on proxy: trap result did not include 'a'"),
+        ("const p = new Proxy({}, { getOwnPropertyDescriptor: () => ({ value: 1, configurable: false }) }); try { Object.getOwnPropertyDescriptor(p, 'a') } catch (e) { return e.name }", "TypeError"),
+        ("const p = new Proxy({}, { isExtensible: () => false }); try { Object.isExtensible(p) } catch (e) { return e.name }", "TypeError"),
+        ("const t = { a: 1 }; Object.freeze(new Proxy(t, {})); return Object.isFrozen(t)", "true"),
+        ("return Object.isFrozen(new Proxy(Object.freeze({ a: 1 }), {}))", "true"),
+        ("return Object.getOwnPropertyNames(new Proxy({ a: 1 }, { ownKeys: () => ['a', 'b'] })).join()", "a,b"),
+        // O valor vai para quem recebe, não para onde a propriedade foi achada.
+        ("const t = { a: 1 }, r = {}; Reflect.set(t, 'a', 2, r); return t.a + ',' + r.a", "1,2"),
+        ("class A {} A.prototype.x = 1; class B extends A { m() { super.x = 5 } } const b = new B(); b.m(); return b.x + ',' + A.prototype.x", "5,1"),
+        ("const p = new Proxy([], { set: (t, k, v, r) => Reflect.set(t, k, v, r) }); p.push(7); p[0]++; return p.length + ':' + p[0]", "1:8"),
+    ]);
+}
+
+#[test]
+fn iteradores_infinitos_param_no_primeiro_erro() {
+    let head = "let fim = 0; const it = v => ({ [Symbol.iterator]: () => ({ next: () => ({ value: v, done: false }), return: () => (fim++, {}) }) });";
+    for src in [
+        "new Map(it(1))",
+        "new WeakMap(it(1))",
+        "new WeakSet(it(1))",
+        "Object.fromEntries(it(1))",
+        "Object.groupBy(it(1), () => { throw new TypeError() })",
+    ] {
+        let code = format!("{head} try {{ {src} }} catch (e) {{ console.log(e.name + fim) }}");
+        assert_eq!(run(&code), "TypeError1", "{src}");
+    }
+    check(&[
+        ("const g = Object.groupBy(new Set([1, 2, 3].map(n => 'n' + n)), v => v === 'n2' ? 'par' : 'impar'); return JSON.stringify(g)", "{\"impar\":[\"n1\",\"n3\"],\"par\":[\"n2\"]}"),
+        // O array cresce enquanto é lido.
+        ("const a = [1]; class S extends Set { add(v) { if (v < 4) a.push(v + 1); return super.add(v) } } return new S(a).size", "4"),
+    ]);
+}
+
+#[test]
+fn nomes_com_letras_especiais() {
+    check(&[
+        ("class C { #℘ = 1; #\\u{6F}k = 2; get v() { return this.#℘ + this.#ok } } return new C().v", "3"),
+        ("var ℮ = 1, ação = 2, 变量 = 3, \\u{2118}x = 4; return ℮ + ação + 变量 + ℘x", "10"),
+    ]);
+}
+
+#[test]
+fn meia_precisao() {
+    check(&[
+        ("return new Float16Array([1.1, 65504, 65520, 2 ** -24, 2 ** -26, -0.5, NaN]).join()", "1.099609375,65504,Infinity,5.960464477539063e-8,0,-0.5,NaN"),
+        ("const d = new DataView(new ArrayBuffer(4)); d.setFloat16(0, 1.5); d.setFloat16(2, -2, true); return [d.getUint16(0), d.getUint16(2), d.getFloat16(0), d.getFloat16(2, true)].join()", "15872,192,1.5,-2"),
+        ("const d = new DataView(new ArrayBuffer(2)); let n = 0; for (let i = 0; i < 0x7c00; i += 7) { d.setUint16(0, i); const v = d.getFloat16(0); d.setFloat16(0, v); if (d.getUint16(0) !== i) n++ } return n", "0"),
+    ]);
+}
+
+/// Inteiros guardados como double têm os bits baixos zerados: sem misturar,
+/// todos caem no mesmo lugar da tabela e o `Map` vira uma lista.
+#[test]
+fn map_com_chaves_numericas_nao_degrada() {
+    let t = std::time::Instant::now();
+    let src = "const m = new Map(); for (let i = 0; i < 60000; i++) m.set(i, i); let n = 0; for (let i = 0; i < 60000; i++) n += m.get(i); console.log(n)";
+    assert_eq!(run_with(src, false), "1799970000");
+    let s = t.elapsed().as_secs_f64();
+    assert!(s < 1.0, "{s} s");
+}

@@ -1,5 +1,5 @@
 //! `ArrayBuffer`, `SharedArrayBuffer` (sem threads: só a interface),
-//! arrays tipados (`%TypedArray%` e os 11 construtores) e `DataView`.
+//! arrays tipados (`%TypedArray%` e os 12 construtores) e `DataView`.
 //!
 //! Os bytes moram no `ArrayBuffer` (`Vec<u8>`, little-endian); o array
 //! tipado guarda buffer, tipo, deslocamento e comprimento. Os índices são
@@ -18,7 +18,7 @@ use super::{
     require_callable, NResult,
 };
 
-const KINDS: [TaKind; 11] = [
+const KINDS: [TaKind; 12] = [
     TaKind::Int8,
     TaKind::Uint8,
     TaKind::Uint8Clamped,
@@ -26,13 +26,14 @@ const KINDS: [TaKind; 11] = [
     TaKind::Uint16,
     TaKind::Int32,
     TaKind::Uint32,
+    TaKind::Float16,
     TaKind::Float32,
     TaKind::Float64,
     TaKind::BigInt64,
     TaKind::BigUint64,
 ];
 
-const NAMES: [&str; 11] = [
+const NAMES: [&str; 12] = [
     "Int8Array",
     "Uint8Array",
     "Uint8ClampedArray",
@@ -40,6 +41,7 @@ const NAMES: [&str; 11] = [
     "Uint16Array",
     "Int32Array",
     "Uint32Array",
+    "Float16Array",
     "Float32Array",
     "Float64Array",
     "BigInt64Array",
@@ -275,6 +277,39 @@ fn clamp_u8(n: f64) -> u8 {
     r as u8
 }
 
+/// Double → meia precisão (binary16), com empate para o par.
+fn to_half(x: f64) -> u16 {
+    let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
+    let a = x.abs();
+    if a.is_nan() {
+        return 0x7e00;
+    }
+    // A partir da metade entre o maior finito (65504) e 65536: infinito.
+    if a >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    // Passo entre vizinhos nesta faixa; abaixo de 2^-14 ele é fixo.
+    let e = (((a.to_bits() >> 52) as i32) - 1023).max(-14);
+    let m = (a / 2f64.powi(e - 10)).round_ties_even() as u32;
+    // `m` traz o bit implícito (1024) quando normal; a soma cuida do vai-um.
+    sign | (((e + 14) as u32) * 1024 + m) as u16
+}
+
+fn from_half(h: u16) -> f64 {
+    let m = f64::from(h & 0x3ff);
+    let v = match (h >> 10) & 0x1f {
+        0 => m * 2f64.powi(-24),
+        31 if m == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        e => (1024.0 + m) * 2f64.powi(i32::from(e) - 25),
+    };
+    if h & 0x8000 != 0 {
+        -v
+    } else {
+        v
+    }
+}
+
 fn encode(kind: TaKind, e: &Elem, out: &mut [u8; 8]) {
     match (kind, e) {
         (TaKind::Int8 | TaKind::Uint8, Elem::Num(n)) => out[0] = wrap_bits(*n, 8) as u8,
@@ -285,6 +320,7 @@ fn encode(kind: TaKind, e: &Elem, out: &mut [u8; 8]) {
         (TaKind::Int32 | TaKind::Uint32, Elem::Num(n)) => {
             out[..4].copy_from_slice(&(wrap_bits(*n, 32) as u32).to_le_bytes())
         }
+        (TaKind::Float16, Elem::Num(n)) => out[..2].copy_from_slice(&to_half(*n).to_le_bytes()),
         (TaKind::Float32, Elem::Num(n)) => out[..4].copy_from_slice(&(*n as f32).to_le_bytes()),
         (TaKind::Float64, Elem::Num(n)) => out.copy_from_slice(&n.to_le_bytes()),
         (_, Elem::Big(b)) => {
@@ -305,6 +341,7 @@ fn decode(rt: &mut Runtime, kind: TaKind, b: &[u8]) -> Value {
         TaKind::Uint16 => Value::Number(u16::from_le_bytes([w[0], w[1]]) as f64),
         TaKind::Int32 => Value::Number(i32::from_le_bytes([w[0], w[1], w[2], w[3]]) as f64),
         TaKind::Uint32 => Value::Number(u32::from_le_bytes([w[0], w[1], w[2], w[3]]) as f64),
+        TaKind::Float16 => Value::Number(from_half(u16::from_le_bytes([w[0], w[1]]))),
         TaKind::Float32 => Value::Number(f32::from_le_bytes([w[0], w[1], w[2], w[3]]) as f64),
         TaKind::Float64 => Value::Number(f64::from_le_bytes(w)),
         TaKind::BigInt64 => rt.new_bigint(BigInt::from_i64(i64::from_le_bytes(w))),

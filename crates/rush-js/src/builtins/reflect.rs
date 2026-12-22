@@ -104,6 +104,10 @@ fn apply(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
             "Function.prototype.apply was called on {d}, which is not a function"
         )));
     }
+    // Ao contrário de `Function.prototype.apply`, a lista é obrigatória.
+    if arg(args, 2).is_nullish() {
+        return Err(rt.type_error("CreateListFromArrayLike called on non-object"));
+    }
     let list = super::function::list_from_array_like(rt, arg(args, 2))?;
     rt.call_function(f, arg(args, 1), &list)
 }

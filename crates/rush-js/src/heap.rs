@@ -956,6 +956,7 @@ pub(crate) enum TaKind {
     Uint16,
     Int32,
     Uint32,
+    Float16,
     Float32,
     Float64,
     BigInt64,
@@ -966,7 +967,7 @@ impl TaKind {
     pub(crate) fn size(self) -> usize {
         match self {
             TaKind::Int8 | TaKind::Uint8 | TaKind::Uint8Clamped => 1,
-            TaKind::Int16 | TaKind::Uint16 => 2,
+            TaKind::Int16 | TaKind::Uint16 | TaKind::Float16 => 2,
             TaKind::Int32 | TaKind::Uint32 | TaKind::Float32 => 4,
             TaKind::Float64 | TaKind::BigInt64 | TaKind::BigUint64 => 8,
         }
@@ -1034,6 +1035,8 @@ pub(crate) enum ObjKind {
     DataView(Box<TypedArrayData>),
     /// Objeto de namespace de módulo (índice do módulo).
     Namespace(u32),
+    /// Resultado de `JSON.rawJSON` (o texto está em `rawJSON`).
+    RawJson,
 }
 
 /// Elementos indexados densos (`Empty` = buraco), guardados compactos.
@@ -1864,6 +1867,14 @@ impl Heap {
             return Key::Index(i);
         }
         Key::Str(self.intern_ref(s))
+    }
+
+    /// Chave de um texto novo, sem criar uma string se ele já é conhecido.
+    pub(crate) fn key_from_js(&mut self, js: JsString) -> Key {
+        if let Some(i) = crate::value::canonical_index(js.units(), js.len()) {
+            return Key::Index(i);
+        }
+        Key::Str(self.intern_js(js))
     }
 
     pub(crate) fn key_from_rust(&mut self, s: &str) -> Key {

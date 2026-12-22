@@ -1085,7 +1085,7 @@ impl Runtime {
                 }
                 Op::ForInNext(r) => {
                     let it = self.stack[base + r as usize];
-                    let k = self.for_in_next(it);
+                    let k = tri!(self.for_in_next(it));
                     match k {
                         Some(k) => {
                             self.stack.push(k);
@@ -1901,6 +1901,13 @@ impl Runtime {
         src: Value,
         exclude: &[Key],
     ) -> JsResult<()> {
+        let excluded = exclude.to_vec();
+        self.guarded(&[&target, &src, &excluded], |rt| {
+            rt.copy_data_props_in(target, src, exclude)
+        })
+    }
+
+    fn copy_data_props_in(&mut self, target: ObjRef, src: Value, exclude: &[Key]) -> JsResult<()> {
         if src.is_nullish() {
             return Ok(());
         }
@@ -1918,13 +1925,13 @@ impl Runtime {
         let Value::Object(so) = src else {
             return Ok(());
         };
-        let keys = self.own_keys_attrs(so);
-        for (k, a) in keys {
-            if a & ENUMERABLE == 0 || exclude.contains(&k) || self.is_private_key(k) {
+        for k in self.own_keys_only_r(so)? {
+            if exclude.contains(&k) || self.is_private_key(k) {
                 continue;
             }
-            let v = self.get_from(so, k, src)?;
-            self.create_data_prop(target, k, v)?;
+            if let Some(v) = self.read_enumerable(so, k)? {
+                self.create_data_prop(target, k, v)?;
+            }
         }
         Ok(())
     }
@@ -1970,18 +1977,22 @@ impl Runtime {
     // ------------------------------------------------------------ for-in
 
     fn for_in_start(&mut self, v: Value) -> JsResult<Value> {
+        self.guarded(&[&v], |rt| rt.for_in_start_in(v))
+    }
+
+    fn for_in_start_in(&mut self, v: Value) -> JsResult<Value> {
         let mut keys: Vec<Value> = Vec::new();
         let obj = if v.is_nullish() {
             Value::Undefined
         } else {
             let o = self.to_object(v)?;
-            // Enraíza o objeto enquanto monta a lista.
-            self.stack.push(Value::Object(o));
             let mut seen: Vec<Key> = Vec::new();
             let mut cur = Some(o);
             while let Some(c) = cur {
-                for (k, a) in self.own_keys_attrs(c) {
-                    if k.is_symbol() || seen.contains(&k) {
+                for (k, a) in self.own_keys_r(c)? {
+                    // As do próprio objeto não se repetem: só as dos
+                    // protótipos precisam da busca.
+                    if k.is_symbol() || (c != o && seen.contains(&k)) {
                         continue;
                     }
                     seen.push(k);
@@ -1990,19 +2001,8 @@ impl Runtime {
                         keys.push(kv);
                     }
                 }
-                cur = if self.is_proxy(c) {
-                    match self.get_proto_r(c) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            self.stack.pop();
-                            return Err(e);
-                        }
-                    }
-                } else {
-                    self.heap.obj(c).proto()
-                };
+                cur = self.get_proto_r(c)?;
             }
-            self.stack.pop();
             Value::Object(o)
         };
         let it = self.alloc_obj(Object::new(
@@ -2012,27 +2012,47 @@ impl Runtime {
         Ok(Value::Object(it))
     }
 
-    fn for_in_next(&mut self, it: Value) -> Option<Value> {
-        let Value::Object(io) = it else { return None };
+    /// A chave ainda existe no objeto ou nos protótipos? Um Proxy responde
+    /// pelo descritor, não pela armadilha `has`.
+    fn for_in_alive(&mut self, o: ObjRef, key: Key) -> JsResult<bool> {
+        let mut cur = Some(o);
+        while let Some(c) = cur {
+            if self.get_own_r(c, key)?.is_some() {
+                return Ok(true);
+            }
+            cur = self.get_proto_r(c)?;
+        }
+        Ok(false)
+    }
+
+    fn for_in_next(&mut self, it: Value) -> JsResult<Option<Value>> {
+        let Value::Object(io) = it else {
+            return Ok(None);
+        };
         loop {
             let (obj, k) = match &mut self.heap.obj_mut(io).kind {
                 ObjKind::ForIn(f) => {
                     if f.pos >= f.keys.len() {
-                        return None;
+                        return Ok(None);
                     }
                     f.pos += 1;
                     (f.obj, f.keys[f.pos - 1])
                 }
-                _ => return None,
+                _ => return Ok(None),
             };
             // Chaves apagadas durante a iteração são puladas.
             if let (Value::Object(o), Value::String(s)) = (obj, k) {
                 let key = self.heap.key_from_str(s);
-                if !self.has_property(o, key) {
+                let alive = if self.is_proxy(o) {
+                    self.guarded(&[&o, &key], |rt| rt.for_in_alive(o, key))?
+                } else {
+                    self.has_property(o, key)
+                };
+                if !alive {
                     continue;
                 }
             }
-            return Some(k);
+            return Ok(Some(k));
         }
     }
 }

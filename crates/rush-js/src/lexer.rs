@@ -158,7 +158,10 @@ impl std::hash::Hasher for FastHasher {
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        // A multiplicação só empurra informação para cima e a tabela escolhe
+        // o lugar pelos bits de baixo: um inteiro guardado como double (todo
+        // nos bits altos) cairia sempre no mesmo.
+        self.0 ^ (self.0 >> 32)
     }
 }
 
@@ -223,25 +226,23 @@ fn is_ws(c: char) -> bool {
 }
 
 pub fn is_id_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '$' || c == '_' || (c as u32 > 0x7f && c.is_alphabetic())
+    match c {
+        '$' | '_' => true,
+        _ if c.is_ascii() => c.is_ascii_alphabetic(),
+        // As letras comuns saem sem consultar as tabelas; o resto (`℘`,
+        // letras de números romanos...) segue ID_Start à risca.
+        _ => {
+            matches!(c, '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{24f}')
+                || crate::unicode::is_id_start(c as u32)
+        }
+    }
 }
 
 pub fn is_id_part(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-        || c == '$'
-        || c == '_'
-        || c == '\u{200c}'
-        || c == '\u{200d}'
-        || (c as u32 > 0x7f && (c.is_alphanumeric() || is_mark(c)))
-}
-
-/// Aproximação das categorias Mn/Mc (marcas combinantes), sem tabela Unicode.
-fn is_mark(c: char) -> bool {
-    matches!(c as u32,
-        0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x0610..=0x061a
-        | 0x064b..=0x065f | 0x0670 | 0x06d6..=0x06dc | 0x0900..=0x0903
-        | 0x093a..=0x094f | 0x0e31 | 0x0e34..=0x0e3a | 0x1ab0..=0x1aff
-        | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f)
+    c.is_ascii_digit()
+        || matches!(c, '\u{200c}' | '\u{200d}')
+        || is_id_start(c)
+        || (!c.is_ascii() && crate::unicode::is_id_continue(c as u32))
 }
 
 fn push_utf16(out: &mut Vec<u16>, c: char) {

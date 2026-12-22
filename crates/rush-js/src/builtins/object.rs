@@ -233,10 +233,13 @@ fn proto_get(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
 }
 
 fn proto_set(rt: &mut Runtime, this: Value, args: &[Value]) -> NResult {
+    if this.is_nullish() {
+        return Err(rt.type_error("Object.prototype.__proto__ called on null or undefined"));
+    }
     if let Value::Object(o) = this {
         let p = arg(args, 0);
-        if matches!(p, Value::Object(_) | Value::Null) {
-            set_proto(rt, o, p)?;
+        if matches!(p, Value::Object(_) | Value::Null) && !set_proto(rt, o, p)? {
+            return Err(rt.type_error("#<Object> is not extensible"));
         }
     }
     Ok(Value::Undefined)
@@ -285,60 +288,40 @@ fn create(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     Ok(Value::Object(o))
 }
 
-/// Coleta chaves próprias enumeráveis de string.
-fn enum_keys(rt: &mut Runtime, v: Value) -> Result<(ObjRef, Vec<Key>), Value> {
-    let o = rt.to_object(v)?;
-    if rt.is_proxy(o) {
-        let ks = rt
-            .own_keys_r(o)?
-            .into_iter()
-            .filter(|(k, a)| a & ENUMERABLE != 0 && !k.is_symbol())
-            .map(|(k, _)| k)
-            .collect();
-        return Ok((o, ks));
-    }
-    Ok((o, rt.own_enum_string_keys(o)))
-}
-
-/// Chaves próprias com atributos; propaga erros das armadilhas de Proxy.
-fn own_keys_checked(rt: &mut Runtime, o: ObjRef) -> Result<Vec<(Key, u8)>, Value> {
-    if rt.is_proxy(o) {
-        rt.own_keys_r(o)
-    } else {
-        Ok(rt.own_keys_attrs(o))
-    }
-}
-
 fn keys(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    let (_, ks) = enum_keys(rt, arg(args, 0))?;
-    let vals: Vec<Value> = ks.into_iter().map(|k| rt.key_to_value(k)).collect();
+    let o = rt.to_object(arg(args, 0))?;
+    let mut ks = rt.own_keys_r(o)?;
+    ks.retain(|(k, a)| a & ENUMERABLE != 0 && !k.is_symbol());
+    let vals: Vec<Value> = ks.into_iter().map(|(k, _)| rt.key_to_value(k)).collect();
     Ok(Value::Object(rt.alloc_array(vals)))
 }
 
 fn values(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    let (o, ks) = enum_keys(rt, arg(args, 0))?;
-    let a = rt.alloc_array(Vec::with_capacity(ks.len()));
-    for k in ks {
-        if !rt.has_own(o, k) {
+    let o = rt.to_object(arg(args, 0))?;
+    let a = rt.alloc_array(Vec::new());
+    for k in rt.own_keys_only_r(o)? {
+        if k.is_symbol() {
             continue;
         }
-        let v = rt.get_from(o, k, Value::Object(o))?;
-        rt.heap.obj_mut(a).elements_mut().push(v);
+        if let Some(v) = rt.read_enumerable(o, k)? {
+            rt.heap.obj_mut(a).elements_mut().push(v);
+        }
     }
     Ok(Value::Object(a))
 }
 
 fn entries(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
-    let (o, ks) = enum_keys(rt, arg(args, 0))?;
-    let a = rt.alloc_array(Vec::with_capacity(ks.len()));
-    for k in ks {
-        if !rt.has_own(o, k) {
+    let o = rt.to_object(arg(args, 0))?;
+    let a = rt.alloc_array(Vec::new());
+    for k in rt.own_keys_only_r(o)? {
+        if k.is_symbol() {
             continue;
         }
-        let v = rt.get_from(o, k, Value::Object(o))?;
-        let kv = rt.key_to_value(k);
-        let pair = rt.alloc_array(vec![kv, v]);
-        rt.heap.obj_mut(a).elements_mut().push(Value::Object(pair));
+        if let Some(v) = rt.read_enumerable(o, k)? {
+            let kv = rt.key_to_value(k);
+            let pair = rt.alloc_array(vec![kv, v]);
+            rt.heap.obj_mut(a).elements_mut().push(Value::Object(pair));
+        }
     }
     Ok(Value::Object(a))
 }
@@ -350,12 +333,10 @@ fn assign(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
             continue;
         }
         let s = rt.to_object(src)?;
-        for (k, a) in own_keys_checked(rt, s)? {
-            if a & ENUMERABLE == 0 {
-                continue;
+        for k in rt.own_keys_only_r(s)? {
+            if let Some(v) = rt.read_enumerable(s, k)? {
+                rt.set_prop(Value::Object(t), k, v, true)?;
             }
-            let v = rt.get_from(s, k, Value::Object(s))?;
-            rt.set_prop(Value::Object(t), k, v, true)?;
         }
     }
     Ok(Value::Object(t))
@@ -464,12 +445,10 @@ fn define_property(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
 fn define_props_from(rt: &mut Runtime, o: ObjRef, props: Value) -> Result<(), Value> {
     let p = rt.to_object(props)?;
     let mut descs = Vec::new();
-    for (k, a) in rt.own_keys_attrs(p) {
-        if a & ENUMERABLE == 0 {
-            continue;
+    for k in rt.own_keys_only_r(p)? {
+        if let Some(dv) = rt.read_enumerable(p, k)? {
+            descs.push((k, to_descriptor(rt, dv)?));
         }
-        let dv = rt.get_from(p, k, Value::Object(p))?;
-        descs.push((k, to_descriptor(rt, dv)?));
     }
     for (k, d) in descs {
         if !rt.define_own(o, k, d)? {
@@ -492,12 +471,8 @@ fn define_properties(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
 
 fn get_own_property_names(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let o = rt.to_object(arg(args, 0))?;
-    let ks: Vec<Key> = rt
-        .own_keys_attrs(o)
-        .into_iter()
-        .filter(|(k, _)| !k.is_symbol())
-        .map(|(k, _)| k)
-        .collect();
+    let mut ks = rt.own_keys_only_r(o)?;
+    ks.retain(|k| !k.is_symbol());
     let vals: Vec<Value> = ks.into_iter().map(|k| rt.key_to_value(k)).collect();
     Ok(Value::Object(rt.alloc_array(vals)))
 }
@@ -505,9 +480,9 @@ fn get_own_property_names(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult
 fn get_own_property_symbols(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let o = rt.to_object(arg(args, 0))?;
     let vals: Vec<Value> = rt
-        .own_keys_attrs(o)
+        .own_keys_only_r(o)?
         .into_iter()
-        .filter_map(|(k, _)| match k {
+        .filter_map(|k| match k {
             Key::Sym(s) => Some(Value::Symbol(s)),
             _ => None,
         })
@@ -531,7 +506,7 @@ fn get_own_property_descriptors(rt: &mut Runtime, _: Value, args: &[Value]) -> N
     let o = rt.to_object(arg(args, 0))?;
     let op = rt.realm.object_proto;
     let r = new_plain(rt, op);
-    for (k, _) in own_keys_checked(rt, o)? {
+    for k in rt.own_keys_only_r(o)? {
         if let Some(p) = rt.get_own_r(o, k)? {
             let d = from_own(rt, p);
             rt.create_data_prop(r, k, d)?;
@@ -565,8 +540,43 @@ fn set_prototype_of(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     Ok(t)
 }
 
+/// SetIntegrityLevel de um Proxy: tudo passa pelas armadilhas.
+fn set_integrity_proxy(rt: &mut Runtime, o: ObjRef, freeze: bool) -> Result<bool, Value> {
+    if !rt.prevent_extensions_r(o)? {
+        return Ok(false);
+    }
+    for k in rt.own_keys_only_r(o)? {
+        let mut d = PropDesc {
+            configurable: Some(false),
+            ..PropDesc::default()
+        };
+        if freeze {
+            match rt.get_own_r(o, k)? {
+                Some(OwnProp::Data(..)) => d.writable = Some(false),
+                Some(OwnProp::Accessor(..)) => {}
+                None => continue,
+            }
+        }
+        if !rt.define_own(o, k, d)? {
+            let n = rt.key_display(k);
+            return Err(rt.type_error(&format!("Cannot redefine property: {n}")));
+        }
+    }
+    Ok(true)
+}
+
 /// Integridade: `freeze` = true congela; `false` só sela.
-fn set_integrity(rt: &mut Runtime, o: ObjRef, freeze: bool) {
+fn set_integrity(rt: &mut Runtime, o: ObjRef, freeze: bool) -> Result<(), Value> {
+    if rt.is_proxy(o) {
+        if set_integrity_proxy(rt, o, freeze)? {
+            return Ok(());
+        }
+        return Err(rt.type_error("'preventExtensions' on proxy: trap returned falsish"));
+    }
+    if freeze && matches!(rt.heap.obj(o).kind, ObjKind::TypedArray(_)) && rt.typed_array_len(o) > 0
+    {
+        return Err(rt.type_error("Cannot freeze array buffer views with elements"));
+    }
     let keys = rt.heap.own_keys(o);
     for (k, a) in keys {
         if let Some((PropLoc::Elem(_), _)) = rt.heap.find_own(o, k) {
@@ -587,21 +597,38 @@ fn set_integrity(rt: &mut Runtime, o: ObjRef, freeze: bool) {
         ob.set_elems_frozen(true);
     }
     rt.heap.epoch = rt.heap.epoch.wrapping_add(1);
+    Ok(())
 }
 
-fn test_integrity(rt: &mut Runtime, o: ObjRef, frozen: bool) -> bool {
-    if rt.heap.obj(o).extensible() {
-        return false;
+fn test_integrity(rt: &mut Runtime, o: ObjRef, frozen: bool) -> Result<bool, Value> {
+    if rt.is_extensible_r(o)? {
+        return Ok(false);
     }
-    rt.own_keys_attrs(o)
+    if rt.is_proxy(o) {
+        for k in rt.own_keys_only_r(o)? {
+            let fixed = match rt.get_own_r(o, k)? {
+                Some(OwnProp::Data(_, a)) => {
+                    a & CONFIGURABLE == 0 && (!frozen || a & WRITABLE == 0)
+                }
+                Some(OwnProp::Accessor(_, _, a)) => a & CONFIGURABLE == 0,
+                None => true,
+            };
+            if !fixed {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(rt
+        .own_keys_attrs(o)
         .into_iter()
-        .all(|(_, a)| a & CONFIGURABLE == 0 && (!frozen || a & ACCESSOR != 0 || a & WRITABLE == 0))
+        .all(|(_, a)| a & CONFIGURABLE == 0 && (!frozen || a & ACCESSOR != 0 || a & WRITABLE == 0)))
 }
 
 fn freeze(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let v = arg(args, 0);
     if let Value::Object(o) = v {
-        set_integrity(rt, o, true);
+        set_integrity(rt, o, true)?;
     }
     Ok(v)
 }
@@ -609,21 +636,21 @@ fn freeze(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
 fn seal(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let v = arg(args, 0);
     if let Value::Object(o) = v {
-        set_integrity(rt, o, false);
+        set_integrity(rt, o, false)?;
     }
     Ok(v)
 }
 
 fn is_frozen(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     Ok(Value::Bool(match arg(args, 0) {
-        Value::Object(o) => test_integrity(rt, o, true),
+        Value::Object(o) => test_integrity(rt, o, true)?,
         _ => true,
     }))
 }
 
 fn is_sealed(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     Ok(Value::Bool(match arg(args, 0) {
-        Value::Object(o) => test_integrity(rt, o, false),
+        Value::Object(o) => test_integrity(rt, o, false)?,
         _ => true,
     }))
 }
@@ -652,12 +679,15 @@ fn is(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
 fn from_entries(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
     let op = rt.realm.object_proto;
     let o = new_plain(rt, op);
-    let items = rt.iterate_to_vec(arg(args, 0))?;
-    for it in items {
+    rt.for_each_item(arg(args, 0), |rt, it| {
+        if !it.is_object() {
+            let d = super::console::inspect(rt, it);
+            return Err(rt.type_error(&format!("Iterator value {d} is not an entry object")));
+        }
         let k = super::get_index(rt, it, 0)?;
         let v = super::get_index(rt, it, 1)?;
         let key = rt.to_property_key(k)?;
-        rt.create_data_prop(o, key, v)?;
-    }
+        rt.create_data_prop(o, key, v)
+    })?;
     Ok(Value::Object(o))
 }
