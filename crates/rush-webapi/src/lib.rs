@@ -274,6 +274,7 @@ impl WebRuntime {
     ) -> WebRuntime {
         let url = url::Url::parse(&page.url)
             .unwrap_or_else(|| url::Url::parse("about:blank").expect("about:blank"));
+        page.doc.scripted = true;
         let mut s = State::new(url, loader);
         s.viewport = opts.viewport;
         s.dark = opts.dark;
@@ -2904,12 +2905,19 @@ fn cycle_select(rt: &mut Runtime, select_id: NodeId, delta: isize) {
 }
 
 fn cycle_tab_focus(rt: &mut Runtime, reverse: bool) {
-    cycle_tab_focus_from(rt, reverse, false);
+    cycle_tab_focus_from(rt, reverse, TabFrom::Key);
 }
 
-/// `entering`: o `Tab` vem da página de fora deste quadro (não sai dele de
-/// novo se nada aqui recebe foco).
-pub(crate) fn cycle_tab_focus_from(rt: &mut Runtime, reverse: bool, entering: bool) {
+/// De onde vem o `Tab`: da tecla nesta página, da página de fora (o quadro
+/// ganhou a vez) ou de um quadro daqui que chegou à ponta.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TabFrom {
+    Key,
+    Outside,
+    Frame,
+}
+
+pub(crate) fn cycle_tab_focus_from(rt: &mut Runtime, reverse: bool, from: TabFrom) {
     let mut ends = false;
     let next = with(|s| {
         let mut list: Vec<(i32, usize, NodeId)> = Vec::new();
@@ -2920,7 +2928,7 @@ pub(crate) fn cycle_tab_focus_from(rt: &mut Runtime, reverse: bool, entering: bo
             }
         }
         if list.is_empty() {
-            ends = !entering;
+            ends = true;
             return None;
         }
         list.sort_by_key(|&(ti, order, _)| (if ti == 0 { i32::MAX } else { ti }, order));
@@ -2947,6 +2955,12 @@ pub(crate) fn cycle_tab_focus_from(rt: &mut Runtime, reverse: bool, entering: bo
         Some(list[idx].2)
     });
     if ends && frames::tab_out(rt, reverse) {
+        return;
+    }
+    if ends && from == TabFrom::Frame {
+        // Deu a volta: ninguém em foco (quadros vazios não ficam passando a
+        // vez um ao outro).
+        dom::set_focus_node(rt, None, false);
         return;
     }
     if let Some(n) = next {

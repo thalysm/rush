@@ -460,8 +460,7 @@ fn ref_arg(rt: &mut Runtime, args: &[Value], at: usize) -> Result<FrameRef, Valu
 }
 
 /// `N.frameSelf()`: `[id, origem opaca, nome, origens de fora, permitido,
-/// referrer]`,
-/// ou `null` sem quadros vivos.
+/// referrer]`, ou `null` sem quadros vivos.
 fn frame_self(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     let Some(c) = with(|s| s.frames.me.as_ref().map(|m| m.ctx.clone())) else {
         return Ok(Value::Null);
@@ -693,11 +692,11 @@ impl WebRuntime {
                 }
                 FocusMove::Enter { back } => {
                     with(|s| s.focused = None);
-                    crate::cycle_tab_focus_from(rt, back, true);
+                    crate::cycle_tab_focus_from(rt, back, crate::TabFrom::Outside);
                 }
                 FocusMove::After { node, back } => {
                     with(|s| s.focused = Some(NodeId(node)));
-                    crate::cycle_tab_focus_from(rt, back, false);
+                    crate::cycle_tab_focus_from(rt, back, crate::TabFrom::Frame);
                 }
             }
             crate::checkpoint(rt);

@@ -6,6 +6,7 @@
 //! rush --shot <url> <saida.png> [largura] [altura] --isolated [--js] [--js-ms N]
 //! rush --bench-scroll <url> [largura] [altura] [escala] --isolated
 //! rush --selftest-crash <url>
+//! rush --drive <url> <roteiro> [largura] [altura] --isolated [--js]
 //! ```
 //!
 //! `--single-process` (ou `RUSH_SINGLE_PROCESS=1`) roda o mesmo renderer
@@ -21,6 +22,9 @@ use crate::frames::{Effect, Env, Frames};
 use crate::headless::{encode_png, split_flag, summary};
 use crate::host::{self, Host, HostEvent, Isolation};
 use crate::internal::AppLoader;
+
+mod drive;
+pub use drive::drive;
 
 /// Um renderer dirigido sem janela.
 struct Session {
@@ -38,6 +42,8 @@ struct Session {
     js: bool,
     /// Última captura de um quadro: processo, tamanho, pixels e relatório.
     captured: Option<(u64, u32, u32, Vec<u32>, String)>,
+    /// Navegações da aba pedidas por um quadro (ou por formulário).
+    top: Vec<String>,
 }
 
 impl Session {
@@ -64,6 +70,7 @@ impl Session {
             sink,
             js,
             captured: None,
+            top: Vec::new(),
         })
     }
 
@@ -79,10 +86,20 @@ impl Session {
             spawn: &spawn,
         };
         for e in f(&mut self.tree, &env, &self.host) {
-            if let Effect::Ask(hid, m) = e {
-                if let Some(h) = self.tree.host(hid) {
-                    answer(h, &m);
+            match e {
+                Effect::Ask(hid, m) => {
+                    if let Some(h) = self.tree.host(hid) {
+                        answer(h, &m);
+                    }
                 }
+                Effect::NavigateTop { url, post, .. } => {
+                    let body = post.map(|p| String::from_utf8_lossy(&p.body).into_owned());
+                    self.top.push(match body {
+                        Some(b) => format!("{url} [{b}]"),
+                        None => url,
+                    });
+                }
+                _ => {}
             }
         }
     }

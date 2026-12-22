@@ -1375,6 +1375,14 @@ impl Frames {
                     .iter()
                     .any(|a| self.doc(*a).is_some_and(|d| d.origin == me.origin)));
         if may && self.nodes.contains_key(&to) {
+            let scheme = url.split(':').next().unwrap_or("");
+            if !matches!(scheme, "http" | "https" | "data" | "blob" | "about" | "file")
+                || (scheme != "http" && scheme != "https" && self.refuse(to, &url, &me).is_err())
+            {
+                // Endereço local ou interno: a página fica onde está.
+                log(|| format!("quadro {to} não pode abrir {scheme}:"));
+                return;
+            }
             self.load(env, root, to, from, FrameSource::Url(url), post, false, out);
         }
     }
@@ -1421,7 +1429,7 @@ impl Frames {
         reason: String,
         out: &mut Vec<Effect>,
     ) {
-        eprintln!("rush: quadro: {reason}");
+        eprintln!("rush: quadro {id}: {reason}");
         let Some(n) = self.nodes.get_mut(&id) else {
             return;
         };
@@ -2115,6 +2123,27 @@ impl Frames {
         let all = Rect::new(0.0, 0.0, dst_size.0 as f32, dst_size.1 as f32);
         let w = dst_size.0 as usize;
         blend(dst, w, (0, 0), &page, w, all, s, 1.0, &c, alpha);
+    }
+
+    pub fn pid(&self, id: u32) -> Option<u32> {
+        self.nodes.get(&id)?.host.as_ref()?.pid()
+    }
+
+    /// Os quadros e o que são, sem medidas (testes).
+    pub fn outline(&self) -> String {
+        let mut s = String::new();
+        for (id, n) in &self.nodes {
+            s.push_str(&format!(
+                "quadro {id} em {} {}×{}{}{} {}\n",
+                n.parent,
+                n.size.0,
+                n.size.1,
+                if n.loading { " carregando" } else { "" },
+                if n.failed { " falhou" } else { "" },
+                n.doc.url
+            ));
+        }
+        s
     }
 
     /// Uma linha por quadro, para os relatórios.

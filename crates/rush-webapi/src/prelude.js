@@ -500,7 +500,9 @@
   G.name = '';
   G.length = 0;
   G.status = '';
-  G.origin = '';
+  Object.defineProperty(G, 'origin', { get: function () { return ownOrigin(); }, enumerable: true, configurable: true, set: function (v) {
+    Object.defineProperty(G, 'origin', { value: v, writable: true, enumerable: true, configurable: true });
+  } });
   G.isSecureContext = true;
   G.crossOriginIsolated = false;
   G.document = D;

@@ -935,14 +935,16 @@ fn named_item(rt: &mut Runtime, name: &str, window: bool) -> Option<Value> {
                 .filter(|&n| tags.is_empty() || html_tag(s, n).is_some_and(|t| tags.contains(&t)))
         };
         let key = format!("{NAME_KEY}{name}");
-        let n = hit(s, &key, &[]).or_else(|| {
-            if window {
-                hit(s, name, &[])
-            } else {
-                hit(s, name, &["object", "img", "embed"])
-            }
-        })?;
-        Some((n, html_tag(s, n) == Some("iframe")))
+        // Pelo `name`, um `<iframe>` é a janela dele; pelo `id`, o elemento.
+        if let Some(n) = hit(s, &key, &[]) {
+            return Some((n, html_tag(s, n) == Some("iframe")));
+        }
+        let n = if window {
+            hit(s, name, &[])
+        } else {
+            hit(s, name, &["object", "img", "embed"])
+        };
+        n.map(|n| (n, false))
     })?;
     let v = wrap(rt, n);
     if frame {

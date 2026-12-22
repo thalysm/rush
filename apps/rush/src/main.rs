@@ -102,6 +102,7 @@ fn main() {
     // Comandos sem janela pelo caminho isolado (processo de página).
     match cmd.as_str() {
         "--shot" if isolated => run_cli("--shot", isolated::shot(&args[2..])),
+        "--drive" => run_cli("--drive", isolated::drive(&args[2..])),
         "--bench-scroll" if isolated => {
             run_cli("--bench-scroll", isolated::bench_scroll(&args[2..]))
         }
