@@ -44,8 +44,10 @@ impl T {
         let web = WebRuntime::new(&mut page, net, Options::default());
         let mut t = T { page, web };
         // Atalhos por `id` (o Rush ainda não tem o acesso nomeado).
-        t.js("for (const id of ['u','p','a','b','c','f','app']) Object.defineProperty(window, id,\
-              { get: () => document.getElementById(id), configurable: true })");
+        t.js(
+            "for (const id of ['u','p','a','b','c','f','app']) Object.defineProperty(window, id,\
+              { get: () => document.getElementById(id), configurable: true })",
+        );
         t
     }
 
@@ -78,18 +80,12 @@ impl T {
     }
 
     fn poll(&mut self, leaving: bool) -> Polled {
-        self.web
-            .autofill_poll(&mut self.page, Some(&see), leaving)
+        self.web.autofill_poll(&mut self.page, Some(&see), leaving)
     }
 
     fn enter(&mut self) {
-        self.web.key(
-            &mut self.page,
-            "Enter",
-            "Enter",
-            true,
-            Modifiers::default(),
-        );
+        self.web
+            .key(&mut self.page, "Enter", "Enter", true, Modifiers::default());
     }
 }
 
@@ -114,7 +110,10 @@ fn login_form_is_recognized_and_filled_like_typing() {
     assert_eq!((i.kind, i.empty), (K::Username, true));
     assert_eq!(i.rect, [10.0, 20.0, 200.0, 30.0]);
     assert!(t.login(i.form, "ana@x.test", "s3nha"));
-    assert_eq!((t.val("u"), t.val("p")), ("ana@x.test".into(), "s3nha".into()));
+    assert_eq!(
+        (t.val("u"), t.val("p")),
+        ("ana@x.test".into(), "s3nha".into())
+    );
     assert_eq!(
         t.js("log.join()"),
         "uinputtrueinsertReplacementText,uchangetrue,pinputtrueinsertReplacementText,pchangetrue"
@@ -169,7 +168,8 @@ fn signup_and_change_password() {
     );
     assert_eq!(t.focus("a").unwrap().kind, K::CurrentPassword);
     assert_eq!(t.focus("b").unwrap().kind, K::NewPassword);
-    let mut t = T::new("<form><input id=a type=password autocomplete=new-password maxlength=12></form>");
+    let mut t =
+        T::new("<form><input id=a type=password autocomplete=new-password maxlength=12></form>");
     let i = t.focus("a").unwrap();
     assert_eq!((i.kind, i.max_len), (K::NewPassword, 12));
 }
@@ -227,7 +227,16 @@ fn address_by_attribute_and_by_portuguese_labels() {
         .collect();
     assert_eq!(
         got,
-        ["Ana Lima", "50000-000", "Rua Um", "7", "", "São Paulo", "SP", ""]
+        [
+            "Ana Lima",
+            "50000-000",
+            "Rua Um",
+            "7",
+            "",
+            "São Paulo",
+            "SP",
+            ""
+        ]
     );
     let mut t = T::new("<form><input id=a autocomplete='shipping address-line1'></form>");
     assert_eq!(t.focus("a").unwrap().kind, K::Line1);
@@ -316,4 +325,16 @@ fn oversized_values_are_not_reported() {
     t.js("u.value='ana'; p.value='x'.repeat(5000); p.focus()");
     t.enter();
     assert_eq!(t.poll(true).submitted, None);
+}
+
+#[test]
+fn enter_on_a_button_reaches_the_page_as_a_click() {
+    let mut t = T::new("<button type=button id=b>Salvar</button><input id=c type=checkbox>");
+    t.js("window.n = 0; b.onclick = () => n++; c.onclick = e => e.preventDefault(); b.focus()");
+    t.enter();
+    assert_eq!(t.js("String(n)"), "1");
+    t.js("c.focus()");
+    t.web
+        .key(&mut t.page, " ", "Space", true, Modifiers::default());
+    assert_eq!(t.js("String(c.checked)"), "false");
 }

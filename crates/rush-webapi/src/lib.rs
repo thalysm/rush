@@ -2730,6 +2730,14 @@ fn toggle_check_or_radio(rt: &mut Runtime, id: NodeId) {
     }
 }
 
+/// Enter ou espaço num botão ou numa caixa: a página recebe o mesmo `click`
+/// do ponteiro, e pode cancelá-lo.
+fn click_by_key(rt: &mut Runtime, target: NodeId, mods: Modifiers) {
+    if mouse_event(rt, "MouseEvent", target, "click", 0.0, 0.0, 0, mods, true, true) {
+        activate_target(rt, target);
+    }
+}
+
 fn activate_target(rt: &mut Runtime, mut target: NodeId) {
     // Verifica se o clique caiu em um <label> (ou dentro dele).
     let label_target = with(|s| {
@@ -2932,7 +2940,7 @@ fn handle_default_key(
 
     if tag == "input" && (ty == "checkbox" || ty == "radio") {
         if key == " " {
-            toggle_check_or_radio(rt, target);
+            click_by_key(rt, target, mods);
             return true;
         }
         return false;
@@ -3000,7 +3008,7 @@ fn handle_default_key(
 
     if tag == "button" || (tag == "input" && matches!(ty.as_str(), "submit" | "button" | "reset")) {
         if key == "Enter" || key == " " {
-            activate_target(rt, target);
+            click_by_key(rt, target, mods);
             return true;
         }
         return false;
