@@ -1,7 +1,7 @@
 """Monta o instalador do Rush (um executável só, por usuário, sem administrador).
 
-    python tools/instalador.py                     compila em release e gera
-                                                   target/instalador/rush-<versão>-setup.exe
+    python tools/instalador.py                     compila em release e gera, em target/instalador,
+                                                   rush-<versão>-setup.exe e o .zip sem instalação
     python tools/instalador.py --perfil debug      usa o build de desenvolvimento
     python tools/instalador.py --sem-compilar      só empacota o que já existe
     python tools/instalador.py --conferir          instala, atualiza e remove num diretório
@@ -9,6 +9,9 @@
 
 O instalador é o `rush-setup.exe` (apps/rush-setup) com os arquivos colados no
 fim. Nada é baixado e nenhuma ferramenta de fora é usada.
+
+O release sai com a biblioteca do Visual C++ dentro (abre em qualquer Windows
+10/11) e sem os caminhos do computador que compilou, em target/pacote.
 """
 
 import argparse
@@ -19,10 +22,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
 SAIDA = RAIZ / "target" / "instalador"
+ALVO = "x86_64-pc-windows-msvc"
 
 
 def versao():
@@ -32,15 +37,26 @@ def versao():
 
 def compilar(perfil, tarefas):
     cmd = ["cargo", "build", "-p", "rush", "-p", "rush-setup"]
+    env = dict(os.environ)
     if perfil == "release":
-        cmd.append("--release")
+        cmd += ["--release", "--target", ALVO, "--target-dir", str(RAIZ / "target" / "pacote")]
+        cargo = Path(env.get("CARGO_HOME") or Path.home() / ".cargo")
+        # A última troca que casa vence: da pasta mais larga para a mais funda.
+        trocas = [(Path.home(), "~"), (cargo, "cargo"), (RAIZ, "rush")]
+        opcoes = ["-Ctarget-feature=+crt-static"]
+        opcoes += [f"--remap-path-prefix={de}={para}" for de, para in trocas]
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(opcoes)
     if tarefas:
         cmd += ["-j", str(tarefas)]
-    subprocess.run(cmd, cwd=RAIZ, check=True)
+    subprocess.run(cmd, cwd=RAIZ, env=env, check=True)
 
 
 def montar(perfil):
     bins = RAIZ / "target" / perfil
+    if perfil == "release":
+        bins = RAIZ / "target" / "pacote" / ALVO / "release"
+        casa = str(Path.home()).encode()
+        assert casa not in (bins / "rush.exe").read_bytes(), "sobrou caminho deste computador"
     SAIDA.mkdir(parents=True, exist_ok=True)
     destino = SAIDA / f"rush-{versao()}-setup.exe"
     with tempfile.TemporaryDirectory(prefix="rush-pacote-") as t:
@@ -50,7 +66,12 @@ def montar(perfil):
             shutil.copy2(RAIZ / f, t)
         shutil.copytree(RAIZ / "licenses", t / "licenses")
         subprocess.run([bins / "rush-setup.exe", "--pack", t, destino], check=True)
-    print(f"{destino}: {destino.stat().st_size / 1e6:.1f} MB")
+        solto = SAIDA / f"rush-{versao()}-windows-x64.zip"
+        with zipfile.ZipFile(solto, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for f in arvore(t):
+                z.write(t / f, f"rush-{versao()}/{f}")
+    for f in (destino, solto):
+        print(f"{f}: {f.stat().st_size / 1e6:.1f} MB")
     return destino
 
 

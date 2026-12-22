@@ -141,6 +141,17 @@ Criptografia própria está fora de questão. As bibliotecas externas ficam
 atrás de interfaces (portas) e podem ser trocadas sem mexer no motor; veja o
 [ADR 0002](docs/adr/0002-dependencias-nas-bordas.md).
 
+## Baixar
+
+Para Windows 10/11 de 64 bits, na
+[página de versões](https://github.com/thalysm/rush/releases):
+
+- `rush-<versão>-setup.exe` instala só para o usuário atual, sem administrador.
+- `rush-<versão>-windows-x64.zip` roda sem instalar: extraia e abra o `rush.exe`.
+
+O executável ainda não tem assinatura digital, então o Windows pode avisar que o
+editor é desconhecido. O `SHA256SUMS.txt` de cada versão serve para conferir o arquivo.
+
 ## Compilar e rodar
 
 Requisitos:
@@ -173,8 +184,8 @@ O binário fica em `target/release/rush.exe`.
 python tools/instalador.py
 ```
 
-Gera `target/instalador/rush-<versão>-setup.exe`, que instala, atualiza e
-remove só para o usuário atual, sem administrador.
+Gera em `target/instalador` o `rush-<versão>-setup.exe`, que instala, atualiza e
+remove só para o usuário atual, sem administrador, e o `.zip` que roda sem instalar.
 
 ### Sem janela
 
