@@ -325,7 +325,7 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             && c.doc.0 == doc.serial()
             && c.containers
                 .as_ref()
-                .is_none_or(|l| *l == rush_style::containers());
+                .map_or(true, |l| *l == rush_style::containers());
         if same && c.doc.1 == doc.journal_pos() && c.focus == focus {
             s.sync_styles = Some(c);
             return;
@@ -844,7 +844,7 @@ fn offset_parent_of(s: &State, id: NodeId) -> Option<NodeId> {
     {
         return None;
     }
-    let fixed_flow = own.is_none_or(|st| st.position == Position::Static);
+    let fixed_flow = own.map_or(true, |st| st.position == Position::Static);
     let mut cur = s.doc.parent(id);
     while let Some(c) = cur {
         let cell = fixed_flow && ["td", "th", "table"].iter().any(|t| s.doc.is_tag(c, t));

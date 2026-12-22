@@ -188,14 +188,14 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
             continue;
         };
         let rank = (d.important, origin, layer, spec, order, di);
-        if best.as_ref().is_none_or(|b| b.0 < rank) {
+        if best.as_ref().map_or(true, |b| b.0 < rank) {
             best = Some((rank, d.name.to_string(), d.value.clone()));
         }
     }
     if let Some(st) = el.attr("style").filter(|_| t.pseudo.is_none()) {
         let decls = rush_css::parse_declarations(st);
         if let Some(d) = last(&decls).map(|i| &decls[i]) {
-            if best.as_ref().is_none_or(|b| d.important || !b.0 .0) {
+            if best.as_ref().map_or(true, |b| d.important || !b.0 .0) {
                 return Some((d.name.to_string(), d.value.clone(), true));
             }
         }
@@ -525,7 +525,7 @@ fn part(from: &str, name: &str, v: &[Css]) -> Option<Vec<Css>> {
             let p = parts
                 .get(i)
                 .copied()
-                .or_else(|| parts.get(back).copied().filter(|p| named(&p)))?;
+                .or_else(|| parts.get(back).copied().filter(|p| named(p)))?;
             some(p.to_vec())
         }
         "grid-template" | "grid" => {

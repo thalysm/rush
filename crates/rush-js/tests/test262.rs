@@ -122,7 +122,7 @@ fn test262_subconjunto() {
     for c in &cases {
         let r = run_case(&harness, c, stress);
         let id = format!("{}/{}", c.area, c.name);
-        if areas.last().is_none_or(|a| a.0 != c.area) {
+        if areas.last().map_or(true, |a| a.0 != c.area) {
             areas.push((c.area.clone(), 0, 0));
         }
         let a = areas.last_mut().unwrap();
