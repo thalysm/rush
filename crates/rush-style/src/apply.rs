@@ -759,7 +759,7 @@ struct BgParts {
 }
 
 /// Uma imagem de camada (`url()` ou degradê).
-fn bg_image(v: &Value, s: &ComputedStyle, c: &LenCtx) -> Option<BgImage> {
+pub(crate) fn bg_image(v: &Value, s: &ComputedStyle, c: &LenCtx) -> Option<BgImage> {
     match v {
         Value::Func(f, args) if f.contains("gradient") => {
             gradient(f, args, s, c).map(|g| BgImage::Gradient(Arc::new(g)))
@@ -2161,6 +2161,9 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         }
         "border" => match border_shorthand(vals, c) {
             Some((w, st, col)) => {
+                if s.ext().border_image.is_some() {
+                    s.ext_mut().border_image = None;
+                }
                 s.border_width = [w; 4];
                 s.border_style = [st; 4];
                 s.border_color = [col; 4];

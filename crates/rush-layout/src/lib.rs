@@ -2284,6 +2284,8 @@ impl<'a> Lay<'a> {
         let is_scroller = !is_canvas
             && !replaced
             && control.is_none()
+            // `overflow` não rola tabelas.
+            && !table
             && (s.overflow_scroll[0] || s.overflow_scroll[1]);
         if is_scroller {
             self.scroll_stack.push(node);
@@ -3000,7 +3002,16 @@ impl<'a> Lay<'a> {
         for (d, tag) in inset_sh {
             add_tagged(d, tag);
         }
-        if s.has_border() {
+        let border_img = if s.has_border() && s.ext.is_some() {
+            self.border_image_items(s, rect)
+        } else {
+            None
+        };
+        if let Some(list) = border_img {
+            for d in list {
+                add_tagged(d, None);
+            }
+        } else if s.has_border() {
             add_tagged(
                 border_item(rect, radii, s.border_width, s.border_colors()),
                 tag_of(s, TagProp::Border),
@@ -3010,6 +3021,115 @@ impl<'a> Lay<'a> {
             add_tagged(d, None);
         }
         out
+    }
+
+    /// `border-image`: as nove partes da imagem sobre a borda de `rect`.
+    /// `None` sem imagem (ainda): a borda comum aparece.
+    fn border_image_items(&self, s: &ComputedStyle, rect: Rect) -> Option<Vec<DisplayItem>> {
+        use rush_style::BorderSide;
+        let b = s.ext().border_image.as_deref()?;
+        let src = b.source.as_ref()?;
+        let bw = s.border_width;
+        let out: [f32; 4] = std::array::from_fn(|i| match b.outset[i] {
+            BorderSide::Times(n) => n * bw[i],
+            BorderSide::Len(l) => l.resolve(0.0).unwrap_or(0.0),
+        });
+        let area = Rect::new(
+            rect.x - out[LEFT],
+            rect.y - out[TOP],
+            rect.w + out[LEFT] + out[RIGHT],
+            rect.h + out[TOP] + out[BOTTOM],
+        );
+        let (iw, ih, pic) = match src {
+            BgImage::Gradient(_) => (area.w, area.h, None),
+            BgImage::Url(u) => {
+                let p = self.images.get(&**u)?;
+                (p.width, p.height, Some(p))
+            }
+        };
+        if iw <= 0.0 || ih <= 0.0 {
+            return None;
+        }
+        // Cortes na imagem e larguras na caixa.
+        let vertical = |i: usize| i == TOP || i == BOTTOM;
+        let cut: [f32; 4] = std::array::from_fn(|i| {
+            let side = if vertical(i) { ih } else { iw };
+            b.slice[i].resolve(side).unwrap_or(0.0).clamp(0.0, side)
+        });
+        let mut w: [f32; 4] = std::array::from_fn(|i| {
+            let side = if vertical(i) { area.h } else { area.w };
+            match b.width[i] {
+                BorderSide::Times(n) => n * bw[i],
+                BorderSide::Len(l) => l.resolve(side).unwrap_or(cut[i]),
+            }
+        });
+        let k = (area.w / (w[LEFT] + w[RIGHT]))
+            .min(area.h / (w[TOP] + w[BOTTOM]))
+            .min(1.0);
+        w.iter_mut().for_each(|v| *v *= k);
+        // Faixas (origem, tamanho) em cada eixo: na imagem e na caixa.
+        let bands = |a: f32, z: f32, len: f32, at: f32| {
+            [(at, a), (at + a, (len - a - z).max(0.0)), (at + len - z, z)]
+        };
+        let (sx, sy) = (
+            bands(cut[LEFT], cut[RIGHT], iw, 0.0),
+            bands(cut[TOP], cut[BOTTOM], ih, 0.0),
+        );
+        let (dx, dy) = (
+            bands(w[LEFT], w[RIGHT], area.w, area.x),
+            bands(w[TOP], w[BOTTOM], area.h, area.y),
+        );
+        let mut items = Vec::new();
+        for (r, (&(sy, sh), &(dy, dh))) in sy.iter().zip(&dy).enumerate() {
+            for (c, (&(sx, sw), &(dx, dw))) in sx.iter().zip(&dx).enumerate() {
+                if (r == 1 && c == 1 && !b.fill) || sw <= 0.0 || sh <= 0.0 || dw <= 0.0 || dh <= 0.0
+                {
+                    continue;
+                }
+                // Quantas repetições cabem num lado, na escala da borda.
+                let count = |on: bool, len: f32, tile: f32| {
+                    if on && tile > 0.0 {
+                        (len / tile).round().clamp(1.0, 256.0)
+                    } else {
+                        1.0
+                    }
+                };
+                let nx = count(b.repeat[0] && c == 1 && r != 1, dw, sw * dh / sh);
+                let ny = count(b.repeat[1] && r == 1 && c != 1, dh, sh * dw / sw);
+                let (tw, th) = (dw / nx, dh / ny);
+                let (kx, ky) = (tw / sw, th / sh);
+                for i in 0..(nx * ny) as usize {
+                    let clip = Rect::new(
+                        dx + (i % nx as usize) as f32 * tw,
+                        dy + (i / nx as usize) as f32 * th,
+                        tw,
+                        th,
+                    );
+                    let full = Rect::new(clip.x - sx * kx, clip.y - sy * ky, iw * kx, ih * ky);
+                    items.push(match (src, pic) {
+                        (_, Some(p)) => DisplayItem::Image {
+                            rect: full,
+                            clip,
+                            radii: Radii::ZERO,
+                            image: p.image.clone(),
+                            alpha: 1.0,
+                        },
+                        (BgImage::Gradient(g), _) => DisplayItem::Gradient {
+                            gradient: Arc::new(resolve_gradient(
+                                g,
+                                Rect::new(0.0, 0.0, full.w, full.h),
+                            )?),
+                            rect: full,
+                            clip,
+                            radii: Radii::ZERO,
+                            alpha: 1.0,
+                        },
+                        _ => return None,
+                    });
+                }
+            }
+        }
+        Some(items)
     }
 
     // -------------------------------------------------------- absolutos

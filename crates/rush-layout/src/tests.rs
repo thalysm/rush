@@ -1689,3 +1689,50 @@ fn absolute_child_of_flex_or_grid_follows_alignment() {
         assert_eq!((r.x, r.y), (40.0, 25.0), "{css}");
     }
 }
+
+#[test]
+fn border_image_slices_the_source() {
+    let css = "body{margin:0} p{margin:0;width:80px;height:20px;border:10px solid red;\
+               border-image:linear-gradient(90deg,#f00,#00f) 5}";
+    let t = lay("<p></p>", css, 300.0);
+    let parts: Vec<(Rect, Rect)> = t
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Gradient { rect, clip, .. } => Some((*rect, *clip)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(parts.len(), 8, "quatro cantos e quatro lados, sem o miolo");
+    assert_eq!(parts[0].1, Rect::new(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(
+        parts[0].0,
+        Rect::new(0.0, 0.0, 200.0, 80.0),
+        "5 px viram 10"
+    );
+    assert_eq!(parts[1].1, Rect::new(10.0, 0.0, 80.0, 10.0));
+    assert!(!t
+        .items
+        .iter()
+        .any(|i| matches!(i, DisplayItem::Border { .. })));
+    // Sem a imagem, a borda comum.
+    let t = lay(
+        "<p></p>",
+        "p{border:3px solid red;border-image:url(x.png) 5}",
+        300.0,
+    );
+    assert!(t
+        .items
+        .iter()
+        .any(|i| matches!(i, DisplayItem::Border { .. })));
+}
+
+#[test]
+fn tables_do_not_scroll() {
+    let t = lay(
+        "<div><p>aaaaaaaaaaaaaaaaaaaa</p></div>",
+        "div{display:table;overflow:auto;width:50px;height:10px} p{white-space:nowrap}",
+        300.0,
+    );
+    assert!(t.scrolls.is_empty());
+}

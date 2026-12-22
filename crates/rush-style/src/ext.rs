@@ -11,8 +11,8 @@ use std::sync::Arc;
 use rush_css::{parse_color, Value};
 use rush_gfx::Color;
 
-use crate::apply::{auto_tracks, bg_position, bg_repeat, bg_size, length};
-use crate::{BgPos, BgSize, ComputedStyle, Len, LenCtx, ListStyle, Track};
+use crate::apply::{auto_tracks, bg_image, bg_position, bg_repeat, bg_size, length};
+use crate::{BgImage, BgPos, BgSize, ComputedStyle, Len, LenCtx, ListStyle, Track};
 
 /// Um pedaço de `content` (`::before`/`::after`).
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +145,153 @@ pub struct ScrollProps {
     pub scrollbar_color: Option<(Color, Color)>,
     /// `scroll-padding` (topo, direita, base, esquerda) em px.
     pub padding: [f32; 4],
+}
+
+/// Medida de um lado de `border-image-width` / `-outset`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BorderSide {
+    /// Múltiplo da largura da borda.
+    Times(f32),
+    Len(Len),
+}
+
+/// `border-image`: a imagem cortada em nove partes sobre a borda.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BorderImage {
+    pub source: Option<BgImage>,
+    /// Cortes (topo, direita, base, esquerda): px da imagem ou `%`.
+    pub slice: [Len; 4],
+    pub fill: bool,
+    pub width: [BorderSide; 4],
+    pub outset: [BorderSide; 4],
+    /// Os lados se repetem (`repeat`, `round`, `space`) em vez de esticar.
+    pub repeat: [bool; 2],
+}
+
+impl Default for BorderImage {
+    fn default() -> Self {
+        Self {
+            source: None,
+            slice: [Len::Pct(100.0); 4],
+            fill: false,
+            width: [BorderSide::Times(1.0); 4],
+            outset: [BorderSide::Times(0.0); 4],
+            repeat: [false; 2],
+        }
+    }
+}
+
+/// Um a quatro valores, na ordem de `margin`.
+fn four_sides<T: Copy>(v: &[T]) -> Option<[T; 4]> {
+    Some(match *v {
+        [a] => [a; 4],
+        [a, b] => [a, b, a, b],
+        [a, b, c] => [a, b, c, b],
+        [a, b, c, d] => [a, b, c, d],
+        _ => return None,
+    })
+}
+
+/// `border-image` e as propriedades longas.
+fn border_image(
+    name: &str,
+    vals: &[Value],
+    b: &mut BorderImage,
+    s: &ComputedStyle,
+    c: &LenCtx,
+) -> bool {
+    let sides = |vals: &[Value]| -> Option<[BorderSide; 4]> {
+        let v: Option<Vec<BorderSide>> = vals
+            .iter()
+            .map(|v| match v {
+                Value::Number(n) => Some(BorderSide::Times(*n)),
+                v => length(v, c).map(BorderSide::Len),
+            })
+            .collect();
+        four_sides(&v?)
+    };
+    let slice = |vals: &[Value], b: &mut BorderImage| -> bool {
+        let nums: Vec<Len> = vals
+            .iter()
+            .filter_map(|v| match v {
+                Value::Number(n) => Some(Len::Px(*n)),
+                Value::Percent(p) => Some(Len::Pct(*p)),
+                _ => None,
+            })
+            .collect();
+        b.fill = vals.iter().any(|v| v.is_ident("fill"));
+        match four_sides(&nums) {
+            Some(v) if nums.len() + b.fill as usize == vals.len() => {
+                b.slice = v;
+                true
+            }
+            _ => false,
+        }
+    };
+    let repeat = |vals: &[&Value]| -> Option<[bool; 2]> {
+        let v: Option<Vec<bool>> = vals
+            .iter()
+            .map(|v| match v.ident()?.to_ascii_lowercase().as_str() {
+                "stretch" => Some(false),
+                "repeat" | "round" | "space" => Some(true),
+                _ => None,
+            })
+            .collect();
+        match v?[..] {
+            [a] => Some([a; 2]),
+            [a, b] => Some([a, b]),
+            _ => None,
+        }
+    };
+    let set = |to: &mut [BorderSide; 4], v: Option<[BorderSide; 4]>| {
+        if let Some(v) = v {
+            *to = v;
+        }
+        v.is_some()
+    };
+    match name {
+        "border-image-source" => {
+            b.source = vals.first().and_then(|v| bg_image(v, s, c));
+            b.source.is_some() || vals.first().is_some_and(|v| v.is_ident("none"))
+        }
+        "border-image-slice" => slice(vals, b),
+        "border-image-width" => set(&mut b.width, sides(vals)),
+        "border-image-outset" => set(&mut b.outset, sides(vals)),
+        "border-image-repeat" => match repeat(&vals.iter().collect::<Vec<_>>()) {
+            Some(r) => {
+                b.repeat = r;
+                true
+            }
+            None => false,
+        },
+        "border-image" => {
+            *b = BorderImage::default();
+            let mut groups: [Vec<Value>; 3] = Default::default();
+            let mut rep = Vec::new();
+            let mut g = 0;
+            for v in vals {
+                if let Some(img) = bg_image(v, s, c) {
+                    b.source = Some(img);
+                } else if *v == Value::Slash {
+                    g = (g + 1).min(2);
+                } else if repeat(&[v]).is_some() {
+                    rep.push(v);
+                } else if !v.is_ident("none") {
+                    groups[g].push(v.clone());
+                }
+            }
+            if !rep.is_empty() {
+                match repeat(&rep) {
+                    Some(r) => b.repeat = r,
+                    None => return false,
+                }
+            }
+            (groups[0].is_empty() || slice(&groups[0], b))
+                && (groups[1].is_empty() || set(&mut b.width, sides(&groups[1])))
+                && (groups[2].is_empty() || set(&mut b.outset, sides(&groups[2])))
+        }
+        _ => false,
+    }
 }
 
 /// Contêiner de consulta (`container-type`, `container-name`).
@@ -305,6 +452,8 @@ pub struct Ext {
     pub line_clamp: Option<u32>,
     /// `clip-path: inset(...) / circle(...) / ellipse(...) / polygon(...)`.
     pub clip_path: Option<Arc<ClipPath>>,
+    /// `border-image` (só com imagem de origem).
+    pub border_image: Option<Arc<BorderImage>>,
     /// `object-position` (`None` = `50% 50%`).
     pub object_position: Option<[BgPos; 2]>,
     /// `table-layout: fixed`.
@@ -701,6 +850,7 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
             ext!(clip_path_url);
         }
         "object-position" => ext!(object_position),
+        "border-image" | "-webkit-border-image" => ext!(border_image),
         "table-layout" => ext!(table_layout_fixed),
         "content-visibility" => ext!(content_visibility),
         "grid-auto-columns" | "grid-auto-rows" | "grid-auto-flow" => ext!(grid_auto),
@@ -1440,6 +1590,17 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             true
         }
         "-webkit-box-orient" => true,
+        n if n.trim_start_matches("-webkit-").starts_with("border-image") => {
+            let mut b = s.ext().border_image.as_deref().cloned();
+            let part = n.trim_start_matches("-webkit-");
+            if !border_image(part, vals, b.get_or_insert_with(Default::default), s, c) {
+                return Some(false);
+            }
+            if b != s.ext().border_image.as_deref().cloned() {
+                s.ext_mut().border_image = b.map(Arc::new);
+            }
+            true
+        }
         "clip-path" | "-webkit-clip-path" => {
             if kw == "none" {
                 if s.ext.is_some() {

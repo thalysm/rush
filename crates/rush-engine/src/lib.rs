@@ -1242,7 +1242,8 @@ pub(crate) fn picture_from_bytes_scaled(
 fn each_style_image(s: &ComputedStyle, f: &mut dyn FnMut(&str, &ComputedStyle)) {
     let layers = s.bg_layers.iter().flat_map(|l| l.iter());
     let masks = s.mask.iter().flat_map(|m| m.images.iter().flatten());
-    for l in layers.chain(masks) {
+    let border = s.ext().border_image.iter().flat_map(|b| b.source.iter());
+    for l in layers.chain(masks).chain(border) {
         if let BgImage::Url(u) = l {
             f(u, s);
         }
