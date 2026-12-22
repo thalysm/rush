@@ -133,6 +133,9 @@ pub struct Document {
     journal: Vec<Change>,
     /// Entradas do diário já descartadas (posição da primeira guardada).
     journal_base: u64,
+    /// Posição já lida por alguém ([`Document::journal_pos`]): uma mudança
+    /// igual à última só é repetida se quem lê ainda não passou por ela.
+    journal_read: std::cell::Cell<u64>,
     /// Identidade do documento (as posições do diário só valem nele).
     serial: u64,
 }
@@ -229,6 +232,7 @@ impl Document {
             shadows: std::collections::HashMap::new(),
             journal: Vec::new(),
             journal_base: 0,
+            journal_read: std::cell::Cell::new(0),
             serial: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -277,7 +281,9 @@ impl Document {
 
     /// Posição atual do diário (para [`Document::changes_since`]).
     pub fn journal_pos(&self) -> u64 {
-        self.journal_base + self.journal.len() as u64
+        let pos = self.journal_base + self.journal.len() as u64;
+        self.journal_read.set(pos);
+        pos
     }
 
     /// Mudanças desde a posição `pos` do diário; `None` se algumas já foram
@@ -301,7 +307,8 @@ impl Document {
         if node.is_some_and(|n| !self.rendered_tree(n)) {
             return;
         }
-        if self.journal.last() == Some(&c) {
+        let end = self.journal_base + self.journal.len() as u64;
+        if end > self.journal_read.get() && self.journal.last() == Some(&c) {
             return;
         }
         if self.journal.len() >= JOURNAL_MAX {
@@ -887,6 +894,13 @@ mod tests {
         }
         assert!(d.changes_since(pos).is_none(), "descartado: tudo");
         assert_eq!(d.changes_since(d.journal_pos()).unwrap(), &[]);
+        // Igual à última, mas depois de lida: entra de novo (o segundo
+        // `textContent` seguido no mesmo elemento não era repintado).
+        d.append_text(p, "x");
+        let pos = d.journal_pos();
+        d.append_text(p, "x");
+        d.append_text(p, "x");
+        assert_eq!(d.changes_since(pos).unwrap().len(), 1);
     }
 
     #[test]

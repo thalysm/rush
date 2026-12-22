@@ -709,7 +709,12 @@ impl PageJs {
     }
 
     /// Compartilha as caixas de `Live` com o runtime JS para evitar layouts duplicados.
-    pub fn sync_boxes(&mut self, page: &Page, live: &Live) {
+    /// Devolve se o documento tinha mudanças que o motor ainda não viu
+    /// (feitas por um ouvinte de evento nesta mesma volta do laço): as
+    /// caixas novas o dariam por pintado, então quem chama guarda o aviso.
+    #[must_use]
+    pub fn sync_boxes(&mut self, page: &Page, live: &Live) -> bool {
+        let unseen = self.web.is_dirty(page);
         let boxes = live
             .anchors()
             .iter()
@@ -727,6 +732,7 @@ impl PageJs {
             })
             .collect();
         self.web.set_boxes(page, live.tree.height, boxes);
+        unseen
     }
 
     /// Roda o coletor do JS e limpa fontes de scripts em cache (chamado ao

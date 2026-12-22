@@ -270,7 +270,7 @@ impl Renderer {
             }
             if up.full {
                 if let Some(js) = p.js.as_mut() {
-                    js.sync_boxes(&p.page, live);
+                    p.dom_dirty |= js.sync_boxes(&p.page, live);
                 }
             }
         }

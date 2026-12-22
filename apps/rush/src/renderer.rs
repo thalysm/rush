@@ -2226,7 +2226,7 @@ impl Renderer {
             if up.full {
                 p.layout_ms = t0.elapsed().as_millis() as u32;
                 if let Some(js) = p.js.as_mut() {
-                    js.sync_boxes(&p.page, live);
+                    p.dom_dirty |= js.sync_boxes(&p.page, live);
                 }
             }
             self.absorb(up);
@@ -2246,7 +2246,7 @@ impl Renderer {
         if let Some(up) = live.states_changed(&p.page, nodes, &self.fonts, now) {
             if up.full {
                 if let Some(js) = p.js.as_mut() {
-                    js.sync_boxes(&p.page, live);
+                    p.dom_dirty |= js.sync_boxes(&p.page, live);
                 }
             }
             self.absorb(up);
@@ -2945,7 +2945,7 @@ impl Renderer {
             self.next_gen = g;
             if let Some(l) = &p.live {
                 if let Some(js) = p.js.as_mut() {
-                    js.sync_boxes(&p.page, l);
+                    p.dom_dirty |= js.sync_boxes(&p.page, l);
                 }
                 p.scroll.clamp((l.tree.height - vh).max(0.0));
                 p.scroll_y = p.scroll.pos();
@@ -2991,7 +2991,7 @@ impl Renderer {
             p.scroll.clamp((live.tree.height - vh).max(0.0));
             p.scroll_y = p.scroll.pos();
             if let Some(js) = p.js.as_mut() {
-                js.sync_boxes(&p.page, live);
+                p.dom_dirty |= js.sync_boxes(&p.page, live);
             }
         } else if !p.dom_dirty && !live.needs_layout() {
             // Mudanças do JS só remendadas: o layout (e as caixas) seguem.
