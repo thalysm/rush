@@ -235,26 +235,18 @@ impl<'a> Lay<'a> {
         } else {
             px_edges(max_c)
         };
-        let spec_w = match s.width {
-            Len::Auto | Len::Fit => None,
-            l => l.resolve(w).map(to_b),
-        };
-        let base = match s.flex_basis {
-            Len::Auto | Len::Fit => spec_w.unwrap_or(content),
-            l => l.resolve(w).map(to_b).unwrap_or(content),
-        };
-        let max = match s.max_width {
-            Len::Auto | Len::Fit => f32::INFINITY,
-            l => l.resolve(w).map(to_b).unwrap_or(f32::INFINITY),
-        };
+        let room = (w - m[LEFT] - m[RIGHT]).max(0.0);
+        let width = |l: Len| self.width_of(it.node, s, l, w, room);
+        let spec_w = width(s.width);
+        let base = width(s.flex_basis).or(spec_w).unwrap_or(content);
+        let max = width(s.max_width).unwrap_or(f32::INFINITY);
         let min = match s.min_width {
             Len::Auto if s.clips() => bp,
             Len::Auto => {
                 let mc = px_edges(min_c).min(content);
                 spec_w.map_or(mc, |sw| mc.min(sw)).min(max)
             }
-            Len::Fit => content,
-            l => l.resolve(w).map(to_b).unwrap_or(0.0),
+            l => width(l).unwrap_or(0.0),
         };
         Flex {
             m,
@@ -680,13 +672,12 @@ impl<'a> Lay<'a> {
                 + cs.border_width[RIGHT]
                 + cs.padding[LEFT].or_zero(w)
                 + cs.padding[RIGHT].or_zero(w);
-            let to_b = |v: f32| if cs.border_box { v.max(bp) } else { v + bp };
             let mut bw = room;
-            if let Some(mx) = cs.max_width.resolve(w) {
-                bw = bw.min(to_b(mx));
+            if let Some(mx) = self.width_of(it.node, cs, cs.max_width, w, room) {
+                bw = bw.min(mx);
             }
-            if let Some(mn) = cs.min_width.resolve(w) {
-                bw = bw.max(to_b(mn));
+            if let Some(mn) = self.width_of(it.node, cs, cs.min_width, w, room) {
+                bw = bw.max(mn);
             }
             bw.max(bp)
         } else {

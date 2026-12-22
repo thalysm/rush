@@ -45,9 +45,10 @@ use rush_gfx::{
     Layer, Mask, MaskComposite, MaskImage, MaskLayer, Mat4, Radii, Rect, Shadow, TextMeasurer,
 };
 use rush_style::{
-    Align, BgBox, BgImage, BgPos, BgSize, Clear, ClipPath, ComputedStyle, Display, Float, GradSpec,
-    Justify, Len, ListStyle, MaskSpec, ObjectFit, Position, RadialExtent, Styles, TextAlign,
-    TextTransform, VAlign, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, RIGHT, TOP, UNDERLINE,
+    Align, BgBox, BgImage, BgPos, BgSize, Clear, ClipPath, ComputedStyle, Display, Fit, Float,
+    GradSpec, Justify, Len, ListStyle, MaskSpec, ObjectFit, Position, RadialExtent, Styles,
+    TextAlign, TextTransform, VAlign, WhiteSpace, BOTTOM, LEFT, LINE_THROUGH, RIGHT, TOP,
+    UNDERLINE,
 };
 
 /// Imagem decodificada e seu tamanho intrínseco em px CSS.
@@ -1332,7 +1333,7 @@ fn resolve_h(l: Len, cb_h: Option<f32>) -> Option<f32> {
         Len::Pct(p) => cb_h.map(|b| b * p / 100.0),
         Len::Calc(px, p) => cb_h.map(|b| px + b * p / 100.0),
         Len::Expr(_) => cb_h.and_then(|b| l.resolve(b)),
-        Len::Auto | Len::Fit => None,
+        Len::Auto | Len::Fit(_) => None,
     }
 }
 
@@ -2135,7 +2136,7 @@ impl<'a> Lay<'a> {
         self.line_box(s).1
     }
 
-    fn horizontal(&self, s: &ComputedStyle, cb_w: f32) -> Horizontal {
+    fn horizontal(&self, node: NodeId, s: &'a ComputedStyle, cb_w: f32) -> Horizontal {
         let bl = s.border_width[LEFT];
         let br = s.border_width[RIGHT];
         let pl = s.padding[LEFT].or_zero(cb_w);
@@ -2145,20 +2146,17 @@ impl<'a> Lay<'a> {
         let mr_auto = s.margin[RIGHT].is_auto();
         let mut ml = s.margin[LEFT].or_zero(cb_w);
         let mut mr = s.margin[RIGHT].or_zero(cb_w);
-        let to_content = |w: f32| {
-            if s.border_box {
-                (w - bp).max(0.0)
-            } else {
-                w.max(0.0)
-            }
-        };
         let fill = (cb_w - ml - mr - bp).max(0.0);
-        let mut w = s.width.resolve(cb_w).map_or(fill, to_content);
-        if let Some(mx) = s.max_width.resolve(cb_w) {
-            w = w.min(to_content(mx));
+        let width = |l: Len| {
+            self.width_of(node, s, l, cb_w, cb_w - ml - mr)
+                .map(|w| (w - bp).max(0.0))
+        };
+        let mut w = width(s.width).unwrap_or(fill);
+        if let Some(mx) = width(s.max_width) {
+            w = w.min(mx);
         }
-        if let Some(mn) = s.min_width.resolve(cb_w) {
-            w = w.max(to_content(mn));
+        if let Some(mn) = width(s.min_width) {
+            w = w.max(mn);
         }
         if w < fill - 0.5 {
             let free = cb_w - w - bp - ml - mr;
@@ -2271,7 +2269,7 @@ impl<'a> Lay<'a> {
         let (saved, box_key) = self.enter(node, s);
         let parent_cb_h = self.cb_h;
         let replaced = self.is_replaced(node);
-        let mut hz = self.horizontal(s, cb_w);
+        let mut hz = self.horizontal(node, s, cb_w);
         let mut rsize = None;
         // Controles de formulário em bloco (ou itens flex/grid): largura e
         // altura intrínsecas como no inline, e o desenho nativo dentro.
@@ -2282,7 +2280,7 @@ impl<'a> Lay<'a> {
             _ => None,
         };
         if let Some(c) = &control {
-            if force.w.is_none() && matches!(s.width, Len::Auto | Len::Fit) {
+            if force.w.is_none() && s.width.is_auto() {
                 hz.w = c.content_w;
             }
         }
@@ -2303,16 +2301,6 @@ impl<'a> Lay<'a> {
             hz.mr = 0.0;
             hz.w = (fw - hz.bp()).max(0.0);
         } else if !replaced {
-            if s.width == Len::Fit {
-                let mc = self.max_content(node) - hz.ml - hz.mr - hz.bp();
-                let w = mc.min(hz.w).max(0.0);
-                if hz.ml_auto && hz.mr_auto {
-                    let free = (hz.w - w).max(0.0);
-                    hz.ml += free / 2.0;
-                    hz.mr += free / 2.0;
-                }
-                hz.w = w;
-            }
             // `<center>` / align=center no pai: blocos mais estreitos ficam no meio.
             let center = self
                 .doc
@@ -2336,7 +2324,8 @@ impl<'a> Lay<'a> {
         if table {
             let fill = s.display != Display::Table
                 || force.w.is_some()
-                || !matches!(s.width, Len::Auto | Len::Fit);
+                || !matches!(s.width, Len::Auto | Len::Fit(_))
+                || s.width == Len::Fit(Fit::Stretch);
             let (cols, total) = self.table_columns(node, s, hz.w, fill);
             if force.w.is_none() && (total < hz.w || hz.ml_auto) {
                 let center = self
@@ -2374,16 +2363,19 @@ impl<'a> Lay<'a> {
                 h.max(0.0)
             }
         };
-        let min_h = resolve_h(s.min_height, parent_cb_h)
-            .map(to_content_h)
-            .unwrap_or(0.0);
-        let max_h = resolve_h(s.max_height, parent_cb_h)
-            .map(to_content_h)
-            .unwrap_or(f32::INFINITY);
+        let height = |l: Len| match l {
+            Len::Fit(Fit::Stretch) => parent_cb_h.map(|b| {
+                let m = s.margin[TOP].or_zero(cb_w) + s.margin[BOTTOM].or_zero(cb_w);
+                (b - m - vbp).max(0.0)
+            }),
+            l => resolve_h(l, parent_cb_h).map(to_content_h),
+        };
+        let min_h = height(s.min_height).unwrap_or(0.0);
+        let max_h = height(s.max_height).unwrap_or(f32::INFINITY);
         let mut h_def = force
             .h
             .map(|h| (h - vbp).max(0.0))
-            .or_else(|| resolve_h(s.height, parent_cb_h).map(to_content_h))
+            .or_else(|| height(s.height))
             .or(rsize);
         if h_def.is_none() {
             if let Some(ar) = s.aspect_ratio {
@@ -3326,9 +3318,8 @@ impl<'a> Lay<'a> {
         let mr = s.margin[RIGHT].or_zero(cb.w);
         let mt = s.margin[TOP].or_zero(cb.w);
         let mb = s.margin[BOTTOM].or_zero(cb.w);
-        let hz = self.horizontal(s, cb.w);
+        let hz = self.horizontal(p.node, s, cb.w);
         let bp = hz.bp();
-        let to_b = |v: f32| if s.border_box { v.max(bp) } else { v + bp };
         let vbp = s.border_width[TOP]
             + s.border_width[BOTTOM]
             + s.padding[TOP].or_zero(cb.w)
@@ -3336,14 +3327,12 @@ impl<'a> Lay<'a> {
         let to_bh = |v: f32| if s.border_box { v.max(vbp) } else { v + vbp };
         let replaced = self.is_replaced(p.node);
 
-        let w_css = match s.width {
-            Len::Auto | Len::Fit => None,
-            w => w.resolve(cb.w).map(to_b),
-        };
         let avail = (cb.w - l.unwrap_or(0.0) - r.unwrap_or(0.0) - ml - mr).max(0.0);
+        let width = |lay: &Self, l: Len| lay.width_of(p.node, s, l, cb.w, avail);
+        let w_css = width(self, s.width);
         let mut bw = match (w_css, l, r) {
             (Some(w), ..) => w,
-            (None, Some(_), Some(_)) if s.width != Len::Fit && !replaced => avail,
+            (None, Some(_), Some(_)) if !replaced => avail,
             _ if replaced => {
                 let (w, _) = self.replaced_size(p.node, s, cb.w, Some(cb.h), Force::default());
                 w + bp
@@ -3354,19 +3343,16 @@ impl<'a> Lay<'a> {
                 pref.min(avail.max(min)).max(bp)
             }
         };
-        if let Some(mx) = s.max_width.resolve(cb.w) {
-            bw = bw.min(to_b(mx));
+        if let Some(mx) = width(self, s.max_width) {
+            bw = bw.min(mx);
         }
-        if let Some(mn) = s.min_width.resolve(cb.w) {
-            bw = bw.max(to_b(mn));
+        if let Some(mn) = width(self, s.min_width) {
+            bw = bw.max(mn);
         }
         let bx = match (l, r) {
             // Largura definida (também `max-content` e as imagens): a sobra
             // vai para as margens automáticas.
-            (Some(l), Some(r))
-                if s.margin[LEFT].is_auto()
-                    && (w_css.is_some() || s.width == Len::Fit || replaced) =>
-            {
+            (Some(l), Some(r)) if s.margin[LEFT].is_auto() && (w_css.is_some() || replaced) => {
                 let free = cb.w - l - r - bw - mr;
                 let part = if s.margin[RIGHT].is_auto() { 0.5 } else { 1.0 };
                 cb.x + l + (free * part).max(0.0)
@@ -3382,7 +3368,9 @@ impl<'a> Lay<'a> {
         let h_css = resolve_h(s.height, Some(cb.h)).map(to_bh);
         let force_h = match (h_css, t, b) {
             (Some(h), ..) => Some(h),
-            (None, Some(t), Some(b)) if !replaced => Some((cb.h - t - b - mt - mb).max(0.0)),
+            (None, Some(t), Some(b)) if !replaced && !s.height.is_content() => {
+                Some((cb.h - t - b - mt - mb).max(0.0))
+            }
             _ => None,
         };
         let y0 = match t {
@@ -3404,7 +3392,7 @@ impl<'a> Lay<'a> {
         let y = match (t, b) {
             (Some(t), Some(b))
                 if s.margin[TOP].is_auto()
-                    && (h_css.is_some() || s.height == Len::Fit || replaced) =>
+                    && (h_css.is_some() || s.height.is_content() || replaced) =>
             {
                 let free = cb.h - t - b - bh - mb;
                 let part = if s.margin[BOTTOM].is_auto() { 0.5 } else { 1.0 };
@@ -3474,7 +3462,12 @@ impl<'a> Lay<'a> {
             .as_deref()
             .and_then(|u| self.images.get(u))
         {
-            let (w, h) = (pic.width, pic.height);
+            let (w, h) = if pic.ratio_only {
+                let h = (base * 0.5).max(1.0);
+                (h * pic.width / pic.height.max(1e-3), h)
+            } else {
+                (pic.width, pic.height)
+            };
             let x = if rtl {
                 cx + cw + s.font_size * 0.5
             } else {
@@ -3661,7 +3654,7 @@ impl<'a> Lay<'a> {
         }
         let h = if (cs.is_bfc_root() || self.is_replaced(child)) && !self.floats.is_empty() {
             // Raiz de BFC não se sobrepõe a flutuantes: fica ao lado.
-            let (t, bx, bw) = self.beside_floats(cs, top, x, w);
+            let (t, bx, bw) = self.beside_floats(child, cs, top, x, w);
             top = t;
             self.block(child, bx, top, bw)
         } else {
@@ -3717,11 +3710,18 @@ impl<'a> Lay<'a> {
 
     /// Posição de uma raiz de BFC (bloco com `overflow`, `flow-root`...) que
     /// não pode passar por baixo dos flutuantes: (topo, x, largura).
-    fn beside_floats(&self, cs: &ComputedStyle, top: f32, x: f32, w: f32) -> (f32, f32, f32) {
+    fn beside_floats(
+        &self,
+        node: NodeId,
+        cs: &'a ComputedStyle,
+        top: f32,
+        x: f32,
+        w: f32,
+    ) -> (f32, f32, f32) {
         let need = if cs.width.is_auto() {
             0.0
         } else {
-            let hz = self.horizontal(cs, w);
+            let hz = self.horizontal(node, cs, w);
             hz.ml + hz.bp() + hz.w + hz.mr
         };
         let mut top = top;
@@ -3772,6 +3772,9 @@ impl<'a> Lay<'a> {
                     // Os atributos `width`/`height` já entraram na cascata; o
                     // que o CSS devolve para `auto` segue a imagem.
                     let ratio = p.width / p.height.max(1e-3);
+                    if p.ratio_only {
+                        return (None, None, Some(ratio));
+                    }
                     return (Some(p.width), Some(p.height), Some(ratio));
                 }
                 let ratio = w.zip(h).map(|(w, h)| w / h);
@@ -3847,7 +3850,13 @@ impl<'a> Lay<'a> {
         let w_css = force
             .w
             .map(|w| (w - bp).max(0.0))
-            .or_else(|| s.width.resolve(cb_w).map(cw));
+            .or_else(|| match s.width {
+                Len::Fit(Fit::Stretch) if cb_w.is_finite() => {
+                    let m = s.margin[LEFT].or_zero(cb_w) + s.margin[RIGHT].or_zero(cb_w);
+                    Some((cb_w - m - bp).max(0.0))
+                }
+                l => l.resolve(cb_w).map(cw),
+            });
         let h_css = force
             .h
             .map(|h| (h - vbp).max(0.0))
@@ -3858,6 +3867,9 @@ impl<'a> Lay<'a> {
             if cb_w.is_finite() {
                 let m = s.margin[LEFT].or_zero(cb_w) + s.margin[RIGHT].or_zero(cb_w);
                 (cb_w - bp - m).max(0.0)
+            } else if self.doc.is_tag(node, "img") {
+                // Numa caixa que encolhe até o conteúdo não sobra largura.
+                0.0
             } else {
                 300.0
             }

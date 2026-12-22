@@ -27,7 +27,7 @@ use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, DisplayItem, Rect, TextMeasurer};
 use rush_layout::TagProp;
 use rush_style::anim::{self, AnimValue, KeyframeSet, Prop, Transition};
-use rush_style::{ComputedStyle, Position, Snap, StyleContext, StyleMemo, Styles};
+use rush_style::{ComputedStyle, Position, Snap, StyleContext, StyleMemo, Styles, Touch};
 
 use crate::{LayoutTree, Page};
 
@@ -206,6 +206,8 @@ pub struct Live {
     match_dirty: Vec<NodeId>,
     /// Recalcular esses conjuntos no documento inteiro.
     match_all: bool,
+    /// Mudanças desde o último quadro, se há `:has()` fora do sujeito.
+    touched: Vec<Touch>,
     /// Alvos de hover que mudam camada (transformação/opacidade/filtro) e
     /// cor, em ordem de id (ver [`anim::HoverIndex::paint_subjects`]).
     hover_layers: Vec<NodeId>,
@@ -281,6 +283,7 @@ impl Live {
         hover_layers.sort_unstable();
         hover_colors.sort_unstable();
         let invalidation = rush_style::Invalidation::new(&page.sheets);
+        invalidation.learn(&page.doc);
         let style_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let mut live = Live {
             tree: LayoutTree {
@@ -313,6 +316,7 @@ impl Live {
             hot: HashMap::new(),
             match_dirty: Vec::new(),
             match_all: false,
+            touched: Vec::new(),
             hover_layers,
             hover_colors,
             invalidation,
@@ -409,9 +413,10 @@ impl Live {
         let style_only = detail.is_some_and(|d| d.name.eq_ignore_ascii_case("style"));
         // O estilo pode ficar igual e o desenho não: o texto de um campo é
         // o atributo `value`, a figura é o `src`.
-        if detail.is_some_and(|d| laid_out(page, node, &d.name)) {
+        if detail.is_some_and(|d| laid_out(&page.doc, node, &d.name)) {
             self.stale = true;
         }
+        self.touch(|| Touch::Attr(node, detail.cloned().map(Box::new)));
         let scope = if self.sheets_changed {
             // A cascata inteira já vem aí.
             rush_style::Scope::Node
@@ -420,14 +425,6 @@ impl Live {
         };
         if style_only && scope == rush_style::Scope::Node {
             self.pending.push(node);
-            return;
-        }
-        if scope == rush_style::Scope::Document {
-            if damage_debug() {
-                eprintln!("[live] atributo com alcance no documento inteiro (:has)");
-            }
-            self.sheets_changed = true;
-            self.match_all = true;
             return;
         }
         let start = self.pending.len();
@@ -482,9 +479,45 @@ impl Live {
         }
     }
 
+    /// Guarda a mudança para [`rush_style::Invalidation::flips`].
+    fn touch(&mut self, t: impl FnOnce() -> Touch) {
+        if !self.sheets_changed && self.invalidation.has_deep() {
+            self.touched.push(t());
+        }
+    }
+
+    /// Os elementos com `:has()` fora do sujeito que viraram entram em
+    /// `pending` com a subárvore. `false`: melhor a cascata inteira.
+    fn push_flips(&mut self, doc: &rush_dom::Document) -> bool {
+        let touched = std::mem::take(&mut self.touched);
+        let Some(flips) = self.invalidation.flips(doc, &touched) else {
+            return false;
+        };
+        if damage_debug() && !flips.is_empty() {
+            eprintln!("[live] :has() fora do sujeito virou em {flips:?}");
+        }
+        let start = self.pending.len();
+        for n in flips {
+            for x in self.invalidation.flip_reach(doc, n) {
+                self.pending.push(x);
+                self.pending.extend(doc.descendants(x));
+            }
+            if self.pending.len() - start > doc.len() {
+                return false;
+            }
+        }
+        self.match_dirty.extend_from_slice(&self.pending[start..]);
+        true
+    }
+
     /// A subárvore de `node` mudou (filhos inseridos ou removidos, texto):
     /// o próximo quadro recalcula o estilo dela e o layout.
     pub fn invalidate_subtree(&mut self, page: &Page, node: NodeId) {
+        self.touch(|| Touch::Subtree(node));
+        self.push_subtree(page, node);
+    }
+
+    fn push_subtree(&mut self, page: &Page, node: NodeId) {
         if damage_debug() {
             let class = page
                 .doc
@@ -516,18 +549,9 @@ impl Live {
     /// ([`Live::invalidate_subtree`]). Antes, inserir o rodapé de um app
     /// React recalculava a página inteira (o pai era a raiz do app).
     pub fn invalidate_children(&mut self, page: &Page, node: NodeId) {
-        if !self.sheets_changed && self.invalidation.children_flip_deep_has(&page.doc, node) {
-            if damage_debug() {
-                eprintln!("[live] filhos podem virar um :has() fora do sujeito: cascata inteira");
-            }
-            self.layout_cache.clear();
-            self.sheets_changed = true;
-            self.match_all = true;
-            self.stale = true;
-            return;
-        }
+        self.touch(|| Touch::Children(node));
         if self.invalidation.children_reach_subtrees() {
-            self.invalidate_subtree(page, node);
+            self.push_subtree(page, node);
             return;
         }
         let doc = &page.doc;
@@ -569,8 +593,9 @@ impl Live {
     /// Recalcula o que [`Live::invalidate_attr`] e afins pediram.
     fn flush_dom(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) -> Update {
         let c = ctx(self.width, self.height);
-        let full = std::mem::take(&mut self.sheets_changed);
+        let full = std::mem::take(&mut self.sheets_changed) || !self.push_flips(&page.doc);
         if full {
+            self.touched.clear();
             self.invalidation = rush_style::Invalidation::new(&page.sheets);
             if damage_debug() {
                 if let Some(r) = self.invalidation.reason() {
@@ -589,6 +614,7 @@ impl Live {
                 eprintln!("[live] cascata inteira (folhas ou documento inteiro mudaram)");
             }
             self.pending.clear();
+            self.invalidation.learn(&page.doc);
             return self.restyle(page, m, now, Restyle::Full, false);
         }
         let mut forced = std::mem::take(&mut self.pending);
@@ -875,6 +901,27 @@ impl Live {
         up
     }
 
+    /// Algum absoluto ou `fixed` dentro de `n` tem o bloco de contenção fora?
+    fn has_escaping(&self, page: &Page, n: NodeId, s: &ComputedStyle) -> bool {
+        let mut stack = vec![(n, s.is_positioned())];
+        while let Some((p, held)) = stack.pop() {
+            let shadow = page.doc.shadow_root(p);
+            let kids = shadow.into_iter().flat_map(|r| page.doc.children(r));
+            for c in kids.chain(page.doc.children(p)) {
+                let Some(cs) = self.base.get(c) else { continue };
+                match cs.position {
+                    Position::Fixed => return true,
+                    Position::Absolute if !held => return true,
+                    _ => {}
+                }
+                if !cs.contains_fixed() {
+                    stack.push((c, held || cs.is_positioned()));
+                }
+            }
+        }
+        false
+    }
+
     /// A mudança de estilo de `n` cabe num remendo da display list?
     fn can_patch(&self, page: &Page, n: NodeId, old: &ComputedStyle, cur: &ComputedStyle) -> bool {
         let (mut a, mut b) = (old.clone(), cur.clone());
@@ -903,6 +950,11 @@ impl Live {
             }
             return false;
         }
+        // Ganhou ou perdeu transformação ou filtro: os absolutos de dentro
+        // mudam de bloco de contenção.
+        if old.contains_fixed() != cur.contains_fixed() && self.has_escaping(page, n, cur) {
+            return false;
+        }
         for p in Prop::ALL {
             if anim::read(p, old) == anim::read(p, cur) {
                 continue;
@@ -912,7 +964,7 @@ impl Live {
             } else if p == Prop::Color {
                 // Dentro de um SVG a cor só existe na rasterização do `<svg>`
                 // (que tem marca própria).
-                match svg_root(page, n) {
+                match svg_root(&page.doc, n) {
                     // Mesma cor do `<svg>`: vem junto na rasterização
                     // nova dele.
                     Some(root) => {
@@ -1044,6 +1096,27 @@ impl Live {
         self.anchors
             .get(&n)
             .map_or((0.0, 0.0), |a| (a.rect.w, a.rect.h))
+    }
+
+    /// O que as animações e transições mostram em `now`, para o
+    /// `getComputedStyle` da página.
+    pub fn animated(&self, now: f64) -> HashMap<NodeId, rush_style::anim::Shown> {
+        let mut out = HashMap::new();
+        for &n in self.state.keys() {
+            let vals = self.sampled(n, now);
+            let Some(base) = self.base.get(n).filter(|_| !vals.is_empty()) else {
+                continue;
+            };
+            let shown = anim::Shown {
+                animation: base.animation.clone(),
+                values: vals
+                    .into_iter()
+                    .map(|(p, v)| (p, anim::read(p, base), v))
+                    .collect(),
+            };
+            out.insert(n, shown);
+        }
+        out
     }
 
     /// Valores animados de `n` em `now` (animações, depois transições).
@@ -1705,6 +1778,8 @@ impl Live {
             if wants_layer {
                 // Camada própria; opacidade e matriz entram no remendo.
                 s.will_animate = true;
+                s.anim_contains = s.contains_fixed()
+                    || (live && props.iter().any(|p| p.is_layer() && *p != Prop::Opacity));
                 s.opacity = 1.0;
                 s.transform = None;
                 s.translate = [rush_style::Len::Px(0.0); 2];
@@ -2432,6 +2507,23 @@ fn paint_only_change(old: &ComputedStyle, cur: &ComputedStyle) -> u8 {
     bits
 }
 
+/// A troca de `old` por `cur` pode mudar a caixa de alguém? Cores, sombras
+/// e opacidade não mudam; transformação muda (o retângulo medido a inclui).
+pub fn moves_boxes(old: &ComputedStyle, cur: &ComputedStyle) -> bool {
+    if old.transform != cur.transform
+        || old.translate != cur.translate
+        || old.scale != cur.scale
+        || old.rotate != cur.rotate
+        || old.contains_fixed() != cur.contains_fixed()
+    {
+        return true;
+    }
+    let (mut a, mut b) = (old.clone(), cur.clone());
+    normalize_patchable(&mut a);
+    normalize_patchable(&mut b);
+    a != b
+}
+
 fn normalize_patchable(s: &mut ComputedStyle) {
     s.opacity = 1.0;
     s.transform = None;
@@ -2455,9 +2547,9 @@ fn has_border(s: &ComputedStyle) -> bool {
 }
 
 /// O layout lê este atributo direto do elemento (não pelo estilo)?
-fn laid_out(page: &Page, node: NodeId, name: &str) -> bool {
+pub fn laid_out(doc: &Document, node: NodeId, name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    let svg = page.doc.tag(node) == Some("svg") || inside_svg(page, node);
+    let svg = doc.tag(node) == Some("svg") || svg_root(doc, node).is_some();
     if svg && !matches!(&*name, "class" | "style" | "id") {
         return !name.starts_with("data-") && !name.starts_with("aria-");
     }
@@ -2496,18 +2588,18 @@ fn laid_out(page: &Page, node: NodeId, name: &str) -> bool {
 }
 
 fn inside_svg(page: &Page, n: NodeId) -> bool {
-    svg_root(page, n).is_some()
+    svg_root(&page.doc, n).is_some()
 }
 
 /// O `<svg>` mais externo que contém `n` (sem contar o próprio `n`).
-fn svg_root(page: &Page, n: NodeId) -> Option<NodeId> {
+fn svg_root(doc: &Document, n: NodeId) -> Option<NodeId> {
     let mut found = None;
-    let mut cur = page.doc.parent(n);
+    let mut cur = doc.parent(n);
     while let Some(p) = cur {
-        if page.doc.tag(p) == Some("svg") {
+        if doc.tag(p) == Some("svg") {
             found = Some(p);
         }
-        cur = page.doc.parent(p);
+        cur = doc.parent(p);
     }
     found
 }
@@ -2898,6 +2990,102 @@ mod tests {
         assert!(change(&mut p, "value", "Ana"));
         // Atributo que ninguém desenha: sem layout.
         assert!(!change(&mut p, "data-x", "1"));
+    }
+
+    /// A camada preparada para um `:hover` só de opacidade não vira o bloco
+    /// de contenção dos absolutos de dentro.
+    #[test]
+    fn opacity_hover_does_not_contain_absolutes() {
+        let p = page(
+            "<style>body{margin:0} #o{position:relative;width:200px;height:100px}
+             #m{transition:opacity .2s} #m:hover{opacity:.5}
+             #a{position:absolute;inset:0} #a:hover{color:red}</style>
+             <div id=o><div id=m><a id=a href=x>x</a></div></div>",
+        );
+        let l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let r = l.anchor(el(&p, "a")).unwrap().rect;
+        assert_eq!((r.w, r.h), (200.0, 100.0));
+    }
+
+    /// Mudanças ao acaso: o estilo incremental é o da cascata do zero.
+    #[test]
+    fn incremental_has_matches_a_full_cascade() {
+        for seed in 1..=6 {
+            random_changes(seed, seed % 2 == 0);
+        }
+    }
+
+    fn random_changes(seed: u32, nested: bool) {
+        let css = ".a:has(.b) .c{color:rgb(1,0,0)} .a:has(> .b) > .d{width:2px}\
+            .b:has(+ .c) ~ .a{height:3px} body:has(.d.c) .b{margin-left:4px}\
+            .c:has(~ .a .b) .d{padding-left:5px} .d:has(.a .b){margin-top:6px}\
+            .a:not(:has(.c)) .b{padding-top:7px} .b:has([title]) + .c .a{margin-right:8px}\
+            .d:has(> :first-child.a) .c{top:1px} .b:has(.c:only-child) + .b{left:2px}";
+        let more = if nested {
+            ".c:has(.a:has(.b) .d) .b{padding-right:9px}"
+        } else {
+            ""
+        };
+        let mut p = page(&format!("<style>{css}{more}</style><body><div id=r></div>"));
+        let root = el(&p, "r");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let mut seed = seed;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize % n
+        };
+        let mut mark = p.doc.journal_pos();
+        for step in 0..600 {
+            for _ in 0..1 + rnd(3) {
+                let all: Vec<NodeId> = p.doc.descendants(root).collect();
+                let at = if all.is_empty() {
+                    root
+                } else {
+                    all[rnd(all.len())]
+                };
+                match rnd(6) {
+                    0..=2 if all.len() < 60 => {
+                        let n = p.doc.create_element("div");
+                        let k = ["a", "b", "c", "d"][rnd(4)];
+                        p.doc.set_attr(n, "class", k);
+                        p.doc.append(at, n);
+                    }
+                    3 if at != root => p.doc.detach(at),
+                    4 if at != root => {
+                        let on = p.doc.element(at).unwrap().attr("title").is_some();
+                        if on {
+                            p.doc.remove_attr(at, "title");
+                        } else {
+                            p.doc.set_attr(at, "title", "x");
+                        }
+                    }
+                    _ if at != root => {
+                        let k = ["a", "b", "c", "d", "a b", "c d", ""][rnd(7)];
+                        p.doc.set_attr(at, "class", k);
+                    }
+                    _ => {}
+                }
+            }
+            let log: Vec<_> = p.doc.changes_since(mark).unwrap().to_vec();
+            mark = p.doc.journal_pos();
+            for c in log {
+                match c {
+                    rush_dom::Change::Attr { node, detail, .. } => {
+                        l.invalidate_change(&p, node, detail.as_deref())
+                    }
+                    rush_dom::Change::Subtree(n) => l.invalidate_subtree(&p, n),
+                    rush_dom::Change::Children(n) => l.invalidate_children(&p, n),
+                    rush_dom::Change::Full => l.invalidate_dom(),
+                }
+            }
+            l.frame(&p, step as f64, view, &Mono);
+            let want = rush_style::compute_styles(&p.doc, &p.sheets, &ctx(400.0, 300.0));
+            for n in p.doc.descendants(root) {
+                assert_eq!(l.styles().get(n), want.get(n), "passo {step}, {n:?}");
+            }
+        }
+        assert!(l.stats.restyles > 100);
     }
 
     #[test]

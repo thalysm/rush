@@ -666,8 +666,11 @@ pub(crate) struct State {
     pub boxes: Option<(u64, HashMap<NodeId, BoxRect>)>,
     /// Geração das folhas usada na última atualização de `boxes`.
     pub(crate) sync_layout_sheets_gen: u64,
-    /// Instante do último layout síncrono disparado por leitura de geometria.
-    pub(crate) last_sync_layout: Option<Instant>,
+    /// Tempo gasto em layouts síncronos na janela atual (início, ms).
+    pub(crate) sync_spent: (Option<Instant>, f64),
+    /// Medidas de texto do motor, para o layout síncrono dar o mesmo que o
+    /// da tela.
+    pub(crate) measurer: Option<Rc<dyn rush_gfx::TextMeasurer>>,
     /// Estilos do último layout síncrono: o próximo recalcula só os nós
     /// que o diário do documento diz que mudaram.
     pub(crate) sync_styles: Option<Box<crate::geom::SyncStyles>>,
@@ -740,6 +743,8 @@ pub(crate) struct State {
     pub canvas_patterns: HashMap<u32, rush_canvas::Pattern>,
     pub next_canvas_obj: u32,
     pub canvas_dirty: bool,
+    /// Valores que as animações do motor mostram agora (`set_animated`).
+    pub animated: std::collections::HashMap<NodeId, rush_style::anim::Shown>,
     /// Contextos WebGL (vazio até a página pedir um).
     pub(crate) webgl: crate::webgl::GlState,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
@@ -884,7 +889,8 @@ impl State {
             selector_cache: HashMap::new(),
             boxes: None,
             sync_layout_sheets_gen: u64::MAX,
-            last_sync_layout: None,
+            sync_spent: (None, 0.0),
+            measurer: None,
             sync_styles: None,
             decl_index: None,
             after_layout_pending: false,
@@ -927,6 +933,7 @@ impl State {
             canvas_patterns: HashMap::new(),
             next_canvas_obj: 1,
             canvas_dirty: false,
+            animated: Default::default(),
             workers: HashMap::new(),
             next_worker: 0,
             worker_side: None,

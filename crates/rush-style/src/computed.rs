@@ -55,11 +55,24 @@ pub enum Len {
     Pct(f32),
     /// `calc()` linear: px + porcentagem.
     Calc(f32, f32),
-    /// `fit-content`, `max-content`, `min-content`: encolhe até o conteúdo.
-    Fit,
+    /// Medida tirada do conteúdo ou do espaço livre.
+    Fit(Fit),
     /// `min()`/`max()`/`clamp()` que misturam px e porcentagem: só dá para
     /// resolver com o bloco contêiner em mãos.
     Expr(LenExprId),
+}
+
+/// Palavras-chave de tamanho.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// `fit-content`: o conteúdo, sem passar do espaço livre.
+    Content,
+    /// `min-content`: o maior trecho indivisível.
+    Min,
+    /// `max-content`: o conteúdo sem quebras, mesmo que vaze.
+    Max,
+    /// `stretch`: todo o espaço livre.
+    Stretch,
 }
 
 /// Expressão de comprimento guardada na tabela global (assim `Len` continua
@@ -132,7 +145,7 @@ impl LenExpr {
 impl Len {
     pub fn resolve(self, base: f32) -> Option<f32> {
         match self {
-            Len::Auto | Len::Fit => None,
+            Len::Auto | Len::Fit(_) => None,
             Len::Px(v) => Some(v),
             Len::Pct(p) => Some(base * p / 100.0),
             Len::Calc(px, p) => Some(px + base * p / 100.0),
@@ -154,6 +167,12 @@ impl Len {
 
     pub fn is_auto(self) -> bool {
         matches!(self, Len::Auto)
+    }
+
+    /// Segue o tamanho do conteúdo (`fit-content`, `min-content`,
+    /// `max-content`).
+    pub fn is_content(self) -> bool {
+        matches!(self, Len::Fit(k) if k != Fit::Stretch)
     }
 }
 
@@ -717,9 +736,12 @@ pub struct ComputedStyle {
     pub was_inline: bool,
     /// O motor vai animar opacidade/transformação/filtro do elemento (como
     /// `will-change`): o layout abre uma camada própria marcada com o
-    /// elemento (`Layer::owner`), cria contexto de empilhamento e contém os
-    /// `fixed` descendentes. Nunca vem da cascata.
+    /// elemento (`Layer::owner`) e cria contexto de empilhamento. Nunca vem
+    /// da cascata.
     pub will_animate: bool,
+    /// O elemento de `will_animate` tem (ou anima) transformação ou filtro:
+    /// contém os absolutos e `fixed` descendentes. Só opacidade não contém.
+    pub anim_contains: bool,
     /// O motor vai trocar cores dos itens deste elemento sem layout
     /// ([`TAG_TEXT`]: texto e decorações; [`TAG_BOX`]: fundo e borda, com o
     /// fundo emitido mesmo transparente; [`TAG_BG`]: ladrilhos de fundo): o
@@ -843,6 +865,7 @@ impl ComputedStyle {
             anchor: false,
             was_inline: false,
             will_animate: false,
+            anim_contains: false,
             paint_tag: 0,
             tag_node: 0,
             ext: None,
@@ -1047,7 +1070,7 @@ impl ComputedStyle {
         self.has_transform()
             || self.filter.is_some()
             || self.backdrop_filter.is_some()
-            || self.will_animate
+            || self.anim_contains
             || self
                 .ext
                 .as_deref()

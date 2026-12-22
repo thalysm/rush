@@ -13,14 +13,16 @@
 //! (classes, ids e nomes de atributo) dos compostos que não são o sujeito,
 //! separadas pelo combinador à direita do composto: descendente/filho →
 //! subárvore; irmãos → irmãos seguintes (e as subárvores deles); dentro de
-//! `:has()` → o documento inteiro (ancestrais e irmãos anteriores também
-//! dependem). Pseudo-classes que leem atributos (`:checked`, `:disabled`...)
+//! `:has()` → os ancestrais e irmãos anteriores que viraram
+//! ([`Invalidation::flips`]). Pseudo-classes que leem atributos (`:checked`, `:disabled`...)
 //! contam como os atributos que leem.
+
+use std::cell::RefCell;
 
 use rush_css::{Combinator, Compound, Pseudo, Selector, Stylesheet};
 use rush_dom::{AttrChange, Document, NodeId};
 
-use crate::fx::FxSet;
+use crate::fx::{FxMap, FxSet};
 
 /// Alcance de uma mudança, do menor para o maior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,8 +33,62 @@ pub enum Scope {
     Subtree,
     /// Também os irmãos seguintes e as subárvores deles.
     Siblings,
-    /// Qualquer elemento (`:has()`): recalcular tudo.
+}
+
+/// Mudança do documento que pode virar um `:has()` ([`Invalidation::flips`]).
+#[derive(Clone, Debug)]
+pub enum Touch {
+    /// Atributo (`None`: não se sabe qual).
+    Attr(NodeId, Option<Box<AttrChange>>),
+    /// A lista de filhos ou o texto.
+    Children(NodeId),
+    /// Elemento inserido ou refeito.
+    Subtree(NodeId),
+}
+
+/// Composto com `:has()` fora do sujeito.
+#[derive(Clone, Debug, PartialEq)]
+struct DeepHas {
+    compound: Compound,
+    rel: HasRel,
+    /// Quem o seletor alcança a partir do composto.
+    pos: Pos,
+    reads: Reads,
+}
+
+/// Estado fora do documento que o composto consulta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reads {
     Document,
+    Focus,
+    /// `:hover` e `:active`: o resultado não se guarda.
+    Pointer,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Known {
+    map: FxMap<NodeId, Vec<(u32, bool)>>,
+    focus: Option<NodeId>,
+}
+
+fn reads(c: &Compound) -> Reads {
+    let sel = |s: &Selector| s.compounds.iter().map(reads).max();
+    let of = |p: &Pseudo| match p {
+        Pseudo::Hover | Pseudo::Active => Some(Reads::Pointer),
+        Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => Some(Reads::Focus),
+        Pseudo::Is(l) | Pseudo::Not(l) => l.iter().map(reads).max(),
+        Pseudo::Matches(l) | Pseudo::Where(l) | Pseudo::NotMatches(l) => {
+            l.iter().filter_map(sel).max()
+        }
+        Pseudo::Nth(n) => n.of.iter().filter_map(sel).max(),
+        Pseudo::Has(l) => l.iter().filter_map(|(_, s)| sel(s)).max(),
+        _ => None,
+    };
+    c.pseudos
+        .iter()
+        .filter_map(of)
+        .max()
+        .unwrap_or(Reads::Document)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,7 +131,7 @@ impl Features {
 }
 
 /// Onde um composto está, visto do elemento que muda.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pos {
     /// O sujeito (ou dentro de um seletor aninhado no sujeito).
     Subject,
@@ -138,7 +194,10 @@ pub struct Invalidation {
     /// argumento (filho, descendente, irmão): só uma mudança nos filhos de
     /// um elemento que case o composto (ou de um ancestral dele) pode
     /// virá-lo.
-    deep_has: Vec<(Compound, HasRel)>,
+    deep_has: Vec<DeepHas>,
+    /// O que cada composto de `deep_has` deu, por elemento, na última
+    /// cascata ([`Invalidation::flips`]).
+    known: RefCell<Known>,
     /// A posição de um elemento entre os irmãos alcança os descendentes
     /// dele: pseudo-classe estrutural (`:first-child`, `:nth-*`, `:empty`)
     /// fora do sujeito, ou combinador de irmão seguido de descendente
@@ -267,8 +326,14 @@ impl Invalidation {
                                 }
                             }
                         }
-                        if !self.deep_has.iter().any(|(k, r)| k == c && *r == rel) {
-                            self.deep_has.push((c.clone(), rel));
+                        let deep = DeepHas {
+                            reads: reads(c),
+                            compound: c.clone(),
+                            rel,
+                            pos,
+                        };
+                        if !self.deep_has.contains(&deep) {
+                            self.deep_has.push(deep);
                         }
                     }
                     for (_, s) in list {
@@ -291,29 +356,164 @@ impl Invalidation {
         self.children_deep
     }
 
-    /// A lista de filhos de `parent` mudou: algum `:has()` fora do sujeito
-    /// pode ter virado (`body:has(> .boot-hero) #root`)? Aí os descendentes
-    /// do elemento que vira mudam: quem chama recalcula tudo.
-    pub fn children_flip_deep_has(&self, doc: &Document, parent: NodeId) -> bool {
-        self.deep_has.iter().any(|(c, rel)| {
-            (rel.child && crate::static_match(doc, c, parent))
-                || (rel.desc && {
-                    let mut cur = Some(parent);
-                    let mut hit = false;
-                    while let Some(x) = cur {
-                        if crate::static_match(doc, c, x) {
-                            hit = true;
-                            break;
-                        }
-                        cur = doc.parent(x);
+    /// Algum `:has()` fica fora do sujeito: as mudanças do documento têm de
+    /// passar por [`Invalidation::flips`].
+    pub fn has_deep(&self) -> bool {
+        self.has_deep
+    }
+
+    /// Guarda o resultado de cada `:has()` fora do sujeito, logo depois de
+    /// uma cascata inteira.
+    pub fn learn(&self, doc: &Document) {
+        if self.deep_has.is_empty() {
+            return;
+        }
+        let _memo = crate::HasMemo::open();
+        let mut known = self.known.borrow_mut();
+        known.map.clear();
+        known.focus = crate::focused();
+        for n in doc.deep_nodes() {
+            self.learn_node(doc, n, &mut known);
+        }
+    }
+
+    fn learn_node(&self, doc: &Document, n: NodeId, known: &mut Known) {
+        let mut out = Vec::new();
+        for (i, d) in self.deep_has.iter().enumerate() {
+            if d.reads != Reads::Pointer && crate::static_match(doc, &d.compound, n) {
+                out.push((i as u32, crate::match_compound(doc, &d.compound, n)));
+            }
+        }
+        if out.is_empty() {
+            known.map.remove(&n);
+        } else {
+            known.map.insert(n, out);
+        }
+    }
+
+    /// Depois das mudanças `touched`, quais elementos com `:has()` fora do
+    /// sujeito (`.a:has(.b) .c`) viraram: a subárvore deles (e a dos irmãos
+    /// seguintes) precisa de estilo novo. Quem não se conhece conta como
+    /// virado. `None`: o efeito não tem limite, recalcular tudo.
+    pub fn flips(&self, doc: &Document, touched: &[Touch]) -> Option<Vec<NodeId>> {
+        if self.deep_has.is_empty() || touched.is_empty() {
+            return Some(Vec::new());
+        }
+        let _memo = crate::HasMemo::open();
+        let mut known = self.known.borrow_mut();
+        let known = &mut *known;
+        let focus = crate::focused();
+        if known.focus != focus {
+            known.focus = focus;
+            for v in known.map.values_mut() {
+                v.retain(|(i, _)| self.deep_has[*i as usize].reads != Reads::Focus);
+            }
+        }
+        // Elementos novos: a subárvore deles já é recalculada.
+        let mut fresh = FxSet::default();
+        for t in touched {
+            if let Touch::Subtree(n) = t {
+                if !doc.is_connected(*n) {
+                    continue;
+                }
+                for x in std::iter::once(*n).chain(doc.descendants(*n)) {
+                    if fresh.insert(x) {
+                        self.learn_node(doc, x, known);
                     }
-                    hit
-                })
-                || (rel.sib
-                    && doc
-                        .element_children(parent)
-                        .any(|k| crate::static_match(doc, c, k)))
-        })
+                }
+            }
+        }
+        // Pais, ancestrais e irmãos por onde cada mudança pode ser vista.
+        let (mut parents, mut above, mut beside) =
+            (FxSet::default(), FxSet::default(), FxSet::default());
+        let any = |f: fn(&HasRel) -> bool| self.deep_has.iter().any(|d| f(&d.rel));
+        let (any_sib, far_sib) = (any(|r| r.sib), any(|r| r.sib && r.desc));
+        for t in touched {
+            let (parent, from) = match t {
+                Touch::Children(p) => (Some(*p), None),
+                Touch::Subtree(n) => (doc.parent(*n), Some(*n)),
+                Touch::Attr(n, c) => {
+                    if !c.as_ref().map_or(true, |c| self.has.hit(c)) {
+                        continue;
+                    }
+                    (doc.parent(*n), Some(*n))
+                }
+            };
+            let Some(parent) = parent else { continue };
+            if any_sib {
+                match from {
+                    Some(n) => {
+                        let mut cur = doc.prev_element_sibling(n);
+                        while let Some(x) = cur.filter(|x| beside.insert(*x)) {
+                            cur = doc.prev_element_sibling(x);
+                        }
+                    }
+                    None => beside.extend(doc.element_children(parent)),
+                }
+            }
+            parents.insert(parent);
+            let mut cur = Some(parent);
+            while let Some(x) = cur.filter(|x| above.insert(*x)) {
+                if far_sib {
+                    let mut sib = doc.prev_element_sibling(x);
+                    while let Some(y) = sib.filter(|y| beside.insert(*y)) {
+                        sib = doc.prev_element_sibling(y);
+                    }
+                }
+                cur = doc.parent(x);
+            }
+        }
+        let mut out = FxSet::default();
+        for n in above.union(&beside).copied().collect::<Vec<_>>() {
+            if fresh.contains(&n) || doc.element(n).is_none() {
+                continue;
+            }
+            for (i, d) in self.deep_has.iter().enumerate() {
+                let seen = (d.rel.child && parents.contains(&n))
+                    || (d.rel.desc && above.contains(&n))
+                    || (d.rel.sib && beside.contains(&n));
+                if !seen || !crate::static_match(doc, &d.compound, n) {
+                    continue;
+                }
+                if d.reads != Reads::Pointer {
+                    let now = crate::match_compound(doc, &d.compound, n);
+                    let list = known.map.entry(n).or_default();
+                    match list.iter_mut().find(|(k, _)| *k == i as u32) {
+                        Some((_, was)) if *was == now => continue,
+                        Some((_, was)) => *was = now,
+                        None => list.push((i as u32, now)),
+                    }
+                }
+                if d.pos == Pos::Has {
+                    return None;
+                }
+                out.insert(n);
+            }
+        }
+        // A mudança do próprio atributo já tem o alcance de `scope`.
+        for t in touched {
+            if let Touch::Attr(n, _) = t {
+                if !fresh.contains(n) && !above.contains(n) && !beside.contains(n) {
+                    self.learn_node(doc, *n, known);
+                }
+            }
+        }
+        let mut out: Vec<NodeId> = out.into_iter().collect();
+        out.sort_unstable();
+        Some(out)
+    }
+
+    /// Os nós a recalcular por um elemento que [`Invalidation::flips`] deu.
+    pub fn flip_reach(&self, doc: &Document, n: NodeId) -> Vec<NodeId> {
+        let mut out = vec![n];
+        if self.deep_has.iter().any(|d| d.pos == Pos::Sib) {
+            let mut cur = doc.next_element_sibling(n);
+            while let Some(x) = cur {
+                out.push(x);
+                cur = doc.next_element_sibling(x);
+            }
+        }
+        out
     }
 
     /// Mudanças de filhos ou subárvores podem mudar o `:has()` dos
@@ -335,18 +535,13 @@ impl Invalidation {
     }
 
     /// Alcance da mudança de atributo `c` (`None`: não se sabe qual
-    /// atributo mudou → o alcance mais largo sem `:has()`).
+    /// atributo mudou → o alcance mais largo), sem contar `:has()` fora do
+    /// sujeito ([`Invalidation::flips`]).
     pub fn scope(&self, c: Option<&AttrChange>) -> Scope {
         let Some(c) = c else {
-            return if self.has_deep {
-                Scope::Document
-            } else {
-                Scope::Siblings
-            };
+            return Scope::Siblings;
         };
-        if self.has_deep && self.has.hit(c) {
-            Scope::Document
-        } else if self.sib.hit(c) {
+        if self.sib.hit(c) {
             Scope::Siblings
         } else if self.desc.hit(c) {
             Scope::Subtree
@@ -466,30 +661,47 @@ mod tests {
             Scope::Subtree
         );
         assert_eq!(i.scope(None), Scope::Siblings);
+        assert!(!i.has_deep());
         let deep = inv(".a:has(.b) .c{color:red}");
-        assert_eq!(deep.scope(Some(&class("", "b"))), Scope::Document);
+        assert!(deep.has_deep());
         assert!(!deep.children_reach_subtrees());
     }
 
     #[test]
-    fn deep_has_flips_only_near_its_compound() {
-        let doc = rush_html::parse(
-            "<body><div class=boot-hero></div><main><div id=list><p>x</p></div></main></body>",
+    fn deep_has_reports_only_real_flips() {
+        let mut doc = rush_html::parse(
+            "<body><main id=m><div id=list><p>x</p></div><i id=i></i></main><b id=b></b></body>",
         );
-        let find = |tag: &str| {
+        let find = |doc: &Document, id: &str| {
             doc.descendants(NodeId::ROOT)
-                .find(|&n| doc.tag(n) == Some(tag))
+                .find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id)))
                 .unwrap()
         };
-        let (body, main) = (find("body"), find("main"));
-        let list = doc.element_children(main).next().unwrap();
-        // Só os filhos do `body` viram `body:has(> .boot-hero)`.
-        let i = inv("body:has(> .boot-hero) #root{display:none}");
-        assert!(i.children_flip_deep_has(&doc, body));
-        assert!(!i.children_flip_deep_has(&doc, list));
-        // Descendente: qualquer mudança abaixo de `main`.
-        let i = inv("main:has(p) .x{color:red}");
-        assert!(i.children_flip_deep_has(&doc, list));
-        assert!(!i.children_flip_deep_has(&doc, body));
+        let (m, list, b) = (find(&doc, "m"), find(&doc, "list"), find(&doc, "b"));
+        let i = inv("main:has(.on) .x{color:red} #list:has(+ .on) + *{color:red} body:has(> .z) p{color:red}");
+        i.learn(&doc);
+        let touch = |n: NodeId, c: &str| Touch::Attr(n, Some(Box::new(class("", c))));
+        // Filho novo que não vira nenhum.
+        let p = doc.create_element("p");
+        doc.append(list, p);
+        let t = [Touch::Subtree(p), Touch::Children(list)];
+        assert_eq!(i.flips(&doc, &t), Some(vec![]));
+        // `.on` lá dentro vira o `main`; de novo, nada muda.
+        doc.set_attr(p, "class", "on");
+        assert_eq!(i.flips(&doc, &[touch(p, "on")]), Some(vec![m]));
+        assert_eq!(i.flips(&doc, &[touch(p, "on")]), Some(vec![]));
+        // Fora do `main`: ninguém.
+        doc.set_attr(b, "class", "on");
+        assert_eq!(i.flips(&doc, &[touch(b, "on")]), Some(vec![]));
+        // Irmão seguinte vira o anterior.
+        let it = find(&doc, "i");
+        doc.set_attr(it, "class", "on");
+        assert_eq!(i.flips(&doc, &[touch(it, "on")]), Some(vec![list]));
+        assert_eq!(i.flip_reach(&doc, list), vec![list, it]);
+        // Tirar o elemento desfaz.
+        doc.detach(p);
+        doc.set_attr(it, "class", "");
+        let t = [Touch::Children(list), touch(it, "on")];
+        assert_eq!(i.flips(&doc, &t), Some(vec![m, list]));
     }
 }

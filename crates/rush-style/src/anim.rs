@@ -1376,6 +1376,30 @@ pub fn read(p: Prop, s: &ComputedStyle) -> AnimValue {
     }
 }
 
+/// O que as animações e transições de um elemento mostram num instante.
+#[derive(Clone, Debug)]
+pub struct Shown {
+    /// `animation` do elemento quando os valores foram calculados.
+    pub animation: Option<Arc<crate::anim::Animations>>,
+    /// Propriedade, valor sem animação e valor mostrado.
+    pub values: Vec<(Prop, AnimValue, AnimValue)>,
+}
+
+impl Shown {
+    /// Põe em `s` os valores mostrados. Se o script acabou de mudar a
+    /// animação ou a propriedade, os valores antigos já não valem.
+    pub fn apply(&self, s: &mut ComputedStyle) {
+        if s.animation != self.animation {
+            return;
+        }
+        for (p, base, v) in &self.values {
+            if read(*p, s) == *base {
+                write(*p, s, v);
+            }
+        }
+    }
+}
+
 /// Grava em `s` o valor `v` de `p`.
 pub fn write(p: Prop, s: &mut ComputedStyle, v: &AnimValue) {
     match (p, v) {
@@ -1431,7 +1455,7 @@ pub fn lerp_len(a: Len, b: Len, t: f32) -> Len {
         Len::Px(v) => Some((v, 0.0)),
         Len::Pct(p) => Some((0.0, p)),
         Len::Calc(px, p) => Some((px, p)),
-        Len::Auto | Len::Fit | Len::Expr(_) => None,
+        Len::Auto | Len::Fit(_) | Len::Expr(_) => None,
     };
     match (a, b, parts(a), parts(b)) {
         (Len::Px(x), Len::Px(y), _, _) => Len::Px(lerp(x, y, t)),
@@ -1743,8 +1767,8 @@ pub fn interpolate(a: &AnimValue, b: &AnimValue, t: f32, bx: (f32, f32)) -> Anim
 pub fn interpolable(a: &AnimValue, b: &AnimValue) -> bool {
     match (a, b) {
         (AnimValue::Len(x), AnimValue::Len(y)) => {
-            !matches!(x, Len::Auto | Len::Fit | Len::Expr(_))
-                && !matches!(y, Len::Auto | Len::Fit | Len::Expr(_))
+            !matches!(x, Len::Auto | Len::Fit(_) | Len::Expr(_))
+                && !matches!(y, Len::Auto | Len::Fit(_) | Len::Expr(_))
         }
         _ => try_interpolate(a, b, 0.5, (0.0, 0.0)).is_some(),
     }
@@ -1769,8 +1793,8 @@ fn try_interpolate(a: &AnimValue, b: &AnimValue, t: f32, bx: (f32, f32)) -> Opti
         (AnimValue::Filters(x), AnimValue::Filters(y)) => lerp_filters(x, y, t)?,
         (AnimValue::Shadows(x), AnimValue::Shadows(y)) => lerp_shadows(x, y, t)?,
         (AnimValue::Len(x), AnimValue::Len(y)) => {
-            if matches!(x, Len::Auto | Len::Fit | Len::Expr(_))
-                || matches!(y, Len::Auto | Len::Fit | Len::Expr(_))
+            if matches!(x, Len::Auto | Len::Fit(_) | Len::Expr(_))
+                || matches!(y, Len::Auto | Len::Fit(_) | Len::Expr(_))
             {
                 return None;
             }

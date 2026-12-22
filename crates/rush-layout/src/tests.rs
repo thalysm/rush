@@ -1663,9 +1663,10 @@ fn ratio_only_image_as_background_fits_the_box() {
         assert_eq!(bg(true, size), want, "{size}");
         assert_eq!(bg(false, size), want, "{size}");
     }
-    // `<img>` não muda.
+    // `<img>` só com proporção ocupa a largura, como um bloco.
     let img = |only| draw(only, "<img src=i.svg>", "body{margin:0}");
-    assert_eq!(img(true), img(false));
+    assert_eq!(img(true), (300.0, 75.0));
+    assert_eq!(img(false), (400.0, 100.0));
 }
 
 #[test]

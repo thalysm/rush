@@ -135,23 +135,39 @@ fn is_fixed_in_doc(doc: &rush_dom::Document, styles: &rush_style::Styles, mut id
     }
 }
 
+/// Teto de tempo (ms por segundo) em layouts síncronos. Acima dele, as
+/// leituras devolvem as caixas de antes: uma página que muda e mede sem
+/// parar não trava a aba.
+const SYNC_BUDGET_MS: f64 = 500.0;
+
+/// As caixas são de antes da última mudança do documento ou das folhas?
 fn needs_sync_layout(s: &State, id: NodeId) -> bool {
     if s.doc.body().is_none() || !is_connected_in_doc(&s.doc, id) {
         return false;
     }
-    if s.boxes.is_some() {
-        if let Some(last) = s.last_sync_layout {
-            if last.elapsed().as_millis() < 120 {
-                return false;
-            }
-        }
-    }
-    if s.sheets_dirty || s.sync_layout_sheets_gen != s.sheets_gen {
+    let Some((epoch, _)) = &s.boxes else {
         return true;
+    };
+    let stale =
+        s.sheets_dirty || s.sync_layout_sheets_gen != s.sheets_gen || *epoch != s.doc.epoch();
+    let (since, spent) = s.sync_spent;
+    stale && !(spent > SYNC_BUDGET_MS && since.is_some_and(|t| t.elapsed().as_millis() < 1000))
+}
+
+/// Soma `ms` ao tempo gasto em layouts síncronos neste segundo.
+fn spend(s: &mut State, ms: f64) {
+    let fresh = |t: std::time::Instant| t.elapsed().as_millis() < 1000;
+    if !s.sync_spent.0.is_some_and(fresh) {
+        s.sync_spent = (Some(std::time::Instant::now()), 0.0);
     }
-    match &s.boxes {
-        None => true,
-        Some((epoch, _)) => *epoch != s.doc.epoch(),
+    s.sync_spent.1 += ms;
+}
+
+/// Fontes ou imagens mudaram: as medidas guardadas não valem mais.
+pub(crate) fn forget_layout(s: &mut State) {
+    if let Some(c) = s.sync_styles.as_mut() {
+        c.layout_cache.clear();
+        c.moved = true;
     }
 }
 
@@ -171,6 +187,8 @@ pub(crate) struct SyncStyles {
     inv: rush_style::Invalidation,
     /// Subárvores já diagramadas que não mudaram.
     layout_cache: rush_layout::LayoutCache,
+    /// Alguma mudança desde o último layout síncrono pode ter movido caixas.
+    moved: bool,
 }
 
 /// Nós a recalcular pelas mudanças do diário, com as mesmas regras do
@@ -247,10 +265,6 @@ fn forced_nodes(
             Change::Attr { node, detail, .. } => {
                 let node = *node;
                 match inv.scope(detail.as_deref()) {
-                    rush_style::Scope::Document => {
-                        why_full(|| format!("atributo com alcance no documento: {detail:?}"));
-                        return None;
-                    }
                     rush_style::Scope::Node => {
                         if let Some(m) = mark.get_mut(node.index()) {
                             *m = true;
@@ -268,10 +282,6 @@ fn forced_nodes(
                 }
             }
             Change::Subtree(node) => subtree(&mut whole, &mut mark, *node),
-            Change::Children(node) if inv.children_flip_deep_has(doc, *node) => {
-                why_full(|| "filhos que mudam um :has() profundo".into());
-                return None;
-            }
             Change::Children(node) if inv.children_reach_subtrees() => {
                 subtree(&mut whole, &mut mark, *node)
             }
@@ -284,6 +294,26 @@ fn forced_nodes(
             }
         }
     }
+    if inv.has_deep() {
+        let touched: Vec<rush_style::Touch> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Attr { node, detail, .. } => {
+                    Some(rush_style::Touch::Attr(*node, detail.clone()))
+                }
+                Change::Children(n) => Some(rush_style::Touch::Children(*n)),
+                Change::Subtree(n) => Some(rush_style::Touch::Subtree(*n)),
+                Change::Full => None,
+            })
+            .collect();
+        let Some(flips) = inv.flips(doc, &touched) else {
+            why_full(|| ":has() dentro de :has()".into());
+            return None;
+        };
+        for x in flips.into_iter().flat_map(|n| inv.flip_reach(doc, n)) {
+            subtree(&mut whole, &mut mark, x);
+        }
+    }
     let out: Vec<NodeId> = (0..n)
         .filter(|&i| mark[i])
         .map(|i| NodeId(i as u32))
@@ -294,6 +324,20 @@ fn forced_nodes(
         return None;
     }
     Some(out)
+}
+
+/// A mudança pode mover caixas sem mudar o estilo de ninguém (texto, filhos,
+/// atributos que o layout lê direto)?
+fn moves_boxes(doc: &rush_dom::Document, change: &rush_dom::Change) -> bool {
+    match change {
+        rush_dom::Change::Attr {
+            node,
+            detail: Some(d),
+            ..
+        } => rush_engine::live::laid_out(doc, *node, &d.name),
+        rush_dom::Change::Attr { style: true, .. } => false,
+        _ => true,
+    }
 }
 
 /// `RUSH_DEBUG_STYLE=1`: por que o layout síncrono refez a cascata inteira.
@@ -330,9 +374,9 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             s.sync_styles = Some(c);
             return;
         }
-        let forced = same
-            .then(|| doc.changes_since(c.doc.1))
-            .flatten()
+        let log = same.then(|| doc.changes_since(c.doc.1)).flatten();
+        c.moved |= log.is_some_and(|l| l.iter().any(|ch| moves_boxes(doc, ch)));
+        let forced = log
             .and_then(|ch| forced_nodes(doc, &c.inv, ch))
             .map(|mut f| {
                 if c.focus != focus {
@@ -349,6 +393,10 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             let changed =
                 rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced);
             c.layout_cache.invalidate_nodes(doc, &forced);
+            c.moved |= changed.iter().any(|(n, old)| {
+                let cur = c.styles.get(*n);
+                cur.map_or(true, |cur| rush_engine::live::moves_boxes(old, cur))
+            });
             let moved: Vec<NodeId> = changed.into_iter().map(|(n, _)| n).collect();
             c.layout_cache.invalidate_nodes(doc, &moved);
             c.doc.1 = doc.journal_pos();
@@ -367,6 +415,7 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
     }
     let (styles, memo) = rush_style::compute_styles_memo(doc, &s.sheets, ctx);
     let inv = old_inv.unwrap_or_else(|| rush_style::Invalidation::new(&s.sheets));
+    inv.learn(doc);
     s.sync_styles = Some(Box::new(SyncStyles {
         styles,
         memo,
@@ -376,6 +425,7 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         containers: rush_style::uses_containers(&s.sheets).then(rush_style::containers),
         inv,
         layout_cache: rush_layout::LayoutCache::new(),
+        moved: true,
     }));
 }
 
@@ -419,6 +469,18 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     let Some(mut c) = s.sync_styles.take() else {
         return false;
     };
+    if !std::mem::replace(&mut c.moved, false)
+        && s.sync_layout_sheets_gen == s.sheets_gen
+        && s.boxes.is_some()
+    {
+        // Só cores, opacidade ou atributos sem efeito: as caixas valem.
+        s.sync_styles = Some(c);
+        if let Some((epoch, _)) = s.boxes.as_mut() {
+            *epoch = s.doc.epoch();
+        }
+        spend(s, t0.elapsed().as_secs_f64() * 1000.0);
+        return true;
+    }
     let elements: Vec<NodeId> = s
         .doc
         .deep_nodes()
@@ -438,35 +500,39 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
             }
         }
     }
-    let empty_images = std::collections::HashMap::new();
     let positions = box_positions(s);
     let mut tree = rush_layout::layout_with_cache(
         &s.doc,
         &styles,
         width,
         height,
-        &FallbackMeasurer,
-        &empty_images,
+        s.measurer.as_deref().unwrap_or(&FallbackMeasurer),
+        &s.images,
         None,
         [0.0, 0.0],
         &positions,
         Some(&mut c.layout_cache),
     );
-    let mut boxes = std::collections::HashMap::new();
+    let mut boxes: std::collections::HashMap<NodeId, BoxRect> = Default::default();
+    let any_fixed = |n: NodeId| is_fixed_in_doc(&s.doc, &styles, n);
     for l in std::mem::take(&mut tree.links) {
-        if let Some(n) = rush_style::anchor_node(&l.href) {
-            let fixed = is_fixed_in_doc(&s.doc, &styles, n);
-            boxes.insert(
-                n,
-                BoxRect {
-                    x: l.rect.x,
-                    y: l.rect.y,
-                    w: l.rect.w,
-                    h: l.rect.h,
-                    fixed,
-                },
-            );
+        let Some(n) = rush_style::anchor_node(&l.href) else {
+            continue;
+        };
+        let mut r = l.rect;
+        // Elemento inline: um retângulo por linha, a caixa é a união.
+        if let Some(b) = boxes.get(&n) {
+            r = r.union(&rush_gfx::Rect::new(b.x, b.y, b.w, b.h));
         }
+        let fixed = any_fixed(n);
+        let b = BoxRect {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+            fixed,
+        };
+        boxes.insert(n, b);
     }
     s.sync_styles = Some(c);
     let epoch = s.doc.epoch();
@@ -486,10 +552,11 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
         b.size = [sc.rect.w, sc.rect.h];
     }
     s.sync_layout_sheets_gen = s.sheets_gen;
-    s.last_sync_layout = Some(std::time::Instant::now());
     s.doc_height = tree.height;
     s.stats.sync_layouts += 1;
-    s.stats.sync_layout_ms += t0.elapsed().as_secs_f64() * 1000.0;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    s.stats.sync_layout_ms += ms;
+    spend(s, ms);
     true
 }
 
@@ -511,15 +578,11 @@ pub(crate) fn hits_now(s: &mut State, x: f32, y: f32) -> Vec<NodeId> {
     crate::hit_tests_in(s, styles, &s.doc, x, y)
 }
 
-/// Como `rect_in`, mas força um layout síncrono leve quando o elemento está
-/// conectado ao documento e ainda não tem caixa atualizada (ex.: componente
-/// recém-inserido lendo `clientWidth`).
+/// Como `rect_in`, com um layout síncrono antes se o documento mudou desde
+/// que as caixas foram medidas.
 pub(crate) fn rect_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
     if Some(id) == s.doc.document_element() {
         return rect_in(s, id);
-    }
-    if let Some(b) = s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied()) {
-        return Some(b);
     }
     if needs_sync_layout(s, id) {
         let t0 = std::time::Instant::now();
@@ -552,9 +615,8 @@ pub(crate) fn rect_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
                 s.boxes.as_ref().is_some_and(|(_, m)| m.contains_key(&id)),
             );
         }
-        return s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied());
     }
-    None
+    s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied())
 }
 
 /// `RUSH_DEBUG_GEOMETRY=1`: cada layout síncrono pedido pelo JS no stderr.

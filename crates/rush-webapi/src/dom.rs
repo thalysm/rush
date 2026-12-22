@@ -3854,20 +3854,9 @@ fn get_complete(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 
 fn img_natural(rt: &mut Runtime, this: Value, attr: &str) -> R {
     let id = this_node(rt, this)?;
-    let n = with(|s| {
-        let has_attr = s.doc.element(id).is_some_and(|e| e.attr(attr).is_some());
-        if !has_attr {
-            if let Some((w, h)) = crate::webgl::natural_size(s, id) {
-                return if attr == "width" { w as f64 } else { h as f64 };
-            }
-        }
-        s.doc
-            .element(id)
-            .and_then(|e| e.attr(attr))
-            .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
-            .unwrap_or(0.0)
-    });
-    Ok(Value::Number(n))
+    let n = with(|s| crate::webgl::natural_size(s, id));
+    let v = n.map_or(0, |(w, h)| if attr == "width" { w } else { h });
+    Ok(Value::Number(v as f64))
 }
 
 fn video_dimension(rt: &mut Runtime, this: Value, name: &str) -> R {
@@ -3906,10 +3895,21 @@ fn get_natural_height(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     img_natural(rt, this, "height")
 }
 
+/// Imagem sem caixa: `width`/`height` seguem o atributo, se houver.
+fn img_attr_px(id: NodeId, attr: &str) -> Option<f64> {
+    with(|s| {
+        let v = s.doc.element(id)?.attr(attr)?;
+        v.trim().trim_end_matches("px").parse::<f64>().ok()
+    })
+}
+
 fn get_img_width(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
     if let Some(b) = crate::geom::rect_of(rt, id) {
         return Ok(Value::Number(b.w.round() as f64));
+    }
+    if let Some(v) = img_attr_px(id, "width") {
+        return Ok(Value::Number(v));
     }
     img_natural(rt, this, "width")
 }
@@ -3918,6 +3918,9 @@ fn get_img_height(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
     if let Some(b) = crate::geom::rect_of(rt, id) {
         return Ok(Value::Number(b.h.round() as f64));
+    }
+    if let Some(v) = img_attr_px(id, "height") {
+        return Ok(Value::Number(v));
     }
     img_natural(rt, this, "height")
 }

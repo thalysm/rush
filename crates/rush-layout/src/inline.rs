@@ -2233,8 +2233,8 @@ impl<'a> Lay<'a> {
 
     /// Largura (border box) de uma caixa que encolhe até o conteúdo:
     /// inline-block, flutuante, item sem esticar.
-    pub(crate) fn fit_width(&self, node: NodeId, s: &ComputedStyle, avail: f32) -> f32 {
-        let hz = self.horizontal(s, avail);
+    pub(crate) fn fit_width(&self, node: NodeId, s: &'a ComputedStyle, avail: f32) -> f32 {
+        let hz = self.horizontal(node, s, avail);
         let bp = hz.bp();
         if self.is_replaced(node) {
             return bp
@@ -2242,7 +2242,7 @@ impl<'a> Lay<'a> {
                     .replaced_size(node, s, avail, self.cb_h, Force::default())
                     .0;
         }
-        if !matches!(s.width, Len::Auto | Len::Fit) {
+        if !s.width.is_auto() {
             return bp + hz.w;
         }
         let margins = hz.ml + hz.mr;
@@ -2253,12 +2253,11 @@ impl<'a> Lay<'a> {
         } else {
             room.max((self.min_content(node) - margins).min(max))
         };
-        let to_b = |v: f32| if s.border_box { v.max(bp) } else { v + bp };
-        if let Some(mx) = s.max_width.resolve(avail) {
-            bw = bw.min(to_b(mx));
+        if let Some(mx) = self.width_of(node, s, s.max_width, avail, room) {
+            bw = bw.min(mx);
         }
-        if let Some(mn) = s.min_width.resolve(avail) {
-            bw = bw.max(to_b(mn));
+        if let Some(mn) = self.width_of(node, s, s.min_width, avail, room) {
+            bw = bw.max(mn);
         }
         bw.max(bp)
     }

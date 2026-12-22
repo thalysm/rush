@@ -12,7 +12,7 @@ use rush_dom::NodeId;
 use rush_gfx::Color;
 use rush_js::{Runtime, Value};
 use rush_style::{
-    ComputedStyle, Display, Float, Len, LineHeight, Position, StyleContext, TextAlign,
+    ComputedStyle, Display, Fit, Float, Len, LineHeight, Position, StyleContext, TextAlign,
     TextTransform, WhiteSpace,
 };
 
@@ -126,7 +126,13 @@ pub(crate) fn color(c: Color) -> String {
 fn len(l: Len, base: f32) -> String {
     match l {
         Len::Auto => "auto".into(),
-        Len::Fit => "fit-content".into(),
+        Len::Fit(k) => match k {
+            Fit::Content => "fit-content",
+            Fit::Min => "min-content",
+            Fit::Max => "max-content",
+            Fit::Stretch => "stretch",
+        }
+        .into(),
         Len::Px(v) => px(v),
         Len::Pct(p) if base > 0.0 => px(base * p / 100.0),
         Len::Pct(p) => format!("{}%", num(p)),
@@ -608,7 +614,10 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
         s.geometry_used = true;
         crate::geom::rect_in_sync(s, t.id);
     }
-    let st = style_of(s, t).cloned();
+    let mut st = style_of(s, t).cloned();
+    if let (Some(st), Some(shown), None) = (st.as_mut(), s.animated.get(&t.id), t.pseudo) {
+        shown.apply(st);
+    }
     let u = units(s, t, name);
     let Some(st) = st else {
         return match name {
