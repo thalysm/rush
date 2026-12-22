@@ -22,6 +22,13 @@ pub(crate) const TAG_LOOP: usize = 1;
 pub(crate) const TAG_CLASS: usize = 2;
 pub(crate) const TAG_CATCH: usize = 3;
 
+/// Ligação interna com o `this` de um construtor derivado (só existe quando
+/// alguma arrow ou `eval` dele a captura).
+pub(crate) const THIS_BINDING: &str = "%this";
+/// Ligação interna com a própria função do construtor derivado (`super()` em
+/// arrows parte dela).
+pub(crate) const CTOR_BINDING: &str = "%ctor";
+
 /// Identidade de um escopo: endereço do nó + etiqueta.
 pub(crate) fn scope_key<T>(node: &T, tag: usize) -> usize {
     (node as *const T as usize)
@@ -249,6 +256,8 @@ struct Resolver {
     level: u32,
     out: Analysis,
     strict: bool,
+    /// A função corrente é uma arrow com o `this` de um construtor derivado.
+    derived_arrow: bool,
 }
 
 /// Analisa a função `f` (ou o programa, se `body` for de script/módulo).
@@ -258,6 +267,7 @@ pub(crate) fn analyze_function(f: &Function) -> Analysis {
         level: 0,
         out: Analysis::default(),
         strict: f.flags.strict,
+        derived_arrow: false,
     };
     r.function_body(f, FN_SCOPE);
     r.out
@@ -270,6 +280,7 @@ pub(crate) fn analyze_program(body: &[Stmt], module: bool, strict: bool) -> Anal
         level: 0,
         out: Analysis::default(),
         strict,
+        derived_arrow: false,
     };
     let mut names = HashSet::new();
     if module {
@@ -387,6 +398,14 @@ impl Resolver {
                 }
             }
         }
+        if f.flags.is_derived_constructor {
+            names.push(Atom::from(THIS_BINDING));
+            names.push(Atom::from(CTOR_BINDING));
+        }
+        let saved_derived = std::mem::replace(
+            &mut self.derived_arrow,
+            f.flags.is_arrow && f.flags.derived_this,
+        );
         self.push(key, names);
         if let Some(s) = self.scopes.last_mut() {
             s.implicit_args = implicit_args;
@@ -402,7 +421,17 @@ impl Resolver {
             FnBody::Expr(e) => self.expr(e),
         }
         self.pop();
+        self.derived_arrow = saved_derived;
         self.strict = saved_strict;
+    }
+
+    /// Uso de `this` (ou `super`): numa arrow de construtor derivado, captura
+    /// a ligação viva do construtor.
+    fn this_reference(&mut self) {
+        if self.derived_arrow {
+            self.reference(&Atom::from(THIS_BINDING));
+            self.reference(&Atom::from(CTOR_BINDING));
+        }
     }
 
     fn nested_function(&mut self, f: &Function) {
@@ -644,9 +673,8 @@ impl Resolver {
     fn expr(&mut self, e: &Expr) {
         match &e.kind {
             ExprKind::Ident(n) => self.reference(n),
-            ExprKind::This
-            | ExprKind::Super
-            | ExprKind::Num(_)
+            ExprKind::This | ExprKind::Super => self.this_reference(),
+            ExprKind::Num(_)
             | ExprKind::BigInt(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)

@@ -728,9 +728,7 @@ impl Runtime {
                             _ => Vec::new(),
                         }
                     };
-                    let callee = self.frames[fi].callee;
-                    let parent = callee.and_then(|c| self.heap.obj(c).proto());
-                    let pv = parent.map_or(Value::Null, Value::Object);
+                    let pv = pop!();
                     if !self.is_constructor(pv) {
                         throw!(self.type_error("Super constructor is not a constructor"));
                     }
@@ -754,8 +752,25 @@ impl Runtime {
                         throw!(self.reference_error("Super constructor may only be called once"));
                     }
                     self.frames[fi].this = v;
-                    if let Some(c) = self.frames[fi].callee {
+                }
+                Op::SuperParent => {
+                    let parent = match top!() {
+                        Value::Object(c) => self.heap.obj(c).proto(),
+                        _ => None,
+                    };
+                    set_top!(parent.map_or(Value::Null, Value::Object));
+                }
+                Op::SuperFields => {
+                    let f = pop!();
+                    if let Value::Object(c) = f {
+                        let v = top!();
                         tri!(self.init_fields(c, v));
+                    }
+                }
+                Op::SyncThis(h, s) => {
+                    if self.frames[fi].this.is_empty() {
+                        let e = self.env_at(fi, h);
+                        self.frames[fi].this = self.heap.env(e).get(s as usize);
                     }
                 }
                 Op::InitFields => {
@@ -1387,7 +1402,13 @@ impl Runtime {
     ) -> JsResult<Value> {
         let site = &code.evals[i as usize];
         let text = self.heap.str(src).to_rust();
-        let c = self.compile_eval_src(&text, code.strict, site.scope.clone(), site.var_global)?;
+        let c = self.compile_eval_src(
+            &text,
+            code.strict,
+            site.scope.clone(),
+            site.var_global,
+            site.derived_this,
+        )?;
         let f = &self.frames[fi];
         let (env, this, callee, nt) = (f.env, f.this, f.callee, f.new_target);
         self.run_eval_code(c, env, this, callee, nt)

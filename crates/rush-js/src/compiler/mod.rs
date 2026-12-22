@@ -206,12 +206,14 @@ pub(crate) fn compile_eval(
     script: Rc<ScriptInfo>,
     outer: Option<Rc<StaticScope>>,
     var_global: bool,
+    derived_this: bool,
 ) -> CResult<Rc<Code>> {
     // Todos os nomes declarados no topo entram na análise (como num módulo),
     // para que closures internas capturem as ligações locais do `eval`.
     let analysis = analyze_program(&prog.body, true, prog.strict);
     let mut c = Compiler::new(heap, script, outer, analysis, prog.strict, Mode::Eval);
     c.eval_var_global = var_global && !prog.strict;
+    c.flags.derived_this = derived_this;
     c.eval_program(prog)?;
     Ok(c.finish(Atom::from(""), 0, None, None))
 }
@@ -742,6 +744,46 @@ impl<'h> Compiler<'h> {
         Resolved::Global
     }
 
+    /// Ambiente (saltos, slot) de uma ligação interna do construtor derivado
+    /// que envolve este código, se ela foi capturada.
+    fn captured_this(&self, name: &str) -> Option<(u16, u16)> {
+        if !(self.flags.is_derived_constructor || self.flags.derived_this) {
+            return None;
+        }
+        match self.resolve(&Atom::from(name)) {
+            Resolved::Env(h, s, ..) => Some((h, s)),
+            _ => None,
+        }
+    }
+
+    /// Traz para o frame o `this` que `super()` ligou em outra função.
+    fn sync_this(&mut self) {
+        if let Some((h, s)) = self.captured_this(scope::THIS_BINDING) {
+            self.emit(Op::SyncThis(h, s));
+        }
+    }
+
+    /// Antes de um construtor derivado retornar (o retorno lê o `this` do
+    /// frame, e uma arrow pode ter chamado `super()`).
+    fn sync_ctor_this(&mut self) {
+        if self.flags.is_derived_constructor {
+            self.sync_this();
+        }
+    }
+
+    fn emit_this(&mut self) {
+        self.sync_this();
+        self.emit(Op::This);
+    }
+
+    /// Empilha a função do construtor ativo (para `super()`).
+    fn emit_ctor(&mut self) {
+        match self.captured_this(scope::CTOR_BINDING) {
+            Some((h, s)) => self.emit(Op::GetEnv(h, s)),
+            None => self.emit(Op::Callee),
+        };
+    }
+
     fn mark_initialized(&mut self, name: &Atom) {
         for s in self.scopes.iter_mut().rev() {
             if let Some(b) = s.names.get_mut(name) {
@@ -1078,7 +1120,20 @@ impl<'h> Compiler<'h> {
                 }
             }
         }
+        // `this` capturado por arrows de um construtor derivado: começa vazio
+        // (como numa TDZ) e é ligado por `super()`.
+        let this_name = Atom::from(scope::THIS_BINDING);
+        let captured_this =
+            f.flags.is_derived_constructor && self.analysis.is_captured(FN_SCOPE, &this_name);
+        if captured_this {
+            decls.push((this_name, BindKind::Let));
+            decls.push((Atom::from(scope::CTOR_BINDING), BindKind::Var));
+        }
         self.enter_scope(FN_SCOPE, &decls, &fixed, false);
+        if captured_this {
+            self.emit(Op::Callee);
+            self.store_name_static(&Atom::from(scope::CTOR_BINDING), true);
+        }
         // Parâmetros simples capturados: copia do registrador para o ambiente.
         let copies: Vec<(u32, Atom)> = f
             .params
@@ -1133,6 +1188,7 @@ impl<'h> Compiler<'h> {
         match &f.body {
             FnBody::Block(b) => {
                 self.stmts(b)?;
+                self.sync_ctor_this();
                 self.emit(Op::Undef);
                 self.emit(Op::Return);
             }
@@ -2162,6 +2218,7 @@ impl<'h> Compiler<'h> {
 
     /// `return` com o valor no topo da pilha, passando pelos `finally`.
     fn emit_return(&mut self) {
+        self.sync_ctor_this();
         for i in (0..self.ctl.len()).rev() {
             match &mut self.ctl[i].kind {
                 CtlKind::Env => {
@@ -2580,7 +2637,7 @@ impl<'h> Compiler<'h> {
             ExprKind::Member { obj, prop, .. } => {
                 if matches!(obj.kind, ExprKind::Super) {
                     self.emit(Op::LoadHome);
-                    self.emit(Op::This);
+                    self.emit_this();
                     return match prop {
                         MemberProp::Name(n) => Ok(LRef::SuperProp(self.site(n))),
                         MemberProp::Computed(k) => {
@@ -2815,7 +2872,7 @@ impl<'h> Compiler<'h> {
             } => {
                 if matches!(obj.kind, ExprKind::Super) {
                     self.emit(Op::LoadHome);
-                    self.emit(Op::This);
+                    self.emit_this();
                     match prop {
                         MemberProp::Name(n) => {
                             let s = self.site(n);
@@ -2828,7 +2885,7 @@ impl<'h> Compiler<'h> {
                         }
                         MemberProp::Private(_) => return err(c.pos, "Unexpected private field"),
                     }
-                    self.emit(Op::This);
+                    self.emit_this();
                     return Ok(());
                 }
                 self.expr(obj)?;
@@ -2944,7 +3001,7 @@ impl<'h> Compiler<'h> {
         match &e.kind {
             ExprKind::Ident(n) => self.load_name(n),
             ExprKind::This => {
-                self.emit(Op::This);
+                self.emit_this();
             }
             ExprKind::Super => return err(e.pos, "'super' keyword unexpected here"),
             ExprKind::Num(n) => self.push_num(*n),
@@ -3069,13 +3126,22 @@ impl<'h> Compiler<'h> {
                 optional,
             } => {
                 if matches!(callee.kind, ExprKind::Super) {
+                    self.emit_ctor();
+                    self.emit(Op::SuperParent);
                     let argc = self.args(args)?;
                     self.at(e.pos);
                     match argc {
                         Some(n) => self.emit(Op::SuperCall(n)),
                         None => self.emit(Op::SuperCallSpread),
                     };
+                    self.sync_this();
                     self.emit(Op::SuperBind);
+                    if let Some((h, slot)) = self.captured_this(scope::THIS_BINDING) {
+                        self.emit(Op::This);
+                        self.emit(Op::SetEnv(h, slot));
+                    }
+                    self.emit_ctor();
+                    self.emit(Op::SuperFields);
                     return Ok(());
                 }
                 self.callee(callee)?;
@@ -3097,6 +3163,8 @@ impl<'h> Compiler<'h> {
                             argc: n,
                             scope,
                             var_global,
+                            derived_this: self.flags.is_derived_constructor
+                                || self.flags.derived_this,
                         });
                         self.emit(Op::DirectEval((self.evals.len() - 1) as u32));
                     }
@@ -3125,7 +3193,7 @@ impl<'h> Compiler<'h> {
             } => {
                 if matches!(obj.kind, ExprKind::Super) {
                     self.emit(Op::LoadHome);
-                    self.emit(Op::This);
+                    self.emit_this();
                     match prop {
                         MemberProp::Name(n) => {
                             let s = self.site(n);

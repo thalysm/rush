@@ -611,6 +611,7 @@ impl Runtime {
         strict: bool,
         scope: Option<Rc<StaticScope>>,
         var_global: bool,
+        derived_this: bool,
     ) -> JsResult<Rc<Code>> {
         // Depuração: `RUSH_JS_EVALS=1` imprime o código de cada `eval` direto.
         if std::env::var_os("RUSH_JS_EVALS").is_some() {
@@ -618,7 +619,7 @@ impl Runtime {
             eprintln!("[rush-js evals] {} chars: {s:?}", src.len());
         }
         let t0 = std::time::Instant::now();
-        let prog = crate::parser::parse_eval(src, strict);
+        let prog = crate::parser::parse_eval(src, strict, derived_this);
         crate::perf::update(|p| {
             p.parse_us += crate::perf::us(t0);
             p.parse_bytes += src.len() as u64;
@@ -638,8 +639,14 @@ impl Runtime {
         };
         let script = Rc::new(ScriptInfo::new("eval", Rc::from(src)));
         let t0 = std::time::Instant::now();
-        let compiled =
-            crate::compiler::compile_eval(&mut self.heap, &prog, script.clone(), scope, var_global);
+        let compiled = crate::compiler::compile_eval(
+            &mut self.heap,
+            &prog,
+            script.clone(),
+            scope,
+            var_global,
+            derived_this,
+        );
         crate::perf::update(|p| p.compile_us += crate::perf::us(t0));
         match compiled {
             Ok(c) => Ok(c),

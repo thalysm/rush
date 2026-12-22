@@ -8,9 +8,11 @@
 
 mod parse;
 
-use parse::{ClassNode, Node, INF};
+use parse::{ClassNode, Node, Strings, INF};
 
-use crate::unicode;
+use std::rc::Rc;
+
+use crate::unicode::{in_set, CpSet};
 
 /// Orçamento de passos por `exec` (≈ meio segundo no pior caso).
 pub(crate) const STEP_BUDGET: u64 = 60_000_000;
@@ -100,13 +102,16 @@ enum Inst {
     /// em `LookMatch`.
     Look(bool, bool, u32),
     LookMatch,
+    /// Uma das strings da tabela (modo `v`), a mais longa primeiro.
+    Strings(u32, bool),
     Match,
 }
 
 /// Programa compilado.
 pub(crate) struct Program {
     insts: Vec<Inst>,
-    classes: Vec<ClassNode>,
+    classes: Vec<Class>,
+    strings: Vec<Rc<Strings>>,
     singles: Vec<Single>,
     /// Grupos nomeados de mesmo nome (índice em `names` → grupos).
     named_refs: Vec<Vec<u32>>,
@@ -141,6 +146,7 @@ pub(crate) fn compile(pattern: &[u16], flags: &str) -> Result<Program, String> {
     let mut c = Compiler {
         insts: Vec::new(),
         classes: Vec::new(),
+        strings: Vec::new(),
         singles: Vec::new(),
         n_regs: 0,
         flags: f,
@@ -160,6 +166,7 @@ pub(crate) fn compile(pattern: &[u16], flags: &str) -> Result<Program, String> {
     Ok(Program {
         insts: c.insts,
         classes: c.classes,
+        strings: c.strings,
         singles: c.singles,
         named_refs: c.named_refs,
         n_regs: c.n_regs,
@@ -213,7 +220,8 @@ fn group_span(n: &Node, lo: &mut u32, hi: &mut u32) {
 
 struct Compiler<'a> {
     insts: Vec<Inst>,
-    classes: Vec<ClassNode>,
+    classes: Vec<Class>,
+    strings: Vec<Rc<Strings>>,
     singles: Vec<Single>,
     n_regs: u32,
     flags: Flags,
@@ -234,12 +242,17 @@ impl Compiler<'_> {
         }
     }
 
+    fn add_class(&mut self, cls: &ClassNode) {
+        let c = Class::new(cls, self.flags.ignore_case, self.flags.full_unicode());
+        self.classes.push(c);
+    }
+
     fn single_of(&mut self, n: &Node) -> Option<Single> {
         match n {
             Node::Char(c) => Some(Single::Char(self.canon(*c))),
             Node::Any => Some(Single::Any),
             Node::Class(cls) => {
-                self.classes.push(cls.clone());
+                self.add_class(cls);
                 Some(Single::Class(self.classes.len() as u32 - 1))
             }
             Node::Group(x, None) => self.single_of(x),
@@ -256,7 +269,7 @@ impl Compiler<'_> {
             }
             Node::Any => self.insts.push(Inst::Any(back)),
             Node::Class(cls) => {
-                self.classes.push(cls.clone());
+                self.add_class(cls);
                 let i = self.classes.len() as u32 - 1;
                 self.insts.push(Inst::Class(i, back));
             }
@@ -305,6 +318,11 @@ impl Compiler<'_> {
                 }
                 None => self.node(x, back),
             },
+            Node::Strings(t) => {
+                self.strings.push(t.clone());
+                let i = self.strings.len() as u32 - 1;
+                self.insts.push(Inst::Strings(i, back));
+            }
             Node::Bol => self.insts.push(Inst::Bol),
             Node::Eol => self.insts.push(Inst::Eol),
             Node::WordB(b) => self.insts.push(Inst::WordB(*b)),
@@ -435,37 +453,130 @@ pub(crate) fn canonicalize(c: u32, unicode: bool) -> u32 {
 
 // ------------------------------------------------------------ classes
 
-fn class_has(cls: &ClassNode, c: u32) -> bool {
+/// Une faixas quaisquer num conjunto ordenado e disjunto.
+fn normalize_ranges(mut v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    v.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(v.len());
+    for (a, b) in v {
+        match out.last_mut() {
+            Some(l) if a <= l.1.saturating_add(1) => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+fn complement(v: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(v.len() + 1);
+    let mut next = 0;
+    for &(a, b) in v {
+        if a > next {
+            out.push((next, a - 1));
+        }
+        next = b + 1;
+    }
+    if next <= 0x10FFFF {
+        out.push((next, 0x10FFFF));
+    }
+    out
+}
+
+fn intersect(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < a.len() && j < b.len() {
+        let (lo, hi) = (a[i].0.max(b[j].0), a[i].1.min(b[j].1));
+        if lo <= hi {
+            out.push((lo, hi));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Resolve a árvore da classe num conjunto de faixas.
+fn class_set(cls: &ClassNode) -> CpSet {
     match cls {
-        ClassNode::Ranges(r) => r.iter().any(|&(a, b)| a <= c && c <= b),
-        ClassNode::Gc(m) => m & (1 << unicode::general_category(c)) != 0,
-        ClassNode::Script(s) => unicode::in_script(c, *s),
-        ClassNode::Bin(p) => unicode::has_binary(c, *p),
-        ClassNode::Union(v) => v.iter().any(|x| class_has(x, c)),
-        ClassNode::Not(x) => !class_has(x, c),
-        ClassNode::Inter(v) => v.iter().all(|x| class_has(x, c)),
-        ClassNode::Diff(a, b) => class_has(a, c) && !class_has(b, c),
+        ClassNode::Set(s) => s.clone(),
+        ClassNode::Ranges(r) => normalize_ranges(r.clone()).into(),
+        ClassNode::Union(v) if v.len() == 1 => class_set(&v[0]),
+        ClassNode::Union(v) => {
+            let all = v.iter().flat_map(|x| class_set(x).to_vec()).collect();
+            normalize_ranges(all).into()
+        }
+        ClassNode::Not(x) => complement(&class_set(x)).into(),
+        ClassNode::Inter(v) => {
+            let mut it = v.iter();
+            let mut acc = it.next().map_or_else(|| Vec::new().into(), class_set);
+            for x in it {
+                acc = intersect(&acc, &class_set(x)).into();
+            }
+            acc
+        }
+        ClassNode::Diff(a, b) => intersect(&class_set(a), &complement(&class_set(b))).into(),
     }
 }
 
-/// Pertinência com `i`: algum equivalente de caixa está na classe.
-fn class_has_ic(cls: &ClassNode, c: u32, unicode: bool) -> bool {
-    if class_has(cls, c) {
-        return true;
+/// Classe compilada: mapa de bits para ASCII e busca binária para o resto.
+struct Class {
+    ascii: u128,
+    set: CpSet,
+    /// Negada por fora (com `i`, a negação vale depois das equivalências).
+    negate: bool,
+}
+
+impl Class {
+    fn new(cls: &ClassNode, icase: bool, unicode: bool) -> Self {
+        let (inner, negate) = match cls {
+            ClassNode::Not(x) => (&**x, true),
+            _ => (cls, false),
+        };
+        let set = class_set(inner);
+        let mut c = Class {
+            ascii: 0,
+            set,
+            negate,
+        };
+        for k in 0..128 {
+            if c.has_slow(k, icase, unicode) {
+                c.ascii |= 1 << k;
+            }
+        }
+        c
     }
+
+    #[inline]
+    fn has(&self, c: u32, icase: bool, unicode: bool) -> bool {
+        if c < 128 {
+            return self.ascii & (1 << c) != 0;
+        }
+        self.has_slow(c, icase, unicode)
+    }
+
+    fn has_slow(&self, c: u32, icase: bool, unicode: bool) -> bool {
+        let r = in_set(c, &self.set) || (icase && set_has_ic(&self.set, c, unicode));
+        r != self.negate
+    }
+}
+
+/// Algum outro equivalente de caixa de `c` está no conjunto?
+fn set_has_ic(set: &[(u32, u32)], c: u32, unicode: bool) -> bool {
     let k = canonicalize(c, unicode);
-    if k != c && class_has(cls, k) {
+    if k != c && in_set(k, set) {
         return true;
     }
     if let Some(ch) = char::from_u32(c) {
         for v in ch.to_lowercase().chain(ch.to_uppercase()) {
             let v = v as u32;
-            if v != c && canonicalize(v, unicode) == k && class_has(cls, v) {
+            if v != c && canonicalize(v, unicode) == k && in_set(v, set) {
                 return true;
             }
         }
     }
-    // Negação: o complemento só deve casar se nenhum equivalente casa.
     false
 }
 
@@ -559,15 +670,7 @@ impl Vm<'_> {
 
     #[inline]
     fn class_ok(&self, k: u32, c: u32) -> bool {
-        let cls = &self.p.classes[k as usize];
-        if self.icase {
-            match cls {
-                ClassNode::Not(inner) => !class_has_ic(inner, c, self.unicode),
-                _ => class_has_ic(cls, c, self.unicode),
-            }
-        } else {
-            class_has(cls, c)
-        }
+        self.p.classes[k as usize].has(c, self.icase, self.unicode)
     }
 
     fn is_word_at(&self, pos: usize) -> bool {
@@ -619,6 +722,38 @@ impl Vm<'_> {
         Some(to)
     }
 
+    /// Posições depois de cada string da tabela que casa em `pos`, da mais
+    /// longa para a mais curta.
+    fn match_strings(&self, t: &Strings, pos: usize, back: bool) -> Vec<usize> {
+        let eq = |a: u32, b: u32| {
+            a == b
+                || (self.icase && canonicalize(a, self.unicode) == canonicalize(b, self.unicode))
+        };
+        let try_one = |s: &[u32]| -> Option<usize> {
+            let mut p = pos;
+            for k in 0..s.len() {
+                let want = if back { s[s.len() - 1 - k] } else { s[k] };
+                let (c, np) = self.read(p, back)?;
+                if !eq(c, want) {
+                    return None;
+                }
+                p = np;
+            }
+            Some(p)
+        };
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        if back || self.icase {
+            // Sem índice pelo primeiro caractere: olha todas.
+            for s in t.by_first.values().flatten() {
+                hits.extend(try_one(s).map(|p| (s.len(), p)));
+            }
+            hits.sort_unstable_by_key(|h| std::cmp::Reverse(h.0));
+        } else if let Some(l) = self.read(pos, back).and_then(|(c, _)| t.by_first.get(&c)) {
+            hits.extend(l.iter().filter_map(|s| Some((s.len(), try_one(s)?))));
+        }
+        hits.into_iter().map(|h| h.1).collect()
+    }
+
     /// Executa a partir de `pc`/`pos` até `Match`/`LookMatch`; devolve a
     /// posição final ou `None` (falha). A pilha abaixo de `base` não é
     /// tocada.
@@ -661,6 +796,19 @@ impl Vm<'_> {
                     }
                     _ => ok = false,
                 },
+                Inst::Strings(k, back) => {
+                    let ends = self.match_strings(&self.p.strings[k as usize], pos, back);
+                    match ends.split_first() {
+                        Some((&first, rest)) => {
+                            for &e in rest.iter().rev() {
+                                self.stack.push(Bt::Branch(pc + 1, e));
+                            }
+                            pos = first;
+                            pc += 1;
+                        }
+                        None => ok = false,
+                    }
+                }
                 Inst::Split(a, b) => {
                     self.stack.push(Bt::Branch(b, pos));
                     pc = a;

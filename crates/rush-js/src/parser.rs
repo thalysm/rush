@@ -24,6 +24,8 @@ struct Ctx {
     await_kw: bool,
     /// Dentro da lista de parâmetros (onde `await`/`yield` são proibidos).
     in_params: bool,
+    /// O `this` léxico é o de um construtor derivado.
+    in_derived: bool,
 }
 
 pub struct Parser<'s> {
@@ -40,8 +42,9 @@ pub fn parse_script(src: &str) -> PResult<Program> {
 }
 
 /// Analisa o código de um `eval` direto (estrito se o chamador é estrito).
-pub(crate) fn parse_eval(src: &str, strict: bool) -> PResult<Program> {
+pub(crate) fn parse_eval(src: &str, strict: bool, in_derived: bool) -> PResult<Program> {
     let mut p = Parser::new(src, false);
+    p.ctx.in_derived = in_derived;
     p.ctx.strict = strict;
     p.parse_program()
 }
@@ -244,6 +247,7 @@ impl<'s> Parser<'s> {
                 yield_kw: false,
                 await_kw: module,
                 in_params: false,
+                in_derived: false,
             },
             async_call_pos: None,
         }
@@ -489,7 +493,9 @@ impl<'s> Parser<'s> {
         let (t, _) = self.peek();
         match t {
             Tok::P(P::LBracket | P::LBrace) => true,
-            Tok::Ident { name, .. } => !matches!(&*name, "in" | "instanceof" | "of"),
+            // `let of = 1` e `for (let of of xs)` são declarações: `of` é um
+            // nome comum (`for (let of xs)` é erro de sintaxe de todo jeito).
+            Tok::Ident { name, .. } => !matches!(&*name, "in" | "instanceof"),
             _ => false,
         }
     }
@@ -1914,6 +1920,7 @@ impl<'s> Parser<'s> {
                 is_arrow: true,
                 strict,
                 simple_params: simple,
+                derived_this: saved.in_derived,
                 ..Default::default()
             },
             start,
@@ -2154,6 +2161,7 @@ impl<'s> Parser<'s> {
         self.ctx.yield_kw = flags.is_generator;
         self.ctx.await_kw = flags.is_async;
         self.ctx.in_function = true;
+        self.ctx.in_derived = flags.is_derived_constructor;
         let r = (|| {
             self.expect(P::LParen)?;
             let mut params = Vec::new();
@@ -2311,6 +2319,7 @@ impl<'s> Parser<'s> {
             let init = if self.eat(P::Assign)? {
                 let saved = self.ctx;
                 self.ctx.in_function = true;
+                self.ctx.in_derived = false;
                 self.ctx.yield_kw = false;
                 self.ctx.await_kw = false;
                 let fstart = self.pos();
@@ -2361,6 +2370,7 @@ impl<'s> Parser<'s> {
     fn parse_static_block(&mut self, start: u32) -> PResult<Rc<Function>> {
         let saved = self.ctx;
         self.ctx.in_function = false; // `return` é proibido
+        self.ctx.in_derived = false;
         self.ctx.yield_kw = false;
         self.ctx.await_kw = false;
         let r = self.parse_block();
