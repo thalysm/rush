@@ -2033,6 +2033,15 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
                 _ => None,
             }
         ),
+        "vertical-align" => set!(
+            s.cell_align,
+            match kw {
+                "baseline" | "top" | "text-top" | "sub" | "super" => Some(1),
+                "middle" => Some(2),
+                "bottom" | "text-bottom" => Some(3),
+                _ => None,
+            }
+        ),
         "list-style-type" => set!(s.list_style, list_style_kw(kw)),
         "list-style" => {
             if let Some(ls) = vals

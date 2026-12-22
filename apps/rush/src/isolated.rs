@@ -168,7 +168,7 @@ impl Session {
             let m = match ev {
                 HostEvent::Gone(reason) => return Err(reason),
                 HostEvent::Msg(m) => m,
-                HostEvent::VideoFrame { .. } | HostEvent::Audio(_) | HostEvent::Hung(_) => {
+                HostEvent::VideoFrame { .. } | HostEvent::Audio | HostEvent::Hung(_) => {
                     continue
                 }
                 HostEvent::Frame(hid, ev) => {

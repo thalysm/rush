@@ -77,8 +77,9 @@ pub enum HostEvent {
     /// Parou de responder (`true`), ou voltou. Só para quem pediu com
     /// [`Host::ask_when_hung`]; os outros são encerrados sozinhos.
     Hung(bool),
-    /// A página começou (`true`) ou parou de tocar som (ícone na aba).
-    Audio(bool),
+    /// A página começou ou parou de tocar som (ícone na aba): ver
+    /// [`Host::audio`].
+    Audio,
     /// De um quadro da página (`<iframe>`), que tem processo próprio: o id
     /// do processo dele. Chega em nome do processo da aba.
     Frame(u64, Box<HostEvent>),
@@ -875,8 +876,8 @@ fn spawn_reader(
                             m => {
                                 if let ToRenderer::MediaState(st) = &m {
                                     let on = !st.paused && !st.ended && !st.error;
-                                    if let Some(a) = sh.audio.update(st.id, on) {
-                                        (sh.sink)(sh.id, HostEvent::Audio(a));
+                                    if sh.audio.update(st.id, on).is_some() {
+                                        (sh.sink)(sh.id, HostEvent::Audio);
                                     }
                                 }
                                 sh.send(&m);
@@ -887,8 +888,8 @@ fn spawn_reader(
                             media.handle_command(id, rush_ipc::MediaCommandKind::Pause, &l, &send);
                         }
                         if dispose {
-                            if let Some(a) = shared.audio.update(id, false) {
-                                (shared.sink)(shared.id, HostEvent::Audio(a));
+                            if shared.audio.update(id, false).is_some() {
+                                (shared.sink)(shared.id, HostEvent::Audio);
                             }
                         }
                     }

@@ -6,7 +6,7 @@
   // por nome ou número, e navegar por `location`. O resto dá SecurityError.
   // Quem entrega as mensagens, e com que origem, é o navegador.
   // ===================================================================
-  // [id, origem opaca, nome, origens de fora, permitido] ou null.
+  // [id, origem opaca, nome, origens de fora, permitido, referrer] ou null.
   var FR = N.frameSelf();
   var frameTree = [];               // { id, parent, node, doc, name, url }
   var frameWins = Object.create(null);  // janelas dos outros, uma por quadro

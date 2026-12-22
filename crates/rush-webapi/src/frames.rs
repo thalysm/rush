@@ -42,6 +42,7 @@ impl FrameSelf {
                 allowed: Allowed::ALL,
                 opaque_origin: false,
                 ancestors: Vec::new(),
+                referrer: String::new(),
             },
             tree: Vec::new(),
         }
@@ -458,7 +459,8 @@ fn ref_arg(rt: &mut Runtime, args: &[Value], at: usize) -> Result<FrameRef, Valu
     })
 }
 
-/// `N.frameSelf()`: `[id, origem opaca, nome, origens de fora, permitido]`,
+/// `N.frameSelf()`: `[id, origem opaca, nome, origens de fora, permitido,
+/// referrer]`,
 /// ou `null` sem quadros vivos.
 fn frame_self(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     let Some(c) = with(|s| s.frames.me.as_ref().map(|m| m.ctx.clone())) else {
@@ -467,12 +469,14 @@ fn frame_self(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     let name = rt.new_string(&c.name);
     let outer: Vec<Value> = c.ancestors.iter().map(|a| js_str(rt, a)).collect();
     let outer = rt.new_array(&outer);
+    let referrer = rt.new_string(&c.referrer);
     Ok(rt.new_array(&[
         Value::Number(c.id as f64),
         Value::Bool(c.opaque_origin),
         name,
         outer,
         Value::Number(c.allowed.0 as f64),
+        referrer,
     ]))
 }
 

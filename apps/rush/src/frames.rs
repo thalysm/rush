@@ -122,6 +122,8 @@ struct Node {
     allowed: Allowed,
     /// Atributo `allow`.
     allow: String,
+    /// `document.referrer`.
+    referrer: String,
     nav: u64,
     loading: bool,
     /// O documento mostrado é o aviso de erro do navegador.
@@ -355,7 +357,8 @@ fn mix(page: u32, c: u32, hole: bool, opaque: bool, alpha: bool) -> u32 {
 /// Amostra bilinear de `c` no ponto (px do quadro, centro em +0,5).
 fn sample(c: &Content, x: f32, y: f32) -> Option<u32> {
     let (w, h) = (c.size.0 as i32, c.size.1 as i32);
-    if x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 {
+    // Um px de folga: na borda, quem apara é a cobertura do buraco.
+    if x < -1.0 || y < -1.0 || x >= w as f32 + 1.0 || y >= h as f32 + 1.0 {
         return None;
     }
     let (fx, fy) = (x - 0.5, y - 0.5);
@@ -509,17 +512,8 @@ impl Frames {
         self.nodes.values().filter_map(|n| n.host.as_ref())
     }
 
-    pub fn owns(&self, hid: u64) -> bool {
-        self.hosts().any(|h| h.id == hid)
-    }
-
     pub fn host(&self, hid: u64) -> Option<&Host> {
         self.hosts().find(|h| h.id == hid)
-    }
-
-    /// O processo com o foco do teclado, se é o de um quadro.
-    pub fn focused_host(&self) -> Option<&Host> {
-        self.nodes.get(&self.focus)?.host.as_ref()
     }
 
     /// Memória residente e privada dos processos dos quadros.
@@ -759,6 +753,7 @@ impl Frames {
                         granted,
                         allowed: granted,
                         allow: String::new(),
+                        referrer: String::new(),
                         nav: 0,
                         loading: false,
                         failed: false,
@@ -819,6 +814,11 @@ impl Frames {
         };
         n.nav = nav;
         n.loading = true;
+        n.referrer = match (no_referrer, url.as_str()) {
+            (true, _) => String::new(),
+            (false, "about:blank" | "about:srcdoc") => asker.url.clone(),
+            (false, u) => rush_net::referrer_for(&asker.url, u),
+        };
         let js = n.granted.has(Allowed::SCRIPTS);
         let downloads = n.granted.has(Allowed::DOWNLOADS);
         if let Err(why) = blocked {
@@ -1087,6 +1087,7 @@ impl Frames {
             allowed,
             opaque_origin: origin.is_none(),
             ancestors,
+            referrer: n.referrer.clone(),
         })));
         h.commit(nav, url, res);
         self.send(root, parent, FrameIn::Opaque { node, opaque });
@@ -1404,7 +1405,7 @@ impl Frames {
                     out.extend(self.to_root(id, r).map(Effect::Damage));
                 }
             }
-            HostEvent::Audio(_) => out.push(Effect::Audio),
+            HostEvent::Audio => out.push(Effect::Audio),
             HostEvent::Hung(_) | HostEvent::Frame(..) | HostEvent::FrameDoc(_) => {}
         }
         out

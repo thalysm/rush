@@ -1251,7 +1251,7 @@ impl App {
                 }
             }
             HostEvent::Msg(m) => self.on_message(id, active, m),
-            HostEvent::Audio(_) => self.on_frame_audio(id),
+            HostEvent::Audio => self.on_frame_audio(id),
             HostEvent::Frame(from, ev) => self.on_frame_event(id, active, from, *ev),
             HostEvent::FrameDoc(d) => self.on_frame_doc(id, active, *d),
             HostEvent::Hung(on) => self.on_hung(id, on),

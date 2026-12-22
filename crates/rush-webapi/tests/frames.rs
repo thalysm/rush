@@ -62,6 +62,7 @@ fn inner(id: u32, name: &str, allowed: Allowed, opaque: bool, tree: Vec<FrameInf
             allowed,
             opaque_origin: opaque,
             ancestors: vec!["https://a.test".into()],
+            referrer: "https://a.test/".into(),
         },
         tree,
     }
@@ -265,6 +266,7 @@ fn a_frame_sees_only_the_cross_origin_surface() {
     for (src, want) in [
         ("parent!==window && parent===top && top.top===top && top.parent===top", "true"),
         ("frameElement===null && window.length===0 && self===window", "true"),
+        ("document.referrer", "https://a.test/"),
         ("name+location.ancestorOrigins[0]+location.ancestorOrigins.length", "euhttps://a.test1"),
         ("parent.length+':'+(parent.frames['a-1']===parent[1])+':'+(parent[0]===window)", "2:true:true"),
         ("parent.frames['a-1'].closed+''+parent.closed", "falsefalse"),

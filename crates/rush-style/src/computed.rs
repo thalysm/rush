@@ -516,6 +516,9 @@ pub struct ComputedStyle {
     pub min_height: Len,
     pub max_height: Len,
     pub border_box: bool,
+    /// `vertical-align` de uma célula de tabela: 0 = não dito, 1 = no alto
+    /// (e `baseline`), 2 = no meio, 3 = embaixo.
+    pub cell_align: u8,
     pub list_style: ListStyle,
     pub visible: bool,
     pub flex_column: bool,
@@ -644,6 +647,7 @@ impl ComputedStyle {
             min_height: Len::Auto,
             max_height: Len::Auto,
             border_box: false,
+            cell_align: 0,
             list_style: ListStyle::Disc,
             visible: true,
             flex_column: false,

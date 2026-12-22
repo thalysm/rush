@@ -80,6 +80,8 @@ pub struct FrameContext {
     /// Os documentos de fora são da mesma origem? (`location.ancestorOrigins`
     /// do pai ao topo.)
     pub ancestors: Vec<String>,
+    /// `document.referrer`.
+    pub referrer: String,
 }
 
 /// Um quadro da aba, como os outros o veem.
@@ -301,6 +303,7 @@ impl FrameIn {
                 for a in &c.ancestors {
                     e.str(a);
                 }
+                e.str(&c.referrer);
             }
             FrameIn::Tree(t) => {
                 e.u8(2);
@@ -378,6 +381,7 @@ impl FrameIn {
                     }
                     v
                 },
+                referrer: d.str(MAX_URL)?,
             }),
             2 => {
                 let n = d.count(MAX_TREE, 21)?;

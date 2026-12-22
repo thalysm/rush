@@ -139,6 +139,13 @@ fn site_of(url: &str) -> Option<(String, String)> {
     Some((scheme.to_string(), psl::registrable_domain(host)))
 }
 
+/// `document.referrer` de um documento de `to` aberto por `from`.
+pub fn referrer_for(from: &str, to: &str) -> String {
+    let to = Url::parse(to).ok();
+    to.and_then(|to| referrer_value(Some(from), &to))
+        .unwrap_or_default()
+}
+
 /// `Referer` pela política `strict-origin-when-cross-origin`.
 fn referrer_value(referrer: Option<&str>, target: &Url) -> Option<String> {
     let mut r = Url::parse(referrer?).ok()?;

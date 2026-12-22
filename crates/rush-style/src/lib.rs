@@ -1078,6 +1078,18 @@ fn presentational_hints(el: &ElementData) -> Vec<Declaration> {
             css.push_str(&format!("text-align: {v};"));
         }
     }
+    if matches!(tag, "td" | "th" | "tr") {
+        if let Some(v) = el.attr("valign") {
+            css.push_str(&format!("vertical-align: {v};"));
+        }
+    }
+    if tag == "iframe"
+        && el
+            .attr("frameborder")
+            .is_some_and(|v| matches!(v.trim(), "0" | "no"))
+    {
+        css.push_str("border-width: 0;");
+    }
     if matches!(tag, "table")
         && el
             .attr("align")
@@ -2206,7 +2218,7 @@ mod tests {
     #[test]
     fn hidden_and_presentational() {
         let (doc, st) = styles_for(
-            r##"<td id=t bgcolor="#ff0000" align=center>x</td><div hidden id=h></div>"##,
+            r##"<table><tr><td id=t bgcolor="#ff0000" align=center>x</table><div hidden id=h></div>"##,
             "",
         );
         let t = st.get(by_id(&doc, "t")).unwrap();

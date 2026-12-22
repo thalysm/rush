@@ -28,6 +28,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             allowed: Allowed::parse("allow-scripts Allow-Forms outro"),
             opaque_origin: true,
             ancestors: vec!["https://a.com".into(), "null".into()],
+            referrer: "https://a.com/".into(),
         })),
         ToRenderer::Frames(FrameIn::Tree(vec![FrameInfo {
             id: 2,
