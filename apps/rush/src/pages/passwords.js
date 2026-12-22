@@ -55,7 +55,7 @@
     };
     scrim.addEventListener('mousedown', function (e) { if (e.target === scrim) closeDialog(); });
     document.body.appendChild(scrim);
-    var first = box.querySelector('input') || box.querySelector('button');
+    var first = box.querySelector('input:not([disabled])') || box.querySelector('button');
     if (first) first.focus();
     return box;
   }
@@ -64,7 +64,7 @@
     if (e.key === 'Escape') { e.preventDefault(); closeDialog(); return; }
     if (e.key === 'Tab') {
       // O foco não sai da janelinha.
-      var all = [].slice.call(document.querySelectorAll('.dialog input, .dialog button'));
+      var all = [].slice.call(document.querySelectorAll('.dialog input:not([disabled]), .dialog button'));
       var i = all.indexOf(document.activeElement);
       if (i === (e.shiftKey ? 0 : all.length - 1)) {
         e.preventDefault();
@@ -77,7 +77,7 @@
     for (var k in attrs || {}) a[k] = attrs[k];
     var i = h('input', a);
     i.value = value || '';
-    return { el: h('div', {}, [h('label', { text: label }), i]), input: i };
+    return { el: h('div', { class: 'field' }, [h('label', { text: label }), i]), input: i };
   }
   function ask(title, text, yes, fn) {
     dialog(title, [h('p', { text: text })], [
@@ -124,7 +124,7 @@
         eye.textContent = 'Ocultar';
       }).catch(fail);
     });
-    pass.el.replaceChild(h('div', { class: 'with' }, [pass.input, eye, gen]), pass.el.lastChild);
+    pass.el.appendChild(h('div', { class: 'with' }, [pass.input, eye, gen]));
     var note = field('Nota', l ? l.note : '', { maxlength: '4096' });
     dialog(l ? 'Editar conta' : 'Nova conta', [url.el, user.el, pass.el, note.el], [
       button('Cancelar', '', function () { closeDialog(); }),
@@ -288,7 +288,7 @@
   R.subscribe(function (s, T) {
     var st = document.documentElement.style;
     var map = { top: '--top', bottom: '--bottom', text: '--text', dim: '--dim', hover: '--hover', active: '--active',
-      accent: '--accent', onAccent: '--on-accent', field: '--field', fieldFocus: '--field-focus', outline: '--outline', popup: '--popup' };
+      accent: '--accent', onAccent: '--on-accent', danger: '--danger', field: '--field', fieldFocus: '--field-focus', outline: '--outline', popup: '--popup' };
     for (var k in map) if (T[k]) st.setProperty(map[k], T[k]);
     st.setProperty('--card', T.dark ? 'rgba(255,255,255,0.035)' : 'rgba(255,255,255,0.6)');
     st.setProperty('--card-line', T.dark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)');

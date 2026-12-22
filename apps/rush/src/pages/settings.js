@@ -901,6 +901,7 @@
     st.setProperty('--active', T.active);
     st.setProperty('--accent', T.accent);
     st.setProperty('--on-accent', T.onAccent);
+    st.setProperty('--danger', T.danger);
     st.setProperty('--field', T.field);
     st.setProperty('--field-focus', T.fieldFocus);
     st.setProperty('--outline', T.outline);

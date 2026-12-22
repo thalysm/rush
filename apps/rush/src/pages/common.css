@@ -2,7 +2,7 @@
    definidas pelo script da página a cada mudança das configurações). */
 :root {
   --top: #201d2b; --bottom: #141319; --text: #f1eff8; --dim: #a7a3b8;
-  --hover: #2a2736; --active: #34304a; --accent: #a58cf6; --on-accent: #16131f;
+  --hover: #2a2736; --active: #34304a; --danger: #ff9b9b; --accent: #a58cf6; --on-accent: #16131f;
   --field: #24212f; --field-focus: #2c2839; --outline: #3a364a; --popup: #23202e;
   --card: rgba(255, 255, 255, 0.035); --card-line: rgba(255, 255, 255, 0.07);
   --soft: rgba(255, 255, 255, 0.06); --radius: 12px;
@@ -36,7 +36,7 @@ kbd {
 .btn:hover { background: var(--active); }
 .btn.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
 .btn.primary:hover { background: var(--accent); transform: translateY(-1px); }
-.btn.danger { color: #ff9b9b; }
+.btn.danger { color: var(--danger); }
 .btn.small { padding: 5px 11px; font-size: 12px; border-radius: 8px; }
 
 /* Interruptor. */

@@ -178,6 +178,7 @@ pub fn theme_json(t: &Theme) -> Json {
         ("popup", t.popup),
         ("onAccent", t.on_accent),
         ("secure", t.secure),
+        ("danger", t.danger()),
     ] {
         o.set(k, hex(c));
     }

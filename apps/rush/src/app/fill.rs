@@ -53,6 +53,8 @@ struct Row {
     icon: Icon,
     title: String,
     sub: String,
+    /// De quem é o endereço (terceira linha).
+    who: String,
     pick: Pick,
 }
 
@@ -138,8 +140,12 @@ fn rows_for(
     let kind = f.info.kind;
     let has_pass = g.contains(&FieldKind::CurrentPassword);
     let mut rows = Vec::new();
+    // Um e-mail no meio de um endereço é do endereço, não do login.
+    let contact = g.iter().any(|k| !k.is_login() && *k != FieldKind::Email);
     let login_field = matches!(kind, FieldKind::Username | FieldKind::CurrentPassword)
-        || (kind == FieldKind::Email && !g.contains(&FieldKind::NewPassword));
+        || (kind == FieldKind::Email
+            && !g.contains(&FieldKind::NewPassword)
+            && (has_pass || !contact));
     if s.passwords && login_field {
         for l in v.logins_for(&f.origin) {
             // Só o que o formulário tem lugar para receber.
@@ -154,6 +160,7 @@ fn rows_for(
                     (true, true) => "Preenche a senha".into(),
                     (false, _) => "Preenche o usuário".into(),
                 },
+                who: String::new(),
                 pick: Pick::Login(l.id),
             });
         }
@@ -162,6 +169,7 @@ fn rows_for(
                 icon: Icon::Settings,
                 title: "Gerenciar senhas".into(),
                 sub: String::new(),
+                who: String::new(),
                 pick: Pick::Manage(passwords::page::PAGE),
             });
             return rows;
@@ -174,14 +182,12 @@ fn rows_for(
             usize::from(f.info.max_len).min(20)
         };
         // Campo curto demais para uma senha forte: nada a sugerir.
-        if let Some(p) = (max >= 8)
-            .then(|| rush_vault::generate(max).ok())
-            .flatten()
-        {
+        if let Some(p) = (max >= 8).then(|| rush_vault::generate(max).ok()).flatten() {
             rows.push(Row {
                 icon: Icon::Key,
                 title: "Usar senha forte".into(),
                 sub: p.reveal().into(),
+                who: String::new(),
                 pick: Pick::Generated,
             });
             *generated = Some(p);
@@ -201,11 +207,8 @@ fn rows_for(
             rows.push(Row {
                 icon: Icon::Person,
                 title: clean(first),
-                sub: if who.is_empty() {
-                    what
-                } else {
-                    format!("{what}  ·  {who}")
-                },
+                sub: what,
+                who,
                 pick: Pick::Address(a.id),
             });
         }
@@ -214,6 +217,7 @@ fn rows_for(
                 icon: Icon::Settings,
                 title: "Gerenciar endereços".into(),
                 sub: String::new(),
+                who: String::new(),
                 pick: Pick::Manage("about:passwords#enderecos"),
             });
         }
@@ -228,6 +232,19 @@ fn kind_is_alone(g: &[FieldKind]) -> bool {
 }
 
 impl FillMenu {
+    /// Endereços: três linhas, e largura para dizer tudo o que preenchem.
+    fn wide(&self) -> bool {
+        self.rows.iter().any(|r| !r.who.is_empty())
+    }
+
+    fn row_h(&self) -> f32 {
+        if self.wide() {
+            ROW + 14.0
+        } else {
+            ROW
+        }
+    }
+
     fn visible(&self) -> usize {
         self.rows.len().min(MAX_ROWS)
     }
@@ -253,7 +270,7 @@ impl FillMenu {
         if !r.contains(x, y) || y < from {
             return None;
         }
-        let k = ((y - from) / ROW) as usize;
+        let k = ((y - from) / self.row_h()) as usize;
         (k < self.visible()).then_some(self.first + k)
     }
 }
@@ -495,8 +512,9 @@ impl App {
         let card = self.geom().card;
         let z = self.active_zoom();
         let [fx, fy, fw, fh] = m.field.info.rect.map(|v| v * z);
-        let w = fw.clamp(280.0, 420.0).min(card.w - 16.0);
-        let h = m.visible() as f32 * ROW + 12.0 + m.top();
+        let min = if m.wide() { 470.0 } else { 280.0 };
+        let w = fw.clamp(min, min.max(420.0)).min(card.w - 16.0);
+        let h = m.visible() as f32 * m.row_h() + 12.0 + m.top();
         let x = (card.x + fx).clamp(card.x + 8.0, (card.right() - w - 8.0).max(card.x + 8.0));
         let below = card.y + fy + fh + 4.0;
         let above = card.y + fy - h - 4.0;
@@ -678,12 +696,7 @@ impl App {
         let (x, y) = self.mouse;
         if let Some(r) = self.fill_menu_rect() {
             if r.contains(x, y) {
-                let row = self
-                    .x
-                    .fill
-                    .menu
-                    .as_ref()
-                    .and_then(|m| m.row_at(r, x, y));
+                let row = self.x.fill.menu.as_ref().and_then(|m| m.row_at(r, x, y));
                 if let (MouseButton::Left, Some(i)) = (button, row) {
                     self.fill_pick(i);
                 }
@@ -818,17 +831,25 @@ impl App {
         let (f, small) = (FontSpec::new(13.0), FontSpec::new(11.5));
         if m.plain {
             let ir = Rect::new(r.x + 14.0, r.y + 12.0, 15.0, 15.0);
-            icons::draw(p, Icon::Warning, ir, th.warning(), &icons::IconState::IDLE, now);
+            icons::draw(
+                p,
+                Icon::Warning,
+                ir,
+                th.warning(),
+                &icons::IconState::IDLE,
+                now,
+            );
             let t = p.ellipsize("Site sem HTTPS: a senha vai sem cifra", small, r.w - 50.0);
             p.text(r.x + 36.0, r.y + 24.0, &t, small, th.dim);
         }
+        let step = m.row_h();
         for (k, row) in m.rows.iter().enumerate().skip(m.first).take(m.visible()) {
-            let y = r.y + 6.0 + m.top() + (k - m.first) as f32 * ROW;
-            let rr = Rect::new(r.x + 6.0, y, r.w - 12.0, ROW);
+            let y = r.y + 6.0 + m.top() + (k - m.first) as f32 * step;
+            let rr = Rect::new(r.x + 6.0, y, r.w - 12.0, step);
             if m.sel == Some(k) {
                 p.rrect(rr, 8.0, th.active);
             }
-            let ir = Rect::new(rr.x + 9.0, y + (ROW - 18.0) / 2.0, 18.0, 18.0);
+            let ir = Rect::new(rr.x + 9.0, y + (step - 18.0) / 2.0, 18.0, 18.0);
             let ink = if matches!(row.pick, Pick::Manage(_)) {
                 th.dim
             } else {
@@ -838,17 +859,21 @@ impl App {
             let w = rr.w - 50.0;
             if row.sub.is_empty() {
                 let t = p.ellipsize(&row.title, f, w);
-                p.text(rr.x + 38.0, y + 28.0, &t, f, th.dim);
+                p.text(rr.x + 38.0, y + step / 2.0 + 5.0, &t, f, th.dim);
             } else {
                 let t = p.ellipsize(&row.title, f, w);
                 p.text(rr.x + 38.0, y + 20.0, &t, f, th.text);
                 let t = p.ellipsize(&row.sub, small, w);
                 p.text(rr.x + 38.0, y + 36.0, &t, small, th.dim);
+                if !row.who.is_empty() {
+                    let t = p.ellipsize(&row.who, small, w);
+                    p.text(rr.x + 38.0, y + 51.0, &t, small, th.dim);
+                }
             }
         }
         if m.rows.len() > m.visible() {
             // Trilho fino: há mais do que cabe.
-            let h = m.visible() as f32 * ROW;
+            let h = m.visible() as f32 * step;
             let k = h / m.rows.len() as f32;
             let y = r.y + 6.0 + m.top() + m.first as f32 * k;
             p.rrect(
@@ -871,7 +896,14 @@ impl App {
         let badge = Rect::new(r.x + 14.0, r.y + 14.0, 34.0, 34.0);
         p.rrect(badge, 10.0, th.accent.fade(0.2));
         let ir = Rect::new(badge.x + 8.0, badge.y + 8.0, 18.0, 18.0);
-        icons::draw(p, Icon::Key, ir, th.accent, &icons::IconState::IDLE, Instant::now());
+        icons::draw(
+            p,
+            Icon::Key,
+            ir,
+            th.accent,
+            &icons::IconState::IDLE,
+            Instant::now(),
+        );
         let update = matches!(o.what, Offer::Update(_));
         let title = if update {
             "Atualizar a senha salva?"
@@ -954,7 +986,8 @@ mod tests {
 
     fn vault() -> Vault {
         let mut v = Vault::open(None, false);
-        v.save("https://loja.exemplo", "ana", "segredo-1", 1).unwrap();
+        v.save("https://loja.exemplo", "ana", "segredo-1", 1)
+            .unwrap();
         v.save("https://loja.exemplo:8443", "bia", "segredo-2", 1)
             .unwrap();
         v.put_address(Address {
@@ -998,6 +1031,18 @@ mod tests {
         for r in rows_for(&f, &ON, &vault(), &mut g) {
             assert!(!r.title.contains("segredo") && !r.sub.contains("segredo"));
         }
+    }
+
+    #[test]
+    fn the_email_of_an_address_form_is_not_a_login() {
+        let at = |g: &[FieldKind]| {
+            let t = titles(&field("https://loja.exemplo", FieldKind::Email, g), &ON);
+            t.last().cloned().unwrap_or_default()
+        };
+        use FieldKind as K;
+        assert_eq!(at(&[K::Email]), "Gerenciar senhas");
+        assert_eq!(at(&[K::Email, K::CurrentPassword]), "Gerenciar senhas");
+        assert_eq!(at(&[K::Name, K::Email, K::Tel]), "Gerenciar endereços");
     }
 
     #[test]

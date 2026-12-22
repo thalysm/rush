@@ -341,6 +341,21 @@ mod tests {
 
     /// Um renderer comprometido não passa de um aviso bem formado.
     #[test]
+    fn a_form_post_round_trips() {
+        use crate::{PostBody, ToBrowser};
+        let m = ToBrowser::NavigatePost {
+            url: "https://a.test/entrar".into(),
+            post: PostBody {
+                content_type: "text/plain".into(),
+                body: vec![0, 1, 255],
+            },
+        };
+        let b = m.encode();
+        assert_eq!(ToBrowser::decode(&b[4..]).unwrap(), m);
+        assert!(ToBrowser::decode(&b[4..b.len() - 1]).is_err());
+    }
+
+    #[test]
     fn hostile_events_are_refused() {
         let send = |what| {
             let m = ToBrowser::Fill(FillEvent { nav: 1, what });

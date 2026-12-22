@@ -92,7 +92,7 @@ function rushImport(root, say) {
       });
       show([
         h('div', 'imp-title', p.name + ' · ' + p.label), b.el, v.el,
-        h('div', 'imp-note', 'O que você já tem não entra de novo. Dá para desfazer depois.'),
+        h('div', 'imp-note', 'O que se repete ou você já tem não entra de novo. Dá para desfazer depois.'),
         h('div', 'imp-foot', null, [button('Cancelar', '', function () { R.call('import.cancel'); start(); }), go])
       ]);
       go.focus();
