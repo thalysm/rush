@@ -1753,7 +1753,10 @@ fn page_scrolls_past_a_fixed_height_root() {
     assert_eq!(h("html{height:100%} body{min-height:100%}"), 3000.0);
     assert_eq!(h("html,body{height:100%}"), 3000.0);
     assert_eq!(h("html,body,#a{height:100%}"), 3000.0);
-    assert_eq!(h("html,body{height:100%} html{overflow-y:auto} body{overflow:hidden}"), 3000.0);
+    assert_eq!(
+        h("html,body{height:100%} html{overflow-y:auto} body{overflow:hidden}"),
+        3000.0
+    );
     // Quem corta ou tranca a rolagem continua do tamanho da janela.
     let view = h("html,body,#a{height:100%} #a{overflow:hidden}");
     assert!(view < 3000.0);
@@ -1772,9 +1775,17 @@ fn size_containers_ignore_their_content() {
 #[test]
 fn svg_attributes_accept_css_units() {
     let css = "body{margin:0;font-size:20px} svg{display:block;background:red}";
-    let t = lay("<svg width='1em' height='2em' viewBox='0 0 9 9'></svg>", css, 300.0);
+    let t = lay(
+        "<svg width='1em' height='2em' viewBox='0 0 9 9'></svg>",
+        css,
+        300.0,
+    );
     assert_eq!(first_rect(&t), Rect::new(0.0, 0.0, 20.0, 40.0));
-    let t = lay("<svg width='50%' height='20' viewBox='0 0 9 9'></svg>", css, 300.0);
+    let t = lay(
+        "<svg width='50%' height='20' viewBox='0 0 9 9'></svg>",
+        css,
+        300.0,
+    );
     assert_eq!(first_rect(&t), Rect::new(0.0, 0.0, 150.0, 20.0));
 }
 
@@ -1787,4 +1798,16 @@ fn first_rect(t: &LayoutTree) -> Rect {
             _ => None,
         })
         .expect("um retângulo")
+}
+
+#[test]
+fn absolute_auto_margins_center_intrinsic_sizes() {
+    let css = "body{margin:0} div{position:relative;height:100px} \
+               p{position:absolute;left:0;right:0;margin:0 auto;width:max-content;background:red} \
+               i{display:block;width:40px;height:20px}";
+    let t = lay("<div><p><i></i></p></div>", css, 300.0);
+    assert_eq!(first_rect(&t), Rect::new(130.0, 0.0, 40.0, 20.0));
+    let css = format!("{css} p{{margin:0 10px 0 auto}}");
+    let t = lay("<div><p><i></i></p></div>", &css, 300.0);
+    assert_eq!(first_rect(&t).x, 250.0);
 }

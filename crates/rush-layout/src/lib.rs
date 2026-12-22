@@ -3281,10 +3281,15 @@ impl<'a> Lay<'a> {
             bw = bw.max(to_b(mn));
         }
         let bx = match (l, r) {
+            // Largura definida (também `max-content` e as imagens): a sobra
+            // vai para as margens automáticas.
             (Some(l), Some(r))
-                if s.margin[LEFT].is_auto() && s.margin[RIGHT].is_auto() && w_css.is_some() =>
+                if s.margin[LEFT].is_auto()
+                    && (w_css.is_some() || s.width == Len::Fit || replaced) =>
             {
-                cb.x + l + ((cb.w - l - r - bw) / 2.0).max(0.0)
+                let free = cb.w - l - r - bw - mr;
+                let part = if s.margin[RIGHT].is_auto() { 0.5 } else { 1.0 };
+                cb.x + l + (free * part).max(0.0)
             }
             (Some(l), _) => cb.x + l + ml,
             (None, Some(r)) => cb.x + cb.w - r - mr - bw,
@@ -3314,9 +3319,12 @@ impl<'a> Lay<'a> {
         );
         let y = match (t, b) {
             (Some(t), Some(b))
-                if s.margin[TOP].is_auto() && s.margin[BOTTOM].is_auto() && h_css.is_some() =>
+                if s.margin[TOP].is_auto()
+                    && (h_css.is_some() || s.height == Len::Fit || replaced) =>
             {
-                cb.y + t + ((cb.h - t - b - bh) / 2.0).max(0.0)
+                let free = cb.h - t - b - bh - mb;
+                let part = if s.margin[BOTTOM].is_auto() { 0.5 } else { 1.0 };
+                cb.y + t + (free * part).max(0.0)
             }
             (None, Some(b)) => cb.y + cb.h - b - mb - bh,
             (None, None) => y0 - p.align[1] * (mt + bh + mb),
