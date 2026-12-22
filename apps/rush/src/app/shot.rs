@@ -193,9 +193,13 @@ impl App {
             }
         }
         h.send(&ToRenderer::Shot(ShotCmd::Freeze));
+        let host = h.id;
+        if let Some(c) = self.tabs.active_mut().content.as_mut() {
+            c.frames.paint_all(true);
+        }
         self.top.open = false;
         self.shot = Some(Box::new(Shot {
-            host: h.id,
+            host,
             hover: None,
             sel: None,
             drag: None,
@@ -228,6 +232,7 @@ impl App {
             .and_then(|t| self.tabs.get_mut(t))
             .and_then(|t| t.content.as_mut())
         {
+            c.frames.paint_all(false);
             for v in &mut c.videos {
                 if let Some(f) = s.held.get(&v.id) {
                     v.frame = Some(f.clone());
@@ -896,7 +901,7 @@ impl App {
                     self.shot_pick(x, y);
                 }
             }
-            ev => {
+            mut ev => {
                 let Some(j) = s.job.as_mut() else { return };
                 match &ev {
                     ShotEvent::Begin { id, height, .. } if *id == j.id => j.got.1 = *height,
@@ -905,6 +910,15 @@ impl App {
                     } if *id == j.id => j.got.0 += pixels.len() as u32 / width.max(&1),
                     ShotEvent::Done { id, .. } if *id == j.id => {}
                     _ => return,
+                }
+                if let ShotEvent::Band {
+                    width, y, pixels, ..
+                } = &mut ev
+                {
+                    let t = self.tabs.get_mut(tab);
+                    if let Some(c) = t.and_then(|t| t.content.as_mut()) {
+                        c.frames.compose_band(pixels, *width, *y);
+                    }
                 }
                 let _ = j.to.send(ev);
                 self.redraw();

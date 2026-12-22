@@ -210,7 +210,6 @@
       replaceable('parent', function () { var t = frameInfo(FR[0]); return windowOf(t && t.parent || 1); });
       Object.defineProperty(G, 'top', { get: function () { return windowOf(1); }, enumerable: true, configurable: true });
       G.name = FR[2];
-      location.ancestorOrigins = listLike(FR[3]);
     }
     if (FR[1]) {
       // Origem opaca: sem armazenamento nem cookies (HTML § 12.2.2).
@@ -222,10 +221,3 @@
     }
     readTree();
   })();
-  // `DOMStringList` das origens de fora.
-  function listLike(a) {
-    var o = a.slice();
-    def(o, 'item', function (i) { return i in o ? o[i] : null; });
-    def(o, 'contains', function (s) { return o.indexOf(String(s)) >= 0; });
-    return o;
-  }

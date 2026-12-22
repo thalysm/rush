@@ -4260,6 +4260,7 @@ mod tests {
                 Vec::new(),
                 Arc::new(|| {}),
                 None,
+                None,
             );
             let _ = pj.pump(&mut page, (800.0, 600.0), 0.0, false, false, &r.fonts);
             Some(pj)

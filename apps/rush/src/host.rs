@@ -605,6 +605,11 @@ impl Host {
 
     pub fn show(&mut self, view: Viewport, size: (u32, u32)) {
         self.resize(view, size);
+        self.appear();
+    }
+
+    /// À vista, com ou sem superfície.
+    pub fn appear(&self) {
         platform::set_visible(self.id, true);
         self.send(&ToRenderer::Visibility(true));
     }
@@ -1545,6 +1550,23 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
         attachment: None,
         headers: Vec::new(),
     })
+}
+
+/// Um formulário enviado por `POST` pela aba. `from`: endereço e origem de
+/// quem enviou.
+pub fn fetch_form(
+    loader: &AppLoader,
+    url: &str,
+    post: rush_ipc::frames::PostBody,
+    from: (String, Option<String>),
+) -> Result<NavFetch, String> {
+    let mut req = Request::get(url);
+    req.method = "POST".into();
+    req.headers.push(("content-type".into(), post.content_type));
+    req.body = Some(post.body);
+    req.origin = Some(from.1.unwrap_or_else(|| "null".into()));
+    req.referrer = from.0.starts_with("http").then_some(from.0);
+    fetch_navigation(loader, &req, false, true)
 }
 
 /// O pedido de uma navegação `http(s)`: o endereço de uma aba, um formulário

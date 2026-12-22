@@ -35,7 +35,7 @@
   });
   var DOMStringList = itemsIface('DOMStringList');
   def(DOMStringList.prototype, 'contains', function (s) { return itemsOf(this).indexOf(String(s)) >= 0; });
-  location.ancestorOrigins = listOf(DOMStringList, []);
+  location.ancestorOrigins = listOf(DOMStringList, FR ? FR[3] : []);
 
   // ------------------------------------------- arquivos e transferência
   var FileList = itemsIface('FileList');

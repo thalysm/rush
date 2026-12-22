@@ -28,7 +28,7 @@ use rush_ipc::frames::{
     Allowed, FocusMove, FrameContext, FrameIn, FrameInfo, FrameMessage, FrameOut, FrameRef,
     FrameSlot, FrameSource, PostBody, ROOT_FRAME,
 };
-use rush_ipc::{Disposition, InputEvent, PermissionKind, ToBrowser, ToRenderer, Viewport};
+use rush_ipc::{Disposition, IRect, InputEvent, PermissionKind, ToBrowser, ToRenderer, Viewport};
 
 use crate::host::{self, site_of, FrameLock, Host, HostEvent, NavFetch, Sink};
 use crate::internal::AppLoader;
@@ -127,6 +127,8 @@ struct Node {
     /// O documento mostrado é o aviso de erro do navegador.
     failed: bool,
     host: Option<Host>,
+    /// O processo sabe que está à vista.
+    shown: bool,
     js: bool,
     doc: Doc,
     px: Vec<u32>,
@@ -157,6 +159,10 @@ pub struct Frames {
     root_capture: Vec<FrameSlot>,
     root_pending: VecDeque<(u64, InputEvent)>,
     root_scale: f32,
+    /// A aba está na frente.
+    visible: bool,
+    /// Captura de tela aberta: até o que está fora da tela desenha.
+    all: bool,
     /// Quadro com o foco do teclado, com o ponteiro e com o botão preso.
     focus: u32,
     hover: u32,
@@ -175,6 +181,8 @@ impl Default for Frames {
             root_capture: Vec::new(),
             root_pending: VecDeque::new(),
             root_scale: 1.0,
+            visible: true,
+            all: false,
             focus: ROOT_FRAME,
             hover: ROOT_FRAME,
             capture: None,
@@ -308,13 +316,14 @@ fn clip_rect(slot: &FrameSlot) -> Rect {
 }
 
 /// `base + t · (quadro sobre base)`; ver o comentário do módulo.
-/// `alpha`: guarda em `dst` a cobertura do resultado (quadro sem fundo).
-fn mix(page: u32, c: u32, opaque: bool, alpha: bool) -> u32 {
+/// `hole`: a página pintou o lugar de preto (quadro opaco), e não com o que há
+/// atrás. `alpha`: guarda em `dst` a cobertura do resultado (quadro sem fundo).
+fn mix(page: u32, c: u32, hole: bool, opaque: bool, alpha: bool) -> u32 {
     let chan = |v: u32, s: u32| (v >> s) & 0xff;
     let div = |v: u32| (v + 127) / 255;
     // Num quadro sem fundo próprio, o byte alto da página é a cobertura
     // dela; a transparência do que está por cima conta como total.
-    let (t, page_a) = if opaque || !alpha {
+    let (t, page_a) = if hole || !alpha {
         (page >> 24, 255)
     } else {
         (255, page >> 24)
@@ -325,7 +334,7 @@ fn mix(page: u32, c: u32, opaque: bool, alpha: bool) -> u32 {
     let ca = if opaque { 255 } else { c >> 24 };
     let mut out = 0;
     for s in [16, 8, 0] {
-        let v = if opaque {
+        let v = if hole {
             chan(page, s) + div(t * chan(c, s))
         } else {
             let keep = 255 - div(t * ca);
@@ -335,7 +344,7 @@ fn mix(page: u32, c: u32, opaque: bool, alpha: bool) -> u32 {
     }
     let a = if !alpha {
         0
-    } else if opaque {
+    } else if hole {
         255
     } else {
         ca + div(page_a * (255 - ca))
@@ -421,7 +430,7 @@ fn blend(
             };
             if let Some(v) = v {
                 let p = page[y as usize * page_w + x as usize];
-                dst[dy as usize * dst_w + dx as usize] = mix(p, v, c.opaque, alpha);
+                dst[dy as usize * dst_w + dx as usize] = mix(p, v, slot.opaque, c.opaque, alpha);
             }
         }
     }
@@ -454,9 +463,14 @@ impl Frames {
     /// quadros acabam. Chamado antes de entregar o documento.
     pub fn reset(&mut self, url: &str, headers: &[(String, String)]) {
         let num = self.root.num + 1;
-        let keep = (self.next_id, self.next_nav, self.seq, self.root_scale);
-        *self = Frames::default();
-        (self.next_id, self.next_nav, self.seq, self.root_scale) = keep;
+        *self = Frames {
+            next_id: self.next_id,
+            next_nav: self.next_nav,
+            seq: self.seq,
+            root_scale: self.root_scale,
+            visible: self.visible,
+            ..Frames::default()
+        };
         self.root = Doc {
             num,
             url: url.to_string(),
@@ -508,11 +522,55 @@ impl Frames {
         self.nodes.get(&self.focus)?.host.as_ref()
     }
 
-    pub fn memory(&self) -> u64 {
+    /// Memória residente e privada dos processos dos quadros.
+    pub fn memory(&self) -> (u64, u64) {
         self.hosts()
             .filter_map(Host::memory)
-            .map(|m| m.private)
-            .sum()
+            .fold((0, 0), |a, m| (a.0 + m.working_set, a.1 + m.private))
+    }
+
+    /// Algum quadro tocando som.
+    pub fn audible(&self) -> bool {
+        self.hosts().any(|h| h.audio().audible())
+    }
+
+    /// A aba foi para a frente (`true`) ou para trás: os processos soltam
+    /// layout e pixels, como o da página.
+    pub fn set_visible(&mut self, on: bool) {
+        if self.visible == on {
+            return;
+        }
+        self.visible = on;
+        if on {
+            self.place_all();
+            return;
+        }
+        for n in self.nodes.values_mut() {
+            if let Some(h) = n.host.as_mut() {
+                h.hide();
+            }
+            n.shown = false;
+            n.painted = false;
+            n.size = (0, 0);
+            n.px = Vec::new();
+            n.flat = Vec::new();
+        }
+    }
+
+    /// Com a captura de tela aberta, os quadros fora da tela também
+    /// desenham (a página inteira pode ser pedida).
+    pub fn paint_all(&mut self, on: bool) {
+        if self.all != on {
+            self.all = on;
+            self.place_all();
+        }
+    }
+
+    fn place_all(&mut self) {
+        let ids: Vec<u32> = self.nodes.keys().copied().collect();
+        for id in ids {
+            self.place(id);
+        }
     }
 
     // ------------------------------------------------------------- árvore
@@ -705,6 +763,7 @@ impl Frames {
                         loading: false,
                         failed: false,
                         host: None,
+                        shown: false,
                         js: true,
                         doc: Doc::default(),
                         px: Vec::new(),
@@ -800,6 +859,7 @@ impl Frames {
         if n.host.is_none() {
             n.js = js;
             n.host = new_host(env, root, js);
+            n.shown = false;
         }
         let mut req = Request::get(&url);
         req.destination = Destination::Iframe;
@@ -992,9 +1052,10 @@ impl Frames {
             if let Some(h) = n.host.take() {
                 out.push(Effect::HostGone(h.id));
             }
+            // Os pixels do anterior ficam até o novo pintar.
             n.js = js;
             n.host = new_host(env, root, js);
-            n.size = (0, 0);
+            n.shown = false;
         }
         n.allowed = allowed;
         n.failed = failed;
@@ -1010,9 +1071,9 @@ impl Frames {
         n.pending.clear();
         n.scroll = (0.0, 0.0);
         n.nav = nav;
+        let (parent, node, gen, opaque) = (n.parent, n.elem, n.gen, n.opaque);
         let Some(h) = n.host.as_mut() else {
             n.loading = false;
-            let (parent, node, gen) = (n.parent, n.elem, n.gen);
             self.send(root, parent, FrameIn::Loaded { node, gen });
             return;
         };
@@ -1028,6 +1089,7 @@ impl Frames {
             ancestors,
         })));
         h.commit(nav, url, res);
+        self.send(root, parent, FrameIn::Opaque { node, opaque });
         self.place(id);
         self.send_tree(root);
     }
@@ -1036,10 +1098,15 @@ impl Frames {
     /// está fora da tela).
     fn place(&mut self, id: u32) {
         let slot = self.slot(id).cloned();
+        let (visible, all) = (self.visible, self.all);
         let Some(n) = self.nodes.get_mut(&id) else {
             return;
         };
         let Some(h) = n.host.as_mut() else { return };
+        if visible && !n.shown {
+            n.shown = true;
+            h.appear();
+        }
         let Some(slot) = slot else {
             // Sem caixa (`display: none`): roda, mas não desenha.
             h.park(Viewport {
@@ -1057,7 +1124,7 @@ impl Frames {
             height: slot.height,
             scale,
         };
-        if slot.clip.w == 0 || slot.clip.h == 0 {
+        if !visible || (!all && (slot.clip.w == 0 || slot.clip.h == 0)) {
             h.park(view);
             return;
         }
@@ -1101,7 +1168,7 @@ impl Frames {
                 opaque,
                 capture,
                 slots,
-            } => self.on_layout(from, opaque, capture, slots, &mut out),
+            } => self.on_layout(root, from, opaque, capture, slots, &mut out),
             FrameOut::Post {
                 to,
                 target_origin,
@@ -1180,6 +1247,7 @@ impl Frames {
 
     fn on_layout(
         &mut self,
+        root: &Host,
         from: u32,
         opaque: bool,
         capture: bool,
@@ -1203,8 +1271,12 @@ impl Frames {
             self.root_slots = slots;
         } else if let Some(n) = self.nodes.get_mut(&from) {
             n.slots = slots;
-            n.opaque = opaque;
             n.dirty = true;
+            if std::mem::replace(&mut n.opaque, opaque) != opaque {
+                // A página de fora pinta o lugar conforme o fundo daqui.
+                let (parent, node) = (n.parent, n.elem);
+                self.send(root, parent, FrameIn::Opaque { node, opaque });
+            }
         }
         for c in kids {
             self.place(c);
@@ -1698,6 +1770,7 @@ impl Frames {
             self.input(old, InputEvent::MouseLeave);
         }
         out.push(Effect::Tab(ToBrowser::HoverLink(None)));
+        out.push(Effect::Tab(ToBrowser::Cursor(rush_ipc::Cursor::Default)));
     }
 
     fn input(&mut self, id: u32, event: InputEvent) {
@@ -1942,7 +2015,50 @@ impl Frames {
         }
     }
 
-    // ------------------------------------------------- captura (`--shot`)
+    // ---------------------------------------------- captura (`--shot`, tela)
+
+    /// Compõe os quadros numa faixa da captura de tela: `y`, a linha da
+    /// imagem em que ela começa.
+    pub fn compose_band(&mut self, band: &mut [u32], width: u32, y: u32) {
+        if self.root_capture.is_empty() {
+            return;
+        }
+        self.prepare();
+        let w = width as usize;
+        let rows = band.len() / w.max(1);
+        let page = band.to_vec();
+        let area = Rect::new(0.0, y as f32, width as f32, rows as f32);
+        for s in &self.root_capture {
+            let Some(id) = self.child(ROOT_FRAME, s.node) else {
+                continue;
+            };
+            let clip = clip_rect(s).intersect(&area);
+            let (Some(c), true) = (self.content(id), clip.w > 0.0 && clip.h > 0.0) else {
+                continue;
+            };
+            let mut s = s.clone();
+            s.matrix[5] -= y as f32;
+            s.clip = IRect {
+                x: clip.x as u32,
+                y: clip.y as u32 - y,
+                w: clip.w as u32,
+                h: clip.h as u32,
+            };
+            let all = Rect::new(0.0, 0.0, width as f32, rows as f32);
+            blend(
+                band,
+                w,
+                (0, 0),
+                &page,
+                w,
+                all,
+                &s,
+                self.scale(id),
+                &c,
+                false,
+            );
+        }
+    }
 
     /// Os quadros que aparecem na captura do documento `of`: quadro,
     /// processo e altura (px) a capturar.

@@ -591,7 +591,11 @@ impl App {
         let Some(t) = self.tabs.get(id) else { return };
         let origin = permissions::origin_of(t.url());
         let block = permissions::lock().setting(&origin, Kind::Autoplay) == Setting::Block;
-        if let Some(h) = t.content.as_ref().and_then(|c| c.host.as_ref()) {
+        for h in t
+            .content
+            .iter()
+            .flat_map(|c| c.host.iter().chain(c.frames.hosts()))
+        {
             h.audio().set_muted(t.muted);
             h.audio().set_autoplay_blocked(block);
         }

@@ -674,7 +674,7 @@ impl Browser {
                         continue;
                     };
                     let Some(h) = c.host.as_ref() else { continue };
-                    let mem = h.memory().map_or(0, |m| m.working_set);
+                    let mem = h.memory().map_or(0, |m| m.working_set) + c.frames.memory().0;
                     total += mem;
                     if ti != active {
                         bg.push((at.len(), c.last_active, mem));
@@ -690,6 +690,7 @@ impl Browser {
                 t.loading = false;
                 if let Some(c) = t.content.as_mut() {
                     c.host = None;
+                    c.frames.reset("", &[]);
                     c.shown = false;
                     c.discarded = true;
                 }
@@ -1252,6 +1253,7 @@ impl App {
                 h.hide();
             }
             c.shown = false;
+            c.frames.set_visible(false);
             c.videos.clear();
             if let Some(p) = c.devtools.as_deref_mut() {
                 p.conceal();

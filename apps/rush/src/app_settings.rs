@@ -135,7 +135,10 @@ impl App {
         let prefs = self.cfg.renderer_prefs();
         if prefs != renderer_prefs_of(&old) {
             for t in self.tabs.iter() {
-                if let Some(h) = t.content.as_ref().and_then(|c| c.host.as_ref()) {
+                let Some(c) = t.content.as_ref() else {
+                    continue;
+                };
+                for h in c.host.iter().chain(c.frames.hosts()) {
                     h.send(&ToRenderer::Prefs(prefs.clone()));
                 }
             }
