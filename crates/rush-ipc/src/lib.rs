@@ -14,6 +14,7 @@
 
 pub mod eme;
 pub mod fill;
+pub mod frames;
 pub mod msg;
 pub mod platform;
 pub mod shot;

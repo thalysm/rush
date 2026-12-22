@@ -88,6 +88,10 @@ impl Renderer {
         if self.fill.nav != self.nav {
             return;
         }
+        // Um `<iframe>` não participa (o navegador também recusa).
+        if self.frames.inner() {
+            return;
+        }
         let Some(p) = self.page.as_mut() else { return };
         let Some(js) = p.js.as_mut() else { return };
         // As páginas do próprio navegador não usam o cofre.

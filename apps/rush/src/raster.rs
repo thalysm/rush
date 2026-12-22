@@ -33,6 +33,9 @@ pub struct PageRaster {
     scroll: Option<i32>,
     /// Identidade do conteúdo pintado (aba, geração do layout, escala).
     key: u64,
+    /// Documento de um quadro sem fundo próprio: o buffer é pré-multiplicado
+    /// e o que ele não pinta fica transparente.
+    clear: bool,
 }
 
 impl Default for PageRaster {
@@ -49,6 +52,7 @@ impl PageRaster {
             h: 0,
             scroll: None,
             key: 0,
+            clear: false,
         }
     }
 
@@ -58,6 +62,16 @@ impl PageRaster {
 
     pub fn size(&self) -> (u32, u32) {
         (self.w, self.h)
+    }
+
+    /// Liga (ou desliga) o fundo transparente. `true` se mudou.
+    pub fn set_clear(&mut self, clear: bool) -> bool {
+        let changed = clear != self.clear;
+        if changed {
+            self.clear = clear;
+            self.scroll = None;
+        }
+        changed
     }
 
     /// Esquece o conteúdo (a próxima atualização pinta tudo).
@@ -179,14 +193,21 @@ impl PageRaster {
         glyphs: &dyn GlyphSource,
     ) -> u64 {
         let t0 = std::time::Instant::now();
-        let mut c = Canvas::new(&mut self.px, self.w, self.h);
-        c.set_clip(r);
-        // O fundo do cartão é opaco: um fundo translúcido da página fica
-        // sobre branco, como na janela.
-        if tree.background.a < 255 {
-            c.fill_rect(r, Color::WHITE);
+        if self.clear {
+            erase(&mut self.px, self.w, r);
         }
-        c.fill_rect(r, tree.background);
+        let mut c = canvas(&mut self.px, self.w, self.h, self.clear);
+        c.set_clip(r);
+        if self.clear {
+            c.fill_rect(r, tree.canvas);
+        } else {
+            // O fundo do cartão é opaco: um fundo translúcido da página fica
+            // sobre branco, como na janela.
+            if tree.background.a < 255 {
+                c.fill_rect(r, Color::WHITE);
+            }
+            c.fill_rect(r, tree.background);
+        }
         if r.w * r.h > 256.0 * 256.0 {
             c.draw_list_parallel(&tree.items, 0.0, -(scroll as f32), scale, glyphs);
         } else {
@@ -244,6 +265,28 @@ pub fn paint_page(
     }
     c.fill_rect(whole, tree.background);
     c.draw_list_parallel(&tree.items, 0.0, -(top as f32), scale, glyphs);
+}
+
+/// Tela sobre `px`, pré-multiplicada (`clear`) ou opaca.
+pub fn canvas(px: &mut [u32], w: u32, h: u32, clear: bool) -> Canvas<'_> {
+    if clear {
+        Canvas::new_transparent(px, w, h)
+    } else {
+        Canvas::new(px, w, h)
+    }
+}
+
+/// Zera `r` (px inteiros) de um buffer de `w` px por linha.
+fn erase(px: &mut [u32], w: u32, r: Rect) {
+    let w = w as usize;
+    let (x0, x1) = ((r.x.max(0.0) as usize).min(w), (r.right() as usize).min(w));
+    for row in px
+        .chunks_exact_mut(w.max(1))
+        .take(r.bottom().max(0.0) as usize)
+        .skip(r.y.max(0.0) as usize)
+    {
+        row[x0..x1.max(x0)].fill(0);
+    }
 }
 
 /// Arredonda para fora até px inteiros.

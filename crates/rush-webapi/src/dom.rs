@@ -457,13 +457,7 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
                 s.record_mutation(DomMutation::StyleSheets);
             }),
             "img" => with(|s| queue_img_load(s, id)),
-            "iframe" => with(|s| {
-                s.tasks.push_back(Task::Event {
-                    target: Target::Node(id),
-                    kind: "load",
-                    bubbles: false,
-                })
-            }),
+            "iframe" => with(|s| crate::frames::update(s, id, true)),
             _ => {}
         }
     }
@@ -475,6 +469,7 @@ fn on_disconnected(s: &mut State, node: NodeId) {
             s.focused = None;
         }
     }
+    crate::frames::left(s);
     leave_sheets(s, node);
 }
 
@@ -681,6 +676,7 @@ fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: 
         ("img", "src" | "srcset") => with(|s| queue_img_load(s, id)),
         ("audio" | "video", "src") => with(|s| media_load(s, id)),
         ("script", "src") => crate::scripts::on_connected(rt, id),
+        ("iframe", _) => with(|s| crate::frames::attr(s, id, name)),
         ("details", "open") => {
             let open = with(|s| s.doc.element(id).is_some_and(|e| e.attr("open").is_some()));
             let el = wrap(rt, id);
@@ -1978,7 +1974,7 @@ pub(crate) fn set_editable_text(rt: &mut Runtime, id: NodeId, text: &str) {
 
 pub(crate) fn sync_caret(s: &State) {
     let caret = s.focused.and_then(|f| {
-        if !s.doc.is_connected(f) {
+        if s.frames.inactive || !s.doc.is_connected(f) {
             return None;
         }
         let e = s.doc.element(f)?;
@@ -2030,6 +2026,7 @@ pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: 
     if !changed_node {
         return;
     }
+    with(|s| crate::frames::focus_moved(s, prev, target));
     if let Some(p) = prev_dirty {
         if with(|s| s.doc.is_connected(p)) {
             fire(rt, Target::Node(p), "change", true);
@@ -2606,7 +2603,17 @@ fn doc_write(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 
 /// `document.cookie`: o pote de cookies do carregador (só os não `HttpOnly`);
 /// sem pote (carregador de teste), uma lista local da página.
+/// Documento de origem opaca não tem cookies (HTML § 3.1.4).
+fn cookies_allowed(rt: &mut Runtime) -> Result<(), Value> {
+    if with(|s| s.frames.opaque_origin()) {
+        let m = "Failed to access the 'cookie' property on 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.";
+        return Err(dom_err(rt, "SecurityError", m));
+    }
+    Ok(())
+}
+
 fn get_cookie(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    cookies_allowed(rt)?;
     let c = with(|s| {
         if let Some(c) = s.loader.document_cookie(&s.url.href()) {
             return c;
@@ -2627,6 +2634,7 @@ fn get_cookie(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
 }
 
 fn set_cookie(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    cookies_allowed(rt)?;
     let c = str_arg(rt, args, 0)?;
     if with(|s| s.loader.set_document_cookie(&s.url.href(), &c)) {
         return Ok(Value::Undefined);
@@ -3348,8 +3356,8 @@ pub(crate) fn input_files(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(rt.new_array(&items))
 }
 
-/// `formSubmitting(form)`: o preenchimento olha os campos antes do evento
-/// `submit`, que a página pode cancelar para mandar por `fetch`.
+/// `formSubmitting(form)`: logo antes do evento `submit`, que a página pode
+/// cancelar para mandar o login por `fetch`.
 pub(crate) fn form_submitting(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = this_node(rt, arg(args, 0))?;
     crate::autofill::submitting(id);
@@ -3360,7 +3368,7 @@ pub(crate) fn form_submitting(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 pub(crate) fn form_submit_native(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let id = this_node(rt, arg(args, 0))?;
     let sub = node_of(rt, arg(args, 1));
-    submit_form(id, sub);
+    submit_form(rt, id, sub);
     Ok(Value::Undefined)
 }
 
@@ -3581,7 +3589,7 @@ fn form_encode_component(s: &str) -> String {
     out
 }
 
-fn submit_form(form_id: NodeId, submitter: Option<NodeId>) {
+fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
     let nav = with(|s| {
         let form_el = s.doc.element(form_id)?;
         let raw_action = submitter
@@ -3758,15 +3766,46 @@ fn submit_form(form_id: NodeId, submitter: Option<NodeId>) {
             })
         }
     });
-    if let Some(req) = nav {
-        with(|s| s.nav_requests.push(req));
+    let Some(req) = nav else { return };
+    // `target` (do botão, do formulário ou do `<base>`): um quadro da aba ou
+    // uma aba nova.
+    let new_tab = with(|s| {
+        if !s.frames.allowed().has(rush_ipc::frames::Allowed::FORMS) {
+            s.log("[js] o sandbox deste quadro não deixa enviar formulários");
+            return None;
+        }
+        let target = submitter
+            .and_then(|sub| s.doc.element(sub)?.attr("formtarget"))
+            .map_or_else(|| crate::frames::target_of(&s.doc, form_id), str::to_string);
+        match req {
+            crate::state::NavRequest::Load { url, .. } => {
+                (!crate::frames::navigate(s, &target, &url, None)).then_some(url)
+            }
+            crate::state::NavRequest::Post {
+                url,
+                content_type,
+                body,
+            } => {
+                let post = rush_ipc::frames::PostBody { content_type, body };
+                // Aba nova não leva corpo: o envio fica nesta.
+                if !crate::frames::navigate(s, &target, &url, Some(post.clone())) {
+                    crate::frames::navigate(s, "", &url, Some(post));
+                }
+                None
+            }
+            _ => None,
+        }
+    });
+    if let Some(url) = new_tab {
+        let url = js_str(rt, &url);
+        call_hook(rt, "openTab", &[url]);
     }
 }
 
 fn form_submit(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let id = this_node(rt, this)?;
     crate::autofill::submitting(id);
-    submit_form(id, None);
+    submit_form(rt, id, None);
     Ok(Value::Undefined)
 }
 

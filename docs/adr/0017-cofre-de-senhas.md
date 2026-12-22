@@ -48,7 +48,7 @@ lista de contas nunca entra na página.
 - **Só campos visíveis.** Escondido, minúsculo, transparente, fora da página ou
   cortado não recebe nada, e o menu diz o que será preenchido.
 - **Quadros:** um `iframe` não participa. O aviso vale só para o documento
-  principal.
+  principal, e o navegador descarta o que vier do processo de um quadro.
 - **Tetos** em todo texto e lista do protocolo; o que passa deles encerra o
   processo da página.
 - Um valor preenchido dispara `input` e `change`.

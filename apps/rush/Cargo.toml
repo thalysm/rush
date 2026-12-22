@@ -12,6 +12,13 @@ publish.workspace = true
 name = "rush"
 path = "src/main.rs"
 
+[features]
+# Só para conferir a janela: a confirmação do Windows, a área de
+# transferência e os diálogos do cofre viram variáveis de ambiente. Nunca na
+# versão distribuída.
+ui-teste = []
+perfil = ["rush-webapi/perfil"]
+
 [dependencies]
 rush-gfx.workspace = true
 rush-style.workspace = true
@@ -48,10 +55,3 @@ softbuffer.workspace = true
 [target.'cfg(windows)'.dependencies]
 # Vídeo protegido (PlayReady) pelo Media Foundation e DirectComposition.
 rush-mfplayer.workspace = true
-
-[features]
-# Só para conferir a janela: a confirmação do Windows, a área de
-# transferência e os diálogos do cofre viram variáveis de ambiente. Nunca na
-# versão distribuída.
-ui-teste = []
-perfil = ["rush-webapi/perfil"]

@@ -10,6 +10,7 @@ mod convert;
 mod crashes;
 mod default_browser;
 mod downloads;
+mod frames;
 #[cfg(test)]
 mod eme_e2e;
 mod headless;
@@ -117,6 +118,7 @@ fn main() {
     // Comandos sem janela pelo caminho isolado (processo de página).
     match cmd.as_str() {
         "--shot" if isolated => run_cli("--shot", isolated::shot(&args[2..])),
+        "--drive" => run_cli("--drive", isolated::drive(&args[2..])),
         "--bench-scroll" if isolated => {
             run_cli("--bench-scroll", isolated::bench_scroll(&args[2..]))
         }

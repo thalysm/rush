@@ -153,6 +153,11 @@ fn local_host(h: &str) -> bool {
         || name.starts_with("127.")
 }
 
+/// `url` é de um endereço local?
+pub fn is_local(url: &str) -> bool {
+    host_of(url).is_some_and(|h| local_host(&h))
+}
+
 /// Com o modo só HTTPS: `http://x` vira `https://x` (exceto endereços
 /// locais e sites liberados). `None` se não muda.
 pub fn upgrade(url: &str) -> Option<String> {

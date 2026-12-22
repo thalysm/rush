@@ -1082,6 +1082,18 @@ fn presentational_hints(el: &ElementData) -> Vec<Declaration> {
             css.push_str(&format!("text-align: {v};"));
         }
     }
+    if matches!(tag, "td" | "th" | "tr") {
+        if let Some(v) = el.attr("valign") {
+            css.push_str(&format!("vertical-align: {v};"));
+        }
+    }
+    if tag == "iframe"
+        && el
+            .attr("frameborder")
+            .is_some_and(|v| matches!(v.trim(), "0" | "no"))
+    {
+        css.push_str("border-width: 0;");
+    }
     if matches!(tag, "table")
         && el
             .attr("align")
@@ -1122,7 +1134,19 @@ fn presentational_hints(el: &ElementData) -> Vec<Declaration> {
 /// o conteúdo ficaria invisível para sempre: `style="opacity:0;
 /// transform:translateY(24px)"` é o estado inicial da animação, não o final.
 /// Removemos esse estado inicial do estilo inline.
-fn hide_entry_animation(inline: &mut Vec<Declaration>) {
+///
+/// Com JavaScript (`scripted`), quem também diz `visibility: hidden` está
+/// escondido de propósito (o balão do desafio do reCAPTCHA, menus) e fica
+/// como a página pediu. Só `opacity: 0` continua descartado: há animações
+/// de entrada que o motor ainda não leva até o fim.
+fn hide_entry_animation(inline: &mut Vec<Declaration>, scripted: bool) {
+    let hidden = |d: &Declaration| {
+        &*d.name == "visibility"
+            && matches!(d.value.first(), Some(Value::Ident(v)) if v.eq_ignore_ascii_case("hidden"))
+    };
+    if scripted && inline.iter().any(hidden) {
+        return;
+    }
     let invisible = inline.iter().any(|d| {
         &*d.name == "opacity"
             && match d.value.first() {
@@ -1312,7 +1336,7 @@ impl<'a> Cascade<'a> {
             matched.push((1, 0, 0, 0, d));
         }
         let mut inline = el.attr("style").map(parse_declarations).unwrap_or_default();
-        hide_entry_animation(&mut inline);
+        hide_entry_animation(&mut inline, doc.scripted);
         for d in &inline {
             matched.push((1, UNLAYERED, u32::MAX, u32::MAX, d));
         }
@@ -2212,6 +2236,25 @@ mod tests {
             st.get(by_id(&doc, "a")).unwrap().color,
             Color::rgb(255, 0, 0)
         );
+    }
+
+    #[test]
+    fn inline_visibility_hidden_is_kept_when_scripts_run() {
+        let mut doc = rush_html::parse(
+            "<body><div id=a style='opacity:0;visibility:hidden'>x</div></body>",
+        );
+        let ctx = StyleContext {
+            viewport_w: 800.0,
+            viewport_h: 600.0,
+            dark: false,
+        };
+        let a = doc.descendants(NodeId::ROOT).find(|n| doc.is_tag(*n, "div")).unwrap();
+        // Sem JS, é o começo de uma animação que nunca vem.
+        assert!(compute_styles(&doc, &[], &ctx).get(a).unwrap().visible);
+        doc.scripted = true;
+        let st = compute_styles(&doc, &[], &ctx);
+        let s = st.get(a).unwrap();
+        assert!(!s.visible && s.opacity == 0.0);
     }
 
     #[test]

@@ -446,6 +446,12 @@ impl App {
         self.answer_ask();
     }
 
+    /// A página disse que o último clique caiu num `<iframe>`.
+    pub(super) fn fill_click_was_elsewhere(&mut self) {
+        self.x.fill.asked = None;
+        self.close_fill_menu();
+    }
+
     /// Abre o menu se o campo em foco é o que a pessoa pediu.
     fn answer_ask(&mut self) {
         let Some((at, point)) = self.x.fill.asked else {
@@ -461,6 +467,15 @@ impl App {
         let Some(f) = self.x.fill.fields.get(&self.tabs.active().id) else {
             return;
         };
+        // O gesto foi num `<iframe>`, mesmo que por cima do campo.
+        let frame = self.tabs.active().content.as_ref().is_some_and(|c| match point {
+            Some(_) => c.frames.hovered(),
+            None => c.frames.focused(),
+        });
+        if frame {
+            self.x.fill.asked = None;
+            return;
+        }
         let [fx, fy, fw, fh] = f.info.rect;
         if point.is_some_and(|(x, y)| !Rect::new(fx, fy, fw, fh).contains(x, y)) {
             return;

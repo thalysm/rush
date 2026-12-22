@@ -368,6 +368,12 @@ struct Button {
     primary: bool,
 }
 
+/// Uma página da web quer abrir um arquivo do computador? As páginas do
+/// navegador (histórico, favoritos) podem.
+fn web_to_disk(src: &str, url: &str) -> bool {
+    src.starts_with("http") && crate::frames::reaches_disk(src, url)
+}
+
 impl App {
     // ================================================================ avisos
 
@@ -487,7 +493,7 @@ impl App {
         let internal_src = internal_api::is_internal(&src);
         let allowed =
             navigable(&url) || (internal_src && (internal_api::is_internal(&url) || url == HOME));
-        if !allowed {
+        if !allowed || web_to_disk(&src, &url) {
             return;
         }
         // Abas novas sem gesto recente da pessoa são pop-ups: o renderer já
@@ -564,6 +570,7 @@ impl App {
             return;
         };
         if !navigable(&url)
+            || web_to_disk(&src, &url)
             || self.popup_is_ad(id, &src, &url)
             || !self.popup_passes(id, &src, &url, gesture)
         {
@@ -644,7 +651,11 @@ impl App {
         let Some(t) = self.tabs.get(id) else { return };
         let origin = permissions::origin_of(t.url());
         let block = permissions::lock().setting(&origin, Kind::Autoplay) == Setting::Block;
-        if let Some(h) = t.content.as_ref().and_then(|c| c.host.as_ref()) {
+        for h in t
+            .content
+            .iter()
+            .flat_map(|c| c.host.iter().chain(c.frames.hosts()))
+        {
             h.audio().set_muted(t.muted);
             h.audio().set_autoplay_blocked(block);
         }

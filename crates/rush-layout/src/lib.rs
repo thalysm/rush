@@ -62,11 +62,30 @@ pub struct Picture {
 pub type Images = HashMap<Box<str>, Picture>;
 
 /// Subdocumento de um `<iframe>`, diagramado no tamanho da caixa do quadro.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FrameDoc {
     pub doc: Document,
     pub sheets: Vec<rush_css::Stylesheet>,
     pub images: Images,
+    /// Documento vivo em outro processo: aqui só sai o buraco
+    /// ([`DisplayItem::Frame`]), sem layout nenhum.
+    pub live: Option<LiveFrame>,
+}
+
+/// O que o layout precisa saber de um `<iframe>` vivo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveFrame {
+    /// O documento de dentro tem fundo opaco.
+    pub opaque: bool,
+}
+
+impl FrameDoc {
+    pub fn live(opaque: bool) -> FrameDoc {
+        FrameDoc {
+            live: Some(LiveFrame { opaque }),
+            ..Default::default()
+        }
+    }
 }
 
 /// Mapa de `<iframe>` prontos por `NodeId`.
@@ -133,6 +152,9 @@ pub struct LayoutTree {
     pub width: f32,
     pub height: f32,
     pub background: Color,
+    /// O fundo que o documento pediu, antes de cair no branco: translúcido
+    /// (ou transparente) num `<iframe>`, deixa ver a página de fora.
+    pub canvas: Color,
     /// Itens cuja cor o motor troca sem layout (`ComputedStyle::paint_tag`).
     pub tags: Vec<PaintTag>,
     pub sticky: Vec<StickyBox>,
@@ -428,6 +450,7 @@ pub fn layout_with_cache(
         hrefs: Vec::new(),
         href_up: Vec::new(),
         table_cols: Vec::new(),
+            cell_shift: 0.0,
         pend: Vec::new(),
         layers: Vec::new(),
         layer: 0,
@@ -455,6 +478,7 @@ pub fn layout_with_cache(
     };
     let t0 = std::time::Instant::now();
     let mut background = Color::WHITE;
+    let mut canvas = Color::TRANSPARENT;
     let mut height = 0.0;
     if let Some(html) = doc.document_element() {
         if let Some(s) = l.style(html) {
@@ -463,6 +487,9 @@ pub fn layout_with_cache(
                 background = s.background;
             } else if let Some(bg) = body_bg.filter(|c| !c.is_transparent()) {
                 background = bg;
+            }
+            if !s.background.is_transparent() || body_bg.is_some_and(|c| !c.is_transparent()) {
+                canvas = background;
             }
             if background.a < 255 {
                 background = Color::WHITE;
@@ -529,6 +556,7 @@ pub fn layout_with_cache(
         width: viewport_w,
         height: page_h,
         background,
+        canvas,
         tags,
         sticky,
         scrolls,
@@ -960,6 +988,8 @@ struct Lay<'a> {
     /// pedidas pelo motor aninhados).
     href_up: Vec<Option<u32>>,
     table_cols: Vec<Vec<f32>>,
+    /// Quanto descer o conteúdo da próxima célula (`vertical-align`).
+    cell_shift: f32,
     pend: Vec<Pending>,
     layers: Vec<LNode>,
     /// Camada atual (índice + 1; 0 = nenhuma).
@@ -2011,6 +2041,7 @@ impl<'a> Lay<'a> {
         let Some(s) = self.style(node) else {
             return 0.0;
         };
+        let cell_shift = std::mem::take(&mut self.cell_shift);
         let cacheable = self.use_block_cache
             && (node.0 as usize) < self.orig_nodes
             && s.position == Position::Static
@@ -2353,6 +2384,9 @@ impl<'a> Lay<'a> {
                 });
                 self.paint_scrollbar(s, pad, content_w, content_h, sx, sy, max_x, max_y);
             }
+        }
+        if cell_shift > 0.0 {
+            self.shift(content_mark, None, 0.0, cell_shift);
         }
         if s.clips() && !is_canvas {
             let clip = Rect::new(
@@ -3089,8 +3123,21 @@ impl<'a> Lay<'a> {
         let mut cursor = y;
         let mut pending = 0.0f32;
         let mut run: Vec<NodeId> = Vec::new();
+        let mut loose: Vec<(NodeId, usize)> = Vec::new();
         for child in self.kids(node) {
-            match self.classify(child) {
+            let kind = self.classify(child);
+            // Células sem linha: juntas, formam uma linha anônima.
+            let cell = matches!(&kind, Kind::Block(cs) if cs.display == Display::TableCell);
+            if !loose.is_empty() && !cell && !self.blank(child) {
+                cursor += pending + self.loose_row(&mut loose, s, x, cursor + pending, w);
+                pending = 0.0;
+            }
+            if cell && (run.is_empty() || run.iter().all(|&n| self.blank(n))) {
+                run.clear();
+                loose.push((child, self.col_span(child)));
+                continue;
+            }
+            match kind {
                 Kind::Skip => {}
                 Kind::Abs(fixed) => self.pend.push(Pending {
                     node: child,
@@ -3139,8 +3186,52 @@ impl<'a> Lay<'a> {
                 pending = 0.0;
             }
         }
+        if !loose.is_empty() {
+            cursor += pending + self.loose_row(&mut loose, s, x, cursor + pending, w);
+            pending = 0.0;
+        }
         cursor += pending.max(0.0);
         cursor - y
+    }
+
+    /// Texto só de espaços (não separa as células de uma linha anônima).
+    fn blank(&self, n: NodeId) -> bool {
+        matches!(self.doc.data(n), NodeData::Text(t) if t.trim_ascii().is_empty())
+            || matches!(self.doc.data(n), NodeData::Comment(_))
+    }
+
+    /// Linha anônima. Fora de uma tabela, a tabela também é anônima: as
+    /// colunas têm a largura do conteúdo.
+    fn loose_row(
+        &mut self,
+        cells: &mut Vec<(NodeId, usize)>,
+        s: &ComputedStyle,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> f32 {
+        let cells = std::mem::take(cells);
+        let inside = matches!(
+            s.display,
+            Display::Table | Display::TableRowGroup | Display::TableRow
+        );
+        if inside {
+            let min = self.cb_h.unwrap_or(0.0);
+            return self.row_cells(cells, x, y, w, min, 0);
+        }
+        let mut cols = Vec::new();
+        for (c, span) in &cells {
+            let each = self.max_content(*c) / *span as f32;
+            cols.resize(cols.len() + span, each);
+        }
+        let sum: f32 = cols.iter().sum();
+        if sum > w && sum > 0.0 {
+            cols.iter_mut().for_each(|c| *c *= w / sum);
+        }
+        self.table_cols.push(cols);
+        let h = self.row_cells(cells, x, y, w, 0.0, 0);
+        self.table_cols.pop();
+        h
     }
 
     // ------------------------------------------------------------ inline
@@ -4209,6 +4300,9 @@ impl<'a> Lay<'a> {
                     Some(w.unwrap_or(300.0) / h.unwrap_or(150.0)),
                 )
             }
+            // Sem proporção própria: `width: 100%` sozinho deixa 150 px de
+            // altura, como nos outros navegadores.
+            "iframe" => (Some(w.unwrap_or(300.0)), Some(h.unwrap_or(150.0)), None),
             _ => (
                 Some(w.unwrap_or(300.0)),
                 Some(h.unwrap_or(150.0)),
@@ -4359,7 +4453,17 @@ impl<'a> Lay<'a> {
                 }
             }
             "iframe" => {
-                if let Some(sub) = self.frames.and_then(|f| f.get(&node)) {
+                if let Some(live) = self.frames.and_then(|f| f.get(&node)?.live) {
+                    if content.w >= 1.0 && content.h >= 1.0 {
+                        self.push(DisplayItem::Frame {
+                            rect: content,
+                            radii,
+                            id: node.0,
+                            opaque: live.opaque,
+                            alpha: 1.0,
+                        });
+                    }
+                } else if let Some(sub) = self.frames.and_then(|f| f.get(&node)) {
                     let mark = self.mark();
                     let ctx = rush_style::StyleContext {
                         viewport_w: content.w,
@@ -5066,6 +5170,13 @@ impl<'a> Lay<'a> {
                             inline_sum += cw;
                             count += 1;
                         }
+                    } else if self
+                        .style(c)
+                        .is_some_and(|cs| cs.display == Display::TableCell)
+                    {
+                        // Células ficam lado a lado.
+                        inline_sum += cw;
+                        continue;
                     } else if block {
                         best = best.max(inline_sum).max(cw);
                         inline_sum = 0.0;
@@ -6288,38 +6399,47 @@ impl<'a> Lay<'a> {
 
     // ------------------------------------------------------------- tables
 
-    fn rows_of(&self, table: NodeId) -> Vec<NodeId> {
-        let doc = self.doc;
+    /// As linhas de uma tabela, cada uma com as células e quantas colunas
+    /// ocupam. Células fora de uma linha formam uma, anônima.
+    fn rows_of(&self, table: NodeId) -> Vec<Vec<(NodeId, usize)>> {
         let mut rows = Vec::new();
-        for c in doc.element_children(table) {
+        self.rows_in(table, &mut rows);
+        rows
+    }
+
+    fn rows_in(&self, parent: NodeId, rows: &mut Vec<Vec<(NodeId, usize)>>) {
+        let mut loose = Vec::new();
+        for c in self.doc.element_children(parent) {
             match self.style(c).map(|s| s.display) {
-                Some(Display::TableRow) => rows.push(c),
+                Some(Display::TableCell) => loose.push((c, self.col_span(c))),
+                Some(Display::TableRow) => {
+                    rows.extend((!loose.is_empty()).then(|| std::mem::take(&mut loose)));
+                    rows.push(self.cells_of(c));
+                }
                 Some(Display::TableRowGroup) => {
-                    rows.extend(doc.element_children(c).filter(|&r| {
-                        self.style(r)
-                            .is_some_and(|s| s.display == Display::TableRow)
-                    }));
+                    rows.extend((!loose.is_empty()).then(|| std::mem::take(&mut loose)));
+                    self.rows_in(c, rows);
                 }
                 _ => {}
             }
         }
-        rows
+        rows.extend((!loose.is_empty()).then_some(loose));
+    }
+
+    fn col_span(&self, cell: NodeId) -> usize {
+        self.doc
+            .element(cell)
+            .and_then(|e| e.attr("colspan"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 64)
     }
 
     fn cells_of(&self, row: NodeId) -> Vec<(NodeId, usize)> {
         self.doc
             .element_children(row)
             .filter(|&c| self.style(c).is_some_and(|s| s.display != Display::None))
-            .map(|c| {
-                let span = self
-                    .doc
-                    .element(c)
-                    .and_then(|e| e.attr("colspan"))
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(1)
-                    .clamp(1, 64);
-                (c, span)
-            })
+            .map(|c| (c, self.col_span(c)))
             .collect()
     }
 
@@ -6330,7 +6450,7 @@ impl<'a> Lay<'a> {
         if fixed && fill && w > 0.0 {
             if let Some(first_row) = self.rows_of(table).into_iter().next() {
                 let mut spec: Vec<Option<f32>> = Vec::new();
-                for (cell, span) in self.cells_of(first_row) {
+                for (cell, span) in first_row {
                     let cw = self.style(cell).and_then(|s| s.width.resolve(w));
                     let each = cw.map(|v| v / span.max(1) as f32);
                     for _ in 0..span.max(1) {
@@ -6356,7 +6476,7 @@ impl<'a> Lay<'a> {
         let mut cols: Vec<f32> = Vec::new();
         for row in self.rows_of(table) {
             let mut j = 0;
-            for (cell, span) in self.cells_of(row) {
+            for (cell, span) in row {
                 let mc = self.max_content(cell).min(w);
                 if cols.len() < j + span {
                     cols.resize(j + span, 0.0);
@@ -6383,26 +6503,80 @@ impl<'a> Lay<'a> {
     }
 
     fn table_row(&mut self, row: NodeId, x: f32, y: f32, w: f32) -> f32 {
+        let s = self.style(row);
+        // Tabela de altura definida e uma linha só: a altura é dela.
+        let table = self.doc.parent(row);
+        let only = table.is_some_and(|t| self.doc.element_children(t).nth(1).is_none());
+        let min = self.cb_h.filter(|_| only);
+        let own = s.and_then(|s| resolve_h(s.height, None));
+        let align = s.map_or(0, |s| s.cell_align);
         let cells = self.cells_of(row);
+        self.row_cells(cells, x, y, w, min.into_iter().chain(own).fold(0.0, f32::max), align)
+    }
+
+    /// Células lado a lado, todas com a altura da mais alta (e pelo menos
+    /// `min_h`), com o conteúdo no lugar do `vertical-align`.
+    fn row_cells(
+        &mut self,
+        cells: Vec<(NodeId, usize)>,
+        x: f32,
+        y: f32,
+        w: f32,
+        min_h: f32,
+        align: u8,
+    ) -> f32 {
         if cells.is_empty() {
             return 0.0;
         }
+        let outer_h = self.cb_h.take();
         let cols = self.table_cols.last().cloned().unwrap_or_default();
         let total_span: usize = cells.iter().map(|c| c.1).sum();
         let mut cx = x;
         let mut j = 0;
-        let mut row_h = 0.0f32;
+        let mut row_h = min_h;
+        let mut placed = Vec::with_capacity(cells.len());
         for (cell, span) in cells {
             let cw: f32 = if cols.len() >= j + span {
                 cols[j..j + span].iter().sum()
             } else {
                 w * span as f32 / total_span as f32
             };
+            let from = self.mark();
             let h = self.block(cell, cx, y, cw);
             row_h = row_h.max(h);
+            placed.push((cell, from, cx, cw, h));
             cx += cw;
             j += span;
         }
+        // As mais baixas crescem até a altura da linha. De trás para a
+        // frente: refazer uma não mexe nas anteriores.
+        let low = |h: f32| h + 0.5 < row_h;
+        // (Muito aninhadas, como em páginas antigas, ficam como estão: cada
+        // nível dobraria o trabalho.)
+        if self.table_cols.len() < 5 && placed.iter().any(|p| low(p.4)) {
+            let first = placed.iter().position(|p| low(p.4)).unwrap_or(0);
+            self.rollback(placed[first].1);
+            for &(cell, _, cx, cw, h) in &placed[first..] {
+                let how = self.style(cell).map_or(0, |s| s.cell_align);
+                let how = match (how, align) {
+                    (0, 0) if matches!(self.doc.tag(cell), Some("td" | "th")) => 2,
+                    (0, a) => a,
+                    (a, _) => a,
+                };
+                let k = match how {
+                    2 => 0.5,
+                    3 => 1.0,
+                    _ => 0.0,
+                };
+                self.cell_shift = k * (row_h - h).max(0.0);
+                let force = Force {
+                    w: None,
+                    h: Some(row_h),
+                };
+                self.block_ex(cell, cx, y, cw, force);
+            }
+        }
+        self.cb_h = outer_h;
         row_h
     }
 }

@@ -1142,10 +1142,11 @@
 
   // Propriedades do documento: `[da página, dos outros]`.
   var docProps = {
-    defaultView: [G, null], referrer: ['', ''], designMode: ['off', 'off'], pictureInPictureElement: [null, null],
+    defaultView: [G, null], designMode: ['off', 'off'], pictureInPictureElement: [null, null],
     pointerLockElement: [null, null], wasDiscarded: [false, false], prerendering: [false, false], xmlStandalone: [false, false]
   };
   Object.keys(docProps).forEach(function (k) { var v = docProps[k]; getter(DP, k, function () { return subDoc(this) ? v[1] : v[0]; }); });
+  getter(DP, 'referrer', function () { return FR && !subDoc(this) ? FR[5] : ''; });
   ['characterSet', 'charset', 'inputEncoding'].forEach(function (k) { getter(DP, k, function () { return 'UTF-8'; }); });
   getter(DP, 'contentType', function () { return N.docInfo(this)[0]; });
   getter(DP, 'xmlVersion', function () { return N.docInfo(this)[1] ? null : '1.0'; });

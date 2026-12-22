@@ -31,6 +31,7 @@ mod dom;
 mod embedder;
 mod eme;
 mod encoding;
+pub mod frames;
 mod geom;
 pub mod idna;
 mod importmap;
@@ -110,6 +111,7 @@ const IFACES: &str = include_str!("ifaces.js");
 const ATTRS: &str = include_str!("attrs.js");
 /// Clone estruturado, MessageChannel e Web Workers.
 const MESSAGES: &str = include_str!("messages.js");
+const FRAMES: &str = include_str!("frames.js");
 fn prelude_source() -> &'static str {
     static SRC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     SRC.get_or_init(|| {
@@ -121,6 +123,7 @@ fn prelude_source() -> &'static str {
                 + IFACES.len()
                 + ATTRS.len()
                 + MESSAGES.len()
+                + FRAMES.len()
                 + STREAMS.len()
                 + SOCKETS.len()
                 + CANVAS.len()
@@ -139,6 +142,8 @@ fn prelude_source() -> &'static str {
                 out.push_str(SVG);
             } else if line.trim_start().starts_with("// @dom:interfaces@") {
                 out.push_str(IFACES);
+            } else if line.trim_start().starts_with("// @dom:quadros@") {
+                out.push_str(FRAMES);
             } else if line.trim_start().starts_with("// @dom:atributos@") {
                 out.push_str(ATTRS);
             } else if line.trim_start().starts_with("// @dom:mensagens@") {
@@ -202,6 +207,10 @@ pub struct Options {
     pub platform: Option<Arc<dyn PlatformPort>>,
     /// O documento é o escopo global de um Service Worker (sw.js).
     pub service_worker: bool,
+    /// A página é um quadro da aba (a de cima inclusive), num embutidor com
+    /// quadros vivos: os `<iframe>` de outros endereços saem em
+    /// [`WebRuntime::take_frame_out`]. `None`: eles ficam vazios.
+    pub frame: Option<frames::FrameSelf>,
 }
 
 impl Default for Options {
@@ -214,6 +223,7 @@ impl Default for Options {
             log: None,
             platform: None,
             service_worker: false,
+            frame: None,
         }
     }
 }
@@ -273,6 +283,7 @@ impl WebRuntime {
     ) -> WebRuntime {
         let url = url::Url::parse(&page.url)
             .unwrap_or_else(|| url::Url::parse("about:blank").expect("about:blank"));
+        page.doc.scripted = true;
         let mut s = State::new(url, loader);
         s.viewport = opts.viewport;
         s.dark = opts.dark;
@@ -282,6 +293,7 @@ impl WebRuntime {
         s.platform.port = opts.platform;
         s.platform.service_worker = opts.service_worker;
         s.worker_side = side;
+        s.frames = frames::FrameState::new(opts.frame);
         let mut rt = Runtime::new();
         rt.set_auto_microtasks(false);
         rt.set_console(|level, msg| {
@@ -331,6 +343,7 @@ impl WebRuntime {
             for n in media {
                 dom::media_load(s, n);
             }
+            frames::discover(s);
         });
         w.exit(page);
         w
@@ -367,7 +380,12 @@ impl WebRuntime {
             Vec::new()
         };
         s.iframe_scanned = mark;
+        frames::sync(&mut s, page);
+        iframes.retain(|(n, _)| !s.frames.holds(*n));
         for n in all {
+            if s.frames.holds(n) {
+                continue;
+            }
             if let Some(e) = s.doc.element(n).filter(|e| &*e.tag == "iframe") {
                 if let Some(sd) = e.attr("srcdoc") {
                     if s.iframe_srcdoc_cache.get(&n).map(String::as_str) != Some(sd) {
@@ -387,6 +405,7 @@ impl WebRuntime {
                         doc: sub.doc,
                         sheets: sub.sheets,
                         images: sub.images,
+                        live: None,
                     },
                 );
             }
@@ -2044,6 +2063,7 @@ fn setup(rt: &mut Runtime) {
 
     let n = rt.new_object();
     window::install(rt, n);
+    frames::install(rt, n);
     nodes::install(rt, n);
     sheets::install(rt, n);
     ranges::install(rt, n);
@@ -2153,6 +2173,7 @@ fn run_task(rt: &mut Runtime, task: Task) {
                 dom::fire(rt, target, kind, bubbles);
             }
         }
+        Task::Frame(n) => with(|s| frames::open_now(s, n)),
         Task::Net(cb, result) => {
             let f = rt.rooted(cb);
             rt.unroot(cb);
@@ -2802,14 +2823,30 @@ fn cycle_select(rt: &mut Runtime, select_id: NodeId, delta: isize) {
 }
 
 fn cycle_tab_focus(rt: &mut Runtime, reverse: bool) {
+    cycle_tab_focus_from(rt, reverse, TabFrom::Key);
+}
+
+/// De onde vem o `Tab`: da tecla nesta página, da página de fora (o quadro
+/// ganhou a vez) ou de um quadro daqui que chegou à ponta.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TabFrom {
+    Key,
+    Outside,
+    Frame,
+}
+
+pub(crate) fn cycle_tab_focus_from(rt: &mut Runtime, reverse: bool, from: TabFrom) {
+    let mut ends = false;
     let next = with(|s| {
         let mut list: Vec<(i32, usize, NodeId)> = Vec::new();
         for (order, d) in s.doc.descendants(NodeId::ROOT).enumerate() {
-            if let Some(ti) = dom::is_tabbable(&s.doc, d) {
+            let frame = s.frames.holds(d).then_some(0);
+            if let Some(ti) = dom::is_tabbable(&s.doc, d).or(frame) {
                 list.push((ti, order, d));
             }
         }
         if list.is_empty() {
+            ends = true;
             return None;
         }
         list.sort_by_key(|&(ti, order, _)| (if ti == 0 { i32::MAX } else { ti }, order));
@@ -2818,6 +2855,7 @@ fn cycle_tab_focus(rt: &mut Runtime, reverse: bool) {
             .and_then(|f| list.iter().position(|&(_, _, d)| d == f));
         let idx = match cur_idx {
             Some(i) => {
+                ends = if reverse { i == 0 } else { i + 1 == list.len() };
                 if reverse {
                     (i + list.len() - 1) % list.len()
                 } else {
@@ -2834,7 +2872,17 @@ fn cycle_tab_focus(rt: &mut Runtime, reverse: bool) {
         };
         Some(list[idx].2)
     });
+    if ends && frames::tab_out(rt, reverse) {
+        return;
+    }
+    if ends && from == TabFrom::Frame {
+        // Deu a volta: ninguém em foco (quadros vazios não ficam passando a
+        // vez um ao outro).
+        dom::set_focus_node(rt, None, false);
+        return;
+    }
     if let Some(n) = next {
+        with(|s| frames::entering(s, reverse));
         dom::set_focus_node(rt, Some(n), true);
     }
 }

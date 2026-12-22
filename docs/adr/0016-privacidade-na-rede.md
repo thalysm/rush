@@ -38,8 +38,9 @@ bloqueador liga a limpeza de links (e já bloqueava os cookies de terceiros).
   junto o que terceiros guardaram dentro dele.
 - `Partitioned` (CHIPS) vale sempre, até com terceiros bloqueados, e exige
   `Secure`.
-- Quem pede é sempre o documento de cima (documentos embutidos não fazem pedidos
-  próprios), então a origem do pedido basta para saber o site aberto.
+- Um `<iframe>` faz pedidos próprios, e neles quem pede é o site do quadro. Por
+  isso o navegador anota em cada pedido o site aberto (`Request::top_site`), que
+  decide a partição; sem quadro, a origem do pedido basta.
 
 ### Links (`tracking.rs`)
 

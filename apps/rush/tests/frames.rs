@@ -1,0 +1,478 @@
+//! Quadros vivos (`<iframe>`) de ponta a ponta: o binário `rush --drive`
+//! com processos e sandbox de verdade, contra um servidor local visto por
+//! duas origens (`127.0.0.1` e `localhost`).
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// Serve `pages` (caminho, cabeçalhos, corpo). No corpo, `@A` é
+/// `http://127.0.0.1:porta` e `@B`, `http://localhost:porta`. O registro
+/// guarda `caminho cookie`.
+fn serve(pages: &'static [(&'static str, &'static str, &'static str)]) -> (String, Log) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let log: Log = Arc::default();
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).is_err() {
+                    return;
+                }
+                let mut cookie = String::new();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(c) = h.to_ascii_lowercase().strip_prefix("cookie:") {
+                        cookie = c.trim().to_string();
+                    }
+                }
+                let path = line.split(' ').nth(1).unwrap_or("/").to_string();
+                let bare = path.split('?').next().unwrap_or("/");
+                let page = pages.iter().find(|p| p.0 == bare);
+                seen.lock().unwrap().push(format!("{path} {cookie}"));
+                let (status, head, body) = match page {
+                    Some(p) => ("200 OK", p.1, p.2),
+                    None => ("404 Not Found", "", "nada"),
+                };
+                let put = |s: &str| {
+                    s.replace("@A", &format!("http://127.0.0.1:{port}"))
+                        .replace("@B", &format!("http://localhost:{port}"))
+                };
+                let (head, body) = (put(head), put(body));
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n{head}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (format!("127.0.0.1:{port}"), log)
+}
+
+/// Roda um roteiro (ver `isolated/drive.rs`) e devolve o que ele escreveu.
+fn drive(name: &str, url: &str, script: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("rush-quadros-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("roteiro.txt");
+    std::fs::write(&path, script).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_rush"))
+        // Perfil descartável: o teste não toca nos dados do usuário.
+        .env("RUSH_PROFILE", dir.join("perfil"))
+        .env_remove("RUSH_SINGLE_PROCESS")
+        .env_remove("RUSH_NO_SANDBOX")
+        .env_remove("RUSH_JS")
+        .args(["--drive", url])
+        .arg(&path)
+        .args(["600", "500", "--isolated", "--js"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.status.success(), "{name}:\n{stdout}\n{stderr}");
+    stdout
+}
+
+fn has(out: &str, all: &[&str]) {
+    for t in all {
+        assert!(out.contains(t), "falta «{t}» em:\n{out}");
+    }
+}
+
+/// Junta o que acontece na página no título dela.
+macro_rules! title_log {
+    () => {
+        "<script>var l=[];function L(t){l.push(t);document.title=l.join(' ')}\
+         onmessage=function(e){L('q:'+e.data)}</script>"
+    };
+}
+
+#[test]
+fn messages_input_and_composition_across_origins() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            concat!(
+                "<!doctype html><body style='margin:0;height:1500px;background:#fff'>",
+                title_log!(),
+                "<iframe id=f src='@B/dentro' style='border:0;display:block;width:300px;height:200px'></iframe>
+                <input id=depois style='display:block;margin:0;width:200px;height:20px'>
+                <div id=cima style='position:absolute;left:200px;top:100px;width:50px;height:50px;background:rgba(255,0,0,.5)'></div>
+                <script>
+                var f=document.getElementById('f');
+                f.onload=function(){L('load-f')};
+                addEventListener('load',function(){L('load')});
+                cima.onclick=function(){L('p:cima')};
+                depois.onfocus=function(){L('p:depois')};
+                addEventListener('scroll',function(){if(!window.r){r=1;L('p:rolou')}});
+                onmessage=function(e){
+                  L('q:'+e.data+(e.origin==='@B'?'':'!ORIGEM')+(e.source===f.contentWindow?'':'!FONTE'));
+                  if(e.data==='pronto'){
+                    var c=new MessageChannel();c.port1.onmessage=function(m){L('porta:'+m.data)};
+                    f.contentWindow.postMessage({n:1},'@B',[c.port2]);
+                    f.contentWindow.postMessage('errada','http://outro.test');
+                    f.contentWindow.postMessage('errada','@A');
+                  }};
+                try{f.contentWindow.document;L('ACESSO')}catch(e){L(e.name)}
+                </script>"
+            ),
+        ),
+        (
+            "/dentro",
+            "",
+            "<!doctype html><body style='margin:0;background:#0000ff;height:300px'>
+             <input id=i style='display:block;margin:0;width:100px;height:20px;border:0'>
+             <button id=b style='display:block;margin:0;width:100px;height:20px'>b</button>
+             <iframe src='@A/neto' style='position:absolute;left:10px;top:60px;width:50px;height:40px;border:0'></iframe>
+             <script>
+             function P(t){parent.postMessage(t,'@A')}
+             onmessage=function(e){if(e.source!==parent)return P(e.data);P(typeof e.data==='object'?'obj'+e.data.n:e.data);
+               if(e.ports[0]){e.ports[0].postMessage('oi');}};
+             i.oninput=function(){P('='+i.value)};
+             b.onclick=function(e){P('clique'+e.clientX+','+e.clientY+e.isTrusted)};
+             onscroll=function(){P('rolou'+scrollY)};
+             try{parent.document;P('ACESSO')}catch(e){P('dentro-'+e.name)}
+             P('pronto');
+             </script>",
+        ),
+        (
+            "/neto",
+            "",
+            "<body style='margin:0;background:#00ff00'><script>
+             parent.postMessage('neto'+(top!==parent)+top.length+(frameElement===null)+location.ancestorOrigins.length,'*')
+             </script>",
+        ),
+    ]);
+    let out = drive(
+        "entrada",
+        &format!("http://{host}/"),
+        "until porta:oi
+until netotrue1true2
+until load-f load
+frames
+pixel 5 180
+pixel 30 80
+pixel 220 120
+pixel 400 50
+click 50 10
+type ab
+until =ab
+click 20 30
+until clique20,30true
+click 220 120
+until p:cima
+click 50 10
+key Tab
+key Tab
+until p:depois
+move 150 150
+wheel 60
+until rolou60
+wheel 500
+until rolou100
+wheel 60
+until p:rolou
+title
+",
+    );
+    has(
+        &out,
+        &[
+            "SecurityError",
+            "q:dentro-SecurityError",
+            "q:obj1",
+            "quadro 2 em 1 300×200 http://localhost:",
+            "quadro 3 em 2 50×40 http://127.0.0.1:",
+            "pixel 5 180: #0000ff",
+            "pixel 30 80: #00ff00",
+            "pixel 400 50: #ffffff",
+        ],
+    );
+    // Meio transparente, por cima do quadro azul.
+    assert!(
+        ["#80007f", "#7f0080", "#80007e", "#7f007f"]
+            .iter()
+            .any(|c| out.contains(&format!("pixel 220 120: {c}"))),
+        "{out}"
+    );
+    for bad in ["errada", "ACESSO", "!ORIGEM", "!FONTE"] {
+        assert!(!out.contains(bad), "«{bad}» em:\n{out}");
+    }
+}
+
+#[test]
+fn frames_come_and_go_and_survive_a_crash() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            concat!(
+                "<!doctype html><body style='margin:0;background:#fff'>",
+                title_log!(),
+                "<script>
+                var f=document.createElement('iframe');f.src='@B/a?1';
+                f.style='border:0;display:block;width:200px;height:100px';
+                f.onload=function(){L('load'+f.src.slice(-1))};
+                document.body.append(f);
+                onmessage=function(e){
+                  L('q:'+e.data);
+                  if(e.data==='a?1')setTimeout(function(){f.src='@B/a?2'},50);
+                  if(e.data==='a?2'){window.g=document.createElement('iframe');g.src='@B/a?3';g.id='g';g.style='border:0;display:block;width:200px;height:100px';document.body.append(g);}
+                  if(e.data==='a?3')setTimeout(function(){var w=g.contentWindow;g.remove();L('fechada:'+w.closed+window.length)},50);
+                };
+                </script>
+                <iframe loading=lazy src='@B/longe' style='position:absolute;top:9000px'></iframe>"
+            ),
+        ),
+        (
+            "/a",
+            "",
+            "<body style='background:#00f'><script>parent.postMessage('a'+location.search,'*')</script>",
+        ),
+        ("/longe", "", "<script>parent.postMessage('LONGE','*')</script>"),
+    ]);
+    let out = drive(
+        "ciclo",
+        &format!("http://{host}/"),
+        "until fechada:true2
+until load2
+wait 400
+frames
+pixel 100 90
+pixel 100 150
+kill 2
+wait 1500
+frames
+title
+pixel 300 90
+",
+    );
+    has(
+        &out,
+        &[
+            "q:a?1",
+            "/a?2\n",
+            "pixel 100 90: #0000ff",
+            "pixel 100 150: #ffffff",
+            "falhou",
+            "pixel 300 90: #ffffff",
+        ],
+    );
+    assert!(!out.contains("a?3\n") && !out.contains("LONGE"), "{out}");
+    assert_eq!(out.matches("quadro 2 em 1").count(), 2, "{out}");
+}
+
+#[test]
+fn embedding_rules_are_enforced() {
+    let ok = "<body><script>parent.postMessage('ok'+location.search,'*')</script>";
+    let pages: Vec<(&'static str, &'static str, &'static str)> = vec![
+        (
+            "/",
+            "Content-Security-Policy: frame-src http: data:\r\n",
+            concat!(
+                "<!doctype html><body>",
+                title_log!(),
+                "<iframe src='@B/deny?1'></iframe><iframe src='@A/same?2'></iframe>
+                 <iframe src='@B/same?3'></iframe><iframe src='@B/anc?4'></iframe>
+                 <iframe src='@B/anc2?5'></iframe><iframe src='file:///C:/Windows/win.ini'></iframe>
+                 <iframe src='about:config'></iframe><iframe src='@B/livre?8'></iframe>
+                 <iframe src='@B/pula?9'></iframe>
+                 <script>addEventListener('load',function(){L('load')})</script>"
+            ),
+        ),
+        ("/deny", "X-Frame-Options: DENY\r\n", ok),
+        ("/same", "X-Frame-Options: SAMEORIGIN\r\n", ok),
+        (
+            "/anc",
+            "Content-Security-Policy: frame-ancestors 'none'\r\n",
+            ok,
+        ),
+        // Com `frame-ancestors`, o `X-Frame-Options` não vale.
+        (
+            "/anc2",
+            "Content-Security-Policy: frame-ancestors @A\r\nX-Frame-Options: DENY\r\n",
+            ok,
+        ),
+        ("/livre", "", ok),
+        ("/pula", "", "<script>location.href='file:///C:/Windows/win.ini';setTimeout(function(){parent.postMessage('fica','*')},500)</script>"),
+        (
+            "/bloqueia",
+            "Content-Security-Policy: frame-src 'self'\r\n",
+            concat!(
+                "<!doctype html><body>",
+                title_log!(),
+                "<iframe src='@A/livre?a'></iframe><iframe src='@B/livre?b'></iframe>
+                 <script>addEventListener('load',function(){L('load')})</script>"
+            ),
+        ),
+    ];
+    let (host, _) = serve(Box::leak(pages.into_boxed_slice()));
+    let out = drive(
+        "regras",
+        &format!("http://{host}/"),
+        &format!(
+            "until load
+until q:fica
+wait 300
+title
+frames
+url http://{host}/bloqueia
+until load
+wait 300
+title
+"
+        ),
+    );
+    has(&out, &["q:ok?2", "q:ok?5", "q:ok?8", "q:ok?a", "q:fica"]);
+    for bad in ["ok?1", "ok?3", "ok?4", "ok?b"] {
+        assert!(!out.contains(bad), "«{bad}» em:\n{out}");
+    }
+    let failed = out.lines().filter(|l| l.contains(" falhou")).count();
+    // deny, same de outra origem, frame-ancestors e file:. O que tentou ir
+    // a um arquivo ficou onde estava, e `about:config` nem vira quadro.
+    assert_eq!(failed, 4, "{out}");
+    assert!(!out.contains("about:config"), "{out}");
+}
+
+#[test]
+fn sandbox_restricts_the_document() {
+    let (host, log) = serve(&[
+        (
+            "/",
+            "",
+            concat!(
+                "<!doctype html><body style='margin:0'>",
+                title_log!(),
+                "<style>iframe{border:0;display:block;width:200px;height:50px}</style>
+                <iframe sandbox src='@B/probe?semjs'></iframe>
+                <iframe sandbox='allow-scripts' src='@A/probe?js'></iframe>
+                <iframe sandbox='allow-scripts allow-same-origin allow-forms allow-top-navigation-by-user-activation' src='@B/probe?mais'></iframe>
+                <iframe src='@B/probe?livre'></iframe>
+                <script>addEventListener('load',function(){L('load')})</script>"
+            ),
+        ),
+        (
+            "/probe",
+            "",
+            "<body style='margin:0'><button id=b style='width:100px;height:40px;display:block;margin:0'>x</button><form action=/enviado></form><script>
+             var q=location.search.slice(1),r=[q,origin];
+             try{localStorage.x=1;r.push('grava')}catch(e){r.push(e.name)}
+             try{document.cookie='x=1';r.push('cookie')}catch(e){r.push(e.name)}
+             b.onclick=function(){top.location.href='@A/topo?'+q};
+             top.location.href='@A/semgesto?'+q;
+             if(q!=='livre')document.forms[0].submit();
+             parent.postMessage(r.join('|'),'*')</script>",
+        ),
+        ("/enviado", "", "<script>parent.postMessage('enviado','*')</script>"),
+    ]);
+    let out = drive(
+        "sandbox",
+        &format!("http://{host}/"),
+        "until load
+until q:enviado
+wait 300
+title
+click 50 60
+wait 200
+click 50 160
+wait 300
+",
+    );
+    has(
+        &out,
+        &[
+            "q:js|null|SecurityError|SecurityError",
+            &format!("q:mais|http://localhost:{}|grava|cookie", &host[10..]),
+            &format!("q:livre|http://localhost:{}|grava|cookie", &host[10..]),
+        ],
+    );
+    assert!(!out.contains("semjs") && !out.contains("semgesto"), "{out}");
+    let top: Vec<&str> = out.lines().filter(|l| l.starts_with("topo:")).collect();
+    assert_eq!(top, [format!("topo: http://{host}/topo?livre")], "{out}");
+    let sent = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("/enviado"))
+        .count();
+    assert_eq!(sent, 1);
+}
+
+#[test]
+fn cookies_and_storage_are_separate_by_origin_and_top_site() {
+    let (host, log) = serve(&[
+        (
+            "/",
+            "Set-Cookie: deA=1\r\n",
+            concat!(
+                "<!doctype html><body>",
+                title_log!(),
+                "<script>localStorage.v=(localStorage.v||'')+'A';L('topo:'+document.cookie+':'+localStorage.v)</script>
+                <iframe src='@B/dentro'></iframe><iframe src='@A/mesma'></iframe>
+                <script>addEventListener('load',function(){L('load')})</script>"
+            ),
+        ),
+        (
+            "/b",
+            "Set-Cookie: deB=1\r\nSet-Cookie: lax=1; SameSite=Lax\r\n",
+            "<script>localStorage.v='B1';document.title='b:'+document.cookie+':'+localStorage.v</script>",
+        ),
+        (
+            "/dentro",
+            "Set-Cookie: posto=1\r\n",
+            "<script>var v=localStorage.v;localStorage.v='dentro';document.cookie='js=1';
+             parent.postMessage('dentro['+document.cookie+']['+v+']','*')</script>",
+        ),
+        (
+            "/mesma",
+            "",
+            "<script>parent.postMessage('mesma['+document.cookie+']['+localStorage.v+']','*')</script>",
+        ),
+    ]);
+    let port = &host[10..];
+    let out = drive(
+        "dados",
+        &format!("http://localhost:{port}/b"),
+        &format!(
+            "until b:
+title
+url http://{host}/
+until load
+wait 300
+title
+url http://localhost:{port}/b
+until b:
+wait 300
+title
+"
+        ),
+    );
+    has(
+        &out,
+        &[
+            "b:deB=1; lax=1:B1",
+            "topo:deA=1:A",
+            // Noutro site, sem os cookies nem o armazenamento de lá.
+            "q:dentro[][undefined]",
+            // Mesma origem da página: os mesmos dados.
+            "q:mesma[deA=1][A]",
+        ],
+    );
+    assert_eq!(out.matches("b:deB=1; lax=1:B1").count(), 2, "{out}");
+    let log = log.lock().unwrap();
+    assert!(log.iter().any(|l| l == "/dentro "), "{log:?}");
+    assert!(log.iter().any(|l| l == "/mesma dea=1"), "{log:?}");
+}

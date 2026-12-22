@@ -25,7 +25,8 @@ fn brand(rt: &mut Runtime, _: Value, args: &[Value]) -> NResult {
 }
 
 fn data(rt: &mut Runtime, _: Value, _: &[Value]) -> NResult {
-    Ok(rt.str_value(DATA))
+    // O Git no Windows pode ter posto CRLF no arquivo.
+    Ok(rt.str_value(&DATA.replace('\r', "")))
 }
 
 /// A tag de um `Intl.Locale`, se `v` for um.

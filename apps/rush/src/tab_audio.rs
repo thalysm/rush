@@ -69,7 +69,6 @@ impl TabAudio {
         (before != after).then_some(after)
     }
 
-    #[cfg(test)]
     pub fn audible(&self) -> bool {
         !self
             .playing

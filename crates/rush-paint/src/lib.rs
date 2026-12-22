@@ -375,6 +375,24 @@ pub struct Canvas<'a> {
     /// Buffer de camada: pixels pré-multiplicados com alfa (0xAARRGGBB).
     /// Fora disso o destino é opaco (0x00RRGGBB) e o alfa não é gravado.
     premul: bool,
+    /// Como pintar os quadros vivos ([`Hole`]).
+    hole: Hole,
+}
+
+/// Como um [`DisplayItem::Frame`] é pintado. O destino não tem canal para a
+/// transparência do buraco; quem compõe a janela a tira da diferença entre
+/// uma pintura com os buracos pretos e outra com eles brancos (`T = branco −
+/// preto`), que vale através de qualquer camada, opacidade, máscara ou
+/// recorte. Ver [`Canvas::hole_plane`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hole {
+    /// A pintura da página: preto onde o quadro é opaco, nada onde não é.
+    #[default]
+    Page,
+    /// Todos os quadros pretos.
+    Black,
+    /// Todos os quadros brancos.
+    White,
 }
 
 impl<'a> Canvas<'a> {
@@ -395,7 +413,62 @@ impl<'a> Canvas<'a> {
                 y1: h,
             },
             premul: false,
+            hole: Hole::Page,
         }
+    }
+
+    /// Canvas de camada (ver [`Canvas::layer`]) que pinta os buracos dos
+    /// quadros como este.
+    fn sublayer<'b>(hole: Hole, px: &'b mut [u32], w: usize, h: usize) -> Canvas<'b> {
+        let mut c = Canvas::layer(px, w, h);
+        c.hole = hole;
+        c
+    }
+
+    /// Semente de hash de um bitmap guardado: pinturas com buracos de outra
+    /// cor não dividem o cache com a da página.
+    fn seed(&self, base: u64) -> u64 {
+        base | (self.hole as u64) << 32
+    }
+
+    /// Escolhe como os quadros vivos são pintados.
+    pub fn set_hole(&mut self, hole: Hole) {
+        self.hole = hole;
+    }
+
+    /// Transparência (0..=255) dos quadros vivos em `r` (px do destino,
+    /// inteiros): quanto do quadro de dentro aparece em cada pixel, com tudo
+    /// que a página pinta por cima dele. `paint` pinta a página inteira na
+    /// tela recebida (já recortada; coordenadas do destino deslocadas por
+    /// `-r.x`, `-r.y`), uma vez com os buracos pretos e outra brancos.
+    pub fn hole_plane(w: u32, h: u32, premul: bool, paint: &dyn Fn(&mut Canvas)) -> Vec<u8> {
+        let n = w as usize * h as usize;
+        let run = |hole: Hole| {
+            let mut px = vec![0u32; n];
+            let mut c = if premul {
+                Canvas::new_transparent(&mut px, w, h)
+            } else {
+                Canvas::new(&mut px, w, h)
+            };
+            c.hole = hole;
+            paint(&mut c);
+            px
+        };
+        let black = run(Hole::Black);
+        let white = run(Hole::White);
+        black
+            .iter()
+            .zip(&white)
+            .map(|(b, w)| {
+                let t = ((w >> 8) & 0xff).saturating_sub((b >> 8) & 0xff);
+                // Arredondamentos das camadas: as pontas são exatas.
+                match t {
+                    0..=2 => 0,
+                    253.. => 255,
+                    t => t as u8,
+                }
+            })
+            .collect()
     }
 
     /// Canvas transparente e pré-multiplicado, para camadas compostas fora
@@ -1223,6 +1296,7 @@ impl<'a> Canvas<'a> {
                 let sy0 = y_start + idx * stripe_rows;
                 let sh = (chunk.len() / w) as u32;
                 let mut c = Canvas::new(chunk, self.w as u32, sh);
+                c.hole = self.hole;
                 c.clip = IRect {
                     x0: base.x0,
                     y0: 0,
@@ -1403,6 +1477,23 @@ impl<'a> Canvas<'a> {
                     &radii.scale(scale),
                     &scale_shadow(shadow, scale),
                 ),
+                DisplayItem::Frame {
+                    rect,
+                    radii,
+                    opaque,
+                    alpha,
+                    ..
+                } => {
+                    let c = match self.hole {
+                        Hole::Page if !opaque => continue,
+                        Hole::Page | Hole::Black => Color::rgb(0, 0, 0),
+                        Hole::White => Color::WHITE,
+                    };
+                    // Na grade de pixels: o quadro de dentro é composto em
+                    // px inteiros.
+                    let r = irect_round(&map(rect)).to_rect();
+                    self.fill_rrect(r, &radii.scale(scale), c.fade(*alpha));
+                }
                 DisplayItem::PushLayer(_) | DisplayItem::PopLayer => {}
             }
         }
@@ -1427,7 +1518,7 @@ impl<'a> Canvas<'a> {
             |r: &Rect| Rect::new(ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale);
         let start_clip = self.clip;
         // Hash do que pode aparecer, área pintada e recorte no fim.
-        let mut h = Fx::new(0x6772);
+        let mut h = Fx::new(self.seed(0x6772));
         let mut area: Option<Rect> = None;
         let mut end_clip = start_clip;
         let mut j = 0;
@@ -1484,7 +1575,7 @@ impl<'a> Canvas<'a> {
         }
         let key = h.finish();
         let slot = {
-            let mut f = Fx::new(0x736c);
+            let mut f = Fx::new(self.seed(0x736c));
             f.u64(run.as_ptr() as usize as u64);
             f.u64(run.len() as u64);
             f.u64(((r.x0 as u32 as u64) << 32) | r.y0 as u32 as u64);
@@ -1518,7 +1609,7 @@ impl<'a> Canvas<'a> {
                     y1: rh as i32,
                 })
             };
-            let mut c = Canvas::layer(&mut e.px, rw, rh);
+            let mut c = Canvas::sublayer(self.hole, &mut e.px, rw, rh);
             c.clip = shift(start_clip);
             c.draw_items(
                 run,
@@ -1828,7 +1919,7 @@ impl<'a> Canvas<'a> {
             && (!l.filters.is_empty() || l.mask.is_some() || inner.len() >= 24);
         let mut cached = None;
         if cacheable {
-            let mut h = Fx::new(0x6e6c);
+            let mut h = Fx::new(self.seed(0x6e6c));
             h.items(inner);
             h.filters(&l.filters);
             h.mask(l.mask.as_deref());
@@ -1839,7 +1930,7 @@ impl<'a> Canvas<'a> {
             h.u64(((lw as u64) << 32) | lh as u64);
             let key = h.finish();
             let slot = {
-                let mut f = Fx::new(0x6e73);
+                let mut f = Fx::new(self.seed(0x6e73));
                 f.u64(l.owner as u64);
                 f.u64(inner.as_ptr() as usize as u64);
                 f.u64(inner.len() as u64);
@@ -1850,7 +1941,7 @@ impl<'a> Canvas<'a> {
                 e.reset(key, lw, lh);
                 note_layer(lw * lh * 4);
                 {
-                    let mut c = Canvas::layer(&mut e.px, lw, lh);
+                    let mut c = Canvas::sublayer(self.hole, &mut e.px, lw, lh);
                     c.draw_list_inner(inner, u.0, u.1, s, glyphs);
                 }
                 apply_filters(&mut e.px, lw, lh, &l.filters, s);
@@ -1867,7 +1958,7 @@ impl<'a> Canvas<'a> {
                 owned = vec![0u32; lw * lh];
                 note_layer(owned.len() * 4);
                 {
-                    let mut c = Canvas::layer(&mut owned, lw, lh);
+                    let mut c = Canvas::sublayer(self.hole, &mut owned, lw, lh);
                     c.draw_list_inner(inner, u.0, u.1, s, glyphs);
                 }
                 apply_filters(&mut owned, lw, lh, &l.filters, s);
@@ -1948,7 +2039,7 @@ impl<'a> Canvas<'a> {
         if lw == 0 || lh == 0 || lw * lh > LIVE_MAX_PX {
             return false;
         }
-        let mut h = Fx::new(0x6c69);
+        let mut h = Fx::new(self.seed(0x6c69));
         h.items(inner);
         h.filters(&l.filters);
         h.mask(l.mask.as_deref());
@@ -1957,7 +2048,7 @@ impl<'a> Canvas<'a> {
         h.u64(((lw as u64) << 32) | lh as u64);
         let key = h.finish();
         let slot = {
-            let mut f = Fx::new(0x6c73);
+            let mut f = Fx::new(self.seed(0x6c73));
             f.u64(l.owner as u64);
             f.f(scale);
             f.finish()
@@ -1975,7 +2066,7 @@ impl<'a> Canvas<'a> {
             e.reset(key, lw, lh);
             note_layer(lw * lh * 4);
             if l.filters.is_empty() {
-                let mut c = Canvas::layer(&mut e.px, lw, lh);
+                let mut c = Canvas::sublayer(self.hole, &mut e.px, lw, lh);
                 let b = c.clip;
                 c.draw_items(inner, -x0 as f32, -y0 as f32, s, glyphs, b);
             } else {
@@ -2065,14 +2156,14 @@ impl<'a> Canvas<'a> {
         let (x0, y0) = ((r.x * s).floor() as i32, (r.y * s).floor() as i32);
         let w = ((r.right() * s).ceil() as i32 - x0).max(0) as usize;
         let h = ((r.bottom() * s).ceil() as i32 - y0).max(0) as usize;
-        let mut k = Fx::new(0x636e);
+        let mut k = Fx::new(self.seed(0x636e));
         k.items(inner);
         k.f(s);
         k.u64(((x0 as u32 as u64) << 32) | y0 as u32 as u64);
         k.u64(((w as u64) << 32) | h as u64);
         let key = k.finish();
         let slot = {
-            let mut f = Fx::new(0x6373);
+            let mut f = Fx::new(self.seed(0x6373));
             f.u64(l.owner as u64);
             f.f(s);
             f.finish()
@@ -2081,7 +2172,7 @@ impl<'a> Canvas<'a> {
         if e.key != key || e.w != w || e.h != h {
             e.reset(key, w, h);
             note_layer(w * h * 4);
-            let mut c = Canvas::layer(&mut e.px, w, h);
+            let mut c = Canvas::sublayer(self.hole, &mut e.px, w, h);
             let b = c.clip;
             c.draw_items(inner, -x0 as f32, -y0 as f32, s, glyphs, b);
         }
@@ -2952,6 +3043,7 @@ pub fn describe_tree(items: &[DisplayItem], area: Rect) -> String {
                         DisplayItem::Text { .. } => "texto",
                         DisplayItem::BoxShadow { .. } => "sombra",
                         DisplayItem::Rect { .. } | DisplayItem::RoundRect { .. } => "retângulo",
+                        DisplayItem::Frame { .. } => "quadro",
                         _ => "borda",
                     };
                     out.push_str(&format!(

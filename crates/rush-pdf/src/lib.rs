@@ -466,6 +466,8 @@ impl<'a, 'e> Ctx<'a, 'e> {
                 radii,
                 shadow,
             } => self.box_shadow(*rect, radii, shadow, item),
+            // Quadro de outro processo: a página não tem os pixels dele.
+            DisplayItem::Frame { .. } => {}
             DisplayItem::Clip(_) | DisplayItem::PushLayer(_) | DisplayItem::PopLayer => {}
         }
     }

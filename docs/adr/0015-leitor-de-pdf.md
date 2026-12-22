@@ -50,7 +50,7 @@ O texto fica em `<span>` invisíveis sobre a página, então seleção, cópia e
 ## Consequências
 
 - PDF maior que uma mensagem entre processos (cerca de 64 MB) vira download.
-- Fora por ora: PDF dentro de `<iframe>`/`<embed>`, preencher formulários,
+- Fora por ora: PDF dentro de `<embed>`/`<object>`, preencher formulários,
   JBIG2 com Huffman, fontes CJK não embutidas com CMap da Adobe, perfis ICC (a
   cor vai pelo número de componentes), CMYK exato e seleção de texto em pé.
 - Imprimir usa as páginas do arquivo. Salvar só algumas delas não é possível.

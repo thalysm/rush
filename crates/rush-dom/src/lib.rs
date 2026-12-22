@@ -220,6 +220,9 @@ pub struct Document {
     /// Documento sem `<!DOCTYPE html>`: páginas antigas esperam o "modo de
     /// compatibilidade" (quirks), que muda alguns padrões de CSS.
     pub quirks: bool,
+    /// Há um motor de JavaScript ligado a este documento (ver
+    /// `hide_entry_animation` em `rush-style`).
+    pub scripted: bool,
     /// Índices liberados, reaproveitados por `create`.
     free: Vec<NodeId>,
     /// Contador de mutações (ver [`Document::epoch`]).
@@ -361,6 +364,7 @@ impl Document {
         Self {
             nodes: vec![Node::new(NodeData::Document)],
             quirks: false,
+            scripted: false,
             free: Vec::new(),
             epoch: 0,
             tree_epoch: 0,

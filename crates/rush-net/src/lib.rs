@@ -99,7 +99,7 @@ pub fn user_agent() -> String {
 /// `Accept` por destino, como o Chrome (sem AVIF, que o Rush não decodifica).
 fn accept_for(d: Destination) -> &'static str {
     match d {
-        Destination::Document => {
+        Destination::Document | Destination::Iframe => {
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8"
         }
         Destination::Style => "text/css,*/*;q=0.1",
@@ -113,7 +113,7 @@ fn accept_for(d: Destination) -> &'static str {
 /// idempotente é repetido numa conexão nova (ver [`http`]).
 fn clock_for(d: Destination) -> http::Clock {
     let (total, stall) = match d {
-        Destination::Document => (30, 10),
+        Destination::Document | Destination::Iframe => (30, 10),
         // `fetch` pode ser uma consulta lenta ou *long polling*.
         Destination::Fetch => (60, 30),
         _ => (12, 5),
@@ -152,6 +152,13 @@ fn site_of(url: &str) -> Option<(String, String)> {
         s => s,
     };
     Some((scheme.to_string(), psl::registrable_domain(host)))
+}
+
+/// `document.referrer` de um documento de `to` aberto por `from`.
+pub fn referrer_for(from: &str, to: &str) -> String {
+    let to = Url::parse(to).ok();
+    to.and_then(|to| referrer_value(Some(from), &to))
+        .unwrap_or_default()
 }
 
 /// `Referer` pela política `strict-origin-when-cross-origin`.
@@ -813,10 +820,11 @@ impl Inner {
     /// Contexto dos cookies de um pedido.
     fn cookie_context<'a>(&self, req: &Request, top: &'a str) -> cookies::Context<'a> {
         let top_level_nav = is_top_nav(req);
-        let same_site = match &req.origin {
-            None => true,
-            Some(o) => site_of(o).is_some() && site_of(o) == site_of(&req.url),
-        };
+        let same = |o: &String| site_of(o).is_some() && site_of(o) == site_of(&req.url);
+        // Num quadro, o site do topo também conta: uma página estranha que
+        // embute o site não pode usar a sessão `SameSite` dele.
+        let same_site =
+            req.origin.as_ref().map_or(true, same) && req.top_site.as_ref().map_or(true, same);
         cookies::Context {
             http: true,
             same_site,
@@ -836,10 +844,10 @@ impl Inner {
     }
 
     /// Site da página aberta (`https://exemplo.com`), dono das partições de
-    /// cookies: numa navegação, o de destino. Os documentos embutidos não
-    /// fazem pedidos próprios, então quem pede é sempre a página de cima.
+    /// cookies: numa navegação, o de destino; num quadro, o da página em
+    /// volta ([`Request::top_site`]).
     fn top_site(req: &Request) -> String {
-        match req.origin.as_deref() {
+        match req.top_site.as_deref().or(req.origin.as_deref()) {
             Some(o) if !is_top_nav(req) => site_key(o),
             _ => site_key(&req.url),
         }
@@ -880,8 +888,9 @@ impl Inner {
     fn cache_key(req: &Request) -> String {
         let url = req.url.split('#').next().unwrap_or(&req.url);
         let top = req
-            .origin
+            .top_site
             .as_deref()
+            .or(req.origin.as_deref())
             .and_then(site_of)
             .or_else(|| site_of(url))
             .map(|(s, d)| format!("{s}://{d}"))
@@ -949,7 +958,9 @@ impl Inner {
             h.push(("sec-fetch-mode".into(), cur.mode.as_str().into()));
             h.push(("sec-fetch-dest".into(), cur.destination.as_str().into()));
         }
-        if cur.destination == Destination::Document && cur.mode == RequestMode::Navigate {
+        if matches!(cur.destination, Destination::Document | Destination::Iframe)
+            && cur.mode == RequestMode::Navigate
+        {
             h.push(("upgrade-insecure-requests".into(), "1".into()));
         }
         if self.uses_cookies(cur) {
@@ -1608,6 +1619,7 @@ impl Inner {
         let as_req = Request {
             url: http_url.to_string(),
             origin: req.origin.clone(),
+            top_site: req.top_site.clone(),
             destination: Destination::Fetch,
             mode: RequestMode::Cors,
             credentials: Credentials::Include,
@@ -1843,31 +1855,61 @@ impl ResourceLoader for NetLoader {
     }
 
     fn document_cookie(&self, url: &str) -> Option<String> {
-        let u = Url::parse(url).ok()?;
-        if !matches!(u.scheme(), "http" | "https") {
-            return Some(String::new());
-        }
-        let c = self
-            .inner
-            .jar()
-            .get(&u, cookies::Context::script(&site_key(url)), date::now_secs());
-        Some(c.unwrap_or_default())
+        Some(self.script_cookies(url, None))
     }
 
     fn set_document_cookie(&self, url: &str, cookie: &str) -> bool {
-        let Ok(u) = Url::parse(url) else {
-            return true;
-        };
-        if matches!(u.scheme(), "http" | "https") {
-            let changed =
-                self.inner
-                    .jar()
-                    .set(&u, cookie, cookies::Context::script(&site_key(url)), date::now_secs());
-            if changed {
-                self.inner.maybe_save_cookies();
-            }
-        }
+        self.set_script_cookie(url, None, cookie);
         true
+    }
+}
+
+impl NetLoader {
+    /// Contexto de `document.cookie` num documento `url` da página `top`
+    /// (os dois sites iguais: ele é o topo ou um quadro do mesmo site), com
+    /// as preferências de cookies de terceiros.
+    fn script_context<'a>(&self, url: &str, top: &'a str) -> cookies::Context<'a> {
+        let same = !top.is_empty() && top == site_key(url);
+        let prefs = self.inner.prefs();
+        cookies::Context {
+            same_site: same,
+            top_level_nav: same,
+            plain: match same {
+                true => cookies::Plain::Allow,
+                false if prefs.block_third_party_cookies => cookies::Plain::Block,
+                false if prefs.isolate_third_party_cookies => cookies::Plain::Isolate,
+                false => cookies::Plain::Allow,
+            },
+            ..cookies::Context::script(top)
+        }
+    }
+
+    /// `document.cookie` de `url` num quadro da página `top`: em contexto de
+    /// terceiros só os `SameSite=None` existem.
+    pub fn script_cookies(&self, url: &str, top: Option<&str>) -> String {
+        let Ok(u) = Url::parse(url) else {
+            return String::new();
+        };
+        if !matches!(u.scheme(), "http" | "https") {
+            return String::new();
+        }
+        let top = site_key(top.unwrap_or(url));
+        let ctx = self.script_context(url, &top);
+        let c = self.inner.jar().get(&u, ctx, date::now_secs());
+        c.unwrap_or_default()
+    }
+
+    /// `document.cookie = ...`, com as mesmas regras.
+    pub fn set_script_cookie(&self, url: &str, top: Option<&str>, cookie: &str) {
+        let Ok(u) = Url::parse(url) else { return };
+        if !matches!(u.scheme(), "http" | "https") {
+            return;
+        }
+        let top = site_key(top.unwrap_or(url));
+        let ctx = self.script_context(url, &top);
+        if self.inner.jar().set(&u, cookie, ctx, date::now_secs()) {
+            self.inner.maybe_save_cookies();
+        }
     }
 }
 

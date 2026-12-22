@@ -171,6 +171,7 @@ pub fn run_for_shot(
         }),
         None,
         false,
+        None,
     );
     web.set_image_decoder(Arc::new(rush_image::Decoder));
     run_init_hook(&mut web, page);
@@ -328,7 +329,7 @@ pub struct Pumped {
     /// Mutações granulares acumuladas neste turno.
     pub mutations: Vec<DomMutation>,
     /// Navegação pedida (`location.href = ...`).
-    pub navigate: Option<String>,
+    pub navigate: Option<(String, bool)>,
     /// `navigate` é o envio de um formulário por `POST`: tipo e corpo.
     pub post: Option<rush_ipc::PostBody>,
     /// `window.open` e o que a página fez com as janelas dela, em ordem.
@@ -387,6 +388,7 @@ impl PageJs {
         local_storage: Vec<(String, String)>,
         waker: Arc<dyn Fn() + Send + Sync>,
         platform: Option<Arc<dyn rush_webapi::PlatformPort>>,
+        frame: Option<rush_webapi::frames::FrameSelf>,
     ) -> PageJs {
         let mut web = WebRuntime::new(
             page,
@@ -396,6 +398,7 @@ impl PageJs {
                 local_storage,
                 log: Some(Box::new(|m| eprintln!("{m}"))),
                 platform,
+                frame,
                 ..Options::default()
             },
         );
@@ -508,8 +511,8 @@ impl PageJs {
         let t4 = Instant::now();
         for n in web.take_nav_requests() {
             match n {
-                NavRequest::Load { url, .. } => {
-                    out.navigate = Some(url);
+                NavRequest::Load { url, replace } => {
+                    out.navigate = Some((url, replace));
                     out.post = None;
                 }
                 NavRequest::Post {
@@ -517,7 +520,7 @@ impl PageJs {
                     content_type,
                     body,
                 } => {
-                    out.navigate = Some(url);
+                    out.navigate = Some((url, false));
                     out.post = Some(rush_ipc::PostBody { content_type, body });
                 }
                 w @ (NavRequest::Window { .. } | NavRequest::WindowOp { .. }) => {

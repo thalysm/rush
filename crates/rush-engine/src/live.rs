@@ -2069,7 +2069,7 @@ fn content_max_alpha(list: &[DisplayItem], start: usize) -> f32 {
                 let m = gradient.stops.iter().map(|s| s.0.a).max().unwrap_or(0);
                 m as f32 / 255.0 * alpha
             }
-            DisplayItem::Image { .. } => return 1.0,
+            DisplayItem::Image { .. } | DisplayItem::Frame { .. } => return 1.0,
             DisplayItem::BoxShadow { shadow, .. } => shadow.color.a as f32 / 255.0,
             DisplayItem::Clip(_) => 0.0,
             DisplayItem::PushLayer(l) => {
@@ -2657,6 +2657,21 @@ mod tests {
         l.invalidate_children(&p, s);
         assert!(l.frame(&p, 20.0, view, &Mono).full);
         assert_eq!(y(&l, s), Some(150.0));
+    }
+
+    #[test]
+    fn value_of_a_field_is_drawn_without_any_style_change() {
+        let mut p = page("<body><input id=i placeholder=digite></body>");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let i = el(&p, "i");
+        let c = rush_dom::AttrChange::new("value", None, Some("ab"));
+        p.doc.set_attr(i, "value", "ab");
+        l.invalidate_change(&p, i, Some(&c));
+        assert!(l.needs_layout());
+        let c = rush_dom::AttrChange::new("data-x", None, Some("1"));
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        l.invalidate_change(&p, i, Some(&c));
+        assert!(!l.needs_layout());
     }
 
     #[test]
