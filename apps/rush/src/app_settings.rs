@@ -456,6 +456,7 @@ impl App {
             Action::NextWorkspace => self.cycle_workspace(1),
             Action::PrevWorkspace => self.cycle_workspace(-1),
             Action::Fullscreen => self.toggle_fullscreen(),
+            Action::Print => self.open_print(),
             Action::Devtools => self.toggle_devtools(),
         }
     }

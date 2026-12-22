@@ -33,6 +33,7 @@ mod other;
 use other as imp;
 
 mod desktop;
+pub mod print;
 pub mod shell;
 pub use desktop::{pick_folder_dialog, save_file_dialog, system_prefers_light};
 pub use shell::{

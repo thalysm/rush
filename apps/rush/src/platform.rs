@@ -72,6 +72,7 @@ pub fn route_of(method: &str) -> Route {
         || method.starts_with("media.")
         || method == "wakelock.set"
         || method == "storage.persist"
+        || method == "page.print"
     {
         Route::Window
     } else {
@@ -557,7 +558,11 @@ mod tests {
     #[test]
     fn user_decision_overrides_policy_and_revoke_returns_to_prompt() {
         let o = "https://decide.test";
-        set_decision(o, PermissionKind::Geolocation, Some(PermissionState::Granted));
+        set_decision(
+            o,
+            PermissionKind::Geolocation,
+            Some(PermissionState::Granted),
+        );
         let mut r = req(PermissionKind::Geolocation, true, false);
         r.origin = o.into();
         assert_eq!(ask(r.clone()), PermissionState::Granted);
@@ -565,7 +570,13 @@ mod tests {
         assert_eq!(ask(r), PermissionState::Denied);
         assert!(!decisions().contains_key(o));
         assert!(origin_ok("https://a.test") && origin_ok("http://a.test:81"));
-        for bad in ["https://a.test/", "about:settings", "null", "", "https://a b.test"] {
+        for bad in [
+            "https://a.test/",
+            "about:settings",
+            "null",
+            "",
+            "https://a b.test",
+        ] {
             assert!(!origin_ok(bad), "{bad}");
         }
     }

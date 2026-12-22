@@ -28,13 +28,14 @@ mod notify;
 mod overlay;
 mod perf;
 mod permissions;
-#[cfg(windows)]
-mod playready;
-mod policy;
-mod privileged;
 mod platform;
 mod platform_ipc;
 mod platform_ui;
+#[cfg(windows)]
+mod playready;
+mod policy;
+mod printing;
+mod privileged;
 #[cfg(windows)]
 mod protected_media;
 mod raster;
@@ -43,9 +44,9 @@ mod session;
 mod settings;
 mod shortcuts;
 mod storage;
+mod sw;
 mod tab_audio;
 mod theme;
-mod sw;
 mod ui;
 mod video;
 mod vstats;
@@ -191,6 +192,9 @@ fn main() {
             }
         }
         return;
+    }
+    if args.get(1).map(String::as_str) == Some("--pdf") {
+        run_cli("--pdf", headless::pdf(&args[2..], &fonts, &loader));
     }
     if args.get(1).map(String::as_str) == Some("--icon-sheet") {
         run_cli("--icon-sheet", icon_sheet::run(&args[2..], &fonts));

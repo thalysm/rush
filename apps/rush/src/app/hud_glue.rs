@@ -193,7 +193,15 @@ impl App {
     /// Estrela de favorito no campo de endereço.
     pub(super) fn paint_bookmark_star(&self, p: &mut Painter, g: &Geom, now: Instant) {
         let st = self.ui_anim.bookmark.state(now);
-        icons::draw_button(p, Icon::Star, g.bookmark, 17.0, self.cfg.theme.dim, &st, now);
+        icons::draw_button(
+            p,
+            Icon::Star,
+            g.bookmark,
+            17.0,
+            self.cfg.theme.dim,
+            &st,
+            now,
+        );
     }
 
     /// Lista de abas animada e o botão "Nova aba".

@@ -128,8 +128,12 @@ def um(nome, url, a, ref):
     if ref and not e_png.is_file():
         perfil = tempfile.mkdtemp(prefix="varredura-")
         rodar([str(ref), "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
-               f"--user-data-dir={perfil}", f"--window-size={W},{H}", "--timeout=12000",
-               f"--screenshot={e_png}", url], 60)
+               f"--user-data-dir={perfil}", f"--window-size={W},{H}", f"--screenshot={e_png.resolve()}", url], 60)
+        # O Edge grava o arquivo num processo filho, um pouco depois de sair.
+        for _ in range(20):
+            if e_png.is_file():
+                break
+            time.sleep(0.25)
         shutil.rmtree(perfil, ignore_errors=True)
     quadro = Image.new("RGB", (W * 2 + 20, H + 40), (30, 30, 36))
     d = ImageDraw.Draw(quadro)

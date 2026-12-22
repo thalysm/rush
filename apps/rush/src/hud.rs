@@ -1077,7 +1077,10 @@ mod tests {
         };
         let open = Geom::new(w, ht, 1, false, false, &m);
         let compact = Geom::new(w, ht, 1, true, false, &m);
-        assert_eq!(open.card.x, compact.card.x, "a borda que se move é a direita");
+        assert_eq!(
+            open.card.x, compact.card.x,
+            "a borda que se move é a direita"
+        );
         let input = |g, sidebar_open| HudInput {
             tabs: &tabs,
             active: 0,
@@ -1096,7 +1099,10 @@ mod tests {
         t += FRAME;
         h.sync(&input(&compact, false), t);
         let shift = h.card_shift(card_edge(&compact));
-        assert!(shift < -100.0, "cartão começa recolhido à esquerda: {shift}");
+        assert!(
+            shift < -100.0,
+            "cartão começa recolhido à esquerda: {shift}"
+        );
         let (sg, floating) = h.sidebar_geom(&compact, w, ht, true).expect("barra saindo");
         assert!(!floating);
         let p = sg.panel.unwrap();
@@ -1117,7 +1123,10 @@ mod tests {
         h.sync(&inp, t);
         let (sg, floating) = h.sidebar_geom(&peek, w, ht, true).expect("barra entrando");
         assert!(floating);
-        assert!(sg.panel.unwrap().x > peek.panel.unwrap().x, "vem da direita");
+        assert!(
+            sg.panel.unwrap().x > peek.panel.unwrap().x,
+            "vem da direita"
+        );
     }
 
     #[test]

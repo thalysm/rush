@@ -161,7 +161,9 @@ fn to_ipc(cmd: MediaCmd) -> MediaCommandKind {
         MediaCmd::MseEnd(b) => MediaCommandKind::MseEnd(b),
         MediaCmd::SetPlaybackRate(r) => MediaCommandKind::SetPlaybackRate(r),
         MediaCmd::SetMediaKeys(k) => MediaCommandKind::SetMediaKeys(k),
-        other => other.into_protected_ipc().expect("comando do caminho protegido"),
+        other => other
+            .into_protected_ipc()
+            .expect("comando do caminho protegido"),
     }
 }
 
