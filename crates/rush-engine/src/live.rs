@@ -235,6 +235,34 @@ fn tag_prop(p: TagProp) -> Prop {
     }
 }
 
+/// O layout lê este atributo direto do documento: ele muda o que se desenha
+/// (o texto de um campo, a marca de uma caixa) sem mudar estilo nenhum.
+fn draws_attr(name: &str) -> bool {
+    [
+        "value",
+        "placeholder",
+        "checked",
+        "selected",
+        "type",
+        "size",
+        "rows",
+        "cols",
+        "colspan",
+        "rowspan",
+        "start",
+        "src",
+        "srcset",
+        "poster",
+        "controls",
+        "alt",
+        "width",
+        "height",
+        "label",
+    ]
+    .iter()
+    .any(|a| name.eq_ignore_ascii_case(a))
+}
+
 impl Live {
     /// Estilos, animações (começando em `now`) e layout de `page`.
     pub fn new(page: &Page, width: f32, height: f32, m: &dyn TextMeasurer, now: f64) -> Live {
@@ -363,6 +391,9 @@ impl Live {
     ) {
         let doc = &page.doc;
         self.layout_cache.invalidate_node(doc, node);
+        if detail.is_some_and(|d| draws_attr(&d.name)) {
+            self.stale = true;
+        }
         let style_only = detail.is_some_and(|d| d.name.eq_ignore_ascii_case("style"));
         let scope = if self.sheets_changed {
             // A cascata inteira já vem aí.
@@ -2568,6 +2599,21 @@ mod tests {
         l.invalidate_children(&p, s);
         assert!(l.frame(&p, 20.0, view, &Mono).full);
         assert_eq!(y(&l, s), Some(150.0));
+    }
+
+    #[test]
+    fn value_of_a_field_is_drawn_without_any_style_change() {
+        let mut p = page("<body><input id=i placeholder=digite></body>");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let i = el(&p, "i");
+        let c = rush_dom::AttrChange::new("value", None, Some("ab"));
+        p.doc.set_attr(i, "value", "ab");
+        l.invalidate_change(&p, i, Some(&c));
+        assert!(l.needs_layout());
+        let c = rush_dom::AttrChange::new("data-x", None, Some("1"));
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        l.invalidate_change(&p, i, Some(&c));
+        assert!(!l.needs_layout());
     }
 
     #[test]
