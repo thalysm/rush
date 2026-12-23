@@ -850,7 +850,7 @@
 
   // ---------------------------------------------------------- navigator
   // O mesmo de `rush_net::user_agent()`: Rush se apresenta como Rush.
-  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Rush/0.1.0';
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Rush/@versao@';
   var brands = [{ brand: 'Rush', version: '0' }, { brand: 'Not_A Brand', version: '24' }];
   // Estado interno das interfaces abaixo (fora do alcance dos scripts).
   var priv = new WeakMap();
@@ -948,7 +948,7 @@
     connection: { effectiveType: '4g', rtt: 50, downlink: 10, saveData: false, addEventListener: function () {}, removeEventListener: function () {} },
     userAgentData: {
       brands: brands, mobile: false, platform: 'Windows',
-      getHighEntropyValues: function () { return resolved({ brands: brands, mobile: false, platform: 'Windows', platformVersion: '15.0.0', architecture: 'x86', bitness: '64', model: '', uaFullVersion: '0.1.0', fullVersionList: brands }); },
+      getHighEntropyValues: function () { return resolved({ brands: brands, mobile: false, platform: 'Windows', platformVersion: '15.0.0', architecture: 'x86', bitness: '64', model: '', uaFullVersion: '@versao@', fullVersionList: brands }); },
       toJSON: function () { return { brands: brands, mobile: false, platform: 'Windows' }; }
     },
     permissions: permissionsObj,

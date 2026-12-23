@@ -621,7 +621,7 @@ fn navigator_and_window_interfaces() {
             "navigator instanceof Navigator",
             "Object.getOwnPropertyNames(navigator).length === 0",
             "Object.prototype.toString.call(navigator) === '[object Navigator]'",
-            "navigator.userAgent.indexOf('Rush/') > 0",
+            concat!("navigator.userAgent.endsWith(' Rush/", env!("CARGO_PKG_VERSION"), "')"),
             "(function () { try { Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get.call({}); } catch (e) { return e instanceof TypeError; } })()",
             "navigator.plugins instanceof PluginArray && navigator.plugins.length === 0",
             "navigator.mimeTypes instanceof MimeTypeArray && navigator.mimeTypes.length === 0",

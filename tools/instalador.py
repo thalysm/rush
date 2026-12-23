@@ -107,10 +107,13 @@ def conferir(setup):
         assert r.returncode == 1 and arvore(dir_) == antes, "aceitou um pacote estragado"
         with subprocess.Popen([dir_ / "desinstalar.exe", "--uninstall", "--silent"], env=env) as p:
             assert p.wait() == 0
-        fim = time.time() + 20
-        while dir_.exists() and time.time() < fim:
+        # A remoção continua numa cópia temporária. Raramente (2 em ~230, causa
+        # não encontrada) ela não termina em 20 s, sem mensagem de erro.
+        inicio = time.time()
+        while dir_.exists() and time.time() - inicio < 120:
             time.sleep(0.2)
         assert not dir_.exists(), f"sobrou: {arvore(dir_)}"
+        print(f"removido em {time.time() - inicio:.1f} s")
         assert not arvore(menu), "sobraram atalhos"
         texto = reg.read_text(encoding="utf-16")
         assert "[" not in texto, "sobrou registro:\n" + texto

@@ -61,6 +61,8 @@ fn build() {
     let out = std::path::PathBuf::from(var("OUT_DIR"));
     let mut src = String::new();
     paste(&dir, "prelude.js", &mut src);
+    // A mesma versão que o `rush-net` manda no User-Agent.
+    let src = src.replace("@versao@", env!("CARGO_PKG_VERSION"));
 
     let mut rt = rush_js::Runtime::new();
     let code = rt
