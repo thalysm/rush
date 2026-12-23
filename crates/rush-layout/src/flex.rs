@@ -229,11 +229,11 @@ impl<'a> Lay<'a> {
             (v - own - pad + s.padding[LEFT].or_zero(w) + s.padding[RIGHT].or_zero(w)).max(bp)
         };
         let align = s.align_self.unwrap_or(cs.align_items);
+        let stretch = line_h.filter(|_| {
+            align == Align::Stretch && s.height.is_auto() && !auto[TOP] && !auto[BOTTOM]
+        });
         let content = if self.is_replaced(it.node) {
             // Imagem esticada na altura da linha mantém a proporção.
-            let stretch = line_h.filter(|_| {
-                align == Align::Stretch && s.height.is_auto() && !auto[TOP] && !auto[BOTTOM]
-            });
             let force = Force {
                 h: stretch.map(|h| (h - m[TOP] - m[BOTTOM]).max(0.0)),
                 ..Force::default()
@@ -241,6 +241,9 @@ impl<'a> Lay<'a> {
             bp + self.replaced_size(it.node, s, w, self.cb_h, force).0
         } else if let (Some(ar), Some(h)) = (s.aspect_ratio, resolve_h(s.height, self.cb_h)) {
             to_b(h * ar)
+        } else if let (Some(ar), Some(h)) = (s.aspect_ratio, stretch) {
+            // Esticado na altura da linha, a proporção dá a largura.
+            (h - m[TOP] - m[BOTTOM]).max(0.0) * ar
         } else {
             px_edges(max_c)
         };
@@ -269,7 +272,7 @@ impl<'a> Lay<'a> {
             shrink: s.flex_shrink,
             frozen: false,
             align,
-            h_auto: s.height.is_auto() && s.aspect_ratio.is_none(),
+            h_auto: s.height.is_auto(),
         }
     }
 
@@ -676,7 +679,12 @@ impl<'a> Lay<'a> {
         let (al, ar) = (cs.margin[LEFT].is_auto(), cs.margin[RIGHT].is_auto());
         let room = (w - m[LEFT] - m[RIGHT]).max(0.0);
         let stretch = align == Align::Stretch && !al && !ar && !self.is_replaced(it.node);
-        let bw = if cs.width == Len::Auto && stretch && cs.aspect_ratio.is_none() {
+        // Numa grade, a altura pedida dá a largura pela proporção; numa
+        // coluna flex o item estica do mesmo jeito.
+        let sized = self.style(container).is_some_and(|s| s.display.is_grid())
+            && cs.aspect_ratio.is_some()
+            && matches!(cs.height, Len::Px(_));
+        let bw = if cs.width == Len::Auto && stretch && !sized {
             let bp = cs.border_width[LEFT]
                 + cs.border_width[RIGHT]
                 + cs.padding[LEFT].or_zero(w)

@@ -3,10 +3,10 @@
 //! cópia do documento, com o texto de `content` já resolvido (contadores,
 //! aspas e `attr()`).
 
-use rush_dom::{Document, NodeId};
+use rush_dom::{Document, NodeData, NodeId};
 
 use crate::ext::{format_counter, ContentItem};
-use crate::{ComputedStyle, Display, Styles, TAG_TEXT};
+use crate::{ComputedStyle, Display, Float, Styles, TAG_TEXT};
 
 /// Tag dos elementos gerados para `::before`/`::after`.
 pub const PSEUDO_TAG: &str = "rush-pseudo";
@@ -28,13 +28,20 @@ struct Gen<'a> {
 }
 
 impl Styles {
-    /// Algum elemento tem `::before`/`::after` gerado?
+    /// Algum elemento tem `::before`/`::after`/`::backdrop` gerado?
     pub fn has_generated(&self) -> bool {
         self.table.iter().any(|s| {
             s.pseudo
                 .as_ref()
-                .is_some_and(|p| p.before.is_some() || p.after.is_some())
+                .is_some_and(|p| p.before.is_some() || p.after.is_some() || p.backdrop.is_some())
         })
+    }
+
+    /// Alguém está na camada de cima ([`crate::top_layer`])?
+    pub fn has_top_layer(&self) -> bool {
+        self.table
+            .iter()
+            .any(|s| s.ext.as_deref().is_some_and(|e| e.top.is_some()))
     }
 
     /// Estilo novo para `id` (que pode estar além do fim do mapa).
@@ -61,7 +68,8 @@ impl Styles {
 /// filho do dono. `None` quando nada disso existe (o caso comum: nada é
 /// copiado).
 pub fn materialize_pseudos(doc: &Document, styles: &Styles) -> Option<(Document, Styles)> {
-    if !styles.has_generated() && !doc.has_shadows() {
+    let loose = has_loose_cells(doc, styles);
+    if !loose && !styles.has_generated() && !doc.has_shadows() {
         return None;
     }
     let mut g = Gen {
@@ -76,7 +84,42 @@ pub fn materialize_pseudos(doc: &Document, styles: &Styles) -> Option<(Document,
         flatten(doc, styles, &mut g.out);
     }
     g.walk(NodeId::ROOT);
+    if loose {
+        g.wrap_cells();
+    }
     Some((g.out, g.styles))
+}
+
+/// Peça de tabela (linha, grupo ou célula).
+fn table_part(s: Option<&ComputedStyle>) -> bool {
+    s.is_some_and(|s| {
+        matches!(
+            s.display,
+            Display::TableCell | Display::TableRow | Display::TableRowGroup
+        ) && !s.is_out_of_flow()
+            && s.float == Float::None
+    })
+}
+
+/// O pai já é uma tabela, uma peça dela, ou dá outra caixa aos filhos.
+fn holds_parts(s: &ComputedStyle) -> bool {
+    matches!(
+        s.display,
+        Display::Table | Display::TableRow | Display::TableRowGroup | Display::Contents
+    ) || s.display.is_flex()
+        || s.display.is_grid()
+}
+
+/// Alguma peça de tabela está fora de uma tabela?
+fn has_loose_cells(doc: &Document, st: &Styles) -> bool {
+    st.table.iter().any(|s| table_part(Some(s)))
+        && (0..st.map.len()).map(|i| NodeId(i as u32)).any(|n| {
+            table_part(st.get(n))
+                && doc
+                    .parent(n)
+                    .and_then(|p| st.get(p))
+                    .is_some_and(|p| !holds_parts(p))
+        })
 }
 
 /// Monta em `out` (cópia de `doc`) a árvore achatada. Quem vai para onde sai
@@ -137,6 +180,67 @@ fn flatten(doc: &Document, st: &Styles, out: &mut Document) {
 }
 
 impl Gen<'_> {
+    /// Peças de tabela soltas ganham uma tabela anônima em volta (CSS 2.1,
+    /// 17.2.1): `<span>` e `<p>` com `display: table-cell` num `<div>` ficam
+    /// lado a lado.
+    fn wrap_cells(&mut self) {
+        let nodes: Vec<NodeId> = self.out.descendants(NodeId::ROOT).collect();
+        for p in nodes {
+            let Some(ps) = self.styles.get(p).filter(|s| !holds_parts(s)) else {
+                continue;
+            };
+            if self.out.element(p).is_none() {
+                continue;
+            }
+            let kids: Vec<NodeId> = self.out.children(p).collect();
+            if !kids.iter().any(|&k| self.is_part(k)) {
+                continue;
+            }
+            let mut style = ComputedStyle::inherit_from(ps);
+            // Sem `border-style`, a largura inicial (`medium`) não conta.
+            style.border_width = [0.0; 4];
+            style.display = Display::Table;
+            let mut i = 0;
+            while i < kids.len() {
+                if !self.is_part(kids[i]) {
+                    i += 1;
+                    continue;
+                }
+                // Até a última peça do trecho; espaços entre elas não contam.
+                let mut end = i + 1;
+                for (j, &k) in kids.iter().enumerate().skip(i + 1) {
+                    if self.is_part(k) {
+                        end = j + 1;
+                    } else {
+                        let gap = match self.out.data(k) {
+                            NodeData::Text(t) => t.trim().is_empty(),
+                            NodeData::Element(_) => self
+                                .styles
+                                .get(k)
+                                .is_some_and(|s| s.display == Display::None),
+                            _ => true,
+                        };
+                        if !gap {
+                            break;
+                        }
+                    }
+                }
+                let table = self.out.create_element(PSEUDO_TAG);
+                self.out.insert_before(p, table, Some(kids[i]));
+                for &k in &kids[i..end] {
+                    self.out.detach(k);
+                    self.out.append(table, k);
+                }
+                self.styles.put(table, style.clone());
+                i = end;
+            }
+        }
+    }
+
+    fn is_part(&self, n: NodeId) -> bool {
+        self.out.element(n).is_some() && table_part(self.styles.get(n))
+    }
+
     fn walk(&mut self, n: NodeId) {
         let st = self.st;
         let children: Vec<NodeId> = self.out.children(n).collect();
@@ -148,6 +252,12 @@ impl Gen<'_> {
         // que a seção em volta incrementou).
         if let Some(s) = style.filter(|_| shown) {
             self.counter_ops(s, parent);
+            // Filho do dono: um clique no fundo é um clique no diálogo.
+            if let Some(b) = s.pseudo.as_ref().and_then(|p| p.backdrop.as_ref()) {
+                let el = self.out.create_element(PSEUDO_TAG);
+                self.out.insert_before(n, el, before_pos);
+                self.styles.put(el, b.clone());
+            }
             if let Some(b) = s.pseudo.as_ref().and_then(|p| p.before.as_ref()) {
                 self.generate(n, s, b, before_pos);
             }

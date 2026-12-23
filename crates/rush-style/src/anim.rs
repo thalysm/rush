@@ -71,7 +71,7 @@ pub fn compute_styles_hover(
 /// inclusive dentro de `:is()`/`:where()`/`:not()` (o `group-hover:` do
 /// Tailwind marca o `.group`, não o alvo).
 pub fn hover_sensitive(doc: &Document, author: &[Stylesheet], ctx: &StyleContext) -> Vec<NodeId> {
-    hover_sensitive_in(doc, author, ctx, doc.descendants(NodeId::ROOT))
+    HoverIndex::new(author).sensitive_in(doc, ctx, doc.descendants(NodeId::ROOT))
 }
 
 /// Compostos de `sel` que levam `:hover`.
@@ -181,49 +181,6 @@ pub fn shadow_hover_affected(doc: &Document, flipped: &[NodeId]) -> Vec<NodeId> 
         .collect()
 }
 
-/// Como [`hover_sensitive`], só entre `nodes` (os que mudaram desde o
-/// último cálculo: o resto do conjunto continua valendo).
-pub fn hover_sensitive_in(
-    doc: &Document,
-    author: &[Stylesheet],
-    ctx: &StyleContext,
-    nodes: impl Iterator<Item = NodeId>,
-) -> Vec<NodeId> {
-    let env = MediaEnv {
-        width: ctx.viewport_w,
-        height: ctx.viewport_h,
-        dark: ctx.dark,
-    };
-    let mut compounds: Vec<&rush_css::Compound> = Vec::new();
-    for sheet in author {
-        for rule in sheet.rules.iter() {
-            if rule.media.as_ref().is_some_and(|m| !m.matches(&env)) {
-                continue;
-            }
-            for sel in &rule.selectors {
-                hover_walk(sel, &mut compounds);
-            }
-        }
-    }
-    if compounds.is_empty() {
-        return Vec::new();
-    }
-    // Compostos repetidos (o mesmo `.group` em dezenas de regras) uma vez só.
-    let mut uniq: Vec<&rush_css::Compound> = Vec::new();
-    for c in compounds {
-        if !uniq.contains(&c) {
-            uniq.push(c);
-        }
-    }
-    HOVER_ALL.with(|a| a.set(true));
-    let out = nodes
-        .filter(|&n| doc.element(n).is_some())
-        .filter(|&n| uniq.iter().any(|c| crate::match_compound(doc, c, n)))
-        .collect();
-    HOVER_ALL.with(|a| a.set(false));
-    out
-}
-
 /// Como [`compute_styles_hover`], com a memória para [`restyle_hover`].
 pub fn compute_styles_hover_memo(
     doc: &Document,
@@ -295,6 +252,80 @@ struct HoverRule {
 #[derive(Clone, Debug, Default)]
 pub struct HoverIndex {
     rules: Vec<HoverRule>,
+    /// As regras pelo sujeito e pelo composto com `:hover`.
+    by_subject: Near,
+    by_hovered: Near,
+    /// Os compostos com `:hover`, cada um com a `@media` em volta.
+    compounds: Vec<(rush_css::Compound, Option<Arc<rush_css::Media>>)>,
+    by_compound: Near,
+}
+
+/// Compostos pelo que um elemento precisa ter para casar com eles (um id,
+/// uma classe...), como o índice da cascata: um site em Tailwind tem centenas
+/// de regras com `:hover`, e comparar cada elemento com todas custava até 1 s
+/// quando milhares deles entravam de uma vez.
+#[derive(Clone, Debug, Default)]
+struct Near {
+    id: Keyed,
+    class: Keyed,
+    tag: Keyed,
+    attr: Keyed,
+    root: Vec<u32>,
+    any: Vec<u32>,
+}
+
+type Keyed = crate::fx::FxMap<Box<str>, Vec<u32>>;
+
+impl Near {
+    fn add(&mut self, c: &rush_css::Compound, i: u32) {
+        let Some(list) = crate::buckets(c, &Default::default()) else {
+            self.any.push(i);
+            return;
+        };
+        for b in list {
+            let v = match b {
+                crate::Bucket::Id(k) => self.id.entry(k).or_default(),
+                crate::Bucket::Class(k) => self.class.entry(k).or_default(),
+                crate::Bucket::Tag(k) => self.tag.entry(k).or_default(),
+                crate::Bucket::Attr(k) => self.attr.entry(k).or_default(),
+                crate::Bucket::Root => &mut self.root,
+            };
+            v.push(i);
+        }
+    }
+
+    /// Os que entrariam na mesma lista que `c`: um igual a ele está aqui.
+    fn like(&self, c: &rush_css::Compound) -> &[u32] {
+        let first = crate::buckets(c, &Default::default()).map(|l| l.into_iter().next());
+        match first {
+            None => Some(&self.any),
+            Some(None) => None,
+            Some(Some(b)) => match &b {
+                crate::Bucket::Id(k) => self.id.get(k),
+                crate::Bucket::Class(k) => self.class.get(k),
+                crate::Bucket::Tag(k) => self.tag.get(k),
+                crate::Bucket::Attr(k) => self.attr.get(k),
+                crate::Bucket::Root => Some(&self.root),
+            },
+        }
+        .map_or(&[], Vec::as_slice)
+    }
+
+    /// `f` com cada composto que `n` talvez case (um deles pode vir repetido)
+    /// até ela devolver `true`.
+    fn any(&self, doc: &Document, n: NodeId, mut f: impl FnMut(u32) -> bool) -> bool {
+        let Some(el) = doc.element(n) else {
+            return false;
+        };
+        let mut hit = |l: Option<&Vec<u32>>| l.is_some_and(|l| l.iter().any(|&i| f(i)));
+        let root = !self.root.is_empty() && doc.parent(n) == Some(NodeId::ROOT);
+        hit(Some(&self.any))
+            || root && hit(Some(&self.root))
+            || !self.id.is_empty() && el.id().is_some_and(|k| hit(self.id.get(k)))
+            || !self.class.is_empty() && el.classes().any(|k| hit(self.class.get(k)))
+            || hit(self.tag.get(&*el.tag))
+            || !self.attr.is_empty() && el.attrs.iter().any(|a| hit(self.attr.get(&*a.name)))
+    }
 }
 
 impl HoverIndex {
@@ -306,8 +337,8 @@ impl HoverIndex {
 
     /// Acrescenta as regras de folhas novas.
     pub fn extend(&mut self, author: &[Stylesheet]) {
-        let rules = &mut self.rules;
         let mut sites = Vec::new();
+        let mut inner = Vec::new();
         for sheet in author {
             for rule in sheet.rules.iter() {
                 let layer = rule.declarations.iter().any(|d| {
@@ -324,6 +355,17 @@ impl HoverIndex {
                         || (d.name.starts_with("--") && d.name.contains("color"))
                 });
                 for sel in &rule.selectors {
+                    hover_walk(sel, &mut inner);
+                    for c in inner.drain(..) {
+                        let entry = (c, &rule.media);
+                        let old = self.by_compound.like(c).iter();
+                        let known = old.map(|&i| &self.compounds[i as usize]);
+                        if known.into_iter().any(|(o, m)| (o, m) == entry) {
+                            continue;
+                        }
+                        self.by_compound.add(c, self.compounds.len() as u32);
+                        self.compounds.push((c.clone(), rule.media.clone()));
+                    }
                     sites.clear();
                     hover_sites(sel, &mut sites);
                     for &(c, reach) in &sites {
@@ -334,15 +376,22 @@ impl HoverIndex {
                             layer,
                             color,
                         };
-                        let same = rules.iter_mut().find(|o| {
+                        let same = self.by_subject.like(&r.subject).iter().find(|&&i| {
+                            let o = &self.rules[i as usize];
                             o.reach == r.reach && o.hovered == r.hovered && o.subject == r.subject
                         });
                         match same {
-                            Some(o) => {
+                            Some(&i) => {
+                                let o = &mut self.rules[i as usize];
                                 o.layer |= r.layer;
                                 o.color |= r.color;
                             }
-                            None => rules.push(r),
+                            None => {
+                                let i = self.rules.len() as u32;
+                                self.by_subject.add(&r.subject, i);
+                                self.by_hovered.add(&r.hovered, i);
+                                self.rules.push(r);
+                            }
                         }
                     }
                 }
@@ -368,21 +417,19 @@ impl HoverIndex {
         nodes: impl Iterator<Item = NodeId>,
     ) -> (Vec<NodeId>, Vec<NodeId>) {
         let (mut layer, mut color) = (Vec::new(), Vec::new());
-        let rules: Vec<&HoverRule> = self.rules.iter().filter(|r| r.layer || r.color).collect();
-        if rules.is_empty() {
+        if self.rules.is_empty() {
             return (layer, color);
         }
         for n in nodes {
-            if doc.element(n).is_none() {
-                continue;
-            }
             let (mut l, mut c) = (false, false);
-            for r in &rules {
+            self.by_subject.any(doc, n, |i| {
+                let r = &self.rules[i as usize];
                 if (r.layer && !l || r.color && !c) && crate::static_match(doc, &r.subject, n) {
                     l |= r.layer;
                     c |= r.color;
                 }
-            }
+                l && c
+            });
             if l {
                 layer.push(n);
             }
@@ -393,6 +440,36 @@ impl HoverIndex {
         (layer, color)
     }
 
+    /// Os de `nodes` cujo `:hover` pode mudar algum estilo.
+    pub fn sensitive_in(
+        &self,
+        doc: &Document,
+        ctx: &StyleContext,
+        nodes: impl Iterator<Item = NodeId>,
+    ) -> Vec<NodeId> {
+        let env = MediaEnv {
+            width: ctx.viewport_w,
+            height: ctx.viewport_h,
+            dark: ctx.dark,
+        };
+        let media = |(_, m): &(_, Option<Arc<rush_css::Media>>)| {
+            m.as_ref().map_or(true, |m| m.matches(&env))
+        };
+        let on: Vec<bool> = self.compounds.iter().map(media).collect();
+        if !on.contains(&true) {
+            return Vec::new();
+        }
+        HOVER_ALL.with(|a| a.set(true));
+        let hit = |i: u32, n| {
+            on[i as usize] && crate::match_compound(doc, &self.compounds[i as usize].0, n)
+        };
+        let out = nodes
+            .filter(|&n| self.by_compound.any(doc, n, |i| hit(i, n)))
+            .collect();
+        HOVER_ALL.with(|a| a.set(false));
+        out
+    }
+
     /// Elementos a recalcular quando os de `flipped` entram ou saem do
     /// hover (em ordem de documento).
     pub fn affected(&self, doc: &Document, flipped: &[NodeId]) -> Vec<NodeId> {
@@ -401,9 +478,10 @@ impl HoverIndex {
             let mut itself = false;
             let mut deep: Vec<&HoverRule> = Vec::new();
             let mut wide = false;
-            for r in &self.rules {
+            self.by_hovered.any(doc, e, |i| {
+                let r = &self.rules[i as usize];
                 if !crate::static_match(doc, &r.hovered, e) {
-                    continue;
+                    return false;
                 }
                 match r.reach {
                     Reach::Itself => itself = true,
@@ -413,7 +491,8 @@ impl HoverIndex {
                         deep.push(r);
                     }
                 }
-            }
+                false
+            });
             if itself || !deep.is_empty() {
                 out.push(e);
             }
@@ -2484,5 +2563,73 @@ mod tests {
             }
             cur = next;
         }
+    }
+
+    /// O índice acha os mesmos elementos que comparar cada um com todas as
+    /// regras.
+    #[test]
+    fn hover_index_agrees_with_checking_every_rule() {
+        let doc = rush_html::parse(
+            "<div id=top class='group card'><a class='x y' href=1>a</a><a>b</a>\
+             <p data-k=v class=y>c</p><button type=submit>d</button><i class=off>e</i></div>\
+             <section class='card big'><a class=x>f</a><b id=only>g</b></section>",
+        );
+        let sheets = [
+            parse_stylesheet(
+                "#only:hover{color:red} .x.y:hover{opacity:0} a:hover{color:red}\
+                 .group:hover .y{transform:none} [data-k]:hover{color:blue}\
+                 [type=submit]:hover{color:blue} .card:hover > a{color:red}\
+                 :is(#top,.big):hover{filter:blur(1px)} :where(p,b):hover{opacity:.5}\
+                 a:hover + p{color:red} :root:hover{color:red}\
+                 @media (min-width:5000px){.off:hover{color:red}}",
+            ),
+            parse_stylesheet("a:hover{color:green} button:not(:hover){color:red}"),
+        ];
+        let c = StyleContext {
+            viewport_w: 800.0,
+            viewport_h: 600.0,
+            dark: false,
+        };
+        let idx = HoverIndex::new(&sheets);
+        let all: Vec<NodeId> = doc.descendants(NodeId::ROOT).collect();
+        let env = MediaEnv {
+            width: 800.0,
+            height: 600.0,
+            dark: false,
+        };
+        let mut compounds = Vec::new();
+        for r in sheets.iter().flat_map(|s| s.rules.iter()) {
+            if r.media.as_ref().map_or(true, |m| m.matches(&env)) {
+                r.selectors
+                    .iter()
+                    .for_each(|s| hover_walk(s, &mut compounds));
+            }
+        }
+        HOVER_ALL.with(|a| a.set(true));
+        let want: Vec<NodeId> = all
+            .iter()
+            .copied()
+            .filter(|&n| compounds.iter().any(|c| crate::match_compound(&doc, c, n)))
+            .collect();
+        HOVER_ALL.with(|a| a.set(false));
+        assert_eq!(idx.sensitive_in(&doc, &c, all.iter().copied()), want);
+        assert!(want.len() > 6, "{want:?}");
+
+        let subjects = |on: fn(&HoverRule) -> bool| -> Vec<NodeId> {
+            let hit = |n: &NodeId| {
+                let mut rules = idx.rules.iter().filter(|r| on(r));
+                doc.element(*n).is_some()
+                    && rules.any(|r| crate::static_match(&doc, &r.subject, *n))
+            };
+            all.iter().copied().filter(hit).collect()
+        };
+        let (layers, _) = idx.paint_subjects(&doc);
+        assert_eq!(layers, subjects(|r| r.layer));
+        // Regras repetidas entre folhas viram uma só.
+        let a = idx
+            .rules
+            .iter()
+            .filter(|r| r.subject.tag.as_deref() == Some("a"));
+        assert_eq!(a.filter(|r| r.reach == Reach::Itself).count(), 1);
     }
 }

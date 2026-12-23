@@ -88,7 +88,15 @@ impl Ns {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Imagem escolhida entre as candidatas de um `srcset` ou `<picture>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImgSource {
+    pub url: Box<str>,
+    /// Px da imagem por px CSS do tamanho natural.
+    pub density: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ElementData {
     /// Nome da tag. Em minúsculas para HTML e SVG (a grafia com maiúsculas do
     /// SVG, `linearGradient`, é refeita na saída por [`svg_tag_case`]); em
@@ -96,6 +104,9 @@ pub struct ElementData {
     pub tag: Box<str>,
     pub attrs: Vec<Attr>,
     pub ns: Ns,
+    /// Num `<img>` com candidatas, a que vale ([`Document::set_source`]);
+    /// sem ela, o `src`.
+    pub source: Option<Box<ImgSource>>,
 }
 
 impl ElementData {
@@ -104,6 +115,7 @@ impl ElementData {
             tag: tag.into(),
             attrs: Vec::new(),
             ns: Ns::Html,
+            source: None,
         }
     }
 
@@ -112,6 +124,7 @@ impl ElementData {
             tag: tag.into(),
             attrs: Vec::new(),
             ns,
+            source: None,
         }
     }
 
@@ -198,7 +211,7 @@ pub fn doctype_parts(data: &str) -> (&str, &str, &str) {
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NodeData {
     Document,
     Doctype(Box<str>),
@@ -737,6 +750,22 @@ impl Document {
             NodeData::Element(e) => Some(e),
             _ => None,
         }
+    }
+
+    /// Troca a imagem escolhida de um `<img>`: vale como trocar o `srcset`.
+    pub fn set_source(&mut self, id: NodeId, source: Option<ImgSource>) {
+        if let NodeData::Element(e) = self.data.get_mut(id) {
+            e.source = source.map(Box::new);
+        }
+        self.epoch += 1;
+        self.log(Change::Attr {
+            node: id,
+            style: false,
+            detail: Some(Box::new(AttrChange {
+                name: "srcset".into(),
+                tokens: Vec::new(),
+            })),
+        });
     }
 
     pub fn tag(&self, id: NodeId) -> Option<&str> {

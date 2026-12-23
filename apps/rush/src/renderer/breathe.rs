@@ -18,9 +18,17 @@ use rush_webapi::breathe;
 use super::{Event, Renderer};
 use crate::js::PageJs;
 
-/// Mais que isto sem um quadro e a rolagem parece travada: o próximo respiro
-/// acontece mesmo sem evento novo.
-const STEP: Duration = Duration::from_millis(4);
+/// Mais que isto sem um quadro e a rolagem parece travada, por mais que ele
+/// custe.
+const MAX_STEP: Duration = Duration::from_millis(33);
+
+/// Do começo de um quadro ao do seguinte: nunca mais do que a tela mostra, e
+/// dois terços do tempo ficam para o script (a 250 quadros por segundo, um
+/// de 1 s demorava 5 s para acabar).
+fn step(interval_ms: f64, cost: Duration) -> Duration {
+    let screen = Duration::from_secs_f64(interval_ms.clamp(4.0, 33.0) / 1000.0);
+    screen.max(cost * 3).min(MAX_STEP)
+}
 
 /// O que chegou do navegador não pode esperar o script acabar.
 pub(super) fn urgent(m: &ToRenderer) -> bool {
@@ -130,9 +138,12 @@ impl Renderer {
         if self.can_frame() {
             let now = self.now();
             let moving = self.page.as_ref().is_some_and(|p| p.scroll.animating());
-            if (moving || self.scrolled()) && self.last_breath.elapsed() >= STEP {
-                self.last_breath = Instant::now();
+            let step = step(self.clock.interval, self.breath_cost);
+            if (moving || self.scrolled()) && self.last_breath.elapsed() >= step {
+                let t0 = Instant::now();
+                self.last_breath = t0;
                 self.render(now);
+                self.breath_cost = t0.elapsed();
             } else if moving {
                 breathe::ask();
             }
@@ -151,5 +162,21 @@ impl Renderer {
             let y = if b.fixed { y } else { y + p.scroll_y };
             b.max[1] > 0.0 && b.rect.contains(x, y)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_keep_most_of_the_time() {
+        let ms = |v: u64| Duration::from_millis(v);
+        // 60 Hz e quadro barato: o ritmo da tela.
+        assert!(step(1000.0 / 60.0, ms(1)) >= ms(16));
+        assert!(step(1000.0 / 60.0, ms(1)) < ms(17));
+        // Quadro caro: três vezes o custo, até o limite.
+        assert_eq!(step(7.0, ms(4)), ms(12));
+        assert_eq!(step(7.0, ms(40)), MAX_STEP);
     }
 }

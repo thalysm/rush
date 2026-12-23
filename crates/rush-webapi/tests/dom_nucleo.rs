@@ -118,6 +118,7 @@ fn listas_vivas_e_atributos() {
             ("p.dataset.fooBar + ('fooBar' in p.dataset)", "1true"),
             ("p.getAttributeNode('id') === p.attributes.id", "true"),
             ("String(document.querySelectorAll('p')) + String(u.children)", "[object NodeList][object HTMLCollection]"),
+            ("var ps = document.querySelectorAll('p'), n = ps.length, m = --ps.length; [n - m, ps.length - n, !!ps[m]].join()", "1,0,true"),
         ],
     );
 }

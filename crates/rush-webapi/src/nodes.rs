@@ -161,6 +161,7 @@ pub(crate) fn context_of(s: &State, id: NodeId) -> ElementData {
         Some(e) => ElementData {
             tag: e.tag.clone(),
             ns: e.ns.clone(),
+            source: None,
             attrs: e
                 .attrs
                 .iter()
@@ -1132,6 +1133,8 @@ pub(crate) fn static_list(rt: &mut Runtime, ids: &[NodeId]) -> Value {
 fn static_list_as(rt: &mut Runtime, ids: &[NodeId], proto: Option<Root>) -> Value {
     let vals: Vec<Value> = ids.iter().map(|&n| wrap(rt, n)).collect();
     let arr = rt.new_array(&vals);
+    // `--lista.length` não encurta a lista.
+    E::lock_length(rt, arr);
     if let Some(p) = proto.map(|r| rt.rooted(r)) {
         E::set_prototype(rt, arr, p);
     }

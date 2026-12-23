@@ -95,6 +95,12 @@ pub fn define_const(rt: &mut Runtime, obj: Value, name: &str, v: Value) {
     rt.define_data(o, k, v, ENUMERABLE);
 }
 
+/// Fixa o tamanho e os elementos do array `obj` (atribuir a eles não muda nada).
+pub fn lock_length(rt: &mut Runtime, obj: Value) {
+    let Value::Object(o) = obj else { return };
+    rt.heap.obj_mut(o).set_elems_frozen(true);
+}
+
 /// Cria um construtor nativo ligado a `proto` (`prototype`/`constructor`).
 /// A função recebe `this = undefined` quando chamada com `new` e devolve o
 /// objeto criado; [`new_target`] dá o `new.target`.

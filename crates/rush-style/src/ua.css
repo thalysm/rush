@@ -26,8 +26,11 @@ video { object-fit: contain; }
 video:fullscreen, iframe:fullscreen { background: black; }
 
 head, script, style, title, meta, link, base, template, datalist, area, map, param,
-source, track, math, audio:not([controls]), noembed, noframes, noscript, rp, dialog:not([open]),
+source, track, math, audio:not([controls]), noembed, noframes, rp, dialog:not([open]),
 input[type=hidden], [hidden], [popover]:not(:popover-open) { display: none; }
+/* Com scripts ligados a página não consegue mostrá-lo (HTML § 15.3.1): `body > *
+   { display: grid }` do crates.io exibia o aviso de ligar o JavaScript. */
+noscript { display: none !important; }
 
 html { color: canvastext; font-size: 16px; line-height: normal; }
 body { margin: 8px; }
@@ -143,6 +146,12 @@ q::before { content: open-quote; }
 q::after { content: close-quote; }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto;
   border: 1.5px solid; padding: 1em; background-color: canvas; color: canvastext; }
+dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: calc(100% - 6px - 2em);
+  max-height: calc(100% - 6px - 2em); }
+dialog::backdrop, [popover]::backdrop, :fullscreen::backdrop { display: block; position: fixed; inset: 0; }
+dialog::backdrop { background: rgb(0 0 0 / .1); }
+[popover]::backdrop { pointer-events: none !important; }
+:not(:root):fullscreen::backdrop { background: black; }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto;
   border: 1.5px solid; padding: 0.25em; overflow: auto; background-color: canvas; color: canvastext; }
 fieldset { border: 2px groove light-dark(#f0f0f0, #6b6b6b); padding: 0.35em 0.75em 0.625em; margin-left: 2px; margin-right: 2px;

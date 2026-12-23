@@ -397,6 +397,10 @@ impl WebRuntime {
         }
         std::mem::swap(&mut s.doc, &mut page.doc);
         std::mem::swap(&mut s.sheets, &mut page.sheets);
+        for node in page.settle_pictures(s.viewport.0, s.viewport.1) {
+            let name = "srcset".to_string();
+            s.record_mutation(DomMutation::Attr { node, name });
+        }
         if let Some(t) = page.doc.title() {
             if t != page.title {
                 page.title = t;
@@ -2891,9 +2895,12 @@ pub(crate) fn cycle_tab_focus_from(rt: &mut Runtime, reverse: bool, from: TabFro
     let mut ends = false;
     let next = with(|s| {
         let mut list: Vec<(i32, usize, NodeId)> = Vec::new();
+        // Com um diálogo modal aberto, o Tab anda só dentro dele.
+        let modal = rush_style::hit::top_modal(&s.doc);
         for (order, d) in s.doc.deep_nodes().into_iter().enumerate() {
             let frame = s.frames.holds(d).then_some(0);
-            if let Some(ti) = dom::is_tabbable(&s.doc, d).or(frame) {
+            let ti = dom::is_tabbable(&s.doc, d).or(frame);
+            if let Some(ti) = ti.filter(|_| !rush_style::hit::inert(&s.doc, modal, d)) {
                 list.push((ti, order, d));
             }
         }

@@ -170,8 +170,24 @@ fn popover_abre_fecha_e_avisa() {
     );
     t.click("bd");
     assert_eq!(t.eval("d.open"), "true");
+    assert_eq!(t.eval("d.matches(':modal')"), "true");
+    assert_eq!(
+        t.eval("[getComputedStyle(d).position, getComputedStyle(d, '::backdrop').backgroundColor].join(' ')"),
+        "fixed rgba(0, 0, 0, 0.1)"
+    );
+    // O resto da página fica fora de alcance enquanto ele está aberto.
+    assert_eq!(
+        t.eval("btn.focus(), document.activeElement === btn"),
+        "false"
+    );
     t.key("Escape");
     assert_eq!(t.eval("d.open"), "false");
+    assert_eq!(t.eval("d.matches(':modal')"), "false");
+    assert_eq!(t.eval("document.activeElement.id"), "bd", "o foco volta");
+    assert_eq!(
+        t.eval("btn.inert = true, btn.focus(), document.activeElement === btn"),
+        "false"
+    );
 }
 
 #[test]

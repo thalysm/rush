@@ -214,6 +214,10 @@ pub(crate) struct SyncStyles {
     layout_cache: rush_layout::LayoutCache,
     /// Alguma mudança desde o último layout síncrono pode ter movido caixas.
     moved: bool,
+    /// Quem está dentro de um `display: none`, à medida que perguntam.
+    pub(crate) hidden: rush_style::hidden::Hidden,
+    /// Regras que casam cada elemento, à medida que perguntam.
+    pub(crate) matched: rush_style::matched::Matched,
 }
 
 /// Nós a recalcular pelas mudanças do diário, com as mesmas regras do
@@ -446,6 +450,8 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             f => f,
         };
         if let Some(forced) = forced {
+            c.hidden.clear();
+            c.matched.clear();
             let changed =
                 rush_style::restyle(doc, &s.sheets, ctx, &mut c.styles, &mut c.memo, &forced);
             // O layout só esquece o que mudou de estilo, de texto ou de
@@ -503,6 +509,8 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         inv,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,
+        hidden: Default::default(),
+        matched: Default::default(),
     }));
 }
 
@@ -531,7 +539,32 @@ pub(crate) fn seed_styles(s: &mut State, seed: rush_engine::live::StyleSeed) {
         inv: seed.invalidation,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,
+        hidden: Default::default(),
+        matched: Default::default(),
     }));
+}
+
+/// Regras das folhas do documento que casam `id`.
+pub(crate) fn matched_rules(
+    s: &mut State,
+    id: NodeId,
+) -> Option<std::sync::Arc<[rush_style::matched::Rule]>> {
+    let ctx = rush_style::StyleContext {
+        viewport_w: s.viewport.0,
+        viewport_h: s.viewport.1,
+        dark: s.dark,
+    };
+    let c = s.sync_styles.as_deref_mut()?;
+    Some(c.matched.rules(&s.doc, &s.sheets, &ctx, &c.memo, id))
+}
+
+/// Calcula o estilo de `id` se ele está dentro de um `display: none`.
+pub(crate) fn hidden_style(s: &mut State, ctx: &rush_style::StyleContext, id: NodeId) -> bool {
+    let Some(c) = s.sync_styles.as_deref_mut() else {
+        return false;
+    };
+    c.hidden
+        .ensure(&s.doc, &s.sheets, ctx, &c.styles, &mut c.memo, id)
 }
 
 /// `id` ou um ancestral não gera caixa (`display: none`) nos estilos do

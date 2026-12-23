@@ -645,7 +645,7 @@
     if (old === el) return;
     if (old) old.removeAttribute('data-rush-fullscreen');
     fullscreenEl = el || null;
-    if (el) el.setAttribute('data-rush-fullscreen', '');
+    if (el) enterTop(el, 'data-rush-fullscreen');
     if (notify) N.setFullscreen(!!el);
     fullscreenChange(el || old, 'fullscreenchange');
   }

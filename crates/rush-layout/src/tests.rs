@@ -2533,3 +2533,172 @@ fn list_numbers_follow_start_reversed_and_value() {
         ["3.", "2.", "1."]
     );
 }
+
+/// O véu fica sob o botão em destaque e sobre o resto; o aviso que nada cobre
+/// continua na lista dos fixos.
+#[test]
+fn fixed_boxes_go_under_what_the_page_puts_over_them() {
+    let tree = lay(
+        "<div class=b style='background:#010101'></div>\
+         <div class=f style='top:0;z-index:10;background:#020202'></div>\
+         <div class=b style='z-index:11;background:#030303'></div>\
+         <div class=f style='top:50px;z-index:12;background:#040404'></div>\
+         <div class=f style='top:0;left:150px;width:20px;z-index:1;background:#050505'></div>",
+        "body{margin:0}.f{position:fixed;left:0;width:200px;height:50px}\
+         .b{position:relative;height:20px;width:100px}",
+        200.0,
+    );
+    let tones = |l: &[DisplayItem]| -> Vec<u8> {
+        l.iter()
+            .filter_map(|it| match it {
+                DisplayItem::Rect { color, .. } if color.a > 0 => Some(color.r),
+                _ => None,
+            })
+            .collect()
+    };
+    // O último não encosta em nada da página, mas o véu passa por cima dele.
+    assert_eq!(tones(&tree.items), [1, 5, 2, 3]);
+    assert_eq!(tones(&tree.fixed), [4]);
+}
+
+/// Correios: o rodapé vem depois de um `<div style="clear:both">` vazio.
+#[test]
+fn an_empty_cleared_block_pushes_what_comes_after_it() {
+    let t = lay(
+        "<div class=f></div><div class=c></div><p>x</p>",
+        "body,p{margin:0}.f{float:left;width:100%;height:80px}.c{clear:both}p{background:#010101}",
+        200.0,
+    );
+    assert_eq!(fill(&t, 0x010101).y, 80.0);
+    let t = lay(
+        "<div class=f></div><div class=c></div><p>x</p>",
+        "body{margin:0}.f{float:left;width:100%;height:80px}.c{clear:both;margin:10px 0}\
+         p{margin:30px 0 0;background:#010101}",
+        200.0,
+    );
+    // As margens do vazio se fundem com a do parágrafo a partir da caixa dele.
+    assert_eq!(fill(&t, 0x010101).y, 100.0);
+}
+
+/// KaBuM!: a capa do carrossel, com largura em `%` e proporção, chegava a uma
+/// largura infinita dentro de um flex que encolhe até o conteúdo.
+#[test]
+fn a_percent_wide_picture_is_not_infinite_in_max_content() {
+    let t = lay(
+        "<div class=o><div class=s><div class=w><div class=i><img src=x></div></div></div></div>",
+        "*{margin:0}.o,.w{display:flex}.o{width:600px}.s{background:#010101}\
+         .w{width:100%}.i{flex-shrink:0;width:100%;height:10px}\
+         img{width:100%;aspect-ratio:2/1;display:block}",
+        800.0,
+    );
+    let r = fills(&t, Color::rgb(1, 1, 1));
+    assert!(r.iter().all(|r| r.w <= 600.0), "{r:?}");
+}
+
+/// `popover` e `dialog` modal ficam acima de tudo (até do maior `z-index`),
+/// sem os recortes e as transformações de quem os contém, na ordem em que
+/// entraram e cada um com o seu `::backdrop` por baixo.
+#[test]
+fn the_top_layer_goes_over_everything() {
+    let t = lay(
+        "<div class=box><dialog open data-rush-modal=2>b</dialog></div>\
+         <div popover data-rush-popover-open=1>a</div><p class=top></p>",
+        "*{margin:0;padding:0;border:0}\
+         .box{position:relative;width:10px;height:10px;overflow:hidden;transform:translateX(5px);opacity:.5}\
+         .top{position:absolute;inset:0;z-index:2147483647;background:#010101}\
+         dialog{width:100px;height:50px;margin:auto;background:#020202}\
+         dialog::backdrop{background:#030303}\
+         [popover]{width:40px;height:40px;background:#040404}",
+        300.0,
+    );
+    let all: Vec<&DisplayItem> = t.items.iter().chain(&t.fixed).collect();
+    let at = |c: u8| {
+        let i = all.iter().position(
+            |it| matches!(it, DisplayItem::Rect { color, .. } if *color == Color::rgb(c, c, c)),
+        );
+        i.unwrap_or_else(|| panic!("falta a cor {c}"))
+    };
+    let order = [at(1), at(4), at(3), at(2)];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    let back = all[at(3)].bounds();
+    assert_eq!((back.x, back.y, back.w), (0.0, 0.0, 300.0), "a janela toda");
+    let d = all[at(2)].bounds();
+    assert_eq!((d.x, d.w, d.h), (100.0, 100.0, 50.0), "centrado na janela");
+}
+
+/// Células soltas num bloco ganham uma tabela anônima: o ícone e o texto do
+/// aviso de cookies da Microsoft ficam lado a lado (valores do Chromium).
+#[test]
+fn loose_table_cells_sit_side_by_side() {
+    let t = lay(
+        "<div class=w><span class='a s'><u></u></span> <!-- x --> <p class=b></p></div>\
+         <b class=t><i class=a></i><i class=b></i></b>",
+        "*{margin:0} .w{padding:8px 0 8px 64px;width:600px} .t{display:inline-table}\
+         .a,.b{display:table-cell;vertical-align:middle}\
+         .a{padding:12px;width:24px;height:24px;background:#010101} .s{box-sizing:border-box}\
+         u{display:block;width:24px;height:24px} .b{width:200px;height:20px;background:#020202}",
+        800.0,
+    );
+    let (a, b) = (
+        fills(&t, Color::rgb(1, 1, 1)),
+        fills(&t, Color::rgb(2, 2, 2)),
+    );
+    assert_eq!((a[0].x, a[0].y, a[0].w, a[0].h), (64.0, 8.0, 48.0, 48.0));
+    assert_eq!((b[0].x, b[0].y, b[0].h), (112.0, 8.0, 48.0));
+    assert_eq!((a[1].y, b[1].y), (64.0, 64.0));
+    assert_eq!(b[1].x, a[1].right());
+}
+
+/// python.org: o botão "GO" com `display: inline` continua uma caixa só, e
+/// a linha que encolhe até o conteúdo cabe nela mesma.
+#[test]
+fn an_inline_button_keeps_its_own_box() {
+    let t = lay(
+        "<form><span></span> <button>\n GO \n</button></form>",
+        "*{margin:0} form{display:inline-block;background:#010101} span{display:inline-block;width:30px;height:9px}\
+         button{display:inline;appearance:none;border:0;padding:4px 12px;font-size:10px;background:#020202}",
+        800.0,
+    );
+    let (f, b) = (fill(&t, 0x010101), fill(&t, 0x020202));
+    assert_eq!(b.w, 34.0);
+    assert_eq!(f.right(), b.right());
+    assert!(b.x >= 30.0, "na mesma linha: {b:?}");
+}
+
+/// A proporção é o tamanho mínimo quando o conteúdo não cabe, e itens de
+/// flex e de grade com proporção ocupam a largura deles.
+#[test]
+fn aspect_ratio_grows_with_content_and_fills_items() {
+    let r = |css: &str, html: &str| {
+        let base = ".r{aspect-ratio:2/1;background:red} i{display:block;height:200px}";
+        fill(&std_lay(html, &format!("{base}{css}"), 300.0), 0xff0000)
+    };
+    let size = |b: Rect| (b.w, b.h);
+    let tall = "<div class=r><i></i></div>";
+    assert_eq!(size(r("", tall)), (300.0, 200.0));
+    assert_eq!(size(r("", "<div class=r></div>")), (300.0, 150.0));
+    // Com recorte ou mínimo pedido, a proporção vale.
+    assert_eq!(size(r(".r{overflow:hidden}", tall)), (300.0, 150.0));
+    assert_eq!(size(r(".r{min-height:0}", tall)), (300.0, 150.0));
+    assert_eq!(size(r(".r{max-height:170px}", tall)), (300.0, 170.0));
+    // Itens.
+    let inside = |css: &str| r(css, "<div class=p><div class=r></div></div>");
+    let grid = ".p{display:grid;grid-template-columns:100px 100px}";
+    assert_eq!(size(inside(grid)), (100.0, 50.0));
+    assert_eq!(
+        size(inside(&format!("{grid}.r{{height:20px}}"))),
+        (40.0, 20.0)
+    );
+    let col = ".p{display:flex;flex-direction:column}";
+    assert_eq!(size(inside(col)), (300.0, 150.0));
+    assert_eq!(
+        size(inside(&format!("{col}.r{{height:50px}}"))),
+        (300.0, 50.0)
+    );
+    let row = ".p{display:flex;height:90px}";
+    assert_eq!(size(inside(row)), (180.0, 90.0));
+    assert_eq!(
+        size(inside(&format!("{row}.r{{width:40px}}"))),
+        (40.0, 90.0)
+    );
+}

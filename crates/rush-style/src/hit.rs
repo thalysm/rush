@@ -30,6 +30,8 @@ struct Step {
     z: i32,
     /// Posicionados pintam sobre o conteúdo em fluxo do mesmo nível.
     lifted: bool,
+    /// Ordem na camada de cima (0: fora dela).
+    top: u32,
     node: NodeId,
     /// Contexto de verdade (`false`: posicionado com `z-index: auto`, cujos
     /// descendentes posicionados empilham no contexto de fora).
@@ -49,9 +51,54 @@ fn stacking(s: &ComputedStyle) -> (bool, bool, i32) {
         || s.will_animate
         || s.mask.as_ref().is_some_and(|m| m.is_active())
         || s.ext.as_ref().is_some_and(|e| e.clip_path.is_some());
-    let context =
-        z.is_some() || effects || matches!(s.position, Position::Fixed | Position::Sticky);
+    let context = z.is_some()
+        || effects
+        || top_of(Some(s)).is_some()
+        || matches!(s.position, Position::Fixed | Position::Sticky);
     (positioned || effects, context, z.unwrap_or(0))
+}
+
+/// Lugar na camada de cima (diálogo modal, popover, tela cheia).
+fn top_of(s: Option<&ComputedStyle>) -> Option<u32> {
+    s?.ext.as_deref()?.top
+}
+
+/// O diálogo modal aberto por último, com a ordem dele na camada de cima.
+pub fn top_modal(doc: &Document) -> Option<(NodeId, u32)> {
+    let order = |n: NodeId| {
+        let e = doc.element(n)?;
+        (e.attr("data-rush-modal").is_some() && e.attr("open").is_some())
+            .then(|| crate::top_layer(e))?
+    };
+    doc.deep_nodes()
+        .into_iter()
+        .filter_map(|n| Some((n, order(n)?)))
+        .max_by_key(|t| t.1)
+}
+
+/// `n` não recebe o ponteiro nem o foco: está sob um `inert`, ou fora do diálogo modal
+/// de cima (e do que abriu depois dele).
+pub fn inert(doc: &Document, modal: Option<(NodeId, u32)>, n: NodeId) -> bool {
+    let mut free = modal.is_none();
+    let mut cur = Some(n);
+    while let Some(c) = cur {
+        if let Some((m, order)) = modal {
+            free |= c == m
+                || doc
+                    .element(c)
+                    .and_then(crate::top_layer)
+                    .is_some_and(|t| t > order);
+        }
+        if modal.map(|m| m.0) == Some(c) {
+            // Um diálogo modal escapa do `inert` de quem o contém.
+            return false;
+        }
+        if doc.element(c).is_some_and(|e| e.attr("inert").is_some()) {
+            return true;
+        }
+        cur = doc.parent(c);
+    }
+    !free
 }
 
 fn contains(b: &HitBox, x: f32, y: f32, scroll: (f32, f32), axes: [bool; 2]) -> bool {
@@ -83,6 +130,10 @@ fn clipped_out(
     if styles.get(n).is_some_and(|s| cut(n, s)) {
         return true;
     }
+    // A camada de cima escapa dos recortes de quem a contém.
+    if top_of(styles.get(n)).is_some() {
+        return false;
+    }
     let mut pos = styles.get(n).map_or(Position::Static, |s| s.position);
     let mut cur = doc.parent(n);
     while let Some(p) = cur {
@@ -111,6 +162,9 @@ fn clipped_out(
                 }
             }
         }
+        if top_of(Some(s)).is_some() {
+            return false;
+        }
     }
     false
 }
@@ -126,11 +180,32 @@ pub fn hits_at(
     scroll: (f32, f32),
 ) -> Vec<NodeId> {
     let mut found: Vec<(NodeId, Vec<Step>)> = Vec::new();
+    let tops = top_nodes(doc, styles);
+    let modal = if tops.is_empty() {
+        None
+    } else {
+        top_modal(doc)
+    };
+    // O `::backdrop` cobre a janela e é parte do dono.
+    let behind = |n: NodeId| {
+        styles.and_then(|st| st.get(n)).is_some_and(|s| {
+            s.pseudo
+                .as_deref()
+                .and_then(|p| p.backdrop.as_ref())
+                .is_some_and(|b| b.visible && !b.inh().pointer_events_none)
+        })
+    };
     for (n, b) in all {
+        let on_backdrop = tops.contains(&n) && behind(n);
+        if on_backdrop && doc.is_connected(n) && !inert(doc, modal, n) {
+            found.push((n, steps(doc, styles, n)));
+            continue;
+        }
         if !contains(&b, x, y, scroll, [true; 2])
             || n.index() >= doc.len()
             || doc.element(n).is_none()
             || !doc.is_connected(n)
+            || inert(doc, modal, n)
         {
             continue;
         }
@@ -152,6 +227,17 @@ pub fn hits_at(
     found.into_iter().map(|(n, _)| n).collect()
 }
 
+/// Quem está na camada de cima.
+fn top_nodes(doc: &Document, styles: Option<&Styles>) -> Vec<NodeId> {
+    let Some(st) = styles.filter(|st| st.has_top_layer()) else {
+        return Vec::new();
+    };
+    doc.deep_nodes()
+        .into_iter()
+        .filter(|&n| top_of(st.get(n)).is_some())
+        .collect()
+}
+
 /// Caminho de `n` pelos contextos de empilhamento, de fora para dentro.
 fn steps(doc: &Document, styles: Option<&Styles>, n: NodeId) -> Vec<Step> {
     let mut chain = vec![n];
@@ -170,9 +256,15 @@ fn steps(doc: &Document, styles: Option<&Styles>, n: NodeId) -> Vec<Step> {
             while out.last().is_some_and(|l| !l.context) {
                 out.pop();
             }
+            let top = top_of(Some(s));
+            if top.is_some() {
+                // Fora do contexto de quem o contém.
+                out.clear();
+            }
             out.push(Step {
-                z,
+                z: if top.is_some() { i32::MAX } else { z },
                 lifted: true,
+                top: top.unwrap_or(0),
                 node: a,
                 context,
             });
@@ -182,6 +274,7 @@ fn steps(doc: &Document, styles: Option<&Styles>, n: NodeId) -> Vec<Step> {
         out.push(Step {
             z: 0,
             lifted: false,
+            top: 0,
             node: n,
             context: false,
         });
@@ -203,8 +296,8 @@ fn compare(
                     i += 1;
                     continue;
                 }
-                return (p.z, p.lifted)
-                    .cmp(&(q.z, q.lifted))
+                return (p.z, p.lifted, p.top)
+                    .cmp(&(q.z, q.lifted, q.top))
                     .then_with(|| seq(p.node).cmp(&seq(q.node)));
             }
             // O próprio dono do contexto pinta embaixo de tudo que está
@@ -345,5 +438,32 @@ mod tests {
         ];
         assert_eq!(hit(html, &b, 5.0, 5.0, 1000.0), ["f", "a"]);
         assert_eq!(hit(html, &b, 5.0, 50.0, 1000.0), ["a"]);
+    }
+
+    /// Diálogo modal: por cima do maior `z-index`, sem os recortes de quem o
+    /// contém; o resto da página não recebe o ponteiro e o fundo é dele. O
+    /// popover aberto depois fica acima e continua clicável.
+    #[test]
+    fn the_top_layer_comes_first_and_a_modal_blocks_the_rest() {
+        let html = "<style>#k{overflow:hidden;transform:translateX(1px)}#z{position:absolute;z-index:2147483647}</style>\
+            <div id=k><dialog id=d open data-rush-modal=1><b id=in></b></dialog></div><div id=z></div>\
+            <div id=p popover data-rush-popover-open=2></div>";
+        let b = [
+            ("k", [0.0, 0.0, 10.0, 10.0], false),
+            ("d", [100.0, 100.0, 50.0, 50.0], true),
+            ("in", [100.0, 100.0, 10.0, 10.0], true),
+            ("z", FULL, false),
+            ("p", [300.0, 0.0, 50.0, 50.0], true),
+        ];
+        assert_eq!(hit(html, &b, 105.0, 105.0, 0.0), ["in", "d"]);
+        assert_eq!(hit(html, &b, 5.0, 5.0, 0.0), ["d"], "o fundo é do diálogo");
+        assert_eq!(hit(html, &b, 305.0, 5.0, 0.0), ["p", "d"]);
+    }
+
+    #[test]
+    fn inert_content_is_skipped() {
+        let html = "<div id=a></div><div id=k inert><p id=in></p></div>";
+        let b = [("a", FULL, false), ("k", FULL, false), ("in", FULL, false)];
+        assert_eq!(hit(html, &b, 5.0, 5.0, 0.0), ["a"]);
     }
 }

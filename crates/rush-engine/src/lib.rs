@@ -13,6 +13,7 @@ pub mod css;
 pub mod fetch;
 pub mod images;
 pub mod live;
+pub mod pictures;
 pub mod print;
 pub mod repaint;
 pub mod sheets;
@@ -579,6 +580,7 @@ pub struct Page {
     /// O documento é uma imagem aberta direto: o arquivo dela.
     pub doc_image: Option<FetchedImage>,
     base: String,
+    pictures: pictures::Pictures,
 }
 
 impl Page {
@@ -601,6 +603,7 @@ impl Page {
             frames: Default::default(),
             doc_image: None,
             base: String::new(),
+            pictures: Default::default(),
         }
     }
 
@@ -655,7 +658,7 @@ impl Page {
             nodes: doc.len(),
             ..Default::default()
         };
-        Page {
+        let mut page = Page {
             url: url.to_string(),
             title,
             status: 200,
@@ -666,7 +669,21 @@ impl Page {
             doc_image: None,
             frames,
             base,
-        }
+            pictures: Default::default(),
+        };
+        page.settle_pictures(1280.0, 800.0);
+        page
+    }
+
+    /// Escolhe as imagens de `srcset` e `<picture>` para uma janela de `w`×`h`
+    /// (só refaz o que mudou). Devolve os `<img>` que trocaram de imagem.
+    pub fn settle_pictures(&mut self, w: f32, h: f32) -> Vec<NodeId> {
+        let env = MediaEnv {
+            width: w,
+            height: h,
+            dark: rush_css::prefers_dark(),
+        };
+        self.pictures.settle(&mut self.doc, &env)
     }
 
     fn default_styles(&self) -> Styles {

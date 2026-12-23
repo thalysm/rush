@@ -11,10 +11,12 @@ mod apply;
 mod computed;
 mod ext;
 pub mod fields;
+pub mod hidden;
 use rush_dom::fx;
 pub mod hit;
 pub mod inspect;
 mod invalidation;
+pub mod matched;
 mod par;
 mod pseudo;
 mod sheets;
@@ -470,8 +472,8 @@ impl OwnedIndex {
 
 /// O seletor nunca contribui para a cascata: tem pseudo-classe desconhecida
 /// (`Pseudo::Never`, que nunca casa) ou estiliza um pseudo-elemento que
-/// [`Cascade::one`] não gera (`::-webkit-scrollbar`, `::backdrop`,
-/// `::file-selector-button`...). Esses seletores não têm classe nem tag no
+/// [`Cascade::one`] não gera (`::-webkit-scrollbar`,
+/// `::-webkit-resizer`...). Esses seletores não têm classe nem tag no
 /// sujeito e caíam na lista universal, testada em todo elemento: no Tailwind
 /// eram mais da metade dela.
 fn never_applies(sel: &Selector) -> bool {
@@ -495,6 +497,7 @@ fn never_applies(sel: &Selector) -> bool {
                     | PseudoElement::MeterBar
                     | PseudoElement::MeterValue
                     | PseudoElement::Slotted
+                    | PseudoElement::Backdrop
             )
         )
 }
@@ -527,38 +530,46 @@ impl<'a> RuleIndex<'a> {
     /// `root`: ele é a raiz do documento.
     fn candidates(&self, el: &ElementData, root: bool, above: &Bloom, out: &mut Vec<RuleRef<'a>>) {
         out.clear();
-        let ix = &*self.owned;
-        let extend = |list: &[IdxRef], out: &mut Vec<RuleRef<'a>>| {
-            for r in list.iter().filter(|r| above.has(&r.anc_mask)) {
-                if !r.many || !out.iter().any(|o| o.order == r.order) {
-                    out.extend(self.resolve(r));
-                }
+        self.each(el, root, above, &mut |r| {
+            if !r.many || !out.iter().any(|o| o.order == r.order) {
+                out.extend(self.resolve(r));
             }
+        });
+    }
+
+    /// Como [`RuleIndex::candidates`]; uma regra de várias listas pode vir
+    /// repetida.
+    fn each(&self, el: &ElementData, root: bool, above: &Bloom, out: &mut impl FnMut(&IdxRef)) {
+        let ix = &*self.owned;
+        let mut extend = |list: &[IdxRef]| {
+            list.iter()
+                .filter(|r| above.has(&r.anc_mask))
+                .for_each(&mut *out);
         };
         if root {
-            extend(&ix.root, out);
+            extend(&ix.root);
         }
         if let Some(id) = el.id() {
             if let Some(v) = ix.by_id.get(id) {
-                extend(v, out);
+                extend(v);
             }
         }
         for c in el.classes() {
             if let Some(v) = ix.by_class.get(c) {
-                extend(v, out);
+                extend(v);
             }
         }
         if let Some(v) = ix.by_tag.get(&*el.tag) {
-            extend(v, out);
+            extend(v);
         }
         if !ix.by_attr.is_empty() {
             for a in &el.attrs {
                 if let Some(v) = ix.by_attr.get(&*a.name) {
-                    extend(v, out);
+                    extend(v);
                 }
             }
         }
-        extend(&ix.universal, out);
+        extend(&ix.universal);
     }
 }
 
@@ -1223,6 +1234,9 @@ fn match_compound(doc: &Document, c: &Compound, id: NodeId) -> bool {
                 && fields::in_range(el) == Some(*want)
         }
         Pseudo::PopoverOpen => el.attr("data-rush-popover-open").is_some(),
+        Pseudo::Modal => {
+            el.attr("data-rush-modal").is_some() || el.attr("data-rush-fullscreen").is_some()
+        }
         Pseudo::Fullscreen => el.attr("data-rush-fullscreen").is_some(),
         Pseudo::Target => doc.target() == Some(id),
         Pseudo::Host(arg) => {
@@ -1938,6 +1952,7 @@ impl<'a> Cascade<'a> {
         let mut raw_vars: Vec<(u32, usize)> = Vec::new();
         // Declarações dos pseudo-elementos do elemento.
         let mut pseudo: Vec<(PseudoElement, Decl)> = Vec::new();
+        let top = top_layer(el);
         for r in cands.iter() {
             if let Some(cq) = &r.rule.container {
                 if !container_matches(doc, id, cq) {
@@ -1945,7 +1960,7 @@ impl<'a> Cascade<'a> {
                 }
             }
             if let Some(pe) = r.sel.pseudo_element() {
-                if matches!(
+                let wanted = matches!(
                     pe,
                     PseudoElement::Before
                         | PseudoElement::After
@@ -1960,8 +1975,8 @@ impl<'a> Cascade<'a> {
                         | PseudoElement::ProgressValue
                         | PseudoElement::MeterBar
                         | PseudoElement::MeterValue
-                ) && in_scope(doc, r.rule, id, || matches_host(doc, r.sel, id))
-                {
+                ) || (pe == PseudoElement::Backdrop && top.is_some());
+                if wanted && in_scope(doc, r.rule, id, || matches_host(doc, r.sel, id)) {
                     for d in &r.rule.declarations {
                         pseudo.push((pe, (r.origin, r.layer, r.sel.specificity, r.order, d)));
                     }
@@ -2117,6 +2132,13 @@ impl<'a> Cascade<'a> {
         {
             self.webkit_scrollbar(&mut s, id, &pseudo, &vars, from.root_font);
         }
+        if let Some(n) = top {
+            // Na camada de cima só há `fixed` e `absolute` (CSS Position 4).
+            if !s.is_out_of_flow() {
+                s.position = Position::Fixed;
+            }
+            s.ext_mut().top = Some(2 * n + 1);
+        }
         if !pseudo.is_empty() {
             s.pseudo = self.pseudos(el, id, &s, pseudo, &vars, from.root_font);
         }
@@ -2125,6 +2147,17 @@ impl<'a> Cascade<'a> {
                 Display::None
             } else {
                 Display::Block
+            };
+        }
+        if &*el.tag == "button" && !s.ext().appearance_none {
+            // Com a cara nativa, o botão não vira texto nem peça de tabela.
+            s.display = match s.display {
+                Display::Inline
+                | Display::TableCell
+                | Display::TableRow
+                | Display::TableRowGroup => Display::InlineBlock,
+                Display::ListItem => Display::Block,
+                d => d,
             };
         }
         s.finalize();
@@ -2175,8 +2208,37 @@ impl<'a> Cascade<'a> {
         if let Some(cq) = container_size(self.doc, id) {
             c.cq = cq;
         }
+        // `all` cobre tudo o que veio antes dele; o que vem depois vale. Fica
+        // para trás só `direction` e, com `revert`, a folha do navegador.
+        let kept;
+        let mut matched = matched;
+        if let Some(i) = matched.iter().rposition(|m| &*m.4.name == "all") {
+            let (all, before) = (matched[i], &matched[..i]);
+            let how = match &all.4.value[..] {
+                [Value::Ident(k)] => k.to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            let stays = |m: &&Decl| match &*how {
+                "revert" => m.0 < all.0,
+                "revert-layer" => m.0 < all.0 || m.1 != all.1,
+                _ => false,
+            };
+            copy_all(s, &how, parent_style);
+            if matches!(&*how, "initial" | "unset") {
+                // O valor inicial de `appearance` é `none`.
+                s.ext_mut().appearance_none = true;
+            }
+            kept = before
+                .iter()
+                .filter(|m| stays(m) || &*m.4.name == "direction")
+                .chain(&matched[i + 1..])
+                .copied()
+                .filter(|m| &*m.4.name != "all")
+                .collect::<Vec<Decl>>();
+            matched = &kept;
+        }
         for pass in 0..3 {
-            for (_, _, _, _, d) in matched {
+            for (at, (origin, layer, _, _, d)) in matched.iter().enumerate() {
                 // `font` define o tamanho na primeira volta e o peso, a
                 // família e a altura de linha na segunda, na ordem das
                 // propriedades longas (`h1 { font: 500 ... }` vence o
@@ -2211,7 +2273,15 @@ impl<'a> Cascade<'a> {
                     resolved = vec![Value::Ident("inherit".into())];
                     &resolved
                 } else {
-                    &d.value
+                    // `revert`: o valor da folha do navegador, se ela tem um.
+                    let back = |m: &&Decl| {
+                        m.4.name == d.name
+                            && (m.0 < *origin || is_revert(&d.value) == Some(true) && m.1 != *layer)
+                    };
+                    is_revert(&d.value)
+                        .and_then(|_| matched[..at].iter().rev().find(back))
+                        .filter(|m| !has_var(&m.4.value))
+                        .map_or(&d.value, |m| &m.4.value)
                 };
                 let size = s.font_size;
                 if !anim::apply(s, &d.name, vals, parent_style) {
@@ -2313,6 +2383,7 @@ impl<'a> Cascade<'a> {
             PseudoElement::ProgressValue,
             PseudoElement::MeterBar,
             PseudoElement::MeterValue,
+            PseudoElement::Backdrop,
         ] {
             let mut list: Vec<Decl> = decls
                 .iter()
@@ -2333,6 +2404,7 @@ impl<'a> Cascade<'a> {
                 | PseudoElement::FileSelectorButton => &*el.tag == "input",
                 PseudoElement::ProgressBar | PseudoElement::ProgressValue => &*el.tag == "progress",
                 PseudoElement::MeterBar | PseudoElement::MeterValue => &*el.tag == "meter",
+                PseudoElement::Backdrop => host.display != Display::None,
                 _ => true,
             };
             if !wanted {
@@ -2353,11 +2425,18 @@ impl<'a> Cascade<'a> {
             };
             let mut ps = ComputedStyle::inherit_from(host);
             self.cascade_decls(&mut ps, id, &list, &scope, root_font, Some(host));
+            if pe == PseudoElement::Backdrop {
+                if !ps.is_out_of_flow() {
+                    ps.position = Position::Fixed;
+                }
+                ps.ext_mut().top = host.ext().top.map(|t| t - 1);
+            }
             ps.finalize();
             let keep = match pe {
                 PseudoElement::Before | PseudoElement::After => {
                     ps.display != Display::None && ps.ext().content.is_some()
                 }
+                PseudoElement::Backdrop => ps.display != Display::None,
                 _ => true,
             };
             if !keep {
@@ -2374,6 +2453,7 @@ impl<'a> Cascade<'a> {
                 PseudoElement::FileSelectorButton => &mut out.file_button,
                 PseudoElement::ProgressBar | PseudoElement::MeterBar => &mut out.gauge_bar,
                 PseudoElement::ProgressValue | PseudoElement::MeterValue => &mut out.gauge_value,
+                PseudoElement::Backdrop => &mut out.backdrop,
                 _ => &mut out.selection,
             };
             *slot = Some(ps);
@@ -2381,6 +2461,19 @@ impl<'a> Cascade<'a> {
         decls.clear();
         any.then(|| Arc::new(out))
     }
+}
+
+/// Ordem de entrada na camada de cima (`popover` aberto, `showModal()`, tela
+/// cheia): pintada depois de tudo, fora dos recortes, das transformações e
+/// do `z-index` dos ancestrais. Os scripts guardam a ordem no atributo.
+pub fn top_layer(el: &ElementData) -> Option<u32> {
+    if &*el.tag == "html" {
+        return None;
+    }
+    let of = |name: &str| Some(el.attr(name)?.parse().unwrap_or(0));
+    of("data-rush-fullscreen")
+        .max(of("data-rush-popover-open"))
+        .max(of("data-rush-modal"))
 }
 
 /// Uma declaração casada: (origem, camada, especificidade, ordem, declaração).
@@ -3165,6 +3258,15 @@ fn apply_keyword_or_value(
         }
     }
     apply::apply(s, name, vals, c);
+}
+
+/// `revert` (`Some(false)`) ou `revert-layer` (`Some(true)`)?
+fn is_revert(v: &[Value]) -> Option<bool> {
+    match v {
+        [Value::Ident(k)] if k.eq_ignore_ascii_case("revert") => Some(false),
+        [Value::Ident(k)] if k.eq_ignore_ascii_case("revert-layer") => Some(true),
+        _ => None,
+    }
 }
 
 /// Propriedades herdadas (para `unset`/`revert`).
@@ -4132,6 +4234,36 @@ mod tests {
         assert_eq!(b.color, Color::rgb(255, 0, 0));
         assert_eq!(b.text_align, TextAlign::Right);
         assert_eq!(st.get(by_id(&doc, "c")).unwrap().color, Color::BLACK);
+    }
+
+    /// Valores conferidos no Chromium.
+    #[test]
+    fn all_covers_only_what_comes_before_it() {
+        let (doc, st) = styles_for(
+            "<h3 id=a>x</h3><p id=b>x</p><div id=c>x</div><div id=d>x</div><button id=e>x</button>",
+            "#a{all:unset !important;color:#e46600 !important;font-weight:700 !important}\
+             #a{color:red} #b{display:inline;margin:5px} #b{all:revert;color:#010203}\
+             #c{display:inline} #c{display:revert} #d{direction:rtl;color:red} #d{all:initial;width:9px}\
+             #e{display:inline}",
+        );
+        let get = |id| st.get(by_id(&doc, id)).unwrap();
+        let a = get("a");
+        assert_eq!(
+            (a.color, a.font_weight, a.display),
+            (Color::rgb(0xe4, 0x66, 0), 700, Display::Inline)
+        );
+        let b = get("b");
+        assert_eq!(
+            (b.display, b.margin[TOP], b.color),
+            (Display::Block, Len::Px(16.0), Color::rgb(1, 2, 3))
+        );
+        assert_eq!(get("c").display, Display::Block);
+        let d = get("d");
+        assert_eq!(
+            (d.display, d.inh().rtl, d.width, d.color),
+            (Display::Inline, true, Len::Px(9.0), Color::BLACK)
+        );
+        assert_eq!(get("e").display, Display::InlineBlock);
     }
 
     #[test]

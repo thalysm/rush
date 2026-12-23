@@ -92,6 +92,8 @@ pub enum Pseudo {
     InRange(bool),
     /// `:popover-open`: popover aberto por `showPopover()`.
     PopoverOpen,
+    /// `:modal`: diálogo aberto por `showModal()` ou elemento em tela cheia.
+    Modal,
     /// `:fullscreen`: elemento em tela cheia (`requestFullscreen()`).
     Fullscreen,
     /// `:target`: o elemento do `#fragmento` do endereço.
@@ -405,6 +407,7 @@ impl Compound {
                 Pseudo::InRange(true) => ":in-range".into(),
                 Pseudo::InRange(false) => ":out-of-range".into(),
                 Pseudo::PopoverOpen => ":popover-open".into(),
+                Pseudo::Modal => ":modal".into(),
                 Pseudo::Fullscreen => ":fullscreen".into(),
                 Pseudo::Always => String::new(),
                 Pseudo::Scope => ":scope".into(),
@@ -621,7 +624,9 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
                 _ => return None,
             },
             Token::LBracket => {
-                let end = t[i..].iter().position(|x| *x == Token::RBracket)? + i;
+                // O fim do texto fecha o que ficou aberto.
+                let end = t[i..].iter().position(|x| *x == Token::RBracket);
+                let end = end.map_or(t.len(), |k| k + i);
                 c.attrs.push(parse_attr(&t[i + 1..end])?);
                 i = end + 1;
             }
@@ -656,7 +661,7 @@ fn parse_compound(t: &[Token]) -> Option<(Compound, usize)> {
                         i = j + 1;
                     }
                     Some(Token::Function(f)) => {
-                        let close = matching_paren(t, j + 1)?;
+                        let close = matching_paren(t, j + 1).unwrap_or(t.len());
                         let args = &t[j + 1..close];
                         if element && f.eq_ignore_ascii_case("slotted") {
                             c.slotted = compound_list(args)?;
@@ -722,6 +727,7 @@ fn simple_pseudo(name: &str) -> Pseudo {
         "in-range" => Pseudo::InRange(true),
         "out-of-range" => Pseudo::InRange(false),
         "popover-open" => Pseudo::PopoverOpen,
+        "modal" => Pseudo::Modal,
         "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
         "defined" => Pseudo::Always,
         "scope" => Pseudo::Scope,
@@ -925,6 +931,15 @@ mod tests {
         assert_eq!(last.id.as_deref(), Some("x"));
         assert_eq!(last.attrs[0].op, AttrOp::Prefix);
         assert_eq!(last.pseudos, [Pseudo::FirstChild]);
+    }
+
+    #[test]
+    fn the_end_of_the_text_closes_what_is_open() {
+        for (open, whole) in [("a[href=\"x\"", "a[href=\"x\"]"), ("p:not(.a", "p:not(.a)")] {
+            assert_eq!(sel(open), sel(whole), "{open}");
+        }
+        assert!(parse_selector(&tokenize("a[")).is_none());
+        assert!(parse_selector(&tokenize("a:not(")).is_none());
     }
 
     #[test]

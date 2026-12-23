@@ -82,7 +82,12 @@ impl<'a> Lay<'a> {
             margins + w
         };
         if let Some(w) = fixed(s.width) {
-            let w = clamp(w);
+            let mut w = clamp(w);
+            // A célula nunca fica menor que o conteúdo (`table-layout: fixed`
+            // não passa por aqui).
+            if s.display == Display::TableCell {
+                w = w.max(margins + own().0);
+            }
             return (w, w);
         }
         let (min, max) = own();

@@ -78,6 +78,7 @@ pub fn parse_fragment_in(html: &str, ctx: &ElementData, quirks: bool, opts: Opti
     let ctx = ElementData {
         tag: ctx.tag.clone(),
         ns: ctx.ns.clone(),
+        source: None,
         attrs: ctx
             .attrs
             .iter()

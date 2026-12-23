@@ -549,6 +549,7 @@ impl Builder {
             tag: name.into(),
             attrs,
             ns,
+            source: None,
         }));
         self.put(&at, el);
         self.stack.push(el);
@@ -1089,6 +1090,7 @@ impl Builder {
             tag: "html".into(),
             attrs,
             ns: Ns::Html,
+            source: None,
         }));
         self.doc.append(NodeId::ROOT, h);
         self.stack.push(h);
@@ -1209,6 +1211,7 @@ impl Builder {
                     tag: "template".into(),
                     attrs,
                     ns: Ns::Html,
+                    source: None,
                 }));
                 self.doc.set_template_content(tpl, root);
                 self.stack.push(tpl);

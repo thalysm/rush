@@ -89,6 +89,9 @@
   // O aberto leva `data-rush-popover-open` (o `:popover-open` do CSS).
   var OPEN = 'data-rush-popover-open';
   var autoStack = []; // popovers `auto` abertos, do primeiro ao último
+  // A camada de cima (popovers, diálogos modais, tela cheia) segue a ordem de
+  // entrada, guardada no valor do atributo.
+  function enterTop(el, attr) { N.topCount = (N.topCount || 0) + 1; el.setAttribute(attr, String(N.topCount)); }
   function popoverOpen(el) { return el.hasAttribute(OPEN); }
   function checkPopover(el, op) {
     if (el.popover === null) throw new DOMException("Failed to execute '" + op + "' on 'HTMLElement': Not supported on elements that do not have a valid value for the 'popover' attribute.", 'NotSupportedError');
@@ -116,7 +119,7 @@
     }
     def(el, '__opener', source || null);
     def(el, '__backTo', D.activeElement);
-    el.setAttribute(OPEN, '');
+    enterTop(el, OPEN);
     queueToggle(el, 'closed', 'open');
     var f = el.hasAttribute('autofocus') ? el : el.querySelector('[autofocus]');
     if (f) f.focus();

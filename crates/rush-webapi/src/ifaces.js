@@ -784,15 +784,20 @@
       if (!this.isConnected) throw new DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.", 'InvalidStateError');
       if (this.open) return;
       def(this, '__modal', true);
+      def(this, '__backTo', D.activeElement);
+      enterTop(this, 'data-rush-modal');
       this.setAttribute('open', '');
       var f = this.querySelector('[autofocus]') || this.querySelector('button,input:not([type=hidden]),select,textarea,a[href],[tabindex]');
       if (f) f.focus();
     },
     close: function (v) {
       if (!this.open) return;
-      var d = this;
+      var d = this, back = this.__modal && this.__backTo;
       this.removeAttribute('open');
+      this.removeAttribute('data-rush-modal');
       def(this, '__modal', false);
+      def(this, '__backTo', null);
+      if (back && back !== D.body && back.isConnected) back.focus({ preventScroll: true });
       if (v !== undefined) this.returnValue = v;
       N.postTask(function () { dispatch(d, trusted(Event, 'close', {})); });
     },

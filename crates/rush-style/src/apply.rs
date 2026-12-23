@@ -46,6 +46,14 @@ impl LenCtx {
         }
     }
 
+    /// `v` em px, sem depender de nenhuma caixa (porcentagem: `None`).
+    pub fn px(&self, v: &Value) -> Option<f32> {
+        match length(v, self)? {
+            Len::Px(p) => Some(p),
+            _ => None,
+        }
+    }
+
     fn font_units(&self) -> crate::units::FontUnits {
         self.font
             .as_ref()

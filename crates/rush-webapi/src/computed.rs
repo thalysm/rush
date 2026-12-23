@@ -86,12 +86,22 @@ fn this_computed(rt: &mut Runtime, this: Value) -> Result<Option<Style>, Value> 
 /// último cálculo é refeito; são os mesmos do layout síncrono).
 pub(crate) fn ensure_styles(s: &mut State) {
     crate::sheets::ensure(s);
-    let ctx = StyleContext {
+    let ctx = context(s);
+    crate::geom::sync_styles(s, &ctx);
+}
+
+fn context(s: &State) -> StyleContext {
+    StyleContext {
         viewport_w: s.viewport.0,
         viewport_h: s.viewport.1,
         dark: s.dark,
-    };
-    crate::geom::sync_styles(s, &ctx);
+    }
+}
+
+/// Estilo calculado de um elemento, dentro ou fora de um `display: none`.
+fn style_at(s: &State, id: NodeId) -> Option<&ComputedStyle> {
+    let c = s.sync_styles.as_deref()?;
+    c.hidden.get(id).or_else(|| c.styles.get(id))
 }
 
 /// Número com 6 algarismos significativos, como o Chrome.
@@ -291,7 +301,7 @@ fn used_min(l: Len, item: bool) -> String {
 
 /// `holder` é um contêiner flex ou de grade: os filhos são itens dele.
 fn is_item(s: &State, holder: Option<NodeId>) -> bool {
-    holder.and_then(|p| s.styles()?.get(p)).is_some_and(|p| {
+    holder.and_then(|p| style_at(s, p)).is_some_and(|p| {
         matches!(
             p.display,
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
@@ -520,13 +530,17 @@ pub(crate) fn value(s: &mut State, id: NodeId, name: &str) -> String {
 }
 
 /// Estilo calculado do alvo. `None` também dentro de um `display: none`
-/// (o motor não calcula a subárvore escondida: ela responde pela cascata).
+/// que [`crate::geom::hidden_style`] não calculou: a cascata responde.
 fn style_of(s: &State, t: Style) -> Option<&ComputedStyle> {
-    let styles = s.styles()?;
-    let st = styles.get(t.id)?;
+    let c = s.sync_styles.as_deref()?;
+    let hidden = c.hidden.get(t.id);
+    let st = match hidden {
+        Some(st) => st,
+        None => c.styles.get(t.id)?,
+    };
     if t.pseudo.is_none() {
-        let parent = s.doc.parent(t.id).and_then(|p| styles.get(p));
-        return (!parent.is_some_and(|p| p.display == Display::None)).then_some(st);
+        let known = hidden.is_some() || !rush_style::hidden::is_hidden(&s.doc, &c.styles, t.id);
+        return known.then_some(st);
     }
     let p = st.pseudo.as_deref()?;
     match t.pseudo? {
@@ -535,6 +549,7 @@ fn style_of(s: &State, t: Style) -> Option<&ComputedStyle> {
         PseudoElement::Marker => p.marker.as_ref(),
         PseudoElement::Placeholder => p.placeholder.as_ref(),
         PseudoElement::Selection => p.selection.as_ref(),
+        PseudoElement::Backdrop => p.backdrop.as_ref(),
         _ => None,
     }
 }
@@ -603,6 +618,8 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
         "-webkit-mask-image" => "mask-image",
         n => n,
     };
+    let ctx = context(s);
+    let hidden = crate::geom::hidden_style(s, &ctx, t.id);
     let physical = resolved::physical(name, || style_of(s, t).is_some_and(|st| st.inh().rtl));
     if let Some(p) = physical {
         return value_of(s, t, &p);
@@ -610,7 +627,7 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
     if let Some(v) = resolved::shorthand(s, t, name) {
         return v;
     }
-    if needs_box(name) && t.pseudo.is_none() {
+    if needs_box(name) && t.pseudo.is_none() && !hidden {
         s.geometry_used = true;
         crate::geom::rect_in_sync(s, t.id);
     }
@@ -775,7 +792,7 @@ pub(crate) fn install(rt: &mut Runtime, proto: Value) {
         let data = Value::Number(i as f64);
         let camel = style_decl::css_to_camel(name);
         rush_js::embed::define_accessor_data(rt, proto, &camel, prop_get, None, data);
-        if name.contains('-') {
+        if name.contains('-') || *name == "float" {
             rush_js::embed::define_accessor_data(rt, proto, name, prop_get, None, data);
         }
     }

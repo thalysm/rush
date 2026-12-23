@@ -655,8 +655,18 @@ fn attr_changed(s: &mut State, id: NodeId, name: &str, old: Option<&str>, new: O
 fn attr_effects(rt: &mut Runtime, id: NodeId, tag: &str, name: &str, connected: bool) {
     if !connected {
         // Imagens carregam mesmo fora do documento (`new Image()`).
-        if tag == "img" && matches!(name, "src" | "srcset") {
-            with(|s| queue_img_load(s, id));
+        if tag == "img" && matches!(name, "src" | "srcset" | "sizes") {
+            with(|s| {
+                let env = rush_css::MediaEnv {
+                    width: s.viewport.0,
+                    height: s.viewport.1,
+                    dark: s.dark,
+                };
+                rush_engine::pictures::choose(&mut s.doc, id, &env);
+                if name != "sizes" {
+                    queue_img_load(s, id);
+                }
+            });
         }
         return;
     }
@@ -1910,12 +1920,11 @@ pub(crate) fn is_focusable(doc: &rush_dom::Document, id: NodeId) -> bool {
     if rush_style::fields::disabled(doc, id) {
         return false;
     }
-    if let Some(ti) = e.attr("tabindex") {
-        if ti.trim().parse::<i32>().is_ok() {
-            return true;
-        }
-    }
-    takes_focus(doc, id)
+    let own = e
+        .attr("tabindex")
+        .is_some_and(|ti| ti.trim().parse::<i32>().is_ok());
+    (own || takes_focus(doc, id))
+        && !rush_style::hit::inert(doc, rush_style::hit::top_modal(doc), id)
 }
 
 /// Recebe foco mesmo sem `tabindex`.
@@ -5081,7 +5090,7 @@ pub(crate) fn install_style(rt: &mut Runtime, style_proto: Value, token_proto: V
                 data,
             );
         }
-        if name.contains('-') {
+        if name.contains('-') || *name == "float" {
             E::define_accessor_data(
                 rt,
                 style_proto,

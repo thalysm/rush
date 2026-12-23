@@ -1037,15 +1037,18 @@ impl<'a> Run<'a> {
 impl<'a> Lay<'a> {
     /// Registra um absoluto à espera do bloco contêiner.
     pub(crate) fn defer(&mut self, node: NodeId, s: &ComputedStyle, x: f32, y: f32) {
+        // A camada de cima sai do contexto e das camadas de quem a contém.
+        let top = top_of(s).is_some();
         self.pend.push(Pending {
             node,
             x,
             y,
             align: [0.0; 2],
             fixed: s.position == Position::Fixed,
-            layer: self.layer,
-            key: self.key,
-            ctx: self.ctx,
+            top,
+            layer: if top { 0 } else { self.layer },
+            key: if top { CONTENT } else { self.key },
+            ctx: if top { 0 } else { self.ctx },
         });
     }
 
@@ -1139,7 +1142,9 @@ impl<'a> Lay<'a> {
             }
         }
         let control = control::is_control(e);
-        if control || self.is_replaced(node) || s.display != Display::Inline {
+        // `<button>` tem sempre a própria caixa, mesmo com `display: inline`.
+        if control || self.is_replaced(node) || s.display != Display::Inline || &*e.tag == "button"
+        {
             if &*e.tag == "input" && control::control_info(self.doc, self.m, node, e, s).is_none() {
                 return;
             }
@@ -1858,7 +1863,7 @@ impl<'a> Lay<'a> {
             let Some(area) = b.area else { continue };
             let from = b.pend.0;
             for (i, p) in self.pend.iter().enumerate().take(b.pend.1).skip(from) {
-                if !p.fixed && !mine.iter().any(|m| m.0 == i) {
+                if !p.fixed && !p.top && !mine.iter().any(|m| m.0 == i) {
                     mine.push((i, area));
                 }
             }
@@ -2533,7 +2538,7 @@ impl<'a> Lay<'a> {
             bw
         };
         let base = self.out.base.map(|(first, last)| {
-            mt + if s.display == Display::InlineBlock {
+            mt + if s.display == Display::InlineBlock || self.doc.is_tag(node, "button") {
                 last
             } else {
                 first

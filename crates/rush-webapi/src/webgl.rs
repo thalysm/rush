@@ -119,12 +119,13 @@ pub(crate) fn data_url(s: &State, id: NodeId) -> Option<String> {
 /// Tamanho natural de um `<img>`: o da imagem que a página já tem ou, para
 /// uma que não está na árvore (`new Image()`), o da imagem decodificada.
 pub(crate) fn natural_size(s: &mut State, id: NodeId) -> Option<(u32, u32)> {
-    let known = s
-        .doc
-        .element(id)
+    let e = s.doc.element(id);
+    let d = e.map_or(1.0, rush_layout::img_density);
+    let scaled = |w: f32, h: f32| ((w / d).round() as u32, (h / d).round() as u32);
+    let known = e
         .and_then(rush_layout::img_key)
         .and_then(|k| s.images.get(k))
-        .map(|p| (p.width.round() as u32, p.height.round() as u32));
+        .map(|p| scaled(p.width, p.height));
     if known.is_some() {
         return known;
     }
@@ -132,7 +133,7 @@ pub(crate) fn natural_size(s: &mut State, id: NodeId) -> Option<(u32, u32)> {
         return None;
     }
     let url = img_url(s, id)?;
-    load_url(s, &url).map(|d| (d.w, d.h))
+    load_url(s, &url).map(|i| scaled(i.w as f32, i.h as f32))
 }
 
 /// Fonte de `drawImage`/`createPattern` com o tamanho natural dela (o da
@@ -271,11 +272,7 @@ fn image_to_dom(img: &rush_gfx::Image) -> DomImage {
 
 fn img_url(s: &State, id: NodeId) -> Option<String> {
     let e = s.doc.element(id)?;
-    let src = e
-        .attr("src")
-        .filter(|v| !v.trim().is_empty())?
-        .trim()
-        .to_string();
+    let src = rush_layout::img_key(e)?.to_string();
     Some(s.loader.resolve(&s.url.href(), &src).unwrap_or(src))
 }
 

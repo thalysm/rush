@@ -730,6 +730,8 @@ struct Renderer {
     /// Chegou um clique ou tecla: nada mais rola até o script acabar.
     breath_over: bool,
     last_breath: Instant,
+    /// Quanto custou o último quadro no meio de um script.
+    breath_cost: Duration,
     /// Impressão em andamento: escolhas e páginas já paginadas.
     print: Option<PrintSession>,
 }
@@ -906,6 +908,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         blank: None,
         breath_over: false,
         last_breath: Instant::now(),
+        breath_cost: Duration::ZERO,
     };
     let rx = std::rc::Rc::new(rx);
     r.debug.rx = Some(rx.clone());
@@ -1212,8 +1215,9 @@ impl Renderer {
             self.fill_tick();
             self.queue_dynamic_images();
             if let Some(pr) = self.profile.as_mut() {
-                pr.js += t1 - t0;
-                pr.frame += t1.elapsed();
+                pr.js += t1 - t_js;
+                // Rolando, o quadro sai antes dos scripts.
+                pr.frame += t1.elapsed() + (t_js - t0);
                 pr.turns += 1;
                 if pr.since.elapsed() >= Duration::from_secs(1) {
                     let js = self
@@ -4509,6 +4513,7 @@ fn load(
             let target = history::target_of(&page.doc, &page.url);
             page.doc.set_target(target);
             let (w, h) = plan.viewport;
+            page.settle_pictures(w, h);
             let ready = Prepared::new(&page, w, h).detached();
             let seed = ready.seed();
             crate::navlog::mark(|| "renderer: estilos prontos".into());
@@ -4998,6 +5003,7 @@ mod tests {
             blank: None,
             breath_over: false,
             last_breath: Instant::now(),
+            breath_cost: Duration::ZERO,
             print: None,
         };
         let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());

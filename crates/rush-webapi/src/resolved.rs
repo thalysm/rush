@@ -20,7 +20,7 @@ fn ua_sheet() -> &'static Stylesheet {
     UA.get_or_init(|| rush_css::parse_stylesheet(include_str!("../../rush-style/src/ua.css")))
 }
 
-const UA: u32 = u32::MAX;
+const UA: u32 = rush_style::matched::UA;
 /// Origem das folhas da árvore do elemento em [`winner`].
 const OWN: u8 = 64;
 
@@ -131,6 +131,12 @@ fn hidden_ua_rule(tag: &str, name: &str) -> bool {
 /// as dele ([`rush_style::shadow_rules`]).
 fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>, bool)> {
     ensure_index(s);
+    // Pseudo-elementos e shadow roots testam as regras uma a uma.
+    let matched = if t.pseudo.is_none() && !s.doc.in_shadow_tree(t.id) {
+        crate::geom::matched_rules(s, t.id)
+    } else {
+        None
+    };
     let s = &*s;
     let index = s.decl_index.as_ref()?;
     let el = s.doc.element(t.id)?;
@@ -150,16 +156,23 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
         };
         find(true).or_else(|| find(false))
     };
-    let mut seen: Vec<(u32, u32)> = names
-        .iter()
-        .filter_map(|n| index.by_name.get(*n))
-        .flatten()
-        .copied()
-        .collect();
+    // Com a especificidade, se já se sabe que a regra casa.
+    let mut seen: Vec<((u32, u32), Option<u32>)> = match &matched {
+        Some(m) => m
+            .iter()
+            .map(|r| ((r.sheet, r.rule), Some(r.specificity)))
+            .collect(),
+        None => names
+            .iter()
+            .filter_map(|n| index.by_name.get(*n))
+            .flatten()
+            .map(|&at| (at, None))
+            .collect(),
+    };
     seen.sort_unstable();
     seen.dedup();
     if s.doc.in_shadow_tree(t.id) {
-        seen.retain(|at| at.0 == UA);
+        seen.retain(|(at, _)| at.0 == UA);
     }
     if let Some(cache) = s.sync_styles.as_deref() {
         let ctx = rush_style::StyleContext {
@@ -186,7 +199,7 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
             }
         });
     }
-    for at in seen {
+    for (at, known) in seen {
         let Some(r) = rule_at(&s.sheets, at) else {
             continue;
         };
@@ -213,13 +226,11 @@ fn winner(s: &mut State, t: Target, names: &[&str]) -> Option<(String, Vec<Css>,
         if r.media.as_ref().is_some_and(|m| !m.matches(&env)) {
             continue;
         }
-        let Some(spec) = r
-            .selectors
-            .iter()
-            .filter(|sel| selector_matches(s, sel, t))
-            .map(|sel| sel.specificity)
-            .max()
-        else {
+        let tested = || {
+            let hits = r.selectors.iter().filter(|sel| selector_matches(s, sel, t));
+            hits.map(|sel| sel.specificity).max()
+        };
+        let Some(spec) = known.or_else(tested) else {
             continue;
         };
         let rank = (d.important, origin, layer, spec, order, di);

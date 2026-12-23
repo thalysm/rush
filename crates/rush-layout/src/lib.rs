@@ -26,6 +26,7 @@ mod grid;
 mod inline;
 mod intrinsic;
 mod multicol;
+pub mod pins;
 pub mod probe;
 pub mod selection;
 mod table;
@@ -104,7 +105,7 @@ impl FrameDoc {
 /// Mapa de `<iframe>` prontos por `NodeId`.
 pub type Frames = rush_dom::NodeMap<FrameDoc>;
 
-/// Chave da imagem de um `<img>` (`src`, ou a primeira opção do `srcset`) e de
+/// Chave da imagem de um `<img>` (a escolhida do `srcset`, ou o `src`) e de
 /// um `<object>` ou `<embed>` que aponta para uma imagem.
 pub fn img_key(e: &ElementData) -> Option<&str> {
     let plugin = match &*e.tag {
@@ -118,16 +119,15 @@ pub fn img_key(e: &ElementData) -> Option<&str> {
             .map(str::trim)
             .filter(|u| !u.is_empty() && may_be_image(u, e.attr("type")));
     }
-    e.attr("src")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            e.attr("srcset")?
-                .split(',')
-                .next()?
-                .split_ascii_whitespace()
-                .next()
-        })
+    match &e.source {
+        Some(s) => Some(&s.url),
+        None => e.attr("src").map(str::trim).filter(|s| !s.is_empty()),
+    }
+}
+
+/// Px da imagem de `e` por px CSS do tamanho natural dela.
+pub fn img_density(e: &ElementData) -> f32 {
+    e.source.as_ref().map_or(1.0, |s| s.density)
 }
 
 /// O endereço de um `<object>` pode ser de uma imagem? Vale o `type`; sem ele,
@@ -174,6 +174,20 @@ pub struct StickyBox {
     pub inset: [Option<f32>; 4],
     /// Contêiner com `overflow: auto/scroll` que o contém (`None` = janela).
     pub scroll_parent: Option<NodeId>,
+    /// Um `position: fixed` com conteúdo da página por cima: fica na lista da
+    /// página e acompanha a rolagem inteira.
+    pub pin: bool,
+}
+
+impl StickyBox {
+    /// [`Layer::owner`] da camada que o deslocamento move.
+    pub fn owner(&self) -> u32 {
+        if self.pin {
+            pins::owner(self.node)
+        } else {
+            self.node.0 + 1
+        }
+    }
 }
 
 /// Caixa com `overflow: auto` ou `scroll` cujo conteúdo excede a caixa.
@@ -628,6 +642,7 @@ pub fn layout_with_cache(
             bounds: page_bounds,
             inset: p.inset,
             scroll_parent: p.scroll_parent,
+            pin: false,
         });
     }
     if std::env::var_os("RUSH_LAYOUT_STATS").is_some_and(|v| v != "0") {
@@ -655,9 +670,9 @@ pub fn layout_with_cache(
         c.blocks = blocks_c;
     }
     let links = std::mem::take(&mut l.links);
-    let sticky = std::mem::take(&mut l.sticky_out);
+    let mut sticky = std::mem::take(&mut l.sticky_out);
     let scrolls = std::mem::take(&mut l.scrolls_out);
-    let (items, fixed, tags, texts) = l.finish();
+    let (items, fixed, tags, texts) = l.finish(&mut sticky, page_h);
     let mut tree = LayoutTree {
         items,
         fixed,
@@ -708,6 +723,9 @@ fn with_counters(doc: &Document, styles: &Styles, first: usize) -> rush_dom::Nod
 /// Deslocamento `(dx, dy)` de um elemento `sticky` dada a área visível `view`
 /// e as caixas roláveis `scrolls`.
 pub fn sticky_offset(sb: &StickyBox, view: Rect, scrolls: &[ScrollBox]) -> (f32, f32) {
+    if sb.pin {
+        return (view.x, view.y);
+    }
     let port = sb
         .scroll_parent
         .and_then(|id| scrolls.iter().find(|s| s.node == id))
@@ -754,7 +772,7 @@ fn apply_sticky(tree: &mut LayoutTree, view: Rect) {
         if dx == 0.0 && dy == 0.0 {
             continue;
         }
-        let owner = sb.node.0 + 1;
+        let owner = sb.owner();
         for it in &mut tree.items {
             if let DisplayItem::PushLayer(l) = it {
                 if l.owner == owner {
@@ -778,6 +796,12 @@ type Key = u32;
 /// A caixa de quem cria o contexto: fica sob os filhos de `z-index` negativo.
 const OWN_BOX: Key = 0;
 const CONTENT: Key = 1;
+
+/// Lugar do elemento na camada de cima, se está nela.
+#[inline]
+fn top_of(s: &ComputedStyle) -> Option<u32> {
+    s.ext.as_deref()?.top
+}
 
 /// Elemento com lugar próprio na ordem de pintura (posicionado, com
 /// `z-index`, opacidade, transformação...).
@@ -866,6 +890,8 @@ struct LNode {
     l: Layer,
     /// Elemento que participa de um espaço 3D (como pai ou como filho).
     space: Option<Box<SpaceNode>>,
+    /// Aberta para um `position: fixed` ([`pins`]).
+    pin: Option<NodeId>,
 }
 
 /// Transformação 3D de um elemento, resolvida em [`resolve_space`] quando as
@@ -1120,6 +1146,8 @@ struct Pending {
     /// centralizada, 1 no fim (alinhamento do contêiner flex/grid).
     align: [f32; 2],
     fixed: bool,
+    /// Está na camada de cima: só a raiz o coloca.
+    top: bool,
     /// Camada, chave e contexto de empilhamento em vigor onde o elemento
     /// aparece no documento.
     layer: u32,
@@ -1902,6 +1930,7 @@ impl<'a> Lay<'a> {
             parent: self.layer,
             l,
             space: None,
+            pin: None,
         });
         self.layer = self.layers.len() as u32;
         self.layer
@@ -1984,12 +2013,21 @@ impl<'a> Lay<'a> {
             || s.opacity < 1.0
             || stacks
             || effects
-            || matches!(s.position, Position::Fixed | Position::Sticky);
+            || matches!(s.position, Position::Fixed | Position::Sticky)
+            || top_of(s).is_some();
         if lift {
+            let (z, seq) = match top_of(s) {
+                // Acima até do maior `z-index`, na ordem em que entraram.
+                Some(n) => (i32::MAX, (1 << 31) | n),
+                None => (
+                    z.unwrap_or(0),
+                    self.order.get(node.0 as usize).copied().unwrap_or(node.0),
+                ),
+            };
             self.stack.push(SNode {
                 parent: self.ctx,
-                z: z.unwrap_or(0),
-                seq: self.order.get(node.0 as usize).copied().unwrap_or(node.0),
+                z,
+                seq,
             });
             self.key = (self.stack.len() as u32 - 1) * 2 + CONTENT;
         }
@@ -2143,6 +2181,8 @@ impl<'a> Lay<'a> {
     #[allow(clippy::type_complexity)]
     fn finish(
         self,
+        sticky: &mut Vec<StickyBox>,
+        page_h: f32,
     ) -> (
         Vec<DisplayItem>,
         Vec<DisplayItem>,
@@ -2170,6 +2210,16 @@ impl<'a> Lay<'a> {
             dead[i + 1] = (l.opacity <= 0.002 && l.owner == 0) || dead[nodes[i].parent as usize];
         }
         items.retain(|it| !dead[it.layer as usize]);
+        let held = |n| st.get(n).is_some_and(|s| s.position == Position::Sticky);
+        let room = (page_h - self.viewport.h).max(0.0);
+        sticky.extend(pins::settle(
+            &mut items,
+            &mut nodes,
+            &mut dead,
+            held,
+            self.viewport,
+            room,
+        ));
         dissolve_plain(&mut items, &mut nodes, &mut dead);
 
         // Grupo só de opacidade com um item: basta esmaecer o item.
@@ -2664,8 +2714,16 @@ impl<'a> Lay<'a> {
             .map(|h| (h - vbp).max(0.0))
             .or_else(|| height(s.height))
             .or(rsize);
+        // Com a altura tirada da proporção, `min-height: auto` é o conteúdo:
+        // o que não cabe faz a caixa crescer, em vez de vazar sobre o resto.
+        let mut grows = false;
         if h_def.is_none() {
             if let Some(ar) = s.aspect_ratio {
+                grows = s.height.is_auto()
+                    && s.min_height.is_auto()
+                    && !s.clips()
+                    && !replaced
+                    && control.is_none();
                 let w = if s.border_box { hz.w + hz.bp() } else { hz.w };
                 h_def = Some(to_content_h(w / ar));
             }
@@ -2745,6 +2803,8 @@ impl<'a> Lay<'a> {
                         if !bfc && pb == 0.0 && bb == 0.0 && hd.def.is_none() && hd.min == 0.0 {
                             out_margin = pending;
                             h
+                        } else if grows {
+                            h
                         } else {
                             (h + pending).max(0.0)
                         }
@@ -2803,7 +2863,12 @@ impl<'a> Lay<'a> {
                 ch = control::list_height(self.doc, self.st, self.m, node, e, s);
             }
         }
-        ch = hd.clamp(hd.def.unwrap_or(ch));
+        ch = hd.clamp(match hd.def {
+            // Numa célula, `height` é o mínimo: o conteúdo a faz crescer.
+            Some(h) if s.display == Display::TableCell || grows => h.max(ch),
+            Some(h) => h,
+            None => ch,
+        });
         if s.display.is_flex() || s.display.is_grid() {
             let from = content_mark.pend.min(self.pend.len());
             for i in from..self.pend.len() {
@@ -2851,6 +2916,7 @@ impl<'a> Lay<'a> {
                     bounds,
                     inset: p.inset,
                     scroll_parent: p.scroll_parent,
+                    pin: false,
                 });
             }
         }
@@ -3640,10 +3706,10 @@ impl<'a> Lay<'a> {
         let mut mine = Vec::new();
         let mut keep = Vec::new();
         for mut p in self.pend.drain(from..) {
-            if own_fixed {
+            if own_fixed && !p.top {
                 p.fixed = false;
             }
-            if p.fixed && !root {
+            if (p.fixed || p.top) && !root {
                 keep.push(p);
             } else {
                 mine.push(p);
@@ -3666,6 +3732,8 @@ impl<'a> Lay<'a> {
         self.cb_h = Some(cb.h);
         if p.fixed {
             self.fixed_mode = true;
+            let layer = self.open_layer(Layer::new(Rect::default()));
+            self.layers[layer as usize - 1].pin = Some(p.node);
         }
         let l = s.inset[LEFT].resolve(cb.w);
         let r = s.inset[RIGHT].resolve(cb.w);
@@ -4035,7 +4103,9 @@ impl<'a> Lay<'a> {
         };
         let mb = cs.margin[BOTTOM].or_zero(w);
         let mut top = *cursor + collapse(*pending, mt);
+        let mut cleared = false;
         if let Some(c) = self.clearance(cs.clear, top) {
+            cleared = c > top;
             top = top.max(c);
         }
         let own = self.is_bfc(child, cs);
@@ -4050,6 +4120,14 @@ impl<'a> Lay<'a> {
         };
         let out = self.out;
         if h == 0.0 && out.base.is_none() && !own {
+            if cleared {
+                // Desceu para baixo dos flutuantes: quem vem depois também.
+                // A margem de cima não passou para o pai.
+                let mt = self.top_margin(child, cs, w);
+                *cursor = top - mt;
+                *pending = collapse(mt, collapse(out.margin, mb));
+                return;
+            }
             // Bloco vazio: as margens dele se fundem com as vizinhas.
             *pending = collapse(collapse(*pending, mt), collapse(out.margin, mb));
             return;
@@ -4182,7 +4260,8 @@ impl<'a> Lay<'a> {
                     if p.ratio_only {
                         return (None, None, Some(ratio));
                     }
-                    return (Some(p.width), Some(p.height), Some(ratio));
+                    let d = img_density(e);
+                    return (Some(p.width / d), Some(p.height / d), Some(ratio));
                 }
                 let ratio = w.zip(h).map(|(w, h)| w / h);
                 (w, h, ratio)
@@ -4251,6 +4330,8 @@ impl<'a> Lay<'a> {
             + s.padding[TOP].or_zero(cb_w)
             + s.padding[BOTTOM].or_zero(cb_w);
         let cw = |v: f32| if s.border_box { (v - bp).max(0.0) } else { v };
+        // No max-content não há de que tirar a porcentagem: vale `auto`.
+        let of_cb = |l: Len| l.resolve(cb_w).filter(|v| v.is_finite()).map(cw);
         let chh = |v: f32| if s.border_box { (v - vbp).max(0.0) } else { v };
         let (iw, ih, ir) = self.intrinsic(node);
         let ratio = s.aspect_ratio.or(ir);
@@ -4262,7 +4343,7 @@ impl<'a> Lay<'a> {
                     let m = s.margin[LEFT].or_zero(cb_w) + s.margin[RIGHT].or_zero(cb_w);
                     Some((cb_w - m - bp).max(0.0))
                 }
-                l => l.resolve(cb_w).map(cw),
+                l => of_cb(l),
             });
         let h_css = force
             .h
@@ -4306,8 +4387,8 @@ impl<'a> Lay<'a> {
             if force.w.is_some() {
                 return w;
             }
-            let mx = s.max_width.resolve(cb_w).map(cw).unwrap_or(f32::MAX);
-            let mn = s.min_width.resolve(cb_w).map(cw).unwrap_or(0.0);
+            let mx = of_cb(s.max_width).unwrap_or(f32::MAX);
+            let mn = of_cb(s.min_width).unwrap_or(0.0);
             w.min(mx).max(mn)
         };
         let tall = |h: f32| {

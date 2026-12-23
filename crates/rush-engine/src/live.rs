@@ -292,8 +292,9 @@ impl Prepared {
         let side = || {
             rush_css::set_device(device);
             rush_style::set_focus(focus.0, focus.1);
-            let sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
             let index = anim::HoverIndex::new(&page.sheets);
+            let all = page.doc.descendants(NodeId::ROOT);
+            let sensitive = index.sensitive_in(&page.doc, &c, all);
             let (mut layers, mut colors) = index.paint_subjects(&page.doc);
             layers.sort_unstable();
             colors.sort_unstable();
@@ -597,7 +598,8 @@ impl Live {
         self.height = height;
         self.layout_cache.clear();
         let c = ctx(width, height);
-        self.sensitive = anim::hover_sensitive(&page.doc, &page.sheets, &c);
+        let all = page.doc.descendants(NodeId::ROOT);
+        self.sensitive = self.hover_index.sensitive_in(&page.doc, &c, all);
         self.match_dirty.clear();
         self.restyle(page, m, now, Restyle::Full, true);
     }
@@ -974,8 +976,9 @@ impl Live {
         let all = self.match_all;
         self.update_match_sets(page, c);
         if !all {
-            let sens = anim::hover_sensitive(doc, &change.added, c);
-            let (l, k) = anim::HoverIndex::new(&change.added).paint_subjects(doc);
+            let added = anim::HoverIndex::new(&change.added);
+            let sens = added.sensitive_in(doc, c, doc.descendants(NodeId::ROOT));
+            let (l, k) = added.paint_subjects(doc);
             self.add_match_sets(sens, l, k);
         }
     }
@@ -1001,7 +1004,8 @@ impl Live {
         let doc = &page.doc;
         if std::mem::take(&mut self.match_all) {
             self.match_dirty.clear();
-            self.sensitive = anim::hover_sensitive(doc, &page.sheets, c);
+            let all = doc.descendants(NodeId::ROOT);
+            self.sensitive = self.hover_index.sensitive_in(doc, c, all);
             let (mut l, mut k) = self.hover_index.paint_subjects(doc);
             l.sort_unstable();
             k.sort_unstable();
@@ -1025,7 +1029,7 @@ impl Live {
             .copied()
             .filter(|&n| doc.element(n).is_some() && doc.is_connected(n))
             .collect();
-        let sens = anim::hover_sensitive_in(doc, &page.sheets, c, live.iter().copied());
+        let sens = self.hover_index.sensitive_in(doc, c, live.iter().copied());
         let (l, k) = self
             .hover_index
             .paint_subjects_in(doc, live.iter().copied());
@@ -1900,21 +1904,20 @@ impl Live {
         let scrolls = self.tree.scrolls.clone();
         for sb in sticky {
             let (sx, sy) = rush_layout::sticky_offset(&sb, view, &scrolls);
-            let old = self
-                .sticky_offsets
-                .get(&sb.node)
-                .copied()
-                .unwrap_or((0.0, 0.0));
+            let owner = sb.owner();
+            // Um fixo pode ter também a camada das próprias animações.
+            let key = NodeId(owner - 1);
+            let old = self.sticky_offsets.get(&key).copied().unwrap_or((0.0, 0.0));
             if (sx - old.0).abs() <= 0.25
                 && (sy - old.1).abs() <= 0.25
                 && !self.sticky_offsets.is_empty()
             {
                 continue;
             }
-            let owner = sb.node.0 + 1;
             let base_tf = self
                 .state
                 .get(&sb.node)
+                .filter(|_| !sb.pin)
                 .and_then(|_| {
                     self.shown(sb.node, self.state.get(&sb.node).map_or(0.0, |s| s.patched))
                 })
@@ -1959,7 +1962,7 @@ impl Live {
                 grow_chain(&mut self.tree.items, idx, &chain);
                 let after = outer_in_list(&self.tree.items, idx, &chain);
                 up.page.push(before.union(&after));
-                self.sticky_offsets.insert(sb.node, (sx, sy));
+                self.sticky_offsets.insert(key, (sx, sy));
                 changed = true;
             }
         }
@@ -2394,7 +2397,7 @@ impl Live {
                 }
                 match it {
                     DisplayItem::PushLayer(l) => {
-                        if l.owner != 0 {
+                        if l.owner != 0 && !rush_layout::pins::holds(l.owner) {
                             self.layers.push(LayerSlot {
                                 node: NodeId(l.owner - 1),
                                 fixed,
@@ -3383,6 +3386,38 @@ mod tests {
         l.invalidate_children(&p, s);
         assert!(l.frame(&p, 20.0, view, &Mono).full);
         assert_eq!(y(&l, s), Some(150.0));
+    }
+
+    /// Um fixo com conteúdo por cima entra na ordem da página e acompanha a
+    /// rolagem; sem nada por cima, segue na lista de fora.
+    #[test]
+    fn a_fixed_box_under_the_page_follows_the_scroll() {
+        let mut p = page(
+            "<style>body{margin:0}.f{position:fixed;background:red}</style>\
+             <div class=f style='inset:0;z-index:-1'></div>\
+             <div class=f id=topo style='top:0;left:0;width:400px;height:20px;z-index:5'></div>\
+             <p id=t>texto</p><div style='height:3000px'></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let y = |l: &Live| {
+            l.tree.items.iter().find_map(|it| match it {
+                DisplayItem::PushLayer(k) => Some(k.transform.map_or(0.0, |t| t.f)),
+                _ => None,
+            })
+        };
+        l.frame(&p, 10.0, Rect::new(0.0, 0.0, 400.0, 300.0), &Mono);
+        assert_eq!(l.tree.fixed.len(), 1, "{:?}", l.tree.fixed);
+        assert!(matches!(l.tree.items[0], DisplayItem::PushLayer(_)));
+        assert_eq!(y(&l), Some(0.0));
+        let view = Rect::new(0.0, 200.0, 400.0, 300.0);
+        let up = l.frame(&p, 20.0, view, &Mono);
+        assert_eq!(y(&l), Some(200.0));
+        assert!(up.full || !up.page.is_empty());
+        let t = el(&p, "t");
+        p.doc.append_text(t, " mais");
+        l.invalidate_children(&p, t);
+        l.frame(&p, 30.0, view, &Mono);
+        assert_eq!(y(&l), Some(200.0));
     }
 
     /// Wikipédia: um elemento inline que não pinta nada fica sem camada; a

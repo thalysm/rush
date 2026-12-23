@@ -486,6 +486,9 @@ pub struct Ext {
     /// `break-inside: avoid` (e `avoid-page`, `avoid-column`,
     /// `page-break-inside: avoid`).
     pub break_inside_avoid: bool,
+    /// Lugar na camada de cima (ver [`crate::top_layer`]): o `::backdrop`
+    /// fica com `2n` e o elemento com `2n + 1`.
+    pub top: Option<u32>,
 }
 
 /// `break-before`/`break-after: avoid` (`avoid-page`).
@@ -567,6 +570,8 @@ pub struct Pseudos {
     /// O trilho e a parte cheia de um `<progress>` ou `<meter>`.
     pub gauge_bar: Option<ComputedStyle>,
     pub gauge_value: Option<ComputedStyle>,
+    /// `::backdrop` (só de quem está na camada de cima).
+    pub backdrop: Option<ComputedStyle>,
 }
 
 impl ComputedStyle {
@@ -620,6 +625,7 @@ impl ComputedStyle {
             P::FileSelectorButton => p.file_button.as_ref(),
             P::ProgressBar | P::MeterBar => p.gauge_bar.as_ref(),
             P::ProgressValue | P::MeterValue => p.gauge_value.as_ref(),
+            P::Backdrop => p.backdrop.as_ref(),
             _ => None,
         }
     }
