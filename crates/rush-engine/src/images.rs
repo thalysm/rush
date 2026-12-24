@@ -79,6 +79,7 @@ impl RestoreTask {
                 referrer: self.referrer,
                 target_px: self.target_px,
                 lazy: false,
+                initiator: "",
             })
         }
     }
@@ -320,6 +321,7 @@ impl ImageStore {
                 referrer: meta.referrer.clone(),
                 target_px: meta.target_px,
                 lazy: false,
+                initiator: "",
             });
         }
         if redecoded > 0 {
@@ -379,6 +381,7 @@ impl ImageStore {
                     referrer: meta.referrer.clone(),
                     target_px: meta.target_px,
                     lazy: false,
+                    initiator: "",
                 });
             }
         }

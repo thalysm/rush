@@ -554,6 +554,8 @@ pub(crate) struct State {
     pub sheets: Vec<Stylesheet>,
     pub url: Url,
     pub loader: Arc<dyn ResourceLoader>,
+    /// Pedidos terminados que o JS ainda não viu (`performance`).
+    pub(crate) timings: Vec<rush_engine::FetchTiming>,
     /// Objeto JS de cada nó (identidade: o mesmo objeto sempre).
     pub wrappers: Vec<Option<Root>>,
     /// Nós com objeto JS que estão destacados (candidatos a coleta).
@@ -854,6 +856,7 @@ impl State {
             sheets: Vec::new(),
             url,
             loader,
+            timings: Vec::new(),
             wrappers: Vec::new(),
             detached_wrapped: 0,
             protos: Vec::new(),

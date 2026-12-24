@@ -1139,8 +1139,6 @@
   G.performance = {
     timeOrigin: N.timeOrigin,
     now: function () { return N.now(); },
-    clearResourceTimings: function () {},
-    setResourceTimingBufferSize: function () {},
     addEventListener: function () {},
     removeEventListener: function () {},
     timing: timingObj,
@@ -1560,7 +1558,7 @@
     o.headers.forEach(function (p) { flat.push(p[0], p[1]); });
     var body = null;
     if (o.body) body = o.body.bytes ? o.body.bytes : o.body.text;
-    var opts = [o.mode || 'cors', o.credentials || 'same-origin', o.redirect || 'follow', o.cache || 'default', last].join(' ');
+    var opts = [o.mode || 'cors', o.credentials || 'same-origin', o.redirect || 'follow', o.cache || 'default', last, o.by || 'fetch'].join(' ');
     return [flat, body, opts];
   }
 
@@ -1809,7 +1807,7 @@
       var id = rawFetch({
         url: x._u, method: x._m, headers: x._h, body: bt,
         mode: 'cors', credentials: x.withCredentials ? 'include' : 'same-origin',
-        redirect: 'follow', cache: 'default', sync: x._sync
+        redirect: 'follow', cache: 'default', sync: x._sync, by: 'xhr'
       }, function (err, status, statusText, url, hdrs, bid, redirected, type, raw) {
         if (timer) clearTimeout(timer);
         if (x._gen !== gen) { if (bid) N.bodyFree(bid); return; }
@@ -3321,6 +3319,7 @@
       callListener(function () { return o._cb.call(o, recs, o); }, o);
     },
     afterLayout: afterLayout,
+    resourceTimings: perfPull,
     idleDeadline: idleDeadline,
     workerDispatch: workerDispatch,
     workerReceive: workerReceive,

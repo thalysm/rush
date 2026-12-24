@@ -807,6 +807,11 @@ fn fetch(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let last = o.next();
     let sync = last == Some("sync");
     let stream = last == Some("stream");
+    req.initiator = match o.next() {
+        Some("xhr") => "xmlhttprequest",
+        Some("eventsource") => "other",
+        _ => "fetch",
+    };
     req.destination = Destination::Fetch;
     let doc_href = doc.href();
     req.origin = rush_engine::origin_of(&doc_href);
@@ -827,6 +832,44 @@ fn fetch(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         fetch_wait(rt, id, r);
     }
     Ok(Value::Number(id as f64))
+}
+
+/// `takeTimings()`: pedidos terminados desde a última vez, cada um
+/// `[url, quem pediu, início, cabeçalho, fim, status, bytes na rede, bytes
+/// do corpo, veio do cache, detalhes liberados]` (tempos do `performance`).
+fn take_timings(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    let list = with(|s| {
+        let mut l = std::mem::take(&mut s.timings);
+        l.extend(s.loader.take_timings());
+        let (now, clock) = (std::time::Instant::now(), s.now());
+        let at = move |t| {
+            let ago = now.saturating_duration_since(t).as_secs_f64() * 1000.0;
+            Value::Number((clock - ago).max(0.0))
+        };
+        l.into_iter()
+            .map(|t| {
+                let times = [t.start, t.head, t.end].map(at);
+                (t, times)
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut out = Vec::with_capacity(list.len());
+    for (t, [start, head, end]) in list {
+        let item = [
+            js_str(rt, &t.url),
+            js_str(rt, t.initiator),
+            start,
+            head,
+            end,
+            Value::Number(t.status as f64),
+            Value::Number(t.encoded as f64),
+            Value::Number(t.decoded as f64),
+            Value::Bool(t.from_cache),
+            Value::Bool(t.open),
+        ];
+        out.push(rt.new_array(&item));
+    }
+    Ok(rt.new_array(&out))
 }
 
 /// XHR síncrono: espera o pedido `id` (as outras respostas seguem o
@@ -1352,6 +1395,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("textDecode", text_decode, 2),
         ("encodingName", encoding_name, 1),
         ("docEncoding", doc_encoding, 0),
+        ("takeTimings", take_timings, 0),
         ("decodeStep", decode_step, 3),
         ("urlParse", url_parse, 2),
         ("urlSet", url_set, 3),

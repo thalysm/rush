@@ -29,8 +29,9 @@ use rush_core::{FrameClock, SmoothScroll};
 use rush_engine::live::{Prepared, StyleSeed};
 use rush_engine::Change;
 use rush_engine::{
-    BodySink, Destination, FetchedImage, ImageStore, Live, Page, Request, Resource, ResourceLoader,
-    Response, SocketEvent, SocketHandle, SocketRequest, TextPos, TextRun, Update, WebFont,
+    BodySink, Destination, FetchTiming, FetchedImage, ImageStore, Live, Page, Request, Resource,
+    ResourceLoader, Response, SocketEvent, SocketHandle, SocketRequest, TextPos, TextRun, Update,
+    WebFont,
 };
 use rush_gfx::{Color, DisplayItem, Rect};
 use rush_ipc::{
@@ -163,8 +164,13 @@ pub struct IpcLoader {
     sockets: Mutex<HashMap<u32, WsCb>>,
     /// Documento da navegação em curso, entregue pelo navegador.
     doc: Mutex<Option<Resource>>,
+    /// Pedidos terminados, para o `performance` da página.
+    timings: Mutex<Vec<FetchTiming>>,
     closed: AtomicBool,
 }
+
+/// Teto de [`IpcLoader::timings`] à espera da página.
+const MAX_TIMINGS: usize = 1000;
 
 impl IpcLoader {
     fn new(out: Arc<Out>) -> Arc<IpcLoader> {
@@ -176,12 +182,14 @@ impl IpcLoader {
             streams: Mutex::new(HashMap::new()),
             sockets: Mutex::new(HashMap::new()),
             doc: Mutex::new(None),
+            timings: Mutex::default(),
             closed: AtomicBool::new(false),
         })
     }
 
     fn set_nav(&self, nav: u64) {
         self.nav.store(nav, Ordering::SeqCst);
+        drop(self.take_timings());
         if let Ok(mut w) = self.waiting.lock() {
             w.retain(|_, (n, _)| *n >= nav);
         }
@@ -195,6 +203,14 @@ impl IpcLoader {
                     reason: String::new(),
                     clean: true,
                 });
+            }
+        }
+    }
+
+    fn timed(&self, t: FetchTiming) {
+        if let Ok(mut l) = self.timings.lock() {
+            if !t.initiator.is_empty() && l.len() < MAX_TIMINGS {
+                l.push(t);
             }
         }
     }
@@ -318,11 +334,21 @@ impl ResourceLoader for IpcLoader {
         if let Some(r) = rush_engine::blob::response(&req.url) {
             return r;
         }
+        let start = Instant::now();
         let ipc = convert::request_to_ipc(req);
         match self.call(|id| ToBrowser::Fetch { id, req: ipc }) {
-            Some(Reply::Fetch(r)) => r.map(convert::response_from_ipc),
+            Some(Reply::Fetch(r)) => r.map(|r| {
+                let r = convert::response_from_ipc(r);
+                self.timed(FetchTiming::new(req, &r, start));
+                r
+            }),
             _ => Err("sem conexão com o navegador".into()),
         }
+    }
+
+    fn take_timings(&self) -> Vec<FetchTiming> {
+        let l = self.timings.lock();
+        l.map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
     }
 
     fn resolve(&self, base: &str, href: &str) -> Option<String> {
@@ -362,18 +388,25 @@ impl ResourceLoader for IpcLoader {
             }
             return Err("sem conexão com o navegador".into());
         }
+        let start = Instant::now();
+        let mut timing = None;
         let mut res = Ok(());
         let mut aborted = false;
         while let Ok(ev) = rx.recv() {
             match ev {
                 StreamEv::Head(r) => {
-                    if !sink.head(&convert::response_from_ipc(r)) {
+                    let r = convert::response_from_ipc(r);
+                    timing = Some(FetchTiming::new(req, &r, start));
+                    if !sink.head(&r) {
                         aborted = true;
                         let _ = self.out.send(&ToBrowser::StreamCancel(id));
                         break;
                     }
                 }
                 StreamEv::Chunk(c) => {
+                    if let Some(t) = &mut timing {
+                        t.decoded += c.len();
+                    }
                     if !sink.data(&c) {
                         aborted = true;
                         let _ = self.out.send(&ToBrowser::StreamCancel(id));
@@ -383,6 +416,12 @@ impl ResourceLoader for IpcLoader {
                 StreamEv::End(err) => {
                     if let Some(e) = err {
                         res = Err(e);
+                    } else if let Some(mut t) = timing.take() {
+                        t.end = Instant::now();
+                        if t.encoded == 0 {
+                            t.encoded = t.decoded;
+                        }
+                        self.timed(t);
                     }
                     break;
                 }

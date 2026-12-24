@@ -51,7 +51,8 @@ fn follow(
         return Vec::new();
     }
     let get = |url: &str, path: &mut Vec<String>| -> Option<String> {
-        let req = Request::subresource(url, Destination::Style, Some(page));
+        let mut req = Request::subresource(url, Destination::Style, Some(page));
+        req.initiator = "css";
         let res = loader.request(&req).ok().filter(|r| r.ok())?;
         let text = decode_text(&res.body, &res.content_type());
         path.push(url.to_string());

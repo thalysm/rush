@@ -21,8 +21,8 @@ mod sprites;
 
 pub use fetch::{
     forbidden_request_header, origin_of, same_origin, status_text, BodySink, CacheMode,
-    Credentials, Destination, RedirectMode, Request, RequestMode, Response, ResponseType,
-    SocketEvent, SocketHandle, SocketRequest,
+    Credentials, Destination, FetchTiming, RedirectMode, Request, RequestMode, Response,
+    ResponseType, SocketEvent, SocketHandle, SocketRequest,
 };
 pub use images::{FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUDGET};
 pub use live::{Anchor, Live, LiveStats, Update};
@@ -81,6 +81,11 @@ pub struct Resource {
 /// dos testes) implementa só `fetch` e ganha um `request` que faz `GET`.
 pub trait ResourceLoader: Send + Sync {
     fn fetch(&self, url: &str) -> Result<Resource, String>;
+    /// Pedidos da página terminados desde a última pergunta. O padrão não
+    /// mede.
+    fn take_timings(&self) -> Vec<FetchTiming> {
+        Vec::new()
+    }
     /// Resolve `href` relativo a `base`. `None` se inválido.
     fn resolve(&self, base: &str, href: &str) -> Option<String>;
     /// Busca de sub-recurso (CSS, imagem): o adaptador pode usar um prazo
@@ -146,6 +151,8 @@ pub struct ImageRequest {
     pub target_px: Option<(u32, u32)>,
     /// `loading="lazy"` no HTML: adiada até ficar perto do viewport.
     pub lazy: bool,
+    /// Quem a pediu ([`Request::initiator`]); vazio: a página já soube dela.
+    pub initiator: &'static str,
 }
 
 /// Buscas de imagens simultâneas. O adaptador limita as conexões por host
@@ -236,7 +243,8 @@ pub fn fetch_images_in_parts(
         let (bytes, ct) = if r.url.starts_with("data:") {
             decode_data_uri(&r.url)?
         } else {
-            let req = Request::subresource(&r.url, Destination::Image, r.referrer.as_deref());
+            let mut req = Request::subresource(&r.url, Destination::Image, r.referrer.as_deref());
+            req.initiator = r.initiator;
             let res = loader.request(&req).ok()?;
             if !res.ok() {
                 return None;
@@ -1055,6 +1063,7 @@ impl Page {
                                 referrer: Some(self.url.clone()),
                                 target_px: (a.rect.w >= 1.0 && a.rect.h >= 1.0).then_some((tw, th)),
                                 lazy: false,
+                                initiator: "img",
                             });
                         }
                     }
@@ -1072,7 +1081,7 @@ impl Page {
     ) -> Vec<ImageRequest> {
         let mut seen = HashSet::new();
         let mut out: Vec<ImageRequest> = Vec::new();
-        let mut want = |key: &str, target_px: Option<(u32, u32)>, lazy: bool| {
+        let mut want = |key: &str, target_px, lazy: bool, initiator| {
             if out.len() < MAX_IMAGES
                 && !self.images.contains_key(key)
                 && !exclude.is_some_and(|e| e.contains(key))
@@ -1090,6 +1099,7 @@ impl Page {
                         referrer: Some(self.url.clone()),
                         target_px,
                         lazy,
+                        initiator,
                     });
                 }
             }
@@ -1135,18 +1145,23 @@ impl Page {
             let target_px = target(tw, th);
             if matches!(&*e.tag, "img" | "object" | "embed") {
                 if let Some(k) = img_key(e) {
-                    want(k, target_px, lazy);
+                    want(k, target_px, lazy, "img");
                 }
             } else if &*e.tag == "video" {
                 if let Some(p) = e.attr("poster").map(str::trim).filter(|s| !s.is_empty()) {
-                    want(p, target_px, false);
+                    want(p, target_px, false, "video");
                 }
             }
             each_style_image(s, &mut |u, own| {
                 if std::ptr::eq(own, s) {
-                    want(u, target_px, false);
+                    want(u, target_px, false, "css");
                 } else {
-                    want(u, target(len_px(own.width), len_px(own.height)), false);
+                    want(
+                        u,
+                        target(len_px(own.width), len_px(own.height)),
+                        false,
+                        "css",
+                    );
                 }
             });
         }
@@ -2241,6 +2256,7 @@ mod tests {
             referrer: None,
             target_px: None,
             lazy: false,
+            initiator: "img",
         });
         let mut parts: Vec<Vec<String>> = Vec::new();
         fetch_images_in_parts(&reqs, &L, None, &mut |p| {

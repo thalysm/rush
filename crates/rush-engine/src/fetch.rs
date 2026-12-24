@@ -4,6 +4,8 @@
 //! destino (que dá a prioridade do pedido). O motor só descreve o pedido;
 //! quem executa (cookies, cache, CORS, redirecionamentos) é o adaptador.
 
+use std::time::Instant;
+
 use crate::Resource;
 
 /// Para que serve o recurso (`Request.destination`). Define a prioridade e
@@ -145,6 +147,9 @@ pub struct Request {
     /// e o cache é repartido por ele. `None`: quem pede é o próprio topo.
     pub top_site: Option<String>,
     pub destination: Destination,
+    /// Quem pediu, nas palavras do Resource Timing (`img`, `css`, `fetch`).
+    /// Vazio: não é da página, e ela não fica sabendo.
+    pub initiator: &'static str,
 }
 
 impl Request {
@@ -165,6 +170,14 @@ impl Request {
     pub fn subresource(url: &str, destination: Destination, document: Option<&str>) -> Request {
         let mut r = Request::get(url);
         r.destination = destination;
+        r.initiator = match destination {
+            Destination::Style => "link",
+            Destination::Script => "script",
+            Destination::Image => "img",
+            Destination::Font => "css",
+            Destination::Fetch => "fetch",
+            _ => "",
+        };
         r.mode = RequestMode::NoCors;
         if let Some(d) = document {
             r.referrer = Some(d.to_string());
@@ -303,6 +316,55 @@ impl Response {
             headers,
             body: r.body,
             ..Response::default()
+        }
+    }
+}
+
+/// Um pedido da página que já terminou, como o Resource Timing o conta.
+#[derive(Clone, Debug)]
+pub struct FetchTiming {
+    pub url: String,
+    pub initiator: &'static str,
+    pub start: Instant,
+    /// Chegou o cabeçalho (a resposta inteira, quando ela vem de uma vez).
+    pub head: Instant,
+    pub end: Instant,
+    pub status: u16,
+    /// Bytes do corpo na rede e depois de descomprimido.
+    pub encoded: usize,
+    pub decoded: usize,
+    pub from_cache: bool,
+    /// Os detalhes podem ir para a página: mesma origem, ou o servidor deixou
+    /// (`Timing-Allow-Origin`).
+    pub open: bool,
+}
+
+impl FetchTiming {
+    /// `res` acabou de chegar (o corpo conta se já estiver nela).
+    pub fn new(req: &Request, res: &Response, start: Instant) -> FetchTiming {
+        let now = Instant::now();
+        let decoded = res.body.len();
+        let own = req.origin.as_deref().unwrap_or("");
+        let allowed = res.header("timing-allow-origin").is_some_and(|v| {
+            v.split(',')
+                .map(str::trim)
+                .any(|o| o == "*" || (!own.is_empty() && o == own))
+        });
+        FetchTiming {
+            url: req.url.clone(),
+            initiator: req.initiator,
+            start,
+            head: now,
+            end: now,
+            status: res.status,
+            encoded: res
+                .header("content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(decoded),
+            decoded,
+            from_cache: res.from_cache,
+            // Um redirecionamento pode ter passado por quem não deixou.
+            open: !res.redirected && (same_origin(own, &res.url) || allowed),
         }
     }
 }
@@ -496,6 +558,33 @@ mod tests {
         assert_eq!(origin_of("data:text/plain,x"), None);
         assert!(same_origin("https://a.com/x", "https://a.com"));
         assert!(!same_origin("https://a.com/x", "http://a.com/x"));
+    }
+
+    #[test]
+    fn timing_details_need_permission() {
+        let page = Some("https://a.com/p");
+        let open = |url: &str, tao: &str, redirected| {
+            let req = Request::subresource(url, Destination::Image, page);
+            let mut res = Response {
+                url: url.into(),
+                redirected,
+                ..Response::default()
+            };
+            if !tao.is_empty() {
+                res.headers.push(("timing-allow-origin".into(), tao.into()));
+            }
+            FetchTiming::new(&req, &res, Instant::now()).open
+        };
+        assert!(open("https://a.com/x", "", false));
+        assert!(!open("https://a.com/x", "", true));
+        assert!(!open("https://b.com/x", "", false));
+        assert!(!open("https://b.com/x", "https://c.com", false));
+        assert!(open(
+            "https://b.com/x",
+            "https://c.com, https://a.com",
+            false
+        ));
+        assert!(open("https://b.com/x", "*", false));
     }
 
     #[test]

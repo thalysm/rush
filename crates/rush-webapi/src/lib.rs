@@ -502,6 +502,14 @@ impl WebRuntime {
             if with(|s| std::mem::take(&mut s.after_layout_pending)) {
                 dom::call_hook(rt, "afterLayout", &[]);
             }
+            let timed = with(|s| {
+                let fresh = s.loader.take_timings();
+                s.timings.extend(fresh);
+                !s.timings.is_empty()
+            });
+            if timed {
+                dom::call_hook(rt, "resourceTimings", &[]);
+            }
             scripts::pump(rt);
             checkpoint(rt);
             while let Some(task) = with(|s| s.tasks.pop_front()) {
