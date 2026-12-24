@@ -340,7 +340,7 @@ pub struct Pumped {
     /// O que o JS fez com o histórico (`history.pushState`...), em ordem.
     pub history: Vec<rush_webapi::HistoryOp>,
     /// Rolagem pedida (`scrollTo`), px CSS do documento.
-    pub scroll_y: Option<f32>,
+    pub scroll: Option<(f32, f32)>,
     /// Caixas com rolagem própria que o JS rolou.
     pub box_scrolls: Vec<(rush_dom::NodeId, [f32; 2])>,
     /// `document.title` mudou.
@@ -369,7 +369,7 @@ pub struct Pumped {
 pub struct PageJs {
     web: WebRuntime,
     title: String,
-    scroll_y: f32,
+    scroll: (f32, f32),
     last_layout: Option<Instant>,
     /// Um layout feito fora do `pump` deu por pintadas mudanças do documento
     /// que o motor ainda não viu (feitas por um ouvinte nesta mesma volta do
@@ -444,7 +444,7 @@ impl PageJs {
         PageJs {
             web,
             title: page.title.clone(),
-            scroll_y: 0.0,
+            scroll: (0.0, 0.0),
             last_layout: None,
             unseen: false,
             aimed: false,
@@ -521,7 +521,7 @@ impl PageJs {
         &mut self,
         page: &mut Page,
         viewport: (f32, f32),
-        scroll_y: f32,
+        scroll: (f32, f32),
         frame: bool,
         live_boxes: bool,
         m: &dyn TextMeasurer,
@@ -530,9 +530,12 @@ impl PageJs {
         let web = &mut self.web;
         let t0 = Instant::now();
         web.resize(page, viewport.0, viewport.1);
-        if (scroll_y - self.scroll_y).abs() > 0.5 {
-            self.scroll_y = scroll_y;
-            web.scrolled(page, 0.0, scroll_y);
+        let moved = (scroll.0 - self.scroll.0)
+            .abs()
+            .max((scroll.1 - self.scroll.1).abs());
+        if moved > 0.5 {
+            self.scroll = scroll;
+            web.scrolled(page, scroll.0, scroll.1);
         }
         web.fire_box_scrolls(page);
         let t1 = Instant::now();
@@ -576,9 +579,9 @@ impl PageJs {
         out.media_commands = web.take_media_commands();
         out.embedder = web.take_embedder_messages();
         out.history = web.take_history();
-        if let Some((_, y)) = web.take_scroll_request() {
-            self.scroll_y = y;
-            out.scroll_y = Some(y);
+        if let Some(to) = web.take_scroll_request() {
+            self.scroll = to;
+            out.scroll = Some(to);
         }
         // Sem layout do motor, o pedido espera por ele.
         if live_boxes {
@@ -720,6 +723,18 @@ impl PageJs {
 
     pub fn quiet(&self) -> bool {
         self.web.is_quiet() && self.web.network_pending() == 0
+    }
+
+    /// Um passo da roda no ponto (ver [`WebRuntime::wheel`]).
+    pub fn wheel(
+        &mut self,
+        page: &mut Page,
+        at: (f32, f32),
+        delta: (f32, f32),
+        mods: Modifiers,
+        cancelable: bool,
+    ) -> bool {
+        self.web.wheel(page, at, delta, mods, cancelable)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -894,8 +909,8 @@ impl PageJs {
                 )
             })
             .collect();
-        self.web
-            .set_boxes(page, live.tree.height, boxes, &live.tree.scrolls);
+        let size = (live.tree.scroll_width, live.tree.height);
+        self.web.set_boxes(page, size, boxes, &live.tree.scrolls);
         self.web.set_texts(page, &live.tree);
     }
 
@@ -905,7 +920,7 @@ impl PageJs {
             return None;
         }
         let y = self.web.take_scroll_request().map(|(_, y)| y);
-        Some(y.unwrap_or(self.scroll_y))
+        Some(y.unwrap_or(self.scroll.1))
     }
 
     /// O motor refez o layout do zero: as caixas voltam para onde estavam.

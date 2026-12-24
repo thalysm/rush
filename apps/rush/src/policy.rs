@@ -69,6 +69,11 @@ pub fn clear_activation(host: u64) {
     }
 }
 
+/// Quando foi o último gesto da pessoa no processo.
+pub fn last_gesture(host: u64) -> Option<Instant> {
+    activation().lock().ok()?.last.get(&host).copied()
+}
+
 /// Houve gesto do usuário no processo dentro de `within` (`None`: desde
 /// que o documento abriu).
 pub fn activated(host: u64, within: Option<Duration>) -> bool {

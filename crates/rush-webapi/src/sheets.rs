@@ -633,6 +633,42 @@ fn rules_text(s: &State, id: NodeId) -> Rc<str> {
     t.into()
 }
 
+/// O que os scripts mudaram nas folhas, para quem guarda uma cópia do
+/// documento: o DOM sozinho não conta isso.
+#[derive(Clone, Debug, Default)]
+pub struct SheetTexts {
+    /// `<style>` ou `<link>` com regras mudadas, e o texto que vale.
+    pub edited: Vec<(NodeId, String)>,
+    /// Desligadas (`sheet.disabled`).
+    pub disabled: Vec<NodeId>,
+    /// `document.adoptedStyleSheets`, juntas. As dos shadow roots já estão no
+    /// documento ([`Document::adopted_css`]).
+    pub adopted: String,
+}
+
+pub(crate) fn texts(s: &State) -> SheetTexts {
+    let on = |n: &NodeId| !s.cssom.disabled.contains(n);
+    let mut edited: Vec<(NodeId, String)> = s
+        .cssom
+        .edited
+        .iter()
+        .filter(|n| on(n) && s.doc.is_connected(**n))
+        .map(|n| (*n, rules_text(s, *n).to_string()))
+        .collect();
+    edited.sort_by_key(|(n, _)| n.index());
+    let adopted = s.cssom.adopted.get(&NodeId::ROOT);
+    SheetTexts {
+        edited,
+        disabled: s.cssom.disabled.iter().copied().collect(),
+        adopted: adopted
+            .into_iter()
+            .flatten()
+            .filter(|n| on(n))
+            .map(|n| format!("{}\n", rules_text(s, *n)))
+            .collect(),
+    }
+}
+
 /// As regras de uma folha mudaram.
 fn rules_changed(s: &mut State, id: NodeId) {
     s.cssom.edited.insert(id);

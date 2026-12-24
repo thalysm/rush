@@ -454,6 +454,27 @@ pub fn handle_permissions_op(lock: Option<&str>, req: &Request) -> Option<String
     ))
 }
 
+/// Pedidos da lista "Zoom por site": `zooms` devolve `[{site, percent}]`;
+/// `forgetZoom {site}` volta o site ao padrão. Mesmas regras de
+/// [`handle_permissions_op`].
+pub fn handle_zoom_op(lock: Option<&str>, req: &Request) -> Option<String> {
+    use crate::site_zoom;
+    match req.op.as_str() {
+        _ if !matches!(req.op.as_str(), "zooms" | "forgetZoom") => return None,
+        _ if !allowed(lock) => return Some(reply(req.id, Err("não permitido".into()))),
+        "forgetZoom" => site_zoom::forget(req.str("site").unwrap_or("")),
+        _ => {}
+    }
+    let list = site_zoom::lock()
+        .sites()
+        .map(|(site, p)| {
+            let o = Json::obj().with("site", site.as_str());
+            o.with("percent", *p as f64)
+        })
+        .collect();
+    Some(reply(req.id, Ok(Json::Arr(list))))
+}
+
 // ------------------------------------------------------------- --shot
 
 /// `--shot --js` de uma página privilegiada: instala o canal com um
@@ -522,6 +543,10 @@ impl ShotBridge {
                 )
             };
             if let Some(r) = handle_permissions_op(Some(page.url.as_str()), &req) {
+                web.dispatch_embedder_message(page, &r);
+                continue;
+            }
+            if let Some(r) = handle_zoom_op(Some(page.url.as_str()), &req) {
                 web.dispatch_embedder_message(page, &r);
                 continue;
             }
@@ -727,6 +752,22 @@ mod tests {
             crate::platform::query_state(o, PermissionKind::Notifications, true),
             PermissionState::Prompt
         );
+    }
+
+    #[test]
+    fn zoom_list_is_only_for_our_pages() {
+        crate::site_zoom::remember("https://lista.test/x", 1.5, 1.0);
+        let run = |lock: &str, m: &str| {
+            let r = handle_zoom_op(Some(lock), &Request::parse(m).unwrap()).unwrap();
+            Json::parse(&r).unwrap()
+        };
+        let list = r#"{"op":"zooms","id":1}"#;
+        let has = |r: &Json| r.to_compact().contains("lista.test");
+        assert!(!has(&run("https://lista.test/", list)));
+        assert!(has(&run("about:settings", list)));
+        let gone = r#"{"op":"forgetZoom","id":2,"site":"lista.test"}"#;
+        assert!(!has(&run("about:settings", gone)));
+        assert_eq!(crate::site_zoom::lock().of("http://lista.test/", 1.0), 1.0);
     }
 
     #[test]

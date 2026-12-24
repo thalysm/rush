@@ -1070,5 +1070,7 @@
 
   // Campos de formulário: só os eventos, o texto é de fields.rs.
   function fieldInput(target, type, kind, data) { return dispatch(target, inputEvent(type, target, kind, data)); }
-  return { edit: edit, copy: copy, paste: paste, compose: composeRich, selectAll: selectAllIn, field: fieldInput };
+  // Para o menu de contexto: 1, há o que desfazer; 2, o que refazer.
+  function steps(root) { var h = historyOf(root); return (h.undo.length ? 1 : 0) | (h.redo.length ? 2 : 0); }
+  return { steps: steps, selected: selText_, edit: edit, copy: copy, paste: paste, compose: composeRich, selectAll: selectAllIn, field: fieldInput };
   })();

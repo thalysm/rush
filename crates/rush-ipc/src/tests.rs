@@ -55,10 +55,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             doc: 1,
             data: "{}".into(),
         }),
-        ToRenderer::Frames(FrameIn::Wheel {
-            dy: -40.0,
-            smooth: true,
-        }),
+        ToRenderer::Frames(FrameIn::Wheel(Wheel::silent(-40.0))),
         ToRenderer::Frames(FrameIn::Focus(FocusMove::Active(true))),
         ToRenderer::Frames(FrameIn::Focus(FocusMove::Enter { back: true })),
         ToRenderer::Frames(FrameIn::Focus(FocusMove::After {
@@ -170,10 +167,26 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
         },
         ToRenderer::Input {
             seq: 12,
-            event: InputEvent::Wheel {
+            event: InputEvent::Wheel(Wheel {
+                dx: 3.5,
                 dy: -100.0,
                 smooth: true,
+                silent: false,
+                mods,
+            }),
+        },
+        ToRenderer::Input {
+            seq: 12,
+            event: InputEvent::MouseDown {
+                x: 3.0,
+                y: 4.0,
+                button: Button::Forward,
+                mods,
             },
+        },
+        ToRenderer::Input {
+            seq: 12,
+            event: InputEvent::ScrollToX(40.0),
         },
         ToRenderer::Input {
             seq: 13,
@@ -310,11 +323,6 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             case: true,
             word: false,
         }),
-        ToRenderer::ContextQuery {
-            id: 42,
-            x: 120.5,
-            y: 340.25,
-        },
         ToRenderer::StorageData {
             id: 7,
             entries: vec![
@@ -619,10 +627,9 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             data: "{}".into(),
         }),
         ToBrowser::Frames(FrameOut::Target { seq: 5, node: 7 }),
-        ToBrowser::Frames(FrameOut::WheelUnused {
-            dy: 100.0,
-            smooth: false,
-        }),
+        ToBrowser::Unhandled(Unhandled::Zoom(-120.0)),
+        ToBrowser::Unhandled(Unhandled::Side { canceled: true }),
+        ToBrowser::Frames(FrameOut::WheelUnused(Wheel::silent(100.0))),
         ToBrowser::Frames(FrameOut::Navigate {
             to: FrameRef::Id(ROOT_FRAME),
             url: "https://a.com/f".into(),
@@ -730,6 +737,8 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             pixels: Some(vec![0xFF0000, 0x00FF00, 0x0000FF]),
             page_height: 3000.0,
             scroll_y: 120.0,
+            page_width: 0.0,
+            scroll_x: 0.0,
             paint_us: 900,
             videos: Vec::new(),
         }),
@@ -747,6 +756,8 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             pixels: None,
             page_height: 800.0,
             scroll_y: 0.0,
+            page_width: 0.0,
+            scroll_x: 0.0,
             paint_us: 0,
             videos: vec![
                 VideoLayer {
@@ -773,7 +784,9 @@ fn to_browser_samples() -> Vec<ToBrowser> {
                 },
             ],
         }),
-        ToBrowser::Cursor(Cursor::Pointer),
+        ToBrowser::Cursor("pointer".into()),
+        ToBrowser::Hint(Some("dica".into())),
+        ToBrowser::Hint(None),
         ToBrowser::HoverLink(Some("https://a.com/b".into())),
         ToBrowser::HoverLink(None),
         ToBrowser::Open {
@@ -866,18 +879,6 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             marks: vec![0, 700, 65535],
         }),
         ToBrowser::Form(FormState(vec![("checkbox|ok|1".into(), "1".into())])),
-        ToBrowser::ContextMenu {
-            id: 42,
-            x: 120.5,
-            y: 340.25,
-            link: Some("https://a.com/next".into()),
-        },
-        ToBrowser::ContextMenu {
-            id: 43,
-            x: 10.0,
-            y: 20.0,
-            link: None,
-        },
         ToBrowser::Favicon {
             width: 2,
             height: 2,
@@ -1026,6 +1027,8 @@ fn hostile_fields_are_rejected() {
         pixels: None,
         page_height: 0.0,
         scroll_y: 0.0,
+        page_width: 0.0,
+        scroll_x: 0.0,
         paint_us: 0,
         videos: Vec::new(),
     });
@@ -1054,6 +1057,8 @@ fn hostile_fields_are_rejected() {
             pixels: None,
             page_height: 0.0,
             scroll_y: 0.0,
+            page_width: 0.0,
+            scroll_x: 0.0,
             paint_us: 0,
             videos: Vec::new(),
         });
@@ -1081,6 +1086,8 @@ fn hostile_fields_are_rejected() {
             pixels: None,
             page_height: 0.0,
             scroll_y: 0.0,
+            page_width: 0.0,
+            scroll_x: 0.0,
             paint_us: 0,
             videos,
         });
@@ -1096,6 +1103,8 @@ fn hostile_fields_are_rejected() {
         pixels: None,
         page_height: 0.0,
         scroll_y: 0.0,
+        page_width: 0.0,
+        scroll_x: 0.0,
         paint_us: 0,
         videos: Vec::new(),
     });

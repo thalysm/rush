@@ -148,10 +148,7 @@ pub enum FrameIn {
         data: String,
     },
     /// Rolagem que um quadro de dentro não usou.
-    Wheel {
-        dy: f32,
-        smooth: bool,
-    },
+    Wheel(crate::wheel::Wheel),
     Focus(FocusMove),
 }
 
@@ -242,10 +239,7 @@ pub enum FrameOut {
         node: u32,
     },
     /// A rolagem não tinha para onde ir aqui.
-    WheelUnused {
-        dy: f32,
-        smooth: bool,
-    },
+    WheelUnused(crate::wheel::Wheel),
     /// Navega um quadro da aba (ou este mesmo).
     Navigate {
         to: FrameRef,
@@ -339,10 +333,9 @@ impl FrameIn {
                 e.u32(*doc);
                 e.str(data);
             }
-            FrameIn::Wheel { dy, smooth } => {
+            FrameIn::Wheel(w) => {
                 e.u8(6);
-                e.f32(*dy);
-                e.bool(*smooth);
+                w.put(e);
             }
             FrameIn::Focus(f) => {
                 e.u8(7);
@@ -411,10 +404,7 @@ impl FrameIn {
                 origin: d.str(MAX_URL)?,
                 data: d.str(MAX_POST)?,
             }),
-            6 => FrameIn::Wheel {
-                dy: d.f32_in(-1.0e6, 1.0e6)?,
-                smooth: d.bool()?,
-            },
+            6 => FrameIn::Wheel(crate::wheel::Wheel::get(d)?),
             8 => FrameIn::Port {
                 from: d.u32()?,
                 doc: d.u32()?,
@@ -522,10 +512,9 @@ impl FrameOut {
                 e.u64(*seq);
                 e.u32(*node);
             }
-            FrameOut::WheelUnused { dy, smooth } => {
+            FrameOut::WheelUnused(w) => {
                 e.u8(8);
-                e.f32(*dy);
-                e.bool(*smooth);
+                w.put(e);
             }
             FrameOut::Navigate {
                 to,
@@ -644,10 +633,7 @@ impl FrameOut {
                 seq: d.u64()?,
                 node: d.u32()?,
             },
-            8 => FrameOut::WheelUnused {
-                dy: d.f32_in(-1.0e6, 1.0e6)?,
-                smooth: d.bool()?,
-            },
+            8 => FrameOut::WheelUnused(crate::wheel::Wheel::get(d)?),
             9 => FrameOut::Navigate {
                 to: get_ref(d)?,
                 url: d.str(MAX_URL)?,

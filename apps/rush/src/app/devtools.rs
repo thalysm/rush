@@ -15,7 +15,7 @@
 
 use rush_core::TabId;
 use rush_gfx::{Color, Rect};
-use rush_ipc::{Button, Cursor, InputEvent, Mods, ToRenderer, Viewport};
+use rush_ipc::{Button, InputEvent, Mods, ToRenderer, Viewport};
 use rush_paint::Canvas;
 use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::Key;
@@ -24,6 +24,7 @@ use winit::window::CursorIcon;
 use super::device::{Device, Edge};
 use super::panels::bare_host;
 use super::{card_px, key_name, App};
+use crate::cursors::Pointer;
 use crate::host::{Host, HostEvent};
 use crate::json::Json;
 use crate::privileged::{self, Request};
@@ -51,7 +52,7 @@ pub(super) struct Pane {
     pub focus: bool,
     mouse_in: bool,
     mouse_down: bool,
-    cursor: Cursor,
+    cursor: Pointer,
     /// Arrastando a divisória: posição inicial do mouse e tamanho.
     drag: Option<(f32, f32)>,
     /// Tamanho em uso durante o arraste (px lógicos).
@@ -227,7 +228,7 @@ impl App {
             focus: true,
             mouse_in: false,
             mouse_down: false,
-            cursor: Cursor::Default,
+            cursor: Pointer::DEFAULT,
             drag: None,
             live_size: None,
             crashed: None,
@@ -500,7 +501,7 @@ impl App {
             }
             B::Cursor(c) => {
                 if let Some(p) = self.pane_mut(tab) {
-                    p.cursor = c;
+                    p.cursor = Pointer::from_css(&c);
                 }
                 self.devtools_cursor();
             }
@@ -920,26 +921,21 @@ impl App {
 
     // ------------------------------------------------------- entrada
 
-    fn devtools_cursor(&self) {
-        let Some(w) = &self.win else { return };
+    pub(super) fn devtools_cursor(&self) {
         let Some(p) = self.active_pane() else { return };
         let g = self.geom();
         let (x, y) = self.mouse;
         if p.drag.is_some() || Self::devtools_splitter(&g).is_some_and(|r| r.contains(x, y)) {
             let vertical = g.devtools.is_some_and(|d| d.x > g.stage.right() - 1.0);
-            w.window.set_cursor(if vertical {
+            self.show_cursor(Pointer::Icon(if vertical {
                 CursorIcon::EwResize
             } else {
                 CursorIcon::NsResize
-            });
+            }));
         } else if let Some(c) = self.device_cursor() {
-            w.window.set_cursor(c);
+            self.show_cursor(Pointer::Icon(c));
         } else if p.mouse_in {
-            w.window.set_cursor(match p.cursor {
-                Cursor::Pointer => CursorIcon::Pointer,
-                Cursor::Text => CursorIcon::Text,
-                Cursor::Default => CursorIcon::Default,
-            });
+            self.show_cursor(p.cursor);
         }
     }
 
@@ -1108,13 +1104,20 @@ impl App {
         true
     }
 
-    pub(super) fn devtools_wheel(&mut self, dy: f32, smooth: bool) -> bool {
+    pub(super) fn devtools_wheel(&mut self, dx: f32, dy: f32, smooth: bool) -> bool {
         let g = self.geom();
         let (x, y) = self.mouse;
         if !g.devtools.is_some_and(|d| d.contains(x, y)) {
             return false;
         }
-        self.devtools_input(InputEvent::Wheel { dy, smooth });
+        let mods = self.devtools_mods();
+        self.devtools_input(InputEvent::Wheel(rush_ipc::Wheel {
+            dx,
+            dy,
+            smooth,
+            silent: false,
+            mods,
+        }));
         true
     }
 
@@ -1128,8 +1131,13 @@ impl App {
     }
 
     /// Teclas com o painel em foco (os atalhos do navegador já passaram).
+    /// O teclado é do painel?
+    pub(super) fn devtools_focused(&self) -> bool {
+        self.active_pane().is_some_and(|p| p.focus)
+    }
+
     pub(super) fn devtools_key(&mut self, ev: &KeyEvent) -> bool {
-        if !self.active_pane().is_some_and(|p| p.focus) || self.url_focus {
+        if !self.devtools_focused() || self.url_focus {
             return false;
         }
         let pressed = ev.state == winit::event::ElementState::Pressed;

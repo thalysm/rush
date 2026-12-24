@@ -164,6 +164,9 @@ struct Shared {
     dialog_shown: AtomicBool,
     /// Navegação cujo documento escuta `beforeunload` ([`NO_GUARD`]: nenhum).
     guard: AtomicU64,
+    /// O documento está sendo recarregado sem usar o que está guardado:
+    /// vale até ele terminar de carregar.
+    fresh: AtomicBool,
     /// Documento (`nav_gen`) cujos recursos já pediram login: enquanto a
     /// pessoa responde, e depois de recusar, os outros recebem o 401.
     login: AtomicU64,
@@ -466,6 +469,7 @@ impl Host {
             dialog: Mutex::new(None),
             dialog_shown: AtomicBool::new(false),
             guard: AtomicU64::new(NO_GUARD),
+            fresh: AtomicBool::new(false),
             login: AtomicU64::new(u64::MAX),
             login_open: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
@@ -546,6 +550,11 @@ impl Host {
             Some(f) => f.origin,
             None => origin_of(lock.as_deref()?),
         }
+    }
+
+    /// Origem do documento à vista. `None`: um sem origem.
+    pub fn origin(&self) -> Option<String> {
+        self.dialog_origin(self.shared.nav.load(Ordering::SeqCst))
     }
 
     /// O documento escuta `beforeunload`.
@@ -712,6 +721,11 @@ impl Host {
     /// Origem do documento, se ele ainda é o da navegação `nav`.
     pub fn fill_origin(&self, nav: u64) -> Option<String> {
         fill_origin(&self.shared, nav)
+    }
+
+    /// Os recursos do documento vêm da rede, e não do que está guardado.
+    pub fn set_fresh(&self, on: bool) {
+        self.shared.fresh.store(on, Ordering::Relaxed);
     }
 
     /// Como mandar mensagens a este renderer de outra thread (eventos de
@@ -1609,6 +1623,7 @@ fn net_worker() {
             continue;
         }
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
+        let fresh = shared.fresh.load(Ordering::Relaxed);
         let req = convert::request_from_ipc(job.req);
         let req = shared
             .police(req)
@@ -1624,6 +1639,8 @@ fn net_worker() {
                 // "Desativar cache" das ferramentas de desenvolvedor.
                 if shared.netlog.no_cache.load(Ordering::Relaxed) {
                     r.cache = rush_engine::CacheMode::NoStore;
+                } else if fresh && r.cache == rush_engine::CacheMode::Default {
+                    r.cache = rush_engine::CacheMode::Reload;
                 }
                 r
             });
@@ -1640,7 +1657,7 @@ fn net_worker() {
         // Documento controlado por Service Worker: o worker responde primeiro.
         if let Ok(r) = &req {
             let controller = platform::client(shared.id).and_then(|c| c.controller);
-            if let Some(reg) = controller {
+            if let Some(reg) = controller.filter(|_| !fresh) {
                 let out = match crate::sw::intercept(reg, Some(shared.id), r) {
                     crate::sw::Intercept::Response(resp) => Some(Ok(orb_filter(r, resp))),
                     crate::sw::Intercept::Error(e) => Some(Err(e)),
@@ -1876,10 +1893,12 @@ pub struct NavFetch {
 /// Busca o documento de uma navegação (no navegador, nunca no renderer),
 /// detectando respostas `Content-Disposition: attachment` para download.
 /// `on_download`: avisada assim que se sabe que é um arquivo, antes de ele
-/// chegar (ver [`fetch_navigation`]).
+/// chegar (ver [`fetch_navigation`]). `fresh`: nada do que está guardado
+/// serve, nem um Service Worker.
 pub fn fetch_document_or_download(
     loader: &AppLoader,
     url: &str,
+    fresh: bool,
     on_download: &mut dyn FnMut(NavFetch),
 ) -> Result<NavFetch, String> {
     if let Some(target) = crate::view_source::target(url) {
@@ -1890,11 +1909,14 @@ pub fn fetch_document_or_download(
         });
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        let req = Request {
+        let mut req = Request {
             mode: RequestMode::Navigate,
             ..Request::get(url)
         };
-        return fetch_navigation(loader, &req, true, true, on_download);
+        if fresh {
+            req.cache = rush_engine::CacheMode::Reload;
+        }
+        return fetch_navigation(loader, &req, !fresh, true, on_download);
     }
     fetch_document(loader, url).map(|resource| NavFetch {
         resource,
@@ -1959,6 +1981,8 @@ pub fn fetch_navigation(
         no_downloads: !downloads,
         // Num quadro, a primeira parte dos pedidos é outra página.
         top: req.top_site.is_none(),
+        // O que se adiantaria sai do que está guardado.
+        no_preload: req.cache == rush_engine::CacheMode::Reload,
         ..NavSink::default()
     };
     // Service Worker ativo para a URL responde primeiro (quebrado ou
@@ -2031,6 +2055,7 @@ struct NavSink<'a> {
     no_downloads: bool,
     /// Documento de uma aba (não de um `<iframe>`).
     top: bool,
+    no_preload: bool,
     /// Adianta as folhas do `<head>` enquanto o resto chega.
     preload: Option<crate::preload::Scanner>,
 }
@@ -2069,7 +2094,7 @@ impl BodySink for NavSink<'_> {
                 return false;
             }
         }
-        if self.top && self.download.is_none() {
+        if self.top && !self.no_preload && self.download.is_none() {
             self.preload = crate::preload::Scanner::new(&head);
         }
         self.head = Some(head);
@@ -2193,6 +2218,7 @@ mod tests {
                 dialog: Mutex::new(None),
                 dialog_shown: AtomicBool::new(false),
                 guard: AtomicU64::new(NO_GUARD),
+                fresh: AtomicBool::new(false),
                 login: AtomicU64::new(u64::MAX),
                 login_open: AtomicBool::new(false),
                 in_flight: AtomicUsize::new(0),

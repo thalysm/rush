@@ -102,6 +102,7 @@ impl Renderer {
                     // A rolagem animada para onde está.
                     if let Some(p) = self.page.as_mut() {
                         p.scroll.jump(p.scroll_y);
+                        p.across.jump(p.scroll_x);
                     }
                     self.shot.frozen = Some(Instant::now());
                 }
@@ -186,9 +187,14 @@ impl Renderer {
             }
         }
         let a = live.anchor(n)?;
-        let dy = if a.fixed { p.scroll_y } else { 0.0 };
+        // A captura começa na coluna que a janela mostra.
+        let (dx, dy) = if a.fixed {
+            (0.0, p.scroll_y)
+        } else {
+            (-p.scroll_x, 0.0)
+        };
         let page = Rect::new(0.0, 0.0, vw, live.tree.height.max(vh));
-        let r = Rect::new(a.rect.x, a.rect.y + dy, a.rect.w, a.rect.h).intersect(&page);
+        let r = Rect::new(a.rect.x + dx, a.rect.y + dy, a.rect.w, a.rect.h).intersect(&page);
         (r.w >= 1.0 && r.h >= 1.0).then_some([r.x, r.y, r.w, r.h])
     }
 
@@ -264,7 +270,7 @@ impl Renderer {
             let view = if full {
                 Rect::new(0.0, 0.0, vw, live.tree.height.max(vh))
             } else {
-                Rect::new(0.0, p.scroll_y, vw, vh)
+                Rect::new(p.scroll_x, p.scroll_y, vw, vh)
             };
             let up = live.frame(&p.page, now, view, &*self.fonts);
             if up.is_empty() {
@@ -355,7 +361,7 @@ impl Renderer {
             (b.width, rows),
             &live.tree,
             s,
-            (b.top + y) as i32,
+            (p.scroll_px(s).0, (b.top + y) as i32),
             &*self.fonts,
         );
         if !b.fixed.is_empty() {
@@ -371,7 +377,7 @@ impl Renderer {
             }
             c.reset_clip();
         }
-        let (size, at) = ((b.width, rows), (b.top + y) as i32);
+        let (size, at) = ((b.width, rows), (p.scroll_px(s).0, (b.top + y) as i32));
         let slots = frames::slots(&p.page, None, &live.tree, s, at, size);
         if !slots.is_empty() {
             let band = Rect::new(0.0, 0.0, b.width as f32, rows as f32);

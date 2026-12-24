@@ -10,6 +10,7 @@ use rush_gfx::Affine;
 use rush_ipc::frames::{
     FrameContext, FrameIn, FrameInfo, FrameOut, FrameRef, FrameSlot, MAX_SLOTS, ROOT_FRAME,
 };
+use rush_ipc::Wheel;
 use rush_webapi::frames::{dest_of, target_of, Dest, FrameSelf};
 
 use super::*;
@@ -23,7 +24,7 @@ pub(super) struct Side {
     queue: Vec<FrameIn>,
     /// Caixas (e fundo) do último aviso ao navegador.
     sent: Option<(bool, Vec<FrameSlot>)>,
-    sent_scroll: i32,
+    sent_scroll: (i32, i32),
     /// O documento atual já pediu algum quadro.
     any: bool,
     /// Quadro sob o ponteiro.
@@ -103,7 +104,7 @@ pub(super) fn slots(
     live: Option<&Live>,
     tree: &LayoutTree,
     s: f32,
-    scroll: i32,
+    scroll: (i32, i32),
     (pw, ph): (u32, u32),
 ) -> Vec<FrameSlot> {
     let mut out: Vec<FrameSlot> = Vec::new();
@@ -111,8 +112,9 @@ pub(super) fn slots(
         return out;
     }
     let whole = Rect::new(0.0, 0.0, pw as f32, ph as f32);
-    for (list, dy) in [(&tree.items, -(scroll as f32)), (&tree.fixed, 0.0)] {
-        let mut m = Affine::new(s, 0.0, 0.0, s, 0.0, dy);
+    let (left, top) = (scroll.0 as f32, scroll.1 as f32);
+    for (list, (dx, dy)) in [(&tree.items, (-left, -top)), (&tree.fixed, (0.0, 0.0))] {
+        let mut m = Affine::new(s, 0.0, 0.0, s, dx, dy);
         let mut outer = whole;
         let mut clip: Option<Rect> = None;
         let mut stack = Vec::new();
@@ -180,7 +182,7 @@ pub(super) fn slots(
                 node: n.0,
                 width: a.rect.w,
                 height: a.rect.h,
-                matrix: [s, 0.0, 0.0, s, a.rect.x * s, a.rect.y * s - scroll as f32],
+                matrix: [s, 0.0, 0.0, s, a.rect.x * s - left, a.rect.y * s - top],
                 clip: IRect::default(),
                 opaque: false,
             });
@@ -205,7 +207,7 @@ pub(super) fn planes(
     slots: &[FrameSlot],
     tree: &LayoutTree,
     s: f32,
-    scroll: i32,
+    scroll: (i32, i32),
     fonts: &Fonts,
     clear: bool,
 ) {
@@ -228,7 +230,8 @@ pub(super) fn planes(
             }
             let (w, h) = (q.w as u32, q.h as u32);
             let plane = Canvas::hole_plane(w, h, clear, &|c| {
-                c.draw_list(&tree.items, -q.x, -(scroll as f32) - q.y, s, fonts);
+                let (dx, dy) = (-(scroll.0 as f32) - q.x, -(scroll.1 as f32) - q.y);
+                c.draw_list(&tree.items, dx, dy, s, fonts);
                 c.draw_list(&tree.fixed, -q.x, -q.y, s, fonts);
             });
             for (y, row) in plane.chunks_exact(w as usize).enumerate() {
@@ -267,8 +270,8 @@ impl Renderer {
     }
 
     fn frame_in(&mut self, m: FrameIn) {
-        if let FrameIn::Wheel { dy, smooth } = m {
-            self.scroll_by(dy, if smooth { SCROLL_MS } else { 0.0 });
+        if let FrameIn::Wheel(w) = m {
+            self.wheel_default(&w);
             return;
         }
         let Some(p) = self.page.as_mut() else { return };
@@ -353,10 +356,16 @@ impl Renderer {
     }
 
     /// A rolagem não tinha para onde ir: num quadro, é da página de fora.
-    pub(super) fn wheel_unused(&self, dy: f32, smooth: bool) {
+    pub(super) fn wheel_unused(&self, (dx, dy): (f32, f32), smooth: bool) {
         if self.frames.inner() {
             self.out
-                .send(&ToBrowser::Frames(FrameOut::WheelUnused { dy, smooth }));
+                .send(&ToBrowser::Frames(FrameOut::WheelUnused(Wheel {
+                    dx,
+                    dy,
+                    smooth,
+                    silent: true,
+                    ..Wheel::default()
+                })));
         }
     }
 
@@ -393,7 +402,7 @@ impl Renderer {
             | InputEvent::Click { x, y, .. }
             | InputEvent::MouseDown { x, y, .. }
             | InputEvent::MouseUp { x, y, .. } => Some((*x, *y)),
-            InputEvent::Wheel { .. } => self.mouse,
+            InputEvent::Wheel(_) => self.mouse,
             _ => return false,
         };
         let down = matches!(ev, InputEvent::MouseDown { .. });
@@ -494,7 +503,7 @@ impl Renderer {
             return Default::default();
         };
         let s = self.view.scale;
-        let scroll = (p.scroll_y * s).round() as i32;
+        let scroll = p.scroll_px(s);
         let now = slots(&p.page, Some(live), &live.tree, s, scroll, size);
         let bg = !self.frames.inner() || opaque(&live.tree);
         let Some((old_bg, old)) = &self.frames.sent else {
@@ -507,11 +516,13 @@ impl Renderer {
         if *old_bg == bg && *old == now {
             return (now, false);
         }
-        let d = (scroll - self.frames.sent_scroll) as f32;
+        let was = self.frames.sent_scroll;
+        let d = ((scroll.0 - was.0) as f32, (scroll.1 - was.1) as f32);
         let same = old.len() == now.len()
             && old.iter().zip(&now).all(|(a, b)| {
                 let mut m = a.matrix;
-                m[5] -= d;
+                m[4] -= d.0;
+                m[5] -= d.1;
                 a.node == b.node
                     && a.opaque == b.opaque
                     && (a.width, a.height) == (b.width, b.height)
@@ -521,7 +532,7 @@ impl Renderer {
         (now, !same)
     }
 
-    fn send_slots(&mut self, opaque: bool, scroll: i32, slots: &[FrameSlot]) {
+    fn send_slots(&mut self, opaque: bool, scroll: (i32, i32), slots: &[FrameSlot]) {
         self.out.send(&ToBrowser::Frames(FrameOut::Layout {
             opaque,
             capture: false,

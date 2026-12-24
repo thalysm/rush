@@ -1573,6 +1573,11 @@ fn each_style_image(s: &ComputedStyle, f: &mut dyn FnMut(&str, &ComputedStyle)) 
 }
 
 /// Rasteriza um documento SVG no dobro do tamanho intrínseco.
+/// Um arquivo SVG em pixels, no dobro do tamanho dele. `None` se não é um.
+pub fn svg_image(bytes: &[u8]) -> Option<Arc<Image>> {
+    svg_picture(&String::from_utf8_lossy(bytes), None).map(|p| p.image)
+}
+
 fn svg_picture(text: &str, target: Option<(u32, u32)>) -> Option<Picture> {
     let doc = rush_html::parse(text);
     let root = doc.find_element("svg")?;
@@ -1669,7 +1674,7 @@ pub fn data_url(url: &str) -> Option<(String, Vec<u8>)> {
 }
 
 /// `data:[<mime>][;base64],<dados>`.
-fn decode_data_uri(uri: &str) -> Option<(Vec<u8>, String)> {
+pub fn decode_data_uri(uri: &str) -> Option<(Vec<u8>, String)> {
     let rest = uri.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
     let mime = meta.split(';').next().unwrap_or("").to_string();

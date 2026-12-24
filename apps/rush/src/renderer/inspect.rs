@@ -194,15 +194,15 @@ pub(super) fn paint_containers(
     fonts: &Fonts,
     s: f32,
     c: &mut Canvas,
-    scroll: f32,
+    scroll: (f32, f32),
 ) {
     for (i, &n) in list.iter().enumerate() {
         let Some(b) = box_model(p, n) else { continue };
         let (r, g, bl) = INKS[i % INKS.len()];
         let ink = Color::rgb(r, g, bl);
         let soft = Color::rgba(r, g, bl, 46);
-        let dy = if b.fixed { 0.0 } else { scroll };
-        let dev = |r: Rect| Rect::new(r.x * s, r.y * s - dy, r.w * s, r.h * s);
+        let (dx, dy) = if b.fixed { (0.0, 0.0) } else { scroll };
+        let dev = |r: Rect| Rect::new(r.x * s - dx, r.y * s - dy, r.w * s, r.h * s);
         outline(c, dev(b.border_box), 1.5 * s, ink);
         match (container_kind(p, n), rush_layout::probe::grid_lines(n)) {
             (Some("grid"), Some(lines)) => {

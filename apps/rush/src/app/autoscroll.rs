@@ -98,7 +98,7 @@ impl App {
         a.moved |= a.held;
         // Depois de uma pausa (janela presa), não dá um salto.
         let dy = v * dt.as_secs_f32().min(0.05) / self.active_zoom();
-        self.send_input(InputEvent::Wheel { dy, smooth: false }, true);
+        self.send_input(InputEvent::Wheel(rush_ipc::Wheel::silent(dy)), true);
         Some(now + TICK)
     }
 
