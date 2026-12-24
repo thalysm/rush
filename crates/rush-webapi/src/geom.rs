@@ -206,8 +206,8 @@ pub(crate) struct SyncStyles {
     sheets_gen: u64,
     /// Elemento com o foco no último cálculo.
     focus: Option<NodeId>,
-    /// Contêineres medidos, se as folhas têm `@container`.
-    containers: Option<Vec<rush_style::ContainerBox>>,
+    /// Contêineres com que os estilos foram calculados.
+    containers: Vec<rush_style::ContainerBox>,
     /// Conjuntos de invalidação das folhas (alcance de cada atributo).
     inv: rush_style::Invalidation,
     /// Subárvores já diagramadas que não mudaram.
@@ -408,13 +408,18 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
     let focus = rush_style::focused();
     let mut old_inv = None;
     if let Some(mut c) = s.sync_styles.take() {
-        let same = c.key == key
-            && c.doc.0 == doc.serial()
-            && c.containers
-                .as_ref()
-                .map_or(true, |l| *l == rush_style::containers());
+        let same = c.key == key && c.doc.0 == doc.serial();
+        let resized = if same && rush_style::uses_containers() {
+            let now = rush_style::containers();
+            let inside = rush_style::container_changes(doc, &c.containers, &now);
+            c.containers = now;
+            inside
+        } else {
+            Vec::new()
+        };
         let same_sheets = c.sheets_gen == s.sheets_gen;
-        if same && same_sheets && c.doc.1 == doc.journal_pos() && c.focus == focus {
+        let same_doc = c.doc.1 == doc.journal_pos();
+        if same && same_sheets && same_doc && c.focus == focus && resized.is_empty() {
             s.sync_styles = Some(c);
             return;
         }
@@ -423,6 +428,7 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         let forced = log
             .and_then(|ch| forced_nodes(doc, &c.inv, ch))
             .map(|mut f| {
+                f.extend(resized);
                 if c.focus != focus {
                     let known = |n: &NodeId| n.index() < doc.len();
                     f.extend(rush_style::focus_affected(
@@ -484,7 +490,7 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
             return;
         }
         if !same {
-            why_full(|| format!("chave {:?} → {key:?}, ou documento/contêineres", c.key));
+            why_full(|| format!("chave {:?} → {key:?}, ou outro documento", c.key));
         } else if doc.changes_since(c.doc.1).is_none() {
             why_full(|| "diário do documento já descartado".into());
         } else {
@@ -505,7 +511,7 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         sheets: rush_style::SheetSet::of(&s.sheets),
         sheets_gen: s.sheets_gen,
         focus,
-        containers: rush_style::uses_containers(&s.sheets).then(rush_style::containers),
+        containers: rush_style::containers(),
         inv,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,
@@ -535,7 +541,7 @@ pub(crate) fn seed_styles(s: &mut State, seed: rush_engine::live::StyleSeed) {
         // Uma página recém-aberta não tem foco.
         focus: None,
         // Com contêineres, vale a medida do primeiro layout de verdade.
-        containers: rush_style::uses_containers(&s.sheets).then(Vec::new),
+        containers: Vec::new(),
         inv: seed.invalidation,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,
@@ -592,6 +598,59 @@ fn hidden_in_sync_styles(s: &State, id: NodeId) -> bool {
 /// o framer-motion mede a "pílula" de uma barra de navegação escondida a
 /// cada render, e cada leitura refazia o layout da página (~200 ms).
 fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
+    for _ in 0..rush_engine::live::CONTAINER_PASSES {
+        if !flush_once(s, want) {
+            return false;
+        }
+        if !containers_moved(s) {
+            break;
+        }
+    }
+    true
+}
+
+/// Mede os contêineres de consulta no layout que acabou de sair. `true`: os
+/// estilos de dentro de algum deles precisam ser refeitos.
+fn containers_moved(s: &mut State) -> bool {
+    if !rush_style::uses_containers() {
+        return false;
+    }
+    let (Some(c), Some((_, boxes))) = (s.sync_styles.as_deref(), s.boxes.as_ref()) else {
+        return false;
+    };
+    let found = rush_style::measure_containers(&s.doc, &c.styles, |n| {
+        let b = boxes.get(&n)?;
+        Some(rush_engine::live::content_size(c.styles.get(n)?, b.w, b.h))
+    });
+    let moved = !rush_style::container_changes(&s.doc, &c.containers, &found).is_empty();
+    if moved {
+        rush_style::set_containers(found);
+    }
+    moved
+}
+
+/// O estilo de `id` depende do tamanho de um contêiner que ainda não foi
+/// medido depois da última mudança: mede agora.
+pub(crate) fn settle_containers(s: &mut State, id: NodeId) {
+    if !rush_style::uses_containers() || !needs_sync_layout(s, id) {
+        return;
+    }
+    let Some(c) = s.sync_styles.as_deref() else {
+        return;
+    };
+    // Contêiner agora, ou o que acaba de deixar de ser.
+    let sized = |n: NodeId| {
+        let ext = c.styles.get(n).and_then(|st| st.ext.as_ref());
+        ext.is_some_and(|e| e.container.as_ref().is_some_and(|c| c.kind != 0))
+            || c.containers.iter().any(|b| b.node == n && b.kind != 0)
+    };
+    let up = std::iter::successors(s.doc.flat_parent(id), |&n| s.doc.flat_parent(n));
+    if up.into_iter().any(sized) {
+        flush_sync_layout_for(s, None);
+    }
+}
+
+fn flush_once(s: &mut State, want: Option<NodeId>) -> bool {
     let t0 = std::time::Instant::now();
     crate::sheets::ensure(s);
     let (width, height) = s.viewport;

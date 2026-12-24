@@ -248,6 +248,21 @@ pub struct Live {
     pub stats: LiveStats,
 }
 
+/// Passos de estilo e layout até os contêineres pararem de mudar: um por
+/// nível de contêiner dentro de contêiner. O limite só existe para uma
+/// página patológica não prender o quadro.
+pub const CONTAINER_PASSES: usize = 6;
+
+/// Content box de uma caixa de `w` por `h` com o estilo `s`.
+pub fn content_size(s: &ComputedStyle, w: f32, h: f32) -> (f32, f32) {
+    let bw = s.border_width;
+    let p = |i: usize| s.padding[i].or_zero(w);
+    (
+        (w - bw[1] - bw[3] - p(1) - p(3)).max(0.0),
+        (h - bw[0] - bw[2] - p(0) - p(2)).max(0.0),
+    )
+}
+
 fn ctx(w: f32, h: f32) -> StyleContext {
     StyleContext {
         viewport_w: w,
@@ -2027,42 +2042,44 @@ impl Live {
             self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
         self.layout_once(page, m, now);
-        // `@container`: com os contêineres medidos, a cascata pode mudar;
-        // um segundo passo aplica (as medidas do segundo valem no próximo).
-        if rush_style::uses_containers(&page.sheets) {
-            let found = self.measure_containers(page);
-            if found != rush_style::containers() {
-                rush_style::set_containers(found);
-                let t0 = std::time::Instant::now();
-                self.layout_cache.clear();
-                let c = ctx(self.width, self.height);
-                let (base, memo) =
-                    anim::compute_styles_hover_memo(&page.doc, &page.sheets, &c, &self.hover);
-                self.base = base;
-                self.memo = memo;
-                self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                self.layout_once(page, m, now);
+        // `@container` e `cq*`: com os contêineres medidos, o estilo de quem
+        // está dentro pode mudar, e com ele o tamanho dos contêineres mais
+        // internos. Cada passo acerta um nível.
+        for _ in 0..CONTAINER_PASSES {
+            if !self.restyle_containers(page) {
+                break;
             }
+            self.sync_animations(page, now);
+            self.layout_once(page, m, now);
         }
     }
 
-    /// Content boxes dos elementos com `container-type` (do último layout).
-    fn measure_containers(&self, page: &Page) -> Vec<rush_style::ContainerBox> {
-        rush_style::container_elements(&page.doc, &self.base)
-            .into_iter()
-            .filter_map(|(n, names)| {
-                let a = self.anchors.get(&n)?;
-                let s = self.base.get(n)?;
-                let bw = s.border_width;
-                let p = |i: usize| s.padding[i].or_zero(a.rect.w);
-                Some(rush_style::ContainerBox {
-                    node: n,
-                    width: (a.rect.w - bw[1] - bw[3] - p(1) - p(3)).max(0.0),
-                    height: (a.rect.h - bw[0] - bw[2] - p(0) - p(2)).max(0.0),
-                    names,
-                })
-            })
-            .collect()
+    /// Mede os contêineres do último layout e recalcula quem está dentro dos
+    /// que mudaram. Devolve se algum estilo mudou.
+    fn restyle_containers(&mut self, page: &Page) -> bool {
+        if !rush_style::uses_containers() {
+            return false;
+        }
+        let t0 = std::time::Instant::now();
+        let found = rush_style::measure_containers(&page.doc, &self.base, |n| {
+            let r = self.anchors.get(&n)?.rect;
+            Some(content_size(self.base.get(n)?, r.w, r.h))
+        });
+        let forced = rush_style::container_changes(&page.doc, &rush_style::containers(), &found);
+        rush_style::set_containers(found);
+        let changed = anim::restyle_hover(
+            &page.doc,
+            &page.sheets,
+            &ctx(self.width, self.height),
+            &mut self.base,
+            &mut self.memo,
+            &self.hover,
+            &forced,
+        );
+        let nodes: Vec<NodeId> = changed.into_iter().map(|c| c.0).collect();
+        self.layout_cache.invalidate_nodes(&page.doc, &nodes);
+        self.stats.style_total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        !nodes.is_empty()
     }
 
     fn layout_once(&mut self, page: &Page, m: &dyn TextMeasurer, now: f64) {
@@ -2095,10 +2112,10 @@ impl Live {
         let hover_layers: rush_dom::NodeSet = self.hover_layers.iter().copied().collect();
         let hover_colors: rush_dom::NodeSet = self.hover_colors.iter().copied().collect();
         // Contêineres de `@container`: o motor mede as caixas deles.
-        let containers: rush_dom::NodeSet = if rush_style::uses_containers(&page.sheets) {
-            rush_style::container_elements(doc, &self.base)
+        let containers: rush_dom::NodeSet = if rush_style::uses_containers() {
+            rush_style::measure_containers(doc, &self.base, |_| None)
                 .into_iter()
-                .map(|c| c.0)
+                .map(|c| c.node)
                 .collect()
         } else {
             rush_dom::NodeSet::default()
@@ -3260,6 +3277,25 @@ mod tests {
             }
         }
         assert_eq!(l.stats.layouts, 1);
+    }
+
+    #[test]
+    fn containers_settle_before_the_first_frame() {
+        // Sem `@container`, com `cqi` direto, em `var()` e no `style`; e um
+        // contêiner cujo tamanho depende de outro.
+        let html = "<style>body { margin: 0 } .c { container-type: inline-size; width: 100px }
+             .c i { display: block; width: 50cqi; height: 20px; background: red }
+             #d { container-type: inline-size; width: 50cqw }</style>
+             <div class=c><i id=a></i></div>
+             <div class=c style='--w: 50cqi'><i id=b style='width: var(--w)'></i></div>
+             <div class=c><div id=d><b id=e style='display: block; width: 50cqw; height: 1px; background: blue'></b></div></div>";
+        let p = page(html);
+        let mut l = Live::new_with_boxes(&p, 800.0, 600.0, &Mono, 0.0, true);
+        let w = |l: &Live, id: &str| l.anchors[&el(&p, id)].rect.w;
+        assert_eq!((w(&l, "a"), w(&l, "b")), (50.0, 50.0));
+        assert_eq!((w(&l, "d"), w(&l, "e")), (50.0, 25.0));
+        l.resize(&p, 400.0, 600.0, &Mono, 0.0);
+        assert_eq!((w(&l, "d"), w(&l, "e")), (50.0, 25.0));
     }
 
     #[test]

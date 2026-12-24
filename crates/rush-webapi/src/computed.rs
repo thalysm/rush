@@ -370,6 +370,17 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
                 at(st.transform_origin[1], h)
             )
         }
+        "container-type" | "container-name" => {
+            let c = st.ext.as_ref().and_then(|e| e.container.as_ref());
+            let names = c.map_or(&[][..], |c| &c.names);
+            match c.map_or(0, |c| c.kind) {
+                _ if name == "container-name" && names.is_empty() => "none".into(),
+                _ if name == "container-name" => names.join(" "),
+                0 => "normal".into(),
+                1 => "inline-size".into(),
+                _ => "size".into(),
+            }
+        }
         "position" => match st.position {
             Position::Static => "static",
             Position::Relative => "relative",
@@ -526,6 +537,7 @@ fn modeled(s: &State, id: NodeId, st: &ComputedStyle, name: &str) -> Option<Stri
 /// Valor final de `name` para o elemento `id`.
 pub(crate) fn value(s: &mut State, id: NodeId, name: &str) -> String {
     ensure_styles(s);
+    crate::geom::settle_containers(s, id);
     value_of(s, Style { id, pseudo: None }, &style_decl::norm_name(name))
 }
 
@@ -709,6 +721,7 @@ fn read(t: Option<Style>, name: &str) -> String {
     };
     with(|s| {
         ensure_styles(s);
+        crate::geom::settle_containers(s, t.id);
         value_of(s, t, &style_decl::norm_name(name))
     })
 }

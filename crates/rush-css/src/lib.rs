@@ -2,6 +2,8 @@
 //! media queries e cores. Só sintaxe; a semântica (cascata) fica em `rush-style`.
 
 mod color;
+pub mod math;
+mod media;
 mod selector;
 mod text;
 mod tokenizer;
@@ -11,6 +13,9 @@ use std::sync::Arc;
 pub use text::{absolute_urls, imports, with_media, Import};
 
 pub use color::{named_color, parse_color, parse_hex, set_dark};
+pub use media::{
+    media_text, ContainerEnv, ContainerNeeds, ContainerQuery, Media, MediaEnv, MediaQuery,
+};
 pub use selector::{
     parse_selector, parse_selector_list, AttrOp, AttrSelector, Combinator, Compound, Nth, Pseudo,
     PseudoElement, Selector,
@@ -116,161 +121,6 @@ pub struct Declaration {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum MediaCmp {
-    Eq,
-    Min,
-    Max,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct MediaFeature {
-    pub name: Box<str>,
-    pub cmp: MediaCmp,
-    pub value: Option<Value>,
-}
-
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct MediaQuery {
-    pub not: bool,
-    pub media_type: Option<Box<str>>,
-    pub features: Vec<MediaFeature>,
-}
-
-/// Condição de mídia de uma regra: *todas* as listas precisam casar
-/// (várias listas surgem de `@media` aninhados).
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct Media {
-    pub lists: Vec<Vec<MediaQuery>>,
-}
-
-/// Ambiente avaliado pelas media queries.
-#[derive(Clone, Copy, Debug)]
-pub struct MediaEnv {
-    pub width: f32,
-    pub height: f32,
-    pub dark: bool,
-}
-
-impl Media {
-    pub fn matches(&self, env: &MediaEnv) -> bool {
-        self.lists
-            .iter()
-            .all(|list| list.is_empty() || list.iter().any(|q| q.matches(env)))
-    }
-}
-
-fn px_of(v: &Value) -> Option<f32> {
-    match v {
-        Value::Dim(n, u) => Some(match &**u {
-            "px" => *n,
-            "em" | "rem" => n * 16.0,
-            "pt" => n * 4.0 / 3.0,
-            "cm" => n * 96.0 / 2.54,
-            "mm" => n * 96.0 / 25.4,
-            "in" => n * 96.0,
-            _ => return None,
-        }),
-        Value::Number(n) => Some(*n),
-        _ => None,
-    }
-}
-
-impl MediaQuery {
-    pub fn matches(&self, env: &MediaEnv) -> bool {
-        let print = print_media();
-        let type_ok = match self.media_type.as_deref() {
-            None | Some("all") => true,
-            Some("screen") => !print,
-            Some("print") => print,
-            _ => false,
-        };
-        let r = type_ok && self.features.iter().all(|f| f.matches(env));
-        r != self.not
-    }
-}
-
-impl MediaFeature {
-    fn matches(&self, env: &MediaEnv) -> bool {
-        let num = |dim: f32| -> bool {
-            let Some(v) = self.value.as_ref().and_then(px_of) else {
-                return false;
-            };
-            match self.cmp {
-                MediaCmp::Min => dim >= v,
-                MediaCmp::Max => dim <= v,
-                MediaCmp::Eq => (dim - v).abs() < 0.5,
-            }
-        };
-        let kw = |s: &str| self.value.as_ref().is_some_and(|v| v.is_ident(s));
-        match &*self.name {
-            "width" => num(env.width),
-            "height" => num(env.height),
-            "orientation" => kw(if env.height >= env.width {
-                "portrait"
-            } else {
-                "landscape"
-            }),
-            "prefers-color-scheme" => kw(if env.dark { "dark" } else { "light" }),
-            "prefers-reduced-motion" => {
-                if prefers_reduced_motion() {
-                    self.value.is_none() || kw("reduce")
-                } else {
-                    kw("no-preference")
-                }
-            }
-            "prefers-contrast" => kw("no-preference"),
-            "hover" | "any-hover" => {
-                if device().is_some_and(|d| d.touch) {
-                    kw("none")
-                } else {
-                    self.value.is_none() || kw("hover")
-                }
-            }
-            "pointer" | "any-pointer" => {
-                self.value.is_none()
-                    || kw(if device().is_some_and(|d| d.touch) {
-                        "coarse"
-                    } else {
-                        "fine"
-                    })
-            }
-            "color" => true,
-            "monochrome" | "grid" | "scripting" => {
-                kw("none")
-                    || self
-                        .value
-                        .as_ref()
-                        .is_some_and(|v| *v == Value::Number(0.0))
-            }
-            // `devicePixelRatio` é 1 fora do modo responsivo, e as consultas
-            // dizem o mesmo.
-            "resolution" | "-webkit-device-pixel-ratio" => {
-                let dpr = device().map_or(1.0, |d| d.dpr);
-                let Some(v) = self.value.as_ref() else {
-                    return true;
-                };
-                let v = match v {
-                    Value::Number(n) => *n,
-                    Value::Dim(n, u) => match &**u {
-                        "dppx" | "x" => *n,
-                        "dpi" => n / 96.0,
-                        "dpcm" => n * 2.54 / 96.0,
-                        _ => return false,
-                    },
-                    _ => return false,
-                };
-                match self.cmp {
-                    MediaCmp::Min => dpr >= v - 0.005,
-                    MediaCmp::Max => dpr <= v + 0.005,
-                    MediaCmp::Eq => (dpr - v).abs() < 0.005,
-                }
-            }
-            _ => false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct StyleRule {
     pub selectors: Vec<Selector>,
     pub declarations: Vec<Declaration>,
@@ -294,29 +144,6 @@ pub struct StyleRule {
 pub struct ScopeRule {
     pub start: Vec<Selector>,
     pub end: Vec<Selector>,
-}
-
-/// Uma condição `@container [nome] (largura...)`: avaliada contra o
-/// contêiner mais próximo (com esse nome, se houver) do elemento.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContainerQuery {
-    pub name: Option<Box<str>>,
-    /// Consultas como as de mídia (`width`, `height`, `inline-size`,
-    /// `block-size`, `orientation`, `aspect-ratio`), com `width`/`height`
-    /// sendo as do contêiner.
-    pub queries: Vec<MediaQuery>,
-}
-
-impl ContainerQuery {
-    /// A condição vale para um contêiner de `w`×`h` px?
-    pub fn matches(&self, w: f32, h: f32) -> bool {
-        let env = MediaEnv {
-            width: w,
-            height: h,
-            dark: false,
-        };
-        self.queries.is_empty() || self.queries.iter().any(|q| q.matches(&env))
-    }
 }
 
 /// `@property --nome { syntax; inherits; initial-value }`.
@@ -468,6 +295,17 @@ pub fn prefers_dark() -> bool {
     DARK_SITES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A página desta aba roda scripts (`@media (scripting)`).
+static SCRIPTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_scripting(on: bool) {
+    SCRIPTING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn scripting() -> bool {
+    SCRIPTING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Tela que o modo responsivo das ferramentas de desenvolvedor imita.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Device {
@@ -529,7 +367,7 @@ pub fn parse_media_attr(src: &str) -> Option<Media> {
     }
     let tokens = tokenize(src);
     Some(Media {
-        lists: vec![parse_media_list(&tokens)],
+        lists: vec![media::parse_list(&tokens)],
     })
 }
 
@@ -974,31 +812,20 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Contexto com mais uma condição de `@container`.
-    fn with_container(ctx: &Ctx, prelude: &[Token]) -> Ctx {
-        let prelude = trim_ws(prelude);
-        let (name, rest) = match prelude.first() {
-            Some(Token::Ident(n))
-                if !n.eq_ignore_ascii_case("not") && !n.eq_ignore_ascii_case("style") =>
-            {
-                (Some(n.clone()), &prelude[1..])
-            }
-            _ => (None, prelude),
-        };
+    /// Contexto com mais uma condição de `@container`; `None` se ela tem
+    /// erro de sintaxe (a regra cai).
+    fn with_container(ctx: &Ctx, prelude: &[Token]) -> Option<Ctx> {
         let mut list = ctx.container.as_deref().cloned().unwrap_or_default();
-        list.push(ContainerQuery {
-            name,
-            queries: parse_media_list(rest),
-        });
-        Ctx {
+        list.push(ContainerQuery::parse(prelude)?);
+        Some(Ctx {
             container: Some(Arc::new(list)),
             ..ctx.clone()
-        }
+        })
     }
 
     fn with_media(ctx: &Ctx, prelude: &[Token]) -> Ctx {
         let mut m = ctx.media.as_deref().cloned().unwrap_or_default();
-        m.lists.push(parse_media_list(prelude));
+        m.lists.push(media::parse_list(prelude));
         Ctx {
             media: Some(Arc::new(m)),
             ..ctx.clone()
@@ -1055,10 +882,12 @@ impl<'a> Parser<'a> {
                                 let c = self.child_layer(ctx, &prelude);
                                 self.rules(sheet, &c, true);
                             }
-                            "container" => {
-                                let c = Self::with_container(ctx, &prelude);
-                                self.rules(sheet, &c, true);
-                            }
+                            "container" => match Self::with_container(ctx, &prelude) {
+                                Some(c) => self.rules(sheet, &c, true),
+                                None => {
+                                    self.block();
+                                }
+                            },
                             "property" => {
                                 let body = self.block();
                                 if let Some(p) = property_rule(&prelude, body) {
@@ -1187,8 +1016,9 @@ impl<'a> Parser<'a> {
                         self.style_body(sheet, parents, body, &c);
                     }
                     "container" => {
-                        let c = Self::with_container(ctx, rest);
-                        self.style_body(sheet, parents, body, &c);
+                        if let Some(c) = Self::with_container(ctx, rest) {
+                            self.style_body(sheet, parents, body, &c);
+                        }
                     }
                     "scope" => {
                         let c = Self::with_scope(ctx, rest);
@@ -1682,97 +1512,6 @@ fn declaration(t: &[Token]) -> Option<Declaration> {
         value,
         important,
     })
-}
-
-fn parse_media_list(t: &[Token]) -> Vec<MediaQuery> {
-    let mut out = Vec::new();
-    for part in t.split(|x| *x == Token::Comma) {
-        let mut q = MediaQuery::default();
-        let mut i = 0;
-        while i < part.len() {
-            match &part[i] {
-                Token::Ident(s) => {
-                    let s = s.to_ascii_lowercase();
-                    match s.as_str() {
-                        "not" => q.not = true,
-                        "only" | "and" | "or" => {}
-                        _ => q.media_type = Some(s.into()),
-                    }
-                    i += 1;
-                }
-                Token::LParen => {
-                    let end = part[i..]
-                        .iter()
-                        .position(|x| *x == Token::RParen)
-                        .map_or(part.len(), |p| p + i);
-                    if let Some(f) = parse_feature(&part[i + 1..end]) {
-                        q.features.push(f);
-                    } else {
-                        // Recurso desconhecido: a consulta não casa.
-                        q.features.push(MediaFeature {
-                            name: "unknown".into(),
-                            cmp: MediaCmp::Eq,
-                            value: None,
-                        });
-                    }
-                    i = end + 1;
-                }
-                _ => i += 1,
-            }
-        }
-        out.push(q);
-    }
-    out
-}
-
-fn parse_feature(t: &[Token]) -> Option<MediaFeature> {
-    let v = values_from_tokens(t);
-    let name = v.first()?.ident()?.to_ascii_lowercase();
-    match v.get(1) {
-        None => Some(MediaFeature {
-            name: name.into(),
-            cmp: MediaCmp::Eq,
-            value: None,
-        }),
-        Some(Value::Delim(op @ ('<' | '>'))) => {
-            let (has_eq, val) = match v.get(2) {
-                Some(Value::Delim('=')) => (true, v.get(3)?),
-                Some(x) => (false, x),
-                None => return None,
-            };
-            let _ = has_eq;
-            let cmp = if *op == '>' {
-                MediaCmp::Min
-            } else {
-                MediaCmp::Max
-            };
-            Some(MediaFeature {
-                name: name.into(),
-                cmp,
-                value: Some(val.clone()),
-            })
-        }
-        Some(_) => {
-            // Forma `nome: valor` (os dois-pontos não viram Value).
-            let value = v.get(1).cloned();
-            let (cmp, base) = if let Some(b) = name.strip_prefix("min-") {
-                (MediaCmp::Min, b.to_owned())
-            } else if let Some(b) = name.strip_prefix("max-") {
-                (MediaCmp::Max, b.to_owned())
-            } else if name == "-webkit-min-device-pixel-ratio" {
-                (MediaCmp::Min, "-webkit-device-pixel-ratio".to_owned())
-            } else if name == "-webkit-max-device-pixel-ratio" {
-                (MediaCmp::Max, "-webkit-device-pixel-ratio".to_owned())
-            } else {
-                (MediaCmp::Eq, name)
-            };
-            Some(MediaFeature {
-                name: base.into(),
-                cmp,
-                value,
-            })
-        }
-    }
 }
 
 #[cfg(test)]

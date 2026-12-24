@@ -279,3 +279,61 @@ fn propriedades_do_iframe_trocadas_pela_pagina() {
         ],
     );
 }
+
+#[test]
+fn conteineres_valem_na_mesma_leitura() {
+    check(
+        "<style>.c { container-type: inline-size; width: 400px } .d { container-type: inline-size; width: 50% }
+         .c p { width: 50cqi; height: 10px; color: red }
+         @container (max-width: 100px) { .d { width: 100% } #q { color: blue } }
+         @container (min-width: 300px) { .c p { color: lime } }</style>
+         <div class=c id=c><div class=d id=d><p id=p></div><p id=q></div><p id=fora>",
+        "",
+        &[
+            // Medido na primeira leitura, sem nenhum quadro antes.
+            ("getComputedStyle(q).color", "rgb(0, 255, 0)"),
+            ("p.offsetWidth + ' ' + q.offsetWidth", "100 200"),
+            ("c.style.width = '100px'; getComputedStyle(q).color", "rgb(0, 0, 255)"),
+            // Contêiner dentro de contêiner: dois níveis na mesma leitura.
+            ("d.offsetWidth + ' ' + p.offsetWidth", "100 50"),
+            ("getComputedStyle(p).color", "rgb(255, 0, 0)"),
+            ("getComputedStyle(c).containerType + getComputedStyle(fora).containerName", "inline-sizenone"),
+            ("c.style.containerType = 'normal'; getComputedStyle(q).color", "rgb(255, 0, 0)"),
+        ],
+    );
+}
+
+#[test]
+fn conteiner_que_e_item_de_flex_ou_de_grade() {
+    check(
+        "<style>.c { container-type: inline-size; width: 100px } i { width: 50cqi; display: block }</style>
+         <div style='display:grid'><span class=c><i id=a></i></span></div>
+         <div style='display:flex'><span class=c><i id=b></i></span></div>
+         <span class=c style='float:left'><i id=c></i></span>",
+        "",
+        &[("[a, b, c].map(x => x.offsetWidth).join()", "50,50,50")],
+    );
+}
+
+#[test]
+fn match_media_com_a_gramatica_inteira() {
+    check(
+        "<p>",
+        "const m = q => matchMedia(q).matches + '|' + matchMedia(q).media",
+        &[
+            ("m('(min-width:1px)')", "true|(min-width: 1px)"),
+            (
+                "m('(min-width:9999px) or (min-width:1px)')",
+                "true|(min-width: 9999px) or (min-width: 1px)",
+            ),
+            ("m('not all and (nada:1)')", "false|not all and (nada: 1)"),
+            ("m('(1px) and')", "false|not all"),
+            ("m('(scripting: enabled)')", "true|(scripting: enabled)"),
+            (
+                "m('(max-width: calc(1px + 1em * 1000))')",
+                "true|(max-width: calc(1px + 1em * 1000))",
+            ),
+            ("m('')", "true|"),
+        ],
+    );
+}

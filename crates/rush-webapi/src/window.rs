@@ -4,7 +4,7 @@
 
 use std::cmp::Reverse;
 
-use rush_css::{MediaEnv, Stylesheet};
+use rush_css::MediaEnv;
 use rush_dom::NodeId;
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
@@ -678,13 +678,6 @@ fn storage_len(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
 
 // ------------------------------------------------------------- matchMedia
 
-/// Analisa uma media query com o próprio `rush-css` (envolvendo-a numa
-/// regra `@media`).
-fn media_of(q: &str) -> Option<std::sync::Arc<rush_css::Media>> {
-    let sheet: Stylesheet = rush_css::parse_stylesheet(&format!("@media {q} {{ a {{ b: c }} }}"));
-    sheet.rules.first().and_then(|r| r.media.clone())
-}
-
 pub(crate) fn media_matches(s: &State, q: &str) -> bool {
     let q = q.trim();
     if q.is_empty() || q.eq_ignore_ascii_case("all") || q.eq_ignore_ascii_case("screen") {
@@ -695,10 +688,13 @@ pub(crate) fn media_matches(s: &State, q: &str) -> bool {
         height: s.viewport.1,
         dark: s.dark,
     };
-    match media_of(q) {
-        Some(m) => m.matches(&env),
-        None => false,
-    }
+    rush_css::parse_media_attr(q).map_or(true, |m| m.matches(&env))
+}
+
+/// `N.mediaText(consulta)`: o texto normalizado (`MediaQueryList.media`).
+fn media_text(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let q = str_arg(rt, args, 0)?;
+    Ok(js_str(rt, &rush_css::media_text(&q)))
 }
 
 fn match_media(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
@@ -1372,6 +1368,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("storageKey", storage_key, 2),
         ("storageLen", storage_len, 1),
         ("matchMedia", match_media, 1),
+        ("mediaText", media_text, 1),
         ("device", device, 0),
         ("fetch", fetch, 6),
         ("fetchAbort", fetch_abort, 1),

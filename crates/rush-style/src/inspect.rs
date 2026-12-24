@@ -82,7 +82,7 @@ pub fn matched_rules<'a>(
             if rule
                 .container
                 .as_ref()
-                .is_some_and(|cq| !container_matches(doc, el, cq))
+                .is_some_and(|cq| !container_matches(doc, el, cq, None))
             {
                 order += rule.selectors.len() as u32;
                 continue;

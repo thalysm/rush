@@ -283,6 +283,7 @@ impl WarmRuntime {
     pub fn adopt(self, page: &mut Page) -> WebRuntime {
         let mut w = self.0;
         page.doc.scripted = true;
+        rush_css::set_scripting(true);
         let base = page.sheets.len();
         let s = w.st_mut();
         debug_assert_eq!(s.doc.len(), 1, "o prelúdio criou nós no documento vazio");

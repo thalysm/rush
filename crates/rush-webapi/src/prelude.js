@@ -581,7 +581,7 @@
   // --------------------------------------------------------- matchMedia
   var mqls = [];
   function MediaQueryList(q) {
-    def(this, '_v', { media: q });
+    def(this, '_v', { media: N.mediaText(q) });
     def(this, '_m', N.matchMedia(q));
     mqls.push(this);
   }

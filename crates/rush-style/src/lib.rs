@@ -9,6 +9,7 @@ mod ambient;
 pub mod anim;
 mod apply;
 mod computed;
+mod container;
 mod ext;
 pub mod fields;
 pub mod hidden;
@@ -29,6 +30,11 @@ use std::sync::{Arc, OnceLock};
 
 pub use apply::LenCtx;
 pub use computed::*;
+pub use container::{
+    container_changes, containers, measure_containers, set_containers, uses_containers,
+    ContainerBox,
+};
+use container::{container_matches, container_size};
 pub use ext::*;
 pub use invalidation::{Invalidation, Present, Scope, Touch};
 pub use par::split_small_documents;
@@ -681,29 +687,6 @@ fn scope_step(
     false
 }
 
-thread_local! {
-    /// Tamanhos dos contêineres de consulta (`container-type`) medidos no
-    /// último layout: elemento, largura, altura e nomes.
-    static CONTAINERS: std::cell::RefCell<Vec<ContainerBox>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Um contêiner de consulta medido pelo layout.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContainerBox {
-    pub node: NodeId,
-    /// Content box (px).
-    pub width: f32,
-    pub height: f32,
-    pub names: Vec<Box<str>>,
-}
-
-/// Informa os contêineres medidos (para as regras `@container` dos cálculos
-/// de estilo seguintes nesta thread). Sem medida, a condição é avaliada
-/// contra a janela.
-pub fn set_containers(list: Vec<ContainerBox>) {
-    CONTAINERS.with(|c| *c.borrow_mut() = list);
-}
-
 /// Tamanho mínimo de fonte (px) do navegador, como o "tamanho mínimo"
 /// das configurações de fontes do Chrome: tamanhos computados menores
 /// sobem para ele (0 fica 0). Bits de um `f32`; 0 = sem mínimo.
@@ -725,70 +708,8 @@ pub fn minimum_font_size() -> f32 {
     f32::from_bits(MIN_FONT_SIZE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Os contêineres informados por [`set_containers`].
-pub fn containers() -> Vec<ContainerBox> {
-    CONTAINERS.with(|c| c.borrow().clone())
-}
-
-/// Elementos com `container-type` (o motor mede as caixas deles).
-pub fn container_elements(doc: &Document, styles: &Styles) -> Vec<(NodeId, Vec<Box<str>>)> {
-    doc.descendants(NodeId::ROOT)
-        .filter_map(|n| {
-            let c = styles.get(n)?.ext.as_ref()?.container.as_ref()?;
-            (c.kind != 0 && doc.element(n).is_some()).then(|| (n, c.names.clone()))
-        })
-        .collect()
-}
-
-/// As folhas têm regras `@container`?
-pub fn uses_containers(sheets: &[Stylesheet]) -> bool {
-    sheets
-        .iter()
-        .any(|s| s.rules.iter().any(|r| r.container.is_some()))
-}
-
-/// Todas as condições de `@container` valem para `id`? O contêiner é o
-/// ancestral medido mais próximo (com o nome pedido); sem medida, a janela.
-fn container_matches(doc: &Document, id: NodeId, conds: &[rush_css::ContainerQuery]) -> bool {
-    CONTAINERS.with(|c| {
-        let list = c.borrow();
-        conds.iter().all(|q| {
-            let mut cur = doc.parent(id);
-            while let Some(p) = cur {
-                if let Some(b) = list.iter().find(|b| b.node == p) {
-                    if q.name.as_ref().map_or(true, |n| b.names.contains(n)) {
-                        return q.matches(b.width, b.height);
-                    }
-                }
-                cur = doc.parent(p);
-            }
-            let (w, h) = VIEWPORT.with(|v| v.get());
-            q.matches(w, h)
-        })
-    })
-}
-
-/// Content box do contêiner de consulta mais próximo de `id` (unidades
-/// `cq*`); `None` sem contêiner medido.
-fn container_size(doc: &Document, id: NodeId) -> Option<(f32, f32)> {
-    CONTAINERS.with(|c| {
-        let list = c.borrow();
-        if list.is_empty() {
-            return None;
-        }
-        let mut cur = doc.parent(id);
-        while let Some(p) = cur {
-            if let Some(b) = list.iter().find(|b| b.node == p) {
-                return Some((b.width, b.height));
-            }
-            cur = doc.parent(p);
-        }
-        None
-    })
-}
-
 thread_local! {
-    /// Janela do cálculo de estilos em curso (contêiner de reserva).
+    /// Janela do cálculo de estilos em curso (`vw`, `vh` numa consulta de contêiner).
     static VIEWPORT: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1280.0, 800.0)) };
 }
 
@@ -1955,7 +1876,7 @@ impl<'a> Cascade<'a> {
         let top = top_layer(el);
         for r in cands.iter() {
             if let Some(cq) = &r.rule.container {
-                if !container_matches(doc, id, cq) {
+                if !container_matches(doc, id, cq, from.vars) {
                     continue;
                 }
             }
@@ -2020,7 +1941,7 @@ impl<'a> Cascade<'a> {
                     && r.rule
                         .container
                         .as_ref()
-                        .map_or(true, |cq| container_matches(doc, id, cq));
+                        .map_or(true, |cq| container_matches(doc, id, cq, from.vars));
                 if !hit {
                     continue;
                 }
@@ -2205,9 +2126,7 @@ impl<'a> Cascade<'a> {
         c.rlh = self.root_lh();
         c.lh = s.line_height_px();
         c.font = Some(s.font());
-        if let Some(cq) = container_size(self.doc, id) {
-            c.cq = cq;
-        }
+        c.cq = container_size(self.doc, id, c.cq);
         // `all` cobre tudo o que veio antes dele; o que vem depois vale. Fica
         // para trás só `direction` e, com `revert`, a folha do navegador.
         let kept;
@@ -4299,35 +4218,17 @@ mod tests {
     }
 
     #[test]
-    fn supports_and_container_queries() {
+    fn supports_rules() {
         let css = "@supports (color: color-mix(in lab, red, red)) { #a { color: red } }
              @supports ((-webkit-hyphens: none)) or (-moz-orient: inline) { #a { width: 1px } }
              @supports not (margin-trim: inline) { #a { height: 2px } }
-             @supports selector(:has(a)) { #a { font-size: 30px } }
-             .box { container-type: inline-size; container-name: card }
-             @container card (min-width: 400px) { #b { color: blue } }
-             @container (width < 400px) { #b { font-size: 10px } }";
-        let (doc, st) = styles_for(r#"<p id=a>x</p><div class=box><p id=b>y</p></div>"#, css);
+             @supports selector(:has(a)) { #a { font-size: 30px } }";
+        let (doc, st) = styles_for(r#"<p id=a>x</p>"#, css);
         let a = st.get(by_id(&doc, "a")).unwrap();
         assert_eq!(a.color, Color::rgb(255, 0, 0));
         assert_eq!(a.width, Len::Auto, "propriedades de outros motores: falso");
         assert_eq!(a.height, Len::Px(2.0));
         assert_eq!(a.font_size, 30.0);
-        // Sem medida: a janela (1000px) é o contêiner.
-        let b = by_id(&doc, "b");
-        assert_eq!(st.get(b).unwrap().color, Color::rgb(0, 0, 255));
-        let boxes = container_elements(&doc, &st);
-        assert_eq!(boxes.len(), 1);
-        set_containers(vec![ContainerBox {
-            node: boxes[0].0,
-            width: 300.0,
-            height: 50.0,
-            names: boxes[0].1.clone(),
-        }]);
-        let st = compute_styles(&doc, &[parse_stylesheet(css)], &CTX);
-        set_containers(Vec::new());
-        assert_ne!(st.get(b).unwrap().color, Color::rgb(0, 0, 255));
-        assert_eq!(st.get(b).unwrap().font_size, 10.0);
     }
 
     #[test]
@@ -4393,17 +4294,6 @@ mod tests {
         // `cq*` sem contêiner medido: a janela.
         let b = by_id(&doc, "b");
         assert_eq!(st.get(b).unwrap().width, Len::Px(500.0));
-        let boxes = container_elements(&doc, &st);
-        set_containers(vec![ContainerBox {
-            node: boxes[0].0,
-            width: 300.0,
-            height: 50.0,
-            names: Vec::new(),
-        }]);
-        let st = compute_styles(&doc, &[parse_stylesheet(css)], &CTX);
-        set_containers(Vec::new());
-        assert_eq!(st.get(b).unwrap().width, Len::Px(150.0));
-        assert_eq!(st.get(b).unwrap().height, Len::Px(5.0));
     }
 
     #[test]

@@ -90,10 +90,17 @@ fn unit_px(n: f32, unit: &str, c: &LenCtx) -> Option<f32> {
         }
         "lh" => n * c.lh,
         "rlh" => n * c.rlh,
-        "cqw" | "cqi" => n * c.cq.0 / 100.0,
-        "cqh" | "cqb" => n * c.cq.1 / 100.0,
-        "cqmin" => n * c.cq.0.min(c.cq.1) / 100.0,
-        "cqmax" => n * c.cq.0.max(c.cq.1) / 100.0,
+        "cqw" | "cqi" | "cqh" | "cqb" | "cqmin" | "cqmax" => {
+            crate::container::note_used();
+            let (w, h) = c.cq;
+            n / 100.0
+                * match unit {
+                    "cqw" | "cqi" => w,
+                    "cqh" | "cqb" => h,
+                    "cqmin" => w.min(h),
+                    _ => w.max(h),
+                }
+        }
         "pt" => n * 4.0 / 3.0,
         "pc" => n * 16.0,
         "in" => n * 96.0,
