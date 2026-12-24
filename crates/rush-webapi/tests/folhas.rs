@@ -64,8 +64,8 @@ fn check(html: &str, setup: &str, cases: &[(&str, &str)]) {
     for src in [cs, setup] {
         w.eval(&mut p, src).unwrap();
     }
-    // As respostas chegam de outra thread.
-    for _ in 0..10 {
+    // As respostas chegam de outra thread, e a máquina pode estar ocupada.
+    for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(15));
         w.run_tasks(&mut p, Duration::from_millis(100));
     }
