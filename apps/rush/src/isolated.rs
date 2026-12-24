@@ -159,7 +159,7 @@ impl Session {
     /// Busca o documento no navegador e entrega ao renderer.
     fn navigate(&mut self, loader: &AppLoader, nav: u64, url: &str) {
         // O mesmo caminho da janela (inclui o Service Worker da navegação).
-        let (headers, res) = match host::fetch_document_or_download(loader, url) {
+        let (headers, res) = match host::fetch_document_or_download(loader, url, &mut |_| ()) {
             Ok(n) => (n.headers, Ok(n.resource)),
             Err(e) => (Vec::new(), Err(e)),
         };

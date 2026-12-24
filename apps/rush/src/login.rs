@@ -41,22 +41,26 @@ pub fn ask(
 
 /// Busca o documento de uma aba, pedindo login quantas vezes for preciso.
 /// `form`: corpo de um `POST`, com o endereço e a origem de quem enviou.
+/// `on_download`: ver [`host::fetch_document_or_download`].
 pub fn fetch_page(
     loader: &AppLoader,
     url: &str,
     form: Option<(rush_ipc::PostBody, (String, Option<String>))>,
     show: impl Fn(Wanted),
+    on_download: &mut dyn FnMut(NavFetch),
 ) -> Result<NavFetch, String> {
     let mut at = url.to_string();
     let mut form = form;
     let mut last = None;
     loop {
         let r = match &form {
-            Some((body, from)) => host::fetch_form(loader, &at, body.clone(), from.clone()),
-            None => host::fetch_document_or_download(loader, &at),
+            Some((body, from)) => {
+                host::fetch_form(loader, &at, body.clone(), from.clone(), on_download)
+            }
+            None => host::fetch_document_or_download(loader, &at, on_download),
         };
         let (from, wanted) = match &r {
-            Ok(n) if n.attachment.is_none() => {
+            Ok(n) if !n.attachment => {
                 let r = &n.resource;
                 (
                     r.url.clone(),

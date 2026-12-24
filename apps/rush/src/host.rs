@@ -1831,9 +1831,9 @@ fn watch() {
 pub struct NavFetch {
     pub resource: Resource,
     /// A resposta virou download (`Content-Disposition: attachment` ou um
-    /// tipo que o navegador não mostra): `Some(nome sugerido)`. O download
-    /// já segue no gerenciador, pela mesma conexão.
-    pub attachment: Option<Option<String>>,
+    /// tipo que o navegador não mostra) e segue no gerenciador, pela mesma
+    /// conexão.
+    pub attachment: bool,
     /// Cabeçalhos da resposta (nomes em minúsculas).
     pub headers: Vec<(String, String)>,
 }
@@ -1867,11 +1867,17 @@ pub fn parse_content_disposition_attachment(value: &str) -> Option<Option<String
 
 /// Busca o documento de uma navegação (no navegador, nunca no renderer),
 /// detectando respostas `Content-Disposition: attachment` para download.
-pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFetch, String> {
+/// `on_download`: avisada assim que se sabe que é um arquivo, antes de ele
+/// chegar (ver [`fetch_navigation`]).
+pub fn fetch_document_or_download(
+    loader: &AppLoader,
+    url: &str,
+    on_download: &mut dyn FnMut(NavFetch),
+) -> Result<NavFetch, String> {
     if let Some(target) = crate::view_source::target(url) {
         return fetch_document(loader, target).map(|r| NavFetch {
             resource: crate::view_source::page(&r),
-            attachment: None,
+            attachment: false,
             headers: Vec::new(),
         });
     }
@@ -1880,11 +1886,11 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
             mode: RequestMode::Navigate,
             ..Request::get(url)
         };
-        return fetch_navigation(loader, &req, true, true);
+        return fetch_navigation(loader, &req, true, true, on_download);
     }
     fetch_document(loader, url).map(|resource| NavFetch {
         resource,
-        attachment: None,
+        attachment: false,
         headers: Vec::new(),
     })
 }
@@ -1896,6 +1902,7 @@ pub fn fetch_form(
     url: &str,
     post: rush_ipc::PostBody,
     from: (String, Option<String>),
+    on_download: &mut dyn FnMut(NavFetch),
 ) -> Result<NavFetch, String> {
     let mut req = Request::get(url);
     req.method = "POST".into();
@@ -1904,7 +1911,7 @@ pub fn fetch_form(
     req.body = Some(post.body);
     req.origin = Some(from.1.unwrap_or_else(|| "null".into()));
     req.referrer = from.0.starts_with("http").then_some(from.0);
-    fetch_navigation(loader, &req, false, true)
+    fetch_navigation(loader, &req, false, true, on_download)
 }
 
 /// Os tipos que um formulário manda. Outro qualquer (JSON, por exemplo)
@@ -1922,14 +1929,17 @@ fn form_type(t: &str) -> bool {
 /// Worker do site pode responder.
 ///
 /// `downloads`: um anexo pode virar download (`sandbox` sem
-/// `allow-downloads` não deixa).
+/// `allow-downloads` não deixa). Esta função só volta com o arquivo inteiro;
+/// quem espera por um documento é avisado antes, por `on_download`.
 pub fn fetch_navigation(
     loader: &AppLoader,
     req: &Request,
     workers: bool,
     downloads: bool,
+    on_download: &mut dyn FnMut(NavFetch),
 ) -> Result<NavFetch, String> {
     let mut sink = NavSink {
+        on_download: Some(on_download),
         no_downloads: !downloads,
         // Num quadro, a primeira parte dos pedidos é outra página.
         top: req.top_site.is_none(),
@@ -1955,32 +1965,12 @@ pub fn fetch_navigation(
     };
     if sink.canceled {
         // Como um download, mas sem arquivo: a aba fica onde estava.
-        let head = sink.head.unwrap_or_default();
-        return Ok(NavFetch {
-            resource: Resource {
-                url: head.url,
-                status: head.status,
-                content_type: String::new(),
-                body: Vec::new(),
-            },
-            attachment: Some(sink.name),
-            headers: Vec::new(),
-        });
+        return Ok(file(&sink.head.unwrap_or_default()));
     }
     if let Some(dl) = sink.download.take() {
         // O corpo foi para o arquivo; o fim (ou a falha) fecha o download.
         dl.complete(r);
-        let head = sink.head.unwrap_or_default();
-        return Ok(NavFetch {
-            resource: Resource {
-                url: head.url,
-                status: head.status,
-                content_type: String::new(),
-                body: Vec::new(),
-            },
-            attachment: Some(sink.name),
-            headers: Vec::new(),
-        });
+        return Ok(file(&sink.head.unwrap_or_default()));
     }
     r?;
     let head = sink.head.ok_or("resposta sem cabeçalho")?;
@@ -1992,20 +1982,34 @@ pub fn fetch_navigation(
             content_type,
             body: sink.body,
         },
-        attachment: None,
+        attachment: false,
         headers: head.headers,
     })
+}
+
+/// O que resta à aba de uma resposta que é um arquivo.
+fn file(head: &Response) -> NavFetch {
+    NavFetch {
+        resource: Resource {
+            url: head.url.clone(),
+            status: head.status,
+            content_type: String::new(),
+            body: Vec::new(),
+        },
+        attachment: true,
+        headers: Vec::new(),
+    }
 }
 
 /// Recebe a resposta de uma navegação: o documento vai para a memória
 /// (até `MAX_BODY`); um anexo, ou um tipo que o navegador não mostra, vira
 /// download no meio do caminho, sem pedir de novo.
 #[derive(Default)]
-struct NavSink {
+struct NavSink<'a> {
     head: Option<Response>,
     body: Vec<u8>,
     download: Option<crate::downloads::DownloadSink>,
-    name: Option<String>,
+    on_download: Option<&'a mut dyn FnMut(NavFetch)>,
     /// O usuário desistiu no "salvar como": nada a mostrar nem baixar.
     canceled: bool,
     no_downloads: bool,
@@ -2015,7 +2019,18 @@ struct NavSink {
     preload: Option<crate::preload::Scanner>,
 }
 
-impl BodySink for NavSink {
+impl NavSink<'_> {
+    fn begin(&mut self, resp: &Response, name: Option<&str>) {
+        // Antes do "salvar como", que pode ficar aberto à vontade.
+        if let Some(f) = self.on_download.take() {
+            f(file(resp));
+        }
+        self.download = crate::downloads::begin_from_response(resp, name, None);
+        self.canceled = self.download.is_none();
+    }
+}
+
+impl BodySink for NavSink<'_> {
     fn head(&mut self, resp: &Response) -> bool {
         let mut head = resp.clone();
         head.body = Vec::new();
@@ -2032,9 +2047,7 @@ impl BodySink for NavSink {
                 return false;
             }
             let name = attachment.flatten();
-            self.download = crate::downloads::begin_from_response(resp, name.as_deref(), None);
-            self.canceled = self.download.is_none();
-            self.name = name;
+            self.begin(resp, name.as_deref());
             if self.canceled {
                 self.head = Some(head);
                 return false;
@@ -2053,13 +2066,12 @@ impl BodySink for NavSink {
         }
         // PDF grande demais para o leitor: vira download, com o que já veio.
         if self.body.len() + chunk.len() > rush_ipc::MAX_BODY {
-            let pdf = self.head.as_ref().filter(|h| {
+            let pdf = self.head.clone().filter(|h| {
                 h.header("content-type")
                     .is_some_and(|t| t.trim().to_ascii_lowercase().starts_with("application/pdf"))
             });
             if let Some(h) = pdf {
-                self.download = crate::downloads::begin_from_response(h, None, None);
-                self.canceled = self.download.is_none();
+                self.begin(&h, None);
                 let Some(d) = self.download.as_mut() else {
                     return false;
                 };

@@ -35,17 +35,23 @@ use winit::window::{CursorIcon, Window};
 
 mod autoscroll;
 mod badges;
+mod connection;
 mod ctxmenu;
 mod device;
 mod devtools;
 mod dialogs;
 mod dropin;
+mod field;
 mod fill;
+mod findbar;
 mod finder;
+mod forms;
 mod frames;
+mod fsnote;
 mod ime;
 mod links;
 mod login;
+mod menu;
 mod panels;
 mod picker;
 mod reading;
@@ -145,7 +151,7 @@ const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 2.5;
 const ZOOM_STEP: f32 = 0.1;
 
-fn rasterize_logo(size: u32) -> Option<Image> {
+pub(crate) fn rasterize_logo(size: u32) -> Option<Image> {
     let doc = rush_html::parse(crate::internal::logo_source(size));
     let root = doc.find_element("svg")?;
     let img = rush_svg::rasterize(&doc, root, size, size, Color::BLACK);
@@ -181,12 +187,6 @@ fn logo_rgba(size: u32) -> Option<Vec<u8>> {
 
 fn window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(logo_rgba(64)?, 64, 64).ok()
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ClosedTab {
-    url: String,
-    title: String,
 }
 
 /// Aba do lado do navegador: o processo da página e o que a janela mostra
@@ -225,6 +225,10 @@ pub struct TabContent {
     devtools: Option<Box<devtools::Pane>>,
     /// A página é um artigo: o ícone do modo leitura aparece.
     article: bool,
+    /// A página não é a do site: erro de rede, 404…
+    failed: Option<connection::Failure>,
+    /// O que foi preenchido nas páginas do histórico dela.
+    forms: forms::Forms,
     /// Perguntas abertas sobre a página (`alert`, "sair sem salvar?").
     dialogs: dialogs::Dialogs,
 }
@@ -250,6 +254,8 @@ impl TabContent {
             frames: Default::default(),
             devtools: None,
             article: false,
+            failed: None,
+            forms: forms::Forms::default(),
             dialogs: Default::default(),
         }
     }
@@ -402,11 +408,7 @@ pub struct App {
     /// Ponteiro de um arrasto de fora sobre a janela.
     drop_at: Option<(f32, f32)>,
     /// Barra de busca na página (`Ctrl+F`).
-    find_open: bool,
-    find_query: String,
-    find_cursor: usize,
-    find_current: u32,
-    find_total: u32,
+    find: findbar::FindBar,
     /// Menu de contexto flutuante (botão direito na página).
     /// Menu do botão direito.
     ctx: ctxmenu::Ctx,
@@ -501,11 +503,7 @@ impl App {
             host_name_cache: std::cell::RefCell::new(None),
             autoscroll: None,
             drop_at: None,
-            find_open: false,
-            find_query: String::new(),
-            find_cursor: 0,
-            find_current: 0,
-            find_total: 0,
+            find: findbar::FindBar::default(),
             ctx: ctxmenu::Ctx::default(),
             x: panels::Extras::new(),
             shot: None,
@@ -609,6 +607,7 @@ impl App {
             }
         }
         self.page_valid = false;
+        self.note_fullscreen();
         self.redraw();
     }
 
@@ -892,6 +891,7 @@ impl App {
         c.last_active = clock;
         c.favicon = None;
         c.article = false;
+        c.forms.refill = !push && post.is_none();
         match fresh {
             Some(Ok(h)) => {
                 devtools::greet(&h, c.devtools.as_deref());
@@ -916,19 +916,32 @@ impl App {
         let _ = std::thread::Builder::new()
             .name("rush-nav".into())
             .spawn(move || {
-                let result = crate::login::fetch_page(&loader, &url, post, |wanted| {
+                let mut downloading = false;
+                let at = url.clone();
+                let send = |result| {
+                    let _ = proxy.send_event(UserEvent::Fetched {
+                        tab: id,
+                        seq,
+                        url: at.clone(),
+                        result,
+                    });
+                };
+                // Virou download: a aba fica livre já, sem esperar o arquivo.
+                let mut early = |f| {
+                    downloading = true;
+                    send(Ok(f));
+                };
+                let login = |wanted| {
                     let _ = proxy.send_event(UserEvent::Login {
                         tab: id,
                         seq,
                         wanted,
                     });
-                });
-                let _ = proxy.send_event(UserEvent::Fetched {
-                    tab: id,
-                    seq,
-                    url,
-                    result,
-                });
+                };
+                let result = crate::login::fetch_page(&loader, &url, post, login, &mut early);
+                if !downloading {
+                    send(result);
+                }
             });
         self.sync_tab_audio(id);
         self.sync_visibility();
@@ -974,10 +987,11 @@ impl App {
     ) {
         crate::navlog::mark(|| format!("navegador: documento chegou {url}"));
         let mut headers = Vec::new();
+        let mut error_status = 0;
         let result = match result {
             Ok(nav) => {
                 headers = nav.headers;
-                if let Some(att_name) = nav.attachment {
+                if nav.attachment {
                     if let Some(tab) = self.tabs.get_mut(id) {
                         if tab.nav_seq == seq {
                             tab.loading = false;
@@ -987,8 +1001,7 @@ impl App {
                             tab.history.cancel();
                         }
                     }
-                    // O download já segue no gerenciador, pela mesma conexão.
-                    let _ = att_name;
+                    // O download segue no gerenciador, pela mesma conexão.
                     self.request_frame();
                     if self.is_active(id) {
                         self.sync_url_text();
@@ -996,7 +1009,14 @@ impl App {
                     self.redraw();
                     return;
                 }
-                Ok(nav.resource)
+                let r = nav.resource;
+                // Erro do servidor sem nada para mostrar: a página é nossa.
+                if r.status >= 400 && r.body.iter().all(u8::is_ascii_whitespace) {
+                    error_status = r.status;
+                    Err(format!("HTTP {}", r.status))
+                } else {
+                    Ok(r)
+                }
             }
             Err(e) => match self.https_fallback(&url) {
                 // A versão segura falhou: o aviso do modo só HTTPS.
@@ -1021,11 +1041,19 @@ impl App {
             // Pode ter rolado enquanto a outra não chegava.
             tab.history.save_scroll(tab.scroll_y);
         }
+        let doc = tab.history.entry().doc;
+        let at = result.as_ref().map_or("", |r| &r.url);
+        let form = tab
+            .content
+            .as_mut()
+            .map(|c| c.forms.take(doc, at))
+            .unwrap_or_default();
         let (before, after) = tab.history.around();
         let entry = ToRenderer::Entry {
             before: before as u32,
             after: after as u32,
             scroll: tab.history.entry().scroll,
+            form,
         };
         let swap = tab
             .content
@@ -1074,9 +1102,10 @@ impl App {
         let doc = result
             .as_ref()
             .map(|r| (r.status, r.content_type.clone(), r.body.len()))
-            .ok();
+            .ok()
+            .or((error_status > 0).then(|| (error_status, String::new(), 0)));
         self.reset_frames(id, result.as_ref().map_or(&url, |r| &r.url), &headers);
-        let doc_err = result.as_ref().err().cloned();
+        let doc_err = result.as_ref().err().filter(|_| error_status == 0).cloned();
         let doc_url = result
             .as_ref()
             .map_or_else(|_| url.clone(), |r| r.url.clone());
@@ -1135,18 +1164,12 @@ impl App {
         if src.is_some() && self.print.as_ref().map(|p| p.src) == src {
             self.close_print();
         }
-        let Some((id, closed)) = self.tabs.iter().nth(index).map(|t| {
-            (
-                t.id,
-                ClosedTab {
-                    url: t.url().to_string(),
-                    title: t.title.clone(),
-                },
-            )
-        }) else {
+        let Some(tab) = self.tabs.iter().nth(index) else {
             return;
         };
-        if !closed.url.is_empty() && closed.url != HOME {
+        let (id, closed) = (tab.id, app_settings::saved_tab(tab));
+        // Uma aba nova que nunca saiu do início não faz falta.
+        if closed.history.iter().any(|u| u != HOME) {
             self.shared.remember_closed(windows::Closed::Tab(closed));
         }
         self.cfg.mark_session();
@@ -1182,7 +1205,10 @@ impl App {
         let last = self.shared.closed.borrow_mut().pop_back();
         match last {
             Some(windows::Closed::Tab(closed)) => {
-                self.new_tab(&closed.url, false);
+                // Com o "voltar" e a rolagem de antes; `after_switch` carrega.
+                self.restore_tab(&closed);
+                self.after_switch();
+                self.update_title();
                 self.blur_url();
             }
             Some(windows::Closed::Window(w)) => {
@@ -1206,6 +1232,7 @@ impl App {
         self.close_shot();
         self.close_fill_menu();
         self.close_picker();
+        self.find_again();
         // Os pixels guardados eram da aba anterior.
         self.page_valid = false;
         self.hover_link = None;
@@ -1574,7 +1601,7 @@ impl App {
                 if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
                     c.frames.root_committed();
                 }
-                self.record_history(&url, &resolved_title);
+                self.record_history(id, &url, &resolved_title);
                 self.on_committed_extra(id, &url);
                 self.cfg.mark_session();
                 if active {
@@ -1582,9 +1609,7 @@ impl App {
                     self.hover_link = None;
                     self.update_title();
                     self.sync_url_text();
-                    if self.find_open && !self.find_query.is_empty() {
-                        self.send_find(true, false);
-                    }
+                    self.find_again();
                 }
                 self.redraw();
             }
@@ -1608,7 +1633,7 @@ impl App {
                     None
                 };
                 if let Some((u, title)) = info {
-                    self.record_history(&u, &title);
+                    self.record_history(id, &u, &title);
                 }
                 self.update_title();
                 self.redraw();
@@ -1679,11 +1704,10 @@ impl App {
             }
             ToBrowser::Devtools(text) => self.devtools_from_agent(id, &text),
             ToBrowser::Reader(text) => self.on_reader(id, &text),
-            ToBrowser::FindResult { current, total } => {
+            ToBrowser::Form(f) => self.on_form_state(id, f),
+            ToBrowser::Find(n) => {
                 if active {
-                    self.find_current = current;
-                    self.find_total = total;
-                    self.redraw();
+                    self.on_find_note(n);
                 }
             }
             ToBrowser::Menu(a) => {
@@ -1851,11 +1875,10 @@ impl App {
     fn focus_url(&mut self) {
         self.url_focus = true;
         self.x.menu = None;
-        self.url_text = if self.tabs.is_empty() || self.tabs.active().url() == HOME {
-            String::new()
-        } else {
-            self.tabs.active().url().to_string()
-        };
+        let url = (!self.tabs.is_empty()).then(|| self.tabs.active().url());
+        // Aba nova, com qualquer das páginas: nada a apagar antes de digitar.
+        let url = url.filter(|u| !matches!(*u, HOME | "about:blank"));
+        self.url_text = url.unwrap_or("").to_string();
         self.url_cursor = self.url_text.len();
         self.url_anchor = 0;
         self.end_compose();
@@ -1922,8 +1945,11 @@ impl App {
         self.url_text.len()
     }
 
-    fn record_history(&mut self, url: &str, title: &str) {
-        if url.is_empty()
+    fn record_history(&mut self, id: TabId, url: &str, title: &str) {
+        let tab = self.tabs.get(id).and_then(|t| t.content.as_ref());
+        // O que não abriu não foi visitado.
+        if tab.is_some_and(|c| c.failed.is_some())
+            || url.is_empty()
             || url.starts_with("about:")
             || url.starts_with(crate::view_source::SCHEME)
         {
@@ -2246,20 +2272,8 @@ impl App {
                     return;
                 }
             }
-            if let Some(fb) = self.find_bar_rect() {
-                if fb.contains(x, y) {
-                    let btn_prev = Rect::new(fb.right() - 78.0, fb.y + 6.0, 22.0, 26.0);
-                    let btn_next = Rect::new(fb.right() - 54.0, fb.y + 6.0, 22.0, 26.0);
-                    let btn_close = Rect::new(fb.right() - 28.0, fb.y + 6.0, 22.0, 26.0);
-                    if btn_prev.contains(x, y) {
-                        self.send_find(false, true);
-                    } else if btn_next.contains(x, y) {
-                        self.send_find(true, true);
-                    } else if btn_close.contains(x, y) {
-                        self.close_find();
-                    }
-                    return;
-                }
+            if self.find_click(x, y) {
+                return;
             }
         }
         let hit = self.hit(x, y);
@@ -2459,7 +2473,7 @@ impl App {
             return;
         }
         if ev.state == ElementState::Released {
-            if !self.url_focus && !self.find_open {
+            if !self.url_focus && !self.find.typing() {
                 if let Some(key) = key_name(&ev.logical_key) {
                     let mods = self.page_mods();
                     let code = format!("{:?}", ev.physical_key);
@@ -2492,15 +2506,19 @@ impl App {
             Key::Named(NamedKey::Escape) if self.fullscreen.is_some() => {
                 return self.set_fullscreen(None);
             }
-            Key::Named(NamedKey::F3) if self.find_open => {
-                self.send_find(!shift, true);
+            Key::Named(NamedKey::F3) => {
+                if self.find.open {
+                    self.send_find(!shift, true);
+                } else {
+                    self.open_find();
+                }
                 return;
             }
             Key::Named(NamedKey::Escape) if self.print_shown() && !self.url_focus => {
                 return self.close_print();
             }
             Key::Named(NamedKey::Escape) => {
-                if self.find_open && !self.url_focus {
+                if self.find.open && !self.url_focus {
                     self.close_find();
                     return;
                 }
@@ -2542,7 +2560,7 @@ impl App {
             }
             return;
         }
-        if self.find_open {
+        if self.find.typing() {
             if self.find_key(&ev) {
                 self.redraw();
             }
@@ -2841,6 +2859,7 @@ impl App {
                     2.0,
                     Color::rgba(0, 0, 0, 70),
                 );
+                self.paint_find_marks(p, card);
                 p.c.set_clip(clip);
             }
             self.devtools_paint_paused(p, card);
@@ -3085,16 +3104,20 @@ impl App {
             };
             let color = if t.url() == HOME { th.dim } else { th.text };
             let mut x = url.x + pad;
-            if t.url().starts_with("https://") && site.suspect.is_none() {
+            let conn = self.connection(t);
+            if conn == connection::Conn::Secure && site.suspect.is_none() {
                 x += self.paint_lock(p, x, url.y + url.h / 2.0, now);
-            } else if t.url().starts_with("http") {
-                // Conexão não segura, ou nome que imita outro site: aviso
-                // âmbar (abre o painel do site).
+            } else if let Some(icon) = conn.icon() {
+                // Nome que imita outro site vale o aviso da conexão ruim.
+                let (icon, col) = match site.suspect {
+                    Some(_) => (Icon::Warning, th.danger()),
+                    None => (icon, conn.color(&th)),
+                };
                 icons::draw(
                     p,
-                    Icon::Warning,
+                    icon,
                     Rect::new(x - 1.0, url.y + url.h / 2.0 - 7.5, 15.0, 15.0),
-                    th.warning(),
+                    col,
                     &icons::IconState::IDLE,
                     now,
                 );
@@ -3276,6 +3299,7 @@ impl App {
         // Notificações, pulso dos downloads e painéis: o próprio prazo.
         let extra = [
             self.extras_deadline(),
+            self.fs_note_deadline(),
             self.shot_deadline(),
             self.fill_deadline(),
             self.picker_deadline(),
@@ -3436,7 +3460,11 @@ impl App {
 impl App {
     /// Roda do mouse: captura de tela, painel ou página, nessa ordem.
     fn on_wheel(&mut self, dy: f32, smooth: bool) {
-        if self.picker_wheel(dy) || self.fill_wheel(dy) || self.sheet_wheel(dy) {
+        if self.menu_wheel(dy)
+            || self.picker_wheel(dy)
+            || self.fill_wheel(dy)
+            || self.sheet_wheel(dy)
+        {
             return;
         }
         if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
@@ -3539,6 +3567,7 @@ impl App {
         // Interface do navegador desenhada sobre o cartão.
         let occluders: Vec<[f32; 4]> = [
             self.find_bar_rect(),
+            self.fs_note_rect(),
             self.autocomplete_rect(),
             self.menu_area(),
             // Na captura o vídeo protegido aparece como vai sair: preto.
@@ -3568,176 +3597,16 @@ impl App {
 }
 
 impl App {
-    fn find_bar_rect(&self) -> Option<Rect> {
-        if !self.find_open {
-            return None;
-        }
-        let card = self.geom().card;
-        let w = 310.0f32.min((card.w - 24.0).max(180.0));
-        Some(Rect::new(card.right() - w - 12.0, card.y + 12.0, w, 38.0))
-    }
-
-    fn send_find(&mut self, forward: bool, step: bool) {
-        if self.tabs.is_empty() {
-            return;
-        }
-        let query = self.find_query.clone();
-        if let Some(h) = self
-            .tabs
-            .active_mut()
-            .content
-            .as_mut()
-            .and_then(|c| c.host.as_mut())
-        {
-            h.send(&ToRenderer::Find {
-                query,
-                forward,
-                step,
-            });
-        }
-    }
-
-    fn close_find(&mut self) {
-        self.find_open = false;
-        self.find_current = 0;
-        self.find_total = 0;
-        if !self.tabs.is_empty() {
-            if let Some(h) = self
-                .tabs
-                .active_mut()
-                .content
-                .as_mut()
-                .and_then(|c| c.host.as_mut())
-            {
-                h.send(&ToRenderer::Find {
-                    query: String::new(),
-                    forward: true,
-                    step: false,
-                });
-            }
-        }
-        self.redraw();
-    }
-
-    fn find_key(&mut self, ev: &KeyEvent) -> bool {
-        let ctrl = self.mods.control_key() || self.mods.super_key();
-        let shift = self.mods.shift_key();
-        let mut changed = false;
-        match &ev.logical_key {
-            Key::Named(NamedKey::Enter) => {
-                self.send_find(!shift, true);
-                return false;
-            }
-            Key::Named(NamedKey::Escape) => {
-                self.close_find();
-                return false;
-            }
-            Key::Named(NamedKey::Backspace) => {
-                if let Some((i, _)) = self.find_query[..self.find_cursor]
-                    .char_indices()
-                    .next_back()
-                {
-                    self.find_query.replace_range(i..self.find_cursor, "");
-                    self.find_cursor = i;
-                    changed = true;
-                }
-            }
-            Key::Named(NamedKey::Delete) => {
-                if let Some(ch) = self.find_query[self.find_cursor..].chars().next() {
-                    let end = self.find_cursor + ch.len_utf8();
-                    self.find_query.replace_range(self.find_cursor..end, "");
-                    changed = true;
-                }
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                if let Some((i, _)) = self.find_query[..self.find_cursor]
-                    .char_indices()
-                    .next_back()
-                {
-                    self.find_cursor = i;
-                }
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                if let Some(ch) = self.find_query[self.find_cursor..].chars().next() {
-                    self.find_cursor += ch.len_utf8();
-                }
-            }
-            Key::Named(NamedKey::Home) => self.find_cursor = 0,
-            Key::Named(NamedKey::End) => self.find_cursor = self.find_query.len(),
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
-                if let Some(clip) = rush_sys::clipboard_get() {
-                    let clean: String = clip.chars().filter(|ch| !ch.is_control()).collect();
-                    self.find_query.insert_str(self.find_cursor, &clean);
-                    self.find_cursor += clean.len();
-                    changed = true;
-                }
-            }
-            _ => {
-                let Some(text) = ev.text.as_ref().filter(|_| !ctrl) else {
-                    return false;
-                };
-                let insert: String = text.chars().filter(|c| !c.is_control()).collect();
-                if insert.is_empty() {
-                    return false;
-                }
-                self.find_query.insert_str(self.find_cursor, &insert);
-                self.find_cursor += insert.len();
-                changed = true;
-            }
-        }
-        if changed {
-            self.send_find(true, false);
-        }
-        true
-    }
-
     fn paint_overlays(&self, p: &mut Painter, _g: &Geom) {
-        let th = self.cfg.theme;
         let now = Instant::now();
         // 1. Autocomplete dropdown da barra de endereço.
         self.paint_omnibox(p);
 
         // 2. Barra flutuante de busca na página (Ctrl+F).
-        if let Some(fb) = self.find_bar_rect() {
-            p.rrect(
-                Rect::new(fb.x - 1.0, fb.y - 1.0, fb.w + 2.0, fb.h + 2.0),
-                11.0,
-                th.outline,
-            );
-            p.rrect(fb, 10.0, th.popup);
-            let f = FontSpec::new(12.5);
-            let count = if self.find_query.is_empty() {
-                String::new()
-            } else {
-                format!("{} / {}", self.find_current, self.find_total)
-            };
-            let cf = FontSpec::new(11.5);
-            let cw = if count.is_empty() {
-                0.0
-            } else {
-                p.measure(&count, cf) + 8.0
-            };
-            let text_w = (fb.w - 112.0 - cw).max(40.0);
-            let tx = fb.x + 30.0;
-            let phys = Rect::new(tx * p.s, fb.y * p.s, text_w * p.s, fb.h * p.s);
-            p.c.set_clip(phys);
-            let before = p.measure(&self.find_query[..self.find_cursor], f);
-            let shift = (before - text_w + 4.0).max(0.0);
-            if self.find_query.is_empty() {
-                p.text_in(fb, tx, "Localizar na página…", f, th.dim);
-            } else {
-                p.text_in(fb, tx - shift, &self.find_query, f, th.text);
-            }
-            let cx = tx + before - shift;
-            p.rect(Rect::new(cx, fb.y + 9.0, 1.2, fb.h - 18.0), th.accent);
-            p.c.reset_clip();
-            if !count.is_empty() {
-                p.text_in(fb, fb.right() - 82.0 - cw, &count, cf, th.dim);
-            }
-            self.paint_find_icons(p, fb, now);
-        }
+        self.paint_find(p, now);
+        self.paint_fs_note(p);
 
-        // 4. Cartão de permissão, pop-ups, editor de favorito, painéis.
+        // 3. Cartão de permissão, pop-ups, editor de favorito, painéis.
         self.paint_extras(p);
     }
 }
@@ -3851,24 +3720,9 @@ mod tests {
             t.scroll_y = 240.0;
             t.title = "Página B".into();
             t.content = Some(TabContent {
-                article: false,
-                host: None,
-                next: None,
-                shown: false,
                 page_h: 1200.0,
-                stats: PageStats::default(),
-                crashed: None,
-                hung: false,
                 discarded: true,
-                last_active: 1,
-                zoom: 1.0,
-                favicon: None,
-                opener: None,
-                child_no: 0,
-                dialogs: Default::default(),
-                videos: Vec::new(),
-                devtools: None,
-                frames: Default::default(),
+                ..TabContent::fresh(1, 1.0)
             });
         }
         let t = tabs.get_mut(id).unwrap();

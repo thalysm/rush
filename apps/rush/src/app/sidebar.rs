@@ -7,7 +7,8 @@
 //! As abas são pintadas e animadas pela HUD (`hud.rs`); aqui só a posição de
 //! cada uma ([`App::layout_tabs`]), os alvos e o arrasto.
 
-use super::panels::{folder_icon, Field, MenuAction, MenuItem, TabDrag};
+use super::field::Field;
+use super::panels::{folder_icon, MenuAction, MenuItem, TabDrag};
 use super::*;
 use crate::bookmarks;
 use crate::icons::IconState;
@@ -29,6 +30,8 @@ pub(super) enum XHit {
     /// Favorito ou pasta da barra.
     Bookmark(u64),
     Workspace(u64),
+    /// Nome do espaço atual (abre o menu dele).
+    WorkspaceName,
     WorkspaceAdd,
     /// Rodapé: 0 histórico, 1 favoritos, 2 captura de tela.
     Shortcut(u8),
@@ -190,6 +193,9 @@ impl App {
         if let Some((_, id)) = side.ws.iter().find(|(r, _)| r.contains(x, y)) {
             return Some(XHit::Workspace(*id));
         }
+        if side.ws_label.contains(x, y) {
+            return Some(XHit::WorkspaceName);
+        }
         if side.ws_add.contains(x, y) {
             return Some(XHit::WorkspaceAdd);
         }
@@ -291,6 +297,10 @@ impl App {
                 }
             }
             XHit::Workspace(id) => self.switch_workspace(id),
+            XHit::WorkspaceName => {
+                let r = self.side(&self.geom()).ws_label;
+                self.workspace_menu(self.tabs.group(), r.x, r.y);
+            }
             XHit::WorkspaceAdd => {
                 let id = self.x.ws.add("");
                 self.cfg.mark_session();
@@ -302,7 +312,7 @@ impl App {
                     .map(|w| w.name.clone())
                     .unwrap_or_default();
                 self.close_panels();
-                self.x.ws_rename = Some((id, Field::new(&name)));
+                self.x.ws_rename = Some((id, Field::selected(&name)));
             }
             XHit::MainMenu => {
                 let r = self.side(&self.geom()).menu;
@@ -565,7 +575,7 @@ impl App {
                     .get(id)
                     .map(|w| w.name.clone())
                     .unwrap_or_default();
-                self.x.ws_rename = Some((id, Field::new(&name)));
+                self.x.ws_rename = Some((id, Field::selected(&name)));
             }
             MenuAction::ColorWorkspace(id) => {
                 self.x.ws.cycle_color(id);
@@ -949,8 +959,16 @@ impl App {
             }
         }
         if let Some(w) = self.x.ws.get(cur) {
-            let t = p.ellipsize(&w.name, f, side.ws_label.w);
-            p.text_in(side.ws_label, side.ws_label.x, &t, f, th.text);
+            let t = p.ellipsize(&w.name, f, side.ws_label.w - 8.0);
+            if xh == Some(XHit::WorkspaceName) {
+                let w = (p.measure(&t, f) + 12.0).min(side.ws_label.w);
+                p.rrect(
+                    Rect::new(side.ws_label.x - 4.0, side.ws_label.y + 2.0, w, 24.0),
+                    7.0,
+                    th.hover,
+                );
+            }
+            p.text_in(side.ws_label, side.ws_label.x + 2.0, &t, f, th.text);
         }
         let hov = |h: XHit| xh == Some(h);
         let state = |on: bool| IconState {

@@ -4,7 +4,8 @@
 
 use rush_core::display_host;
 
-use super::panels::{panel_bg, Field, FieldKey, MenuAction, MenuItem};
+use super::field::{Field, FieldKey};
+use super::panels::{panel_bg, MenuAction, MenuItem};
 use super::*;
 use crate::omnibox::{fold, OpenTab};
 
@@ -23,8 +24,7 @@ pub(super) struct Finder {
 
 impl Finder {
     pub fn insert(&mut self, s: &str) {
-        self.field.text.insert_str(self.field.cursor, s);
-        self.field.cursor += s.len();
+        self.field.insert(s);
         (self.sel, self.top) = (0, 0);
     }
 }
@@ -243,11 +243,10 @@ impl App {
     }
 
     pub(super) fn finder_key(&mut self, ev: &KeyEvent) -> bool {
-        let ctrl = self.mods.control_key() || self.mods.super_key();
         let Some(f) = self.x.finder.as_mut() else {
             return false;
         };
-        match f.field.key(ev, ctrl) {
+        match f.field.key(ev, self.mods) {
             FieldKey::Escape => self.x.finder = None,
             FieldKey::Enter => {
                 let i = f.sel;

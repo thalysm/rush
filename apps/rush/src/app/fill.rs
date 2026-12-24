@@ -461,7 +461,7 @@ impl App {
             self.x.fill.asked = None;
             return;
         }
-        if self.tabs.is_empty() || self.url_focus || self.find_open {
+        if self.tabs.is_empty() || self.url_focus || self.find.typing() {
             return;
         }
         let Some(f) = self.x.fill.fields.get(&self.tabs.active().id) else {
@@ -817,7 +817,7 @@ impl App {
             return true;
         }
         // Seta para baixo num campo em foco abre o menu.
-        if *k == NamedKey::ArrowDown && plain && !self.url_focus && !self.find_open {
+        if *k == NamedKey::ArrowDown && plain && !self.url_focus && !self.find.typing() {
             if self.tabs.is_empty() || self.x_has_field() {
                 return false;
             }
