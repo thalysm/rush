@@ -365,8 +365,7 @@
   [SRP, G.Document.prototype].forEach(function (p) {
     methods(p, {
       elementFromPoint: function (x, y) { return this !== D && !isShadow(this) ? null : hitIn(this, x, y); },
-      elementsFromPoint: function (x, y) { return this !== D && !isShadow(this) ? [] : hitsIn(this, x, y); },
-      getAnimations: function () { return []; }
+      elementsFromPoint: function (x, y) { return this !== D && !isShadow(this) ? [] : hitsIn(this, x, y); }
     });
   });
   def(SRP, 'getSelection', function () { return D.getSelection(); });

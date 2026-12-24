@@ -2425,7 +2425,7 @@ impl Renderer {
         let Some(js) = p.js.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
         let live_boxes = p.live.is_some();
-        if let Some(live) = &p.live {
+        if let Some(live) = &mut p.live {
             js.sync_animated(live, now);
         }
         js.set_frame_interval(self.clock.interval);

@@ -337,6 +337,10 @@ pub(crate) enum Task {
     DynImportCheck(usize, String),
     /// Um `import()` dinâmico pode ser resolvido/rejeitado.
     DynImport(usize),
+    /// Evento de animação ou transição do CSS.
+    Anim(rush_engine::live::AnimEvent),
+    /// Um objeto de `getAnimations()` terminou (ou foi cancelado).
+    AnimDone(u64, bool),
     /// Um `<iframe loading=lazy>` chegou perto da janela.
     Frame(NodeId),
 }
@@ -847,6 +851,7 @@ pub(crate) struct State {
     pub blobs: rush_engine::blob::Owned,
     /// `blob:` que cada `<img>` segura: a página pode revogar a URL no
     /// `load`, e a imagem só é lida depois (no layout ou no `drawImage`).
+    pub(crate) anims: crate::anims::Anims,
     pub(crate) imgs: crate::imgs::Imgs,
     pub(crate) img_blobs: rush_dom::NodeMap<rush_engine::blob::Hold>,
     /// Imagens da página, emprestadas enquanto o JS roda.
@@ -1038,6 +1043,7 @@ impl State {
             input_files: rush_dom::NodeMap::default(),
             files_seq: 0,
             blobs: Default::default(),
+            anims: Default::default(),
             imgs: Default::default(),
             img_blobs: rush_dom::NodeMap::default(),
             images: Default::default(),

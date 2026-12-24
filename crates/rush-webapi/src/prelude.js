@@ -272,6 +272,15 @@
   def(ETP, 'constructor', EventTarget);
   G.EventTarget = EventTarget;
 
+  // Eventos de animação que só saem se alguém ouvir (anims.rs): 1 para os das
+  // transições, 2 para os das animações. Os `webkit*` são os nomes antigos.
+  var ANIM_BITS = Object.create(null), OLD_ANIM_NAMES = Object.create(null);
+  ['run', 'start', 'end', 'cancel'].forEach(function (k) { ANIM_BITS['transition' + k] = 1; });
+  ['start', 'iteration', 'end', 'cancel'].forEach(function (k) { ANIM_BITS['animation' + k] = 2; });
+  [['transitionend', 'webkitTransitionEnd'], ['animationstart', 'webkitAnimationStart'], ['animationiteration', 'webkitAnimationIteration'], ['animationend', 'webkitAnimationEnd']].forEach(function (p) {
+    OLD_ANIM_NAMES[p[0]] = p[1];
+    ANIM_BITS[p[1]] = ANIM_BITS[p[0]];
+  });
   var PASSIVE_DEFAULT = { wheel: 1, mousewheel: 1, touchstart: 1, touchmove: 1 };
   function lsOf(t, make) {
     var m = t.__ls;
@@ -292,6 +301,7 @@
       }
       if (signal && signal.aborted) return;
       type = String(type);
+      if (ANIM_BITS[type]) N.watchAnim(ANIM_BITS[type]);
       var m = lsOf(t, true);
       var list = m[type] || (m[type] = []);
       for (var i = 0; i < list.length; i++) if (list[i].cb === cb && list[i].capture === capture) return;
@@ -406,6 +416,14 @@
         else if (r === true && s.type === 'error' && t === G) e.preventDefault();
       }
     }
+    if (!list && s.trusted && m && OLD_ANIM_NAMES[s.type]) {
+      // Quem só ouve o nome antigo recebe o evento com ele.
+      var name = s.type;
+      if (!m[s.type = OLD_ANIM_NAMES[name]] || typeof h === 'function') { s.type = name; return; }
+      invoke(t, e, s, capture);
+      s.type = name;
+      return;
+    }
     if (!list || s.stopImm) return;
     var copy = list.slice();
     for (var i = 0; i < copy.length; i++) {
@@ -439,6 +457,7 @@
         var hs = this.__on;
         if (!hs) { hs = Object.create(null); def(this, '__on', hs); }
         hs[type] = typeof f === 'function' ? f : null;
+        if (ANIM_BITS[type]) N.watchAnim(ANIM_BITS[type]);
       }
     });
   }
@@ -2550,14 +2569,11 @@
       }
       return a;
     },
-    getAnimations: function () {
-      var el = this;
-      return waapiAnims.filter(function (a) { return a._el === el; });
-    },
     requestPointerLock: function () {},
     checkVisibility: function () { return !!N.rect(this); },
     computedStyleMap: function () { return { get: function () { return null; } }; }
   });
+  // @dom:animacoes@ (anims.js: eventos e objetos das animações do CSS)
   // @dom:canvas@
   // @dom:webgl@
   function canvasDim(el, attr, defVal) {
@@ -3329,6 +3345,8 @@
       callListener(function () { return o._cb.call(o, recs, o); }, o);
     },
     afterLayout: afterLayout,
+    animEvent: animEvent,
+    animDone: animDone,
     idleDeadline: idleDeadline,
     workerDispatch: workerDispatch,
     workerReceive: workerReceive,

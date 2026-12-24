@@ -21,6 +21,7 @@
 //!   [`WebRuntime::run_animation_frame`], [`WebRuntime::click`]...), e
 //!   [`WebRuntime::next_wake_time`] diz quando acordar.
 
+mod anims;
 mod autofill;
 mod canvas;
 mod cng;
@@ -312,6 +313,7 @@ impl WarmRuntime {
             //chega ao motor de mídia.
             let nodes = s.doc.deep_nodes();
             imgs::discover(s, &nodes);
+            anims::discover(s, &nodes);
             let media: Vec<_> = nodes
                 .into_iter()
                 .filter(|&n| {
@@ -792,6 +794,37 @@ impl WebRuntime {
     /// Valores animados neste quadro, para o `getComputedStyle`.
     pub fn set_animated(&mut self, animated: rush_dom::NodeMap<rush_style::anim::Shown>) {
         self.st_mut().animated = animated;
+    }
+
+    /// Que eventos de animação a página ouve (`now`: a linha do tempo do
+    /// motor). `None`: nenhum.
+    pub fn anim_interest(&self, now: f64) -> Option<rush_engine::live::Interest> {
+        self.st().anims.interest(now)
+    }
+
+    /// Eventos de animação a entregar na próxima rodada.
+    pub fn animation_events(&mut self, events: Vec<rush_engine::live::AnimEvent>) {
+        let s = self.st_mut();
+        s.tasks.extend(events.into_iter().map(Task::Anim));
+    }
+
+    /// As animações e transições do CSS em curso, para o `getAnimations()`.
+    pub fn set_effects(&mut self, effects: Vec<rush_engine::live::Effect>, now: f64) {
+        anims::sync(self.st_mut(), effects, now);
+    }
+
+    /// Comandos da página para as animações do CSS (`pause()`, `finish()`...).
+    pub fn take_anim_commands(&mut self) -> Vec<(NodeId, u64, rush_engine::live::Control)> {
+        self.st_mut().anims.take_commands()
+    }
+
+    pub fn has_anim_commands(&self) -> bool {
+        self.st().anims.has_commands()
+    }
+
+    /// Fim da próxima animação que a página acompanha por objeto.
+    pub fn next_anim_end(&self) -> Option<f64> {
+        self.st().anims.next_end()
     }
 
     /// As caixas do último [`WebRuntime::layout`] valem para o documento
@@ -2210,6 +2243,8 @@ fn run_task(rt: &mut Runtime, task: Task) {
                 dom::fire(rt, target, kind, bubbles);
             }
         }
+        Task::Anim(e) => anims::fire(rt, &e),
+        Task::AnimDone(id, finished) => anims::done(rt, id, finished),
         Task::Frame(n) => with(|s| frames::open_now(s, n)),
         Task::Net(cb, result) => {
             let f = rt.rooted(cb);

@@ -582,6 +582,9 @@ fn attr_changed(s: &mut State, id: NodeId, name: &str, old: Option<&str>, new: O
         "async" if new.is_some() && s.doc.is_tag(id, "script") => {
             s.async_unforced.insert(id);
         }
+        _ if name.starts_with("onanimation") || name.starts_with("ontransition") => {
+            crate::anims::attribute(s, name)
+        }
         "name" if s.doc.is_tag(id, "slot") => nodes::note_slots(s, id, None),
         "name" => nodes::index_name_change(s, id, old, new),
         _ => {}

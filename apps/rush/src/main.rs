@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod adblock;
+mod anim_events;
 mod app;
 mod autofill;
 mod bookmarks;

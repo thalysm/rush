@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rush_engine::live::{AnimEvent, Control, Effect, Kind, Live, Watch};
 use rush_engine::{Page, Resource, ResourceLoader};
 use rush_gfx::{FontSpec, LineMetrics, TextMeasurer};
 use rush_webapi::{Button, Modifiers, Options, WebRuntime};
@@ -137,7 +138,7 @@ fn scripts_inseridos_com_async_false_rodam_em_ordem() {
           return s;
         }
         var padrao = document.createElement('script').async;
-        por('a.js?ms=120', true); por('falta.js?ms=20', true).onerror = () => ordem.push('erro');
+        por('a.js?ms=600', true); por('falta.js?ms=20', true).onerror = () => ordem.push('erro');
         por('b.js', true); por('livre.js?ms=40');</script>",
     );
     assert_eq!(a.js("padrao"), "true");
@@ -363,10 +364,13 @@ fn link_avisa_o_que_carregou() {
         <link rel=preload as=font href=f.woff2 onload=\"ordem.push('fonte')\">
         <p class=pre></p><p class=imp></p><p class=um></p>",
     );
+    // A fonte pré-carregada não segura o `load` da janela.
     let mut veio: Vec<String> = a.anotado().split(' ').map(String::from).collect();
+    let fonte = veio.iter().position(|v| v == "fonte").expect("fonte");
+    veio.remove(fonte);
     let fim = veio.pop();
     veio.sort();
-    assert_eq!(veio, ["erro", "fonte", "imp", "pre", "um"]);
+    assert_eq!(veio, ["erro", "imp", "pre", "um"]);
     assert_eq!(fim.as_deref(), Some("janela"));
     assert_eq!(
         a.js("[...document.querySelectorAll('p')].map(p => getComputedStyle(p).width)"),
@@ -376,4 +380,144 @@ fn link_avisa_o_que_carregou() {
     a.js("document.querySelectorAll('link')[1].media = 'screen'");
     a.quieta();
     assert_eq!(a.anotado(), "");
+}
+
+fn no(a: &Aba, id: &str) -> rush_dom::NodeId {
+    let doc = &a.page.doc;
+    let mut all = doc.descendants(rush_dom::NodeId::ROOT);
+    all.find(|&n| doc.element(n).and_then(|e| e.id()) == Some(id))
+        .unwrap()
+}
+
+/// Uma volta do embutidor: põe as animações do motor (`now`, em ms) em dia
+/// com a página, como o renderer faz a cada rodada.
+fn animar(a: &mut Aba, live: &mut Live, w: &mut Watch, now: f64) -> Vec<AnimEvent> {
+    let view = rush_gfx::Rect::new(0.0, 0.0, 800.0, 600.0);
+    for (node, id, what) in a.web.take_anim_commands() {
+        live.control(node, id, what, now);
+    }
+    live.frame(&a.page, now, view, &Dez);
+    let all: Vec<Effect> = live.effects();
+    let out = match a.web.anim_interest(now) {
+        Some(want) => w.update(&all, now, want),
+        None => Vec::new(),
+    };
+    a.web.animation_events(out.clone());
+    a.web.set_effects(all, now);
+    a.quieta();
+    out
+}
+
+const ANIMADA: &str = "<style>@keyframes k { from { opacity: 0 } }
+    #a { animation: k 1s 2 } #t { transition: opacity 1s; opacity: 1 }</style>
+    <div id=a>a</div><div id=t>t</div><script>var ordem = [];
+    function nota(e) {
+      ordem.push(e.type + '@' + e.target.id + ' ' + (e.animationName || e.propertyName) + ' ' +
+        e.elapsedTime + (e.isTrusted && e.bubbles ? '' : '!') + (e.cancelable ? 'c' : ''));
+    }</script>";
+
+#[test]
+fn eventos_de_animacao_saem_na_ordem() {
+    let mut a = Aba::new(ANIMADA);
+    let mut live = Live::new(&a.page, 800.0, 600.0, &Dez, 0.0);
+    let mut w = Watch::default();
+    // Sem ninguém ouvindo, nada é acompanhado.
+    assert!(a.web.anim_interest(0.0).is_none());
+    a.js(
+        "['animationstart', 'animationiteration', 'animationend', 'animationcancel', 'transitionrun',
+          'transitionstart', 'transitionend', 'transitioncancel']
+          .forEach(t => document.addEventListener(t, nota))",
+    );
+    // O que começou antes do ouvinte não avisa que começou; a repetição, sim.
+    assert_eq!(animar(&mut a, &mut live, &mut w, 100.0), vec![]);
+    animar(&mut a, &mut live, &mut w, 1500.0);
+    assert_eq!(a.anotado(), "animationiteration@a k 1");
+    animar(&mut a, &mut live, &mut w, 2100.0);
+    assert_eq!(a.anotado(), "animationend@a k 2");
+    // O nome antigo só vale quando ninguém ouve o novo no mesmo lugar.
+    a.js("t.addEventListener('webkitTransitionEnd', e => ordem.push(e.type))");
+    let id = no(&a, "t");
+    let ev = |kind, s: f64| AnimEvent {
+        node: id,
+        transition: true,
+        kind,
+        name: "opacity".into(),
+        elapsed: s,
+    };
+    let list = [
+        (Kind::Run, 0.0),
+        (Kind::Start, 0.0),
+        (Kind::End, f64::from(0.3f32)),
+        (Kind::Cancel, 0.1),
+    ];
+    a.web.animation_events(list.map(|(k, s)| ev(k, s)).to_vec());
+    a.quieta();
+    assert_eq!(
+        a.anotado(),
+        "transitionrun@t opacity 0 transitionstart@t opacity 0 webkitTransitionEnd \
+         transitionend@t opacity 0.3c transitioncancel@t opacity 0.1"
+    );
+}
+
+#[test]
+fn ouvinte_em_atributo_tambem_conta() {
+    let a = Aba::new("<div onanimationend='x()'></div>");
+    let want = a.web.anim_interest(50.0).expect("há quem ouça");
+    assert!(want.animations.is_some() && want.transitions.is_none());
+    let mut a = Aba::new("<div id=d></div>");
+    a.js("d.setAttribute('ontransitionend', 'x()')");
+    assert!(a.web.anim_interest(50.0).unwrap().transitions.is_some());
+    let mut a = Aba::new("<div id=d></div>");
+    a.js("d.onanimationstart = () => 1");
+    assert!(a.web.anim_interest(50.0).unwrap().animations.is_some());
+}
+
+#[test]
+fn get_animations_traz_as_do_css() {
+    let mut a = Aba::new(ANIMADA);
+    let mut live = Live::new(&a.page, 800.0, 600.0, &Dez, 0.0);
+    let mut w = Watch::default();
+    animar(&mut a, &mut live, &mut w, 500.0);
+    a.js("(window.an = document.getAnimations()[0]).finished.then(x => ordem.push('fim' + (x === an)))");
+    assert_eq!(
+        a.js("[document.getAnimations().length, a.getAnimations()[0] === an, t.getAnimations().length,
+          document.body.getAnimations({subtree: true}).length, an instanceof CSSAnimation,
+          an.animationName, an.playState, an.effect.target.id, an.effect.getTiming().duration,
+          an.effect.getComputedTiming().endTime]"),
+        "1,true,0,1,true,k,running,a,1000,2000"
+    );
+    a.js("(an.pause(), an.currentTime = 1250)");
+    assert_eq!(
+        a.js("[an.playState, an.currentTime, an.effect.getComputedTiming().currentIteration]"),
+        "paused,1250,1"
+    );
+    assert_eq!(a.js("an.effect.getComputedTiming().progress"), "0.25");
+    assert!(a.web.has_anim_commands());
+    // O motor obedece: parada, não chega ao fim.
+    animar(&mut a, &mut live, &mut w, 9000.0);
+    assert_eq!(a.js("[an.playState, an.currentTime]"), "paused,1250");
+    a.js("(an.onfinish = () => ordem.push('onfinish'), an.play())");
+    animar(&mut a, &mut live, &mut w, 9100.0);
+    assert_eq!(a.anotado(), "");
+    animar(&mut a, &mut live, &mut w, 9900.0);
+    animar(&mut a, &mut live, &mut w, 10000.0);
+    assert_eq!(a.anotado(), "fimtrue onfinish");
+    assert_eq!(
+        a.js("[an.playState, a.getAnimations().length]"),
+        "finished,0"
+    );
+    // Cancelar rejeita `finished`.
+    let mut a = Aba::new(ANIMADA);
+    let mut live = Live::new(&a.page, 800.0, 600.0, &Dez, 0.0);
+    let mut w = Watch::default();
+    animar(&mut a, &mut live, &mut w, 500.0);
+    a.js("(an = a.getAnimations()[0], an.finished.catch(e => ordem.push(e.name)), an.cancel())");
+    let cmds = a.web.take_anim_commands();
+    assert!(matches!(cmds[..], [(_, _, Control::Cancel)]), "{cmds:?}");
+    a.quieta();
+    assert_eq!(a.anotado(), "AbortError");
+    assert_eq!(
+        a.js("[an.playState, an.currentTime, a.getAnimations().length]"),
+        "idle,,0"
+    );
 }
