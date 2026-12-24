@@ -14,7 +14,7 @@
 //! N wheel DY [DX] [mods]  roda do mouse (dentes)
 //! N action NOME        ação de atalho (`new_window`; ver `shortcuts.rs`)
 //! N vk CÓDIGO          tecla por código virtual do Windows (13: Enter)
-//! N over X Y           algo arrastado de fora passa por ali
+//! N over X Y [arq:C:\\x.png]  algo arrastado de fora passa por ali
 //! N drop X Y ENDEREÇO  solta um link, ou um arquivo (`arq:C:\\x.html`)
 //! N down X Y           aperta o botão esquerdo e segura;  N up X Y: solta
 //! N key COMBINAÇÃO     tecla ou atalho (`Ctrl+Shift+S`; `Insert` vale Esc)
