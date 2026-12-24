@@ -513,6 +513,14 @@ impl WebRuntime {
         }
     }
 
+    /// Para o relógio da página: daqui em diante ele só anda por
+    /// [`WebRuntime::advance_clock`]. É como os testes não dependem da carga
+    /// da máquina.
+    pub fn hold_clock(&mut self) {
+        let s = self.st_mut();
+        s.held_ms = Some(s.now() - s.skew_ms);
+    }
+
     /// Recolhe as respostas de rede já chegadas (viram tarefas).
     fn poll_network(&mut self) {
         let s = self.st_mut();
@@ -660,9 +668,9 @@ impl WebRuntime {
         }
         self.st_mut().last_frame = now;
         self.inside(page, |rt| {
-            let (cbs, now) = with(|s| {
+            let cbs = with(|s| {
                 s.stats.frames += 1;
-                (std::mem::take(&mut s.raf), s.now())
+                std::mem::take(&mut s.raf)
             });
             for (_, r) in cbs {
                 let f = rt.rooted(r);

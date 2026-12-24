@@ -624,6 +624,10 @@ fn animation_frames_follow_the_page_clock() {
         &[],
     );
     settle(&mut page, &mut web);
+    // Com o relógio de verdade, as 50 voltas numa máquina cheia passam de um
+    // quadro.
+    web.hold_clock();
+    web.run_animation_frame(&mut page);
     let before = eval(&mut page, &mut web, "frames_n");
     // Sem o relógio andar, nenhum quadro novo.
     for _ in 0..50 {

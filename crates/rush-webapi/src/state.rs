@@ -668,6 +668,8 @@ pub(crate) struct State {
     pub time_origin: Instant,
     /// Adiantamento do relógio virtual (o modo sem janela pula esperas).
     pub skew_ms: f64,
+    /// Relógio parado neste instante (ver `WebRuntime::hold_clock`).
+    pub held_ms: Option<f64>,
     /// Relógio do último quadro de animação (ms; quadros a ~60 Hz).
     pub last_frame: f64,
     /// Intervalo mínimo entre quadros de animação (ver
@@ -949,6 +951,7 @@ impl State {
             dark: false,
             time_origin: Instant::now(),
             skew_ms: 0.0,
+            held_ms: None,
             last_frame: f64::NEG_INFINITY,
             sheet_keys: Vec::new(),
             sheet_store: HashMap::new(),
@@ -1075,7 +1078,8 @@ impl State {
 
     /// Milissegundos desde a origem do tempo (`performance.now()`).
     pub fn now(&self) -> f64 {
-        self.time_origin.elapsed().as_secs_f64() * 1000.0 + self.skew_ms
+        let real = || self.time_origin.elapsed().as_secs_f64() * 1000.0;
+        self.held_ms.unwrap_or_else(real) + self.skew_ms
     }
 
     pub fn log(&mut self, msg: &str) {
