@@ -511,10 +511,12 @@
   var device = N.device();
   G.devicePixelRatio = device[1];
   var vp = function (i) { return function () { return N.viewport()[i]; }; };
-  getter(G, 'innerWidth', vp(0));
-  getter(G, 'innerHeight', vp(1));
-  getter(G, 'outerWidth', vp(0));
-  getter(G, 'outerHeight', function () { return N.viewport()[1] + 85; });
+  // Inteiros (`long`), mesmo com zoom.
+  var size = function (i) { return function () { return Math.floor(N.viewport()[i] + 0.01); }; };
+  getter(G, 'innerWidth', size(0));
+  getter(G, 'innerHeight', size(1));
+  getter(G, 'outerWidth', size(0));
+  getter(G, 'outerHeight', function () { return Math.floor(N.viewport()[1]) + 85; });
   getter(G, 'scrollX', vp(2));
   getter(G, 'scrollY', vp(3));
   getter(G, 'pageXOffset', vp(2));
