@@ -19,7 +19,7 @@ use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -157,6 +157,10 @@ pub enum InputEvent {
     },
     TextInput(String),
     Paste(String),
+    /// Colagem com html ou imagem.
+    PasteClip(Box<crate::transfer::Clip>),
+    /// Arrastar e soltar, conduzido pelo navegador.
+    Drag(crate::transfer::DragIn),
     ScrollTo(f32),
     /// Rolagem horizontal da página (a barra de baixo).
     ScrollToX(f32),
@@ -933,6 +937,9 @@ pub enum ToBrowser {
     Menu(Box<MenuAsk>),
     /// A imagem pedida com `MenuCmd::Image`.
     MenuFile(MenuFile),
+    /// Arrastar e soltar: o que a página de origem leva e o que a de baixo do
+    /// ponteiro responde.
+    Drag(crate::transfer::DragOut),
     /// Um arquivo da cópia pedida com `ToRenderer::SavePage`.
     SavedPage(SavedPage),
     /// A página não cancelou a tecla com `Ctrl` do `Input` desse número: um
@@ -1223,6 +1230,14 @@ impl ToRenderer {
                         e.u8(10);
                         e.str(s);
                     }
+                    InputEvent::PasteClip(c) => {
+                        e.u8(171);
+                        c.put(&mut e);
+                    }
+                    InputEvent::Drag(v) => {
+                        e.u8(170);
+                        v.put(&mut e);
+                    }
                     InputEvent::ScrollTo(y) => {
                         e.u8(11);
                         e.f32(*y);
@@ -1366,13 +1381,7 @@ impl ToRenderer {
             ToRenderer::FilePicked { id, files } => {
                 let mut e = Enc::new(22);
                 e.u32(*id);
-                e.len(files.len());
-                for f in files {
-                    e.str(&f.name);
-                    e.str(&f.mime);
-                    e.bytes(&f.bytes);
-                    e.u64(f.last_modified);
-                }
+                crate::transfer::put_files(&mut e, files);
                 e.finish()
             }
             ToRenderer::MediaState(st) => {
@@ -1653,6 +1662,8 @@ impl ToRenderer {
                     },
                     9 => InputEvent::TextInput(d.str(MAX_TEXT)?),
                     10 => InputEvent::Paste(d.str(MAX_BODY)?),
+                    170 => InputEvent::Drag(crate::transfer::DragIn::get(&mut d)?),
+                    171 => InputEvent::PasteClip(Box::new(crate::transfer::Clip::get(&mut d)?)),
                     11 => InputEvent::ScrollTo(d.f32_in(0.0, 1.0e9)?),
                     20 => InputEvent::ScrollToX(d.f32_in(0.0, 1.0e9)?),
                     12 => InputEvent::Compose {
@@ -1733,16 +1744,7 @@ impl ToRenderer {
             21 => ToRenderer::SetOpener(d.bool()?),
             22 => {
                 let id = d.u32()?;
-                let n = d.count(MAX_PICKED_FILES, 20)?;
-                let mut files = Vec::with_capacity(n);
-                for _ in 0..n {
-                    files.push(PickedFile {
-                        name: d.str(MAX_TEXT)?,
-                        mime: d.str(1024)?,
-                        bytes: d.bytes(MAX_PICKED_FILE_BYTES)?.to_vec(),
-                        last_modified: d.u64()?,
-                    });
-                }
+                let files = crate::transfer::get_files(&mut d)?;
                 ToRenderer::FilePicked { id, files }
             }
             23 => {
@@ -2396,6 +2398,11 @@ impl ToBrowser {
                 crate::ctxmenu::put_ask(&mut e, a);
                 e.finish()
             }
+            ToBrowser::Drag(v) => {
+                let mut e = Enc::new(170);
+                v.put(&mut e);
+                e.finish()
+            }
             ToBrowser::MenuFile(f) => {
                 let mut e = Enc::new(141);
                 crate::ctxmenu::put_file(&mut e, f);
@@ -2913,6 +2920,7 @@ impl ToBrowser {
             122 => ToBrowser::Picker(crate::picker::get_ask(&mut d)?),
             130 => ToBrowser::Dialog(crate::dialog::get_ask(&mut d)?),
             140 => ToBrowser::Menu(Box::new(crate::ctxmenu::get_ask(&mut d)?)),
+            170 => ToBrowser::Drag(crate::transfer::DragOut::get(&mut d)?),
             141 => ToBrowser::MenuFile(crate::ctxmenu::get_file(&mut d)?),
             142 => ToBrowser::SavedPage(crate::savepage::get_file(&mut d)?),
             143 => ToBrowser::KeyFree(d.u64()?),
