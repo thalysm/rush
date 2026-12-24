@@ -603,7 +603,7 @@ impl App {
                 let mut d = Json::obj();
                 d.set("done", Json::Num(done as f64));
                 d.set("total", Json::Num(total as f64));
-                self.print_send_page(event_message("print.progress", d));
+                self.print_send_page(privileged::event("print.progress", d));
             }
             PrintEvent::Finished(r) => {
                 let Some(run) = self.print.as_mut().and_then(|p| p.run.take()) else {
@@ -749,15 +749,6 @@ impl App {
             );
         }
     }
-}
-
-/// Aviso sem pedido para a página (`rushSettings.on(name, cb)`).
-fn event_message(name: &str, data: Json) -> String {
-    let mut o = Json::obj();
-    o.set("type", Json::str("event"));
-    o.set("name", Json::str(name));
-    o.set("data", data);
-    o.to_compact()
 }
 
 /// Trabalho na impressora numa thread: recebe as páginas prontas e avisa o

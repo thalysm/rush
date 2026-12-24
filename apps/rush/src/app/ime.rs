@@ -135,8 +135,8 @@ impl App {
             let w = self
                 .fonts
                 .advance(&self.url_text[..self.url_cursor], &f)
-                .min(g.url.w - 24.0);
-            Rect::new(g.url.x + 12.0 + w, g.url.y, 2.0, g.url.h)
+                .min(g.url.w - self.url_lead() - 12.0);
+            Rect::new(g.url.x + self.url_lead() + w, g.url.y, 2.0, g.url.h)
         } else {
             self.find_bar_rect().unwrap_or(g.url)
         };

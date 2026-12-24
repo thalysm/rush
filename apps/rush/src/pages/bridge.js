@@ -132,6 +132,15 @@
     // Nova aba: o texto vale como na barra de endereço; e a sessão anterior.
     search: function (text) { return post('search', { text: text }); },
     resume: function () { return post('resume'); },
+    // Sugestões do campo da nova aba, com as regras da barra de endereço:
+    // `value` é `{ items, offer }`; as do buscador vêm em `on('omni')`.
+    omni: function (text, pasted) { return post('omni', { text: text, pasted: !!pasted }); },
+    omniGo: function (item, newTab) {
+      return post('omniGo', { tab: item.tab, url: item.url, newTab: !!newTab });
+    },
+    omniCopy: function (text) { return post('omniCopy', { text: text }); },
+    omniForget: function (url, text) { return post('omniForget', { url: url, text: text }); },
+    omniAsk: function (yes, text) { return post('omniAsk', { yes: yes, text: text }); },
     // Funções de dados de about:history, about:bookmarks e about:downloads:
     // promessa com o resultado (ou rejeitada com o erro).
     call: function (method, args) {

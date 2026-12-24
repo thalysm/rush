@@ -291,6 +291,9 @@ impl App {
             "janela {i}: popup={} compacta={} {:?}",
             self.popup, self.compact, self.bounds
         );
+        if self.url_focus {
+            self.dump_omnibox();
+        }
         for (k, t) in self.tabs.iter().enumerate() {
             let mark = if k == self.tabs.active_index() {
                 '*'

@@ -3,11 +3,17 @@
 //! outros (homógrafos).
 //!
 //! Nada aqui vai à rede: as sugestões vêm dos favoritos, do histórico e das
-//! abas abertas.
+//! abas abertas. As do buscador ([`remote`]) só entram se a pessoa ligar.
 
 use std::ops::Range;
 
 use rush_core::TabId;
+
+pub mod calc;
+pub mod keyword;
+pub mod remote;
+
+use keyword::{Keyword, Local, Scope};
 
 /// De onde veio uma sugestão (decide o ícone e o que o Enter faz).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +26,28 @@ pub enum Source {
     Tab(TabId),
     Bookmark,
     History,
+    /// O resultado de uma conta: `url` é o que se copia.
+    Calc,
+    /// Entrar num atalho de busca: `url` é o que se digita.
+    Scope,
+    /// Sugestão do buscador.
+    Remote,
+}
+
+impl Source {
+    /// O nome do tipo, para a nova aba.
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Search => "search",
+            Source::Typed => "typed",
+            Source::Tab(_) => "tab",
+            Source::Bookmark => "bookmark",
+            Source::History => "history",
+            Source::Calc => "calc",
+            Source::Scope => "scope",
+            Source::Remote => "remote",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +55,23 @@ pub struct Suggestion {
     pub source: Source,
     pub url: String,
     pub title: String,
+    /// A conta como foi entendida.
+    pub note: String,
+}
+
+impl Suggestion {
+    fn new(source: Source, url: impl Into<String>, title: impl Into<String>) -> Suggestion {
+        Suggestion {
+            source,
+            url: url.into(),
+            title: title.into(),
+            note: String::new(),
+        }
+    }
+
+    fn scope(s: &Scope) -> Suggestion {
+        Suggestion::new(Source::Scope, s.key(), s.invite())
+    }
 }
 
 /// Uma aba aberta, em qualquer janela.
@@ -47,7 +92,11 @@ impl OpenTab {
     }
 }
 
+/// Linhas da lista: sozinhas, com as do buscador embaixo, e dentro de
+/// `@favoritos` e companhia.
 const MAX: usize = 7;
+const MAX_MIXED: usize = 5;
+const MAX_LOCAL: usize = 10;
 
 /// O que sobra do endereço sem o esquema e o `www.`: é assim que se digita.
 fn bare(url: &str) -> &str {
@@ -60,36 +109,112 @@ fn same_key(url: &str) -> String {
     bare(url).trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Monta a lista. `target` é para onde o Enter leva hoje e `is_search` se é
-/// uma busca; `marks` e `past` já vêm filtrados e em ordem de relevância.
-pub fn suggest(
-    query: &str,
-    target: &str,
-    is_search: bool,
-    engine: &str,
-    tabs: &[OpenTab],
-    marks: &[(String, String)],
-    past: &[(String, String)],
-) -> Vec<Suggestion> {
-    let q = query.trim();
+/// Endereço e título.
+pub type Page = (String, String);
+
+/// O que se sabe para montar a lista; `marks` e `past` já vêm filtrados e em
+/// ordem de relevância.
+#[derive(Clone, Copy, Default)]
+pub struct Ask<'a> {
+    pub text: &'a str,
+    /// Para onde o Enter leva hoje, e se é uma busca.
+    pub target: &'a str,
+    pub is_search: bool,
+    pub engine: &'a str,
+    pub keywords: &'a [Keyword],
+    /// `yt gatos` é para buscar assim mesmo.
+    pub literal: bool,
+    pub tabs: &'a [OpenTab],
+    pub marks: &'a [Page],
+    pub past: &'a [Page],
+    /// As sugestões do buscador estão ligadas, e as que já chegaram, com o
+    /// endereço da busca.
+    pub mixed: bool,
+    pub remote: &'a [Page],
+}
+
+/// A lista dentro de um atalho de busca, com `a.text` já sem ele. A primeira
+/// linha é o que o Enter faz.
+pub fn suggest_in(scope: &Scope, a: &Ask) -> Vec<Suggestion> {
+    let q = a.text.trim();
+    let page = |source, (url, title): &Page| Suggestion::new(source, url, title);
+    match scope {
+        Scope::Site(k) => {
+            let title = match q {
+                "" => format!("Abrir {}", k.name),
+                q => format!("{q} — buscar em {}", k.name),
+            };
+            let mut out = vec![Suggestion::new(Source::Search, k.search(q), title)];
+            let host = rush_core::display_host(&k.url);
+            let here = a.past.iter();
+            let here = here.filter(|(u, _)| rush_core::display_host(u) == host);
+            out.extend(here.take(MAX_MIXED).map(|p| page(Source::History, p)));
+            out
+        }
+        Scope::Local(Local::Tabs) => tab_rows(q, a.tabs).take(MAX_LOCAL).collect(),
+        Scope::Local(l) => {
+            let (source, list) = match l {
+                Local::Bookmarks => (Source::Bookmark, a.marks),
+                _ => (Source::History, a.past),
+            };
+            list.iter()
+                .take(MAX_LOCAL)
+                .map(|p| page(source, p))
+                .collect()
+        }
+    }
+}
+
+/// As abas em que todas as palavras de `q` aparecem.
+fn tab_rows<'a>(q: &str, tabs: &'a [OpenTab]) -> impl Iterator<Item = Suggestion> + 'a {
+    let words: Vec<String> = fold(q).split_whitespace().map(str::to_string).collect();
+    tabs.iter()
+        .filter(move |t| {
+            let text = fold(&format!("{} {}", t.title, t.url));
+            !t.url.starts_with("about:") && words.iter().all(|w| text.contains(w))
+        })
+        .map(|t| Suggestion::new(Source::Tab(t.id), &t.url, &t.title))
+}
+
+/// Monta a lista. A primeira linha é sempre o que o Enter faz.
+pub fn suggest(a: &Ask) -> Vec<Suggestion> {
+    let q = a.text.trim();
     if q.is_empty() {
         return Vec::new();
     }
+    let split = keyword::split(a.text, a.keywords).filter(|_| !a.literal);
+    if let Some((scope, rest)) = split {
+        return suggest_in(&scope, &Ask { text: rest, ..*a });
+    }
+    let (is_search, target) = (a.is_search, a.target);
     let low = q.to_lowercase();
-    // A primeira linha é sempre o que o Enter faz.
     let mut out = vec![if is_search {
-        Suggestion {
-            source: Source::Search,
-            url: target.into(),
-            title: format!("{q} — buscar em {engine}"),
-        }
+        let title = format!("{q} — buscar em {}", a.engine);
+        Suggestion::new(Source::Search, target, title)
     } else {
-        Suggestion {
-            source: Source::Typed,
-            url: target.into(),
-            title: bare(target).to_string(),
-        }
+        Suggestion::new(Source::Typed, target, bare(target))
     }];
+    if is_search {
+        if let Some(c) = calc::solve(q) {
+            let at = usize::from(!c.sure);
+            let mut row = Suggestion::new(Source::Calc, c.copy, c.shown);
+            row.note = c.asked;
+            out.insert(at, row);
+        }
+        match keyword::find(q, a.keywords) {
+            _ if a.literal => {}
+            Some(s @ Scope::Site(_)) => out.push(Suggestion::scope(&s)),
+            Some(s) => out.insert(0, Suggestion::scope(&s)),
+            None => {
+                let some = keyword::starting(q).into_iter().map(Scope::Local);
+                let rows: Vec<_> = some.map(|s| Suggestion::scope(&s)).collect();
+                // Só `@`: ninguém busca isso.
+                let at = if q == "@" { 0 } else { out.len() };
+                out.splice(at..at, rows);
+            }
+        }
+    }
+    let max = if a.mixed { MAX_MIXED } else { MAX };
     let mut seen: Vec<String> = if is_search {
         Vec::new()
     } else {
@@ -97,45 +222,41 @@ pub fn suggest(
     };
     let add = |s: Suggestion, seen: &mut Vec<String>, out: &mut Vec<Suggestion>| {
         let k = same_key(&s.url);
-        if out.len() < MAX && !seen.contains(&k) {
+        if out.len() < max && !seen.contains(&k) {
             seen.push(k);
             out.push(s);
         }
     };
-    let folded = fold(q);
-    let hits = |t: &OpenTab| {
-        let text = fold(&format!("{} {}", t.title, t.url));
-        folded.split_whitespace().all(|w| text.contains(w))
-    };
-    for t in tabs
-        .iter()
-        .filter(|t| !t.url.starts_with("about:") && hits(t))
-        .take(2)
-    {
-        // Mesmo que seja o endereço digitado: trocar de aba é outra coisa.
-        out.push(Suggestion {
-            source: Source::Tab(t.id),
-            url: t.url.clone(),
-            title: t.title.clone(),
-        });
-    }
-    let item = |source, (url, title): &(String, String)| Suggestion {
-        source,
-        url: url.clone(),
-        title: title.clone(),
-    };
+    // Mesmo que seja o endereço digitado: trocar de aba é outra coisa.
+    out.extend(tab_rows(q, a.tabs).take(2));
+    let item = |source, (url, title): &Page| Suggestion::new(source, url, title);
     // Quem começa com o que foi digitado passa à frente.
     let starts = |u: &str| bare(u).to_lowercase().starts_with(&low);
-    for h in past.iter().filter(|(u, _)| starts(u)).take(2) {
+    for h in a.past.iter().filter(|(u, _)| starts(u)).take(2) {
         add(item(Source::History, h), &mut seen, &mut out);
     }
-    for m in marks.iter().take(3) {
+    for m in a.marks.iter().take(3) {
         add(item(Source::Bookmark, m), &mut seen, &mut out);
     }
-    for h in past {
+    for h in a.past {
         add(item(Source::History, h), &mut seen, &mut out);
     }
+    // As do buscador chegam depois: sempre no fim, para nada mudar de lugar
+    // sob o ponteiro.
+    out.extend(a.remote.iter().map(|(u, t)| remote_row(u, t)));
     out
+}
+
+/// Uma sugestão do buscador: o endereço da busca e o texto.
+pub fn remote_row(url: &str, text: &str) -> Suggestion {
+    Suggestion::new(Source::Remote, url, text)
+}
+
+/// As sugestões de antes que ainda servem ao que se digitou desde então.
+pub fn still_fit(old: &[Page], text: &str) -> Vec<Page> {
+    let t = fold(text.trim());
+    let fits = |s: &str| fold(s).starts_with(&t) && fold(s) != t;
+    old.iter().filter(|(_, s)| fits(s)).cloned().collect()
 }
 
 /// O resto do endereço para completar no campo (`"gith"` → `"ub.com/"`) e o
@@ -464,15 +585,16 @@ mod tests {
             "https://exemplo.test/?q=github",
             "https://github.com/rush",
         ]);
-        let s = suggest(
-            "github",
-            "busca:github",
-            true,
-            "DuckDuckGo",
-            &tabs,
-            &marks,
-            &past,
-        );
+        let s = suggest(&Ask {
+            text: "github",
+            target: "busca:github",
+            is_search: true,
+            engine: "DuckDuckGo",
+            tabs: &tabs,
+            marks: &marks,
+            past: &past,
+            ..Ask::default()
+        });
         let kinds: Vec<_> = s.iter().map(|x| (x.source, x.url.as_str())).collect();
         assert_eq!(
             kinds,
@@ -487,18 +609,102 @@ mod tests {
         );
         assert!(s[0].title.contains("DuckDuckGo"));
         // Endereço digitado: não se repete no histórico.
-        let s = suggest(
-            "github.com",
-            "https://github.com",
-            false,
-            "",
-            &[],
-            &marks,
-            &past,
-        );
+        let s = suggest(&Ask {
+            text: "github.com",
+            target: "https://github.com",
+            marks: &marks,
+            past: &past,
+            ..Ask::default()
+        });
         assert_eq!(s[0].source, Source::Typed);
         assert!(!s[1..].iter().any(|x| same_key(&x.url) == "github.com"));
-        assert!(suggest("  ", "x", true, "", &tabs, &marks, &past).is_empty());
+        let blank = Ask {
+            text: "  ",
+            marks: &marks,
+            ..Ask::default()
+        };
+        assert!(suggest(&blank).is_empty());
+    }
+
+    /// Origem e título de cada linha para `text`, com os atalhos de fábrica.
+    fn rows(text: &str) -> Vec<(Source, String)> {
+        let keywords = keyword::defaults();
+        let past = [(
+            "https://www.youtube.com/watch?v=1".to_string(),
+            "Gatos".to_string(),
+        )];
+        let s = suggest(&Ask {
+            text,
+            target: "busca",
+            is_search: true,
+            engine: "X",
+            keywords: &keywords,
+            marks: &pairs(&["https://a.test/"]),
+            past: &past,
+            ..Ask::default()
+        });
+        s.into_iter().map(|s| (s.source, s.title)).collect()
+    }
+
+    #[test]
+    fn sums_come_first_only_when_they_can_be_nothing_else() {
+        let r = rows("12*7");
+        assert_eq!(r[0], (Source::Calc, "84".into()));
+        assert_eq!(r[1].0, Source::Search);
+        let r = rows("24/7");
+        assert_eq!((r[0].0, r[1].0), (Source::Search, Source::Calc));
+    }
+
+    #[test]
+    fn shortcuts_change_what_enter_does() {
+        // Com um espaço, o Enter busca no site, e só o histórico dele entra.
+        let r = rows("yt gatos");
+        assert_eq!(r[0], (Source::Search, "gatos — buscar em YouTube".into()));
+        assert_eq!(r[1..], [(Source::History, "Gatos".into())]);
+        // Sem espaço, `yt` ainda é uma busca comum, com o convite embaixo.
+        let r = rows("yt");
+        assert_eq!(r[0].0, Source::Search);
+        assert_eq!(r[1], (Source::Scope, "Buscar em YouTube".into()));
+        assert!(rows("@")[..3].iter().all(|r| r.0 == Source::Scope));
+        assert_eq!(rows("@fav")[1].0, Source::Scope);
+        assert_eq!(rows("@abas")[0].1, "Procurar nas abas abertas");
+        // Só os favoritos, sem busca: nada disso sai do computador.
+        assert_eq!(rows("@favoritos a"), [(Source::Bookmark, String::new())]);
+        assert!(rows("@abas a").is_empty());
+    }
+
+    #[test]
+    fn late_suggestions_only_add_to_the_end() {
+        let past = pairs(&[
+            "https://a.test/1",
+            "https://a.test/2",
+            "https://a.test/3",
+            "https://a.test/4",
+            "https://a.test/5",
+            "https://a.test/6",
+        ]);
+        let ask = Ask {
+            text: "a",
+            target: "busca",
+            is_search: true,
+            past: &past,
+            mixed: true,
+            ..Ask::default()
+        };
+        let before = suggest(&ask);
+        let remote = [
+            ("busca:ab".to_string(), "ab".to_string()),
+            ("busca:ac".to_string(), "ac".to_string()),
+        ];
+        let after = suggest(&Ask {
+            remote: &remote,
+            ..ask
+        });
+        assert_eq!(after[..before.len()], before);
+        assert_eq!(after.len(), before.len() + 2);
+        // Digitando mais, ficam as que ainda servem.
+        assert_eq!(still_fit(&remote, "AB").len(), 0);
+        assert_eq!(still_fit(&remote, "a").len(), 2);
     }
 
     #[test]

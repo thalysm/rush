@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use winit::keyboard::{Key, NamedKey};
 
 use super::App;
+use crate::omnibox::keyword::{self, Scope};
+use crate::omnibox::Source;
 
 /// Cliques dentro deste tempo e desta distância contam juntos.
 const CLICK_TIME: Duration = Duration::from_millis(500);
@@ -20,6 +22,7 @@ struct Snap {
     text: String,
     cursor: usize,
     anchor: usize,
+    scope: Option<Scope>,
 }
 
 /// O que uma mudança fez: as iguais em seguida se desfazem juntas.
@@ -74,6 +77,12 @@ pub(super) struct Edit {
     click: Option<(Instant, f32, u8)>,
     /// A palavra do clique duplo: o arrasto estende por palavras.
     word: Option<Range<usize>>,
+    /// O atalho de busca escolhido: aparece como uma ficha no campo.
+    pub scope: Option<Scope>,
+    /// A pessoa desfez o atalho: `yt gatos` é para buscar assim mesmo.
+    pub literal: bool,
+    /// Há texto colado no campo.
+    pub pasted: bool,
 }
 
 fn is_word(c: char) -> bool {
@@ -126,8 +135,10 @@ fn dot_com(text: &str) -> Option<String> {
 impl Edit {
     /// O campo ganhou o foco: começa do zero.
     pub fn start(&mut self) {
-        self.past = Past::default();
-        self.word = None;
+        *self = Edit {
+            click: self.click,
+            ..Edit::default()
+        };
     }
 }
 
@@ -141,6 +152,7 @@ impl App {
         Snap {
             anchor: self.url_anchor.min(text.len()),
             cursor: self.url_cursor,
+            scope: self.url_ed.scope.clone(),
             text,
         }
     }
@@ -157,7 +169,70 @@ impl App {
             self.url_text = s.text;
             self.url_cursor = s.cursor;
             self.url_anchor = s.anchor;
+            self.url_ed.scope = s.scope;
             self.update_autocomplete(false);
+        }
+    }
+
+    /// Entra num atalho de busca; `rest` é o que fica no campo.
+    pub(super) fn scope_enter(&mut self, scope: Scope, rest: String) {
+        self.url_note(Step::Other);
+        self.url_ed.scope = Some(scope);
+        self.url_ed.literal = false;
+        self.url_text = rest;
+        self.url_cursor = 0;
+        self.url_anchor = 0;
+        self.update_autocomplete(false);
+    }
+
+    /// Sai do atalho e devolve o texto dele ao campo.
+    fn scope_leave(&mut self) -> bool {
+        let Some(scope) = self.url_ed.scope.clone() else {
+            return false;
+        };
+        self.url_note(Step::Other);
+        self.url_ed.scope = None;
+        self.url_ed.literal = true;
+        self.url_cursor = scope.key().len();
+        self.url_anchor = self.url_cursor;
+        let rest = std::mem::take(&mut self.url_text);
+        self.url_text = match rest.as_str() {
+            "" => scope.key().to_string(),
+            rest => format!("{} {rest}", scope.key()),
+        };
+        self.update_autocomplete(false);
+        true
+    }
+
+    /// O atalho que o texto antes do cursor é, por inteiro.
+    fn scope_typed(&self) -> Option<Scope> {
+        let e = &self.url_ed;
+        if e.scope.is_some() || self.url_sel_range().is_some() {
+            return None;
+        }
+        let word = self.url_text[..self.url_cursor].trim();
+        keyword::find(word, &self.cfg.s.search.keywords)
+    }
+
+    /// Tab: entra no atalho escrito ou escolhido; sem um, anda na lista.
+    fn url_tab(&mut self, back: bool) -> bool {
+        let row = |i: usize| self.omni.items.get(i).filter(|s| s.source == Source::Scope);
+        let picked = match self.omni.sel {
+            Some(i) => row(i),
+            // `@fa`: o convite que sobrou.
+            None => {
+                let mut all = (0..self.omni.items.len()).filter_map(row);
+                all.next().filter(|_| all.next().is_none())
+            }
+        };
+        let list = &self.cfg.s.search.keywords;
+        let picked = picked.and_then(|s| keyword::find(&s.url, list));
+        match picked.filter(|_| !back) {
+            Some(s) => {
+                self.scope_enter(s, String::new());
+                true
+            }
+            None => self.omni_move(!back),
         }
     }
 
@@ -252,11 +327,8 @@ impl App {
                 let com = (ctrl && self.omni.sel.is_none())
                     .then(|| dot_com(&self.url_snap().text))
                     .flatten();
-                match com {
-                    Some(url) => {
-                        self.omni.inline = Some(url);
-                        self.url_go(None, false);
-                    }
+                match com.filter(|_| self.url_ed.scope.is_none()) {
+                    Some(url) => self.url_open(url, false),
                     // Alt+Enter abre numa aba nova, como nos outros
                     // navegadores.
                     None => self.url_go(self.omni.sel, alt),
@@ -266,11 +338,18 @@ impl App {
                 self.blur_url();
                 return false;
             }
-            Key::Named(NamedKey::ArrowDown) => self.omni_move(true),
-            Key::Named(NamedKey::ArrowUp) => self.omni_move(false),
+            Key::Named(NamedKey::ArrowDown) => return self.omni_move(true),
+            Key::Named(NamedKey::ArrowUp) => return self.omni_move(false),
+            Key::Named(NamedKey::Tab) => return !ctrl && !alt && self.url_tab(shift),
+            // No começo do campo não há o que apagar além da ficha.
+            Key::Named(NamedKey::Backspace)
+                if self.url_cursor == 0 && self.url_sel_range().is_none() && self.scope_leave() => {
+            }
             // Numa linha do histórico, esquece o endereço; no texto, recorta.
             Key::Named(NamedKey::Delete) if shift && !ctrl => {
-                let row = self.omni.sel;
+                // Sem escolha vale a primeira linha, que já está realçada.
+                let first = self.url_sel_range().is_none().then_some(0);
+                let row = self.omni.sel.or(first);
                 if !row.is_some_and(|i| self.omni_forget(i)) {
                     self.url_copy(true);
                 }
@@ -334,6 +413,13 @@ impl App {
 
     /// Insere na barra de endereço, no lugar da seleção.
     pub(super) fn url_insert(&mut self, text: &str) {
+        // `yt` e um espaço: entra no atalho.
+        if text == " " && !self.url_ed.literal {
+            if let Some(s) = self.scope_typed() {
+                let rest = self.url_text[self.url_cursor..].trim_start().to_string();
+                return self.scope_enter(s, rest);
+            }
+        }
         self.url_note(Step::Type);
         self.url_delete_selection();
         self.url_text.insert_str(self.url_cursor, text);
@@ -382,6 +468,7 @@ mod tests {
             text: t.into(),
             cursor: t.len(),
             anchor: t.len(),
+            scope: None,
         }
     }
 

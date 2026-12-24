@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::json::Json;
+use crate::omnibox::keyword::{self, Keyword};
 
 /// Versão do esquema do arquivo. Arquivos mais antigos são migrados ao
 /// abrir; mais novos (de uma versão futura do Rush) são lidos com o que
@@ -182,6 +183,14 @@ pub struct Search {
     pub engine: String,
     /// Modelo do buscador personalizado, com `%s`.
     pub custom_url: String,
+    /// Onde ele sugere enquanto se digita (vazio: não sugere).
+    pub custom_suggest_url: String,
+    /// Mandar ao buscador o que se digita, para ele sugerir.
+    pub suggest: bool,
+    /// A barra já perguntou por isso.
+    pub suggest_asked: bool,
+    /// Atalhos de busca (`yt gatos`).
+    pub keywords: Vec<Keyword>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -363,6 +372,10 @@ impl Default for Settings {
             search: Search {
                 engine: "duckduckgo".into(),
                 custom_url: String::new(),
+                custom_suggest_url: String::new(),
+                suggest: false,
+                suggest_asked: false,
+                keywords: keyword::defaults(),
             },
             content: Content {
                 default_zoom: 100,
@@ -468,6 +481,10 @@ fn page_url_ok(s: &str) -> bool {
 pub fn search_template_ok(s: &str) -> bool {
     let l = s.trim().to_ascii_lowercase();
     (l.starts_with("https://") || l.starts_with("http://")) && s.contains("%s") && s.len() <= 2048
+}
+
+fn template_or_empty(s: &str) -> bool {
+    s.is_empty() || search_template_ok(s)
 }
 
 /// Endereço de uma lista de filtros: só HTTPS (quem trocar a lista no
@@ -670,9 +687,31 @@ impl Settings {
             },
             search: Search {
                 engine: rd_str(j, "search", "engine", &d.search.engine, engine_ok),
-                custom_url: rd_str(j, "search", "custom_url", "", |s| {
-                    s.is_empty() || search_template_ok(s)
-                }),
+                custom_url: rd_str(j, "search", "custom_url", "", template_or_empty),
+                custom_suggest_url: rd_str(
+                    j,
+                    "search",
+                    "custom_suggest_url",
+                    "",
+                    template_or_empty,
+                ),
+                suggest: rd_bool(j, "search", "suggest", false),
+                // Ligar pelas configurações também é uma resposta.
+                suggest_asked: rd_bool(j, "search", "suggest_asked", false)
+                    || rd_bool(j, "search", "suggest", false),
+                keywords: match rd(j, "search", "keywords").and_then(Json::as_array) {
+                    Some(list) => {
+                        let mut out: Vec<Keyword> = Vec::new();
+                        for k in list.iter().filter_map(Keyword::read) {
+                            let new = keyword::find(&k.key, &out).is_none();
+                            if new && out.len() < keyword::MAX {
+                                out.push(k);
+                            }
+                        }
+                        out
+                    }
+                    None => d.search.keywords.clone(),
+                },
             },
             content: Content {
                 default_zoom: rd_u32(j, "content", "default_zoom", 100, 50, 250),
@@ -827,6 +866,14 @@ impl Settings {
         let mut se = Json::obj();
         se.set("engine", Json::str(&self.search.engine));
         se.set("custom_url", Json::str(&self.search.custom_url));
+        se.set(
+            "custom_suggest_url",
+            Json::str(&self.search.custom_suggest_url),
+        );
+        se.set("suggest", Json::Bool(self.search.suggest));
+        se.set("suggest_asked", Json::Bool(self.search.suggest_asked));
+        let keywords = self.search.keywords.iter().map(Keyword::json).collect();
+        se.set("keywords", Json::Arr(keywords));
         root.set("search", se);
 
         let c = &self.content;
@@ -1415,6 +1462,44 @@ mod tests {
             ["musica.test"]
         );
         assert!(set("https://musica.test/x").is_err());
+    }
+
+    #[test]
+    fn search_suggestions_are_off_until_the_person_asks() {
+        let s = Settings::default();
+        assert!(!s.search.suggest && !s.search.suggest_asked);
+        let on = s.with("search.suggest", Json::Bool(true)).unwrap();
+        // Quem ligou pelas configurações não é perguntado de novo depois.
+        assert!(on.search.suggest && on.search.suggest_asked);
+        let off = on.with("search.suggest", Json::Bool(false)).unwrap();
+        assert!(!off.search.suggest && off.search.suggest_asked);
+    }
+
+    #[test]
+    fn search_shortcuts_are_checked_before_they_are_kept() {
+        let s = Settings::default();
+        let set = |items: &[(&str, &str)]| {
+            let items = items.iter().map(|(k, u)| Keyword::new(k, "X", u).json());
+            s.with("search.keywords", Json::Arr(items.collect()))
+        };
+        let good = "https://x.test/?q=%s";
+        assert_eq!(
+            set(&[("a", good), ("b", good)])
+                .unwrap()
+                .search
+                .keywords
+                .len(),
+            2
+        );
+        assert!(set(&[]).unwrap().search.keywords.is_empty());
+        for bad in [
+            &[("a", good), ("A", good)][..],
+            &[("@abas", good)],
+            &[("a b", good)],
+            &[("a", "https://x.test/")],
+        ] {
+            assert!(set(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

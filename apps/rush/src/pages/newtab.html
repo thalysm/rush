@@ -23,6 +23,24 @@ button, input { font-family: var(--ui); }
 .search input { flex: 1; min-width: 0; height: 40px; padding: 0; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 16px; }
 .search input::placeholder { color: var(--dim); }
 
+.finder { position: relative; }
+.list { position: absolute; z-index: 15; left: 0; right: 0; top: 58px; padding: 6px; border-radius: 14px; background: var(--popup);
+  border: 1px solid var(--outline); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.24); }
+.line { display: flex; align-items: center; gap: 12px; height: 44px; padding: 0 10px; border-radius: 9px; cursor: pointer; user-select: none; }
+.line.on { background: var(--active); }
+.line svg { width: 17px; height: 17px; flex-shrink: 0; color: var(--dim); }
+.line .eq { width: 17px; flex-shrink: 0; text-align: center; font-size: 19px; font-weight: 700; color: var(--accent); }
+.line .what { flex: 1; min-width: 0; }
+.line .what b, .line .what span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.line .what b { font-size: 13.5px; font-weight: 400; line-height: 18px; }
+.line .what span { font-size: 11.5px; line-height: 15px; color: var(--dim); }
+.line .tag { flex-shrink: 0; padding: 2px 9px; border-radius: 9px; background: var(--hover); font-size: 11px; }
+.line .x { flex-shrink: 0; width: 24px; height: 24px; border-radius: 7px; text-align: center; line-height: 22px; font-size: 15px; color: var(--dim); }
+.line .x:hover { background: var(--hover); color: var(--text); }
+.offer { margin: 6px 4px 2px; padding: 11px 6px 4px; border-top: 1px solid var(--outline); font-size: 13px; }
+.offer p { margin: 3px 0 9px; font-size: 11.5px; color: var(--dim); }
+.offer div { display: flex; justify-content: flex-end; gap: 8px; }
+
 .tiles { display: flex; flex-wrap: wrap; justify-content: center; margin: 34px -8px 0; }
 .tile { position: relative; width: 120px; padding: 12px 8px 10px; border-radius: 16px; color: var(--text); text-align: center;
   user-select: none; -webkit-user-select: none; border: 0; background: transparent; cursor: pointer; display: block; font-size: 12.5px; line-height: 18px; outline: 0; }
@@ -98,10 +116,13 @@ button, input { font-family: var(--ui); }
 <div class="glow"></div>
 <main class="page">
   <div class="brand"><!--LOGO--><span>rush</span></div>
+  <div class="finder">
   <form class="search" id="search" role="search">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>
-    <input id="q" type="text" autocomplete="off" spellcheck="false" aria-label="Pesquisar ou digitar um endereço" placeholder="Pesquisar com /*ENGINE*/ ou digitar um endereço">
+    <input id="q" type="text" role="combobox" aria-controls="list" aria-expanded="false" autocomplete="off" spellcheck="false" aria-label="Pesquisar ou digitar um endereço" placeholder="Pesquisar com /*ENGINE*/ ou digitar um endereço">
   </form>
+  <div class="list" id="list" role="listbox" aria-label="Sugestões" hidden></div>
+  </div>
   <div class="tiles" id="tiles" role="list" aria-label="Atalhos" /*NO-TILES*/><!--TILES--></div>
   <button class="resume" id="resume" type="button" /*NO-RESUME*/>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 1 0 2.6-5.9"/><path d="M4 4v4.5h4.5"/><path d="M12 8v4.4l2.8 1.8"/></svg>

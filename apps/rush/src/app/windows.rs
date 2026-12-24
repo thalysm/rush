@@ -1095,7 +1095,9 @@ impl ApplicationHandler<UserEvent> for Browser {
             | UserEvent::FilePicked { tab, .. }
             | UserEvent::SavePage { tab, .. }
             | UserEvent::PrivilegedReply { tab, .. } => self.index_of_tab(*tab),
-            UserEvent::Dropped(id, _) | UserEvent::Shot(id, _) => self.index_of(*id),
+            UserEvent::Dropped(id, _) | UserEvent::Shot(id, _) | UserEvent::Suggest(id, _) => {
+                self.index_of(*id)
+            }
             // Só uma janela imprime de cada vez.
             UserEvent::Print(_) => self.wins.iter().position(App::is_printing),
             UserEvent::Host { id, .. } | UserEvent::FocusHost(id) => {

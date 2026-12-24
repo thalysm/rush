@@ -16,6 +16,7 @@ use winit::keyboard::{Key, NamedKey};
 
 use super::{App, TabContent, UserEvent, ZOOM_MAX, ZOOM_MIN};
 use crate::json::Json;
+use crate::omnibox::keyword::{self, Scope};
 use crate::privileged::{self, Meta, Request};
 use crate::session::{self, SavedTab, Session};
 use crate::settings::{self, Autoplay, Settings, StartupMode, ThemeMode};
@@ -399,10 +400,19 @@ impl App {
                 }
             }
             "search" if home => {
-                let url = self.resolve_typed(req.str("text").unwrap_or(""));
+                let text = req.str("text").unwrap_or("");
+                let url = match keyword::split(text, &self.cfg.s.search.keywords) {
+                    Some((Scope::Site(k), q)) => k.search(q),
+                    // `@historico banco` não é para sair daqui.
+                    Some(_) => return,
+                    None => self.resolve_typed(text),
+                };
                 if super::navigable(&url) {
                     self.navigate_tab(tab, url, true);
                 }
+            }
+            "omni" | "omniGo" | "omniCopy" | "omniForget" | "omniAsk" if home => {
+                self.home_omni(tab, &req);
             }
             "resume" if home => self.shared.ask(super::windows::Request::Resume),
             "open" => {

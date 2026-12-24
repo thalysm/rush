@@ -61,6 +61,7 @@ mod script;
 mod sheet;
 mod shot;
 mod sidebar;
+mod suggest;
 mod tips;
 mod urlbar;
 mod urledit;
@@ -126,6 +127,8 @@ pub enum UserEvent {
     FocusHost(u64),
     /// Resultado de uma thread da captura de tela.
     Shot(winit::window::WindowId, shot::ShotDone),
+    /// O buscador respondeu com sugestões.
+    Suggest(winit::window::WindowId, suggest::Answer),
     /// Outro processo do Rush (ou a barra de tarefas) pediu algo a este.
     Remote(crate::launch::Launch, crate::launch::Ack),
     /// Arrastaram algo de outro programa sobre a janela.
@@ -376,6 +379,7 @@ pub struct App {
     url_anchor: usize,
     url_drag: bool,
     url_ed: urledit::Edit,
+    sug: suggest::Waiting,
     /// HUD animada: ícones, abas e modo compacto (custo zero quando parada).
     ui_anim: hud::Hud,
     omni: urlbar::Omni,
@@ -478,6 +482,7 @@ impl App {
             url_anchor: 0,
             url_drag: false,
             url_ed: urledit::Edit::default(),
+            sug: suggest::Waiting::default(),
             ui_anim: hud::Hud::new(),
             omni: urlbar::Omni::default(),
             ime: ime::ImeState::default(),
@@ -1924,8 +1929,8 @@ impl App {
     fn url_index_at_x(&self, x: f32) -> usize {
         let g = self.geom();
         let f = g.m.font(13.0);
-        let pad = 12.0;
-        let inner = g.url.w - 2.0 * pad;
+        let pad = self.url_lead();
+        let inner = g.url.w - pad - 12.0;
         let before = self.fonts.advance(&self.url_text[..self.url_cursor], &f);
         let shift = (before - inner + 2.0).max(0.0);
         let rel = x - (g.url.x + pad - shift);
@@ -2941,9 +2946,10 @@ impl App {
         };
         p.rrect(url, 10.0, field);
         let f = m.font(13.0);
-        let pad = 12.0;
-        let inner = url.w - 2.0 * pad;
+        let pad = self.url_lead();
+        let inner = url.w - pad - 12.0;
         if self.url_focus {
+            self.paint_scope(p, url);
             let before = p.measure(&self.url_text[..self.url_cursor], f);
             let shift = (before - inner + 2.0).max(0.0);
             let phys = Rect::new(
@@ -2975,13 +2981,8 @@ impl App {
             }
             p.c.reset_clip();
             if self.url_text.is_empty() && self.ime.preedit.is_empty() {
-                p.text_in(
-                    url,
-                    url.x + pad,
-                    "Pesquise ou digite um endereço",
-                    f,
-                    th.dim,
-                );
+                let hint = p.ellipsize(&self.url_hint(), f, inner);
+                p.text_in(url, url.x + pad, &hint, f, th.dim);
             }
         } else if let Some(t) = tab {
             let page = crate::reader::original(t.url());
@@ -3186,6 +3187,7 @@ impl App {
             self.fs_note_deadline(),
             self.tip_deadline(),
             self.shot_deadline(),
+            self.suggest_deadline(),
             self.fill_deadline(),
             self.picker_deadline(),
             self.side_deadline(),
@@ -3252,6 +3254,7 @@ impl App {
             UserEvent::SavePage { tab, nav, path } => self.save_page_to(tab, nav, path),
             UserEvent::PrivilegedReply { tab, text } => self.send_privileged(tab, text),
             UserEvent::Shot(_, d) => self.on_shot_done(d),
+            UserEvent::Suggest(_, a) => self.on_suggest(a),
             // Do conjunto das janelas, não de uma.
             UserEvent::Remote(..) | UserEvent::Script(_) => {}
         }

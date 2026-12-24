@@ -312,6 +312,13 @@ impl History {
         by_url.into_iter().take(limit).map(|(v, _, _)| v).collect()
     }
 
+    /// As últimas páginas visitadas, sem repetir endereço.
+    pub fn recent(&self, limit: usize) -> Vec<Visit> {
+        let mut seen = std::collections::HashSet::new();
+        let new = self.visits.iter().rev().filter(|v| seen.insert(&v.url));
+        new.take(limit).cloned().collect()
+    }
+
     /// Todas as visitas, da mais antiga à mais recente.
     pub fn visits(&self) -> &[Visit] {
         &self.visits
@@ -512,6 +519,8 @@ mod tests {
         h.record_at("https://a.test/", "", 1020 + MERGE_SECS + 1);
         assert_eq!(h.len(), 4);
         assert_eq!(h.query("", None, 10)[3].title, "Título A");
+        let recent: Vec<String> = h.recent(5).into_iter().map(|v| v.url).collect();
+        assert_eq!(recent, ["https://a.test/", "https://b.test/"]);
         // about: e data: não entram.
         h.record_at("about:history", "x", 5000);
         assert_eq!(h.len(), 4);

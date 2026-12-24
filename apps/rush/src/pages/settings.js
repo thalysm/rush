@@ -247,6 +247,46 @@
     };
   }
 
+  // Atalhos de busca: o que se digita, o nome e o endereço com %s.
+  function keywords(key) {
+    var list = h('div', { class: 'words' });
+    var field = function (hint, width) {
+      return h('input', { class: 'text', placeholder: hint, 'aria-label': hint, autocomplete: 'off', spellcheck: 'false', style: 'width:' + width });
+    };
+    var word = field('Atalho', '90px'), name = field('Nome', '130px'), url = field('https://exemplo.com/busca?q=%s', '270px');
+    var add = h('button', { type: 'button', class: 'btn small', text: 'Adicionar' });
+    function push() {
+      var item = { key: word.value.trim(), name: name.value.trim(), url: url.value.trim() };
+      if (!item.key || !item.url) return toast('Faltam o atalho e o endereço.', true);
+      if (!item.name) item.name = item.key;
+      R.set(key, (get(key) || []).concat([item])).then(function (r) {
+        if (!r.ok) return toast('O atalho não pode ter espaço, ponto ou barra, nem repetir outro; o endereço precisa de %s.', true);
+        word.value = name.value = url.value = '';
+        word.focus();
+      });
+    }
+    add.addEventListener('click', push);
+    [word, name, url].forEach(function (f) {
+      f.addEventListener('keydown', function (e) { if (e.key === 'Enter') push(); });
+    });
+    var el = h('div', {}, [list, h('div', { class: 'inline', style: 'margin-top:12px' }, [word, name, url, add])]);
+    return {
+      el: el,
+      update: function () {
+        list.textContent = '';
+        (get(key) || []).forEach(function (k, i) {
+          var x = h('button', { type: 'button', class: 'x', text: '×', title: 'Remover', 'aria-label': 'Remover ' + k.key });
+          x.addEventListener('click', function () {
+            var next = get(key).slice();
+            next.splice(i, 1);
+            set(key, next);
+          });
+          list.appendChild(h('div', { class: 'word' }, [h('kbd', { text: k.key }), h('b', { text: k.name }), h('span', { text: k.url, title: k.url }), x]));
+        });
+      }
+    };
+  }
+
   function fontPicker(key) {
     var field = h('div', { class: 'field' });
     var filter = h('input', { class: 'text', placeholder: 'Procurar fonte', autocomplete: 'off' });
@@ -490,7 +530,15 @@
     { id: 'busca', key: 'search', title: 'Busca', lead: 'O que você digita na barra de endereço e não é um endereço vira uma busca.', groups: [
       [{ key: 'search.engine', type: 'engines', col: true, label: 'Buscador padrão' },
        { key: 'search.custom_url', type: 'text', label: 'Endereço do buscador personalizado', desc: 'Use %s no lugar dos termos.',
-         placeholder: 'https://exemplo.com/busca?q=%s', width: '340px', show: function () { return S.search.engine === 'custom'; } }]
+         placeholder: 'https://exemplo.com/busca?q=%s', width: '340px', show: function () { return S.search.engine === 'custom'; } }],
+      [{ key: 'search.suggest', type: 'switch', label: 'Sugestões do buscador',
+         desc: 'Enquanto você digita, na barra ou na nova aba, o texto vai para o buscador escolhido, sem cookies nem idioma. Endereços, caminhos de arquivo, texto colado e o que parece senha não vão. A janela privada nunca pergunta.' },
+       { type: 'nosuggest', label: 'Este buscador ainda não sugere no Rush', desc: 'Nada do que você digita sai antes do Enter. DuckDuckGo, Bing e um buscador personalizado sugerem.',
+         show: function () { return S.search.engine !== 'custom' && (M.engines || []).some(function (e) { return e.key === S.search.engine && !e.suggest; }); } },
+       { key: 'search.custom_suggest_url', type: 'text', label: 'Endereço das sugestões', desc: 'Vazio, o buscador personalizado não sugere. A resposta precisa ser no formato OpenSearch.',
+         placeholder: 'https://exemplo.com/sugestoes?q=%s', width: '340px', show: function () { return S.search.engine === 'custom'; } }],
+      [{ key: 'search.keywords', type: 'keywords', col: true, label: 'Atalhos de busca',
+         desc: 'Digite o atalho e um espaço para buscar direto no site. @favoritos, @historico e @abas procuram só no que é seu, sem sair do computador.' }]
     ] },
     { id: 'conteudo', key: 'content', title: 'Conteúdo', lead: 'Como as páginas são mostradas e o que elas podem fazer.', groups: [
       [{ key: 'content.default_zoom', type: 'slider', min: 50, max: 250, step: 10, unit: '%', label: 'Zoom padrão', desc: 'Para os sites sem zoom próprio. Ctrl + e Ctrl −, ou Ctrl e a roda do mouse, mudam o do site aberto.' },
@@ -588,6 +636,7 @@
       case 'color': return colorPicker(item.key);
       case 'presets': return presets(item.key);
       case 'engines': return engines(item.key);
+      case 'keywords': return keywords(item.key);
       case 'font': return fontPicker(item.key);
       case 'list': return listField(item.key, item.placeholder);
       case 'folder': {

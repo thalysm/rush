@@ -491,11 +491,8 @@ impl App {
             CtxAction::UrlPasteGo => {
                 let clip = rush_sys::clipboard_get().map(|c| url_clip(&c));
                 if let Some(clip) = clip.filter(|c| !c.is_empty()) {
-                    self.url_cursor = clip.len();
-                    self.url_anchor = clip.len();
-                    self.url_text = clip;
-                    self.omni.clear();
-                    self.url_go(None, false);
+                    let url = self.resolve_typed(&clip);
+                    self.url_open(url, false);
                 }
             }
             CtxAction::UrlSelectAll => {
@@ -526,6 +523,7 @@ impl App {
         };
         let clip = url_clip(&clip);
         self.url_note(Step::Other);
+        self.url_ed.pasted = true;
         self.url_delete_selection();
         self.url_text.insert_str(self.url_cursor, &clip);
         self.url_cursor += clip.len();
