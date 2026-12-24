@@ -464,6 +464,11 @@ enum Event {
         /// Pedidas depois da carga ([`Renderer::queue_dynamic_images`]).
         dynamic: bool,
     },
+    /// Um desenho de outro arquivo (`None`: acabaram os pedidos).
+    Sprite {
+        nav: u64,
+        got: Option<(String, Arc<rush_engine::Document>)>,
+    },
     LoadDone {
         nav: u64,
     },
@@ -521,6 +526,7 @@ mod pdf;
 mod reading;
 pub(crate) mod share;
 mod shot;
+mod sprites;
 
 struct PageState {
     page: Page,
@@ -1481,6 +1487,7 @@ impl Renderer {
                     }
                 }
             }
+            Event::Sprite { nav, got } => self.sprite_arrived(nav, got),
             Event::LoadDone { nav } => {
                 if nav == self.nav {
                     self.loaded_nav = nav;
@@ -2367,6 +2374,8 @@ impl Renderer {
                 }
             }
         }
+        self.queue_sprites();
+        let Some(p) = self.page.as_mut() else { return };
         let mut reqs = p.page.image_requests_unseen(
             p.live.as_ref().map(Live::styles),
             &*self.loader,

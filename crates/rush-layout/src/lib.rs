@@ -4710,6 +4710,10 @@ fn svg_hash(doc: &Document, styles: &Styles, root: NodeId, m: &dyn TextMeasurer)
     // Conteúdo de fora (`<use href="#icone">`): entra no hash também.
     let mut roots = vec![root];
     if rush_svg::external_refs(doc, root) {
+        for e in doc.descendants(root).filter_map(|n| doc.element(n)) {
+            let file = rush_svg::outside(e).and_then(|(file, _)| doc.resource(file));
+            eat(&file.map_or(0, Document::serial).to_ne_bytes());
+        }
         let wanted: Vec<&str> = doc
             .descendants(root)
             .filter_map(|n| doc.element(n).filter(|e| &*e.tag == "use"))

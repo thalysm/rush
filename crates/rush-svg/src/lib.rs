@@ -110,6 +110,16 @@ fn href(e: &ElementData) -> Option<&str> {
         .and_then(|h| h.trim().strip_prefix('#'))
 }
 
+/// `<use href="arquivo.svg#id">`: o arquivo, como está escrito, e o `id`.
+pub fn outside(e: &ElementData) -> Option<(&str, &str)> {
+    if &*e.tag != "use" {
+        return None;
+    }
+    let h = e.attr("href").or_else(|| e.attr("xlink:href"))?;
+    let (file, id) = h.trim().split_once('#')?;
+    (!file.is_empty() && !id.is_empty()).then_some((file, id))
+}
+
 /// Comprimento em px do usuário; `%` contra `base`.
 fn len(v: &str, base: f32) -> Option<f32> {
     let v = v.trim();
@@ -736,26 +746,12 @@ impl<'a> Ctx<'a> {
                 }
             }
             "use" => {
-                let Some(t) = href(e).and_then(|id| self.by_id(id)) else {
-                    return;
-                };
                 let m = m.mul(Mat([1.0, 0.0, 0.0, 1.0, x, y]));
-                let framed = self.doc.tag(t).is_some_and(|t| t == "symbol" || t == "svg");
-                if !framed {
-                    self.draw(surf, t, m, p, true);
-                    return;
+                if let Some(t) = href(e).and_then(|id| self.by_id(id)) {
+                    self.reuse(surf, e, t, m, p);
+                } else if let Some((file, id)) = outside(e) {
+                    self.reuse_outside(surf, e, (file, id), m, p);
                 }
-                let Some(te) = self.doc.element(t) else {
-                    return;
-                };
-                let own = |k: &str, base: f32| at(te, k).and_then(|v| len(v, base));
-                let w = size("width", vw).or(own("width", vw)).unwrap_or(vw);
-                let h = size("height", vh).or(own("height", vh)).unwrap_or(vh);
-                let (vb, view) = self.view_box(te, w, h);
-                let (p, own) = self.pres(t, te, p);
-                let saved = std::mem::replace(&mut self.view, view);
-                self.children(surf, t, m.mul(vb).mul(own.transform), &p);
-                self.view = saved;
             }
             "svg" => {
                 let w = size("width", vw).unwrap_or(vw);
@@ -768,6 +764,63 @@ impl<'a> Ctx<'a> {
             }
             _ => self.children(surf, n, m, p),
         }
+    }
+
+    /// O conteúdo de um `<use>` (`e`): o elemento `t`.
+    fn reuse(&mut self, surf: &mut Surface, e: &ElementData, t: NodeId, m: Mat, p: &Pres) {
+        let framed = self.doc.tag(t).is_some_and(|t| t == "symbol" || t == "svg");
+        if !framed {
+            self.draw(surf, t, m, p, true);
+            return;
+        }
+        let Some(te) = self.doc.element(t) else {
+            return;
+        };
+        let (vw, vh) = self.view;
+        let size = |k: &str, base: f32| {
+            let of = |e| at(e, k).and_then(|v| len(v, base));
+            of(e).or(of(te)).unwrap_or(base)
+        };
+        let (vb, view) = self.view_box(te, size("width", vw), size("height", vh));
+        let (p, own) = self.pres(t, te, p);
+        let saved = std::mem::replace(&mut self.view, view);
+        self.children(surf, t, m.mul(vb).mul(own.transform), &p);
+        self.view = saved;
+    }
+
+    /// Como [`Ctx::reuse`], de outro arquivo: os `id` são os dele, e o CSS da
+    /// página não chega lá (só o que se herda do `<use>`).
+    fn reuse_outside(
+        &mut self,
+        surf: &mut Surface,
+        e: &ElementData,
+        (file, id): (&str, &str),
+        m: Mat,
+        p: &Pres,
+    ) {
+        let Some(doc) = self.doc.resource(file) else {
+            return;
+        };
+        let mut inner = Ctx {
+            doc,
+            css: None,
+            text: self.text,
+            ids: OnceCell::new(),
+            view: self.view,
+            depth: self.depth,
+            tiles: self.tiles,
+        };
+        let Some(t) = inner.by_id(id) else {
+            return;
+        };
+        // Um degradê herdado é um nó desta página, não do arquivo.
+        let local = |c: Paint| match c {
+            Paint::Server(_) => Paint::None,
+            c => c,
+        };
+        let mut p = p.clone();
+        (p.fill, p.stroke) = (local(p.fill), local(p.stroke));
+        inner.reuse(surf, e, t, m, &p);
     }
 
     /// `<image>`: a figura encaixada na área pedida (`preserveAspectRatio`).
@@ -1024,7 +1077,7 @@ fn bounds(shape: &[Poly]) -> [f32; 4] {
 pub fn external_refs(doc: &Document, root: NodeId) -> bool {
     doc.descendants(root).any(|n| {
         doc.element(n)
-            .is_some_and(|e| &*e.tag == "use" && href(e).is_some())
+            .is_some_and(|e| &*e.tag == "use" && (href(e).is_some() || outside(e).is_some()))
     })
 }
 
@@ -1410,6 +1463,24 @@ mod tests {
         let img = rasterize_with(&doc, root, 10, 10, Color::BLACK, Some(&css), None);
         assert_eq!(rgb(&img, 2, 5), (0, 255, 0));
         assert_eq!(rgb(&img, 7, 5), (0, 0, 255));
+    }
+
+    #[test]
+    fn use_draws_from_another_file() {
+        let sprite = rush_html::parse(
+            r##"<svg><linearGradient id="g"><stop stop-color="#00f"/></linearGradient>
+            <symbol id="a" viewBox="0 0 2 2"><path d="M0 0h1v2h-1z"/><path fill="url(#g)" d="M1 0h1v2h-1z"/></symbol></svg>"##,
+        );
+        let mut doc = rush_html::parse(
+            r##"<style></style><svg fill="#f00"><use href="s.svg#a"/></svg><b id="a"></b>"##,
+        );
+        let root = doc.find_element("svg").unwrap();
+        let draw = |doc: &Document| rasterize(doc, root, 10, 10, Color::BLACK);
+        assert_eq!(alpha(&draw(&doc), 2, 5), 0, "ainda não chegou");
+        doc.set_resource("s.svg", sprite.into(), &[root]);
+        let img = draw(&doc);
+        assert_eq!(rgb(&img, 2, 5), (255, 0, 0), "herda do <use>");
+        assert_eq!(rgb(&img, 7, 5), (0, 0, 255), "os id são os do arquivo");
     }
 
     #[test]

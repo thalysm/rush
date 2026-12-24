@@ -17,6 +17,7 @@ pub mod pictures;
 pub mod print;
 pub mod repaint;
 pub mod sheets;
+mod sprites;
 
 pub use fetch::{
     forbidden_request_header, origin_of, same_origin, status_text, BodySink, CacheMode,
@@ -25,6 +26,7 @@ pub use fetch::{
 };
 pub use images::{FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUDGET};
 pub use live::{Anchor, Live, LiveStats, Update};
+pub use sprites::{fetch_sprites, SpriteRequest};
 
 pub use rush_css::{
     prefers_dark, prefers_reduced_motion, set_prefers_dark, set_prefers_reduced_motion, FontDisplay,
@@ -1314,6 +1316,8 @@ pub fn load_with(
 ) -> Result<Page, LoadError> {
     let mut page = load_document(url, loader, decoder)?;
     page.fetch_images(loader, decoder);
+    let reqs = page.sprite_requests(loader, &HashSet::new());
+    fetch_sprites(&reqs, loader, &mut |file, doc| page.add_sprite(&file, doc));
     Ok(page)
 }
 

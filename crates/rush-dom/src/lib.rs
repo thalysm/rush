@@ -28,6 +28,7 @@ pub mod fx;
 
 pub use fx::{NodeMap, NodeSet};
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -290,6 +291,8 @@ pub struct Document {
     target: Option<NodeId>,
     /// Diário das últimas mudanças (ver [`Document::changes_since`]).
     journal: Vec<Change>,
+    /// Desenhos de outros arquivos (ver [`Document::resource`]).
+    resources: HashMap<Box<str>, Arc<Document>>,
     /// Entradas do diário já descartadas (posição da primeira guardada).
     journal_base: u64,
     /// Até onde alguém já leu ([`Document::journal_pos`]): só o que veio
@@ -475,6 +478,7 @@ impl Document {
             picked: Default::default(),
             target: None,
             journal: Vec::new(),
+            resources: Default::default(),
             journal_base: 0,
             journal_read: Mark::default(),
             serial: {
@@ -507,6 +511,7 @@ impl Document {
             picked: self.picked.clone(),
             target: self.target,
             journal: Vec::new(),
+            resources: self.resources.clone(),
             journal_base: self.journal_base + self.journal.len() as u64,
             journal_read: self.journal_read.clone(),
             serial: self.serial,
@@ -991,6 +996,21 @@ impl Document {
     /// dele.
     pub fn linked_css(&self, node: NodeId) -> Option<&LinkedCss> {
         self.linked.get(&node)
+    }
+
+    /// Desenho de onde um `<use href="arquivo.svg#id">` tira o que mostra. O
+    /// endereço é o que está escrito na página, sem o `#id`.
+    pub fn resource(&self, file: &str) -> Option<&Document> {
+        self.resources.get(file).map(|d| &**d)
+    }
+
+    /// Chegou o desenho `file`, que os `users` mostram.
+    pub fn set_resource(&mut self, file: &str, doc: Arc<Document>, users: &[NodeId]) {
+        self.resources.insert(file.into(), doc);
+        self.epoch += 1;
+        for &n in users {
+            self.log(Change::Subtree(n));
+        }
     }
 
     pub fn set_linked_css(&mut self, node: NodeId, css: Option<LinkedCss>) {
