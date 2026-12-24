@@ -44,6 +44,8 @@ struct Session {
     captured: Option<(u64, u32, u32, Vec<u32>, String)>,
     /// Navegações da aba pedidas por um quadro (ou por formulário).
     top: Vec<String>,
+    /// O que a página e os quadros deixaram para a janela.
+    left: Vec<rush_ipc::Unhandled>,
 }
 
 impl Session {
@@ -71,6 +73,7 @@ impl Session {
             js,
             captured: None,
             top: Vec::new(),
+            left: Vec::new(),
         })
     }
 
@@ -87,6 +90,7 @@ impl Session {
         };
         for e in f(&mut self.tree, &env, &self.host) {
             match e {
+                Effect::Tab(ToBrowser::Unhandled(u)) => self.left.push(u),
                 Effect::Tab(m) => note_ask(&m),
                 Effect::Ask(hid, m) => {
                     note_ask(&m);
@@ -225,6 +229,7 @@ impl Session {
             match &m {
                 ToBrowser::Committed { .. } => self.tree.root_committed(),
                 ToBrowser::Loaded { .. } => self.host.set_fresh(false),
+                ToBrowser::Unhandled(u) => self.left.push(*u),
                 ToBrowser::Url(u) | ToBrowser::HistoryPush(u) => {
                     self.tree.root_url(&self.host, u);
                 }
@@ -569,7 +574,7 @@ pub fn bench_scroll(args: &[String]) -> Result<String, String> {
         let t = Instant::now();
         s.host.send(&ToRenderer::Input {
             seq,
-            event: InputEvent::Wheel { dy, smooth: false },
+            event: InputEvent::Wheel(rush_ipc::Wheel::silent(dy)),
         });
         let r = s.wait(Duration::from_secs(5), |_, m| match m {
             ToBrowser::Frame(f) if f.input >= seq => Some(()),
@@ -594,10 +599,11 @@ pub fn bench_scroll(args: &[String]) -> Result<String, String> {
             seq += 1;
             s.host.send(&ToRenderer::Input {
                 seq,
-                event: InputEvent::Wheel {
+                event: InputEvent::Wheel(rush_ipc::Wheel {
                     dy: 100.0,
                     smooth: true,
-                },
+                    ..Default::default()
+                }),
             });
             next_wheel += Duration::from_millis(50);
         }

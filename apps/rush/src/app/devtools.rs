@@ -1104,13 +1104,20 @@ impl App {
         true
     }
 
-    pub(super) fn devtools_wheel(&mut self, dy: f32, smooth: bool) -> bool {
+    pub(super) fn devtools_wheel(&mut self, dx: f32, dy: f32, smooth: bool) -> bool {
         let g = self.geom();
         let (x, y) = self.mouse;
         if !g.devtools.is_some_and(|d| d.contains(x, y)) {
             return false;
         }
-        self.devtools_input(InputEvent::Wheel { dy, smooth });
+        let mods = self.devtools_mods();
+        self.devtools_input(InputEvent::Wheel(rush_ipc::Wheel {
+            dx,
+            dy,
+            smooth,
+            silent: false,
+            mods,
+        }));
         true
     }
 

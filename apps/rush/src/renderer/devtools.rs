@@ -551,13 +551,13 @@ pub(super) fn paint(
     fonts: &Fonts,
     (s, vw, vh): (f32, f32, f32),
     c: &mut Canvas,
-    scroll: f32,
+    scroll: (f32, f32),
 ) {
     inspect::paint_containers(&agent.overlays, p, fonts, s, c, scroll);
     let Some(n) = agent.highlight else { return };
     let Some(b) = box_model(p, n) else { return };
-    let dy = if b.fixed { 0.0 } else { scroll };
-    let dev = |r: Rect| Rect::new(r.x * s, r.y * s - dy, r.w * s, r.h * s);
+    let (dx, dy) = if b.fixed { (0.0, 0.0) } else { scroll };
+    let dev = |r: Rect| Rect::new(r.x * s - dx, r.y * s - dy, r.w * s, r.h * s);
     let ring = |c: &mut Canvas, outer: Rect, inner: Rect, col: Color| {
         let (o, i) = (dev(outer), dev(inner));
         // Quatro faixas entre o retângulo de fora e o de dentro.
@@ -727,12 +727,12 @@ pub(super) fn element_at(p: &PageState, x: f32, y: f32) -> Option<NodeId> {
         &p.page.doc,
         Some(live.styles()),
         &mut live.anchors().iter().filter_map(|(&n, a)| {
-            let at = if a.fixed { (x, y) } else { (x, y + p.scroll_y) };
+            let at = if a.fixed { (x, y) } else { p.on_page((x, y)) };
             Some((n, to_box(&live.part_at(n, at)?)))
         }),
         &|n| live.anchor(n).map(|a| to_box(&a)),
         (x, y),
-        (0.0, p.scroll_y),
+        (p.scroll_x, p.scroll_y),
     )
     .into_iter()
     .next()
@@ -746,7 +746,7 @@ pub(super) fn stale_at(p: &PageState, x: f32, y: f32) -> bool {
     };
     let doc = &p.page.doc;
     live.anchors().iter().any(|(&n, a)| {
-        let at = if a.fixed { (x, y) } else { (x, y + p.scroll_y) };
+        let at = if a.fixed { (x, y) } else { p.on_page((x, y)) };
         a.rect.contains(at.0, at.1) && (n.index() >= doc.len() || !doc.is_connected(n))
     })
 }

@@ -119,6 +119,22 @@ impl Debug {
         self.deferred.borrow_mut().push(ev);
     }
 
+    /// Tira da fila guardada os passos da roda, na ordem.
+    pub fn take_wheels(&self) -> Vec<(u64, rush_ipc::Wheel)> {
+        let mut wheels = Vec::new();
+        self.deferred.borrow_mut().retain(|ev| match ev {
+            Event::Msg(ToRenderer::Input {
+                seq,
+                event: InputEvent::Wheel(w),
+            }) if !w.mods.ctrl => {
+                wheels.push((*seq, *w));
+                false
+            }
+            _ => true,
+        });
+        wheels
+    }
+
     pub fn on(&self) -> bool {
         self.config.borrow().on
     }

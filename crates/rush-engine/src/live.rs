@@ -1738,21 +1738,24 @@ impl Live {
     }
 
     /// Rola a caixa interna com `overflow: auto/scroll` sob `(x, y)` (px da
-    /// janela, com a página rolada `scroll_y`), se houver: a mais de dentro
+    /// janela, com a página rolada em `scroll`), se houver: a mais de dentro
     /// que ainda tenha para onde ir. `true`: o evento foi consumido e não
     /// vai para a página (rolou, ou `overscroll-behavior: contain`).
     pub fn scroll_box_at(
         &mut self,
         doc: &rush_dom::Document,
         (x, y): (f32, f32),
-        scroll_y: f32,
+        scroll: (f32, f32),
         (dx, dy): (f32, f32),
     ) -> bool {
         let under: Vec<&rush_layout::ScrollBox> = self
             .tree
             .scrolls
             .iter()
-            .filter(|b| b.rect.contains(x, if b.fixed { y } else { y + scroll_y }))
+            .filter(|b| match b.fixed {
+                true => b.rect.contains(x, y),
+                false => b.rect.contains(x + scroll.0, y + scroll.1),
+            })
             .collect();
         let inside = |n: NodeId, outer: NodeId| {
             let mut cur = Some(n);
@@ -1794,7 +1797,8 @@ impl Live {
                 });
                 return true;
             }
-            if sc.overscroll_contain[1] {
+            let contain = sc.overscroll_contain;
+            if (dx != 0.0 && contain[0]) || (dy != 0.0 && contain[1]) {
                 return true;
             }
         }
@@ -3158,7 +3162,7 @@ mod tests {
         ));
         let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
         let view = Rect::new(0.0, 0.0, 400.0, 300.0);
-        assert!(l.scroll_box_at(&p.doc, (10.0, 10.0), 0.0, (0.0, dy)));
+        assert!(l.scroll_box_at(&p.doc, (10.0, 10.0), (0.0, 0.0), (0.0, dy)));
         l.frame(&p, 0.0, view, &Mono);
         assert_eq!(l.tree.scrolls[0].scroll[1], dy, "segue o dedo primeiro");
         l.frame(&p, 100.0, view, &Mono);

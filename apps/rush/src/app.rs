@@ -63,7 +63,9 @@ mod shot;
 mod sidebar;
 mod tips;
 mod urlbar;
+mod wheel;
 mod windows;
+mod zoom;
 
 pub use windows::Browser;
 use windows::{Ctx, Shared};
@@ -156,9 +158,8 @@ fn window_hwnd(w: &Window) -> Option<isize> {
 }
 
 const MAX_CLOSED_TABS: usize = 16;
-const ZOOM_MIN: f32 = 0.5;
-const ZOOM_MAX: f32 = 2.5;
-const ZOOM_STEP: f32 = 0.1;
+const ZOOM_MIN: f32 = crate::site_zoom::MIN;
+const ZOOM_MAX: f32 = crate::site_zoom::MAX;
 
 pub(crate) fn rasterize_logo(size: u32) -> Option<Image> {
     let doc = rush_html::parse(crate::internal::logo_source(size));
@@ -209,6 +210,8 @@ pub struct TabContent {
     shown: bool,
     /// Altura do documento (px CSS), do último quadro.
     page_h: f32,
+    /// Largura que a página rola e onde ela está (px CSS), do último quadro.
+    across: (f32, f32),
     stats: PageStats,
     /// O processo da página caiu ou travou: motivo.
     crashed: Option<String>,
@@ -258,6 +261,7 @@ impl TabContent {
             next: None,
             shown: false,
             page_h: 0.0,
+            across: (0.0, 0.0),
             stats: PageStats::default(),
             crashed: None,
             hung: false,
@@ -656,22 +660,6 @@ impl App {
         }
     }
 
-    fn set_zoom(&mut self, new_zoom: f32) {
-        // A tela imitada tem o próprio ajuste.
-        if self.tabs.is_empty() || self.device_view().is_some() {
-            return;
-        }
-        let z = ((new_zoom * 10.0).round() / 10.0).clamp(ZOOM_MIN, ZOOM_MAX);
-        if let Some(c) = self.tabs.active_mut().content.as_mut() {
-            if (c.zoom - z).abs() < 0.001 {
-                return;
-            }
-            c.zoom = z;
-            self.sync_visibility();
-            self.redraw();
-        }
-    }
-
     /// Viewport (px CSS) e tamanho em px físicos do cartão da página.
     fn viewport(&self) -> (Viewport, (u32, u32)) {
         let zoom = self.active_zoom();
@@ -845,7 +833,7 @@ impl App {
         // Processo novo já em paralelo com a busca do documento.
         let fresh = missing.then(|| self.spawn_host());
         let clock = self.shared.tick();
-        let zoom = self.cfg.default_zoom();
+        let zoom = self.zoom_of(&url);
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
         };
@@ -1050,6 +1038,7 @@ impl App {
             .get_mut(id)
             .and_then(|t| t.content.as_mut()?.next.take())
             .filter(|(nav, h)| *nav == seq && h.alive());
+        let zoom = self.zoom_of(result.as_ref().map_or(&url, |r| &r.url));
         let fresh = swap.then(|| next.map_or_else(|| self.spawn_host(), |(_, h)| Ok(h)));
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
@@ -1057,6 +1046,8 @@ impl App {
         let Some(c) = tab.content.as_mut() else {
             return;
         };
+        // Antes do primeiro quadro: a página nova já nasce no zoom do site.
+        c.zoom = zoom;
         match fresh {
             // Outro site: processo novo (o antigo morre com o `Host`).
             Some(Ok(h)) => {
@@ -1215,6 +1206,7 @@ impl App {
             }
         }
         self.close_shot();
+        self.close_zoom();
         self.close_fill_menu();
         self.close_picker();
         self.x.reveal = true;
@@ -1491,6 +1483,7 @@ impl App {
                 }
                 tab.scroll_y = f.scroll_y;
                 c.page_h = f.page_height;
+                c.across = (f.page_width, f.scroll_x);
                 // Vídeos compostos aqui: posição nova e, se mudou, a camada
                 // que fica por cima. A área deles entra no dano.
                 let mut videos = Vec::with_capacity(f.videos.len());
@@ -1589,6 +1582,7 @@ impl App {
                 }
                 self.record_history(id, &url, &resolved_title);
                 self.on_committed_extra(id, &url);
+                self.zoom_committed(id, &url);
                 self.cfg.mark_session();
                 if active {
                     // Era de um link da página que saiu.
@@ -1661,6 +1655,7 @@ impl App {
                     self.on_compose_area(x, y, w, h);
                 }
             }
+            ToBrowser::Unhandled(u) => self.on_unhandled(id, u),
             ToBrowser::Picker(ask) => {
                 if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
                     self.open_picker(id, hid, ask);
@@ -2185,6 +2180,9 @@ impl App {
                 return;
             }
         }
+        if self.bar_move(x) {
+            return;
+        }
         let zoom = self.active_zoom();
         if let Some(drag_off) = self.scroll_drag {
             let card = self.geom().card;
@@ -2307,6 +2305,10 @@ impl App {
                 true,
             );
         };
+        if let Some(b) = wheel::side_button(button) {
+            self.side_press(b, hit == Hit::Page);
+            return;
+        }
         if button == MouseButton::Middle {
             match hit {
                 Hit::Tab(i) | Hit::TabClose(i) => self.close_tab(i),
@@ -2360,6 +2362,9 @@ impl App {
                     }
                     return;
                 }
+            }
+            if self.bar_press(x, y) {
+                return;
             }
         }
         if hit != Hit::Url && self.url_focus {
@@ -2432,6 +2437,10 @@ impl App {
         if button == MouseButton::Middle {
             self.release_autoscroll();
         }
+        if let Some(b) = wheel::side_button(button) {
+            self.side_release(b);
+            return;
+        }
         if self.devtools_release(button) {
             return;
         }
@@ -2441,7 +2450,7 @@ impl App {
                 if self.drag_release() {
                     return;
                 }
-                if self.scroll_drag.take().is_some() {
+                if self.scroll_drag.take().is_some() || self.bar_release() {
                     return;
                 }
                 Button::Left
@@ -2868,6 +2877,11 @@ impl App {
                 self.paint_find_marks(p, card);
                 p.c.set_clip(clip);
             }
+            if c.across.0 > card.w / c.zoom + 0.5 {
+                p.c.set_clip(phys.intersect(&clip));
+                self.paint_bar(p, card, card.w / c.zoom);
+                p.c.set_clip(clip);
+            }
             self.devtools_paint_paused(p, card);
         } else if tab.is_some_and(|t| t.loading) && !self.page_covered() {
             let f = FontSpec::new(13.0);
@@ -3132,25 +3146,8 @@ impl App {
             let show_star = m.show_bookmark && !t.url().starts_with("about:");
             let star_w = if show_star { 26.0 } else { 0.0 }
                 + self.badges(g).iter().map(|(_, r)| r.w).sum::<f32>();
-            let zoom = self.active_zoom();
-            let zoom_badge =
-                ((zoom - 1.0).abs() > 0.01).then(|| format!("{}%", (zoom * 100.0).round() as u32));
-            let badge_w = zoom_badge
-                .as_ref()
-                .map_or(0.0, |b| p.measure(b, FontSpec::new(11.0)) + 16.0);
-            let text = p.ellipsize(
-                &shown,
-                f,
-                (url.right() - pad - x - badge_w - star_w).max(20.0),
-            );
+            let text = p.ellipsize(&shown, f, (url.right() - pad - x - star_w).max(20.0));
             p.text_in(url, x, &text, f, color);
-            if let Some(zb) = zoom_badge {
-                let zf = FontSpec::new(11.0);
-                let bw = p.measure(&zb, zf) + 10.0;
-                let br = Rect::new(url.right() - pad - bw - star_w + 4.0, url.y + 9.0, bw, 20.0);
-                p.rrect(br, 6.0, th.active);
-                p.text_in(br, br.x + 5.0, &zb, zf, th.text);
-            }
             if show_star {
                 self.paint_bookmark_star(p, g, now);
             }
@@ -3319,6 +3316,8 @@ impl App {
             self.shot_deadline(),
             self.fill_deadline(),
             self.picker_deadline(),
+            self.side_deadline(),
+            self.zoom_deadline(),
             self.dialogs_deadline(),
         ]
         .into_iter()
@@ -3431,6 +3430,7 @@ impl App {
             WindowEvent::CursorLeft { .. } => {
                 self.top_mouse_left();
                 self.show_cursor(Pointer::DEFAULT);
+                self.zoom_move(-1.0, -1.0);
                 if self.mouse_in_page {
                     self.mouse_in_page = false;
                     self.send_input(InputEvent::MouseLeave, false);
@@ -3468,11 +3468,12 @@ impl App {
                 self.stop_autoscroll();
                 // Roda com "dentes": rolagem animada. Trackpad (pixels): o
                 // sistema já suaviza, então vai direto.
-                let (dy, smooth) = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (-y * WHEEL_STEP, true),
-                    MouseScrollDelta::PixelDelta(p) => (-(p.y as f32) / self.scale, false),
+                let s = self.scale;
+                let (dx, dy, smooth) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * WHEEL_STEP, -y * WHEEL_STEP, true),
+                    MouseScrollDelta::PixelDelta(p) => (-p.x as f32 / s, -p.y as f32 / s, false),
                 };
-                self.on_wheel(dy, smooth);
+                self.on_wheel(dx, dy, smooth);
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -3487,7 +3488,7 @@ impl App {
 
 impl App {
     /// Roda do mouse: captura de tela, painel ou página, nessa ordem.
-    fn on_wheel(&mut self, dy: f32, smooth: bool) {
+    fn on_wheel(&mut self, dx: f32, dy: f32, smooth: bool) {
         if self.menu_wheel(dy)
             || self.picker_wheel(dy)
             || self.fill_wheel(dy)
@@ -3495,14 +3496,14 @@ impl App {
         {
             return;
         }
-        if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
+        if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dx, dy, smooth) {
             return;
         }
         if self.sidebar_wheel(dy, smooth) {
             return;
         }
         if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
-            self.send_input(InputEvent::Wheel { dy, smooth }, true);
+            self.page_wheel(dx, dy, smooth);
         }
     }
 

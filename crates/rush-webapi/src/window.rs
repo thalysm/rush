@@ -1393,6 +1393,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("viewport", viewport, 0),
         ("log", log, 1),
         ("error", error, 1),
+        ("wheelListens", crate::wheel::js_listens, 2),
         ("isDark", is_dark, 0),
         ("nodeId", node_id, 1),
         ("tokenList", crate::dom::native_token_list, 2),

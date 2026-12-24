@@ -1307,10 +1307,10 @@ impl Frames {
                 }
             }
             FrameOut::Target { seq, node } => self.on_target(root, from, seq, node, &mut out),
-            FrameOut::WheelUnused { dy, smooth } => {
+            FrameOut::WheelUnused(w) => {
                 if self.within(self.hover, from) {
                     if let Some(p) = self.nodes.get(&from).map(|n| n.parent) {
-                        self.send(root, p, FrameIn::Wheel { dy, smooth });
+                        self.send(root, p, FrameIn::Wheel(w));
                     }
                 }
             }
@@ -1691,7 +1691,10 @@ impl Frames {
                     );
                 }
             }
-            ToBrowser::Cursor(_) | ToBrowser::HoverLink(_) | ToBrowser::Hint(_) => {
+            ToBrowser::Cursor(_)
+            | ToBrowser::HoverLink(_)
+            | ToBrowser::Hint(_)
+            | ToBrowser::Unhandled(_) => {
                 if self.hover == id || self.capture == Some(id) {
                     out.push(Effect::Tab(m));
                 }
@@ -2068,7 +2071,7 @@ impl Frames {
                 None => return,
             },
         };
-        if !matches!(event, InputEvent::Wheel { .. }) || to != from {
+        if !matches!(event, InputEvent::Wheel(_)) || to != from {
             self.set_hover(to, out);
         }
         if matches!(event, InputEvent::MouseDown { .. }) {
@@ -2370,7 +2373,7 @@ impl Frames {
 }
 
 fn is_pointer(e: &InputEvent) -> bool {
-    point_of(e).is_some() || matches!(e, InputEvent::Wheel { .. })
+    point_of(e).is_some() || matches!(e, InputEvent::Wheel(_))
 }
 
 fn header_all(headers: &[(String, String)], name: &str) -> Vec<String> {

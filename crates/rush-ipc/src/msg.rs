@@ -19,7 +19,7 @@ use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -104,6 +104,9 @@ pub enum Button {
     Left,
     Middle,
     Right,
+    /// Botões laterais: voltar e avançar.
+    Back,
+    Forward,
 }
 
 /// Entrada do usuário sobre a página. Coordenadas em px CSS relativos ao
@@ -121,11 +124,8 @@ pub enum InputEvent {
         button: Button,
         mods: Mods,
     },
-    /// Rolagem vertical (px CSS); `smooth` anima (roda com dentes).
-    Wheel {
-        dy: f32,
-        smooth: bool,
-    },
+    /// A roda girou com o ponteiro onde o último `MouseMove` o deixou.
+    Wheel(crate::wheel::Wheel),
     /// Tecla pressionada (`KeyboardEvent.key`).
     Key {
         key: String,
@@ -158,6 +158,8 @@ pub enum InputEvent {
     TextInput(String),
     Paste(String),
     ScrollTo(f32),
+    /// Rolagem horizontal da página (a barra de baixo).
+    ScrollToX(f32),
     /// Texto do IME: o provisório (troca o anterior) ou, com `commit`, o
     /// definitivo.
     Compose {
@@ -279,6 +281,9 @@ pub struct Frame {
     /// Altura do documento e rolagem (px CSS), para a barra de rolagem.
     pub page_height: f32,
     pub scroll_y: f32,
+    /// O mesmo na horizontal.
+    pub page_width: f32,
+    pub scroll_x: f32,
     /// Custo do quadro no renderer (µs), para medir.
     pub paint_us: u32,
     /// Vídeos que o navegador compõe direto na janela, sem esperar o
@@ -933,6 +938,8 @@ pub enum ToBrowser {
     /// A página não cancelou a tecla com `Ctrl` do `Input` desse número: um
     /// atalho que espera por ela (`Ctrl+S`) pode agir.
     KeyFree(u64),
+    /// Uma entrada cujo efeito é da janela (zoom, voltar e avançar).
+    Unhandled(crate::wheel::Unhandled),
     /// Formulário enviado por `POST` no documento principal. O navegador
     /// confere o endereço e navega levando o corpo.
     NavigatePost {
@@ -1010,11 +1017,22 @@ fn get_view(d: &mut Dec) -> Result<Viewport> {
     })
 }
 
-fn put_mods(e: &mut Enc, m: Mods) {
+fn get_button(d: &mut Dec) -> Result<Button> {
+    Ok(match d.u8()? {
+        0 => Button::Left,
+        1 => Button::Middle,
+        2 => Button::Right,
+        3 => Button::Back,
+        4 => Button::Forward,
+        _ => return Err(DecodeError("botão inválido")),
+    })
+}
+
+pub(crate) fn put_mods(e: &mut Enc, m: Mods) {
     e.u8(m.bits());
 }
 
-fn get_mods(d: &mut Dec) -> Result<Mods> {
+pub(crate) fn get_mods(d: &mut Dec) -> Result<Mods> {
     Mods::from_bits(d.u8()?)
 }
 
@@ -1154,10 +1172,9 @@ impl ToRenderer {
                         e.u8(*button as u8);
                         put_mods(&mut e, *mods);
                     }
-                    InputEvent::Wheel { dy, smooth } => {
+                    InputEvent::Wheel(w) => {
                         e.u8(3);
-                        e.f32(*dy);
-                        e.bool(*smooth);
+                        w.put(&mut e);
                     }
                     InputEvent::Key { key, mods } => {
                         e.u8(4);
@@ -1209,6 +1226,10 @@ impl ToRenderer {
                     InputEvent::ScrollTo(y) => {
                         e.u8(11);
                         e.f32(*y);
+                    }
+                    InputEvent::ScrollToX(x) => {
+                        e.u8(20);
+                        e.f32(*x);
                     }
                     InputEvent::Compose { text, commit } => {
                         e.u8(12);
@@ -1598,18 +1619,10 @@ impl ToRenderer {
                     2 => InputEvent::Click {
                         x: get_coord(&mut d)?,
                         y: get_coord(&mut d)?,
-                        button: match d.u8()? {
-                            0 => Button::Left,
-                            1 => Button::Middle,
-                            2 => Button::Right,
-                            _ => return Err(DecodeError("botão inválido")),
-                        },
+                        button: get_button(&mut d)?,
                         mods: get_mods(&mut d)?,
                     },
-                    3 => InputEvent::Wheel {
-                        dy: d.f32_in(-1.0e9, 1.0e9)?,
-                        smooth: d.bool()?,
-                    },
+                    3 => InputEvent::Wheel(crate::wheel::Wheel::get(&mut d)?),
                     4 => InputEvent::Key {
                         key: d.str(MAX_KEY)?,
                         mods: get_mods(&mut d)?,
@@ -1617,23 +1630,13 @@ impl ToRenderer {
                     5 => InputEvent::MouseDown {
                         x: get_coord(&mut d)?,
                         y: get_coord(&mut d)?,
-                        button: match d.u8()? {
-                            0 => Button::Left,
-                            1 => Button::Middle,
-                            2 => Button::Right,
-                            _ => return Err(DecodeError("botão inválido")),
-                        },
+                        button: get_button(&mut d)?,
                         mods: get_mods(&mut d)?,
                     },
                     6 => InputEvent::MouseUp {
                         x: get_coord(&mut d)?,
                         y: get_coord(&mut d)?,
-                        button: match d.u8()? {
-                            0 => Button::Left,
-                            1 => Button::Middle,
-                            2 => Button::Right,
-                            _ => return Err(DecodeError("botão inválido")),
-                        },
+                        button: get_button(&mut d)?,
                         mods: get_mods(&mut d)?,
                     },
                     7 => InputEvent::KeyDown {
@@ -1651,6 +1654,7 @@ impl ToRenderer {
                     9 => InputEvent::TextInput(d.str(MAX_TEXT)?),
                     10 => InputEvent::Paste(d.str(MAX_BODY)?),
                     11 => InputEvent::ScrollTo(d.f32_in(0.0, 1.0e9)?),
+                    20 => InputEvent::ScrollToX(d.f32_in(0.0, 1.0e9)?),
                     12 => InputEvent::Compose {
                         text: d.str(MAX_TEXT)?,
                         commit: d.bool()?,
@@ -1981,6 +1985,8 @@ impl ToBrowser {
                 }
                 e.f32(f.page_height);
                 e.f32(f.scroll_y);
+                e.f32(f.page_width);
+                e.f32(f.scroll_x);
                 e.u32(f.paint_us);
                 e.len(f.videos.len());
                 for v in &f.videos {
@@ -2375,6 +2381,11 @@ impl ToBrowser {
                 crate::picker::put_ask(&mut e, a);
                 e.finish()
             }
+            ToBrowser::Unhandled(u) => {
+                let mut e = Enc::new(135);
+                u.put(&mut e);
+                e.finish()
+            }
             ToBrowser::Dialog(a) => {
                 let mut e = Enc::new(130);
                 crate::dialog::put_ask(&mut e, a);
@@ -2544,6 +2555,8 @@ impl ToBrowser {
                     pixels,
                     page_height: d.f32_in(0.0, 1.0e9)?,
                     scroll_y: d.f32_in(0.0, 1.0e9)?,
+                    page_width: d.f32_in(0.0, 1.0e9)?,
+                    scroll_x: d.f32_in(0.0, 1.0e9)?,
                     paint_us: d.u32()?,
                     videos: {
                         let n = d.count(MAX_VIDEO_LAYERS, 37)?;
@@ -2912,6 +2925,7 @@ impl ToBrowser {
                 id: d.u64()?,
                 block: d.bool()?,
             },
+            135 => ToBrowser::Unhandled(crate::wheel::Unhandled::get(&mut d)?),
             120 => ToBrowser::Fill(crate::fill::get_event(&mut d)?),
             121 => ToBrowser::NavigatePost {
                 url: d.str(MAX_URL)?,

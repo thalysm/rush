@@ -11,8 +11,9 @@
 //! move X Y             ponteiro (px CSS da página)
 //! click X Y            clique com o botão esquerdo
 //! menu X Y             clique com o botão direito; diz o menu pedido
+//! bclick X Y           com o lateral de voltar (`fclick`: o de avançar)
 //! drag X Y X2 Y2       arrasta com o botão esquerdo
-//! wheel DY             roda
+//! wheel DY [DX] [ctrl] [shift]  roda (px CSS)
 //! type TEXTO           digita tecla por tecla
 //! key TECLA            uma tecla (`Tab`, `Shift+Tab`, `Ctrl+z`)
 //! paste TEXTO          cola (`\n` quebra a linha)
@@ -86,6 +87,9 @@ impl Drive {
             });
             for t in std::mem::take(&mut self.s.top) {
                 self.out.push_str(&format!("topo: {t}\n"));
+            }
+            for u in std::mem::take(&mut self.s.left) {
+                self.out.push_str(&format!("janela: {u:?}\n"));
             }
             self.told_dialogs();
             match r {
@@ -189,9 +193,13 @@ impl Drive {
                 }
             }
             "move" => self.input(InputEvent::MouseMove { x: n(0), y: n(1) }),
-            "click" | "menu" => {
-                let right = op == "menu";
-                let button = if right { Button::Right } else { Button::Left };
+            "click" | "menu" | "bclick" | "fclick" => {
+                let button = match op {
+                    "menu" => Button::Right,
+                    "bclick" => Button::Back,
+                    "fclick" => Button::Forward,
+                    _ => Button::Left,
+                };
                 let (x, y) = (n(0), n(1));
                 let mods = Mods::default();
                 self.input(InputEvent::MouseMove { x, y });
@@ -219,10 +227,20 @@ impl Drive {
                 text: rest.into(),
                 commit: op == "commit",
             }),
-            "wheel" => self.input(InputEvent::Wheel {
-                dy: n(0),
-                smooth: false,
-            }),
+            // `wheel DY [DX] [ctrl|shift]`, em px CSS.
+            "wheel" => {
+                let has = |k: &str| rest.split_whitespace().any(|w| w == k);
+                self.input(InputEvent::Wheel(rush_ipc::Wheel {
+                    dx: n(1),
+                    dy: n(0),
+                    mods: Mods {
+                        ctrl: has("ctrl"),
+                        shift: has("shift"),
+                        ..Mods::default()
+                    },
+                    ..Default::default()
+                }));
+            }
             "type" => {
                 for c in rest.chars() {
                     let c = c.to_string();

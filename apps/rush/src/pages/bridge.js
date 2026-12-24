@@ -149,6 +149,9 @@
       return post('setPermission', { origin: origin, kind: kind, state: state == null ? null : state });
     },
     clearPermissions: function (origin) { return post('clearPermissions', { origin: origin }); },
+    // Zoom por site: `value` é `[{ site, percent }]` (também ao esquecer um).
+    zooms: function () { return post('zooms'); },
+    forgetZoom: function (site) { return post('forgetZoom', { site: site }); },
     // Ferramentas de desenvolvedor: promessa com o resultado do método
     // (do navegador ou do agente da página inspecionada).
     devtools: function (method, params) {
