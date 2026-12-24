@@ -4302,10 +4302,29 @@ mod tests {
         );
         let get = |id| st.get(by_id(&doc, id)).unwrap();
         assert_eq!(get("p").display, Display::None);
-        assert_ne!(get("s").display, Display::None);
+        assert_eq!(get("s").display, Display::ListItem);
+        assert_eq!(get("s").list_style, ListStyle::DisclosureClosed);
+        assert!(get("s").inh().list_inside);
         assert_eq!(get("t").padding[LEFT], Len::Px(7.0));
         assert_eq!(get("t").valign, VAlign::Top);
         assert_eq!(get("t").inh().border_spacing, [0.0; 2]);
+    }
+
+    #[test]
+    fn list_style_shorthand_sets_the_three_parts() {
+        let (doc, st) = styles_for(
+            "<ul><li id=a>x</li><li id=b>x</li><li id=c>x</li></ul>",
+            "li { list-style: square inside url(\"m.png\") } #b { list-style: none } \
+             #c { list-style: outside }",
+        );
+        let get = |id| {
+            let s = st.get(by_id(&doc, id)).unwrap();
+            let i = s.inh();
+            (s.list_style, i.list_inside, i.list_style_image.is_some())
+        };
+        assert_eq!(get("a"), (ListStyle::Square, true, true));
+        assert_eq!(get("b"), (ListStyle::None, false, false));
+        assert_eq!(get("c"), (ListStyle::Disc, false, false));
     }
 
     #[test]

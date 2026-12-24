@@ -65,10 +65,10 @@ fn check(html: &str, setup: &str, cases: &[(&str, &str)]) {
         w.eval(&mut p, src).unwrap();
     }
     // As respostas chegam de outra thread, que numa máquina cheia demora.
-    for i in 0..400 {
+    for turn in 0..200 {
         std::thread::sleep(Duration::from_millis(15));
         w.run_tasks(&mut p, Duration::from_millis(100));
-        if i >= 9 && w.pending_urls().is_empty() {
+        if turn >= 9 && w.is_quiet() {
             break;
         }
     }

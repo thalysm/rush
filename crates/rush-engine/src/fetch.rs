@@ -481,7 +481,9 @@ pub fn origin_of(url: &str) -> Option<String> {
     if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") {
         return None;
     }
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    // A barra invertida fecha o nome como a outra: o leitor de URLs a trata
+    // igual, e `https://b.com\@a.com/` é de `b.com`.
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let mut auth = &rest[..end];
     if let Some(i) = auth.rfind('@') {
         auth = &auth[i + 1..];

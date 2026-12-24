@@ -440,6 +440,9 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
                 if matches!(&*e.tag, "script" | "link" | "style" | "img" | "iframe") {
                     v.push((id, e.tag.to_string()));
                 }
+                if e.attr("autofocus").is_some() {
+                    v.push((id, "autofocus".into()));
+                }
                 if s.doc.has_shadows() {
                     stack.extend(s.doc.shadow_root(id));
                 }
@@ -459,6 +462,7 @@ fn on_connected(rt: &mut Runtime, node: NodeId) {
             }),
             "img" => with(|s| queue_img_load(s, id)),
             "iframe" => with(|s| crate::frames::update(s, id, true)),
+            "autofocus" => with(|s| crate::autofocus::connected(s, id)),
             _ => {}
         }
     }
@@ -2081,7 +2085,7 @@ pub(crate) fn set_focus_node(rt: &mut Runtime, target: Option<NodeId>, visible: 
 
 /// Quem recebe o foco de `el.focus()`: o próprio, se pode e aparece na
 /// página, ou o primeiro que pode dentro de um componente que o repassa.
-fn focus_target(s: &mut State, id: NodeId) -> Option<NodeId> {
+pub(crate) fn focus_target(s: &mut State, id: NodeId) -> Option<NodeId> {
     if !s.doc.is_connected(id) {
         return None;
     }

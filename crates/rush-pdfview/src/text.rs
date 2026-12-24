@@ -1,5 +1,7 @@
 //! Junta os caracteres posicionados em trechos, para seleção e busca.
 
+use rush_unicode::search::{self, Options};
+
 use crate::interp::Glyph;
 
 /// Trecho de texto numa linha reta. As posições são ao longo da linha de
@@ -147,41 +149,14 @@ pub fn runs(glyphs: &[Glyph]) -> Vec<Run> {
     out
 }
 
-/// Letra para comparar: minúscula e sem acento.
-fn fold(c: char) -> impl Iterator<Item = char> {
-    let c = match c {
-        '\u{2018}' | '\u{2019}' => '\'',
-        '\u{201c}' | '\u{201d}' => '"',
-        '\u{2010}'..='\u{2015}' => '-',
-        c => c,
-    };
-    c.to_lowercase().map(base)
-}
-
-/// Letra latina sem o acento.
-fn base(c: char) -> char {
-    match c {
-        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
-        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
-        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' => 'i',
-        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
-        'ò'..='ö' | 'ō' | 'ŏ' | 'ő' => 'o',
-        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
-        'ý' | 'ÿ' => 'y',
-        'ś' | 'ŝ' | 'ş' | 'š' => 's',
-        'ź' | 'ż' | 'ž' => 'z',
-        c => c,
-    }
-}
-
 /// Ponto do texto: (trecho, unidade UTF-16).
 pub type At = (usize, usize);
 
-/// Ocorrências de `query` (sem diferenciar maiúsculas e acentos), do
-/// começo ao fim de cada uma.
-pub fn search(runs: &[Run], query: &str) -> Vec<(At, At)> {
-    let q: Vec<char> = squeeze(query.trim().chars().flat_map(fold));
+/// Ocorrências de `query` (sem diferenciar acentos), do começo ao fim de
+/// cada uma.
+pub fn search(runs: &[Run], query: &str, o: Options) -> Vec<(At, At)> {
+    let fold = |c| search::fold(c, o.case);
+    let q = search::pattern(query.trim(), o.case);
     if q.is_empty() {
         return Vec::new();
     }
@@ -193,7 +168,6 @@ pub fn search(runs: &[Run], query: &str) -> Vec<(At, At)> {
         for c in r.text.chars() {
             let n = c.len_utf16();
             for f in fold(c) {
-                let f = if f.is_whitespace() { ' ' } else { f };
                 if f == ' ' && text.last().is_some_and(|t| t.0 == ' ') {
                     continue;
                 }
@@ -213,28 +187,11 @@ pub fn search(runs: &[Run], query: &str) -> Vec<(At, At)> {
             _ => {}
         }
     }
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + q.len() <= text.len() {
-        if text[i..].iter().zip(&q).all(|(t, q)| t.0 == *q) {
-            out.push((text[i].1, text[i + q.len() - 1].2));
-            i += q.len();
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-fn squeeze(it: impl Iterator<Item = char>) -> Vec<char> {
-    let mut v: Vec<char> = Vec::new();
-    for c in it {
-        let c = if c.is_whitespace() { ' ' } else { c };
-        if c != ' ' || v.last() != Some(&' ') {
-            v.push(c);
-        }
-    }
-    v
+    let letters: Vec<char> = text.iter().map(|t| t.0).collect();
+    search::find(&letters, &q, o.word, usize::MAX)
+        .into_iter()
+        .map(|i| (text[i].1, text[i + q.len() - 1].2))
+        .collect()
 }
 
 #[cfg(test)]
@@ -269,8 +226,14 @@ mod tests {
         assert_eq!(r[1].text, "ções do ano");
         assert_eq!((r[0].sep, r[1].sep), (Sep::Line, Sep::Space));
         assert_eq!(r[1].at.len(), 12);
-        assert_eq!(search(&r, "INFORMACOES do"), [((0, 0), (1, 7))]);
-        assert_eq!(search(&r, "ano 2024"), [((1, 8), (2, 4))]);
-        assert!(search(&r, "xyz").is_empty());
+        let any = Options::default();
+        assert_eq!(search(&r, "INFORMACOES do", any), [((0, 0), (1, 7))]);
+        assert_eq!(search(&r, "ano 2024", any), [((1, 8), (2, 4))]);
+        assert!(search(&r, "xyz", any).is_empty());
+        let word = Options { word: true, ..any };
+        assert!(search(&r, "an", word).is_empty());
+        assert_eq!(search(&r, "ano", word).len(), 1);
+        let case = Options { case: true, ..any };
+        assert!(search(&r, "ANO", case).is_empty());
     }
 }

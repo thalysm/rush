@@ -49,6 +49,12 @@ pub(crate) struct Track {
     scan: Option<(u64, Instant, bool)>,
 }
 
+impl Track {
+    pub fn was_password(&self, id: NodeId) -> bool {
+        self.passwords.contains(&id)
+    }
+}
+
 /// Resultado de [`WebRuntime::autofill_poll`].
 #[derive(Default, Debug, PartialEq)]
 pub struct Polled {

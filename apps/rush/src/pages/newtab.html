@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Nova aba</title>
+<style>/*COMMON_CSS*/</style>
+<style id="colors">:root{/*COLORS*/}</style>
+<style>
+body { background: var(--page-b); overflow-x: hidden; }
+.back { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background-image: linear-gradient(180deg, var(--page-a) 0%, var(--page-b) 100%); }
+.glow { position: absolute; left: 50%; top: 90px; width: 760px; height: 320px; margin-left: -380px; background-image: radial-gradient(380px 160px at 50% 50%, var(--glow), transparent); }
+button, input { font-family: var(--ui); }
+[hidden] { display: none !important; }
+.page { position: relative; max-width: 640px; margin: 0 auto; padding: 15vh 24px 72px; }
+.brand { display: flex; align-items: center; justify-content: center; gap: 12px; margin-bottom: 30px; user-select: none; }
+.brand svg { width: 44px; height: 44px; flex-shrink: 0; }
+.brand span { font-size: 34px; font-weight: 600; letter-spacing: -1px; line-height: 44px; }
+
+.search { display: flex; align-items: center; gap: 12px; height: 52px; padding: 0 18px; border-radius: 16px;
+  background: var(--search); border: 1px solid var(--outline); transition: border-color 0.15s ease, background-color 0.15s ease; }
+.search:focus-within { border-color: var(--accent); }
+.search svg { width: 18px; height: 18px; flex-shrink: 0; color: var(--dim); }
+.search input { flex: 1; min-width: 0; height: 40px; padding: 0; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 16px; }
+.search input::placeholder { color: var(--dim); }
+
+.tiles { display: flex; flex-wrap: wrap; justify-content: center; margin: 34px -8px 0; }
+.tile { position: relative; width: 120px; padding: 12px 8px 10px; border-radius: 16px; color: var(--text); text-align: center;
+  user-select: none; -webkit-user-select: none; border: 0; background: transparent; cursor: pointer; display: block; font-size: 12.5px; line-height: 18px; outline: 0; }
+.tile .box { display: flex; align-items: center; justify-content: center; width: 52px; height: 52px; margin: 0 auto 9px; border-radius: 16px;
+  background: var(--card); border: 1px solid var(--card-line); font-size: 20px; font-weight: 600;
+  transition: transform 0.18s ease, background-color 0.18s ease; }
+.tile .plate, .tile:hover .plate { background: var(--plate); }
+.tile img { width: 26px; height: 26px; display: block; border-radius: 5px; }
+.add { color: var(--dim); }
+.add .box { font-weight: 400; font-size: 24px; }
+.tile .name { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tile.pinned .name::before { content: ""; display: inline-block; width: 5px; height: 5px; border-radius: 3px; background: var(--accent); margin-right: 6px; vertical-align: 2px; }
+.tile:hover .box, .tile:focus-visible .box { background: var(--active); transform: translateY(-2px); }
+.tile:focus-visible .box { border-color: var(--accent); }
+.tile .more { position: absolute; right: 12px; top: 4px; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 9px; background: var(--popup);
+  color: var(--dim); cursor: pointer; opacity: 0; transition: opacity 0.15s ease; }
+.more svg { display: block; width: 14px; height: 14px; margin: 0 auto; }
+.tile:hover .more, .tile .more:focus, .tile.open .more { opacity: 1; }
+.tile .more:hover { color: var(--text); background: var(--active); }
+.dragging .tile { transition: transform 0.18s ease; }
+.dragging .tile.held { transition: none; z-index: 5; cursor: grabbing; }
+.dragging .tile.held .box { background: var(--active); }
+.dragging .more { opacity: 0 !important; }
+
+.resume { display: flex; align-items: center; gap: 14px; width: 100%; max-width: 440px; margin: 30px auto 0; padding: 12px 16px; border-radius: 14px;
+  background: var(--card); border: 1px solid var(--card-line); color: var(--text); text-align: left; cursor: pointer; font-size: 13.5px; transition: background-color 0.15s ease; }
+.resume:hover, .resume:focus-visible { background: var(--hover); }
+.resume svg { width: 20px; height: 20px; flex-shrink: 0; color: var(--accent); }
+.resume div { flex: 1; min-width: 0; }
+.resume b { display: block; font-weight: 600; }
+.resume span { display: block; color: var(--dim); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.gear { position: fixed; right: 18px; bottom: 16px; width: 36px; height: 36px; padding: 0; border-radius: 11px; border: 1px solid transparent; background: transparent;
+  color: var(--dim); cursor: pointer; display: flex; align-items: center; justify-content: center; transition: background-color 0.15s ease; }
+.gear:hover, .gear.on { background: var(--hover); color: var(--text); }
+.gear svg { width: 18px; height: 18px; }
+
+.pop { position: absolute; z-index: 20; min-width: 190px; padding: 6px; border-radius: 13px; background: var(--popup); border: 1px solid var(--outline);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22); animation: pop 0.12s ease; }
+.pop button { display: block; width: 100%; padding: 8px 11px; border: 0; border-radius: 8px; background: transparent; color: var(--text); text-align: left; font-size: 13px; cursor: pointer; }
+.pop button:hover, .pop button:focus-visible { background: var(--hover); outline: 0; }
+.pop button.bad { color: var(--danger); }
+#panel { position: fixed; right: 18px; bottom: 60px; width: 290px; padding: 14px 16px; }
+#panel h2 { font-size: 14px; margin-bottom: 8px; }
+#panel .opt { display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 0; border-radius: 0; }
+#panel .opt:hover { background: transparent; }
+#panel .opt span { flex: 1; }
+#panel .link { padding: 8px 0 2px; color: var(--accent); }
+#panel .link:hover { background: transparent; }
+
+.scrim { position: fixed; left: 0; top: 0; right: 0; bottom: 0; z-index: 30; background: rgba(8, 7, 12, 0.5); display: flex; align-items: center; justify-content: center; }
+.dialog { width: 380px; max-width: 90%; padding: 20px; border-radius: 16px; background: var(--popup); border: 1px solid var(--outline); animation: pop 0.14s ease; }
+.dialog h2 { font-size: 17px; margin-bottom: 14px; }
+.dialog label { display: block; color: var(--dim); font-size: 12px; margin-bottom: 12px; }
+.dialog input { display: block; width: 100%; margin-top: 5px; padding: 9px 11px; border-radius: 9px; border: 1px solid var(--outline); background: var(--field); color: var(--text); font-size: 14px; outline: 0; }
+.dialog input:focus { border-color: var(--accent); }
+.dialog .err { min-height: 18px; color: var(--danger); font-size: 12.5px; }
+.dialog .row { display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px; }
+
+.note { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 25; display: flex; align-items: center; gap: 14px; padding: 10px 12px 10px 16px;
+  border-radius: 12px; background: var(--popup); border: 1px solid var(--outline); font-size: 13px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.2); }
+.note button { padding: 4px 8px; border: 0; border-radius: 7px; background: transparent; color: var(--accent); font-size: 13px; font-weight: 600; cursor: pointer; }
+.note button:hover { background: var(--hover); }
+
+@keyframes pop { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+.still * { animation: none !important; transition: none !important; }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+@media (max-height: 560px) { .page { padding-top: 6vh; } .brand { margin-bottom: 20px; } .tiles { margin-top: 20px; } .resume { margin-top: 16px; } }
+</style>
+</head>
+<body class="/*STILL*/">
+<div class="back"></div>
+<div class="glow"></div>
+<main class="page">
+  <div class="brand"><!--LOGO--><span>rush</span></div>
+  <form class="search" id="search" role="search">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>
+    <input id="q" type="text" autocomplete="off" spellcheck="false" aria-label="Pesquisar ou digitar um endereço" placeholder="Pesquisar com /*ENGINE*/ ou digitar um endereço">
+  </form>
+  <div class="tiles" id="tiles" role="list" aria-label="Atalhos" /*NO-TILES*/><!--TILES--></div>
+  <button class="resume" id="resume" type="button" /*NO-RESUME*/>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 1 0 2.6-5.9"/><path d="M4 4v4.5h4.5"/><path d="M12 8v4.4l2.8 1.8"/></svg>
+    <div><b>Continuar de onde parei</b><span id="resume-what"><!--RESUME--></span></div>
+  </button>
+</main>
+<button class="gear" id="gear" type="button" title="Personalizar a nova aba" aria-label="Personalizar a nova aba">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg>
+</button>
+<script>var DATA = /*DATA*/null;</script>
+<script>
+/*NEWTAB_JS*/
+</script>
+</body>
+</html>

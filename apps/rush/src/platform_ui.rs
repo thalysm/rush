@@ -444,14 +444,19 @@ impl PlatformUi {
                 *a = None;
             }
             let http = art_url.starts_with("https://") || art_url.starts_with("http://");
-            if http {
+            // O pedido é da página: leva a origem dela.
+            let req =
+                rush_engine::Request::subresource(&art_url, rush_engine::Destination::Image, None);
+            let at = platform::client(c.host).map(|c| c.url);
+            let req = crate::host::police(at.as_deref(), req).ok();
+            if let Some(req) = req.filter(|_| http) {
                 let loader = self.loader.clone();
                 let controls = m.controls.clone();
                 let owner = m.owner.clone();
                 let cache = m.artwork.clone();
                 let host = c.host;
                 std::thread::spawn(move || {
-                    let Ok(res) = loader.fetch_subresource(&art_url) else {
+                    let Ok(res) = loader.request(&req) else {
                         return;
                     };
                     if !(200..300).contains(&res.status) || res.body.len() > (8 << 20) {

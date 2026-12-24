@@ -135,6 +135,13 @@ impl App {
             self.open_picker(id, hid, ask);
             return;
         }
+        let m = match m {
+            ToBrowser::Dialog(a) => return self.on_dialog(id, hid, a),
+            ToBrowser::BeforeUnloadDone { id: ask, block } => {
+                return self.on_unload_done(id, hid, ask, block)
+            }
+            m => m,
+        };
         let hwnd = self.win.as_ref().and_then(|w| window_hwnd(&w.window));
         let visible = active && !self.hidden;
         let Some(h) = self

@@ -100,6 +100,14 @@ impl FrameState {
         self.me.as_ref().is_some_and(|m| m.ctx.id != ROOT_FRAME)
     }
 
+    /// Todos os documentos de fora são da origem `mine`? (Na página de cima
+    /// não há nenhum.)
+    pub fn same_origin_as_outer(&self, mine: &str) -> bool {
+        let outer = self.me.as_ref().map(|m| &m.ctx.ancestors);
+        !self.inner()
+            || (!self.opaque_origin() && outer.is_some_and(|o| o.iter().all(|a| a == mine)))
+    }
+
     pub fn holds(&self, n: NodeId) -> bool {
         self.live.contains_key(&n)
     }

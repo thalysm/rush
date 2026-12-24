@@ -17,7 +17,7 @@ use rush_engine::{
 };
 
 use crate::h2::{code, encode_frame, flag, parse_frame, ty, PREFACE};
-use crate::{hpack, ws, NetLoader, Options};
+use crate::{hpack, ws, Challenge, LoginAsk, NetLoader, Options};
 
 fn loader(h2c: bool) -> NetLoader {
     NetLoader::with_options(
@@ -26,6 +26,7 @@ fn loader(h2c: bool) -> NetLoader {
             http2: true,
             h2c_prior_knowledge: h2c,
             system_proxy: false,
+            proxy: None,
         },
     )
 }
@@ -1291,4 +1292,160 @@ fn unbase64url(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+// ------------------------------------------------------------ Login HTTP
+
+/// Servidor com `/a/` fechada por `Basic` (`eu` e `certa`).
+fn locked_server() -> H1Server {
+    H1Server::start(|s, _, _| {
+        let ok = s.get("authorization") == Some(&crate::auth::basic("eu", "certa"));
+        let to = |l: &str| Act::Reply(reply(302, &[("location", l)], b""));
+        if let Some(l) = s.path.strip_prefix("/vai?") {
+            return to(l);
+        }
+        if let (true, Some(l)) = (ok, s.path.strip_prefix("/a/vai?")) {
+            return to(l);
+        }
+        Act::Reply(if ok || !s.path.starts_with("/a/") {
+            reply(200, &[], b"dentro")
+        } else {
+            reply(401, &[("www-authenticate", "Basic realm=\"r\"")], b"fora")
+        })
+    })
+}
+
+fn asked(net: &NetLoader, r: &Response) -> Option<LoginAsk> {
+    net.login_wanted(&r.url, r.status, &r.headers)
+}
+
+fn nav(url: &str) -> Request {
+    Request {
+        mode: rush_engine::RequestMode::Navigate,
+        ..Request::get(url)
+    }
+}
+
+/// Navega até a área fechada e entra.
+fn log_in(net: &NetLoader, url: &str) {
+    let r = net.request(&nav(url)).unwrap();
+    net.set_login(url, &asked(net, &r).unwrap(), "eu", "certa");
+    assert_eq!(net.request(&nav(url)).unwrap().body, b"dentro");
+}
+
+fn logins_seen(srv: &H1Server) -> Vec<String> {
+    let seen = srv.seen.lock().unwrap();
+    seen.iter()
+        .filter(|s| s.get("authorization").is_some())
+        .map(|s| s.path.clone())
+        .collect()
+}
+
+#[test]
+fn basic_login_asks_enters_and_forgets_a_wrong_password() {
+    let srv = locked_server();
+    let net = loader(false);
+    let url = srv.url("/a/x");
+    let r = net.request(&nav(&url)).unwrap();
+    assert_eq!((r.status, &r.body[..]), (401, &b"fora"[..]));
+    let ask = asked(&net, &r).unwrap();
+    assert_eq!(ask.place, srv.url(""));
+    assert_eq!((ask.proxy, ask.secure), (false, false));
+    assert_eq!(ask.challenge, Challenge::Basic("r".into()));
+    // Errada: pede de novo e não insiste nela.
+    net.set_login(&url, &ask, "eu", "errada");
+    assert_eq!(net.request(&nav(&url)).unwrap().status, 401);
+    let tries = logins_seen(&srv).len();
+    assert_eq!(net.request(&nav(&url)).unwrap().status, 401);
+    assert_eq!(logins_seen(&srv).len(), tries);
+    // Certa: a pasta toda vai com o login sem esperar o 401.
+    log_in(&net, &url);
+    assert_eq!(net.request(&nav(&srv.url("/a/y"))).unwrap().status, 200);
+    assert_eq!(srv.count("/a/y"), 1);
+    // Fora da pasta não vai.
+    net.request(&nav(&srv.url("/b"))).unwrap();
+    assert!(!logins_seen(&srv).contains(&"/b".to_string()));
+    // Apagar os cookies sai dos logins.
+    net.clear_cookies();
+    assert_eq!(net.request(&nav(&url)).unwrap().status, 401);
+}
+
+#[test]
+fn a_login_never_reaches_another_origin() {
+    let (srv, other) = (locked_server(), locked_server());
+    let net = loader(false);
+    log_in(&net, &srv.url("/a/x"));
+    // O servidor manda para outra origem, com o mesmo realm.
+    let to = srv.url(&format!("/a/vai?{}", other.url("/a/x")));
+    let r = net.request(&nav(&to)).unwrap();
+    assert_eq!((r.url, r.status), (other.url("/a/x"), 401));
+    assert_eq!(logins_seen(&other), Vec::<String>::new());
+    // Uma página de outra origem não faz o login ir, nem por redirecionamento
+    // da própria origem, nem num quadro.
+    let before = logins_seen(&srv).len();
+    let page = other.url("/pagina");
+    let img = |u: &str| Request::subresource(u, Destination::Image, Some(&page));
+    for u in [
+        srv.url("/a/x"),
+        other.url(&format!("/vai?{}", srv.url("/a/x"))),
+    ] {
+        assert_eq!(net.request(&img(&u)).unwrap().status, 401, "{u}");
+    }
+    let mut frame = nav(&srv.url("/a/x")).with_destination(Destination::Iframe);
+    frame.origin = Some(srv.url(""));
+    frame.top_site = Some("https://outro.test".into());
+    assert_eq!(net.request(&frame).unwrap().status, 401);
+    assert_eq!(logins_seen(&srv).len(), before);
+    // A própria página, sim.
+    let own = Request::subresource(
+        &srv.url("/a/i.png"),
+        Destination::Image,
+        Some(&srv.url("/a/x")),
+    );
+    assert_eq!(net.request(&own).unwrap().status, 200);
+}
+
+#[test]
+fn a_proxy_asks_for_its_own_login() {
+    let proxy = H1Server::start(|s, _, _| {
+        let ok = s.get("proxy-authorization") == Some(&crate::auth::basic("eu", "certa"));
+        Act::Reply(match (ok, s.method.as_str()) {
+            (false, _) => reply(407, &[("proxy-authenticate", "Basic realm=\"p\"")], b""),
+            (true, "CONNECT") => reply(502, &[], b""),
+            (true, _) => reply(200, &[], b"pelo proxy"),
+        })
+    });
+    let net = NetLoader::with_options(
+        None,
+        Options {
+            proxy: Some(format!("127.0.0.1:{}", proxy.port)),
+            ..Options::default()
+        },
+    );
+    let e = net
+        .request(&nav("https://site.test/"))
+        .unwrap_err()
+        .to_string();
+    let ask = net
+        .login_wanted_by_tunnel("https://site.test/", &e)
+        .unwrap();
+    assert_eq!(ask.place, format!("127.0.0.1:{}", proxy.port));
+    let r = net.request(&nav("http://site.test/")).unwrap();
+    assert_eq!(r.status, 407);
+    assert_eq!(asked(&net, &r), Some(ask.clone()));
+    net.set_login("http://site.test/", &ask, "eu", "certa");
+    let r = net.request(&nav("http://site.test/")).unwrap();
+    assert_eq!(r.body, b"pelo proxy");
+    let e = net.request(&nav("https://site.test/")).unwrap_err();
+    assert!(e.to_string().contains("502"), "{e}");
+    // Um site que imita o proxy não abre cartão.
+    let h = [(
+        "proxy-authenticate".to_string(),
+        "Basic realm=x".to_string(),
+    )];
+    assert_eq!(net.login_wanted("https://site.test/", 407, &h), None);
+    assert_eq!(
+        loader(false).login_wanted("http://site.test/", 407, &h),
+        None
+    );
 }

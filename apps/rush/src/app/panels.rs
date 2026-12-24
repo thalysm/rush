@@ -9,6 +9,9 @@
 
 use std::collections::HashMap;
 
+use super::connection::{self, Conn, Failure};
+use super::field::{Field, FieldKey};
+use super::menu::Menu;
 use super::sidebar::XHit;
 use super::*;
 use crate::bookmarks;
@@ -21,132 +24,15 @@ use crate::permissions::{self, Kind, Setting};
 use crate::shortcuts::Action;
 use crate::workspaces::Workspaces;
 /// Começo da lista de permissões no painel do site (sem o bloqueador).
-const SITE_PERMS_Y: f32 = 194.0;
+const SITE_PERMS_Y: f32 = 210.0;
+/// Quadro que diz se a conexão é segura.
+const SITE_VERDICT_H: f32 = 70.0;
 /// Altura da parte do bloqueador no painel do site.
 const SITE_SHIELD_H: f32 = 62.0;
 /// Fonte dos botões pequenos (linhas de download, permissões do site).
 const SMALL_BTN: FontSpec = FontSpec::new(11.5);
 /// Tempo de vida das notificações na tela.
 const TOAST_SECS: f32 = 6.0;
-
-/// Campo de texto de uma linha (editor de favorito, nome do espaço).
-#[derive(Clone, Debug, Default)]
-pub(super) struct Field {
-    pub text: String,
-    pub cursor: usize,
-}
-
-pub(super) enum FieldKey {
-    Changed,
-    Moved,
-    Enter,
-    Escape,
-    Ignored,
-}
-
-impl Field {
-    pub fn new(t: &str) -> Field {
-        Field {
-            text: t.to_string(),
-            cursor: t.len(),
-        }
-    }
-
-    pub fn key(&mut self, ev: &KeyEvent, ctrl: bool) -> FieldKey {
-        match &ev.logical_key {
-            Key::Named(NamedKey::Enter) => FieldKey::Enter,
-            Key::Named(NamedKey::Escape) => FieldKey::Escape,
-            Key::Named(NamedKey::Backspace) => {
-                if let Some((i, _)) = self.text[..self.cursor].char_indices().next_back() {
-                    self.text.replace_range(i..self.cursor, "");
-                    self.cursor = i;
-                }
-                FieldKey::Changed
-            }
-            Key::Named(NamedKey::Delete) => {
-                if let Some(ch) = self.text[self.cursor..].chars().next() {
-                    let end = self.cursor + ch.len_utf8();
-                    self.text.replace_range(self.cursor..end, "");
-                }
-                FieldKey::Changed
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                if let Some((i, _)) = self.text[..self.cursor].char_indices().next_back() {
-                    self.cursor = i;
-                }
-                FieldKey::Moved
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                if let Some(ch) = self.text[self.cursor..].chars().next() {
-                    self.cursor += ch.len_utf8();
-                }
-                FieldKey::Moved
-            }
-            Key::Named(NamedKey::Home) => {
-                self.cursor = 0;
-                FieldKey::Moved
-            }
-            Key::Named(NamedKey::End) => {
-                self.cursor = self.text.len();
-                FieldKey::Moved
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => {
-                self.cursor = self.text.len();
-                FieldKey::Moved
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
-                if let Some(clip) = rush_sys::clipboard_get() {
-                    let clean: String = clip.chars().filter(|ch| !ch.is_control()).collect();
-                    self.text.insert_str(self.cursor, &clean);
-                    self.cursor += clean.len();
-                }
-                FieldKey::Changed
-            }
-            _ => {
-                let Some(text) = ev.text.as_ref().filter(|_| !ctrl) else {
-                    return FieldKey::Ignored;
-                };
-                let insert: String = text.chars().filter(|c| !c.is_control()).collect();
-                if insert.is_empty() {
-                    return FieldKey::Ignored;
-                }
-                self.text.insert_str(self.cursor, &insert);
-                self.cursor += insert.len();
-                FieldKey::Changed
-            }
-        }
-    }
-
-    /// Desenha o campo (com cursor) em `r`.
-    pub fn paint(&self, p: &mut Painter, r: Rect, focus: bool, placeholder: &str) {
-        let th = crate::theme::current();
-        p.rrect(r, 8.0, if focus { th.field_focus } else { th.field });
-        if focus {
-            p.stroke_rrect(r, 8.0, 1.2, th.accent.with_alpha(150));
-        }
-        let f = FontSpec::new(13.0);
-        let pad = 10.0;
-        let inner = r.w - 2.0 * pad;
-        let before = p.measure(&self.text[..self.cursor], f);
-        let shift = (before - inner + 2.0).max(0.0);
-        p.c.set_clip(Rect::new(
-            (r.x + pad - 2.0) * p.s,
-            r.y * p.s,
-            (inner + 4.0) * p.s,
-            r.h * p.s,
-        ));
-        if self.text.is_empty() {
-            p.text_in(r, r.x + pad, placeholder, f, th.dim);
-        } else {
-            p.text_in(r, r.x + pad - shift, &self.text, f, th.text);
-        }
-        if focus {
-            let cx = r.x + pad + before - shift;
-            p.rect(Rect::new(cx, r.y + 7.0, 1.2, r.h - 14.0), th.accent);
-        }
-        p.c.reset_clip();
-    }
-}
 
 /// Editor que abre ao marcar a estrela.
 pub(super) struct BookmarkEditor {
@@ -163,6 +49,7 @@ pub(super) struct SitePanel {
     pub url: String,
     pub host: String,
     pub origin: String,
+    pub conn: Conn,
     pub cert: Option<rush_net::CertInfo>,
     pub cookies: usize,
     pub perms: Vec<(Kind, Setting)>,
@@ -199,6 +86,9 @@ pub(super) enum MenuAction {
     Duplicate(TabId),
     Pin(TabId, bool),
     Mute(TabId),
+    /// Solta o processo da aba até ela ser aberta de novo.
+    Nap(TabId),
+    NeverSleep(TabId),
     MoveTo(TabId, u64),
     MoveToNew(TabId),
     CloseOthers(TabId),
@@ -220,12 +110,14 @@ pub(super) enum MenuAction {
 
 impl MenuAction {
     /// Ícone do item no menu.
-    fn icon(&self) -> Icon {
+    pub fn icon(&self) -> Icon {
         match self {
             MenuAction::Reload(_) => Icon::Reload,
             MenuAction::Duplicate(_) => Icon::Copy,
             MenuAction::Pin(..) => Icon::Pin,
             MenuAction::Mute(_) => Icon::Speaker,
+            MenuAction::Nap(_) => Icon::Minimize,
+            MenuAction::NeverSleep(_) => Icon::Shield,
             MenuAction::MoveTo(..) | MenuAction::MoveToNew(_) => Icon::Workspaces,
             MenuAction::CloseOthers(_) | MenuAction::CloseBelow(_) | MenuAction::Close(_) => {
                 Icon::Close
@@ -271,14 +163,6 @@ pub(super) struct MenuItem {
     pub action: Option<MenuAction>,
 }
 
-pub(super) struct Menu {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub items: Vec<MenuItem>,
-    pub hover: Option<usize>,
-}
-
 pub(super) struct Toast {
     pub title: String,
     pub body: String,
@@ -305,11 +189,20 @@ pub(super) struct Extras {
     pub menu: Option<Menu>,
     pub ws_rename: Option<(u64, Field)>,
     pub drag: Option<TabDrag>,
+    /// Rolagem da lista de abas dos espaços que não estão à mostra, e o
+    /// espaço da que está.
+    pub scrolls: HashMap<u64, f32>,
+    pub scroll_group: u64,
+    /// A aba ativa mudou: a lista rola até ela no próximo quadro.
+    pub reveal: bool,
+    /// A lista pulou debaixo do ponteiro (trackpad): refaz o destaque.
+    pub rehover: bool,
     /// Pop-ups bloqueados por aba.
     pub popups: HashMap<TabId, Vec<String>>,
     /// Endereço do aviso de certificado que a aba mostra.
     pub cert_errors: HashMap<TabId, String>,
     pub toasts: Vec<Toast>,
+    pub fs_note: Option<super::fsnote::FsNote>,
     /// Busca de abas (`finder.rs`).
     pub finder: Option<super::finder::Finder>,
     /// Senhas e endereços (`fill.rs`).
@@ -333,9 +226,14 @@ impl Extras {
             menu: None,
             ws_rename: None,
             drag: None,
+            scrolls: HashMap::new(),
+            scroll_group: 0,
+            reveal: true,
+            rehover: false,
             popups: HashMap::new(),
             cert_errors: HashMap::new(),
             toasts: Vec::new(),
+            fs_note: None,
             finder: None,
             fill: Default::default(),
             picker: Default::default(),
@@ -364,6 +262,7 @@ mod btn {
     pub const SITE_PERM: u32 = 200; // + índice
     pub const DL_ALL: u32 = 300;
     pub const WS_OK: u32 = 50;
+    pub const WS_NAME: u32 = 51;
     pub const TOAST: u32 = 900; // + índice
     pub const DL_ACT: u32 = 1000; // + id * 8 + ação (o resto)
 }
@@ -378,8 +277,9 @@ struct Button {
 
 /// Uma página da web quer abrir um arquivo do computador? As páginas do
 /// navegador (histórico, favoritos) podem.
-fn web_to_disk(src: &str, url: &str) -> bool {
-    src.starts_with("http") && crate::frames::reaches_disk(src, url)
+pub(super) fn web_to_disk(src: &str, url: &str) -> bool {
+    let ours = src.starts_with("about:") && src != "about:blank";
+    !ours && crate::frames::reaches_disk(src, url)
 }
 
 impl App {
@@ -531,6 +431,15 @@ impl App {
 
     /// Navega no lugar da entrada atual do histórico.
     pub(super) fn navigate_replacing(&mut self, id: TabId, url: String, post: Option<Form>) {
+        let leave = super::dialogs::Leave::Go {
+            url: url.clone(),
+            push: false,
+            replace: true,
+            post: post.clone(),
+        };
+        if self.hold_leave(id, leave) {
+            return;
+        }
         let url = self.clean_url(id, url);
         if let Some(t) = self.tabs.get_mut(id) {
             t.history.replace_page(&url);
@@ -631,13 +540,14 @@ impl App {
         url: &str,
         r: &Result<rush_engine::Resource, String>,
     ) {
-        match r {
-            Err(e) if internal_pages::classify(e) == internal_pages::NetError::Cert => {
-                self.x.cert_errors.insert(id, url.to_string());
-            }
-            _ => {
-                self.x.cert_errors.remove(&id);
-            }
+        let failure = connection::failure(r);
+        if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
+            c.failed = failure;
+        }
+        if failure == Some(Failure::Cert) {
+            self.x.cert_errors.insert(id, url.to_string());
+        } else {
+            self.x.cert_errors.remove(&id);
         }
         self.sync_tab_audio(id);
     }
@@ -781,7 +691,7 @@ impl App {
         self.close_panels();
         self.x.bm_editor = Some(BookmarkEditor {
             id,
-            name: Field::new(&node_title),
+            name: Field::selected(&node_title),
             folder,
             scroll: 0,
             fresh,
@@ -832,6 +742,7 @@ impl App {
             origin: permissions::origin_of(&url),
             host,
             url,
+            conn: Conn::Loading,
             cert: None,
             cookies: 0,
             perms: Vec::new(),
@@ -846,6 +757,7 @@ impl App {
         let host = (!self.tabs.is_empty())
             .then(|| self.host_of_tab(self.tabs.active().id).map(|h| h.id))
             .flatten();
+        let conn = (!self.tabs.is_empty()).then(|| self.connection(self.tabs.active()));
         let Some(s) = self.x.site.as_mut() else {
             return;
         };
@@ -854,6 +766,7 @@ impl App {
             count: host.map_or(0, crate::adblock::blocked),
             hosts: host.map(crate::adblock::blocked_hosts).unwrap_or_default(),
         });
+        s.conn = conn.unwrap_or(Conn::Loading);
         let bare = bare_host(&s.url);
         s.cert = self.loader.net.cert_info(&bare);
         s.cookies = self.loader.net.cookies_for_site(&bare).len();
@@ -955,6 +868,10 @@ impl App {
 
     /// O pedido de permissão que a aba mostra agora (do documento dela).
     pub(super) fn prompt_id(&self, id: TabId) -> Option<u64> {
+        // Com a janela de impressão aberta, o cartão espera ela fechar.
+        if self.print_shown() && self.is_active(id) {
+            return None;
+        }
         let hid = self.host_of_tab(id)?.id;
         permissions::lock().prompt_for(hid).map(|p| p.id)
     }
@@ -975,6 +892,7 @@ impl App {
             || self.x.ws_rename.is_some()
             || self.x.finder.is_some()
             || self.rescue_shown()
+            || self.sheet_shown()
             || self.fill_shown()
             || self.picker_shown()
             || self.autoscrolling()
@@ -982,6 +900,10 @@ impl App {
             || self.x.drag.as_ref().is_some_and(|d| d.active)
             || self.ctx_menu.is_some()
             || self.shot.is_some()
+            // Senão um quadro da página (animação) pinta por cima delas.
+            || self.find.open
+            || self.autocomplete_rect().is_some()
+            || self.fs_note_shown()
             || self.top.open
             || self.ui_anim.top_amount() > 0.0
     }
@@ -1362,67 +1284,27 @@ impl App {
             let b = side.ws_add;
             let r = Rect::new(
                 (b.right() - 260.0).max(8.0),
-                (b.y - 98.0).max(8.0),
+                (b.y - 124.0).max(8.0),
                 260.0,
-                90.0,
+                116.0,
             );
             areas.push(r);
-            let ok = Rect::new(r.right() - 92.0, r.bottom() - 38.0, 80.0, 28.0);
+            let ok = Rect::new(r.right() - 92.0, r.bottom() - 40.0, 80.0, 28.0);
+            let name = Rect::new(r.x + 12.0, r.y + 32.0, r.w - 24.0, 32.0);
+            buttons.push(button(name, btn::WS_NAME, "", false));
             buttons.push(button(ok, btn::WS_OK, "Salvar", true));
             if let Some(p) = p.as_deref_mut() {
                 panel_bg(p, r, 12.0);
                 p.text(r.x + 12.0, r.y + 22.0, "Nome do espaço", small, th.dim);
-                field.paint(
-                    p,
-                    Rect::new(r.x + 12.0, r.y + 28.0, r.w - 24.0, 28.0),
-                    true,
-                    "Espaço",
-                );
+                field.paint(p, name, true, "Espaço");
             }
         }
 
         // ---------------------------------------------- menu
         if let Some(m) = &self.x.menu {
-            let r = menu_rect(m, &g);
-            areas.push(r);
+            areas.push(m.rect());
             if let Some(p) = p.as_deref_mut() {
-                panel_bg(p, r, 10.0);
-                for (i, it) in m.items.iter().enumerate() {
-                    let row = Rect::new(r.x + 5.0, r.y + 6.0 + i as f32 * 30.0, r.w - 10.0, 28.0);
-                    if it.action.is_none() && it.label.is_empty() {
-                        p.rect(
-                            Rect::new(row.x + 6.0, row.y + 14.0, row.w - 12.0, 1.0),
-                            th.outline,
-                        );
-                        continue;
-                    }
-                    if m.hover == Some(i) && it.action.is_some() {
-                        p.rrect(row, 6.0, th.active);
-                    }
-                    let col = if it.action.is_some() {
-                        th.text
-                    } else {
-                        th.dim.fade(0.6)
-                    };
-                    if let Some(icon) = it.action.as_ref().map(MenuAction::icon) {
-                        let st = IconState {
-                            hover: if m.hover == Some(i) { 1.0 } else { 0.0 },
-                            ..IconState::IDLE
-                        };
-                        let ir = Rect::new(row.x + 9.0, row.y + row.h / 2.0 - 8.0, 16.0, 16.0);
-                        icons::draw(p, icon, ir, th.dim, &st, now);
-                    }
-                    let mut room = row.w - 44.0;
-                    if let Some(MenuAction::Act(a)) = &it.action {
-                        if let Some(h) = self.cfg.keymap.hint(*a) {
-                            let hw = p.measure(&h, small);
-                            p.text_in(row, row.right() - 10.0 - hw, &h, small, th.dim);
-                            room -= hw + 12.0;
-                        }
-                    }
-                    let label = p.ellipsize(&it.label, f, room);
-                    p.text_in(row, row.x + 34.0, &label, f, col);
-                }
+                self.paint_menu(p, m, now);
             }
         }
 
@@ -1472,6 +1354,7 @@ impl App {
     /// Desenha os painéis (por cima de tudo).
     pub(super) fn paint_extras(&self, p: &mut Painter) {
         self.paint_rescue(p);
+        self.paint_sheet(p);
         self.paint_fill(p);
         self.paint_picker(p);
         self.paint_finder(p);
@@ -1486,6 +1369,7 @@ impl App {
         let in_finder = self.finder_move(x, y)
             || self.picker_move(x, y)
             || self.fill_move(x, y)
+            || self.sheet_move(x, y)
             || self.rescue_move(x, y);
         let (areas, buttons) = self.panel_buttons(None);
         let over = in_finder || areas.iter().any(|a| a.contains(x, y));
@@ -1497,11 +1381,7 @@ impl App {
         let mut changed = hover != self.x.hover;
         self.x.hover = hover;
         if let Some(m) = &mut self.x.menu {
-            let g = Geom::new(1.0, 1.0, 0, false, false, &self.cfg.metrics);
-            let r = menu_rect(m, &g);
-            let idx = (r.contains(x, y))
-                .then(|| ((y - r.y - 6.0) / 30.0).max(0.0) as usize)
-                .filter(|&i| m.items.get(i).is_some_and(|it| it.action.is_some()));
+            let idx = m.at(x, y);
             if idx != m.hover {
                 m.hover = idx;
                 changed = true;
@@ -1531,19 +1411,20 @@ impl App {
         let (areas, buttons) = self.panel_buttons(None);
         if !areas.iter().any(|a| a.contains(x, y))
             && self.x.menu.is_none()
-            && (self.picker_click(button) || self.fill_click(button) || self.rescue_click(button))
+            && (self.picker_click(button)
+                || self.fill_click(button)
+                || self.sheet_click(button)
+                || self.rescue_click(button))
         {
             return true;
         }
         // Menu próprio.
         if let Some(m) = &self.x.menu {
-            let g = self.geom();
-            let r = menu_rect(m, &g);
-            let action = (button == MouseButton::Left && r.contains(x, y))
-                .then(|| ((y - r.y - 6.0) / 30.0).max(0.0) as usize)
-                .and_then(|i| m.items.get(i))
-                .and_then(|it| it.action.clone());
-            let inside = r.contains(x, y);
+            let action = (button == MouseButton::Left)
+                .then(|| m.at(x, y))
+                .flatten()
+                .and_then(|i| m.items[i].action.clone());
+            let inside = m.rect().contains(x, y);
             self.x.menu = None;
             self.redraw();
             if let Some(a) = action {
@@ -1560,7 +1441,11 @@ impl App {
             .map(|b| b.id);
         if let Some(id) = hit_button {
             if button == MouseButton::Left {
-                self.on_panel_button(id);
+                let r = buttons.iter().rev().find(|b| b.id == id).map(|b| b.r);
+                match (id, r) {
+                    (btn::BM_NAME | btn::WS_NAME, Some(r)) => self.click_field(r),
+                    _ => self.on_panel_button(id),
+                }
             }
             return true;
         }
@@ -1587,6 +1472,20 @@ impl App {
             }
         }
         self.sidebar_click(button)
+    }
+
+    /// Clique no campo de texto de um painel, desenhado em `r`.
+    fn click_field(&mut self, r: Rect) {
+        let f = match (self.x.bm_editor.as_mut(), self.x.ws_rename.as_mut()) {
+            (Some(ed), _) => &mut ed.name,
+            (None, Some((_, f))) => f,
+            _ => return,
+        };
+        let fonts = &self.fonts;
+        let width = |s: &str| fonts.advance(s, &FontSpec::new(13.0));
+        let x = self.mouse.0 - r.x - Field::PAD;
+        f.click(x, r.w - 2.0 * Field::PAD, self.mods.shift_key(), &width);
+        self.redraw();
     }
 
     fn on_panel_button(&mut self, id: u32) {
@@ -1643,7 +1542,6 @@ impl App {
                     crate::notify::send(Notice::Bookmarks);
                 }
             }
-            btn::BM_NAME => {}
             id if (btn::BM_FOLDER..btn::SITE_PERM).contains(&id) => {
                 let k = (id - btn::BM_FOLDER) as usize;
                 let folders = bookmarks::lock().folders();
@@ -1753,7 +1651,6 @@ impl App {
 
     /// Teclas: campos dos painéis e `Esc` (os atalhos ficam em `shortcuts.rs`).
     pub(super) fn x_key(&mut self, ev: &KeyEvent) -> bool {
-        let ctrl = self.mods.control_key() || self.mods.super_key();
         if self.x.finder.is_some() {
             return self.finder_key(ev);
         }
@@ -1766,8 +1663,11 @@ impl App {
         if self.x.menu.is_none() && self.fill_key(&ev.logical_key) {
             return true;
         }
+        if !self.x_has_panel_field() && self.x.menu.is_none() && self.sheet_key(ev) {
+            return true;
+        }
         if let Some(ed) = self.x.bm_editor.as_mut() {
-            match ed.name.key(ev, ctrl) {
+            match ed.name.key(ev, self.mods) {
                 FieldKey::Enter | FieldKey::Escape => self.close_bookmark_editor(),
                 FieldKey::Ignored => {
                     if let Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) = ev.logical_key {
@@ -1788,7 +1688,7 @@ impl App {
             return true;
         }
         if let Some((_, f)) = self.x.ws_rename.as_mut() {
-            match f.key(ev, ctrl) {
+            match f.key(ev, self.mods) {
                 FieldKey::Enter => self.commit_ws_rename(),
                 FieldKey::Escape => self.x.ws_rename = None,
                 FieldKey::Ignored => return false,
@@ -1810,45 +1710,26 @@ impl App {
                 self.redraw();
                 return true;
             }
+            // Em tela cheia o Esc é para sair dela, com cartão ou sem.
+            let asked = (!self.tabs.is_empty() && self.fullscreen.is_none() && !self.url_focus)
+                .then(|| self.prompt_id(self.tabs.active().id))
+                .flatten();
+            if let Some(pid) = asked {
+                permissions::lock().dismiss(pid);
+                self.redraw();
+                return true;
+            }
         }
         false
     }
 
-    /// Setas, Enter e Tab num menu aberto.
-    fn menu_key(&mut self, ev: &KeyEvent) -> bool {
-        let Some(m) = self.x.menu.as_mut() else {
-            return false;
-        };
-        let n = m.items.len();
-        let ok = |i: usize| m.items[i].action.is_some();
-        let next = match &ev.logical_key {
-            Key::Named(NamedKey::ArrowDown | NamedKey::Tab) => {
-                let from = m.hover.map_or(0, |h| h + 1);
-                (0..n).map(|k| (from + k) % n).find(|&i| ok(i))
-            }
-            Key::Named(NamedKey::ArrowUp) => {
-                let from = m.hover.unwrap_or(0) + n - 1;
-                (0..n).map(|k| (from + n - k) % n).find(|&i| ok(i))
-            }
-            Key::Named(NamedKey::Enter) => {
-                let a = m.hover.and_then(|h| m.items[h].action.clone());
-                self.x.menu = None;
-                self.redraw();
-                if let Some(a) = a {
-                    self.run_menu_action(a);
-                }
-                return true;
-            }
-            _ => return false,
-        };
-        m.hover = next;
-        self.redraw();
-        true
-    }
-
     /// Um painel com campo de texto está aberto?
     pub(super) fn x_has_field(&self) -> bool {
-        self.x.bm_editor.is_some() || self.x.ws_rename.is_some() || self.x.finder.is_some()
+        self.x_has_panel_field() || self.x.finder.is_some() || self.sheet_typing()
+    }
+
+    fn x_has_panel_field(&self) -> bool {
+        self.x.bm_editor.is_some() || self.x.ws_rename.is_some()
     }
 
     /// Texto do IME para o campo de um painel aberto.
@@ -1860,30 +1741,10 @@ impl App {
         let f = match (self.x.bm_editor.as_mut(), self.x.ws_rename.as_mut()) {
             (Some(ed), _) => &mut ed.name,
             (None, Some((_, f))) => f,
-            _ => return false,
+            _ => return self.sheet_insert(s),
         };
-        f.text.insert_str(f.cursor, s);
-        f.cursor += s.len();
+        f.insert(s);
         true
-    }
-
-    pub(super) fn open_menu(&mut self, x: f32, y: f32, items: Vec<MenuItem>) {
-        self.close_panels();
-        let (lw, lh) = self.logical_size();
-        let h = items.len() as f32 * 30.0 + 12.0;
-        // Com atalhos à direita o menu é mais largo.
-        let wide = items
-            .iter()
-            .any(|i| matches!(i.action, Some(MenuAction::Act(_))));
-        let w = if wide { 306.0 } else { 236.0 };
-        self.x.menu = Some(Menu {
-            w,
-            x: x.min(lw - w - 4.0).max(4.0),
-            y: y.min(lh - h - 4.0).max(4.0),
-            items,
-            hover: None,
-        });
-        self.redraw();
     }
 }
 
@@ -1903,10 +1764,6 @@ pub(super) fn bare_host(url: &str) -> String {
 
 fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
-}
-
-fn menu_rect(m: &Menu, _g: &Geom) -> Rect {
-    Rect::new(m.x, m.y, m.w, m.items.len() as f32 * 30.0 + 12.0)
 }
 
 pub(super) fn panel_bg(p: &mut Painter, r: Rect, radius: f32) {
@@ -2065,40 +1922,9 @@ fn paint_site_panel(p: &mut Painter, r: Rect, s: &SitePanel) {
     p.text(r.x + 16.0, r.y + 28.0, &host, bold, th.text);
     // Segurança.
     let secure = s.url.starts_with("https://");
-    let trusted = s.cert.as_ref().map_or(true, |c| c.trusted);
-    let warn = s.suspect.as_ref().map(|w| w.short());
-    let (color, title, detail) = if let Some(w) = &warn {
-        (th.danger(), "Endereço suspeito", w.as_str())
-    } else if !secure {
-        (
-            th.warning(),
-            "Conexão não segura",
-            "Não envie senhas ou cartões: o que você digita pode ser lido no caminho.",
-        )
-    } else if !trusted {
-        (
-            th.danger(),
-            "Certificado não confiável",
-            "Você abriu uma exceção para este site nesta sessão.",
-        )
-    } else {
-        (
-            th.secure,
-            "Conexão segura",
-            "As informações enviadas são criptografadas.",
-        )
-    };
-    let row = Rect::new(r.x + 12.0, r.y + 42.0, r.w - 24.0, 54.0);
+    let (color, icon, title, detail) = s.verdict(&th);
+    let row = Rect::new(r.x + 12.0, r.y + 42.0, r.w - 24.0, SITE_VERDICT_H);
     p.rrect(row, 10.0, color.fade(0.12));
-    let icon = if warn.is_some() {
-        Icon::Warning
-    } else if !secure {
-        Icon::LockOpen
-    } else if trusted {
-        Icon::Lock
-    } else {
-        Icon::Warning
-    };
     let ir = Rect::new(row.x + 8.0, row.y + 10.0, 16.0, 16.0);
     icons::draw(p, icon, ir, color, &IconState::IDLE, now);
     p.text(
@@ -2108,10 +1934,13 @@ fn paint_site_panel(p: &mut Painter, r: Rect, s: &SitePanel) {
         FontSpec::new(13.0).bold(),
         color,
     );
-    let d = p.ellipsize(detail, small, row.w - 40.0);
-    p.text(row.x + 30.0, row.y + 40.0, &d, small, th.dim);
+    let lines = connection::wrap(&detail, row.w - 40.0, 2, &|t| p.measure(t, small));
+    for (i, line) in lines.iter().enumerate() {
+        let y = row.y + 40.0 + i as f32 * 15.0;
+        p.text(row.x + 30.0, y, line, small, th.dim);
+    }
     // Certificado.
-    let mut y = r.y + 114.0;
+    let mut y = row.bottom() + 18.0;
     match &s.cert {
         Some(c) if secure => {
             let who = format!(
@@ -2132,6 +1961,7 @@ fn paint_site_panel(p: &mut Painter, r: Rect, s: &SitePanel) {
             let valid = format!("Válido de {} até {}", date(c.not_before), date(c.not_after));
             p.text(r.x + 16.0, y + 17.0, &valid, small, th.dim);
         }
+        _ if s.conn == Conn::Failed => {}
         _ if secure => p.text(r.x + 16.0, y, "Certificado ainda não lido", small, th.dim),
         _ => p.text(r.x + 16.0, y, "Sem certificado (HTTP)", small, th.dim),
     }
