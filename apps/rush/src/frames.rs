@@ -487,6 +487,20 @@ fn blend(
     }
 }
 
+/// A entrada `seq` que esperava a resposta de quem está embaixo do ponteiro.
+/// As mais velhas, sem resposta, saem da fila.
+fn take_pending(queue: &mut VecDeque<(u64, InputEvent)>, seq: u64) -> Option<InputEvent> {
+    while queue.front().is_some_and(|(s, _)| *s <= seq) {
+        // Duas entradas podem ter o mesmo número (o movimento que começou um
+        // arrasto e a pergunta dele): as respostas vêm na mesma ordem.
+        match queue.pop_front() {
+            Some((s, e)) if s == seq => return Some(e),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn event_at(ev: &InputEvent, nx: f32, ny: f32) -> InputEvent {
     let mut ev = ev.clone();
     match &mut ev {
@@ -2090,11 +2104,9 @@ impl Frames {
                 None => return,
             }
         };
-        let mut found = None;
-        while queue.front().is_some_and(|(s, _)| *s <= seq) {
-            found = queue.pop_front().filter(|(s, _)| *s == seq);
-        }
-        let Some((_, mut event)) = found else { return };
+        let Some(mut event) = take_pending(queue, seq) else {
+            return;
+        };
         let to = match node {
             0 => from,
             n => match self.child(from, n) {
@@ -2492,6 +2504,16 @@ mod tests {
     fn a_sandbox_keeps_other_programs_out() {
         assert!(leads_out(Allowed::ALL) && leads_out(Allowed::parse("allow-popups")));
         assert!(!leads_out(Allowed::parse("allow-scripts allow-forms")));
+    }
+
+    #[test]
+    fn answers_find_their_input_even_with_the_same_number() {
+        let e = |x| InputEvent::MouseMove { x, y: 0.0 };
+        let mut q: VecDeque<_> = [(1, e(1.0)), (2, e(2.0)), (2, e(3.0)), (4, e(4.0))].into();
+        assert_eq!(take_pending(&mut q, 2), Some(e(2.0)));
+        assert_eq!(take_pending(&mut q, 2), Some(e(3.0)));
+        assert_eq!(take_pending(&mut q, 3), None);
+        assert_eq!(take_pending(&mut q, 4), Some(e(4.0)));
     }
 
     #[test]

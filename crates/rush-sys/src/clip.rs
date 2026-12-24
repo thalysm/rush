@@ -202,9 +202,10 @@ mod tests {
         b.extend([1, 2, 3, 0]);
         assert_eq!(dib_rgba(&b), Some((1, 1, vec![3, 2, 1, 255])));
         // O nosso próprio V5, com transparência.
-        let v5 = crate::dib_v5(&[0x8010_2030], 1, 1);
+        let mut v5 = crate::dib_v5(&[0xff10_2030], 1, 1);
+        *v5.last_mut().unwrap() = 0x80;
         let (w, h, px) = dib_rgba(&v5).unwrap();
-        assert_eq!((w, h, px[3]), (1, 1, 0x80));
+        assert_eq!((w, h, px), (1, 1, vec![0x10, 0x20, 0x30, 0x80]));
         // Máscaras depois do cabeçalho curto.
         let mut b = dib(1, 1, 32, 3, 40);
         for m in [0xffu32, 0xff00, 0xff_0000] {

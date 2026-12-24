@@ -96,9 +96,13 @@ impl Session {
         for e in f(&mut self.tree, &env, &self.host) {
             match e {
                 Effect::Tab(ToBrowser::Unhandled(u)) => self.left.push(u),
-                Effect::Tab(ToBrowser::Cursor(c)) => self.pointer = c,
                 Effect::Dropped(v) => self.dropped = Some(v),
-                Effect::Tab(m) => note_ask(&m),
+                Effect::Tab(m) => {
+                    note_ask(&m);
+                    if let ToBrowser::Cursor(c) = m {
+                        self.pointer = c;
+                    }
+                }
                 Effect::Ask(hid, m) => {
                     note_ask(&m);
                     if let Some(h) = self.tree.host(hid) {
