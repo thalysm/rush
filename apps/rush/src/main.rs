@@ -32,6 +32,7 @@ mod media;
 mod mse_player;
 mod navlog;
 mod netlog;
+mod newtab;
 mod notify;
 mod omnibox;
 #[cfg(windows)]
@@ -57,7 +58,9 @@ mod renderer;
 mod session;
 mod settings;
 mod shortcuts;
+mod sleep;
 mod storage;
+mod strip;
 mod sw;
 mod tab_audio;
 mod theme;

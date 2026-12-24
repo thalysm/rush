@@ -103,6 +103,13 @@ fn memory_of(path: &str) -> Option<Memory> {
     })
 }
 
+pub fn total_memory() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
 pub fn self_memory() -> Option<Memory> {
     memory_of("/proc/self/status")
 }

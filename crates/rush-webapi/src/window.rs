@@ -1366,6 +1366,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("openTab", open_tab, 3),
         ("dialog", crate::dialogs::dialog, 3),
         ("unloadGuard", crate::dialogs::unload_guard, 1),
+        ("typed", crate::typed::marked, 1),
         ("constant", constant, 2),
         ("windowOp", window_op, 3),
         ("reload", reload, 0),

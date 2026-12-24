@@ -86,6 +86,9 @@ pub(super) enum MenuAction {
     Duplicate(TabId),
     Pin(TabId, bool),
     Mute(TabId),
+    /// Solta o processo da aba até ela ser aberta de novo.
+    Nap(TabId),
+    NeverSleep(TabId),
     MoveTo(TabId, u64),
     MoveToNew(TabId),
     CloseOthers(TabId),
@@ -113,6 +116,8 @@ impl MenuAction {
             MenuAction::Duplicate(_) => Icon::Copy,
             MenuAction::Pin(..) => Icon::Pin,
             MenuAction::Mute(_) => Icon::Speaker,
+            MenuAction::Nap(_) => Icon::Minimize,
+            MenuAction::NeverSleep(_) => Icon::Shield,
             MenuAction::MoveTo(..) | MenuAction::MoveToNew(_) => Icon::Workspaces,
             MenuAction::CloseOthers(_) | MenuAction::CloseBelow(_) | MenuAction::Close(_) => {
                 Icon::Close
@@ -184,6 +189,14 @@ pub(super) struct Extras {
     pub menu: Option<Menu>,
     pub ws_rename: Option<(u64, Field)>,
     pub drag: Option<TabDrag>,
+    /// Rolagem da lista de abas dos espaços que não estão à mostra, e o
+    /// espaço da que está.
+    pub scrolls: HashMap<u64, f32>,
+    pub scroll_group: u64,
+    /// A aba ativa mudou: a lista rola até ela no próximo quadro.
+    pub reveal: bool,
+    /// A lista pulou debaixo do ponteiro (trackpad): refaz o destaque.
+    pub rehover: bool,
     /// Pop-ups bloqueados por aba.
     pub popups: HashMap<TabId, Vec<String>>,
     /// Endereço do aviso de certificado que a aba mostra.
@@ -213,6 +226,10 @@ impl Extras {
             menu: None,
             ws_rename: None,
             drag: None,
+            scrolls: HashMap::new(),
+            scroll_group: 0,
+            reveal: true,
+            rehover: false,
             popups: HashMap::new(),
             cert_errors: HashMap::new(),
             toasts: Vec::new(),
@@ -260,8 +277,9 @@ struct Button {
 
 /// Uma página da web quer abrir um arquivo do computador? As páginas do
 /// navegador (histórico, favoritos) podem.
-fn web_to_disk(src: &str, url: &str) -> bool {
-    src.starts_with("http") && crate::frames::reaches_disk(src, url)
+pub(super) fn web_to_disk(src: &str, url: &str) -> bool {
+    let ours = src.starts_with("about:") && src != "about:blank";
+    !ours && crate::frames::reaches_disk(src, url)
 }
 
 impl App {

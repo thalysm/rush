@@ -35,6 +35,28 @@ faixa flutuante sobre a página; afastar o mouse a recolhe.
 - Configurações → Aparência → "Barra superior" volta para a barra do Windows
   (`appearance.top_bar`). Código: `apps/rush/src/app/topbar.rs`.
 
+## Lista de abas
+
+A lista rola sozinha dentro da barra: fixadas, abas e favoritos dividem o
+espaço entre o endereço e o rodapé, e nada cobre o rodapé. Trocar de aba
+sempre traz a ativa para a vista; arrastar até a borda rola. Aba adormecida
+(sem processo, recarrega ao voltar) aparece apagada. As medições do rodapé
+vêm desligadas (Configurações → Desempenho).
+
+## Nova aba
+
+`about:home` tem a busca, os atalhos e "Continuar de onde parei", nas cores do
+tema da janela. O foco continua na barra de endereço. Os atalhos são os
+fixados pela pessoa, na ordem dela, e depois os sites mais visitados (visita
+recente vale mais), com o ícone guardado no perfil. Arrastar reordena e fixa;
+o menu de cada um fixa, edita, move e remove, com "Desfazer". Site removido
+não volta sozinho. Nada é pedido à rede, e a janela privada tem outra página,
+sem histórico nem script.
+
+A página vem pronta do navegador (`newtab.rs`) e aparece antes de o script
+dela entrar (`renderer/late.rs`), para abrir tão rápido quanto uma página
+parada. As escolhas ficam em `newtab.json`, no perfil.
+
 ## Janelas, menu e avisos
 
 - A janela privada é outro processo, com os dados só na memória. O sinal é o fundo

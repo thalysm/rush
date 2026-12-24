@@ -37,6 +37,10 @@ Situação em 22 de dezembro de 2026.
 
 - Abas verticais, fixadas e arrastáveis, espaços de trabalho, favoritos,
   histórico, downloads, permissões por site e atalhos configuráveis.
+- Nova aba com busca, atalhos (os seus e os sites mais visitados) e as abas da
+  última vez, montada só com o que está no computador.
+- Abas esquecidas dormem para poupar memória, menos as com som, texto digitado,
+  envio em curso ou ferramentas abertas.
 - Várias janelas (abas vão de uma para outra sem recarregar), janela privada
   que não grava nada, e uma instância só por perfil: um link clicado em outro
   programa abre na janela que já existe.

@@ -99,6 +99,8 @@ pub struct TabView<'a> {
     pub loading: bool,
     /// Fixada: só o ícone, centrado na célula da grade.
     pub pinned: bool,
+    /// Sem processo: recarrega ao ser aberta (aparece apagada).
+    pub asleep: bool,
 }
 
 struct TabAnim {
@@ -205,8 +207,12 @@ pub struct Hud {
     pub menu: Vec<IconAnimator>,
     tabs: Vec<TabAnim>,
     ghosts: Vec<Ghost>,
-    /// Destaque da aba ativa (y lógico), deslizando entre as abas.
+    /// Destaque da aba ativa (y lógico, sem a rolagem da lista), deslizando
+    /// entre as abas.
     highlight: Spring,
+    /// Rolagem da lista de abas e da de favoritos (ver `crate::strip`).
+    pub tabs_scroll: Spring,
+    pub marks_scroll: Spring,
     /// Borda do cartão do lado da barra (x lógico; ver [`card_edge`]),
     /// para a transição do modo compacto.
     card_x: Spring,
@@ -257,6 +263,8 @@ impl Hud {
             tabs: Vec::new(),
             ghosts: Vec::new(),
             highlight: Spring::new(0.0, 380.0, 0.86),
+            tabs_scroll: Spring::new(0.0, 460.0, 1.0),
+            marks_scroll: Spring::new(0.0, 460.0, 1.0),
             card_x: Spring::new(0.0, 300.0, 1.0),
             peek: Spring::new(0.0, 420.0, 1.0),
             top: Spring::new(0.0, 460.0, 1.0),
@@ -554,6 +562,8 @@ impl Hud {
         step(&mut self.card_x);
         step(&mut self.peek);
         step(&mut self.top);
+        step(&mut self.tabs_scroll);
+        step(&mut self.marks_scroll);
         for a in self.buttons_mut() {
             a.tick(now);
         }
@@ -561,10 +571,11 @@ impl Hud {
         // Destaque da aba ativa segue a linha animada.
         let layout = self.tab_layout(input.geom);
         if let Some(r) = layout.rows.iter().find(|r| r.tab == Some(input.active)) {
+            let y = r.rect.y + input.geom.list_scroll();
             if animate {
-                self.highlight.set(r.rect.y);
+                self.highlight.set(y);
             } else {
-                self.highlight.snap(r.rect.y);
+                self.highlight.snap(y);
             }
         }
         step(&mut self.highlight);
@@ -586,7 +597,8 @@ impl Hud {
             || !self.highlight.is_settled()
             || !self.card_x.is_settled()
             || !self.peek.is_settled()
-            || !self.top.is_settled();
+            || !self.top.is_settled()
+            || self.is_scrolling();
         if springs_moving {
             return Some(now);
         }
@@ -615,6 +627,11 @@ impl Hud {
     /// O cartão ou a barra estão deslizando (a janela deve recompor tudo).
     pub fn is_sliding(&self) -> bool {
         !self.card_x.is_settled() || !self.peek.is_settled() || !self.top.is_settled()
+    }
+
+    /// A lista de abas ou a de favoritos está rolando.
+    pub fn is_scrolling(&self) -> bool {
+        !self.tabs_scroll.is_settled() || !self.marks_scroll.is_settled()
     }
 
     /// Deslocamento x (lógico) do cartão em relação à posição final;
@@ -694,7 +711,7 @@ impl Hud {
         let template = g.new_tab;
         // y de cada posição: o da própria aba ou, se ela está escondida, o da
         // próxima visível (os fantasmas aparecem ali).
-        let mut ys = vec![g.new_tab.y; g.tabs.len() + 1];
+        let mut ys = vec![g.list_end; g.tabs.len() + 1];
         for i in (0..g.tabs.len()).rev() {
             ys[i] = if g.tabs[i].h > 0.0 {
                 g.tabs[i].y
@@ -751,11 +768,12 @@ impl Hud {
                 d -= step_of(r) * (1.0 - f);
             }
         }
-        let end_y = g.new_tab.y;
-        push_ghosts(&mut rows, &mut d, g.tabs.len(), end_y);
+        push_ghosts(&mut rows, &mut d, g.tabs.len(), g.list_end);
+        // Presa embaixo da faixa que rola, ou logo depois da última aba.
+        let y = (g.list_end + d).min(g.dock);
         TabLayout {
             rows,
-            new_tab: g.new_tab.translate(0.0, d),
+            new_tab: Rect::new(g.new_tab.x, y, g.new_tab.w, g.new_tab.h),
         }
     }
 
@@ -775,29 +793,32 @@ impl Hud {
             let y = if self.highlight.is_settled() {
                 r.rect.y
             } else {
-                self.highlight.value
+                self.highlight.value - g.list_scroll()
             };
+            let pinned = views.get(active).is_some_and(|v| v.pinned);
+            let old = g.tab_view(pinned).map(|v| p.clip_to(v));
             p.rrect(Rect::new(r.rect.x, y, r.rect.w, r.rect.h), 9.0, th.active);
+            if let Some(old) = old {
+                p.unclip(old);
+            }
         }
         let tf = g.m.font(13.0);
         for row in &layout.rows {
             if row.alpha <= 0.01 || row.visible.h < 0.5 {
                 continue;
             }
-            let saved = p.c.clip();
-            let vis = Rect::new(
-                row.visible.x * p.s,
-                row.visible.y * p.s,
-                row.visible.w * p.s,
-                row.visible.h * p.s,
-            );
-            let cur = Rect::new(
-                saved.x0 as f32,
-                saved.y0 as f32,
-                (saved.x1 - saved.x0) as f32,
-                (saved.y1 - saved.y0) as f32,
-            );
-            p.c.set_clip(vis.intersect(&cur));
+            // Fora da faixa que rola: nem desenha.
+            let pinned = row
+                .tab
+                .is_some_and(|i| views.get(i).is_some_and(|v| v.pinned));
+            let mut vis = row.visible;
+            if let Some(view) = g.tab_view(pinned) {
+                vis = vis.intersect(&view);
+                if vis.h < 0.5 {
+                    continue;
+                }
+            }
+            let cur = p.clip_to(vis);
             let r = row.rect;
             let a = row.alpha;
             match row.tab {
@@ -815,6 +836,8 @@ impl Hud {
                         p.c.set_clip(cur);
                         continue;
                     };
+                    // Dormindo: ícone e título mais apagados.
+                    let a = if v.asleep { a * 0.55 } else { a };
                     let is_active = i == active;
                     let hover = t.hover.value.clamp(0.0, 1.0);
                     if !is_active && hover > 0.01 {
@@ -876,6 +899,11 @@ impl Hud {
                 }
             }
             p.c.set_clip(cur);
+        }
+
+        if let Some(s) = &g.strip {
+            let moving = !self.tabs_scroll.is_settled();
+            ui::paint_thumb(p, s, moving);
         }
 
         // "Nova aba".
