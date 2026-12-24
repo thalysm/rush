@@ -371,6 +371,10 @@ fn h2c_flow_control_large_body_and_post() {
     let seen = srv.seen.lock().unwrap().clone();
     let post = seen.iter().find(|s| s.method == "POST").unwrap();
     assert_eq!(post.get("content-length"), Some("200000"));
+    req.body = None;
+    net.request(&req).unwrap();
+    let last = srv.seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.get("content-length"), Some("0"));
     assert_eq!(srv.conns.load(Ordering::SeqCst), 1);
 }
 
