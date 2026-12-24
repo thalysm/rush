@@ -209,18 +209,18 @@ pub fn fetch_images_store(
     decoder: Option<&dyn ImageDecoder>,
 ) -> Vec<FetchedImage> {
     let mut out = Vec::new();
-    fetch_images_in_parts(reqs, loader, decoder, &mut |part| out.extend(part));
+    fetch_images_in_parts(reqs, loader, decoder, &mut |part, _| out.extend(part));
     out
 }
 
 /// Como [`fetch_images_store`], entregando as imagens conforme chegam: uma
 /// lenta não segura as outras. Cada entrega custa um layout, então o
-/// intervalo entre elas dobra.
+/// intervalo entre elas dobra. A segunda lista são as chaves que falharam.
 pub fn fetch_images_in_parts(
     reqs: &[ImageRequest],
     loader: &dyn ResourceLoader,
     decoder: Option<&dyn ImageDecoder>,
-    emit: &mut dyn FnMut(Vec<FetchedImage>),
+    emit: &mut dyn FnMut(Vec<FetchedImage>, Vec<String>),
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -258,28 +258,29 @@ pub fn fetch_images_in_parts(
     };
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        let (tx, rx) = channel::<FetchedImage>();
+        let (tx, rx) = channel::<Result<FetchedImage, String>>();
         for _ in 0..reqs.len().min(IMAGE_FETCHERS) {
             let tx = tx.clone();
             let (next, fetch_one) = (&next, &fetch_one);
             scope.spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(r) = reqs.get(i) else { break };
-                if let Some(pic) = fetch_one(r) {
-                    let _ = tx.send(pic);
-                }
+                // Uma imagem que derruba o decodificador é só uma falha.
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch_one(r)));
+                let _ = tx.send(got.ok().flatten().ok_or_else(|| r.key.clone()));
             });
         }
         drop(tx);
-        let mut ready = Vec::new();
+        let (mut ready, mut failed) = (Vec::new(), Vec::new());
         let mut gap = Duration::from_millis(100);
         let mut due = Instant::now() + gap;
         loop {
             match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                Ok(pic) => ready.push(pic),
+                Ok(Ok(pic)) => ready.push(pic),
+                Ok(Err(key)) => failed.push(key),
                 Err(RecvTimeoutError::Timeout) => {
-                    if !ready.is_empty() {
-                        emit(std::mem::take(&mut ready));
+                    if !ready.is_empty() || !failed.is_empty() {
+                        emit(std::mem::take(&mut ready), std::mem::take(&mut failed));
                         gap = (gap * 2).min(Duration::from_secs(2));
                     }
                     due = Instant::now() + gap;
@@ -287,8 +288,8 @@ pub fn fetch_images_in_parts(
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        if !ready.is_empty() {
-            emit(ready);
+        if !ready.is_empty() || !failed.is_empty() {
+            emit(ready, failed);
         }
     });
 }
@@ -878,10 +879,8 @@ impl Page {
             if s.display == Display::None {
                 continue;
             }
-            for a in ["value", "placeholder"] {
-                if let Some(v) = e.attr(a) {
-                    v.chars().for_each(|c| chars.insert(c));
-                }
+            for v in [e.value(), e.attr("placeholder")].into_iter().flatten() {
+                v.chars().for_each(|c| chars.insert(c));
             }
             used.insert((s.families, s.font_weight, s.italic));
         }
@@ -1395,9 +1394,7 @@ pub(crate) fn picture_from_bytes_scaled(
     decoder: Option<&dyn ImageDecoder>,
     target_px: Option<(u32, u32)>,
 ) -> Option<Picture> {
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
-    let is_svg = content_type.contains("svg") || head.contains("<svg");
-    if is_svg {
+    if is_svg(bytes, content_type) {
         return svg_picture(&String::from_utf8_lossy(bytes), target_px);
     }
     let dec = decoder?;
@@ -1420,6 +1417,26 @@ pub(crate) fn picture_from_bytes_scaled(
         width: w,
         height: h,
     })
+}
+
+/// Tamanho natural (px) de uma imagem, sem desenhá-la.
+pub fn image_size(
+    bytes: &[u8],
+    content_type: &str,
+    decoder: Option<&dyn ImageDecoder>,
+) -> Option<(f32, f32)> {
+    if is_svg(bytes, content_type) {
+        let doc = rush_html::parse(&String::from_utf8_lossy(bytes));
+        let e = doc.element(doc.find_element("svg")?)?;
+        return Some(svg_size(e).0);
+    }
+    let (w, h) = decoder?.dimensions(bytes)?;
+    (w > 0 && h > 0).then_some((w as f32, h as f32))
+}
+
+fn is_svg(bytes: &[u8], content_type: &str) -> bool {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+    content_type.contains("svg") || head.contains("<svg")
 }
 
 /// Um ícone de site: quadrado, com até `side` px de lado e a imagem (raster ou
@@ -1516,16 +1533,14 @@ fn each_style_image(s: &ComputedStyle, f: &mut dyn FnMut(&str, &ComputedStyle)) 
     }
 }
 
-/// Rasteriza um documento SVG no dobro do tamanho intrínseco.
 /// Um arquivo SVG em pixels, no dobro do tamanho dele. `None` se não é um.
 pub fn svg_image(bytes: &[u8]) -> Option<Arc<Image>> {
     svg_picture(&String::from_utf8_lossy(bytes), None).map(|p| p.image)
 }
 
-fn svg_picture(text: &str, target: Option<(u32, u32)>) -> Option<Picture> {
-    let doc = rush_html::parse(text);
-    let root = doc.find_element("svg")?;
-    let e = doc.element(root)?;
+/// Tamanho natural de um `<svg>`, o `viewBox` e se é só dele que o tamanho
+/// sai.
+fn svg_size(e: &rush_dom::ElementData) -> ((f32, f32), Vec<f32>, bool) {
     let num = |n: &str| {
         e.attr(n)
             .map(str::trim)
@@ -1553,6 +1568,15 @@ fn svg_picture(text: &str, target: Option<(u32, u32)>) -> Option<Picture> {
         (w, h, None) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
     };
     let ratio_only = ratio.is_some() && num("width").is_none() && num("height").is_none();
+    ((w, h), vb, ratio_only)
+}
+
+/// Rasteriza um documento SVG no dobro do tamanho intrínseco.
+fn svg_picture(text: &str, target: Option<(u32, u32)>) -> Option<Picture> {
+    let doc = rush_html::parse(text);
+    let root = doc.find_element("svg")?;
+    let e = doc.element(root)?;
+    let ((w, h), vb, ratio_only) = svg_size(e);
     // Desenha no dobro do tamanho em que vai aparecer, se já se sabe.
     let (mut dw, mut dh) = if ratio_only { (vb[2], vb[3]) } else { (w, h) };
     if let Some((tw, th)) = target {
@@ -2238,7 +2262,7 @@ mod tests {
             lazy: false,
         });
         let mut parts: Vec<Vec<String>> = Vec::new();
-        fetch_images_in_parts(&reqs, &L, None, &mut |p| {
+        fetch_images_in_parts(&reqs, &L, None, &mut |p, _| {
             parts.push(p.into_iter().map(|i| i.key).collect())
         });
         parts.iter_mut().for_each(|p| p.sort());

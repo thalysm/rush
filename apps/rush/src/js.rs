@@ -381,6 +381,7 @@ pub struct PageJs {
     layout_cost: Duration,
     /// `RUSH_PROFILE_RENDERER`: pumps lentos no stderr.
     profile: bool,
+    anims: crate::anim_events::AnimEvents,
 }
 
 /// Ambiente JS de um documento que ainda está sendo lido.
@@ -406,6 +407,7 @@ impl WarmJs {
             platform,
             frame,
             measurer: Some(measurer),
+            page_images: true,
             ..Options::default()
         };
         WarmJs {
@@ -450,6 +452,7 @@ impl PageJs {
             live_boxes: false,
             layout_cost: Duration::ZERO,
             profile: std::env::var_os("RUSH_PROFILE_RENDERER").is_some(),
+            anims: Default::default(),
         }
     }
 
@@ -632,9 +635,14 @@ impl PageJs {
         if self.live_boxes && self.web.has_box_scroll_requests() {
             return Some(Instant::now());
         }
-        let at = self.web.next_wake_time()?;
-        let wait = (at - self.web.now()).max(0.0);
-        Some(Instant::now() + Duration::from_secs_f64(wait / 1000.0))
+        if self.live_boxes && self.web.has_anim_commands() {
+            return Some(Instant::now());
+        }
+        let timers = self.web.next_wake_time().map(|at| {
+            let wait = (at - self.web.now()).max(0.0);
+            Instant::now() + Duration::from_secs_f64(wait / 1000.0)
+        });
+        [timers, self.anims.wake()].into_iter().flatten().min()
     }
 
     /// Uma janela que esta página abriu fechou.
@@ -714,12 +722,12 @@ impl PageJs {
         self.web.stats()
     }
 
-    /// Sem tarefas nem rede pendentes (para a captura sem janela).
     /// Há texto digitado que se perderia com a página.
     pub fn has_typed(&self) -> bool {
         self.web.has_typed()
     }
 
+    /// Sem tarefas nem rede pendentes (para a captura sem janela).
     pub fn quiet(&self) -> bool {
         self.web.is_quiet() && self.web.network_pending() == 0
     }
@@ -885,8 +893,10 @@ impl PageJs {
     }
 
     /// Valores que as animações mostram em `now`, para o `getComputedStyle`.
-    pub fn sync_animated(&mut self, live: &Live, now: f64) {
+    /// Leva também os eventos das animações.
+    pub fn sync_animated(&mut self, live: &mut Live, now: f64) {
         self.web.set_animated(live.animated(now));
+        self.anims.step(&mut self.web, live, now);
     }
 
     /// Compartilha as caixas de `Live` com o runtime JS para evitar layouts duplicados.

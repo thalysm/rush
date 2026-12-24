@@ -462,6 +462,8 @@ enum Event {
     Images {
         nav: u64,
         images: Vec<FetchedImage>,
+        /// Chaves das que falharam.
+        failed: Vec<String>,
         dynamic: bool,
     },
     Fonts {
@@ -526,6 +528,7 @@ mod find;
 mod forms;
 mod frames;
 mod history;
+mod img_events;
 mod inspect;
 mod late;
 mod over;
@@ -1465,8 +1468,10 @@ impl Renderer {
             Event::Images {
                 nav,
                 images,
+                failed,
                 dynamic,
             } => {
+                self.tell_images(nav, &images, failed);
                 let scrolling = self.scrolling();
                 if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
                     if dynamic {
@@ -2256,6 +2261,9 @@ impl Renderer {
                 p.image_store.insert_fetched(item, &mut p.page.images);
             }
         }
+        if let Some(p) = self.page.as_mut() {
+            p.leave_images();
+        }
         self.hover_link = None;
         self.wheels.new_page();
         self.full = true;
@@ -2399,9 +2407,12 @@ impl Renderer {
         // cada rodada do JS. As imagens esperam a aba voltar à frente (lá
         // elas seriam soltas de qualquer jeito); `images_dirty` fica.
         if p.live.is_none() && !capturing {
+            // Os `load` e `error` delas não esperam.
+            p.leave_images();
             return;
         }
         p.images_dirty = false;
+        p.retry_images();
         // O conteúdo criado por JS também estreia pesos e famílias.
         if !webfonts::disabled() {
             let styles = p.live.as_ref().map(Live::styles);
@@ -2436,11 +2447,12 @@ impl Renderer {
             &p.requested_images,
         );
         reqs.retain(|r| !r.lazy);
-        if reqs.is_empty() {
-            return;
-        }
         for r in &reqs {
             p.requested_images.insert(r.key.clone());
+        }
+        p.leave_images();
+        if reqs.is_empty() {
+            return;
         }
         p.pending_images += 1;
         let nav = self.nav;
@@ -2487,7 +2499,7 @@ impl Renderer {
         let Some(js) = p.js.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
         let live_boxes = p.live.is_some();
-        if let Some(live) = &p.live {
+        if let Some(live) = &mut p.live {
             js.sync_animated(live, now);
         }
         js.set_frame_interval(self.clock.interval);
@@ -3972,6 +3984,7 @@ impl Renderer {
                         let _ = tx.send(Event::Images {
                             nav,
                             images: got,
+                            failed: Vec::new(),
                             dynamic: false,
                         });
                     }
@@ -4588,9 +4601,10 @@ fn load(
                     fonts: vec![f],
                     dynamic: false,
                 },
-                Fetch::Images(images) => Event::Images {
+                Fetch::Images(images, failed) => Event::Images {
                     nav,
                     images,
+                    failed,
                     dynamic: false,
                 },
             };
@@ -4609,17 +4623,20 @@ fn fetch_images_to(
     loader: &dyn ResourceLoader,
     decoder: &rush_image::Decoder,
 ) {
-    let send = |images, dynamic| {
+    let send = |images, failed, dynamic| {
         let _ = tx.send(Event::Images {
             nav,
             images,
+            failed,
             dynamic,
         });
     };
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        rush_engine::fetch_images_in_parts(reqs, loader, Some(decoder), &mut |got| send(got, false))
+        rush_engine::fetch_images_in_parts(reqs, loader, Some(decoder), &mut |got, failed| {
+            send(got, failed, false)
+        })
     }));
-    send(Vec::new(), true);
+    send(Vec::new(), Vec::new(), true);
 }
 
 /// Testa o que a sandbox bloqueia (`RUSH_SANDBOX_PROBE=1`, só na captura).

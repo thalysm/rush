@@ -48,7 +48,7 @@ assert.sameValue(new Intl.DateTimeFormat('pt-BR', { timeZone: 'UTC' }).format(d)
 var d = new Date(Date.UTC(2024, 0, 5, 15, 4, 9));
 assert.sameValue(new Intl.DateTimeFormat('en-US', { dateStyle: 'full', timeZone: 'UTC' }).format(d), 'Friday, January 5, 2024');
 assert.sameValue(new Intl.DateTimeFormat('pt-BR', { dateStyle: 'full', timeZone: 'UTC' }).format(d), 'sexta-feira, 5 de janeiro de 2024');
-assert.sameValue(new Intl.DateTimeFormat('en-US', { timeStyle: 'short', timeZone: 'UTC' }).format(d), '3:04 PM');
+assert.sameValue(new Intl.DateTimeFormat('en-US', { timeStyle: 'short', timeZone: 'UTC' }).format(d), '3:04 PM');
 assert.sameValue(new Intl.DateTimeFormat('pt-BR', { timeStyle: 'short', timeZone: 'UTC' }).format(d), '15:04');
 assert.sameValue(new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'UTC' }).format(d), '05/01/2024, 15:04');
 

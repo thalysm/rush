@@ -21,6 +21,7 @@
 //!   [`WebRuntime::run_animation_frame`], [`WebRuntime::click`]...), e
 //!   [`WebRuntime::next_wake_time`] diz quando acordar.
 
+mod anims;
 mod autofill;
 mod autofocus;
 mod canvas;
@@ -40,7 +41,9 @@ mod encoding;
 mod fields;
 pub mod frames;
 mod geom;
+mod icu;
 pub mod idna;
+mod imgs;
 mod importmap;
 mod keyfmt;
 mod mo;
@@ -50,6 +53,7 @@ mod mse;
 mod net;
 mod nodes;
 mod platform;
+mod pointer;
 mod ranges;
 mod rendered;
 mod resolved;
@@ -84,6 +88,7 @@ pub use ctxmenu::EditCmd;
 pub use dialogs::DialogPort;
 pub use dom::is_contenteditable;
 pub use fields::PickerAsk;
+pub use icu::{set_local_zone, system_zone_name};
 pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{DialogKind, PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
@@ -149,6 +154,10 @@ pub struct Options {
     /// Medidas de texto do motor: as leituras de geometria (`offsetWidth`,
     /// `getBoundingClientRect`) saem iguais ao que vai para a tela.
     pub measurer: Option<std::rc::Rc<dyn TextMeasurer>>,
+    /// O embutidor busca as imagens do documento e avisa em
+    /// [`WebRuntime::images_settled`] e [`WebRuntime::images_wanted`]. Sem
+    /// isto, os `load` e `error` dos `<img>` saem de pedidos feitos aqui.
+    pub page_images: bool,
 }
 
 impl Default for Options {
@@ -163,6 +172,7 @@ impl Default for Options {
             service_worker: false,
             frame: None,
             measurer: None,
+            page_images: false,
         }
     }
 }
@@ -276,11 +286,15 @@ impl WarmRuntime {
         s.cookies = opts.cookies;
         s.log = opts.log;
         s.measurer = opts.measurer;
+        s.imgs.embedder = opts.page_images;
         s.platform.port = opts.platform;
         s.platform.service_worker = opts.service_worker;
         s.worker_side = side;
         s.frames = frames::FrameState::new(opts.frame);
+        icu::install();
         let mut rt = Runtime::new();
+        // O mesmo de `navigator.language`.
+        rt.set_default_locale("pt-BR");
         rt.set_auto_microtasks(false);
         rt.set_console(|level, msg| {
             let tag = match level {
@@ -333,9 +347,10 @@ impl WarmRuntime {
             //Elementos já presentes no HTML não passam pelo `on_connected`
             //do wrapper: sem isto um `<video src>` da primeira tela nunca
             //chega ao motor de mídia.
-            let media: Vec<_> = s
-                .doc
-                .deep_nodes()
+            let nodes = s.doc.deep_nodes();
+            imgs::discover(s, &nodes);
+            anims::discover(s, &nodes);
+            let media: Vec<_> = nodes
                 .into_iter()
                 .filter(|&n| {
                     s.doc.element(n).is_some_and(|e| {
@@ -435,7 +450,11 @@ impl WebRuntime {
         }
         std::mem::swap(&mut s.doc, &mut page.doc);
         std::mem::swap(&mut s.sheets, &mut page.sheets);
-        for node in page.settle_pictures(s.viewport.0, s.viewport.1) {
+        let moved = page.settle_pictures(s.viewport.0, s.viewport.1);
+        if imgs::flushes(&s, &moved) {
+            with_page(&mut s, page, |s| imgs::flush(s, &moved));
+        }
+        for node in moved {
             let name = "srcset".to_string();
             s.record_mutation(DomMutation::Attr { node, name });
         }
@@ -809,9 +828,63 @@ impl WebRuntime {
         geom::images_arrived(self.st_mut(), &page.doc, keys);
     }
 
+    /// O embutidor terminou de buscar estas imagens: a chave e o tamanho
+    /// natural (`None`: falhou). Saem o `load` e o `error` dos `<img>`.
+    pub fn images_settled(&mut self, page: &mut Page, got: &[(String, Option<(f32, f32)>)]) {
+        with_page(self.st_mut(), page, |s| imgs::settled(s, got));
+    }
+
+    /// O embutidor pediu as imagens que o layout usa; `requested` são todas
+    /// as chaves já pedidas. As que ficaram de fora (`display: none`) são
+    /// buscadas aqui, só para os eventos.
+    pub fn images_wanted(
+        &mut self,
+        page: &mut Page,
+        requested: &std::collections::HashSet<String>,
+    ) {
+        with_page(self.st_mut(), page, |s| imgs::wanted(s, requested));
+    }
+
+    /// Imagens que falharam e que a página pôs de novo: o embutidor deve
+    /// pedi-las outra vez.
+    pub fn images_again(&mut self) -> Vec<String> {
+        imgs::take_again(self.st_mut())
+    }
+
     /// Valores animados neste quadro, para o `getComputedStyle`.
     pub fn set_animated(&mut self, animated: rush_dom::NodeMap<rush_style::anim::Shown>) {
         self.st_mut().animated = animated;
+    }
+
+    /// Que eventos de animação a página ouve (`now`: a linha do tempo do
+    /// motor). `None`: nenhum.
+    pub fn anim_interest(&self, now: f64) -> Option<rush_engine::live::Interest> {
+        self.st().anims.interest(now)
+    }
+
+    /// Eventos de animação a entregar na próxima rodada.
+    pub fn animation_events(&mut self, events: Vec<rush_engine::live::AnimEvent>) {
+        let s = self.st_mut();
+        s.tasks.extend(events.into_iter().map(Task::Anim));
+    }
+
+    /// As animações e transições do CSS em curso, para o `getAnimations()`.
+    pub fn set_effects(&mut self, effects: Vec<rush_engine::live::Effect>, now: f64) {
+        anims::sync(self.st_mut(), effects, now);
+    }
+
+    /// Comandos da página para as animações do CSS (`pause()`, `finish()`...).
+    pub fn take_anim_commands(&mut self) -> Vec<(NodeId, u64, rush_engine::live::Control)> {
+        self.st_mut().anims.take_commands()
+    }
+
+    pub fn has_anim_commands(&self) -> bool {
+        self.st().anims.has_commands()
+    }
+
+    /// Fim da próxima animação que a página acompanha por objeto.
+    pub fn next_anim_end(&self) -> Option<f64> {
+        self.st().anims.next_end()
     }
 
     /// As caixas do último [`WebRuntime::layout`] valem para o documento
@@ -1127,7 +1200,6 @@ impl WebRuntime {
                 checkpoint(rt);
                 scripts::pump(rt);
             });
-            return;
         }
         if let Some(media_id) = self.st().active_media_scrub {
             self.inside(page, |rt| {
@@ -1135,149 +1207,59 @@ impl WebRuntime {
                 checkpoint(rt);
                 scripts::pump(rt);
             });
-            return;
         }
-        let Some(target) = self.hit_test(page, x, y) else {
+        // Um controle arrastado segura o ponteiro.
+        let own = self.st().active_range.or(self.st().active_media_scrub);
+        let Some(hit) = own.or_else(|| self.hit_test(page, x, y)) else {
             return;
         };
-        let prev = self.st().hover;
+        let mods = Modifiers::default();
         self.inside(page, |rt| {
+            let ev = |rt: &mut Runtime, class: &str, n: NodeId, kind: &str, bubbles: bool| {
+                mouse_event(
+                    rt,
+                    class,
+                    n,
+                    kind,
+                    x,
+                    y,
+                    pointer::NONE,
+                    mods,
+                    bubbles,
+                    bubbles,
+                );
+            };
+            with(|s| s.pointer.moved(x, y));
+            pointer::settle(rt, x, y, mods);
+            let target = with(|s| pointer::held(s)).unwrap_or(hit);
+            let prev = with(|s| s.hover.replace(target));
             if prev != Some(target) {
-                with(|s| s.hover = Some(target));
-                if let Some(p) =
-                    prev.filter(|p| with(|s| p.index() < s.doc.len() && s.doc.is_connected(*p)))
-                {
-                    mouse_event(
-                        rt,
-                        "PointerEvent",
-                        p,
-                        "pointerout",
-                        x,
-                        y,
-                        0,
-                        Modifiers::default(),
-                        true,
-                        true,
-                    );
-                    mouse_event(
-                        rt,
-                        "MouseEvent",
-                        p,
-                        "mouseout",
-                        x,
-                        y,
-                        0,
-                        Modifiers::default(),
-                        true,
-                        true,
-                    );
+                let prev =
+                    prev.filter(|p| with(|s| p.index() < s.doc.len() && s.doc.is_connected(*p)));
+                if let Some(p) = prev {
+                    with(|s| s.pointer.related = Some(target));
+                    ev(rt, "PointerEvent", p, "pointerout", true);
+                    ev(rt, "MouseEvent", p, "mouseout", true);
                     for n in leave_chain(p, target) {
-                        mouse_event(
-                            rt,
-                            "PointerEvent",
-                            n,
-                            "pointerleave",
-                            x,
-                            y,
-                            0,
-                            Modifiers::default(),
-                            false,
-                            false,
-                        );
-                        mouse_event(
-                            rt,
-                            "MouseEvent",
-                            n,
-                            "mouseleave",
-                            x,
-                            y,
-                            0,
-                            Modifiers::default(),
-                            false,
-                            false,
-                        );
+                        ev(rt, "PointerEvent", n, "pointerleave", false);
+                        ev(rt, "MouseEvent", n, "mouseleave", false);
                     }
                 }
-                mouse_event(
-                    rt,
-                    "PointerEvent",
-                    target,
-                    "pointerover",
-                    x,
-                    y,
-                    0,
-                    Modifiers::default(),
-                    true,
-                    true,
-                );
-                mouse_event(
-                    rt,
-                    "MouseEvent",
-                    target,
-                    "mouseover",
-                    x,
-                    y,
-                    0,
-                    Modifiers::default(),
-                    true,
-                    true,
-                );
-                let mut enter = match prev {
-                    Some(p) => leave_chain(target, p),
-                    None => leave_chain(target, NodeId::ROOT),
-                };
+                with(|s| s.pointer.related = prev);
+                ev(rt, "PointerEvent", target, "pointerover", true);
+                ev(rt, "MouseEvent", target, "mouseover", true);
+                let mut enter = leave_chain(target, prev.unwrap_or(NodeId::ROOT));
                 enter.reverse();
                 for n in enter {
-                    mouse_event(
-                        rt,
-                        "PointerEvent",
-                        n,
-                        "pointerenter",
-                        x,
-                        y,
-                        0,
-                        Modifiers::default(),
-                        false,
-                        false,
-                    );
-                    mouse_event(
-                        rt,
-                        "MouseEvent",
-                        n,
-                        "mouseenter",
-                        x,
-                        y,
-                        0,
-                        Modifiers::default(),
-                        false,
-                        false,
-                    );
+                    ev(rt, "PointerEvent", n, "pointerenter", false);
+                    ev(rt, "MouseEvent", n, "mouseenter", false);
                 }
+                with(|s| s.pointer.related = None);
             }
-            mouse_event(
-                rt,
-                "PointerEvent",
-                target,
-                "pointermove",
-                x,
-                y,
-                0,
-                Modifiers::default(),
-                true,
-                true,
-            );
-            mouse_event(
-                rt,
-                "MouseEvent",
-                target,
-                "mousemove",
-                x,
-                y,
-                0,
-                Modifiers::default(),
-                true,
-                true,
-            );
+            ev(rt, "PointerEvent", target, "pointermove", true);
+            if !with(|s| s.pointer.muted) {
+                ev(rt, "MouseEvent", target, "mousemove", true);
+            }
             checkpoint(rt);
             scripts::pump(rt);
         });
@@ -1305,30 +1287,27 @@ impl WebRuntime {
         };
         let b = button.number();
         self.inside(page, |rt| {
-            let p_ok = mouse_event(
-                rt,
-                "PointerEvent",
-                target,
-                "pointerdown",
-                x,
-                y,
-                b,
-                mods,
-                true,
-                true,
-            );
-            let m_ok = mouse_event(
-                rt,
-                "MouseEvent",
-                target,
-                "mousedown",
-                x,
-                y,
-                b,
-                mods,
-                true,
-                true,
-            );
+            pointer::settle(rt, x, y, mods);
+            let target = with(|s| pointer::held(s)).unwrap_or(target);
+            let first = with(|s| pointer::pressed(s, target, b, (x, y)));
+            let kind = if first { "pointerdown" } else { "pointermove" };
+            let p_ok = mouse_event(rt, "PointerEvent", target, kind, x, y, b, mods, true, true);
+            if first {
+                with(|s| s.pointer.muted = !p_ok);
+            }
+            let m_ok = with(|s| s.pointer.muted)
+                || mouse_event(
+                    rt,
+                    "MouseEvent",
+                    target,
+                    "mousedown",
+                    x,
+                    y,
+                    b,
+                    mods,
+                    true,
+                    true,
+                );
             let ok = p_ok && m_ok;
             with(|s| s.edit.keeps = edit::keeps_selection(s, target));
             if button == Button::Left && ok {
@@ -1358,14 +1337,7 @@ impl WebRuntime {
                             edit::press(rt, root, (x, y), mods);
                         }
                     } else if with(|s| dom::is_editable_or_select(&s.doc, ft)) {
-                        let double = with(|s| {
-                            s.last_click.as_ref().is_some_and(|(t, lx, ly, ln)| {
-                                *ln == target
-                                    && t.elapsed() <= Duration::from_millis(500)
-                                    && (*lx - x).abs() <= 4.0
-                                    && (*ly - y).abs() <= 4.0
-                            })
-                        });
+                        let double = with(|s| s.pointer.count() == 2);
                         fields::press(rt, ft, (x, y), mods, double);
                     }
                 }
@@ -1419,49 +1391,45 @@ impl WebRuntime {
         };
         let b = button.number();
         self.inside(page, |rt| {
+            let send = |rt: &mut Runtime, class: &str, n: NodeId, kind: &str| {
+                mouse_event(rt, class, n, kind, x, y, b, mods, true, true)
+            };
+            pointer::settle(rt, x, y, mods);
+            let target = with(|s| pointer::held(s)).unwrap_or(target);
             if b == 0 {
                 autofill::pressed(target);
             }
-            let p_ok = mouse_event(
-                rt,
-                "PointerEvent",
-                target,
-                "pointerup",
-                x,
-                y,
-                b,
-                mods,
-                true,
-                true,
-            );
-            let m_ok = mouse_event(
-                rt,
-                "MouseEvent",
-                target,
-                "mouseup",
-                x,
-                y,
-                b,
-                mods,
-                true,
-                true,
-            );
+            let last = with(|s| pointer::lifted(s, b));
+            let kind = if last { "pointerup" } else { "pointermove" };
+            let p_ok = send(rt, "PointerEvent", target, kind);
+            if last {
+                pointer::release_all(rt, x, y, mods);
+            }
+            let m_ok = with(|s| s.pointer.muted) || send(rt, "MouseEvent", target, "mouseup");
+            if last {
+                with(|s| s.pointer.muted = false);
+            }
             checkpoint(rt);
-            let kind = if b == 0 {
-                "click"
-            } else if b == 2 {
-                "contextmenu"
-            } else {
-                "auxclick"
+            // O clique é de quem viu descer e subir; ninguém, sem clique.
+            let clicked = with(|s| pointer::click_target(s, b, target));
+            let ok = match clicked {
+                Some(n) if b == 0 => send(rt, "PointerEvent", n, "click"),
+                Some(n) => send(rt, "PointerEvent", n, "auxclick"),
+                None => true,
             };
             // Com Shift o menu do navegador abre mesmo onde a página põe o dela.
-            let ok = b == 2 && mods.shift
-                || mouse_event(rt, "PointerEvent", target, kind, x, y, b, mods, true, true);
+            let ok = if b == 2 {
+                mods.shift || send(rt, "PointerEvent", target, "contextmenu")
+            } else {
+                ok
+            };
             // Voltar e avançar são do soltar: cancelar qualquer um dos três
             // eventos dele segura a página.
             let ok = ok && (b < 3 || p_ok && m_ok);
+            let target = clicked.unwrap_or(target);
             if b == 0
                 && ok
+                && clicked.is_some()
                 && was_range.is_none()
                 && was_media_scrub.is_none()
                 && !handle_media_control_click(target, x, y)
@@ -1470,36 +1438,8 @@ impl WebRuntime {
             }
             // Dentro de um lugar editável, um link é só texto.
             let ok = ok && (b == 2 || with(|s| edit::host_of(&s.doc, target).is_none()));
-            if b == 0 {
-                let now = std::time::Instant::now();
-                let is_dbl = with(|s| {
-                    let hit = s.last_click.as_ref().is_some_and(|(t, lx, ly, ln)| {
-                        *ln == target
-                            && now.duration_since(*t) <= Duration::from_millis(500)
-                            && (*lx - x).abs() <= 4.0
-                            && (*ly - y).abs() <= 4.0
-                    });
-                    if hit {
-                        s.last_click = None;
-                    } else {
-                        s.last_click = Some((now, x, y, target));
-                    }
-                    hit
-                });
-                if is_dbl {
-                    mouse_event(
-                        rt,
-                        "MouseEvent",
-                        target,
-                        "dblclick",
-                        x,
-                        y,
-                        b,
-                        mods,
-                        true,
-                        true,
-                    );
-                }
+            if b == 0 && clicked.is_some() && with(|s| s.pointer.count() == 2) {
+                send(rt, "MouseEvent", target, "dblclick");
             }
             checkpoint(rt);
             scripts::pump(rt);
@@ -1711,11 +1651,11 @@ impl WebRuntime {
         let pos = s.carets.get(&f).map_or_else(
             || {
                 let v = if &*el.tag == "textarea" {
-                    el.attr("value")
+                    el.value()
                         .map(str::to_string)
                         .unwrap_or_else(|| page.doc.text_content(f))
                 } else {
-                    el.attr("value").unwrap_or("").to_string()
+                    el.value().unwrap_or("").to_string()
                 };
                 v.chars().count()
             },
@@ -2046,7 +1986,7 @@ impl WebRuntime {
             let first_name = files[0].name.clone();
             let fakepath = format!("C:\\fakepath\\{first_name}");
             with(|s| {
-                s.doc.set_attr(node, "value", &fakepath);
+                s.doc.set_value(node, Some(&fakepath));
                 rush_style::fields::set_files(node, files.len());
                 s.input_files.insert(node, files);
                 s.files_seq += 1;
@@ -2316,6 +2256,11 @@ pub(crate) fn route_done(s: &mut State, d: net::Done) {
         Some(Purpose::Sheet(url)) => {
             sheets::on_sheet_response(s, &url, d.result.map(rush_engine::Response::into_resource))
         }
+        Some(Purpose::Preload(url)) => {
+            let ok = d.result.is_ok_and(|r| r.ok());
+            sheets::preloaded(s, &url, ok);
+        }
+        Some(Purpose::Image(hash, url)) => imgs::on_response(s, hash, url, d.result),
         Some(Purpose::Callback(r)) => s.tasks.push_back(Task::Net(r, d.result)),
         Some(Purpose::Stream(_) | Purpose::Socket(_)) | None => {}
     }
@@ -2367,6 +2312,8 @@ fn run_task(rt: &mut Runtime, task: Task) {
                 dom::fire(rt, target, kind, bubbles);
             }
         }
+        Task::Anim(e) => anims::fire(rt, &e),
+        Task::AnimDone(id, finished) => anims::done(rt, id, finished),
         Task::Frame(n) => with(|s| frames::open_now(s, n)),
         Task::Net(cb, result) => {
             let f = rt.rooted(cb);
@@ -2459,9 +2406,6 @@ fn set_mods(rt: &mut Runtime, init: Value, m: Modifiers) {
     let _ = rt.set(init, "metaKey", Value::Bool(m.meta));
 }
 
-/// `MouseEvent.buttons` de cada botão (a ordem não é a de `button`).
-const BUTTONS: [u32; 5] = [1, 4, 2, 8, 16];
-
 #[allow(clippy::too_many_arguments)]
 fn mouse_event(
     rt: &mut Runtime,
@@ -2487,21 +2431,7 @@ fn mouse_event(
     let _ = rt.set(init, "clientY", Value::Number(y as f64));
     let _ = rt.set(init, "screenX", Value::Number(x as f64));
     let _ = rt.set(init, "screenY", Value::Number(y as f64 + 85.0));
-    let _ = rt.set(init, "button", Value::Number(button as f64));
-    let pressed = matches!(kind, "mousedown" | "pointerdown");
-    let buttons = if pressed { BUTTONS[button as usize] } else { 0 };
-    let _ = rt.set(init, "buttons", Value::Number(buttons as f64));
-    let _ = rt.set(
-        init,
-        "detail",
-        Value::Number(
-            if kind.contains("click") || kind.ends_with("down") || kind.ends_with("up") {
-                1.0
-            } else {
-                0.0
-            },
-        ),
-    );
+    pointer::fill(rt, init, class, kind, button);
     if class == "PointerEvent" {
         let touch = with(|s| s.tapping);
         let id = if touch { 2.0 } else { 1.0 };
@@ -2626,6 +2556,15 @@ fn key_code(key: &str) -> u32 {
     }
 }
 
+/// Roda `f` com o documento e as imagens da página emprestados ao estado.
+fn with_page(s: &mut State, page: &mut Page, f: impl FnOnce(&mut State)) {
+    std::mem::swap(&mut s.doc, &mut page.doc);
+    std::mem::swap(&mut s.images, &mut page.images);
+    f(s);
+    std::mem::swap(&mut s.doc, &mut page.doc);
+    std::mem::swap(&mut s.images, &mut page.images);
+}
+
 /// Nós removidos que disparam a coleta de destacados com a página em uso.
 const DETACHED_GC_NODES: usize = 2000;
 
@@ -2652,6 +2591,17 @@ fn maybe_collect_detached(rt: &mut Runtime) {
 fn collect_detached(rt: &mut Runtime) {
     // Raízes das árvores destacadas.
     let detached: Vec<NodeId> = with(|s| {
+        // `new Image()` largado com o `onload` por vir: fica até carregar.
+        let busy: rush_dom::NodeSet = s
+            .imgs
+            .busy()
+            .filter(|&n| !s.doc.is_connected(n))
+            .map(|n| {
+                std::iter::successors(Some(n), |&n| s.doc.parent(n))
+                    .last()
+                    .unwrap_or(n)
+            })
+            .collect();
         let free: rush_dom::NodeSet = s.doc.free_ids().iter().copied().collect();
         (0..s.doc.len() as u32)
             .map(NodeId)
@@ -2659,6 +2609,7 @@ fn collect_detached(rt: &mut Runtime) {
                 n != NodeId::ROOT
                     && s.doc.parent(n).is_none()
                     && !free.contains(&n)
+                    && !busy.contains(&n)
                     // Shadow roots e conteúdos de `<template>` vão com o dono.
                     && s.doc.shadow_host(n).is_none()
                     && s.doc.template_of(n).is_none()
@@ -2737,12 +2688,15 @@ fn collect_detached(rt: &mut Runtime) {
                 s.nodes.forget(*id);
                 s.cssom.forget(*id);
                 s.base_nodes.remove(id);
+                s.link_loads.remove(id);
                 s.started_scripts.remove(id);
+                s.async_unforced.remove(id);
                 s.canvases.remove(id);
                 s.img_blobs.remove(id);
+                s.imgs.forget(*id);
                 s.carets.remove(id);
                 s.field_scroll.remove(id);
-                s.defaults.remove(id);
+                s.pointer.forget(*id);
                 webgl::forget(s, *id);
                 s.wheel.forget(*id);
             }
@@ -2944,7 +2898,7 @@ fn update_range_from_x(rt: &mut Runtime, id: NodeId, x: f32, fire_change: bool) 
                 .trim_end_matches('.')
                 .to_string()
         };
-        let old = e.attr("value").unwrap_or("").to_string();
+        let old = e.value().unwrap_or("").to_string();
         let diff = old != formatted;
         Some((formatted, diff))
     });
@@ -3124,7 +3078,8 @@ fn handle_default_key(
                 let lo = num("min", 0.0);
                 let hi = num("max", 100.0);
                 let step = num("step", 1.0).max(0.0001);
-                let cur = num("value", (lo + hi) / 2.0);
+                let cur = e.value().and_then(|v| v.trim().parse::<f32>().ok());
+                let cur = cur.unwrap_or((lo + hi) / 2.0);
                 let next = if dir < -1e6 {
                     lo
                 } else if dir > 1e6 {

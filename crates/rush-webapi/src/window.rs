@@ -1062,6 +1062,13 @@ fn viewport(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(rt.new_array(&vals))
 }
 
+/// `N.imgState(img)`: ver [`crate::imgs::state_of`].
+fn img_state(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = crate::wrap::this_node(rt, arg(args, 0))?;
+    let n = with(|s| crate::imgs::state_of(s, id));
+    Ok(Value::Number(f64::from(n)))
+}
+
 fn hit(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let x = num_arg(rt, args, 0)? as f32;
     let y = num_arg(rt, args, 1)? as f32;
@@ -1396,6 +1403,14 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("subtleHkdf", subtle_hkdf, 5),
         ("rect", rect, 1),
         ("layoutState", layout_state, 0),
+        ("watchAnim", crate::anims::watch, 1),
+        ("cssAnims", crate::anims::list, 1),
+        ("animObject", crate::anims::object, 1),
+        ("animControl", crate::anims::control, 3),
+        ("imgState", img_state, 1),
+        ("pointerCapture", crate::pointer::capture, 1),
+        ("pointerRelease", crate::pointer::release, 1),
+        ("pointerHeld", crate::pointer::has, 1),
         ("hit", hit, 2),
         ("hits", hits, 2),
         ("viewport", viewport, 0),

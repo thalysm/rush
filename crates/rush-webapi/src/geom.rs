@@ -753,9 +753,9 @@ pub(crate) fn flush_text(s: &mut State) {
     flush_sync_layout_for(s, None);
 }
 
-/// Elementos sob o ponto (`elementsFromPoint`), com os estilos do documento
-/// como ele está agora: os do último `getComputedStyle` podem ser de antes
-/// de o elemento entrar no documento.
+/// Elementos sob o ponto (`elementsFromPoint`), com os estilos e as caixas do
+/// documento como ele está agora: as do último quadro podem ser de antes de o
+/// elemento entrar no documento.
 pub(crate) fn hits_now(s: &mut State, x: f32, y: f32) -> Vec<NodeId> {
     crate::sheets::ensure(s);
     let ctx = rush_style::StyleContext {
@@ -763,7 +763,8 @@ pub(crate) fn hits_now(s: &mut State, x: f32, y: f32) -> Vec<NodeId> {
         viewport_h: s.viewport.1,
         dark: s.dark,
     };
-    if s.boxes.is_none() {
+    let epoch = s.doc.epoch();
+    if s.boxes.as_ref().map_or(true, |(e, _)| *e != epoch) {
         flush_sync_layout_for(s, None);
     }
     sync_styles(s, &ctx);

@@ -30,7 +30,7 @@ Fases do plano original, com o estado atual.
   closures, classes, exceções com pilha, heap em arena com *shapes* e
   coletor mark-sweep; os 249 bundles dos dois sites compilam.
 - [x] Biblioteca padrão, RegExp próprio, Promise, async, geradores, módulos ES,
-  Proxy, BigInt, Intl (en-US, pt-BR); 221/221 casos do subconjunto do test262.
+  Proxy, BigInt, Intl (en-US e pt-BR próprios, os outros pelo ICU do Windows); 221/221 casos do subconjunto do test262.
 - [x] DOM, eventos e Web APIs (`rush-webapi`, ADR 0011): tikritica (React) e
   atlastreino (Next.js) rodam sem erros com `--js` / `RUSH_JS=1`.
 - [ ] Ligar o JS por padrão depois do isolamento por processo (ADR 0005).

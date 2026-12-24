@@ -106,12 +106,20 @@ pub(crate) fn init(s: &mut State, base_count: usize) {
         }
     };
     let mut links = Vec::new();
+    // Os `<link>` com o que cada um deu, e os que o motor não buscou.
+    let (mut done, mut rest) = (Vec::new(), Vec::new());
     let mut base = rush_dom::NodeMap::default();
     let mut print = rush_dom::NodeMap::default();
     for n in s.doc.descendants(NodeId::ROOT) {
         let Some(e) = s.doc.element(n) else { continue };
         let for_print = print_only(e.attr("media")).is_some();
-        if in_noscript(&s.doc, n) || !(for_print || media_ok(e.attr("media"))) {
+        if in_noscript(&s.doc, n) {
+            continue;
+        }
+        if !(for_print || media_ok(e.attr("media"))) {
+            if &*e.tag == "link" {
+                rest.push(n);
+            }
             continue;
         }
         match &*e.tag {
@@ -126,20 +134,67 @@ pub(crate) fn init(s: &mut State, base_count: usize) {
                     .attr("href")
                     .and_then(|h| crate::url::resolve(&s.base_url(), h))
                 {
+                    let range = own(Some(&u));
+                    done.push((n, u.clone(), range.1 > range.0));
                     if for_print {
-                        print.insert(n, own(Some(&u)));
+                        print.insert(n, range);
                         continue;
                     }
-                    base.insert(n, own(Some(&u)));
+                    base.insert(n, range);
                     links.push((n, u));
                 }
             }
+            "link" => rest.push(n),
             _ => {}
         }
     }
     s.base_nodes = base;
     s.print_nodes = print;
     s.initial_links = links;
+    for (n, url, ok) in done {
+        s.link_loads.insert(n, (LinkKind::Sheet, url));
+        link_event(s, n, ok);
+    }
+    for n in rest {
+        link_changed(s, n, true);
+    }
+}
+
+/// O que um `<link>` carrega.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkKind {
+    Sheet,
+    /// `modulepreload` e `preload as=script`.
+    Script,
+    /// `preload as=style`: a folha fica pronta para quando o `rel` virar
+    /// `stylesheet`.
+    Style,
+    /// Os outros `preload`: vão para o cache da rede.
+    Other(rush_engine::Destination),
+}
+
+/// `load`/`error` do `<link>`.
+fn link_event(s: &mut State, id: NodeId, ok: bool) {
+    s.tasks.push_back(Task::Event {
+        target: Target::Node(id),
+        kind: if ok { "load" } else { "error" },
+        bubbles: false,
+    });
+}
+
+/// Uma pré-carga terminou: avisa os `<link>` que a pediram.
+pub(crate) fn preloaded(s: &mut State, url: &str, ok: bool) {
+    let mut waiting = Vec::new();
+    s.link_waiters.retain(|(n, u)| {
+        let hit = u == url;
+        if hit {
+            waiting.push(*n);
+        }
+        !hit
+    });
+    for n in waiting {
+        link_event(s, n, ok);
+    }
 }
 
 /// Folhas dos shadow roots que vieram no HTML (`shadowrootmode`): o motor já
@@ -290,46 +345,123 @@ pub(crate) fn style_connected(s: &mut State, id: NodeId) {
     }
 }
 
-/// Um `<link>` entrou no documento ou mudou (`href`, `rel`, `media`).
+/// Um `<link>` entrou no documento.
 pub(crate) fn on_link_connected(_rt: &mut Runtime, id: NodeId) {
-    with(|s| {
-        if !s.doc.is_connected(id) {
-            return;
-        }
-        if s.doc.in_shadow_tree(id) {
-            s.cssom.check.push(id);
-            s.sheets_dirty = true;
-        }
-        let Some(url) = href(s, id) else { return };
-        let Some(e) = s.doc.element(id) else { return };
-        let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
-        let rels: Vec<&str> = rel.split_ascii_whitespace().collect();
-        if rels.contains(&"icon") {
-            s.icon_changed = true;
-            return;
-        }
-        let as_ = e.attr("as").unwrap_or("").to_ascii_lowercase();
-        if rels.contains(&"modulepreload") || (rels.contains(&"preload") && as_ == "script") {
-            crate::scripts::prefetch(s, &url);
-            return;
-        }
-        if !is_stylesheet_link(&s.doc, id) {
-            return;
-        }
+    with(|s| link_changed(s, id, true));
+}
+
+/// O que o `<link>` carrega, se for o caso.
+fn link_kind(s: &State, id: NodeId) -> Option<LinkKind> {
+    use rush_engine::Destination as D;
+    if is_stylesheet_link(&s.doc, id) {
+        return Some(LinkKind::Sheet);
+    }
+    let e = s.doc.element(id)?;
+    let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
+    let has = |r: &str| rel.split_ascii_whitespace().any(|x| x == r);
+    if has("modulepreload") {
+        return Some(LinkKind::Script);
+    }
+    if !has("preload") || !media_applies(s, e.attr("media")) {
+        return None;
+    }
+    Some(match &*e.attr("as")?.trim().to_ascii_lowercase() {
+        "script" => LinkKind::Script,
+        "style" => LinkKind::Style,
+        "font" => LinkKind::Other(D::Font),
+        // Com `imagesrcset`, quem escolhe é o layout.
+        "image" if e.attr("imagesrcset").is_none() => LinkKind::Other(D::Image),
+        "fetch" => LinkKind::Other(D::Fetch),
+        _ => return None,
+    })
+}
+
+/// A janela atende o `media` de uma pré-carga?
+fn media_applies(s: &State, media: Option<&str>) -> bool {
+    let env = rush_css::MediaEnv {
+        width: s.viewport.0,
+        height: s.viewport.1,
+        dark: s.dark,
+    };
+    media
+        .and_then(rush_css::parse_media_attr)
+        .map_or(true, |m| m.matches(&env))
+}
+
+/// Um `<link>` entrou no documento (`entered`) ou mudou um atributo. O
+/// `load` ou o `error` sai uma vez por carga: trocar só o `media` não repete.
+pub(crate) fn link_changed(s: &mut State, id: NodeId, entered: bool) {
+    if !s.doc.is_connected(id) {
+        return;
+    }
+    if s.doc.in_shadow_tree(id) {
+        s.cssom.check.push(id);
         s.sheets_dirty = true;
-        if s.initial_links.iter().any(|(n, u)| *n == id && *u == url) {
+    }
+    let Some(url) = href(s, id) else { return };
+    let Some(e) = s.doc.element(id) else { return };
+    let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
+    if rel.split_ascii_whitespace().any(|r| r == "icon") {
+        s.icon_changed = true;
+        return;
+    }
+    let disabled = e.attr("disabled").is_some();
+    let Some(kind) = link_kind(s, id) else {
+        s.link_loads.remove(&id);
+        return;
+    };
+    if kind == LinkKind::Sheet {
+        s.sheets_dirty = true;
+        if disabled {
             return;
         }
-        if s.sheet_cache.contains_key(&url_key(&url)) {
-            s.tasks.push_back(Task::Event {
-                target: Target::Node(id),
-                kind: "load",
-                bubbles: false,
-            });
-            return;
+    }
+    let load = (kind, url);
+    let again = !entered && s.link_loads.get(&id) == Some(&load);
+    let (kind, url) = load.clone();
+    s.link_loads.insert(id, load);
+    match kind {
+        LinkKind::Sheet | LinkKind::Style => {
+            // As do HTML já vieram; a só de impressão veio presa ao `media`.
+            let first = s.initial_links.iter().any(|(n, u)| *n == id && *u == url);
+            let have = s.sheet_cache.contains_key(&url_key(&url));
+            if first || have {
+                if !again {
+                    let ok = have || s.base_nodes.get(&id).is_some_and(|r| r.1 > r.0);
+                    link_event(s, id, ok);
+                }
+            } else if !again {
+                request_sheet(s, id, &url);
+            } else if media_ok(s.doc.element(id).and_then(|e| e.attr("media")))
+                && !s.pending_links.iter().any(|(_, u)| *u == url)
+                && !s.sheet_cache.contains_key(&format!("fail:{url}"))
+            {
+                // Trocou o `media` da folha de impressão: falta o arquivo.
+                s.pending_sheets += 1;
+                s.request(&url, Purpose::Sheet(url.clone()));
+            }
         }
-        request_sheet(s, id, &url);
-    });
+        _ if again => {}
+        LinkKind::Script => {
+            crate::scripts::prefetch(s, &url);
+            match s.script_cache.get(&url) {
+                Some(Some(r)) => {
+                    let ok = r.is_ok();
+                    link_event(s, id, ok);
+                }
+                _ => s.link_waiters.push((id, url)),
+            }
+        }
+        LinkKind::Other(dest) => {
+            let asked = s.link_waiters.iter().any(|(_, u)| *u == url);
+            s.link_waiters.push((id, url.clone()));
+            if !asked {
+                let page = s.url.href();
+                let req = rush_engine::Request::subresource(&url, dest, Some(&page));
+                s.send(req, crate::net::PRIO_PRELOAD, Purpose::Preload(url));
+            }
+        }
+    }
 }
 
 /// Resposta de uma folha pedida por [`request_sheet`] (com o que ela importa
@@ -367,11 +499,7 @@ pub(crate) fn on_sheet_response(
         // O documento pode estar com o motor agora: quem não é de shadow root
         // sai em `sync_linked`.
         s.cssom.check.push(n);
-        s.tasks.push_back(Task::Event {
-            target: Target::Node(n),
-            kind: if ok { "load" } else { "error" },
-            bubbles: false,
-        });
+        link_event(s, n, ok);
     }
 }
 

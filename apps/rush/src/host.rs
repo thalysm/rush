@@ -409,6 +409,13 @@ fn hang_timeout() -> Duration {
     Duration::from_millis(ms.max(200))
 }
 
+/// Fuso da pessoa para o renderer (`--tz=America/Sao_Paulo`), lido uma vez.
+fn zone_arg() -> Option<String> {
+    static ZONE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ZONE.get_or_init(|| rush_webapi::system_zone_name().map(|z| format!("--tz={z}")))
+        .clone()
+}
+
 impl Host {
     /// Cria o renderer e manda o `Init`.
     pub fn spawn(iso: Isolation, loader: Arc<AppLoader>, sink: Sink, js: bool) -> io::Result<Host> {
@@ -421,7 +428,9 @@ impl Host {
                     sandbox,
                     ..Default::default()
                 };
-                let (child, io) = rush_sys::Child::spawn(&exe, &["--renderer".to_string()], &opts)?;
+                let mut args = vec!["--renderer".to_string()];
+                args.extend(zone_arg());
+                let (child, io) = rush_sys::Child::spawn(&exe, &args, &opts)?;
                 let desc = format!("processo {} ({})", child.pid(), child.sandbox().describe());
                 (Some(child), io.to_child, io.from_child, desc)
             }
