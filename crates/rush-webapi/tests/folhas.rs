@@ -64,10 +64,13 @@ fn check(html: &str, setup: &str, cases: &[(&str, &str)]) {
     for src in [cs, setup] {
         w.eval(&mut p, src).unwrap();
     }
-    // As respostas chegam de outra thread.
-    for _ in 0..10 {
+    // As respostas chegam de outra thread, que numa máquina cheia demora.
+    for i in 0..400 {
         std::thread::sleep(Duration::from_millis(15));
         w.run_tasks(&mut p, Duration::from_millis(100));
+        if i >= 9 && w.pending_urls().is_empty() {
+            break;
+        }
     }
     for (src, want) in cases {
         let got = w.eval(&mut p, src).unwrap_or_else(|e| panic!("{src}: {e}"));
