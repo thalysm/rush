@@ -1516,9 +1516,7 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             true
         }
         n if n.starts_with("scroll-margin") || n.starts_with("scroll-padding") => {
-            let Some((margin, sides)) = scroll_sides(n) else {
-                return None;
-            };
+            let (margin, sides) = scroll_sides(n)?;
             let read = |v: &Value| {
                 if v.is_ident("auto") {
                     Some(0.0)

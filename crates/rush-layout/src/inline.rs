@@ -351,14 +351,13 @@ impl<'a> Run<'a> {
         &mut self,
         m: &dyn TextMeasurer,
         words: &WordWidths,
-        node: NodeId,
-        from: Option<(NodeId, u32)>,
+        // Nó de origem e onde o texto começa nele (`::first-letter` corta o
+        // nó em pedaços).
+        (node, base): (NodeId, u32),
         raw: &'a str,
         s: &'a ComputedStyle,
         ib: u32,
     ) {
-        // Pedaço de outro nó (`::first-letter`): a origem é o nó inteiro.
-        let (node, base) = from.unwrap_or((node, 0));
         let key = (raw.as_ptr(), s as *const ComputedStyle);
         self.known = words.borrow().get(&key).map(|v| (v.clone(), 0));
         self.fresh.clear();
@@ -1103,7 +1102,14 @@ impl<'a> Lay<'a> {
                 if let Some(s) = doc.parent(node).and_then(|p| self.style(p)) {
                     if s.display != Display::None {
                         let from = self.st.excerpts.get(&node).copied();
-                        run.text(self.m, &self.word_widths, node, from, t, s, ib);
+                        run.text(
+                            self.m,
+                            &self.word_widths,
+                            from.unwrap_or((node, 0)),
+                            t,
+                            s,
+                            ib,
+                        );
                     }
                 }
                 return;
@@ -1154,7 +1160,7 @@ impl<'a> Lay<'a> {
         let outer = run.boxes[ib as usize].s;
         if self.is_replaced(node) && &*e.tag == "img" {
             if let Some(alt) = self.alt_text(node, e, s, avail) {
-                run.text(self.m, &self.word_widths, node, None, alt, s, ib);
+                run.text(self.m, &self.word_widths, (node, 0), alt, s, ib);
                 return;
             }
         }
@@ -2033,7 +2039,14 @@ impl<'a> Lay<'a> {
                 if let Some(s) = doc.parent(node).and_then(|p| self.style(p)) {
                     if s.display != Display::None {
                         let from = self.st.excerpts.get(&node).copied();
-                        run.text(self.m, &self.word_widths, node, from, t, s, ib);
+                        run.text(
+                            self.m,
+                            &self.word_widths,
+                            from.unwrap_or((node, 0)),
+                            t,
+                            s,
+                            ib,
+                        );
                     }
                 }
                 return;
@@ -2091,7 +2104,7 @@ impl<'a> Lay<'a> {
         let replaced = self.is_replaced(node);
         if replaced && &*e.tag == "img" {
             if let Some(alt) = self.alt_text(node, e, s, f32::INFINITY) {
-                run.text(self.m, &self.word_widths, node, None, alt, s, ib);
+                run.text(self.m, &self.word_widths, (node, 0), alt, s, ib);
                 return;
             }
         }
