@@ -135,6 +135,20 @@ impl App {
             self.open_picker(id, hid, ask);
             return;
         }
+        let m = match m {
+            ToBrowser::Dialog(a) => return self.on_dialog(id, hid, a),
+            ToBrowser::Open { url, .. } => {
+                self.on_outside(id, hid, &url);
+                return;
+            }
+            ToBrowser::Menu(a) => return self.on_menu_ask(id, hid, &a),
+            ToBrowser::MenuFile(f) => return self.on_menu_file(hid, f),
+            ToBrowser::KeyFree(seq) => return self.on_key_free(id, seq),
+            ToBrowser::BeforeUnloadDone { id: ask, block } => {
+                return self.on_unload_done(id, hid, ask, block)
+            }
+            m => m,
+        };
         let hwnd = self.win.as_ref().and_then(|w| window_hwnd(&w.window));
         let visible = active && !self.hidden;
         let Some(h) = self

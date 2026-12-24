@@ -207,7 +207,7 @@ pub fn problems(doc: &Document, id: NodeId) -> u16 {
         }
         _ => {}
     }
-    let raw = match e.attr("value") {
+    let raw = match e.value() {
         Some(v) => v.to_string(),
         None if ty == "textarea" => doc.text_content(id),
         None => String::new(),
@@ -267,10 +267,8 @@ pub fn problems(doc: &Document, id: NodeId) -> u16 {
     if let Some(k) = date {
         let mut l = fields::limits(e, k);
         if l.min.is_none() {
-            l.base = doc
-                .default_value(id)
-                .and_then(|v| k.parse(v))
-                .unwrap_or(l.base);
+            let factory = e.attr("value").and_then(|v| k.parse(v));
+            l.base = factory.unwrap_or(l.base);
         }
         if let Some(v) = k.parse(value) {
             flag(RANGE_UNDERFLOW, l.underflow(k, v));
@@ -291,7 +289,7 @@ pub fn problems(doc: &Document, id: NodeId) -> u16 {
             ),
         };
         if let Some(step) = step {
-            let base = num("min").or_else(|| doc.default_value(id).and_then(number::parse));
+            let base = num("min").or_else(|| num("value"));
             let q = (v - base.unwrap_or(0.0)) / step;
             let slack = q.abs().max(1.0) * 1e-10;
             flag(STEP_MISMATCH, (q - q.round()).abs() > slack);

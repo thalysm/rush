@@ -44,6 +44,8 @@ struct Session {
     captured: Option<(u64, u32, u32, Vec<u32>, String)>,
     /// Navegações da aba pedidas por um quadro (ou por formulário).
     top: Vec<String>,
+    /// O que a página e os quadros deixaram para a janela.
+    left: Vec<rush_ipc::Unhandled>,
 }
 
 impl Session {
@@ -71,6 +73,7 @@ impl Session {
             js,
             captured: None,
             top: Vec::new(),
+            left: Vec::new(),
         })
     }
 
@@ -87,7 +90,10 @@ impl Session {
         };
         for e in f(&mut self.tree, &env, &self.host) {
             match e {
+                Effect::Tab(ToBrowser::Unhandled(u)) => self.left.push(u),
+                Effect::Tab(m) => note_ask(&m),
                 Effect::Ask(hid, m) => {
+                    note_ask(&m);
                     if let Some(h) = self.tree.host(hid) {
                         answer(h, &m);
                     }
@@ -156,14 +162,20 @@ impl Session {
     }
 
     /// Busca o documento no navegador e entrega ao renderer.
-    fn navigate(&mut self, loader: &AppLoader, nav: u64, url: &str) {
+    /// `fresh`: sem usar o que está guardado, como no `Ctrl+F5`.
+    fn navigate(&mut self, loader: &AppLoader, nav: u64, url: &str, fresh: bool) {
         // O mesmo caminho da janela (inclui o Service Worker da navegação).
-        let (headers, res) = match host::fetch_document_or_download(loader, url) {
+        let (headers, res) = match host::fetch_document_or_download(loader, url, fresh, &mut |_| ())
+        {
             Ok(n) => (n.headers, Ok(n.resource)),
             Err(e) => (Vec::new(), Err(e)),
         };
         let at = res.as_ref().map_or(url, |r| r.url.as_str()).to_string();
         self.tree.reset(&at, &headers);
+        self.host.set_fresh(fresh);
+        if fresh {
+            self.tree.load_fresh();
+        }
         self.host.commit(nav, url, res);
     }
 
@@ -188,6 +200,8 @@ impl Session {
                 HostEvent::VideoFrame { .. }
                 | HostEvent::Audio
                 | HostEvent::Hung(_)
+                // Sem janela não há a quem perguntar: fica o 401.
+                | HostEvent::Login(_)
                 | HostEvent::Form { .. }
                 | HostEvent::Fill { .. } => continue,
                 HostEvent::Frame(hid, ev) => {
@@ -214,6 +228,8 @@ impl Session {
             answer(&self.host, &m);
             match &m {
                 ToBrowser::Committed { .. } => self.tree.root_committed(),
+                ToBrowser::Loaded { .. } => self.host.set_fresh(false),
+                ToBrowser::Unhandled(u) => self.left.push(*u),
                 ToBrowser::Url(u) | ToBrowser::HistoryPush(u) => {
                     self.tree.root_url(&self.host, u);
                 }
@@ -244,6 +260,69 @@ impl Session {
     }
 }
 
+thread_local! {
+    /// Diálogos num roteiro (`drive.rs`); fora dele, `None`.
+    static DIALOGS: std::cell::RefCell<Option<Dialogs>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Como responder aos diálogos da página, e o que já apareceu.
+#[derive(Default)]
+struct Dialogs {
+    /// Texto com que se aceita; `None`: cancelar.
+    accept: Option<String>,
+    seen: Vec<String>,
+}
+
+/// Num roteiro, o que a janela mostraria: o menu do botão direito, ou o cartão de
+/// um link de outro programa.
+fn note_ask(m: &ToBrowser) {
+    let line = match m {
+        ToBrowser::Menu(a) => format!(
+            "menu em {} {}: link {:?}, imagem {}, seleção {:?}, campo {}\n",
+            a.x,
+            a.y,
+            a.link,
+            a.image.is_some(),
+            a.selection,
+            a.edit.is_some_and(|e| e.write)
+        ),
+        ToBrowser::Open { url, .. } if crate::external::parse(url).is_some() => {
+            format!("link de fora: {url}\n")
+        }
+        ToBrowser::KeyFree(_) => "tecla livre\n".into(),
+        ToBrowser::Cursor(c) => format!("cursor {c}\n"),
+        ToBrowser::Hint(t) => format!("dica [{}]\n", t.as_deref().unwrap_or("")),
+        _ => return,
+    };
+    DIALOGS.with(|d| {
+        if let Some(d) = d.borrow_mut().as_mut() {
+            d.seen.push(line);
+        }
+    });
+}
+
+/// Sem ninguém para ler, um diálogo não segura a página: responde na hora.
+fn answer_dialog(h: &Host, a: &rush_ipc::DialogAsk) {
+    let line = format!("{:?} {:?}", a.kind, a.text);
+    let reply = DIALOGS.with(|d| match d.borrow_mut().as_mut() {
+        Some(d) => {
+            let reply = d.accept.clone();
+            let how = if reply.is_some() {
+                "aceito"
+            } else {
+                "cancelado"
+            };
+            d.seen.push(format!("diálogo: {line} {how}\n"));
+            reply
+        }
+        None => {
+            eprintln!("rush: diálogo sem janela: {line}");
+            None
+        }
+    });
+    h.answer_dialog(a.id, reply);
+}
+
 /// Serviços da janela, sem janela: erro honesto; as permissões seguem a
 /// política padrão.
 fn answer(h: &Host, m: &ToBrowser) {
@@ -254,6 +333,7 @@ fn answer(h: &Host, m: &ToBrowser) {
                 result: Err("NotSupportedError: indisponível sem janela".into()),
             });
         }
+        ToBrowser::Dialog(a) => answer_dialog(h, a),
         ToBrowser::RequestPermission {
             id,
             kind,
@@ -350,7 +430,7 @@ pub fn shot(args: &[String]) -> Result<String, String> {
     s.resize(w, vh, 1.0);
     // A busca do documento (no navegador) corre em paralelo com a
     // inicialização do processo.
-    s.navigate(&loader, 1, &url);
+    s.navigate(&loader, 1, &url, false);
     let doc_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut first_frame = None;
     let mut committed = None;
@@ -478,7 +558,7 @@ pub fn bench_scroll(args: &[String]) -> Result<String, String> {
     let mut s = Session::open(iso, loader.clone(), js)?;
     let (pw, ph) = ((w * scale).round() as u32, (vh * scale).round() as u32);
     s.resize(pw, ph, scale);
-    s.navigate(&loader, 1, &url);
+    s.navigate(&loader, 1, &url, false);
     s.wait(Duration::from_secs(60), |_, m| {
         matches!(m, ToBrowser::Loaded { .. }).then_some(())
     })?;
@@ -494,7 +574,7 @@ pub fn bench_scroll(args: &[String]) -> Result<String, String> {
         let t = Instant::now();
         s.host.send(&ToRenderer::Input {
             seq,
-            event: InputEvent::Wheel { dy, smooth: false },
+            event: InputEvent::Wheel(rush_ipc::Wheel::silent(dy)),
         });
         let r = s.wait(Duration::from_secs(5), |_, m| match m {
             ToBrowser::Frame(f) if f.input >= seq => Some(()),
@@ -519,10 +599,11 @@ pub fn bench_scroll(args: &[String]) -> Result<String, String> {
             seq += 1;
             s.host.send(&ToRenderer::Input {
                 seq,
-                event: InputEvent::Wheel {
+                event: InputEvent::Wheel(rush_ipc::Wheel {
                     dy: 100.0,
                     smooth: true,
-                },
+                    ..Default::default()
+                }),
             });
             next_wheel += Duration::from_millis(50);
         }
@@ -586,7 +667,7 @@ pub fn selftest_crash(args: &[String]) -> Result<String, String> {
     let mut s = Session::open(iso, loader.clone(), false)?;
     s.resize(640, 480, 1.0);
     let t = Instant::now();
-    s.navigate(&loader, 1, "about:crash");
+    s.navigate(&loader, 1, "about:crash", false);
     let reason = match s.wait(Duration::from_secs(10), |_, _| None::<()>) {
         Err(e) if e != "tempo esgotado" => e,
         _ => return Err("o renderer não caiu com about:crash".into()),
@@ -601,7 +682,7 @@ pub fn selftest_crash(args: &[String]) -> Result<String, String> {
     let mut s = Session::open(iso, loader.clone(), false)?;
     s.resize(640, 480, 1.0);
     let t = Instant::now();
-    s.navigate(&loader, 2, "about:hang");
+    s.navigate(&loader, 2, "about:hang", false);
     let limit = std::env::var("RUSH_HANG_MS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -618,7 +699,7 @@ pub fn selftest_crash(args: &[String]) -> Result<String, String> {
 
     let mut s = Session::open(iso, loader.clone(), false)?;
     s.resize(640, 480, 1.0);
-    s.navigate(&loader, 3, &url);
+    s.navigate(&loader, 3, &url, false);
     let title = s.wait(Duration::from_secs(60), |_, m| match m {
         ToBrowser::Committed { title, .. } => Some(title.clone()),
         _ => None,

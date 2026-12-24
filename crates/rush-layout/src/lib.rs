@@ -21,6 +21,7 @@
 //! próprios.
 
 mod control;
+pub mod find;
 mod flex;
 mod grid;
 mod inline;
@@ -215,6 +216,8 @@ pub struct LayoutTree {
     pub links: Vec<LinkArea>,
     pub width: f32,
     pub height: f32,
+    /// Até onde a página rola para a direita (pelo menos `width`).
+    pub scroll_width: f32,
     pub background: Color,
     /// O fundo que o documento pediu, antes de cair no branco: translúcido
     /// (ou transparente) num `<iframe>`, deixa ver a página de fora.
@@ -560,6 +563,7 @@ pub fn layout_with_cache(
         orig_nodes,
         last_text: 0,
         line_of: (NodeId::ROOT, 0, false),
+        inside: None,
         stats: Stats::default(),
         floats: Vec::new(),
         asked: std::cell::Cell::new(f32::INFINITY),
@@ -575,7 +579,7 @@ pub fn layout_with_cache(
         out: BoxOut::default(),
         volatile: 0,
         kept: 0,
-        root_content: 0.0,
+        root_content: (0.0, 0.0),
         subgrids: Default::default(),
         break_log: None,
     };
@@ -606,7 +610,7 @@ pub fn layout_with_cache(
             }
             if s.display != Display::None {
                 height = l.block(html, 0.0, 0.0, viewport_w);
-                l.root_content = l.root_content.max(l.out.content_h);
+                l.root_content.1 = l.root_content.1.max(l.out.content_h);
                 // Absolutos sem ancestral posicionado e fixos: bloco contêiner inicial.
                 for _ in 0..8 {
                     if l.pend.is_empty() {
@@ -620,21 +624,32 @@ pub fn layout_with_cache(
     }
     // Rola tudo o que passa da raiz (`html { height: 100% }` com conteúdo
     // maior), a não ser que a página tranque a rolagem (`overflow: hidden`).
-    let locked = doc
+    let hides = |s: &ComputedStyle, i: usize| s.overflow[i] && !s.overflow_scroll[i];
+    let mut roots = doc
         .document_element()
         .into_iter()
         .chain(doc.body())
-        .filter_map(|n| l.style(n))
+        .filter_map(|n| l.style(n));
+    let locked = roots
+        .clone()
         .find(|s| s.overflow[0] || s.overflow[1])
-        .is_some_and(|s| s.overflow[1] && !s.overflow_scroll[1]);
-    if !locked {
-        let extent = l.items_bottom().max(l.root_content);
-        if extent > height.max(viewport_h) + 1.0 {
-            height = extent.ceil();
+        .is_some_and(|s| hides(s, 1));
+    // O `<body>` não recorta aqui: `overflow-x: hidden` nele basta para nada
+    // passar da largura, mesmo quando a janela segue o `<html>`.
+    let locked_x = roots.any(|s| hides(s, 0));
+    let mut scroll_width = viewport_w;
+    if !locked || !locked_x {
+        let (right, bottom) = l.items_extent();
+        let (right, bottom) = (right.max(l.root_content.0), bottom.max(l.root_content.1));
+        if !locked && bottom > height.max(viewport_h) + 1.0 {
+            height = bottom.ceil();
+        }
+        if !locked_x && right > viewport_w + 1.0 {
+            scroll_width = right.ceil();
         }
     }
     let page_h = height.max(viewport_h);
-    let page_bounds = Rect::new(0.0, 0.0, viewport_w, page_h);
+    let page_bounds = Rect::new(0.0, 0.0, scroll_width, page_h);
     for p in l.sticky_pend.drain(..) {
         l.sticky_out.push(StickyBox {
             node: p.node,
@@ -679,6 +694,7 @@ pub fn layout_with_cache(
         links,
         width: viewport_w,
         height: page_h,
+        scroll_width,
         background,
         canvas,
         tags,
@@ -1167,6 +1183,20 @@ struct Force {
     rtl: bool,
 }
 
+/// Marcador de um item de lista.
+struct Marker {
+    art: MarkerArt,
+    w: f32,
+    /// Distância até o texto.
+    gap: f32,
+}
+
+enum MarkerArt {
+    Text(String),
+    /// Com a altura.
+    Image(Arc<Image>, f32),
+}
+
 /// Altura do conteúdo: definida, mínima e máxima.
 #[derive(Clone, Copy, Debug)]
 struct HDef {
@@ -1258,6 +1288,8 @@ struct Lay<'a> {
     /// Bloco do trecho inline em construção e quebras (`<br>`, `\n`) desde
     /// o último texto dele, e se é um parágrafo com margem embaixo.
     line_of: (NodeId, u8, bool),
+    /// Item de lista cujo marcador vai na primeira linha que ele tiver.
+    inside: Option<NodeId>,
     stats: Stats,
     /// Flutuantes do contexto de formatação de bloco atual (coordenadas da
     /// página); cada raiz de BFC começa uma lista nova.
@@ -1286,8 +1318,9 @@ struct Lay<'a> {
     volatile: u32,
     /// Itens que os blocos guardados no cache já repetem.
     kept: usize,
-    /// Fundo do conteúdo do `<body>`, mesmo com altura fixa menor.
-    root_content: f32,
+    /// Borda direita do `<body>` e fundo do conteúdo dele, mesmo com altura
+    /// fixa menor.
+    root_content: (f32, f32),
     /// Trilhas do grid pai para os itens com `subgrid`: (larguras, espaço).
     subgrids: rush_dom::NodeMap<(Vec<f32>, f32)>,
     /// Trechos indivisíveis do fluxo em colunas em construção.
@@ -2137,21 +2170,35 @@ impl<'a> Lay<'a> {
         }
     }
 
-    /// Ordena por camada de empilhamento, agrupa os itens de cada camada de
-    /// efeitos entre `PushLayer`/`PopLayer` e insere as trocas de recorte.
-    /// Fundo do que foi pintado no fluxo da página (sombras, filtros e o que
-    /// os recortes escondem não contam).
-    fn items_bottom(&self) -> f32 {
-        let mut max = 0.0f32;
+    /// Borda direita (pelo menos a da janela) e fundo do que foi pintado no
+    /// fluxo da página (sombras, filtros e o que os recortes escondem não
+    /// contam).
+    fn items_extent(&self) -> (f32, f32) {
+        let (mut right, mut max) = (self.viewport.w, 0.0f32);
         for it in self.items.iter().filter(|it| !it.fixed) {
             let mut b = match &it.d {
-                DisplayItem::Text { x, baseline, .. } => Rect::new(*x, *baseline - 1.0, 1.0, 1.0),
+                DisplayItem::Text {
+                    x,
+                    baseline,
+                    text,
+                    font,
+                    ..
+                } => {
+                    // A caixa do item é folgada; a largura de verdade só
+                    // interessa se ele puder passar da borda.
+                    let w = if it.d.bounds().right() > right {
+                        self.m.advance(text, font)
+                    } else {
+                        1.0
+                    };
+                    Rect::new(*x, *baseline - 1.0, w, 1.0)
+                }
                 DisplayItem::BoxShadow { .. } => continue,
                 // Fundo de reserva de quem anima a cor: não é pintura.
                 DisplayItem::Rect { color, .. } if color.a == 0 => continue,
                 d => d.bounds(),
             };
-            if b.bottom() <= max && it.layer == 0 {
+            if b.bottom() <= max && b.right() <= right && it.layer == 0 {
                 continue;
             }
             if let Some(c) = it.clip {
@@ -2171,13 +2218,16 @@ impl<'a> Lay<'a> {
                 }
                 l = n.parent;
             }
-            if b.h > 0.0 && b.w > 0.0 && b.bottom().is_finite() {
+            if b.h > 0.0 && b.w > 0.0 && b.bottom().is_finite() && b.right().is_finite() {
                 max = max.max(b.bottom());
+                right = right.max(b.right());
             }
         }
-        max
+        (right, max)
     }
 
+    /// Ordena por camada de empilhamento, agrupa os itens de cada camada de
+    /// efeitos entre `PushLayer`/`PopLayer` e insere as trocas de recorte.
     #[allow(clippy::type_complexity)]
     fn finish(
         self,
@@ -2424,7 +2474,16 @@ impl<'a> Lay<'a> {
     }
 
     fn push_kids(&self, node: NodeId, out: &mut Vec<NodeId>) {
+        // `<details>` fechado: só o resumo, nem o texto solto aparece.
+        let closed = self.doc.is_tag(node, "details")
+            && self
+                .doc
+                .element(node)
+                .is_some_and(|e| e.attr("open").is_none());
         for c in self.doc.children(node) {
+            if closed && !self.doc.is_tag(c, "summary") {
+                continue;
+            }
             if self.doc.element(c).is_some()
                 && self
                     .style(c)
@@ -2737,7 +2796,11 @@ impl<'a> Lay<'a> {
 
         let cy = y + bt + pt;
         if s.display == Display::ListItem {
-            self.marker(node, s, cx, cy, hz.w);
+            if self.marks_inside(s) {
+                self.inside = Some(node);
+            } else {
+                self.outside_marker(node, s, cx, cy, hz.w);
+            }
         }
         let content_mark = self.mark();
         let sticky_pend_mark = self.sticky_pend.len();
@@ -2820,6 +2883,15 @@ impl<'a> Lay<'a> {
             }
             h
         };
+        // Item vazio: não houve linha para levar o marcador.
+        if self.inside == Some(node) {
+            self.inside = None;
+            if let Some(m) = self.marker_of(node, s) {
+                let base = self.line_box(s).0;
+                let x = if s.inh().rtl { cx + hz.w - m.w } else { cx };
+                self.paint_marker(s, m, x, cy + base);
+            }
+        }
         if is_scroller {
             self.scroll_stack.pop();
         }
@@ -3126,7 +3198,8 @@ impl<'a> Lay<'a> {
             rect: rect.translate(dx, dy),
         };
         if is_canvas && self.doc.is_tag(node, "body") {
-            self.root_content = y + self.out.content_h + s.margin[BOTTOM].or_zero(cb_w);
+            let bottom = y + self.out.content_h + s.margin[BOTTOM].or_zero(cb_w);
+            self.root_content = (self.out.rect.right(), bottom);
         }
         if self.break_log.is_some() {
             let whole = s.ext().break_inside_avoid
@@ -3876,13 +3949,41 @@ impl<'a> Lay<'a> {
         numbers.get(&node).copied().unwrap_or(1)
     }
 
-    fn marker(&mut self, node: NodeId, s: &ComputedStyle, cx: f32, cy: f32, cw: f32) {
+    /// O marcador do item (`::marker` muda a cor e a fonte dele).
+    fn marker_of(&self, node: NodeId, s: &ComputedStyle) -> Option<Marker> {
         let rtl = s.inh().rtl;
+        let em = s.font_size;
+        // `list-style-image`: a imagem no lugar do marcador.
+        let pic = s.inh().list_style_image.as_deref();
+        if let Some(pic) = pic.and_then(|u| self.images.get(u)) {
+            let (w, h) = if pic.ratio_only {
+                let h = (self.line_box(s).0 * 0.5).max(1.0);
+                (h * pic.width / pic.height.max(1e-3), h)
+            } else {
+                (pic.width * s.zoom(), pic.height * s.zoom())
+            };
+            return Some(Marker {
+                art: MarkerArt::Image(pic.image.clone(), h),
+                w,
+                gap: em * 0.5,
+            });
+        }
+        let mut gap = 0.5;
         let mut text = match s.list_style {
-            ListStyle::None => return,
+            ListStyle::None => return None,
             ListStyle::Disc => "•".to_string(),
             ListStyle::Circle => "◦".to_string(),
             ListStyle::Square => "▪".to_string(),
+            ListStyle::DisclosureOpen | ListStyle::DisclosureClosed => {
+                gap = 0.4;
+                let open = s.list_style == ListStyle::DisclosureOpen;
+                let c = match (open, rtl) {
+                    (true, _) => "▾",
+                    (_, true) => "◂",
+                    _ => "▸",
+                };
+                c.to_string()
+            }
             style => {
                 let n = self.item_number(node);
                 let pos = u32::try_from(n).ok().filter(|n| *n > 0);
@@ -3895,69 +3996,75 @@ impl<'a> Lay<'a> {
                 }
             }
         };
-        if !s.visible {
-            return;
-        }
         // O ponto vem depois do número: à esquerda dele.
         if rtl && text.ends_with('.') {
             text.pop();
             text.insert(0, '.');
         }
-        let (base, _) = self.line_box(s);
-        // `list-style-image`: a imagem no lugar do marcador.
-        if let Some(pic) = s
-            .inh()
-            .list_style_image
-            .as_deref()
-            .and_then(|u| self.images.get(u))
-        {
-            let (w, h) = if pic.ratio_only {
-                let h = (base * 0.5).max(1.0);
-                (h * pic.width / pic.height.max(1e-3), h)
-            } else {
-                (pic.width, pic.height)
-            };
-            let x = if rtl {
-                cx + cw + s.font_size * 0.5
-            } else {
-                cx - w - s.font_size * 0.5
-            };
-            let r = Rect::new(x, cy + base - h, w, h);
-            self.push(DisplayItem::Image {
-                rect: r,
-                clip: r,
-                radii: Radii::default(),
-                image: pic.image.clone(),
-                alpha: 1.0,
-            });
-            return;
-        }
-        // `::marker` muda cor e fonte do marcador.
         let ms = s.pseudo(rush_style::PseudoElement::Marker).unwrap_or(s);
         let font = ms.font();
-        let w = self.m.advance(&text, &font);
         // Números levam um espaço depois; os outros marcadores ficam mais longe.
         let gap = if text.contains('.') {
             self.m.advance(" ", &font)
         } else {
-            font.size * 0.5
+            font.size * gap
         };
-        let x = match (s.inh().list_inside, rtl) {
-            (true, false) => cx,
-            (true, true) => cx + cw - w,
-            (false, false) => cx - w - gap,
-            (false, true) => cx + cw + gap,
-        };
-        self.push_tagged(
-            DisplayItem::Text {
-                x,
-                baseline: cy + base,
-                text: text.into(),
-                font,
-                color: ms.color,
-            },
-            tag_of(s, TagProp::Color).filter(|_| ms.color == s.color),
-        );
+        Some(Marker {
+            w: self.m.advance(&text, &font),
+            gap,
+            art: MarkerArt::Text(text),
+        })
+    }
+
+    fn paint_marker(&mut self, s: &ComputedStyle, m: Marker, x: f32, baseline: f32) {
+        if !s.visible {
+            return;
+        }
+        match m.art {
+            MarkerArt::Image(image, h) => {
+                let r = Rect::new(x, baseline - h, m.w, h);
+                self.push(DisplayItem::Image {
+                    rect: r,
+                    clip: r,
+                    radii: Radii::default(),
+                    image,
+                    alpha: 1.0,
+                });
+            }
+            MarkerArt::Text(text) => {
+                let ms = s.pseudo(rush_style::PseudoElement::Marker).unwrap_or(s);
+                self.push_tagged(
+                    DisplayItem::Text {
+                        x,
+                        baseline,
+                        text: text.into(),
+                        font: ms.font(),
+                        color: ms.color,
+                    },
+                    tag_of(s, TagProp::Color).filter(|_| ms.color == s.color),
+                );
+            }
+        }
+    }
+
+    /// Marcador fora da caixa, ao lado da primeira linha.
+    fn outside_marker(&mut self, node: NodeId, s: &ComputedStyle, cx: f32, cy: f32, cw: f32) {
+        if let Some(m) = self.marker_of(node, s) {
+            let x = if s.inh().rtl {
+                cx + cw + m.gap
+            } else {
+                cx - m.w - m.gap
+            };
+            let base = self.line_box(s).0;
+            self.paint_marker(s, m, x, cy + base);
+        }
+    }
+
+    /// O item tem o marcador dentro da caixa, no começo do texto.
+    fn marks_inside(&self, s: &ComputedStyle) -> bool {
+        s.display == Display::ListItem
+            && s.inh().list_inside
+            && (s.list_style != ListStyle::None || s.inh().list_style_image.is_some())
     }
 
     fn classify(&self, child: NodeId) -> Kind<'a> {
@@ -3987,6 +4094,7 @@ impl<'a> Lay<'a> {
             && s.padding[TOP].or_zero(1.0) == 0.0
             && !self.is_bfc(node, s)
             && columns_of(s).is_none()
+            && !self.marks_inside(s)
             && !self.is_replaced(node)
             && !matches!(
                 self.doc.tag(node),
@@ -4071,6 +4179,19 @@ impl<'a> Lay<'a> {
                         first &= end.y == cursor;
                         (cursor, pending) = (end.y, end.pending);
                         run.clear();
+                    }
+                    // Começa por um bloco: o marcador fica sozinho na linha
+                    // de cima.
+                    if self.inside == Some(node) {
+                        self.inside = None;
+                        if let Some(m) = self.marker_of(node, s) {
+                            let (base, h) = self.line_box(s);
+                            let x = if s.inh().rtl { x + w - m.w } else { x };
+                            self.note_base(cursor + pending + base);
+                            self.paint_marker(s, m, x, cursor + pending + base);
+                            cursor += pending + h;
+                            pending = 0.0;
+                        }
                     }
                     self.flow_block(child, cs, x, w, &mut cursor, &mut pending, first);
                     first = false;

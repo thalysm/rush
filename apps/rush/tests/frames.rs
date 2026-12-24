@@ -49,10 +49,16 @@ fn serve(pages: &'static [(&'static str, &'static str, &'static str)]) -> (Strin
                     s.replace("@A", &format!("http://127.0.0.1:{port}"))
                         .replace("@B", &format!("http://localhost:{port}"))
                 };
-                let (head, body) = (put(head), put(body));
+                let (mut head, body) = (put(head), put(body));
+                if !head.contains("Content-Type") {
+                    head.push_str("Content-Type: text/html; charset=utf-8\r\n");
+                }
+                if !head.contains("Cache-Control") {
+                    head.push_str("Cache-Control: no-store\r\n");
+                }
                 let _ = write!(
                     s,
-                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n{head}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\n{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -97,6 +103,83 @@ macro_rules! title_log {
         "<script>var l=[];function L(t){l.push(t);document.title=l.join(' ')}\
          onmessage=function(e){L('q:'+e.data)}</script>"
     };
+}
+
+#[test]
+fn wheel_and_side_buttons_ask_the_page_first() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            concat!(
+                "<!doctype html><body style='margin:0;width:1500px;height:3000px'>",
+                title_log!(),
+                "<div id=mapa style='width:200px;height:200px'></div>
+                <iframe src='@B/dentro' style='border:0;display:block;width:300px;height:100px'></iframe>
+                <script>
+                mapa.addEventListener('wheel',function(e){
+                  e.preventDefault();L('mapa:'+e.deltaX+','+e.deltaY+','+e.ctrlKey+','+e.defaultPrevented)});
+                addEventListener('wheel',function(e){if(e.target!==mapa)L('w:'+e.deltaX+','+e.deltaY+','+e.deltaMode)});
+                addEventListener('scroll',function(){L('em:'+scrollX+','+scrollY)});
+                addEventListener('auxclick',function(e){L('aux:'+e.button)});
+                mapa.onmouseup=function(e){L('solto:'+e.button);e.preventDefault()};
+                L('ok')
+                </script>"
+            ),
+        ),
+        ("/dentro", "", "<!doctype html><body style='margin:0'>oi"),
+    ]);
+    let out = drive(
+        "roda",
+        &format!("http://{host}/"),
+        "until ok
+wait 300
+move 100 100
+wheel 100
+until mapa:0,100,false,true
+wheel -100 0 ctrl
+until mapa:0,-100,true,true
+title
+move 400 400
+wheel 100
+until em:0,100
+until w:0,100,0
+wheel 0 50
+until em:50,100
+wait 600
+wheel -100 0 ctrl
+wait 300
+bclick 400 400
+until aux:3
+wait 200
+wheel -100 -50
+until em:0,0
+wait 600
+fclick 100 100
+until solto:4
+wait 200
+move 100 250
+wheel 100 0 ctrl
+wait 400
+title
+",
+    );
+    has(
+        &out,
+        &[
+            "janela: Zoom(-100.0)",
+            "janela: Side { canceled: false }",
+            "janela: Side { canceled: true }",
+            // Do quadro, que não tem ouvinte nenhum.
+            "janela: Zoom(100.0)",
+        ],
+    );
+    let first = out.lines().find(|l| l.contains("mapa:")).unwrap();
+    assert!(
+        !first.contains("em:"),
+        "rolou apesar do cancelamento: {out}"
+    );
+    assert_eq!(out.matches("Zoom(-100.0)").count(), 1, "{out}");
 }
 
 #[test]
@@ -413,6 +496,123 @@ wait 300
 }
 
 #[test]
+fn dialogs_answer_the_script_and_a_sandboxed_frame_has_none() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<body style='margin:0;height:100px' onclick=\"document.title=\
+             [alert('a'),confirm('c'),prompt('p','x')].map(String).join('|')\">\
+             <iframe src='/f' sandbox='allow-scripts' style='position:absolute;top:200px'></iframe>\
+             <script>addEventListener('beforeunload',function(e){alert('sai');e.preventDefault()});\
+             onmessage=function(e){document.title=e.data}</script>",
+        ),
+        (
+            "/f",
+            "",
+            "<body style='margin:0;height:100px' onclick=\"\
+             parent.postMessage('quadro '+confirm('f'),'*')\">\
+             <script>onload=function(){parent.postMessage('pronto','*')}</script>",
+        ),
+    ]);
+    let out = drive(
+        "dialogos",
+        &format!("http://{host}/"),
+        // O quadro avisa que chegou: um tempo fixo não basta em máquina cheia.
+        "until pronto\nleave\n\
+         click 50 50\nuntil undefined|false|null\n\
+         dialog accept Bia\n\
+         click 50 50\nuntil undefined|true|Bia\n\
+         click 50 250\nuntil quadro false\n\
+         leave\n",
+    );
+    has(
+        &out,
+        &[
+            "diálogo: Prompt \"p\" cancelado",
+            "diálogo: Prompt \"p\" aceito",
+        ],
+    );
+    let left: Vec<&str> = out.lines().filter(|l| l.starts_with("saída")).collect();
+    assert_eq!(left, ["saída: livre", "saída: avisa"], "{out}");
+    // O quadro preso e o `alert` de quem está saindo não perguntam.
+    assert!(!out.contains("\"f\"") && !out.contains("\"sai\""), "{out}");
+}
+
+#[test]
+fn the_menu_of_a_frame_comes_in_the_page_coordinates() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<body style='margin:0'><a href='/fora' style='display:block;height:100px'>x</a>\
+             <script>onmessage=function(e){document.title=e.data}</script>\
+             <iframe src='@B/f' style='position:absolute;top:200px;left:100px;border:0'></iframe>",
+        ),
+        (
+            "/f",
+            "",
+            "<body style='margin:0'><a href='/dentro' style='display:block;height:50px'>x</a>\
+             <input style='display:block;height:40px;width:100px'>\
+             <p id=p style='height:40px;margin:0'>meu</p><script>\
+             p.oncontextmenu=function(e){e.preventDefault();parent.postMessage('cancelou','*')};\
+             parent.postMessage('pronto','*')\
+             </script>",
+        ),
+    ]);
+    let out = drive(
+        "menu",
+        &format!("http://{host}/"),
+        "until pronto\nwait 800\nmenu 20 20\nwait 500\nmenu 120 220\nwait 500\nmenu 120 270\nwait 500\n\
+         menu 120 310\nuntil cancelou\n",
+    );
+    let menus: Vec<&str> = out.lines().filter(|l| l.starts_with("menu em")).collect();
+    assert_eq!(menus.len(), 3, "{out}");
+    assert!(menus[0].starts_with("menu em 20 20:") && menus[0].contains("/fora"));
+    assert!(menus[1].starts_with("menu em 120 220:") && menus[1].contains("/dentro"));
+    assert!(menus[2].starts_with("menu em 120 270:") && menus[2].ends_with("campo true"));
+}
+
+#[test]
+fn links_of_other_programs_ask_and_do_not_navigate() {
+    const PAGE: &str = "<body style='margin:0'>\
+        <a href='mailto:ana@x.test' style='display:block;height:50px'>x</a>\
+        <a href='search-ms:query=x' style='display:block;height:50px'>x</a>\
+        <script>parent.postMessage(1,'*')</script>";
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<body style='margin:0'>\
+             <script>var n=0;onmessage=function(){if(++n==2)document.title='fica'}</script>\
+             <a href='mailto:ana@x.test?subject=oi' style='display:block;height:50px'>x</a>\
+             <a href='ms-msdt:/id' style='display:block;height:50px'>x</a>\
+             <button onclick=\"open('zoommtg:1')\" style='display:block;height:50px;width:99px'>x</button>\
+             <iframe src='@B/f' style='position:absolute;top:200px;left:0;border:0'></iframe>\
+             <iframe src='@B/f' sandbox='allow-scripts' style='position:absolute;top:400px;left:0;border:0'></iframe>",
+        ),
+        ("/f", "", PAGE),
+    ]);
+    let out = drive(
+        "fora",
+        &format!("http://{host}/"),
+        "until fica\nwait 800\nclick 10 20\nwait 300\nclick 10 70\nwait 300\nclick 10 120\nwait 300\n\
+         click 10 220\nwait 500\nclick 10 270\nwait 300\nclick 10 420\nwait 500\ntitle\n",
+    );
+    let asked: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with("link de fora"))
+        .collect();
+    // Nem os recusados nem o quadro com `sandbox` chegam a perguntar.
+    let want = [
+        "link de fora: mailto:ana@x.test?subject=oi",
+        "link de fora: mailto:ana@x.test",
+    ];
+    assert_eq!(asked, want, "{out}");
+    assert!(out.contains("fica"), "a página continua: {out}");
+}
+
+#[test]
 fn cookies_and_storage_are_separate_by_origin_and_top_site() {
     let (host, log) = serve(&[
         (
@@ -476,4 +676,205 @@ title
     let log = log.lock().unwrap();
     assert!(log.iter().any(|l| l == "/dentro "), "{log:?}");
     assert!(log.iter().any(|l| l == "/mesma dea=1"), "{log:?}");
+}
+
+const KEEP: &str = "Content-Type: text/css\r\nCache-Control: max-age=600\r\n";
+
+#[test]
+fn a_fresh_reload_does_not_use_what_is_stored() {
+    let (host, log) = serve(&[
+        (
+            "/",
+            "",
+            "<link rel=stylesheet href='/a.css'><iframe src='/f'></iframe>\
+             <script>onmessage=function(){document.title='pronto'}</script>",
+        ),
+        (
+            "/f",
+            "Cache-Control: max-age=600\r\n",
+            "<link rel=stylesheet href='/b.css'><script>onload=function(){parent.postMessage(1,'*')}</script>",
+        ),
+        ("/a.css", KEEP, "p{color:red}"),
+        ("/b.css", KEEP, "p{color:blue}"),
+    ]);
+    let url = format!("http://{host}/");
+    let again = "until pronto\nwait 500\n";
+    drive(
+        "guardado",
+        &url,
+        &format!("{again}url {url}\n{again}fresh\n{again}url {url}\n{again}"),
+    );
+    let log = log.lock().unwrap();
+    let count = |p: &str| {
+        log.iter()
+            .filter(|l| l.split(' ').next() == Some(p))
+            .count()
+    };
+    // Quatro cargas; o que está guardado só é pedido na primeira e na nova.
+    assert_eq!(count("/"), 4, "{log:?}");
+    for p in ["/a.css", "/f", "/b.css"] {
+        assert_eq!(count(p), 2, "{p}: {log:?}");
+    }
+}
+
+#[test]
+fn a_saved_page_is_what_was_on_the_screen() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<title>x</title><link rel=stylesheet href='/a.css'><p id=p>antes</p><img src='/i.svg'>\
+             <div id=h></div><script>p.textContent='depois';\
+             h.attachShadow({mode:'open'}).innerHTML='<b>sombra</b>';\
+             var s=new CSSStyleSheet();s.replaceSync('i{color:green}');document.adoptedStyleSheets=[s];\
+             document.title='pronto'</script>",
+        ),
+        ("/a.css", KEEP, "p{background:url(i.svg)}"),
+        (
+            "/i.svg",
+            "Content-Type: image/svg+xml\r\n",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>",
+        ),
+    ]);
+    let dir = std::env::temp_dir().join(format!("rush-salva-pagina-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Minha página.html");
+    let url = format!("http://{host}/");
+    let script = format!("until pronto\nwait 500\nsave {}\n", file.display());
+    drive("salvar", &url, &script);
+    let html = std::fs::read_to_string(&file).unwrap();
+    has(
+        &html,
+        &[
+            "depois",
+            "<template shadowrootmode=\"open\"><b>sombra</b></template>",
+            "i{color:green}",
+            "src=\"Minha%20p%C3%A1gina_arquivos/",
+        ],
+    );
+    assert!(!html.contains("<script") && !html.contains(&host), "{html}");
+    let mut files: Vec<String> = std::fs::read_dir(dir.join("Minha página_arquivos"))
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    let ends: Vec<&str> = files.iter().filter_map(|f| f.split('-').nth(1)).collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(
+        ends.contains(&"a.css") && ends.contains(&"i.svg"),
+        "{files:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_page_can_keep_a_browser_shortcut() {
+    let (host, _) = serve(&[(
+        "/",
+        "",
+        "<script>onkeydown=function(e){if(e.key=='s')e.preventDefault();document.title=e.key}</script>",
+    )]);
+    let url = format!("http://{host}/");
+    let script =
+        "wait 800\nkey Ctrl+s\nuntil s\nwait 200\nkey Ctrl+o\nuntil o\nwait 200\nkey o\nwait 200\n";
+    let out = drive("atalhos", &url, script);
+    assert_eq!(out.matches("tecla livre").count(), 1, "{out}");
+}
+
+#[test]
+fn hints_come_from_what_is_under_the_pointer() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<body style='margin:0'><div title='da página' style='height:100px'><b>x</b></div>\
+             <div style='height:100px'></div>\
+             <iframe src='@B/f' title='quadro' style='border:0'></iframe>\
+             <script>onmessage=function(e){document.title=e.data}</script>",
+        ),
+        (
+            "/f",
+            "",
+            "<body style='margin:0'><p title='do quadro' style='margin:0;height:50px'>x</p>\
+             <script>parent.postMessage('pronto','*')</script>",
+        ),
+    ]);
+    let out = drive(
+        "dicas",
+        &format!("http://{host}/"),
+        "until pronto\nwait 300\nmove 50 50\nwait 300\nmove 50 150\nwait 300\n\
+         move 50 220\nwait 500\nmove 50 150\nwait 300\n",
+    );
+    let hints: Vec<&str> = out.lines().filter(|l| l.starts_with("dica")).collect();
+    let page = hints.iter().position(|h| *h == "dica [da página]");
+    let frame = hints.iter().position(|h| *h == "dica [do quadro]");
+    assert!(page.is_some() && page < frame, "{out}");
+    assert_eq!(hints.last(), Some(&"dica []"), "{out}");
+    assert!(!out.contains("[quadro]"), "{out}");
+}
+
+#[test]
+fn the_page_chooses_the_pointer() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<style>body{margin:0;font:20px/40px sans-serif}div{height:40px}.g{cursor:grab}\
+             .g:active{cursor:grabbing}</style><div>texto</div><div class=g><b>x</b></div>\
+             <div style='cursor:none'></div><div><a href='/x'>link</a></div>\
+             <div style='user-select:none'>texto</div>\
+             <div id=t style='cursor:url(x.cur) 2 2,zoom-in'></div><div contenteditable>e</div>\
+             <iframe src='@B/f' style='border:0'></iframe>\
+             <script>onmessage=function(e){document.title=e.data}</script>",
+        ),
+        (
+            "/f",
+            "",
+            "<body style='margin:0;height:100px;cursor:not-allowed'>\
+             <script>parent.postMessage('pronto','*')</script>",
+        ),
+    ]);
+    let mut script = String::from("until pronto\nwait 300\n");
+    for (x, y) in [
+        (10, 20),
+        (500, 20),
+        (10, 60),
+        (10, 100),
+        (10, 140),
+        (10, 180),
+        (10, 220),
+        (300, 260),
+        (10, 300),
+    ] {
+        script += &format!("js document.title='{x} {y}'\nmove {x} {y}\nwait 250\n");
+    }
+    // A página muda o ponteiro com ele parado.
+    script += "move 10 220\nwait 300\njs t.style.cursor='wait'\nwait 600\n";
+    // `:active`, do apertar ao soltar.
+    script += "drag 10 60 12 60\nwait 300\n";
+    let out = drive("ponteiros", &format!("http://{host}/"), &script);
+    let mut seen: Vec<&str> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("cursor "))
+        .collect();
+    seen.dedup();
+    let want = [
+        "text",
+        "default",
+        "grab",
+        "none",
+        "pointer",
+        "default",
+        "zoom-in",
+        "text",
+        "default",
+        "not-allowed",
+        "default",
+        "zoom-in",
+        "wait",
+        "grab",
+        "grabbing",
+        "grab",
+    ];
+    assert_eq!(seen, want, "{out}");
 }

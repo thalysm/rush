@@ -22,7 +22,8 @@ pub const WELCOME: &str = "about:welcome";
 pub const HTTPS_ONLY: &str = "about:https-only";
 
 /// Páginas com o canal (sem `?`/`#`). Histórico, favoritos e downloads usam
-/// o canal para as chamadas de dados (`call`, ver `internal_api.rs`).
+/// o canal para as chamadas de dados (`call`, ver `internal_api.rs`). A nova
+/// aba também tem o canal, mas só para o que é dela (`newtab::may_send`).
 const PAGES: &[&str] = &[
     SETTINGS,
     WELCOME,
@@ -37,7 +38,7 @@ const PAGES: &[&str] = &[
 ];
 
 const BRIDGE_JS: &str = include_str!("pages/bridge.js");
-const COMMON_CSS: &str = include_str!("pages/common.css");
+pub const COMMON_CSS: &str = include_str!("pages/common.css");
 const SETTINGS_HTML: &str = include_str!("pages/settings.html");
 const SETTINGS_JS: &str = include_str!("pages/settings.js");
 const WELCOME_HTML: &str = include_str!("pages/welcome.html");
@@ -62,7 +63,7 @@ pub const DEVTOOLS: &str = "about:devtools";
 /// A URL (do documento travado no processo) é de uma página privilegiada?
 pub fn is_privileged(url: &str) -> bool {
     let base = url.split(['?', '#']).next().unwrap_or("");
-    PAGES.contains(&base)
+    PAGES.contains(&base) || crate::newtab::is_home(url)
 }
 
 /// O navegador aceita mensagens do canal de um processo travado em `lock`?
@@ -410,7 +411,7 @@ pub fn handle_permissions_op(lock: Option<&str>, req: &Request) -> Option<String
     ) {
         return None;
     }
-    if !allowed(lock) {
+    if !allowed(lock) || lock.is_some_and(crate::newtab::is_home) {
         return Some(reply(req.id, Err("não permitido".into())));
     }
     let origin = req.str("origin").unwrap_or("");
@@ -451,6 +452,27 @@ pub fn handle_permissions_op(lock: Option<&str>, req: &Request) -> Option<String
         req.id,
         res.map(|()| permissions_json(&platform::decisions())),
     ))
+}
+
+/// Pedidos da lista "Zoom por site": `zooms` devolve `[{site, percent}]`;
+/// `forgetZoom {site}` volta o site ao padrão. Mesmas regras de
+/// [`handle_permissions_op`].
+pub fn handle_zoom_op(lock: Option<&str>, req: &Request) -> Option<String> {
+    use crate::site_zoom;
+    match req.op.as_str() {
+        _ if !matches!(req.op.as_str(), "zooms" | "forgetZoom") => return None,
+        _ if !allowed(lock) => return Some(reply(req.id, Err("não permitido".into()))),
+        "forgetZoom" => site_zoom::forget(req.str("site").unwrap_or("")),
+        _ => {}
+    }
+    let list = site_zoom::lock()
+        .sites()
+        .map(|(site, p)| {
+            let o = Json::obj().with("site", site.as_str());
+            o.with("percent", *p as f64)
+        })
+        .collect();
+    Some(reply(req.id, Ok(Json::Arr(list))))
 }
 
 // ------------------------------------------------------------- --shot
@@ -524,6 +546,10 @@ impl ShotBridge {
                 web.dispatch_embedder_message(page, &r);
                 continue;
             }
+            if let Some(r) = handle_zoom_op(Some(page.url.as_str()), &req) {
+                web.dispatch_embedder_message(page, &r);
+                continue;
+            }
             let out = handle_settings_op(&self.store, &req, state).unwrap_or_else(|| {
                 vec![reply(
                     req.id,
@@ -564,8 +590,10 @@ mod tests {
         assert!(is_privileged("about:settings#atalhos"));
         assert!(is_privileged("about:https-only?u=http%3A%2F%2Fa.b%2F"));
         assert!(is_privileged("about:welcome"));
+        assert!(is_privileged("about:home"));
         for url in [
-            "about:home",
+            "about:homes",
+            "https://about:home/",
             "about:blank",
             "about:settingsx",
             "https://about:settings@evil.test/",
@@ -724,6 +752,22 @@ mod tests {
             crate::platform::query_state(o, PermissionKind::Notifications, true),
             PermissionState::Prompt
         );
+    }
+
+    #[test]
+    fn zoom_list_is_only_for_our_pages() {
+        crate::site_zoom::remember("https://lista.test/x", 1.5, 1.0);
+        let run = |lock: &str, m: &str| {
+            let r = handle_zoom_op(Some(lock), &Request::parse(m).unwrap()).unwrap();
+            Json::parse(&r).unwrap()
+        };
+        let list = r#"{"op":"zooms","id":1}"#;
+        let has = |r: &Json| r.to_compact().contains("lista.test");
+        assert!(!has(&run("https://lista.test/", list)));
+        assert!(has(&run("about:settings", list)));
+        let gone = r#"{"op":"forgetZoom","id":2,"site":"lista.test"}"#;
+        assert!(!has(&run("about:settings", gone)));
+        assert_eq!(crate::site_zoom::lock().of("http://lista.test/", 1.0), 1.0);
     }
 
     #[test]

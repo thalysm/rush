@@ -16,9 +16,10 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use rush_gfx::{family, FontSpec, Image, TextMeasurer};
-use rush_ipc::{PrintJob, PrintOut, ToBrowser};
+use rush_ipc::{FindNote, PrintJob, PrintOut, ToBrowser};
 use rush_pdfview::{Crypto, Dest, Document, OpenError, Sep};
 use rush_text::Fonts;
+use rush_unicode::search::Options;
 
 use super::{Event, PageState, Renderer};
 use crate::json::Json;
@@ -65,7 +66,7 @@ struct State {
     current: Option<Want>,
     texts: VecDeque<(usize, i32)>,
     /// Número da busca, texto e rotação.
-    search: Option<(u64, String, i32)>,
+    search: Option<(u64, String, Options, i32)>,
     print: Option<(usize, f32, Sender<Option<Image>>)>,
     closed: bool,
 }
@@ -209,7 +210,7 @@ fn worker(data: Arc<Vec<u8>>, sh: &Shared, send: &dyn Fn(Out)) {
     };
     let sizes: Vec<(f32, f32)> = (0..doc.pages()).map(|i| doc.size(i, 0)).collect();
     send(Out::Opened(describe(&doc, &sizes), sizes));
-    let mut searching: Option<(u64, String, i32, usize)> = None;
+    let mut searching: Option<(u64, String, Options, i32, usize)> = None;
     loop {
         let mut st = sh.lock();
         // Impressão e texto na frente; depois as páginas; a busca, no que
@@ -218,8 +219,8 @@ fn worker(data: Arc<Vec<u8>>, sh: &Shared, send: &dyn Fn(Out)) {
             if st.closed {
                 return;
             }
-            if let Some((seq, q, r)) = st.search.take() {
-                searching = (!q.is_empty()).then_some((seq, q, r, 0));
+            if let Some((seq, q, o, r)) = st.search.take() {
+                searching = (!q.is_empty()).then_some((seq, q, o, r, 0));
             }
             if let Some((page, scale, tx)) = st.print.take() {
                 break Job::Print(page, scale, tx);
@@ -236,8 +237,8 @@ fn worker(data: Arc<Vec<u8>>, sh: &Shared, send: &dyn Fn(Out)) {
                 break Job::Render(w);
             }
             if let Some(s) = searching.as_mut() {
-                s.3 += 1;
-                break Job::Search(s.0, s.1.clone(), s.2, s.3 - 1);
+                s.4 += 1;
+                break Job::Search(s.0, s.1.clone(), s.2, s.3, s.4 - 1);
             }
             st = sh.wake.wait(st).unwrap_or_else(|e| e.into_inner());
         };
@@ -275,14 +276,14 @@ fn worker(data: Arc<Vec<u8>>, sh: &Shared, send: &dyn Fn(Out)) {
                     });
                 }
             }
-            Job::Search(seq, q, rotate, page) => {
+            Job::Search(seq, q, o, rotate, page) => {
                 if page >= doc.pages() {
                     searching = None;
                     send(Out::SearchDone { seq });
                     continue;
                 }
                 guard(&mut || {
-                    let hits = doc.search(page, &q, rotate);
+                    let hits = doc.search(page, &q, o, rotate);
                     if !hits.is_empty() {
                         send(Out::Found { seq, page, hits });
                     }
@@ -296,7 +297,7 @@ enum Job {
     Print(usize, f32, Sender<Option<Image>>),
     Text(usize, i32),
     Render(Want),
-    Search(u64, String, i32, usize),
+    Search(u64, String, Options, i32, usize),
 }
 
 fn dest_json(d: &Dest) -> Json {
@@ -346,6 +347,7 @@ fn describe(doc: &Document, sizes: &[(f32, f32)]) -> Json {
 struct Search {
     seq: u64,
     query: String,
+    options: Options,
     /// (página, posição na página), na ordem do documento.
     found: Vec<(usize, usize)>,
     current: Option<usize>,
@@ -661,17 +663,21 @@ impl Renderer {
         let s = &v.search;
         let (current, total) = (s.current.map_or(0, |i| i as u32 + 1), s.found.len() as u32);
         let to = s.current.and_then(|i| s.found.get(i)).copied();
-        self.out.send(&ToBrowser::FindResult { current, total });
+        self.out.send(&ToBrowser::Find(FindNote::Count {
+            current,
+            total,
+            marks: Vec::new(),
+        }));
         if let (true, Some((p, i))) = (go, to) {
             self.pdf_send(&Json::obj().with("type", "hit").with("p", p).with("i", i));
         }
     }
 
     /// Busca do navegador (Ctrl+F) no documento inteiro.
-    pub(super) fn pdf_find(&mut self, query: &str, forward: bool, step: bool) {
+    pub(super) fn pdf_find(&mut self, query: &str, options: Options, forward: bool, step: bool) {
         let Some(v) = self.pdf.as_mut() else { return };
         let s = &mut v.search;
-        if step && s.query == query && !query.is_empty() {
+        if step && s.query == query && s.options == options && !query.is_empty() {
             let n = s.found.len();
             if n > 0 {
                 let c = s.current.unwrap_or(0);
@@ -687,9 +693,10 @@ impl Renderer {
         *s = Search {
             seq: s.seq + 1,
             query: query.into(),
+            options,
             ..Search::default()
         };
-        let job = (s.seq, query.to_string(), v.rotate);
+        let job = (s.seq, query.to_string(), options, v.rotate);
         v.shared.change(|st| st.search = Some(job));
         self.pdf_send(&Json::obj().with("type", "clear"));
         self.pdf_found(false);
@@ -922,15 +929,15 @@ mod tests {
         assert_eq!(o.r.page.as_ref().unwrap().sel_text.trim(), "Folha numero 1");
 
         o.sent.lock().unwrap().clear();
-        o.r.pdf_find("numero", true, false);
+        o.r.pdf_find("numero", Options::default(), true, false);
         o.until("a busca", |r| {
             r.pdf.as_ref().unwrap().search.found.len() == 3
         });
-        o.r.pdf_find("numero", true, true);
+        o.r.pdf_find("numero", Options::default(), true, true);
         let count = decode_sent(&o.sent.lock().unwrap())
             .into_iter()
             .filter_map(|m| match m {
-                ToBrowser::FindResult { current, total } => Some((current, total)),
+                ToBrowser::Find(FindNote::Count { current, total, .. }) => Some((current, total)),
                 _ => None,
             })
             .next_back();

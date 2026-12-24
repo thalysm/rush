@@ -146,7 +146,7 @@ mod imp {
         if r > 32 {
             Ok(())
         } else {
-            Err(format!("o Windows não abriu a tela (código {r})"))
+            Err(format!("o Windows não abriu o endereço (código {r})"))
         }
     }
 
@@ -193,6 +193,41 @@ mod imp {
         flags_ex: u32,
     }
 
+    #[link(name = "shlwapi")]
+    extern "system" {
+        fn AssocQueryStringW(
+            flags: u32,
+            str: i32,
+            assoc: *const u16,
+            extra: *const u16,
+            out: *mut u16,
+            len: *mut u32,
+        ) -> i32;
+    }
+
+    const ASSOCF_IS_PROTOCOL: u32 = 0x1000;
+    const ASSOCSTR_FRIENDLYAPPNAME: i32 = 4;
+
+    pub fn link_program(scheme: &str) -> Option<String> {
+        let name = wide(std::ffi::OsStr::new(scheme));
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        // SAFETY: `name` termina em zero e `len` é o tamanho de `buf`, vivos
+        // durante a chamada.
+        let r = unsafe {
+            AssocQueryStringW(
+                ASSOCF_IS_PROTOCOL,
+                ASSOCSTR_FRIENDLYAPPNAME,
+                name.as_ptr(),
+                null(),
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        let end = buf.iter().position(|&c| c == 0)?;
+        (r == 0 && end > 0).then(|| String::from_utf16_lossy(&buf[..end]))
+    }
+
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
@@ -203,10 +238,11 @@ mod imp {
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_EXPLORER: u32 = 0x0008_0000;
 
-    pub fn save_file_dialog_filtered(
+    pub fn save_file_dialog_typed(
         default_name: &str,
+        dir: Option<&Path>,
         filter: &[(&str, &str)],
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, usize)> {
         let mut spec = String::new();
         for (label, pat) in filter {
             spec.push_str(&format!("{label}\0{pat}\0"));
@@ -223,6 +259,7 @@ mod imp {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+        let dir = dir.map(|d| wide(d.as_os_str()));
         let mut ofn = OpenFileNameW {
             l_struct_size: size_of::<OpenFileNameW>() as u32,
             hwnd_owner: null_mut(),
@@ -235,7 +272,7 @@ mod imp {
             n_max_file: buf.len() as u32,
             lpstr_file_title: null_mut(),
             n_max_file_title: 0,
-            lpstr_initial_dir: null(),
+            lpstr_initial_dir: dir.as_ref().map_or(null(), |d| d.as_ptr()),
             lpstr_title: null(),
             flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
             n_file_offset: 0,
@@ -248,13 +285,15 @@ mod imp {
             dw_reserved: 0,
             flags_ex: 0,
         };
-        // SAFETY: `ofn` aponta para `filter`, `buf` e `ext`, vivos durante a
+        // SAFETY: `ofn` aponta para `filter`, `buf`, `ext` e `dir`, vivos durante a
         // chamada síncrona.
         if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
             return None;
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        (end > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+        // O índice do Windows começa em 1.
+        let kind = (ofn.n_filter_index as usize).saturating_sub(1);
+        (end > 0).then(|| (PathBuf::from(String::from_utf16_lossy(&buf[..end])), kind))
     }
 }
 
@@ -282,6 +321,14 @@ mod imp {
             .map(|_| ())
     }
 
+    pub fn link_program(_scheme: &str) -> Option<String> {
+        Some("o programa padrão".into())
+    }
+
+    pub fn open_system_uri(uri: &str) -> Result<(), String> {
+        open_path(Path::new(uri)).map_err(|e| e.to_string())
+    }
+
     pub fn reveal_path(path: &Path) -> io::Result<()> {
         let dir = if path.is_dir() {
             path
@@ -291,10 +338,11 @@ mod imp {
         open_path(dir)
     }
 
-    pub fn save_file_dialog_filtered(
+    pub fn save_file_dialog_typed(
         _default_name: &str,
+        _dir: Option<&Path>,
         _filter: &[(&str, &str)],
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, usize)> {
         None
     }
 }
@@ -318,6 +366,23 @@ pub(crate) fn open_system_uri(uri: &str) -> Result<(), String> {
     imp::open_system_uri(uri)
 }
 
+/// Nome do programa que abre links `scheme:` neste computador.
+pub fn link_program(scheme: &str) -> Option<String> {
+    imp::link_program(scheme)
+}
+
+/// Entrega um link ao programa registrado para o esquema dele. Quem chama já
+/// conferiu o endereço e perguntou à pessoa; aqui só passa o que não pode
+/// virar um caminho nem outro argumento.
+pub fn open_link(url: &str) -> Result<(), String> {
+    let ok = url.split_once(':').is_some_and(|(s, _)| s.len() > 1)
+        && url.bytes().all(|b| b.is_ascii_graphic() && b != b'"');
+    if !ok {
+        return Err("endereço recusado".into());
+    }
+    imp::open_system_uri(url)
+}
+
 /// Abre a pasta do arquivo com ele selecionado.
 pub fn reveal_path(path: &Path) -> io::Result<()> {
     imp::reveal_path(path)
@@ -325,7 +390,17 @@ pub fn reveal_path(path: &Path) -> io::Result<()> {
 
 /// Diálogo "Salvar como". `filter`: pares (descrição, padrão `*.ext`).
 pub fn save_file_dialog_filtered(default_name: &str, filter: &[(&str, &str)]) -> Option<PathBuf> {
-    imp::save_file_dialog_filtered(default_name, filter)
+    save_file_dialog_typed(default_name, None, filter).map(|(p, _)| p)
+}
+
+/// O mesmo, começando em `dir` e com o tipo escolhido: a posição em `filter`
+/// (o tamanho dela: "Todos os arquivos").
+pub fn save_file_dialog_typed(
+    default_name: &str,
+    dir: Option<&Path>,
+    filter: &[(&str, &str)],
+) -> Option<(PathBuf, usize)> {
+    imp::save_file_dialog_typed(default_name, dir, filter)
 }
 
 #[cfg(test)]
@@ -346,6 +421,14 @@ mod tests {
             zone_identifier("blob:x", None),
             "[ZoneTransfer]\r\nZoneId=3\r\n"
         );
+    }
+
+    #[test]
+    fn a_path_or_a_quote_is_not_a_link() {
+        for bad in ["", "C:/a.exe", "\\\\srv\\a", "x:\"b", "abc:a b", "abc:\n"] {
+            assert!(open_link(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(link_program("rush-esquema-que-nao-existe"), None);
     }
 
     #[test]

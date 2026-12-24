@@ -33,7 +33,9 @@ pub fn route(loader: &AppLoader, who: u64, at: &str, text: &str) -> Option<Strin
         crate::privileged::Request::parse(text)
             .is_some_and(|r| r.str("method").is_some_and(|m| m.starts_with("import.")))
     };
-    if base == crate::passwords::page::PAGE {
+    if crate::newtab::is_home(at) {
+        crate::newtab::handle_call(text)
+    } else if base == crate::passwords::page::PAGE {
         crate::passwords::page::handle_call(who, text)
     } else if crate::import::PAGES.contains(&base) && import() {
         crate::import::handle_call(text)
@@ -80,6 +82,9 @@ pub fn clear_data(
         c.history = history::lock().remove_range(from.unwrap_or(0), u64::MAX);
         crate::import::history_cleared();
         crate::favicons::forget(None);
+        if from.is_none() {
+            crate::newtab::history_cleared();
+        }
         notify::send(Notice::History);
     }
     if cookies {
@@ -95,7 +100,7 @@ pub fn clear_data(
     c
 }
 
-/// Apaga tudo de um site: cookies, cache, `localStorage` e permissões.
+/// Apaga tudo de um site: cookies, cache, `localStorage`, permissões e zoom.
 pub fn clear_site(loader: &AppLoader, host: &str) -> (usize, usize) {
     let cookies = loader.net.clear_cookies_where(None, Some(host));
     let cache = loader.net.clear_cache_where(None, Some(host));
@@ -107,6 +112,7 @@ pub fn clear_site(loader: &AppLoader, host: &str) -> (usize, usize) {
         p.reset_origin(&origin);
     }
     drop(p);
+    crate::site_zoom::forget(host);
     notify::send(Notice::Permissions);
     notify::send(Notice::DataCleared);
     (cookies, cache)
@@ -147,6 +153,10 @@ pub fn may_call(url: &str, text: &str) -> bool {
     }
     if base == crate::passwords::page::PAGE {
         return crate::privileged::Request::parse(text).is_some_and(|r| r.op == "call");
+    }
+    if crate::newtab::is_home(url) {
+        return crate::privileged::Request::parse(text)
+            .is_some_and(|r| r.op == "call" && crate::newtab::may_send(&r));
     }
     let settings = base == crate::privileged::SETTINGS || base == crate::privileged::WELCOME;
     (is_internal(url) || settings)
@@ -407,6 +417,25 @@ mod tests {
         assert_eq!(range_start("hour", 10_000), Some(6_400));
         assert_eq!(range_start("all", 10_000), None);
         assert_eq!(range_start("day", 10), Some(0));
+    }
+
+    #[test]
+    fn the_new_tab_only_reaches_its_shortcuts() {
+        let m = |x: &str| format!(r#"{{"id":1,"op":"call","method":"{x}","args":{{}}}}"#);
+        assert!(may_call("about:home", &m("newtab.data")));
+        for x in [
+            "history.query",
+            "bookmarks.tree",
+            "data.clear",
+            "import.run",
+        ] {
+            assert!(!may_call("about:home", &m(x)), "{x}");
+        }
+        for page in ["https://about:home/", "about:history", "about:settings"] {
+            let got = may_call(page, &m("newtab.data"));
+            // O histórico aceita a chamada, mas não conhece o método.
+            assert_eq!(got, page == "about:history", "{page}");
+        }
     }
 
     #[test]

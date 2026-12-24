@@ -2169,11 +2169,15 @@ fn resolve_set(
 /// Uma transição em curso de uma propriedade.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transition {
+    /// Diferente em cada transição que começa.
+    pub id: u64,
     pub prop: Prop,
     pub from: AnimValue,
     pub to: AnimValue,
     /// Instante (ms da linha do tempo) em que a mudança de estilo ocorreu.
     pub start: f64,
+    /// Parada pelo script (`Animation.pause()`).
+    pub paused_at: Option<f64>,
     pub delay: f32,
     pub duration: f32,
     pub timing: Timing,
@@ -2185,6 +2189,7 @@ pub struct Transition {
 impl Transition {
     /// Progresso já com a função de tempo; `None` antes do atraso.
     fn eased(&self, now: f64) -> Option<f32> {
+        let now = self.paused_at.unwrap_or(now);
         let local = (now - self.start) as f32 - self.delay;
         if local < 0.0 {
             return None;
@@ -2206,12 +2211,67 @@ impl Transition {
     }
 
     pub fn finished(&self, now: f64) -> bool {
+        let now = self.paused_at.unwrap_or(now);
         (now - self.start) as f32 >= self.delay + self.duration
     }
 
     pub fn end_time(&self) -> f64 {
         self.start + (self.delay + self.duration).max(0.0) as f64
     }
+}
+
+impl Transition {
+    /// As propriedades do CSS que mudam, em ordem alfabética: uma faixa pode
+    /// levar várias (as quatro bordas), e cada uma tem os seus eventos.
+    pub fn css_names(&self) -> Vec<Arc<str>> {
+        let all: &[&'static str] = match self.prop {
+            Prop::Opacity => &["opacity"],
+            Prop::Transform => &["transform"],
+            Prop::Translate => &["translate"],
+            Prop::Scale => &["scale"],
+            Prop::Rotate => &["rotate"],
+            Prop::Filter => &["filter"],
+            Prop::Color => &["color"],
+            Prop::BackgroundColor => &["background-color"],
+            Prop::BoxShadow => &["box-shadow"],
+            Prop::Width => &["width"],
+            Prop::Height => &["height"],
+            Prop::Top => &["top"],
+            Prop::Right => &["right"],
+            Prop::Bottom => &["bottom"],
+            Prop::Left => &["left"],
+            Prop::BorderColor => {
+                let sides = [
+                    (crate::BOTTOM, "border-bottom-color"),
+                    (crate::LEFT, "border-left-color"),
+                    (crate::RIGHT, "border-right-color"),
+                    (crate::TOP, "border-top-color"),
+                ];
+                let (AnimValue::Colors(a), AnimValue::Colors(b)) = (&self.from, &self.to) else {
+                    return Vec::new();
+                };
+                let moved = sides.into_iter().filter(|(i, _)| a[*i] != b[*i]);
+                return moved.map(|(_, n)| n.into()).collect();
+            }
+            Prop::BackgroundPosition => {
+                let (AnimValue::BgPos(a), AnimValue::BgPos(b)) = (&self.from, &self.to) else {
+                    return Vec::new();
+                };
+                let axes = ["background-position-x", "background-position-y"];
+                let moved = axes.into_iter().zip(a.iter().zip(b));
+                let moved = moved.filter(|(_, (x, y))| x != y);
+                return moved.map(|x| x.0.into()).collect();
+            }
+            Prop::Var(v) => return vec![v.name()],
+        };
+        all.iter().map(|n| Arc::from(*n)).collect()
+    }
+}
+
+/// Um número novo para cada animação ou transição que começa.
+pub fn next_id() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 /// Atualiza as transições de um elemento quando o estilo muda de `old`
@@ -2268,6 +2328,8 @@ pub fn update_transitions(
                 reversing_from = prev.to.clone();
             }
             running.push(Transition {
+                id: next_id(),
+                paused_at: None,
                 prop: p,
                 from: cur,
                 to: b,
@@ -2289,6 +2351,8 @@ pub fn update_transitions(
             continue;
         }
         running.push(Transition {
+            id: next_id(),
+            paused_at: None,
             prop: p,
             reversing_from: from.clone(),
             from,

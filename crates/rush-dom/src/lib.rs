@@ -107,6 +107,9 @@ pub struct ElementData {
     /// Num `<img>` com candidatas, a que vale ([`Document::set_source`]);
     /// sem ela, o `src`.
     pub source: Option<Box<ImgSource>>,
+    /// O que a pessoa digitou (ou o JS pôs em `value`) num campo: daí em
+    /// diante ele não segue mais o atributo ([`Document::set_value`]).
+    pub typed: Option<Box<str>>,
 }
 
 impl ElementData {
@@ -116,6 +119,7 @@ impl ElementData {
             attrs: Vec::new(),
             ns: Ns::Html,
             source: None,
+            typed: None,
         }
     }
 
@@ -125,6 +129,7 @@ impl ElementData {
             attrs: Vec::new(),
             ns,
             source: None,
+            typed: None,
         }
     }
 
@@ -152,6 +157,16 @@ impl ElementData {
             .iter()
             .find(|a| &*a.name == name)
             .map(|a| &*a.value)
+    }
+
+    /// O valor de um campo: o digitado ou o do atributo. Num `<textarea>`
+    /// sem nada digitado (`None`), vale o texto dele.
+    pub fn value(&self) -> Option<&str> {
+        match &self.typed {
+            Some(v) => Some(v),
+            None if &*self.tag == "textarea" => None,
+            None => self.attr("value"),
+        }
     }
 
     pub fn id(&self) -> Option<&str> {
@@ -288,9 +303,6 @@ pub struct Document {
     picked: NodeMap<bool>,
     /// Estados dos campos que não estão nos atributos.
     controls: NodeMap<Control>,
-    /// O atributo `value` guarda o valor atual de um `<input>`; aqui fica o
-    /// de fábrica dos que já mudaram (`None`: não havia atributo).
-    factory: NodeMap<Option<Box<str>>>,
     /// Componentes registrados (`customElements.define`).
     defined: std::collections::HashSet<Box<str>>,
     /// Elemento do `#fragmento` do endereço (`:target`).
@@ -502,7 +514,6 @@ impl Document {
             specials: Default::default(),
             picked: Default::default(),
             controls: Default::default(),
-            factory: Default::default(),
             defined: Default::default(),
             target: None,
             journal: Vec::new(),
@@ -537,7 +548,6 @@ impl Document {
             specials: self.specials.clone(),
             picked: self.picked.clone(),
             controls: self.controls.clone(),
-            factory: self.factory.clone(),
             defined: self.defined.clone(),
             target: self.target,
             journal: Vec::new(),
@@ -586,6 +596,18 @@ impl Document {
     pub fn touch(&mut self) {
         self.epoch += 1;
         self.log(Change::Full);
+    }
+
+    /// Troca o valor de um campo sem tocar no atributo. `None` volta a
+    /// seguir o atributo (`form.reset()`).
+    pub fn set_value(&mut self, id: NodeId, value: Option<&str>) {
+        let NodeData::Element(e) = self.data.get_mut(id) else {
+            return;
+        };
+        if e.typed.as_deref() != value {
+            e.typed = value.map(Into::into);
+            self.touch_node(id);
+        }
     }
 
     /// O que um campo mostra mudou sem o documento mudar (cursor, seleção, a
@@ -659,41 +681,6 @@ impl Document {
     /// Algo fora de `id` (os outros rádios do grupo) mudou o que ele casa.
     pub fn touch_control(&mut self, id: NodeId) {
         self.log_state(id, ":control");
-    }
-
-    /// Guarda o valor de fábrica, antes da primeira mudança do `value`.
-    pub fn keep_default(&mut self, id: NodeId) {
-        if !self.factory.contains_key(&id) {
-            let v = self.element(id).and_then(|e| e.attr("value"));
-            let v = v.map(Box::from);
-            self.factory.insert(id, v);
-        }
-    }
-
-    /// O valor do campo já é outro que não o do atributo do HTML.
-    pub fn is_dirty(&self, id: NodeId) -> bool {
-        self.factory.contains_key(&id)
-    }
-
-    /// `defaultValue` de um `<input>`.
-    pub fn default_value(&self, id: NodeId) -> Option<&str> {
-        match self.factory.get(&id) {
-            Some(v) => v.as_deref(),
-            None => self.element(id).and_then(|e| e.attr("value")),
-        }
-    }
-
-    /// Troca o valor de fábrica de um campo já mudado; `false` se ele ainda
-    /// é o do atributo.
-    pub fn set_default_value(&mut self, id: NodeId, v: &str) -> bool {
-        let slot = self.factory.get_mut(&id);
-        slot.map(|d| *d = Some(v.into())).is_some()
-    }
-
-    /// O campo volta a seguir o atributo (`form.reset()`); devolve o valor
-    /// de fábrica, se ele tinha mudado.
-    pub fn take_default(&mut self, id: NodeId) -> Option<Option<Box<str>>> {
-        self.factory.remove(&id)
     }
 
     /// O componente `name` foi registrado: os elementos dele passam a casar
@@ -1029,7 +1016,6 @@ impl Document {
             stack.extend(self.children(n));
             self.picked.remove(&n);
             self.controls.remove(&n);
-            self.factory.remove(&n);
             if self.target == Some(n) {
                 self.target = None;
             }

@@ -7,40 +7,22 @@ use std::time::Instant;
 use rush_core::display_host;
 use rush_gfx::{Color, Rect};
 
-use super::{App, Hit, HOME};
+use super::{App, Hit};
 use crate::hud::{HudInput, TabInfo, TabView, Target};
 use crate::icons::{self, Icon};
 use crate::shortcuts::Action;
 use crate::ui::{Geom, Painter};
 
-/// Botões da barra de busca: anterior, próximo e fechar.
-pub(super) fn find_bar_buttons(fb: Rect) -> [Rect; 3] {
-    [
-        Rect::new(fb.right() - 78.0, fb.y + 6.0, 22.0, 26.0),
-        Rect::new(fb.right() - 54.0, fb.y + 6.0, 22.0, 26.0),
-        Rect::new(fb.right() - 28.0, fb.y + 6.0, 22.0, 26.0),
-    ]
-}
-
 impl App {
     /// O alvo da HUD sob o ponteiro.
     pub(super) fn hud_target(&self) -> Target {
         let (x, y) = self.mouse;
-        if let Some(m) = &self.ctx_menu {
+        if let Some(m) = &self.x.menu {
             return m.hover.map_or(Target::None, Target::Menu);
         }
         if let Some(fb) = self.find_bar_rect() {
             if fb.contains(x, y) {
-                let [prev, next, close] = find_bar_buttons(fb);
-                return if prev.contains(x, y) {
-                    Target::FindPrev
-                } else if next.contains(x, y) {
-                    Target::FindNext
-                } else if close.contains(x, y) {
-                    Target::FindClose
-                } else {
-                    Target::None
-                };
+                return self.find_target(fb, x, y);
             }
         }
         let tab = (!self.tabs.is_empty()).then(|| self.tabs.active());
@@ -84,6 +66,9 @@ impl App {
 
     /// Lê o estado do navegador para a HUD e avança as animações.
     pub(super) fn sync_hud(&mut self, now: Instant) {
+        if !self.tabs.is_empty() {
+            self.settle_lists();
+        }
         let g = self.geom();
         let infos: Vec<TabInfo> = self
             .tabs
@@ -91,11 +76,7 @@ impl App {
             .map(|t| TabInfo {
                 id: t.id,
                 title: &t.title,
-                host: if t.url() == HOME {
-                    "rush"
-                } else {
-                    display_host(t.url())
-                },
+                host: display_host(t.url()),
                 loading: t.loading,
                 pinned: t.pinned,
             })
@@ -223,63 +204,21 @@ impl App {
             .iter()
             .map(|t| TabView {
                 title: &t.title,
-                host: if t.url() == HOME {
-                    "rush"
-                } else {
-                    display_host(t.url())
-                },
+                host: display_host(t.url()),
                 favicon: t.content.as_ref().and_then(|c| c.favicon.as_ref()),
                 loading: t.loading,
                 pinned: t.pinned,
+                asleep: t
+                    .content
+                    .as_ref()
+                    .is_some_and(|c| c.discarded && c.host.is_none()),
             })
             .collect();
         self.ui_anim
             .paint_tabs(p, g, &views, self.tabs.active_index(), now);
     }
 
-    /// Ícones da barra de busca (lupa, anterior, próximo, fechar).
-    pub(super) fn paint_find_icons(&self, p: &mut Painter, fb: Rect, now: Instant) {
-        let th = self.cfg.theme;
-        let h = &self.ui_anim;
-        icons::draw(
-            p,
-            Icon::Search,
-            Rect::new(fb.x + 10.0, fb.y + fb.h / 2.0 - 7.5, 15.0, 15.0),
-            th.dim,
-            &h.find_search.state(now),
-            now,
-        );
-        let [prev, next, close] = find_bar_buttons(fb);
-        icons::draw_button(
-            p,
-            Icon::ChevronUp,
-            prev,
-            16.0,
-            th.text,
-            &h.find_prev.state(now),
-            now,
-        );
-        icons::draw_button(
-            p,
-            Icon::ChevronDown,
-            next,
-            16.0,
-            th.text,
-            &h.find_next.state(now),
-            now,
-        );
-        icons::draw_button(
-            p,
-            Icon::Close,
-            close,
-            14.0,
-            th.dim,
-            &h.find_close.state(now),
-            now,
-        );
-    }
-
-    /// Ícone de um item do menu de contexto (a linha já foi desenhada).
+    /// Ícone de um item de menu (a linha já foi desenhada).
     pub(super) fn paint_menu_icon(
         &self,
         p: &mut Painter,
@@ -314,7 +253,7 @@ impl App {
         let t = match a {
             Action::Back => Target::Back,
             Action::Forward => Target::Forward,
-            Action::Reload => Target::Reload,
+            Action::Reload | Action::ReloadFresh => Target::Reload,
             Action::Bookmark => Target::Bookmark,
             Action::ToggleCompact => Target::Compact,
             Action::NewTab => Target::NewTab,
@@ -323,7 +262,7 @@ impl App {
             _ => return,
         };
         self.tap_target(t);
-        if a == Action::Reload {
+        if t == Target::Reload {
             self.ui_anim.trigger_reload_spin();
         }
     }

@@ -6,8 +6,9 @@
 2. **Dependências só nas bordas.** O núcleo (motor e regras do navegador) não tem
    dependências externas. Rede, fontes e janela entram por adaptadores que
    implementam portas (traits). Ver ADR 0002.
-3. **Eficiência medida.** O rodapé da barra lateral mostra nós do DOM e tempos de
-   parse e layout da aba ativa. Toda otimização futura precisa de medição antes e depois.
+3. **Eficiência medida.** Com "Medições no rodapé da barra" ligado
+   (Configurações > Desempenho), a barra lateral mostra nós do DOM, tempos de layout e
+   de quadro e a memória da aba ativa. Toda otimização futura precisa de medição antes e depois.
 4. **Nada de trabalho ocioso.** O laço de eventos dorme (`ControlFlow::Wait`); só se
    redesenha quando algo muda.
 

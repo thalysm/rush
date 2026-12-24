@@ -554,6 +554,7 @@ pub fn element_data(name: &str, attrs: Vec<(String, String)>, ns: Ns) -> Element
             .collect(),
         ns,
         source: None,
+        typed: None,
     }
 }
 

@@ -22,12 +22,14 @@ mod code_cache;
 mod compiler;
 pub mod embed;
 mod heap;
+pub mod intl_host;
 pub mod lexer;
 mod numconv;
 pub mod parser;
 pub mod perf;
 mod regexp;
 mod string;
+pub mod tz;
 mod unicode;
 pub mod value;
 // As conversões seguem os nomes da especificação (ToNumber, ToString...) e

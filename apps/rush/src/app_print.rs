@@ -183,7 +183,7 @@ impl App {
                 body: html.into_bytes(),
             }),
         );
-        self.ctx_menu = None;
+        self.x.menu = None;
         if self.url_focus {
             self.blur_url();
         }
@@ -230,7 +230,7 @@ impl App {
             h.send(&ToRenderer::PrintEnd);
         }
         drop(p);
-        self.page_cursor = rush_ipc::Cursor::Default;
+        self.page_cursor = crate::cursors::Pointer::DEFAULT;
         self.update_cursor();
         self.redraw();
     }
@@ -344,12 +344,18 @@ impl App {
             }
             ToBrowser::Cursor(c) => {
                 if shown {
-                    self.page_cursor = c;
+                    self.page_cursor = crate::cursors::Pointer::from_css(&c);
                     self.update_cursor();
                 }
             }
             ToBrowser::Copy(text) => rush_sys::clipboard_set(&text),
             ToBrowser::Privileged(text) => self.on_print_privileged(&text),
+            // O papel não conversa.
+            ToBrowser::Dialog(a) => {
+                if let Some(p) = &self.print {
+                    p.host.answer_dialog(a.id, None);
+                }
+            }
             // O resto (título, links, histórico) não vale para o modal.
             _ => {}
         }

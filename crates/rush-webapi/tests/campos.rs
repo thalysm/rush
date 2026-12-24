@@ -723,6 +723,18 @@ fn field_states_match_selectors() {
     assert_eq!(t.js("getComputedStyle(a).outlineWidth"), "3px");
     t.js("f.reset()");
     assert_eq!(hits(&mut t, ":user-invalid"), "");
+    // O valor de fábrica continua no atributo, e é a base do passo.
+    assert_eq!(
+        t.js("n.value = 4; [n.getAttribute('value'), n.validity.stepMismatch].join()"),
+        "1,false"
+    );
+    t.js("n.removeAttribute('min'); n.setAttribute('value', '1.5')");
+    assert_eq!(
+        t.js("[n.value, n.matches(':invalid'), getComputedStyle(n).color].join('|')"),
+        "4|true|rgb(255, 0, 0)"
+    );
+    t.js("n.value = 4.5");
+    assert_eq!(t.js("getComputedStyle(n).color"), "rgb(0, 0, 0)");
     // `minlength` só pesa no que a pessoa digitou, e o erro só aparece
     // quando ela sai do campo.
     t.js("a.minLength = 3; a.value = 'x'");
@@ -737,6 +749,12 @@ fn field_states_match_selectors() {
     assert_eq!(
         t.js("[a.validity.tooShort, a.matches(':user-invalid')].join()"),
         "true,true"
+    );
+    t.js("a.value = 'x'");
+    assert_eq!(
+        t.js("a.matches(':valid')"),
+        "true",
+        "o texto novo é da página"
     );
 }
 
@@ -759,4 +777,55 @@ fn language_direction_definition_and_parts() {
     t.js("customElements.define('x-a', class extends HTMLElement {})");
     assert_eq!(hits(&mut t, "x-a:defined"), "x");
     assert_eq!(t.js("CSS.supports('selector(a::part(b))')"), "true");
+}
+
+#[test]
+fn boxes_and_lists_chosen_by_the_person_count_as_typed() {
+    let mut t = T::new(
+        "<style>*{margin:0}</style><input type=checkbox id=a style='display:block;width:20px;height:20px'>\
+         <select id=s><option>um<option>dois</select>",
+    );
+    t.js("a.checked = true; a.checked = false; a.click(); s.value = 'dois'");
+    assert!(!t.web.has_typed(), "o que o JS marca não conta");
+    t.js("a.checked = false; s.value = 'um'");
+    t.click(10.0, 10.0);
+    assert_eq!(t.js("a.checked + ''"), "true");
+    assert!(t.web.has_typed());
+    t.click(10.0, 10.0);
+    assert!(!t.web.has_typed(), "desmarcada de novo");
+    t.js("s.focus()");
+    t.keys("ArrowDown");
+    assert_eq!(t.js("s.value"), "dois");
+    assert!(t.web.has_typed());
+}
+
+/// O navegador só deixa de pôr a aba para dormir pelo que a pessoa
+/// digitou e ainda está ali.
+#[test]
+fn typed_text_is_noticed_until_it_is_sent_or_cleared() {
+    let mut t = T::new("<input id=a value=padrao><p id=p>");
+    t.js("a.value = 'posto pela página'");
+    assert!(!t.web.has_typed(), "valor posto pelo JS não conta");
+    t.js("a.value = 'padrao'; a.focus()");
+    t.kind("x");
+    assert!(t.web.has_typed());
+    // A conversa enviada limpa o campo.
+    t.js("a.value = ''");
+    assert!(!t.web.has_typed());
+    t.kind("de novo");
+    assert!(t.web.has_typed());
+    t.js("a.remove()");
+    assert!(!t.web.has_typed(), "o campo saiu da página");
+
+    let mut t = T::new("<textarea id=a>oi</textarea>");
+    t.js("a.focus()");
+    t.kind("!");
+    assert!(t.web.has_typed());
+
+    let mut t = T::new("<div id=a contenteditable></div>");
+    t.js("a.focus()");
+    t.kind("nota");
+    assert!(t.web.has_typed());
+    t.js("a.textContent = ''");
+    assert!(!t.web.has_typed());
 }

@@ -11,6 +11,7 @@
 //! consome CPU. Animação e rolagem rodam no renderer, que manda quadros no
 //! próprio ritmo (até ~60/s); a janela só recompõe o que mudou.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -21,9 +22,7 @@ use std::time::{Duration, Instant};
 use rush_core::{display_host, TabId, Tabs};
 use rush_engine::ResourceLoader;
 use rush_gfx::{Color, FontSpec, Image, Radii, Rect, TextMeasurer};
-use rush_ipc::{
-    Button, Cursor, Disposition, InputEvent, Mods, PageStats, ToBrowser, ToRenderer, Viewport,
-};
+use rush_ipc::{Button, Disposition, InputEvent, Mods, PageStats, ToBrowser, ToRenderer, Viewport};
 use rush_paint::Canvas;
 use rush_text::Fonts;
 use winit::event::{
@@ -35,27 +34,44 @@ use winit::window::{CursorIcon, Window};
 
 mod autoscroll;
 mod badges;
+mod connection;
+mod ctxmenu;
 mod device;
 mod devtools;
+mod dialogs;
 mod dropin;
+mod field;
 mod fill;
+mod findbar;
 mod finder;
+mod forms;
 mod frames;
+mod fsnote;
 mod ime;
+mod links;
+mod login;
+mod menu;
+mod naps;
+mod pagefile;
 mod panels;
 mod picker;
 mod reading;
 mod rescue;
 mod script;
+mod sheet;
 mod shot;
 mod sidebar;
+mod tips;
 mod urlbar;
+mod wheel;
 mod windows;
+mod zoom;
 
 pub use windows::Browser;
 use windows::{Ctx, Shared};
 mod topbar;
 
+use crate::cursors::Pointer;
 use crate::host::{self, Host, HostEvent, Isolation};
 use crate::hud::{self, Target};
 use crate::icons::{self, Icon};
@@ -79,6 +95,12 @@ pub enum UserEvent {
         url: String,
         result: Result<host::NavFetch, String>,
     },
+    /// Uma navegação parou num pedido de login HTTP.
+    Login {
+        tab: TabId,
+        seq: u64,
+        wanted: crate::login::Wanted,
+    },
     /// Aviso do histórico, favoritos, downloads ou permissões.
     Notice(crate::notify::Notice),
     /// Mensagem (ou fim) de um renderer.
@@ -90,6 +112,12 @@ pub enum UserEvent {
         host: Option<u64>,
         id: u32,
         files: Vec<rush_ipc::PickedFile>,
+    },
+    /// A pessoa escolheu onde salvar a página da navegação `nav`.
+    SavePage {
+        tab: TabId,
+        nav: u64,
+        path: std::path::PathBuf,
     },
     /// Resposta atrasada (diálogo do sistema) para uma página interna.
     PrivilegedReply { tab: TabId, text: String },
@@ -130,11 +158,10 @@ fn window_hwnd(w: &Window) -> Option<isize> {
 }
 
 const MAX_CLOSED_TABS: usize = 16;
-const ZOOM_MIN: f32 = 0.5;
-const ZOOM_MAX: f32 = 2.5;
-const ZOOM_STEP: f32 = 0.1;
+const ZOOM_MIN: f32 = crate::site_zoom::MIN;
+const ZOOM_MAX: f32 = crate::site_zoom::MAX;
 
-fn rasterize_logo(size: u32) -> Option<Image> {
+pub(crate) fn rasterize_logo(size: u32) -> Option<Image> {
     let doc = rush_html::parse(crate::internal::logo_source(size));
     let root = doc.find_element("svg")?;
     let img = rush_svg::rasterize(&doc, root, size, size, Color::BLACK);
@@ -172,22 +199,6 @@ fn window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(logo_rgba(64)?, 64, 64).ok()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ClosedTab {
-    url: String,
-    title: String,
-}
-
-#[derive(Clone, Debug)]
-struct ContextMenuState {
-    x: f32,
-    y: f32,
-    /// Ponto do clique na página (px CSS), para "Inspecionar".
-    page: (f32, f32),
-    link: Option<String>,
-    hover: Option<usize>,
-}
-
 /// Aba do lado do navegador: o processo da página e o que a janela mostra
 /// dela.
 pub struct TabContent {
@@ -199,6 +210,8 @@ pub struct TabContent {
     shown: bool,
     /// Altura do documento (px CSS), do último quadro.
     page_h: f32,
+    /// Largura que a página rola e onde ela está (px CSS), do último quadro.
+    across: (f32, f32),
     stats: PageStats,
     /// O processo da página caiu ou travou: motivo.
     crashed: Option<String>,
@@ -206,8 +219,10 @@ pub struct TabContent {
     hung: bool,
     /// Aba descartada em segundo plano (recarrega ao ser ativada).
     discarded: bool,
-    /// Relógio lógico do último uso (para eviction LRU de abas em segundo plano).
+    /// Relógio lógico do último uso (ordena a busca de abas).
     last_active: u64,
+    /// Hora em que a aba esteve na tela pela última vez.
+    used: Instant,
     /// Fator de zoom por aba (1.0 = 100%).
     zoom: f32,
     /// Favicon decodificado (até 32x32) da página atual.
@@ -224,6 +239,18 @@ pub struct TabContent {
     devtools: Option<Box<devtools::Pane>>,
     /// A página é um artigo: o ícone do modo leitura aparece.
     article: bool,
+    /// A página não é a do site: erro de rede, 404…
+    failed: Option<connection::Failure>,
+    /// O que foi preenchido nas páginas do histórico dela.
+    forms: forms::Forms,
+    /// Perguntas abertas sobre a página (`alert`, "sair sem salvar?").
+    dialogs: dialogs::Dialogs,
+    /// O documento não é HTML (imagem, PDF, texto): salvar é baixá-lo.
+    raw: bool,
+    /// Endereço que a pessoa mandou recarregar sem usar o que está guardado.
+    fresh: Option<String>,
+    /// A navegação em que isso vale.
+    fresh_nav: Option<u64>,
 }
 
 impl TabContent {
@@ -234,11 +261,13 @@ impl TabContent {
             next: None,
             shown: false,
             page_h: 0.0,
+            across: (0.0, 0.0),
             stats: PageStats::default(),
             crashed: None,
             hung: false,
             discarded: false,
             last_active,
+            used: Instant::now(),
             zoom,
             favicon: None,
             opener: None,
@@ -247,6 +276,12 @@ impl TabContent {
             frames: Default::default(),
             devtools: None,
             article: false,
+            failed: None,
+            forms: forms::Forms::default(),
+            dialogs: Default::default(),
+            raw: false,
+            fresh: None,
+            fresh_nav: None,
         }
     }
 }
@@ -268,55 +303,6 @@ struct ShownVideo {
 
 /// Contador das camadas sobre vídeos recebidas.
 static OVERLAY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-const DEFAULT_MAX_BG_TABS: usize = 3;
-const DEFAULT_MAX_MB: usize = 512;
-
-/// Abas vivas em segundo plano: `RUSH_MAX_BG_TABS`, senão as configurações.
-fn max_bg_tabs(configured: usize) -> usize {
-    std::env::var("RUSH_MAX_BG_TABS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(if configured == 0 {
-            DEFAULT_MAX_BG_TABS
-        } else {
-            configured
-        })
-}
-
-/// Teto de memória (MiB): `RUSH_MAX_MB`, senão as configurações.
-fn max_total_mb(configured: usize) -> usize {
-    std::env::var("RUSH_MAX_MB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(if configured == 0 {
-            DEFAULT_MAX_MB
-        } else {
-            configured
-        })
-}
-
-/// Escolhe o índice da aba em segundo plano a descartar (LRU) quando há mais
-/// de `max_bg` renderers vivos em segundo plano ou o uso total ultrapassa
-/// `max_mb` MiB.
-fn pick_discard_victim(
-    bg_live: &[(usize, u64, u64)],
-    total_bytes: u64,
-    max_bg: usize,
-    max_mb: usize,
-) -> Option<usize> {
-    if bg_live.is_empty() {
-        return None;
-    }
-    let total_mb = (total_bytes / (1024 * 1024)) as usize;
-    if bg_live.len() <= max_bg && total_mb <= max_mb {
-        return None;
-    }
-    bg_live
-        .iter()
-        .min_by_key(|&&(_, last, _)| last)
-        .map(|&(idx, _, _)| idx)
-}
 
 /// Px CSS por "dente" da roda do mouse (o mesmo do Chrome).
 const WHEEL_STEP: f32 = 100.0;
@@ -379,7 +365,9 @@ pub struct App {
     mouse_in_page: bool,
     hover: Hit,
     hover_link: Option<String>,
-    page_cursor: Cursor,
+    page_cursor: Pointer,
+    /// O ponteiro está escondido (`cursor: none`).
+    cursor_hidden: Cell<bool>,
     mods: ModifiersState,
     url_focus: bool,
     url_text: String,
@@ -398,14 +386,10 @@ pub struct App {
     /// Ponteiro de um arrasto de fora sobre a janela.
     drop_at: Option<(f32, f32)>,
     /// Barra de busca na página (`Ctrl+F`).
-    find_open: bool,
-    find_query: String,
-    find_cursor: usize,
-    find_current: u32,
-    find_total: u32,
+    find: findbar::FindBar,
     /// Menu de contexto flutuante (botão direito na página).
-    ctx_menu: Option<ContextMenuState>,
-    ctx_seq: u32,
+    /// Menu do botão direito.
+    ctx: ctxmenu::Ctx,
     /// Favoritos, downloads, permissões, espaços e painéis.
     x: panels::Extras,
     /// Captura de tela aberta sobre a página.
@@ -483,7 +467,8 @@ impl App {
             mouse_in_page: false,
             hover: Hit::None,
             hover_link: None,
-            page_cursor: Cursor::Default,
+            page_cursor: Pointer::DEFAULT,
+            cursor_hidden: Cell::new(false),
             mods: ModifiersState::empty(),
             url_focus: false,
             url_text: String::new(),
@@ -497,13 +482,8 @@ impl App {
             host_name_cache: std::cell::RefCell::new(None),
             autoscroll: None,
             drop_at: None,
-            find_open: false,
-            find_query: String::new(),
-            find_cursor: 0,
-            find_current: 0,
-            find_total: 0,
-            ctx_menu: None,
-            ctx_seq: 0,
+            find: findbar::FindBar::default(),
+            ctx: ctxmenu::Ctx::default(),
             x: panels::Extras::new(),
             shot: None,
             compact: false,
@@ -588,7 +568,7 @@ impl App {
         }
         self.fullscreen = mode;
         self.peek = false;
-        self.ctx_menu = None;
+        self.x.menu = None;
         // O cartão não desliza para a tela cheia (nem volta deslizando): a
         // janela muda de tamanho de uma vez.
         let g = self.geom();
@@ -606,6 +586,7 @@ impl App {
             }
         }
         self.page_valid = false;
+        self.note_fullscreen();
         self.redraw();
     }
 
@@ -679,22 +660,6 @@ impl App {
         }
     }
 
-    fn set_zoom(&mut self, new_zoom: f32) {
-        // A tela imitada tem o próprio ajuste.
-        if self.tabs.is_empty() || self.device_view().is_some() {
-            return;
-        }
-        let z = ((new_zoom * 10.0).round() / 10.0).clamp(ZOOM_MIN, ZOOM_MAX);
-        if let Some(c) = self.tabs.active_mut().content.as_mut() {
-            if (c.zoom - z).abs() < 0.001 {
-                return;
-            }
-            c.zoom = z;
-            self.sync_visibility();
-            self.redraw();
-        }
-    }
-
     /// Viewport (px CSS) e tamanho em px físicos do cartão da página.
     fn viewport(&self) -> (Viewport, (u32, u32)) {
         let zoom = self.active_zoom();
@@ -727,6 +692,9 @@ impl App {
             let Some(c) = t.content.as_mut() else {
                 continue;
             };
+            if i == active || c.shown {
+                c.used = Instant::now();
+            }
             if i == active {
                 c.last_active = self.shared.tick();
             }
@@ -784,6 +752,16 @@ impl App {
         if self.tabs.is_empty() {
             return;
         }
+        // Uma pergunta sobre a página espera resposta: só passa o que solta
+        // um botão ou uma tecla.
+        if self.sheet_shown()
+            && !matches!(
+                event,
+                InputEvent::MouseUp { .. } | InputEvent::KeyUp { .. } | InputEvent::MouseLeave
+            )
+        {
+            return;
+        }
         // Pré-visualização de impressão aberta: a entrada é dela.
         let Some(event) = self.route_print_input(event) else {
             return;
@@ -834,6 +812,15 @@ impl App {
     /// `post`: corpo de um formulário, com o endereço e a origem de quem o
     /// enviou.
     fn navigate_with(&mut self, id: TabId, url: String, push: bool, post: Option<Form>) {
+        let leave = dialogs::Leave::Go {
+            url: url.clone(),
+            push,
+            replace: false,
+            post: post.clone(),
+        };
+        if self.hold_leave(id, leave) {
+            return;
+        }
         crate::navlog::mark(|| format!("navegador: pedida {url}"));
         if self.is_active(id) {
             self.close_shot();
@@ -846,7 +833,7 @@ impl App {
         // Processo novo já em paralelo com a busca do documento.
         let fresh = missing.then(|| self.spawn_host());
         let clock = self.shared.tick();
-        let zoom = self.cfg.default_zoom();
+        let zoom = self.zoom_of(&url);
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
         };
@@ -867,9 +854,12 @@ impl App {
             .get_or_insert_with(|| TabContent::fresh(clock, zoom));
         c.discarded = false;
         c.next = None;
+        let anew = c.fresh.take().is_some_and(|u| u == url);
+        c.fresh_nav = anew.then_some(tab.nav_seq);
         c.last_active = clock;
         c.favicon = None;
         c.article = false;
+        c.forms.refill = !push && post.is_none();
         match fresh {
             Some(Ok(h)) => {
                 devtools::greet(&h, c.devtools.as_deref());
@@ -894,16 +884,32 @@ impl App {
         let _ = std::thread::Builder::new()
             .name("rush-nav".into())
             .spawn(move || {
-                let result = match post {
-                    Some((body, from)) => host::fetch_form(&loader, &url, body, from),
-                    None => host::fetch_document_or_download(&loader, &url),
+                let mut downloading = false;
+                let at = url.clone();
+                let send = |result| {
+                    let _ = proxy.send_event(UserEvent::Fetched {
+                        tab: id,
+                        seq,
+                        url: at.clone(),
+                        result,
+                    });
                 };
-                let _ = proxy.send_event(UserEvent::Fetched {
-                    tab: id,
-                    seq,
-                    url,
-                    result,
-                });
+                // Virou download: a aba fica livre já, sem esperar o arquivo.
+                let mut early = |f| {
+                    downloading = true;
+                    send(Ok(f));
+                };
+                let login = |wanted| {
+                    let _ = proxy.send_event(UserEvent::Login {
+                        tab: id,
+                        seq,
+                        wanted,
+                    });
+                };
+                let result = crate::login::fetch_page(&loader, &url, post, anew, login, &mut early);
+                if !downloading {
+                    send(result);
+                }
             });
         self.sync_tab_audio(id);
         self.sync_visibility();
@@ -949,10 +955,11 @@ impl App {
     ) {
         crate::navlog::mark(|| format!("navegador: documento chegou {url}"));
         let mut headers = Vec::new();
+        let mut error_status = 0;
         let result = match result {
             Ok(nav) => {
                 headers = nav.headers;
-                if let Some(att_name) = nav.attachment {
+                if nav.attachment {
                     if let Some(tab) = self.tabs.get_mut(id) {
                         if tab.nav_seq == seq {
                             tab.loading = false;
@@ -962,8 +969,7 @@ impl App {
                             tab.history.cancel();
                         }
                     }
-                    // O download já segue no gerenciador, pela mesma conexão.
-                    let _ = att_name;
+                    // O download segue no gerenciador, pela mesma conexão.
                     self.request_frame();
                     if self.is_active(id) {
                         self.sync_url_text();
@@ -971,7 +977,14 @@ impl App {
                     self.redraw();
                     return;
                 }
-                Ok(nav.resource)
+                let r = nav.resource;
+                // Erro do servidor sem nada para mostrar: a página é nossa.
+                if r.status >= 400 && r.body.iter().all(u8::is_ascii_whitespace) {
+                    error_status = r.status;
+                    Err(format!("HTTP {}", r.status))
+                } else {
+                    Ok(r)
+                }
             }
             Err(e) => match self.https_fallback(&url) {
                 // A versão segura falhou: o aviso do modo só HTTPS.
@@ -996,11 +1009,19 @@ impl App {
             // Pode ter rolado enquanto a outra não chegava.
             tab.history.save_scroll(tab.scroll_y);
         }
+        let doc = tab.history.entry().doc;
+        let at = result.as_ref().map_or("", |r| &r.url);
+        let form = tab
+            .content
+            .as_mut()
+            .map(|c| c.forms.take(doc, at))
+            .unwrap_or_default();
         let (before, after) = tab.history.around();
         let entry = ToRenderer::Entry {
             before: before as u32,
             after: after as u32,
             scroll: tab.history.entry().scroll,
+            form,
         };
         let swap = tab
             .content
@@ -1017,6 +1038,7 @@ impl App {
             .get_mut(id)
             .and_then(|t| t.content.as_mut()?.next.take())
             .filter(|(nav, h)| *nav == seq && h.alive());
+        let zoom = self.zoom_of(result.as_ref().map_or(&url, |r| &r.url));
         let fresh = swap.then(|| next.map_or_else(|| self.spawn_host(), |(_, h)| Ok(h)));
         let Some(tab) = self.tabs.get_mut(id) else {
             return;
@@ -1024,6 +1046,8 @@ impl App {
         let Some(c) = tab.content.as_mut() else {
             return;
         };
+        // Antes do primeiro quadro: a página nova já nasce no zoom do site.
+        c.zoom = zoom;
         match fresh {
             // Outro site: processo novo (o antigo morre com o `Host`).
             Some(Ok(h)) => {
@@ -1049,19 +1073,25 @@ impl App {
         let doc = result
             .as_ref()
             .map(|r| (r.status, r.content_type.clone(), r.body.len()))
-            .ok();
+            .ok()
+            .or((error_status > 0).then(|| (error_status, String::new(), 0)));
+        let doc_raw = result.as_ref().is_ok_and(|r| !is_html(&r.content_type));
         self.reset_frames(id, result.as_ref().map_or(&url, |r| &r.url), &headers);
-        let doc_err = result.as_ref().err().cloned();
+        let doc_err = result.as_ref().err().filter(|_| error_status == 0).cloned();
         let doc_url = result
             .as_ref()
             .map_or_else(|_| url.clone(), |r| r.url.clone());
-        if let Some(h) = self
-            .tabs
-            .get_mut(id)
-            .and_then(|t| t.content.as_mut())
-            .and_then(|c| c.host.as_mut())
-        {
+        let mut content = self.tabs.get_mut(id).and_then(|t| t.content.as_mut());
+        let fresh = content.as_ref().is_some_and(|c| c.fresh_nav == Some(seq));
+        if let Some(c) = &mut content {
+            c.raw = doc_raw;
+            if fresh {
+                c.frames.load_fresh();
+            }
+        }
+        if let Some(h) = content.and_then(|c| c.host.as_mut()) {
             h.send(&entry);
+            h.set_fresh(fresh);
             h.commit(seq, &url, result);
         }
         self.devtools_document(id, &doc_url, doc, doc_err.as_deref(), 0.0);
@@ -1073,6 +1103,7 @@ impl App {
         if self.is_active(id) {
             self.sync_url_text();
         }
+        self.dialogs_new_page(id);
         self.redraw();
     }
 
@@ -1103,21 +1134,18 @@ impl App {
 
     fn close_tab(&mut self, index: usize) {
         let src = self.tabs.iter().nth(index).map(|t| t.id);
+        if src.is_some_and(|id| self.hold_leave(id, dialogs::Leave::Close)) {
+            return;
+        }
         if src.is_some() && self.print.as_ref().map(|p| p.src) == src {
             self.close_print();
         }
-        let Some((id, closed)) = self.tabs.iter().nth(index).map(|t| {
-            (
-                t.id,
-                ClosedTab {
-                    url: t.url().to_string(),
-                    title: t.title.clone(),
-                },
-            )
-        }) else {
+        let Some(tab) = self.tabs.iter().nth(index) else {
             return;
         };
-        if !closed.url.is_empty() && closed.url != HOME {
+        let (id, closed) = (tab.id, app_settings::saved_tab(tab));
+        // Uma aba nova que nunca saiu do início não faz falta.
+        if closed.history.iter().any(|u| u != HOME) {
             self.shared.remember_closed(windows::Closed::Tab(closed));
         }
         self.cfg.mark_session();
@@ -1153,7 +1181,10 @@ impl App {
         let last = self.shared.closed.borrow_mut().pop_back();
         match last {
             Some(windows::Closed::Tab(closed)) => {
-                self.new_tab(&closed.url, false);
+                // Com o "voltar" e a rolagem de antes; `after_switch` carrega.
+                self.restore_tab(&closed);
+                self.after_switch();
+                self.update_title();
                 self.blur_url();
             }
             Some(windows::Closed::Window(w)) => {
@@ -1175,8 +1206,11 @@ impl App {
             }
         }
         self.close_shot();
+        self.close_zoom();
         self.close_fill_menu();
         self.close_picker();
+        self.x.reveal = true;
+        self.find_again();
         // Os pixels guardados eram da aba anterior.
         self.page_valid = false;
         self.hover_link = None;
@@ -1258,6 +1292,12 @@ impl App {
                 return;
             }
         }
+        if self.hold_leave(id, dialogs::Leave::Traverse(delta)) {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return;
+        };
         if tab.history.go(delta) {
             let url = tab.url().to_string();
             self.navigate_tab(id, url, false);
@@ -1378,6 +1418,7 @@ impl App {
                         c.crashed = Some(reason);
                     }
                 }
+                self.dialogs_gone(id);
                 if active {
                     self.page_valid = false;
                     self.hover_link = None;
@@ -1391,6 +1432,7 @@ impl App {
             HostEvent::Frame(from, ev) => self.on_frame_event(id, active, from, *ev),
             HostEvent::FrameDoc(d) => self.on_frame_doc(id, active, *d),
             HostEvent::Hung(on) => self.on_hung(id, on),
+            HostEvent::Login(w) => self.on_login(id, None, *w),
             HostEvent::VideoFrame { media, image } => {
                 if self.shot_hold_frame(hid, media, &image) {
                     return;
@@ -1441,6 +1483,7 @@ impl App {
                 }
                 tab.scroll_y = f.scroll_y;
                 c.page_h = f.page_height;
+                c.across = (f.page_width, f.scroll_x);
                 // Vídeos compostos aqui: posição nova e, se mudou, a camada
                 // que fica por cima. A área deles entra no dano.
                 let mut videos = Vec::with_capacity(f.videos.len());
@@ -1537,21 +1580,25 @@ impl App {
                 if let Some(c) = self.tabs.get_mut(id).and_then(|t| t.content.as_mut()) {
                     c.frames.root_committed();
                 }
-                self.record_history(&url, &resolved_title);
+                self.record_history(id, &url, &resolved_title);
                 self.on_committed_extra(id, &url);
+                self.zoom_committed(id, &url);
                 self.cfg.mark_session();
                 if active {
                     // Era de um link da página que saiu.
                     self.hover_link = None;
                     self.update_title();
                     self.sync_url_text();
-                    if self.find_open && !self.find_query.is_empty() {
-                        self.send_find(true, false);
-                    }
+                    self.find_again();
                 }
                 self.redraw();
             }
             ToBrowser::Loaded { .. } => {
+                if let Some(h) = self.host_of_tab(id) {
+                    h.set_fresh(false);
+                }
+                // Carregou: já pode dormir se houver abas demais.
+                self.enforce_tab_budget();
                 // Depuração: `RUSH_PRINT_PREVIEW=1` abre a pré-visualização
                 // de impressão quando a primeira página termina de carregar.
                 static ONCE: std::sync::atomic::AtomicBool =
@@ -1571,7 +1618,7 @@ impl App {
                     None
                 };
                 if let Some((u, title)) = info {
-                    self.record_history(&u, &title);
+                    self.record_history(id, &u, &title);
                 }
                 self.update_title();
                 self.redraw();
@@ -1582,7 +1629,7 @@ impl App {
             ToBrowser::HistoryGo(delta) => self.traverse(id, delta),
             ToBrowser::Cursor(c) => {
                 if active {
-                    self.page_cursor = c;
+                    self.page_cursor = Pointer::from_css(&c);
                     self.update_cursor();
                 }
             }
@@ -1592,12 +1639,23 @@ impl App {
                     self.redraw();
                 }
             }
-            ToBrowser::Open { url, disposition } => self.on_open(id, url, disposition),
+            ToBrowser::Hint(t) => {
+                if let Some(hid) = self.host_of_tab(id).filter(|_| active).map(|h| h.id) {
+                    self.on_hint(hid, t);
+                }
+            }
+            ToBrowser::Open { url, disposition } => {
+                let hid = self.host_of_tab(id).map(|h| h.id);
+                if !hid.is_some_and(|h| self.on_outside(id, h, &url)) {
+                    self.on_open(id, url, disposition);
+                }
+            }
             ToBrowser::ComposeArea { x, y, w, h } => {
                 if active {
                     self.on_compose_area(x, y, w, h);
                 }
             }
+            ToBrowser::Unhandled(u) => self.on_unhandled(id, u),
             ToBrowser::Picker(ask) => {
                 if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
                     self.open_picker(id, hid, ask);
@@ -1608,7 +1666,12 @@ impl App {
                 url,
                 features,
                 gesture,
-            } => self.on_open_window(id, child, url, features, gesture),
+            } => {
+                if let Some(h) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_outside(id, h, &url);
+                }
+                self.on_open_window(id, child, url, features, gesture);
+            }
             ToBrowser::WindowOp { id: child, op } => self.shared.ask(windows::Request::WindowOp {
                 from: id,
                 child,
@@ -1623,41 +1686,35 @@ impl App {
                 }
             }
             ToBrowser::Copy(text) => {
-                rush_sys::clipboard_set(&text);
+                // Só depois de um gesto: quem manda copiar é a pessoa.
+                let gesture = Some(crate::policy::TRANSIENT);
+                let root = self.host_of_tab(id).map(|h| h.id);
+                if active && root.is_some_and(|h| crate::policy::activated(h, gesture)) {
+                    rush_sys::clipboard_set(&text);
+                }
             }
             ToBrowser::Devtools(text) => self.devtools_from_agent(id, &text),
             ToBrowser::Reader(text) => self.on_reader(id, &text),
-            ToBrowser::FindResult { current, total } => {
+            ToBrowser::Form(f) => self.on_form_state(id, f),
+            ToBrowser::Find(n) => {
                 if active {
-                    self.find_current = current;
-                    self.find_total = total;
-                    self.redraw();
+                    self.on_find_note(n);
                 }
             }
-            ToBrowser::ContextMenu {
-                id: req_id,
-                x,
-                y,
-                link,
-            } => {
-                if active && req_id == self.ctx_seq {
-                    let g = self.geom();
-                    let zoom = self.active_zoom();
-                    let (lw, lh) = self.logical_size();
-                    let sx = (g.card.x + x * zoom).clamp(8.0, (lw - 230.0).max(8.0));
-                    self.ctx_menu = Some(ContextMenuState {
-                        x: sx,
-                        y: g.card.y + y * zoom,
-                        page: (x, y),
-                        link,
-                        hover: None,
-                    });
-                    // Perto do fim da janela, sobe até caber.
-                    let h = self.context_menu_rect().map_or(0.0, |r| r.h);
-                    if let Some(m) = self.ctx_menu.as_mut() {
-                        m.y = m.y.clamp(8.0, (lh - h - 8.0).max(8.0));
-                    }
-                    self.redraw();
+            ToBrowser::Menu(a) => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_menu_ask(id, hid, &a);
+                }
+            }
+            ToBrowser::KeyFree(seq) => self.on_key_free(id, seq),
+            ToBrowser::SavedPage(f) => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_saved_page(hid, f);
+                }
+            }
+            ToBrowser::MenuFile(f) => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_menu_file(hid, f);
                 }
             }
             ToBrowser::Favicon {
@@ -1709,6 +1766,16 @@ impl App {
                     to_opener,
                 });
             }
+            ToBrowser::Dialog(a) => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_dialog(id, hid, a);
+                }
+            }
+            ToBrowser::BeforeUnloadDone { id: ask, block } => {
+                if let Some(hid) = self.host_of_tab(id).map(|h| h.id) {
+                    self.on_unload_done(id, hid, ask, block);
+                }
+            }
             // Respondidos pelo `Host` ou só do modo sem janela.
             ToBrowser::Hello { .. }
             | ToBrowser::Fetch { .. }
@@ -1722,9 +1789,11 @@ impl App {
             | ToBrowser::GetStorage { .. }
             | ToBrowser::SetStorage { .. }
             | ToBrowser::Pong(_)
+            | ToBrowser::UnloadGuard { .. }
             | ToBrowser::Panic(_)
             | ToBrowser::Captured { .. }
             | ToBrowser::MediaCommand { .. }
+            | ToBrowser::Typed(_)
             | ToBrowser::Cdm(_) => {}
             ToBrowser::Privileged(text) => self.on_privileged(id, text),
             ToBrowser::Printed { id: rid, result } => self.on_printed(id, rid, result),
@@ -1803,12 +1872,11 @@ impl App {
 
     fn focus_url(&mut self) {
         self.url_focus = true;
-        self.ctx_menu = None;
-        self.url_text = if self.tabs.is_empty() || self.tabs.active().url() == HOME {
-            String::new()
-        } else {
-            self.tabs.active().url().to_string()
-        };
+        self.x.menu = None;
+        let url = (!self.tabs.is_empty()).then(|| self.tabs.active().url());
+        // Aba nova, com qualquer das páginas: nada a apagar antes de digitar.
+        let url = url.filter(|u| !matches!(*u, HOME | "about:blank"));
+        self.url_text = url.unwrap_or("").to_string();
         self.url_cursor = self.url_text.len();
         self.url_anchor = 0;
         self.end_compose();
@@ -1875,8 +1943,11 @@ impl App {
         self.url_text.len()
     }
 
-    fn record_history(&mut self, url: &str, title: &str) {
-        if url.is_empty()
+    fn record_history(&mut self, id: TabId, url: &str, title: &str) {
+        let tab = self.tabs.get(id).and_then(|t| t.content.as_ref());
+        // O que não abriu não foi visitado.
+        if tab.is_some_and(|c| c.failed.is_some())
+            || url.is_empty()
             || url.starts_with("about:")
             || url.starts_with(crate::view_source::SCHEME)
         {
@@ -1973,28 +2044,11 @@ impl App {
                 self.url_cursor = self.url_text.len();
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") => {
-                if let Some(sel) = self.url_selected_text() {
-                    rush_sys::clipboard_set(sel);
-                }
+                self.url_copy(false);
                 return false;
             }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => {
-                if let Some(sel) = self.url_selected_text().map(str::to_string) {
-                    rush_sys::clipboard_set(&sel);
-                    self.url_delete_selection();
-                    changed = Some(false);
-                }
-            }
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
-                if let Some(clip) = rush_sys::clipboard_get() {
-                    let clean: String = clip.chars().filter(|ch| !ch.is_control()).collect();
-                    self.url_delete_selection();
-                    self.url_text.insert_str(self.url_cursor, &clean);
-                    self.url_cursor += clean.len();
-                    self.url_anchor = self.url_cursor;
-                    changed = Some(true);
-                }
-            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => self.url_copy(true),
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => self.url_paste(),
             _ => {
                 let Some(text) = ev.text.as_ref().filter(|_| !ctrl) else {
                     return false;
@@ -2075,22 +2129,25 @@ impl App {
     }
 
     fn update_cursor(&self) {
-        if let Some(w) = &self.win {
-            if let Some(icon) = self.shot_cursor() {
-                w.window.set_cursor(icon);
-                return;
-            }
-            let icon = match self.hover {
-                Hit::Url => CursorIcon::Text,
-                Hit::Page => match self.page_cursor {
-                    Cursor::Pointer => CursorIcon::Pointer,
-                    Cursor::Text => CursorIcon::Text,
-                    Cursor::Default => CursorIcon::Default,
-                },
-                Hit::None | Hit::Top(topbar::TopHit::Drag) => CursorIcon::Default,
-                _ => CursorIcon::Pointer,
-            };
-            w.window.set_cursor(icon);
+        let icon = self.shot_cursor().unwrap_or(match self.hover {
+            Hit::Page => return self.show_cursor(self.page_cursor),
+            Hit::Url => CursorIcon::Text,
+            Hit::None | Hit::Top(topbar::TopHit::Drag) => CursorIcon::Default,
+            _ => CursorIcon::Pointer,
+        });
+        self.show_cursor(Pointer::Icon(icon));
+    }
+
+    fn show_cursor(&self, c: Pointer) {
+        let Some(w) = &self.win else { return };
+        let hide = c == Pointer::Hidden;
+        if self.cursor_hidden.replace(hide) != hide {
+            w.window.set_cursor_visible(!hide);
+        }
+        let Pointer::Icon(icon) = c else { return };
+        match self.shared.cursor(icon, self.scale) {
+            Some(own) => w.window.set_cursor(own),
+            None => w.window.set_cursor(icon),
         }
     }
 
@@ -2105,32 +2162,12 @@ impl App {
         if self.shot_mouse_move(x, y) {
             return;
         }
-        if self.ctx_menu.is_none() && self.devtools_mouse_move(x, y) {
+        if self.devtools_mouse_move(x, y) {
             return;
         }
         if self.url_drag && self.url_focus {
             self.url_cursor = self.url_index_at_x(x);
             self.redraw();
-            return;
-        }
-        if let Some(menu_r) = self.context_menu_rect() {
-            let mut new_hover = None;
-            if menu_r.contains(x, y) {
-                let items = self.context_menu_items();
-                let rel_y = y - (menu_r.y + 6.0);
-                if rel_y >= 0.0 {
-                    let idx = (rel_y / 30.0) as usize;
-                    if idx < items.len() && items[idx].enabled {
-                        new_hover = Some(idx);
-                    }
-                }
-            }
-            if let Some(m) = self.ctx_menu.as_mut() {
-                if m.hover != new_hover {
-                    m.hover = new_hover;
-                    self.redraw();
-                }
-            }
             return;
         }
         if let Some(ac_r) = self.autocomplete_rect() {
@@ -2142,6 +2179,9 @@ impl App {
                 }
                 return;
             }
+        }
+        if self.bar_move(x) {
+            return;
         }
         let zoom = self.active_zoom();
         if let Some(drag_off) = self.scroll_drag {
@@ -2174,7 +2214,9 @@ impl App {
         }
         let hit = self.hit(x, y);
         let card = self.geom().card;
-        if hit == Hit::Page {
+        // Com um botão apertado na página, ela segue o ponteiro até soltar,
+        // mesmo fora dela (arrastar uma barra, `setPointerCapture`).
+        if hit == Hit::Page || self.page_mouse_down {
             self.mouse_in_page = true;
             self.send_input(
                 InputEvent::MouseMove {
@@ -2221,33 +2263,11 @@ impl App {
         if self.top_click(button) {
             return;
         }
-        if self.ctx_menu.is_none() && (self.x_click(button) || self.shot_click(button)) {
+        if self.x_click(button) || self.shot_click(button) {
             return;
         }
-        if self.ctx_menu.is_none() && self.devtools_click(button) {
+        if self.devtools_click(button) {
             return;
-        }
-        if let Some(menu_r) = self.context_menu_rect() {
-            if button == MouseButton::Left && menu_r.contains(x, y) {
-                let items = self.context_menu_items();
-                let rel_y = y - (menu_r.y + 6.0);
-                let idx = (rel_y / 30.0).max(0.0) as usize;
-                let action = items
-                    .get(idx)
-                    .filter(|it| it.enabled)
-                    .map(|it| it.action.clone());
-                self.ctx_menu = None;
-                if let Some(act) = action {
-                    self.run_context_action(act);
-                }
-                self.redraw();
-                return;
-            }
-            self.ctx_menu = None;
-            self.redraw();
-            if button != MouseButton::Right {
-                return;
-            }
         }
         if button == MouseButton::Left {
             if let Some(ac_r) = self.autocomplete_rect() {
@@ -2258,20 +2278,8 @@ impl App {
                     return;
                 }
             }
-            if let Some(fb) = self.find_bar_rect() {
-                if fb.contains(x, y) {
-                    let btn_prev = Rect::new(fb.right() - 78.0, fb.y + 6.0, 22.0, 26.0);
-                    let btn_next = Rect::new(fb.right() - 54.0, fb.y + 6.0, 22.0, 26.0);
-                    let btn_close = Rect::new(fb.right() - 28.0, fb.y + 6.0, 22.0, 26.0);
-                    if btn_prev.contains(x, y) {
-                        self.send_find(false, true);
-                    } else if btn_next.contains(x, y) {
-                        self.send_find(true, true);
-                    } else if btn_close.contains(x, y) {
-                        self.close_find();
-                    }
-                    return;
-                }
+            if self.find_click(x, y) {
+                return;
             }
         }
         let hit = self.hit(x, y);
@@ -2299,6 +2307,10 @@ impl App {
                 true,
             );
         };
+        if let Some(b) = wheel::side_button(button) {
+            self.side_press(b, hit == Hit::Page);
+            return;
+        }
         if button == MouseButton::Middle {
             match hit {
                 Hit::Tab(i) | Hit::TabClose(i) => self.close_tab(i),
@@ -2319,20 +2331,11 @@ impl App {
                 page_click(self, Button::Right);
                 return;
             }
+            if hit == Hit::Url {
+                return self.open_url_menu();
+            }
             if hit == Hit::Page && !self.tabs.is_empty() {
                 page_click(self, Button::Right);
-                self.ctx_seq = self.ctx_seq.wrapping_add(1);
-                let id = self.ctx_seq;
-                let px = (x - card.x) / zoom;
-                let py = (y - card.y) / zoom;
-                if let Some(c) = self.tabs.active_mut().content.as_mut() {
-                    // Sobre um quadro, quem sabe do link e da seleção é ele.
-                    if let Some((h, x, y)) = c.frames.context_target(px, py) {
-                        h.send(&ToRenderer::ContextQuery { id, x, y });
-                    } else if let Some(h) = &c.host {
-                        h.send(&ToRenderer::ContextQuery { id, x: px, y: py });
-                    }
-                }
             }
             return;
         }
@@ -2361,6 +2364,9 @@ impl App {
                     }
                     return;
                 }
+            }
+            if self.bar_press(x, y) {
+                return;
             }
         }
         if hit != Hit::Url && self.url_focus {
@@ -2433,6 +2439,10 @@ impl App {
         if button == MouseButton::Middle {
             self.release_autoscroll();
         }
+        if let Some(b) = wheel::side_button(button) {
+            self.side_release(b);
+            return;
+        }
         if self.devtools_release(button) {
             return;
         }
@@ -2442,7 +2452,7 @@ impl App {
                 if self.drag_release() {
                     return;
                 }
-                if self.scroll_drag.take().is_some() {
+                if self.scroll_drag.take().is_some() || self.bar_release() {
                     return;
                 }
                 Button::Left
@@ -2459,6 +2469,10 @@ impl App {
             let card = self.geom().card;
             let zoom = self.active_zoom();
             let mods = self.page_mods();
+            // Quem abre o menu é a página, se não o cancelar.
+            if b == Button::Right {
+                self.expect_menu(false);
+            }
             self.send_input(
                 InputEvent::MouseUp {
                     x: (x - card.x) / zoom,
@@ -2476,7 +2490,7 @@ impl App {
             return;
         }
         if ev.state == ElementState::Released {
-            if !self.url_focus && !self.find_open {
+            if !self.url_focus && !self.find.typing() {
                 if let Some(key) = key_name(&ev.logical_key) {
                     let mods = self.page_mods();
                     let code = format!("{:?}", ev.physical_key);
@@ -2509,19 +2523,19 @@ impl App {
             Key::Named(NamedKey::Escape) if self.fullscreen.is_some() => {
                 return self.set_fullscreen(None);
             }
-            Key::Named(NamedKey::F3) if self.find_open => {
-                self.send_find(!shift, true);
+            Key::Named(NamedKey::F3) => {
+                if self.find.open {
+                    self.send_find(!shift, true);
+                } else {
+                    self.open_find();
+                }
                 return;
             }
             Key::Named(NamedKey::Escape) if self.print_shown() && !self.url_focus => {
                 return self.close_print();
             }
             Key::Named(NamedKey::Escape) => {
-                if self.ctx_menu.take().is_some() {
-                    self.redraw();
-                    return;
-                }
-                if self.find_open && !self.url_focus {
+                if self.find.open && !self.url_focus {
                     self.close_find();
                     return;
                 }
@@ -2563,7 +2577,7 @@ impl App {
             }
             return;
         }
-        if self.find_open {
+        if self.find.typing() {
             if self.find_key(&ev) {
                 self.redraw();
             }
@@ -2585,6 +2599,9 @@ impl App {
             let mods = self.page_mods();
             let code = format!("{:?}", ev.physical_key);
             let text = ev.text.as_deref().unwrap_or("").to_string();
+            if key == "ContextMenu" || (key == "F10" && shift) {
+                self.expect_menu(true);
+            }
             self.send_input(
                 InputEvent::KeyDown {
                     key,
@@ -2632,6 +2649,7 @@ impl App {
             self.full = true;
         }
         self.sync_visibility();
+        self.restore_behind();
         if self.ui_anim.is_sliding() {
             // O cartão está deslizando: a posição muda a cada quadro.
             self.full = true;
@@ -2765,7 +2783,7 @@ impl App {
             p.rrect(card, radius, Color::WHITE);
         }
         // A página: vem pronta do renderer.
-        if self.page_valid && self.crashed().is_none() {
+        if self.page_valid && self.crashed().is_none() && !self.page_covered() {
             raster::blit(
                 &self.page_px,
                 self.page_size.0,
@@ -2842,7 +2860,9 @@ impl App {
 
         if let Some(reason) = content.and_then(|c| c.crashed.as_deref()) {
             self.paint_crash(p, card, reason);
-        } else if let (Some(tab), Some(c), true) = (tab, content, self.page_valid) {
+        } else if let (Some(tab), Some(c), true) =
+            (tab, content, self.page_valid && !self.page_covered())
+        {
             // Barra de rolagem fina, só quando há o que rolar.
             let view_h = card.h / c.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
             if c.page_h > view_h + 0.5 {
@@ -2856,10 +2876,16 @@ impl App {
                     2.0,
                     Color::rgba(0, 0, 0, 70),
                 );
+                self.paint_find_marks(p, card);
+                p.c.set_clip(clip);
+            }
+            if c.across.0 > card.w / c.zoom + 0.5 {
+                p.c.set_clip(phys.intersect(&clip));
+                self.paint_bar(p, card, card.w / c.zoom);
                 p.c.set_clip(clip);
             }
             self.devtools_paint_paused(p, card);
-        } else if tab.is_some_and(|t| t.loading) {
+        } else if tab.is_some_and(|t| t.loading) && !self.page_covered() {
             let f = FontSpec::new(13.0);
             let msg = "Carregando…";
             let tw = p.measure(msg, f);
@@ -3100,16 +3126,20 @@ impl App {
             };
             let color = if t.url() == HOME { th.dim } else { th.text };
             let mut x = url.x + pad;
-            if t.url().starts_with("https://") && site.suspect.is_none() {
+            let conn = self.connection(t);
+            if conn == connection::Conn::Secure && site.suspect.is_none() {
                 x += self.paint_lock(p, x, url.y + url.h / 2.0, now);
-            } else if t.url().starts_with("http") {
-                // Conexão não segura, ou nome que imita outro site: aviso
-                // âmbar (abre o painel do site).
+            } else if let Some(icon) = conn.icon() {
+                // Nome que imita outro site vale o aviso da conexão ruim.
+                let (icon, col) = match site.suspect {
+                    Some(_) => (Icon::Warning, th.danger()),
+                    None => (icon, conn.color(&th)),
+                };
                 icons::draw(
                     p,
-                    Icon::Warning,
+                    icon,
                     Rect::new(x - 1.0, url.y + url.h / 2.0 - 7.5, 15.0, 15.0),
-                    th.warning(),
+                    col,
                     &icons::IconState::IDLE,
                     now,
                 );
@@ -3118,25 +3148,8 @@ impl App {
             let show_star = m.show_bookmark && !t.url().starts_with("about:");
             let star_w = if show_star { 26.0 } else { 0.0 }
                 + self.badges(g).iter().map(|(_, r)| r.w).sum::<f32>();
-            let zoom = self.active_zoom();
-            let zoom_badge =
-                ((zoom - 1.0).abs() > 0.01).then(|| format!("{}%", (zoom * 100.0).round() as u32));
-            let badge_w = zoom_badge
-                .as_ref()
-                .map_or(0.0, |b| p.measure(b, FontSpec::new(11.0)) + 16.0);
-            let text = p.ellipsize(
-                &shown,
-                f,
-                (url.right() - pad - x - badge_w - star_w).max(20.0),
-            );
+            let text = p.ellipsize(&shown, f, (url.right() - pad - x - star_w).max(20.0));
             p.text_in(url, x, &text, f, color);
-            if let Some(zb) = zoom_badge {
-                let zf = FontSpec::new(11.0);
-                let bw = p.measure(&zb, zf) + 10.0;
-                let br = Rect::new(url.right() - pad - bw - star_w + 4.0, url.y + 9.0, bw, 20.0);
-                p.rrect(br, 6.0, th.active);
-                p.text_in(br, br.x + 5.0, &zb, zf, th.text);
-            }
             if show_star {
                 self.paint_bookmark_star(p, g, now);
             }
@@ -3152,8 +3165,9 @@ impl App {
         self.paint_tab_drag(p, g);
         self.paint_side(p, g, now);
 
-        // Rodapé com diagnóstico (medir é parte do projeto).
-        if let Some(c) = tab.and_then(|t| t.content.as_ref()) {
+        // Medições da página (Configurações > Desempenho).
+        let stats = tab.filter(|_| g.m.show_stats);
+        if let Some(c) = stats.and_then(|t| t.content.as_ref()) {
             let st = &c.stats;
             let mem = c
                 .host
@@ -3203,21 +3217,23 @@ fn tab_title(title: &str, url: &str) -> String {
     }
 }
 
+/// O documento é uma página, e não um arquivo que se mostra?
+fn is_html(content_type: &str) -> bool {
+    let m = content_type.split(';').next().unwrap_or("").trim();
+    m.is_empty()
+        || m.eq_ignore_ascii_case("text/html")
+        || m.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
 /// O que uma página pode pedir para abrir: nada de `javascript:`, `data:`
 /// nem esquemas estranhos no topo.
-fn navigable(url: &str) -> bool {
+pub fn navigable(url: &str) -> bool {
     let l = url.to_ascii_lowercase();
     l.starts_with("http://")
         || l.starts_with("https://")
         || l.starts_with("file:")
         || l == "about:home"
         || l == "about:blank"
-}
-
-/// [`navigable`] para os testes de outros módulos.
-#[cfg(test)]
-pub fn navigable_for_test(url: &str) -> bool {
-    navigable(url)
 }
 
 fn crash_button(card: Rect) -> Rect {
@@ -3297,9 +3313,14 @@ impl App {
         // Notificações, pulso dos downloads e painéis: o próprio prazo.
         let extra = [
             self.extras_deadline(),
+            self.fs_note_deadline(),
+            self.tip_deadline(),
             self.shot_deadline(),
             self.fill_deadline(),
             self.picker_deadline(),
+            self.side_deadline(),
+            self.zoom_deadline(),
+            self.dialogs_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -3329,6 +3350,7 @@ impl App {
                 url,
                 result,
             } => self.on_fetched(tab, seq, url, result),
+            UserEvent::Login { tab, seq, wanted } => self.on_login(tab, Some(seq), wanted),
             UserEvent::Notice(n) => self.on_notice(n),
             UserEvent::Host { id, ev } => self.on_host(id, ev),
             UserEvent::Print(ev) => self.on_print_event(ev),
@@ -3357,6 +3379,7 @@ impl App {
                     h.send(&ToRenderer::FilePicked { id, files });
                 }
             }
+            UserEvent::SavePage { tab, nav, path } => self.save_page_to(tab, nav, path),
             UserEvent::PrivilegedReply { tab, text } => self.send_privileged(tab, text),
             UserEvent::Shot(_, d) => self.on_shot_done(d),
             // Do conjunto das janelas, não de uma.
@@ -3365,12 +3388,22 @@ impl App {
     }
 
     fn on_window_event(&mut self, event: WindowEvent) {
+        if matches!(
+            event,
+            WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Focused(false)
+        ) {
+            self.dismiss_tip();
+        }
         match event {
             WindowEvent::CloseRequested => self.request_close_window(),
             WindowEvent::Resized(_) => {
                 self.note_bounds();
                 self.close_fill_menu();
                 self.close_picker();
+                self.x.reveal = true;
                 self.redraw();
             }
             WindowEvent::Moved(_) => self.note_bounds(),
@@ -3398,6 +3431,8 @@ impl App {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.top_mouse_left();
+                self.show_cursor(Pointer::DEFAULT);
+                self.zoom_move(-1.0, -1.0);
                 if self.mouse_in_page {
                     self.mouse_in_page = false;
                     self.send_input(InputEvent::MouseLeave, false);
@@ -3435,11 +3470,12 @@ impl App {
                 self.stop_autoscroll();
                 // Roda com "dentes": rolagem animada. Trackpad (pixels): o
                 // sistema já suaviza, então vai direto.
-                let (dy, smooth) = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (-y * WHEEL_STEP, true),
-                    MouseScrollDelta::PixelDelta(p) => (-(p.y as f32) / self.scale, false),
+                let s = self.scale;
+                let (dx, dy, smooth) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-x * WHEEL_STEP, -y * WHEEL_STEP, true),
+                    MouseScrollDelta::PixelDelta(p) => (-p.x as f32 / s, -p.y as f32 / s, false),
                 };
-                self.on_wheel(dy, smooth);
+                self.on_wheel(dx, dy, smooth);
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -3454,15 +3490,22 @@ impl App {
 
 impl App {
     /// Roda do mouse: captura de tela, painel ou página, nessa ordem.
-    fn on_wheel(&mut self, dy: f32, smooth: bool) {
-        if self.picker_wheel(dy) || self.fill_wheel(dy) {
+    fn on_wheel(&mut self, dx: f32, dy: f32, smooth: bool) {
+        if self.menu_wheel(dy)
+            || self.picker_wheel(dy)
+            || self.fill_wheel(dy)
+            || self.sheet_wheel(dy)
+        {
             return;
         }
-        if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dy, smooth) {
+        if self.shot_wheel(dy) || self.finder_wheel(dy) || self.devtools_wheel(dx, dy, smooth) {
+            return;
+        }
+        if self.sidebar_wheel(dy, smooth) {
             return;
         }
         if self.hit(self.mouse.0, self.mouse.1) == Hit::Page {
-            self.send_input(InputEvent::Wheel { dy, smooth }, true);
+            self.page_wheel(dx, dy, smooth);
         }
     }
 
@@ -3505,20 +3548,6 @@ impl App {
         if let Some(at) = self.latency_from.take() {
             self.input_ms = at.elapsed().as_secs_f32() * 1000.0;
         }
-    }
-}
-
-/// Ícone de um item do menu de contexto.
-#[allow(unreachable_patterns)]
-fn context_icon(a: &ContextAction) -> Option<Icon> {
-    match a {
-        ContextAction::OpenLinkNewTab(_) => Some(Icon::NewWindow),
-        ContextAction::CopyLink(_) => Some(Icon::Link),
-        ContextAction::Back => Some(Icon::Back),
-        ContextAction::Forward => Some(Icon::Forward),
-        ContextAction::Reload => Some(Icon::Reload),
-        ContextAction::Screenshot => Some(Icon::Screenshot),
-        _ => None,
     }
 }
 
@@ -3572,8 +3601,10 @@ impl App {
         // Interface do navegador desenhada sobre o cartão.
         let occluders: Vec<[f32; 4]> = [
             self.find_bar_rect(),
+            self.fs_note_rect(),
+            self.tip_rect(),
             self.autocomplete_rect(),
-            self.context_menu_rect(),
+            self.menu_area(),
             // Na captura o vídeo protegido aparece como vai sair: preto.
             self.shot.as_ref().map(|_| g.card),
             self.autoscroll_rect(),
@@ -3600,343 +3631,19 @@ impl App {
     }
 }
 
-#[derive(Clone)]
-enum ContextAction {
-    OpenLinkNewTab(String),
-    OpenLinkNewWindow(String),
-    OpenLinkPrivate(String),
-    CopyLink(String),
-    Back,
-    Forward,
-    Reload,
-    Screenshot,
-    ViewSource,
-    Inspect(f32, f32),
-}
-
-struct ContextItem {
-    label: &'static str,
-    enabled: bool,
-    action: ContextAction,
-}
-
 impl App {
-    fn find_bar_rect(&self) -> Option<Rect> {
-        if !self.find_open {
-            return None;
-        }
-        let card = self.geom().card;
-        let w = 310.0f32.min((card.w - 24.0).max(180.0));
-        Some(Rect::new(card.right() - w - 12.0, card.y + 12.0, w, 38.0))
-    }
-
-    fn context_menu_items(&self) -> Vec<ContextItem> {
-        let Some(menu) = &self.ctx_menu else {
-            return Vec::new();
-        };
-        let tab = (!self.tabs.is_empty()).then(|| self.tabs.active());
-        let can_back = tab.is_some_and(|t| t.history.can_back());
-        let can_fwd = tab.is_some_and(|t| t.history.can_forward());
-        let mut items = Vec::new();
-        if let Some(link) = &menu.link {
-            items.push(ContextItem {
-                label: "Abrir link em nova aba",
-                enabled: true,
-                action: ContextAction::OpenLinkNewTab(link.clone()),
-            });
-            items.push(ContextItem {
-                label: "Abrir link em nova janela",
-                enabled: true,
-                action: ContextAction::OpenLinkNewWindow(link.clone()),
-            });
-            items.push(ContextItem {
-                label: "Abrir link em janela privada",
-                enabled: true,
-                action: ContextAction::OpenLinkPrivate(link.clone()),
-            });
-            items.push(ContextItem {
-                label: "Copiar endereço do link",
-                enabled: true,
-                action: ContextAction::CopyLink(link.clone()),
-            });
-            if let Some(clean) = rush_net::tracking::strip(link) {
-                items.push(ContextItem {
-                    label: "Copiar link sem rastreamento",
-                    enabled: true,
-                    action: ContextAction::CopyLink(clean),
-                });
-            }
-        }
-        items.push(ContextItem {
-            label: "Voltar",
-            enabled: can_back,
-            action: ContextAction::Back,
-        });
-        items.push(ContextItem {
-            label: "Avançar",
-            enabled: can_fwd,
-            action: ContextAction::Forward,
-        });
-        items.push(ContextItem {
-            label: "Recarregar",
-            enabled: true,
-            action: ContextAction::Reload,
-        });
-        items.push(ContextItem {
-            label: "Capturar tela",
-            enabled: self.page_valid && self.crashed().is_none(),
-            action: ContextAction::Screenshot,
-        });
-        items.push(ContextItem {
-            label: "Ver código-fonte",
-            enabled: tab.is_some_and(|t| crate::view_source::available(t.url())),
-            action: ContextAction::ViewSource,
-        });
-        items.push(ContextItem {
-            label: "Inspecionar",
-            enabled: true,
-            action: ContextAction::Inspect(menu.page.0, menu.page.1),
-        });
-        items
-    }
-
-    fn context_menu_rect(&self) -> Option<Rect> {
-        let menu = self.ctx_menu.as_ref()?;
-        let items = self.context_menu_items();
-        let h = items.len() as f32 * 30.0 + 12.0;
-        Some(Rect::new(menu.x, menu.y, 220.0, h))
-    }
-
-    fn run_context_action(&mut self, action: ContextAction) {
-        match action {
-            ContextAction::OpenLinkNewTab(url) => {
-                if navigable(&url) {
-                    self.new_tab(&url, true);
-                }
-            }
-            ContextAction::OpenLinkNewWindow(url) => {
-                if navigable(&url) {
-                    self.shared.ask(windows::Request::NewWindow(vec![url]));
-                }
-            }
-            ContextAction::OpenLinkPrivate(url) => {
-                if navigable(&url) {
-                    self.shared.ask(windows::Request::Private(vec![url]));
-                }
-            }
-            ContextAction::CopyLink(url) => rush_sys::clipboard_set(&url),
-            ContextAction::Back => self.back(),
-            ContextAction::Forward => self.forward(),
-            ContextAction::Reload => self.reload(),
-            ContextAction::Screenshot => self.toggle_shot(),
-            ContextAction::ViewSource => self.open_view_source(),
-            ContextAction::Inspect(x, y) => self.devtools_inspect_at(x, y),
-        }
-    }
-
-    fn send_find(&mut self, forward: bool, step: bool) {
-        if self.tabs.is_empty() {
-            return;
-        }
-        let query = self.find_query.clone();
-        if let Some(h) = self
-            .tabs
-            .active_mut()
-            .content
-            .as_mut()
-            .and_then(|c| c.host.as_mut())
-        {
-            h.send(&ToRenderer::Find {
-                query,
-                forward,
-                step,
-            });
-        }
-    }
-
-    fn close_find(&mut self) {
-        self.find_open = false;
-        self.find_current = 0;
-        self.find_total = 0;
-        if !self.tabs.is_empty() {
-            if let Some(h) = self
-                .tabs
-                .active_mut()
-                .content
-                .as_mut()
-                .and_then(|c| c.host.as_mut())
-            {
-                h.send(&ToRenderer::Find {
-                    query: String::new(),
-                    forward: true,
-                    step: false,
-                });
-            }
-        }
-        self.redraw();
-    }
-
-    fn find_key(&mut self, ev: &KeyEvent) -> bool {
-        let ctrl = self.mods.control_key() || self.mods.super_key();
-        let shift = self.mods.shift_key();
-        let mut changed = false;
-        match &ev.logical_key {
-            Key::Named(NamedKey::Enter) => {
-                self.send_find(!shift, true);
-                return false;
-            }
-            Key::Named(NamedKey::Escape) => {
-                self.close_find();
-                return false;
-            }
-            Key::Named(NamedKey::Backspace) => {
-                if let Some((i, _)) = self.find_query[..self.find_cursor]
-                    .char_indices()
-                    .next_back()
-                {
-                    self.find_query.replace_range(i..self.find_cursor, "");
-                    self.find_cursor = i;
-                    changed = true;
-                }
-            }
-            Key::Named(NamedKey::Delete) => {
-                if let Some(ch) = self.find_query[self.find_cursor..].chars().next() {
-                    let end = self.find_cursor + ch.len_utf8();
-                    self.find_query.replace_range(self.find_cursor..end, "");
-                    changed = true;
-                }
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                if let Some((i, _)) = self.find_query[..self.find_cursor]
-                    .char_indices()
-                    .next_back()
-                {
-                    self.find_cursor = i;
-                }
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                if let Some(ch) = self.find_query[self.find_cursor..].chars().next() {
-                    self.find_cursor += ch.len_utf8();
-                }
-            }
-            Key::Named(NamedKey::Home) => self.find_cursor = 0,
-            Key::Named(NamedKey::End) => self.find_cursor = self.find_query.len(),
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
-                if let Some(clip) = rush_sys::clipboard_get() {
-                    let clean: String = clip.chars().filter(|ch| !ch.is_control()).collect();
-                    self.find_query.insert_str(self.find_cursor, &clean);
-                    self.find_cursor += clean.len();
-                    changed = true;
-                }
-            }
-            _ => {
-                let Some(text) = ev.text.as_ref().filter(|_| !ctrl) else {
-                    return false;
-                };
-                let insert: String = text.chars().filter(|c| !c.is_control()).collect();
-                if insert.is_empty() {
-                    return false;
-                }
-                self.find_query.insert_str(self.find_cursor, &insert);
-                self.find_cursor += insert.len();
-                changed = true;
-            }
-        }
-        if changed {
-            self.send_find(true, false);
-        }
-        true
-    }
-
     fn paint_overlays(&self, p: &mut Painter, _g: &Geom) {
-        let th = self.cfg.theme;
         let now = Instant::now();
         // 1. Autocomplete dropdown da barra de endereço.
         self.paint_omnibox(p);
 
         // 2. Barra flutuante de busca na página (Ctrl+F).
-        if let Some(fb) = self.find_bar_rect() {
-            p.rrect(
-                Rect::new(fb.x - 1.0, fb.y - 1.0, fb.w + 2.0, fb.h + 2.0),
-                11.0,
-                th.outline,
-            );
-            p.rrect(fb, 10.0, th.popup);
-            let f = FontSpec::new(12.5);
-            let count = if self.find_query.is_empty() {
-                String::new()
-            } else {
-                format!("{} / {}", self.find_current, self.find_total)
-            };
-            let cf = FontSpec::new(11.5);
-            let cw = if count.is_empty() {
-                0.0
-            } else {
-                p.measure(&count, cf) + 8.0
-            };
-            let text_w = (fb.w - 112.0 - cw).max(40.0);
-            let tx = fb.x + 30.0;
-            let phys = Rect::new(tx * p.s, fb.y * p.s, text_w * p.s, fb.h * p.s);
-            p.c.set_clip(phys);
-            let before = p.measure(&self.find_query[..self.find_cursor], f);
-            let shift = (before - text_w + 4.0).max(0.0);
-            if self.find_query.is_empty() {
-                p.text_in(fb, tx, "Localizar na página…", f, th.dim);
-            } else {
-                p.text_in(fb, tx - shift, &self.find_query, f, th.text);
-            }
-            let cx = tx + before - shift;
-            p.rect(Rect::new(cx, fb.y + 9.0, 1.2, fb.h - 18.0), th.accent);
-            p.c.reset_clip();
-            if !count.is_empty() {
-                p.text_in(fb, fb.right() - 82.0 - cw, &count, cf, th.dim);
-            }
-            self.paint_find_icons(p, fb, now);
-        }
+        self.paint_find(p, now);
+        self.paint_fs_note(p);
 
-        // 4. Menu de contexto (botão direito).
-        if let Some(menu_r) = self.context_menu_rect() {
-            let items = self.context_menu_items();
-            let hover = self.ctx_menu.as_ref().and_then(|m| m.hover);
-            p.rrect(
-                Rect::new(
-                    menu_r.x - 1.0,
-                    menu_r.y - 1.0,
-                    menu_r.w + 2.0,
-                    menu_r.h + 2.0,
-                ),
-                10.0,
-                th.outline,
-            );
-            p.rrect(menu_r, 9.0, th.popup);
-            let f = FontSpec::new(12.5);
-            for (i, item) in items.iter().enumerate() {
-                let row = Rect::new(
-                    menu_r.x + 5.0,
-                    menu_r.y + 6.0 + i as f32 * 30.0,
-                    menu_r.w - 10.0,
-                    28.0,
-                );
-                if hover == Some(i) && item.enabled {
-                    p.rrect(row, 6.0, th.active);
-                }
-                let col = if item.enabled {
-                    th.text
-                } else {
-                    Color::rgba(th.dim.r, th.dim.g, th.dim.b, 95)
-                };
-                let icon = context_icon(&item.action);
-                if let Some(icon) = icon {
-                    let ic = if item.enabled { th.dim } else { col };
-                    let ic = if hover == Some(i) { th.text } else { ic };
-                    self.paint_menu_icon(p, row, i, icon, ic, now);
-                }
-                p.text_in(row, row.x + 34.0, item.label, f, col);
-            }
-        }
-
-        // 5. Cartão de permissão, pop-ups, editor de favorito, painéis.
+        // 3. Cartão de permissão, pop-ups, editor de favorito, painéis.
         self.paint_extras(p);
+        self.paint_tip(p);
     }
 }
 
@@ -4015,31 +3722,7 @@ mod tests {
     }
 
     #[test]
-    fn discard_policy_evicts_lru_over_3_background_tabs_and_preserves_history() {
-        // 4 abas em segundo plano (excede o teto de 3): escolhe a de menor last_active.
-        let bg = vec![
-            (0, 10, 20 << 20),
-            (1, 5, 20 << 20),
-            (2, 30, 20 << 20),
-            (4, 20, 20 << 20),
-        ];
-        assert_eq!(
-            pick_discard_victim(&bg, 100 << 20, DEFAULT_MAX_BG_TABS, DEFAULT_MAX_MB),
-            Some(1)
-        );
-        // Com 3 abas em segundo plano e dentro do orçamento de 512 MB: não descarta.
-        let ok = vec![(0, 10, 20 << 20), (2, 30, 20 << 20), (4, 20, 20 << 20)];
-        assert_eq!(
-            pick_discard_victim(&ok, 100 << 20, DEFAULT_MAX_BG_TABS, DEFAULT_MAX_MB),
-            None
-        );
-        // Com 3 abas em segundo plano mas acima de 512 MB: descarta a LRU (índice 0).
-        assert_eq!(
-            pick_discard_victim(&ok, 600 << 20, DEFAULT_MAX_BG_TABS, DEFAULT_MAX_MB),
-            Some(0)
-        );
-
-        // Verifica que Tab<TabContent> preserva URL, histórico e scroll_y ao descartar.
+    fn sleeping_tab_keeps_history_and_scroll() {
         let mut tabs = Tabs::<TabContent>::new();
         let id = tabs.open();
         {
@@ -4049,23 +3732,9 @@ mod tests {
             t.scroll_y = 240.0;
             t.title = "Página B".into();
             t.content = Some(TabContent {
-                article: false,
-                host: None,
-                next: None,
-                shown: false,
                 page_h: 1200.0,
-                stats: PageStats::default(),
-                crashed: None,
-                hung: false,
                 discarded: true,
-                last_active: 1,
-                zoom: 1.0,
-                favicon: None,
-                opener: None,
-                child_no: 0,
-                videos: Vec::new(),
-                devtools: None,
-                frames: Default::default(),
+                ..TabContent::fresh(1, 1.0)
             });
         }
         let t = tabs.get_mut(id).unwrap();

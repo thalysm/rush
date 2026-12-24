@@ -1252,7 +1252,11 @@ impl<'a> Lay<'a> {
         let outer_line = std::mem::replace(&mut self.line_of, line);
 
         let strut = self.line_h(cs);
-        let indent = cs.inh().text_indent.map_or(0.0, |l| l.or_zero(w));
+        let mut indent = cs.inh().text_indent.map_or(0.0, |l| l.or_zero(w));
+        if self.inside == Some(container) {
+            let m = self.marker_of(container, cs);
+            indent += m.map_or(0.0, |m| m.w + m.gap);
+        }
         let limit = self.balance(cs, &mut run, y, w, indent);
         let max_lines = cs
             .ext()
@@ -1750,7 +1754,21 @@ impl<'a> Lay<'a> {
             TextAlign::Center | TextAlign::BlockCenter => ((avail - line.w) / 2.0).max(0.0),
             TextAlign::Right => (avail - line.w).max(0.0),
         };
-        let x = x + off;
+        let mut x = x + off;
+        // Marcador `inside`: no começo da linha, que o recuo abriu.
+        if !empty && self.inside == Some(self.line_of.0) {
+            self.inside = None;
+            if let Some(m) = self.marker_of(self.line_of.0, cs) {
+                let room = m.w + m.gap;
+                let at = if rtl {
+                    x -= room;
+                    x + line.w + m.gap
+                } else {
+                    x - room
+                };
+                self.paint_marker(cs, m, at, y + a0);
+            }
+        }
         let bidi = rtl
             || line.frags.iter().any(|f| match &f.kind {
                 FragKind::Text { text, s, .. } => {
@@ -1902,7 +1920,12 @@ impl<'a> Lay<'a> {
         let (mut min, mut max) = (0.0f32, 0.0f32);
         // Linha e trecho indivisível atuais; `gap`: espaços à espera de
         // conteúdo.
-        let (mut line, mut seg, mut gap) = (0.0f32, 0.0f32, 0.0f32);
+        let lead = if self.marks_inside(cs) {
+            self.marker_of(container, cs).map_or(0.0, |m| m.w + m.gap)
+        } else {
+            0.0
+        };
+        let (mut line, mut seg, mut gap) = (lead, lead, 0.0f32);
         let mut content = false;
         let mut floats = 0.0f32;
         for (i, t) in run.toks.iter().enumerate() {

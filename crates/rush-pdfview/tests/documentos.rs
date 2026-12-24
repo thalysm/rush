@@ -169,7 +169,11 @@ fn exercise(d: &Document) {
     let _ = (d.outline(), d.labels(), d.info());
     for i in 0..d.pages().min(3) {
         let _ = d.render(i, 1.0, 0, None);
-        let _ = (d.text(i, 0), d.links(i, 90), d.search(i, "a", 0));
+        let _ = (
+            d.text(i, 0),
+            d.links(i, 90),
+            d.search(i, "a", Default::default(), 0),
+        );
     }
 }
 

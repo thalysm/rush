@@ -10,8 +10,10 @@
 //! until TEXTO          espera o título da página conter TEXTO (até 15 s)
 //! move X Y             ponteiro (px CSS da página)
 //! click X Y            clique com o botão esquerdo
+//! menu X Y             clique com o botão direito; diz o menu pedido
+//! bclick X Y           com o lateral de voltar (`fclick`: o de avançar)
 //! drag X Y X2 Y2       arrasta com o botão esquerdo
-//! wheel DY             roda
+//! wheel DY [DX] [ctrl] [shift]  roda (px CSS)
 //! type TEXTO           digita tecla por tecla
 //! key TECLA            uma tecla (`Tab`, `Shift+Tab`, `Ctrl+z`)
 //! paste TEXTO          cola (`\n` quebra a linha)
@@ -20,8 +22,14 @@
 //! frames               os quadros da aba (sem medidas)
 //! kill N               derruba o processo do quadro N
 //! url ENDEREÇO         navega a aba
+//! fresh                recarrega sem usar o que está guardado (`Ctrl+F5`)
+//! save ARQUIVO.html    salva a página, com a pasta dos arquivos dela
 //! title                título da página
 //! js EXPRESSÃO         avalia na página, como o console do inspetor
+//! dialog accept TEXTO  os próximos `alert`/`confirm`/`prompt` são aceitos
+//!                      (TEXTO responde o `prompt`)
+//! dialog dismiss       voltam a ser cancelados (o padrão)
+//! leave                pergunta à página se ela avisaria antes de sair
 //! shot ARQUIVO         grava a página composta
 //! ```
 
@@ -69,14 +77,21 @@ impl Drive {
                 ToBrowser::Open {
                     url,
                     disposition: Disposition::Current,
-                } => Some(Heard::Go(Some(url.clone()))),
+                } if crate::app::navigable(url) => Some(Heard::Go(Some(url.clone()))),
                 ToBrowser::Reload => Some(Heard::Go(None)),
                 ToBrowser::Copy(t) => Some(Heard::Copy(t.clone())),
-                _ => None,
+                m => {
+                    note_ask(m);
+                    None
+                }
             });
             for t in std::mem::take(&mut self.s.top) {
                 self.out.push_str(&format!("topo: {t}\n"));
             }
+            for u in std::mem::take(&mut self.s.left) {
+                self.out.push_str(&format!("janela: {u:?}\n"));
+            }
+            self.told_dialogs();
             match r {
                 Ok(Heard::Title(t)) => self.title = t,
                 Ok(Heard::Copy(t)) => self.out.push_str(&format!("copiado: {t:?}\n")),
@@ -90,11 +105,24 @@ impl Drive {
         }
     }
 
+    /// Passa para a saída os diálogos que apareceram.
+    fn told_dialogs(&mut self) {
+        DIALOGS.with(|d| {
+            for l in d.borrow_mut().iter_mut().flat_map(|d| d.seen.drain(..)) {
+                self.out.push_str(&l);
+            }
+        });
+    }
+
     fn go(&mut self, url: &str) {
+        self.go_with(url, false);
+    }
+
+    fn go_with(&mut self, url: &str, fresh: bool) {
         self.nav += 1;
         self.title.clear();
         self.url = url.to_string();
-        self.s.navigate(&self.loader, self.nav, url);
+        self.s.navigate(&self.loader, self.nav, url, fresh);
     }
 
     fn input(&mut self, event: InputEvent) {
@@ -165,8 +193,14 @@ impl Drive {
                 }
             }
             "move" => self.input(InputEvent::MouseMove { x: n(0), y: n(1) }),
-            "click" => {
-                let (x, y, button) = (n(0), n(1), Button::Left);
+            "click" | "menu" | "bclick" | "fclick" => {
+                let button = match op {
+                    "menu" => Button::Right,
+                    "bclick" => Button::Back,
+                    "fclick" => Button::Forward,
+                    _ => Button::Left,
+                };
+                let (x, y) = (n(0), n(1));
                 let mods = Mods::default();
                 self.input(InputEvent::MouseMove { x, y });
                 self.input(InputEvent::MouseDown { x, y, button, mods });
@@ -193,10 +227,20 @@ impl Drive {
                 text: rest.into(),
                 commit: op == "commit",
             }),
-            "wheel" => self.input(InputEvent::Wheel {
-                dy: n(0),
-                smooth: false,
-            }),
+            // `wheel DY [DX] [ctrl|shift]`, em px CSS.
+            "wheel" => {
+                let has = |k: &str| rest.split_whitespace().any(|w| w == k);
+                self.input(InputEvent::Wheel(rush_ipc::Wheel {
+                    dx: n(1),
+                    dy: n(0),
+                    mods: Mods {
+                        ctrl: has("ctrl"),
+                        shift: has("shift"),
+                        ..Mods::default()
+                    },
+                    ..Default::default()
+                }));
+            }
             "type" => {
                 for c in rest.chars() {
                     let c = c.to_string();
@@ -218,6 +262,24 @@ impl Drive {
                     .output();
             }
             "url" => self.go(rest),
+            "fresh" => {
+                let url = self.url.clone();
+                self.go_with(&url, true);
+            }
+            // save ARQUIVO.html (grava também a pasta dele)
+            "save" => {
+                let mut w = crate::savepage::Writer::new(std::path::Path::new(rest));
+                let dir = w.folder();
+                let order = rush_ipc::SavePage { id: 1, dir };
+                self.s.host.send(&ToRenderer::SavePage(order));
+                let html = self.s.wait(Duration::from_secs(30), |_, m| match m {
+                    ToBrowser::SavedPage(f) if f.name.is_empty() => Some(Ok(f.data.clone())),
+                    ToBrowser::SavedPage(f) => w.file(&f.name, &f.data).err().map(Err),
+                    _ => None,
+                })?;
+                let saved = html.and_then(|h| std::fs::write(w.path(), h));
+                saved.map_err(|e| format!("{rest}: {e}"))?;
+            }
             "title" => self.out.push_str(&format!("título: {}\n", self.title)),
             "js" => {
                 let cmd = crate::json::Json::obj()
@@ -229,7 +291,34 @@ impl Drive {
                     ToBrowser::Devtools(t) if t.contains("\"id\":1") => Some(t.clone()),
                     _ => None,
                 })?;
+                self.told_dialogs();
                 self.out.push_str(&format!("js: {r}\n"));
+            }
+            "dialog" => {
+                let (how, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                let accept = match how {
+                    "accept" => Some(text.to_string()),
+                    "dismiss" => None,
+                    _ => return Err("use accept ou dismiss".into()),
+                };
+                DIALOGS.with(|d| {
+                    if let Some(d) = d.borrow_mut().as_mut() {
+                        d.accept = accept;
+                    }
+                });
+            }
+            "leave" => {
+                let mut block = false;
+                if self.s.host.guards_exit() {
+                    self.s.host.send(&ToRenderer::BeforeUnload(1));
+                    block = self.s.wait(Duration::from_secs(10), |_, m| match m {
+                        ToBrowser::BeforeUnloadDone { block, .. } => Some(*block),
+                        _ => None,
+                    })?;
+                }
+                self.told_dialogs();
+                let what = if block { "avisa" } else { "livre" };
+                self.out.push_str(&format!("saída: {what}\n"));
             }
             "shot" => {
                 let px = self.composed();
@@ -253,9 +342,10 @@ pub fn drive(args: &[String]) -> Result<String, String> {
     let w = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(800);
     let h = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(600);
     let loader = Arc::new(AppLoader::shared());
+    DIALOGS.with(|d| *d.borrow_mut() = Some(Dialogs::default()));
     let mut s = Session::open(iso, loader.clone(), js)?;
     s.resize(w, h, 1.0);
-    s.navigate(&loader, 1, &url);
+    s.navigate(&loader, 1, &url, false);
     let mut d = Drive {
         s,
         title: String::new(),

@@ -116,6 +116,7 @@ fn compose(rt: &mut Runtime, text: &str, commit: bool) {
         out.extend(val.chars().skip(hi));
         s.carets.insert(node, (lo + n, lo + n));
         s.dirty_value = Some(node);
+        crate::typed::note(s, node);
         s.composing = (!commit).then_some(Composing {
             node,
             start: lo,

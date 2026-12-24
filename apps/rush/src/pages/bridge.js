@@ -1,7 +1,7 @@
 // Canal das páginas internas com o navegador (`window.rushSettings`).
 // Instalado pelo renderer só no documento principal de about:settings,
 // about:welcome, about:https-only, about:history, about:bookmarks,
-// about:downloads e about:devtools. Recebe `send` (texto para o navegador)
+// about:downloads, about:home e about:devtools. Recebe `send` (texto para o navegador)
 // por parâmetro e devolve a função que recebe as respostas.
 (function (send) {
   'use strict';
@@ -129,6 +129,9 @@
     allowHttp: function (url) { return post('allowHttp', { url: url }); },
     back: function () { return post('back'); },
     open: function (url) { return post('open', { url: url }); },
+    // Nova aba: o texto vale como na barra de endereço; e a sessão anterior.
+    search: function (text) { return post('search', { text: text }); },
+    resume: function () { return post('resume'); },
     // Funções de dados de about:history, about:bookmarks e about:downloads:
     // promessa com o resultado (ou rejeitada com o erro).
     call: function (method, args) {
@@ -146,6 +149,9 @@
       return post('setPermission', { origin: origin, kind: kind, state: state == null ? null : state });
     },
     clearPermissions: function (origin) { return post('clearPermissions', { origin: origin }); },
+    // Zoom por site: `value` é `[{ site, percent }]` (também ao esquecer um).
+    zooms: function () { return post('zooms'); },
+    forgetZoom: function (site) { return post('forgetZoom', { site: site }); },
     // Ferramentas de desenvolvedor: promessa com o resultado do método
     // (do navegador ou do agente da página inspecionada).
     devtools: function (method, params) {

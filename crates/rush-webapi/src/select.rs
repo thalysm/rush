@@ -89,6 +89,7 @@ fn set_marked(id: NodeId, want: impl Fn(NodeId) -> Option<bool>) {
 }
 
 fn tell(rt: &mut Runtime, id: NodeId) {
+    with(|s| crate::typed::note(s, id));
     dom::fire(rt, Target::Node(id), "input", true);
     dom::fire(rt, Target::Node(id), "change", true);
 }

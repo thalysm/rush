@@ -461,7 +461,7 @@ impl App {
             self.x.fill.asked = None;
             return;
         }
-        if self.tabs.is_empty() || self.url_focus || self.find_open {
+        if self.tabs.is_empty() || self.url_focus || self.find.typing() {
             return;
         }
         let Some(f) = self.x.fill.fields.get(&self.tabs.active().id) else {
@@ -492,7 +492,7 @@ impl App {
 
     fn open_fill_menu(&mut self, field: Field, keyboard: bool) -> bool {
         // Um pedido do navegador (permissão, menu) já está na frente.
-        if self.x.menu.is_some() || self.ctx_menu.is_some() || self.x.finder.is_some() {
+        if self.x.menu.is_some() || self.x.finder.is_some() {
             return false;
         }
         passwords::refresh();
@@ -817,7 +817,7 @@ impl App {
             return true;
         }
         // Seta para baixo num campo em foco abre o menu.
-        if *k == NamedKey::ArrowDown && plain && !self.url_focus && !self.find_open {
+        if *k == NamedKey::ArrowDown && plain && !self.url_focus && !self.find.typing() {
             if self.tabs.is_empty() || self.x_has_field() {
                 return false;
             }

@@ -2,7 +2,7 @@
 //! do outro) e `<link>` em shadow roots, no carregamento e criados pelo JS.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rush_engine::{Page, Resource, ResourceLoader};
 use rush_webapi::{Options, WebRuntime};
@@ -64,19 +64,17 @@ fn check(html: &str, setup: &str, cases: &[(&str, &str)]) {
     for src in [cs, setup] {
         w.eval(&mut p, src).unwrap();
     }
-    // As respostas chegam de outra thread, que numa máquina cheia demora.
-    let late = Instant::now() + Duration::from_secs(5);
-    loop {
+    // As respostas chegam de outra thread, e uma folha pede outra.
+    for _ in 0..200 {
         std::thread::sleep(Duration::from_millis(15));
         w.run_tasks(&mut p, Duration::from_millis(100));
-        let mut get = |src: &str| w.eval(&mut p, src).unwrap_or_else(|e| panic!("{src}: {e}"));
-        let wrong = cases.iter().find(|(src, want)| get(src) != *want);
-        let Some((src, want)) = wrong else { break };
-        assert!(
-            Instant::now() < late,
-            "{src}: {} em vez de {want}",
-            get(src)
-        );
+        if w.is_quiet() && w.network_pending() == 0 {
+            break;
+        }
+    }
+    for (src, want) in cases {
+        let got = w.eval(&mut p, src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert_eq!(got, *want, "{src}");
     }
 }
 
@@ -236,5 +234,33 @@ fn computed_style_reads_shadow_sheets() {
             ("cs(p, 'cursor')", "wait"),
             ("getComputedStyle(p).getPropertyValue('--v')", "3px"),
         ],
+    );
+}
+
+#[test]
+fn the_texts_to_save_are_the_ones_in_use() {
+    let html = "<style id=a>p{color:red}</style><style id=b>i{}</style><style id=c>u{}</style>";
+    let (mut p, mut w) = open(html);
+    let js = "a.sheet.insertRule('b{color:blue}', 1); b.sheet.disabled = true;
+        let s = new CSSStyleSheet(); s.replaceSync('q{top:1px}');
+        let off = new CSSStyleSheet(); off.replaceSync('s{top:2px}'); off.disabled = true;
+        document.adoptedStyleSheets = [s, off]; ''";
+    w.eval(&mut p, js).unwrap();
+    let t = w.sheet_texts(&mut p);
+    let id = |n: rush_dom::NodeId| p.doc.element(n).unwrap().id().unwrap().to_string();
+    assert_eq!(t.edited.len(), 1);
+    assert_eq!(id(t.edited[0].0), "a");
+    assert!(t.edited[0].1.contains("red") && t.edited[0].1.contains("blue"));
+    let off: Vec<String> = t
+        .disabled
+        .iter()
+        .filter(|n| p.doc.is_connected(**n))
+        .map(|n| id(*n))
+        .collect();
+    assert_eq!(off, ["b"]);
+    assert!(
+        t.adopted.contains("top:1px") && !t.adopted.contains("2px"),
+        "{}",
+        t.adopted
     );
 }

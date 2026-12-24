@@ -337,8 +337,26 @@ pub(crate) enum Task {
     DynImportCheck(usize, String),
     /// Um `import()` dinâmico pode ser resolvido/rejeitado.
     DynImport(usize),
+    /// Evento de animação ou transição do CSS.
+    Anim(rush_engine::live::AnimEvent),
+    /// Um objeto de `getAnimations()` terminou (ou foi cancelado).
+    AnimDone(u64, bool),
     /// Um `<iframe loading=lazy>` chegou perto da janela.
     Frame(NodeId),
+}
+
+impl Task {
+    /// `load` ou `error` de um elemento.
+    pub fn is_load(&self) -> bool {
+        matches!(
+            self,
+            Task::Event {
+                target: Target::Node(_),
+                kind: "load" | "error",
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +410,11 @@ pub(crate) enum Purpose {
     Sheet(String),
     /// Script ou módulo (pela URL): vai para o cache de scripts.
     Prefetch(String),
+    /// Imagem de um `<img>` que o embutidor não busca (`imgs.rs`): o hash da
+    /// chave e a URL.
+    Image(u64, String),
+    /// `<link rel=preload>` do que o motor busca depois (fonte, imagem...).
+    Preload(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,6 +425,8 @@ pub(crate) enum ScriptMode {
     Defer,
     /// `async` (ou inserido por JS): quando chegar.
     Async,
+    /// Inserido por JS com `async = false`: na ordem em que entrou.
+    Ordered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -595,6 +620,11 @@ pub(crate) struct State {
     /// Próximo script do parser a rodar (índices em `scripts`).
     pub parser_queue: VecDeque<usize>,
     pub defer_queue: VecDeque<usize>,
+    /// Os inseridos por JS com `async = false`, na ordem.
+    pub ordered_queue: VecDeque<usize>,
+    /// `<script>` em que a página já mexeu no `async` (deixam de ser `async`
+    /// por padrão).
+    pub async_unforced: rush_dom::NodeSet,
     pub current_script: Option<NodeId>,
     pub(crate) writes: crate::write::Writes,
     pub ready_state: ReadyState,
@@ -661,6 +691,10 @@ pub(crate) struct State {
     pub initial_links: Vec<(NodeId, String)>,
     /// `<link>` inseridos por JS esperando a folha (nó, URL).
     pub pending_links: Vec<(NodeId, String)>,
+    /// O que cada `<link>` carregou por último (ver [`crate::sheets`]).
+    pub(crate) link_loads: rush_dom::NodeMap<(crate::sheets::LinkKind, String)>,
+    /// `<link>` à espera de uma pré-carga (pela URL).
+    pub(crate) link_waiters: Vec<(NodeId, String)>,
 
     /// `<script type="importmap">` do documento.
     pub import_map: crate::importmap::ImportMap,
@@ -699,8 +733,13 @@ pub(crate) struct State {
     /// geometria rodam na próxima vez que o runtime entrar.
     pub(crate) after_layout_pending: bool,
     pub doc_height: f32,
+    /// Até onde a página rola para a direita.
+    pub doc_width: f32,
+    /// Quem ouve a roda do mouse.
+    pub(crate) wheel: crate::wheel::Listeners,
     pub focused: Option<NodeId>,
     pub focus_visible: bool,
+    pub(crate) autofocus: crate::autofocus::Autofocus,
     /// Posição do cursor / seleção por nó de texto: `(âncora, cursor)` em índices de `char`.
     pub carets: rush_dom::NodeMap<(usize, usize)>,
     /// Rolagem horizontal dos campos de uma linha (o cursor sempre à vista).
@@ -726,6 +765,8 @@ pub(crate) struct State {
     pub composing: Option<crate::compose::Composing>,
     /// Nó editável cujo valor mudou desde que recebeu foco (dispara `change` no `blur`).
     pub dirty_value: Option<NodeId>,
+    /// Onde a pessoa digitou (ver [`crate::typed`]).
+    pub(crate) typed: crate::typed::Typed,
     /// Texto copiado/recortado para a área de transferência do navegador.
     pub clipboard_out: Option<String>,
     /// Texto atualmente selecionado na página (para `window.getSelection()`).
@@ -769,8 +810,7 @@ pub(crate) struct State {
     pub(crate) eme_task: bool,
     /// `MediaKeys` criados pela página (soltos com a página).
     pub(crate) eme_keys: Vec<u32>,
-    /// Último clique esquerdo (para detectar `dblclick`).
-    pub last_click: Option<(Instant, f32, f32, NodeId)>,
+    pub(crate) pointer: crate::pointer::Pointer,
     pub rendered_epoch: u64,
     /// `<canvas>` com `Context2D` aberto por JS e objetos de apoio.
     pub canvases: rush_dom::NodeMap<crate::canvas::CanvasRec>,
@@ -792,6 +832,7 @@ pub(crate) struct State {
     pub(crate) frames: crate::frames::FrameState,
     pub next_worker: u32,
     /// Este runtime é o de um Web Worker.
+    pub(crate) dialogs: crate::dialogs::Dialogs,
     pub(crate) worker_side: Option<crate::worker::Side>,
     /// Porta de plataforma e respostas pendentes (`platform.rs`).
     pub platform: crate::platform::PlatformState,
@@ -817,6 +858,8 @@ pub(crate) struct State {
     pub blobs: rush_engine::blob::Owned,
     /// `blob:` que cada `<img>` segura: a página pode revogar a URL no
     /// `load`, e a imagem só é lida depois (no layout ou no `drawImage`).
+    pub(crate) anims: crate::anims::Anims,
+    pub(crate) imgs: crate::imgs::Imgs,
     pub(crate) img_blobs: rush_dom::NodeMap<rush_engine::blob::Hold>,
     /// Imagens da página, emprestadas enquanto o JS roda.
     pub images: rush_layout::Images,
@@ -879,6 +922,8 @@ impl State {
             scripts: Vec::new(),
             parser_queue: VecDeque::new(),
             defer_queue: VecDeque::new(),
+            ordered_queue: VecDeque::new(),
+            async_unforced: rush_dom::NodeSet::default(),
             current_script: None,
             writes: Default::default(),
             ready_state: ReadyState::Loading,
@@ -918,6 +963,8 @@ impl State {
             sheets_gen: 0,
             initial_links: Vec::new(),
             pending_links: Vec::new(),
+            link_loads: Default::default(),
+            link_waiters: Vec::new(),
             import_map: Default::default(),
             script_cache: HashMap::new(),
             warmed: 0,
@@ -938,8 +985,11 @@ impl State {
             decl_index: None,
             after_layout_pending: false,
             doc_height: 0.0,
+            doc_width: 0.0,
+            wheel: Default::default(),
             focused: None,
             focus_visible: false,
+            autofocus: Default::default(),
             carets: rush_dom::NodeMap::default(),
             field_scroll: rush_dom::NodeMap::default(),
             goal_x: None,
@@ -952,6 +1002,7 @@ impl State {
             select: Default::default(),
             composing: None,
             dirty_value: None,
+            typed: Default::default(),
             autofill: Default::default(),
             clipboard_out: None,
             selection_text: String::new(),
@@ -976,7 +1027,7 @@ impl State {
             eme_hook: None,
             eme_task: false,
             eme_keys: Vec::new(),
-            last_click: None,
+            pointer: Default::default(),
             rendered_epoch: u64::MAX,
             canvases: rush_dom::NodeMap::default(),
             webgl: Default::default(),
@@ -990,6 +1041,7 @@ impl State {
             animated_vars: Default::default(),
             workers: HashMap::new(),
             next_worker: 0,
+            dialogs: Default::default(),
             worker_side: None,
             frames: Default::default(),
             platform: Default::default(),
@@ -1003,6 +1055,8 @@ impl State {
             input_files: rush_dom::NodeMap::default(),
             files_seq: 0,
             blobs: Default::default(),
+            anims: Default::default(),
+            imgs: Default::default(),
             img_blobs: rush_dom::NodeMap::default(),
             images: Default::default(),
             pending_file_picks: Vec::new(),
@@ -1089,6 +1143,7 @@ impl State {
         let dest = match purpose {
             Purpose::Sheet(_) => rush_engine::Destination::Style,
             Purpose::Prefetch(_) => rush_engine::Destination::Script,
+            Purpose::Image(..) | Purpose::Preload(_) => rush_engine::Destination::Image,
             Purpose::Callback(_) | Purpose::Stream(_) | Purpose::Socket(_) => {
                 rush_engine::Destination::Fetch
             }

@@ -1072,6 +1072,13 @@ fn viewport(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
     Ok(rt.new_array(&vals))
 }
 
+/// `N.imgState(img)`: ver [`crate::imgs::state_of`].
+fn img_state(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let id = crate::wrap::this_node(rt, arg(args, 0))?;
+    let n = with(|s| crate::imgs::state_of(s, id));
+    Ok(Value::Number(f64::from(n)))
+}
+
 fn hit(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let x = num_arg(rt, args, 0)? as f32;
     let y = num_arg(rt, args, 1)? as f32;
@@ -1367,6 +1374,9 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("locHref", loc_href, 0),
         ("navigate", navigate, 2),
         ("openTab", open_tab, 3),
+        ("dialog", crate::dialogs::dialog, 3),
+        ("unloadGuard", crate::dialogs::unload_guard, 1),
+        ("typed", crate::typed::marked, 1),
         ("constant", constant, 2),
         ("windowOp", window_op, 3),
         ("reload", reload, 0),
@@ -1400,11 +1410,20 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("subtleHkdf", subtle_hkdf, 5),
         ("rect", rect, 1),
         ("layoutState", layout_state, 0),
+        ("watchAnim", crate::anims::watch, 1),
+        ("cssAnims", crate::anims::list, 1),
+        ("animObject", crate::anims::object, 1),
+        ("animControl", crate::anims::control, 3),
+        ("imgState", img_state, 1),
+        ("pointerCapture", crate::pointer::capture, 1),
+        ("pointerRelease", crate::pointer::release, 1),
+        ("pointerHeld", crate::pointer::has, 1),
         ("hit", hit, 2),
         ("hits", hits, 2),
         ("viewport", viewport, 0),
         ("log", log, 1),
         ("error", error, 1),
+        ("wheelListens", crate::wheel::js_listens, 2),
         ("isDark", is_dark, 0),
         ("nodeId", node_id, 1),
         ("tokenList", crate::dom::native_token_list, 2),
@@ -1423,7 +1442,6 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("pickFile", crate::dom::pick_file, 1),
         ("openPicker", crate::fields::js_open_picker, 1),
         ("isDisabled", crate::select::js_disabled, 1),
-        ("fieldBadInput", crate::fields::js_bad_input, 1),
         ("validity", crate::fields::js_validity, 1),
         ("willValidate", crate::fields::js_will_validate, 1),
         ("hasControl", crate::fields::js_has_control, 2),

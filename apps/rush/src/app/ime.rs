@@ -28,7 +28,7 @@ pub(super) struct ImeState {
 impl App {
     /// O teclado é da interface (e não da página)?
     fn typing_in_ui(&self) -> bool {
-        self.url_focus || self.find_open || self.x_has_field()
+        self.url_focus || self.find.typing() || self.x_has_field()
     }
 
     pub(super) fn on_ime(&mut self, ev: Ime) {
@@ -106,10 +106,8 @@ impl App {
         } else if self.url_focus {
             self.url_insert(&clean);
             self.redraw();
-        } else if self.find_open {
-            self.find_query.insert_str(self.find_cursor, &clean);
-            self.find_cursor += clean.len();
-            self.send_find(true, false);
+        } else if self.find.typing() {
+            self.find_insert(&clean);
             self.redraw();
         } else {
             self.ime.in_page = false;

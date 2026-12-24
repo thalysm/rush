@@ -536,6 +536,8 @@ pub struct Inh {
     pub text_indent: Option<Len>,
     /// `user-select: none`.
     pub user_select_none: bool,
+    /// `cursor` (`None` = `auto`).
+    pub cursor: Option<&'static str>,
     /// `border-spacing` (x, y) em px.
     pub border_spacing: [f32; 2],
     /// `border-collapse: collapse`.
@@ -658,6 +660,8 @@ fn counter_style(v: Option<&Value>) -> ListStyle {
         "upper-alpha" | "upper-latin" => ListStyle::UpperAlpha,
         "lower-roman" => ListStyle::LowerRoman,
         "upper-roman" => ListStyle::UpperRoman,
+        "disclosure-open" => ListStyle::DisclosureOpen,
+        "disclosure-closed" => ListStyle::DisclosureClosed,
         _ => ListStyle::Decimal,
     }
 }
@@ -829,6 +833,7 @@ pub(crate) fn copy(s: &mut ComputedStyle, src: &ComputedStyle, name: &str) -> bo
         "-webkit-text-fill-color" => inh!(text_fill_color),
         "pointer-events" => inh!(pointer_events_none),
         "text-indent" => inh!(text_indent),
+        "cursor" => inh!(cursor),
         "user-select" | "-webkit-user-select" | "-moz-user-select" => inh!(user_select_none),
         "border-spacing" => inh!(border_spacing),
         "border-collapse" => inh!(border_collapse),
@@ -1682,6 +1687,15 @@ pub(crate) fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCt
             s.ext_mut().object_position = Some(pos);
             true
         }
+        "cursor" => {
+            let Some(word) = crate::cursor::parse(vals) else {
+                return Some(false);
+            };
+            if s.inh().cursor != word {
+                s.inh_mut().cursor = word;
+            }
+            true
+        }
         "text-indent" => {
             let Some(len) = length(v0, c) else {
                 return Some(false);
@@ -2011,6 +2025,8 @@ pub fn format_counter(n: i32, style: ListStyle) -> String {
         ListStyle::Disc => "•".into(),
         ListStyle::Circle => "◦".into(),
         ListStyle::Square => "▪".into(),
+        ListStyle::DisclosureOpen => "▾".into(),
+        ListStyle::DisclosureClosed => "▸".into(),
         ListStyle::Decimal => n.to_string(),
         ListStyle::LowerAlpha | ListStyle::UpperAlpha => {
             if n <= 0 {

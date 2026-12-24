@@ -426,6 +426,7 @@ pub(crate) fn change(
         s.field_logs.entry(id).or_default().note(&val, c, &out);
         s.carets.insert(id, (end, end));
         s.dirty_value = Some(id);
+        crate::typed::note(s, id);
         Some(out)
     });
     let Some(v) = next else {
@@ -644,6 +645,46 @@ pub(crate) fn press(rt: &mut Runtime, id: NodeId, at: (f32, f32), mods: Modifier
     }
 }
 
+/// Botão direito: o cursor vai para o ponto, a não ser que ele esteja
+/// dentro da seleção.
+pub(crate) fn context_press(s: &mut State, id: NodeId, at: (f32, f32)) {
+    let Some((t, fixed)) = text_geom(s, id) else {
+        return;
+    };
+    let (x, y) = local(s, at, fixed);
+    let m = crate::geom::measurer(s);
+    let pos = t.pos_at(&*m, x, y);
+    let (a, c) = caret_of(s, id, editable_text(s, id).chars().count());
+    if a == c || !(a.min(c)..=a.max(c)).contains(&pos) {
+        set_caret(s, id, pos, pos);
+    }
+}
+
+/// O que o menu de contexto oferece no campo (`None`: não se digita nele).
+pub(crate) fn menu_state(s: &State, id: NodeId) -> Option<rush_ipc::MenuEdit> {
+    let e = s.doc.element(id)?;
+    let text = match &*e.tag {
+        "textarea" => true,
+        "input" => dom::is_text_input_type(&input_type(s, id)) && shown::date_kind(e).is_none(),
+        _ => false,
+    };
+    if !text || shown::disabled(&s.doc, id) {
+        return None;
+    }
+    let val = editable_text(s, id);
+    let write = !locked(s, id);
+    let now = mark(&val);
+    let log = s.field_logs.get(&id).filter(|l| write && l.value == now);
+    Some(rush_ipc::MenuEdit {
+        undo: log.is_some_and(|l| !l.undo.is_empty()),
+        redo: log.is_some_and(|l| !l.redo.is_empty()),
+        copy: selected(s).is_some_and(|t| !t.is_empty()),
+        write,
+        select_all: !val.is_empty(),
+        rich: false,
+    })
+}
+
 /// Ponteiro andando com o botão apertado: a seleção vai até ele.
 pub(crate) fn drag(s: &mut State, at: (f32, f32)) {
     let Some(id) = s.drag_field.filter(|id| s.focused == Some(*id)) else {
@@ -711,7 +752,7 @@ fn draft(s: &State, id: NodeId, kind: Kind) -> Option<Draft> {
         let e = s.doc.element(id)?;
         Some(Draft::new(
             kind,
-            e.attr("value").unwrap_or(""),
+            e.value().unwrap_or(""),
             &shown::limits(e, kind),
         ))
     })
@@ -859,7 +900,7 @@ pub(crate) fn date_text(rt: &mut Runtime, id: NodeId, kind: Kind, text: &str) {
 fn commit(rt: &mut Runtime, id: NodeId, d: Draft) {
     let value = d.value();
     let changed = with(|s| {
-        let old = s.doc.element(id).and_then(|e| e.attr("value"));
+        let old = s.doc.element(id).and_then(|e| e.value());
         let changed = old.unwrap_or("") != value;
         Rc::make_mut(&mut s.drafts).insert(id, d);
         s.doc.touch_node(id);
@@ -872,34 +913,12 @@ fn commit(rt: &mut Runtime, id: NodeId, d: Draft) {
     }
 }
 
-/// O campo tem algo digitado que não forma um valor (`badInput`).
-pub(crate) fn bad_input(s: &State, id: NodeId) -> bool {
-    let Some(e) = s.doc.element(id) else {
-        return false;
-    };
-    let raw = e.attr("value").unwrap_or("");
-    match shown::date_kind(e) {
-        Some(_) => raw.is_empty() && s.drafts.get(&id).is_some_and(Draft::any),
-        None => {
-            &*e.tag == "input"
-                && input_type(s, id) == "number"
-                && s.doc.is_dirty(id)
-                && !raw.is_empty()
-                && number::parse(raw).is_none()
-        }
-    }
-}
-
 // ------------------------------------------------------------------- valor
 
 /// O valor de um `<input>` como o JS e o envio do formulário o veem: o
 /// atributo, saneado conforme o tipo.
 pub(crate) fn value_of(s: &State, id: NodeId) -> String {
-    let raw = s
-        .doc
-        .element(id)
-        .and_then(|e| e.attr("value"))
-        .unwrap_or("");
+    let raw = s.doc.element(id).and_then(|e| e.value()).unwrap_or("");
     sanitize(s, id, raw)
 }
 
@@ -935,20 +954,32 @@ pub(crate) fn sanitize(s: &State, id: NodeId, raw: &str) -> String {
     }
 }
 
-/// Guarda o valor de fábrica antes da primeira mudança (`defaultValue`, a
-/// base do `step`, `form.reset()`).
-pub(crate) fn note_default(s: &mut State, id: NodeId) {
-    // Os outros tipos (`hidden`, `submit`, `checkbox`...) têm um valor só.
-    let own = s.doc.is_tag(id, "input")
-        && (dom::is_text_input_type(&input_type(s, id))
-            || matches!(&*input_type(s, id), "color" | "range"));
-    if own {
-        s.doc.keep_default(id);
+/// O campo tem um valor próprio, além do atributo? Os outros tipos
+/// (`hidden`, `submit`, `checkbox`...) só têm o atributo.
+fn owns_value(s: &State, id: NodeId) -> bool {
+    let ty = input_type(s, id);
+    s.doc.is_tag(id, "textarea")
+        || s.doc.is_tag(id, "input")
+            && (dom::is_text_input_type(&ty) || matches!(&*ty, "color" | "range"))
+}
+
+/// Troca o valor de um campo. O atributo (`getAttribute`, `[value=""]`,
+/// `outerHTML`, o que `form.reset()` devolve) fica como está.
+pub(crate) fn put_value(rt: &mut Runtime, id: NodeId, value: &str) {
+    let own = with(|s| {
+        let own = owns_value(s, id);
+        s.doc.set_value(id, own.then_some(value));
+        own
+    });
+    if !own {
+        dom::set_attr(rt, id, "value", value);
     }
 }
 
+/// `defaultValue`: o do atributo.
 pub(crate) fn default_of(s: &State, id: NodeId) -> String {
-    s.doc.default_value(id).unwrap_or("").to_string()
+    let e = s.doc.element(id);
+    e.and_then(|e| e.attr("value")).unwrap_or("").to_string()
 }
 
 /// O JS trocou o valor: o que estava pela metade não vale mais.
@@ -970,8 +1001,7 @@ pub(crate) fn publish(s: &mut State) {
                     .then(|| s.doc.element(**id))
                     .flatten();
                 e.map_or(true, |e| {
-                    shown::date_kind(e) != Some(d.kind)
-                        || e.attr("value").unwrap_or("") != d.value()
+                    shown::date_kind(e) != Some(d.kind) || e.value().unwrap_or("") != d.value()
                 })
             })
             .map(|(id, _)| *id)
@@ -1050,6 +1080,7 @@ fn pick(rt: &mut Runtime, id: NodeId, value: &str, done: bool) {
         if changed {
             s.doc.touch_node(id);
             s.dirty_value = Some(id);
+            crate::typed::note(s, id);
         }
         Some((v, changed))
     });
@@ -1077,11 +1108,6 @@ pub(crate) fn js_open_picker(rt: &mut Runtime, _: Value, args: &[Value]) -> Resu
     let id = dom::node_arg(rt, args, 0)?;
     with(|s| ask_picker(s, id));
     Ok(Value::Undefined)
-}
-
-pub(crate) fn js_bad_input(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
-    let id = dom::node_arg(rt, args, 0)?;
-    Ok(Value::Bool(with(|s| bad_input(s, id))))
 }
 
 /// `N.validity(el)`: os problemas do campo, um bit por membro de
@@ -1136,13 +1162,10 @@ pub(crate) fn js_default(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<V
     Ok(dom::js_str(rt, &v))
 }
 
-/// `defaultValue = x`: com o valor já mudado, só o de fábrica muda.
+/// `defaultValue = x`.
 pub(crate) fn js_set_default(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
     let id = dom::node_arg(rt, args, 0)?;
     let v = dom::str_arg(rt, args, 1)?;
-    let dirty = with(|s| s.doc.set_default_value(id, &v));
-    if !dirty {
-        dom::set_attr(rt, id, "value", &v);
-    }
+    dom::set_attr(rt, id, "value", &v);
     Ok(Value::Undefined)
 }

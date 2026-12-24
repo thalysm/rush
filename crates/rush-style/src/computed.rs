@@ -324,6 +324,8 @@ pub enum ListStyle {
     UpperAlpha,
     LowerRoman,
     UpperRoman,
+    DisclosureOpen,
+    DisclosureClosed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

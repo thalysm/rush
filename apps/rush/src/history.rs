@@ -312,6 +312,11 @@ impl History {
         by_url.into_iter().take(limit).map(|(v, _, _)| v).collect()
     }
 
+    /// Todas as visitas, da mais antiga à mais recente.
+    pub fn visits(&self) -> &[Visit] {
+        &self.visits
+    }
+
     /// Sites visitados, dos mais recentes para os mais antigos, olhando as
     /// últimas `limit` visitas.
     pub fn hosts(&self, limit: usize) -> Vec<String> {

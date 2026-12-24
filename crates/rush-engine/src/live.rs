@@ -32,15 +32,23 @@ use rush_style::{ComputedStyle, Position, Snap, StyleContext, StyleMemo, Styles,
 
 use crate::{LayoutTree, Page};
 
+mod events;
+pub use events::{AnimEvent, Control, Effect, Interest, Kind, Watch};
+
 /// Uma animação CSS em curso num elemento.
 #[derive(Clone, Debug)]
 struct Running {
+    id: u64,
     /// Posição na lista de `animation-name` (o par nome/posição identifica).
     index: usize,
     name: Arc<str>,
     /// Início na linha do tempo do documento (ms).
     start: f64,
     paused_at: Option<f64>,
+    /// `Animation.cancel()`: não vale mais, até o `animation-name` mudar.
+    cancelled: bool,
+    /// Quem pausa e solta é o script, não o `animation-play-state`.
+    scripted: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1470,12 +1478,6 @@ impl Live {
                 .and_then(|s| s.animation.as_ref())
                 .map(|a| a.specs())
                 .unwrap_or_default();
-            // Animações só de propriedades que não sabemos animar (ex.
-            // `background-position`) não pedem quadros.
-            let specs: Vec<_> = specs
-                .into_iter()
-                .filter(|(_, _, set)| !set.props.is_empty())
-                .collect();
             if specs.is_empty() {
                 if let Some(st) = self.state.get_mut(&n) {
                     st.anims.clear();
@@ -1493,6 +1495,9 @@ impl Live {
                 let mut r = old.unwrap_or_else(|| {
                     started.push(n);
                     Running {
+                        id: anim::next_id(),
+                        cancelled: false,
+                        scripted: false,
                         index: *index,
                         name: spec.name.clone(),
                         start: now,
@@ -1500,6 +1505,7 @@ impl Live {
                     }
                 });
                 match (spec.paused, r.paused_at) {
+                    _ if r.scripted => {}
                     (true, None) => r.paused_at = Some(now),
                     (false, Some(p)) => {
                         r.start += now - p;
@@ -1557,7 +1563,7 @@ impl Live {
         let mut out = Vec::new();
         if let Some(a) = self.base.get(n).and_then(|s| s.animation.as_ref()) {
             let specs = a.specs();
-            for r in &st.anims {
+            for r in st.anims.iter().filter(|r| !r.cancelled) {
                 let Some((_, spec, set)) = specs
                     .iter()
                     .find(|(i, s, _)| *i == r.index && s.name == r.name)
@@ -1598,15 +1604,20 @@ impl Live {
         if let Some(a) = self.base.get(n).and_then(|s| s.animation.as_ref()) {
             let specs = a.specs();
             for r in &st.anims {
-                if r.paused_at.is_some() {
+                if r.paused_at.is_some() || r.cancelled {
                     continue;
                 }
-                let Some((_, spec, _)) = specs
+                let Some((_, spec, set)) = specs
                     .iter()
                     .find(|(i, s, _)| *i == r.index && s.name == r.name)
                 else {
                     continue;
                 };
+                // Animações só de propriedades que não sabemos animar não
+                // pedem quadros (os eventos delas saem do mesmo jeito).
+                if set.props.is_empty() {
+                    continue;
+                }
                 let begin = r.start + spec.delay.max(0.0) as f64;
                 let end = spec
                     .end_time()
@@ -1614,7 +1625,7 @@ impl Live {
                 add(begin, end.max(begin));
             }
         }
-        for t in &st.trans {
+        for t in st.trans.iter().filter(|t| t.paused_at.is_none()) {
             add(t.start + t.delay.max(0.0) as f64, t.end_time());
         }
         win
@@ -1813,21 +1824,24 @@ impl Live {
     }
 
     /// Rola a caixa interna com `overflow: auto/scroll` sob `(x, y)` (px da
-    /// janela, com a página rolada `scroll_y`), se houver: a mais de dentro
+    /// janela, com a página rolada em `scroll`), se houver: a mais de dentro
     /// que ainda tenha para onde ir. `true`: o evento foi consumido e não
     /// vai para a página (rolou, ou `overscroll-behavior: contain`).
     pub fn scroll_box_at(
         &mut self,
         doc: &rush_dom::Document,
         (x, y): (f32, f32),
-        scroll_y: f32,
+        scroll: (f32, f32),
         (dx, dy): (f32, f32),
     ) -> bool {
         let under: Vec<&rush_layout::ScrollBox> = self
             .tree
             .scrolls
             .iter()
-            .filter(|b| b.rect.contains(x, if b.fixed { y } else { y + scroll_y }))
+            .filter(|b| match b.fixed {
+                true => b.rect.contains(x, y),
+                false => b.rect.contains(x + scroll.0, y + scroll.1),
+            })
             .collect();
         let inside = |n: NodeId, outer: NodeId| {
             let mut cur = Some(n);
@@ -1869,7 +1883,8 @@ impl Live {
                 });
                 return true;
             }
-            if sc.overscroll_contain[1] {
+            let contain = sc.overscroll_contain;
+            if (dx != 0.0 && contain[0]) || (dy != 0.0 && contain[1]) {
                 return true;
             }
         }
@@ -2047,9 +2062,9 @@ impl Live {
     /// Remove transições terminadas (o valor final já é o da base).
     fn drop_finished(&mut self, now: f64) {
         for st in self.state.values_mut() {
-            if st.patched >= now {
-                st.trans.retain(|t| !t.finished(now));
-            }
+            // Um layout pode já ter mostrado o fim num quadro anterior.
+            let shown = st.patched.min(now);
+            st.trans.retain(|t| !t.finished(shown));
         }
         self.state
             .retain(|_, s| !s.anims.is_empty() || !s.trans.is_empty());
@@ -2934,7 +2949,7 @@ fn current_value(
     let a = base.animation.as_ref()?;
     let specs = a.specs();
     let mut out = Vec::new();
-    for r in &st.anims {
+    for r in st.anims.iter().filter(|r| !r.cancelled) {
         let Some((_, spec, set)) = specs
             .iter()
             .find(|(i, s, _)| *i == r.index && s.name == r.name)
@@ -3239,7 +3254,7 @@ mod tests {
         ));
         let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
         let view = Rect::new(0.0, 0.0, 400.0, 300.0);
-        assert!(l.scroll_box_at(&p.doc, (10.0, 10.0), 0.0, (0.0, dy)));
+        assert!(l.scroll_box_at(&p.doc, (10.0, 10.0), (0.0, 0.0), (0.0, dy)));
         l.frame(&p, 0.0, view, &Mono);
         assert_eq!(l.tree.scrolls[0].scroll[1], dy, "segue o dedo primeiro");
         l.frame(&p, 100.0, view, &Mono);
@@ -3425,6 +3440,64 @@ mod tests {
         assert_eq!(bg(&l).r, 0);
         assert_eq!(l.next_frame(1200.0, view), None, "ocioso");
         assert_eq!(l.stats.layouts, 1);
+    }
+
+    #[test]
+    fn effects_list_and_obey() {
+        let mut p = page(
+            "<style>@keyframes k { from { opacity: 0 } }\
+             @keyframes sinal { from { clip: auto } to { clip: auto } }\
+             div { width: 80px; height: 30px; background: red }\
+             #a { animation: k 100ms 2 }\
+             #s { animation: sinal 1ms }\
+             #t { transition: opacity 200ms linear 50ms, border-color 1s; border: 1px solid red }\
+             #t.on { opacity: 0; border-left-color: blue; border-top-color: blue }</style>\
+             <div id=a></div><div id=s></div><div id=t></div>",
+        );
+        let t = el(&p, "t");
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        let view = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let names = |l: &Live| {
+            let line = |e: &Effect| {
+                format!(
+                    "{}{}",
+                    if e.transition { "t " } else { "" },
+                    e.names.join("+")
+                )
+            };
+            l.effects().iter().map(line).collect::<Vec<_>>().join(", ")
+        };
+        // Uma animação sem nada que se saiba animar também conta (é o truque
+        // de avisar por `animationstart` que um elemento entrou).
+        assert_eq!(names(&l), "k, sinal");
+        p.doc.set_attr(t, "class", "on");
+        l.invalidate_subtree(&p, t);
+        l.frame(&p, 10.0, view, &Mono);
+        assert_eq!(
+            names(&l),
+            "t opacity, t border-left-color+border-top-color, k, sinal"
+        );
+        let all = l.effects();
+        let (o, k) = (&all[0], &all[2]);
+        assert_eq!((o.start, o.end()), (10.0, 250.0));
+        // Parada, não anda nem pede quadros; solta, segue de onde estava.
+        l.control(t, o.id, Control::Pause, 110.0);
+        l.control(t, all[1].id, Control::Cancel, 110.0);
+        l.control(k.node, k.id, Control::Finish, 110.0);
+        l.frame(&p, 5000.0, view, &Mono);
+        let now = l.effects();
+        assert_eq!(now[0].time(5000.0), 100.0);
+        assert!(!now.iter().any(|e| e.id == all[1].id), "cancelada");
+        assert!(now
+            .iter()
+            .find(|e| e.id == k.id)
+            .map_or(true, |e| e.time(5000.0) >= e.end()));
+        assert_eq!(l.next_frame(5100.0, view), None, "ocioso");
+        l.control(t, o.id, Control::Play, 6000.0);
+        assert_eq!(l.effects()[0].time(6050.0), 150.0);
+        l.frame(&p, 6300.0, view, &Mono);
+        l.frame(&p, 6400.0, view, &Mono);
+        assert!(!names(&l).contains("opacity"), "terminou");
     }
 
     /// Link de texto (inline): ganha caixa por fragmento e `:hover` troca a
@@ -4123,7 +4196,7 @@ mod tests {
         let mut mark = p.doc.journal_pos();
         let [t, n, c, a] = ["t", "n", "c", "a"].map(|k| el(&p, k));
         let radios = ["p", "q"].map(|k| el(&p, k));
-        for step in 0..400 {
+        for step in 0..500 {
             let all: Vec<NodeId> = p
                 .doc
                 .deep_nodes()
@@ -4137,7 +4210,7 @@ mod tests {
                 }
                 v => p.doc.set_attr(n, k, v),
             };
-            match step % 13 {
+            match step % 15 {
                 0 => set(t, "value", &["", "a", "-"]),
                 1 => set(n, "value", &["1", "3", "x", ""]),
                 2 => set(t, "required", &["", "-"]),
@@ -4159,6 +4232,8 @@ mod tests {
                     .doc
                     .set_control([t, n, c][rnd(3)], 1 << rnd(4), rnd(2) == 0),
                 11 if step > 200 => p.doc.define("x-a"),
+                12 => p.doc.set_value(t, [None, Some(""), Some("a")][rnd(3)]),
+                13 => p.doc.set_value(n, [None, Some("1"), Some("4")][rnd(3)]),
                 _ => set(c, "type", &["checkbox", "text"]),
             }
             let log: Vec<_> = p.doc.changes_since(mark).unwrap().to_vec();
@@ -4208,6 +4283,16 @@ mod tests {
         p.doc.set_attr(a, "class", "x");
         l.invalidate_attr(&p, a, "class");
         l.frame(&p, 600.0, view, &Mono);
+        let names: Vec<_> = l
+            .effects()
+            .into_iter()
+            .map(|e| (e.transition, e.names))
+            .collect();
+        assert_eq!(
+            names,
+            [(true, vec!["--c".into()]), (false, vec!["k".into()])],
+            "a transição de `--c` tem os seus eventos"
+        );
         l.frame(&p, 1100.0, view, &Mono);
         let half = rush_gfx::Color::rgb(128, 0, 128);
         assert_eq!(now(&l), (Some(0), Some(0), 0.0, half), "acabou a animação");

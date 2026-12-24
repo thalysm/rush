@@ -7,15 +7,12 @@
 //! As abas são pintadas e animadas pela HUD (`hud.rs`); aqui só a posição de
 //! cada uma ([`App::layout_tabs`]), os alvos e o arrasto.
 
-use super::panels::{folder_icon, Field, MenuAction, MenuItem, TabDrag};
+use super::field::Field;
+use super::panels::{folder_icon, MenuAction, MenuItem, TabDrag};
 use super::*;
 use crate::bookmarks;
 use crate::icons::IconState;
-
-const PIN_H: f32 = 36.0;
-const PIN_GAP: f32 = 6.0;
-const PIN_COLS: usize = 5;
-const BM_ROW: f32 = 28.0;
+use crate::strip::{self, Area, Slot, PIN_GAP};
 
 /// Alvos próprios da barra lateral (dentro de `Hit::Extra`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -29,6 +26,8 @@ pub(super) enum XHit {
     /// Favorito ou pasta da barra.
     Bookmark(u64),
     Workspace(u64),
+    /// Nome do espaço atual (abre o menu dele).
+    WorkspaceName,
     WorkspaceAdd,
     /// Rodapé: 0 histórico, 1 favoritos, 2 captura de tela.
     Shortcut(u8),
@@ -48,7 +47,7 @@ pub(super) struct Drop {
 
 /// Retângulos da parte de baixo da barra.
 pub(super) struct Side {
-    pub bm_header: Option<Rect>,
+    pub bm: Option<strip::Marks>,
     pub bm_items: Vec<(Rect, u64)>,
     pub ws: Vec<(Rect, u64)>,
     pub ws_add: Rect,
@@ -63,47 +62,114 @@ impl App {
     /// as do espaço atual. `g.tabs[i]` segue o índice da lista inteira
     /// (abas de outros espaços ficam com retângulo vazio).
     pub(super) fn layout_tabs(&self, g: &mut Geom) {
-        let left = g.url.x;
-        let iw = g.url.w;
-        let top = g.url.bottom() + 16.0;
-        let (tab_h, gap) = (g.m.tab_h, g.m.tab_gap);
-        let n = self.tabs.len();
-        let mut rects = vec![Rect::new(left, top, 0.0, 0.0); n];
-        let pw = (iw - PIN_GAP * (PIN_COLS - 1) as f32) / PIN_COLS as f32;
-        let mut k = 0usize;
-        for (i, t) in self.tabs.iter().enumerate() {
-            if t.pinned {
-                let (row, col) = (k / PIN_COLS, k % PIN_COLS);
-                rects[i] = Rect::new(
-                    left + col as f32 * (pw + PIN_GAP),
-                    top + row as f32 * (PIN_H + PIN_GAP),
-                    pw,
-                    PIN_H,
-                );
-                k += 1;
-            }
-        }
-        let mut y = self.unpinned_top(g);
         let group = self.tabs.group();
-        for (i, t) in self.tabs.iter().enumerate() {
-            if !t.pinned && t.group == group {
-                rects[i] = Rect::new(left, y, iw, tab_h);
-                y += tab_h + gap;
-            }
-        }
-        g.tabs = rects;
-        g.new_tab = Rect::new(left, y, iw, tab_h);
+        let slots: Vec<Slot> = self
+            .tabs
+            .iter()
+            .map(|t| match t {
+                t if t.pinned => Slot::Pinned,
+                t if t.group == group => Slot::Row,
+                _ => Slot::Away,
+            })
+            .collect();
+        let l = strip::layout(&slots, &list_area(g), self.ui_anim.tabs_scroll.value);
+        g.tabs = l.tabs;
+        g.split = l.split;
+        g.list_end = l.end;
+        g.new_tab = l.new_tab;
+        g.dock = l.dock;
+        g.strip = l.strip;
     }
 
-    /// Topo das abas comuns (a divisa com as fixadas).
-    fn unpinned_top(&self, g: &Geom) -> f32 {
-        let top = g.url.bottom() + 16.0;
-        let k = self.tabs.pinned_count();
-        if k == 0 {
-            top
-        } else {
-            top + k.div_ceil(PIN_COLS) as f32 * (PIN_H + PIN_GAP) + 4.0
+    /// Antes de cada quadro: a aba ativada entra na vista, o arrasto perto
+    /// da borda puxa a lista e a rolagem não passa do fim.
+    pub(super) fn settle_lists(&mut self) {
+        let g = self.geom();
+        let moving = std::mem::take(&mut self.x.rehover) || self.ui_anim.is_scrolling();
+        let group = self.tabs.group();
+        let last = std::mem::replace(&mut self.x.scroll_group, group);
+        if last != group {
+            // Cada espaço lembra onde a lista dele estava.
+            let old = self.ui_anim.tabs_scroll.target;
+            self.x.scrolls.insert(last, old);
+            let to = self.x.scrolls.get(&group).copied().unwrap_or(0.0);
+            self.ui_anim.tabs_scroll.snap(to);
+            self.x.reveal = true;
+            return self.settle_lists();
         }
+        let mut to = self.ui_anim.tabs_scroll.target;
+        match g.strip {
+            Some(s) => {
+                if std::mem::take(&mut self.x.reveal) {
+                    let i = self.tabs.active_index();
+                    let shown = g.tab_view(self.tabs.active().pinned).is_some();
+                    if let Some(r) = g.tabs.get(i).filter(|_| shown) {
+                        to = s.reveal(*r);
+                    }
+                }
+                let pull = match &self.x.drag {
+                    Some(d) if d.active && !self.drag_is_out() => s.edge_pull(self.mouse.1),
+                    _ => 0.0,
+                };
+                to = (to + pull * 9.0).clamp(0.0, s.max());
+            }
+            None => {
+                self.x.reveal = false;
+                to = 0.0;
+            }
+        }
+        self.ui_anim.tabs_scroll.set(to);
+        if g.strip.is_none() {
+            self.ui_anim.tabs_scroll.snap(0.0);
+        }
+        let max = self.side(&g).bm.map_or(0.0, |m| m.list.max());
+        let marks = &mut self.ui_anim.marks_scroll;
+        marks.set(marks.target.clamp(0.0, max));
+        if !moving {
+            return;
+        }
+        // A lista andou debaixo do ponteiro parado.
+        let (x, y) = self.mouse;
+        if self.x.drag.as_ref().is_some_and(|d| d.active) {
+            self.drag_move(x, y);
+        } else if g.panel.is_some_and(|p| p.contains(x, y)) {
+            let hit = self.hit(x, y);
+            if hit != self.hover {
+                self.hover = hit;
+                self.update_cursor();
+            }
+        }
+    }
+
+    /// Roda do mouse sobre as abas ou os favoritos.
+    pub(super) fn sidebar_wheel(&mut self, dy: f32, smooth: bool) -> bool {
+        let (x, y) = self.mouse;
+        let g = self.geom();
+        if !g.panel.is_some_and(|p| p.contains(x, y)) {
+            return false;
+        }
+        if self.x.menu.is_some() {
+            return true;
+        }
+        // Um "dente" (100 px na página) anda pouco mais de duas abas.
+        let dy = if smooth { dy * 0.8 } else { dy };
+        let marks = self.side(&g).bm.map(|m| m.list);
+        let (spring, max) = match (marks, g.strip) {
+            (Some(m), _) if m.view.contains(x, y) => (&mut self.ui_anim.marks_scroll, m.max()),
+            (_, Some(s)) if y >= g.url.bottom() && y < g.new_tab.bottom() => {
+                (&mut self.ui_anim.tabs_scroll, s.max())
+            }
+            _ => return true,
+        };
+        let to = (spring.target + dy).clamp(0.0, max);
+        if smooth {
+            spring.set(to);
+        } else {
+            spring.snap(to);
+        }
+        self.x.rehover = true;
+        self.redraw();
+        true
     }
 
     pub(super) fn side(&self, g: &Geom) -> Side {
@@ -113,7 +179,7 @@ impl App {
         let after = g.downloads.unwrap_or(g.settings);
         let shortcuts = [0, 1, 2]
             .map(|i| Rect::new(after.right() + 2.0 + i as f32 * 30.0, after.y, 28.0, 28.0));
-        let ws_y = g.settings.y - 36.0;
+        let ws_y = ws_top(g);
         let ws_add = Rect::new(left + iw - 28.0, ws_y, 28.0, 28.0);
         let mut ws = Vec::new();
         let max_dots = ((iw - 120.0) / 22.0).max(1.0) as usize;
@@ -123,24 +189,17 @@ impl App {
         let label_x = left + ws.len() as f32 * 22.0 + 6.0;
         let ws_label = Rect::new(label_x, ws_y, (ws_add.x - label_x - 4.0).max(0.0), 28.0);
         // Favoritos entre a lista de abas e os espaços.
-        let start = g.new_tab.bottom() + 12.0;
-        let end = ws_y - 10.0;
-        let mut bm_header = None;
-        let mut bm_items = Vec::new();
-        if end - start >= 22.0 + BM_ROW {
-            let h = Rect::new(left, start, iw, 22.0);
-            bm_header = Some(h);
-            let fit = ((end - h.bottom()) / BM_ROW) as usize;
+        let bm = strip::marks(g.new_tab, &list_area(g), self.ui_anim.marks_scroll.value);
+        let bm_items = bm.as_ref().map_or(Vec::new(), |m| {
             let b = bookmarks::lock();
-            for (k, node) in b.bar().iter().take(fit).enumerate() {
-                bm_items.push((
-                    Rect::new(left, h.bottom() + k as f32 * BM_ROW, iw, BM_ROW - 2.0),
-                    node.id,
-                ));
-            }
-        }
+            let bar = b.bar();
+            m.rows
+                .iter()
+                .filter_map(|(i, r)| Some((*r, bar.get(*i)?.id)))
+                .collect()
+        });
         Side {
-            bm_header,
+            bm,
             bm_items,
             ws,
             ws_add,
@@ -153,7 +212,8 @@ impl App {
     /// Alvo nas abas: `Hit::Tab`, `Hit::TabClose` ou o ícone de som.
     pub(super) fn tab_hit(&self, g: &Geom, x: f32, y: f32) -> Option<Hit> {
         for (i, (t, r)) in self.tabs.iter().zip(g.tabs.iter()).enumerate() {
-            if r.h <= 0.0 || !r.contains(x, y) {
+            let shown = g.tab_view(t.pinned).map_or(true, |v| v.contains(x, y));
+            if r.h <= 0.0 || !shown || !r.contains(x, y) {
                 continue;
             }
             if t.pinned {
@@ -181,14 +241,22 @@ impl App {
             }
         }
         let side = self.side(g);
-        if side.bm_header.is_some_and(|r| r.contains(x, y)) {
-            return Some(XHit::BookmarksHeader);
-        }
-        if let Some((_, id)) = side.bm_items.iter().find(|(r, _)| r.contains(x, y)) {
-            return Some(XHit::Bookmark(*id));
+        if let Some(m) = &side.bm {
+            if m.header.contains(x, y) {
+                return Some(XHit::BookmarksHeader);
+            }
+            let mut rows = side.bm_items.iter();
+            if let Some((_, id)) = rows.find(|(r, _)| r.contains(x, y)) {
+                if m.list.view.contains(x, y) {
+                    return Some(XHit::Bookmark(*id));
+                }
+            }
         }
         if let Some((_, id)) = side.ws.iter().find(|(r, _)| r.contains(x, y)) {
             return Some(XHit::Workspace(*id));
+        }
+        if side.ws_label.contains(x, y) {
+            return Some(XHit::WorkspaceName);
         }
         if side.ws_add.contains(x, y) {
             return Some(XHit::WorkspaceAdd);
@@ -291,6 +359,10 @@ impl App {
                 }
             }
             XHit::Workspace(id) => self.switch_workspace(id),
+            XHit::WorkspaceName => {
+                let r = self.side(&self.geom()).ws_label;
+                self.workspace_menu(self.tabs.group(), r.x, r.y);
+            }
             XHit::WorkspaceAdd => {
                 let id = self.x.ws.add("");
                 self.cfg.mark_session();
@@ -302,7 +374,7 @@ impl App {
                     .map(|w| w.name.clone())
                     .unwrap_or_default();
                 self.close_panels();
-                self.x.ws_rename = Some((id, Field::new(&name)));
+                self.x.ws_rename = Some((id, Field::selected(&name)));
             }
             XHit::MainMenu => {
                 let r = self.side(&self.geom()).menu;
@@ -363,6 +435,7 @@ impl App {
         let pinned = t.pinned;
         let muted = t.muted;
         let group = t.group;
+        let url = t.url().to_string();
         let item = |label: &str, a: MenuAction| MenuItem {
             label: label.to_string(),
             action: Some(a),
@@ -382,8 +455,22 @@ impl App {
                 },
                 MenuAction::Mute(id),
             ),
-            sep(),
         ];
+        if self.can_nap(id) {
+            items.push(item("Adormecer aba", MenuAction::Nap(id)));
+        }
+        if !crate::sleep::site_of(&url).is_empty() {
+            let kept = crate::sleep::never(&self.cfg.s.performance.never_sleep, &url);
+            items.push(item(
+                if kept {
+                    "Deixar este site adormecer"
+                } else {
+                    "Nunca adormecer este site"
+                },
+                MenuAction::NeverSleep(id),
+            ));
+        }
+        items.push(sep());
         for w in &self.x.ws.list {
             if w.id != group || pinned {
                 items.push(item(
@@ -514,6 +601,8 @@ impl App {
                 self.cfg.mark_session();
             }
             MenuAction::Mute(id) => self.toggle_mute(id),
+            MenuAction::Nap(id) => self.nap(id),
+            MenuAction::NeverSleep(id) => self.toggle_never_sleep(id),
             MenuAction::MoveTo(id, g) => self.move_tab_to_group(id, g),
             MenuAction::MoveToNew(id) => {
                 let g = self.x.ws.add("");
@@ -565,7 +654,7 @@ impl App {
                     .get(id)
                     .map(|w| w.name.clone())
                     .unwrap_or_default();
-                self.x.ws_rename = Some((id, Field::new(&name)));
+                self.x.ws_rename = Some((id, Field::selected(&name)));
             }
             MenuAction::ColorWorkspace(id) => {
                 self.x.ws.cycle_color(id);
@@ -575,6 +664,7 @@ impl App {
             MenuAction::Detach(tab) => self.shared.ask(windows::Request::Detach { tab, at: None }),
             MenuAction::ToWindow(tab, to) => self.shared.ask(windows::Request::MoveTab { tab, to }),
             MenuAction::Act(a) => self.run_action(a),
+            MenuAction::Ctx(a) => self.run_ctx_action(a),
             MenuAction::Quit => self.shared.ask(windows::Request::Quit),
             MenuAction::RemoveBookmark(id) => {
                 bookmarks::lock().remove(id);
@@ -754,7 +844,12 @@ impl App {
         if !panel.contains(x, y) {
             return None;
         }
-        let split = self.unpinned_top(g);
+        let split = g.split;
+        // Fora da faixa que rola não há onde soltar: vale a beirada dela.
+        let y = g.strip.map_or(y, |s| match s.view {
+            v if s.pins || y >= v.y => y.clamp(v.y, v.bottom() - 1.0),
+            _ => y,
+        });
         let pin_zone = y < split - 2.0 || (self.tabs.pinned_count() == 0 && y < split + 6.0);
         if pin_zone {
             // Grade de fixadas: antes da primeira cujo centro está depois do mouse.
@@ -791,6 +886,12 @@ impl App {
             });
         }
         let group = self.tabs.group();
+        let mark_at = |y: f32| {
+            let y = g
+                .strip
+                .map_or(y, |s| y.clamp(s.view.y, s.view.bottom() - 2.0));
+            Rect::new(g.new_tab.x + 6.0, y, g.new_tab.w - 12.0, 2.0)
+        };
         for (t, r) in self.tabs.iter().zip(g.tabs.iter()) {
             if t.pinned || t.group != group {
                 continue;
@@ -799,19 +900,14 @@ impl App {
                 return Some(Drop {
                     pin: false,
                     before: Some(t.id),
-                    mark: Rect::new(r.x + 6.0, r.y - 2.0, r.w - 12.0, 2.0),
+                    mark: mark_at(r.y - 2.0),
                 });
             }
         }
         Some(Drop {
             pin: false,
             before: None,
-            mark: Rect::new(
-                g.new_tab.x + 6.0,
-                g.new_tab.y - 2.0,
-                g.new_tab.w - 12.0,
-                2.0,
-            ),
+            mark: mark_at(g.list_end - 2.0),
         })
     }
 
@@ -823,8 +919,10 @@ impl App {
         let th = self.cfg.theme;
         // Divisa entre fixadas e comuns.
         if self.tabs.pinned_count() > 0 {
-            let y = self.unpinned_top(g) - 3.0;
-            p.rect(Rect::new(g.url.x + 8.0, y, g.url.w - 16.0, 1.0), th.outline);
+            let y = g.split - 3.0;
+            if g.tab_view(true).map_or(true, |v| v.contains(v.x + 1.0, y)) {
+                p.rect(Rect::new(g.url.x + 8.0, y, g.url.w - 16.0, 1.0), th.outline);
+            }
         }
         let Some(d) = self.x.drag.as_ref().filter(|d| d.active) else {
             return;
@@ -882,7 +980,8 @@ impl App {
         };
         let idle = IconState::IDLE;
         // Favoritos.
-        if let Some(h) = side.bm_header {
+        if let Some(m) = &side.bm {
+            let h = m.header;
             let hov = xh == Some(XHit::BookmarksHeader);
             p.text(
                 h.x + 6.0,
@@ -901,6 +1000,7 @@ impl App {
                     th.dim,
                 );
             }
+            let old = p.clip_to(m.list.view);
             for (r, id) in &side.bm_items {
                 let Some(n) = b.get(*id) else { continue };
                 if xh == Some(XHit::Bookmark(*id)) {
@@ -925,6 +1025,8 @@ impl App {
                     icons::draw(p, Icon::ChevronDown, ir, th.dim, &idle, now);
                 }
             }
+            p.unclip(old);
+            ui::paint_thumb(p, &m.list, !self.ui_anim.marks_scroll.is_settled());
         }
         // Espaços de trabalho.
         let cur = self.tabs.group();
@@ -948,8 +1050,16 @@ impl App {
             }
         }
         if let Some(w) = self.x.ws.get(cur) {
-            let t = p.ellipsize(&w.name, f, side.ws_label.w);
-            p.text_in(side.ws_label, side.ws_label.x, &t, f, th.text);
+            let t = p.ellipsize(&w.name, f, side.ws_label.w - 8.0);
+            if xh == Some(XHit::WorkspaceName) {
+                let w = (p.measure(&t, f) + 12.0).min(side.ws_label.w);
+                p.rrect(
+                    Rect::new(side.ws_label.x - 4.0, side.ws_label.y + 2.0, w, 24.0),
+                    7.0,
+                    th.hover,
+                );
+            }
+            p.text_in(side.ws_label, side.ws_label.x + 2.0, &t, f, th.text);
         }
         let hov = |h: XHit| xh == Some(h);
         let state = |on: bool| IconState {
@@ -981,6 +1091,25 @@ impl App {
         let c = if on { th.text } else { th.dim };
         icons::draw_button(p, Icon::Menu, side.menu, 18.0, c, &state(on), now);
     }
+}
+
+/// Espaço das abas e dos favoritos: do campo de endereço até a linha dos
+/// espaços de trabalho.
+fn list_area(g: &Geom) -> Area {
+    Area {
+        x: g.url.x,
+        w: g.url.w,
+        top: g.url.bottom() + 16.0,
+        bottom: ws_top(g) - 10.0,
+        tab_h: g.m.tab_h,
+        tab_gap: g.m.tab_gap,
+        marks: bookmarks::lock().bar().len(),
+    }
+}
+
+/// Linha dos espaços de trabalho, acima do rodapé.
+fn ws_top(g: &Geom) -> f32 {
+    g.settings.y - 36.0
 }
 
 fn sep() -> MenuItem {

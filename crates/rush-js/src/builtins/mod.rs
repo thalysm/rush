@@ -16,6 +16,7 @@ mod function;
 pub(crate) mod generator;
 mod global;
 pub(crate) mod intl;
+mod intl_ext;
 mod json;
 mod math;
 mod number;

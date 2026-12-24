@@ -1147,7 +1147,7 @@ impl App {
         if !self.is_active(id) || self.hidden || self.url_focus {
             return;
         }
-        if self.x.menu.is_some() || self.ctx_menu.is_some() || self.x.finder.is_some() {
+        if self.x.menu.is_some() || self.x.finder.is_some() {
             return;
         }
         if self.x.picker.closed.take() == Some((host, ask.node)) {
