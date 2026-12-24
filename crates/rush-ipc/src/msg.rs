@@ -29,6 +29,8 @@ pub const MAX_PANIC: usize = 32 << 10;
 pub const MAX_URL: usize = 2 << 20;
 /// Teto de textos curtos (título, mensagem de erro, cookie, relatório).
 pub const MAX_TEXT: usize = 64 << 10;
+/// Políticas de segurança por documento.
+pub const MAX_POLICIES: usize = 64;
 /// Cabeçalhos por pedido ou resposta.
 pub const MAX_HEADERS: usize = 256;
 /// Retângulos de dano por quadro.
@@ -193,6 +195,11 @@ pub struct Commit {
     pub body: Vec<u8>,
     /// Falha da navegação: o renderer mostra a página de erro.
     pub error: Option<String>,
+    /// Políticas de segurança (CSP) do documento; `true`: só avisam.
+    pub policy: Vec<(bool, String)>,
+    /// O endereço que `'self'` quer dizer, se o do documento não tem site
+    /// (`srcdoc`, `blob:`, `data:`); vazio: o do documento.
+    pub owner: String,
 }
 
 /// Pedido de rede do renderer (espelho de `rush_engine::Request`). As
@@ -1113,6 +1120,12 @@ impl ToRenderer {
                 e.str(&c.content_type);
                 e.bytes(&c.body);
                 e.opt_str(c.error.as_deref());
+                e.len(c.policy.len());
+                for (report_only, p) in &c.policy {
+                    e.bool(*report_only);
+                    e.str(p);
+                }
+                e.str(&c.owner);
                 e.finish()
             }
             ToRenderer::Resize { view, surface } => {
@@ -1563,6 +1576,13 @@ impl ToRenderer {
                 content_type: d.str(1024)?,
                 body: d.bytes(MAX_BODY)?.to_vec(),
                 error: d.opt_str(MAX_TEXT)?,
+                policy: {
+                    let n = d.count(MAX_POLICIES, 5)?;
+                    (0..n)
+                        .map(|_| Ok((d.bool()?, d.str(MAX_TEXT)?)))
+                        .collect::<Result<_>>()?
+                },
+                owner: d.str(MAX_URL)?,
             }),
             3 => {
                 let view = get_view(&mut d)?;

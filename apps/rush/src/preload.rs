@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 
 use rush_engine::{Destination, Request, ResourceLoader, Response};
-use rush_net::csp::Csp;
+use rush_net::csp::{Asker, Kind, Policy};
 
 /// Até onde se procura (o `<head>` de um site grande cabe em muito menos).
 const MAX_SCAN: usize = 512 << 10;
@@ -23,7 +23,7 @@ const MAX_REQUESTS: usize = 32;
 pub struct Scanner {
     page: String,
     base: String,
-    csp: Vec<Csp>,
+    policy: Policy,
     /// Até onde os marcadores já foram lidos.
     pos: usize,
     asked: HashSet<String>,
@@ -41,17 +41,10 @@ impl Scanner {
         {
             return None;
         }
-        let policy = |(k, _): &&(String, String)| k == "content-security-policy";
         Some(Scanner {
             page: head.url.clone(),
             base: head.url.clone(),
-            csp: head
-                .headers
-                .iter()
-                .filter(policy)
-                .flat_map(|(_, v)| v.split(','))
-                .map(Csp::parse)
-                .collect(),
+            policy: Policy::with(&head.url, &Policy::from_headers(&head.headers)),
             pos: 0,
             asked: HashSet::new(),
             done: false,
@@ -106,7 +99,8 @@ impl Scanner {
             }
             self.pos = next;
             if let Some((href, kind)) = self.wanted(&tag) {
-                self.ask(&href, kind, &mut out);
+                let nonce = tag.attr("nonce").unwrap_or("");
+                self.ask(&href, kind, nonce, &mut out);
             }
             self.done |= self.pos > MAX_SCAN || self.asked.len() >= MAX_REQUESTS;
         }
@@ -153,17 +147,30 @@ impl Scanner {
         None
     }
 
-    fn ask(&mut self, href: &str, kind: Destination, out: &mut Vec<(String, Destination)>) {
+    fn ask(
+        &mut self,
+        href: &str,
+        kind: Destination,
+        nonce: &str,
+        out: &mut Vec<(String, Destination)>,
+    ) {
         let Some(mut url) = rush_net::resolve_url(&self.base, href) else {
             return;
         };
         url.truncate(url.find('#').unwrap_or(url.len()));
-        let directive = match kind {
-            Destination::Style => "style-src",
-            _ => "script-src",
+        let what = match kind {
+            Destination::Style => Kind::Style,
+            _ => Kind::Script,
         };
-        let allowed = |c: &Csp| c.allows(directive, &url, &self.page);
-        if url.starts_with("http") && self.csp.iter().all(allowed) && self.asked.insert(url.clone())
+        let by = Asker {
+            nonce: nonce.into(),
+            parser_inserted: true,
+            ..Asker::default()
+        };
+        url = self.policy.upgraded(&url).unwrap_or(url);
+        if url.starts_with("http")
+            && self.policy.allows(what, &url, &by)
+            && self.asked.insert(url.clone())
         {
             out.push((url, kind));
         }
@@ -291,6 +298,9 @@ mod tests {
                     <link rel=stylesheet href=https://c.test/b.css>";
         let got = urls(&mut scanner("style-src 'self'"), html);
         assert_eq!(got, ["https://a.test/z/a.css"]);
+        let html = "<script src=a.js></script><script nonce=n src=b.js></script>";
+        let got = urls(&mut scanner("script-src 'nonce-n' 'strict-dynamic'"), html);
+        assert_eq!(got, ["https://a.test/x/b.js"]);
         let html = "<meta http-equiv=Content-Security-Policy content=\"style-src 'none'\">\
                     <link rel=stylesheet href=a.css>";
         assert!(urls(&mut scanner(""), html).is_empty());

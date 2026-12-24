@@ -113,6 +113,8 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             content_type: "text/html; charset=utf-8".into(),
             body: b"<p>oi</p>".to_vec(),
             error: None,
+            policy: vec![(false, "img-src 'self'".into()), (true, "x".into())],
+            owner: "https://exemplo.com/".into(),
         }),
         ToRenderer::Commit(Commit {
             nav: 4,
@@ -121,6 +123,8 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             content_type: String::new(),
             body: Vec::new(),
             error: Some("DNS falhou".into()),
+            policy: Vec::new(),
+            owner: String::new(),
         }),
         ToRenderer::Resize {
             view: Viewport {

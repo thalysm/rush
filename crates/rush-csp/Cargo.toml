@@ -1,0 +1,13 @@
+[package]
+name = "rush-csp"
+description = "Content-Security-Policy, Subresource Integrity e nosniff: o que uma página pode carregar e executar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# SHA-2 pela CNG do Windows (BCrypt): nada de criptografia própria (ADR 0002).
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

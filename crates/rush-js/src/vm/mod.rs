@@ -380,6 +380,8 @@ type ConsoleFn = Box<dyn FnMut(ConsoleLevel, &str)>;
 /// Gancho do embutidor com os valores de cada chamada do `console`
 /// (ferramentas de desenvolvedor): tipo (`"log"`, `"warn"`, `"table"`,
 /// `"clear"`...), texto já formatado e os argumentos.
+/// Pode transformar este texto em código?
+pub type EvalGate = fn(&mut Runtime, &str) -> bool;
 pub type ConsoleHook = fn(&mut Runtime, &'static str, &str, &[Value]);
 type RejectionFn = Box<dyn FnMut(&mut Runtime, Value, Value)>;
 type ExceptionFn = Box<dyn FnMut(&mut Runtime, &JsError)>;
@@ -425,6 +427,7 @@ pub struct Runtime {
     pub(crate) regexp_last: Option<crate::builtins::regexp::LastMatch>,
     console: Option<ConsoleFn>,
     console_hook: Option<ConsoleHook>,
+    eval_gate: Option<EvalGate>,
     gc_stress: bool,
     /// No modo de teste, um ponto seguro a cada tantos (e quantos faltam).
     gc_every: (u32, u32),
@@ -558,6 +561,7 @@ impl Runtime {
             regexp_last: None,
             console: None,
             console_hook: None,
+            eval_gate: None,
             gc_stress: false,
             gc_every: (1, 0),
             diag: std::env::var_os("RUSH_JS_DIAG").is_some(),
@@ -1454,6 +1458,22 @@ impl Runtime {
     /// Destino das mensagens do `console` (sem isto, vão para stdout/stderr).
     pub fn set_console(&mut self, f: impl FnMut(ConsoleLevel, &str) + 'static) {
         self.console = Some(Box::new(f));
+    }
+
+    /// Instala quem decide se a página pode usar `eval` e `new Function`.
+    pub fn set_eval_gate(&mut self, f: EvalGate) {
+        self.eval_gate = Some(f);
+    }
+
+    pub(crate) fn may_eval(&mut self, src: &str) -> JsResult<()> {
+        if self.eval_gate.map_or(true, |f| f(self, src)) {
+            return Ok(());
+        }
+        let p = self.realm.eval_error_proto;
+        Err(self.make_error(
+            p,
+            "Refused to evaluate a string as JavaScript because of the page's Content Security Policy.",
+        ))
     }
 
     /// Instala o gancho com os valores das chamadas do `console`.

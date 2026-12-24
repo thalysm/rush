@@ -1681,6 +1681,13 @@ name = "rush-core"
 version = "0.1.1"
 
 [[package]]
+name = "rush-csp"
+version = "0.1.1"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rush-css"
 version = "0.1.1"
 dependencies = [
@@ -1695,6 +1702,7 @@ version = "0.1.1"
 name = "rush-engine"
 version = "0.1.1"
 dependencies = [
+ "rush-csp",
  "rush-css",
  "rush-dom",
  "rush-font",
@@ -1789,6 +1797,7 @@ dependencies = [
  "brotli-decompressor",
  "flate2",
  "native-tls",
+ "rush-csp",
  "rush-engine",
  "url",
 ]
@@ -1914,6 +1923,7 @@ version = "0.1.1"
 dependencies = [
  "rush-canvas",
  "rush-cdm",
+ "rush-csp",
  "rush-css",
  "rush-dom",
  "rush-engine",

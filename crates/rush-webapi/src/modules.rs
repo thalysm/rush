@@ -98,7 +98,9 @@ pub(crate) fn warm(s: &mut State, url: &str, text: &str) {
         let Ok(dep) = resolve_spec(s, &spec, url) else {
             continue;
         };
-        if s.script_cache.contains_key(&dep) {
+        let by = s.module_asker();
+        if s.script_cache.contains_key(&dep) || !s.policy.allows(rush_csp::Kind::Script, &dep, &by)
+        {
             continue;
         }
         if s.warmed >= WARM_MAX {

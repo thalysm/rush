@@ -386,6 +386,8 @@ pub struct Host {
     pub sandbox: String,
     /// Tempo para criar o processo (ms).
     pub spawn_ms: f64,
+    /// Política e dono do próximo documento ([`Host::protect`]).
+    protect: (Vec<(bool, String)>, String),
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -493,6 +495,7 @@ impl Host {
             site: String::new(),
             sandbox,
             spawn_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            protect: Default::default(),
         })
     }
 
@@ -588,9 +591,23 @@ impl Host {
             .and_then(rush_sys::Child::cpu_time)
     }
 
+    /// Políticas de segurança (CSP) do próximo [`commit`](Self::commit), e o
+    /// endereço que `'self'` quer dizer nelas (vazio: o do documento).
+    pub fn protect(&mut self, mut policy: Vec<(bool, String)>, owner: String) {
+        policy.truncate(rush_ipc::MAX_POLICIES);
+        for (_, p) in &mut policy {
+            // Uma que não cabe na mensagem não pode sumir: fecha tudo.
+            if p.len() > rush_ipc::MAX_TEXT {
+                *p = "default-src 'none'".into();
+            }
+        }
+        self.protect = (policy, owner);
+    }
+
     /// Entrega o documento buscado pelo navegador (ou o erro da busca) e
     /// trava o processo na origem dele.
     pub fn commit(&mut self, nav: u64, url: &str, res: Result<Resource, String>) {
+        let (policy, owner) = std::mem::take(&mut self.protect);
         let (final_url, commit) = match res {
             Ok(r) => (
                 r.url.clone(),
@@ -601,6 +618,8 @@ impl Host {
                     content_type: r.content_type,
                     body: r.body,
                     error: None,
+                    policy,
+                    owner,
                 },
             ),
             Err(e) => (
@@ -612,6 +631,8 @@ impl Host {
                     content_type: String::new(),
                     body: Vec::new(),
                     error: Some(e.chars().take(4000).collect()),
+                    policy: Vec::new(),
+                    owner: String::new(),
                 },
             ),
         };

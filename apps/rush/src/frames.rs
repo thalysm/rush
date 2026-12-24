@@ -29,6 +29,7 @@ use rush_ipc::frames::{
     FrameSlot, FrameSource, PostBody, ROOT_FRAME,
 };
 use rush_ipc::{Disposition, IRect, InputEvent, PermissionKind, ToBrowser, ToRenderer, Viewport};
+use rush_net::csp::Policy;
 
 use crate::adblock;
 use crate::host::{self, site_of, FrameLock, Host, HostEvent, NavFetch, Sink};
@@ -105,11 +106,31 @@ struct Doc {
     url: String,
     /// `None`: origem opaca.
     origin: Option<String>,
-    /// Políticas CSP dos cabeçalhos (`frame-src`).
-    csp: Vec<String>,
+    /// Políticas CSP dos cabeçalhos; `true`: só avisam.
+    policy: Vec<(bool, String)>,
+    /// O que `'self'` quer dizer nelas, se o documento herdou as de quem o
+    /// fez (`srcdoc`, `blob:`, `data:`).
+    owner: String,
     /// O renderer já está com este documento (mensagens de antes são do
     /// anterior).
     live: bool,
+}
+
+impl Doc {
+    /// O endereço de que as políticas do documento falam.
+    fn base(&self) -> &str {
+        match self.owner.as_str() {
+            "" => &self.url,
+            o => o,
+        }
+    }
+}
+
+fn csp_header(report_only: bool) -> &'static str {
+    match report_only {
+        true => "content-security-policy-report-only",
+        false => "content-security-policy",
+    }
 }
 
 struct Node {
@@ -520,7 +541,8 @@ impl Frames {
             num,
             url: url.to_string(),
             origin: origin_of(url),
-            csp: header_all(headers, "content-security-policy"),
+            policy: Policy::from_headers(headers),
+            owner: String::new(),
             live: false,
         };
     }
@@ -907,11 +929,17 @@ impl Frames {
                     body,
                 },
                 attachment: None,
-                headers: Vec::new(),
+                // A política de quem o fez vale para ele.
+                headers: asker
+                    .policy
+                    .iter()
+                    .map(|(report_only, p)| (csp_header(*report_only).into(), p.clone()))
+                    .collect(),
             };
             // `blob:`, `srcdoc` e `about:blank` têm a origem de quem os fez.
             if let Some(n) = self.nodes.get_mut(&id) {
                 n.doc.origin = asker.origin.clone();
+                n.doc.owner = asker.base().to_string();
             }
             self.commit(env, root, id, nav, &url, Ok(doc), out);
             return;
@@ -1024,7 +1052,7 @@ impl Frames {
 
     /// `frame-src` da página de fora deixa `url`?
     fn frame_src(&self, parent: &Doc, url: &str) -> Result<(), String> {
-        if rush_net::csp::allows_frame(&parent.csp, url, &parent.url) {
+        if rush_net::csp::allows_frame(&parent.policy, url, parent.base()) {
             Ok(())
         } else {
             Err(
@@ -1129,9 +1157,10 @@ impl Frames {
         let Some(n) = self.nodes.get_mut(&id) else {
             return;
         };
-        let csp = header_all(&headers, "content-security-policy");
+        let policy = Policy::from_headers(&headers);
         let mut allowed = n.granted;
-        for p in csp.iter().flat_map(|h| h.split(',')) {
+        let strict = policy.iter().filter(|(report_only, _)| !report_only);
+        for p in strict.flat_map(|(_, h)| h.split(',')) {
             if let Some(s) = rush_net::csp::Csp::parse(p).sandbox() {
                 allowed = allowed.and(Allowed::parse(&s));
             }
@@ -1160,13 +1189,18 @@ impl Frames {
             n.host = new_host(env, root, js);
             n.shown = false;
         }
+        let owner = match scheme {
+            "blob" | "about" | "data" if !failed => std::mem::take(&mut n.doc.owner),
+            _ => String::new(),
+        };
         n.allowed = allowed;
         n.failed = failed;
         n.doc = Doc {
             num: n.doc.num + 1,
             url: final_url,
             origin: origin.clone(),
-            csp,
+            policy: policy.clone(),
+            owner: owner.clone(),
             live: false,
         };
         n.videos.clear();
@@ -1196,6 +1230,7 @@ impl Frames {
         // A árvore vai antes do documento: os scripts dele já leem `parent`.
         self.send_tree(root);
         if let Some(h) = self.nodes.get_mut(&id).and_then(|n| n.host.as_mut()) {
+            h.protect(policy, owner);
             h.commit(nav, url, res);
         }
         self.send(root, parent, FrameIn::Opaque { node, opaque });

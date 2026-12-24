@@ -92,7 +92,9 @@ pub(crate) fn doc_write(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Va
     });
     if let Some(mut spot) = spot {
         spot.text.push_str(&html);
+        let old = with(|s| std::mem::replace(&mut s.writing, true));
         let r = advance(rt, script, &mut spot, false);
+        with(|s| s.writing = old);
         with(|s| s.writes.spots.insert(script, spot));
         r?;
     }
@@ -106,7 +108,9 @@ pub(crate) fn finish(rt: &mut Runtime, script: NodeId) {
         return;
     };
     if !spot.text.is_empty() && spot.open.is_empty() && spot.tops.is_empty() {
+        let old = with(|s| std::mem::replace(&mut s.writing, true));
         let _ = advance(rt, Some(script), &mut spot, true);
+        with(|s| s.writing = old);
         nodes::flush_reactions(rt);
     }
 }

@@ -145,6 +145,8 @@ pub struct Request {
     /// e o cache é repartido por ele. `None`: quem pede é o próprio topo.
     pub top_site: Option<String>,
     pub destination: Destination,
+    /// O elemento que pede (nonce, integrity), para a política da página.
+    pub asker: rush_csp::Asker,
 }
 
 impl Request {

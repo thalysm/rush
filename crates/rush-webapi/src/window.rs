@@ -819,6 +819,8 @@ fn fetch(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let last = o.next();
     let sync = last == Some("sync");
     let stream = last == Some("stream");
+    // `integrity` tem espaços entre os valores: é o resto do texto.
+    req.asker.integrity = o.collect::<Vec<_>>().join(" ");
     req.destination = Destination::Fetch;
     let doc_href = doc.href();
     req.origin = rush_engine::origin_of(&doc_href);

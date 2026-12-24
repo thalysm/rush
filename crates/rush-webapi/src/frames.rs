@@ -121,11 +121,21 @@ fn source_of(doc: &Document, n: NodeId, base: &str) -> Option<FrameSource> {
         if may.has(Allowed::SAME_ORIGIN) && !alive {
             return None;
         }
-        let base = base.replace('&', "&amp;").replace('"', "&quot;");
+        let quoted = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;");
+        let mut body = String::from("<!doctype html>");
+        // As políticas dos cabeçalhos vão pelo navegador; as dos `<meta>`,
+        // junto.
+        for p in rush_engine::meta_policies(doc) {
+            let p = quoted(&p);
+            body.push_str(&format!(
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"{p}\">"
+            ));
+        }
+        body.push_str(&format!("<base href=\"{}\">{html}", quoted(base)));
         return Some(FrameSource::Inline {
             url: "about:srcdoc".into(),
             content_type: "text/html; charset=utf-8".into(),
-            body: format!("<!doctype html><base href=\"{base}\">{html}").into_bytes(),
+            body: body.into_bytes(),
         });
     }
     let src = e.attr("src").map(str::trim).filter(|s| !s.is_empty())?;
@@ -299,11 +309,22 @@ pub(crate) fn update(s: &mut State, n: NodeId, entered: bool) {
     let base = s.base_url();
     s.frames.next += 1;
     let gen = s.frames.next;
-    let Some(open) = open_of(&s.doc, n, &base, gen) else {
+    let Some(mut open) = open_of(&s.doc, n, &base, gen) else {
         close(s, n);
         queue_load(s, n);
         return;
     };
+    if let FrameOut::Open {
+        source: src @ (FrameSource::Url(_) | FrameSource::Inline { .. }),
+        ..
+    } = &mut open
+    {
+        let (FrameSource::Url(u) | FrameSource::Inline { url: u, .. }) = &*src;
+        let by = rush_csp::Asker::default();
+        if u != "about:srcdoc" && !s.policy.fetch(rush_csp::Kind::Frame, u, false, &by) {
+            *src = FrameSource::Url("about:blank".into());
+        }
+    }
     let lazy = s
         .doc
         .element(n)

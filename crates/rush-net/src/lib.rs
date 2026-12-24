@@ -33,7 +33,8 @@ pub mod certs;
 mod conn;
 mod cookies;
 mod cors;
-pub mod csp;
+/// Content-Security-Policy, `integrity` e `nosniff`.
+pub use rush_csp as csp;
 mod date;
 mod doh;
 mod h1;
@@ -710,6 +711,21 @@ enum Src {
 }
 
 /// Uma resposta com o corpo por ler.
+/// `X-Content-Type-Options: nosniff`: a resposta é do tipo que o pedido usa?
+fn sniffs(req: &Request, resp: &Response) -> Result<(), String> {
+    let kind = match req.destination {
+        Destination::Style => csp::Kind::Style,
+        Destination::Script => csp::Kind::Script,
+        _ => return Ok(()),
+    };
+    let head = |k: &str| resp.header(k).unwrap_or_default();
+    let ty = head("content-type");
+    match csp::nosniff_ok(kind, &head("x-content-type-options"), &ty) {
+        true => Ok(()),
+        false => Err(format!("{}: o tipo '{ty}' não serve (nosniff)", req.url)),
+    }
+}
+
 struct Fetched {
     resp: Response,
     src: Src,
@@ -1141,6 +1157,10 @@ impl Inner {
                 None
             };
             let Some(location) = location else {
+                if let Err(e) = sniffs(&cur, &fetched.resp) {
+                    fetched.discard(self);
+                    return Err(e);
+                }
                 let mut f = fetched;
                 f.resp.url = cur.url.clone();
                 f.resp.redirected = redirected;

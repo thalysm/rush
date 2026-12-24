@@ -201,6 +201,14 @@ pub(crate) fn parse_in(html: &str, ctx: NodeId, run_scripts: bool) -> Vec<NodeId
         let nodes = s.doc.import_children(&frag, NodeId::ROOT);
         for &n in &nodes {
             own(s, n, doc);
+            if s.policy.any() {
+                for d in s.doc.owned_nodes(n) {
+                    let css = s.doc.element(d).and_then(|e| e.attr("style"));
+                    if css.is_some_and(|c| !crate::csp::may_style(s, c)) {
+                        s.doc.remove_attr(d, "style");
+                    }
+                }
+            }
             if run_scripts {
                 continue;
             }

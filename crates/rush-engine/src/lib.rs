@@ -11,6 +11,7 @@ use std::time::Instant;
 pub mod blob;
 pub mod css;
 pub mod fetch;
+mod guard;
 pub mod images;
 pub mod live;
 pub mod pictures;
@@ -23,6 +24,7 @@ pub use fetch::{
     Credentials, Destination, RedirectMode, Request, RequestMode, Response, ResponseType,
     SocketEvent, SocketHandle, SocketRequest,
 };
+pub use guard::{asker_of, meta_policies, Guarded};
 pub use images::{FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUDGET};
 pub use live::{Anchor, Live, LiveStats, Update};
 
@@ -129,6 +131,15 @@ pub trait ResourceLoader: Send + Sync {
         let _ = (req, on_event);
         Err("WebSocket não suportado por este carregador".into())
     }
+    /// Política de segurança (CSP) do documento que usa esta porta.
+    fn policy(&self) -> Option<Arc<rush_csp::Policy>> {
+        None
+    }
+    /// A porta por baixo da política ([`Guarded`]): quem tem a própria (um
+    /// worker) não segue a da página.
+    fn unguarded(&self) -> Option<Arc<dyn ResourceLoader>> {
+        None
+    }
 }
 
 /// Uma imagem a buscar: a chave usada no layout e o endereço absoluto.
@@ -231,6 +242,7 @@ pub fn fetch_images_in_parts(
     let permits = Permits::new(IMAGE_DECODERS);
     let fetch_one = |r: &ImageRequest| -> Option<FetchedImage> {
         let (bytes, ct) = if r.url.starts_with("data:") {
+            allowed(loader, rush_csp::Kind::Image, &r.url)?;
             decode_data_uri(&r.url)?
         } else {
             let req = Request::subresource(&r.url, Destination::Image, r.referrer.as_deref());
@@ -512,6 +524,7 @@ pub fn fetch_fonts_each(
             FontSource::Url(u) => u,
         };
         let bytes = if url.starts_with("data:") {
+            allowed(loader, rush_csp::Kind::Font, url)?;
             decode_data_uri(url)?.0
         } else {
             let req = Request::subresource(url, Destination::Font, r.referrer.as_deref());
@@ -567,6 +580,15 @@ pub fn fetch_fonts(reqs: &[FontRequest], loader: &dyn ResourceLoader) -> Vec<Web
     v
 }
 
+/// Um recurso que não passa pela porta de rede (`data:`) também segue a
+/// política da página.
+fn allowed(loader: &dyn ResourceLoader, kind: rush_csp::Kind, url: &str) -> Option<()> {
+    let ok = loader
+        .policy()
+        .map_or(true, |p| p.fetch(kind, url, false, &Default::default()));
+    ok.then_some(())
+}
+
 /// Documento carregado e pronto para diagramar.
 pub struct Page {
     pub url: String,
@@ -579,6 +601,8 @@ pub struct Page {
     pub frames: rush_layout::Frames,
     /// O documento é uma imagem aberta direto: o arquivo dela.
     pub doc_image: Option<FetchedImage>,
+    /// `<script>` e `<style>` do HTML que a política da página barrou.
+    pub blocked: HashSet<NodeId>,
     base: String,
     pictures: pictures::Pictures,
 }
@@ -602,6 +626,7 @@ impl Page {
             images: Images::new(),
             frames: Default::default(),
             doc_image: None,
+            blocked: HashSet::new(),
             base: String::new(),
             pictures: Default::default(),
         }
@@ -612,10 +637,17 @@ impl Page {
         Self::from_html_depth(url, html, loader, 0)
     }
 
+    /// Documento de um `srcdoc` que fica dentro da página (`url` é a base
+    /// dela): segue a política da página, sem mudá-la.
+    pub fn from_srcdoc(url: &str, html: &str, loader: &dyn ResourceLoader) -> Page {
+        Self::from_html_depth(url, html, loader, 1)
+    }
+
     fn from_html_depth(url: &str, html: &str, loader: &dyn ResourceLoader, depth: u8) -> Page {
         let t0 = Instant::now();
         let mut doc = rush_html::parse(html);
         let parse_ms = t0.elapsed().as_millis() as u32;
+        let blocked = guard::screen(&mut doc, url, loader, depth == 0);
 
         let base = doc
             .find_element("base")
@@ -625,7 +657,7 @@ impl Page {
             .unwrap_or_else(|| url.to_string());
 
         let t1 = Instant::now();
-        let sheets = collect_stylesheets(&doc, &base, loader);
+        let sheets = collect_stylesheets(&doc, &base, loader, &blocked);
         css::load_shadow_sheets(&mut doc, &base, loader);
         let css_ms = t1.elapsed().as_millis() as u32;
 
@@ -667,6 +699,7 @@ impl Page {
             stats,
             images: Images::new(),
             doc_image: None,
+            blocked,
             frames,
             base,
             pictures: Default::default(),
@@ -1022,7 +1055,7 @@ impl Page {
             if s.display == Display::None {
                 continue;
             }
-            if matches!(&*e.tag, "img" | "object" | "embed") {
+            if matches!(&*e.tag, "img" | "object" | "embed") && self.may_embed(e, loader) {
                 if let Some(k) = img_key(e) {
                     if !self.images.contains_key(k)
                         && !exclude.contains(k)
@@ -1049,6 +1082,16 @@ impl Page {
             }
         }
         out
+    }
+
+    /// `<object>` e `<embed>` têm uma regra só deles (`object-src`).
+    fn may_embed(&self, e: &rush_dom::ElementData, loader: &dyn ResourceLoader) -> bool {
+        let policy = loader.policy().filter(|p| &*e.tag != "img" && p.any());
+        let (Some(p), Some(k)) = (policy, img_key(e)) else {
+            return true;
+        };
+        let url = loader.resolve(&self.base, k).unwrap_or_else(|| k.into());
+        p.allows(rush_csp::Kind::Object, &url, &Default::default())
     }
 
     fn image_requests_filtered(
@@ -1120,7 +1163,7 @@ impl Page {
                 (None, None) => None,
             };
             let target_px = target(tw, th);
-            if matches!(&*e.tag, "img" | "object" | "embed") {
+            if matches!(&*e.tag, "img" | "object" | "embed") && self.may_embed(e, loader) {
                 if let Some(k) = img_key(e) {
                     want(k, target_px, lazy);
                 }
@@ -1306,6 +1349,16 @@ pub fn load_with(
     Ok(page)
 }
 
+/// Um arquivo deste tipo abre como documento (e não num leitor nosso)?
+pub fn is_markup(content_type: &str, body: &[u8]) -> bool {
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    let mime = mime.to_ascii_lowercase();
+    mime.is_empty()
+        || mime.contains("html")
+        || mime.contains("xml")
+        || (mime == "application/octet-stream" && body.iter().take(512).any(|&b| b == b'<'))
+}
+
 /// Busca `url` e monta a página sem buscar as imagens que ela referencia,
 /// para mostrar o texto antes (ver [`Page::image_requests`]). Uma URL que é
 /// ela própria uma imagem já vem decodificada.
@@ -1319,12 +1372,7 @@ pub fn load_document(
     let fetch_ms = t0.elapsed().as_millis() as u32;
     let ct = res.content_type.to_ascii_lowercase();
     let mime = ct.split(';').next().unwrap_or("").trim();
-    let looks_html = res.body.iter().take(512).any(|&b| b == b'<');
-    let html = if mime.is_empty()
-        || mime.contains("html")
-        || mime.contains("xml")
-        || (mime == "application/octet-stream" && looks_html)
-    {
+    let html = if is_markup(&ct, &res.body) {
         decode_text(&res.body, &ct)
     } else if mime.starts_with("text/") || mime.contains("json") || mime.contains("javascript") {
         format!("<pre>{}</pre>", escape_html(&decode_text(&res.body, &ct)))
@@ -1778,12 +1826,17 @@ fn charset_of(content_type: &str) -> Option<String> {
 
 enum SheetSource {
     Inline(String),
-    Link(String),
+    Link(String, rush_csp::Asker),
 }
 
 /// Coleta `<style>` e `<link rel=stylesheet>` em ordem de documento.
 /// Folhas externas (e seus `@import`) são baixadas em paralelo.
-fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) -> Vec<Stylesheet> {
+fn collect_stylesheets(
+    doc: &Document,
+    base: &str,
+    loader: &dyn ResourceLoader,
+    blocked: &HashSet<NodeId>,
+) -> Vec<Stylesheet> {
     let mut sources = Vec::new();
     // Condição de mídia de cada origem só de impressão (alinhado a `sources`).
     let mut print_media: Vec<Option<rush_css::Media>> = Vec::new();
@@ -1820,6 +1873,7 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
         };
         let before = sources.len();
         match &*e.tag {
+            "style" if blocked.contains(&n) => sources.push(SheetSource::Inline(String::new())),
             "style" => sources.push(SheetSource::Inline(doc.text_content(n))),
             "link" => {
                 let rel = e.attr("rel").unwrap_or("").to_ascii_lowercase();
@@ -1827,7 +1881,7 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
                     && !rel.split_ascii_whitespace().any(|r| r == "alternate");
                 if is_sheet {
                     if let Some(url) = e.attr("href").and_then(|h| loader.resolve(base, h)) {
-                        sources.push(SheetSource::Link(url));
+                        sources.push(SheetSource::Link(url, asker_of(e, true)));
                     }
                 }
             }
@@ -1838,8 +1892,9 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
         }
     }
 
-    let fetch_css = |url: &str| -> Option<String> {
-        let req = Request::subresource(url, Destination::Style, Some(base));
+    let fetch_css = |url: &str, by: &rush_csp::Asker| -> Option<String> {
+        let mut req = Request::subresource(url, Destination::Style, Some(base));
+        req.asker = by.clone();
         let res = loader.request(&req).ok()?;
         if !res.ok() {
             return None;
@@ -1854,7 +1909,7 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
         .iter()
         .enumerate()
         .filter(|(_, s)| match s {
-            SheetSource::Link(_) => true,
+            SheetSource::Link(..) => true,
             SheetSource::Inline(css) => !rush_css::imports(css).is_empty(),
         })
         .map(|(i, _)| i)
@@ -1891,7 +1946,7 @@ fn collect_stylesheets(doc: &Document, base: &str, loader: &dyn ResourceLoader) 
                 SheetSource::Inline(t) => {
                     build(t, base, None, css::imported(t, base, base, loader))
                 }
-                SheetSource::Link(url) => match fetch_css(url) {
+                SheetSource::Link(url, by) => match fetch_css(url, by) {
                     Some(t) => {
                         let v = css::imported(&t, url, base, loader);
                         build(&t, url, Some(url), v)

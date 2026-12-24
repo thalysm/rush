@@ -1565,6 +1565,9 @@ fn set_attribute(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
             &format!("'{n}' is not a valid attribute name."),
         ));
     }
+    if n == "style" && !with(|s| crate::csp::may_style(s, &v)) {
+        return Ok(Value::Undefined);
+    }
     set_attr(rt, id, &n, &v);
     nodes::flush_reactions(rt);
     Ok(Value::Undefined)
@@ -3673,6 +3676,9 @@ fn submit_form(rt: &mut Runtime, form_id: NodeId, submitter: Option<NodeId>) {
         } else {
             crate::url::resolve(&cur_href, raw_action).unwrap_or_else(|| cur_href.clone())
         };
+        if !s.policy.form(&target_url) {
+            return None;
+        }
         let method = submitter
             .and_then(|sub| s.doc.element(sub)?.attr("formmethod"))
             .or_else(|| form_el.attr("method"))
@@ -4697,6 +4703,15 @@ fn resolve_media_src(s: &State, id: NodeId) -> String {
 pub(crate) fn media_load(s: &mut State, id: NodeId) {
     crate::mse::detach(s, id);
     let src = resolve_media_src(s, id);
+    let by = rush_csp::Asker::default();
+    if !src.is_empty() && !s.policy.fetch(rush_csp::Kind::Media, &src, false, &by) {
+        let st = s.media.entry(id).or_default();
+        // Sem `src`, um `play()` volta a perguntar (e a ouvir não).
+        st.src.clear();
+        st.error = true;
+        queue_media_event(s, id, "error");
+        return;
+    }
     let default_muted = s.doc.element(id).is_some_and(|e| e.attr("muted").is_some());
     let has_external = {
         let st = s.media.entry(id).or_default();

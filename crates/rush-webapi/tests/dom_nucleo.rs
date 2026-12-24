@@ -279,7 +279,9 @@ fn reentrant_custom_elements_end_in_an_error() {
                      document.body.append(document.createElement('x-c')); n > 50 && n < 1e5",
                     "true",
                 ),
-                ("erros > 0", "true"),
+                // Lá no fundo pode não sobrar pilha nem para avisar; aqui em
+                // cima, o aviso volta a chegar.
+                ("reportError(1); erros > 0", "true"),
                 (
                     "let k = 0;
                      customElements.define('x-n', class extends HTMLElement {

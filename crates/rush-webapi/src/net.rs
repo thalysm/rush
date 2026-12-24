@@ -265,7 +265,12 @@ impl Net {
         self.urls.insert(id, req.url.clone());
         // `data:` e `blob:` se respondem daqui mesmo.
         let local = match req.url.strip_prefix("data:") {
-            Some(rest) => Some(data_url(&req.url, rest)),
+            Some(rest) => Some(match loader.policy() {
+                Some(p) if !p.fetch(rush_csp::Kind::Connect, &req.url, false, &req.asker) => {
+                    Err("a política de segurança (CSP) da página não deixa".into())
+                }
+                _ => data_url(&req.url, rest),
+            }),
             None => rush_engine::blob::response(&req.url),
         };
         if let Some(result) = local {

@@ -27,6 +27,7 @@ mod cng;
 mod compose;
 mod computed;
 mod crypto;
+mod csp;
 pub mod debugger;
 mod devtools;
 mod dialogs;
@@ -286,7 +287,9 @@ impl WarmRuntime {
         let mut w = self.0;
         page.doc.scripted = true;
         let base = page.sheets.len();
+        let blocked = std::mem::take(&mut page.blocked);
         let s = w.st_mut();
+        s.denied = blocked;
         debug_assert_eq!(s.doc.len(), 1, "o prelúdio criou nós no documento vazio");
         s.nodes.forget_document();
         s.sync_styles = None;
@@ -349,6 +352,9 @@ impl WebRuntime {
     fn exit(&mut self, page: &mut Page) {
         self.rt.debug_end_turn();
         let mut s = state::uninstall();
+        if s.policy.pending() && !s.tasks.iter().any(|t| matches!(t, Task::Violations)) {
+            s.tasks.push_back(Task::Violations);
+        }
         edit::publish(&mut s);
         sheets::ensure(&mut s);
         std::mem::swap(&mut s.images, &mut page.images);
@@ -384,7 +390,7 @@ impl WebRuntime {
         if !iframes.is_empty() {
             let base = s.base_url();
             for (n, html) in iframes {
-                let sub = Page::from_html(&base, &html, &*s.loader);
+                let sub = Page::from_srcdoc(&base, &html, &*s.loader);
                 page.frames.insert(
                     n,
                     rush_layout::FrameDoc {
@@ -2187,12 +2193,16 @@ fn setup(rt: &mut Runtime) {
     let n = rt.new_object();
     window::install(rt, n);
     frames::install(rt, n);
+    csp::install(rt, n);
     nodes::install(rt, n);
     sheets::install(rt, n);
     ranges::install(rt, n);
     edit::install(rt, n);
     modules::install_loader(rt);
     let wasm_ctx = wasm::install(rt);
+    if let Some(c) = &wasm_ctx {
+        wasm::guard(c, csp::may_wasm);
+    }
     with(|s| s.wasm = wasm_ctx);
 
     if let Err(e) = rt.install_extras_ready(EXTRAS_CODE) {
@@ -2253,6 +2263,7 @@ pub(crate) fn route_done(s: &mut State, d: net::Done) {
 
 fn run_task(rt: &mut Runtime, task: Task) {
     match task {
+        Task::Violations => csp::deliver(rt),
         Task::MediaCheck(id) => with(|s| mse::update_ready(s, id)),
         Task::Eme => eme::run_hook(rt),
         Task::Notify(f, n) => {

@@ -164,6 +164,8 @@ impl Session {
         };
         let at = res.as_ref().map_or(url, |r| r.url.as_str()).to_string();
         self.tree.reset(&at, &headers);
+        self.host
+            .protect(rush_net::csp::Policy::from_headers(&headers), String::new());
         self.host.commit(nav, url, res);
     }
 

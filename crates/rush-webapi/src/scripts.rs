@@ -46,29 +46,41 @@ fn script_kind(s: &State, id: NodeId) -> Option<bool> {
 }
 
 fn is_js_mime(t: &str) -> bool {
-    let t = t.split(';').next().unwrap_or("").trim();
-    matches!(
-        t,
-        "text/javascript"
-            | "application/javascript"
-            | "application/x-javascript"
-            | "application/ecmascript"
-            | "text/ecmascript"
-            | "text/jscript"
-            | "text/livescript"
-            | "text/x-javascript"
-            | "text/x-ecmascript"
-            | "text/javascript1.0"
-            | "text/javascript1.1"
-            | "text/javascript1.2"
-            | "text/javascript1.3"
-            | "text/javascript1.4"
-            | "text/javascript1.5"
-    )
+    rush_csp::is_javascript(t.split(';').next().unwrap_or("").trim())
+}
+
+/// O elemento `id` pode rodar o script `url` (ou o texto dele)?
+fn may_run(s: &mut State, id: NodeId, url: Option<&str>) -> bool {
+    let Some(e) = s.doc.element(id).filter(|_| s.policy.any()) else {
+        return true;
+    };
+    let by = rush_engine::asker_of(e, s.writing);
+    let ok = match url {
+        Some(u) => s.policy.fetch(rush_csp::Kind::Script, u, false, &by),
+        None => {
+            let code = s.doc.text_content(id);
+            s.policy.inline(rush_csp::Inline::Script, &by.nonce, &code)
+        }
+    };
+    if ok && !by.nonce.is_empty() {
+        s.script_nonce = by.nonce;
+    }
+    ok
 }
 
 /// Pede um script (ou acha no cache das pré-cargas).
 fn fetch_script(s: &mut State, idx: usize, url: &str) {
+    let asker = rush_csp::Asker {
+        integrity: s.scripts[idx].integrity.clone(),
+        ..s.doc
+            .element(s.scripts[idx].node)
+            .map(|e| rush_engine::asker_of(e, false))
+            .unwrap_or_default()
+    };
+    // O texto guardado não tem mais os bytes que o `integrity` confere.
+    if !asker.integrity.is_empty() && matches!(s.script_cache.get(url), Some(Some(Ok(_)))) {
+        s.script_cache.remove(url);
+    }
     if let Some(entry) = s.script_cache.get(url) {
         match entry {
             Some(Ok(text)) => {
@@ -98,12 +110,13 @@ fn fetch_script(s: &mut State, idx: usize, url: &str) {
     }
     s.script_cache.insert(url.to_string(), None);
     s.script_waiters.push((url.to_string(), idx));
-    s.request(url, Purpose::Prefetch(url.to_string()));
+    s.request_script(url, asker);
 }
 
 /// `<link rel=modulepreload>` e afins: começa a buscar já.
 pub(crate) fn prefetch(s: &mut State, url: &str) {
-    if s.script_cache.contains_key(url) {
+    let by = s.module_asker();
+    if s.script_cache.contains_key(url) || !s.policy.allows(rush_csp::Kind::Script, url, &by) {
         return;
     }
     s.script_cache.insert(url.to_string(), None);
@@ -117,6 +130,19 @@ pub(crate) fn prefetch(s: &mut State, url: &str) {
 /// Resposta de um script (ou pré-carga): guarda no cache e acorda quem
 /// esperava.
 pub(crate) fn on_response(s: &mut State, url: &str, result: Result<rush_engine::Resource, String>) {
+    let waiting: Vec<usize> = s
+        .script_waiters
+        .iter()
+        .filter(|(u, _)| u == url)
+        .map(|w| w.1)
+        .collect();
+    // Cada elemento confere o seu `integrity`.
+    let body = result.as_ref().map_or(&[][..], |r| &r.body);
+    let changed: Vec<usize> = waiting
+        .iter()
+        .copied()
+        .filter(|&i| !rush_csp::integrity_ok(&s.scripts[i].integrity, body))
+        .collect();
     let entry = match result {
         Ok(res) if (200..300).contains(&res.status) || res.status == 0 => {
             Ok(rush_engine::decode_text(&res.body, &res.content_type))
@@ -127,16 +153,11 @@ pub(crate) fn on_response(s: &mut State, url: &str, result: Result<rush_engine::
     if let Err(e) = &entry {
         s.log(&format!("[js] script {url}: {e}"));
     }
-    let waiting: Vec<usize> = s
-        .script_waiters
-        .iter()
-        .filter(|(u, _)| u == url)
-        .map(|w| w.1)
-        .collect();
     s.script_waiters.retain(|(u, _)| u != url);
     for idx in waiting {
         let rec = &mut s.scripts[idx];
         match &entry {
+            Ok(_) if changed.contains(&idx) => rec.status = ScriptStatus::Failed,
             Ok(t) => {
                 rec.text = Some(t.clone());
                 rec.status = ScriptStatus::Ready;
@@ -190,6 +211,10 @@ pub(crate) fn discover(s: &mut State) {
     let base = s.base_url();
     for id in ids {
         s.started_scripts.insert(id);
+        let denied = s.denied.contains(&id);
+        if denied && s.doc.element(id).is_some_and(|e| e.attr("src").is_none()) {
+            continue;
+        }
         if import_map(s, id) {
             continue;
         }
@@ -221,13 +246,20 @@ pub(crate) fn discover(s: &mut State) {
         } else {
             None
         };
+        let asker = rush_engine::asker_of(e, true);
+        if !denied && !asker.nonce.is_empty() && s.policy.any() {
+            s.script_nonce = asker.nonce;
+        }
         let idx = s.scripts.len();
         s.scripts.push(ScriptRec {
+            integrity: asker.integrity,
             node: id,
             module,
             mode,
             url: url.clone(),
-            status: if text.is_some() {
+            status: if denied {
+                ScriptStatus::Failed
+            } else if text.is_some() {
                 ScriptStatus::Ready
             } else {
                 ScriptStatus::Fetching
@@ -239,7 +271,7 @@ pub(crate) fn discover(s: &mut State) {
             ScriptMode::Defer => s.defer_queue.push_back(idx),
             ScriptMode::Async => s.async_pending += 1,
         }
-        if let Some(u) = url {
+        if let Some(u) = url.filter(|_| !denied) {
             fetch_script(s, idx, &u);
         } else if mode == ScriptMode::Async {
             s.tasks.push_back(crate::state::Task::Script(idx));
@@ -255,6 +287,8 @@ pub(crate) fn on_connected(rt: &mut Runtime, id: NodeId) {
         }
         if s.doc.element(id)?.attr("src").is_none()
             && !s.doc.text_content(id).is_empty()
+            && script_kind(s, id).is_none()
+            && may_run(s, id, None)
             && import_map(s, id)
         {
             s.started_scripts.insert(id);
@@ -275,7 +309,12 @@ pub(crate) fn on_connected(rt: &mut Runtime, id: NodeId) {
         s.started_scripts.insert(id);
         let base = s.base_url();
         let url = src.as_deref().and_then(|h| crate::url::resolve(&base, h));
-        if src.is_some() && url.is_none() {
+        let bad = src.is_some() && url.is_none();
+        let denied = !bad && !may_run(s, id, url.as_deref());
+        if denied && url.is_none() {
+            return None;
+        }
+        if bad || denied {
             s.tasks.push_back(crate::state::Task::Event {
                 target: Target::Node(id),
                 kind: "error",
@@ -283,8 +322,10 @@ pub(crate) fn on_connected(rt: &mut Runtime, id: NodeId) {
             });
             return None;
         }
+        let integrity = s.doc.element(id)?.attr("integrity").unwrap_or("").into();
         let idx = s.scripts.len();
         s.scripts.push(ScriptRec {
+            integrity,
             node: id,
             module,
             mode: ScriptMode::Async,
@@ -368,7 +409,10 @@ pub(crate) fn run(rt: &mut Runtime, idx: usize) {
 
 /// Avalia um script clássico com `document.currentScript` apontando para ele.
 pub(crate) fn execute_classic(rt: &mut Runtime, node: NodeId, text: &str, name: &str) {
-    let prev = with(|s| s.current_script.replace(node));
+    let (prev, writing) = with(|s| {
+        let w = std::mem::take(&mut s.writing);
+        (s.current_script.replace(node), w)
+    });
     let t0 = Instant::now();
     let r = rt.eval_script(text, name);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -384,6 +428,7 @@ pub(crate) fn execute_classic(rt: &mut Runtime, node: NodeId, text: &str, name: 
     crate::write::finish(rt, node);
     with(|s| {
         s.current_script = prev;
+        s.writing = writing;
         s.stats.scripts_run += 1;
         s.stats.script_ms += ms;
         if ms > 50.0 {

@@ -254,6 +254,8 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         content_type: "text/html; charset=utf-8".into(),
         body: b"<!doctype html><html><head><link rel=\"stylesheet\" href=\"/slow.css\"><title>A</title></head><body>A</body></html>".to_vec(),
         error: None,
+        policy: Vec::new(),
+        owner: String::new(),
     }));
     r1.wait_for(
         timeout,
@@ -269,6 +271,8 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         body: b"<!doctype html><html><head><title>Page B</title></head><body>B</body></html>"
             .to_vec(),
         error: None,
+        policy: Vec::new(),
+        owner: String::new(),
     }));
     let committed_b = r1.wait_for(timeout, |m| {
         matches!(m, ToBrowser::Committed { nav: 2, .. })
@@ -289,6 +293,8 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         body: b"<!doctype html><html><head><title>Page C</title></head><body>C</body></html>"
             .to_vec(),
         error: None,
+        policy: Vec::new(),
+        owner: String::new(),
     }));
     let committed_c = r2.wait_for(timeout, |m| {
         matches!(m, ToBrowser::Committed { nav: 3, .. })
@@ -309,6 +315,8 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
         body: b"<!doctype html><html><head><title>Page B Back</title></head><body>B</body></html>"
             .to_vec(),
         error: None,
+        policy: Vec::new(),
+        owner: String::new(),
     }));
     let committed_back = r1.wait_for(timeout, |m| {
         matches!(m, ToBrowser::Committed { nav: 4, .. })
@@ -344,6 +352,8 @@ fn rapid_navigation_same_and_cross_site_commits_without_hanging() {
             content_type: "text/html; charset=utf-8".into(),
             body: script.to_vec(),
             error: None,
+            policy: Vec::new(),
+            owner: String::new(),
         }));
         let want = format!("{got} {width} loading function");
         r1.wait_for(timeout, |m| match m {

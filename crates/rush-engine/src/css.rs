@@ -122,7 +122,8 @@ pub(crate) fn load_shadow_sheets(
                 else {
                     continue;
                 };
-                let req = Request::subresource(&url, Destination::Style, Some(base));
+                let mut req = Request::subresource(&url, Destination::Style, Some(base));
+                req.asker = crate::asker_of(e, true);
                 let Some(res) = loader.request(&req).ok().filter(|r| r.ok()) else {
                     continue;
                 };
