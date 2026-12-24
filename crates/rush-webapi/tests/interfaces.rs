@@ -325,6 +325,9 @@ fn codifica_e_decodifica_texto() {
             ("erro(() => new TextDecoder('zz'))", "RangeError"),
             ("erro(() => d.decode('a'))", "TypeError"),
             ("new TextDecoder(' Latin1 ').encoding", "windows-1252"),
+            ("new TextDecoder('windows-1251').decode(new Uint8Array([0xcc, 0xe8, 0xf0]))", "Мир"),
+            // Um caractere cortado entre dois pedaços.
+            ("var d = new TextDecoder('shift_jis'); d.decode(new Uint8Array([0x93, 0xfa, 0x96]), {stream: true}) + '|' + d.decode(new Uint8Array([0x7b]))", "日|本"),
             ("new TextDecoder('utf-16be').decode(new Uint8Array([0, 65]))", "A"),
             ("var u = new Uint8Array(4), r = new TextEncoder().encodeInto('aé🎉', u); [r.read, r.written, u].join()", "2,3,97,195,169,0"),
         ],

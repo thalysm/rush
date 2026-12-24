@@ -1994,15 +1994,17 @@ impl<'a> Lay<'a> {
         // `z-index` também vale para itens flex e grid não posicionados.
         let z = s.z_index.filter(|_| positioned || self.is_flex_item(node));
         // Transformações, filtros, modos de mistura e máscaras criam contexto
-        // de empilhamento, assim como elementos que o motor vai animar (como
-        // `will-change`).
+        // de empilhamento, assim como elementos que o motor está animando. A
+        // camada só de prontidão sobe o elemento, mas quem tem `z-index`
+        // dentro dele continua no contexto de fora.
         let blend = s.blend != Blend::Normal;
         let masked = s.mask.as_ref().is_some_and(|m| m.is_active());
         let clipped = s.ext.as_ref().is_some_and(|e| e.clip_path.is_some());
         let effects =
-            s.has_transform() || s.has_filter() || blend || s.will_animate || masked || clipped;
+            s.has_transform() || s.has_filter() || blend || s.anim_stacks || masked || clipped;
         let stacks = s.stacks();
-        let lift = positioned || z.is_some() || s.opacity < 1.0 || stacks || effects;
+        let lift =
+            positioned || z.is_some() || s.opacity < 1.0 || stacks || effects || s.will_animate;
         let ctx = z.is_some()
             || s.opacity < 1.0
             || stacks
@@ -4656,7 +4658,8 @@ impl<'a> Lay<'a> {
                 );
                 let t = std::time::Instant::now();
                 let image = svg_raster(key, || {
-                    raster_svg(self.doc, self.st, node, pw, ph, c, Some(self.m))
+                    let size = Some((content.w, content.h));
+                    raster_svg(self.doc, self.st, node, pw, ph, size, c, Some(self.m))
                 });
                 self.stats
                     .svg_us
@@ -4743,15 +4746,18 @@ impl<'a> Lay<'a> {
     }
 }
 
-/// Rasteriza um `<svg>` com os estilos da página. `color` é o
+/// Rasteriza um `<svg>` com os estilos da página. `size` é a caixa dele em
+/// px CSS (`None`: o tamanho declarado), `color` é o
 /// `currentColor` a usar (o motor o troca sem refazer a cascata); `m`, as
 /// fontes da página (`None`: as do sistema).
+#[allow(clippy::too_many_arguments)]
 pub fn raster_svg(
     doc: &Document,
     styles: &Styles,
     root: NodeId,
     w: u32,
     h: u32,
+    size: Option<(f32, f32)>,
     color: Color,
     m: Option<&dyn TextMeasurer>,
 ) -> Image {
@@ -4779,7 +4785,7 @@ pub fn raster_svg(
             clip: e.clip_path_url.as_deref(),
         })
     };
-    rush_svg::rasterize_with(doc, root, w, h, color, Some(&css), m)
+    rush_svg::rasterize_with(doc, root, w, h, size, color, Some(&css), m)
 }
 
 /// Hash (FNV-1a) do conteúdo de um `<svg>` inline: tags, atributos, texto e
@@ -4826,6 +4832,10 @@ fn svg_hash(doc: &Document, styles: &Styles, root: NodeId, m: &dyn TextMeasurer)
     // Conteúdo de fora (`<use href="#icone">`): entra no hash também.
     let mut roots = vec![root];
     if rush_svg::external_refs(doc, root) {
+        for e in doc.descendants(root).filter_map(|n| doc.element(n)) {
+            let file = rush_svg::outside(e).and_then(|(file, _)| doc.resource(file));
+            eat(&file.map_or(0, Document::serial).to_ne_bytes());
+        }
         let wanted: Vec<&str> = doc
             .descendants(root)
             .filter_map(|n| doc.element(n).filter(|e| &*e.tag == "use"))
@@ -4868,7 +4878,8 @@ fn svg_hash(doc: &Document, styles: &Styles, root: NodeId, m: &dyn TextMeasurer)
     h
 }
 
-/// Teto de memória do cache de SVGs rasterizados (por thread).
+/// Teto de memória do cache de SVGs rasterizados (por thread), sem contar os
+/// que uma página está mostrando.
 const SVG_CACHE_BYTES: usize = 8 << 20;
 
 /// Chave do cache de SVGs: (conteúdo, largura, altura, cor).
@@ -4890,8 +4901,12 @@ fn svg_raster(key: SvgKey, make: impl FnOnce() -> Image) -> Arc<Image> {
     SVG_CACHE.with(|c| {
         let (map, bytes) = &mut *c.borrow_mut();
         if *bytes + img.bytes() > SVG_CACHE_BYTES {
-            map.clear();
-            *bytes = 0;
+            // Os que a lista de pintura segura já ocupam a memória: soltar
+            // daqui só obrigaria o próximo layout a desenhar todos de novo
+            // (as máscaras grandes da linear.app custavam segundos por
+            // layout).
+            map.retain(|_, i| Arc::strong_count(i) > 1);
+            *bytes = map.values().map(|i| i.bytes()).sum();
         }
         *bytes += img.bytes();
         map.insert(key, img.clone());

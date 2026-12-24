@@ -7,6 +7,7 @@ use std::path::Path;
 /// `platform.js`.
 const PARTS: [(&str, &[&str]); 21] = [
     ("@dom:nos@", &["dom.js", "edit.js"]),
+    ("@dom:fontes@", &["fonts.js"]),
     ("@dom:svg@", &["svg.js"]),
     ("@dom:interfaces@", &["ifaces.js"]),
     ("@dom:quadros@", &["frames.js"]),

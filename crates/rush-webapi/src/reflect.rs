@@ -722,7 +722,11 @@ fn get(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
     let v = with(|s| {
         let v = s.doc.element(id).and_then(|e| e.attr(attr))?;
         Some(match kind {
-            Url | DocUrl => s.url.join(v).map_or_else(|| v.to_string(), |u| u.href()),
+            // O próprio `<base>` parte da URL do documento.
+            DocUrl if s.doc.is_tag(id, "base") => {
+                s.url.join(v).map_or_else(|| v.to_string(), |u| u.href())
+            }
+            Url | DocUrl => s.link(v).map_or_else(|| v.to_string(), |u| u.href()),
             _ => v.to_string(),
         })
     });

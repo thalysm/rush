@@ -652,6 +652,36 @@ fn envio_leva_o_que_o_formdata_mudou() {
     }
 }
 
+/// Um site antigo recebe os campos na codificação que pediu, e
+/// `new FormData(form)` continua em UTF-8.
+#[test]
+fn envio_na_codificacao_do_formulario() {
+    let ida = |form: &str| {
+        let mut a = Aba::new(&format!(
+            "<form id=f action=/r accept-charset='nada latin1' {form}><input name=ação value='é日'>
+            <input type=hidden name=_charset_></form>"
+        ));
+        assert_eq!(a.js("new FormData(f).get('_charset_')"), "UTF-8");
+        a.js("f.submit()");
+        a.quieta();
+        a.web.take_nav_requests().pop()
+    };
+    match ida("") {
+        Some(rush_webapi::NavRequest::Load { url, .. }) => assert_eq!(
+            url,
+            "https://exemplo.test/r?a%E7%E3o=%E9%26%2326085%3B&_charset_=windows-1252"
+        ),
+        n => panic!("{n:?}"),
+    }
+    match ida("method=post enctype=multipart/form-data") {
+        Some(rush_webapi::NavRequest::Post { body, .. }) => {
+            let part = b"name=\"a\xe7\xe3o\"\r\n\r\n\xe9&#26085;\r\n";
+            assert!(body.windows(part.len()).any(|w| w == part), "{body:?}");
+        }
+        n => panic!("{n:?}"),
+    }
+}
+
 /// Sem `min`, a conta do `step` parte do atributo `value`.
 #[test]
 fn step_valida_o_que_foi_digitado() {

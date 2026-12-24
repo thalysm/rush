@@ -760,12 +760,15 @@ pub struct ComputedStyle {
     pub was_inline: bool,
     /// O motor vai animar opacidade/transformação/filtro do elemento (como
     /// `will-change`): o layout abre uma camada própria marcada com o
-    /// elemento (`Layer::owner`) e cria contexto de empilhamento. Nunca vem
-    /// da cascata.
+    /// elemento (`Layer::owner`). Nunca vem da cascata.
     pub will_animate: bool,
     /// O elemento de `will_animate` tem (ou anima) transformação ou filtro:
     /// contém os absolutos e `fixed` descendentes. Só opacidade não contém.
     pub anim_contains: bool,
+    /// O elemento de `will_animate` tem (ou anima) opacidade, transformação
+    /// ou filtro agora: cria contexto de empilhamento. Uma camada só de
+    /// prontidão (um `:hover` que ainda não aconteceu) não cria.
+    pub anim_stacks: bool,
     /// O motor vai trocar cores dos itens deste elemento sem layout
     /// ([`TAG_TEXT`]: texto e decorações; [`TAG_BOX`]: fundo e borda, com o
     /// fundo emitido mesmo transparente; [`TAG_BG`]: ladrilhos de fundo): o
@@ -892,6 +895,7 @@ impl ComputedStyle {
             was_inline: false,
             will_animate: false,
             anim_contains: false,
+            anim_stacks: false,
             paint_tag: 0,
             tag_node: 0,
             ext: None,

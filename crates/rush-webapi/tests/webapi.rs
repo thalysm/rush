@@ -1979,3 +1979,128 @@ fn script_scrolling_snaps_and_honors_margins() {
     let js = "document.getElementById('x').scrollIntoView(); v.scrollTop";
     assert_eq!(eval(&mut page, &mut web, js), "148");
 }
+
+/// Observa vários alvos e devolve o que o `IntersectionObserver` disse.
+const WATCH: &str = r#"
+    window.seen = {};
+    window.watch = (opts, ...ids) => {
+        const io = new IntersectionObserver((es) => {
+            for (const e of es) (seen[e.target.id] ||= []).push(e.isIntersecting);
+        }, opts);
+        for (const id of ids) io.observe(document.getElementById(id));
+        return io;
+    };
+"#;
+
+#[test]
+fn intersection_observer_waits_for_the_first_layout() {
+    let (mut page, mut web) = page_with(
+        r#"<body style="margin:0"><div id=a style="height:900px"></div><div id=b style="height:9px"></div></body>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    eval(&mut page, &mut web, WATCH);
+    eval(&mut page, &mut web, "watch({}, 'a', 'b')");
+    eval(
+        &mut page,
+        &mut web,
+        "window.sizes = []; new ResizeObserver(es => es.forEach(e => sizes.push(e.contentRect.height))).observe(b)",
+    );
+    web.advance_clock(50.0);
+    web.run_animation_frame(&mut page);
+    let seen = "JSON.stringify(seen)";
+    assert_eq!(eval(&mut page, &mut web, seen), "{}");
+    assert_eq!(eval(&mut page, &mut web, "sizes.join()"), "");
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    assert_eq!(
+        eval(&mut page, &mut web, seen),
+        r#"{"a":[true],"b":[false]}"#
+    );
+    assert_eq!(eval(&mut page, &mut web, "sizes.join()"), "9");
+}
+
+#[test]
+fn intersection_observer_clips_by_the_overflow_of_the_ancestors() {
+    let (mut page, mut web) = page_with(
+        r#"<body style="margin:0">
+          <div id=c style="width:200px;height:100px;overflow:hidden;border:5px solid">
+            <div style="width:600px;height:100px;position:relative">
+              <div id=s1 style="position:absolute;left:0;width:200px;height:50px"></div>
+              <div id=s2 style="position:absolute;left:260px;width:200px;height:50px"></div>
+            </div>
+            <div id=out style="position:absolute;left:300px;top:0;width:50px;height:50px"></div>
+          </div>
+          <div id=none style="display:none"></div>
+          <div id=zero style="height:0"></div>
+        </body>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    eval(&mut page, &mut web, WATCH);
+    eval(
+        &mut page,
+        &mut web,
+        "watch({}, 's1', 's2', 'out', 'none', 'zero')",
+    );
+    web.advance_clock(50.0);
+    web.run_animation_frame(&mut page);
+    // `out` é absoluto e a caixa que recorta não é o bloco contêiner dele.
+    assert_eq!(
+        eval(&mut page, &mut web, "JSON.stringify(seen)"),
+        r#"{"s1":[true],"s2":[false],"out":[true],"none":[false],"zero":[true]}"#
+    );
+    // Com a caixa de raiz, a margem dela traz o vizinho; quem não é
+    // descendente nunca aparece.
+    eval(
+        &mut page,
+        &mut web,
+        "seen = {}; watch({ root: c, rootMargin: '0px 100px 0px 0px' }, 's2', 'zero')",
+    );
+    web.advance_clock(50.0);
+    web.run_animation_frame(&mut page);
+    assert_eq!(
+        eval(&mut page, &mut web, "JSON.stringify(seen)"),
+        r#"{"s2":[true],"zero":[false]}"#
+    );
+}
+
+#[test]
+fn intersection_observer_margins_and_thresholds() {
+    let (mut page, mut web) = page_with(
+        r#"<body style="margin:0"><div style="height:550px"></div>
+           <div id=a style="height:100px"></div><div id=b style="height:900px"></div></body>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    eval(&mut page, &mut web, WATCH);
+    eval(
+        &mut page,
+        &mut web,
+        "watch({ threshold: 0.6 }, 'a'); watch({ rootMargin: '0px 0px 10%' }, 'b')",
+    );
+    web.advance_clock(50.0);
+    web.run_animation_frame(&mut page);
+    // `a` está 50% à mostra: menos do que o limite pedido.
+    assert_eq!(
+        eval(&mut page, &mut web, "JSON.stringify(seen)"),
+        r#"{"a":[false],"b":[true]}"#
+    );
+    web.scrolled(&mut page, 0.0, 20.0);
+    web.advance_clock(50.0);
+    web.run_animation_frame(&mut page);
+    assert_eq!(eval(&mut page, &mut web, "seen.a.join()"), "false,true");
+    for (margin, ok) in [
+        ("1em", false),
+        ("10", false),
+        ("0", true),
+        ("-5% 1px", true),
+    ] {
+        let js = format!(
+            "(() => {{ try {{ return new IntersectionObserver(() => {{}}, {{ rootMargin: '{margin}' }}).rootMargin }} catch (e) {{ return e.name }} }})()"
+        );
+        let got = eval(&mut page, &mut web, &js);
+        assert_eq!(got != "SyntaxError", ok, "{margin}: {got}");
+    }
+}

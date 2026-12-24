@@ -19,9 +19,9 @@ use crate::paint::{Paint, Shader, Tile};
 use crate::path::{Path, Pt};
 use crate::raster::{contains, fill_polys, IRect, Mask};
 use crate::stroke::{stroke, StrokeStyle};
-use crate::text::{align_shift, glyph_mask, measure, outline, parse_font, VMetrics};
+use crate::text::{align_shift, measure, outlines, parse_font, VMetrics};
 use crate::{
-    Composite, FillRule, LineCap, LineJoin, TextAlign, TextBaseline, TextMetrics, TextPort,
+    Composite, FillRule, LineCap, LineJoin, TextAlign, TextBaseline, TextMeasurer, TextMetrics,
 };
 
 /// Tolerância de achatamento de curvas, em px do dispositivo.
@@ -156,33 +156,22 @@ impl Default for State {
     }
 }
 
-/// O que vai ser pintado: polígonos ainda por rasterizar (a área depende
-/// de para onde a sombra vai) ou uma máscara pronta (texto).
-enum Shape {
-    Polys(Vec<Vec<Pt>>, FillRule),
-    Mask(Mask),
-}
+/// O que vai ser pintado: polígonos ainda por rasterizar (a área depende de
+/// para onde a sombra vai).
+struct Shape(Vec<Vec<Pt>>, FillRule);
 
 /// Cobertura da forma dentro de `bounds`.
-fn coverage(shape: &Shape, bounds: IRect) -> Option<Cow<'_, Mask>> {
-    match shape {
-        Shape::Polys(p, rule) => fill_polys(p, *rule, bounds).map(Cow::Owned),
-        Shape::Mask(m) => {
-            let r = m.rect().intersect(&bounds);
-            if r.is_empty() {
-                return None;
-            }
-            if r == m.rect() {
-                return Some(Cow::Borrowed(m));
-            }
-            let mut out = Mask::new(r);
-            for y in r.y0..r.y1 {
-                let src = &m.row(y)?[(r.x0 - m.x0) as usize..(r.x1 - m.x0) as usize];
-                let o = (y - r.y0) as usize * out.w;
-                out.a[o..o + out.w].copy_from_slice(src);
-            }
-            Some(Cow::Owned(out))
-        }
+fn coverage(shape: &Shape, bounds: IRect) -> Option<Mask> {
+    fill_polys(&shape.0, shape.1, bounds)
+}
+
+/// Quebras de linha e tabulações valem um espaço.
+fn one_line(text: &str) -> Cow<'_, str> {
+    let ws = |c: char| matches!(c, '\t' | '\n' | '\x0c' | '\r');
+    if text.contains(ws) {
+        text.replace(ws, " ").into()
+    } else {
+        text.into()
     }
 }
 
@@ -617,13 +606,13 @@ impl Context2D {
     /// `fill(path?, regra)`; `None` = caminho atual, `Some` = Path2D
     /// (transformado pela matriz atual).
     pub fn fill(&mut self, path: Option<&Path>, rule: FillRule) {
-        let shape = Shape::Polys(self.fill_shape(path), rule);
+        let shape = Shape(self.fill_shape(path), rule);
         let paint = self.state.fill.clone();
         self.draw(shape, &paint);
     }
 
     pub fn stroke(&mut self, path: Option<&Path>) {
-        let shape = Shape::Polys(self.stroke_shape(path), FillRule::NonZero);
+        let shape = Shape(self.stroke_shape(path), FillRule::NonZero);
         let paint = self.state.stroke.clone();
         self.draw(shape, &paint);
     }
@@ -776,7 +765,7 @@ impl Context2D {
         };
         let mut p = Path::new();
         p.rect(dx, dy, dw, dh);
-        let shape = Shape::Polys(self.fill_shape(Some(&p)), FillRule::NonZero);
+        let shape = Shape(self.fill_shape(Some(&p)), FillRule::NonZero);
         let shader = Shader::Image {
             img,
             inv,
@@ -892,29 +881,27 @@ impl Context2D {
         x: f32,
         y: f32,
         max_width: Option<f32>,
-        port: Option<&dyn TextPort>,
+        port: Option<&dyn TextMeasurer>,
     ) {
         self.text(text, x, y, max_width, port, false);
     }
 
-    /// Contorno do texto, aproximado pela borda da máscara dos glifos
-    /// (dilatada menos erodida pela meia largura da linha).
     pub fn stroke_text(
         &mut self,
         text: &str,
         x: f32,
         y: f32,
         max_width: Option<f32>,
-        port: Option<&dyn TextPort>,
+        port: Option<&dyn TextMeasurer>,
     ) {
         self.text(text, x, y, max_width, port, true);
     }
 
     /// Sem porta: aproxima (largura 0.55em por caractere, ascent 0.8em,
     /// descent 0.2em).
-    pub fn measure_text(&self, text: &str, port: Option<&dyn TextPort>) -> TextMetrics {
+    pub fn measure_text(&self, text: &str, port: Option<&dyn TextMeasurer>) -> TextMetrics {
         let st = &self.state;
-        measure(text, &st.font, st.align, st.baseline, port)
+        measure(&one_line(text), &st.font, st.align, st.baseline, port)
     }
 
     fn text(
@@ -923,7 +910,7 @@ impl Context2D {
         x: f32,
         y: f32,
         max_width: Option<f32>,
-        port: Option<&dyn TextPort>,
+        port: Option<&dyn TextMeasurer>,
         stroke: bool,
     ) {
         let Some(port) = port else { return };
@@ -935,6 +922,7 @@ impl Context2D {
                 return;
             }
         }
+        let text = &one_line(text);
         let st = &self.state;
         let font = st.font;
         let width = port.advance(text, &font);
@@ -945,42 +933,40 @@ impl Context2D {
         let vm = VMetrics::new(Some(port.line_metrics(&font)), font.size);
         let dx = align_shift(st.align, width);
         let by = vm.baseline_shift(st.baseline);
-        let m = st
+        let mut m = st
             .ctm
             .then(&Affine::translate(x, y + by))
             .then(&Affine::scale(hs, 1.0))
             .then(&Affine::translate(dx, 0.0));
-        // Caminho rápido: só translação + escala uniforme → glifos
-        // rasterizados direto no tamanho do dispositivo, nítidos.
-        let fast =
-            m.b.abs() < 1e-6 && m.c.abs() < 1e-6 && m.a > 0.0 && (m.a - m.d).abs() <= 1e-4 * m.a;
-        let gs = if fast { m.a } else { m.max_scale() };
-        if !(gs.is_finite() && gs > 0.0) || !finite_m(&m) {
+        if !finite_m(&m) {
             return;
         }
-        let Some(mut gm) = glyph_mask(port, text, &font.scaled(gs)) else {
-            return;
-        };
-        if stroke {
-            gm = outline(&gm, st.line_width * 0.5 * gs);
+        // Texto deitado: a linha de base cai num pixel inteiro, como no
+        // Chrome, e as hastes horizontais saem nítidas.
+        if m.b.abs() < 1e-6 && m.c.abs() < 1e-6 {
+            m.f = m.f.round();
         }
-        let dev = if fast {
-            gm.x0 = gm.x0.saturating_add(m.e.round() as i32);
-            gm.y0 = gm.y0.saturating_add(m.f.round() as i32);
-            gm
-        } else {
-            let to_dev = m.then(&Affine::scale(1.0 / gs, 1.0 / gs));
-            let Some(dm) = resample(&gm, &to_dev, self.raster_bounds()) else {
-                return;
-            };
-            dm
-        };
         let paint = if stroke {
             st.stroke.clone()
         } else {
             st.fill.clone()
         };
-        self.draw(Shape::Mask(dev), &paint);
+        let ctm = self.state.ctm;
+        for (color, path) in outlines(port, text, &font) {
+            // Os degradês seguem a transformação do contexto, não a do texto.
+            self.state.ctm = m;
+            let polys = if stroke {
+                self.stroke_shape(Some(&path))
+            } else {
+                self.fill_shape(Some(&path))
+            };
+            self.state.ctm = ctm;
+            let own = color.filter(|_| !stroke).map(Paint::Color);
+            self.draw(
+                Shape(polys, FillRule::NonZero),
+                own.as_ref().unwrap_or(&paint),
+            );
+        }
     }
 
     // ------------------------------------------------------------ pipeline
@@ -1007,16 +993,6 @@ impl Context2D {
         (self.state.shadow_blur * 0.5 * 3.0).ceil().min(4096.0) as i32 + 2
     }
 
-    /// Área que pode afetar o bitmap (inclui o que a sombra traz de fora).
-    fn raster_bounds(&self) -> IRect {
-        let c = self.canvas_rect();
-        if !self.shadow_on() {
-            return c;
-        }
-        let (ix, iy, ..) = self.shadow_shift();
-        c.union(&c.translate(-ix, -iy).outset(self.shadow_margin()))
-    }
-
     fn draw(&mut self, shape: Shape, paint: &Paint) {
         let shader = Shader::new(paint, &self.state.ctm, self.state.smoothing);
         self.render(shape, &shader);
@@ -1031,7 +1007,7 @@ impl Context2D {
             self.draw_shadow(&shape, shader);
         }
         let mask = coverage(&shape, self.canvas_rect());
-        self.composite_mask(mask.as_deref(), shader, alpha, op);
+        self.composite_mask(mask.as_ref(), shader, alpha, op);
         self.gen += 1;
     }
 
@@ -1139,52 +1115,4 @@ impl Context2D {
             }
         }
     }
-}
-
-/// Leva uma máscara (px dos glifos) ao dispositivo por `to_dev`, com
-/// amostragem bilinear, dentro de `bounds`.
-fn resample(m: &Mask, to_dev: &Affine, bounds: IRect) -> Option<Mask> {
-    let inv = to_dev.invert()?;
-    let (x0, y0) = (m.x0 as f32, m.y0 as f32);
-    let (x1, y1) = (x0 + m.w as f32, y0 + m.h as f32);
-    let pts = [
-        to_dev.apply(x0, y0),
-        to_dev.apply(x1, y0),
-        to_dev.apply(x0, y1),
-        to_dev.apply(x1, y1),
-    ];
-    let (mut a, mut b, mut c, mut d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for (x, y) in pts {
-        a = a.min(x);
-        b = b.min(y);
-        c = c.max(x);
-        d = d.max(y);
-    }
-    if !finite(&[a, b, c, d]) {
-        return None;
-    }
-    let r = IRect::new(
-        a.floor() as i32 - 1,
-        b.floor() as i32 - 1,
-        c.ceil() as i32 + 1,
-        d.ceil() as i32 + 1,
-    )
-    .intersect(&bounds);
-    if r.is_empty() {
-        return None;
-    }
-    let mut out = Mask::new(r);
-    for y in r.y0..r.y1 {
-        for x in r.x0..r.x1 {
-            let (u, v) = inv.apply(x as f32 + 0.5, y as f32 + 0.5);
-            let (fu, fv) = (u - 0.5, v - 0.5);
-            let (iu, iv) = (fu.floor(), fv.floor());
-            let (au, av) = (fu - iu, fv - iv);
-            let (iu, iv) = (iu as i32, iv as i32);
-            let top = m.at(iu, iv) * (1.0 - au) + m.at(iu + 1, iv) * au;
-            let bot = m.at(iu, iv + 1) * (1.0 - au) + m.at(iu + 1, iv + 1) * au;
-            out.a[(y - r.y0) as usize * out.w + (x - r.x0) as usize] = top * (1.0 - av) + bot * av;
-        }
-    }
-    Some(out)
 }
