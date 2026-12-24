@@ -226,7 +226,8 @@
   getter(MEP, 'offsetY', function () { var r = this.target && this.target.getBoundingClientRect ? this.target.getBoundingClientRect() : { top: 0 }; return this._clientY - r.top; });
   def(MEP, 'getModifierState', function (k) { return k === 'Control' ? this._ctrlKey : k === 'Shift' ? this._shiftKey : k === 'Alt' ? this._altKey : k === 'Meta' ? this._metaKey : false; });
   eventClass('PointerEvent', MouseEvent, { pointerId: 0, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: '', isPrimary: false });
-  def(G.PointerEvent.prototype, 'getCoalescedEvents', function () { return []; });
+  // Cada movimento sai no seu evento: o único agrupado é ele mesmo.
+  def(G.PointerEvent.prototype, 'getCoalescedEvents', function () { return this.isTrusted && this.type === 'pointermove' ? [this] : []; });
   eventClass('WheelEvent', MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 });
   eventClass('DragEvent', MouseEvent, { dataTransfer: null });
   var KeyboardEvent = eventClass('KeyboardEvent', UIEvent, withMods({ key: '', code: '', location: 0, repeat: false, isComposing: false, charCode: 0, keyCode: 0 }));
@@ -2546,9 +2547,6 @@
       var el = this;
       return waapiAnims.filter(function (a) { return a._el === el; });
     },
-    setPointerCapture: function (id) { (this.__pc || (this.__pc = {}))[id] = true; },
-    releasePointerCapture: function (id) { if (this.__pc) delete this.__pc[id]; },
-    hasPointerCapture: function (id) { return !!(this.__pc && this.__pc[id]); },
     requestPointerLock: function () {},
     checkVisibility: function () { return !!N.rect(this); },
     computedStyleMap: function () { return { get: function () { return null; } }; }
@@ -3299,10 +3297,11 @@
           width: 23, height: 23, pressure: phase === 'end' || phase === 'cancel' ? 0 : 0.5,
           button: type === 'pointermove' ? -1 : 0, buttons: phase === 'start' || phase === 'move' ? 1 : 0 });
         if (type === 'pointerdown' || type === 'pointerup') lastActivation = N.now();
-        dispatch(target, trusted(G.PointerEvent, type, i));
+        dispatch(touchCapture(Object.assign({}, i, { cancelable: false })) || target, trusted(G.PointerEvent, type, i));
+        if (type === 'pointerup' || type === 'pointercancel') { touchDown = false; touchWanted = null; touchCapture(i); }
       }
       if (phase === 'take') { pointer('pointercancel', true); pointer('pointerout', true); pointer('pointerleave', false); return true; }
-      if (phase === 'start') { pointer('pointerover', true); pointer('pointerenter', false); pointer('pointerdown', true); }
+      if (phase === 'start') { touchDown = true; pointer('pointerover', true); pointer('pointerenter', false); pointer('pointerdown', true); }
       else if (!free) {
         pointer(phase === 'move' ? 'pointermove' : phase === 'end' ? 'pointerup' : 'pointercancel', true);
         if (phase !== 'move') { pointer('pointerout', true); pointer('pointerleave', false); }

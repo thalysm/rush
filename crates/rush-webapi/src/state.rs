@@ -779,8 +779,7 @@ pub(crate) struct State {
     pub(crate) eme_task: bool,
     /// `MediaKeys` criados pela página (soltos com a página).
     pub(crate) eme_keys: Vec<u32>,
-    /// Último clique esquerdo (para detectar `dblclick`).
-    pub last_click: Option<(Instant, f32, f32, NodeId)>,
+    pub(crate) pointer: crate::pointer::Pointer,
     pub rendered_epoch: u64,
     /// `<canvas>` com `Context2D` aberto por JS e objetos de apoio.
     pub canvases: rush_dom::NodeMap<crate::canvas::CanvasRec>,
@@ -987,7 +986,7 @@ impl State {
             eme_hook: None,
             eme_task: false,
             eme_keys: Vec::new(),
-            last_click: None,
+            pointer: Default::default(),
             rendered_epoch: u64::MAX,
             canvases: rush_dom::NodeMap::default(),
             webgl: Default::default(),

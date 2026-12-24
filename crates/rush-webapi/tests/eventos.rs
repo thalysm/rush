@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rush_engine::{Page, Resource, ResourceLoader};
-use rush_webapi::{Options, WebRuntime};
+use rush_gfx::{FontSpec, LineMetrics, TextMeasurer};
+use rush_webapi::{Button, Modifiers, Options, WebRuntime};
 
 /// Rede de mentira: o endereço diz a demora (`?ms=`) e `falta` não existe.
 #[derive(Default)]
@@ -35,6 +36,22 @@ impl ResourceLoader for Rede {
 
     fn resolve(&self, base: &str, href: &str) -> Option<String> {
         rush_webapi::url::resolve(base, href)
+    }
+}
+
+/// Cada letra tem 10 × 10.
+struct Dez;
+
+impl TextMeasurer for Dez {
+    fn advance(&self, text: &str, _: &FontSpec) -> f32 {
+        text.chars().count() as f32 * 10.0
+    }
+    fn line_metrics(&self, _: &FontSpec) -> LineMetrics {
+        LineMetrics {
+            ascent: 15.0,
+            descent: 5.0,
+            line_gap: 0.0,
+        }
     }
 }
 
@@ -68,6 +85,29 @@ impl Aba {
         }
     }
 
+    fn layout(&mut self) {
+        let _ = self.web.layout(&mut self.page, 800.0, 600.0, &Dez);
+    }
+
+    fn mover(&mut self, x: f32, y: f32) {
+        self.web.mouse_move(&mut self.page, x, y);
+    }
+
+    fn descer(&mut self, x: f32, y: f32) {
+        self.web
+            .mouse_down(&mut self.page, x, y, Button::Left, Modifiers::default());
+    }
+
+    fn subir(&mut self, x: f32, y: f32) {
+        self.web
+            .mouse_up(&mut self.page, x, y, Button::Left, Modifiers::default());
+    }
+
+    /// O que a página anotou em `ordem` desde a última leitura.
+    fn anotado(&mut self) -> String {
+        self.js("ordem.splice(0).join(' ')")
+    }
+
     fn js(&mut self, src: &str) -> String {
         self.web
             .eval(&mut self.page, &format!("String({src})"))
@@ -95,5 +135,82 @@ fn scripts_inseridos_com_async_false_rodam_em_ordem() {
     assert_eq!(
         a.js("(() => { const s = document.createElement('script'); s.async = false; const x = s.async; s.async = true; return [x, s.async, s.hasAttribute('async')] })()"),
         "false,true,true"
+    );
+}
+
+/// Três caixas de 100 × 100 lado a lado; a primeira com duas metades.
+const CAIXAS: &str = "<style>body{margin:0} div div{height:50px}
+    #a,#b,#c{position:absolute;top:0;width:100px;height:100px} #b{left:100px} #c{left:200px}</style>
+    <div id=a><div id=a1></div><div id=a2></div></div><div id=b></div><div id=c></div>
+    <script>var ordem = [];
+    function ouvir(tipos, f) {
+      for (const t of tipos.split(' ')) document.addEventListener(t, e => ordem.push(f(e)), true);
+    }</script>";
+
+#[test]
+fn clique_vai_para_o_ancestral_comum_e_conta() {
+    let mut a = Aba::new(CAIXAS);
+    a.layout();
+    a.js("ouvir('mousedown mouseup click dblclick', e => e.type + '@' + (e.target.id || e.target.tagName) + e.detail)");
+    a.descer(10.0, 10.0);
+    a.subir(10.0, 80.0);
+    assert_eq!(a.anotado(), "mousedown@a11 mouseup@a21 click@a1");
+    // Duas caixas irmãs: o clique é do pai.
+    a.descer(110.0, 10.0);
+    a.subir(210.0, 10.0);
+    assert_eq!(a.anotado(), "mousedown@b1 mouseup@c1 click@BODY1");
+    for _ in 0..3 {
+        a.descer(150.0, 50.0);
+        a.subir(150.0, 50.0);
+    }
+    assert_eq!(
+        a.anotado(),
+        "mousedown@b1 mouseup@b1 click@b1 \
+         mousedown@b2 mouseup@b2 click@b2 dblclick@b2 \
+         mousedown@b3 mouseup@b3 click@b3"
+    );
+}
+
+#[test]
+fn quem_captura_o_ponteiro_recebe_tudo_ate_soltar() {
+    let mut a = Aba::new(CAIXAS);
+    a.layout();
+    a.js("ouvir('pointerdown pointermove pointerup gotpointercapture lostpointercapture mousemove click',
+            e => e.type + '@' + e.target.id + ':' + e.buttons + (e.type.endsWith('move') ? ',' + e.movementX + ',' + (e.pressure ?? '') : ''))");
+    a.js("b.onpointerdown = e => b.setPointerCapture(e.pointerId)");
+    a.mover(110.0, 10.0);
+    a.descer(110.0, 10.0);
+    assert_eq!(a.js("b.hasPointerCapture(1)"), "true");
+    a.mover(250.0, 10.0);
+    a.subir(250.0, 10.0);
+    a.mover(240.0, 10.0);
+    assert_eq!(
+        a.anotado(),
+        "pointermove@b:0,0,0 mousemove@b:0,0, pointerdown@b:1 gotpointercapture@b:1 \
+         pointermove@b:1,140,0.5 mousemove@b:1,140, pointerup@b:0 lostpointercapture@b:0 click@b:0 \
+         pointermove@c:0,-10,0 mousemove@c:0,-10,"
+    );
+    assert_eq!(a.js("b.hasPointerCapture(1)"), "false");
+    assert_eq!(
+        a.js("(() => { try { b.setPointerCapture(77) } catch (e) { return e.name } })()"),
+        "NotFoundError"
+    );
+}
+
+#[test]
+fn pointerdown_cancelado_cala_os_eventos_de_mouse() {
+    let mut a = Aba::new(CAIXAS);
+    a.layout();
+    a.js("b.addEventListener('pointerdown', e => e.preventDefault())");
+    a.js(
+        "ouvir('pointerdown pointermove pointerup mousedown mousemove mouseup click', e => e.type)",
+    );
+    a.descer(110.0, 10.0);
+    a.mover(120.0, 10.0);
+    a.subir(120.0, 10.0);
+    a.mover(125.0, 10.0);
+    assert_eq!(
+        a.anotado(),
+        "pointerdown pointermove pointerup click pointermove mousemove"
     );
 }

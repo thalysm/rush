@@ -47,6 +47,7 @@ mod mse;
 mod net;
 mod nodes;
 mod platform;
+mod pointer;
 mod ranges;
 mod rendered;
 mod resolved;
@@ -1064,7 +1065,6 @@ impl WebRuntime {
                 checkpoint(rt);
                 scripts::pump(rt);
             });
-            return;
         }
         if let Some(media_id) = self.st().active_media_scrub {
             self.inside(page, |rt| {
@@ -1072,149 +1072,59 @@ impl WebRuntime {
                 checkpoint(rt);
                 scripts::pump(rt);
             });
-            return;
         }
-        let Some(target) = self.hit_test(page, x, y) else {
+        // Um controle arrastado segura o ponteiro.
+        let own = self.st().active_range.or(self.st().active_media_scrub);
+        let Some(hit) = own.or_else(|| self.hit_test(page, x, y)) else {
             return;
         };
-        let prev = self.st().hover;
+        let mods = Modifiers::default();
         self.inside(page, |rt| {
+            let ev = |rt: &mut Runtime, class: &str, n: NodeId, kind: &str, bubbles: bool| {
+                mouse_event(
+                    rt,
+                    class,
+                    n,
+                    kind,
+                    x,
+                    y,
+                    pointer::NONE,
+                    mods,
+                    bubbles,
+                    bubbles,
+                );
+            };
+            with(|s| s.pointer.moved(x, y));
+            pointer::settle(rt, x, y, mods);
+            let target = with(|s| pointer::held(s)).unwrap_or(hit);
+            let prev = with(|s| s.hover.replace(target));
             if prev != Some(target) {
-                with(|s| s.hover = Some(target));
-                if let Some(p) =
-                    prev.filter(|p| with(|s| p.index() < s.doc.len() && s.doc.is_connected(*p)))
-                {
-                    mouse_event(
-                        rt,
-                        "PointerEvent",
-                        p,
-                        "pointerout",
-                        x,
-                        y,
-                        0,
-                        Modifiers::default(),
-                        true,
-                        true,
-                    );
-                    mouse_event(
-                        rt,
-                        "MouseEvent",
-                        p,
-                        "mouseout",
-                        x,
-                        y,
-                        0,
-                        Modifiers::default(),
-                        true,
-                        true,
-                    );
+                let prev =
+                    prev.filter(|p| with(|s| p.index() < s.doc.len() && s.doc.is_connected(*p)));
+                if let Some(p) = prev {
+                    with(|s| s.pointer.related = Some(target));
+                    ev(rt, "PointerEvent", p, "pointerout", true);
+                    ev(rt, "MouseEvent", p, "mouseout", true);
                     for n in leave_chain(p, target) {
-                        mouse_event(
-                            rt,
-                            "PointerEvent",
-                            n,
-                            "pointerleave",
-                            x,
-                            y,
-                            0,
-                            Modifiers::default(),
-                            false,
-                            false,
-                        );
-                        mouse_event(
-                            rt,
-                            "MouseEvent",
-                            n,
-                            "mouseleave",
-                            x,
-                            y,
-                            0,
-                            Modifiers::default(),
-                            false,
-                            false,
-                        );
+                        ev(rt, "PointerEvent", n, "pointerleave", false);
+                        ev(rt, "MouseEvent", n, "mouseleave", false);
                     }
                 }
-                mouse_event(
-                    rt,
-                    "PointerEvent",
-                    target,
-                    "pointerover",
-                    x,
-                    y,
-                    0,
-                    Modifiers::default(),
-                    true,
-                    true,
-                );
-                mouse_event(
-                    rt,
-                    "MouseEvent",
-                    target,
-                    "mouseover",
-                    x,
-                    y,
-                    0,
-                    Modifiers::default(),
-                    true,
-                    true,
-                );
-                let mut enter = match prev {
-                    Some(p) => leave_chain(target, p),
-                    None => leave_chain(target, NodeId::ROOT),
-                };
+                with(|s| s.pointer.related = prev);
+                ev(rt, "PointerEvent", target, "pointerover", true);
+                ev(rt, "MouseEvent", target, "mouseover", true);
+                let mut enter = leave_chain(target, prev.unwrap_or(NodeId::ROOT));
                 enter.reverse();
                 for n in enter {
-                    mouse_event(
-                        rt,
-                        "PointerEvent",
-                        n,
-                        "pointerenter",
-                        x,
-                        y,
-                        0,
-                        Modifiers::default(),
-                        false,
-                        false,
-                    );
-                    mouse_event(
-                        rt,
-                        "MouseEvent",
-                        n,
-                        "mouseenter",
-                        x,
-                        y,
-                        0,
-                        Modifiers::default(),
-                        false,
-                        false,
-                    );
+                    ev(rt, "PointerEvent", n, "pointerenter", false);
+                    ev(rt, "MouseEvent", n, "mouseenter", false);
                 }
+                with(|s| s.pointer.related = None);
             }
-            mouse_event(
-                rt,
-                "PointerEvent",
-                target,
-                "pointermove",
-                x,
-                y,
-                0,
-                Modifiers::default(),
-                true,
-                true,
-            );
-            mouse_event(
-                rt,
-                "MouseEvent",
-                target,
-                "mousemove",
-                x,
-                y,
-                0,
-                Modifiers::default(),
-                true,
-                true,
-            );
+            ev(rt, "PointerEvent", target, "pointermove", true);
+            if !with(|s| s.pointer.muted) {
+                ev(rt, "MouseEvent", target, "mousemove", true);
+            }
             checkpoint(rt);
             scripts::pump(rt);
         });
@@ -1245,30 +1155,27 @@ impl WebRuntime {
             Button::Right => 2,
         };
         self.inside(page, |rt| {
-            let p_ok = mouse_event(
-                rt,
-                "PointerEvent",
-                target,
-                "pointerdown",
-                x,
-                y,
-                b,
-                mods,
-                true,
-                true,
-            );
-            let m_ok = mouse_event(
-                rt,
-                "MouseEvent",
-                target,
-                "mousedown",
-                x,
-                y,
-                b,
-                mods,
-                true,
-                true,
-            );
+            pointer::settle(rt, x, y, mods);
+            let target = with(|s| pointer::held(s)).unwrap_or(target);
+            let first = with(|s| pointer::pressed(s, target, b, (x, y)));
+            let kind = if first { "pointerdown" } else { "pointermove" };
+            let p_ok = mouse_event(rt, "PointerEvent", target, kind, x, y, b, mods, true, true);
+            if first {
+                with(|s| s.pointer.muted = !p_ok);
+            }
+            let m_ok = with(|s| s.pointer.muted)
+                || mouse_event(
+                    rt,
+                    "MouseEvent",
+                    target,
+                    "mousedown",
+                    x,
+                    y,
+                    b,
+                    mods,
+                    true,
+                    true,
+                );
             let ok = p_ok && m_ok;
             with(|s| s.edit.keeps = edit::keeps_selection(s, target));
             if button == Button::Left && ok {
@@ -1298,14 +1205,7 @@ impl WebRuntime {
                             edit::press(rt, root, (x, y), mods);
                         }
                     } else if with(|s| dom::is_editable_or_select(&s.doc, ft)) {
-                        let double = with(|s| {
-                            s.last_click.as_ref().is_some_and(|(t, lx, ly, ln)| {
-                                *ln == target
-                                    && t.elapsed() <= Duration::from_millis(500)
-                                    && (*lx - x).abs() <= 4.0
-                                    && (*ly - y).abs() <= 4.0
-                            })
-                        });
+                        let double = with(|s| s.pointer.count() == 2);
                         fields::press(rt, ft, (x, y), mods, double);
                     }
                 }
@@ -1360,44 +1260,43 @@ impl WebRuntime {
             Button::Right => 2,
         };
         self.inside(page, |rt| {
+            let send = |rt: &mut Runtime, class: &str, n: NodeId, kind: &str| {
+                mouse_event(rt, class, n, kind, x, y, b, mods, true, true)
+            };
+            pointer::settle(rt, x, y, mods);
+            let target = with(|s| pointer::held(s)).unwrap_or(target);
             if b == 0 {
                 autofill::pressed(target);
             }
-            mouse_event(
-                rt,
-                "PointerEvent",
-                target,
-                "pointerup",
-                x,
-                y,
-                b,
-                mods,
-                true,
-                true,
-            );
-            mouse_event(
-                rt,
-                "MouseEvent",
-                target,
-                "mouseup",
-                x,
-                y,
-                b,
-                mods,
-                true,
-                true,
-            );
+            let last = with(|s| pointer::lifted(s, b));
+            let kind = if last { "pointerup" } else { "pointermove" };
+            send(rt, "PointerEvent", target, kind);
+            if last {
+                pointer::release_all(rt, x, y, mods);
+            }
+            if !with(|s| s.pointer.muted) {
+                send(rt, "MouseEvent", target, "mouseup");
+            }
+            if last {
+                with(|s| s.pointer.muted = false);
+            }
             checkpoint(rt);
-            let kind = if b == 0 {
-                "click"
-            } else if b == 2 {
-                "contextmenu"
-            } else {
-                "auxclick"
+            // O clique é de quem viu descer e subir; ninguém, sem clique.
+            let clicked = with(|s| pointer::click_target(s, b, target));
+            let ok = match clicked {
+                Some(n) if b == 0 => send(rt, "PointerEvent", n, "click"),
+                Some(n) => send(rt, "PointerEvent", n, "auxclick"),
+                None => true,
             };
-            let ok = mouse_event(rt, "PointerEvent", target, kind, x, y, b, mods, true, true);
+            let ok = if b == 2 {
+                send(rt, "PointerEvent", target, "contextmenu")
+            } else {
+                ok
+            };
+            let target = clicked.unwrap_or(target);
             if b == 0
                 && ok
+                && clicked.is_some()
                 && was_range.is_none()
                 && was_media_scrub.is_none()
                 && !handle_media_control_click(target, x, y)
@@ -1406,36 +1305,8 @@ impl WebRuntime {
             }
             // Dentro de um lugar editável, um link é só texto.
             let ok = ok && (b == 2 || with(|s| edit::host_of(&s.doc, target).is_none()));
-            if b == 0 {
-                let now = std::time::Instant::now();
-                let is_dbl = with(|s| {
-                    let hit = s.last_click.as_ref().is_some_and(|(t, lx, ly, ln)| {
-                        *ln == target
-                            && now.duration_since(*t) <= Duration::from_millis(500)
-                            && (*lx - x).abs() <= 4.0
-                            && (*ly - y).abs() <= 4.0
-                    });
-                    if hit {
-                        s.last_click = None;
-                    } else {
-                        s.last_click = Some((now, x, y, target));
-                    }
-                    hit
-                });
-                if is_dbl {
-                    mouse_event(
-                        rt,
-                        "MouseEvent",
-                        target,
-                        "dblclick",
-                        x,
-                        y,
-                        b,
-                        mods,
-                        true,
-                        true,
-                    );
-                }
+            if b == 0 && clicked.is_some() && with(|s| s.pointer.count() == 2) {
+                send(rt, "MouseEvent", target, "dblclick");
             }
             checkpoint(rt);
             scripts::pump(rt);
@@ -2417,21 +2288,7 @@ fn mouse_event(
     let _ = rt.set(init, "clientY", Value::Number(y as f64));
     let _ = rt.set(init, "screenX", Value::Number(x as f64));
     let _ = rt.set(init, "screenY", Value::Number(y as f64 + 85.0));
-    let _ = rt.set(init, "button", Value::Number(button as f64));
-    let pressed = matches!(kind, "mousedown" | "pointerdown");
-    let buttons = if pressed { 1u32 << button.min(2) } else { 0 };
-    let _ = rt.set(init, "buttons", Value::Number(buttons as f64));
-    let _ = rt.set(
-        init,
-        "detail",
-        Value::Number(
-            if kind.contains("click") || kind.ends_with("down") || kind.ends_with("up") {
-                1.0
-            } else {
-                0.0
-            },
-        ),
-    );
+    pointer::fill(rt, init, class, kind, button);
     if class == "PointerEvent" {
         let touch = with(|s| s.tapping);
         let id = if touch { 2.0 } else { 1.0 };
@@ -2664,6 +2521,7 @@ fn collect_detached(rt: &mut Runtime) {
                 s.img_blobs.remove(id);
                 s.carets.remove(id);
                 s.field_scroll.remove(id);
+                s.pointer.forget(*id);
                 s.defaults.remove(id);
                 webgl::forget(s, *id);
             }
