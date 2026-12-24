@@ -22,6 +22,7 @@ use rush_codec::{AacDecoder, H264Decoder, VideoFrame};
 use rush_ipc::{MediaCommandKind, MediaStateMsg, MseSampleMsg, MseTrackMsg, ToRenderer};
 use rush_sys::WaveOut;
 
+use crate::stretch::Stretch;
 use crate::vstats::{self, Stat};
 
 /// Contadores de `RUSH_VIDEO_STATS` (ver `vstats`).
@@ -163,6 +164,8 @@ struct AudioState {
     /// Quadros (amostras por canal) a descartar no começo (busca no meio
     /// de um quadro AAC).
     trim: usize,
+    /// Fora da velocidade normal, muda a do som sem mudar o tom.
+    stretch: Option<Stretch>,
     failed: bool,
 }
 
@@ -368,21 +371,13 @@ impl MsePlayer {
             MediaCommandKind::Seek { time_secs } => self.seek(time_secs),
             MediaCommandKind::SetVolume { volume, muted } => self.set_volume(volume, muted),
             MediaCommandKind::SetPlaybackRate(rate) => {
-                let now_pos = self.clock();
-                self.pos = now_pos;
-                self.playback_rate = rate.clamp(0.0625, 16.0);
-                self.wall = self.playing.then(|| (Instant::now(), now_pos));
-                if (self.playback_rate - 1.0).abs() > 1e-3 {
-                    if let Some(a) = self.audio.as_mut() {
-                        if let Some(o) = a.out.as_mut() {
-                            o.pause();
-                        }
-                        a.base = None;
-                    }
-                } else if self.playing {
-                    if let Some(o) = self.audio.as_mut().and_then(|a| a.out.as_mut()) {
-                        o.resume();
-                    }
+                let rate = rate.clamp(0.0625, 16.0);
+                if rate != self.playback_rate {
+                    self.pos = self.clock();
+                    self.playback_rate = rate;
+                    self.wall = self.playing.then(|| (Instant::now(), self.pos));
+                    // O som na fila é da velocidade antiga.
+                    self.seek_audio(self.pos);
                 }
             }
             _ => return false,
@@ -432,6 +427,7 @@ impl MsePlayer {
                     pending: Vec::new(),
                     base: None,
                     trim: 0,
+                    stretch: None,
                     failed: false,
                 });
                 if a.track.key != t.key {
@@ -502,12 +498,11 @@ impl MsePlayer {
         if self.held {
             return self.pos;
         }
-        if (self.playback_rate - 1.0).abs() <= 1e-3 {
-            if let Some(a) = self.audio.as_mut() {
-                if let (Some(base), Some(out)) = (a.base, a.out.as_mut()) {
-                    if a.rate > 0 {
-                        return base + out.played_frames() as f64 / a.rate as f64;
-                    }
+        if let Some(a) = self.audio.as_mut() {
+            if let (Some(base), Some(out)) = (a.base, a.out.as_mut()) {
+                if a.rate > 0 {
+                    let played = out.played_frames() as f64 / a.rate as f64;
+                    return base + played * self.playback_rate;
                 }
             }
         }
@@ -606,11 +601,16 @@ impl MsePlayer {
                 d.reset();
             }
         }
+        self.seek_audio(t);
+    }
+
+    fn seek_audio(&mut self, t: f64) {
         if let Some(a) = self.audio.as_mut() {
             a.track.seek(t, false);
             a.pending.clear();
             a.base = None;
             a.trim = 0;
+            a.stretch = None;
             if let Some(o) = a.out.as_mut() {
                 o.reset();
                 if !self.playing {
@@ -710,9 +710,14 @@ impl MsePlayer {
             self.playing,
             self.pos,
         );
+        let (speed, over) = (self.playback_rate, self.stream_ended);
         let Some(a) = self.audio.as_mut() else { return };
         if a.failed {
             return;
+        }
+        if a.stretch.is_none() && speed != 1.0 && a.rate > 0 {
+            let ch = a.channels.clamp(1, 2);
+            a.stretch = Some(Stretch::new(a.rate, ch.into(), speed));
         }
         loop {
             if a.out.as_ref().is_some_and(|o| o.free_slots() == 0) {
@@ -722,7 +727,11 @@ impl MsePlayer {
             let Some(s) = a.track.samples.get(idx) else {
                 // Acabou o que foi anexado: escreve o resto do PCM.
                 if !a.pending.is_empty() {
-                    flush_pcm(a, volume, muted, playing);
+                    flush_pcm(a, playing);
+                }
+                if let Some(s) = a.stretch.as_mut().filter(|_| over) {
+                    let rest = s.finish();
+                    write_pcm(a, &rest, playing);
                 }
                 return;
             };
@@ -740,6 +749,8 @@ impl MsePlayer {
                             a.channels = d.channels();
                             a.out = WaveOut::open(rate, ch).ok();
                             a.base = None;
+                            a.stretch =
+                                (speed != 1.0).then(|| Stretch::new(rate, ch.into(), speed));
                             if let Some(o) = a.out.as_mut() {
                                 o.set_volume(if muted { 0.0 } else { volume });
                             }
@@ -783,7 +794,7 @@ impl MsePlayer {
             }
             let ch_out = ch_in.min(2);
             if a.pending.len() / ch_out >= (AUDIO_CHUNK * a.rate as f64) as usize {
-                flush_pcm(a, volume, muted, playing);
+                flush_pcm(a, playing);
             }
         }
     }
@@ -918,18 +929,22 @@ impl MsePlayer {
 }
 
 /// Escreve o PCM pendente num buffer do `waveOut`.
-fn flush_pcm(a: &mut AudioState, volume: f32, muted: bool, playing: bool) {
-    let Some(o) = a.out.as_mut() else {
-        a.pending.clear();
+fn flush_pcm(a: &mut AudioState, playing: bool) {
+    let pcm = std::mem::take(&mut a.pending);
+    match a.stretch.as_mut().map(|s| s.push(&pcm)) {
+        Some(fast) => write_pcm(a, &fast, playing),
+        None => write_pcm(a, &pcm, playing),
+    }
+}
+
+fn write_pcm(a: &mut AudioState, pcm: &[i16], playing: bool) {
+    let Some(o) = a.out.as_mut().filter(|_| !pcm.is_empty()) else {
         return;
     };
-    let _ = volume;
-    let _ = muted;
-    let _ = o.write_pcm_i16(&a.pending);
+    let _ = o.write_pcm_i16(pcm);
     if !playing {
         o.pause();
     }
-    a.pending.clear();
 }
 
 #[cfg(test)]

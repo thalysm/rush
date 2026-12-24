@@ -3035,6 +3035,7 @@
     captureStream: function () { return null; }
   });
   // @midia:eme@
+  // @midia:controles@
   var VP = G.HTMLVideoElement.prototype;
   methods(VP, {
     getVideoPlaybackQuality: function () {
@@ -3329,6 +3330,8 @@
     implicitSubmit: implicitSubmit,
     stepField: stepField,
     escape: escapeCloses,
+    mediaRate: mediaRate,
+    mediaFullscreen: mediaFullscreen,
     detailsToggle: function (el, open) {
       if (open && el.name) {
         el.getRootNode().querySelectorAll('details[open]').forEach(function (o) { if (o !== el && o.name === el.name) o.open = false; });

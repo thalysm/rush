@@ -4431,21 +4431,7 @@ pub(crate) fn node_constants() -> &'static [(&'static str, u32)] {
     NODE_CONSTANTS
 }
 
-fn sync_media_ui(s: &State, id: NodeId) {
-    if let Some(st) = s.media.get(&id) {
-        rush_layout::set_media_ui_state(
-            id,
-            Some(rush_layout::MediaUiState {
-                current_time: st.current_time,
-                duration: st.duration,
-                paused: st.paused,
-                muted: st.muted,
-            }),
-        );
-    }
-}
-
-fn queue_media_event(s: &mut State, id: NodeId, kind: &'static str) {
+pub(crate) fn queue_media_event(s: &mut State, id: NodeId, kind: &'static str) {
     s.tasks.push_back(Task::Event {
         target: Target::Node(id),
         kind,
@@ -4508,8 +4494,7 @@ pub(crate) fn media_load(s: &mut State, id: NodeId) {
     if crate::mse::attach_if_mse(s, id, &src) {
         queue_media_event(s, id, "emptied");
         queue_media_event(s, id, "loadstart");
-        sync_media_ui(s, id);
-        s.doc.touch();
+        crate::media_ui::refresh(s, id);
         return;
     }
     if !src.is_empty() {
@@ -4525,8 +4510,7 @@ pub(crate) fn media_load(s: &mut State, id: NodeId) {
             queue_media_event(s, id, "canplay");
         }
     }
-    sync_media_ui(s, id);
-    s.doc.touch();
+    crate::media_ui::refresh(s, id);
 }
 
 pub(crate) fn media_play_node(s: &mut State, id: NodeId) {
@@ -4553,8 +4537,7 @@ pub(crate) fn media_play_node(s: &mut State, id: NodeId) {
     if was_paused {
         queue_media_event(s, id, "play");
     }
-    sync_media_ui(s, id);
-    s.doc.touch();
+    crate::media_ui::stir(s, id);
 }
 
 pub(crate) fn media_pause_node(s: &mut State, id: NodeId) {
@@ -4569,8 +4552,7 @@ pub(crate) fn media_pause_node(s: &mut State, id: NodeId) {
     if !was_paused {
         queue_media_event(s, id, "pause");
     }
-    sync_media_ui(s, id);
-    s.doc.touch();
+    crate::media_ui::refresh(s, id);
 }
 
 pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
@@ -4609,8 +4591,7 @@ pub(crate) fn media_seek_node(s: &mut State, id: NodeId, time_secs: f64) {
         queue_media_event(s, id, "seeked");
         queue_media_event(s, id, "timeupdate");
     }
-    sync_media_ui(s, id);
-    s.doc.touch();
+    crate::media_ui::refresh(s, id);
 }
 
 pub(crate) fn media_toggle_mute_node(s: &mut State, id: NodeId) {
@@ -4622,8 +4603,7 @@ pub(crate) fn media_toggle_mute_node(s: &mut State, id: NodeId) {
     s.media_cmds
         .push((id.0, crate::state::MediaCmd::SetVolume(vol, muted)));
     queue_media_event(s, id, "volumechange");
-    sync_media_ui(s, id);
-    s.doc.touch();
+    crate::media_ui::refresh(s, id);
 }
 
 /// Intervalo entre os `timeupdate` de uma mídia tocando (o HTML pede entre
@@ -4693,8 +4673,7 @@ pub(crate) fn media_tick(s: &mut State) {
         for kind in events {
             queue_media_event(s, id, kind);
         }
-        sync_media_ui(s, id);
-        s.doc.touch();
+        crate::media_ui::refresh(s, id);
     }
 }
 
@@ -4713,6 +4692,7 @@ pub(crate) fn media_set_rate_js(rt: &mut Runtime, _this: Value, args: &[Value]) 
         1.0
     };
     with(|s| {
+        s.media.entry(id).or_default().rate = rate;
         s.media_cmds
             .push((id.0, crate::MediaCmd::SetPlaybackRate(rate)));
     });
@@ -4755,7 +4735,7 @@ fn media_get_current_time(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
             // `currentTime` a cada quadro).
             match st.reported_at {
                 Some(at) if !st.paused && !st.seeking && st.ready_state >= 3 => {
-                    let t = st.current_time + ((now - at) / 1000.0).clamp(0.0, 0.5);
+                    let t = st.current_time + ((now - at) / 1000.0).clamp(0.0, 0.5) * st.rate;
                     if st.duration.is_finite() {
                         t.min(st.duration)
                     } else {
@@ -4821,6 +4801,7 @@ fn media_set_volume_prop(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
             s.media_cmds
                 .push((id.0, crate::state::MediaCmd::SetVolume(vol, muted)));
             queue_media_event(s, id, "volumechange");
+            crate::media_ui::refresh(s, id);
         }
     });
     Ok(Value::Undefined)
@@ -4856,8 +4837,7 @@ fn media_set_muted_prop(rt: &mut Runtime, this: Value, args: &[Value]) -> R {
             s.media_cmds
                 .push((id.0, crate::state::MediaCmd::SetVolume(vol, muted)));
             queue_media_event(s, id, "volumechange");
-            sync_media_ui(s, id);
-            s.doc.touch();
+            crate::media_ui::refresh(s, id);
         }
     });
     Ok(Value::Undefined)

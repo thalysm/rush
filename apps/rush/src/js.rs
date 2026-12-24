@@ -813,6 +813,11 @@ impl PageJs {
         }
     }
 
+    /// O ponteiro saiu da página.
+    pub fn mouse_leave(&mut self, page: &mut Page) {
+        self.web.mouse_leave(page);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn key_event(
         &mut self,

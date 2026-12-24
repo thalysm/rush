@@ -2859,6 +2859,7 @@ impl Renderer {
             InputEvent::MouseLeave => {
                 self.mouse = None;
                 self.hover(None);
+                self.run_js(|js, page| js.mouse_leave(page));
                 self.spin_hover(None);
                 self.over(None);
             }

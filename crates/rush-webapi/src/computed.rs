@@ -776,6 +776,32 @@ fn read_only(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
 }
 
 /// Protótipo dos objetos de `getComputedStyle`.
+/// Borda e `padding` da caixa de `id` em px (topo, direita, base, esquerda).
+pub(crate) fn insets(s: &mut State, id: NodeId) -> Option<([f32; 4], [f32; 4])> {
+    let b = crate::geom::rect_in(s, id)?;
+    ensure_styles(s);
+    let base = s
+        .doc
+        .parent(id)
+        .and_then(|p| crate::geom::rect_in(s, p))
+        .map_or(b.w, |p| p.w);
+    let st = s.styles()?.get(id)?;
+    let pad = [0, 1, 2, 3].map(|i| match st.padding[i] {
+        Len::Px(v) => v,
+        Len::Pct(p) => base * p / 100.0,
+        Len::Calc(v, p) => v + base * p / 100.0,
+        _ => 0.0,
+    });
+    let border = [0, 1, 2, 3].map(|i| {
+        if st.border_style[i].on() {
+            st.border_width[i]
+        } else {
+            0.0
+        }
+    });
+    Some((border, pad))
+}
+
 /// `contentBox(elemento)`: `[padding esquerdo, padding de cima, largura,
 /// altura]` da caixa de conteúdo, ou `null` sem caixa.
 pub(crate) fn content_box(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
@@ -784,29 +810,10 @@ pub(crate) fn content_box(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     };
     let v = with(|s| {
         let b = crate::geom::rect_in(s, id)?;
-        ensure_styles(s);
-        let base = s
-            .doc
-            .parent(id)
-            .and_then(|p| crate::geom::rect_in(s, p))
-            .map_or(b.w, |p| p.w);
-        let st = s.styles()?.get(id)?;
-        let pad = |i: usize| match st.padding[i] {
-            Len::Px(v) => v,
-            Len::Pct(p) => base * p / 100.0,
-            Len::Calc(v, p) => v + base * p / 100.0,
-            _ => 0.0,
-        };
-        let border = |i: usize| {
-            if st.border_style[i].on() {
-                st.border_width[i]
-            } else {
-                0.0
-            }
-        };
-        let w = b.w - pad(1) - pad(3) - border(1) - border(3);
-        let h = b.h - pad(0) - pad(2) - border(0) - border(2);
-        Some([pad(3), pad(0), w.max(0.0), h.max(0.0)])
+        let (border, pad) = insets(s, id)?;
+        let w = b.w - pad[1] - pad[3] - border[1] - border[3];
+        let h = b.h - pad[0] - pad[2] - border[0] - border[2];
+        Some([pad[3], pad[0], w.max(0.0), h.max(0.0)])
     });
     Ok(match v {
         Some(v) => {

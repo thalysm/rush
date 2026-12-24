@@ -1079,6 +1079,9 @@ pub(crate) fn ask_picker(s: &mut State, id: NodeId) {
 
 /// Aplica uma escolha do seletor (ou uma data colada).
 fn pick(rt: &mut Runtime, id: NodeId, value: &str, done: bool) {
+    if crate::media_ui::picked(rt, id, value) {
+        return;
+    }
     if with(|s| id.index() < s.doc.len() && crate::select::enabled_at(s, id) == Some(id)) {
         crate::select::picked(rt, id, value);
         return;

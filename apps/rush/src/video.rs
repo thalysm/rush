@@ -25,6 +25,7 @@ enum VideoCmd {
     Play(f64),
     Pause,
     Seek(f64),
+    Speed(f64),
     Dispose,
 }
 
@@ -162,11 +163,13 @@ struct Process {
     started: Instant,
     start_time: f64,
     fps: f64,
+    /// `playbackRate`: quanto o filme anda por segundo de relógio.
+    speed: f64,
     index: u64,
 }
 
 impl Process {
-    fn spawn(path: &Path, at: f64, info: VideoInfo) -> Option<Self> {
+    fn spawn(path: &Path, at: f64, speed: f64, info: VideoInfo) -> Option<Self> {
         let mut child = quiet(Command::new(tool("ffmpeg")))
             .args(["-v", "error", "-nostdin", "-ss", &format!("{at:.3}"), "-i"])
             .arg(path)
@@ -194,8 +197,14 @@ impl Process {
             started: Instant::now(),
             start_time: at,
             fps: info.fps,
+            speed,
             index: 0,
         })
+    }
+
+    /// Em que ponto do filme está.
+    fn position(&self) -> f64 {
+        self.start_time + self.index as f64 / self.fps.max(1.0)
     }
 
     fn kill(&mut self) {
@@ -207,7 +216,7 @@ impl Process {
     fn next_frame(&mut self, id: u32) -> Option<VideoFrame> {
         let mut rgba = vec![0u8; self.frame_bytes];
         self.stdout.read_exact(&mut rgba).ok()?;
-        let due = Duration::from_secs_f64((self.index as f64 / self.fps).max(0.0));
+        let due = Duration::from_secs_f64((self.index as f64 / (self.fps * self.speed)).max(0.0));
         self.index += 1;
         let wait = due.saturating_sub(self.started.elapsed());
         if !wait.is_zero() {
@@ -256,6 +265,10 @@ impl VideoDecoder {
         let _ = self.tx.send(VideoCmd::Seek(at));
     }
 
+    pub fn set_speed(&self, speed: f64) {
+        let _ = self.tx.send(VideoCmd::Speed(speed));
+    }
+
     pub fn dispose(&mut self) {
         let _ = self.tx.send(VideoCmd::Dispose);
         if let Some(t) = self.thread.take() {
@@ -273,6 +286,9 @@ impl Drop for VideoDecoder {
 fn run(id: u32, path: PathBuf, info: VideoInfo, rx: Receiver<VideoCmd>, send: impl Fn(VideoFrame)) {
     let mut proc: Option<Process> = None;
     let mut playing = false;
+    // Busca com o vídeo parado: mostra o quadro de lá e para de novo.
+    let mut still = false;
+    let mut speed = 1.0;
     let mut at = 0.0;
     loop {
         let cmd = if playing {
@@ -296,19 +312,29 @@ fn run(id: u32, path: PathBuf, info: VideoInfo, rx: Receiver<VideoCmd>, send: im
             }
             Some(VideoCmd::Pause) => {
                 playing = false;
-                at = proc
-                    .as_ref()
-                    .map_or(at, |p| p.start_time + p.index as f64 / p.fps.max(1.0));
+                still = false;
+                at = proc.as_ref().map_or(at, Process::position);
                 if let Some(p) = proc.as_mut() {
                     p.kill();
                 }
                 proc = None;
             }
-            Some(VideoCmd::Play(t)) | Some(VideoCmd::Seek(t)) => {
+            Some(VideoCmd::Speed(k)) => {
+                speed = k;
+                if let Some(p) = proc.as_mut() {
+                    // O relógio dos quadros recomeça no ponto em que está.
+                    p.start_time = p.position();
+                    p.index = 0;
+                    p.started = Instant::now();
+                    p.speed = k;
+                }
+            }
+            Some(c @ (VideoCmd::Play(t) | VideoCmd::Seek(t))) => {
+                still = matches!(c, VideoCmd::Seek(_)) && (still || !playing);
                 if let Some(p) = proc.as_mut() {
                     p.kill();
                 }
-                proc = Process::spawn(&path, t, info);
+                proc = Process::spawn(&path, t, speed, info);
                 at = t;
                 playing = proc.is_some();
             }
@@ -326,6 +352,11 @@ fn run(id: u32, path: PathBuf, info: VideoInfo, rx: Receiver<VideoCmd>, send: im
                 f.width = info.width;
                 f.height = info.height;
                 send(f);
+                if std::mem::take(&mut still) {
+                    playing = false;
+                    p.kill();
+                    proc = None;
+                }
             }
             None => {
                 playing = false;

@@ -192,6 +192,8 @@ pub struct MediaElementState {
     pub ended: bool,
     pub volume: f32,
     pub muted: bool,
+    /// `playbackRate`.
+    pub rate: f64,
     pub src: String,
     pub has_external_engine: bool,
     pub last_tick_ms: Option<f64>,
@@ -240,6 +242,7 @@ impl Default for MediaElementState {
             ended: false,
             volume: 1.0,
             muted: false,
+            rate: 1.0,
             src: String::new(),
             has_external_engine: false,
             last_tick_ms: None,
@@ -668,6 +671,8 @@ pub(crate) struct State {
     pub spills: Spills,
     pub grids: rush_layout::Grids,
     pub motion: crate::motion::Motion,
+    /// Controles do navegador nas mídias.
+    pub media_ui: crate::media_ui::Ctl,
     /// Rolagens de caixas pedidas pelo JS que o motor ainda não aplicou.
     pub box_scroll_requests: rush_dom::NodeMap<[f32; 2]>,
     /// Caixas que rolaram e ainda não receberam o evento `scroll`.
@@ -794,8 +799,6 @@ pub(crate) struct State {
     /// Os eventos de mouse em curso são os que seguem um toque: os de
     /// ponteiro já saíram.
     pub tapping: bool,
-    /// Controle `<audio>`/`<video>` sendo arrastado na barra de progresso.
-    pub active_media_scrub: Option<NodeId>,
     /// Estado de cada `<audio>`/`<video>` por `NodeId`.
     pub media: rush_dom::NodeMap<MediaElementState>,
     /// Comandos pendentes para o motor de mídia externo (`NodeId.0, MediaCmd`).
@@ -956,6 +959,7 @@ impl State {
             spills: Default::default(),
             grids: Default::default(),
             motion: Default::default(),
+            media_ui: Default::default(),
             box_scroll_requests: rush_dom::NodeMap::default(),
             box_scrolled: Vec::new(),
             dark: false,
@@ -1023,7 +1027,6 @@ impl State {
             inline_scripts: 0,
             touch_target: None,
             tapping: false,
-            active_media_scrub: None,
             media: rush_dom::NodeMap::default(),
             media_cmds: Vec::new(),
             fullscreen_req: None,

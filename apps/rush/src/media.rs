@@ -456,6 +456,13 @@ pub(crate) fn progressive_mp4(
     Some(m)
 }
 
+/// O que muda a velocidade do som; `None` na normal.
+fn new_stretch(dec: Option<&MediaDecoder>, rate: f64) -> Option<crate::stretch::Stretch> {
+    let dec = dec.filter(|_| rate != 1.0)?;
+    let ch = dec.channels.max(1) as usize;
+    Some(crate::stretch::Stretch::new(dec.sample_rate, ch, rate))
+}
+
 fn run_player_thread(
     id: u32,
     #[cfg_attr(not(windows), allow(unused_variables))] host: u64,
@@ -477,6 +484,8 @@ fn run_player_thread(
         }
     };
     let mut decoder: Option<MediaDecoder> = None;
+    let mut rate: f64 = 1.0;
+    let mut stretch: Option<crate::stretch::Stretch> = None;
     let mut wave_out: Option<WaveOut> = None;
     let mut video_player: Option<VideoDecoder> = None;
     let mut video_path: Option<std::path::PathBuf> = None;
@@ -634,6 +643,7 @@ fn run_player_thread(
                 }
                 let mut m = crate::mse_player::MsePlayer::new(id, send.clone());
                 m.set_tab_muted(tab_muted);
+                m.handle(MediaCommandKind::SetPlaybackRate(rate));
                 if cdm.is_some() {
                     m.set_cdm(cdm.clone());
                 }
@@ -695,6 +705,7 @@ fn run_player_thread(
                         if let Some(mut m) = progressive_mp4(id, &res.body, send.clone()) {
                             m.set_tab_muted(tab_muted);
                             m.set_volume(volume, muted);
+                            m.handle(MediaCommandKind::SetPlaybackRate(rate));
                             mse = Some(m);
                             continue;
                         }
@@ -727,6 +738,7 @@ fn run_player_thread(
                                     w.set_volume(if muted || tab_muted { 0.0 } else { volume });
                                 }
                                 decoder = Some(dec);
+                                stretch = new_stretch(decoder.as_ref(), rate);
                             }
                             Err(_) => {
                                 // Um arquivo só de vídeo não tem faixa de
@@ -775,16 +787,19 @@ fn run_player_thread(
                     } else {
                         time_secs.max(0.0)
                     };
-                    if let Some(dec) = decoder.as_mut() {
-                        if dec.seek(target).is_ok() {
-                            current_time = target;
-                            ended = false;
-                            if let Some(w) = wave_out.as_mut() {
-                                w.reset();
-                            }
-                            if let Some(v) = video_player.as_ref() {
-                                v.seek(target);
-                            }
+                    let sought = match decoder.as_mut() {
+                        Some(dec) => dec.seek(target).is_ok(),
+                        None => video_player.is_some(),
+                    };
+                    if sought {
+                        current_time = target;
+                        ended = false;
+                        if let Some(w) = wave_out.as_mut() {
+                            w.reset();
+                        }
+                        stretch = new_stretch(decoder.as_ref(), rate);
+                        if let Some(v) = video_player.as_ref() {
+                            v.seek(target);
                         }
                     }
                     emit(ready_state, duration, current_time, playing, ended, error);
@@ -800,6 +815,13 @@ fn run_player_thread(
                         w.set_volume(if muted || tab_muted { 0.0 } else { volume });
                     }
                 }
+                MediaCommandKind::SetPlaybackRate(r) => {
+                    rate = r.clamp(0.0625, 16.0);
+                    stretch = new_stretch(decoder.as_ref(), rate);
+                    if let Some(v) = video_player.as_ref() {
+                        v.set_speed(rate);
+                    }
+                }
                 // Comandos de MSE sem `MseOpen` antes: ignorados.
                 _ => {}
             }
@@ -813,7 +835,7 @@ fn run_player_thread(
                 continue;
             }
             thread::sleep(Duration::from_millis(50));
-            current_time += 0.05;
+            current_time += 0.05 * rate;
             if duration.is_finite() && current_time >= duration {
                 playing = false;
                 ended = true;
@@ -831,9 +853,15 @@ fn run_player_thread(
                         let frames = samples.len() / dec.channels.max(1) as usize;
                         let chunk_secs = frames as f64 / dec.sample_rate.max(1) as f64;
                         if let Some(w) = wave_out.as_mut() {
-                            let _ = w.write_pcm_i16(&samples);
+                            let samples = match stretch.as_mut() {
+                                Some(s) => s.push(&samples),
+                                None => samples,
+                            };
+                            if !samples.is_empty() {
+                                let _ = w.write_pcm_i16(&samples);
+                            }
                         } else if chunk_secs > 0.0 {
-                            thread::sleep(Duration::from_secs_f64(chunk_secs.min(0.1)));
+                            thread::sleep(Duration::from_secs_f64((chunk_secs / rate).min(0.1)));
                         }
                         current_time += chunk_secs;
                         if last_emit.elapsed() >= Duration::from_millis(200) {

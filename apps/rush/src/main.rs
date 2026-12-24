@@ -65,6 +65,7 @@ mod shortcuts;
 mod site_zoom;
 mod sleep;
 mod storage;
+mod stretch;
 mod strip;
 mod sw;
 mod tab_audio;

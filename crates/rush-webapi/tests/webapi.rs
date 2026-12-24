@@ -1451,10 +1451,18 @@ fn html_media_element_interactive_controls_click() {
         "true"
     );
 
+    use rush_layout::media_ui::{place, MediaUi, Part};
+    let ui = MediaUi {
+        duration: 10.0,
+        ..MediaUi::default()
+    };
+    let lay = place(rush_gfx::Rect::new(0.0, 0.0, 300.0, 40.0), false, &ui);
+
     // Click Mute button (right side of 300x40 bar).
+    let mute = lay.rect(Part::Mute).unwrap();
     web.click(
         &mut page,
-        282.0,
+        mute.x + mute.w * 0.5,
         20.0,
         rush_webapi::Button::Left,
         rush_webapi::Modifiers::default(),
@@ -1466,8 +1474,8 @@ fn html_media_element_interactive_controls_click() {
     );
 
     // Click scrub bar at midpoint.
-    let lay = rush_layout::media_controls_layout(rush_gfx::Rect::new(0.0, 0.0, 300.0, 40.0), false);
-    let mid_x = lay.track.x + lay.track.w * 0.5;
+    let track = lay.rect(Part::Track).unwrap();
+    let mid_x = track.x + track.w * 0.5;
     web.click(
         &mut page,
         mid_x,
