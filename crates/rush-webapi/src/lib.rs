@@ -745,7 +745,9 @@ impl WebRuntime {
 
     /// A árvore que está na tela, para saber onde cai o cursor de quem edita.
     pub fn set_texts(&mut self, page: &Page, tree: &LayoutTree) {
-        edit::note_tree(self.st_mut(), page.doc.epoch(), tree);
+        let s = self.st_mut();
+        s.spills = tree.spills.iter().copied().collect();
+        edit::note_tree(s, page.doc.epoch(), tree);
     }
 
     /// Chegaram fontes ou imagens: o layout síncrono guardado não vale mais.
@@ -873,6 +875,7 @@ impl WebRuntime {
             s.boxes = Some((epoch, boxes));
             let stuck = rush_layout::sticky::Stuck::new(&page.doc, &tree.sticky);
             s.stuck = std::cell::RefCell::new(stuck.into());
+            s.spills = tree.spills.iter().copied().collect();
             geom::set_box_scrolls(s, &tree.scrolls);
             s.sync_layout_sheets_gen = s.sheets_gen;
             s.doc_height = tree.height;

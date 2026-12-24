@@ -164,6 +164,9 @@ pub struct LinkArea {
     pub node: Option<NodeId>,
     pub href: Box<str>,
     pub new_tab: bool,
+    /// Até onde vai o conteúdo de `node`, que passa da caixa dele (sai do
+    /// layout em [`LayoutTree::spills`]).
+    pub spill: bool,
 }
 
 /// Caixa com `overflow: auto` ou `scroll` cujo conteúdo excede a caixa.
@@ -203,6 +206,9 @@ pub struct LayoutTree {
     pub scrolls: Vec<ScrollBox>,
     /// Origem no documento de cada texto pintado.
     pub texts: Vec<TextSource>,
+    /// Da ponta da caixa de um elemento até onde vão as linhas dele, quando
+    /// passam dela (mesmo cortadas por reticências ou `line-clamp`).
+    pub spills: Vec<(NodeId, Rect)>,
 }
 
 /// Chave de reutilização de uma subárvore de bloco.
@@ -388,6 +394,7 @@ impl LinkArea {
             node: Some(node),
             href: Box::default(),
             new_tab: false,
+            spill: false,
         }
     }
 }
@@ -554,6 +561,7 @@ pub fn layout_with_cache(
         sticky_out: Vec::new(),
         scrolls_out: Vec::new(),
         base_acc: None,
+        line_ext: [f32::MIN; 2],
         out: BoxOut::default(),
         volatile: 0,
         kept: 0,
@@ -640,7 +648,14 @@ pub fn layout_with_cache(
         c.widths = widths;
         c.blocks = blocks_c;
     }
-    let links = std::mem::take(&mut l.links);
+    let mut links = std::mem::take(&mut l.links);
+    let mut spills = Vec::new();
+    links.retain(|l| {
+        if let Some(n) = l.node.filter(|_| l.spill) {
+            spills.push((n, l.rect));
+        }
+        !l.spill
+    });
     let mut sticky = l.take_sticky();
     l.pin_backgrounds(&mut sticky);
     let scrolls = std::mem::take(&mut l.scrolls_out);
@@ -658,6 +673,7 @@ pub fn layout_with_cache(
         sticky,
         scrolls,
         texts,
+        spills,
     };
     if view_scroll[0] != 0.0 || view_scroll[1] != 0.0 {
         sticky::apply(
@@ -1200,6 +1216,8 @@ struct Lay<'a> {
     scrolls_out: Vec<ScrollBox>,
     /// Primeira e última linhas de base do bloco em construção (na página).
     base_acc: Option<(f32, f32)>,
+    /// Até onde vão (direita e embaixo) as linhas do bloco atual, inteiras.
+    line_ext: [f32; 2],
     /// Resultado do último bloco diagramado.
     out: BoxOut,
     /// Elementos com `counter()` dentro: o número muda com o que vem antes
@@ -2530,6 +2548,7 @@ impl<'a> Lay<'a> {
         let entry_kept = self.kept;
         let outer_asked = self.asked.replace(f32::INFINITY);
         let outer_base = self.base_acc.take();
+        let outer_ext = std::mem::replace(&mut self.line_ext, [f32::MIN; 2]);
         let (saved, box_key) = self.enter(node, s);
         let parent_cb_h = self.cb_h;
         let replaced = self.is_replaced(node);
@@ -2846,6 +2865,22 @@ impl<'a> Lay<'a> {
         let rect = Rect::new(bx, y, bw, bh);
         let pad = Rect::new(bx + hz.bl, y + bt, hz.w + hz.pl + hz.pr, ch + pt + pb);
 
+        let ext = std::mem::replace(&mut self.line_ext, outer_ext);
+        if self.wants_box(node, s) && !is_canvas {
+            let mut end = [ext[0], ext[1] + dy];
+            if s.scroll_container() {
+                // Numa caixa que rola (mesmo só por script), a margem de
+                // dentro do fim também conta.
+                end = [end[0] + hz.pr, (end[1] + pb).max(pad.y + content_h)];
+            }
+            if end[0] > pad.right() + 0.01 || end[1] > pad.bottom() + 0.01 {
+                let (r, b) = (end[0].max(pad.right()), end[1].max(pad.bottom()));
+                self.links.push(LinkArea {
+                    spill: true,
+                    ..LinkArea::of(node, Rect::new(bx, y, r - bx, b - y))
+                });
+            }
+        }
         if self.sticky_out.len() > content_mark.sticky {
             let (w, h) = if is_scroller {
                 (content_w.max(pad.w), content_h.max(pad.h))
@@ -2978,6 +3013,7 @@ impl<'a> Lay<'a> {
                         node: None,
                         href: href.into(),
                         new_tab,
+                        spill: false,
                     });
                 }
             }

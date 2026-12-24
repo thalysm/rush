@@ -718,6 +718,7 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     s.boxes = Some((epoch, boxes));
     let stuck = rush_layout::sticky::Stuck::new(&s.doc, &tree.sticky);
     s.stuck = std::cell::RefCell::new(stuck.into());
+    s.spills = tree.spills.iter().copied().collect();
     // As medidas de texto daqui podem ser aproximadas: valem os limites, mas quem
     // diz a posição (e se houve rolagem) é o layout do motor.
     for sc in &tree.scrolls {
@@ -1019,21 +1020,24 @@ dim!(
 /// caixa rolável, ou até onde vão as caixas dos descendentes (um acordeão
 /// com `height: 0` mede assim a altura que vai abrir).
 fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
-    if let Some(c) = s.box_scrolls.get(&id) {
-        return [c.size[0] + c.max[0], c.size[1] + c.max[1]];
-    }
-    // Sem as bordas; num elemento de linha é zero, como `clientWidth`.
-    let inner = inner_size(s, id, b);
-    if inner == [0.0; 2] {
-        return inner;
-    }
     // As caixas de dentro também estão no lugar do fluxo.
     let b = flow_rect(s, id).unwrap_or(b);
     let (left, top) = s
         .styles()
         .and_then(|x| x.get(id))
         .map_or((b.x, b.y), |st| (b.x + border(st, 3), b.y + border(st, 0)));
-    let (mut right, mut bottom) = (left + inner[0], top + inner[1]);
+    // As linhas dele mesmo, inteiras.
+    let own = s.spills.get(&id);
+    let own = own.map_or([0.0; 2], |r| [r.right() - left, r.bottom() - top]);
+    if let Some(c) = s.box_scrolls.get(&id) {
+        return [0, 1].map(|i| (c.size[i] + c.max[i]).max(own[i]));
+    }
+    // Sem as bordas; num elemento de linha é zero, como `clientWidth`.
+    let inner = inner_size(s, id, b);
+    if inner == [0.0; 2] {
+        return inner;
+    }
+    let (mut right, mut bottom) = (left + inner[0].max(own[0]), top + inner[1].max(own[1]));
     if let Some((_, boxes)) = s.boxes.as_ref() {
         let mut stack: Vec<NodeId> = s.doc.children(id).collect();
         while let Some(n) = stack.pop() {
@@ -1043,8 +1047,16 @@ fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
             }
             right = right.max(r.x + r.w);
             bottom = bottom.max(r.y + r.h);
-            // O que passa da borda de uma caixa rolável não conta.
-            if !s.box_scrolls.contains_key(&n) {
+            // O que passa da borda de uma caixa que recorta não conta.
+            let clips = s
+                .styles()
+                .and_then(|x| x.get(n))
+                .is_some_and(|st| st.clips());
+            if !clips && !s.box_scrolls.contains_key(&n) {
+                if let Some(r) = s.spills.get(&n) {
+                    right = right.max(r.right());
+                    bottom = bottom.max(r.bottom());
+                }
                 stack.extend(s.doc.children(n));
             }
         }

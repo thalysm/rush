@@ -1812,3 +1812,39 @@ fn inner_boxes_scroll_from_js_and_fire_scroll() {
         "0"
     );
 }
+
+#[test]
+fn scroll_size_counts_cut_lines() {
+    let (mut page, mut web) = page_with(
+        r#"<style>body{margin:0;font:20px/20px x} div{width:100px;overflow:hidden}
+           #a{white-space:nowrap;text-overflow:ellipsis} #b{height:40px} #b p{margin:0}
+           #c{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+           #d{overflow:visible;height:20px} #e{height:20px;padding-bottom:7px}
+           #f{overflow:visible;height:20px} #f div{height:20px}</style>
+           <div id=a>aaaaaaaaaa bbbbbbbbbb</div>
+           <div id=b><p>aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd</p></div>
+           <div id=c>aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd</div>
+           <div id=d>aaaaaaaaaa bbbbbbbbbb</div>
+           <div id=e>aaaaaaaaaa bbbbbbbbbb</div>
+           <div id=f><div>aaaaaaaaaa bbbbbbbbbb cccccccccc</div></div>
+           <div id=g>aaaa</div>"#,
+        &[],
+    );
+    settle(&mut page, &mut web);
+    let _ = web.layout(&mut page, 800.0, 600.0, &FixedMeasurer);
+    let mut size = |id: &str| {
+        let js = format!(
+            "var x = document.getElementById('{id}'); x.scrollWidth + 'x' + x.scrollHeight"
+        );
+        eval(&mut page, &mut web, &js)
+    };
+    // Texto cortado por reticências: a largura inteira.
+    assert_eq!(size("a"), "210x20");
+    assert_eq!(size("b"), "100x80");
+    assert_eq!(size("c"), "100x80");
+    assert_eq!(size("d"), "100x40");
+    assert_eq!(size("e"), "100x47");
+    // O que a caixa de dentro recorta não conta na de fora.
+    assert_eq!(size("f"), "100x20");
+    assert_eq!(size("g"), "100x20");
+}

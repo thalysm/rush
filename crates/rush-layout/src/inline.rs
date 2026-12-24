@@ -1333,6 +1333,7 @@ impl<'a> Lay<'a> {
             i = end_tok;
             if hidden {
                 self.hide_line(&run, &line);
+                self.line_ext[1] += strut;
                 continue;
             }
             // Linha sem nada que ocupe espaço: altura zero.
@@ -1349,6 +1350,7 @@ impl<'a> Lay<'a> {
                 .iter()
                 .any(|t| matches!(t, Tok::Word { .. } | Tok::Atomic { .. }));
             let clamped = !empty && lines + 1 == max_lines && more;
+            let whole = line.w;
             if clamped || (ellipsis && line.w > avail + 0.5) {
                 self.truncate(&run, &mut line, cs, avail, clamped);
             }
@@ -1367,6 +1369,8 @@ impl<'a> Lay<'a> {
                 self.line_of.1 = self.line_of.1.saturating_add(1);
             }
             if !empty {
+                let ext = &mut self.line_ext;
+                *ext = [ext[0].max(lx + ind + whole), ext[1].max(top + h)];
                 end.y = top + h;
                 end.pending = 0.0;
                 lines += 1;
@@ -1508,6 +1512,7 @@ impl<'a> Lay<'a> {
                     node: None,
                     href: h.clone(),
                     new_tab: *new_tab,
+                    spill: false,
                 });
             }
             if self.wants_box(b.node, b.s) {
@@ -2094,6 +2099,7 @@ impl<'a> Lay<'a> {
                     node: None,
                     href,
                     new_tab,
+                    spill: false,
                 })
             };
             if let Some((h, t)) = &b.href {
