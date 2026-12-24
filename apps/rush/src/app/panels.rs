@@ -277,8 +277,9 @@ struct Button {
 
 /// Uma página da web quer abrir um arquivo do computador? As páginas do
 /// navegador (histórico, favoritos) podem.
-fn web_to_disk(src: &str, url: &str) -> bool {
-    src.starts_with("http") && crate::frames::reaches_disk(src, url)
+pub(super) fn web_to_disk(src: &str, url: &str) -> bool {
+    let ours = src.starts_with("about:") && src != "about:blank";
+    !ours && crate::frames::reaches_disk(src, url)
 }
 
 impl App {

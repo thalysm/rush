@@ -633,6 +633,13 @@ impl Browser {
             Some((wi, ti))
         });
         let Some((wi, ti)) = found else { return };
+        let from_url = self
+            .wins
+            .iter()
+            .flat_map(|w| w.tabs.iter())
+            .find(|t| t.id == from)
+            .map(|t| t.url().to_string())
+            .unwrap_or_default();
         let many = self.wins.len() > 1;
         let w = &mut self.wins[wi];
         let Some(tab) = w.tabs.iter().nth(ti).map(|t| t.id) else {
@@ -662,7 +669,11 @@ impl Browser {
                 w.after_switch();
                 w.bring_to_front();
             }
-            WindowOp::Navigate(u) if child != 0 && super::navigable(&u) => {
+            WindowOp::Navigate(u)
+                if child != 0
+                    && super::navigable(&u)
+                    && !super::panels::web_to_disk(&from_url, &u) =>
+            {
                 w.navigate_tab(tab, u, true);
             }
             _ => {}
