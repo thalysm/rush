@@ -24,7 +24,7 @@ pub use fetch::{
     Credentials, Destination, RedirectMode, Request, RequestMode, Response, ResponseType,
     SocketEvent, SocketHandle, SocketRequest,
 };
-pub use guard::{asker_of, meta_policies, Guarded};
+pub use guard::{asker_of, may_request, meta_policies, Guarded};
 pub use images::{FetchedImage, ImageMeta, ImageStore, RestoreTask, IMAGE_LRU_BUDGET};
 pub use live::{Anchor, Live, LiveStats, Update};
 

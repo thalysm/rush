@@ -1077,7 +1077,7 @@ fn get_is_connected(rt: &mut Runtime, this: Value, _: &[Value]) -> R {
 }
 
 fn get_base_uri(rt: &mut Runtime, _this: Value, _: &[Value]) -> R {
-    let u = with(|s| s.url.href());
+    let u = with(|s| s.base_url());
     Ok(js_str(rt, &u))
 }
 

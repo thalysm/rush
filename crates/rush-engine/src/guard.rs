@@ -27,6 +27,14 @@ fn kind_of(d: Destination) -> Option<Kind> {
     }
 }
 
+/// A política deixa fazer este pedido?
+pub fn may_request(policy: &Policy, req: &Request) -> Result<(), String> {
+    match kind_of(req.destination) {
+        Some(k) if !policy.fetch(k, &req.url, false, &req.asker) => Err(REFUSED.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Porta de rede de um documento: recusa o que a política dele não deixa e
 /// confere o `integrity` do que chega.
 pub struct Guarded {
@@ -57,10 +65,8 @@ impl Guarded {
         {
             req.to_mut().asker.referrer = Some(p);
         }
-        match kind_of(req.destination) {
-            Some(k) if !self.policy.fetch(k, &req.url, false, &req.asker) => Err(REFUSED.into()),
-            _ => Ok(req),
-        }
+        may_request(&self.policy, &req)?;
+        Ok(req)
     }
 
     /// O fim de um redirecionamento passa pelas mesmas regras.
@@ -240,6 +246,11 @@ pub(crate) fn screen(
             policy.add_meta(rules);
             continue;
         }
+        // Sem código não há o que barrar (nem do que avisar).
+        let inline = |what: Inline, nonce: &str| {
+            let code = doc.text_content(n);
+            code.is_empty() || policy.inline(what, nonce, &code)
+        };
         let ok = match &*e.tag {
             "base" if base.is_none() && e.attr("href").is_some() => {
                 let to = e.attr("href").and_then(|h| loader.resolve(url, h));
@@ -257,13 +268,10 @@ pub(crate) fn screen(
                     Some(src) => loader
                         .resolve(from, src)
                         .map_or(true, |u| policy.fetch(Kind::Script, &u, false, &by)),
-                    None => policy.inline(Inline::Script, &by.nonce, &doc.text_content(n)),
+                    None => inline(Inline::Script, &by.nonce),
                 }
             }
-            "style" => {
-                let nonce = e.attr("nonce").unwrap_or("");
-                policy.inline(Inline::Style, nonce, &doc.text_content(n))
-            }
+            "style" => inline(Inline::Style, e.attr("nonce").unwrap_or("")),
             _ => true,
         };
         let plain = e

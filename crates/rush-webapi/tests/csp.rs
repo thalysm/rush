@@ -27,6 +27,7 @@ impl ResourceLoader for Net {
             req.asker.referrer.map_or("-", Referrer::name)
         ));
         let name = req.url.rsplit('/').next().unwrap_or("");
+        let data = rush_engine::data_url(&req.url);
         let (kind, body) = match name.rsplit_once('.') {
             Some((_, "js")) => ("text/javascript", script(name)),
             Some((_, "css")) => ("text/css", String::new()),
@@ -35,8 +36,11 @@ impl ResourceLoader for Net {
         Ok(Response {
             url: req.url.clone(),
             status: 200,
-            headers: vec![("content-type".into(), kind.into())],
-            body: body.into_bytes(),
+            headers: vec![(
+                "content-type".into(),
+                data.as_ref().map_or(kind.into(), |d| d.0.clone()),
+            )],
+            body: data.map_or(body.into_bytes(), |d| d.1),
             ..Response::default()
         })
     }
@@ -99,7 +103,7 @@ const LISTEN: &str = "window.seen = []; document.addEventListener('securitypolic
 fn only_scripts_with_the_nonce_run() {
     let html = format!(
         "<script nonce=n>{LISTEN} window.ran = ['inline']</script><script>ran.push('mau')</script>\
-         <script src=fora.js></script><script nonce=n src=dentro.js></script>\
+         <script async></script><script src=fora.js></script><script nonce=n src=dentro.js></script>\
          <body onload=\"ran.push('onload')\"><p id=p onclick=\"ran.push('clique')\">"
     );
     let mut t = Tab::open(&[(false, "script-src 'nonce-n'")], &html);
@@ -123,6 +127,26 @@ fn only_scripts_with_the_nonce_run() {
     ] {
         assert!(seen.contains(want), "{want}: {seen}");
     }
+}
+
+/// `data:` se responde sem rede, mas conta como o que o pediu: script é
+/// script, e só `fetch` é conexão.
+#[test]
+fn data_urls_count_as_what_asks_for_them() {
+    let html = "<base href=https://b.test/x/><script nonce=n>window.ran = []</script>\
+         <script nonce=n src=\"data:text/javascript,ran.push('sim')\"></script>\
+         <script src=\"data:text/javascript,ran.push('mau')\"></script>\
+         <link rel=stylesheet href='data:text/css,body{top:5px}'>";
+    let rules = "script-src 'nonce-n'; connect-src 'none'; style-src data:; base-uri 'self'";
+    let mut t = Tab::open(&[(false, rules)], html);
+    assert_eq!(t.eval("ran.join()"), "sim");
+    assert_eq!(t.eval("getComputedStyle(document.body).top"), "5px");
+    t.eval("fetch('data:,x').then(() => ran.push('mau'), () => ran.push('erro')); 0");
+    t.settle();
+    assert_eq!(t.eval("ran.join()"), "sim,erro");
+    assert_eq!(t.eval("document.baseURI"), "https://a.test/");
+    let mut free = Tab::open(&[], "<base href=/x/>");
+    assert_eq!(free.eval("document.baseURI"), "https://a.test/x/");
 }
 
 #[test]

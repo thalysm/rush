@@ -282,7 +282,8 @@ fn embedding_rules_are_enforced() {
     let pages: Vec<(&'static str, &'static str, &'static str)> = vec![
         (
             "/",
-            "Content-Security-Policy: frame-src http: data:\r\n",
+            // `file:`: a política deixa, quem recusa é o navegador.
+            "Content-Security-Policy: frame-src http: data: file:\r\n",
             concat!(
                 "<!doctype html><body>",
                 title_log!(),
