@@ -560,6 +560,8 @@ pub struct Transport {
     pub limiter: Limiter,
     pool: Arc<Pool>,
     pub proxy: ProxyConfig,
+    /// Login de cada proxy (`host:porta`), só na memória.
+    pub proxy_logins: Mutex<HashMap<String, String>>,
     /// Oferecer `h2` no ALPN.
     pub http2: bool,
     /// HTTP/2 sem TLS por conhecimento prévio (testes).
@@ -574,6 +576,7 @@ impl Transport {
             limiter: Limiter::default(),
             pool: Arc::new(Pool::default()),
             proxy,
+            proxy_logins: Mutex::new(HashMap::new()),
             http2: std::env::var_os("RUSH_HTTP2").map_or(true, |v| v != "0"),
             h2c: false,
             log,
@@ -650,8 +653,10 @@ impl Transport {
         self.pool.cv.notify_all();
     }
 
-    fn proxy_for(&self, url: &Url) -> Option<ProxyAddr> {
-        self.proxy.for_url(url)
+    pub fn proxy_for(&self, url: &Url) -> Option<ProxyAddr> {
+        let mut p = self.proxy.for_url(url)?;
+        p.auth = lock(&self.proxy_logins).get(&p.name()).cloned();
+        Some(p)
     }
 
     fn key_of(url: &Url, proxy: Option<&ProxyAddr>) -> String {
@@ -778,11 +783,19 @@ impl Transport {
             (Some(_), false) => url.as_str().split('#').next().unwrap_or("").to_string(),
             _ => path_of(url),
         };
+        // Sem TLS o proxy lê o pedido: o login dele vai junto. Num túnel, já
+        // foi no `CONNECT`.
+        let mut with_login = None;
+        if let (Some(a), false) = (proxy.as_ref().and_then(|p| p.auth.clone()), https) {
+            let mut h = hop.headers.to_vec();
+            h.push(("proxy-authorization".into(), a));
+            with_login = Some(h);
+        }
         if let Err(e) = conn.send_request(
             hop.method,
             &target,
             &authority(url),
-            hop.headers,
+            with_login.as_deref().unwrap_or(hop.headers),
             hop.body,
             &hop.clock,
         ) {
