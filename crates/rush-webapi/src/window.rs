@@ -9,12 +9,12 @@ use rush_dom::NodeId;
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
 
-use crate::dom::{arg, js_str, num_arg, rt_bool, str_arg, to_str, R};
-use crate::encoding::Encoding;
+use crate::dom::{arg, js_str, num_arg, opt_str, rt_bool, str_arg, to_str, R};
 use crate::motion::Behavior;
 use crate::state::{with, HistoryOp, NavRequest, Purpose, State, Timer, WindowOp};
 use crate::url::{self, Url};
 use crate::wrap::{node_of, wrap_opt};
+use rush_engine::encoding::{self, Encoding};
 
 // ------------------------------------------------------------------ timers
 
@@ -324,41 +324,44 @@ fn text_decode(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         Value::Undefined => None,
         v => Encoding::from_label(&to_str(rt, v)?),
     }
-    .unwrap_or(Encoding::Utf8);
+    .unwrap_or(&encoding::UTF_8);
     // A marca vale mais que o rótulo.
-    let enc = [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be]
-        .into_iter()
-        .find(|e| e.bom(&b) > 0)
-        .unwrap_or(enc);
-    let t = enc.decode(&b[enc.bom(&b)..], false).unwrap_or_default();
-    Ok(js_str(rt, &t))
+    let (enc, skip) = Encoding::bom(&b).unwrap_or((enc, 0));
+    Ok(js_str(rt, &enc.decode(&b[skip..])))
 }
 
 /// Nome da codificação de um rótulo, ou `null`.
 fn encoding_name(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let l = str_arg(rt, args, 0)?;
-    Ok(Encoding::from_label(&l).map_or(Value::Null, |e| js_str(rt, e.name())))
+    let known = Encoding::from_label(&l).filter(|e| **e != encoding::REPLACEMENT);
+    Ok(known.map_or(Value::Null, |e| js_str(rt, &e.name().to_ascii_lowercase())))
+}
+
+/// `docEncoding()`: a do documento da página.
+fn doc_encoding(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    let e = with(|s| s.net.encoding);
+    Ok(js_str(rt, e.name()))
 }
 
 /// `decodeStep(bytes, codificação, opções)`: um passo do `TextDecoder`.
 /// Opções: 1 = `fatal`, 2 = vem mais (`stream`), 4 = tira a marca de ordem.
-/// Devolve `[texto, bytes que sobraram]`, ou `null` se `fatal` achou erro.
+/// Devolve `[texto, começo de caractere que sobrou]` (nada: `null`), ou `null` se `fatal` achou erro.
 fn decode_step(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let b = bytes_of(rt, arg(args, 0))?;
     let l = str_arg(rt, args, 1)?;
     let flags = num_arg(rt, args, 2)? as u32;
-    let enc = Encoding::from_label(&l).unwrap_or(Encoding::Utf8);
-    let end = b.len() - if flags & 2 != 0 { enc.tail(&b) } else { 0 };
-    let start = if flags & 4 != 0 {
-        enc.bom(&b[..end])
-    } else {
-        0
-    };
-    let Some(t) = enc.decode(&b[start..end], flags & 1 != 0) else {
+    let enc = Encoding::from_label(&l).unwrap_or(&encoding::UTF_8);
+    let bom = Encoding::bom(&b).filter(|(e, _)| flags & 4 != 0 && *e == enc);
+    let d = enc.decode_part(&b[bom.map_or(0, |(_, n)| n)..], flags & 2 == 0);
+    if d.errors && flags & 1 != 0 {
         return Ok(Value::Null);
+    }
+    let t = js_str(rt, &d.text);
+    let rest = if d.rest.is_empty() {
+        Value::Null
+    } else {
+        bytes_value(rt, &d.rest)
     };
-    let t = js_str(rt, &t);
-    let rest = Value::Number((b.len() - end) as f64);
     Ok(rt.new_array(&[t, rest]))
 }
 
@@ -435,9 +438,32 @@ fn form_parse(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     Ok(rt.new_array(&vals))
 }
 
-/// `N.formSerialize([k1, v1, ...])` → `k1=v1&...`.
+/// A codificação pelo nome em `v`; sem nome, UTF-8.
+fn encoding_arg(rt: &mut Runtime, v: Value) -> Result<&'static Encoding, Value> {
+    let label = opt_str(rt, v)?;
+    Ok(label
+        .and_then(|l| Encoding::from_label(&l))
+        .unwrap_or(&encoding::UTF_8))
+}
+
+/// `N.formEncoding(form)` → em que codificação os campos vão.
+fn form_encoding(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let form = crate::wrap::this_node(rt, arg(args, 0))?;
+    let name = with(|s| crate::dom::form_encoding(s, form).name());
+    Ok(js_str(rt, name))
+}
+
+/// `N.encodeAs(texto, codificação)` → `Uint8Array`.
+fn encode_as(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let text = to_str(rt, arg(args, 0))?;
+    let enc = encoding_arg(rt, arg(args, 1))?;
+    Ok(bytes_value(rt, &enc.encode(&text)))
+}
+
+/// `N.formSerialize([k1, v1, ...], codificação?)` → `k1=v1&...`.
 fn form_serialize(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let items = E::array_values(rt, arg(args, 0));
+    let enc = encoding_arg(rt, arg(args, 1))?;
     let mut out = String::new();
     for pair in items.chunks(2) {
         let k = to_str(rt, pair[0])?;
@@ -448,9 +474,9 @@ fn form_serialize(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         if !out.is_empty() {
             out.push('&');
         }
-        out.push_str(&url::form_encode(&k));
+        out.push_str(&url::form_encode_bytes(&enc.encode(&k)));
         out.push('=');
-        out.push_str(&url::form_encode(&v));
+        out.push_str(&url::form_encode_bytes(&enc.encode(&v)));
     }
     Ok(js_str(rt, &out))
 }
@@ -805,6 +831,11 @@ fn fetch(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     let last = o.next();
     let sync = last == Some("sync");
     let stream = last == Some("stream");
+    req.initiator = match o.next() {
+        Some("xhr") => "xmlhttprequest",
+        Some("eventsource") => "other",
+        _ => "fetch",
+    };
     req.destination = Destination::Fetch;
     let doc_href = doc.href();
     req.origin = rush_engine::origin_of(&doc_href);
@@ -825,6 +856,44 @@ fn fetch(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
         fetch_wait(rt, id, r);
     }
     Ok(Value::Number(id as f64))
+}
+
+/// `takeTimings()`: pedidos terminados desde a última vez, cada um
+/// `[url, quem pediu, início, cabeçalho, fim, status, bytes na rede, bytes
+/// do corpo, veio do cache, detalhes liberados]` (tempos do `performance`).
+fn take_timings(rt: &mut Runtime, _: Value, _: &[Value]) -> R {
+    let list = with(|s| {
+        let mut l = std::mem::take(&mut s.timings);
+        l.extend(s.loader.take_timings());
+        let (now, clock) = (std::time::Instant::now(), s.now());
+        let at = move |t| {
+            let ago = now.saturating_duration_since(t).as_secs_f64() * 1000.0;
+            Value::Number((clock - ago).max(0.0))
+        };
+        l.into_iter()
+            .map(|t| {
+                let times = [t.start, t.head, t.end].map(at);
+                (t, times)
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut out = Vec::with_capacity(list.len());
+    for (t, [start, head, end]) in list {
+        let item = [
+            js_str(rt, &t.url),
+            js_str(rt, t.initiator),
+            start,
+            head,
+            end,
+            Value::Number(t.status as f64),
+            Value::Number(t.encoded as f64),
+            Value::Number(t.decoded as f64),
+            Value::Bool(t.from_cache),
+            Value::Bool(t.open),
+        ];
+        out.push(rt.new_array(&item));
+    }
+    Ok(rt.new_array(&out))
 }
 
 /// XHR síncrono: espera o pedido `id` (as outras respostas seguem o
@@ -1370,11 +1439,15 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("textEncode", text_encode, 1),
         ("textDecode", text_decode, 2),
         ("encodingName", encoding_name, 1),
+        ("docEncoding", doc_encoding, 0),
+        ("takeTimings", take_timings, 0),
         ("decodeStep", decode_step, 3),
         ("urlParse", url_parse, 2),
         ("urlSet", url_set, 3),
         ("formParse", form_parse, 1),
-        ("formSerialize", form_serialize, 1),
+        ("formSerialize", form_serialize, 2),
+        ("formEncoding", form_encoding, 1),
+        ("encodeAs", encode_as, 2),
         ("locHref", loc_href, 0),
         ("navigate", navigate, 2),
         ("openTab", open_tab, 3),
@@ -1476,6 +1549,8 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
     }
     crate::net::install(rt, n);
     crate::mse::install(rt, n);
+    crate::intersect::install(rt, n);
+    crate::fontset::install(rt, n);
     crate::eme::install(rt, n);
     crate::canvas::install(rt, n);
     crate::webgl::install(rt, n);

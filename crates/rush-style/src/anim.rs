@@ -240,6 +240,14 @@ struct HoverRule {
     /// Sujeito do seletor (o elemento que muda de estilo).
     subject: rush_css::Compound,
     reach: Reach,
+}
+
+/// Seletor com `:hover` de uma regra que o motor aplica sem layout.
+#[derive(Clone, Debug, PartialEq)]
+struct PaintRule {
+    /// Inteiro: em `.carta:hover *` só quem está numa carta conta, não a
+    /// página toda.
+    sel: Selector,
     /// A regra muda opacidade, transformação ou filtro (o motor prepara uma
     /// camada para o sujeito, e o hover vira só remendo).
     layer: bool,
@@ -257,6 +265,8 @@ pub struct HoverIndex {
     /// As regras pelo sujeito e pelo composto com `:hover`.
     by_subject: Near,
     by_hovered: Near,
+    paint: Vec<PaintRule>,
+    by_painted: Near,
     /// Os compostos com `:hover`, cada um com a `@media` em volta.
     compounds: Vec<(rush_css::Compound, Option<Arc<rush_css::Media>>)>,
     by_compound: Near,
@@ -370,30 +380,39 @@ impl HoverIndex {
                     }
                     sites.clear();
                     hover_sites(sel, &mut sites);
+                    if !sites.is_empty() && (layer || color) {
+                        let mut same = self.by_painted.like(sel.subject()).iter();
+                        match same.find(|&&i| self.paint[i as usize].sel == *sel) {
+                            Some(&i) => {
+                                let o = &mut self.paint[i as usize];
+                                o.layer |= layer;
+                                o.color |= color;
+                            }
+                            None => {
+                                self.by_painted.add(sel.subject(), self.paint.len() as u32);
+                                self.paint.push(PaintRule {
+                                    sel: sel.clone(),
+                                    layer,
+                                    color,
+                                });
+                            }
+                        }
+                    }
                     for &(c, reach) in &sites {
                         let r = HoverRule {
                             hovered: c.clone(),
                             subject: sel.subject().clone(),
                             reach,
-                            layer,
-                            color,
                         };
                         let same = self.by_subject.like(&r.subject).iter().find(|&&i| {
                             let o = &self.rules[i as usize];
                             o.reach == r.reach && o.hovered == r.hovered && o.subject == r.subject
                         });
-                        match same {
-                            Some(&i) => {
-                                let o = &mut self.rules[i as usize];
-                                o.layer |= r.layer;
-                                o.color |= r.color;
-                            }
-                            None => {
-                                let i = self.rules.len() as u32;
-                                self.by_subject.add(&r.subject, i);
-                                self.by_hovered.add(&r.hovered, i);
-                                self.rules.push(r);
-                            }
+                        if same.is_none() {
+                            let i = self.rules.len() as u32;
+                            self.by_subject.add(&r.subject, i);
+                            self.by_hovered.add(&r.hovered, i);
+                            self.rules.push(r);
                         }
                     }
                 }
@@ -419,14 +438,14 @@ impl HoverIndex {
         nodes: impl Iterator<Item = NodeId>,
     ) -> (Vec<NodeId>, Vec<NodeId>) {
         let (mut layer, mut color) = (Vec::new(), Vec::new());
-        if self.rules.is_empty() {
+        if self.paint.is_empty() {
             return (layer, color);
         }
         for n in nodes {
             let (mut l, mut c) = (false, false);
-            self.by_subject.any(doc, n, |i| {
-                let r = &self.rules[i as usize];
-                if (r.layer && !l || r.color && !c) && crate::static_match(doc, &r.subject, n) {
+            self.by_painted.any(doc, n, |i| {
+                let r = &self.paint[i as usize];
+                if (r.layer && !l || r.color && !c) && crate::static_selector(doc, &r.sel, n) {
                     l |= r.layer;
                     c |= r.color;
                 }
@@ -2816,16 +2835,20 @@ mod tests {
         assert_eq!(idx.sensitive_in(&doc, &c, all.iter().copied()), want);
         assert!(want.len() > 6, "{want:?}");
 
-        let subjects = |on: fn(&HoverRule) -> bool| -> Vec<NodeId> {
+        let subjects = |on: fn(&PaintRule) -> bool| -> Vec<NodeId> {
             let hit = |n: &NodeId| {
-                let mut rules = idx.rules.iter().filter(|r| on(r));
-                doc.element(*n).is_some()
-                    && rules.any(|r| crate::static_match(&doc, &r.subject, *n))
+                let mut rules = idx.paint.iter().filter(|r| on(r));
+                doc.element(*n).is_some() && rules.any(|r| crate::static_selector(&doc, &r.sel, *n))
             };
             all.iter().copied().filter(hit).collect()
         };
         let (layers, _) = idx.paint_subjects(&doc);
         assert_eq!(layers, subjects(|r| r.layer));
+        // `.group:hover .y`: o `.y` de dentro do grupo, não os outros.
+        let one = [parse_stylesheet(".big:hover > *{opacity:.5}")];
+        let (inside, _) = HoverIndex::new(&one).paint_subjects(&doc);
+        let names: Vec<_> = inside.iter().map(|n| doc.tag(*n).unwrap()).collect();
+        assert_eq!(names, ["a", "b"]);
         // Regras repetidas entre folhas viram uma só.
         let a = idx
             .rules

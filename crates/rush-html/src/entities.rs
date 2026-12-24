@@ -142,7 +142,7 @@ fn numeric(s: &str, out: &mut String) -> Option<usize> {
 }
 
 /// Mapeia um byte windows-1252 para caractere Unicode.
-pub fn cp1252(b: u8) -> char {
+fn cp1252(b: u8) -> char {
     const HIGH: [char; 32] = [
         '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
         '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',

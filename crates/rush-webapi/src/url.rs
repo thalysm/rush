@@ -118,8 +118,13 @@ pub fn percent_decode_bytes(b: &[u8]) -> Vec<u8> {
 
 /// Serializador `application/x-www-form-urlencoded` (URLSearchParams).
 pub fn form_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
+    form_encode_bytes(s.as_bytes())
+}
+
+/// [`form_encode`] de um texto já na codificação do formulário.
+pub fn form_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
         match b {
             b' ' => out.push('+'),
             b'*' | b'-' | b'.' | b'_' => out.push(b as char),

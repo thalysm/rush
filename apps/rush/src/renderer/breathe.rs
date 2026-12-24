@@ -126,6 +126,7 @@ impl Renderer {
                             | Event::Anim(_)
                             | Event::Images { .. }
                             | Event::Fonts { .. }
+                            | Event::Sprite { .. }
                             | Event::Msg(ToRenderer::Input {
                                 event: InputEvent::MouseMove { .. },
                                 ..
