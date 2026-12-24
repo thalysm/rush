@@ -519,6 +519,7 @@ mod history;
 mod inspect;
 mod pdf;
 mod reading;
+pub(crate) mod share;
 mod shot;
 
 struct PageState {
@@ -732,6 +733,8 @@ struct Renderer {
     last_breath: Instant,
     /// Quanto custou o último quadro no meio de um script.
     breath_cost: Duration,
+    /// Divisão do tempo entre tarefas e quadros (`renderer/share.rs`).
+    share: share::Share,
     /// Impressão em andamento: escolhas e páginas já paginadas.
     print: Option<PrintSession>,
 }
@@ -826,8 +829,10 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
     let (tx, rx) = mpsc::channel::<Event>();
     let loader = IpcLoader::new(out.clone());
     let platform = IpcPlatform::new(out.clone());
+    let share = share::Share::default();
     spawn_reader(
         input,
+        share.knock(),
         tx.clone(),
         loader.clone(),
         platform.clone(),
@@ -909,6 +914,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         breath_over: false,
         last_breath: Instant::now(),
         breath_cost: Duration::ZERO,
+        share,
     };
     let rx = std::rc::Rc::new(rx);
     r.debug.rx = Some(rx.clone());
@@ -977,6 +983,7 @@ fn run_service_worker(r: &Renderer, rx: &Receiver<Event>, url: String, script: V
 
 fn spawn_reader(
     mut input: Box<dyn Read + Send>,
+    knock: share::Knock,
     tx: Sender<Event>,
     loader: Arc<IpcLoader>,
     platform: Arc<IpcPlatform>,
@@ -1019,6 +1026,7 @@ fn spawn_reader(
                     Ok(ToRenderer::PlatformEvent { name, data }) => platform.event(name, data),
                     Ok(m) => {
                         let urgent = breathe::urgent(&m);
+                        knock.hear(&m);
                         if tx.send(Event::Msg(m)).is_err() {
                             break;
                         }
@@ -1181,6 +1189,7 @@ impl Renderer {
                 }
             }
             rush_webapi::breathe::clear();
+            self.share.heard();
             while let Ok(ev) = rx.try_recv() {
                 batch.push(ev);
             }
@@ -1212,6 +1221,7 @@ impl Renderer {
             }
             self.apply_dom_changes();
             self.maybe_frame();
+            self.share.frame(t1.elapsed() + (t_js - t0));
             self.fill_tick();
             self.queue_dynamic_images();
             if let Some(pr) = self.profile.as_mut() {
@@ -2418,7 +2428,9 @@ impl Renderer {
         }
         js.set_frame_interval(self.clock.interval);
         let (at, fonts) = (p.want_scroll.unwrap_or(p.scroll_y), self.fonts.clone());
-        let out = self.run_js(|js, page| js.pump(page, view, at, visible, live_boxes, &*fonts));
+        let share = self.share.slice(self.scrolling());
+        let out =
+            self.run_js(|js, page| js.pump(page, view, at, visible, live_boxes, &share, &*fonts));
         let (Some(out), Some(p)) = (out, self.page.as_mut()) else {
             return;
         };
@@ -5004,6 +5016,7 @@ mod tests {
             breath_over: false,
             last_breath: Instant::now(),
             breath_cost: Duration::ZERO,
+            share: Default::default(),
             print: None,
         };
         let mut page = Page::from_html("https://exemplo.test/", html, loader.as_ref());
@@ -5018,7 +5031,15 @@ mod tests {
                 r.fonts.clone(),
             );
             let mut pj = PageJs::attach(warm, &mut page);
-            let _ = pj.pump(&mut page, (800.0, 600.0), 0.0, false, false, &*r.fonts);
+            let _ = pj.pump(
+                &mut page,
+                (800.0, 600.0),
+                0.0,
+                false,
+                false,
+                &Default::default(),
+                &*r.fonts,
+            );
             Some(pj)
         } else {
             None

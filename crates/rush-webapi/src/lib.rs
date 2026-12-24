@@ -485,8 +485,14 @@ impl WebRuntime {
     /// Roda tarefas prontas (scripts, respostas, eventos) até esvaziar a
     /// fila ou passar `budget`. Devolve quantas rodaram.
     pub fn run_tasks(&mut self, page: &mut Page, budget: Duration) -> usize {
-        self.poll_network();
         let t0 = std::time::Instant::now();
+        self.run_tasks_while(page, || t0.elapsed() <= budget)
+    }
+
+    /// Como [`WebRuntime::run_tasks`], perguntando a `more` depois de cada
+    /// tarefa se dá para rodar outra.
+    pub fn run_tasks_while(&mut self, page: &mut Page, more: impl Fn() -> bool) -> usize {
+        self.poll_network();
         self.inside(page, |rt| {
             crate::worker::poll(rt);
             crate::platform::poll(rt);
@@ -501,7 +507,7 @@ impl WebRuntime {
                 checkpoint(rt);
                 scripts::pump(rt);
                 n += 1;
-                if t0.elapsed() > budget {
+                if !more() {
                     break;
                 }
             }

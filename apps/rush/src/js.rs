@@ -512,8 +512,8 @@ impl PageJs {
         self.web.dispatch_embedder_message(page, msg);
     }
 
-    /// Roda tarefas, timers e (se `frame`) o quadro de animação, até ~8 ms
-    /// de tarefas para a página seguir respondendo. Com `live_boxes`, o
+    /// Roda tarefas (enquanto `share` deixar), timers e (se `frame`) o quadro
+    /// de animação. Com `live_boxes`, o
     /// embutidor (`Live`) entrega as caixas depois de cada layout dele
     /// ([`PageJs::sync_boxes`]): o JS não refaz o layout do zero sozinho.
     pub fn pump(
@@ -523,6 +523,7 @@ impl PageJs {
         scroll_y: f32,
         frame: bool,
         live_boxes: bool,
+        share: &crate::renderer::share::Slice,
         m: &dyn TextMeasurer,
     ) -> Pumped {
         let mut out = Pumped::default();
@@ -535,7 +536,7 @@ impl PageJs {
         }
         web.fire_box_scrolls(page);
         let t1 = Instant::now();
-        web.run_tasks(page, Duration::from_millis(8));
+        web.run_tasks_while(page, || share.more(t1.elapsed()));
         let t2 = Instant::now();
         web.run_timers(page);
         let t3 = Instant::now();
