@@ -26,7 +26,7 @@ use std::sync::Arc;
 use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, DisplayItem, Rect, TextMeasurer};
 use rush_layout::{snap, TagProp};
-use rush_style::anim::{self, AnimValue, KeyframeSet, Prop, Transition};
+use rush_style::anim::{self, AnimValue, FillMode, KeyframeSet, Prop, Transition};
 use rush_style::registered::{changed, with_animated, Animated};
 use rush_style::{ComputedStyle, Position, Snap, StyleContext, StyleMemo, Styles, Touch};
 
@@ -1361,12 +1361,35 @@ impl Live {
         false
     }
 
+    /// Alguém dentro de `n` tem `z-index` que valeria fora dele, se `n` não
+    /// fosse contexto de empilhamento?
+    fn has_ranked(&self, page: &Page, n: NodeId) -> bool {
+        let mut todo = vec![n];
+        while let Some(p) = todo.pop() {
+            let shadow = page.doc.shadow_root(p);
+            let kids = shadow.into_iter().flat_map(|r| page.doc.children(r));
+            for c in kids.chain(page.doc.children(p)) {
+                let Some(cs) = self.base.get(c) else { continue };
+                match cs.z_index {
+                    Some(0) => {}
+                    Some(_) => return true,
+                    None if faded_or_moved(cs) || cs.stacks() => {}
+                    None => todo.push(c),
+                }
+            }
+        }
+        false
+    }
+
     /// A mudança de estilo de `n` cabe num remendo da display list?
     fn can_patch(&self, page: &Page, n: NodeId, old: &ComputedStyle, cur: &ComputedStyle) -> bool {
         let (mut a, mut b) = (old.clone(), cur.clone());
         for s in [&mut a, &mut b] {
+            let color = s.color;
             normalize_patchable(s);
-            // Pseudo-elementos herdam a cor do dono: compara sem as cores.
+            // A cor que um pseudo-elemento herda do dono é remendada com a
+            // dele. O resto não tem marca nem camada: `a:hover::after` com
+            // outra opacidade, transformação ou fundo pede layout.
             if let Some(p) = s.pseudo.as_mut() {
                 let p = Arc::make_mut(p);
                 for ps in [
@@ -1379,7 +1402,9 @@ impl Live {
                 .into_iter()
                 .flatten()
                 {
-                    normalize_patchable(ps);
+                    if ps.color == color {
+                        ps.color = Color::TRANSPARENT;
+                    }
                 }
             }
         }
@@ -1392,6 +1417,12 @@ impl Live {
         // Ganhou ou perdeu transformação ou filtro: os absolutos de dentro
         // mudam de bloco de contenção.
         if old.contains_fixed() != cur.contains_fixed() && self.has_escaping(page, n, cur) {
+            return false;
+        }
+        // Virou (ou deixou de ser) contexto de empilhamento com `z-index`
+        // dentro: muda a ordem, não só a camada.
+        let own = cur.stacks() || (cur.is_positioned() && cur.z_index.is_some());
+        if !own && faded_or_moved(old) != faded_or_moved(cur) && self.has_ranked(page, n) {
             return false;
         }
         for p in Prop::ALL {
@@ -2289,6 +2320,7 @@ impl Live {
                 s.will_animate = true;
                 s.anim_contains = s.contains_fixed()
                     || (live && props.iter().any(|p| p.is_layer() && *p != Prop::Opacity));
+                s.anim_stacks = faded_or_moved(s) || base.animation.as_ref().is_some_and(stays);
                 s.opacity = 1.0;
                 s.transform = None;
                 s.translate = [rush_style::Len::Px(0.0); 2];
@@ -2341,7 +2373,10 @@ impl Live {
             rush_dom::NodeMap::with_capacity_and_hasher(self.asks.len(), Default::default());
         for &n in &nodes {
             let Some(s) = ls.get(n) else { continue };
-            let flags = s.will_animate as u8 | (s.anim_contains as u8) << 1 | (s.anchor as u8) << 2;
+            let flags = s.will_animate as u8
+                | (s.anim_contains as u8) << 1
+                | (s.anchor as u8) << 2
+                | (s.anim_stacks as u8) << 3;
             if s.paint_tag != 0 || flags != 0 {
                 asks.insert(n, (s.paint_tag, s.tag_node, flags));
             }
@@ -2713,16 +2748,20 @@ impl Live {
                 }
                 continue;
             }
-            if let (Some((svg, drawn)), DisplayItem::Image { image, .. }) = (slot.svg, &mut *it) {
+            if let (Some((svg, drawn)), DisplayItem::Image { image, rect, .. }) =
+                (slot.svg, &mut *it)
+            {
                 // Ícone: rasteriza de novo no mesmo tamanho com a cor nova.
                 let c = shown.color;
                 if c != drawn {
+                    let zoom = self.base.get(svg).map_or(1.0, |s| s.zoom());
                     *image = Arc::new(rush_layout::raster_svg(
                         doc,
                         &self.base,
                         svg,
                         image.width,
                         image.height,
+                        Some((rect.w / zoom, rect.h / zoom)),
                         c,
                         Some(m),
                     ));
@@ -2978,6 +3017,20 @@ fn moved(a: &Option<Affine>, b: &Option<Affine>, r: &Rect) -> f32 {
         (ax - bx).abs().max((ay - by).abs())
     })
     .fold(0.0, f32::max)
+}
+
+/// A animação tem opacidade, transformação ou filtro em vigor sem hora para
+/// acabar (as passageiras não valem outro layout só para a volta)?
+fn stays(a: &Arc<anim::Animations>) -> bool {
+    a.specs().iter().any(|(_, spec, set)| {
+        (spec.end_time().is_none() || matches!(spec.fill, FillMode::Forwards | FillMode::Both))
+            && set.props.iter().any(|p| p.prop.is_layer())
+    })
+}
+
+/// Opacidade, transformação ou filtro em vigor: contexto de empilhamento.
+fn faded_or_moved(s: &ComputedStyle) -> bool {
+    s.opacity < 1.0 || s.has_transform() || s.has_filter()
 }
 
 /// O elemento está dentro de um `<svg>` (pintado como imagem)?
@@ -3437,6 +3490,37 @@ mod tests {
         );
     }
 
+    /// Cores dos retângulos pintados, em ordem.
+    fn painted(l: &Live) -> Vec<u8> {
+        let red = |it: &DisplayItem| match it {
+            DisplayItem::Rect { color, .. } if color.a > 0 => Some(color.r),
+            _ => None,
+        };
+        l.tree.items.iter().filter_map(red).collect()
+    }
+
+    /// A camada pronta para um `:hover` não vira contexto de empilhamento: o
+    /// `z-index: 2` de dentro dela passa por cima do `z-index: 1` de fora
+    /// (o título da stripe.com sumia sob a arte). No hover ela vira.
+    #[test]
+    fn a_layer_waiting_for_hover_does_not_stack() {
+        let p = page(
+            "<style>body{margin:0} #w{position:relative;height:100px}
+             #g{height:50px;background:rgb(1,0,0)} #g:hover{transform:scale(1.1)}
+             #t{position:relative;z-index:2;height:20px;background:rgb(3,0,0)}
+             #v{position:absolute;inset:0;z-index:1;background:rgb(2,0,0)}</style>
+             <div id=w><div id=g><div id=t></div></div><div id=v></div></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        assert!(find_layer(&l, el(&p, "g")).is_some(), "camada pronta");
+        assert_eq!(painted(&l), [1, 2, 3]);
+        let inside = Some(((10.0, 10.0), (10.0, 10.0)));
+        l.hover_at(&p, inside, &Mono, 10.0).expect("hover mudou");
+        assert_eq!(painted(&l), [1, 3, 2]);
+        l.hover_at(&p, None, &Mono, 20.0).expect("saiu");
+        assert_eq!(painted(&l), [1, 2, 3]);
+    }
+
     #[test]
     fn hover_transition_starts_and_reverses() {
         let p = page(
@@ -3474,6 +3558,19 @@ mod tests {
         assert_eq!(bg(&l).r, 0);
         assert_eq!(l.next_frame(1200.0, view), None, "ocioso");
         assert_eq!(l.stats.layouts, 1);
+    }
+
+    #[test]
+    fn hover_shows_a_faded_pseudo_element() {
+        let p = page(
+            "<style>#a{height:50px} #a::after{content:'';display:block;height:9px;
+             background:rgb(7,0,0);opacity:0} #a:hover::after{opacity:1}</style><div id=a></div>",
+        );
+        let mut l = Live::new(&p, 400.0, 300.0, &Mono, 0.0);
+        assert!(painted(&l).is_empty());
+        let inside = Some(((20.0, 20.0), (20.0, 20.0)));
+        l.hover_at(&p, inside, &Mono, 10.0).expect("hover mudou");
+        assert_eq!(painted(&l), [7]);
     }
 
     #[test]

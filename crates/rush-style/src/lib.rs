@@ -1243,6 +1243,32 @@ pub(crate) fn static_match(doc: &Document, c: &Compound, id: NodeId) -> bool {
     })
 }
 
+/// O seletor inteiro casa com `el`, com cada composto pela parte fixa dele
+/// ([`static_match`])? É quem a regra pode alcançar em algum estado.
+pub(crate) fn static_selector(doc: &Document, sel: &Selector, el: NodeId) -> bool {
+    fn from(doc: &Document, sel: &Selector, idx: usize, el: NodeId) -> bool {
+        if !static_match(doc, &sel.compounds[idx], el) {
+            return false;
+        }
+        let Some(k) = idx.checked_sub(1) else {
+            return true;
+        };
+        let up = |n| climb(doc, n, &sel.compounds[k]);
+        let prev = |n| doc.prev_element_sibling(n);
+        match sel.combinators[k] {
+            Combinator::Child => up(el).is_some_and(|p| from(doc, sel, k, p)),
+            Combinator::NextSibling => prev(el).is_some_and(|p| from(doc, sel, k, p)),
+            Combinator::Descendant => {
+                std::iter::successors(up(el), |&n| up(n)).any(|p| from(doc, sel, k, p))
+            }
+            Combinator::SubsequentSibling => {
+                std::iter::successors(prev(el), |&n| prev(n)).any(|p| from(doc, sel, k, p))
+            }
+        }
+    }
+    from(doc, sel, sel.compounds.len() - 1, el)
+}
+
 // ----------------------------------------------------------------- cascade
 
 /// Propriedades personalizadas em vigor num elemento: as que ele declara
@@ -3475,6 +3501,7 @@ fn copy_all(s: &mut ComputedStyle, k: &str, parent: Option<&ComputedStyle>) {
             anchor: false,
             will_animate: false,
             anim_contains: false,
+            anim_stacks: false,
             paint_tag: 0,
             tag_node: 0,
             pseudo: None,

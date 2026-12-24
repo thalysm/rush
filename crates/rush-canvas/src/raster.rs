@@ -43,15 +43,6 @@ impl IRect {
         )
     }
 
-    pub fn union(&self, o: &IRect) -> IRect {
-        IRect::new(
-            self.x0.min(o.x0),
-            self.y0.min(o.y0),
-            self.x1.max(o.x1),
-            self.y1.max(o.y1),
-        )
-    }
-
     pub fn outset(&self, d: i32) -> IRect {
         IRect::new(self.x0 - d, self.y0 - d, self.x1 + d, self.y1 + d)
     }
@@ -93,6 +84,7 @@ impl Mask {
     }
 
     /// Cobertura em (x, y) do dispositivo; 0 fora.
+    #[cfg(test)]
     pub fn at(&self, x: i32, y: i32) -> f32 {
         let (u, v) = (x - self.x0, y - self.y0);
         if u < 0 || v < 0 || u as usize >= self.w || v as usize >= self.h {

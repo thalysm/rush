@@ -201,9 +201,10 @@
   function perfAdd(e) {
     perfEntries.push(e);
     if (perfEntries.length > 1000) perfEntries.shift();
-    perfObservers.forEach(function (o) { if (o._types.indexOf(e.entryType) >= 0) perfQueue(o, e); });
+    perfTell(e);
     return e;
   }
+  function perfTell(e) { perfObservers.forEach(function (o) { if (o._types.indexOf(e.entryType) >= 0) perfQueue(o, e); }); }
   function perfQueue(o, e) {
     o._q.push(e);
     if (o._task) return;
@@ -233,7 +234,49 @@
   slots(G.PerformanceMark.prototype, 'detail');
   slots(G.PerformanceMeasure.prototype, 'detail');
   domIface('PerformancePaintTiming', PerformanceEntry);
-  function perfAll() { return [navEntry].concat(perfEntries).sort(function (a, b) { return a.startTime - b.startTime; }); }
+  // Pedidos de rede da página. Sem a permissão do servidor
+  // (`Timing-Allow-Origin`), os detalhes ficam em zero; os tempos de DNS e de
+  // conexão não chegam aqui e valem `fetchStart`, como numa conexão já aberta.
+  var RES_FIELDS = 'initiatorType nextHopProtocol renderBlockingStatus deliveryType workerStart redirectStart redirectEnd fetchStart domainLookupStart domainLookupEnd connectStart connectEnd secureConnectionStart requestStart responseStart responseEnd transferSize encodedBodySize decodedBodySize responseStatus serverTiming';
+  slots(PerformanceResourceTiming.prototype, RES_FIELDS);
+  def(PerformanceResourceTiming.prototype, 'toJSON', function () {
+    var o = PerformanceEntry.prototype.toJSON.call(this), self = this;
+    RES_FIELDS.split(' ').forEach(function (k) { o[k] = self[k]; });
+    return o;
+  });
+  var resEntries = [], resWaiting = [], resLimit = 250;
+  function resourceEntry(t) {
+    var open = t[9], at = open ? t[2] : 0;
+    return perfEntry(PerformanceResourceTiming, {
+      name: t[0], entryType: 'resource', startTime: t[2], duration: t[4] - t[2],
+      initiatorType: t[1], nextHopProtocol: '', renderBlockingStatus: 'non-blocking', deliveryType: open && t[8] ? 'cache' : '',
+      workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: t[2],
+      domainLookupStart: at, domainLookupEnd: at, connectStart: at, connectEnd: at, secureConnectionStart: /^https:/.test(t[0]) ? at : 0,
+      requestStart: at, responseStart: open ? t[3] : 0, responseEnd: t[4],
+      transferSize: open && !t[8] ? t[6] + 300 : 0, encodedBodySize: open ? t[6] : 0, decodedBodySize: open ? t[7] : 0,
+      responseStatus: open ? t[5] : 0, serverTiming: []
+    });
+  }
+  // O que terminou desde a última vez. Lista cheia: os novos esperam o
+  // `resourcetimingbufferfull` dar a chance de a esvaziar.
+  function perfPull() {
+    N.takeTimings().forEach(function (t) {
+      var e = resourceEntry(t);
+      perfTell(e);
+      if (resEntries.length < resLimit) { resEntries.push(e); return; }
+      if (resWaiting.push(e) > 1) return;
+      N.postTask(function () {
+        while (resWaiting.length) {
+          if (resEntries.length >= resLimit) dispatch(G.performance, trusted(Event, 'resourcetimingbufferfull', {}));
+          var fit = resWaiting.splice(0, Math.max(0, resLimit - resEntries.length));
+          resEntries = resEntries.concat(fit);
+          if (!fit.length) resWaiting = [];
+        }
+      });
+    });
+  }
+  defineHandler(G.Performance.prototype, 'resourcetimingbufferfull');
+  function perfAll() { perfPull(); return [navEntry].concat(perfEntries, resEntries).sort(function (a, b) { return a.startTime - b.startTime; }); }
   function perfTime(m) {
     if (typeof m === 'number') return m;
     m = String(m);
@@ -271,7 +314,12 @@
     getEntriesByType: function (t) { t = String(t); return perfAll().filter(function (e) { return e.entryType === t; }); },
     getEntriesByName: function (n, t) { n = String(n); return perfAll().filter(function (e) { return e.name === n && (t === undefined || e.entryType === String(t)); }); },
     clearMarks: function (n) { perfDrop('mark', n); },
-    clearMeasures: function (n) { perfDrop('measure', n); }
+    clearMeasures: function (n) { perfDrop('measure', n); },
+    clearResourceTimings: function () { perfPull(); resEntries = []; },
+    setResourceTimingBufferSize: function (n) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'setResourceTimingBufferSize' on 'Performance': 1 argument required, but only 0 present.");
+      resLimit = n >>> 0;
+    }
   });
   var PerformanceObserverEntryList = domIface('PerformanceObserverEntryList');
   function perfList(l) { var o = Object.create(PerformanceObserverEntryList.prototype); def(o, '_l', l.sort(function (a, b) { return a.startTime - b.startTime; })); return o; }
@@ -280,7 +328,7 @@
     getEntriesByType: function (t) { return itemsOf(this).filter(function (e) { return e.entryType === String(t); }); },
     getEntriesByName: function (n, t) { return itemsOf(this).filter(function (e) { return e.name === String(n) && (t === undefined || e.entryType === String(t)); }); }
   });
-  var PERF_TYPES = Object.freeze(['mark', 'measure', 'navigation', 'paint']);
+  var PERF_TYPES = Object.freeze(['mark', 'measure', 'navigation', 'paint', 'resource']);
   var PerformanceObserver = domIface('PerformanceObserver', null, function PerformanceObserver(cb) {
     if (!new.target) throw new TypeError("Failed to construct 'PerformanceObserver': Please use the 'new' operator.");
     if (typeof cb !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'.");
@@ -316,6 +364,7 @@
       }
     }
     runGeo();
+    fontsLaidOut();
   }
 
   // --------------------------------------------------------- eventos

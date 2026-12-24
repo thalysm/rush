@@ -357,6 +357,8 @@ pub(crate) fn left(s: &mut State) {
 pub(crate) fn attr(s: &mut State, n: NodeId, name: &str) {
     match name {
         "src" | "srcdoc" => update(s, n, false),
+        // Deixou de ser `lazy` enquanto esperava: abre já.
+        "loading" if s.frames.live.get(&n).is_some_and(|l| l.waiting) => update(s, n, false),
         "name" if s.frames.holds(n) => {
             let name = s
                 .doc

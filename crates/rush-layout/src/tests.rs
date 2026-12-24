@@ -555,6 +555,73 @@ fn blend_mode_makes_a_layer_and_isolation_alone_does_not() {
     );
 }
 
+/// Sem `viewBox`, uma unidade do desenho é um px CSS, qualquer que seja o
+/// tamanho da caixa (o texto do botão da stripe.com saía pela metade).
+#[test]
+fn svg_without_a_viewbox_uses_css_pixels() {
+    for attrs in ["", "width=30 height=30"] {
+        let t = lay(
+            &format!("<svg {attrs}><rect width=50 height=10 fill=red></rect></svg>"),
+            "body{margin:0} svg{display:block;width:100px;height:20px}",
+            400.0,
+        );
+        let [DisplayItem::Image { image, .. }] = &t.items[..] else {
+            panic!("{:?}", t.items);
+        };
+        let row = |x: u32| image.px[(5 * image.width + x) as usize] >> 24;
+        let edge = image.width / 2;
+        assert_eq!((row(edge - 2), row(edge + 2)), (255, 0), "{attrs}");
+    }
+}
+
+#[test]
+fn svg_without_a_viewbox_follows_zoom() {
+    // As duas caixas têm 100px; a unidade da segunda vale o dobro.
+    let t = lay(
+        "<svg><rect width=25 height=10 fill=red></rect></svg>\
+         <svg id=z><rect width=25 height=10 fill=red></rect></svg>",
+        "body{margin:0} svg{display:block;width:100px;height:20px}\
+         #z{zoom:2;width:50px;height:10px}",
+        400.0,
+    );
+    let ends: Vec<_> = t
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Image { image, .. } => {
+                let row = image.px[..image.width as usize].iter();
+                Some(row.filter(|p| **p >> 24 == 255).count() as u32 * 100 / image.width)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [25, 50]);
+}
+
+/// SVGs grandes que passam do teto do cache, mas estão na página: o layout
+/// seguinte usa os mesmos pixels em vez de desenhar tudo de novo.
+#[test]
+fn shown_svgs_stay_in_the_cache() {
+    let svgs: String = (0..6)
+        .map(|i| {
+            format!(
+                "<svg width=900 height=700><rect x={i} width=90 height=50 fill=red></rect></svg>"
+            )
+        })
+        .collect();
+    let (first, second) = (lay(&svgs, "", 1000.0), lay(&svgs, "", 1000.0));
+    let pixels = |t: &LayoutTree| -> Vec<std::sync::Arc<rush_gfx::Image>> {
+        let img = |it: &DisplayItem| match it {
+            DisplayItem::Image { image, .. } => Some(image.clone()),
+            _ => None,
+        };
+        t.items.iter().filter_map(img).collect()
+    };
+    let (a, b) = (pixels(&first), pixels(&second));
+    assert_eq!(a.len(), 6);
+    assert!(a.iter().zip(&b).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)));
+}
+
 #[test]
 fn floats_shorten_lines_and_stack() {
     // Linhas de 16px; o flutuante de 40px encurta as três primeiras.

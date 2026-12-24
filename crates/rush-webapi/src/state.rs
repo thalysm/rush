@@ -345,6 +345,40 @@ pub(crate) enum Task {
     Frame(NodeId),
 }
 
+/// Marca na fila de tarefas: um timer só passa na frente do que chegou
+/// depois do prazo dele. Sem isso, numa página ocupada, o `setTimeout` que
+/// aborta um pedido demorado rodava com a resposta já na fila.
+#[derive(Default)]
+pub(crate) struct Served {
+    /// Tudo o que chegou antes disto já rodou.
+    pub until: f64,
+    /// Tarefas que faltam para a fila chegar a `next`.
+    left: usize,
+    next: f64,
+}
+
+impl Served {
+    /// As `len` tarefas da fila chegaram antes de `now`.
+    pub fn mark(&mut self, len: usize, now: f64) {
+        if self.left == 0 {
+            (self.left, self.next) = (len, now);
+            self.settle();
+        }
+    }
+
+    /// Uma tarefa saiu da fila e rodou.
+    pub fn ran(&mut self) {
+        self.left = self.left.saturating_sub(1);
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        if self.left == 0 {
+            self.until = self.next;
+        }
+    }
+}
+
 impl Task {
     /// `load` ou `error` de um elemento.
     pub fn is_load(&self) -> bool {
@@ -582,6 +616,9 @@ pub(crate) struct State {
     pub sheets: Vec<Stylesheet>,
     pub url: Url,
     pub loader: Arc<dyn ResourceLoader>,
+    pub(crate) fonts: crate::fontset::FontSet,
+    /// Pedidos terminados que o JS ainda não viu (`performance`).
+    pub(crate) timings: Vec<rush_engine::FetchTiming>,
     /// Objeto JS de cada nó (identidade: o mesmo objeto sempre).
     pub wrappers: Vec<Option<Root>>,
     /// Nós com objeto JS que estão destacados (candidatos a coleta).
@@ -611,6 +648,8 @@ pub(crate) struct State {
     /// página em uso): depois de uma, espera um múltiplo da pausa dela.
     pub(crate) next_detached_gc: Instant,
     pub tasks: VecDeque<Task>,
+    /// Até que hora (do `performance`) a fila já foi atendida.
+    pub(crate) served: Served,
     pub timers: Timers,
     pub raf: Vec<(u32, Root)>,
     pub raf_next: u32,
@@ -904,6 +943,8 @@ impl State {
             sheets: Vec::new(),
             url,
             loader,
+            timings: Vec::new(),
+            fonts: Default::default(),
             wrappers: Vec::new(),
             detached_wrapped: 0,
             protos: Vec::new(),
@@ -921,6 +962,7 @@ impl State {
             removed_since_gc: 0,
             next_detached_gc: Instant::now(),
             tasks: VecDeque::new(),
+            served: Served::default(),
             timers: Timers::default(),
             raf: Vec::new(),
             raf_next: 1,
@@ -1142,6 +1184,20 @@ impl State {
             .and_then(|e| e.attr("href"))
             .and_then(|h| crate::url::resolve(&href, h))
             .unwrap_or(href)
+    }
+
+    /// O endereço de um atributo da página, como a navegação o lê. Procura o
+    /// `<base>` só no `<head>`: roteadores leem `a.href` de cada link.
+    pub fn link(&self, href: &str) -> Option<Url> {
+        let head = self.doc.find_element("head");
+        let base = head
+            .into_iter()
+            .flat_map(|h| self.doc.children(h))
+            .filter(|&n| self.doc.is_tag(n, "base"))
+            .find_map(|n| self.doc.element(n)?.attr("href"))
+            .and_then(|h| self.url.join(h));
+        let href = self.net.encoding.encode_query(href);
+        base.as_ref().unwrap_or(&self.url).join(&href)
     }
 
     /// Pede um recurso do documento (script, folha) à rede; a resposta volta
