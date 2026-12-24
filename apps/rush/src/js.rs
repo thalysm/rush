@@ -544,6 +544,7 @@ impl PageJs {
         let t3 = Instant::now();
         if frame {
             web.run_animation_frame(page);
+            web.flush_autofocus(page);
         }
         let t4 = Instant::now();
         for n in web.take_nav_requests() {
@@ -714,6 +715,11 @@ impl PageJs {
     }
 
     /// Sem tarefas nem rede pendentes (para a captura sem janela).
+    /// Há texto digitado que se perderia com a página.
+    pub fn has_typed(&self) -> bool {
+        self.web.has_typed()
+    }
+
     pub fn quiet(&self) -> bool {
         self.web.is_quiet() && self.web.network_pending() == 0
     }

@@ -35,6 +35,10 @@ use crate::convert;
 use crate::internal::AppLoader;
 use crate::platform::{self, Route};
 
+mod page_fetch;
+pub use page_fetch::police;
+use page_fetch::{document_origin, same_document, token, MediaLoader};
+
 /// Como isolar as páginas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isolation {
@@ -77,6 +81,8 @@ pub enum HostEvent {
     /// Parou de responder (`true`), ou voltou. Só para quem pediu com
     /// [`Host::ask_when_hung`]; os outros são encerrados sozinhos.
     Hung(bool),
+    /// Um recurso da página pediu login HTTP.
+    Login(Box<crate::login::Wanted>),
     /// A página começou ou parou de tocar som (ícone na aba): ver
     /// [`Host::audio`].
     Audio,
@@ -149,6 +155,16 @@ struct Shared {
     nav_gen: AtomicU64,
     /// Navegação do documento da trava (muda junto com ela).
     nav: AtomicU64,
+    /// Diálogo da página à espera de resposta (o script dela está parado).
+    dialog: Mutex<Option<u32>>,
+    /// O diálogo está na tela: quem demora é a pessoa, não a página.
+    dialog_shown: AtomicBool,
+    /// Navegação cujo documento escuta `beforeunload` ([`NO_GUARD`]: nenhum).
+    guard: AtomicU64,
+    /// Documento (`nav_gen`) cujos recursos já pediram login: enquanto a
+    /// pessoa responde, e depois de recusar, os outros recebem o 401.
+    login: AtomicU64,
+    login_open: AtomicBool,
     in_flight: AtomicUsize,
     streams: Mutex<HashMap<u32, Arc<AtomicBool>>>,
     sockets: Mutex<HashMap<u32, Arc<dyn SocketHandle>>>,
@@ -156,6 +172,8 @@ struct Shared {
     gone_sent: AtomicBool,
     /// Som da aba (silenciar, quem toca, regra de reprodução automática).
     audio: Arc<crate::tab_audio::TabAudio>,
+    /// Motivos para a aba não dormir (texto digitado, envio, conversa).
+    busy: Arc<crate::sleep::Busy>,
     /// Pedidos de rede (aba "Rede" das ferramentas de desenvolvedor).
     netlog: Arc<crate::netlog::NetLog>,
 }
@@ -179,6 +197,12 @@ impl Shared {
             Some(f) => f.storage_key(),
             None => origin_of(url),
         }
+    }
+
+    /// `url` é um endereço do documento da trava?
+    fn at_home(&self, url: &str) -> bool {
+        let lock = self.lock.lock().ok().and_then(|l| l.clone());
+        lock.is_some_and(|l| same_document(&l, url))
     }
 
     fn send(&self, m: &ToRenderer) -> bool {
@@ -217,6 +241,103 @@ impl Shared {
         self.dead.store(true, Ordering::Relaxed);
         if !self.gone_sent.swap(true, Ordering::Relaxed) {
             (self.sink)(self.id, HostEvent::Gone(reason));
+        }
+    }
+
+    /// A página pediu um diálogo. `false`: já foi recusado, porque o
+    /// documento é outro ou porque há um aberto (o script de um documento
+    /// está parado enquanto espera; dois ao mesmo tempo não existem).
+    fn dialog_asked(&self, a: &rush_ipc::DialogAsk) -> bool {
+        let fresh = a.nav == self.nav.load(Ordering::SeqCst)
+            && self.dialog.lock().is_ok_and(|mut d| {
+                let free = d.is_none();
+                d.get_or_insert(a.id);
+                free
+            });
+        if !fresh {
+            self.send(&ToRenderer::DialogDone(rush_ipc::DialogAnswer {
+                id: a.id,
+                accept: false,
+                text: None,
+            }));
+        }
+        fresh
+    }
+
+    /// Responde o diálogo aberto, se ainda é o `id` (`None`: qualquer um).
+    fn dialog_done(&self, id: Option<u32>, answer: Option<String>) {
+        let Some(id) = self.dialog.lock().ok().and_then(|mut d| {
+            d.is_some_and(|open| id.map_or(true, |id| id == open))
+                .then(|| d.take())
+                .flatten()
+        }) else {
+            return;
+        };
+        // O tempo da pessoa não conta contra a página.
+        if self.dialog_shown.swap(false, Ordering::Relaxed) {
+            self.more_time();
+        }
+        self.send(&ToRenderer::DialogDone(rush_ipc::DialogAnswer {
+            id,
+            accept: answer.is_some(),
+            text: answer,
+        }));
+    }
+
+    /// Um recurso da página pediu login? Só vale o que é da origem dela
+    /// (outra não abre cartão, nem um quadro) e uma vez por documento.
+    /// Espera a pessoa. `Some(true)`: entrou; `Some(false)`: cancelou. Nos
+    /// dois casos peça de novo.
+    fn login(
+        &self,
+        loader: &AppLoader,
+        req: &Request,
+        res: &Response,
+        retry: bool,
+    ) -> Option<bool> {
+        /// Threads de rede paradas à espera de alguém, no navegador todo.
+        static WAITING: AtomicUsize = AtomicUsize::new(0);
+        const MAX_WAITING: usize = 4;
+        let own = |u: &str| req.origin.is_some() && origin_of(u) == req.origin;
+        if res.status != 401
+            || self.frame().is_some()
+            || req.credentials == rush_engine::Credentials::Omit
+            || req.header("authorization").is_some()
+            || !own(&req.url)
+            || !own(&res.url)
+        {
+            return None;
+        }
+        let ask = loader
+            .net
+            .login_wanted(&res.url, res.status, &res.headers)
+            .filter(|a| matches!(a.challenge, rush_net::Challenge::Basic(_)))?;
+        let doc = self.nav_gen.load(Ordering::SeqCst);
+        if self.login.swap(doc, Ordering::SeqCst) == doc && !retry {
+            return None;
+        }
+        let given = WAITING.fetch_add(1, Ordering::SeqCst) < MAX_WAITING && {
+            self.login_open.store(true, Ordering::Relaxed);
+            let given = crate::login::ask(loader, &res.url, ask, retry, |w| {
+                (self.sink)(self.id, HostEvent::Login(Box::new(w)))
+            });
+            self.login_open.store(false, Ordering::Relaxed);
+            self.more_time();
+            given
+        };
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        if given {
+            self.login.store(u64::MAX, Ordering::SeqCst);
+        }
+        Some(given)
+    }
+
+    /// O batimento pendente ganha um prazo inteiro.
+    fn more_time(&self) {
+        if let Ok(mut p) = self.ping.lock() {
+            if let Some((_, at)) = p.as_mut() {
+                *at = Instant::now();
+            }
         }
     }
 
@@ -268,6 +389,8 @@ pub struct Host {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+const NO_GUARD: u64 = u64::MAX;
 
 /// Teto de pedidos de rede em curso por renderer.
 const MAX_IN_FLIGHT: usize = 512;
@@ -334,12 +457,18 @@ impl Host {
             child,
             nav_gen: AtomicU64::new(0),
             nav: AtomicU64::new(0),
+            dialog: Mutex::new(None),
+            dialog_shown: AtomicBool::new(false),
+            guard: AtomicU64::new(NO_GUARD),
+            login: AtomicU64::new(u64::MAX),
+            login_open: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             streams: Mutex::new(HashMap::new()),
             sockets: Mutex::new(HashMap::new()),
             sink,
             gone_sent: AtomicBool::new(false),
             audio: Arc::default(),
+            busy: Arc::default(),
         });
         spawn_reader(shared.clone(), from_child, loader.clone())?;
         watchdog()
@@ -384,12 +513,44 @@ impl Host {
 
     /// "Esperar": mais um prazo inteiro antes de perguntar de novo.
     pub fn keep_waiting(&self) {
-        if let Ok(mut p) = self.shared.ping.lock() {
-            if let Some((_, at)) = p.as_mut() {
-                *at = Instant::now();
-            }
-        }
+        self.shared.more_time();
         self.shared.hung.store(false, Ordering::Relaxed);
+    }
+
+    /// O diálogo `id` está na tela, à espera da pessoa.
+    pub fn dialog_shown(&self) {
+        self.shared.dialog_shown.store(true, Ordering::Relaxed);
+    }
+
+    /// Resposta da pessoa a um diálogo da página (`None`: cancelou). O texto
+    /// só importa num `prompt()`.
+    pub fn answer_dialog(&self, id: u32, answer: Option<String>) {
+        self.shared.dialog_done(Some(id), answer);
+    }
+
+    /// Origem do documento da navegação `nav`, da página ou de um quadro.
+    /// `None`: outro documento, ou um sem origem.
+    pub fn dialog_origin(&self, nav: u64) -> Option<String> {
+        let lock = self.shared.lock.lock().ok()?;
+        if self.shared.nav.load(Ordering::SeqCst) != nav {
+            return None;
+        }
+        match self.shared.frame() {
+            Some(f) => f.origin,
+            None => origin_of(lock.as_deref()?),
+        }
+    }
+
+    /// O documento escuta `beforeunload`.
+    pub fn guarded(&self) -> bool {
+        self.alive()
+            && self.shared.guard.load(Ordering::SeqCst) == self.shared.nav.load(Ordering::SeqCst)
+    }
+
+    /// Vale perguntar à página antes de sair dela? Só se ela escuta
+    /// `beforeunload` e a pessoa mexeu nela.
+    pub fn guards_exit(&self) -> bool {
+        self.guarded() && crate::policy::activated(self.id, None)
     }
 
     /// "Encerrar": derruba o processo travado; o aviso de fim chega como em
@@ -410,6 +571,10 @@ impl Host {
     /// Som da aba (silenciar, tocando agora, reprodução automática).
     pub fn audio(&self) -> &crate::tab_audio::TabAudio {
         &self.shared.audio
+    }
+
+    pub fn busy(&self) -> &crate::sleep::Busy {
+        &self.shared.busy
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -461,6 +626,9 @@ impl Host {
                 flag.store(true, Ordering::Relaxed);
             }
         }
+        // Um diálogo da página anterior seguraria o script dela, e com ele o
+        // documento novo.
+        self.shared.dialog_done(None, None);
         if let Ok(mut ws) = self.shared.sockets.lock() {
             for (_, h) in ws.drain() {
                 h.close(1001, "nova navegação");
@@ -492,6 +660,7 @@ impl Host {
         if let Ok(mut l) = self.shared.lock.lock() {
             *l = Some(final_url);
             self.shared.nav.store(nav, Ordering::SeqCst);
+            self.shared.guard.store(NO_GUARD, Ordering::SeqCst);
         }
         // Documento novo: a ativação do usuário e a contagem do bloqueador
         // recomeçam.
@@ -802,6 +971,7 @@ fn spawn_reader(
                         open_ws(&shared, &loader, id, url, protocols);
                     }
                     ToBrowser::WsSend { id, binary, data } => {
+                        shared.busy.note_socket();
                         let handle = shared.sockets.lock().ok().and_then(|s| s.get(&id).cloned());
                         if let Some(h) = handle {
                             if binary {
@@ -850,10 +1020,22 @@ fn spawn_reader(
                             crate::storage::shared_storage().save_origin(&k, entries);
                         }
                     }
+                    ToBrowser::Dialog(a) => {
+                        if shared.dialog_asked(&a) {
+                            (shared.sink)(shared.id, HostEvent::Msg(ToBrowser::Dialog(a)));
+                        }
+                    }
+                    ToBrowser::UnloadGuard { nav, on } => {
+                        if nav == shared.nav.load(Ordering::SeqCst) {
+                            let g = if on { nav } else { NO_GUARD };
+                            shared.guard.store(g, Ordering::SeqCst);
+                        }
+                    }
                     ToBrowser::Committed { .. } => {
                         loader.net.flush();
                         (shared.sink)(shared.id, HostEvent::Msg(msg));
                     }
+                    ToBrowser::Typed(on) => shared.busy.set_typed(on),
                     ToBrowser::Pong(n) => {
                         if let Ok(mut p) = shared.ping.lock() {
                             if p.is_some_and(|(s, _)| s == n) {
@@ -909,8 +1091,10 @@ fn spawn_reader(
                             }
                         }
                         let sh = Arc::clone(&shared);
-                        let l: Arc<dyn rush_engine::ResourceLoader> =
-                            Arc::clone(&loader) as Arc<dyn rush_engine::ResourceLoader>;
+                        let l: Arc<dyn rush_engine::ResourceLoader> = Arc::new(MediaLoader {
+                            shared: Arc::downgrade(&shared),
+                            loader: Arc::clone(&loader),
+                        });
                         let fwd = Arc::new(Mutex::new(FrameForward::default()));
                         let dispose = matches!(cmd, rush_ipc::MediaCommandKind::Dispose);
                         // Reprodução automática bloqueada para o site: sem
@@ -997,6 +1181,29 @@ fn spawn_reader(
                                 }
                             });
                     }
+                    // O endereço que a página diz ter decide contexto, cookies
+                    // e o que os quadros dela alcançam: só dentro do
+                    // documento da trava.
+                    ToBrowser::Url(u) | ToBrowser::HistoryPush(u) if !shared.at_home(&u) => {}
+                    ToBrowser::PostMessage {
+                        target_origin,
+                        data,
+                        source_url,
+                        to_opener,
+                    } => {
+                        let at = shared.lock.lock().ok().and_then(|l| l.clone());
+                        let source_url = match at {
+                            Some(at) if !same_document(&at, &source_url) => at,
+                            _ => source_url,
+                        };
+                        let m = ToBrowser::PostMessage {
+                            target_origin,
+                            data,
+                            source_url,
+                            to_opener,
+                        };
+                        (shared.sink)(shared.id, HostEvent::Msg(m));
+                    }
                     m => (shared.sink)(shared.id, HostEvent::Msg(m)),
                 }
             }
@@ -1054,52 +1261,6 @@ fn fill_origin(shared: &Shared, nav: u64) -> Option<String> {
 }
 
 // --------------------------------------------------------- serviço de rede
-
-/// Ajusta um pedido do renderer às regras do processo, ou recusa.
-pub fn police(lock: Option<&str>, mut req: Request) -> Result<Request, String> {
-    let lock = lock.ok_or("nenhum documento neste processo")?;
-    if req.destination == Destination::Document || req.mode == RequestMode::Navigate {
-        return Err("navegações são feitas pelo navegador".into());
-    }
-    let scheme = req
-        .url
-        .split_once(':')
-        .map(|(s, _)| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    match scheme.as_str() {
-        "http" | "https" => {}
-        "file" if lock.starts_with("file:") => {}
-        _ => return Err(format!("esquema recusado para a página: {scheme}")),
-    }
-    // A origem e o referenciador são os do documento, não os que o
-    // renderer diz.
-    let origin = origin_of(lock);
-    let referrer_ok = req
-        .referrer
-        .as_deref()
-        .map_or(true, |r| origin_of(r) == origin);
-    if !referrer_ok {
-        req.referrer = Some(lock.to_string());
-    }
-    req.origin = origin;
-    Ok(req)
-}
-
-/// [`police`] num processo de `<iframe>`: a origem é a que o navegador deu
-/// (talvez opaca) e o pedido leva o contexto de fora.
-fn police_frame(lock: Option<&str>, frame: &FrameLock, req: Request) -> Result<Request, String> {
-    let lock = lock.ok_or("nenhum documento neste processo")?;
-    if !req.url.starts_with("http:") && !req.url.starts_with("https:") {
-        return Err("esquema recusado para um quadro".into());
-    }
-    let mut req = police(Some(lock), req)?;
-    req.origin = Some(frame.origin.clone().unwrap_or_else(|| "null".into()));
-    if !lock.starts_with("http") {
-        req.referrer = None;
-    }
-    req.top_site = Some(frame.context.clone());
-    Ok(req)
-}
 
 /// ORB pequeno: o que um documento de outra origem não pode ler em modo
 /// `no-cors` não chega ao processo da página.
@@ -1214,15 +1375,26 @@ struct IpcStreamSink<'a> {
     too_big: bool,
     /// Número do pedido no registro de rede.
     log: u64,
+    /// Para perguntar o login de um 401 (`None`: não pergunta).
+    loader: Option<&'a AppLoader>,
+    /// A pessoa respondeu (`true`: entrou): peça de novo.
+    login: Option<bool>,
 }
 
 impl BodySink for IpcStreamSink<'_> {
     fn head(&mut self, resp: &Response) -> bool {
+        let retry = self.login.take() == Some(true);
         if self.shared.dead.load(Ordering::Relaxed)
             || self.cancel.load(Ordering::Relaxed)
             || self.shared.nav_gen.load(Ordering::Relaxed) != self.nav_gen
         {
             return false;
+        }
+        if let Some(l) = self.loader {
+            self.login = self.shared.login(l, self.req, resp, retry);
+            if self.login.is_some() {
+                return false;
+            }
         }
         self.orb_blocked = orb_should_strip(self.req, resp);
         self.shared.netlog.head(self.log, resp, false);
@@ -1286,6 +1458,13 @@ fn open_ws(
         });
         return;
     }
+    if !protocols.iter().all(|p| token(p)) {
+        shared.send(&ToRenderer::WsEvent {
+            id,
+            event: WsEventMsg::Error("subprotocolo inválido".into()),
+        });
+        return;
+    }
     let frame = shared.frame();
     if let Err(e) =
         crate::adblock::check(shared.id, Some(&lock), &url, rush_filter::Kind::Websocket)
@@ -1301,12 +1480,13 @@ fn open_ws(
         protocols,
         origin: match &frame {
             Some(f) => Some(f.origin.clone().unwrap_or_else(|| "null".into())),
-            None => origin_of(&lock),
+            None => Some(document_origin(&lock)),
         },
         top_site: frame.map(|f| f.context),
     };
     let s = shared.clone();
     let cb = Box::new(move |ev: SocketEvent| {
+        s.busy.note_socket();
         let closed = matches!(ev, SocketEvent::Closed { .. });
         let msg = match ev {
             SocketEvent::Open {
@@ -1399,30 +1579,33 @@ fn net_worker() {
         }
         let lock = shared.lock.lock().ok().and_then(|l| l.clone());
         let req = convert::request_from_ipc(job.req);
-        let req = match shared.frame() {
-            Some(f) => police_frame(lock.as_deref(), &f, req),
-            None => police(lock.as_deref(), req),
-        }
-        .and_then(crate::policy::content_filter)
-        .and_then(|r| {
-            crate::adblock::check_request(shared.id, lock.as_deref(), r).map_err(|(r, e)| {
-                // Aparece na aba Rede das ferramentas, como bloqueado.
-                let id = shared.netlog.begin(&r, lock.as_deref());
-                shared.netlog.finish(id, Some(&e));
-                e
+        let req = shared
+            .police(req)
+            .and_then(|r| {
+                crate::adblock::check_request(shared.id, lock.as_deref(), r).map_err(|(r, e)| {
+                    // Aparece na aba Rede das ferramentas, como bloqueado.
+                    let id = shared.netlog.begin(&r, lock.as_deref());
+                    shared.netlog.finish(id, Some(&e));
+                    e
+                })
             })
-        })
-        .map(|mut r| {
-            // "Desativar cache" das ferramentas de desenvolvedor.
-            if shared.netlog.no_cache.load(Ordering::Relaxed) {
-                r.cache = rush_engine::CacheMode::NoStore;
-            }
-            r
-        });
+            .map(|mut r| {
+                // "Desativar cache" das ferramentas de desenvolvedor.
+                if shared.netlog.no_cache.load(Ordering::Relaxed) {
+                    r.cache = rush_engine::CacheMode::NoStore;
+                }
+                r
+            });
         let log = match &req {
             Ok(r) => shared.netlog.begin(r, lock.as_deref()),
             Err(_) => 0,
         };
+        // Dormir no meio cortaria o envio.
+        let _upload = req
+            .as_ref()
+            .ok()
+            .filter(|r| !matches!(r.method.as_str(), "GET" | "HEAD"))
+            .map(|_| shared.busy.upload());
         // Documento controlado por Service Worker: o worker responde primeiro.
         if let Ok(r) = &req {
             let controller = platform::client(shared.id).and_then(|c| c.controller);
@@ -1464,11 +1647,18 @@ fn net_worker() {
                         sent_bytes: 0,
                         too_big: false,
                         log,
+                        loader: Some(&job.loader),
+                        login: None,
                     };
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        job.loader.request_streaming(&req, &mut sink)
-                    }))
-                    .unwrap_or_else(|_| Err("falha interna da rede".into()));
+                    let res = loop {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            job.loader.request_streaming(&req, &mut sink)
+                        }))
+                        .unwrap_or_else(|_| Err("falha interna da rede".into()));
+                        if res.is_err() || sink.login.is_none() {
+                            break res;
+                        }
+                    };
                     if let Err(e) = &res {
                         count_redirect(&shared, &req.url, e);
                     }
@@ -1488,10 +1678,18 @@ fn net_worker() {
             continue;
         }
         let result = req.and_then(|req| {
-            let res =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.loader.request(&req)))
-                    .unwrap_or_else(|_| Err("falha interna da rede".into()))
-                    .inspect_err(|e| count_redirect(&shared, &req.url, e))?;
+            let mut login = None;
+            let res = loop {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job.loader.request(&req)
+                }))
+                .unwrap_or_else(|_| Err("falha interna da rede".into()))
+                .inspect_err(|e| count_redirect(&shared, &req.url, e))?;
+                login = shared.login(&job.loader, &req, &res, login == Some(true));
+                if login.is_none() {
+                    break res;
+                }
+            };
             let mut res = orb_filter(&req, res);
             if res.body.len() > rush_ipc::MAX_BODY {
                 res.body.truncate(rush_ipc::MAX_BODY);
@@ -1550,6 +1748,8 @@ fn deliver(
                 too_big: false,
                 // Já registrado pelo chamador.
                 log: 0,
+                loader: None,
+                login: None,
             };
             if sink.head(&res) && !res.body.is_empty() {
                 for chunk in res.body.chunks(256 << 10) {
@@ -1591,7 +1791,10 @@ fn watch() {
             Err(_) => return,
         };
         for s in list {
-            if !s.hello.load(Ordering::Relaxed) {
+            if !s.hello.load(Ordering::Relaxed)
+                || s.dialog_shown.load(Ordering::Relaxed)
+                || s.login_open.load(Ordering::Relaxed)
+            {
                 continue;
             }
             let pending = s.ping.lock().ok().and_then(|p| *p);
@@ -1632,9 +1835,9 @@ fn watch() {
 pub struct NavFetch {
     pub resource: Resource,
     /// A resposta virou download (`Content-Disposition: attachment` ou um
-    /// tipo que o navegador não mostra): `Some(nome sugerido)`. O download
-    /// já segue no gerenciador, pela mesma conexão.
-    pub attachment: Option<Option<String>>,
+    /// tipo que o navegador não mostra) e segue no gerenciador, pela mesma
+    /// conexão.
+    pub attachment: bool,
     /// Cabeçalhos da resposta (nomes em minúsculas).
     pub headers: Vec<(String, String)>,
 }
@@ -1668,11 +1871,17 @@ pub fn parse_content_disposition_attachment(value: &str) -> Option<Option<String
 
 /// Busca o documento de uma navegação (no navegador, nunca no renderer),
 /// detectando respostas `Content-Disposition: attachment` para download.
-pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFetch, String> {
+/// `on_download`: avisada assim que se sabe que é um arquivo, antes de ele
+/// chegar (ver [`fetch_navigation`]).
+pub fn fetch_document_or_download(
+    loader: &AppLoader,
+    url: &str,
+    on_download: &mut dyn FnMut(NavFetch),
+) -> Result<NavFetch, String> {
     if let Some(target) = crate::view_source::target(url) {
         return fetch_document(loader, target).map(|r| NavFetch {
             resource: crate::view_source::page(&r),
-            attachment: None,
+            attachment: false,
             headers: Vec::new(),
         });
     }
@@ -1681,11 +1890,11 @@ pub fn fetch_document_or_download(loader: &AppLoader, url: &str) -> Result<NavFe
             mode: RequestMode::Navigate,
             ..Request::get(url)
         };
-        return fetch_navigation(loader, &req, true, true);
+        return fetch_navigation(loader, &req, true, true, on_download);
     }
     fetch_document(loader, url).map(|resource| NavFetch {
         resource,
-        attachment: None,
+        attachment: false,
         headers: Vec::new(),
     })
 }
@@ -1697,6 +1906,7 @@ pub fn fetch_form(
     url: &str,
     post: rush_ipc::PostBody,
     from: (String, Option<String>),
+    on_download: &mut dyn FnMut(NavFetch),
 ) -> Result<NavFetch, String> {
     let mut req = Request::get(url);
     req.method = "POST".into();
@@ -1705,7 +1915,7 @@ pub fn fetch_form(
     req.body = Some(post.body);
     req.origin = Some(from.1.unwrap_or_else(|| "null".into()));
     req.referrer = from.0.starts_with("http").then_some(from.0);
-    fetch_navigation(loader, &req, false, true)
+    fetch_navigation(loader, &req, false, true, on_download)
 }
 
 /// Os tipos que um formulário manda. Outro qualquer (JSON, por exemplo)
@@ -1723,14 +1933,17 @@ fn form_type(t: &str) -> bool {
 /// Worker do site pode responder.
 ///
 /// `downloads`: um anexo pode virar download (`sandbox` sem
-/// `allow-downloads` não deixa).
+/// `allow-downloads` não deixa). Esta função só volta com o arquivo inteiro;
+/// quem espera por um documento é avisado antes, por `on_download`.
 pub fn fetch_navigation(
     loader: &AppLoader,
     req: &Request,
     workers: bool,
     downloads: bool,
+    on_download: &mut dyn FnMut(NavFetch),
 ) -> Result<NavFetch, String> {
     let mut sink = NavSink {
+        on_download: Some(on_download),
         no_downloads: !downloads,
         // Num quadro, a primeira parte dos pedidos é outra página.
         top: req.top_site.is_none(),
@@ -1756,32 +1969,12 @@ pub fn fetch_navigation(
     };
     if sink.canceled {
         // Como um download, mas sem arquivo: a aba fica onde estava.
-        let head = sink.head.unwrap_or_default();
-        return Ok(NavFetch {
-            resource: Resource {
-                url: head.url,
-                status: head.status,
-                content_type: String::new(),
-                body: Vec::new(),
-            },
-            attachment: Some(sink.name),
-            headers: Vec::new(),
-        });
+        return Ok(file(&sink.head.unwrap_or_default()));
     }
     if let Some(dl) = sink.download.take() {
         // O corpo foi para o arquivo; o fim (ou a falha) fecha o download.
         dl.complete(r);
-        let head = sink.head.unwrap_or_default();
-        return Ok(NavFetch {
-            resource: Resource {
-                url: head.url,
-                status: head.status,
-                content_type: String::new(),
-                body: Vec::new(),
-            },
-            attachment: Some(sink.name),
-            headers: Vec::new(),
-        });
+        return Ok(file(&sink.head.unwrap_or_default()));
     }
     r?;
     let head = sink.head.ok_or("resposta sem cabeçalho")?;
@@ -1793,20 +1986,34 @@ pub fn fetch_navigation(
             content_type,
             body: sink.body,
         },
-        attachment: None,
+        attachment: false,
         headers: head.headers,
     })
+}
+
+/// O que resta à aba de uma resposta que é um arquivo.
+fn file(head: &Response) -> NavFetch {
+    NavFetch {
+        resource: Resource {
+            url: head.url.clone(),
+            status: head.status,
+            content_type: String::new(),
+            body: Vec::new(),
+        },
+        attachment: true,
+        headers: Vec::new(),
+    }
 }
 
 /// Recebe a resposta de uma navegação: o documento vai para a memória
 /// (até `MAX_BODY`); um anexo, ou um tipo que o navegador não mostra, vira
 /// download no meio do caminho, sem pedir de novo.
 #[derive(Default)]
-struct NavSink {
+struct NavSink<'a> {
     head: Option<Response>,
     body: Vec<u8>,
     download: Option<crate::downloads::DownloadSink>,
-    name: Option<String>,
+    on_download: Option<&'a mut dyn FnMut(NavFetch)>,
     /// O usuário desistiu no "salvar como": nada a mostrar nem baixar.
     canceled: bool,
     no_downloads: bool,
@@ -1816,7 +2023,18 @@ struct NavSink {
     preload: Option<crate::preload::Scanner>,
 }
 
-impl BodySink for NavSink {
+impl NavSink<'_> {
+    fn begin(&mut self, resp: &Response, name: Option<&str>) {
+        // Antes do "salvar como", que pode ficar aberto à vontade.
+        if let Some(f) = self.on_download.take() {
+            f(file(resp));
+        }
+        self.download = crate::downloads::begin_from_response(resp, name, None);
+        self.canceled = self.download.is_none();
+    }
+}
+
+impl BodySink for NavSink<'_> {
     fn head(&mut self, resp: &Response) -> bool {
         let mut head = resp.clone();
         head.body = Vec::new();
@@ -1833,9 +2051,7 @@ impl BodySink for NavSink {
                 return false;
             }
             let name = attachment.flatten();
-            self.download = crate::downloads::begin_from_response(resp, name.as_deref(), None);
-            self.canceled = self.download.is_none();
-            self.name = name;
+            self.begin(resp, name.as_deref());
             if self.canceled {
                 self.head = Some(head);
                 return false;
@@ -1854,13 +2070,12 @@ impl BodySink for NavSink {
         }
         // PDF grande demais para o leitor: vira download, com o que já veio.
         if self.body.len() + chunk.len() > rush_ipc::MAX_BODY {
-            let pdf = self.head.as_ref().filter(|h| {
+            let pdf = self.head.clone().filter(|h| {
                 h.header("content-type")
                     .is_some_and(|t| t.trim().to_ascii_lowercase().starts_with("application/pdf"))
             });
             if let Some(h) = pdf {
-                self.download = crate::downloads::begin_from_response(h, None, None);
-                self.canceled = self.download.is_none();
+                self.begin(&h, None);
                 let Some(d) = self.download.as_mut() else {
                     return false;
                 };
@@ -1938,6 +2153,10 @@ mod tests {
 
     impl Hostile {
         fn at(lock: &str, nav: u64) -> Hostile {
+            Hostile::with(lock, nav, AppLoader::shared())
+        }
+
+        fn with(lock: &str, nav: u64, loader: AppLoader) -> Hostile {
             let (r_in, w_in) = rush_ipc::mem_pipe();
             let (r_out, w_out) = rush_ipc::mem_pipe();
             let (tx, got) = std::sync::mpsc::channel();
@@ -1959,6 +2178,11 @@ mod tests {
                 nav_gen: AtomicU64::new(0),
                 nav: AtomicU64::new(nav),
                 frame: Mutex::new(None),
+                dialog: Mutex::new(None),
+                dialog_shown: AtomicBool::new(false),
+                guard: AtomicU64::new(NO_GUARD),
+                login: AtomicU64::new(u64::MAX),
+                login_open: AtomicBool::new(false),
                 in_flight: AtomicUsize::new(0),
                 streams: Mutex::new(HashMap::new()),
                 sockets: Mutex::new(HashMap::new()),
@@ -1967,9 +2191,9 @@ mod tests {
                 }),
                 gone_sent: AtomicBool::new(false),
                 audio: Arc::default(),
+                busy: Arc::default(),
             });
-            let loader = Arc::new(AppLoader::shared());
-            spawn_reader(shared.clone(), Box::new(r_out), loader).unwrap();
+            spawn_reader(shared.clone(), Box::new(r_out), Arc::new(loader)).unwrap();
             Hostile {
                 shared,
                 to_host: w_out,
@@ -2087,6 +2311,37 @@ mod tests {
     }
 
     #[test]
+    fn one_dialog_at_a_time_and_only_from_the_document_on_screen() {
+        let ask = |id, nav| {
+            ToBrowser::Dialog(rush_ipc::DialogAsk {
+                id,
+                nav,
+                kind: rush_ipc::DialogKind::Confirm,
+                text: "?".into(),
+                default: String::new(),
+            })
+        };
+        let mut r = Hostile::at("https://site.test/", 3);
+        r.say(&ask(1, 2));
+        r.say(&ask(2, 3));
+        r.say(&ask(3, 3));
+        assert!(matches!(r.next(), HostEvent::Msg(ToBrowser::Dialog(a)) if a.id == 2));
+        let refused = |r: &mut Hostile| {
+            let b = read_message(&mut r.from_host).unwrap().unwrap();
+            match ToRenderer::decode(&b).unwrap() {
+                ToRenderer::DialogDone(a) => (a.id, a.accept),
+                _ => panic!("esperava a recusa"),
+            }
+        };
+        assert_eq!(refused(&mut r), (1, false));
+        assert_eq!(refused(&mut r), (3, false));
+        // Só a resposta do que está aberto chega.
+        r.shared.dialog_done(Some(3), Some(String::new()));
+        r.shared.dialog_done(Some(2), Some(String::new()));
+        assert_eq!(refused(&mut r), (2, true));
+    }
+
+    #[test]
     fn a_form_says_where_it_came_from_by_the_lock() {
         let post = |t: &str| ToBrowser::NavigatePost {
             url: "https://banco.test/".into(),
@@ -2138,6 +2393,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// O arquivo de um `<audio>`/`<video>` é um pedido da página: não lê o
+    /// disco e leva só os cookies que outro site pode receber.
+    #[test]
+    fn media_follows_the_rules_of_the_page() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (tx, heads) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for c in server.incoming() {
+                let mut c = c.unwrap();
+                let mut head = Vec::new();
+                let mut b = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut b) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&b[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&head).to_lowercase());
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+                );
+            }
+        });
+        let song = format!("http://127.0.0.1:{port}/a.wav");
+        let net = AppLoader {
+            net: rush_net::NetLoader::new(),
+        };
+        net.set_document_cookie(&song, "sessao=1; SameSite=Strict");
+        let load = |lock: &str, url: &str| {
+            let mut h = Hostile::with(lock, 1, net.clone());
+            h.say(&ToBrowser::MediaCommand {
+                id: 1,
+                cmd: rush_ipc::MediaCommandKind::Load { url: url.into() },
+            });
+            loop {
+                let m = read_message(&mut h.from_host).unwrap().unwrap();
+                if let ToRenderer::MediaState(s) = ToRenderer::decode(&m).unwrap() {
+                    return s.error;
+                }
+            }
+        };
+        let page = format!("http://127.0.0.1:{port}/");
+        load(&page, &song);
+        let head = heads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(head.contains("cookie: sessao=1"), "{head}");
+        load("http://outro.test/", &song);
+        let head = heads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!head.contains("sessao"), "{head}");
+        assert!(head.contains("referer: http://outro.test/"), "{head}");
+
+        // Um arquivo que toca: da web é erro, de outra página local não.
+        let wav = std::env::temp_dir().join(format!("rush-midia-{}.wav", std::process::id()));
+        let mut b = b"RIFF\x34\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        b.extend_from_slice(&8000u32.to_le_bytes());
+        b.extend_from_slice(&16000u32.to_le_bytes());
+        b.extend_from_slice(b"\x02\0\x10\0data\x10\0\0\0");
+        b.extend_from_slice(&[0; 16]);
+        std::fs::write(&wav, b).unwrap();
+        let url = format!("file:///{}", wav.display().to_string().replace('\\', "/"));
+        assert!(load(&page, &url));
+        assert!(!load("file:///C:/pagina.html", &url));
+        assert!(load(&page, "about:settings"));
+        let _ = std::fs::remove_file(wav);
+    }
+
+    /// O renderer diz em que endereço está; só vale dentro do documento.
+    #[test]
+    fn a_page_cannot_claim_another_address() {
+        let mut h = Hostile::at("https://a.com/x", 1);
+        h.say(&ToBrowser::Url("file:///C:/x".into()));
+        h.say(&ToBrowser::HistoryPush("https://banco.test/".into()));
+        h.say(&ToBrowser::PostMessage {
+            target_origin: "*".into(),
+            data: String::new(),
+            source_url: "https://banco.test/".into(),
+            to_opener: true,
+        });
+        match h.next() {
+            HostEvent::Msg(ToBrowser::PostMessage { source_url, .. }) => {
+                assert_eq!(source_url, "https://a.com/x");
+            }
+            _ => panic!("o endereço de fora passou"),
+        }
+        h.say(&ToBrowser::Url("https://a.com/y".into()));
+        assert!(matches!(h.next(), HostEvent::Msg(ToBrowser::Url(u)) if u == "https://a.com/y"));
     }
 
     #[test]

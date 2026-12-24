@@ -267,6 +267,11 @@ impl Child {
     }
 }
 
+/// Memória física do computador, em bytes.
+pub fn total_memory() -> Option<u64> {
+    imp::total_memory()
+}
+
 /// Memória do próprio processo.
 pub fn self_memory() -> Option<Memory> {
     imp::self_memory()

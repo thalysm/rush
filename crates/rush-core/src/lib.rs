@@ -52,6 +52,10 @@ impl History {
             self.entries[self.index].scroll = 0.0;
             return;
         }
+        // A que estava a caminho nunca apareceu: "voltar" não passa por ela.
+        if self.leaving() {
+            self.cancel();
+        }
         if !self.urls.is_empty() {
             self.urls.truncate(self.index + 1);
             self.entries.truncate(self.index + 1);
@@ -192,6 +196,11 @@ impl History {
         self.entries.get(self.index).copied().unwrap_or_default()
     }
 
+    /// A entrada do documento na tela.
+    pub fn shown_entry(&self) -> Entry {
+        self.entries.get(self.shown).copied().unwrap_or_default()
+    }
+
     /// A entrada a `delta` passos daqui.
     pub fn peek(&self, delta: i32) -> Option<(&str, Entry)> {
         let i = self.index.checked_add_signed(delta as isize)?;
@@ -241,6 +250,24 @@ impl History {
     /// Endereços e posição atual (para gravar a sessão).
     pub fn entries(&self) -> (&[String], usize) {
         (&self.urls, self.index)
+    }
+
+    /// A rolagem de cada entrada. `shown`: a do documento na tela, se ele
+    /// está carregado.
+    pub fn scrolls(&self, shown: Option<f32>) -> Vec<f32> {
+        let mut out: Vec<f32> = self.entries.iter().map(|e| e.scroll).collect();
+        if let (Some(y), Some(e)) = (shown, out.get_mut(self.shown)) {
+            *e = y;
+        }
+        out
+    }
+
+    /// Com a rolagem que cada entrada tinha.
+    pub fn with_scrolls(mut self, scrolls: &[f32]) -> History {
+        for (e, y) in self.entries.iter_mut().zip(scrolls) {
+            e.scroll = *y;
+        }
+        self
     }
 
     /// Histórico restaurado (sessão anterior). Posição fora da lista vai
@@ -777,6 +804,41 @@ mod tests {
         assert!(a.is_empty() && a.take(a1).is_none());
         a.adopt(b.take(b2).unwrap(), None);
         assert_eq!(a.active().id, b2);
+    }
+
+    #[test]
+    fn an_address_that_never_opened_is_not_in_the_way_back() {
+        let mut h = History::default();
+        h.push("https://a.test/");
+        h.commit(1);
+        // Demorou, e a pessoa pediu outro endereço.
+        h.push("https://lento.test/");
+        h.push("https://b.test/");
+        h.commit(3);
+        assert_eq!(h.len(), 2);
+        assert_eq!(h.back(), Some("https://a.test/"));
+        h.commit(4);
+        // Avançando, mudou de ideia: o que havia à frente sai.
+        assert!(h.go(1));
+        h.push("https://c.test/");
+        h.commit(6);
+        assert_eq!(h.entries().0, ["https://a.test/", "https://c.test/"]);
+    }
+
+    #[test]
+    fn a_restored_history_keeps_the_scroll_of_each_entry() {
+        let mut h = History::default();
+        h.push("https://a.test/");
+        h.commit(1);
+        h.save_scroll(300.0);
+        h.push("https://b.test/");
+        h.commit(2);
+        assert_eq!(h.scrolls(Some(40.0)), [300.0, 40.0]);
+        let (urls, i) = h.entries();
+        let mut r = History::from_entries(urls.to_vec(), i).with_scrolls(&h.scrolls(Some(40.0)));
+        assert_eq!(r.entry().scroll, 40.0);
+        r.back();
+        assert_eq!(r.entry().scroll, 300.0);
     }
 
     #[test]

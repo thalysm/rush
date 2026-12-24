@@ -149,7 +149,8 @@ impl App {
             return;
         }
         let id = self.tabs.active().id;
-        let page = on_page && self.host_of_tab(id).is_some_and(Host::alive);
+        // Com um cartão pedindo resposta, a página não recebe o apertar.
+        let page = on_page && !self.sheet_shown() && self.host_of_tab(id).is_some_and(Host::alive);
         self.x.wheel.side = Some(Side {
             tab: id,
             button,

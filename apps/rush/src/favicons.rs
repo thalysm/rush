@@ -115,18 +115,45 @@ fn trim(dir: &std::path::Path) {
     }
 }
 
+impl Store {
+    /// O ícone de `host`, da memória ou da pasta do perfil.
+    fn entry(&mut self, host: &str) -> Option<&mut Entry> {
+        if !self.known.contains_key(host) {
+            let img = file(host)
+                .and_then(|f| std::fs::read(f).ok())
+                .and_then(|b| decode(&b));
+            let entry = img.map(|image| Entry { image, fit: None });
+            self.known.insert(host.to_string(), entry);
+        }
+        self.known.get_mut(host)?.as_mut()
+    }
+}
+
+/// O desenho é quase todo escuro?
+fn is_dark(rgba: &[u8]) -> bool {
+    let (mut sum, mut n) = (0u64, 0u64);
+    for p in rgba.chunks_exact(4).filter(|p| p[3] > 128) {
+        sum += (p[0] as u64 * 3 + p[1] as u64 * 6 + p[2] as u64) / 10;
+        n += 1;
+    }
+    n > 0 && sum / n < 70
+}
+
+/// O ícone guardado de `host` como `data:image/png` (nova aba), e se ele
+/// precisa de fundo claro.
+pub fn data_url(host: &str) -> Option<(String, bool)> {
+    let mut s = lock();
+    let img = &s.entry(host)?.image;
+    let rgba = img.to_rgba8();
+    let png = rush_canvas::encode_png(img.width, img.height, &rgba);
+    Some((rush_canvas::png_data_url(&png), is_dark(&rgba)))
+}
+
 /// Pinta o ícone guardado de `host` num quadrado de 16 px (lógicos) com o
 /// canto em `x` e o centro em `cy`. `false`: não há ícone.
 pub fn paint(p: &mut Painter, x: f32, cy: f32, host: &str, alpha: f32) -> bool {
     let mut s = lock();
-    if !s.known.contains_key(host) {
-        let img = file(host)
-            .and_then(|f| std::fs::read(f).ok())
-            .and_then(|b| decode(&b));
-        let entry = img.map(|image| Entry { image, fit: None });
-        s.known.insert(host.to_string(), entry);
-    }
-    let Some(Some(e)) = s.known.get_mut(host) else {
+    let Some(e) = s.entry(host) else {
         return false;
     };
     let side = (16.0 * p.s).round().max(1.0) as u32;
@@ -175,6 +202,13 @@ mod tests {
         assert_eq!(decode(&b[..7]), None);
         assert_eq!(decode(&[0; 8]), None);
         assert_eq!(decode(&[255; 12]), None);
+    }
+
+    #[test]
+    fn dark_icons_ask_for_a_light_plate() {
+        assert!(is_dark(&[36, 41, 47, 255, 255, 255, 255, 0]));
+        assert!(!is_dark(&[29, 185, 84, 255]));
+        assert!(!is_dark(&[0, 0, 0, 0]));
     }
 
     #[test]

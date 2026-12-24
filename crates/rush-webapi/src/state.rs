@@ -705,6 +705,7 @@ pub(crate) struct State {
     pub(crate) wheel: crate::wheel::Listeners,
     pub focused: Option<NodeId>,
     pub focus_visible: bool,
+    pub(crate) autofocus: crate::autofocus::Autofocus,
     /// Posição do cursor / seleção por nó de texto: `(âncora, cursor)` em índices de `char`.
     pub carets: rush_dom::NodeMap<(usize, usize)>,
     /// Rolagem horizontal dos campos de uma linha (o cursor sempre à vista).
@@ -733,6 +734,8 @@ pub(crate) struct State {
     pub composing: Option<crate::compose::Composing>,
     /// Nó editável cujo valor mudou desde que recebeu foco (dispara `change` no `blur`).
     pub dirty_value: Option<NodeId>,
+    /// Onde a pessoa digitou (ver [`crate::typed`]).
+    pub(crate) typed: crate::typed::Typed,
     /// Texto copiado/recortado para a área de transferência do navegador.
     pub clipboard_out: Option<String>,
     /// Texto atualmente selecionado na página (para `window.getSelection()`).
@@ -797,6 +800,7 @@ pub(crate) struct State {
     pub(crate) frames: crate::frames::FrameState,
     pub next_worker: u32,
     /// Este runtime é o de um Web Worker.
+    pub(crate) dialogs: crate::dialogs::Dialogs,
     pub(crate) worker_side: Option<crate::worker::Side>,
     /// Porta de plataforma e respostas pendentes (`platform.rs`).
     pub platform: crate::platform::PlatformState,
@@ -947,6 +951,7 @@ impl State {
             wheel: Default::default(),
             focused: None,
             focus_visible: false,
+            autofocus: Default::default(),
             carets: rush_dom::NodeMap::default(),
             field_scroll: rush_dom::NodeMap::default(),
             goal_x: None,
@@ -960,6 +965,7 @@ impl State {
             select: Default::default(),
             composing: None,
             dirty_value: None,
+            typed: Default::default(),
             autofill: Default::default(),
             clipboard_out: None,
             selection_text: String::new(),
@@ -997,6 +1003,7 @@ impl State {
             animated: Default::default(),
             workers: HashMap::new(),
             next_worker: 0,
+            dialogs: Default::default(),
             worker_side: None,
             frames: Default::default(),
             platform: Default::default(),

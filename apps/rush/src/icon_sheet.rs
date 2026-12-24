@@ -331,6 +331,7 @@ fn sidebar(s: f32, fonts: &Fonts, now: Instant) -> Vec<u8> {
                 favicon: None,
                 loading: i.loading,
                 pinned: false,
+                asleep: false,
             })
             .collect();
         hud.paint_tabs(p, &g, &views, 1, t);

@@ -475,6 +475,7 @@ impl App {
             HostEvent::Audio
             | HostEvent::VideoFrame { .. }
             | HostEvent::Hung(_)
+            | HostEvent::Login(_)
             | HostEvent::Form { .. }
             | HostEvent::Fill { .. }
             | HostEvent::Frame(..)
@@ -505,6 +506,11 @@ impl App {
             }
             B::Copy(text) => rush_sys::clipboard_set(&text),
             B::Privileged(text) => self.devtools_request(tab, &text),
+            B::Dialog(a) => {
+                if let Some(h) = self.pane_mut(tab).and_then(|p| p.host.as_ref()) {
+                    h.answer_dialog(a.id, None);
+                }
+            }
             // O painel não navega, não abre abas nem toca som.
             _ => {}
         }
