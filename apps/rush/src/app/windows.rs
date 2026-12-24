@@ -72,6 +72,9 @@ pub(super) struct Shared {
     requests: RefCell<Vec<Request>>,
     clock: Cell<u64>,
     windows: Cell<u32>,
+    /// Muda quando a pessoa decide ficar: o que outras abas já tinham
+    /// autorizado para fechar tudo é perguntado de novo.
+    pub leave_round: Cell<u64>,
 }
 
 impl Shared {
@@ -87,6 +90,7 @@ impl Shared {
             requests: RefCell::new(Vec::new()),
             clock: Cell::new(0),
             windows: Cell::new(0),
+            leave_round: Cell::new(0),
         }
     }
 
@@ -621,6 +625,9 @@ impl Browser {
                 if !scripted {
                     return;
                 }
+                if w.hold_leave(tab, super::dialogs::Leave::Close) {
+                    return;
+                }
                 if w.tabs.len() == 1 && many {
                     self.close(el, wi);
                 } else {
@@ -694,7 +701,9 @@ impl Browser {
                     let Some(h) = c.host.as_ref() else { continue };
                     let mem = h.memory().map_or(0, |m| m.working_set) + c.frames.memory().0;
                     total += mem;
-                    if ti != active {
+                    // Descartar uma aba que espera a pessoa, ou com algo por
+                    // salvar, perderia o que ela fez.
+                    if ti != active && !c.keeps() {
                         bg.push((at.len(), c.last_active, mem));
                         at.push((wi, ti));
                     }
@@ -866,7 +875,9 @@ impl Browser {
             } => self.post_message(from, opener, &target_origin, data, &source_url, to_opener),
             Request::Close(id) => {
                 if let Some(i) = self.index_of(id) {
-                    self.close(el, i);
+                    if !self.wins[i].hold_window(super::dialogs::Leave::Window) {
+                        self.close(el, i);
+                    }
                 }
             }
             Request::ShowTab(tab) => {
@@ -878,7 +889,12 @@ impl Browser {
                     w.bring_to_front();
                 }
             }
-            Request::Quit => el.exit(),
+            Request::Quit => {
+                let quit = super::dialogs::Leave::Quit;
+                if !self.wins.iter_mut().any(|w| w.hold_window(quit.clone())) {
+                    el.exit();
+                }
+            }
         }
     }
 
@@ -1048,6 +1064,7 @@ impl ApplicationHandler<UserEvent> for Browser {
                 return self.serve(el);
             }
             UserEvent::Fetched { tab, .. }
+            | UserEvent::Login { tab, .. }
             | UserEvent::FilePicked { tab, .. }
             | UserEvent::PrivilegedReply { tab, .. } => self.index_of_tab(*tab),
             UserEvent::Dropped(id, _) | UserEvent::Shot(id, _) => self.index_of(*id),

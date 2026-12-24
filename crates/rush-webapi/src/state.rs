@@ -793,6 +793,7 @@ pub(crate) struct State {
     pub(crate) frames: crate::frames::FrameState,
     pub next_worker: u32,
     /// Este runtime é o de um Web Worker.
+    pub(crate) dialogs: crate::dialogs::Dialogs,
     pub(crate) worker_side: Option<crate::worker::Side>,
     /// Porta de plataforma e respostas pendentes (`platform.rs`).
     pub platform: crate::platform::PlatformState,
@@ -991,6 +992,7 @@ impl State {
             animated: Default::default(),
             workers: HashMap::new(),
             next_worker: 0,
+            dialogs: Default::default(),
             worker_side: None,
             frames: Default::default(),
             platform: Default::default(),

@@ -77,6 +77,8 @@ pub enum HostEvent {
     /// Parou de responder (`true`), ou voltou. Só para quem pediu com
     /// [`Host::ask_when_hung`]; os outros são encerrados sozinhos.
     Hung(bool),
+    /// Um recurso da página pediu login HTTP.
+    Login(Box<crate::login::Wanted>),
     /// A página começou ou parou de tocar som (ícone na aba): ver
     /// [`Host::audio`].
     Audio,
@@ -149,6 +151,16 @@ struct Shared {
     nav_gen: AtomicU64,
     /// Navegação do documento da trava (muda junto com ela).
     nav: AtomicU64,
+    /// Diálogo da página à espera de resposta (o script dela está parado).
+    dialog: Mutex<Option<u32>>,
+    /// O diálogo está na tela: quem demora é a pessoa, não a página.
+    dialog_shown: AtomicBool,
+    /// Navegação cujo documento escuta `beforeunload` ([`NO_GUARD`]: nenhum).
+    guard: AtomicU64,
+    /// Documento (`nav_gen`) cujos recursos já pediram login: enquanto a
+    /// pessoa responde, e depois de recusar, os outros recebem o 401.
+    login: AtomicU64,
+    login_open: AtomicBool,
     in_flight: AtomicUsize,
     streams: Mutex<HashMap<u32, Arc<AtomicBool>>>,
     sockets: Mutex<HashMap<u32, Arc<dyn SocketHandle>>>,
@@ -220,6 +232,103 @@ impl Shared {
         }
     }
 
+    /// A página pediu um diálogo. `false`: já foi recusado, porque o
+    /// documento é outro ou porque há um aberto (o script de um documento
+    /// está parado enquanto espera; dois ao mesmo tempo não existem).
+    fn dialog_asked(&self, a: &rush_ipc::DialogAsk) -> bool {
+        let fresh = a.nav == self.nav.load(Ordering::SeqCst)
+            && self.dialog.lock().is_ok_and(|mut d| {
+                let free = d.is_none();
+                d.get_or_insert(a.id);
+                free
+            });
+        if !fresh {
+            self.send(&ToRenderer::DialogDone(rush_ipc::DialogAnswer {
+                id: a.id,
+                accept: false,
+                text: None,
+            }));
+        }
+        fresh
+    }
+
+    /// Responde o diálogo aberto, se ainda é o `id` (`None`: qualquer um).
+    fn dialog_done(&self, id: Option<u32>, answer: Option<String>) {
+        let Some(id) = self.dialog.lock().ok().and_then(|mut d| {
+            d.is_some_and(|open| id.map_or(true, |id| id == open))
+                .then(|| d.take())
+                .flatten()
+        }) else {
+            return;
+        };
+        // O tempo da pessoa não conta contra a página.
+        if self.dialog_shown.swap(false, Ordering::Relaxed) {
+            self.more_time();
+        }
+        self.send(&ToRenderer::DialogDone(rush_ipc::DialogAnswer {
+            id,
+            accept: answer.is_some(),
+            text: answer,
+        }));
+    }
+
+    /// Um recurso da página pediu login? Só vale o que é da origem dela
+    /// (outra não abre cartão, nem um quadro) e uma vez por documento.
+    /// Espera a pessoa. `Some(true)`: entrou; `Some(false)`: cancelou. Nos
+    /// dois casos peça de novo.
+    fn login(
+        &self,
+        loader: &AppLoader,
+        req: &Request,
+        res: &Response,
+        retry: bool,
+    ) -> Option<bool> {
+        /// Threads de rede paradas à espera de alguém, no navegador todo.
+        static WAITING: AtomicUsize = AtomicUsize::new(0);
+        const MAX_WAITING: usize = 4;
+        let own = |u: &str| req.origin.is_some() && origin_of(u) == req.origin;
+        if res.status != 401
+            || self.frame().is_some()
+            || req.credentials == rush_engine::Credentials::Omit
+            || req.header("authorization").is_some()
+            || !own(&req.url)
+            || !own(&res.url)
+        {
+            return None;
+        }
+        let ask = loader
+            .net
+            .login_wanted(&res.url, res.status, &res.headers)
+            .filter(|a| matches!(a.challenge, rush_net::Challenge::Basic(_)))?;
+        let doc = self.nav_gen.load(Ordering::SeqCst);
+        if self.login.swap(doc, Ordering::SeqCst) == doc && !retry {
+            return None;
+        }
+        let given = WAITING.fetch_add(1, Ordering::SeqCst) < MAX_WAITING && {
+            self.login_open.store(true, Ordering::Relaxed);
+            let given = crate::login::ask(loader, &res.url, ask, retry, |w| {
+                (self.sink)(self.id, HostEvent::Login(Box::new(w)))
+            });
+            self.login_open.store(false, Ordering::Relaxed);
+            self.more_time();
+            given
+        };
+        WAITING.fetch_sub(1, Ordering::SeqCst);
+        if given {
+            self.login.store(u64::MAX, Ordering::SeqCst);
+        }
+        Some(given)
+    }
+
+    /// O batimento pendente ganha um prazo inteiro.
+    fn more_time(&self) {
+        if let Ok(mut p) = self.ping.lock() {
+            if let Some((_, at)) = p.as_mut() {
+                *at = Instant::now();
+            }
+        }
+    }
+
     fn end_hung(&self) {
         self.hung.store(true, Ordering::Relaxed);
         match &self.child {
@@ -268,6 +377,8 @@ pub struct Host {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+const NO_GUARD: u64 = u64::MAX;
 
 /// Teto de pedidos de rede em curso por renderer.
 const MAX_IN_FLIGHT: usize = 512;
@@ -334,6 +445,11 @@ impl Host {
             child,
             nav_gen: AtomicU64::new(0),
             nav: AtomicU64::new(0),
+            dialog: Mutex::new(None),
+            dialog_shown: AtomicBool::new(false),
+            guard: AtomicU64::new(NO_GUARD),
+            login: AtomicU64::new(u64::MAX),
+            login_open: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             streams: Mutex::new(HashMap::new()),
             sockets: Mutex::new(HashMap::new()),
@@ -384,12 +500,44 @@ impl Host {
 
     /// "Esperar": mais um prazo inteiro antes de perguntar de novo.
     pub fn keep_waiting(&self) {
-        if let Ok(mut p) = self.shared.ping.lock() {
-            if let Some((_, at)) = p.as_mut() {
-                *at = Instant::now();
-            }
-        }
+        self.shared.more_time();
         self.shared.hung.store(false, Ordering::Relaxed);
+    }
+
+    /// O diálogo `id` está na tela, à espera da pessoa.
+    pub fn dialog_shown(&self) {
+        self.shared.dialog_shown.store(true, Ordering::Relaxed);
+    }
+
+    /// Resposta da pessoa a um diálogo da página (`None`: cancelou). O texto
+    /// só importa num `prompt()`.
+    pub fn answer_dialog(&self, id: u32, answer: Option<String>) {
+        self.shared.dialog_done(Some(id), answer);
+    }
+
+    /// Origem do documento da navegação `nav`, da página ou de um quadro.
+    /// `None`: outro documento, ou um sem origem.
+    pub fn dialog_origin(&self, nav: u64) -> Option<String> {
+        let lock = self.shared.lock.lock().ok()?;
+        if self.shared.nav.load(Ordering::SeqCst) != nav {
+            return None;
+        }
+        match self.shared.frame() {
+            Some(f) => f.origin,
+            None => origin_of(lock.as_deref()?),
+        }
+    }
+
+    /// O documento escuta `beforeunload`.
+    pub fn guarded(&self) -> bool {
+        self.alive()
+            && self.shared.guard.load(Ordering::SeqCst) == self.shared.nav.load(Ordering::SeqCst)
+    }
+
+    /// Vale perguntar à página antes de sair dela? Só se ela escuta
+    /// `beforeunload` e a pessoa mexeu nela.
+    pub fn guards_exit(&self) -> bool {
+        self.guarded() && crate::policy::activated(self.id, None)
     }
 
     /// "Encerrar": derruba o processo travado; o aviso de fim chega como em
@@ -461,6 +609,9 @@ impl Host {
                 flag.store(true, Ordering::Relaxed);
             }
         }
+        // Um diálogo da página anterior seguraria o script dela, e com ele o
+        // documento novo.
+        self.shared.dialog_done(None, None);
         if let Ok(mut ws) = self.shared.sockets.lock() {
             for (_, h) in ws.drain() {
                 h.close(1001, "nova navegação");
@@ -492,6 +643,7 @@ impl Host {
         if let Ok(mut l) = self.shared.lock.lock() {
             *l = Some(final_url);
             self.shared.nav.store(nav, Ordering::SeqCst);
+            self.shared.guard.store(NO_GUARD, Ordering::SeqCst);
         }
         // Documento novo: a ativação do usuário e a contagem do bloqueador
         // recomeçam.
@@ -848,6 +1000,17 @@ fn spawn_reader(
                     ToBrowser::SetStorage { url, entries } => {
                         if let Some(k) = shared.storage_key(&url) {
                             crate::storage::shared_storage().save_origin(&k, entries);
+                        }
+                    }
+                    ToBrowser::Dialog(a) => {
+                        if shared.dialog_asked(&a) {
+                            (shared.sink)(shared.id, HostEvent::Msg(ToBrowser::Dialog(a)));
+                        }
+                    }
+                    ToBrowser::UnloadGuard { nav, on } => {
+                        if nav == shared.nav.load(Ordering::SeqCst) {
+                            let g = if on { nav } else { NO_GUARD };
+                            shared.guard.store(g, Ordering::SeqCst);
                         }
                     }
                     ToBrowser::Committed { .. } => {
@@ -1214,15 +1377,26 @@ struct IpcStreamSink<'a> {
     too_big: bool,
     /// Número do pedido no registro de rede.
     log: u64,
+    /// Para perguntar o login de um 401 (`None`: não pergunta).
+    loader: Option<&'a AppLoader>,
+    /// A pessoa respondeu (`true`: entrou): peça de novo.
+    login: Option<bool>,
 }
 
 impl BodySink for IpcStreamSink<'_> {
     fn head(&mut self, resp: &Response) -> bool {
+        let retry = self.login.take() == Some(true);
         if self.shared.dead.load(Ordering::Relaxed)
             || self.cancel.load(Ordering::Relaxed)
             || self.shared.nav_gen.load(Ordering::Relaxed) != self.nav_gen
         {
             return false;
+        }
+        if let Some(l) = self.loader {
+            self.login = self.shared.login(l, self.req, resp, retry);
+            if self.login.is_some() {
+                return false;
+            }
         }
         self.orb_blocked = orb_should_strip(self.req, resp);
         self.shared.netlog.head(self.log, resp, false);
@@ -1464,11 +1638,18 @@ fn net_worker() {
                         sent_bytes: 0,
                         too_big: false,
                         log,
+                        loader: Some(&job.loader),
+                        login: None,
                     };
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        job.loader.request_streaming(&req, &mut sink)
-                    }))
-                    .unwrap_or_else(|_| Err("falha interna da rede".into()));
+                    let res = loop {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            job.loader.request_streaming(&req, &mut sink)
+                        }))
+                        .unwrap_or_else(|_| Err("falha interna da rede".into()));
+                        if res.is_err() || sink.login.is_none() {
+                            break res;
+                        }
+                    };
                     if let Err(e) = &res {
                         count_redirect(&shared, &req.url, e);
                     }
@@ -1488,10 +1669,18 @@ fn net_worker() {
             continue;
         }
         let result = req.and_then(|req| {
-            let res =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.loader.request(&req)))
-                    .unwrap_or_else(|_| Err("falha interna da rede".into()))
-                    .inspect_err(|e| count_redirect(&shared, &req.url, e))?;
+            let mut login = None;
+            let res = loop {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job.loader.request(&req)
+                }))
+                .unwrap_or_else(|_| Err("falha interna da rede".into()))
+                .inspect_err(|e| count_redirect(&shared, &req.url, e))?;
+                login = shared.login(&job.loader, &req, &res, login == Some(true));
+                if login.is_none() {
+                    break res;
+                }
+            };
             let mut res = orb_filter(&req, res);
             if res.body.len() > rush_ipc::MAX_BODY {
                 res.body.truncate(rush_ipc::MAX_BODY);
@@ -1550,6 +1739,8 @@ fn deliver(
                 too_big: false,
                 // Já registrado pelo chamador.
                 log: 0,
+                loader: None,
+                login: None,
             };
             if sink.head(&res) && !res.body.is_empty() {
                 for chunk in res.body.chunks(256 << 10) {
@@ -1591,7 +1782,10 @@ fn watch() {
             Err(_) => return,
         };
         for s in list {
-            if !s.hello.load(Ordering::Relaxed) {
+            if !s.hello.load(Ordering::Relaxed)
+                || s.dialog_shown.load(Ordering::Relaxed)
+                || s.login_open.load(Ordering::Relaxed)
+            {
                 continue;
             }
             let pending = s.ping.lock().ok().and_then(|p| *p);
@@ -1959,6 +2153,11 @@ mod tests {
                 nav_gen: AtomicU64::new(0),
                 nav: AtomicU64::new(nav),
                 frame: Mutex::new(None),
+                dialog: Mutex::new(None),
+                dialog_shown: AtomicBool::new(false),
+                guard: AtomicU64::new(NO_GUARD),
+                login: AtomicU64::new(u64::MAX),
+                login_open: AtomicBool::new(false),
                 in_flight: AtomicUsize::new(0),
                 streams: Mutex::new(HashMap::new()),
                 sockets: Mutex::new(HashMap::new()),
@@ -2084,6 +2283,37 @@ mod tests {
             r.say(&ToBrowser::Privileged(ask.into()));
             assert!(matches!(r.next(), HostEvent::Gone(_)), "{lock}");
         }
+    }
+
+    #[test]
+    fn one_dialog_at_a_time_and_only_from_the_document_on_screen() {
+        let ask = |id, nav| {
+            ToBrowser::Dialog(rush_ipc::DialogAsk {
+                id,
+                nav,
+                kind: rush_ipc::DialogKind::Confirm,
+                text: "?".into(),
+                default: String::new(),
+            })
+        };
+        let mut r = Hostile::at("https://site.test/", 3);
+        r.say(&ask(1, 2));
+        r.say(&ask(2, 3));
+        r.say(&ask(3, 3));
+        assert!(matches!(r.next(), HostEvent::Msg(ToBrowser::Dialog(a)) if a.id == 2));
+        let refused = |r: &mut Hostile| {
+            let b = read_message(&mut r.from_host).unwrap().unwrap();
+            match ToRenderer::decode(&b).unwrap() {
+                ToRenderer::DialogDone(a) => (a.id, a.accept),
+                _ => panic!("esperava a recusa"),
+            }
+        };
+        assert_eq!(refused(&mut r), (1, false));
+        assert_eq!(refused(&mut r), (3, false));
+        // Só a resposta do que está aberto chega.
+        r.shared.dialog_done(Some(3), Some(String::new()));
+        r.shared.dialog_done(Some(2), Some(String::new()));
+        assert_eq!(refused(&mut r), (2, true));
     }
 
     #[test]

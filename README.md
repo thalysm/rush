@@ -84,6 +84,11 @@ Situação em 22 de dezembro de 2026.
   do CSS.
 - `<iframe>` vivos, cada um no seu processo isolado e travado na origem dele
   ([ADR 0005](docs/adr/0005-modelo-de-processos.md)).
+- Diálogos de página (`alert`, `confirm`, `prompt`) num cartão do Rush que diz
+  qual site está falando, sem prender as outras abas, e aviso antes de sair de
+  uma página com algo por salvar (`beforeunload`).
+- Login HTTP `Basic` de sites e de proxy, guardado só na memória e só para o
+  endereço que pediu. `Digest` e NTLM ainda não.
 - Componentes web: shadow DOM com slots, `:host`, `::slotted()` e folhas
   adotadas.
 - Vídeo protegido: Clear Key e o PlayReady do Windows (veja a Netflix em

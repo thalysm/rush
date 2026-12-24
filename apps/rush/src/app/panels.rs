@@ -531,6 +531,15 @@ impl App {
 
     /// Navega no lugar da entrada atual do histórico.
     pub(super) fn navigate_replacing(&mut self, id: TabId, url: String, post: Option<Form>) {
+        let leave = super::dialogs::Leave::Go {
+            url: url.clone(),
+            push: false,
+            replace: true,
+            post: post.clone(),
+        };
+        if self.hold_leave(id, leave) {
+            return;
+        }
         let url = self.clean_url(id, url);
         if let Some(t) = self.tabs.get_mut(id) {
             t.history.replace_page(&url);
@@ -975,6 +984,7 @@ impl App {
             || self.x.ws_rename.is_some()
             || self.x.finder.is_some()
             || self.rescue_shown()
+            || self.sheet_shown()
             || self.fill_shown()
             || self.picker_shown()
             || self.autoscrolling()
@@ -1472,6 +1482,7 @@ impl App {
     /// Desenha os painéis (por cima de tudo).
     pub(super) fn paint_extras(&self, p: &mut Painter) {
         self.paint_rescue(p);
+        self.paint_sheet(p);
         self.paint_fill(p);
         self.paint_picker(p);
         self.paint_finder(p);
@@ -1486,6 +1497,7 @@ impl App {
         let in_finder = self.finder_move(x, y)
             || self.picker_move(x, y)
             || self.fill_move(x, y)
+            || self.sheet_move(x, y)
             || self.rescue_move(x, y);
         let (areas, buttons) = self.panel_buttons(None);
         let over = in_finder || areas.iter().any(|a| a.contains(x, y));
@@ -1531,7 +1543,10 @@ impl App {
         let (areas, buttons) = self.panel_buttons(None);
         if !areas.iter().any(|a| a.contains(x, y))
             && self.x.menu.is_none()
-            && (self.picker_click(button) || self.fill_click(button) || self.rescue_click(button))
+            && (self.picker_click(button)
+                || self.fill_click(button)
+                || self.sheet_click(button)
+                || self.rescue_click(button))
         {
             return true;
         }
@@ -1766,6 +1781,9 @@ impl App {
         if self.x.menu.is_none() && self.fill_key(&ev.logical_key) {
             return true;
         }
+        if !self.x_has_panel_field() && self.x.menu.is_none() && self.sheet_key(ev) {
+            return true;
+        }
         if let Some(ed) = self.x.bm_editor.as_mut() {
             match ed.name.key(ev, ctrl) {
                 FieldKey::Enter | FieldKey::Escape => self.close_bookmark_editor(),
@@ -1848,7 +1866,11 @@ impl App {
 
     /// Um painel com campo de texto está aberto?
     pub(super) fn x_has_field(&self) -> bool {
-        self.x.bm_editor.is_some() || self.x.ws_rename.is_some() || self.x.finder.is_some()
+        self.x_has_panel_field() || self.x.finder.is_some() || self.sheet_typing()
+    }
+
+    fn x_has_panel_field(&self) -> bool {
+        self.x.bm_editor.is_some() || self.x.ws_rename.is_some()
     }
 
     /// Texto do IME para o campo de um painel aberto.
@@ -1860,7 +1882,7 @@ impl App {
         let f = match (self.x.bm_editor.as_mut(), self.x.ws_rename.as_mut()) {
             (Some(ed), _) => &mut ed.name,
             (None, Some((_, f))) => f,
-            _ => return false,
+            _ => return self.sheet_insert(s),
         };
         f.text.insert_str(f.cursor, s);
         f.cursor += s.len();

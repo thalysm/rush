@@ -1509,7 +1509,11 @@ impl Frames {
                 }
             }
             HostEvent::Audio => out.push(Effect::Audio),
-            HostEvent::Hung(_) | HostEvent::Frame(..) | HostEvent::FrameDoc(_) => {}
+            // Um quadro não pede login: nem chega a perguntar.
+            HostEvent::Hung(_)
+            | HostEvent::Login(_)
+            | HostEvent::Frame(..)
+            | HostEvent::FrameDoc(_) => {}
         }
         out
     }
@@ -1751,6 +1755,22 @@ impl Frames {
                             ),
                         });
                     }
+                }
+            }
+            ToBrowser::Dialog(ref a) => {
+                let node = self.nodes.get(&id);
+                let modals = node.is_some_and(|n| n.allowed.has(Allowed::MODALS));
+                if let Some(h) = node.and_then(|n| n.host.as_ref()) {
+                    if modals {
+                        out.push(Effect::Ask(h.id, m));
+                    } else {
+                        h.answer_dialog(a.id, None);
+                    }
+                }
+            }
+            ToBrowser::BeforeUnloadDone { .. } => {
+                if let Some(h) = self.nodes.get(&id).and_then(|n| n.host.as_ref()) {
+                    out.push(Effect::Ask(h.id, m));
                 }
             }
             ToBrowser::PickFile { .. } => {

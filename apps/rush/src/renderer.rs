@@ -96,6 +96,7 @@ impl Out {
 enum Reply {
     Fetch(Result<FetchResponse, String>),
     Cookie(Option<String>),
+    Dialog(rush_ipc::DialogAnswer),
 }
 
 enum StreamEv {
@@ -197,6 +198,10 @@ impl IpcLoader {
                 });
             }
         }
+    }
+
+    fn nav(&self) -> u64 {
+        self.nav.load(Ordering::Acquire)
     }
 
     fn call(&self, make: impl FnOnce(u32) -> ToBrowser) -> Option<Reply> {
@@ -513,6 +518,7 @@ mod autofill;
 mod breathe;
 mod debug;
 mod devtools;
+mod dialogs;
 mod filter;
 mod frames;
 mod history;
@@ -666,6 +672,8 @@ struct Renderer {
     nav: u64,
     page: Option<PageState>,
     loaded_nav: u64,
+    /// Navegação que já contou ao navegador que escuta `beforeunload`.
+    guard_told: Option<u64>,
     /// Link em que o botão do mouse desceu.
     link_down: Option<rush_dom::NodeId>,
     /// Lugar do próximo documento no histórico da aba.
@@ -855,6 +863,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         nav: 0,
         page: None,
         loaded_nav: 0,
+        guard_told: None,
         entry: None,
         link_down: None,
         view: Viewport {
@@ -994,6 +1003,7 @@ fn spawn_reader(
                     Ok(ToRenderer::CookieValue { id, value }) => {
                         loader.complete(id, Reply::Cookie(value))
                     }
+                    Ok(ToRenderer::DialogDone(a)) => loader.complete(a.id, Reply::Dialog(a)),
                     Ok(ToRenderer::StorageData { id, entries }) => {
                         if tx
                             .send(Event::Msg(ToRenderer::StorageData { id, entries }))
@@ -1509,6 +1519,7 @@ impl Renderer {
             ToRenderer::Frames(m) => self.frames_message(m),
             ToRenderer::Fill(c) => self.fill_command(&c),
             ToRenderer::Picked(a) => self.picked(&a),
+            ToRenderer::BeforeUnload(id) => self.before_unload(id),
             ToRenderer::Reader(msg) => self.reader_message(&msg),
             ToRenderer::Commit(c) => self.commit(c),
             ToRenderer::Expect { nav, url } => self.expect(nav, url),
@@ -1826,6 +1837,7 @@ impl Renderer {
             // Respondidos na thread leitora.
             ToRenderer::FetchDone { .. }
             | ToRenderer::CookieValue { .. }
+            | ToRenderer::DialogDone(_)
             | ToRenderer::StorageData { .. }
             | ToRenderer::StreamHead { .. }
             | ToRenderer::StreamChunk { .. }
@@ -2076,6 +2088,7 @@ impl Renderer {
             if !privileged {
                 self.debug_new_page(&mut j);
             }
+            self.attach_dialogs(&mut j);
             if self.has_opener {
                 j.set_has_opener(&mut page, true);
             }
@@ -2419,6 +2432,7 @@ impl Renderer {
         js.set_frame_interval(self.clock.interval);
         let (at, fonts) = (p.want_scroll.unwrap_or(p.scroll_y), self.fonts.clone());
         let out = self.run_js(|js, page| js.pump(page, view, at, visible, live_boxes, &*fonts));
+        self.tell_unload_guard();
         let (Some(out), Some(p)) = (out, self.page.as_mut()) else {
             return;
         };
@@ -4943,6 +4957,7 @@ mod tests {
             nav: 1,
             page: None,
             loaded_nav: 1,
+            guard_told: None,
             entry: None,
             link_down: None,
             view: Viewport {
