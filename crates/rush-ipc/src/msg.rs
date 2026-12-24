@@ -14,7 +14,7 @@ use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -918,6 +918,9 @@ pub enum ToBrowser {
         url: String,
         post: PostBody,
     },
+    /// Há (ou não há mais) texto que a pessoa digitou e a página ainda não
+    /// enviou: a aba não dorme.
+    Typed(bool),
 }
 
 // --------------------------------------------------------------- validação
@@ -2350,6 +2353,11 @@ impl ToBrowser {
                 crate::fill::put_event(&mut e, v);
                 e.finish()
             }
+            ToBrowser::Typed(on) => {
+                let mut e = Enc::new(140);
+                e.bool(*on);
+                e.finish()
+            }
             ToBrowser::NavigatePost { url, post } => {
                 let mut e = Enc::new(121);
                 e.str(url);
@@ -2839,6 +2847,7 @@ impl ToBrowser {
             110 => ToBrowser::Frames(crate::frames::FrameOut::get(&mut d)?),
             122 => ToBrowser::Picker(crate::picker::get_ask(&mut d)?),
             120 => ToBrowser::Fill(crate::fill::get_event(&mut d)?),
+            140 => ToBrowser::Typed(d.bool()?),
             121 => ToBrowser::NavigatePost {
                 url: d.str(MAX_URL)?,
                 post: PostBody {

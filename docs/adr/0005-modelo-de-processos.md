@@ -251,6 +251,28 @@ renderer**, com a mesma sandbox e travado na origem dele. `srcdoc` e
 - `rush --selftest-crash <url>` derruba um renderer, trava outro e confere
   que um terceiro carrega `url`.
 
+### Abas que dormem
+
+Uma aba em segundo plano pode soltar o processo e recarregar, com a rolagem,
+quando volta à tela. A regra fica em `sleep.rs` e quem aplica é
+`app/naps.rs`. Os tetos seguem a memória do computador (1/8 dela, de 1 a
+4 GB, e de 4 a 16 abas), ou o que estiver em Configurações → Desempenho, ou
+`RUSH_MAX_BG_TABS` e `RUSH_MAX_MB`.
+
+- **Nunca dorme** a aba com som ou vídeo tocando, texto digitado e ainda não
+  enviado (o renderer avisa com `Typed`), envio em curso, pergunta de
+  permissão, ferramentas de desenvolvedor, impressão, ou de um site da lista
+  "nunca adormecer". Uma janela aberta por outra e a que a abriu também
+  esperam 10 minutos.
+- **Só dorme se faltar memória** a que falou por WebSocket há menos de um
+  minuto, a que ainda carrega e o par página/janela aberta mais antigo.
+- Entre as outras, dorme primeiro a que está parada há mais tempo e gasta
+  mais. Sem uso por uma hora, dorme mesmo com espaço de sobra.
+
+Downloads são do processo do navegador e não dependem da aba. Caixas de
+marcar e listas alteradas não contam como texto digitado, nem o que se digita
+com o JavaScript desligado.
+
 ### Processos do navegador
 
 - **Um por perfil.** O segundo passa o que recebeu (endereços, "nova janela")

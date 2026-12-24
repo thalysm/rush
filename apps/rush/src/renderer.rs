@@ -711,6 +711,8 @@ struct Renderer {
     /// `RUSH_PROFILE_RENDERER=1`: tempo do laço por segundo no stderr.
     profile: Option<Profile>,
     has_opener: bool,
+    /// O último [`ToBrowser::Typed`] enviado.
+    typed: bool,
     preloaded_storage: Option<Vec<(String, String)>>,
     /// Ambiente JS da página que está sendo lida (`warm_js`).
     warm: Option<Warm>,
@@ -897,6 +899,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         quit: false,
         profile: std::env::var_os("RUSH_PROFILE_RENDERER").map(|_| Profile::new(0)),
         has_opener: false,
+        typed: false,
         preloaded_storage: None,
         warm: None,
         last_gesture: None,
@@ -1265,8 +1268,22 @@ impl Renderer {
             self.maybe_capture();
             self.shot_step();
             self.observe_idle();
+            self.report_typed();
             self.devtools_tick();
             self.reader_tick();
+        }
+    }
+
+    /// Avisa o navegador quando passa a haver (ou não) texto digitado que
+    /// se perderia com a página: a aba não dorme.
+    fn report_typed(&mut self) {
+        let on = self
+            .page
+            .as_ref()
+            .and_then(|p| p.js.as_ref())
+            .is_some_and(PageJs::has_typed);
+        if on != std::mem::replace(&mut self.typed, on) {
+            self.out.send(&ToBrowser::Typed(on));
         }
     }
 
@@ -4993,6 +5010,7 @@ mod tests {
             quit: false,
             profile: None,
             has_opener: false,
+            typed: false,
             preloaded_storage: None,
             warm: None,
             last_gesture: None,

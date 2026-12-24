@@ -99,6 +99,8 @@ pub struct TabView<'a> {
     pub loading: bool,
     /// Fixada: só o ícone, centrado na célula da grade.
     pub pinned: bool,
+    /// Sem processo: recarrega ao ser aberta (aparece apagada).
+    pub asleep: bool,
 }
 
 struct TabAnim {
@@ -834,6 +836,8 @@ impl Hud {
                         p.c.set_clip(cur);
                         continue;
                     };
+                    // Dormindo: ícone e título mais apagados.
+                    let a = if v.asleep { a * 0.55 } else { a };
                     let is_active = i == active;
                     let hover = t.hover.value.clamp(0.0, 1.0);
                     if !is_active && hover > 0.01 {

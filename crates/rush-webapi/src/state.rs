@@ -729,6 +729,8 @@ pub(crate) struct State {
     pub composing: Option<crate::compose::Composing>,
     /// Nó editável cujo valor mudou desde que recebeu foco (dispara `change` no `blur`).
     pub dirty_value: Option<NodeId>,
+    /// Onde a pessoa digitou (ver [`crate::typed`]).
+    pub(crate) typed: crate::typed::Typed,
     /// Texto copiado/recortado para a área de transferência do navegador.
     pub clipboard_out: Option<String>,
     /// Texto atualmente selecionado na página (para `window.getSelection()`).
@@ -954,6 +956,7 @@ impl State {
             select: Default::default(),
             composing: None,
             dirty_value: None,
+            typed: Default::default(),
             autofill: Default::default(),
             clipboard_out: None,
             selection_text: String::new(),

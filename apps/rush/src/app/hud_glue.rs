@@ -234,6 +234,10 @@ impl App {
                 favicon: t.content.as_ref().and_then(|c| c.favicon.as_ref()),
                 loading: t.loading,
                 pinned: t.pinned,
+                asleep: t
+                    .content
+                    .as_ref()
+                    .is_some_and(|c| c.discarded && c.host.is_none()),
             })
             .collect();
         self.ui_anim

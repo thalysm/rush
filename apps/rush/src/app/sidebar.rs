@@ -425,6 +425,7 @@ impl App {
         let pinned = t.pinned;
         let muted = t.muted;
         let group = t.group;
+        let url = t.url().to_string();
         let item = |label: &str, a: MenuAction| MenuItem {
             label: label.to_string(),
             action: Some(a),
@@ -444,8 +445,22 @@ impl App {
                 },
                 MenuAction::Mute(id),
             ),
-            sep(),
         ];
+        if self.can_nap(id) {
+            items.push(item("Adormecer aba", MenuAction::Nap(id)));
+        }
+        if !crate::sleep::site_of(&url).is_empty() {
+            let kept = crate::sleep::never(&self.cfg.s.performance.never_sleep, &url);
+            items.push(item(
+                if kept {
+                    "Deixar este site adormecer"
+                } else {
+                    "Nunca adormecer este site"
+                },
+                MenuAction::NeverSleep(id),
+            ));
+        }
+        items.push(sep());
         for w in &self.x.ws.list {
             if w.id != group || pinned {
                 items.push(item(
@@ -576,6 +591,8 @@ impl App {
                 self.cfg.mark_session();
             }
             MenuAction::Mute(id) => self.toggle_mute(id),
+            MenuAction::Nap(id) => self.nap(id),
+            MenuAction::NeverSleep(id) => self.toggle_never_sleep(id),
             MenuAction::MoveTo(id, g) => self.move_tab_to_group(id, g),
             MenuAction::MoveToNew(id) => {
                 let g = self.x.ws.add("");

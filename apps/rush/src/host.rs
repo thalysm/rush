@@ -156,6 +156,8 @@ struct Shared {
     gone_sent: AtomicBool,
     /// Som da aba (silenciar, quem toca, regra de reprodução automática).
     audio: Arc<crate::tab_audio::TabAudio>,
+    /// Motivos para a aba não dormir (texto digitado, envio, conversa).
+    busy: Arc<crate::sleep::Busy>,
     /// Pedidos de rede (aba "Rede" das ferramentas de desenvolvedor).
     netlog: Arc<crate::netlog::NetLog>,
 }
@@ -340,6 +342,7 @@ impl Host {
             sink,
             gone_sent: AtomicBool::new(false),
             audio: Arc::default(),
+            busy: Arc::default(),
         });
         spawn_reader(shared.clone(), from_child, loader.clone())?;
         watchdog()
@@ -410,6 +413,10 @@ impl Host {
     /// Som da aba (silenciar, tocando agora, reprodução automática).
     pub fn audio(&self) -> &crate::tab_audio::TabAudio {
         &self.shared.audio
+    }
+
+    pub fn busy(&self) -> &crate::sleep::Busy {
+        &self.shared.busy
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -802,6 +809,7 @@ fn spawn_reader(
                         open_ws(&shared, &loader, id, url, protocols);
                     }
                     ToBrowser::WsSend { id, binary, data } => {
+                        shared.busy.note_socket();
                         let handle = shared.sockets.lock().ok().and_then(|s| s.get(&id).cloned());
                         if let Some(h) = handle {
                             if binary {
@@ -854,6 +862,7 @@ fn spawn_reader(
                         loader.net.flush();
                         (shared.sink)(shared.id, HostEvent::Msg(msg));
                     }
+                    ToBrowser::Typed(on) => shared.busy.set_typed(on),
                     ToBrowser::Pong(n) => {
                         if let Ok(mut p) = shared.ping.lock() {
                             if p.is_some_and(|(s, _)| s == n) {
@@ -1307,6 +1316,7 @@ fn open_ws(
     };
     let s = shared.clone();
     let cb = Box::new(move |ev: SocketEvent| {
+        s.busy.note_socket();
         let closed = matches!(ev, SocketEvent::Closed { .. });
         let msg = match ev {
             SocketEvent::Open {
@@ -1423,6 +1433,12 @@ fn net_worker() {
             Ok(r) => shared.netlog.begin(r, lock.as_deref()),
             Err(_) => 0,
         };
+        // Dormir no meio cortaria o envio.
+        let _upload = req
+            .as_ref()
+            .ok()
+            .filter(|r| !matches!(r.method.as_str(), "GET" | "HEAD"))
+            .map(|_| shared.busy.upload());
         // Documento controlado por Service Worker: o worker responde primeiro.
         if let Ok(r) = &req {
             let controller = platform::client(shared.id).and_then(|c| c.controller);
@@ -1967,6 +1983,7 @@ mod tests {
                 }),
                 gone_sent: AtomicBool::new(false),
                 audio: Arc::default(),
+                busy: Arc::default(),
             });
             let loader = Arc::new(AppLoader::shared());
             spawn_reader(shared.clone(), Box::new(r_out), loader).unwrap();

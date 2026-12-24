@@ -811,6 +811,7 @@ fn to_browser_samples() -> Vec<ToBrowser> {
         },
         ToBrowser::Reload,
         ToBrowser::Pong(77),
+        ToBrowser::Typed(true),
         ToBrowser::Stats(PageStats {
             nodes: 10,
             parse_ms: 2,

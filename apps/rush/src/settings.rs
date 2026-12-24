@@ -21,7 +21,7 @@ use crate::json::Json;
 /// Versão do esquema do arquivo. Arquivos mais antigos são migrados ao
 /// abrir; mais novos (de uma versão futura do Rush) são lidos com o que
 /// for reconhecido.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Espera entre a última mudança e a gravação.
 const SAVE_DELAY: Duration = Duration::from_millis(300);
@@ -291,10 +291,14 @@ pub struct Reader {
 pub struct Performance {
     /// Quadros por segundo das páginas: 60, 120 ou 0 (sem limite).
     pub frame_rate: u32,
-    /// Abas em segundo plano com processo vivo antes de descartar a mais antiga.
+    /// Abas em segundo plano com processo vivo (0: conforme a memória do
+    /// computador; ver `crate::sleep`).
     pub max_bg_tabs: u32,
-    /// Memória total (MiB) acima da qual abas em segundo plano são descartadas.
+    /// Memória total (MiB) acima da qual abas em segundo plano dormem (0:
+    /// conforme o computador).
     pub max_memory_mb: u32,
+    /// Sites cujas abas nunca dormem.
+    pub never_sleep: Vec<String>,
     /// Medições da página no rodapé da barra (nós, layout, quadro, memória).
     pub show_stats: bool,
 }
@@ -391,8 +395,9 @@ impl Default for Settings {
             },
             performance: Performance {
                 frame_rate: 120,
-                max_bg_tabs: 3,
-                max_memory_mb: 512,
+                max_bg_tabs: 0,
+                max_memory_mb: 0,
+                never_sleep: Vec::new(),
                 show_stats: false,
             },
             devtools: Devtools {
@@ -737,8 +742,9 @@ impl Settings {
                     .map(|n| n as u32)
                     .filter(|n| matches!(n, 0 | 60 | 120))
                     .unwrap_or(d.performance.frame_rate),
-                max_bg_tabs: rd_u32(j, "performance", "max_bg_tabs", 3, 1, 50),
-                max_memory_mb: rd_u32(j, "performance", "max_memory_mb", 512, 128, 16384),
+                max_bg_tabs: rd_u32(j, "performance", "max_bg_tabs", 0, 0, 50),
+                max_memory_mb: rd_u32(j, "performance", "max_memory_mb", 0, 0, 65536),
+                never_sleep: rd_list_max(j, "performance", "never_sleep", &[], site_ok, 200),
                 show_stats: rd_bool(j, "performance", "show_stats", false),
             },
             devtools: Devtools {
@@ -862,6 +868,7 @@ impl Settings {
         pe.set("frame_rate", Json::Num(pf.frame_rate as f64));
         pe.set("max_bg_tabs", Json::Num(pf.max_bg_tabs as f64));
         pe.set("max_memory_mb", Json::Num(pf.max_memory_mb as f64));
+        pe.set("never_sleep", strs(&pf.never_sleep));
         pe.set("show_stats", Json::Bool(pf.show_stats));
         root.set("performance", pe);
 
@@ -1062,6 +1069,16 @@ pub fn migrate(mut j: Json) -> Json {
             new.set_path("startup.mode", Json::str("restore"));
         }
         j = new;
+    }
+    if version < 3 {
+        // Os tetos de antes eram fixos e iam para o arquivo sem ninguém
+        // escolher: viram o automático. Um valor mudado fica.
+        for (key, old) in [("max_bg_tabs", 3.0), ("max_memory_mb", 512.0)] {
+            let path = format!("performance.{key}");
+            if j.path(&path).and_then(Json::as_f64) == Some(old) {
+                j.set_path(&path, Json::Num(0.0));
+            }
+        }
     }
     j.set("version", Json::Num(SCHEMA_VERSION as f64));
     j
@@ -1353,6 +1370,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn old_fixed_tab_limits_become_automatic() {
+        let load = |t: &str| Settings::from_json(&migrate(Json::parse(t).unwrap())).performance;
+        let p = load(r#"{"version":2,"performance":{"max_bg_tabs":3,"max_memory_mb":512}}"#);
+        assert_eq!((p.max_bg_tabs, p.max_memory_mb), (0, 0));
+        let p = load(r#"{"version":2,"performance":{"max_bg_tabs":8,"max_memory_mb":512}}"#);
+        assert_eq!((p.max_bg_tabs, p.max_memory_mb), (8, 0));
+        // Já no formato novo, 3 foi escolha da pessoa.
+        let p = load(r#"{"version":3,"performance":{"max_bg_tabs":3}}"#);
+        assert_eq!(p.max_bg_tabs, 3);
+    }
+
+    #[test]
+    fn never_sleep_takes_only_site_names() {
+        let s = Settings::default();
+        let set = |v: &str| s.with("performance.never_sleep", Json::Arr(vec![Json::str(v)]));
+        assert_eq!(
+            set("musica.test").unwrap().performance.never_sleep,
+            ["musica.test"]
+        );
+        assert!(set("https://musica.test/x").is_err());
     }
 
     #[test]

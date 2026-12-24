@@ -56,6 +56,7 @@ mod renderer;
 mod session;
 mod settings;
 mod shortcuts;
+mod sleep;
 mod storage;
 mod strip;
 mod sw;

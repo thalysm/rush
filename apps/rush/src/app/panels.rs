@@ -199,6 +199,9 @@ pub(super) enum MenuAction {
     Duplicate(TabId),
     Pin(TabId, bool),
     Mute(TabId),
+    /// Solta o processo da aba até ela ser aberta de novo.
+    Nap(TabId),
+    NeverSleep(TabId),
     MoveTo(TabId, u64),
     MoveToNew(TabId),
     CloseOthers(TabId),
@@ -226,6 +229,8 @@ impl MenuAction {
             MenuAction::Duplicate(_) => Icon::Copy,
             MenuAction::Pin(..) => Icon::Pin,
             MenuAction::Mute(_) => Icon::Speaker,
+            MenuAction::Nap(_) => Icon::Minimize,
+            MenuAction::NeverSleep(_) => Icon::Shield,
             MenuAction::MoveTo(..) | MenuAction::MoveToNew(_) => Icon::Workspaces,
             MenuAction::CloseOthers(_) | MenuAction::CloseBelow(_) | MenuAction::Close(_) => {
                 Icon::Close

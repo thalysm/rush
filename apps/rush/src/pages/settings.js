@@ -551,10 +551,12 @@
     { id: 'desempenho', key: 'performance', ico: 'R', title: 'Desempenho', lead: 'Fluidez e memória.', groups: [
       [{ key: 'performance.frame_rate', type: 'seg', label: 'Taxa de quadros das páginas', desc: 'Animações e rolagem. Menos quadros gastam menos bateria.',
          options: [[60, '60 Hz'], [120, '120 Hz'], [0, 'Sem limite']] },
-       { key: 'performance.max_bg_tabs', type: 'slider', min: 1, max: 20, step: 1, label: 'Abas vivas em segundo plano',
-         desc: 'Acima disso, as abas usadas há mais tempo dormem e recarregam ao voltar.' },
-       { key: 'performance.max_memory_mb', type: 'slider', min: 256, max: 8192, step: 128, unit: ' MB', label: 'Teto de memória',
-         desc: 'Somando todas as abas; acima dele as abas em segundo plano dormem.' }],
+       { key: 'performance.max_bg_tabs', type: 'slider', min: 0, max: 30, step: 1, label: 'Abas vivas em segundo plano', fmt: function (v) { return v ? String(v) : 'Auto'; },
+         desc: 'Acima disso, as usadas há mais tempo dormem e recarregam ao voltar. “Auto” segue a memória do computador.' },
+       { key: 'performance.max_memory_mb', type: 'slider', min: 0, max: 8192, step: 256, label: 'Teto de memória', fmt: function (v) { return v ? v + ' MB' : 'Auto'; },
+         desc: 'Somando todas as abas; acima dele as abas em segundo plano dormem.' },
+       { key: 'performance.never_sleep', type: 'list', col: true, label: 'Sites que nunca dormem', placeholder: 'exemplo.com',
+         desc: 'Abas com som, vídeo, texto digitado, envio em curso ou ferramentas abertas já ficam acordadas. As outras dormem depois de uma hora sem uso.' }],
       [{ key: 'performance.show_stats', type: 'switch', label: 'Medições no rodapé da barra', desc: 'Elementos, tempo de layout e de quadro, e memória da página aberta.' }]
     ] },
     { id: 'atalhos', key: 'shortcuts', ico: 'K', title: 'Atalhos de teclado', lead: 'Clique em “+ Atalho” e pressione a combinação. Conflitos são avisados.', groups: [

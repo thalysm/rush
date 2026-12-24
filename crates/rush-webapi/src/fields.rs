@@ -426,6 +426,7 @@ pub(crate) fn change(
         s.field_logs.entry(id).or_default().note(&val, c, &out);
         s.carets.insert(id, (end, end));
         s.dirty_value = Some(id);
+        crate::typed::note(s, id);
         Some(out)
     });
     let Some(v) = next else {
@@ -1058,6 +1059,7 @@ fn pick(rt: &mut Runtime, id: NodeId, value: &str, done: bool) {
         if changed {
             s.doc.touch_node(id);
             s.dirty_value = Some(id);
+            crate::typed::note(s, id);
         }
         Some((v, changed))
     });
