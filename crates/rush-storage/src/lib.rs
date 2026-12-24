@@ -20,11 +20,13 @@ mod cache;
 mod idb;
 pub mod key;
 pub mod log;
+mod names;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+pub use names::{Names, Pick};
 pub use rush_ipc::PVal;
 
 /// Identifica um documento cliente (no navegador, o id do `Host`).
@@ -67,6 +69,10 @@ struct Inner {
     clients: HashMap<ClientId, Client>,
     quota: u64,
     persisted: HashSet<String>,
+    /// Origens com dados (as pastas têm só o hash).
+    names: Names,
+    /// Nada mais é gravado ([`StorageService::freeze`]).
+    frozen: bool,
 }
 
 impl Inner {
@@ -114,6 +120,7 @@ impl StorageService {
                     .collect()
             })
             .unwrap_or_default();
+        let names = Names::open(root.as_ref().map(|r| r.join("origins.txt")));
         StorageService {
             inner: Mutex::new(Inner {
                 idb: idb::Idb::new(root.clone()),
@@ -122,6 +129,8 @@ impl StorageService {
                 clients: HashMap::new(),
                 quota,
                 persisted,
+                names,
+                frozen: false,
             }),
         }
     }
@@ -192,6 +201,15 @@ impl StorageService {
                     "SecurityError: origem opaca não tem armazenamento".into()
                 ));
                 return;
+            }
+            let stores = method.starts_with("idb.") || method.starts_with("cache.");
+            if stores && g.frozen {
+                drop(g);
+                reply(Err("InvalidStateError: o navegador está fechando".into()));
+                return;
+            }
+            if stores {
+                g.names.note(&origin);
             }
             if method.starts_with("idb.") {
                 let left = g.quota_left(&origin);
@@ -281,13 +299,59 @@ impl StorageService {
         self.lock().quota = bytes;
     }
 
-    /// Apaga IndexedDB e Cache API da origem ("limpar dados do site").
-    pub fn clear_origin(&self, origin: &str) {
-        let mut g = self.lock();
-        g.idb.clear_origin(origin);
-        g.caches.clear_origin(origin);
-        g.persisted.remove(origin);
-        g.save_persisted();
+    /// O navegador está fechando: nada mais é gravado.
+    pub fn freeze(&self) {
+        self.lock().frozen = true;
+    }
+
+    /// Apaga IndexedDB e Cache API ("limpar dados"). O que os documentos
+    /// abertos tinham em curso é encerrado.
+    pub fn clear(&self, pick: &Pick) {
+        let mut out = Out::default();
+        {
+            let mut g = self.lock();
+            let g = &mut *g;
+            let dirs: Vec<PathBuf> = g
+                .root
+                .iter()
+                .flat_map(|r| ["idb", "cache"].map(|d| r.join(d)))
+                .collect();
+            let gone: BTreeSet<String> = g
+                .names
+                .iter()
+                .chain(&g.persisted)
+                .chain(pick.old)
+                .filter(|o| pick.wants(o))
+                .filter(|o| {
+                    let mut own = dirs.iter().map(|d| d.join(log::hash_name(o)));
+                    dirs.is_empty() || pick.since.is_none() || own.any(|d| pick.recent(&d))
+                })
+                .cloned()
+                .collect();
+            for (id, c) in &g.clients {
+                if gone.contains(&c.origin) {
+                    g.idb.detach(*id, &mut out);
+                }
+            }
+            for o in &gone {
+                g.idb.clear_origin(o);
+                g.caches.clear_origin(o);
+                g.persisted.remove(o);
+            }
+            g.names.forget(&gone);
+            g.save_persisted();
+            // Pastas de antes da lista de nomes: de quem são, não se sabe.
+            if pick.of.is_none() {
+                for d in dirs {
+                    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                        if pick.recent(&e.path()) {
+                            let _ = std::fs::remove_dir_all(e.path());
+                        }
+                    }
+                }
+            }
+        }
+        self.deliver(out);
     }
 }
 

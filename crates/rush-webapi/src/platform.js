@@ -44,6 +44,8 @@
       try { l[i](data); } catch (e) { reportException(e); }
     }
   }
+  // "Limpar dados" apagou o que este site guardou: a cópia da página também.
+  onPlatform('storage.cleared', function () { N.storageClear(0); N.storageClear(1); });
   function hasActivation() { return N.now() - lastActivation < 5000; }
   function consumeActivation() { lastActivation = -Infinity; }
   function fireSimple(target, type, init) {

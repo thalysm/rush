@@ -800,6 +800,7 @@ impl Browser {
                 w.clear_data("history");
             }
             if p.clear_cookies_on_exit {
+                crate::site_data::clear_for_good();
                 w.clear_data("cookies");
             }
             if p.clear_cache_on_exit {

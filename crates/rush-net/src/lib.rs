@@ -623,6 +623,11 @@ pub struct CookieInfo {
 }
 
 /// Site (domínio registrável) de um host; IPs e `localhost` ficam iguais.
+/// `host` faz parte do site de `of` (o mesmo domínio registrável)?
+pub fn host_in_site(host: &str, of: &str) -> bool {
+    in_site(host, &site_of_host(of))
+}
+
 fn site_of_host(host: &str) -> String {
     let h = host.trim().trim_start_matches('.').to_ascii_lowercase();
     if psl::is_ip(&h) || !h.contains('.') {

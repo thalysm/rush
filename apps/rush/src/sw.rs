@@ -740,6 +740,38 @@ fn drop_empty(g: &mut Mgr, reg: u64) {
     }
 }
 
+/// Tira a registração da posição `p` e para os workers dela.
+fn remove(g: &mut Mgr, p: usize) -> (u64, String) {
+    let r = g.regs.remove(p);
+    for v in [r.installing, r.waiting, r.active] {
+        retire(g, v);
+    }
+    (r.id, r.origin)
+}
+
+fn tell_gone((id, origin): (u64, String)) {
+    for (cid, _) in platform::clients_of(&origin) {
+        platform::event(cid, "sw.gone", (id as f64).into());
+    }
+}
+
+/// Esquece os Service Workers das origens escolhidas, registrados ou
+/// conferidos desde `since` (segundos Unix; `None`: todos).
+pub fn forget(of: &dyn Fn(&str) -> bool, since: Option<u64>) {
+    let mut g = lock();
+    let mut gone = Vec::new();
+    let wanted = |r: &Reg| of(&r.origin) && since.map_or(true, |t| r.last_check >= t);
+    while let Some(p) = g.regs.iter().position(wanted) {
+        gone.push(remove(&mut g, p));
+    }
+    if gone.is_empty() {
+        return;
+    }
+    save(&g);
+    drop(g);
+    gone.into_iter().for_each(tell_gone);
+}
+
 fn dir_of(url: &str) -> String {
     let base = url.split(['?', '#']).next().unwrap_or(url);
     match base.rfind('/') {
@@ -913,15 +945,10 @@ pub fn call(client: u64, method: &str, args: PVal, reply: Reply) {
                 drop(g);
                 return reply(Ok(false.into()));
             };
-            let r = g.regs.remove(p);
-            for v in [r.installing, r.waiting, r.active] {
-                retire(&mut g, v);
-            }
+            let gone = remove(&mut g, p);
             save(&g);
             drop(g);
-            for (cid, _) in platform::clients_of(&c.origin) {
-                platform::event(cid, "sw.gone", (id as f64).into());
-            }
+            tell_gone(gone);
             reply(Ok(true.into()));
         }
         "sw.getreg" => {

@@ -3,14 +3,20 @@
 //! Sem perfil (`RUSH_PROFILE=` vazio / `--isolated`), os dados ficam apenas em
 //! memória durante a execução.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+use rush_storage::{Names, Pick};
 
 /// Armazenamento de `localStorage` por origem.
 pub struct LocalStorageStore {
     dir: Option<PathBuf>,
     cache: Mutex<HashMap<String, Vec<(String, String)>>>,
+    /// Origens com dados (os arquivos têm só o hash).
+    names: Mutex<Names>,
+    frozen: AtomicBool,
 }
 
 impl LocalStorageStore {
@@ -19,8 +25,11 @@ impl LocalStorageStore {
         if let Some(d) = &dir {
             let _ = std::fs::create_dir_all(d);
         }
+        let names = Names::open(dir.as_ref().map(|d| d.join("origins.txt")));
         Self {
             dir,
+            names: Mutex::new(names),
+            frozen: AtomicBool::new(false),
             cache: Mutex::new(HashMap::new()),
         }
     }
@@ -46,6 +55,16 @@ impl LocalStorageStore {
     /// Salva as entradas de `localStorage` da origem em memória e (se houver
     /// perfil) no disco de forma atômica.
     pub fn save_origin(&self, origin: &str, entries: Vec<(String, String)>) {
+        if self.frozen.load(Ordering::Relaxed) {
+            return;
+        }
+        if entries.is_empty() {
+            self.remove(origin);
+            return;
+        }
+        if let Ok(mut n) = self.names.lock() {
+            n.note(origin);
+        }
         if let Ok(mut c) = self.cache.lock() {
             c.insert(origin.to_string(), entries.clone());
         }
@@ -59,8 +78,43 @@ impl LocalStorageStore {
         let _ = write_atomic(&path, &json);
     }
 
-    /// Apaga o `localStorage` da origem (painel do site, "limpar dados").
-    pub fn remove_origin(&self, origin: &str) {
+    /// O navegador está fechando: nada mais é gravado.
+    pub fn freeze(&self) {
+        self.frozen.store(true, Ordering::Relaxed);
+    }
+
+    /// Apaga o `localStorage` das origens escolhidas e diz quais eram.
+    pub fn clear(&self, pick: &Pick) -> BTreeSet<String> {
+        let mut gone: BTreeSet<String> = pick.old.iter().cloned().collect();
+        if let Ok(c) = self.cache.lock() {
+            gone.extend(c.keys().cloned());
+        }
+        if let Ok(n) = self.names.lock() {
+            gone.extend(n.iter().cloned());
+        }
+        gone.retain(|o| {
+            pick.wants(o)
+                && (pick.since.is_none() || self.file_for(o).map_or(true, |p| pick.recent(&p)))
+        });
+        for o in &gone {
+            self.remove(o);
+        }
+        if let Ok(mut n) = self.names.lock() {
+            n.forget(&gone);
+        }
+        // Arquivos de antes da lista de nomes: de quem são, não se sabe.
+        if let Some(d) = self.dir.as_ref().filter(|_| pick.of.is_none()) {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "json") && pick.recent(&p) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        gone
+    }
+
+    fn remove(&self, origin: &str) {
         if let Ok(mut c) = self.cache.lock() {
             c.remove(origin);
         }
@@ -258,6 +312,52 @@ mod tests {
             vec![("lang".into(), "pt-BR".into())]
         );
         assert!(store2.load_origin("https://gamma.test").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_removes_the_files_of_the_site_or_of_the_period() {
+        let dir = std::env::temp_dir().join(format!("rush-limpa-ls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let one = || vec![("k".to_string(), "v".to_string())];
+        let files = || {
+            let all = std::fs::read_dir(&dir).unwrap().flatten();
+            all.filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                .count()
+        };
+        let store = LocalStorageStore::new(Some(dir.clone()));
+        for o in [
+            "https://a.test",
+            "https://b.test",
+            "https://ads.test^https://a.test",
+        ] {
+            store.save_origin(o, one());
+        }
+        // Outra execução: a lista diz de quem é cada arquivo.
+        let store = LocalStorageStore::new(Some(dir.clone()));
+        let of = |k: &str| k.ends_with("//a.test");
+        let gone = store.clear(&Pick {
+            of: Some(&of),
+            ..Pick::default()
+        });
+        assert_eq!((gone.len(), files()), (2, 1));
+        assert!(store.load_origin("https://a.test").is_empty());
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        store.clear(&Pick {
+            since: Some(later),
+            ..Pick::default()
+        });
+        assert_eq!(files(), 1);
+        std::fs::remove_file(dir.join("origins.txt")).unwrap();
+        let store = LocalStorageStore::new(Some(dir.clone()));
+        store.clear(&Pick::default());
+        assert_eq!(files(), 0);
+        store.save_origin("https://a.test", one());
+        store.save_origin("https://a.test", Vec::new());
+        assert_eq!(files(), 0, "vazio não deixa arquivo");
+        store.freeze();
+        store.save_origin("https://a.test", one());
+        assert_eq!(files(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

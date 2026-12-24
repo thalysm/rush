@@ -57,6 +57,7 @@ mod renderer;
 mod session;
 mod settings;
 mod shortcuts;
+mod site_data;
 mod storage;
 mod sw;
 mod tab_audio;

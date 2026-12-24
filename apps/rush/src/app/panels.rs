@@ -1685,7 +1685,6 @@ impl App {
                 if let Some(s) = self.x.site.as_mut() {
                     internal_api::clear_site(&self.loader, &bare_host(&s.url));
                     // Com porta, a origem não é só `esquema://host`.
-                    crate::storage::shared_storage().remove_origin(&s.origin);
                     permissions::lock().reset_origin(&s.origin);
                     s.cleared = true;
                     self.refresh_site_panel();
