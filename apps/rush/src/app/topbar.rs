@@ -223,7 +223,7 @@ impl App {
         let busy = self.page_mouse_down
             || self.scroll_drag.is_some()
             || self.url_drag
-            || self.ctx_menu.is_some();
+            || self.x.menu.is_some();
         let open = self.top_allowed()
             && (pinned() || stays_open(self.top.open, y, self.geom().stage.y, busy));
         if open != self.top.open {
@@ -263,13 +263,19 @@ impl App {
     /// Clique na faixa. `true` se era dela.
     pub(super) fn top_click(&mut self, button: MouseButton) -> bool {
         let (x, y) = self.mouse;
-        let Some(h) = self.top_hit(x, y).filter(|_| self.ctx_menu.is_none()) else {
+        // Com um menu aberto, o clique é dele: escolhe ou fecha.
+        let Some(h) = self.top_hit(x, y).filter(|_| self.x.menu.is_none()) else {
             return false;
         };
         match button {
             MouseButton::Left => {}
             MouseButton::Right if h == TopHit::Drag => {
                 self.system_menu();
+                return true;
+            }
+            MouseButton::Right if h == TopHit::Url => {
+                self.top.open = false;
+                self.open_url_menu();
                 return true;
             }
             _ => return true,

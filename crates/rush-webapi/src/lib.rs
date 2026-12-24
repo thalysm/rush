@@ -29,6 +29,7 @@ mod cng;
 mod compose;
 mod computed;
 mod crypto;
+mod ctxmenu;
 pub mod debugger;
 mod devtools;
 mod dialogs;
@@ -66,6 +67,7 @@ mod typed;
 pub mod url;
 mod wasm;
 mod webgl;
+mod wheel;
 mod window;
 mod worker;
 mod wrap;
@@ -81,7 +83,9 @@ use rush_js::{ConsoleLevel, JsError, Runtime, Value};
 use rush_style::{Position, StyleContext};
 
 pub use autofill::{Polled, Visible};
+pub use ctxmenu::EditCmd;
 pub use dialogs::DialogPort;
+pub use dom::is_contenteditable;
 pub use fields::PickerAsk;
 pub use icu::{set_local_zone, system_zone_name};
 pub use platform::{Inbox, PlatformPort, PlatformReply};
@@ -95,10 +99,13 @@ pub use rush_js::set_stack_budget;
 pub fn css_properties() -> &'static [&'static str] {
     style_decl::PROPERTIES
 }
+pub use sheets::SheetTexts;
 pub use state::{
     BoxRect, DomMutation, HistoryOp, LogFn, MediaCmd, MseSample, MseTrack, NavRequest,
     PickedFileData, Stats, WindowOp,
 };
+
+pub use wheel::WheelListening;
 
 use state::{with, Purpose, State, Target, Task};
 
@@ -191,6 +198,22 @@ pub enum Button {
     Left,
     Middle,
     Right,
+    /// Laterais: voltar e avançar.
+    Back,
+    Forward,
+}
+
+impl Button {
+    /// `MouseEvent.button`.
+    fn number(self) -> u8 {
+        match self {
+            Button::Left => 0,
+            Button::Middle => 1,
+            Button::Right => 2,
+            Button::Back => 3,
+            Button::Forward => 4,
+        }
+    }
 }
 
 /// Teclas modificadoras.
@@ -200,6 +223,13 @@ pub struct Modifiers {
     pub shift: bool,
     pub alt: bool,
     pub meta: bool,
+}
+
+impl Modifiers {
+    /// Um bit por tecla, como os ganchos do prelúdio esperam.
+    pub(crate) fn bits(self) -> u8 {
+        self.ctrl as u8 | (self.shift as u8) << 1 | (self.alt as u8) << 2 | (self.meta as u8) << 3
+    }
 }
 
 /// JS de uma página.
@@ -433,6 +463,11 @@ impl WebRuntime {
             }
         }
         self.state = Some(s);
+    }
+
+    /// O que os scripts mudaram nas folhas (ver [`SheetTexts`]).
+    pub fn sheet_texts(&mut self, page: &mut Page) -> SheetTexts {
+        self.inside(page, |_| with(|s| sheets::texts(s)))
     }
 
     /// Roda `f` com o documento da página emprestado ao JS.
@@ -743,7 +778,7 @@ impl WebRuntime {
     pub fn set_boxes(
         &mut self,
         page: &Page,
-        doc_height: f32,
+        doc_size: (f32, f32),
         boxes: rush_dom::NodeMap<BoxRect>,
         scrolls: &[rush_layout::ScrollBox],
     ) {
@@ -753,7 +788,7 @@ impl WebRuntime {
         geom::set_box_scrolls(s, scrolls);
         s.sync_layout_sheets_gen = s.sheets_gen;
         s.after_layout_pending = true;
-        s.doc_height = doc_height;
+        (s.doc_width, s.doc_height) = doc_size;
         s.canvas_dirty = false;
         s.rendered_epoch = epoch;
         s.rendered_sheets_gen = s.sheets_gen;
@@ -944,6 +979,7 @@ impl WebRuntime {
             geom::set_box_scrolls(s, &tree.scrolls);
             s.sync_layout_sheets_gen = s.sheets_gen;
             s.doc_height = tree.height;
+            s.doc_width = tree.scroll_width;
             s.canvas_dirty = false;
             s.rendered_epoch = epoch;
             s.rendered_sheets_gen = s.sheets_gen;
@@ -1016,10 +1052,7 @@ impl WebRuntime {
             TouchPhase::End => "end",
             TouchPhase::Cancel => "cancel",
         };
-        let bits = mods.ctrl as u8
-            | (mods.shift as u8) << 1
-            | (mods.alt as u8) << 2
-            | (mods.meta as u8) << 3;
+        let bits = mods.bits();
         self.inside(page, |rt| {
             let t = wrap::wrap(rt, target);
             let name = rt.new_string(name);
@@ -1224,11 +1257,7 @@ impl WebRuntime {
             }
             return true;
         };
-        let b = match button {
-            Button::Left => 0,
-            Button::Middle => 1,
-            Button::Right => 2,
-        };
+        let b = button.number();
         self.inside(page, |rt| {
             pointer::settle(rt, x, y, mods);
             let target = with(|s| pointer::held(s)).unwrap_or(target);
@@ -1285,6 +1314,9 @@ impl WebRuntime {
                     }
                 }
             }
+            if button == Button::Right && ok {
+                ctxmenu::press(rt, target, (x, y));
+            }
             checkpoint(rt);
             scripts::pump(rt);
             with(dom::sync_caret);
@@ -1329,11 +1361,7 @@ impl WebRuntime {
         let Some(target) = self.hit_test(page, x, y) else {
             return true;
         };
-        let b = match button {
-            Button::Left => 0,
-            Button::Middle => 1,
-            Button::Right => 2,
-        };
+        let b = button.number();
         self.inside(page, |rt| {
             let send = |rt: &mut Runtime, class: &str, n: NodeId, kind: &str| {
                 mouse_event(rt, class, n, kind, x, y, b, mods, true, true)
@@ -1345,13 +1373,11 @@ impl WebRuntime {
             }
             let last = with(|s| pointer::lifted(s, b));
             let kind = if last { "pointerup" } else { "pointermove" };
-            send(rt, "PointerEvent", target, kind);
+            let p_ok = send(rt, "PointerEvent", target, kind);
             if last {
                 pointer::release_all(rt, x, y, mods);
             }
-            if !with(|s| s.pointer.muted) {
-                send(rt, "MouseEvent", target, "mouseup");
-            }
+            let m_ok = with(|s| s.pointer.muted) || send(rt, "MouseEvent", target, "mouseup");
             if last {
                 with(|s| s.pointer.muted = false);
             }
@@ -1363,11 +1389,15 @@ impl WebRuntime {
                 Some(n) => send(rt, "PointerEvent", n, "auxclick"),
                 None => true,
             };
+            // Com Shift o menu do navegador abre mesmo onde a página põe o dela.
             let ok = if b == 2 {
-                send(rt, "PointerEvent", target, "contextmenu")
+                mods.shift || send(rt, "PointerEvent", target, "contextmenu")
             } else {
                 ok
             };
+            // Voltar e avançar são do soltar: cancelar qualquer um dos três
+            // eventos dele segura a página.
+            let ok = ok && (b < 3 || p_ok && m_ok);
             let target = clicked.unwrap_or(target);
             if b == 0
                 && ok
@@ -2629,6 +2659,7 @@ fn collect_detached(rt: &mut Runtime) {
                 s.field_scroll.remove(id);
                 s.pointer.forget(*id);
                 webgl::forget(s, *id);
+                s.wheel.forget(*id);
             }
             freed += ids.len();
             s.doc.free_subtree(root);

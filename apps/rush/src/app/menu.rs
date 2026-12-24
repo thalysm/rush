@@ -10,7 +10,6 @@ use winit::keyboard::{Key, NamedKey};
 
 use super::panels::{panel_bg, MenuAction, MenuItem};
 use super::App;
-use crate::icons::{self, IconState};
 use crate::ui::Painter;
 
 const ROW: f32 = 30.0;
@@ -129,16 +128,25 @@ impl App {
         let (f, small) = (g.m.font(12.5), g.m.font(11.5));
         // Cabe o rótulo mais comprido, com o atalho à direita.
         let w = items.iter().fold(MIN_W, |w, it| {
-            let hint = match &it.action {
-                Some(MenuAction::Act(a)) => self.cfg.keymap.hint(*a),
-                _ => None,
-            };
+            let hint = it.action.as_ref().and_then(|a| a.hint(&self.cfg.keymap));
             let hint = hint.map_or(0.0, |h| self.fonts.advance(&h, &small) + 24.0);
             w.max(self.fonts.advance(&it.label, &f).ceil() + hint + 56.0)
         });
         let win = self.logical_size();
         self.x.menu = Some(Menu::place(x, y, w.min(MAX_W), win, items));
         self.redraw();
+    }
+
+    /// Onde o menu aberto está.
+    pub(super) fn menu_area(&self) -> Option<Rect> {
+        self.x.menu.as_ref().map(Menu::rect)
+    }
+
+    /// Menu aberto pelo teclado: começa com o primeiro item escolhido.
+    pub(super) fn menu_first(&mut self) {
+        if let Some(m) = self.x.menu.as_mut() {
+            m.step(true);
+        }
     }
 
     /// `true` se o menu está aberto (a página não rola embaixo dele).
@@ -213,21 +221,15 @@ impl App {
             } else {
                 th.dim.fade(0.6)
             };
-            if let Some(icon) = it.action.as_ref().map(MenuAction::icon) {
-                let st = IconState {
-                    hover: if on { 1.0 } else { 0.0 },
-                    ..IconState::IDLE
-                };
-                let ir = Rect::new(row.x + 9.0, row.y + row.h / 2.0 - 8.0, 16.0, 16.0);
-                icons::draw(p, icon, ir, th.dim, &st, now);
+            if let Some(icon) = it.action.as_ref().and_then(MenuAction::icon) {
+                self.paint_menu_icon(p, row, i, icon, th.dim, now);
             }
             let mut room = row.w - 44.0;
-            if let Some(MenuAction::Act(a)) = &it.action {
-                if let Some(h) = self.cfg.keymap.hint(*a) {
-                    let hw = p.measure(&h, small);
-                    p.text_in(row, row.right() - 10.0 - hw, &h, small, th.dim);
-                    room -= hw + 12.0;
-                }
+            let hint = it.action.as_ref().and_then(|a| a.hint(&self.cfg.keymap));
+            if let Some(h) = hint {
+                let hw = p.measure(&h, small);
+                p.text_in(row, row.right() - 10.0 - hw, &h, small, th.dim);
+                room -= hw + 12.0;
             }
             let label = p.ellipsize(&it.label, f, room);
             p.text_in(row, row.x + 34.0, &label, f, col);

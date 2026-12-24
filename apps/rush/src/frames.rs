@@ -159,6 +159,11 @@ pub struct Frames {
     next_id: u32,
     next_nav: u64,
     seq: u64,
+    /// Última entrada do teclado que foi para um quadro: o número dela lá e
+    /// na aba.
+    typed: (u64, u64),
+    /// Ver [`Frames::load_fresh`].
+    fresh: bool,
     root: Doc,
     root_slots: Vec<FrameSlot>,
     root_capture: Vec<FrameSlot>,
@@ -181,6 +186,8 @@ impl Default for Frames {
             next_id: ROOT_FRAME + 1,
             next_nav: 1,
             seq: 1 << 48,
+            typed: (0, 0),
+            fresh: false,
             root: Doc::default(),
             root_slots: Vec::new(),
             root_capture: Vec::new(),
@@ -510,6 +517,12 @@ impl Frames {
             csp: header_all(headers, "content-security-policy"),
             live: false,
         };
+    }
+
+    /// Os quadros que o documento novo abrir vêm da rede, e não do que está
+    /// guardado, até todos carregarem.
+    pub fn load_fresh(&mut self) {
+        self.fresh = true;
     }
 
     /// O renderer da aba está com o documento novo.
@@ -909,6 +922,9 @@ impl Frames {
         req.origin = Some(asker.origin.clone().unwrap_or_else(|| "null".into()));
         req.referrer = (!no_referrer && is_http(&asker.url)).then(|| asker.url.clone());
         req.top_site = Some(context);
+        if self.fresh {
+            req.cache = rush_engine::CacheMode::Reload;
+        }
         if let Some(p) = post {
             req.method = "POST".into();
             req.headers.push(("content-type".into(), p.content_type));
@@ -1190,6 +1206,7 @@ impl Frames {
         // A árvore vai antes do documento: os scripts dele já leem `parent`.
         self.send_tree(root);
         if let Some(h) = self.nodes.get_mut(&id).and_then(|n| n.host.as_mut()) {
+            h.set_fresh(self.fresh);
             h.commit(nav, url, res);
         }
         self.send(root, parent, FrameIn::Opaque { node, opaque });
@@ -1290,10 +1307,10 @@ impl Frames {
                 }
             }
             FrameOut::Target { seq, node } => self.on_target(root, from, seq, node, &mut out),
-            FrameOut::WheelUnused { dy, smooth } => {
+            FrameOut::WheelUnused(w) => {
                 if self.within(self.hover, from) {
                     if let Some(p) = self.nodes.get(&from).map(|n| n.parent) {
-                        self.send(root, p, FrameIn::Wheel { dy, smooth });
+                        self.send(root, p, FrameIn::Wheel(w));
                     }
                 }
             }
@@ -1333,8 +1350,12 @@ impl Frames {
                 if let Some(n) = self.nodes.get_mut(&from) {
                     if n.nav == nav {
                         n.loading = false;
+                        if let Some(h) = &n.host {
+                            h.set_fresh(false);
+                        }
                         let (parent, node, gen) = (n.parent, n.elem, n.gen);
                         self.send(root, parent, FrameIn::Loaded { node, gen });
+                        self.fresh &= self.nodes.values().any(|n| n.loading);
                     }
                 }
             }
@@ -1440,6 +1461,23 @@ impl Frames {
         };
         let rights = self.nodes.get(&from).map_or(Allowed::ALL, |n| n.allowed);
         if post.is_some() && !rights.has(Allowed::FORMS) {
+            return;
+        }
+        // Um link de outro programa não navega ninguém: vira uma pergunta,
+        // em nome de quem pediu.
+        if crate::external::parse(&url).is_some() {
+            let host = match from {
+                ROOT_FRAME => Some(root.id),
+                _ => self
+                    .nodes
+                    .get(&from)
+                    .and_then(|n| n.host.as_ref())
+                    .map(|h| h.id),
+            };
+            if let Some(h) = host.filter(|_| leads_out(rights)) {
+                let disposition = Disposition::Current;
+                out.push(Effect::Ask(h, ToBrowser::Open { url, disposition }));
+            }
             return;
         }
         if to == ROOT_FRAME {
@@ -1653,7 +1691,10 @@ impl Frames {
                     );
                 }
             }
-            ToBrowser::Cursor(_) | ToBrowser::HoverLink(_) => {
+            ToBrowser::Cursor(_)
+            | ToBrowser::HoverLink(_)
+            | ToBrowser::Hint(_)
+            | ToBrowser::Unhandled(_) => {
                 if self.hover == id || self.capture == Some(id) {
                     out.push(Effect::Tab(m));
                 }
@@ -1683,19 +1724,24 @@ impl Frames {
                     }));
                 }
             }
-            ToBrowser::ContextMenu {
-                id: req,
-                x,
-                y,
-                link,
-            } => {
-                if let Some((x, y)) = self.css_to_root(id, x, y) {
-                    out.push(Effect::Tab(ToBrowser::ContextMenu {
-                        id: req,
-                        x,
-                        y,
-                        link,
-                    }));
+            ToBrowser::Menu(mut ask) => {
+                let host = self.nodes.get(&id).and_then(|n| n.host.as_ref());
+                if let (true, Some(host), Some((x, y))) =
+                    (self.focus == id, host, self.css_to_root(id, ask.x, ask.y))
+                {
+                    (ask.x, ask.y) = (x, y);
+                    out.push(Effect::Ask(host.id, ToBrowser::Menu(ask)));
+                }
+            }
+            // Só o quadro com o teclado recebe teclas.
+            ToBrowser::KeyFree(seq) if self.focus == id && self.typed.0 == seq => {
+                if let Some(h) = self.nodes.get(&id).and_then(|n| n.host.as_ref()) {
+                    out.push(Effect::Ask(h.id, ToBrowser::KeyFree(self.typed.1)));
+                }
+            }
+            ToBrowser::MenuFile(_) => {
+                if let Some(h) = self.nodes.get(&id).and_then(|n| n.host.as_ref()) {
+                    out.push(Effect::Ask(h.id, m));
                 }
             }
             ToBrowser::Copy(_) => {
@@ -1707,24 +1753,35 @@ impl Frames {
                 ref url,
                 disposition,
             } => {
-                let rights = self.nodes.get(&id).map_or(Allowed(0), |n| n.allowed);
-                if disposition != Disposition::Current && rights.has(Allowed::POPUPS) {
+                let n = self.nodes.get(&id);
+                let rights = n.map_or(Allowed(0), |n| n.allowed);
+                if crate::external::parse(url).is_some() {
+                    let host = n.and_then(|n| n.host.as_ref());
+                    if let Some(h) = host.filter(|_| leads_out(rights)) {
+                        out.push(Effect::Ask(h.id, m));
+                    }
+                } else if disposition != Disposition::Current && rights.has(Allowed::POPUPS) {
                     log(|| format!("quadro {id} abre {url}"));
                     out.push(Effect::Tab(m));
                 }
             }
             ToBrowser::OpenWindow { url, gesture, .. } => {
                 // A janela aberta não fica ligada ao quadro (sem `opener`).
-                let rights = self.nodes.get(&id).map_or(Allowed(0), |n| n.allowed);
-                if rights.has(Allowed::POPUPS) {
-                    out.push(Effect::Tab(ToBrowser::Open {
+                let n = self.nodes.get(&id);
+                if n.is_some_and(|n| n.allowed.has(Allowed::POPUPS)) {
+                    let outside = crate::external::parse(&url).is_some();
+                    let m = ToBrowser::Open {
                         url,
                         disposition: if gesture {
                             Disposition::NewTab
                         } else {
                             Disposition::Popup
                         },
-                    }));
+                    };
+                    match n.and_then(|n| n.host.as_ref()).filter(|_| outside) {
+                        Some(h) => out.push(Effect::Ask(h.id, m)),
+                        None => out.push(Effect::Tab(m)),
+                    }
                 }
             }
             ToBrowser::Download { .. } => {
@@ -1916,7 +1973,8 @@ impl Frames {
             self.input(old, InputEvent::MouseLeave);
         }
         out.push(Effect::Tab(ToBrowser::HoverLink(None)));
-        out.push(Effect::Tab(ToBrowser::Cursor(rush_ipc::Cursor::Default)));
+        out.push(Effect::Tab(ToBrowser::Hint(None)));
+        out.push(Effect::Tab(ToBrowser::Cursor("default".into())));
     }
 
     fn input(&mut self, id: u32, event: InputEvent) {
@@ -1983,6 +2041,7 @@ impl Frames {
             }
             _ if self.focus != ROOT_FRAME => {
                 self.input(self.focus, event);
+                self.typed = (self.seq, seq);
                 None
             }
             _ => Some(event),
@@ -2012,7 +2071,7 @@ impl Frames {
                 None => return,
             },
         };
-        if !matches!(event, InputEvent::Wheel { .. }) || to != from {
+        if !matches!(event, InputEvent::Wheel(_)) || to != from {
             self.set_hover(to, out);
         }
         if matches!(event, InputEvent::MouseDown { .. }) {
@@ -2050,14 +2109,6 @@ impl Frames {
     /// O teclado é de um quadro?
     pub fn focused(&self) -> bool {
         self.nodes.contains_key(&self.focus)
-    }
-
-    /// Menu de contexto no ponto (px CSS da página de cima): o processo do
-    /// quadro sob o mouse e o ponto nele.
-    pub fn context_target(&self, x: f32, y: f32) -> Option<(&Host, f32, f32)> {
-        let h = self.nodes.get(&self.hover)?.host.as_ref()?;
-        let (x, y) = self.css_from_root(self.hover, x, y)?;
-        Some((h, x, y))
     }
 
     // --------------------------------------------------------- composição
@@ -2322,7 +2373,7 @@ impl Frames {
 }
 
 fn is_pointer(e: &InputEvent) -> bool {
-    point_of(e).is_some() || matches!(e, InputEvent::Wheel { .. })
+    point_of(e).is_some() || matches!(e, InputEvent::Wheel(_))
 }
 
 fn header_all(headers: &[(String, String)], name: &str) -> Vec<String> {
@@ -2379,9 +2430,27 @@ fn draw_videos(videos: &[Video], px: &mut [u32], w: u32, h: u32, alpha: bool) {
     }
 }
 
+/// Um quadro com `sandbox` só chega a outro programa se pode abrir janelas
+/// ou navegar a página (HTML § 7.4.2.4, "hand-off to external software").
+fn leads_out(rights: Allowed) -> bool {
+    [
+        Allowed::POPUPS,
+        Allowed::TOP_NAVIGATION,
+        Allowed::TOP_NAVIGATION_BY_USER,
+    ]
+    .iter()
+    .any(|&r| rights.has(r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sandbox_keeps_other_programs_out() {
+        assert!(leads_out(Allowed::ALL) && leads_out(Allowed::parse("allow-popups")));
+        assert!(!leads_out(Allowed::parse("allow-scripts allow-forms")));
+    }
 
     #[test]
     fn a_page_cannot_lend_its_content_another_sites_address() {

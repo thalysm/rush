@@ -216,6 +216,8 @@ pub struct LayoutTree {
     pub links: Vec<LinkArea>,
     pub width: f32,
     pub height: f32,
+    /// Até onde a página rola para a direita (pelo menos `width`).
+    pub scroll_width: f32,
     pub background: Color,
     /// O fundo que o documento pediu, antes de cair no branco: translúcido
     /// (ou transparente) num `<iframe>`, deixa ver a página de fora.
@@ -577,7 +579,7 @@ pub fn layout_with_cache(
         out: BoxOut::default(),
         volatile: 0,
         kept: 0,
-        root_content: 0.0,
+        root_content: (0.0, 0.0),
         subgrids: Default::default(),
         break_log: None,
     };
@@ -608,7 +610,7 @@ pub fn layout_with_cache(
             }
             if s.display != Display::None {
                 height = l.block(html, 0.0, 0.0, viewport_w);
-                l.root_content = l.root_content.max(l.out.content_h);
+                l.root_content.1 = l.root_content.1.max(l.out.content_h);
                 // Absolutos sem ancestral posicionado e fixos: bloco contêiner inicial.
                 for _ in 0..8 {
                     if l.pend.is_empty() {
@@ -622,21 +624,32 @@ pub fn layout_with_cache(
     }
     // Rola tudo o que passa da raiz (`html { height: 100% }` com conteúdo
     // maior), a não ser que a página tranque a rolagem (`overflow: hidden`).
-    let locked = doc
+    let hides = |s: &ComputedStyle, i: usize| s.overflow[i] && !s.overflow_scroll[i];
+    let mut roots = doc
         .document_element()
         .into_iter()
         .chain(doc.body())
-        .filter_map(|n| l.style(n))
+        .filter_map(|n| l.style(n));
+    let locked = roots
+        .clone()
         .find(|s| s.overflow[0] || s.overflow[1])
-        .is_some_and(|s| s.overflow[1] && !s.overflow_scroll[1]);
-    if !locked {
-        let extent = l.items_bottom().max(l.root_content);
-        if extent > height.max(viewport_h) + 1.0 {
-            height = extent.ceil();
+        .is_some_and(|s| hides(s, 1));
+    // O `<body>` não recorta aqui: `overflow-x: hidden` nele basta para nada
+    // passar da largura, mesmo quando a janela segue o `<html>`.
+    let locked_x = roots.any(|s| hides(s, 0));
+    let mut scroll_width = viewport_w;
+    if !locked || !locked_x {
+        let (right, bottom) = l.items_extent();
+        let (right, bottom) = (right.max(l.root_content.0), bottom.max(l.root_content.1));
+        if !locked && bottom > height.max(viewport_h) + 1.0 {
+            height = bottom.ceil();
+        }
+        if !locked_x && right > viewport_w + 1.0 {
+            scroll_width = right.ceil();
         }
     }
     let page_h = height.max(viewport_h);
-    let page_bounds = Rect::new(0.0, 0.0, viewport_w, page_h);
+    let page_bounds = Rect::new(0.0, 0.0, scroll_width, page_h);
     for p in l.sticky_pend.drain(..) {
         l.sticky_out.push(StickyBox {
             node: p.node,
@@ -681,6 +694,7 @@ pub fn layout_with_cache(
         links,
         width: viewport_w,
         height: page_h,
+        scroll_width,
         background,
         canvas,
         tags,
@@ -1304,8 +1318,9 @@ struct Lay<'a> {
     volatile: u32,
     /// Itens que os blocos guardados no cache já repetem.
     kept: usize,
-    /// Fundo do conteúdo do `<body>`, mesmo com altura fixa menor.
-    root_content: f32,
+    /// Borda direita do `<body>` e fundo do conteúdo dele, mesmo com altura
+    /// fixa menor.
+    root_content: (f32, f32),
     /// Trilhas do grid pai para os itens com `subgrid`: (larguras, espaço).
     subgrids: rush_dom::NodeMap<(Vec<f32>, f32)>,
     /// Trechos indivisíveis do fluxo em colunas em construção.
@@ -2155,21 +2170,35 @@ impl<'a> Lay<'a> {
         }
     }
 
-    /// Ordena por camada de empilhamento, agrupa os itens de cada camada de
-    /// efeitos entre `PushLayer`/`PopLayer` e insere as trocas de recorte.
-    /// Fundo do que foi pintado no fluxo da página (sombras, filtros e o que
-    /// os recortes escondem não contam).
-    fn items_bottom(&self) -> f32 {
-        let mut max = 0.0f32;
+    /// Borda direita (pelo menos a da janela) e fundo do que foi pintado no
+    /// fluxo da página (sombras, filtros e o que os recortes escondem não
+    /// contam).
+    fn items_extent(&self) -> (f32, f32) {
+        let (mut right, mut max) = (self.viewport.w, 0.0f32);
         for it in self.items.iter().filter(|it| !it.fixed) {
             let mut b = match &it.d {
-                DisplayItem::Text { x, baseline, .. } => Rect::new(*x, *baseline - 1.0, 1.0, 1.0),
+                DisplayItem::Text {
+                    x,
+                    baseline,
+                    text,
+                    font,
+                    ..
+                } => {
+                    // A caixa do item é folgada; a largura de verdade só
+                    // interessa se ele puder passar da borda.
+                    let w = if it.d.bounds().right() > right {
+                        self.m.advance(text, font)
+                    } else {
+                        1.0
+                    };
+                    Rect::new(*x, *baseline - 1.0, w, 1.0)
+                }
                 DisplayItem::BoxShadow { .. } => continue,
                 // Fundo de reserva de quem anima a cor: não é pintura.
                 DisplayItem::Rect { color, .. } if color.a == 0 => continue,
                 d => d.bounds(),
             };
-            if b.bottom() <= max && it.layer == 0 {
+            if b.bottom() <= max && b.right() <= right && it.layer == 0 {
                 continue;
             }
             if let Some(c) = it.clip {
@@ -2189,13 +2218,16 @@ impl<'a> Lay<'a> {
                 }
                 l = n.parent;
             }
-            if b.h > 0.0 && b.w > 0.0 && b.bottom().is_finite() {
+            if b.h > 0.0 && b.w > 0.0 && b.bottom().is_finite() && b.right().is_finite() {
                 max = max.max(b.bottom());
+                right = right.max(b.right());
             }
         }
-        max
+        (right, max)
     }
 
+    /// Ordena por camada de empilhamento, agrupa os itens de cada camada de
+    /// efeitos entre `PushLayer`/`PopLayer` e insere as trocas de recorte.
     #[allow(clippy::type_complexity)]
     fn finish(
         self,
@@ -3166,7 +3198,8 @@ impl<'a> Lay<'a> {
             rect: rect.translate(dx, dy),
         };
         if is_canvas && self.doc.is_tag(node, "body") {
-            self.root_content = y + self.out.content_h + s.margin[BOTTOM].or_zero(cb_w);
+            let bottom = y + self.out.content_h + s.margin[BOTTOM].or_zero(cb_w);
+            self.root_content = (self.out.rect.right(), bottom);
         }
         if self.break_log.is_some() {
             let whole = s.ext().break_inside_avoid

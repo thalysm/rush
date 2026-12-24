@@ -17,7 +17,7 @@ impl App {
     /// O alvo da HUD sob o ponteiro.
     pub(super) fn hud_target(&self) -> Target {
         let (x, y) = self.mouse;
-        if let Some(m) = &self.ctx_menu {
+        if let Some(m) = &self.x.menu {
             return m.hover.map_or(Target::None, Target::Menu);
         }
         if let Some(fb) = self.find_bar_rect() {
@@ -218,7 +218,7 @@ impl App {
             .paint_tabs(p, g, &views, self.tabs.active_index(), now);
     }
 
-    /// Ícone de um item do menu de contexto (a linha já foi desenhada).
+    /// Ícone de um item de menu (a linha já foi desenhada).
     pub(super) fn paint_menu_icon(
         &self,
         p: &mut Painter,
@@ -253,7 +253,7 @@ impl App {
         let t = match a {
             Action::Back => Target::Back,
             Action::Forward => Target::Forward,
-            Action::Reload => Target::Reload,
+            Action::Reload | Action::ReloadFresh => Target::Reload,
             Action::Bookmark => Target::Bookmark,
             Action::ToggleCompact => Target::Compact,
             Action::NewTab => Target::NewTab,
@@ -262,7 +262,7 @@ impl App {
             _ => return,
         };
         self.tap_target(t);
-        if a == Action::Reload {
+        if t == Target::Reload {
             self.ui_anim.trigger_reload_spin();
         }
     }

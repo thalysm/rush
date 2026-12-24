@@ -492,7 +492,7 @@ impl App {
 
     fn open_fill_menu(&mut self, field: Field, keyboard: bool) -> bool {
         // Um pedido do navegador (permissão, menu) já está na frente.
-        if self.x.menu.is_some() || self.ctx_menu.is_some() || self.x.finder.is_some() {
+        if self.x.menu.is_some() || self.x.finder.is_some() {
             return false;
         }
         passwords::refresh();

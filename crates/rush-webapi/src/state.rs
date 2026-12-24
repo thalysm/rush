@@ -733,6 +733,10 @@ pub(crate) struct State {
     /// geometria rodam na próxima vez que o runtime entrar.
     pub(crate) after_layout_pending: bool,
     pub doc_height: f32,
+    /// Até onde a página rola para a direita.
+    pub doc_width: f32,
+    /// Quem ouve a roda do mouse.
+    pub(crate) wheel: crate::wheel::Listeners,
     pub focused: Option<NodeId>,
     pub focus_visible: bool,
     pub(crate) autofocus: crate::autofocus::Autofocus,
@@ -979,6 +983,8 @@ impl State {
             decl_index: None,
             after_layout_pending: false,
             doc_height: 0.0,
+            doc_width: 0.0,
+            wheel: Default::default(),
             focused: None,
             focus_visible: false,
             autofocus: Default::default(),

@@ -105,13 +105,16 @@ pub(super) enum MenuAction {
     ToWindow(TabId, winit::window::WindowId),
     /// Item do menu principal: a mesma ação do atalho.
     Act(Action),
+    /// Item do menu do botão direito.
+    Ctx(super::ctxmenu::CtxAction),
     Quit,
 }
 
 impl MenuAction {
     /// Ícone do item no menu.
-    pub fn icon(&self) -> Icon {
-        match self {
+    pub fn icon(&self) -> Option<Icon> {
+        Some(match self {
+            MenuAction::Ctx(a) => return a.icon(),
             MenuAction::Reload(_) => Icon::Reload,
             MenuAction::Duplicate(_) => Icon::Copy,
             MenuAction::Pin(..) => Icon::Pin,
@@ -152,8 +155,22 @@ impl MenuAction {
                 Action::Devtools => Icon::Extensions,
                 Action::ClearData => Icon::Shield,
                 Action::Passwords => Icon::Key,
+                Action::Back => Icon::Back,
+                Action::Forward => Icon::Forward,
+                Action::Reload | Action::ReloadFresh => Icon::Reload,
+                Action::SavePage => Icon::Download,
+                Action::OpenFile => Icon::Folder,
                 _ => Icon::Settings,
             },
+        })
+    }
+
+    /// O atalho que faz o mesmo, à direita do item.
+    pub(super) fn hint(&self, keys: &crate::shortcuts::Keymap) -> Option<String> {
+        match self {
+            MenuAction::Act(a) => keys.hint(*a),
+            MenuAction::Ctx(a) => a.hint().map(str::to_string),
+            _ => None,
         }
     }
 }
@@ -203,6 +220,10 @@ pub(super) struct Extras {
     pub cert_errors: HashMap<TabId, String>,
     pub toasts: Vec<Toast>,
     pub fs_note: Option<super::fsnote::FsNote>,
+    /// Dica sob o ponteiro (`tips.rs`).
+    pub tips: super::tips::Tips,
+    /// Páginas sendo salvas (`pagefile.rs`).
+    pub files: super::pagefile::PageFiles,
     /// Busca de abas (`finder.rs`).
     pub finder: Option<super::finder::Finder>,
     /// Senhas e endereços (`fill.rs`).
@@ -212,6 +233,10 @@ pub(super) struct Extras {
     /// "O Rush fechou sem avisar" (`rescue.rs`).
     pub offer_restore: bool,
     pub rescue_hover: Option<super::rescue::Act>,
+    /// Roda e botões laterais do mouse (`wheel.rs`).
+    pub wheel: super::wheel::WheelUi,
+    /// O cartão do zoom (`zoom.rs`).
+    pub zoom: super::zoom::ZoomUi,
     /// Item sob o mouse num painel (`id` do botão).
     pub hover: Option<u32>,
 }
@@ -234,11 +259,15 @@ impl Extras {
             cert_errors: HashMap::new(),
             toasts: Vec::new(),
             fs_note: None,
+            tips: Default::default(),
+            files: Default::default(),
             finder: None,
             fill: Default::default(),
             picker: Default::default(),
             offer_restore: false,
             rescue_hover: None,
+            wheel: Default::default(),
+            zoom: Default::default(),
             hover: None,
         }
     }
@@ -321,6 +350,7 @@ impl App {
                 self.redraw();
             }
             Notice::History => {}
+            Notice::Zoom => self.refresh_zoom(),
             Notice::DownloadDone(name, err) => {
                 let (title, body, error) = match err {
                     None => ("Download concluído".to_string(), name, false),
@@ -892,18 +922,19 @@ impl App {
             || self.x.ws_rename.is_some()
             || self.x.finder.is_some()
             || self.rescue_shown()
+            || self.zoom_shown()
             || self.sheet_shown()
             || self.fill_shown()
             || self.picker_shown()
             || self.autoscrolling()
             || self.drop_at.is_some()
             || self.x.drag.as_ref().is_some_and(|d| d.active)
-            || self.ctx_menu.is_some()
             || self.shot.is_some()
             // Senão um quadro da página (animação) pinta por cima delas.
             || self.find.open
             || self.autocomplete_rect().is_some()
             || self.fs_note_shown()
+            || self.tip_rect().is_some()
             || self.top.open
             || self.ui_anim.top_amount() > 0.0
     }
@@ -1354,6 +1385,7 @@ impl App {
     /// Desenha os painéis (por cima de tudo).
     pub(super) fn paint_extras(&self, p: &mut Painter) {
         self.paint_rescue(p);
+        self.paint_zoom(p);
         self.paint_sheet(p);
         self.paint_fill(p);
         self.paint_picker(p);
@@ -1369,6 +1401,7 @@ impl App {
         let in_finder = self.finder_move(x, y)
             || self.picker_move(x, y)
             || self.fill_move(x, y)
+            || self.zoom_move(x, y)
             || self.sheet_move(x, y)
             || self.rescue_move(x, y);
         let (areas, buttons) = self.panel_buttons(None);
@@ -1387,6 +1420,8 @@ impl App {
                 changed = true;
             }
         }
+        // Com um menu aberto, só ele vê o ponteiro.
+        let over = over || self.x.menu.is_some();
         if changed {
             self.redraw();
         }
@@ -1413,6 +1448,7 @@ impl App {
             && self.x.menu.is_none()
             && (self.picker_click(button)
                 || self.fill_click(button)
+                || self.zoom_click(button)
                 || self.sheet_click(button)
                 || self.rescue_click(button))
         {
@@ -1654,8 +1690,18 @@ impl App {
         if self.x.finder.is_some() {
             return self.finder_key(ev);
         }
-        if self.x.menu.is_some() && self.menu_key(ev) {
-            return true;
+        if self.x.menu.is_some() {
+            if self.menu_key(ev) {
+                return true;
+            }
+            // O teclado é do menu; um atalho o fecha e segue.
+            let command = self.mods.control_key() || self.mods.super_key() || self.mods.alt_key();
+            if command {
+                self.x.menu = None;
+                self.redraw();
+            } else if ev.logical_key != Key::Named(NamedKey::Escape) {
+                return true;
+            }
         }
         if self.x.menu.is_none() && self.picker_key(&ev.logical_key) {
             return true;

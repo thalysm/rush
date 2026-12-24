@@ -34,7 +34,7 @@ pub(crate) struct Pointer {
     pub related: Option<NodeId>,
     /// O elemento em que cada botão desceu, com os ancestrais: se ele sair do
     /// documento, o clique é do pai.
-    down: [Vec<NodeId>; 3],
+    down: [Vec<NodeId>; 5],
     click: Option<Click>,
     /// Quem recebe os eventos, e quem passará a receber no próximo (os
     /// `gotpointercapture`/`lostpointercapture` saem na troca).
@@ -45,9 +45,10 @@ pub(crate) struct Pointer {
     pub muted: bool,
 }
 
-/// O bit de `MouseEvent.buttons` do botão `b` de `MouseEvent.button`.
+/// O bit de `MouseEvent.buttons` do botão `b` de `MouseEvent.button` (a
+/// ordem não é a mesma).
 fn bit(b: u8) -> u8 {
-    [1, 4, 2][usize::from(b.min(2))]
+    [1, 4, 2, 8, 16][usize::from(b)]
 }
 
 impl Pointer {
@@ -86,7 +87,7 @@ pub(crate) fn pressed(s: &mut State, target: NodeId, b: u8, (x, y): (f32, f32)) 
     p.buttons &= !bit(b);
     let first = p.buttons == 0;
     p.buttons |= bit(b);
-    p.down[usize::from(b.min(2))] = chain;
+    p.down[usize::from(b)] = chain;
     p.delta = (0.0, 0.0);
     p.last = Some((x, y));
     let now = Instant::now();
@@ -125,7 +126,7 @@ pub(crate) fn lifted(s: &mut State, b: u8) -> bool {
 /// Alvo do clique do botão `b`, solto em `up`: o ancestral comum mais
 /// próximo de onde desceu e onde subiu.
 pub(crate) fn click_target(s: &mut State, b: u8, up: NodeId) -> Option<NodeId> {
-    let chain = std::mem::take(&mut s.pointer.down[usize::from(b.min(2))]);
+    let chain = std::mem::take(&mut s.pointer.down[usize::from(b)]);
     let mut above = Vec::new();
     let mut cur = Some(up);
     while let Some(n) = cur {

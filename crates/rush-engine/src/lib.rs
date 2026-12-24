@@ -1533,7 +1533,11 @@ fn each_style_image(s: &ComputedStyle, f: &mut dyn FnMut(&str, &ComputedStyle)) 
     }
 }
 
-/// Rasteriza um documento SVG no dobro do tamanho intrínseco.
+/// Um arquivo SVG em pixels, no dobro do tamanho dele. `None` se não é um.
+pub fn svg_image(bytes: &[u8]) -> Option<Arc<Image>> {
+    svg_picture(&String::from_utf8_lossy(bytes), None).map(|p| p.image)
+}
+
 /// Tamanho natural de um `<svg>`, o `viewBox` e se é só dele que o tamanho
 /// sai.
 fn svg_size(e: &rush_dom::ElementData) -> ((f32, f32), Vec<f32>, bool) {
@@ -1567,6 +1571,7 @@ fn svg_size(e: &rush_dom::ElementData) -> ((f32, f32), Vec<f32>, bool) {
     ((w, h), vb, ratio_only)
 }
 
+/// Rasteriza um documento SVG no dobro do tamanho intrínseco.
 fn svg_picture(text: &str, target: Option<(u32, u32)>) -> Option<Picture> {
     let doc = rush_html::parse(text);
     let root = doc.find_element("svg")?;

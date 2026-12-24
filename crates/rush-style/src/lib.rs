@@ -9,6 +9,7 @@ mod ambient;
 pub mod anim;
 mod apply;
 mod computed;
+mod cursor;
 mod ext;
 pub mod fields;
 pub mod hidden;
@@ -3312,6 +3313,7 @@ fn is_inherited(name: &str) -> bool {
             | "border-spacing"
             | "border-collapse"
             | "caption-side"
+            | "cursor"
             | "tab-size"
     ) || name.starts_with("font-")
 }
@@ -3656,7 +3658,7 @@ mod tests {
     use super::*;
     use rush_gfx::Color;
 
-    const CTX: StyleContext = StyleContext {
+    pub(crate) const CTX: StyleContext = StyleContext {
         viewport_w: 1000.0,
         viewport_h: 800.0,
         dark: false,
@@ -3669,7 +3671,7 @@ mod tests {
         (doc, st)
     }
 
-    fn by_id(doc: &Document, id: &str) -> NodeId {
+    pub(crate) fn by_id(doc: &Document, id: &str) -> NodeId {
         doc.descendants(NodeId::ROOT)
             .find(|&n| doc.element(n).and_then(|e| e.id()) == Some(id))
             .unwrap()

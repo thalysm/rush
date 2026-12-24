@@ -19,6 +19,8 @@ pub enum Notice {
     Adblock,
     /// Uma página interna pediu para abrir um endereço (`nova_aba`).
     Open(String, bool),
+    /// O zoom de algum site mudou.
+    Zoom,
     /// Dados de navegação apagados (a janela limpa o que guarda em memória).
     DataCleared,
 }
