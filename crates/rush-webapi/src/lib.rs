@@ -39,6 +39,7 @@ pub mod frames;
 mod geom;
 pub mod idna;
 mod importmap;
+mod intersect;
 mod keyfmt;
 mod mo;
 mod modules;
@@ -651,7 +652,11 @@ impl WebRuntime {
     pub fn next_wake_time(&self) -> Option<f64> {
         let s = self.st();
         let now = s.now();
-        if !s.tasks.is_empty() || !s.box_scrolled.is_empty() || s.platform.has_work() {
+        if !s.tasks.is_empty()
+            || !s.box_scrolled.is_empty()
+            || s.after_layout_pending
+            || s.platform.has_work()
+        {
             return Some(now);
         }
         let mut t: Option<f64> = s

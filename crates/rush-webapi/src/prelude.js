@@ -1911,31 +1911,38 @@
   G.DOMRectReadOnly = DOMRectReadOnly;
   G.DOMRect = DOMRect;
 
-  function parseMargin(m) {
-    var p = String(m || '0px').trim().split(/\s+/).map(function (x) { return x; });
-    while (p.length < 4) p.push(p[p.length === 3 ? 1 : p.length === 2 ? 0 : 0]);
-    return p;
+  function parseMargin(m, name) {
+    var p = m === undefined ? [] : String(m).trim().split(/\s+/).filter(Boolean);
+    if (!p.length) p = ['0px'];
+    if (p.length > 4 || !p.every(function (x) { return /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?(px|%)$/i.test(x) || +x === 0; })) {
+      throw new DOMException("Failed to construct 'IntersectionObserver': " + name + ' must be specified in pixels or percent.', 'SyntaxError');
+    }
+    p = p.map(function (x) { return parseFloat(x) + (/%$/.test(x) ? '%' : 'px'); });
+    while (p.length < 4) p.push(p[p.length === 3 ? 1 : 0]);
+    return p.join(' ');
   }
   function entry(C, v) { var e = Object.create(C.prototype); def(e, '_v', v); return e; }
-  function marginPx(v, size) { return /%$/.test(v) ? parseFloat(v) * size / 100 : parseFloat(v) || 0; }
 
   function IntersectionObserver(cb, opts) {
     if (typeof cb !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'Function'.");
     opts = opts || {};
+    if (opts.root && opts.root.nodeType !== 1 && opts.root.nodeType !== 9) throw new TypeError("Failed to construct 'IntersectionObserver': Failed to read the 'root' property from 'IntersectionObserverInit': The provided value is not of type '(Document or Element)'.");
     def(this, '_cb', cb);
     def(this, '_t', []);
+    def(this, '_q', []);
     var th = opts.threshold === undefined ? [0] : [].concat(opts.threshold).map(Number);
     if (!th.length) th = [0];
     if (th.some(function (x) { return x !== x; })) throw new TypeError("Failed to construct 'IntersectionObserver': Failed to read the 'threshold' property from 'IntersectionObserverInit': The provided double value is non-finite.");
     if (th.some(function (x) { return x < 0 || x > 1; })) throw new RangeError("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1");
     def(this, '_v', {
-      root: opts.root || null, rootMargin: parseMargin(opts.rootMargin).join(' '), scrollMargin: parseMargin(opts.scrollMargin).join(' '),
+      root: opts.root || null, rootMargin: parseMargin(opts.rootMargin, 'rootMargin'), scrollMargin: parseMargin(opts.scrollMargin, 'scrollMargin'),
       thresholds: Object.freeze(th.sort(function (a, b) { return a - b; })), delay: Number(opts.delay) || 0, trackVisibility: !!opts.trackVisibility
     });
   }
   slots(IntersectionObserver.prototype, 'root rootMargin scrollMargin thresholds delay trackVisibility');
   methods(IntersectionObserver.prototype, {
     observe: function (el) {
+      if (!el || el.nodeType !== 1) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
       if (this._t.some(function (t) { return t.el === el; })) return;
       this._t.push({ el: el, last: null });
       if (geoObservers.indexOf(this) < 0) geoObservers.push(this);
@@ -1943,48 +1950,34 @@
     },
     unobserve: function (el) { def(this, '_t', this._t.filter(function (t) { return t.el !== el; })); },
     disconnect: function () { def(this, '_t', []); var i = geoObservers.indexOf(this); if (i >= 0) geoObservers.splice(i, 1); },
-    takeRecords: function () { return []; },
+    takeRecords: function () { var q = this._q; def(this, '_q', []); return q; },
     _check: function () {
-      var v = N.viewport();
-      var m = parseMargin(this.rootMargin);
-      var root = [0, 0, v[0], v[1]];
-      if (this.root && this.root.nodeType === 1) { var rr = N.rect(this.root); if (rr) root = rr; }
-      var top = root[1] - marginPx(m[0], root[3]), right = root[0] + root[2] + marginPx(m[1], root[2]);
-      var bottom = root[1] + root[3] + marginPx(m[2], root[3]), left = root[0] - marginPx(m[3], root[2]);
-      var entries = [];
-      var self = this;
-      var ls = N.layoutState();
+      var self = this, th = this.thresholds;
+      var root = this.root && this.root.nodeType === 1 ? this.root : null;
       this._t.forEach(function (t) {
-        var r = N.rect(t.el);
-        // Sem caixa num layout velho: o nó é novo; espera o próximo layout
-        // (o `afterLayout` chama de novo). Contar como visível aqui faz
-        // listas infinitas (YouTube) carregarem página atrás de página.
-        if (!r && ls === 1) return;
-        var rendered = !!r;
-        // Sem layout nenhum ainda: conta como visível, para que conteúdo
-        // preguiçoso apareça. Layout em dia e sem caixa: não renderizado
-        // (display: none), não intersecta, como no Chrome.
-        var known = rendered || ls === 2;
-        if (!r) r = [0, 0, 0, 0];
-        var ix = Math.max(left, r[0]), iy = Math.max(top, r[1]);
-        var ax = Math.min(right, r[0] + r[2]), ay = Math.min(bottom, r[1] + r[3]);
-        var iw = Math.max(0, ax - ix), ih = Math.max(0, ay - iy);
-        var area = r[2] * r[3];
-        var inter = known ? (rendered && ix <= ax && iy <= ay && t.el.isConnected) : true;
-        var ratio = known ? (area > 0 ? (iw * ih) / area : (inter ? 1 : 0)) : 1;
-        var crossed = 0;
-        self.thresholds.forEach(function (th) { if (ratio >= th && (inter || th > 0)) crossed++; });
-        var key = (inter ? 1 : 0) + ':' + crossed;
-        if (t.last === key) return;
-        t.last = key;
-        entries.push(entry(IntersectionObserverEntry, {
-          target: t.el, time: N.now(), isIntersecting: inter, isVisible: false,
+        var g = N.intersect(t.el, root, self.rootMargin, self.scrollMargin);
+        // Ainda sem layout: a resposta (e a primeira notícia) espera por
+        // ele. Dar tudo como visível carregava de uma vez as imagens
+        // preguiçosas da página inteira.
+        if (g === null) return;
+        var r = g ? g.slice(0, 4) : [0, 0, 0, 0], p = g && g.length > 8 ? g.slice(8) : null;
+        var area = r[2] * r[3], ratio = !p ? 0 : area > 0 ? Math.min(1, p[2] * p[3] / area) : 1;
+        var step = p ? th.filter(function (x) { return x <= ratio; }).length : 0;
+        // Como no Chrome e no Firefox: abaixo do primeiro limite ainda não
+        // conta como interseção.
+        if (t.last === step) return;
+        t.last = step;
+        self._q.push(entry(IntersectionObserverEntry, {
+          target: t.el, time: N.now(), isIntersecting: step > 0, isVisible: false,
           intersectionRatio: ratio, boundingClientRect: rectObj(r),
-          intersectionRect: rectObj(inter ? [ix, iy, iw, ih] : [0, 0, 0, 0]),
-          rootBounds: rectObj([left, top, right - left, bottom - top])
+          intersectionRect: rectObj(p || [0, 0, 0, 0]),
+          rootBounds: rectObj(g ? g.slice(4, 8) : [0, 0, 0, 0])
         }));
       });
-      if (entries.length) callListener(function () { return self._cb.call(self, entries, self); }, self);
+    },
+    _deliver: function () {
+      var self = this, list = this.takeRecords();
+      if (list.length) callListener(function () { return self._cb.call(self, list, self); }, self);
     }
   });
   function IntersectionObserverEntry() { illegal(); }
@@ -2009,7 +2002,10 @@
     _check: function () {
       var entries = [];
       this._t.forEach(function (t) {
-        var r = N.rect(t.el) || [0, 0, 0, 0];
+        var r = N.rect(t.el);
+        // Nó que nenhum layout viu ainda: não é 0 × 0, é "ainda não sei".
+        if (!r && N.layoutState() < 2) return;
+        r = r || [0, 0, 0, 0];
         var key = r[2] + 'x' + r[3];
         if (t.last === key) return;
         t.last = key;
@@ -2044,7 +2040,9 @@
   }
   function runGeo() {
     lastGeoRun = N.now();
-    geoObservers.slice().forEach(function (o) { o._check(); });
+    var list = geoObservers.slice();
+    list.forEach(function (o) { o._check(); });
+    list.forEach(function (o) { if (o._deliver) o._deliver(); });
   }
   function onScrollGeo() {
     if (!geoObservers.length) return;

@@ -25,11 +25,35 @@ pub(crate) fn rect_of(_rt: &Runtime, id: NodeId) -> Option<BoxRect> {
 /// Caixa em coordenadas da janela (`getBoundingClientRect`).
 fn client_rect(s: &mut State, id: NodeId) -> Option<BoxRect> {
     s.geometry_used = true;
-    let mut b = rect_in_sync(s, id)?;
+    let b = rect_in_sync(s, id)?;
+    Some(to_window(s, id, b))
+}
+
+/// De coordenadas do documento para as da janela.
+fn to_window(s: &State, id: NodeId, mut b: BoxRect) -> BoxRect {
     if !b.fixed {
         let [dx, dy] = unlaid_scroll(s, id);
         b.x -= s.scroll.0 + dx;
         b.y -= s.scroll.1 + dy;
+    }
+    b
+}
+
+/// Como `getBoundingClientRect`, com as caixas do último layout (não pede um
+/// novo).
+pub(crate) fn shown_rect(s: &State, id: NodeId) -> Option<BoxRect> {
+    rect_in(s, id).map(|b| to_window(s, id, b))
+}
+
+/// [`shown_rect`] sem as bordas: a área que o `overflow` deixa ver.
+pub(crate) fn padding_box(s: &State, id: NodeId) -> Option<BoxRect> {
+    let mut b = shown_rect(s, id)?;
+    if let Some(st) = s.styles().and_then(|x| x.get(id)) {
+        let [t, r, btm, l] = [0, 1, 2, 3].map(|i| border(st, i));
+        b.x += l;
+        b.y += t;
+        b.w = (b.w - l - r).max(0.0);
+        b.h = (b.h - t - btm).max(0.0);
     }
     Some(b)
 }
