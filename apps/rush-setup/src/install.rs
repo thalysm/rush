@@ -105,6 +105,22 @@ fn in_use(exe: &Path) -> bool {
             .is_err_and(|e| e.raw_os_error() == Some(32) || e.raw_os_error() == Some(1224))
 }
 
+/// Por quanto tempo se insiste num arquivo ou pasta que outro programa
+/// (antivírus, indexador) segura por um instante.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 6 });
+
+/// Repete `f` até dar certo ou acabar a paciência.
+fn insist(mut f: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + PATIENCE;
+    while !f() {
+        if Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
 /// Instala ou atualiza. `stub`: este programa sem os arquivos.
 pub fn install(
     files: &[File],
@@ -115,7 +131,7 @@ pub fn install(
 ) -> Result<(), Error> {
     let exe = to.dir.join("rush.exe");
     let un = to.dir.join(UNINSTALLER);
-    if in_use(&exe) {
+    if !insist(|| !in_use(&exe)) {
         return Err(Error::InUse);
     }
     let old = Manifest::load(&to.dir).unwrap_or_default();
@@ -148,9 +164,13 @@ pub fn install(
         files: all.iter().map(|(n, _)| (*n).to_string()).collect(),
         shortcuts: Vec::new(),
     };
-    for gone in old.files.iter().filter(|f| !m.files.contains(f)) {
-        remove_file(&to.dir, gone);
-    }
+    let gone: Vec<String> = old
+        .files
+        .iter()
+        .filter(|f| !m.files.contains(f))
+        .cloned()
+        .collect();
+    remove_files(&to.dir, &gone, None);
     let link = rush_sys::Shortcut {
         name: "Rush".into(),
         exe: exe.clone(),
@@ -189,28 +209,46 @@ pub fn install(
     Ok(())
 }
 
-/// Apaga um arquivo da instalação e as subpastas que ficarem vazias.
-fn remove_file(dir: &Path, name: &str) -> bool {
-    let p = dir.join(name);
-    // O desinstalador original ainda pode estar fechando.
-    let until = Instant::now() + Duration::from_secs(5);
-    while let Err(e) = std::fs::remove_file(&p) {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            break;
+/// Apaga os arquivos da instalação e as subpastas que ficarem vazias.
+/// Devolve o que não deu para apagar.
+///
+/// `aside`: o desinstalador está rodando de dentro de `dir`. O Windows não
+/// apaga um programa aberto, mas deixa movê-lo: ele vai para essa pasta.
+fn remove_files(dir: &Path, files: &[String], aside: Option<&Path>) -> Vec<PathBuf> {
+    let mut left = Vec::new();
+    for name in files {
+        let p = dir.join(name);
+        let moved = |to: &Path| {
+            std::fs::create_dir_all(to).is_ok() && std::fs::rename(&p, to.join(name)).is_ok()
+        };
+        let gone = insist(|| {
+            aside.is_some_and(|to| name == UNINSTALLER && moved(to))
+                || match std::fs::remove_file(&p) {
+                    Ok(()) => true,
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                }
+        });
+        if !gone {
+            left.push(p);
         }
-        if Instant::now() > until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    let mut d = p.parent();
-    while let Some(x) = d.filter(|x| *x != dir && x.starts_with(dir)) {
-        if std::fs::remove_dir(x).is_err() {
-            break;
-        }
-        d = x.parent();
-    }
-    true
+    // Das mais fundas para as mais rasas.
+    let mut dirs: Vec<PathBuf> = files
+        .iter()
+        .flat_map(|f| Path::new(f).ancestors().skip(1))
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| dir.join(d))
+        .collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    dirs.dedup();
+    left.extend(dirs.into_iter().filter(|d| !remove_empty(d)));
+    left
+}
+
+/// Apaga a pasta, se está vazia. `false`: está, mas não deu.
+fn remove_empty(dir: &Path) -> bool {
+    let empty = || std::fs::read_dir(dir).is_ok_and(|mut l| l.next().is_none());
+    insist(|| std::fs::remove_dir(dir).is_ok() || !empty())
 }
 
 /// Há uma instalação nesta pasta?
@@ -219,10 +257,15 @@ pub fn is_installed_at(dir: &Path) -> bool {
 }
 
 /// Tira o que foi posto em `dir`. Devolve o que não deu para apagar.
-pub fn uninstall(dir: &Path, reg: &mut dyn Registry) -> Result<Vec<String>, Error> {
+/// `aside`: veja [`remove_files`].
+pub fn uninstall(
+    dir: &Path,
+    aside: Option<&Path>,
+    reg: &mut dyn Registry,
+) -> Result<Vec<PathBuf>, Error> {
     let m = Manifest::load(dir)
         .ok_or_else(|| Error::Other(format!("{} não tem o Rush instalado.", dir.display())))?;
-    if in_use(&dir.join("rush.exe")) {
+    if !insist(|| !in_use(&dir.join("rush.exe"))) {
         return Err(Error::InUse);
     }
     // Se outra cópia do Rush se registrou depois, os links são dela.
@@ -232,19 +275,36 @@ pub fn uninstall(dir: &Path, reg: &mut dyn Registry) -> Result<Vec<String>, Erro
     } else {
         register::remove_installed(reg)?;
     }
-    for p in &m.shortcuts {
-        let _ = std::fs::remove_file(p);
+    let mut files = m.files;
+    files.push(MANIFEST.into());
+    let mut left = remove_files(dir, &files, aside);
+    for p in m.shortcuts {
+        let gone = insist(|| {
+            std::fs::remove_file(&p)
+                .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true)
+        });
+        if !gone {
+            left.push(p);
+        }
     }
-    let left: Vec<String> = m
-        .files
-        .iter()
-        .filter(|f| !remove_file(dir, f))
-        .cloned()
-        .collect();
-    let _ = std::fs::remove_file(dir.join(MANIFEST));
     // Só sai se ficou vazia.
-    let _ = std::fs::remove_dir(dir);
+    if !remove_empty(dir) {
+        left.push(dir.to_path_buf());
+    }
     Ok(left)
+}
+
+/// Apaga a pasta de dados inteira.
+pub fn wipe(profile: &Path) -> Result<(), String> {
+    let mut error = None;
+    let gone = insist(|| {
+        error = std::fs::remove_dir_all(profile).err();
+        !profile.exists()
+    });
+    match error {
+        Some(e) if !gone => Err(format!("{}: {e}", profile.display())),
+        _ => Ok(()),
+    }
 }
 
 /// Pasta de dados do Rush, se é mesmo uma.
@@ -320,7 +380,10 @@ mod tests {
 
         // O que a pessoa pôs na pasta não é apagado.
         std::fs::write(to.dir.join("meu.txt"), "meu").unwrap();
-        assert_eq!(uninstall(&to.dir, &mut reg).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            uninstall(&to.dir, None, &mut reg).unwrap(),
+            Vec::<PathBuf>::new()
+        );
         assert!(reg.keys.is_empty(), "{}", reg.to_reg());
         let left: Vec<_> = std::fs::read_dir(&to.dir)
             .unwrap()
@@ -330,7 +393,52 @@ mod tests {
         assert!(!base.join("Menu/Rush.lnk").exists());
         assert!(!base.join("Área de trabalho/Rush.lnk").exists());
         // Não há mais instalação ali.
-        assert!(uninstall(&to.dir, &mut reg).is_err());
+        assert!(uninstall(&to.dir, None, &mut reg).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Um antivírus que abre um arquivo ou a pasta por um instante não deixa a
+    /// remoção pela metade; se ele não solta, o que ficou é dito.
+    #[cfg(windows)]
+    #[test]
+    fn insists_on_what_another_program_holds_and_says_what_stayed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DIRECTORY: u32 = 0x0200_0000; // FILE_FLAG_BACKUP_SEMANTICS
+        let base = std::env::temp_dir().join(format!("rush-preso-{}", std::process::id()));
+        for (what, forever) in [
+            ("rush.exe", false),
+            ("licenses", false),
+            ("", false),
+            ("licenses", true),
+        ] {
+            let _ = std::fs::remove_dir_all(&base);
+            let to = Places {
+                dir: base.join("Rush"),
+                start_menu: None,
+                desktop: None,
+            };
+            let mut reg = Simulated::default();
+            let files = [file("rush.exe", "um"), file("licenses/MIT.txt", "mit")];
+            install(&files, b"s", &to, "1", &mut reg).unwrap();
+            let hold = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 2)
+                .custom_flags(DIRECTORY)
+                .open(to.dir.join(what))
+                .unwrap();
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(PATIENCE.mul_f32(if forever { 4.0 } else { 0.4 }));
+                drop(hold);
+            });
+            let aside = base.join("fora");
+            let left = uninstall(&to.dir, Some(&aside), &mut reg).unwrap();
+            assert_eq!(to.dir.exists(), forever, "{what:?}");
+            // A pasta de fora não está vazia: só a presa entra na lista.
+            let stuck = forever.then(|| to.dir.join(what));
+            assert_eq!(left, stuck.into_iter().collect::<Vec<_>>(), "{what:?}");
+            assert!(aside.join(UNINSTALLER).is_file());
+            t.join().unwrap();
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -356,7 +464,7 @@ mod tests {
                 .unwrap();
             let r = install(&[file("rush.exe", "dois")], b"s", &to, "2", &mut reg);
             assert_eq!(r, Err(Error::InUse));
-            assert_eq!(uninstall(&to.dir, &mut reg), Err(Error::InUse));
+            assert_eq!(uninstall(&to.dir, None, &mut reg), Err(Error::InUse));
             drop(hold);
             assert_eq!(std::fs::read(to.dir.join("rush.exe")).unwrap(), b"um");
         }
@@ -370,7 +478,7 @@ mod tests {
             ),
         )
         .unwrap();
-        uninstall(&to.dir, &mut reg).unwrap();
+        uninstall(&to.dir, None, &mut reg).unwrap();
         assert!(outside.is_file());
         assert!(!to.dir.exists());
         assert!(!is_profile(&base));

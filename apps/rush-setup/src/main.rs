@@ -259,15 +259,23 @@ fn close_rush() -> bool {
 
 fn uninstall(a: &Args) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = match &a.from {
-        Some(d) => d.clone(),
+    // A pasta não pode ser apagada enquanto for a deste processo.
+    let _ = std::env::set_current_dir(std::env::temp_dir());
+    let (dir, aside) = match &a.from {
+        Some(d) => (d.clone(), None),
         None => {
             let d = me.parent().ok_or("sem pasta")?.to_path_buf();
             if !install::is_installed_at(&d) {
                 return Err(format!("{} não tem o Rush instalado.", d.display()));
             }
-            // Um programa não se apaga enquanto roda: continua de uma cópia.
-            return from_copy(&me, &d, a);
+            // Um programa não se apaga enquanto roda. No mesmo disco dá para
+            // movê-lo, e o código de saída é o da remoção; em outro, ela
+            // continua de uma cópia.
+            let tmp = std::env::temp_dir().join(format!("rush-desinstalar-{}", std::process::id()));
+            if drive(&tmp) != drive(&d) {
+                return from_copy(&me, &d, &tmp, a);
+            }
+            (d, Some(tmp))
         }
     };
     let profile = install::profile_dir();
@@ -280,7 +288,7 @@ fn uninstall(a: &Args) -> Result<(), String> {
     }
     let mut reg = register::current()?;
     let left = loop {
-        match install::uninstall(&dir, &mut *reg) {
+        match install::uninstall(&dir, aside.as_deref(), &mut *reg) {
             Ok(l) => break l,
             Err(Error::InUse) if !a.silent => {
                 #[cfg(windows)]
@@ -292,20 +300,23 @@ fn uninstall(a: &Args) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         }
     };
+    if let Some(tmp) = &aside {
+        clean_later(tmp);
+    }
     register::announce();
     if !register::simulated() {
         let _ = rush_sys::clear_jump_list(rush_sys::APP_ID);
     }
     if wipe {
         if let Some(p) = profile {
-            std::fs::remove_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            install::wipe(&p)?;
         }
     }
     if !left.is_empty() {
+        let left: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
         return Err(format!(
-            "O Rush saiu, mas estes arquivos ficaram em {}: {}",
-            dir.display(),
-            left.join(", ")
+            "O Rush saiu do Windows, mas outro programa está usando isto, que ficou no disco:\n{}",
+            left.join("\n")
         ));
     }
     if !a.silent {
@@ -347,16 +358,21 @@ fn confirm_uninstall(_profile: Option<&Path>) -> Option<bool> {
     None
 }
 
-/// Copia o desinstalador para uma pasta temporária e continua de lá. A cópia
-/// se apaga no fim, por um `cmd` que espera ela fechar.
-fn from_copy(me: &Path, dir: &Path, a: &Args) -> Result<(), String> {
-    let tmp = std::env::temp_dir().join(format!("rush-desinstalar-{}", std::process::id()));
+/// O disco de um caminho (`C:`).
+fn drive(p: &Path) -> Option<std::ffi::OsString> {
+    let c = p.components().next()?;
+    Some(c.as_os_str().to_ascii_lowercase())
+}
+
+/// Copia o desinstalador para a pasta temporária `tmp` e continua de lá. A
+/// cópia se apaga no fim, por um `cmd` que espera ela fechar.
+fn from_copy(me: &Path, dir: &Path, tmp: &Path, a: &Args) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", tmp.display());
-    std::fs::create_dir_all(&tmp).map_err(err)?;
+    std::fs::create_dir_all(tmp).map_err(err)?;
     let copy = tmp.join("desinstalar.exe");
     std::fs::copy(me, &copy).map_err(err)?;
     let mut c = std::process::Command::new(&copy);
-    c.current_dir(&tmp).args(["--uninstall", "--from"]).arg(dir);
+    c.current_dir(tmp).args(["--uninstall", "--from"]).arg(dir);
     if a.silent {
         c.arg("--silent");
     }
@@ -364,11 +380,11 @@ fn from_copy(me: &Path, dir: &Path, a: &Args) -> Result<(), String> {
         c.arg("--apagar-dados");
     }
     c.spawn().map_err(err)?;
-    clean_later(&tmp);
+    clean_later(tmp);
     Ok(())
 }
 
-/// Apaga a pasta da cópia quando ela fechar.
+/// Apaga a pasta do desinstalador quando ele fechar.
 #[cfg(windows)]
 fn clean_later(tmp: &Path) {
     use std::os::windows::process::CommandExt;
