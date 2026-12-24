@@ -140,11 +140,12 @@ pub fn run_for_shot(
     loader: Arc<dyn ResourceLoader>,
     w: f32,
     h: f32,
-    m: std::rc::Rc<dyn TextMeasurer>,
+    m: std::rc::Rc<rush_text::Fonts>,
     opts: &ShotOptions,
 ) -> String {
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(opts.budget_ms);
+    let fonts_from = loader.clone();
     let port = Arc::new(ShotPort {
         client: SHOT_CLIENT,
     });
@@ -206,6 +207,21 @@ pub fn run_for_shot(
         phase("timers");
         web.run_animation_frame(page);
         phase("quadro");
+        // As fontes que os scripts pedem chegam na hora: aqui não há tela
+        // esperando.
+        let work = web.take_font_work(page);
+        if !work.loads.is_empty() {
+            let owner = crate::webfonts::owner(0, 0);
+            let got = rush_engine::fetch_fonts(&work.loads, &*fonts_from);
+            let done = crate::webfonts::register(&m, owner, got);
+            let failed: Vec<_> = work
+                .loads
+                .iter()
+                .map(|r| (r.key(), false))
+                .filter(|f| !done.iter().any(|d| d.0 == f.0))
+                .collect();
+            web.fonts_settled(done.into_iter().chain(failed));
+        }
         for n in web.take_nav_requests() {
             navs.push(match n {
                 NavRequest::Load { url, .. } => url,

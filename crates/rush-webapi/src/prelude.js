@@ -3319,6 +3319,7 @@
       callListener(function () { return o._cb.call(o, recs, o); }, o);
     },
     afterLayout: afterLayout,
+    fontsChanged: fontsChanged,
     resourceTimings: perfPull,
     idleDeadline: idleDeadline,
     workerDispatch: workerDispatch,

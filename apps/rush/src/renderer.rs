@@ -500,8 +500,9 @@ enum Event {
     Fonts {
         nav: u64,
         fonts: Vec<WebFont>,
-        /// Pedidas depois da carga ([`Renderer::queue_dynamic_images`]).
-        dynamic: bool,
+        /// Todas as de um pedido feito depois da carga
+        /// ([`Renderer::fetch_fonts`]): as que faltam aqui falharam.
+        asked: Option<Vec<String>>,
     },
     /// Um desenho de outro arquivo (`None`: acabaram os pedidos).
     Sprite {
@@ -558,6 +559,7 @@ mod breathe;
 mod debug;
 mod devtools;
 mod filter;
+mod fontset;
 mod frames;
 mod history;
 mod inspect;
@@ -597,6 +599,8 @@ struct PageState {
     requested_images: HashSet<String>,
     /// Buscas em segundo plano de imagens dinâmicas em andamento.
     pending_images: usize,
+    /// Fontes pedidas com a página que ainda não chegaram.
+    first_fonts: HashSet<String>,
     /// Cache LRU (48 MiB) de imagens decodificadas + metadados para re-decodificar.
     image_store: ImageStore,
     /// Controle de cadência da sincronização de imagens do viewport.
@@ -1268,6 +1272,7 @@ impl Renderer {
             self.maybe_frame();
             self.share.frame(t1.elapsed() + (t_js - t0));
             self.fill_tick();
+            self.queue_fonts();
             self.queue_dynamic_images();
             if let Some(pr) = self.profile.as_mut() {
                 pr.js += t1 - t_js;
@@ -1505,30 +1510,11 @@ impl Renderer {
                 }
             }
             Event::Anim(r) => self.anims.ready(r),
-            Event::Fonts {
-                nav,
-                fonts,
-                dynamic,
-            } => {
-                if let Some(p) = self.page.as_mut().filter(|_| nav == self.nav) {
-                    if dynamic {
-                        p.pending_images = p.pending_images.saturating_sub(1);
-                    }
-                    let n = webfonts::register(&self.fonts, p.font_owner, fonts);
-                    if n > 0 {
-                        p.page.stats.fonts += n;
-                        if let Some(js) = p.js.as_mut() {
-                            js.web().layout_inputs_changed();
-                        }
-                        if let Some(l) = p.live.as_mut() {
-                            l.invalidate();
-                        }
-                    }
-                }
-            }
+            Event::Fonts { nav, fonts, asked } => self.fonts_arrived(nav, fonts, asked),
             Event::Sprite { nav, got } => self.sprite_arrived(nav, got),
             Event::LoadDone { nav } => {
                 if nav == self.nav {
+                    self.first_fonts_done();
                     self.loaded_nav = nav;
                     if let Some(a) = self.page.as_mut().and_then(|p| p.aim.as_mut()) {
                         a.loaded();
@@ -2102,7 +2088,8 @@ impl Renderer {
         requested_images.extend(page.images.keys().map(|k| k.to_string()));
         let font_owner = webfonts::owner(0, nav);
         let t0 = Instant::now();
-        page.stats.fonts = webfonts::register(&self.fonts, font_owner, fonts);
+        let early = webfonts::register(&self.fonts, font_owner, fonts);
+        page.stats.fonts = early.iter().filter(|f| f.1).count();
         page.stats.font_ms += t0.elapsed().as_millis() as u32;
         self.fonts.retain_owners(|o| o == font_owner);
         let privileged = !error && crate::privileged::is_privileged(&page.url);
@@ -2206,6 +2193,7 @@ impl Renderer {
             images_dirty: has_js,
             requested_images,
             pending_images: 0,
+            first_fonts: HashSet::new(),
             image_store: ImageStore::default(),
             last_image_sync_y: None,
             last_image_sync_at: Instant::now(),
@@ -2240,6 +2228,7 @@ impl Renderer {
                 p.image_store.insert_fetched(item, &mut p.page.images);
             }
         }
+        self.first_fonts_asked(early);
         self.hover_link = None;
         self.full = true;
         if let Some(data) = pdf {
@@ -2389,29 +2378,7 @@ impl Renderer {
         if !webfonts::disabled() {
             let styles = p.live.as_ref().map(Live::styles);
             let fonts = p.page.font_requests_unseen(styles, &p.requested_images);
-            if !fonts.is_empty() {
-                p.requested_images.extend(fonts.iter().map(|f| f.key()));
-                p.pending_images += 1;
-                let nav = self.nav;
-                let loader = self.loader.clone();
-                let tx = self.tx.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("rush-dyn-fonts".into())
-                    .spawn(move || {
-                        let fonts = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            rush_engine::fetch_fonts(&fonts, &*loader)
-                        }))
-                        .unwrap_or_default();
-                        let _ = tx.send(Event::Fonts {
-                            nav,
-                            fonts,
-                            dynamic: true,
-                        });
-                    });
-                if spawned.is_err() {
-                    p.pending_images = p.pending_images.saturating_sub(1);
-                }
-            }
+            self.fetch_fonts(fonts);
         }
         self.queue_sprites();
         let Some(p) = self.page.as_mut() else { return };
@@ -4642,7 +4609,7 @@ fn load(
                 Fetch::Late(f) => Event::Fonts {
                     nav,
                     fonts: vec![f],
-                    dynamic: false,
+                    asked: None,
                 },
                 Fetch::Images(images) => Event::Images {
                     nav,
@@ -5113,6 +5080,7 @@ mod tests {
             images_dirty: false,
             requested_images: HashSet::new(),
             pending_images: 0,
+            first_fonts: HashSet::new(),
             image_store: ImageStore::default(),
             last_image_sync_y: None,
             last_image_sync_at: Instant::now(),

@@ -1,5 +1,5 @@
 //! O que a página enxerga das próprias buscas: `performance` com os pedidos
-//! de rede.
+//! de rede e `document.fonts` com as fontes.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -57,6 +57,7 @@ fn open(html: &str) -> (Page, WebRuntime) {
 
 fn settle(page: &mut Page, web: &mut WebRuntime) {
     for _ in 0..200 {
+        web.set_boxes(page, 0.0, Default::default(), &[]);
         web.run_tasks(page, Duration::from_millis(50));
         web.run_timers(page);
         web.run_animation_frame(page);
@@ -128,4 +129,82 @@ fn a_timer_does_not_overtake_an_answer_that_came_before_it() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(eval(&mut page, &mut web, "n"), "1000000000");
+}
+
+/// Entrega ao conjunto o fim de tudo o que foi pedido, com `ok`.
+fn finish_fonts(page: &mut Page, web: &mut WebRuntime, ok: bool) -> Vec<String> {
+    let work = web.take_font_work(page);
+    let keys: Vec<String> = work.loads.iter().map(|r| r.key()).collect();
+    web.fonts_settled(keys.iter().map(|k| (k.clone(), ok)));
+    settle(page, web);
+    keys
+}
+
+#[test]
+fn document_fonts_follow_the_real_loads() {
+    let (mut page, mut web) = open(
+        "<style>@font-face{font-family:K;src:url(k.ttf)}@font-face{font-family:K;font-weight:700;src:url(b.ttf)}</style>
+         <script>F = document.fonts; log = []; for (const t of ['loading', 'loadingdone', 'loadingerror']) F.addEventListener(t, e => log.push(t + e.fontfaces.length));
+         F.ready.then(s => { pronto = s === F })</script>",
+    );
+    for (js, want) in [
+        ("F.size + ' ' + [...F].map(f => f.family + f.weight + f.status).join()", "2 Knormalunloaded,Kboldunloaded"),
+        ("F instanceof FontFaceSet && [...F][0] === [...F][0] && [...F][0] instanceof FontFace", "true"),
+        ("pronto + F.status", "trueloaded"),
+        // Fonte que a página não declara não tem o que esperar.
+        ("F.check('12px K') + ',' + F.check('12px Arial')", "false,true"),
+        ("F.load('12px K', 'a').then(l => { got = l.map(f => f.weight + f.status).join() }); F.load('nada disso').catch(e => { bad = e.name }); 0", "0"),
+        ("[...F][0].status", "loading"),
+    ] {
+        assert_eq!(eval(&mut page, &mut web, js), want, "{js}");
+    }
+    settle(&mut page, &mut web);
+    assert_eq!(
+        eval(&mut page, &mut web, "F.status + bad"),
+        "loadingSyntaxError"
+    );
+    let keys = finish_fonts(&mut page, &mut web, true);
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].contains("https://site.test/k.ttf"), "{keys:?}");
+    for (js, want) in [
+        ("got", "normalloaded"),
+        (
+            "F.check('12px K') + ',' + F.check('bold 12px K') + ',' + F.status",
+            "true,false,loaded",
+        ),
+        ("log.join()", "loading0,loadingdone1"),
+    ] {
+        assert_eq!(eval(&mut page, &mut web, js), want, "{js}");
+    }
+}
+
+#[test]
+fn script_faces_enter_the_page() {
+    let (mut page, mut web) = open("");
+    let js = "z = new FontFace('Z', 'url(z.ttf)', { weight: '100 900', display: 'swap' }); z.load().catch(e => { erro = e.name }); z.weight + z.display + z.status";
+    assert_eq!(eval(&mut page, &mut web, js), "100 900swaploading");
+    assert_eq!(finish_fonts(&mut page, &mut web, false).len(), 1);
+    assert_eq!(
+        eval(&mut page, &mut web, "z.status + erro"),
+        "errorNetworkError"
+    );
+    // Só depois do `add` ela vale para o texto.
+    assert!(page.script_faces.is_empty());
+    let js = "y = new FontFace('Y', new Uint8Array(4)); document.fonts.add(y).add(y); y.loaded.then(() => { veio = 1 }); document.fonts.size + y.status";
+    assert_eq!(eval(&mut page, &mut web, js), "1loading");
+    finish_fonts(&mut page, &mut web, true);
+    assert_eq!(page.script_faces.len(), 1);
+    assert_eq!(eval(&mut page, &mut web, "veio + y.status"), "1loaded");
+    let js =
+        "document.fonts.delete(y) + ',' + document.fonts.delete(y) + ',' + document.fonts.has(y)";
+    assert_eq!(eval(&mut page, &mut web, js), "true,false,false");
+    let work = web.take_font_work(&mut page);
+    assert_eq!(
+        (work.dropped.len(), page.script_faces.len(), work.changed),
+        (1, 0, true)
+    );
+    let js = "f = new FontFace('X', 'isto nao'); f.loaded.catch(e => { ruim = e.name }); f.status";
+    assert_eq!(eval(&mut page, &mut web, js), "error");
+    settle(&mut page, &mut web);
+    assert_eq!(eval(&mut page, &mut web, "ruim"), "SyntaxError");
 }

@@ -1481,6 +1481,7 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
     crate::net::install(rt, n);
     crate::mse::install(rt, n);
     crate::intersect::install(rt, n);
+    crate::fontset::install(rt, n);
     crate::eme::install(rt, n);
     crate::canvas::install(rt, n);
     crate::webgl::install(rt, n);

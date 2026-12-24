@@ -25,17 +25,20 @@ pub fn owner(tab: u64, seq: u64) -> u64 {
     (tab << 24) ^ (seq & 0xFF_FFFF)
 }
 
-/// Registra as fontes carregadas; devolve quantas entraram.
-pub fn register(fonts: &Fonts, owner: u64, list: Vec<WebFont>) -> usize {
+/// Registra as fontes carregadas; devolve a chave de cada uma e se ela
+/// entrou.
+pub fn register(fonts: &Fonts, owner: u64, list: Vec<WebFont>) -> Vec<(String, bool)> {
     list.into_iter()
-        .map(|f| match f.data {
-            FontData::Sfnt(bytes) => fonts.register_web_font(owner, &f.desc, bytes),
-            FontData::Local(names) => names
-                .iter()
-                .any(|n| fonts.register_local_font(owner, &f.desc, n)),
+        .map(|f| {
+            let ok = match f.data {
+                FontData::Sfnt(bytes) => fonts.register_web_font(owner, &f.desc, bytes),
+                FontData::Local(names) => names
+                    .iter()
+                    .any(|n| fonts.register_local_font(owner, &f.desc, n)),
+            };
+            (f.key, ok)
         })
-        .filter(|&ok| ok)
-        .count()
+        .collect()
 }
 
 /// O que a busca em segundo plano produz, na ordem de chegada.

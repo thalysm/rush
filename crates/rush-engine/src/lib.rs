@@ -381,6 +381,26 @@ pub struct FontRequest {
 }
 
 impl FontRequest {
+    /// O pedido de um `@font-face`, já com as URLs absolutas. `None`: nenhuma
+    /// das origens dele serve aqui.
+    pub fn new(ff: &rush_css::FontFace, document: &str) -> Option<FontRequest> {
+        let source = best_source(&ff.src)?;
+        let mut desc = FaceDescriptor::new(rush_gfx::family::id(&ff.family));
+        desc.weight = ff.weight.unwrap_or((400, 400));
+        desc.italic = ff.italic;
+        desc.ranges = rush_font::UnicodeRanges::new(ff.unicode_range.clone());
+        desc.size_adjust = ff.size_adjust.unwrap_or(1.0);
+        desc.ascent_override = ff.ascent_override;
+        desc.descent_override = ff.descent_override;
+        desc.line_gap_override = ff.line_gap_override;
+        Some(FontRequest {
+            desc,
+            source,
+            display: ff.display,
+            referrer: Some(document.to_string()),
+        })
+    }
+
     /// Identifica o pedido entre os já feitos pela página. O prefixo deixa
     /// guardar no mesmo conjunto das chaves de imagens.
     pub fn key(&self) -> String {
@@ -399,6 +419,8 @@ pub enum FontData {
 /// Uma face carregada.
 #[derive(Clone, Debug)]
 pub struct WebFont {
+    /// O pedido que a trouxe ([`FontRequest::key`]).
+    pub key: String,
     pub desc: FaceDescriptor,
     pub data: FontData,
     pub display: FontDisplay,
@@ -406,6 +428,27 @@ pub struct WebFont {
     pub transfer: usize,
     /// Tempo de decodificação (WOFF/WOFF2 → sfnt), em µs.
     pub decode_us: u32,
+}
+
+/// Quais de `faces` desenham `text` com as famílias, o peso e o estilo
+/// pedidos (índices), como na escolha das fontes da página.
+pub fn matching_faces(
+    faces: &[&FaceDescriptor],
+    want: &rush_gfx::FontSpec,
+    text: &str,
+) -> Vec<usize> {
+    let mut chars = CharSet::new();
+    text.chars().for_each(|c| chars.insert(c));
+    let mut out = Vec::new();
+    for fam in want.families.iter().copied().take_while(|&f| f != 0) {
+        let of = faces.iter().enumerate().filter(|(_, f)| f.family == fam);
+        for i in rush_font::face::select(of.map(|(i, f)| (i, *f)), want.weight, want.italic) {
+            if chars.any_in(faces[i].ranges.ranges()) && !out.contains(&i) {
+                out.push(i);
+            }
+        }
+    }
+    out
 }
 
 /// Conjunto de pontos de código presentes na página.
@@ -513,6 +556,7 @@ pub fn fetch_fonts_each(
         let url = match &r.source {
             FontSource::Local(n) => {
                 return Some(WebFont {
+                    key: r.key(),
                     desc: r.desc.clone(),
                     data: FontData::Local(n.clone()),
                     display: r.display,
@@ -524,6 +568,8 @@ pub fn fetch_fonts_each(
         };
         let bytes = if url.starts_with("data:") {
             decode_data_uri(url)?.0
+        } else if let Some(r) = blob::resource(url) {
+            r.ok()?.body
         } else {
             let req = Request::font(url, r.referrer.as_deref());
             let res = loader.request(&req).ok()?;
@@ -539,6 +585,7 @@ pub fn fetch_fonts_each(
             return None;
         }
         Some(WebFont {
+            key: r.key(),
             desc: r.desc.clone(),
             data: FontData::Sfnt(sfnt),
             display: r.display,
@@ -588,6 +635,8 @@ pub struct Page {
     pub stats: LoadStats,
     pub images: Images,
     pub frames: rush_layout::Frames,
+    /// Faces que os scripts puseram em `document.fonts`.
+    pub script_faces: Vec<rush_css::FontFace>,
     /// O documento é uma imagem aberta direto: o arquivo dela.
     pub doc_image: Option<FetchedImage>,
     base: String,
@@ -614,6 +663,7 @@ impl Page {
             stats: LoadStats::default(),
             images: Images::new(),
             frames: Default::default(),
+            script_faces: Vec::new(),
             doc_image: None,
             base: String::new(),
             encoding: &encoding::UTF_8,
@@ -679,6 +729,7 @@ impl Page {
             ..Default::default()
         };
         let mut page = Page {
+            script_faces: Vec::new(),
             url: url.to_string(),
             title,
             status: 200,
@@ -812,6 +863,7 @@ impl Page {
     ) -> Vec<FontRequest> {
         // Tudo já pedido, ou nada a pedir: nem percorre o documento.
         let faces: usize = self.sheets.iter().map(|s| s.font_faces.len()).sum();
+        let faces = faces + self.script_faces.len();
         if faces == 0 || seen.iter().filter(|k| k.starts_with("font:")).count() >= faces {
             return Vec::new();
         }
@@ -830,26 +882,14 @@ impl Page {
             dark: rush_css::prefers_dark(),
         };
         // Todas as faces, na ordem das folhas.
-        let mut faces: Vec<(FaceDescriptor, FontSource, FontDisplay)> = Vec::new();
-        for sheet in &self.sheets {
-            for ff in &sheet.font_faces {
-                if ff.media.as_ref().is_some_and(|m| !m.matches(&env)) {
-                    continue;
-                }
-                let Some(source) = best_source(&ff.src) else {
-                    continue;
-                };
-                let mut desc = FaceDescriptor::new(rush_gfx::family::id(&ff.family));
-                desc.weight = ff.weight.unwrap_or((400, 400));
-                desc.italic = ff.italic;
-                desc.ranges = rush_font::UnicodeRanges::new(ff.unicode_range.clone());
-                desc.size_adjust = ff.size_adjust.unwrap_or(1.0);
-                desc.ascent_override = ff.ascent_override;
-                desc.descent_override = ff.descent_override;
-                desc.line_gap_override = ff.line_gap_override;
-                faces.push((desc, source, ff.display));
-            }
-        }
+        let faces: Vec<FontRequest> = self
+            .sheets
+            .iter()
+            .flat_map(|s| &s.font_faces)
+            .filter(|f| f.media.as_ref().map_or(true, |m| m.matches(&env)))
+            .chain(&self.script_faces)
+            .filter_map(|f| FontRequest::new(f, &self.url))
+            .collect();
         if faces.is_empty() {
             return Vec::new();
         }
@@ -912,10 +952,10 @@ impl Page {
                 let of_family = faces
                     .iter()
                     .enumerate()
-                    .filter(|(_, f)| f.0.family == fam)
-                    .map(|(i, f)| (i, &f.0));
+                    .filter(|(_, f)| f.desc.family == fam)
+                    .map(|(i, f)| (i, &f.desc));
                 for i in rush_font::face::select(of_family, weight, italic) {
-                    if chars.any_in(faces[i].0.ranges.ranges()) {
+                    if chars.any_in(faces[i].desc.ranges.ranges()) {
                         wanted[i] = true;
                     }
                 }
@@ -925,12 +965,7 @@ impl Page {
             .into_iter()
             .zip(wanted)
             .filter(|(_, w)| *w)
-            .map(|((desc, source, display), _)| FontRequest {
-                desc,
-                source,
-                display,
-                referrer: Some(self.url.clone()),
-            })
+            .map(|(r, _)| r)
             .collect();
         // Mesma URL e descritores repetidos (folha incluída duas vezes).
         let mut seen = HashSet::new();

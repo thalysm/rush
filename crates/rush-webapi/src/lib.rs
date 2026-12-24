@@ -34,6 +34,7 @@ mod edit;
 mod embedder;
 mod eme;
 mod fields;
+mod fontset;
 pub mod frames;
 mod geom;
 pub mod idna;
@@ -74,6 +75,7 @@ use rush_style::{Position, StyleContext};
 
 pub use autofill::{Polled, Visible};
 pub use fields::PickerAsk;
+pub use fontset::FontWork;
 pub use platform::{Inbox, PlatformPort, PlatformReply};
 pub use rush_ipc::{PVal, PermissionKind, PermissionState};
 /// Contadores de desempenho do motor JS (parser, compilador, coletor).
@@ -502,6 +504,9 @@ impl WebRuntime {
             crate::worker::poll(rt);
             crate::platform::poll(rt);
             let mut n = 0;
+            if with(|s| std::mem::take(&mut s.fonts.news)) {
+                dom::call_hook(rt, "fontsChanged", &[]);
+            }
             if with(|s| std::mem::take(&mut s.after_layout_pending)) {
                 dom::call_hook(rt, "afterLayout", &[]);
             }
@@ -677,6 +682,7 @@ impl WebRuntime {
         if !s.tasks.is_empty()
             || !s.box_scrolled.is_empty()
             || s.after_layout_pending
+            || s.fonts.news
             || s.platform.has_work()
         {
             return Some(now);
@@ -780,6 +786,27 @@ impl WebRuntime {
     /// chegada das imagens `keys`.
     pub fn images_arrived(&mut self, page: &Page, keys: &std::collections::HashSet<String>) {
         geom::images_arrived(self.st_mut(), &page.doc, keys);
+    }
+
+    /// O embutidor começou a buscar as fontes `keys`
+    /// ([`rush_engine::FontRequest::key`]).
+    pub fn fonts_loading(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.st_mut().fonts.loading(keys);
+    }
+
+    /// Terminou a busca de fontes: a chave de cada uma e se ela serviu.
+    pub fn fonts_settled(&mut self, list: impl IntoIterator<Item = (String, bool)>) {
+        self.st_mut().fonts.settled(list);
+    }
+
+    /// O que os scripts pediram a `document.fonts` desde a última pergunta.
+    pub fn take_font_work(&mut self, page: &mut Page) -> FontWork {
+        let f = &mut self.st_mut().fonts;
+        let work = f.take_work();
+        if work.changed {
+            page.script_faces = f.script_faces();
+        }
+        work
     }
 
     /// Valores animados neste quadro, para o `getComputedStyle`.

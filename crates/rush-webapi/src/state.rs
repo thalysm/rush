@@ -588,6 +588,7 @@ pub(crate) struct State {
     pub sheets: Vec<Stylesheet>,
     pub url: Url,
     pub loader: Arc<dyn ResourceLoader>,
+    pub(crate) fonts: crate::fontset::FontSet,
     /// Pedidos terminados que o JS ainda não viu (`performance`).
     pub(crate) timings: Vec<rush_engine::FetchTiming>,
     /// Objeto JS de cada nó (identidade: o mesmo objeto sempre).
@@ -893,6 +894,7 @@ impl State {
             url,
             loader,
             timings: Vec::new(),
+            fonts: Default::default(),
             wrappers: Vec::new(),
             detached_wrapped: 0,
             protos: Vec::new(),

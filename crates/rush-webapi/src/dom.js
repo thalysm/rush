@@ -1100,38 +1100,7 @@
   });
   var implementation = Object.create(DOMImplementation.prototype);
 
-  // Conjunto de fontes: as carregadas por @font-face são do navegador; as
-  // criadas com `FontFace` ainda não são desenhadas.
-  var fonts = Object.create(ETP);
-  var fontSet = new Set();
-  getter(fonts, 'status', function () { return 'loaded'; });
-  getter(fonts, 'size', function () { return fontSet.size; });
-  methods(fonts, {
-    check: function () { return true; },
-    load: function () { return resolved([]); },
-    add: function (f) { fontSet.add(f); return this; },
-    delete: function (f) { return fontSet.delete(f); },
-    clear: function () { fontSet.clear(); },
-    has: function (f) { return fontSet.has(f); },
-    forEach: function (fn, t) { fontSet.forEach(function (f) { fn.call(t, f, f, fonts); }); },
-    values: function () { return fontSet.values(); },
-    keys: function () { return fontSet.values(); },
-    entries: function () { return fontSet.entries(); }
-  });
-  def(fonts, Symbol.iterator, fonts.values);
-  def(fonts, 'ready', resolved(fonts));
-  function FontFace(family, src, desc) {
-    this.family = String(family); this.status = 'unloaded';
-    var d = desc || {};
-    this.style = d.style || 'normal'; this.weight = d.weight || 'normal'; this.stretch = d.stretch || 'normal';
-    this.unicodeRange = d.unicodeRange || 'U+0-10FFFF'; this.display = d.display || 'auto';
-    this.featureSettings = d.featureSettings || 'normal';
-    var self = this;
-    def(this, 'loaded', new Promise(function (res) { def(self, '__res', res); }));
-    if (typeof src !== 'string') this.load();
-  }
-  def(FontFace.prototype, 'load', function () { this.status = 'loaded'; this.__res(this); return this.loaded; });
-  G.FontFace = FontFace;
+  // @dom:fontes@ (fonts.js: FontFace e document.fonts; ver build.rs)
   if (G.HTMLScriptElement) methods(G.HTMLScriptElement, {
     supports: function (type) { var t = String(type); return t === 'classic' || t === 'module' || t === 'importmap'; }
   });
