@@ -182,6 +182,24 @@ fn clique_vai_para_o_ancestral_comum_e_conta() {
 }
 
 #[test]
+fn which_conta_os_botoes_a_partir_de_um() {
+    let mut a = Aba::new(
+        "<body style='margin:0;height:300px'><script>var ordem = [];
+        for (const t of ['mousemove', 'mousedown', 'mouseup', 'click'])
+          addEventListener(t, e => ordem.push(t + e.which));</script>",
+    );
+    a.layout();
+    a.mover(5.0, 5.0);
+    a.descer(5.0, 5.0);
+    a.mover(9.0, 5.0);
+    a.subir(9.0, 5.0);
+    assert_eq!(
+        a.anotado(),
+        "mousemove0 mousedown1 mousemove1 mouseup1 click1"
+    );
+}
+
+#[test]
 fn quem_captura_o_ponteiro_recebe_tudo_ate_soltar() {
     let mut a = Aba::new(CAIXAS);
     a.layout();

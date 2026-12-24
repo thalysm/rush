@@ -218,6 +218,8 @@
     movementX: 0, movementY: 0
   }));
   var MEP = MouseEvent.prototype;
+  // O botão contado a partir de 1; num movimento, só se houver um apertado.
+  getter(MEP, 'which', function () { return /move$/.test(this.type) && !this._buttons ? 0 : this._button + 1; });
   getter(MEP, 'pageX', function () { return this._clientX + G.scrollX; });
   getter(MEP, 'pageY', function () { return this._clientY + G.scrollY; });
   getter(MEP, 'x', function () { return this._clientX; });
