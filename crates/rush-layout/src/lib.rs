@@ -2000,15 +2000,17 @@ impl<'a> Lay<'a> {
         // `z-index` também vale para itens flex e grid não posicionados.
         let z = s.z_index.filter(|_| positioned || self.is_flex_item(node));
         // Transformações, filtros, modos de mistura e máscaras criam contexto
-        // de empilhamento, assim como elementos que o motor vai animar (como
-        // `will-change`).
+        // de empilhamento, assim como elementos que o motor está animando. A
+        // camada só de prontidão sobe o elemento, mas quem tem `z-index`
+        // dentro dele continua no contexto de fora.
         let blend = s.blend != Blend::Normal;
         let masked = s.mask.as_ref().is_some_and(|m| m.is_active());
         let clipped = s.ext.as_ref().is_some_and(|e| e.clip_path.is_some());
         let effects =
-            s.has_transform() || s.has_filter() || blend || s.will_animate || masked || clipped;
+            s.has_transform() || s.has_filter() || blend || s.anim_stacks || masked || clipped;
         let stacks = s.stacks();
-        let lift = positioned || z.is_some() || s.opacity < 1.0 || stacks || effects;
+        let lift =
+            positioned || z.is_some() || s.opacity < 1.0 || stacks || effects || s.will_animate;
         let ctx = z.is_some()
             || s.opacity < 1.0
             || stacks
