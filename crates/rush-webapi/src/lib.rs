@@ -49,6 +49,7 @@ mod platform;
 mod ranges;
 mod rendered;
 mod resolved;
+mod restore;
 mod scripts;
 mod select;
 mod sheets;
