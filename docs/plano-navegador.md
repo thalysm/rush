@@ -125,7 +125,7 @@ Este documento registra o plano de execução para tornar o navegador Rush funci
 ## Expansão Pós-Plano (Logo, Desempenho 60Hz & 3 Tópicos Funcionais)
 
 ### Wave A + A.2 — Logo SVG, Rolagem 60Hz & Animações Rápidas `[x] Concluída`
-- **Logo SVG (`rush-logo.svg`)**: rasterizado via `rush_svg` para o ícone da janela/barra de tarefas (`winit::window::Icon::from_rgba`), cabeçalho da barra lateral (`ui.rs`/`app.rs`) e `about:home` (`internal.rs`).
+- **Logo SVG (`rush-logo.svg`)**: rasterizado via `rush_svg` para o ícone da janela/barra de tarefas (`winit::window::Icon::from_rgba`), cabeçalho da barra lateral (`ui.rs`/`app.rs`) e `about:home` (`newtab.rs`).
 - **Otimizações de rolagem e animação**:
   - `opt-level = 3` em `[profile.dev.package.*]` para `rush-paint`, `rush-layout`, `rush-style`, `rush-gfx`, `rush-js`, `rush-svg`.
   - `sync_viewport_images()` com *gating* (`>= 160 px` ou `>= 120 ms` / carga inicial / `Visibility(true)`) e decodificação `image_store` movida para thread de fundo (`RestoreTask`).

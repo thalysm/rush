@@ -31,6 +31,7 @@ mod media;
 mod mse_player;
 mod navlog;
 mod netlog;
+mod newtab;
 mod notify;
 mod omnibox;
 #[cfg(windows)]

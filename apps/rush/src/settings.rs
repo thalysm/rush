@@ -270,6 +270,14 @@ pub struct Devtools {
     pub size: u32,
 }
 
+/// Nova aba (`about:home`); os atalhos em si ficam em `newtab.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewTab {
+    pub shortcuts: bool,
+    /// Oferecer a sessão anterior.
+    pub resume: bool,
+}
+
 /// Modo leitura (`about:reader`; as opções mudam na própria página).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reader {
@@ -315,6 +323,7 @@ pub struct Settings {
     pub performance: Performance,
     pub devtools: Devtools,
     pub reader: Reader,
+    pub newtab: NewTab,
     /// Ação → atalhos (ver `shortcuts.rs`).
     pub shortcuts: Vec<(String, Vec<String>)>,
 }
@@ -403,6 +412,10 @@ impl Default for Settings {
             devtools: Devtools {
                 dock: "right".into(),
                 size: 460,
+            },
+            newtab: NewTab {
+                shortcuts: true,
+                resume: true,
             },
             reader: Reader {
                 theme: "auto".into(),
@@ -753,6 +766,10 @@ impl Settings {
                 }),
                 size: rd_u32(j, "devtools", "size", 460, 160, 4000),
             },
+            newtab: NewTab {
+                shortcuts: rd_bool(j, "newtab", "shortcuts", true),
+                resume: rd_bool(j, "newtab", "resume", true),
+            },
             reader: Reader {
                 theme: rd_str(j, "reader", "theme", "auto", |s| {
                     matches!(s, "auto" | "light" | "sepia" | "dark")
@@ -876,6 +893,11 @@ impl Settings {
         dt.set("dock", Json::str(&self.devtools.dock));
         dt.set("size", Json::Num(self.devtools.size as f64));
         root.set("devtools", dt);
+
+        let mut nt = Json::obj();
+        nt.set("shortcuts", Json::Bool(self.newtab.shortcuts));
+        nt.set("resume", Json::Bool(self.newtab.resume));
+        root.set("newtab", nt);
 
         let r = &self.reader;
         let mut rd = Json::obj();

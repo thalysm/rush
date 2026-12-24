@@ -483,7 +483,9 @@
        { key: 'startup.urls', type: 'list', col: true, label: 'Endereços para abrir', placeholder: 'https://exemplo.com',
          show: function () { return S.startup.mode === 'urls'; } }],
       [{ key: 'startup.home_page', type: 'text', label: 'Página inicial', desc: 'Usada pelo botão de página inicial e por Alt+Home.', placeholder: 'about:home' },
-       { key: 'startup.new_tab_page', type: 'text', label: 'Página de nova aba', placeholder: 'about:home' }]
+       { key: 'startup.new_tab_page', type: 'text', label: 'Página de nova aba', placeholder: 'about:home' }],
+      [{ key: 'newtab.shortcuts', type: 'switch', label: 'Atalhos na nova aba', desc: 'Os que você fixou e os sites mais visitados. Tudo sai deste computador.' },
+       { key: 'newtab.resume', type: 'switch', label: 'Oferecer as abas da última vez', desc: 'Botão “Continuar de onde parei” na nova aba.' }]
     ] },
     { id: 'busca', key: 'search', ico: 'B', title: 'Busca', lead: 'O que você digita na barra de endereço e não é um endereço vira uma busca.', groups: [
       [{ key: 'search.engine', type: 'engines', col: true, label: 'Buscador padrão' },

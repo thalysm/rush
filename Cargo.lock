@@ -1618,6 +1618,7 @@ version = "0.1.1"
 dependencies = [
  "libmimalloc-sys",
  "mimalloc",
+ "rush-canvas",
  "rush-cdm",
  "rush-codec",
  "rush-core",

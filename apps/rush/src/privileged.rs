@@ -22,7 +22,8 @@ pub const WELCOME: &str = "about:welcome";
 pub const HTTPS_ONLY: &str = "about:https-only";
 
 /// Páginas com o canal (sem `?`/`#`). Histórico, favoritos e downloads usam
-/// o canal para as chamadas de dados (`call`, ver `internal_api.rs`).
+/// o canal para as chamadas de dados (`call`, ver `internal_api.rs`). A nova
+/// aba também tem o canal, mas só para o que é dela (`newtab::may_send`).
 const PAGES: &[&str] = &[
     SETTINGS,
     WELCOME,
@@ -37,7 +38,7 @@ const PAGES: &[&str] = &[
 ];
 
 const BRIDGE_JS: &str = include_str!("pages/bridge.js");
-const COMMON_CSS: &str = include_str!("pages/common.css");
+pub const COMMON_CSS: &str = include_str!("pages/common.css");
 const SETTINGS_HTML: &str = include_str!("pages/settings.html");
 const SETTINGS_JS: &str = include_str!("pages/settings.js");
 const WELCOME_HTML: &str = include_str!("pages/welcome.html");
@@ -62,7 +63,7 @@ pub const DEVTOOLS: &str = "about:devtools";
 /// A URL (do documento travado no processo) é de uma página privilegiada?
 pub fn is_privileged(url: &str) -> bool {
     let base = url.split(['?', '#']).next().unwrap_or("");
-    PAGES.contains(&base)
+    PAGES.contains(&base) || crate::newtab::is_home(url)
 }
 
 /// O navegador aceita mensagens do canal de um processo travado em `lock`?
@@ -410,7 +411,7 @@ pub fn handle_permissions_op(lock: Option<&str>, req: &Request) -> Option<String
     ) {
         return None;
     }
-    if !allowed(lock) {
+    if !allowed(lock) || lock.is_some_and(crate::newtab::is_home) {
         return Some(reply(req.id, Err("não permitido".into())));
     }
     let origin = req.str("origin").unwrap_or("");
@@ -564,8 +565,10 @@ mod tests {
         assert!(is_privileged("about:settings#atalhos"));
         assert!(is_privileged("about:https-only?u=http%3A%2F%2Fa.b%2F"));
         assert!(is_privileged("about:welcome"));
+        assert!(is_privileged("about:home"));
         for url in [
-            "about:home",
+            "about:homes",
+            "https://about:home/",
             "about:blank",
             "about:settingsx",
             "https://about:settings@evil.test/",
