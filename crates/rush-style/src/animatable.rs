@@ -460,12 +460,12 @@ macro_rules! table {
             pub const ALL: &'static [Other] =
                 &[$(Other::$id,)* $(Other::$wid,)* $(Other::$sid,)*];
 
-            /// O nome no CSS.
-            pub fn css(self) -> &'static str {
+            /// O nome no CSS (uma lista de um só).
+            pub fn css(self) -> &'static [&'static str] {
                 match self {
-                    $(Other::$id => $css,)*
-                    $(Other::$wid => $wcss,)*
-                    $(Other::$sid => $scss,)*
+                    $(Other::$id => &[$css],)*
+                    $(Other::$wid => &[$wcss],)*
+                    $(Other::$sid => &[$scss],)*
                 }
             }
 
@@ -856,7 +856,7 @@ pub(crate) fn props_of(name: &str, core: fn(&str) -> &'static [Prop]) -> &'stati
     let map = KNOWN.get_or_init(|| {
         Other::ALL
             .iter()
-            .map(|o| (o.css(), Box::from([Prop::Other(*o)])))
+            .map(|o| (o.css()[0], Box::from([Prop::Other(*o)])))
             .collect()
     });
     if shorthand(name).is_empty() {

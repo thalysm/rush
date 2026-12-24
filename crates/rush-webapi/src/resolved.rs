@@ -271,7 +271,7 @@ fn custom(s: &mut State, t: Target, name: &str, depth: u8) -> Option<Vec<Css>> {
 
 /// Troca os `var()`; `None` se um deles não tem valor (a declaração é
 /// inválida no cálculo).
-fn substitute(s: &mut State, t: Target, v: &[Css], depth: u8) -> Option<Vec<Css>> {
+pub(crate) fn substitute(s: &mut State, t: Target, v: &[Css], depth: u8) -> Option<Vec<Css>> {
     if depth > 24 {
         return None;
     }
@@ -479,6 +479,8 @@ fn part(from: &str, name: &str, v: &[Css]) -> Option<Vec<Css>> {
                 "animation-direction" => per_item(v, "normal", |i| pick(i, |x| one_of(x, DIR))),
                 "animation-fill-mode" => per_item(v, "none", |i| pick(i, |x| one_of(x, FILL))),
                 "animation-play-state" => per_item(v, "running", |i| pick(i, |x| one_of(x, PLAY))),
+                // O atalho a zera, mas não a traz.
+                "animation-composition" => vec![Css::Ident("replace".into())],
                 "animation-name" => per_item(v, "none", |i| {
                     pick(i, |x| {
                         matches!(x, Css::Ident(_) | Css::Str(_))
@@ -1087,6 +1089,7 @@ fn info(name: &str) -> (&'static str, bool) {
         }
         "transition-timing-function" | "animation-timing-function" => "ease",
         "animation-play-state" => "running",
+        "animation-composition" => "replace",
         "text-size-adjust" | "-webkit-text-size-adjust" => "auto",
         "-webkit-tap-highlight-color" => "rgba(0, 0, 0, 0.18)",
         "-webkit-box-orient" => "horizontal",

@@ -2494,14 +2494,10 @@ impl Renderer {
         self.last_js_pump = Instant::now();
         self.tell_wheels();
         let view = (self.view.width, self.view.height);
-        let now = self.now();
         let Some(p) = self.page.as_mut() else { return };
         let Some(js) = p.js.as_mut() else { return };
         self.fonts.set_scope(Some(p.font_owner));
         let live_boxes = p.live.is_some();
-        if let Some(live) = &mut p.live {
-            js.sync_animated(live, now);
-        }
         js.set_frame_interval(self.clock.interval);
         let at = (p.scroll_x, p.want_scroll.unwrap_or(p.scroll_y));
         let fonts = self.fonts.clone();
@@ -3913,7 +3909,7 @@ impl Renderer {
         } else if !p.dom_dirty && !live.needs_layout() {
             // Mudanças do JS só remendadas: o layout (e as caixas) seguem.
             if let Some(js) = p.js.as_mut() {
-                js.boxes_unchanged(&p.page);
+                js.boxes_unchanged(&p.page, live);
             }
         }
         if was_scrolling && !p.moving() {

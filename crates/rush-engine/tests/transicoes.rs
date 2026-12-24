@@ -84,10 +84,7 @@ impl Stage {
     /// O que `name` mostra em `now`.
     fn shown(&self, id: &str, name: &str, now: f64) -> AnimValue {
         let n = self.el(id);
-        let mut s = self.live.styles().get(n).unwrap().clone();
-        if let Some(v) = self.live.animated(now).get(&n) {
-            v.apply(&mut s);
-        }
+        let s = self.live.shown(n, now).unwrap();
         read(props_of(name)[0], &s)
     }
 }

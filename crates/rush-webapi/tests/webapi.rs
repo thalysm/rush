@@ -1012,7 +1012,7 @@ fn waapi_animate_progress_and_cancel() {
     let mid: f64 = eval(
         &mut page,
         &mut web,
-        "parseFloat(document.getElementById('box').style.opacity)",
+        "parseFloat(getComputedStyle(document.getElementById('box')).opacity)",
     )
     .parse()
     .unwrap();
@@ -1033,9 +1033,18 @@ fn waapi_animate_progress_and_cancel() {
         eval(
             &mut page,
             &mut web,
-            "document.getElementById('box').style.opacity"
+            "getComputedStyle(document.getElementById('box')).opacity"
         ),
         "1"
+    );
+    // O atributo é da página: a animação não escreve nele.
+    assert_eq!(
+        eval(
+            &mut page,
+            &mut web,
+            "document.getElementById('box').getAttribute('style')"
+        ),
+        "opacity:0"
     );
     assert_eq!(eval(&mut page, &mut web, "window.done"), "true");
     assert_eq!(eval(&mut page, &mut web, "window.aborted"), "true");

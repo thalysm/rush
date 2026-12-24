@@ -14,6 +14,7 @@ mod cursor;
 mod ext;
 pub mod fields;
 pub mod hidden;
+pub mod tracks;
 use rush_dom::fx;
 pub mod hit;
 pub mod inspect;

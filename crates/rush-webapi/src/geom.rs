@@ -9,6 +9,8 @@
 use rush_dom::NodeId;
 use rush_js::embed as E;
 use rush_js::{Runtime, Value};
+use rush_style::anim::{self, Prop};
+use rush_style::ComputedStyle;
 
 use crate::dom::{arg, num_arg, R};
 use crate::state::{with, BoxRect, BoxScroll, State};
@@ -53,7 +55,97 @@ fn unlaid_scroll(s: &State, id: NodeId) -> [f32; 2] {
     d
 }
 
+/// A caixa de `id` onde ela aparece, com as transformações em curso.
 pub(crate) fn rect_in(s: &State, id: NodeId) -> Option<BoxRect> {
+    raw_rect(s, id).map(|b| placed(s, id, b))
+}
+
+/// As caixas do motor não contam a transformação de quem tem camada
+/// própria (ela muda sem layout); ela está em `s.moves`.
+fn floats(s: &State, id: NodeId) -> bool {
+    !s.boxes_own && s.moves.contains_key(&id)
+}
+
+/// `b`, caixa de `id` (ou dentro dele), pelas transformações dele e de quem
+/// o contém.
+pub(crate) fn placed(s: &State, id: NodeId, mut b: BoxRect) -> BoxRect {
+    if s.boxes_own || s.moves.is_empty() {
+        return b;
+    }
+    let mut up = Some(id);
+    while let Some(n) = up {
+        if let Some(t) = s.moves.get(&n) {
+            let r = t.map_rect(&rush_gfx::Rect::new(b.x, b.y, b.w, b.h));
+            (b.x, b.y, b.w, b.h) = (r.x, r.y, r.w, r.h);
+        }
+        up = s.doc.flat_parent(n);
+    }
+    b
+}
+
+/// As transformações das camadas do motor neste instante.
+pub(crate) fn set_moves(s: &mut State, moves: rush_dom::NodeMap<rush_gfx::Affine>) {
+    if moves != s.moves {
+        s.moves = moves;
+        s.moved_pending = true;
+    }
+}
+
+/// Tamanho da caixa de `n` no layout (para as porcentagens de `translate`).
+pub(crate) fn raw_size(s: &State, n: NodeId) -> (f32, f32) {
+    untransformed(s, n).map_or((0.0, 0.0), |[w, h]| (w, h))
+}
+
+/// O estilo de `n` com o que as animações mostram agora.
+pub(crate) fn shown_style(s: &State, n: NodeId) -> Option<std::sync::Arc<ComputedStyle>> {
+    let mut st = s.styles()?.shared(n)?;
+    if s.anims.tracks.contains_key(&n) {
+        let size = raw_rect(s, n).map_or((0.0, 0.0), |b| (b.w, b.h));
+        for (p, v) in s.anims.shown(n, &st, size) {
+            anim::write(p, std::sync::Arc::make_mut(&mut st), &v);
+        }
+    }
+    Some(st)
+}
+
+/// Mudar `p` move caixas?
+fn moves_box(p: &Prop) -> bool {
+    turns(p) || !p.is_patchable()
+}
+
+fn turns(p: &Prop) -> bool {
+    matches!(
+        p,
+        Prop::Transform | Prop::Translate | Prop::Scale | Prop::Rotate
+    )
+}
+
+/// O script mexeu nas animações de `n`, que mostram `props`.
+pub(crate) fn tracks_changed(s: &mut State, n: NodeId, props: &[Prop]) {
+    if !props.iter().any(moves_box) {
+        return;
+    }
+    let baked = || {
+        let st = s.styles().and_then(|x| x.get(n));
+        !s.moves.contains_key(&n) && st.is_some_and(|st| st.has_transform())
+    };
+    if s.boxes_own || !props.iter().filter(|p| moves_box(p)).all(turns) || baked() {
+        s.anim_boxes = true;
+        return;
+    }
+    // Só a transformação: a caixa do layout serve.
+    let (Some(b), Some(st)) = (raw_rect(s, n), shown_style(s, n)) else {
+        return;
+    };
+    let m = st.transform_matrix(b.w, b.h);
+    let at = rush_gfx::Affine::translate(b.x, b.y)
+        .then(&m)
+        .then(&rush_gfx::Affine::translate(-b.x, -b.y));
+    s.moves.insert(n, at);
+}
+
+/// A caixa de `id` como o layout a deu.
+fn raw_rect(s: &State, id: NodeId) -> Option<BoxRect> {
     if Some(id) == s.doc.document_element() {
         return Some(BoxRect {
             x: 0.0,
@@ -71,16 +163,22 @@ pub(crate) fn rect_in(s: &State, id: NodeId) -> Option<BoxRect> {
 /// matrizes dela e dos ancestrais, ele mede `|a|w + |c|h` por
 /// `|b|w + |d|h`, e as duas contas se resolvem para `w` e `h`.
 pub(crate) fn untransformed(s: &State, id: NodeId) -> Option<[f32; 2]> {
-    let r = rect_in(s, id)?;
+    let r = raw_rect(s, id)?;
     let Some(styles) = s.styles() else {
         return Some([r.w, r.h]);
     };
     let mut m = rush_gfx::Affine::IDENTITY;
     let mut cur = Some(id);
     while let Some(n) = cur {
-        if let Some(st) = styles.get(n).filter(|st| st.has_transform()) {
-            // Só a parte linear interessa: ela não depende do tamanho.
-            m = st.transform_matrix(0.0, 0.0).then(&m);
+        // Só a parte linear interessa: ela não depende do tamanho.
+        if s.boxes_own && s.anims.tracks.contains_key(&n) {
+            if let Some(st) = shown_style(s, n) {
+                m = st.transform_matrix(0.0, 0.0).then(&m);
+            }
+        } else if let Some(st) = styles.get(n).filter(|st| st.has_transform()) {
+            if !floats(s, n) {
+                m = st.transform_matrix(0.0, 0.0).then(&m);
+            }
         }
         cur = s.doc.parent(n);
     }
@@ -156,8 +254,10 @@ fn needs_sync_layout(s: &State, id: NodeId) -> bool {
     let Some((epoch, _)) = &s.boxes else {
         return true;
     };
-    let stale =
-        s.sheets_dirty || s.sync_layout_sheets_gen != s.sheets_gen || *epoch != s.doc.epoch();
+    let stale = s.sheets_dirty
+        || s.anim_boxes
+        || s.sync_layout_sheets_gen != s.sheets_gen
+        || *epoch != s.doc.epoch();
     let (since, spent) = s.sync_spent;
     stale && !(spent > SYNC_BUDGET_MS && since.is_some_and(|t| t.elapsed().as_millis() < 1000))
 }
@@ -212,6 +312,8 @@ pub(crate) struct SyncStyles {
     inv: rush_style::Invalidation,
     /// Subárvores já diagramadas que não mudaram.
     layout_cache: rush_layout::LayoutCache,
+    /// Quem teve valores animados postos no estilo do último layout.
+    animated: Vec<NodeId>,
     /// Alguma mudança desde o último layout síncrono pode ter movido caixas.
     moved: bool,
     /// Quem está dentro de um `display: none`, à medida que perguntam.
@@ -407,6 +509,7 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
     let doc = &s.doc;
     let focus = rush_style::focused();
     let mut old_inv = None;
+    let mut old_styles = None;
     if let Some(mut c) = s.sync_styles.take() {
         let same = c.key == key
             && c.doc.0 == doc.serial()
@@ -476,11 +579,12 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
                 let cur = c.styles.get(*n);
                 cur.map_or(true, |cur| rush_engine::live::moves_boxes(old, cur))
             });
-            let moved: Vec<NodeId> = changed.into_iter().map(|(n, _)| n).collect();
+            let moved: Vec<NodeId> = changed.iter().map(|(n, _)| *n).collect();
             c.layout_cache.invalidate_nodes(doc, &moved);
             c.doc.1 = doc.journal_pos();
             c.focus = focus;
             s.sync_styles = Some(c);
+            crate::anims::restyled(s, changed, &forced);
             return;
         }
         if !same {
@@ -490,6 +594,9 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         } else {
             why_full(|| "folhas mexem com a cascata toda".into());
         }
+        if c.doc.0 == doc.serial() {
+            old_styles = Some(c.styles);
+        }
         if same_sheets {
             old_inv = Some(c.inv);
         }
@@ -497,7 +604,16 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
     let (styles, memo) = rush_style::compute_styles_memo(doc, &s.sheets, ctx);
     let inv = old_inv.unwrap_or_else(|| rush_style::Invalidation::new(&s.sheets));
     inv.learn(doc);
-    s.sync_styles = Some(Box::new(SyncStyles {
+    let all: Vec<NodeId> = doc.deep_nodes();
+    let old = old_styles.unwrap_or_default();
+    let changed = all
+        .iter()
+        .filter_map(|&n| match (old.get(n), styles.get(n)) {
+            (Some(a), Some(b)) if a != b => old.shared(n).map(|a| (n, a)),
+            _ => None,
+        });
+    let changed = changed.collect();
+    let c = Box::new(SyncStyles {
         styles,
         memo,
         doc: (doc.serial(), doc.journal_pos()),
@@ -509,9 +625,12 @@ pub(crate) fn sync_styles(s: &mut State, ctx: &rush_style::StyleContext) {
         inv,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,
+        animated: Vec::new(),
         hidden: Default::default(),
         matched: Default::default(),
-    }));
+    });
+    s.sync_styles = Some(c);
+    crate::anims::restyled(s, changed, &all);
 }
 
 /// Começa com os estilos que o motor já calculou para o documento, se são
@@ -539,6 +658,7 @@ pub(crate) fn seed_styles(s: &mut State, seed: rush_engine::live::StyleSeed) {
         inv: seed.invalidation,
         layout_cache: rush_layout::LayoutCache::new(),
         moved: true,
+        animated: Vec::new(),
         hidden: Default::default(),
         matched: Default::default(),
     }));
@@ -610,6 +730,7 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     let texts = crate::edit::wants_texts(s);
     if !std::mem::replace(&mut c.moved, false)
         && !texts
+        && !s.anim_boxes
         && s.sync_layout_sheets_gen == s.sheets_gen
         && s.boxes.is_some()
     {
@@ -623,6 +744,28 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     }
     let mut styles = c.styles.clone();
     styles.all_boxes = true;
+    // As caixas saem com o que as animações mostram agora.
+    let mut animated = Vec::new();
+    for (&n, t) in &s.anims.tracks {
+        if n.index() >= s.doc.len() || !t.props().any(|p| moves_box(&p)) {
+            continue;
+        }
+        let Some(base) = c.styles.get(n) else {
+            continue;
+        };
+        let vals = s.anims.shown(n, base, raw_size(s, n));
+        let Some(st) = styles.get_mut(n) else {
+            continue;
+        };
+        for (p, v) in vals.iter().filter(|(p, _)| moves_box(p)) {
+            anim::write(*p, st, v);
+        }
+        animated.push(n);
+    }
+    c.animated.extend(&animated);
+    c.animated.retain(|n| n.index() < s.doc.len());
+    c.layout_cache.invalidate_nodes(&s.doc, &c.animated);
+    c.animated = animated;
     let positions = box_positions(s);
     let mut tree = rush_layout::layout_with_cache(
         &s.doc,
@@ -660,6 +803,8 @@ fn flush_sync_layout_for(s: &mut State, want: Option<NodeId>) -> bool {
     s.sync_styles = Some(c);
     let epoch = s.doc.epoch();
     s.boxes = Some((epoch, boxes));
+    s.boxes_own = true;
+    s.anim_boxes = false;
     // As medidas de texto daqui podem ser aproximadas: valem os limites, mas quem
     // diz a posição (e se houve rolagem) é o layout do motor.
     for sc in &tree.scrolls {
@@ -749,7 +894,7 @@ pub(crate) fn rect_in_sync(s: &mut State, id: NodeId) -> Option<BoxRect> {
             );
         }
     }
-    s.boxes.as_ref().and_then(|(_, m)| m.get(&id).copied())
+    rect_in(s, id)
 }
 
 /// `RUSH_DEBUG_GEOMETRY=1`: cada layout síncrono pedido pelo JS no stderr.
@@ -961,6 +1106,8 @@ dim!(
 /// caixa rolável, ou até onde vão as caixas dos descendentes (um acordeão
 /// com `height: 0` mede assim a altura que vai abrir).
 fn content_extent(s: &State, id: NodeId, b: BoxRect) -> [f32; 2] {
+    // Tudo no lugar do layout, sem as transformações em curso.
+    let b = raw_rect(s, id).unwrap_or(b);
     if let Some(c) = s.box_scrolls.get(&id) {
         return [c.size[0] + c.max[0], c.size[1] + c.max[1]];
     }
@@ -1035,11 +1182,11 @@ fn border(st: &rush_style::ComputedStyle, i: usize) -> f32 {
 /// `offsetLeft`/`offsetTop`: da borda interna do `offsetParent` até a caixa
 /// antes da transformação dela mesma.
 fn offset_pos(s: &State, id: NodeId) -> [f32; 2] {
-    let Some(b) = rect_in(s, id) else {
+    let Some(b) = raw_rect(s, id) else {
         return [0.0; 2];
     };
     let mut at = [b.x, b.y];
-    let own = s.styles().and_then(|x| x.get(id));
+    let own = shown_style(s, id).filter(|_| !floats(s, id));
     if let Some(st) = own.filter(|st| st.has_transform()) {
         let [w, h] = untransformed(s, id).unwrap_or([b.w, b.h]);
         let m = st.transform_matrix(w, h);
@@ -1051,7 +1198,7 @@ fn offset_pos(s: &State, id: NodeId) -> [f32; 2] {
     let Some(p) = offset_parent_of(s, id) else {
         return at;
     };
-    let r = rect_in(s, p).unwrap_or_default();
+    let r = raw_rect(s, p).unwrap_or_default();
     let (left, top) = s
         .styles()
         .and_then(|x| x.get(p))

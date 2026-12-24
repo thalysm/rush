@@ -11,6 +11,7 @@ use rush_css::PseudoElement;
 use rush_dom::NodeId;
 use rush_gfx::Color;
 use rush_js::{Runtime, Value};
+use rush_style::anim::{self, AnimValue, Prop};
 use rush_style::{
     ComputedStyle, Display, Fit, Float, Len, LineHeight, Position, StyleContext, TextAlign,
     TextTransform, WhiteSpace,
@@ -90,7 +91,7 @@ pub(crate) fn ensure_styles(s: &mut State) {
     crate::geom::sync_styles(s, &ctx);
 }
 
-fn context(s: &State) -> StyleContext {
+pub(crate) fn context(s: &State) -> StyleContext {
     StyleContext {
         viewport_w: s.viewport.0,
         viewport_h: s.viewport.1,
@@ -133,7 +134,7 @@ pub(crate) fn color(c: Color) -> String {
     }
 }
 
-fn len(l: Len, base: f32) -> String {
+pub(crate) fn len(l: Len, base: f32) -> String {
     match l {
         Len::Auto => "auto".into(),
         Len::Fit(k) => match k {
@@ -632,9 +633,10 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
         crate::geom::rect_in_sync(s, t.id);
     }
     let mut st = style_of(s, t).cloned();
-    if let (Some(st), Some(shown), None) = (st.as_mut(), s.animated.get(&t.id), t.pseudo) {
-        shown.apply(st);
-    }
+    let shown = match (&mut st, t.pseudo) {
+        (Some(st), None) if !s.anims.tracks.is_empty() => animated(s, t.id, st),
+        _ => Vec::new(),
+    };
     let u = units(s, t, name);
     let Some(st) = st else {
         return match name {
@@ -668,10 +670,61 @@ pub(crate) fn value_of(s: &mut State, t: Style, name: &str) -> String {
         // O layout não diz onde ficou a caixa de um pseudo-elemento.
         return resolved::longhand(s, t, name, &u);
     }
-    match modeled(s, id, &st, name) {
-        Some(v) => v,
-        None => resolved::longhand(s, t, name, &u),
+    if let Some(v) = modeled(s, id, &st, name) {
+        return v;
     }
+    let own = shown.iter().find(|(p, _)| p.css_names().contains(&name));
+    own.and_then(|(p, v)| crate::anim_text::text(*p, v))
+        .unwrap_or_else(|| resolved::longhand(s, t, name, &u))
+}
+
+/// Põe em `st`, o estilo de `id`, o que as animações mostram agora: as dele
+/// e as de quem está acima, no que ele herda.
+fn animated(s: &State, id: NodeId, st: &mut ComputedStyle) -> Vec<(Prop, AnimValue)> {
+    let size = crate::geom::raw_size(s, id);
+    let mut out = s.anims.shown(id, st, size);
+    let mut up = s.doc.flat_parent(id);
+    while let Some(n) = up {
+        if s.anims.tracks.contains_key(&n) {
+            if let Some(base) = s.styles().and_then(|x| x.get(n)) {
+                for (p, v) in s.anims.shown(n, base, (0.0, 0.0)) {
+                    // Com outro valor, o elemento tem o seu.
+                    let same = || anim::read(p, st) == anim::read(p, base);
+                    if anim::inherits(p) && !out.iter().any(|(q, _)| *q == p) && same() {
+                        out.push((p, v));
+                    }
+                }
+            }
+        }
+        up = s.doc.flat_parent(n);
+    }
+    for (p, v) in &out {
+        anim::write(*p, st, v);
+    }
+    out
+}
+
+/// O texto de `v`, valor de `p` num quadro-chave de `id`, para a
+/// propriedade `name`.
+pub(crate) fn frame_text(
+    s: &mut State,
+    id: NodeId,
+    (p, v): (Prop, &AnimValue),
+    name: &str,
+) -> String {
+    if let Some(t) = crate::anim_text::text(p, v) {
+        return t;
+    }
+    let Some(mut st) = style_at(s, id).cloned() else {
+        return String::new();
+    };
+    anim::write(p, &mut st, v);
+    if let Some(t) = modeled(s, id, &st, name) {
+        return t;
+    }
+    let t = Style { id, pseudo: None };
+    let u = units(s, t, name);
+    resolved::longhand(s, t, name, &u)
 }
 
 /// `visible` num eixo só vira `auto` (e `clip`, `hidden`) quando o outro

@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rush_dom::NodeId;
-use rush_style::anim::{Direction, FillMode};
+use rush_style::anim::{AnimationSpec, Direction, FillMode};
+use rush_style::tracks::{Clock, Tracks};
 
 use super::Live;
 
@@ -19,8 +20,7 @@ pub struct Effect {
     pub transition: bool,
     /// `animation-name`, ou as propriedades da transição.
     pub names: Vec<Arc<str>>,
-    pub start: f64,
-    pub paused_at: Option<f64>,
+    pub clock: Clock,
     pub delay: f32,
     pub duration: f32,
     pub iterations: f32,
@@ -39,7 +39,7 @@ impl Effect {
 
     /// `currentTime` em `now`.
     pub fn time(&self, now: f64) -> f64 {
-        self.paused_at.unwrap_or(now) - self.start
+        self.clock.time(now)
     }
 
     /// Fim, contando o atraso, em tempo próprio.
@@ -47,15 +47,10 @@ impl Effect {
         f64::from(self.delay + self.active_duration()).max(0.0)
     }
 
-    /// O que um comando muda (o motor faz o mesmo em [`Live::control`]).
-    pub fn control(&mut self, what: Control, now: f64) {
-        let end = self.end();
-        apply(&mut self.start, &mut self.paused_at, what, end, now);
-    }
-
     fn step(&self, now: f64) -> Step {
         let local = self.time(now) - f64::from(self.delay);
-        if local < 0.0 {
+        let back = self.clock.rate < 0.0;
+        if local < 0.0 || back && local == 0.0 {
             Step::Before
         } else if local >= f64::from(self.active_duration()) {
             Step::After
@@ -66,30 +61,18 @@ impl Effect {
 
     /// Quando a fase muda de novo, na linha do tempo.
     fn next(&self, now: f64) -> Option<f64> {
-        if self.paused_at.is_some() {
-            return None;
-        }
-        let begin = self.start + f64::from(self.delay);
-        match self.step(now) {
-            Step::Before => Some(begin),
-            Step::Active(i) => {
-                let turn = begin + (i + 1.0) * f64::from(self.duration);
-                Some(turn.min(self.start + self.end()))
-            }
-            Step::After => None,
-        }
+        let (delay, duration) = (f64::from(self.delay), f64::from(self.duration));
+        let back = self.clock.rate < 0.0;
+        let turn = match self.step(now) {
+            Step::Before if back => return None,
+            Step::Before => delay,
+            Step::Active(i) if back => delay + i * duration,
+            Step::Active(i) => (delay + (i + 1.0) * duration).min(self.end()),
+            Step::After if back => self.end(),
+            Step::After => return None,
+        };
+        Some(self.clock.when(turn)).filter(|t| t.is_finite())
     }
-}
-
-/// O que fazer com uma animação (`Animation.pause()`...).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Control {
-    Pause,
-    Play,
-    Cancel,
-    Finish,
-    /// `currentTime = ms`.
-    Seek(f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -164,16 +147,16 @@ impl Watch {
             let step = e.step(now);
             let prev = old.remove(&e.id).map(|(_, s)| s);
             self.seen.insert(e.id, (e.clone(), step));
-            if prev.is_none() && e.start < since {
+            if prev.is_none() && e.clock.start.is_some_and(|s| s < since) {
                 continue;
             }
-            events(e, prev, step, &mut out);
+            events(e, prev, step, now, &mut out);
         }
         gone.extend(old.into_values());
         for (e, prev) in &gone {
             // Quem chegou ao fim entre uma vez e outra já saiu da lista.
             if e.step(now) == Step::After {
-                events(e, Some(*prev), Step::After, &mut out);
+                events(e, Some(*prev), Step::After, now, &mut out);
             } else {
                 let at = (e.time(now) - f64::from(e.delay)).max(0.0);
                 out.push((f64::NEG_INFINITY, e, Kind::Cancel, at));
@@ -214,34 +197,84 @@ fn events<'a>(
     e: &'a Effect,
     prev: Option<Step>,
     cur: Step,
+    now: f64,
     out: &mut Vec<(f64, &'a Effect, Kind, f64)>,
 ) {
-    let begin = e.start + f64::from(e.delay);
+    let delay = f64::from(e.delay);
     let active = f64::from(e.active_duration());
+    // Instante em que a faixa passou por `t` (parada, vale agora).
+    let at = |t: f64| {
+        Some(e.clock.when(t))
+            .filter(|t| t.is_finite())
+            .unwrap_or(now)
+    };
     // Um atraso negativo começa no meio.
-    let skipped = f64::from(-e.delay).clamp(0.0, active);
+    let skipped = (-delay).clamp(0.0, active);
+    let first = at(delay.max(0.0));
     if prev.is_none() && e.transition {
-        out.push((e.start, e, Kind::Run, skipped));
+        out.push((at(0.0), e, Kind::Run, skipped));
     }
-    let started = !matches!(prev, None | Some(Step::Before));
-    match cur {
-        Step::Before => {}
-        Step::Active(i) => match prev {
-            Some(Step::Active(j)) if i != j => {
-                let at = i * f64::from(e.duration);
-                out.push((begin + at, e, Kind::Iteration, at));
-            }
-            Some(Step::Active(_)) => {}
-            _ => out.push((begin.max(e.start), e, Kind::Start, skipped)),
-        },
-        Step::After => {
-            if !started {
-                out.push((begin.max(e.start), e, Kind::Start, skipped));
-            }
-            if prev != Some(Step::After) {
-                out.push((begin + active, e, Kind::End, active));
-            }
+    let prev = prev.unwrap_or(Step::Before);
+    let mut push = |t: f64, kind, elapsed| out.push((t, e, kind, elapsed));
+    match (prev, cur) {
+        (Step::Active(i), Step::Active(j)) if i != j => {
+            let turn = i.max(j) * f64::from(e.duration);
+            push(at(delay + turn), Kind::Iteration, turn);
         }
+        (Step::Before, Step::Active(_)) => push(first, Kind::Start, skipped),
+        (Step::Before, Step::After) => {
+            push(first, Kind::Start, skipped);
+            push(at(delay + active), Kind::End, active);
+        }
+        (Step::Active(_), Step::After) => push(at(delay + active), Kind::End, active),
+        // Andando para trás.
+        (Step::After, Step::Active(_)) => push(at(delay + active), Kind::Start, active),
+        (Step::After, Step::Before) => {
+            push(at(delay + active), Kind::Start, active);
+            push(at(delay), Kind::End, 0.0);
+        }
+        (Step::Active(_), Step::Before) => push(at(delay), Kind::End, 0.0),
+        _ => {}
+    }
+}
+
+/// As transições e as animações do CSS de `node`.
+pub fn effects_of(node: NodeId, tracks: &Tracks, out: &mut Vec<Effect>) {
+    for t in &tracks.trans {
+        out.push(Effect {
+            id: t.id,
+            node,
+            transition: true,
+            names: t.css_names().into_iter().map(Arc::from).collect(),
+            clock: t.clock,
+            delay: t.delay,
+            duration: t.duration,
+            iterations: 1.0,
+            direction: Direction::Normal,
+            fill: FillMode::Backwards,
+        });
+    }
+    for r in tracks.anims.iter().filter(|r| !r.cancelled) {
+        let AnimationSpec {
+            delay,
+            duration,
+            iterations,
+            direction,
+            fill,
+            ..
+        } = r.spec;
+        out.push(Effect {
+            id: r.id,
+            node,
+            transition: false,
+            names: vec![r.spec.name.clone()],
+            clock: r.clock,
+            delay,
+            duration,
+            iterations,
+            direction,
+            fill,
+        });
     }
 }
 
@@ -250,102 +283,10 @@ impl Live {
     pub fn effects(&self) -> Vec<Effect> {
         let mut out = Vec::new();
         for (&node, st) in &self.state {
-            let Some(base) = self.base.get(node) else {
-                continue;
-            };
-            if base.display == rush_style::Display::None {
-                continue;
-            }
-            for t in &st.trans {
-                out.push(Effect {
-                    id: t.id,
-                    node,
-                    transition: true,
-                    names: t.css_names().into_iter().map(Arc::from).collect(),
-                    start: t.start,
-                    paused_at: t.paused_at,
-                    delay: t.delay,
-                    duration: t.duration,
-                    iterations: 1.0,
-                    direction: Direction::Normal,
-                    fill: FillMode::Backwards,
-                });
-            }
-            let specs = base.animation.as_ref().map(|a| a.specs());
-            for r in st.anims.iter().filter(|r| !r.cancelled) {
-                let spec = specs
-                    .iter()
-                    .flatten()
-                    .find(|(i, s, _)| *i == r.index && s.name == r.name);
-                let Some((_, spec, _)) = spec else { continue };
-                out.push(Effect {
-                    id: r.id,
-                    node,
-                    transition: false,
-                    names: vec![r.name.clone()],
-                    start: r.start,
-                    paused_at: r.paused_at,
-                    delay: spec.delay,
-                    duration: spec.duration,
-                    iterations: spec.iterations,
-                    direction: spec.direction,
-                    fill: spec.fill,
-                });
-            }
+            effects_of(node, &st.tracks, &mut out);
         }
         out.sort_by_key(|e| (!e.transition, e.node, e.id));
         out
-    }
-
-    /// Obedece a um `Animation` do CSS. Vale do próximo quadro em diante.
-    pub fn control(&mut self, node: NodeId, id: u64, what: Control, now: f64) {
-        let end = self
-            .effects()
-            .into_iter()
-            .find(|e| e.id == id)
-            .map_or(0.0, |e| e.end());
-        let Some(st) = self.state.get_mut(&node) else {
-            return;
-        };
-        if let Some(i) = st.trans.iter().position(|t| t.id == id) {
-            if what == Control::Cancel {
-                st.trans.remove(i);
-            } else {
-                let t = &mut st.trans[i];
-                apply(&mut t.start, &mut t.paused_at, what, end, now);
-            }
-        } else if let Some(r) = st.anims.iter_mut().find(|r| r.id == id) {
-            r.cancelled |= what == Control::Cancel;
-            apply(&mut r.start, &mut r.paused_at, what, end, now);
-            // Daqui em diante manda o script, não o `animation-play-state`.
-            r.scripted |= matches!(what, Control::Pause | Control::Play | Control::Finish);
-        } else {
-            return;
-        }
-        self.stale = true;
-    }
-}
-
-fn apply(start: &mut f64, paused_at: &mut Option<f64>, what: Control, end: f64, now: f64) {
-    match what {
-        Control::Pause => *paused_at = paused_at.or(Some(now)),
-        Control::Play => {
-            if let Some(p) = paused_at.take() {
-                *start += now - p;
-            }
-            // Já tinha acabado: recomeça.
-            if now - *start >= end {
-                *start = now;
-            }
-        }
-        Control::Finish => {
-            *paused_at = None;
-            if end.is_finite() {
-                *start = now - end;
-            }
-        }
-        Control::Seek(t) => *start = paused_at.unwrap_or(now) - t,
-        Control::Cancel => {}
     }
 }
 
@@ -359,8 +300,7 @@ mod tests {
             node: NodeId(id as u32),
             transition,
             names: vec![Arc::from("x")],
-            start,
-            paused_at: None,
+            clock: Clock::at(start),
             delay: 20.0,
             duration: 100.0,
             iterations: if transition { 1.0 } else { 2.0 },

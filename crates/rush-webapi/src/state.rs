@@ -340,7 +340,7 @@ pub(crate) enum Task {
     /// Evento de animação ou transição do CSS.
     Anim(rush_engine::live::AnimEvent),
     /// Um objeto de `getAnimations()` terminou (ou foi cancelado).
-    AnimDone(u64, bool),
+    AnimDue(u64),
     /// Um `<iframe loading=lazy>` chegou perto da janela.
     Frame(NodeId),
 }
@@ -719,6 +719,17 @@ pub(crate) struct State {
     pub selector_cache: HashMap<String, Rc<Vec<Selector>>>,
     /// Caixas do último layout (por nó) e a época do documento delas.
     pub boxes: Option<(u64, rush_dom::NodeMap<BoxRect>)>,
+    /// `boxes` veio do layout que a própria página pediu: já conta as
+    /// transformações das animações. As do motor não contam (`moves`).
+    pub(crate) boxes_own: bool,
+    /// A transformação de cada camada do motor, neste instante.
+    pub(crate) moves: rush_dom::NodeMap<rush_gfx::Affine>,
+    /// O script mexeu numa animação que muda o layout.
+    pub(crate) anim_boxes: bool,
+    /// `moves` mudou: os observadores de geometria têm o que rever.
+    pub(crate) moved_pending: bool,
+    /// Há observadores de geometria (`IntersectionObserver`...).
+    pub(crate) geo_watch: bool,
     /// Geração das folhas usada na última atualização de `boxes`.
     pub(crate) sync_layout_sheets_gen: u64,
     /// Tempo gasto em layouts síncronos na janela atual (início, ms).
@@ -823,8 +834,6 @@ pub(crate) struct State {
     pub canvas_dirty: bool,
     /// Um `<link rel="icon">` entrou ou mudou.
     pub icon_changed: bool,
-    /// Valores que as animações do motor mostram agora (`set_animated`).
-    pub animated: rush_dom::NodeMap<rush_style::anim::Shown>,
     /// Contextos WebGL (vazio até a página pedir um).
     pub(crate) webgl: crate::webgl::GlState,
     pub workers: HashMap<u32, crate::worker::WorkerHost>,
@@ -1038,7 +1047,11 @@ impl State {
             next_canvas_obj: 1,
             canvas_dirty: false,
             icon_changed: false,
-            animated: Default::default(),
+            moves: Default::default(),
+            boxes_own: false,
+            anim_boxes: false,
+            moved_pending: false,
+            geo_watch: false,
             workers: HashMap::new(),
             next_worker: 0,
             dialogs: Default::default(),

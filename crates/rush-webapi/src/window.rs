@@ -1024,6 +1024,13 @@ fn rect(rt: &mut Runtime, _: Value, args: &[Value]) -> R {
     })
 }
 
+/// `N.watchGeo(há)`: a página observa a posição de elementos.
+fn watch_geo(_: &mut Runtime, _: Value, args: &[Value]) -> R {
+    let on = matches!(arg(args, 0), Value::Bool(true));
+    with(|s| s.geo_watch = on);
+    Ok(Value::Undefined)
+}
+
 /// `N.layoutState()`: 0 = ainda sem layout, 1 = layout de um documento que
 /// já mudou (nós novos ainda sem caixa), 2 = layout em dia.
 fn layout_state(_: &mut Runtime, _: Value, _: &[Value]) -> R {
@@ -1396,9 +1403,19 @@ pub(crate) fn install(rt: &mut Runtime, n: Value) {
         ("rect", rect, 1),
         ("layoutState", layout_state, 0),
         ("watchAnim", crate::anims::watch, 1),
-        ("cssAnims", crate::anims::list, 1),
-        ("animObject", crate::anims::object, 1),
-        ("animControl", crate::anims::control, 3),
+        ("watchGeo", watch_geo, 1),
+        ("cssAnims", crate::anims::list, 0),
+        ("animTiming", crate::anims::css_timing, 1),
+        ("animFrames", crate::anims::css_frames, 1),
+        ("animNow", crate::anims::now, 0),
+        ("animId", crate::anims::new_id, 0),
+        ("animEasing", crate::anims::easing, 2),
+        ("animClock", crate::anims::clock, 1),
+        ("animClockSet", crate::anims::clock_set, 5),
+        ("animEffect", crate::anims::effect, 4),
+        ("animCancel", crate::anims::cancel, 1),
+        ("animWatch", crate::anims::watch_one, 2),
+        ("animForget", crate::anims::forget, 1),
         ("imgState", img_state, 1),
         ("pointerCapture", crate::pointer::capture, 1),
         ("pointerRelease", crate::pointer::release, 1),

@@ -20,6 +20,7 @@ use rush_dom::{Document, NodeId};
 use rush_gfx::{Affine, Color, Filter, Mat4, Shadow};
 
 use crate::animatable::{self, Other, Rare};
+use crate::tracks::{Clock, Composite};
 use crate::{BgPos, ComputedStyle, Len, LenCtx, StyleContext, Styles, TransformFn};
 
 // ------------------------------------------------------------------ hover
@@ -586,6 +587,35 @@ impl Default for Timing {
     }
 }
 
+impl std::fmt::Display for Timing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Timing::Linear => f.write_str("linear"),
+            Timing::CubicBezier(a, b, c, d) => match (*a, *b, *c, *d) {
+                (0.25, 0.1, 0.25, 1.0) => f.write_str("ease"),
+                (0.42, 0.0, 1.0, 1.0) => f.write_str("ease-in"),
+                (0.0, 0.0, 0.58, 1.0) => f.write_str("ease-out"),
+                (0.42, 0.0, 0.58, 1.0) => f.write_str("ease-in-out"),
+                _ => write!(f, "cubic-bezier({a}, {b}, {c}, {d})"),
+            },
+            Timing::Steps(n, at) => match at {
+                StepPos::JumpStart => write!(f, "steps({n}, start)"),
+                StepPos::JumpEnd => write!(f, "steps({n})"),
+                StepPos::JumpNone => write!(f, "steps({n}, jump-none)"),
+                StepPos::JumpBoth => write!(f, "steps({n}, jump-both)"),
+            },
+            Timing::Points(l) => {
+                f.write_str("linear(")?;
+                for (i, (x, y)) in l.iter().enumerate() {
+                    let sep = if i > 0 { ", " } else { "" };
+                    write!(f, "{sep}{y} {}%", x * 100.0)?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
+
 impl Timing {
     pub const EASE: Timing = Timing::CubicBezier(0.25, 0.1, 0.25, 1.0);
 
@@ -871,6 +901,11 @@ pub struct AnimationSpec {
     pub direction: Direction,
     pub fill: FillMode,
     pub paused: bool,
+    pub composite: Composite,
+    /// Só o script muda: em que ponto da repetição começa, e a espera (ms)
+    /// depois do fim.
+    pub iteration_start: f32,
+    pub end_delay: f32,
 }
 
 /// Fase de uma animação num instante.
@@ -894,27 +929,36 @@ impl AnimationSpec {
         }
     }
 
-    /// Fase em `elapsed` ms desde o início da animação.
-    pub fn phase(&self, elapsed: f32) -> Phase {
+    /// Fim de tudo, em ms desde o início (infinito: não acaba).
+    pub fn end(&self) -> f64 {
+        f64::from(self.delay + self.active_duration() + self.end_delay).max(0.0)
+    }
+
+    /// Fase em `elapsed` ms desde o início da animação. Andando para trás
+    /// (`back`), cada instante de virada é da fase de antes.
+    pub fn phase(&self, elapsed: f32, back: bool) -> Phase {
         let local = elapsed - self.delay;
-        if local < 0.0 {
+        let active = self.active_duration();
+        if local < 0.0 || back && local == 0.0 {
             Phase::Before
-        } else if local >= self.active_duration() {
+        } else if local > active || !back && local == active {
             Phase::After
         } else {
-            Phase::Active(self.directed(local / self.duration, false))
+            let at = local / self.duration + self.iteration_start;
+            Phase::Active(self.directed(at, local == active))
         }
     }
 
     /// Progresso da iteração (0..=1) com efeito em `elapsed` ms, levando em
     /// conta `fill-mode`; `None` = a animação não afeta o estilo agora.
-    pub fn progress(&self, elapsed: f32) -> Option<f32> {
-        match self.phase(elapsed) {
+    pub fn progress(&self, elapsed: f32, back: bool) -> Option<f32> {
+        let start = self.iteration_start;
+        match self.phase(elapsed, back) {
             Phase::Active(p) => Some(p),
             Phase::Before => matches!(self.fill, FillMode::Backwards | FillMode::Both)
-                .then(|| self.directed(0.0, false)),
+                .then(|| self.directed(start, false)),
             Phase::After => matches!(self.fill, FillMode::Forwards | FillMode::Both)
-                .then(|| self.directed(self.iterations, true)),
+                .then(|| self.directed(self.iterations + start, self.iterations > 0.0)),
         }
     }
 
@@ -940,13 +984,6 @@ impl AnimationSpec {
             p
         }
     }
-
-    /// Quando a animação deixa de mudar (ms desde o início); `None` se é
-    /// infinita.
-    pub fn end_time(&self) -> Option<f32> {
-        let d = self.active_duration();
-        d.is_finite().then_some(self.delay + d)
-    }
 }
 
 /// Listas de `animation-*` como declaradas (o comprimento de `names`
@@ -961,6 +998,7 @@ pub struct AnimationLists {
     pub directions: Vec<Direction>,
     pub fills: Vec<FillMode>,
     pub paused: Vec<bool>,
+    pub composites: Vec<Composite>,
 }
 
 /// Valor computado de `animation`: as listas e os `@keyframes` resolvidos
@@ -999,6 +1037,9 @@ impl Animations {
                     direction: cyc(&l.directions, i, Direction::Normal),
                     fill: cyc(&l.fills, i, FillMode::None),
                     paused: cyc(&l.paused, i, false),
+                    composite: cyc(&l.composites, i, Composite::Replace),
+                    iteration_start: 0.0,
+                    end_delay: 0.0,
                 },
                 set.clone(),
             ));
@@ -1064,6 +1105,15 @@ fn kw_direction(k: &str) -> Option<Direction> {
         "reverse" => Direction::Reverse,
         "alternate" => Direction::Alternate,
         "alternate-reverse" => Direction::AlternateReverse,
+        _ => return None,
+    })
+}
+
+pub fn kw_composite(k: &str) -> Option<Composite> {
+    Some(match k.to_ascii_lowercase().as_str() {
+        "replace" => Composite::Replace,
+        "add" => Composite::Add,
+        "accumulate" => Composite::Accumulate,
         _ => return None,
     })
 }
@@ -1280,6 +1330,9 @@ pub(crate) fn apply(
             }
             "animation-fill-mode" => list_of(vals, |v| kw_fill(&v.ident()?.to_ascii_lowercase()))
                 .map(|n| l.fills = n)
+                .is_some(),
+            "animation-composition" => list_of(vals, |v| kw_composite(v.ident()?))
+                .map(|n| l.composites = n)
                 .is_some(),
             "animation-play-state" => {
                 list_of(vals, |v| match v.ident()?.to_ascii_lowercase().as_str() {
@@ -1512,28 +1565,9 @@ pub fn read(p: Prop, s: &ComputedStyle) -> AnimValue {
     }
 }
 
-/// O que as animações e transições de um elemento mostram num instante.
-#[derive(Clone, Debug)]
-pub struct Shown {
-    /// `animation` do elemento quando os valores foram calculados.
-    pub animation: Option<Arc<crate::anim::Animations>>,
-    /// Propriedade, valor sem animação e valor mostrado.
-    pub values: Vec<(Prop, AnimValue, AnimValue)>,
-}
-
-impl Shown {
-    /// Põe em `s` os valores mostrados. Se o script acabou de mudar a
-    /// animação ou a propriedade, os valores antigos já não valem.
-    pub fn apply(&self, s: &mut ComputedStyle) {
-        if s.animation != self.animation {
-            return;
-        }
-        for (p, base, v) in &self.values {
-            if read(*p, s) == *base {
-                write(*p, s, v);
-            }
-        }
-    }
+/// Os filhos herdam `p`?
+pub fn inherits(p: Prop) -> bool {
+    p == Prop::Color || matches!(p, Prop::Other(o) if o.inherited())
 }
 
 /// Grava em `s` o valor `v` de `p`.
@@ -2127,6 +2161,44 @@ fn resolve_set(
     }
 }
 
+/// O que a declaração `name: vals` (sem `var()`) de um quadro-chave do
+/// script vale em `node`, de estilo `base`. Vazio: não se anima, ou o valor
+/// é inválido.
+pub fn frame_values(
+    doc: &Document,
+    node: NodeId,
+    (base, parent): (&ComputedStyle, Option<&ComputedStyle>),
+    root_font: f32,
+    ctx: &StyleContext,
+    (name, vals): (&str, &[Value]),
+) -> Vec<(Prop, AnimValue)> {
+    let mut c = LenCtx::new(base.font_size, root_font, ctx.viewport_w, ctx.viewport_h);
+    c.quirks = doc.quirks;
+    c.dark = ctx.dark;
+    c.lh = base.line_height_px();
+    c.font = Some(base.font());
+    if let Some(cq) = crate::container_size(doc, node) {
+        c.cq = cq;
+    }
+    let on = |mut s: ComputedStyle| {
+        crate::apply_keyword_or_value(&mut s, name, vals, &c, parent);
+        s
+    };
+    let own = on(base.clone());
+    // Um valor inválido não muda nada: partindo de outro estilo, aparece.
+    let mut other = ComputedStyle::initial();
+    other.color = base.color;
+    other.font_size = base.font_size;
+    let other = on(other);
+    let wide = matches!(vals, [Value::Ident(k)] if matches!(&*k.to_ascii_lowercase(),
+        "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
+    let relative = wide || name == "font-weight";
+    let props = props_of(name).iter().map(|&p| (p, read(p, &own)));
+    props
+        .filter(|(p, v)| relative || *v == read(*p, &other))
+        .collect()
+}
+
 // ---------------------------------------------------------------- transições
 
 /// Uma transição em curso de uma propriedade.
@@ -2137,10 +2209,8 @@ pub struct Transition {
     pub prop: Prop,
     pub from: AnimValue,
     pub to: AnimValue,
-    /// Instante (ms da linha do tempo) em que a mudança de estilo ocorreu.
-    pub start: f64,
-    /// Parada pelo script (`Animation.pause()`).
-    pub paused_at: Option<f64>,
+    /// Conta desde a mudança de estilo.
+    pub clock: Clock,
     pub delay: f32,
     pub duration: f32,
     pub timing: Timing,
@@ -2152,8 +2222,7 @@ pub struct Transition {
 impl Transition {
     /// Progresso já com a função de tempo; `None` antes do atraso.
     fn eased(&self, now: f64) -> Option<f32> {
-        let now = self.paused_at.unwrap_or(now);
-        let local = (now - self.start) as f32 - self.delay;
+        let local = self.clock.time(now) as f32 - self.delay;
         if local < 0.0 {
             return None;
         }
@@ -2177,20 +2246,19 @@ impl Transition {
     }
 
     pub fn finished(&self, now: f64) -> bool {
-        let now = self.paused_at.unwrap_or(now);
-        (now - self.start) as f32 >= self.delay + self.duration
+        self.clock.rate >= 0.0 && self.clock.time(now) as f32 >= self.delay + self.duration
     }
 
-    pub fn end_time(&self) -> f64 {
-        self.start + (self.delay + self.duration).max(0.0) as f64
+    /// Fim, contando o atraso, no tempo dela.
+    pub fn end(&self) -> f64 {
+        f64::from(self.delay + self.duration).max(0.0)
     }
 }
 
-impl Transition {
-    /// As propriedades do CSS que mudam, em ordem alfabética: uma faixa pode
-    /// levar várias (as quatro bordas), e cada uma tem os seus eventos.
-    pub fn css_names(&self) -> Vec<&'static str> {
-        let all: &[&'static str] = match self.prop {
+impl Prop {
+    /// As propriedades do CSS que `self` cobre, em ordem alfabética.
+    pub fn css_names(self) -> &'static [&'static str] {
+        match self {
             Prop::Opacity => &["opacity"],
             Prop::Transform => &["transform"],
             Prop::Translate => &["translate"],
@@ -2206,30 +2274,34 @@ impl Transition {
             Prop::Right => &["right"],
             Prop::Bottom => &["bottom"],
             Prop::Left => &["left"],
-            Prop::Other(o) => return vec![o.css()],
-            Prop::BorderColor => {
-                let sides = [
-                    (crate::BOTTOM, "border-bottom-color"),
-                    (crate::LEFT, "border-left-color"),
-                    (crate::RIGHT, "border-right-color"),
-                    (crate::TOP, "border-top-color"),
-                ];
-                let (AnimValue::Colors(a), AnimValue::Colors(b)) = (&self.from, &self.to) else {
-                    return Vec::new();
-                };
-                let moved = sides.into_iter().filter(|(i, _)| a[*i] != b[*i]);
-                return moved.map(|(_, n)| n).collect();
+            Prop::Other(o) => o.css(),
+            Prop::BorderColor => &[
+                "border-bottom-color",
+                "border-left-color",
+                "border-right-color",
+                "border-top-color",
+            ],
+            Prop::BackgroundPosition => &["background-position-x", "background-position-y"],
+        }
+    }
+}
+
+impl Transition {
+    /// As propriedades do CSS que mudam: uma faixa pode levar várias (as
+    /// quatro bordas), e cada uma tem os seus eventos.
+    pub fn css_names(&self) -> Vec<&'static str> {
+        let moved: Vec<bool> = match (&self.from, &self.to) {
+            (AnimValue::Colors(a), AnimValue::Colors(b)) => {
+                let sides = [crate::BOTTOM, crate::LEFT, crate::RIGHT, crate::TOP];
+                sides.iter().map(|&i| a[i] != b[i]).collect()
             }
-            Prop::BackgroundPosition => {
-                let (AnimValue::BgPos(a), AnimValue::BgPos(b)) = (&self.from, &self.to) else {
-                    return Vec::new();
-                };
-                let axes = ["background-position-x", "background-position-y"];
-                let moved = axes.into_iter().zip(a.iter().zip(b));
-                return moved.filter(|(_, (x, y))| x != y).map(|x| x.0).collect();
+            (AnimValue::BgPos(a), AnimValue::BgPos(b)) if self.prop == Prop::BackgroundPosition => {
+                a.iter().zip(b).map(|(x, y)| x != y).collect()
             }
+            _ => return self.prop.css_names().to_vec(),
         };
-        all.to_vec()
+        let names = self.prop.css_names().iter().zip(moved);
+        names.filter(|(_, m)| *m).map(|(n, _)| *n).collect()
     }
 }
 
@@ -2241,12 +2313,14 @@ pub fn next_id() -> u64 {
 
 /// Atualiza as transições de um elemento quando o estilo muda de `old`
 /// para `new` em `now` (CSS Transitions 1, seção 3). `current` dá o valor
-/// exibido agora (animações e transições incluídas) de cada propriedade.
+/// exibido agora (animações e transições incluídas) de cada propriedade, e
+/// `fresh`, o relógio das que começam.
 pub fn update_transitions(
     running: &mut Vec<Transition>,
     old: &ComputedStyle,
     new: &ComputedStyle,
     now: f64,
+    fresh: Clock,
     current: &dyn Fn(Prop) -> AnimValue,
     bx: (f32, f32),
 ) {
@@ -2294,11 +2368,10 @@ pub fn update_transitions(
             }
             running.push(Transition {
                 id: next_id(),
-                paused_at: None,
+                clock: fresh,
                 prop: p,
                 from: cur,
                 to: b,
-                start: now,
                 delay,
                 duration,
                 timing: spec.timing,
@@ -2314,12 +2387,11 @@ pub fn update_transitions(
         }
         running.push(Transition {
             id: next_id(),
-            paused_at: None,
+            clock: fresh,
             prop: p,
             reversing_from: from.clone(),
             from,
             to: b,
-            start: now,
             delay: spec.delay,
             duration: spec.duration,
             timing: spec.timing,
@@ -2484,12 +2556,12 @@ mod tests {
         assert_eq!(spec.iterations, 2.0);
         assert_eq!(spec.direction, Direction::Alternate);
         assert_eq!(spec.fill, FillMode::Both);
-        assert_eq!(spec.progress(0.0), Some(0.0), "fill backwards");
-        assert_eq!(spec.progress(700.0), Some(0.5));
+        assert_eq!(spec.progress(0.0, false), Some(0.0), "fill backwards");
+        assert_eq!(spec.progress(700.0, false), Some(0.5));
         // Segunda iteração vai ao contrário.
-        assert!((spec.progress(1450.0).unwrap() - 0.75).abs() < 1e-4);
+        assert!((spec.progress(1450.0, false).unwrap() - 0.75).abs() < 1e-4);
         assert_eq!(
-            spec.progress(5000.0),
+            spec.progress(5000.0, false),
             Some(0.0),
             "terminou no início (alternate)"
         );
@@ -2553,7 +2625,15 @@ mod tests {
         new.opacity = 0.0;
         let mut run = Vec::new();
         let cur = |p| read(p, &old);
-        update_transitions(&mut run, &old, &new, 1000.0, &cur, (0.0, 0.0));
+        update_transitions(
+            &mut run,
+            &old,
+            &new,
+            1000.0,
+            Clock::at(1000.0),
+            &cur,
+            (0.0, 0.0),
+        );
         assert_eq!(run.len(), 1);
         assert_eq!(run[0].sample(1050.0, (0.0, 0.0)), AnimValue::Num(0.5));
         // Volta no meio: parte de 0,5 e leva metade do tempo.
@@ -2562,6 +2642,7 @@ mod tests {
             &new,
             &old,
             1050.0,
+            Clock::at(1050.0),
             &|_| AnimValue::Num(0.0),
             (0.0, 0.0),
         );
@@ -2577,7 +2658,15 @@ mod tests {
         let a = ComputedStyle::initial();
         let mut b = a.clone();
         b.opacity = 0.3;
-        update_transitions(&mut run, &a, &b, 0.0, &|p| read(p, &a), (0.0, 0.0));
+        update_transitions(
+            &mut run,
+            &a,
+            &b,
+            0.0,
+            Clock::at(0.0),
+            &|p| read(p, &a),
+            (0.0, 0.0),
+        );
         assert!(run.is_empty());
     }
 

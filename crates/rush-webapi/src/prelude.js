@@ -2009,11 +2009,11 @@
     observe: function (el) {
       if (this._t.some(function (t) { return t.el === el; })) return;
       this._t.push({ el: el, last: null });
-      if (geoObservers.indexOf(this) < 0) geoObservers.push(this);
+      if (geoObservers.indexOf(this) < 0) { geoObservers.push(this); N.watchGeo(true); }
       scheduleGeo();
     },
     unobserve: function (el) { def(this, '_t', this._t.filter(function (t) { return t.el !== el; })); },
-    disconnect: function () { def(this, '_t', []); var i = geoObservers.indexOf(this); if (i >= 0) geoObservers.splice(i, 1); },
+    disconnect: function () { def(this, '_t', []); var i = geoObservers.indexOf(this); if (i >= 0) geoObservers.splice(i, 1); N.watchGeo(geoObservers.length > 0); },
     takeRecords: function () { return []; },
     _check: function () {
       var v = N.viewport();
@@ -2072,11 +2072,11 @@
     observe: function (el) {
       if (this._t.some(function (t) { return t.el === el; })) return;
       this._t.push({ el: el, last: null });
-      if (geoObservers.indexOf(this) < 0) geoObservers.push(this);
+      if (geoObservers.indexOf(this) < 0) { geoObservers.push(this); N.watchGeo(true); }
       scheduleGeo();
     },
     unobserve: function (el) { def(this, '_t', this._t.filter(function (t) { return t.el !== el; })); },
-    disconnect: function () { def(this, '_t', []); var i = geoObservers.indexOf(this); if (i >= 0) geoObservers.splice(i, 1); },
+    disconnect: function () { def(this, '_t', []); var i = geoObservers.indexOf(this); if (i >= 0) geoObservers.splice(i, 1); N.watchGeo(geoObservers.length > 0); },
     _check: function () {
       var entries = [];
       var fresh = N.layoutState() === 2;
@@ -2329,306 +2329,13 @@
   // Fullscreen API: platform.js (@plataforma@).
   // @dom:xpath@ (xpath.js: document.evaluate, XPathEvaluator; ver lib.rs)
 
-  // Web Animations API (WAAPI) dirigida por requestAnimationFrame.
-  var waapiAnims = [];
-  var waapiRaf = false;
-  var WAAPI_COLORS = {
-    transparent: [0, 0, 0, 0], black: [0, 0, 0, 1], white: [255, 255, 255, 1],
-    red: [255, 0, 0, 1], green: [0, 128, 0, 1], blue: [0, 0, 255, 1],
-    yellow: [255, 255, 0, 1], cyan: [0, 255, 255, 1], magenta: [255, 0, 255, 1],
-    gray: [128, 128, 128, 1], grey: [128, 128, 128, 1], orange: [255, 165, 0, 1]
-  };
-  function parseColorStr(s) {
-    s = String(s).trim().toLowerCase();
-    if (WAAPI_COLORS[s]) return WAAPI_COLORS[s];
-    var m = /^#([0-9a-f]{3,8})$/.exec(s);
-    if (m) {
-      var h = m[1];
-      if (h.length === 3 || h.length === 4) {
-        return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16), h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1];
-      }
-      if (h.length === 6 || h.length === 8) {
-        return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
-      }
-    }
-    m = /^rgba?\(\s*([^)]+)\)$/.exec(s);
-    if (m) {
-      var p = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
-      if (p.length >= 3 && !isNaN(p[0]) && !isNaN(p[1]) && !isNaN(p[2])) {
-        return [p[0], p[1], p[2], p.length >= 4 && !isNaN(p[3]) ? p[3] : 1];
-      }
-    }
-    return null;
-  }
-  function parseNumUnit(v) {
-    if (typeof v === 'number' && isFinite(v)) return [v, ''];
-    var m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z%]*)$/i.exec(String(v).trim());
-    return m ? [parseFloat(m[1]), m[2]] : null;
-  }
-  function parseTransformFns(s) {
-    var out = [], re = /([a-zA-Z]+)\(([^)]*)\)/g, m;
-    while ((m = re.exec(String(s))) !== null) {
-      var args = m[2].split(',').map(function (x) { return parseNumUnit(x); });
-      if (args.some(function (a) { return !a; })) return null;
-      out.push({ fn: m[1], args: args });
-    }
-    return out.length ? out : null;
-  }
-  function lerpVal(a, b, t) {
-    if (a === b) return t < 0.5 ? a : b;
-    var na = parseNumUnit(a), nb = parseNumUnit(b);
-    if (na && nb && (na[1] === nb[1] || na[0] === 0 || nb[0] === 0)) {
-      var unit = na[1] || nb[1];
-      var v = na[0] + (nb[0] - na[0]) * t;
-      return unit ? (Math.round(v * 1000) / 1000) + unit : String(Math.round(v * 10000) / 10000);
-    }
-    var ca = parseColorStr(a), cb = parseColorStr(b);
-    if (ca && cb) {
-      var r = Math.round(ca[0] + (cb[0] - ca[0]) * t);
-      var g = Math.round(ca[1] + (cb[1] - ca[1]) * t);
-      var bl = Math.round(ca[2] + (cb[2] - ca[2]) * t);
-      var al = Math.round((ca[3] + (cb[3] - ca[3]) * t) * 1000) / 1000;
-      return 'rgba(' + r + ',' + g + ',' + bl + ',' + al + ')';
-    }
-    var ta = parseTransformFns(a), tb = parseTransformFns(b);
-    if (ta && tb && ta.length === tb.length && ta.every(function (x, i) { return x.fn === tb[i].fn && x.args.length === tb[i].args.length; })) {
-      return ta.map(function (x, i) {
-        var vals = x.args.map(function (argA, j) {
-          var argB = tb[i].args[j];
-          var u = argA[1] || argB[1];
-          var v = Math.round((argA[0] + (argB[0] - argA[0]) * t) * 1000) / 1000;
-          return v + u;
-        });
-        return x.fn + '(' + vals.join(', ') + ')';
-      }).join(' ');
-    }
-    return t < 0.5 ? a : b;
-  }
-  function cubicBezierAt(x1, y1, x2, y2, t) {
-    if (t <= 0) return 0; if (t >= 1) return 1;
-    var u = t;
-    for (var i = 0; i < 6; i++) {
-      var iu = 1 - u;
-      var x = 3 * iu * iu * u * x1 + 3 * iu * u * u * x2 + u * u * u;
-      var dx = 3 * iu * iu * x1 + 6 * iu * u * (x2 - x1) + 3 * u * u * (1 - x2);
-      if (Math.abs(dx) < 1e-6) break;
-      u = Math.max(0, Math.min(1, u - (x - t) / dx));
-    }
-    var iu = 1 - u;
-    return 3 * iu * iu * u * y1 + 3 * iu * u * u * y2 + u * u * u;
-  }
-  function makeEasing(name) {
-    var s = String(name || 'linear').trim().toLowerCase();
-    if (s === 'linear') return function (t) { return t; };
-    if (s === 'ease') return function (t) { return cubicBezierAt(0.25, 0.1, 0.25, 1, t); };
-    if (s === 'ease-in') return function (t) { return cubicBezierAt(0.42, 0, 1, 1, t); };
-    if (s === 'ease-out') return function (t) { return cubicBezierAt(0, 0, 0.58, 1, t); };
-    if (s === 'ease-in-out') return function (t) { return cubicBezierAt(0.42, 0, 0.58, 1, t); };
-    var m = /^cubic-bezier\(\s*([^)]+)\)$/.exec(s);
-    if (m) {
-      var p = m[1].split(',').map(Number);
-      if (p.length === 4 && p.every(isFinite)) return function (t) { return cubicBezierAt(p[0], p[1], p[2], p[3], t); };
-    }
-    m = /^steps\(\s*(\d+)(?:\s*,\s*([^)]+))?\)$/.exec(s);
-    if (m) {
-      var n = Math.max(1, parseInt(m[1], 10));
-      var start = m[2] && m[2].indexOf('start') >= 0;
-      return function (t) { return Math.min(1, (Math.floor(t * n) + (start ? 1 : 0)) / n); };
-    }
-    return function (t) { return t; };
-  }
-  function normalizeKeyframes(kf) {
-    var list = [];
-    if (Array.isArray(kf)) {
-      list = kf.map(function (o) { return Object.assign({}, o || {}); });
-    } else if (kf && typeof kf === 'object') {
-      var props = [], maxLen = 0;
-      for (var k in kf) {
-        if (k === 'offset' || k === 'easing' || k === 'composite') continue;
-        var arr = Array.isArray(kf[k]) ? kf[k] : [kf[k]];
-        props.push([k, arr]);
-        if (arr.length > maxLen) maxLen = arr.length;
-      }
-      for (var i = 0; i < maxLen; i++) {
-        var frame = {};
-        props.forEach(function (p) { if (i < p[1].length) frame[p[0]] = p[1][i]; });
-        list.push(frame);
-      }
-    }
-    if (!list.length) return [];
-    var n = list.length;
-    for (var i = 0; i < n; i++) {
-      if (list[i].offset === undefined || list[i].offset === null) {
-        list[i].offset = n === 1 ? 1 : i / (n - 1);
-      } else {
-        list[i].offset = Number(list[i].offset);
-      }
-    }
-    list.sort(function (a, b) { return a.offset - b.offset; });
-    return list;
-  }
-  function sampleKeyframes(el, frames, progress) {
-    if (!frames.length || !el.style) return;
-    var props = Object.create(null);
-    frames.forEach(function (f) {
-      for (var k in f) if (k !== 'offset' && k !== 'easing' && k !== 'composite') props[k] = true;
-    });
-    for (var prop in props) {
-      var pts = [];
-      frames.forEach(function (f) { if (f[prop] !== undefined) pts.push({ offset: f.offset, val: f[prop] }); });
-      if (!pts.length) continue;
-      var val;
-      if (progress <= pts[0].offset || pts.length === 1) val = pts[0].val;
-      else if (progress >= pts[pts.length - 1].offset) val = pts[pts.length - 1].val;
-      else {
-        for (var i = 0; i < pts.length - 1; i++) {
-          if (progress >= pts[i].offset && progress <= pts[i + 1].offset) {
-            var span = pts[i + 1].offset - pts[i].offset;
-            var localT = span > 0 ? (progress - pts[i].offset) / span : 1;
-            val = lerpVal(pts[i].val, pts[i + 1].val, localT);
-            break;
-          }
-        }
-      }
-      try { el.style[prop] = val; } catch (e) { /* nada */ }
-    }
-  }
-  function tickWaapi(now) {
-    waapiRaf = false;
-    // Cópia: os `finish` da página cancelam e criam animações no meio.
-    var list = waapiAnims.slice();
-    for (var i = 0; i < list.length; i++) {
-      var a = list[i];
-      if (a.playState !== 'running') continue;
-      if (a._start === null) a._start = now - a.currentTime / (a.playbackRate || 1);
-      var elapsed = (now - a._start) * a.playbackRate;
-      a.currentTime = elapsed;
-      var activeDur = a._dur * a._iters;
-      if (elapsed < a._delay) {
-        if (a._fill === 'backwards' || a._fill === 'both') {
-          var p0 = (a._dir === 'reverse' || a._dir === 'alternate-reverse') ? 1 : 0;
-          sampleKeyframes(a._el, a._frames, a._ease(p0));
-        }
-        continue;
-      }
-      var activeTime = elapsed - a._delay;
-      if (isFinite(activeDur) && activeTime >= activeDur) {
-        var iterIdx = a._iters > 0 ? Math.max(0, Math.ceil(a._iters) - 1) : 0;
-        var rev = a._dir === 'reverse' || (a._dir === 'alternate' && iterIdx % 2 === 1) || (a._dir === 'alternate-reverse' && iterIdx % 2 === 0);
-        var endP = a._dur > 0 ? (rev ? 0 : 1) : 1;
-        a.playState = 'finished';
-        a.currentTime = a._delay + activeDur;
-        if (a._fill === 'forwards' || a._fill === 'both') sampleKeyframes(a._el, a._frames, a._ease(endP));
-        a._resolve(a);
-        var ev = new Event('finish');
-        if (typeof a.onfinish === 'function') callListener(a.onfinish, a, ev);
-        dispatch(a, ev);
-        continue;
-      }
-      var iter = a._dur > 0 ? Math.floor(activeTime / a._dur) : 0;
-      var rawP = a._dur > 0 ? (activeTime % a._dur) / a._dur : 1;
-      var rev = a._dir === 'reverse' || (a._dir === 'alternate' && iter % 2 === 1) || (a._dir === 'alternate-reverse' && iter % 2 === 0);
-      var p = rev ? 1 - rawP : rawP;
-      a._progress = a._ease(p);
-      sampleKeyframes(a._el, a._frames, a._progress);
-    }
-    waapiAnims = waapiAnims.filter(function (a) { return a.playState === 'running'; });
-    if (waapiAnims.length && !waapiRaf) {
-      waapiRaf = true;
-      requestAnimationFrame(tickWaapi);
-    }
-  }
-  function scheduleWaapi() {
-    if (!waapiRaf && waapiAnims.length) {
-      waapiRaf = true;
-      requestAnimationFrame(tickWaapi);
-    }
-  }
-
   var ELP = G.Element.prototype;
   methods(ELP, {
-    animate: function (keyframes, opts) {
-      var el = this;
-      var o = typeof opts === 'number' ? { duration: opts } : (opts && typeof opts === 'object' ? opts : {});
-      var frames = normalizeKeyframes(keyframes);
-      var dur = Math.max(0, Number(o.duration) || 0);
-      var delay = Number(o.delay) || 0;
-      var iters = o.iterations === undefined ? 1 : Math.max(0, Number(o.iterations));
-      var dir = o.direction || 'normal';
-      var fill = o.fill || 'none';
-      var ease = makeEasing(o.easing);
-      var a = Object.create(ETP);
-      var resFn, rejFn, settled = false;
-      a.finished = new Promise(function (res, rej) { resFn = res; rejFn = rej; });
-      a.ready = resolved(a);
-      a._el = el; a._frames = frames; a._dur = dur; a._delay = delay; a._iters = iters;
-      a._dir = dir; a._fill = fill; a._ease = ease; a._start = N.now(); a._progress = 0;
-      a._resolve = function (v) { if (!settled) { settled = true; resFn(v); } };
-      a._reject = function (e) { if (!settled) { settled = true; rejFn(e); } };
-      a.id = o.id ? String(o.id) : '';
-      a.playState = 'running'; a.currentTime = 0; a.playbackRate = 1;
-      a.onfinish = null; a.oncancel = null;
-      a.effect = {
-        getComputedTiming: function () { return { progress: a.playState === 'finished' ? 1 : a._progress, duration: dur, delay: delay, iterations: iters, fill: fill }; },
-        getKeyframes: function () { return frames.slice(); },
-        updateTiming: function (t) { if (t && t.duration !== undefined) a._dur = Math.max(0, Number(t.duration) || 0); }
-      };
-      a.cancel = function () {
-        if (a.playState === 'idle') return;
-        a.playState = 'idle';
-        var idx = waapiAnims.indexOf(a);
-        if (idx >= 0) waapiAnims.splice(idx, 1);
-        a._reject(new DOMException('The user aborted a request.', 'AbortError'));
-        setTimeout(function () {
-          var e = new Event('cancel');
-          if (typeof a.oncancel === 'function') callListener(a.oncancel, a, e);
-          dispatch(a, e);
-        }, 0);
-      };
-      a.finish = function () {
-        if (a.playState === 'finished') return;
-        a.playState = 'finished';
-        var idx = waapiAnims.indexOf(a);
-        if (idx >= 0) waapiAnims.splice(idx, 1);
-        var activeDur = a._dur * a._iters;
-        a.currentTime = isFinite(activeDur) ? a._delay + activeDur : a.currentTime;
-        a._progress = 1;
-        if (fill === 'forwards' || fill === 'both') sampleKeyframes(el, frames, 1);
-        a._resolve(a);
-        var e = new Event('finish');
-        if (typeof a.onfinish === 'function') callListener(a.onfinish, a, e);
-        dispatch(a, e);
-      };
-      a.pause = function () { if (a.playState === 'running') a.playState = 'paused'; };
-      a.play = function () {
-        if (a.playState === 'running') return;
-        a.playState = 'running';
-        a._start = N.now() - a.currentTime / (a.playbackRate || 1);
-        if (waapiAnims.indexOf(a) < 0) waapiAnims.push(a);
-        scheduleWaapi();
-      };
-      a.reverse = function () { a.playbackRate = -a.playbackRate; };
-      a.commitStyles = function () { if (frames.length) sampleKeyframes(el, frames, a.playState === 'finished' ? 1 : a._progress); };
-      a.persist = function () {};
-      a.updatePlaybackRate = function (r) { a.playbackRate = Number(r) || 1; };
-      if (dur === 0 && delay <= 0 && isFinite(iters)) {
-        a.playState = 'finished';
-        a._progress = 1;
-        if (frames.length && (fill === 'forwards' || fill === 'both')) sampleKeyframes(el, frames, 1);
-        a._resolve(a);
-        setTimeout(function () { var e = new Event('finish'); if (typeof a.onfinish === 'function') callListener(a.onfinish, a, e); dispatch(a, e); }, 0);
-      } else {
-        if (delay <= 0 && frames.length) sampleKeyframes(el, frames, ease(0));
-        waapiAnims.push(a);
-        scheduleWaapi();
-      }
-      return a;
-    },
     requestPointerLock: function () {},
     checkVisibility: function () { return !!N.rect(this); },
     computedStyleMap: function () { return { get: function () { return null; } }; }
   });
-  // @dom:animacoes@ (anims.js: eventos e objetos das animações do CSS)
+  // @dom:animacoes@ (anims.js: Web Animations e eventos das animações do CSS)
   // @dom:canvas@
   // @dom:webgl@
   function canvasDim(el, attr, defVal) {
@@ -3413,7 +3120,9 @@
     afterLayout: afterLayout,
     formBody: formBody,
     animEvent: animEvent,
-    animDone: animDone,
+    animDue: animDue,
+    // As animações do motor moveram caixas sem layout.
+    boxesMoved: onScrollGeo,
     idleDeadline: idleDeadline,
     workerDispatch: workerDispatch,
     workerReceive: workerReceive,

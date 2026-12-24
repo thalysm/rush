@@ -255,9 +255,9 @@ fn estilo_calculado_durante_a_animacao() {
     let mut l = rush_engine::live::Live::new(&p, 400.0, 300.0, &Mono, 0.0);
     let view = rush_gfx::Rect::new(0.0, 0.0, 400.0, 300.0);
     l.frame(&p, 250.0, view, &Mono);
-    w.set_animated(l.animated(250.0));
+    w.sync_tracks(&mut l, 250.0);
     assert_eq!(eval(&mut w, &mut p, js), "0.25");
-    w.set_animated(Default::default());
+    w.sync_tracks(&mut l, 1000.0);
     assert_eq!(eval(&mut w, &mut p, js), "1");
 }
 

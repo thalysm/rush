@@ -160,6 +160,7 @@ pub const PROPERTIES: &[&str] = &[
     "align-self",
     "all",
     "animation",
+    "animation-composition",
     "animation-delay",
     "animation-direction",
     "animation-duration",
