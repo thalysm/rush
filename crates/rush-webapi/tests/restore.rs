@@ -92,6 +92,19 @@ fn fields_the_page_creates_later_wait_for_it() {
     assert_eq!(t.js(SHOW), "um|dois");
 }
 
+/// O que volta não vira atributo: `form.reset()` devolve o do HTML.
+#[test]
+fn what_comes_back_is_not_the_default() {
+    let mut t = T::new(FORM);
+    let saved = FormState(vec![("text|nome|0".into(), "Bia".into())]);
+    t.web.restore_form(&mut t.page, saved);
+    let see = "(i => i.value + i.getAttribute('value'))(document.querySelector('input'))";
+    assert_eq!(t.js(see), "BiaAna");
+    t.js("document.forms[0].reset(); ''");
+    assert_eq!(t.js(see), "AnaAna");
+    assert_eq!(t.state(), FormState::default());
+}
+
 #[test]
 fn a_field_already_filled_is_left_alone() {
     let mut t = T::new("<input name=a>");

@@ -64,11 +64,11 @@ fn check(html: &str, setup: &str, cases: &[(&str, &str)]) {
     for src in [cs, setup] {
         w.eval(&mut p, src).unwrap();
     }
-    // As respostas chegam de outra thread, que numa máquina cheia demora.
-    for turn in 0..200 {
+    // As respostas chegam de outra thread, e uma folha pede outra.
+    for _ in 0..200 {
         std::thread::sleep(Duration::from_millis(15));
         w.run_tasks(&mut p, Duration::from_millis(100));
-        if turn >= 9 && w.is_quiet() {
+        if w.is_quiet() && w.network_pending() == 0 {
             break;
         }
     }

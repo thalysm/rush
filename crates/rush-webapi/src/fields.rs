@@ -752,7 +752,7 @@ fn draft(s: &State, id: NodeId, kind: Kind) -> Option<Draft> {
         let e = s.doc.element(id)?;
         Some(Draft::new(
             kind,
-            e.attr("value").unwrap_or(""),
+            e.value().unwrap_or(""),
             &shown::limits(e, kind),
         ))
     })
@@ -900,7 +900,7 @@ pub(crate) fn date_text(rt: &mut Runtime, id: NodeId, kind: Kind, text: &str) {
 fn commit(rt: &mut Runtime, id: NodeId, d: Draft) {
     let value = d.value();
     let changed = with(|s| {
-        let old = s.doc.element(id).and_then(|e| e.attr("value"));
+        let old = s.doc.element(id).and_then(|e| e.value());
         let changed = old.unwrap_or("") != value;
         Rc::make_mut(&mut s.drafts).insert(id, d);
         s.doc.touch_node(id);
@@ -918,13 +918,13 @@ pub(crate) fn bad_input(s: &State, id: NodeId) -> bool {
     let Some(e) = s.doc.element(id) else {
         return false;
     };
-    let raw = e.attr("value").unwrap_or("");
+    let raw = e.value().unwrap_or("");
     match shown::date_kind(e) {
         Some(_) => raw.is_empty() && s.drafts.get(&id).is_some_and(Draft::any),
         None => {
             &*e.tag == "input"
                 && input_type(s, id) == "number"
-                && s.defaults.contains_key(&id)
+                && e.typed.is_some()
                 && !raw.is_empty()
                 && number::parse(raw).is_none()
         }
@@ -936,11 +936,7 @@ pub(crate) fn bad_input(s: &State, id: NodeId) -> bool {
 /// O valor de um `<input>` como o JS e o envio do formulário o veem: o
 /// atributo, saneado conforme o tipo.
 pub(crate) fn value_of(s: &State, id: NodeId) -> String {
-    let raw = s
-        .doc
-        .element(id)
-        .and_then(|e| e.attr("value"))
-        .unwrap_or("");
+    let raw = s.doc.element(id).and_then(|e| e.value()).unwrap_or("");
     sanitize(s, id, raw)
 }
 
@@ -976,28 +972,32 @@ pub(crate) fn sanitize(s: &State, id: NodeId, raw: &str) -> String {
     }
 }
 
-/// Guarda o valor de fábrica antes da primeira mudança (`defaultValue`, a
-/// base do `step`, `form.reset()`).
-pub(crate) fn note_default(s: &mut State, id: NodeId) {
-    // Os outros tipos (`hidden`, `submit`, `checkbox`...) têm um valor só.
-    let own = s.doc.is_tag(id, "input")
-        && (dom::is_text_input_type(&input_type(s, id))
-            || matches!(&*input_type(s, id), "color" | "range"));
-    if own && !s.defaults.contains_key(&id) {
-        let v = s.doc.element(id).and_then(|e| e.attr("value"));
-        let v = v.map(str::to_string);
-        s.defaults.insert(id, v);
+/// O campo tem um valor próprio, além do atributo? Os outros tipos
+/// (`hidden`, `submit`, `checkbox`...) só têm o atributo.
+fn owns_value(s: &State, id: NodeId) -> bool {
+    let ty = input_type(s, id);
+    s.doc.is_tag(id, "textarea")
+        || s.doc.is_tag(id, "input")
+            && (dom::is_text_input_type(&ty) || matches!(&*ty, "color" | "range"))
+}
+
+/// Troca o valor de um campo. O atributo (`getAttribute`, `[value=""]`,
+/// `outerHTML`, o que `form.reset()` devolve) fica como está.
+pub(crate) fn put_value(rt: &mut Runtime, id: NodeId, value: &str) {
+    let own = with(|s| {
+        let own = owns_value(s, id);
+        s.doc.set_value(id, own.then_some(value));
+        own
+    });
+    if !own {
+        dom::set_attr(rt, id, "value", value);
     }
 }
 
+/// `defaultValue`: o do atributo.
 pub(crate) fn default_of(s: &State, id: NodeId) -> String {
-    match s.defaults.get(&id) {
-        Some(v) => v.clone().unwrap_or_default(),
-        None => {
-            let e = s.doc.element(id);
-            e.and_then(|e| e.attr("value")).unwrap_or("").to_string()
-        }
-    }
+    let e = s.doc.element(id);
+    e.and_then(|e| e.attr("value")).unwrap_or("").to_string()
 }
 
 /// O JS trocou o valor: o que estava pela metade não vale mais.
@@ -1019,8 +1019,7 @@ pub(crate) fn publish(s: &mut State) {
                     .then(|| s.doc.element(**id))
                     .flatten();
                 e.map_or(true, |e| {
-                    shown::date_kind(e) != Some(d.kind)
-                        || e.attr("value").unwrap_or("") != d.value()
+                    shown::date_kind(e) != Some(d.kind) || e.value().unwrap_or("") != d.value()
                 })
             })
             .map(|(id, _)| *id)
@@ -1140,16 +1139,10 @@ pub(crate) fn js_default(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<V
     Ok(dom::js_str(rt, &v))
 }
 
-/// `defaultValue = x`: com o valor já mudado, só o de fábrica muda.
+/// `defaultValue = x`.
 pub(crate) fn js_set_default(rt: &mut Runtime, _: Value, args: &[Value]) -> Result<Value, Value> {
     let id = dom::node_arg(rt, args, 0)?;
     let v = dom::str_arg(rt, args, 1)?;
-    let dirty = with(|s| {
-        let slot = s.defaults.get_mut(&id);
-        slot.map(|d| *d = Some(v.clone())).is_some()
-    });
-    if !dirty {
-        dom::set_attr(rt, id, "value", &v);
-    }
+    dom::set_attr(rt, id, "value", &v);
     Ok(Value::Undefined)
 }

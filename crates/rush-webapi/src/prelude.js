@@ -218,6 +218,8 @@
     movementX: 0, movementY: 0
   }));
   var MEP = MouseEvent.prototype;
+  // O botão contado a partir de 1; num movimento, só se houver um apertado.
+  getter(MEP, 'which', function () { return /move$/.test(this.type) && !this._buttons ? 0 : this._button + 1; });
   getter(MEP, 'pageX', function () { return this._clientX + G.scrollX; });
   getter(MEP, 'pageY', function () { return this._clientY + G.scrollY; });
   getter(MEP, 'x', function () { return this._clientX; });
@@ -226,7 +228,8 @@
   getter(MEP, 'offsetY', function () { var r = this.target && this.target.getBoundingClientRect ? this.target.getBoundingClientRect() : { top: 0 }; return this._clientY - r.top; });
   def(MEP, 'getModifierState', function (k) { return k === 'Control' ? this._ctrlKey : k === 'Shift' ? this._shiftKey : k === 'Alt' ? this._altKey : k === 'Meta' ? this._metaKey : false; });
   eventClass('PointerEvent', MouseEvent, { pointerId: 0, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: '', isPrimary: false });
-  def(G.PointerEvent.prototype, 'getCoalescedEvents', function () { return []; });
+  // Cada movimento sai no seu evento: o único agrupado é ele mesmo.
+  def(G.PointerEvent.prototype, 'getCoalescedEvents', function () { return this.isTrusted && this.type === 'pointermove' ? [this] : []; });
   eventClass('WheelEvent', MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 });
   eventClass('DragEvent', MouseEvent, { dataTransfer: null });
   var KeyboardEvent = eventClass('KeyboardEvent', UIEvent, withMods({ key: '', code: '', location: 0, repeat: false, isComposing: false, charCode: 0, keyCode: 0 }));
@@ -272,6 +275,15 @@
   def(ETP, 'constructor', EventTarget);
   G.EventTarget = EventTarget;
 
+  // Eventos de animação que só saem se alguém ouvir (anims.rs): 1 para os das
+  // transições, 2 para os das animações. Os `webkit*` são os nomes antigos.
+  var ANIM_BITS = Object.create(null), OLD_ANIM_NAMES = Object.create(null);
+  ['run', 'start', 'end', 'cancel'].forEach(function (k) { ANIM_BITS['transition' + k] = 1; });
+  ['start', 'iteration', 'end', 'cancel'].forEach(function (k) { ANIM_BITS['animation' + k] = 2; });
+  [['transitionend', 'webkitTransitionEnd'], ['animationstart', 'webkitAnimationStart'], ['animationiteration', 'webkitAnimationIteration'], ['animationend', 'webkitAnimationEnd']].forEach(function (p) {
+    OLD_ANIM_NAMES[p[0]] = p[1];
+    ANIM_BITS[p[1]] = ANIM_BITS[p[0]];
+  });
   var PASSIVE_DEFAULT = { wheel: 1, mousewheel: 1, touchstart: 1, touchmove: 1 };
   function lsOf(t, make) {
     var m = t.__ls;
@@ -304,6 +316,7 @@
       }
       if (signal && signal.aborted) return;
       type = String(type);
+      if (ANIM_BITS[type]) N.watchAnim(ANIM_BITS[type]);
       var m = lsOf(t, true);
       var list = m[type] || (m[type] = []);
       for (var i = 0; i < list.length; i++) if (list[i].cb === cb && list[i].capture === capture) return;
@@ -435,6 +448,14 @@
         s.passive = false;
       }
     }
+    if (!list && s.trusted && m && OLD_ANIM_NAMES[s.type]) {
+      // Quem só ouve o nome antigo recebe o evento com ele.
+      var name = s.type;
+      if (!m[s.type = OLD_ANIM_NAMES[name]] || typeof h === 'function') { s.type = name; return; }
+      invoke(t, e, s, capture);
+      s.type = name;
+      return;
+    }
     if (!list || s.stopImm) return;
     var copy = list.slice();
     for (var i = 0; i < copy.length; i++) {
@@ -468,6 +489,7 @@
         var hs = this.__on;
         if (!hs) { hs = Object.create(null); def(this, '__on', hs); }
         hs[type] = typeof f === 'function' ? f : null;
+        if (ANIM_BITS[type]) N.watchAnim(ANIM_BITS[type]);
         if (type === 'wheel') noteWheel(this);
         if (type === 'beforeunload') unloadGuard();
       }
@@ -1349,12 +1371,18 @@
   def(Headers.prototype, G.Symbol.iterator, Headers.prototype.entries);
   G.Headers = Headers;
 
-  function FormData(form) {
+  function FormData(form, submitter) {
     def(this, '_l', []);
-    if (form && form.elements) {
-      var self = this;
-      formFields(form).forEach(function (p) { self._l.push(p); });
+    if (form === undefined) return;
+    var F = "Failed to construct 'FormData': ";
+    if (!(form instanceof G.HTMLFormElement)) throw new TypeError(F + "parameter 1 is not of type 'HTMLFormElement'.");
+    if (submitter != null) {
+      if (!(submitter instanceof G.HTMLElement) || !/^(submit|image)$/.test(submitter.type || '')) throw new TypeError(F + 'The specified element is not a submit button.');
+      if (submitter.form !== form) throw new DOMException(F + 'The specified element is not owned by this form element.', 'NotFoundError');
     }
+    var made = formEntries(form, submitter);
+    if (!made) throw new DOMException(F + 'The form is constructing entry list.', 'InvalidStateError');
+    def(this, '_l', made._l);
   }
   methods(FormData.prototype, {
     append: function (k, v) { this._l.push([String(k), v instanceof Blob ? v : String(v)]); },
@@ -1371,24 +1399,7 @@
   def(FormData.prototype, G.Symbol.iterator, FormData.prototype.entries);
   G.FormData = FormData;
 
-  function formFields(form) {
-    var out = [];
-    Array.from(form.elements).forEach(function (el) {
-      var name = el.name;
-      if (!name || N.isDisabled(el)) return;
-      var t = (el.type || '').toLowerCase();
-      if ((t === 'checkbox' || t === 'radio') && !el.checked) return;
-      if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image') return;
-      if (t === 'file') {
-        var fs = el.files;
-        for (var i = 0; fs && i < fs.length; i++) out.push([name, fs[i]]);
-        if (!fs || !fs.length) out.push([name, new G.File([], '', { type: 'application/octet-stream' })]);
-        return;
-      }
-      out.push([name, el.value]);
-    });
-    return out;
-  }
+  // @dom:formularios@ (forms.js: o que um formulário envia)
 
   // ------------------------------------------------------ fetch & cia
   // Corpo de Request/Response. Três fontes possíveis: `_net` (NetBody: o
@@ -2079,8 +2090,13 @@
     disconnect: function () { def(this, '_t', []); var i = geoObservers.indexOf(this); if (i >= 0) geoObservers.splice(i, 1); },
     _check: function () {
       var entries = [];
+      var fresh = N.layoutState() === 2;
       this._t.forEach(function (t) {
-        var r = N.rect(t.el) || [0, 0, 0, 0];
+        var r = N.rect(t.el);
+        // Sem caixa num layout velho: o elemento é novo. O `afterLayout`
+        // chama de novo, já com a medida.
+        if (!r && !fresh) return;
+        r = r || [0, 0, 0, 0];
         var key = r[2] + 'x' + r[3];
         if (t.last === key) return;
         t.last = key;
@@ -2244,17 +2260,17 @@
     var el = activeAt(target);
     if (el && N.isDisabled(el)) return true;
     var post = el && preActivate(el);
-    var ok = dispatch(target, make());
+    var e = make(), ok = dispatch(target, e);
     if (post) {
       if (ok && make !== makeClick) N.typed(el);
       post(ok);
     }
-    if (ok && el) activate(el, target, byUser);
+    if (ok && el) activate(el, target, byUser, e.isTrusted && e.screenX | e.screenY ? [e.offsetX, e.offsetY] : null);
     return ok;
   }
   function makeClick() { return new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 }); }
   function trustedClick() { return trusted(G.PointerEvent, 'click', { bubbles: true, cancelable: true, composed: true, view: G, detail: 1 }); }
-  function activate(el, target, byUser) {
+  function activate(el, target, byUser, at) {
     var type = (el.getAttribute('type') || '').toLowerCase();
     switch (el.localName) {
       case 'label':
@@ -2274,7 +2290,10 @@
         var form = el.form;
         if (type === 'file' && el.localName === 'input') { N.pickFile(el); return; }
         if (type === 'color' && el.localName === 'input') { if (hasActivation()) N.openPicker(el); return; }
-        if (form && (type === 'submit' || type === 'image')) { if (form.isConnected) submitForm(form, el); }
+        if (form && (type === 'submit' || type === 'image')) {
+          if (type === 'image') def(el, '__clickAt', at || null);
+          if (form.isConnected) submitForm(form, el);
+        }
         else if (form && type === 'reset') form.reset();
         else runCommand(el);
         return;
@@ -2617,17 +2636,11 @@
       }
       return a;
     },
-    getAnimations: function () {
-      var el = this;
-      return waapiAnims.filter(function (a) { return a._el === el; });
-    },
-    setPointerCapture: function (id) { (this.__pc || (this.__pc = {}))[id] = true; },
-    releasePointerCapture: function (id) { if (this.__pc) delete this.__pc[id]; },
-    hasPointerCapture: function (id) { return !!(this.__pc && this.__pc[id]); },
     requestPointerLock: function () {},
     checkVisibility: function () { return !!N.rect(this); },
     computedStyleMap: function () { return { get: function () { return null; } }; }
   });
+  // @dom:animacoes@ (anims.js: eventos e objetos das animações do CSS)
   // @dom:canvas@
   // @dom:webgl@
   function canvasDim(el, attr, defVal) {
@@ -3379,10 +3392,11 @@
           width: 23, height: 23, pressure: phase === 'end' || phase === 'cancel' ? 0 : 0.5,
           button: type === 'pointermove' ? -1 : 0, buttons: phase === 'start' || phase === 'move' ? 1 : 0 });
         if (type === 'pointerdown' || type === 'pointerup') lastActivation = N.now();
-        dispatch(target, trusted(G.PointerEvent, type, i));
+        dispatch(touchCapture(Object.assign({}, i, { cancelable: false })) || target, trusted(G.PointerEvent, type, i));
+        if (type === 'pointerup' || type === 'pointercancel') { touchDown = false; touchWanted = null; touchCapture(i); }
       }
       if (phase === 'take') { pointer('pointercancel', true); pointer('pointerout', true); pointer('pointerleave', false); return true; }
-      if (phase === 'start') { pointer('pointerover', true); pointer('pointerenter', false); pointer('pointerdown', true); }
+      if (phase === 'start') { touchDown = true; pointer('pointerover', true); pointer('pointerenter', false); pointer('pointerdown', true); }
       else if (!free) {
         pointer(phase === 'move' ? 'pointermove' : phase === 'end' ? 'pointerup' : 'pointercancel', true);
         if (phase !== 'move') { pointer('pointerout', true); pointer('pointerleave', false); }
@@ -3409,6 +3423,9 @@
       callListener(function () { return o._cb.call(o, recs, o); }, o);
     },
     afterLayout: afterLayout,
+    formBody: formBody,
+    animEvent: animEvent,
+    animDone: animDone,
     idleDeadline: idleDeadline,
     workerDispatch: workerDispatch,
     workerReceive: workerReceive,

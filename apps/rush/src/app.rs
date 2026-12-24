@@ -2222,7 +2222,9 @@ impl App {
         }
         let hit = self.hit(x, y);
         let card = self.geom().card;
-        if hit == Hit::Page {
+        // Com um botão apertado na página, ela segue o ponteiro até soltar,
+        // mesmo fora dela (arrastar uma barra, `setPointerCapture`).
+        if hit == Hit::Page || self.page_mouse_down {
             self.mouse_in_page = true;
             self.send_input(
                 InputEvent::MouseMove {

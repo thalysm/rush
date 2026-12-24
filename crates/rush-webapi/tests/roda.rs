@@ -173,14 +173,15 @@ fn side_buttons_tell_the_page_first() {
     t.eval("got = []; a.addEventListener('mouseup', e => e.preventDefault()); 0");
     assert!(!t.web.click(&mut t.page, A.0, A.1, Button::Forward, NONE));
     assert_eq!(t.eval("got[0]"), "pointerdown:4:16");
-    // O do meio e o direito têm os bits deles.
+    // O do meio e o direito têm os bits deles, e o segundo botão se soma ao
+    // primeiro sem outro `pointerdown`.
     t.eval("got = []; 0");
     t.web
         .mouse_down(&mut t.page, A.0, A.1, Button::Middle, NONE);
     t.web.mouse_down(&mut t.page, A.0, A.1, Button::Right, NONE);
     assert_eq!(
-        t.eval("got[1] + ' ' + got[3]"),
-        "mousedown:1:4 mousedown:2:2"
+        t.eval("got[1] + ' ' + got[2]"),
+        "mousedown:1:4 mousedown:2:6"
     );
 }
 

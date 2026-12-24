@@ -1,13 +1,15 @@
 //! `Date`: valor de tempo em milissegundos desde a época (UTC), com as
 //! conversões de calendário da especificação, `Date.parse` (ISO 8601, o
 //! formato de `toString`/`toUTCString` e as formas soltas mais comuns) e
-//! `toLocale*` via `Intl` (en-US e pt-BR).
+//! `toLocale*` via `Intl`.
 //!
-//! Fuso local: não há API portável sem `unsafe` para ler o fuso do sistema;
-//! usamos o deslocamento fixado pelo embutidor (`set_timezone_offset`), ou a
-//! variável `TZ` (formatos simples e alguns nomes IANA), ou UTC.
+//! Fuso local: o que o embutidor fixar (`set_timezone_offset`), a variável
+//! `TZ` ou o do sistema, por data (ver `tz` e `intl_host`).
+
+use std::sync::Arc;
 
 use crate::heap::{ObjKind, Object};
+use crate::tz::{Span, Zone};
 use crate::value::{Key, ObjRef, Value};
 use crate::vm::Runtime;
 
@@ -255,86 +257,134 @@ pub(crate) fn time_clip(t: f64) -> f64 {
 
 // ------------------------------------------------------------ fuso local
 
-/// Deslocamento local em minutos a leste de UTC.
-pub(crate) fn tz_offset_min(rt: &mut Runtime) -> i32 {
-    if let Some(o) = rt.date_tz_offset {
-        return o;
-    }
-    let o = std::env::var("TZ")
-        .ok()
-        .and_then(|s| parse_tz_name(&s))
-        .unwrap_or(0);
-    rt.date_tz_offset = Some(o);
-    o
+/// O fuso local e o último trecho consultado: datas vizinhas caem quase
+/// sempre no mesmo, e aí a conversão é uma soma.
+pub(crate) struct LocalTz {
+    zone: Option<Arc<Zone>>,
+    span: Span,
 }
 
-/// Nome IANA (ou forma fixa) → deslocamento em minutos. Sem horário de
-/// verão: cobre UTC, formas `UTC±H[:MM]`/`Etc/GMT±H` e alguns fusos fixos.
-pub(crate) fn parse_tz_name(s: &str) -> Option<i32> {
+impl Default for LocalTz {
+    fn default() -> Self {
+        LocalTz {
+            zone: None,
+            span: Span {
+                offset_ms: 0.0,
+                from: 0.0,
+                until: 0.0,
+            },
+        }
+    }
+}
+
+pub(crate) fn local_zone(rt: &mut Runtime) -> Arc<Zone> {
+    rt.tz
+        .zone
+        .get_or_insert_with(crate::intl_host::local_zone)
+        .clone()
+}
+
+/// Deslocamento local em `t`, em ms.
+pub(crate) fn offset_ms(rt: &mut Runtime, t: f64) -> f64 {
+    let s = rt.tz.span;
+    if t >= s.from && t < s.until {
+        return s.offset_ms;
+    }
+    if !t.is_finite() {
+        return 0.0;
+    }
+    rt.tz.span = local_zone(rt).at(t);
+    rt.tz.span.offset_ms
+}
+
+/// Fuso pelo nome IANA ou por um deslocamento (`+05:30`, `UTC-3`).
+pub(crate) fn zone_named(s: &str) -> Option<Arc<Zone>> {
     let t = s.trim();
+    const UTC: [&str; 12] = [
+        "UTC",
+        "Etc/UTC",
+        "GMT",
+        "Etc/GMT",
+        "Z",
+        "UCT",
+        "Etc/UCT",
+        "Zulu",
+        "Etc/Zulu",
+        "Universal",
+        "Etc/Universal",
+        "Etc/Greenwich",
+    ];
+    if UTC.iter().any(|n| t.eq_ignore_ascii_case(n)) {
+        return Some(Arc::new(Zone::fixed("UTC", 0)));
+    }
+    if let Some(z) = crate::intl_host::zone(t) {
+        return Some(z);
+    }
+    let min = parse_tz_name(t)?;
+    let name = if t.starts_with(['+', '-']) {
+        let sign = if min < 0 { '-' } else { '+' };
+        format!("{sign}{:02}:{:02}", min.abs() / 60, min.abs() % 60)
+    } else {
+        t.to_string()
+    };
+    Some(Arc::new(Zone::fixed(&name, min * 60)))
+}
+
+/// Deslocamento fixo (`+05:30`, `UTC±H[:MM]`, `Etc/GMT±H`) em minutos. Sem a
+/// base do sistema, vale também para os fusos do Brasil.
+fn parse_tz_name(t: &str) -> Option<i32> {
     let fixed = [
-        ("UTC", 0),
-        ("Etc/UTC", 0),
-        ("GMT", 0),
-        ("Etc/GMT", 0),
-        ("Z", 0),
         ("America/Sao_Paulo", -180),
         ("America/Fortaleza", -180),
         ("America/Recife", -180),
         ("America/Bahia", -180),
         ("America/Belem", -180),
         ("America/Maceio", -180),
-        ("America/Araguaina", -180),
         ("America/Manaus", -240),
         ("America/Cuiaba", -240),
         ("America/Campo_Grande", -240),
         ("America/Porto_Velho", -240),
-        ("America/Boa_Vista", -240),
         ("America/Rio_Branco", -300),
         ("America/Noronha", -120),
-        ("America/Argentina/Buenos_Aires", -180),
-        ("America/Montevideo", -180),
-        ("America/Bogota", -300),
-        ("America/Lima", -300),
-        ("America/Mexico_City", -360),
-        ("Asia/Tokyo", 540),
-        ("Asia/Shanghai", 480),
-        ("Asia/Kolkata", 330),
-        ("Asia/Dubai", 240),
     ];
     for (n, o) in fixed {
         if t.eq_ignore_ascii_case(n) {
             return Some(o);
         }
     }
-    let rest = t
+    let (r, sign_mul) = t
         .strip_prefix("Etc/GMT")
         .map(|r| (r, -1))
         .or_else(|| t.strip_prefix("UTC").map(|r| (r, 1)))
-        .or_else(|| t.strip_prefix("GMT").map(|r| (r, 1)));
-    if let Some((r, sign_mul)) = rest {
-        let (sign, r) = match r.as_bytes().first() {
-            Some(b'+') => (1, &r[1..]),
-            Some(b'-') => (-1, &r[1..]),
-            _ => return None,
-        };
-        let (h, m) = match r.split_once(':') {
-            Some((h, m)) => (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?),
-            None => (r.parse::<i32>().ok()?, 0),
-        };
-        return Some(sign * sign_mul * (h * 60 + m));
-    }
-    None
+        .or_else(|| t.strip_prefix("GMT").map(|r| (r, 1)))
+        .unwrap_or((t, 1));
+    let (sign, r) = match r.as_bytes().first() {
+        Some(b'+') => (1, &r[1..]),
+        Some(b'-') => (-1, &r[1..]),
+        _ => return None,
+    };
+    let (h, m) = match r.split_once(':') {
+        Some(p) => p,
+        None if r.len() == 4 && r.is_ascii() => r.split_at(2),
+        None => (r, "0"),
+    };
+    let num = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<i32>().ok())
+            .flatten()
+    };
+    let (h, m) = (num(h)?, num(m)?);
+    (h < 24 && m < 60).then_some(sign * sign_mul * (h * 60 + m))
 }
 
-/// Nome do fuso para `resolvedOptions().timeZone`.
-pub(crate) fn tz_display_name(off: i32) -> String {
-    match off {
+/// Nome de um deslocamento fixado pelo embutidor.
+fn fixed_zone_name(min: i32) -> String {
+    match min {
         0 => "UTC".into(),
         -180 => "America/Sao_Paulo".into(),
         o if o % 60 == 0 => format!("Etc/GMT{}{}", if o > 0 { '-' } else { '+' }, (o / 60).abs()),
         o => format!(
-            "UTC{}{:02}:{:02}",
+            "{}{:02}:{:02}",
             if o >= 0 { '+' } else { '-' },
             o.abs() / 60,
             o.abs() % 60
@@ -342,16 +392,48 @@ pub(crate) fn tz_display_name(off: i32) -> String {
     }
 }
 
-fn local_ms(rt: &mut Runtime) -> f64 {
-    tz_offset_min(rt) as f64 * 60_000.0
+/// Nome por extenso do fuso em inglês (o do `toString`). Brasil e UTC sem
+/// abrir os dados de idioma do sistema: é o caminho de todo `new Date() + ''`.
+pub(crate) fn zone_long_name(zone: &Zone, t: f64, locale: &str) -> Option<String> {
+    let off = zone.at(t).offset_ms / 3_600_000.0;
+    let pt = locale.starts_with("pt");
+    let known = match (zone.name.as_str(), off as i32) {
+        ("UTC", _) if pt => "Tempo Universal Coordenado",
+        ("UTC", _) => "Coordinated Universal Time",
+        (
+            "America/Sao_Paulo" | "America/Fortaleza" | "America/Recife" | "America/Bahia"
+            | "America/Belem" | "America/Maceio",
+            -3,
+        ) => {
+            if pt {
+                "Horário Padrão de Brasília"
+            } else {
+                "Brasilia Standard Time"
+            }
+        }
+        _ => {
+            let parts = crate::intl_host::host()?.date_parts(locale, &zone.name, "zzzz", t)?;
+            return Some(parts.into_iter().map(|p| p.1).collect());
+        }
+    };
+    Some(known.into())
 }
 
 pub(crate) fn local_time(rt: &mut Runtime, t: f64) -> f64 {
-    t + local_ms(rt)
+    t + offset_ms(rt, t)
 }
 
 fn utc_from_local(rt: &mut Runtime, t: f64) -> f64 {
-    t - local_ms(rt)
+    if !t.is_finite() || t.abs() > MAX_TIME + MS_PER_DAY {
+        return f64::NAN;
+    }
+    // Longe de uma troca, basta o trecho em que se está.
+    let s = rt.tz.span;
+    let margin = 2.0 * MS_PER_DAY;
+    if t > s.from + margin && t < s.until - margin {
+        return t - s.offset_ms;
+    }
+    local_zone(rt).local_to_utc(t)
 }
 
 // ----------------------------------------------------------- utilidades
@@ -488,7 +570,10 @@ fn get_tz_offset(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
     if t.is_nan() {
         return Ok(Value::Number(f64::NAN));
     }
-    Ok(Value::Number(-(tz_offset_min(rt) as f64)))
+    // Minutos inteiros, como nos outros navegadores (antes de 1914 o fuso
+    // tinha segundos).
+    let min = (offset_ms(rt, t) / 60_000.0).trunc();
+    Ok(Value::Number(0.0 - min))
 }
 
 fn field_code(rt: &Runtime) -> u8 {
@@ -648,13 +733,11 @@ pub(crate) fn iso_string(t: f64) -> String {
     )
 }
 
-fn tz_suffix(off: i32) -> String {
+fn tz_suffix(rt: &mut Runtime, t: f64) -> String {
+    let off = (offset_ms(rt, t) / 60_000.0) as i32;
     let sign = if off >= 0 { '+' } else { '-' };
-    let name = match off {
-        0 => " (Coordinated Universal Time)",
-        -180 => " (Brasilia Standard Time)",
-        _ => "",
-    };
+    let name =
+        zone_long_name(&local_zone(rt), t, "en-US").map_or_else(String::new, |n| format!(" ({n})"));
     format!("GMT{sign}{:02}{:02}{name}", off.abs() / 60, off.abs() % 60)
 }
 
@@ -668,15 +751,10 @@ fn date_part(f: &Fields) -> String {
     )
 }
 
-fn time_part(rt: &mut Runtime, f: &Fields) -> String {
-    let off = tz_offset_min(rt);
-    format!(
-        "{:02}:{:02}:{:02} {}",
-        f.hour,
-        f.minute,
-        f.second,
-        tz_suffix(off)
-    )
+/// `f`: campos locais do instante `t`.
+fn time_part(rt: &mut Runtime, f: &Fields, t: f64) -> String {
+    let tz = tz_suffix(rt, t);
+    format!("{:02}:{:02}:{:02} {tz}", f.hour, f.minute, f.second)
 }
 
 pub(crate) fn date_to_string(rt: &mut Runtime, t: f64) -> String {
@@ -685,7 +763,7 @@ pub(crate) fn date_to_string(rt: &mut Runtime, t: f64) -> String {
     }
     let lt = local_time(rt, t);
     let f = fields(lt);
-    let tp = time_part(rt, &f);
+    let tp = time_part(rt, &f, t);
     format!("{} {}", date_part(&f), tp)
 }
 
@@ -734,7 +812,7 @@ fn to_time_string(rt: &mut Runtime, this: Value, _: &[Value]) -> NResult {
         return Ok(rt.str_value("Invalid Date"));
     }
     let lt = local_time(rt, t);
-    let s = time_part(rt, &fields(lt));
+    let s = time_part(rt, &fields(lt), t);
     Ok(rt.str_value(&s))
 }
 
@@ -1117,6 +1195,17 @@ fn parse_loose(s: &str) -> Option<(f64, bool)> {
 impl Runtime {
     /// Fixa o fuso local (minutos a leste de UTC; -180 = Brasília).
     pub fn set_timezone_offset(&mut self, minutes_east: i32) {
-        self.date_tz_offset = Some(minutes_east);
+        self.tz = LocalTz {
+            zone: Some(Arc::new(Zone::fixed(
+                &fixed_zone_name(minutes_east),
+                minutes_east * 60,
+            ))),
+            ..Default::default()
+        };
+    }
+
+    /// Idioma de `Intl` e `toLocale*` quando a página não pede nenhum.
+    pub fn set_default_locale(&mut self, tag: &str) {
+        self.default_locale = tag.into();
     }
 }

@@ -457,8 +457,10 @@ pub struct Runtime {
     /// Objetos de template (`` tag`...` ``) por sítio: (código, índice). O
     /// `Rc<Code>` impede que o endereço do código seja reaproveitado.
     pub(crate) template_cache: HashMap<(usize, u32), (Rc<Code>, ObjRef), FastBuild>,
-    /// Fuso horário local fixado (minutos a leste de UTC); `None` = do SO.
-    pub(crate) date_tz_offset: Option<i32>,
+    /// Fuso horário local (o do SO, se ninguém fixar outro).
+    pub(crate) tz: crate::builtins::date::LocalTz,
+    /// Idioma de `Intl` e `toLocale*` quando a página não diz qual.
+    pub(crate) default_locale: String,
     /// Depurador (só com ele ligado) e os scripts da página.
     pub(crate) debugger: Option<Box<debug::Debugger>>,
     pub(crate) scripts: debug::Scripts,
@@ -577,7 +579,8 @@ impl Runtime {
             kept_alive: Vec::new(),
             modules: module::Modules::default(),
             template_cache: HashMap::default(),
-            date_tz_offset: None,
+            tz: Default::default(),
+            default_locale: "en-US".into(),
             debugger: None,
             scripts: debug::Scripts::default(),
         };

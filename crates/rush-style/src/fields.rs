@@ -147,7 +147,7 @@ pub fn set_drafts(d: Rc<Drafts>) {
 /// As partes de um campo de data: as que estão sendo digitadas ou as do
 /// atributo `value`.
 pub fn draft_of(node: NodeId, e: &ElementData, kind: Kind) -> Draft {
-    let value = e.attr("value").unwrap_or("");
+    let value = e.value().unwrap_or("");
     // Se o JS trocou o valor depois, o rascunho ficou velho.
     let fits = |d: &&Draft| d.kind == kind && d.value() == value;
     DRAFTS
@@ -168,7 +168,7 @@ pub fn limits(e: &ElementData, kind: Kind) -> Limits {
 
 /// `:in-range` e `:out-of-range`: `None` se o campo não tem limites.
 pub(crate) fn in_range(e: &ElementData) -> Option<bool> {
-    let value = e.attr("value").unwrap_or("");
+    let value = e.value().unwrap_or("");
     if let Some(kind) = date_kind(e) {
         let l = limits(e, kind);
         if l.min.is_none() && l.max.is_none() {

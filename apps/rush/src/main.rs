@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod adblock;
+mod anim_events;
 mod app;
 mod autofill;
 mod bookmarks;
@@ -139,6 +140,10 @@ fn main() {
     let mut args: Vec<String> = std::env::args().collect();
     // Processo de página (ADR 0005): antes de tudo, sem perfil nem rede.
     if args.get(1).map(String::as_str) == Some("--renderer") {
+        // O nome do fuso, que a sandbox pode não deixar descobrir.
+        if let Some(tz) = args.get(2).and_then(|a| a.strip_prefix("--tz=")) {
+            rush_webapi::set_local_zone(tz);
+        }
         std::process::exit(renderer::run_process());
     }
     crashes::install_panic_log();

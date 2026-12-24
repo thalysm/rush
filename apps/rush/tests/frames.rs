@@ -514,13 +514,14 @@ fn dialogs_answer_the_script_and_a_sandboxed_frame_has_none() {
             "",
             "<body style='margin:0;height:100px' onclick=\"\
              parent.postMessage('quadro '+confirm('f'),'*')\">\
-             <script>parent.postMessage('pronto','*')</script>",
+             <script>onload=function(){parent.postMessage('pronto','*')}</script>",
         ),
     ]);
     let out = drive(
         "dialogos",
         &format!("http://{host}/"),
-        "until pronto\nwait 500\nleave\n\
+        // O quadro avisa que chegou: um tempo fixo não basta em máquina cheia.
+        "until pronto\nleave\n\
          click 50 50\nuntil undefined|false|null\n\
          dialog accept Bia\n\
          click 50 50\nuntil undefined|true|Bia\n\

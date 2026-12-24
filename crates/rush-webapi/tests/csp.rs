@@ -129,6 +129,39 @@ fn only_scripts_with_the_nonce_run() {
     }
 }
 
+/// Pré-cargas e folhas postas por script levam o `nonce` do elemento, e a
+/// recusada avisa com `error` em vez de ficar esperando.
+#[test]
+fn links_added_by_script_obey_the_policy() {
+    let rules = "script-src 'nonce-n'; style-src 'nonce-n'; img-src 'self'";
+    let mut t = Tab::open(
+        &[(false, rules)],
+        "<script nonce=n>window.ran = []</script>",
+    );
+    t.eval(
+        "for (const [rel, as, href, nonce] of [['stylesheet', '', 'sim.css', 'n'],\
+           ['stylesheet', '', 'mau.css', ''], ['preload', 'script', 'https://b.test/mau.js', ''],\
+           ['preload', 'style', 'pre.css', 'n']]) {\
+           const l = document.createElement('link'); l.rel = rel; if (as) l.as = as; l.nonce = nonce;\
+           l.onload = () => ran.push(href + ' load'); l.onerror = () => ran.push(href + ' error');\
+           l.href = href; document.head.append(l) }\
+         const i = new Image(); i.onload = () => ran.push('img load'); i.onerror = () => ran.push('img error');\
+         i.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'; 0",
+    );
+    t.settle();
+    let mut got: Vec<String> = t.eval("ran.join()").split(',').map(String::from).collect();
+    got.sort();
+    let want = [
+        "https://b.test/mau.js error",
+        "img error",
+        "mau.css error",
+        "pre.css load",
+        "sim.css load",
+    ];
+    assert_eq!(got, want);
+    assert!(!t.asked("mau"));
+}
+
 /// `data:` se responde sem rede, mas conta como o que o pediu: script é
 /// script, e só `fetch` é conexão.
 #[test]

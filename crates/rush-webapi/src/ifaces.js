@@ -377,32 +377,39 @@
   });
   methods(DP, { captureEvents: function () {}, releaseEvents: function () {}, clear: function () {} });
 
-  // Captura do ponteiro: enquanto dura, os eventos vão para o elemento.
-  var captured = null;
-  function setCapture(el) {
-    if (captured === el) return;
-    var old = captured;
-    captured = el;
-    if (old) dispatch(old, trusted(G.PointerEvent, 'lostpointercapture', { bubbles: true, composed: true }));
-    if (el) dispatch(el, trusted(G.PointerEvent, 'gotpointercapture', { bubbles: true, composed: true }));
+  // Captura do ponteiro: enquanto dura, os eventos vão para o elemento. A do
+  // mouse (id 1) mora no Rust (pointer.rs); a do dedo (id 2), aqui.
+  var touchDown = false, touchHeld = null, touchWanted = null;
+  // Efetiva a captura pedida e diz quem segura o dedo.
+  function touchCapture(init) {
+    if (touchWanted && !touchWanted.isConnected) touchWanted = null;
+    if (touchWanted !== touchHeld) {
+      var old = touchHeld;
+      touchHeld = touchWanted;
+      if (old) dispatch(old.isConnected ? old : D, trusted(G.PointerEvent, 'lostpointercapture', init));
+      if (touchHeld) dispatch(touchHeld, trusted(G.PointerEvent, 'gotpointercapture', init));
+    }
+    return touchHeld;
   }
-  var CAPTURABLE = { pointermove: 1, pointerup: 1, pointercancel: 1, mousemove: 1, mouseup: 1 };
-  function captureTarget(target, type) {
-    if (captured && !captured.isConnected) captured = null;
-    return captured && CAPTURABLE[type] ? captured : target;
+  function pointerOf(id, method) {
+    id = Number(id);
+    if (id !== 1 && !(id === 2 && touchDown)) throw new DOMException("Failed to execute '" + method + "' on 'Element': No active pointer with the given id is found.", 'NotFoundError');
+    return id;
   }
   ['gotpointercapture', 'lostpointercapture'].forEach(function (t) { defineHandler(G.HTMLElement.prototype, t); defineHandler(G.SVGElement.prototype, t); defineHandler(DP, t); defineHandler(G, t); });
   methods(G.Element.prototype, {
     setPointerCapture: function (id) {
+      id = pointerOf(id, 'setPointerCapture');
       if (!this.isConnected) throw new DOMException("Failed to execute 'setPointerCapture' on 'Element': InvalidStateError", 'InvalidStateError');
-      if (Number(id) !== 1) throw new DOMException("Failed to execute 'setPointerCapture' on 'Element': No active pointer with the given id is found.", 'NotFoundError');
-      setCapture(this);
+      if (id === 2) touchWanted = this; else N.pointerCapture(this);
     },
     releasePointerCapture: function (id) {
-      if (Number(id) !== 1) throw new DOMException("Failed to execute 'releasePointerCapture' on 'Element': No active pointer with the given id is found.", 'NotFoundError');
-      if (captured === this) setCapture(null);
+      if (pointerOf(id, 'releasePointerCapture') === 1) N.pointerRelease(this);
+      else if (touchWanted === this) touchWanted = null;
     },
-    hasPointerCapture: function (id) { return captured === this && Number(id) === 1; },
+    hasPointerCapture: function (id) {
+      return Number(id) === 1 ? N.pointerHeld(this) : Number(id) === 2 && touchWanted === this;
+    },
     scrollIntoViewIfNeeded: function (center) {
       var r = this.getBoundingClientRect();
       if (r.top < 0 || r.bottom > G.innerHeight || r.left < 0 || r.right > G.innerWidth) this.scrollIntoView({ block: center === false ? 'nearest' : 'center' });
@@ -813,8 +820,8 @@
   function imageReady(img) {
     return new Promise(function (res, rej) {
       function bad() { rej(new DOMException('The source image cannot be decoded.', 'EncodingError')); }
-      if (!img.getAttribute('src') && !img.getAttribute('srcset')) { bad(); return; }
-      if (img.complete) { res(); return; }
+      var state = N.imgState(img);
+      if (state !== 1) { if (state === 2) res(); else bad(); return; }
       img.addEventListener('load', function () { res(); }, { once: true });
       img.addEventListener('error', bad, { once: true });
     });
