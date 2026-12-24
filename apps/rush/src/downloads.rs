@@ -1208,6 +1208,7 @@ mod tests {
                 None,
                 rush_net::Options {
                     system_proxy: false,
+                    proxy: None,
                     ..rush_net::Options::default()
                 },
             ));

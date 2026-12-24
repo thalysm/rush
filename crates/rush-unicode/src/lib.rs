@@ -11,11 +11,13 @@
 //!   dicionário), com os ajustes do CSS (`word-break`, `line-break`).
 //! - [`grapheme`]: aglomerados de grafemas estendidos (UAX #29).
 //! - [`script`]: divisão do texto em trechos de mesmo script.
+//! - [`search`]: busca sem diferenciar maiúsculas e acentos.
 
 pub mod bidi;
 pub mod grapheme;
 pub mod linebreak;
 pub mod script;
+pub mod search;
 #[rustfmt::skip]
 #[allow(clippy::all)]
 mod tables;

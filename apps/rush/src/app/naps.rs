@@ -38,9 +38,11 @@ fn limits(p: &settings::Performance) -> Limits {
 }
 
 impl App {
-    /// A aba tem processo e dá para soltá-lo sem mexer no que está na tela.
+    /// A aba tem processo e dá para soltá-lo sem mexer no que está na tela
+    /// nem calar uma pergunta dela.
     pub(super) fn can_nap(&self, id: TabId) -> bool {
-        !self.is_active(id) && self.host_of_tab(id).is_some()
+        let content = self.tabs.get(id).and_then(|t| t.content.as_ref());
+        !self.is_active(id) && content.is_some_and(|c| c.host.is_some() && !c.keeps())
     }
 
     pub(super) fn nap(&mut self, id: TabId) {
@@ -79,7 +81,8 @@ impl App {
         let hosts = || c.host.iter().chain(c.frames.hosts());
         let asking = |h: &Host| crate::permissions::lock().prompt_for(h.id).is_some();
         let printing = self.print.as_ref().is_some_and(|p| p.src == t.id);
-        if c.devtools.is_some()
+        if c.keeps()
+            || c.devtools.is_some()
             || printing
             || hosts().any(|h| h.audio().audible() || asking(h))
             || sleep::never(never, t.url())

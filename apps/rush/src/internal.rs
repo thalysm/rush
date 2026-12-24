@@ -40,7 +40,7 @@ fn home_html() -> String {
 const PRIVATE_HTML: &str = r##"<!doctype html>
 <title>Janela privada</title>
 <style>
-body { margin: 0; background: #1b0f31; color: #ece4fb; font-family: sans-serif; }
+body { margin: 0; background: #1b0f31; color: #ece4fb; font-family: "Segoe UI", system-ui, sans-serif; }
 .wrap { max-width: 640px; margin: 0 auto; padding: 84px 28px 40px; }
 .wrap > svg { width: 64px; height: 64px; }
 h1 { font-size: 32px; margin: 18px 0 8px; letter-spacing: -0.5px; }

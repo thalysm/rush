@@ -18,7 +18,7 @@ const BASE_CSS: &str = r#"
   --popup: #23202e; --secure: #6dd5a0; --card: rgba(255, 255, 255, 0.035); --card-line: rgba(255, 255, 255, 0.07);
   --accent-soft: rgba(165, 140, 246, 0.16); --danger: #ff8fa3; --danger-bg: rgba(255, 120, 150, 0.12);
   --danger-line: rgba(255, 120, 150, 0.3); }
-body { margin: 0; background: var(--bottom); background-image: linear-gradient(180deg, var(--top) 0%, var(--bottom) 100%); background-attachment: fixed; color: var(--text); font-family: sans-serif; font-size: 14px; }
+body { margin: 0; background: var(--bottom); background-image: linear-gradient(180deg, var(--top) 0%, var(--bottom) 100%); background-attachment: fixed; color: var(--text); font-family: "Segoe UI", system-ui, sans-serif; font-size: 14px; }
 a { color: var(--accent); text-decoration: none; }
 .wrap { max-width: 900px; margin: 0 auto; padding: 34px 28px 80px; }
 .head { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
@@ -150,7 +150,7 @@ function rowHtml(it) {
   return '<div class="row" data-url="' + esc(it.url) + '" data-ts="' + it.ts + '">' +
     '<div class="time">' + esc(it.time) + '</div>' + badge(it.host, it.title) +
     '<div class="main"><a class="title" href="' + esc(it.url) + '">' + esc(it.title || it.url) + '</a>' +
-    '<div class="sub">' + esc(it.host) + '</div></div>' +
+    '<div class="sub">' + esc(it.host + it.url.replace(/^[a-z]+:\/\/[^\/?#]*/, '').replace(/^\/$/, '')) + '</div></div>' +
     '<button class="x" title="Remover tudo deste site" data-host="' + esc(it.host) + '">⌫</button>' +
     '<button class="x" title="Remover do histórico" data-del="1">✕</button></div>';
 }
@@ -580,13 +580,17 @@ pub enum NetError {
     Timeout,
     Refused,
     Reset,
+    /// O servidor respondeu com um erro e nada para mostrar.
+    Http(u16),
     Other,
 }
 
 pub fn classify(msg: &str) -> NetError {
     let m = msg.to_ascii_lowercase();
     let has = |s: &str| m.contains(s);
-    if rush_net::certs::is_cert_error(msg) {
+    if let Some(code) = msg.strip_prefix("HTTP ").and_then(|c| c.parse().ok()) {
+        NetError::Http(code)
+    } else if rush_net::certs::is_cert_error(msg) {
         NetError::Cert
     } else if has("10050")
         || has("10051")
@@ -665,7 +669,7 @@ pub const BACK: &str = "about:rush-back";
 
 /// Claro por padrão, escuro com o tema escuro do navegador.
 const ERROR_CSS: &str = r#"
-body { margin: 0; background: #f7f5fb; color: #2a2737; font-family: sans-serif; }
+body { margin: 0; background: #f7f5fb; color: #2a2737; font-family: "Segoe UI", system-ui, sans-serif; }
 .box { max-width: 600px; margin: 0 auto; padding: 96px 30px 60px; }
 .art { width: 64px; height: 64px; border-radius: 18px; display: flex; align-items: center; justify-content: center; margin-bottom: 24px; }
 .art svg { width: 34px; height: 34px; }
@@ -676,7 +680,7 @@ ul { color: #6d687f; line-height: 1.8; padding-left: 20px; margin: 6px 0 22px; }
 .btns { display: flex; gap: 10px; align-items: center; margin-top: 26px; }
 .btn { display: inline-block; background: #6d5bd0; color: #ffffff; border-radius: 10px; padding: 10px 18px; font-weight: 700; font-size: 14px; text-decoration: none; }
 .btn.ghost { background: #ffffff; color: #2a2737; border: 1px solid #d9d4e6; font-weight: 400; }
-.code { font-family: monospace; font-size: 12px; color: #77738a; margin-top: 30px; word-break: break-all; }
+.code { font-family: monospace; font-size: 12px; color: #77738a; margin-top: 30px; overflow-wrap: anywhere; }
 .adv { display: none; margin-top: 22px; padding: 16px 18px; background: #fdeef1; border: 1px solid #f0bcc8; border-radius: 12px; }
 .adv p { color: #6d2b3c; }
 .adv a { color: #b3264a; text-decoration: underline; }
@@ -703,11 +707,58 @@ const SVG_PLUG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="#16141d"
 const SVG_SHIELD: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="#2a0d16" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r="0.9" fill="#2a0d16"/></svg>"##;
 
 /// Página de erro de uma navegação (rede, DNS, certificado...).
+type ErrorText = (
+    String,
+    &'static str,
+    &'static str,
+    String,
+    &'static [&'static str],
+);
+
+/// O servidor respondeu só com o código. `h`: o site, já escapado.
+fn http_error(code: u16, h: &str) -> ErrorText {
+    let host = format!("<span class=\"host\">{h}</span>");
+    let (title, text, tips): (&str, String, &[&str]) = match code {
+        404 | 410 => (
+            "Esta página não existe",
+            format!("{host} respondeu que não há nada neste endereço."),
+            &[
+                "Confira se o endereço foi digitado corretamente",
+                "Procure a página a partir do início do site",
+            ],
+        ),
+        401 | 403 | 451 => (
+            "O site não deixou abrir esta página",
+            format!("{host} negou o acesso a este endereço."),
+            &[
+                "Entre na sua conta no site, se tiver uma",
+                "Confira se o endereço está certo",
+            ],
+        ),
+        429 => (
+            "O site pediu para esperar",
+            format!("{host} recebeu pedidos demais em pouco tempo."),
+            &["Espere um pouco e tente de novo"],
+        ),
+        500.. => (
+            "O site está com problemas",
+            format!("{host} falhou ao montar esta página. O problema é no servidor do site."),
+            &["Tente de novo daqui a pouco"],
+        ),
+        _ => (
+            "O site não abriu esta página",
+            format!("{host} recusou este pedido."),
+            &["Confira se o endereço está certo", "Tente de novo"],
+        ),
+    };
+    (title.into(), "#a58cf6", SVG_SEARCH, text, tips)
+}
+
 pub fn error_page(url: &str, message: &str) -> String {
     let host = host_of(url);
     let h = esc(&host);
     let kind = classify(message);
-    let (title, color, svg, text, tips): (String, &str, &str, String, &[&str]) = match kind {
+    let (title, color, svg, text, tips): ErrorText = match kind {
         NetError::Cert => return cert_page(url, message),
         NetError::Offline => (
             "Você está sem internet".into(),
@@ -758,6 +809,7 @@ pub fn error_page(url: &str, message: &str) -> String {
             format!("A conexão com <span class=\"host\">{h}</span> caiu no meio do caminho."),
             &["Tente de novo", "Verifique a conexão com a internet"],
         ),
+        NetError::Http(code) => http_error(code, &h),
         NetError::Other => (
             "Não foi possível abrir a página".into(),
             "#a58cf6",
@@ -850,6 +902,16 @@ mod tests {
             NetError::Offline
         );
         assert_eq!(classify("HTTP/2: protocolo"), NetError::Other);
+    }
+
+    #[test]
+    fn an_empty_http_error_says_what_happened_and_the_code() {
+        assert_eq!(classify("HTTP 404"), NetError::Http(404));
+        assert_eq!(classify("HTTP 503"), NetError::Http(503));
+        let p = error_page("https://a.test/x", "HTTP 404");
+        assert!(p.contains("Esta página não existe") && p.contains("HTTP 404"));
+        let p = error_page("https://a.test/x", "HTTP 500");
+        assert!(p.contains("O site está com problemas") && p.contains("HTTP 500"));
     }
 
     #[test]

@@ -83,7 +83,7 @@ pub struct TextSource {
 
 /// Largura do texto até o byte `to`, que pode passar do fim: a linha não
 /// pinta os espaços do fim dela.
-fn width_to(m: &dyn TextMeasurer, text: &str, font: &FontSpec, to: usize) -> f32 {
+pub(crate) fn width_to(m: &dyn TextMeasurer, text: &str, font: &FontSpec, to: usize) -> f32 {
     if to == 0 {
         return 0.0;
     }
@@ -274,7 +274,7 @@ pub struct TextRun {
 }
 
 impl TextRun {
-    fn new(
+    pub(crate) fn new(
         d: &DisplayItem,
         m: &dyn TextMeasurer,
         src: Option<Origin>,
@@ -379,9 +379,19 @@ impl TextRun {
     }
 }
 
+/// A linha pode quebrar entre os dois sem um espaço: depois de um hífen,
+/// ou em chinês e japonês.
+fn unspaced(a: &TextRun, b: &TextRun) -> bool {
+    let last = a.text.chars().next_back();
+    let wide = |c: Option<char>| c.is_some_and(rush_unicode::is_east_asian_wide);
+    last.is_some_and(|c| matches!(c, '-' | '\u{2010}'..='\u{2014}' | '/'))
+        || wide(last)
+        || wide(b.text.chars().next())
+}
+
 /// O que separa dois trechos seguidos no texto copiado: linhas quebradas só
 /// por falta de espaço voltam a ser uma.
-fn joint(a: &TextRun, b: &TextRun) -> String {
+pub(crate) fn joint(a: &TextRun, b: &TextRun) -> String {
     let level = (a.baseline - b.baseline).abs() <= 2.0;
     let (Some(x), Some(y)) = (&a.src, &b.src) else {
         return if !level {
@@ -407,7 +417,8 @@ fn joint(a: &TextRun, b: &TextRun) -> String {
     let (p, q) = (x.pieces.last(), y.pieces.first());
     let lost = match (p, q) {
         (Some(p), Some(q)) if p.node == q.node => q.raw > p.raw_end(),
-        (_, Some(q)) => q.raw > 0,
+        // Linha nova num elemento: o espaço ficou no fim da outra.
+        (_, Some(q)) => q.raw > 0 || (b.top >= a.baseline && !unspaced(a, b)),
         _ => false,
     };
     if lost {

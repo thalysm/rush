@@ -27,6 +27,7 @@ mod isolated;
 mod js;
 mod json;
 mod launch;
+mod login;
 mod media;
 mod mse_player;
 mod navlog;

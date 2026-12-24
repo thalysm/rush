@@ -297,6 +297,7 @@
         passive: passive === undefined ? !!(PASSIVE_DEFAULT[type] && isRootTarget(t)) : !!passive
       };
       list.push(l);
+      if (t === G && type === 'beforeunload') unloadGuard();
       if (signal) signal.addEventListener('abort', function () { t.removeEventListener(type, cb, { capture: capture }); });
     },
     removeEventListener: function (type, cb, opts) {
@@ -309,6 +310,7 @@
         if (list[i].cb === cb && list[i].capture === capture) {
           list[i].removed = true;
           list.splice(i, 1);
+          if (t === G && String(type) === 'beforeunload') unloadGuard();
           return;
         }
       }
@@ -364,11 +366,15 @@
   function handlerOf(t, type) {
     var hs = t.__on;
     if (hs && type in hs) return hs[type];
-    if (t.getAttribute && t.nodeType === 1) {
-      var code = t.getAttribute('on' + type);
-      if (code != null) {
+    // Alguns do `<body>` são da janela (`<body onload>`).
+    var own = t === G;
+    if (own ? BODY_HANDLERS[type] && D.body : t.getAttribute && t.nodeType === 1) {
+      var code = (own ? D.body : t).getAttribute('on' + type);
+      if (code != null && !(!own && BODY_HANDLERS[type] && t === D.body)) {
         var f = null;
         try {
+          if (own) f = new Function('event', 'source', 'lineno', 'colno', 'error', 'with (document) {' + code + '\n}');
+          else
           // O código enxerga o elemento, o formulário e o documento, como
           // manda o HTML (`onclick="submit()"`, `onchange="value = ''"`).
           f = new Function('event', 'with (this.ownerDocument || document) with (this.form || {}) with (this) {' + code + '\n}');
@@ -399,7 +405,9 @@
       var h = handlerOf(t, s.type);
       if (typeof h === 'function') {
         var r = callListener(h, t, e);
-        if (r === false && s.type !== 'mouseover' && s.type !== 'error') e.preventDefault();
+        if (s.type === 'beforeunload' && e instanceof G.BeforeUnloadEvent) {
+          if (r != null) { e.preventDefault(); if (!e.returnValue) e.returnValue = r; }
+        } else if (r === false && s.type !== 'mouseover' && s.type !== 'error') e.preventDefault();
         else if (r === true && s.type === 'error' && t === G) e.preventDefault();
       }
     }
@@ -436,8 +444,14 @@
         var hs = this.__on;
         if (!hs) { hs = Object.create(null); def(this, '__on', hs); }
         hs[type] = typeof f === 'function' ? f : null;
+        if (type === 'beforeunload') unloadGuard();
       }
     });
+  }
+  // Avisa o Rust se a janela tem quem escute `beforeunload`.
+  function unloadGuard() {
+    var m = G.__ls && G.__ls.beforeunload;
+    N.unloadGuard(!!(m && m.length) || !!(G.__on && G.__on.beforeunload));
   }
   var HANDLER_OWNERS = [G.HTMLElement.prototype, G.SVGElement.prototype, G.Document.prototype, G];
   HANDLERS.forEach(function (t) {
@@ -454,6 +468,14 @@
     });
   }
   WIN_HANDLERS.forEach(function (t) { defineHandler(G, t); });
+  // Manipuladores da janela que o `<body>` também oferece.
+  var BODY_HANDLERS = Object.create(null);
+  WIN_HANDLERS.concat(['blur', 'error', 'focus', 'load', 'resize', 'scroll']).forEach(function (t) {
+    BODY_HANDLERS[t] = true;
+    [G.HTMLBodyElement, G.HTMLFrameSetElement].forEach(function (C) {
+      if (C) getter(C.prototype, 'on' + t, function () { return G['on' + t]; }, function (f) { G['on' + t] = f; });
+    });
+  });
   if (N.device()[2]) touchHandlers(true);
   defineHandler(G.Document.prototype, 'readystatechange');
   defineHandler(G.Document.prototype, 'visibilitychange');
@@ -475,7 +497,7 @@
       });
     } finally { trustedFlag = false; }
     var go = true;
-    var h = G.__on && G.__on.error;
+    var h = handlerOf(G, 'error');
     if (typeof h === 'function') {
       try { if (h.call(G, e.message, e.filename, e.lineno, e.colno, err) === true) go = false; } catch (x) { /* nada */ }
       var saved = G.__on.error;
@@ -487,6 +509,16 @@
     return go;
   }
   G.reportError = function (e) { reportException(e); };
+
+  function showDialog(kind, text, value) {
+    text = String(text); value = String(value);
+    // `sandbox` sem `allow-modals`.
+    if (FR && !(FR[4] & 64)) {
+      N.log('[js] ' + kind + ' bloqueado: quadro com sandbox sem allow-modals');
+      return kind === 'alert' ? undefined : kind === 'confirm' ? false : null;
+    }
+    return N.dialog(kind, text, value);
+  }
 
   // ------------------------------------------------------------- Window
   G.window = G;
@@ -511,10 +543,12 @@
   var device = N.device();
   G.devicePixelRatio = device[1];
   var vp = function (i) { return function () { return N.viewport()[i]; }; };
-  getter(G, 'innerWidth', vp(0));
-  getter(G, 'innerHeight', vp(1));
-  getter(G, 'outerWidth', vp(0));
-  getter(G, 'outerHeight', function () { return N.viewport()[1] + 85; });
+  // Inteiros (`long`), mesmo com zoom.
+  var size = function (i) { return function () { return Math.floor(N.viewport()[i] + 0.01); }; };
+  getter(G, 'innerWidth', size(0));
+  getter(G, 'innerHeight', size(1));
+  getter(G, 'outerWidth', size(0));
+  getter(G, 'outerHeight', function () { return Math.floor(N.viewport()[1]) + 85; });
   getter(G, 'scrollX', vp(2));
   getter(G, 'scrollY', vp(3));
   getter(G, 'pageXOffset', vp(2));
@@ -536,9 +570,9 @@
     addEventListener: function () {}, removeEventListener: function () {}
   };
   methods(G, {
-    alert: function (m) { N.log('[js] alert: ' + m); },
-    confirm: function (m) { N.log('[js] confirm: ' + m); return false; },
-    prompt: function (m) { N.log('[js] prompt: ' + m); return null; },
+    alert: function (m) { showDialog('alert', arguments.length ? m : '', ''); },
+    confirm: function (m) { return showDialog('confirm', m === undefined ? '' : m, ''); },
+    prompt: function (m, v) { return showDialog('prompt', m === undefined ? '' : m, v === undefined ? '' : v); },
     print: function () {},
     stop: function () {},
     focus: function () {},
@@ -2174,7 +2208,10 @@
     if (el && N.isDisabled(el)) return true;
     var post = el && preActivate(el);
     var ok = dispatch(target, make());
-    if (post) post(ok);
+    if (post) {
+      if (ok && make !== makeClick) N.typed(el);
+      post(ok);
+    }
     if (ok && el) activate(el, target, byUser);
     return ok;
   }
@@ -3277,6 +3314,11 @@
     attrNode: attrNode,
     // Formulário com `target=_blank`.
     openTab: function (url) { G.open(url, '_blank', 'noopener'); },
+    // `true`: a página pediu para avisar a pessoa antes de sair.
+    beforeUnload: function () {
+      var e = trusted(G.BeforeUnloadEvent, 'beforeunload', { cancelable: true });
+      return (!dispatch(G, e) || e.returnValue !== '') && !(FR && !(FR[4] & 64));
+    },
     goFragment: function (url) { navTo(url, false); },
     frameTree: readTree,
     frameMessage: frameMessage,

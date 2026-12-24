@@ -27,6 +27,7 @@
 //! conexão, status, bytes, protocolo e se veio do cache. Valores de
 //! cookies nunca vão para o log. `RUSH_HTTP2=0` desliga o HTTP/2.
 
+mod auth;
 mod cache;
 pub mod certs;
 mod conn;
@@ -61,6 +62,7 @@ use rush_engine::{
 };
 use url::Url;
 
+pub use auth::Challenge;
 pub use cache::CacheStats;
 pub use certs::CertInfo;
 pub use doh::{parse_url as parse_doh_url, Doh};
@@ -196,6 +198,9 @@ pub struct Options {
     pub h2c_prior_knowledge: bool,
     /// Usar o proxy do sistema (padrão: sim).
     pub system_proxy: bool,
+    /// Um proxy fixo (`host:porta`) no lugar do do sistema (para testes
+    /// locais).
+    pub proxy: Option<String>,
 }
 
 impl Default for Options {
@@ -204,6 +209,7 @@ impl Default for Options {
             http2: true,
             h2c_prior_knowledge: false,
             system_proxy: true,
+            proxy: None,
         }
     }
 }
@@ -226,6 +232,19 @@ struct Inner {
     prefs: std::sync::RwLock<NetPrefs>,
     /// Quem confere cada redirecionamento (o bloqueador de conteúdo).
     redirect_check: OnceLock<RedirectCheck>,
+    /// Logins HTTP da sessão.
+    logins: auth::Store,
+}
+
+/// Login que um servidor ou o proxy pediu ([`NetLoader::login_wanted`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginAsk {
+    /// Quem vai receber: a origem do endereço ou, do proxy, `host:porta`.
+    pub place: String,
+    pub proxy: bool,
+    /// O nome e a senha vão cifrados pela rede.
+    pub secure: bool,
+    pub challenge: Challenge,
 }
 
 /// Recebe o pedido já com o endereço novo; `Err` cancela.
@@ -257,7 +276,14 @@ impl NetLoader {
 
     pub fn with_options(profile: Option<PathBuf>, opts: Options) -> Self {
         let log = std::env::var_os("RUSH_NET_LOG").is_some_and(|v| v != "0");
-        let proxy = if opts.system_proxy {
+        let fixed = opts.proxy.as_deref().and_then(proxy::parse_addr);
+        let proxy = if fixed.is_some() {
+            proxy::ProxyConfig {
+                http: fixed.clone(),
+                https: fixed,
+                bypass: Vec::new(),
+            }
+        } else if opts.system_proxy {
             proxy::ProxyConfig::from_system(log)
         } else {
             proxy::ProxyConfig::default()
@@ -289,6 +315,7 @@ impl NetLoader {
             log,
             prefs: std::sync::RwLock::new(NetPrefs::default()),
             redirect_check: OnceLock::new(),
+            logins: auth::Store::default(),
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
         NetLoader { inner }
@@ -315,6 +342,65 @@ impl NetLoader {
             self.inner
                 .transport
                 .preconnect(&u, clock_for(Destination::Document));
+        }
+    }
+
+    /// A resposta de `url` pede um login? O 407 só vale vindo de um proxy
+    /// em uso: um site não pode pedir em nome dele.
+    pub fn login_wanted(
+        &self,
+        url: &str,
+        status: u16,
+        headers: &[(String, String)],
+    ) -> Option<LoginAsk> {
+        match status {
+            401 => Some(LoginAsk {
+                place: rush_engine::origin_of(url)?,
+                proxy: false,
+                secure: url.starts_with("https://"),
+                challenge: auth::challenge(headers, "www-authenticate")?,
+            }),
+            407 if url.starts_with("http://") => {
+                self.proxy_login(url, auth::challenge(headers, "proxy-authenticate")?)
+            }
+            _ => None,
+        }
+    }
+
+    /// O mesmo para um túnel que o proxy não abriu (o erro da busca).
+    pub fn login_wanted_by_tunnel(&self, url: &str, error: &str) -> Option<LoginAsk> {
+        let asks = error.strip_prefix(conn::PROXY_LOGIN)?;
+        let h = [("proxy-authenticate".to_string(), asks.to_string())];
+        self.proxy_login(url, auth::challenge(&h, "proxy-authenticate")?)
+    }
+
+    fn proxy_login(&self, url: &str, challenge: Challenge) -> Option<LoginAsk> {
+        let p = self.inner.transport.proxy_for(&Url::parse(url).ok()?)?;
+        Some(LoginAsk {
+            place: p.name(),
+            proxy: true,
+            secure: false,
+            challenge,
+        })
+    }
+
+    /// Guarda, até o navegador fechar, o que a pessoa respondeu a `ask` para
+    /// `url`: só a origem dele (ou o proxy) recebe.
+    pub fn set_login(&self, url: &str, ask: &LoginAsk, user: &str, password: &str) {
+        let Challenge::Basic(realm) = &ask.challenge else {
+            return;
+        };
+        let header = auth::basic(user, password);
+        if ask.proxy {
+            let mut l = self
+                .inner
+                .transport
+                .proxy_logins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            l.insert(ask.place.clone(), header);
+        } else if rush_engine::origin_of(url).as_ref() == Some(&ask.place) {
+            self.inner.logins.set(url, realm, header);
         }
     }
 
@@ -444,6 +530,9 @@ impl NetLoader {
     /// só do site de `host` se houver (com os que terceiros guardaram dentro
     /// dele). Devolve quantos saíram.
     pub fn clear_cookies_where(&self, since_ms: Option<i64>, host: Option<&str>) -> usize {
+        // Sair dos sites é sair também dos logins HTTP (não guardam a hora
+        // nem valem para depois de fechar: saem todos).
+        self.inner.logins.clear();
         let site = host.map(site_of_host);
         let n = self.inner.jar().remove_where(|c| {
             since_ms.map_or(true, |t| c.creation >= t)
@@ -493,6 +582,7 @@ impl NetLoader {
 
     /// Apaga todos os cookies (e o arquivo do perfil, na próxima gravação).
     pub fn clear_cookies(&self) {
+        self.inner.logins.clear();
         self.inner.jar().clear();
         self.inner.save_cookies();
     }
@@ -1035,7 +1125,7 @@ impl Inner {
             if cors && cors::needs_preflight(&cur) {
                 self.preflight(&cur, &origin_hdr, credentials)?;
             }
-            let fetched = self.fetch_hop(&cur, &origin_hdr, tainted, streaming)?;
+            let fetched = self.fetch_hop_logged(&cur, &origin_hdr, tainted, streaming)?;
             if cors {
                 if let Err(e) = cors::check(&fetched.resp.headers, &origin_hdr, credentials) {
                     fetched.discard(self);
@@ -1224,6 +1314,69 @@ impl Inner {
             from_cache: true,
             ..Response::default()
         }))
+    }
+
+    /// Quem recebe um login guardado: a navegação da aba e os pedidos que a
+    /// página faz à própria origem. Outra origem nunca o faz ir, nem um
+    /// quadro dentro da página de outro site.
+    fn may_log_in(cur: &Request) -> bool {
+        if cur.credentials == Credentials::Omit || cur.header("authorization").is_some() {
+            return false;
+        }
+        let home = cur.top_site.as_deref().map_or(true, |t| {
+            site_of(t).is_some() && site_of(t) == site_of(&cur.url)
+        });
+        is_top_nav(cur)
+            || (home
+                && cur
+                    .origin
+                    .as_deref()
+                    .is_some_and(|o| same_origin(o, &cur.url)))
+    }
+
+    /// Um salto com o login HTTP que a pessoa já deu para este endereço. Ele
+    /// entra só na cópia deste salto: o próximo, se for de outra origem, não
+    /// o vê.
+    fn fetch_hop_logged(
+        &self,
+        cur: &Request,
+        origin_hdr: &str,
+        tainted: bool,
+        streaming: bool,
+    ) -> Result<Fetched, String> {
+        if !Self::may_log_in(cur) {
+            return self.fetch_hop(cur, origin_hdr, tainted, streaming);
+        }
+        let go = |login: Option<&String>| {
+            let Some(login) = login else {
+                return self.fetch_hop(cur, origin_hdr, tainted, streaming);
+            };
+            let mut cur = cur.clone();
+            cur.headers.push(("authorization".into(), login.clone()));
+            self.fetch_hop(&cur, origin_hdr, tainted, streaming)
+        };
+        let sent = self.logins.ahead(&cur.url);
+        let first = go(sent.as_ref())?;
+        if first.resp.status != 401 {
+            return Ok(first);
+        }
+        let asked = auth::challenge(&first.resp.headers, "www-authenticate");
+        let Some(Challenge::Basic(realm)) = asked else {
+            return Ok(first);
+        };
+        let Some(known) = self.logins.for_realm(&cur.url, &realm) else {
+            return Ok(first);
+        };
+        if sent.as_ref() == Some(&known) {
+            self.logins.refused(&cur.url, &realm, &known);
+            return Ok(first);
+        }
+        first.discard(self);
+        let second = go(Some(&known))?;
+        if second.resp.status == 401 {
+            self.logins.refused(&cur.url, &realm, &known);
+        }
+        Ok(second)
     }
 
     /// Um salto, passando pelo cache e juntando pedidos iguais em curso.
@@ -1521,6 +1674,7 @@ impl Inner {
         if self.log && verbose_log() && method != "GET" {
             eprintln!("[rede] >> {method} {url}");
             for (k, v) in headers {
+                let v = if k == "authorization" { "…" } else { v };
                 eprintln!("[rede] >>   {k}: {v}");
             }
             if let Some(b) = body {

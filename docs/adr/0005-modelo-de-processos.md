@@ -110,7 +110,7 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
 
 - Mensagem: `u32` de tamanho (little-endian) + tag + campos. Teto de 64 MiB
   por mensagem; tamanho 0 ou acima do teto é erro de enquadramento.
-- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 10`); versão diferente
+- `Hello` primeiro, com `RUSH` e a versão (`VERSION = 14`); versão diferente
   encerra o processo.
 - Tags reservadas por frente (cada mensagem nova pega a próxima livre e sobe
   `VERSION`): `ToRenderer` 26 `Cdm` (EME), 27 `PlatformReply`, 28
@@ -120,7 +120,11 @@ roda inteira no renderer. O `Frame` diz qual a última entrada já refletida
   `RequestPermission`, 64 `Privileged`; 80 `Devtools` nos dois sentidos
   (ferramentas de desenvolvedor), 81 `Shot` (captura de tela) e
   `ToRenderer` 82 `Device` (tela imitada); 100 `Reader` (modo leitura) nos dois
-  sentidos e `ToBrowser` 101 `SavePdf` (salvar o PDF aberto). Dentro de
+  sentidos e `ToBrowser` 101 `SavePdf` (salvar o PDF aberto); 130 a 132
+  `Dialog`, `UnloadGuard`, `BeforeUnload` (diálogos e aviso ao sair) nos dois
+  sentidos; `ToBrowser` 155
+  `Form` (o que foi preenchido, que volta na `Entry` ao navegar no histórico;
+  senhas e `autocomplete="off"` não saem do renderer). Dentro de
   `MediaCommand`, 14–21 são o MSE do caminho protegido (`ProtectedOpen` … `ProtectedAppendWindow`).
 - Ferramentas de desenvolvedor: o painel é a página interna privilegiada
   `about:devtools`, num segundo renderer encaixado no cartão da aba. Ela fala
@@ -259,9 +263,11 @@ quando volta à tela. A regra fica em `sleep.rs` e quem aplica é
 4 GB, e de 4 a 16 abas), ou o que estiver em Configurações → Desempenho, ou
 `RUSH_MAX_BG_TABS` e `RUSH_MAX_MB`.
 
-- **Nunca dorme** a aba com som ou vídeo tocando, texto digitado e ainda não
-  enviado (o renderer avisa com `Typed`), envio em curso, pergunta de
-  permissão, ferramentas de desenvolvedor, impressão, ou de um site da lista
+- **Nunca dorme** a aba com som ou vídeo tocando, algo digitado ou marcado e
+  ainda não enviado (o renderer avisa com `Typed`), envio em curso, diálogo,
+  cartão de login ou pergunta de permissão abertos, página em que a pessoa
+  mexeu e que pede aviso antes de sair (`beforeunload`), ferramentas de
+  desenvolvedor, impressão, ou de um site da lista
   "nunca adormecer". Uma janela aberta por outra e a que a abriu também
   esperam 10 minutos.
 - **Só dorme se faltar memória** a que falou por WebSocket há menos de um
@@ -269,9 +275,11 @@ quando volta à tela. A regra fica em `sleep.rs` e quem aplica é
 - Entre as outras, dorme primeiro a que está parada há mais tempo e gasta
   mais. Sem uso por uma hora, dorme mesmo com espaço de sobra.
 
-Downloads são do processo do navegador e não dependem da aba. Caixas de
-marcar e listas alteradas não contam como texto digitado, nem o que se digita
-com o JavaScript desligado.
+Downloads são do processo do navegador e não dependem da aba. A lista de
+campos preenchidos do histórico (`app/forms.rs`) sobrevive ao sono: quem manda
+dormir pelo menu uma aba com um formulário pela metade o recebe de volta, menos
+senhas, cartões e trechos editáveis fora de formulário. O que se digita com o
+JavaScript desligado não conta nem volta.
 
 ### Processos do navegador
 

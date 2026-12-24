@@ -12,3 +12,4 @@ publish.workspace = true
 rush-gfx.workspace = true
 rush-font.workspace = true
 rush-canvas.workspace = true
+rush-unicode.workspace = true

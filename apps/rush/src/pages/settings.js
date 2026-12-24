@@ -445,7 +445,7 @@
 
   var bg = function (k) { return function () { return S.appearance.background === k; }; };
   var SCHEMA = [
-    { id: 'aparencia', key: 'appearance', ico: 'A', title: 'Aparência', lead: 'Tema, cores, fundo da janela e o jeito da barra lateral.', groups: [
+    { id: 'aparencia', key: 'appearance', title: 'Aparência', lead: 'Tema, cores, fundo da janela e o jeito da barra lateral.', groups: [
       [{ type: 'preview' }],
       [{ key: 'appearance.theme', type: 'seg', label: 'Tema', desc: 'Escuro, claro ou o mesmo do Windows (muda junto).',
          options: [['dark', 'Escuro'], ['light', 'Claro'], ['system', 'Sistema']] },
@@ -476,7 +476,7 @@
        { key: 'appearance.show_downloads_button', type: 'switch', label: 'Botão de downloads' },
        { key: 'appearance.reduced_motion', type: 'switch', label: 'Reduzir animações', desc: 'Menos movimento na interface e rolagem sem suavização. As páginas também ficam sabendo (prefers-reduced-motion).' }]
     ] },
-    { id: 'inicio', key: 'startup', ico: 'I', title: 'Ao iniciar', lead: 'O que abre quando o Rush começa e nas abas novas.', groups: [
+    { id: 'inicio', key: 'startup', title: 'Ao iniciar', lead: 'O que abre quando o Rush começa e nas abas novas.', groups: [
       [{ type: 'browser', label: 'Navegador padrão', desc: 'links padrão windows registrar html' }],
       [{ key: 'startup.mode', type: 'seg', label: 'Ao abrir o Rush', desc: 'Continuar de onde parou restaura as abas, a ordem e o histórico de cada uma.',
          options: [['home', 'Página inicial'], ['restore', 'Continuar de onde parei'], ['urls', 'Endereços específicos']] },
@@ -487,12 +487,12 @@
       [{ key: 'newtab.shortcuts', type: 'switch', label: 'Atalhos na nova aba', desc: 'Os que você fixou e os sites mais visitados. Tudo sai deste computador.' },
        { key: 'newtab.resume', type: 'switch', label: 'Oferecer as abas da última vez', desc: 'Botão “Continuar de onde parei” na nova aba.' }]
     ] },
-    { id: 'busca', key: 'search', ico: 'B', title: 'Busca', lead: 'O que você digita na barra de endereço e não é um endereço vira uma busca.', groups: [
+    { id: 'busca', key: 'search', title: 'Busca', lead: 'O que você digita na barra de endereço e não é um endereço vira uma busca.', groups: [
       [{ key: 'search.engine', type: 'engines', col: true, label: 'Buscador padrão' },
        { key: 'search.custom_url', type: 'text', label: 'Endereço do buscador personalizado', desc: 'Use %s no lugar dos termos.',
          placeholder: 'https://exemplo.com/busca?q=%s', width: '340px', show: function () { return S.search.engine === 'custom'; } }]
     ] },
-    { id: 'conteudo', key: 'content', ico: 'C', title: 'Conteúdo', lead: 'Como as páginas são mostradas e o que elas podem fazer.', groups: [
+    { id: 'conteudo', key: 'content', title: 'Conteúdo', lead: 'Como as páginas são mostradas e o que elas podem fazer.', groups: [
       [{ key: 'content.default_zoom', type: 'slider', min: 50, max: 250, step: 10, unit: '%', label: 'Zoom padrão', desc: 'Para abas novas; Ctrl + e Ctrl − ajustam cada aba.' },
        { key: 'content.min_font_size', type: 'slider', min: 0, max: 24, step: 1, unit: ' px', label: 'Tamanho mínimo de fonte',
          desc: 'Texto menor que isso cresce. 0 desliga.', fmt: function (v) { return v ? v + ' px' : 'Desligado'; } }],
@@ -505,7 +505,7 @@
          options: [['allow', 'Permitir'], ['block', 'Bloquear com som']] },
        { key: 'content.block_popups', type: 'switch', label: 'Bloquear pop-ups', desc: 'Janelas abertas sem um clique seu não abrem.' }]
     ] },
-    { id: 'bloqueador', key: null, ico: 'E', title: 'Bloqueador de anúncios', lead: 'Anúncios e rastreadores não são nem baixados: as páginas abrem mais rápido e gastam menos dados.', groups: [
+    { id: 'bloqueador', key: null, title: 'Bloqueador de anúncios', lead: 'Anúncios e rastreadores não são nem baixados: as páginas abrem mais rápido e gastam menos dados.', groups: [
       [{ key: 'privacy.adblock', type: 'seg', label: 'Nível', desc: 'Padrão: anúncios e rastreadores. Rigoroso: também avisos de cookies, botões sociais, sites perigosos e cookies de terceiros; pode quebrar alguns sites.',
          options: [['off', 'Desligado'], ['standard', 'Padrão'], ['strict', 'Rigoroso']] }],
       [{ type: 'filters', label: 'Listas de filtros', desc: 'easylist ublock atualizar',
@@ -513,7 +513,7 @@
       [{ key: 'privacy.adblock_lists', type: 'list', col: true, label: 'Suas listas', desc: 'Endereço de uma lista no formato do Adblock Plus ou do uBlock Origin.', placeholder: 'https://exemplo.com/lista.txt' },
        { key: 'privacy.adblock_off_sites', type: 'list', col: true, label: 'Sites liberados', desc: 'O bloqueador não age neles. O botão no painel do cadeado põe e tira o site aberto.', placeholder: 'exemplo.com' }]
     ] },
-    { id: 'privacidade', key: 'privacy', ico: 'P', title: 'Privacidade e segurança', lead: 'O que os sites recebem e o que fica guardado.', groups: [
+    { id: 'privacidade', key: 'privacy', title: 'Privacidade e segurança', lead: 'O que os sites recebem e o que fica guardado.', groups: [
       [{ key: 'privacy.https_only', type: 'switch', label: 'Modo só HTTPS', desc: 'Tenta sempre a conexão segura; se o site não tiver, avisa antes de abrir sem criptografia.' },
        { key: 'privacy.block_third_party_cookies', type: 'switch', label: 'Bloquear cookies de terceiros', desc: 'Pedidos de um site para outro não levam nem guardam cookies.' },
        { key: 'privacy.isolate_third_party_cookies', type: 'switch', label: 'Isolar cookies de terceiros', desc: 'Cada site que você visita guarda os dele em separado: um rastreador não reconhece você de um site para outro. Entrar com a conta de outro site pode falhar. Sempre ligado na janela privada.',
@@ -534,23 +534,23 @@
        { key: 'privacy.clear_history_on_exit', type: 'switch', label: 'Apagar o histórico ao fechar' },
        { type: 'clearnow', label: 'Apagar agora', desc: 'Não dá para desfazer.' }]
     ] },
-    { id: 'senhas', key: 'autofill', ico: 'E', title: 'Senhas e preenchimento', lead: 'Guardados cifrados neste computador. O Rush só preenche quando você escolhe no menu do campo.', groups: [
+    { id: 'senhas', key: 'autofill', title: 'Senhas e preenchimento', lead: 'Guardados cifrados neste computador. O Rush só preenche quando você escolhe no menu do campo.', groups: [
       [{ key: 'autofill.offer_save', type: 'switch', label: 'Oferecer para salvar senhas', desc: 'Pergunta depois de um login que deu certo.' },
        { key: 'autofill.passwords', type: 'switch', label: 'Preencher senhas', desc: 'Mostra as contas do site no campo de login e sugere senhas fortes no cadastro.' },
        { key: 'autofill.addresses', type: 'switch', label: 'Preencher endereços e contatos', desc: 'Nome, e-mail, telefone e endereço.' },
        { type: 'links', label: 'Gerenciar', desc: 'Ver, editar, apagar, exportar e importar CSV.', links: [['Senhas…', 'about:passwords'], ['Endereços…', 'about:passwords#enderecos']] }]
     ] },
-    { id: 'importar', key: null, ico: 'M', title: 'Importar de outro navegador', lead: 'Favoritos e histórico de quem você usava antes.', groups: [
+    { id: 'importar', key: null, title: 'Importar de outro navegador', lead: 'Favoritos e histórico de quem você usava antes.', groups: [
       [{ type: 'import', label: 'Importar favoritos e histórico', desc: 'chrome edge brave opera vivaldi firefox trazer desfazer' }]
     ] },
-    { id: 'permissoes', key: null, ico: 'S', title: 'Permissões dos sites', lead: 'O que você permitiu ou bloqueou em cada site. Revogar faz o site perguntar de novo.', groups: [
+    { id: 'permissoes', key: null, title: 'Permissões dos sites', lead: 'O que você permitiu ou bloqueou em cada site. Revogar faz o site perguntar de novo.', groups: [
       [{ type: 'permissions', label: 'Permissões dos sites', desc: 'notificações localização câmera microfone área de transferência armazenamento revogar' }]
     ] },
-    { id: 'downloads', key: 'downloads', ico: 'D', title: 'Downloads', lead: 'Onde os arquivos baixados vão parar.', groups: [
+    { id: 'downloads', key: 'downloads', title: 'Downloads', lead: 'Onde os arquivos baixados vão parar.', groups: [
       [{ key: 'downloads.dir', type: 'folder', label: 'Pasta de downloads' },
        { key: 'downloads.ask', type: 'switch', label: 'Perguntar onde salvar cada arquivo' }]
     ] },
-    { id: 'desempenho', key: 'performance', ico: 'R', title: 'Desempenho', lead: 'Fluidez e memória.', groups: [
+    { id: 'desempenho', key: 'performance', title: 'Desempenho', lead: 'Fluidez e memória.', groups: [
       [{ key: 'performance.frame_rate', type: 'seg', label: 'Taxa de quadros das páginas', desc: 'Animações e rolagem. Menos quadros gastam menos bateria.',
          options: [[60, '60 Hz'], [120, '120 Hz'], [0, 'Sem limite']] },
        { key: 'performance.max_bg_tabs', type: 'slider', min: 0, max: 30, step: 1, label: 'Abas vivas em segundo plano', fmt: function (v) { return v ? String(v) : 'Auto'; },
@@ -561,10 +561,10 @@
          desc: 'Abas com som, vídeo, texto digitado, envio em curso ou ferramentas abertas já ficam acordadas. As outras dormem depois de uma hora sem uso.' }],
       [{ key: 'performance.show_stats', type: 'switch', label: 'Medições no rodapé da barra', desc: 'Elementos, tempo de layout e de quadro, e memória da página aberta.' }]
     ] },
-    { id: 'atalhos', key: 'shortcuts', ico: 'K', title: 'Atalhos de teclado', lead: 'Clique em “+ Atalho” e pressione a combinação. Conflitos são avisados.', groups: [
+    { id: 'atalhos', key: 'shortcuts', title: 'Atalhos de teclado', lead: 'Clique em “+ Atalho” e pressione a combinação. Conflitos são avisados.', groups: [
       [{ type: 'shortcuts' }]
     ] },
-    { id: 'sobre', key: null, ico: 'i', title: 'Sobre o Rush', lead: 'Navegador leve com motor próprio, escrito do zero em Rust.', groups: [
+    { id: 'sobre', key: null, title: 'Sobre o Rush', lead: 'Navegador leve com motor próprio, escrito do zero em Rust.', groups: [
       [{ type: 'about' }]
     ] }
   ];
@@ -787,6 +787,29 @@
     };
   }
 
+  // Traços de 24x24, no estilo dos ícones da janela.
+  var ICONS = {
+    aparencia: '<path d="M12 3a9 9 0 0 0 0 18c1.7 0 2.2-1.2 1.6-2.4-.8-1.6.3-3.1 2-3.1h2.2A3.2 3.2 0 0 0 21 12.200C21 7 17 3 12 3z"/><path d="M7.500 11.500v.1M10 7.500v.1M15 7.800v.1"/>',
+    inicio: '<path d="M4 11.500 12 4l8 7.500V20h-5.500v-5.500h-5V20H4z"/>',
+    busca: '<circle cx="10.500" cy="10.500" r="6.500"/><path d="M15.500 15.500 21 21"/>',
+    conteudo: '<path d="M6 3h8l4 4v14H6z"/><path d="M9 12h6M9 16h6"/>',
+    bloqueador: '<circle cx="12" cy="12" r="9"/><path d="M5.600 5.600l12.800 12.800"/>',
+    privacidade: '<path d="M12 3l8 3v6c0 4.500-3.200 7.800-8 9-4.800-1.200-8-4.500-8-9V6z"/>',
+    senhas: '<circle cx="8" cy="15" r="4.500"/><path d="M11.200 11.800 20 3M16 7l3 3"/>',
+    importar: '<path d="M14 4h6v16h-6M3 12h11M10 8l4 4-4 4"/>',
+    permissoes: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+    downloads: '<path d="M12 4v11M7.500 10.500 12 15l4.500-4.500M4 20h16"/>',
+    desempenho: '<path d="M13 3 5 13.500h6L10 21l8-10.500h-6z"/>',
+    atalhos: '<path d="M3 6h18v12H3zM7 10v.1M11 10v.1M15 10v.1M8 14h8"/>',
+    sobre: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.800v.1"/>'
+  };
+
+  function icon(id) {
+    var el = h('span', { class: 'ico' });
+    el.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + ICONS[id] + '</svg>';
+    return el;
+  }
+
   function build() {
     var main = document.getElementById('main');
     var nav = document.getElementById('navitems');
@@ -800,7 +823,7 @@
         });
       }
       var el = h('div', { class: 'section', id: sec.id }, [resetLink, h('h2', { text: sec.title }), h('p', { class: 'lead', text: sec.lead })]);
-      var navItem = h('div', { class: 'item' }, [h('span', { class: 'ico', text: sec.ico }), sec.title]);
+      var navItem = h('div', { class: 'item' }, [icon(sec.id), sec.title]);
       navItem.addEventListener('click', function () { jump(sec.id); });
       nav.appendChild(navItem);
       var entry = { sec: sec, el: el, nav: navItem, rows: [], groups: [] };

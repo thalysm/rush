@@ -28,6 +28,8 @@ impl Renderer {
         warm.set_viewport((self.view.width, self.view.height));
         let Some(p) = self.page.as_mut() else { return };
         let mut js = PageJs::attach(warm, &mut p.page);
+        self.attach_dialogs(&mut js);
+        let Some(p) = self.page.as_mut() else { return };
         match js.install_embedder(&mut p.page, crate::privileged::bootstrap()) {
             Ok(()) => {
                 for m in js.take_embedder() {

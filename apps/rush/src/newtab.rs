@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn the_offer_goes_away_with_the_windows() {
-        let tab = session::SavedTab::new("Um", &["https://um.test/".to_string()], 0);
+        let tab = session::SavedTab::new("Um", &["https://um.test/".to_string()], &[], 0);
         let w = session::Session {
             tabs: vec![tab],
             ..Default::default()

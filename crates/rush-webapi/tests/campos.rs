@@ -684,6 +684,26 @@ fn only_what_can_have_focus_gets_it() {
     assert_eq!(t.js("at(host) + host.shadowRoot.activeElement.id"), "hosti");
 }
 
+#[test]
+fn boxes_and_lists_chosen_by_the_person_count_as_typed() {
+    let mut t = T::new(
+        "<style>*{margin:0}</style><input type=checkbox id=a style='display:block;width:20px;height:20px'>\
+         <select id=s><option>um<option>dois</select>",
+    );
+    t.js("a.checked = true; a.checked = false; a.click(); s.value = 'dois'");
+    assert!(!t.web.has_typed(), "o que o JS marca não conta");
+    t.js("a.checked = false; s.value = 'um'");
+    t.click(10.0, 10.0);
+    assert_eq!(t.js("a.checked + ''"), "true");
+    assert!(t.web.has_typed());
+    t.click(10.0, 10.0);
+    assert!(!t.web.has_typed(), "desmarcada de novo");
+    t.js("s.focus()");
+    t.keys("ArrowDown");
+    assert_eq!(t.js("s.value"), "dois");
+    assert!(t.web.has_typed());
+}
+
 /// O navegador só deixa de pôr a aba para dormir pelo que a pessoa
 /// digitou e ainda está ali.
 #[test]

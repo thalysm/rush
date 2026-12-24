@@ -157,10 +157,11 @@ impl Geom {
         } else {
             Rect::new(0.0, 0.0, sw, h)
         };
-        let (left, right) = if m.right {
-            (bar.x + 8.0, bar.right() - if compact { 6.0 } else { 10.0 })
-        } else {
-            (bar.x + 10.0, bar.right() - if compact { 4.0 } else { 8.0 })
+        let (left, right) = match (compact, m.right) {
+            // Flutuando, a barra tem borda dos dois lados.
+            (true, _) => (bar.x + 8.0, bar.right() - 8.0),
+            (false, true) => (bar.x + 8.0, bar.right() - 10.0),
+            (false, false) => (bar.x + 10.0, bar.right() - 8.0),
         };
         let iw = right - left;
         let btn = |i: f32| Rect::new(left + 28.0 + i * 30.0, 10.0, 28.0, 28.0);
@@ -435,6 +436,22 @@ pub fn site_badge(p: &mut Painter, x: f32, cy: f32, host: &str) {
 /// [`site_badge`] com opacidade (abas surgindo e fechando).
 pub fn site_badge_alpha(p: &mut Painter, x: f32, cy: f32, host: &str, alpha: f32) {
     if crate::favicons::paint(p, x, cy, host, alpha) {
+        return;
+    }
+    // Páginas do próprio Rush.
+    if host.starts_with("about:") {
+        let (px, side) = ((x * p.s).round(), (16.0 * p.s).round());
+        let dst = Rect::new(px, ((cy - 8.0) * p.s).round(), side, side);
+        thread_local!(static LOGO: std::cell::RefCell<(u32, Option<rush_gfx::Image>)> = Default::default());
+        LOGO.with_borrow_mut(|(size, img)| {
+            if *size != side as u32 {
+                *size = side as u32;
+                *img = crate::app::rasterize_logo(*size);
+            }
+            if let Some(img) = img {
+                p.c.draw_image(img, dst, dst, &rush_gfx::Radii::default(), alpha);
+            }
+        });
         return;
     }
     const PALETTE: [u32; 6] = [0x8b7cf6, 0x5fa8f5, 0x48c3a4, 0xf0a35e, 0xe9739a, 0x9aa4b8];

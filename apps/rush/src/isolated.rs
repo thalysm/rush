@@ -158,7 +158,7 @@ impl Session {
     /// Busca o documento no navegador e entrega ao renderer.
     fn navigate(&mut self, loader: &AppLoader, nav: u64, url: &str) {
         // O mesmo caminho da janela (inclui o Service Worker da navegação).
-        let (headers, res) = match host::fetch_document_or_download(loader, url) {
+        let (headers, res) = match host::fetch_document_or_download(loader, url, &mut |_| ()) {
             Ok(n) => (n.headers, Ok(n.resource)),
             Err(e) => (Vec::new(), Err(e)),
         };
@@ -188,6 +188,8 @@ impl Session {
                 HostEvent::VideoFrame { .. }
                 | HostEvent::Audio
                 | HostEvent::Hung(_)
+                // Sem janela não há a quem perguntar: fica o 401.
+                | HostEvent::Login(_)
                 | HostEvent::Form { .. }
                 | HostEvent::Fill { .. } => continue,
                 HostEvent::Frame(hid, ev) => {
@@ -244,6 +246,41 @@ impl Session {
     }
 }
 
+thread_local! {
+    /// Diálogos num roteiro (`drive.rs`); fora dele, `None`.
+    static DIALOGS: std::cell::RefCell<Option<Dialogs>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Como responder aos diálogos da página, e o que já apareceu.
+#[derive(Default)]
+struct Dialogs {
+    /// Texto com que se aceita; `None`: cancelar.
+    accept: Option<String>,
+    seen: Vec<String>,
+}
+
+/// Sem ninguém para ler, um diálogo não segura a página: responde na hora.
+fn answer_dialog(h: &Host, a: &rush_ipc::DialogAsk) {
+    let line = format!("{:?} {:?}", a.kind, a.text);
+    let reply = DIALOGS.with(|d| match d.borrow_mut().as_mut() {
+        Some(d) => {
+            let reply = d.accept.clone();
+            let how = if reply.is_some() {
+                "aceito"
+            } else {
+                "cancelado"
+            };
+            d.seen.push(format!("diálogo: {line} {how}\n"));
+            reply
+        }
+        None => {
+            eprintln!("rush: diálogo sem janela: {line}");
+            None
+        }
+    });
+    h.answer_dialog(a.id, reply);
+}
+
 /// Serviços da janela, sem janela: erro honesto; as permissões seguem a
 /// política padrão.
 fn answer(h: &Host, m: &ToBrowser) {
@@ -254,6 +291,7 @@ fn answer(h: &Host, m: &ToBrowser) {
                 result: Err("NotSupportedError: indisponível sem janela".into()),
             });
         }
+        ToBrowser::Dialog(a) => answer_dialog(h, a),
         ToBrowser::RequestPermission {
             id,
             kind,

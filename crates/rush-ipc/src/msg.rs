@@ -6,15 +6,18 @@
 //! números e enumerações; o navegador trata o renderer como hostil e encerra
 //! o processo na primeira mensagem inválida.
 
+use crate::dialog::{DialogAnswer, DialogAsk};
 pub use crate::eme::{CdmReply, CdmRequest, MseEncryptionMsg};
 use crate::fill::{FillCmd, FillEvent};
+use crate::find::{FindCmd, FindNote};
+use crate::forms::FormState;
 use crate::picker::{PickerAnswer, PickerAsk};
 use crate::platform::{method_ok, PVal, PermissionKind, PermissionState};
 use crate::shot::{ShotCmd, ShotEvent};
 use crate::wire::{Dec, DecodeError, Enc, Result};
 
 /// Versão do protocolo. Muda a cada alteração incompatível no fio.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 15;
 /// Assinatura do `Hello` ("RUSH").
 pub const MAGIC: u32 = u32::from_le_bytes(*b"RUSH");
 
@@ -346,11 +349,13 @@ pub const MAX_READER: usize = 8 << 20;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToRenderer {
     /// A entrada do histórico em que vai o próximo `Commit`: quantas há
-    /// antes e depois dela e, se ela já foi vista, a rolagem.
+    /// antes e depois dela e, se ela já foi vista, a rolagem e o que estava
+    /// preenchido.
     Entry {
         before: u32,
         after: u32,
         scroll: f32,
+        form: FormState,
     },
     /// O documento da navegação `nav` foi pedido e deve chegar em seguida:
     /// dá para ir preparando o ambiente dele.
@@ -426,11 +431,7 @@ pub enum ToRenderer {
     /// Para o carregamento da navegação atual sem encerrar o processo.
     Stop,
     /// Busca de texto na página (`Ctrl+F`).
-    Find {
-        query: String,
-        forward: bool,
-        step: bool,
-    },
+    Find(FindCmd),
     /// Consulta de menu de contexto (botão direito em `x, y` CSS).
     ContextQuery {
         id: u32,
@@ -515,6 +516,11 @@ pub enum ToRenderer {
     Fill(FillCmd),
     /// O que a pessoa escolheu no calendário, nas horas ou na cor.
     Picked(PickerAnswer),
+    /// Resposta a um `ToBrowser::Dialog`: o script da página segue.
+    DialogDone(DialogAnswer),
+    /// A pessoa quer sair desta página: dispare `beforeunload` e responda
+    /// com `BeforeUnloadDone` e o mesmo número.
+    BeforeUnload(u64),
     /// Tela imitada pelo modo responsivo (`None`: a de verdade). O tamanho
     /// vem no `Viewport`; aqui, px físicos por px CSS e toque.
     Device(Option<(f32, bool)>),
@@ -826,10 +832,9 @@ pub enum ToBrowser {
         reason: String,
     },
     Copy(String),
-    FindResult {
-        current: u32,
-        total: u32,
-    },
+    Find(FindNote),
+    /// O que está preenchido na página (muda conforme a pessoa mexe).
+    Form(FormState),
     ContextMenu {
         id: u32,
         x: f32,
@@ -912,14 +917,28 @@ pub enum ToBrowser {
     Fill(FillEvent),
     /// Abrir o seletor de um campo (ver [`crate::picker`]).
     Picker(PickerAsk),
+    /// `alert()`, `confirm()` ou `prompt()` (ver [`crate::dialog`]).
+    Dialog(DialogAsk),
+    /// O documento da navegação `nav` tem (ou deixou de ter) quem escute
+    /// `beforeunload`: sair dele passa por `ToRenderer::BeforeUnload`.
+    UnloadGuard {
+        nav: u64,
+        on: bool,
+    },
+    /// Resposta a `ToRenderer::BeforeUnload`. `block`: a página pediu para
+    /// avisar a pessoa antes de sair.
+    BeforeUnloadDone {
+        id: u64,
+        block: bool,
+    },
     /// Formulário enviado por `POST` no documento principal. O navegador
     /// confere o endereço e navega levando o corpo.
     NavigatePost {
         url: String,
         post: PostBody,
     },
-    /// Há (ou não há mais) texto que a pessoa digitou e a página ainda não
-    /// enviou: a aba não dorme.
+    /// Há (ou não há mais) algo que a pessoa digitou ou marcou e a página
+    /// ainda não enviou: a aba não dorme.
     Typed(bool),
 }
 
@@ -1290,15 +1309,9 @@ impl ToRenderer {
                 e.finish()
             }
             ToRenderer::Stop => Enc::new(16).finish(),
-            ToRenderer::Find {
-                query,
-                forward,
-                step,
-            } => {
+            ToRenderer::Find(c) => {
                 let mut e = Enc::new(17);
-                e.str(query);
-                e.bool(*forward);
-                e.bool(*step);
+                crate::find::put_cmd(&mut e, c);
                 e.finish()
             }
             ToRenderer::ContextQuery { id, x, y } => {
@@ -1370,11 +1383,13 @@ impl ToRenderer {
                 before,
                 after,
                 scroll,
+                form,
             } => {
                 let mut e = Enc::new(84);
                 e.u32(*before);
                 e.u32(*after);
                 e.f32(*scroll);
+                form.put(&mut e);
                 e.finish()
             }
             ToRenderer::Expect { nav, url } => {
@@ -1418,6 +1433,16 @@ impl ToRenderer {
             ToRenderer::Picked(a) => {
                 let mut e = Enc::new(122);
                 crate::picker::put_answer(&mut e, a);
+                e.finish()
+            }
+            ToRenderer::DialogDone(a) => {
+                let mut e = Enc::new(130);
+                crate::dialog::put_answer(&mut e, a);
+                e.finish()
+            }
+            ToRenderer::BeforeUnload(id) => {
+                let mut e = Enc::new(131);
+                e.u64(*id);
                 e.finish()
             }
             ToRenderer::Fill(c) => {
@@ -1681,11 +1706,7 @@ impl ToRenderer {
                 ToRenderer::WsEvent { id, event }
             }
             16 => ToRenderer::Stop,
-            17 => ToRenderer::Find {
-                query: d.str(MAX_TEXT)?,
-                forward: d.bool()?,
-                step: d.bool()?,
-            },
+            17 => ToRenderer::Find(crate::find::get_cmd(&mut d)?),
             18 => ToRenderer::ContextQuery {
                 id: d.u32()?,
                 x: get_coord(&mut d)?,
@@ -1770,6 +1791,7 @@ impl ToRenderer {
                 before: d.u32()?,
                 after: d.u32()?,
                 scroll: d.f32()?,
+                form: FormState::get(&mut d)?,
             },
             83 => ToRenderer::Expect {
                 nav: d.u64()?,
@@ -1787,6 +1809,8 @@ impl ToRenderer {
             80 => ToRenderer::Devtools(d.str(MAX_DEVTOOLS)?),
             81 => ToRenderer::Shot(crate::shot::get_cmd(&mut d)?),
             122 => ToRenderer::Picked(crate::picker::get_answer(&mut d)?),
+            130 => ToRenderer::DialogDone(crate::dialog::get_answer(&mut d)?),
+            131 => ToRenderer::BeforeUnload(d.u64()?),
             120 => ToRenderer::Fill(crate::fill::get_cmd(&mut d)?),
             82 => {
                 let (dpr, touch) = (d.f32()?, d.bool()?);
@@ -2096,10 +2120,14 @@ impl ToBrowser {
                 e.str(s);
                 e.finish()
             }
-            ToBrowser::FindResult { current, total } => {
+            ToBrowser::Find(n) => {
                 let mut e = Enc::new(24);
-                e.u32(*current);
-                e.u32(*total);
+                crate::find::put_note(&mut e, n);
+                e.finish()
+            }
+            ToBrowser::Form(f) => {
+                let mut e = Enc::new(155);
+                f.put(&mut e);
                 e.finish()
             }
             ToBrowser::ContextMenu { id, x, y, link } => {
@@ -2348,13 +2376,30 @@ impl ToBrowser {
                 crate::picker::put_ask(&mut e, a);
                 e.finish()
             }
+            ToBrowser::Dialog(a) => {
+                let mut e = Enc::new(130);
+                crate::dialog::put_ask(&mut e, a);
+                e.finish()
+            }
+            ToBrowser::UnloadGuard { nav, on } => {
+                let mut e = Enc::new(131);
+                e.u64(*nav);
+                e.bool(*on);
+                e.finish()
+            }
+            ToBrowser::BeforeUnloadDone { id, block } => {
+                let mut e = Enc::new(132);
+                e.u64(*id);
+                e.bool(*block);
+                e.finish()
+            }
             ToBrowser::Fill(v) => {
                 let mut e = Enc::new(120);
                 crate::fill::put_event(&mut e, v);
                 e.finish()
             }
             ToBrowser::Typed(on) => {
-                let mut e = Enc::new(140);
+                let mut e = Enc::new(150);
                 e.bool(*on);
                 e.finish()
             }
@@ -2615,10 +2660,9 @@ impl ToBrowser {
             124 => ToBrowser::HistoryGo(d.u32()? as i32),
             22 => ToBrowser::HistoryPush(d.str(MAX_URL)?),
             23 => ToBrowser::Copy(d.str(MAX_BODY)?),
-            24 => ToBrowser::FindResult {
-                current: d.u32()?,
-                total: d.u32()?,
-            },
+            24 => ToBrowser::Find(crate::find::get_note(&mut d)?),
+            150 => ToBrowser::Typed(d.bool()?),
+            155 => ToBrowser::Form(FormState::get(&mut d)?),
             25 => ToBrowser::ContextMenu {
                 id: d.u32()?,
                 x: get_coord(&mut d)?,
@@ -2846,8 +2890,16 @@ impl ToBrowser {
             81 => ToBrowser::Shot(crate::shot::get_event(&mut d)?),
             110 => ToBrowser::Frames(crate::frames::FrameOut::get(&mut d)?),
             122 => ToBrowser::Picker(crate::picker::get_ask(&mut d)?),
+            130 => ToBrowser::Dialog(crate::dialog::get_ask(&mut d)?),
+            131 => ToBrowser::UnloadGuard {
+                nav: d.u64()?,
+                on: d.bool()?,
+            },
+            132 => ToBrowser::BeforeUnloadDone {
+                id: d.u64()?,
+                block: d.bool()?,
+            },
             120 => ToBrowser::Fill(crate::fill::get_event(&mut d)?),
-            140 => ToBrowser::Typed(d.bool()?),
             121 => ToBrowser::NavigatePost {
                 url: d.str(MAX_URL)?,
                 post: PostBody {
