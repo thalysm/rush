@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 /// Espera entre o início de duas tentativas de conexão (RFC 8305, seção 5).
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+/// Quanto esperar pelos dados de um certificado que o Windows já recusou: a
+/// resposta (a página de aviso) não muda, só fica sem os detalhes.
+const PROBE_MAX: Duration = Duration::from_secs(4);
 /// Quanto tempo um resultado de DNS vale (o sistema também tem cache).
 const DNS_TTL: Duration = Duration::from_secs(60);
 
@@ -362,16 +365,22 @@ fn connector_with(offer_h2: bool, insecure: bool) -> io::Result<native_tls::TlsC
 
 /// O certificado foi recusado? Abre outra conexão aceitando qualquer
 /// certificado só para lê-lo (nada é enviado por ela): se o aperto de mão
-/// passar assim, o problema era o certificado.
-fn probe_rejected_cert(d: &Dial, dns: &Dns, sni: &str, why: &str) -> Option<CertInfo> {
+/// passar assim, o problema era o certificado. `known`: o sistema já disse
+/// que era; a leitura só serve aos detalhes e não segura o aviso.
+fn probe_rejected_cert(d: &Dial, dns: &Dns, sni: &str, why: &str, known: bool) -> Option<CertInfo> {
+    let limit = if known {
+        d.deadline.min(Instant::now() + PROBE_MAX)
+    } else {
+        d.deadline
+    };
     let (host, port) = match d.proxy {
         Some(p) => (p.host.as_str(), p.port),
         None => (d.host, d.port),
     };
-    let ips = dns.lookup(host, d.deadline).ok()?;
-    let mut tcp = connect_tcp(&ips, port, d.deadline).ok()?;
-    tcp.set_read_timeout(Some(left(d.deadline).ok()?)).ok()?;
-    tcp.set_write_timeout(Some(left(d.deadline).ok()?)).ok()?;
+    let ips = dns.lookup(host, limit).ok()?;
+    let mut tcp = connect_tcp(&ips, port, limit).ok()?;
+    tcp.set_read_timeout(Some(left(limit).ok()?)).ok()?;
+    tcp.set_write_timeout(Some(left(limit).ok()?)).ok()?;
     if d.proxy.is_some() {
         tunnel(&mut tcp, d.host, d.port).ok()?;
     }
@@ -448,10 +457,11 @@ pub fn dial(d: &Dial, dns: &Dns) -> io::Result<Conn> {
         Ok(s) => s,
         Err(native_tls::HandshakeError::Failure(e)) => {
             let why = e.to_string();
-            let probed = probe_rejected_cert(d, dns, sni, &why);
             // Sem a segunda conexão (rede instável), o código do erro do
             // sistema ainda diz se foi o certificado.
-            if probed.is_some() || crate::certs::is_system_cert_error(&why) {
+            let known = crate::certs::is_system_cert_error(&why);
+            let probed = probe_rejected_cert(d, dns, sni, &why, known);
+            if probed.is_some() || known {
                 if let Some(info) = probed {
                     crate::certs::record(sni, info);
                 }

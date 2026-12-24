@@ -21,6 +21,9 @@
 //! numa conexão nova, até 2 vezes, dentro do prazo total. Um fluxo HTTP/2
 //! recusado (`REFUSED_STREAM`, GOAWAY) é repetido qualquer que seja o
 //! método: o servidor garante que não o processou.
+//!
+//! O que não muda ao tentar de novo ([`definitive`]: certificado recusado,
+//! nome que não existe, porta fechada, rede inacessível) falha na primeira.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
@@ -467,7 +470,39 @@ struct Fail {
     want_h1: bool,
 }
 
+/// Abrir a conexão falhou por um motivo que uma segunda tentativa, no mesmo
+/// segundo, só repetiria? Insistir triplica a espera e pode trocar o aviso
+/// certo (certificado) por "demorou demais". O que é passageiro (conexão
+/// caída no meio, DNS que pediu para tentar de novo) continua repetível.
+fn definitive(e: &io::Error) -> bool {
+    // Rede ou servidor inacessível (o `ErrorKind` disso é de depois do 1.80).
+    let unreachable: &[i32] = if cfg!(windows) {
+        &[10050, 10051, 10065]
+    } else {
+        &[100, 101, 113]
+    };
+    let msg = e.to_string();
+    crate::certs::is_cert_error(&msg)
+        || matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+        )
+        || e.raw_os_error().is_some_and(|c| unreachable.contains(&c))
+        // `getaddrinfo` não tem `ErrorKind`: "host desconhecido" e "sem
+        // endereços" do Windows (11002 é "tente de novo") e do Unix.
+        || (msg.starts_with("DNS: ")
+            && ["os error 11001", "os error 11004", "not known", "No address"]
+                .iter()
+                .any(|k| msg.contains(k)))
+}
+
 impl Fail {
+    /// Não deu para abrir a conexão: nada foi enviado.
+    fn dial(e: io::Error) -> Fail {
+        let nothing = !definitive(&e);
+        Fail::io(e, nothing)
+    }
+
     fn from_recv(e: RecvErr) -> Fail {
         let unprocessed = e.nothing
             && matches!(
@@ -925,7 +960,7 @@ impl Transport {
             },
             &self.dns,
         )
-        .map_err(|e| Fail::io(e, true))?;
+        .map_err(Fail::dial)?;
         let key = Self::key_of(url, proxy);
         let h2 = conn.h2 || (self.h2c && offer_h2 && !https);
         if self.log {
@@ -1040,6 +1075,30 @@ mod tests {
         let (mut b, mut buf) = (body(), vec![0u8; 1 << 20]);
         while b.read_chunk(&mut buf).unwrap() > 0 {}
         assert_eq!(b.bytes, MAX_BODY + 10);
+    }
+
+    #[test]
+    fn only_passing_failures_are_worth_another_try() {
+        let e = |k, m: &str| io::Error::new(k, m.to_string());
+        use io::ErrorKind::*;
+        for err in [
+            e(Other, "TLS: certificado inválido: raiz não confiável"),
+            e(ConnectionRefused, "recusou (os error 10061)"),
+            e(
+                Other,
+                "DNS: x.invalid: Este host não é conhecido. (os error 11001)",
+            ),
+            e(NotFound, "DNS: x.test sem endereços"),
+        ] {
+            assert!(definitive(&err) && !Fail::dial(err).nothing);
+        }
+        for err in [
+            e(ConnectionReset, "TLS: caiu (os error 10054)"),
+            e(Other, "DNS: x.test: falha temporária (os error 11002)"),
+            e(UnexpectedEof, "TLS: fechou"),
+        ] {
+            assert!(Fail::dial(err).nothing);
+        }
     }
 
     #[test]
