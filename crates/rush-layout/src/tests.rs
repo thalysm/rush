@@ -2815,3 +2815,27 @@ fn find_handles_ten_thousand_matches_in_one_line() {
     assert!((f[9_999].rects[0].x - 9_999.0 * 32.0).abs() < 1.0);
     assert!(at.elapsed().as_secs() < 3, "{:?}", at.elapsed());
 }
+
+#[test]
+fn select_arrow_stays_by_the_border() {
+    // Texto de 144px; a seta (8px) fica entre ele e a borda, sem encostar.
+    let html = "<select><option>Português (pt-BR)</select>";
+    let ends = |css: &str| {
+        let css = format!("body{{margin:0}} select{{font:16px x;margin:0;{css}}}");
+        let t = lay(html, &css, 400.0);
+        let dots = t.items.iter().filter_map(|i| match i {
+            DisplayItem::RoundRect { rect, .. } if rect.w < 2.0 => Some(rect.x + rect.w / 2.0),
+            _ => None,
+        });
+        let (lo, hi) = dots.fold((f32::MAX, f32::MIN), |m, x| (m.0.min(x), m.1.max(x)));
+        (texts(&t)[0].0, lo, hi)
+    };
+    let text = "Português (pt-BR)".chars().count() as f32 * 8.0;
+    let end = 1.0 + 4.0 + text;
+    assert_eq!(ends(""), (5.0, end + 4.0, end + 12.0));
+    // O `padding` afasta o texto, não a seta.
+    let x = ends("padding:0 30px");
+    assert_eq!(x, (35.0, end + 64.0, end + 72.0));
+    // Da direita para a esquerda, ela fica do outro lado.
+    assert_eq!(ends("direction:rtl"), (17.0, 5.0, 13.0));
+}
