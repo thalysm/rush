@@ -41,7 +41,7 @@ fn home_html() -> &'static str {
 const HOME_HTML: &str = r#"<!doctype html>
 <title>Nova aba</title>
 <style>
-body { margin: 0; background: #f5f3fa; color: #2a2737; font-family: sans-serif; }
+body { margin: 0; background: #f5f3fa; color: #2a2737; font-family: "Segoe UI", system-ui, sans-serif; }
 .wrap { max-width: 640px; margin: 0 auto; padding: 96px 28px 40px; }
 .brand { display: flex; align-items: center; gap: 14px; }
 .brand svg { width: 48px; height: 48px; flex-shrink: 0; }
@@ -78,7 +78,7 @@ kbd { font-family: monospace; font-size: 12px; background: #ebe7f5; color: #4a46
 const PRIVATE_HTML: &str = r##"<!doctype html>
 <title>Janela privada</title>
 <style>
-body { margin: 0; background: #1b0f31; color: #ece4fb; font-family: sans-serif; }
+body { margin: 0; background: #1b0f31; color: #ece4fb; font-family: "Segoe UI", system-ui, sans-serif; }
 .wrap { max-width: 640px; margin: 0 auto; padding: 84px 28px 40px; }
 .wrap > svg { width: 64px; height: 64px; }
 h1 { font-size: 32px; margin: 18px 0 8px; letter-spacing: -0.5px; }

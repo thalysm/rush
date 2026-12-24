@@ -75,6 +75,7 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             before: 3,
             after: 1,
             scroll: 812.5,
+            form: FormState(vec![("text|nome|0".into(), "Zé".into())]),
         },
         ToRenderer::Expect {
             nav: 7,
@@ -300,11 +301,15 @@ fn to_renderer_samples() -> Vec<ToRenderer> {
             },
         },
         ToRenderer::Stop,
-        ToRenderer::Find {
+        ToRenderer::Find(FindCmd::Open),
+        ToRenderer::Find(FindCmd::Close),
+        ToRenderer::Find(FindCmd::Query {
             query: "rush".into(),
             forward: true,
             step: false,
-        },
+            case: true,
+            word: false,
+        }),
         ToRenderer::ContextQuery {
             id: 42,
             x: 120.5,
@@ -853,10 +858,13 @@ fn to_browser_samples() -> Vec<ToBrowser> {
             code: 1000,
             reason: "done".into(),
         },
-        ToBrowser::FindResult {
+        ToBrowser::Find(FindNote::Seed("frase".into())),
+        ToBrowser::Find(FindNote::Count {
             current: 2,
             total: 5,
-        },
+            marks: vec![0, 700, 65535],
+        }),
+        ToBrowser::Form(FormState(vec![("checkbox|ok|1".into(), "1".into())])),
         ToBrowser::ContextMenu {
             id: 42,
             x: 120.5,
@@ -1448,4 +1456,23 @@ fn odd_headers_do_not_break_the_reader() {
     };
     assert_eq!(req.headers.len(), 256);
     assert_eq!(req.headers[0].0, "x-0");
+}
+
+#[test]
+fn hostile_find_and_form_notes_are_rejected() {
+    let refused = |m: ToBrowser| ToBrowser::decode(body(&m.encode())).is_err();
+    assert!(refused(ToBrowser::Find(FindNote::Count {
+        current: 6,
+        total: 5,
+        marks: Vec::new(),
+    })));
+    let one = |k: String, v: String| ToBrowser::Form(FormState(vec![(k, v)]));
+    assert!(refused(one("x".repeat(MAX_FORM_KEY + 1), "a".into())));
+    assert!(refused(one("k".into(), "a".repeat(MAX_FORM_BYTES + 1))));
+    // O teto é da soma, não de cada um.
+    let half = "a".repeat(MAX_FORM_BYTES / 2 + 1);
+    let two = vec![("a".into(), half.clone()), ("b".into(), half)];
+    assert!(refused(ToBrowser::Form(FormState(two))));
+    let many = vec![(String::new(), String::new()); MAX_FORM_FIELDS + 1];
+    assert!(refused(ToBrowser::Form(FormState(many))));
 }

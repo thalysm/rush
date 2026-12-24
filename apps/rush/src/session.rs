@@ -26,6 +26,8 @@ const SAVE_DELAY: Duration = Duration::from_millis(1000);
 pub struct SavedTab {
     pub title: String,
     pub history: Vec<String>,
+    /// Rolagem de cada entrada de `history`.
+    pub scrolls: Vec<f32>,
     /// Posição atual em `history`.
     pub index: usize,
     pub pinned: bool,
@@ -68,13 +70,16 @@ fn url_ok(u: &str) -> bool {
 
 impl SavedTab {
     /// Aba com o histórico cortado em volta da posição atual.
-    pub fn new(title: &str, entries: &[String], index: usize) -> SavedTab {
+    pub fn new(title: &str, entries: &[String], scrolls: &[f32], index: usize) -> SavedTab {
         let index = index.min(entries.len().saturating_sub(1));
         let start = index.saturating_sub(MAX_HISTORY - 1);
         let end = (start + MAX_HISTORY).min(entries.len());
         SavedTab {
             title: title.chars().take(300).collect(),
             history: entries[start..end].to_vec(),
+            scrolls: (start..end)
+                .map(|i| scrolls.get(i).map_or(0.0, |y| y.round()))
+                .collect(),
             index: index - start,
             ..SavedTab::default()
         }
@@ -109,6 +114,10 @@ impl Session {
                     "history",
                     Json::Arr(t.history.iter().map(|u| Json::str(u.as_str())).collect()),
                 );
+                if t.scrolls.iter().any(|y| *y > 0.0) {
+                    let y = t.scrolls.iter().map(|y| Json::Num(*y as f64));
+                    j.set("scroll", Json::Arr(y.collect()));
+                }
                 if t.pinned {
                     j.set("pinned", Json::Bool(true));
                 }
@@ -128,15 +137,18 @@ impl Session {
     pub fn from_json(j: &Json) -> Session {
         let mut tabs = Vec::new();
         for t in j.get("tabs").and_then(Json::as_array).unwrap_or(&[]) {
-            let history: Vec<String> = t
-                .get("history")
-                .and_then(Json::as_array)
-                .unwrap_or(&[])
+            let list = |k: &str| t.get(k).and_then(Json::as_array).unwrap_or(&[]);
+            let ys = list("scroll");
+            let (history, scrolls): (Vec<String>, Vec<f32>) = list("history")
                 .iter()
-                .filter_map(Json::as_str)
-                .filter(|u| url_ok(u))
-                .map(str::to_string)
-                .collect();
+                .enumerate()
+                .filter_map(|(i, u)| {
+                    let u = u.as_str().filter(|u| url_ok(u))?;
+                    let y = ys.get(i).and_then(Json::as_f64).unwrap_or(0.0) as f32;
+                    let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+                    Some((u.to_string(), y))
+                })
+                .unzip();
             if history.is_empty() {
                 continue;
             }
@@ -146,7 +158,7 @@ impl Session {
                 .unwrap_or(0.0)
                 .max(0.0) as usize;
             let title = t.get("title").and_then(Json::as_str).unwrap_or("");
-            let mut saved = SavedTab::new(title, &history, index);
+            let mut saved = SavedTab::new(title, &history, &scrolls, index);
             saved.pinned = t.bool("pinned").unwrap_or(false);
             saved.muted = t.bool("muted").unwrap_or(false);
             saved.group = t.u64("group").unwrap_or(0);
@@ -384,16 +396,18 @@ mod tests {
     #[test]
     fn session_roundtrip_trims_history_and_drops_bad_tabs() {
         let long: Vec<String> = (0..80).map(|i| format!("https://a.test/{i}")).collect();
+        let ys: Vec<f32> = (0..80).map(|i| i as f32 * 10.0).collect();
         let s = Session {
             tabs: vec![
-                SavedTab::new("Longa", &long, 70),
-                SavedTab::new("Curta", &["about:home".to_string()], 5),
+                SavedTab::new("Longa", &long, &ys, 70),
+                SavedTab::new("Curta", &["about:home".to_string()], &[], 5),
             ],
             active: 1,
             ..Session::default()
         };
         assert_eq!(s.tabs[0].history.len(), MAX_HISTORY);
         assert_eq!(s.tabs[0].url(), Some("https://a.test/70"));
+        assert_eq!(s.tabs[0].scrolls[s.tabs[0].index], 700.0);
         assert_eq!(s.tabs[1].index, 0);
         let back = Session::from_json(&Json::parse(&s.to_json().to_compact()).unwrap());
         assert_eq!(back, s);
@@ -412,7 +426,7 @@ mod tests {
         let p = dir.join("session-previous.json");
         let with = |url: &str| State {
             windows: vec![Session {
-                tabs: vec![SavedTab::new("t", &[url.to_string()], 0)],
+                tabs: vec![SavedTab::new("t", &[url.to_string()], &[], 0)],
                 ..Session::default()
             }],
             focused: 0,
@@ -436,7 +450,7 @@ mod tests {
         let mut w = Writer::new(Some(p.clone()));
         let s = State {
             windows: vec![Session {
-                tabs: vec![SavedTab::new("t", &["https://c.test/".to_string()], 0)],
+                tabs: vec![SavedTab::new("t", &["https://c.test/".to_string()], &[], 0)],
                 active: 0,
                 ..Session::default()
             }],
@@ -454,7 +468,7 @@ mod tests {
     #[test]
     fn several_windows_survive_and_version_1_still_loads() {
         let win = |u: &str, b: Option<Bounds>| Session {
-            tabs: vec![SavedTab::new("t", &[u.to_string()], 0)],
+            tabs: vec![SavedTab::new("t", &[u.to_string()], &[], 0)],
             bounds: b,
             ..Session::default()
         };
@@ -492,10 +506,10 @@ mod tests {
         let mut s = Session::default();
         let w = s.workspaces.add("Trabalho");
         s.workspaces.active = w;
-        let mut a = SavedTab::new("Fixa", &["https://fixa.test/".to_string()], 0);
+        let mut a = SavedTab::new("Fixa", &["https://fixa.test/".to_string()], &[], 0);
         a.pinned = true;
         a.muted = true;
-        let mut b = SavedTab::new("B", &["https://b.test/".to_string()], 0);
+        let mut b = SavedTab::new("B", &["https://b.test/".to_string()], &[], 0);
         b.group = w;
         s.tabs = vec![a, b];
         let back = Session::from_json(&Json::parse(&s.to_json().to_compact()).unwrap());

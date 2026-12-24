@@ -541,6 +541,8 @@ fn list_style_kw(s: &str) -> Option<ListStyle> {
         "upper-alpha" | "upper-latin" => ListStyle::UpperAlpha,
         "lower-roman" => ListStyle::LowerRoman,
         "upper-roman" => ListStyle::UpperRoman,
+        "disclosure-open" => ListStyle::DisclosureOpen,
+        "disclosure-closed" => ListStyle::DisclosureClosed,
         _ => return None,
     })
 }
@@ -2391,12 +2393,38 @@ pub fn apply(s: &mut ComputedStyle, name: &str, vals: &[Value], c: &LenCtx) -> b
         ),
         "list-style-type" => set!(s.list_style, list_style_kw(kw)),
         "list-style" => {
-            if let Some(ls) = vals
-                .iter()
-                .filter_map(|v| v.ident())
-                .find_map(|k| list_style_kw(&k.to_ascii_lowercase()))
-            {
-                s.list_style = ls;
+            let (mut kind, mut inside, mut image) = (None, false, None);
+            for v in vals {
+                match v {
+                    Value::Url(u) => {
+                        image = Some(u.clone());
+                        continue;
+                    }
+                    Value::Func(f, a) if &**f == "url" => {
+                        if let Some(Value::Str(u)) = a.first() {
+                            image = Some(u.clone());
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                let Some(k) = v.ident().map(str::to_ascii_lowercase) else {
+                    return false;
+                };
+                match k.as_str() {
+                    "inside" | "outside" => inside = k == "inside",
+                    _ => match list_style_kw(&k) {
+                        Some(ls) => kind = Some(ls),
+                        None => return false,
+                    },
+                }
+            }
+            // O que não foi dito volta ao inicial.
+            s.list_style = kind.unwrap_or(ListStyle::Disc);
+            if inside || image.is_some() || s.inh.is_some() {
+                let i = s.inh_mut();
+                i.list_inside = inside;
+                i.list_style_image = image;
             }
             true
         }

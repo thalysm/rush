@@ -67,7 +67,11 @@ Situação em 22 de dezembro de 2026.
   assim que o HTML começa a chegar, os estilos são calculados em vários núcleos e
   uma linha no topo da página mostra que o clique valeu.
 - Voltar e avançar com a página no ponto em que estava, inclusive em sites que
-  trocam de tela sem recarregar, e links para seções (`#sumário`, `:target`).
+  trocam de tela sem recarregar, e links para seções (`#sumário`, `:target`). O que
+  você preencheu volta também, menos senhas, cartões e campos com
+  `autocomplete="off"`.
+- Localizar na página: acha a frase mesmo quando ela muda de estilo ou de linha no
+  meio, com ou sem acento, com opções de maiúsculas e palavra inteira.
 - WebAssembly, WebGL 1 e 2, IndexedDB, Service Worker, MSE e WebCrypto
   (AES, RSA, curvas elípticas, HMAC, HKDF e PBKDF2, tudo pela CNG do Windows).
 - Imagens animadas (GIF, WebP e APNG), que param fora da tela, e o ícone de
@@ -84,6 +88,9 @@ Situação em 22 de dezembro de 2026.
   do CSS.
 - `<iframe>` vivos, cada um no seu processo isolado e travado na origem dele
   ([ADR 0005](docs/adr/0005-modelo-de-processos.md)).
+- As regras de segurança que o site manda valem: Content Security Policy (com
+  nonce, hash e `strict-dynamic`), `integrity`, `nosniff` e `Referrer-Policy`.
+  Falta o `sandbox` da CSP no documento da aba, `report-to` e Trusted Types.
 - Diálogos de página (`alert`, `confirm`, `prompt`) num cartão do Rush que diz
   qual site está falando, sem prender as outras abas, e aviso antes de sair de
   uma página com algo por salvar (`beforeunload`).
@@ -294,6 +301,7 @@ crates/
   rush-engine      fachada do motor e portas (rede, imagens)
   rush-core        abas, histórico, barra de endereço
   rush-net         rede (HTTP/1.1, HTTP/2, TLS do sistema, cookies, cache)
+  rush-csp         Content Security Policy, `integrity` e `Referrer-Policy`
   rush-filter      bloqueador: listas de filtros e índice de regras
   rush-reader      modo leitura: acha o artigo e o reescreve em HTML limpo
   rush-vault       cofre de senhas e endereços

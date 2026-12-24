@@ -102,6 +102,17 @@ body { background: var(--back); background-image: none; }
 #info b { width: 96px; flex: none; color: var(--dim); font-weight: 400; }
 #info span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 [hidden] { display: none !important; }
+/* Página estreita: o que mais se usa continua à mostra. */
+@media (max-width: 640px) {
+  #bar { gap: 0; padding: 0 4px; }
+  #bar .sep { margin: 0 2px; }
+  .ib { width: 28px; height: 32px; padding: 5px; }
+  #b-prev, #b-next, #b-rot, #b-info { display: none; }
+  #page { width: 40px; }
+}
+@media (max-width: 400px) {
+  #b-width, #b-fit, #pct, #bar .sep { display: none; }
+}
 </style>
 </head>
 <body>

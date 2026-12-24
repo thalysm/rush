@@ -943,7 +943,7 @@ impl Frames {
                     content_type,
                     body,
                 },
-                attachment: None,
+                attachment: false,
                 // A política de quem o fez vale para ele.
                 headers: asker
                     .policy
@@ -985,29 +985,43 @@ impl Frames {
         let _ = std::thread::Builder::new()
             .name("rush-frame-nav".into())
             .spawn(move || {
+                let mut downloading = false;
+                let at = url.clone();
+                let send = |result| {
+                    sink(
+                        tab,
+                        HostEvent::FrameDoc(Box::new(Fetched {
+                            frame: id,
+                            nav,
+                            url: at.clone(),
+                            result,
+                        })),
+                    )
+                };
+                // Virou download: o quadro não espera o arquivo.
+                let mut early = |f| {
+                    downloading = true;
+                    send(Ok(f));
+                };
                 let result = if is_http(&url) {
                     match known {
                         true => Ok(()),
                         // Já contou: segue sem a regra.
                         false => ad(&url).map_err(|_| adblock::BLOCKED.to_string()),
                     }
-                    .and_then(|()| host::fetch_navigation(&loader, &req, false, downloads))
+                    .and_then(|()| {
+                        host::fetch_navigation(&loader, &req, false, downloads, &mut early)
+                    })
                 } else {
                     host::fetch_document(&loader, &url).map(|resource| NavFetch {
                         resource,
-                        attachment: None,
+                        attachment: false,
                         headers: Vec::new(),
                     })
                 };
-                sink(
-                    tab,
-                    HostEvent::FrameDoc(Box::new(Fetched {
-                        frame: id,
-                        nav,
-                        url,
-                        result,
-                    })),
-                );
+                if !downloading {
+                    send(result);
+                }
             });
     }
 
@@ -1090,7 +1104,7 @@ impl Frames {
         }
         let quiet = match &f.result {
             // Virou download, ou "sem conteúdo": o quadro fica como está.
-            Ok(r) => r.attachment.is_some() || matches!(r.resource.status, 204 | 205),
+            Ok(r) => r.attachment || matches!(r.resource.status, 204 | 205),
             Err(_) => false,
         };
         if quiet {
