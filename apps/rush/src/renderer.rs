@@ -527,6 +527,7 @@ mod forms;
 mod frames;
 mod history;
 mod inspect;
+mod over;
 mod pdf;
 mod reading;
 mod savepage;
@@ -708,6 +709,8 @@ struct Renderer {
     /// Dedo na tela (modo responsivo com toque).
     finger: Option<Finger>,
     hover_link: Option<String>,
+    /// A dica que o navegador tem.
+    hint: Option<String>,
     cursor: Cursor,
     rehover: bool,
     epoch: Instant,
@@ -894,6 +897,7 @@ pub fn run(input: Box<dyn Read + Send>, output: Box<dyn Write + Send>, thread_mo
         finger: None,
         debug: Default::default(),
         hover_link: None,
+        hint: None,
         cursor: Cursor::Default,
         rehover: false,
         shot: shot::Shot::default(),
@@ -2803,7 +2807,7 @@ impl Renderer {
                 self.mouse = None;
                 self.hover(None);
                 self.spin_hover(None);
-                self.set_link(None);
+                self.over(None);
             }
             InputEvent::Click {
                 x,
@@ -2919,11 +2923,6 @@ impl Renderer {
     fn href_of(&self, n: rush_dom::NodeId) -> Option<&str> {
         let e = self.page.as_ref()?.page.doc.element(n)?;
         e.attr("href").or_else(|| e.attr("xlink:href"))
-    }
-
-    fn link_at(&self, x: f32, y: f32) -> Option<String> {
-        let href = self.href_of(self.link_node_at(x, y)?)?;
-        self.page.as_ref()?.page.resolve(href, &*self.loader)
     }
 
     /// Atende um pedido da pré-visualização de impressão.
@@ -3129,9 +3128,9 @@ impl Renderer {
         self.hover(Some((x, y)));
         self.aim(x, y);
         // O cursor não espera os ouvintes da página.
-        self.set_link(self.link_at(x, y));
+        self.over(Some((x, y)));
         self.run_js(|js, page| js.mouse_move(page, x, y));
-        self.set_link(self.link_at(x, y));
+        self.over(Some((x, y)));
     }
 
     fn mouse_down(&mut self, x: f32, y: f32, button: Button, m: Mods) {
@@ -3347,7 +3346,7 @@ impl Renderer {
         if new.is_some_and(|d| d.touch) {
             self.mouse = None;
             self.hover(None);
-            self.set_link(None);
+            self.over(None);
         }
         let _ = self.tx.send(Event::Js);
     }
@@ -4888,6 +4887,7 @@ mod tests {
             finger: None,
             debug: Default::default(),
             hover_link: None,
+            hint: None,
             cursor: Cursor::Default,
             rehover: false,
             icon_urls: Vec::new(),

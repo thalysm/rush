@@ -207,6 +207,8 @@ pub(super) struct Extras {
     pub cert_errors: HashMap<TabId, String>,
     pub toasts: Vec<Toast>,
     pub fs_note: Option<super::fsnote::FsNote>,
+    /// Dica sob o ponteiro (`tips.rs`).
+    pub tips: super::tips::Tips,
     /// Páginas sendo salvas (`pagefile.rs`).
     pub files: super::pagefile::PageFiles,
     /// Busca de abas (`finder.rs`).
@@ -236,6 +238,7 @@ impl Extras {
             cert_errors: HashMap::new(),
             toasts: Vec::new(),
             fs_note: None,
+            tips: Default::default(),
             files: Default::default(),
             finder: None,
             fill: Default::default(),
@@ -905,6 +908,7 @@ impl App {
             || self.find.open
             || self.autocomplete_rect().is_some()
             || self.fs_note_shown()
+            || self.tip_rect().is_some()
             || self.top.open
             || self.ui_anim.top_amount() > 0.0
     }

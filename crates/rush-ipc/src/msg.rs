@@ -774,6 +774,8 @@ pub enum ToBrowser {
     Frame(Frame),
     Cursor(Cursor),
     HoverLink(Option<String>),
+    /// A dica (`title`) do que está sob o ponteiro.
+    Hint(Option<String>),
     Open {
         url: String,
         disposition: Disposition,
@@ -2011,6 +2013,11 @@ impl ToBrowser {
                 e.opt_str(l.as_deref());
                 e.finish()
             }
+            ToBrowser::Hint(t) => {
+                let mut e = Enc::new(144);
+                e.opt_str(t.as_deref());
+                e.finish()
+            }
             ToBrowser::Open { url, disposition } => {
                 let mut e = Enc::new(12);
                 e.str(url);
@@ -2896,6 +2903,7 @@ impl ToBrowser {
             141 => ToBrowser::MenuFile(crate::ctxmenu::get_file(&mut d)?),
             142 => ToBrowser::SavedPage(crate::savepage::get_file(&mut d)?),
             143 => ToBrowser::KeyFree(d.u64()?),
+            144 => ToBrowser::Hint(d.opt_str(MAX_TEXT)?),
             131 => ToBrowser::UnloadGuard {
                 nav: d.u64()?,
                 on: d.bool()?,

@@ -94,6 +94,8 @@ Situação em 22 de dezembro de 2026.
 - Menu do botão direito para links, imagens, vídeos, texto selecionado e campos,
   também dentro de `<iframe>`, e na barra de endereço ("Colar e ir"). O site pode
   pôr o menu dele no lugar; `Shift`+botão direito mostra o do Rush.
+- Dicas com o ponteiro parado: o `title` das páginas, o nome e o atalho dos
+  botões de ícone e os títulos de abas que não couberam.
 - Salvar a página como está na tela: o HTML e uma pasta com os estilos,
   imagens e fontes, sem os scripts; imagens, PDFs e textos são baixados. Um
   site com `Ctrl S` próprio continua com ele.

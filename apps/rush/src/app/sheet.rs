@@ -536,7 +536,7 @@ fn is_invisible(c: char) -> bool {
 
 /// Quebra `text` em linhas de até `w`; uma palavra maior que a linha é
 /// partida.
-fn wrap(text: &str, w: f32, measure: &dyn Fn(&str) -> f32) -> Vec<String> {
+pub(super) fn wrap(text: &str, w: f32, measure: &dyn Fn(&str) -> f32) -> Vec<String> {
     let mut out = Vec::new();
     if text.is_empty() {
         return out;

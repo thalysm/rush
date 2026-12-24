@@ -284,6 +284,7 @@ fn note_ask(m: &ToBrowser) {
             format!("link de fora: {url}\n")
         }
         ToBrowser::KeyFree(_) => "tecla livre\n".into(),
+        ToBrowser::Hint(t) => format!("dica [{}]\n", t.as_deref().unwrap_or("")),
         _ => return,
     };
     DIALOGS.with(|d| {

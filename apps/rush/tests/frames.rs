@@ -702,3 +702,35 @@ fn a_page_can_keep_a_browser_shortcut() {
     let out = drive("atalhos", &url, script);
     assert_eq!(out.matches("tecla livre").count(), 1, "{out}");
 }
+
+#[test]
+fn hints_come_from_what_is_under_the_pointer() {
+    let (host, _) = serve(&[
+        (
+            "/",
+            "",
+            "<body style='margin:0'><div title='da página' style='height:100px'><b>x</b></div>\
+             <div style='height:100px'></div>\
+             <iframe src='@B/f' title='quadro' style='border:0'></iframe>\
+             <script>onmessage=function(e){document.title=e.data}</script>",
+        ),
+        (
+            "/f",
+            "",
+            "<body style='margin:0'><p title='do quadro' style='margin:0;height:50px'>x</p>\
+             <script>parent.postMessage('pronto','*')</script>",
+        ),
+    ]);
+    let out = drive(
+        "dicas",
+        &format!("http://{host}/"),
+        "until pronto\nwait 300\nmove 50 50\nwait 300\nmove 50 150\nwait 300\n\
+         move 50 220\nwait 500\nmove 50 150\nwait 300\n",
+    );
+    let hints: Vec<&str> = out.lines().filter(|l| l.starts_with("dica")).collect();
+    let page = hints.iter().position(|h| *h == "dica [da página]");
+    let frame = hints.iter().position(|h| *h == "dica [do quadro]");
+    assert!(page.is_some() && page < frame, "{out}");
+    assert_eq!(hints.last(), Some(&"dica []"), "{out}");
+    assert!(!out.contains("[quadro]"), "{out}");
+}

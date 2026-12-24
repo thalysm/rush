@@ -61,6 +61,7 @@ mod script;
 mod sheet;
 mod shot;
 mod sidebar;
+mod tips;
 mod urlbar;
 mod windows;
 
@@ -1679,6 +1680,11 @@ impl App {
                 if active && self.mouse_in_page && l != self.hover_link {
                     self.hover_link = l;
                     self.redraw();
+                }
+            }
+            ToBrowser::Hint(t) => {
+                if let Some(hid) = self.host_of_tab(id).filter(|_| active).map(|h| h.id) {
+                    self.on_hint(hid, t);
                 }
             }
             ToBrowser::Open { url, disposition } => {
@@ -3341,6 +3347,7 @@ impl App {
         let extra = [
             self.extras_deadline(),
             self.fs_note_deadline(),
+            self.tip_deadline(),
             self.shot_deadline(),
             self.fill_deadline(),
             self.picker_deadline(),
@@ -3412,6 +3419,15 @@ impl App {
     }
 
     fn on_window_event(&mut self, event: WindowEvent) {
+        if matches!(
+            event,
+            WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Focused(false)
+        ) {
+            self.dismiss_tip();
+        }
         match event {
             WindowEvent::CloseRequested => self.request_close_window(),
             WindowEvent::Resized(_) => {
@@ -3610,6 +3626,7 @@ impl App {
         let occluders: Vec<[f32; 4]> = [
             self.find_bar_rect(),
             self.fs_note_rect(),
+            self.tip_rect(),
             self.autocomplete_rect(),
             self.menu_area(),
             // Na captura o vídeo protegido aparece como vai sair: preto.
@@ -3650,6 +3667,7 @@ impl App {
 
         // 3. Cartão de permissão, pop-ups, editor de favorito, painéis.
         self.paint_extras(p);
+        self.paint_tip(p);
     }
 }
 

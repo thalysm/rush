@@ -1691,7 +1691,7 @@ impl Frames {
                     );
                 }
             }
-            ToBrowser::Cursor(_) | ToBrowser::HoverLink(_) => {
+            ToBrowser::Cursor(_) | ToBrowser::HoverLink(_) | ToBrowser::Hint(_) => {
                 if self.hover == id || self.capture == Some(id) {
                     out.push(Effect::Tab(m));
                 }
@@ -1970,6 +1970,7 @@ impl Frames {
             self.input(old, InputEvent::MouseLeave);
         }
         out.push(Effect::Tab(ToBrowser::HoverLink(None)));
+        out.push(Effect::Tab(ToBrowser::Hint(None)));
         out.push(Effect::Tab(ToBrowser::Cursor(rush_ipc::Cursor::Default)));
     }
 
